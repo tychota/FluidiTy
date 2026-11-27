@@ -51,11 +51,14 @@
   content((sx(4.5), sy(1) + 0.45), [block 2])
   content((0, sy(0.5)), anchor: "west", [grid])
 
-  // The particles with their ids: above the dot, except id 4, whose dot lies just below id 2's.
+  // The particles with their ids: above the dot, except id 4, whose dot lies just below id 2's, and ids 3
+  // and 5, whose labels stand left of the dot so that the line at y = 0.5 does not strike them.
   for (id, x, y, block) in particles {
     particle-dot((sx(x), sy(y)), colour: block-fill.at(block).darken(30%))
-    let label-y = if id == 4 { sy(y) - 0.28 } else { sy(y) + 0.28 }
-    content((sx(x), label-y), text(weight: "bold")[#id])
+    let beside = id == 3 or id == 5
+    let label-x = if beside { sx(x) - 0.22 } else { sx(x) }
+    let label-y = if id == 4 { sy(y) - 0.28 } else if beside { sy(y) } else { sy(y) + 0.28 }
+    content((label-x, label-y), text(weight: "bold")[#id])
   }
 
   // The arrays before and after the grouping.
@@ -66,7 +69,8 @@
   let place-x(index) = 2.6 + 1.5 * index
   content((0, before-y), anchor: "west", [before])
   content((0, after-y), anchor: "west", [after])
-  content((0, before-y - 0.55), anchor: "west", text(size: inset-label-size)[index])
+  content((0, before-y - 0.55), anchor: "west", text(size: inset-label-size)[place added])
+  content((0, after-y - 0.55), anchor: "west", text(size: inset-label-size)[index])
   let after-ids = (2, 4, 6, 1, 3, 5)
   let before-ids = particles.map(particle => particle.at(0))
   let block-of(id) = particles.find(particle => particle.at(0) == id).at(3)

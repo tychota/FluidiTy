@@ -3169,7 +3169,7 @@ per cell block or per added particle is not part of the bytes per particle.
       [two orders of the grouping], [particle or added particle], [4 + 4], [1], [all],
       [regroup working array], [particle], [8], [1], [all],
       table.hline(stroke: 0.4pt),
-      [waiting list], [added particle], [155], [1], [all],
+      [waiting list], [added particle], [155 (one liquid)], [1], [all],
       [`group_begin`], [cell block, and one more], [8], [2], [all],
       [`cell_begin`], [cell block], [256], [2], [all],
       [written marks], [cell block], [2], [1], [all, inside a try],
@@ -3182,8 +3182,9 @@ per cell block or per added particle is not part of the bytes per particle.
   caption: [The memory entries of the particles of one material. "Copies" is 2 for an array with a committed buffer and
     a try buffer. The first block of lines is counted per particle at `max_particle_count`, the second block is the
     working space of a try and of the grouping, and the last block is counted per cell block, or per added particle
-    (`max_added_per_try`) for the waiting list, which holds one buffer of every carried array except
-    `position_when_grouped` and `velocity.for_this_step`: for one liquid 179 − 24 = 155 bytes each. The two orders are
+    (`max_added_per_try`) for the waiting list, or, for the count rule counts, per particle and per cell place. The
+    waiting list holds one buffer of every carried array except `position_when_grouped` and `velocity.for_this_step`:
+    for one liquid 179 − 24 = 155 bytes each. The two orders are
     counted over `max_particle_count + max_added_per_try` items. `group_begin` has `max_cell_blocks + 1` items,
     `cell_begin` 4 bytes for each of 64 places for each of the `max_cell_blocks`, 256 bytes for a block, and the
     written marks and the loaded block origin one
@@ -3235,10 +3236,10 @@ for the loaded particles, at the batch plan's loaded limit (@sec-particle-copies
 
 == Identity and order <sec-grouping>
 
-A particle's `id` is given once, from the counter `next_particle_id`, and is never used again. A child of a split
-and a merged particle get new ids. `time` and `state_version` change only when a try is committed; `grouping_version`
-changes when the commit carried a regrouping. `next_particle_id` advances inside a try and is committed or dropped with
-it.
+A particle's `id` is given once, from the counter `next_particle_id`, and is never used again. Each child of a split
+gets a new id, and so does a merged particle. `time` and `state_version` change only when a try is committed;
+`grouping_version` changes when the commit carried a regrouping. `next_particle_id` advances inside a try and is
+committed or dropped with it.
 
 An index is something else: a position in the arrays of one material, valid for one `grouping_version`. Grouping moves
 the particles, so the same particle has another index afterwards, and nothing outside a single stage call may keep an
@@ -3264,8 +3265,8 @@ is set to `position`, so a later check can tell how far a particle has moved sin
   placement: auto,
   caption: [Six particles before and after grouping, on the grid of three blocks: block 0 and block 1 are blocks of
     size level 0 cells, block 2 holds the eight size-level-1 cells of one split cell (the cell at $x$ from 4 to
-    5). The particles were added in the order of ids 1 to 6; before the grouping the index of a particle is its place
-    in the waiting list. Grouping gives the order block 0 (ids 2, 4, 6), block 1 (id 1), block 2 (ids 3, 5), so every
+    5). The particles were added in the order of ids 1 to 6; before the grouping a particle has no index, only its place
+    in the order of adding. Grouping gives the order block 0 (ids 2, 4, 6), block 1 (id 1), block 2 (ids 3, 5), so every
     particle has another index and none has another id. Inside block 0, ids 2 and 4 share the cell at $x$ from 0 to 1,
     and id 6 is in the next cell.],
 ) <fig-grouping>
@@ -3384,8 +3385,9 @@ A particle is as wide as the cell it was made for: a particle of size level $l$ 
 width
 of size level $l$, and its `size_level` says so. When a cell is split into eight, the particle in it has to become
 eight particles of size level $l + 1$ without losing mass, momentum, angular momentum or kinetic energy. Eight children
-that sat at the corners of the quarter-width box, at $plus.minus H \/ 4$, would keep mass, momentum and angular momentum
-but not the kinetic energy of the fitted change $C$: the spread of the particle's position over the grid is lost.
+that sat at the centres of the eight small cells, at $plus.minus H \/ 4$ on each axis, would keep mass and momentum, but
+neither the angular momentum nor the kinetic energy of the fitted change $C$: the spread of the particle's position over
+the grid is lost.
 The spread of a full set of faces of width $w$ is the diagonal entry $w^2 \/ 4$ of @eq:weighted-spread
 (`ComputeCompleteWeightedSpread`), so the parent has the spread $H^2 \/ 4$ and a child, in a cell of width $H \/ 2$, has
 only $H^2 \/ 16$. The children's positions must supply the rest, $3 H^2 \/ 16$, on each axis. That fixes the offset
@@ -3408,7 +3410,8 @@ by one, and the eight new ids are consecutive, in the order of $k$. A parent who
 $C = 0$, and its children keep the flag off. The eight offsets sum to zero, so the momentum is kept; each ingredient
 volume is shared in eight equal parts, so the amounts are kept; and the kinetic energy including the fitted part,
 $ E(p) = m_p / 2 (|bold(v)_p|^2 + "spread"(w_p) |C_p|_F^2), $ with $w_p$ the width of the size level of $p$, is kept,
-because the offsets add exactly $"offset"^2 = "spread"(H) - "spread"(H \/ 2)$ to what the children's cells lack. Jiang
+because the offsets supply exactly the spread the children's cells lack, $"offset"^2 = "spread"(H) - "spread"(H \/ 2)$.
+Jiang
 et al. [1] define the fitted change, and Ding et al. [2] use it on a staggered grid.
 
 *A split is never stopped by what surrounds the particle.* The algebra above holds whatever faces are near the children.
@@ -3423,8 +3426,10 @@ into coarse cells would pile up beyond eight in one cell.
   particle-split-figure(),
   placement: auto,
   caption: [A split. Left: a parent at the centre of its cell of width $H$ and its children, four drawn, the other
-    four behind them in $z$. The children sit at $sqrt(3) \/ 4 space H$ (orange), not at the corners $H \/ 4$ (grey).
-    The three circles show the lengths that fix the offset: $(H \/ 4)^2 + (sqrt(3) \/ 4 space H)^2 = (H \/ 2)^2$.
+    four behind them in $z$. Each child sits $sqrt(3) \/ 4 space H$ from the parent along each axis (orange, the
+    corners of the dashed square;
+    the arrow is that length along $x$), not $H \/ 4$ along each axis (grey, the dotted square). The lengths are per
+    axis, not a distance: they fix the offset by $(H \/ 4)^2 + (sqrt(3) \/ 4 space H)^2 = (H \/ 2)^2$.
     Right: a parent of size level 0 that drifted into cells of size level 1 is split where it stands, and each child
     lands in whatever cell is there; the children of size level 1 in the wide cell are handled by the next pass.],
 ) <fig-split>
@@ -3463,7 +3468,8 @@ into coarse cells would pile up beyond eight in one cell.
 
 The merge is the split run backwards, with one new difficulty: eight particles can be anywhere in their cell, not at
 the corners of the split. Take $n$ particles of one material, one `plate_side`, one `flags` value and one size level,
-all in one cell of the bigger size level, with cell width $h$ for their size level, in order of id. Every sum is
+all in one active cell, in order of id. Let $h$ be the width of their size level; the merged particle has width $2 h$.
+Every sum is
 taken in that order, and positions and velocities are taken relative to the first particle before they are weighted, so
 that a position far from the origin does not eat the digits. With masses $m_c$, positions $bold(x)_c$, velocities
 $bold(v)_c$ and fitted changes $C_c$,
@@ -3504,8 +3510,9 @@ closer. Mass, rest volume, current volume, each ingredient volume, momentum and 
 part are kept; the kinetic energy is not, and its loss is returned. The merged particle gets a new id, `size_level` one
 smaller and the common `flags`.
 
-*A worked case.* Two particles of 1 kg at $x = plus.minus 0.25$ m, with $h = 1$ m and speed $plus.minus 1$ m/s along
-$x$, have
+*A worked case.* Two particles of 1 kg at $x = plus.minus 0.25$ m, with $h = 1$ m, the one at $+0.25$ m moving at $+1$
+m/s along $x$ and
+the other at $-0.25$ m at $-1$ m/s, have
 $S_(x x) = 0.0625$, so the gap is $0.75 - 0.0625 = 0.6875$. Then $bold(v)_"mean" = 0$ and
 $C^*_(x x) = (1 dot 1 dot 0.25 + 1 dot (-1) dot (-0.25)) \/ (2 dot 1) = 0.25$ 1/s. The particles had $1$ J together
 (their fitted changes are zero); the merged particle has $(2 \/ 2) (0 + 1 dot 0.25^2) = 0.0625$ J, so 0.9375 J are lost.
@@ -3514,7 +3521,9 @@ The lost energy is the part of the particles' motion that a single mean velocity
 #figure(
   particle-merge-figure(),
   placement: auto,
-  caption: [The merge gap in a slice of one cell of width $2 h$. The dot in the middle is the merged position, the
+  caption: [The merge gap in a slice of one active cell; $h$ is the width of the particles' size level and $2 h$ that
+  of the
+    merged particle. The dot in the middle is the merged position, the
     ellipse is one standard deviation of the particles' position spread, and the dashed circle has the radius
     $sqrt(3 \/ 4) space h$ that the room of 3/4 allows. Left: the spread is inside and the chunk is merged. Right: it is
     outside, the gap is not positive and the chunk is left for the next pass. The test itself is the row sum of
@@ -3531,7 +3540,9 @@ The lost energy is the part of the particles' motion that a single mean velocity
     energy lost.],
   fails: [none of its own: a gap not above the floor leaves the chunk as it was and is counted.],
   ([Relative to the first], [Positions and velocities are taken relative to the first particle, in the order of id.]),
-  ([Sums], [$M$, the weights $w_c$, $bold(x)_"merged"$ and $bold(v)_"mean"$ in that order. Rest volume, the weights of
+  ([Sums], [$M$, the weights $w_c$, $bold(x)_"merged"$ and $bold(v)_"mean"$ in that order; the sums of the relative
+    values give them relative to the first particle, so add the first particle's position and velocity back to get
+    $bold(x)_"merged"$ and $bold(v)_"mean"$. Rest volume, the weights of
     `volume_ratio` and of the fractions are summed in the same order.]),
   ([Spread], [$S$, the sum of $w_c bold(r)_c bold(r)_c^T$ divided by $h^2$.]),
   ([Gap], [`gap` of @eq-merge-gap. If it is not above $10^(-9)$ the chunk is not merged: add one to
@@ -3570,14 +3581,19 @@ does
 not matter: a candidate with it off is read with $C = 0$, and what it makes keeps the flag off. A particle that is not a
 candidate gets `merge_wait_passes` 0.
 
-*Too large.* A candidate whose `size_level` is below the size level $c$ of its cell is wider than the cell. Taken in the
+*Too large.* A candidate whose `size_level` is below the size level $c$ of its cell (a smaller number is a wider
+particle) is wider
+than the cell. Taken in the
 grouped order, cell place and then id, it is split (@proc-split-particle). Where $c$ is the smallest size level of
-the frame, the particle is split again and again, $c$ minus its `size_level` generations in this one pass, so that no
+the frame, `size_level_count - 1`, the particle is split again and again, $c$ minus its `size_level` generations in
+this one pass, so that no
 too-large particle reaches the next transfer next to the surface. In another cell it is split one generation per pass,
 and a child in a cell of another size level is a candidate of the next pass. A descendant that lands inside a solid is
 handled by the next `MoveParticles` like any particle that starts inside (`started_inside_count`).
 
-*Too small.* A candidate whose `size_level` is above $c$ is narrower than the cell and is a merge candidate. For each
+*Too small.* A candidate whose `size_level` is above $c$ (a larger number is a narrower particle) is narrower than the
+cell and is a
+merge candidate. For each
 active cell, in cell place order, the candidates form classes by material, `plate_side`, `flags` and `size_level`; the
 classes follow the id of their first member, and each class is taken in ascending id. This is the stable order, so
 that the CPU, the GPU and any cut of the blocks into ranges cut the same chunks, because every member of a chunk lies in
@@ -3595,7 +3611,7 @@ one cell and so in one block. A class is cut into chunks of eight in that order,
     [two to seven], [each member's count grows by one (at most 255); merged if the first member's count is at least 16,
       else the chunk waits (`waiting_particle_count`)],
     [one particle], [its count grows likewise; it stays a valid particle (`lone_particle_count`)],
-    [gap not above the floor], [counts unchanged by the test; not merged, `skipped_too_spread_count` grows,
+    [gap not above the floor], [the counts after this pass's increase; not merged, `skipped_too_spread_count` grows,
       tried again],
     table.hline(stroke: 0.6pt),
   )),
@@ -3606,10 +3622,15 @@ one cell and so in one block. A class is cut into chunks of eight in that order,
 A chunk of eight is merged at once. For a remainder of two to seven the count of each member grows first, and the
 chunk is merged when its first particle then has `merge_wait_passes` of at least `kMaxMergeWaitPasses`, 16; so a group
 that appears at pass 1 is merged at pass 16, not at pass 15. A remainder of one cannot merge: its count grows likewise,
-and it stays as a valid particle counted in `lone_particle_count`; if a later pass gives it company, its old count lets
-the new chunk merge at once. The only thing that stops a merge is the gap test: a chunk that fails it adds one to
-`skipped_too_spread_count`, its members count as waiting with the counts they have, and it is tried again at the next
-pass. A merged particle follows @eq-merge-fit and @eq-merge-gap and the field rules of the merge section; a split
+and it stays as a valid particle counted in `lone_particle_count`. If a later pass gives it company, its old count
+carries over, but only a chunk whose first particle (the lowest id) it is looks at it: that chunk merges as soon as the
+count, grown by one at that pass, reaches 16, which can be at once; when another particle is first, that particle's
+count
+decides. The only thing that stops a merge is the gap test: a chunk that fails it adds one to
+`skipped_too_spread_count`, its members count as waiting with the counts they have after this pass's increase (a chunk
+of
+eight had none), and it is tried again at the next pass. A merged particle follows @eq-merge-fit and @eq-merge-gap and
+the field rules of the merge section; a split
 copies every field except mass, rest volume, position, velocity, `size_level`, id and `merge_wait_passes`. Only liquid
 and gas markers have this count rule: they carry no per-particle material state beyond `volume_ratio` and the
 fractions. Snow and springy solids keep their count (`kKeepsItsCount`) and are never split or merged.
@@ -3629,8 +3650,8 @@ order is summed, and the block sums are added by the tree sum in block order (@s
 less for merges with a positive gap, where it is minus the energy the merges lost. Mass and rest volume are exact up to
 the fixed-order sums, and momentum is exact. The integer counts are sums of per-block values.
 
-*The bound.* A group of two or more particles of one class persists at most 16 passes after its first member became
-too small, unless the gap test stops it; at most one lone particle per cell, material, side, `flags` and size level
+*The bound.* A group of two or more particles of one class persists at most 16 passes after it last gained a member,
+unless the gap test stops it; at most one lone particle per cell, material, side, `flags` and size level
 persists, with no time bound. Both are reported, as `waiting_particle_count` and `lone_particle_count`; the step's
 `StepReport::mismatched_particle_count` counts the candidates. Ferstl et al. [17] also keep particles only where the
 surface needs them and refill; here the size of a particle follows its cell instead.
@@ -3645,13 +3666,15 @@ surface needs them and refill; here the size of a particle follows its cell inst
     `kinetic_energy_change`.],
   fails: [more particles than `max_added_per_try` or the particle limit (`kTooManyParticles`, nothing written).],
   ([Materials and blocks], [For each material with `kMayBeSplitAndMerged`, for each cell block in order: steps 2 to
-  7.]),
+  8. Step 9 follows once the counts of every block are known, and step 10 comes last.]),
   ([Candidates], [A particle is a candidate when its `size_level` differs from the size level $c$ of its active cell on
     the resized grid. Count them. Every particle that is not a candidate gets `merge_wait_passes` 0.]),
-  ([Too large], [For a candidate with `size_level` below $c$, in grouped order, split it by
-    @proc-split-particle. If $c$ is the smallest size level of the frame, split it until its descendants have
+  ([Too large], [For a candidate with `size_level` below $c$ (a wider particle), in grouped order, split it by
+    @proc-split-particle. If $c$ is the smallest size level of the frame, `size_level_count - 1`, split it until its
+    descendants have
     `size_level` $c$, all in this pass; else one generation. Nothing stops it.]),
-  ([Classes], [For the candidates with `size_level` above $c$, per active cell in cell place order: classes by
+  ([Classes], [For the candidates with `size_level` above $c$ (a narrower particle), per active cell in cell place
+  order: classes by
     material, `plate_side`, `flags` and `size_level`, in order of the first member's id; in each class, ascending id.
     Cut each class into chunks of eight in that order, the remainder last.]),
   ([Chunk of eight], [Merge it by @proc-merge-particles at once.]),
@@ -3659,13 +3682,15 @@ surface needs them and refill; here the size of a particle follows its cell inst
     first particle now has `merge_wait_passes` of at least 16, merge the chunk; else it waits, and
     `waiting_particle_count` grows.]),
   ([Remainder of one], [Add one to its `merge_wait_passes` likewise. It stays and `lone_particle_count` grows.]),
-  ([Gap], [If the merge of a chunk finds a gap not above `kMergeGapFloor`, the chunk is not merged,
-    `skipped_too_spread_count` grows by one, its members count as waiting with the counts they have, and it is tried
-    at the next pass.]),
-  ([Ids], [Give the ids by block: first the split descendants of each split particle in grouped order, then the merged
+  ([Gap], [If the merge of step 5 or 6 finds a gap not above `kMergeGapFloor`, the chunk is not merged,
+    `skipped_too_spread_count` grows by one, its members count as waiting with the counts they have after the increase
+    of step 6 (a chunk of eight had none), and it is tried at the next pass.]),
+  ([Ids], [Once the counts of every block are known, give the ids by block: first the split descendants of each split
+  particle in grouped order, then the merged
     particles in cell place order. The places in the waiting list come from prefix sums of per-block counts. If the
     limit would be passed, write nothing and fail with `kTooManyParticles`.]),
-  ([Report], [Sum $E$(after) minus $E$(before) over the splits and then the merges of each block, add the block sums
+  ([Report], [Last, sum $E$(after) minus $E$(before) over the splits and then the merges of each block, add the block
+  sums
     by the tree sum in block order, and add the integer counts of the blocks.]),
   closing: [A merged particle with a `size_level` that still differs from $c$, and a child of a split in a cell of
   another
