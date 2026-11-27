@@ -3,3 +3,4 @@
 add_subdirectory(base)
 add_subdirectory(contact)
 add_subdirectory(grid)
+add_subdirectory(particles)

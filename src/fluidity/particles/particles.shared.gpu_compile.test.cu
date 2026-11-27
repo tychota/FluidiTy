@@ -1,9 +1,11 @@
-// Proves that the shared headers particles/particle_fields.h and particles/particles_error.h compile as GPU code:
+// Proves that the shared headers particles/particle_fields.h, particles/particles_error.h and
+// particles/split_and_merge_math.h compile as GPU code:
 // label no_gpu.
 //
 // The GPU function below is never launched. Compiling it in the CUDA container makes the CUDA compiler generate GPU
 // code for the size level functions of particle_fields.h and for ParticleFields, ArrayToChange,
-// ParticleFieldsToChange, ParticleAmounts, ParticlesFailure, CountRule and ExtraFields read and written by GPU code.
+// ParticleFieldsToChange, ParticleAmounts, ParticlesFailure, CountRule and ExtraFields read and written by GPU code,
+// and for the split, merge and refill formulas of split_and_merge_math.h.
 // The CUDA compiler generates GPU code for a shared function only where GPU code calls it, so each function is called
 // here once. A shared function that calls a CPU-only function fails to compile in the CUDA container. That compile is
 // the proof; the test only takes the function's address, which needs no GPU.
@@ -16,6 +18,7 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles_error.h"
+#include "fluidity/particles/split_and_merge_math.h"
 
 namespace fluidity::particles {
 namespace {
@@ -43,6 +46,20 @@ __global__ void ComputeWithEverySharedParticlesFunction(
       : ParticlesError::kNone;
   failure->particle_id = fields.id[0];
   failure->magnitude = ParticleAmounts{.mass = fields.mass[0]}.mass;
+
+  const OneParticle parent = {.mass = 8, .rest_volume = 2};
+  const OneParticle children[2] = {
+      ComputeSplitChild(parent, ComputeSplitOffset(1.0), 0),
+      ComputeSplitChild(parent, ComputeSplitOffset(1.0), 7),
+  };
+  const MergedParticle merged = ComputeMergedParticle(children, 2, 0.5);
+  const double current_volumes[2] = {1, 1};
+  const double merged_fractions_in[2] = {1, 1};
+  double merged_fraction = 0;
+  ComputeMergedFractions(merged_fractions_in, current_volumes, 2, 1, &merged_fraction);
+  const OneParticle refilled = ComputeRefillParticle({.cell_width = 1, .current_volume = 1, .density = 1}, 8, 3);
+  results[result_index++] = static_cast<std::uint64_t>(merged.gap > kMergeGapFloor)
+      + static_cast<std::uint64_t>(merged_fraction + refilled.mass);
 }
 
 TEST(ComputeWithEverySharedParticlesFunction, BuiltForTheGpu_HasAnAddress) {

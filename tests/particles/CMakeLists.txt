@@ -1,0 +1,9 @@
+fluidity_add_test(
+  merge_energy_on_many_cases_functional_test
+  SOURCES
+  merge_energy_on_many_cases.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+)
