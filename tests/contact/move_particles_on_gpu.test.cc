@@ -156,9 +156,10 @@ TEST(MoveParticles, SameInputTwiceOnGpu_SameBytes) {
   WriteResultDigest("MoveParticles on the GPU, oblique cases with reactions", std::span<const std::uint64_t>(words));
 }
 
-// Runs the floor range of 1000 particles, in which every 37th starts low enough to meet the floor, on the CPU with
-// every output apart and on the GPU with `in_place`, and checks that the GPU wrote the same bytes, in the place the
-// outputs are read from.
+// Runs the floor range of 1000 particles, on the CPU with every output apart and on the GPU with `in_place`, and checks
+// that the GPU wrote the same bytes, in the place the outputs are read from. The 28 particles at multiples of 37 start
+// low and the other 972 start 1 m higher, out of reach of the floor; of the 28, the 13 with index % 97 below 39 meet
+// it.
 void CheckInPlaceOnGpuMatchesCpuApart(ArrayInPlace in_place, const std::string& digest_name) {
   ParticleRange range = BuildFloorRange(1000, {});
   for (std::size_t index = 0; index < range.size(); ++index) {

@@ -99,20 +99,27 @@ ContactError CheckCallArrays(const MoveParticlesInputs& inputs, const MovedParti
   if (count > 0 && has_reacting_solid && moved.reaction == nullptr) {
     return ContactError::kBadInput;
   }
-  // Step 3: an output over an input would mix the step's state with this call's outputs.
-  const std::array<ByteRange, 7> input_ranges = {
-      ToByteRange(inputs.particle_id, count),
-      ToByteRange(inputs.start_position, count),
-      ToByteRange(inputs.velocity.for_next_step, count),
-      ToByteRange(inputs.velocity.for_this_step, count),
-      ToByteRange(inputs.friction, count),
-      ToByteRange(inputs.plate_side, count),
-      ToByteRange(inputs.solids.data(), inputs.solids.size()),
-  };
-  // The index in input_ranges of the one input each output may be, by the same pointer; kNoInput for the others.
-  constexpr std::size_t kNoInput = input_ranges.size();
+  // Step 3: an output over an input would mix the step's state with this call's outputs. Only the two inputs named
+  // below may be written in place, since a visit copies its particle's inputs before it writes.
+  // The input arrays, each at the index of its constant, so no index below can drift from the array.
+  constexpr std::size_t kParticleIdRange = 0;
   constexpr std::size_t kStartPositionRange = 1;
   constexpr std::size_t kVelocityForNextStepRange = 2;
+  constexpr std::size_t kVelocityForThisStepRange = 3;
+  constexpr std::size_t kFrictionRange = 4;
+  constexpr std::size_t kPlateSideRange = 5;
+  constexpr std::size_t kSolidsRange = 6;
+  constexpr std::size_t kInputRangeCount = 7;
+  std::array<ByteRange, kInputRangeCount> input_ranges;
+  input_ranges[kParticleIdRange] = ToByteRange(inputs.particle_id, count);
+  input_ranges[kStartPositionRange] = ToByteRange(inputs.start_position, count);
+  input_ranges[kVelocityForNextStepRange] = ToByteRange(inputs.velocity.for_next_step, count);
+  input_ranges[kVelocityForThisStepRange] = ToByteRange(inputs.velocity.for_this_step, count);
+  input_ranges[kFrictionRange] = ToByteRange(inputs.friction, count);
+  input_ranges[kPlateSideRange] = ToByteRange(inputs.plate_side, count);
+  input_ranges[kSolidsRange] = ToByteRange(inputs.solids.data(), inputs.solids.size());
+  // The index in input_ranges of the one input each output may be, by the same pointer; kNoInput for the others.
+  constexpr std::size_t kNoInput = kInputRangeCount;
   const std::array<std::size_t, 4> own_input_ranges = {
       moved.position == inputs.start_position ? kStartPositionRange : kNoInput,
       moved.velocity_for_next_step == inputs.velocity.for_next_step ? kVelocityForNextStepRange : kNoInput,

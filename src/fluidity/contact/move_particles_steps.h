@@ -190,6 +190,9 @@ CheckParticleCoordinates(const MoveParticlesCall& call, std::size_t index, Conta
 // Method: the inputs of MoveParticle are the particle's values at `index`, the call's solids and scalars, and its
 //   plate side, or {0, kNoPlate} when call.plate_side is null. The failure, when there is one, gets the particle's id.
 //   Two calls on the same call and index give the same bits: MoveParticle reads nothing else.
+//   It reads only index `index` of each array, all of it before returning and before ApplyParticleOutputsAt writes, and
+//   it writes no array of the call. So the outputs may be written over the two inputs MoveParticles allows
+//   (position over start_position, velocity_for_next_step over velocity.for_next_step), whatever the order of visits.
 // Example: a particle at {0.9, 0, 0} moving at {1, 0, 0} m/s for 0.2 s toward the fixed flat solid x >= 1, friction
 //   0: *result is MoveParticle's result for those inputs, ending at {1 - tol, 0, 0} with kind kHit.
 // Requires: index < call.particle_count; result and failure are not null; the call passed the CPU half's checks.
@@ -239,8 +242,11 @@ FLUIDITY_CPU_AND_GPU inline ContactError ComputeParticleMoveAt(
 //
 // Example: the particle of ComputeParticleMoveAt's example: position[index] = {1 - tol, 0, 0},
 //   velocity_for_next_step[index] = {0, 0, 0}, record[index].kind = kHit, reaction[index].solid_index = kNoSolid.
+// Method: it reads no input array, only `result` and `index`, and it writes only index `index` of each output. So a
+//   write over an input byte follows every read of that index, and no visit of another index sees it.
 // Requires: index < call.particle_count; result is ComputeParticleMoveAt's for that index; the outputs hold
-//   particle_count values and overlap no input.
+//   particle_count values and overlap no input, except that position may be start_position and
+//   velocity_for_next_step may be velocity.for_next_step, the same pointer.
 FLUIDITY_CPU_AND_GPU inline void
 ApplyParticleOutputsAt(const MoveParticlesCall& call, std::size_t index, const SolidContactResult& result) {
   call.position[index] = result.position;

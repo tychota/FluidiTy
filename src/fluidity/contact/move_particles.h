@@ -189,7 +189,7 @@ struct MovedParticles {
 //     position, velocity_for_next_step, record), or reaction null while a solid has reports_reaction; two of the
 //     arrays overlapping, an output with an input or with another output (plate_side and reaction count when not
 //     null, and the solids count with every array), except that position may be start_position and
-//     velocity_for_next_step may be velocity.for_next_step, the same pointer (see Requires); step_duration not finite
+//     velocity_for_next_step may be velocity.for_next_step, the same pointer; step_duration not finite
 //     and positive, start_overlap_tolerance not finite and zero or more, contact_tolerance not finite and positive;
 //     solids.size() not below kNoSolid, or solid_ids not strictly ascending; then, for each solid in array order, its
 //     linear and angular velocity summed over their axes above kLargestInputSpeedSum, CheckSolid for step_duration, and
@@ -216,18 +216,19 @@ struct MovedParticles {
 //   velocity_for_next_step {0, 0, 0}, record kind kHit with hit_fraction 0.4999999953433871. Particles with ids 50 at
 //   index 2 and 9 at index 7 that both start 0.01 m deep in a floor with start_overlap_tolerance 0: kStartsInsideSolid
 //   with particle_id 9.
-// Requires: inputs.solids, inputs and moved stay unchanged during the call. An output that shares bytes with an input
-//   is exactly that input's array: moved.position == inputs.start_position or moved.velocity_for_next_step ==
-//   inputs.velocity.for_next_step, either or both. Each visit copies its particle's inputs before it writes its outputs
-//   and reads no other index, so the bytes written are those of a call with every output apart, on both processors.
-//   An output over velocity.for_this_step, over an input that starts elsewhere (start_position + 1), over another
-//   output or over the solids is kBadInput. Particle ids are unique in the call and below 2^64 - 1: the particles
-//   module owns that invariant (the solids module also sums reactions in id order), and contact does not check it. The
-//   pointers point to run_on() memory with particle_count values each (null pointers and overlaps are checked, sizes
-//   cannot be).
+// Requires: the structs inputs and moved, and the solids they point to, stay unchanged during the call; the arrays are
+//   only written as the outputs say. An output may share bytes with an input only as exactly that input's array:
+//   moved.position == inputs.start_position or moved.velocity_for_next_step == inputs.velocity.for_next_step, either
+//   or both. Each visit copies its particle's inputs before it writes its outputs and reads no other index, so the
+//   bytes written are those of a call with every output apart, on both processors. Particle ids are unique in the call
+//   and below 2^64 - 1: the particles module owns that invariant (the solids module also sums reactions in id order),
+//   and contact does not check it. The pointers point to run_on() memory with particle_count values each (null
+//   pointers and overlaps are checked, sizes cannot be).
 // Fails: kBuffersTooSmall  particle_count above max_particle_count() or solids.size() above max_solid_count().
 //        kBadInput         a required pointer is null, reaction is null with a reacting solid, two arrays overlap, a
 //                          scalar is out of range, there are kNoSolid solids or more, or the solid_ids do not ascend;
+//                          the overlaps are an output over velocity.for_this_step, over an input that starts elsewhere
+//                          (start_position + 1), over another output or over the solids;
 //                          a solid moves or turns faster than kLargestInputSpeedSum, fails CheckSolid with kBadInput
 //                          or reaches beyond 2^40 contact tolerances (solid_id: that solid's; magnitude: that
 //                          coordinate, m, for the last); or the first failing particle has a velocity above
@@ -243,8 +244,8 @@ struct MovedParticles {
 //        kRunOnCallFailed  a call to the GPU failed; the run stops.
 //        A failure of one particle has has_particle_id true and its particle_id; a failure of the call's checks has
 //        has_particle_id false (particle_id 0 is a valid id, so the flag tells them apart). After any failure but a
-//        failed call check the outputs are unspecified: the particles visited before and after the failing one may
-//        have been written.
+//        failed call check the outputs are unspecified, and so is an input written in place (start_position or
+//        velocity.for_next_step): the particles visited before and after the failing one may have been written.
 // Read: docs/method-paper/fluidity-method.typ <sec-contact>, <proc-move-particle>
 std::expected<MoveParticlesResult, ContactFailure>
 MoveParticles(const MoveParticlesInputs& inputs, const MovedParticles& moved, ContactBuffers& buffers);

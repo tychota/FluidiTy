@@ -287,31 +287,58 @@ TEST(MoveParticles, OutputOverlappingAnArray_IsBadInput) {
   // input of the other output.
   MovedParticles velocity_over_start = arrays.ToMoved();
   velocity_over_start.velocity_for_next_step = arrays.start_position.data();
-  EXPECT_FALSE(MoveParticles(arrays.ToInputs(), velocity_over_start, buffers.buffers()).has_value());
+  EXPECT_EQ(
+      MoveParticles(arrays.ToInputs(), velocity_over_start, buffers.buffers()).error_or(ContactFailure{}).error,
+      ContactError::kBadInput
+  );
   MovedParticles position_over_velocity = arrays.ToMoved();
   position_over_velocity.position = arrays.velocity_for_next_step_before.data();
-  EXPECT_FALSE(MoveParticles(arrays.ToInputs(), position_over_velocity, buffers.buffers()).has_value());
+  EXPECT_EQ(
+      MoveParticles(arrays.ToInputs(), position_over_velocity, buffers.buffers()).error_or(ContactFailure{}).error,
+      ContactError::kBadInput
+  );
   // Both outputs in one array: position in place and the next-step velocity over the same array.
   MovedParticles outputs_in_one_array = arrays.ToMoved();
   outputs_in_one_array.position = arrays.start_position.data();
   outputs_in_one_array.velocity_for_next_step = arrays.start_position.data();
-  EXPECT_FALSE(MoveParticles(arrays.ToInputs(), outputs_in_one_array, buffers.buffers()).has_value());
+  EXPECT_EQ(
+      MoveParticles(arrays.ToInputs(), outputs_in_one_array, buffers.buffers()).error_or(ContactFailure{}).error,
+      ContactError::kBadInput
+  );
+  // position in place while velocity.for_this_step is the start positions too: the other input is not exempt.
+  MoveParticlesInputs start_is_this_step = arrays.ToInputs();
+  start_is_this_step.velocity.for_this_step = arrays.start_position.data();
+  MovedParticles position_in_place = arrays.ToMoved();
+  position_in_place.position = arrays.start_position.data();
+  EXPECT_EQ(
+      MoveParticles(start_is_this_step, position_in_place, buffers.buffers()).error_or(ContactFailure{}).error,
+      ContactError::kBadInput
+  );
   // Both velocities are one array and the next-step velocity is written over it: it is also for_this_step.
   MoveParticlesInputs one_velocity_in_place = arrays.ToInputs();
   one_velocity_in_place.velocity.for_this_step = arrays.velocity_for_next_step_before.data();
   MovedParticles velocity_in_place = arrays.ToMoved();
   velocity_in_place.velocity_for_next_step = arrays.velocity_for_next_step_before.data();
-  EXPECT_FALSE(MoveParticles(one_velocity_in_place, velocity_in_place, buffers.buffers()).has_value());
+  EXPECT_EQ(
+      MoveParticles(one_velocity_in_place, velocity_in_place, buffers.buffers()).error_or(ContactFailure{}).error,
+      ContactError::kBadInput
+  );
   // An output that starts in the middle of an input.
   MovedParticles into_velocity = arrays.ToMoved();
   into_velocity.velocity_for_next_step = arrays.velocity_for_this_step.data() + 2;
-  EXPECT_FALSE(MoveParticles(arrays.ToInputs(), into_velocity, buffers.buffers()).has_value());
+  EXPECT_EQ(
+      MoveParticles(arrays.ToInputs(), into_velocity, buffers.buffers()).error_or(ContactFailure{}).error,
+      ContactError::kBadInput
+  );
   // Two outputs sharing their last and first values.
   std::vector<Vec3> both(7);
   MovedParticles shared_outputs = arrays.ToMoved();
   shared_outputs.position = both.data();
   shared_outputs.velocity_for_next_step = both.data() + 3;
-  EXPECT_FALSE(MoveParticles(arrays.ToInputs(), shared_outputs, buffers.buffers()).has_value());
+  EXPECT_EQ(
+      MoveParticles(arrays.ToInputs(), shared_outputs, buffers.buffers()).error_or(ContactFailure{}).error,
+      ContactError::kBadInput
+  );
   // An output over the solids.
   std::vector<Solid> solid_bytes(4);
   solid_bytes[0] = arrays.solids[0];
@@ -319,7 +346,10 @@ TEST(MoveParticles, OutputOverlappingAnArray_IsBadInput) {
   solids_inputs.solids = std::span<const Solid>(solid_bytes.data(), 1);
   MovedParticles over_solids = arrays.ToMoved();
   over_solids.record = reinterpret_cast<ParticleContact*>(solid_bytes.data());  // NOLINT: an address, for the check.
-  EXPECT_FALSE(MoveParticles(solids_inputs, over_solids, buffers.buffers()).has_value());
+  EXPECT_EQ(
+      MoveParticles(solids_inputs, over_solids, buffers.buffers()).error_or(ContactFailure{}).error,
+      ContactError::kBadInput
+  );
   // Both velocities read from one array: inputs may share.
   MoveParticlesInputs one_velocity = arrays.ToInputs();
   one_velocity.velocity.for_next_step = one_velocity.velocity.for_this_step;
@@ -328,7 +358,7 @@ TEST(MoveParticles, OutputOverlappingAnArray_IsBadInput) {
 }
 
 // Ten particles over the fixed floor, of which only those at indexes 2 and 7 reach it; the other eight move through
-// the air above it, so the call has two hits and eight moves that change position and velocity.
+// the air above it, so the call has two hits and eight free moves: those change the position and keep the velocity.
 ParticleArrays BuildTenParticlesTwoHitting() {
   ParticleArrays arrays = BuildFloorParticles(10, {});
   for (std::size_t index = 0; index < arrays.start_position.size(); ++index) {

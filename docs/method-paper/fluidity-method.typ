@@ -711,10 +711,10 @@ m/s for a velocity or a solid's motion, are bad input. So are coordinates beyond
 for: on some axis, a particle's start plus its travel at `for_this_step` over the step, or a solid's origin over the
 step plus its reach, above $2^40 "tol"$, the premise `MoveParticle`'s rounding bounds rest on. The outputs belong to
 the step's try: after a failure their contents are unspecified, and the step discards the whole try. An output may be
-its own input array, the same pointer: the end position over the start positions, and `velocity_for_next_step` over the
-velocity it came from. A visit copies its particle's inputs before it writes any output and reads no other index, so a
-call in place writes the same bytes as a call with every output apart, on the CPU and on the GPU. Any other shared byte
-is bad input, and after a failed call an input written in place is as unspecified as the outputs. When several
+its own input array, the same pointer: the end position over the start positions, and `velocity_for_next_step` over
+`velocity.for_next_step`. A visit copies its particle's inputs before it writes any output and reads no other index, so
+a call in place writes the same bytes as a call with every output apart, on the CPU and on the GPU. Any other shared
+byte is bad input, and after a failed call an input written in place is as unspecified as the outputs. When several
 particles fail, the one reported is the failing particle with the lowest id, then the lowest index. The CPU loop keeps
 it as it goes. The GPU cannot: each thread writes its particle's failure beside the particle, and three short GPU
 functions follow the visits: the smallest failing id, then the smallest index among the failing particles with that id,
