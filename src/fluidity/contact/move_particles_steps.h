@@ -190,8 +190,8 @@ CheckParticleCoordinates(const MoveParticlesCall& call, std::size_t index, Conta
 // Method: the inputs of MoveParticle are the particle's values at `index`, the call's solids and scalars, and its
 //   plate side, or {0, kNoPlate} when call.plate_side is null. The failure, when there is one, gets the particle's id.
 //   Two calls on the same call and index give the same bits: MoveParticle reads nothing else.
-//   It reads only index `index` of each array, all of it before returning and before ApplyParticleOutputsAt writes, and
-//   it writes no array of the call. So the outputs may be written over the two inputs MoveParticles allows
+//   It reads only index `index` of each particle array, all of it before returning and before ApplyParticleOutputsAt
+//   writes, and it writes no array of the call. So the outputs may be written over the two inputs MoveParticles allows
 //   (position over start_position, velocity_for_next_step over velocity.for_next_step), whatever the order of visits.
 // Example: a particle at {0.9, 0, 0} moving at {1, 0, 0} m/s for 0.2 s toward the fixed flat solid x >= 1, friction
 //   0: *result is MoveParticle's result for those inputs, ending at {1 - tol, 0, 0} with kind kHit.

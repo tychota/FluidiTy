@@ -227,8 +227,8 @@ struct MovedParticles {
 // Fails: kBuffersTooSmall  particle_count above max_particle_count() or solids.size() above max_solid_count().
 //        kBadInput         a required pointer is null, reaction is null with a reacting solid, two arrays overlap, a
 //                          scalar is out of range, there are kNoSolid solids or more, or the solid_ids do not ascend;
-//                          the overlaps are an output over velocity.for_this_step, over an input that starts elsewhere
-//                          (start_position + 1), over another output or over the solids;
+//                          the overlaps are an output over any input but its own array (by the same pointer: a shifted
+//                          start such as start_position + 1 does not count), over another output or over the solids;
 //                          a solid moves or turns faster than kLargestInputSpeedSum, fails CheckSolid with kBadInput
 //                          or reaches beyond 2^40 contact tolerances (solid_id: that solid's; magnitude: that
 //                          coordinate, m, for the last); or the first failing particle has a velocity above
