@@ -170,6 +170,9 @@ struct MoveParticlesInputs {
 
 // Where one MoveParticles call writes, at the indexes of its inputs, on the same processor: outputs of one try, which
 // the step commits only when the whole try succeeds. After a failed call their contents are unspecified.
+// position may be MoveParticlesInputs::start_position and velocity_for_next_step may be velocity.for_next_step, the
+// same pointer, so the call writes a particle's new value over its old one. Then an input written in place is as
+// unspecified after a failed call as the outputs are. No other array may overlap an output.
 struct MovedParticles {
   Vec3* position = nullptr;  // m, world, at the end of the step.
   Vec3* velocity_for_next_step = nullptr;  // m/s, world, after the response.
@@ -185,12 +188,13 @@ struct MovedParticles {
 //     maxima; a required pointer null with particle_count > 0 (particle_id, start_position, both velocities, friction,
 //     position, velocity_for_next_step, record), or reaction null while a solid has reports_reaction; two of the
 //     arrays overlapping, an output with an input or with another output (plate_side and reaction count when not
-//     null, and the solids count with every array); step_duration not finite and positive, start_overlap_tolerance
-//     not finite and zero or more, contact_tolerance not finite and positive; solids.size() not below kNoSolid, or
-//     solid_ids not strictly ascending; then, for each solid in array order, its linear and angular velocity summed
-//     over their axes above kLargestInputSpeedSum, CheckSolid for step_duration, and its origin over the step plus its
-//     reach (ComputeContactScale) above kLargestCoordinateInTolerances * contact_tolerance on some axis. A failed check
-//     writes nothing, and solids_copy() keeps its last value.
+//     null, and the solids count with every array), except that position may be start_position and
+//     velocity_for_next_step may be velocity.for_next_step, the same pointer (see Requires); step_duration not finite
+//     and positive, start_overlap_tolerance not finite and zero or more, contact_tolerance not finite and positive;
+//     solids.size() not below kNoSolid, or solid_ids not strictly ascending; then, for each solid in array order, its
+//     linear and angular velocity summed over their axes above kLargestInputSpeedSum, CheckSolid for step_duration, and
+//     its origin over the step plus its reach (ComputeContactScale) above kLargestCoordinateInTolerances *
+//     contact_tolerance on some axis. A failed check writes nothing, and solids_copy() keeps its last value.
 //   2 The solids are copied into the buffers (solids_copy()).
 //   3 One visit per particle, on run_on(): both velocities at most kLargestInputSpeedSum (CheckParticleSpeeds), on
 //     each axis the start plus the travel at for_this_step at most kLargestCoordinateInTolerances * contact_tolerance
@@ -212,10 +216,15 @@ struct MovedParticles {
 //   velocity_for_next_step {0, 0, 0}, record kind kHit with hit_fraction 0.4999999953433871. Particles with ids 50 at
 //   index 2 and 9 at index 7 that both start 0.01 m deep in a floor with start_overlap_tolerance 0: kStartsInsideSolid
 //   with particle_id 9.
-// Requires: inputs.solids, inputs and moved stay unchanged during the call. Particle ids are unique in the call and
-//   below 2^64 - 1: the particles module owns that invariant (the solids module also sums reactions in id order), and
-//   contact does not check it. The pointers point to run_on() memory with particle_count values each (null pointers
-//   and overlaps are checked, sizes cannot be).
+// Requires: inputs.solids, inputs and moved stay unchanged during the call. An output that shares bytes with an input
+//   is exactly that input's array: moved.position == inputs.start_position or moved.velocity_for_next_step ==
+//   inputs.velocity.for_next_step, either or both. Each visit copies its particle's inputs before it writes its outputs
+//   and reads no other index, so the bytes written are those of a call with every output apart, on both processors.
+//   An output over velocity.for_this_step, over an input that starts elsewhere (start_position + 1), over another
+//   output or over the solids is kBadInput. Particle ids are unique in the call and below 2^64 - 1: the particles
+//   module owns that invariant (the solids module also sums reactions in id order), and contact does not check it. The
+//   pointers point to run_on() memory with particle_count values each (null pointers and overlaps are checked, sizes
+//   cannot be).
 // Fails: kBuffersTooSmall  particle_count above max_particle_count() or solids.size() above max_solid_count().
 //        kBadInput         a required pointer is null, reaction is null with a reacting solid, two arrays overlap, a
 //                          scalar is out of range, there are kNoSolid solids or more, or the solid_ids do not ascend;

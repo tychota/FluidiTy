@@ -265,19 +265,43 @@ TEST(MoveParticles, NullRequiredArray_IsBadInput) {
 }
 
 TEST(MoveParticles, OutputOverlappingAnArray_IsBadInput) {
-  // The header's aliasing rules: no output may share a byte with an input or with another output; inputs may share.
+  // The header's aliasing rules: no output may share a byte with an input or with another output; inputs may share. The
+  // two outputs that are their own input array, exactly, are the exception (the in-place tests below).
   ParticleArrays arrays = BuildFloorParticles(4, {});
   CpuContactBuffers buffers(4, 1);
-  std::vector<Vec3> shared_positions = arrays.start_position;
-  // An output written over its own input, the update in place, fails as any other overlap.
-  MoveParticlesInputs in_place_inputs = arrays.ToInputs();
-  in_place_inputs.start_position = shared_positions.data();
-  MovedParticles in_place = arrays.ToMoved();
-  in_place.position = shared_positions.data();
-  const std::expected<MoveParticlesResult, ContactFailure> in_place_result =
-      MoveParticles(in_place_inputs, in_place, buffers.buffers());
-  ASSERT_FALSE(in_place_result.has_value());
-  EXPECT_EQ(in_place_result.error().error, ContactError::kBadInput);
+  // An output over velocity.for_this_step, which is not the input it is written beside.
+  MovedParticles position_over_this_step = arrays.ToMoved();
+  position_over_this_step.position = arrays.velocity_for_this_step.data();
+  EXPECT_EQ(
+      MoveParticles(arrays.ToInputs(), position_over_this_step, buffers.buffers()).error_or(ContactFailure{}).error,
+      ContactError::kBadInput
+  );
+  // position at start_position + 1: the same array shifted by one particle is not "its own input".
+  MovedParticles position_shifted = arrays.ToMoved();
+  position_shifted.position = arrays.start_position.data() + 1;
+  EXPECT_EQ(
+      MoveParticles(arrays.ToInputs(), position_shifted, buffers.buffers()).error_or(ContactFailure{}).error,
+      ContactError::kBadInput
+  );
+  // The next-step velocity over start_position, and position over velocity.for_next_step: each input is only the
+  // input of the other output.
+  MovedParticles velocity_over_start = arrays.ToMoved();
+  velocity_over_start.velocity_for_next_step = arrays.start_position.data();
+  EXPECT_FALSE(MoveParticles(arrays.ToInputs(), velocity_over_start, buffers.buffers()).has_value());
+  MovedParticles position_over_velocity = arrays.ToMoved();
+  position_over_velocity.position = arrays.velocity_for_next_step_before.data();
+  EXPECT_FALSE(MoveParticles(arrays.ToInputs(), position_over_velocity, buffers.buffers()).has_value());
+  // Both outputs in one array: position in place and the next-step velocity over the same array.
+  MovedParticles outputs_in_one_array = arrays.ToMoved();
+  outputs_in_one_array.position = arrays.start_position.data();
+  outputs_in_one_array.velocity_for_next_step = arrays.start_position.data();
+  EXPECT_FALSE(MoveParticles(arrays.ToInputs(), outputs_in_one_array, buffers.buffers()).has_value());
+  // Both velocities are one array and the next-step velocity is written over it: it is also for_this_step.
+  MoveParticlesInputs one_velocity_in_place = arrays.ToInputs();
+  one_velocity_in_place.velocity.for_this_step = arrays.velocity_for_next_step_before.data();
+  MovedParticles velocity_in_place = arrays.ToMoved();
+  velocity_in_place.velocity_for_next_step = arrays.velocity_for_next_step_before.data();
+  EXPECT_FALSE(MoveParticles(one_velocity_in_place, velocity_in_place, buffers.buffers()).has_value());
   // An output that starts in the middle of an input.
   MovedParticles into_velocity = arrays.ToMoved();
   into_velocity.velocity_for_next_step = arrays.velocity_for_this_step.data() + 2;
@@ -301,6 +325,112 @@ TEST(MoveParticles, OutputOverlappingAnArray_IsBadInput) {
   one_velocity.velocity.for_next_step = one_velocity.velocity.for_this_step;
   const MovedParticles moved = arrays.ToMoved();
   EXPECT_TRUE(MoveParticles(one_velocity, moved, buffers.buffers()).has_value());
+}
+
+// Ten particles over the fixed floor, of which only those at indexes 2 and 7 reach it; the other eight move through
+// the air above it, so the call has two hits and eight moves that change position and velocity.
+ParticleArrays BuildTenParticlesTwoHitting() {
+  ParticleArrays arrays = BuildFloorParticles(10, {});
+  for (std::size_t index = 0; index < arrays.start_position.size(); ++index) {
+    if (index != 2 && index != 7) {
+      arrays.start_position[index].z += 1;  // m: too high to reach the floor in this step.
+    }
+  }
+  return arrays;
+}
+
+// Which outputs MoveParticles writes over their own input array.
+enum class InPlaceArrays : std::uint8_t {
+  kPosition,
+  kNextStepVelocity,
+  kBoth,
+};
+
+// Runs the call of `arrays` with the outputs of `in_place` written over their inputs, then moves those values to the
+// output arrays of `arrays`, so the outputs read the same way as after a call with every output apart.
+std::expected<MoveParticlesResult, ContactFailure>
+ApplyMoveParticlesInPlace(ParticleArrays& arrays, InPlaceArrays in_place) {
+  CpuContactBuffers buffers(arrays.particle_id.size(), arrays.solids.size());
+  MovedParticles moved = arrays.ToMoved();
+  const bool is_position_in_place = in_place != InPlaceArrays::kNextStepVelocity;
+  const bool is_velocity_in_place = in_place != InPlaceArrays::kPosition;
+  if (is_position_in_place) {
+    moved.position = arrays.start_position.data();
+  }
+  if (is_velocity_in_place) {
+    moved.velocity_for_next_step = arrays.velocity_for_next_step_before.data();
+  }
+  const std::expected<MoveParticlesResult, ContactFailure> result =
+      MoveParticles(arrays.ToInputs(), moved, buffers.buffers());
+  if (is_position_in_place) {
+    arrays.position = arrays.start_position;
+  }
+  if (is_velocity_in_place) {
+    arrays.velocity_for_next_step = arrays.velocity_for_next_step_before;
+  }
+  return result;
+}
+
+// Checks that the reaction of particle `index` is, bit for bit, the same in `over_input` as in `apart`.
+void CheckSameReactionAtIndex(const ParticleArrays& over_input, const ParticleArrays& apart, std::size_t index) {
+  const SolidReaction& reaction = over_input.reaction[index];
+  const SolidReaction& expected = apart.reaction[index];
+  EXPECT_EQ(reaction.solid_index, expected.solid_index);
+  EXPECT_EQ(ToBits(reaction.hit_position), ToBits(expected.hit_position));
+  EXPECT_EQ(ToBits(reaction.velocity_for_next_step_change), ToBits(expected.velocity_for_next_step_change));
+}
+
+// Checks that particle `index` has, bit for bit, the same outputs in `over_input` as in `apart`, and that its position
+// changed in the call: a call that left an input alone would pass the comparisons without that last check.
+void CheckSameOutputsAtIndex(const ParticleArrays& over_input, const ParticleArrays& apart, std::size_t index) {
+  SCOPED_TRACE(index);
+  EXPECT_EQ(ToBits(over_input.position[index]), ToBits(apart.position[index]));
+  EXPECT_EQ(ToBits(over_input.velocity_for_next_step[index]), ToBits(apart.velocity_for_next_step[index]));
+  EXPECT_EQ(ToFieldBits(over_input.record[index]), ToFieldBits(apart.record[index]));
+  CheckSameReactionAtIndex(over_input, apart, index);
+  EXPECT_NE(ToBits(apart.position[index]), ToBits(apart.start_position[index]));
+}
+
+// Checks the one thing the ten particles of BuildTenParticlesTwoHitting say by hand: the particles at indexes 2 and 7
+// hit the floor, the others do not, and neither call started a particle inside a solid.
+void CheckTwoHitsAtTwoAndSeven(const MoveParticlesResult& result, const ParticleArrays& arrays) {
+  EXPECT_EQ(result.hit_count, 2U);
+  EXPECT_EQ(result.started_inside_count, 0U);
+  EXPECT_EQ(arrays.record[2].kind, ContactKind::kHit);
+  EXPECT_EQ(arrays.record[7].kind, ContactKind::kHit);
+  EXPECT_EQ(arrays.record[0].kind, ContactKind::kNone);
+}
+
+// Checks that a call with `in_place` writes, bit for bit, what a call with every output apart writes.
+void CheckInPlaceSameBytesAsApart(InPlaceArrays in_place) {
+  ParticleArrays apart = BuildTenParticlesTwoHitting();
+  apart.solids[0].reports_reaction = true;
+  ParticleArrays over_input = apart;
+  CpuContactBuffers buffers(10, 1);
+  const MovedParticles moved = apart.ToMoved();
+  const std::expected<MoveParticlesResult, ContactFailure> apart_result =
+      MoveParticles(apart.ToInputs(), moved, buffers.buffers());
+  const std::expected<MoveParticlesResult, ContactFailure> in_place_result =
+      ApplyMoveParticlesInPlace(over_input, in_place);
+  ASSERT_TRUE(apart_result.has_value());
+  ASSERT_TRUE(in_place_result.has_value());
+  CheckTwoHitsAtTwoAndSeven(*apart_result, apart);
+  CheckTwoHitsAtTwoAndSeven(*in_place_result, over_input);
+  for (std::size_t index = 0; index < 10; ++index) {
+    CheckSameOutputsAtIndex(over_input, apart, index);
+  }
+}
+
+TEST(MoveParticles, PositionInPlace_SameBytesAsApart) {
+  CheckInPlaceSameBytesAsApart(InPlaceArrays::kPosition);
+}
+
+TEST(MoveParticles, NextStepVelocityInPlace_SameBytesAsApart) {
+  CheckInPlaceSameBytesAsApart(InPlaceArrays::kNextStepVelocity);
+}
+
+TEST(MoveParticles, BothInPlace_SameBytesAsApart) {
+  CheckInPlaceSameBytesAsApart(InPlaceArrays::kBoth);
 }
 
 TEST(MoveParticles, OutputOverIdsFrictionsOrPlateSides_IsBadInput) {

@@ -78,8 +78,11 @@ bool AreApart(ByteRange first, ByteRange second) {
 }
 
 // Checks the pointers of a call: every required one is given, and no output shares a byte with an input or with
-// another output. Inputs may share bytes with each other: both velocities may be one array. An output written over its
-// own input would read the outputs of particles moved earlier in a call that fails after them.
+// another output. Inputs may share bytes with each other: both velocities may be one array. The one exception is an
+// output that is exactly its own input array, the same pointer: position over start_position and
+// velocity_for_next_step over velocity.for_next_step. A visit copies its particle's inputs before it writes its
+// outputs and reads no other index, so a particle never reads a value an earlier visit wrote. An output over any
+// other input, or over a second array, still fails.
 ContactError CheckCallArrays(const MoveParticlesInputs& inputs, const MovedParticles& moved, bool has_reacting_solid) {
   // Steps: 1 required pointers  2 the reaction array  3 overlaps
   const std::size_t count = inputs.particle_count;
@@ -106,6 +109,16 @@ ContactError CheckCallArrays(const MoveParticlesInputs& inputs, const MovedParti
       ToByteRange(inputs.plate_side, count),
       ToByteRange(inputs.solids.data(), inputs.solids.size()),
   };
+  // The index in input_ranges of the one input each output may be, by the same pointer; kNoInput for the others.
+  constexpr std::size_t kNoInput = input_ranges.size();
+  constexpr std::size_t kStartPositionRange = 1;
+  constexpr std::size_t kVelocityForNextStepRange = 2;
+  const std::array<std::size_t, 4> own_input_ranges = {
+      moved.position == inputs.start_position ? kStartPositionRange : kNoInput,
+      moved.velocity_for_next_step == inputs.velocity.for_next_step ? kVelocityForNextStepRange : kNoInput,
+      kNoInput,
+      kNoInput,
+  };
   const std::array<ByteRange, 4> output_ranges = {
       ToByteRange(moved.position, count),
       ToByteRange(moved.velocity_for_next_step, count),
@@ -114,9 +127,12 @@ ContactError CheckCallArrays(const MoveParticlesInputs& inputs, const MovedParti
   };
   for (std::size_t output_index = 0; output_index < output_ranges.size(); ++output_index) {
     const ByteRange output = output_ranges[output_index];
-    const bool is_apart_from_inputs = std::ranges::all_of(input_ranges, [output](ByteRange input) {
-      return AreApart(output, input);
-    });
+    bool is_apart_from_inputs = true;
+    for (std::size_t input_index = 0; input_index < input_ranges.size(); ++input_index) {
+      if (input_index != own_input_ranges[output_index] && !AreApart(output, input_ranges[input_index])) {
+        is_apart_from_inputs = false;
+      }
+    }
     if (!is_apart_from_inputs) {
       return ContactError::kBadInput;
     }

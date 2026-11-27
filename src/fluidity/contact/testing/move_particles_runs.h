@@ -19,7 +19,7 @@
 //   CheckSameMove(cpu_run, gpu_run, kSameBits, bounds) passes.
 //
 // Owns:    ParticleRange, BuildOneParticleRange, BuildFloorRange, BuildPackedObliqueRange, BuildCrowdedRange,
-//          ReactionArray, MovedRange, kUnwrittenPosition, ComputeMovedRange,
+//          ReactionArray, ArrayInPlace, MovedRange, kUnwrittenPosition, ComputeMovedRange,
 //          Agreement, ComputeAgreement, ComparisonBounds, kComparisonRelativeTerm, ComputeComparisonBounds,
 //          LargestDifference, ComputeLargestDifference, DoublePair, RunPair, MoveDifference, ToText,
 //          FindMoveDifferences, kMostDifferencesListed, CheckSameMove, kAllowedDiscreteMismatchShareDivisor,
@@ -229,6 +229,14 @@ enum class ReactionArray : std::uint8_t {
   kLeftOut,  // A null reaction pointer, which a reacting solid makes a failed call check.
 };
 
+// Which outputs of a run are written over their own input array (MoveParticles accepts exactly these two).
+enum class ArrayInPlace : std::uint8_t {
+  kNone,  // Every output is its own array.
+  kPosition,  // position is start_position.
+  kNextStepVelocity,  // velocity_for_next_step is velocity.for_next_step.
+  kBoth,  // Both of the above.
+};
+
 // m. The position every output array starts with before a run, so a test sees what a run did not write.
 inline constexpr Vec3 kUnwrittenPosition = {.x = -7.5, .y = -7.5, .z = -7.5};
 
@@ -245,9 +253,16 @@ struct MovedRange {
 // exactly the contact estimate (for at least one particle and one solid), fills the outputs with kUnwrittenPosition and
 // default records and reactions, makes the call and reads every output back. Fails the calling test when a buffer
 // cannot be built or read; the result is then a kRunOnCallFailed failure.
+// With `in_place` other than kNone, the named outputs are the input arrays themselves, and the run reads them back from
+// there; the other outputs are read from their own arrays, so the result has the same shape either way.
 // Example: ComputeMovedRange(RunOn::kGpu, BuildOneParticleRange(FindMoveParticleCase("DocstringExample"), 1),
 //   ReactionArray::kGiven) runs the documented example on the GPU.
-inline MovedRange ComputeMovedRange(RunOn run_on, const ParticleRange& range, ReactionArray reaction_array) {
+inline MovedRange ComputeMovedRange(
+    RunOn run_on,
+    const ParticleRange& range,
+    ReactionArray reaction_array,
+    ArrayInPlace in_place = ArrayInPlace::kNone
+) {
   const std::size_t count = range.size();
   MovedRange moved;
   moved.result = std::unexpected(ContactFailure{.error = ContactError::kRunOnCallFailed});
@@ -268,8 +283,8 @@ inline MovedRange ComputeMovedRange(RunOn run_on, const ParticleRange& range, Re
   }
 
   const Buffer<std::uint64_t> particle_id = BuildBufferHolding(run_on, range.particle_id);
-  const Buffer<Vec3> start_position = BuildBufferHolding(run_on, range.start_position);
-  const Buffer<Vec3> velocity_for_next_step_before = BuildBufferHolding(run_on, range.velocity_for_next_step);
+  Buffer<Vec3> start_position = BuildBufferHolding(run_on, range.start_position);
+  Buffer<Vec3> velocity_for_next_step_before = BuildBufferHolding(run_on, range.velocity_for_next_step);
   const Buffer<Vec3> velocity_for_this_step = BuildBufferHolding(run_on, range.velocity_for_this_step);
   const Buffer<double> friction = BuildBufferHolding(run_on, range.friction);
   const Buffer<PlateSide> plate_side = BuildBufferHolding(run_on, range.plate_side);
@@ -294,15 +309,19 @@ inline MovedRange ComputeMovedRange(RunOn run_on, const ParticleRange& range, Re
       .start_overlap_tolerance = range.start_overlap_tolerance,
       .contact_tolerance = range.contact_tolerance,
   };
+  const bool is_position_in_place = in_place == ArrayInPlace::kPosition || in_place == ArrayInPlace::kBoth;
+  const bool is_velocity_in_place = in_place == ArrayInPlace::kNextStepVelocity || in_place == ArrayInPlace::kBoth;
+  Buffer<Vec3>& position_written = is_position_in_place ? start_position : position;
+  Buffer<Vec3>& velocity_written = is_velocity_in_place ? velocity_for_next_step_before : velocity_for_next_step;
   const MovedParticles outputs = {
-      .position = position.data(),
-      .velocity_for_next_step = velocity_for_next_step.data(),
+      .position = position_written.data(),
+      .velocity_for_next_step = velocity_written.data(),
       .record = record.data(),
       .reaction = reaction_array == ReactionArray::kGiven ? reaction.data() : nullptr,
   };
   moved.result = MoveParticles(inputs, outputs, *buffers);
-  moved.position = ReadAll(position);
-  moved.velocity_for_next_step = ReadAll(velocity_for_next_step);
+  moved.position = ReadAll(position_written);
+  moved.velocity_for_next_step = ReadAll(velocity_written);
   moved.record = ReadAll(record);
   if (reaction_array == ReactionArray::kGiven) {
     moved.reaction = ReadAll(reaction);

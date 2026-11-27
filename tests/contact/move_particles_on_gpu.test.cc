@@ -156,6 +156,38 @@ TEST(MoveParticles, SameInputTwiceOnGpu_SameBytes) {
   WriteResultDigest("MoveParticles on the GPU, oblique cases with reactions", std::span<const std::uint64_t>(words));
 }
 
+// Runs the floor range of 1000 particles, in which every 37th starts low enough to meet the floor, on the CPU with
+// every output apart and on the GPU with `in_place`, and checks that the GPU wrote the same bytes, in the place the
+// outputs are read from.
+void CheckInPlaceOnGpuMatchesCpuApart(ArrayInPlace in_place, const std::string& digest_name) {
+  ParticleRange range = BuildFloorRange(1000, {});
+  for (std::size_t index = 0; index < range.size(); ++index) {
+    if (index % 37 != 0) {
+      range.start_position[index].z += 1;  // m: too high to reach the floor in this step.
+    }
+  }
+  range.solids[0].reports_reaction = true;
+  const MovedRange cpu_apart = ComputeMovedRange(RunOn::kCpu, range, ReactionArray::kGiven);
+  const MovedRange gpu_in_place = ComputeMovedRange(RunOn::kGpu, range, ReactionArray::kGiven, in_place);
+  ASSERT_TRUE(cpu_apart.result.has_value());
+  ASSERT_TRUE(gpu_in_place.result.has_value());
+  EXPECT_GT(cpu_apart.result->hit_count, 0U);
+  EXPECT_TRUE(CheckSameMove(cpu_apart, gpu_in_place, ComputeAgreement(range.solids), ComputeComparisonBounds(range)));
+  const std::vector<std::uint64_t> words = ToFieldBits(gpu_in_place);
+  WriteResultDigest(digest_name, std::span<const std::uint64_t>(words));
+}
+
+TEST(MoveParticles, PositionInPlaceOnGpu_MatchesCpuApart) {
+  CheckInPlaceOnGpuMatchesCpuApart(ArrayInPlace::kPosition, "MoveParticles on the GPU, position in place");
+}
+
+TEST(MoveParticles, NextStepVelocityInPlaceOnGpu_MatchesCpuApart) {
+  CheckInPlaceOnGpuMatchesCpuApart(
+      ArrayInPlace::kNextStepVelocity,
+      "MoveParticles on the GPU, next-step velocity in place"
+  );
+}
+
 TEST(MoveParticles, TwoFailuresOnGpu_ReportsLowestParticleId) {
   // 1000 particles; ids 50 at index 5 and 9 at index 700 (another thread block) start 0.01 m deep in the floor.
   const std::array<std::size_t, 2> failing_indexes = {5, 700};
