@@ -41,6 +41,7 @@
   line((sx(0), sy(0)), (sx(8), sy(0)), stroke: guide-stroke + black)
   line((sx(0), sy(1)), (sx(8), sy(1)), stroke: guide-stroke + black)
   line((sx(4.5), sy(0)), (sx(4.5), sy(1)), stroke: guide-stroke + black)
+  line((sx(4), sy(0.5)), (sx(5), sy(0.5)), stroke: guide-stroke + black)
   // The blocks' outlines.
   rect((sx(0), sy(0)), (sx(4), sy(1)), stroke: geometry-stroke + black)
   rect((sx(4), sy(0)), (sx(8), sy(1)), stroke: geometry-stroke + black)

@@ -3093,21 +3093,24 @@ A liquid pays nothing for the arrays of snow (@fig-particle-fields).
 ) <fig-particle-fields>
 
 #figure(
-  align(left, table(
-    columns: (auto, 1fr, auto),
-    align: (left, left, left),
-    table.hline(stroke: 0.6pt),
-    table.header([*Material*], [*Extra arrays*], [*Count rule*]),
-    table.hline(stroke: 0.4pt),
-    [one liquid], [none], [may be split and merged],
-    [mixture of N liquids that mix], [`ingredient_fractions` (N doubles)], [may be split and merged],
-    [snow], [`springy_deformation`, `permanent_volume_change`; `plate_side` if it can be cut], [keeps its count],
-    [springy solid], [`springy_deformation` (the whole deformation: nothing is permanent), `plate_side`], [keeps its
-      count],
-    [gas markers], [none], [may be split and merged],
-    [any material in a scene with a plate], [`plate_side`], [unchanged],
-    table.hline(stroke: 0.6pt),
-  )),
+  align(left, {
+    set par(justify: false)
+    table(
+      columns: (26mm, 1fr, 25mm),
+      align: (left, left, left),
+      table.hline(stroke: 0.6pt),
+      table.header([*Material*], [*Extra arrays*], [*Count rule*]),
+      table.hline(stroke: 0.4pt),
+      [one liquid], [none], [may be split and merged],
+      [mixture of N liquids that mix], [`ingredient_fractions` (N doubles)], [may be split and merged],
+      [snow], [`springy_deformation`, `permanent_volume_change`; `plate_side` if it can be cut], [keeps its count],
+      [springy solid], [`springy_deformation` (the whole deformation: nothing is permanent), `plate_side`], [keeps its
+        count],
+      [gas markers], [none], [may be split and merged],
+      [any material in a scene with a plate], [`plate_side`], [unchanged],
+      table.hline(stroke: 0.6pt),
+    )
+  }),
   caption: [The extra arrays of each material and its count rule. A material with the count rule "may be split and
     merged" (`CountRule::kMayBeSplitAndMerged`) also carries `merge_wait_passes`.],
 ) <tab-particle-fields>
@@ -3128,86 +3131,103 @@ carries a fitted velocity change, and `kHasOwnMotion` (2) says that it has a mot
 it had beyond what the grid gave it. A particle that was just added has no motion of its own yet, so `AddParticles`
 leaves `kHasOwnMotion` off.
 
-*Memory.* All values are doubles, and the memory of a run counts each array at the largest number of particles the run
+*Memory.* All real values are doubles, and the memory of a run counts each array at the largest number of particles
+the run
 allows, `max_particle_count` (@tab-particle-memory). An array that a try can change has two buffers, one of them
 committed (@sec-particle-try), so it counts twice. The entries are the ones `BuildParticlesMemoryEstimate` returns,
 and `BuildParticles` allocates from the same list, so the table and the allocation cannot drift. A line that counts
 per cell block or per added particle is not part of the bytes per particle.
 
 #figure(
-  align(left, table(
-    columns: (auto, auto, auto, auto, auto),
-    align: (left, left, right, right, left),
-    table.hline(stroke: 0.6pt),
-    table.header([*Entry*], [*Counted per*], [*Bytes each*], [*Copies*], [*Who has it*]),
-    table.hline(stroke: 0.4pt),
-    [`id`], [particle], [8], [2], [all],
-    [`position`], [particle], [24], [2], [all],
-    [`position_when_grouped`], [particle], [24], [2], [all],
-    [`velocity.for_next_step`], [particle], [24], [2], [all],
-    [`fitted_velocity_change`], [particle], [72], [2], [all],
-    [`mass`], [particle], [8], [2], [all],
-    [`rest_volume`], [particle], [8], [2], [all],
-    [`volume_ratio`], [particle], [8], [2], [all],
-    [`flags`], [particle], [1], [2], [all],
-    [`size_level`], [particle], [1], [2], [all],
-    [`merge_wait_passes`], [particle], [1], [2], [may be split and merged],
-    [`ingredient_fractions`], [particle], [8 N], [2], [N ingredients, N > 1],
-    [`springy_deformation`], [particle], [72], [2], [snow, springy solid],
-    [`permanent_volume_change`], [particle], [8], [2], [snow],
-    [`plate_side`], [particle], [8], [2], [when carried],
-    table.hline(stroke: 0.4pt),
-    [`velocity.for_this_step`], [particle], [24], [1], [all, inside a try],
-    [removal marks], [particle], [1], [1], [all, inside a try],
-    [grouping keys], [particle, added particle], [8], [1], [all],
-    [two orders of the grouping], [particle, added particle], [4 + 4], [1], [all],
-    [regroup working array], [particle], [8], [1], [all],
-    table.hline(stroke: 0.4pt),
-    [waiting list], [added particle], [155 (one liquid)], [1], [all],
-    [`group_begin`], [cell block and one more], [8], [2], [all],
-    [`cell_begin`], [cell block], [256 (4 × 64)], [2], [all],
-    [written marks], [cell block], [2], [1], [all, inside a try],
-    [loaded block origin], [loaded cell block], [4], [1], [batched run],
-    table.hline(stroke: 0.6pt),
-  )),
+  align(left, {
+    set par(justify: false)
+    table(
+      columns: (40mm, 17mm, 12mm, 11mm, 1fr),
+      align: (left, left, right, right, left),
+      table.hline(stroke: 0.6pt),
+      table.header([*Entry*], [*Counted per*], [*Bytes each*], [*Copies*], [*Who has it*]),
+      table.hline(stroke: 0.4pt),
+      [`id`], [particle], [8], [2], [all],
+      [`position`], [particle], [24], [2], [all],
+      [`position_when_grouped`], [particle], [24], [2], [all],
+      [`velocity.for_next_step`], [particle], [24], [2], [all],
+      [`fitted_velocity_change`], [particle], [72], [2], [all],
+      [`mass`], [particle], [8], [2], [all],
+      [`rest_volume`], [particle], [8], [2], [all],
+      [`volume_ratio`], [particle], [8], [2], [all],
+      [`flags`], [particle], [1], [2], [all],
+      [`size_level`], [particle], [1], [2], [all],
+      [`merge_wait_passes`], [particle], [1], [2], [may be split and merged],
+      [`ingredient_fractions`], [particle], [8 N], [2], [mixtures],
+      [`springy_deformation`], [particle], [72], [2], [snow, springy solid],
+      [`permanent_volume_change`], [particle], [8], [2], [snow],
+      [`plate_side`], [particle], [8], [2], [when carried],
+      table.hline(stroke: 0.4pt),
+      [`velocity.for_this_step`], [particle], [24], [1], [all, inside a try],
+      [removal marks], [particle], [1], [1], [all, inside a try],
+      [grouping keys], [particle or added particle], [8], [1], [all],
+      [two orders of the grouping], [particle or added particle], [4 + 4], [1], [all],
+      [regroup working array], [particle], [8], [1], [all],
+      table.hline(stroke: 0.4pt),
+      [waiting list], [added particle], [155], [1], [all],
+      [`group_begin`], [cell block, and one more], [8], [2], [all],
+      [`cell_begin`], [cell block], [256], [2], [all],
+      [written marks], [cell block], [2], [1], [all, inside a try],
+      [loaded block origin], [cell block], [4], [1], [batched run],
+      [count rule counts], [particle], [4], [1], [may be split and merged, GPU only],
+      [count rule counts], [cell place], [4], [1], [may be split and merged, GPU only],
+      table.hline(stroke: 0.6pt),
+    )
+  }),
   caption: [The memory entries of the particles of one material. "Copies" is 2 for an array with a committed buffer and
     a try buffer. The first block of lines is counted per particle at `max_particle_count`, the second block is the
     working space of a try and of the grouping, and the last block is counted per cell block, or per added particle
     (`max_added_per_try`) for the waiting list, which holds one buffer of every carried array except
     `position_when_grouped` and `velocity.for_this_step`: for one liquid 179 − 24 = 155 bytes each. The two orders are
-    counted over
-    `max_particle_count + max_added_per_try` items. Once per run, `Particles` also holds the order buffers and the sum
+    counted over `max_particle_count + max_added_per_try` items. `group_begin` has `max_cell_blocks + 1` items,
+    `cell_begin` 4 bytes for each of 64 places for each of the `max_cell_blocks`, 256 bytes for a block, and the
+    written marks and the loaded block origin one
+    item for each of them. The two "count rule counts" lines are the prefix-sum buffers of the count rule on the GPU:
+    4 bytes for each particle (`max_particle_count`) and 4 bytes for each cell place (`max_cell_blocks` × 64), and
+    they exist only on the GPU. Once per run, `Particles` also holds the order buffers and the sum
     buffers of the grouping and the sums, and one entry each for the lowest failing id and the GPU failure.],
 ) <tab-particle-memory>
 
 The sum of the lines of the first two blocks, copies included, is the memory per particle (@tab-particle-memory-sums).
 For one liquid the arrays of every material and `merge_wait_passes` come to 179 bytes in each of two buffers, or 358
-bytes. A try adds 24 bytes for `velocity.for_this_step` and 1 byte for the removal mark, and the grouping 8 + 4 + 4 + 8
-= 24 bytes of keys, orders and working array: $358 + 25 + 24 = 407$ bytes per particle. A mixture of $N$ liquids adds
-$8 N$ bytes in each of two buffers, 16 $N$ more. Snow has no `merge_wait_passes`, and it carries 72 + 8 bytes more in
-each buffer, so its arrays come to $1 + 8 + 24 + 24 + 24 + 72 + 8 + 8 + 8 + 1 - 1 = 178$ plus 80, 258 bytes in each of
-two buffers; with the same 49 bytes of try and grouping space that is $2 times 258 + 49 = 565$ bytes. A springy solid
-carries `springy_deformation` and `plate_side`, also 80 bytes more than the common arrays, and so has the same 565
-bytes. Gas markers carry no extra array: 407 bytes.
+bytes. A try adds 24 bytes for `velocity.for_this_step` and 1 byte for the removal mark, and the grouping adds 8 + 4 +
+4 + 8 =
+24 bytes of keys, orders and working array. So one liquid takes $358 + 25 + 24 = 407$ bytes per particle. A mixture
+of $N$ liquids adds $8 N$ bytes in each of two buffers, 16 $N$ more. Snow has no `merge_wait_passes`, and it carries
+72 + 8 bytes more in each buffer. The ten common arrays are $8 + 24 + 24 + 24 + 72 + 8 + 8 + 8 + 1 + 1 = 178$ bytes,
+so snow has $178 + 80 = 258$ bytes in each of two buffers; with the same 49 bytes of try and grouping space that is
+$2 times 258 + 49 = 565$ bytes. A springy solid carries `springy_deformation` and `plate_side`, also 80 bytes more than
+the common arrays, and so has the same 565 bytes. Gas markers carry no extra array: 407 bytes. On the GPU a material
+that may be split and merged adds the 4 + 4 bytes of the count rule counts, 4 for each particle and 4 for each cell
+place, so one liquid takes 411 bytes for each particle and also 4 bytes for each cell place.
 
 #figure(
-  align(left, table(
-    columns: (auto, auto, auto, auto, auto),
-    align: (left, right, right, right, right),
-    table.hline(stroke: 0.6pt),
-    table.header([*Material*], [*Arrays, one buffer*], [*Both buffers*], [*Try and grouping*], [*Per particle*]),
-    table.hline(stroke: 0.4pt),
-    [one liquid], [179], [358], [49], [407],
-    [mixture of N liquids], [179 + 8 N], [358 + 16 N], [49], [407 + 16 N],
-    [snow], [258], [516], [49], [565],
-    [snow that can be cut], [266], [532], [49], [581],
-    [springy solid with `plate_side`], [258], [516], [49], [565],
-    [gas markers], [179], [358], [49], [407],
-    table.hline(stroke: 0.6pt),
-  )),
+  align(left, {
+    set par(justify: false)
+    table(
+      columns: (auto, auto, auto, auto, auto),
+      align: (left, right, right, right, right),
+      table.hline(stroke: 0.6pt),
+      table.header([*Material*], [*Arrays, one buffer*], [*Both buffers*], [*Try and grouping*], [*Per particle*]),
+      table.hline(stroke: 0.4pt),
+      [one liquid], [179], [358], [49], [407],
+      [mixture of N liquids], [179 + 8 N], [358 + 16 N], [49], [407 + 16 N],
+      [snow], [258], [516], [49], [565],
+      [snow that can be cut], [266], [532], [49], [581],
+      [springy solid with `plate_side`], [258], [516], [49], [565],
+      [gas markers], [179], [358], [49], [407],
+      table.hline(stroke: 0.6pt),
+    )
+  }),
   caption: [Bytes per particle at `max_particle_count`, from the entries of @tab-particle-memory. "Try and grouping" is
     24 + 1 for `velocity.for_this_step` and the removal mark, and 8 + 4 + 4 + 8 for the grouping. The waiting list and
-    the lines per cell block are not included.],
+    the lines per cell block are not included, and neither are the GPU's count rule counts: 4 more bytes per particle
+    (and 4 per cell place) for a material that may be split and merged.],
 ) <tab-particle-memory-sums>
 
 A batched run counts these entries twice: once for the whole particles in CPU memory, at `max_particle_count`, and once
@@ -3215,8 +3235,8 @@ for the loaded particles, at the batch plan's loaded limit (@sec-particle-copies
 
 == Identity and order <sec-grouping>
 
-A particle's `id` is given once, from the counter `next_particle_id`, and is never used again. A particle split in two
-or merged with another gets new ids. `time` and `state_version` change only when a try is committed; `grouping_version`
+A particle's `id` is given once, from the counter `next_particle_id`, and is never used again. A child of a split
+and a merged particle get new ids. `time` and `state_version` change only when a try is committed; `grouping_version`
 changes when the commit carried a regrouping. `next_particle_id` advances inside a try and is committed or dropped with
 it.
 
@@ -3227,24 +3247,27 @@ index. Anything that must survive a regrouping keeps the `id`.
 *Grouping.* The transfer needs the particles of one cell together, and a first particle for every cell. So the
 particles of a material are kept in groups, one group per cell block, in the order of the grid's blocks. Inside a group
 they follow the order of the cell places of the block (the place index of @sec-cell-blocks), and inside a cell place
-they follow the id. Wang et al. [5] group particles by block on the GPU in the same way. The order key of a particle is
+they follow the id. Wang et al. [5] also group particles by block on the GPU. The order key of a particle is
 the pair (the cell place of the active cell that holds it, its `id`). The key is unique, so the order does not depend on
 which method makes it.
 
 Two arrays make the groups readable. `group_begin` holds, for each cell block, the index of the first particle of its
-group, plus one entry at the end that is the count; so the group of block $b$ is `[group_begin[b], group_begin[b + 1])`.
-`cell_begin` holds, for each of the 64 cell places of each block, the index of the first particle of that cell.
-Particles of one cell place are then the run from its `cell_begin` to the next. After grouping, `position_when_grouped`
+group, plus one entry at the end that is the end of the last group; so the group of block $b$ is
+`[group_begin[b], group_begin[b + 1])`. `cell_begin` holds, for each of the 64 cell places of each block, the offset
+of the first particle of that cell place, counted from the start of its block's group, `group_begin[b]`. Particles of
+one cell place are then the run from its `cell_begin` to the next place's, and the last place of a block ends where the
+group ends. After grouping, `position_when_grouped`
 is set to `position`, so a later check can tell how far a particle has moved since (@fig-grouping).
 
 #figure(
   particle-grouping-figure(),
   placement: auto,
   caption: [Six particles before and after grouping, on the grid of three blocks: block 0 and block 1 are blocks of
-    size level 0 cells, block 2 holds the eight children of the size-level-1 cells of one split cell (the cell at
-    $x$ from 4 to 5). The particles were added in the order of ids 1 to 6. Grouping gives the order block 0
-    (ids 2, 4, 6), block 1 (id 1), block 2 (ids 3, 5), so every particle but one has another index and none has
-    another id. Inside block 0, ids 2 and 4 share the cell at $x$ from 0 to 1, and id 6 is in the next cell.],
+    size level 0 cells, block 2 holds the eight size-level-1 cells of one split cell (the cell at $x$ from 4 to
+    5). The particles were added in the order of ids 1 to 6; before the grouping the index of a particle is its place
+    in the waiting list. Grouping gives the order block 0 (ids 2, 4, 6), block 1 (id 1), block 2 (ids 3, 5), so every
+    particle has another index and none has another id. Inside block 0, ids 2 and 4 share the cell at $x$ from 0 to 1,
+    and id 6 is in the next cell.],
 ) <fig-grouping>
 
 #procedure(
@@ -3253,7 +3276,7 @@ is set to `position`, so a later check can tell how far a particle has moved sin
   breakable: true,
   inputs: [the grid's tables; the material's grouped particles, then its waiting particles; the removal mark of every
     grouped particle; the working buffers of the storage.],
-  outputs: [every array of the material in the other buffers, in the new order; `position_when_grouped`; `group_begin`
+  outputs: [every array of the material in the try's buffers, in the new order; `position_when_grouped`; `group_begin`
     and `cell_begin`; the grid version the groups belong to.],
   fails: [the grid has more blocks than `max_cell_blocks` (`kTooManyParticles`, the magnitude is the block count); a
     kept particle is outside the grid (`kOutsideGrid`, the lowest id).],
@@ -3267,13 +3290,14 @@ is set to `position`, so a later check can tell how far a particle has moved sin
     (`kNoIndex`) is `kOutsideGrid`; the lowest such id is reported. The key of the particle is the
     `CellPlaceIndex` of the cell.]),
   ([Order], [Two passes of `BuildStableOrder` (@proc-stable-order), with the order buffers of the storage: first by
-    `id`, then by the key, with the first order as `previous_order`. Equal keys then stay in id order, and the dropped
+    `id`, then by the key, with the first order as `previous_order`. The key is the major order and the `id` the
+    minor one, because the second pass is stable: equal keys stay in id order, and the dropped
     particles, with the greatest key, come last.]),
   ([Move], [An array whose newest values are committed is gathered into its other buffer in the new order. An array
     already changed in this try (a second grouping in one try) is gathered in place: each 8-byte part of an element
     (the element itself for a byte array) is gathered into a working array of 8 bytes per particle and written back.
     A committed buffer is never written.]),
-  ([Mark], [`position_when_grouped` is `position`. `group_begin` and `cell_begin` are filled from the sorted keys.
+  ([Mark], [`position_when_grouped` is `position`. `group_begin` and `cell_begin` are filled from the ordered keys.
     The grid version is recorded, and the waiting list is empty.]),
   closing: [After this, the arrays are a permutation of the kept and the waiting particles without the dropped ones.
     Particle $i$ lies in the group of block $b$ exactly when the block of its cell is $b$, and in the run of cell
@@ -3306,7 +3330,9 @@ the committed values. A try is a set of changes made in the other buffers, and i
 + The first `BuildFieldsToChange` that names an array points its `write` at the other buffer and its `read` at the
   committed one. Later changes of that array in the same try read and write the try's buffer, so `read` and `write`
   are the same. This is safe because a stage visits one particle at a time and reads that particle's own values before
-  it writes them, so changing in place gives the same bytes. `velocity.for_this_step` has one buffer: it is made and
+  it writes them, so changing in place gives the same bytes. The grouping is not such a stage: it moves particles to
+  other indexes, so it gathers through a working array (@proc-group-particles). `velocity.for_this_step` has one
+  buffer: it is made and
   used inside one try.
 + After a failed stage the try's arrays are unspecified, and the try can only be rejected.
 + `CommitTry` checks that each changed array was written for all cell blocks, then makes the try's buffers the committed
@@ -3323,9 +3349,10 @@ try's buffer. If only some were written, the committed values of the blocks not 
 try's buffer, one copy for each run of blocks, and then both are the try's buffer. The range is then marked written.
 `velocity.for_this_step` has one buffer, so its `read` is null unless every block of the range was written.
 
-Contact is the first stage that meets this rule. `contact::MoveParticles` accepts a moved position that is the same
-pointer as its start position, and a velocity for the next step that is the same pointer as the committed one; any
-other overlap is still `kBadInput`. The step passes them so in every step, because `MixParticleVelocity` writes the
+Contact meets this rule too. `contact::MoveParticles` accepts a moved position that is the same pointer as its start
+position, and a velocity for the next step that is the same pointer as the velocity it reads, which is the try's
+buffer; any other overlap is still `kBadInput`. The step passes them so in every step, because `MixParticleVelocity`
+writes the
 velocity that the contact call then reads and writes.
 
 *Removal marks.* A try also has one byte for every grouped particle: 0 for kept, `1 + RemoveReason` for removed, and
@@ -3334,17 +3361,18 @@ velocity that the contact call then reads and writes.
 #procedure(
   [`CommitTry`, the try becomes the committed state],
   <proc-commit-try>,
-  inputs: [the try, with the written marks of every cell block; the new `time`.],
+  inputs: [the try, with the written marks of every cell block; `committed_time`, the new `time`.],
   outputs: [the committed buffers of every changed array; `time`; `state_version`; `grouping_version` when the commit
     carried a regrouping.],
-  fails: [a changed array was not written for all cell blocks (`kArrayPartlyWritten`); nothing changes.],
-  ([Check], [For every array the try changed, every cell block has the array in its written marks. A
-  `ReadParticleGroups`
-    of a range counts as a write of its blocks (@sec-particle-copies). Any other array is `kArrayPartlyWritten`, and the
-    committed state is as before.]),
+  fails: [a changed array was not written for all cell blocks (`kArrayPartlyWritten`); nothing changes and the try is
+    dropped.],
+  ([Check], [A changed array must be in the written marks of every cell block. A `ReadParticleGroups` of a range
+    counts as a write of its blocks (@sec-particle-copies). A changed array that some cell block lacks is
+    `kArrayPartlyWritten`, and the committed state is as before. An array no stage changed is never a failure.]),
   ([Flip], [For every changed array, the try's buffer becomes the committed buffer. An array no stage changed keeps its
     buffers. The written marks are forgotten.]),
-  ([Label], [Set `time`. Add one to `state_version`. If the try carried a grouping, change `grouping_version`.
+  ([Label], [Set `time` to `committed_time`. Add one to `state_version`. If the try carried a grouping, change
+  `grouping_version`.
     `next_particle_id` stays as the try left it.]),
   closing: [Nothing is copied: the commit only changes which buffer is the committed one. A rejected try
     (`RejectTry`) forgets the written marks and leaves everything else as it was before `BuildTry`.],
@@ -3665,7 +3693,7 @@ where $C$ is the fitted velocity change and $bold(o)$ the particle's offset from
 seeding and refill count, the eight particles sit at the centres of the cell eighths in the order 0, 7, 1, 6, 2, 5, 3,
 4,
 and for a volume ratio of 1 and a current volume of $w^3$ each has a `rest_volume` of $(w \/ 2)^3$. Ferstl et al. [17]
-keep particles only near the surface and refill them in the same way.
+keep particles only near the surface and also refill them.
 
 `RemoveParticles` marks particles by index with their `RemoveReason`; the removal mark of each is set in the try. They
 stay readable until the next grouping drops them, and the call returns their amounts so that the caller's ledger can say
@@ -3693,15 +3721,14 @@ GPU. A loaded try is built over a grid piece: a range of blocks and its border b
 
 + `WriteParticleGroups` copies, block by block of the piece, the whole try's group of the matching whole-grid block,
   every carried array. For a piece on the GPU it first reads the block origin of each loaded block,
-  `block_in_whole_grid`,
-  back once (4 bytes per block). Inside a block the order is the whole try's order, so `cell_begin` is copied unchanged
-  and
-  `group_begin` is the running sum of the block counts. Particle $i$ of loaded block $b$ is particle
+  `block_in_whole_grid`, back once (4 bytes per block). Inside a block the order is the whole try's order, so
+  `cell_begin`, which counts from the start of its block's group, is copied unchanged and `group_begin` is the running
+  sum of the block counts. Particle $i$ of loaded block $b$ is particle
   `group_begin_whole[block_in_whole_grid[b]]` + ($i$ − `group_begin_loaded[b]`) of the whole try.
 + Stages change the loaded try through `BuildFieldsToChange` as in a run of one piece. `RemoveParticles` marks
-particles.
-  No stage adds particles to a loaded try or regroups it; the stages that add, choose the active cells and resize the
-  cells run on the whole state on the CPU. `ReadParticleGroups` returns `kGroupingStale` for a loaded try that was.
+  particles. No stage adds particles to a loaded try or regroups it; the stages that add, choose the active cells and
+  resize the cells run on the whole state on the CPU. `ReadParticleGroups` returns `kGroupingStale` for a loaded try
+  that was added to or regrouped.
 + `ReadParticleGroups` copies the named arrays of the range's blocks back into the whole try's write buffers (the first
   copy of an array points it at the try's buffer), carries the removal marks of the range's particles, and records the
   blocks as written. Border blocks are not copied back: the batch that owns them computes the same bytes.
