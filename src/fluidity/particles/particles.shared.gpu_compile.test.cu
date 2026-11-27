@@ -1,0 +1,54 @@
+// Proves that the shared headers particles/particle_fields.h and particles/particles_error.h compile as GPU code:
+// label no_gpu.
+//
+// The GPU function below is never launched. Compiling it in the CUDA container makes the CUDA compiler generate GPU
+// code for the size level functions of particle_fields.h and for ParticleFields, ArrayToChange,
+// ParticleFieldsToChange, ParticleAmounts, ParticlesFailure, CountRule and ExtraFields read and written by GPU code.
+// The CUDA compiler generates GPU code for a shared function only where GPU code calls it, so each function is called
+// here once. A shared function that calls a CPU-only function fails to compile in the CUDA container. That compile is
+// the proof; the test only takes the function's address, which needs no GPU.
+
+#include <gtest/gtest.h>
+
+#include <cstddef>
+#include <cstdint>
+
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/particles/particle_fields.h"
+#include "fluidity/particles/particles_error.h"
+
+namespace fluidity::particles {
+namespace {
+
+// Reads the arrays of `fields`, writes its size level conversions, a failure and the amounts to `results`.
+__global__ void ComputeWithEverySharedParticlesFunction(
+    const ParticleFields fields,
+    ParticleFieldsToChange to_change,
+    ParticlesFailure* failure,
+    std::uint64_t* results
+) {
+  std::size_t result_index = 0;
+  const ParticleSizeLevel size_level = fields.size_level[0];
+  results[result_index++] = static_cast<std::uint64_t>(ToSizeLevel(size_level));
+  results[result_index++] = static_cast<std::uint64_t>(ToParticleSizeLevel(grid::SizeLevel{3}));
+  results[result_index++] = static_cast<std::uint64_t>(ComputeSmallerSizeLevel(size_level));
+  results[result_index++] = static_cast<std::uint64_t>(ComputeBiggerSizeLevel(size_level));
+  results[result_index++] = fields.id[0] + (fields.flags[0] & kCarriesFittedChange) + kMaxIngredientCount;
+  to_change.position.write[0] = to_change.position.read[0];
+  to_change.velocity.for_next_step.write[0] = to_change.velocity.for_this_step.read[0];
+  const ExtraFields extra_fields = {.has_plate_side = true};
+  const CountRule count_rule = CountRule::kKeepsItsCount;
+  failure->error = extra_fields.has_plate_side && count_rule == CountRule::kKeepsItsCount
+      ? ParticlesError::kInternalFault
+      : ParticlesError::kNone;
+  failure->particle_id = fields.id[0];
+  failure->magnitude = ParticleAmounts{.mass = fields.mass[0]}.mass;
+}
+
+TEST(ComputeWithEverySharedParticlesFunction, BuiltForTheGpu_HasAnAddress) {
+  const auto function_address = &ComputeWithEverySharedParticlesFunction;
+  EXPECT_NE(function_address, nullptr);
+}
+
+}  // namespace
+}  // namespace fluidity::particles

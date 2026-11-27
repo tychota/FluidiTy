@@ -76,6 +76,7 @@ endif()
 add_subdirectory(src/fluidity/base)
 add_subdirectory(src/fluidity/contact)
 add_subdirectory(src/fluidity/grid)
+add_subdirectory(src/fluidity/particles)
 # Functional tests, after the modules: they link the test libraries that the modules build.
 add_subdirectory(tests)
 
