@@ -5,10 +5,11 @@
 //
 // Idea: a test of grouping, of the size rule or of a stage needs a grid whose cells it can name and particles whose
 //   cell it knows. Every grid here lives in one frame: origin {0,0,0}, biggest cells 1 m wide, 3 size levels (cell
-//   widths 1, 0.5 and 0.25 m), and size-level-0 cells x 0..15, y 0..7, z 0..7, so the room is 144 cell blocks. A named
-//   set is a short list of particles at positions written by hand, and the tests find the cell of each one with
-//   FindCellAt, so the cell the text names is checked, not assumed. Random numbers come from SplitMix64, whose output
-//   the integer arithmetic fixes, so every machine draws the same cloud.
+//   widths 1, 0.5 and 0.25 m), and size-level-0 cells x 0..15, y 0..7, z 0..7. Every grid is built with room for 144
+//   cell blocks, which is the count of the cascade grid of step 0, the largest one. A named set is a short list of
+//   particles at positions written by hand, and the tests find the cell of each one with FindCellAt, so the cell the
+//   text names is checked, not assumed. Random numbers come from SplitMix64, whose output the integer arithmetic
+//   fixes, so every machine draws the same cloud.
 //   Example: the grid of three blocks has the size-level-0 cells x 0..7, y 0..3, z 0..3, with the big cell {4,0,0}
 //   split into 8 size-level-1 cells. The six particles on it, added at {5.5,0.5,0.5}, {0.5,0.5,0.5},
 //   {4.25,0.25,0.25}, {0.6,0.4,0.5}, {4.75,0.25,0.25} and {1.5,0.5,0.5}, have the ids 1 to 6. Grouped by block they
@@ -148,8 +149,8 @@ inline constexpr std::size_t kSixOnThreeBlocksCount = 6;
 
 // Six liquid particles on the grid of three blocks, with ids 1 to 6 in the order they are listed: at {5.5,0.5,0.5},
 // {0.5,0.5,0.5}, {4.25,0.25,0.25}, {0.6,0.4,0.5}, {4.75,0.25,0.25} and {1.5,0.5,0.5}. Each has the size level of its
-// cell (the second, fourth and sixth of size level 0 and the others, in the 8 small cells, of size level 1), the
-// mass and the rest volume of its cell at density 1 kg per m3, volume ratio 1, and zero velocity and fitted
+// cell (the first, second, fourth and sixth of size level 0; the third and fifth, in the 8 small cells, of size level
+// 1), the mass and the rest volume of its cell at density 1 kg per m3, volume ratio 1, and zero velocity and fitted
 // velocity change.
 std::vector<TestParticle> BuildSixOnThreeBlocks();
 
@@ -185,8 +186,9 @@ std::vector<TestParticle> BuildCloud(const grid::GridTables& centre_split_tables
 // The chosen cells are, in the test frame: size-level-1 cells {8,6,6} (beside a block side) and {4,6,6} (beside a size
 // change) of the centre-split grid; {24,6,6} and {20,6,6} the same for the far-split grid; size-level-2 cells
 // {16,12,12} and {8,12,12} the same for step 0 of the cascade; and, for the grid of three blocks, the size-level-0 cell
-// {4,1,1} (beside a block side) and the size-level-1 cell {8,1,1} (beside a size change). Example: the cell {8,6,6} of
-// size level 1 has its low corner at {4,3,3} m; its x side centre is {4,3.25,3.25}, and
+// {4,1,1} (beside a block side) and the size-level-1 cell {8,1,1} (beside a size change). The three-block cell {4,1,1}
+// is also active in the centre-split and far-split grids, so those two give 30 positions, not 20. Example: the cell
+// {8,6,6} of size level 1 has its low corner at {4,3,3} m; its x side centre is {4,3.25,3.25}, and
 //   the step below that is {nextafter(4,0),3.25,3.25}, which lies in the cell {7,6,6}.
 // The corner is stepped below on each of the three axes in turn, one position per axis. A chosen cell that is not
 // active in the grid is left out, so a grid gives 10 positions for each chosen cell it holds.

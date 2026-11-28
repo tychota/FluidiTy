@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <set>
 #include <tuple>
 #include <vector>
@@ -164,24 +165,6 @@ TEST(BuildFarSplitGrid, Built_Has24BlocksAndTheSplitCells) {
   CheckIsInCell(tables, {.x = 13.75, .y = 5.75, .z = 5.75}, 1, {.x = 27, .y = 11, .z = 11});
   CheckIsInCell(tables, {.x = 9.5, .y = 3.5, .z = 3.5}, 0, {.x = 9, .y = 3, .z = 3});
   CheckIsInCell(tables, {.x = 3.5, .y = 3.5, .z = 3.5}, 0, {.x = 3, .y = 3, .z = 3});
-}
-
-TEST(BuildCascadeGrid, StepA_Has144BlocksOf16And64And64) {
-  const auto built = BuildCascadeGrid(0, kVersion, RunOn::kCpu);
-  ASSERT_TRUE(built.has_value());
-  const grid::GridTables tables = built->grid.tables(RunOn::kCpu);
-  EXPECT_EQ(tables.block_count, 144U);
-  EXPECT_EQ(tables.block_count, kTestGridCellBlocks);
-  EXPECT_EQ(ComputeBlockCountsPerSizeLevel(tables), (std::array<std::uint32_t, 3>{16, 64, 64}));
-  // 1024 - 216 big cells, 216 x 8 - 64 x 8 cells of size level 1, 64 x 64 cells of size level 2.
-  EXPECT_EQ(built->grid.counts().active_cells_per_size_level[0], 808U);
-  EXPECT_EQ(built->grid.counts().active_cells_per_size_level[1], 1216U);
-  EXPECT_EQ(built->grid.counts().active_cells_per_size_level[2], 4096U);
-  CheckBlocksInFixedOrder(tables);
-  CheckIsInCell(tables, {.x = 0.5, .y = 3.5, .z = 3.5}, 0, {.x = 0, .y = 3, .z = 3});
-  CheckIsInCell(tables, {.x = 1.25, .y = 3.25, .z = 3.25}, 1, {.x = 2, .y = 6, .z = 6});
-  CheckIsInCell(tables, {.x = 2.125, .y = 3.125, .z = 3.125}, 2, {.x = 8, .y = 12, .z = 12});
-  CheckIsInCell(tables, {.x = 6.25, .y = 3.25, .z = 3.25}, 1, {.x = 12, .y = 6, .z = 6});
 }
 
 TEST(BuildCascadeGrid, StepB_Has80BlocksOf16And64) {
@@ -519,16 +502,67 @@ bool ComputeIsInOwnCell(std::size_t index) {
   return index == 0 || index % 3 == 1;
 }
 
-// Counts the positions of the groups of 10 whose cell is not the one the text says: in the cell of its group for the
-// corner and the side centres, in another cell for the six stepped ones.
+// The point one std::nextafter step below `point` on the axis (0 x, 1 y, 2 z); the other axes are unchanged.
+Vec3 ComputeStepBelowOnAxis(Vec3 point, std::size_t axis) {
+  constexpr double kLowest = -std::numeric_limits<double>::infinity();
+  Vec3 stepped = point;
+  if (axis == 0) {
+    stepped.x = std::nextafter(point.x, kLowest);
+  } else if (axis == 1) {
+    stepped.y = std::nextafter(point.y, kLowest);
+  } else {
+    stepped.z = std::nextafter(point.z, kLowest);
+  }
+  return stepped;
+}
+
+// The 10 positions the text of BuildSideAndStepPositions promises for a cell with low corner `low_corner` and width
+// `cell_width`: the corner; then for x, y and z in turn the centre of the low side on that axis, the corner stepped
+// below on that axis only, and the side centre stepped below on that axis only.
+std::array<Vec3, 10> BuildExpectedGroup(Vec3 low_corner, double cell_width) {
+  const double half_width = cell_width / 2;
+  const std::array<Vec3, 3> side_centres = {
+      Vec3{.x = low_corner.x, .y = low_corner.y + half_width, .z = low_corner.z + half_width},
+      Vec3{.x = low_corner.x + half_width, .y = low_corner.y, .z = low_corner.z + half_width},
+      Vec3{.x = low_corner.x + half_width, .y = low_corner.y + half_width, .z = low_corner.z},
+  };
+  std::array<Vec3, 10> group{};
+  group[0] = low_corner;
+  for (std::size_t axis = 0; axis < 3; ++axis) {
+    const auto first = (3 * axis) + 1;
+    group[first] = side_centres[axis];
+    group[first + 1] = ComputeStepBelowOnAxis(low_corner, axis);
+    group[first + 2] = ComputeStepBelowOnAxis(side_centres[axis], axis);
+  }
+  return group;
+}
+
+// Counts the positions of the groups of 10 that are not what the text says. The cell of a group is the cell that holds
+// its first position; the position must equal, bit for bit, the corner, side centre or one-step-below value computed
+// from that cell's low corner and width, and it must lie in the cell of its group for the corner and the side
+// centres and in another cell for the six stepped ones.
 int ComputeWrongPositionCount(const grid::GridTables& tables, const std::vector<Vec3>& positions) {
   int wrong_count = 0;
   for (std::size_t group = 0; group < positions.size() / 10; ++group) {
     const FoundCell own = FindCell(tables, positions[group * 10]);
+    if (!own.is_found) {
+      wrong_count += 10;
+      continue;
+    }
+    const double cell_width = grid::ComputeCellWidth(tables.frame, static_cast<grid::SizeLevel>(own.cell_size_level));
+    const Vec3 low_corner = {
+        .x = tables.frame.origin.x + (static_cast<double>(own.cell_coord.x) * cell_width),
+        .y = tables.frame.origin.y + (static_cast<double>(own.cell_coord.y) * cell_width),
+        .z = tables.frame.origin.z + (static_cast<double>(own.cell_coord.z) * cell_width),
+    };
+    const std::array<Vec3, 10> expected = BuildExpectedGroup(low_corner, cell_width);
     for (std::size_t index = 0; index < 10; ++index) {
-      const FoundCell found = FindCell(tables, positions[(group * 10) + index]);
-      const bool is_right = found.is_found && ComputeIsSameCell(found, own) == ComputeIsInOwnCell(index);
-      wrong_count += is_right ? 0 : 1;
+      const Vec3 position = positions[(group * 10) + index];
+      const FoundCell found = FindCell(tables, position);
+      const bool is_expected_value =
+          position.x == expected[index].x && position.y == expected[index].y && position.z == expected[index].z;
+      const bool is_right_cell = found.is_found && ComputeIsSameCell(found, own) == ComputeIsInOwnCell(index);
+      wrong_count += (is_expected_value && is_right_cell) ? 0 : 1;
     }
   }
   return wrong_count;
@@ -577,20 +611,6 @@ TEST(BuildSideAndStepPositions, FarSplitGrid_HasThreeChosenCellsOfTenPositions) 
   EXPECT_EQ(positions[0].x, 12.0);
   EXPECT_EQ(positions[10].x, 10.0);
   CheckIsInCell(tables, positions[13], 0, {.x = 9, .y = 3, .z = 3});
-}
-
-TEST(BuildSideAndStepPositions, CascadeStepA_HasTwoChosenCellsOfTenPositions) {
-  const auto built = BuildCascadeGrid(0, kVersion, RunOn::kCpu);
-  ASSERT_TRUE(built.has_value());
-  const grid::GridTables tables = built->grid.tables(RunOn::kCpu);
-  const std::vector<Vec3> positions = BuildSideAndStepPositions(*built);
-  ASSERT_EQ(positions.size(), 20U);
-  EXPECT_EQ(ComputeWrongPositionCount(tables, positions), 0);
-  // The cell {16,12,12} of size level 2: low corner {4,3,3}. The cell {8,12,12}: low corner {2,3,3}; below its x side
-  // is the size-level-1 cell {3,6,6}.
-  EXPECT_EQ(positions[0].x, 4.0);
-  EXPECT_EQ(positions[10].x, 2.0);
-  CheckIsInCell(tables, positions[13], 1, {.x = 3, .y = 6, .z = 6});
 }
 
 TEST(BuildSideAndStepPositions, ThreeBlockGrid_HasTwoChosenCellsOfTenPositions) {

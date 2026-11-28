@@ -30,3 +30,15 @@ fluidity_add_test(
   fluidity_base_testing
   fluidity_particles_test_support
 )
+
+fluidity_add_test(
+  cascade_step_a_grid_and_positions_functional_test
+  SOURCES
+  cascade_step_a_grid_and_positions.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_particles_test_support
+)
