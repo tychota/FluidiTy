@@ -104,7 +104,8 @@ The steps, in order:
           the step then prints the first such block as `FAIL paper: page <n>: <block> is <size>, and the text area is
           <size>` and the number of others, and the log lists them all.
   proof   build the Lean project of proofs/ (`lake build`),
-          check the module Fluidity.Merge again with the independent checker `leanchecker`, and print the axioms of the
+          replay the declarations of Fluidity.Merge with the independent checker `leanchecker` (apart from the
+          elaborator; imported modules are read from their .olean files), and print the axioms of the
           two theorems of the merge proof: only propext, Classical.choice and Quot.sound are allowed, so a `sorry`
           (which is the axiom sorryAx) fails. `lake` and
           `leanchecker` come from elan (~/.elan/bin) and must be on PATH; without `lake` the step prints
@@ -235,7 +236,7 @@ PROOF_THEOREMS = ("merge_preserves_moments_and_bounds_energy", "merge_preserves_
 # The axioms Lean itself relies on; a proof that needs another one, or `sorryAx`, is not a proof.
 PROOF_ALLOWED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 _AXIOM_LINE = re.compile(
-    r"^'(?P<name>[^']+)' (?:does not depend on any axioms|depends on axioms: \[(?P<axioms>[^\]]*)\])$"
+    r"'(?P<name>[^']+)' (?:does not depend on any axioms|depends on axioms: \[(?P<axioms>[^\]]*)\])"
 )
 # The commits a push would send, for the message step.
 UNPUSHED_RANGE = "@{upstream}..HEAD"
@@ -1200,7 +1201,8 @@ class Gate:
         built_outcome = self.log_outcome("proof", ["lake", "build"], built)
         if not built_outcome.passed:
             return built_outcome
-        # The checker replays the module and every module it imports in its own kernel, apart from the one of `lake`.
+        # The checker replays the declarations of the module in Lean's trusted core, apart from the elaborator.
+        # The modules it imports are read from their .olean files, not replayed.
         checked = self.command("proof", ["lake", "env", "leanchecker", PROOF_MODULE], PROOF_DIRECTORY)
         if not checked.passed:
             return checked
@@ -1400,10 +1402,8 @@ class Gate:
 def proof_axiom_outcome(output: str) -> Outcome:
     """Reads the `#print axioms` lines of the two merge theorems: each must be listed, with allowed axioms only."""
     found: dict[str, set[str]] = {}
-    for line in output.splitlines():
-        matched = _AXIOM_LINE.match(line.strip())
-        if matched is None:
-            continue
+    # Lean wraps long lines, so the words are joined with single spaces before the entries are matched.
+    for matched in _AXIOM_LINE.finditer(" ".join(output.split())):
         axioms = matched.group("axioms")
         found[matched.group("name")] = {name.strip() for name in axioms.split(",") if name.strip()} if axioms else set()
     for name in PROOF_THEOREMS:

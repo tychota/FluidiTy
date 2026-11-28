@@ -16,8 +16,9 @@ single quadratic spread `spread(width) = width^2 / 4` for every axis and every v
 * `merge_preserves_volume_inventories`: the merged rest volume, volume ratio and ingredient fractions keep the rest
   volume, the current volume and each ingredient volume.
 
-The proof is over exact real numbers. It does not cover floating-point rounding: the gate of the code covers that
-with `kMergeGapFloor` and the unit tests.
+The proof is over exact real numbers. It does not cover floating-point rounding: the merge test of the code
+(`gap > kMergeGapFloor`) covers that, with the unit tests. The proof uses absolute positions and velocities where the
+code works relative to the first particle, which gives the same result in exact arithmetic.
 -/
 
 open scoped BigOperators
@@ -238,7 +239,7 @@ private theorem fitted_change_balance {n : ℕ} (smallWidth : ℝ) (widthPositiv
 
 /-- One velocity component: the merged particle's fitted energy is at most the children's centered kinetic energy
 plus their fitted energy, when the gap is positive. -/
-private theorem row_energy_bound {n : ℕ} (smallWidth : ℝ) (widthPositive : 0 < smallWidth)
+private theorem component_energy_bound {n : ℕ} (smallWidth : ℝ) (widthPositive : 0 < smallWidth)
     (mass : Fin n → ℝ) (massPositive : ∀ i, 0 < mass i) (massSumPositive : 0 < ∑ i, mass i)
     (position velocity : Fin n → Vec3) (change : Fin n → Mat3)
     (gapPositive : 0 < mergeGap smallWidth mass position) (a : Fin 3) :
@@ -356,13 +357,13 @@ theorem merge_preserves_moments_and_bounds_energy {n : ℕ} (nonempty : 0 < n) (
         simp_rw [expand, Finset.sum_add_distrib, ← Finset.mul_sum]
         rw [← Finset.sum_mul, centeredPosition, centeredVelocity, balance]
         ring
-  · have rowSum : (∑ i, mass i) * spread (2 * smallWidth) *
+  · have componentSum : (∑ i, mass i) * spread (2 * smallWidth) *
           ∑ a, ∑ j, mergeFittedChange smallWidth mass position velocity change a j ^ 2 ≤
         ∑ a, (∑ i, mass i * (velocity i a - mergeMean mass velocity a) ^ 2 +
           spread smallWidth * ∑ i, mass i * ∑ j, change i a j ^ 2) := by
       rw [Finset.mul_sum]
       exact Finset.sum_le_sum fun a _ =>
-        row_energy_bound smallWidth widthPositive mass massPositive positive position velocity change gapPositive a
+        component_energy_bound smallWidth widthPositive mass massPositive positive position velocity change gapPositive a
     have swap (F : Fin n → Fin 3 → ℝ) : ∑ i, mass i * ∑ a, F i a = ∑ a, ∑ i, mass i * F i a := by
       simp_rw [Finset.mul_sum]
       exact Finset.sum_comm
@@ -383,10 +384,10 @@ theorem merge_preserves_moments_and_bounds_energy {n : ℕ} (nonempty : 0 < n) (
       rw [swap (fun i a => velocity i a ^ 2), swap (fun i a => ∑ j, change i a j ^ 2)]
     rw [children]
     unfold particleEnergy
-    rw [Finset.sum_add_distrib] at rowSum
-    rw [← Finset.mul_sum] at rowSum
+    rw [Finset.sum_add_distrib] at componentSum
+    rw [← Finset.mul_sum] at componentSum
     rw [squares]
-    nlinarith [rowSum]
+    nlinarith [componentSum]
 
 /-- Design 5.5. The merged rest volume, volume ratio and ingredient fractions keep the rest volume, the current
 volume and the volume of each ingredient. The fractions are weighted by current volumes `ratio * rest volume`, even

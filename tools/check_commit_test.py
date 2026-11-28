@@ -1830,6 +1830,31 @@ def test_axiom_beyond_the_three_fails_the_proof_audit():
     assert "myAxiom" in outcome.reason
 
 
+def test_sorry_axiom_fails_the_proof_audit_without_lake():
+    output = "".join(
+        f"'Fluidity.{name}' depends on axioms: [propext, sorryAx, Classical.choice, Quot.sound]\n"
+        for name in check_commit.PROOF_THEOREMS
+    )
+    outcome = check_commit.proof_axiom_outcome(output)
+    assert not outcome.passed
+    assert "sorryAx" in outcome.reason
+
+
+def test_wrapped_axiom_line_is_read_whole_by_the_proof_audit():
+    names = check_commit.PROOF_THEOREMS
+    wrapped = "".join(
+        f"'Fluidity.{name}' depends on axioms: [propext,\n  Classical.choice,\n  Quot.sound]\n" for name in names
+    )
+    assert check_commit.proof_axiom_outcome(wrapped).passed
+    wrapped_sorry = "".join(
+        f"'Fluidity.{name}' depends on axioms: [propext,\n  Classical.choice,\n  sorryAx,\n  Quot.sound]\n"
+        for name in names
+    )
+    outcome = check_commit.proof_axiom_outcome(wrapped_sorry)
+    assert not outcome.passed
+    assert "sorryAx" in outcome.reason
+
+
 def test_theorem_without_axiom_line_fails_the_proof_audit():
     outcome = check_commit.proof_axiom_outcome("")
     assert not outcome.passed

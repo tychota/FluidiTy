@@ -638,7 +638,8 @@ section 9 lists as open for a module, work on that name stops and the owner is a
     `<first author>`, is not a label. The compile also fails, naming the page, when a figure, a table, a code block or
     a display equation is wider than the text area or a figure is taller than it (`docs/method-paper/overflow_check.typ`).
   - `PASS proof`: `lake build` in `proofs/` builds the Lean project,
-    `leanchecker` checks the module `Fluidity.Merge` again in its own kernel, and the two theorems of the merge proof
+    `leanchecker` replays the declarations of `Fluidity.Merge` in Lean's own checker, apart from the elaborator (imports
+    are read from their `.olean` files), and the two theorems of the merge proof
     depend on no axiom beyond `propext`, `Classical.choice` and `Quot.sound` (a `sorry` is the axiom `sorryAx`). `lake` and `leanchecker` come from elan
     (`~/.elan/bin`); without `lake` the line reads `FAIL proof: lake is not installed`. The first run fetches Mathlib
     with `lake exe cache get` in `proofs/`. `--speed quick` leaves it out. The proof is over exact real numbers and
