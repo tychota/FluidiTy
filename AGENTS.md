@@ -530,7 +530,7 @@ section 9 lists as open for a module, work on that name stops and the owner is a
   commit.
 - Gate for every commit. The gate checks what will be committed, so the order is: stage (`git add`), run the gate
   from the repository root, `uv run python tools/check_commit.py`, then commit. Add `--only <step>` to run one
-  step: `format`, `rules`, `cpu`, `tidy`, `paper` or `cuda`. It prints one line per check, in this order.
+  step: `format`, `rules`, `cpu`, `tidy`, `paper`, `proof` or `cuda`. It prints one line per check, in this order.
   `--speed quick|commit|full` chooses how much runs:
   - `quick`, while working: format; rules; the test programs of the modules that changed built in the debug preset;
     their debug unit tests; tidy (the cache makes it check only what changed). A changed file differs from `HEAD` (staged or not) or is
@@ -553,7 +553,7 @@ section 9 lists as open for a module, work on that name stops and the owner is a
     `tests/<name>/` folder with no `src/fluidity/<name>/` folder stops the run (`FAIL cpu ...: changed files under
     tests/<name>/, which is not a module folder of src/fluidity/`), because no test would be selected. The gate
     prints `NOTE modules: <names>` (or `all`, or `none`) and `NOT RUN <step> (quick)` for the release build, the
-    paper and cuda, so a quick pass is never read as a full one. It never satisfies the commit rule: a quick run
+    paper, the proof and cuda, so a quick pass is never read as a full one. It never satisfies the commit rule: a quick run
     whose checks all passed exits with code 3, never 0, and prints `QUICK ONLY: not the commit gate` as its last
     line. A top-level build file is `CMakeLists.txt`, `CMakePresets.json`, `conanfile.py`, `conan.lock`,
     `pyproject.toml` or `uv.lock`. An untracked file counts as changed, but only with `--allow-dirty`, because the
@@ -637,6 +637,12 @@ section 9 lists as open for a module, work on that name stops and the owner is a
     `<fig-...>`, `<proc-...>`, `<eq-...>` or `<tab-...>` (`:` may replace `-`); other text in angle brackets, such as
     `<first author>`, is not a label. The compile also fails, naming the page, when a figure, a table, a code block or
     a display equation is wider than the text area or a figure is taller than it (`docs/method-paper/overflow_check.typ`).
+  - `PASS proof`: `lake build` in `proofs/` builds the Lean project,
+    `leanchecker` checks the module `Fluidity.Merge` again in its own kernel, and the two theorems of the merge proof
+    depend on no axiom beyond `propext`, `Classical.choice` and `Quot.sound` (a `sorry` is the axiom `sorryAx`). `lake` and `leanchecker` come from elan
+    (`~/.elan/bin`); without `lake` the line reads `FAIL proof: lake is not installed`. The first run fetches Mathlib
+    with `lake exe cache get` in `proofs/`. `--speed quick` leaves it out. The proof is over exact real numbers and
+    does not cover rounding.
   - `PASS cuda`: in the CUDA container (`tools/cuda-container/Dockerfile`), everything of the preset
     `linux-release-cuda` compiled and linked, every `.cu` file and the `gpu` tests included; clang-tidy reported
     nothing on the `.cc` files that only this build compiles (CMake lists them in `gpu_only_sources.txt`) and nothing

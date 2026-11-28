@@ -1,6 +1,7 @@
 """Tests for tools/check_commit.py. Every command goes to a fake `subprocess.run`, so nothing is built here."""
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -113,6 +114,11 @@ class FakeRun:
             self.tree_calls += 1
         if command[1:] == ["--version"] and Path(command[0]).name in self._versions:
             output = VERSION_TEXT[Path(command[0]).name].format(self._versions[Path(command[0]).name])
+        if command[:3] == ["lake", "env", "lean"]:
+            output = "".join(
+                f"'Fluidity.{name}' depends on axioms: [propext, Classical.choice, Quot.sound]\n"
+                for name in check_commit.PROOF_THEOREMS
+            )
         if command[:2] == ["docker", "run"]:
             output = "".join(f"compiled: {path}\n" for path in self._compiled)
         if command[0] == "ctest" and "--output-junit" in command:
@@ -159,6 +165,7 @@ def test_all_steps_pass_exits_zero(monkeypatch, capsys, repo):
         f"PASS cpu {RELEASE_PRESET}",
         "PASS tidy",
         "PASS paper",
+        "PASS proof",
         "PASS cuda",
     ]
 
@@ -221,6 +228,7 @@ def test_first_failure_is_reported_and_exit_is_nonzero(monkeypatch, capsys, repo
         f"NOT RUN cpu {RELEASE_PRESET}",
         "NOT RUN tidy",
         "NOT RUN paper",
+        "NOT RUN proof",
         "NOT RUN cuda",
     ]
 
@@ -609,6 +617,7 @@ ALL_STEP_LINES = [
     f"PASS cpu {RELEASE_PRESET}",
     "PASS tidy",
     "PASS paper",
+    "PASS proof",
     "PASS cuda",
 ]
 
@@ -716,6 +725,7 @@ def test_quick_runs_the_debug_tests_of_the_changed_modules_and_names_what_it_lef
         f"NOT RUN cpu {RELEASE_PRESET} (quick)",
         "PASS tidy",
         "NOT RUN paper (quick)",
+        "NOT RUN proof (quick)",
         "NOT RUN cuda (quick)",
         "QUICK ONLY: not the commit gate",
     ]
@@ -764,6 +774,7 @@ def test_a_failure_in_quick_still_says_what_it_left_out(monkeypatch, capsys, rep
         f"NOT RUN cpu {RELEASE_PRESET} (quick)",
         "NOT RUN tidy",
         "NOT RUN paper (quick)",
+        "NOT RUN proof (quick)",
         "NOT RUN cuda (quick)",
     ]
 
@@ -1778,3 +1789,81 @@ def test_another_typst_error_fails_the_paper_step_as_before(monkeypatch, capsys,
 def test_the_overflow_findings_are_read_only_from_whole_lines():
     output = "see page 1: x is 5 pt wide, and the text area is 300 pt\npage 7: table is 454 pt wide, and the text area is 300 pt\n"
     assert check_commit.block_overflow_findings(output) == ["page 7: table is 454 pt wide, and the text area is 300 pt"]
+
+
+def test_proof_step_is_listed_after_paper(monkeypatch, capsys, repo):
+    exit_code, lines = run_gate(monkeypatch, capsys, repo, FakeRun())
+    assert exit_code == 0
+    assert lines.index("PASS proof") == lines.index("PASS paper") + 1
+
+
+def test_proof_step_builds_checks_and_audits_in_the_proofs_folder(monkeypatch, capsys, repo):
+    fake = FakeRun()
+    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake, "--only", "proof")
+    assert exit_code == 0
+    assert lines == ["PASS proof"]
+    lake_commands = [command for command in fake.commands if command[0] == "lake"]
+    assert lake_commands[0] == ["lake", "build"]
+    assert lake_commands[1] == ["lake", "env", "leanchecker", "Fluidity.Merge"]
+    assert lake_commands[2][:3] == ["lake", "env", "lean"]
+
+
+def test_missing_lake_fails_the_proof_step(monkeypatch, capsys, repo):
+    exit_code, lines = run_gate(monkeypatch, capsys, repo, FakeRun(missing_programs=["lake"]), "--only", "proof")
+    assert exit_code == 1
+    assert lines == ["FAIL proof: lake is not installed"]
+
+
+def test_failing_leanchecker_fails_the_proof_step(monkeypatch, capsys, repo):
+    fake = FakeRun(failing=lambda command: "leanchecker" in command)
+    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake, "--only", "proof")
+    assert exit_code == 1
+    assert lines[0].startswith("FAIL proof: `lake env leanchecker")
+
+
+def test_axiom_beyond_the_three_fails_the_proof_audit():
+    output = "".join(
+        f"'Fluidity.{name}' depends on axioms: [propext, myAxiom]\n" for name in check_commit.PROOF_THEOREMS
+    )
+    outcome = check_commit.proof_axiom_outcome(output)
+    assert not outcome.passed
+    assert "myAxiom" in outcome.reason
+
+
+def test_theorem_without_axiom_line_fails_the_proof_audit():
+    outcome = check_commit.proof_axiom_outcome("")
+    assert not outcome.passed
+    assert "are not printed" in outcome.reason
+
+
+LEAN_PROJECT_LAKEFILE = 'name = "tiny"\ndefaultTargets = ["Fluidity"]\n\n[[lean_lib]]\nname = "Fluidity"\n'
+LEAN_TOOLCHAIN = "leanprover/lean4:v4.36.0\n"
+
+
+def write_tiny_lean_project(repo: Path, first_theorem_proof: str) -> None:
+    """A project of a few lines that has the module and the theorem names the proof step looks for."""
+    project = repo / "proofs"
+    (project / "Fluidity").mkdir(parents=True)
+    (project / "lakefile.toml").write_text(LEAN_PROJECT_LAKEFILE, encoding="utf-8")
+    (project / "lean-toolchain").write_text(LEAN_TOOLCHAIN, encoding="utf-8")
+    (project / "Fluidity.lean").write_text("import Fluidity.Merge\n", encoding="utf-8")
+    (project / "Fluidity" / "Merge.lean").write_text(
+        f"theorem Fluidity.merge_preserves_moments_and_bounds_energy : 1 = 1 := {first_theorem_proof}\n"
+        "theorem Fluidity.merge_preserves_volume_inventories : 1 = 1 := rfl\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.skipif(shutil.which("lake") is None, reason="lake is not installed")
+def test_sorry_fails_the_proof_step_on_a_real_project(repo):
+    write_tiny_lean_project(repo, "sorry")
+    outcome = check_commit.Gate(repo).check_proof()
+    assert not outcome.passed
+    assert "sorryAx" in outcome.reason
+
+
+@pytest.mark.skipif(shutil.which("lake") is None, reason="lake is not installed")
+def test_theorem_without_sorry_passes_the_proof_step_on_a_real_project(repo):
+    write_tiny_lean_project(repo, "rfl")
+    outcome = check_commit.Gate(repo).check_proof()
+    assert outcome.passed, outcome.reason

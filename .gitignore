@@ -9,3 +9,6 @@ docs/method-paper/**/*.pdf
 
 # Local working notes of the coding agents; never committed.
 .superpowers/
+
+# Lean build outputs and fetched packages.
+.lake/

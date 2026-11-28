@@ -1,6 +1,6 @@
 """Runs every check a commit must pass, in order, and prints one line per check.
 
-Usage: uv run python tools/check_commit.py [--speed quick|commit|full] [--only format|rules|message|cpu|tidy|paper|cuda]
+Usage: uv run python tools/check_commit.py [--speed quick|commit|full] [--only format|rules|message|cpu|tidy|paper|proof|cuda]
        [--allow-dirty] [--no-cache]
 
 The gate checks what will be committed. Before any step it reads `git status`: an untracked file or an unstaged
@@ -38,7 +38,7 @@ The speed (--speed, default commit):
           `NOTE conan and configure: not run (their files are unchanged)` says so. A run of Conan and the configure
           that passed stores the hash of the files as they were before it began, at every speed; one that failed
           removes it. A compiler or SDK
-          upgrade is not in the hash: run `--speed commit` to configure again. The release build, the paper and cuda are left out, each printed as
+          upgrade is not in the hash: run `--speed commit` to configure again. The release build, the paper, the proof and cuda are left out, each printed as
           `NOT RUN <step> (quick)`, so a quick pass is never read as a full one. An untracked file is a changed file,
           but the gate stops at `FAIL tree` for one unless --allow-dirty is given, so it selects modules only then.
           With --only, quick runs the named step in full (every module's unit and functional tests, both presets).
@@ -103,6 +103,13 @@ The steps, in order:
           figure is taller than it (docs/method-paper/overflow_check.typ says what it measures and what it cannot see);
           the step then prints the first such block as `FAIL paper: page <n>: <block> is <size>, and the text area is
           <size>` and the number of others, and the log lists them all.
+  proof   build the Lean project of proofs/ (`lake build`),
+          check the module Fluidity.Merge again with the independent checker `leanchecker`, and print the axioms of the
+          two theorems of the merge proof: only propext, Classical.choice and Quot.sound are allowed, so a `sorry`
+          (which is the axiom sorryAx) fails. `lake` and
+          `leanchecker` come from elan (~/.elan/bin) and must be on PATH; without `lake` the step prints
+          `FAIL proof: lake is not installed`. It is not in `quick`. The proof covers exact real numbers, not
+          rounding (design 5.5).
   cuda    build the CUDA image, then, inside a container, build everything of the preset linux-release-cuda, run
           clang-tidy over the .cc files that only the CUDA build compiles (the list CMake writes to
           gpu_only_sources.txt), run tools/run_tidy.py, with the same cache, over the host .cc files that name
@@ -145,7 +152,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-STEP_NAMES = ("format", "rules", "message", "cpu", "tidy", "paper", "cuda")
+STEP_NAMES = ("format", "rules", "message", "cpu", "tidy", "paper", "proof", "cuda")
 
 # The CUDA image, pinned by digest: tag 13.4.1-devel-ubuntu24.04, nvcc 13.4.59. It exists for linux/arm64 and
 # linux/amd64; container_platform() picks the one that runs without emulation here.
@@ -222,6 +229,14 @@ PAPER_DIRECTORY = Path("docs") / "method-paper"
 PAPER_TYPST_FILE = PAPER_DIRECTORY / "fluidity-method.typ"
 PAPER_PDF = Path("out") / "paper" / "fluidity-method.pdf"
 LOG_DIRECTORY = Path("out") / "check-commit"
+PROOF_DIRECTORY = Path("proofs")
+PROOF_MODULE = "Fluidity.Merge"
+PROOF_THEOREMS = ("merge_preserves_moments_and_bounds_energy", "merge_preserves_volume_inventories")
+# The axioms Lean itself relies on; a proof that needs another one, or `sorryAx`, is not a proof.
+PROOF_ALLOWED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+_AXIOM_LINE = re.compile(
+    r"^'(?P<name>[^']+)' (?:does not depend on any axioms|depends on axioms: \[(?P<axioms>[^\]]*)\])$"
+)
 # The commits a push would send, for the message step.
 UNPUSHED_RANGE = "@{upstream}..HEAD"
 # The doubtful lines of the commit being checked: the file the scan writes them to, and the command that lists them
@@ -600,17 +615,20 @@ class Gate:
         # The tree being checked, recorded by `record_tree` at the start: the index tree hash and the dirty paths.
         self.recorded_tree: tuple[str, tuple[str, ...]] | None = None
 
-    def command(self, log_name: str, arguments: Sequence[str]) -> Outcome:
-        """Runs one command from the repository root and adds its output to the step's log, which keeps the last run."""
-        return self.log_outcome(log_name, arguments, self.run_command(arguments))
+    def command(self, log_name: str, arguments: Sequence[str], folder: Path | None = None) -> Outcome:
+        """Runs one command from the repository root (or from `folder`, relative to it) and adds its output to the
+        step's log, which keeps the last run."""
+        return self.log_outcome(log_name, arguments, self.run_command(arguments, folder))
 
-    def run_command(self, arguments: Sequence[str]) -> subprocess.CompletedProcess[str] | None:
-        """Runs one command from the repository root, or returns None when the program is not on PATH. It writes no
-        log, so several can run at once."""
+    def run_command(
+        self, arguments: Sequence[str], folder: Path | None = None
+    ) -> subprocess.CompletedProcess[str] | None:
+        """Runs one command from the repository root (or from `folder`, relative to it), or returns None when the
+        program is not on PATH. It writes no log, so several can run at once."""
         try:
             return subprocess.run(
                 list(arguments),
-                cwd=self.repo_root,
+                cwd=self.repo_root if folder is None else self.repo_root / folder,
                 env=self.environment,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -1174,6 +1192,27 @@ class Gate:
         more = f" (and {len(missing) - 1} more)" if len(missing) > 1 else ""
         return Outcome(False, missing[0] + more)
 
+    def check_proof(self) -> Outcome:
+        """Builds the Lean project, checks the merge module with the independent checker, and audits the axioms."""
+        built = self.run_command(["lake", "build"], PROOF_DIRECTORY)
+        if built is None:
+            return Outcome(False, "lake is not installed")
+        built_outcome = self.log_outcome("proof", ["lake", "build"], built)
+        if not built_outcome.passed:
+            return built_outcome
+        # The checker replays the module and every module it imports in its own kernel, apart from the one of `lake`.
+        checked = self.command("proof", ["lake", "env", "leanchecker", PROOF_MODULE], PROOF_DIRECTORY)
+        if not checked.passed:
+            return checked
+        audit_path = self.repo_root / LOG_DIRECTORY / "proof_axioms.lean"
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        audit_lines = [f"import {PROOF_MODULE}", *(f"#print axioms Fluidity.{name}" for name in PROOF_THEOREMS)]
+        audit_path.write_text("\n".join(audit_lines) + "\n", encoding="utf-8")
+        audited = self.command("proof", ["lake", "env", "lean", str(audit_path)], PROOF_DIRECTORY)
+        if not audited.passed:
+            return audited
+        return proof_axiom_outcome(audited.output)
+
     def paper_labels(self) -> set[str]:
         """Labels defined in the method paper's Typst files. Code and comments are left out."""
         labels: set[str] = set()
@@ -1353,8 +1392,28 @@ class Gate:
             Check("cpu", f"cpu {release_preset}", check_release_preset, in_quick=runs_functional_in_release),
             Check("tidy", "tidy", self.check_tidy),
             Check("paper", "paper", self.check_paper, in_quick=False),
+            Check("proof", "proof", self.check_proof, in_quick=False),
             Check("cuda", "cuda", self.check_cuda, in_quick=False),
         ]
+
+
+def proof_axiom_outcome(output: str) -> Outcome:
+    """Reads the `#print axioms` lines of the two merge theorems: each must be listed, with allowed axioms only."""
+    found: dict[str, set[str]] = {}
+    for line in output.splitlines():
+        matched = _AXIOM_LINE.match(line.strip())
+        if matched is None:
+            continue
+        axioms = matched.group("axioms")
+        found[matched.group("name")] = {name.strip() for name in axioms.split(",") if name.strip()} if axioms else set()
+    for name in PROOF_THEOREMS:
+        full_name = f"Fluidity.{name}"
+        if full_name not in found:
+            return Outcome(False, f"the axioms of {full_name} are not printed")
+        extra = sorted(found[full_name] - PROOF_ALLOWED_AXIOMS)
+        if extra:
+            return Outcome(False, f"{full_name} depends on axioms beyond Lean's three: {', '.join(extra)}")
+    return Outcome(True)
 
 
 def read_line_texts(text: str) -> list[tuple[int, str]]:

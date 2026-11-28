@@ -9,7 +9,9 @@
 # What each job proves:
 #   rules         The C++ and CUDA sources are clang-format 23.1 clean, tools/check_rules.py reports no FAIL under
 #                 src/, tests/ and docs/method-paper/, the pytest suite of tools/ passes, this file is accepted by
-#                 actionlint, and the message of every pushed commit passes tools/check_message.py.
+#                 actionlint, the message of every pushed commit passes tools/check_message.py, and the Lean proof of
+#                 the merge (proofs/) builds, is checked again by leanchecker and uses no axiom beyond Lean's three
+#                 (the gate's `proof` step, run here after elan is installed and the Mathlib cache is fetched).
 #   cpu           The strict CPU build (warnings as errors) of `<os>-<configuration>-cpu` configures and builds on Linux
 #                 (GCC 13), macOS (Xcode 16.4) and Windows (VS 2022). A `release` job runs every test of the build (a
 #                 CPU build registers only `cpu` tests), unit and functional. A `debug` job runs only the tests
@@ -86,6 +88,25 @@ jobs:
 
       - name: Gate step rules
         run: uv run --frozen python tools/check_commit.py --speed full --only rules
+
+      # elan gives `lake` and `leanchecker`. The installer script is read at the tag of elan 4.4.0, the version of the
+      # development machine; it installs no toolchain itself (`--default-toolchain none`), so the one of
+      # proofs/lean-toolchain is fetched the first time `lake` runs in proofs/.
+      - name: Install elan
+        run: |
+          # In the runner's temporary folder, so the gate's check of the tree sees no untracked file.
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/v4.4.0/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      # Without the cache `lake build` would compile all of Mathlib.
+      - name: Fetch the Mathlib cache
+        working-directory: proofs
+        run: |
+          "$HOME/.elan/bin/lake" exe cache get
+
+      - name: Gate step proof
+        run: uv run --frozen python tools/check_commit.py --speed full --only proof
 
       # The gate's message step needs a clean tree and an upstream, which a runner has not, so this step reads the same
       # check over the commits sent: a push is `before..sha` when `before` exists and is an ancestor of `sha` (a new
