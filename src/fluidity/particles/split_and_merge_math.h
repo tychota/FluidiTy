@@ -10,9 +10,10 @@
 //   between them, and offset^2 = spread(H) - spread(H / 2) gives back exactly spread(H). So a split keeps mass, rest
 //   volume, momentum, angular momentum and kinetic energy. A merge of n particles of width h reverses it: the merged
 //   particle of width 2h takes the weighted mean position and velocity, and a fitted velocity change C* that keeps
-//   angular momentum. It gains no kinetic energy only if the children's spread fits inside the cell of the merged
-//   particle; the gap says how much room is left, and a merge is done only when the gap is above kMergeGapFloor.
-//   Seeding a cell puts n particles at the centres of its eighths (or its centre), in pairs on opposite sides.
+//   angular momentum. It cannot gain kinetic energy when the gap is positive, that is when the children's spread fits
+//   inside the cell of the merged particle; the gap says how much room is left, and a merge is done only when the
+//   gap is above kMergeGapFloor. Seeding a cell puts n particles at the centres of its eighths (or its centre), in
+//   pairs on opposite sides.
 //
 // Words:
 //   spread        h^2 / 4 for a particle of width h, in m^2
@@ -49,8 +50,9 @@ struct OneParticle {
   double volume_ratio = 1;  // No unit. Current volume / rest volume.
 };
 
-// A merge is done only when its gap is above this: no unit. It is far above the rounding of the 8 outer products and
-// the 2 sums that form the gap (each about 1e-16 of the size of the spread matrix), so a gap above it is real room.
+// A merge is done only when its gap is above this: no unit. It is far above the rounding of the at most 8 outer
+// products that form the gap (each about 1e-16 of the size of the spread matrix, in cell widths squared), so a gap
+// above it is real room.
 inline constexpr double kMergeGapFloor = 1e-9;
 
 namespace split_and_merge_internal {

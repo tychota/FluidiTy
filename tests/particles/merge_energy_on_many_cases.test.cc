@@ -24,7 +24,7 @@ TEST(ComputeMergedParticle, EnergyNeverGrows) {
     ASSERT_LT(++tried_case_count, 1000000) << "too few cases have a gap above the floor";
     const int particle_count = count_draw(generator);
     // Positions spread over up to 1.0 small cell widths each way, so the gap test turns down a share of the draws:
-    // 330 of the 1330 draws with this seed, about a quarter.
+    // About a quarter of the draws.
     const double position_reach = small_cell_width * 1.0;
     std::vector<OneParticle> children;
     for (int index = 0; index < particle_count; ++index) {

@@ -189,8 +189,9 @@ OneParticle BuildOneKilogramAtPosition(Vec3 position) {
 
 TEST(ComputeMergedParticle, Gap_UsesTheLargestRowSumWithAbsoluteOffDiagonalEntries) {
   // h = 1, two 1 kg particles (w = 1/2) at +-(0, 0.25, 0.25): r r^T has 0.0625 in yy, zz, yz and zy, so
-  // S.yy = S.zz = S.yz = 2 * 0.5 * 0.0625 = 0.0625. Row x sums to 0, rows y and z to 0.0625 + 0.0625 = 0.125.
-  // gap = 3/4 - 0.125 = 0.625. A gap from the diagonal alone would be 0.6875 and one from row x alone 0.75.
+  // S.yy = S.zz = S.yz = 2 * 0.5 * 0.0625 = 0.0625. The row sum of x is 0, the row sums of y and z are
+  // 0.0625 + 0.0625 = 0.125.
+  // gap = 3/4 - 0.125 = 0.625. A gap from the diagonal alone would be 0.6875 and one from the row sum of x alone 0.75.
   const std::array<OneParticle, 2> same_sign = {
       BuildOneKilogramAtPosition({.x = 0, .y = -0.25, .z = -0.25}),
       BuildOneKilogramAtPosition({.x = 0, .y = 0.25, .z = 0.25}),
@@ -203,6 +204,25 @@ TEST(ComputeMergedParticle, Gap_UsesTheLargestRowSumWithAbsoluteOffDiagonalEntri
       BuildOneKilogramAtPosition({.x = 0, .y = 0.25, .z = -0.25}),
   };
   EXPECT_NEAR(ComputeMergedParticle(opposite_sign.data(), 2, 1.0).gap, 0.625, 1e-14);
+  // One row sum is the largest, with no tie. Two 1 kg particles at h = 1 at +-(0.25, 0.125, 0.125) give
+  // S.xx = 0.0625, S.yy = S.zz = S.yz = 0.015625, S.xy = S.xz = 0.03125. The row sum of x is 0.0625 + 0.03125 +
+  // 0.03125 = 0.125 and the others are 0.0625, so the gap is 0.625. The cases for y and z are the same by symmetry.
+  // For y, S.yy = 0.0625, S.xy = S.yz = 0.03125, S.xz = 0.015625: the row sum of y is 0.125, those of x and z are
+  // 0.0625. A slip `yy + |xy| + |xz|` gives 0.640625 and `zz` for `yy` gives 0.671875, so both fail.
+  const std::vector<Vec3> single_largest_offsets = {
+      {.x = 0.25, .y = 0.125, .z = 0.125},
+      {.x = 0.125, .y = 0.25, .z = 0.125},
+      {.x = 0.125, .y = 0.125, .z = 0.25},
+      // Flipped sign: S.xz = -0.015625 and S.yz = -0.03125 enter as absolute values, so the row sum of y is 0.125.
+      {.x = 0.125, .y = 0.25, .z = -0.125},
+  };
+  for (const Vec3& offset : single_largest_offsets) {
+    const std::array<OneParticle, 2> pair = {
+        BuildOneKilogramAtPosition({.x = -offset.x, .y = -offset.y, .z = -offset.z}),
+        BuildOneKilogramAtPosition(offset),
+    };
+    EXPECT_NEAR(ComputeMergedParticle(pair.data(), 2, 1.0).gap, 0.625, 1e-14);
+  }
 }
 
 TEST(ComputeMergedParticle, MergeEnergy_TwoFasterParticles) {
