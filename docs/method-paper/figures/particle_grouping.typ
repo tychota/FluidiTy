@@ -52,12 +52,13 @@
   content((0, sy(0.5)), anchor: "west", [grid])
 
   // The particles with their ids: above the dot, except id 4, whose dot lies just below id 2's, and ids 3
-  // and 5, whose labels stand left of the dot so that the line at y = 0.5 does not strike them.
+  // and 5, whose small cells are too narrow for a label: theirs stand below the strip, under the dot, clear of
+  // every line.
   for (id, x, y, block) in particles {
     particle-dot((sx(x), sy(y)), colour: block-fill.at(block).darken(30%))
-    let beside = id == 3 or id == 5
-    let label-x = if beside { sx(x) - 0.22 } else { sx(x) }
-    let label-y = if id == 4 { sy(y) - 0.28 } else if beside { sy(y) } else { sy(y) + 0.28 }
+    let below-strip = id == 3 or id == 5
+    let label-x = sx(x)
+    let label-y = if below-strip { sy(0) - 0.3 } else if id == 4 { sy(y) - 0.28 } else { sy(y) + 0.28 }
     content((label-x, label-y), text(weight: "bold")[#id])
   }
 
