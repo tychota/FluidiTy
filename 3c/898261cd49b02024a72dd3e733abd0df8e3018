@@ -1,0 +1,25 @@
+AGENTS.md
+  s_56b1e1a5849079::t_1ca82d32eaf0b9 641-642
+proofs/Fluidity/Merge.lean
+  s_56b1e1a5849079::t_a540c6259feb10 19-21,242,360,366,387-388,390
+tools/check_commit.py
+  s_56b1e1a5849079::t_f60aa8abce7462 107-108,239,1204-1205,1405-1406
+tools/check_commit_test.py
+  s_56b1e1a5849079::t_63b3d1874b67d6 1833-1857
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3c898261cd49b02024a72dd3e733abd0df8e3018",
+  "prompts": {},
+  "sessions": {
+    "s_56b1e1a5849079": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "136ad03a-4993-4f8e-9f9d-944a01a4a85b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
