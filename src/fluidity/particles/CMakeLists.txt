@@ -18,7 +18,7 @@ fluidity_add_test(split_and_merge_math_test SOURCES split_and_merge_math.test.cc
 
 # Test-only: the test grids, materials and named sets of particles that the tests of this module share. Never linked by
 # the library.
-fluidity_add_test_library(fluidity_particles_test_support SOURCES testing/particles_support.cc LINKS fluidity_grid_testing)
+fluidity_add_test_library(fluidity_particles_test_support SOURCES testing/particles_support.cc testing/grouping_reference.cc LINKS fluidity_grid_testing)
 
 fluidity_add_test(
   particles_support_test SOURCES testing/particles_support.test.cc LABEL cpu LINKS fluidity_particles_test_support
@@ -28,3 +28,8 @@ fluidity_add_test(
   particles_test SOURCES particles.test.cc LABEL cpu LINKS fluidity_particles_test_support
 )
 fluidity_add_test(particles_no_gpu_test SOURCES particles.no_gpu.test.cc LABEL no_gpu)
+
+fluidity_add_test(
+  grouping_reference_test SOURCES testing/grouping_reference.test.cc LABEL cpu LINKS fluidity_particles_test_support
+)
+fluidity_add_test(newest_values_model_test SOURCES testing/newest_values_model.test.cc LABEL cpu)
