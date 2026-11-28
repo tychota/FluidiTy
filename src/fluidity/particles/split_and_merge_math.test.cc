@@ -107,32 +107,30 @@ TEST(ComputeSplitChild, EightChildren_KeepMomentum) {
   CheckNearRelative(momentum.z, 24.0, 1e-14);
 }
 
-TEST(ComputeSplitChild, RigidRotation_KeepAngularMomentumAndEnergy) {
+TEST(ComputeSplitChild, EightChildren_KeepAngularMomentumAndEnergy) {
   // Rigid rotation about z. L = m width^2 / 4 * (C.yx - C.xy) = 8 * 0.25 * (1 + 1) = 4 about z; v at the origin
   // adds nothing. Energy = 4 * (14 + 0.25 * 2) = 58.
-  const OneParticle parent = BuildParent(kRotationAboutZ);
-  const std::vector<OneParticle> children = BuildEightChildren(parent, ComputeSplitOffset(1.0));
-  const Vec3 parent_momentum = ComputeReferenceAngularMomentum({parent}, 1.0);
+  const OneParticle rotating_parent = BuildParent(kRotationAboutZ);
+  const std::vector<OneParticle> rotating_children = BuildEightChildren(rotating_parent, ComputeSplitOffset(1.0));
+  const Vec3 parent_momentum = ComputeReferenceAngularMomentum({rotating_parent}, 1.0);
   EXPECT_NEAR(parent_momentum.z, 4.0, 1e-15);
-  const Vec3 children_momentum = ComputeReferenceAngularMomentum(children, 0.5);
-  EXPECT_NEAR(children_momentum.x, 0.0, 1e-13);
-  EXPECT_NEAR(children_momentum.y, 0.0, 1e-13);
-  CheckNearRelative(children_momentum.z, 4.0, 1e-13);
-  CheckNearRelative(ComputeReferenceEnergy(parent, 1.0), 58.0, 1e-15);
-  CheckNearRelative(ComputeReferenceEnergySum(children, 0.5), 58.0, 1e-13);
-}
+  const Vec3 rotating_children_momentum = ComputeReferenceAngularMomentum(rotating_children, 0.5);
+  EXPECT_NEAR(rotating_children_momentum.x, 0.0, 1e-13);
+  EXPECT_NEAR(rotating_children_momentum.y, 0.0, 1e-13);
+  CheckNearRelative(rotating_children_momentum.z, 4.0, 1e-13);
+  CheckNearRelative(ComputeReferenceEnergy(rotating_parent, 1.0), 58.0, 1e-15);
+  CheckNearRelative(ComputeReferenceEnergySum(rotating_children, 0.5), 58.0, 1e-13);
 
-TEST(ComputeSplitChild, GeneralChange_KeepAngularMomentumAndEnergy) {
-  // C = {1,2,3},{4,5,6},{7,8,9}: L = 8 * 0.25 * {8 - 6, 3 - 7, 4 - 2} = {4, -8, 4}.
+  // General change C = {1,2,3},{4,5,6},{7,8,9}: L = 8 * 0.25 * {8 - 6, 3 - 7, 4 - 2} = {4, -8, 4}.
   // Energy = 4 * (14 + 0.25 * 285) = 341.
-  const OneParticle parent = BuildParent(kCountingChange);
-  const std::vector<OneParticle> children = BuildEightChildren(parent, ComputeSplitOffset(1.0));
-  const Vec3 children_momentum = ComputeReferenceAngularMomentum(children, 0.5);
-  CheckNearRelative(children_momentum.x, 4.0, 1e-13);
-  CheckNearRelative(children_momentum.y, -8.0, 1e-13);
-  CheckNearRelative(children_momentum.z, 4.0, 1e-13);
-  CheckNearRelative(ComputeReferenceEnergy(parent, 1.0), 341.0, 1e-15);
-  CheckNearRelative(ComputeReferenceEnergySum(children, 0.5), 341.0, 1e-13);
+  const OneParticle general_parent = BuildParent(kCountingChange);
+  const std::vector<OneParticle> general_children = BuildEightChildren(general_parent, ComputeSplitOffset(1.0));
+  const Vec3 general_children_momentum = ComputeReferenceAngularMomentum(general_children, 0.5);
+  CheckNearRelative(general_children_momentum.x, 4.0, 1e-13);
+  CheckNearRelative(general_children_momentum.y, -8.0, 1e-13);
+  CheckNearRelative(general_children_momentum.z, 4.0, 1e-13);
+  CheckNearRelative(ComputeReferenceEnergy(general_parent, 1.0), 341.0, 1e-15);
+  CheckNearRelative(ComputeReferenceEnergySum(general_children, 0.5), 341.0, 1e-13);
 }
 
 TEST(ComputeSplitChild, QuarterWidthOffset_WouldLoseEnergy) {
@@ -156,7 +154,7 @@ OneParticle BuildOneKilogramAt(double position_x, double velocity_x, Mat3 fitted
   };
 }
 
-TEST(ComputeMergedParticle, TwoEqualParticles_MeanAndSum) {
+TEST(ComputeMergedParticle, TwoEqual_MeanAndSum) {
   // h = 1: spread(h) = 1/4, spread(2h) = 1. w = 1/2 each, so r = -0.25 and +0.25 and S.xx = 2 * 0.5 * 0.0625 = 0.0625.
   // gap = 3/4 - 0.0625 = 0.6875. C*.xx = ((-1)(-0.25) + (1)(0.25)) / (2 * 1) = 0.25. Energy before 2 * 0.5 = 1,
   // after 1 * (1 * 0.25^2) = 0.0625, lost 0.9375.
@@ -176,6 +174,35 @@ TEST(ComputeMergedParticle, TwoEqualParticles_MeanAndSum) {
   EXPECT_NEAR(merged.particle.fitted_velocity_change.zz, 0.0, 1e-14);
   EXPECT_NEAR(merged.gap, 0.6875, 1e-14);
   EXPECT_NEAR(merged.kinetic_energy_lost, 0.9375, 1e-14);
+}
+
+OneParticle BuildOneKilogramAtPosition(Vec3 position) {
+  return {
+      .position = position,
+      .velocity = {.x = 0, .y = 0, .z = 0},
+      .fitted_velocity_change = Mat3{},
+      .mass = 1,
+      .rest_volume = 1,
+      .volume_ratio = 1,
+  };
+}
+
+TEST(ComputeMergedParticle, Gap_UsesTheLargestRowSumWithAbsoluteOffDiagonalEntries) {
+  // h = 1, two 1 kg particles (w = 1/2) at +-(0, 0.25, 0.25): r r^T has 0.0625 in yy, zz, yz and zy, so
+  // S.yy = S.zz = S.yz = 2 * 0.5 * 0.0625 = 0.0625. Row x sums to 0, rows y and z to 0.0625 + 0.0625 = 0.125.
+  // gap = 3/4 - 0.125 = 0.625. A gap from the diagonal alone would be 0.6875 and one from row x alone 0.75.
+  const std::array<OneParticle, 2> same_sign = {
+      BuildOneKilogramAtPosition({.x = 0, .y = -0.25, .z = -0.25}),
+      BuildOneKilogramAtPosition({.x = 0, .y = 0.25, .z = 0.25}),
+  };
+  EXPECT_NEAR(ComputeMergedParticle(same_sign.data(), 2, 1.0).gap, 0.625, 1e-14);
+  // At +-(0, 0.25, -0.25) S.yz = -0.0625: the entry enters as 0.0625, so the gap is 0.625 again. Without the
+  // absolute value the row would sum to 0.0625 - 0.0625 = 0 and the gap would be 0.75.
+  const std::array<OneParticle, 2> opposite_sign = {
+      BuildOneKilogramAtPosition({.x = 0, .y = -0.25, .z = 0.25}),
+      BuildOneKilogramAtPosition({.x = 0, .y = 0.25, .z = -0.25}),
+  };
+  EXPECT_NEAR(ComputeMergedParticle(opposite_sign.data(), 2, 1.0).gap, 0.625, 1e-14);
 }
 
 TEST(ComputeMergedParticle, MergeEnergy_TwoFasterParticles) {
@@ -229,9 +256,9 @@ TEST(ComputeMergedParticle, SplitThenMerge_GivesParentBack) {
   // C* = sum w (C r) r^T / spread(H) + spread(H/2) / spread(H) * C = 0.1875 C / 0.25 + 0.25 C = C.
   EXPECT_NEAR(merged.gap, 0.0, 1e-14);
   EXPECT_NEAR(merged.kinetic_energy_lost, 0.0, 1e-13 * 341.0);
-  EXPECT_NEAR(merged.particle.position.x, 0.5, 1e-13);
-  EXPECT_NEAR(merged.particle.position.y, -0.25, 1e-13);
-  EXPECT_NEAR(merged.particle.position.z, 1.0, 1e-13);
+  CheckNearRelative(merged.particle.position.x, 0.5, 1e-13);
+  CheckNearRelative(merged.particle.position.y, -0.25, 1e-13);
+  CheckNearRelative(merged.particle.position.z, 1.0, 1e-13);
   CheckNearRelative(merged.particle.velocity.x, 1.0, 1e-13);
   CheckNearRelative(merged.particle.velocity.y, 2.0, 1e-13);
   CheckNearRelative(merged.particle.velocity.z, 3.0, 1e-13);
@@ -249,7 +276,7 @@ TEST(ComputeMergedParticle, SplitThenMerge_GivesParentBack) {
   EXPECT_NEAR(merged.particle.volume_ratio, 0.5, 1e-13);
 }
 
-TEST(ComputeMergedFractions, ThreeParticles_KeepEachIngredientVolume) {
+TEST(ComputeMergedParticle, KeepsEachIngredientVolume) {
   // Particles (rest volume, volume ratio): (1, 1), (2, 0.5), (0.5, 4), so current volumes 1, 1, 2 (sum 4).
   // Fractions per particle: {0.5, 0.5, 0}, {0, 0.5, 0.5}, {0.25, 0.25, 0.5}.
   // Ingredient volumes: 0.5 + 0 + 0.5 = 1, 0.5 + 0.5 + 0.5 = 1.5, 0 + 0.5 + 1 = 1.5. Merged fractions 1/4, 3/8, 3/8.
@@ -330,15 +357,15 @@ std::array<OneParticle, 5> BuildFiveParticles(double shift_x) {
   return particles;
 }
 
-TEST(ComputeMergedParticle, FiveParticles_KeepAngularMomentum) {
+TEST(ComputeMergedParticle, KeepsAngularMomentum) {
   const std::array<OneParticle, 5> particles = BuildFiveParticles(0.0);
   const MergedParticle merged = ComputeMergedParticle(particles.data(), 5, 1.0);
   const Vec3 before =
       ComputeReferenceAngularMomentum(std::vector<OneParticle>(particles.begin(), particles.end()), 1.0);
   const Vec3 after = ComputeReferenceAngularMomentum({merged.particle}, 2.0);
-  EXPECT_NEAR(after.x, before.x, 1e-13 * (1 + std::abs(before.x)));
-  EXPECT_NEAR(after.y, before.y, 1e-13 * (1 + std::abs(before.y)));
-  EXPECT_NEAR(after.z, before.z, 1e-13 * (1 + std::abs(before.z)));
+  CheckNearRelative(after.x, before.x, 1e-13);
+  CheckNearRelative(after.y, before.y, 1e-13);
+  CheckNearRelative(after.z, before.z, 1e-13);
   // Momentum: sum m v = 1 * {1, -0.5, 2} + 2 * {-1.5, 0.25, 0.5} + 0.5 * {0, 1, -1} + 1.5 * {2, 0, 0.75}
   //   + 1 * {-0.5, -1, 1.5} = {1 - 3 + 0 + 3 - 0.5, -0.5 + 0.5 + 0.5 + 0 - 1, 2 + 1 - 0.5 + 1.125 + 1.5}
   //   = {0.5, -0.5, 5.125}; the mass is 6.
@@ -370,7 +397,9 @@ TEST(ComputeMergedParticle, FarFromOrigin_SameAsNearOrigin) {
   expect_close(far_merged.particle.fitted_velocity_change.zz, near_merged.particle.fitted_velocity_change.zz);
   expect_close(far_merged.gap, near_merged.gap);
   expect_close(far_merged.kinetic_energy_lost, near_merged.kinetic_energy_lost);
-  EXPECT_NEAR(far_merged.particle.position.x - 1e6, near_merged.particle.position.x, 1e-9);
+  // The offsets from the first particle are bit for bit the same near and far, so the merged position differs by
+  // the shift alone. Sums taken about the origin instead would be off by one unit in the last place of 1e6.
+  EXPECT_EQ(far_merged.particle.position.x, 1e6 + near_merged.particle.position.x);
 }
 
 RefillCell BuildRefillCell(Mat3 fitted_velocity_change, Vec3 velocity, double volume_ratio) {
@@ -397,6 +426,7 @@ TEST(ComputeRefillParticle, NineParticles_KeepCellAmounts) {
     mass_sum += particle.mass;
     rest_volume_sum += particle.rest_volume;
     momentum = momentum + particle.velocity * particle.mass;
+    EXPECT_EQ(particle.volume_ratio, 0.5) << index;  // Copied from the cell.
   }
   CheckNearRelative(mass_sum, 1000.0, 1e-14);
   CheckNearRelative(rest_volume_sum, 2.0, 1e-14);
@@ -426,6 +456,31 @@ TEST(ComputeRefillParticle, EightParticles_AtCellEighthCentres) {
   CheckSeededOfEight(ComputeRefillParticle(cell, 8, 5), {.x = 0.25, .y = -0.25, .z = 0.25}, 5);
   CheckSeededOfEight(ComputeRefillParticle(cell, 8, 6), {.x = 0.25, .y = 0.25, .z = -0.25}, 6);
   CheckSeededOfEight(ComputeRefillParticle(cell, 8, 7), {.x = -0.25, .y = -0.25, .z = 0.25}, 7);
+}
+
+// Checks that a particle seeded from the cell of BuildRefillCell(kCountingChange, ..., 0.5) carries the cell's fitted
+// velocity change {1,2,3},{4,5,6},{7,8,9} and volume ratio 0.5 unchanged.
+void CheckCarriesCountingChangeAndHalfRatio(const OneParticle& particle) {
+  const Mat3 change = particle.fitted_velocity_change;
+  EXPECT_EQ(ToArray(Vec3{.x = change.xx, .y = change.xy, .z = change.xz}), (std::array<double, 3>{1, 2, 3}));
+  EXPECT_EQ(ToArray(Vec3{.x = change.yx, .y = change.yy, .z = change.yz}), (std::array<double, 3>{4, 5, 6}));
+  EXPECT_EQ(ToArray(Vec3{.x = change.zx, .y = change.zy, .z = change.zz}), (std::array<double, 3>{7, 8, 9}));
+  EXPECT_EQ(particle.volume_ratio, 0.5);
+}
+
+TEST(ComputeRefillParticle, ThreeParticles_CarryVelocityChangeAndVolumeRatio) {
+  // C = {1,2,3},{4,5,6},{7,8,9}, cell velocity {1, -2, 0.5}, volume ratio 0.5, h = 1.
+  // Particle 1 is eighth 0, offset d = {-0.25, -0.25, -0.25}. C d = -0.25 * {6, 15, 24} = {-1.5, -3.75, -6}, so
+  // v = {1 - 1.5, -2 - 3.75, 0.5 - 6} = {-0.5, -5.75, -5.5}. The transpose would give -0.25 * {12, 15, 18}, so
+  // {-2, -5.75, -4}. Particle 2 is eighth 7, offset +0.25 on each axis: v = {1 + 1.5, -2 + 3.75, 0.5 + 6}
+  // = {2.5, 1.75, 6.5}. All values are binary exact.
+  const RefillCell cell = BuildRefillCell(kCountingChange, {.x = 1, .y = -2, .z = 0.5}, 0.5);
+  const OneParticle low = ComputeRefillParticle(cell, 3, 1);
+  EXPECT_EQ(ToArray(low.velocity), (std::array<double, 3>{-0.5, -5.75, -5.5}));
+  const OneParticle high = ComputeRefillParticle(cell, 3, 2);
+  EXPECT_EQ(ToArray(high.velocity), (std::array<double, 3>{2.5, 1.75, 6.5}));
+  CheckCarriesCountingChangeAndHalfRatio(low);
+  CheckCarriesCountingChangeAndHalfRatio(high);
 }
 
 TEST(ComputeRefillParticle, ThreeParticles_CentreThenOppositeEighths) {

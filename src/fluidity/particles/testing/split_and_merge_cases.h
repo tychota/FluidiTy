@@ -3,8 +3,7 @@
 // Purpose: give the unit tests and the functional tests of split_and_merge_math.h one written-once copy of the kinetic
 //   energy and angular momentum formulas, written without the header under test.
 // Idea: the energy of a particle is its motion plus the motion its fitted velocity change adds over its spread; the
-// angular
-//   momentum adds the turning of that fitted part to the orbit of the particle about the origin.
+//   angular momentum adds the turning of that fitted part to the orbit of the particle about the origin.
 // Owns:    ComputeReferenceEnergy, ComputeReferenceEnergySum, ComputeReferenceAngularMomentum
 // Uses:    OneParticle (particles/split_and_merge_math.h), Vec3, Mat3
 // Used by: split_and_merge_math.test.cc, tests/particles/merge_energy_on_many_cases.test.cc

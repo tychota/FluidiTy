@@ -10,19 +10,19 @@
 //   between them, and offset^2 = spread(H) - spread(H / 2) gives back exactly spread(H). So a split keeps mass, rest
 //   volume, momentum, angular momentum and kinetic energy. A merge of n particles of width h reverses it: the merged
 //   particle of width 2h takes the weighted mean position and velocity, and a fitted velocity change C* that keeps
-//   angular momentum. It keeps kinetic energy only if the children's spread fits inside the cell of the merged
+//   angular momentum. It gains no kinetic energy only if the children's spread fits inside the cell of the merged
 //   particle; the gap says how much room is left, and a merge is done only when the gap is above kMergeGapFloor.
 //   Seeding a cell puts n particles at the centres of its eighths (or its centre), in pairs on opposite sides.
 //
 // Words:
 //   spread        h^2 / 4 for a particle of width h, in m^2
-//   gap           of a merge, no unit: 3/4 minus the largest line sum of the children's spread matrix in widths of the
-//                 small cell; see kMergeGapFloor
+//   gap           of a merge, no unit: 3/4 minus the largest row sum of the children's spread matrix in widths of the
+//                 small cell, where the off-diagonal entries enter as absolute values; see kMergeGapFloor
 //   cell eighth   one of the 8 sub-boxes of a cell, numbered x + 2 y + 4 z
 // Owns:    OneParticle, kMergeGapFloor, ComputeSplitOffset, ComputeSplitChild, MergedParticle, ComputeMergedParticle,
 //          ComputeMergedFractions, RefillCell, ComputeRefillParticle
-// Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), Vec3, Mat3, math::Sqrt and math::Abs (base/scalar_math.h),
-//          grid::ComputeCompleteWeightedSpread (grid/weight_curve.h)
+// Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), Vec3, Mat3, math::Sqrt, math::Abs, math::Max and math::Dot
+//          (base/scalar_math.h, base/vec3.h), grid::ComputeCompleteWeightedSpread (grid/weight_curve.h)
 // Used by: AdjustParticleCount, the seeding of a cell, and every test of the amounts a size change keeps
 // Read:    docs/method-paper/fluidity-method.typ <sec-particles>, <eq-merge-gap>
 
@@ -49,8 +49,8 @@ struct OneParticle {
   double volume_ratio = 1;  // No unit. Current volume / rest volume.
 };
 
-// A merge is done only when its gap is above this: no unit, in cell widths squared. It covers the rounding of at most
-// 28 pair products (8 particles make 28 pairs).
+// A merge is done only when its gap is above this: no unit. It is far above the rounding of the 8 outer products and
+// the 2 sums that form the gap (each about 1e-16 of the size of the spread matrix), so a gap above it is real room.
 inline constexpr double kMergeGapFloor = 1e-9;
 
 namespace split_and_merge_internal {
@@ -96,6 +96,7 @@ FLUIDITY_CPU_AND_GPU inline double ComputeSplitOffset(double parent_cell_width) 
 // and fitted velocity change are the parent's.
 // Order: the eight children of one parent are index 0 to 7.
 // Requires: `child_index` is 0..7, checked by assert; a release build does not check it.
+// clang-tidy: the module fixes this signature: the parent, the offset and the index, in the order the split reads them.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline OneParticle
 ComputeSplitChild(const OneParticle& parent, double split_offset, int child_index) noexcept {
@@ -120,8 +121,8 @@ ComputeSplitChild(const OneParticle& parent, double split_offset, int child_inde
 // What a merge of several particles gives.
 struct MergedParticle {
   OneParticle particle{};
-  double gap =
-      0;  // No unit. Section 5.5: the room left for the children's position spread. Above kMergeGapFloor to merge.
+  // No unit. Section 5.5: the room left for the children's position spread. Above kMergeGapFloor to merge.
+  double gap = 0;
   double kinetic_energy_lost = 0;  // J. Children's energy minus the merged particle's. Zero or more when gap > 0.
 };
 
@@ -144,6 +145,7 @@ struct MergedParticle {
 //   positive and finite. All particles are of one material and one size level. A release build does not check them.
 // Example: two 1 kg particles at x = -0.25 and +0.25 with x velocity -1 and +1, C = 0, h = 1: mass 2, position 0,
 //   velocity 0, C*.xx = 0.25, gap 0.6875, energy lost 0.9375 J.
+// clang-tidy: the module fixes this signature: the particles, their count and the small cell width.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline MergedParticle
 ComputeMergedParticle(const OneParticle* particles, int particle_count, double small_cell_width) noexcept {
@@ -225,6 +227,7 @@ ComputeMergedParticle(const OneParticle* particles, int particle_count, double s
 // Order: the sums run in particle order, which the caller sorts by id.
 // Requires: 2 <= `particle_count` <= 8 (assert); `ingredient_count` >= 1; positive current volumes; `merged` does
 //   not overlap the inputs.
+// clang-tidy: two arrays read in the order of the layout line above, then the two counts.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline void ComputeMergedFractions(
     const double* fractions,
