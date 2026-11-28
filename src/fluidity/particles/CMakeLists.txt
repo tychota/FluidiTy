@@ -1,6 +1,15 @@
-fluidity_add_headers(particle_fields.h particles.h particles_error.h particles_error_message.h split_and_merge_math.h)
+fluidity_add_headers(
+  material_arrays.h
+  particle_fields.h
+  particle_memory_estimate.h
+  particles.h
+  particles_error.h
+  particles_error_message.h
+  particles_storage.h
+  split_and_merge_math.h
+)
 
-target_sources(fluidity PRIVATE particles_error_message.cc)
+target_sources(fluidity PRIVATE particle_memory_estimate.cc particles_cpu.cc particles_error_message.cc)
 
 fluidity_add_test(particle_fields_test SOURCES particle_fields.test.cc LABEL cpu)
 fluidity_add_test(particles_error_test SOURCES particles_error.test.cc LABEL cpu)
@@ -14,3 +23,8 @@ fluidity_add_test_library(fluidity_particles_test_support SOURCES testing/partic
 fluidity_add_test(
   particles_support_test SOURCES testing/particles_support.test.cc LABEL cpu LINKS fluidity_particles_test_support
 )
+
+fluidity_add_test(
+  particles_test SOURCES particles.test.cc LABEL cpu LINKS fluidity_particles_test_support
+)
+fluidity_add_test(particles_no_gpu_test SOURCES particles.no_gpu.test.cc LABEL no_gpu)

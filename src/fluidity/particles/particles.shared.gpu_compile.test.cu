@@ -1,6 +1,5 @@
-// Proves that the shared headers particles/particle_fields.h, particles/particles_error.h and
-// particles/split_and_merge_math.h compile as GPU code:
-// label no_gpu.
+// Proves that the shared headers particles/material_arrays.h, particles/particle_fields.h, particles/particles_error.h
+// and particles/split_and_merge_math.h compile as GPU code: label no_gpu.
 //
 // The GPU function below is never launched. Compiling it in the CUDA container makes the CUDA compiler generate GPU
 // code for the size level functions of particle_fields.h and for ParticleFields, ArrayToChange,
@@ -16,6 +15,7 @@
 #include <cstdint>
 
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/particles/material_arrays.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles_error.h"
 #include "fluidity/particles/split_and_merge_math.h"
@@ -28,10 +28,12 @@ __global__ void ComputeWithEverySharedParticlesFunction(
     const ParticleFields fields,
     ParticleFieldsToChange to_change,
     ParticlesFailure* failure,
-    std::uint64_t* results
+    std::uint64_t* results,
+    const MaterialArrays arrays
 ) {
   std::size_t result_index = 0;
   const ParticleSizeLevel size_level = fields.size_level[0];
+  results[result_index++] = arrays.id.committed[0] + arrays.id.for_try[0];
   results[result_index++] = static_cast<std::uint64_t>(ToSizeLevel(size_level));
   results[result_index++] = static_cast<std::uint64_t>(ToParticleSizeLevel(grid::SizeLevel{3}));
   results[result_index++] = static_cast<std::uint64_t>(ComputeSmallerSizeLevel(size_level));
