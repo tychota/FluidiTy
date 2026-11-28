@@ -19,9 +19,8 @@
 //          BuildParticlesFromEntries, ComputeAllocatedBytes, ApplyNextParticleIdForTest, ApplyCommittedIdForTest,
 //          ApplyMergeWaitPassesForTest, CommittedStateForTest, ApplyCommittedStateForTest
 // Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), MemoryEstimateEntry (base/memory_count.h),
-// RunMemory
-//          (base/run_memory.h), OrderBuffers (base/stable_order.h), SumBuffers (base/ordered_sums.h), Particles,
-//          ParticlesSettings (particles/particles.h), MaterialArrays (particles/material_arrays.h)
+//          RunMemory (base/run_memory.h), OrderBuffers (base/stable_order.h), SumBuffers (base/ordered_sums.h),
+//          Particles, ParticlesSettings (particles/particles.h), MaterialArrays (particles/material_arrays.h)
 // Used by: particles/particles_cpu.cc and the tests of the particles module
 // Read:    docs/method-paper/fluidity-method.typ <sec-particles>
 

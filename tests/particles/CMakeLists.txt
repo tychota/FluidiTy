@@ -19,6 +19,14 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
-  particles_on_gpu_test SOURCES particles_on_gpu.test.cc LABEL gpu LINKS fluidity_base_testing
+  particles_on_gpu_test
+  SOURCES
+  particles_on_gpu.test.cc
+  LABEL
+  gpu
+  TIER
+  functional
+  LINKS
+  fluidity_base_testing
   fluidity_particles_test_support
 )

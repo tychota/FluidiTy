@@ -58,7 +58,7 @@ namespace fluidity::particles {
 
 // An array that BuildParticles takes as memory pieces. The first group is kept for each material with two copies, the
 // second with one copy for a try, the third with one copy as working buffers; the last four exist once for a whole
-// Particles. A waiting list entry names the array of the first and third group that the waiting list holds too.
+// Particles. A waiting list entry names the array of the first group that the waiting list holds too.
 enum class ParticlesArray : std::uint8_t {
   kId,
   kPosition,
@@ -107,10 +107,9 @@ struct ParticlesArrayPlan {
 // material's arrays as the per-particle table of the header comment lists them, then the arrays that exist once.
 //
 // Method: for each material, the committed + try arrays, then the try-only arrays, the working buffers, the waiting
-// list
-//   (every carried array except position_when_grouped and the velocity for this step) and, on the GPU for a material
-//   that may be split and merged, the count rule counts. Then the order buffers, sized for the larger of the most
-//   particles one material groups at once (max_particle_count + max_added_per_try) and the cell places of
+//   list (every carried array except position_when_grouped and the velocity for this step) and, on the GPU for a
+//   material that may be split and merged, the count rule counts. Then the order buffers, sized for the larger of the
+//   most particles one material groups at once (max_particle_count + max_added_per_try) and the cell places of
 //   max_cell_blocks plus one, which a prefix sum writes; the sum buffers, sized for the larger of the largest
 //   max_particle_count and max_cell_blocks; the lowest failing id; the GPU failure. ingredient_count is read as at most
 //   kMaxIngredientCount, so a settings value out of range still gives an estimate. Each entry is
@@ -128,8 +127,9 @@ std::vector<ParticlesArrayPlan> BuildParticlesArrayPlan(const ParticlesSettings&
 // ComputeRunMemoryBytes(estimate, {}, MemoryWhere::kRunOn) bytes is used up to the byte.
 // Units: bytes, through ComputeMemoryBytes.
 // Example: one liquid of 1,000 particles with no waiting list on a grid of room for 1 cell block: the entries add up
-//   to 407 x 1,000 bytes for the particles, 2 x (8 x 2 + 256) + 6 for the one block, the order buffers and sum
-//   buffers of ComputeOrderBuffersSize and ComputeSumBuffersSize, and 8 + 24 bytes of the two records.
+//   to 407 x 1,000 bytes for the particles (on the GPU 411 x 1,000, because of the count rule counts), 2 x (8 x 2 +
+//   256) + 6 for the one block, the order buffers and sum buffers of ComputeOrderBuffersSize and
+//   ComputeSumBuffersSize, and 8 + 24 bytes of the two records.
 // Requires: nothing. Fails: never.
 std::vector<MemoryEstimateEntry> BuildParticlesMemoryEstimate(const ParticlesSettings& settings);
 

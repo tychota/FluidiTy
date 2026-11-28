@@ -172,9 +172,8 @@ std::expected<void, ParticlesFailure> ApplyParticleLimits(
 // [group_begin[0], group_begin[block_count]).
 //
 // Method: checks the range against the blocks of the committed grouping, reads the two group_begin entries that bound
-// the
-//   range (one tiny read from the GPU for GPU particles), and points each field at the committed buffer; an array the
-//   material does not carry is null, and velocity.for_this_step is null (no try is alive). A material that has no
+//   the range (one tiny read from the GPU for GPU particles), and points each field at the committed buffer; an array
+//   the material does not carry is null, and velocity.for_this_step is null (no try is alive). A material that has no
 //   grouping yet, or a grid with no block, gives a ParticleFields of 0 particles.
 // Example: after a grouping of 3 blocks with group_begin {0, 3, 4, 6}, the range {first_block 1, block_count 2} gives
 //   particle_count 3 and group_begin pointing at the entry of block 1.
