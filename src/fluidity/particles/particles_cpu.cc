@@ -178,7 +178,13 @@ TakeMaterialPiece(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_m
     case ParticlesArray::kRegroupWorkingArray:
       return TakeSingle(step, run_on, run_memory, material.regroup_working_array);
     case ParticlesArray::kCountRuleCounts:
-      return TakeSingle(step, run_on, run_memory, material.count_rule_counts);
+      // Two entries of one name, in this order: the counts of the particles, then those of the cell places.
+      return TakeSingle(
+          step,
+          run_on,
+          run_memory,
+          material.count_rule_counts.size() == 0 ? material.count_rule_counts : material.count_rule_cell_counts
+      );
     default:
       break;
   }
@@ -289,7 +295,10 @@ namespace {
 std::expected<std::unique_ptr<ParticlesStorage>, ParticlesFailure>
 BuildStorage(const ParticlesSettings& settings, const std::vector<ParticlesArrayPlan>& plan, RunMemory& run_memory) {
   auto storage = std::make_unique<ParticlesStorage>();
-  storage->materials.assign(settings.materials.begin(), settings.materials.end());
+  storage->materials.resize(settings.materials.size());
+  for (std::size_t material = 0; material < settings.materials.size(); ++material) {
+    storage->materials[material] = settings.materials[material];
+  }
   storage->particle_counts.assign(settings.materials.size(), 0);
   storage->max_added_per_try = settings.max_added_per_try;
   storage->max_cell_blocks = settings.max_cell_blocks;
@@ -428,7 +437,7 @@ std::uint64_t ComputeBytes(const MaterialStorage& material) {
       + ComputeBytes(material.written_marks) + ComputeBytes(material.loaded_block_origin)
       + ComputeBytes(material.grouping_keys) + ComputeBytes(material.first_order) + ComputeBytes(material.second_order)
       + ComputeBytes(material.regroup_working_array) + ComputeBytes(material.count_rule_counts)
-      + ComputeBytes(material.waiting_list);
+      + ComputeBytes(material.count_rule_cell_counts) + ComputeBytes(material.waiting_list);
 }
 
 template <BufferValue Value>

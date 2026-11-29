@@ -276,6 +276,7 @@ struct RefillCell {
 //   0.125 = (h/2)^3.
 // Requires: 1 <= `particle_count` <= 9 and 0 <= `particle_index` < `particle_count`, checked by assert; a release
 //   build does not check them.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): the count of particles of a cell and the index of one of them.
 FLUIDITY_CPU_AND_GPU inline OneParticle
 ComputeRefillParticle(const RefillCell& cell, int particle_count, int particle_index) noexcept {
   assert(particle_count >= 1 && particle_count <= 9);
@@ -308,5 +309,6 @@ ComputeRefillParticle(const RefillCell& cell, int particle_count, int particle_i
       .volume_ratio = cell.volume_ratio,
   };
 }
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
 }  // namespace fluidity::particles

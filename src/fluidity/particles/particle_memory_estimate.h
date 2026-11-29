@@ -108,16 +108,18 @@ struct ParticlesArrayPlan {
 //
 // Method: for each material, the committed + try arrays, then the try-only arrays, the working buffers, the waiting
 //   list (every carried array except position_when_grouped and the velocity for this step) and, on the GPU for a
-//   material that may be split and merged, the count rule counts. Then the order buffers, sized for the larger of the
-//   most particles one material groups at once (max_particle_count + max_added_per_try) and the cell places of
-//   max_cell_blocks plus one, which a prefix sum writes; the sum buffers, sized for the larger of the largest
-//   max_particle_count and max_cell_blocks; the lowest failing id; the GPU failure. ingredient_count is read as at most
-//   kMaxIngredientCount, so a settings value out of range still gives an estimate. Each entry is
-//   CountedPer::kGivenCount, MemoryWhere::kRunOn and KeptFor::kWholeRun, except the try-only arrays, which are
-//   KeptFor::kOneStepTry. The order buffers and the sum buffers are one entry of their exact bytes (bytes_each 1).
+//   material that may be split and merged, the count rule counts of its particles and those of its cell places. Then
+//   the order buffers, sized for the larger of the most particles one material groups at once (max_particle_count +
+//   max_added_per_try) and the cell places of max_cell_blocks plus one, which a prefix sum writes; the sum buffers,
+//   sized for the larger of the largest max_particle_count and max_cell_blocks; the lowest failing id; the GPU failure.
+//   ingredient_count is read as at most kMaxIngredientCount, so a settings value out of range still gives an estimate.
+//   Each entry is CountedPer::kGivenCount, MemoryWhere::kRunOn and KeptFor::kWholeRun, except the try-only arrays,
+//   which are KeptFor::kOneStepTry. The order buffers and the sum buffers are one entry of their exact bytes
+//   (bytes_each 1).
 // Example: one liquid lists 13 entries with two copies (its 11 arrays and group_begin and cell_begin), 4 try-only
-//   entries, 4 working entries, 10 waiting list entries and, on the GPU, the count rule counts: 31 entries on the CPU
-//   and 32 on the GPU. Then come the 4 entries that exist once.
+//   entries, 4 working entries, 10 waiting list entries and, on the GPU, the two entries of the count rule counts (one
+//   for the particles, one for the cell places): 31 entries on the CPU and 33 on the GPU. Then come the 4 entries that
+//   exist once.
 // Requires: nothing. Counts saturate instead of wrapping.
 // Fails: never.
 std::vector<ParticlesArrayPlan> BuildParticlesArrayPlan(const ParticlesSettings& settings);
@@ -127,8 +129,8 @@ std::vector<ParticlesArrayPlan> BuildParticlesArrayPlan(const ParticlesSettings&
 // ComputeRunMemoryBytes(estimate, {}, MemoryWhere::kRunOn) bytes is used up to the byte.
 // Units: bytes, through ComputeMemoryBytes.
 // Example: one liquid of 1,000 particles with no waiting list on a grid of room for 1 cell block: the entries add up
-//   to 407 x 1,000 bytes for the particles (on the GPU 411 x 1,000, because of the count rule counts), 2 x (8 x 2 +
-//   256) + 6 for the one block, the order buffers and sum buffers of ComputeOrderBuffersSize and
+//   to 407 x 1,000 bytes for the particles (on the GPU 411 x 1,000, because of the count rule counts of the particles),
+//   2 x (8 x 2 + 256) + 6 for the one block, the order buffers and sum buffers of ComputeOrderBuffersSize and
 //   ComputeSumBuffersSize, and 8 + 24 bytes of the two records.
 // Requires: nothing. Fails: never.
 std::vector<MemoryEstimateEntry> BuildParticlesMemoryEstimate(const ParticlesSettings& settings);

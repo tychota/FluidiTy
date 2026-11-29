@@ -1,6 +1,7 @@
 fluidity_add_headers(
   add_particles.h
   adjust_particle_count.h
+  adjust_particle_count_gpu.h
   adjust_particle_count_steps.h
   check_particles_gpu.h
   compute_amounts_gpu.h
@@ -40,7 +41,13 @@ target_sources(
 )
 fluidity_add_gpu_sources(remove_particles_gpu.cu)
 
-fluidity_add_gpu_sources(check_particles_gpu.cu compute_amounts_gpu.cu group_particles_by_block_gpu.cu)
+fluidity_add_gpu_sources(
+  adjust_particle_count_gpu.cu check_particles_gpu.cu compute_amounts_gpu.cu group_particles_by_block_gpu.cu
+)
+# ptxas prints the stack frame and the spills of each GPU function for each architecture, so every compile of the file
+# with CUDA shows the stack the count rule keeps against the driver's default (adjust_particle_count_gpu.h).
+# Source properties are seen only in the folder that made the target, so the line names the library's folder.
+set_source_files_properties(adjust_particle_count_gpu.cu TARGET_DIRECTORY fluidity PROPERTIES COMPILE_OPTIONS "-Xptxas=-v")
 
 fluidity_add_test(
   add_particles_test SOURCES add_particles.test.cc LABEL cpu LINKS fluidity_particles_test_support
@@ -84,9 +91,16 @@ fluidity_add_test(split_and_merge_math_test SOURCES split_and_merge_math.test.cc
 # Test-only: the test grids, materials and named sets of particles that the tests of this module share. Never linked by
 # the library.
 fluidity_add_test_library(
-  fluidity_particles_test_support SOURCES testing/particles_support.cc testing/grouping_reference.cc
-  testing/snapshot_support.cc testing/count_rule_reference.cc
-  LINKS fluidity_grid_testing
+  fluidity_particles_test_support
+  SOURCES
+  testing/particles_support.cc
+  testing/grouping_reference.cc
+  testing/snapshot_support.cc
+  testing/count_rule_reference.cc
+  GPU_SOURCES
+  testing/count_rule_runner_gpu.cu
+  LINKS
+  fluidity_grid_testing
 )
 
 fluidity_add_test(

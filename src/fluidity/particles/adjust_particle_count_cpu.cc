@@ -4,11 +4,14 @@
 #include <cstdint>
 #include <expected>
 #include <limits>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
 
 #include "fluidity/base/buffer.h"
+#include "fluidity/base/check_can_run_on.h"
+#include "fluidity/base/memory_count.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
 #include "fluidity/base/tree_sum.h"
@@ -25,6 +28,11 @@
 #include "fluidity/particles/particles_storage.h"
 #include "fluidity/particles/particles_try.h"
 #include "fluidity/particles/split_and_merge_math.h"
+
+#if defined(FLUIDITY_HAS_GPU)
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/particles/adjust_particle_count_gpu.h"
+#endif
 
 namespace fluidity::particles {
 namespace {
@@ -106,10 +114,7 @@ std::expected<grid::GridTables, ParticlesFailure> CheckCall(
     const grid::StaggeredGrid& grid,
     grid::CellBlockRange cell_blocks
 ) {
-  if (storage.run_on != RunOn::kCpu) {
-    return std::unexpected(ParticlesFailure{.error = ParticlesError::kRunOnCallFailed});
-  }
-  if (grid.run_on() != RunOn::kCpu) {
+  if (grid.run_on() != storage.run_on) {
     return std::unexpected(ParticlesFailure{.error = ParticlesError::kBadInput});
   }
   // The grouping must be that of this try, for this grid: then every particle is in the block of the cell its position
@@ -145,7 +150,7 @@ std::expected<grid::GridTables, ParticlesFailure> CheckCall(
         }
     );
   }
-  const grid::GridTables tables = grid.tables(RunOn::kCpu);
+  const grid::GridTables tables = grid.tables(storage.run_on);
   if (tables.block_count != block_count) {
     // The same grid version has one block count, so no call produces this.
     return std::unexpected(ParticlesFailure{.error = ParticlesError::kInternalFault});
@@ -162,19 +167,34 @@ struct RoomLimits {
 // Gives the excess over the room for the descendants and merged particles of one material, or 0 when they fit: the
 // waiting list holds max_added_per_try particles, and the grouping that follows keeps the particles no split or merge
 // replaces, the waiting ones and the new ones, which must stay within max_particle_count.
-double ComputeRoomExcess(const MaterialPlan& plan, const MaterialTryState& material_state, const RoomLimits& limits) {
-  const std::uint64_t waiting_after = material_state.waiting_count + plan.ComputeNewParticleTotal();
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): two counts of particles, as the callers name them.
+double ComputeRoomExcessOfCounts(
+    std::uint64_t new_particle_total,
+    std::uint64_t replaced_by_this_pass,
+    const MaterialTryState& material_state,
+    const RoomLimits& limits
+) {
+  const std::uint64_t waiting_after = material_state.waiting_count + new_particle_total;
   if (waiting_after > limits.max_added_per_try) {
     return static_cast<double>(waiting_after - limits.max_added_per_try);
   }
   // The marks of earlier calls over other blocks are particles that a split or merge already replaced.
-  const std::uint64_t replaced_total =
-      material_state.removal_mark_count + plan.split_parents.size() + plan.merged_member_total;
+  const std::uint64_t replaced_total = material_state.removal_mark_count + replaced_by_this_pass;
   const std::uint64_t particles_after = material_state.particle_count - replaced_total + waiting_after;
   if (particles_after > limits.max_particle_count) {
     return static_cast<double>(particles_after - limits.max_particle_count);
   }
   return 0;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+double ComputeRoomExcess(const MaterialPlan& plan, const MaterialTryState& material_state, const RoomLimits& limits) {
+  return ComputeRoomExcessOfCounts(
+      plan.ComputeNewParticleTotal(),
+      plan.split_parents.size() + plan.merged_member_total,
+      material_state,
+      limits
+  );
 }
 
 // Where the run of one active cell's too small particles is.
@@ -218,7 +238,10 @@ void AppendMergedFractions(
       fields.ingredient_count,
       merged.data()
   );
-  merged_fractions.insert(merged_fractions.end(), merged.begin(), merged.begin() + ingredient_count);
+  merged_fractions.reserve(merged_fractions.size() + ingredient_count);
+  for (std::size_t ingredient = 0; ingredient < ingredient_count; ++ingredient) {
+    merged_fractions.push_back(merged[ingredient]);
+  }
 }
 
 // The members of each chunk of a run: chunk c holds the run positions position[begin[c]] to position[begin[c + 1] - 1],
@@ -241,7 +264,10 @@ ChunkMembers BuildChunkMembers(std::span<const std::uint32_t> chunk_number, std:
     members.begin[chunk + 1] += members.begin[chunk];
   }
   members.position.resize(members.begin[chunk_count]);
-  std::vector<std::uint32_t> next_place(members.begin.begin(), members.begin.end() - 1);
+  std::vector<std::uint32_t> next_place(chunk_count);
+  for (std::uint32_t chunk = 0; chunk < chunk_count; ++chunk) {
+    next_place[chunk] = members.begin[chunk];
+  }
   for (std::uint32_t position = 0; position < chunk_number.size(); ++position) {
     if (chunk_number[position] != kNoChunk) {
       members.position[next_place[chunk_number[position]]++] = position;
@@ -775,6 +801,421 @@ void WriteMergedParticle(
   }
 }
 
+// The merge_wait_passes array to change of each material whose plan writes one, in material order; the others are
+// empty.
+std::expected<std::vector<ArrayToChange<std::uint8_t>>, ParticlesFailure> BuildMergeWaitPassesChanges(
+    ParticlesTry& particles_try,
+    const std::vector<MaterialPlan>& plans,
+    grid::CellBlockRange cell_blocks
+) {
+  std::vector<ArrayToChange<std::uint8_t>> changes(plans.size());
+  for (std::size_t material = 0; material < plans.size(); ++material) {
+    if (plans[material].new_merge_wait_passes.empty()) {
+      continue;
+    }
+    std::expected<ArrayToChange<std::uint8_t>, ParticlesFailure> change =
+        BuildMergeWaitPassesToChange(particles_try, material, cell_blocks);
+    if (!change.has_value()) {
+      return std::unexpected(change.error());
+    }
+    changes[material] = *change;
+  }
+  return changes;
+}
+
+#if defined(FLUIDITY_HAS_GPU)
+
+// One material of a pass on the GPU: what the launches read, write and place.
+struct GpuMaterialPass {
+  std::size_t material_index = 0;
+  CountRuleInputs input{};
+  CountRulePlaces places{};
+  CountRuleOutputs outputs{};
+};
+
+// Turns the end of a GPU call into a failure of the pass.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): a status and a material index, as the callers name them.
+std::expected<void, ParticlesFailure> ToGpuResult(RunOnCallStatus status, std::size_t material_index) {
+  if (status != RunOnCallStatus::kDone) {
+    return std::unexpected(ToBufferFailure(ToBufferError(status), material_index, 0));
+  }
+  return {};
+}
+
+// Reserves the per-thread stack of the count rule's GPU functions, once the driver's default is too small.
+std::expected<void, ParticlesFailure> ReserveGpuStack() {
+  std::uint64_t bytes_per_thread = 0;
+  std::uint64_t resident_threads = 0;
+  if (ComputeLargestCountRuleStackOnGpu(&bytes_per_thread) != RunOnCallStatus::kDone
+      || ComputeCountRuleResidentThreadsOnGpu(&resident_threads) != RunOnCallStatus::kDone) {
+    return std::unexpected(ParticlesFailure{.error = ParticlesError::kRunOnCallFailed});
+  }
+  const RunOnCallStatus reserved = ReserveCountRuleStackOnGpu(bytes_per_thread);
+  if (reserved == RunOnCallStatus::kOutOfMemory) {
+    return std::unexpected(
+        ParticlesFailure{
+            .error = ParticlesError::kOutOfMemory,
+            .magnitude = static_cast<double>(bytes_per_thread * resident_threads),
+        }
+    );
+  }
+  return ToGpuResult(reserved, 0);
+}
+
+// Builds what the launches of one material read and write, and checks the arrays the way the CPU's PlanMaterial does.
+std::expected<GpuMaterialPass, ParticlesFailure> BuildGpuMaterialPass(
+    const ParticlesTry& particles_try,
+    std::size_t material_index,
+    const grid::GridTables& tables,
+    grid::CellBlockRange cell_blocks
+) {
+  ParticlesStorage& storage = ToStorage(ParticlesTryAccess::Owner(particles_try));
+  const MaterialTryState& material_state = ParticlesTryAccess::State(particles_try).materials[material_index];
+  MaterialStorage& arrays = storage.arrays[material_index];
+  std::expected<ParticleFields, ParticlesFailure> fields =
+      BuildFieldsToRead(particles_try, material_index, cell_blocks);
+  if (!fields.has_value()) {
+    return std::unexpected(fields.error());
+  }
+  const std::size_t cell_place_count = std::size_t{cell_blocks.block_count} * kPlacesPerBlock;
+  if (fields->merge_wait_passes == nullptr || fields->size_level == nullptr || fields->flags == nullptr
+      || fields->cell_begin == nullptr || arrays.removal_marks.size() < material_state.particle_count
+      || arrays.count_rule_counts.size() < fields->particle_count
+      || arrays.count_rule_cell_counts.size() < cell_place_count || !storage.order_buffers.has_value()) {
+    // A material that may be split and merged carries these arrays, and the marks cover the try's particles.
+    return std::unexpected(ToFailure(ParticlesError::kInternalFault, material_index, 0));
+  }
+  GpuMaterialPass pass;
+  pass.material_index = material_index;
+  pass.input = {
+      .fields = *fields,
+      .removal_marks = arrays.removal_marks.data(),
+      .tables = tables,
+      .smallest_size_level = static_cast<int>(tables.frame.size_level_count) - 1,
+      .max_merge_wait_passes = kMaxMergeWaitPasses,
+  };
+  WaitingList& waiting_list = arrays.waiting_list;
+  pass.outputs = {
+      .waiting_id = waiting_list.id.data(),
+      .waiting_position = waiting_list.position.data(),
+      .waiting_velocity_for_next_step = waiting_list.velocity_for_next_step.data(),
+      .waiting_fitted_velocity_change = waiting_list.fitted_velocity_change.data(),
+      .waiting_mass = waiting_list.mass.data(),
+      .waiting_rest_volume = waiting_list.rest_volume.data(),
+      .waiting_volume_ratio = waiting_list.volume_ratio.data(),
+      .waiting_flags = waiting_list.flags.data(),
+      .waiting_size_level = waiting_list.size_level.data(),
+      .waiting_merge_wait_passes = waiting_list.merge_wait_passes.data(),
+      .waiting_ingredient_fractions = waiting_list.ingredient_fractions.data(),
+      .waiting_springy_deformation = waiting_list.springy_deformation.data(),
+      .waiting_permanent_volume_change = waiting_list.permanent_volume_change.data(),
+      .waiting_plate_side = waiting_list.plate_side.data(),
+      .removal_marks = arrays.removal_marks.data(),
+      .merge_wait_passes_to_write = nullptr,
+  };
+  return pass;
+}
+
+// The count rule on the GPU, as AdjustParticleCount's header says. Steps: 1 the stack  2 count every material  3 read
+// the tallies and check, as the CPU does, material by material  4 the prefix sums  5 merge_wait_passes to write  6 the
+// ids  7 the energies  8 write  9 report. Every material is counted and checked before anything is written.
+// NOLINTBEGIN(readability-function-cognitive-complexity): one function per step would pass a dozen arrays each.
+std::expected<AdjustParticleCountResult, ParticlesFailure> AdjustParticleCountOnGpu(
+    ParticlesTry& particles_try,
+    const grid::GridTables& tables,
+    grid::CellBlockRange cell_blocks
+) {
+  ParticlesTryState& state = ParticlesTryAccess::State(particles_try);
+  ParticlesStorage& storage = ToStorage(ParticlesTryAccess::Owner(particles_try));
+  const std::size_t block_count = cell_blocks.block_count;
+
+  // Step 1.
+  if (const std::expected<void, ParticlesFailure> reserved = ReserveGpuStack(); !reserved.has_value()) {
+    return std::unexpected(reserved.error());
+  }
+  if (!storage.order_buffers.has_value()) {
+    // BuildParticles always makes them, so a missing set is a fault in FluidiTy.
+    return std::unexpected(ToFailure(ParticlesError::kInternalFault, 0, 0));
+  }
+  OrderBuffers& order_buffers = *storage.order_buffers;
+
+  // Step 2: the arrays of every material, in material order, and the counting launches of the ones that were built. A
+  // material whose arrays do not build stops the list, as the CPU stops at it.
+  std::vector<GpuMaterialPass> passes;
+  std::optional<ParticlesFailure> build_failure;
+  for (std::size_t material = 0; material < state.materials.size() && !build_failure.has_value(); ++material) {
+    if (storage.materials[material].count_rule != CountRule::kMayBeSplitAndMerged) {
+      continue;
+    }
+    std::expected<GpuMaterialPass, ParticlesFailure> built =
+        BuildGpuMaterialPass(particles_try, material, tables, cell_blocks);
+    if (!built.has_value()) {
+      build_failure = built.error();
+      continue;
+    }
+    passes.push_back(*built);
+  }
+  const std::size_t pass_count = passes.size();
+  std::expected<Buffer<CountRuleStatus>, BufferError> statuses_built =
+      BuildBuffer<CountRuleStatus>(RunOn::kGpu, std::max<std::size_t>(pass_count, 1));
+  if (!statuses_built.has_value()) {
+    return std::unexpected(ToBufferFailure(statuses_built.error(), 0, pass_count * sizeof(CountRuleStatus)));
+  }
+  Buffer<CountRuleStatus>& statuses = *statuses_built;
+  for (std::size_t pass_index = 0; pass_index < pass_count; ++pass_index) {
+    const GpuMaterialPass& pass = passes[pass_index];
+    MaterialStorage& arrays = storage.arrays[pass.material_index];
+    if (pass.input.fields.particle_count != 0) {
+      if (const std::expected<void, ParticlesFailure> counted = ToGpuResult(
+              CountParticlesOnGpu(pass.input, arrays.count_rule_counts.data(), statuses.data() + pass_index),
+              pass.material_index
+          );
+          !counted.has_value()) {
+        static_cast<void>(WaitForCountRuleOnGpu());
+        return std::unexpected(counted.error());
+      }
+    }
+    if (const std::expected<void, ParticlesFailure> counted = ToGpuResult(
+            CountCellsOnGpu(pass.input, arrays.count_rule_cell_counts.data(), statuses.data() + pass_index),
+            pass.material_index
+        );
+        !counted.has_value()) {
+      static_cast<void>(WaitForCountRuleOnGpu());
+      return std::unexpected(counted.error());
+    }
+  }
+
+  // Step 3: the read waits for the launches. The checks run in the CPU's order: for each material, the marks, then the
+  // room; a material whose arrays did not build is reached after the materials before it.
+  std::vector<CountRuleStatus> tallies(std::max<std::size_t>(pass_count, 1));
+  if (const std::expected<void, ParticlesFailure> waited = ToGpuResult(WaitForCountRuleOnGpu(), 0);
+      !waited.has_value()) {
+    return std::unexpected(waited.error());
+  }
+  if (const std::expected<void, BufferError> read = ReadBuffer(statuses, std::span<CountRuleStatus>(tallies));
+      !read.has_value()) {
+    return std::unexpected(ToBufferFailure(read.error(), 0, tallies.size() * sizeof(CountRuleStatus)));
+  }
+  std::uint64_t all_new_particle_total = 0;
+  for (std::size_t pass_index = 0; pass_index < pass_count; ++pass_index) {
+    const std::size_t material = passes[pass_index].material_index;
+    const CountRuleStatus& tally = tallies[pass_index];
+    if (tally.marked_particle_count != 0) {
+      return std::unexpected(
+          ToFailure(ParticlesError::kGroupingStale, material, static_cast<double>(tally.marked_particle_count))
+      );
+    }
+    const std::uint64_t new_particle_total =
+        std::min(tally.descendant_count + tally.merged_chunk_count, kDescendantTotalCeiling);
+    const RoomLimits limits = {
+        .max_added_per_try = storage.max_added_per_try,
+        .max_particle_count = storage.materials[material].max_particle_count,
+    };
+    const double excess = ComputeRoomExcessOfCounts(
+        new_particle_total,
+        tally.split_parent_count + tally.merged_member_count,
+        state.materials[material],
+        limits
+    );
+    if (excess > 0) {
+      return std::unexpected(ToFailure(ParticlesError::kTooManyParticles, material, excess));
+    }
+    all_new_particle_total = std::min(all_new_particle_total + new_particle_total, kDescendantTotalCeiling);
+  }
+  if (build_failure.has_value()) {
+    return std::unexpected(*build_failure);
+  }
+  const std::uint64_t first_id = state.next_particle_id;
+  if (all_new_particle_total > std::numeric_limits<std::uint64_t>::max() - first_id) {
+    return std::unexpected(ToFailure(ParticlesError::kIdsExhausted, 0, static_cast<double>(first_id)));
+  }
+
+  // Step 4: the counts become places, in place. A sum of n entries from the start writes entries 0 to n, so the last
+  // count is left out of the sum and its place, which is the sum of the others, is still written there; the thread that
+  // owns the last count works its number out again. The total of each sum is in the tally.
+  for (std::size_t pass_index = 0; pass_index < pass_count; ++pass_index) {
+    GpuMaterialPass& pass = passes[pass_index];
+    MaterialStorage& arrays = storage.arrays[pass.material_index];
+    const std::size_t particle_count = pass.input.fields.particle_count;
+    const std::size_t cell_place_count = block_count * kPlacesPerBlock;
+    if (particle_count != 0) {
+      if (const std::expected<void, BufferError> summed = ComputeExclusivePrefixSum(
+              arrays.count_rule_counts,
+              particle_count - 1,
+              arrays.count_rule_counts,
+              order_buffers
+          );
+          !summed.has_value()) {
+        return std::unexpected(ToBufferFailure(summed.error(), pass.material_index, 0));
+      }
+    }
+    if (cell_place_count != 0) {
+      if (const std::expected<void, BufferError> summed = ComputeExclusivePrefixSum(
+              arrays.count_rule_cell_counts,
+              cell_place_count - 1,
+              arrays.count_rule_cell_counts,
+              order_buffers
+          );
+          !summed.has_value()) {
+        return std::unexpected(ToBufferFailure(summed.error(), pass.material_index, 0));
+      }
+    }
+    pass.places.particle_places = arrays.count_rule_counts.data();
+    pass.places.cell_places = arrays.count_rule_cell_counts.data();
+    pass.places.descendant_total = tallies[pass_index].descendant_count;
+    pass.places.merged_total = tallies[pass_index].merged_chunk_count;
+    pass.places.id_stride = static_cast<std::uint32_t>(pass_count);
+    pass.places.material_rank = static_cast<std::uint32_t>(pass_index);
+    pass.places.first_id = first_id;
+    pass.places.first_item = state.materials[pass.material_index].waiting_count;
+  }
+
+  // Step 5: the arrays to change. A material that writes none keeps its merge_wait_passes as they are.
+  for (std::size_t pass_index = 0; pass_index < pass_count; ++pass_index) {
+    GpuMaterialPass& pass = passes[pass_index];
+    const CountRuleStatus& tally = tallies[pass_index];
+    if (tally.changed_wait_passes_count == 0) {
+      continue;
+    }
+    std::expected<ArrayToChange<std::uint8_t>, ParticlesFailure> change =
+        BuildMergeWaitPassesToChange(particles_try, pass.material_index, cell_blocks);
+    if (!change.has_value()) {
+      return std::unexpected(change.error());
+    }
+    pass.outputs.merge_wait_passes_to_write = change->write;
+  }
+
+  // Step 6: the ids given before each material's particles of each block: one number of new particles for each block
+  // and material, summed block by block and inside a block material by material.
+  const std::size_t id_entry_count = block_count * pass_count;
+  std::expected<Buffer<std::uint64_t>, BufferError> block_items_built =
+      BuildBuffer<std::uint64_t>(RunOn::kGpu, std::max<std::size_t>(id_entry_count, 1));
+  if (!block_items_built.has_value()) {
+    return std::unexpected(ToBufferFailure(block_items_built.error(), 0, id_entry_count * sizeof(std::uint64_t)));
+  }
+  Buffer<std::uint64_t>& block_items = *block_items_built;
+  for (GpuMaterialPass& pass : passes) {
+    pass.places.block_id_offsets = block_items.data();
+    if (const std::expected<void, ParticlesFailure> written =
+            ToGpuResult(WriteBlockItemCountsOnGpu(pass.input, pass.places, block_items.data()), pass.material_index);
+        !written.has_value()) {
+      static_cast<void>(WaitForCountRuleOnGpu());
+      return std::unexpected(written.error());
+    }
+  }
+  if (id_entry_count != 0) {
+    if (const std::expected<void, ParticlesFailure> scanned =
+            ToGpuResult(ScanBlockItemCountsOnGpu(block_items.data(), id_entry_count), 0);
+        !scanned.has_value()) {
+      static_cast<void>(WaitForCountRuleOnGpu());
+      return std::unexpected(scanned.error());
+    }
+  }
+
+  // Step 7: the energies, before any array is written: they read the merge_wait_passes of before the pass.
+  std::expected<Buffer<double>, BufferError> energy_change_built =
+      BuildBuffer<double>(RunOn::kGpu, std::max<std::size_t>(block_count, 1));
+  std::expected<Buffer<double>, BufferError> energy_lost_built =
+      BuildBuffer<double>(RunOn::kGpu, std::max<std::size_t>(block_count, 1));
+  if (!energy_change_built.has_value() || !energy_lost_built.has_value()) {
+    const BufferError error = energy_change_built.has_value() ? energy_lost_built.error() : energy_change_built.error();
+    static_cast<void>(WaitForCountRuleOnGpu());
+    return std::unexpected(ToBufferFailure(error, 0, 2 * block_count * sizeof(double)));
+  }
+  for (const GpuMaterialPass& pass : passes) {
+    if (const std::expected<void, ParticlesFailure> added = ToGpuResult(
+            AddBlockEnergiesOnGpu(pass.input, energy_change_built->data(), energy_lost_built->data()),
+            pass.material_index
+        );
+        !added.has_value()) {
+      static_cast<void>(WaitForCountRuleOnGpu());
+      return std::unexpected(added.error());
+    }
+  }
+
+  // Step 8: write. The launches of one material write disjoint places, and so do those of different materials.
+  for (const GpuMaterialPass& pass : passes) {
+    if (pass.input.fields.particle_count != 0) {
+      if (const std::expected<void, ParticlesFailure> written =
+              ToGpuResult(WriteParticlesOnGpu(pass.input, pass.places, pass.outputs), pass.material_index);
+          !written.has_value()) {
+        static_cast<void>(WaitForCountRuleOnGpu());
+        return std::unexpected(written.error());
+      }
+    }
+    if (const std::expected<void, ParticlesFailure> written =
+            ToGpuResult(WriteCellsOnGpu(pass.input, pass.places, pass.outputs), pass.material_index);
+        !written.has_value()) {
+      static_cast<void>(WaitForCountRuleOnGpu());
+      return std::unexpected(written.error());
+    }
+  }
+  if (const std::expected<void, ParticlesFailure> waited = ToGpuResult(WaitForCountRuleOnGpu(), 0);
+      !waited.has_value()) {
+    return std::unexpected(waited.error());
+  }
+
+  // Step 9: the try's record, the energies read from the GPU and summed in block order here, as the CPU sums them.
+  std::vector<double> block_energy_changes(block_count);
+  std::vector<double> block_energy_losts(block_count);
+  if (block_count != 0) {
+    if (const std::expected<void, BufferError> read =
+            ReadBuffer(*energy_change_built, std::span<double>(block_energy_changes));
+        !read.has_value()) {
+      return std::unexpected(ToBufferFailure(read.error(), 0, block_count * sizeof(double)));
+    }
+    if (const std::expected<void, BufferError> read =
+            ReadBuffer(*energy_lost_built, std::span<double>(block_energy_losts));
+        !read.has_value()) {
+      return std::unexpected(ToBufferFailure(read.error(), 0, block_count * sizeof(double)));
+    }
+  }
+  AdjustParticleCountResult result;
+  for (std::size_t pass_index = 0; pass_index < pass_count; ++pass_index) {
+    const CountRuleStatus& tally = tallies[pass_index];
+    MaterialTryState& material_state = state.materials[passes[pass_index].material_index];
+    result.mismatched_particle_count += tally.mismatched_particle_count;
+    result.split_count += tally.split_parent_count;
+    result.merged_group_count += tally.merged_chunk_count;
+    result.skipped_too_spread_count += tally.skipped_chunk_count;
+    result.waiting_particle_count += tally.waiting_particle_count;
+    result.lone_particle_count += tally.lone_particle_count;
+    material_state.removal_mark_count += tally.split_parent_count + tally.merged_member_count;
+    material_state.waiting_count += tally.descendant_count + tally.merged_chunk_count;
+  }
+  state.next_particle_id = first_id + all_new_particle_total;
+  std::fill_n(state.is_block_adjusted.begin() + cell_blocks.first_block, block_count, std::uint8_t{1});
+  result.kinetic_energy_change =
+      math::TreeSumOf(block_energy_changes.size(), [&block_energy_changes](std::size_t block) {
+        return block_energy_changes[block];
+      });
+  result.kinetic_energy_lost = math::TreeSumOf(block_energy_losts.size(), [&block_energy_losts](std::size_t block) {
+    return block_energy_losts[block];
+  });
+  return result;
+}
+// NOLINTEND(readability-function-cognitive-complexity)
+
+#endif
+
+// The pass on the GPU. Particles on the GPU cannot be built without GPU code, so a build without it never reaches the
+// failure.
+std::expected<AdjustParticleCountResult, ParticlesFailure> AdjustParticleCountOnProcessor(
+    // NOLINTNEXTLINE(misc-const-correctness): the GPU build writes the try; the CPU build only ignores it.
+    ParticlesTry& particles_try,
+    const grid::GridTables& tables,
+    grid::CellBlockRange cell_blocks
+) {
+#if defined(FLUIDITY_HAS_GPU)
+  return AdjustParticleCountOnGpu(particles_try, tables, cell_blocks);
+#else
+  static_cast<void>(particles_try);
+  static_cast<void>(tables);
+  static_cast<void>(cell_blocks);
+  return std::unexpected(ParticlesFailure{.error = ParticlesError::kRunOnCallFailed});
+#endif
+}
+
 }  // namespace
 
 std::expected<AdjustParticleCountResult, ParticlesFailure>
@@ -788,6 +1229,9 @@ AdjustParticleCount(ParticlesTry& particles_try, const grid::StaggeredGrid& grid
   const std::expected<grid::GridTables, ParticlesFailure> tables = CheckCall(storage, state, grid, cell_blocks);
   if (!tables.has_value()) {
     return std::unexpected(tables.error());
+  }
+  if (storage.run_on == RunOn::kGpu) {
+    return AdjustParticleCountOnProcessor(particles_try, *tables, cell_blocks);
   }
 
   // Step 2: every material is planned, room checked and places made, before anything is written, so a failure leaves
@@ -815,18 +1259,12 @@ AdjustParticleCount(ParticlesTry& particles_try, const grid::StaggeredGrid& grid
   PlanIdOffsets(plans, cell_blocks.block_count);
 
   // Step 4: the arrays to change. A material that writes none keeps its merge_wait_passes as they are.
-  std::vector<ArrayToChange<std::uint8_t>> merge_wait_passes_to_change(state.materials.size());
-  for (std::size_t material = 0; material < state.materials.size(); ++material) {
-    if (plans[material].new_merge_wait_passes.empty()) {
-      continue;
-    }
-    std::expected<ArrayToChange<std::uint8_t>, ParticlesFailure> change =
-        BuildMergeWaitPassesToChange(particles_try, material, cell_blocks);
-    if (!change.has_value()) {
-      return std::unexpected(change.error());
-    }
-    merge_wait_passes_to_change[material] = *change;
+  const std::expected<std::vector<ArrayToChange<std::uint8_t>>, ParticlesFailure> merge_wait_passes_built =
+      BuildMergeWaitPassesChanges(particles_try, plans, cell_blocks);
+  if (!merge_wait_passes_built.has_value()) {
+    return std::unexpected(merge_wait_passes_built.error());
   }
+  const std::vector<ArrayToChange<std::uint8_t>>& merge_wait_passes_to_change = *merge_wait_passes_built;
 
   // Step 5: write. Nothing here fails. The ids come from the plan's id offsets (block by block, inside a block material
   // by material). Inside a material the places of the plan put the descendants of the parents of block b, then the
@@ -898,6 +1336,38 @@ AdjustParticleCount(ParticlesTry& particles_try, const grid::StaggeredGrid& grid
     return block_energy_losts[block];
   });
   return result;
+}
+
+std::expected<MemoryEstimateEntry, ParticlesFailure> BuildCountRuleStackEstimate(RunOn run_on) {
+  MemoryEstimateEntry entry = {
+      .name = "particles: GPU stack of the count rule",
+      .counted_per = CountedPer::kGivenCount,
+      .given_count = 0,
+      .bytes_each = 0,
+      .copies = 1,
+      .kept_for = KeptFor::kWholeRun,
+      .where = MemoryWhere::kDriverStack,
+  };
+  if (run_on == RunOn::kCpu) {
+    return entry;
+  }
+  if (!CheckCanRunOn(run_on).has_value()) {
+    return std::unexpected(ParticlesFailure{.error = ParticlesError::kRunOnCallFailed});
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  std::uint64_t bytes_per_thread = 0;
+  std::uint64_t resident_threads = 0;
+  if (ComputeLargestCountRuleStackOnGpu(&bytes_per_thread) != RunOnCallStatus::kDone
+      || ComputeCountRuleResidentThreadsOnGpu(&resident_threads) != RunOnCallStatus::kDone) {
+    return std::unexpected(ParticlesFailure{.error = ParticlesError::kRunOnCallFailed});
+  }
+  entry.given_count = resident_threads;
+  entry.bytes_each = static_cast<std::uint32_t>(bytes_per_thread);
+  return entry;
+#else
+  // Without GPU code CheckCanRunOn never accepts the GPU, so no caller reaches this.
+  return std::unexpected(ParticlesFailure{.error = ParticlesError::kRunOnCallFailed});
+#endif
 }
 
 }  // namespace fluidity::particles

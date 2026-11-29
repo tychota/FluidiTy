@@ -312,11 +312,13 @@ class PlanBuilder {
     }
 
     if (settings_.run_on == RunOn::kGpu && may_be_split_and_merged) {
-      // The counts of the particles and the counts of the cell places of the count rule's prefix sums, one piece.
+      // The counts of the count rule's two prefix sums, which a sum writes over in place: one entry for the particles,
+      // then one for the cell places. Two buffers, since a prefix sum starts at the first entry of its buffer.
+      AddWorking(ParticlesArray::kCountRuleCounts, index, count, sizeof(std::uint32_t));
       AddWorking(
           ParticlesArray::kCountRuleCounts,
           index,
-          AddSaturating(count, MultiplySaturating(blocks, grid::kCellPlacesPerBlock)),
+          MultiplySaturating(blocks, grid::kCellPlacesPerBlock),
           sizeof(std::uint32_t)
       );
     }

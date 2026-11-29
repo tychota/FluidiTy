@@ -203,3 +203,28 @@ fluidity_add_test(
   LINKS
   fluidity_particles_test_support
 )
+
+fluidity_add_test(
+  count_rule_steps_in_every_thread_order_functional_test
+  SOURCES
+  count_rule_steps_in_every_thread_order.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_particles_test_support
+)
+
+fluidity_add_test(
+  count_rule_on_gpu_test
+  SOURCES
+  count_rule_on_gpu.test.cc
+  LABEL
+  gpu
+  TIER
+  functional
+  LINKS
+  fluidity_base_testing
+  fluidity_particles_test_support
+)

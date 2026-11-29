@@ -114,7 +114,11 @@ struct MaterialStorage {
   Buffer<std::uint32_t> first_order;
   Buffer<std::uint32_t> second_order;
   Buffer<std::uint64_t> regroup_working_array;
-  Buffer<std::uint32_t> count_rule_counts;  // GPU only, for a material that may be split and merged.
+  // GPU only, for a material that may be split and merged: the number of descendants of each particle of a range, then
+  // its exclusive prefix sum in place (one entry for each particle), and the number of merged particles of each cell
+  // place of the range, likewise (one entry for each cell place).
+  Buffer<std::uint32_t> count_rule_counts;
+  Buffer<std::uint32_t> count_rule_cell_counts;
   WaitingList waiting_list;
 };
 

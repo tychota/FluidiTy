@@ -389,8 +389,10 @@ void ApplyMaterialEntries(std::vector<ExpectedEntry>& entries, std::uint64_t cou
   entries.push_back(BuildOneCopy("particles: regroup working array", count, 8));
   ApplyWaitingListEntries(entries, is_snow);
   if (run_on == RunOn::kGpu && !is_snow) {
-    // One copy (design 5.11 item 8): 4 bytes for each particle and 4 for each of the 4096 cell places.
-    entries.push_back(BuildOneCopy("particles: count rule counts", count + kCellPlaces, 4));
+    // Two entries of one copy, as the paper's table lists them: 4 bytes for each particle, then 4 for each of the 4096
+    // cell places.
+    entries.push_back(BuildOneCopy("particles: count rule counts", count, 4));
+    entries.push_back(BuildOneCopy("particles: count rule counts", kCellPlaces, 4));
   }
 }
 
@@ -452,9 +454,9 @@ TEST(BuildParticlesMemoryEstimate, LiquidWithSnow_MatchTheDesignEntries) {
     ApplyMaterialEntries(expected, kLiquidLimit, false, run_on);
     ApplyMaterialEntries(expected, kSnowLimit, true, run_on);
     const std::vector<MemoryEstimateEntry> estimate = BuildParticlesMemoryEstimate(settings);
-    // Liquid 31 entries (32 on the GPU), snow 33, and 4 that exist once.
+    // Liquid 31 entries (33 on the GPU), snow 33, and 4 that exist once.
     const bool is_gpu = run_on == RunOn::kGpu;
-    ASSERT_EQ(expected.size(), is_gpu ? 65U : 64U);
+    ASSERT_EQ(expected.size(), is_gpu ? 66U : 64U);
     ASSERT_EQ(estimate.size(), expected.size() + 4U) << static_cast<int>(run_on);
     for (std::size_t position = 0; position < expected.size(); ++position) {
       CheckEntry(estimate[position], expected[position], position);

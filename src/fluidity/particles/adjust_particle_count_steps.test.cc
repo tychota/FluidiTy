@@ -298,5 +298,38 @@ TEST(ComputeIsMergeDue, EightAtOnce_TwoToSevenAtTheMaximum) {
   EXPECT_FALSE(ComputeIsMergeDue(2, 1, 16));
 }
 
+// The visit that the GPU thread of a cell runs numbers the particles as ComputeCellChunks does, and calls for the
+// chunks in chunk order: here two classes by plate side, a particle of the cell's size level, and a class of ten that
+// is cut into eight and two.
+TEST(ApplyToEachChunkOfRun, MatchesTheNumbersOfComputeCellChunks) {
+  const std::array<std::uint32_t, 16> plates = {7, 8, 7, 7, 9, 7, 7, 7, 7, 7, 7, 7, 8, 7, 7, 7};
+  TestRun run;
+  for (std::size_t position = 0; position < plates.size(); ++position) {
+    run.Add(position == 4 ? 0 : 1, kCarriesFittedChange, plates[position]);
+  }
+  std::vector<std::uint32_t> expected_numbers(plates.size(), 99);
+  const std::uint32_t expected_count = ComputeCellChunks(run.ToCellRun(), grid::SizeLevel{0}, expected_numbers.data());
+  std::vector<std::uint32_t> found_numbers(plates.size(), kNoChunk);
+  std::vector<std::uint32_t> call_order;
+  std::vector<std::uint32_t> member_counts;
+  ApplyToEachChunkOfRun(
+      run.ToCellRun(),
+      grid::SizeLevel{0},
+      [&](std::uint32_t chunk_number, const std::uint32_t* member_positions, std::uint32_t member_count) {
+        call_order.push_back(chunk_number);
+        member_counts.push_back(member_count);
+        for (std::uint32_t member = 0; member < member_count; ++member) {
+          found_numbers[member_positions[member]] = chunk_number;
+        }
+      }
+  );
+  EXPECT_EQ(found_numbers, expected_numbers);
+  EXPECT_EQ(call_order.size(), expected_count);
+  EXPECT_EQ(call_order, (std::vector<std::uint32_t>{0, 1, 2}));
+  // Plate 7 has thirteen too small particles (eight and five), plate 8 has two; the particle of plate 9 is the cell's
+  // size.
+  EXPECT_EQ(member_counts, (std::vector<std::uint32_t>{8, 5, 2}));
+}
+
 }  // namespace
 }  // namespace fluidity::particles

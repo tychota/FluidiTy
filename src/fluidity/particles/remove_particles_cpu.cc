@@ -218,7 +218,10 @@ std::expected<RemoveParticlesResult, ParticlesFailure> RemoveParticles(
   if (!fields.has_value()) {
     return std::unexpected(fields.error());
   }
-  const std::vector<std::uint64_t> indexes(particle_indexes.begin(), particle_indexes.end());
+  std::vector<std::uint64_t> indexes(particle_indexes.size());
+  for (std::size_t offset = 0; offset < particle_indexes.size(); ++offset) {
+    indexes[offset] = particle_indexes[offset];
+  }
   const std::expected<const std::uint64_t*, ParticlesFailure> placed_indexes =
       PlaceIndexes(storage.run_on, indexes, arrays.regroup_working_array, material_index);
   if (!placed_indexes.has_value()) {

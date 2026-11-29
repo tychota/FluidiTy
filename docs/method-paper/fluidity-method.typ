@@ -3647,6 +3647,23 @@ order is summed, and the block sums are added by the tree sum in block order (@s
 less for merges with a positive gap, where it is minus the energy the merges lost. Mass and rest volume are exact up to
 the fixed-order sums, and momentum is exact. The integer counts are sums of per-block values.
 
+*On the GPU.* The pass is a chain of launches, each with one thread for each item, and no thread reads what another
+thread of its launch writes. One thread for each particle counts the descendants it makes (0 unless it is too large) and
+one thread for each active cell cuts the cell's too small particles into chunks and counts the chunks that merge; the
+cell's thread makes the chunks alone, whatever the number of particles of the cell and whichever thread blocks they
+fall into, so the chunks are the CPU's. The threads add their tallies to a status record with integer atomic additions.
+The host reads the record, makes the checks of the CPU in the same order (marks, then room, then ids), and turns each
+of the two arrays of counts into places with an exclusive prefix sum of integers (@sec-stable-order). A thread's place
+in the waiting list is its sum plus the merged particles of the earlier blocks (for a parent) or the descendants of the
+blocks up to its own (for a merge), and its id is the same count from the ids given before its block, which one thread
+sums over the new particles of every block and material in order. Then the same threads write their own places, their
+own removal marks and their own `merge_wait_passes`. The energies are one partial for each block, made by one thread for
+each block in grouped order and summed by the tree sum on the CPU, so the places, the ids and the counts are the CPU's
+bytes and the energies are within the tolerance of the sums. The thread that decides a chunk keeps its eight particles
+and the merge made from them as locals, more than the driver's default stack of 1,024 bytes, so the memory plan of a run
+that uses the GPU adds the entry "particles: GPU stack of the count rule" (`BuildCountRuleStackEstimate`), counted
+once for the largest stack of its modules.
+
 *The bound.* A group of two or more particles of one class persists at most 16 passes after it last gained a member,
 unless the gap test stops it; at most one lone particle per cell, material, side, `flags` and size level
 persists, with no time bound. Both are reported, as `waiting_particle_count` and `lone_particle_count`; the step's

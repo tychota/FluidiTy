@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "fluidity/base/mat3.h"
+#include "fluidity/base/memory_count.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
@@ -1207,6 +1208,16 @@ TEST(AdjustParticleCount, AdjustedArrayOfOtherSize_IsInternalFault) {
   ASSERT_FALSE(adjusted.has_value());
   EXPECT_EQ(adjusted.error().error, ParticlesError::kInternalFault);
   CheckTryIsAsItWas(*particles_try, before);
+}
+
+// On the CPU the count rule keeps no stack and its estimate entry counts nothing; it is a driver-stack entry, which a
+// plan counts once for the largest of its modules, not in the sum of its entries.
+TEST(BuildCountRuleStackEstimate, OnCpu_CountsNothing) {
+  const std::expected<MemoryEstimateEntry, ParticlesFailure> entry = BuildCountRuleStackEstimate(RunOn::kCpu);
+  ASSERT_TRUE(entry.has_value());
+  EXPECT_EQ(entry->name, "particles: GPU stack of the count rule");
+  EXPECT_EQ(entry->where, MemoryWhere::kDriverStack);
+  EXPECT_EQ(entry->given_count * entry->bytes_each, 0U);
 }
 
 }  // namespace
