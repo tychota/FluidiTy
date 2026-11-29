@@ -6,7 +6,7 @@ then the ledger (its "Tasks" part and the "Session 1, after the resume card" lin
 ## Where things are
 
 - Code: worktree `../FluidiTy-rebuild`, branch `rebuild`, upstream `origin/rebuild`. Pushed head `3abd110e`, CI green
-  (all 9 jobs). Tasks 1 to 10 are on it (Task 11 is landed on top, not pushed: head `1e0d2ad0`). The history from Task 8 on was reworded and force-pushed on 2026-11-29
+  (all 9 jobs). Tasks 1 to 10 are on it (Tasks 11 and 12 are landed on top, not pushed: head `a0e8b06b`). The history from Task 8 on was reworded and force-pushed on 2026-11-29
   (owner's choice): hashes in the ledger before that line are the old ones (map: `old-commits.txt`,
   `new-commits.txt` in the ledger folder).
 - Other worktrees: `../FluidiTy-proof` (branch `task-11`: Task 11 = `de71d45e` + fix `30a6b960`, Opus re-review
@@ -25,15 +25,16 @@ then the ledger (its "Tasks" part and the "Session 1, after the resume card" lin
 |---|---|
 | 1 to 10 | closed, on rebuild and pushed |
 | 11 try, add, group (CPU) | closed; on rebuild (`b5051f6a`, `1e0d2ad0`), not pushed |
-| 12 change arrays, commit | `75b12d79` on `task-12`; review CHANGES_NEEDED (I1); Ruling 14: reads fill unwritten blocks, only CommitTry fails; fix 1 = `e9fe987a` (DONE); Opus re-review running: `task-12-fix1-review.md` |
+| 12 change arrays, commit | closed; on rebuild (`1edd2510`, `a0e8b06b`), not pushed |
 | 13 to 24 | open; no brief yet |
 
 ## What to do first
 
-1. Read `task-12-fix1-review.md` (Opus re-review of e9fe987a).
-   Approved: cherry-pick 75b12d79 and e9fe987a onto rebuild, copy notes. Changes needed: fresh Sonnet fix agent.
-2. Write the Task 13 brief (plan text, design sections it names, Global Constraints, consumes checked) and dispatch.
-3. Push after a full gate when a few tasks have landed; read CI once.
+1. Run the full gate on rebuild (`a0e8b06b`) in `../FluidiTy-rebuild`, push `rebuild` (never refs/notes), read CI once.
+2. Write the Task 13 brief (plan text, the design sections it names, Global Constraints, consumes checked against
+   the code; note Ruling 13's test `CommitTry, RemovedNotGrouped_IsGroupingStale`) and dispatch it (Sonnet) in
+   `../FluidiTy-proof` on a new branch from the rebuild head. Its review is Sonnet (mechanical).
+3. Then Task 14 onward in plan order.
 
 ## Rulings since the last card (details in the ledger)
 
