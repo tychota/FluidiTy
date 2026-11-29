@@ -1,5 +1,7 @@
 fluidity_add_headers(
   add_particles.h
+  adjust_particle_count.h
+  adjust_particle_count_steps.h
   check_particles_gpu.h
   compute_amounts_gpu.h
   group_particles_by_block.h
@@ -25,6 +27,7 @@ target_sources(
   fluidity
   PRIVATE
     add_particles_cpu.cc
+    adjust_particle_count_cpu.cc
     check_particles_cpu.cc
     compute_amounts_cpu.cc
     group_particles_by_block_cpu.cc
@@ -41,6 +44,18 @@ fluidity_add_gpu_sources(check_particles_gpu.cu compute_amounts_gpu.cu group_par
 
 fluidity_add_test(
   add_particles_test SOURCES add_particles.test.cc LABEL cpu LINKS fluidity_particles_test_support
+)
+fluidity_add_test(
+  adjust_particle_count_test
+  SOURCES adjust_particle_count.test.cc
+  LABEL cpu
+  LINKS fluidity_particles_test_support
+)
+fluidity_add_test(
+  adjust_particle_count_steps_test
+  SOURCES adjust_particle_count_steps.test.cc
+  LABEL cpu
+  LINKS fluidity_particles_test_support
 )
 fluidity_add_test(
   group_particles_by_block_test

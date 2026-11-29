@@ -14,6 +14,7 @@
 #include "fluidity/grid/find_cell_at.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/particles/adjust_particle_count.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles_error.h"
 
@@ -21,9 +22,6 @@ namespace fluidity::particles {
 namespace {
 
 constexpr std::size_t kFullChunkSize = 8;
-
-// Passes after which a chunk of two to seven merges: the first member's count, once this pass has added one.
-constexpr int kMergeWaitPassLimit = 16;
 
 // A too small particle with its place in the flat sort.
 struct SmallEntry {
@@ -55,7 +53,7 @@ ChunkFate ToChunkFate(std::span<const SmallEntry> chunk) {
   if (member_count == 1) {
     return ChunkFate::kLone;
   }
-  return first_member_merge_wait_passes + 1 >= kMergeWaitPassLimit ? ChunkFate::kMergesNow : ChunkFate::kWaits;
+  return first_member_merge_wait_passes + 1 >= kMaxMergeWaitPasses ? ChunkFate::kMergesNow : ChunkFate::kWaits;
 }
 
 std::string ToText(std::uint64_t value) {
