@@ -5,27 +5,25 @@ then the ledger (its "Tasks" part and the "Session 1, after the resume card" lin
 
 ## Where things are
 
-- Code: worktree `../FluidiTy-rebuild`, branch `rebuild`. Pushed `e5401a14` = Tasks 1 to 18 with all fix batches. CI
-  there is red only on the three Windows jobs: MSVC C4456 in tests/particles/count_rule_against_reference.test.cc:335,
-  fixed inside Task 19's commit (lands next; push after a full gate and read CI).
-- `../FluidiTy-proof`, branch `task-19`: Task 19 = `e0257566` + fix 1 running (`task-19-fix1-brief.md`, Rulings 17-19);
-  then Opus re-review; cherry-pick onto rebuild, copy notes.
-- `../FluidiTy-fix`: free (no built Lean project: agents there run `--only` steps, never the proof step).
+- Code: worktree `../FluidiTy-rebuild`, branch `rebuild`. Local head `d7b08fa9` = Tasks 1 to 19, NOT pushed (pushed:
+  `e5401a14`, whose CI is red only on the three Windows jobs: MSVC C4456, fixed in Task 19's commits). The full gate on
+  d7b08fa9 failed twice only on debug grid functional tests timing out under load 29 (mediaanalysisd, CrowdStrike):
+  rerun `uv run python tools/check_commit.py --speed full` on a quiet machine, then push and read CI.
+- `../FluidiTy-proof` (warm builds, Lean built) and `../FluidiTy-fix` (no Lean: `--only` steps) are free.
 - Estimate page: https://claude.ai/artifact/5jWA3R12E9aNFbaG7EZeE5 (33.6% overall, 25.6% code).
 
 ## State of the tasks
 
 | Task | State |
 |---|---|
-| 1 to 18 | closed, on rebuild, pushed |
-| 19 merge half | `e0257566` on task-19; fix 1 running; Opus re-review next |
-| 20 to 24 | open; no brief yet (20 = count on the GPU, needs 19) |
+| 1 to 19 | closed, on rebuild (19 not yet pushed) |
+| 20 to 24 | open; no brief yet (20 = count pass on the GPU) |
 
 ## What to do first
 
-1. Read `task-19-fix1-report.md`; dispatch the Opus re-review; approved: cherry-pick, full gate, push, read CI
-   (Windows must be green).
-2. Write the Task 20 brief (GPU count pass: copy Rulings 16-19 into it) and dispatch; then Tasks 21 to 24.
+1. Full gate on d7b08fa9 when quiet; push; read CI (Windows must be green).
+2. Write the Task 20 brief (GPU count pass: copy Rulings 13 to 19 into it; MSVC shadowing note) and dispatch in
+   `../FluidiTy-proof` on a branch from the rebuild head; Opus review (device). Then Tasks 21 to 24.
 
 ## Rulings since the last card (details in the ledger)
 
