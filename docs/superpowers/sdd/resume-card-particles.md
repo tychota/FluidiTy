@@ -5,29 +5,27 @@ then the ledger (its "Tasks" part and the "Session 1, after the resume card" lin
 
 ## Where things are
 
-- Code: worktree `../FluidiTy-rebuild`, branch `rebuild` (upstream `origin/rebuild`). Pushed `e4ff8fb3` (Tasks 1 to 17
-  and fix batch 2; CI red only on cuda-compile windows: MSVC C4459, fixed in c2a2f2a1). Local head `e260ca31` = fix
-  batch 3 (c2a2f2a1 Task 16 fix + C4459, e260ca31 Task 15 Minors), Opus review running: `fix-batch-3-review.md`.
-- `../FluidiTy-fix`, branch `task-18`: Task 18 = `04d4b4c9` + fix running (`task-18-fix1-brief.md`, Ruling 16). This
-  worktree has no built Lean project: agents there run `--only` steps, never the proof step or `--speed commit`.
-- `../FluidiTy-proof`: free (last branch task-15, landed). Warm builds and Lean project.
-- Planning: this checkout, branch `rebuild-planning`; ledger and reports in `../FluidiTy-rebuild/.superpowers/sdd/2026-11-14-rebuild-03-particles/`.
-- Estimate page (functional analysis): https://claude.ai/artifact/5jWA3R12E9aNFbaG7EZeE5 (33.6% overall, 25.6% code).
+- Code: worktree `../FluidiTy-rebuild`, branch `rebuild`. Pushed `e5401a14` = Tasks 1 to 18 with all fix batches. CI
+  there is red only on the three Windows jobs: MSVC C4456 in tests/particles/count_rule_against_reference.test.cc:335,
+  fixed inside Task 19's commit (lands next; push after a full gate and read CI).
+- `../FluidiTy-proof`, branch `task-19`: Task 19 = `e0257566` + fix 1 running (`task-19-fix1-brief.md`, Rulings 17-19);
+  then Opus re-review; cherry-pick onto rebuild, copy notes.
+- `../FluidiTy-fix`: free (no built Lean project: agents there run `--only` steps, never the proof step).
+- Estimate page: https://claude.ai/artifact/5jWA3R12E9aNFbaG7EZeE5 (33.6% overall, 25.6% code).
 
 ## State of the tasks
 
 | Task | State |
 |---|---|
-| 1 to 17 | closed, on rebuild (16's fix in review as fix batch 3) |
-| 18 split half | `04d4b4c9` on task-18; fix 1 running (Ruling 16); then Opus re-review; lands by cherry-pick |
-| 19 to 24 | open; no brief yet (Task 19 merge half needs Task 18) |
+| 1 to 18 | closed, on rebuild, pushed |
+| 19 merge half | `e0257566` on task-19; fix 1 running; Opus re-review next |
+| 20 to 24 | open; no brief yet (20 = count on the GPU, needs 19) |
 
 ## What to do first
 
-1. Read `fix-batch-3-review.md`; approved: run the full gate on rebuild, push, read CI (windows job must be green).
-2. Read `task-18-fix1-report.md`; dispatch the Opus re-review; on approval cherry-pick both Task 18 commits onto
-   rebuild (expect CMakeLists conflicts: keep both sides) and copy notes.
-3. Write the Task 19 brief (merge half) and dispatch in `../FluidiTy-proof`.
+1. Read `task-19-fix1-report.md`; dispatch the Opus re-review; approved: cherry-pick, full gate, push, read CI
+   (Windows must be green).
+2. Write the Task 20 brief (GPU count pass: copy Rulings 16-19 into it) and dispatch; then Tasks 21 to 24.
 
 ## Rulings since the last card (details in the ledger)
 
@@ -45,6 +43,9 @@ then the ledger (its "Tasks" part and the "Session 1, after the resume card" lin
   failing id over all materials.
 - 16 (owner): AdjustParticleCount is kGroupingStale unless grouped in this same try for this grid; cell resize
   groups before its count pass (planning f37902e9).
+- 17 (coordinator): the try keeps a per-block byte "adjusted since the last grouping"; a count pass over an
+  adjusted block is kGroupingStale. 18: ids go block by block, then material inside a block. 19: across range cuts,
+  arrays, ids and counts match by bytes, the result's energies within the float tolerance.
 - `HasField` stays in the allowed names (owner). Task 11 added `CommitTry`, `RejectTry` (design 11.6 names).
 - Decided (design silent): order buffer items = max(max_particle_count + max_added_per_try, 64 x max_cell_blocks + 1);
   sum buffer items = max(max_particle_count, max_cell_blocks). Add to design 5.11 item 8 at the audit.
@@ -62,6 +63,9 @@ then the ledger (its "Tasks" part and the "Session 1, after the resume card" lin
 - kOutsideGrid names the lowest id of the first failing material (documented; owner note if it matters).
 
 ## Lessons from these sessions
+
+- MSVC C4456-C4459 (local hiding a local, parameter, member or namespace name) reached CI twice; tell every agent,
+  and consider adding clang's -Wshadow checks to the gate (owner to decide).
 
 - MSVC (CI windows CUDA job) treats warning C4459 (a local hiding a namespace-scope name) as an error; the local gate
   does not see it: never reuse a namespace constant's name for a local.
