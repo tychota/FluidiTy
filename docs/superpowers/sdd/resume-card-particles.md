@@ -1,88 +1,82 @@
-# Resume card: particles, building (written 2026-11-28, end of the first build session)
+# Resume card: particles, building (written 2026-11-29, end of the second build session)
 
 For a fresh coordinator session. Read this, then `how-to-run-a-module.md` and `dispatch-template.md` beside it,
-then the ledger (its "Tasks" part holds every hand-back of the first session).
+then the ledger (its "Tasks" part and the "Session 1, after the resume card" lines hold every hand-back).
 
 ## Where things are
 
-- Code: worktree `../FluidiTy-rebuild`, branch `rebuild`. Pushed BASE `74e1861a` (CI green). Local head `578d57bb`
-  (Tasks 1, 2, 4 closed; Tasks 3, 5, 8 landed, their fixes open), then Task 9 31f34710, Task 7 b8f22802; NOT pushed: gate it in `~/fluidity-gate-check`
-  before a push (the cuda step needs Docker, see Environment). Task 7 b8f22802 is on top.
-- Other worktrees: `../FluidiTy-fix` (branch `fix-batch-1` from `578d57bb`, fix rounds), `../FluidiTy-proof`
-  (branch `task-06`, commit `c7c31dd3`, not landed). Never build or check out `main`.
+- Code: worktree `../FluidiTy-rebuild`, branch `rebuild`, upstream `origin/rebuild`. Pushed head `3abd110e`, CI green
+  (all 9 jobs). Tasks 1 to 10 are on it. The history from Task 8 on was reworded and force-pushed on 2026-11-29
+  (owner's choice): hashes in the ledger before that line are the old ones (map: `old-commits.txt`,
+  `new-commits.txt` in the ledger folder).
+- Other worktrees: `../FluidiTy-proof` (branch `task-11`: Task 11 = `de71d45e` + fix `30a6b960`, Opus re-review
+  running or done: `task-11-fix1-review.md`; its builds and Lean project are warm, use it for the next task),
+  `../FluidiTy-fix` (branch `paper-commit-rule`, landed; it has no built Lean project: never run the proof step or
+  the commit speed there, it compiles Mathlib from scratch). Never build or check out `main`.
 - Planning: this checkout, branch `rebuild-planning`. Plan: `docs/superpowers/plans/2026-11-14-rebuild-03-particles.md`.
-  Design: `docs/superpowers/specs/modules/03-particles-design.md` (1,367 lines; briefs attach sections, never all).
-- Ledger, briefs, reports, reviews (not in git): `../FluidiTy-rebuild/.superpowers/sdd/2026-11-14-rebuild-03-particles/`
-  (`progress.md`: Rulings 1 to 10, every task's state, parked items).
-- Gate: `uv run python tools/check_commit.py --speed quick|commit|full` in the worktree.
+  Design: `docs/superpowers/specs/modules/03-particles-design.md` (briefs attach sections, never all).
+- Ledger, briefs, reports, reviews (not in git): `../FluidiTy-rebuild/.superpowers/sdd/2026-11-14-rebuild-03-particles/`.
+- Gate: `uv run python tools/check_commit.py --speed quick|commit|full` in the worktree. Docker (colima) runs now, so
+  the cuda step runs; `--only <step>` runs one step.
 
 ## State of the tasks
 
 | Task | State |
 |---|---|
-| 1 contact in place | closed (de2e5dcd + fix), on rebuild |
-| 2 paper: particles, grouping, try | closed (7468b8ff + fix 737654c8), on rebuild |
-| 3 paper: split, merge, count | on rebuild (b6d07173 + fix 93aadde9); round 2 = 6b561fd9 on fix-batch-1, re-review next |
-| 4 errors, fields | closed (c826e09a) |
-| 5 formulas | on rebuild (c6b3624a); fix = 352e4582 on fix-batch-1, re-review next |
-| 6 Lean proof, gate step `proof` | approved on branch task-06 (c7c31dd3); owes Minor 1..5 and a full commit gate |
-| 7 comparison with main | closed (b8f22802, on rebuild); two quadratic values hand-worked, see ledger |
-| 8 test grids and sets | on rebuild (2df4b4cc); fix = 7f61cb95 on fix-batch-1, re-review next |
-| 9 arrays, limits, estimate | on rebuild (31f34710); review CHANGES_NEEDED (I1, I2 tests; m1..m10), fix queued; owes a clean gate |
-| 10 to 24 | open |
+| 1 to 10 | closed, on rebuild and pushed |
+| 11 try, add, group (CPU) | `de71d45e` + `30a6b960` on task-11; if the re-review approves, cherry-pick both onto rebuild and copy notes |
+| 12 change arrays, commit | brief written (`task-12-brief.md`); dispatch after Task 11 lands (Opus review) |
+| 13 to 24 | open; no brief yet |
 
 ## What to do first
 
-1. Read the hand-backs that arrive (Task 9 review, Task 7, fix batch 1). If this session ended before they
-   arrived (Task 7 and fix batch 1 did arrive and are recorded), look at the branches: `git -C ../FluidiTy-rebuild log --oneline 31f34710..` and `git -C
-   ../FluidiTy-fix log --oneline 578d57bb..`, and the files `task-09-review.md`, `task-07-report.md`,
-   `fix-batch-1-report.md`. Task 9's design-silent choices (buffer sizes, count rule counts without a total item)
-   are listed in the ledger for the review to judge.
-2. Fix batch 1 is done (`fix-batch-1-report.md`): 7f61cb95 (Task 8), 352e4582 (Task 5, also rewords the glossary
-   entry of kMergeGapFloor: review it), 6b561fd9 (Task 3). Re-review: Opus for 352e4582 and 6b561fd9, Sonnet for
-   7f61cb95. Then cherry-pick them in that order onto `rebuild` when its worktree is clean, copy notes with
-   `git notes --ref=claude-session copy -f <old> <new>`.
-3. Task 6: one Sonnet fix agent in `../FluidiTy-proof` for the review's Minor 1..5 and a full commit gate on a
-   quiet machine; then cherry-pick onto `rebuild`.
-4. One fresh Sonnet fix agent for Task 9 (I1, I2, small m's; `task-09-review.md`); Task 10 onward in plan order (Task 10 brief not written yet).
-5. Gate the head in the clone, push `rebuild`, read the CI result once and report it.
+1. Read `task-11-fix1-review.md`. Approved: `git -C ../FluidiTy-rebuild cherry-pick de71d45e 30a6b960`, then
+   `git notes --ref=claude-session copy -f <old> <new>` for each. Changes needed: a fresh Sonnet fix agent.
+2. Dispatch Task 12 (Sonnet) in `../FluidiTy-proof` on a new branch from the rebuild head; Opus review.
+3. Then Task 13 onward in plan order. Push after a full gate when a few tasks have landed; read CI once.
 
-## Rulings made this session (details in the ledger)
+## Rulings since the last card (details in the ledger)
 
-- 8: memory per particle from design 5.11 item 8 (one liquid 407 B; snow and springy 565 B; +16 N per ingredient).
-- 9: merge waiting wording only; the rule is "the chunk's first particle's count >= 16".
-- 10: every particles test grid has room `kTestGridCellBlocks = 144` (cascade grid A needs 16 + 64 + 64).
-- Design sections to change at the as-built audit: 6.4 (1100-1101), 5.11 item 8 (copies = 1 for count rule
-  counts), 5.6 (831, 834, 855-856); plan line 271 (room 144).
+- 11 (owner): `max_particle_count = 0` is kBadInput. m8: a limit below the current count reports the current count.
+- 12 (coordinator, in Task 10): `GroupedParticles::lowest_outside_grid_id` (0 none).
+- 13 (owner, option D): a try adds and removes particles only before it groups. Open-side removal moved from step
+  stage 16 to stage 1 of the next step; `CommitTry` fails kGroupingStale when anything waits or a mark is set;
+  `RemoveParticles` on a loaded try is kBadInput and `ReadParticleGroups` carries no mark; gas `FindMarkerChanges`
+  ignores markers outside the committed grid. Designs 03, 09, 10 and plan Tasks 11, 13, 22 updated (planning commit
+  796d4705); paper and its figure 24 updated (on rebuild). Decision page: https://claude.ai/artifact/TfwdH8NQavgQmwebUtasoT
+- `HasField` stays in the allowed names (owner). Task 11 added `CommitTry`, `RejectTry` (design 11.6 names).
+- Decided (design silent): order buffer items = max(max_particle_count + max_added_per_try, 64 x max_cell_blocks + 1);
+  sum buffer items = max(max_particle_count, max_cell_blocks). Add to design 5.11 item 8 at the audit.
+- Design sections to change at the as-built audit: 6.4 (1100-1101), 5.11 item 8 (copies 1 for count rule counts;
+  the two item rules above; order/sum entries given_count = bytes), 5.6 (831, 834, 855-856), 5.5 line 787 ("28 pair
+  products": the glossary now says "far above the rounding of the outer products and sums that form the gap"); plan
+  line 271 (room 144).
 
-## Questions waiting for the owner (ask in the next round, with a recommendation)
+## Notes for later tasks
 
-1. `CommitTry` when the try holds removed or waiting particles not yet grouped in: the design does not say.
-   Recommend: `kGroupingStale`. Needed before Task 12 (else a definition task).
-2. The verb `HasField` (a design name) was added to `tools/check_rules_allowed_names.txt` by Task 4; its commit
-   message did not name it for the owner's review.
+- Task 12: a grouping writes every array in full, so it sets every block's written marks for those arrays; check
+  order in CommitTry: kGroupingStale, then kArrayPartlyWritten.
+- Task 16: remove grouping's kRunOnCallFailed for GPU particles (Task 11 left it).
+- Task 22: it touches `remove_particles_cpu.cc` for the loaded-try kBadInput.
+- kOutsideGrid names the lowest id of the first failing material (documented; owner note if it matters).
 
-## Environment
+## Lessons from these sessions
 
-- colima was stopped by the owner's restart, which failed: `~/.colima/default/colima.yaml` says `disk: 60` but the
-  VM disk is 100 GiB (no shrinking). Start with `colima start --disk 100` (or set disk: 100). The docker context
-  is now `colima`. Until Docker answers, the gate's cuda step fails with "Docker is not running". Agents are told not to touch Docker and to record cuda as not run; gate in the clone before a push.
-- Machine load was very high (load average up to 290) while Mathlib, two CMake builds and the Lean build ran:
-  unit tests then fail only on the debug time limit. Rerun before suspecting a change.
-
-## Lessons from this session
-
-- Paper text: a source line that starts with `=`, `-`, `+` or `N.` becomes a heading or list item; the gate's
-  paper step does not catch it. Every paper review renders the PDF and looks.
-- Two agents cannot gate in one worktree (the gate refuses a dirty tree, and builds collide): a second building
-  job always gets its own worktree; land its commits by cherry-pick when the main worktree is clean.
-- A fresh worktree's first gate builds every dependency (slow).
+- A source line in the paper that starts with `=`, `-`, `+` or `N.` becomes a heading or list item; every paper
+  review renders the PDF and looks.
+- Two agents cannot gate in one worktree; a second building job gets its own worktree and lands by cherry-pick.
+- A fresh worktree's proof step compiles Mathlib from scratch (hours): reuse `../FluidiTy-proof` or the rebuild worktree.
+- Padded structs (`contact::PlateSide`) must be compared by field, never memcmp: it fails on Linux only.
+- The machine's load (CrowdStrike, Lean builds, colima) makes unit tests cross 200 ms; rerun when quiet.
+- The harness moves a gate run over ~3 minutes to the background; agents then read its output file.
+- The gate's message step checks `@{upstream}..HEAD`; without an upstream it checks HEAD only. `rebuild` now has one.
 
 ## Rules that are easy to get wrong
 
-- The repository is public: no trailer, no tool or model name, no process word in a commit message. The session
-  link goes only into local git notes through `tools/add_session_note.py`; never push `refs/notes`.
+- The repository is public: no trailer, no tool or model name, no process word (brief, review, reviewer, fixup,
+  subagent, agent) in a commit message. The session link goes only into local git notes through
+  `tools/add_session_note.py`; never push `refs/notes`.
 - No pull request. Read CI after each push. GPU commits end with `GPU: compiled, not run`.
-- At most two building jobs (one task plus one fix or tooling agent). A fresh agent for each fix round.
-- Sonnet for implementers and for reviews of mechanical tasks; Opus for reviews of definition, numerics, device
-  and integration tasks. Name the model at every dispatch.
+- At most two building jobs. A fresh agent for each fix round.
+- Sonnet for implementers and mechanical reviews; Opus for definition, numerics, device and integration reviews.
+  Name the model at every dispatch.
