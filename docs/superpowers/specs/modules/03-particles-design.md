@@ -400,7 +400,8 @@ struct AdjustParticleCountResult {
                                              // 0 up to rounding for splits, <= 0 for merges.
 };
 // Applies the rule of section 5.6 to every material that may be split and merged, in the given cell blocks of
-// `grid`, the grid the try is grouped for (kGroupingStale otherwise): every particle whose size_level differs from
+// `grid`, the grid the try was grouped for in this same try (kGroupingStale otherwise, owner 2026-11-29: a grouping
+// of an earlier try or for another grid is stale, so every particle is judged by its current cell): every particle whose size_level differs from
 // its active cell's level on grid is split (too large) or merged with its cell's like particles (too small); every
 // other particle's merge_wait_passes becomes 0. Called by ResizeCells at every resize pass, also when no cell
 // changed. DECIDED name. Fails only on kBadInput (the range, rule of A116: a range not inside the grouping's blocks,

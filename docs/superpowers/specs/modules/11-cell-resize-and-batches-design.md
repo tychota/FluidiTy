@@ -1180,7 +1180,10 @@ measured in the sand module.
    (5.3 rules 3 to 5).
 3. ~~If the plan is empty, no particle wants a split or merge and no wait array changes: `RejectResize`, `resized =
    false`, no error.~~ **Replaced** (A67): if the plan is empty and no wait array changes, `particles::AdjustParticleCount`
-   runs at once with the committed grid as both grids (and the end-pose inputs as both inputs) on the particle try;
+   runs at once with the committed grid as both grids (and the end-pose inputs as both inputs) on the particle try,
+   after `particles::GroupParticlesByBlock` for that grid in the same try (owner, 2026-11-29: AdjustParticleCount is
+   `kGroupingStale` unless the try was grouped in this try for this grid, so a particle that drifted since the step's
+   grouping is judged by its current cell);
    it counts the mismatched particles (`size_level` other than the cell's, materials `kMayBeSplitAndMerged`). When
    `mismatched_particle_count == 0` it changed nothing: `RejectResize`, `resized = false`, no error (nothing to do).
    Otherwise the pass goes on as a same-cell resize (the list unchanged, `version + 1`, as for a wait-array change),
