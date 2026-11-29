@@ -5,7 +5,6 @@
 #include <gtest/gtest.h>
 
 #include <array>
-#include <cstddef>
 #include <expected>
 
 #include "fluidity/base/buffer.h"

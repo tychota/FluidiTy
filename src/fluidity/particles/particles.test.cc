@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -784,7 +785,13 @@ void CheckPairPattern(const ArrayPair<Value>& pair, const PatternFill& fill) {
   }
   const std::vector<Value> pattern = BuildPattern<Value>(fill);
   const std::vector<Value> read = ReadFirst(pair.committed, fill.value_count);
-  EXPECT_EQ(std::memcmp(read.data(), pattern.data(), pattern.size() * sizeof(Value)), 0) << fill.salt;
+  if constexpr (std::is_same_v<Value, contact::PlateSide>) {
+    // A plate side has 3 padding bytes after `side`; the write copies them from an unspecified source, so compare the
+    // fields.
+    EXPECT_TRUE(std::equal(read.begin(), read.end(), pattern.begin(), pattern.end())) << fill.salt;
+  } else {
+    EXPECT_EQ(std::memcmp(read.data(), pattern.data(), pattern.size() * sizeof(Value)), 0) << fill.salt;
+  }
 }
 
 void WritePatterns(Particles& particles) {
