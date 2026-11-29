@@ -3336,8 +3336,8 @@ the committed values. A try is a set of changes made in the other buffers, and i
   other indexes, so it gathers through a working array (@proc-group-particles). `velocity.for_this_step` has one
   buffer: it is made and used inside one try.
 + After a failed stage the try's arrays are unspecified, and the try can only be rejected.
-+ `CommitTry` checks that each changed array was written for all cell blocks, then makes the try's buffers the committed
-  ones (@proc-commit-try).
++ `CommitTry` checks first that nothing waits and no removal mark is set (`kGroupingStale`), then that each changed
+  array was written for all cell blocks, then makes the try's buffers the committed ones (@proc-commit-try).
 + `RejectTry` forgets which buffers were written. Ids, counts, versions and values are as before `BuildTry`.
 
 The invariant is that no write pointer handed out by a try ever points at a committed buffer. The old code copied the
@@ -3712,12 +3712,11 @@ until the grouping of the same try drops them, and that grouping also brings the
 state holds no waiting particle, no removed particle and no removal mark. `CheckGrouping` returns `kGroupingStale`
 after any add or remove until `GroupParticlesByBlock` runs (@proc-group-particles), and `CommitTry` returns the same
 status for a try in that state (@proc-commit-try). A particle that leaves the domain through an open side in stage 16
-is the one case that is not removed before the grouping: it is committed where it ended, beyond that side, and the
+is the one case not removed in the step where it leaves: it is committed where it ended, beyond that side, and the
 next step removes it in its stage 1, beside the outlet and gas-marker removals, before its stage 2 grouping.
 
 #figure(
   particle-add-remove-order-figure(),
-  placement: auto,
   caption: [Two consecutive steps. Stage 1 adds and removes, stage 2 groups: the waiting particles come in and the
     removed ones are dropped. Removal marks may exist only from stage 1 to stage 2. In stage 16 a particle ends beyond
     the open top side; the commit in stage 20 holds it, and the next step removes it in its stage 1 and drops it in its

@@ -15,7 +15,7 @@
   // Extra room between the two steps.
   let step-break = 0.3
   let first-x = 0.68
-  let stage-x(index) = first-x + spacing * index + if index >= 5 { step-break } else { 0 }
+  let stage-x(index) = first-x + spacing * index + if index >= 6 { step-break } else { 0 }
   let text-width = 1.46cm
   // A short label in a narrow column: left to right, centred, never justified or hyphenated.
   let narrow(body, size: label-size) = align(center, box(width: text-width, {
@@ -30,6 +30,7 @@
     ([2], [group], [waiting in, removed dropped]),
     ([3–15], [other stages], []),
     ([16], [move], []),
+    ([17–19], [other stages], []),
     ([20], [commit], [nothing waits, no mark]),
     ([1], [add, remove], [removes the particle]),
     ([2], [group], [drops it]),
@@ -38,7 +39,7 @@
   // The time line, under the boxes.
   line(
     (0, 0),
-    (stage-x(6) + box-width / 2 + 0.25, 0),
+    (stage-x(7) + box-width / 2 + 0.25, 0),
     stroke: geometry-stroke + black,
     mark: arrow-mark,
   )
@@ -51,7 +52,6 @@
       box-width,
       box-height,
       text(weight: "bold", number),
-      box-fill: if index == 0 or index == 1 or index == 5 or index == 6 { fill-emphasis } else { fill-plain },
     )
     content((stage-x(index), 0.75), narrow(name))
     if detail != [] {
@@ -72,8 +72,8 @@
     line((right, 2.3), (right, 2.15), stroke: guide-stroke + black)
     content(((left + right) / 2, 2.3), anchor: "south", padding: 0.08, text(weight: "bold", title))
   }
-  span(0, 4, [step n])
-  span(5, 6, [step n + 1])
+  span(0, 5, [step n])
+  span(6, 7, [step n + 1])
 
   // Removal marks may exist from stage 1 to stage 2 of each step, and nowhere else.
   let marks-span(first, last) = {
@@ -90,7 +90,7 @@
     )
   }
   marks-span(0, 1)
-  marks-span(5, 6)
+  marks-span(6, 7)
 
   // Stage 16: a small box with a dashed open top side, and a particle that ended beyond it.
   let move-x = stage-x(3)
@@ -107,7 +107,7 @@
     (move-x + sketch-half, -1.1),
     stroke: (paint: black, thickness: geometry-stroke, dash: "dashed"),
   )
-  particle-dot((move-x, -0.8))
+  particle-dot((move-x, -0.8), colour: palette.highlight)
   content(
     (move-x, -1.9),
     anchor: "north",
