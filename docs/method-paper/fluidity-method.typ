@@ -3350,9 +3350,13 @@ try's buffer. If only some were written, the committed values of the blocks not 
 try's buffer, one copy for each run of blocks, and then both are the try's buffer. The range is then marked written.
 `velocity.for_this_step` has one buffer, so its `read` is null unless every block of the range was written.
 A grouping writes every array in full, so it sets the written marks of every block of its new grouping for every array
-the material carries and clears the marks of the blocks it does not have. A grouping, the grouping check (for the
-position) and a read of the try for a range cannot use an array that is written for some blocks and not for others,
-since its newest values are in two buffers: each returns `kArrayPartlyWritten`, with the first block that lacks a mark.
+the material carries except `velocity.for_this_step`, whose values it drops because they were made for the old order,
+and clears the marks of the blocks it does not have. A read of an array that is written for some blocks and not for
+others shows the newest value of each block: a read of the try for a range, a grouping and the grouping check first copy
+the committed values of the blocks they read that are not yet written into the try's buffer, without marking them, and
+then read that buffer. This changes no newest value. `velocity.for_this_step` has no committed values to copy, so its
+`read` stays null unless every block was written. Only `CommitTry` needs every block written, and it returns
+`kArrayPartlyWritten`, with the first block that lacks a mark, when a changed array lacks one.
 
 Contact meets this rule too. `contact::MoveParticles` accepts a moved position that is the same pointer as its start
 position, and a velocity for the next step that is the same pointer as the velocity it reads, which is the try's

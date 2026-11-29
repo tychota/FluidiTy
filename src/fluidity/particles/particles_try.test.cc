@@ -426,7 +426,7 @@ TEST(CommitTry, ArrayWrittenForSomeBlocks_IsPartlyWritten) {
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(CommitTry, AfterGroupingAChangedRange_DoesNotMakeGroupedArraysPartlyWritten) {
+TEST(CommitTry, ChangeAfterGrouping_CommitsEveryArray) {
   GroupedSix grouped = BuildGroupedSix();
   Particles& particles = grouped.test_particles.particles;
   std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(particles);
@@ -562,7 +562,7 @@ TEST(BuildFieldsToChange, SecondRangeOfSameArray_ReadsCommittedValues) {
   ApplyWrite(model, 0, std::span<const double>(first_values));
 
   // Blocks [1, 3) hold the particles 3..5. Block 1 was written; block 2 was not: its particles read the committed
-  // values, which the first call copied into the try buffer. The committed buffer is untouched.
+  // values, which this call copies into the try buffer. The committed buffer is untouched.
   const std::expected<ParticleFieldsToChange, ParticlesFailure> second =
       BuildFieldsToChange(*particles_try, 0, {.first_block = 1, .block_count = 2}, velocity);
   ASSERT_TRUE(second.has_value());
@@ -695,6 +695,90 @@ TEST(BuildFieldsToChange, ThisStepVelocity_ReadIsNullUntilWritten) {
   EXPECT_EQ(BuildFieldsToRead(*next, 0, grouped.test_grid.grid.all_blocks())->velocity.for_this_step, nullptr);
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(BuildFieldsToChange, GroupingAfterWritingThisStepVelocity_DropsItsValues) {
+  GroupedSix grouped = BuildGroupedSix();
+  Particles& particles = grouped.test_particles.particles;
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(particles);
+  ASSERT_TRUE(particles_try.has_value());
+  const FieldList this_step = ToFieldList({Field::kVelocityForThisStep});
+  const grid::CellBlockRange all_blocks = grouped.test_grid.grid.all_blocks();
+  ASSERT_TRUE(BuildFieldsToChange(*particles_try, 0, all_blocks, this_step).has_value());
+  const std::expected<ParticleFields, ParticlesFailure> written = BuildFieldsToRead(*particles_try, 0, all_blocks);
+  ASSERT_TRUE(written.has_value());
+  EXPECT_NE(written->velocity.for_this_step, nullptr);
+  // The values were made for the order the grouping replaces, so no block counts as written for it afterwards.
+  ASSERT_TRUE(GroupParticlesByBlock(*particles_try, grouped.test_grid.grid).has_value());
+  EXPECT_EQ(BuildFieldsToRead(*particles_try, 0, all_blocks)->velocity.for_this_step, nullptr);
+  const std::expected<ParticleFieldsToChange, ParticlesFailure> again =
+      BuildFieldsToChange(*particles_try, 0, all_blocks, this_step);
+  ASSERT_TRUE(again.has_value());
+  EXPECT_EQ(again->velocity.for_this_step.read, nullptr);
+  EXPECT_TRUE(CommitTry(particles, std::move(*particles_try), 1.0).has_value());
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(BuildFieldsToChange, SecondRange_CopiesOnlyTheUnwrittenBlocksOfTheRange) {
+  GroupedSix grouped = BuildGroupedSix();
+  Particles& particles = grouped.test_particles.particles;
+  MaterialStorage& arrays = ToStorage(particles).arrays[0];
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(particles);
+  ASSERT_TRUE(particles_try.has_value());
+  const FieldList position = ToFieldList({Field::kPosition});
+  ASSERT_TRUE(BuildFieldsToChange(*particles_try, 0, {.first_block = 0, .block_count = 1}, position).has_value());
+  // Block 1 holds particle 3 and block 2 the particles 4 and 5. The try buffer of the whole array holds a value that
+  // no committed position has, so a copy that went past the range would show.
+  const Vec3 sentinel{.x = -77, .y = -77, .z = -77};
+  for (std::size_t particle = 3; particle < 6; ++particle) {
+    arrays.position.for_try.data()[particle] = sentinel;
+  }
+  // Blocks [0, 2) are written for block 0 only, so the copy covers block 1 and no more.
+  const std::expected<ParticleFieldsToChange, ParticlesFailure> second =
+      BuildFieldsToChange(*particles_try, 0, {.first_block = 0, .block_count = 2}, position);
+  ASSERT_TRUE(second.has_value());
+  const Vec3 copied = arrays.position.for_try.data()[3];
+  const Vec3 committed = arrays.position.committed.data()[3];
+  EXPECT_EQ(copied.x, committed.x);
+  EXPECT_EQ(copied.y, committed.y);
+  EXPECT_EQ(copied.z, committed.z);
+  for (std::size_t particle = 4; particle < 6; ++particle) {
+    const Vec3 kept = arrays.position.for_try.data()[particle];
+    EXPECT_EQ(kept.x, sentinel.x) << particle;
+    EXPECT_EQ(kept.y, sentinel.y) << particle;
+    EXPECT_EQ(kept.z, sentinel.z) << particle;
+  }
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(CommitTry, ChangedArrayNotWrittenForAnEmptyBlock_IsPartlyWritten) {
+  TestParticles test_particles = BuildLiquidParticles();
+  Particles& particles = test_particles.particles;
+  const auto built = BuildThreeBlockGrid(kVersion, RunOn::kCpu);
+  ASSERT_TRUE(built.has_value());
+  {
+    // The first two of the six are in blocks 1 and 0, so block 2 holds no particle.
+    std::expected<ParticlesTry, ParticlesFailure> first = BuildTry(particles);
+    ASSERT_TRUE(first.has_value());
+    ApplyAddOfFirst(*first, 2);
+    ASSERT_TRUE(GroupParticlesByBlock(*first, built->grid).has_value());
+    ASSERT_TRUE(CommitTry(particles, std::move(*first), 0.5).has_value());
+  }
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(particles);
+  ASSERT_TRUE(particles_try.has_value());
+  const std::expected<ParticleFieldsToChange, ParticlesFailure> fields =
+      BuildFieldsToChange(*particles_try, 0, {.first_block = 0, .block_count = 2}, ToFieldList({Field::kPosition}));
+  ASSERT_TRUE(fields.has_value());
+  ASSERT_EQ(fields->particle_count, 2U);
+  for (std::size_t particle = 0; particle < 2; ++particle) {
+    fields->position.write[particle] = fields->position.read[particle];
+  }
+  // Every particle was written, but a block counts as written only when a range that holds it was.
+  const std::expected<void, ParticlesFailure> committed = CommitTry(particles, std::move(*particles_try), 1.0);
+  ASSERT_FALSE(committed.has_value());
+  EXPECT_EQ(committed.error().error, ParticlesError::kArrayPartlyWritten);
+  EXPECT_EQ(committed.error().magnitude, 2.0);
+}
+
 TEST(BuildFieldsToChange, EmptyRange_IsBadInput) {
   GroupedSix grouped = BuildGroupedSix();
   Particles& particles = grouped.test_particles.particles;
@@ -729,29 +813,47 @@ TEST(BuildFieldsToChange, EmptyRangeOfAGroupingWithNoBlock_GivesNoParticles) {
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(BuildFieldsToRead, ArrayWrittenForSomeBlocksOfTheRange_IsPartlyWritten) {
+TEST(BuildFieldsToRead, ArrayWrittenForSomeBlocksOfTheRange_ShowsTheNewestValueOfEachBlock) {
   GroupedSix grouped = BuildGroupedSix();
   Particles& particles = grouped.test_particles.particles;
   const MaterialStorage& arrays = ToStorage(particles).arrays[0];
   std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(particles);
   ASSERT_TRUE(particles_try.has_value());
-  ASSERT_TRUE(
-      BuildFieldsToChange(*particles_try, 0, {.first_block = 0, .block_count = 2}, ToFieldList({Field::kPosition}))
-          .has_value()
-  );
+  const std::vector<Vec3> committed_positions(arrays.position.committed.data(), arrays.position.committed.data() + 6);
+  const std::expected<ParticleFieldsToChange, ParticlesFailure> fields =
+      BuildFieldsToChange(*particles_try, 0, {.first_block = 0, .block_count = 2}, ToFieldList({Field::kPosition}));
+  ASSERT_TRUE(fields.has_value());
+  for (std::size_t particle = 0; particle < 4; ++particle) {
+    fields->position.write[particle] = committed_positions[particle] + Vec3{.x = 1, .y = 0, .z = 0};
+  }
   const auto read_of = [&particles_try](std::uint32_t first_block, std::uint32_t block_count) {
     return BuildFieldsToRead(*particles_try, 0, {.first_block = first_block, .block_count = block_count});
   };
-  // Written blocks show the try buffer, unwritten ones the committed buffer, and a mixture has no single pointer.
+  // Written blocks show the try buffer and unwritten ones the committed buffer.
   EXPECT_EQ(read_of(0, 2)->position, arrays.position.for_try.data());
   EXPECT_EQ(read_of(2, 1)->position, arrays.position.committed.data());
+  // A range of blocks 1 and 2 holds a written block and an unwritten one. The unwritten block's committed values are
+  // copied into the try buffer first, so the try buffer shows the newest value of each block. Blocks 1 and 2 hold the
+  // particles 3 to 5.
   const std::expected<ParticleFields, ParticlesFailure> mixed = read_of(1, 2);
-  ASSERT_FALSE(mixed.has_value());
-  EXPECT_EQ(mixed.error().error, ParticlesError::kArrayPartlyWritten);
-  EXPECT_EQ(mixed.error().magnitude, 2.0);
-  EXPECT_EQ(read_of(0, 3).error().magnitude, 2.0);
+  ASSERT_TRUE(mixed.has_value());
+  EXPECT_EQ(mixed->position, arrays.position.for_try.data());
+  EXPECT_EQ(mixed->position[3].x, committed_positions[3].x + 1);
+  EXPECT_EQ(mixed->position[4].x, committed_positions[4].x);
+  EXPECT_EQ(mixed->position[5].x, committed_positions[5].x);
+  // The read changed no committed value and set no mark: the commit still finds block 2 unwritten.
+  EXPECT_EQ(arrays.position.committed.data()[5].x, committed_positions[5].x);
+  const std::expected<ParticleFields, ParticlesFailure> wide = read_of(0, 3);
+  ASSERT_TRUE(wide.has_value());
+  EXPECT_EQ(wide->position[0].x, committed_positions[0].x + 1);
+  EXPECT_EQ(wide->position[3].x, committed_positions[3].x + 1);
+  EXPECT_EQ(wide->position[5].x, committed_positions[5].x);
   // An array the try did not change is not affected.
   EXPECT_EQ(read_of(2, 1)->velocity.for_next_step, arrays.velocity_for_next_step.committed.data());
+  const std::expected<void, ParticlesFailure> committed = CommitTry(particles, std::move(*particles_try), 1.0);
+  ASSERT_FALSE(committed.has_value());
+  EXPECT_EQ(committed.error().error, ParticlesError::kArrayPartlyWritten);
+  EXPECT_EQ(committed.error().magnitude, 2.0);
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
@@ -824,6 +926,9 @@ TEST(RunTestStep, TwoSteps_FallWithGravityWhetherOrNotTheyRegroup) {
     }
     EXPECT_EQ(particles.time(), 0.5 + (2 * step_duration)) << limit;
     EXPECT_EQ(particles.state_version(), 3U) << limit;
+    // The grouping of BuildGroupedSix is version 1; only the small limit makes the second step regroup.
+    const std::uint64_t expected_grouping_version = limit < 0.1 ? 2U : 1U;
+    EXPECT_EQ(particles.grouping_version(), expected_grouping_version) << limit;
     const std::expected<ParticleFields, ParticlesFailure> fields =
         BuildFieldsToRead(particles, 0, grouped.test_grid.grid.all_blocks());
     ASSERT_TRUE(fields.has_value());

@@ -70,7 +70,7 @@ NewestValuesModel<Vec3> BuildModel(std::span<const Vec3> committed_positions) {
   };
 }
 
-// One block holds no particle for the model to flag, so the commit is also compared with a second model that has one
+// A block may hold no particle for the model to flag, so the commit is also compared with a second model that has one
 // entry for each cell block: written by a change that includes the block.
 NewestValuesModel<std::uint8_t> BuildBlockModel(std::size_t block_count) {
   return {

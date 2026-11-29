@@ -14,8 +14,10 @@
 //   ones, and CommitTry then adds one to state_version and sets time.
 //   A stage may change an array for a range of cell blocks only. Each material keeps one written mark for each cell
 //   block and array: set when this try wrote that array for that block. A grouping writes every array in full, so it
-//   sets every mark of every block (and clears them for the blocks it does not have). CommitTry asks that every changed
-//   array be written for every block.
+//   sets every mark of every block (and clears them for the blocks it does not have). A read, a grouping and the
+//   grouping check meet an array written for some blocks only by first copying the committed values of the unwritten
+//   blocks into the try buffer, without a mark, so they see the newest value of each block. Only CommitTry asks that
+//   every changed array be written for every block.
 //   Example: six blocks, and a stage changes position for blocks [0, 3) and then for blocks [2, 6). The first call
 //   writes the try buffer and marks blocks 0 to 2. The second copies the committed positions of blocks 3 to 5 into
 //   the try buffer, reads the try buffer for all of blocks 2 to 5 (block 2 shows the first write), and marks them. All
@@ -23,7 +25,8 @@
 //   and CommitTry would give kArrayPartlyWritten with magnitude 2.
 //
 // Words:
-//   newest value  the value a read of the try sees: the try buffer of an array the try changed, else the committed one
+//   newest value  the value a read of the try sees: for each cell block, the try buffer's value of an array the try
+//                 wrote for that block, else the committed one
 // Owns:    ParticlesTry, BuildTry, BuildFieldsToRead (of a try), BuildFieldsToChange, CommitTry, RejectTry
 // Uses:    CPU-only guard (base/cpu_only.h), Particles (particles/particles.h), ParticleFields
 //          (particles/particle_fields.h), ParticlesFailure (particles/particles_error.h), CellBlockRange
@@ -103,15 +106,15 @@ std::expected<ParticlesTry, ParticlesFailure> BuildTry(Particles& particles);
 //   them.
 // Example: after a try groups the six on three blocks, the range {0, 3} gives particle_count 6 and group_begin
 //   {0, 3, 4, 6}.
-//   An array a stage wrote for some blocks of the range and not for the others has its newest values in two buffers
-//   and no pointer shows both, so the call names it. velocity.for_this_step is null unless every block of the range
-//   was written for it.
+//   An array a stage wrote for some blocks of the range and not for the others has its newest values in two buffers.
+//   The call first copies the committed values of the particles of each unwritten block (one slice copy for each run
+//   of blocks) into the try buffer, without marking them written, and then points at the try buffer. No newest value
+//   changes, so the read leaves the try as it was. velocity.for_this_step is null unless every block of the range was
+//   written for it.
 // Fails: kBadInput          material_index is not below the material count, or the range is not inside the blocks of
 //                           the try's grouping, or it is empty while the grouping has a block
-//        kArrayPartlyWritten  an array is written for some blocks of the range and not for all (material_index; the
-//                           magnitude is the first block of the range that lacks it)
-//        kRunOnCallFailed   the read of group_begin or of the written marks from the GPU failed
-//        kInternalFault     the read of group_begin or of the marks failed in a way no call produces
+//        kRunOnCallFailed   a read of group_begin or of the written marks, or a copy, on the GPU failed
+//        kInternalFault     a read or copy failed in a way no call produces
 // Read: docs/method-paper/fluidity-method.typ <sec-particle-try>
 std::expected<ParticleFields, ParticlesFailure>
 BuildFieldsToRead(const ParticlesTry& particles_try, std::size_t material_index, grid::CellBlockRange cell_blocks);
@@ -163,10 +166,11 @@ std::expected<ParticleFieldsToChange, ParticlesFailure> BuildFieldsToChange(
 // Fails: kGroupingStale  a particle waits or carries a removal mark: a try adds and removes only before it groups
 //                        (material_index; magnitude the particles that wait plus the marks set)
 //        kArrayPartlyWritten  a changed array is written for some cell blocks and not for all (material_index;
-//        magnitude
-//                        the first cell block that lacks a mark of a changed array). Checked after kGroupingStale.
+//                        magnitude: the first cell block that lacks a mark of a changed array). Checked after
+//                        kGroupingStale.
 //        kRunOnCallFailed  the read of the written marks from the GPU failed
-//        kInternalFault   `particles_try` was moved from and holds no try (no call produces it)
+//        kInternalFault   `particles_try` was moved from and holds no try (no call produces it), or the read of the
+//                        marks failed in a way no call produces
 //        On failure the try is dropped and the committed values, ids and versions are unchanged.
 // Read: docs/method-paper/fluidity-method.typ <sec-particle-try>
 std::expected<void, ParticlesFailure>

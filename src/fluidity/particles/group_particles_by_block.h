@@ -50,7 +50,9 @@ struct GroupingSettings {
 //   get the cell place index of FindCellAt at their exact position. Two BuildStableOrder passes with the order buffers
 //   of the particles sort by id and then by key. An array whose newest values are committed is gathered into its try
 //   buffer. An array the try already changed (a second grouping in one try) is gathered in place through the
-//   material's working array, 8 bytes of each element at a time. No committed buffer is written. Every check is made
+//   material's working array, 8 bytes of each element at a time. If a stage wrote such an array for some cell blocks
+//   only, the committed values of the unwritten blocks are first copied into the try buffer, so the move reads the
+//   newest value of every block and no newest value changes. No committed buffer is written. Every check is made
 //   for every material before any array is written, so a failure leaves the grouping of the try as it was. Clears the
 //   waiting list and the removal marks of the try. Every array of every material is then written in full: the
 //   written marks of every block of the new grouping are set for every carried array, and the values of
@@ -62,9 +64,6 @@ struct GroupingSettings {
 //        kTooManyParticles  the grid has more cell blocks than max_cell_blocks (magnitude the block count)
 //        kOutsideGrid       a kept particle is in no active cell (the lowest id of the first material that has one;
 //                           magnitude 0)
-//        kArrayPartlyWritten  an array that a stage changed is written for some cell blocks of the try's grouping and
-//        not
-//                           for all (the material of the first such array; magnitude its first unwritten block)
 //        kRunOnCallFailed   the particles are on the GPU
 //        kInternalFault     the order buffers are missing or a sort pass failed, in a way no call produces
 //        On failure the try's grouping, its waiting list and its removal marks are unchanged.
@@ -77,15 +76,14 @@ GroupParticlesByBlock(ParticlesTry& particles_try, const grid::StaggeredGrid& gr
 // Method: stale when any particle waits, any removal mark is set, or the grid version differs from the one the try's
 //   grouping was made for. Then, for each material in order, finds the particles with an axis of
 //   position - position_when_grouped strictly above settings.max_move_since_grouped and reports the one with the lowest
-//   id.
+//   id. The position read is the newest of each cell block: if a stage wrote it for some blocks only, the committed
+//   positions of the unwritten blocks are first copied into the try buffer, which changes no newest value.
 // Units: m, for the limit and the magnitude.
 // Example: limit 0.25 m, a particle that moved 0.3 m on x and 0.1 m on y: kMovedTooFarSinceGrouped, magnitude 0.05.
 // Requires: the particles are in CPU memory.
 // Fails: kGroupingStale            a particle waits, a removal mark is set, or the grid version differs (no particle)
 //        kMovedTooFarSinceGrouped  an axis of the move is above the limit; particle_id is the lowest such id of the
 //                                  first material that has one, magnitude the largest excess of that particle's axes
-//        kArrayPartlyWritten       the position is written for some cell blocks of the try's grouping and not for all
-//                                  (the material of the first such array; magnitude its first unwritten block)
 //        kRunOnCallFailed          the particles are on the GPU
 // Read: docs/method-paper/fluidity-method.typ <sec-grouping>
 std::expected<void, ParticlesFailure>

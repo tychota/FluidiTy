@@ -18,6 +18,7 @@
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/particles/group_particles_by_block.h"
 #include "fluidity/particles/group_particles_by_block_steps.h"
+#include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particle_memory_estimate.h"
 #include "fluidity/particles/particles.h"
 #include "fluidity/particles/particles_error.h"
@@ -186,35 +187,6 @@ ParticlesFailure ToFailure(const BufferError error, std::size_t material_index) 
   failure.material_index = static_cast<std::uint32_t>(material_index);
   return failure;
 }
-
-// NOLINTBEGIN(bugprone-easily-swappable-parameters): a bit set and a block count, as the callers name them.
-
-// Ok when every array of `changed_arrays` that has a written mark is written for all `block_count` cell blocks of the
-// material. Otherwise kArrayPartlyWritten with the first block that lacks a mark, or the failure of the read of the
-// marks.
-std::expected<void, ParticlesFailure> CheckWrittenInFull(
-    const MaterialStorage& arrays,
-    std::size_t material_index,
-    std::uint32_t changed_arrays,
-    std::uint32_t block_count
-) {
-  const std::expected<std::uint32_t, BufferError> first_block =
-      FindFirstPartlyWrittenBlock(arrays, changed_arrays, block_count);
-  if (!first_block.has_value()) {
-    return std::unexpected(ToFailure(first_block.error(), material_index));
-  }
-  if (*first_block < block_count) {
-    return std::unexpected(
-        ParticlesFailure{
-            .error = ParticlesError::kArrayPartlyWritten,
-            .material_index = static_cast<std::uint32_t>(material_index),
-            .magnitude = static_cast<double>(*first_block),
-        }
-    );
-  }
-  return {};
-}
-// NOLINTEND(bugprone-easily-swappable-parameters)
 
 // Finds the order of one material's particles, the try's arrays then the waiting list, and leaves it in the material's
 // second_order and the keys in its grouping_keys. Writes only those working buffers. Reads the newest id and position.
@@ -419,13 +391,19 @@ GroupParticlesByBlock(ParticlesTry& particles_try, const grid::StaggeredGrid& gr
         ParticlesFailure{.error = ParticlesError::kTooManyParticles, .magnitude = static_cast<double>(block_count)}
     );
   }
-  // An array a stage changed for some cell blocks only has newest values in both of its buffers, so the move cannot
-  // read it. The first block that lacks a mark is reported, as CommitTry does.
+  // An array a stage changed for some cell blocks only has newest values in both of its buffers, and the move reads the
+  // try buffer. The committed values of the unwritten blocks are copied into it first. No newest value changes.
   for (std::size_t index = 0; index < state.materials.size(); ++index) {
-    if (const std::expected<void, ParticlesFailure> written_in_full =
-            CheckWrittenInFull(storage.arrays[index], index, state.materials[index].changed_arrays, state.block_count);
-        !written_in_full.has_value()) {
-      return written_in_full;
+    const std::uint32_t changed_arrays = state.materials[index].changed_arrays;
+    const FieldList every_field = {.bits = 0xFFFFU};
+    if (const std::expected<void, BufferError> filled = CopyCommittedValuesOfUnwrittenBlocks(
+            storage.arrays[index],
+            changed_arrays,
+            every_field,
+            {.first_block = 0, .block_count = state.block_count}
+        );
+        !filled.has_value()) {
+      return std::unexpected(ToFailure(filled.error(), index));
     }
   }
   const grid::GridTables tables = grid.tables(RunOn::kCpu);
@@ -480,14 +458,19 @@ CheckGrouping(const ParticlesTry& particles_try, const grid::StaggeredGrid& grid
     return std::unexpected(ParticlesFailure{.error = ParticlesError::kRunOnCallFailed});
   }
 
-  // The move is measured on the newest position, which a stage that wrote it for some blocks only keeps in two buffers.
+  // The move is measured on the newest position. A stage that wrote it for some blocks only keeps it in two buffers, so
+  // the committed positions of the unwritten blocks are copied into the try buffer first. No newest value changes.
+  ParticlesStorage& mutable_storage = ToStorage(ParticlesTryAccess::Owner(particles_try));
   for (std::size_t index = 0; index < state.materials.size(); ++index) {
-    const std::uint32_t changed_positions =
-        state.materials[index].changed_arrays & ToArrayBit(ParticlesArray::kPosition);
-    if (const std::expected<void, ParticlesFailure> written_in_full =
-            CheckWrittenInFull(storage.arrays[index], index, changed_positions, state.block_count);
-        !written_in_full.has_value()) {
-      return written_in_full;
+    const FieldList position = ToFieldList({Field::kPosition});
+    if (const std::expected<void, BufferError> filled = CopyCommittedValuesOfUnwrittenBlocks(
+            mutable_storage.arrays[index],
+            state.materials[index].changed_arrays,
+            position,
+            {.first_block = 0, .block_count = state.block_count}
+        );
+        !filled.has_value()) {
+      return std::unexpected(ToFailure(filled.error(), index));
     }
   }
 

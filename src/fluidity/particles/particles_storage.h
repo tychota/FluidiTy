@@ -226,12 +226,28 @@ std::expected<ParticleFields, ParticlesFailure> BuildFieldsFromBuffers(
 );
 
 // Finds the lowest cell block, among the first `block_count`, where an array that the try changed lacks its written
-// mark: some array of `changed_arrays` that has a Field (every changed array but those a grouping writes in full and
-// velocity_for_this_step, which is never committed) is written for some of these blocks and not for all. Returns
-// `block_count` when every such array is written for every block, or none is changed.
+// mark: some array of `changed_arrays` that has a Field (every changed array but those only a grouping writes, such as
+// id and position_when_grouped, and velocity_for_this_step, which is never committed) is written for some of these
+// blocks and not for all. Returns `block_count` when every such array is written for every block, or none is changed.
 // Fails: the BufferError of the read of the marks (kRunOnCallFailed on the GPU).
 std::expected<std::uint32_t, BufferError>
 FindFirstPartlyWrittenBlock(const MaterialStorage& arrays, std::uint32_t changed_arrays, std::uint32_t block_count);
+
+// Lets a read see the newest value of each block of an array that a stage wrote for some blocks only. For each array
+// of `fields` that is in `changed_arrays`, has a Field and is written for some blocks of the range and not for all,
+// copies the committed values of the particles of each run of unwritten blocks into the try buffer (one slice copy for
+// each run), so that the try buffer then holds the newest value of every block of the range. The written marks and
+// the committed buffers are not changed, and no newest value changes: the blocks copied were read from the committed
+// buffer before and are read from the try buffer after. An array that no block of the range wrote, or that every block
+// wrote, is left alone. So a const read of a try may call it.
+// Requires: the range lies inside the blocks of the try's grouping; `changed_arrays` is the try's record.
+// Fails: the BufferError of a read of the marks or of group_begin, or of a copy (kRunOnCallFailed on the GPU).
+std::expected<void, BufferError> CopyCommittedValuesOfUnwrittenBlocks(
+    MaterialStorage& arrays,
+    std::uint32_t changed_arrays,
+    FieldList fields,
+    grid::CellBlockRange cell_blocks
+);
 
 // Makes the written marks of the first `block_count` blocks say that a grouping wrote every array the material carries
 // (an array of Field, but velocity_for_this_step), and the marks of the blocks after them say nothing. A grouping

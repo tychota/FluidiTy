@@ -170,15 +170,6 @@ std::size_t CountWritten(std::span<const FieldList> marks, Field field) {
   }));
 }
 
-// The first block of the range that lacks the mark of `field`, as an index into the whole grouping. Requires that
-// some block lacks it.
-std::uint32_t FindFirstUnwrittenBlock(std::span<const FieldList> marks, Field field, std::uint32_t first_block) {
-  const auto lacking = std::ranges::find_if(marks, [field](FieldList mark) {
-    return !HasField(mark, field);
-  });
-  return first_block + static_cast<std::uint32_t>(lacking - marks.begin());
-}
-
 // What a change of one range needs of the try's grouping: the written marks of the blocks and where each block's
 // particles start.
 struct RangeOfBlocks {
@@ -440,6 +431,57 @@ std::expected<ChangeResult, ParticlesFailure> BuildChange(
 
 }  // namespace
 
+std::expected<void, BufferError> CopyCommittedValuesOfUnwrittenBlocks(
+    MaterialStorage& arrays,
+    std::uint32_t changed_arrays,
+    FieldList fields,
+    grid::CellBlockRange cell_blocks
+) {
+  const FieldList committed_changed = ToCommittedFields(changed_arrays);
+  const FieldList to_fill = {.bits = static_cast<std::uint16_t>(fields.bits & committed_changed.bits)};
+  if (to_fill.bits == 0 || cell_blocks.block_count == 0) {
+    return {};
+  }
+  std::expected<std::vector<FieldList>, BufferError> marks =
+      ReadWrittenMarks(arrays, cell_blocks.first_block, cell_blocks.block_count);
+  if (!marks.has_value()) {
+    return std::unexpected(marks.error());
+  }
+  const bool is_group_begin_changed = (changed_arrays & ToArrayBit(ParticlesArray::kGroupBegin)) != 0;
+  std::expected<std::vector<std::uint64_t>, BufferError> group_begin =
+      ReadGroupBegin(arrays, is_group_begin_changed, cell_blocks.first_block, cell_blocks.block_count);
+  if (!group_begin.has_value()) {
+    return std::unexpected(group_begin.error());
+  }
+  const RangeOfBlocks range{
+      .first_block = cell_blocks.first_block,
+      .marks = std::move(*marks),
+      .group_begin = std::move(*group_begin),
+  };
+  // The first failure stops the rest.
+  std::expected<void, BufferError> result;
+  const auto fill = [&]<BufferValue Value>(Field field, ArrayPair<Value>& pair) {
+    if (!result.has_value() || !HasField(to_fill, field)) {
+      return;
+    }
+    const std::size_t written_count = CountWritten(range.marks, field);
+    if (written_count != 0 && written_count < range.marks.size()) {
+      result = CopyUnwrittenBlocks(pair, field, range);
+    }
+  };
+  fill(Field::kPosition, arrays.position);
+  fill(Field::kVelocityForNextStep, arrays.velocity_for_next_step);
+  fill(Field::kFittedVelocityChange, arrays.fitted_velocity_change);
+  fill(Field::kVolumeRatio, arrays.volume_ratio);
+  fill(Field::kFlags, arrays.flags);
+  fill(Field::kSpringyDeformation, arrays.springy_deformation);
+  fill(Field::kPermanentVolumeChange, arrays.permanent_volume_change);
+  fill(Field::kPlateSide, arrays.plate_side);
+  fill(Field::kMass, arrays.mass);
+  fill(Field::kMergeWaitPasses, arrays.merge_wait_passes);
+  return result;
+}
+
 ParticlesTry::ParticlesTry(Particles& particles, std::unique_ptr<ParticlesTryState> state)
     : particles_(&particles), state_(std::move(state)) {
 }
@@ -532,7 +574,8 @@ std::expected<ParticlesTry, ParticlesFailure> BuildTry(Particles& particles) {
 std::expected<ParticleFields, ParticlesFailure>
 BuildFieldsToRead(const ParticlesTry& particles_try, std::size_t material_index, grid::CellBlockRange cell_blocks) {
   const ParticlesTryState& state = ParticlesTryAccess::State(particles_try);
-  const ParticlesStorage& storage = ToStorage(ParticlesTryAccess::Owner(particles_try));
+  // The fill below changes no newest value, so this read may do it through the storage the try belongs to.
+  ParticlesStorage& storage = ToStorage(ParticlesTryAccess::Owner(particles_try));
   if (material_index >= storage.materials.size()) {
     return std::unexpected(ParticlesFailure{.error = ParticlesError::kBadInput});
   }
@@ -544,7 +587,18 @@ BuildFieldsToRead(const ParticlesTry& particles_try, std::size_t material_index,
     return fields;
   }
   // An array the try changed is read from its try buffer when every block of the range was written, and from its
-  // committed buffer when none was. A mixture has newest values in both: no pointer shows them.
+  // committed buffer when none was. A mixture has newest values in both: the committed values of the unwritten blocks
+  // are copied into the try buffer first, and then the try buffer holds the newest value of every block.
+  const FieldList carried_fields = ToCarriedFields(storage.arrays[material_index]);
+  if (const std::expected<void, BufferError> filled = CopyCommittedValuesOfUnwrittenBlocks(
+          storage.arrays[material_index],
+          material_state.changed_arrays,
+          carried_fields,
+          cell_blocks
+      );
+      !filled.has_value()) {
+    return std::unexpected(ToFailureOfMaterial(filled.error(), 0, material_index));
+  }
   const std::expected<std::vector<FieldList>, BufferError> marks =
       ReadWrittenMarks(storage.arrays[material_index], cell_blocks.first_block, cell_blocks.block_count);
   if (!marks.has_value()) {
@@ -557,19 +611,12 @@ BuildFieldsToRead(const ParticlesTry& particles_try, std::size_t material_index,
       continue;
     }
     const std::size_t written_count = CountWritten(*marks, entry.field);
-    if (written_count == marks->size()) {
-      continue;
+    const bool is_partly_written = written_count != 0 && written_count != marks->size();
+    const bool is_read_from_try_buffer =
+        written_count == marks->size() || (is_partly_written && entry.field != Field::kVelocityForThisStep);
+    if (!is_read_from_try_buffer) {
+      read_arrays &= ~array_bit;
     }
-    if (written_count != 0 && entry.field != Field::kVelocityForThisStep) {
-      return std::unexpected(
-          ParticlesFailure{
-              .error = ParticlesError::kArrayPartlyWritten,
-              .material_index = static_cast<std::uint32_t>(material_index),
-              .magnitude = static_cast<double>(FindFirstUnwrittenBlock(*marks, entry.field, cell_blocks.first_block)),
-          }
-      );
-    }
-    read_arrays &= ~array_bit;
   }
   if (read_arrays == material_state.changed_arrays) {
     return fields;
