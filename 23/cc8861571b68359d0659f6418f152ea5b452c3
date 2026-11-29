@@ -1,0 +1,29 @@
+src/fluidity/particles/CMakeLists.txt
+  s_56b1e1a5849079::t_2e499669ccc4ca 21,31-35
+src/fluidity/particles/testing/grouping_reference.cc
+  s_56b1e1a5849079::t_a2053b46e29f60 1-129
+src/fluidity/particles/testing/grouping_reference.h
+  s_56b1e1a5849079::t_b2ca2536a42268 1-77
+src/fluidity/particles/testing/grouping_reference.test.cc
+  s_56b1e1a5849079::t_fd8ec55b0d52f3 1-265
+src/fluidity/particles/testing/newest_values_model.h
+  s_56b1e1a5849079::t_7b243a0f0c4e77 1-83
+src/fluidity/particles/testing/newest_values_model.test.cc
+  s_56b1e1a5849079::t_e1861ffd5fb6b2 1-67
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "23cc8861571b68359d0659f6418f152ea5b452c3",
+  "prompts": {},
+  "sessions": {
+    "s_56b1e1a5849079": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "136ad03a-4993-4f8e-9f9d-944a01a4a85b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
