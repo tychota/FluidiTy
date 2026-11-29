@@ -48,7 +48,7 @@ namespace fluidity::particles {
 // at time 0.25 s, so state_version is 1 and every array holds drawn values. Positions lie in [1,4)^3 m, so `grid` must
 // hold that cube (the grid of three blocks and the centre-split grid do). Velocity, mass, rest volume, volume ratio,
 // fitted velocity change, size level (0 to 2), springy deformation, permanent volume change and plate side are drawn
-// for every material that carries them; ingredient fractions are three drawn numbers over their sum. Requires:
+// for every material that carries them; ingredient_count drawn numbers over their sum. Requires:
 // `particles` are on the CPU, freshly built, with room for `count_each` particles and `count_each` waiting
 //   particles in every material; `grid` is on the CPU.
 // Fails: the failure of the first call that fails: BuildTry, AddParticles, GroupParticlesByBlock, CommitTry.

@@ -75,7 +75,11 @@ void CheckSameGrouping(const Particles& expected, const Particles& actual, const
   }
 }
 
-// The same bits in every amount of every material of two particles.
+void CheckSameBits(double actual, double expected) {
+  EXPECT_EQ(std::bit_cast<std::uint64_t>(actual), std::bit_cast<std::uint64_t>(expected));
+}
+
+// The same bits in every amount of every material of two particles: all six numbers.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 void CheckSameAmounts(const Particles& expected, const Particles& actual, const grid::StaggeredGrid& grid) {
   for (std::size_t material_index = 0; material_index < expected.material_count(); ++material_index) {
@@ -89,15 +93,12 @@ void CheckSameAmounts(const Particles& expected, const Particles& actual, const 
     const std::expected<ParticleAmounts, ParticlesFailure> amounts_actual = ComputeAmounts(*from_actual);
     ASSERT_TRUE(amounts_expected.has_value());
     ASSERT_TRUE(amounts_actual.has_value());
-    EXPECT_EQ(std::bit_cast<std::uint64_t>(amounts_actual->mass), std::bit_cast<std::uint64_t>(amounts_expected->mass));
-    EXPECT_EQ(
-        std::bit_cast<std::uint64_t>(amounts_actual->current_volume),
-        std::bit_cast<std::uint64_t>(amounts_expected->current_volume)
-    );
-    EXPECT_EQ(
-        std::bit_cast<std::uint64_t>(amounts_actual->momentum.z),
-        std::bit_cast<std::uint64_t>(amounts_expected->momentum.z)
-    );
+    CheckSameBits(amounts_actual->mass, amounts_expected->mass);
+    CheckSameBits(amounts_actual->rest_volume, amounts_expected->rest_volume);
+    CheckSameBits(amounts_actual->current_volume, amounts_expected->current_volume);
+    CheckSameBits(amounts_actual->momentum.x, amounts_expected->momentum.x);
+    CheckSameBits(amounts_actual->momentum.y, amounts_expected->momentum.y);
+    CheckSameBits(amounts_actual->momentum.z, amounts_expected->momentum.z);
   }
 }
 

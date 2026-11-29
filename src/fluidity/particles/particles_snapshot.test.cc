@@ -4,8 +4,11 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
+#include <functional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -17,6 +20,7 @@
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles.h"
 #include "fluidity/particles/particles_error.h"
+#include "fluidity/particles/particles_storage.h"
 #include "fluidity/particles/particles_try.h"
 #include "fluidity/particles/testing/particles_support.h"
 #include "fluidity/particles/testing/snapshot_support.h"
@@ -156,6 +160,8 @@ TEST(BuildParticlesFromSnapshot, SixOnThreeBlocks_RestoresGroupingTables) {
   EXPECT_EQ(restored.particles->state_version(), 1U);
   EXPECT_EQ(restored.particles->time(), 0.5);
   EXPECT_EQ(restored.particles->next_particle_id(), 7U);
+  // The tables are sized by the grid, not by max_cell_blocks (144): the grid has 3 blocks.
+  EXPECT_EQ(ToStorage(*restored.particles).grouped_block_count, 3U);
   const SixOnThreeBlocksGrouping expected = BuildSixOnThreeBlocksGrouping();
   const std::expected<ParticleFields, ParticlesFailure> fields =
       BuildFieldsToRead(*restored.particles, 0, grid->grid.all_blocks());
@@ -248,6 +254,102 @@ TEST(BuildParticlesFromSnapshot, MaterialsDiffer_IsWrongFields) {
       BuildRestoredParticles(snow, kMaxAddedPerTry, kTestGridCellBlocks, RunOn::kCpu, *snapshot, grid->grid);
   ASSERT_FALSE(with_snow.particles.has_value());
   EXPECT_EQ(with_snow.particles.error().error, ParticlesError::kWrongFields);
+}
+
+// What one call of BuildParticlesFromSnapshot is given, so a case of a table can change one thing.
+struct RestoreInputs {
+  ParticlesSnapshot snapshot;
+  std::array<MaterialParticlesSettings, 1> materials;
+  std::uint32_t max_cell_blocks = 0;
+};
+
+// One way to make the restore fail, and the failure it must give.
+struct FailureCase {
+  std::string name;
+  std::function<void(RestoreInputs&)> change;
+  ParticlesError expected_error = ParticlesError::kNone;
+  std::uint64_t expected_particle_id = 0;
+  double expected_magnitude = 0;
+};
+
+// Each case changes one thing of a good restore of the six on three blocks. The material index is 0 in every case.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(BuildParticlesFromSnapshot, OneThingWrong_FailsWithTheStatedError) {
+  const auto grid = BuildThreeBlockGrid(kVersion, RunOn::kCpu);
+  ASSERT_TRUE(grid.has_value());
+  const TestParticles original = BuildSixLiquid(*grid);
+  const std::expected<ParticlesSnapshot, ParticlesFailure> snapshot =
+      ReadSnapshot(original.particles, SnapshotFields{});
+  ASSERT_TRUE(snapshot.has_value());
+  const std::vector<FailureCase> cases = {
+      {
+          .name = "another material count",
+          .change =
+              [](RestoreInputs& inputs) {
+                inputs.snapshot.materials.clear();
+              },
+          .expected_error = ParticlesError::kBadInput,
+          .expected_magnitude = 0,
+      },
+      {
+          .name = "an array of the wrong size",
+          .change =
+              [](RestoreInputs& inputs) {
+                inputs.snapshot.materials[0].mass.resize(5);
+              },
+          .expected_error = ParticlesError::kBadInput,
+          .expected_magnitude = 5,
+      },
+      {
+          .name = "more particles than the limit",
+          .change =
+              [](RestoreInputs& inputs) {
+                inputs.materials[0].max_particle_count = 5;
+              },
+          .expected_error = ParticlesError::kTooManyParticles,
+          .expected_magnitude = 6,
+      },
+      {
+          .name = "more blocks than the limit",
+          .change =
+              [](RestoreInputs& inputs) {
+                inputs.max_cell_blocks = 2;
+              },
+          .expected_error = ParticlesError::kTooManyParticles,
+          .expected_magnitude = 3,
+      },
+      {
+          .name = "a grouping position in no active cell",
+          .change =
+              [](RestoreInputs& inputs) {
+                inputs.snapshot.materials[0].position_when_grouped[0] = {.x = -3, .y = 0.5, .z = 0.5};
+              },
+          .expected_error = ParticlesError::kGroupingStale,
+          .expected_particle_id = 2,
+          .expected_magnitude = 0,
+      },
+  };
+  for (const FailureCase& failure_case : cases) {
+    RestoreInputs inputs = {
+        .snapshot = *snapshot,
+        .materials = BuildOneLiquid(),
+        .max_cell_blocks = kTestGridCellBlocks,
+    };
+    failure_case.change(inputs);
+    const RestoredParticles restored = BuildRestoredParticles(
+        inputs.materials,
+        kMaxAddedPerTry,
+        inputs.max_cell_blocks,
+        RunOn::kCpu,
+        inputs.snapshot,
+        grid->grid
+    );
+    ASSERT_FALSE(restored.particles.has_value()) << failure_case.name;
+    EXPECT_EQ(restored.particles.error().error, failure_case.expected_error) << failure_case.name;
+    EXPECT_EQ(restored.particles.error().material_index, 0U) << failure_case.name;
+    EXPECT_EQ(restored.particles.error().particle_id, failure_case.expected_particle_id) << failure_case.name;
+    EXPECT_EQ(restored.particles.error().magnitude, failure_case.expected_magnitude) << failure_case.name;
+  }
 }
 
 }  // namespace

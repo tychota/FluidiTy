@@ -436,6 +436,14 @@ std::expected<Particles, ParticlesFailure> BuildParticlesFromSnapshot(
       !checked.has_value()) {
     return std::unexpected(checked.error());
   }
+  // The grid must fit the tables before BuildParticles takes any piece of the run memory, so that a retry can still
+  // build.
+  const std::uint32_t block_count = grid.counts().cell_blocks;
+  if (block_count > settings.max_cell_blocks) {
+    return std::unexpected(
+        ParticlesFailure{.error = ParticlesError::kTooManyParticles, .magnitude = static_cast<double>(block_count)}
+    );
+  }
 
   // Step 2: every material is checked before any piece is taken.
   const grid::GridTables tables = grid.tables(RunOn::kCpu);
@@ -454,12 +462,6 @@ std::expected<Particles, ParticlesFailure> BuildParticlesFromSnapshot(
     return built;
   }
   ParticlesStorage& storage = ToStorage(*built);
-  const std::uint32_t block_count = grid.counts().cell_blocks;
-  if (block_count > storage.max_cell_blocks) {
-    return std::unexpected(
-        ParticlesFailure{.error = ParticlesError::kTooManyParticles, .magnitude = static_cast<double>(block_count)}
-    );
-  }
   for (std::size_t material_index = 0; material_index < snapshot.materials.size(); ++material_index) {
     if (const std::expected<void, ParticlesFailure> written = WriteMaterial(
             snapshot.materials[material_index],
@@ -474,7 +476,7 @@ std::expected<Particles, ParticlesFailure> BuildParticlesFromSnapshot(
     storage.particle_counts[material_index] = snapshot.materials[material_index].particle_count;
   }
 
-  // Step 4: set last, so a failed call returns no object.
+  // Step 4: the numbers, once every array is written.
   storage.time = snapshot.time;
   storage.state_version = snapshot.state_version;
   storage.next_particle_id = snapshot.next_particle_id;
