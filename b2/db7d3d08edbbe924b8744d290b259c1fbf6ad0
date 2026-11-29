@@ -1,0 +1,21 @@
+docs/method-paper/figures/particle_add_remove_order.typ
+  s_56b1e1a5849079::t_5584c8f87bae3c 18,33,42,75-76,93,110
+docs/method-paper/fluidity-method.typ
+  s_56b1e1a5849079::t_1a46997419006f 3339-3340,3715
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b2db7d3d08edbbe924b8744d290b259c1fbf6ad0",
+  "prompts": {},
+  "sessions": {
+    "s_56b1e1a5849079": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "136ad03a-4993-4f8e-9f9d-944a01a4a85b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
