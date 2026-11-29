@@ -1,0 +1,27 @@
+docs/superpowers/plans/2026-11-14-rebuild-03-particles.md
+  s_56b1e1a5849079::t_c0dd06c008a98a 383-384,447
+  s_56b1e1a5849079::t_a4000ea4803c20 448,679-680
+docs/superpowers/specs/modules/09-gas-design.md
+  s_56b1e1a5849079::t_0095f41d54f7c8 511-513
+docs/superpowers/specs/modules/10-step-design.md
+  s_56b1e1a5849079::t_0095f41d54f7c8 1488-1494,1670-1671,1698,1713,1861-1864
+docs/superpowers/specs/modules/03-particles-design.md
+  s_56b1e1a5849079::t_a4d6655ab36140 1178-1180
+  s_56b1e1a5849079::t_5cf9e4e8c7d80d 306-307,379,538-539,731-732,905,910-915,973-974,978-979,1008-1009
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "796d47054e50fe68bb2d7a8af255b8d0855b3a5a",
+  "prompts": {},
+  "sessions": {
+    "s_56b1e1a5849079": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "136ad03a-4993-4f8e-9f9d-944a01a4a85b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
