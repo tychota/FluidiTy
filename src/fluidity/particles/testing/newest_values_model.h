@@ -39,9 +39,11 @@ struct NewestValuesModel {
 
 // Writes `values` for the particles first_particle, first_particle + 1, ...: the try value and the flag of each.
 // A particle written twice keeps the last value.
-// Requires: first_particle + values.size() is at most the number of particles.
+// Requires: the three vectors have the same size; first_particle + values.size() is at most the number of particles.
 template <typename T>
 void ApplyWrite(NewestValuesModel<T>& model, std::size_t first_particle, std::span<const T> values) {
+  assert(model.in_try.size() == model.committed.size());
+  assert(model.is_written.size() == model.committed.size());
   assert(first_particle + values.size() <= model.committed.size());
   for (std::size_t offset = 0; offset < values.size(); ++offset) {
     model.in_try[first_particle + offset] = values[offset];
@@ -50,9 +52,11 @@ void ApplyWrite(NewestValuesModel<T>& model, std::size_t first_particle, std::sp
 }
 
 // Gives the newest value of one particle: its try value when it was written, its committed value otherwise.
-// Requires: `particle` is below the number of particles.
+// Requires: the three vectors have the same size; `particle` is below the number of particles.
 template <typename T>
 T ComputeNewest(const NewestValuesModel<T>& model, std::size_t particle) {
+  assert(model.in_try.size() == model.committed.size());
+  assert(model.is_written.size() == model.committed.size());
   assert(particle < model.committed.size());
   return model.is_written[particle] != 0 ? model.in_try[particle] : model.committed[particle];
 }

@@ -51,6 +51,7 @@ GroupedParticles BuildGroupingReference(
   assert(position.size() == id.size());
   assert(position.size() == removal_mark.size());
   const std::size_t block_count = tables.block_count;
+  std::uint64_t lowest_outside_grid_id = 0;
 
   // The kept particles that lie in a cell, each as (cell place, id).
   std::vector<std::pair<std::uint32_t, std::uint64_t>> place_and_id;
@@ -60,6 +61,9 @@ GroupedParticles BuildGroupingReference(
     }
     const grid::CellPlaceIndex cell_place = grid::FindCellAt(tables, position[particle]);
     if (cell_place.value == grid::kNoIndex) {
+      if (lowest_outside_grid_id == 0 || id[particle] < lowest_outside_grid_id) {
+        lowest_outside_grid_id = id[particle];
+      }
       continue;
     }
     place_and_id.emplace_back(cell_place.value, id[particle]);
@@ -72,6 +76,7 @@ GroupedParticles BuildGroupingReference(
     ++particles_in_place[cell_place];
   }
   GroupedParticles grouped;
+  grouped.lowest_outside_grid_id = lowest_outside_grid_id;
   grouped.group_begin.assign(block_count + 1, 0);
   grouped.cell_begin.assign(block_count * kPlacesPerBlock, 0);
   for (std::size_t block = 0; block < block_count; ++block) {
@@ -92,6 +97,9 @@ std::string FindFirstGroupingDifference(const GroupedParticles& expected, const 
   const std::size_t expected_block_count = expected.group_begin.empty() ? 0 : expected.group_begin.size() - 1;
   if (actual.cell_blocks.block_count != expected_block_count) {
     return "block count is " + ToText(actual.cell_blocks.block_count) + ", expected " + ToText(expected_block_count);
+  }
+  if (actual.cell_blocks.first_block != 0) {
+    return "first_block is " + ToText(actual.cell_blocks.first_block) + ", expected 0";
   }
   if (actual.particle_count != expected.id.size()) {
     return "particle count is " + ToText(actual.particle_count) + ", expected " + ToText(expected.id.size());

@@ -112,6 +112,23 @@ TEST(BuildGroupingReference, ARemovedParticleOutsideTheGrid_IsDropped) {
   EXPECT_EQ(grouped.id, (std::vector<std::uint64_t>{2}));
 }
 
+TEST(BuildGroupingReference, KeptParticlesOutsideTheGrid_GiveLowestOutsideId) {
+  const auto built = BuildThreeBlockGrid(kVersion, RunOn::kCpu);
+  ASSERT_TRUE(built.has_value());
+  const std::vector<Vec3> position{
+      {.x = -3, .y = 0.5, .z = 0.5},
+      {.x = 0.5, .y = 0.5, .z = 0.5},
+      {.x = -4, .y = 0.5, .z = 0.5},
+      {.x = -5, .y = 0.5, .z = 0.5},
+      {.x = 1.5, .y = 0.5, .z = 0.5},
+  };
+  const std::vector<std::uint64_t> id{5, 1, 3, 2, 4};
+  const std::vector<std::uint8_t> removal_mark{0, 0, 0, 1, 0};
+  const GroupedParticles grouped = BuildGroupingReference(built->grid.tables(RunOn::kCpu), position, id, removal_mark);
+  EXPECT_EQ(grouped.lowest_outside_grid_id, 3U);
+  EXPECT_EQ(grouped.id, (std::vector<std::uint64_t>{1, 4}));
+}
+
 // Two particles on the side x = 4 m: id 1 on it, which belongs to the size-level-1 cell {8,1,1} (block 2, place 20);
 // id 2 one step below it, in the big cell {3,0,0} (block 0, place 3).
 struct SideCase {
@@ -227,6 +244,17 @@ TEST(FindFirstGroupingDifference, OneParticleMissing_NamesTheParticleCount) {
   wrong.id = {2, 4, 6, 1, 5};
   wrong.group_begin = {0, 3, 4, 5};
   EXPECT_EQ(FindFirstGroupingDifference(expected, wrong.ToFields()), "particle count is 5, expected 6");
+}
+
+TEST(FindFirstGroupingDifference, ARangeNotStartingAtBlockZero_NamesFirstBlock) {
+  const auto built = BuildThreeBlockGrid(kVersion, RunOn::kCpu);
+  ASSERT_TRUE(built.has_value());
+  const GroupedParticles expected =
+      BuildReferenceOfSix(built->grid.tables(RunOn::kCpu), std::vector<std::uint8_t>(6, 0));
+  const ArraysOfGroupedParticles arrays = BuildHandSixArrays();
+  ParticleFields fields = arrays.ToFields();
+  fields.cell_blocks.first_block = 1;
+  EXPECT_EQ(FindFirstGroupingDifference(expected, fields), "first_block is 1, expected 0");
 }
 
 TEST(FindFirstGroupingDifference, TwoIdsSwappedInsideACellPlace_NamesTheIdWithItsCellPlace) {
