@@ -5,36 +5,29 @@ then the ledger (its "Tasks" part and the "Session 1, after the resume card" lin
 
 ## Where things are
 
-- Code: worktree `../FluidiTy-rebuild`, branch `rebuild`, upstream `origin/rebuild`. Pushed head `3abd110e`, CI green
-  (all 9 jobs). Tasks 1 to 10 are on it (Tasks 11 and 12 are landed on top, not pushed: head `a0e8b06b`). The history from Task 8 on was reworded and force-pushed on 2026-11-29
-  (owner's choice): hashes in the ledger before that line are the old ones (map: `old-commits.txt`,
-  `new-commits.txt` in the ledger folder).
-- Other worktrees: `../FluidiTy-proof` (branch `task-11`: Task 11 = `de71d45e` + fix `30a6b960`, Opus re-review
-  running or done: `task-11-fix1-review.md`; its builds and Lean project are warm, use it for the next task),
-  `../FluidiTy-fix` (branch `paper-commit-rule`, landed; it has no built Lean project: never run the proof step or
-  the commit speed there, it compiles Mathlib from scratch). Never build or check out `main`.
-- Planning: this checkout, branch `rebuild-planning`. Plan: `docs/superpowers/plans/2026-11-14-rebuild-03-particles.md`.
-  Design: `docs/superpowers/specs/modules/03-particles-design.md` (briefs attach sections, never all).
-- Ledger, briefs, reports, reviews (not in git): `../FluidiTy-rebuild/.superpowers/sdd/2026-11-14-rebuild-03-particles/`.
-- Gate: `uv run python tools/check_commit.py --speed quick|commit|full` in the worktree. Docker (colima) runs now, so
-  the cuda step runs; `--only <step>` runs one step.
+- Code: worktree `../FluidiTy-rebuild`, branch `rebuild` (upstream `origin/rebuild`). Pushed `e4ff8fb3` (Tasks 1 to 17
+  and fix batch 2; CI red only on cuda-compile windows: MSVC C4459, fixed in c2a2f2a1). Local head `e260ca31` = fix
+  batch 3 (c2a2f2a1 Task 16 fix + C4459, e260ca31 Task 15 Minors), Opus review running: `fix-batch-3-review.md`.
+- `../FluidiTy-fix`, branch `task-18`: Task 18 = `04d4b4c9` + fix running (`task-18-fix1-brief.md`, Ruling 16). This
+  worktree has no built Lean project: agents there run `--only` steps, never the proof step or `--speed commit`.
+- `../FluidiTy-proof`: free (last branch task-15, landed). Warm builds and Lean project.
+- Planning: this checkout, branch `rebuild-planning`; ledger and reports in `../FluidiTy-rebuild/.superpowers/sdd/2026-11-14-rebuild-03-particles/`.
+- Estimate page (functional analysis): https://claude.ai/artifact/5jWA3R12E9aNFbaG7EZeE5 (33.6% overall, 25.6% code).
 
 ## State of the tasks
 
 | Task | State |
 |---|---|
-| 1 to 10 | closed, on rebuild and pushed |
-| 11 try, add, group (CPU) | closed; on rebuild (`b5051f6a`, `1e0d2ad0`), not pushed |
-| 12 change arrays, commit | closed; on rebuild (`1edd2510`, `a0e8b06b`), not pushed |
-| 13 to 24 | open; no brief yet |
+| 1 to 17 | closed, on rebuild (16's fix in review as fix batch 3) |
+| 18 split half | `04d4b4c9` on task-18; fix 1 running (Ruling 16); then Opus re-review; lands by cherry-pick |
+| 19 to 24 | open; no brief yet (Task 19 merge half needs Task 18) |
 
 ## What to do first
 
-1. Run the full gate on rebuild (`a0e8b06b`) in `../FluidiTy-rebuild`, push `rebuild` (never refs/notes), read CI once.
-2. Write the Task 13 brief (plan text, the design sections it names, Global Constraints, consumes checked against
-   the code; note Ruling 13's test `CommitTry, RemovedNotGrouped_IsGroupingStale`) and dispatch it (Sonnet) in
-   `../FluidiTy-proof` on a new branch from the rebuild head. Its review is Sonnet (mechanical).
-3. Then Task 14 onward in plan order.
+1. Read `fix-batch-3-review.md`; approved: run the full gate on rebuild, push, read CI (windows job must be green).
+2. Read `task-18-fix1-report.md`; dispatch the Opus re-review; on approval cherry-pick both Task 18 commits onto
+   rebuild (expect CMakeLists conflicts: keep both sides) and copy notes.
+3. Write the Task 19 brief (merge half) and dispatch in `../FluidiTy-proof`.
 
 ## Rulings since the last card (details in the ledger)
 
@@ -48,6 +41,10 @@ then the ledger (its "Tasks" part and the "Session 1, after the resume card" lin
 - 14 (coordinator, keeps design 3.3): a read of a partly written array (grouping, CheckGrouping, a try's
   BuildFieldsToRead) copies the committed values of unwritten blocks into the try buffer without marking them; only
   CommitTry reports kArrayPartlyWritten.
+- 15 (coordinator, follows design 6.3): CheckParticles, kOutsideGrid and kMovedTooFarSinceGrouped name the lowest
+  failing id over all materials.
+- 16 (owner): AdjustParticleCount is kGroupingStale unless grouped in this same try for this grid; cell resize
+  groups before its count pass (planning f37902e9).
 - `HasField` stays in the allowed names (owner). Task 11 added `CommitTry`, `RejectTry` (design 11.6 names).
 - Decided (design silent): order buffer items = max(max_particle_count + max_added_per_try, 64 x max_cell_blocks + 1);
   sum buffer items = max(max_particle_count, max_cell_blocks). Add to design 5.11 item 8 at the audit.
@@ -65,6 +62,10 @@ then the ledger (its "Tasks" part and the "Session 1, after the resume card" lin
 - kOutsideGrid names the lowest id of the first failing material (documented; owner note if it matters).
 
 ## Lessons from these sessions
+
+- MSVC (CI windows CUDA job) treats warning C4459 (a local hiding a namespace-scope name) as an error; the local gate
+  does not see it: never reuse a namespace constant's name for a local.
+- Build-file conflicts on cherry-pick (both CMakeLists) are routine: keep both sides.
 
 - A source line in the paper that starts with `=`, `-`, `+` or `N.` becomes a heading or list item; every paper
   review renders the PDF and looks.
