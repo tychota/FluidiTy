@@ -6,7 +6,7 @@ then the ledger (its "Tasks" part and the "Session 1, after the resume card" lin
 ## Where things are
 
 - Code: worktree `../FluidiTy-rebuild`, branch `rebuild`, upstream `origin/rebuild`. Pushed head `3abd110e`, CI green
-  (all 9 jobs). Tasks 1 to 10 are on it. The history from Task 8 on was reworded and force-pushed on 2026-11-29
+  (all 9 jobs). Tasks 1 to 10 are on it (Task 11 is landed on top, not pushed: head `1e0d2ad0`). The history from Task 8 on was reworded and force-pushed on 2026-11-29
   (owner's choice): hashes in the ledger before that line are the old ones (map: `old-commits.txt`,
   `new-commits.txt` in the ledger folder).
 - Other worktrees: `../FluidiTy-proof` (branch `task-11`: Task 11 = `de71d45e` + fix `30a6b960`, Opus re-review
@@ -24,16 +24,16 @@ then the ledger (its "Tasks" part and the "Session 1, after the resume card" lin
 | Task | State |
 |---|---|
 | 1 to 10 | closed, on rebuild and pushed |
-| 11 try, add, group (CPU) | `de71d45e` + `30a6b960` on task-11; if the re-review approves, cherry-pick both onto rebuild and copy notes |
-| 12 change arrays, commit | brief written (`task-12-brief.md`); dispatch after Task 11 lands (Opus review) |
+| 11 try, add, group (CPU) | closed; on rebuild (`b5051f6a`, `1e0d2ad0`), not pushed |
+| 12 change arrays, commit | dispatched (Sonnet) in `../FluidiTy-proof`, branch `task-12` from `1e0d2ad0`; report `task-12-report.md`; Opus review next |
 | 13 to 24 | open; no brief yet |
 
 ## What to do first
 
-1. Read `task-11-fix1-review.md`. Approved: `git -C ../FluidiTy-rebuild cherry-pick de71d45e 30a6b960`, then
-   `git notes --ref=claude-session copy -f <old> <new>` for each. Changes needed: a fresh Sonnet fix agent.
-2. Dispatch Task 12 (Sonnet) in `../FluidiTy-proof` on a new branch from the rebuild head; Opus review.
-3. Then Task 13 onward in plan order. Push after a full gate when a few tasks have landed; read CI once.
+1. Read `task-12-report.md` (or look at `git -C ../FluidiTy-proof log --oneline 1e0d2ad0..task-12`). Dispatch the
+   Opus review; on approval cherry-pick onto rebuild and copy notes.
+2. Write the Task 13 brief (plan text, design sections it names, Global Constraints, consumes checked) and dispatch.
+3. Push after a full gate when a few tasks have landed; read CI once.
 
 ## Rulings since the last card (details in the ledger)
 
