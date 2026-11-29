@@ -25,13 +25,13 @@ then the ledger (its "Tasks" part and the "Session 1, after the resume card" lin
 |---|---|
 | 1 to 10 | closed, on rebuild and pushed |
 | 11 try, add, group (CPU) | closed; on rebuild (`b5051f6a`, `1e0d2ad0`), not pushed |
-| 12 change arrays, commit | dispatched (Sonnet) in `../FluidiTy-proof`, branch `task-12` from `1e0d2ad0`; report `task-12-report.md`; Opus review next |
+| 12 change arrays, commit | `75b12d79` on `task-12` (FluidiTy-proof); Opus review running: `task-12-review.md`. Possible owner question: kArrayPartlyWritten from grouping, CheckGrouping, BuildFieldsToRead of a try (added by the implementer, with a paper paragraph) |
 | 13 to 24 | open; no brief yet |
 
 ## What to do first
 
-1. Read `task-12-report.md` (or look at `git -C ../FluidiTy-proof log --oneline 1e0d2ad0..task-12`). Dispatch the
-   Opus review; on approval cherry-pick onto rebuild and copy notes.
+1. Read `task-12-review.md` (Opus review of 75b12d79). Approved: cherry-pick onto rebuild and copy notes. Changes
+   needed: a fresh Sonnet fix agent. If the extra kArrayPartlyWritten is a definition change, ask the owner first.
 2. Write the Task 13 brief (plan text, design sections it names, Global Constraints, consumes checked) and dispatch.
 3. Push after a full gate when a few tasks have landed; read CI once.
 
