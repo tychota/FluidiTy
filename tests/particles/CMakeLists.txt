@@ -67,3 +67,15 @@ fluidity_add_test(
   fluidity_base_testing
   fluidity_particles_test_support
 )
+
+fluidity_add_test(
+  try_values_against_model_functional_test
+  SOURCES
+  try_values_against_model.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_particles_test_support
+)

@@ -23,12 +23,14 @@
 //          BuildCascadeGrid, BuildThreeBlockGrid, kPointP, kPointQ, BuildSixMaterials, TestParticle,
 //          NewParticlesArrays, BuildNewParticlesArrays, TestParticles, BuildTestParticles,
 //          BuildSplitParent, BuildEightClose, BuildSixOnThreeBlocks, kSixOnThreeBlocksCount, SixOnThreeBlocksGrouping,
-//          BuildSixOnThreeBlocksGrouping, kCloudParticleCount, BuildCloud, BuildSideAndStepPositions
+//          BuildSixOnThreeBlocksGrouping, kCloudParticleCount, BuildCloud, BuildSideAndStepPositions, kTestGravity,
+//          RunTestStep
 // Uses:    CPU-only guard (base/cpu_only.h), Mat3, Vec3, RunOn, ParticleSizeLevel (particles/particle_fields.h),
 //          MaterialParticlesSettings, Particles (particles/particles.h), NewParticles (particles/add_particles.h),
 //          RunMemory (base/run_memory.h), ParticlesFailure (particles/particles_error.h), GridFailure
 //          (grid/grid_error.h), GridFrame, GridTables (grid/grid_tables.h), GridVersion (grid/grid_ids.h), TestGrid
-//          (grid/testing/grid_support.h)
+//          (grid/testing/grid_support.h), StaggeredGrid (grid/staggered_grid.h), GroupingSettings
+//          (particles/group_particles_by_block.h)
 // Implementation uses: BuildTestGrid, ToUnitDouble (grid/testing/grid_support.h), ToCellId, ComputeSmallCell
 //          (grid/grid_ids.h), FindCellAt, ToSizeLevel, ComputeCellWidth (grid/grid_tables.h)
 // Used by: the tests of the particles module (the library fluidity_particles_test_support), never the library itself
@@ -54,8 +56,10 @@
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/particles/add_particles.h"
+#include "fluidity/particles/group_particles_by_block.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles.h"
 #include "fluidity/particles/particles_error.h"
@@ -237,5 +241,25 @@ std::vector<TestParticle> BuildCloud(const grid::GridTables& centre_split_tables
 // active in the grid is left out, so a grid gives 10 positions for each chosen cell it holds.
 // Requires: `grid` is a CPU grid of the test frame.
 std::vector<Vec3> BuildSideAndStepPositions(const grid::TestGrid& grid);
+
+// m/s2, along z. The acceleration RunTestStep gives every particle.
+inline constexpr double kTestGravity = -9.81;
+
+// Runs one step of a stand-in for the step module, to give a try that changes arrays over all blocks: BuildTry; then
+// CheckGrouping, and GroupParticlesByBlock when it fails for any reason; then, for each material over all blocks of
+// `grid`, velocity.for_next_step += {0, 0, kTestGravity * step_duration} and position += velocity.for_next_step *
+// step_duration (the velocity just updated); then CommitTry with time() + step_duration.
+// Example: a particle at rest at z = 2 m with step_duration 0.1 s ends the step at velocity {0, 0, -0.981} m/s and
+// z = 2 - 0.0981 m.
+// Requires: `particles` are on the CPU and live on `grid`, whose blocks are all the blocks the particles are grouped in
+//   after the grouping.
+// Fails: the failure of the first call that fails: BuildTry, GroupParticlesByBlock, BuildFieldsToChange, CommitTry.
+//   A try that fails is dropped, as CommitTry or its destructor does.
+std::expected<void, ParticlesFailure> RunTestStep(
+    Particles& particles,
+    const grid::StaggeredGrid& grid,
+    const GroupingSettings& grouping_settings,
+    double step_duration
+);
 
 }  // namespace fluidity::particles

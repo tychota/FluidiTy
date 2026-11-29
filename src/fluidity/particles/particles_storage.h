@@ -18,7 +18,8 @@
 // Owns:    ArrayPair, WaitingList, MaterialStorage, ParticlesStorage, ParticlesAccess, ToStorage, ToMaterialArrays,
 //          BuildParticlesFromEntries, ComputeAllocatedBytes, ApplyNextParticleIdForTest, ApplyCommittedIdForTest,
 //          ApplyMergeWaitPassesForTest, CommittedStateForTest, ApplyCommittedStateForTest, MaterialTryState,
-//          ParticlesTryState, ParticlesTryAccess, ToArrayBit, BuildFieldsFromBuffers, ApplyRemovalMarkForTest
+//          ParticlesTryState, ParticlesTryAccess, ToArrayBit, BuildFieldsFromBuffers, ApplyRemovalMarkForTest,
+//          FindFirstPartlyWrittenBlock, ApplyGroupingWrittenMarks, BuildMergeWaitPassesToChange
 // Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), MemoryEstimateEntry (base/memory_count.h),
 //          RunMemory (base/run_memory.h), OrderBuffers (base/stable_order.h), SumBuffers (base/ordered_sums.h),
 //          Particles, ParticlesSettings (particles/particles.h), MaterialArrays (particles/material_arrays.h),
@@ -147,6 +148,9 @@ struct MaterialTryState {
   std::size_t removal_mark_count = 0;  // Entries of removal_marks that are not 0.
   // One bit for each array, as ToArrayBit gives it: set when the newest values of the array are in its try buffer.
   std::uint32_t changed_arrays = 0;
+  // Set when some entry of the material's written_marks may be non-zero, so that ending the try clears the buffer and
+  // the next try finds every mark zero. A try that changes no array never touches the buffer.
+  bool has_written_marks = false;
 };
 
 // What a try holds. The committed values are in the ParticlesStorage and change only at a commit.
@@ -220,6 +224,30 @@ std::expected<ParticleFields, ParticlesFailure> BuildFieldsFromBuffers(
     std::uint32_t block_total,
     std::uint32_t changed_arrays
 );
+
+// Finds the lowest cell block, among the first `block_count`, where an array that the try changed lacks its written
+// mark: some array of `changed_arrays` that has a Field (every changed array but those a grouping writes in full and
+// velocity_for_this_step, which is never committed) is written for some of these blocks and not for all. Returns
+// `block_count` when every such array is written for every block, or none is changed.
+// Fails: the BufferError of the read of the marks (kRunOnCallFailed on the GPU).
+std::expected<std::uint32_t, BufferError>
+FindFirstPartlyWrittenBlock(const MaterialStorage& arrays, std::uint32_t changed_arrays, std::uint32_t block_count);
+
+// Makes the written marks of the first `block_count` blocks say that a grouping wrote every array the material carries
+// (an array of Field, but velocity_for_this_step), and the marks of the blocks after them say nothing. A grouping
+// reorders every array in full, so afterwards no array is partly written, whatever a stage wrote before it.
+// Requires: the material's arrays are in CPU memory.
+void ApplyGroupingWrittenMarks(MaterialStorage& arrays, MaterialTryState& material_state, std::uint32_t block_count);
+
+// Gives AdjustParticleCount the merge_wait_passes array of a material for a range of cell blocks, as
+// BuildFieldsToChange gives any array (the same read and write buffers, the same copy of the blocks not yet written),
+// and sets the written mark of the range. BuildFieldsToChange cannot name this array: no stage but the count rule
+// writes it.
+// Fails: kBadInput      as BuildFieldsToChange
+//        kWrongFields   the material keeps its count and so carries no merge_wait_passes
+//        kRunOnCallFailed, kInternalFault  as BuildFieldsToChange
+std::expected<ArrayToChange<std::uint8_t>, ParticlesFailure>
+BuildMergeWaitPassesToChange(ParticlesTry& particles_try, std::size_t material_index, grid::CellBlockRange cell_blocks);
 
 // Bytes: the exact bytes of every buffer of the object, without the rounding of memory pieces, so that it equals
 // ComputeMemoryBytes of the estimate (with any counts).

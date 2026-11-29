@@ -463,6 +463,26 @@ GroupedSix BuildGroupedSix(grid::GridVersion version) {
   return {.test_particles = std::move(test_particles), .grid = std::move(*built)};
 }
 
+TEST(GroupParticlesByBlock, ArrayWrittenForSomeBlocks_IsPartlyWritten) {
+  GroupedSix grouped = BuildGroupedSix(kVersion);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(grouped.test_particles.particles);
+  ASSERT_TRUE(particles_try.has_value());
+  const FieldList flags = ToFieldList({Field::kFlags});
+  ASSERT_TRUE(BuildFieldsToChange(*particles_try, 0, {.first_block = 0, .block_count = 1}, flags).has_value());
+  // The flags of block 0 only are written, so the newest flags of the others are in the committed buffer and the
+  // flags of block 0 in the try buffer: the move cannot read either as a whole array.
+  const std::expected<void, ParticlesFailure> partly = GroupParticlesByBlock(*particles_try, grouped.grid.grid);
+  ASSERT_FALSE(partly.has_value());
+  EXPECT_EQ(partly.error().error, ParticlesError::kArrayPartlyWritten);
+  EXPECT_EQ(partly.error().material_index, 0U);
+  EXPECT_EQ(partly.error().magnitude, 1.0);
+  // The try is as it was: once the other blocks are written the grouping runs, and the commit finds nothing partly
+  // written.
+  ASSERT_TRUE(BuildFieldsToChange(*particles_try, 0, {.first_block = 1, .block_count = 2}, flags).has_value());
+  ASSERT_TRUE(GroupParticlesByBlock(*particles_try, grouped.grid.grid).has_value());
+  EXPECT_TRUE(CommitTry(grouped.test_particles.particles, std::move(*particles_try), 1.0).has_value());
+}
+
 TEST(GroupParticlesByBlock, KeptParticlesOutsideGrid_ReportLowestIdNotFirstItem) {
   GroupedSix grouped = BuildGroupedSix(kVersion);
   // Grouped order is 2, 4, 6, 1, 3, 5. Index 2 (id 6) comes before index 3 (id 1), and both lie outside the grid.
@@ -559,6 +579,53 @@ TEST(CheckGrouping, MovedTooFar_FailsForLowestId) {
   EXPECT_EQ(moved.error().material_index, 0U);
   // With the limit at the largest move, nothing is above it.
   EXPECT_TRUE(CheckGrouping(*particles_try, grouped.grid.grid, {.max_move_since_grouped = 0.5}).has_value());
+}
+
+TEST(CheckGrouping, PositionWrittenForSomeBlocks_IsPartlyWritten) {
+  GroupedSix grouped = BuildGroupedSix(kVersion);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(grouped.test_particles.particles);
+  ASSERT_TRUE(particles_try.has_value());
+  // A velocity written for one block does not matter to the check: it reads the position only.
+  ASSERT_TRUE(BuildFieldsToChange(*particles_try, 0, {.first_block = 0, .block_count = 1}, ToFieldList({Field::kFlags}))
+                  .has_value());
+  EXPECT_TRUE(CheckGrouping(*particles_try, grouped.grid.grid, {.max_move_since_grouped = 1.0}).has_value());
+  // The newest positions of block 0 are in the try buffer and those of the others in the committed buffer.
+  ASSERT_TRUE(
+      BuildFieldsToChange(*particles_try, 0, {.first_block = 0, .block_count = 1}, ToFieldList({Field::kPosition}))
+          .has_value()
+  );
+  const std::expected<void, ParticlesFailure> checked =
+      CheckGrouping(*particles_try, grouped.grid.grid, {.max_move_since_grouped = 1.0});
+  ASSERT_FALSE(checked.has_value());
+  EXPECT_EQ(checked.error().error, ParticlesError::kArrayPartlyWritten);
+  EXPECT_EQ(checked.error().material_index, 0U);
+  EXPECT_EQ(checked.error().magnitude, 1.0);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(CheckGrouping, MovedTooFar_NamesLowestId) {
+  GroupedSix grouped = BuildGroupedSix(kVersion);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(grouped.test_particles.particles);
+  ASSERT_TRUE(particles_try.has_value());
+  const std::expected<ParticleFieldsToChange, ParticlesFailure> fields =
+      BuildFieldsToChange(*particles_try, 0, grouped.grid.grid.all_blocks(), ToFieldList({Field::kPosition}));
+  ASSERT_TRUE(fields.has_value());
+  ASSERT_EQ(fields->particle_count, 6U);
+  // The grouped order is the ids 2, 4, 6, 1, 3, 5. With the limit 0.1 m, the ids 4, 6 and 5 move 0.2 m on y, which is
+  // above it, and the id 3 moves 0.05 m, which is not. The lowest of the three is 4.
+  constexpr std::array<double, 6> kMovesOnY = {0, 0.2, 0.2, 0, 0.05, 0.2};
+  for (std::size_t particle = 0; particle < 6; ++particle) {
+    Vec3 position = fields->position.read[particle];
+    position.y += kMovesOnY[particle];
+    fields->position.write[particle] = position;
+  }
+  const std::expected<void, ParticlesFailure> moved =
+      CheckGrouping(*particles_try, grouped.grid.grid, {.max_move_since_grouped = 0.1});
+  ASSERT_FALSE(moved.has_value());
+  EXPECT_EQ(moved.error().error, ParticlesError::kMovedTooFarSinceGrouped);
+  EXPECT_EQ(moved.error().particle_id, 4U);
+  EXPECT_EQ(moved.error().material_index, 0U);
+  EXPECT_NEAR(moved.error().magnitude, 0.1, 1e-15);
 }
 
 TEST(CheckGrouping, MoveIsMeasuredFromTheTrysGrouping) {

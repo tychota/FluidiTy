@@ -23,10 +23,12 @@
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/particles/add_particles.h"
+#include "fluidity/particles/group_particles_by_block.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particle_memory_estimate.h"
 #include "fluidity/particles/particles.h"
 #include "fluidity/particles/particles_error.h"
+#include "fluidity/particles/particles_try.h"
 
 namespace fluidity::particles {
 namespace {
@@ -398,6 +400,39 @@ std::vector<Vec3> BuildSideAndStepPositions(const grid::TestGrid& grid) {
     }
   }
   return positions;
+}
+
+std::expected<void, ParticlesFailure> RunTestStep(
+    Particles& particles,
+    const grid::StaggeredGrid& grid,
+    const GroupingSettings& grouping_settings,
+    double step_duration
+) {
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(particles);
+  if (!particles_try.has_value()) {
+    return std::unexpected(particles_try.error());
+  }
+  if (!CheckGrouping(*particles_try, grid, grouping_settings).has_value()) {
+    if (const std::expected<void, ParticlesFailure> grouped = GroupParticlesByBlock(*particles_try, grid);
+        !grouped.has_value()) {
+      return grouped;
+    }
+  }
+  const Vec3 velocity_change{.x = 0, .y = 0, .z = kTestGravity * step_duration};
+  const FieldList changed_fields = ToFieldList({Field::kPosition, Field::kVelocityForNextStep});
+  for (std::size_t material_index = 0; material_index < particles.material_count(); ++material_index) {
+    const std::expected<ParticleFieldsToChange, ParticlesFailure> fields =
+        BuildFieldsToChange(*particles_try, material_index, grid.all_blocks(), changed_fields);
+    if (!fields.has_value()) {
+      return std::unexpected(fields.error());
+    }
+    for (std::size_t particle = 0; particle < fields->particle_count; ++particle) {
+      const Vec3 velocity = fields->velocity.for_next_step.read[particle] + velocity_change;
+      fields->velocity.for_next_step.write[particle] = velocity;
+      fields->position.write[particle] = fields->position.read[particle] + (velocity * step_duration);
+    }
+  }
+  return CommitTry(particles, std::move(*particles_try), particles.time() + step_duration);
 }
 
 }  // namespace fluidity::particles

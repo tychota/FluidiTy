@@ -12,3 +12,4 @@ ComesBefore  # the fixed order of cells and blocks, a predicate read as a senten
 HasField  # decided predicate of the field list (design 3.1): reads as a sentence, list has field
 CommitTry  # decided name (design 3.3): the try passed and replaces the committed state; glossary entry commit
 RejectTry  # decided name (design 3.3): drops a try of the particles; glossary entry reject
+RunTestStep  # decided name of the test helper that runs one try of a stand-in step: build, group, change, commit

@@ -22,10 +22,13 @@
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/particles/add_particles.h"
+#include "fluidity/particles/group_particles_by_block.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particle_memory_estimate.h"
 #include "fluidity/particles/particles_error.h"
 #include "fluidity/particles/particles_storage.h"
+#include "fluidity/particles/particles_try.h"
 #include "fluidity/particles/testing/particles_support.h"
 
 namespace fluidity::particles {
@@ -636,46 +639,6 @@ void CheckThreeParticlesAreKept(const Particles& particles) {
   EXPECT_EQ(positions[0].x + positions[1].y + positions[2].z, 15.0);
 }
 
-TEST(ApplyParticleLimits, RaisedLimit_KeepsCountsAndVersions) {
-  const std::array materials = {BuildLiquid()};
-  const ParticlesSettings settings = BuildSettings(materials, kBlocks);
-  std::array bigger = {materials[0]};
-  bigger[0].max_particle_count = 2000;
-  // The blocks outlive the particles that hold pieces of them.
-  RunMemory new_memory = BuildMemoryOf(BuildSettings(bigger, kBlocks));
-  RunMemory old_memory = BuildMemoryOf(settings);
-  std::expected<Particles, ParticlesFailure> particles = BuildParticles(settings, old_memory);
-  ASSERT_TRUE(particles.has_value());
-  ApplyThreeParticles(*particles);
-
-  const std::array<std::size_t, 1> limits = {2000};
-  const auto applied = ApplyParticleLimits(*particles, limits, kBlocks, new_memory);
-  ASSERT_TRUE(applied.has_value()) << static_cast<int>(applied.error().error) << " " << applied.error().magnitude;
-  EXPECT_EQ(particles->material(0).max_particle_count, 2000U);
-  EXPECT_EQ(ToStorage(*particles).arrays[0].position.committed.size(), 2000U);
-  CheckThreeParticlesAreKept(*particles);
-}
-
-TEST(ApplyParticleLimits, RaisedBlockLimit_ReallocatesBlockTables) {
-  const std::array materials = {BuildLiquid()};
-  const ParticlesSettings settings = BuildSettings(materials, 64);
-  RunMemory new_memory = BuildMemoryOf(BuildSettings(materials, 128));
-  RunMemory old_memory = BuildMemoryOf(settings);
-  std::expected<Particles, ParticlesFailure> particles = BuildParticles(settings, old_memory);
-  ASSERT_TRUE(particles.has_value());
-  ApplyThreeParticles(*particles);
-
-  const std::array<std::size_t, 1> limits = {kLimit};
-  ASSERT_TRUE(ApplyParticleLimits(*particles, limits, 128, new_memory).has_value());
-  const MaterialStorage& arrays = ToStorage(*particles).arrays[0];
-  EXPECT_EQ(arrays.group_begin.committed.size(), 129U);
-  EXPECT_EQ(arrays.cell_begin.committed.size(), 128U * 64U);
-  EXPECT_EQ(arrays.written_marks.size(), 128U);
-  EXPECT_EQ(arrays.loaded_block_origin.size(), 128U);
-  EXPECT_EQ(ToStorage(*particles).max_cell_blocks, 128U);
-  CheckThreeParticlesAreKept(*particles);
-}
-
 // A value of the pattern of one array: different for every material, array and index, so a copy that skips an array,
 // shifts it or stops short is seen. `salt` names the array of the material.
 template <BufferValue Value>
@@ -844,6 +807,108 @@ void CheckPatternPointers(const Particles& particles, std::size_t index, const M
   ASSERT_TRUE(all.has_value()) << index;
   EXPECT_EQ(all->ingredient_fractions != nullptr, material.ingredient_count > 1) << index;
   EXPECT_EQ(all->springy_deformation != nullptr, material.extra_fields.has_springy_deformation) << index;
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ApplyParticleLimits, RaisedLimit_KeepsEveryValue) {
+  const std::array<MaterialParticlesSettings, 6> materials = BuildSixAtTestLimit();
+  const ParticlesSettings settings = BuildSettings(materials, kBlocks);
+  std::array<MaterialParticlesSettings, 6> bigger = materials;
+  std::array<std::size_t, 6> limits = {};
+  for (std::size_t index = 0; index < bigger.size(); ++index) {
+    limits[index] = 2000;
+    bigger[index].max_particle_count = limits[index];
+  }
+  // The blocks outlive the particles that hold pieces of them.
+  RunMemory new_memory = BuildMemoryOf(BuildSettings(bigger, kBlocks));
+  RunMemory old_memory = BuildMemoryOf(settings);
+  std::expected<Particles, ParticlesFailure> particles = BuildParticles(settings, old_memory);
+  ASSERT_TRUE(particles.has_value());
+  WritePatterns(*particles);
+  CheckPatternsAreKept(*particles);
+
+  const auto applied = ApplyParticleLimits(*particles, limits, kBlocks, new_memory);
+  ASSERT_TRUE(applied.has_value()) << static_cast<int>(applied.error().error) << " " << applied.error().magnitude;
+  // Every array of every material holds its pattern, and its buffers have the room of the new limit.
+  CheckPatternsAreKept(*particles);
+  for (std::size_t index = 0; index < materials.size(); ++index) {
+    EXPECT_EQ(particles->material(index).max_particle_count, 2000U) << index;
+    EXPECT_EQ(ToStorage(*particles).arrays[index].position.committed.size(), 2000U) << index;
+    EXPECT_EQ(ToStorage(*particles).arrays[index].position.for_try.size(), 2000U) << index;
+    CheckPatternRanges(*particles, index);
+  }
+  EXPECT_EQ(particles->time(), 1.5);
+  EXPECT_EQ(particles->state_version(), 2U);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ApplyParticleLimits, RaisedBlockLimit_ReallocatesBlockTables) {
+  const std::array<MaterialParticlesSettings, 6> materials = BuildSixAtTestLimit();
+  const ParticlesSettings settings = BuildSettings(materials, 64);
+  RunMemory new_memory = BuildMemoryOf(BuildSettings(materials, 128));
+  RunMemory old_memory = BuildMemoryOf(settings);
+  std::expected<Particles, ParticlesFailure> particles = BuildParticles(settings, old_memory);
+  ASSERT_TRUE(particles.has_value());
+  WritePatterns(*particles);
+
+  const std::array<std::size_t, 6> limits = {kLimit, kLimit, kLimit, kLimit, kLimit, kLimit};
+  ASSERT_TRUE(ApplyParticleLimits(*particles, limits, 128, new_memory).has_value());
+  for (std::size_t index = 0; index < materials.size(); ++index) {
+    const MaterialStorage& arrays = ToStorage(*particles).arrays[index];
+    EXPECT_EQ(arrays.group_begin.committed.size(), 129U) << index;
+    EXPECT_EQ(arrays.group_begin.for_try.size(), 129U) << index;
+    EXPECT_EQ(arrays.cell_begin.committed.size(), 128U * 64U) << index;
+    EXPECT_EQ(arrays.cell_begin.for_try.size(), 128U * 64U) << index;
+    EXPECT_EQ(arrays.written_marks.size(), 128U) << index;
+    EXPECT_EQ(arrays.loaded_block_origin.size(), 128U) << index;
+  }
+  EXPECT_EQ(ToStorage(*particles).max_cell_blocks, 128U);
+  // The limits, the counts and the versions are kept, and so is every value of every array.
+  EXPECT_EQ(particles->material(0).max_particle_count, kLimit);
+  EXPECT_EQ(particles->particle_count(0), kPatternParticleCount);
+  CheckPatternsAreKept(*particles);
+  for (std::size_t index = 0; index < materials.size(); ++index) {
+    CheckPatternRanges(*particles, index);
+  }
+}
+
+// The grid of step B of the cascade has 80 blocks, more than the 64 the particles were built for, so it groups only
+// after the block limit is raised to 128.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ApplyParticleLimits, RaisedBlockLimit_LetsAGridOfMoreBlocksGroup) {
+  const std::array materials = {BuildLiquid()};
+  const ParticlesSettings settings = BuildSettings(materials, 64);
+  RunMemory new_memory = BuildMemoryOf(BuildSettings(materials, 128));
+  RunMemory old_memory = BuildMemoryOf(settings);
+  std::expected<Particles, ParticlesFailure> particles = BuildParticles(settings, old_memory);
+  ASSERT_TRUE(particles.has_value());
+  const auto built = BuildCascadeGrid(1, {.value = 1}, RunOn::kCpu);
+  ASSERT_TRUE(built.has_value());
+  ASSERT_EQ(built->grid.all_blocks().block_count, 80U);
+  const std::vector<TestParticle> six = BuildSixOnThreeBlocks();
+  const NewParticlesArrays arrays = BuildNewParticlesArrays(six);
+
+  {
+    std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(*particles);
+    ASSERT_TRUE(particles_try.has_value());
+    const std::expected<void, ParticlesFailure> grouped = GroupParticlesByBlock(*particles_try, built->grid);
+    ASSERT_FALSE(grouped.has_value());
+    EXPECT_EQ(grouped.error().error, ParticlesError::kTooManyParticles);
+    EXPECT_EQ(grouped.error().magnitude, 80.0);
+  }
+  const std::array<std::size_t, 1> limits = {kLimit};
+  ASSERT_TRUE(ApplyParticleLimits(*particles, limits, 128, new_memory).has_value());
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(*particles);
+  ASSERT_TRUE(particles_try.has_value());
+  ASSERT_TRUE(AddParticles(*particles_try, 0, arrays.ToNewParticles(), AddReason::kFromSource).has_value());
+  ASSERT_TRUE(GroupParticlesByBlock(*particles_try, built->grid).has_value());
+  ASSERT_TRUE(CommitTry(*particles, std::move(*particles_try), 0.5).has_value());
+  EXPECT_EQ(ToStorage(*particles).grouped_block_count, 80U);
+  const std::expected<ParticleFields, ParticlesFailure> fields =
+      BuildFieldsToRead(*particles, 0, built->grid.all_blocks());
+  ASSERT_TRUE(fields.has_value());
+  EXPECT_EQ(fields->particle_count, 6U);
+  EXPECT_EQ(fields->group_begin[80], 6U);
 }
 
 TEST(ApplyParticleLimits, EveryArrayOfEveryMaterial_IsCopiedWithTheGroupedBlocks) {

@@ -12,10 +12,19 @@
 //   a removal mark.
 //   Example: a try that adds 2 particles to a material of 5 and groups holds 7 particles, ids 6 and 7 for the new
 //   ones, and CommitTry then adds one to state_version and sets time.
+//   A stage may change an array for a range of cell blocks only. Each material keeps one written mark for each cell
+//   block and array: set when this try wrote that array for that block. A grouping writes every array in full, so it
+//   sets every mark of every block (and clears them for the blocks it does not have). CommitTry asks that every changed
+//   array be written for every block.
+//   Example: six blocks, and a stage changes position for blocks [0, 3) and then for blocks [2, 6). The first call
+//   writes the try buffer and marks blocks 0 to 2. The second copies the committed positions of blocks 3 to 5 into
+//   the try buffer, reads the try buffer for all of blocks 2 to 5 (block 2 shows the first write), and marks them. All
+//   six blocks are marked, so CommitTry succeeds. Had the calls been [0, 2) and [3, 6), block 2 would lack its mark
+//   and CommitTry would give kArrayPartlyWritten with magnitude 2.
 //
 // Words:
 //   newest value  the value a read of the try sees: the try buffer of an array the try changed, else the committed one
-// Owns:    ParticlesTry, BuildTry, BuildFieldsToRead (of a try), CommitTry, RejectTry
+// Owns:    ParticlesTry, BuildTry, BuildFieldsToRead (of a try), BuildFieldsToChange, CommitTry, RejectTry
 // Uses:    CPU-only guard (base/cpu_only.h), Particles (particles/particles.h), ParticleFields
 //          (particles/particle_fields.h), ParticlesFailure (particles/particles_error.h), CellBlockRange
 //          (grid/grid_ids.h)
@@ -94,24 +103,69 @@ std::expected<ParticlesTry, ParticlesFailure> BuildTry(Particles& particles);
 //   them.
 // Example: after a try groups the six on three blocks, the range {0, 3} gives particle_count 6 and group_begin
 //   {0, 3, 4, 6}.
+//   An array a stage wrote for some blocks of the range and not for the others has its newest values in two buffers
+//   and no pointer shows both, so the call names it. velocity.for_this_step is null unless every block of the range
+//   was written for it.
 // Fails: kBadInput          material_index is not below the material count, or the range is not inside the blocks of
 //                           the try's grouping, or it is empty while the grouping has a block
-//        kRunOnCallFailed   the read of group_begin from the GPU failed
-//        kInternalFault     the read of group_begin failed in a way no call produces
+//        kArrayPartlyWritten  an array is written for some blocks of the range and not for all (material_index; the
+//                           magnitude is the first block of the range that lacks it)
+//        kRunOnCallFailed   the read of group_begin or of the written marks from the GPU failed
+//        kInternalFault     the read of group_begin or of the marks failed in a way no call produces
 // Read: docs/method-paper/fluidity-method.typ <sec-particle-try>
 std::expected<ParticleFields, ParticlesFailure>
 BuildFieldsToRead(const ParticlesTry& particles_try, std::size_t material_index, grid::CellBlockRange cell_blocks);
+
+// Gives the arrays of `fields` for one material and a range of cell blocks of the try's grouping, to be changed: for
+// each, the newest values to read and the place to write. Pointers are for particle 0 of the material, as in
+// ParticleFields; the particles of the range are [group_begin[0], group_begin[block_count]) of the read form of the
+// same range. Marks the range as written for every array of `fields`.
+//
+// Method: <proc-commit-try> with the written marks. For each array of `fields`, over the blocks of the range:
+//   no block written: read is the committed buffer and write the try buffer.
+//   every block written: both are the try buffer, so a second change reads what the first wrote.
+//   some blocks written: first the committed values of the particles of each run of unwritten blocks are copied into
+//   the try buffer, then both are the try buffer. A particle of an unwritten block thus reads its committed value
+//   and a particle of a written one its newest value.
+//   velocity.for_this_step has one buffer and no committed values: its read is null unless every block of the range
+//   was written for it, and its write is that buffer.
+//   An array that `fields` does not name is {nullptr, nullptr}. No committed buffer is ever a write pointer.
+// Example: committed velocities {1, 2, 3, 4} in blocks {0, 1} of two particles each. A first change of block 0
+//   gives read = the committed buffer and write = the try buffer. A second change of blocks 0 and 1 copies particles 2
+//   and 3 (block 1) from the committed buffer into the try buffer, and read == write == the try buffer.
+// Requires: the try's arrays are not unspecified after a failed stage; after one, only RejectTry applies.
+// Fails: kBadInput          material_index is not below the material count, or the range is not inside the blocks of
+//                           the try's grouping, or it is empty while the grouping has a block
+//        kWrongFields       `fields` names kMass, kMergeWaitPasses, a bit that is no Field, or an array the material
+//                           does not carry (the magnitude is the value of the first such Field in bit order)
+//        kRunOnCallFailed   a read or copy on the GPU failed
+//        kInternalFault     a read or copy failed in a way no call produces
+//        On failure no mark is set; after a failed copy the try's values are as before, since a copy only fills
+//        unwritten blocks of the try buffer.
+// Read: docs/method-paper/fluidity-method.typ <sec-particle-try>
+std::expected<ParticleFieldsToChange, ParticlesFailure> BuildFieldsToChange(
+    ParticlesTry& particles_try,
+    std::size_t material_index,
+    grid::CellBlockRange cell_blocks,
+    FieldList fields
+);
 
 // The try's values become the committed values. Sets time, adds one to state_version, and, when the try grouped, adds
 // one to grouping_version and takes the try's counts, grid version and block count. Copies no array: for each array the
 // try changed, the buffer that holds the try becomes the committed one.
 //
-// Method: checks that no particle waits and no removal mark is set, then swaps the two buffers of every array the try
-//   changed. The try is used up, whatever the result.
+// Method: checks that no particle waits and no removal mark is set (kGroupingStale), then that every array the try
+//   changed is written for every cell block of the try's grouping (kArrayPartlyWritten), then swaps the two buffers
+//   of every array the try changed and forgets the written marks. The try is used up, whatever the result.
 // Example: a try that added 2 particles to 5 and grouped commits 7 particles and time 0.25, and adds one to
 //   state_version.
 // Requires: `particles_try` was built from `particles`, of which no other try is alive.
-// Fails: kGroupingStale  a particle waits or carries a removal mark: a try adds and removes only before it groups.
+// Fails: kGroupingStale  a particle waits or carries a removal mark: a try adds and removes only before it groups
+//                        (material_index; magnitude the particles that wait plus the marks set)
+//        kArrayPartlyWritten  a changed array is written for some cell blocks and not for all (material_index;
+//        magnitude
+//                        the first cell block that lacks a mark of a changed array). Checked after kGroupingStale.
+//        kRunOnCallFailed  the read of the written marks from the GPU failed
 //        kInternalFault   `particles_try` was moved from and holds no try (no call produces it)
 //        On failure the try is dropped and the committed values, ids and versions are unchanged.
 // Read: docs/method-paper/fluidity-method.typ <sec-particle-try>

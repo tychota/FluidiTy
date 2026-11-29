@@ -52,7 +52,9 @@ struct GroupingSettings {
 //   buffer. An array the try already changed (a second grouping in one try) is gathered in place through the
 //   material's working array, 8 bytes of each element at a time. No committed buffer is written. Every check is made
 //   for every material before any array is written, so a failure leaves the grouping of the try as it was. Clears the
-//   waiting list and the removal marks of the try.
+//   waiting list and the removal marks of the try. Every array of every material is then written in full: the
+//   written marks of every block of the new grouping are set for every carried array, and the values of
+//   velocity.for_this_step, made for the old order, are dropped.
 // Order: blocks in the grid's block order, then cell places inside a block, then ids ascending.
 // Example: see the file header.
 // Requires: `grid` is on the CPU and is the grid the particles live in; the particles are in CPU memory.
@@ -60,6 +62,9 @@ struct GroupingSettings {
 //        kTooManyParticles  the grid has more cell blocks than max_cell_blocks (magnitude the block count)
 //        kOutsideGrid       a kept particle is in no active cell (the lowest id of the first material that has one;
 //                           magnitude 0)
+//        kArrayPartlyWritten  an array that a stage changed is written for some cell blocks of the try's grouping and
+//        not
+//                           for all (the material of the first such array; magnitude its first unwritten block)
 //        kRunOnCallFailed   the particles are on the GPU
 //        kInternalFault     the order buffers are missing or a sort pass failed, in a way no call produces
 //        On failure the try's grouping, its waiting list and its removal marks are unchanged.
@@ -79,6 +84,8 @@ GroupParticlesByBlock(ParticlesTry& particles_try, const grid::StaggeredGrid& gr
 // Fails: kGroupingStale            a particle waits, a removal mark is set, or the grid version differs (no particle)
 //        kMovedTooFarSinceGrouped  an axis of the move is above the limit; particle_id is the lowest such id of the
 //                                  first material that has one, magnitude the largest excess of that particle's axes
+//        kArrayPartlyWritten       the position is written for some cell blocks of the try's grouping and not for all
+//                                  (the material of the first such array; magnitude its first unwritten block)
 //        kRunOnCallFailed          the particles are on the GPU
 // Read: docs/method-paper/fluidity-method.typ <sec-grouping>
 std::expected<void, ParticlesFailure>
