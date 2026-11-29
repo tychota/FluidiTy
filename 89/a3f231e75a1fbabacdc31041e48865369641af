@@ -1,0 +1,52 @@
+src/fluidity/particles/remove_particles.h
+  s_56b1e1a5849079::t_85618dbab797cb 1-91
+  s_56b1e1a5849079::t_12aa255d0f2e5c 92
+src/fluidity/particles/remove_particles.test.cc
+  s_56b1e1a5849079::t_2d784f221a138f 1-316
+  s_56b1e1a5849079::t_c5c8c541399580 317
+tests/particles/remove_particles_on_gpu.test.cc
+  s_56b1e1a5849079::t_c50248e8dd6083 1-247
+  s_56b1e1a5849079::t_bbc4741e78d396 248-249
+src/fluidity/particles/remove_particles_steps.h
+  s_56b1e1a5849079::t_e3348ea15f6e93 1-129
+  s_56b1e1a5849079::t_6299087979c010 130-132
+src/fluidity/particles/remove_particles_cpu.cc
+  s_56b1e1a5849079::t_5af6f470728c35 1-214,216
+  s_56b1e1a5849079::t_57d0dafc4aeaa9 215,217-260
+src/fluidity/particles/remove_particles_steps.test.cc
+  s_56b1e1a5849079::t_ea9aa9eca502de 1-151
+src/fluidity/particles/CMakeLists.txt
+  s_56b1e1a5849079::t_06f2c23b3fbe60 13-15,28,30,45-51
+src/fluidity/particles/group_particles_by_block.test.cc
+  s_56b1e1a5849079::t_7cfcbe15e023f0 29,421-422,468-489,574,578-580,585-586
+src/fluidity/particles/particles.shared.gpu_compile.test.cu
+  s_56b1e1a5849079::t_404ce71720607e 2-3,8-9,25,38-39,73-76
+src/fluidity/particles/particles_storage.h
+  s_56b1e1a5849079::t_e9e74b64207772 289-291
+src/fluidity/particles/particles_try.test.cc
+  s_56b1e1a5849079::t_6c6f767c5b2fd6 25,158,171-172,176-177,180-185,196-230
+src/fluidity/particles/particles_try_cpu.cc
+  s_56b1e1a5849079::t_a99b756a70500d 293
+src/fluidity/particles/remove_particles_gpu.cu
+  s_56b1e1a5849079::t_ebd5b64f8c198b 1-78
+src/fluidity/particles/remove_particles_gpu.h
+  s_56b1e1a5849079::t_2060c67c6d8094 1-44
+tests/particles/CMakeLists.txt
+  s_56b1e1a5849079::t_157fe158b41805 82-94
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "89a3f231e75a1fbabacdc31041e48865369641af",
+  "prompts": {},
+  "sessions": {
+    "s_56b1e1a5849079": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "136ad03a-4993-4f8e-9f9d-944a01a4a85b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
