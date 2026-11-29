@@ -254,8 +254,11 @@ std::expected<void, BufferError> CopyCommittedValuesOfUnwrittenBlocks(
 // Makes the written marks of the first `block_count` blocks say that a grouping wrote every array the material carries
 // (an array of Field, but velocity_for_this_step), and the marks of the blocks after them say nothing. A grouping
 // reorders every array in full, so afterwards no array is partly written, whatever a stage wrote before it.
-// Requires: the material's arrays are in CPU memory.
-void ApplyGroupingWrittenMarks(MaterialStorage& arrays, MaterialTryState& material_state, std::uint32_t block_count);
+// The marks are written with one copy (WriteBuffer), so the buffer may be on either processor.
+// Fails: the BufferError of the write (kRunOnCallFailed on the GPU). The state is updated first, so the end of the try
+//   clears whatever was written.
+std::expected<void, BufferError>
+ApplyGroupingWrittenMarks(MaterialStorage& arrays, MaterialTryState& material_state, std::uint32_t block_count);
 
 // Gives AdjustParticleCount the merge_wait_passes array of a material for a range of cell blocks, as
 // BuildFieldsToChange gives any array (the same read and write buffers, the same copy of the blocks not yet written),

@@ -670,16 +670,21 @@ FindFirstPartlyWrittenBlock(const MaterialStorage& arrays, std::uint32_t changed
   return block_count;
 }
 
-void ApplyGroupingWrittenMarks(MaterialStorage& arrays, MaterialTryState& material_state, std::uint32_t block_count) {
+std::expected<void, BufferError>
+ApplyGroupingWrittenMarks(MaterialStorage& arrays, MaterialTryState& material_state, std::uint32_t block_count) {
   assert(block_count <= arrays.written_marks.size());
   FieldList written = ToCarriedFields(arrays);
   written.bits = static_cast<std::uint16_t>(written.bits & kCommittedFieldBits);
-  FieldList* marks = arrays.written_marks.data();
-  std::fill_n(marks, arrays.written_marks.size(), FieldList{});
-  std::fill_n(marks, block_count, written);
+  std::vector<FieldList> marks(arrays.written_marks.size());
+  std::fill_n(marks.begin(), block_count, written);
+  // Set before the write: ending the try clears the buffer, so a write that fails part way leaves nothing behind.
   material_state.has_written_marks = true;
   // The values of velocity_for_this_step were made for the order the grouping just replaced.
   material_state.changed_arrays &= ~ToArrayBit(ParticlesArray::kVelocityForThisStep);
+  if (marks.empty()) {
+    return {};
+  }
+  return WriteBuffer(std::span<const FieldList>(marks), arrays.written_marks, 0);
 }
 
 std::expected<void, ParticlesFailure>

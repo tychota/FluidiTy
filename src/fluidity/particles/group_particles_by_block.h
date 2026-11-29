@@ -6,7 +6,9 @@
 // Idea: a particle has no place in the arrays until it is grouped. GroupParticlesByBlock finds the active cell of every
 //   particle (the kept ones and the waiting ones), orders each material by the cell place index of that cell and then
 //   by id, and writes every array in that order into the try's buffers. The order key is unique, so the result does
-//   not depend on the sort. Afterwards group_begin says where each block starts and cell_begin where each of its 64
+//   not depend on the sort. On the GPU every step is a launch with one thread for each particle, each place of the
+//   result, or each table entry (particles/group_particles_by_block_steps.h), and the lowest id outside the grid is an
+//   integer minimum. Afterwards group_begin says where each block starts and cell_begin where each of its 64
 //   cell places starts. CheckGrouping says whether a grouping can still be used: nothing waits or is marked, the grid
 //   layout is the one it was made for, and nobody moved too far from where it stood when it was grouped.
 //   Example: the six particles of the grid of three blocks, with ids 1 to 6, stand grouped as the ids 2, 4, 6 | 1 | 3,
@@ -59,14 +61,15 @@ struct GroupingSettings {
 //   velocity.for_this_step, made for the old order, are dropped.
 // Order: blocks in the grid's block order, then cell places inside a block, then ids ascending.
 // Example: see the file header.
-// Requires: `grid` is on the CPU and is the grid the particles live in; the particles are in CPU memory.
-// Fails: kBadInput          the grid is not on the CPU
+// Requires: `grid` is on the processor of the particles and is the grid the particles live in.
+// Fails: kBadInput          the grid is not on the processor of the particles
 //        kTooManyParticles  the grid has more cell blocks than max_cell_blocks (magnitude the block count)
 //        kOutsideGrid       a kept particle is in no active cell (the lowest id over all materials, ids being
 //                           unique across them; material_index is the material that holds it; magnitude 0)
-//        kRunOnCallFailed   the particles are on the GPU
+//        kRunOnCallFailed   a GPU call failed (particles on the GPU only)
 //        kInternalFault     the order buffers are missing or a sort pass failed, in a way no call produces
-//        On failure the try's grouping, its waiting list and its removal marks are unchanged.
+//        On failure the try's grouping, its waiting list and its removal marks are unchanged, except that a GPU call
+//        that fails while the arrays are being moved leaves the arrays of that material unspecified.
 // Read: docs/method-paper/fluidity-method.typ <proc-group-particles>
 std::expected<void, ParticlesFailure>
 GroupParticlesByBlock(ParticlesTry& particles_try, const grid::StaggeredGrid& grid);

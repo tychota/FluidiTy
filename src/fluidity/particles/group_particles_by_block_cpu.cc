@@ -26,6 +26,12 @@
 #include "fluidity/particles/particles_storage.h"
 #include "fluidity/particles/particles_try.h"
 
+#if defined(FLUIDITY_HAS_GPU)
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/particles/group_particles_by_block_gpu.h"
+#include "fluidity/particles/particle_checks_steps.h"
+#endif
+
 namespace fluidity::particles {
 namespace {
 
@@ -188,6 +194,118 @@ ParticlesFailure ToFailure(const BufferError error, std::size_t material_index) 
   return failure;
 }
 
+#if !defined(FLUIDITY_HAS_GPU)
+// The failure of a GPU call that cannot run: the particles are on the GPU and this build has no GPU code, which no call
+// produces, since such particles cannot be built.
+ParticlesFailure ToNoGpuFailure(std::size_t material_index) {
+  return {.error = ParticlesError::kRunOnCallFailed, .material_index = static_cast<std::uint32_t>(material_index)};
+}
+#endif
+
+#if defined(FLUIDITY_HAS_GPU)
+// Turns the end of a GPU call into the success or the failure of the grouping.
+std::expected<void, ParticlesFailure> ToResult(RunOnCallStatus status, std::size_t material_index) {
+  if (status != RunOnCallStatus::kDone) {
+    return std::unexpected(ToFailure(ToBufferError(status), material_index));
+  }
+  return {};
+}
+#endif
+
+// Step 5, first pass: sets the key of every item to its id. A loop on the CPU, one launch on the GPU.
+std::expected<void, ParticlesFailure>
+FillIdKeys(RunOn run_on, const GroupingInputs& input, std::size_t material_index) {
+  if (run_on == RunOn::kCpu) {
+    for (std::size_t item = 0; item < input.item_count; ++item) {
+      ApplyIdKeyAt(input, item);
+    }
+    return {};
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (input.item_count == 0) {
+    return {};
+  }
+  return ToResult(FillIdKeysOnGpu(input), material_index);
+#else
+  return std::unexpected(ToNoGpuFailure(material_index));
+#endif
+}
+
+// Steps 3 and 4: sets the key of every item to its grouping key and finds the lowest id of a kept item in no active
+// cell: that id, or 0 when there is none. A minimum of integers, so whatever order the items are visited in.
+std::expected<std::uint64_t, ParticlesFailure>
+FindGroupingKeys(const ParticlesStorage& storage, const GroupingInputs& input, std::size_t material_index) {
+  if (storage.run_on == RunOn::kCpu) {
+    std::uint64_t lowest_outside_id = 0;
+    for (std::size_t item = 0; item < input.item_count; ++item) {
+      const std::uint64_t outside_id = ApplyGroupingKeyAt(input, item);
+      if (outside_id != 0) {
+        lowest_outside_id = lowest_outside_id == 0 ? outside_id : std::min(lowest_outside_id, outside_id);
+      }
+    }
+    return lowest_outside_id;
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (input.item_count == 0) {
+    return std::uint64_t{0};
+  }
+  if (const std::expected<void, ParticlesFailure> found =
+          ToResult(FindLowestOutsideIdOnGpu(input, storage.lowest_failing_id.data()), material_index);
+      !found.has_value()) {
+    return std::unexpected(found.error());
+  }
+  std::uint64_t lowest_outside_id = kNoFailingParticleId;
+  if (const std::expected<void, BufferError> read =
+          ReadBuffer(storage.lowest_failing_id, std::span<std::uint64_t>(&lowest_outside_id, 1));
+      !read.has_value()) {
+    return std::unexpected(ToFailure(read.error(), material_index));
+  }
+  return lowest_outside_id == kNoFailingParticleId ? std::uint64_t{0} : lowest_outside_id;
+#else
+  return std::unexpected(ToNoGpuFailure(material_index));
+#endif
+}
+
+// Gives the number of kept items: the places of the sorted order, from the start, whose key is below
+// kDroppedGroupingKey. Dropped items have the largest key, so they are last.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): a material index and an item count, as the callers name them.
+std::expected<std::size_t, ParticlesFailure>
+FindKeptCount(ParticlesStorage& storage, std::size_t material_index, std::size_t item_count) {
+  MaterialStorage& arrays = storage.arrays[material_index];
+  if (storage.run_on == RunOn::kCpu) {
+    return ComputeKeyCountBelow(
+        arrays.grouping_keys.data(),
+        arrays.second_order.data(),
+        item_count,
+        kDroppedGroupingKey
+    );
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (item_count == 0) {
+    return std::size_t{0};
+  }
+  // The working array of the move is free until the move: its first entry takes the count.
+  std::uint64_t* kept_count_place = arrays.regroup_working_array.data();
+  if (const std::expected<void, ParticlesFailure> counted = ToResult(
+          CountKeptOnGpu(arrays.grouping_keys.data(), arrays.second_order.data(), item_count, kept_count_place),
+          material_index
+      );
+      !counted.has_value()) {
+    return std::unexpected(counted.error());
+  }
+  std::uint64_t kept_count = 0;
+  if (const std::expected<void, BufferError> read =
+          ReadBuffer(arrays.regroup_working_array, 0, std::span<std::uint64_t>(&kept_count, 1));
+      !read.has_value()) {
+    return std::unexpected(ToFailure(read.error(), material_index));
+  }
+  return static_cast<std::size_t>(kept_count);
+#else
+  return std::unexpected(ToNoGpuFailure(material_index));
+#endif
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
 // Finds the order of one material's particles, the try's arrays then the waiting list, and leaves it in the material's
 // second_order and the keys in its grouping_keys. Writes only those working buffers. Reads the newest id and position.
 //
@@ -205,11 +323,6 @@ std::expected<MaterialOrder, ParticlesFailure> FindOrderOfMaterial(
   const std::size_t item_count = grouped_count + material_state.waiting_count;
   const bool has_changed_id = (material_state.changed_arrays & ToArrayBit(ParticlesArray::kId)) != 0;
   const bool has_changed_position = (material_state.changed_arrays & ToArrayBit(ParticlesArray::kPosition)) != 0;
-  const std::uint64_t* grouped_id = has_changed_id ? arrays.id.for_try.data() : arrays.id.committed.data();
-  const Vec3* grouped_position =
-      has_changed_position ? arrays.position.for_try.data() : arrays.position.committed.data();
-  const std::uint8_t* removal_marks = material_state.removal_mark_count != 0 ? arrays.removal_marks.data() : nullptr;
-  std::uint64_t* keys = arrays.grouping_keys.data();
   if (!storage.order_buffers.has_value()) {
     // BuildParticles always makes them, so a missing set is a fault in FluidiTy.
     return std::unexpected(
@@ -221,15 +334,24 @@ std::expected<MaterialOrder, ParticlesFailure> FindOrderOfMaterial(
   }
   OrderBuffers& order_buffers = *storage.order_buffers;
   // Step 2: the input is the grouped particles, then the waiting ones, so item i is a grouped particle below
-  // grouped_count and a waiting one from there on.
-  const auto find_id = [&](std::size_t item) {
-    return item < grouped_count ? grouped_id[item] : arrays.waiting_list.id.data()[item - grouped_count];
+  // grouped_count and a waiting one from there on. The removal marks are read only when some are set.
+  const GroupingInputs input = {
+      .tables = tables,
+      .grouped_count = grouped_count,
+      .item_count = item_count,
+      .grouped_id = has_changed_id ? arrays.id.for_try.data() : arrays.id.committed.data(),
+      .grouped_position = has_changed_position ? arrays.position.for_try.data() : arrays.position.committed.data(),
+      .removal_marks = material_state.removal_mark_count != 0 ? arrays.removal_marks.data() : nullptr,
+      .waiting_id = arrays.waiting_list.id.data(),
+      .waiting_position = arrays.waiting_list.position.data(),
+      .keys = arrays.grouping_keys.data(),
   };
 
   // Step 5, first pass: ids are unique, so the first pass puts the items in id order and the second keeps it for equal
   // keys.
-  for (std::size_t item = 0; item < item_count; ++item) {
-    keys[item] = find_id(item);
+  if (const std::expected<void, ParticlesFailure> filled = FillIdKeys(storage.run_on, input, material_index);
+      !filled.has_value()) {
+    return std::unexpected(filled.error());
   }
   if (const std::expected<void, BufferError> sorted =
           BuildStableOrder(arrays.grouping_keys, item_count, nullptr, arrays.first_order, order_buffers);
@@ -241,29 +363,17 @@ std::expected<MaterialOrder, ParticlesFailure> FindOrderOfMaterial(
   // no error. Of the kept particles outside the grid the lowest id is reported, whatever order the sort gives.
   // ComputeGroupingKey uses FindCellAt without `near`: the answer is the same with or without it, and `near` only saves
   // the search. No block is known for a waiting particle, and a grouped one may have left the block it was grouped in.
-  std::uint64_t lowest_outside_id = 0;
-  std::size_t dropped_count = 0;
-  for (std::size_t item = 0; item < item_count; ++item) {
-    const bool is_grouped = item < grouped_count;
-    const Vec3 position =
-        is_grouped ? grouped_position[item] : arrays.waiting_list.position.data()[item - grouped_count];
-    const std::uint8_t removal_mark = (removal_marks != nullptr && is_grouped) ? removal_marks[item] : 0;
-    const std::uint64_t key = ComputeGroupingKey(tables, position, removal_mark);
-    if (key == kOutsideGridGroupingKey) {
-      const std::uint64_t id = find_id(item);
-      lowest_outside_id = lowest_outside_id == 0 ? id : std::min(lowest_outside_id, id);
-    }
-    if (key == kDroppedGroupingKey) {
-      dropped_count += 1;
-    }
-    keys[item] = key;
+  const std::expected<std::uint64_t, ParticlesFailure> lowest_outside =
+      FindGroupingKeys(storage, input, material_index);
+  if (!lowest_outside.has_value()) {
+    return std::unexpected(lowest_outside.error());
   }
-  if (lowest_outside_id != 0) {
+  if (*lowest_outside != 0) {
     return std::unexpected(
         ParticlesFailure{
             .error = ParticlesError::kOutsideGrid,
             .material_index = static_cast<std::uint32_t>(material_index),
-            .particle_id = lowest_outside_id,
+            .particle_id = *lowest_outside,
         }
     );
   }
@@ -275,7 +385,11 @@ std::expected<MaterialOrder, ParticlesFailure> FindOrderOfMaterial(
       !sorted.has_value()) {
     return std::unexpected(ToFailure(sorted.error(), material_index));
   }
-  return MaterialOrder{.kept_count = item_count - dropped_count};
+  const std::expected<std::size_t, ParticlesFailure> kept_count = FindKeptCount(storage, material_index, item_count);
+  if (!kept_count.has_value()) {
+    return std::unexpected(kept_count.error());
+  }
+  return MaterialOrder{.kept_count = *kept_count};
 }
 
 // Writes group_begin and cell_begin of the try for the kept particles, whose keys in order are
@@ -284,7 +398,8 @@ std::expected<MaterialOrder, ParticlesFailure> FindOrderOfMaterial(
 // Method: one walk. The begin of a block is the index of its first particle, or of the next block's when it has none;
 // the begin of a cell place, counted from its block's begin, is the index of its first particle or of the next
 // place's. So each entry is written when the walk reaches the first particle after it, and the entries after the last
-// particle are written at the end.
+// particle are written at the end. The GPU finds the same numbers by a search for each entry
+// (ApplyGroupBeginAt, ApplyCellBeginAt).
 // Example: keys 0, 0, 1, 64 over 2 blocks: group_begin {0, 3, 4}; cell_begin of block 0 is 0, 2, 3, 3, ... and of
 // block 1 it is 0, 1, 1, ...: place 64 starts at index 3, and the places after it start at 4 - 3 = 1.
 void WriteTables(
@@ -321,31 +436,23 @@ void WriteTables(
   }
 }
 
-// Moves every array of one material into the new order, writes position_when_grouped and the two tables, and updates
-// the try's record of the material. Cannot fail: it touches CPU memory only, after the order was found.
-// Steps of <proc-group-particles>: 6 move  7 mark.
-void MoveMaterial(
-    ParticlesStorage& storage,
-    std::size_t material_index,
-    const MaterialOrder& material_order,
-    std::uint32_t block_count,
-    MaterialTryState& material_state
+// Step 6 and the data of step 7 on the CPU: moves every array into the new order, sets position_when_grouped, writes
+// the two tables and clears the removal marks. Cannot fail: it touches CPU memory only.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): a kept count and a block count, as the callers name them.
+void MoveArraysOnCpu(
+    MaterialStorage& arrays,
+    const MovedArrays& moved_arrays,
+    const MaterialTryState& material_state,
+    std::size_t kept_count,
+    std::uint32_t block_count
 ) {
-  MaterialStorage& arrays = storage.arrays[material_index];
   const std::size_t grouped_count = material_state.particle_count;
-  const std::size_t kept_count = material_order.kept_count;
   const std::span<const std::uint32_t> order(arrays.second_order.data(), kept_count);
   const std::span<std::byte> working = ToBytes(arrays.regroup_working_array);
-  const MovedArrays moved_arrays = BuildMovedArrays(arrays, storage.materials[material_index].ingredient_count);
-  // Step 6: move every array.
-  std::uint32_t changed_arrays = material_state.changed_arrays;
   for (const ArrayBytes& array : std::span<const ArrayBytes>(moved_arrays.items.data(), moved_arrays.count)) {
     const bool is_changed = (material_state.changed_arrays & ToArrayBit(array.array)) != 0;
     MoveArray(array, is_changed, grouped_count, order, working);
-    changed_arrays |= ToArrayBit(array.array);
   }
-
-  // Step 7: position_when_grouped is the position just moved. The tables come from the sorted keys.
   std::copy_n(arrays.position.for_try.data(), kept_count, arrays.position_when_grouped.for_try.data());
   WriteTables(
       arrays,
@@ -353,20 +460,129 @@ void MoveMaterial(
       std::span<const std::uint64_t>(arrays.grouping_keys.data(), arrays.grouping_keys.size()),
       block_count
   );
+  if (material_state.removal_mark_count != 0) {
+    std::fill_n(arrays.removal_marks.data(), grouped_count, std::uint8_t{0});
+  }
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// The same on the GPU: the tables by a search for each entry, one gather for each array, a copy of the positions inside
+// the GPU, and a launch that clears the removal marks. Waits for the GPU before it returns, so that its errors are
+// reported here.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): a kept count, a block count and a material index, as named.
+std::expected<void, ParticlesFailure> MoveArraysOnGpu(
+    // NOLINTNEXTLINE(misc-const-correctness): the GPU build writes the arrays; the CPU build only ignores them.
+    MaterialStorage& arrays,
+    const MovedArrays& moved_arrays,
+    const MaterialTryState& material_state,
+    std::size_t kept_count,
+    std::uint32_t block_count,
+    std::size_t material_index
+) {
+#if defined(FLUIDITY_HAS_GPU)
+  const std::size_t grouped_count = material_state.particle_count;
+  const GroupTablesCall tables_call = {
+      .keys = arrays.grouping_keys.data(),
+      .order = arrays.second_order.data(),
+      .kept_count = kept_count,
+      .block_count = block_count,
+      .group_begin = arrays.group_begin.for_try.data(),
+      .cell_begin = arrays.cell_begin.for_try.data(),
+  };
+  if (const std::expected<void, ParticlesFailure> written =
+          ToResult(WriteGroupTablesOnGpu(tables_call), material_index);
+      !written.has_value()) {
+    return written;
+  }
+  if (kept_count != 0) {
+    for (const ArrayBytes& array : std::span<const ArrayBytes>(moved_arrays.items.data(), moved_arrays.count)) {
+      const bool is_changed = (material_state.changed_arrays & ToArrayBit(array.array)) != 0;
+      const GatherCall call = {
+          .newest = is_changed ? array.for_try.data() : array.committed.data(),
+          .waiting = array.waiting.data(),
+          .destination = array.for_try.data(),
+          .working = ToBytes(arrays.regroup_working_array).data(),
+          .order = arrays.second_order.data(),
+          .grouped_count = grouped_count,
+          .place_count = kept_count,
+          .element_bytes = array.element_bytes,
+      };
+      if (const std::expected<void, ParticlesFailure> gathered =
+              ToResult(is_changed ? GatherArrayInPlaceOnGpu(call) : GatherArrayOnGpu(call), material_index);
+          !gathered.has_value()) {
+        return gathered;
+      }
+    }
+    if (const std::expected<void, BufferError> copied =
+            CopyBuffer(arrays.position.for_try, 0, kept_count, arrays.position_when_grouped.for_try, 0);
+        !copied.has_value()) {
+      return std::unexpected(ToFailure(copied.error(), material_index));
+    }
+  }
+  if (material_state.removal_mark_count != 0 && grouped_count != 0) {
+    if (const std::expected<void, ParticlesFailure> cleared =
+            ToResult(ClearBytesOnGpu(arrays.removal_marks.data(), grouped_count), material_index);
+        !cleared.has_value()) {
+      return cleared;
+    }
+  }
+  return ToResult(WaitForGroupingOnGpu(), material_index);
+#else
+  static_cast<void>(arrays);
+  static_cast<void>(moved_arrays);
+  static_cast<void>(material_state);
+  static_cast<void>(kept_count);
+  static_cast<void>(block_count);
+  return std::unexpected(ToNoGpuFailure(material_index));
+#endif
+}
+
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// Moves every array of one material into the new order, writes position_when_grouped and the two tables, and updates
+// the try's record of the material. On the CPU it cannot fail, since it touches CPU memory only after the order was
+// found. On the GPU a failed call returns its failure and leaves the material's arrays unspecified.
+// Steps of <proc-group-particles>: 6 move  7 mark.
+std::expected<void, ParticlesFailure> MoveMaterial(
+    ParticlesStorage& storage,
+    std::size_t material_index,
+    const MaterialOrder& material_order,
+    std::uint32_t block_count,
+    MaterialTryState& material_state
+) {
+  MaterialStorage& arrays = storage.arrays[material_index];
+  const std::size_t kept_count = material_order.kept_count;
+  const MovedArrays moved_arrays = BuildMovedArrays(arrays, storage.materials[material_index].ingredient_count);
+  // Step 6: move every array. Step 7: position_when_grouped is the position just moved. The tables come from the sorted
+  // keys.
+  if (storage.run_on == RunOn::kCpu) {
+    MoveArraysOnCpu(arrays, moved_arrays, material_state, kept_count, block_count);
+  } else if (
+      const std::expected<void, ParticlesFailure> moved =
+          MoveArraysOnGpu(arrays, moved_arrays, material_state, kept_count, block_count, material_index);
+      !moved.has_value()
+  ) {
+    return moved;
+  }
+  std::uint32_t changed_arrays = material_state.changed_arrays;
+  for (const ArrayBytes& array : std::span<const ArrayBytes>(moved_arrays.items.data(), moved_arrays.count)) {
+    changed_arrays |= ToArrayBit(array.array);
+  }
   changed_arrays |= ToArrayBit(ParticlesArray::kPositionWhenGrouped) | ToArrayBit(ParticlesArray::kGroupBegin)
       | ToArrayBit(ParticlesArray::kCellBegin);
 
   // The removal marks named particles of the old arrays, and none is left in the new ones.
-  if (material_state.removal_mark_count != 0) {
-    std::fill_n(arrays.removal_marks.data(), grouped_count, std::uint8_t{0});
-  }
   material_state.particle_count = kept_count;
   material_state.waiting_count = 0;
   material_state.removal_mark_count = 0;
   material_state.changed_arrays = changed_arrays;
   // The move wrote every array in full for every block of the new grouping, so none is partly written, whatever the
   // marks said before. This is also why CommitTry finds the arrays of a try that only grouped written everywhere.
-  ApplyGroupingWrittenMarks(arrays, material_state, block_count);
+  if (const std::expected<void, BufferError> marked = ApplyGroupingWrittenMarks(arrays, material_state, block_count);
+      !marked.has_value()) {
+    return std::unexpected(ToFailure(marked.error(), material_index));
+  }
+  return {};
 }
 
 }  // namespace
@@ -379,10 +595,7 @@ GroupParticlesByBlock(ParticlesTry& particles_try, const grid::StaggeredGrid& gr
   ParticlesStorage& storage = ToStorage(ParticlesTryAccess::Owner(particles_try));
 
   // Step 1: the processors, and a grid with more blocks than the tables have room for fails before anything is read.
-  if (storage.run_on != RunOn::kCpu) {
-    return std::unexpected(ParticlesFailure{.error = ParticlesError::kRunOnCallFailed});
-  }
-  if (grid.run_on() != RunOn::kCpu) {
+  if (grid.run_on() != storage.run_on) {
     return std::unexpected(ParticlesFailure{.error = ParticlesError::kBadInput});
   }
   const std::uint32_t block_count = grid.counts().cell_blocks;
@@ -406,7 +619,7 @@ GroupParticlesByBlock(ParticlesTry& particles_try, const grid::StaggeredGrid& gr
       return std::unexpected(ToFailure(filled.error(), index));
     }
   }
-  const grid::GridTables tables = grid.tables(RunOn::kCpu);
+  const grid::GridTables tables = grid.tables(storage.run_on);
 
   // Steps 2 to 5: every material is checked before any array is written, so a failure leaves the try as it was.
   // Ids are unique across all materials, so a kept particle outside the grid is reported by its id: the lowest over all
@@ -437,7 +650,11 @@ GroupParticlesByBlock(ParticlesTry& particles_try, const grid::StaggeredGrid& gr
 
   // Steps 6 and 7.
   for (std::size_t index = 0; index < state.materials.size(); ++index) {
-    MoveMaterial(storage, index, material_orders[index], block_count, state.materials[index]);
+    if (const std::expected<void, ParticlesFailure> moved =
+            MoveMaterial(storage, index, material_orders[index], block_count, state.materials[index]);
+        !moved.has_value()) {
+      return std::unexpected(moved.error());
+    }
   }
 
   // The grid the groups belong to: a commit takes these over.

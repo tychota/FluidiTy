@@ -3,6 +3,7 @@ fluidity_add_headers(
   check_particles_gpu.h
   compute_amounts_gpu.h
   group_particles_by_block.h
+  group_particles_by_block_gpu.h
   group_particles_by_block_steps.h
   material_arrays.h
   particle_checks_steps.h
@@ -34,7 +35,7 @@ target_sources(
 )
 fluidity_add_gpu_sources(remove_particles_gpu.cu)
 
-fluidity_add_gpu_sources(check_particles_gpu.cu compute_amounts_gpu.cu)
+fluidity_add_gpu_sources(check_particles_gpu.cu compute_amounts_gpu.cu group_particles_by_block_gpu.cu)
 
 fluidity_add_test(
   add_particles_test SOURCES add_particles.test.cc LABEL cpu LINKS fluidity_particles_test_support
