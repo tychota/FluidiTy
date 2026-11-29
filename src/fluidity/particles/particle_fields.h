@@ -44,7 +44,7 @@ inline constexpr std::uint8_t kCarriesFittedChange = 1;  // Off: fitted_velocity
 inline constexpr std::uint8_t kHasOwnMotion = 2;  // Off until the particle has been through one GridToParticles.
 
 // The most the fractions of one particle may differ from 1 in their sum. No unit. 8 ingredients, a few rounding steps
-// each. CheckParticles uses it.
+// each. CheckParticles and AddParticles use it.
 inline constexpr double kFractionSumTolerance = 1e-12;
 
 // How big a particle is, as a step on the same ladder as the grid's cell sizes: eight particles of size level l fill

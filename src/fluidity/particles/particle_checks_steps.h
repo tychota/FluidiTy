@@ -12,8 +12,9 @@
 //   not depend on the order of the threads. ComputeAmounts gives one item to each cell block: the amounts of its
 //   particles in grouped order, added from 0 one particle after the other. The tree sum over the blocks is not here:
 //   both processors run it on the CPU.
-//   Example: a cell place whose particles have the ids 4, 7, 6 and whose mass is NaN for the id 7 reports the id 7
-//   with the NaN as magnitude; with the ids 4, 7, 6 and finite values it reports the id 6, whose id is not above 7.
+//   Example: a cell place whose particles have the ids 4, 7, 6 and whose mass is NaN for the id 7 reports the id 6
+//   with magnitude 7: the id 6 is not above the id 7 before it, and 6 is the lower of the two failing ids. With the ids
+//   4, 7, 9 and the NaN for the id 7 it reports the id 7 with the NaN as magnitude.
 //
 // Words:
 //   cell place item  the cell place of a range, counted from the range's first block: block * 64 + place in block

@@ -62,8 +62,8 @@ struct GroupingSettings {
 // Requires: `grid` is on the CPU and is the grid the particles live in; the particles are in CPU memory.
 // Fails: kBadInput          the grid is not on the CPU
 //        kTooManyParticles  the grid has more cell blocks than max_cell_blocks (magnitude the block count)
-//        kOutsideGrid       a kept particle is in no active cell (the lowest id of the first material that has one;
-//                           magnitude 0)
+//        kOutsideGrid       a kept particle is in no active cell (the lowest id over all materials, ids being
+//                           unique across them; material_index is the material that holds it; magnitude 0)
 //        kRunOnCallFailed   the particles are on the GPU
 //        kInternalFault     the order buffers are missing or a sort pass failed, in a way no call produces
 //        On failure the try's grouping, its waiting list and its removal marks are unchanged.

@@ -159,6 +159,8 @@ std::expected<ParticleFieldsToChange, ParticlesFailure> BuildFieldsToChange(
 //
 // Method: BuildFieldsToRead of the try for each material and the range, then the items of CheckParticles of the
 //   particles. Nothing in the try or the committed values changes.
+//   The GPU path uses the storage's one-entry records, so two checks of one Particles or of its try must not run at
+//   once.
 // Example: a stage that wrote a NaN into one velocity of the try gives kBadInput with that particle's id, while
 //   CheckParticles of the committed particles still passes.
 // Fails: as CheckParticles of the particles, with the range checked against the try's grouping, and the failures of

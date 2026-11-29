@@ -121,6 +121,67 @@ TEST(ComputeValueFailureAt, SizeLevelAtTheLimit_NamesTheSizeLevel) {
   EXPECT_EQ(failure.magnitude, static_cast<double>(grid::kMaxSizeLevels));
 }
 
+// Expects the failure of particle 0 (id 2) to be kBadInput with the given magnitude, a NaN when `magnitude` is one.
+void CheckBadInputOfParticleZero(const ParticleFields& fields, double magnitude) {
+  const ParticlesFailure failure = ComputeValueFailureAt(fields, 0);
+  EXPECT_EQ(failure.error, ParticlesError::kBadInput);
+  EXPECT_EQ(failure.particle_id, 2U);
+  if (std::isnan(magnitude)) {
+    EXPECT_TRUE(std::isnan(failure.magnitude));
+  } else {
+    EXPECT_EQ(failure.magnitude, magnitude);
+  }
+}
+
+// The next six tests give each value rule that no other test reaches one bad value on an otherwise good particle 0.
+TEST(ComputeValueFailureAt, RestVolumeNotAboveZero_NamesTheRestVolume) {
+  HandParticles particles;
+  particles.rest_volume[0] = -1;
+  CheckBadInputOfParticleZero(particles.ToFields(), -1.0);
+}
+
+TEST(ComputeValueFailureAt, VolumeRatioZero_NamesTheVolumeRatio) {
+  HandParticles particles;
+  particles.volume_ratio[0] = 0;
+  CheckBadInputOfParticleZero(particles.ToFields(), 0.0);
+}
+
+TEST(ComputeValueFailureAt, PositionWhenGroupedNotFinite_NamesTheEntry) {
+  const HandParticles particles;
+  std::vector<Vec3> position_when_grouped = particles.position;
+  position_when_grouped[0].z = kNaN;
+  ParticleFields fields = particles.ToFields();
+  fields.position_when_grouped = position_when_grouped.data();
+  CheckBadInputOfParticleZero(fields, kNaN);
+}
+
+TEST(ComputeValueFailureAt, VelocityForThisStepNotFinite_NamesTheEntry) {
+  const HandParticles particles;
+  std::vector<Vec3> velocity_for_this_step = particles.velocity;
+  velocity_for_this_step[0].y = kInfinity;
+  ParticleFields fields = particles.ToFields();
+  fields.velocity.for_this_step = velocity_for_this_step.data();
+  CheckBadInputOfParticleZero(fields, kInfinity);
+}
+
+TEST(ComputeValueFailureAt, SpringyDeformationNotFinite_NamesTheEntry) {
+  const HandParticles particles;
+  std::vector<Mat3> springy_deformation(5, Mat3{});
+  springy_deformation[0].yz = kNaN;
+  ParticleFields fields = particles.ToFields();
+  fields.springy_deformation = springy_deformation.data();
+  CheckBadInputOfParticleZero(fields, kNaN);
+}
+
+TEST(ComputeValueFailureAt, PermanentVolumeChangeNotFinite_NamesTheValue) {
+  const HandParticles particles;
+  std::vector<double> permanent_volume_change(5, 0.0);
+  permanent_volume_change[0] = kNaN;
+  ParticleFields fields = particles.ToFields();
+  fields.permanent_volume_change = permanent_volume_change.data();
+  CheckBadInputOfParticleZero(fields, kNaN);
+}
+
 TEST(ComputeValueFailureAt, TwoRulesBroken_ReportsTheFirstInTheFixedOrder) {
   HandParticles particles;
   particles.rest_volume[0] = -1;
@@ -158,7 +219,8 @@ TEST(ComputeCellPlaceFailureAt, BothRulesBrokenByOneParticle_ReportsTheValueRule
 
 TEST(ComputeCellPlaceFailureAt, IdBelowTheLastOfTheCellPlaceBefore_IsNotAFailure) {
   HandParticles particles;
-  particles.id = {2, 4, 1, 3, 5};  // The id 1 starts cell place 1 of block 0 after the id 4; ids restart per place.
+  // The id 1 starts cell place 1 of block 0 after the id 4; the id rule does not cross cell places.
+  particles.id = {2, 4, 1, 3, 5};
   const ParticleFields fields = particles.ToFields();
   for (std::size_t cell_place = 0; cell_place < kCellPlaceCount; ++cell_place) {
     EXPECT_EQ(ComputeCellPlaceFailureAt(fields, cell_place).error, ParticlesError::kNone) << cell_place;
@@ -218,6 +280,15 @@ TEST(ComputeBlockAmountsAt, TwoParticles_SumsInGroupedOrder) {
   EXPECT_EQ(amounts.momentum.x, 2.0);
   EXPECT_EQ(amounts.momentum.y, 3.0);
   EXPECT_EQ(amounts.momentum.z, 4.0);
+}
+
+TEST(ComputeBlockAmountsAt, FourParticlesInOneBlock_IsOneRunningSum) {
+  HandParticles particles;
+  particles.id = {1, 2, 3, 4};
+  particles.mass = {1e16, 1, -1e16, 1};
+  particles.group_begin = {0, 4, 4};
+  // The running sum is 1e16, 1e16, 0, 1. A tree over the particles gives (1e16 + 1) + (-1e16 + 1) = 0.
+  EXPECT_EQ(ComputeBlockAmountsAt(particles.ToFields(), 0).mass, 1.0);
 }
 
 TEST(ComputeBlockAmountsAt, EmptyBlock_IsZero) {

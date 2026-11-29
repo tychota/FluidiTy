@@ -537,6 +537,39 @@ TEST(GroupParticlesByBlock, KeptParticlesOutsideGrid_ReportLowestIdNotFirstItem)
   EXPECT_EQ(particles_try->waiting_count(), 0U);
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(GroupParticlesByBlock, OutsideInTwoMaterials_NamesTheLowestIdOfAllMaterials) {
+  // Two liquids. Material 1 receives the ids 1 to 6 and material 0 the ids 7 to 12, so the higher-index material holds
+  // the lower failing id: id 2 of material 1 is outside the grid, and so is id 9 of material 0.
+  const std::array<MaterialParticlesSettings, 2> materials = {
+      MaterialParticlesSettings{.material_id = 1, .max_particle_count = kMaxParticleCount},
+      MaterialParticlesSettings{.material_id = 2, .max_particle_count = kMaxParticleCount},
+  };
+  std::expected<TestParticles, ParticlesFailure> built_particles =
+      BuildTestParticles(materials, kMaxAddedPerTry, kTestGridCellBlocks);
+  ASSERT_TRUE(built_particles.has_value());
+  const auto built_grid = BuildThreeBlockGrid(kVersion, RunOn::kCpu);
+  ASSERT_TRUE(built_grid.has_value());
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(built_particles->particles);
+  ASSERT_TRUE(particles_try.has_value());
+  const std::array<std::size_t, 2> material_order = {1, 0};
+  for (std::size_t step = 0; step < material_order.size(); ++step) {
+    std::vector<TestParticle> six = BuildSixOnThreeBlocks();
+    six[1].position = kOutsideGrid;
+    const NewParticlesArrays arrays = BuildNewParticlesArrays(six);
+    const std::expected<AddParticlesResult, ParticlesFailure> added =
+        AddParticles(*particles_try, material_order[step], arrays.ToNewParticles(), AddReason::kFromSource);
+    ASSERT_TRUE(added.has_value()) << step;
+    ASSERT_EQ(added->first_id, (step * 6) + 1);
+  }
+
+  const std::expected<void, ParticlesFailure> grouped = GroupParticlesByBlock(*particles_try, built_grid->grid);
+  ASSERT_FALSE(grouped.has_value());
+  EXPECT_EQ(grouped.error().error, ParticlesError::kOutsideGrid);
+  EXPECT_EQ(grouped.error().particle_id, 2U);
+  EXPECT_EQ(grouped.error().material_index, 1U);
+}
+
 TEST(GroupParticlesByBlock, MissingOrderBuffers_IsInternalFault) {
   TestParticles test_particles = BuildLiquidParticles(kTestGridCellBlocks);
   const auto built = BuildThreeBlockGrid(kVersion, RunOn::kCpu);

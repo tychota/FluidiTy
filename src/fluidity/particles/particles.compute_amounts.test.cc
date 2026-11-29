@@ -95,6 +95,21 @@ TEST(ComputeAmounts, PerBlockThenTree_NotOneRunningSum) {
   EXPECT_EQ(amounts->rest_volume, 0.0);
 }
 
+TEST(ComputeAmounts, OneBlockOfFourParticles_IsOneRunningSum) {
+  const HandAmountsParticles particles = {
+      .mass = {1e16, 1, -1e16, 1},
+      .rest_volume = {1e16, 1, -1e16, 1},
+      .volume_ratio = {1, 1, 1, 1},
+      .velocity = std::vector<Vec3>(4, {.x = 0, .y = 0, .z = 0}),
+      .group_begin = {0, 4},  // All four particles in one block.
+  };
+  const std::expected<ParticleAmounts, ParticlesFailure> amounts = ComputeAmounts(particles.ToFields());
+  ASSERT_TRUE(amounts.has_value());
+  // The running sum is 1e16, 1e16, 0, 1. A tree over the particles gives (1e16 + 1) + (-1e16 + 1) = 0.
+  EXPECT_EQ(amounts->mass, 1.0);
+  EXPECT_EQ(amounts->rest_volume, 1.0);
+}
+
 TEST(ComputeAmounts, RangeWithNoBlock_IsZero) {
   const std::vector<std::uint64_t> group_begin = {0};
   ParticleFields fields;

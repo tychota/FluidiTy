@@ -3289,7 +3289,7 @@ is set to `position`, so a later check can tell how far a particle has moved sin
     `UINT64_MAX` before any cell is looked up. It is dropped and is never looked up, so a removed particle that lies
     outside the grid is not an error.]),
   ([Find the cell], [For every other particle, `FindCellAt(tables, position, near)` gives its active cell. No cell
-    (`kNoIndex`) is `kOutsideGrid`; the lowest such id is reported. The key of the particle is the
+    (`kNoIndex`) is `kOutsideGrid`; the lowest such id over all materials is reported. The key of the particle is the
     `CellPlaceIndex` of the cell.]),
   ([Order], [Two passes of `BuildStableOrder` (@proc-stable-order), with the order buffers of the storage: first by
     `id`, then by the key, with the first order as `previous_order`. The key is the major order and the `id` the
@@ -3735,17 +3735,18 @@ next step removes it in its stage 1, beside the outlet and gas-marker removals, 
 
 *Checking.* `CheckParticles` reads the newest values of a range of cell blocks, for the committed particles or for a
 try, and fails with `kBadInput` at the first rule a particle breaks. The rules, in this order: position, position when
-grouped and both velocities are finite; the fitted velocity change is finite when the particle's
-`kCarriesFittedChange` flag is set, since it is ignored otherwise; mass, rest volume and volume ratio are finite and
-above 0; the size level is below `kMaxSizeLevels`; the ingredient fractions are finite, at least 0, and sum to 1 within
-`kFractionSumTolerance` (1e-12); the springy deformation and the permanent volume change are finite when the material
-carries them. A last rule concerns the order: inside one cell place the ids ascend. The work is one item for each cell
-place of the range, so on the GPU one thread. Of all the particles that fail, the failure names the one with the lowest
-id, whatever the order of the threads: the GPU offers each failing id to one 64-bit entry with an integer minimum (no
-floating-point atomic), and then the thread that holds that id writes its failure into a one-entry record, which the
-CPU reads back. The magnitude is the offending value: a NaN for a value that is not a number, the sum for fractions that
-do not sum to 1, the earlier id for an id out of order. With several materials the first material that has a failing
-particle is reported.
+grouped and the velocity for the next step are finite, and so is the velocity for this step when the read has it (inside
+a try whose range wrote it); the fitted velocity change is finite when the particle's `kCarriesFittedChange` flag is
+set, since it is ignored otherwise; mass, rest volume and volume ratio are finite and above 0; the size level is below
+`kMaxSizeLevels`; the ingredient fractions are finite, at least 0, and sum to 1 within `kFractionSumTolerance` (1e-12);
+the springy deformation and the permanent volume change are finite when the material carries them. A last rule concerns
+the order: inside one cell place the ids ascend. The work is one item for each cell place of the range, so on the GPU
+one thread. Of all the particles that fail, in all materials, the failure names the one with the lowest id, whatever the
+order of the threads or of the materials (ids are unique across the materials): the GPU offers each failing id to one
+64-bit entry with an integer minimum (no floating-point atomic), and then the thread that holds that id writes its
+failure into a one-entry record, which the CPU reads back. The magnitude is the offending value: a NaN for a value that
+is not a number, the sum for fractions that do not sum to 1, the earlier id for an id out of order. Each material is
+checked on its own, and the check keeps the lowest id over them all.
 
 *Summing.* `ComputeAmounts` adds the mass, the rest volume, the current volume (`volume_ratio * rest_volume`) and the
 momentum (`mass * velocity.for_next_step` on each axis) in two steps. For each cell block, one partial: a running sum

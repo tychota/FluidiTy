@@ -193,15 +193,18 @@ TEST(CheckParticles, TwoBad_NamesLowestId) {
   EXPECT_EQ(result.error().magnitude, -1.0);
 }
 
-TEST(CheckParticles, BadInTwoMaterials_NamesTheFirstMaterial) {
-  CheckedParticles checked = BuildCheckedParticles(kMixture);  // The mixture's ids are 1 to 6, the liquid's 7 to 12.
+TEST(CheckParticles, BadInTwoMaterials_NamesTheLowestIdOfAllMaterials) {
+  // The mixture's ids are 1 to 6 and the liquid's 7 to 12, and the liquid has the lower material index. So the higher
+  // index holds the lower failing id.
+  CheckedParticles checked = BuildCheckedParticles(kMixture);
+  static_assert(kLiquid < kMixture);
   ToArrays(checked, kLiquid).mass.committed.data()[0] = -1;
   ToArrays(checked, kMixture).mass.committed.data()[3] = -2;
   const std::expected<void, ParticlesFailure> result = CheckAll(checked);
   ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(result.error().material_index, kLiquid);
-  EXPECT_EQ(result.error().particle_id, ToId(checked, kLiquid, 0));
-  EXPECT_EQ(result.error().magnitude, -1.0);
+  EXPECT_EQ(result.error().material_index, kMixture);
+  EXPECT_EQ(result.error().particle_id, ToId(checked, kMixture, 3));
+  EXPECT_EQ(result.error().magnitude, -2.0);
 }
 
 TEST(CheckParticles, BadParticleOutsideTheRange_IsNotSeen) {

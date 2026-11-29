@@ -241,8 +241,7 @@ TEST(CheckParticles, OnGpu_NamesTheSameLowestIdAsOnCpu) {
   }
   WriteResultDigest("CheckParticles on the GPU, two bad masses", std::span<const std::uint64_t>(digest_values));
 
-  // A range without the bad particles passes on the GPU: block 0 holds the first of them only if the cloud puts it
-  // there.
+  // The last block alone gives the same outcome on both processors.
   const std::expected<void, ParticlesFailure> beyond =
       CheckParticles(cloud->gpu, {.first_block = all_blocks.block_count - 1, .block_count = 1});
   const std::expected<void, ParticlesFailure> beyond_on_cpu =

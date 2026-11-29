@@ -409,15 +409,30 @@ GroupParticlesByBlock(ParticlesTry& particles_try, const grid::StaggeredGrid& gr
   const grid::GridTables tables = grid.tables(RunOn::kCpu);
 
   // Steps 2 to 5: every material is checked before any array is written, so a failure leaves the try as it was.
+  // Ids are unique across all materials, so a kept particle outside the grid is reported by its id: the lowest over all
+  // materials, whichever material holds it. Every material is therefore searched before the failure is returned. Any
+  // other failure is returned at once.
   std::vector<MaterialOrder> material_orders;
   material_orders.reserve(state.materials.size());
+  ParticlesFailure lowest_outside_failure{};
   for (std::size_t index = 0; index < state.materials.size(); ++index) {
     const std::expected<MaterialOrder, ParticlesFailure> found =
         FindOrderOfMaterial(storage, index, state.materials[index], tables);
     if (!found.has_value()) {
-      return std::unexpected(found.error());
+      const ParticlesFailure failure = found.error();
+      if (failure.error != ParticlesError::kOutsideGrid) {
+        return std::unexpected(failure);
+      }
+      const bool is_first_outside = lowest_outside_failure.error == ParticlesError::kNone;
+      if (is_first_outside || failure.particle_id < lowest_outside_failure.particle_id) {
+        lowest_outside_failure = failure;
+      }
+      continue;
     }
     material_orders.push_back(*found);
+  }
+  if (lowest_outside_failure.error != ParticlesError::kNone) {
+    return std::unexpected(lowest_outside_failure);
   }
 
   // Steps 6 and 7.

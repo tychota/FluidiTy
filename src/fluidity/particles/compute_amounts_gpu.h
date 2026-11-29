@@ -2,8 +2,7 @@
 // defines.
 //
 // Purpose: let particles/compute_amounts_cpu.cc get the block partials of particles on the GPU, without including a
-// CUDA
-//   header.
+//   CUDA header.
 //
 // Idea: the CPU half has built the ParticleFields of a range, whose pointers are GPU memory. The function here starts a
 //   thin grid-stride loop over ComputeBlockAmountsAt (particles/particle_checks_steps.h), one thread for each block,

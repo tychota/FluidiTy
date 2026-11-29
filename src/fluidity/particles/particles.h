@@ -191,16 +191,18 @@ BuildFieldsToRead(const Particles& particles, std::size_t material_index, grid::
 // Method: BuildFieldsToRead of each material for the range, then one item for each cell place of the range
 //   (particles/particle_checks_steps.h): on the CPU a loop over the cell places, on the GPU one thread each. The rules
 //   of one particle are applied in a fixed order and the first that fails is reported. Of every particle that fails,
-//   in any material, the answer is the one of the first material that has a failing particle and, in it, of the
-//   particle with the lowest id, so it does not depend on the order of the threads. The GPU finds that id with an
+//   in any material, the answer is the one of the particle with the lowest id over all materials (ids are unique across
+//   them), so it does not depend on the order of the threads or of the materials. The GPU finds that id with an
 //   integer minimum into the one entry buffer of the storage (no floating-point atomic) and writes the failure of
 //   that particle into the other, which the CPU reads back. Nothing is changed in the particles' committed values.
-// Order: materials in the order of the settings; inside one, the lowest id.
+// Order: the lowest failing id over all materials; material_index says which material holds it.
 // Example: three particles of ids 4, 7 and 9 in one cell place, with the NaN in the mass of ids 7 and 9, report id 7
 //   with a magnitude that is NaN.
-// Requires: the ids of one material are different.
-// Fails: kBadInput          a value breaks a rule above: material_index, particle_id the lowest failing id of that
-//                           material, magnitude the offending value (a NaN for a value that is not a number; for an id
+// Requires: the ids of all materials of the particles are different (next_particle_id gives each particle a new one).
+//   Two checks of one Particles, or of it and of its try, must not run at once: the GPU path uses the storage's
+//   one-entry records.
+// Fails: kBadInput          a value breaks a rule above: material_index, particle_id the lowest failing id over all
+//                           materials, magnitude the offending value (a NaN for a value that is not a number; for an id
 //                           out of order, the id before it); or the range is not inside the blocks of the committed
 //                           grouping, or it is empty while the grouping has a block (magnitude the block count)
 //        kRunOnCallFailed   a read of the grouping tables, a GPU function or a copy of the check failed
@@ -235,13 +237,13 @@ std::expected<ParticleAmounts, ParticlesFailure> ComputeAmounts(const ParticleFi
 //
 // Method: as ComputeAmounts up to the partials. On the GPU the partials are read back into `per_block` by one copy,
 //   after the GPU function has ended.
-// Example: a range of two blocks with one particle of mass 2 kg and one of 3 kg gives per_block {2, 3} in mass.
+// Example: a range of two blocks with one particle in each, of mass 2 kg and 3 kg, gives per_block {2, 3} in mass.
 // Requires: as ComputeAmounts.
 // Fails: kBadInput          per_block.size() is not fields.cell_blocks.block_count (magnitude the size given)
 //        kOutOfMemory       as ComputeAmounts
 //        kRunOnCallFailed   as ComputeAmounts
-//        On failure per_block is unchanged, except after a failed final copy of the GPU path, which leaves it as the
-//        copy did.
+//        On failure per_block is unchanged, except after kRunOnCallFailed from the GPU path (a failed final copy, or
+//        a failed Free after the copy), which leaves it unspecified.
 // Read: docs/method-paper/fluidity-method.typ <sec-particle-checks>
 std::expected<void, ParticlesFailure>
 ComputeAmountsPerBlock(const ParticleFields& fields, std::span<ParticleAmounts> per_block);

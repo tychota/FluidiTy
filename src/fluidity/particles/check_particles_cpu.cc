@@ -23,6 +23,18 @@
 namespace fluidity::particles {
 namespace {
 
+// Replaces `lowest_failure` by `failure` when `failure` is a failure and `lowest_failure` is none or has a higher
+// particle id. Ids are unique across all materials of one Particles, so folding every failure in gives the lowest id.
+void KeepLowestFailure(const ParticlesFailure& failure, ParticlesFailure& lowest_failure) {
+  if (failure.error == ParticlesError::kNone) {
+    return;
+  }
+  const bool is_first_failure = lowest_failure.error == ParticlesError::kNone;
+  if (is_first_failure || failure.particle_id < lowest_failure.particle_id) {
+    lowest_failure = failure;
+  }
+}
+
 // The failure of the particle with the lowest id among those that fail in `fields`, or ParticlesFailure{} when none
 // fails. The loop visits every cell place, so the order of the visits does not matter.
 ParticlesFailure FindLowestFailureOnCpu(const ParticleFields& fields) {
@@ -30,13 +42,7 @@ ParticlesFailure FindLowestFailureOnCpu(const ParticleFields& fields) {
   ParticlesFailure lowest_failure{};
   for (std::size_t cell_place = 0; cell_place < cell_place_count; ++cell_place) {
     const ParticlesFailure failure = ComputeCellPlaceFailureAt(fields, cell_place);
-    if (failure.error == ParticlesError::kNone) {
-      continue;
-    }
-    const bool is_first_failure = lowest_failure.error == ParticlesError::kNone;
-    if (is_first_failure || failure.particle_id < lowest_failure.particle_id) {
-      lowest_failure = failure;
-    }
+    KeepLowestFailure(failure, lowest_failure);
   }
   return lowest_failure;
 }
@@ -77,8 +83,9 @@ FindLowestFailureOnGpu(const ParticlesStorage& storage, const ParticleFields& fi
 
 #endif
 
-// Checks the arrays of one material for a range. A failing particle gives its failure with material_index set.
-std::expected<void, ParticlesFailure>
+// Checks the arrays of one material for a range. The expected value is the failure of the check with material_index
+// set, or ParticlesFailure{} when no particle fails; the unexpected one is a call that failed.
+std::expected<ParticlesFailure, ParticlesFailure>
 CheckMaterialFields(const ParticlesStorage& storage, const ParticleFields& fields, std::size_t material_index) {
   ParticlesFailure failure{};
   if (fields.run_on == RunOn::kGpu) {
@@ -103,46 +110,50 @@ CheckMaterialFields(const ParticlesStorage& storage, const ParticleFields& field
   } else {
     failure = FindLowestFailureOnCpu(fields);
   }
-  if (failure.error == ParticlesError::kNone) {
-    return {};
+  if (failure.error != ParticlesError::kNone) {
+    failure.material_index = static_cast<std::uint32_t>(material_index);
   }
-  failure.material_index = static_cast<std::uint32_t>(material_index);
-  return std::unexpected(failure);
+  return failure;
+}
+
+// Checks every material for the range, built by `build_fields(material_index)`, and returns the failure of the particle
+// with the lowest id over all materials. Every material is checked, because the lowest id may be in the last one. A
+// failed call (fields that cannot be built, or a GPU call) is returned at once.
+template <typename BuildFields>
+std::expected<void, ParticlesFailure>
+CheckAllMaterials(const ParticlesStorage& storage, const BuildFields& build_fields) {
+  ParticlesFailure lowest_failure{};
+  for (std::size_t material_index = 0; material_index < storage.materials.size(); ++material_index) {
+    const std::expected<ParticleFields, ParticlesFailure> fields = build_fields(material_index);
+    if (!fields.has_value()) {
+      return std::unexpected(fields.error());
+    }
+    const std::expected<ParticlesFailure, ParticlesFailure> checked =
+        CheckMaterialFields(storage, *fields, material_index);
+    if (!checked.has_value()) {
+      return std::unexpected(checked.error());
+    }
+    KeepLowestFailure(*checked, lowest_failure);
+  }
+  if (lowest_failure.error != ParticlesError::kNone) {
+    return std::unexpected(lowest_failure);
+  }
+  return {};
 }
 
 }  // namespace
 
 std::expected<void, ParticlesFailure> CheckParticles(const Particles& particles, grid::CellBlockRange cell_blocks) {
-  const ParticlesStorage& storage = ToStorage(particles);
-  for (std::size_t material_index = 0; material_index < storage.materials.size(); ++material_index) {
-    const std::expected<ParticleFields, ParticlesFailure> fields =
-        BuildFieldsToRead(particles, material_index, cell_blocks);
-    if (!fields.has_value()) {
-      return std::unexpected(fields.error());
-    }
-    if (const std::expected<void, ParticlesFailure> checked = CheckMaterialFields(storage, *fields, material_index);
-        !checked.has_value()) {
-      return checked;
-    }
-  }
-  return {};
+  return CheckAllMaterials(ToStorage(particles), [&](std::size_t material_index) {
+    return BuildFieldsToRead(particles, material_index, cell_blocks);
+  });
 }
 
 std::expected<void, ParticlesFailure>
 CheckParticles(const ParticlesTry& particles_try, grid::CellBlockRange cell_blocks) {
-  const ParticlesStorage& storage = ToStorage(ParticlesTryAccess::Owner(particles_try));
-  for (std::size_t material_index = 0; material_index < storage.materials.size(); ++material_index) {
-    const std::expected<ParticleFields, ParticlesFailure> fields =
-        BuildFieldsToRead(particles_try, material_index, cell_blocks);
-    if (!fields.has_value()) {
-      return std::unexpected(fields.error());
-    }
-    if (const std::expected<void, ParticlesFailure> checked = CheckMaterialFields(storage, *fields, material_index);
-        !checked.has_value()) {
-      return checked;
-    }
-  }
-  return {};
+  return CheckAllMaterials(ToStorage(ParticlesTryAccess::Owner(particles_try)), [&](std::size_t material_index) {
+    return BuildFieldsToRead(particles_try, material_index, cell_blocks);
+  });
 }
 
 }  // namespace fluidity::particles
