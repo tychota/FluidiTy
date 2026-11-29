@@ -156,10 +156,11 @@ struct CellRun {
 // the cell, and returns the number of chunks of the cell.
 //
 // Method: for each particle in run order that is too small and has no earlier particle of its class, a class starts.
-//   A second sweep over the run numbers the members of the class 0, 1, 2, ... in run order and gives member j the chunk
-//   number first_chunk_of_class + j / 8. The next class starts at first_chunk_of_class + the members rounded up to a
-//   multiple of 8, divided by 8. Classes therefore come in the order of their first member, which is the order of the
-//   ids, and a class of n members is ceil(n / 8) chunks, the last holding the remainder.
+//   One sweep over the run per class, from the class's first member to the end of the run, numbers the members of
+//   the class 0, 1, 2, ... in run order and gives member j the chunk number first_chunk_of_class + j / 8. The next
+//   class starts at first_chunk_of_class + the members rounded up to a multiple of 8, divided by 8. Classes therefore
+//   come in the order of their first member, which is the order of the ids, and a class of n members is ceil(n / 8)
+//   chunks, the last holding the remainder.
 // Order: chunk numbers grow with the class, then with the run position inside the class.
 // Requires: `chunk_number` has room for run.particle_count entries and does not alias the run's arrays; the run is in
 //   ascending id (the grouping's order), which this function does not check.
@@ -201,7 +202,7 @@ FLUIDITY_CPU_AND_GPU constexpr std::uint8_t ComputeIncreasedWaitPasses(std::uint
   return wait_passes == 255 ? wait_passes : static_cast<std::uint8_t>(wait_passes + 1U);
 }
 
-// Says whether a chunk of `member_count` (2 to 8) too small particles merges in this pass, before the gap test: eight
+// Says whether a chunk of `member_count` (2 to 8) too small particles merges in this pass, before the `gap` test: eight
 // do; two to seven do when the merge_wait_passes of the chunk's first member, after this pass's increase, is at least
 // `max_wait_passes`.
 // Example: 3 members whose first has waited 15 passes before this one: its count after the increase is 16, so with

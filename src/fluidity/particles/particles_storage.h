@@ -163,6 +163,9 @@ struct ParticlesTryState {
   std::uint32_t block_count = 0;  // Blocks of the try's grouping: the committed one until the try groups.
   grid::GridVersion grid_version{.value = 0};  // The grid version of that grouping.
   bool has_grouped = false;  // GroupParticlesByBlock ran in this try.
+  // One byte for each block of the try's grouping: 1 when AdjustParticleCount adjusted the block since the last
+  // grouping, else 0. Each successful grouping sets every byte to 0. Empty until the try groups.
+  std::vector<std::uint8_t> is_block_adjusted;
 };
 
 // The bit of an array in MaterialTryState::changed_arrays.

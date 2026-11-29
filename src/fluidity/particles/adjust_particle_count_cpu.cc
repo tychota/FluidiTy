@@ -48,6 +48,9 @@ struct MergeChunk {
   std::uint32_t member_count = 0;  // 2 to 8.
   std::array<std::size_t, kMaxChunkMembers> member_indexes{};  // Whole-material indexes, ascending id.
   MergedParticle merged{};
+  // J: what the merge loses. For a class without kCarriesFittedChange the merged particle keeps no fitted part, so
+  // the fitted energy ComputeMergedParticle keeps counts as lost here (design 5.6 item 4).
+  double kinetic_energy_lost = 0;
 };
 
 // What the pass found out about one material, before anything is written.
@@ -71,6 +74,11 @@ struct MaterialPlan {
   // then the merged particles.
   std::vector<std::uint64_t> first_item_of_split;
   std::vector<std::uint64_t> first_item_of_merge;
+  // The id offset, from the try's next id, of the first particle of each split parent and of each merged particle. The
+  // ids go block by block, and inside a block material by material, so they do not depend on how the blocks are cut
+  // into ranges.
+  std::vector<std::uint64_t> first_id_offset_of_split;
+  std::vector<std::uint64_t> first_id_offset_of_merge;
 
   // Particles this pass puts in the waiting list.
   [[nodiscard]] std::uint64_t ComputeNewParticleTotal() const {
@@ -110,6 +118,11 @@ std::expected<grid::GridTables, ParticlesFailure> CheckCall(
   if (!is_grouped_for_grid) {
     return std::unexpected(ParticlesFailure{.error = ParticlesError::kGroupingStale});
   }
+  const bool is_mark_array_sized = state.is_block_adjusted.size() == state.block_count;
+  if (!is_mark_array_sized) {
+    // GroupParticlesByBlock sizes it with the block count, so no call produces this.
+    return std::unexpected(ParticlesFailure{.error = ParticlesError::kInternalFault});
+  }
   const std::uint32_t block_count = state.block_count;
   const bool is_inside_grouping =
       cell_blocks.first_block <= block_count && cell_blocks.block_count <= block_count - cell_blocks.first_block;
@@ -117,6 +130,18 @@ std::expected<grid::GridTables, ParticlesFailure> CheckCall(
   if (!is_inside_grouping || is_empty_without_reason) {
     return std::unexpected(
         ParticlesFailure{.error = ParticlesError::kBadInput, .magnitude = static_cast<double>(cell_blocks.block_count)}
+    );
+  }
+  // A block is adjusted once between two groupings: a second count pass would grow merge_wait_passes twice.
+  const auto first_adjusted = state.is_block_adjusted.begin() + cell_blocks.first_block;
+  const std::ptrdiff_t adjusted_block_count =
+      std::count(first_adjusted, first_adjusted + cell_blocks.block_count, std::uint8_t{1});
+  if (adjusted_block_count != 0) {
+    return std::unexpected(
+        ParticlesFailure{
+            .error = ParticlesError::kGroupingStale,
+            .magnitude = static_cast<double>(adjusted_block_count),
+        }
     );
   }
   const grid::GridTables tables = grid.tables(RunOn::kCpu);
@@ -203,7 +228,7 @@ struct ChunkMembers {
 };
 
 // Lists the members of every chunk from the chunk numbers ComputeCellChunks wrote: a counting sort by chunk number.
-ChunkMembers ListChunkMembers(std::span<const std::uint32_t> chunk_number, std::uint32_t chunk_count) {
+ChunkMembers BuildChunkMembers(std::span<const std::uint32_t> chunk_number, std::uint32_t chunk_count) {
   ChunkMembers members;
   members.begin.assign(chunk_count + 1, 0);
   for (const std::uint32_t number : chunk_number) {
@@ -224,7 +249,7 @@ ChunkMembers ListChunkMembers(std::span<const std::uint32_t> chunk_number, std::
   return members;
 }
 
-// Merges the due chunk `member_indexes` (2 to 8 whole-material indexes, ascending id) when the gap of the merge is
+// Merges the due chunk `member_indexes` (2 to 8 whole-material indexes, ascending id) when the `gap` of the merge is
 // above kMergeGapFloor. Returns whether it merged; then the chunk and its fractions are appended to the plan. Otherwise
 // the chunk is counted as skipped and its members as waiting. The fitted velocity change is read as zero for a class
 // without kCarriesFittedChange (flags are one per class).
@@ -257,11 +282,21 @@ bool PlanMergeOfDueChunk(
     plan.waiting_particle_count += member_count;
     return false;
   }
+  double kinetic_energy_lost = merged.kinetic_energy_lost;
+  if (!carries_fitted_change) {
+    // The merged particle keeps no fitted part, so the energy of its stored matrix is lost too.
+    const OneParticle fitted_part_only = {
+        .fitted_velocity_change = merged.particle.fitted_velocity_change,
+        .mass = merged.particle.mass,
+    };
+    kinetic_energy_lost += ComputeParticleEnergy(fitted_part_only, child_cell_width * 2.0);
+  }
   plan.merge_chunks.push_back({
       .block_offset = context.block_offset,
       .member_count = member_count,
       .member_indexes = member_indexes,
       .merged = merged,
+      .kinetic_energy_lost = kinetic_energy_lost,
   });
   plan.merged_member_total += member_count;
   AppendMergedFractions(fields, member_indexes, member_count, plan.merged_fractions);
@@ -271,7 +306,7 @@ bool PlanMergeOfDueChunk(
 // Plans the chunks of one run, in chunk order: finds which chunks merge, counts the waiting, the unmerged for their
 // spread and the lone, and gives the members' new merge_wait_passes. A chunk of eight is due at once. A chunk of two to
 // seven first adds a pass to every member's count and is due when its first member's count reaches
-// kMaxMergeWaitPasses. A due chunk merges when the gap of the merge is above kMergeGapFloor; otherwise it is counted
+// kMaxMergeWaitPasses. A due chunk merges when the `gap` of the merge is above kMergeGapFloor; otherwise it is counted
 // as skipped, its members count as waiting and keep the counts they have now (a chunk of eight keeps its old counts).
 // One particle alone adds a pass to its count and stays. The members of a merge keep their count too, which no one
 // reads: the grouping drops them.
@@ -293,7 +328,7 @@ void PlanChunksOfRun(
   };
   std::vector<std::uint32_t> chunk_number(run_length);
   const std::uint32_t chunk_count = ComputeCellChunks(run, cell_size_level, chunk_number.data());
-  const ChunkMembers members = ListChunkMembers(chunk_number, chunk_count);
+  const ChunkMembers members = BuildChunkMembers(chunk_number, chunk_count);
   for (std::uint32_t chunk = 0; chunk < chunk_count; ++chunk) {
     const std::uint32_t member_count = members.begin[chunk + 1] - members.begin[chunk];
     std::array<std::size_t, kMaxChunkMembers> member_indexes{};
@@ -322,11 +357,10 @@ void PlanChunksOfRun(
   }
 }
 
-// A marked particle in the range was replaced by an earlier call over its block in this grouping: the grouping no
-// longer describes the cell's particles, so a second call over the block is stale. Marks only exist after the try
-// grouped (they are set before a grouping only, which clears them), and only a split or a merge sets one then. Returns
-// the number of marked particles of the range.
-std::size_t CountMarkedParticles(const MaterialStorage& arrays, const ParticleFields& fields) {
+// A marked particle in the range was replaced after the grouping, by a split or merge of an earlier call or by
+// RemoveParticles: the grouping no longer describes the cell's particles, so the call is stale. Returns the number of
+// marked particles of the range.
+std::size_t ComputeMarkedParticleCount(const MaterialStorage& arrays, const ParticleFields& fields) {
   const std::size_t first_index = fields.group_begin[0];
   const std::size_t end_index = fields.group_begin[fields.cell_blocks.block_count];
   std::size_t marked_count = 0;
@@ -461,6 +495,57 @@ PlanPlaces(MaterialPlan& plan, ParticlesStorage& storage, std::size_t material_i
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
+// Gives every split parent and merged particle of every material its id offset. The ids go block by block in block
+// order, and inside a block material by material in material order (each its descendants, then its merged particles),
+// so the id of a particle does not depend on how the blocks are cut into ranges, nor on what the other materials do in
+// blocks of other ranges. Within one material and block the offset follows the places of PlanPlaces.
+// Requires: the room check passed for every plan, so the counts below stay far below 2^64.
+void PlanIdOffsets(std::vector<MaterialPlan>& plans, std::uint32_t block_count) {
+  const std::size_t material_count = plans.size();
+  std::vector<std::vector<std::uint64_t>> new_particles_of_block(
+      material_count,
+      std::vector<std::uint64_t>(block_count, 0)
+  );
+  for (std::size_t material = 0; material < material_count; ++material) {
+    for (const SplitParent& parent : plans[material].split_parents) {
+      new_particles_of_block[material][parent.block_offset] += ComputeDescendantCount(parent.generations);
+    }
+    for (const MergeChunk& chunk : plans[material].merge_chunks) {
+      new_particles_of_block[material][chunk.block_offset] += 1;
+    }
+  }
+  // The new particles of the same material in earlier blocks (the first item of the block in its waiting list), and
+  // the new particles of all materials in earlier blocks plus those of earlier materials in the same block.
+  std::vector<std::vector<std::uint64_t>> item_before_block(material_count, std::vector<std::uint64_t>(block_count, 0));
+  std::vector<std::vector<std::uint64_t>> id_before_block(material_count, std::vector<std::uint64_t>(block_count, 0));
+  std::uint64_t ids_given = 0;
+  for (std::uint32_t block_offset = 0; block_offset < block_count; ++block_offset) {
+    for (std::size_t material = 0; material < material_count; ++material) {
+      const std::uint64_t items_given = block_offset == 0
+          ? 0
+          : item_before_block[material][block_offset - 1] + new_particles_of_block[material][block_offset - 1];
+      item_before_block[material][block_offset] = items_given;
+      id_before_block[material][block_offset] = ids_given;
+      ids_given += new_particles_of_block[material][block_offset];
+    }
+  }
+  for (std::size_t material = 0; material < material_count; ++material) {
+    MaterialPlan& plan = plans[material];
+    plan.first_id_offset_of_split.resize(plan.split_parents.size());
+    plan.first_id_offset_of_merge.resize(plan.merge_chunks.size());
+    for (std::size_t parent = 0; parent < plan.split_parents.size(); ++parent) {
+      const std::uint32_t block_offset = plan.split_parents[parent].block_offset;
+      plan.first_id_offset_of_split[parent] = id_before_block[material][block_offset]
+          + (plan.first_item_of_split[parent] - item_before_block[material][block_offset]);
+    }
+    for (std::size_t chunk = 0; chunk < plan.merge_chunks.size(); ++chunk) {
+      const std::uint32_t block_offset = plan.merge_chunks[chunk].block_offset;
+      plan.first_id_offset_of_merge[chunk] = id_before_block[material][block_offset]
+          + (plan.first_item_of_merge[chunk] - item_before_block[material][block_offset]);
+    }
+  }
+}
+
 // Finds the particles of one material's range that are too large, forms the chunks of the too small ones, counts the
 // mismatched ones, finds which merge_wait_passes change, checks the room and makes the places of the descendants and
 // of the merged particles. Changes nothing in the try but the copy of committed values that a read does.
@@ -483,7 +568,7 @@ std::expected<MaterialPlan, ParticlesFailure> PlanMaterial(
     // A material that may be split and merged carries these arrays, and the marks cover the try's particles.
     return std::unexpected(ToFailure(ParticlesError::kInternalFault, material_index, 0));
   }
-  if (const std::size_t marked_count = CountMarkedParticles(storage.arrays[material_index], *fields);
+  if (const std::size_t marked_count = ComputeMarkedParticleCount(storage.arrays[material_index], *fields);
       marked_count != 0) {
     return std::unexpected(
         ToFailure(ParticlesError::kGroupingStale, material_index, static_cast<double>(marked_count))
@@ -725,6 +810,8 @@ AdjustParticleCount(ParticlesTry& particles_try, const grid::StaggeredGrid& grid
     return std::unexpected(ToFailure(ParticlesError::kIdsExhausted, 0, static_cast<double>(first_id)));
   }
 
+  PlanIdOffsets(plans, cell_blocks.block_count);
+
   // Step 4: the arrays to change. A material that writes none keeps its merge_wait_passes as they are.
   std::vector<ArrayToChange<std::uint8_t>> merge_wait_passes_to_change(state.materials.size());
   for (std::size_t material = 0; material < state.materials.size(); ++material) {
@@ -739,13 +826,13 @@ AdjustParticleCount(ParticlesTry& particles_try, const grid::StaggeredGrid& grid
     merge_wait_passes_to_change[material] = *change;
   }
 
-  // Step 5: write. Nothing here fails. Materials in order, so ids follow material order. Inside a material the places
-  // of the plan put the descendants of the parents of block b, then the merged particles of block b, before those of
-  // block b + 1; a block's energy change adds its splits in grouped order, then its merges in chunk order.
+  // Step 5: write. Nothing here fails. The ids come from the plan's id offsets (block by block, inside a block material
+  // by material). Inside a material the places of the plan put the descendants of the parents of block b, then the
+  // merged particles of block b, before those of block b + 1; a block's energy change adds the splits of each material
+  // in grouped order, then its merges in chunk order.
   AdjustParticleCountResult result;
   std::vector<double> block_energy_changes(cell_blocks.block_count, 0.0);
   std::vector<double> block_energy_losts(cell_blocks.block_count, 0.0);
-  std::uint64_t next_id = first_id;
   for (std::size_t material = 0; material < state.materials.size(); ++material) {
     const MaterialPlan& plan = plans[material];
     MaterialTryState& material_state = state.materials[material];
@@ -765,7 +852,7 @@ AdjustParticleCount(ParticlesTry& particles_try, const grid::StaggeredGrid& grid
           split_parent,
           tables->frame,
           storage.materials[material],
-          {.first_item = first_item + items_before, .first_id = next_id + items_before},
+          {.first_item = first_item + items_before, .first_id = first_id + plan.first_id_offset_of_split[parent]},
           arrays.waiting_list
       );
       arrays.removal_marks.data()[split_parent.particle_index] = kReplacedRemovalMark;
@@ -777,18 +864,17 @@ AdjustParticleCount(ParticlesTry& particles_try, const grid::StaggeredGrid& grid
           plan,
           chunk_index,
           storage.materials[material],
-          {.first_item = first_item + items_before, .first_id = next_id + items_before},
+          {.first_item = first_item + items_before, .first_id = first_id + plan.first_id_offset_of_merge[chunk_index]},
           arrays.waiting_list
       );
       for (std::uint32_t member = 0; member < chunk.member_count; ++member) {
         arrays.removal_marks.data()[chunk.member_indexes[member]] = kReplacedRemovalMark;
       }
-      block_energy_changes[chunk.block_offset] -= chunk.merged.kinetic_energy_lost;
-      block_energy_losts[chunk.block_offset] += chunk.merged.kinetic_energy_lost;
+      block_energy_changes[chunk.block_offset] -= chunk.kinetic_energy_lost;
+      block_energy_losts[chunk.block_offset] += chunk.kinetic_energy_lost;
     }
     material_state.removal_mark_count += plan.split_parents.size() + plan.merged_member_total;
     material_state.waiting_count += plan.ComputeNewParticleTotal();
-    next_id += plan.ComputeNewParticleTotal();
 
     const ArrayToChange<std::uint8_t>& change = merge_wait_passes_to_change[material];
     if (change.write != nullptr) {
@@ -798,7 +884,8 @@ AdjustParticleCount(ParticlesTry& particles_try, const grid::StaggeredGrid& grid
       }
     }
   }
-  state.next_particle_id = next_id;
+  state.next_particle_id = first_id + all_descendant_total;
+  std::fill_n(state.is_block_adjusted.begin() + cell_blocks.first_block, cell_blocks.block_count, std::uint8_t{1});
 
   // Step 6: the energy change and the energy lost, block partials then the tree sum in block order.
   result.kinetic_energy_change =

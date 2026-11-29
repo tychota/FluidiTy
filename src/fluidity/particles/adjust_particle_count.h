@@ -10,13 +10,13 @@
 //   particle reaches the next transfer at the surface. The too small particles of one cell are cut into chunks (see
 //   adjust_particle_count_steps.h): eight merge into one at once, two to seven wait for company and merge after
 //   kMaxMergeWaitPasses passes, one stays. A merge is made only when the children's spread fits the merged cell (the
-//   gap of the merge is above kMergeGapFloor). The parent of a split and the members of a merge are marked 255 in the
+//   `gap` of the merge is above kMergeGapFloor). The parent of a split and the members of a merge are marked 255 in the
 //   try's removal marks and the new particles wait in the try's waiting list with new ids; the next grouping of the
 //   try drops the marked particles and places the new ones. A particle that matches its cell gets merge_wait_passes 0.
 //   A material that keeps its count is never read or changed.
 //   Example: one particle of size level 0 grouped in a cell of size level 1 gives split_count 1, eight waiting
 //   children of size level 1 with ids first_id to first_id + 7, mass an eighth each, and removal mark 255 for the
-//   parent. Eight particles of size level 1 in a cell of size level 0 give merged_group_count 1, one waiting
+//   parent. Eight close particles of size level 1 in a cell of size level 0 give merged_group_count 1, one waiting
 //   particle of size level 0 with mass the sum, and removal mark 255 for the eight.
 //
 // Words:
@@ -62,11 +62,13 @@ struct AdjustParticleCountResult {
   // Chunks left unmerged because their children's spread does not fit the merged cell; retried next pass.
   std::size_t skipped_too_spread_count = 0;
   // J, zero or more. Merges only: sum of their kinetic_energy_lost, per block in chunk order and then math::TreeSumOf
-  // over the blocks in block order.
+  // over the blocks in block order. For a class without kCarriesFittedChange the merged particle keeps no fitted part,
+  // so the fitted energy of the merged particle counts as lost too.
   double kinetic_energy_lost = 0;
   // Candidates at the start of the pass: size_level != the size level of their active cell on grid.
   std::size_t mismatched_particle_count = 0;
-  // Too small particles left after the pass in chunks of two to seven (waiting, or left unmerged for their spread).
+  // Too small particles left after the pass in chunks of two to seven (waiting) and in chunks, of eight included, that
+  // the `gap` test left unmerged.
   std::size_t waiting_particle_count = 0;
   std::size_t lone_particle_count = 0;  // Too small particles left alone in their chunk (cannot merge).
   // J, energy(after) - energy(before) over every split and merge: 0 up to rounding for splits, <= 0 for merges.
@@ -93,7 +95,7 @@ struct AdjustParticleCountResult {
 //   (saturating at 255), and the chunk is due when its first member's count has reached kMaxMergeWaitPasses; a chunk
 //   not due waits (waiting_particle_count). A particle alone grows its count likewise and stays
 //   (lone_particle_count). A due chunk is merged by ComputeMergedParticle with the width of its particles' size level,
-//   and the ingredient fractions by ComputeMergedFractions, when the gap of the merge is above kMergeGapFloor;
+//   and the ingredient fractions by ComputeMergedFractions, when the `gap` of the merge is above kMergeGapFloor;
 //   otherwise it is counted in skipped_too_spread_count and in waiting_particle_count, its members keep their counts
 //   (a chunk of eight its old ones, a chunk of two to seven the increased ones) and it is tried again at the next
 //   pass. The merged particle has size level one less, the class's flags and plate side, and merge_wait_passes 0; the
@@ -102,27 +104,32 @@ struct AdjustParticleCountResult {
 //   Places and ids: the new particles are written to the material's waiting list, after the particles already
 //   waiting. Inside a block first the descendants of the parents in grouped order, then the merged particles in chunk
 //   order; blocks in block order. The places come from an exclusive prefix sum of the number of particles each parent
-//   and each merge makes. The ids are consecutive from the try's next id in the same order, materials in order, so
-//   calls over consecutive ranges, in block order, give the ids of one call over their union (for one material).
-//   Every check, the room and the ids included, is made for every material before anything is written.
+//   and each merge makes; they are per material. The ids are consecutive from the try's next id block by block, and
+//   inside a block material by material (each its descendants, then its merged particles), so the ids do not depend on
+//   how the blocks are cut into ranges: calls over consecutive ranges, in block order, give the ids of one call over
+//   their union, for any number of materials. Every check, the room and the ids included, is made for every material
+//   before anything is written.
 //   Energies: kinetic_energy_change is, per block, the sum over its splits in grouped order of the energy of the
 //   descendants minus that of the parent, then minus the kinetic_energy_lost of its merges in chunk order, and then
 //   math::TreeSumOf over the block partials in block order; the partial of a block adds the materials in order,
 //   each its splits then its merges. Integer counts are sums over blocks.
+//   Across range cuts the arrays, ids and counts are equal bytes; the energies are equal within the floating-point
+//   tolerance of the Global Constraints, since each call tree-sums its own blocks and the caller adds the calls.
 // Units: J for the energies.
 // Order: new particles are in id order in the waiting list (see Places and ids); blocks in block order.
 // Example: see the file header.
 // Requires: GroupParticlesByBlock ran in this same try for `grid` (its grid version) and no stage moved, added or
 //   removed a particle since; `grid` and the particles are on the CPU. A grouping that an earlier try committed does
-//   not do: particles may have moved since, so group again first. A block is adjusted once between two groupings: calls
-//   may follow each other over other blocks (a range cut into pieces) but a second call over a block that a split
-//   or merge marked is stale. A call over a block that only changed merge_wait_passes is not detected; its counts would
-//   grow twice.
+//   not do: particles may have moved since, so group again first. A block is adjusted once between two groupings: the
+//   try keeps a byte for every block, set by this call for its range and cleared by each successful grouping. Calls
+//   may follow each other over other blocks (a range cut into pieces), but a call over a block already adjusted is
+//   stale, whatever the first call did there.
 // Fails: kBadInput          `grid` is not on the CPU, or `cell_blocks` is not inside the blocks of the try's grouping,
 //                           or is empty while the grouping has a block (A116)
 //        kGroupingStale     this try did not group (the grouping is an earlier try's), or it grouped for another grid
-//                           version than `grid`'s (material 0, magnitude 0), or a particle of the range is marked
-//                           (material_index; magnitude the particles marked in the range)
+//                           version than `grid`'s (material 0, magnitude 0), or a block of the range was
+//                           adjusted since the grouping (material 0; magnitude the blocks adjusted in the range), or
+//                           a particle of the range is marked (material_index; magnitude the particles marked)
 //        kTooManyParticles  the new particles do not fit the material's waiting list (max_added_per_try), or the
 //                           material would have more than max_particle_count particles after the next grouping: the
 //                           particles it holds that no split or merge replaces, plus the waiting ones, plus the new

@@ -518,7 +518,7 @@ struct ChunkResult {
   AdjustParticleCountResult totals;
 };
 
-// Works out the result from the reference chunks and fates. A chunk that is due merges when the gap of the merge,
+// Works out the result from the reference chunks and fates. A chunk that is due merges when the `gap` of the merge,
 // which the test works out from the children's values, is above kMergeGapFloor; otherwise it stays and counts as
 // waiting. A chunk of eight keeps its old counts when it stays, and a chunk of two to seven keeps the increased ones.
 ChunkResult ComputeChunkResult(
@@ -603,8 +603,18 @@ void CheckChunks(const Grid& built_grid, std::uint64_t seed_offset, std::uint32_
       BuildCountRuleReference(tables, reference_particles, CountRule::kMayBeSplitAndMerged);
   ASSERT_FALSE(reference.chunks.empty());
   const ChunkResult outcome = ComputeChunkResult(reference, particles, tables.frame);
-  // The cases cover every fate: a merge, a wait, a lone particle, and chunks of eight and of fewer.
+  // The cases cover every fate: a merge of eight and of fewer, a wait, a lone particle and a chunk the `gap` test
+  // leaves.
   ASSERT_FALSE(outcome.merged_chunks.empty());
+  const auto is_chunk_of_eight = [](const std::vector<std::uint64_t>& chunk) {
+    return chunk.size() == std::size_t{8};
+  };
+  const auto is_chunk_of_fewer = [](const std::vector<std::uint64_t>& chunk) {
+    return chunk.size() < std::size_t{8};
+  };
+  EXPECT_TRUE(std::ranges::any_of(outcome.merged_chunks, is_chunk_of_eight));
+  EXPECT_TRUE(std::ranges::any_of(outcome.merged_chunks, is_chunk_of_fewer));
+  EXPECT_GT(outcome.totals.skipped_too_spread_count, 0U);
   EXPECT_GT(outcome.totals.waiting_particle_count, 0U);
   EXPECT_GT(outcome.totals.lone_particle_count, 0U);
 
