@@ -25,6 +25,7 @@
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/particles/add_particles.h"
+#include "fluidity/particles/adjust_particle_count.h"
 #include "fluidity/particles/group_particles_by_block.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particle_memory_estimate.h"
@@ -485,6 +486,51 @@ std::expected<void, ParticlesFailure> RunTestStep(
     }
   }
   return CommitTry(particles, std::move(*particles_try), particles.time() + step_duration);
+}
+
+void ApplyCountPassResults(AdjustParticleCountResult& total, const AdjustParticleCountResult& call) {
+  total.split_count += call.split_count;
+  total.merged_group_count += call.merged_group_count;
+  total.skipped_too_spread_count += call.skipped_too_spread_count;
+  total.kinetic_energy_lost += call.kinetic_energy_lost;
+  total.mismatched_particle_count += call.mismatched_particle_count;
+  total.waiting_particle_count += call.waiting_particle_count;
+  total.lone_particle_count += call.lone_particle_count;
+  total.kinetic_energy_change += call.kinetic_energy_change;
+}
+
+std::expected<AdjustParticleCountResult, ParticlesFailure> ApplyCommittedCountPass(
+    Particles& particles,
+    const grid::StaggeredGrid& grid,
+    std::span<const grid::CellBlockRange> ranges,
+    double time
+) {
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(particles);
+  if (!particles_try.has_value()) {
+    return std::unexpected(particles_try.error());
+  }
+  if (const std::expected<void, ParticlesFailure> grouped = GroupParticlesByBlock(*particles_try, grid);
+      !grouped.has_value()) {
+    return std::unexpected(grouped.error());
+  }
+  AdjustParticleCountResult total;
+  for (const grid::CellBlockRange range : ranges) {
+    const std::expected<AdjustParticleCountResult, ParticlesFailure> call =
+        AdjustParticleCount(*particles_try, grid, range);
+    if (!call.has_value()) {
+      return call;
+    }
+    ApplyCountPassResults(total, *call);
+  }
+  if (const std::expected<void, ParticlesFailure> regrouped = GroupParticlesByBlock(*particles_try, grid);
+      !regrouped.has_value()) {
+    return std::unexpected(regrouped.error());
+  }
+  if (const std::expected<void, ParticlesFailure> committed = CommitTry(particles, std::move(*particles_try), time);
+      !committed.has_value()) {
+    return std::unexpected(committed.error());
+  }
+  return total;
 }
 
 }  // namespace fluidity::particles

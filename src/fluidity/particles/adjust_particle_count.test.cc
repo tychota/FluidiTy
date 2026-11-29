@@ -14,6 +14,7 @@
 #include "fluidity/base/mat3.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
+#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/staggered_grid.h"
@@ -25,6 +26,7 @@
 #include "fluidity/particles/particles_error.h"
 #include "fluidity/particles/particles_storage.h"
 #include "fluidity/particles/particles_try.h"
+#include "fluidity/particles/split_and_merge_math.h"
 #include "fluidity/particles/testing/particles_support.h"
 
 namespace fluidity::particles {
@@ -32,6 +34,7 @@ namespace {
 
 constexpr grid::GridVersion kFirstVersion{.value = 1};
 constexpr grid::GridVersion kSecondVersion{.value = 2};
+constexpr grid::GridVersion kThirdVersion{.value = 3};
 constexpr std::size_t kMaxAddedPerTry = 80;
 constexpr double kSplitOffset = 0.4330127018922193;  // sqrt(3) / 4 of the cell width 1 m of size level 0.
 constexpr std::uint8_t kReplacedMark = 255;
@@ -432,7 +435,8 @@ TEST(AdjustParticleCount, ParticleThatMatchesItsCell_GetsMergeWaitPassesZero) {
   const auto centre_split = BuildCentreSplitGrid(kFirstVersion, RunOn::kCpu);
   ASSERT_TRUE(centre_split.has_value());
   // Three particles: one that matches its cell of size level 1 (merge_wait_passes 5), one of size level 2 in that cell,
-  // too small (merge_wait_passes 7, kept), and one of size level 0 in a big cell, which matches (merge_wait_passes 3).
+  // too small and alone (merge_wait_passes 7, one more after the pass), and one of size level 0 in a big cell, which
+  // matches (merge_wait_passes 3).
   const std::vector<TestParticle> particles = {
       BuildParticleAt({.x = 3.6, .y = 3.6, .z = 3.6}, 1, 1.0),
       BuildParticleAt({.x = 3.3, .y = 3.3, .z = 3.3}, 2, 0.125),
@@ -450,6 +454,7 @@ TEST(AdjustParticleCount, ParticleThatMatchesItsCell_GetsMergeWaitPassesZero) {
   ASSERT_TRUE(adjusted.has_value());
   EXPECT_EQ(adjusted->split_count, 0U);
   EXPECT_EQ(adjusted->mismatched_particle_count, 1U);
+  EXPECT_EQ(adjusted->lone_particle_count, 1U);
   EXPECT_EQ(particles_try->waiting_count(), 0U);
   const std::expected<ParticleFields, ParticlesFailure> fields =
       BuildFieldsToRead(*particles_try, 0, centre_split->grid.all_blocks());
@@ -457,7 +462,7 @@ TEST(AdjustParticleCount, ParticleThatMatchesItsCell_GetsMergeWaitPassesZero) {
   ASSERT_EQ(fields->particle_count, 3U);
   for (std::size_t index = 0; index < 3; ++index) {
     const bool is_too_small = fields->size_level[index] == ParticleSizeLevel{2};
-    EXPECT_EQ(fields->merge_wait_passes[index], is_too_small ? 7U : 0U) << "id " << fields->id[index];
+    EXPECT_EQ(fields->merge_wait_passes[index], is_too_small ? 8U : 0U) << "id " << fields->id[index];
   }
 }
 
@@ -569,6 +574,400 @@ TEST(AdjustParticleCount, TooLargeAboveTheSmallestSizeLevel_SplitsOneGeneration)
   const WaitingList& waiting = ToStorage(scene.test_particles.particles).arrays[0].waiting_list;
   for (std::size_t item = 0; item < 8; ++item) {
     EXPECT_EQ(waiting.size_level.data()[item], ParticleSizeLevel{1});
+  }
+}
+
+// One committed pass of the count rule over all blocks of `grid`.
+std::expected<AdjustParticleCountResult, ParticlesFailure>
+ApplyCommittedPass(Particles& particles, const grid::StaggeredGrid& grid, double time) {
+  const std::array<grid::CellBlockRange, 1> all_blocks = {grid.all_blocks()};
+  return ApplyCommittedCountPass(particles, grid, all_blocks, time);
+}
+
+// The committed particles of material 0 over all blocks of `grid`.
+std::expected<ParticleFields, ParticlesFailure>
+ReadCommitted(const Particles& particles, const grid::StaggeredGrid& grid) {
+  return BuildFieldsToRead(particles, 0, grid.all_blocks());
+}
+
+// Relative tolerance of an amount that a split or merge keeps: a few roundings of numbers of the size of the case.
+constexpr double kAmountTolerance = 1e-13;
+
+// The first n particles of the eight close, with velocity (i, 2i, -i) for particle i, so that the momentum is not zero.
+std::vector<TestParticle> BuildMovingClose(std::size_t count) {
+  std::vector<TestParticle> particles = BuildEightClose();
+  particles.resize(count);
+  for (std::size_t index = 0; index < count; ++index) {
+    const auto speed = static_cast<double>(index);
+    particles[index].velocity = {.x = speed, .y = 2 * speed, .z = -speed};
+    particles[index].flags = kCarriesFittedChange;
+  }
+  return particles;
+}
+
+// Checks that the merged particle of the first `count` of the eight close, as BuildMovingClose gives them, is alone in
+// `fields`: one particle of size level 0 at their mean position, with their mass, rest volume and momentum.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+void CheckOneMergedParticle(const ParticleFields& fields, std::size_t count) {
+  ASSERT_EQ(fields.particle_count, 1U);
+  const std::vector<TestParticle> children = BuildMovingClose(count);
+  Vec3 position_sum{};
+  Vec3 momentum{};
+  double mass = 0;
+  for (const TestParticle& child : children) {
+    position_sum = position_sum + child.position;
+    momentum = momentum + (child.velocity * child.mass);
+    mass += child.mass;
+  }
+  const auto scale = static_cast<double>(count);
+  EXPECT_EQ(fields.size_level[0], ParticleSizeLevel{0});
+  EXPECT_EQ(fields.merge_wait_passes[0], 0U);
+  EXPECT_EQ(fields.flags[0], kCarriesFittedChange);
+  EXPECT_NEAR(fields.position[0].x, position_sum.x / scale, 1e-14);
+  EXPECT_NEAR(fields.position[0].y, position_sum.y / scale, 1e-14);
+  EXPECT_NEAR(fields.position[0].z, position_sum.z / scale, 1e-14);
+  EXPECT_NEAR(fields.mass[0], mass, kAmountTolerance * mass);
+  EXPECT_NEAR(fields.rest_volume[0], 0.125 * scale, kAmountTolerance * 0.125 * scale);
+  EXPECT_NEAR(fields.volume_ratio[0], 1.0, kAmountTolerance);
+  const std::expected<ParticleAmounts, ParticlesFailure> amounts = ComputeAmounts(fields);
+  ASSERT_TRUE(amounts.has_value());
+  EXPECT_NEAR(amounts->momentum.x, momentum.x, kAmountTolerance * 28);
+  EXPECT_NEAR(amounts->momentum.y, momentum.y, kAmountTolerance * 56);
+  EXPECT_NEAR(amounts->momentum.z, momentum.z, kAmountTolerance * 28);
+}
+
+// Eight particles of size level 1 that stood in eight cells of size level 1 are in one cell of size level 0 after the
+// cells merged: one chunk of eight, merged at once.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(AdjustParticleCount, EightInBiggerCell_AreMerged) {
+  const auto centre_split = BuildCentreSplitGrid(kFirstVersion, RunOn::kCpu);
+  const auto big_cells = BuildBigCellsGrid(kSecondVersion, RunOn::kCpu);
+  ASSERT_TRUE(centre_split.has_value());
+  ASSERT_TRUE(big_cells.has_value());
+  CommittedScene scene =
+      BuildCommittedScene(BuildSixMaterials()[0], BuildMovingClose(8), centre_split->grid, kMaxAddedPerTry);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(scene.test_particles.particles);
+  ASSERT_TRUE(particles_try.has_value());
+  // The resize merged the eight cells: the try groups for the new grid, where the eight are too small.
+  ASSERT_TRUE(GroupParticlesByBlock(*particles_try, big_cells->grid).has_value());
+  const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
+      AdjustParticleCount(*particles_try, big_cells->grid, big_cells->grid.all_blocks());
+  ASSERT_TRUE(adjusted.has_value());
+  EXPECT_EQ(adjusted->mismatched_particle_count, 8U);
+  EXPECT_EQ(adjusted->split_count, 0U);
+  EXPECT_EQ(adjusted->merged_group_count, 1U);
+  EXPECT_EQ(adjusted->skipped_too_spread_count, 0U);
+  EXPECT_EQ(adjusted->waiting_particle_count, 0U);
+  EXPECT_EQ(adjusted->lone_particle_count, 0U);
+  EXPECT_GE(adjusted->kinetic_energy_lost, 0.0);
+  EXPECT_EQ(particles_try->waiting_count(), 1U);
+  EXPECT_EQ(ComputeMarkCount(*particles_try), 8U);
+  EXPECT_EQ(ParticlesTryAccess::State(*particles_try).next_particle_id, 10U);
+  ASSERT_TRUE(GroupParticlesByBlock(*particles_try, big_cells->grid).has_value());
+  const std::expected<ParticleFields, ParticlesFailure> fields =
+      BuildFieldsToRead(*particles_try, 0, big_cells->grid.all_blocks());
+  ASSERT_TRUE(fields.has_value());
+  CheckOneMergedParticle(*fields, 8);
+  EXPECT_EQ(fields->id[0], 9U);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(AdjustParticleCount, EightSmallInLargeCell_MergeInOnePass) {
+  const auto big_cells = BuildBigCellsGrid(kFirstVersion, RunOn::kCpu);
+  ASSERT_TRUE(big_cells.has_value());
+  CommittedScene scene =
+      BuildCommittedScene(BuildSixMaterials()[0], BuildMovingClose(8), big_cells->grid, kMaxAddedPerTry);
+  Particles& particles = scene.test_particles.particles;
+  const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
+      ApplyCommittedPass(particles, big_cells->grid, 1.0);
+  ASSERT_TRUE(adjusted.has_value());
+  EXPECT_EQ(adjusted->merged_group_count, 1U);
+  EXPECT_EQ(adjusted->waiting_particle_count, 0U);
+  const std::expected<ParticleFields, ParticlesFailure> fields = ReadCommitted(particles, big_cells->grid);
+  ASSERT_TRUE(fields.has_value());
+  CheckOneMergedParticle(*fields, 8);
+  EXPECT_NEAR(fields->position[0].x, kPointP.x, 1e-14);
+  EXPECT_NEAR(fields->mass[0], 8.0, 8e-13);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(AdjustParticleCount, ThreeSmallInLargeCell_MergeAfterSixteenPasses) {
+  const auto big_cells = BuildBigCellsGrid(kFirstVersion, RunOn::kCpu);
+  ASSERT_TRUE(big_cells.has_value());
+  CommittedScene scene =
+      BuildCommittedScene(BuildSixMaterials()[0], BuildMovingClose(3), big_cells->grid, kMaxAddedPerTry);
+  Particles& particles = scene.test_particles.particles;
+  // Passes 1 to 15: the three wait, each count is the pass number. A group that appears at pass 1 merges at pass 16.
+  for (int pass = 1; pass <= 15; ++pass) {
+    const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
+        ApplyCommittedPass(particles, big_cells->grid, pass);
+    ASSERT_TRUE(adjusted.has_value()) << "pass " << pass;
+    EXPECT_EQ(adjusted->waiting_particle_count, 3U) << "pass " << pass;
+    EXPECT_EQ(adjusted->merged_group_count, 0U) << "pass " << pass;
+    EXPECT_EQ(adjusted->mismatched_particle_count, 3U) << "pass " << pass;
+    const std::expected<ParticleFields, ParticlesFailure> fields = ReadCommitted(particles, big_cells->grid);
+    ASSERT_TRUE(fields.has_value());
+    ASSERT_EQ(fields->particle_count, 3U);
+    for (std::size_t index = 0; index < 3; ++index) {
+      EXPECT_EQ(fields->merge_wait_passes[index], pass) << "pass " << pass;
+      EXPECT_EQ(fields->size_level[index], ParticleSizeLevel{1});
+    }
+  }
+  const std::expected<AdjustParticleCountResult, ParticlesFailure> sixteenth =
+      ApplyCommittedPass(particles, big_cells->grid, 16.0);
+  ASSERT_TRUE(sixteenth.has_value());
+  EXPECT_EQ(sixteenth->merged_group_count, 1U);
+  EXPECT_EQ(sixteenth->waiting_particle_count, 0U);
+  const std::expected<ParticleFields, ParticlesFailure> fields = ReadCommitted(particles, big_cells->grid);
+  ASSERT_TRUE(fields.has_value());
+  CheckOneMergedParticle(*fields, 3);
+}
+
+// The words of the 24 values of a liquid particle before merge_wait_passes, which is word 24 (ToFieldWords).
+constexpr std::size_t kWordsBeforeMergeWaitPasses = 24;
+constexpr std::size_t kMergeWaitPassesWord = 24;
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(AdjustParticleCount, LoneSmallParticle_StaysAndIsCounted) {
+  const auto big_cells = BuildBigCellsGrid(kFirstVersion, RunOn::kCpu);
+  ASSERT_TRUE(big_cells.has_value());
+  const std::vector<TestParticle> lone = {BuildParticleAt(kPointP, 1, 1.0)};
+  CommittedScene scene = BuildCommittedScene(BuildSixMaterials()[0], lone, big_cells->grid, kMaxAddedPerTry);
+  Particles& particles = scene.test_particles.particles;
+  std::vector<std::uint64_t> words_before;
+  {
+    const std::expected<ParticleFields, ParticlesFailure> fields = ReadCommitted(particles, big_cells->grid);
+    ASSERT_TRUE(fields.has_value());
+    words_before = ToFieldWords(*fields);
+  }
+  ASSERT_EQ(words_before.size(), kMergeWaitPassesWord + 1);
+  for (int pass = 1; pass <= 260; ++pass) {
+    const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
+        ApplyCommittedPass(particles, big_cells->grid, pass);
+    ASSERT_TRUE(adjusted.has_value()) << "pass " << pass;
+    ASSERT_EQ(adjusted->lone_particle_count, 1U) << "pass " << pass;
+    ASSERT_EQ(adjusted->merged_group_count, 0U);
+    ASSERT_EQ(adjusted->waiting_particle_count, 0U);
+    if (pass != 20 && pass != 260) {
+      continue;
+    }
+    const std::expected<ParticleFields, ParticlesFailure> fields = ReadCommitted(particles, big_cells->grid);
+    ASSERT_TRUE(fields.has_value());
+    const std::vector<std::uint64_t> words = ToFieldWords(*fields);
+    ASSERT_EQ(words.size(), words_before.size());
+    // Everything but merge_wait_passes is as it was, to the bit.
+    EXPECT_TRUE(std::equal(words.begin(), words.begin() + kWordsBeforeMergeWaitPasses, words_before.begin()));
+    EXPECT_EQ(words[kMergeWaitPassesWord], pass == 20 ? 20U : 255U);
+  }
+}
+
+// Eight 1 kg particles at +-h/4 on every axis of a cell of width 2h (h = 0.5 m), velocity (+-1, 0, 0) by the side of x,
+// C = 0. By hand: M = 8, every weight 1/8, r_x = +-0.125; the fitted change is C*_xx = sum m v r_x / (M spread(2h)) =
+// 8 * 0.125 / (8 * 0.25) = 0.5 per s and all else 0; the energy before is 8 * 0.5 * 1 = 4 J, after (8 / 2) * 0.25 *
+// 0.5^2 = 0.25 J, so 3.75 J are lost; the gap is 3/4 - S_xx = 0.75 - 0.125^2 / 0.5^2 = 0.6875.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(AdjustParticleCount, MergeEnergy_MatchesAnalytic) {
+  const auto big_cells = BuildBigCellsGrid(kFirstVersion, RunOn::kCpu);
+  ASSERT_TRUE(big_cells.has_value());
+  std::vector<TestParticle> particles = BuildEightClose();
+  for (TestParticle& particle : particles) {
+    particle.velocity = {.x = particle.position.x > kPointP.x ? 1.0 : -1.0, .y = 0, .z = 0};
+    particle.fitted_velocity_change = Mat3{};
+    particle.flags = kCarriesFittedChange;
+  }
+  CommittedScene scene = BuildCommittedScene(BuildSixMaterials()[0], particles, big_cells->grid, kMaxAddedPerTry);
+  Particles& particles_committed = scene.test_particles.particles;
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildGroupedTry(particles_committed, big_cells->grid);
+  ASSERT_TRUE(particles_try.has_value());
+  const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
+      AdjustParticleCount(*particles_try, big_cells->grid, big_cells->grid.all_blocks());
+  ASSERT_TRUE(adjusted.has_value());
+  EXPECT_NEAR(adjusted->kinetic_energy_lost, 3.75, 3.75e-12);
+  EXPECT_NEAR(adjusted->kinetic_energy_change, -3.75, 3.75e-12);
+  ASSERT_TRUE(GroupParticlesByBlock(*particles_try, big_cells->grid).has_value());
+  const std::expected<ParticleFields, ParticlesFailure> fields =
+      BuildFieldsToRead(*particles_try, 0, big_cells->grid.all_blocks());
+  ASSERT_TRUE(fields.has_value());
+  ASSERT_EQ(fields->particle_count, 1U);
+  const Mat3 fitted = fields->fitted_velocity_change[0];
+  EXPECT_NEAR(fitted.xx, 0.5, 5e-13);
+  for (const double entry : {fitted.xy, fitted.xz, fitted.yx, fitted.yy, fitted.yz, fitted.zx, fitted.zy, fitted.zz}) {
+    EXPECT_NEAR(entry, 0.0, 1e-13);
+  }
+  EXPECT_NEAR(fields->velocity.for_next_step[0].x, 0.0, 1e-15);
+  // The energy of the children and of the merged particle by the formulas of the particles' own widths.
+  const double merged_energy = 0.5 * fields->mass[0] * (0.25 * 1.0 * 1.0 * (fitted.xx * fitted.xx));
+  EXPECT_NEAR(merged_energy, 0.25, 2.5e-13);
+  // The gap, from the same children: the largest line sum of the spread matrix is 0.125^2 / 0.5^2 = 0.0625.
+  std::array<OneParticle, 8> children{};
+  for (std::size_t index = 0; index < 8; ++index) {
+    children[index] = {
+        .position = particles[index].position,
+        .velocity = particles[index].velocity,
+        .fitted_velocity_change = Mat3{},
+        .mass = 1,
+        .rest_volume = 0.125,
+        .volume_ratio = 1,
+    };
+  }
+  EXPECT_NEAR(ComputeMergedParticle(children.data(), 8, 0.5).gap, 0.6875, 1e-12);
+}
+
+// A pass that split a particle and a pass that merged its children keep the mass and the momentum: the parent of mass 8
+// goes to eight children, the children move to the eight close positions, and the merge gives one particle again.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(AdjustParticleCount, SplitThenMerge_MassAndMomentumExact) {
+  const auto big_cells = BuildBigCellsGrid(kFirstVersion, RunOn::kCpu);
+  const auto centre_split = BuildCentreSplitGrid(kSecondVersion, RunOn::kCpu);
+  const auto big_cells_again = BuildBigCellsGrid(kThirdVersion, RunOn::kCpu);
+  ASSERT_TRUE(big_cells.has_value());
+  ASSERT_TRUE(centre_split.has_value());
+  ASSERT_TRUE(big_cells_again.has_value());
+  CommittedScene scene =
+      BuildCommittedScene(BuildSixMaterials()[0], BuildSplitParent(), big_cells->grid, kMaxAddedPerTry);
+  Particles& particles = scene.test_particles.particles;
+  const Vec3 parent_velocity = {.x = 1, .y = 2, .z = 3};
+  // Split: regroup for the centre-split grid, then one pass.
+  const std::expected<AdjustParticleCountResult, ParticlesFailure> split =
+      ApplyCommittedPass(particles, centre_split->grid, 1.0);
+  ASSERT_TRUE(split.has_value());
+  ASSERT_EQ(split->split_count, 1U);
+
+  // The children move to the eight close positions, child i (by id, 2 to 9) to the position of eight close i.
+  {
+    std::expected<ParticlesTry, ParticlesFailure> moving = BuildTry(particles);
+    ASSERT_TRUE(moving.has_value());
+    const std::expected<ParticleFieldsToChange, ParticlesFailure> to_change =
+        BuildFieldsToChange(*moving, 0, centre_split->grid.all_blocks(), ToFieldList({Field::kPosition}));
+    ASSERT_TRUE(to_change.has_value());
+    ASSERT_EQ(to_change->particle_count, 8U);
+    const std::expected<ParticleFields, ParticlesFailure> ids =
+        BuildFieldsToRead(*moving, 0, centre_split->grid.all_blocks());
+    ASSERT_TRUE(ids.has_value());
+    const std::vector<TestParticle> close = BuildEightClose();
+    for (std::size_t index = 0; index < 8; ++index) {
+      to_change->position.write[index] = close[ids->id[index] - 2].position;
+    }
+    ASSERT_TRUE(CommitTry(particles, std::move(*moving), 1.5).has_value());
+  }
+  // The children, as they are now, in ascending id: the test's own sum of their momenta.
+  Vec3 children_momentum{};
+  {
+    const std::expected<ParticleFields, ParticlesFailure> children = ReadCommitted(particles, centre_split->grid);
+    ASSERT_TRUE(children.has_value());
+    std::vector<std::size_t> by_id(8);
+    for (std::size_t index = 0; index < 8; ++index) {
+      by_id[children->id[index] - 2] = index;
+    }
+    for (const std::size_t index : by_id) {
+      children_momentum = children_momentum + (children->velocity.for_next_step[index] * children->mass[index]);
+    }
+  }
+  // Merge: regroup for the big cells, then one pass.
+  const std::expected<AdjustParticleCountResult, ParticlesFailure> merge =
+      ApplyCommittedPass(particles, big_cells_again->grid, 2.0);
+  ASSERT_TRUE(merge.has_value());
+  EXPECT_EQ(merge->merged_group_count, 1U);
+  const std::expected<ParticleFields, ParticlesFailure> merged = ReadCommitted(particles, big_cells_again->grid);
+  ASSERT_TRUE(merged.has_value());
+  ASSERT_EQ(merged->particle_count, 1U);
+  EXPECT_EQ(merged->mass[0], 8.0);
+  EXPECT_EQ(merged->rest_volume[0], 2.0);
+  EXPECT_EQ(merged->volume_ratio[0], 0.5);
+  const Vec3 merged_momentum = merged->velocity.for_next_step[0] * merged->mass[0];
+  EXPECT_NEAR(merged_momentum.x, children_momentum.x, 1e-15 * 8 * 14);
+  EXPECT_NEAR(merged_momentum.y, children_momentum.y, 1e-15 * 8 * 14);
+  EXPECT_NEAR(merged_momentum.z, children_momentum.z, 1e-15 * 8 * 14);
+  EXPECT_NEAR(merged_momentum.x, 8 * parent_velocity.x, 1e-15 * 8 * 14);
+  EXPECT_NEAR(merged_momentum.y, 8 * parent_velocity.y, 1e-15 * 8 * 14);
+  EXPECT_NEAR(merged_momentum.z, 8 * parent_velocity.z, 1e-15 * 8 * 14);
+}
+
+// Two particles of size level 1 nearly a cell width apart in one cell of size level 0: their spread does not fit the
+// merged particle (gap below the floor), so they are never merged. At pass 16 the chunk is due and not merged, and at
+// pass 17 again. NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(AdjustParticleCount, TwoFarApart_AreNotMerged) {
+  const auto big_cells = BuildBigCellsGrid(kFirstVersion, RunOn::kCpu);
+  ASSERT_TRUE(big_cells.has_value());
+  // 0.99 m apart on x is 1.98 h for h = 0.5 m: S_xx = (0.495 / 0.5)^2 = 0.98, so the gap is 0.75 - 0.98 < 0.
+  const std::vector<TestParticle> particles = {
+      BuildParticleAt({.x = 3.005, .y = 3.5, .z = 3.5}, 1, 1.0),
+      BuildParticleAt({.x = 3.995, .y = 3.5, .z = 3.5}, 1, 1.0),
+  };
+  CommittedScene scene = BuildCommittedScene(BuildSixMaterials()[0], particles, big_cells->grid, kMaxAddedPerTry);
+  Particles& committed = scene.test_particles.particles;
+  std::vector<std::uint64_t> words_before;
+  {
+    const std::expected<ParticleFields, ParticlesFailure> fields = ReadCommitted(committed, big_cells->grid);
+    ASSERT_TRUE(fields.has_value());
+    words_before = ToFieldWords(*fields);
+  }
+  for (int pass = 1; pass <= 17; ++pass) {
+    const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
+        ApplyCommittedPass(committed, big_cells->grid, pass);
+    ASSERT_TRUE(adjusted.has_value()) << "pass " << pass;
+    EXPECT_EQ(adjusted->merged_group_count, 0U) << "pass " << pass;
+    EXPECT_EQ(adjusted->skipped_too_spread_count, pass >= 16 ? 1U : 0U) << "pass " << pass;
+    EXPECT_EQ(adjusted->waiting_particle_count, 2U) << "pass " << pass;
+    EXPECT_EQ(adjusted->kinetic_energy_lost, 0.0);
+  }
+  const std::expected<ParticleFields, ParticlesFailure> fields = ReadCommitted(committed, big_cells->grid);
+  ASSERT_TRUE(fields.has_value());
+  const std::vector<std::uint64_t> words = ToFieldWords(*fields);
+  ASSERT_EQ(words.size(), 2 * (kMergeWaitPassesWord + 1));
+  // Both particles keep every value; their counts went up to 16 and then past it with each retry, never reset.
+  for (std::size_t particle = 0; particle < 2; ++particle) {
+    const std::size_t first_word = particle * (kMergeWaitPassesWord + 1);
+    EXPECT_TRUE(
+        std::equal(
+            words.begin() + static_cast<std::ptrdiff_t>(first_word),
+            words.begin() + static_cast<std::ptrdiff_t>(first_word + kWordsBeforeMergeWaitPasses),
+            words_before.begin() + static_cast<std::ptrdiff_t>(first_word)
+        )
+    );
+    EXPECT_EQ(words[first_word + kMergeWaitPassesWord], 17U);
+  }
+}
+
+// Eight particles of size level 1 in one cell of size level 0, four on each side of a plate: two classes of four, so
+// no chunk of eight and no merge at pass 1.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(AdjustParticleCount, DifferentSides_FormTwoClasses) {
+  const auto big_cells = BuildBigCellsGrid(kFirstVersion, RunOn::kCpu);
+  ASSERT_TRUE(big_cells.has_value());
+  const std::array<MaterialParticlesSettings, 1> materials = {BuildSixMaterials()[5]};
+  std::expected<TestParticles, ParticlesFailure> built =
+      BuildTestParticles(materials, kMaxAddedPerTry, kTestGridCellBlocks);
+  ASSERT_TRUE(built.has_value());
+  std::expected<ParticlesTry, ParticlesFailure> first = BuildTry(built->particles);
+  ASSERT_TRUE(first.has_value());
+  const NewParticlesArrays arrays = BuildNewParticlesArrays(BuildEightClose());
+  // Particle i is on the first side when i is even, on the second when it is odd.
+  std::vector<contact::PlateSide> sides;
+  sides.reserve(8);
+  for (std::uint32_t index = 0; index < 8; ++index) {
+    sides.push_back(
+        {.plate_id = 3, .side = index % 2 == 0 ? contact::SolidSide::kAlongNormal : contact::SolidSide::kAgainstNormal}
+    );
+  }
+  NewParticles new_particles = arrays.ToNewParticles();
+  new_particles.plate_side = sides;
+  ASSERT_TRUE(AddParticles(*first, 0, new_particles, AddReason::kFromSource).has_value());
+  ASSERT_TRUE(GroupParticlesByBlock(*first, big_cells->grid).has_value());
+  ASSERT_TRUE(CommitTry(built->particles, std::move(*first), 0.5).has_value());
+
+  const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
+      ApplyCommittedPass(built->particles, big_cells->grid, 1.0);
+  ASSERT_TRUE(adjusted.has_value());
+  EXPECT_EQ(adjusted->merged_group_count, 0U);
+  EXPECT_EQ(adjusted->waiting_particle_count, 8U);
+  EXPECT_EQ(adjusted->mismatched_particle_count, 8U);
+  EXPECT_EQ(adjusted->lone_particle_count, 0U);
+  const std::expected<ParticleFields, ParticlesFailure> fields = ReadCommitted(built->particles, big_cells->grid);
+  ASSERT_TRUE(fields.has_value());
+  ASSERT_EQ(fields->particle_count, 8U);
+  for (std::size_t index = 0; index < 8; ++index) {
+    EXPECT_EQ(fields->merge_wait_passes[index], 1U);
   }
 }
 

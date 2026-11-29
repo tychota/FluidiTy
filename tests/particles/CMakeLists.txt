@@ -181,6 +181,18 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  count_rule_in_every_range_cut_functional_test
+  SOURCES
+  count_rule_in_every_range_cut.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_particles_test_support
+)
+
+fluidity_add_test(
   count_rule_against_reference_functional_test
   SOURCES
   count_rule_against_reference.test.cc

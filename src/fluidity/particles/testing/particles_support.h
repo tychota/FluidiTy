@@ -24,7 +24,7 @@
 //          NewParticlesArrays, BuildNewParticlesArrays, TestParticles, BuildTestParticles,
 //          BuildSplitParent, BuildEightClose, BuildSixOnThreeBlocks, kSixOnThreeBlocksCount, SixOnThreeBlocksGrouping,
 //          BuildSixOnThreeBlocksGrouping, kCloudParticleCount, BuildCloud, BuildSideAndStepPositions, kTestGravity,
-//          RunTestStep, ToFieldWords
+//          RunTestStep, ToFieldWords, ApplyCountPassResults, ApplyCommittedCountPass
 // Uses:    CPU-only guard (base/cpu_only.h), Mat3, Vec3, RunOn, ParticleSizeLevel, ParticleFields
 // (particles/particle_fields.h),
 //          MaterialParticlesSettings, Particles (particles/particles.h), NewParticles (particles/add_particles.h),
@@ -60,6 +60,7 @@
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/particles/add_particles.h"
+#include "fluidity/particles/adjust_particle_count.h"
 #include "fluidity/particles/group_particles_by_block.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles.h"
@@ -270,6 +271,24 @@ std::expected<void, ParticlesFailure> RunTestStep(
     const grid::StaggeredGrid& grid,
     const GroupingSettings& grouping_settings,
     double step_duration
+);
+
+// Adds the result of one call of AdjustParticleCount to the totals of a pass: every count is added, and so is every
+// energy, in the order of the calls. When at most two blocks of the whole pass have a non-zero energy partial, the sum
+// is the energy of one call over all blocks, to the bit: zeros add exactly and a sum of two numbers has one rounding.
+void ApplyCountPassResults(AdjustParticleCountResult& total, const AdjustParticleCountResult& call);
+
+// Runs one committed resize pass of the count rule: BuildTry; GroupParticlesByBlock for `grid`; AdjustParticleCount for
+// each of `ranges` in the order given; GroupParticlesByBlock again, which places what waits and drops what a split or
+// merge replaced; CommitTry at `time`. Returns the results of the calls added by ApplyCountPassResults.
+// Requires: `particles` live on `grid`'s processor, which is the CPU; `ranges` are disjoint ranges in block order.
+// Fails: the failure of the first call that fails: BuildTry, GroupParticlesByBlock, AdjustParticleCount, CommitTry. A
+//   try that fails is dropped, as CommitTry or its destructor does.
+std::expected<AdjustParticleCountResult, ParticlesFailure> ApplyCommittedCountPass(
+    Particles& particles,
+    const grid::StaggeredGrid& grid,
+    std::span<const grid::CellBlockRange> ranges,
+    double time
 );
 
 }  // namespace fluidity::particles

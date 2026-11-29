@@ -2,30 +2,36 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "fluidity/base/buffer.h"
+#include "fluidity/base/mat3.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/particles/add_particles.h"
+#include "fluidity/particles/adjust_particle_count.h"
 #include "fluidity/particles/group_particles_by_block.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles.h"
 #include "fluidity/particles/particles_error.h"
+#include "fluidity/particles/particles_snapshot.h"
 #include "fluidity/particles/particles_storage.h"
 #include "fluidity/particles/remove_particles.h"
 #include "fluidity/particles/testing/newest_values_model.h"
 #include "fluidity/particles/testing/particles_support.h"
+#include "fluidity/particles/testing/snapshot_support.h"
 
 namespace fluidity::particles {
 namespace {
@@ -1037,6 +1043,115 @@ TEST(RunTestStep, TwoSteps_FallWithGravityWhetherOrNotTheyRegroup) {
           << limit << " " << id;
     }
   }
+}
+
+// A try that added, removed, split, merged, grouped and changed every field of a material is rejected: the committed
+// particles, the next id and the versions are as before BuildTry, and the next try starts from them.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(RejectTry, AfterEveryKindOfChange_ChangesNothing) {
+  const auto centre_split = BuildCentreSplitGrid(kVersion, RunOn::kCpu);
+  ASSERT_TRUE(centre_split.has_value());
+  const grid::StaggeredGrid& grid = centre_split->grid;
+  const std::array<MaterialParticlesSettings, 1> materials = {BuildSixMaterials()[0]};
+  std::expected<TestParticles, ParticlesFailure> built =
+      BuildTestParticles(materials, kMaxAddedPerTry, kTestGridCellBlocks);
+  ASSERT_TRUE(built.has_value());
+  Particles& particles = built->particles;
+  // Committed: the split parent (too large in its cell, id 1), eight particles of size level 2 around {3.25,...} in one
+  // cell of size level 1 (ids 2 to 9, which merge), and one more (id 10) that the try removes.
+  std::vector<TestParticle> committed = BuildSplitParent();
+  for (unsigned index = 0; index < 8U; ++index) {
+    committed.push_back({
+        .position =
+            {
+                .x = 3.25 + ((index & 1U) != 0 ? 0.0625 : -0.0625),
+                .y = 3.25 + ((index & 2U) != 0 ? 0.0625 : -0.0625),
+                .z = 3.25 + ((index & 4U) != 0 ? 0.0625 : -0.0625),
+            },
+        .size_level = ParticleSizeLevel{2},
+        .mass = 0.125,
+        .rest_volume = 0.015625,
+        .volume_ratio = 1,
+        .velocity = {.x = 0.5, .y = 0, .z = 0},
+        .flags = kCarriesFittedChange,
+    });
+  }
+  committed.push_back({
+      .position = {.x = 0.5, .y = 0.5, .z = 0.5},
+      .size_level = ParticleSizeLevel{0},
+      .mass = 2,
+      .rest_volume = 1,
+      .volume_ratio = 1,
+      .flags = kCarriesFittedChange,
+  });
+  {
+    std::expected<ParticlesTry, ParticlesFailure> first = BuildTry(particles);
+    ASSERT_TRUE(first.has_value());
+    const NewParticlesArrays arrays = BuildNewParticlesArrays(committed);
+    ASSERT_TRUE(AddParticles(*first, 0, arrays.ToNewParticles(), AddReason::kFromSource).has_value());
+    ASSERT_TRUE(GroupParticlesByBlock(*first, grid).has_value());
+    ASSERT_TRUE(CommitTry(particles, std::move(*first), 0.5).has_value());
+  }
+  const std::expected<ParticlesSnapshot, ParticlesFailure> before = ReadSnapshot(particles, SnapshotFields{});
+  ASSERT_TRUE(before.has_value());
+
+  {
+    std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(particles);
+    ASSERT_TRUE(particles_try.has_value());
+    // Add one particle and remove the one of id 10; the grouping brings in the first and drops the second.
+    const NewParticlesArrays added = BuildNewParticlesArrays(std::span<const TestParticle>(committed).last(1));
+    ASSERT_TRUE(AddParticles(*particles_try, 0, added.ToNewParticles(), AddReason::kFromSource).has_value());
+    const std::expected<ParticleFields, ParticlesFailure> grouped_fields =
+        BuildFieldsToRead(*particles_try, 0, grid.all_blocks());
+    ASSERT_TRUE(grouped_fields.has_value());
+    // The particle of id 10 is where the committed grouping put it.
+    const std::uint64_t* const removed_id =
+        std::find(grouped_fields->id, grouped_fields->id + grouped_fields->particle_count, std::uint64_t{10});
+    const std::array<std::size_t, 1> removed = {static_cast<std::size_t>(removed_id - grouped_fields->id)};
+    ASSERT_TRUE(RemoveParticles(*particles_try, 0, removed, RemoveReason::kLeftDomain).has_value());
+    ASSERT_TRUE(GroupParticlesByBlock(*particles_try, grid).has_value());
+    // The count rule splits the parent and merges the eight.
+    const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
+        AdjustParticleCount(*particles_try, grid, grid.all_blocks());
+    ASSERT_TRUE(adjusted.has_value());
+    EXPECT_EQ(adjusted->split_count, 1U);
+    EXPECT_EQ(adjusted->merged_group_count, 1U);
+    ASSERT_TRUE(GroupParticlesByBlock(*particles_try, grid).has_value());
+    // Every array a stage may change.
+    const std::expected<ParticleFieldsToChange, ParticlesFailure> to_change = BuildFieldsToChange(
+        *particles_try,
+        0,
+        grid.all_blocks(),
+        ToFieldList({
+            Field::kPosition,
+            Field::kVelocityForNextStep,
+            Field::kVelocityForThisStep,
+            Field::kFittedVelocityChange,
+            Field::kVolumeRatio,
+            Field::kFlags,
+        })
+    );
+    ASSERT_TRUE(to_change.has_value());
+    for (std::size_t index = 0; index < to_change->particle_count; ++index) {
+      to_change->position.write[index] = {.x = 1, .y = 2, .z = 3};
+      to_change->velocity.for_next_step.write[index] = {.x = 4, .y = 5, .z = 6};
+      to_change->velocity.for_this_step.write[index] = {.x = 7, .y = 8, .z = 9};
+      to_change->fitted_velocity_change.write[index] = Mat3{};
+      to_change->volume_ratio.write[index] = 0.25;
+      to_change->flags.write[index] = kHasOwnMotion;
+    }
+    EXPECT_GT(particles_try->particle_count(0), 0U);
+    RejectTry(particles, std::move(*particles_try));
+  }
+  const std::expected<ParticlesSnapshot, ParticlesFailure> after = ReadSnapshot(particles, SnapshotFields{});
+  ASSERT_TRUE(after.has_value());
+  EXPECT_EQ(FindFirstSnapshotDifference(*before, *after), std::string{});
+  EXPECT_EQ(after->next_particle_id, before->next_particle_id);
+  EXPECT_EQ(after->state_version, before->state_version);
+  // The next try starts from the committed ids.
+  std::expected<ParticlesTry, ParticlesFailure> next = BuildTry(particles);
+  ASSERT_TRUE(next.has_value());
+  EXPECT_EQ(ParticlesTryAccess::State(*next).next_particle_id, before->next_particle_id);
 }
 
 }  // namespace

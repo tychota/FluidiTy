@@ -3,10 +3,13 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "fluidity/base/mat3.h"
 #include "fluidity/base/vec3.h"
+#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/split_and_merge_math.h"
@@ -187,6 +190,112 @@ TEST(ComputeDescendant, DrawnParents_KeepTheirAmounts) {
     EXPECT_NEAR(first_moment.x, parent.mass * parent.position.x, 1e-13 * parent.mass * 5);
     EXPECT_NEAR(energy, parent_energy, 1e-13 * parent_energy);
   }
+}
+
+// A run of particles with the arrays the chunk visit reads.
+struct TestRun {
+  std::vector<ParticleSizeLevel> size_level;
+  std::vector<std::uint8_t> flags;
+  std::vector<contact::PlateSide> plate_side;
+
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): a size level, flags and a plate id, as the arrays go.
+  void Add(int size_level_value, std::uint8_t flags_value, std::uint32_t plate_id) {
+    size_level.push_back(ParticleSizeLevel{static_cast<std::uint8_t>(size_level_value)});
+    flags.push_back(flags_value);
+    plate_side.push_back({.plate_id = plate_id, .side = contact::SolidSide::kAlongNormal});
+  }
+
+  [[nodiscard]] CellRun ToCellRun() const {
+    return {
+        .size_level = size_level.data(),
+        .flags = flags.data(),
+        .plate_side = plate_side.data(),
+        .particle_count = static_cast<std::uint32_t>(size_level.size()),
+    };
+  }
+};
+
+// Eleven too small particles of one class, in ids order: the first eight are chunk 0, the other three chunk 1.
+TEST(ComputeCellChunks, ElevenOfOneClass_AreEightAndThree) {
+  TestRun run;
+  for (int particle = 0; particle < 11; ++particle) {
+    run.Add(1, kCarriesFittedChange, 4);
+  }
+  std::vector<std::uint32_t> chunk_number(11, 99);
+  const std::uint32_t chunk_count = ComputeCellChunks(run.ToCellRun(), grid::SizeLevel{0}, chunk_number.data());
+  EXPECT_EQ(chunk_count, 2U);
+  EXPECT_EQ(chunk_number, (std::vector<std::uint32_t>{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1}));
+}
+
+// Eleven too small particles of two classes (two plate sides) in one cell: the classes come in the order of their first
+// member, each is cut into runs of eight in run order, and the chunks are numbered class by class.
+TEST(ComputeCellChunks, ElevenOfTwoClasses_AreNumberedClassByClass) {
+  // Run positions 0 to 10 are ids 1 to 11. Plate 7 holds positions 0, 2, 3, 5 to 10 (nine particles); plate 8 holds
+  // positions 1 and 4. Plate 7 is first because its first member comes first.
+  const std::array<std::uint32_t, 11> plates = {7, 8, 7, 7, 8, 7, 7, 7, 7, 7, 7};
+  TestRun run;
+  for (const std::uint32_t plate : plates) {
+    run.Add(1, kCarriesFittedChange, plate);
+  }
+  std::vector<std::uint32_t> chunk_number(11, 99);
+  const std::uint32_t chunk_count = ComputeCellChunks(run.ToCellRun(), grid::SizeLevel{0}, chunk_number.data());
+  EXPECT_EQ(chunk_count, 3U);
+  // Plate 7: the first eight of its nine particles are chunk 0, the ninth (position 10) chunk 1. Plate 8: chunk 2.
+  EXPECT_EQ(chunk_number, (std::vector<std::uint32_t>{0, 2, 0, 0, 2, 0, 0, 0, 0, 0, 1}));
+}
+
+TEST(ComputeCellChunks, DifferentFlagsOrSizeLevels_AreOtherClasses) {
+  TestRun run;
+  run.Add(1, kCarriesFittedChange, 1);
+  run.Add(1, 0, 1);
+  run.Add(2, kCarriesFittedChange, 1);
+  run.Add(1, kCarriesFittedChange, 1);
+  std::vector<std::uint32_t> chunk_number(4, 99);
+  const std::uint32_t chunk_count = ComputeCellChunks(run.ToCellRun(), grid::SizeLevel{0}, chunk_number.data());
+  EXPECT_EQ(chunk_count, 3U);
+  EXPECT_EQ(chunk_number, (std::vector<std::uint32_t>{0, 1, 2, 0}));
+}
+
+TEST(ComputeCellChunks, ParticlesAtOrBelowTheCellSizeLevel_AreInNoChunk) {
+  TestRun run;
+  run.Add(2, kCarriesFittedChange, 1);  // The size level of the cell: matches.
+  run.Add(1, kCarriesFittedChange, 1);  // Too large.
+  run.Add(3, kCarriesFittedChange, 1);  // Too small.
+  std::vector<std::uint32_t> chunk_number(3, 99);
+  const std::uint32_t chunk_count = ComputeCellChunks(run.ToCellRun(), grid::SizeLevel{2}, chunk_number.data());
+  EXPECT_EQ(chunk_count, 1U);
+  EXPECT_EQ(chunk_number, (std::vector<std::uint32_t>{kNoChunk, kNoChunk, 0}));
+}
+
+TEST(ComputeCellChunks, NoPlateSideArray_MeansOnePlateSide) {
+  TestRun run;
+  run.Add(1, 0, 1);
+  run.Add(1, 0, 2);  // Another plate side, but the material carries none, so it is ignored.
+  CellRun cell_run = run.ToCellRun();
+  cell_run.plate_side = nullptr;
+  std::vector<std::uint32_t> chunk_number(2, 99);
+  EXPECT_EQ(ComputeCellChunks(cell_run, grid::SizeLevel{0}, chunk_number.data()), 1U);
+  EXPECT_EQ(chunk_number, (std::vector<std::uint32_t>{0, 0}));
+}
+
+TEST(ComputeCellChunks, EmptyRun_HasNoChunk) {
+  const CellRun run = {.size_level = nullptr, .flags = nullptr, .plate_side = nullptr, .particle_count = 0};
+  EXPECT_EQ(ComputeCellChunks(run, grid::SizeLevel{0}, nullptr), 0U);
+}
+
+TEST(ComputeIncreasedWaitPasses, AddsOneAndSaturatesAt255) {
+  EXPECT_EQ(ComputeIncreasedWaitPasses(0), 1U);
+  EXPECT_EQ(ComputeIncreasedWaitPasses(15), 16U);
+  EXPECT_EQ(ComputeIncreasedWaitPasses(254), 255U);
+  EXPECT_EQ(ComputeIncreasedWaitPasses(255), 255U);
+}
+
+TEST(ComputeIsMergeDue, EightAtOnce_TwoToSevenAtTheMaximum) {
+  EXPECT_TRUE(ComputeIsMergeDue(8, 1, 16));
+  EXPECT_FALSE(ComputeIsMergeDue(7, 15, 16));
+  EXPECT_TRUE(ComputeIsMergeDue(7, 16, 16));
+  EXPECT_TRUE(ComputeIsMergeDue(2, 255, 16));
+  EXPECT_FALSE(ComputeIsMergeDue(2, 1, 16));
 }
 
 }  // namespace
