@@ -1,8 +1,11 @@
 fluidity_add_headers(
   add_particles.h
+  check_particles_gpu.h
+  compute_amounts_gpu.h
   group_particles_by_block.h
   group_particles_by_block_steps.h
   material_arrays.h
+  particle_checks_steps.h
   particle_fields.h
   particle_memory_estimate.h
   particles.h
@@ -17,12 +20,16 @@ target_sources(
   fluidity
   PRIVATE
     add_particles_cpu.cc
+    check_particles_cpu.cc
+    compute_amounts_cpu.cc
     group_particles_by_block_cpu.cc
     particle_memory_estimate.cc
     particles_cpu.cc
     particles_error_message.cc
     particles_try_cpu.cc
 )
+
+fluidity_add_gpu_sources(check_particles_gpu.cu compute_amounts_gpu.cu)
 
 fluidity_add_test(
   add_particles_test SOURCES add_particles.test.cc LABEL cpu LINKS fluidity_particles_test_support
@@ -37,6 +44,7 @@ fluidity_add_test(
   particles_try_test SOURCES particles_try.test.cc LABEL cpu LINKS fluidity_particles_test_support
 )
 
+fluidity_add_test(particle_checks_steps_test SOURCES particle_checks_steps.test.cc LABEL cpu LINKS fluidity_grid_testing)
 fluidity_add_test(particle_fields_test SOURCES particle_fields.test.cc LABEL cpu)
 fluidity_add_test(particles_error_test SOURCES particles_error.test.cc LABEL cpu)
 fluidity_add_test(particles_shared_gpu_compile_test SOURCES particles.shared.gpu_compile.test.cu LABEL no_gpu)
@@ -56,6 +64,13 @@ fluidity_add_test(
 fluidity_add_test(
   particles_test SOURCES particles.test.cc LABEL cpu LINKS fluidity_particles_test_support
 )
+fluidity_add_test(
+  particles_check_particles_test
+  SOURCES particles.check_particles.test.cc
+  LABEL cpu
+  LINKS fluidity_particles_test_support
+)
+fluidity_add_test(particles_compute_amounts_test SOURCES particles.compute_amounts.test.cc LABEL cpu)
 fluidity_add_test(particles_no_gpu_test SOURCES particles.no_gpu.test.cc LABEL no_gpu)
 
 fluidity_add_test(

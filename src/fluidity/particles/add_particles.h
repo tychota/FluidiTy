@@ -20,7 +20,7 @@
 //          ParticleAmounts (particles/particle_fields.h), ParticlesTry (particles/particles_try.h), ParticlesFailure
 //          (particles/particles_error.h)
 // Implementation uses: ParticlesStorage (particles/particles_storage.h), WriteBuffer (base/buffer.h),
-//          kFractionSumTolerance (particles/particles.h)
+//          kFractionSumTolerance (particles/particle_fields.h)
 // Used by: the AddNewParticles stage, the split and merge of a resize, the gas marker upkeep, and the tests of the
 //          particles module
 // Read:    docs/method-paper/fluidity-method.typ <sec-particles>

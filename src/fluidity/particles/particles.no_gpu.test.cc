@@ -10,6 +10,7 @@
 #include "fluidity/base/buffer.h"
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
+#include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles_error.h"
 
 namespace fluidity::particles {
@@ -31,6 +32,22 @@ TEST(BuildParticles, OnGpuWithoutAGpu_IsRunOnCallFailed) {
   ASSERT_FALSE(particles.has_value());
   EXPECT_EQ(particles.error().error, ParticlesError::kRunOnCallFailed);
   EXPECT_EQ(run_memory->handed_out_bytes(), 0U);
+}
+
+// The check of the processor comes before any GPU memory is asked for, so a machine without a GPU says
+// kRunOnCallFailed, not kOutOfMemory, and leaves the caller's partials as they were.
+TEST(ComputeAmounts, OnGpuWithoutAGpu_IsRunOnCallFailed) {
+  const ParticleFields fields = {.cell_blocks = {.first_block = 0, .block_count = 2}, .run_on = RunOn::kGpu};
+  const std::expected<ParticleAmounts, ParticlesFailure> amounts = ComputeAmounts(fields);
+  ASSERT_FALSE(amounts.has_value());
+  EXPECT_EQ(amounts.error().error, ParticlesError::kRunOnCallFailed);
+
+  std::array<ParticleAmounts, 2> per_block = {ParticleAmounts{.mass = 7}, ParticleAmounts{.mass = 8}};
+  const std::expected<void, ParticlesFailure> result = ComputeAmountsPerBlock(fields, per_block);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, ParticlesError::kRunOnCallFailed);
+  EXPECT_EQ(per_block[0].mass, 7.0);
+  EXPECT_EQ(per_block[1].mass, 8.0);
 }
 
 }  // namespace

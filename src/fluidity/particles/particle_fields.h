@@ -14,7 +14,7 @@
 //   particle size  follows the cell: eight particles of size level l fill one cell of size level l
 // Owns:    kMaxIngredientCount, kCarriesFittedChange, kHasOwnMotion, ParticleSizeLevel, ToSizeLevel,
 //          ToParticleSizeLevel, ComputeSmallerSizeLevel, ComputeBiggerSizeLevel, ParticleFields, ArrayToChange, Field,
-//          FieldList, ToFieldList, HasField, ParticleFieldsToChange, ParticleAmounts
+//          FieldList, ToFieldList, HasField, ParticleFieldsToChange, ParticleAmounts, kFractionSumTolerance
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), Vec3, Mat3, RunOn, PerParticleVelocity, PlateSide
 //          (contact/solid_shapes.h), CellBlockRange and SizeLevel (grid/grid_ids.h)
 // Used by: every particles function that reads or changes particle arrays, and the transfer and step modules
@@ -42,6 +42,10 @@ inline constexpr std::uint32_t kMaxIngredientCount = 8;  // Limit per material. 
 // Bits of the per-particle flags byte.
 inline constexpr std::uint8_t kCarriesFittedChange = 1;  // Off: fitted_velocity_change is ignored.
 inline constexpr std::uint8_t kHasOwnMotion = 2;  // Off until the particle has been through one GridToParticles.
+
+// The most the fractions of one particle may differ from 1 in their sum. No unit. 8 ingredients, a few rounding steps
+// each. CheckParticles uses it.
+inline constexpr double kFractionSumTolerance = 1e-12;
 
 // How big a particle is, as a step on the same ladder as the grid's cell sizes: eight particles of size level l fill
 // one cell of size level l. 0 is the biggest; each step halves the width. A type of its own, because the size level

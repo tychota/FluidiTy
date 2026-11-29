@@ -136,8 +136,10 @@ struct ParticlesStorage {
   std::vector<MaterialStorage> arrays;  // One for each material.
   std::optional<OrderBuffers> order_buffers;
   std::optional<SumBuffers> sum_buffers;
-  Buffer<std::uint64_t> lowest_failing_id;  // One entry.
-  Buffer<ParticlesFailure> run_on_failure;  // One entry.
+  // One entry each. The record that CheckParticles writes on the GPU, through a const Particles: mutable, since the
+  // check changes no value of the particles.
+  mutable Buffer<std::uint64_t> lowest_failing_id;
+  mutable Buffer<ParticlesFailure> run_on_failure;
 };
 
 // What a try has done to one material so far.

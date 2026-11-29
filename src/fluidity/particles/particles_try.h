@@ -27,7 +27,8 @@
 // Words:
 //   newest value  the value a read of the try sees: for each cell block, the try buffer's value of an array the try
 //                 wrote for that block, else the committed one
-// Owns:    ParticlesTry, BuildTry, BuildFieldsToRead (of a try), BuildFieldsToChange, CommitTry, RejectTry
+// Owns:    ParticlesTry, BuildTry, BuildFieldsToRead (of a try), BuildFieldsToChange, CommitTry, RejectTry,
+//          CheckParticles (of a try)
 // Uses:    CPU-only guard (base/cpu_only.h), Particles (particles/particles.h), ParticleFields
 //          (particles/particle_fields.h), ParticlesFailure (particles/particles_error.h), CellBlockRange
 //          (grid/grid_ids.h)
@@ -152,6 +153,19 @@ std::expected<ParticleFieldsToChange, ParticlesFailure> BuildFieldsToChange(
     grid::CellBlockRange cell_blocks,
     FieldList fields
 );
+
+// CheckParticles of particles.h, on the newest values of the try (stage CheckStep): the same rules, over the try's
+// grouping, and for an array a stage wrote for some blocks only, the newest value of each block.
+//
+// Method: BuildFieldsToRead of the try for each material and the range, then the items of CheckParticles of the
+//   particles. Nothing in the try or the committed values changes.
+// Example: a stage that wrote a NaN into one velocity of the try gives kBadInput with that particle's id, while
+//   CheckParticles of the committed particles still passes.
+// Fails: as CheckParticles of the particles, with the range checked against the try's grouping, and the failures of
+//   BuildFieldsToRead of the try.
+// Read: docs/method-paper/fluidity-method.typ <sec-particle-checks>
+std::expected<void, ParticlesFailure>
+CheckParticles(const ParticlesTry& particles_try, grid::CellBlockRange cell_blocks);
 
 // The try's values become the committed values. Sets time, adds one to state_version, and, when the try grouped, adds
 // one to grouping_version and takes the try's counts, grid version and block count. Copies no array: for each array the

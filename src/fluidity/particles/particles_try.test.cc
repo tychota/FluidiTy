@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -909,6 +910,47 @@ TEST(BuildMergeWaitPassesToChange, MaterialThatKeepsItsCount_IsWrongFields) {
       BuildMergeWaitPassesToChange(*particles_try, 0, {.first_block = 0, .block_count = 0});
   ASSERT_FALSE(passes.has_value());
   EXPECT_EQ(passes.error().error, ParticlesError::kWrongFields);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(CheckParticles, OnTry_SeesNewestValues) {
+  GroupedSix grouped = BuildGroupedSix();
+  const grid::CellBlockRange all_blocks = grouped.test_grid.grid.all_blocks();
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(grouped.test_particles.particles);
+  ASSERT_TRUE(particles_try.has_value());
+  // A stage writes block 2 only (the particles 4 and 5, the ids 3 and 5) and puts a NaN in the velocity of the last.
+  const std::expected<ParticleFieldsToChange, ParticlesFailure> to_change = BuildFieldsToChange(
+      *particles_try,
+      0,
+      {.first_block = 2, .block_count = 1},
+      ToFieldList({Field::kVelocityForNextStep})
+  );
+  ASSERT_TRUE(to_change.has_value());
+  const ArrayToChange<Vec3>& velocity = to_change->velocity.for_next_step;
+  for (const std::size_t particle : {std::size_t{4}, std::size_t{5}}) {
+    velocity.write[particle] = velocity.read[particle];
+  }
+  velocity.write[5].y = std::nan("");
+
+  EXPECT_TRUE(CheckParticles(grouped.test_particles.particles, all_blocks).has_value());
+  EXPECT_TRUE(CheckParticles(*particles_try, {.first_block = 0, .block_count = 2}).has_value());
+  const std::expected<void, ParticlesFailure> on_try = CheckParticles(*particles_try, all_blocks);
+  ASSERT_FALSE(on_try.has_value());
+  EXPECT_EQ(on_try.error().error, ParticlesError::kBadInput);
+  EXPECT_EQ(on_try.error().material_index, 0U);
+  EXPECT_EQ(on_try.error().particle_id, 5U);
+  EXPECT_TRUE(std::isnan(on_try.error().magnitude));
+  EXPECT_TRUE(CheckParticles(grouped.test_particles.particles, all_blocks).has_value());
+}
+
+TEST(CheckParticles, OnTryWithABadRange_IsBadInput) {
+  GroupedSix grouped = BuildGroupedSix();
+  const std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(grouped.test_particles.particles);
+  ASSERT_TRUE(particles_try.has_value());
+  const std::expected<void, ParticlesFailure> result =
+      CheckParticles(*particles_try, {.first_block = 1, .block_count = 3});
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, ParticlesError::kBadInput);
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.

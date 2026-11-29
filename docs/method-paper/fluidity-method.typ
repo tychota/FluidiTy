@@ -3731,6 +3731,32 @@ next step removes it in its stage 1, beside the outlet and gas-marker removals, 
     stage 2.],
 ) <fig-particle-add-remove-order>
 
+== Checking values and summing amounts <sec-particle-checks>
+
+*Checking.* `CheckParticles` reads the newest values of a range of cell blocks, for the committed particles or for a
+try, and fails with `kBadInput` at the first rule a particle breaks. The rules, in this order: position, position when
+grouped and both velocities are finite; the fitted velocity change is finite when the particle's
+`kCarriesFittedChange` flag is set, since it is ignored otherwise; mass, rest volume and volume ratio are finite and
+above 0; the size level is below `kMaxSizeLevels`; the ingredient fractions are finite, at least 0, and sum to 1 within
+`kFractionSumTolerance` (1e-12); the springy deformation and the permanent volume change are finite when the material
+carries them. A last rule concerns the order: inside one cell place the ids ascend. The work is one item for each cell
+place of the range, so on the GPU one thread. Of all the particles that fail, the failure names the one with the lowest
+id, whatever the order of the threads: the GPU offers each failing id to one 64-bit entry with an integer minimum (no
+floating-point atomic), and then the thread that holds that id writes its failure into a one-entry record, which the
+CPU reads back. The magnitude is the offending value: a NaN for a value that is not a number, the sum for fractions that
+do not sum to 1, the earlier id for an id out of order. With several materials the first material that has a failing
+particle is reported.
+
+*Summing.* `ComputeAmounts` adds the mass, the rest volume, the current volume (`volume_ratio * rest_volume`) and the
+momentum (`mass * velocity.for_next_step` on each axis) in two steps. For each cell block, one partial: a running sum
+over the block's particles in grouped order. Then the tree sum of @sec-fixed-order-sums over the partials in block
+order, once for each amount. The partials are made by one thread for each block on the GPU, into memory that the call
+holds and frees; the tree sum runs on the CPU for both processors, so the two give the same bits unless a value is NaN.
+`ComputeAmountsPerBlock` gives the partials, so that a caller that sees the grid in several ranges can tree-sum over the
+whole grid and get the bytes that one range over the whole grid gives. A running sum over all particles would not:
+four blocks of one particle each, with the masses 1e16, 1, −1e16 and 1 kg, sum to 0 by the tree and to 1 by a running
+sum.
+
 == Snapshots and loaded groups <sec-particle-copies>
 
 *Snapshots.* A full snapshot, the saved state, holds every carried array and `position_when_grouped`. The committed

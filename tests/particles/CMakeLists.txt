@@ -1,4 +1,29 @@
 fluidity_add_test(
+  amounts_in_every_range_cut_functional_test
+  SOURCES
+  amounts_in_every_range_cut.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_particles_test_support
+)
+
+fluidity_add_test(
+  amounts_on_gpu_test
+  SOURCES
+  amounts_on_gpu.test.cc
+  LABEL
+  gpu
+  TIER
+  functional
+  LINKS
+  fluidity_base_testing
+  fluidity_particles_test_support
+)
+
+fluidity_add_test(
   formulas_main_comparison_functional_test
   SOURCES
   formulas_main_comparison.test.cc

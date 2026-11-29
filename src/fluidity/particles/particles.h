@@ -20,7 +20,7 @@
 //   limit            max_particle_count, max_added_per_try and max_cell_blocks: the sizes the arrays are built at
 //   waiting list     particles that were given an id and have no index yet
 // Owns:    MaterialParticlesSettings, ParticlesSettings, Particles, BuildParticles, ApplyParticleLimits,
-//          BuildFieldsToRead, kFractionSumTolerance
+//          BuildFieldsToRead, CheckParticles, ComputeAmounts, ComputeAmountsPerBlock
 // Uses:    CPU-only guard (base/cpu_only.h), CpuMemory (base/buffer.h), RunMemory (base/run_memory.h), RunOn
 //          (base/run_on.h), CountRule, ExtraFields and ParticlesFailure (particles/particles_error.h), ParticleFields
 //          (particles/particle_fields.h), CellBlockRange and GridVersion (grid/grid_ids.h)
@@ -184,8 +184,66 @@ std::expected<void, ParticlesFailure> ApplyParticleLimits(
 std::expected<ParticleFields, ParticlesFailure>
 BuildFieldsToRead(const Particles& particles, std::size_t material_index, grid::CellBlockRange cell_blocks);
 
-// The most the fractions of one particle may differ from 1 in their sum. No unit. 8 ingredients, a few rounding steps
-// each. CheckParticles uses it.
-inline constexpr double kFractionSumTolerance = 1e-12;
+// Checks every committed value of the given cell blocks, for every material: finite where a value is a number, above 0
+// where it must be (mass, rest volume, volume ratio), a size level below grid::kMaxSizeLevels, ingredient fractions
+// that are finite, at least 0 and sum to 1 within kFractionSumTolerance, and ids that ascend inside each cell place.
+//
+// Method: BuildFieldsToRead of each material for the range, then one item for each cell place of the range
+//   (particles/particle_checks_steps.h): on the CPU a loop over the cell places, on the GPU one thread each. The rules
+//   of one particle are applied in a fixed order and the first that fails is reported. Of every particle that fails,
+//   in any material, the answer is the one of the first material that has a failing particle and, in it, of the
+//   particle with the lowest id, so it does not depend on the order of the threads. The GPU finds that id with an
+//   integer minimum into the one entry buffer of the storage (no floating-point atomic) and writes the failure of
+//   that particle into the other, which the CPU reads back. Nothing is changed in the particles' committed values.
+// Order: materials in the order of the settings; inside one, the lowest id.
+// Example: three particles of ids 4, 7 and 9 in one cell place, with the NaN in the mass of ids 7 and 9, report id 7
+//   with a magnitude that is NaN.
+// Requires: the ids of one material are different.
+// Fails: kBadInput          a value breaks a rule above: material_index, particle_id the lowest failing id of that
+//                           material, magnitude the offending value (a NaN for a value that is not a number; for an id
+//                           out of order, the id before it); or the range is not inside the blocks of the committed
+//                           grouping, or it is empty while the grouping has a block (magnitude the block count)
+//        kRunOnCallFailed   a read of the grouping tables, a GPU function or a copy of the check failed
+//        kInternalFault     a read failed in a way no call produces
+// Read: docs/method-paper/fluidity-method.typ <sec-particle-checks>
+std::expected<void, ParticlesFailure> CheckParticles(const Particles& particles, grid::CellBlockRange cell_blocks);
+
+// Sums over the cell blocks of `fields`: one partial for each block (the particles of the block in grouped order), then
+// math::TreeSum over the block partials in block order, once for each of mass, rest_volume, current_volume and the
+// three axes of momentum. The result for a run of blocks is the same whether the run was loaded in one piece or in
+// batches. Chooses the processor from fields.run_on.
+//
+// Method: the partials are ComputeBlockAmountsAt of each block (particles/particle_checks_steps.h): on the CPU a loop,
+//   on the GPU one thread for each block into one GpuArray of one ParticleAmounts for each block, held for this call
+//   only and read back. The tree sum runs on the CPU for both processors, so the result has the same bits on both,
+//   unless a value is NaN, whose bits IEEE 754 leaves open. A NaN is never a failure signal: it is summed like any
+//   value. One form: it takes no buffers, because its callers pass fields of particles of any owner; a
+//   caller that must not allocate on the CPU uses ComputeAmountsPerBlock.
+// Units: kg, m3, kg m/s.
+// Example: four particles of mass 1e16, 1, -1e16 and 1 kg on four blocks sum to mass 0 kg: the tree adds (1e16 + 1) and
+//   (-1e16 + 1), a running sum over the particles would give 1.
+// Requires: `fields` holds the arrays mass, rest_volume, volume_ratio and velocity.for_next_step and group_begin of
+//   its range, on the processor run_on names, unless its range has no block.
+// Fails: kOutOfMemory      the GPU path's one-call GpuArray could not be built (magnitude the bytes asked)
+//        kRunOnCallFailed  fields.run_on is kGpu and CheckCanRunOn failed, or a GPU function or the copy of the
+//                          partials failed
+// Read: docs/method-paper/fluidity-method.typ <sec-particle-checks>
+std::expected<ParticleAmounts, ParticlesFailure> ComputeAmounts(const ParticleFields& fields);
+
+// The block partials of ComputeAmounts, one for each block of fields.cell_blocks in block order, so that a caller that
+// sees the grid in several ranges can tree-sum over the whole grid. Written to per_block[block - first block].
+//
+// Method: as ComputeAmounts up to the partials. On the GPU the partials are read back into `per_block` by one copy,
+//   after the GPU function has ended.
+// Example: a range of two blocks with one particle of mass 2 kg and one of 3 kg gives per_block {2, 3} in mass.
+// Requires: as ComputeAmounts.
+// Fails: kBadInput          per_block.size() is not fields.cell_blocks.block_count (magnitude the size given)
+//        kOutOfMemory       as ComputeAmounts
+//        kRunOnCallFailed   as ComputeAmounts
+//        On failure per_block is unchanged, except after a failed final copy of the GPU path, which leaves it as the
+//        copy did.
+// Read: docs/method-paper/fluidity-method.typ <sec-particle-checks>
+std::expected<void, ParticlesFailure>
+ComputeAmountsPerBlock(const ParticleFields& fields, std::span<ParticleAmounts> per_block);
 
 }  // namespace fluidity::particles
