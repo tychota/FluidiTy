@@ -113,17 +113,18 @@ struct AdjustParticleCountResult {
 //   descendants minus that of the parent, then minus the kinetic_energy_lost of its merges in chunk order, and then
 //   math::TreeSumOf over the block partials in block order; the partial of a block adds the materials in order,
 //   each its splits then its merges. Integer counts are sums over blocks.
-//   Across range cuts the arrays, ids and counts are equal bytes; the energies are equal within the floating-point
-//   tolerance of the Global Constraints, since each call tree-sums its own blocks and the caller adds the calls.
+//   Across range cuts the arrays, ids and counts are equal bytes; the energies are equal within the float
+//   tolerance, |a - b| <= floor + 1e-13 max(|a|, |b|), since each call tree-sums its own blocks and the caller adds
+//   the calls; the cut test takes as floor 1e-13 times the largest energy of its case.
 // Units: J for the energies.
 // Order: new particles are in id order in the waiting list (see Places and ids); blocks in block order.
 // Example: see the file header.
 // Requires: GroupParticlesByBlock ran in this same try for `grid` (its grid version) and no stage moved, added or
 //   removed a particle since; `grid` and the particles are on the CPU. A grouping that an earlier try committed does
 //   not do: particles may have moved since, so group again first. A block is adjusted once between two groupings: the
-//   try keeps a byte for every block, set by this call for its range and cleared by each successful grouping. Calls
-//   may follow each other over other blocks (a range cut into pieces), but a call over a block already adjusted is
-//   stale, whatever the first call did there.
+//   try keeps a byte for every block, set by a successful call for its range and cleared by each successful grouping.
+//   Calls may follow each other over other blocks (a range cut into pieces), but a call over a block already adjusted
+//   is stale, whatever the first call did there.
 // Fails: kBadInput          `grid` is not on the CPU, or `cell_blocks` is not inside the blocks of the try's grouping,
 //                           or is empty while the grouping has a block (A116)
 //        kGroupingStale     this try did not group (the grouping is an earlier try's), or it grouped for another grid
@@ -139,9 +140,10 @@ struct AdjustParticleCountResult {
 //        kRunOnCallFailed   the particles are on the GPU
 //        kInternalFault, kOutOfMemory  a read of the arrays, the removal marks or the prefix sum failed in a way no
 //                           call produces, or the memory of the prefix sum could not be had (magnitude the bytes
-//                           asked)
+//                           asked); kInternalFault also when the try's adjusted-block array does not have one byte
+//                           per block of the grouping, which no call produces
 //        On failure the try is unchanged: nothing waits that did not before, no id was given, no mark or
-//        merge_wait_passes was written.
+//        merge_wait_passes was written, and no block is marked adjusted.
 // Read: docs/method-paper/fluidity-method.typ <sec-particles>
 std::expected<AdjustParticleCountResult, ParticlesFailure>
 AdjustParticleCount(ParticlesTry& particles_try, const grid::StaggeredGrid& grid, grid::CellBlockRange cell_blocks);

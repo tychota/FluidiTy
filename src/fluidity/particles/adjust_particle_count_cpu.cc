@@ -15,6 +15,7 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/staggered_grid.h"
+#include "fluidity/grid/weight_curve.h"
 #include "fluidity/particles/adjust_particle_count.h"
 #include "fluidity/particles/adjust_particle_count_steps.h"
 #include "fluidity/particles/particle_fields.h"
@@ -118,8 +119,8 @@ std::expected<grid::GridTables, ParticlesFailure> CheckCall(
   if (!is_grouped_for_grid) {
     return std::unexpected(ParticlesFailure{.error = ParticlesError::kGroupingStale});
   }
-  const bool is_mark_array_sized = state.is_block_adjusted.size() == state.block_count;
-  if (!is_mark_array_sized) {
+  const bool is_adjusted_array_sized = state.is_block_adjusted.size() == state.block_count;
+  if (!is_adjusted_array_sized) {
     // GroupParticlesByBlock sizes it with the block count, so no call produces this.
     return std::unexpected(ParticlesFailure{.error = ParticlesError::kInternalFault});
   }
@@ -284,12 +285,13 @@ bool PlanMergeOfDueChunk(
   }
   double kinetic_energy_lost = merged.kinetic_energy_lost;
   if (!carries_fitted_change) {
-    // The merged particle keeps no fitted part, so the energy of its stored matrix is lost too.
-    const OneParticle fitted_part_only = {
-        .fitted_velocity_change = merged.particle.fitted_velocity_change,
-        .mass = merged.particle.mass,
-    };
-    kinetic_energy_lost += ComputeParticleEnergy(fitted_part_only, child_cell_width * 2.0);
+    // The merged particle keeps no fitted part, so the energy of its stored matrix is lost too: the fitted term of
+    // the energy formula alone, (m / 2) spread(2h) |C|_F^2 (ComputeParticleEnergy would also add the motion).
+    const double merged_cell_width = child_cell_width * 2.0;
+    const double stored_matrix_spread_energy = grid::ComputeCompleteWeightedSpread(merged_cell_width)
+        * split_and_merge_internal::ComputeSumOfSquares(merged.particle.fitted_velocity_change);
+    const double stored_matrix_energy = 0.5 * merged.particle.mass * stored_matrix_spread_energy;
+    kinetic_energy_lost += stored_matrix_energy;
   }
   plan.merge_chunks.push_back({
       .block_offset = context.block_offset,

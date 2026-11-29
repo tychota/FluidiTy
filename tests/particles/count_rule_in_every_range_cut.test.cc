@@ -36,9 +36,10 @@
 // The count rule gives the same answer for every cut of the blocks into ranges: the chunks are fixed by the grouping,
 // the ids go block by block and inside a block material by material (so they hold for several split-and-merge
 // materials too), and a call over a range only adds its blocks' places to the ones before it. The arrays, ids and
-// counts are compared by bytes. The energies are compared within the floating-point tolerance of the Global
-// Constraints: each call tree-sums its own blocks and the caller adds the calls, so the bits of a sum may differ
-// across cuts when more than two blocks of a pass have a non-zero partial.
+// counts are compared by bytes. The energies are compared with design 6.6's float tolerance,
+// |a - b| <= floor + 1e-13 max(|a|, |b|), with the floor of a case the largest energy of the case times 1e-13: each
+// call tree-sums its own blocks and the caller adds the calls, so the bits of a sum may differ across cuts when more
+// than two blocks of a pass have a non-zero partial.
 
 namespace fluidity::particles {
 namespace {
@@ -52,22 +53,41 @@ constexpr double kAmountTolerance = 1e-13;
 
 using Grid = std::expected<grid::TestGrid, grid::GridFailure>;
 
-// Relative tolerance of an energy that two cuts sum in another order.
-constexpr double kEnergyTolerance = 1e-12;
+// The relative part of design 6.6's float tolerance for an energy that two cuts sum in another order.
+constexpr double kEnergyRelativeTolerance = 1e-13;
 
-bool ComputeIsEnergyNear(double left, double right) {
-  return std::abs(left - right) <= kEnergyTolerance * std::max({std::abs(left), std::abs(right), 1.0});
+// Design 6.6: |a - b| <= floor + 1e-13 max(|a|, |b|). The floor of a case is `largest_energy`, the largest absolute
+// energy any pass of the case reports, times 1e-13.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+bool ComputeIsEnergyNear(double left, double right, double largest_energy) {
+  const double energy_floor = kEnergyRelativeTolerance * largest_energy;
+  return std::abs(left - right)
+      <= energy_floor + (kEnergyRelativeTolerance * std::max(std::abs(left), std::abs(right)));
+}
+
+// The largest absolute energy, lost or changed, that any pass of `results` reports.
+double FindLargestEnergy(const std::vector<AdjustParticleCountResult>& results) {
+  double largest_energy = 0.0;
+  for (const AdjustParticleCountResult& result : results) {
+    largest_energy =
+        std::max({largest_energy, std::abs(result.kinetic_energy_lost), std::abs(result.kinetic_energy_change)});
+  }
+  return largest_energy;
 }
 
 // Says whether two results are equal in every count and, within the tolerance of the sums, in both energies.
-bool ComputeIsSameResult(const AdjustParticleCountResult& left, const AdjustParticleCountResult& right) {
+bool ComputeIsSameResult(
+    const AdjustParticleCountResult& left,
+    const AdjustParticleCountResult& right,
+    double largest_energy
+) {
   return left.split_count == right.split_count && left.merged_group_count == right.merged_group_count
       && left.skipped_too_spread_count == right.skipped_too_spread_count
       && left.mismatched_particle_count == right.mismatched_particle_count
       && left.waiting_particle_count == right.waiting_particle_count
       && left.lone_particle_count == right.lone_particle_count
-      && ComputeIsEnergyNear(left.kinetic_energy_lost, right.kinetic_energy_lost)
-      && ComputeIsEnergyNear(left.kinetic_energy_change, right.kinetic_energy_change);
+      && ComputeIsEnergyNear(left.kinetic_energy_lost, right.kinetic_energy_lost, largest_energy)
+      && ComputeIsEnergyNear(left.kinetic_energy_change, right.kinetic_energy_change, largest_energy);
 }
 
 // The particles of the eight close and the three waiting moved along x by `shift` metres.
@@ -210,8 +230,9 @@ PassHistory BuildPassHistory(const grid::StaggeredGrid& grid, const PassRun& run
 void CheckSameHistory(const PassHistory& expected, const PassHistory& actual, std::uint32_t max_blocks_per_range) {
   ASSERT_EQ(actual.results.size(), expected.results.size());
   ASSERT_EQ(actual.snapshots.size(), expected.snapshots.size());
+  const double largest_energy = FindLargestEnergy(expected.results);
   for (std::size_t pass = 0; pass < expected.results.size(); ++pass) {
-    EXPECT_TRUE(ComputeIsSameResult(actual.results[pass], expected.results[pass]))
+    EXPECT_TRUE(ComputeIsSameResult(actual.results[pass], expected.results[pass], largest_energy))
         << "pass " << (pass + 1) << ", " << max_blocks_per_range << " blocks a range";
     EXPECT_EQ(FindFirstSnapshotDifference(expected.snapshots[pass], actual.snapshots[pass]), std::string{})
         << "pass " << (pass + 1) << ", " << max_blocks_per_range << " blocks a range";
