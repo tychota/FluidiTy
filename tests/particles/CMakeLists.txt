@@ -142,3 +142,28 @@ fluidity_add_test(
   fluidity_base_testing
   fluidity_particles_test_support
 )
+
+fluidity_add_test(
+  snapshot_round_trip_functional_test
+  SOURCES
+  snapshot_round_trip.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_particles_test_support
+)
+
+fluidity_add_test(
+  snapshot_on_gpu_test
+  SOURCES
+  snapshot_on_gpu.test.cc
+  LABEL
+  gpu
+  TIER
+  functional
+  LINKS
+  fluidity_base_testing
+  fluidity_particles_test_support
+)

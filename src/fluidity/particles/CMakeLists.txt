@@ -12,6 +12,7 @@ fluidity_add_headers(
   particles.h
   particles_error.h
   particles_error_message.h
+  particles_snapshot.h
   particles_storage.h
   particles_try.h
   remove_particles.h
@@ -30,6 +31,7 @@ target_sources(
     particle_memory_estimate.cc
     particles_cpu.cc
     particles_error_message.cc
+    particles_snapshot_cpu.cc
     particles_try_cpu.cc
     remove_particles_cpu.cc
 )
@@ -68,6 +70,7 @@ fluidity_add_test(split_and_merge_math_test SOURCES split_and_merge_math.test.cc
 # the library.
 fluidity_add_test_library(
   fluidity_particles_test_support SOURCES testing/particles_support.cc testing/grouping_reference.cc
+  testing/snapshot_support.cc
   LINKS fluidity_grid_testing
 )
 
@@ -75,6 +78,9 @@ fluidity_add_test(
   particles_support_test SOURCES testing/particles_support.test.cc LABEL cpu LINKS fluidity_particles_test_support
 )
 
+fluidity_add_test(
+  particles_snapshot_test SOURCES particles_snapshot.test.cc LABEL cpu LINKS fluidity_particles_test_support
+)
 fluidity_add_test(
   particles_test SOURCES particles.test.cc LABEL cpu LINKS fluidity_particles_test_support
 )
@@ -85,7 +91,9 @@ fluidity_add_test(
   LINKS fluidity_particles_test_support
 )
 fluidity_add_test(particles_compute_amounts_test SOURCES particles.compute_amounts.test.cc LABEL cpu)
-fluidity_add_test(particles_no_gpu_test SOURCES particles.no_gpu.test.cc LABEL no_gpu)
+fluidity_add_test(
+  particles_no_gpu_test SOURCES particles.no_gpu.test.cc LABEL no_gpu LINKS fluidity_particles_test_support
+)
 
 fluidity_add_test(
   grouping_reference_test SOURCES testing/grouping_reference.test.cc LABEL cpu LINKS fluidity_particles_test_support
