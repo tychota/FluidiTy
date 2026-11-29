@@ -1,0 +1,21 @@
+docs/superpowers/specs/modules/11-cell-resize-and-batches-design.md
+  s_56b1e1a5849079::t_2583f85804e748 1183-1186
+docs/superpowers/specs/modules/03-particles-design.md
+  s_56b1e1a5849079::t_197c824edc9d5b 403-404
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f37902e9d0c55b12e6ed76e6fd85d6dbefdcab0d",
+  "prompts": {},
+  "sessions": {
+    "s_56b1e1a5849079": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "136ad03a-4993-4f8e-9f9d-944a01a4a85b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
