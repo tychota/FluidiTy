@@ -25,13 +25,13 @@ then the ledger (its "Tasks" part and the "Session 1, after the resume card" lin
 |---|---|
 | 1 to 10 | closed, on rebuild and pushed |
 | 11 try, add, group (CPU) | closed; on rebuild (`b5051f6a`, `1e0d2ad0`), not pushed |
-| 12 change arrays, commit | `75b12d79` on `task-12`; review CHANGES_NEEDED (I1); Ruling 14: reads fill unwritten blocks, only CommitTry fails; fix 1 running (`task-12-fix1-brief.md`, report `task-12-fix1-report.md`); Opus re-review next |
+| 12 change arrays, commit | `75b12d79` on `task-12`; review CHANGES_NEEDED (I1); Ruling 14: reads fill unwritten blocks, only CommitTry fails; fix 1 = `e9fe987a` (DONE); Opus re-review running: `task-12-fix1-review.md` |
 | 13 to 24 | open; no brief yet |
 
 ## What to do first
 
-1. Read `task-12-fix1-report.md`; dispatch the Opus re-review of the fix commit (it renders the paper page too).
-   Approved: cherry-pick 75b12d79 and the fix onto rebuild, copy notes.
+1. Read `task-12-fix1-review.md` (Opus re-review of e9fe987a).
+   Approved: cherry-pick 75b12d79 and e9fe987a onto rebuild, copy notes. Changes needed: fresh Sonnet fix agent.
 2. Write the Task 13 brief (plan text, design sections it names, Global Constraints, consumes checked) and dispatch.
 3. Push after a full gate when a few tasks have landed; read CI once.
 
