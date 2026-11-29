@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/testing/grid_support.h"
@@ -149,6 +150,7 @@ TEST(CommitTry, AddedThenGrouped_CommitsGroupedParticles) {
   EXPECT_EQ(ids, (std::vector<std::uint64_t>{2, 4, 6, 1, 3, 5}));
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(CommitTry, MarkedParticle_IsGroupingStale) {
   TestParticles test_particles = BuildLiquidParticles();
   const auto built = BuildThreeBlockGrid(kVersion, RunOn::kCpu);
@@ -168,10 +170,31 @@ TEST(CommitTry, MarkedParticle_IsGroupingStale) {
   EXPECT_EQ(committed.error().error, ParticlesError::kGroupingStale);
   EXPECT_EQ(test_particles.particles.state_version(), 1U);
   EXPECT_EQ(test_particles.particles.time(), 0.5);
-  // The mark went with the try: a later try finds no mark.
+  // The mark went with the try: the buffer holds no mark, and a later try finds none.
+  const Buffer<std::uint8_t>& removal_marks = ToStorage(test_particles.particles).arrays[0].removal_marks;
+  for (std::size_t index = 0; index < removal_marks.size(); ++index) {
+    EXPECT_EQ(removal_marks.data()[index], 0U) << index;
+  }
   std::expected<ParticlesTry, ParticlesFailure> third = BuildTry(test_particles.particles);
   ASSERT_TRUE(third.has_value());
   EXPECT_TRUE(CommitTry(test_particles.particles, std::move(*third), 1.0).has_value());
+}
+
+TEST(CommitTry, MovedFromTry_IsInternalFault) {
+  TestParticles test_particles = BuildLiquidParticles();
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(test_particles.particles);
+  ASSERT_TRUE(particles_try.has_value());
+  const ParticlesTry holder = std::move(*particles_try);
+  // The try the holder took over is still alive; the moved-from one holds nothing to commit.
+  const std::expected<void, ParticlesFailure> committed =
+      CommitTry(test_particles.particles, std::move(*particles_try), 0.25);
+  ASSERT_FALSE(committed.has_value());
+  EXPECT_EQ(committed.error().error, ParticlesError::kInternalFault);
+  EXPECT_EQ(test_particles.particles.time(), 0.0);
+  EXPECT_EQ(test_particles.particles.state_version(), 0U);
+  const std::expected<ParticlesTry, ParticlesFailure> second = BuildTry(test_particles.particles);
+  ASSERT_FALSE(second.has_value());
+  EXPECT_EQ(second.error().error, ParticlesError::kTryInProgress);
 }
 
 TEST(BuildFieldsToRead, OfATryBeforeGrouping_ReadsTheCommittedBlocks) {

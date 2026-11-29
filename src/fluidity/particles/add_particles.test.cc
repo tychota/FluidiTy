@@ -180,6 +180,42 @@ TEST(AddParticles, FractionsNotSummingToOne_IsBadInput) {
   EXPECT_TRUE(AddParticles(*particles_try, 1, new_particles, AddReason::kFromSource).has_value());
 }
 
+TEST(AddParticles, NegativeFractionSummingToOne_IsBadInput) {
+  TestParticles test_particles = BuildParticlesOfThree();
+  const std::vector<TestParticle> two = TakeFirst(2);
+  const NewParticlesArrays arrays = BuildNewParticlesArrays(two);
+  // The first particle's fractions sum to 1, but two of them are below 0.
+  std::vector<double> fractions = {1.5, -0.25, -0.25, 0.5, 0.25, 0.25};
+  NewParticles new_particles = arrays.ToNewParticles();
+  new_particles.ingredient_fractions = fractions;
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(test_particles.particles);
+  ASSERT_TRUE(particles_try.has_value());
+  const std::expected<AddParticlesResult, ParticlesFailure> added =
+      AddParticles(*particles_try, 1, new_particles, AddReason::kFromSource);
+  ASSERT_FALSE(added.has_value());
+  EXPECT_EQ(added.error().error, ParticlesError::kBadInput);
+  EXPECT_EQ(added.error().material_index, 1U);
+  EXPECT_EQ(added.error().magnitude, -0.25);
+  EXPECT_EQ(particles_try->waiting_count(), 0U);
+}
+
+TEST(AddParticles, WaitingListTooSmallForTheWrite_IsInternalFault) {
+  TestParticles test_particles = BuildParticlesOfThree();
+  // The room check keeps every write inside the waiting list, so this state is made by hand: a list with no room.
+  ToStorage(test_particles.particles).arrays[0].waiting_list.id = Buffer<std::uint64_t>{};
+  const std::vector<TestParticle> two = TakeFirst(2);
+  const NewParticlesArrays arrays = BuildNewParticlesArrays(two);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(test_particles.particles);
+  ASSERT_TRUE(particles_try.has_value());
+  const std::expected<AddParticlesResult, ParticlesFailure> added =
+      AddParticles(*particles_try, 0, arrays.ToNewParticles(), AddReason::kFromSource);
+  ASSERT_FALSE(added.has_value());
+  EXPECT_EQ(added.error().error, ParticlesError::kInternalFault);
+  EXPECT_EQ(added.error().material_index, 0U);
+  // No id was given and nothing waits.
+  EXPECT_EQ(particles_try->waiting_count(), 0U);
+}
+
 TEST(AddParticles, CarriedArrayMissingOrExtraGiven_IsWrongFields) {
   TestParticles test_particles = BuildParticlesOfThree();
   const std::vector<TestParticle> two = TakeFirst(2);

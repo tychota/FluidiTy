@@ -9,7 +9,7 @@
 //   motion of its own (kHasOwnMotion off) and with merge_wait_passes 0. The checks are made on the CPU spans and the
 //   amounts are summed on the CPU in input order, for particles on either processor; only the writes of the waiting
 //   list go to the GPU, one slice write for each array.
-//   Example: adding 5 particles to a material whose next id is 11 gives the ids 11 to 15 and waiting_count 5; one
+//   Example: adding 5 particles when the next id is 11 gives the ids 11 to 15 and waiting_count 5; one
 //   array of 5 positions on the GPU is one copy of 5 x 24 bytes.
 //
 // Words:
@@ -89,7 +89,7 @@ struct AddParticlesResult {
 //   No _gpu half exists: for particles on the GPU only the slice writes of the waiting list differ.
 // Units: as NewParticles.
 // Order: ids follow input order, so the same call on the same try gives the same ids.
-// Example: material with next id 11, 5 particles of mass 2 kg and volume ratio 1 and rest volume 0.5 m3: first_id 11,
+// Example: next id 11, 5 particles of mass 2 kg and volume ratio 1 and rest volume 0.5 m3: first_id 11,
 //   added.mass 10, added.rest_volume 2.5, added.current_volume 2.5, waiting_count 5.
 // Fails: kBadInput          the material index is not below the material count (magnitude the index); a span has the
 //                           wrong length (magnitude the length it has); a value is not finite, not positive, out of
@@ -97,8 +97,10 @@ struct AddParticlesResult {
 //                           particle_id is 0 because no id exists yet; material_index is set.
 //        kWrongFields       an array the material carries is missing, or one it does not carry is given
 //        kTooManyParticles  the waiting list or the material would exceed its limit (magnitude the excess)
-//        kIdsExhausted      the ids would pass the largest 64-bit number
+//        kIdsExhausted      the next id would pass the largest 64-bit number
 //        kRunOnCallFailed, kOutOfMemory  a slice write to the GPU failed
+//        kInternalFault     a slice write does not fit its waiting list buffer: the room check rules it out, so no
+//                           call produces it
 //        On failure the try is unchanged: no id was given and nothing waits that did not before.
 // Read: docs/method-paper/fluidity-method.typ <sec-particles>
 std::expected<AddParticlesResult, ParticlesFailure> AddParticles(

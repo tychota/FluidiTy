@@ -163,6 +163,9 @@ constexpr std::uint32_t ToArrayBit(ParticlesArray array) {
   return std::uint32_t{1} << static_cast<std::uint32_t>(array);
 }
 
+// Every ParticlesArray has a bit in the 32 bits of changed_arrays.
+static_assert(static_cast<std::uint32_t>(ParticlesArray::kRunOnFailure) < 32);
+
 // The way the module's own code gets inside a ParticlesTry. Each function requires a try that holds its state.
 struct ParticlesTryAccess {
   static ParticlesTry Make(Particles& particles, std::unique_ptr<ParticlesTryState> state);

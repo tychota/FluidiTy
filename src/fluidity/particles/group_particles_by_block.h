@@ -36,7 +36,9 @@
 namespace fluidity::particles {
 
 struct GroupingSettings {
-  double max_move_since_grouped = 0;  // m. Given by the step from the transfer module's rule. Zero: regroup always.
+  // m. Given by the step from the transfer module's rule. Zero: regroup whenever any particle moved at all, since one
+  // that did not move cannot have changed cell.
+  double max_move_since_grouped = 0;
 };
 
 // Reorders every array of every material so that particles of one cell block are contiguous, blocks in the grid's
@@ -59,7 +61,7 @@ struct GroupingSettings {
 //        kOutsideGrid       a kept particle is in no active cell (the lowest id of the first material that has one;
 //                           magnitude 0)
 //        kRunOnCallFailed   the particles are on the GPU
-//        kInternalFault     a sort pass failed in a way no call produces
+//        kInternalFault     the order buffers are missing or a sort pass failed, in a way no call produces
 //        On failure the try's grouping, its waiting list and its removal marks are unchanged.
 // Read: docs/method-paper/fluidity-method.typ <proc-group-particles>
 std::expected<void, ParticlesFailure>

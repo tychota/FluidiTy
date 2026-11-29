@@ -108,9 +108,11 @@ BuildFieldsToRead(const ParticlesTry& particles_try, std::size_t material_index,
 //
 // Method: checks that no particle waits and no removal mark is set, then swaps the two buffers of every array the try
 //   changed. The try is used up, whatever the result.
-// Example: a try that added 2 particles to 5 and grouped commits 7 particles, time 0.25 and state_version 1.
+// Example: a try that added 2 particles to 5 and grouped commits 7 particles and time 0.25, and adds one to
+//   state_version.
 // Requires: `particles_try` was built from `particles`, of which no other try is alive.
 // Fails: kGroupingStale  a particle waits or carries a removal mark: a try adds and removes only before it groups.
+//        kInternalFault   `particles_try` was moved from and holds no try (no call produces it)
 //        On failure the try is dropped and the committed values, ids and versions are unchanged.
 // Read: docs/method-paper/fluidity-method.typ <sec-particle-try>
 std::expected<void, ParticlesFailure>

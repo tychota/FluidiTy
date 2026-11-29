@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "fluidity/base/buffer.h"
 #include "fluidity/base/mat3.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
@@ -93,6 +94,35 @@ std::vector<Value> CopyOf(const Value* values, std::size_t count) {
 
 std::vector<std::uint64_t> CopyIdsOf(const ParticleFields& fields) {
   return CopyOf(fields.id, fields.particle_count);
+}
+
+// The bytes of every committed buffer of one material, in a fixed order: the carried arrays, position_when_grouped and
+// the two tables. Compared as bytes before and after a try, to show that no committed byte was written.
+std::vector<std::vector<std::byte>> CopyCommittedBytes(const MaterialStorage& arrays) {
+  std::vector<std::vector<std::byte>> copies;
+  const auto copy_pair = [&copies]<BufferValue Value>(const ArrayPair<Value>& pair) {
+    const std::span<const std::byte> bytes =
+        std::as_bytes(std::span<const Value>(pair.committed.data(), pair.committed.size()));
+    copies.emplace_back(bytes.begin(), bytes.end());
+  };
+  copy_pair(arrays.id);
+  copy_pair(arrays.position);
+  copy_pair(arrays.position_when_grouped);
+  copy_pair(arrays.velocity_for_next_step);
+  copy_pair(arrays.fitted_velocity_change);
+  copy_pair(arrays.mass);
+  copy_pair(arrays.rest_volume);
+  copy_pair(arrays.volume_ratio);
+  copy_pair(arrays.flags);
+  copy_pair(arrays.size_level);
+  copy_pair(arrays.merge_wait_passes);
+  copy_pair(arrays.ingredient_fractions);
+  copy_pair(arrays.springy_deformation);
+  copy_pair(arrays.permanent_volume_change);
+  copy_pair(arrays.plate_side);
+  copy_pair(arrays.group_begin);
+  copy_pair(arrays.cell_begin);
+  return copies;
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
@@ -191,6 +221,9 @@ TEST(GroupParticlesByBlock, TwiceInOneTry_KeepsCommittedValues) {
   const std::vector<std::uint64_t> committed_ids = CopyIdsOf(*before);
   const std::vector<Vec3> committed_positions = CopyOf(before->position, 6);
   ASSERT_EQ(committed_ids, (std::vector<std::uint64_t>{2, 4, 6, 1, 3, 5}));
+  const std::vector<std::vector<std::byte>> committed_bytes =
+      CopyCommittedBytes(ToStorage(test_particles.particles).arrays[0]);
+  ASSERT_FALSE(committed_bytes[0].empty());
 
   std::expected<ParticlesTry, ParticlesFailure> second = BuildTry(test_particles.particles);
   ASSERT_TRUE(second.has_value());
@@ -241,6 +274,8 @@ TEST(GroupParticlesByBlock, TwiceInOneTry_KeepsCommittedValues) {
     EXPECT_EQ(still->position[index].x, committed_positions[index].x) << index;
   }
   EXPECT_EQ(test_particles.particles.particle_count(0), 6U);
+  // Not one byte of any committed buffer changed, whatever its type.
+  EXPECT_EQ(CopyCommittedBytes(ToStorage(test_particles.particles).arrays[0]), committed_bytes);
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
@@ -428,6 +463,42 @@ GroupedSix BuildGroupedSix(grid::GridVersion version) {
   return {.test_particles = std::move(test_particles), .grid = std::move(*built)};
 }
 
+TEST(GroupParticlesByBlock, KeptParticlesOutsideGrid_ReportLowestIdNotFirstItem) {
+  GroupedSix grouped = BuildGroupedSix(kVersion);
+  // Grouped order is 2, 4, 6, 1, 3, 5. Index 2 (id 6) comes before index 3 (id 1), and both lie outside the grid.
+  MaterialStorage& arrays = ToStorage(grouped.test_particles.particles).arrays[0];
+  arrays.position.committed.data()[2] = kOutsideGrid;
+  arrays.position.committed.data()[3] = kOutsideGrid;
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(grouped.test_particles.particles);
+  ASSERT_TRUE(particles_try.has_value());
+  const std::expected<void, ParticlesFailure> regrouped = GroupParticlesByBlock(*particles_try, grouped.grid.grid);
+  ASSERT_FALSE(regrouped.has_value());
+  EXPECT_EQ(regrouped.error().error, ParticlesError::kOutsideGrid);
+  EXPECT_EQ(regrouped.error().particle_id, 1U);
+  EXPECT_EQ(regrouped.error().material_index, 0U);
+  EXPECT_EQ(particles_try->particle_count(0), 6U);
+  EXPECT_EQ(particles_try->waiting_count(), 0U);
+}
+
+TEST(GroupParticlesByBlock, MissingOrderBuffers_IsInternalFault) {
+  TestParticles test_particles = BuildLiquidParticles(kTestGridCellBlocks);
+  const auto built = BuildThreeBlockGrid(kVersion, RunOn::kCpu);
+  ASSERT_TRUE(built.has_value());
+  const std::vector<TestParticle> six = BuildSixOnThreeBlocks();
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(test_particles.particles);
+  ASSERT_TRUE(particles_try.has_value());
+  ApplyAddedParticlesWithIdAsSpeed(*particles_try, six, 1);
+  // BuildParticles always makes the order buffers, so a missing set is made by hand.
+  ToStorage(test_particles.particles).order_buffers.reset();
+  const std::expected<void, ParticlesFailure> grouped = GroupParticlesByBlock(*particles_try, built->grid);
+  ASSERT_FALSE(grouped.has_value());
+  EXPECT_EQ(grouped.error().error, ParticlesError::kInternalFault);
+  EXPECT_EQ(grouped.error().material_index, 0U);
+  // The try is as it was: the six still wait and none is grouped.
+  EXPECT_EQ(particles_try->waiting_count(), 6U);
+  EXPECT_EQ(particles_try->particle_count(0), 0U);
+}
+
 TEST(CheckGrouping, AfterAdd_IsStale) {
   GroupedSix grouped = BuildGroupedSix(kVersion);
   std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(grouped.test_particles.particles);
@@ -488,6 +559,30 @@ TEST(CheckGrouping, MovedTooFar_FailsForLowestId) {
   EXPECT_EQ(moved.error().material_index, 0U);
   // With the limit at the largest move, nothing is above it.
   EXPECT_TRUE(CheckGrouping(*particles_try, grouped.grid.grid, {.max_move_since_grouped = 0.5}).has_value());
+}
+
+TEST(CheckGrouping, MoveIsMeasuredFromTheTrysGrouping) {
+  GroupedSix grouped = BuildGroupedSix(kVersion);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(grouped.test_particles.particles);
+  ASSERT_TRUE(particles_try.has_value());
+  ASSERT_TRUE(GroupParticlesByBlock(*particles_try, grouped.grid.grid).has_value());
+  // Index 0 is id 2, in the cell {0,0,0}. It moves 0.25 m on x, still in that cell, and the try groups again: its own
+  // position_when_grouped now differs from the committed one by 0.25 m.
+  Vec3* position = ToStorage(grouped.test_particles.particles).arrays[0].position.for_try.data();
+  position[0].x += 0.25;
+  ASSERT_TRUE(GroupParticlesByBlock(*particles_try, grouped.grid.grid).has_value());
+  ASSERT_EQ(position[0].x, 0.75);
+  const GroupingSettings settings{.max_move_since_grouped = 0.125};
+  // Measured from the committed value the move would be 0.25 m, above the limit; from the try's grouping it is 0.
+  EXPECT_TRUE(CheckGrouping(*particles_try, grouped.grid.grid, settings).has_value());
+  position[0].x += 0.125;
+  EXPECT_TRUE(CheckGrouping(*particles_try, grouped.grid.grid, settings).has_value());
+  position[0].x += 0.0625;
+  const std::expected<void, ParticlesFailure> moved = CheckGrouping(*particles_try, grouped.grid.grid, settings);
+  ASSERT_FALSE(moved.has_value());
+  EXPECT_EQ(moved.error().error, ParticlesError::kMovedTooFarSinceGrouped);
+  EXPECT_EQ(moved.error().particle_id, 2U);
+  EXPECT_EQ(moved.error().magnitude, 0.0625);
 }
 
 TEST(CheckGrouping, ZeroLimit_FailsForAnyMove) {
