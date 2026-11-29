@@ -21,11 +21,14 @@
 // Owns:    SplitMix64, kTestSeed, ComputeNext, ComputeNextUnitDouble, kTestSizeLevelCount, kTestGridCellBlocks,
 //          kTestMaxParticleCount, BuildTestFrame, BuildBigCellsGrid, BuildCentreSplitGrid, BuildFarSplitGrid,
 //          BuildCascadeGrid, BuildThreeBlockGrid, kPointP, kPointQ, BuildSixMaterials, TestParticle,
+//          NewParticlesArrays, BuildNewParticlesArrays, TestParticles, BuildTestParticles,
 //          BuildSplitParent, BuildEightClose, BuildSixOnThreeBlocks, kSixOnThreeBlocksCount, SixOnThreeBlocksGrouping,
 //          BuildSixOnThreeBlocksGrouping, kCloudParticleCount, BuildCloud, BuildSideAndStepPositions
 // Uses:    CPU-only guard (base/cpu_only.h), Mat3, Vec3, RunOn, ParticleSizeLevel (particles/particle_fields.h),
-//          MaterialParticlesSettings (particles/particles.h), GridFailure (grid/grid_error.h), GridFrame, GridTables
-//          (grid/grid_tables.h), GridVersion (grid/grid_ids.h), TestGrid (grid/testing/grid_support.h)
+//          MaterialParticlesSettings, Particles (particles/particles.h), NewParticles (particles/add_particles.h),
+//          RunMemory (base/run_memory.h), ParticlesFailure (particles/particles_error.h), GridFailure
+//          (grid/grid_error.h), GridFrame, GridTables (grid/grid_tables.h), GridVersion (grid/grid_ids.h), TestGrid
+//          (grid/testing/grid_support.h)
 // Implementation uses: BuildTestGrid, ToUnitDouble (grid/testing/grid_support.h), ToCellId, ComputeSmallCell
 //          (grid/grid_ids.h), FindCellAt, ToSizeLevel, ComputeCellWidth (grid/grid_tables.h)
 // Used by: the tests of the particles module (the library fluidity_particles_test_support), never the library itself
@@ -40,17 +43,22 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <memory>
+#include <span>
 #include <vector>
 
 #include "fluidity/base/mat3.h"
+#include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/particles/add_particles.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles.h"
+#include "fluidity/particles/particles_error.h"
 
 namespace fluidity::particles {
 
@@ -131,6 +139,41 @@ struct TestParticle {
   Mat3 fitted_velocity_change{};  // 1/s. Papers: APIC matrix C.
   std::uint8_t flags = 0;  // kCarriesFittedChange | kHasOwnMotion.
 };
+
+// The arrays of a list of TestParticle, laid out as AddParticles takes them. Owns the values that a NewParticles points
+// at; the NewParticles is valid while this object lives and is not moved or changed.
+struct NewParticlesArrays {
+  std::vector<Vec3> position;  // m, world.
+  std::vector<Vec3> velocity;  // m/s, world.
+  std::vector<Mat3> fitted_velocity_change;  // 1/s.
+  std::vector<double> mass;  // kg.
+  std::vector<double> rest_volume;  // m3.
+  std::vector<double> volume_ratio;  // No unit.
+  std::vector<ParticleSizeLevel> size_level;
+
+  // The spans over these arrays. The arrays a liquid does not carry are empty.
+  [[nodiscard]] NewParticles ToNewParticles() const;
+};
+
+// Copies the position, velocity, fitted velocity change, mass, rest volume, volume ratio and size level of each
+// particle, in order. The flags of a TestParticle are not copied: AddParticles sets them.
+NewParticlesArrays BuildNewParticlesArrays(std::span<const TestParticle> particles);
+
+// A Particles with the run memory it lives in, so a test builds both with one call. The memory is declared first, so
+// it is destroyed after the particles.
+struct TestParticles {
+  std::unique_ptr<RunMemory> run_memory;
+  Particles particles;
+};
+
+// Builds particles on the CPU for `materials`, each with its limits, into a run memory of exactly the bytes of the
+// memory estimate. The particles start with no particle.
+// Fails: the failure of BuildParticles, or kOutOfMemory when the run memory could not be built (magnitude 0).
+std::expected<TestParticles, ParticlesFailure> BuildTestParticles(
+    std::span<const MaterialParticlesSettings> materials,
+    std::size_t max_added_per_try,
+    std::uint32_t max_cell_blocks
+);
 
 // One particle of size level 0 at kPointP that a split turns into eight: mass 8 kg, rest volume 2 m3, volume ratio
 // 0.5, velocity {1,2,3} m/s, fitted velocity change with rows {1,2,3}, {4,5,6} and {7,8,9} per s, and

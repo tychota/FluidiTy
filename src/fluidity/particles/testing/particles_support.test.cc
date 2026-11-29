@@ -21,6 +21,7 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/particles/add_particles.h"
 #include "fluidity/particles/particles.h"
 #include "fluidity/particles/particles_error.h"
 
@@ -631,6 +632,31 @@ TEST(BuildSideAndStepPositions, BigCellsGrid_HasOnlyTheBigChosenCell) {
   const auto built = BuildBigCellsGrid(kVersion, RunOn::kCpu);
   ASSERT_TRUE(built.has_value());
   EXPECT_EQ(BuildSideAndStepPositions(*built).size(), 10U);
+}
+
+TEST(BuildNewParticlesArrays, SixOnThreeBlocks_CopiesEveryValueInOrder) {
+  const std::vector<TestParticle> six = BuildSixOnThreeBlocks();
+  const NewParticlesArrays arrays = BuildNewParticlesArrays(six);
+  const NewParticles new_particles = arrays.ToNewParticles();
+  ASSERT_EQ(new_particles.position.size(), 6U);
+  ASSERT_EQ(new_particles.size_level.size(), 6U);
+  EXPECT_EQ(new_particles.position[2].x, 4.25);
+  EXPECT_EQ(new_particles.mass[2], 0.125);
+  EXPECT_EQ(new_particles.rest_volume[0], 1.0);
+  EXPECT_EQ(new_particles.volume_ratio[5], 1.0);
+  EXPECT_EQ(static_cast<int>(new_particles.size_level[4]), 1);
+  EXPECT_EQ(new_particles.fitted_velocity_change.size(), 6U);
+  EXPECT_TRUE(new_particles.ingredient_fractions.empty());
+}
+
+TEST(BuildTestParticles, OneLiquid_StartsWithNoParticleOnTheCpu) {
+  const std::array<MaterialParticlesSettings, 1> materials = {{{.material_id = 1, .max_particle_count = 10}}};
+  const std::expected<TestParticles, ParticlesFailure> built = BuildTestParticles(materials, 4, 3);
+  ASSERT_TRUE(built.has_value());
+  EXPECT_EQ(built->particles.material_count(), 1U);
+  EXPECT_EQ(built->particles.particle_count(0), 0U);
+  EXPECT_EQ(built->particles.run_on(), RunOn::kCpu);
+  EXPECT_EQ(built->run_memory->unused_bytes(), 0U);
 }
 
 }  // namespace

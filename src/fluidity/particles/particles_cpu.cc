@@ -433,10 +433,10 @@ ArrayPointers<Value> ToPointers(ArrayPair<Value>& pair) {
   return {.committed = pair.committed.data(), .for_try = pair.for_try.data()};
 }
 
-// The committed pointer of a carried array.
+// The pointer of a carried array's newest buffer: its try buffer when `is_changed`, else its committed buffer.
 template <BufferValue Value>
-const Value* ToCommittedPointer(const ArrayPair<Value>& pair) {
-  return pair.committed.data();
+const Value* ToNewestPointer(const ArrayPair<Value>& pair, bool is_changed) {
+  return is_changed ? pair.for_try.data() : pair.committed.data();
 }
 
 }  // namespace
@@ -655,14 +655,16 @@ std::expected<void, ParticlesFailure> ApplyParticleLimits(
   return {};
 }
 
-std::expected<ParticleFields, ParticlesFailure>
-BuildFieldsToRead(const Particles& particles, std::size_t material_index, grid::CellBlockRange cell_blocks) {
-  const ParticlesStorage& storage = ToStorage(particles);
-  if (material_index >= storage.materials.size()) {
-    return std::unexpected(ParticlesFailure{.error = ParticlesError::kBadInput});
-  }
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): a block count and a bit set, as the callers name them.
+std::expected<ParticleFields, ParticlesFailure> BuildFieldsFromBuffers(
+    const ParticlesStorage& storage,
+    std::size_t material_index,
+    grid::CellBlockRange cell_blocks,
+    std::uint32_t block_total,
+    std::uint32_t changed_arrays
+) {
+  assert(material_index < storage.materials.size());
   const auto failure_index = static_cast<std::uint32_t>(material_index);
-  const std::uint32_t block_total = storage.grouped_block_count;
   const bool is_inside =
       cell_blocks.first_block <= block_total && cell_blocks.block_count <= block_total - cell_blocks.first_block;
   const bool is_empty_without_reason = cell_blocks.block_count == 0 && block_total != 0;
@@ -676,15 +678,21 @@ BuildFieldsToRead(const Particles& particles, std::size_t material_index, grid::
     );
   }
   const MaterialStorage& arrays = storage.arrays[material_index];
+  const auto is_changed = [changed_arrays](ParticlesArray array) {
+    return (changed_arrays & ToArrayBit(array)) != 0;
+  };
 
   std::size_t particle_count = 0;
   if (block_total != 0) {
+    const ArrayPair<std::uint64_t>& group_begin_pair = arrays.group_begin;
+    const Buffer<std::uint64_t>& group_begin_buffer =
+        is_changed(ParticlesArray::kGroupBegin) ? group_begin_pair.for_try : group_begin_pair.committed;
     std::uint64_t first_entry = 0;
     std::uint64_t end_entry = 0;
     const std::expected<void, BufferError> first_read =
-        ReadBuffer(arrays.group_begin.committed, cell_blocks.first_block, std::span<std::uint64_t>(&first_entry, 1));
+        ReadBuffer(group_begin_buffer, cell_blocks.first_block, std::span<std::uint64_t>(&first_entry, 1));
     const std::expected<void, BufferError> end_read = ReadBuffer(
-        arrays.group_begin.committed,
+        group_begin_buffer,
         std::size_t{cell_blocks.first_block} + cell_blocks.block_count,
         std::span<std::uint64_t>(&end_entry, 1)
     );
@@ -701,29 +709,46 @@ BuildFieldsToRead(const Particles& particles, std::size_t material_index, grid::
   fields.cell_blocks = cell_blocks;
   fields.run_on = storage.run_on;
   fields.particle_count = particle_count;
-  fields.id = ToCommittedPointer(arrays.id);
-  fields.position = ToCommittedPointer(arrays.position);
-  fields.position_when_grouped = ToCommittedPointer(arrays.position_when_grouped);
-  fields.velocity.for_next_step = ToCommittedPointer(arrays.velocity_for_next_step);
-  fields.velocity.for_this_step = nullptr;
-  fields.fitted_velocity_change = ToCommittedPointer(arrays.fitted_velocity_change);
-  fields.mass = ToCommittedPointer(arrays.mass);
-  fields.rest_volume = ToCommittedPointer(arrays.rest_volume);
-  fields.volume_ratio = ToCommittedPointer(arrays.volume_ratio);
-  fields.flags = ToCommittedPointer(arrays.flags);
-  fields.size_level = ToCommittedPointer(arrays.size_level);
-  fields.merge_wait_passes = ToCommittedPointer(arrays.merge_wait_passes);
+  fields.id = ToNewestPointer(arrays.id, is_changed(ParticlesArray::kId));
+  fields.position = ToNewestPointer(arrays.position, is_changed(ParticlesArray::kPosition));
+  fields.position_when_grouped =
+      ToNewestPointer(arrays.position_when_grouped, is_changed(ParticlesArray::kPositionWhenGrouped));
+  fields.velocity.for_next_step =
+      ToNewestPointer(arrays.velocity_for_next_step, is_changed(ParticlesArray::kVelocityForNextStep));
+  fields.velocity.for_this_step =
+      is_changed(ParticlesArray::kVelocityForThisStep) ? arrays.velocity_for_this_step.data() : nullptr;
+  fields.fitted_velocity_change =
+      ToNewestPointer(arrays.fitted_velocity_change, is_changed(ParticlesArray::kFittedVelocityChange));
+  fields.mass = ToNewestPointer(arrays.mass, is_changed(ParticlesArray::kMass));
+  fields.rest_volume = ToNewestPointer(arrays.rest_volume, is_changed(ParticlesArray::kRestVolume));
+  fields.volume_ratio = ToNewestPointer(arrays.volume_ratio, is_changed(ParticlesArray::kVolumeRatio));
+  fields.flags = ToNewestPointer(arrays.flags, is_changed(ParticlesArray::kFlags));
+  fields.size_level = ToNewestPointer(arrays.size_level, is_changed(ParticlesArray::kSizeLevel));
+  fields.merge_wait_passes = ToNewestPointer(arrays.merge_wait_passes, is_changed(ParticlesArray::kMergeWaitPasses));
   fields.ingredient_count = storage.materials[material_index].ingredient_count;
-  fields.ingredient_fractions = ToCommittedPointer(arrays.ingredient_fractions);
-  fields.springy_deformation = ToCommittedPointer(arrays.springy_deformation);
-  fields.permanent_volume_change = ToCommittedPointer(arrays.permanent_volume_change);
-  fields.plate_side = ToCommittedPointer(arrays.plate_side);
-  const std::uint64_t* group_begin = ToCommittedPointer(arrays.group_begin);
-  const std::uint32_t* cell_begin = ToCommittedPointer(arrays.cell_begin);
+  fields.ingredient_fractions =
+      ToNewestPointer(arrays.ingredient_fractions, is_changed(ParticlesArray::kIngredientFractions));
+  fields.springy_deformation =
+      ToNewestPointer(arrays.springy_deformation, is_changed(ParticlesArray::kSpringyDeformation));
+  fields.permanent_volume_change =
+      ToNewestPointer(arrays.permanent_volume_change, is_changed(ParticlesArray::kPermanentVolumeChange));
+  fields.plate_side = ToNewestPointer(arrays.plate_side, is_changed(ParticlesArray::kPlateSide));
+  const std::uint64_t* group_begin = ToNewestPointer(arrays.group_begin, is_changed(ParticlesArray::kGroupBegin));
+  const std::uint32_t* cell_begin = ToNewestPointer(arrays.cell_begin, is_changed(ParticlesArray::kCellBegin));
   fields.group_begin = group_begin == nullptr ? nullptr : group_begin + cell_blocks.first_block;
   fields.cell_begin =
       cell_begin == nullptr ? nullptr : cell_begin + (std::size_t{cell_blocks.first_block} * grid::kCellPlacesPerBlock);
   return fields;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+std::expected<ParticleFields, ParticlesFailure>
+BuildFieldsToRead(const Particles& particles, std::size_t material_index, grid::CellBlockRange cell_blocks) {
+  const ParticlesStorage& storage = ToStorage(particles);
+  if (material_index >= storage.materials.size()) {
+    return std::unexpected(ParticlesFailure{.error = ParticlesError::kBadInput});
+  }
+  return BuildFieldsFromBuffers(storage, material_index, cell_blocks, storage.grouped_block_count, 0);
 }
 
 std::uint64_t ComputeAllocatedBytes(const Particles& particles) {

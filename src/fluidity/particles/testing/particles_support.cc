@@ -6,8 +6,14 @@
 #include <cstdint>
 #include <expected>
 #include <limits>
+#include <memory>
+#include <span>
+#include <utility>
 #include <vector>
 
+#include "fluidity/base/buffer.h"
+#include "fluidity/base/memory_count.h"
+#include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/grid/find_cell_at.h"
@@ -16,7 +22,9 @@
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/particles/add_particles.h"
 #include "fluidity/particles/particle_fields.h"
+#include "fluidity/particles/particle_memory_estimate.h"
 #include "fluidity/particles/particles.h"
 #include "fluidity/particles/particles_error.h"
 
@@ -251,6 +259,63 @@ std::vector<TestParticle> BuildEightClose() {
     });
   }
   return particles;
+}
+
+NewParticles NewParticlesArrays::ToNewParticles() const {
+  return {
+      .position = position,
+      .velocity = velocity,
+      .fitted_velocity_change = fitted_velocity_change,
+      .mass = mass,
+      .rest_volume = rest_volume,
+      .volume_ratio = volume_ratio,
+      .size_level = size_level,
+      .ingredient_fractions = {},
+      .springy_deformation = {},
+      .permanent_volume_change = {},
+      .plate_side = {},
+  };
+}
+
+NewParticlesArrays BuildNewParticlesArrays(std::span<const TestParticle> particles) {
+  NewParticlesArrays arrays;
+  for (const TestParticle& particle : particles) {
+    arrays.position.push_back(particle.position);
+    arrays.velocity.push_back(particle.velocity);
+    arrays.fitted_velocity_change.push_back(particle.fitted_velocity_change);
+    arrays.mass.push_back(particle.mass);
+    arrays.rest_volume.push_back(particle.rest_volume);
+    arrays.volume_ratio.push_back(particle.volume_ratio);
+    arrays.size_level.push_back(particle.size_level);
+  }
+  return arrays;
+}
+
+std::expected<TestParticles, ParticlesFailure> BuildTestParticles(
+    std::span<const MaterialParticlesSettings> materials,
+    std::size_t max_added_per_try,
+    std::uint32_t max_cell_blocks
+) {
+  const ParticlesSettings settings = {
+      .materials = materials,
+      .max_added_per_try = max_added_per_try,
+      .max_cell_blocks = max_cell_blocks,
+      .run_on = RunOn::kCpu,
+  };
+  const std::vector<MemoryEstimateEntry> estimate = BuildParticlesMemoryEstimate(settings);
+  const MemoryCounts no_counts;
+  const std::uint64_t run_on_bytes = ComputeRunMemoryBytes(estimate, no_counts, MemoryWhere::kRunOn);
+  const std::uint64_t cpu_bytes = ComputeRunMemoryBytes(estimate, no_counts, MemoryWhere::kCpu);
+  std::expected<RunMemory, BufferError> run_memory = BuildRunMemory(RunOn::kCpu, run_on_bytes + cpu_bytes);
+  if (!run_memory.has_value()) {
+    return std::unexpected(ParticlesFailure{.error = ParticlesError::kOutOfMemory});
+  }
+  auto owned_memory = std::make_unique<RunMemory>(std::move(*run_memory));
+  std::expected<Particles, ParticlesFailure> particles = BuildParticles(settings, *owned_memory);
+  if (!particles.has_value()) {
+    return std::unexpected(particles.error());
+  }
+  return TestParticles{.run_memory = std::move(owned_memory), .particles = std::move(*particles)};
 }
 
 std::vector<TestParticle> BuildSixOnThreeBlocks() {

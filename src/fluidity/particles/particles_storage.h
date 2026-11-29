@@ -17,11 +17,13 @@
 //   waiting list     particles that were given an id and have no index yet
 // Owns:    ArrayPair, WaitingList, MaterialStorage, ParticlesStorage, ParticlesAccess, ToStorage, ToMaterialArrays,
 //          BuildParticlesFromEntries, ComputeAllocatedBytes, ApplyNextParticleIdForTest, ApplyCommittedIdForTest,
-//          ApplyMergeWaitPassesForTest, CommittedStateForTest, ApplyCommittedStateForTest
+//          ApplyMergeWaitPassesForTest, CommittedStateForTest, ApplyCommittedStateForTest, MaterialTryState,
+//          ParticlesTryState, ParticlesTryAccess, ToArrayBit, BuildFieldsFromBuffers, ApplyRemovalMarkForTest
 // Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), MemoryEstimateEntry (base/memory_count.h),
 //          RunMemory (base/run_memory.h), OrderBuffers (base/stable_order.h), SumBuffers (base/ordered_sums.h),
-//          Particles, ParticlesSettings (particles/particles.h), MaterialArrays (particles/material_arrays.h)
-// Used by: particles/particles_cpu.cc and the tests of the particles module
+//          Particles, ParticlesSettings (particles/particles.h), MaterialArrays (particles/material_arrays.h),
+//          ParticlesTry (particles/particles_try.h), ParticlesArray (particles/particle_memory_estimate.h)
+// Used by: particles/particles_cpu.cc, the try, adding and grouping of the particles module, and its tests
 // Read:    docs/method-paper/fluidity-method.typ <sec-particles>
 
 #pragma once
@@ -49,8 +51,10 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/particles/material_arrays.h"
 #include "fluidity/particles/particle_fields.h"
+#include "fluidity/particles/particle_memory_estimate.h"
 #include "fluidity/particles/particles.h"
 #include "fluidity/particles/particles_error.h"
+#include "fluidity/particles/particles_try.h"
 
 namespace fluidity::particles {
 
@@ -135,6 +139,42 @@ struct ParticlesStorage {
   Buffer<ParticlesFailure> run_on_failure;  // One entry.
 };
 
+// What a try has done to one material so far.
+struct MaterialTryState {
+  // Particles in the try's arrays: the committed ones until a grouping, then those that grouping kept and brought in.
+  std::size_t particle_count = 0;
+  std::size_t waiting_count = 0;  // Particles in the waiting list.
+  std::size_t removal_mark_count = 0;  // Entries of removal_marks that are not 0.
+  // One bit for each array, as ToArrayBit gives it: set when the newest values of the array are in its try buffer.
+  std::uint32_t changed_arrays = 0;
+};
+
+// What a try holds. The committed values are in the ParticlesStorage and change only at a commit.
+struct ParticlesTryState {
+  std::vector<MaterialTryState> materials;  // One for each material.
+  std::uint64_t next_particle_id = 1;  // Greater than every id the try or its particles gave.
+  std::uint32_t block_count = 0;  // Blocks of the try's grouping: the committed one until the try groups.
+  grid::GridVersion grid_version{.value = 0};  // The grid version of that grouping.
+  bool has_grouped = false;  // GroupParticlesByBlock ran in this try.
+};
+
+// The bit of an array in MaterialTryState::changed_arrays.
+constexpr std::uint32_t ToArrayBit(ParticlesArray array) {
+  return std::uint32_t{1} << static_cast<std::uint32_t>(array);
+}
+
+// The way the module's own code gets inside a ParticlesTry. Each function requires a try that holds its state.
+struct ParticlesTryAccess {
+  static ParticlesTry Make(Particles& particles, std::unique_ptr<ParticlesTryState> state);
+  static Particles& Owner(const ParticlesTry& particles_try);
+  static ParticlesTryState& State(ParticlesTry& particles_try);
+  static const ParticlesTryState& State(const ParticlesTry& particles_try);
+  // Ends the try without a commit: the committed values stay as they were and a new try may start.
+  static void Drop(ParticlesTry& particles_try);
+  // Ends the try and gives its state, for CommitTry.
+  static std::unique_ptr<ParticlesTryState> Take(ParticlesTry& particles_try);
+};
+
 // The way the module's own code gets inside a Particles.
 struct ParticlesAccess {
   static Particles Make(std::unique_ptr<ParticlesStorage> storage);
@@ -165,6 +205,19 @@ std::expected<Particles, ParticlesFailure> BuildParticlesFromEntries(
     RunMemory& run_memory
 );
 
+// Gives the arrays of one material for a run of cell blocks, as BuildFieldsToRead does, for `block_total` blocks of
+// grouping. An array whose bit is set in `changed_arrays` (ToArrayBit) points at its try buffer, any other at its
+// committed buffer; its group_begin entries come from the buffer of kGroupBegin.
+// Requires: material_index < storage.materials.size().
+// Fails: as BuildFieldsToRead of Particles.
+std::expected<ParticleFields, ParticlesFailure> BuildFieldsFromBuffers(
+    const ParticlesStorage& storage,
+    std::size_t material_index,
+    grid::CellBlockRange cell_blocks,
+    std::uint32_t block_total,
+    std::uint32_t changed_arrays
+);
+
 // Bytes: the exact bytes of every buffer of the object, without the rounding of memory pieces, so that it equals
 // ComputeMemoryBytes of the estimate (with any counts).
 std::uint64_t ComputeAllocatedBytes(const Particles& particles);
@@ -184,6 +237,17 @@ std::expected<void, ParticlesFailure> ApplyMergeWaitPassesForTest(
     Particles& particles,
     std::size_t material_index,
     std::span<const std::uint8_t> merge_wait_passes
+);
+
+// Sets the removal mark of one particle of a material in the try, and keeps the count of marks right. No stage sets
+// marks yet; this is how a test makes a removed particle.
+// Fails: kBadInput for a material_index out of range, a particle_index not below the material's particle_count in the
+//   try, or particles on the GPU.
+std::expected<void, ParticlesFailure> ApplyRemovalMarkForTest(
+    ParticlesTry& particles_try,
+    std::size_t material_index,
+    std::size_t particle_index,
+    std::uint8_t removal_mark
 );
 
 // The committed numbers that no public call sets before a commit exists.

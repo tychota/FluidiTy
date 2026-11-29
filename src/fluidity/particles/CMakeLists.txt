@@ -1,4 +1,7 @@
 fluidity_add_headers(
+  add_particles.h
+  group_particles_by_block.h
+  group_particles_by_block_steps.h
   material_arrays.h
   particle_fields.h
   particle_memory_estimate.h
@@ -6,10 +9,33 @@ fluidity_add_headers(
   particles_error.h
   particles_error_message.h
   particles_storage.h
+  particles_try.h
   split_and_merge_math.h
 )
 
-target_sources(fluidity PRIVATE particle_memory_estimate.cc particles_cpu.cc particles_error_message.cc)
+target_sources(
+  fluidity
+  PRIVATE
+    add_particles_cpu.cc
+    group_particles_by_block_cpu.cc
+    particle_memory_estimate.cc
+    particles_cpu.cc
+    particles_error_message.cc
+    particles_try_cpu.cc
+)
+
+fluidity_add_test(
+  add_particles_test SOURCES add_particles.test.cc LABEL cpu LINKS fluidity_particles_test_support
+)
+fluidity_add_test(
+  group_particles_by_block_test
+  SOURCES group_particles_by_block.test.cc
+  LABEL cpu
+  LINKS fluidity_particles_test_support
+)
+fluidity_add_test(
+  particles_try_test SOURCES particles_try.test.cc LABEL cpu LINKS fluidity_particles_test_support
+)
 
 fluidity_add_test(particle_fields_test SOURCES particle_fields.test.cc LABEL cpu)
 fluidity_add_test(particles_error_test SOURCES particles_error.test.cc LABEL cpu)

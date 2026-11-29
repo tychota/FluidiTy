@@ -1,0 +1,470 @@
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <span>
+#include <vector>
+
+#include "fluidity/base/buffer.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/base/stable_order.h"
+#include "fluidity/base/vec3.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/staggered_grid.h"
+#include "fluidity/particles/group_particles_by_block.h"
+#include "fluidity/particles/group_particles_by_block_steps.h"
+#include "fluidity/particles/particle_memory_estimate.h"
+#include "fluidity/particles/particles.h"
+#include "fluidity/particles/particles_error.h"
+#include "fluidity/particles/particles_error_message.h"
+#include "fluidity/particles/particles_storage.h"
+#include "fluidity/particles/particles_try.h"
+
+namespace fluidity::particles {
+namespace {
+
+constexpr std::size_t kPartBytes = sizeof(std::uint64_t);  // The working array holds this many bytes per particle.
+
+// One array of a material as bytes, with the waiting list's copy of it, for the move of step 3. An element is what one
+// particle has of the array: one value, or ingredient_count values for the ingredient fractions.
+struct ArrayBytes {
+  ParticlesArray array = ParticlesArray::kId;
+  std::span<std::byte> committed;
+  std::span<std::byte> for_try;
+  std::span<const std::byte> waiting;
+  std::size_t element_bytes = 0;
+};
+
+// The arrays the waiting list holds, 14 at most, as bytes. A fixed array, so that building it allocates nothing.
+struct MovedArrays {
+  static constexpr std::size_t kMaxCount = 14;
+  std::array<ArrayBytes, kMaxCount> items{};
+  std::size_t count = 0;
+};
+
+template <BufferValue Value>
+std::span<std::byte> ToBytes(Buffer<Value>& buffer) {
+  return std::as_writable_bytes(std::span<Value>(buffer.data(), buffer.size()));
+}
+
+template <BufferValue Value>
+std::span<const std::byte> ToBytes(const Buffer<Value>& buffer) {
+  return std::as_bytes(std::span<const Value>(buffer.data(), buffer.size()));
+}
+
+// Adds the array to the list when the material carries it.
+template <BufferValue Value>
+void AddArrayBytes(
+    MovedArrays& list,
+    ParticlesArray array,
+    ArrayPair<Value>& pair,
+    const Buffer<Value>& waiting,
+    std::size_t values_per_particle
+) {
+  if (pair.for_try.size() == 0) {
+    return;
+  }
+  list.items[list.count] = {
+      .array = array,
+      .committed = ToBytes(pair.committed),
+      .for_try = ToBytes(pair.for_try),
+      .waiting = ToBytes(waiting),
+      .element_bytes = sizeof(Value) * values_per_particle,
+  };
+  list.count += 1;
+}
+
+// The arrays the waiting list holds, as bytes. position_when_grouped is not among them: grouping sets it.
+MovedArrays BuildMovedArrays(MaterialStorage& arrays, std::size_t ingredient_count) {
+  MovedArrays list;
+  const WaitingList& waiting = arrays.waiting_list;
+  AddArrayBytes(list, ParticlesArray::kId, arrays.id, waiting.id, 1);
+  AddArrayBytes(list, ParticlesArray::kPosition, arrays.position, waiting.position, 1);
+  AddArrayBytes(
+      list,
+      ParticlesArray::kVelocityForNextStep,
+      arrays.velocity_for_next_step,
+      waiting.velocity_for_next_step,
+      1
+  );
+  AddArrayBytes(
+      list,
+      ParticlesArray::kFittedVelocityChange,
+      arrays.fitted_velocity_change,
+      waiting.fitted_velocity_change,
+      1
+  );
+  AddArrayBytes(list, ParticlesArray::kMass, arrays.mass, waiting.mass, 1);
+  AddArrayBytes(list, ParticlesArray::kRestVolume, arrays.rest_volume, waiting.rest_volume, 1);
+  AddArrayBytes(list, ParticlesArray::kVolumeRatio, arrays.volume_ratio, waiting.volume_ratio, 1);
+  AddArrayBytes(list, ParticlesArray::kFlags, arrays.flags, waiting.flags, 1);
+  AddArrayBytes(list, ParticlesArray::kSizeLevel, arrays.size_level, waiting.size_level, 1);
+  AddArrayBytes(list, ParticlesArray::kMergeWaitPasses, arrays.merge_wait_passes, waiting.merge_wait_passes, 1);
+  AddArrayBytes(
+      list,
+      ParticlesArray::kIngredientFractions,
+      arrays.ingredient_fractions,
+      waiting.ingredient_fractions,
+      ingredient_count
+  );
+  AddArrayBytes(list, ParticlesArray::kSpringyDeformation, arrays.springy_deformation, waiting.springy_deformation, 1);
+  AddArrayBytes(
+      list,
+      ParticlesArray::kPermanentVolumeChange,
+      arrays.permanent_volume_change,
+      waiting.permanent_volume_change,
+      1
+  );
+  AddArrayBytes(list, ParticlesArray::kPlateSide, arrays.plate_side, waiting.plate_side, 1);
+  return list;
+}
+
+// Moves one array into the new order. Item `order[j]` of the input becomes particle j of the try's buffer. An input
+// item below `kept_count` is a particle of the try's arrays, any other a waiting one.
+//
+// A buffer that holds the committed values is gathered into the try buffer. A buffer the try already changed is
+// gathered in place: the elements of the input are in the very buffer being written, so each 8-byte part of every
+// element is first gathered into `working` and then written back. Parts, not elements, because the working array has
+// 8 bytes for each particle whatever the array.
+void MoveArray(
+    const ArrayBytes& array,
+    bool is_changed,
+    std::size_t kept_count,
+    std::span<const std::uint32_t> order,
+    std::span<std::byte> working
+) {
+  const std::size_t element_bytes = array.element_bytes;
+  const std::span<const std::byte> newest =
+      is_changed ? std::span<const std::byte>(array.for_try) : std::span<const std::byte>(array.committed);
+  const auto find_source = [&](std::uint32_t item) {
+    return item < kept_count ? newest.subspan(std::size_t{item} * element_bytes, element_bytes)
+                             : array.waiting.subspan((std::size_t{item} - kept_count) * element_bytes, element_bytes);
+  };
+  if (!is_changed) {
+    for (std::size_t place = 0; place < order.size(); ++place) {
+      const std::span<const std::byte> source = find_source(order[place]);
+      std::ranges::copy(source, array.for_try.begin() + static_cast<std::ptrdiff_t>(place * element_bytes));
+    }
+    return;
+  }
+  for (std::size_t part_offset = 0; part_offset < element_bytes; part_offset += kPartBytes) {
+    const std::size_t part_bytes = std::min(kPartBytes, element_bytes - part_offset);
+    for (std::size_t place = 0; place < order.size(); ++place) {
+      const std::span<const std::byte> source = find_source(order[place]).subspan(part_offset, part_bytes);
+      std::ranges::copy(source, working.begin() + static_cast<std::ptrdiff_t>(place * kPartBytes));
+    }
+    for (std::size_t place = 0; place < order.size(); ++place) {
+      const auto written = working.begin() + static_cast<std::ptrdiff_t>(place * kPartBytes);
+      std::copy(
+          written,
+          written + static_cast<std::ptrdiff_t>(part_bytes),
+          array.for_try.begin() + static_cast<std::ptrdiff_t>((place * element_bytes) + part_offset)
+      );
+    }
+  }
+}
+
+// How far one axis of a move is above the limit, m: 0 when it is not above it.
+double ComputeExcess(double position, double position_when_grouped, double limit) {
+  const double excess = std::abs(position - position_when_grouped) - limit;
+  return excess > 0 ? excess : 0;
+}
+
+// What the sort found out about one material: how many particles it keeps.
+struct MaterialOrder {
+  std::size_t kept_count = 0;  // Particles after grouping: the input without the dropped ones.
+};
+
+ParticlesFailure ToFailure(const BufferError error, std::size_t material_index) {
+  ParticlesFailure failure = ToParticlesFailure(error, 0);
+  failure.material_index = static_cast<std::uint32_t>(material_index);
+  return failure;
+}
+
+// Finds the order of one material's particles, the try's arrays then the waiting list, and leaves it in the material's
+// second_order and the keys in its grouping_keys. Writes only those working buffers. Reads the newest id and position.
+//
+// Steps: 1 sort by id  2 find each key and the lowest id outside the grid  3 sort by key
+std::expected<MaterialOrder, ParticlesFailure> FindOrderOfMaterial(
+    ParticlesStorage& storage,
+    std::size_t material_index,
+    const MaterialTryState& material_state,
+    const grid::GridTables& tables
+) {
+  MaterialStorage& arrays = storage.arrays[material_index];
+  const std::size_t grouped_count = material_state.particle_count;
+  const std::size_t item_count = grouped_count + material_state.waiting_count;
+  const bool has_changed_id = (material_state.changed_arrays & ToArrayBit(ParticlesArray::kId)) != 0;
+  const bool has_changed_position = (material_state.changed_arrays & ToArrayBit(ParticlesArray::kPosition)) != 0;
+  const std::uint64_t* grouped_id = has_changed_id ? arrays.id.for_try.data() : arrays.id.committed.data();
+  const Vec3* grouped_position =
+      has_changed_position ? arrays.position.for_try.data() : arrays.position.committed.data();
+  const std::uint8_t* removal_marks = material_state.removal_mark_count != 0 ? arrays.removal_marks.data() : nullptr;
+  std::uint64_t* keys = arrays.grouping_keys.data();
+  if (!storage.order_buffers.has_value()) {
+    // BuildParticles always makes them, so a missing set is a fault in FluidiTy.
+    return std::unexpected(
+        ParticlesFailure{
+            .error = ParticlesError::kInternalFault,
+            .material_index = static_cast<std::uint32_t>(material_index),
+        }
+    );
+  }
+  OrderBuffers& order_buffers = *storage.order_buffers;
+  const auto find_id = [&](std::size_t item) {
+    return item < grouped_count ? grouped_id[item] : arrays.waiting_list.id.data()[item - grouped_count];
+  };
+
+  // Step 1: ids are unique, so the first pass puts the items in id order and the second keeps it for equal keys.
+  for (std::size_t item = 0; item < item_count; ++item) {
+    keys[item] = find_id(item);
+  }
+  if (const std::expected<void, BufferError> sorted =
+          BuildStableOrder(arrays.grouping_keys, item_count, nullptr, arrays.first_order, order_buffers);
+      !sorted.has_value()) {
+    return std::unexpected(ToFailure(sorted.error(), material_index));
+  }
+
+  // Step 2: a removed or replaced particle gets the largest key and is not looked up, so one outside the grid is no
+  // error. Of the kept particles outside the grid the lowest id is reported, whatever order the sort gives.
+  std::uint64_t lowest_outside_id = 0;
+  std::size_t dropped_count = 0;
+  for (std::size_t item = 0; item < item_count; ++item) {
+    const bool is_grouped = item < grouped_count;
+    const Vec3 position =
+        is_grouped ? grouped_position[item] : arrays.waiting_list.position.data()[item - grouped_count];
+    const std::uint8_t removal_mark = (removal_marks != nullptr && is_grouped) ? removal_marks[item] : 0;
+    const std::uint64_t key = ComputeGroupingKey(tables, position, removal_mark);
+    if (key == kOutsideGridGroupingKey) {
+      const std::uint64_t id = find_id(item);
+      lowest_outside_id = lowest_outside_id == 0 ? id : std::min(lowest_outside_id, id);
+    }
+    if (key == kDroppedGroupingKey) {
+      dropped_count += 1;
+    }
+    keys[item] = key;
+  }
+  if (lowest_outside_id != 0) {
+    return std::unexpected(
+        ParticlesFailure{
+            .error = ParticlesError::kOutsideGrid,
+            .material_index = static_cast<std::uint32_t>(material_index),
+            .particle_id = lowest_outside_id,
+        }
+    );
+  }
+
+  // Step 3: the second pass is stable, so equal keys stay in id order and the dropped items, with the largest key, are
+  // last.
+  if (const std::expected<void, BufferError> sorted =
+          BuildStableOrder(arrays.grouping_keys, item_count, &arrays.first_order, arrays.second_order, order_buffers);
+      !sorted.has_value()) {
+    return std::unexpected(ToFailure(sorted.error(), material_index));
+  }
+  return MaterialOrder{.kept_count = item_count - dropped_count};
+}
+
+// Writes group_begin and cell_begin of the try for the kept particles, whose keys in order are
+// keys[order[0]] ... keys[order[kept_count - 1]], ascending.
+//
+// Method: one walk. The begin of a block is the index of its first particle, or of the next block's when it has none;
+// the begin of a cell place, counted from its block's begin, is the index of its first particle or of the next
+// place's. So each entry is written when the walk reaches the first particle after it, and the entries after the last
+// particle are written at the end.
+// Example: keys 0, 0, 1, 64 over 2 blocks: group_begin {0, 3, 4}; cell_begin of block 0 is 0, 2, 3, 3, ... and of
+// block 1 it is 0, 0, ....
+void WriteTables(
+    MaterialStorage& arrays,
+    std::span<const std::uint32_t> order,
+    std::span<const std::uint64_t> keys,
+    std::uint32_t block_count
+) {
+  std::uint64_t* group_begin = arrays.group_begin.for_try.data();
+  std::uint32_t* cell_begin = arrays.cell_begin.for_try.data();
+  constexpr std::size_t kPlaces = grid::kCellPlacesPerBlock;
+  std::size_t next_group = 0;
+  std::size_t next_place = 0;
+  for (std::size_t index = 0; index < order.size(); ++index) {
+    const std::uint64_t key = keys[order[index]];
+    const std::size_t block = key / kPlaces;
+    assert(block < block_count);
+    while (next_group <= block) {
+      group_begin[next_group] = index;
+      next_group += 1;
+    }
+    while (next_place <= key) {
+      cell_begin[next_place] = static_cast<std::uint32_t>(index - group_begin[next_place / kPlaces]);
+      next_place += 1;
+    }
+  }
+  while (next_group <= block_count) {
+    group_begin[next_group] = order.size();
+    next_group += 1;
+  }
+  while (next_place < std::size_t{block_count} * kPlaces) {
+    cell_begin[next_place] = static_cast<std::uint32_t>(order.size() - group_begin[next_place / kPlaces]);
+    next_place += 1;
+  }
+}
+
+// Moves every array of one material into the new order, writes position_when_grouped and the two tables, and updates
+// the try's record of the material. Cannot fail: it touches CPU memory only, after the order was found.
+void MoveMaterial(
+    ParticlesStorage& storage,
+    std::size_t material_index,
+    const MaterialOrder& material_order,
+    std::uint32_t block_count,
+    MaterialTryState& material_state
+) {
+  MaterialStorage& arrays = storage.arrays[material_index];
+  const std::size_t grouped_count = material_state.particle_count;
+  const std::size_t kept_count = material_order.kept_count;
+  const std::span<const std::uint32_t> order(arrays.second_order.data(), kept_count);
+  const std::span<std::byte> working = ToBytes(arrays.regroup_working_array);
+  const MovedArrays moved_arrays = BuildMovedArrays(arrays, storage.materials[material_index].ingredient_count);
+  std::uint32_t changed_arrays = material_state.changed_arrays;
+  for (const ArrayBytes& array : std::span<const ArrayBytes>(moved_arrays.items.data(), moved_arrays.count)) {
+    const bool is_changed = (material_state.changed_arrays & ToArrayBit(array.array)) != 0;
+    MoveArray(array, is_changed, grouped_count, order, working);
+    changed_arrays |= ToArrayBit(array.array);
+  }
+
+  // Mark: position_when_grouped is the position just moved. The tables come from the sorted keys.
+  std::copy_n(arrays.position.for_try.data(), kept_count, arrays.position_when_grouped.for_try.data());
+  WriteTables(
+      arrays,
+      order,
+      std::span<const std::uint64_t>(arrays.grouping_keys.data(), arrays.grouping_keys.size()),
+      block_count
+  );
+  changed_arrays |= ToArrayBit(ParticlesArray::kPositionWhenGrouped) | ToArrayBit(ParticlesArray::kGroupBegin)
+      | ToArrayBit(ParticlesArray::kCellBegin);
+
+  // The removal marks named particles of the old arrays, and none is left in the new ones.
+  if (material_state.removal_mark_count != 0) {
+    std::fill_n(arrays.removal_marks.data(), grouped_count, std::uint8_t{0});
+  }
+  material_state.particle_count = kept_count;
+  material_state.waiting_count = 0;
+  material_state.removal_mark_count = 0;
+  material_state.changed_arrays = changed_arrays;
+}
+
+}  // namespace
+
+std::expected<void, ParticlesFailure>
+GroupParticlesByBlock(ParticlesTry& particles_try, const grid::StaggeredGrid& grid) {
+  // Steps: 1 the grid and the processor  2 find the order of every material  3 move every material  4 record the grid
+  ParticlesTryState& state = ParticlesTryAccess::State(particles_try);
+  ParticlesStorage& storage = ToStorage(ParticlesTryAccess::Owner(particles_try));
+
+  // Step 1: a grid with more blocks than the tables have room for fails before anything is read.
+  if (storage.run_on != RunOn::kCpu) {
+    return std::unexpected(ParticlesFailure{.error = ParticlesError::kRunOnCallFailed});
+  }
+  if (grid.run_on() != RunOn::kCpu) {
+    return std::unexpected(ParticlesFailure{.error = ParticlesError::kBadInput});
+  }
+  const std::uint32_t block_count = grid.counts().cell_blocks;
+  if (block_count > storage.max_cell_blocks) {
+    return std::unexpected(
+        ParticlesFailure{.error = ParticlesError::kTooManyParticles, .magnitude = static_cast<double>(block_count)}
+    );
+  }
+  const grid::GridTables tables = grid.tables(RunOn::kCpu);
+
+  // Step 2: every material is checked before any array is written, so a failure leaves the try as it was.
+  std::vector<MaterialOrder> material_orders;
+  material_orders.reserve(state.materials.size());
+  for (std::size_t index = 0; index < state.materials.size(); ++index) {
+    const std::expected<MaterialOrder, ParticlesFailure> found =
+        FindOrderOfMaterial(storage, index, state.materials[index], tables);
+    if (!found.has_value()) {
+      return std::unexpected(found.error());
+    }
+    material_orders.push_back(*found);
+  }
+
+  // Step 3.
+  for (std::size_t index = 0; index < state.materials.size(); ++index) {
+    MoveMaterial(storage, index, material_orders[index], block_count, state.materials[index]);
+  }
+
+  // Step 4: a commit takes these over.
+  state.block_count = block_count;
+  state.grid_version = grid.version();
+  state.has_grouped = true;
+  return {};
+}
+
+std::expected<void, ParticlesFailure>
+CheckGrouping(const ParticlesTry& particles_try, const grid::StaggeredGrid& grid, const GroupingSettings& settings) {
+  const ParticlesTryState& state = ParticlesTryAccess::State(particles_try);
+  const ParticlesStorage& storage = ToStorage(ParticlesTryAccess::Owner(particles_try));
+
+  // Stale first: a particle that waits or is marked, or a grid of another version, makes every position check moot.
+  for (std::size_t index = 0; index < state.materials.size(); ++index) {
+    const MaterialTryState& material_state = state.materials[index];
+    const std::size_t unfinished_count = material_state.waiting_count + material_state.removal_mark_count;
+    if (unfinished_count != 0) {
+      return std::unexpected(
+          ParticlesFailure{
+              .error = ParticlesError::kGroupingStale,
+              .material_index = static_cast<std::uint32_t>(index),
+              .magnitude = static_cast<double>(unfinished_count),
+          }
+      );
+    }
+  }
+  if (state.grid_version.value != grid.version().value) {
+    return std::unexpected(ParticlesFailure{.error = ParticlesError::kGroupingStale});
+  }
+  if (storage.run_on != RunOn::kCpu) {
+    return std::unexpected(ParticlesFailure{.error = ParticlesError::kRunOnCallFailed});
+  }
+
+  // Moved too far: the lowest id of the first material that has a particle past the limit.
+  for (std::size_t index = 0; index < state.materials.size(); ++index) {
+    const MaterialTryState& material_state = state.materials[index];
+    const MaterialStorage& arrays = storage.arrays[index];
+    const bool has_changed_id = (material_state.changed_arrays & ToArrayBit(ParticlesArray::kId)) != 0;
+    const bool has_changed_position = (material_state.changed_arrays & ToArrayBit(ParticlesArray::kPosition)) != 0;
+    const bool has_changed_grouped =
+        (material_state.changed_arrays & ToArrayBit(ParticlesArray::kPositionWhenGrouped)) != 0;
+    const std::uint64_t* id = has_changed_id ? arrays.id.for_try.data() : arrays.id.committed.data();
+    const Vec3* position = has_changed_position ? arrays.position.for_try.data() : arrays.position.committed.data();
+    const Vec3* position_when_grouped = has_changed_grouped ? arrays.position_when_grouped.for_try.data()
+                                                            : arrays.position_when_grouped.committed.data();
+    std::uint64_t lowest_id = 0;
+    double largest_excess = 0;
+    const double limit = settings.max_move_since_grouped;
+    for (std::size_t particle = 0; particle < material_state.particle_count; ++particle) {
+      // A NaN move is not above the limit, so it is no excess.
+      const double excess_x = ComputeExcess(position[particle].x, position_when_grouped[particle].x, limit);
+      const double excess_y = ComputeExcess(position[particle].y, position_when_grouped[particle].y, limit);
+      const double excess_z = ComputeExcess(position[particle].z, position_when_grouped[particle].z, limit);
+      const double excess = std::max({excess_x, excess_y, excess_z});
+      if (excess > 0 && (lowest_id == 0 || id[particle] < lowest_id)) {
+        lowest_id = id[particle];
+        largest_excess = excess;
+      }
+    }
+    if (lowest_id != 0) {
+      return std::unexpected(
+          ParticlesFailure{
+              .error = ParticlesError::kMovedTooFarSinceGrouped,
+              .material_index = static_cast<std::uint32_t>(index),
+              .particle_id = lowest_id,
+              .magnitude = largest_excess,
+          }
+      );
+    }
+  }
+  return {};
+}
+
+}  // namespace fluidity::particles

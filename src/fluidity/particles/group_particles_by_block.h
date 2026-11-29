@@ -1,0 +1,85 @@
+// Grouping particles by cell block: every array of every material in the order the transfer reads it.
+//
+// Purpose: put the particles of one cell block next to each other, and inside a block the particles of one cell place,
+//   so a stage that works block by block reads a run of memory, and bring added particles in and drop removed ones.
+//
+// Idea: a particle has no place in the arrays until it is grouped. GroupParticlesByBlock finds the active cell of every
+//   particle (the kept ones and the waiting ones), orders each material by the cell place index of that cell and then
+//   by id, and writes every array in that order into the try's buffers. The order key is unique, so the result does
+//   not depend on the sort. Afterwards group_begin says where each block starts and cell_begin where each of its 64
+//   cell places starts. CheckGrouping says whether a grouping can still be used: nothing waits or is marked, the grid
+//   layout is the one it was made for, and nobody moved too far from where it stood when it was grouped.
+//   Example: the six particles of the grid of three blocks, with ids 1 to 6, stand grouped as the ids 2, 4, 6 | 1 | 3,
+//   5 and group_begin is {0, 3, 4, 6}.
+//
+// Words:
+//   cell place     the position of a cell in the grid's tables, block * 64 + place in block
+// Owns:    GroupingSettings, GroupParticlesByBlock, CheckGrouping
+// Uses:    CPU-only guard (base/cpu_only.h), StaggeredGrid (grid/staggered_grid.h), ParticlesTry
+//          (particles/particles_try.h), ParticlesFailure (particles/particles_error.h)
+// Implementation uses: ComputeGroupingKey (particles/group_particles_by_block_steps.h), BuildStableOrder
+//          (base/stable_order.h), ParticlesStorage (particles/particles_storage.h)
+// Used by: the AddNewParticles stage, the resize of cells and particles, and the tests of the particles module
+// Read:    docs/method-paper/fluidity-method.typ <sec-grouping>, <proc-group-particles>
+
+#pragma once
+
+// The guard comes first, so GPU code that includes this file stops at the guard before any library header.
+#include "fluidity/base/cpu_only.h"
+
+#include <expected>
+
+#include "fluidity/grid/staggered_grid.h"
+#include "fluidity/particles/particles_error.h"
+#include "fluidity/particles/particles_try.h"
+
+namespace fluidity::particles {
+
+struct GroupingSettings {
+  double max_move_since_grouped = 0;  // m. Given by the step from the transfer module's rule. Zero: regroup always.
+};
+
+// Reorders every array of every material so that particles of one cell block are contiguous, blocks in the grid's
+// block order, particles inside a block by the cell place of their active cell, then by ascending id. Brings in added
+// particles, drops removed ones, and sets position_when_grouped = position.
+//
+// Method: Procedure <proc-group-particles>. For each material the input is the particles of the try's arrays, then the
+//   waiting ones. A particle with a removal mark gets the key kDroppedGroupingKey and is never looked up. The others
+//   get the cell place index of FindCellAt at their exact position. Two BuildStableOrder passes with the order buffers
+//   of the particles sort by id and then by key. An array whose newest values are committed is gathered into its try
+//   buffer. An array the try already changed (a second grouping in one try) is gathered in place through the
+//   material's working array, 8 bytes of each element at a time. No committed buffer is written. Every check is made
+//   for every material before any array is written, so a failure leaves the grouping of the try as it was. Clears the
+//   waiting list and the removal marks of the try.
+// Order: blocks in the grid's block order, then cell places inside a block, then ids ascending.
+// Example: see the file header.
+// Requires: `grid` is on the CPU and is the grid the particles live in; the particles are in CPU memory.
+// Fails: kBadInput          the grid is not on the CPU
+//        kTooManyParticles  the grid has more cell blocks than max_cell_blocks (magnitude the block count)
+//        kOutsideGrid       a kept particle is in no active cell (the lowest id of the first material that has one;
+//                           magnitude 0)
+//        kRunOnCallFailed   the particles are on the GPU
+//        kInternalFault     a sort pass failed in a way no call produces
+//        On failure the try's grouping, its waiting list and its removal marks are unchanged.
+// Read: docs/method-paper/fluidity-method.typ <proc-group-particles>
+std::expected<void, ParticlesFailure>
+GroupParticlesByBlock(ParticlesTry& particles_try, const grid::StaggeredGrid& grid);
+
+// Ok when the try's grouping can still be used: nothing waiting, same grid layout, nobody moved too far.
+//
+// Method: stale when any particle waits, any removal mark is set, or the grid version differs from the one the try's
+//   grouping was made for. Then, for each material in order, finds the particles with an axis of
+//   position - position_when_grouped strictly above settings.max_move_since_grouped and reports the one with the lowest
+//   id.
+// Units: m, for the limit and the magnitude.
+// Example: limit 0.25 m, a particle that moved 0.3 m on x and 0.1 m on y: kMovedTooFarSinceGrouped, magnitude 0.05.
+// Requires: the particles are in CPU memory.
+// Fails: kGroupingStale            a particle waits, a removal mark is set, or the grid version differs (no particle)
+//        kMovedTooFarSinceGrouped  an axis of the move is above the limit; particle_id is the lowest such id of the
+//                                  first material that has one, magnitude the largest excess of that particle's axes
+//        kRunOnCallFailed          the particles are on the GPU
+// Read: docs/method-paper/fluidity-method.typ <sec-grouping>
+std::expected<void, ParticlesFailure>
+CheckGrouping(const ParticlesTry& particles_try, const grid::StaggeredGrid& grid, const GroupingSettings& settings);
+
+}  // namespace fluidity::particles

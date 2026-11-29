@@ -1,10 +1,12 @@
-// Proves that the shared headers particles/material_arrays.h, particles/particle_fields.h, particles/particles_error.h
-// and particles/split_and_merge_math.h compile as GPU code: label no_gpu.
+// Proves that the shared headers particles/group_particles_by_block_steps.h, particles/material_arrays.h,
+// particles/particle_fields.h, particles/particles_error.h and particles/split_and_merge_math.h compile as GPU code:
+// label no_gpu.
 //
 // The GPU function below is never launched. Compiling it in the CUDA container makes the CUDA compiler generate GPU
 // code for the size level functions of particle_fields.h and for ParticleFields, ArrayToChange,
 // ParticleFieldsToChange, ParticleAmounts, ParticlesFailure, CountRule and ExtraFields read and written by GPU code,
-// and for the split, merge and refill formulas of split_and_merge_math.h.
+// for the split, merge and refill formulas of split_and_merge_math.h, and for the grouping key of
+// group_particles_by_block_steps.h.
 // The CUDA compiler generates GPU code for a shared function only where GPU code calls it, so each function is called
 // here once. A shared function that calls a CPU-only function fails to compile in the CUDA container. That compile is
 // the proof; the test only takes the function's address, which needs no GPU.
@@ -15,6 +17,8 @@
 #include <cstdint>
 
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
+#include "fluidity/particles/group_particles_by_block_steps.h"
 #include "fluidity/particles/material_arrays.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles_error.h"
@@ -29,7 +33,8 @@ __global__ void ComputeWithEverySharedParticlesFunction(
     ParticleFieldsToChange to_change,
     ParticlesFailure* failure,
     std::uint64_t* results,
-    const MaterialArrays arrays
+    const MaterialArrays arrays,
+    const grid::GridTables tables
 ) {
   std::size_t result_index = 0;
   const ParticleSizeLevel size_level = fields.size_level[0];
@@ -60,6 +65,7 @@ __global__ void ComputeWithEverySharedParticlesFunction(
   double merged_fraction = 0;
   ComputeMergedFractions(merged_fractions_in, current_volumes, 2, 1, &merged_fraction);
   const OneParticle refilled = ComputeRefillParticle({.cell_width = 1, .current_volume = 1, .density = 1}, 8, 3);
+  results[result_index++] = ComputeGroupingKey(tables, fields.position[0], fields.flags[0]);
   results[result_index++] = static_cast<std::uint64_t>(merged.gap > kMergeGapFloor)
       + static_cast<std::uint64_t>(merged_fraction + refilled.mass);
 }

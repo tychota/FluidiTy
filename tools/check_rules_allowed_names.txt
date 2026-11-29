@@ -10,3 +10,5 @@ HasConvexDistance  # private predicate of the stepping search: true when a shape
 MoveToRestGapOfNearSurfaces  # private step: moves a point to the rest gap of every near surface at once
 ComesBefore  # the fixed order of cells and blocks, a predicate read as a sentence: first comes before second
 HasField  # decided predicate of the field list (design 3.1): reads as a sentence, list has field
+CommitTry  # decided name (design 3.3): the try passed and replaces the committed state; glossary entry commit
+RejectTry  # decided name (design 3.3): drops a try of the particles; glossary entry reject
