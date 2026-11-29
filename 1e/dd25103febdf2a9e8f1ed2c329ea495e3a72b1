@@ -1,0 +1,46 @@
+src/fluidity/particles/particles_try_cpu.cc
+  s_56b1e1a5849079::t_9d5ef0b7b76376 21
+  s_56b1e1a5849079::t_d8e926d87bc12d 1-2,8,15,61-292,314,318-439,538-635,640-641,667-688,701
+docs/method-paper/fluidity-method.typ
+  s_56b1e1a5849079::t_fff6e272565068 3352-3355
+src/fluidity/particles/group_particles_by_block.h
+  s_56b1e1a5849079::t_490d669701a3c8 55-57,65-67,87-88
+src/fluidity/particles/group_particles_by_block.test.cc
+  s_56b1e1a5849079::t_9cfba15697b72b 466-485,584-630
+src/fluidity/particles/group_particles_by_block_cpu.cc
+  s_56b1e1a5849079::t_5503e284d381be 190-218,395-397,422-430,483-493
+src/fluidity/particles/particles.test.cc
+  s_56b1e1a5849079::t_d051c365d73b24 25-26,31,812-913
+src/fluidity/particles/particles_storage.h
+  s_56b1e1a5849079::t_bcffbac225e1cf 21-22,151-153,228-251
+src/fluidity/particles/particles_try.h
+  s_56b1e1a5849079::t_060034c18d00b9 15-23,27,106-108,111-114,119-152,157-159,163-168
+src/fluidity/particles/particles_try.test.cc
+  s_56b1e1a5849079::t_0f2d47f16207b0 15,17,25,267-849
+src/fluidity/particles/testing/particles_support.cc
+  s_56b1e1a5849079::t_c1cbfed7c0ec08 26,31,405-437
+src/fluidity/particles/testing/particles_support.h
+  s_56b1e1a5849079::t_df649d887fb146 26-27,32-33,59,62,245-264
+tests/particles/CMakeLists.txt
+  s_56b1e1a5849079::t_940cc34f722ee1 70-81
+tests/particles/try_values_against_model.test.cc
+  s_56b1e1a5849079::t_561469feff99af 1-240
+tools/check_rules_allowed_names.txt
+  s_56b1e1a5849079::t_1d66242b8485e8 15
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1edd25103febdf2a9e8f1ed2c329ea495e3a72b1",
+  "prompts": {},
+  "sessions": {
+    "s_56b1e1a5849079": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "136ad03a-4993-4f8e-9f9d-944a01a4a85b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
