@@ -37,6 +37,7 @@
 #import "figures/particle_fields.typ": particle-fields-figure
 #import "figures/particle_grouping.typ": particle-grouping-figure
 #import "figures/particle_try.typ": particle-try-figure
+#import "figures/particle_add_remove_order.typ": particle-add-remove-order-figure
 #import "figures/particle_split.typ": particle-split-figure
 #import "figures/particle_merge.typ": particle-merge-figure
 
@@ -793,7 +794,7 @@ Six shapes exist (@fig-solid-shapes, @fig-round-solids). Each is described in it
   inside. Each closed side is an unbounded flat face whose normal points into the box. Its sides carry the Blender
   names of @sec-conventions: left (−X, `kLowX`), right (+X, `kHighX`), front (−Y, `kLowY`), back (+Y, `kHighY`),
   bottom (−Z, `kLowZ`) and top (+Z, `kHighZ`). By default every side is closed except the top. A particle that
-  leaves through an open side is removed by the particles module, not by contact.
+  leaves through an open side is removed by the particles module at the start of the next step, not by contact.
 
 #figure(
   solid-shapes-figure(),
@@ -3306,9 +3307,9 @@ is set to `position`, so a later check can tell how far a particle has moved sin
 )
 
 `CheckGrouping` returns `kGroupingStale` after any add or remove until grouping runs again, and
-`kMovedTooFarSinceGrouped`
-when any axis of `position − position_when_grouped` is larger than `max_move_since_grouped`. A particle may leave its
-cell between two groupings: the groups then stay as they were, and the order key is the cell of `position_when_grouped`.
+`kMovedTooFarSinceGrouped` when any axis of `position − position_when_grouped` is larger than
+`max_move_since_grouped`. A particle may leave its cell between two groupings: the groups then stay as they were, and
+the order key is the cell of `position_when_grouped`.
 The old code's shifted bins and ties in order of arrival are not kept.
 
 == A try and its commit <sec-particle-try>
@@ -3333,8 +3334,7 @@ the committed values. A try is a set of changes made in the other buffers, and i
   are the same. This is safe because a stage visits one particle at a time and reads that particle's own values before
   it writes them, so changing in place gives the same bytes. The grouping is not such a stage: it moves particles to
   other indexes, so it gathers through a working array (@proc-group-particles). `velocity.for_this_step` has one
-  buffer: it is made and
-  used inside one try.
+  buffer: it is made and used inside one try.
 + After a failed stage the try's arrays are unspecified, and the try can only be rejected.
 + `CommitTry` checks that each changed array was written for all cell blocks, then makes the try's buffers the committed
   ones (@proc-commit-try).
@@ -3353,11 +3353,12 @@ try's buffer, one copy for each run of blocks, and then both are the try's buffe
 Contact meets this rule too. `contact::MoveParticles` accepts a moved position that is the same pointer as its start
 position, and a velocity for the next step that is the same pointer as the velocity it reads, which is the try's
 buffer; any other overlap is still `kBadInput`. The step passes them so in every step, because `MixParticleVelocity`
-writes the
-velocity that the contact call then reads and writes.
+writes the velocity that the contact call then reads and writes.
 
 *Removal marks.* A try also has one byte for every grouped particle: 0 for kept, `1 + RemoveReason` for removed, and
 255 for replaced by a split or a merge. A replaced particle is not a removal, and it is not in any removed amount.
+A mark is set only before the try's grouping, and that grouping drops the marked particles and clears every mark, so a
+committed state holds none (@sec-add-remove).
 
 #procedure(
   [`CommitTry`, the try becomes the committed state],
@@ -3365,8 +3366,11 @@ velocity that the contact call then reads and writes.
   inputs: [the try, with the written marks of every cell block; `committed_time`, the new `time`.],
   outputs: [the committed buffers of every changed array; `time`; `state_version`; `grouping_version` when the commit
     carried a regrouping.],
-  fails: [a changed array was not written for all cell blocks (`kArrayPartlyWritten`); nothing changes and the try is
-    dropped.],
+  fails: [a particle waits or a removal mark is set (`kGroupingStale`), or a changed array was not written for all cell
+    blocks (`kArrayPartlyWritten`); nothing changes and the try is dropped.],
+  ([Check grouped], [No particle waits and no removal mark is set; the grouping of this try brought the waiting
+    particles in and dropped the removed ones. Otherwise the result is `kGroupingStale`, and the committed state is as
+    before.]),
   ([Check], [A changed array must be in the written marks of every cell block. A `ReadParticleGroups` of a range
     counts as a write of its blocks (@sec-particle-copies). A changed array that some cell block lacks is
     `kArrayPartlyWritten`, and the committed state is as before. An array no stage changed is never a failure.]),
@@ -3382,8 +3386,7 @@ velocity that the contact call then reads and writes.
 == Split one particle into eight <sec-split>
 
 A particle is as wide as the cell it was made for: a particle of size level $l$ stands for a cell of width $H$, the
-width
-of size level $l$, and its `size_level` says so. When a cell is split into eight, the particle in it has to become
+width of size level $l$, and its `size_level` says so. When a cell is split into eight, the particle in it has to become
 eight particles of size level $l + 1$ without losing mass, momentum, angular momentum or kinetic energy. Eight children
 that sat at the centres of the eight small cells, at $plus.minus H \/ 4$ on each axis, would keep mass and momentum, but
 neither the angular momentum nor the kinetic energy of the fitted change $C$: the spread of the particle's position over
@@ -3455,9 +3458,8 @@ into coarse cells would pile up beyond eight in one cell.
     until the descendants match: $k = c$ minus the parent's `size_level` generations, at most `size_level_count - 1`.
     The $8^k$ descendants are computed in one go, none of the middle generations is written: generation $g$ has width
     $H \/ 2^g$ and offset $sqrt(3) \/ 4 space H \/ 2^g$, a descendant lies at $bold(x)$ plus the sum of the offsets of
-    its
-    generations, moves with $bold(v) + C$ times its distance from $bold(x)$, has mass and rest volume divided by $8^k$,
-    and has `size_level` $c$. They are in descendant order, the child index of the first generation most
+    its generations, moves with $bold(v) + C$ times its distance from $bold(x)$, has mass and rest volume divided by
+    $8^k$, and has `size_level` $c$. They are in descendant order, the child index of the first generation most
     significant, and get $8^k$ consecutive ids. In any other cell one generation is made per pass.]),
   closing: [Nothing stops a split: the faces around a child are not looked at. Mass, rest volume, momentum, angular
     momentum and $E$ are kept by the algebra of @eq-split-offset.],
@@ -3686,43 +3688,54 @@ surface needs them and refill; here the size of a particle follows its cell inst
 order, and appends the particles to the try's waiting list: one per material, with room for `max_added_per_try`
 particles of every array the material carries except `position_when_grouped` and `velocity.for_this_step`. Ids come
 from one `next_particle_id` for all materials and start at 1. Both reasons, `kFromSource` and `kRefillRegion`, start
-with
-`kHasOwnMotion` off. The reason only labels the amounts the call returns: `kFromSource` is new material, and
+with `kHasOwnMotion` off. The reason only labels the amounts the call returns: `kFromSource` is new material, and
 `kRefillRegion` is material that was already counted on the grid, such as the gas markers `gas::FindMarkerChanges`
 adds. A waiting particle has no index; the next grouping puts it in its place.
 
 `ComputeRefillParticle` gives the particles of one cell. For $n$ particles in a cell of width $h$, particle 0 is at the
 centre when $n$ is odd. The others go in pairs to opposite `cell_eighth` centres, at $plus.minus h \/ 4$ on each axis,
-lowest
-eighth first, with $x$ as bit 0. With the cell's density $rho$ and current volume $V$, and the volume ratio $r$ of the
-cell, a particle has
+lowest eighth first, with $x$ as bit 0. With the cell's density $rho$ and current volume $V$, and the volume ratio $r$
+of the cell, a particle has
 $ m = rho V / n, quad V_"rest" = V / (n r), quad bold(v) = bold(v)_"cell" + C bold(o), $
 where $C$ is the fitted velocity change and $bold(o)$ the particle's offset from the cell centre. With $n = 8$, the
 seeding and refill count, the eight particles sit at the centres of the cell eighths in the order 0, 7, 1, 6, 2, 5, 3,
-4,
-and for a volume ratio of 1 and a current volume of $w^3$ each has a `rest_volume` of $(w \/ 2)^3$. Ferstl et al. [17]
-keep particles only near the surface and also refill them.
+4, and for a volume ratio of 1 and a current volume of $w^3$ each has a `rest_volume` of $(w \/ 2)^3$. Ferstl et al.
+[17] keep particles only near the surface and also refill them.
 
-`RemoveParticles` marks particles by index with their `RemoveReason`; the removal mark of each is set in the try. They
-stay readable until the next grouping drops them, and the call returns their amounts so that the caller's ledger can say
-where the material went. `kMarkerNotNeeded` labels a gas marker that the upkeep of the gas removes, because a cell has
-too many or no longer holds gas; like every reason it changes nothing but the label. After any add or remove,
-`CheckGrouping` returns `kGroupingStale` until `GroupParticlesByBlock` runs (@proc-group-particles).
+`RemoveParticles` marks particles by index with their `RemoveReason`; the removal mark of each is set in the try. The
+call returns their amounts so that the caller's ledger can say where the material went. `kMarkerNotNeeded` labels a gas
+marker that the upkeep of the gas removes, because a cell has too many or no longer holds gas; like every reason it
+changes nothing but the label.
+
+A try adds and removes only before it groups (@fig-particle-add-remove-order). The marked particles stay readable
+until the grouping of the same try drops them, and that grouping also brings the waiting particles in, so a committed
+state holds no waiting particle, no removed particle and no removal mark. `CheckGrouping` returns `kGroupingStale`
+after any add or remove until `GroupParticlesByBlock` runs (@proc-group-particles), and `CommitTry` returns the same
+status for a try in that state (@proc-commit-try). A particle that leaves the domain through an open side in stage 16
+is the one case that is not removed before the grouping: it is committed where it ended, beyond that side, and the
+next step removes it in its stage 1, beside the outlet and gas-marker removals, before its stage 2 grouping.
+
+#figure(
+  particle-add-remove-order-figure(),
+  placement: auto,
+  caption: [Two consecutive steps. Stage 1 adds and removes, stage 2 groups: the waiting particles come in and the
+    removed ones are dropped. Removal marks may exist only from stage 1 to stage 2. In stage 16 a particle ends beyond
+    the open top side; the commit in stage 20 holds it, and the next step removes it in its stage 1 and drops it in its
+    stage 2.],
+) <fig-particle-add-remove-order>
 
 == Snapshots and loaded groups <sec-particle-copies>
 
 *Snapshots.* A full snapshot, the saved state, holds every carried array and `position_when_grouped`. The committed
-order
-is the grouping of `position_when_grouped`, not of `position`: between two groupings a particle may have moved into
-another cell. `BuildParticlesFromSnapshot` therefore finds the cell place of each `position_when_grouped` on the given
-grid, checks that the stored order is (that cell place, id), and returns `kGroupingStale` otherwise. It rebuilds
-`group_begin` and `cell_begin` from the stored order and reorders no array, so a continued run adds in the order of the
-uninterrupted one. A full snapshot carries `merge_wait_passes` too, so that a continued run merges at the same pass.
-`velocity.for_this_step` is never stored, since it is made inside a try. An output snapshot, for playback and render
-output, carries `position`, `velocity.for_next_step`, `volume_ratio`, and the arrays no stage changes: `id`,
-`rest_volume`,
-`size_level` and `ingredient_fractions`. An array the material does not carry is empty in both forms, and asking for it
-is not an error.
+order is the grouping of `position_when_grouped`, not of `position`: between two groupings a particle may have moved
+into another cell. `BuildParticlesFromSnapshot` therefore finds the cell place of each `position_when_grouped` on the
+given grid, checks that the stored order is (that cell place, id), and returns `kGroupingStale` otherwise. It rebuilds
+`group_begin` and `cell_begin` from the stored order and reorders no array, so a continued run adds in the order of
+the uninterrupted one. A full snapshot carries `merge_wait_passes` too, so that a continued run merges at the same
+pass. `velocity.for_this_step` is never stored, since it is made inside a try. An output snapshot, for playback and
+render output, carries `position`, `velocity.for_next_step`, `volume_ratio`, and the arrays no stage changes: `id`,
+`rest_volume`, `size_level` and `ingredient_fractions`. An array the material does not carry is empty in both forms,
+and asking for it is not an error.
 
 *Loaded groups.* In a batched run the whole try lives in CPU memory, and the stages run unchanged on a loaded try on the
 GPU. A loaded try is built over a grid piece: a range of blocks and its border blocks, in the grid's fixed order.
@@ -3733,13 +3746,14 @@ GPU. A loaded try is built over a grid piece: a range of blocks and its border b
   `cell_begin`, which counts from the start of its block's group, is copied unchanged and `group_begin` is the running
   sum of the block counts. Particle $i$ of loaded block $b$ is particle
   `group_begin_whole[block_in_whole_grid[b]]` + ($i$ − `group_begin_loaded[b]`) of the whole try.
-+ Stages change the loaded try through `BuildFieldsToChange` as in a run of one piece. `RemoveParticles` marks
-  particles. No stage adds particles to a loaded try or regroups it; the stages that add, choose the active cells and
-  resize the cells run on the whole state on the CPU. `ReadParticleGroups` returns `kGroupingStale` for a loaded try
-  that was added to or regrouped.
++ Stages change the loaded try through `BuildFieldsToChange` as in a run of one piece. A loaded try never removes:
+  `RemoveParticles` on it is `kBadInput`. No stage adds particles to a loaded try or regroups it; the stages that add,
+  choose the active cells and resize the cells run on the whole state on the CPU. `ReadParticleGroups` returns
+  `kGroupingStale` for a loaded try that was added to or regrouped.
 + `ReadParticleGroups` copies the named arrays of the range's blocks back into the whole try's write buffers (the first
-  copy of an array points it at the try's buffer), carries the removal marks of the range's particles, and records the
-  blocks as written. Border blocks are not copied back: the batch that owns them computes the same bytes.
+  copy of an array points it at the try's buffer), and records the blocks as written. It carries no removal mark,
+  since a loaded try never removes. Border blocks are not copied back: the batch that owns them computes the same
+  bytes.
 + Every per-particle value depends only on the particle and its neighbourhood, and every sum of this module is per
   block and then a tree sum over the blocks (@sec-fixed-order-sums). So the operations of this module give identical
   bytes
