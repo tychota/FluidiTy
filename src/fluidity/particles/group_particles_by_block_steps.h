@@ -1,8 +1,10 @@
-// The per-item steps of grouping: the key that says where a particle goes, the move of one array element, and the
-// search that finds where each block and cell place starts.
+// The per-item steps of grouping: the key that says where a particle goes, the move of one array element, the search
+// that finds where each block and cell place starts, and the check of how far a particle moved.
 //
-// Purpose: give the CPU loop and the GPU thread of GroupParticlesByBlock one function for each item of work, so both
-//   processors sort by the same number and write the same bytes. A CPU test runs them over every thread of a launch.
+// Purpose: give the GPU thread of GroupParticlesByBlock and of CheckGrouping one function for each item of work. The
+//   CPU loop uses the same functions for the keys, the kept count and the move check, so both processors sort by the
+//   same number and find the same failing particle. The CPU writes the move of the arrays and the two tables with its
+//   own code. A CPU test runs the steps over every thread of a launch and compares the bytes with that code.
 //
 // Idea: particles are kept block by block, and inside a block cell place by cell place. The cell place index of the
 //   active cell that holds a particle counts blocks first (block * 64 + place in block), so sorting by it alone gives
@@ -19,6 +21,9 @@
 //   The start of a block, and of a cell place, is the number of kept particles whose key is below the first key of
 //   the block, or of the place: a binary search over the sorted keys, with no walk over the particles.
 //   Example: sorted keys 0, 0, 1, 64 give group_begin {0, 3, 4} for 2 blocks, and the cell place 2 starts at 3.
+//   CheckGrouping gives one item to each particle: the largest excess of the move of its axes over the limit. The
+//   failing particle is the one with the lowest id among those with an excess.
+//   Example: limit 0.25 m, a particle that moved 0.3 m on x and 0.1 m on y has the excess 0.05 m.
 //
 // Words:
 //   grouping key  the number a particle is sorted by when particles are grouped
@@ -26,11 +31,13 @@
 //   gather        place j of the result takes the value of the item order[j]
 // Owns:    kDroppedGroupingKey, kOutsideGridGroupingKey, ComputeGroupingKey, GroupingInputs, FindIdOfItem,
 //          ApplyIdKeyAt, ApplyGroupingKeyAt, ComputeKeyCountBelow, GroupTablesCall, ApplyGroupBeginAt,
-//          ApplyCellBeginAt, kPlacesPerBlock, kGatherPartBytes, GatherCall, ApplyGatherElementAt, ApplyGatherPartAt,
-//          ApplyWritePartBackAt
-// Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), Vec3 (base/vec3.h), FindCellAt (grid/find_cell_at.h), kNoIndex
-//          and kCellPlacesPerBlock (grid/grid_ids.h), GridTables (grid/grid_tables.h)
-// Used by: GroupParticlesByBlock on the CPU, its GPU thread, and the tests of grouping
+//          ApplyCellBeginAt, kPlacesPerBlock, kGatherPartBytes, GatherCall, FindSourceOfPlace,
+//          ApplyGatherElementAt, ApplyGatherPartAt, ApplyWritePartBackAt, MovedTooFarInputs,
+//          ComputeMovedTooFarFailureAt
+// Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), Vec3 (base/vec3.h), math::Abs (base/scalar_math.h), FindCellAt
+//          (grid/find_cell_at.h), kNoIndex and kCellPlacesPerBlock (grid/grid_ids.h), GridTables
+//          (grid/grid_tables.h), ParticlesFailure (particles/particles_error.h)
+// Used by: GroupParticlesByBlock and CheckGrouping on the CPU, their GPU threads, and the tests of grouping
 // Read:    docs/method-paper/fluidity-method.typ <proc-group-particles>
 
 #pragma once
@@ -39,10 +46,12 @@
 #include <cstdint>
 
 #include "fluidity/base/cpu_and_gpu.h"
+#include "fluidity/base/scalar_math.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/grid/find_cell_at.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/particles/particles_error.h"
 
 namespace fluidity::particles {
 
@@ -173,8 +182,7 @@ inline constexpr std::size_t kGatherPartBytes = sizeof(std::uint64_t);
 
 // What the gather steps read and write for one array of one material, as bytes.
 struct GatherCall {
-  const std::byte* newest =
-      nullptr;  // The try particles' newest values: a committed buffer, or the try buffer in place.
+  const std::byte* newest = nullptr;  // The newest values: a committed buffer, or the try buffer.
   const std::byte* waiting = nullptr;  // The waiting list's values.
   std::byte* destination = nullptr;  // The try buffer: place_count elements.
   std::byte* working = nullptr;  // 8 bytes per place, for the in-place form; null otherwise.
@@ -224,6 +232,48 @@ FLUIDITY_CPU_AND_GPU inline void ApplyWritePartBackAt(const GatherCall& call, st
   for (std::size_t byte = 0; byte < call.part_bytes; ++byte) {
     target[byte] = held[byte];
   }
+}
+
+// What the move check reads for one material: the newest values of its grouped particles. Every pointer is on the
+// processor that runs the step.
+struct MovedTooFarInputs {
+  const std::uint64_t* id = nullptr;
+  const Vec3* position = nullptr;  // m, world.
+  const Vec3* position_when_grouped = nullptr;  // m, world.
+  std::size_t particle_count = 0;
+  double max_move_since_grouped = 0;  // m. A move of one axis above this is too far.
+};
+
+// Gives how far one axis of a move is above the limit, m: 0 when it is not above it. A NaN move is not above it.
+FLUIDITY_CPU_AND_GPU inline double
+ComputeAxisExcess(double position, double position_when_grouped, double limit) noexcept {
+  const double excess = math::Abs(position - position_when_grouped) - limit;
+  return excess > 0 ? excess : 0;
+}
+
+// Gives the failure of one particle that moved too far, or ParticlesFailure{} when it did not: kMovedTooFarSinceGrouped
+// with its id and, as magnitude, the largest excess of its three axes. material_index stays 0 for the caller.
+// Units: m, for the magnitude.
+// Example: see the file header.
+// Requires: particle is below input.particle_count; the pointers of `input` are on the running processor.
+FLUIDITY_CPU_AND_GPU inline ParticlesFailure
+ComputeMovedTooFarFailureAt(const MovedTooFarInputs& input, std::size_t particle) noexcept {
+  const Vec3 position = input.position[particle];
+  const Vec3 position_when_grouped = input.position_when_grouped[particle];
+  const double limit = input.max_move_since_grouped;
+  const double excess_x = ComputeAxisExcess(position.x, position_when_grouped.x, limit);
+  const double excess_y = ComputeAxisExcess(position.y, position_when_grouped.y, limit);
+  const double excess_z = ComputeAxisExcess(position.z, position_when_grouped.z, limit);
+  double largest_excess = excess_x > excess_y ? excess_x : excess_y;
+  largest_excess = largest_excess > excess_z ? largest_excess : excess_z;
+  if (largest_excess <= 0) {
+    return {};
+  }
+  return {
+      .error = ParticlesError::kMovedTooFarSinceGrouped,
+      .particle_id = input.id[particle],
+      .magnitude = largest_excess,
+  };
 }
 
 }  // namespace fluidity::particles

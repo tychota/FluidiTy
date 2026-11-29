@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <span>
 #include <string>
 #include <vector>
@@ -352,6 +353,9 @@ TEST(GroupingSteps, Six_GroupedByTheSteps_HaveTheStatedIdsAndGroupBegin) {
   const MovedValues grouped = BuildGroupingWithSteps(*built, BuildInputs(six), 3, true, {});
   EXPECT_EQ(grouped.id, (std::vector<std::uint64_t>{2, 4, 6, 1, 3, 5}));
   EXPECT_EQ(grouped.group_begin, (std::vector<std::uint64_t>{0, 3, 4, 6}));
+  // The empty cell places too: the hand-written tables of the six.
+  const SixOnThreeBlocksGrouping hand = BuildSixOnThreeBlocksGrouping();
+  EXPECT_EQ(grouped.cell_begin, std::vector<std::uint32_t>(hand.cell_begin.begin(), hand.cell_begin.end()));
 }
 
 // The three-block grid's six, with particle 5 (id 6) marked removed and moved outside the grid.
@@ -401,9 +405,53 @@ TEST(GroupingSteps, KeptParticlesOutsideGrid_InEveryThreadOrder_LowestIdIsFound)
   six.inputs.position[3] = six.outside;
   const GroupingInputs input = six.ToGroupingInputs(*built);
   for (const grid::LaunchOrder order : grid::kLaunchOrders) {
-    const FoundOrder found = FindOrderWithSteps(input, {.order = order, .thread_count = 2});
+    // One item for each thread, so that the reverse order offers id 4 before id 2.
+    const FoundOrder found = FindOrderWithSteps(input, {.order = order, .thread_count = 0});
     EXPECT_EQ(found.lowest_outside_id, 2U);
   }
+}
+
+// Particles that moved from where they stood when grouped: the move check offers each failing id and the lowest wins,
+// whatever the order of the threads.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(GroupingSteps, MovedTooFar_InEveryThreadOrder_LowestIdIsFound) {
+  // The ids are not in order, and the lowest failing id (4) is not the first failing particle (id 5).
+  const std::array<std::uint64_t, 6> ids = {5, 3, 9, 4, 7, 8};
+  const std::array<Vec3, 6> grouped_positions{};
+  const std::array<Vec3, 6> positions = {
+      Vec3{.x = 0.3, .y = 0, .z = 0},  // Excess 0.05 m at the limit 0.25 m.
+      Vec3{.x = 0.25, .y = 0, .z = 0},  // Exactly the limit: not above it.
+      Vec3{.x = 0, .y = 1.0, .z = 0},  // Excess 0.75 m.
+      Vec3{.x = 0.5, .y = 0, .z = 0.375},  // Excess 0.25 m on x and 0.125 m on z: the largest is 0.25 m.
+      Vec3{.x = std::numeric_limits<double>::quiet_NaN(), .y = 0, .z = 0},  // A NaN move is not above the limit.
+      Vec3{.x = 0, .y = 0, .z = 0},
+  };
+  const MovedTooFarInputs input = {
+      .id = ids.data(),
+      .position = positions.data(),
+      .position_when_grouped = grouped_positions.data(),
+      .particle_count = ids.size(),
+      .max_move_since_grouped = 0.25,
+  };
+  for (const grid::LaunchOrder order : grid::kLaunchOrders) {
+    for (const std::size_t thread_count : {std::size_t{0}, std::size_t{2}}) {
+      ParticlesFailure lowest_failure{};
+      grid::ApplyEveryThreadOfLaunch(ids.size(), {.order = order, .thread_count = thread_count}, [&](std::size_t item) {
+        const ParticlesFailure failure = ComputeMovedTooFarFailureAt(input, item);
+        const bool is_first_failure = lowest_failure.error == ParticlesError::kNone;
+        if (failure.error != ParticlesError::kNone
+            && (is_first_failure || failure.particle_id < lowest_failure.particle_id)) {
+          lowest_failure = failure;
+        }
+        return true;
+      });
+      EXPECT_EQ(lowest_failure.error, ParticlesError::kMovedTooFarSinceGrouped);
+      EXPECT_EQ(lowest_failure.particle_id, 4U);
+      EXPECT_EQ(lowest_failure.magnitude, 0.25);
+    }
+  }
+  EXPECT_EQ(ComputeMovedTooFarFailureAt(input, 1).error, ParticlesError::kNone);
+  EXPECT_EQ(ComputeMovedTooFarFailureAt(input, 4).error, ParticlesError::kNone);
 }
 
 }  // namespace

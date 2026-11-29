@@ -201,13 +201,13 @@ ComputeValueFailureAt(const ParticleFields& fields, std::size_t particle_index) 
 //   are those of a grouping (cell_begin does not decrease inside a block and ends inside its group).
 FLUIDITY_CPU_AND_GPU inline ParticlesFailure
 ComputeCellPlaceFailureAt(const ParticleFields& fields, std::size_t cell_place_index) noexcept {
-  constexpr std::size_t kPlacesPerBlock = grid::kCellPlacesPerBlock;
-  const std::size_t block = cell_place_index / kPlacesPerBlock;
-  const std::size_t place_in_block = cell_place_index % kPlacesPerBlock;
+  constexpr std::size_t kPlacesInBlock = grid::kCellPlacesPerBlock;
+  const std::size_t block = cell_place_index / kPlacesInBlock;
+  const std::size_t place_in_block = cell_place_index % kPlacesInBlock;
   const std::uint64_t group_first = fields.group_begin[block];
   const std::uint64_t group_end = fields.group_begin[block + 1];
   const std::uint64_t first = group_first + fields.cell_begin[cell_place_index];
-  const bool is_last_place = place_in_block + 1 == kPlacesPerBlock;
+  const bool is_last_place = place_in_block + 1 == kPlacesInBlock;
   const std::uint64_t next_place_first =
       is_last_place ? group_end : group_first + fields.cell_begin[cell_place_index + 1];
   const std::uint64_t end = next_place_first < group_end ? next_place_first : group_end;

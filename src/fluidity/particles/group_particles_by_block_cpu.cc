@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -12,7 +11,6 @@
 #include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
-#include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/staggered_grid.h"
@@ -34,8 +32,6 @@
 
 namespace fluidity::particles {
 namespace {
-
-constexpr std::size_t kPartBytes = sizeof(std::uint64_t);  // The working array holds this many bytes per particle.
 
 // One array of a material as bytes, with the waiting list's copy of it, for the move of step 6. An element is what one
 // particle has of the array: one value, or ingredient_count values for the ingredient fractions.
@@ -160,14 +156,14 @@ void MoveArray(
     }
     return;
   }
-  for (std::size_t part_offset = 0; part_offset < element_bytes; part_offset += kPartBytes) {
-    const std::size_t part_bytes = std::min(kPartBytes, element_bytes - part_offset);
+  for (std::size_t part_offset = 0; part_offset < element_bytes; part_offset += kGatherPartBytes) {
+    const std::size_t part_bytes = std::min(kGatherPartBytes, element_bytes - part_offset);
     for (std::size_t place = 0; place < order.size(); ++place) {
       const std::span<const std::byte> source = find_source(order[place]).subspan(part_offset, part_bytes);
-      std::ranges::copy(source, working.begin() + static_cast<std::ptrdiff_t>(place * kPartBytes));
+      std::ranges::copy(source, working.begin() + static_cast<std::ptrdiff_t>(place * kGatherPartBytes));
     }
     for (std::size_t place = 0; place < order.size(); ++place) {
-      const auto written = working.begin() + static_cast<std::ptrdiff_t>(place * kPartBytes);
+      const auto written = working.begin() + static_cast<std::ptrdiff_t>(place * kGatherPartBytes);
       std::copy(
           written,
           written + static_cast<std::ptrdiff_t>(part_bytes),
@@ -175,12 +171,6 @@ void MoveArray(
       );
     }
   }
-}
-
-// How far one axis of a move is above the limit, m: 0 when it is not above it.
-double ComputeExcess(double position, double position_when_grouped, double limit) {
-  const double excess = std::abs(position - position_when_grouped) - limit;
-  return excess > 0 ? excess : 0;
 }
 
 // What the sort found out about one material: how many particles it keeps.
@@ -284,10 +274,14 @@ FindKeptCount(ParticlesStorage& storage, std::size_t material_index, std::size_t
   if (item_count == 0) {
     return std::size_t{0};
   }
-  // The working array of the move is free until the move: its first entry takes the count.
-  std::uint64_t* kept_count_place = arrays.regroup_working_array.data();
+  // The one-entry buffer of the lowest failing id is free after the keys were found: the count goes there.
   if (const std::expected<void, ParticlesFailure> counted = ToResult(
-          CountKeptOnGpu(arrays.grouping_keys.data(), arrays.second_order.data(), item_count, kept_count_place),
+          CountKeptOnGpu(
+              arrays.grouping_keys.data(),
+              arrays.second_order.data(),
+              item_count,
+              storage.lowest_failing_id.data()
+          ),
           material_index
       );
       !counted.has_value()) {
@@ -295,7 +289,7 @@ FindKeptCount(ParticlesStorage& storage, std::size_t material_index, std::size_t
   }
   std::uint64_t kept_count = 0;
   if (const std::expected<void, BufferError> read =
-          ReadBuffer(arrays.regroup_working_array, 0, std::span<std::uint64_t>(&kept_count, 1));
+          ReadBuffer(storage.lowest_failing_id, std::span<std::uint64_t>(&kept_count, 1));
       !read.has_value()) {
     return std::unexpected(ToFailure(read.error(), material_index));
   }
@@ -541,7 +535,9 @@ std::expected<void, ParticlesFailure> MoveArraysOnGpu(
 
 // Moves every array of one material into the new order, writes position_when_grouped and the two tables, and updates
 // the try's record of the material. On the CPU it cannot fail, since it touches CPU memory only after the order was
-// found. On the GPU a failed call returns its failure and leaves the material's arrays unspecified.
+// found. On the GPU a failed call returns its failure and leaves this material's tables and arrays unspecified. The
+// materials before it are already regrouped, their waiting lists consumed and their removal marks cleared, while the
+// try still records the old grid version and block count: the caller must reject the try.
 // Steps of <proc-group-particles>: 6 move  7 mark.
 std::expected<void, ParticlesFailure> MoveMaterial(
     ParticlesStorage& storage,
@@ -583,6 +579,61 @@ std::expected<void, ParticlesFailure> MoveMaterial(
     return std::unexpected(ToFailure(marked.error(), material_index));
   }
   return {};
+}
+
+// Finds, among the grouped particles of one material, the one with the lowest id that moved too far. Gives its failure,
+// or ParticlesFailure{} when none did; the unexpected value is a GPU call that failed. Whatever order the particles are
+// visited in, the answer is the minimum of integers. On the GPU it takes two launches, as CheckParticles does: the
+// lowest id by an integer minimum, then the failure written by the thread that holds that id.
+std::expected<ParticlesFailure, ParticlesFailure>
+FindLowestMovedTooFar(const ParticlesStorage& storage, const MovedTooFarInputs& input, std::size_t material_index) {
+  if (storage.run_on == RunOn::kCpu) {
+    ParticlesFailure lowest_failure{};
+    for (std::size_t particle = 0; particle < input.particle_count; ++particle) {
+      const ParticlesFailure failure = ComputeMovedTooFarFailureAt(input, particle);
+      const bool is_first_failure = lowest_failure.error == ParticlesError::kNone;
+      if (failure.error != ParticlesError::kNone
+          && (is_first_failure || failure.particle_id < lowest_failure.particle_id)) {
+        lowest_failure = failure;
+      }
+    }
+    return lowest_failure;
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (input.particle_count == 0) {
+    return ParticlesFailure{};
+  }
+  if (const std::expected<void, ParticlesFailure> found =
+          ToResult(FindLowestMovedTooFarIdOnGpu(input, storage.lowest_failing_id.data()), material_index);
+      !found.has_value()) {
+    return std::unexpected(found.error());
+  }
+  std::uint64_t lowest_moved_id = kNoFailingParticleId;
+  if (const std::expected<void, BufferError> read =
+          ReadBuffer(storage.lowest_failing_id, std::span<std::uint64_t>(&lowest_moved_id, 1));
+      !read.has_value()) {
+    return std::unexpected(ToFailure(read.error(), material_index));
+  }
+  if (lowest_moved_id == kNoFailingParticleId) {
+    return ParticlesFailure{};
+  }
+  if (const std::expected<void, ParticlesFailure> written = ToResult(
+          WriteMovedTooFarFailureOnGpu(input, storage.lowest_failing_id.data(), storage.run_on_failure.data()),
+          material_index
+      );
+      !written.has_value()) {
+    return std::unexpected(written.error());
+  }
+  ParticlesFailure failure;
+  if (const std::expected<void, BufferError> read =
+          ReadBuffer(storage.run_on_failure, std::span<ParticlesFailure>(&failure, 1));
+      !read.has_value()) {
+    return std::unexpected(ToFailure(read.error(), material_index));
+  }
+  return failure;
+#else
+  return std::unexpected(ToNoGpuFailure(material_index));
+#endif
 }
 
 }  // namespace
@@ -686,9 +737,6 @@ CheckGrouping(const ParticlesTry& particles_try, const grid::StaggeredGrid& grid
   if (state.grid_version.value != grid.version().value) {
     return std::unexpected(ParticlesFailure{.error = ParticlesError::kGroupingStale});
   }
-  if (storage.run_on != RunOn::kCpu) {
-    return std::unexpected(ParticlesFailure{.error = ParticlesError::kRunOnCallFailed});
-  }
 
   // The move is measured on the newest position. A stage that wrote it for some blocks only keeps it in two buffers, so
   // the committed positions of the unwritten blocks are copied into the try buffer first. No newest value changes.
@@ -706,7 +754,9 @@ CheckGrouping(const ParticlesTry& particles_try, const grid::StaggeredGrid& grid
     }
   }
 
-  // Moved too far: the lowest id of the first material that has a particle past the limit.
+  // Moved too far: the lowest id over all materials. Ids are unique across materials, so each material gives its own
+  // lowest id and the lowest of those is the answer, whichever material holds it.
+  ParticlesFailure lowest_failure{};
   for (std::size_t index = 0; index < state.materials.size(); ++index) {
     const MaterialTryState& material_state = state.materials[index];
     const MaterialStorage& arrays = storage.arrays[index];
@@ -714,34 +764,27 @@ CheckGrouping(const ParticlesTry& particles_try, const grid::StaggeredGrid& grid
     const bool has_changed_position = (material_state.changed_arrays & ToArrayBit(ParticlesArray::kPosition)) != 0;
     const bool has_changed_grouped =
         (material_state.changed_arrays & ToArrayBit(ParticlesArray::kPositionWhenGrouped)) != 0;
-    const std::uint64_t* id = has_changed_id ? arrays.id.for_try.data() : arrays.id.committed.data();
-    const Vec3* position = has_changed_position ? arrays.position.for_try.data() : arrays.position.committed.data();
-    const Vec3* position_when_grouped = has_changed_grouped ? arrays.position_when_grouped.for_try.data()
-                                                            : arrays.position_when_grouped.committed.data();
-    std::uint64_t lowest_id = 0;
-    double largest_excess = 0;
-    const double limit = settings.max_move_since_grouped;
-    for (std::size_t particle = 0; particle < material_state.particle_count; ++particle) {
-      // A NaN move is not above the limit, so it is no excess.
-      const double excess_x = ComputeExcess(position[particle].x, position_when_grouped[particle].x, limit);
-      const double excess_y = ComputeExcess(position[particle].y, position_when_grouped[particle].y, limit);
-      const double excess_z = ComputeExcess(position[particle].z, position_when_grouped[particle].z, limit);
-      const double excess = std::max({excess_x, excess_y, excess_z});
-      if (excess > 0 && (lowest_id == 0 || id[particle] < lowest_id)) {
-        lowest_id = id[particle];
-        largest_excess = excess;
-      }
+    const MovedTooFarInputs input = {
+        .id = has_changed_id ? arrays.id.for_try.data() : arrays.id.committed.data(),
+        .position = has_changed_position ? arrays.position.for_try.data() : arrays.position.committed.data(),
+        .position_when_grouped = has_changed_grouped ? arrays.position_when_grouped.for_try.data()
+                                                     : arrays.position_when_grouped.committed.data(),
+        .particle_count = material_state.particle_count,
+        .max_move_since_grouped = settings.max_move_since_grouped,
+    };
+    const std::expected<ParticlesFailure, ParticlesFailure> found = FindLowestMovedTooFar(storage, input, index);
+    if (!found.has_value()) {
+      return std::unexpected(found.error());
     }
-    if (lowest_id != 0) {
-      return std::unexpected(
-          ParticlesFailure{
-              .error = ParticlesError::kMovedTooFarSinceGrouped,
-              .material_index = static_cast<std::uint32_t>(index),
-              .particle_id = lowest_id,
-              .magnitude = largest_excess,
-          }
-      );
+    const bool is_first_failure = lowest_failure.error == ParticlesError::kNone;
+    if (found->error != ParticlesError::kNone
+        && (is_first_failure || found->particle_id < lowest_failure.particle_id)) {
+      lowest_failure = *found;
+      lowest_failure.material_index = static_cast<std::uint32_t>(index);
     }
+  }
+  if (lowest_failure.error != ParticlesError::kNone) {
+    return std::unexpected(lowest_failure);
   }
   return {};
 }

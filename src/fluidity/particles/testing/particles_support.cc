@@ -341,10 +341,10 @@ SixOnThreeBlocksGrouping BuildSixOnThreeBlocksGrouping() {
   // Places of a block run in the order z, y, x, so the cells {0,0,0} and {1,0,0} are places 0 and 1.
   const std::array<std::array<std::uint32_t, 2>, 3> first_two_places{{{0, 2}, {0, 0}, {0, 1}}};
   const std::array<std::uint32_t, 3> later_places{3, 1, 2};
-  constexpr std::size_t kPlacesPerBlock = grid::kCellPlacesPerBlock;
+  constexpr std::size_t kPlacesInBlock = grid::kCellPlacesPerBlock;
   for (std::size_t block = 0; block < 3; ++block) {
-    for (std::size_t place = 0; place < kPlacesPerBlock; ++place) {
-      grouping.cell_begin[(block * kPlacesPerBlock) + place] =
+    for (std::size_t place = 0; place < kPlacesInBlock; ++place) {
+      grouping.cell_begin[(block * kPlacesInBlock) + place] =
           place < 2 ? first_two_places[block][place] : later_places[block];
     }
   }

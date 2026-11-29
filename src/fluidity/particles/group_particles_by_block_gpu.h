@@ -6,16 +6,18 @@
 //
 // Idea: the CPU half owns the order of work: it builds the keys, sorts with BuildStableOrder, checks the result and
 //   moves the arrays. The functions here are the launches in between, each a thin loop over a per-item function of
-//   particles/group_particles_by_block_steps.h, with one thread for each item. Every pointer is GPU memory. No
+//   particles/group_particles_by_block_steps.h, with one thread for each item. The check of how far particles moved
+//   (CheckGrouping) takes two launches, as CheckParticles does: the lowest id that moved too far by an integer
+//   minimum, then the failure of that id written by the one thread that holds it. Every pointer is GPU memory. No
 //   function waits for the GPU except where it says so: the CPU half's reads of GPU memory wait. This header is used
 //   only when GPU code is compiled in, so the CPU file names it only under `#if defined(FLUIDITY_HAS_GPU)`. It uses
 //   the C++20 subset and includes no CPU-only header.
 //
 // Owns:    FillIdKeysOnGpu, FindLowestOutsideIdOnGpu, CountKeptOnGpu, WriteGroupTablesOnGpu, GatherArrayOnGpu,
-// GatherArrayInPlaceOnGpu,
-//          ClearBytesOnGpu, WaitForGroupingOnGpu
-// Uses:    RunOnCallStatus (base/run_on_call.h), GroupingInputs, GroupTablesCall, GatherCall
-//          (particles/group_particles_by_block_steps.h)
+//          GatherArrayInPlaceOnGpu, ClearBytesOnGpu, WaitForGroupingOnGpu, FindLowestMovedTooFarIdOnGpu,
+//          WriteMovedTooFarFailureOnGpu
+// Uses:    RunOnCallStatus (base/run_on_call.h), GroupingInputs, GroupTablesCall, GatherCall, MovedTooFarInputs
+//          (particles/group_particles_by_block_steps.h), ParticlesFailure (particles/particles_error.h)
 // Used by: particles/group_particles_by_block_cpu.cc, and particles/group_particles_by_block_gpu.cu, which defines them
 // Read:    docs/method-paper/fluidity-method.typ <proc-group-particles>
 
@@ -26,6 +28,7 @@
 
 #include "fluidity/base/run_on_call.h"
 #include "fluidity/particles/group_particles_by_block_steps.h"
+#include "fluidity/particles/particles_error.h"
 
 namespace fluidity::particles {
 
@@ -87,5 +90,23 @@ RunOnCallStatus ClearBytesOnGpu(std::uint8_t* bytes, std::size_t count);
 // Waits for every GPU call made so far and checks how they ended.
 // Fails: kCallFailed  a launch or copy failed while the GPU ran it
 RunOnCallStatus WaitForGroupingOnGpu();
+
+// Step 1 of the move check: one thread sets *lowest_moved_id to kNoFailingParticleId, then one thread for each particle
+// offers the id of a particle that moved too far to it with an integer atomic minimum, so the entry holds the lowest
+// such id whatever the order of the threads. The function does not wait: the CPU half's read of the entry does.
+// Requires: input.particle_count is 1 or more; the pointers of `input` are GPU memory; lowest_moved_id is GPU memory of
+//   one entry.
+// Fails: kCallFailed  a launch did not start
+RunOnCallStatus FindLowestMovedTooFarIdOnGpu(const MovedTooFarInputs& input, std::uint64_t* lowest_moved_id);
+
+// Step 2, after step 1 and a read of its entry that found an id: the one thread whose particle has the id
+// *lowest_moved_id writes its failure to *failure (material_index 0). Does not wait.
+// Requires: as step 1; failure is GPU memory of one ParticlesFailure; *lowest_moved_id is the entry step 1 wrote.
+// Fails: kCallFailed  a launch did not start
+RunOnCallStatus WriteMovedTooFarFailureOnGpu(
+    const MovedTooFarInputs& input,
+    const std::uint64_t* lowest_moved_id,
+    ParticlesFailure* failure
+);
 
 }  // namespace fluidity::particles

@@ -6,21 +6,22 @@
 // Idea: a particle has no place in the arrays until it is grouped. GroupParticlesByBlock finds the active cell of every
 //   particle (the kept ones and the waiting ones), orders each material by the cell place index of that cell and then
 //   by id, and writes every array in that order into the try's buffers. The order key is unique, so the result does
-//   not depend on the sort. On the GPU every step is a launch with one thread for each particle, each place of the
-//   result, or each table entry (particles/group_particles_by_block_steps.h), and the lowest id outside the grid is an
-//   integer minimum. Afterwards group_begin says where each block starts and cell_begin where each of its 64
-//   cell places starts. CheckGrouping says whether a grouping can still be used: nothing waits or is marked, the grid
-//   layout is the one it was made for, and nobody moved too far from where it stood when it was grouped.
-//   Example: the six particles of the grid of three blocks, with ids 1 to 6, stand grouped as the ids 2, 4, 6 | 1 | 3,
-//   5 and group_begin is {0, 3, 4, 6}.
+//   not depend on the sort. On the GPU each per-item step (particles/group_particles_by_block_steps.h) is a launch with
+//   one thread for each particle, each place of the result, or each table entry, and the lowest id outside the grid,
+//   and the lowest id that moved too far, are integer minimums. Afterwards group_begin says where each block starts and
+//   cell_begin where each of its 64 cell places starts. CheckGrouping says whether a grouping can still be used:
+//   nothing waits or is marked, the grid layout is the one it was made for, and nobody moved too far from where it
+//   stood when it was grouped. Example: the six particles of the grid of three blocks, with ids 1 to 6, stand grouped
+//   as the ids 2, 4, 6 | 1 | 3, 5 and group_begin is {0, 3, 4, 6}.
 //
 // Words:
 //   cell place     the position of a cell in the grid's tables, block * 64 + place in block
 // Owns:    GroupingSettings, GroupParticlesByBlock, CheckGrouping
 // Uses:    CPU-only guard (base/cpu_only.h), StaggeredGrid (grid/staggered_grid.h), ParticlesTry
 //          (particles/particles_try.h), ParticlesFailure (particles/particles_error.h)
-// Implementation uses: ComputeGroupingKey (particles/group_particles_by_block_steps.h), BuildStableOrder
-//          (base/stable_order.h), ParticlesStorage (particles/particles_storage.h)
+// Implementation uses: ComputeGroupingKey and the other steps (particles/group_particles_by_block_steps.h), the GPU
+//          launches (particles/group_particles_by_block_gpu.h), BuildStableOrder (base/stable_order.h),
+//          ParticlesStorage (particles/particles_storage.h)
 // Used by: the AddNewParticles stage, the resize of cells and particles, and the tests of the particles module
 // Read:    docs/method-paper/fluidity-method.typ <sec-grouping>, <proc-group-particles>
 
@@ -67,9 +68,13 @@ struct GroupingSettings {
 //        kOutsideGrid       a kept particle is in no active cell (the lowest id over all materials, ids being
 //                           unique across them; material_index is the material that holds it; magnitude 0)
 //        kRunOnCallFailed   a GPU call failed (particles on the GPU only)
-//        kInternalFault     the order buffers are missing or a sort pass failed, in a way no call produces
-//        On failure the try's grouping, its waiting list and its removal marks are unchanged, except that a GPU call
-//        that fails while the arrays are being moved leaves the arrays of that material unspecified.
+//        kInternalFault     the order buffers are missing, a sort pass failed, or the written marks could not be
+//                           written (kSizeMismatch), in a way no call produces
+//        On failure the try's grouping, its waiting list and its removal marks are unchanged, except after
+//        kRunOnCallFailed from the move of the arrays on the GPU. Then the materials before the failing one are
+//        already regrouped, with their waiting lists consumed and their removal marks cleared, and the tables and
+//        arrays of the failing one are unspecified, while the try still records the old grid: the grouping, the
+//        waiting lists and the removal marks of every material are unspecified, and the try must be rejected.
 // Read: docs/method-paper/fluidity-method.typ <proc-group-particles>
 std::expected<void, ParticlesFailure>
 GroupParticlesByBlock(ParticlesTry& particles_try, const grid::StaggeredGrid& grid);
@@ -78,16 +83,18 @@ GroupParticlesByBlock(ParticlesTry& particles_try, const grid::StaggeredGrid& gr
 //
 // Method: stale when any particle waits, any removal mark is set, or the grid version differs from the one the try's
 //   grouping was made for. Then, for each material in order, finds the particles with an axis of
-//   position - position_when_grouped strictly above settings.max_move_since_grouped and reports the one with the lowest
-//   id. The position read is the newest of each cell block: if a stage wrote it for some blocks only, the committed
-//   positions of the unwritten blocks are first copied into the try buffer, which changes no newest value.
+//   position - position_when_grouped strictly above settings.max_move_since_grouped and keeps the one with the lowest
+//   id; the lowest id over all materials is reported. On the GPU each material takes two launches: the lowest id by an
+//   integer minimum, then the failure written by the thread that holds it. The position read is the newest of each cell
+//   block: if a stage wrote it for some blocks only, the committed positions of the unwritten blocks are first copied
+//   into the try buffer, which changes no newest value.
 // Units: m, for the limit and the magnitude.
 // Example: limit 0.25 m, a particle that moved 0.3 m on x and 0.1 m on y: kMovedTooFarSinceGrouped, magnitude 0.05.
-// Requires: the particles are in CPU memory.
 // Fails: kGroupingStale            a particle waits, a removal mark is set, or the grid version differs (no particle)
-//        kMovedTooFarSinceGrouped  an axis of the move is above the limit; particle_id is the lowest such id of the
-//                                  first material that has one, magnitude the largest excess of that particle's axes
-//        kRunOnCallFailed          the particles are on the GPU
+//        kMovedTooFarSinceGrouped  an axis of the move is above the limit; particle_id is the lowest such id over all
+//                                  materials (ids being unique across them), material_index the material that holds
+//                                  it, magnitude the largest excess of that particle's axes
+//        kRunOnCallFailed          a GPU call failed (particles on the GPU only)
 // Read: docs/method-paper/fluidity-method.typ <sec-grouping>
 std::expected<void, ParticlesFailure>
 CheckGrouping(const ParticlesTry& particles_try, const grid::StaggeredGrid& grid, const GroupingSettings& settings);

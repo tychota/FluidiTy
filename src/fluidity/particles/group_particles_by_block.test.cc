@@ -731,6 +731,88 @@ TEST(CheckGrouping, MoveIsMeasuredFromTheTrysGrouping) {
   EXPECT_EQ(moved.error().magnitude, 0.0625);
 }
 
+// The index of the particle with `id` among `ids`, the try buffer of the ids of a material after a grouping.
+std::size_t FindIndexOfId(std::span<const std::uint64_t> ids, std::uint64_t id) {
+  for (std::size_t index = 0; index < ids.size(); ++index) {
+    if (ids[index] == id) {
+      return index;
+    }
+  }
+  ADD_FAILURE() << "id " << id << " is not in the try buffer";
+  return 0;
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(CheckGrouping, MovedInTwoMaterials_NamesTheLowestIdOfAllMaterials) {
+  // Two liquids. Material 1 receives the ids 1 to 6 and material 0 the ids 7 to 12, so the higher-index material holds
+  // the lower failing id: id 3 of material 1 moves 0.2 m, and so does id 8 of material 0, by more.
+  const std::array<MaterialParticlesSettings, 2> materials = {
+      MaterialParticlesSettings{.material_id = 1, .max_particle_count = kMaxParticleCount},
+      MaterialParticlesSettings{.material_id = 2, .max_particle_count = kMaxParticleCount},
+  };
+  std::expected<TestParticles, ParticlesFailure> built_particles =
+      BuildTestParticles(materials, kMaxAddedPerTry, kTestGridCellBlocks);
+  ASSERT_TRUE(built_particles.has_value());
+  const auto built_grid = BuildThreeBlockGrid(kVersion, RunOn::kCpu);
+  ASSERT_TRUE(built_grid.has_value());
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(built_particles->particles);
+  ASSERT_TRUE(particles_try.has_value());
+  const std::array<std::size_t, 2> material_order = {1, 0};
+  for (const std::size_t material_index : material_order) {
+    const std::vector<TestParticle> six = BuildSixOnThreeBlocks();
+    const NewParticlesArrays arrays = BuildNewParticlesArrays(six);
+    ASSERT_TRUE(
+        AddParticles(*particles_try, material_index, arrays.ToNewParticles(), AddReason::kFromSource).has_value()
+    );
+  }
+  ASSERT_TRUE(GroupParticlesByBlock(*particles_try, built_grid->grid).has_value());
+  ParticlesStorage& storage = ToStorage(built_particles->particles);
+  const std::size_t index_in_material_one =
+      FindIndexOfId(std::span<const std::uint64_t>(storage.arrays[1].id.for_try.data(), 6), 3);
+  const std::size_t index_in_material_zero =
+      FindIndexOfId(std::span<const std::uint64_t>(storage.arrays[0].id.for_try.data(), 6), 8);
+  storage.arrays[1].position.for_try.data()[index_in_material_one].y += 0.2;
+  storage.arrays[0].position.for_try.data()[index_in_material_zero].x += 0.5;
+
+  const std::expected<void, ParticlesFailure> moved =
+      CheckGrouping(*particles_try, built_grid->grid, {.max_move_since_grouped = 0.125});
+  ASSERT_FALSE(moved.has_value());
+  EXPECT_EQ(moved.error().error, ParticlesError::kMovedTooFarSinceGrouped);
+  EXPECT_EQ(moved.error().particle_id, 3U);
+  EXPECT_EQ(moved.error().material_index, 1U);
+  EXPECT_NEAR(moved.error().magnitude, 0.2 - 0.125, 1e-15);
+  // With the limit above the move of id 3 only id 8 is left, in material 0.
+  const std::expected<void, ParticlesFailure> only_eight =
+      CheckGrouping(*particles_try, built_grid->grid, {.max_move_since_grouped = 0.25});
+  ASSERT_FALSE(only_eight.has_value());
+  EXPECT_EQ(only_eight.error().particle_id, 8U);
+  EXPECT_EQ(only_eight.error().material_index, 0U);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(GroupParticlesByBlock, RemovalMarks_AreClearAfterGrouping_ALaterRemovalDropsOnlyItsOwn) {
+  GroupedSix grouped = BuildGroupedSix(kVersion);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(grouped.test_particles.particles);
+  ASSERT_TRUE(particles_try.has_value());
+  const MaterialStorage& arrays = ToStorage(grouped.test_particles.particles).arrays[0];
+  // The grouped order is 2, 4, 6, 1, 3, 5. The indices 1, 2 and 3 (ids 4, 6 and 1) are removed.
+  const std::array<std::size_t, 3> removed_indices = {1, 2, 3};
+  ASSERT_TRUE(RemoveParticles(*particles_try, 0, removed_indices, RemoveReason::kLeftDomain).has_value());
+  ASSERT_TRUE(GroupParticlesByBlock(*particles_try, grouped.grid.grid).has_value());
+  ASSERT_EQ(particles_try->particle_count(0), 3U);
+  for (std::size_t index = 0; index < kSixOnThreeBlocksCount; ++index) {
+    EXPECT_EQ(arrays.removal_marks.data()[index], 0U) << index;
+  }
+  // The regrouped particles stand 2, 3, 5. One new removal at index 0 must drop id 2 and nothing else: a mark left
+  // behind by the first removal would drop more.
+  const std::array<std::size_t, 1> removed_again = {0};
+  ASSERT_TRUE(RemoveParticles(*particles_try, 0, removed_again, RemoveReason::kLeftDomain).has_value());
+  ASSERT_TRUE(GroupParticlesByBlock(*particles_try, grouped.grid.grid).has_value());
+  EXPECT_EQ(particles_try->particle_count(0), 2U);
+  EXPECT_EQ(arrays.id.for_try.data()[0], 3U);
+  EXPECT_EQ(arrays.id.for_try.data()[1], 5U);
+}
+
 TEST(CheckGrouping, ZeroLimit_FailsForAnyMove) {
   GroupedSix grouped = BuildGroupedSix(kVersion);
   std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(grouped.test_particles.particles);

@@ -18,7 +18,7 @@
 namespace fluidity::particles {
 namespace {
 
-constexpr std::size_t kPlacesPerBlock = grid::kCellPlacesPerBlock;
+constexpr std::size_t kPlacesInBlock = grid::kCellPlacesPerBlock;
 
 std::string ToText(std::uint64_t value) {
   return std::to_string(value);
@@ -34,8 +34,8 @@ std::string BuildLocationText(const GroupedParticles& expected, std::size_t inde
   const auto next_group = std::ranges::upper_bound(expected.group_begin, index);
   const std::size_t block = static_cast<std::size_t>(next_group - expected.group_begin.begin()) - 1;
   const std::uint64_t offset_in_group = index - expected.group_begin[block];
-  const auto first_place = expected.cell_begin.begin() + static_cast<std::ptrdiff_t>(block * kPlacesPerBlock);
-  const auto next_place = std::upper_bound(first_place, first_place + kPlacesPerBlock, offset_in_group);
+  const auto first_place = expected.cell_begin.begin() + static_cast<std::ptrdiff_t>(block * kPlacesInBlock);
+  const auto next_place = std::upper_bound(first_place, first_place + kPlacesInBlock, offset_in_group);
   const std::size_t place = static_cast<std::size_t>(next_place - first_place) - 1;
   return "block " + ToText(block) + ", cell place " + ToText(place);
 }
@@ -71,19 +71,19 @@ GroupedParticles BuildGroupingReference(
   std::ranges::stable_sort(place_and_id);
 
   // Particles in each cell place, then the begin of each cell place inside its block and of each block.
-  std::vector<std::uint32_t> particles_in_place(block_count * kPlacesPerBlock, 0);
+  std::vector<std::uint32_t> particles_in_place(block_count * kPlacesInBlock, 0);
   for (const auto& [cell_place, particle_id] : place_and_id) {
     ++particles_in_place[cell_place];
   }
   GroupedParticles grouped;
   grouped.lowest_outside_grid_id = lowest_outside_grid_id;
   grouped.group_begin.assign(block_count + 1, 0);
-  grouped.cell_begin.assign(block_count * kPlacesPerBlock, 0);
+  grouped.cell_begin.assign(block_count * kPlacesInBlock, 0);
   for (std::size_t block = 0; block < block_count; ++block) {
     std::uint32_t particles_before_place = 0;
-    for (std::size_t place = 0; place < kPlacesPerBlock; ++place) {
-      grouped.cell_begin[(block * kPlacesPerBlock) + place] = particles_before_place;
-      particles_before_place += particles_in_place[(block * kPlacesPerBlock) + place];
+    for (std::size_t place = 0; place < kPlacesInBlock; ++place) {
+      grouped.cell_begin[(block * kPlacesInBlock) + place] = particles_before_place;
+      particles_before_place += particles_in_place[(block * kPlacesInBlock) + place];
     }
     grouped.group_begin[block + 1] = grouped.group_begin[block] + particles_before_place;
   }
@@ -119,7 +119,7 @@ std::string FindFirstGroupingDifference(const GroupedParticles& expected, const 
   for (std::size_t entry = 0; entry < expected.cell_begin.size(); ++entry) {
     if (actual.cell_begin[entry] != expected.cell_begin[entry]) {
       return BuildEntryText("cell_begin", entry, actual.cell_begin[entry], expected.cell_begin[entry]) + " (block "
-          + ToText(entry / kPlacesPerBlock) + ", cell place " + ToText(entry % kPlacesPerBlock) + ")";
+          + ToText(entry / kPlacesInBlock) + ", cell place " + ToText(entry % kPlacesInBlock) + ")";
     }
   }
   if (actual.id == nullptr && !expected.id.empty()) {

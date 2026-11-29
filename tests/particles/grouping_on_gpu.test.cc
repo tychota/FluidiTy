@@ -32,12 +32,15 @@
 #include "fluidity/particles/particles_error.h"
 #include "fluidity/particles/particles_storage.h"
 #include "fluidity/particles/particles_try.h"
+#include "fluidity/particles/remove_particles.h"
 #include "fluidity/particles/testing/particles_support.h"
 
 // Grouping runs on the GPU and on the CPU on the same particles, and the two give the same arrays, byte for byte: the
 // cloud and the positions on and just below cell sides on the 5 grids of the support library, then the cloud twice, a
-// second grouping in one try, and 1,000,000 particles. The arrays are compared by value: the structs of three and nine
-// doubles are flattened to doubles, never compared as memory.
+// second grouping in one try, and 1,000,000 particles. Then the cases only the GPU code reaches: removal marks, kept
+// particles outside the grid in two materials, an array written for some blocks only, a material with some arrays
+// changed and some not, grids on the wrong processor, and the check of how far particles moved. The arrays are
+// compared by value: the structs of three and nine doubles are flattened to doubles, never compared as memory.
 
 namespace fluidity::particles {
 namespace {
@@ -69,11 +72,8 @@ struct SizedParticles {
   Particles particles;
 };
 
-// NOLINTBEGIN(bugprone-easily-swappable-parameters): a particle limit and an added limit, as the callers name them.
 std::expected<SizedParticles, ParticlesFailure>
-BuildLiquidOn(RunOn run_on, std::size_t max_particle_count, std::size_t max_added_per_try) {
-  const MaterialParticlesSettings liquid = {.material_id = 1, .max_particle_count = max_particle_count};
-  const std::array<MaterialParticlesSettings, 1> materials = {liquid};
+BuildMaterialsOn(RunOn run_on, std::span<const MaterialParticlesSettings> materials, std::size_t max_added_per_try) {
   const ParticlesSettings settings = {
       .materials = materials,
       .max_added_per_try = max_added_per_try,
@@ -92,6 +92,15 @@ BuildLiquidOn(RunOn run_on, std::size_t max_particle_count, std::size_t max_adde
     return std::unexpected(particles.error());
   }
   return SizedParticles{.run_memory = std::move(*run_memory), .particles = std::move(*particles)};
+}
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): a particle limit and an added limit, as the callers name them.
+std::expected<SizedParticles, ParticlesFailure>
+BuildLiquidOn(RunOn run_on, std::size_t max_particle_count, std::size_t max_added_per_try) {
+  const std::array<MaterialParticlesSettings, 1> materials = {
+      MaterialParticlesSettings{.material_id = 1, .max_particle_count = max_particle_count},
+  };
+  return BuildMaterialsOn(run_on, materials, max_added_per_try);
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
@@ -165,9 +174,20 @@ void CheckSameValues(const GroupedValues& expected, const GroupedValues& found, 
   EXPECT_EQ(expected.cell_begin, found.cell_begin) << label;
 }
 
-// Writes the digest of the ids and the two tables, the numbers a wrong order shows in.
+// Writes the digest of every array and of the two tables: a wrong order or a value that did not follow its particle
+// changes at least one of them.
 void WriteGroupingDigest(const std::string& name, const GroupedValues& values) {
   WriteResultDigest(name + " ids", std::span<const std::uint64_t>(values.id));
+  WriteResultDigest(name + " position", std::span<const double>(values.position));
+  WriteResultDigest(name + " position_when_grouped", std::span<const double>(values.position_when_grouped));
+  WriteResultDigest(name + " velocity_for_next_step", std::span<const double>(values.velocity_for_next_step));
+  WriteResultDigest(name + " fitted_velocity_change", std::span<const double>(values.fitted_velocity_change));
+  WriteResultDigest(name + " mass", std::span<const double>(values.mass));
+  WriteResultDigest(name + " rest_volume", std::span<const double>(values.rest_volume));
+  WriteResultDigest(name + " volume_ratio", std::span<const double>(values.volume_ratio));
+  WriteResultDigest(name + " flags", std::span<const std::uint8_t>(values.flags));
+  WriteResultDigest(name + " size_level", std::span<const std::uint8_t>(values.size_level));
+  WriteResultDigest(name + " merge_wait_passes", std::span<const std::uint8_t>(values.merge_wait_passes));
   WriteResultDigest(name + " group_begin", std::span<const std::uint64_t>(values.group_begin));
   WriteResultDigest(name + " cell_begin", std::span<const std::uint32_t>(values.cell_begin));
 }
@@ -255,6 +275,7 @@ TEST(GroupParticlesByBlock, OnGpu_SameBytesAsCpu) {
       if (!on_cpu.result.has_value()) {
         EXPECT_EQ(on_gpu.result.error().error, on_cpu.result.error().error) << label;
         EXPECT_EQ(on_gpu.result.error().particle_id, on_cpu.result.error().particle_id) << label;
+        EXPECT_EQ(on_gpu.result.error().material_index, on_cpu.result.error().material_index) << label;
         continue;
       }
       grouped_grid_count += 1;
@@ -300,12 +321,17 @@ std::vector<TestParticle> BuildMillionParticles() {
 }
 
 // The grouped particles are a permutation of the input that follows the stated order: keys never decrease along the
-// arrays, ids ascend inside a cell place, group_begin ends at the count and every array followed its particle.
+// arrays, ids ascend inside a cell place, group_begin ends at the count and every array followed its particle. The two
+// tables are checked against the cell place of every particle: group_begin[block] is the number of particles in the
+// blocks before it, and cell_begin[place] the number before the place inside its block. All the particles enter as
+// waiting ones, so the whole input goes through the sort.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 void CheckGroupedOrder(const grid::TestGrid& cpu_grid, const GroupedValues& values) {
   const grid::GridTables tables = cpu_grid.grid.tables(RunOn::kCpu);
   ASSERT_EQ(values.id.size(), kMillion);
   ASSERT_EQ(values.group_begin.back(), kMillion);
+  const std::size_t block_count = values.group_begin.size() - 1;
+  std::vector<std::size_t> particles_in_cell_place(block_count * grid::kCellPlacesPerBlock, 0);
   std::uint32_t previous_cell_place = 0;
   std::uint64_t previous_id = 0;
   for (std::size_t index = 0; index < kMillion; ++index) {
@@ -322,9 +348,22 @@ void CheckGroupedOrder(const grid::TestGrid& cpu_grid, const GroupedValues& valu
     }
     ASSERT_EQ(values.velocity_for_next_step[3 * index], static_cast<double>(values.id[index])) << index;
     ASSERT_EQ(values.position_when_grouped[3 * index], values.position[3 * index]) << index;
+    particles_in_cell_place[cell_place] += 1;
     previous_cell_place = cell_place;
     previous_id = values.id[index];
   }
+  std::size_t particles_before_block = 0;
+  for (std::size_t block = 0; block < block_count; ++block) {
+    ASSERT_EQ(values.group_begin[block], particles_before_block) << block;
+    std::size_t particles_before_place = 0;
+    for (std::size_t place = 0; place < grid::kCellPlacesPerBlock; ++place) {
+      const std::size_t cell_place = (block * grid::kCellPlacesPerBlock) + place;
+      ASSERT_EQ(values.cell_begin[cell_place], particles_before_place) << cell_place;
+      particles_before_place += particles_in_cell_place[cell_place];
+    }
+    particles_before_block += particles_before_place;
+  }
+  ASSERT_EQ(particles_before_block, kMillion);
 }
 
 TEST(GroupParticlesByBlock, OnGpu_MillionParticles_TwiceSameBytes) {
@@ -457,6 +496,442 @@ TEST(GroupParticlesByBlock, OnGpu_TwiceInOneTry_KeepsCommittedValues) {
   }
   EXPECT_EQ(on_gpu.committed_mass_after, committed_mass);
   WriteGroupingDigest("GroupParticlesByBlock on the GPU, twice in one try", on_gpu.second);
+}
+
+// Where no grid has a cell: far outside the box of every fixture grid.
+constexpr Vec3 kOutsideEveryGrid{.x = -1000, .y = -1000, .z = -1000};
+
+// Adds `particles` to material `material_index` of the try, with the speed along x equal to the id.
+void ApplyAddedParticlesWithIdAsSpeed(
+    ParticlesTry& particles_try,
+    std::size_t material_index,
+    std::span<const TestParticle> particles,
+    std::uint64_t first_id
+) {
+  NewParticlesArrays arrays = BuildNewParticlesArrays(particles);
+  for (std::size_t particle = 0; particle < particles.size(); ++particle) {
+    arrays.velocity[particle] = {.x = static_cast<double>(first_id + particle), .y = 0, .z = 0};
+  }
+  const std::expected<AddParticlesResult, ParticlesFailure> added =
+      AddParticles(particles_try, material_index, arrays.ToNewParticles(), AddReason::kFromSource);
+  ASSERT_TRUE(added.has_value());
+  ASSERT_EQ(added->first_id, first_id);
+}
+
+// Commits the six particles of the three-block grid as material 0, grouped as 2, 4, 6 | 1 | 3, 5, with the speed along
+// x equal to the id.
+void ApplyCommittedSixOnThreeBlocks(SizedParticles& sized, const grid::TestGrid& test_grid) {
+  std::expected<ParticlesTry, ParticlesFailure> first = BuildTry(sized.particles);
+  ASSERT_TRUE(first.has_value());
+  const std::vector<TestParticle> six = BuildSixOnThreeBlocks();
+  ApplyAddedParticlesWithIdAsSpeed(*first, 0, six, 1);
+  ASSERT_TRUE(GroupParticlesByBlock(*first, test_grid.grid).has_value());
+  ASSERT_TRUE(CommitTry(sized.particles, std::move(*first), 0.5).has_value());
+}
+
+std::vector<double> BuildSpeedsAlongX(const GroupedValues& values) {
+  std::vector<double> speeds;
+  speeds.reserve(values.id.size());
+  for (std::size_t index = 0; index < values.id.size(); ++index) {
+    speeds.push_back(values.velocity_for_next_step[3 * index]);
+  }
+  return speeds;
+}
+
+// Removal marks: the grouped six with three removed, one of them put outside the grid, and then one more
+// removed after the regrouping.
+struct RemovalMarksResult {
+  GroupedValues first;
+  GroupedValues second;
+  std::vector<std::uint8_t> marks_after_first;
+};
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+RemovalMarksResult BuildRemovalMarksResult(RunOn run_on, const grid::TestGrid& test_grid) {
+  std::expected<SizedParticles, ParticlesFailure> built = BuildLiquidOn(run_on, kTestMaxParticleCount, kMaxAddedPerTry);
+  EXPECT_TRUE(built.has_value());
+  ApplyCommittedSixOnThreeBlocks(*built, test_grid);
+  MaterialStorage& arrays = ToStorage(built->particles).arrays[0];
+  const std::size_t block_count = test_grid.grid.counts().cell_blocks;
+  // The grouped order is the ids 2, 4, 6, 1, 3, 5. Index 1 (id 4) is removed and lies outside the grid: only a marked
+  // particle may.
+  EXPECT_TRUE(WriteBuffer(std::span<const Vec3>(&kOutsideEveryGrid, 1), arrays.position.committed, 1).has_value());
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(built->particles);
+  EXPECT_TRUE(particles_try.has_value());
+  const std::array<std::size_t, 3> removed = {1, 2, 3};
+  EXPECT_TRUE(RemoveParticles(*particles_try, 0, removed, RemoveReason::kLeftDomain).has_value());
+  RemovalMarksResult outcome;
+  EXPECT_TRUE(GroupParticlesByBlock(*particles_try, test_grid.grid).has_value());
+  outcome.first = ReadGroupedValues(built->particles, particles_try->particle_count(0), block_count);
+  outcome.marks_after_first = ReadValues(arrays.removal_marks, kSixOnThreeBlocksCount);
+  // The regrouped particles stand 2, 3, 5. A mark left behind by the first removal would drop more than id 2.
+  const std::array<std::size_t, 1> removed_again = {0};
+  EXPECT_TRUE(RemoveParticles(*particles_try, 0, removed_again, RemoveReason::kLeftDomain).has_value());
+  EXPECT_TRUE(GroupParticlesByBlock(*particles_try, test_grid.grid).has_value());
+  outcome.second = ReadGroupedValues(built->particles, particles_try->particle_count(0), block_count);
+  return outcome;
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(GroupParticlesByBlock, OnGpu_RemovalMarks_AreDropped_SameAsCpu) {
+  const auto cpu_grid = BuildThreeBlockGrid(kVersion, RunOn::kCpu);
+  const auto gpu_grid = BuildThreeBlockGrid(kVersion, RunOn::kGpu);
+  ASSERT_TRUE(cpu_grid.has_value());
+  ASSERT_TRUE(gpu_grid.has_value());
+  const RemovalMarksResult on_cpu = BuildRemovalMarksResult(RunOn::kCpu, *cpu_grid);
+  const RemovalMarksResult on_gpu = BuildRemovalMarksResult(RunOn::kGpu, *gpu_grid);
+  EXPECT_EQ(on_gpu.first.id, (std::vector<std::uint64_t>{2, 3, 5}));
+  EXPECT_EQ(on_gpu.second.id, (std::vector<std::uint64_t>{3, 5}));
+  CheckSameValues(on_cpu.first, on_gpu.first, "after the first removal");
+  CheckSameValues(on_cpu.second, on_gpu.second, "after the second removal");
+  WriteGroupingDigest("GroupParticlesByBlock on the GPU, removal marks, first", on_gpu.first);
+  WriteGroupingDigest("GroupParticlesByBlock on the GPU, removal marks, second", on_gpu.second);
+}
+
+// The grouping clears the marks of the old arrays, on either processor: none is left for a later removal to meet.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(GroupParticlesByBlock, OnGpu_RemovalMarks_AreClearAfterGrouping) {
+  const auto cpu_grid = BuildThreeBlockGrid(kVersion, RunOn::kCpu);
+  const auto gpu_grid = BuildThreeBlockGrid(kVersion, RunOn::kGpu);
+  ASSERT_TRUE(cpu_grid.has_value());
+  ASSERT_TRUE(gpu_grid.has_value());
+  const std::vector<std::uint8_t> all_clear(kSixOnThreeBlocksCount, 0);
+  EXPECT_EQ(BuildRemovalMarksResult(RunOn::kCpu, *cpu_grid).marks_after_first, all_clear);
+  EXPECT_EQ(BuildRemovalMarksResult(RunOn::kGpu, *gpu_grid).marks_after_first, all_clear);
+}
+
+// Kept particles outside the grid in two materials: ids 2 and 4 of the material added first, and the same
+// two places of the one added second. The lowest id over both is id 2, whichever material holds it.
+struct OutsideInTwoMaterialsResult {
+  std::expected<void, ParticlesFailure> result;
+  std::size_t waiting_count = 0;
+};
+
+OutsideInTwoMaterialsResult BuildOutsideInTwoMaterials(
+    RunOn run_on,
+    const grid::TestGrid& test_grid,
+    const std::array<std::size_t, 2>& material_order
+) {
+  const std::array<MaterialParticlesSettings, 2> materials = {
+      MaterialParticlesSettings{.material_id = 1, .max_particle_count = kTestMaxParticleCount},
+      MaterialParticlesSettings{.material_id = 2, .max_particle_count = kTestMaxParticleCount},
+  };
+  std::expected<SizedParticles, ParticlesFailure> built = BuildMaterialsOn(run_on, materials, kMaxAddedPerTry);
+  EXPECT_TRUE(built.has_value());
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(built->particles);
+  EXPECT_TRUE(particles_try.has_value());
+  for (std::size_t step = 0; step < material_order.size(); ++step) {
+    std::vector<TestParticle> six = BuildSixOnThreeBlocks();
+    six[1].position = kOutsideEveryGrid;
+    six[3].position = kOutsideEveryGrid;
+    ApplyAddedParticlesWithIdAsSpeed(*particles_try, material_order[step], six, (step * 6) + 1);
+  }
+  std::expected<void, ParticlesFailure> grouped = GroupParticlesByBlock(*particles_try, test_grid.grid);
+  return {.result = std::move(grouped), .waiting_count = particles_try->waiting_count()};
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(GroupParticlesByBlock, OnGpu_OutsideInTwoMaterials_NamesTheLowestIdOfAllMaterials) {
+  const auto cpu_grid = BuildThreeBlockGrid(kVersion, RunOn::kCpu);
+  const auto gpu_grid = BuildThreeBlockGrid(kVersion, RunOn::kGpu);
+  ASSERT_TRUE(cpu_grid.has_value());
+  ASSERT_TRUE(gpu_grid.has_value());
+  constexpr std::array<std::array<std::size_t, 2>, 2> kMaterialOrders = {{{1, 0}, {0, 1}}};
+  for (const std::array<std::size_t, 2>& material_order : kMaterialOrders) {
+    const OutsideInTwoMaterialsResult on_cpu = BuildOutsideInTwoMaterials(RunOn::kCpu, *cpu_grid, material_order);
+    const OutsideInTwoMaterialsResult on_gpu = BuildOutsideInTwoMaterials(RunOn::kGpu, *gpu_grid, material_order);
+    ASSERT_FALSE(on_cpu.result.has_value());
+    ASSERT_FALSE(on_gpu.result.has_value());
+    // Id 2 is the second particle added to the material added first.
+    EXPECT_EQ(on_gpu.result.error().error, ParticlesError::kOutsideGrid);
+    EXPECT_EQ(on_gpu.result.error().particle_id, 2U);
+    EXPECT_EQ(on_gpu.result.error().material_index, material_order[0]);
+    EXPECT_EQ(on_gpu.result.error().error, on_cpu.result.error().error);
+    EXPECT_EQ(on_gpu.result.error().particle_id, on_cpu.result.error().particle_id);
+    EXPECT_EQ(on_gpu.result.error().material_index, on_cpu.result.error().material_index);
+    // The failure leaves the try as it was: all twelve still wait.
+    EXPECT_EQ(on_gpu.waiting_count, 12U);
+    EXPECT_EQ(on_cpu.waiting_count, 12U);
+    const std::array<std::uint64_t, 2> digest = {
+        on_gpu.result.error().particle_id,
+        on_gpu.result.error().material_index,
+    };
+    WriteResultDigest(
+        "GroupParticlesByBlock on the GPU, outside in two materials, first " + std::to_string(material_order[0]),
+        std::span<const std::uint64_t>(digest)
+    );
+  }
+}
+
+// An array written for some blocks only: block 0 of the committed six holds three particles, and a stage
+// writes their velocities. The grouping must carry those and the committed speeds of the other blocks.
+struct PartlyWrittenResult {
+  GroupedValues values;
+  bool does_commit = false;
+};
+
+PartlyWrittenResult BuildPartlyWrittenResult(RunOn run_on, const grid::TestGrid& test_grid) {
+  std::expected<SizedParticles, ParticlesFailure> built = BuildLiquidOn(run_on, kTestMaxParticleCount, kMaxAddedPerTry);
+  EXPECT_TRUE(built.has_value());
+  ApplyCommittedSixOnThreeBlocks(*built, test_grid);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(built->particles);
+  EXPECT_TRUE(particles_try.has_value());
+  const std::expected<ParticleFieldsToChange, ParticlesFailure> fields = BuildFieldsToChange(
+      *particles_try,
+      0,
+      {.first_block = 0, .block_count = 1},
+      ToFieldList({Field::kVelocityForNextStep})
+  );
+  EXPECT_TRUE(fields.has_value());
+  const std::array<Vec3, 3> block_zero_velocities = {
+      Vec3{.x = 100, .y = 0, .z = 0},
+      Vec3{.x = 101, .y = 0, .z = 0},
+      Vec3{.x = 102, .y = 0, .z = 0},
+  };
+  MaterialStorage& arrays = ToStorage(built->particles).arrays[0];
+  EXPECT_TRUE(
+      WriteBuffer(std::span<const Vec3>(block_zero_velocities), arrays.velocity_for_next_step.for_try, 0).has_value()
+  );
+  EXPECT_TRUE(GroupParticlesByBlock(*particles_try, test_grid.grid).has_value());
+  PartlyWrittenResult outcome;
+  outcome.values = ReadGroupedValues(built->particles, kSixOnThreeBlocksCount, test_grid.grid.counts().cell_blocks);
+  outcome.does_commit = CommitTry(built->particles, std::move(*particles_try), 1.0).has_value();
+  return outcome;
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(GroupParticlesByBlock, OnGpu_ArrayWrittenForSomeBlocks_GroupsTheNewestValueOfEachBlock) {
+  const auto cpu_grid = BuildThreeBlockGrid(kVersion, RunOn::kCpu);
+  const auto gpu_grid = BuildThreeBlockGrid(kVersion, RunOn::kGpu);
+  ASSERT_TRUE(cpu_grid.has_value());
+  ASSERT_TRUE(gpu_grid.has_value());
+  const PartlyWrittenResult on_cpu = BuildPartlyWrittenResult(RunOn::kCpu, *cpu_grid);
+  const PartlyWrittenResult on_gpu = BuildPartlyWrittenResult(RunOn::kGpu, *gpu_grid);
+  EXPECT_EQ(on_gpu.values.id, (std::vector<std::uint64_t>{2, 4, 6, 1, 3, 5}));
+  EXPECT_EQ(BuildSpeedsAlongX(on_gpu.values), (std::vector<double>{100, 101, 102, 1, 3, 5}));
+  CheckSameValues(on_cpu.values, on_gpu.values, "block 0 written");
+  // The grouping wrote every block of every array, so the commit finds nothing partly written.
+  EXPECT_TRUE(on_cpu.does_commit);
+  EXPECT_TRUE(on_gpu.does_commit);
+  WriteGroupingDigest("GroupParticlesByBlock on the GPU, array written for some blocks", on_gpu.values);
+}
+
+// A material with some arrays changed and some not: a stage changes position and velocity, so those are regrouped in
+// place, while every other array is gathered from the committed buffer. Each particle takes the position of the one
+// three places on in the grouped order, so every particle changes cell.
+GroupedValues BuildMixedArraysGrouping(RunOn run_on, const grid::TestGrid& test_grid) {
+  std::expected<SizedParticles, ParticlesFailure> built = BuildLiquidOn(run_on, kTestMaxParticleCount, kMaxAddedPerTry);
+  EXPECT_TRUE(built.has_value());
+  ApplyCommittedSixOnThreeBlocks(*built, test_grid);
+  MaterialStorage& arrays = ToStorage(built->particles).arrays[0];
+  const std::vector<Vec3> old_positions = ReadValues(arrays.position.committed, kSixOnThreeBlocksCount);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(built->particles);
+  EXPECT_TRUE(particles_try.has_value());
+  const std::expected<ParticleFieldsToChange, ParticlesFailure> fields = BuildFieldsToChange(
+      *particles_try,
+      0,
+      test_grid.grid.all_blocks(),
+      ToFieldList({Field::kPosition, Field::kVelocityForNextStep})
+  );
+  EXPECT_TRUE(fields.has_value());
+  std::vector<Vec3> new_positions;
+  std::vector<Vec3> new_velocities;
+  for (std::size_t index = 0; index < kSixOnThreeBlocksCount; ++index) {
+    new_positions.push_back(old_positions[(index + 3) % kSixOnThreeBlocksCount]);
+    new_velocities.push_back({.x = 200.0 + static_cast<double>(index), .y = 0, .z = 0});
+  }
+  EXPECT_TRUE(WriteBuffer(std::span<const Vec3>(new_positions), arrays.position.for_try, 0).has_value());
+  EXPECT_TRUE(WriteBuffer(std::span<const Vec3>(new_velocities), arrays.velocity_for_next_step.for_try, 0).has_value());
+  EXPECT_TRUE(GroupParticlesByBlock(*particles_try, test_grid.grid).has_value());
+  return ReadGroupedValues(built->particles, kSixOnThreeBlocksCount, test_grid.grid.counts().cell_blocks);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(GroupParticlesByBlock, OnGpu_SomeArraysChangedSomeNot_SameAsCpu) {
+  const auto cpu_grid = BuildThreeBlockGrid(kVersion, RunOn::kCpu);
+  const auto gpu_grid = BuildThreeBlockGrid(kVersion, RunOn::kGpu);
+  ASSERT_TRUE(cpu_grid.has_value());
+  ASSERT_TRUE(gpu_grid.has_value());
+  const GroupedValues on_cpu = BuildMixedArraysGrouping(RunOn::kCpu, *cpu_grid);
+  const GroupedValues on_gpu = BuildMixedArraysGrouping(RunOn::kGpu, *gpu_grid);
+  // The committed order was 2, 4, 6, 1, 3, 5 with the speeds 200 to 205 handed to those places, so the particle with
+  // the id 1 (place 3) now has the position of place 0 and the speed 203.
+  EXPECT_EQ(on_gpu.id, (std::vector<std::uint64_t>{1, 3, 5, 2, 4, 6}));
+  EXPECT_EQ(BuildSpeedsAlongX(on_gpu), (std::vector<double>{203, 204, 205, 200, 201, 202}));
+  CheckSameValues(on_cpu, on_gpu, "position and velocity changed");
+  WriteGroupingDigest("GroupParticlesByBlock on the GPU, some arrays changed", on_gpu);
+}
+
+// A grid on the other processor than the particles is a bad input, in both directions.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(GroupParticlesByBlock, OnGpu_GridOnTheOtherProcessor_IsBadInput) {
+  const auto cpu_grid = BuildThreeBlockGrid(kVersion, RunOn::kCpu);
+  const auto gpu_grid = BuildThreeBlockGrid(kVersion, RunOn::kGpu);
+  ASSERT_TRUE(cpu_grid.has_value());
+  ASSERT_TRUE(gpu_grid.has_value());
+  const std::vector<TestParticle> six = BuildSixOnThreeBlocks();
+  for (const RunOn particles_run_on : {RunOn::kGpu, RunOn::kCpu}) {
+    std::expected<SizedParticles, ParticlesFailure> built =
+        BuildLiquidOn(particles_run_on, kTestMaxParticleCount, kMaxAddedPerTry);
+    ASSERT_TRUE(built.has_value());
+    std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(built->particles);
+    ASSERT_TRUE(particles_try.has_value());
+    ApplyAddedParticlesWithIdAsSpeed(*particles_try, 0, six, 1);
+    const grid::TestGrid& other_grid = particles_run_on == RunOn::kGpu ? *cpu_grid : *gpu_grid;
+    const std::expected<void, ParticlesFailure> grouped = GroupParticlesByBlock(*particles_try, other_grid.grid);
+    ASSERT_FALSE(grouped.has_value());
+    EXPECT_EQ(grouped.error().error, ParticlesError::kBadInput);
+    EXPECT_EQ(particles_try->waiting_count(), 6U);
+  }
+}
+
+// One move of one particle, for the check of how far particles moved.
+struct MovedParticle {
+  std::size_t material_index = 0;
+  std::uint64_t id = 0;
+  Vec3 move{};  // m, added to the position the grouping stored.
+};
+
+struct MoveCase {
+  std::string name;
+  std::vector<MovedParticle> moves;
+  double max_move_since_grouped = 0;  // m.
+  std::uint64_t lowest_failing_id = 0;  // 0 when the check passes.
+  std::uint32_t failing_material_index = 0;
+};
+
+// Two liquids with six particles each, grouped; material 1 holds the ids 1 to 6 and material 0 the ids 7 to 12. The
+// positions of the moved particles are changed in the try buffer, and the check runs.
+std::expected<void, ParticlesFailure>
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+CheckMovesOn(RunOn run_on, const grid::TestGrid& test_grid, const MoveCase& move_case) {
+  const std::array<MaterialParticlesSettings, 2> materials = {
+      MaterialParticlesSettings{.material_id = 1, .max_particle_count = kTestMaxParticleCount},
+      MaterialParticlesSettings{.material_id = 2, .max_particle_count = kTestMaxParticleCount},
+  };
+  std::expected<SizedParticles, ParticlesFailure> built = BuildMaterialsOn(run_on, materials, kMaxAddedPerTry);
+  EXPECT_TRUE(built.has_value());
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(built->particles);
+  EXPECT_TRUE(particles_try.has_value());
+  const std::vector<TestParticle> six = BuildSixOnThreeBlocks();
+  ApplyAddedParticlesWithIdAsSpeed(*particles_try, 1, six, 1);
+  ApplyAddedParticlesWithIdAsSpeed(*particles_try, 0, six, 7);
+  EXPECT_TRUE(GroupParticlesByBlock(*particles_try, test_grid.grid).has_value());
+  for (const MovedParticle& moved : move_case.moves) {
+    MaterialStorage& arrays = ToStorage(built->particles).arrays[moved.material_index];
+    const std::vector<std::uint64_t> ids = ReadValues(arrays.id.for_try, kSixOnThreeBlocksCount);
+    std::vector<Vec3> positions = ReadValues(arrays.position.for_try, kSixOnThreeBlocksCount);
+    const auto found = std::ranges::find(ids, moved.id);
+    EXPECT_NE(found, ids.end());
+    if (found == ids.end()) {
+      continue;
+    }
+    Vec3& position = positions[static_cast<std::size_t>(found - ids.begin())];
+    position = {.x = position.x + moved.move.x, .y = position.y + moved.move.y, .z = position.z + moved.move.z};
+    EXPECT_TRUE(WriteBuffer(std::span<const Vec3>(positions), arrays.position.for_try, 0).has_value());
+  }
+  return CheckGrouping(*particles_try, test_grid.grid, {.max_move_since_grouped = move_case.max_move_since_grouped});
+}
+
+std::vector<MoveCase> BuildMoveCases() {
+  return {
+      {
+          .name = "the lowest id is in the higher material",
+          .moves =
+              {
+                  {
+                      .material_index = 1,
+                      .id = 3,
+                      .move = {.x = 0, .y = 0.25, .z = 0},
+                  },
+                  {
+                      .material_index = 0,
+                      .id = 8,
+                      .move = {.x = 0.5, .y = 0, .z = 0},
+                  },
+              },
+          .max_move_since_grouped = 0.125,
+          .lowest_failing_id = 3,
+          .failing_material_index = 1,
+      },
+      {
+          .name = "two moves in the lower material",
+          .moves =
+              {
+                  {
+                      .material_index = 0,
+                      .id = 9,
+                      .move = {.x = 0.5, .y = 0, .z = 0},
+                  },
+                  {
+                      .material_index = 0,
+                      .id = 11,
+                      .move = {.x = 0, .y = 0, .z = 0.5},
+                  },
+              },
+          .max_move_since_grouped = 0.125,
+          .lowest_failing_id = 9,
+          .failing_material_index = 0,
+      },
+      {
+          .name = "a move below the limit",
+          .moves =
+              {
+                  {
+                      .material_index = 1,
+                      .id = 3,
+                      .move = {.x = 0, .y = 0.0625, .z = 0},
+                  },
+              },
+          .max_move_since_grouped = 0.125,
+          .lowest_failing_id = 0,
+          .failing_material_index = 0,
+      },
+      {
+          .name = "the limit is zero",
+          .moves =
+              {
+                  {
+                      .material_index = 0,
+                      .id = 12,
+                      .move = {.x = 0, .y = 0, .z = 0.125},
+                  },
+              },
+          .max_move_since_grouped = 0,
+          .lowest_failing_id = 12,
+          .failing_material_index = 0,
+      },
+  };
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(CheckGrouping, OnGpu_MovedTooFar_SameAsCpu) {
+  const auto cpu_grid = BuildThreeBlockGrid(kVersion, RunOn::kCpu);
+  const auto gpu_grid = BuildThreeBlockGrid(kVersion, RunOn::kGpu);
+  ASSERT_TRUE(cpu_grid.has_value());
+  ASSERT_TRUE(gpu_grid.has_value());
+  for (const MoveCase& move_case : BuildMoveCases()) {
+    const std::expected<void, ParticlesFailure> on_cpu = CheckMovesOn(RunOn::kCpu, *cpu_grid, move_case);
+    const std::expected<void, ParticlesFailure> on_gpu = CheckMovesOn(RunOn::kGpu, *gpu_grid, move_case);
+    ASSERT_EQ(on_cpu.has_value(), move_case.lowest_failing_id == 0) << move_case.name;
+    ASSERT_EQ(on_gpu.has_value(), on_cpu.has_value()) << move_case.name;
+    if (on_cpu.has_value()) {
+      continue;
+    }
+    EXPECT_EQ(on_gpu.error().error, ParticlesError::kMovedTooFarSinceGrouped) << move_case.name;
+    EXPECT_EQ(on_gpu.error().particle_id, move_case.lowest_failing_id) << move_case.name;
+    EXPECT_EQ(on_gpu.error().material_index, move_case.failing_material_index) << move_case.name;
+    EXPECT_EQ(on_gpu.error().error, on_cpu.error().error) << move_case.name;
+    EXPECT_EQ(on_gpu.error().particle_id, on_cpu.error().particle_id) << move_case.name;
+    EXPECT_EQ(on_gpu.error().material_index, on_cpu.error().material_index) << move_case.name;
+    EXPECT_EQ(on_gpu.error().magnitude, on_cpu.error().magnitude) << move_case.name;
+    const std::array<double, 3> digest = {
+        static_cast<double>(on_gpu.error().particle_id),
+        static_cast<double>(on_gpu.error().material_index),
+        on_gpu.error().magnitude,
+    };
+    WriteResultDigest("CheckGrouping on the GPU, " + move_case.name, std::span<const double>(digest));
+  }
 }
 
 }  // namespace

@@ -4,8 +4,9 @@
 // Thin grid-stride loops over the per-item functions of particles/group_particles_by_block_steps.h, which a CPU test
 // runs over every thread of the launch in launch order and in reverse. Each thread writes only the places its item
 // names: its own key, its own place of the destination, its own entry of a table. The one operation between threads is
-// the integer atomic minimum of the lowest id outside the grid. Launches and statuses go through
-// base/gpu_launch.cuh. Every call uses the default stream, so a launch sees what the one before it wrote.
+// the integer atomic minimum of the lowest id outside the grid, and of the lowest id that moved too far; the second
+// function of the move check writes only the failure of the one thread that holds that id. Launches and statuses go
+// through base/gpu_launch.cuh. Every call uses the default stream, so a launch sees what the one before it wrote.
 // Read: docs/method-paper/fluidity-method.typ <proc-group-particles>
 
 #include <cuda_runtime.h>
@@ -19,6 +20,7 @@
 #include "fluidity/particles/group_particles_by_block_gpu.h"
 #include "fluidity/particles/group_particles_by_block_steps.h"
 #include "fluidity/particles/particle_checks_steps.h"
+#include "fluidity/particles/particles_error.h"
 
 namespace fluidity::particles {
 namespace {
@@ -85,6 +87,35 @@ __global__ void WriteBackParts(const GatherCall call) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t place = stride.first_item; place < call.place_count; place += stride.item_step) {
     ApplyWritePartBackAt(call, place);
+  }
+}
+
+__global__ void ResetLowestMovedId(std::uint64_t* lowest_moved_id) {
+  *lowest_moved_id = kNoFailingParticleId;
+}
+
+__global__ void OfferMovedTooFarIds(const MovedTooFarInputs input, std::uint64_t* lowest_moved_id) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t particle = stride.first_item; particle < input.particle_count; particle += stride.item_step) {
+    const ParticlesFailure failure = ComputeMovedTooFarFailureAt(input, particle);
+    if (failure.error != ParticlesError::kNone) {
+      atomicMin(ToAtomicUint64(lowest_moved_id), failure.particle_id);
+    }
+  }
+}
+
+__global__ void WriteFailureOfLowestMovedId(
+    const MovedTooFarInputs input,
+    const std::uint64_t* lowest_moved_id,
+    ParticlesFailure* failure_out
+) {
+  const std::uint64_t lowest_id = ComputeCurrentUint64(lowest_moved_id);
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t particle = stride.first_item; particle < input.particle_count; particle += stride.item_step) {
+    const ParticlesFailure failure = ComputeMovedTooFarFailureAt(input, particle);
+    if (failure.error != ParticlesError::kNone && failure.particle_id == lowest_id) {
+      *failure_out = failure;
+    }
   }
 }
 
@@ -160,6 +191,33 @@ RunOnCallStatus GatherArrayInPlaceOnGpu(GatherCall call) {
 
 RunOnCallStatus ClearBytesOnGpu(std::uint8_t* bytes, std::size_t count) {
   return ApplyGpuFunction(ClearEveryByte, ComputeLaunchSize(count), bytes, count);
+}
+
+RunOnCallStatus FindLowestMovedTooFarIdOnGpu(const MovedTooFarInputs& input, std::uint64_t* lowest_moved_id) {
+  if (const RunOnCallStatus reset = ApplyGpuFunction(ResetLowestMovedId, kOneThread, lowest_moved_id);
+      reset != RunOnCallStatus::kDone) {
+    return reset;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      OfferMovedTooFarIds,
+      ComputeLaunchSize(input.particle_count),
+      input,
+      lowest_moved_id
+  );
+}
+
+RunOnCallStatus WriteMovedTooFarFailureOnGpu(
+    const MovedTooFarInputs& input,
+    const std::uint64_t* lowest_moved_id,
+    ParticlesFailure* failure
+) {
+  return ApplyGpuFunction(
+      WriteFailureOfLowestMovedId,
+      ComputeLaunchSize(input.particle_count),
+      input,
+      lowest_moved_id,
+      failure
+  );
 }
 
 RunOnCallStatus WaitForGroupingOnGpu() {
