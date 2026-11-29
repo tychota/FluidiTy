@@ -25,6 +25,7 @@
 #include "fluidity/particles/add_particles.h"
 #include "fluidity/particles/group_particles_by_block.h"
 #include "fluidity/particles/group_particles_by_block_steps.h"
+#include "fluidity/particles/particle_checks_steps.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles.h"
 #include "fluidity/particles/particles_error.h"
@@ -435,16 +436,27 @@ TEST(GroupingSteps, MovedTooFar_InEveryThreadOrder_LowestIdIsFound) {
   };
   for (const grid::LaunchOrder order : grid::kLaunchOrders) {
     for (const std::size_t thread_count : {std::size_t{0}, std::size_t{2}}) {
-      ParticlesFailure lowest_failure{};
+      // Pass 1, as the GPU does it: the integer minimum of the offered ids.
+      std::uint64_t lowest_id = kNoFailingParticleId;
       grid::ApplyEveryThreadOfLaunch(ids.size(), {.order = order, .thread_count = thread_count}, [&](std::size_t item) {
         const ParticlesFailure failure = ComputeMovedTooFarFailureAt(input, item);
-        const bool is_first_failure = lowest_failure.error == ParticlesError::kNone;
-        if (failure.error != ParticlesError::kNone
-            && (is_first_failure || failure.particle_id < lowest_failure.particle_id)) {
-          lowest_failure = failure;
+        if (failure.error != ParticlesError::kNone) {
+          lowest_id = std::min(lowest_id, failure.particle_id);
         }
         return true;
       });
+      // Pass 2: only the item whose failure carries the lowest id writes the record.
+      ParticlesFailure lowest_failure{};
+      std::size_t write_count = 0;
+      grid::ApplyEveryThreadOfLaunch(ids.size(), {.order = order, .thread_count = thread_count}, [&](std::size_t item) {
+        const ParticlesFailure failure = ComputeMovedTooFarFailureAt(input, item);
+        if (failure.error != ParticlesError::kNone && failure.particle_id == lowest_id) {
+          lowest_failure = failure;
+          ++write_count;
+        }
+        return true;
+      });
+      EXPECT_EQ(write_count, 1U);
       EXPECT_EQ(lowest_failure.error, ParticlesError::kMovedTooFarSinceGrouped);
       EXPECT_EQ(lowest_failure.particle_id, 4U);
       EXPECT_EQ(lowest_failure.magnitude, 0.25);

@@ -583,7 +583,7 @@ std::expected<void, ParticlesFailure> MoveMaterial(
 
 // Finds, among the grouped particles of one material, the one with the lowest id that moved too far. Gives its failure,
 // or ParticlesFailure{} when none did; the unexpected value is a GPU call that failed. Whatever order the particles are
-// visited in, the answer is the minimum of integers. On the GPU it takes two launches, as CheckParticles does: the
+// visited in, the answer is the minimum of integers. On the GPU it takes two passes, as CheckParticles does: the
 // lowest id by an integer minimum, then the failure written by the thread that holds that id.
 std::expected<ParticlesFailure, ParticlesFailure>
 FindLowestMovedTooFar(const ParticlesStorage& storage, const MovedTooFarInputs& input, std::size_t material_index) {

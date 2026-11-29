@@ -136,8 +136,9 @@ struct ParticlesStorage {
   std::vector<MaterialStorage> arrays;  // One for each material.
   std::optional<OrderBuffers> order_buffers;
   std::optional<SumBuffers> sum_buffers;
-  // One entry each. The record that CheckParticles writes on the GPU, through a const Particles: mutable, since the
-  // check changes no value of the particles.
+  // One entry each, written through a const Particles: mutable, since neither use changes a value of the particles.
+  // CheckParticles writes the lowest failing id and the failure record on the GPU. CheckGrouping writes both for the
+  // move check. A grouping uses lowest_failing_id for the outside id and the kept count.
   mutable Buffer<std::uint64_t> lowest_failing_id;
   mutable Buffer<ParticlesFailure> run_on_failure;
 };
@@ -203,6 +204,12 @@ inline const ParticlesStorage& ToStorage(const Particles& particles) {
 
 // The raw pointers of the arrays of one material. Requires: material_index < material_count().
 MaterialArrays ToMaterialArrays(Particles& particles, std::size_t material_index);
+
+// Checks the settings alone, as BuildParticles does before it takes any memory. Zero materials is allowed.
+// Fails: kBadInput for max_cell_blocks of 0; for a material, with its index, a material_id of 0 (magnitude 0), a
+//   material_id used by an earlier material (magnitude the id), a max_particle_count of 0, or an ingredient_count of 0
+//   or above kMaxIngredientCount (magnitude the count).
+std::expected<void, ParticlesFailure> CheckParticlesSettings(const ParticlesSettings& settings);
 
 // BuildParticles with the entries it must agree with. The public form passes BuildParticlesMemoryEstimate(settings);
 // a test passes other entries to reach kInternalFault.

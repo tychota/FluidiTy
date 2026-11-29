@@ -84,7 +84,7 @@ GroupParticlesByBlock(ParticlesTry& particles_try, const grid::StaggeredGrid& gr
 // Method: stale when any particle waits, any removal mark is set, or the grid version differs from the one the try's
 //   grouping was made for. Then, for each material in order, finds the particles with an axis of
 //   position - position_when_grouped strictly above settings.max_move_since_grouped and keeps the one with the lowest
-//   id; the lowest id over all materials is reported. On the GPU each material takes two launches: the lowest id by an
+//   id; the lowest id over all materials is reported. On the GPU each material takes two passes: the lowest id by an
 //   integer minimum, then the failure written by the thread that holds it. The position read is the newest of each cell
 //   block: if a stage wrote it for some blocks only, the committed positions of the unwritten blocks are first copied
 //   into the try buffer, which changes no newest value.

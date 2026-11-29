@@ -7,7 +7,7 @@
 // Idea: the CPU half owns the order of work: it builds the keys, sorts with BuildStableOrder, checks the result and
 //   moves the arrays. The functions here are the launches in between, each a thin loop over a per-item function of
 //   particles/group_particles_by_block_steps.h, with one thread for each item. The check of how far particles moved
-//   (CheckGrouping) takes two launches, as CheckParticles does: the lowest id that moved too far by an integer
+//   (CheckGrouping) takes two passes, as CheckParticles does: the lowest id that moved too far by an integer
 //   minimum, then the failure of that id written by the one thread that holds it. Every pointer is GPU memory. No
 //   function waits for the GPU except where it says so: the CPU half's reads of GPU memory wait. This header is used
 //   only when GPU code is compiled in, so the CPU file names it only under `#if defined(FLUIDITY_HAS_GPU)`. It uses

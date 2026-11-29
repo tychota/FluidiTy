@@ -238,7 +238,8 @@ TakeStep(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memory, Pa
   return TakeMaterialPiece(step, run_on, run_memory, storage.arrays[step.material_index]);
 }
 
-// The settings checks that need no memory. Zero materials is allowed.
+}  // namespace
+
 std::expected<void, ParticlesFailure> CheckParticlesSettings(const ParticlesSettings& settings) {
   if (settings.max_cell_blocks == 0) {
     return std::unexpected(ParticlesFailure{.error = ParticlesError::kBadInput});
@@ -281,6 +282,8 @@ std::expected<void, ParticlesFailure> CheckParticlesSettings(const ParticlesSett
   }
   return {};
 }
+
+namespace {
 
 // Builds the storage of `settings`, taking one piece for each copy of each step of `plan`.
 std::expected<std::unique_ptr<ParticlesStorage>, ParticlesFailure>

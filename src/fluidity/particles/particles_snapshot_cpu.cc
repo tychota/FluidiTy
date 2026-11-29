@@ -432,6 +432,11 @@ std::expected<Particles, ParticlesFailure> BuildParticlesFromSnapshot(
   if (grid.run_on() != RunOn::kCpu) {
     return std::unexpected(ParticlesFailure{.error = ParticlesError::kBadInput});
   }
+  // The settings come first: a limit of 0 is bad input whatever the snapshot holds.
+  if (const std::expected<void, ParticlesFailure> settings_checked = CheckParticlesSettings(settings);
+      !settings_checked.has_value()) {
+    return std::unexpected(settings_checked.error());
+  }
   if (const std::expected<void, ParticlesFailure> checked = CheckSnapshotAgainstSettings(settings, snapshot);
       !checked.has_value()) {
     return std::unexpected(checked.error());

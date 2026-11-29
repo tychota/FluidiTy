@@ -745,7 +745,7 @@ std::size_t FindIndexOfId(std::span<const std::uint64_t> ids, std::uint64_t id) 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(CheckGrouping, MovedInTwoMaterials_NamesTheLowestIdOfAllMaterials) {
   // Two liquids. Material 1 receives the ids 1 to 6 and material 0 the ids 7 to 12, so the higher-index material holds
-  // the lower failing id: id 3 of material 1 moves 0.2 m, and so does id 8 of material 0, by more.
+  // the lower failing id: id 3 of material 1 moves 0.2 m, and id 8 of material 0 moves 0.5 m.
   const std::array<MaterialParticlesSettings, 2> materials = {
       MaterialParticlesSettings{.material_id = 1, .max_particle_count = kMaxParticleCount},
       MaterialParticlesSettings{.material_id = 2, .max_particle_count = kMaxParticleCount},

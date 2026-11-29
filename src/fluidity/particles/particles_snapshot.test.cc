@@ -328,6 +328,24 @@ TEST(BuildParticlesFromSnapshot, OneThingWrong_FailsWithTheStatedError) {
           .expected_particle_id = 2,
           .expected_magnitude = 0,
       },
+      {
+          .name = "a limit of 0 blocks",
+          .change =
+              [](RestoreInputs& inputs) {
+                inputs.max_cell_blocks = 0;
+              },
+          .expected_error = ParticlesError::kBadInput,
+          .expected_magnitude = 0,
+      },
+      {
+          .name = "a limit of 0 particles in a material holding particles",
+          .change =
+              [](RestoreInputs& inputs) {
+                inputs.materials[0].max_particle_count = 0;
+              },
+          .expected_error = ParticlesError::kBadInput,
+          .expected_magnitude = 0,
+      },
   };
   for (const FailureCase& failure_case : cases) {
     RestoreInputs inputs = {
@@ -345,6 +363,9 @@ TEST(BuildParticlesFromSnapshot, OneThingWrong_FailsWithTheStatedError) {
         grid->grid
     );
     ASSERT_FALSE(restored.particles.has_value()) << failure_case.name;
+    // Every case fails before BuildParticles, so no piece of the run memory is taken and a retry can still build.
+    ASSERT_NE(restored.run_memory, nullptr) << failure_case.name;
+    EXPECT_EQ(restored.run_memory->handed_out_bytes(), 0U) << failure_case.name;
     EXPECT_EQ(restored.particles.error().error, failure_case.expected_error) << failure_case.name;
     EXPECT_EQ(restored.particles.error().material_index, 0U) << failure_case.name;
     EXPECT_EQ(restored.particles.error().particle_id, failure_case.expected_particle_id) << failure_case.name;

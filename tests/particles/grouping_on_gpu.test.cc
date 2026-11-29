@@ -207,9 +207,15 @@ GroupingResult BuildGroupingOfNewParticles(
 ) {
   std::expected<SizedParticles, ParticlesFailure> built =
       BuildLiquidOn(run_on, max_particle_count, std::max(particles.size(), kMaxAddedPerTry));
-  EXPECT_TRUE(built.has_value());
+  if (!built.has_value()) {
+    ADD_FAILURE() << "could not build the particles";
+    return {};
+  }
   std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(built->particles);
-  EXPECT_TRUE(particles_try.has_value());
+  if (!particles_try.has_value()) {
+    ADD_FAILURE() << "could not build the try";
+    return {};
+  }
   const NewParticlesArrays arrays = BuildNewParticlesArrays(particles);
   EXPECT_TRUE(AddParticles(*particles_try, 0, arrays.ToNewParticles(), AddReason::kFromSource).has_value());
   GroupingResult outcome{.result = GroupParticlesByBlock(*particles_try, test_grid.grid), .values = {}};
@@ -454,10 +460,16 @@ TwiceGrouped BuildTwiceGroupedInOneTry(
     const CommittedCloud& committed
 ) {
   std::expected<SizedParticles, ParticlesFailure> built = BuildLiquidOn(run_on, kTestMaxParticleCount, kMaxAddedPerTry);
-  EXPECT_TRUE(built.has_value());
+  if (!built.has_value()) {
+    ADD_FAILURE() << "could not build the particles";
+    return {};
+  }
   ApplyCommittedCloud(built->particles, committed);
   std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(built->particles);
-  EXPECT_TRUE(particles_try.has_value());
+  if (!particles_try.has_value()) {
+    ADD_FAILURE() << "could not build the try";
+    return {};
+  }
   const std::size_t count = committed.id.size();
   TwiceGrouped twice;
   EXPECT_TRUE(GroupParticlesByBlock(*particles_try, first_grid.grid).has_value());
@@ -549,7 +561,10 @@ struct RemovalMarksResult {
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 RemovalMarksResult BuildRemovalMarksResult(RunOn run_on, const grid::TestGrid& test_grid) {
   std::expected<SizedParticles, ParticlesFailure> built = BuildLiquidOn(run_on, kTestMaxParticleCount, kMaxAddedPerTry);
-  EXPECT_TRUE(built.has_value());
+  if (!built.has_value()) {
+    ADD_FAILURE() << "could not build the particles";
+    return {};
+  }
   ApplyCommittedSixOnThreeBlocks(*built, test_grid);
   MaterialStorage& arrays = ToStorage(built->particles).arrays[0];
   const std::size_t block_count = test_grid.grid.counts().cell_blocks;
@@ -557,7 +572,10 @@ RemovalMarksResult BuildRemovalMarksResult(RunOn run_on, const grid::TestGrid& t
   // particle may.
   EXPECT_TRUE(WriteBuffer(std::span<const Vec3>(&kOutsideEveryGrid, 1), arrays.position.committed, 1).has_value());
   std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(built->particles);
-  EXPECT_TRUE(particles_try.has_value());
+  if (!particles_try.has_value()) {
+    ADD_FAILURE() << "could not build the try";
+    return {};
+  }
   const std::array<std::size_t, 3> removed = {1, 2, 3};
   EXPECT_TRUE(RemoveParticles(*particles_try, 0, removed, RemoveReason::kLeftDomain).has_value());
   RemovalMarksResult outcome;
@@ -596,8 +614,14 @@ TEST(GroupParticlesByBlock, OnGpu_RemovalMarks_AreClearAfterGrouping) {
   ASSERT_TRUE(cpu_grid.has_value());
   ASSERT_TRUE(gpu_grid.has_value());
   const std::vector<std::uint8_t> all_clear(kSixOnThreeBlocksCount, 0);
-  EXPECT_EQ(BuildRemovalMarksResult(RunOn::kCpu, *cpu_grid).marks_after_first, all_clear);
-  EXPECT_EQ(BuildRemovalMarksResult(RunOn::kGpu, *gpu_grid).marks_after_first, all_clear);
+  const RemovalMarksResult on_cpu = BuildRemovalMarksResult(RunOn::kCpu, *cpu_grid);
+  const RemovalMarksResult on_gpu = BuildRemovalMarksResult(RunOn::kGpu, *gpu_grid);
+  EXPECT_EQ(on_cpu.marks_after_first, all_clear);
+  EXPECT_EQ(on_gpu.marks_after_first, all_clear);
+  WriteResultDigest(
+      "GroupParticlesByBlock on the GPU, removal marks after the first grouping",
+      std::span<const std::uint8_t>(on_gpu.marks_after_first)
+  );
 }
 
 // Kept particles outside the grid in two materials: ids 2 and 4 of the material added first, and the same
@@ -617,9 +641,15 @@ OutsideInTwoMaterialsResult BuildOutsideInTwoMaterials(
       MaterialParticlesSettings{.material_id = 2, .max_particle_count = kTestMaxParticleCount},
   };
   std::expected<SizedParticles, ParticlesFailure> built = BuildMaterialsOn(run_on, materials, kMaxAddedPerTry);
-  EXPECT_TRUE(built.has_value());
+  if (!built.has_value()) {
+    ADD_FAILURE() << "could not build the particles";
+    return {};
+  }
   std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(built->particles);
-  EXPECT_TRUE(particles_try.has_value());
+  if (!particles_try.has_value()) {
+    ADD_FAILURE() << "could not build the try";
+    return {};
+  }
   for (std::size_t step = 0; step < material_order.size(); ++step) {
     std::vector<TestParticle> six = BuildSixOnThreeBlocks();
     six[1].position = kOutsideEveryGrid;
@@ -672,10 +702,16 @@ struct PartlyWrittenResult {
 
 PartlyWrittenResult BuildPartlyWrittenResult(RunOn run_on, const grid::TestGrid& test_grid) {
   std::expected<SizedParticles, ParticlesFailure> built = BuildLiquidOn(run_on, kTestMaxParticleCount, kMaxAddedPerTry);
-  EXPECT_TRUE(built.has_value());
+  if (!built.has_value()) {
+    ADD_FAILURE() << "could not build the particles";
+    return {};
+  }
   ApplyCommittedSixOnThreeBlocks(*built, test_grid);
   std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(built->particles);
-  EXPECT_TRUE(particles_try.has_value());
+  if (!particles_try.has_value()) {
+    ADD_FAILURE() << "could not build the try";
+    return {};
+  }
   const std::expected<ParticleFieldsToChange, ParticlesFailure> fields = BuildFieldsToChange(
       *particles_try,
       0,
@@ -721,12 +757,18 @@ TEST(GroupParticlesByBlock, OnGpu_ArrayWrittenForSomeBlocks_GroupsTheNewestValue
 // three places on in the grouped order, so every particle changes cell.
 GroupedValues BuildMixedArraysGrouping(RunOn run_on, const grid::TestGrid& test_grid) {
   std::expected<SizedParticles, ParticlesFailure> built = BuildLiquidOn(run_on, kTestMaxParticleCount, kMaxAddedPerTry);
-  EXPECT_TRUE(built.has_value());
+  if (!built.has_value()) {
+    ADD_FAILURE() << "could not build the particles";
+    return {};
+  }
   ApplyCommittedSixOnThreeBlocks(*built, test_grid);
   MaterialStorage& arrays = ToStorage(built->particles).arrays[0];
   const std::vector<Vec3> old_positions = ReadValues(arrays.position.committed, kSixOnThreeBlocksCount);
   std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(built->particles);
-  EXPECT_TRUE(particles_try.has_value());
+  if (!particles_try.has_value()) {
+    ADD_FAILURE() << "could not build the try";
+    return {};
+  }
   const std::expected<ParticleFieldsToChange, ParticlesFailure> fields = BuildFieldsToChange(
       *particles_try,
       0,
@@ -782,6 +824,15 @@ TEST(GroupParticlesByBlock, OnGpu_GridOnTheOtherProcessor_IsBadInput) {
     ASSERT_FALSE(grouped.has_value());
     EXPECT_EQ(grouped.error().error, ParticlesError::kBadInput);
     EXPECT_EQ(particles_try->waiting_count(), 6U);
+    const std::array<std::uint64_t, 2> digest = {
+        static_cast<std::uint64_t>(grouped.error().error),
+        static_cast<std::uint64_t>(particles_try->waiting_count()),
+    };
+    WriteResultDigest(
+        "GroupParticlesByBlock on the GPU, grid on the other processor, particles on the "
+            + std::string(particles_run_on == RunOn::kGpu ? "GPU" : "CPU"),
+        std::span<const std::uint64_t>(digest)
+    );
   }
 }
 
@@ -810,9 +861,15 @@ CheckMovesOn(RunOn run_on, const grid::TestGrid& test_grid, const MoveCase& move
       MaterialParticlesSettings{.material_id = 2, .max_particle_count = kTestMaxParticleCount},
   };
   std::expected<SizedParticles, ParticlesFailure> built = BuildMaterialsOn(run_on, materials, kMaxAddedPerTry);
-  EXPECT_TRUE(built.has_value());
+  if (!built.has_value()) {
+    ADD_FAILURE() << "could not build the particles";
+    return std::unexpected(built.error());
+  }
   std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(built->particles);
-  EXPECT_TRUE(particles_try.has_value());
+  if (!particles_try.has_value()) {
+    ADD_FAILURE() << "could not build the try";
+    return std::unexpected(particles_try.error());
+  }
   const std::vector<TestParticle> six = BuildSixOnThreeBlocks();
   ApplyAddedParticlesWithIdAsSpeed(*particles_try, 1, six, 1);
   ApplyAddedParticlesWithIdAsSpeed(*particles_try, 0, six, 7);
@@ -916,6 +973,8 @@ TEST(CheckGrouping, OnGpu_MovedTooFar_SameAsCpu) {
     ASSERT_EQ(on_cpu.has_value(), move_case.lowest_failing_id == 0) << move_case.name;
     ASSERT_EQ(on_gpu.has_value(), on_cpu.has_value()) << move_case.name;
     if (on_cpu.has_value()) {
+      const std::array<std::uint64_t, 1> passed = {0};
+      WriteResultDigest("CheckGrouping on the GPU, " + move_case.name, std::span<const std::uint64_t>(passed));
       continue;
     }
     EXPECT_EQ(on_gpu.error().error, ParticlesError::kMovedTooFarSinceGrouped) << move_case.name;

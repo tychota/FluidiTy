@@ -75,8 +75,9 @@ void CheckSameGrouping(const Particles& expected, const Particles& actual, const
   }
 }
 
-void CheckSameBits(double actual, double expected) {
-  EXPECT_EQ(std::bit_cast<std::uint64_t>(actual), std::bit_cast<std::uint64_t>(expected));
+void CheckSameBits(double actual, double expected, const std::string& label, std::size_t material_index) {
+  EXPECT_EQ(std::bit_cast<std::uint64_t>(actual), std::bit_cast<std::uint64_t>(expected))
+      << label << " of material " << material_index;
 }
 
 // The same bits in every amount of every material of two particles: all six numbers.
@@ -93,12 +94,12 @@ void CheckSameAmounts(const Particles& expected, const Particles& actual, const 
     const std::expected<ParticleAmounts, ParticlesFailure> amounts_actual = ComputeAmounts(*from_actual);
     ASSERT_TRUE(amounts_expected.has_value());
     ASSERT_TRUE(amounts_actual.has_value());
-    CheckSameBits(amounts_actual->mass, amounts_expected->mass);
-    CheckSameBits(amounts_actual->rest_volume, amounts_expected->rest_volume);
-    CheckSameBits(amounts_actual->current_volume, amounts_expected->current_volume);
-    CheckSameBits(amounts_actual->momentum.x, amounts_expected->momentum.x);
-    CheckSameBits(amounts_actual->momentum.y, amounts_expected->momentum.y);
-    CheckSameBits(amounts_actual->momentum.z, amounts_expected->momentum.z);
+    CheckSameBits(amounts_actual->mass, amounts_expected->mass, "mass", material_index);
+    CheckSameBits(amounts_actual->rest_volume, amounts_expected->rest_volume, "rest_volume", material_index);
+    CheckSameBits(amounts_actual->current_volume, amounts_expected->current_volume, "current_volume", material_index);
+    CheckSameBits(amounts_actual->momentum.x, amounts_expected->momentum.x, "momentum.x", material_index);
+    CheckSameBits(amounts_actual->momentum.y, amounts_expected->momentum.y, "momentum.y", material_index);
+    CheckSameBits(amounts_actual->momentum.z, amounts_expected->momentum.z, "momentum.z", material_index);
   }
 }
 
