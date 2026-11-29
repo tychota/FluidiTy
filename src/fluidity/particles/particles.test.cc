@@ -154,6 +154,20 @@ TEST(BuildParticles, TooManyIngredients_IsBadInput) {
   EXPECT_TRUE(BuildParticles(eight, eight_memory).has_value());
 }
 
+TEST(BuildParticles, ZeroMaxParticleCount_IsBadInput) {
+  std::array<MaterialParticlesSettings, 2> materials = {BuildLiquid(), BuildLiquid()};
+  materials[1].material_id = 2;
+  RunMemory run_memory = BuildMemoryOf(BuildSettings(materials, kBlocks));
+  materials[1].max_particle_count = 0;
+  const std::expected<Particles, ParticlesFailure> particles =
+      BuildParticles(BuildSettings(materials, kBlocks), run_memory);
+  ASSERT_FALSE(particles.has_value());
+  EXPECT_EQ(particles.error().error, ParticlesError::kBadInput);
+  EXPECT_EQ(particles.error().material_index, 1U);
+  EXPECT_EQ(particles.error().magnitude, 0.0);
+  EXPECT_EQ(run_memory.handed_out_bytes(), 0U);
+}
+
 TEST(BuildParticles, ZeroMaxCellBlocks_IsBadInput) {
   const std::array materials = {BuildLiquid()};
   RunMemory run_memory = BuildMemoryOf(BuildSettings(materials, kBlocks));
@@ -870,6 +884,23 @@ TEST(ApplyParticleLimits, BelowCurrentCount_IsBadInput) {
   EXPECT_EQ(particles->material(0).max_particle_count, kLimit);
   EXPECT_EQ(new_memory.handed_out_bytes(), 0U);
   CheckThreeParticlesAreKept(*particles);
+}
+
+TEST(ApplyParticleLimits, ZeroMaxParticleCount_IsBadInput) {
+  const std::array materials = {BuildLiquid()};
+  const ParticlesSettings settings = BuildSettings(materials, kBlocks);
+  RunMemory old_memory = BuildMemoryOf(settings);
+  std::expected<Particles, ParticlesFailure> particles = BuildParticles(settings, old_memory);
+  ASSERT_TRUE(particles.has_value());
+  RunMemory new_memory = BuildMemoryOf(settings);
+  const std::array<std::size_t, 1> limits = {0};
+  const std::expected<void, ParticlesFailure> applied = ApplyParticleLimits(*particles, limits, kBlocks, new_memory);
+  ASSERT_FALSE(applied.has_value());
+  EXPECT_EQ(applied.error().error, ParticlesError::kBadInput);
+  EXPECT_EQ(applied.error().material_index, 0U);
+  EXPECT_EQ(applied.error().magnitude, 0.0);
+  EXPECT_EQ(particles->material(0).max_particle_count, kLimit);
+  EXPECT_EQ(new_memory.handed_out_bytes(), 0U);
 }
 
 TEST(ApplyParticleLimits, LowerBlockLimit_IsBadInput) {

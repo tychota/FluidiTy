@@ -260,6 +260,15 @@ std::expected<void, ParticlesFailure> CheckParticlesSettings(const ParticlesSett
         );
       }
     }
+    if (material.max_particle_count == 0) {
+      return std::unexpected(
+          ParticlesFailure{
+              .error = ParticlesError::kBadInput,
+              .material_index = material_index,
+              .magnitude = static_cast<double>(material.max_particle_count),
+          }
+      );
+    }
     if (material.ingredient_count == 0 || material.ingredient_count > kMaxIngredientCount) {
       return std::unexpected(
           ParticlesFailure{
@@ -424,7 +433,7 @@ ArrayPointers<Value> ToPointers(ArrayPair<Value>& pair) {
   return {.committed = pair.committed.data(), .for_try = pair.for_try.data()};
 }
 
-// The committed pointer of a carried array, or null.
+// The committed pointer of a carried array.
 template <BufferValue Value>
 const Value* ToCommittedPointer(const ArrayPair<Value>& pair) {
   return pair.committed.data();

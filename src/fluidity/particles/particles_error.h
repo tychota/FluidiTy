@@ -50,7 +50,9 @@ struct ParticlesFailure {
   std::uint32_t material_index = 0;  // At byte 4, so the struct is 24 bytes on both processors.
   // The failing particle; on the GPU the one with the lowest id. Zero when no particle is involved.
   std::uint64_t particle_id = 0;
-  double magnitude = 0;  // The offending value, or the amount by which a limit was passed.
+  // Three readings: the offending value; the amount by which a limit was passed; and, for a limit set below the
+  // current count (a particle limit) or below the current value (the block limit), that current count or value.
+  double magnitude = 0;
 };
 // The GPU writes a failure and the CPU reads it back byte for byte, so both compilers must lay it out alike: error at
 // 0, material_index at 4, particle_id at 8, magnitude at 16.

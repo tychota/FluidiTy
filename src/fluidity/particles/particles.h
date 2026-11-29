@@ -123,10 +123,10 @@ class Particles {
 // Requires: settings.run_on == run_memory.run_on(), checked by assert in debug builds after CheckCanRunOn passed. In a
 //   GPU run, CPU particles get the run's CPU run memory, built with settings.cpu_memory. The run memory outlives the
 //   particles. settings.materials need only live during the call: the object keeps its own copy.
-// Fails: kBadInput          max_cell_blocks is 0; a material_id is 0 or repeated (material_index: the later one); an
-//                           ingredient_count is 0 or above kMaxIngredientCount (magnitude the value); the most
-//                           items of the order buffers, which hold 32-bit indexes, is above 2^32 - 1 (magnitude the
-//                           item count)
+// Fails: kBadInput          max_cell_blocks is 0; a material_id is 0 or repeated (material_index: the later one); a
+//                           max_particle_count is 0 (material_index; magnitude 0); an ingredient_count is 0 or
+//                           above kMaxIngredientCount (magnitude the value); the most items of the order buffers,
+//                           which hold 32-bit indexes, is above 2^32 - 1 (magnitude the item count)
 //        kOutOfMemory       a piece does not fit in the run memory, or the processor could not give it (material_index
 //                           the material of the array, magnitude the bytes of the piece asked)
 //        kRunOnCallFailed   CheckCanRunOn failed for settings.run_on, or a call to it failed
@@ -154,7 +154,7 @@ std::expected<Particles, ParticlesFailure> BuildParticles(const ParticlesSetting
 // Fails: kBadInput        max_particle_counts has a different size from material_count(), a limit is below the current
 //                         count of its material (material_index, magnitude the count), max_cell_blocks is below the
 //                         current value (magnitude the current value), or the new limits fail the checks of
-//                         BuildParticles
+//                         BuildParticles (so a limit of 0 fails, with material_index and magnitude 0)
 //        kTryInProgress   inside a try
 //        kOutOfMemory     as BuildParticles
 //        kRunOnCallFailed as BuildParticles, or a copy failed
