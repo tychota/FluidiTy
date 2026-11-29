@@ -25,13 +25,13 @@ then the ledger (its "Tasks" part and the "Session 1, after the resume card" lin
 |---|---|
 | 1 to 10 | closed, on rebuild and pushed |
 | 11 try, add, group (CPU) | closed; on rebuild (`b5051f6a`, `1e0d2ad0`), not pushed |
-| 12 change arrays, commit | `75b12d79` on `task-12` (FluidiTy-proof); Opus review running: `task-12-review.md`. Possible owner question: kArrayPartlyWritten from grouping, CheckGrouping, BuildFieldsToRead of a try (added by the implementer, with a paper paragraph) |
+| 12 change arrays, commit | `75b12d79` on `task-12`; review CHANGES_NEEDED (I1); Ruling 14: reads fill unwritten blocks, only CommitTry fails; fix 1 running (`task-12-fix1-brief.md`, report `task-12-fix1-report.md`); Opus re-review next |
 | 13 to 24 | open; no brief yet |
 
 ## What to do first
 
-1. Read `task-12-review.md` (Opus review of 75b12d79). Approved: cherry-pick onto rebuild and copy notes. Changes
-   needed: a fresh Sonnet fix agent. If the extra kArrayPartlyWritten is a definition change, ask the owner first.
+1. Read `task-12-fix1-report.md`; dispatch the Opus re-review of the fix commit (it renders the paper page too).
+   Approved: cherry-pick 75b12d79 and the fix onto rebuild, copy notes.
 2. Write the Task 13 brief (plan text, design sections it names, Global Constraints, consumes checked) and dispatch.
 3. Push after a full gate when a few tasks have landed; read CI once.
 
@@ -44,6 +44,9 @@ then the ledger (its "Tasks" part and the "Session 1, after the resume card" lin
   `RemoveParticles` on a loaded try is kBadInput and `ReadParticleGroups` carries no mark; gas `FindMarkerChanges`
   ignores markers outside the committed grid. Designs 03, 09, 10 and plan Tasks 11, 13, 22 updated (planning commit
   796d4705); paper and its figure 24 updated (on rebuild). Decision page: https://claude.ai/artifact/TfwdH8NQavgQmwebUtasoT
+- 14 (coordinator, keeps design 3.3): a read of a partly written array (grouping, CheckGrouping, a try's
+  BuildFieldsToRead) copies the committed values of unwritten blocks into the try buffer without marking them; only
+  CommitTry reports kArrayPartlyWritten.
 - `HasField` stays in the allowed names (owner). Task 11 added `CommitTry`, `RejectTry` (design 11.6 names).
 - Decided (design silent): order buffer items = max(max_particle_count + max_added_per_try, 64 x max_cell_blocks + 1);
   sum buffer items = max(max_particle_count, max_cell_blocks). Add to design 5.11 item 8 at the audit.
