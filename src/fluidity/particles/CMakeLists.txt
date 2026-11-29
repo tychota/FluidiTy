@@ -70,7 +70,7 @@ fluidity_add_test(split_and_merge_math_test SOURCES split_and_merge_math.test.cc
 # the library.
 fluidity_add_test_library(
   fluidity_particles_test_support SOURCES testing/particles_support.cc testing/grouping_reference.cc
-  testing/snapshot_support.cc
+  testing/snapshot_support.cc testing/count_rule_reference.cc
   LINKS fluidity_grid_testing
 )
 
@@ -99,3 +99,10 @@ fluidity_add_test(
   grouping_reference_test SOURCES testing/grouping_reference.test.cc LABEL cpu LINKS fluidity_particles_test_support
 )
 fluidity_add_test(newest_values_model_test SOURCES testing/newest_values_model.test.cc LABEL cpu)
+
+fluidity_add_test(
+  count_rule_reference_test
+  SOURCES testing/count_rule_reference.test.cc
+  LABEL cpu
+  LINKS fluidity_particles_test_support
+)
