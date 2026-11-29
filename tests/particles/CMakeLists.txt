@@ -104,3 +104,16 @@ fluidity_add_test(
   LINKS
   fluidity_particles_test_support
 )
+
+fluidity_add_test(
+  remove_particles_on_gpu_test
+  SOURCES
+  remove_particles_on_gpu.test.cc
+  LABEL
+  gpu
+  TIER
+  functional
+  LINKS
+  fluidity_base_testing
+  fluidity_particles_test_support
+)

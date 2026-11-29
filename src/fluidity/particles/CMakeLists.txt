@@ -13,6 +13,9 @@ fluidity_add_headers(
   particles_error_message.h
   particles_storage.h
   particles_try.h
+  remove_particles.h
+  remove_particles_gpu.h
+  remove_particles_steps.h
   split_and_merge_math.h
 )
 
@@ -27,7 +30,9 @@ target_sources(
     particles_cpu.cc
     particles_error_message.cc
     particles_try_cpu.cc
+    remove_particles_cpu.cc
 )
+fluidity_add_gpu_sources(remove_particles_gpu.cu)
 
 fluidity_add_gpu_sources(check_particles_gpu.cu compute_amounts_gpu.cu)
 
@@ -45,6 +50,14 @@ fluidity_add_test(
 )
 
 fluidity_add_test(particle_checks_steps_test SOURCES particle_checks_steps.test.cc LABEL cpu LINKS fluidity_grid_testing)
+
+fluidity_add_test(
+  remove_particles_test SOURCES remove_particles.test.cc LABEL cpu LINKS fluidity_particles_test_support
+)
+fluidity_add_test(
+  remove_particles_steps_test SOURCES remove_particles_steps.test.cc LABEL cpu LINKS fluidity_particles_test_support
+)
+
 fluidity_add_test(particle_fields_test SOURCES particle_fields.test.cc LABEL cpu)
 fluidity_add_test(particles_error_test SOURCES particles_error.test.cc LABEL cpu)
 fluidity_add_test(particles_shared_gpu_compile_test SOURCES particles.shared.gpu_compile.test.cu LABEL no_gpu)

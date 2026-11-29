@@ -288,8 +288,9 @@ std::expected<void, ParticlesFailure> ApplyMergeWaitPassesForTest(
     std::span<const std::uint8_t> merge_wait_passes
 );
 
-// Sets the removal mark of one particle of a material in the try, and keeps the count of marks right. No stage sets
-// marks yet; this is how a test makes a removed particle.
+// Sets the removal mark of one particle of a material in the try, and keeps the count of marks right. RemoveParticles
+// sets the marks 1 to 4 (1 plus a RemoveReason); this sets any mark, such as the 255 that AdjustParticleCount gives a
+// particle that a split or a merge replaced.
 // Fails: kBadInput for a material_index out of range, a particle_index not below the material's particle_count in the
 //   try, or particles on the GPU.
 std::expected<void, ParticlesFailure> ApplyRemovalMarkForTest(

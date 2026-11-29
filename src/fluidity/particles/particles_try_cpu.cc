@@ -290,8 +290,7 @@ void ClearRemovalMarks(ParticlesStorage& storage, const ParticlesTryState& state
       continue;
     }
     const std::vector<std::uint8_t> zero_marks(material_state.particle_count, 0);
-    // The try ends whatever this write does. A mark that stays set would need a failed copy to the GPU, and marks are
-    // only set for particles in CPU memory.
+    // The try ends whatever this write does. Only a failed copy to the GPU can leave a mark set.
     const std::expected<void, BufferError> cleared =
         WriteBuffer(std::span<const std::uint8_t>(zero_marks), storage.arrays[index].removal_marks, 0);
     static_cast<void>(cleared);

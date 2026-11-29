@@ -23,6 +23,7 @@
 #include "fluidity/particles/particles.h"
 #include "fluidity/particles/particles_error.h"
 #include "fluidity/particles/particles_storage.h"
+#include "fluidity/particles/remove_particles.h"
 #include "fluidity/particles/testing/newest_values_model.h"
 #include "fluidity/particles/testing/particles_support.h"
 
@@ -155,7 +156,7 @@ TEST(CommitTry, AddedThenGrouped_CommitsGroupedParticles) {
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(CommitTry, MarkedParticle_IsGroupingStale) {
+TEST(CommitTry, RemovedNotGrouped_IsGroupingStale) {
   TestParticles test_particles = BuildLiquidParticles();
   const auto built = BuildThreeBlockGrid(kVersion, RunOn::kCpu);
   ASSERT_TRUE(built.has_value());
@@ -168,12 +169,21 @@ TEST(CommitTry, MarkedParticle_IsGroupingStale) {
   }
   std::expected<ParticlesTry, ParticlesFailure> second = BuildTry(test_particles.particles);
   ASSERT_TRUE(second.has_value());
-  ASSERT_TRUE(ApplyRemovalMarkForTest(*second, 0, 1, 1).has_value());
+  const std::array<std::size_t, 1> removed_index = {1};
+  ASSERT_TRUE(RemoveParticles(*second, 0, removed_index, RemoveReason::kLeftDomain).has_value());
   const std::expected<void, ParticlesFailure> committed = CommitTry(test_particles.particles, std::move(*second), 0.75);
   ASSERT_FALSE(committed.has_value());
   EXPECT_EQ(committed.error().error, ParticlesError::kGroupingStale);
+  EXPECT_EQ(committed.error().magnitude, 1.0);
+  // The committed values are as before: the six, their ids, time and versions.
   EXPECT_EQ(test_particles.particles.state_version(), 1U);
   EXPECT_EQ(test_particles.particles.time(), 0.5);
+  EXPECT_EQ(test_particles.particles.particle_count(0), 6U);
+  const std::expected<ParticleFields, ParticlesFailure> fields =
+      BuildFieldsToRead(test_particles.particles, 0, built->grid.all_blocks());
+  ASSERT_TRUE(fields.has_value());
+  ASSERT_EQ(fields->particle_count, 6U);
+  EXPECT_EQ(std::vector<std::uint64_t>(fields->id, fields->id + 6), (std::vector<std::uint64_t>{2, 4, 6, 1, 3, 5}));
   // The mark went with the try: the buffer holds no mark, and a later try finds none.
   const Buffer<std::uint8_t>& removal_marks = ToStorage(test_particles.particles).arrays[0].removal_marks;
   for (std::size_t index = 0; index < removal_marks.size(); ++index) {
@@ -182,6 +192,41 @@ TEST(CommitTry, MarkedParticle_IsGroupingStale) {
   std::expected<ParticlesTry, ParticlesFailure> third = BuildTry(test_particles.particles);
   ASSERT_TRUE(third.has_value());
   EXPECT_TRUE(CommitTry(test_particles.particles, std::move(*third), 1.0).has_value());
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(RejectTry, AfterRemove_KeepsTheParticle) {
+  TestParticles test_particles = BuildLiquidParticles();
+  const auto built = BuildThreeBlockGrid(kVersion, RunOn::kCpu);
+  ASSERT_TRUE(built.has_value());
+  {
+    std::expected<ParticlesTry, ParticlesFailure> first = BuildTry(test_particles.particles);
+    ASSERT_TRUE(first.has_value());
+    ApplyAddOfFirst(*first, 6);
+    ASSERT_TRUE(GroupParticlesByBlock(*first, built->grid).has_value());
+    ASSERT_TRUE(CommitTry(test_particles.particles, std::move(*first), 0.5).has_value());
+  }
+  std::expected<ParticlesTry, ParticlesFailure> second = BuildTry(test_particles.particles);
+  ASSERT_TRUE(second.has_value());
+  const std::array<std::size_t, 2> removed_indexes = {1, 4};
+  ASSERT_TRUE(RemoveParticles(*second, 0, removed_indexes, RemoveReason::kThroughOutlet).has_value());
+  RejectTry(test_particles.particles, std::move(*second));
+  // The particles are the six as before, and the marks went with the try.
+  EXPECT_EQ(test_particles.particles.particle_count(0), 6U);
+  EXPECT_EQ(test_particles.particles.state_version(), 1U);
+  const Buffer<std::uint8_t>& removal_marks = ToStorage(test_particles.particles).arrays[0].removal_marks;
+  for (std::size_t index = 0; index < removal_marks.size(); ++index) {
+    EXPECT_EQ(removal_marks.data()[index], 0U) << index;
+  }
+  // A new try finds the particle at its index, can remove it again, and still commits what it groups.
+  std::expected<ParticlesTry, ParticlesFailure> third = BuildTry(test_particles.particles);
+  ASSERT_TRUE(third.has_value());
+  EXPECT_EQ(third->particle_count(0), 6U);
+  const std::array<std::size_t, 1> again = {1};
+  ASSERT_TRUE(RemoveParticles(*third, 0, again, RemoveReason::kLeftDomain).has_value());
+  ASSERT_TRUE(GroupParticlesByBlock(*third, built->grid).has_value());
+  EXPECT_TRUE(CommitTry(test_particles.particles, std::move(*third), 1.0).has_value());
+  EXPECT_EQ(test_particles.particles.particle_count(0), 5U);
 }
 
 TEST(CommitTry, MovedFromTry_IsInternalFault) {

@@ -26,6 +26,7 @@
 #include "fluidity/particles/particles_error.h"
 #include "fluidity/particles/particles_storage.h"
 #include "fluidity/particles/particles_try.h"
+#include "fluidity/particles/remove_particles.h"
 #include "fluidity/particles/testing/grouping_reference.h"
 #include "fluidity/particles/testing/particles_support.h"
 
@@ -417,7 +418,8 @@ TEST(GroupParticlesByBlock, MarkedParticles_AreDroppedEvenOutsideTheGrid) {
   ToStorage(test_particles.particles).arrays[0].position.committed.data()[4] = kOutsideGrid;
   std::expected<ParticlesTry, ParticlesFailure> second = BuildTry(test_particles.particles);
   ASSERT_TRUE(second.has_value());
-  ASSERT_TRUE(ApplyRemovalMarkForTest(*second, 0, 1, 1).has_value());
+  const std::array<std::size_t, 1> removed_index = {1};
+  ASSERT_TRUE(RemoveParticles(*second, 0, removed_index, RemoveReason::kLeftDomain).has_value());
   ASSERT_TRUE(ApplyRemovalMarkForTest(*second, 0, 4, 255).has_value());
   ASSERT_TRUE(GroupParticlesByBlock(*second, built->grid).has_value());
   const std::expected<ParticleFields, ParticlesFailure> fields =
@@ -461,6 +463,28 @@ GroupedSix BuildGroupedSix(grid::GridVersion version) {
   EXPECT_TRUE(GroupParticlesByBlock(*first, built->grid).has_value());
   EXPECT_TRUE(CommitTry(test_particles.particles, std::move(*first), 0.5).has_value());
   return {.test_particles = std::move(test_particles), .grid = std::move(*built)};
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(GroupParticlesByBlock, RemovedParticleOutsideGrid_IsDropped) {
+  GroupedSix grouped = BuildGroupedSix(kVersion);
+  // Grouped order is 2, 4, 6, 1, 3, 5. Id 3 (index 4) left the domain: it lies outside the grid, as a particle does
+  // that passed an open side in the step before.
+  MaterialStorage& arrays = ToStorage(grouped.test_particles.particles).arrays[0];
+  arrays.position.committed.data()[4] = kOutsideGrid;
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(grouped.test_particles.particles);
+  ASSERT_TRUE(particles_try.has_value());
+  const std::array<std::size_t, 1> outside_index = {4};
+  ASSERT_TRUE(RemoveParticles(*particles_try, 0, outside_index, RemoveReason::kLeftDomain).has_value());
+  // Kept, the particle would be kOutsideGrid; removed, the grouping drops it without looking where it is.
+  const std::expected<void, ParticlesFailure> regrouped = GroupParticlesByBlock(*particles_try, grouped.grid.grid);
+  ASSERT_TRUE(regrouped.has_value());
+  const std::expected<ParticleFields, ParticlesFailure> fields =
+      BuildFieldsToRead(*particles_try, 0, grouped.grid.grid.all_blocks());
+  ASSERT_TRUE(fields.has_value());
+  EXPECT_EQ(CopyIdsOf(*fields), (std::vector<std::uint64_t>{2, 4, 6, 1, 5}));
+  EXPECT_EQ(CopyOf(fields->group_begin, 4), (std::vector<std::uint64_t>{0, 3, 4, 5}));
+  EXPECT_TRUE(CommitTry(grouped.test_particles.particles, std::move(*particles_try), 1.0).has_value());
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
@@ -547,15 +571,19 @@ TEST(CheckGrouping, AfterAdd_IsStale) {
   EXPECT_TRUE(CheckGrouping(*particles_try, grouped.grid.grid, {.max_move_since_grouped = 1.0}).has_value());
 }
 
-TEST(CheckGrouping, AfterRemovalMark_IsStale) {
+TEST(CheckGrouping, AfterRemove_IsStale) {
   GroupedSix grouped = BuildGroupedSix(kVersion);
   std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(grouped.test_particles.particles);
   ASSERT_TRUE(particles_try.has_value());
-  ASSERT_TRUE(ApplyRemovalMarkForTest(*particles_try, 0, 2, 2).has_value());
+  EXPECT_TRUE(CheckGrouping(*particles_try, grouped.grid.grid, {.max_move_since_grouped = 1.0}).has_value());
+  const std::array<std::size_t, 1> removed_index = {2};
+  ASSERT_TRUE(RemoveParticles(*particles_try, 0, removed_index, RemoveReason::kThroughOutlet).has_value());
   const std::expected<void, ParticlesFailure> stale =
       CheckGrouping(*particles_try, grouped.grid.grid, {.max_move_since_grouped = 1.0});
   ASSERT_FALSE(stale.has_value());
   EXPECT_EQ(stale.error().error, ParticlesError::kGroupingStale);
+  ASSERT_TRUE(GroupParticlesByBlock(*particles_try, grouped.grid.grid).has_value());
+  EXPECT_TRUE(CheckGrouping(*particles_try, grouped.grid.grid, {.max_move_since_grouped = 1.0}).has_value());
 }
 
 TEST(CheckGrouping, GridOfAnotherVersion_IsStale) {
