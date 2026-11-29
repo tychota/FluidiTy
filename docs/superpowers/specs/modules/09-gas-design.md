@@ -508,7 +508,9 @@ struct MarkerChanges {            // Lives in GasBuffers. Ordered by cell place,
 // Stage AddNewParticles. Uses the committed gas_volume (which cells held gas) and the committed velocity after
 // pressure of the gas set (the velocity a new marker starts with, taken at its cell centre). Changes nothing
 // itself: the step applies to_add with particles::AddParticles(..., AddReason::kRefillRegion) and to_remove with
-// particles::RemoveParticles(..., RemoveReason::kMarkerNotNeeded).
+// particles::RemoveParticles(..., RemoveReason::kMarkerNotNeeded). A marker whose position is outside the committed
+// grid (one that left through an open side, removed by the step just before this call) is neither counted in a cell
+// nor listed (owner, 2026-11-29: a try removes only before it groups).
 std::expected<MarkerChanges, GasFailure> FindMarkerChanges(
     const GasAmounts& amounts, const grid::StaggeredGrid& grid, grid::CellBlockRange blocks,
     const particles::ParticleFields& gas_markers, const grid::FaceValues<double>& committed_velocity,

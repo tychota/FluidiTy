@@ -303,7 +303,8 @@ std::expected<ParticleFieldsToChange, ParticlesFailure> BuildFieldsToChange(
 std::expected<void, ParticlesFailure> CheckParticles(const ParticlesTry& particles_try,
                                                      grid::CellBlockRange cell_blocks);
 // The try's values become the committed values. Bumps state_version, sets time. No array is copied.
-// kArrayPartlyWritten. On failure the try is dropped and the committed values are unchanged.
+// kGroupingStale (a particle waits or carries a removal mark: a try adds and removes only before it groups,
+// 5.7), kArrayPartlyWritten. On failure the try is dropped and the committed values are unchanged.
 std::expected<void, ParticlesFailure> CommitTry(Particles& particles, ParticlesTry&& particles_try,
                                               double committed_time);
 void RejectTry(Particles& particles, ParticlesTry&& particles_try);  // Committed values, ids, versions unchanged.
@@ -375,7 +376,7 @@ std::expected<AddParticlesResult, ParticlesFailure> AddParticles(
 
 struct RemoveParticlesResult { ParticleAmounts removed{}; };  // Summed in index order.
 // particle_indexes: ascending, valid for the try's current grouping. DECIDED name. kBadInput on an index out of
-// range, not ascending, or already removed; the try is then unchanged.
+// range, not ascending, or already removed, and on a loaded try (5.10); the try is then unchanged.
 std::expected<RemoveParticlesResult, ParticlesFailure> RemoveParticles(
     ParticlesTry& particles_try, std::size_t material_index, std::span<const std::size_t> particle_indexes,
     RemoveReason reason);
@@ -534,9 +535,8 @@ std::expected<WriteParticleGroupsResult, ParticlesFailure> WriteParticleGroups(
     ParticlesTry& loaded, const grid::GridPiece& piece, const ParticlesTry& whole);
 // Copies back, for the blocks of `range` only (whole-grid block indexes; it must be the range of the piece last
 // written into `loaded`), the arrays named in `fields` from `loaded` into the try buffers of `whole`, and marks
-// them written for those blocks (CommitTry's kArrayPartlyWritten check counts them). Particles of `range`
-// removed in `loaded` are marked removed in `whole` with the same reason (their amounts were returned by that
-// RemoveParticles call). Values of border blocks are not copied.
+// them written for those blocks (CommitTry's kArrayPartlyWritten check counts them). A loaded try holds no removal
+// mark (5.7). Values of border blocks are not copied.
 // Fails: kBadInput (range is not the loaded piece's range), kGroupingStale (loaded has waiting particles or was
 // regrouped since WriteParticleGroups), kWrongFields (a field the material does not carry, kMass, or
 // kMergeWaitPasses: no stage of a loaded try changes it),
@@ -728,7 +728,8 @@ Every array has two buffers. For each array one buffer holds the committed value
    step passes them so in every step, since `MixParticleVelocity` writes the velocity the contact call then reads and
    writes. After a failed stage the try's arrays are unspecified and the try can only be rejected.
 3. `GroupParticlesByBlock` writes every array of a material into the other buffers (it is a full reorder).
-4. `CommitTry` checks that each changed array was written for all cell blocks (`kArrayPartlyWritten`; a
+4. `CommitTry` checks that nothing waits and no removal mark is set (`kGroupingStale`, 5.7), then that each
+   changed array was written for all cell blocks (`kArrayPartlyWritten`; a
    `ReadParticleGroups` of a range counts as a write of its blocks, 5.10), then
    flips "which buffer is committed" for the changed arrays, sets `time`, adds one to `state_version`.
 5. `RejectTry` forgets which buffers were written. Ids, counts, versions and values are as before `BuildTry`.
@@ -901,11 +902,17 @@ material changes. Reference: a per-particle loop over the snapshot before the pa
   sit at the cell-eighth centres in the order 0, 7, 1, 6, 2, 5, 3, 4, and for `volume_ratio` 1 and
   `current_volume = w³` each has `rest_volume = (w/2)³`, as the size rule of 5.6 says.
   I/O's start seeding (A66, section 4) uses the same points and order.
-- `RemoveParticles` marks particles; they stay readable until the next grouping drops them. It returns their
+- `RemoveParticles` marks particles; they stay readable until the grouping of the same try drops them. It returns their
   amounts so the caller's ledger can say where the material went. `kMarkerNotNeeded` (A10) labels a gas
   marker the gas upkeep rule removes (too many in a cell, or a cell that no longer holds gas); like every
   reason it changes nothing but the label.
 - After any add or remove, `CheckGrouping` returns `kGroupingStale` until `GroupParticlesByBlock` runs.
+- **A try adds and removes only before it groups** (owner, 2026-11-29). The grouping of the same try brings the
+  waiting particles in and drops the removed ones, so a committed state never holds a waiting particle, a removed one
+  or a removal mark, and `CommitTry` only checks it (`kGroupingStale`; two counters). A particle that leaves the domain
+  through an open side during a step is committed where it ended, beyond that side; the next step removes it in stage
+  `AddNewParticles`, before it groups (step design, stage 1). The split and merge of a resize mark and add, then the
+  resize groups again before its commit.
 
 ### 5.8 Grouping
 
@@ -963,13 +970,13 @@ grid's fixed order).
    block the order is the whole try's grouped order, so `cell_begin` of a block is copied unchanged and
    `group_begin` is the running sum of the block counts. Particle `i` of loaded block `b` is particle
    `group_begin_whole[block_in_whole_grid[b]] + (i - group_begin_loaded[b])` of the whole try.
-2. Stages change the loaded try through `BuildFieldsToChange` as in a one-piece run. `RemoveParticles` on the loaded try
-   marks particles. No stage adds particles to or regroups a loaded try (stages `AddNewParticles` (1),
+2. Stages change the loaded try through `BuildFieldsToChange` as in a one-piece run. No stage adds particles to,
+   removes particles from (`RemoveParticles` on a loaded try is `kBadInput`, 5.7) or regroups a loaded try (stages `AddNewParticles` (1),
    `ChooseActiveCells` (2) and `ResizeCells` (21) run on the whole state on the CPU); `ReadParticleGroups` refuses one
    that was (`kGroupingStale`).
 3. `ReadParticleGroups` copies the named arrays of the range's blocks back into the whole try's write buffers
-   (5.3 step 2 applies: the first copy of an array points it at the try buffer), carries the removal marks of
-   the range's particles, and records the blocks as written. Border blocks are not copied back: the batch that
+   (5.3 step 2 applies: the first copy of an array points it at the try buffer) and records the blocks as
+   written. Border blocks are not copied back: the batch that
    owns them computes the same bytes (cell resize and batches, 5.10).
 4. Every per-particle value depends only on the particle and its neighbourhood, and every sum of this module is
    per block then `math::TreeSum` over blocks, so this module's operations give identical bytes for any cut of
@@ -998,7 +1005,8 @@ These fix what 5.3 to 5.10 leave open. Every task follows them.
    try buffer. The range is then marked written. `velocity.for_this_step` has one buffer; its `read` is null unless
    every block of the range was written in this try.
 3. **Removal marks.** One byte per grouped particle, try only: 0 kept, `1 + RemoveReason` removed, 255 replaced by a
-   split or a merge (not a removal, not in any removed amount).
+   split or a merge (not a removal, not in any removed amount). Set only before the try's grouping, which clears
+   them (5.7).
 4. **Waiting list.** One per material, `max_added_per_try` entries of every array the material carries except
    `position_when_grouped` and `velocity.for_this_step`. Ids come from one `next_particle_id` for all materials and
    start at 1.
@@ -1167,6 +1175,9 @@ unless stated; "rel" means relative to the largest term of the sum.
 | `RejectTry, AfterEveryKindOfChange_ChangesNothing` | add, remove, split, merge, group, change each field, then reject | snapshot before equals snapshot after, including `next_particle_id` and versions | bytes |
 | `CommitTry, ChangedArraysOnly_NoCopy` | change velocity only | other arrays' buffer addresses unchanged; `state_version` + 1 | exact |
 | `CommitTry, ArrayWrittenForSomeBlocks_IsPartlyWritten` | change one block range only | `kArrayPartlyWritten` | exact |
+| `CommitTry, WaitingParticles_IsGroupingStale` | add 2, commit without grouping | `kGroupingStale`; committed values, ids and `state_version` unchanged | exact |
+| `CommitTry, RemovedNotGrouped_IsGroupingStale` | group the six, remove one, commit | `kGroupingStale`; committed values unchanged | exact |
+| `RemoveParticles, OnLoadedTry_IsBadInput` | a loaded try of one range | `kBadInput`; loaded try unchanged | exact |
 | `AdjustParticleCount, ParticleInSmallerCells_IsSplitOnce` / `EightInBiggerCell_AreMerged` | a grid that splits / merges one region and a try grouped for it (5.6) | counts in the result; amounts unchanged | 1e-13 rel |
 | `AdjustParticleCount, DriftedIntoSmallerCells_IsSplitWithoutResize` | `CentreSplit` and a try grouped for it, the level-0 "split parent" at `P` | `mismatched_particle_count` 1, `split_count` 1, eight level-1 children; after grouping a second pass: `mismatched_particle_count` 0 | exact; amounts 1e-13 rel |
 | `AdjustParticleCount, TooLargeInSurfaceCell_SplitToSmallestInOnePass` | grid A of `ThreeLevelCascade` (level 2 = smallest); the level-0 "split parent" at `P` | one pass: 64 particles of level 2 (`split_count` 1), ids consecutive in descendant order, each m = 0.125; `kinetic_energy_change` 0 | mass and momentum 1e-15 rel; energy 1e-13 rel of the energy before |
@@ -1193,7 +1204,6 @@ unless stated; "rel" means relative to the largest term of the sum.
 | `ReadSnapshot, ThisStepVelocity_IsWrongFields` | `kVelocityForThisStep` asked | `kWrongFields` | exact |
 | `WriteParticleGroups` then `ReadParticleGroups`, `RoundTrip_SameBytes` | piece of 3 range blocks and 4 border blocks, all kinds | loaded `group_begin`, `cell_begin` as computed by hand; after changing positions in the loaded try and reading the range back, the whole try's range blocks equal the loaded values and border blocks are untouched | bytes |
 | `ReadParticleGroups, EveryRangeRead_CommitSucceeds` / `OneRangeMissing_IsPartlyWritten` | 3 ranges, velocity changed in each loaded try; read back all / all but one | `CommitTry` succeeds / `kArrayPartlyWritten` | exact |
-| `ReadParticleGroups, RemovedInLoaded_RemovedInWhole` | 2 particles removed in the loaded try, one in a border block | the range's one is dropped at the whole try's next grouping; the border one stays | exact |
 | `WriteParticleGroups, PieceTooFull_IsTooManyParticles` | loaded limit below the piece's count | `kTooManyParticles`; whole try unchanged | exact |
 | `ParticleGroups, BatchedAndWhole_SameBytes` | a stage sequence that changes velocity and position, run on the whole try and in 1-, 2- and 5-block batches | identical committed arrays | bytes |
 | `ToName, EveryError_LowerSnakeCase` | every `ParticlesError` | the enumerator's name without `k`, lower snake case; all distinct | exact |

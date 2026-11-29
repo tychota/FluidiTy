@@ -1485,7 +1485,13 @@ first reads `cancel_requested` (5.10). Each stage runs on every range given, in 
 values stored in the range's blocks; "whole grid" stages take `all`. Everything written is a try copy or
 working buffers; no stage receives a writable pointer reachable from committed values.
 
-1. **`AddNewParticles`** (whole state). (a) Sources, ascending `source_id` (5.4): per material, one
+1. **`AddNewParticles`** (whole state). (0) Open sides (particles 5.7, owner 2026-11-29: a try adds and removes
+   only before it groups): per material, the particles whose committed position is outside `domain_box` through a
+   side with `ClosedSides` false, ascending index, `particles::RemoveParticles(particles_try, m, left,
+   RemoveReason::kLeftDomain)`; the amounts go to `StepReport::removed_through_open_sides` of this try. Skipped
+   when every side is closed. On the GPU one pass writes a flag per particle and the listed indexes are read back
+   into a CPU span (counted copies). These particles moved out in the previous step's stage 16 and were committed
+   where they ended. (a) Sources, ascending `source_id` (5.4): per material, one
    `particles::AddParticles(particles_try, m, new_particles, AddReason::kFromSource)`. (b) Open sea:
    `pressure::ComputeOpenSeaWave(ready_open_sea, site, time)` per lattice site; then
    `particles::RemoveParticles(particles_try, open_sea_material_index, above_surface, RemoveReason::kThroughOutlet)`
@@ -1661,7 +1667,8 @@ working buffers; no stage receives a writable pointer reachable from committed v
 16. **`MoveParticles`** (5.5). `materials::ComputeOwnMotionShares(OwnMotionInputs{table, grid, blocks,
     particles_try, grid_at_particles, distances.at_corners, coverage.distance_to_solid}, material_buffers)`;
     then per material 0 to 4: mix with `transfer::MixParticleVelocity`, `contact::MoveParticles`, the travel
-    check, `materials::ApplyMaterialResponse`, `particles::RemoveParticles(..., RemoveReason::kLeftDomain)`.
+    check, `materials::ApplyMaterialResponse`. No particle is removed here: one that ends outside an open side is
+    committed there and removed by the next step's stage 1 (0).
     (Then `move_grid_only_liquid` on the whole grid: not in the first version, A64.)
 17. **`MoveSolids`** (whole state). `solids::ApplyContactReactions(reaction_fields of materials 0 to 3,
     solids_try, solids_buffers)` (never gas); with a plate, the step fills `face_force_work_rate` and calls
@@ -1688,7 +1695,7 @@ working buffers; no stage receives a writable pointer reachable from committed v
 
 | # | Stage | Writes (try or working buffers) | Border | Skipped when |
 |---|---|---|---|---|
-| 1 | `AddNewParticles` | counters, waiting particles, removal marks | none | never |
+| 1 | `AddNewParticles` | counters, waiting particles, removal marks (open sides, outlet, gas markers) | none | never |
 | 2 | `ChooseActiveCells` | try grid, grouping, bound arrays, `fields` carried, `gas_amounts_try`, `gas_seen` | none | never |
 | 3 | `FindSolidSurfaces` | `solids_try`, `solids_at_start`, coverage, open-to-sky marks, `plate_side` | touching | no solid but the domain box and no blocking material |
 | 4 | `ParticlesToGrid` | `internal_force_per_area`, `friction`, each set's `GridFromParticles` and `CellsFromParticles` | touching | never |
@@ -1703,7 +1710,7 @@ working buffers; no stage receives a writable pointer reachable from committed v
 | 13 | `SolveGas` | `fields.gas_velocity_after_pressure`, `G` was_solved arrays, `gas_amounts_try` | none | no gas |
 | 14 | `SaveGridAfterPressure` | `solids_at_end`; each set's `after_pressure` | four cell widths | never |
 | 15 | `GridToParticles` | `GridAtParticle` per material | touching | never |
-| 16 | `MoveParticles` | particle arrays, `ParticleContact`, `SolidReaction`, removal marks (grid-only amounts: not in the first version, A64) | none | never |
+| 16 | `MoveParticles` | particle arrays, `ParticleContact`, `SolidReaction` (grid-only amounts: not in the first version, A64) | none | never |
 | 17 | `MoveSolids` | `solids_try` (A18: no blocking particle's velocity) | none | no driven or free solid and no blocking material |
 | 18 | `MakeFoamAndSpray` | nothing of the step | none | callback null |
 | 19 | `CheckStep` | `StepReport`, next `CommittedStepLimits` | none | never |
@@ -1851,9 +1858,10 @@ lowest `particle_id` (ported: `cpu.cc:384-386`); 5 `materials::ApplyMaterialResp
 table, m, fields, grid_at_particles[m], records[m], step_duration}, to_change, material_buffers)` (it writes
 `volume_ratio` for every kind, which `main` did at `cpu.cc:387-390`; the start position, the velocity for this
 step and the solids are not inputs: materials needs only the exact velocity change and the contact record);
-6 a particle whose end position is outside `domain_box` through a side with `ClosedSides` false is listed and
-removed with `RemoveReason::kLeftDomain`; its mass, volume and momentum go to
-`StepReport::removed_through_open_sides`. Steps 2, 4 and 6 are one fused pass on the GPU.
+6 a particle whose end position is outside `domain_box` through a side with `ClosedSides` false is kept: the try
+commits it there and the next step's stage 1 (0) removes it with `RemoveReason::kLeftDomain` before it groups, so a
+try never removes after its grouping (particles 5.7; replaced, owner 2026-11-29: "listed and removed here"). Steps 2
+and 4 are one fused pass on the GPU.
 `contact::ContactError::kTooCloseToCall` becomes `kContactTooCloseToCall`; `kStartsInsideSolid` and
 `kOnWrongSideOfPlate` become `kStageFailed`. (After every material and range, `move_grid_only_liquid` moves the
 grid-only amounts on the whole grid; its failures arrive as `kParticleTravelledTooFar`: not in the first version,

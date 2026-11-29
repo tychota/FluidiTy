@@ -380,7 +380,8 @@ implementation do the tests accept?
   `kMovedTooFarSinceGrouped` when an axis of the move is strictly above the limit (lowest id; magnitude the largest
   excess). A try destroyed without commit acts as `RejectTry`.
 - Tests, unit: `BuildTry, WhileAnotherTryLives_IsTryInProgress`; `RejectTry, ThenBuildTry_Succeeds`;
-  `CommitTry, NothingChanged_BumpsStateVersion` (time 0.25); `AddParticles`: `GivesConsecutiveIds_AndNoOwnMotion`,
+  `CommitTry, NothingChanged_BumpsStateVersion` (time 0.25), `CommitTry, WaitingParticles_IsGroupingStale` (design
+  5.7: a try adds and removes only before it groups); `AddParticles`: `GivesConsecutiveIds_AndNoOwnMotion`,
   `NonFiniteOrNonPositiveValue_IsBadInput`, `FractionsNotSummingToOne_IsBadInput`,
   `CarriedArrayMissingOrExtraGiven_IsWrongFields`, `MoreThanWaitingRoom_IsTooManyParticles` (room 4, add 5),
   `IdsWouldOverflow_IsIdsExhausted`, `OnCpu_NoCopyCounted`, `NewParticles_WaitZeroPasses`;
@@ -443,7 +444,8 @@ dropped particle outside the grid.
   stays readable until the next grouping.
 - Tests, unit: `MarkerNotNeeded_ReturnsAmounts`; `IndexOutOfRange_IsBadInput`; `NotAscending_IsBadInput`;
   `AlreadyRemoved_IsBadInput`; `GroupParticlesByBlock, RemovedParticleOutsideGrid_IsDropped`;
-  `CheckGrouping, AfterRemove_IsStale`; `RejectTry, AfterRemove_KeepsTheParticle`. `gpu`: same marks and amounts as
+  `CheckGrouping, AfterRemove_IsStale`; `RejectTry, AfterRemove_KeepsTheParticle`;
+  `CommitTry, RemovedNotGrouped_IsGroupingStale`. `gpu`: same marks and amounts as
   the CPU.
 
 - [ ] Failing tests; implement; gate; commit. Subject: `Remove particles from a try`.
@@ -674,7 +676,8 @@ tests, `tests/particles/particle_groups_in_batches.test.cc`, `tests/particles/pa
 - Tests, unit (the six, range `{1,1}`): `RoundTrip_SameBytes`; `PieceTooFull_IsTooManyParticles`;
   `WholeHasWaitingParticles_IsGroupingStale`; `WholeWrittenForSomeBlocks_CopiesNewestValues`;
   `ReadParticleGroups, RangeNotTheLoadedOne_IsBadInput`, `MassField_IsWrongFields`,
-  `RemovedInLoaded_RemovedInWhole`, `EveryRangeRead_CommitSucceeds`, `OneRangeMissing_IsPartlyWritten`. Functional:
+  `RemoveParticles, OnLoadedTry_IsBadInput` (design 5.10: a loaded try never removes, so `ReadParticleGroups`
+  carries no removal mark), `EveryRangeRead_CommitSucceeds`, `OneRangeMissing_IsPartlyWritten`. Functional:
   `LoadedSet_MatchesFilterReference` (the cloud on the centre-split grid, every range of `BuildRanges(grid, 3)`
   with its border; after changing every loaded position and reading back, the changed ids of the whole try equal
   `BuildWrittenBackIdsReference`); `BatchedAndWhole_SameBytes` (the cloud, 5 steps of `RunTestStep`'s changes applied
