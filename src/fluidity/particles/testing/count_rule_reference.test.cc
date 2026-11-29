@@ -9,6 +9,7 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles_error.h"
 #include "fluidity/particles/testing/particles_support.h"
@@ -74,7 +75,10 @@ using Fates = std::vector<ChunkFate>;
 
 CountRuleExpectation BuildOnBigCells(const std::vector<CountRuleParticle>& particles, CountRule count_rule) {
   const auto built = BuildBigCellsGrid(kVersion, RunOn::kCpu);
-  EXPECT_TRUE(built.has_value());
+  if (!built.has_value()) {
+    ADD_FAILURE() << "the big-cells grid did not build";
+    return {};
+  }
   return BuildCountRuleReference(built->grid.tables(RunOn::kCpu), particles, count_rule);
 }
 
@@ -88,16 +92,6 @@ TEST(BuildCountRuleReference, SplitParentOnTheCentreSplitGrid_SplitsOnceInOneGen
   EXPECT_EQ(expected.generations, (std::vector<int>{1}));
   EXPECT_TRUE(expected.chunks.empty());
   EXPECT_TRUE(expected.fates.empty());
-}
-
-TEST(BuildCountRuleReference, SplitParentOnCascadeGridA_SplitsOnceInTwoGenerations) {
-  const auto built = BuildCascadeGrid(0, kVersion, RunOn::kCpu);
-  ASSERT_TRUE(built.has_value());
-  const std::vector<CountRuleParticle> particles{ToReferenceParticle(7, BuildSplitParent()[0])};
-  const CountRuleExpectation expected =
-      BuildCountRuleReference(built->grid.tables(RunOn::kCpu), particles, CountRule::kMayBeSplitAndMerged);
-  EXPECT_EQ(expected.split_ids, (Ids{7}));
-  EXPECT_EQ(expected.generations, (std::vector<int>{2}));
 }
 
 TEST(BuildCountRuleReference, EightCloseOnBigCells_FormOneChunkOfEightThatMergesNow) {
@@ -191,17 +185,34 @@ TEST(BuildCountRuleReference, InputInAnyOrder_GivesAscendingIdsInEachChunk) {
   EXPECT_EQ(expected.fates, (Fates{ChunkFate::kMergesNow, ChunkFate::kLone}));
 }
 
+// Eleven particles of size level 1 in the big cell {6,3,3} (the box 6..7 m), outside the split region 2..5 m of the
+// centre-split grid.
+std::vector<CountRuleParticle> BuildElevenOutsideTheSplitRegion() {
+  std::vector<CountRuleParticle> particles;
+  for (std::uint64_t id = 1; id <= 11; ++id) {
+    particles.push_back(
+        BuildCountRuleParticle(id, {.x = 6.05 + (0.05 * static_cast<double>(id)), .y = 3.5, .z = 3.5}, 1)
+    );
+  }
+  return particles;
+}
+
 TEST(BuildCountRuleReference, Snow_IsInNeitherList) {
   const auto built = BuildCentreSplitGrid(kVersion, RunOn::kCpu);
   ASSERT_TRUE(built.has_value());
-  std::vector<CountRuleParticle> particles = BuildSmallInBigCell({.count = 11, .first_id = 1, .merge_wait_passes = 0});
+  std::vector<CountRuleParticle> particles = BuildElevenOutsideTheSplitRegion();
   particles.push_back(ToReferenceParticle(20, BuildSplitParent()[0]));
-  const CountRuleExpectation expected =
-      BuildCountRuleReference(built->grid.tables(RunOn::kCpu), particles, CountRule::kKeepsItsCount);
-  EXPECT_TRUE(expected.split_ids.empty());
-  EXPECT_TRUE(expected.generations.empty());
-  EXPECT_TRUE(expected.chunks.empty());
-  EXPECT_TRUE(expected.fates.empty());
+  const grid::GridTables& tables = built->grid.tables(RunOn::kCpu);
+
+  const CountRuleExpectation splittable = BuildCountRuleReference(tables, particles, CountRule::kMayBeSplitAndMerged);
+  EXPECT_EQ(splittable.split_ids, (Ids{20}));
+  EXPECT_EQ(splittable.chunks, (Chunks{{1, 2, 3, 4, 5, 6, 7, 8}, {9, 10, 11}}));
+
+  const CountRuleExpectation snow = BuildCountRuleReference(tables, particles, CountRule::kKeepsItsCount);
+  EXPECT_TRUE(snow.split_ids.empty());
+  EXPECT_TRUE(snow.generations.empty());
+  EXPECT_TRUE(snow.chunks.empty());
+  EXPECT_TRUE(snow.fates.empty());
 }
 
 CountRuleExpectation BuildElevenExpectation() {
@@ -222,13 +233,37 @@ TEST(FindFirstCountRuleDifference, AChunkAcrossTwoCells_NamesTheChunk) {
   CountRuleExpectation actual;
   actual.chunks = {{1, 2, 3, 4, 5, 6, 7, 8}};
   actual.fates = {ChunkFate::kMergesNow};
-  EXPECT_EQ(FindFirstCountRuleDifference(expected, actual), "there are 1 chunks, expected 2");
-  actual.chunks = {{1, 2, 3, 4}, {5, 6, 7, 9}};
+  EXPECT_EQ(FindFirstCountRuleDifference(expected, actual), "chunk 0 is {1,2,3,4,5,6,7,8}, expected {1,2,3,4}");
+}
+
+TEST(FindFirstCountRuleDifference, AWrongMember_NamesTheChunk) {
+  CountRuleExpectation expected;
+  expected.chunks = {{1, 2, 3, 4}, {5, 6, 7, 8}};
+  expected.fates = {ChunkFate::kWaits, ChunkFate::kWaits};
+  CountRuleExpectation actual = expected;
+  actual.chunks[1] = {5, 6, 7, 9};
+  EXPECT_EQ(FindFirstCountRuleDifference(expected, actual), "chunk 1 is {5,6,7,9}, expected {5,6,7,8}");
+}
+
+TEST(FindFirstCountRuleDifference, ASplitIdInAnotherPlace_NamesTheEntry) {
+  CountRuleExpectation expected;
+  expected.split_ids = {7, 9};
+  expected.generations = {1, 1};
+  CountRuleExpectation actual = expected;
+  actual.split_ids = {9, 7};
+  EXPECT_EQ(FindFirstCountRuleDifference(expected, actual), "split id 0 is 9, expected 7 (cell place, then id)");
+}
+
+TEST(FindFirstCountRuleDifference, MoreFatesThanChunks_IsReportedWithoutReadingPastTheEnd) {
+  CountRuleExpectation expected;
+  expected.chunks = {{1, 2}};
+  expected.fates = {ChunkFate::kWaits};
+  CountRuleExpectation actual = expected;
   actual.fates = {ChunkFate::kWaits, ChunkFate::kWaits};
-  EXPECT_NE(
-      FindFirstCountRuleDifference(expected, actual).find("chunk 1 is {5,6,7,9}, expected {5,6,7,8}"),
-      std::string::npos
-  );
+  EXPECT_EQ(FindFirstCountRuleDifference(expected, actual), "the actual answer has 2 fates for 1 chunk");
+  actual = expected;
+  actual.generations = {1};
+  EXPECT_EQ(FindFirstCountRuleDifference(expected, actual), "the actual answer has 1 generation entry for 0 split ids");
 }
 
 TEST(FindFirstCountRuleDifference, AMissingSplit_NamesTheParticle) {
@@ -263,14 +298,17 @@ TEST(FindFirstCountRuleDifference, AWrongGenerationCount_NamesTheParticle) {
   expected.generations = {2};
   CountRuleExpectation actual = expected;
   actual.generations = {1};
-  EXPECT_EQ(FindFirstCountRuleDifference(expected, actual), "particle 7 is split in 1 generations, expected 2");
+  EXPECT_EQ(FindFirstCountRuleDifference(expected, actual), "particle 7 is split in 1 generation, expected 2");
 }
 
 TEST(FindFirstCountRuleDifference, ASmallerSetOfChunks_IsADifference) {
   CountRuleExpectation actual = BuildElevenExpectation();
   actual.chunks.pop_back();
   actual.fates.pop_back();
-  EXPECT_EQ(FindFirstCountRuleDifference(BuildElevenExpectation(), actual), "there are 1 chunks, expected 2");
+  EXPECT_EQ(
+      FindFirstCountRuleDifference(BuildElevenExpectation(), actual),
+      "the actual answer has 1 chunk, expected 2"
+  );
 }
 
 }  // namespace

@@ -20,7 +20,8 @@
 //   too large    a particle whose size level is below that of its cell: it is wider than the cell
 //   too small    a particle whose size level is above that of its cell
 //   class        the too small particles of one cell with equal plate side, flags and size level
-//   chunk        up to eight particles of one class that the rule merges into one, or keeps waiting
+//   chunk        up to eight particles of one class that the rule merges into one, keeps waiting, or, when
+//                alone, leaves lone
 // Owns:    CountRuleParticle, ChunkFate, CountRuleExpectation, BuildCountRuleReference,
 //          FindFirstCountRuleDifference
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, GridTables (grid/grid_tables.h), ParticleSizeLevel
@@ -97,12 +98,13 @@ CountRuleExpectation BuildCountRuleReference(
 
 // Compares `actual` with `expected`, list by list.
 //
-// Method: looks at, in this order, the split ids (a split that is missing, then one that is not expected, then the
-//   order), the generations, the chunks (the count, then for each chunk its members) and the fates, and reports
-//   the first difference found. Both answers are taken as they are: a chunk that lists the same ids in another order,
-//   or a smaller or larger set of chunks, is a difference.
+// Method: first checks that each answer has one generation entry per split id and one fate per chunk. Then looks at,
+//   in this order, the split ids (a split that is missing, then one that is not expected, then each entry in order,
+//   then the count), the generations, the chunks (each chunk over the shared length, then the count) and the fates,
+//   and reports the first difference found. Both answers are taken as they are: a chunk that lists the same ids in
+//   another order, or a smaller or larger set of chunks, is a difference.
 // Returns: the empty string when every list is equal, otherwise one sentence that names the list, the entry and the
-//   value found and expected.
+//   value found and expected. An answer whose lists do not match in length is reported as such.
 std::string FindFirstCountRuleDifference(const CountRuleExpectation& expected, const CountRuleExpectation& actual);
 
 }  // namespace fluidity::particles

@@ -82,6 +82,24 @@ std::string ToText(ChunkFate fate) {
   return "unknown";
 }
 
+std::string ToCountText(std::size_t count, const std::string& noun) {
+  return count == 1 ? "1 " + noun : ToText(count) + " " + noun + "s";
+}
+
+// Returns a sentence when one answer lists a different number of generations than split ids, or of fates than chunks.
+// Such an answer cannot be compared entry by entry.
+std::string FindMismatchedLists(const std::string& which, const CountRuleExpectation& answer) {
+  if (answer.generations.size() != answer.split_ids.size()) {
+    return which + " answer has " + ToCountText(answer.generations.size(), "generation entry") + " for "
+        + ToCountText(answer.split_ids.size(), "split id");
+  }
+  if (answer.fates.size() != answer.chunks.size()) {
+    return which + " answer has " + ToCountText(answer.fates.size(), "fate") + " for "
+        + ToCountText(answer.chunks.size(), "chunk");
+  }
+  return {};
+}
+
 }  // namespace
 
 CountRuleExpectation BuildCountRuleReference(
@@ -167,6 +185,12 @@ CountRuleExpectation BuildCountRuleReference(
 }
 
 std::string FindFirstCountRuleDifference(const CountRuleExpectation& expected, const CountRuleExpectation& actual) {
+  if (const std::string mismatch = FindMismatchedLists("the expected", expected); !mismatch.empty()) {
+    return mismatch;
+  }
+  if (const std::string mismatch = FindMismatchedLists("the actual", actual); !mismatch.empty()) {
+    return mismatch;
+  }
   for (const std::uint64_t id : expected.split_ids) {
     if (std::ranges::find(actual.split_ids, id) == actual.split_ids.end()) {
       return "the split of particle " + ToText(id) + " is missing";
@@ -177,33 +201,37 @@ std::string FindFirstCountRuleDifference(const CountRuleExpectation& expected, c
       return "particle " + ToText(id) + " is split, but it is not too large";
     }
   }
-  if (actual.split_ids != expected.split_ids) {
-    return "split ids are " + ToText(actual.split_ids) + ", expected " + ToText(expected.split_ids)
-        + " (cell place, then id)";
-  }
-  if (actual.generations != expected.generations) {
-    for (std::size_t entry = 0; entry < std::min(actual.generations.size(), expected.generations.size()); ++entry) {
-      if (actual.generations[entry] != expected.generations[entry]) {
-        return "particle " + ToText(expected.split_ids[entry]) + " is split in "
-            + ToText(static_cast<std::uint64_t>(actual.generations[entry])) + " generations, expected "
-            + ToText(static_cast<std::uint64_t>(expected.generations[entry]));
-      }
+  const std::size_t shared_split_count = std::min(actual.split_ids.size(), expected.split_ids.size());
+  for (std::size_t entry = 0; entry < shared_split_count; ++entry) {
+    if (actual.split_ids[entry] != expected.split_ids[entry]) {
+      return "split id " + ToText(entry) + " is " + ToText(actual.split_ids[entry]) + ", expected "
+          + ToText(expected.split_ids[entry]) + " (cell place, then id)";
     }
-    return "generations has " + ToText(actual.generations.size()) + " entries, expected "
-        + ToText(expected.generations.size());
   }
-  if (actual.chunks.size() != expected.chunks.size()) {
-    return "there are " + ToText(actual.chunks.size()) + " chunks, expected " + ToText(expected.chunks.size());
+  if (actual.split_ids.size() != expected.split_ids.size()) {
+    return "the actual answer has " + ToCountText(actual.split_ids.size(), "split id") + ", expected "
+        + ToText(expected.split_ids.size());
   }
-  for (std::size_t chunk = 0; chunk < expected.chunks.size(); ++chunk) {
+  // The split ids are now equal, so the generations have one entry per split id in both answers.
+  for (std::size_t entry = 0; entry < expected.generations.size(); ++entry) {
+    if (actual.generations[entry] != expected.generations[entry]) {
+      return "particle " + ToText(expected.split_ids[entry]) + " is split in "
+          + ToCountText(static_cast<std::size_t>(actual.generations[entry]), "generation") + ", expected "
+          + ToText(static_cast<std::uint64_t>(expected.generations[entry]));
+    }
+  }
+  const std::size_t shared_chunk_count = std::min(actual.chunks.size(), expected.chunks.size());
+  for (std::size_t chunk = 0; chunk < shared_chunk_count; ++chunk) {
     if (actual.chunks[chunk] != expected.chunks[chunk]) {
       return "chunk " + ToText(chunk) + " is " + ToText(actual.chunks[chunk]) + ", expected "
-          + ToText(expected.chunks[chunk]) + " (a chunk lies in one cell, holds one class and has at most 8 members)";
+          + ToText(expected.chunks[chunk]);
     }
   }
-  if (actual.fates.size() != expected.fates.size()) {
-    return "there are " + ToText(actual.fates.size()) + " fates, expected " + ToText(expected.fates.size());
+  if (actual.chunks.size() != expected.chunks.size()) {
+    return "the actual answer has " + ToCountText(actual.chunks.size(), "chunk") + ", expected "
+        + ToText(expected.chunks.size());
   }
+  // The chunks are now equal, so the fates have one entry per chunk in both answers.
   for (std::size_t chunk = 0; chunk < expected.fates.size(); ++chunk) {
     if (actual.fates[chunk] != expected.fates[chunk]) {
       return "chunk " + ToText(chunk) + " " + ToText(expected.chunks[chunk]) + " has fate '"

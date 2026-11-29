@@ -167,3 +167,15 @@ fluidity_add_test(
   fluidity_base_testing
   fluidity_particles_test_support
 )
+
+fluidity_add_test(
+  count_rule_reference_cascade_functional_test
+  SOURCES
+  count_rule_reference_cascade.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_particles_test_support
+)
