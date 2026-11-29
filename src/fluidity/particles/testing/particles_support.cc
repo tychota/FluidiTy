@@ -1,6 +1,7 @@
 #include "fluidity/particles/testing/particles_support.h"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "fluidity/base/buffer.h"
+#include "fluidity/base/mat3.h"
 #include "fluidity/base/memory_count.h"
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
@@ -144,6 +146,19 @@ Vec3 ComputeStepBelow(Vec3 point, std::size_t axis) {
 bool ComputeIsActive(const grid::GridTables& tables, grid::CellId cell) {
   const grid::CellPlaceIndex place = grid::FindCellPlace(tables, cell);
   return place.value != grid::kNoIndex && tables.cell_states[place.value] == grid::CellState::kActive;
+}
+
+void WriteWords(const Vec3& value, std::vector<std::uint64_t>& words) {
+  words.push_back(std::bit_cast<std::uint64_t>(value.x));
+  words.push_back(std::bit_cast<std::uint64_t>(value.y));
+  words.push_back(std::bit_cast<std::uint64_t>(value.z));
+}
+
+void WriteWords(const Mat3& value, std::vector<std::uint64_t>& words) {
+  for (const double entry :
+       {value.xx, value.xy, value.xz, value.yx, value.yy, value.yz, value.zx, value.zy, value.zz}) {
+    words.push_back(std::bit_cast<std::uint64_t>(entry));
+  }
 }
 
 }  // namespace
@@ -349,6 +364,43 @@ SixOnThreeBlocksGrouping BuildSixOnThreeBlocksGrouping() {
     }
   }
   return grouping;
+}
+
+std::vector<std::uint64_t> ToFieldWords(const ParticleFields& fields) {
+  std::vector<std::uint64_t> words;
+  for (std::size_t index = 0; index < fields.particle_count; ++index) {
+    words.push_back(fields.id[index]);
+    WriteWords(fields.position[index], words);
+    WriteWords(fields.position_when_grouped[index], words);
+    WriteWords(fields.velocity.for_next_step[index], words);
+    WriteWords(fields.fitted_velocity_change[index], words);
+    words.push_back(std::bit_cast<std::uint64_t>(fields.mass[index]));
+    words.push_back(std::bit_cast<std::uint64_t>(fields.rest_volume[index]));
+    words.push_back(std::bit_cast<std::uint64_t>(fields.volume_ratio[index]));
+    words.push_back(fields.flags[index]);
+    words.push_back(static_cast<std::uint8_t>(fields.size_level[index]));
+    if (fields.merge_wait_passes != nullptr) {
+      words.push_back(fields.merge_wait_passes[index]);
+    }
+    if (fields.ingredient_fractions != nullptr) {
+      for (std::uint32_t ingredient = 0; ingredient < fields.ingredient_count; ++ingredient) {
+        words.push_back(
+            std::bit_cast<std::uint64_t>(fields.ingredient_fractions[(index * fields.ingredient_count) + ingredient])
+        );
+      }
+    }
+    if (fields.springy_deformation != nullptr) {
+      WriteWords(fields.springy_deformation[index], words);
+    }
+    if (fields.permanent_volume_change != nullptr) {
+      words.push_back(std::bit_cast<std::uint64_t>(fields.permanent_volume_change[index]));
+    }
+    if (fields.plate_side != nullptr) {
+      words.push_back(fields.plate_side[index].plate_id);
+      words.push_back(static_cast<std::uint64_t>(static_cast<std::int64_t>(fields.plate_side[index].side)));
+    }
+  }
+  return words;
 }
 
 std::vector<TestParticle> BuildCloud(const grid::GridTables& centre_split_tables) {

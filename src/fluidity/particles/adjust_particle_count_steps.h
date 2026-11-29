@@ -20,8 +20,9 @@
 // Owns:    kReplacedRemovalMark, ComputeSplitGenerations, ComputeDescendantCount, ComputeDescendant,
 //          ComputeParticleEnergy
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), ParticleSizeLevel (particles/particle_fields.h), SizeLevel and
-//          kMaxSizeLevels (grid/grid_ids.h), OneParticle, ComputeSplitOffset and ComputeSplitChild
-//          (particles/split_and_merge_math.h), ComputeSumOfSquares (split_and_merge_internal of the same header)
+//          kMaxSizeLevels (grid/grid_ids.h), ComputeCompleteWeightedSpread (grid/weight_curve.h), OneParticle,
+//          ComputeSplitOffset and ComputeSplitChild (particles/split_and_merge_math.h), ComputeSumOfSquares
+//          (split_and_merge_internal of the same header)
 // Used by: AdjustParticleCount on the CPU, its GPU half, and the tests of the count rule
 // Read:    docs/method-paper/fluidity-method.typ <sec-particles>
 
@@ -32,6 +33,7 @@
 
 #include "fluidity/base/cpu_and_gpu.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/weight_curve.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/split_and_merge_math.h"
 
@@ -44,8 +46,8 @@ inline constexpr std::uint8_t kReplacedRemovalMark = 255;
 // is when its size level is not below the cell's. A too large particle splits k = cell size level - particle size level
 // generations in a cell of the smallest size level, so that no descendant is left too large at the surface, and one
 // generation in any other cell.
-// Example: particle size level 0, cell size level 2, smallest size level 2: 2. Cell size level 2 with smallest
-//   size level 3: 1. Particle size level 2 in a cell of size level 2: 0.
+// Example: particle size level 0, cell size level 2, smallest size level 2: 2. The same particle and cell with
+//   smallest size level 3: 1. Particle size level 2 in a cell of size level 2: 0.
 // Requires: `cell_size_level` is at most `smallest_size_level`, which is below grid::kMaxSizeLevels. A release build
 //   does not check it.
 FLUIDITY_CPU_AND_GPU constexpr int ComputeSplitGenerations(
@@ -105,16 +107,16 @@ FLUIDITY_CPU_AND_GPU inline OneParticle ComputeDescendant(
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
 // Computes the kinetic energy of a particle, the motion of its centre plus the motion its fitted velocity change adds
-// over its spread: (m / 2) (|v|^2 + spread(width) |C|_F^2), spread(w) = w^2 / 4, in J.
+// over its spread: (m / 2) (|v|^2 + spread(width) |C|_F^2), in J, with spread = grid::ComputeCompleteWeightedSpread.
 // Method: the squares of the velocity entries are added in the order x, y, z, and the squares of the nine entries of C
-//   in the order xx, xy, xz, yx, ..., zz, as ComputeMergedParticle does.
+//   in the order xx, xy, xz, yx, ..., zz, the same order as ComputeSumOfSquares.
 // Requires: `particle_cell_width` is the width of the particle's own size level; the fitted velocity change is zero
 //   when kCarriesFittedChange is off.
 FLUIDITY_CPU_AND_GPU constexpr double
 ComputeParticleEnergy(const OneParticle& particle, double particle_cell_width) noexcept {
   const double speed_squared = (particle.velocity.x * particle.velocity.x) + (particle.velocity.y * particle.velocity.y)
       + (particle.velocity.z * particle.velocity.z);
-  const double fitted_energy = (particle_cell_width * particle_cell_width * 0.25)
+  const double fitted_energy = grid::ComputeCompleteWeightedSpread(particle_cell_width)
       * split_and_merge_internal::ComputeSumOfSquares(particle.fitted_velocity_change);
   return 0.5 * particle.mass * (speed_squared + fitted_energy);
 }

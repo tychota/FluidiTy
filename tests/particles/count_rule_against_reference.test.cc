@@ -46,7 +46,8 @@ constexpr double kInnerSplitOffset = 0.21650635094610965;  // The same of 0.5 m.
 
 using Grid = std::expected<grid::TestGrid, grid::GridFailure>;
 
-// The cloud of one material: positions in [1, 7)^3 m, velocities in [-1, 1) m/s and size levels 0 to 2, all drawn.
+// The cloud of one material: positions in [1, 7)^3 m, velocities in [-1, 1) m/s, fitted velocity changes with every
+// entry in [-2, 2) 1/s and size levels 0 to 2, all drawn.
 std::vector<TestParticle> BuildDrawnParticles(SplitMix64& generator, std::size_t count, bool is_snow) {
   std::vector<TestParticle> particles;
   particles.reserve(count);
@@ -61,6 +62,20 @@ std::vector<TestParticle> BuildDrawnParticles(SplitMix64& generator, std::size_t
         .x = (2 * ComputeNextUnitDouble(generator)) - 1,
         .y = (2 * ComputeNextUnitDouble(generator)) - 1,
         .z = (2 * ComputeNextUnitDouble(generator)) - 1,
+    };
+    const auto draw_change_entry = [&generator] {
+      return (4 * ComputeNextUnitDouble(generator)) - 2;
+    };
+    particle.fitted_velocity_change = {
+        .xx = draw_change_entry(),
+        .xy = draw_change_entry(),
+        .xz = draw_change_entry(),
+        .yx = draw_change_entry(),
+        .yy = draw_change_entry(),
+        .yz = draw_change_entry(),
+        .zx = draw_change_entry(),
+        .zy = draw_change_entry(),
+        .zz = draw_change_entry(),
     };
     const auto size_level = static_cast<std::uint8_t>(ComputeNextUnitDouble(generator) * kTestSizeLevelCount);
     particle.size_level = ParticleSizeLevel{size_level};
@@ -196,8 +211,10 @@ void CheckWhoIsSplit(const Grid& built_grid, std::uint64_t seed_offset) {
       BuildCountRuleReference(grid.tables(RunOn::kCpu), reference_particles, CountRule::kMayBeSplitAndMerged);
   ASSERT_FALSE(expected.split_ids.empty());
 
+  // The try groups for the grid first, as the pass requires.
   std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(particles);
   ASSERT_TRUE(particles_try.has_value());
+  ASSERT_TRUE(GroupParticlesByBlock(*particles_try, grid).has_value());
   const std::uint64_t first_new_id = ParticlesTryAccess::State(*particles_try).next_particle_id;
   const std::expected<ParticleFields, ParticlesFailure> liquid_fields =
       BuildFieldsToRead(*particles_try, 0, grid.all_blocks());
@@ -205,12 +222,9 @@ void CheckWhoIsSplit(const Grid& built_grid, std::uint64_t seed_offset) {
       BuildFieldsToRead(*particles_try, 1, grid.all_blocks());
   ASSERT_TRUE(liquid_fields.has_value());
   ASSERT_TRUE(snow_fields.has_value());
-  // Snow, as committed: its sizes and positions are kept to the byte.
-  const std::vector<Vec3> snow_positions(snow_fields->position, snow_fields->position + snow_fields->particle_count);
-  const std::vector<ParticleSizeLevel> snow_size_levels(
-      snow_fields->size_level,
-      snow_fields->size_level + snow_fields->particle_count
-  );
+  // Snow, as grouped: every value of every particle is kept to the bit.
+  const std::vector<std::uint64_t> snow_words = ToFieldWords(*snow_fields);
+  ASSERT_FALSE(snow_words.empty());
 
   const std::expected<ParticleAmounts, ParticlesFailure> amounts_before = ComputeAmounts(*liquid_fields);
   ASSERT_TRUE(amounts_before.has_value());
@@ -259,13 +273,8 @@ void CheckWhoIsSplit(const Grid& built_grid, std::uint64_t seed_offset) {
   const std::expected<ParticleFields, ParticlesFailure> snow_after =
       BuildFieldsToRead(*particles_try, 1, grid.all_blocks());
   ASSERT_TRUE(snow_after.has_value());
-  ASSERT_EQ(snow_after->particle_count, snow_positions.size());
-  for (std::size_t index = 0; index < snow_positions.size(); ++index) {
-    EXPECT_EQ(snow_after->position[index].x, snow_positions[index].x);
-    EXPECT_EQ(snow_after->position[index].y, snow_positions[index].y);
-    EXPECT_EQ(snow_after->position[index].z, snow_positions[index].z);
-    EXPECT_EQ(snow_after->size_level[index], snow_size_levels[index]);
-  }
+  ASSERT_EQ(snow_after->particle_count, kSnowCount);
+  EXPECT_EQ(ToFieldWords(*snow_after), snow_words);
 }
 
 TEST(AdjustParticleCount, WhoIsSplit_MatchesPerParticleReference) {
@@ -294,6 +303,7 @@ TEST(AdjustParticleCount, TooLargeInSurfaceCell_SplitToSmallestInOnePass) {
 
   std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(particles);
   ASSERT_TRUE(particles_try.has_value());
+  ASSERT_TRUE(GroupParticlesByBlock(*particles_try, grid).has_value());
   const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
       AdjustParticleCount(*particles_try, grid, grid.all_blocks());
   ASSERT_TRUE(adjusted.has_value());

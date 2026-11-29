@@ -60,7 +60,8 @@ ParticlesFailure ToBufferFailure(BufferError error, std::size_t material_index, 
   return failure;
 }
 
-// The checks on the call itself: processors, the grouping's freshness and the range. Returns the tables of `grid`.
+// The checks on the call itself: processors, whether the try grouped for this grid, and the range. Returns the tables
+// of `grid`.
 std::expected<grid::GridTables, ParticlesFailure> CheckCall(
     const ParticlesStorage& storage,
     const ParticlesTryState& state,
@@ -83,7 +84,11 @@ std::expected<grid::GridTables, ParticlesFailure> CheckCall(
       );
     }
   }
-  if (state.grid_version.value != grid.version().value) {
+  // The grouping must be that of this try, for this grid: then every particle is in the block of the cell its position
+  // is in, and the block's size level is the size level of its active cell. A grouping of an earlier try, which a
+  // stage may have moved particles after, or one of another grid version, is stale.
+  const bool is_grouped_for_grid = state.has_grouped && state.grid_version.value == grid.version().value;
+  if (!is_grouped_for_grid) {
     return std::unexpected(ParticlesFailure{.error = ParticlesError::kGroupingStale});
   }
   const std::uint32_t block_count = state.block_count;

@@ -52,12 +52,12 @@ inline constexpr std::uint8_t kMaxMergeWaitPasses = 16;
 struct AdjustParticleCountResult {
   std::size_t split_count = 0;  // Particles split (a repeated split of one particle counts once).
   std::size_t merged_group_count = 0;
-  std::size_t skipped_too_spread_count =
-      0;  // Chunks not merged because their merge room test fails; retried next pass.
+  // Chunks left unmerged because their children's spread does not fit the merged cell; retried next pass.
+  std::size_t skipped_too_spread_count = 0;
   double kinetic_energy_lost = 0;  // J, zero or more. Merges only: sum of their kinetic_energy_lost.
   // Candidates at the start of the pass: size_level != the size level of their active cell on grid.
   std::size_t mismatched_particle_count = 0;
-  // Too small particles left after the pass in chunks of two to seven (waiting, or turned down by the merge room test).
+  // Too small particles left after the pass in chunks of two to seven (waiting, or left unmerged for their spread).
   std::size_t waiting_particle_count = 0;
   std::size_t lone_particle_count = 0;  // Too small particles left alone in their chunk (cannot merge).
   // J, energy(after) - energy(before) over every split and merge: 0 up to rounding for splits, <= 0 for merges.
@@ -70,36 +70,38 @@ struct AdjustParticleCountResult {
 // version. The result's merge counts and kinetic_energy_lost are 0.
 //
 // Method: per material, per cell block of the range in block order, the particles of the block in grouped order (cell
-//   place, then id). The active cell of a particle is the cell place it was grouped in, so its size level is that of
-//   the block: the try's grouping is taken to hold every position as it was when it grouped (a stage that moved
-//   particles regroups first). A too large particle splits ComputeSplitGenerations generations: in a cell of the
-//   smallest size level of the frame, as many as the cell is smaller, so that the 8^k descendants of the last
-//   generation are made at once (descendant order, the first generation's child index most significant); in any other
-//   cell one. Each descendant is a split of a split by split_and_merge_math.h, with the parent's fitted velocity change
-//   read as zero when kCarriesFittedChange is off (the children keep the parent's stored matrix and flags). The parent
-//   gets removal mark 255. Children are written to the material's waiting list, at the places that come from an
-//   exclusive prefix sum of the parents' descendant counts, in grouped order, after the particles already waiting; they
-//   get consecutive new ids from the try's next id, materials in order, so a pass over blocks 0..n - 1 in one call
-//   gives the ids in block order. Every check, the room and the ids included, is made for every material before
-//   anything is written. kinetic_energy_change is, per block, the sum over its splits in grouped order of the energy of
-//   the descendants minus that of the parent, and then math::TreeSumOf over the block partials in block order; the
-//   partial of a block adds the materials in order. Integer counts are sums over blocks.
+//   place, then id). The try grouped for `grid` itself (a flag the grouping sets), so every particle lies in the block
+//   of the cell its position is in, and the size level of its active cell is that of the block. A too large particle
+//   splits ComputeSplitGenerations generations: in a cell of the smallest size level of the frame, as many as the cell
+//   is smaller, so that the 8^k descendants of the last generation are made at once (descendant order, the first
+//   generation's child index most significant); in any other cell one. Each descendant is a split of a split by
+//   split_and_merge_math.h, with the parent's fitted velocity change read as zero when kCarriesFittedChange is off (the
+//   children keep the parent's stored matrix and flags). The parent gets removal mark 255. Children are written to the
+//   material's waiting list, at the places that come from an exclusive prefix sum of the parents' descendant counts, in
+//   grouped order, after the particles already waiting; they get consecutive new ids from the try's next id, materials
+//   in order, so a pass over blocks 0..n - 1 in one call gives the ids in block order. Every check, the room and the
+//   ids included, is made for every material before anything is written. kinetic_energy_change is, per block, the sum
+//   over its splits in grouped order of the energy of the descendants minus that of the parent, and then
+//   math::TreeSumOf over the block partials in block order; the partial of a block adds the materials in order. Integer
+//   counts are sums over blocks.
 // Units: J for the energies.
 // Order: split descendants of one parent have consecutive ids in descendant order; parents are in grouped order, and
 //   blocks in block order.
 // Example: see the file header.
-// Requires: the try is grouped for `grid` (its grid version) and nothing waits or is marked; `grid` and the particles
-//   are on the CPU.
+// Requires: GroupParticlesByBlock ran in this same try for `grid` (its grid version) and no stage moved, added or
+//   removed a particle since, and nothing waits or is marked; `grid` and the particles are on the CPU. A grouping that
+//   an earlier try committed does not do: particles may have moved since, so group again first.
 // Fails: kBadInput          `grid` is not on the CPU, or `cell_blocks` is not inside the blocks of the try's grouping,
 //                           or is empty while the grouping has a block (A116)
-//        kGroupingStale     the try's grouping was made for another grid version than `grid`'s (material 0, magnitude
-//                           0), or a particle waits or is marked (material_index; magnitude the particles that wait
-//                           plus the marks set)
+//        kGroupingStale     this try did not group (the grouping is an earlier try's), or it grouped for another grid
+//                           version than `grid`'s (material 0, magnitude 0), or a particle waits or is marked
+//                           (material_index; magnitude the particles that wait plus the marks set)
 //        kTooManyParticles  the descendants do not fit the material's waiting list (max_added_per_try), or the
 //                           material would have more than max_particle_count particles after the next grouping: the
 //                           particles it holds that no split replaces, plus the waiting ones, plus the descendants
 //                           (material_index; magnitude the excess)
-//        kIdsExhausted      the new ids would pass the largest 64-bit number
+//        kIdsExhausted      the new ids would pass the largest 64-bit number (material 0; magnitude the try's next
+//                           id)
 //        kRunOnCallFailed   the particles are on the GPU
 //        kInternalFault, kOutOfMemory  a read of the arrays, the removal marks or the prefix sum failed in a way no
 //                           call produces, or the memory of the prefix sum could not be had (magnitude the bytes

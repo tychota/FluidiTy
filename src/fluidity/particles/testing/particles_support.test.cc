@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -22,8 +23,11 @@
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/particles/add_particles.h"
+#include "fluidity/particles/group_particles_by_block.h"
+#include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles.h"
 #include "fluidity/particles/particles_error.h"
+#include "fluidity/particles/particles_try.h"
 
 namespace fluidity::particles {
 namespace {
@@ -657,6 +661,34 @@ TEST(BuildTestParticles, OneLiquid_StartsWithNoParticleOnTheCpu) {
   EXPECT_EQ(built->particles.particle_count(0), 0U);
   EXPECT_EQ(built->particles.run_on(), RunOn::kCpu);
   EXPECT_EQ(built->run_memory->unused_bytes(), 0U);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ToFieldWords, OneLiquidParticle_GivesItsValuesToTheBit) {
+  const auto big_cells = BuildBigCellsGrid(kVersion, RunOn::kCpu);
+  ASSERT_TRUE(big_cells.has_value());
+  const std::array<MaterialParticlesSettings, 1> materials = {BuildSixMaterials()[0]};
+  std::expected<TestParticles, ParticlesFailure> built = BuildTestParticles(materials, 4, kTestGridCellBlocks);
+  ASSERT_TRUE(built.has_value());
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(built->particles);
+  ASSERT_TRUE(particles_try.has_value());
+  const NewParticlesArrays arrays = BuildNewParticlesArrays(BuildSplitParent());
+  ASSERT_TRUE(AddParticles(*particles_try, 0, arrays.ToNewParticles(), AddReason::kFromSource).has_value());
+  ASSERT_TRUE(GroupParticlesByBlock(*particles_try, big_cells->grid).has_value());
+  const std::expected<ParticleFields, ParticlesFailure> fields =
+      BuildFieldsToRead(*particles_try, 0, big_cells->grid.all_blocks());
+  ASSERT_TRUE(fields.has_value());
+  const std::vector<std::uint64_t> words = ToFieldWords(*fields);
+  // id, three positions, three positions when grouped, three velocities, nine matrix entries, mass, rest volume, volume
+  // ratio, flags and size level, and merge_wait_passes, which a liquid carries.
+  ASSERT_EQ(words.size(), 25U);
+  EXPECT_EQ(words[0], 1U);
+  EXPECT_EQ(words[1], std::bit_cast<std::uint64_t>(3.5));
+  EXPECT_EQ(words[10], std::bit_cast<std::uint64_t>(1.0));
+  EXPECT_EQ(words[18], std::bit_cast<std::uint64_t>(9.0));
+  EXPECT_EQ(words[19], std::bit_cast<std::uint64_t>(8.0));
+  EXPECT_EQ(words[20], std::bit_cast<std::uint64_t>(2.0));
+  EXPECT_EQ(ToFieldWords(*fields), words);
 }
 
 }  // namespace

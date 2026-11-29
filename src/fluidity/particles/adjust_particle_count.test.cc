@@ -15,12 +15,12 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/particles/add_particles.h"
 #include "fluidity/particles/group_particles_by_block.h"
 #include "fluidity/particles/particle_fields.h"
-#include "fluidity/particles/particle_memory_estimate.h"
 #include "fluidity/particles/particles.h"
 #include "fluidity/particles/particles_error.h"
 #include "fluidity/particles/particles_storage.h"
@@ -87,17 +87,36 @@ std::size_t ComputeMarkCount(ParticlesTry& particles_try) {
   return ParticlesTryAccess::State(particles_try).materials[0].removal_mark_count;
 }
 
-// The try holds what a try that did nothing holds: nothing waits, nothing is marked, no array changed, and the next id
-// is the committed one.
-void CheckTryIsAsItWas(ParticlesTry& particles_try, std::uint64_t next_id) {
+// Starts a try on the committed particles and groups it for `grid`, as AdjustParticleCount requires.
+std::expected<ParticlesTry, ParticlesFailure> BuildGroupedTry(Particles& particles, const grid::StaggeredGrid& grid) {
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(particles);
+  if (!particles_try.has_value()) {
+    return particles_try;
+  }
+  if (const auto grouped = GroupParticlesByBlock(*particles_try, grid); !grouped.has_value()) {
+    return std::unexpected(grouped.error());
+  }
+  return particles_try;
+}
+
+// What a try holds that a pass must leave alone when it fails: the arrays the try changed and the next id.
+struct TrySnapshot {
+  std::uint32_t changed_arrays = 0;
+  std::uint64_t next_particle_id = 0;
+};
+
+TrySnapshot TakeSnapshot(ParticlesTry& particles_try) {
+  const ParticlesTryState& state = ParticlesTryAccess::State(particles_try);
+  return {.changed_arrays = state.materials[0].changed_arrays, .next_particle_id = state.next_particle_id};
+}
+
+// The try holds what it held at `before`: nothing waits, nothing is marked, no array changed since and no id was given.
+void CheckTryIsAsItWas(ParticlesTry& particles_try, const TrySnapshot& before) {
   EXPECT_EQ(particles_try.waiting_count(), 0U);
   EXPECT_EQ(ComputeMarkCount(particles_try), 0U);
-  EXPECT_EQ(
-      ParticlesTryAccess::State(particles_try).materials[0].changed_arrays
-          & ToArrayBit(ParticlesArray::kMergeWaitPasses),
-      0U
-  );
-  EXPECT_EQ(ParticlesTryAccess::State(particles_try).next_particle_id, next_id);
+  const TrySnapshot now = TakeSnapshot(particles_try);
+  EXPECT_EQ(now.changed_arrays, before.changed_arrays);
+  EXPECT_EQ(now.next_particle_id, before.next_particle_id);
 }
 
 TEST(AdjustParticleCount, TryGroupedForOtherGrid_IsStale) {
@@ -107,13 +126,74 @@ TEST(AdjustParticleCount, TryGroupedForOtherGrid_IsStale) {
   ASSERT_TRUE(centre_split.has_value());
   CommittedScene scene =
       BuildCommittedScene(BuildSixMaterials()[0], BuildSplitParent(), big_cells->grid, kMaxAddedPerTry);
-  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(scene.test_particles.particles);
+  // The try grouped, but for the grid of version 1 and the pass is for the grid of version 2.
+  std::expected<ParticlesTry, ParticlesFailure> particles_try =
+      BuildGroupedTry(scene.test_particles.particles, big_cells->grid);
   ASSERT_TRUE(particles_try.has_value());
+  const TrySnapshot before = TakeSnapshot(*particles_try);
   const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
       AdjustParticleCount(*particles_try, centre_split->grid, centre_split->grid.all_blocks());
   ASSERT_FALSE(adjusted.has_value());
   EXPECT_EQ(adjusted.error().error, ParticlesError::kGroupingStale);
-  CheckTryIsAsItWas(*particles_try, 2);
+  CheckTryIsAsItWas(*particles_try, before);
+}
+
+TEST(AdjustParticleCount, TryNotGroupedInThisTry_IsStale) {
+  const auto centre_split = BuildCentreSplitGrid(kFirstVersion, RunOn::kCpu);
+  ASSERT_TRUE(centre_split.has_value());
+  // The committed grouping is for this very grid, but an earlier try made it.
+  CommittedScene scene =
+      BuildCommittedScene(BuildSixMaterials()[0], BuildSplitParent(), centre_split->grid, kMaxAddedPerTry);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(scene.test_particles.particles);
+  ASSERT_TRUE(particles_try.has_value());
+  const TrySnapshot before = TakeSnapshot(*particles_try);
+  const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
+      AdjustParticleCount(*particles_try, centre_split->grid, centre_split->grid.all_blocks());
+  ASSERT_FALSE(adjusted.has_value());
+  EXPECT_EQ(adjusted.error().error, ParticlesError::kGroupingStale);
+  EXPECT_EQ(adjusted.error().magnitude, 0.0);
+  CheckTryIsAsItWas(*particles_try, before);
+
+  // Once this try groups, the pass runs.
+  ASSERT_TRUE(GroupParticlesByBlock(*particles_try, centre_split->grid).has_value());
+  const std::expected<AdjustParticleCountResult, ParticlesFailure> grouped_pass =
+      AdjustParticleCount(*particles_try, centre_split->grid, centre_split->grid.all_blocks());
+  ASSERT_TRUE(grouped_pass.has_value());
+  EXPECT_EQ(grouped_pass->split_count, 1U);
+}
+
+// A particle that a stage moved into smaller cells after the grouping of an earlier try is split only after this try
+// groups: the pass reads the size level of the block, which is exact for the positions of the grouping of this try.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(AdjustParticleCount, MovedIntoSmallerCells_IsStaleUntilGroupedThenSplit) {
+  const auto centre_split = BuildCentreSplitGrid(kFirstVersion, RunOn::kCpu);
+  ASSERT_TRUE(centre_split.has_value());
+  // Committed in a big cell, where its size level 0 matches.
+  const std::vector<TestParticle> particles = {BuildParticleAt({.x = 0.5, .y = 0.5, .z = 0.5}, 0, 8.0)};
+  CommittedScene scene = BuildCommittedScene(BuildSixMaterials()[0], particles, centre_split->grid, kMaxAddedPerTry);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(scene.test_particles.particles);
+  ASSERT_TRUE(particles_try.has_value());
+  // The particle moves to the middle of the region of smaller cells, where the cells have size level 1.
+  const std::expected<ParticleFieldsToChange, ParticlesFailure> to_change =
+      BuildFieldsToChange(*particles_try, 0, centre_split->grid.all_blocks(), ToFieldList({Field::kPosition}));
+  ASSERT_TRUE(to_change.has_value());
+  to_change->position.write[0] = {.x = 3.5, .y = 3.5, .z = 3.5};
+  const TrySnapshot before = TakeSnapshot(*particles_try);
+
+  const std::expected<AdjustParticleCountResult, ParticlesFailure> stale =
+      AdjustParticleCount(*particles_try, centre_split->grid, centre_split->grid.all_blocks());
+  ASSERT_FALSE(stale.has_value());
+  EXPECT_EQ(stale.error().error, ParticlesError::kGroupingStale);
+  CheckTryIsAsItWas(*particles_try, before);
+
+  ASSERT_TRUE(GroupParticlesByBlock(*particles_try, centre_split->grid).has_value());
+  const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
+      AdjustParticleCount(*particles_try, centre_split->grid, centre_split->grid.all_blocks());
+  ASSERT_TRUE(adjusted.has_value());
+  EXPECT_EQ(adjusted->mismatched_particle_count, 1U);
+  EXPECT_EQ(adjusted->split_count, 1U);
+  EXPECT_EQ(particles_try->waiting_count(), 8U);
+  EXPECT_EQ(ComputeMarkCount(*particles_try), 1U);
 }
 
 TEST(AdjustParticleCount, EmptyRange_IsBadInput) {
@@ -121,8 +201,10 @@ TEST(AdjustParticleCount, EmptyRange_IsBadInput) {
   ASSERT_TRUE(centre_split.has_value());
   CommittedScene scene =
       BuildCommittedScene(BuildSixMaterials()[0], BuildSplitParent(), centre_split->grid, kMaxAddedPerTry);
-  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(scene.test_particles.particles);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try =
+      BuildGroupedTry(scene.test_particles.particles, centre_split->grid);
   ASSERT_TRUE(particles_try.has_value());
+  const TrySnapshot before = TakeSnapshot(*particles_try);
   const std::expected<AdjustParticleCountResult, ParticlesFailure> empty =
       AdjustParticleCount(*particles_try, centre_split->grid, {.first_block = 0, .block_count = 0});
   ASSERT_FALSE(empty.has_value());
@@ -133,7 +215,7 @@ TEST(AdjustParticleCount, EmptyRange_IsBadInput) {
       AdjustParticleCount(*particles_try, centre_split->grid, {.first_block = 1, .block_count = block_count});
   ASSERT_FALSE(too_long.has_value());
   EXPECT_EQ(too_long.error().error, ParticlesError::kBadInput);
-  CheckTryIsAsItWas(*particles_try, 2);
+  CheckTryIsAsItWas(*particles_try, before);
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
@@ -161,15 +243,14 @@ TEST(AdjustParticleCount, Snow_IsLeftAlone) {
   ASSERT_TRUE(GroupParticlesByBlock(*first, centre_split->grid).has_value());
   ASSERT_TRUE(CommitTry(built->particles, std::move(*first), 0.5).has_value());
 
-  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(built->particles);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildGroupedTry(built->particles, centre_split->grid);
   ASSERT_TRUE(particles_try.has_value());
+  const TrySnapshot try_before = TakeSnapshot(*particles_try);
   const std::expected<ParticleFields, ParticlesFailure> before =
       BuildFieldsToRead(*particles_try, 0, centre_split->grid.all_blocks());
   ASSERT_TRUE(before.has_value());
   ASSERT_EQ(before->particle_count, 1U);
-  const Vec3 position_before = before->position[0];
-  const Vec3 velocity_before = before->velocity.for_next_step[0];
-  const double mass_before = before->mass[0];
+  const std::vector<std::uint64_t> words_before = ToFieldWords(*before);
 
   const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
       AdjustParticleCount(*particles_try, centre_split->grid, centre_split->grid.all_blocks());
@@ -179,19 +260,14 @@ TEST(AdjustParticleCount, Snow_IsLeftAlone) {
   EXPECT_EQ(adjusted->mismatched_particle_count, 0U);
   EXPECT_EQ(adjusted->kinetic_energy_change, 0.0);
   EXPECT_EQ(particles_try->waiting_count(), 0U);
-  EXPECT_EQ(ComputeMarkCount(*particles_try), 0U);
-  EXPECT_EQ(ParticlesTryAccess::State(*particles_try).materials[0].changed_arrays, 0U);
+  CheckTryIsAsItWas(*particles_try, try_before);
   const std::expected<ParticleFields, ParticlesFailure> after =
       BuildFieldsToRead(*particles_try, 0, centre_split->grid.all_blocks());
   ASSERT_TRUE(after.has_value());
   ASSERT_EQ(after->particle_count, 1U);
-  EXPECT_EQ(after->position[0].x, position_before.x);
-  EXPECT_EQ(after->position[0].y, position_before.y);
-  EXPECT_EQ(after->position[0].z, position_before.z);
-  EXPECT_EQ(after->velocity.for_next_step[0].x, velocity_before.x);
-  EXPECT_EQ(after->mass[0], mass_before);
-  EXPECT_EQ(after->size_level[0], ParticleSizeLevel{0});
   EXPECT_EQ(after->merge_wait_passes, nullptr);
+  // Every array of the particle is as it was, to the bit.
+  EXPECT_EQ(ToFieldWords(*after), words_before);
 }
 
 // Checks the eight children of the split parent (id 1, which the pass replaced) after a grouping that placed them: the
@@ -282,7 +358,8 @@ TEST(AdjustParticleCount, DriftedIntoSmallerCells_IsSplitWithoutResize) {
   ASSERT_TRUE(centre_split.has_value());
   CommittedScene scene =
       BuildCommittedScene(BuildSixMaterials()[0], BuildSplitParent(), centre_split->grid, kMaxAddedPerTry);
-  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(scene.test_particles.particles);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try =
+      BuildGroupedTry(scene.test_particles.particles, centre_split->grid);
   ASSERT_TRUE(particles_try.has_value());
 
   const std::expected<AdjustParticleCountResult, ParticlesFailure> first_pass =
@@ -321,7 +398,8 @@ TEST(AdjustParticleCount, ParticleWithoutFittedChange_SplitsWithItsMatrixReadAsZ
   ASSERT_TRUE(centre_split.has_value());
   CommittedScene scene =
       BuildCommittedScene(BuildSixMaterials()[0], BuildSplitParent(), centre_split->grid, kMaxAddedPerTry);
-  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(scene.test_particles.particles);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try =
+      BuildGroupedTry(scene.test_particles.particles, centre_split->grid);
   ASSERT_TRUE(particles_try.has_value());
   // The particle stops carrying a fitted change: its stored matrix is still there but is ignored.
   const std::expected<ParticleFieldsToChange, ParticlesFailure> to_change =
@@ -365,7 +443,7 @@ TEST(AdjustParticleCount, ParticleThatMatchesItsCell_GetsMergeWaitPassesZero) {
   // Grouped by cell place: the big cell's particle (id 3), then id 2 (cell place 42 of its block) and id 1 (place 63).
   // So the merge_wait_passes 3, 7 and 5 are those of the ids 3, 2 and 1.
   ASSERT_TRUE(ApplyMergeWaitPassesForTest(committed, 0, std::array<std::uint8_t, 3>{3, 7, 5}).has_value());
-  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(committed);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildGroupedTry(committed, centre_split->grid);
   ASSERT_TRUE(particles_try.has_value());
   const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
       AdjustParticleCount(*particles_try, centre_split->grid, centre_split->grid.all_blocks());
@@ -394,8 +472,9 @@ TEST(AdjustParticleCount, WaitingRoomTooSmall_IsTooManyParticles) {
   CommittedScene scene = BuildCommittedScene(BuildSixMaterials()[0], particles, centre_split->grid, 7);
   Particles& committed = scene.test_particles.particles;
   ASSERT_TRUE(ApplyMergeWaitPassesForTest(committed, 0, std::array<std::uint8_t, 2>{4, 4}).has_value());
-  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(committed);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildGroupedTry(committed, centre_split->grid);
   ASSERT_TRUE(particles_try.has_value());
+  const TrySnapshot before = TakeSnapshot(*particles_try);
 
   const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
       AdjustParticleCount(*particles_try, centre_split->grid, centre_split->grid.all_blocks());
@@ -403,7 +482,7 @@ TEST(AdjustParticleCount, WaitingRoomTooSmall_IsTooManyParticles) {
   EXPECT_EQ(adjusted.error().error, ParticlesError::kTooManyParticles);
   EXPECT_EQ(adjusted.error().material_index, 0U);
   EXPECT_EQ(adjusted.error().magnitude, 1.0);
-  CheckTryIsAsItWas(*particles_try, 3);
+  CheckTryIsAsItWas(*particles_try, before);
   const std::expected<ParticleFields, ParticlesFailure> fields =
       BuildFieldsToRead(*particles_try, 0, centre_split->grid.all_blocks());
   ASSERT_TRUE(fields.has_value());
@@ -420,15 +499,77 @@ TEST(AdjustParticleCount, ParticleLimitTooSmall_IsTooManyParticles) {
   MaterialParticlesSettings small_material = BuildSixMaterials()[0];
   small_material.max_particle_count = 7;
   CommittedScene scene = BuildCommittedScene(small_material, BuildSplitParent(), centre_split->grid, kMaxAddedPerTry);
-  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(scene.test_particles.particles);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try =
+      BuildGroupedTry(scene.test_particles.particles, centre_split->grid);
   ASSERT_TRUE(particles_try.has_value());
+  const TrySnapshot before = TakeSnapshot(*particles_try);
   // One particle is replaced by eight, so the material would hold 8 after the grouping, one above its limit of 7.
   const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
       AdjustParticleCount(*particles_try, centre_split->grid, centre_split->grid.all_blocks());
   ASSERT_FALSE(adjusted.has_value());
   EXPECT_EQ(adjusted.error().error, ParticlesError::kTooManyParticles);
   EXPECT_EQ(adjusted.error().magnitude, 1.0);
-  CheckTryIsAsItWas(*particles_try, 2);
+  CheckTryIsAsItWas(*particles_try, before);
+}
+
+// The limit is met exactly: one particle of a material limited to 8 becomes 8, and the next grouping accepts them.
+TEST(AdjustParticleCount, ParticleLimitJustMet_IsAccepted) {
+  const auto centre_split = BuildCentreSplitGrid(kFirstVersion, RunOn::kCpu);
+  ASSERT_TRUE(centre_split.has_value());
+  MaterialParticlesSettings exact_material = BuildSixMaterials()[0];
+  exact_material.max_particle_count = 8;
+  CommittedScene scene = BuildCommittedScene(exact_material, BuildSplitParent(), centre_split->grid, kMaxAddedPerTry);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try =
+      BuildGroupedTry(scene.test_particles.particles, centre_split->grid);
+  ASSERT_TRUE(particles_try.has_value());
+  const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
+      AdjustParticleCount(*particles_try, centre_split->grid, centre_split->grid.all_blocks());
+  ASSERT_TRUE(adjusted.has_value());
+  EXPECT_EQ(adjusted->split_count, 1U);
+  EXPECT_EQ(particles_try->waiting_count(), 8U);
+  ASSERT_TRUE(GroupParticlesByBlock(*particles_try, centre_split->grid).has_value());
+  EXPECT_EQ(particles_try->particle_count(0), 8U);
+  EXPECT_EQ(particles_try->waiting_count(), 0U);
+}
+
+// In a frame of 4 size levels, a size level 0 particle in a cell of size level 2 is split once: that cell is not of
+// the smallest size level, so one generation is made and the children (size level 1) are not the cell's size level.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(AdjustParticleCount, TooLargeAboveTheSmallestSizeLevel_SplitsOneGeneration) {
+  // One big cell, its first small cell split again: seven cells of size level 1 and eight of size level 2, in the
+  // frame of 4 size levels, so the smallest size level is 3 and no cell has it.
+  const grid::CellId big_cell = grid::ToCellId(grid::SizeLevel{0}, {.x = 0, .y = 0, .z = 0});
+  const grid::CellId split_small_cell = grid::ComputeSmallCell(big_cell, 0);
+  std::vector<grid::CellId> cells;
+  for (int cell_eighth = 1; cell_eighth < 8; ++cell_eighth) {
+    cells.push_back(grid::ComputeSmallCell(big_cell, cell_eighth));
+  }
+  for (int cell_eighth = 0; cell_eighth < 8; ++cell_eighth) {
+    cells.push_back(grid::ComputeSmallCell(split_small_cell, cell_eighth));
+  }
+  grid::GridFrame frame = BuildTestFrame();
+  frame.size_level_count = 4;
+  const grid::GridInputs inputs{.frame = frame, .active_cells = cells, .version = kFirstVersion};
+  const auto deep_frame_grid =
+      grid::BuildTestGrid(inputs, {.max_cell_blocks = kTestGridCellBlocks, .run_on = RunOn::kCpu});
+  ASSERT_TRUE(deep_frame_grid.has_value());
+  // At {0.1, 0.1, 0.1} the cell has size level 2.
+  const std::vector<TestParticle> particles = {BuildParticleAt({.x = 0.1, .y = 0.1, .z = 0.1}, 0, 8.0)};
+  CommittedScene scene = BuildCommittedScene(BuildSixMaterials()[0], particles, deep_frame_grid->grid, kMaxAddedPerTry);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try =
+      BuildGroupedTry(scene.test_particles.particles, deep_frame_grid->grid);
+  ASSERT_TRUE(particles_try.has_value());
+
+  const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
+      AdjustParticleCount(*particles_try, deep_frame_grid->grid, deep_frame_grid->grid.all_blocks());
+  ASSERT_TRUE(adjusted.has_value());
+  EXPECT_EQ(adjusted->split_count, 1U);
+  EXPECT_EQ(adjusted->mismatched_particle_count, 1U);
+  EXPECT_EQ(particles_try->waiting_count(), 8U);
+  const WaitingList& waiting = ToStorage(scene.test_particles.particles).arrays[0].waiting_list;
+  for (std::size_t item = 0; item < 8; ++item) {
+    EXPECT_EQ(waiting.size_level.data()[item], ParticleSizeLevel{1});
+  }
 }
 
 }  // namespace

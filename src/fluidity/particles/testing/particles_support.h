@@ -24,8 +24,9 @@
 //          NewParticlesArrays, BuildNewParticlesArrays, TestParticles, BuildTestParticles,
 //          BuildSplitParent, BuildEightClose, BuildSixOnThreeBlocks, kSixOnThreeBlocksCount, SixOnThreeBlocksGrouping,
 //          BuildSixOnThreeBlocksGrouping, kCloudParticleCount, BuildCloud, BuildSideAndStepPositions, kTestGravity,
-//          RunTestStep
-// Uses:    CPU-only guard (base/cpu_only.h), Mat3, Vec3, RunOn, ParticleSizeLevel (particles/particle_fields.h),
+//          RunTestStep, ToFieldWords
+// Uses:    CPU-only guard (base/cpu_only.h), Mat3, Vec3, RunOn, ParticleSizeLevel, ParticleFields
+// (particles/particle_fields.h),
 //          MaterialParticlesSettings, Particles (particles/particles.h), NewParticles (particles/add_particles.h),
 //          RunMemory (base/run_memory.h), ParticlesFailure (particles/particles_error.h), GridFailure
 //          (grid/grid_error.h), GridFrame, GridTables (grid/grid_tables.h), GridVersion (grid/grid_ids.h), TestGrid
@@ -241,6 +242,15 @@ std::vector<TestParticle> BuildCloud(const grid::GridTables& centre_split_tables
 // active in the grid is left out, so a grid gives 10 positions for each chosen cell it holds.
 // Requires: `grid` is a CPU grid of the test frame.
 std::vector<Vec3> BuildSideAndStepPositions(const grid::TestGrid& grid);
+
+// Gives every value of every particle of `fields` as 64-bit words, particle by particle: the id, the position, the
+// position when grouped, the velocity for the next step, the fitted velocity change (nine entries in the order xx, xy,
+// xz, yx, ...), the mass, the rest volume, the volume ratio, the flags, the size level, then the arrays the material
+// carries (merge_wait_passes, the ingredient fractions, the springy deformation, the permanent volume change, the plate
+// side). A liquid gives 25 words. A double is its bit pattern, so two lists are equal exactly when every value is equal
+// to the bit, and no padding of a struct is read. Example: id 1 of BuildSplitParent gives {1, the bits of 3.5 three
+// times for the position, ...}.
+std::vector<std::uint64_t> ToFieldWords(const ParticleFields& fields);
 
 // m/s2, along z. The acceleration RunTestStep gives every particle.
 inline constexpr double kTestGravity = -9.81;
