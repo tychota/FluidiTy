@@ -1,0 +1,25 @@
+src/fluidity/particles/particle_memory_estimate.h
+  s_57b17a821364a4::t_087a40322268cd 15-16,28,120-122,132,134,146
+src/fluidity/particles/particles.h
+  s_57b17a821364a4::t_483507cbd6bb51 67,145-147,213-214
+src/fluidity/particles/particles.test.cc
+  s_57b17a821364a4::t_a4b2413914da85 437,460,463,538-539,556,563,570,577,654-657,824-826,871-873,876-880
+src/fluidity/particles/particles_cpu.cc
+  s_57b17a821364a4::t_f11afcd7941905 46,49,66,70,76,80,84,88,91,93,95,97,99,101,103,105,107,109,111,113,115,117,125,127,131,133,135,137,139,141,143,145,147,149,151,153,155,157,159,161,163,165,167,169,171,173,175,177,179,181,189,205,220,222,225,227,229,231,233,235,237,239,246,311,439-442
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "daa1e2f9e87c3bfafccc78dcbf3305021fa54de2",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
