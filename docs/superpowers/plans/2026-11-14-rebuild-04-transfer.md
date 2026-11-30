@@ -1,1067 +1,1080 @@
 # Rebuild Transfer Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task
+> by task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Add the transfer module on the `rebuild` branch: velocity moved from particles to the grid's faces and
-back, once per material set, with the same-side weight rule, the two grid snapshots and their filled faces, the
-fitted and the exact velocity change kept distinct, and the mixing formula, on the CPU and (compiled, not run)
-on the GPU.
+**Goal:** Add `src/fluidity/transfer/`: velocity moved from particles to the grid's faces and back, once per material
+set, with the same-side weight rule, the two grid snapshots and their filled faces, the fitted and the exact velocity
+change kept distinct, the mixing formula and the per-cell sums of a set, on the CPU and (compiled, not run) on the GPU.
 
-**Architecture:** Folder `native/fluidity/transfer/`, namespace `fluidity::transfer`. Five operations
-(`ParticlesToGrid`, `SaveGridBeforeForces`, `SaveGridAfterPressure`, `GridToParticles`,
-`ComputeCellsFromParticles`), each with one public header and private `_cpu.cc` / `_gpu.cu` files that call the
-same shared formula headers. Every per-face sum has one writer that visits its particles in the fixed order of
-design 5.2 (face-owned sums, design section 6). Inputs from modules that do not exist yet (solids'
-`SolidsAtFaces`, the solves' `velocity_after_pressure`, `was_solved`, `cell_was_solved`, materials' internal force
-and shares) are built by hand in this module's tests.
+**Architecture:** Namespace `fluidity::transfer`. Five operations (`ParticlesToGrid`, `SaveGridBeforeForces`,
+`SaveGridAfterPressure`, `GridToParticles`, `ComputeCellsFromParticles`), each with one public header, a private
+`_cpu.cc` and, where it runs on the GPU, a `_gpu.cu` declared in a private `_gpu.h`; all call the same shared formula
+headers. Every face sum has one writer that visits its particles in the fixed order of design 5.2 (face-owned sums,
+design 6). Inputs of modules that do not exist yet (`SolidsAtFaces`, the solves' velocity after pressure, `was_solved`,
+`cell_was_solved`, internal force) are built by hand in this module's tests.
 
-**Tech Stack:** as Foundation (C++23 host, CUDA C++20 device, CMake presets + Ninja, Conan 2, uv, clang-format and
-clang-tidy 23.1 (the versions `pyproject.toml` pins), Docker via colima, Typst). New here: NumPy in the `dev` dependency group, for the one Python
-reference piece.
+**Tech Stack:** as `AGENTS.md` "Language" on the branch (host C++23, device C++20 subset); Typst and CeTZ for the method
+paper; NumPy in the `dev` group for one Python reference.
 
-**Spec:** `docs/superpowers/specs/modules/04-transfer-design.md` ("the design"; in the `main` checkout, never
-committed) and `docs/design/programme.md` on `rebuild` (sections 6, 7, 8, 8a). Names shared with other modules:
-`docs/superpowers/specs/modules/shared-interface.md`. Owner decisions: `owner-answers.md` (A1, A2, A5, A8, A10,
-A11, A13 apply here).
+**Spec:** `docs/superpowers/specs/modules/04-transfer-design.md` ("the design") and
+`docs/superpowers/specs/2026-11-13-production-rebuild-design.md` (on `rebuild`: `docs/design/programme.md`). Owner
+answers: `specs/modules/owner-answers.md` (A1, A5, A8, A10, A58, A64, A65). Revisions of this plan are listed in
+`2026-11-14-rebuild-04-transfer-revisions.md` beside it, never in this file.
 
 ## Global Constraints
 
-Foundation's list, unchanged:
+- `AGENTS.md` and `docs/glossary.md` on the branch are the authority for names, comments, structure, tests, the gate and
+  the commit rule; the dispatch text (`docs/superpowers/sdd/dispatch-template.md`) carries the git rules and the words
+  to keep out. Nothing here repeats them except the points that bit earlier modules.
+- **The design's section 3 is the contract.** A task implements the declarations of the sections it names exactly.
+  Design 4 "From the grid as built", 5.2, 5.8 and 6 bind every task. Where this plan decides what the design left open
+  it says "Plan decision"; the hand-over lists them.
+- **Files.** `src/fluidity/transfer/`. Unit tests beside their header (`<header>.test.cc`, `.gpu.test.cc`,
+  `.no_gpu.test.cc`, `.<topic>.test.cc`), hand-written input, at most 50 ms in debug. Functional tests in
+  `tests/transfer/<what it exercises>.test.cc` (`TIER functional`, `_on_gpu` for a GPU one) at the sizes this plan gives
+  (at most 60 s in release, within the 1,800 s debug timeout; nobody cuts a size). Shared test code in `testing/`,
+  library `fluidity_transfer_test_support`. Private headers: `failure_mapping.h` and `transfer_arrays.h` (CPU only),
+  `particle_input_check.h`, `same_side_weights.h`, `face_sums.h`, `linear_fit.h`, `velocity_fit.h`, `fill_face.h`,
+  `on_processor_views.h`, `transfer_buffers.h`, `<operation>_steps.h`, `<operation>_gpu.h`. `grid_at_particle.h` is a
+  public shared header (the types, then `ComputeGridAtParticle`): the GPU step and `MixParticleVelocity` use it.
 
-- Work is local. Never `git push`, never open a pull request, never touch `main` or remote branches.
-- Old code is read with `git show main:<path>` from the worktree. Nothing is checked out wholesale.
-- Commit rule (spec section 6): one thing per commit; strict CPU build and all tests pass; CUDA target compiles
-  in the container; clang-format 23.1 clean; clang-tidy 23.1 clean on host sources; every touched file passes the `AGENTS.md` checklist; new public
-  names listed in the commit message with a one-line reason; tests arrive with the code. A commit must pass every
-  part of the gate that exists at that commit.
-- **Amended 2026-11-14 (Foundation as built):** Foundation's structure patterns apply to every task (`AGENTS.md`
-  "Structure"; `specs/modules/plan-decisions.md` "Foundation after the final review"). Two halves: each public
-  stage lives in its `<name>_cpu.cc` (checks, `RunOn` dispatch, the CPU loop, the GPU half called under
-  `#if defined(FLUIDITY_HAS_GPU)`); the GPU half `<name>_gpu.cu` is declared in the private `<name>_gpu.h` (plain
-  pointers, the on-processor views and counts; no CUDA header, no CPU-only header), returns `RunOnCallStatus`, which
-  the CPU half maps with `ToBufferError` and then into `TransferFailure` through one private mapping
-  (`kRunOnCallFailed` for every failed GPU call, as for the builders), and launches, waits and holds temporary GPU
-  memory only through `base/gpu_launch.cuh` (`ComputeLaunchSize`, `ApplyGpuFunction`, `CheckGpuWork`, `GpuArray`).
-  Every GPU function is a thin grid-stride loop over `FLUIDITY_CPU_AND_GPU` per-item functions of a shared
-  `<name>_steps.h` (which call the shared formula headers), plus at most an integer atomic of the value they
-  return, and `cpu` tests run those functions for every thread block and thread, in launch order and in reverse,
-  against the CPU loop: the main evidence until the hardware run. Working buffers: per-step memory is the
-  `TransferBuffers` and the arrays the builders return (below); every stage has one form, which takes the
-  `TransferBuffers` (A31), and buffers on another processor than the stage's arrays are a `Requires:`
-  precondition asserted in debug builds, not an error value (A30); temporary GPU memory of one call only through
-  `GpuArray`. Errors: a failed check writes nothing; after `kRunOnCallFailed` the outputs are unspecified (the
-  output's `step_try` is 0) and the run stops. Exactness: kinds, reasons, counts, keys and failures equal on CPU and
-  GPU; floating-point results within the tolerances below unless a header promises the same bits unless NaN
-  (`cells_from_particles.h`, Task 16). Tests link `fluidity_base_test_support` and `fluidity_transfer_test_scenes`
-  (made with `fluidity_add_test_library`, Task 5) in `LINKS`; every `gpu` test passes its main outputs to
-  `WriteResultDigest`. Labels: `cpu` everywhere (the container's `cuda` step runs them too), `no_gpu` only for
-  behaviour on a machine without a GPU, `gpu` only for tests that need hardware. Every target is created through
-  the helpers of `cmake/fluidity_targets.cmake` and every source file is listed in a CMake file.
-- **Amended 2026-11-15 (A58; reconcile item 31; `plan-decisions.md` "Owner answers A40–A64 applied" items 3, 11
-  and the item-3 correction):** one reserved block per processor per run (Foundation Tasks 17 to 19). Every builder
-  (`BuildTransferBuffers`, `BuildSolidsAtFaces`, `BuildGridFromParticles`, `BuildGridSnapshot`,
-  `BuildCellsFromParticles`) takes `RunMemory& run_memory` as its last parameter (every other parameter stays),
-  the block of `run_on`; `run_on == run_memory.run_on()` is a `Requires:` checked by a debug assertion (A30); every
-  buffer is a piece (`BuildBuffer(run_on, size, run_memory)`, the grid's `Build...Values(..., run_memory)`); a
-  failed builder leaves its pieces in the block. `TransferError::kOutOfMemory` is appended as the **last** value
-  (twelve values), returned only by the builders, for `BufferError::kOutOfMemory` and `kRunMemoryTooSmall` and for
-  the grid's `kOutOfMemory`, with `magnitude` = bytes asked (replaces the plan decision that mapped them to
-  `kRunOnCallFailed`). Every estimate row stands for whole buffers (`copies` = their number, each `count x
-  bytes_each`), so the composite rows of Task 4 are split into one row per array; `ComputeRunMemoryBytes` of the
-  rows then equals the bytes the builders hand out for any room (each row rounds as its piece does). Tests build
-  a `RunMemory` of the estimate first.
-- **Amended 2026-11-15 (A64; item 1):** particles everywhere in the liquid. `FaceValueKind::kFromGridOnlyRegion`
-  and every use of it (the source rule of Tasks 11 and 12, the test
-  `SaveGridAfterPressure, GridOnlyRegionFace_IsASourceAndKeepsItsKind`) are not in the first version: they move to
-  the group "Deep liquid without particles (later; needs review)" at the end of this plan, owned by the cell
-  resize plan's group of that name. `FaceValueKind` has four values in the first version. `GridOnlyReason` is
-  unrelated (why a particle takes the grid velocity only) and stays.
-- **Amended 2026-11-14 (Foundation as built):** the gate runs at every commit: the CPU build in the debug and the
-  release presets, and the CUDA build compiled in the container (its `cuda` step fails, naming the file, for a
-  tracked `.cc` or `.cu` file that no build compiles). clang-format and clang-tidy are the pinned 23.1.
-- History on `rebuild` may be rewritten. A defect found later is fixed in the commit that introduced it.
-- Commit messages carry no AI trailer (no `Co-Authored-By`, no `Assisted-by`, no session link); the owner is the
-  author. After committing, write the commit's note with `uv run python tools/add_session_note.py --session
-  <session link> --models <implementer's model id>,claude-fable-5-2`
-  (a git note in `refs/notes/claude-session`; owner answer A55, 2026-11-15).
-- Device code is "compiled, not run" until `docs/gpu-runs.md` records the owner's run. The owner runs on
-  hardware once, after all modules are written, so Foundation ends without a hardware run. Never claim otherwise.
-- Host C++23, exceptions and RTTI off in the library; device and shared headers C++20 subset; a shared header
-  never includes `<expected>`, `<string>` or anything that allocates. No Abseil.
-- Device numerical flags: `--fmad=false --ftz=false --prec-div=true --prec-sqrt=true`. Host: `-ffp-contract=off`,
-  `/fp:precise`. No fast-math.
-- Z-up, right-handed. Gravity points along `{0, 0, -1}`.
-- Naming: no `3D` suffix, no `Cuda`/`Gpu`/`Device`/`host` in public names, no bare `bool` parameters, no
-  abbreviations (MAC, PIC, APIC, P2G, G2P, EOS), no milestone codes. Function verbs: `Compute`, `Build`, `Check`,
-  `Find`, `Apply`, `Solve`, `Read`, `Write`; anything else is listed for the owner's review.
-- 120 columns, two-space indent, `//` comments, braces on every control-flow body.
-- Tests are named `TEST(FunctionOrType, Situation_Outcome)`, one behaviour each, in `*_test.cc` beside the code.
-- Deletion is the default: add a dependency, file or tool only when a task here names it.
+- **Gate.** Stage, run `uv run python tools/check_commit.py`, then commit: `--speed quick` while working (exit 3, never
+  the gate), `commit` before each commit, `full` before a push; nine steps (format, rules, message, cpu debug, cpu
+  release, tidy, paper, proof, cuda). The proof step runs only in a worktree with the Lean project
+  (`FluidiTy-rebuild`, where "Before you start" runs it); elsewhere run the others with `--only`; the coordinator runs
+  all nine at landing. Never `git stash`.
+- **Git.** Work is local on `rebuild`; one push at the module end after the `full` gate (Task 29), CI read once per
+  push; no pull request; `main` and other remote branches are never touched. No AI trailer; each commit gets its session
+  note (`tools/add_session_note.py`), never pushed. A commit with device code ends with `GPU: compiled, not run`. `main`
+  is Y-up: read it with `git show main:<path>`; rotate with `R = rows {1,0,0},{0,0,-1},{0,1,0}` (`v' = R v`, `M' = R M
+  R^T`).
+- **Implementer warnings.** (1) A local must not reuse a namespace constant's or an outer local's name (MSVC C4456 to
+  C4459 reached CI twice). (2) No `std::vector` range `insert`, `assign` or range constructor (`_HAS_EXCEPTIONS=0`):
+  `resize` and an indexed loop. (3) Never `memcmp` a struct with padding: compare field by field. (4) A paper source
+  line must not start with `=`, `-`, `+` or `N.`. (5) Keep the dispatch template's kept-out words out of every name.
+- **Errors.** `TransferError` has 13 values and ends `kInternalFault`, `kOutOfMemory`. Every failure of particles, grid
+  and base is mapped in `failure_mapping.h` only (`ToTransferFailure`). A state no input produces is `kInternalFault` in
+  every build, listed under `Fails:`, with a test that reaches it through a private form.
+- **Failure contract.** A failed stage writes no output value and sets its output's `step_try` to 0. The failure
+  reported is the first by pass (5.2), then the lowest stable particle id or `FacePlaceIndex` over all counted
+  materials, never the first in grouped order; on the GPU an integer minimum on `ToTransferFailureKey(pass,
+  id_or_face)`, never thread timing.
+- **Material sets and order (design 5.2, 5.8).** A stage reads particles of counted materials only and records the set's
+  `MaterialSetKey`. One face sum: source blocks in increasing block index; per block a partial from zero, fed material
+  by material (ascending `material_index` among the counted), each in grouped order (cell place, then id); the partials
+  added in block order from zero. A cell sum: one running sum, counted materials ascending, then grouped order.
+  `cell_begin` counts from `group_begin[b]`.
+- **Fields, not bytes (Ruling 7, design 3).** "Identical" means every field equal, a double to the bit, as field words
+  (`ToFieldWords`, Task 8), padding excluded; tests are named `_SameFields`; digests are taken from field words. A stage
+  writes every unused slot with its fixed empty value (`SidesAtFace::side[k]` past `count`: `{0, kNoPlate}`;
+  `GridSnapshot::filled` past the sides reaching: `{{0, kNoPlate}, 0.0, kNotNeeded}`). A null `plate_side` reads as `{0,
+  kNoPlate}`, a null `ingredient_fractions` as fraction 1.
+- **Inputs.** Design 3 "contracts common to the stages" and 5.2 step 1 give the order of the checks (mask, grid
+  versions, `BuildFieldsToRead` once per counted material, `CheckGrouping(..., GroupingSettings{})`,
+  `CheckParticleInput`) and the version rules (`kWrongGridVersion`, `kWrongStageOrder`). A stage never reads
+  `size_level`: a particle belongs to the cell `FindCellAt` gives at its exact position.
+- **Tolerances** are design 7's (the per-row column, and "GPU tests": GPU against CPU with `CheckWithinTolerance`, the
+  CPU value the reference). `eps` is `std::numeric_limits<double>::epsilon()`, `M` the sum of `|contribution|`, `U` the
+  largest speed of the test, `h` the cell width.
+- **GPU.** `AGENTS.md` "Structure" governs (two halves, `RunOnCallStatus`, thin loops over `<name>_steps.h`, working
+  buffers only in `TransferBuffers`, no floating-point atomics). A `cpu` functional test runs each steps header over
+  every thread block and thread in launch order and in reverse (`grid/testing/thread_replay.h`). Each device task
+  measures the frame of its GPU functions (`-Xptxas=-v`, as `adjust_particle_count_gpu.cu`), writes it in the header,
+  and adds a `kDriverStack` entry when it is above the default. Every `gpu` test writes a result digest.
+- **Test scenes** are transfer's own (Task 7); particles' support is reused, not extended. Ids come from add order and
+  cannot be chosen.
 
-Transfer's own:
-
-- **Design section 3 is the contract.** Spell every name exactly as it is there. The stage names
-  `ParticlesToGrid`, `GridToParticles`, `SaveGridBeforeForces`, `SaveGridAfterPressure`, `MixParticleVelocity`
-  are DECIDED in the naming review; if the rules check reports `verb` on one, add it to
-  `tools/check_rules_allowed_names.txt` with the reason `decided stage name (naming review; transfer design 9)`.
-- **Material sets (A8, A10; design 5.8).** Every stage and `ComputeCellsFromParticles` takes
-  `material_is_counted`: host memory, exactly one entry per `material_index` of the `ParticlesTry`, each 0 or 1,
-  at least one 1; anything else is `kBadInput` with `magnitude` = the first bad `material_index` (a wrong length
-  reports the length). A call reads particles of counted materials only: no weight, side, mass or check of an
-  uncounted particle is ever computed. Every output records the set's `MaterialSetKey`; an input of another set
-  is `kWrongMaterialSet`. Results do not depend on the other sets or on the order sets are run.
-- **Order of every face sum (design 5.2, decision 1).** For one face: for each source cell block in increasing
-  `CellBlockIndex` (blocks of `grid::FindCellsNearFace`'s cells): `partial = 0`; for each counted material in
-  ascending `material_index`: for each of that block's listed cells in ascending `CellPlaceIndex`: for each
-  particle of that material in that cell in grouped (ascending id) order: `partial += contribution`. Then
-  `sum += partial`, `sum` starting at `0.0`. Cell sums (`ComputeCellsFromParticles`): one running sum per cell
-  from `0.0`, counted materials ascending, then the cell's particles in grouped order.
-- **Constants (design 3):** `kMaxSidesAtFace = 2`, `kFillRadiiInCells{2.0, 3.0, 4.0}` tried in order,
-  `kFillPivotTolerance = 1e-10` (ratio to the largest pivot of the column-pivoted QR), spread pivot floor
-  `grid::kMinPivotShare` (1e-12 of the trace; never declared again here), `TransferSettings::min_weight_sum_at_face`
-  default 0, no unit. No `0.99`, no "energy" anywhere in the module.
-- **Tolerances (design 7).** `eps = std::numeric_limits<double>::epsilon()`. `M` = sum of `|contribution|` of the
-  quantity summed, `U` = largest speed in the test, `h` = cell width. CPU tests: as each task states. GPU against
-  CPU (all `gpu` tests): face sums `1e-13 M`; face and particle velocities `1e-12 U + 1e-12 |value|`; fitted and
-  exact change `1e-10 U / h + 1e-10 |value|`; filled velocities `1e-9 U`; kinds, reasons, counts, keys and the
-  reported failure exactly. Repeat-run tests: identical bytes.
-- **Failure contract (design 3, last paragraph).** Inputs are read-only. A failed stage sets its output's
-  `step_try` to 0, so any later stage given it returns `kWrongStageOrder`. The failure reported is the first in
-  (pass, then stable particle id or `FacePlaceIndex`) order; on the GPU it is chosen with an integer minimum on
-  that key, never by thread timing.
-- **Ranges.** A stage writes only values stored in `inputs.blocks`. It reads particles through
-  `particles::BuildFieldsToRead(particles_try, m, inputs.grid.all_blocks())` (plan decision: all loaded blocks,
-  which in a batched piece are the range and its border in the whole grid's order), so the border of design 6
-  is read without a second list. Output arrays are bound with `grid::ApplyGridVersion` only when their
-  `grid_version()` differs from `inputs.grid.version()` (rebinding would make earlier ranges' values unspecified).
-- **Grouping.** Transfer calls `particles::CheckGrouping(particles_try, grid, particles::GroupingSettings{})`
-  (`max_move_since_grouped = 0`) and maps any failure to `kParticlesNotGrouped`. Plan decision; see the hand-over.
-- **Plan decisions beyond design section 3** (the design leaves who owns working buffers and how arrays are built
-  open). Declared in Task 4, used everywhere:
-
-  ```cpp
-  // transfer_buffers.h (CPU only). Working buffers on run_on, reused by every set and stage in turn. Move-only.
-  class TransferBuffers {
-   public:
-    RunOn run_on() const;
-    std::size_t max_particle_count() const;
-    std::size_t material_count() const;
-  };
-  // max_particle_count: all materials together; material_count: the scene's materials (one offset each; reconcile
-  // item 27). Holds 3 x grid::NearbyFaceSums per particle, the per-material offsets, and the status record
-  // (failure key, six reason counts, two face counts). Zero for either count is kBadInput.
-  // Amended 2026-11-15 (A58): every builder takes run_memory last; its buffers are pieces of it.
-  std::expected<TransferBuffers, TransferFailure> BuildTransferBuffers(RunOn run_on, std::size_t max_particle_count,
-                                                                       std::size_t material_count,
-                                                                       RunMemory& run_memory);
-  // Builders (the step calls them once per set at max_cell_blocks):
-  std::expected<SolidsAtFaces, TransferFailure> BuildSolidsAtFaces(RunOn run_on, std::uint32_t max_cell_blocks,
-                                                                   RunMemory& run_memory);
-  std::expected<GridFromParticles, TransferFailure> BuildGridFromParticles(RunOn run_on, std::uint32_t max_cell_blocks,
-                                                                           RunMemory& run_memory);
-  enum class FilledFromSolved : std::uint8_t { kNotKept, kKept };  // kNotKept: a set no solve writes.
-  std::expected<GridSnapshot, TransferFailure> BuildGridSnapshot(RunOn run_on, std::uint32_t max_cell_blocks,
-                                                                GridTime time, FilledFromSolved filled_from_solved,
-                                                                RunMemory& run_memory);
-  std::expected<CellsFromParticles, TransferFailure> BuildCellsFromParticles(RunOn run_on,
-      std::uint32_t max_cell_blocks, std::uint32_t ingredient_count, RunMemory& run_memory);
-  // Views for shared formulas (on_processor_views.h, formula) and their conversions (CPU only):
-  SolidsAtFacesOnProcessor ToSolidsAtFacesOnProcessor(const SolidsAtFaces& solids);
-  GridSnapshotOnProcessor ToGridSnapshotOnProcessor(const GridSnapshot& snapshot);
-  ```
-
-  **Amended 2026-11-14 (A30, A31, reconcile):** each stage has one form, with `TransferBuffers& transfer_buffers` as
-  its last parameter; it allocates nothing (design section 3). Tests and tools build a `TransferBuffers` locally
-  (`test::BuildTransferBuffersFor`, Task 5). A particle count above `max_particle_count()` or a material count
-  above `material_count()` is `kBadInput` (magnitude = the count); buffers on another processor than the arrays
-  are a `Requires:` precondition (debug assertion), not an error. Its exact bytes are the estimate's entries
-  (`nearby face sums buffers`, `material offsets`, `status record`, Task 4), the one definition, so no separate
-  `ComputeTransferBuffersSize` is added. An empty
-  `filled_from_solved` is a default-constructed `grid::FaceValues` (`max_cell_blocks() == 0`).
-- **Memory figures (plan decision, differs from design 5.8).** Rows use `sizeof` of the stored element, so the
-  estimate cannot drift from the buffers. With `sizeof(contact::PlateSide) == 8`, `sizeof(SidesAtFace) == 20`,
-  `sizeof(FilledVelocity) == 24` (`static_assert`ed in Task 4): per face `GridFromParticles` 61 B, snapshot
-  before forces 67 B, after pressure 115 B (67 B without `filled_from_solved`); per cell `24 + 8 I` B. Per extra
-  set and cell block: 59,856 + 512 I bytes (48,336 + 512 I for a set no solve writes). The design's 48,576 and
-  40,416 count packed bytes; the hand-over reports the difference.
 
 ## Before you start
 
-On `rebuild` already: Foundation (all of `base/` listed in `shared-interface.md` section (a): `Vec3`, `Mat3`,
-`math::*` including `TreeSum`, `Buffer`, `PerParticleVelocity`, `memory_count.h`, `RunOn`, `CheckCanRunOn`), the
-gate, the method paper with `figure_style.typ` and `pseudocode.typ`; then the contact, grid and particles modules
-with their section 3 names (`contact::PlateSide`, `SolidSide`, `SolidVelocitySample`,
-`ComputeSolidVelocitySample`, `FindSolidSide`, `Solid`, `ToSolid`; `grid::StaggeredGrid`, `GridTables`,
-`FaceValues`, `CellValues`, `ApplyGridVersion`, `ReadValues`, `WriteValues`, `FindNearbyFaces`,
-`ComputeNearbyFaceWeights`, both `ComputeFaceWeight`, `NearbyFaceSums`, `ToNearbyFaceSums`, `FindCellsNearFace`,
-`BuildFaceSearch`, `FindNextFace`, `kMinPivotShare`, `BorderWidth`; `particles::ParticlesTry`,
-`BuildFieldsToRead`, `CheckGrouping`, `GroupParticlesByBlock`, `AddParticles`, `kCarriesFittedChange`,
-`kHasOwnMotion`). Read how contact dispatches one operation to its CPU and GPU files
-(`native/fluidity/contact/move_particles.h`, `move_particles_cpu.cc`, `move_particles_gpu.h`,
-`move_particles_gpu.cu`, `move_particles_steps.h`) and copy that shape for every operation here: the private GPU
-header, how a CPU-only build answers `RunOn::kGpu`. **Amended 2026-11-14 (Foundation as built):** Foundation as built
-provides `base/run_on_call.h` (`RunOnCallStatus`, `ComputeLaunchSize`), `base/gpu_launch.cuh`, the sums
-(`SumBuffers`) and the stable order and grouping (`OrderBuffers`), each in one form taking its buffers, `base/test_support.h` (library
-`fluidity_base_test_support`) and `fluidity_add_test_library`; read `AGENTS.md` "Structure" (the two halves, the
-private GPU headers, working buffers) before the first task.
+On branch `rebuild` in `/Users/tychota/Documents/Code/openSource/FluidiTy-rebuild`: Foundation, contact, grid and
+particles are built (particles complete at `cd569b97`, plus the fix commits of the ledger). Prove it, in a worktree with
+the Lean project (`--speed full` runs the proof step):
 
-Proof: from the worktree `/Users/tychota/Documents/Code/openSource/FluidiTy-rebuild`, run
-`uv run python tools/check_commit.py`. Expected: seven `PASS` lines (format, rules, cpu debug, cpu release, tidy,
-paper, cuda). If any fails, stop: transfer does not start
-on a red branch.
+```bash
+cd /Users/tychota/Documents/Code/openSource/FluidiTy-rebuild && uv run python tools/check_commit.py --speed full
+```
+
+Expected: exit code 0. Built names this plan consumes are in `src/fluidity/{particles,grid,contact,base}/*.h`,
+`base/testing/base_support.h` (`fluidity_base_testing`) and `particles/testing/particles_support.h`
+(`fluidity_particles_test_support`).
 
 ## Review Focus
 
-1. **A particle exactly on a cell's low side or on a face plane.** The face-side weight
-   (`grid::ComputeFaceWeight(tables, face, position, cell, sums)`) must equal the particle-side weight bit for bit,
-   or mass appears or vanishes. Pinned in Task 9: `ParticlesToGrid, ParticleOnCellBoundary_ConservesMass`.
-2. **An uncounted material holding bad values** (a third plate side, values of 1e30) must not even be read,
-   neither by the checks of pass 1 nor by the face visit. Pinned in Task 17:
-   `MaterialSets, ParticleOfSetANeverAddsToSetB`.
-3. **Rank loss at every radius with ties.** Coplanar sources fall to `kNearestSource`; two sources at the same
-   distance go to the lower `FacePlaceIndex`, whatever the search order. Pinned in Task 11:
-   `SaveGridBeforeForces, CoplanarSources_CopiesNearest` (its two nearest sources are equidistant).
-4. **A fill whose sources lie in another range.** The snapshot stages read source faces up to 4 cell widths
-   away; a range cut through the sources must give the same bytes. Pinned in Task 11:
-   `SaveGridBeforeForces, SplitIntoTwoRanges_SameBytes`.
-5. **A stage handed the output of a failed or older stage.** `step_try == 0` or a different `step_try` must give
-   `kWrongStageOrder`, never stale values. Pinned in Task 14: `GridToParticles, AfterFailedSnapshot_IsWrongStageOrder`.
+1. **A particle exactly on a cell side, a face plane or a size step:** the face-side weight must equal the particle-side
+   weight bit for bit. Pinned: Task 16 `ParticleOnCellBoundary_ConservesMass`.
+2. **An uncounted material holding bad values** must not be read by any pass. Pinned: Task 26
+   `ParticleOfSetANeverAddsToSetB`.
+3. **Rank loss at every radius with ties:** equidistant sources go to the lower `FacePlaceIndex`. Pinned: Task 19
+   `CoplanarSources_CopiesNearest`.
+4. **A fill whose sources lie in another range, and a batch whose border is read-only.** Pinned: Task 19
+   `SaveGridBeforeForces, SplitIntoTwoRanges_SameFields`; Task 17 `ParticlesToGrid, SplitIntoTwoRanges_SameFields`.
+5. **A stage handed the output of a failed or older stage.** Pinned: Task 23 `AfterFailedSnapshot_IsWrongStageOrder`.
+6. **The lowest id is not the first in grouped order.** Pinned: Task 11 `LowestIdWins_NotFirstInIndexOrder`.
 
 ---
 
-### Task 1: Method paper section, text, equations and pseudocode
+### Task 0: `ParticlesTry::material_count()`
 
-**Kind:** mechanical
+**Kind:** definition. **Review:** Opus: (1) does a test tell the number of materials from the number holding particles?
+(2) which plausible wrong implementation do the tests accept? **Needs:** none. **Touches:**
+`src/fluidity/particles/particles_try.h`, `particles_try_cpu.cc`, `particles_try.test.cc`.
 
-Load the `typesetting-with-typst` and `typesetting-documents` skills first.
+**Brief:**
+- Design sections: design 04 section 4 "Particles" assumes the accessor; design 03 section 3.3 does not list it, so the
+  coordinator adds `[[nodiscard]] std::size_t material_count() const;` there when this task lands (a planning commit,
+  ledger line): the design reads as built while later tasks run.
+- Consumes, checked: `Particles::material_count()` (`particles.h:97`); how `ParticlesTry::particle_count` reaches its
+  particles (`particles_try_cpu.cc`).
+- Decided: a `const` accessor with the docstring pattern of `particle_count`; `Requires:` the try is not moved from
+  (assert). No GPU half, no new error.
+- Tests, unit, `cpu`: `ParticlesTry, MaterialCount_IsTheMaterialsOfTheParticles` (`BuildSixMaterials()`: 6 with no
+  particle and still 6 after 3 particles are added to material 2 only; a `Particles` of the first two: 2);
+  `MaterialCountAfterCommit_IsUnchanged` (6 on a second try).
+- If the design is wrong: stop BLOCKED with the call that cannot reach the particles.
 
-**Files:**
-- Modify: `docs/method-paper/fluidity-method.typ`, `docs/glossary.md`
+- [ ] Failing tests; implement; gate; commit. Subject: `Let a particles try tell how many materials it has`.
 
-**Interfaces:**
-- Produces labels (design 8): `<sec-transfer>`, `<sec-same-side-weights>`, `<eq:same-side-weights>`,
-  `<sec-particles-to-grid>`, `<eq:face-sums>`, `<proc-particles-to-grid>`, `<sec-grid-snapshots>`,
-  `<eq:own-motion>`, `<sec-filled-faces>`, `<proc-fill-face>`, `<sec-grid-to-particles>`, `<eq:fit>`,
-  `<eq:exact-change>`, `<proc-grid-to-particles>`, `<sec-mix>`, `<eq:mix>`, `<sec-fixed-order>`,
-  `<sec-material-sets>`. Every `Read:` line of later tasks cites one of these.
+### Task 1: Method paper: same-side weights, face sums, snapshots, fits, mixing, order, material sets
 
-- [ ] **Step 1: Write `= Moving velocity between particles and grid <sec-transfer>`** after the particles
-  section, one subsection per label above, from design 5.1 to 5.8, in the decided vocabulary (no `PIC`, `APIC`,
-  `FLIP`, `ghost`, `donor`, `stencil`). Content the reader must find:
-  - `<sec-same-side-weights>`: the three sums `S`, `G`, `mu` and the three per-face values of 5.1; why they hold
-    for incomplete and mixed-size neighbourhoods; `S <= 0` is an error.
-  - `<sec-particles-to-grid>`: the four sums of 5.2 step 3 (`<eq:face-sums>`) and the conservation identities
-    (`sum n = 1`, `sum n rc = 0`, `sum dn = 0`) with the three-line algebra.
-  - `<sec-grid-snapshots>`: why the first snapshot is saved before forces; `<eq:own-motion>`; the free-fall
-    argument of 5.3 with `(1 - own_motion_kept) g step_duration`.
-  - `<sec-grid-to-particles>`: `<eq:fit>` (spread and fitted row, the `mu` correction) and `<eq:exact-change>`;
-    state that the exact change equals a linear field's gradient only where `mu` is constant.
-  - `<sec-mix>`: `<eq:mix>`, the two shares as independent effective values; how `main`'s `0.99 e` and
-    `0.99 e^2` map onto them.
-  - `<sec-fixed-order>`: the order contract of the Global Constraints, with a worked example of two block
-    partials.
-  - `<sec-material-sets>`: one grid velocity per set; per-set order; gas markers out of the liquid's sums.
-  - Notation table rows: `C` fitted_velocity_change, `L` exact_velocity_change, `D` weighted spread, `alpha`
-    own_motion_kept, `beta alpha` own_motion_in_travel. Cite [1] Jiang 2015, [2] Ding 2020, [3] Hu 2018,
-    [4] Fei 2021, [18] Stomakhin 2014 from `references.typ` (numbers as there).
-- [ ] **Step 2: Pseudocode** with `procedure(...)` from `pseudocode.typ`. Step numbers are the contract for the
-  `// Step N:` comments of later tasks:
-  - `<proc-particles-to-grid>`: 1 check inputs; 2 per particle and axis, the three sums; 3 per face, the
-    ordered visit and the four sums; 4 value kind and velocity (design 5.2).
-  - `<proc-fill-face>`: 1 source faces; 2 fit at radii 2, 3, 4; 3 nearest source, solid velocity, or failure;
-    4 solid correction (design 5.4).
-  - `<proc-grid-to-particles>`: 1 check inputs; 2 nearby faces and weights over all faces; 3 read each face's
-    value directly or filled, in both snapshots (5.4, 5.5); 4 weighted means, spread, exact change; 5 solve
-    the spread (Cholesky, cell-width units); 6 `mu` correction of both velocities; 7 grid-only reason and own
-    motion (design 5.6).
-- [ ] **Step 3: Glossary.** Add rows for the words this section introduces that are not yet in
-  `docs/glossary.md`: material set, source face, filled face (fill), own motion, weight sum, sides reaching,
-  grid-only reason, before forces, after pressure. "Never say" column from design 9 (ghost, donor,
-  continuation, deposit, gather, stencil, energy blend).
-- [ ] **Step 4: Run** `typst compile docs/method-paper/fluidity-method.typ out/paper/fluidity-method.pdf`.
-  Expected: exit 0, no warning. Read the new pages. Run the gate.
-- [ ] **Step 5: Commit.** Subject: `Describe how velocity moves between particles and grid`.
+**Kind:** numerics. **Review:** Opus: (1) does each step of the three procedures match design 5.2, 5.4, 5.6? (2)
+recompute the worked two-partial sum and the free-fall argument by hand; (3) which wrong reading of the pseudocode would
+a newcomer make? **Needs:** none. **Touches:** `docs/method-paper/fluidity-method.typ`, `docs/glossary.md`.
+
+**Brief:**
+- Design sections: 1, 5.1 to 5.8, 6 (order, border rule), 8, 9, 11.1, 11.3, 11.4.
+- Decided: section `<sec-transfer>` after the particles section, one subsection per design 5.1 to 5.8 and 6, each with
+  the equation and procedure labels design 8 lists, written with `-` (design 8 writes `:`): `<sec-same-side-weights>`,
+  `<sec-particles-to-grid>` (`<proc-particles-to-grid>`: 1 check inputs, 2 per particle and axis the three sums, 3 per
+  face the ordered visit and four sums, 4 value kind and velocity), `<sec-grid-snapshots>` (free fall with `(1 -
+  own_motion_kept) g step_duration`), `<sec-filled-faces>` (`<proc-fill-face>`: 1 source faces, 2 fit at radii 2, 3, 4,
+  3 nearest source, solid velocity or failure, 4 solid correction), `<sec-grid-to-particles>`
+  (`<proc-grid-to-particles>`: 1 check inputs, 2 nearby faces and weights, 3 each face read directly or filled in both
+  snapshots, 4 weighted means, spread, exact change, 5 the grid's spread inverse and the two products, 6 `mu`
+  correction, 7 reason and own motion), `<sec-mix>` (old `0.99 e` and `0.99 e^2` as the two shares),
+  `<sec-fixed-order>` (a worked example of two block partials), `<sec-material-sets>`. Notation rows and citations
+  ([1] Jiang 2015, [2] Ding 2020, [3] Hu 2018, [4] Fei 2021, [18] Stomakhin 2014, from `references.typ`) as design 8.
+  Glossary: material set, source face, filled face, own motion, weight sum, sides reaching, grid-only reason, before
+  forces, after pressure; "never say" from design 9. The text says the exact change equals a linear
+  field's gradient only where `mu` is constant, and that `S <= 0` is an error.
+- Tests: the gate's `paper` step.
+
+- [ ] Write; gate; commit. Subject: `Describe how velocity moves between particles and grid`.
 
 ### Task 2: Method paper figures for transfer
 
-**Kind:** mechanical
-
-Load `drawing-with-cetz` and use `figure_style.typ` (and the grid module's `cell-grid` helper).
-
-**Files:**
-- Create: `docs/method-paper/figures/same_side_weights.typ`, `grid_snapshots.typ`, `filled_face.typ`,
-  `fixed_order.typ`
-- Modify: `docs/method-paper/fluidity-method.typ`
-
-**Interfaces:**
-- Produces `<fig-same-side-weights>`, `<fig-grid-snapshots>`, `<fig-filled-face>`, `<fig-fixed-order>`.
-
-- [ ] **Step 1: Draw** (design 8): one particle beside a plate, its nearby faces on the three face sets, faces
-  across the plate greyed, `mu` as an arrow; a time line of one step with the two snapshots and a falling
-  particle, gravity counted once; one face read across a plate, its sources inside radius 2, the solid normal
-  correction; one face, its source blocks, cells and particles numbered in visit order, two block partials
-  joined. Each figure is referenced from its subsection and its caption states the one thing to see.
-- [ ] **Step 2: Compile and look.** Fix overlaps, clipped labels, inconsistent sizes. Run the gate.
-- [ ] **Step 3: Commit.** Subject: `Draw the transfer figures`.
-
-### Task 3: Errors, settings and material sets
-
-**Kind:** mechanical
-
-**Amended 2026-11-15 (reconcile item 31):** `TransferError` gains `kOutOfMemory` as its twelfth and last value.
-
-**Files:**
-- Create in `native/fluidity/transfer/`: `transfer_error.h`, `transfer_message.h`, `transfer_message.cc`,
-  `transfer_settings.h`, `material_set.h`, `material_set.cc`, `transfer_message_test.cc`, `material_set_test.cc`,
-  `CMakeLists.txt` (or the per-module list the earlier modules use)
-- Modify: the CMake file that lists module folders
-
-**Interfaces:**
-- Produces design 3 exactly: `TransferError` (all twelve values, `kOutOfMemory` last), `TransferFailure`, `ToMessage`, `ToName`,
-  `kMaxSidesAtFace`, `kFillRadiiInCells`, `kFillPivotTolerance`, `TransferSettings`, `MaterialSetKey`,
-  `ToMaterialSetKey`, `CheckMaterialSets`.
-- Plan decision: `TransferFailure` members have defaults (`error = kNone`, `particle_id = 0`,
-  `face = {grid::kNoIndex}`, `axis = Axis::kX`, `magnitude = 0`).
-
-- [ ] **Step 1: Failing tests.**
-
-  ```cpp
-  TEST(TransferError, EveryValue_HasNameAndMessage)   // design 7: ToName lower snake case without k, all twelve
-                                                     // unique ("wrong_material_set"); ToMessage never empty;
-                                                     // static_assert(kOutOfMemory == 11), "out_of_memory"
-  TEST(ToMaterialSetKey, LiquidAndGas_KeyIsLowestCountedAndCount)  // {0,1,1,0}, 4 -> {1, 2}
-  TEST(ToMaterialSetKey, LengthNotMaterialCount_IsBadInput)        // 3 entries, 4 materials; magnitude 3
-  TEST(ToMaterialSetKey, EntryTwo_IsBadInputForThatMaterial)       // {1,2,0}; magnitude 1
-  TEST(ToMaterialSetKey, AllZero_IsBadInput)
-  TEST(CheckMaterialSets, DisjointAndComplete_Succeeds)            // {1,0,0},{0,1,1}
-  TEST(CheckMaterialSets, MaterialInTwoSets_IsBadInputForLowest)   // {1,1,0},{0,1,1} -> magnitude 1
-  TEST(CheckMaterialSets, MaterialInNoSet_IsBadInputForLowest)     // {1,0,0,0},{0,0,1,0} -> magnitude 1
-  ```
-- [ ] **Step 2: Run** the build. Expected: compile error, headers missing.
-- [ ] **Step 3: Implement.** `transfer_error.h` and `transfer_settings.h` are shared (`FLUIDITY_CPU_AND_GPU`,
-  C++20 subset); `transfer_message.h` and `material_set.h` include `base/cpu_only.h` first. Each message says
-  what the user can do. `Read:` lines cite `<sec-material-sets>`.
-- [ ] **Step 4: Run** build, tests, format, rules; then the gate.
-- [ ] **Step 5: Commit.** Subject: `Add transfer errors and material sets`. New names: the list above.
-
-### Task 4: The arrays transfer reads and writes, and their memory estimate entries
-
-**Amended 2026-11-14 (reconcile):** test file named `transfer_memory_estimate_test.cc` (A23).
-
-**Amended 2026-11-14 (A31, reconcile):** `TransferBuffers` (was `TransferScratch`) is built with `material_count` (reconcile item 27); test names say "buffers".
-
-**Amended 2026-11-15 (A58; reconcile item 31):** builders take `RunMemory& run_memory` last; composite estimate rows are split into one row per array (byte totals per block unchanged); out of memory is `kOutOfMemory`; new tests `BuildTransferBuffers, IntoRunMemory_HandsOutExactlyTheEstimate` and `BuildGridSnapshot, RunMemoryOnePieceShort_IsOutOfMemory`.
-
-**Kind:** mechanical
-
-**Files:**
-- Create: `solids_at_faces.h`, `grid_from_particles.h`, `grid_snapshot.h` (types only; functions in Task 11),
-  `cells_from_particles.h` (types only; function in Task 16), `on_processor_views.h`, `transfer_buffers.h`,
-  `transfer_arrays.cc`, `transfer_memory_estimate.h`, `transfer_memory_estimate.cc`, `transfer_arrays_test.cc`,
-  `transfer_memory_estimate_test.cc`
-
-**Interfaces:**
-- Consumes: `grid::BuildFaceValues`, `BuildCellValues`, `BuildBuffer`, `contact::PlateSide`,
-  `contact::SolidVelocitySample`, `MemoryEstimateEntry`.
-- Produces design 3: `SolidsAtFaces`, `FaceValueKind`, `SidesAtFace`, `GridFromParticles`, `GridTime`, `FillKind`,
-  `FilledVelocity`, `GridSnapshot`, `CellsFromParticles`, `SolidsAtFacesOnProcessor`, `GridSnapshotOnProcessor`,
-  `BuildTransferMemoryEstimate`. Plus the plan decisions of the Global Constraints: `TransferBuffers`,
-  `BuildTransferBuffers`, `BuildSolidsAtFaces`, `BuildGridFromParticles`, `FilledFromSolved`, `BuildGridSnapshot`,
-  `BuildCellsFromParticles`, `ToSolidsAtFacesOnProcessor`, `ToGridSnapshotOnProcessor`.
-- Plan decision, members of the two views (pointers on the arrays' `run_on()`, valid for one grid version):
-  `SolidsAtFacesOnProcessor { const std::uint8_t* outside_solid; const contact::PlateSide* side;
-  const contact::SolidVelocitySample* solid_velocity; double time; }`;
-  `GridSnapshotOnProcessor { GridTime time; const double* velocity; const FaceValueKind* value_kind;
-  const std::uint8_t* is_source; const contact::PlateSide* side; const std::uint8_t* outside_solid;
-  const std::array<FilledVelocity, kMaxSidesAtFace>* filled; const std::array<FilledVelocity, kMaxSidesAtFace>*
-  filled_from_solved; }` (last one null when empty).
-
-- [ ] **Step 0: Check `grid::FaceValues` is default-constructible with `max_cell_blocks() == 0`.** If it is not,
-  stop and ask the owner: "empty" in `GridSnapshot::filled_from_solved` needs it, and grid's files are not
-  changed by this plan.
-- [ ] **Step 1: Failing tests.**
-
-  ```cpp
-  TEST(TransferArrays, ElementSizes_AreThePlannedOnes)  // static_assert and EXPECT: PlateSide 8, SidesAtFace 20,
-                                                        // FilledVelocity 24 (GridAtParticle 200: Task 14)
-  TEST(BuildGridFromParticles, OnCpu_BoundToNoGridWithRoom)        // 8 blocks: max_cell_blocks 8, version 0,
-                                                                   // step_try 0
-  TEST(BuildGridSnapshot, NotKept_LeavesFilledFromSolvedEmpty)     // max_cell_blocks() == 0
-  TEST(BuildGridSnapshot, Kept_AllocatesFilledFromSolved)
-  TEST(BuildCellsFromParticles, ThreeIngredients_BufferIsThreePerCellPlace)  // 8 blocks -> 1536 doubles
-  TEST(BuildTransferBuffers, OnCpu_HasTheAskedCounts)              // max_particle_count and material_count
-  TEST(BuildTransferBuffers, ZeroMaterials_IsBadInput)
-  TEST(BuildGridFromParticles, ZeroBlocks_IsBadInput)
-  TEST(BuildTransferMemoryEstimate, OneSetWithSolve_PerBlockIs59856Plus512PerIngredient)
-      // ComputeMemoryBytes over the rows with MemoryCounts{cell_blocks 1, cell_places 64, face_places 240,
-      // particles 0}, ingredient_count 3, material_count 2, sets 1, sets_without_solve 0:
-      // 59856 + 512 * 3 + the given-count rows
-  TEST(BuildTransferMemoryEstimate, SetWithoutSolve_LeavesOutFilledFromSolved)  // 2 sets, 1 without solve:
-      // face-place bytes per block == 2 * (61 + 67 + 67) * 240 + 48 * 240
-  TEST(BuildTransferMemoryEstimate, NearbyFaceSumsBuffersEntry_Is168BytesPerParticle)
-  TEST(BuildTransferBuffers, IntoRunMemory_HandsOutExactlyTheEstimate)  // amended 2026-11-15 (A58): 2 sets (one
-      // without solve), ingredient_count 3, material_count 2, 1,000 particles, 1,000 blocks: a CPU RunMemory of
-      // ComputeRunMemoryBytes(BuildTransferMemoryEstimate(...), counts, kRunOn); BuildTransferBuffers and, per set,
-      // BuildSolidsAtFaces once, BuildGridFromParticles, both BuildGridSnapshot, BuildCellsFromParticles into it:
-      // handed_out_bytes() == reserved_bytes(), exact
-  TEST(BuildGridSnapshot, RunMemoryOnePieceShort_IsOutOfMemory)  // (A58; GTEST_SKIP in debug builds) a 256 B
-      // block, 8 blocks asked: kOutOfMemory, magnitude = the first piece's bytes
-  ```
-- [ ] **Step 2: Run.** Expected: compile error.
-- [ ] **Step 3: Implement.** Rows (all names start `transfer: `; bytes from `sizeof`; `copies` as stated;
-  amended 2026-11-15, A58: each row below that sums several arrays is written as one row per array, named
-  `transfer: <row>: <member>` in member order, e.g. `face sums from particles: mass` (face place, 8, sets); the
-  per-block totals and the tests above are unchanged):
-  face sums from particles (face place, 61, sets, `kOneStepTry`); snapshot before forces (face place, 67, sets);
-  snapshot after pressure (face place, 67, sets); filled from solved sources (face place, 48,
-  `sets - sets_without_solve`); cell sums from particles (cell place, `24 + 8 * ingredient_count`, sets);
-  nearby face sums buffers (particle, 168, 1, `kWholeRun`); material offsets (given count `material_count`, 8,
-  1); status record (given count 1, `sizeof` of the record, 1). `GridAtParticle` has no row here: the step's
-  own rows count it (step design 6.3). Amended 2026-11-15 (reconcile item 31): a builder that gets
-  `kOutOfMemory` (or `kRunMemoryTooSmall`) from the grid or `base/` returns `kOutOfMemory` with `magnitude` = the
-  bytes asked; `kRunOnCallFailed` stays `kRunOnCallFailed` (the earlier plan decision mapping both to
-  `kRunOnCallFailed` is replaced). File headers cite `<sec-transfer>` and give the bytes
-  table.
-- [ ] **Step 4: Run** build, tests, format, rules, gate.
-- [ ] **Step 5: Commit.** Subject: `Add the arrays transfer reads and writes`. New names: every name of the
-  Interfaces list, each with its one-line reason.
-
-### Task 5: Test scenes
-
-**Kind:** integration
-
-**Amended 2026-11-14 (Foundation as built):** the scenes library is made with `fluidity_add_test_library` and links `fluidity_base_test_support`.
-
-**Amended 2026-11-14 (A31):** adds `BuildTransferBuffersFor`, so every test calls the stages' one form with locally built buffers.
-
-**Files:**
-- Create: `native/fluidity/transfer/transfer_test_scenes.h`, `transfer_test_scenes.cc`,
-  `transfer_test_scenes_test.cc`
-- Modify: the transfer `CMakeLists.txt`: `fluidity_add_test_library(fluidity_transfer_test_scenes SOURCES
-  transfer_test_scenes.cc LINKS fluidity_base_test_support)`, named in `LINKS` by every transfer test target from
-  here on; never linked by `fluidity`
-
-**Interfaces:**
-- Consumes: grid, particles and contact section 3 names.
-- Produces, in `namespace fluidity::transfer::test` (every later task uses these exact fixtures):
-  - `kCellWidth = 0.1` (m). `BuildUniformGrid(RunOn)`: one level, origin `{0,0,0}`, biggest width 0.1, active
-    cells with coordinates 0..11 on each axis (12 cells, 3 x 3 x 3 blocks). Interior with complete
-    neighbourhoods: positions in `[0.3, 0.9)` on each axis.
-  - `BuildSizeStepGrid(RunOn)`: biggest width 0.2, two levels; level-0 cells for `x` in `[0, 0.8)`, level-1
-    cells (0.1 m) for `x` in `[0.8, 1.6)`; `y`, `z` in `[0, 0.8)`.
-  - `BuildSlabGrid(RunOn)`: one level, width 0.1, `x`, `y` in `0..11`, `z` coordinate 5 only (one layer).
-  - Solids: `kPlateId = 7`; `PlateAtX(double x)` = `contact::Plate{.center = {x, 0.6, 0.6}, .normal = {1,0,0},
-    .half_thickness = 0.01}`; `PlateAtY(double y)` the same along `{0,1,0}`;
-    `ObliqueFloor()` = `contact::FlatSolid{.point_on_surface = {0.6, 0.6, 0.25}, .normal_out_of_solid =
-    {0.6, 0, 0.8}}`.
-  - `BuildSolidsAtFaces(const grid::StaggeredGrid&, std::span<const contact::Solid>, double elapsed, RunOn)`:
-    for every face, `ComputeSolidVelocitySample(..., elapsed, face position, search_distance = 2 * cell width of the
-    face)`; `outside_solid = 1` unless some solid's `ComputeDistanceToSolid` is `<= 0`; `side` from
-    `FindSolidSide` of the plate (`{kPlateId, side}`, or `{0, kNoPlate}`). Bound to the grid; `time = elapsed`.
-  - `ParticleSpec { std::uint64_t id; Vec3 position; Vec3 velocity; Mat3 fitted_velocity_change; double mass;
-    double rest_volume; contact::PlateSide plate_side; std::uint8_t flags; std::uint32_t material_index; }` and
-    `BuildParticlesTry(RunOn, const grid::StaggeredGrid&, std::span<const ParticleSpec>, std::uint32_t
-    material_count)`: builds `Particles`, a try, adds, groups. Defaults: `rest_volume = mass / 1000`,
-    `flags = kCarriesFittedChange | kHasOwnMotion`, side from the scene's plate if any.
-  - `TransferBuffers BuildTransferBuffersFor(const particles::ParticlesTry&)`: `BuildTransferBuffers` on the
-    try's processor at its total particle limit and `material_count()` (the test fails on an error); every
-    stage call in a test passes one.
-  - `BuildCloud(std::uint64_t seed, int count, Vec3 low, Vec3 high)`: positions from `std::mt19937_64(seed)`,
-    each draw `x` turned into `(x >> 11) * 0x1.0p-53` (portable; no `std::uniform_real_distribution`), ids
-    `1..count`, mass 0.125e-3 kg.
-  - `BuildGridFromParticlesByFunction(grid, solids, function)`: writes a hand-made `GridFromParticles` (velocity,
-    value kind, `sides_reaching`) from a function of (face position, axis), for snapshot tests.
-  - `ReadAllBytes(const GridFromParticles&)`, the same for `GridSnapshot`, `CellsFromParticles`,
-    `Buffer<GridAtParticle>`: CPU copies through `grid::ReadValues` / `ReadBuffer` (test support `ReadAll` for a
-    plain buffer), as one `std::vector<std::byte>` per array, for exact comparisons and for `WriteResultDigest`.
-
-- [ ] **Step 1: Failing tests** (`transfer_test_scenes_test.cc`, label `cpu`): `UniformGrid, Has27Blocks`;
-  `SizeStepGrid, HasTwoLevels`; `BuildSolidsAtFaces, PlateAtX_XFacesOnThePlaneAreInsideTheSolid` (X faces at
-  `x = 0.6`: `outside_solid == 0`; at `0.5` side `kAgainstNormal`, at `0.7` `kAlongNormal`);
-  `BuildCloud, SameSeed_SamePositions`; `BuildParticlesTry, GroupsByCellThenId`.
-- [ ] **Step 2: Run, implement, run.** Expected: five pass.
-- [ ] **Step 3: Gate; commit.** Subject: `Add the scenes the transfer tests share`.
-
-### Task 6: Same-side weights and face sums (shared formulas)
-
-**Kind:** numerics
-
-**Amended 2026-11-14 (Foundation as built):** tests are `cpu` only (no `no_gpu` target); the container's `cuda` step runs them.
-
-**Files:**
-- Create: `native/fluidity/transfer/same_side_weights.h`, `face_sums.h`, `same_side_weights_test.cc`,
-  `face_sums_test.cc`
-
-**Interfaces:**
-- Consumes: `grid::FindNearbyFaces`, `ComputeNearbyFaceWeights`, `ToNearbyFaceSums`, both `ComputeFaceWeight`.
-- Produces (private, `FLUIDITY_CPU_AND_GPU`, plan decisions):
-  - `grid::NearbyFaceMask FindSameSideFaces(const grid::NearbyFaceList& list, const SolidsAtFacesOnProcessor& solids,
-    contact::PlateSide particle_side)`: bit kept when `outside_solid && side == particle_side` (design 5.1).
-  - `struct ParticleSums { grid::NearbyFaceSums axis[3]; }` and `ParticleSums ComputeParticleSums(const
-    grid::GridTables&, Vec3 position, contact::PlateSide side, const SolidsAtFacesOnProcessor&, TransferError*,
-    Axis* failing_axis)`: pass 2; `weight_sum <= 0` on an axis gives `kNoFaceOnSameSide` (axes in X, Y, Z order).
-  - `struct FaceContribution { double mass; double momentum; double force; double weight; }` and
-    `FaceContribution ComputeFaceContribution(const grid::FaceWeight&, Axis, double mass, Vec3 velocity,
-    const Mat3* fitted_velocity_change, const Mat3* internal_force_per_area, double rest_volume)`: the four terms
-    of design 5.2 step 3 (the fitted term only when the pointer is non-null; the force term only with a matrix).
-  - `struct FaceSumsInputs` (the per-material views, counted material list, the per-particle sums in `TransferBuffers`, solids view) and
-    `FaceSums ComputeFaceSums(const grid::GridTables&, grid::FacePlaceIndex, const FaceSumsInputs&, TransferFailure*)`:
-    pass 3 and 4 for one face, in the order of the Global Constraints; `FaceSums` carries mass, momentum, force,
-    weight_sum, velocity, `FaceValueKind`, `SidesAtFace`.
-
-- [ ] **Step 1: Failing tests** (label `cpu`).
-
-  ```cpp
-  TEST(ComputeParticleSums, InteriorParticle_WeightSumIsOneAndMeanZero)   // uniform, {0.53,0.47,0.61}: within 4 eps
-  TEST(ComputeParticleSums, BesidePlate_NormalisedWeightsSumToOne)        // x = 0.57, PlateAtX(0.6): sum n within 4 eps
-  TEST(ComputeParticleSums, BesidePlate_WeightChangesSumToZero)           // sum dn within 16 eps / h
-  TEST(ComputeParticleSums, BesidePlate_CentredOffsetsHaveZeroMean)       // sum n rc within 16 eps h
-  TEST(ComputeParticleSums, WrongSideOfPlate_IsNoFaceOnSameSideOnX)       // side claims kAlongNormal at x = 0.55
-                                                                          // with every face of the list masked
-  TEST(ComputeFaceContribution, NoFittedChange_MomentumIsMassTimesVelocity)
-  TEST(ComputeFaceContribution, InternalForce_IsMinusRestVolumeTimesRowDotWeightChange)  // hand numbers:
-      // rest_volume 2e-3, row x {1,2,3} Pa, dn {4,5,6} 1/m -> force -0.064
-  TEST(ComputeFaceSums, FaceWithOneParticle_EqualsItsContribution)
-  TEST(ComputeFaceSums, ThirdSide_IsTooManySidesAtFace)
-  ```
-- [ ] **Step 2: Run.** Expected: compile error.
-- [ ] **Step 3: Implement.** Transfer does not repeat the grid's arithmetic: it builds the mask and calls the
-  grid. `Read:` `<sec-same-side-weights>`, `<sec-particles-to-grid>`; `// Step N:` follow
-  `<proc-particles-to-grid>`.
-- [ ] **Step 4: Run** build, tests, format, rules, gate.
-- [ ] **Step 5: Commit.** Subject: `Add the same-side weights and the ordered face sum`.
-
-### Task 7: The two fits (shared formulas)
-
-**Kind:** numerics
-
-**Amended 2026-11-14 (Foundation as built):** tests are `cpu` only (no `no_gpu` label).
-
-**Files:**
-- Create: `native/fluidity/transfer/linear_fit.h`, `velocity_fit.h`, `linear_fit_test.cc`, `velocity_fit_test.cc`
-
-**Interfaces:**
-- Produces (private, shared, plan decisions on names):
-  - `inline constexpr int kMaxFitRows = 64;`, `struct LinearFit { double value; Vec3 change; bool has_full_rank; }`
-    and `LinearFit SolveLinearFit(const Vec3* offsets_in_cell_widths, const double* values, int count)`:
-    `velocity ~ c0 + c . offset` by Householder QR with column pivoting; a pivot below `kFillPivotTolerance`
-    times the largest is rank loss. `count > kMaxFitRows` uses the first `kMaxFitRows` rows in the given order
-    (design 2 states up to 36 sources at radius 2; 64 covers radius 4 in uniform cells; the hand-over records it).
-  - `struct SpreadSolve { Vec3 solution; bool is_invertible; }` and `SpreadSolve SolveSpread(const Mat3& spread_in_cell_widths, Vec3 right_side)`:
-    Cholesky; a pivot `<= grid::kMinPivotShare * trace` is not invertible (design 5.6).
-
-- [ ] **Step 1: Failing tests** (label `cpu`).
-
-  ```cpp
-  TEST(SolveLinearFit, ExactLinearData_IsReproduced)              // 12 offsets, value 0.5 + {2,-1,0.5}.offset; 1e-13
-  TEST(SolveLinearFit, CoplanarOffsets_LosesRank)                 // all offsets with z = 0
-  TEST(SolveLinearFit, FourPointsInGeneralPosition_HasFullRank)
-  TEST(SolveLinearFit, RowOrderPermuted_SameValueWithin1e-15)
-  TEST(SolveSpread, CompleteSpread_IsQuarterIdentitySolve)        // spread I/4 -> solution 4 * right_side, exact
-  TEST(SolveSpread, FlatSpread_IsNotInvertible)                    // diag {1/4, 1/4, 1e-14}
-  TEST(SolveSpread, AgreesWithGridFit_OnSlabAndInterior)          // is_invertible == (NearbyFaceWeights::fit == kFull)
-                                                                   // for an interior and a slab particle
-  ```
-- [ ] **Step 2: Run** (compile error), **implement**, **run**. `Read:` `<sec-filled-faces>`, `<eq:fit>`.
-- [ ] **Step 3: Gate; commit.** Subject: `Add the least-squares fill fit and the spread solve`.
-
-### Task 8: Python reference for the two fits
-
-**Kind:** numerics
-
-**Files:**
-- Create: `reference/transfer/least_squares.py`, `reference/transfer/least_squares_test.py`,
-  `native/fluidity/transfer/testdata/least_squares_cases.txt`, `native/fluidity/transfer/least_squares_reference_test.cc`
-- Modify: `pyproject.toml`, `uv.lock` (NumPy in the `dev` group, newest 2.x; pin what resolves),
-  the transfer `CMakeLists.txt` (`FLUIDITY_TRANSFER_TESTDATA_DIR` compile definition for this test; a CTest
-  `reference_transfer_least_squares` running `uv run pytest reference/transfer -q`, label `cpu`)
-
-**Interfaces:**
-- Produces `reference/transfer/least_squares.py` (about 60 lines, design 7): `fill_fit(offsets, values)` and
-  `fitted_change(weights, centred_offsets, values)` through `numpy.linalg.lstsq` (the second on rows scaled by
-  `sqrt(weight)`), in Z-up and the decided vocabulary; `write_cases(path)` writes 40 cases with a fixed seed
-  (`numpy.random.default_rng(20261114)`): 20 non-linear (`value = sin(3 x) + y^2 - z`), 20 nearly rank-deficient
-  (coplanar offsets plus a perturbation of `1e-6` along the normal). One case per line:
-  `kind count offsets... weights... values... expected...`, every number as `float.hex`.
-
-- [ ] **Step 1: Failing tests.** Python: `test_cases_file_is_current` (regenerate into `tmp_path`, compare text
-  with the committed file), `test_fill_fit_reproduces_linear_data`. C++ (label `cpu`):
-  `TEST(SolveLinearFit, MatchesLeastSquaresReference)` and `TEST(SolveSpread, MatchesLeastSquaresReference)`:
-  every case within `1e-9 U` (`U` = largest `|value|` of the case); cases the reference marks rank-deficient by
-  NumPy's rank must lose rank in C++ too.
-- [ ] **Step 2: Run** (fail), **write the reference**, `uv run python reference/transfer/least_squares.py --write
-  native/fluidity/transfer/testdata/least_squares_cases.txt`, **run** both. The rules check scans `.py` files:
-  keep it clean.
-- [ ] **Step 3: Gate; commit.** Subject: `Check the two fits against a NumPy least-squares reference`. Body: the
-  uncertainty it removes (design 7).
-
-### Task 9: `ParticlesToGrid` on the CPU
-
-**Kind:** numerics
-
-**Amended 2026-11-14 (A31):** the stage has one form, taking `TransferBuffers& transfer_buffers` last; tests pass `test::BuildTransferBuffersFor(particles_try)`.
-
-**Amended 2026-11-15 (A65):** particles are sized to their cell (8 per cell, rest volume `(w/2)³`); new row `LinearFieldParticlesSizedToTheirCell_IsReproduced` on the size-step grid.
-
-**Files:**
-- Create: `native/fluidity/transfer/particles_to_grid.h`, `particles_to_grid_cpu.cc`, `particles_to_grid_test.cc`
-
-**Interfaces:**
-- Consumes: Tasks 3 to 6.
-- Produces: design 3 `ParticlesToGridInputs`, `ParticlesToGridResult`, `ParticlesToGrid` (one form, taking
-  `TransferBuffers&`; amended 2026-11-14, A31). Fills every member of `GridFromParticles` for the faces of `inputs.blocks`
-  (`velocity` 0 unless `kFromParticles`), then `material_set`, `grid_version`, `step_try`.
-
-- [ ] **Step 1: Failing tests** (label `cpu`; `settings` default unless stated).
-
-  | Test | Setup | Expected | Tolerance |
-  |---|---|---|---|
-  | `AnyCloud_ConservesMassAndMomentum` | size-step grid, `PlateAtY(0.4)` (centre x 0.8), 200 particles `BuildCloud(1, 200, {0.1,0.1,0.1}, {1.5,0.7,0.7})`, velocities and fitted-change entries in `[-1, 1]` from seed 2 | per axis: sum of face mass = sum of particle mass; sum of face momentum = sum of `m v_a` | `64 eps M` |
-  | `ConstantVelocity_EveryFaceHasIt` | uniform, 400 particles in `[0.2, 1.0)`, all `{1, -2, 3}`, zero fitted change | every `kFromParticles` face velocity equals its axis component | `8 eps U`, `U = sqrt(14)` |
-  | `LinearFieldCompleteNeighbourhood_IsReproduced` | uniform, 8 particles per cell (2 x 2 x 2 at quarter points) in `[0.1, 1.1)`, `v = a + B x`, `a = {1,-2,3}`, `B` rows `{0.5,0.1,-0.2}`, `{0.3,-0.4,0.25}`, `{-0.1,0.2,0.6}`, fitted change `B` | faces with centre in `[0.4, 0.8]`: `(a + B x_f)_axis` | `1e-13 U` |
-  | `LinearFieldParticlesSizedToTheirCell_IsReproduced` (A65) | size-step grid; 8 particles per cell at its cell-eighth centres (`±w/4`), mass `1000 (w/2)^3` (1 kg in 0.2 m cells, 0.125 kg in 0.1 m cells), `rest_volume` `(w/2)^3`; `v`, `a`, `B` as the row above, fitted change `B` | faces with centre `x` in `[0.4, 1.2]`, `y`, `z` in `[0.2, 0.6]`: `(a + B x_f)_axis`; per axis face mass sum = particle mass sum | `1e-13 U`; `64 eps M` |
-  | `InternalForce_AddsUpToZeroPerParticle` | one particle at `{0.53,0.47,0.61}`, symmetric matrix entries in `[-1e3, 1e3]` (seed 3), rest volume `1e-3`; then at `{0.57,0.5,0.5}` with `PlateAtX(0.6)` | per axis, face forces sum to 0 | `64 eps M` |
-  | `CompleteNeighbourhood_ConservesAngularMomentum` | uniform, 50 interior particles, random `v`, `C` (seed 4) | `sum_f x_f x (q_f e_a) = sum_p m_p (x_p x v_p + (h^2/4) sum_a row_a(C_p) x e_a)` | `1e-12 sum_p m_p (|x_p||v_p| + h^2/4 sum |C_p|)` |
-  | `WeightSumThresholds_SetValueKind` | one particle `{0.55,0.55,0.55}`; first run reads the weight sum `w` of X face `(6,5,5)`; second run with `min_weight_sum_at_face = w` | a face with weight sum 0 `kNoValue`; that face `kTooFewParticles`, velocity 0; a face above `w` `kFromParticles` | exact |
-  | `StorageOrderChanged_SameBytes` | the cloud of the first row added in reversed order | `ReadAllBytes` equal | exact |
-  | `SplitIntoTwoRanges_SameBytes` | same cloud; blocks `[0, n/2)` then `[n/2, n)` into one output | equal to one call on `all_blocks()` | exact |
-  | `RunTwice_SameBytes` | same cloud, twice | equal | exact |
-  | `NegativeMass_IsBadInputForLowestId` | ids 12 and 5 with mass `-1` | `kBadInput`, `particle_id 5`, `magnitude -1` | exact |
-  | `NoSameSideFace_IsReportedForLowestId` | ids 9 and 4 at `{0.55,0.6,0.6}` given side `kAlongNormal` of `PlateAtX(0.6)` | `kNoFaceOnSameSide`, id 4, `Axis::kX` | exact |
-  | `ThreeSides_IsTooManySidesForLowestFace` | `PlateAtX(0.6)` particles of both sides plus id 30 with side `{9, kAlongNormal}` beside them | `kTooManySidesAtFace`, the lowest `FacePlaceIndex` reached by three sides, id 30 | exact |
-  | `ParticleOnCellBoundary_ConservesMass` (Review Focus 1) | particles exactly at `x = 0.5`, at `{0.5,0.5,0.5}` and at a face centre `{0.5,0.55,0.55}` | as the first row | `64 eps M` |
-  | `FailedCall_SetsStepTryToZero` | the negative-mass input after a good call | `step_try == 0` | exact |
-  | `MaskOfWrongLength_IsBadInput` | 2 materials, mask `{1}` | `kBadInput`, magnitude 1 | exact |
-  | `OtherGridVersion_IsWrongGridVersion` | `solids_at_start` bound to another version | `kWrongGridVersion` | exact |
-
-  Name each `TEST(ParticlesToGrid, <name>)`.
-- [ ] **Step 2: Run.** Expected: compile error.
-- [ ] **Step 3: Implement** the four passes of `<proc-particles-to-grid>` with `// Step N:` comments. Pass 1 checks
-  in this order: mask, grid versions of inputs, grouping, then per counted particle (ascending id across the
-  set) finite position, velocity, fitted change, `mass >= 0`. Pass 2 writes `ParticleSums` to the `TransferBuffers`. Passes
-  3 and 4 call `ComputeFaceSums` once per face of the range in ascending `FacePlaceIndex`, skipping
-  `kNotAPiece` places. Result counts are integer sums. Plain single-thread loops (threads are allowed later, one
-  writer per face).
-- [ ] **Step 4: Run** build, tests (both macOS presets), format, rules, gate.
-- [ ] **Step 5: Commit.** Subject: `Move particle velocity to grid faces on the CPU`. New names: `ParticlesToGrid`,
-  `ParticlesToGridInputs`, `ParticlesToGridResult`.
-
-### Task 10: `ParticlesToGrid` on the GPU
-
-**Kind:** device
-
-**Amended 2026-11-14 (Foundation as built):** two-halves pattern: private `particles_to_grid_gpu.h` returning `RunOnCallStatus`, kernels as thin loops over `particles_to_grid_steps.h`, a `cpu` launch-order test, digests.
-
-**Files:**
-- Create: `particles_to_grid_gpu.h` (private), `particles_to_grid_gpu.cu`, `particles_to_grid_steps.h` (shared,
-  private), `particles_to_grid_steps_test.cc` (label `cpu`), `particles_to_grid_gpu_test.cc` (label `gpu`),
-  `particles_to_grid_no_gpu_test.cc` (label `no_gpu`)
-- Modify: `particles_to_grid_cpu.cc` (dispatch under `#if defined(FLUIDITY_HAS_GPU)`, contact's shape), the
-  transfer `CMakeLists.txt` (`fluidity_add_headers(particles_to_grid_steps.h)`,
-  `fluidity_add_gpu_sources(particles_to_grid_gpu.cu)`, the three tests with `LINKS fluidity_base_test_support
-  fluidity_transfer_test_scenes`)
-
-**Interfaces:**
-- Consumes: `ComputeParticleSums`, `ComputeFaceSums`, `TransferBuffers`; `ComputeLaunchSize`, `ApplyGpuFunction`,
-  `CheckGpuWork`, `ToBufferError`, `ReadBuffer`.
-- Produces: the `RunOnCallStatus ParticlesToGridOnGpu(...)` GPU half (private, plain pointers and the
-  on-processor views) and, in `particles_to_grid_steps.h` (plan decision, `FLUIDITY_CPU_AND_GPU`):
-  `std::uint64_t ToTransferFailureKey(int pass, std::uint64_t id_or_face)` (`(pass << 56) | id_or_face`),
-  `std::uint64_t ApplyParticleSumsAt(...)` (pass 2 for one counted particle: writes its `ParticleSums` to the
-  `TransferBuffers`, returns its failure key or `kNoFailureKey`) and `std::uint64_t ApplyFaceSumsAt(...)` (passes 3 and 4 for
-  one face place of the range: writes its outputs, returns its failure key). The `RunOn::kGpu` path of
-  `ParticlesToGrid`.
-
-- [ ] **Step 1: Failing tests.**
-
-  ```cpp
-  // particles_to_grid_steps_test.cc, label cpu: the main evidence until the hardware run
-  TEST(ParticlesToGridSteps, EveryThreadBlockAndThread_SameBytesAsCpu)
-      // every Task 9 scene: ApplyParticleSumsAt, then ApplyFaceSumsAt, run for every thread block and thread of
-      // ComputeLaunchSize(count), in launch order and in reverse, on CPU arrays, the failure key reduced with a
-      // plain minimum: ReadAllBytes equal to the CPU stage's, and the same failure on the failing scenes
-  // particles_to_grid_no_gpu_test.cc, label no_gpu
-  TEST(ParticlesToGrid, GpuWithoutAGpu_IsRunOnCallFailed)
-  // particles_to_grid_gpu_test.cc, label gpu (compiled here, run by the owner)
-  TEST(ParticlesToGrid, OnGpu_MatchesCpuOnEveryTaskNineScene)   // tolerances of the Global Constraints
-  TEST(ParticlesToGrid, OnGpuRunTwice_SameBytes)
-  TEST(ParticlesToGrid, OnGpuStorageOrderChanged_SameBytes)
-  TEST(ParticlesToGrid, OnGpuSplitIntoTwoRanges_SameBytes)
-  TEST(ParticlesToGrid, OnGpuNegativeMass_ReportsTheCpuFailure)   // same error, id 5
-  ```
-  Every `gpu` test passes the GPU `GridFromParticles` bytes (`ReadAllBytes`) and the result to
-  `WriteResultDigest`. The CPU-versus-GPU comparison uses `CheckWithinTolerance` (the CPU value the reference)
-  with the Global Constraints' tolerances; the `_SameBytes` tests compare GPU runs with each other.
-- [ ] **Step 2: Implement.** The counted material indexes are read from the host mask before launch and passed
-  as a short ascending list. One kernel over counted particles for pass 2 (`ApplyParticleSumsAt`); one kernel over
-  the range's face places for passes 3 and 4 (`ApplyFaceSumsAt`); each a grid-stride loop launched with
-  `ApplyGpuFunction(..., ComputeLaunchSize(count), ...)`. The first failure: integer `atomicMin` of the returned
-  key, then `CheckGpuWork` and one read of the status record. No floating-point atomics. Nothing is copied to the
-  CPU but the status record. A status other than `kDone` goes through `ToBufferError` and the stage's mapping.
-- [ ] **Step 3: Run** the gate. Expected: `PASS cuda` (compiled; the `cpu` steps test and the `no_gpu` test pass in
-  the container).
-- [ ] **Step 4: Commit.** Subject: `Move particle velocity to grid faces on the GPU`. Body: `CUDA: compiled, not run`;
-  private names `ParticlesToGridOnGpu`, `ToTransferFailureKey`, `ApplyParticleSumsAt`, `ApplyFaceSumsAt`.
-
-### Task 11: Filled faces and `SaveGridBeforeForces` on the CPU
-
-**Amended 2026-11-15 (A64):** `kFromGridOnlyRegion` is not a source kind in the first version (Task L1 adds it).
-
-**Kind:** numerics
-
-**Amended 2026-11-14 (A31):** the stage has one form, taking `TransferBuffers& transfer_buffers` last; tests pass `test::BuildTransferBuffersFor(particles_try)`.
-
-**Files:**
-- Create: `fill_face.h`, `filled_velocity.h`, `grid_snapshot_cpu.cc`, `grid_snapshot_test.cc`
-- Modify: `grid_snapshot.h` (functions)
-
-**Interfaces:**
-- Consumes: `SolveLinearFit`, `grid::BuildFaceSearch`, `FindNextFace`, `GridSnapshotOnProcessor`.
-- Produces: design 3 `SaveGridInputs`, `SaveGridBeforeForces` (one form, taking `TransferBuffers&`; amended
-  2026-11-14, A31), `FilledVelocityInputs`, `ComputeFilledVelocity`. Private (`fill_face.h`, shared): `FilledVelocity ComputeFill(const grid::GridTables&,
-  const GridSnapshotOnProcessor&, const SolidsAtFacesOnProcessor&, grid::FacePlaceIndex, contact::PlateSide,
-  const std::uint8_t* was_solved, TransferError*)` (`was_solved` null: every source counts), which
-  `ComputeFilledVelocity` calls with null.
-- Plan decisions: radii are in widths of the filled face's cell (`ComputeCellWidth` of its block's level);
-  "nearest" uses the distance between face positions, ties to the lower `FacePlaceIndex`; step 4's other axes
-  are fitted from the faces of those axes around the face position, by the same search and fit.
-
-- [ ] **Step 1: Failing tests** (`TEST(SaveGridBeforeForces, ...)`; inputs from
-  `BuildGridFromParticlesByFunction` on the uniform grid with `PlateAtX(0.6)` unless stated).
-
-  | Test | Setup | Expected | Tolerance |
-  |---|---|---|---|
-  | `LinearFieldAcrossPlate_FillIsExact` | side A (`x < 0.6`) X faces `0.5 + {2,-1,0.5}.x`, side B faces `1e30`; faces near the plate reached by both sides | `filled[A]` of every B-side face reached by A is `0.5 + {2,-1,0.5}.x_f`, kind `kFitted` | `1e-11 U` |
-  | `CoplanarSources_CopiesNearest` (Review Focus 3) | only faces with `z = 0.55` are sources; the two nearest sources of the tested face are at equal distance | `kNearestSource`, value of the lower `FacePlaceIndex` of the two | exact |
-  | `NoSourceButSolid_UsesSolidVelocity` | no source within 4 widths; `ObliqueFloor()` at the face with solid velocity `{0.1, 0, 0}` | `kSolidVelocity`, value 0.1 on an X face | exact |
-  | `Nothing_IsFaceCannotBeFilled` | no source, no solid | `kFaceCannotBeFilled`, that `face` | exact |
-  | `SourcesAtThreeWidths_FitsAtSecondRadius` | linear field on sources only at distances in `(2, 3]` widths | `kFitted`, value of the field | kind exact, `1e-11 U` |
-  | `TooFewParticlesFace_IsNotASource` | one source-distance face `kTooFewParticles` with velocity `1e30` | `is_source == 0` there; filled values unchanged from a run without it | exact |
-  | `SplitIntoTwoRanges_SameBytes` (Review Focus 4) | cut between blocks so a fill's sources lie in the other range | equal to one call | exact |
-  | `OutputOfAnotherSet_IsWrongMaterialSet` | `grid_from_particles.material_set` of mask `{0,1}`, mask `{1,0}` | `kWrongMaterialSet` | exact |
-
-  And `TEST(ComputeFilledVelocity, MatchesTheSavedFill)`: for every saved `filled[s]` of the first row, equal bytes.
-- [ ] **Step 2: Run** (compile error), **implement** `<proc-fill-face>` steps 1 to 4 with `// Step N:`. Copy
-  `velocity`, `value_kind`; `is_source` 1 for `kFromParticles`, `kFromSolve` (amended 2026-11-15, A64:
-  `kFromGridOnlyRegion` is added by the later group L1); `side` and
-  `outside_solid` from `inputs.solids`; for each face and each side in `sides_reaching`, `kNotNeeded` when the
-  side reads the face directly (design 5.4 first paragraph), otherwise the fill. Port from `git show
-  main:native/src/liquid_boundary_transfer_3d.cc` lines 186-307 (`ContinueComponent`, `FillVelocity`) and
-  `main:native/include/fluidity/base/liquid_boundary_transfer_math_3d.h` lines 34-144 (QR), rotated to Z-up.
-- [ ] **Step 3: Run** build, tests, format, rules, gate.
-- [ ] **Step 4: Commit.** Subject: `Save the grid before forces with its filled faces`.
-
-### Task 12: `SaveGridAfterPressure` on the CPU
-
-**Kind:** numerics
-
-**Amended 2026-11-15 (A64):** the `kFromGridOnlyRegion` rule and its test `GridOnlyRegionFace_IsASourceAndKeepsItsKind` move to the later group (Task L1).
-
-**Amended 2026-11-14 (A31):** the stage has one form, taking `TransferBuffers& transfer_buffers` last; tests pass `test::BuildTransferBuffersFor(particles_try)`.
-
-**Files:**
-- Modify: `grid_snapshot.h`, `grid_snapshot_cpu.cc`, `grid_snapshot_test.cc`
-
-**Interfaces:**
-- Produces: design 3 `SaveGridAfterPressure` (one form, taking `TransferBuffers&`; amended 2026-11-14, A31).
-- Rules (design 5.5): `velocity` from `velocity_after_pressure`; a `kNoValue` face with `was_solved` becomes
-  `kFromSolve`; other kinds kept; `is_source` as before forces. `filled` uses every
-  source, for particles outside solved cells (spray). Plan decision, because this function receives no
-  `cell_was_solved`: when `was_solved` is not null, `filled_from_solved[s]` is computed for every face and side in
-  `sides_reaching`, as `kNotNeeded` where the face has `was_solved`, otherwise by `ComputeFill(..., was_solved)`,
-  which accepts only sources with `was_solved`. The design's "kept only for faces touching a solved cell" is then a
-  memory optimisation not taken (the array is allocated for every face anyway). Null `was_solved` leaves
-  `filled_from_solved` empty. `GridSnapshot::time = kAfterPressure`; sides and solid samples from `inputs.solids`
-  at the end pose.
-
-- [ ] **Step 1: Failing tests.**
-
-  | Test | Setup | Expected | Tolerance |
-  |---|---|---|---|
-  | `SaveGridAfterPressure, ObliqueSolid_NoMotionThroughIt` (it needs both snapshots) | uniform grid, `ObliqueFloor()`, liquid faces of the constant field `w = {1, 0.5, -2}`; solid velocity `{0.1,0,0}` at time 0 and `{0,0,0.3}` at `step_duration = 0.01`; both snapshots | every filled X and Z face at a solid of its side: `w_a - ((w - s) . n) n_a` with each snapshot's own `s` | `1e-12 U` |
-  | `SaveGridAfterPressure, NoSolveForSet_EveryUsableFaceRead` | `was_solved` and `cell_was_solved` null; a `1e30` face that a solve would not have written | `filled_from_solved` empty, no `kFromSolve`, kinds and fills equal the before-forces snapshot of the same input | exact |
-  | `SaveGridAfterPressure, SolvedNoValueFace_IsFromSolve` | one `kNoValue` face with `was_solved` | `kFromSolve`, `is_source 1` | exact |
-  | `SaveGridAfterPressure, BeforeForcesSnapshotPassed_IsWrongStageOrder` | output built with `GridTime::kBeforeForces` | `kWrongStageOrder` | exact |
-- [ ] **Step 2: Run, implement, run.** `Read:` `<sec-grid-snapshots>`, `<sec-filled-faces>`.
-- [ ] **Step 3: Gate; commit.** Subject: `Save the grid after pressure, filled from solved faces`.
-
-### Task 13: Both snapshots on the GPU
-
-**Kind:** device
-
-**Amended 2026-11-14 (Foundation as built):** two-halves pattern: private `grid_snapshot_gpu.h` returning `RunOnCallStatus`, the per-face-and-side body in `grid_snapshot_steps.h`, a `cpu` launch-order test, digests.
-
-**Files:**
-- Create: `grid_snapshot_gpu.h` (private), `grid_snapshot_gpu.cu`, `grid_snapshot_steps.h` (shared, private:
-  `std::uint64_t ApplyFillAt(...)`, one face place and side: copies the face's values, writes `ComputeFill`'s result,
-  returns the failure key from `ToTransferFailureKey`), `grid_snapshot_steps_test.cc` (label `cpu`),
-  `grid_snapshot_gpu_test.cc`, `grid_snapshot_no_gpu_test.cc`
-- Modify: `grid_snapshot_cpu.cc` (dispatch under `#if defined(FLUIDITY_HAS_GPU)`), the transfer `CMakeLists.txt`
-
-- [ ] **Step 1: Failing tests.** `cpu` (the main evidence until the hardware run):
-  `TEST(GridSnapshotSteps, EveryThreadBlockAndThread_SameBytesAsCpu)`: every Task 11 and Task 12 scene,
-  `ApplyFillAt` for every thread block and thread of `ComputeLaunchSize(face places x kMaxSidesAtFace)`, in launch
-  order and in reverse, on CPU arrays: `ReadAllBytes` and the failure equal the CPU stage's.
-  `no_gpu`: `TEST(SaveGridBeforeForces, GpuWithoutAGpu_IsRunOnCallFailed)`,
-  `TEST(SaveGridAfterPressure, GpuWithoutAGpu_IsRunOnCallFailed)`. `gpu`:
-  `TEST(SaveGridBeforeForces, OnGpu_MatchesCpuOnEveryTaskElevenScene)`,
-  `TEST(SaveGridAfterPressure, OnGpu_MatchesCpuOnEveryTaskTwelveScene)`, `TEST(SaveGridBeforeForces,
-  OnGpuRunTwice_SameBytes)`, `TEST(SaveGridBeforeForces, OnGpuSplitIntoTwoRanges_SameBytes)`. Every `gpu` test
-  passes the GPU snapshot bytes to `WriteResultDigest`; CPU-versus-GPU values through `CheckWithinTolerance`.
-- [ ] **Step 2: Implement.** One grid-stride kernel over face places and sides calling `ApplyFillAt`, launched with
-  `ApplyGpuFunction`; the search walk runs inside the thread (`grid::FaceSearch` is a fixed-size struct). Failure
-  key `(pass << 56) | face index`, reduced by integer `atomicMin`.
-- [ ] **Step 3: Gate; commit.** Subject: `Save both grid snapshots on the GPU`. Body: `CUDA: compiled, not run`.
-
-### Task 14: `GridToParticles` on the CPU
-
-**Kind:** numerics
-
-**Amended 2026-11-14 (A31):** the stage has one form, taking `TransferBuffers& transfer_buffers` last; tests pass `test::BuildTransferBuffersFor(particles_try)`.
-
-**Files:**
-- Create: `grid_at_particle.h`, `grid_to_particles.h`, `grid_to_particles_cpu.cc`, `grid_to_particles_test.cc`
-
-**Interfaces:**
-- Consumes: `SolveSpread`, both snapshot views, grid's weights with `grid::ToMaskOfAll`.
-- Produces: design 3 `GridOnlyReason`, `kGridOnlyReasonCount`, `GridAtParticle`, `GridToParticlesInputs`,
-  `GridToParticlesResult`, `GridToParticles` (one form, taking `TransferBuffers&`; amended 2026-11-14, A31). Private
-  shared
-  `GridAtParticle ComputeGridAtParticle(const grid::GridTables&, const GridSnapshotOnProcessor& before, const
-  GridSnapshotOnProcessor& after, const std::uint8_t* cell_was_solved, Vec3 position, contact::PlateSide side,
-  Vec3 velocity, std::uint8_t flags, TransferError*)`.
-- Rules (design 5.6): per axis, all faces of the nearby list (`ToMaskOfAll`); a face's value is the snapshot's
-  `velocity` when read directly, else `filled[i]` of the particle's side (after pressure: `filled_from_solved`
-  for a particle whose cell has `cell_was_solved` and a face without `was_solved`). Cholesky in units of the
-  particle's cell width. Reasons in the order of the enum. Without a reason `own_motion = v -` (before-forces
-  velocity at the particle).
-
-- [ ] **Step 1: Failing tests** (`TEST(GridToParticles, ...)`; snapshots saved from hand-made face sums).
-
-  | Test | Setup | Expected | Tolerance |
-  |---|---|---|---|
-  | `LinearField_VelocityAndFitExact` | four cases: uniform interior; size-step grid at `x = 0.85`; uniform at `x = 0.04` (domain side); `PlateAtX(0.6)` at `x = 0.57` with fill; field `a + B x` of Task 9 on every face and side | `grid_velocity_at_particle = a + B x_p`; `fitted_velocity_change = B` | `1e-12 U`; `1e-10 U / h` |
-  | `ExactChange_IsDerivativeOfInterpolant` | field `u_x = x^2`, other axes 0, the four cases | `exact_velocity_change` row x equals the central difference (step `1e-6 h`) of `sum n_f u_f` computed in the test from grid's weights; in the size-step case `fitted` differs from `exact` by more than `1e-3 U / h` | `1e-6 U / h` |
-  | `SameSnapshots_ParticleVelocityComesBack` | after = before, 200 interior particles | `grid_velocity_at_particle + own_motion = v_p` | `8 eps U` |
-  | `FreeFall_GainsGravityOnceForAnyKeptShare` | 300 interior particles at `{0.3,-0.2,0.1}`, zero fitted change; `ParticlesToGrid`, before-forces snapshot, add `0.01 * -9.81` to every `kFromParticles` Z face, after-pressure snapshot (`was_solved` null); then `MixParticleVelocity` with kept 0, 0.5, 1 and travel 0 | change of `for_next_step` is `{0, 0, -0.0981}`; a control with the first snapshot saved after the force gains `(1 - kept) * -0.0981` (design 5.3) | `1e-12 * 0.0981` |
-  | `EachReason_IsReportedAndCounted` | one particle each: `kHasOwnMotion` off; beside a `kTooFewParticles` face; beside a `kNearestSource` fill before forces; the same after pressure only; in `BuildSlabGrid` | reasons `kNewParticle` .. `kSpreadNotInvertible`, `own_motion` zero, `carries_fitted_change` false, `particle_count_by_reason` 1 each plus the rest `kNone` | exact |
-  | `ParticleInSolvedCell_ReadsSolvedFacesOnly` | an unsolved face with `1e30` next to a solved cell, particle in the solved cell | result equal to the run with that face set to the field | `1e-12 U` |
-  | `SetMask_WritesOnlyCountedMaterials` | three materials, mask `{1,0,1}`, buffer 1 filled with byte `0xA5` | buffer 1 unchanged; counts only of materials 0 and 2 | exact |
-  | `AfterFailedSnapshot_IsWrongStageOrder` (Review Focus 5) | `after_pressure.step_try = 0`; then snapshots of tries 1 and 2 | `kWrongStageOrder` both | exact |
-  | `GridAtParticle, Size_Is200Bytes` (plan-added) | `static_assert(sizeof(GridAtParticle) == 200)` | the step design's 6.3 row | exact |
-
-- [ ] **Step 2: Run** (compile error), **implement** `<proc-grid-to-particles>` steps 1 to 7. Port from
-  `main:native/src/mac_gather_3d_internal.h` lines 35-67 (sums), `main:native/src/liquid_boundary_transfer_3d.cc`
-  lines 518-651 (`GatherCore`) and the `mu` correction of `main:native/src/graded_mac_transfer_3d.cc` lines
-  524-560; never the `4 / cell_width` factor.
-- [ ] **Step 3: Run** build, tests, format, rules, gate.
-- [ ] **Step 4: Commit.** Subject: `Move grid velocity back to particles on the CPU`.
-
-### Task 15: `GridToParticles` on the GPU, and `MixParticleVelocity`
-
-**Kind:** device
-
-**Amended 2026-11-14 (Foundation as built):** two-halves pattern: private `grid_to_particles_gpu.h` returning `RunOnCallStatus`, the per-particle body in `grid_to_particles_steps.h`, a `cpu` launch-order test, digests; the mix test is `cpu` only.
-
-**Files:**
-- Create: `grid_to_particles_gpu.h` (private), `grid_to_particles_gpu.cu`, `grid_to_particles_steps.h` (shared,
-  private: `std::uint64_t ApplyGridAtParticleAt(...)`, one counted particle: writes `ComputeGridAtParticle`'s
-  result, returns the failure key; `GridOnlyReason` of the result is what the kernel counts),
-  `grid_to_particles_steps_test.cc` (label `cpu`), `grid_to_particles_gpu_test.cc`,
-  `grid_to_particles_no_gpu_test.cc`, `mix_particle_velocity.h`, `mix_particle_velocity_test.cc`
-- Modify: `grid_to_particles_cpu.cc` (dispatch under `#if defined(FLUIDITY_HAS_GPU)`), the transfer
-  `CMakeLists.txt`
-
-**Interfaces:**
-- Produces: the GPU path; design 3 `MixInputs`, `MixResult`, `MixParticleVelocity` (formula, design 5.7).
-
-- [ ] **Step 1: Failing tests.**
-
-  ```cpp
-  // grid_to_particles_steps_test.cc, label cpu: the main evidence until the hardware run
-  TEST(GridToParticlesSteps, EveryThreadBlockAndThread_SameBytesAsCpu)   // every Task 14 scene; launch order and
-                                                             // reverse; GridAtParticle bytes, reason counts and
-                                                             // failure equal the CPU stage's
-  // mix_particle_velocity_test.cc, label cpu
-  TEST(MixParticleVelocity, Example_MatchesHandNumbers)      // grid {1,0,0}, own {0.2,0,0}, kept 0.5, travel 0.25:
-                                                             // for_next_step {1.1,0,0}, for_this_step {1.05,0,0},
-                                                             // exact; also static_assert
-  TEST(MixParticleVelocity, Reason_GivesGridVelocityAndFlag) // reason kNewParticle: both grid, used_grid_only
-  TEST(MixParticleVelocity, TravelShareIndependentOfKept)    // kept 0, travel 1: for_this_step = grid + own
-  // grid_to_particles_no_gpu_test.cc
-  TEST(GridToParticles, GpuWithoutAGpu_IsRunOnCallFailed)
-  // grid_to_particles_gpu_test.cc, label gpu
-  TEST(GridToParticles, OnGpu_MatchesCpuOnEveryTaskFourteenScene)
-  TEST(GridToParticles, OnGpuRunTwice_SameBytes)
-  ```
-  Both `gpu` tests pass the GPU `GridAtParticle` bytes and the result to `WriteResultDigest`; CPU-versus-GPU values
-  through `CheckWithinTolerance`.
-- [ ] **Step 2: Implement.** One grid-stride kernel over the particles of counted materials calling
-  `ApplyGridAtParticleAt`, launched with `ApplyGpuFunction`; reason counts as integer `atomicAdd`s in the status
-  record. `Read:` `<sec-mix>`.
-- [ ] **Step 3: Gate; commit.** Subject: `Move grid velocity back to particles on the GPU and mix it`. Body:
-  `CUDA: compiled, not run`; new names `MixInputs`, `MixResult`, `MixParticleVelocity`.
-
-### Task 16: `ComputeCellsFromParticles` on both processors
-
-**Kind:** numerics
-
-**Amended 2026-11-14 (A31):** the stage has one form, taking `TransferBuffers& transfer_buffers` last; tests pass `test::BuildTransferBuffersFor(particles_try)`.
-
-**Amended 2026-11-14 (Foundation as built):** two-halves pattern (private `cells_from_particles_gpu.h`, per-cell body in `cells_from_particles_steps.h`, `cpu` launch-order test); the bit-for-bit GPU test is kept by a deliberate same-bits promise in `cells_from_particles.h`; digests.
-
-**Files:**
-- Create: `cells_from_particles_cpu.cc`, `cells_from_particles_gpu.h` (private), `cells_from_particles_gpu.cu`,
-  `cells_from_particles_steps.h` (shared, private: `std::uint64_t ApplyCellSumsAt(...)`, one cell place: its sums
-  in the order of the Global Constraints, returns its failure key), `cells_from_particles_test.cc`,
-  `cells_from_particles_steps_test.cc` (label `cpu`), `cells_from_particles_gpu_test.cc`,
-  `cells_from_particles_no_gpu_test.cc`
-- Modify: `cells_from_particles.h` (functions), the transfer `CMakeLists.txt`
-
-**Interfaces:**
-- Produces: design 3 `CellsFromParticlesInputs`, `ComputeCellsFromParticles` (one form, taking `TransferBuffers&`; amended
-  2026-11-14, A31),
-  `ComputeMixtureDensity`, `ComputeSensedVolumeRatio`.
-- Plan decisions: `ingredient_volume` is the **current** volume of each ingredient: `fraction * volume_ratio *
-  rest_volume` (fraction 1 for the material's only ingredient), so a cell's row sums to `current_volume`;
-  `ComputeMixtureDensity` is `mass / current_volume`, `ComputeSensedVolumeRatio` is `current_volume /
-  rest_volume`, each 0 when its divisor is 0. A cell with no particle of the set is all zeros.
-- Same-bits promise (deliberate, plan decision): `cells_from_particles.h` states that `ComputeCellsFromParticles`
-  gives the same bits on CPU and GPU unless NaN, because each cell's sums are written by one thread (one CPU loop
-  iteration) with plain `*` and `+` in one fixed order, and both sides are compiled without contraction
-  (`--fmad=false`, `-ffp-contract=off`); the CPU loop and the kernel call the same `ApplyCellSumsAt`.
-
-- [ ] **Step 1: Failing tests.**
-
-  ```cpp
-  TEST(ComputeMixtureDensity, EmptyCell_IsZero)                 // also static_assert
-  TEST(ComputeSensedVolumeRatio, HalfCompressed_IsHalf)         // (0.5e-3, 1e-3) -> 0.5
-  TEST(ComputeCellsFromParticles, TwoIngredients_RowSumsToCurrentVolume)   // within 4 eps of current_volume
-  TEST(ComputeCellsFromParticles, GasMarkersLeftOut_LiquidSumsUnchanged)
-      // design 7: uniform grid, liquid (material 0, 2 ingredients) in z < 0.6, gas markers (material 1) in the
-      // surface cells; mask {1,0}: mass, rest_volume, current_volume, ingredient_volume, both formulas, and
-      // ParticlesToGrid's GridFromParticles bytes equal the run on a try without the markers. Exact.
-  TEST(ComputeCellsFromParticles, SplitIntoTwoRanges_SameBytes)
-  // cells_from_particles_steps_test.cc, label cpu: the main evidence until the hardware run
-  TEST(CellsFromParticlesSteps, EveryThreadBlockAndThread_SameBytesAsCpu)   // the scenes above; launch order and
-                                                                // reverse
-  // cells_from_particles_no_gpu_test.cc, label no_gpu
-  TEST(ComputeCellsFromParticles, GpuWithoutAGpu_IsRunOnCallFailed)
-  // label gpu
-  TEST(ComputeCellsFromParticles, OnGpu_EqualsCpuBitForBit)     // same order, plain adds: CheckSameBitsOrBothNaN
-                                                                // per value (the promise above); bytes to
-                                                                // WriteResultDigest
-  ```
-- [ ] **Step 2: Implement.** Order of the Global Constraints. GPU: one grid-stride kernel over cell places calling
-  `ApplyCellSumsAt`, launched with `ApplyGpuFunction`; a status other than `kDone` goes through `ToBufferError`. `Read:`
-  `<sec-material-sets>`.
-- [ ] **Step 3: Gate; commit.** Subject: `Sum particle amounts per cell for each material set`. Body:
-  `CUDA: compiled, not run`.
-
-### Task 17: Material sets across the four stages, and the proof-of-concept comparison
-
-**Kind:** integration
-
-**Amended 2026-11-14 (Foundation as built):** the two `gpu` tests write result digests of every stage's output.
-
-**Files:**
-- Create: `native/fluidity/transfer/material_sets_test.cc`, `material_sets_gpu_test.cc`,
-  `proof_of_concept_test.cc`, `testdata/proof_of_concept_uniform.txt`, `testdata/proof_of_concept_plate.txt`
-
-**Interfaces:**
-- Consumes: every stage. Produces no library name.
-
-- [ ] **Step 1: Failing tests** (label `cpu`).
-
-  | Test | Setup | Expected |
-  |---|---|---|
-  | `MaterialSets, TwoSetsApart_SameBytesAsSeparateRuns` | uniform grid; set A liquid (material 0) in `[0.1, 0.4)^3`; set B a springy block (material 1) with internal force (symmetric matrix, seed 5) and `PlateAtX(0.9)` side, in `[0.8, 1.1) x [0.1, 0.4)^2`; masks `{1,0}`, `{0,1}`; the four stages and `ComputeCellsFromParticles` per set on the try with both, then on a try holding only A and only B (renumbered from 0); sets run A then B and B then A | identical bytes of `GridFromParticles`, both snapshots, `CellsFromParticles`, `GridAtParticle` and results; keys compared by material, not index. Exact |
-  | `MaterialSets, ParticleOfSetANeverAddsToSetB` (Review Focus 2) | A and B interleaved in the same cells, both sides of `PlateAtX(0.6)`; then A's mass, velocity, fitted change and internal force times `1e30` and a third side `{9, kAlongNormal}` for one A particle | B's `GridFromParticles`, `sides_reaching`, snapshots, `CellsFromParticles` unchanged bytes; B's calls report no error. Exact |
-  | `MaterialSets, BadMaskOrWrongSet_IsReported` | mask too short, an entry 2, all zero; set A's snapshot with set B's mask; `CheckMaterialSets` with material 1 in two sets and material 3 in none | `kBadInput` with the material index; `kWrongMaterialSet`; `kBadInput` magnitude 1. Exact |
-  | `ProofOfConcept, UniformNoPlate_MatchesMain` | 64 particles, inputs read from `proof_of_concept_uniform.txt` (Y-up), rotated to Z-up | per-axis face totals and every particle's outputs within `1e-12 * |value| + 1e-12 * scale` |
-  | `ProofOfConcept, OnePlate_MatchesMain` | `proof_of_concept_plate.txt` | filled values and gather outputs within `1e-9 U` |
-
-  `gpu`: `MaterialSets, OnGpuTwoSetsApart_SameBytesAsSeparateRuns`, `MaterialSets,
-  OnGpuParticleOfSetANeverAddsToSetB` (GPU runs compared with GPU runs; every stage's output bytes to
+**Kind:** mechanical. **Review:** Sonnet, scoped to: each figure shows what design 8 lists; labels resolve; no overlap.
+**Needs:** Task 1. **Touches:** `docs/method-paper/figures/same_side_weights.typ`, `grid_snapshots.typ`,
+`filled_face.typ`, `fixed_order.typ`, `docs/method-paper/fluidity-method.typ`.
+
+**Brief:**
+- Design sections: 8 (figures), 5.1 to 5.4. Load `drawing-with-cetz`; use `figure_style.typ`.
+- Decided: the four figures design 8 lists, `<fig-same-side-weights>`, `<fig-grid-snapshots>`, `<fig-filled-face>`,
+  `<fig-fixed-order>`; each is cited from its subsection and its caption states the one thing to see.
+- Tests: the `paper` step (no page overflow).
+
+- [ ] Draw; compile and look; gate; commit. Subject: `Draw the transfer figures`.
+
+### Task 3: Errors, settings, material sets and the failure mapping
+
+**Kind:** mechanical. **Review:** Sonnet, scoped to: the 13 values and order, the `ToName` strings, the key rule, the
+bad-input magnitudes, the asserted size, every line of design 3's mapping table against the test's table, that
+`material_index` is dropped, that `kNone` asserts. **Needs:** Task 1. **Touches:**
+`src/fluidity/transfer/transfer_error.h`, `transfer_message.h`, `transfer_message.cc`, `transfer_settings.h`,
+`material_set.h`, `material_set.cc`, `failure_mapping.h`, `transfer_message.test.cc`, `material_set.test.cc`,
+`failure_mapping.test.cc`, `transfer_error.shared.gpu_compile.test.cu`, `transfer/CMakeLists.txt` (new), root
+`CMakeLists.txt` (`add_subdirectory(src/fluidity/transfer)`), `tests/CMakeLists.txt`, `tests/transfer/CMakeLists.txt`
+(new, comment only).
+
+**Brief:**
+- Design sections: 3 (`TransferError`, `TransferFailure`, `ToMessage`, `ToName`, `material_set.h`, `transfer_settings.h`
+  with `kMaxSidesAtFace = 2`, `kFillRadiiInCells{2.0, 3.0, 4.0}`, `kFillPivotTolerance = 1e-10`; the spread's floor is
+  `grid::kMinPivotShare`, never declared again; last paragraph and its mapping table), 5.8, 6 (`failure_mapping.h`),
+  11.17, 11.20.
+- Consumes, checked: `grid::FacePlaceIndex`, `grid::kNoIndex` (`grid/grid_ids.h`), `Axis`; `particles::ParticlesFailure`
+  (`error`, `material_index`, `particle_id`, `magnitude`), `grid::GridFailure` (`error`, `cell`, `magnitude`),
+  `BufferError` (`base/buffer.h`), `RunOnError` (`base/run_on.h`); the pattern of `particles/particles_error.h`.
+- Decided: `transfer_error.h` is shared (no `<expected>`); the rest is CPU only. Plan decision: `TransferFailure`
+  members default to `kNone`, 0, `kNoIndex`, `Axis::kX`, 0, and `static_assert(sizeof(TransferFailure) == 32)` (another
+  size: stop BLOCKED). `kInternalFault`'s message says the fault is in FluidiTy and asks for a report with the scene. No
+  `0.99`, no "energy". `failure_mapping.h`: overloads `ToTransferFailure` of a `ParticlesFailure` (keeps `particle_id`
+  and `magnitude`), a `GridFailure` (drops `cell`, keeps `magnitude` for `kOutOfMemory`), `(BufferError, std::uint64_t
+  bytes_asked)` and `(RunOnError)`; `kNone` is never passed (assert); a value outside every enumerator gives
+  `kInternalFault`.
+- Tests, unit (not the row `BadMaskOrWrongSet_IsReported`, Task 26): `TransferError, EveryValue_HasNameAndMessage` (13
+  names unique; `kOutOfMemory` is value 12; `kWrongMaterialSet` is `wrong_material_set`); `ToMaterialSetKey`:
+  `LiquidAndGas_KeyIsLowestCountedAndCount` ({0,1,1,0}, 4: {1, 2}), `LengthNotMaterialCount_IsBadInput` (3 entries, 4
+  materials: magnitude 3), `EntryTwo_IsBadInput` ({1,2,0}: magnitude 1), `AllZero_IsBadInput`; `CheckMaterialSets`:
+  `DisjointAndComplete_Succeeds`, `MaterialInTwoSets_IsBadInputForLowest` ({1,1,0},{0,1,1}: 1),
+  `MaterialInNoSet_IsBadInputForLowest`; `ToTransferFailure, EveryOtherModuleError_MapsAsSection3` (one hand-written
+  table of every enumerator but `kNone` of the three enums and `RunOnError`; rejects `kSizeMismatch` sent to
+  `kBadInput`, grid `kRunOnCallFailed` sent to `kInternalFault`, `kRunMemoryTooSmall` sent to `kRunOnCallFailed`); a
+  `no_gpu` `gpu_compile` test of the shared headers.
+
+- [ ] Failing tests; implement; gate; commit. Subject: `Add the errors, settings, material sets and failure mapping of
+      transfer`.
+
+### Task 4: folded into Task 3 (the failure mapping; the number stays)
+
+### Task 4a: A grid value that can be made empty, and the grid's Cholesky made public
+
+**Kind:** definition. **Review:** Opus: (1) is the default-made state the moved-from state in every member? (2) does
+any accessor assume a buffer? **Needs:** none. **Touches:** `src/fluidity/grid/grid_values.h`, `grid_values.test.cc`,
+`nearby_face_weights.h` (comment only).
+
+**Brief:**
+- Design sections: design 02 section 3 (Ruling 14: it writes `CellValues() = default;`; the line gains "in code the
+  constructor is on `GridValues`", and a line makes `CholeskyInverse` and `ComputeCholeskyInverse` public).
+- Consumes, checked: `GridValues` (`grid_values.h:64-135`: only a private `explicit GridValues(Buffer<Value>)` and a
+  move constructor today); `CellValues` and `FaceValues` are aliases of `GridValues<Value, kPlacesPerBlock>`
+  (`grid_values.h:138-143`) and inherit its constructors; `Buffer`'s default state and `run_on()` (`base/buffer.h:152`);
+  the `Owns:` list of `nearby_face_weights.h:87-92`.
+- Decided: a public `GridValues() = default;` (the default member initialisers of `grid_version_` and `block_count_`,
+  `grid_values.h:131-133`, give the moved-from state): room 0, `block_count()` 0, `grid_version()` `{0}`, the `run_on()`
+  of a default `Buffer`. Transfer's empty `filled_from_solved` is such a value (Task 5). In `nearby_face_weights.h`,
+  `CholeskyInverse` and `ComputeCholeskyInverse` move from "this header's own functions and the tests of the grid only"
+  to the public `Owns:` list, and the two "For this header's own functions only" comments (`:533`, `:554`) are dropped
+  (comment change; Task 14 calls the inverse the grid uses).
+- Tests, unit: `GridValues, DefaultMade_IsEmptyAndMovable` (design row; a default-made `FaceValues<double>` and
+  `CellValues<double>`: room 0, `block_count()` 0, `grid_version()` `{0}`; a built value moved into one gives the built
+  value's room, binding and contents; a CPU value moved from reads as the default-made one, since `Buffer`'s move keeps
+  `run_on()` and a GPU value would not). Rejects: a default constructor that allocates (room not 0), and a move
+  assignment into an empty value that keeps its old binding.
+
+- [ ] Failing tests; implement; gate; commit. Subject: `Let a grid value be made empty`.
+
+### Task 5: The arrays transfer reads and writes, and their builders
+
+**Kind:** integration. **Review:** Opus: (1) does a failed builder leave its pieces in the `RunMemory` block? (2) are
+the asserted sizes those of the stored elements? (3) which plausible wrong implementation do the tests accept?
+**Needs:** Task 3, Task 4a. **Touches:** `src/fluidity/transfer/solids_at_faces.h`, `grid_from_particles.h`,
+`grid_snapshot.h` (types), `cells_from_particles.h` (types), `grid_at_particle.h` (types), `on_processor_views.h`,
+`transfer_arrays.h`, `transfer_arrays_cpu.cc`, `transfer_arrays.test.cc`, `transfer_arrays.no_gpu.test.cc`,
+`transfer/CMakeLists.txt`.
+
+**Brief:**
+- Design sections: 3 (`SolidsAtFaces`, `FaceValueKind`, `SidesAtFace`, `GridFromParticles`, `GridTime`, `FillKind`,
+  `FilledVelocity`, `GridSnapshot`, `CellsFromParticles`, `GridOnlyReason`, `GridAtParticle`, the builders,
+  `FilledFromSolved`), 5.8 (memory), 6 (GPU layout), 11.15, 11.16.
+- Consumes, checked: `grid::BuildFaceValues`, `BuildCellValues`, `ApplyGridVersion` (`grid/grid_values.h`), the
+  default-made `grid::FaceValues` (Task 4a), `BuildBuffer(RunOn, size, RunMemory&)`, `contact::PlateSide`,
+  `contact::SolidVelocitySample`.
+- Decided: types as design 3; `FillKind` has `kNoSolvedSource` (Ruling 12). `transfer_arrays.h` (CPU only) declares
+  `BuildSolidsAtFaces`, `BuildGridFromParticles`, `BuildGridSnapshot` (taking `FilledFromSolved`),
+  `BuildCellsFromParticles`, `ToSolidsAtFacesOnProcessor` and `ToGridSnapshotOnProcessor`; the unit tests are named
+  after it. Plan decision: `GridOnlyReason`, `kGridOnlyReasonCount` and `GridAtParticle` (types only here; Task 22 adds
+  `ComputeGridAtParticle`) live in the public shared `grid_at_particle.h`, which `grid_to_particles.h` and
+  `mix_particle_velocity.h` include, because the shared `MixParticleVelocity` needs the enum and `grid_to_particles.h`
+  is CPU only. Views `SolidsAtFacesOnProcessor { const std::uint8_t* outside_solid; const contact::PlateSide* side;
+  const contact::SolidVelocitySample* solid_velocity; double time; }` and `GridSnapshotOnProcessor` (the same pointers
+  for the snapshot's arrays, `filled_from_solved` null when empty). Asserted sizes: `PlateSide` 8, `SidesAtFace` 20,
+  `FilledVelocity` 24, `GridAtParticle` 200. An empty `filled_from_solved` is a default-made `grid::FaceValues`.
+- Tests, unit, `cpu`: `TransferArrays, ElementSizes_AreThePlannedOnes`; `BuildGridFromParticles, OnCpu_HasRoomAndNoTry`
+  (8 blocks: room 8, `step_try` 0), `ZeroBlocks_IsBadInput`; `BuildGridSnapshot, NotKept_LeavesFilledFromSolvedEmpty`,
+  `Kept_AllocatesIt`; `BuildCellsFromParticles, ThreeIngredients_HoldThreePerCellPlace` (8 blocks: 1,536 doubles);
+  section 7 `BuildGridSnapshot, RunMemoryOnePieceShort_IsOutOfMemory` (release builds; 256 B block, 8 blocks); `no_gpu`:
+  `BuildGridFromParticles, OnGpuWithoutAGpu_IsRunOnCallFailed`. Rejects: a `filled_from_solved` allocated for
+  `kNotKept`; an element size that differs from the asserted one.
+- If Task 4a has not landed: stop BLOCKED (grid's files are not changed here).
+
+- [ ] Failing tests; implement; gate; commit. Subject: `Add the arrays transfer reads and writes`.
+
+### Task 6: The working buffers and the memory estimate
+
+**Kind:** integration. **Review:** Opus: (1) do the estimate's bytes equal the bytes the builders hand out, entry by
+entry? (2) which plausible wrong implementation do the tests accept? **Needs:** Task 5. **Touches:**
+`src/fluidity/transfer/transfer_buffers.h`, `transfer_buffers_cpu.cc`, `transfer_memory_estimate.h`,
+`transfer_memory_estimate.cc`, `transfer_buffers.test.cc`, `transfer_memory_estimate.test.cc`,
+`transfer/CMakeLists.txt`.
+
+**Brief:**
+- Design sections: 3 (`TransferBuffers`, `BuildTransferBuffers`, `BuildTransferMemoryEstimate`), 5.8 "Memory per extra
+  set", 6 (GPU layout), 11.12 to 11.16.
+- Consumes, checked: `MemoryEstimateEntry`, `ComputeRunMemoryBytes` (`base/memory_count.h`, `run_memory.h`).
+- Decided: `TransferBuffers` holds, one piece each, `3 x grid::NearbyFaceSums` per particle (168 B), one 8 B offset per
+  material and a status record. Plan decision: `TransferStatusRecord { std::uint64_t failure_key;
+  std::array<std::uint64_t, kGridOnlyReasonCount> particle_count_by_reason; std::uint64_t face_count_from_particles;
+  face_count_too_few_particles; }` (72 B). **`sizeof` is the authority (Ruling 15; the figures are design 04 5.8 and
+  6):** one entry per array, named `transfer: <what>: <member>`, bytes from `sizeof`, copies = sets (`filled from solved
+  sources`: sets minus sets without a solve). `GridAtParticle` is the step's entry.
+- Tests, unit, `cpu`: `BuildTransferBuffers, OnCpu_HasTheAskedCounts`, `ZeroMaterials_IsBadInput`,
+  `ZeroParticles_IsBadInput`; `BuildTransferMemoryEstimate, OneSetWithSolve_PerBlockIs59856Plus512PerIngredient` (1
+  block, 64 cell places, 240 face places, I = 3: 59,856 + 1,536), `SetWithoutSolve_LeavesOutFilledFromSolved` (2 sets, 1
+  without: face bytes per block `2 x (61 + 67 + 67) x 240 + 48 x 240`), `NearbyFaceSumsBuffers_Is168BytesPerParticle`;
+  section 7 `BuildTransferBuffers, IntoRunMemory_HandsOutExactlyTheEstimate` (2 sets, one without solve, 3 ingredients,
+  2 materials, 1,000 particles, 1,000 blocks; every builder of Tasks 5 and 6 into one CPU `RunMemory`:
+  `handed_out_bytes() == reserved_bytes()`; report its debug time at hand-in: it zero-fills about 110 MB once).
+  Rejects: packed sizes (52 and 86 B per face).
+
+- [ ] Failing tests; implement; gate; commit. Subject: `Add the transfer working buffers and memory estimate`.
+
+### Task 7: Test scenes
+
+**Kind:** integration. **Review:** Opus: (1) do ids follow add order through add, group and the flag write? (2) does
+each grid have the block count the test says? (3) which plausible wrong implementation do the tests accept? **Needs:**
+Task 0, Task 6. **Touches:** `src/fluidity/transfer/testing/transfer_scenes.h`, `transfer_scenes.cc`,
+`transfer_scenes.test.cc`, `transfer/CMakeLists.txt` (library `fluidity_transfer_test_support`, LINKS
+`fluidity_particles_test_support fluidity_grid_testing fluidity_base_testing`).
+
+**Brief:**
+- Design sections: 3 (contracts common to the stages), 5.1 (`same_side`), 6, 7 (setups).
+- Consumes, checked: `particles::BuildTestParticles`, `SplitMix64`, `ComputeNextUnitDouble`, `kTestSeed`,
+  `kTestGridCellBlocks`, `kTestMaxParticleCount`, `AddParticles`, `GroupParticlesByBlock`, `BuildFieldsToChange`,
+  `grid::BuildTestGrid`, `contact::ToSolid`, `Plate`, `FlatSolid`, `ComputeSolidVelocitySample`,
+  `ComputeDistanceToSolid`.
+- Decided, in `fluidity::transfer` (every later task uses these names):
+  - Grids, each `(RunOn)`, room `kTestGridCellBlocks`: `BuildUniformGrid` (width 0.1, origin 0, cells 0..11 per axis, 27
+    blocks; complete neighbourhoods in `[0.3, 0.9)`), `BuildSizeStepGrid` (biggest width 0.2, two levels; level-0 cells
+    for `x` in `[0, 0.8)`, level-1 (0.1 m) for `x` in `[0.8, 1.6)`; `y`, `z` in `[0, 0.8)`; 9 blocks),
+    `BuildOneLayerGrid` (width 0.1, `x`, `y` cells 0..11, `z` cell 5 only: 3 x 3 x 1 = 9 blocks).
+  - Solids: `kPlateId = 7`; `PlateAtX(x)` a `contact::Solid` from `ToSolid` of a `Plate` at rest, centre `{x, 0.6,
+    0.6}`, normal `{1,0,0}`, half thickness 0.01, large enough to cut the domain; `PlateAtY(y)` centre `{0.8, y, 0.6}`,
+    normal `{0,1,0}`; `ObliqueFloor()` a `FlatSolid` through `{0.6, 0.6, 0.25}`, normal `{0.6, 0, 0.8}`.
+    `ApplySolidsAtFaces(SolidsAtFaces&, grid, std::span<const contact::Solid>, double elapsed)`: per face
+    `ComputeSolidVelocitySample` (search distance twice the face's cell width), `outside_solid` 0 when a solid's
+    `ComputeDistanceToSolid` is at most 0, `side` from `ComputeSolidVelocitySample`'s `side`, `time = elapsed`;
+    `ApplySolidsAtFacesByFunction(..., function(position, axis))` for hand-made sides.
+  - `ParticleSpec { position; velocity; fitted_velocity_change; mass; rest_volume (default mass / 1000); volume_ratio =
+    1; std::optional<ParticleSizeLevel> size_level (default: the level of its cell); plate_side; ingredient_fractions;
+    springy_deformation; flags (default kCarriesFittedChange | kHasOwnMotion); material_index }`;
+    `BuildSceneMaterials(std::span<const SceneMaterialKind>)` (`kLiquidWithPlateSide`, `kPlainLiquid` without
+    `plate_side`, `kMixtureOfThree`, `kSpringySolid`, `kGasMarkers`; ids from 1); `SceneParticles {
+    std::unique_ptr<particles::TestParticles> owner; particles::ParticlesTry particles_try; }` (owner first, so the try
+    dies first) and `BuildSceneParticles(RunOn, grid, specs, materials)`: one `AddParticles` per material, materials
+    ascending, specs in listed order (ids from 1 in that order), then `GroupParticlesByBlock`, then
+    `BuildFieldsToChange(kFlags)`; a material's limit is `kTestMaxParticleCount` or its spec count when larger;
+    `RunOn::kGpu` gives `kRunOnCallFailed` until Task 18. `ApplyVelocityToParticle(scene, grid, id, Vec3)` and
+    `ApplyPositionToParticle(...)` write one value after grouping through `BuildFieldsToChange` over `all_blocks()`.
+  - `BuildCloud(int count, Vec3 low, Vec3 high)`: `low + (high - low) u` from `SplitMix64{kTestSeed}` and
+    `ComputeNextUnitDouble`, x, y, z in turn, mass `0.125e-3` kg, one spec each.
+  - `SceneArrays { std::unique_ptr<RunMemory> run_memory; TransferBuffers transfer_buffers; SolidsAtFaces
+    solids_at_start, solids_at_end; GridFromParticles grid_from_particles; GridSnapshot before_forces, after_pressure;
+    CellsFromParticles cells_from_particles; }` and `BuildSceneArrays(RunOn, const particles::Particles&, grid,
+    ingredient_count, FilledFromSolved)`: a `RunMemory` of the estimate for one set plus the two `SolidsAtFaces`, arrays
+    bound with `grid::ApplyGridVersion`. `BuildGridFromParticlesByFunction(grid, solids, function(position, axis))`: a
+    hand-made `GridFromParticles` (velocity, kind, `sides_reaching`, `step_try` 1) for snapshot tests.
+- Tests, unit, `cpu`: `BuildUniformGrid, Has27Blocks`; `BuildSizeStepGrid, HasTwoLevelsAndNineBlocks`;
+  `BuildOneLayerGrid, Has9Blocks`; `ApplySolidsAtFaces, PlateAtX_XFacesOnThePlaneAreInsideTheSolid` (X faces at 0.6:
+  `outside_solid` 0; at 0.5 `kAgainstNormal`, at 0.7 `kAlongNormal`); `BuildCloud, TwoCalls_SamePositions` (8
+  particles); `BuildSceneParticles, TwoMaterials_IdsFollowAddOrderAndGroupByCellThenId` (6 specs, 2 materials: ids 1..6
+  in add order, ascending inside a cell place); `ApplyVelocityToParticle, AfterGrouping_KeepsTheGrouping`
+  (`CheckGrouping`, limit 0, passes).
+
+- [ ] Failing tests; implement; gate; commit. Subject: `Add the scenes the transfer tests share`.
+
+### Task 8: Field words for the outputs
+
+**Kind:** mechanical. **Review:** Sonnet, scoped to: word counts per type, that padding is never read, that every empty
+slot is read, that places that are not face pieces are skipped. **Needs:** Task 7. **Touches:**
+`src/fluidity/transfer/testing/transfer_scenes.h`, `transfer_scenes.cc`, `transfer_scenes.test.cc`.
+
+**Brief:**
+- Design sections: 3 (the paragraph on "identical" and `ToFieldWords`), 7 row `ToFieldWords,
+  PaddingDiffers_FieldsEqual`, 11.22.
+- Consumes, checked: `particles::ToFieldWords` (`particles_support.h`), `grid::ReadValues`, `FacePieceKind`.
+- Decided: overloads `std::vector<std::uint64_t> ToFieldWords(...)`: `SidesAtFace` (5 words: two sides as plate id and
+  side, then `count`), `FilledVelocity` (4: plate id, side, bits of `velocity`, `kind`), `TransferFailure` (5),
+  `GridAtParticle` (26: 24 double bit patterns, reason, flag), `ParticlesToGridResult`, `GridToParticlesResult`; and,
+  taking the grid and a `grid::CellBlockRange`, `GridFromParticles`, `GridSnapshot` (all `filled` slots),
+  `CellsFromParticles`, `SolidsAtFaces`: every face place (cell place) of the range's blocks in index order, skipping
+  `kNotAPiece`, each member in declaration order, read to the CPU first.
+- Tests, unit: `ToFieldWords, PaddingDiffers_FieldsEqual` (two each of `GridAtParticle`, `SidesAtFace`,
+  `FilledVelocity`, `TransferFailure` with equal fields and padding 0x00 and 0xFF; two `SidesAtFace` and `filled`
+  entries with count 1 and one slot past it written by a stage: equal words including the empty slots; one changed
+  field: different words).
+
+- [ ] Failing tests; implement; gate; commit. Subject: `Compare transfer outputs by field, not by byte`.
+
+### Task 9: `MixParticleVelocity`
+
+**Kind:** mechanical. **Review:** Sonnet, scoped to: the hand numbers, `used_grid_only` for each reason,
+`static_assert`. **Needs:** Task 5. **Touches:** `src/fluidity/transfer/mix_particle_velocity.h`,
+`mix_particle_velocity.test.cc`, `transfer/CMakeLists.txt`.
+
+**Brief:**
+- Design sections: 3 (`MixInputs`, `MixResult`, `MixParticleVelocity`), 5.7.
+- Consumes, checked: `GridOnlyReason` (`grid_at_particle.h`, Task 5), `PerParticleVelocity`
+  (`base/per_particle_velocity.h`).
+- Decided: shared header, `FLUIDITY_CPU_AND_GPU constexpr`; `for_next_step = grid + kept * own`, `for_this_step = grid +
+  travel * own`; a reason other than `kNone` forces both shares to 0 and `used_grid_only` is true exactly then.
+- Tests, unit: `MixParticleVelocity, Example_MatchesHandNumbers` (grid {1,0,0}, own {0.2,0,0}, kept 0.5, travel 0.25:
+  `{1.1,0,0}`, `{1.05,0,0}`, exact, plus `static_assert`); `Reason_GivesGridVelocityAndFlag` (each of the five reasons,
+  shares 1 and 1: both velocities equal grid, flag true); `TravelShareIndependentOfKept` (kept 0, travel 1:
+  `for_this_step = grid + own`, `for_next_step = grid`). Rejects: one share used for both.
+
+- [ ] Failing tests; implement; gate; commit. Subject: `Add the velocity mixing formula`.
+
+### Task 10: Which particles reach a face, and the order of its sum, stated per particle
+
+**Kind:** definition. **Review:** Opus: is the reference independent of the rule (no `FindCellsNearFace`, no
+`cell_begin`) and is the rule complete (size steps both ways, a block side, a particle on a cell's low side, uncounted
+materials)? Which smaller set does each checker accept? **Needs:** Task 7, Task 8. **Touches:**
+`src/fluidity/transfer/testing/face_visit_reference.h`, `face_visit_reference.cc`, `face_visit_reference.test.cc`,
+`transfer/CMakeLists.txt`.
+
+**Brief:**
+- Design sections: 5.2 step 3 with its order paragraph and Invariants, 6 ("Ranges and border"), design 4 "From the grid
+  as built" (gathered where `FindCellAt` puts it; the face form cannot know the mask), 5.8.
+- Consumes, checked: `grid::FindNearbyFaces`, `ComputeNearbyFaceWeights`, `ToMaskOfAll`, `FindCellAt`
+  (`grid/nearby_face_weights.h`, `find_cell_at.h`); `SplitMix64`, `kTestSeed`, `BuildUniformGrid` (Task 7).
+- Decided: `ReferenceParticle { id; material_index; position; plate_side; contribution }`, `FaceVisit { id[];
+  contribution[]; source_block[]; material_index[]; cell_place[]; }`; `BuildFaceVisitReference(const
+  grid::GridTables&, std::span<const ReferenceParticle>, grid::FacePlaceIndex)`: for every counted particle run the
+  readers from the particle
+  (`FindNearbyFaces` at its exact position, the face's axis, `ToMaskOfAll`); it reaches the face when the face is listed
+  with weight above 0; the result is sorted by (block of the particle's cell, material, cell place, id) by one flat
+  `std::sort`. `ComputeOrderedSumReference(const FaceVisit&)`: a plain running sum per source block, then the block sums
+  in block order, no `TreeSum`. `FindFirstFaceVisitDifference(expected, actual_ids)` in words. Plan decision (a number
+  search, so it sits with the reference): `enum class SumOrder { kCellMajorInBlock, kMaterialMajorAcrossFace,
+  kMergedIdInsideOneMaterial, kOnePartialPerBlockAndMaterial, kOneRunningSumAcrossBlocks, kMaterialThenGrouped }` (the
+  orders design 7's `TwoCountedMaterials_...` row must tell apart; the last is the contract) and
+  `ComputeSumInOrder(const FaceVisit&, SumOrder)`. Every material-0 id is below every material-1 id, so an order that
+  merges materials by id is the same as material by material; the old `kMergedIdOrder` is dropped for that reason. Each
+  order in one line (partials are running double sums started at zero; `place` is the cell place; every per-block
+  order adds its block partials in block order, as the contract does):
+  - `kMaterialThenGrouped` (the contract): per block, partial fed material ascending, inside a material (place, id);
+    block partials added in block order.
+  - `kCellMajorInBlock`: per block, key (place, material, id); a place's two materials alternate. Breaks the partial
+    of every block.
+  - `kMaterialMajorAcrossFace`: across the face, key (material, block, place, id); one partial per material over all
+    blocks, then the material partials added. Breaks both the block partials and the material order inside a block.
+  - `kMergedIdInsideOneMaterial`: per block, material ascending, inside a material by id alone (place ignored). Breaks
+    the partial only where ids of one material interleave across its places.
+  - `kOnePartialPerBlockAndMaterial`: per block, one partial per material, the material partials then added. Breaks
+    the running sum inside each block.
+  - `kOneRunningSumAcrossBlocks`: key (block, material, place, id), one running sum for the whole face, no block
+    partials. Same additions as the contract in the same order; breaks only where the second block's start would be
+    added to the first block's sum instead of to its own zero.
+  A face sum is `weight x mass x velocity`, so the search fixes the inputs: mass 1 kg and, by particle in add order (the
+  ids `BuildSceneParticles` gives: 1 to 12, materials ascending, so every material-0 id is below every material-1 id),
+  `velocity.x` = `kTwoCountedMaterialsVelocityX` = `{1e16, 1, -1e16, 1, 1e16, -1e16, 1, 1, 1, 1e16, 1, -1e16}`. A seeded
+  search (`SplitMix64{kTestSeed}`, at most 100,000 trials) over positions on `BuildUniformGrid` for the row's shape (12
+  particles, ids 1 to 6 material 0 and 7 to 12 material 1, two source blocks, and in each block the same two cell places
+  hold particles of both materials;
+  the ids of one material interleave across its places by add order: the higher id in the earlier place) finds a face
+  where the six sums are pairwise different and records the positions, materials and face as
+  `kTwoCountedMaterialsParticles`, `kTwoCountedMaterialsFace`, beside
+  `kTwoCountedMaterialsVelocityX`. None found: stop BLOCKED with the best trial.
+- Tests, unit, hand scenes: uniform grid, a particle at `{0.53, 0.47, 0.61}` reaches the 27 faces of each axis around
+  it; a particle exactly on `x = 0.5` and one `nextafter` below it: lists by hand from the cell `FindCellAt` gives each;
+  size-step grid, particles at `x = 0.75` and `x = 0.85` either side of the size step: lists by hand from the face
+  lattice, face pieces of both sizes; order: ids 4, 2, 9 over two cell places and two blocks give the visit listed by
+  hand. Each checker names the fault for five wrong visits built by hand: touching cells only, cells one size level
+  bigger skipped, a block's particles merged by id, cell-major order, an uncounted material kept;
+  `TwoCountedMaterialsScene_SixOrdersAreDifferent`.
+- If the rule is wrong or incomplete: stop BLOCKED with the grid, the face, the particle and the two sets.
+
+- [ ] Reference, checker and tests; gate; commit. Subject: `State which particles reach a face and in what order`.
+
+### Task 11: Same-side weights, the input check and the per-particle sums
+
+**Kind:** numerics. **Review:** Opus: (1) trace a particle beside `PlateAtX(0.6)` through the mask and show the three
+identities hold; (2) which failure does a call with two bad particles report? (3) which plausible wrong implementation
+do the tests accept? **Needs:** Task 7. **Touches:** `src/fluidity/transfer/same_side_weights.h`,
+`particle_input_check.h`, `same_side_weights.test.cc`, `particle_input_check.test.cc`, `transfer/CMakeLists.txt`.
+
+**Brief:**
+- Design sections: 5.1, 5.2 steps 1 and 2, 3 (common contracts), 6 (shared formula headers), 11.21.
+- Consumes, checked: `grid::FindNearbyFaces`, `NearbyFaceMask`, `ComputeNearbyFaceWeights`, `ToNearbyFaceSums`,
+  `NearbyFaceSums`; `particles::ParticleFields`, `kCarriesFittedChange`; `SolidsAtFacesOnProcessor`.
+- Decided (private, shared, `FLUIDITY_CPU_AND_GPU`): `grid::NearbyFaceMask FindSameSideFaces(const
+  grid::NearbyFaceList&, const SolidsAtFacesOnProcessor&, contact::PlateSide)` (a bit stays when `outside_solid` and the
+  face's side equals the particle's); `ParticleSums { grid::NearbyFaceSums axis[3]; }` and `ParticleSums
+  ComputeParticleSums(const grid::GridTables&, Vec3 position, contact::PlateSide, const SolidsAtFacesOnProcessor&,
+  TransferError*, Axis*)` (weight sum at or below 0 on an axis: `kNoFaceOnSameSide`, axes in X, Y, Z order);
+  `TransferError CheckParticleInput(const particles::ParticleFields&, std::size_t first_index, std::size_t end_index,
+  TransferFailure*)`: per particle position finite, `velocity.for_next_step` finite, the fitted change finite when
+  `kCarriesFittedChange`, `mass >= 0`; `magnitude` is the first offending value (a vector: its first non-finite
+  component). Plan decision, because grouped order is not id order: it reports the failing particle with the lowest id
+  in the range. `ComputeParticleSums` has one impossible state: a position outside the grid, or any grid error from
+  `FindNearbyFaces` or `ComputeNearbyFaceWeights` (a stage checks grouping first, so no input reaches it): result
+  `kInternalFault` (the shared header cannot use `ToTransferFailure`, which is CPU only).
+- Tests, unit, `cpu`: section 7 `CheckParticleInput, BadValues_AreBadInputLowestIdFirst` (hand-made range; mass -1,
+  mass NaN, a non-finite fitted change, velocity, position, each alone, then two bad particles; ids ascending) and
+  `LowestIdWins_NotFirstInIndexOrder` (id 9 at index 0 and id 4 at index 1, both bad: id 4); `ComputeParticleSums`:
+  `InteriorParticle_WeightSumIsOneAndMeanZero` (`{0.53,0.47,0.61}`, 4 eps), `BesidePlate_NormalisedWeightsSumToOne` (x
+  0.57, `PlateAtX(0.6)`, 4 eps), `BesidePlate_WeightChangesSumToZero` (16 eps / h),
+  `BesidePlate_CentredOffsetsHaveZeroMean` (16 eps h), `WrongSideOfPlate_IsNoFaceOnSameSideOnX` (side `kAlongNormal` at
+  x 0.55), `PositionOutsideGrid_IsInternalFault` (private form, `Fails: kInternalFault`);
+  `FindSameSideFaces, MaskKeepsOnlySameSideOutsideTheSolid`. Rejects: a mask that tests the side only; a check
+  that reports the first index.
+
+- [ ] Failing tests; implement; gate; commit. Subject: `Add the same-side weights and the particle input check`.
+
+### Task 12: The ordered face sum
+
+**Kind:** numerics. **Review:** Opus: (1) trace the `TwoCountedMaterials` face through partials and block order; (2)
+does `sides_reaching` record a particle with positive weight and another side? (3) which plausible wrong implementation
+do the tests accept? **Needs:** Task 10, Task 11. **Touches:** `src/fluidity/transfer/face_sums.h`, `face_sums.test.cc`,
+`tests/transfer/face_sums_against_visit_reference.test.cc`, `tests/transfer/CMakeLists.txt`.
+
+**Brief:**
+- Design sections: 5.2 steps 3 and 4 with the order paragraph, 5.8 rule 7, 6, 3 (`SidesAtFace`, `FaceValueKind`).
+- Consumes, checked: `grid::FindCellsNearFace`, `grid::ComputeFaceWeight` (face form), `ToAxis`; Tasks 10, 11.
+- Decided (private, shared): `FaceContribution { mass; momentum; force; weight; }` and `FaceContribution
+  ComputeFaceContribution(const grid::FaceWeight&, Axis, double mass, Vec3 velocity, const Mat3* fitted_velocity_change,
+  const Mat3* internal_force_per_area, double rest_volume)` (the fitted term only with a non-null matrix, the force term
+  only with a matrix); `FaceSumsInputs { const particles::ParticleFields* fields (one per material); counted_count;
+  const std::uint32_t* counted_material_index (ascending); const grid::NearbyFaceSums* particle_sums (index
+  `(material_offset[m] + i) * 3 + axis`); const std::uint64_t* material_offset; SolidsAtFacesOnProcessor solids; const
+  Mat3* const* internal_force_per_area; double min_weight_sum_at_face; }` and `FaceSums ComputeFaceSums(const
+  grid::GridTables&, grid::FacePlaceIndex, const FaceSumsInputs&, TransferFailure*)`: steps 3 and 4 (mass, momentum,
+  force, weight_sum, velocity, kind, `SidesAtFace`; a third side: `kTooManySidesAtFace`).
+- Tests, unit, `cpu`: `ComputeFaceContribution, NoFittedChange_MomentumIsMassTimesVelocity`;
+  `InternalForce_IsMinusRestVolumeTimesRowDotWeightChange` (rest volume 2e-3, row x `{1,2,3}` Pa, change `{4,5,6}` 1/m:
+  -0.064); `ComputeFaceSums, FaceWithOneParticle_EqualsItsContribution`, `ThirdSide_IsTooManySidesAtFace`,
+  `TwoBlockPartials_AreAddedInBlockOrder` (block 0 `{1e16}`, block 1 `{-1e16, 1}`: the contract gives 0, one running sum
+  gives 1, since `-1e16 + 1` rounds to `-1e16`). Functional, `cpu`: `ComputeFaceSums,
+  EveryFace_MatchesTheVisitReference`: `BuildSizeStepGrid` with `PlateAtY(0.4)`, 200 particles `BuildCloud(200,
+  {0.1,0.1,0.1}, {1.5,0.7,0.7})` plus the side and step positions of Task 10's scenes, and the uniform grid with 200
+  particles in `[0.2, 1.0)^3`: every face's mass and momentum equal `ComputeOrderedSumReference` to the bit. Rejects: a
+  visit of the touching cells only; id order across a block.
+
+- [ ] Failing tests; implement; gate; commit. Subject: `Add the ordered face sum shared by both processors`.
+
+### Task 13: The least-squares fill fit and the fitted-change product
+
+**Kind:** numerics. **Review:** Opus: (1) trace one streamed row into the triangle and column pivoting on coplanar
+offsets; (2) why a ratio to the largest pivot, and why the 4x4 triangle gives the pivots of all the rows; (3) which
+plausible wrong implementation do the tests accept (no pivoting, an absolute tolerance, a cap on the sources, the `4 /
+cell_width` factor)? **Needs:** Task 3. **Touches:** `src/fluidity/transfer/linear_fit.h`, `velocity_fit.h`,
+`linear_fit.test.cc`, `velocity_fit.test.cc`, `transfer/CMakeLists.txt`.
+
+**Brief:**
+- Design sections: 5.4 step 2 (the streamed form of Ruling 16), 5.6 (the two products), 2
+  (`liquid_boundary_transfer_math_3d.h:34-144`), 3 (constants).
+- Consumes, checked: `kFillPivotTolerance`, `Vec3`, `Mat3`.
+- Decided (private, shared), no cap on the number of sources: `LinearFitAccumulator { double upper_triangle[4][4];
+  double right_side[4]; }` (20 doubles, zero at the start); `ApplyFitSource(LinearFitAccumulator&, Vec3
+  offset_in_cell_widths, double value)` rotates the row `[1, offset | value]` into the triangle by Givens rotations,
+  column by column; `LinearFit { double value; Vec3 change; bool has_full_rank; }` and `LinearFit SolveLinearFit(const
+  LinearFitAccumulator&)`: a column-pivoted QR of the 4x4 triangle gives the same pivots as one of all the rows (exact
+  arithmetic); a pivot below `kFillPivotTolerance` times the largest is rank loss. An array overload
+  `SolveLinearFit(const Vec3*, const double*, int count)` feeds the sources in order, for tests. `velocity_fit.h`: `Vec3
+  ApplySpreadInverse(const Mat3& inverse_weighted_spread, Vec3 weighted_offset_value_sum)`, the row `spread^-1 (sum n_f
+  u_f rc_f)` of 5.6 used for both snapshots; the spread and its inverse come from the grid
+  (`NearbyFaceWeights::inverse_weighted_spread`, Task 22), never from a second Cholesky (`velocity_fit.h` holds the
+  product only, design 04 6).
+- Tests, unit, `cpu`: `SolveLinearFit`: `ExactLinearData_IsReproduced` (12 offsets, value `0.5 + {2,-1,0.5} . offset`,
+  1e-13), `CoplanarOffsets_LosesRank` (all z = 0), `FourPointsInGeneralPosition_HasFullRank`,
+  `RowOrderPermuted_SameValueWithin1e-15`, `HandValue_TwoOffsetsPerAxis` (offsets plus and minus 1 on each axis, values
+  1, 3, 2, 4, 0, 6: value 8/3, change {-1, -1, -3}), `ManySources_SameAsAllSources` (design row: 125 non-linear sources,
+  the 5^3 offsets strictly inside radius 3 of a uniform grid, then 343 for radius 4, fed to the fit directly, against a
+  dense column-pivoted QR of all rows in the test, 1e-13 U; a version that keeps the first 64 sources differs).
+  `ApplySpreadInverse`: `InverseFourIdentity_ScalesByFour` (exact), `DiagonalInverse_HandProduct` (diag {1, 2, 4}, sum
+  {1, 1, 1}: {1, 2, 4}).
+
+- [ ] Failing tests; implement; gate; commit. Subject: `Add the least-squares fill fit and the fitted-change product`.
+
+### Task 13a: The gate runs the Python reference tests
+
+**Kind:** mechanical. **Review:** Sonnet, scoped to: one pytest process per test file of `reference/` at any depth, the
+unchanged-tools skip counts `reference/`, nothing changes without the folder. **Needs:** none. **Touches:**
+`tools/check_commit.py`, `tools/check_commit_test.py`, `AGENTS.md` (the rules step's text, lines 585-590).
+
+**Brief:**
+- Design sections: none (Ruling 13, owner). Consumes, checked: `tools_test_commands` (`tools/check_commit.py:765`, a
+  flat `glob("*_test.py")` of `tools/` at `:768`), `affects_tools_tests`, `TOOLS_TEST_FOLDERS` (`:192`, the folders
+  whose change counts as an input; the rules step's help text at `:66-75` lists it); the tests around
+  `check_commit_test.py:1236-1327`; `AGENTS.md:585-590` ("the pytest suite of `tools/`", the folders that defeat the
+  quick skip).
+- Decided: the rules step's pytest list also holds one command per `*_test.py` or `test_*.py` file found by `rglob`
+  under `reference/` when that folder exists (run from the repository root; Task 14's file is one folder down, in
+  `reference/transfer/`); `reference` joins `TOOLS_TEST_FOLDERS`, so a changed path under it counts as an input of the
+  tools tests and the unchanged-skip does not hide them; the help text and `AGENTS.md` say so. At quick speed the step
+  is left out while no input changed (`check_commit.py:72-75`); a changed `reference/` file now runs it, which is the
+  third test.
+- Tests: `test_the_rules_step_runs_one_pytest_for_each_reference_test_file` (the first test puts one file in a
+  subfolder, `reference/transfer/x_test.py`, which a flat glob misses), `..._runs_none_without_the_folder`,
+  `test_a_changed_reference_file_defeats_the_unchanged_skip`.
+
+- [ ] Failing tests; implement; gate; commit. Subject: `Run the Python reference tests in the commit gate`.
+
+### Task 14: Python reference for the two fits
+
+**Kind:** numerics. **Review:** Opus: (1) is the reference independent of the hand-written QR and Cholesky? (2) does a
+nearly rank-deficient case discriminate? (3) which plausible wrong implementation do the tests accept? **Needs:** Task
+13, Task 13a, Task 4a. **Touches:** `reference/transfer/least_squares.py`, `reference/transfer/least_squares_test.py`,
+`tests/transfer/data/least_squares_cases.txt`, `tests/transfer/fits_against_least_squares.test.cc`,
+`tests/transfer/CMakeLists.txt`, `pyproject.toml`, `uv.lock`.
+
+**Brief:**
+- Design sections: 7 ("Python reference"), 5.4 step 2, 5.6.
+- Consumes, checked: `grid::ComputeCholeskyInverse` (public from Task 4a, `grid/nearby_face_weights.h`),
+  `SolveLinearFit`, `ApplySpreadInverse` (Task 13).
+- Decided: `fill_fit(offsets, values)` and `fitted_change(weights, centred_offsets, values)` through
+  `numpy.linalg.lstsq` (the second on rows scaled by `sqrt(weight)`), about 60 lines, Z-up. `write_cases(path)` writes
+  40 cases, `numpy.random.default_rng(20261114)`: 20 non-linear (`sin(3 x) + y^2 - z`), 20 nearly rank-deficient
+  (coplanar offsets plus `1e-6` along the normal); 6 of each kind have 65 to 343 sources (Ruling 16); one per line `kind
+  count offsets... weights... values... expected...`, every number `float.hex`. NumPy (newest 2.x that resolves) joins
+  the `dev` group. The gate runs the Python test (Task 13a).
+- Tests: Python `test_cases_file_is_current` (regenerate into `tmp_path`, equal text),
+  `test_fill_fit_reproduces_linear_data`. Functional, `cpu`, 40 cases: `SolveLinearFit, MatchesLeastSquaresReference`
+  (streamed fit, the cases above 64 sources included) and `ApplySpreadInverse, MatchesLeastSquaresReference` (the case's
+  spread inverted by the grid's `ComputeCholeskyInverse`, then the product) within `1e-9 U` (`U` the case's largest
+  `|value|`); a case NumPy ranks deficient must lose rank in C++.
+
+- [ ] Failing tests; write the reference and data; run both; gate; commit. Subject: `Check the two fits against a NumPy
+      least-squares reference`. Body: the uncertainty it removes (design 7).
+
+### Task 15: Which source faces a fill uses, stated per face
+
+**Kind:** definition. **Review:** Opus: is the reference independent of the face search (no `BuildFaceSearch`) and is
+the rule complete (size levels `l - 1`, `l`, `l + 1`, strictly inside the radius, same side, `outside_solid`,
+`is_source`, radii 2, 3, 4)? Which smaller set does each checker accept? **Needs:** Task 7, Task 8. **Touches:**
+`src/fluidity/transfer/testing/fill_sources_reference.h`, `fill_sources_reference.cc`, `fill_sources_reference.test.cc`,
+`transfer/CMakeLists.txt`.
+
+**Brief:**
+- Design sections: 5.4 steps 1 to 3 and `is_source`, 6 ("Ranges and border": the snapshot border is the face search's
+  block set), design 4 "Fills use the face search".
+- Consumes, checked: `grid::ComputeFacePosition`, `ToAxis`, `ToSizeLevel`, `ComputeCellWidth` (`grid/grid_tables.h`).
+- Decided: `SourceFace { face; offset_in_cell_widths }`; `BuildFillSourcesReference(const grid::GridTables&, const
+  SnapshotFacts&, grid::FacePlaceIndex face, contact::PlateSide side, double radius_in_cell_widths)`: loop over every
+  face of the grid; keep it with the axis of `face`, a size level within one of the face's own, `is_source`,
+  `outside_solid`, side equal to `side`, and centre strictly within `radius x width` of the face's centre on each axis
+  (width of the filled face's cell); sorted by `FacePlaceIndex`. `SnapshotFacts` is a plain struct of vectors the test
+  writes. `FindFirstFillSourcesDifference(expected, actual)` in words; `FindNearestSourceReference(sources, face)`:
+  nearest by centre distance, ties to the lower index.
+- Tests, unit, hand scenes: uniform grid, an X face near the centre of `[0.3,0.9)^3`, radius 2 (0.2 m): faces of its
+  axis closer than 0.2 on each axis are 3 along each axis, 27 in all (strict: a face exactly 0.2 away is out); the same
+  with one side-B face removed; size-step grid, an X face at the step `x = 0.8`: sources of both size levels by hand
+  from the face lattice. Each checker names the fault for five wrong sets: inclusive radius, different-side faces kept,
+  `kTooFewParticles` face kept, same-size faces only, only faces of the start's block.
+- If the rule is wrong: stop BLOCKED with the grid, the face, the radius and the two sets.
+
+- [ ] Reference, checker and tests; gate; commit. Subject: `State which faces a filled face reads from`.
+
+### Task 16: `ParticlesToGrid` on the CPU: values
+
+**Kind:** numerics. **Review:** Opus: (1) trace one particle on a block side through passes 2 to 4: is its mass added
+once? (2) recompute `WeightSumThresholds` by hand; (3) which plausible wrong implementation do the tests accept (mean
+instead of normalised weights, the fitted term with the wrong sign, no `mu` correction)? **Needs:** Task 6, Task 7, Task
+12. **Touches:** `src/fluidity/transfer/particles_to_grid.h`, `particles_to_grid_cpu.cc`, `particles_to_grid.test.cc`,
+`tests/transfer/particles_to_grid_values.test.cc`, both `CMakeLists.txt`.
+
+**Brief:**
+- Design sections: 3 (`ParticlesToGridInputs`, `ParticlesToGridResult`, `ParticlesToGrid`, `GridFromParticles`), 5.1,
+  5.2 with Invariants, 6 (CPU loop shape, ranges), 7 (the tests below).
+- Consumes, checked: `BuildFieldsToRead`, `CheckGrouping`, `GroupingSettings`, `ComputeParticleSums`,
+  `CheckParticleInput`, `ComputeFaceSums`, `ToTransferFailure`, `BuildSceneArrays`.
+- Decided: Step 1 checks in this order the mask (5.8), the grid versions of every input array, `BuildFieldsToRead` per
+  counted material, `CheckGrouping` (mapped), then `CheckParticleInput` over the counted materials (lowest id). Step 2
+  writes `ParticleSums` to `TransferBuffers`. Steps 3 and 4 call `ComputeFaceSums` for each face place of the range in
+  ascending `FacePlaceIndex`, skipping `kNotAPiece`; result counts are integer sums; one writer per face. A particle
+  count above `max_particle_count()` or a material count above `material_count()` is `kBadInput`. `Fails:
+  kInternalFault`: a grid error inside `ComputeParticleSums` in step 2 (Task 11), or a failure of another module in
+  step 1 converted by `ToTransferFailure` (Task 3's mapping test); steps 3 and 4 reach cells through
+  `FindCellsNearFace`, so the stage needs no cell of its own and has no `kInternalFault` branch of its own.
+- Tests: section 7 rows with their setups, plus these sizes and plan additions. Unit, `cpu`: `ParticlesToGrid,
+  InternalForce_AddsUpToZeroPerParticle` (a second case at `{0.57,0.5,0.5}` beside `PlateAtX(0.6)`; matrix entries in
+  `[-1e3,1e3]` from `SplitMix64{kTestSeed}`, rest volume 1e-3), `WeightSumThresholds_SetValueKind` (one particle at
+  `{0.55,0.55,0.55}`; X face (6,5,5)), plan-added `ParticleOnCellBoundary_ConservesMass` (Review Focus 1: particles
+  exactly at `x = 0.5`, at `{0.5,0.5,0.5}`, at a face centre `{0.5,0.55,0.55}` and on the size step `x = 0.8`; 64 eps
+  M), `MaskOfWrongLength_IsBadInput`, `OtherGridVersion_IsWrongGridVersion`, `CountAboveBufferLimit_IsBadInput` (the
+  outside-grid state is Task 11's `ComputeParticleSums` test). Functional,
+  `cpu`: `AnyCloud_ConservesMassAndMomentum` (size-step grid, `PlateAtY(0.4)`, `BuildCloud(200, {0.1,0.1,0.1},
+  {1.5,0.7,0.7})`, velocities and fitted entries in `[-1,1]`), `ConstantVelocity_EveryFaceHasIt` (uniform, 400 particles
+  in `[0.2,1.0)^3`, `U = sqrt(14)`), `LinearFieldCompleteNeighbourhood_IsReproduced` (uniform, 4,096 particles, 8 per
+  cell at the centre plus and minus `w/4` in `[0.2,1.0)^3`, `a = {1,-2,3}`, B rows `{0.5,0.1,-0.2}`, `{0.3,-0.4,0.25}`,
+  `{-0.1,0.2,0.6}`; faces with centre in `[0.4,0.8]^3`), `LinearFieldParticlesSizedToTheirCell_IsReproduced` (size-step
+  grid, every cell with centre `x < 1.4`: 448 cells, 3,584 particles; faces with centre `x` in `[0.4,1.2]`, `y`, `z` in
+  `[0.2,0.6]`), `CompleteNeighbourhood_ConservesAngularMomentum` (uniform, 50 interior particles, random `v` and C from
+  the seed). Rejects: a linear-field test on equal-mass particles only.
+
+- [ ] Failing tests; implement `<proc-particles-to-grid>` with `// Step N:` comments; gate; commit. Subject: `Move
+      particle velocity to grid faces on the CPU`. New names: `ParticlesToGrid`, `ParticlesToGridInputs`,
+      `ParticlesToGridResult`.
+
+### Task 17: `ParticlesToGrid` on the CPU: order, failures and batches
+
+**Kind:** integration. **Review:** Opus: (1) does the `TwoCountedMaterials` scene tell the six orders apart? (2) which
+input reaches each failure, and is the lowest id reported? (3) are the batched run's border particles read-only? (4)
+which plausible wrong implementation do the tests accept? **Needs:** Task 16. **Touches:** `particles_to_grid.test.cc`,
+`tests/transfer/particles_to_grid_orders_and_failures.test.cc`, `tests/transfer/particles_to_grid_in_batches.test.cc`,
+`tests/transfer/CMakeLists.txt`.
+
+**Brief:**
+- Design sections: 5.2 (order, passes), 5.8 rules 1 and 4, 6 ("Ranges and border", Ruling 1), 3 (failure contract), 7.
+- Consumes, checked: `grid::BuildRanges`, `BuildRangeWithBorder`, `BuildGridPiece`, `GridPiece::grid()`, `range()`,
+  `block_in_whole_grid()` (`grid/grid_piece.h`), `grid::TakeEmptyGridBuffers` (`grid/testing/grid_support.h`: the
+  `GridBuffers&` `BuildGridPiece` takes), `particles::BuildTry`, `WriteParticleGroups` (`particle_groups.h`),
+  `ApplyVelocityToParticle`, `ApplyPositionToParticle`, `ToFieldWords`, the Task 10 reference.
+- Decided: materials 0 and 1 are `kLiquidWithPlateSide` unless stated; velocity failures write
+  `+infinity` on x; the two bad particles are ids 5 and 12, 12 earlier in grouped order (cell place 0 against 40).
+- Tests: section 7 rows with their setups, plus these. Unit: `NonFiniteVelocity_IsBadInputForLowestId` (`kBadInput`, id
+  5, magnitude +infinity), `NoSameSideFace_IsReportedForLowestId` (ids 9 and 4: `kNoFaceOnSameSide`, id 4, `Axis::kX`),
+  `ThreeSides_IsTooManySidesAtFace` (id 30 with side `{9, kAlongNormal}`: the lowest `FacePlaceIndex` reached by three
+  sides), `ParticleMovedOneUlp_IsParticlesNotGrouped` (one `nextafter` on x after grouping),
+  `NullPlateSide_ReadsAsNoPlate` (hand-made `SolidsAtFaces` by function: faces with `x >= 0.7` carry `{kPlateId,
+  kAlongNormal}`, the rest `{0, kNoPlate}`; particles at `x` 0.5 to 0.62 of a `kPlainLiquid` against the same particles
+  of a `kLiquidWithPlateSide` with explicit `{0, kNoPlate}`: every output field equal and the 0.7 faces not in the sums;
+  a null read as "any side" fails). Functional, `cpu`: `TwoCountedMaterials_SumInMaterialThenGroupedOrder` (the scene
+  Task 10 recorded: `kTwoCountedMaterialsParticles` with `kTwoCountedMaterialsVelocityX`, 1 kg each, and
+  `kTwoCountedMaterialsFace`; the test keeps the self-check that the six `SumOrder` values differ at that face and
+  fails if not), `StorageOrderChanged_SameFields` (scene B adds the cloud in a seeded shuffle of its
+  cells, stable inside each cell: ids differ across cells and agree in order inside each, as design 7's row says),
+  `RunTwice_SameFields`, `SplitIntoTwoRanges_SameFields` (Review Focus 4, Ruling 1: the size-step cloud of 200,
+  `BuildRanges(grid, n)` with n = 5 (two ranges; 1 and 3 give 9 and 3); each range with `BuildRangeWithBorder`, a
+  `GridPiece`, a loaded try (a second `BuildSceneParticles` owner with the same materials) by
+  `WriteParticleGroups(loaded, piece, whole)`, `ParticlesToGrid` on the piece with its range; each face of the range
+  equals the one-piece run through `block_in_whole_grid()`, by `ToFieldWords`).
+- If the design is wrong: stop BLOCKED with the grid, the range and the two field lists.
+
+- [ ] Failing tests; fix what they show in `particles_to_grid_cpu.cc`; gate; commit. Subject: `Test the order, failures
+      and batches of ParticlesToGrid`.
+
+### Task 18: `ParticlesToGrid` on the GPU
+
+**Kind:** device. **Review:** Opus: (1) does each thread write only its own particle or face, and is the first failure
+an integer minimum? (2) how many bytes of stack does the face thread keep, and where is that written? (3) which
+plausible wrong implementation do the tests accept? **Needs:** Task 17. **Touches:** `particles_to_grid_gpu.h`,
+`particles_to_grid_gpu.cu`, `particles_to_grid_steps.h`, `particles_to_grid_cpu.cc`, `particles_to_grid.no_gpu.test.cc`,
+`testing/transfer_scenes.h`, `transfer_scenes.cc`,
+`tests/transfer/particles_to_grid_steps_in_every_thread_order.test.cc`,
+`tests/transfer/particles_to_grid_on_gpu.test.cc`, `tests/transfer/CMakeLists.txt`.
+
+**Brief:**
+- Design sections: 6 (GPU scheme, layout, GPU functions), 3 (failure contract), 7 ("GPU tests").
+- Consumes, checked: `ComputeLaunchSize`, `ApplyGpuFunction`, `CheckGpuWork`, `ToBufferError` (`base/gpu_launch.cuh`,
+  `run_on_call.h`), `ApplyEveryThreadOfLaunch`, `ReadBuffer`; the GPU builder of
+  `tests/particles/grouping_on_gpu.test.cc` (`BuildMaterialsOn`).
+- Decided: one thread per counted particle for step 2 and per face place for steps 3 and 4; the counted material indexes
+  come from the host mask as a short ascending list; the first failure is `atomicMin` of `ToTransferFailureKey(pass,
+  id_or_face)` (`(pass << 56) | id_or_face`; an id or face at or above 2^56 is `kInternalFault`); only the status record
+  comes back. Per-item functions in `particles_to_grid_steps.h`: `ApplyParticleSumsAt`, `ApplyFaceSumsAt`. This task
+  makes the GPU particles builder: `BuildSceneParticles` accepts `RunOn::kGpu` (under `FLUIDITY_HAS_GPU`) as
+  `BuildMaterialsOn` builds GPU particles, writing the flags with the slice-write helper that file uses (if flags cannot
+  be written that way, stop BLOCKED).
+- Tests: functional `cpu`: `ParticlesToGridSteps, EveryThreadBlockAndThread_SameFieldsAsCpu` (the scenes of Tasks 16 and
+  17 and the failing ones; launch order and reverse; failure key reduced by a plain minimum). `no_gpu`:
+  `ParticlesToGrid, GpuWithoutAGpu_IsRunOnCallFailed`. `gpu` (compiled): every scene of Tasks 16 and 17 through
+  `RunOn::kGpu` within design 7's tolerances, `OnGpuRunTwice_SameFields`, `OnGpuStorageOrderChanged_SameFields`,
+  `OnGpuSplitIntoTwoRanges_SameFields`, `OnGpuNonFiniteVelocity_ReportsTheCpuFailure` (`kBadInput`, id 5, as
+  `ToFieldWords` of the `TransferFailure`).
+
+- [ ] Failing tests; implement; gate; commit. Subject: `Move particle velocity to grid faces on the GPU`. Last line
+      `GPU: compiled, not run`.
+
+### Task 19: Filled faces and `SaveGridBeforeForces` on the CPU
+
+**Kind:** numerics. **Review:** Opus: (1) trace one face of the plate scene through steps 1 to 4: which radius fits? (2)
+does a tie go to the lower `FacePlaceIndex` whatever the search order? (3) which plausible wrong implementation do the
+tests accept (a fit from the other side's sources, an inclusive radius)? **Needs:** Task 13, Task 15, Task 16.
+**Touches:** `src/fluidity/transfer/fill_face.h`, `filled_velocity.h`, `grid_snapshot.h`, `grid_snapshot_cpu.cc`,
+`grid_snapshot.test.cc`, `tests/transfer/grid_snapshot_fills.test.cc`, both `CMakeLists.txt`.
+
+**Brief:**
+- Design sections: 3 (`GridSnapshot`, `SaveGridInputs`, `SaveGridBeforeForces`, `ComputeFilledVelocity`), 5.3, 5.4,
+  design 4 "Fills use the face search", 7.
+- Consumes, checked: `grid::BuildFaceSearch`, `FindNextFace`, `SolveLinearFit`, `GridSnapshotOnProcessor`,
+  `BuildGridFromParticlesByFunction`, the Task 15 reference, `grid::FindBorderBlocks`, `BuildGridPiece`,
+  `TakeEmptyGridBuffers`. Port from `git show
+  main:native/src/liquid_boundary_transfer_3d.cc` lines 186-307 and `main:native/include/fluidity/base/
+  liquid_boundary_transfer_math_3d.h` lines 34-144, rotated to Z-up.
+- Decided: private shared `FilledVelocity ComputeFill(const grid::GridTables&, const GridSnapshotOnProcessor&, const
+  SolidsAtFacesOnProcessor&, grid::FacePlaceIndex, contact::PlateSide, const std::uint8_t* was_solved, TransferError*)`
+  (`was_solved` null: every source counts and nothing found is `kFaceCannotBeFilled`; non-null: sources need
+  `was_solved` and nothing found with no solid is `FillKind::kNoSolvedSource`, velocity 0, no error: Ruling 12);
+  `ComputeFilledVelocity` calls it with null. Radii are in widths of the filled face's cell; "nearest" is by centre
+  distance, ties to the lower `FacePlaceIndex`; step 4's other axes are fitted from the faces of those axes around the
+  face by the same search and fit. `is_source` is 1 for `kFromParticles` and `kFromSolve` only. The stage copies
+  `velocity` and `value_kind`, takes `side` and `outside_solid` from `inputs.solids`, and for each face and each side of
+  `sides_reaching` writes `kNotNeeded` (the side reads the face directly) or the fill; every other slot is the empty
+  value. An output of another set: `kWrongMaterialSet`.
+- Tests: section 7 rows with their setups (hand-made `GridFromParticles`, uniform grid, `PlateAtX(0.6)` unless stated),
+  unit, `TEST(SaveGridBeforeForces, ...)`: `LinearFieldAcrossPlate_FillIsExact`, `CoplanarSources_CopiesNearest` (Review
+  Focus 3: the two nearest sources equidistant), `NoSourceButSolid_UsesSolidVelocity` (`ObliqueFloor()`, solid velocity
+  `{0.1,0,0}`), `Nothing_IsFaceCannotBeFilled`, `SourcesAtThreeWidths_FitsAtSecondRadius` (sources at distances in
+  `(2,3]` widths), `TooFewParticlesFace_IsNotASource`, `OutputOfAnotherSet_IsWrongMaterialSet` (masks `{0,1}` and
+  `{1,0}`), `ComputeFilledVelocity, MatchesTheSavedFill`, `ComputeFill, FacePlacePastTheGrid_IsInternalFault` (the
+  private form: `ComputeFill` checks that the place is below `block_count x 240` and its `FacePieceKind` is not
+  `kNotAPiece`, and returns `kInternalFault` for either; the test calls it with a place past the grid and with a
+  `kNotAPiece` place). Unit tests run the stage over the
+  one block of the face under test, so the 50 ms rule holds by construction. Functional, `cpu`:
+  `EveryFill_MatchesTheSourceReference` (the Task 15 scenes: the sources used equal the reference for every filled
+  face), plan-added `SplitIntoTwoRanges_SameFields` (Review Focus 4: `BuildRanges(grid, 3)` on the size-step grid; each
+  piece from `FindBorderBlocks` at `BorderWidth::kFourCellWidths` through `BuildGridPiece`, its `GridFromParticles`
+  copied from the one-piece arrays through `block_in_whole_grid()`; equal to one call).
+
+- [ ] Failing tests; implement `<proc-fill-face>` with `// Step N:`; gate; commit. Subject: `Save the grid before forces
+      with its filled faces`.
+
+### Task 20: `SaveGridAfterPressure` on the CPU
+
+**Kind:** numerics. **Review:** Opus: (1) trace a face with `was_solved`, one without, and a far spray face through
+`filled_from_solved`; (2) which plausible wrong implementation do the tests accept? **Needs:** Task 19. **Touches:**
+`grid_snapshot.h`, `grid_snapshot_cpu.cc`, `grid_snapshot.test.cc`.
+
+**Brief:**
+- Design sections: 3 (`SaveGridAfterPressure`), 5.5 (as changed by Ruling 12), 5.4, 11.3, 7.
+- Consumes, checked: Task 19's `ComputeFill`, `BuildGridSnapshot`.
+- Decided: the stage calls `ComputeFill(..., was_solved)` for each face and side of `sides_reaching` as design 5.5
+  says (Ruling 12; no `cell_was_solved` here), and nothing else new. A far spray face never fails the stage; null
+  `was_solved` leaves `filled_from_solved` empty; a `before_forces` output is `kWrongStageOrder`.
+- Tests, unit (the stage over the one block of the face under test), section 7 rows with their setups:
+  `NoSolveForSet_EveryUsableFaceRead`, `SaveGrid..., ObliqueSolid_NoMotionThroughIt` (both snapshots; solid velocity
+  `{0.1,0,0}` at time 0 and `{0,0,0.3}` at `step_duration = 0.01`),
+  `FaceBeyondSolvedCells_ReachedBySolvedParticle_IsFilled` (the design row: a face touching no solved cell, solved
+  sources within radius 2, an unsolved neighbour at 1e30: `kFitted` from the solved sources only, 1e-12 U), plus
+  plan-added `SolvedNoValueFace_IsFromSolve`, `BeforeForcesSnapshotPassed_IsWrongStageOrder`,
+  `FilledFromSolved_UsesSolvedSourcesOnly` (an unsolved 1e30 face inside the radius changes nothing),
+  `FarSprayFace_IsNoSolvedSourceNotAFailure` (the stage-only half of Task 23's row: no solved face within 4 widths, no
+  solid: success, kind `kNoSolvedSource`, velocity 0), `NoSolvedSourceButSolid_UsesSolidVelocity`. Rejects: a
+  solved-only fill fed by unsolved sources; a stage that fails for a far spray face.
+
+- [ ] Failing tests; implement; gate; commit. Subject: `Save the grid after pressure, filled from solved faces`.
+
+### Task 21: Both snapshots on the GPU
+
+**Kind:** device. **Review:** Opus: (1) does each thread write only its own face and side? (2) how much stack does the
+fill thread keep, and where is it written? (3) which plausible wrong implementation do the tests accept? **Needs:** Task
+20, Task 18. **Touches:** `grid_snapshot_gpu.h`, `grid_snapshot_gpu.cu`, `grid_snapshot_steps.h`,
+`grid_snapshot_cpu.cc`, `grid_snapshot.no_gpu.test.cc`,
+`tests/transfer/grid_snapshot_steps_in_every_thread_order.test.cc`, `tests/transfer/grid_snapshot_on_gpu.test.cc`,
+`tests/transfer/CMakeLists.txt`.
+
+**Brief:**
+- Design sections: 6 (one thread per face for the fills), 3, 7 ("GPU tests").
+- Decided: one grid-stride function over face places and sides calling `ApplyFillAt(...)` (copies the face's values,
+  writes `ComputeFill`'s result, returns the failure key); key `ToTransferFailureKey(pass, face)`, `atomicMin`. Measure
+  the fill function's frame, write it, add a `kDriverStack` entry if above the default.
+- Tests: functional `cpu`: `GridSnapshotSteps, EveryThreadBlockAndThread_SameFieldsAsCpu` (every scene of Tasks 19 and
+  20, `ComputeLaunchSize(face places x kMaxSidesAtFace)`, launch order and reverse). `no_gpu`: `SaveGridBeforeForces,
+  GpuWithoutAGpu_IsRunOnCallFailed`, `SaveGridAfterPressure, GpuWithoutAGpu_IsRunOnCallFailed`. `gpu`:
+  `OnGpu_MatchesCpu` for both stages on every scene, `OnGpuRunTwice_SameFields`, `OnGpuSplitIntoTwoRanges_SameFields`.
+
+- [ ] Failing tests; implement; gate; commit. Subject: `Save both grid snapshots on the GPU`. Last line `GPU: compiled,
+      not run`.
+
+### Task 22: `GridToParticles` on the CPU: values
+
+**Kind:** numerics. **Review:** Opus: (1) trace one particle on the size step through the grid's spread inverse and
+the `mu` correction; (2) recompute `ExactChange_IsDerivativeOfInterpolant` at one point by hand; (3) which plausible
+wrong implementation do the tests accept (the `4 / cell_width` factor, no `mu`, the first snapshot saved after the
+force)? **Needs:** Task 9, Task 20. **Touches:** `src/fluidity/transfer/grid_at_particle.h` (adds the formula),
+`grid_to_particles.h`, `grid_to_particles_cpu.cc`, `grid_to_particles.test.cc`,
+`tests/transfer/grid_to_particles_values.test.cc`, both `CMakeLists.txt`.
+
+**Brief:**
+- Design sections: 3 (`GridToParticlesInputs`, `GridToParticlesResult`, `GridToParticles`), 5.3, 5.6, 5.7, 6, 7. Port
+  from `main:native/src/mac_gather_3d_internal.h` lines 35-67, `liquid_boundary_transfer_3d.cc` lines 518-651 and the
+  `mu` correction of `graded_mac_transfer_3d.cc` lines 524-560; never the `4 / cell_width` factor.
+- Consumes, checked: `ApplySpreadInverse`, `grid::ComputeNearbyFaceWeights`, `NearbyFaceWeights`,
+  `NearbyFaceFit::kFull`, `grid::ToMaskOfAll`, both snapshot views, `MixParticleVelocity`, `BuildFieldsToRead`.
+- Decided: private shared `GridAtParticle ComputeGridAtParticle(const grid::GridTables&, const GridSnapshotOnProcessor&
+  before, const GridSnapshotOnProcessor& after, const std::uint8_t* cell_was_solved, Vec3 position, contact::PlateSide,
+  Vec3 velocity, std::uint8_t flags, TransferError*)`. Per axis all nearby faces (`ToMaskOfAll`); a face's value is the
+  snapshot's `velocity` when read directly, else `filled[side]` (after pressure `filled_from_solved` for a particle
+  whose cell has `cell_was_solved`, on a face without `was_solved`). The fit is the grid's:
+  `ComputeNearbyFaceWeights(..., ToMaskOfAll(list))` per axis, `fit` other than `kFull` is `kSpreadNotInvertible`, the
+  rows are `ApplySpreadInverse` of `inverse_weighted_spread` (the grid solves in cell widths and returns 1/m^2; the rows
+  are in SI). A particle in a solved cell that reads a `kNoSolvedSource` face is `kFaceCannotBeFilled`
+  (Ruling 12). Checks as Task 16 (mask, versions, `BuildFieldsToRead`, `CheckGrouping`, `CheckParticleInput`: one
+  failure order for all stages). Reasons in enum order; with a reason `own_motion`, the fitted change and
+  `carries_fitted_change` are 0, 0, false.
+- Tests: section 7 rows with their setups, plus: unit, `cpu` (over the one block holding the particle under test, for
+  the 50 ms rule): plan-added `GridAtParticleSize_Is200Bytes`,
+  `PrivateForm_PositionOutsideGrid_IsInternalFault` (`ComputeGridAtParticle`); `LinearField_VelocityAndFitExact` and
+  `ExactChange_IsDerivativeOfInterpolant` on the four cases (uniform interior; size-step at `x = 0.85`; uniform at `x =
+  0.04`; `PlateAtX(0.6)` at `x = 0.57` with fill; field `a + B x` of Task 16; central difference step `1e-6 h`).
+  Functional, `cpu`: `SameSnapshots_ParticleVelocityComesBack` (200 interior particles),
+  `FreeFall_GainsGravityOnceForAnyKeptShare` (uniform, 300 particles `BuildCloud(300, {0.3,0.3,0.3}, {0.9,0.9,0.9})`,
+  all velocity `{0.3,-0.2,0.1}`, zero fitted change, `0.01 * -9.81` added to every `kFromParticles` Z face, kept 0, 0.5,
+  1, travel 0; the control that saves the first snapshot after the force gains `(1 - kept) * -0.0981`, so the same test
+  fails for the control).
+
+- [ ] Failing tests; implement `<proc-grid-to-particles>` steps 1 to 7 with `// Step N:`; gate; commit. Subject: `Move
+      grid velocity back to particles on the CPU`.
+
+### Task 23: `GridToParticles` on the CPU: reasons, solved cells, masks and stage order
+
+**Kind:** numerics. **Review:** Opus: (1) is each reason the first that applies, in enum order, with a particle for
+each? (2) which plausible wrong implementation do the tests accept (an uncounted buffer written, a stale snapshot read)?
+**Needs:** Task 22. **Touches:** `grid_to_particles.test.cc`, `grid_to_particles_cpu.cc`.
+
+**Brief:**
+- Design sections: 3 (`GridOnlyReason`, `GridToParticlesResult`), 5.6 (reasons), 5.5 (solved cells), 5.8, 3 (failure
+  contract), 7.
+- Decided: a snapshot with `step_try == 0`, a different `step_try` or another set is `kWrongStageOrder` or
+  `kWrongMaterialSet`; buffers of uncounted materials are never touched.
+- Tests: section 7 rows with their setups, unit, `cpu`: `EachReason_IsReportedAndCounted` (one particle per reason; the
+  slot-only cases on `BuildOneLayerGrid`), `ParticleInSolvedCell_ReadsSolvedFacesOnly`,
+  `SolvedParticleReadsNoSolvedSourceFace_IsFaceCannotBeFilled` (design row: `kFaceCannotBeFilled` with the lowest id,
+  and the same particle moved to an unsolved cell succeeds), `SaveGridAfterPressure,
+  FarSprayFaceWithNoSolid_Succeeds` (design row: the stage succeeds with `kNoSolvedSource` at the face, and
+  `GridToParticles` succeeds for the spray particle in an unsolved cell), `SetMask_WritesOnlyCountedMaterials` (three
+  materials, mask `{1,0,1}`, buffer 1 filled with `0xA5`), and plan-added `AfterFailedSnapshot_IsWrongStageOrder`
+  (Review Focus 5: `after_pressure.step_try = 0`, then snapshots of tries 1 and 2).
+
+- [ ] Failing tests; fix `grid_to_particles_cpu.cc`; gate; commit. Subject: `Report why a particle follows the grid
+      only`.
+
+### Task 24: `GridToParticles` on the GPU
+
+**Kind:** device. **Review:** Opus: (1) does each thread write only its particle, and are the reason counts integer
+sums? (2) how much stack does the particle thread keep? (3) which plausible wrong implementation do the tests accept?
+**Needs:** Task 23, Task 21. **Touches:** `grid_to_particles_gpu.h`, `grid_to_particles_gpu.cu`,
+`grid_to_particles_steps.h`, `grid_to_particles_cpu.cc`, `grid_to_particles.no_gpu.test.cc`,
+`tests/transfer/grid_to_particles_steps_in_every_thread_order.test.cc`,
+`tests/transfer/grid_to_particles_on_gpu.test.cc`, `tests/transfer/CMakeLists.txt`.
+
+**Brief:**
+- Design sections: 6 (one thread per particle), 3, 7 ("GPU tests").
+- Decided: one grid-stride function over the counted materials' particles calling `ApplyGridAtParticleAt(...)` (writes
+  `ComputeGridAtParticle`'s result, returns the failure key); reason counts are integer `atomicAdd`s in the status
+  record. Measure the thread's frame (three axes; lists of 888 B, design 4 "GPU stack") and add the `kDriverStack`
+  entry.
+- Tests: functional `cpu`: `GridToParticlesSteps, EveryThreadBlockAndThread_SameFieldsAsCpu` (every scene of Tasks 22
+  and 23, launch order and reverse). `no_gpu`: `GridToParticles, GpuWithoutAGpu_IsRunOnCallFailed`. `gpu`:
+  `OnGpu_MatchesCpu` on every scene (reasons and counts exact), `OnGpuRunTwice_SameFields`.
+
+- [ ] Failing tests; implement; gate; commit. Subject: `Move grid velocity back to particles on the GPU`. Last line
+      `GPU: compiled, not run`.
+
+### Task 25: `ComputeCellsFromParticles` on both processors
+
+**Kind:** device. **Review:** Opus: (1) is each cell written by one thread in one fixed order by the function the CPU
+loop calls? (2) can a gas marker reach the liquid set's sums? (3) which plausible wrong implementation do the tests
+accept? **Needs:** Task 18, Task 16. **Touches:** `cells_from_particles.h`, `cells_from_particles_cpu.cc`,
+`cells_from_particles_gpu.h`, `cells_from_particles_gpu.cu`, `cells_from_particles_steps.h`,
+`cells_from_particles.test.cc`, `cells_from_particles.no_gpu.test.cc`,
+`tests/transfer/cells_from_particles_steps_in_every_thread_order.test.cc`,
+`tests/transfer/cells_from_particles_with_gas_markers.test.cc`, `tests/transfer/cells_from_particles_on_gpu.test.cc`,
+both `CMakeLists.txt`.
+
+**Brief:**
+- Design sections: 3 (`CellsFromParticles`, `CellsFromParticlesInputs`, `ComputeCellsFromParticles`,
+  `ComputeMixtureDensity`, `ComputeSensedVolumeRatio`), 5.8 rule 7, 5.2 (cell order), 11.9, 7.
+- Decided: Plan decision: `ingredient_volume` is the current volume of each ingredient, `fraction * volume_ratio *
+  rest_volume` (fraction 1 for a one-ingredient material), so a cell's row sums to `current_volume`;
+  `ComputeMixtureDensity = mass / current_volume`, `ComputeSensedVolumeRatio = current_volume / rest_volume`, each 0 for
+  a zero divisor; a cell with no particle of the set is all zeros. Same-bits promise (plan decision, stated in
+  `cells_from_particles.h`): CPU and GPU give the same bits unless NaN, since each cell is one thread's plain `*` and
+  `+` in one order, both sides compiled without contraction and both calling `ApplyCellSumsAt`. Checks as Task 16
+  (`CheckParticleInput` first). `Fails: kInternalFault` as there.
+- Tests: section 7 rows with their setups. Unit, `cpu`: `ComputeMixtureDensity, EmptyCell_IsZero` (also
+  `static_assert`), `ComputeSensedVolumeRatio, HalfCompressed_IsHalf` ((0.5e-3, 1e-3): 0.5), `ComputeCellsFromParticles,
+  TwoIngredients_RowSumsToCurrentVolume` (4 eps), `OneIngredientMaterial_SameAsFractionOne`. Functional, `cpu`:
+  `GasMarkersLeftOut_LiquidSumsUnchanged` (uniform, liquid material 0 of 2 ingredients in `z < 0.6`, 400 particles, gas
+  markers material 1 in the surface cells, 100 particles, mask `{1,0}`), plan-added `SplitIntoTwoRanges_SameFields`, the
+  steps test over every thread (launch order and reverse). `no_gpu`: `GpuWithoutAGpu_IsRunOnCallFailed`. `gpu`:
+  `OnGpu_EqualsCpuBitForBit` (`CheckSameBitsOrBothNaN` per value; field words to `WriteResultDigest`). Plan-added
+  `PrivateForm_PositionOutsideGrid_IsInternalFault` (`ApplyCellSumsAt`). Rejects: `ingredient_volume` taken from the
+  rest volume.
+
+- [ ] Failing tests; implement; gate; commit. Subject: `Sum particle amounts per cell for each material set`. Last line
+      `GPU: compiled, not run`.
+
+### Task 26: The failure contract and the material sets across the stages
+
+**Kind:** integration. **Review:** Opus: (1) trace a +infinity and a NaN position through `CheckGrouping` and the
+explicit check in each call; (2) is an uncounted particle with 1e30 values ever read, and does the two-sets run equal
+the separate runs in both set orders? (3) which plausible wrong implementation do the tests accept (a NaN accepted,
+`kInternalFault` for a NaN, a key compared by index)? **Needs:** Task 23, Task 24, Task 25. **Touches:**
+`tests/transfer/failures_across_stages.test.cc`, `material_sets_across_stages.test.cc`, `material_sets_on_gpu.test.cc`,
+`tests/transfer/CMakeLists.txt`.
+
+**Brief:**
+- Design sections: 3 (failure contract, `step_try`, `MaterialSetKey`, `kWrongMaterialSet`), 5.2 pass 1, 5.8, 11.21, 7.
+- Consumes, checked: the five stages, `ApplyPositionToParticle`, `ApplyVelocityToParticle`.
+- Tests, functional, `cpu`, three particles each unless stated: `NonFinitePositionAfterGrouping_IsNeverAccepted` for
+  `ParticlesToGrid`, `ComputeCellsFromParticles`, `GridToParticles`: +infinity gives `kParticlesNotGrouped` with that
+  id, NaN gives `kBadInput` with that id (never success, never `kInternalFault`); `ParticlesToGrid,
+  FailedCall_SetsStepTryToZero` (the +infinity velocity of Task 17, then `SaveGridBeforeForces` with that output:
+  `step_try` 0, `kWrongStageOrder`). Section 7 rows with their setups and these sizes: `MaterialSets,
+  TwoSetsApart_SameFieldsAsSeparateRuns` (uniform; set A liquid (material 0) in `[0.1,0.4)^3`, 300 particles; set B a
+  springy block (material 1) with internal force from `SplitMix64{kTestSeed}` and the `PlateAtX(0.9)` side in `[0.8,1.1)
+  x [0.1,0.4)^2`, 200 particles; masks `{1,0}`, `{0,1}`; both set orders; keys compared by material),
+  `ParticleOfSetANeverAddsToSetB` (Review Focus 2: 200 particles each, interleaved in the same cells on both sides of
+  `PlateAtX(0.6)`; A's values times 1e30 and a third side `{9, kAlongNormal}` for one A particle),
+  `BadMaskOrWrongSet_IsReported` (material 1 in two sets and material 3 in none). `gpu`:
+  `OnGpuTwoSetsApart_SameFieldsAsSeparateRuns`, `OnGpuParticleOfSetANeverAddsToSetB` (GPU against GPU; field words to
   `WriteResultDigest`).
-- [ ] **Step 2: Produce the old numbers** (supporting evidence only; never the only test of this task). Export
-  `main` without checking it out: `git archive main | tar -x -C <temp-dir>/main-export`. In that copy add a
-  throwaway GoogleTest file (never committed anywhere) that builds 64 particles on `main`'s uniform grid of 12^3
-  cells of width 0.1 from the origin, in `main`'s Y-up frame. Particle `i` in `0..63`: position
-  `{0.45 + 0.025 (i % 4) + 0.003 (i % 3), 0.45 + 0.025 ((i / 4) % 4) + 0.002 (i % 5), 0.45 + 0.025 (i / 16) +
-  0.001 (i % 7)}` m; velocity `{0.1 (i % 5) - 0.2, 0.05 (i % 7) - 0.15, 0.03 (i % 11) - 0.15}` m/s; fitted change
-  entry (row r, column c) `0.01 ((i + 3 r + c) % 9 - 4)` 1/s; mass `1e-3` kg (the same formula goes into the data
-  file's header and into the test). It runs `DepositMac3D` then `GatherMac3D` (`native/include/fluidity/host/transfers_3d.h`; see
-  `native/tests/test_transfers_3d.cc` lines 137-150 for the calls) with old = new face velocities from the
-  deposit, and prints inputs and outputs in `%a`. For the plate case, `GatherLiquidBoundaryParticles3D`
-  (`native/tests/test_liquid_boundary_transfer_3d.cc` shows its fixtures). Build with `main`'s own presets
-  there. Save the printed text to the two `testdata` files, each starting with the command lines used and the
-  `main` commit hash. The test rotates with `R = rows {1,0,0},{0,0,-1},{0,1,0}` (vectors `R v`, matrices
-  `R M R^T`): old Y totals compare with new Z totals, old Z totals with minus new Y totals. Rotated positions
-  have `y` in `(-1.2, 0]`, so the test builds its Z-up grid with origin `{0, -1.2, 0}` (not `BuildUniformGrid`).
-- [ ] **Step 3: Run, fix anything the first three tests show** (in the commit that owns the fault, `--fixup`),
-  run the gate.
-- [ ] **Step 4: Commit.** Subject: `Check material sets across every transfer stage`. Body records the `main`
-  hash used and that the comparison is supporting evidence.
 
-### Task 18: Comment pass and hand-over
+- [ ] Write the tests (the failure tests pass on arrival; a failure is a finding for the owning task); gate; commit.
+      Subject: `Test failures and material sets across every transfer stage`.
 
-**Kind:** mechanical
+### Task 27: folded into Task 26 (material sets across the stages; the number stays)
 
-**Amended 2026-11-14 (Foundation as built):** the hand-over lists the `_gpu.h` / `_steps.h` files, the same-bits promise of `cells_from_particles.h`, and the steps tests as the evidence until the hardware run.
+### Task 28: Comparison with the values the proof of concept's tests expect
 
-**Files:**
-- Modify: any file of `native/fluidity/transfer/`, `reference/transfer/`, `docs/method-paper/`,
-  `docs/glossary.md`, `docs/gpu-runs.md`, `tools/check_rules_allowed_names.txt` that the pass changes
+**Kind:** mechanical (comparison only: no separate review). **Needs:** Task 24, Task 26. **Touches:**
+`src/fluidity/transfer/testing/transfer_main_comparison_cases.h`, `tests/transfer/formulas_main_comparison.test.cc`,
+`tests/transfer/CMakeLists.txt`.
 
-- [ ] **Step 1: Comment pass.** Reread every transfer file top to bottom as a C++ programmer new to fluids: every
-  comment true of the final code; why, not what; a worked example with numbers in each non-trivial public
-  docstring (the mix example, a two-block face sum, one fill); every word in the glossary; `Uses` / `Used by`
-  lists correct; `// Step N:` match the paper's procedures.
-- [ ] **Step 2: Fold** each change into the commit that owns the file (`git commit --fixup <hash>`, then
-  `git rebase --autosquash` from the first transfer commit's parent). Run
-  `git rebase <first-transfer-parent> --exec "uv run python tools/check_commit.py --only format" --exec
-  "uv run python tools/check_commit.py --only rules"`, then the full gate on the tip. Expected: all pass.
-- [ ] **Step 3: Check the design section by section** (1 to 11) against the branch and record, for the
-  hand-over, anything delivered differently: at least the plan decisions of the Global Constraints
-  (`TransferBuffers` with `material_count`, one form per stage, and the builders, the `sizeof`-based memory figures, `ingredient_volume` as current volume,
-  the grouping rule, `kRunOnCallFailed` for allocation failures, `kMaxFitRows`, the "touches a solved cell"
-  reading of Task 12), and from Foundation as built: every GPU half in a private `<name>_gpu.h` returning
-  `RunOnCallStatus`, the kernel bodies in `<name>_steps.h` tested on the CPU over every thread block and thread, the
-  same-bits promise of `ComputeCellsFromParticles`.
-- [ ] **Step 4: `docs/gpu-runs.md`.** Add the row: module transfer, the tip commit, no date, no GPU,
-  result `compiled, not run`, notes listing the `gpu` tests to run at the end of the programme:
-  `ParticlesToGrid` (5), `SaveGridBeforeForces`/`SaveGridAfterPressure` (4), `GridToParticles` (2),
-  `ComputeCellsFromParticles` (1), `MaterialSets` (2), and the `GridToParticles` and `SaveGrid...` repeat runs
-  named in Tasks 13 and 15. Run the gate; commit as `Record transfer as compiled, not run`.
-- [ ] **Step 5: Hand over** in one message: `git log --oneline` of the transfer commits; the gate's output; every
-  new public name with its reason; the list from Step 3; the statement that no transfer device code has run.
+**Brief:**
+- Design sections: 7 "Comparison with the proof of concept" (the cases, values and left-out list; it keeps main's
+  3.0 for the nearest fallback), 2 (rotation).
+- Decided: as particles Task 7, `main` is never built, run or checked out; the cases are data read with `git show
+  main:<path>` from `main`'s own tests with the values they expect, rotated to Z-up; supporting evidence only. The
+  header says per case where `main` writes the value and that `main` was not built, and lists each case the new rules
+  cannot express with its reason. No plate case left: stop BLOCKED with the list.
+- Tests, functional, `cpu`: `MainComparison, GatherCases_MatchTheValuesMainExpects` (within `1e-12 |value| + 1e-12
+  scale`), `PlateCases_MatchTheValuesMainExpects` (`1e-9 U`).
 
-## Deep liquid without particles (later; needs review)
+- [ ] Write the header and the test; gate; commit. Subject: `Compare transfer formulas with the values main's tests
+      expect`.
 
-**Amended 2026-11-15 (A64):** this group is excluded from the module's done-criteria. Its owner is the group of the
-same name in the cell resize and batches plan (`2026-11-14-rebuild-11-cell-resize-and-batches.md`), opened by "an
-independent review of this design comes first" and gated by `GridOnlyRegion, StandingWave_KeepsAmplitude` and
-`GridOnlyRegion, ParticleBandEdge_StaysStable`.
+### Task 29: Comment pass, hand-over and push
 
-### Task L1: Faces written by the grid-only region
+**Kind:** mechanical. **Review:** Sonnet, scoped to: the files changed by three or more tasks, the `docs/gpu-runs.md`
+entry, the as-built list. **Needs:** every task. **Touches:** files of `src/fluidity/transfer/` changed by three or more
+tasks, `docs/gpu-runs.md`, `tools/check_rules_allowed_names.txt` (the stage names, if the rules check asks), the
+module's design copy under `docs/design/`.
 
-**Kind:** numerics
+**Brief:**
+- Reread each file changed by three or more tasks (`particles_to_grid_cpu.cc`, `grid_snapshot_cpu.cc`,
+  `grid_to_particles_cpu.cc`, `face_sums.h`, `transfer_scenes.h`) as a C++ programmer new to fluids; fix comments only;
+  fold each change into the commit that owns the line. No pass over `testing/` and tests.
+- Report what was delivered differently from the design, section by section: every "Plan decision" of this plan. The
+  coordinator brings the design to as-built from it.
+- `docs/gpu-runs.md`: the transfer entry, "compiled, not run": the `gpu` test programs (one ctest entry each, with their
+  tests and a total), the GPU files that compile, the `no_gpu` programs, "What to look for in the first run".
+- Run the gate at `--speed full` on the tip; push `rebuild`; read CI once for that head and report it.
 
-**Files:**
-- Modify: `native/fluidity/transfer/grid_from_particles.h`, `grid_snapshot_cpu.cc`, `grid_snapshot_steps.h`,
-  `grid_snapshot_test.cc`
+- [ ] Comment pass; hand-over files; full gate; commit(s); push; read CI. Subject of the hand-over commit: `Record
+      transfer as compiled for the GPU and not run`.
 
-**Interfaces:**
-- Produces: `FaceValueKind::kFromGridOnlyRegion`, appended as the fifth value (design 3, "not in the first version
-  (A64)"): the grid-only region's velocity, written by `cell_resize::ApplyGridOnlyRegionToGrid` in the set holding
-  the liquid; a source face read directly like `kFromParticles`.
-- Consumes: the cell resize later group's `ApplyGridOnlyRegionToGrid`.
+## For later modules (not tasks of this plan)
 
-- [ ] **Step 1: Failing test** (label `cpu`; the GPU snapshot test of Task 13 gains the same faces, label `gpu`):
-  `TEST(SaveGridAfterPressure, GridOnlyRegionFace_IsASourceAndKeepsItsKind)`: `kFromGridOnlyRegion` faces beside
-  an unfilled face, one of them `was_solved`: read directly (`kNotNeeded`), used as a source, kind unchanged after
-  pressure; exact kinds.
-- [ ] **Step 2: Implement:** `is_source` 1 for `kFromGridOnlyRegion` before forces and after pressure; the kind is
-  kept after pressure even when solved.
-- [ ] **Step 3: Gate. Commit.** Subject: `Read faces written by the grid-only region as sources`.
+- Batches border guard (design 11 3.7, Rulings 1 and 9) and internal force in the border (Ruling 11): the batches and
+  step plans own their rows. Transfer's side is Task 17 `SplitIntoTwoRanges_SameFields` and Task 16's read of
+  `internal_force_per_area` of border particles.
+- Deep liquid without particles (A64, not in the first version, not a done-criterion; formerly Task L1,
+  `kFromGridOnlyRegion` read as a source): owned by the grid-only group of
+  `2026-11-14-rebuild-11-cell-resize-and-batches.md`, with the row `SaveGrid...,
+  GridOnlyRegionFace_IsASourceAndKeepsItsKind`.
+
+## Coverage: every section 7 test of design 04 and the task that owns it
+
+| Section 7 test | Task |
+|---|---|
+| `ParticlesToGrid`: `AnyCloud_...`, `ConstantVelocity_...`, two `LinearField...`, `InternalForce_...` | 16 |
+| `ParticlesToGrid`: `...ConservesAngularMomentum`, `WeightSumThresholds_SetValueKind` | 16 |
+| `ParticlesToGrid`: `StorageOrderChanged_...`, `SplitIntoTwoRanges_...`, `RunTwice_...`, `NonFiniteVelocity_...` | 17 |
+| `ParticlesToGrid`: `NoSameSideFace_...`, `ThreeSides_...`, `ParticleMovedOneUlp_...`, `TwoCountedMaterials_...` | 17 |
+| `ParticlesToGrid, NullPlateSide_ReadsAsNoPlate` | 17 |
+| `NonFinitePositionAfterGrouping_IsNeverAccepted` (three calls) | 26 |
+| `ParticlesToGrid, FailedCall_SetsStepTryToZero` | 26 |
+| `CheckParticleInput, BadValues_AreBadInputLowestIdFirst` | 11 |
+| `ComputeCellsFromParticles`: `OneIngredientMaterial_...`, `GasMarkersLeftOut_...` | 25 |
+| `ToTransferFailure, EveryOtherModuleError_MapsAsSection3` | 3 |
+| `ToFieldWords, PaddingDiffers_FieldsEqual` | 8 |
+| `SaveGridBeforeForces, LinearFieldAcrossPlate_FillIsExact` | 19 |
+| `SaveGrid`: `CoplanarSources_...`, `NoSourceButSolid_...`, `Nothing_...`, `SourcesAtThree...`, `TooFew...` | 19 |
+| `SaveGrid..., ObliqueSolid_NoMotionThroughIt`; `SaveGridAfterPressure, NoSolveForSet_...` | 20 |
+| `SaveGridAfterPressure, FaceBeyondSolvedCells_ReachedBySolvedParticle_IsFilled` | 20 |
+| `SolveLinearFit, ManySources_SameAsAllSources` (was `SaveGridBeforeForces, MoreThan64Sources_...`) | 13 |
+| `SaveGridAfterPressure, FarSprayFaceWithNoSolid_Succeeds`; `GridToParticles, SolvedParticleReads...` | 23 |
+| `GridToParticles`: `LinearField_...`, `ExactChange_...`, `SameSnapshots_...`, `FreeFall_...` | 22 |
+| `GridToParticles`: `EachReason_...`, `ParticleInSolvedCell_...`, `SetMask_...` | 23 |
+| `MixParticleVelocity`: `Example_...`, `Reason_...`, `TravelShareIndependentOfKept` | 9 |
+| `SaveGrid..., GridOnlyRegionFace_IsASourceAndKeepsItsKind` (not in the first version) | cell-resize plan |
+| `BuildTransferBuffers, IntoRunMemory_...`; `BuildGridSnapshot, RunMemoryOnePieceShort_...` | 6; 5 |
+| `MaterialSets`: `TwoSetsApart_...`, `ParticleOfSetANeverAddsToSetB`, `BadMaskOrWrongSet_...` | 26 |
+| `TransferError, EveryValue_HasNameAndMessage` | 3 |
+| Python reference; comparison with the proof of concept | 14; 28 |
+| GPU tests: `ParticlesToGrid`, snapshots, `GridToParticles`, cells, two sets | 18, 21, 24, 25, 26 |
+| `GridValues, DefaultMade_IsEmptyAndMovable` (design 02 3, Ruling 14); the gate runs `reference/` (Ruling 13) | 4a; 13a |
