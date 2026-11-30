@@ -17,9 +17,9 @@ part and its last lines hold every hand-back of this session).
 
 ## Open tasks
 
-- Task 0 (`ParticlesTry::material_count()`): DONE ec610d3d on `transfer-task-00` (FluidiTy-proof). Opus review
-  running (`task-00-review.md`). On approval: cherry-pick onto rebuild, then a planning commit adding
-  `[[nodiscard]] std::size_t material_count() const;` to design 03 section 3.3.
+- Task 0 (`ParticlesTry::material_count()`): CLOSED. Opus APPROVED; landed as 86d1d7b4 on rebuild (not pushed;
+  the next push carries it); design 03 3.3 line in planning commit c890c8f0. Two Minors parked (docstring wording at
+  particles_try.h:70-71; after-commit test could commit grouped particles). New BASE: 86d1d7b4.
 - Next with no dependency: Task 1 (paper text, numerics, Opus review), Task 4a (definition, Opus review; grid
   `GridValues() = default` and public `ComputeCholeskyInverse`), Task 13a (mechanical, Sonnet review; gate runs
   `reference/` tests with subfolders). Then Task 3 (needs 1), Task 2 (needs 1), Task 5 (needs 3, 4a).
