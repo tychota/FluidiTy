@@ -2,7 +2,6 @@
 
 #include <gtest/gtest.h>
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -23,7 +22,6 @@
 #include "fluidity/transfer/on_processor_views.h"
 #include "fluidity/transfer/solids_at_faces.h"
 #include "fluidity/transfer/transfer_error.h"
-#include "fluidity/transfer/transfer_settings.h"
 
 namespace fluidity::transfer {
 namespace {
@@ -60,13 +58,14 @@ std::size_t ComputeGridSnapshotBytesWithoutFilledFromSolved() {
       + ComputePieceBytes(kFacePlaces, sizeof(std::uint8_t))
       + ComputePieceBytes(kFacePlaces, sizeof(contact::PlateSide))
       + ComputePieceBytes(kFacePlaces, sizeof(std::uint8_t))
-      + ComputePieceBytes(kFacePlaces, sizeof(std::array<FilledVelocity, kMaxSidesAtFace>));
+      + ComputePieceBytes(kFacePlaces, sizeof(FilledVelocitiesAtFace));
 }
 
 TEST(TransferArrays, ElementSizes_AreThePlannedOnes) {
   EXPECT_EQ(sizeof(contact::PlateSide), 8U);
   EXPECT_EQ(sizeof(SidesAtFace), 20U);
   EXPECT_EQ(sizeof(FilledVelocity), 24U);
+  EXPECT_EQ(sizeof(FilledVelocitiesAtFace), 48U);
   EXPECT_EQ(sizeof(GridAtParticle), 200U);
 
   // The arrays store those elements, not wider ones.
@@ -167,8 +166,7 @@ TEST(BuildGridSnapshot, Kept_AllocatesIt) {
   EXPECT_EQ(snapshot->filled_from_solved.run_on(), RunOn::kCpu);
   EXPECT_EQ(
       run_memory.handed_out_bytes(),
-      ComputeGridSnapshotBytesWithoutFilledFromSolved()
-          + ComputePieceBytes(kFacePlaces, sizeof(std::array<FilledVelocity, kMaxSidesAtFace>))
+      ComputeGridSnapshotBytesWithoutFilledFromSolved() + ComputePieceBytes(kFacePlaces, sizeof(FilledVelocitiesAtFace))
   );
 }
 

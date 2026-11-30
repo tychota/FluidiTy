@@ -11,8 +11,8 @@
 //   source face  a face whose own value other faces may be filled from
 // Owns:    GridTime, GridSnapshot
 // Uses:    CPU-only guard (base/cpu_only.h), FaceValues, GridVersion (grid/grid_values.h, grid/grid_ids.h),
-//          MaterialSetKey (transfer/material_set.h), FaceValueKind, FilledVelocity (transfer/face_value_types.h),
-//          PlateSide (contact/solid_shapes.h), kMaxSidesAtFace (transfer/transfer_settings.h)
+//          MaterialSetKey (transfer/material_set.h), FaceValueKind, FilledVelocitiesAtFace
+//          (transfer/face_value_types.h), PlateSide (contact/solid_shapes.h)
 // Used by: the snapshot stages and the grid-to-particle stage
 // Read:    docs/method-paper/fluidity-method.typ <sec-transfer>
 
@@ -21,7 +21,6 @@
 // The guard comes first, so GPU code that includes this file stops at the guard before any library header.
 #include "fluidity/base/cpu_only.h"
 
-#include <array>
 #include <cstdint>
 
 #include "fluidity/contact/solid_shapes.h"
@@ -49,11 +48,11 @@ struct GridSnapshot {
   grid::FaceValues<contact::PlateSide> side;  // The face's own side at `time`.
   grid::FaceValues<std::uint8_t> outside_solid;  // From SolidsAtFaces at `time`.
   // One entry per side in sides_reaching.
-  grid::FaceValues<std::array<FilledVelocity, kMaxSidesAtFace>> filled;
+  grid::FaceValues<FilledVelocitiesAtFace> filled;
   // After pressure only: the same, filled from solved source faces only, for every face and every side in
   // sides_reaching. An empty grid value (room 0, always on the CPU, null data) before the forces, and after pressure
   // when no solve wrote this set's faces.
-  grid::FaceValues<std::array<FilledVelocity, kMaxSidesAtFace>> filled_from_solved;
+  grid::FaceValues<FilledVelocitiesAtFace> filled_from_solved;
   MaterialSetKey material_set{};
   grid::GridVersion grid_version{.value = 0};
   std::uint64_t step_try = 0;  // Which try of which step wrote this. Zero means not valid.

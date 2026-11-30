@@ -25,5 +25,6 @@ fluidity_add_test(
 )
 fluidity_add_test(transfer_arrays_test SOURCES transfer_arrays.test.cc LABEL cpu)
 fluidity_add_test(transfer_arrays_no_gpu_test SOURCES transfer_arrays.no_gpu.test.cc LABEL no_gpu)
+fluidity_add_test(transfer_settings_test SOURCES transfer_settings.test.cc LABEL cpu)
 fluidity_add_test(transfer_error_shared_gpu_compile_test SOURCES transfer_error.shared.gpu_compile.test.cu LABEL no_gpu)
 fluidity_add_test(transfer_message_test SOURCES transfer_message.test.cc LABEL cpu)

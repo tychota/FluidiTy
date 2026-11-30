@@ -6,19 +6,19 @@
 //
 // Idea: a face is reached by particles of up to kMaxSidesAtFace plate sides, and each side needs its own value. A face
 //   that no particle reaches gets a value from nearby faces, from a solid, or from none. These types carry that
-//   outcome. They hold no allocation, so GPU code reads them through plain pointers.
+//   outcome. They hold no allocation, so GPU code reads them through plain pointers. Their fixed-size members are C
+//   arrays: GPU code cannot call std::array's member functions (nvcc without --expt-relaxed-constexpr).
 //
 // Words:
 //   value kind  how a face's value came about (FaceValueKind)
 //   fill  to give a face a value that no particle gave it (FillKind says how)
-// Owns:    FaceValueKind, SidesAtFace, FillKind, FilledVelocity
+// Owns:    FaceValueKind, SidesAtFace, FillKind, FilledVelocity, FilledVelocitiesAtFace
 // Uses:    PlateSide (contact/solid_shapes.h), kMaxSidesAtFace (transfer/transfer_settings.h)
 // Used by: grid_from_particles.h, grid_snapshot.h, on_processor_views.h, and the shared formulas of the stages
 // Read:    docs/method-paper/fluidity-method.typ <sec-transfer>
 
 #pragma once
 
-#include <array>
 #include <cstdint>
 
 #include "fluidity/contact/solid_shapes.h"
@@ -36,7 +36,8 @@ enum class FaceValueKind : std::uint8_t {
 
 // The plate sides of the particles that reach one face. The array past `count` holds {0, kNoPlate}.
 struct SidesAtFace {
-  std::array<contact::PlateSide, kMaxSidesAtFace> side{};  // In order of first appearance in the fixed order.
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays): a C array, as in contact::CorrectionTargets (see the Idea above).
+  contact::PlateSide side[kMaxSidesAtFace]{};  // In order of first appearance in the fixed order.
   std::uint8_t count = 0;
 };
 static_assert(sizeof(SidesAtFace) == 20, "the CPU and the GPU read one layout of SidesAtFace, 20 bytes per face");
@@ -58,5 +59,15 @@ struct FilledVelocity {
   FillKind kind = FillKind::kNotNeeded;
 };
 static_assert(sizeof(FilledVelocity) == 24, "the CPU and the GPU read one layout of FilledVelocity, 24 bytes");
+
+// The velocities one face gives, one entry per side in the face's SidesAtFace.
+struct FilledVelocitiesAtFace {
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays): a C array, as in contact::CorrectionTargets (see the Idea above).
+  FilledVelocity at_side[kMaxSidesAtFace];
+};
+static_assert(
+    sizeof(FilledVelocitiesAtFace) == 48,
+    "the CPU and the GPU read one layout of FilledVelocitiesAtFace, 48 bytes per face"
+);
 
 }  // namespace fluidity::transfer

@@ -27,8 +27,7 @@ struct SharedArrayOutputs {
 };
 
 // Writes one value of each shared type from the first face of the arrays that `solids` and `snapshot` point to.
-// Indexing a std::array is a host function the CUDA compiler rejects here, so only the arrays' pointers and the
-// count of SidesAtFace are used.
+// The fixed-size members are C arrays, so GPU code indexes them: side[1] and at_side[1] are read and written here.
 __global__ void ComputeWithEverySharedArrayType(
     SharedArrayOutputs outputs,
     SolidsAtFacesOnProcessor solids,
@@ -40,11 +39,16 @@ __global__ void ComputeWithEverySharedArrayType(
   outputs.grid_at_particle->exact_velocity_change.zz = static_cast<double>(kGridOnlyReasonCount);
   outputs.grid_at_particle->carries_fitted_change = snapshot.filled_from_solved == nullptr;
   outputs.sides_at_face->count = snapshot.outside_solid[0] + solids.outside_solid[0] + snapshot.is_source[0];
+  outputs.sides_at_face->side[1] = snapshot.side[0];
   outputs.filled_velocity->side = solids.side[0];
   outputs.filled_velocity->velocity = solids.solid_velocity[0].distance;
   outputs.filled_velocity->kind =
       snapshot.value_kind[0] == FaceValueKind::kFromSolve ? FillKind::kNoSolvedSource : FillKind::kNotNeeded;
   outputs.results[0] = snapshot.side[0].plate_id;
+  outputs.results[2] = snapshot.filled[0].at_side[1].velocity;
+  outputs.results[3] =
+      snapshot.filled_from_solved == nullptr ? 0.0 : snapshot.filled_from_solved[0].at_side[1].velocity;
+  outputs.results[4] = outputs.sides_at_face->side[1].plate_id;
   outputs.results[1] = snapshot.filled == nullptr ? 0.0 : 1.0;
 }
 

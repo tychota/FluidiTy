@@ -8,20 +8,18 @@
 //   when the array is empty.
 //
 // Owns:    SolidsAtFacesOnProcessor, GridSnapshotOnProcessor
-// Uses:    PlateSide, SolidVelocitySample (contact/solid_shapes.h), FaceValueKind, FilledVelocity
-//          (transfer/face_value_types.h), kMaxSidesAtFace (transfer/transfer_settings.h)
+// Uses:    PlateSide, SolidVelocitySample (contact/solid_shapes.h), FaceValueKind, FilledVelocitiesAtFace
+//          (transfer/face_value_types.h)
 // Used by: ToSolidsAtFacesOnProcessor and ToGridSnapshotOnProcessor (transfer/transfer_arrays.h), and the shared
 //          formulas of the stages
 // Read:    docs/method-paper/fluidity-method.typ <sec-transfer>
 
 #pragma once
 
-#include <array>
 #include <cstdint>
 
 #include "fluidity/contact/solid_shapes.h"
 #include "fluidity/transfer/face_value_types.h"
-#include "fluidity/transfer/transfer_settings.h"
 
 namespace fluidity::transfer {
 
@@ -40,9 +38,9 @@ struct GridSnapshotOnProcessor {
   const std::uint8_t* is_source;
   const contact::PlateSide* side;
   const std::uint8_t* outside_solid;
-  const std::array<FilledVelocity, kMaxSidesAtFace>* filled;
+  const FilledVelocitiesAtFace* filled;
   // Null when the snapshot keeps no values filled from solved source faces.
-  const std::array<FilledVelocity, kMaxSidesAtFace>* filled_from_solved;
+  const FilledVelocitiesAtFace* filled_from_solved;
 };
 
 }  // namespace fluidity::transfer
