@@ -38,8 +38,7 @@
 //   1. The cloud of 200 particles: the grouping again, then CheckParticles and ComputeAmounts, which give the same bits
 //      as on the CPU, and the same committed snapshot.
 //   2. The three-level cascade, one pass on each grid with a snapshot round trip between the passes: the same counts
-//   and
-//      the same snapshot after every pass.
+//      and the same snapshot after every pass.
 //   3. The six materials, 50 particles each, 20 count passes: the same snapshot after every pass, snow and the springy
 //      solid keep their 50 particles, and a try rejected in pass 10 leaves the committed snapshot unchanged.
 // The snapshots are compared by their bytes, as the other GPU tests of the count rule do: the same operations run in

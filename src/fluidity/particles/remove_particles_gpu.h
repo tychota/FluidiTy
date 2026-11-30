@@ -24,10 +24,10 @@
 namespace fluidity::particles {
 
 // Sums the amounts of every run of the list on the GPU, one thread for each run, and copies the run sums to
-// `run_sums`, which is CPU memory of ComputeRemovalThreadBlockCount(call.index_count) entries.
+// `run_sums`, which is CPU memory of ComputeRemovalRunCount(call.index_count) entries.
 //
 // Method: takes GPU memory for the run sums, starts one GPU function that gives each thread its runs with a grid
-//   stride and stores ComputeRemovalThreadBlockSum of each, waits for the GPU, copies the sums to the CPU and frees the
+//   stride and stores ComputeRemovalRunSum of each, waits for the GPU, copies the sums to the CPU and frees the
 //   GPU memory. Writes no mark.
 // Example: 600 listed particles give 3 run sums, of the entries 0 to 255, 256 to 511 and 512 to 599.
 // Requires: call.index_count is 1 or more; every pointer of `call` is GPU memory; run_sums holds the entries above.

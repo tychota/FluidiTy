@@ -26,11 +26,10 @@
 //          BuildSixOnThreeBlocksGrouping, kCloudParticleCount, BuildCloud, BuildSideAndStepPositions, kTestGravity,
 //          RunTestStep, ToFieldWords, ApplyCountPassResults, ApplyCommittedCountPass
 // Uses:    CPU-only guard (base/cpu_only.h), Mat3, Vec3, RunOn, ParticleSizeLevel, ParticleFields
-// (particles/particle_fields.h),
-//          MaterialParticlesSettings, Particles (particles/particles.h), NewParticles (particles/add_particles.h),
-//          RunMemory (base/run_memory.h), ParticlesFailure (particles/particles_error.h), GridFailure
-//          (grid/grid_error.h), GridFrame, GridTables (grid/grid_tables.h), GridVersion (grid/grid_ids.h), TestGrid
-//          (grid/testing/grid_support.h), StaggeredGrid (grid/staggered_grid.h), GroupingSettings
+//          (particles/particle_fields.h), MaterialParticlesSettings, Particles (particles/particles.h), NewParticles
+//          (particles/add_particles.h), RunMemory (base/run_memory.h), ParticlesFailure (particles/particles_error.h),
+//          GridFailure (grid/grid_error.h), GridFrame, GridTables (grid/grid_tables.h), GridVersion (grid/grid_ids.h),
+//          TestGrid (grid/testing/grid_support.h), StaggeredGrid (grid/staggered_grid.h), GroupingSettings
 //          (particles/group_particles_by_block.h)
 // Implementation uses: BuildTestGrid, ToUnitDouble (grid/testing/grid_support.h), ToCellId, ComputeSmallCell
 //          (grid/grid_ids.h), FindCellAt, ToSizeLevel, ComputeCellWidth (grid/grid_tables.h)

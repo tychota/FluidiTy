@@ -195,10 +195,10 @@ ComputeMergedParticle(const OneParticle* particles, int particle_count, double s
 
   const double small_width_squared = small_cell_width * small_cell_width;
   const Mat3 scaled_spread = position_spread * (1.0 / small_width_squared);
-  const double xx_line = scaled_spread.xx + math::Abs(scaled_spread.xy) + math::Abs(scaled_spread.xz);
-  const double yy_line = scaled_spread.yy + math::Abs(scaled_spread.xy) + math::Abs(scaled_spread.yz);
-  const double zz_line = scaled_spread.zz + math::Abs(scaled_spread.xz) + math::Abs(scaled_spread.yz);
-  const double largest_line_sum = math::Max(xx_line, math::Max(yy_line, zz_line));
+  const double x_absolute_sum = scaled_spread.xx + math::Abs(scaled_spread.xy) + math::Abs(scaled_spread.xz);
+  const double y_absolute_sum = scaled_spread.yy + math::Abs(scaled_spread.xy) + math::Abs(scaled_spread.yz);
+  const double z_absolute_sum = scaled_spread.zz + math::Abs(scaled_spread.xz) + math::Abs(scaled_spread.yz);
+  const double largest_absolute_sum = math::Max(x_absolute_sum, math::Max(y_absolute_sum, z_absolute_sum));
 
   const Mat3 merged_fitted_change = velocity_position_moment * (1.0 / (mass_sum * merged_spread))
       + weighted_fitted_change * (small_spread / merged_spread);
@@ -215,7 +215,7 @@ ComputeMergedParticle(const OneParticle* particles, int particle_count, double s
       .rest_volume = rest_volume_sum,
       .volume_ratio = current_volume_sum / rest_volume_sum,
   };
-  merged.gap = (merged_spread - small_spread) / small_width_squared - largest_line_sum;
+  merged.gap = (merged_spread - small_spread) / small_width_squared - largest_absolute_sum;
   merged.kinetic_energy_lost = children_energy - merged_energy;
   return merged;
 }

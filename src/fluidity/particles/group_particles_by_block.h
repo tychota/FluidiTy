@@ -52,12 +52,12 @@ struct GroupingSettings {
 //   waiting ones. A particle with a removal mark gets the key kDroppedGroupingKey and is never looked up. The others
 //   get the cell place index of FindCellAt at their exact position. Two BuildStableOrder passes with the order buffers
 //   of the particles sort by id and then by key. An array whose newest values are committed is gathered into its try
-//   buffer. An array the try already changed (a second grouping in one try) is gathered in place through the
-//   material's working array, 8 bytes of each element at a time. If a stage wrote such an array for some cell blocks
-//   only, the committed values of the unwritten blocks are first copied into the try buffer, so the move reads the
-//   newest value of every block and no newest value changes. No committed buffer is written. Every check is made
-//   for every material before any array is written, so a failure leaves the grouping of the try as it was. Clears the
-//   waiting list and the removal marks of the try. Every array of every material is then written in full: the
+//   buffer. An array the try already changed (by an earlier stage or an earlier grouping of the try) is gathered in
+//   place through the material's working array, 8 bytes of each element at a time. If a stage wrote such an array for
+//   some cell blocks only, the committed values of the unwritten blocks are first copied into the try buffer, so the
+//   move reads the newest value of every block and no newest value changes. No committed buffer is written. Every check
+//   is made for every material before any array is moved, so a failure leaves the grouping of the try as it was. Clears
+//   the waiting list and the removal marks of the try. Every array of every material is then written in full: the
 //   written marks of every block of the new grouping are set for every carried array, and the values of
 //   velocity.for_this_step, made for the old order, are dropped. A grouping of a loaded try forgets the piece
 //   WriteParticleGroups copied, so ReadParticleGroups then says kGroupingStale.
@@ -96,6 +96,8 @@ GroupParticlesByBlock(ParticlesTry& particles_try, const grid::StaggeredGrid& gr
 //                                  materials (ids being unique across them), material_index the material that holds
 //                                  it, magnitude the largest excess of that particle's axes
 //        kRunOnCallFailed          a GPU call failed (particles on the GPU only)
+//        kInternalFault            the copy of the committed positions of unwritten blocks into the try buffer
+//                                  failed in a way no call produces (kSizeMismatch)
 // Read: docs/method-paper/fluidity-method.typ <sec-grouping>
 std::expected<void, ParticlesFailure>
 CheckGrouping(const ParticlesTry& particles_try, const grid::StaggeredGrid& grid, const GroupingSettings& settings);

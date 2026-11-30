@@ -124,7 +124,7 @@ ComputeSums(RunOn run_on, const RemoveParticlesCall& call, std::size_t material_
     return SumsOfCall{.removed = cpu_sum.removed, .first_marked_position = cpu_sum.first_marked_position};
   }
 #if defined(FLUIDITY_HAS_GPU)
-  const std::size_t run_count = ComputeRemovalThreadBlockCount(call.index_count);
+  const std::size_t run_count = ComputeRemovalRunCount(call.index_count);
   std::vector<RemovalSum> run_sums(run_count);
   if (const RunOnCallStatus status = ComputeRemovalSumsOnGpu(call, run_sums.data()); status != RunOnCallStatus::kDone) {
     return std::unexpected(ToGpuFailure(status, material_index, run_count * sizeof(RemovalSum)));
@@ -154,7 +154,8 @@ ApplyMarks(RunOn run_on, const RemoveParticlesCall& call, std::size_t material_i
   }
 #if defined(FLUIDITY_HAS_GPU)
   if (const RunOnCallStatus status = ApplyRemovalMarksOnGpu(call); status != RunOnCallStatus::kDone) {
-    return std::unexpected(ToGpuFailure(status, material_index, call.index_count));
+    // One byte for each mark, so the count of marks is the number of bytes asked for.
+    return std::unexpected(ToGpuFailure(status, material_index, call.index_count * sizeof(std::uint8_t)));
   }
   return {};
 #else
@@ -224,6 +225,8 @@ std::expected<RemoveParticlesResult, ParticlesFailure> RemoveParticles(
   if (!fields.has_value()) {
     return std::unexpected(fields.error());
   }
+  // The indexes are copied to 64-bit values: std::size_t is not 64 bits on every platform, and the GPU function reads
+  // fixed-width values from the working array that the copy is written to.
   std::vector<std::uint64_t> indexes(particle_indexes.size());
   for (std::size_t offset = 0; offset < particle_indexes.size(); ++offset) {
     indexes[offset] = particle_indexes[offset];
@@ -244,8 +247,8 @@ std::expected<RemoveParticlesResult, ParticlesFailure> RemoveParticles(
       .removal_mark = static_cast<std::uint8_t>(1 + static_cast<std::uint8_t>(reason)),
   };
 
-  // Step 4: add the amounts and look for a particle that is already marked. Nothing is marked yet, so the try is as it
-  // was when this fails.
+  // Step 4: add the amounts and look for a particle that is already marked. Nothing is marked yet, and the read of
+  // step 3 changed no newest value, so the try holds the same values as before when this fails.
   const std::expected<SumsOfCall, ParticlesFailure> sums = ComputeSums(storage.run_on, call, material_index);
   if (!sums.has_value()) {
     return std::unexpected(sums.error());

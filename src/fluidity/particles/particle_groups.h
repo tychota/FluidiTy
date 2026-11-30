@@ -93,7 +93,9 @@ struct WriteParticleGroupsResult {
 //        kInternalFault     a read or write failed in a way no call produces, or the piece map holds fewer entries than
 //                           the piece has blocks
 //        On failure `whole` is unchanged and `loaded` holds no usable grouping: ReadParticleGroups gives
-//        kGroupingStale until the next successful call, and the values of `loaded` are unspecified.
+//        kGroupingStale until the next successful call, and the values of `loaded` are unspecified. After
+//        kRunOnCallFailed the copy may have stopped half way, so no other function applies to `loaded` but RejectTry
+//        (and WriteParticleGroups, which starts the copy again).
 // Read: docs/method-paper/fluidity-method.typ <sec-particle-copies>
 std::expected<WriteParticleGroupsResult, ParticlesFailure>
 WriteParticleGroups(ParticlesTry& loaded, const grid::GridPiece& piece, const ParticlesTry& whole);

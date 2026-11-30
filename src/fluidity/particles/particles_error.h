@@ -57,6 +57,7 @@ struct ParticlesFailure {
 // The GPU writes a failure and the CPU reads it back byte for byte, so both compilers must lay it out alike: error at
 // 0, material_index at 4, particle_id at 8, magnitude at 16.
 static_assert(sizeof(ParticlesFailure) == 24, "the CPU and the GPU read one layout of ParticlesFailure");
+static_assert(offsetof(ParticlesFailure, error) == 0, "the CPU and the GPU read one layout of ParticlesFailure");
 static_assert(
     offsetof(ParticlesFailure, material_index) == 4,
     "the CPU and the GPU read one layout of ParticlesFailure"

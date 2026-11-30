@@ -70,9 +70,9 @@ __global__ void ComputeWithEverySharedParticlesFunction(
   results[result_index++] = ComputeGroupingKey(tables, fields.position[0], fields.flags[0]);
   results[result_index++] = static_cast<std::uint64_t>(merged.gap > kMergeGapFloor)
       + static_cast<std::uint64_t>(merged_fraction + refilled.mass);
-  const RemovalSum removal_sum = ComputeRemovalThreadBlockSum(remove_call, 0);
+  const RemovalSum removal_sum = ComputeRemovalRunSum(remove_call, 0);
   ApplyRemovalMarkAt(remove_call, 0);
-  results[result_index++] = removal_sum.first_marked_position + ComputeRemovalThreadBlockCount(remove_call.index_count)
+  results[result_index++] = removal_sum.first_marked_position + ComputeRemovalRunCount(remove_call.index_count)
       + static_cast<std::uint64_t>(removal_sum.removed.mass);
 }
 

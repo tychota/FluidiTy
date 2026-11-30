@@ -81,8 +81,8 @@ struct RemoveParticlesResult {
 //        kInternalFault     the removal marks, or the working array of the GPU, hold fewer entries than the indexes
 //                           need, or the read of the newest arrays failed in a way no call produces: the limits rule
 //                           these out, so no call produces them
-//        On failure the try is unchanged and nothing is marked, except for a failure of the marking itself on the GPU:
-//        then the marks of the listed particles are unspecified and only RejectTry applies.
+//        On failure the try holds the same newest values and nothing is marked, except for a failure of the marking
+//        itself on the GPU: then the marks of the listed particles are unspecified and only RejectTry applies.
 // Read: docs/method-paper/fluidity-method.typ <sec-particles>
 std::expected<RemoveParticlesResult, ParticlesFailure> RemoveParticles(
     ParticlesTry& particles_try,

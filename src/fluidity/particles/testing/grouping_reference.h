@@ -57,11 +57,11 @@ struct GroupedParticles {
 // Method: each particle with removal_mark 0 gets the cell place FindCellAt gives at its exact position. The pairs
 //   (cell place, id) are put in ascending order with std::stable_sort. Then the particles of every cell place are
 //   counted, and the begin of every cell place and of every block follow by running sums.
-// Requires: `position`, `id` and `removal_mark` have one entry per particle; ids are different; every particle with
-//   removal_mark 0 lies in a cell of the grid. A removed particle may lie anywhere. A kept particle outside the grid is
-//   left out of the tables and the lowest id of such particles is set in lowest_outside_grid_id. The reference only
-//   says which particle is outside; production must then fail with kOutsideGrid naming that id (design 5.8 step 1),
-//   which the caller checks. FindFirstGroupingDifference compares groupings only.
+// Requires: `position`, `id` and `removal_mark` have one entry per particle; ids are different. A removed particle may
+//   lie anywhere. A kept particle outside the grid is left out of the tables and the lowest id of such particles is set
+//   in lowest_outside_grid_id. The reference only says which particle is outside; production must then fail with
+//   kOutsideGrid naming that id (design 5.8 step 1), which the caller checks. FindFirstGroupingDifference compares
+//   groupings only.
 // Aliasing: the result owns its arrays.
 GroupedParticles BuildGroupingReference(
     const grid::GridTables& tables,

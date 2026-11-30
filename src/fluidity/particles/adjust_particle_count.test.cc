@@ -104,24 +104,38 @@ std::expected<ParticlesTry, ParticlesFailure> BuildGroupedTry(Particles& particl
   return particles_try;
 }
 
-// What a try holds that a pass must leave alone when it fails: the arrays the try changed and the next id.
+// What a try holds that a pass must leave alone when it fails: the arrays the try changed, the next id and the words
+// of the newest values of material 0 over the try's blocks (empty when the try cannot be read).
 struct TrySnapshot {
   std::uint32_t changed_arrays = 0;
   std::uint64_t next_particle_id = 0;
+  std::vector<std::uint64_t> field_words;
 };
 
 TrySnapshot TakeSnapshot(ParticlesTry& particles_try) {
   const ParticlesTryState& state = ParticlesTryAccess::State(particles_try);
-  return {.changed_arrays = state.materials[0].changed_arrays, .next_particle_id = state.next_particle_id};
+  TrySnapshot snapshot = {
+      .changed_arrays = state.materials[0].changed_arrays,
+      .next_particle_id = state.next_particle_id,
+      .field_words = {},
+  };
+  const std::expected<ParticleFields, ParticlesFailure> fields =
+      BuildFieldsToRead(particles_try, 0, {.first_block = 0, .block_count = state.block_count});
+  if (fields.has_value()) {
+    snapshot.field_words = ToFieldWords(*fields);
+  }
+  return snapshot;
 }
 
-// The try holds what it held at `before`: nothing waits, nothing is marked, no array changed since and no id was given.
+// The try holds what it held at `before`: nothing waits, nothing is marked, no array changed since, no id was given and
+// the newest values of material 0 are the same to the bit.
 void CheckTryIsAsItWas(ParticlesTry& particles_try, const TrySnapshot& before) {
   EXPECT_EQ(particles_try.waiting_count(), 0U);
   EXPECT_EQ(ComputeMarkCount(particles_try), 0U);
   const TrySnapshot now = TakeSnapshot(particles_try);
   EXPECT_EQ(now.changed_arrays, before.changed_arrays);
   EXPECT_EQ(now.next_particle_id, before.next_particle_id);
+  EXPECT_EQ(now.field_words, before.field_words);
 }
 
 TEST(AdjustParticleCount, TryGroupedForOtherGrid_IsStale) {
@@ -1228,6 +1242,177 @@ TEST(AdjustParticleCount, StorageWithoutEnergyRecords_IsInternalFault) {
   ASSERT_FALSE(adjusted.has_value());
   EXPECT_EQ(adjusted.error().error, ParticlesError::kInternalFault);
   CheckTryIsAsItWas(*particles_try, before);
+}
+
+// Gives the committed particle at `particle_index` of material 0, in grouped order, the count `passes` of
+// merge_wait_passes, in place of the passes that a lone particle would have waited.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): a particle index and a pass count, as the callers name them.
+void WriteMergeWaitPasses(Particles& particles, std::size_t particle_index, std::uint8_t passes) {
+  const std::array<std::uint8_t, 1> value = {passes};
+  EXPECT_TRUE(WriteBuffer(
+                  std::span<const std::uint8_t>(value),
+                  ToStorage(particles).arrays[0].merge_wait_passes.committed,
+                  particle_index
+  )
+                  .has_value());
+}
+
+// Two level-1 particles in one level-0 cell, ids 1 and 2, of which the one at `rested_index` (0 is id 1) has a count of
+// 15 passes and the other 0: a lone particle that waited 15 passes, and a second one that joined its class. One pass
+// follows. The chunk of the two is due when its first member, the lowest id, reaches 16.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+void CheckTwoInOneCellAfterOnePass(std::size_t rested_index, bool is_merged_at_once) {
+  const auto big_cells = BuildBigCellsGrid(kFirstVersion, RunOn::kCpu);
+  ASSERT_TRUE(big_cells.has_value());
+  CommittedScene scene =
+      BuildCommittedScene(BuildSixMaterials()[0], BuildMovingClose(2), big_cells->grid, kMaxAddedPerTry);
+  Particles& particles = scene.test_particles.particles;
+  WriteMergeWaitPasses(particles, rested_index, 15);
+  const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
+      ApplyCommittedPass(particles, big_cells->grid, 1.0);
+  ASSERT_TRUE(adjusted.has_value());
+  const std::expected<ParticleFields, ParticlesFailure> fields = ReadCommitted(particles, big_cells->grid);
+  ASSERT_TRUE(fields.has_value());
+  if (is_merged_at_once) {
+    EXPECT_EQ(adjusted->merged_group_count, 1U);
+    EXPECT_EQ(adjusted->waiting_particle_count, 0U);
+    CheckOneMergedParticle(*fields, 2);
+    return;
+  }
+  EXPECT_EQ(adjusted->merged_group_count, 0U);
+  EXPECT_EQ(adjusted->waiting_particle_count, 2U);
+  ASSERT_EQ(fields->particle_count, 2U);
+  EXPECT_EQ(fields->id[0], 1U);
+  EXPECT_EQ(fields->id[1], 2U);
+  EXPECT_EQ(fields->merge_wait_passes[rested_index], 16U);
+  EXPECT_EQ(fields->merge_wait_passes[1 - rested_index], 1U);
+}
+
+// Ruling 9 b: the old count of a lone particle lets the chunk it joins merge at once only when that particle is the
+// first member of the chunk, the one of the lowest id. Joined by a particle of higher id it is first, and its count
+// reaches 16 in the pass; joined by one of lower id it is second, and the chunk waits for the count of its first.
+TEST(AdjustParticleCount, LoneParticleJoined_MergesAtOnceOnlyAsFirst) {
+  CheckTwoInOneCellAfterOnePass(0, true);
+  CheckTwoInOneCellAfterOnePass(1, false);
+}
+
+constexpr std::uint32_t kTwoBlockParentCount = 2;  // Split parents of one material, one in each of two blocks.
+
+// The two blocks that hold the split parents: the first one and the second one in block order.
+struct TwoBlocks {
+  std::uint32_t first = 0;
+  std::uint32_t second = 0;
+};
+
+// Two materials of liquid, with a parent of size level 0 in each of two blocks of the centre-split grid; the parent of
+// the second material stands 0.1 m from that of the first. Ids: material 0 has 1 and 2, material 1 has 3 and 4.
+CommittedScene BuildTwoMaterialParents(const grid::StaggeredGrid& grid) {
+  const MaterialParticlesSettings first_material = BuildSixMaterials()[0];
+  MaterialParticlesSettings second_material = first_material;
+  second_material.material_id = first_material.material_id + 1;
+  const std::array<MaterialParticlesSettings, 2> materials = {first_material, second_material};
+  std::expected<TestParticles, ParticlesFailure> built =
+      BuildTestParticles(materials, kMaxAddedPerTry, kTestGridCellBlocks);
+  EXPECT_TRUE(built.has_value());
+  std::expected<ParticlesTry, ParticlesFailure> first = BuildTry(built->particles);
+  EXPECT_TRUE(first.has_value());
+  for (std::size_t material_index = 0; material_index < materials.size(); ++material_index) {
+    const double shift = 0.1 * static_cast<double>(material_index);
+    const std::array<TestParticle, kTwoBlockParentCount> parents = {
+        BuildParticleAt({.x = 2.75 + shift, .y = 2.75, .z = 2.75}, 0, 8.0),
+        BuildParticleAt({.x = 5.75 + shift, .y = 5.75, .z = 5.75}, 0, 8.0),
+    };
+    const NewParticlesArrays arrays = BuildNewParticlesArrays(parents);
+    EXPECT_TRUE(AddParticles(*first, material_index, arrays.ToNewParticles(), AddReason::kFromSource).has_value());
+  }
+  EXPECT_TRUE(GroupParticlesByBlock(*first, grid).has_value());
+  EXPECT_TRUE(CommitTry(built->particles, std::move(*first), 0.5).has_value());
+  return {.test_particles = std::move(*built)};
+}
+
+// The ids of the particles that wait in material `material_index`, in the order of the waiting list.
+std::vector<std::uint64_t> CopyWaitingIds(const ParticlesTry& particles_try, std::size_t material_index) {
+  const std::size_t waiting_count = ParticlesTryAccess::State(particles_try).materials[material_index].waiting_count;
+  const WaitingList& waiting = ToStorage(ParticlesTryAccess::Owner(particles_try)).arrays[material_index].waiting_list;
+  return {waiting.id.data(), waiting.id.data() + waiting_count};
+}
+
+// The first and the second block of the grid that hold a particle of material 0.
+TwoBlocks FindBlocksOfParents(const ParticlesTry& particles_try, const grid::StaggeredGrid& grid) {
+  TwoBlocks blocks;
+  const std::expected<ParticleFields, ParticlesFailure> fields = BuildFieldsToRead(particles_try, 0, grid.all_blocks());
+  EXPECT_TRUE(fields.has_value());
+  if (!fields.has_value()) {
+    return blocks;
+  }
+  std::uint32_t occupied_block_count = 0;
+  for (std::uint32_t block = 0; block < fields->cell_blocks.block_count; ++block) {
+    if (fields->group_begin[block + 1] == fields->group_begin[block]) {
+      continue;
+    }
+    if (occupied_block_count == 0) {
+      blocks.first = block;
+    } else {
+      blocks.second = block;
+    }
+    occupied_block_count += 1;
+  }
+  EXPECT_EQ(occupied_block_count, kTwoBlockParentCount);
+  return blocks;
+}
+
+// The ids of the eight children of each parent, as consecutive ids from `first_id`.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): a first id and a count, as the callers name them.
+std::vector<std::uint64_t> BuildConsecutiveIds(std::uint64_t first_id, std::size_t count) {
+  std::vector<std::uint64_t> ids(count);
+  for (std::size_t offset = 0; offset < count; ++offset) {
+    ids[offset] = first_id + offset;
+  }
+  return ids;
+}
+
+// Ruling 18: the new ids are consecutive from the try's next id (5) block by block and, inside a block, material by
+// material. Two parents of each of two materials give 32 children: material 0 gets ids 5 to 12 in the first block and
+// 21 to 28 in the second, material 1 gets 13 to 20 and 29 to 36. One call over all blocks and two calls over the two
+// blocks give the same ids.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(AdjustParticleCount, TwoMaterials_IdsGoBlockByBlock) {
+  const auto centre_split = BuildCentreSplitGrid(kFirstVersion, RunOn::kCpu);
+  ASSERT_TRUE(centre_split.has_value());
+  const grid::StaggeredGrid& grid = centre_split->grid;
+  std::vector<std::uint64_t> expected_first;
+  std::vector<std::uint64_t> expected_second;
+  for (const std::uint64_t first_id : {std::uint64_t{5}, std::uint64_t{21}}) {
+    const std::vector<std::uint64_t> first_ids = BuildConsecutiveIds(first_id, 8);
+    const std::vector<std::uint64_t> second_ids = BuildConsecutiveIds(first_id + 8, 8);
+    expected_first.insert(expected_first.end(), first_ids.begin(), first_ids.end());
+    expected_second.insert(expected_second.end(), second_ids.begin(), second_ids.end());
+  }
+  for (const bool is_cut : {false, true}) {
+    SCOPED_TRACE(is_cut ? "two calls" : "one call");
+    CommittedScene scene = BuildTwoMaterialParents(grid);
+    Particles& particles = scene.test_particles.particles;
+    std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildGroupedTry(particles, grid);
+    ASSERT_TRUE(particles_try.has_value());
+    const TwoBlocks blocks = FindBlocksOfParents(*particles_try, grid);
+    ASSERT_LT(blocks.first, blocks.second);
+    const grid::CellBlockRange all_blocks = grid.all_blocks();
+    std::vector<grid::CellBlockRange> ranges = {all_blocks};
+    if (is_cut) {
+      ranges = {
+          {.first_block = 0, .block_count = blocks.second},
+          {.first_block = blocks.second, .block_count = all_blocks.block_count - blocks.second},
+      };
+    }
+    for (const grid::CellBlockRange& range : ranges) {
+      const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
+          AdjustParticleCount(*particles_try, grid, range);
+      ASSERT_TRUE(adjusted.has_value());
+    }
+    EXPECT_EQ(ParticlesTryAccess::State(*particles_try).next_particle_id, 37U);
+    EXPECT_EQ(CopyWaitingIds(*particles_try, 0), expected_first);
+    EXPECT_EQ(CopyWaitingIds(*particles_try, 1), expected_second);
+  }
 }
 
 // On the CPU the count rule keeps no stack and its estimate entry counts nothing; it is a driver-stack entry, which a

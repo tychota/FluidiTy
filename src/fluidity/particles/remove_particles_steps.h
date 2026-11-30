@@ -7,15 +7,15 @@
 // Idea: a call lists the indexes of the particles to remove, in ascending order. Each listed particle is visited once.
 //   Visiting it adds its amounts and sets its removal mark; the mark is set after every particle has been looked at,
 //   because a call that finds one particle already marked must change nothing. The CPU adds the amounts of all
-//   listed particles in list order. The GPU cuts the list into runs of kEntriesPerThreadBlock entries, one run for
+//   listed particles in list order. The GPU cuts the list into runs of kEntriesPerRun entries, one run for
 //   each thread block of the launch that gives each thread one entry. One thread adds a run in list order, and the CPU
 //   then adds the run sums in thread block order, so the sum does not depend on how many threads run.
 //   Example: 600 listed particles make 3 runs of 256, 256 and 88 entries; run 1 adds the entries 256 to 511.
 //
 // Words:
 //   run  the entries of the list that one thread block of the launch covers when each thread takes one entry
-// Owns:    RemoveParticlesCall, kEntriesPerThreadBlock, ComputeRemovalThreadBlockCount, kNoMarkedPosition,
-//          RemovalSum, ComputeRemovalSum, ComputeRemovalThreadBlockSum, ApplyRemovalMarkAt
+// Owns:    RemoveParticlesCall, kEntriesPerRun, ComputeRemovalRunCount, kNoMarkedPosition,
+//          RemovalSum, ComputeRemovalSum, ComputeRemovalRunSum, ApplyRemovalMarkAt
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), kThreadBlockSize (base/run_on_call.h), Vec3 (base/vec3.h),
 //          ParticleAmounts (particles/particle_fields.h)
 // Used by: RemoveParticles on the CPU, its GPU half, and the tests of removing
@@ -50,13 +50,13 @@ struct RemoveParticlesCall {
 };
 
 // The entries of one run: the threads of one thread block, one entry each.
-inline constexpr std::size_t kEntriesPerThreadBlock = kThreadBlockSize;
+inline constexpr std::size_t kEntriesPerRun = kThreadBlockSize;
 
 // The runs of a list of `index_count` entries: the last one may be short. 0 for an empty list.
 // Example: 600 entries give 3 runs; 256 give 1; 257 give 2.
-FLUIDITY_CPU_AND_GPU constexpr std::size_t ComputeRemovalThreadBlockCount(std::size_t index_count) noexcept {
-  const std::size_t whole_runs = index_count / kEntriesPerThreadBlock;
-  return whole_runs + (index_count % kEntriesPerThreadBlock != 0 ? 1 : 0);
+FLUIDITY_CPU_AND_GPU constexpr std::size_t ComputeRemovalRunCount(std::size_t index_count) noexcept {
+  const std::size_t whole_runs = index_count / kEntriesPerRun;
+  return whole_runs + (index_count % kEntriesPerRun != 0 ? 1 : 0);
 }
 
 // The answer of "no listed particle is marked yet".
@@ -109,16 +109,15 @@ ComputeRemovalSum(const RemoveParticlesCall& call, std::size_t first_position, s
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
-// Adds the amounts of one run, the entries [run * kEntriesPerThreadBlock, (run + 1) * kEntriesPerThreadBlock) of the
+// Adds the amounts of one run, the entries [run * kEntriesPerRun, (run + 1) * kEntriesPerRun) of the
 // list, or fewer for the last run, and finds the first marked particle among them.
 //
 // Method: ComputeRemovalSum over the run, so a thread sums its run in list order whatever the launch.
 // Example: see the file header.
-// Requires: run is below ComputeRemovalThreadBlockCount(call.index_count); the requirements of ComputeRemovalSum.
-FLUIDITY_CPU_AND_GPU inline RemovalSum
-ComputeRemovalThreadBlockSum(const RemoveParticlesCall& call, std::size_t run) noexcept {
-  const std::size_t first_position = run * kEntriesPerThreadBlock;
-  const std::size_t after_run = first_position + kEntriesPerThreadBlock;
+// Requires: run is below ComputeRemovalRunCount(call.index_count); the requirements of ComputeRemovalSum.
+FLUIDITY_CPU_AND_GPU inline RemovalSum ComputeRemovalRunSum(const RemoveParticlesCall& call, std::size_t run) noexcept {
+  const std::size_t first_position = run * kEntriesPerRun;
+  const std::size_t after_run = first_position + kEntriesPerRun;
   const std::size_t end_position = after_run < call.index_count ? after_run : call.index_count;
   return ComputeRemovalSum(call, first_position, end_position);
 }

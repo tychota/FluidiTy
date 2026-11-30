@@ -27,7 +27,7 @@ namespace {
 __global__ void SumEveryRun(RemoveParticlesCall call, std::size_t run_count, RemovalSum* run_sums) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t run = stride.first_item; run < run_count; run += stride.item_step) {
-    run_sums[run] = ComputeRemovalThreadBlockSum(call, run);
+    run_sums[run] = ComputeRemovalRunSum(call, run);
   }
 }
 
@@ -43,7 +43,7 @@ __global__ void MarkEveryListedParticle(RemoveParticlesCall call) {
 
 RunOnCallStatus ComputeRemovalSumsOnGpu(const RemoveParticlesCall& call, RemovalSum* run_sums) {
   // Steps: 1 memory for the sums  2 add every run  3 copy the sums to the CPU  4 free
-  const std::size_t run_count = ComputeRemovalThreadBlockCount(call.index_count);
+  const std::size_t run_count = ComputeRemovalRunCount(call.index_count);
   // Step 1.
   GpuArray<RemovalSum> gpu_run_sums;
   if (const RunOnCallStatus status = gpu_run_sums.Build(run_count); status != RunOnCallStatus::kDone) {

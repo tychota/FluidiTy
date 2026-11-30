@@ -78,6 +78,10 @@ FindLowestFailureOnGpu(const ParticlesStorage& storage, const ParticleFields& fi
       !read.has_value()) {
     return std::unexpected(ToParticlesFailure(read.error(), sizeof(ParticlesFailure)));
   }
+  // The record must be that of the lowest id found. Another id, or none, means no thread wrote the record.
+  if (failure.particle_id != lowest_failing_id) {
+    return std::unexpected(ParticlesFailure{.error = ParticlesError::kInternalFault, .particle_id = lowest_failing_id});
+  }
   return failure;
 }
 

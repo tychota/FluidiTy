@@ -178,15 +178,15 @@ CheckParticles(const ParticlesTry& particles_try, grid::CellBlockRange cell_bloc
 //   of every array the try changed and forgets the written marks. The try is used up, whatever the result.
 // Example: a try that added 2 particles to 5 and grouped commits 7 particles and time 0.25, and adds one to
 //   state_version.
-// Requires: `particles_try` was built from `particles`, of which no other try is alive.
+// Requires: `particles_try` was built from `particles`, of which no other try is alive, and was not moved from.
 // Fails: kGroupingStale  a particle waits or carries a removal mark: a try adds and removes only before it groups
 //                        (material_index; magnitude the particles that wait plus the marks set)
 //        kArrayPartlyWritten  a changed array is written for some cell blocks and not for all (material_index;
 //                        magnitude: the first cell block that lacks a mark of a changed array). Checked after
 //                        kGroupingStale.
 //        kRunOnCallFailed  the read of the written marks from the GPU failed
-//        kInternalFault   `particles_try` was moved from and holds no try (no call produces it), or the read of the
-//                        marks failed in a way no call produces
+//        kInternalFault  `particles_try` was moved from, which the Requires forbids and which holds nothing to
+//                        commit, or the read of the marks failed in a way no call produces
 //        On failure the try is dropped and the committed values, ids and versions are unchanged.
 // Read: docs/method-paper/fluidity-method.typ <sec-particle-try>
 std::expected<void, ParticlesFailure>

@@ -9,7 +9,6 @@
 #include <expected>
 #include <memory>
 #include <optional>
-#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -40,7 +39,7 @@
 // Whole scenes of the particles module on the CPU, each over many steps and many calls:
 //   1. A cloud of 200 liquid particles falls for 100 steps of 0.002 s: its mass and rest volume stay the same to the
 //      bit, its momentum along z changes by mass x gravity x 0.2 s, every step passes CheckParticles, and the cloud is
-//      grouped again more than once and fewer than 100 times.
+//      grouped again at least once and fewer than 100 times.
 //   2. The three-level cascade runs one pass on each of its grids, with the particles written to a snapshot and built
 //      from it again between the passes; the amounts before and after every pass agree to 1e-13.
 //   3. 50 particles of each of the six materials fall for 20 steps with one count pass after each step; snow and the
@@ -503,7 +502,7 @@ TEST(ParticlesScenes, BatchedAndWhole_CommitSameBytes) {
     SCOPED_TRACE(testing::Message() << "step " << step);
     ASSERT_TRUE(RunTestStep(whole->particles.particles, whole_grid, grouping_settings, kFallStepDuration).has_value());
     ASSERT_TRUE(ApplyBatchedStep(batched->particles.particles, loaded.particles, batched_grid, kBlocksPerBatch));
-    CheckSameBytes(whole->particles.particles, batched->particles.particles, whole_grid);
+    ASSERT_NO_FATAL_FAILURE(CheckSameBytes(whole->particles.particles, batched->particles.particles, whole_grid));
   }
   EXPECT_EQ(whole->particles.particles.state_version(), batched->particles.particles.state_version());
 }

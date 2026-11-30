@@ -138,7 +138,8 @@ struct AdjustParticleCountResult {
 // Order: new particles are in id order in the waiting list (see Places and ids); blocks in block order.
 // Example: see the file header.
 // Requires: GroupParticlesByBlock ran in this same try for `grid` (its grid version) and no stage moved, added or
-//   removed a particle since; `grid` and the particles are on one processor, which is the CPU or the GPU. A grouping
+//   removed a particle since (a move after the grouping is not detected; the call reads the particles as grouped);
+//   `grid` and the particles are on one processor, which is the CPU or the GPU. A grouping
 //   that an earlier try committed does not do: particles may have moved since, so group again first. A block is
 //   adjusted once between two groupings: the try keeps a byte for every block, set by a successful call for its range
 //   and cleared by each successful grouping. Calls may follow each other over other blocks (a range cut into pieces),

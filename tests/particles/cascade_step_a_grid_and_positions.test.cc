@@ -17,7 +17,7 @@
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/particles/testing/particles_support.h"
 
-// The grid of step 0 of the cascade is the largest test grid: 144 blocks and about 5,000 active cells. Building it
+// The grid of step 0 of the cascade is the largest test grid: 144 blocks and 6,120 active cells. Building it
 // takes longer than the 50 ms of a unit test in a debug build, so its checks are one functional test that builds it
 // once.
 

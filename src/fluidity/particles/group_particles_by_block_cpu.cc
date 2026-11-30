@@ -640,8 +640,8 @@ FindLowestMovedTooFar(const ParticlesStorage& storage, const MovedTooFarInputs& 
 
 std::expected<void, ParticlesFailure>
 GroupParticlesByBlock(ParticlesTry& particles_try, const grid::StaggeredGrid& grid) {
-  // Steps of <proc-group-particles>: 1 check the grid  2 to 5 find the order of every material  6 and 7 move and mark
-  // every material. Then the try records the grid.
+  // Steps of <proc-group-particles>: 1 check the grid  2 to 5 find the order of every material  6 move every material
+  // 7 mark: position_when_grouped, the waiting lists and the record of the grid version.
   ParticlesTryState& state = ParticlesTryAccess::State(particles_try);
   ParticlesStorage& storage = ToStorage(ParticlesTryAccess::Owner(particles_try));
 
@@ -672,7 +672,7 @@ GroupParticlesByBlock(ParticlesTry& particles_try, const grid::StaggeredGrid& gr
   }
   const grid::GridTables tables = grid.tables(storage.run_on);
 
-  // Steps 2 to 5: every material is checked before any array is written, so a failure leaves the try as it was.
+  // Steps 2 to 5: every material is checked before any array is moved, so a failure leaves the try as it was.
   // Ids are unique across all materials, so a kept particle outside the grid is reported by its id: the lowest over all
   // materials, whichever material holds it. Every material is therefore searched before the failure is returned. Any
   // other failure is returned at once.
@@ -699,7 +699,7 @@ GroupParticlesByBlock(ParticlesTry& particles_try, const grid::StaggeredGrid& gr
     return std::unexpected(lowest_outside_failure);
   }
 
-  // Steps 6 and 7.
+  // Steps 6 and 7, the first part: every material.
   for (std::size_t index = 0; index < state.materials.size(); ++index) {
     if (const std::expected<void, ParticlesFailure> moved =
             MoveMaterial(storage, index, material_orders[index], block_count, state.materials[index]);
@@ -708,7 +708,7 @@ GroupParticlesByBlock(ParticlesTry& particles_try, const grid::StaggeredGrid& gr
     }
   }
 
-  // The grid the groups belong to: a commit takes these over.
+  // Step 7, the record: the grid the groups belong to, which a commit takes over.
   state.block_count = block_count;
   state.grid_version = grid.version();
   state.has_grouped = true;

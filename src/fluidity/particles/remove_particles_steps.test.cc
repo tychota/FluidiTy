@@ -65,13 +65,13 @@ std::vector<grid::ReplayLaunch> BuildReplayLaunches() {
   return launches;
 }
 
-TEST(ComputeRemovalThreadBlockCount, AnyCount_RoundsUpToWholeRuns) {
-  EXPECT_EQ(ComputeRemovalThreadBlockCount(0), 0U);
-  EXPECT_EQ(ComputeRemovalThreadBlockCount(1), 1U);
-  EXPECT_EQ(ComputeRemovalThreadBlockCount(kEntriesPerThreadBlock), 1U);
-  EXPECT_EQ(ComputeRemovalThreadBlockCount(kEntriesPerThreadBlock + 1), 2U);
-  EXPECT_EQ(ComputeRemovalThreadBlockCount(kListedCount), kRunCount);
-  EXPECT_EQ(kEntriesPerThreadBlock, kThreadBlockSize);
+TEST(ComputeRemovalRunCount, AnyCount_RoundsUpToWholeRuns) {
+  EXPECT_EQ(ComputeRemovalRunCount(0), 0U);
+  EXPECT_EQ(ComputeRemovalRunCount(1), 1U);
+  EXPECT_EQ(ComputeRemovalRunCount(kEntriesPerRun), 1U);
+  EXPECT_EQ(ComputeRemovalRunCount(kEntriesPerRun + 1), 2U);
+  EXPECT_EQ(ComputeRemovalRunCount(kListedCount), kRunCount);
+  EXPECT_EQ(kEntriesPerRun, kThreadBlockSize);
 }
 
 TEST(ComputeRemovalSum, TwoParticles_AddsTheirAmountsInListOrder) {
@@ -102,7 +102,7 @@ TEST(ComputeRemovalSum, MarkedParticles_ReportTheFirstPositionAmongThoseAdded) {
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(ComputeRemovalThreadBlockSum, EveryThreadInEveryOrder_GivesTheSameSums) {
+TEST(ComputeRemovalRunSum, EveryThreadInEveryOrder_GivesTheSameSums) {
   Material material;
   // The list entries 300 and 520 are in runs 1 and 2 (entries 256 to 511 and 512 to 599); run 0 has none.
   material.removal_marks[material.listed_indexes[520]] = 2;
@@ -113,7 +113,7 @@ TEST(ComputeRemovalThreadBlockSum, EveryThreadInEveryOrder_GivesTheSameSums) {
   for (const grid::ReplayLaunch launch : BuildReplayLaunches()) {
     std::vector<RemovalSum> run_sums(kRunCount);
     grid::ApplyEveryThreadOfLaunch(kRunCount, launch, [&](std::size_t run) {
-      run_sums[run] = ComputeRemovalThreadBlockSum(call, run);
+      run_sums[run] = ComputeRemovalRunSum(call, run);
       return true;
     });
     for (std::size_t run = 0; run < kRunCount; ++run) {
