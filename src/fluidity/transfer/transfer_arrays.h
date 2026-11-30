@@ -3,11 +3,14 @@
 // Purpose: make the per-face and per-cell arrays of one material set once, at the limits of the run, so no stage
 //   allocates, and hand the arrays to code that runs on either processor.
 //
-// Idea: a run reserves one block of memory per processor (RunMemory). Every array here is one piece of that block,
+// Idea: a run reserves one block of memory per processor (RunMemory). Every array here, but ingredient_volume and an
+// empty filled_from_solved, is one piece of that block,
 //   built with room for max_cell_blocks blocks and bound to no grid, with step_try 0. A stage binds the arrays to the
-//   grid version it works on. Pieces are handed out in the order the members are declared; a piece that was handed out
-//   is never given back, even when a later piece of the same builder does not fit, so a failed builder leaves the
-//   earlier pieces counted in handed_out_bytes() of the block.
+//   grid version it works on, except an empty filled_from_solved (no piece, on the CPU whatever the run's processor),
+//   which a stage never binds to a GPU grid, and ingredient_volume (a plain buffer, never bound). Pieces are handed out
+//   in the order the members are declared; a piece that was handed out is never given back, even when a later piece of
+//   the same builder does not fit, so a failed builder leaves the earlier pieces counted in handed_out_bytes() of the
+//   block.
 //
 // Words:
 //   room  the number of cell blocks an array was built for (max_cell_blocks)
@@ -42,8 +45,8 @@ namespace fluidity::transfer {
 
 // Whether a snapshot keeps the values filled from solved source faces.
 enum class FilledFromSolved : std::uint8_t {
-  kNotKept,  // A set that no solve writes, or a snapshot before the forces: the array stays empty.
-  kKept,  // A set that a solve writes, after pressure.
+  kNotKept,  // A set that no solve writes: the array stays empty.
+  kKept,  // A set that a solve writes, after pressure only.
 };
 
 // Builds the arrays of a SolidsAtFaces with room for `max_cell_blocks` blocks on `run_on`, each as one piece of
@@ -71,7 +74,8 @@ BuildGridFromParticles(RunOn run_on, std::uint32_t max_cell_blocks, RunMemory& r
 // Builds the arrays of a GridSnapshot for `time`, in the order velocity, value_kind, is_source, side, outside_solid,
 // filled and, with kKept only, filled_from_solved. With kNotKept, filled_from_solved is an empty grid value: room 0,
 // on the CPU, a null data(), whatever `run_on` is, and nothing is taken from run_memory for it. step_try is 0.
-// Requires and fails as BuildSolidsAtFaces.
+// Requires and fails as BuildSolidsAtFaces, and also fails kBadInput for time kBeforeForces with kKept (design 5.3 and
+// 5.5: the array exists after pressure only); nothing is taken from run_memory in that case.
 std::expected<GridSnapshot, TransferFailure> BuildGridSnapshot(
     RunOn run_on,
     std::uint32_t max_cell_blocks,

@@ -131,6 +131,10 @@ std::expected<GridSnapshot, TransferFailure> BuildGridSnapshot(
   if (!processor.has_value()) {
     return std::unexpected(processor.error());
   }
+  // Design 5.3 and 5.5: values filled from solved source faces exist after pressure only.
+  if (time == GridTime::kBeforeForces && filled_from_solved == FilledFromSolved::kKept) {
+    return std::unexpected(TransferFailure{.error = TransferError::kBadInput});
+  }
   GridSnapshot snapshot;
   snapshot.time = time;
   const ArrayBuilder builder{.run_on = run_on, .max_cell_blocks = max_cell_blocks, .run_memory = run_memory};
@@ -215,7 +219,12 @@ GridSnapshotOnProcessor ToGridSnapshotOnProcessor(const GridSnapshot& snapshot) 
   assert(snapshot.velocity.run_on() == snapshot.side.run_on());
   assert(snapshot.velocity.run_on() == snapshot.outside_solid.run_on());
   assert(snapshot.velocity.run_on() == snapshot.filled.run_on());
-  // An empty filled_from_solved is always on the CPU with a null data(), so its run_on() is not compared.
+  // An empty filled_from_solved is always on the CPU with a null data(), so its run_on() is not compared; a kept one
+  // is.
+  assert(
+      snapshot.filled_from_solved.data() == nullptr
+      || snapshot.filled_from_solved.run_on() == snapshot.velocity.run_on()
+  );
   return {
       .velocity = snapshot.velocity.data(),
       .value_kind = snapshot.value_kind.data(),

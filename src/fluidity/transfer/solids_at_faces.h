@@ -3,11 +3,10 @@
 // Purpose: declare the record that tells the transfer stages, for each face, whether its centre is outside every
 //   solid, which plate side it is on, and how fast the nearest solid surface moves.
 //
-// Idea: particles and faces exchange velocity only on the same side of a plate, and a face with no particle may take
-// the
-//   velocity of the solid beside it. The solids module fills one record per time (the start and the end pose of a
-//   step), and the record serves every material set. This module only declares it and builds its arrays, so transfer
-//   compiles before the solids module exists.
+// Idea: particles and faces exchange velocity only on the same side of a plate, and a face with no particle may
+//   take the velocity of the solid beside it. The solids module fills one record per time (the start and the end pose
+//   of a step), and the record serves every material set. This module only declares it and builds its arrays, so
+//   transfer compiles before the solids module exists.
 //
 // Owns:    SolidsAtFaces
 // Uses:    CPU-only guard (base/cpu_only.h), FaceValues, GridVersion (grid/grid_values.h, grid/grid_ids.h), PlateSide,

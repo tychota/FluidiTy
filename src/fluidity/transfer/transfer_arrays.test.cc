@@ -155,6 +155,15 @@ TEST(BuildGridSnapshot, NotKept_LeavesFilledFromSolvedEmpty) {
   EXPECT_EQ(run_memory.handed_out_bytes(), ComputeGridSnapshotBytesWithoutFilledFromSolved());
 }
 
+TEST(BuildGridSnapshot, KeptBeforeForces_IsBadInput) {
+  RunMemory run_memory = BuildCpuRunMemory(kBlockBytes);
+  const std::expected<GridSnapshot, TransferFailure> snapshot =
+      BuildGridSnapshot(RunOn::kCpu, kEightBlocks, GridTime::kBeforeForces, FilledFromSolved::kKept, run_memory);
+  ASSERT_FALSE(snapshot.has_value());
+  EXPECT_EQ(snapshot.error().error, TransferError::kBadInput);
+  EXPECT_EQ(run_memory.handed_out_bytes(), 0U);
+}
+
 TEST(BuildGridSnapshot, Kept_AllocatesIt) {
   RunMemory run_memory = BuildCpuRunMemory(kBlockBytes);
   const std::expected<GridSnapshot, TransferFailure> snapshot =
@@ -226,6 +235,34 @@ TEST(BuildCellsFromParticles, LastPieceDoesNotFit_IsOutOfMemoryWithItsBytes) {
   ASSERT_FALSE(cells_from_particles.has_value());
   EXPECT_EQ(cells_from_particles.error().error, TransferError::kOutOfMemory);
   EXPECT_EQ(cells_from_particles.error().magnitude, static_cast<double>(kCellPlaces * 3 * sizeof(double)));
+  EXPECT_EQ(run_memory.handed_out_bytes(), 3 * ComputePieceBytes(kCellPlaces, sizeof(double)));
+}
+
+// The pieces of a SolidsAtFaces are taken in the order outside_solid, side, solid_velocity: a block that holds only
+// the first piece fails on the second, and a builder that took the side piece first would hand out nothing.
+TEST(BuildSolidsAtFaces, SecondPieceDoesNotFit_FailsOnSideAfterOutsideSolid) {
+  const std::size_t first_piece_bytes = ComputePieceBytes(kFacePlaces, sizeof(std::uint8_t));
+  RunMemory run_memory = BuildCpuRunMemory(first_piece_bytes);
+  const std::expected<SolidsAtFaces, TransferFailure> solids_at_faces =
+      BuildSolidsAtFaces(RunOn::kCpu, kEightBlocks, run_memory);
+  ASSERT_FALSE(solids_at_faces.has_value());
+  EXPECT_EQ(solids_at_faces.error().error, TransferError::kOutOfMemory);
+  EXPECT_EQ(solids_at_faces.error().magnitude, static_cast<double>(kFacePlaces * sizeof(contact::PlateSide)));
+  EXPECT_EQ(run_memory.handed_out_bytes(), first_piece_bytes);
+}
+
+// The pieces of a GridFromParticles are taken in the order mass, momentum, force, weight_sum, velocity, value_kind,
+// sides_reaching: a block that holds the first six fails on the last.
+TEST(BuildGridFromParticles, LastPieceDoesNotFit_FailsOnSidesReachingAfterValueKind) {
+  const std::size_t first_six_bytes =
+      5 * ComputePieceBytes(kFacePlaces, sizeof(double)) + ComputePieceBytes(kFacePlaces, sizeof(FaceValueKind));
+  RunMemory run_memory = BuildCpuRunMemory(first_six_bytes);
+  const std::expected<GridFromParticles, TransferFailure> grid_from_particles =
+      BuildGridFromParticles(RunOn::kCpu, kEightBlocks, run_memory);
+  ASSERT_FALSE(grid_from_particles.has_value());
+  EXPECT_EQ(grid_from_particles.error().error, TransferError::kOutOfMemory);
+  EXPECT_EQ(grid_from_particles.error().magnitude, static_cast<double>(kFacePlaces * sizeof(SidesAtFace)));
+  EXPECT_EQ(run_memory.handed_out_bytes(), first_six_bytes);
 }
 
 TEST(ToSolidsAtFacesOnProcessor, Built_PointsAtTheThreeArrays) {

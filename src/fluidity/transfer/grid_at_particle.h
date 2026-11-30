@@ -36,7 +36,8 @@ enum class GridOnlyReason : std::uint8_t {
 };
 inline constexpr int kGridOnlyReasonCount = 6;
 
-// What the grid gives one particle. Zero in every field when the particle was not written.
+// What the grid gives one particle. Zero bytes when built; the step reuses the buffer, so an entry the step did not
+// write holds an earlier step's values.
 struct GridAtParticle {
   Vec3 grid_velocity_at_particle{};  // m/s, after pressure.
   // m/s. Particle velocity minus grid velocity before forces at the particle. Zero when grid_only_reason is not kNone.
