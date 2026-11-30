@@ -1,0 +1,31 @@
+src/fluidity/transfer/CMakeLists.txt
+  s_57b17a821364a4::t_cbb5990eb406ab 12-13,19-22,33-34
+src/fluidity/transfer/transfer_buffers.h
+  s_57b17a821364a4::t_7851d73a59c819 1-134
+src/fluidity/transfer/transfer_buffers.test.cc
+  s_57b17a821364a4::t_a377c6e11f35dd 1-252
+src/fluidity/transfer/transfer_buffers_cpu.cc
+  s_57b17a821364a4::t_a0b17b04414353 1-79
+src/fluidity/transfer/transfer_memory_estimate.cc
+  s_57b17a821364a4::t_1d20560191b43b 1-138
+src/fluidity/transfer/transfer_memory_estimate.h
+  s_57b17a821364a4::t_54e2d70b202a8d 1-60
+src/fluidity/transfer/transfer_memory_estimate.test.cc
+  s_57b17a821364a4::t_7444392e067466 1-108
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "60f840242dc796384be94ee4c59de2a7c40ae58f",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
