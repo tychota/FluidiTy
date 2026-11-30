@@ -1,0 +1,276 @@
+// Test-only: the grids, solids, particles and arrays that the tests of the transfer stages share.
+//
+// Purpose: give every transfer test the same small frame, the same plates, particles written by hand or drawn from a
+//   seed, and the arrays one stage reads and writes, each built once and checked against the grid it lives on.
+//
+// Idea: a transfer stage reads the particles of one grid, the solids at its faces and the arrays of one material set.
+//   A test needs all of them to agree on one grid version. Every grid here has the same shape of frame, origin
+//   {0,0,0} with cells 0.1 m wide at the smallest size, and room for kTestGridCellBlocks cell blocks. The solids are
+//   plates and one flat floor at positions the tests name. A particle is a ParticleSpec; BuildSceneParticles adds
+//   the specs material by material, so ids follow the add order (1, 2, 3, ...), groups them by cell block, and then
+//   writes each particle's flags. Random numbers come from SplitMix64, whose output the integer arithmetic fixes, so
+//   every machine draws the same cloud.
+//   Example: the uniform grid has the cells 0..11 on each axis, so 27 cell blocks. A plate at x = 0.6 m with half
+//   thickness 0.01 m puts the 144 X faces on the plane x = 0.6 m inside the solid, the 144 on x = 0.5 m on the
+//   side against its normal and the 144 on x = 0.7 m on the side along it.
+//
+// Words:
+//   scene  the grid, the particles and the arrays of one test, built together
+//   spec   the values of one particle, before it is added
+// Owns:    BuildUniformGrid, BuildSizeStepGrid, BuildOneLayerGrid, kPlateId, kObliqueFloorId, PlateAtX, PlateAtY,
+//          ObliqueFloor, ApplySolidsAtFaces, ApplySolidsAtFacesByFunction, ParticleSpec, SceneMaterialKind,
+//          kMixtureIngredientCount, BuildSceneMaterials, SceneParticles, BuildSceneParticles, ApplyVelocityToParticle,
+//          ApplyPositionToParticle, BuildCloud, SceneArrays, BuildSceneArrays, GridFromParticlesWithMemory,
+//          BuildGridFromParticlesByFunction
+// Uses:    CPU-only guard (base/cpu_only.h), Axis (base/axis.h), Mat3, Vec3, RunOn, RunMemory, StaggeredGrid,
+//          TestGrid, GridFailure, SizeLevel, ParticleSizeLevel, ParticleFields, MaterialParticlesSettings, Particles,
+//          ParticlesTry, ParticlesFailure, TestParticles, Solid, PlateSide, TransferBuffers, SolidsAtFaces,
+//          GridFromParticles, GridSnapshot, CellsFromParticles, FilledFromSolved, TransferFailure (transfer/)
+// Implementation uses: BuildTestParticles, ComputeNextUnitDouble, kTestSeed, kTestGridCellBlocks,
+//          kTestMaxParticleCount (particles/testing/particles_support.h), BuildTestGrid
+//          (grid/testing/grid_support.h), BuildTransferMemoryEstimate (transfer/transfer_memory_estimate.h),
+//          ToTransferFailure (transfer/failure_mapping.h)
+// Used by: the tests of the transfer module (the library fluidity_transfer_test_support), never the library itself
+// Read:    docs/method-paper/fluidity-method.typ <sec-transfer>
+
+#pragma once
+
+// The guard comes first, so GPU code that includes this file stops at the guard before any library header.
+#include "fluidity/base/cpu_only.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <vector>
+
+#include "fluidity/base/axis.h"
+#include "fluidity/base/mat3.h"
+#include "fluidity/base/run_memory.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/base/vec3.h"
+#include "fluidity/contact/solid_shapes.h"
+#include "fluidity/grid/grid_error.h"
+#include "fluidity/grid/staggered_grid.h"
+#include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/particles/particle_fields.h"
+#include "fluidity/particles/particles.h"
+#include "fluidity/particles/particles_error.h"
+#include "fluidity/particles/particles_try.h"
+#include "fluidity/particles/testing/particles_support.h"
+#include "fluidity/transfer/cells_from_particles.h"
+#include "fluidity/transfer/grid_from_particles.h"
+#include "fluidity/transfer/grid_snapshot.h"
+#include "fluidity/transfer/solids_at_faces.h"
+#include "fluidity/transfer/transfer_arrays.h"
+#include "fluidity/transfer/transfer_buffers.h"
+#include "fluidity/transfer/transfer_error.h"
+
+namespace fluidity::transfer {
+
+// The grids below are built at grid version 1, on `run_on`, with room for particles::kTestGridCellBlocks (144) cell
+// blocks. A grid that fails to build gives its GridFailure.
+
+// The cells 0..11 on each axis at one size level, 0.1 m wide, origin {0,0,0}: 1,728 cells in 27 cell blocks. Every
+// face with its centre in [0.3, 0.9) m on each axis has its complete neighbourhood.
+std::expected<grid::TestGrid, grid::GridFailure> BuildUniformGrid(RunOn run_on);
+
+// Two size levels, biggest cells 0.2 m wide, origin {0,0,0}. The size-level-0 cells cover x in [0, 0.8) m, the
+// size-level-1 cells (0.1 m wide) cover x in [0.8, 1.6) m, and y and z are in [0, 0.8) m for both: 1 cell block of
+// size level 0 and 8 of size level 1, 9 in all.
+std::expected<grid::TestGrid, grid::GridFailure> BuildSizeStepGrid(RunOn run_on);
+
+// As the uniform grid, but z holds the cell 5 only (z in [0.5, 0.6) m): the cells 0..11 on x and y and one layer in
+// z, 3 x 3 x 1 = 9 cell blocks.
+std::expected<grid::TestGrid, grid::GridFailure> BuildOneLayerGrid(RunOn run_on);
+
+// The solid_id of the plates PlateAtX and PlateAtY make.
+inline constexpr std::uint32_t kPlateId = 7;
+
+// The solid_id of the floor ObliqueFloor makes.
+inline constexpr std::uint32_t kObliqueFloorId = 8;
+
+// A plate at rest with its middle plane at x = `plane_x` m: centre {plane_x, 0.6, 0.6}, normal {1,0,0}, half
+// thickness 0.01 m, solid_id kPlateId. A plate is unbounded sideways, so it cuts the whole domain.
+contact::Solid PlateAtX(double plane_x);
+
+// As PlateAtX for the plane y = `plane_y` m: centre {0.8, plane_y, 0.6}, normal {0,1,0}.
+contact::Solid PlateAtY(double plane_y);
+
+// A flat solid at rest through {0.6, 0.6, 0.25} m, normal {0.6, 0, 0.8} out of the solid, solid_id kObliqueFloorId.
+contact::Solid ObliqueFloor();
+
+// Fills the arrays of `solids_at_faces` for `solids` at `elapsed` seconds into the step, for every face piece of the
+// grid, in its face place order.
+//
+// Method: for the face piece's centre, ComputeSolidVelocitySample with a search distance of twice the cell width of
+//   the face's cell block gives side and solid_velocity. outside_solid is 0 when ComputeDistanceToSolid of any solid
+//   is at most 0 at that centre, else 1. A place that holds no face piece gets outside_solid 1 and empty values. time
+//   becomes `elapsed` and grid_version the grid's.
+// Units: m, world, and seconds.
+// Example: PlateAtX(0.6) on the uniform grid: the face at x = 0.6 m is inside (outside_solid 0, side {0, kNoPlate}),
+//   the face at x = 0.5 m is on {7, kAgainstNormal} and the face at x = 0.7 m on {7, kAlongNormal}.
+// Requires: `solids_at_faces` is bound to `staggered_grid` (ApplyGridVersion) and both are on the CPU; each solid
+//   passed CheckSolid.
+// Fails: the GridFailure of the first ReadValues or WriteValues that fails (kWrongGridVersion for an array bound to no
+//   grid).
+std::expected<void, grid::GridFailure> ApplySolidsAtFaces(
+    SolidsAtFaces& solids_at_faces,
+    const grid::StaggeredGrid& staggered_grid,
+    std::span<const contact::Solid> solids,
+    double elapsed
+);
+
+// Fills the arrays of `solids_at_faces` with sides that `plate_side_at_face` gives, for hand-made cases.
+//
+// Method: for each face piece, outside_solid is 1 and side is plate_side_at_face(centre of the face piece, its
+//   axis); solid_velocity is the empty sample. A place that holds no face piece gets the same empty values. time
+//   becomes `elapsed` and grid_version the grid's.
+// Requires and fails as ApplySolidsAtFaces.
+std::expected<void, grid::GridFailure> ApplySolidsAtFacesByFunction(
+    SolidsAtFaces& solids_at_faces,
+    const grid::StaggeredGrid& staggered_grid,
+    double elapsed,
+    const std::function<contact::PlateSide(Vec3 face_position, Axis axis)>& plate_side_at_face
+);
+
+// The materials BuildSceneMaterials knows, each with the arrays its particles carry.
+enum class SceneMaterialKind : std::uint8_t {
+  kLiquidWithPlateSide,  // One ingredient, carries plate_side.
+  kPlainLiquid,  // One ingredient, no plate_side.
+  kMixtureOfThree,  // Three ingredients, with fractions that sum to 1.
+  kSpringySolid,  // Carries springy_deformation and plate_side; keeps its count.
+  kGasMarkers,  // One ingredient, no plate_side. The mass is a weight, not kg.
+};
+
+// The ingredients of kMixtureOfThree.
+inline constexpr std::size_t kMixtureIngredientCount = 3;
+
+// Everything BuildSceneParticles needs to add one particle.
+struct ParticleSpec {
+  Vec3 position{};  // m, world.
+  Vec3 velocity{};  // m/s, world. Becomes velocity.for_next_step.
+  Mat3 fitted_velocity_change{};  // 1/s. Papers: APIC matrix C.
+  double mass = 0;  // kg.
+  double rest_volume = mass / 1000;  // m3. The default is the volume of water at 1,000 kg per m3.
+  double volume_ratio = 1;  // No unit. Current volume / rest volume.
+  // The particle's own size level. Empty: the size level of the cell that holds the position.
+  std::optional<particles::ParticleSizeLevel> size_level = std::nullopt;
+  contact::PlateSide plate_side{};  // Read only for a material that carries a plate side.
+  // No unit. Read only for kMixtureOfThree; the three fractions sum to 1.
+  std::array<double, kMixtureIngredientCount> ingredient_fractions{1.0, 0.0, 0.0};
+  Mat3 springy_deformation = kIdentity;  // No unit. Read only for kSpringySolid.
+  std::uint8_t flags = particles::kCarriesFittedChange | particles::kHasOwnMotion;  // Written after the grouping.
+  std::size_t material_index = 0;  // The position in the materials list of BuildSceneParticles.
+};
+
+// Builds the settings of one material for each kind, in order, with material ids 1, 2, ... and the limit
+// particles::kTestMaxParticleCount (4,096) each. Material index i of a scene is entry i.
+std::vector<particles::MaterialParticlesSettings> BuildSceneMaterials(std::span<const SceneMaterialKind> kinds);
+
+// Particles with the memory they live in and one open try that holds them grouped. `owner` is declared first, so the
+// try is destroyed first, as the try requires. Move-only.
+struct SceneParticles {
+  std::unique_ptr<particles::TestParticles> owner;
+  particles::ParticlesTry particles_try;
+};
+
+// Builds a scene's particles on `staggered_grid`: one AddParticles per material, materials in ascending order and the
+// specs of a material in the order listed, so ids run 1, 2, 3, ... in that add order; then GroupParticlesByBlock; then
+// writes the flags of each spec through BuildFieldsToChange(kFlags) over every cell block. The try is left open: no
+// CommitTry. A material's limit is kTestMaxParticleCount or its number of specs when that is larger.
+//
+// Example: specs for materials 0, 1, 0 give the ids 1 and 2 to the two specs of material 0 and the id 3 to the spec
+//   of material 1.
+// Requires: `staggered_grid` is on the CPU; every position lies in a cell of it unless the spec gives its size level.
+// Fails: kRunOnCallFailed  `run_on` is RunOn::kGpu (the scenes are CPU only for now)
+//        kBadInput         a spec's material_index is not below materials.size(), or a spec without a size level lies
+//        in
+//                          no cell of the grid
+//        (others)          the failure of BuildTestParticles, BuildTry, AddParticles, GroupParticlesByBlock or
+//                          BuildFieldsToChange
+std::expected<SceneParticles, particles::ParticlesFailure> BuildSceneParticles(
+    RunOn run_on,
+    const grid::StaggeredGrid& staggered_grid,
+    std::span<const ParticleSpec> specs,
+    std::span<const particles::MaterialParticlesSettings> materials
+);
+
+// Writes `velocity` as the velocity for the next step of the particle with `particle_id`, after the grouping, through
+// BuildFieldsToChange over every cell block. The grouping stays valid.
+// Fails: kBadInput  no particle has that id
+//        (others)   the failure of BuildFieldsToRead or BuildFieldsToChange
+std::expected<void, particles::ParticlesFailure> ApplyVelocityToParticle(
+    SceneParticles& scene_particles,
+    const grid::StaggeredGrid& staggered_grid,
+    std::uint64_t particle_id,
+    Vec3 velocity
+);
+
+// As ApplyVelocityToParticle for the position. Moving a particle out of its cell breaks the grouping.
+std::expected<void, particles::ParticlesFailure> ApplyPositionToParticle(
+    SceneParticles& scene_particles,
+    const grid::StaggeredGrid& staggered_grid,
+    std::uint64_t particle_id,
+    Vec3 position
+);
+
+// Builds `count` specs of material 0, each of mass 0.125e-3 kg and zero velocity, at the positions
+// low + (high - low) u, with u drawn from SplitMix64{kTestSeed} by ComputeNextUnitDouble: x, y and z in turn for each
+// particle. Two calls with the same arguments give the same positions to the bit.
+// Units: m, world.
+std::vector<ParticleSpec> BuildCloud(int count, Vec3 low, Vec3 high);
+
+// The arrays one set of materials uses, in one block of memory. `run_memory` is first, so it is destroyed last. Every
+// array is bound to the grid it was built for. Move-only.
+struct SceneArrays {
+  std::unique_ptr<RunMemory> run_memory;
+  TransferBuffers transfer_buffers;
+  SolidsAtFaces solids_at_start;
+  SolidsAtFaces solids_at_end;
+  GridFromParticles grid_from_particles;
+  GridSnapshot before_forces;
+  GridSnapshot after_pressure;
+  CellsFromParticles cells_from_particles;
+};
+
+// Builds the arrays of one material set for `particles` on `staggered_grid`: a RunMemory of exactly the transfer memory
+// estimate for one set (every ingredient of the scene counted, filled_from_solved kept or not as asked) plus the two
+// SolidsAtFaces, then the transfer buffers (all materials' limits together), the two SolidsAtFaces, the arrays of
+// the set, each bound with grid::ApplyGridVersion, and the grid_version of each record set to the grid's. step_try is
+// 0. Fails: as the builders of transfer/transfer_arrays.h and transfer/transfer_buffers.h, and kOutOfMemory when the
+//   block cannot be reserved.
+std::expected<SceneArrays, TransferFailure> BuildSceneArrays(
+    RunOn run_on,
+    const particles::Particles& scene_particles,
+    const grid::StaggeredGrid& staggered_grid,
+    std::uint32_t ingredient_count,
+    FilledFromSolved filled_from_solved
+);
+
+// A GridFromParticles with the memory its arrays live in. `run_memory` is first, so it is destroyed last.
+struct GridFromParticlesWithMemory {
+  std::unique_ptr<RunMemory> run_memory;
+  GridFromParticles grid_from_particles;
+};
+
+// Builds a hand-made GridFromParticles for snapshot tests, with its own memory.
+//
+// Method: for each face piece, the face is kNoValue with count 0 when `solids` says its centre is inside a solid
+//   (outside_solid 0). Otherwise velocity is velocity_at_face(centre, axis), value_kind kFromParticles, mass 1 kg,
+//   momentum = velocity (kg m/s), weight_sum 1, force 0, and sides_reaching holds one side, that of `solids`
+//   at the face. A place with no face piece is kNoValue. step_try is 1, grid_version the grid's, material_set {0, 0}.
+// Units: m/s along the face's axis for velocity_at_face; m, world, for the position.
+// Requires: `solids` is bound to `staggered_grid`, and both are on the CPU.
+// Fails: the failure of BuildRunMemory, BuildGridFromParticles or ApplyGridVersion, or of a read of `solids`.
+std::expected<GridFromParticlesWithMemory, TransferFailure> BuildGridFromParticlesByFunction(
+    const grid::StaggeredGrid& staggered_grid,
+    const SolidsAtFaces& solids,
+    const std::function<double(Vec3 face_position, Axis axis)>& velocity_at_face
+);
+
+}  // namespace fluidity::transfer

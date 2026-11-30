@@ -57,3 +57,17 @@ fluidity_add_test(
   LABEL no_gpu
 )
 fluidity_add_test(velocity_fit_test SOURCES velocity_fit.test.cc LABEL cpu)
+
+# Test-only: the grids, solids, particles and arrays that the tests of this module share. Never linked by the library.
+fluidity_add_test_library(
+  fluidity_transfer_test_support
+  SOURCES
+  testing/transfer_scenes.cc
+  LINKS
+  fluidity_particles_test_support
+  fluidity_grid_testing
+  fluidity_base_testing
+)
+fluidity_add_test(
+  transfer_scenes_test SOURCES testing/transfer_scenes.test.cc LABEL cpu LINKS fluidity_transfer_test_support
+)

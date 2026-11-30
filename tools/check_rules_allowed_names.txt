@@ -13,3 +13,6 @@ HasField  # decided predicate of the field list (design 3.1): reads as a sentenc
 CommitTry  # decided name (design 3.3): the try passed and replaces the committed state; glossary entry commit
 RejectTry  # decided name (design 3.3): drops a try of the particles; glossary entry reject
 RunTestStep  # decided name of the test helper that runs one try of a stand-in step: build, group, change, commit
+PlateAtX  # decided name of the transfer test scene: the plate at a given x, read as a phrase in the tests
+PlateAtY  # decided name of the transfer test scene: the plate at a given y, read as a phrase in the tests
+ObliqueFloor  # decided name of the transfer test scene: the flat floor whose normal leans toward +x
