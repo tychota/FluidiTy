@@ -1,0 +1,41 @@
+docs/superpowers/estimates/2026-11-29-functional-analysis/groupB.md
+  s_56b1e1a5849079::t_453bf5d79aabf0 1-152
+docs/superpowers/estimates/2026-11-29-functional-analysis/groupA.md
+  s_56b1e1a5849079::t_453bf5d79aabf0 1-202
+docs/superpowers/estimates/2026-11-29-functional-analysis/groupC.json
+  s_56b1e1a5849079::t_453bf5d79aabf0 1-1908
+docs/superpowers/estimates/2026-11-29-functional-analysis/groupA.json
+  s_56b1e1a5849079::t_453bf5d79aabf0 1-1450
+docs/superpowers/estimates/2026-11-29-functional-analysis/components-framework.md
+  s_56b1e1a5849079::t_453bf5d79aabf0 1-43
+docs/superpowers/estimates/2026-11-29-functional-analysis/rebuild-complexity.html
+  s_56b1e1a5849079::t_453bf5d79aabf0 1-366
+docs/superpowers/estimates/2026-11-29-functional-analysis/components.json
+  s_56b1e1a5849079::t_453bf5d79aabf0 1-1376
+docs/superpowers/estimates/2026-11-29-functional-analysis/groupB.json
+  s_56b1e1a5849079::t_453bf5d79aabf0 1-1587
+docs/superpowers/estimates/2026-11-29-functional-analysis/groupC.md
+  s_56b1e1a5849079::t_453bf5d79aabf0 1-202
+docs/superpowers/estimates/2026-11-29-functional-analysis/components.md
+  s_56b1e1a5849079::t_453bf5d79aabf0 1-170
+docs/superpowers/estimates/2026-11-29-functional-analysis/framework.md
+  s_56b1e1a5849079::t_453bf5d79aabf0 1-65
+docs/superpowers/estimates/2026-11-29-functional-analysis/README.md
+  s_56b1e1a5849079::t_1ee8e59ca98caf 1-27
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "36f91a63376c85d0f1e2dad49cbdb2a4d9aa954f",
+  "prompts": {},
+  "sessions": {
+    "s_56b1e1a5849079": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "136ad03a-4993-4f8e-9f9d-944a01a4a85b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
