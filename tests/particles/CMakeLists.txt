@@ -253,3 +253,28 @@ fluidity_add_test(
   fluidity_base_testing
   fluidity_particles_test_support
 )
+
+fluidity_add_test(
+  particles_scenes_functional_test
+  SOURCES
+  particles_scenes.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_particles_test_support
+)
+
+fluidity_add_test(
+  particles_scenes_on_gpu_test
+  SOURCES
+  particles_scenes_on_gpu.test.cc
+  LABEL
+  gpu
+  TIER
+  functional
+  LINKS
+  fluidity_base_testing
+  fluidity_particles_test_support
+)
