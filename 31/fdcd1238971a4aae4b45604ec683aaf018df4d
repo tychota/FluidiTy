@@ -1,0 +1,23 @@
+src/fluidity/particles/adjust_particle_count.h
+  s_57b17a821364a4::t_76b1cdf249711a 142-146
+src/fluidity/particles/particle_memory_estimate.h
+  s_57b17a821364a4::t_d5ea542a9e3f1f 122-125
+src/fluidity/particles/particles.h
+  s_57b17a821364a4::t_6927c5607635e4 67
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "31fdcd1238971a4aae4b45604ec683aaf018df4d",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
