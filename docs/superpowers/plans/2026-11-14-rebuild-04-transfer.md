@@ -285,7 +285,8 @@ the asserted sizes those of the stored elements? (3) which plausible wrong imple
 **Kind:** integration. **Review:** Opus: (1) do the estimate's bytes equal the bytes the builders hand out, entry by
 entry? (2) which plausible wrong implementation do the tests accept? **Needs:** Task 5. **Touches:**
 `src/fluidity/transfer/transfer_buffers.h`, `transfer_buffers_cpu.cc`, `transfer_memory_estimate.h`,
-`transfer_memory_estimate.cc`, `transfer_buffers.test.cc`, `transfer_memory_estimate.test.cc`,
+`transfer_memory_estimate.cc`, `transfer_status_record.h` (shared, fix round), `transfer_buffers.test.cc`,
+`transfer_memory_estimate.test.cc`, `transfer_status_record.shared.gpu_compile.test.cu` (fix round),
 `transfer/CMakeLists.txt`.
 
 **Brief:**

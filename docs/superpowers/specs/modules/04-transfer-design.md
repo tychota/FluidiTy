@@ -859,7 +859,7 @@ between stages.
 | `GridSnapshot` x 2 | velocity, kind, `is_source`, side, `outside_solid`, `filled` (and `filled_from_solved` after pressure) | per material set, read-only once saved | 67 to 115 per face |
 | `CellsFromParticles` | 3 doubles + 1 per scene ingredient | per material set | 24 + 8 I per cell |
 | `GridAtParticle` | 24 doubles, 2 bytes | `Buffer<GridAtParticle>` per material, owned by the step | 200 per particle |
-| failure record | error, id, face, axis, magnitude | transfer, one per pass | 32 |
+| `TransferStatusRecord` (shared `transfer_status_record.h`, as built Task 6) | `failure_key` (`kNoFailureKey` = all ones when none, so the integer minimum keeps the first), 6 reason counts, 2 face counts | transfer, one per pass | 72 |
 
 GPU functions: one thread per particle for pass 2 and for `GridToParticles`; one thread per face for passes
 3 and 4 and for the fills; one launch per set and stage. The counted material indexes are read from the host
