@@ -13,6 +13,7 @@
 #include "fluidity/grid/nearby_face_weights.h"
 #include "fluidity/transfer/face_value_types.h"
 #include "fluidity/transfer/transfer_buffers.h"
+#include "fluidity/transfer/transfer_status_record.h"
 
 namespace fluidity::transfer {
 namespace {
@@ -50,7 +51,8 @@ MemoryEstimateEntry BuildGivenEntry(std::string_view name, std::uint64_t given_c
   };
 }
 
-// The most ingredients for which 8 bytes each fit the 32-bit bytes_each of an entry: 2^28.
+// The most ingredients that BuildTransferMemoryEstimate accepts: 2^28. Eight bytes each, at most 2^31, fit the 32-bit
+// bytes_each of an entry with room to spare (2^29 - 1 is the most that fits).
 [[maybe_unused]] constexpr std::uint32_t kMaxIngredientCount = 268435456;
 
 // The bytes of one stored element, as the entry's bytes_each.

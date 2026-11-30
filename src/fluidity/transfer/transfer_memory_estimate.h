@@ -7,14 +7,16 @@
 //   with 240 face places and 64 cell places: GridFromParticles 61 x 240, a snapshot before forces 67 x 240, a snapshot
 //   after pressure 115 x 240 (67 x 240 for a set no solve writes), CellsFromParticles (24 + 8 I) x 64 for I
 //   ingredients: 59,856 + 512 I bytes for a set a solve writes. The working buffers cost 168 bytes per particle.
-//   SolidsAtFaces and GridAtParticle are not here: the first is shared by all sets and the second belongs to the step.
+//   SolidsAtFaces and GridAtParticle are not here: the step's two SolidsAtFaces (start and end) are counted by
+//   solids::BuildSolidsMemoryEstimate (design 08, GPU layout; design 10), and GridAtParticle belongs to the step.
 //
 // Words:
 //   memory estimate  the list of entries of a module or a run: every array it will allocate
 //   set              the materials that share one grid velocity (transfer/material_set.h)
 // Owns:    BuildTransferMemoryEstimate
 // Uses:    CPU-only guard (base/cpu_only.h), MemoryEstimateEntry (base/memory_count.h)
-// Used by: the step's run plan, BuildTransferBuffers and the builders of transfer_arrays.h
+// Used by: the step's run plan. BuildTransferBuffers and the builders of transfer_arrays.h hand out the same bytes;
+//          their tests compare the two
 // Read:    docs/method-paper/fluidity-method.typ <sec-memory-estimate>
 
 #pragma once
@@ -47,7 +49,9 @@ namespace fluidity::transfer {
 //   entries sum to 59,856 + 1,536 = 61,392 bytes.
 // Requires: sets_without_solve <= material_set_count; ingredient_count >= 1 and at most 2^28, so that 8 bytes per
 //   ingredient fit the 32-bit bytes_each; material_set_count at most 2^32 - 1 (assert in debug builds). In a release
-//   build a larger value is held at the largest 32-bit number, which gives a sum below the real need.
+//   build a material_set_count above the limit is held at the largest 32-bit number, which gives a sum below the real
+//   need, and an ingredient_count of 2^29 or more makes the 32-bit bytes_each wrap, which also gives a sum below the
+//   real need. Neither is reachable: particles::kMaxIngredientCount is 8 per material.
 // Fails: never.
 // Read: docs/method-paper/fluidity-method.typ <sec-memory-estimate>
 std::vector<MemoryEstimateEntry> BuildTransferMemoryEstimate(

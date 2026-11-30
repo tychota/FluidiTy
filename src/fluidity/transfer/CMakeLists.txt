@@ -15,6 +15,7 @@ fluidity_add_headers(
   transfer_error.h
   transfer_message.h
   transfer_settings.h
+  transfer_status_record.h
   velocity_fit.h
 )
 
@@ -43,4 +44,9 @@ fluidity_add_test(transfer_memory_estimate_test SOURCES transfer_memory_estimate
 fluidity_add_test(transfer_settings_test SOURCES transfer_settings.test.cc LABEL cpu)
 fluidity_add_test(transfer_error_shared_gpu_compile_test SOURCES transfer_error.shared.gpu_compile.test.cu LABEL no_gpu)
 fluidity_add_test(transfer_message_test SOURCES transfer_message.test.cc LABEL cpu)
+fluidity_add_test(
+  transfer_status_record_shared_gpu_compile_test
+  SOURCES transfer_status_record.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
 fluidity_add_test(velocity_fit_test SOURCES velocity_fit.test.cc LABEL cpu)

@@ -1,8 +1,10 @@
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <limits>
+#include <span>
 #include <utility>
 
 #include "fluidity/base/buffer.h"
@@ -13,6 +15,7 @@
 #include "fluidity/transfer/failure_mapping.h"
 #include "fluidity/transfer/transfer_buffers.h"
 #include "fluidity/transfer/transfer_error.h"
+#include "fluidity/transfer/transfer_status_record.h"
 
 namespace fluidity::transfer {
 namespace {
@@ -72,6 +75,17 @@ BuildTransferBuffers(RunOn run_on, std::size_t max_particle_count, std::size_t m
   }
   if (!built.has_value()) {
     return std::unexpected(built.error());
+  }
+
+  // Step 4: the piece is zero-filled, which reads as a failure with key 0. Store "no failure" so that a stage can keep
+  // the first failure with a minimum. The write goes through WriteBuffer, which also reaches a GPU piece.
+  const std::array<TransferStatusRecord, 1> no_failure_record = {TransferStatusRecord{}};
+  const std::expected<void, BufferError> written = WriteBuffer<TransferStatusRecord>(
+      std::span<const TransferStatusRecord>(no_failure_record),
+      transfer_buffers.status_record_
+  );
+  if (!written.has_value()) {
+    return std::unexpected(ToTransferFailure(written.error(), sizeof(TransferStatusRecord)));
   }
   return transfer_buffers;
 }

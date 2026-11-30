@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -23,6 +24,7 @@
 #include "fluidity/transfer/transfer_arrays.h"
 #include "fluidity/transfer/transfer_error.h"
 #include "fluidity/transfer/transfer_memory_estimate.h"
+#include "fluidity/transfer/transfer_status_record.h"
 
 namespace fluidity::transfer {
 namespace {
@@ -76,9 +78,25 @@ TEST(BuildTransferBuffers, StatusRecord_HoldsEveryReasonCount) {
   ApplyTestCounts(*record);
   EXPECT_EQ(sizeof(record->particle_count_by_reason) / sizeof(std::uint64_t), std::size_t{kGridOnlyReasonCount});
   EXPECT_EQ(ComputeReasonCountSum(*record), 21U);
-  EXPECT_EQ(record->failure_key, 0U);
+  EXPECT_EQ(record->failure_key, kNoFailureKey);
   EXPECT_EQ(record->face_count_from_particles, 100U);
   EXPECT_EQ(record->face_count_too_few_particles, 200U);
+}
+
+// The block is zeroed, so the builder has to store "no failure" itself: a minimum against 0 would never record a key.
+TEST(BuildTransferBuffers, FreshStatusRecord_HoldsNoFailureAndZeroCounts) {
+  std::expected<RunMemory, BufferError> run_memory = BuildRunMemory(RunOn::kCpu, kSmallBlockBytes);
+  ASSERT_TRUE(run_memory.has_value());
+  const std::expected<TransferBuffers, TransferFailure> transfer_buffers =
+      BuildTransferBuffers(RunOn::kCpu, 10, 1, *run_memory);
+  ASSERT_TRUE(transfer_buffers.has_value());
+  ASSERT_EQ(transfer_buffers->status_record().size(), 1U);
+  const TransferStatusRecord& record = transfer_buffers->status_record().data()[0];
+  EXPECT_EQ(record.failure_key, std::numeric_limits<std::uint64_t>::max());
+  EXPECT_EQ(ComputeReasonCountSum(record), 0U);
+  EXPECT_EQ(record.face_count_from_particles, 0U);
+  EXPECT_EQ(record.face_count_too_few_particles, 0U);
+  EXPECT_EQ(std::min(record.failure_key, std::uint64_t{7}), 7U);  // A minimum can now keep a first failure.
 }
 
 TEST(BuildTransferBuffers, ZeroMaterials_IsBadInput) {
@@ -109,7 +127,21 @@ TEST(BuildTransferBuffers, ParticleCountWhoseBytesWrap_IsOutOfMemory) {
       BuildTransferBuffers(RunOn::kCpu, too_many_particles, 3, *run_memory);
   ASSERT_FALSE(transfer_buffers.has_value());
   EXPECT_EQ(transfer_buffers.error().error, TransferError::kOutOfMemory);
+  EXPECT_EQ(transfer_buffers.error().magnitude, static_cast<double>(std::numeric_limits<std::uint64_t>::max()));
   EXPECT_EQ(run_memory->handed_out_bytes(), 0U);
+}
+
+// 100 particles and 3 materials need pieces of 16,896, 256 and 256 bytes. A block one piece short takes the first two
+// and fails on the status record, whose unrounded 72 bytes are the magnitude.
+TEST(BuildTransferBuffers, BlockOnePieceShort_IsOutOfMemoryWithTheFailingPiecesBytes) {
+  std::expected<RunMemory, BufferError> run_memory = BuildRunMemory(RunOn::kCpu, 16896U + 256U);
+  ASSERT_TRUE(run_memory.has_value());
+  const std::expected<TransferBuffers, TransferFailure> transfer_buffers =
+      BuildTransferBuffers(RunOn::kCpu, 100, 3, *run_memory);
+  ASSERT_FALSE(transfer_buffers.has_value());
+  EXPECT_EQ(transfer_buffers.error().error, TransferError::kOutOfMemory);
+  EXPECT_EQ(transfer_buffers.error().magnitude, 72.0);
+  EXPECT_EQ(run_memory->handed_out_bytes(), 16896U + 256U);
 }
 
 TEST(BuildTransferBuffers, GpuWithoutAGpu_IsRunOnCallFailed) {
@@ -125,14 +157,17 @@ TEST(BuildTransferBuffers, GpuWithoutAGpu_IsRunOnCallFailed) {
   EXPECT_EQ(run_memory->handed_out_bytes(), 0U);
 }
 
-constexpr std::uint32_t kBlocks = 1000;
+// An odd block count: an 8-byte face array is 1,918,080 B, which is not a multiple of 256, so it rounds up and a merged
+// entry would round differently.
+constexpr std::uint32_t kBlocks = 999;
 constexpr std::uint32_t kIngredients = 3;
 constexpr std::size_t kMaterials = 2;
 constexpr std::size_t kParticles = 1000;
 constexpr std::size_t kSets = 2;
 constexpr std::size_t kSetsWithoutSolve = 1;
 
-// The estimate of the transfer arrays plus the three arrays of one SolidsAtFaces, which the step shares between sets.
+// The estimate of the transfer arrays plus the three arrays of one SolidsAtFaces. The step's SolidsAtFaces are counted
+// by solids::BuildSolidsMemoryEstimate (design 08, GPU layout); they are added here only so the block holds them.
 std::vector<MemoryEstimateEntry> BuildEstimateWithSolidsAtFaces() {
   std::vector<MemoryEstimateEntry> estimate =
       BuildTransferMemoryEstimate(kIngredients, kMaterials, kSets, kSetsWithoutSolve);
@@ -227,7 +262,7 @@ std::expected<EveryArray, TransferFailure> BuildEveryArray(RunMemory& run_memory
 }
 
 // Design 7: the estimate counts what the builders hand out, array by array. The block is reserved from the estimate
-// plus the shared SolidsAtFaces, so every piece fits and none is left. Zero-fills about 110 MB once.
+// plus the shared SolidsAtFaces, so every piece fits and none is left. Zero-fills about 131 MB once.
 TEST(BuildTransferBuffers, IntoRunMemory_HandsOutExactlyTheEstimate) {
   const MemoryCounts counts = {
       .cell_blocks = kBlocks,

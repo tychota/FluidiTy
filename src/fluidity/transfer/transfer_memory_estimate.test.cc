@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "fluidity/base/memory_count.h"
-#include "fluidity/transfer/transfer_buffers.h"
+#include "fluidity/transfer/transfer_status_record.h"
 
 namespace fluidity::transfer {
 namespace {
@@ -94,6 +94,70 @@ TEST(BuildTransferMemoryEstimate, NearbyFaceSumsBuffers_Is168BytesPerParticle) {
   EXPECT_EQ(estimate[2].given_count, 1U);
   EXPECT_EQ(estimate[2].bytes_each, 72U);
   EXPECT_EQ(sizeof(TransferStatusRecord), 72U);
+}
+
+// One expected entry: what each array of the estimate is counted per and how big it is.
+struct ExpectedEntry {
+  std::string_view name;
+  CountedPer counted_per;
+  std::uint32_t bytes_each;
+  std::uint32_t copies;
+};
+
+ExpectedEntry
+BuildExpectedEntry(std::string_view name, CountedPer counted_per, std::uint32_t bytes_each, std::uint32_t copies) {
+  return {.name = name, .counted_per = counted_per, .bytes_each = bytes_each, .copies = copies};
+}
+
+void CheckEntryIs(const MemoryEstimateEntry& entry, const ExpectedEntry& expected) {
+  EXPECT_EQ(entry.name, expected.name);
+  EXPECT_EQ(entry.counted_per, expected.counted_per) << expected.name;
+  EXPECT_EQ(entry.bytes_each, expected.bytes_each) << expected.name;
+  EXPECT_EQ(entry.copies, expected.copies) << expected.name;
+}
+
+// The estimate lists one entry per array, never merged, in the order the builders take them. The unit tests above sum
+// unrounded bytes, which a merged entry would not change, so this one pins every name and figure.
+// Called with 3 ingredients, 5 materials, 2 sets of which 1 has no solve.
+TEST(BuildTransferMemoryEstimate, OneEntryPerArray_InTheOrderOfTheBuilders) {
+  constexpr CountedPer kFace = CountedPer::kFacePlace;
+  constexpr CountedPer kCell = CountedPer::kCellPlace;
+  const std::vector<ExpectedEntry> expected = {
+      BuildExpectedEntry("transfer: working buffers: nearby face sums", CountedPer::kParticle, 168, 1),
+      BuildExpectedEntry("transfer: working buffers: material offsets", CountedPer::kGivenCount, 8, 1),
+      BuildExpectedEntry("transfer: working buffers: status record", CountedPer::kGivenCount, 72, 1),
+      BuildExpectedEntry("transfer: grid from particles: mass", kFace, 8, 2),
+      BuildExpectedEntry("transfer: grid from particles: momentum", kFace, 8, 2),
+      BuildExpectedEntry("transfer: grid from particles: force", kFace, 8, 2),
+      BuildExpectedEntry("transfer: grid from particles: weight sum", kFace, 8, 2),
+      BuildExpectedEntry("transfer: grid from particles: velocity", kFace, 8, 2),
+      BuildExpectedEntry("transfer: grid from particles: value kind", kFace, 1, 2),
+      BuildExpectedEntry("transfer: grid from particles: sides reaching", kFace, 20, 2),
+      BuildExpectedEntry("transfer: snapshot before forces: velocity", kFace, 8, 2),
+      BuildExpectedEntry("transfer: snapshot before forces: value kind", kFace, 1, 2),
+      BuildExpectedEntry("transfer: snapshot before forces: is source", kFace, 1, 2),
+      BuildExpectedEntry("transfer: snapshot before forces: side", kFace, 8, 2),
+      BuildExpectedEntry("transfer: snapshot before forces: outside solid", kFace, 1, 2),
+      BuildExpectedEntry("transfer: snapshot before forces: filled", kFace, 48, 2),
+      BuildExpectedEntry("transfer: snapshot after pressure: velocity", kFace, 8, 2),
+      BuildExpectedEntry("transfer: snapshot after pressure: value kind", kFace, 1, 2),
+      BuildExpectedEntry("transfer: snapshot after pressure: is source", kFace, 1, 2),
+      BuildExpectedEntry("transfer: snapshot after pressure: side", kFace, 8, 2),
+      BuildExpectedEntry("transfer: snapshot after pressure: outside solid", kFace, 1, 2),
+      BuildExpectedEntry("transfer: snapshot after pressure: filled", kFace, 48, 2),
+      BuildExpectedEntry("transfer: snapshot after pressure: filled from solved", kFace, 48, 1),
+      BuildExpectedEntry("transfer: cells from particles: mass", kCell, 8, 2),
+      BuildExpectedEntry("transfer: cells from particles: rest volume", kCell, 8, 2),
+      BuildExpectedEntry("transfer: cells from particles: current volume", kCell, 8, 2),
+      BuildExpectedEntry("transfer: cells from particles: ingredient volume", kCell, 24, 2),
+  };
+  const std::vector<MemoryEstimateEntry> estimate = BuildTransferMemoryEstimate(3, 5, 2, 1);
+  ASSERT_EQ(estimate.size(), expected.size());
+  for (std::size_t index = 0; index < expected.size(); ++index) {
+    CheckEntryIs(estimate[index], expected[index]);
+  }
+  EXPECT_EQ(estimate[1].given_count, 5U);
+  EXPECT_EQ(estimate[2].given_count, 1U);
 }
 
 TEST(BuildTransferMemoryEstimate, EveryEntry_IsInTheRunsMemoryForTheWholeRun) {
