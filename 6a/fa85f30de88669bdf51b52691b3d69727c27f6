@@ -1,0 +1,19 @@
+src/fluidity/particles/split_and_merge_math.h
+  s_1167835584bc52::t_fc9d951f861009 261
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6afa85f30de88669bdf51b52691b3d69727c27f6",
+  "prompts": {},
+  "sessions": {
+    "s_1167835584bc52": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "agent-a17b0c74d39ba25f2",
+        "model": "unknown"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
