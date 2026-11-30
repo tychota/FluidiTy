@@ -1,0 +1,21 @@
+docs/glossary.md
+  s_57b17a821364a4::t_10bc6988f8639b 174-179,339
+docs/method-paper/fluidity-method.typ
+  s_57b17a821364a4::t_b2e40a36b8fac3 115-116,258-262,3832-4172
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7f49cc8da5dbaed001c4b95d30f99b9bdd2d39a1",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
