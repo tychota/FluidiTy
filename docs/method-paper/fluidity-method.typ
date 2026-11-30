@@ -40,6 +40,10 @@
 #import "figures/particle_add_remove_order.typ": particle-add-remove-order-figure
 #import "figures/particle_split.typ": particle-split-figure
 #import "figures/particle_merge.typ": particle-merge-figure
+#import "figures/same_side_weights.typ": same-side-weights-figure
+#import "figures/grid_snapshots.typ": grid-snapshots-figure
+#import "figures/filled_face.typ": filled-face-figure
+#import "figures/fixed_order.typ": fixed-order-figure
 
 #let serif = ("Equity OT A", "Libertinus Serif")
 #let sans = ("Hermes Maia OT 3", "Libertinus Sans")
@@ -3875,6 +3879,15 @@ Nothing in these formulas assumes 27 faces, faces of one size or weights that ad
 one rule serves the complete uniform case (where $W = 1$, $bold(G) = 0$ and $bold(m) = 0$ up to rounding), the sides
 of the domain, plates and changes of cell size. A particle with no kept face on some axis, a weight sum $W$ at or
 below 0, has nothing to give or to read: that is the error `kNoFaceOnSameSide`.
+@fig-same-side-weights shows the kept and the left-out faces of one particle beside a plate.
+
+#figure(
+  same-side-weights-figure(),
+  placement: auto,
+  caption: [One particle beside a plate, with its nearby faces on the three face sets of a vertical slice (the Y faces
+    are seen end on). Faces across the plate are hollow and left out; each kept face is a dot whose area is its weight
+    $hat(w)_f$. The mean offset $bold(m)$ (arrow) points toward the kept faces.],
+) <fig-same-side-weights>
 
 == Particles to the grid <sec-particles-to-grid>
 
@@ -3964,7 +3977,15 @@ $bold(v)_p^"next" = bold(v)_p + bold(g)_"grav" Delta t$, as it should. Saved aft
 would already hold $bold(v)_p + bold(g)_"grav" Delta t$, the own motion would be $-bold(g)_"grav" Delta t$, and the
 particle would get $(bold(v)_p + bold(g)_"grav" Delta t) - alpha bold(g)_"grav" Delta t = bold(v)_p + (1 - alpha)
 bold(g)_"grav" Delta t$: gravity would be counted only as $(1 - alpha)$ times, so with $alpha = 1$ a falling particle
-would never speed up.
+would never speed up (@fig-grid-snapshots).
+
+#figure(
+  grid-snapshots-figure(),
+  placement: auto,
+  caption: [One step of a freely falling particle. The grid velocity at the particle (line) rises by
+    $bold(g)_"grav" Delta t$ between the two snapshots (dots), so the rise reaches the particle once. A snapshot saved
+    after gravity (hollow dot) would give an own motion that cancels the rise.],
+) <fig-grid-snapshots>
 
 == Filled faces <sec-filled-faces>
 
@@ -4010,6 +4031,15 @@ grid; the solid
 correction here removes the motion into or out of the solid at the face. Source faces are found through the grid's face
 search
 instead of scanning every face, and the snapshot stages read source faces up to 4 cell widths away (@sec-fixed-order).
+@fig-filled-face shows one face filled for a particle across a plate.
+
+#figure(
+  filled-face-figure(),
+  placement: auto,
+  caption: [One face $f$ filled for a particle on the other side of a plate. The source faces of the particle's side
+    inside the dashed circle of radius 2 give the fit; the fitted velocity at $f$ then loses its part along the
+    plate's normal $bold(n)$.],
+) <fig-filled-face>
 
 *After the pressure.* The second snapshot fills in the same way, with sides and solids at the end pose, and one more
 rule.
@@ -4132,7 +4162,14 @@ the CPU and the GPU both run, gives 0, and so would a later block-owned GPU sche
 then merges. One running sum over the whole visit gives $10^16$, $10^16$, 0 and then 1, so 1, which a block-owned scheme
 could not reproduce. Neither equals the exact 2; the contract picks the first. Batches do not change this: the batch
 that owns a face loads every source block as its border, so the sources of a face are never split across batches. The
-example is extreme on purpose: it shows that the order of additions is part of the answer.
+example is extreme on purpose: it shows that the order of additions is part of the answer (@fig-fixed-order).
+
+#figure(
+  fixed-order-figure(),
+  placement: auto,
+  caption: [The worked example. One partial for each source block, added by block index, gives the same values in the
+    face-owned loop and in a block-owned scheme; one running sum over the whole visit gives another value.],
+) <fig-fixed-order>
 
 *Ranges and borders.* `ParticlesToGrid` for a range of blocks writes the faces the range owns and reads the particle
 groups of every block that `FindCellsNearFace` can name: the border is the cells touching a face's two cells
