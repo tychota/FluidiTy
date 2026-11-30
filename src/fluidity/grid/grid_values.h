@@ -72,7 +72,9 @@ class GridValues {
   static_assert(kPlacesPerBlock >= 1, "a block holds at least one place");
 
  public:
-  // An empty value: room 0, bound to no grid, run_on() of a default Buffer (CPU). The state of a moved-from value.
+  // An empty value: room 0, bound to no grid, always on the CPU, with a null data(). It may only be moved into and
+  // destroyed; reading it, writing it, or binding it to a grid on the GPU is not allowed. A moved-from CPU value is
+  // in this state; a moved-from GPU value keeps RunOn::kGpu, so it is not.
   GridValues() = default;
   GridValues(const GridValues&) = delete;
   GridValues& operator=(const GridValues&) = delete;
@@ -212,7 +214,7 @@ class GridValuesAccess {
   template <BufferValue Value, int kPlacesPerBlock>
   static std::expected<GridValues<Value, kPlacesPerBlock>, GridFailure>
   BuildBoundGridValues(const StaggeredGrid& grid, RunMemory& run_memory) {
-    // An empty grid has no block, and values of room 0 do not exist: it gets room for 1.
+    // An empty grid has no block; it still gets room for 1 block, so the buffer is never empty.
     const std::uint32_t room = std::max<std::uint32_t>(grid.counts().cell_blocks, 1);
     std::expected<GridValues<Value, kPlacesPerBlock>, GridFailure> values =
         BuildGridValues<Value, kPlacesPerBlock>(grid.run_on(), room, run_memory);
@@ -296,7 +298,7 @@ ApplyGridVersion(GridValues<Value, kPlacesPerBlock>& values, const StaggeredGrid
 // tests, tools and values that are built once.
 //
 // Method: the room form of BuildCellValues with the grid's processor and block count, then ApplyGridVersion. A grid of
-//   no block gets room for 1 block, since values of room 0 do not exist.
+//   no block still gets room for 1 block, so its buffer is never empty.
 // Example: a grid of 9 blocks at version 3 gives max_cell_blocks() == 9, block_count() == 9, grid_version().value == 3,
 //   and takes ComputeRunMemoryPieceBytes(9 x 64 x sizeof(Value)) bytes of run_memory.
 // Requires: grid.run_on() == run_memory.run_on(), checked by assert in debug builds.

@@ -420,6 +420,10 @@ TEST(GridValues, DefaultMade_IsEmptyAndMovable) {
   EXPECT_EQ(empty_cell_values.buffer().size(), 0U);
   EXPECT_EQ(empty_cell_values.block_count(), 0U);
   EXPECT_EQ(empty_cell_values.grid_version().value, 0U);
+  EXPECT_EQ(empty_face_values.run_on(), RunOn::kCpu);
+  EXPECT_EQ(empty_cell_values.run_on(), RunOn::kCpu);
+  EXPECT_EQ(empty_face_values.data(), nullptr);
+  EXPECT_EQ(empty_cell_values.data(), nullptr);
 
   const TestGrid test_grid = BuildGridOfBlocks(2, {.value = 6});
   RunMemory run_memory = BuildCpuRunMemory(kTwoMebibytes);
