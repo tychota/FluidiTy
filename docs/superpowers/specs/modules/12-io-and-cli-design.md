@@ -1754,7 +1754,7 @@ and the <p> has room for <b>; at this cell size batches hold a plan area up to a
 batches cut by columns, which remove that limit, come later` (`<n>` `loaded_layer_count`, `<b>` `needed_bytes` then
 `loaded_batch_room_bytes`, `<a>` `max_plan_area` then `plan_area`, two significant digits in fixed notation). The
 limit is the slab rule's (cell resize 5.9): a slab holds `n = T + 10 >= 11` layers of `X Y / (16 w_min^2)` smallest
-blocks inside the room `R`, so `max_plan_area = R x 16 w_min^2 / (n x b)`: about 2.6 m² at 1 cm and 0.65 m² at 0.5 cm
+blocks inside the room `R`, so `max_plan_area = R x 16 w_min^2 / (n x b)`: about 2.5 m² at 1 cm and 0.63 m² at 0.5 cm
 on a 16 GB GPU (the method of `tradeoff-particles.md` 1.6, with five pass-1 layers).
 The deep-cell count is honest about cost: with the depth term the cells below the band number less than `4 A /
 w_min^2` against `8 A / w_min^2` in it, so particles everywhere cost at most about 1.5 times the band (toward 2 with
@@ -2070,7 +2070,7 @@ Tests that need render output's writers (21) are in `cli/`'s test target, which 
     `BuildBudgetLines, StartCellsLine_ByCellWidth` (`start: 4,608 cells (4,096 of 0.0250 m, 512 of 0.0500 m), 36,864
     particles (about eight per liquid cell, sized to their cell)`), the A65 particles line in
     `DoesNotFitCpu_ExactLinesWithWhatWouldFit` and `DeepTankDoesNotFit_NamesDeepParticles`, `BuildBudgetLines,
-    WideSceneLayerDoesNotFit_NamesPlanAreaLimit` (pool 10 x 5 m at 1 cm: `... up to about 2.6 m² (this scene: 50
+    WideSceneLayerDoesNotFit_NamesPlanAreaLimit` (pool 10 x 5 m at 1 cm: `... up to about 2.5 m² (this scene: 50
     m²) ...`), `BuildRunBudget, LayerDoesNotFit_SlabLimitFromBatches`, `WriteRunReport,
     StartCellsAndSlabLimitInJson`. Size changes: `WriteSavedState, MergeWaitPasses_RoundTrip`, `AdvanceRunTo,
     FrameDoneCarriesSizeChange` (bits of the step-order sum of the committed reports), `WriteRunReport,

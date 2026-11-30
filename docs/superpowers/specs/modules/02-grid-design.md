@@ -677,6 +677,8 @@ struct NearbyFaceWeights {        // DECIDED name. One axis, one particle positi
 // apart. The proof of kMaxNearbyFaces is in the file header of nearby_face_weights.h; weight_curve.h, which declares
 // the constant, cites it.
 inline constexpr std::size_t kFindNearbyFacesCallBytes = 1216;
+// Public from transfer plan Task 4a (comment only): CholeskyInverse and ComputeCholeskyInverse, which transfer's C++
+// test `ApplySpreadInverse, MatchesLeastSquaresReference` calls to invert a spread (they stay inline in the header).
 // Added (as built, 2026-11-26), for this header's own functions and the grid's tests only (it replaces the hand-built
 // tables of Ruling 14 for the test of the room check): FindNearbyFaces with a given room.
 NearbyFaceList FindNearbyFacesWithRoom(const GridTables& tables, Vec3 position, Axis axis, CellBlockIndex near,
@@ -712,6 +714,10 @@ FaceWeight ComputeFaceWeight(const GridTables& tables, const NearbyFaceWeights& 
 template <typename Value>  // Concept: BufferValue.
 class CellValues {         // NEW. One value per cell place; meaningful where the state is kActive. Move-only.
  public:
+  // NEW (Ruling 14). `= default`: an empty value, as a moved-from one (room 0, bound to none); it may be moved into
+  // and destroyed, and nothing else is defined on it (the other members are called on built or bound values only).
+  // In code the constructor is on `GridValues`; `CellValues` and `FaceValues` are aliases of it and inherit it.
+  CellValues() = default;
   GridVersion grid_version() const;       // Of the grid it is bound to. GridVersion{0}: bound to none.
   std::uint32_t block_count() const;      // NEW. Bound extent: places [0, block_count() * 64) are meaningful.
   std::uint32_t max_cell_blocks() const;  // NEW. Room, fixed when built.
@@ -1715,6 +1721,7 @@ Analytic, CPU (label `cpu`), discrete results compared exactly:
 | `BuildGrid, AboveBuffersRoom_IsTooManyCellBlocks` NEW | buffers for 8 blocks, a 9-block grid | `kTooManyCellBlocks` with `cell` zero, no grid; the same grid buffers then builds an 8-block grid |
 | `GridInputs, VersionZero_IsBadInput` NEW | `version = 0` | `kBadInput` |
 | `ApplyGridVersion, RebindsWithoutAllocating` NEW | each value type with room for 4,096 blocks, bound to 100 versions | no allocation; `grid_version()`, `block_count()` follow the grid; above the room `kTooManyCellBlocks` and the values unchanged |
+| `GridValues, DefaultMade_IsEmptyAndMovable` NEW (Ruling 14) | a default-made `FaceValues<double>` and `CellValues<double>`; a built value moved into a default-made one, and one moved from; destroyed | `block_count()` 0, `max_cell_blocks()` 0, `grid_version()` `GridVersion{0}`; moving a built value into it gives the built value's room, binding and contents; the moved-from value reads as the default-made one (a CPU value; a GPU value keeps its `run_on()`) | exact |
 | `ReadValues, NotBound_IsWrongGridVersion`, `..., SpanOneEntryShort_IsBadInput` NEW | values bound to no grid; a span one entry short | `kWrongGridVersion`; `kBadInput` |
 | `ToName, EveryError_IsStableSnakeCase` NEW | every `GridError` | lower snake case of the enumerator without `k`, unique; `ToName(kTooManyCellBlocks) == "too_many_cell_blocks"` |
 | `BuildGridMemoryEstimate, CpuGrid_IsNineHundredSeventyTwoBytesPerBlock`, `BuildGridBuffers, CpuBuffers_HoldTheEstimatedBytes` | `BuildGridBuilderBuffers` and `BuildGridBuffers` on the CPU at 1,000 blocks | `1000 * 972`; with `where`, `kRunOn` `1000 * 456`, `kCpu` `1000 * 516` |

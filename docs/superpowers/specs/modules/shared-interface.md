@@ -2039,7 +2039,7 @@ review)", last. The first version keeps slab batches and the pinned surface. Whe
 in horizontal slabs; one slab of <n> block layers at the smallest cell needs <b> and the <p> has room for <b>; at
 this cell size batches hold a plan area up to about <a> m² (this scene: <a> m²); batches cut by columns, which remove
 that limit, come later`, with `a_max = room x 16 w_min² / (layers x bytes_per_loaded_block)` (I/O test
-`BuildBudgetLines, WideSceneLayerDoesNotFit_NamesPlanAreaLimit`: pool 10 x 5 m at 1 cm, 50 m² against about 2.6 m²).
+`BuildBudgetLines, WideSceneLayerDoesNotFit_NamesPlanAreaLimit`: pool 10 x 5 m at 1 cm, 50 m² against about 2.5 m²).
 
 #### (g.11.5) Solids and pressure: viscous push, guided inertia (A59, A60, 2026-11-15)
 

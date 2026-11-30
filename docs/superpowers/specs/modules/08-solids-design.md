@@ -1826,8 +1826,8 @@ Decision: b, owner answer A8. Materials that do not mix are separate sets with t
 take `material_is_counted`. The liquids form one set; gas markers are a set of their own (A10), not passed to
 `CollideSolids`; each blocking material is its own set unless the scene groups them. The "degrades to a"
 branch is removed. Transfer states the cost (figures replaced by plan-decisions "Transfer", decision 12):
-48,576 + 512 x
-ingredients bytes per extra set per cell block (40,416 + 512 x ingredients for a set no solve writes).
+59,856 + 512 x
+ingredients bytes per extra set per cell block (48,336 + 512 x ingredients for a set no solve writes).
 
 **2. What is a cut after the plate has gone, and may a plate be finite?** As ported, the plate is unbounded,
 one per scene, and separates the whole plane; when it leaves, the sides rejoin.

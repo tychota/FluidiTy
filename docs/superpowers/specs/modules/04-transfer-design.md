@@ -70,7 +70,9 @@ enum class TransferError : std::uint8_t {
                          //   another grid version.
   kNoFaceOnSameSide,     // On one axis, no nearby face is on the particle's side. Active cells are missing.
   kTooManySidesAtFace,   // Particles on more than kMaxSidesAtFace different sides reach one face.
-  kFaceCannotBeFilled,   // A face needs a filled value but has no source face and no solid velocity.
+  kFaceCannotBeFilled,   // A face needs a filled value but has no source face and no solid velocity (before forces,
+                         //   or the plain entries after pressure), or a particle in a solved cell reads a
+                         //   kNoSolvedSource face (GridToParticles, 5.5).
   kWrongStageOrder,      // A snapshot of this step try is missing, or it was saved at the wrong time.
   kWrongMaterialSet,     // NEW. An input array was written for another material set than material_is_counted.
   kNotFinite,            // A sum or a result overflowed.
@@ -172,6 +174,8 @@ enum class FillKind : std::uint8_t {                          // NEW
   kFitted,         // Linear fit over source faces.
   kNearestSource,  // Too few source faces for a fit: the nearest one was copied.
   kSolidVelocity,  // No source face: the solid's velocity was used.
+  kNoSolvedSource, // Value 4, last. Only in filled_from_solved (5.5): no solved source face and no solid. No value is
+                   //   stored (velocity 0). Reading it is an error only for a particle in a solved cell.
 };
 struct FilledVelocity {                                       // NEW
   contact::PlateSide side;
@@ -186,8 +190,9 @@ struct GridSnapshot {                                         // NEW. Read-only 
   grid::FaceValues<contact::PlateSide> side;                  // The face's own side at `time`.
   grid::FaceValues<std::uint8_t> outside_solid;               // From SolidsAtFaces at `time`.
   grid::FaceValues<std::array<FilledVelocity, kMaxSidesAtFace>> filled;  // One entry per side in sides_reaching.
-  // After pressure only: the same, filled from solved source faces only (5.5). Empty before forces, and after
-  // pressure when no solve wrote this set's faces (was_solved null).
+  // After pressure only: the same, filled from solved source faces only (5.5), for every face and every side in
+  // sides_reaching (a face with no solved source and no solid is kNoSolvedSource, not an error). Empty before
+  // forces, and after pressure when no solve wrote this set's faces (was_solved null).
   grid::FaceValues<std::array<FilledVelocity, kMaxSidesAtFace>> filled_from_solved;
   MaterialSetKey material_set;
   grid::GridVersion grid_version;
@@ -208,7 +213,8 @@ std::expected<void, TransferFailure> SaveGridBeforeForces(const SaveGridInputs& 
 // GridFromParticles::velocity after forces and solids::CollideSolids.
 // was_solved: 1 for each face that solve corrected (pressure::ComputeWasSolved); null when no solve wrote the
 // set's faces. A face with was_solved whose value_kind was kNoValue is recorded as kFromSolve in the snapshot;
-// no solve writes a FaceValueKind. Other kinds are kept.
+// no solve writes a FaceValueKind. Other kinds are kept. A face with no solved source never fails here
+// (FillKind::kNoSolvedSource, 5.5); the plain `filled` entries fail kFaceCannotBeFilled as before forces (5.4).
 std::expected<void, TransferFailure> SaveGridAfterPressure(
     const SaveGridInputs& inputs, const grid::FaceValues<double>& velocity_after_pressure,
     const grid::FaceValues<std::uint8_t>* was_solved, GridSnapshot& after_pressure,
@@ -252,6 +258,8 @@ struct GridToParticlesInputs {                                // NEW
   const GridSnapshot& after_pressure;
   // 1 per cell: particles in this cell read after-pressure values from solved faces only (5.5). From the
   // solve that wrote this set's faces; null when none did (as was_solved in SaveGridAfterPressure).
+  // GridToParticles fails kFaceCannotBeFilled (the particle's id, the face) when a particle in a solved cell reads
+  // a face whose filled_from_solved entry is kNoSolvedSource (5.5).
   const grid::CellValues<std::uint8_t>* cell_was_solved;
 };
 struct GridToParticlesResult {                                // NEW. Counts of this set's particles.
@@ -392,7 +400,7 @@ a null `plate_side` reads as `{0, kNoPlate}` for every particle of the material,
 fraction 1. Every other array a stage reads (`position`, `velocity.for_next_step`, `fitted_velocity_change`, `mass`,
 `rest_volume`, `volume_ratio`, `flags`) is never null. Every call that reads particle positions (`ParticlesToGrid`,
 `ComputeCellsFromParticles`, `GridToParticles`) first runs `CheckGrouping` with `GroupingSettings{}` and then checks the
-positions of counted materials finite, lowest index first (`CheckParticleInput`, 5.2 pass 1; `kBadInput` with the
+positions of counted materials finite, lowest id first (`CheckParticleInput`, 5.2 pass 1; `kBadInput` with the
 particle id), because `NaN > limit` is false in `CheckGrouping`. `SaveGridBeforeForces` and `SaveGridAfterPressure` read
 no particles.
 
@@ -662,9 +670,12 @@ For each face of the range and each side in `sides_reaching`:
 
 1. Source faces: same axis, `is_source`, `outside_solid`, side `s`, centre within the radius (in widths of
    the filled face's cell), from `grid::FaceSearch` (`BuildFaceSearch`, `FindNextFace`) in its order.
-2. Least-squares fit `velocity ~ c0 + c . offset` with offsets in cell widths, by Householder QR with column
-   pivoting; a pivot below `kFillPivotTolerance` times the largest means rank loss. Radii 2, 3, 4 are tried
-   in order until the fit has full rank (`kFitted`, value `c0`).
+2. Least-squares fit `velocity ~ c0 + c . offset` with offsets in cell widths. Every source feeds, in the search
+   order, a running Givens QR of the rows `[1, offset | velocity]` (a 4x4 `R` and its right side: fixed memory, no
+   cap on the number of sources: radius 3 has 125 same-size sources, radius 4 has 343). The rank comes from a
+   column-pivoted QR of that 4x4 `R` (the pivots of a pivoted QR of all the rows, in exact arithmetic); a pivot below
+   `kFillPivotTolerance` times the largest means rank loss. Radii 2, 3, 4 are tried in order until the fit has full
+   rank (`kFitted`, value `c0`).
 3. Rank loss at every radius: copy the nearest source face, ties to the lowest `FacePlaceIndex`
    (`kNearestSource`); with no source face, use the solid velocity if a solid of side `s` is at the face
    (`kSolidVelocity`); otherwise `kFaceCannotBeFilled`.
@@ -680,13 +691,17 @@ a source here. Changed: radii 3 and 4 were for elastic particles only (decision 
 the grid instead of scanning every face.
 
 **5.5 `SaveGridAfterPressure`.** Same procedure on the velocity after the pressure solve, with sides and
-solid samples at the end pose. Additionally `is_source` requires `was_solved` wherever the face touches a
-solved cell, and a particle whose cell has `cell_was_solved` reads directly only faces with `was_solved`;
-its other faces are filled from solved sources. Particles outside solved cells (spray) read every usable
-face. This is the rule `main` applies only in one scene mode (`liquid_substep_3d.cc:2428-2444`; it cut
+solid samples at the end pose. Additionally a particle whose cell has `cell_was_solved` reads directly only faces
+with `was_solved`; its other faces are filled from solved sources. Particles outside solved cells (spray) read every
+usable face. This is the rule `main` applies only in one scene mode (`liquid_substep_3d.cc:2428-2444`; it cut
 volume drift with a moving solid from 2.11 % to 0.051 %, report CUDA 6.3), made unconditional (decision 3).
-Each (face, side) therefore has up to two after-pressure entries; the second ("solved sources only") is kept
-only for faces touching a solved cell. `was_solved` and `cell_was_solved` come from whichever solve wrote the
+Each (face, side) of `sides_reaching` therefore has two after-pressure entries; the second ("solved sources
+only") is written for every such face, whether or not it touches a solved cell, because a particle in a solved cell
+reads faces up to its reach. A source of the second entry is a face that is a source in 5.4 and has `was_solved`. A
+face with no solved source (rank loss at every radius and no source at all) gets the solid velocity when a solid of
+side `s` is at the face (`kSolidVelocity`), else `kNoSolvedSource` with velocity 0: no error, so a far spray face
+that nothing solved never fails the stage. `GridToParticles` fails `kFaceCannotBeFilled` only when a particle in a
+solved cell reads a `kNoSolvedSource` entry. `was_solved` and `cell_was_solved` come from whichever solve wrote the
 set's faces (A5: `SolvePressure` or `SolveViscosityAndPressure`, through `pressure::ComputeWasSolved`; for the
 gas set, `gas::SolveGas` through `SolvedGasArrays`). For a
 set no solve writes they are null: no face is solved, every usable face is read directly or filled once, and
@@ -706,7 +721,8 @@ grid_velocity_at_particle_a = after_a - fitted row a . mu
 grid velocity before forces at p, axis a = before_a - (fit of u_before, same spread) . mu
 ```
 
-The spread is solved by Cholesky in units of the particle's cell width; a pivot at or below
+The grid solves the spread by Cholesky in units of the particle's cell width and returns `inverse_weighted_spread`
+in 1/m^2 (the rows here are in SI); a pivot at or below
 `grid::kMinPivotShare` times the trace is `kSpreadNotInvertible`: both fits are dropped and the two grid
 velocities are the plain weighted means. Fixed: `main` multiplies by `4 / cell_width`, right only when
 `spread = (cell_width^2 / 4) I`; here the real spread is always used, and the `mu` correction (from
@@ -768,12 +784,17 @@ set's faces carry the markers' velocity only, and the gas set's face `mass` sums
 the set holding the liquid set. A scene with one set passes all ones and behaves as before material sets existed.
 
 **Memory per extra set** (grid: 240 face places, 64 cell places per cell block; `I` scene ingredients):
-`GridFromParticles` 58 B x 240 = 13 920 B; `GridSnapshot` before forces 52 B x 240 = 12 480 B; after pressure
-86 B x 240 = 20 640 B (52 B x 240 = 12 480 B for a set no solve writes: `filled_from_solved` is not
-allocated); `CellsFromParticles` (24 + 8 I) B x 64 = 1 536 + 512 I B. Total 48 576 + 512 I bytes per cell
-block (about 49 kB, 40 416 + 512 I for a set no solve writes). Nothing per particle: `GridAtParticle` is per
-material, and the `NearbyFaceSums` working buffers (in `TransferBuffers`) are reused by the sets in turn. The solids design's first estimate
-(14 kB + 2 x 9 kB) is replaced by these numbers.
+`GridFromParticles` 61 B x 240 = 14 640 B; `GridSnapshot` before forces 67 B x 240 = 16 080 B; after pressure
+115 B x 240 = 27 600 B (67 B x 240 = 16 080 B for a set no solve writes: `filled_from_solved` is not
+allocated); `CellsFromParticles` (24 + 8 I) B x 64 = 1 536 + 512 I B. Total 59 856 + 512 I bytes per cell
+block (about 60 kB, 48 336 + 512 I for a set no solve writes). Figures are `sizeof` per face (the memory estimate
+equals what the builders hand out, section 7): `GridFromParticles` 5 doubles 40 + kind 1 + `SidesAtFace` 20
+(2 x `PlateSide` 8 + count 1, padded) = 61; snapshot before forces velocity 8 + kind 1 + `is_source` 1 + side 8 +
+`outside_solid` 1 + `filled` 2 x `FilledVelocity` 24 = 48, total 67; `filled_from_solved` adds 48, total 115.
+Per block (61 + 67 + 115) x 240 + 1 536 = 59 856 and (61 + 67 + 67) x 240 + 1 536 = 48 336, each plus 512 I.
+Nothing per particle: `GridAtParticle` is per material, and the `NearbyFaceSums` working buffers (in
+`TransferBuffers`) are reused by the sets in turn. The solids design's first estimate (14 kB + 2 x 9 kB) is replaced
+by these numbers.
 
 **Materials.** Liquids and mixtures: total mass and momentum; ingredient amounts stay on particles
 (decision 8). Snow, springy and cut solids: also `force`, with the same-side derivative `dn`, so force and
@@ -800,9 +821,10 @@ the step, move to block-owned with border merge. The order contract of 5.2 (one 
 partials added by block index) was chosen so that this move changes no output value.
 
 **Shared formula headers (private):** `same_side_weights.h` (5.1), `face_sums.h` (`ComputeFaceSums`),
-`linear_fit.h` (QR of 5.4), `fill_face.h`, `velocity_fit.h` (spread, Cholesky, 5.6), `grid_at_particle.h`
-(`ComputeGridAtParticle`), `particle_input_check.h` (`CheckParticleInput`: the per-particle check of 5.2 pass 1, walking
-a range of particles, lowest index first). Public formulas: `mix_particle_velocity.h`, `filled_velocity.h`.
+`linear_fit.h` (QR of 5.4), `fill_face.h`, `velocity_fit.h` (`ApplySpreadInverse` only: the grid owns the spread
+inverse, 5.6), `grid_at_particle.h` (`ComputeGridAtParticle`), `particle_input_check.h` (`CheckParticleInput`: the
+per-particle check of 5.2 pass 1, walking a range of particles, lowest id first). Public formulas:
+`mix_particle_velocity.h`, `filled_velocity.h`.
 **CPU-only private header (not a formula header):** `failure_mapping.h` (`ToTransferFailure`, the mapping of section 3;
 `transfer_error.h` declares `TransferError` and `TransferFailure`).
 
@@ -816,8 +838,8 @@ between stages.
 | Array | Element | Owner | Bytes |
 |---|---|---|---|
 | `grid::NearbyFaceSums` working buffers (`TransferBuffers`) | 3 axes x (`S`, `G`, `mu`) = 21 doubles | transfer, valid inside `ParticlesToGrid` | 168 per particle |
-| `GridFromParticles` | 5 doubles, kind, `SidesAtFace` | per material set; `velocity`, `value_kind` changed by later stages | 58 per face |
-| `GridSnapshot` x 2 | velocity, kind, flags, side, 2 (4 after pressure) x `FilledVelocity` | per material set, read-only once saved | 52 to 86 per face |
+| `GridFromParticles` | 5 doubles, kind, `SidesAtFace` | per material set; `velocity`, `value_kind` changed by later stages | 61 per face |
+| `GridSnapshot` x 2 | velocity, kind, `is_source`, side, `outside_solid`, `filled` (and `filled_from_solved` after pressure) | per material set, read-only once saved | 67 to 115 per face |
 | `CellsFromParticles` | 3 doubles + 1 per scene ingredient | per material set | 24 + 8 I per cell |
 | `GridAtParticle` | 24 doubles, 2 bytes | `Buffer<GridAtParticle>` per material, owned by the step | 200 per particle |
 | failure record | error, id, face, axis, magnitude | transfer, one per pass | 32 |
@@ -861,13 +883,13 @@ test's own magnitude: `M = sum of |contribution|` for a sum, `U` = largest speed
 | `ParticlesToGrid, InternalForce_AddsUpToZeroPerParticle` | one particle, random symmetric matrix, with and without a plate | sum of face forces per axis is 0 | `64 eps M` |
 | `ParticlesToGrid, CompleteNeighbourhood_ConservesAngularMomentum` | uniform cells, no plate | `sum x_f x q_f = sum m (x x v + part from fitted change, spread h^2/4)` | `1e-12` scale |
 | `ParticlesToGrid, WeightSumThresholds_SetValueKind` | weight sums 0, at the minimum, above | `kNoValue`, `kTooFewParticles` (velocity 0), `kFromParticles` | exact |
-| `ParticlesToGrid, StorageOrderChanged_SameFields` / `SplitIntoTwoRanges_SameFields` / `RunTwice_SameFields` | same ids, shuffled storage; half ranges (`SplitIntoTwoRanges_SameFields` is the read-only-border test of Ruling 1, section 6: one piece against batches); repeat | every field of the outputs equal as field words (`ToFieldWords`) | exact |
+| `ParticlesToGrid, StorageOrderChanged_SameFields` / `SplitIntoTwoRanges_SameFields` / `RunTwice_SameFields` | the particles added in a seeded shuffle of their cells, stable inside each cell (ids follow add order, so they differ across cells and keep their order inside each); half ranges (`SplitIntoTwoRanges_SameFields` is the read-only-border test of Ruling 1, section 6: one piece against batches); repeat | every field of the outputs equal as field words (`ToFieldWords`) | exact |
 | `ParticlesToGrid, NonFiniteVelocity_IsBadInputForLowestId` / `NoSameSideFace_...` / `ThreeSides_...` | two bad particles, the lower id later in grouped order (a first-in-storage-order report fails); the bad value is a non-finite `velocity.for_next_step` written with `BuildFieldsToChange` after grouping; the last two rows give the particles plate sides (`AddParticles` with `plate_side`, or `BuildFieldsToChange(kPlateSide)`) so the faces have no same-side or three sides | error, lowest id, axis | exact |
 | `NonFinitePositionAfterGrouping_IsNeverAccepted` (one row per call: `ParticlesToGrid`, `ComputeCellsFromParticles`, `GridToParticles`) | a position set to +inf, then to NaN, with `BuildFieldsToChange(kPosition)` after grouping | +inf: `kParticlesNotGrouped` with that id; NaN (`NaN > limit` is false in `CheckGrouping`): `kBadInput` with that id from the explicit finite check, never success and never `kInternalFault`, in each of the three calls | exact |
 | `ParticlesToGrid, FailedCall_SetsStepTryToZero` | the non-finite velocity of the row above, then `SaveGridBeforeForces` with that output | `step_try` of the output is 0; the next stage returns `kWrongStageOrder` | exact |
-| `CheckParticleInput, BadValues_AreBadInputLowestIndexFirst` | `CheckParticleInput` on a hand-made `ParticleFields` range: mass -1, mass NaN, a non-finite fitted change, a non-finite velocity, a non-finite position (each alone, then two bad particles) | `kBadInput` with the offending value as magnitude; the lowest index first | exact |
+| `CheckParticleInput, BadValues_AreBadInputLowestIdFirst` | `CheckParticleInput` on a hand-made `ParticleFields` range: mass -1, mass NaN, a non-finite fitted change, a non-finite velocity, a non-finite position (each alone, then two bad particles) | `kBadInput` with the offending value as magnitude; the lowest id first | exact |
 | `ParticlesToGrid, ParticleMovedOneUlp_IsParticlesNotGrouped` | one particle moved by one ulp on one axis with `BuildFieldsToChange(kPosition)` after grouping (transfer's `CheckGrouping` uses `GroupingSettings{}`, limit 0; a step limit or any positive limit would accept it) | `kParticlesNotGrouped` with that particle's id | exact |
-| `ParticlesToGrid, TwoCountedMaterials_SumInMaterialThenGroupedOrder` | two counted materials over two cell places in each of two source blocks; in each block the later cell place holds material 0 and the earlier one material 1, ids interleaved across the materials and, for material 0, across its two places (the higher id in the earlier place); contributions `1e16`, `1`, `-1e16` placed so that cell-major order, merged id order (also inside one material), material-then-grouped order and one partial per (block, material) all round differently | the face sum equals the sum fed per block in increasing block index, in each block material by material (ascending `material_index`), each in grouped order; none of the other orders | exact |
+| `ParticlesToGrid, TwoCountedMaterials_SumInMaterialThenGroupedOrder` | two counted materials in two source blocks, the same two cell places in a block holding particles of both materials; every material-0 id is below every material-1 id (one `AddParticles` per material, ascending), and the ids of one material interleave across its places by add order (the higher id in the earlier place); velocities `1e16`, `1`, `-1e16` (each contribution is weight x velocity) and positions chosen so that the plan's six orders (the contract, cell-major in a block, material-major across the face, merged id inside one material, one partial per (block, material), one running sum across blocks) all round differently | the face sum equals the sum fed per block in increasing block index, in each block material by material (ascending `material_index`), each in grouped order; none of the other orders | exact |
 | `ParticlesToGrid, NullPlateSide_ReadsAsNoPlate` | a material without `plate_side` within reach of faces carrying a plate side, against the same particles with explicit `{0, kNoPlate}` (a null read as "any side" fails) | every output field equal | exact |
 | `ComputeCellsFromParticles, OneIngredientMaterial_SameAsFractionOne` | a one-ingredient material (`ingredient_fractions` always null) | `ingredient_volume[cell * I + first_ingredient]` equals the cell's `current_volume`, the other columns 0; the face sums equal the formula with fraction 1 | exact |
 | `ToTransferFailure, EveryOtherModuleError_MapsAsSection3` | every `ParticlesError`, `GridError` and `BufferError` value (`kNone` excluded) and a `RunOnError` through the overloads | the table of section 3; id and magnitude kept, `material_index` dropped; grid and buffer `kRunOnCallFailed` stay `kRunOnCallFailed`, `kOutOfMemory` stays `kOutOfMemory`, `kInternalFault` stays `kInternalFault`; `kSizeMismatch` gives `kInternalFault`; a `RunOnError` from `CheckCanRunOn` gives `kRunOnCallFailed`; values these calls cannot return give `kInternalFault` | exact |
@@ -880,6 +902,10 @@ test's own magnitude: `M = sum of |contribution|` for a sum, `U` = largest speed
 | `GridToParticles, SameSnapshots_ParticleVelocityComesBack` | after = before | `grid_velocity_at_particle + own_motion = v_p` | `8 eps U` |
 | `GridToParticles, FreeFall_GainsGravityOnceForAnyKeptShare` | cloud, add `step_duration * {0, 0, -9.81}` to Z faces between the snapshots, kept share 0, 0.5, 1 | change of the velocity for the next step `{0, 0, -9.81 step_duration}`; a control that saves the first snapshot after the force is off by `(1 - kept)` of it | `1e-12` of the change |
 | `GridToParticles, EachReason_IsReportedAndCounted` | new particle; too-few face; nearest-source fill in each snapshot; cells one layer thick | reason, zero own motion, `carries_fitted_change` false, counts | exact |
+| `SaveGridAfterPressure, FarSprayFaceWithNoSolid_Succeeds` | a spray face more than four cell widths from every solved face, no solid at it, within the reach of a spray particle in an unsolved cell; the rest of the scene solved | the call succeeds; that face's `filled_from_solved` entry is `kNoSolvedSource`, velocity 0; the particle reads its faces directly; `GridToParticles` succeeds | exact |
+| `GridToParticles, SolvedParticleReadsNoSolvedSourceFace_IsFaceCannotBeFilled` | a particle in a solved cell whose reach holds a face with `was_solved` 0, no solved source within radius 4 and no solid | `SaveGridAfterPressure` succeeds with `kNoSolvedSource` at that face; `GridToParticles` fails `kFaceCannotBeFilled` with that particle's id; the same particle moved to an unsolved cell succeeds | exact |
+| `SaveGridAfterPressure, FaceBeyondSolvedCells_ReachedBySolvedParticle_IsFilled` | a face not touching a solved cell but within reach of a particle in a solved cell, with solved sources within radius 2 | `filled_from_solved` is `kFitted` from the solved sources only (an unsolved neighbour at 1e30 never enters) | `1e-12 U` |
+| `SolveLinearFit, ManySources_SameAsAllSources` | the fit function fed the 125 sources strictly inside radius 3 of a uniform grid (5^3 offsets) and the 343 inside radius 4 (7^3), directly (the stage reaches radius 3 only after rank loss at 2, so it cannot feed this many), non-linear values | `value` and `change` equal a dense column-pivoted QR over all the rows (test code); a fit that keeps the first 64 sources differs | `1e-13 U` |
 | `GridToParticles, ParticleInSolvedCell_ReadsSolvedFacesOnly` | unsolved face with 1e30 next to a solved cell | result unaffected | `1e-12 U` |
 | `MixParticleVelocity, Example_MatchesHandNumbers` | grid `{1,0,0}`, own `{0.2,0,0}`, kept 0.5, travel 0.25 | `for_next_step` `{1.1,0,0}`, `for_this_step` `{1.05,0,0}`; also `static_assert` | exact |
 | `MixParticleVelocity, Reason_GivesGridVelocityAndFlag` / `TravelShareIndependentOfKept` | reason set; kept 0, travel 1 | both grid, flag true; `for_this_step = grid + own` | exact |
@@ -896,19 +922,26 @@ test's own magnitude: `M = sum of |contribution|` for a sum, `U` = largest speed
 
 **Python reference (one piece listed):** `reference/transfer/least_squares.py`, about 60 lines: the fill
 fit and the fitted change through `numpy.linalg.lstsq` on explicit lists of weights, offsets and values.
-It removes one uncertainty analytic tests cannot: that the hand-written pivoted QR and the Cholesky spread
-solve return the least-squares answer for data that is not linear and for nearly rank-deficient face sets
-(expected values there have no closed form). Compared within `1e-9 U`. `transfers.py` and
+It removes one uncertainty analytic tests cannot: that the streamed Givens QR with its pivoted rank check and the
+Cholesky spread solve return the least-squares answer for data that is not linear and for nearly rank-deficient face
+sets (expected values there have no closed form). Compared within `1e-9 U`. `transfers.py` and
 `mac_transport_3d.py` are not ported.
 **Lean proofs: none.** The identities this module relies on (`sum n = 1`, `sum n rc = 0`, `sum dn = 0`,
 linear reproduction given an invertible spread) are three-line algebra and are checked numerically on random
 neighbourhoods above. `UniformTransfer.lean` proves the quadratic weight curve (grid's decision) and the
 complete-neighbourhood case only.
 
-**Comparison with the proof of concept (supporting only).** Uniform cells, no plate, 64 particles: run
-`DepositMac3D` and `GatherMac3D` on `main`, rotate into Z-up (section 2), compare face totals per axis and all
-per-particle outputs within `1e-12` relative plus `1e-12` scale. With one plate: `GatherLiquidBoundaryParticles3D`
-against the filled values and gather outputs, `1e-9 U` (liquid radii differ only when radius 2 loses rank).
+**Comparison with the proof of concept (supporting only).** `main` is never built or run. The cases are the literal
+values `main`'s own tests expect, read with `git show` and rotated into Z-up (section 2), kept as data with the place
+each value is written in `main`: gather side `native/tests/test_transfers_3d.cc:108-143` (`ExpectAffineGather`: corner
+particle at `{3.75, -0.25, 3.75}` cell widths, mass 2, velocity `{1, -2, 4}`, rows `{2, 4, -1}`, `{-5, 1, 5}`,
+`{7, -2, 3}`, old field `{2, 3, -4}`: velocity back, increment `{-1, -5, 8}`, fitted and exact change equal the rows;
+widths 1 and 2, origin `{1, -3, 5}`) and `:205-244` (`QuadraticRowDistinguishesFitAndGradient`: 0.25 and -0.1875 at
+width 1, 1.0 and -0.375 at width 2); plate side `native/tests/liquid_boundary_transfer_3d_cases.h:66-108` (masked
+deposit: weight 0.09375, mass 16, momentum 48, face velocity 3), `:389-406` (rank-revealing QR: 7.0) and `:408-438`
+(nearest fallback: 2.75, 0.75, 3.0). Agreement `1e-12` relative plus `1e-12` scale; `1e-9 U` for the plate cases.
+Cases the new rules cannot express are listed as left out in the case header, with the reason: quantized deposits,
+`main`'s separate sorted and trial positions, and the `4 / cell_width` factor outside a complete spread (5.6).
 
 **GPU tests** (compiled here, run by the owner): every case above through `RunOn::kGpu`, compared with the
 CPU within: face sums `1e-13 M`; face and particle velocities `1e-12 U + 1e-12 |value|`; fitted and exact

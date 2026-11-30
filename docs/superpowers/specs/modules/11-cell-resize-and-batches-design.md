@@ -951,7 +951,7 @@ std::expected<void, ParticlesFailure> ReadParticleGroups(const ParticlesTry& loa
 sets_without_solve)`. Material sets (A8): every transfer stage and `ComputeCellsFromParticles` runs once per
 set with `material_is_counted` (one entry per material, each 0 or 1), in a one-piece and in a batched run;
 each set has its own `GridFromParticles`, two `GridSnapshot` and one `CellsFromParticles`. Memory per extra set
-per cell block: 48,576 + 512 x ingredients bytes (40,416 + 512 x ingredients for a set with no solve).
+per cell block: 59,856 + 512 x ingredients bytes (48,336 + 512 x ingredients for a set with no solve).
 
 **Pressure (PROVIDED, pressure 3):** `GeometrySnapshot`, `CellGeometry` (`filled_volume`, `open_volume`,
 `air_volume`, `content`), `FacePieceGeometry::open_area`, `FacePieceEnds`, `CellContent` (with `kGas`),
@@ -1614,8 +1614,8 @@ Besides:
   reads back, handed through the three-argument `step::ApplyGridPiece`.
 
 Per full smallest-size block (64 cells, 512 liquid particles), from the rows of the finished designs:
-particles and their working buffers about 345 kB, transfer and solids arrays about 105 kB for one material set (each
-extra set adds about 49 kB), whole-grid arrays about 55 kB (190 kB with viscosity). With one set the
+particles and their working buffers about 345 kB, transfer and solids arrays about 116 kB for one material set (each
+extra set adds about 60 kB), whole-grid arrays about 55 kB (190 kB with viscosity). With one set the
 whole-grid arrays are a ninth of the total, which is why they can stay.
 
 ### 5.8 Where each stage runs (`kStagePlaces`)
@@ -1745,8 +1745,8 @@ RunPlan::allowed_bytes`.
    `plan_area = X Y` (domain extents), `max_plan_area = R x 16 w_min² / (n b)` (a block covers `(4 w_min)²` of plan
    area, so a slab of `n` layers of area `a` needs `n a b / (16 w_min²)` bytes). Worked (method of
    `tradeoff-particles.md` 1.6, five layers):
-   `R` about 9.6 GB, `b` about 540 kB, `n = 11`: about 2.6 m² at 1 cm, 0.65 m² at 0.5 cm; the pool 10 x 5 m at 1 cm
-   (`L` = 250 x 125 = 31,250) needs `11 x 31,250 x 540 kB` = 186 GB and cannot run batched in this version.
+   `R` about 9.6 GB, `b` about 550 kB, `n = 11`: about 2.5 m² at 1 cm, 0.63 m² at 0.5 cm; the pool 10 x 5 m at 1 cm
+   (`L` = 250 x 125 = 31,250) needs `11 x 31,250 x 550 kB` = 189 GB and cannot run batched in this version.
 5. CPU: every `where = kCpu` row (the particles, the per-try arrays only particle stages read, and in `kInPieces`
    the solvers' working buffers) at most `RunPlan::allowed_cpu_bytes`, else `kStateDoesNotFitCpu`.
 6. Report: `max_solve_loaded_blocks`, `solve_batch_count` (start grid, bisection as `pressure::ApplySolveBatches`
@@ -1847,9 +1847,9 @@ comparison; otherwise 8 stays.
 
 **(2) Coarser cells on calm surfaces (later)** (decision 42) **together with batches cut by columns or tiles
 (later).** Design sketch, marked later, no task in the first version. *Why:* a slab batch must hold `T + 10 >= 11`
-layers of smallest-level blocks, each layer `(X / 4 w_min) x (Y / 4 w_min)` blocks at `b` (about 540 kB) per loaded
+layers of smallest-level blocks, each layer `(X / 4 w_min) x (Y / 4 w_min)` blocks at `b` (about 550 kB) per loaded
 block, inside the room `R` the plan leaves (about 9.6 GB of a 13.05 GB budget), so the plan area is capped at
-`a_max = R x 16 w_min² / (11 b)`: about 2.6 m² at 1 cm and 0.65 m² at 0.5 cm (`SlabLimit`, 5.9 item 4).
+`a_max = R x 16 w_min² / (11 b)`: about 2.5 m² at 1 cm and 0.63 m² at 0.5 cm (`SlabLimit`, 5.9 item 4).
 *Sketch:* each batch is an x-y tile of blocks spanning every height; the batch plan chooses a tile side `s` (in
 blocks) so that
 `(s + 2 kBorderLayers)² x (blocks per column) x b <= R`, with `kBorderLayers = 5` (a name for the later group: the
