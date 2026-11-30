@@ -193,7 +193,10 @@ and the GPU function add the same numbers in different orders, so their last bit
 give the same bits, unless the result is NaN, whose bits IEEE 754 leaves open. The count rule of
 @sec-adjust-count is a second exception: one coding of its steps runs on both processors, in a fixed order, with no
 contraction and only addition, subtraction, multiplication, division and square root, so its counts, places, ids,
-snapshot bytes and energies are the same bits.
+snapshot bytes and energies are the same bits. The face sums of @sec-fixed-order are a third, and they are an
+exception to the padded tree: one writer for each face visits its particles in a fixed order, a face has few
+contributors, and both processors call the same formulas in the same order with contraction off, so the expected
+difference is zero (the GPU tests still compare within loose bounds).
 
 A single math function has no sum whose order could differ, so it is a narrower case than a whole operation, and
 the math functions that the shared formulas call come in two groups. Floor, absolute value, minimum, maximum and
@@ -253,11 +256,15 @@ coefficients of a quadratic, has no code word and is defined where it is used.
     [$W$, $bold(G)$], [`weight_sum` (no unit) and `raw_weight_change_sum` (1/m)],
     [$hat(w)_f$], [`weight` of a `FaceWeight`, no unit; its change with the position is `weight_change`, 1/m],
     [$bold(m)$, $S$], [`mean_offset` (m) and `weighted_spread` (m²)],
+    [$bold(r)_f$], [`offset_from_mean` of a face, the centred offset, in metres],
     [$n$], [`active_count`: the number of active cells in the list a grid is built from, in @sec-parallel-build
       and @proc-count-grid],
     table.hline(stroke: 0.4pt),
     [$bold(C)_p$], [`fitted_velocity_change`, a 3 by 3 matrix, in 1/s; $bold(C)_(p,k)$ is its part for axis $k$],
-    [$bold(L)_p$], [`exact_velocity_change`, a 3 by 3 matrix, in 1/s; not the contact $L$],
+    [$bold(L)_p$], [`exact_velocity_change`, a 3 by 3 matrix, in 1/s; $bold(L)_(p,k)$ is its part for axis $k$; not the
+      contact $L$],
+    [$bold(v)^n_"grid"$, $bold(v)^(n+1)_"grid"$], [`grid_velocity_at_particle` in the snapshot before forces and in
+      the one after pressure, in m/s],
     [$alpha$], [`own_motion_kept`, no unit, 0 to 1],
     [$beta alpha$], [`own_motion_in_travel`, no unit, 0 to 1],
     table.hline(stroke: 0.6pt),
@@ -526,13 +533,13 @@ rounds the result of each addition of two doubles, so the order of the additions
 right. GPU threads finish in an order that changes from run to run. Left alone, the two would give different
 bits, and the GPU would not even agree with itself.
 
-So every sum of many doubles goes through one fixed order, which depends only on the number of values and their
-indexes. The values are padded with zeros up to the next power of two and added in a binary tree (@fig-tree-sum). In
-ordinary tree words, each node is its left child plus its right child, and the values are at the bottom of the tree.
-This paper and the code call a node a pair sum, and its two children its left side and right side. Each pair sum
-adds its left side and its right side, left first, and rounds once; a side is a value or a pair sum of the layer
-below. Each layer halves the number of sums, so seven values padded to eight take three layers. The pair sum at the
-top covers every index and is the result.
+So every sum of many doubles goes through one fixed order (the face sums of @sec-fixed-order are the exception), which
+depends only on the number of values and their indexes. The values are padded with zeros up to the next power of two and
+added in a binary tree (@fig-tree-sum). In ordinary tree words, each node is its left child plus its right child, and
+the values are at the bottom of the tree. This paper and the code call a node a pair sum, and its two children its left
+side and right side. Each pair sum adds its left side and its right side, left first, and rounds once; a side is a value
+or a pair sum of the layer below. Each layer halves the number of sums, so seven values padded to eight take three
+layers. The pair sum at the top covers every index and is the result.
 
 #figure(
   tree-sum-figure(),
@@ -3848,21 +3855,21 @@ so the step may fuse them into one GPU function.
 
 == Weights that stay on one side of a plate <sec-same-side-weights>
 
-A particle on one side of a thin plate must not exchange momentum with faces on the other side, or the two sides
-of the plate would push each other (Hu et al. [3]). A face is `same_side` for a particle when it is outside every solid
+A particle on one side of a thin plate must not exchange momentum with faces on the other side, or the two sides of the
+plate would push each other (Hu et al. [3]). A face is `same_side` for a particle when it is outside every solid
 (`outside_solid`) and its own plate side equals the particle's. A scene with no plate has no plate sides: a null
-`plate_side` array reads as the pair `{0, kNoPlate}` for every particle and every face, so every face outside a solid is
-on the same side. The transfer builds the grid's kept mask (`NearbyFaceMask`) from this rule, one mask per particle and
-axis, and calls the grid; it does not repeat the grid's arithmetic. Over the kept faces only, the grid gives
-(@eq:scaled-weights, @eq:weighted-spread)
+`plate_side` array reads as the pair `{0, kNoPlate}` for every particle, and the faces carry that pair too, so every
+face outside a solid is on the same side. The transfer builds the grid's kept mask (`NearbyFaceMask`) from this rule,
+one mask per particle and axis, and calls the grid; it does not repeat the grid's arithmetic. Over the kept faces only,
+the grid gives (@eq:scaled-weights, @eq:weighted-spread)
 
 $ W = sum_f w_f, quad bold(G) = sum_f bold(g)_f, \
   hat(w)_f = w_f / W, quad nabla hat(w)_f = (bold(g)_f - hat(w)_f bold(G)) / W, \
   bold(m) = sum_f hat(w)_f (bold(x)_f - bold(x)_p), \
-  bold(o)_f = bold(x)_f - bold(x)_p - bold(m). $
+  bold(r)_f = bold(x)_f - bold(x)_p - bold(m). $
 <eq-same-side-weights>
 
-Here $hat(w)_f$ is `weight`, $nabla hat(w)_f$ is `weight_change` (1/m), and $bold(o)_f$ is `offset_from_mean`, the
+Here $hat(w)_f$ is `weight`, $nabla hat(w)_f$ is `weight_change` (1/m), and $bold(r)_f$ is `offset_from_mean`, the
 centred offset. The weights add up to 1, their changes to 0, and the centred offsets, weighted by the weights, to 0.
 Nothing in these formulas assumes 27 faces, faces of one size or weights that add up to 1 before they are scaled, so
 one rule serves the complete uniform case (where $W = 1$, $bold(G) = 0$ and $bold(m) = 0$ up to rounding), the sides
@@ -3875,22 +3882,23 @@ A face $f$ of one axis $k$ receives its mass, momentum, internal force and weigh
 it on its side. With $m_p$ the particle's `mass`, $V_p$ its `rest_volume`, $v_(p,k)$ the axis-$k$ part of its
 `velocity.for_next_step`, $bold(C)_(p,k)$ the three numbers of its `fitted_velocity_change` that belong to axis $k$
 (the $k$-th line of the matrix, a vector), and $bold(T)_(p,k)$ the same part of its `internal_force_per_area` (Pa), each
-sum runs over the particles of the set whose weight for $f$ is positive and for which $f$ is `same_side`:
+sum runs over the particles of the set whose weight for $f$ is positive and for which $f$ is `same_side`. The face's
+`weight_sum`, a field of `GridFromParticles`, is a sum over particles; it is not the particle's weight sum $W$ of
+@sec-same-side-weights, which is a sum over faces:
 
 $ "mass"_f = sum_p m_p hat(w)_(p f), \
-  "momentum"_f = sum_p m_p hat(w)_(p f) (v_(p,k) + bold(C)_(p,k) dot bold(o)_(p f)), \
+  "momentum"_f = sum_p m_p hat(w)_(p f) (v_(p,k) + bold(C)_(p,k) dot bold(r)_(p f)), \
   "force"_f = - sum_p V_p (bold(T)_(p,k) dot nabla hat(w)_(p f)), \
   "weight_sum"_f = sum_p hat(w)_(p f). $ <eq-face-sums>
 
 The term with $bold(C)_(p,k)$ is there only for a particle that carries its fitted change (Jiang et al. [1] call that
 matrix the affine matrix; Ding, Shinar and Schroeder [2] fit one velocity per staggered axis, which is what the sum
-above
-does). The `force` sum exists only for a material with an internal force: snow, springy solids and cut solids. Because
-$sum hat(w) = 1$ and $sum hat(w) bold(o) = 0$, for one axis and one set the faces together hold exactly the particles'
-mass and momentum, $sum_f "mass"_f = sum_p m_p$ and $sum_f "momentum"_f = sum_p m_p v_(p,k)$, and because
-$sum nabla hat(w) = 0$ one particle's internal forces add up to zero on every axis. A particle adds only to the arrays
-of its own set (@sec-material-sets). There is no fixed-point arithmetic: every sum is a plain double added in the order
-of @sec-fixed-order.
+above does). The `force` sum exists only for a material with an internal force: snow, springy solids and cut solids.
+Because $sum hat(w) = 1$ and $sum hat(w) bold(r) = 0$, for one axis and one set the faces together hold, in exact
+arithmetic, the particles' mass and momentum, $sum_f "mass"_f = sum_p m_p$ and $sum_f "momentum"_f = sum_p m_p v_(p,k)$,
+and because $sum nabla hat(w) = 0$ one particle's internal forces add up to zero on every axis. A particle adds only to
+the arrays of its own set (@sec-material-sets). There is no fixed-point arithmetic: every sum is a plain double added in
+the order of @sec-fixed-order.
 
 The face also records which plate sides reached it, `sides_reaching`: the side of each particle that reached it, in
 order of first appearance. At most two sides are kept (`kMaxSidesAtFace`, enough for one plate); a third is the error
@@ -3917,14 +3925,15 @@ order of first appearance. At most two sides are kept (`kMaxSidesAtFace`, enough
     @sec-same-side-weights and take $W$, $bold(G)$ and $bold(m)$ from the grid, into the working buffers. $W <= 0$ is
     `kNoFaceOnSameSide`.]),
   ([Per face, the ordered visit and four sums], [For each face of the range, visit the source cell blocks in
-    increasing block index; in each, the counted materials by ascending `material_index`, each in grouped order
-    (block, cell place, id), among the particles of the cells `FindCellsNearFace` names. For each particle whose weight
-    for the face is positive, record its side in `sides_reaching` (a third side is `kTooManySidesAtFace`); if the face
-    is `same_side`, add to the four sums of @eq-face-sums. The order of the additions is the contract of
-    @sec-fixed-order.]),
-  ([Value kind and velocity], [With the sums of one face: `weight_sum` equal to 0 gives `kNoValue`; `weight_sum` at or
-    below `min_weight_sum_at_face` gives `kTooFewParticles` and velocity 0; otherwise `kFromParticles` and velocity
-    `momentum / mass`.]),
+    increasing block index. Each block has its own partial of each of the four sums, started at zero and fed material
+    by material in ascending `material_index` among the counted materials, each material in (cell place, id) order,
+    among the particles of the cells `FindCellsNearFace` names. For each particle whose weight for the face is
+    positive, record its side in `sides_reaching` (a third side is `kTooManySidesAtFace`); if the face is `same_side`,
+    add to the four partials of @eq-face-sums. Then add the partials in increasing block index, starting at zero. The
+    order of the additions is the contract of @sec-fixed-order.]),
+  ([Value kind and velocity], [With the sums of one face: `weight_sum` equal to 0 gives `kNoValue`; `weight_sum` above 0
+    and at or below `min_weight_sum_at_face` gives `kTooFewParticles` and velocity 0; otherwise `kFromParticles` and
+    velocity `momentum / mass`.]),
 )
 
 *What the threshold counts.* `min_weight_sum_at_face` has no unit: it says how many particle shares reached the face,
@@ -3943,18 +3952,19 @@ which faces are sources, and the filled faces of @sec-filled-faces. The particle
 first copy, and the velocity it keeps against both (Fei et al. [4] keep own motion in the velocity for the next step
 and in the one that moves the particle, @sec-mix):
 
-$ bold(v)_"own" = bold(v)_p - bold(u)^n_p, quad
-  bold(v)_p^"next" = bold(u)^(n+1)_p + alpha bold(v)_"own". $ <eq-own-motion>
+$ bold(v)_"own" = bold(v)_p - bold(v)^n_"grid", quad
+  bold(v)_p^"next" = bold(v)^(n+1)_"grid" + alpha bold(v)_"own". $ <eq-own-motion>
 
-Here $bold(v)_p$ is the particle's `velocity.for_next_step` before the step, $bold(u)^n_p$ the grid velocity at the
-particle in the snapshot before forces, $bold(u)^(n+1)_p$ the one after pressure, and $alpha$ the `own_motion_kept`.
-Everything the grid did between the two snapshots reaches the particle exactly once, whatever $alpha$ is. To see why
-the first snapshot comes before the forces, let a particle fall freely: it moves with the grid, so
-$bold(v)_p = bold(u)^n_p$ and the own motion is 0, and in the step the grid gains $bold(g) Delta t$, so
-$bold(v)_p^"next" = bold(v)_p + bold(g) Delta t$, as it should. Saved after gravity instead, the first snapshot would
-already hold $bold(v)_p + bold(g) Delta t$, the own motion would be $-bold(g) Delta t$, and the particle would get
-$(bold(v)_p + bold(g) Delta t) - alpha bold(g) Delta t = bold(v)_p + (1 - alpha) bold(g) Delta t$: gravity would be
-counted only as $(1 - alpha)$ times, so with $alpha = 1$ a falling particle would never speed up.
+Here $bold(v)_p$ is the particle's `velocity.for_next_step` before the step, $bold(v)^n_"grid"$ the grid velocity at the
+particle in the snapshot before forces, $bold(v)^(n+1)_"grid"$ the one after pressure, and $alpha$ the
+`own_motion_kept`. Everything the grid did between the two snapshots reaches the particle exactly once, whatever $alpha$
+is. To see why the first snapshot comes before the forces, let a particle fall freely: it moves with the grid, so
+$bold(v)_p = bold(v)^n_"grid"$ and the own motion is 0, and in the step the grid gains $bold(g)_"grav" Delta t$, so
+$bold(v)_p^"next" = bold(v)_p + bold(g)_"grav" Delta t$, as it should. Saved after gravity instead, the first snapshot
+would already hold $bold(v)_p + bold(g)_"grav" Delta t$, the own motion would be $-bold(g)_"grav" Delta t$, and the
+particle would get $(bold(v)_p + bold(g)_"grav" Delta t) - alpha bold(g)_"grav" Delta t = bold(v)_p + (1 - alpha)
+bold(g)_"grav" Delta t$: gravity would be counted only as $(1 - alpha)$ times, so with $alpha = 1$ a falling particle
+would never speed up.
 
 == Filled faces <sec-filled-faces>
 
@@ -3975,8 +3985,8 @@ same set, of the same axis, with `is_source` set, which holds for `kFromParticle
   outputs: [the `FilledVelocity` of the face for $s$: a velocity along the face's axis and its `FillKind`.],
   fails: [no source face and no solid of side $s$ at the face (`kFaceCannotBeFilled`).],
   ([Source faces], [From the grid's face search (`BuildFaceSearch`, `FindNextFace`), in its order: the faces of the same
-    axis that are sources, `outside_solid` and of side $s$, whose centre is within the radius, counted in widths of
-    the filled face's cell.]),
+    axis that are sources, `outside_solid` and of side $s$, whose centre is within the radius of step 2, counted in
+    widths of the filled face's cell, for each radius tried.]),
   ([Fit at three radii], [Fit $v approx c_0 + bold(c) dot "offset"$ to the source faces, with offsets in cell widths:
     every source, in the search order, feeds a running Givens QR of the lines (1, offset, $v$) (a 4 by 4 triangle and
     its right side: fixed memory, however many sources; radius 3 has 125 same-size sources and radius 4 has 343). The
@@ -4020,31 +4030,30 @@ it cut the volume drift of a moving solid from 2.11 % to 0.051 %; here it is unc
 The second half of the transfer gives each particle the grid velocity at its position and two descriptions of its
 variation. For one particle and one axis, over all the nearby faces of the set (each has a value in both snapshots,
 read directly or filled, so none is left out) with the weights $hat(w)_f$ scaled over all of them, write $u^n_f$ and
-$u^(n+1)_f$ for the values read in the two snapshots, $bold(m)$ for the mean offset and $bold(o)_f$ for the centred
-offset of @eq-same-side-weights, and
+$u^(n+1)_f$ for the values read in the two snapshots, $bold(m)$ for the mean offset and $bold(r)_f$ for the centred
+offset, both from the formulas of @eq-same-side-weights run over all the nearby faces, and
 
-$ S = sum_f hat(w)_f bold(o)_f bold(o)_f^T, \
-  bold(C)_k = S^(-1) sum_f hat(w)_f u^(n+1)_f bold(o)_f, \
-  u^(n+1)_p = sum_f hat(w)_f u^(n+1)_f - bold(C)_k dot bold(m). $ <eq-fit>
+$ S = sum_f hat(w)_f bold(r)_f bold(r)_f^T, \
+  bold(C)_(p,k) = S^(-1) sum_f hat(w)_f u^(n+1)_f bold(r)_f, \
+  u^(n+1)_p = sum_f hat(w)_f u^(n+1)_f - bold(C)_(p,k) dot bold(m). $ <eq-fit>
 
-The fitted change $bold(C)_k$ (`fitted_velocity_change`) is the best linear fit of the nearby velocities, the one
+The fitted change $bold(C)_(p,k)$ (`fitted_velocity_change`) is the best linear fit of the nearby velocities, the one
 Jiang et al. [1] call the affine matrix; the grid solves $S$ by Cholesky in units of the particle's cell width and
 returns `inverse_weighted_spread` in 1/m#super[2], so the three numbers here are in SI. The grid velocity before forces
 is the same with $u^n_f$: it is the weighted mean minus the fit of $u^n_f$, with the same $S$, dotted with $bold(m)$.
-The subtraction of $bold(C)_k dot bold(m)$ is the correction that makes a linear field come back exactly at the particle
-even where $bold(m) != 0$: for $u_f = a + bold(b) dot (bold(x)_f - bold(x)_p)$ the weighted mean is $a + bold(b) dot
-bold(m)$, the fit is $bold(b)$ and the value at the particle is $a$. The old code multiplied by `4 / cell_width` instead
-of
-$S^(-1)$, which is right only when $S = (h^2 \/ 4) bold(1)$; here the real spread is always used.
+The subtraction of $bold(C)_(p,k) dot bold(m)$ is the correction that makes a linear field come back exactly at the
+particle even where $bold(m) != 0$: for $u_f = a + bold(b) dot (bold(x)_f - bold(x)_p)$ the weighted mean is $a +
+bold(b) dot bold(m)$, the fit is $bold(b)$ and the value at the particle is $a$. The old code multiplied by `4 /
+cell_width` instead of $S^(-1)$, which is right only when $S = (h^2 \/ 4) bold(1)$; here the real spread is always used.
 
 The exact change is a second matrix, made from the same values with the changes of the weights:
 
-$ bold(L)_k = sum_f u^(n+1)_f nabla hat(w)_f. $ <eq-exact-change>
+$ bold(L)_(p,k) = sum_f u^(n+1)_f nabla hat(w)_f. $ <eq-exact-change>
 
-The exact change $bold(L)_k$ (`exact_velocity_change`) is the true derivative of the interpolated, scaled velocity, so
-it is the one a material needs to know how its volume changes. It equals the gradient of a linear field only where
-$bold(m)$ does not vary with the position, that is, in complete neighbourhoods; the docstring of the function says
-so. The fitted change and the exact change are two different matrices, and the exact one is always returned.
+The exact change $bold(L)_(p,k)$ (`exact_velocity_change`) is the true derivative of the interpolated, scaled velocity,
+so it is the one a material needs to know how its volume changes. It equals the gradient of a linear field only where
+$bold(m)$ does not vary with the position, that is, in complete neighbourhoods; the docstring of the function says so.
+The fitted change and the exact change are two different matrices, and the exact one is always returned.
 
 #procedure(
   [`GridToParticles`, each particle of one set reads the two snapshots],
@@ -4064,11 +4073,11 @@ so. The fitted change and the exact change are two different matrices, and the e
     @sec-same-side-weights but with no face left out.]),
   ([Read each face], [For each nearby face, the value in each snapshot: read directly, or the value filled for the
     particle's side (@sec-filled-faces); for a particle in a solved cell, after pressure, the solved-only entry.]),
-  ([Means, spread, exact change], [The two weighted means $sum hat(w)_f u_f$, the spread $S$ and the exact change
-    $bold(L)_k$ of @eq-fit.]),
+  ([Means, spread, exact change], [The two weighted means $sum hat(w)_f u_f$, the spread $S$ of @eq-fit and the exact
+    change $bold(L)_(p,k)$ of @eq-exact-change.]),
   ([Inverse spread and the two products], [Take $S^(-1)$ from the grid. A pivot at or below `kMinPivotShare` times the
     trace is `kSpreadNotInvertible`: both fits are dropped and the two grid velocities are the plain weighted means.
-    Otherwise form $bold(C)_k$ for the after-pressure values and the same product for the before-forces values.]),
+    Otherwise form $bold(C)_(p,k)$ for the after-pressure values and the same product for the before-forces values.]),
   ([Correct by the mean offset], [The grid velocity at the particle after pressure and before forces: each weighted
     mean minus its fit dotted with $bold(m)$.]),
   ([Reason and own motion], [`grid_only_reason` is the first of `kNewParticle` (added this step: no own motion yet),
@@ -4076,7 +4085,7 @@ so. The fitted change and the exact change are two different matrices, and the e
     `kFilledWithoutFitBeforeForces` and `kFilledWithoutFitAfterPressure` (a nearby filled face is `kNearestSource` or
     `kSolidVelocity`) and `kSpreadNotInvertible` that applies, else `kNone`. With a reason, `own_motion` is 0, the
       fitted
-    change is 0 and `carries_fitted_change` is false. Otherwise `own_motion` is $bold(v)_p - bold(u)^n_p$ of
+    change is 0 and `carries_fitted_change` is false. Otherwise `own_motion` is $bold(v)_p - bold(v)^n_"grid"$ of
     @eq-own-motion.]),
 )
 
@@ -4084,43 +4093,46 @@ so. The fitted change and the exact change are two different matrices, and the e
 
 `MixParticleVelocity` gives the two velocities a particle carries (@sec-particle-velocities):
 
-$ bold(v)_p^"next" = bold(u)^(n+1)_p + alpha bold(v)_"own", quad
-  bold(v)_p^"step" = bold(u)^(n+1)_p + beta alpha bold(v)_"own". $ <eq-mix>
+$ bold(v)_p^"next" = bold(v)^(n+1)_"grid" + alpha bold(v)_"own", quad
+  bold(v)_p^"step" = bold(v)^(n+1)_"grid" + beta alpha bold(v)_"own". $ <eq-mix>
 
 The shares $alpha$, `own_motion_kept`, and $beta alpha$, `own_motion_in_travel`, are two effective values, each between
-0
-and 1, and independent of each other; the second is a share of the own motion, not of the kept part. With a reason other
-than `kNone`, both shares are 0 and `used_grid_only` is true. There is no constant 0.99 and no energy control in this
-module. The old behaviour is `own_motion_kept` equal to $0.99 e$ and `own_motion_in_travel` equal to $0.99 e^2$, where
-$e$ is the artist's energy control and the old travel rule holds, and 0 elsewhere; a scene that wants the factor sets it
-itself. The old travel rule (the diagonal sum of the exact change positive, the distance to the surface between minus
-one
-cell width and 0, more than one cell width from any solid) is a rule of each material, and the materials module owns it.
+0 and 1, and independent of each other; the second is a share of the own motion, not of the kept part. With a reason
+other than `kNone`, both shares are 0 and `used_grid_only` is true. There is no constant 0.99 and no energy control in
+this module. The old behaviour is `own_motion_kept` equal to $0.99 e$ everywhere and `own_motion_in_travel` equal to
+$0.99 e^2$ where the old travel rule holds and 0 where it fails, with $e$ the artist's energy control; a scene that
+wants the factor sets it itself. The old travel rule (the diagonal sum of the exact change positive, the distance to
+the surface between minus one cell width and 0, more than one cell width from any solid) is a rule of each material,
+and the materials module owns it.
 
 == The order of the face sums <sec-fixed-order>
 
-The face sums of @eq-face-sums are added in one fixed order, so that the result does not depend on the processor, the
-thread count or the way the grid is cut into ranges. For one face: for each source cell block, one running sum of
-doubles, started at zero and fed in the order cell place, then stable id, with a block's materials taken one after the
-other in ascending `material_index` among the counted ones; then the block sums are added in increasing block index,
-starting at zero. These are plain running sums, not the padded tree of @sec-fixed-order-sums. A material outside the set
-is skipped, not visited with weight zero, so the sequence of additions of
+The face sums of @eq-face-sums are added in one fixed order, so that the result does not depend on the thread count or
+the way the grid is cut into ranges, and, since both processors call the same formulas in the same order with
+contraction off, the expected difference between them is zero (the GPU tests still compare within loose bounds). For one
+face: for each source cell block, one running sum of doubles, started at zero and fed in the order cell place, then
+stable id, with a block's materials taken one after the other in ascending `material_index` among the counted ones; then
+the block sums are added in increasing block index, starting at zero. These are plain running sums, not the padded tree
+of @sec-fixed-order-sums: the face sums are an exception to it (@sec-conventions). One writer for each face visits its
+particles in this order, and a face has few contributors, so tree or chunk partials would only matter if one face had
+thousands of them. A material outside the set is skipped, not visited with weight zero, so the sequence of additions of
 one set is exactly the one that a try holding only that set's materials, in the same relative order, would give. The
 partial of a block is its own, so a scheme where each block owns its partial gives the same bits.
 
 *A worked example.* One face is reached by particles of two blocks. Block 0 contributes $10^16$ and then 1 to the
 momentum; block 1 contributes $-10^16$ and then 1. A double near $10^16$ is a multiple of 2, so adding 1 to it is a tie,
-which rounds to the even neighbour:
+which rounds to the even neighbour, and $10^16$ (or $-10^16$) is that even neighbour:
 
 $ "partial"_0 = (0 + 10^16) + 1 = 10^16, \
   "partial"_1 = (0 + (-10^16)) + 1 = -10^16, \
   "sum" = (0 + "partial"_0) + "partial"_1 = 0. $ <eq-two-partials>
 
-A single running sum over the same four contributions in that order gives $10^16$, $10^16$, 0 and then 1, so 1. Neither
-equals the exact 2; the contract picks the first, and it gives 0 whether the face's blocks are visited together or
-by two batches that each hold one block as a source, since each partial starts at zero and is the same four steps.
-The example is extreme on purpose: it shows that the order of additions is part of the answer, and a plain sum over
-particles in a global order would need the sorted lists of all blocks merged for every face.
+The sum is written as one partial for each source block, the partials added by block index. The face-owned loop, which
+the CPU and the GPU both run, gives 0, and so would a later block-owned GPU scheme that sums each block on its own and
+then merges. One running sum over the whole visit gives $10^16$, $10^16$, 0 and then 1, so 1, which a block-owned scheme
+could not reproduce. Neither equals the exact 2; the contract picks the first. Batches do not change this: the batch
+that owns a face loads every source block as its border, so the sources of a face are never split across batches. The
+example is extreme on purpose: it shows that the order of additions is part of the answer.
 
 *Ranges and borders.* `ParticlesToGrid` for a range of blocks writes the faces the range owns and reads the particle
 groups of every block that `FindCellsNearFace` can name: the border is the cells touching a face's two cells
@@ -4132,7 +4144,8 @@ that a stage reads in border blocks may be written back to the whole try only if
 sets it idempotently and every stage that reads it in border blocks comes after every stage that writes it. Today that
 holds for `plate_side`, set once by `ApplyPlateSides`. `ParticlesToGrid` reads `position`, `velocity.for_next_step`,
 `fitted_velocity_change`, `mass`, `flags` and `plate_side` of border particles, and `rest_volume` and
-`internal_force_per_area` too, so it sees the values of a run of one piece.
+`internal_force_per_area` too; the step computes the internal force in the border as well, so it sees the values of a
+run of one piece.
 
 == Material sets <sec-material-sets>
 
@@ -4165,7 +4178,7 @@ Each extra set costs memory per cell block (240 face places and 64 cell places):
 14 640 B; the snapshot before forces 67 B per face, 16 080 B; the snapshot after pressure 115 B per face, 27 600 B (67
 B,
 16 080 B, for a set that no solve writes, which has no `filled_from_solved`); and the cell sums $(24 + 8 I)$ B per cell
-for $I$ scene ingredients, $1 536 + 512 I$ B. That is 59 856 + 512 $I$ B per cell block, about 60 kB, or
+for $I$ scene ingredients, 1 536 + 512 $I$ B. That is 59 856 + 512 $I$ B per cell block, about 60 kB, or
 48 336 + 512 $I$ B for a set no solve writes. Nothing in these figures is per particle: the `GridAtParticle` buffers are
 per
 material, and the working buffers of the three sums are reused by the sets in turn.
