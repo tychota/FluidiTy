@@ -1,0 +1,59 @@
+src/fluidity/particles/check_particles_cpu.cc
+  s_57b17a821364a4::t_29d7320c040f70 81-84
+src/fluidity/particles/particles.shared.gpu_compile.test.cu
+  s_57b17a821364a4::t_acbe2cb7fbeb27 73,75
+src/fluidity/particles/particle_groups.h
+  s_57b17a821364a4::t_e692e50e0fc2df 96-98
+tests/particles/cascade_step_a_grid_and_positions.test.cc
+  s_57b17a821364a4::t_005e360f0251c9 20
+src/fluidity/particles/group_particles_by_block_cpu.cc
+  s_57b17a821364a4::t_99499c6fdb7064 643-644,675,702,711
+src/fluidity/particles/particles_try.h
+  s_57b17a821364a4::t_5676354a663310 181,188-189
+src/fluidity/particles/particles_error.h
+  s_57b17a821364a4::t_08e907bcbe9f5c 60
+src/fluidity/particles/split_and_merge_math.h
+  s_57b17a821364a4::t_6b61124c6b6ff7 198-201,218
+src/fluidity/particles/remove_particles.h
+  s_57b17a821364a4::t_2d45cabd461fec 84-85
+src/fluidity/particles/remove_particles_gpu.h
+  s_57b17a821364a4::t_5a2e0641734b26 27,30
+src/fluidity/particles/remove_particles_steps.test.cc
+  s_57b17a821364a4::t_a720de26559fc1 68-74,105,116
+src/fluidity/particles/testing/grouping_reference.h
+  s_57b17a821364a4::t_97680f7f0faa43 60-64
+src/fluidity/particles/adjust_particle_count.test.cc
+  s_57b17a821364a4::t_fe5771f62b5181 107-108,112,117-127,130-131,138,1247-1417
+src/fluidity/particles/testing/particles_support.h
+  s_57b17a821364a4::t_be4883c46dd272 29-32
+src/fluidity/particles/remove_particles_steps.h
+  s_57b17a821364a4::t_a979d2bf8bbf52 10,17-18,53,57-59,112,117-120
+tests/particles/particles_scenes.test.cc
+  s_57b17a821364a4::t_cbe0a5ababebf0 42,505
+tests/particles/particles_scenes_on_gpu.test.cc
+  s_57b17a821364a4::t_b544b065b56c10 41
+src/fluidity/particles/remove_particles_gpu.cu
+  s_57b17a821364a4::t_2a014ed6ebf3be 30,46
+src/fluidity/particles/group_particles_by_block.h
+  s_57b17a821364a4::t_be91cd0116ab26 55-60,99-100
+src/fluidity/particles/remove_particles_cpu.cc
+  s_57b17a821364a4::t_8230fcd8cd92dd 127,157-158,228-229,250-251
+src/fluidity/particles/adjust_particle_count.h
+  s_57b17a821364a4::t_dfd9e070d24ab9 141-142
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "45bb3fa12526b366d4d6d14667524484fc97299f",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
