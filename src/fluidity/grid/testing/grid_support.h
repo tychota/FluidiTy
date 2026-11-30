@@ -375,10 +375,10 @@ std::vector<CellBlockIndex> FindBorderGeometrically(
 // GridBuilderBuffers. Move construction only: a RunMemory must not be assigned over while its pieces are alive.
 struct TestGrid {
   TestGrid(
-      RunMemory run_memory,
-      Buffer<CellId> cell_list,
-      std::unique_ptr<GridBuilderBuffers> builder_buffers,
-      StaggeredGrid grid
+      RunMemory moved_run_memory,
+      Buffer<CellId> moved_cell_list,
+      std::unique_ptr<GridBuilderBuffers> moved_builder_buffers,
+      StaggeredGrid moved_grid
   );
   TestGrid(const TestGrid&) = delete;
   TestGrid& operator=(const TestGrid&) = delete;

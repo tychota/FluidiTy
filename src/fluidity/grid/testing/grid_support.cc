@@ -1122,15 +1122,15 @@ std::vector<GeometricFacePiece> GeometricGrid::FacesWithin(FacePieceId face, dou
 }
 
 TestGrid::TestGrid(
-    RunMemory run_memory,
-    Buffer<CellId> cell_list,
-    std::unique_ptr<GridBuilderBuffers> builder_buffers,
-    StaggeredGrid grid
+    RunMemory moved_run_memory,
+    Buffer<CellId> moved_cell_list,
+    std::unique_ptr<GridBuilderBuffers> moved_builder_buffers,
+    StaggeredGrid moved_grid
 )
-    : run_memory(std::move(run_memory)),
-      cell_list(std::move(cell_list)),
-      builder_buffers(std::move(builder_buffers)),
-      grid(std::move(grid)) {
+    : run_memory(std::move(moved_run_memory)),
+      cell_list(std::move(moved_cell_list)),
+      builder_buffers(std::move(moved_builder_buffers)),
+      grid(std::move(moved_grid)) {
 }
 
 std::expected<TestGrid, GridFailure> BuildTestGrid(const GridInputs& inputs, const GridSettings& settings) {

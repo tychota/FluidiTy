@@ -11,7 +11,11 @@ endif()
 # fluidity_apply_compile_flags(<target> EXCEPTIONS <ON|OFF>)
 #
 # Warnings are errors and floating-point contraction and fast-math are off. RTTI is off. EXCEPTIONS OFF is for the
-# library; EXCEPTIONS ON is for test programs, because GoogleTest needs exceptions.
+# library; EXCEPTIONS ON is for test programs, because GoogleTest needs exceptions. With EXCEPTIONS OFF on MSVC the
+# definition _HAS_EXCEPTIONS=0 also stops the MSVC standard library from using try and catch, so C4530 cannot fire
+# (it would, for example, on std::vector range insert).
+# GCC and Clang get -Wshadow, which warns where MSVC warns C4456 to C4459 (a local hiding a local, a parameter, a
+# member or a namespace-scope name).
 # CUDA sources get the device flags: --fmad=false forbids fused multiply-add, and --ftz=false, --prec-div=true and
 # --prec-sqrt=true govern single precision only, because an NVIDIA GPU always keeps subnormal doubles and rounds
 # double division and square root correctly. CUDA sources also pass the host flags to the host compiler with
@@ -35,12 +39,12 @@ function(fluidity_apply_compile_flags target)
 
   target_compile_options(${target} PRIVATE
     "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/W4;/WX;/GR-;/fp:precise;/permissive-;/Zc:__cplusplus>"
-    "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wall;-Wextra;-Wpedantic;-Werror;-fno-rtti>"
+    "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wall;-Wextra;-Wpedantic;-Wshadow;-Werror;-fno-rtti>"
     "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-fno-fast-math;-ffp-contract=off>"
     "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--ftz=false;--prec-div=true;--prec-sqrt=true>"
     "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:--Werror=all-warnings>"
     "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/GR-,/fp:precise,/Zc:__cplusplus>"
-    "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:GNU,Clang>>:-Xcompiler=-Wall;-Xcompiler=-Wextra>"
+    "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:GNU,Clang>>:-Xcompiler=-Wall;-Xcompiler=-Wextra;-Xcompiler=-Wshadow>"
     "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:GNU,Clang>>:-Xcompiler=-Werror>"
     "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:GNU,Clang>>:-Xcompiler=-fno-rtti;-Xcompiler=-fno-fast-math>"
     "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:GNU,Clang>>:-Xcompiler=-ffp-contract=off>"
@@ -56,6 +60,12 @@ function(fluidity_apply_compile_flags target)
       "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/EHs-c->"
       "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-fno-exceptions>"
       "$<$<COMPILE_LANGUAGE:CUDA>:--no-exceptions>"
+    )
+    # The MSVC standard library tries and catches unless told otherwise, which is C4530 with /EHs-c-. The C++
+    # compiler and nvcc (which passes -D to its host compiler) both get the definition.
+    target_compile_definitions(${target} PRIVATE
+      "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:_HAS_EXCEPTIONS=0>"
+      "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:_HAS_EXCEPTIONS=0>"
     )
   endif()
 endfunction()
