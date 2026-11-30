@@ -1,0 +1,25 @@
+src/fluidity/transfer/CMakeLists.txt
+  s_57b17a821364a4::t_5d9bbf1e34e7cc 10,36-41
+src/fluidity/transfer/mix_particle_velocity.h
+  s_57b17a821364a4::t_a5d434d7f8b0ee 1-65
+src/fluidity/transfer/mix_particle_velocity.shared.gpu_compile.test.cu
+  s_57b17a821364a4::t_1ee2680d41ae33 1-35
+src/fluidity/transfer/mix_particle_velocity.test.cc
+  s_57b17a821364a4::t_43ff753ba708bd 1-79
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0537d5b011ed745960bdd668cf7b7edc1c146ea8",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
