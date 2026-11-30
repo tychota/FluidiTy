@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "fluidity/base/buffer.h"
 #include "fluidity/base/mat3.h"
 #include "fluidity/base/memory_count.h"
 #include "fluidity/base/run_on.h"
@@ -1203,6 +1204,25 @@ TEST(AdjustParticleCount, AdjustedArrayOfOtherSize_IsInternalFault) {
   ASSERT_TRUE(particles_try.has_value());
   const TrySnapshot before = TakeSnapshot(*particles_try);
   ParticlesTryAccess::State(*particles_try).is_block_adjusted.push_back(0);
+  const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
+      AdjustParticleCount(*particles_try, centre_split->grid, centre_split->grid.all_blocks());
+  ASSERT_FALSE(adjusted.has_value());
+  EXPECT_EQ(adjusted.error().error, ParticlesError::kInternalFault);
+  CheckTryIsAsItWas(*particles_try, before);
+}
+
+// The working records are the storage's: a storage that holds no record for the range is a state no call produces. The
+// pass says kInternalFault before it changes anything.
+TEST(AdjustParticleCount, StorageWithoutEnergyRecords_IsInternalFault) {
+  const auto centre_split = BuildCentreSplitGrid(kFirstVersion, RunOn::kCpu);
+  ASSERT_TRUE(centre_split.has_value());
+  CommittedScene scene =
+      BuildCommittedScene(BuildSixMaterials()[0], BuildSplitParent(), centre_split->grid, kMaxAddedPerTry);
+  std::expected<ParticlesTry, ParticlesFailure> particles_try =
+      BuildGroupedTry(scene.test_particles.particles, centre_split->grid);
+  ASSERT_TRUE(particles_try.has_value());
+  const TrySnapshot before = TakeSnapshot(*particles_try);
+  ToStorage(scene.test_particles.particles).count_rule_energy_lost = Buffer<double>{};
   const std::expected<AdjustParticleCountResult, ParticlesFailure> adjusted =
       AdjustParticleCount(*particles_try, centre_split->grid, centre_split->grid.all_blocks());
   ASSERT_FALSE(adjusted.has_value());

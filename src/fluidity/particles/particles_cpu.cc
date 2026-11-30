@@ -178,13 +178,9 @@ TakeMaterialPiece(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_m
     case ParticlesArray::kRegroupWorkingArray:
       return TakeSingle(step, run_on, run_memory, material.regroup_working_array);
     case ParticlesArray::kCountRuleCounts:
-      // Two entries of one name, in this order: the counts of the particles, then those of the cell places.
-      return TakeSingle(
-          step,
-          run_on,
-          run_memory,
-          material.count_rule_counts.size() == 0 ? material.count_rule_counts : material.count_rule_cell_counts
-      );
+      return TakeSingle(step, run_on, run_memory, material.count_rule_counts);
+    case ParticlesArray::kCountRuleCellCounts:
+      return TakeSingle(step, run_on, run_memory, material.count_rule_cell_counts);
     default:
       break;
   }
@@ -235,6 +231,14 @@ TakeStep(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memory, Pa
       return TakeSingle(step, run_on, run_memory, storage.lowest_failing_id);
     case ParticlesArray::kRunOnFailure:
       return TakeSingle(step, run_on, run_memory, storage.run_on_failure);
+    case ParticlesArray::kCountRuleStatuses:
+      return TakeSingle(step, run_on, run_memory, storage.count_rule_statuses);
+    case ParticlesArray::kCountRuleBlockItems:
+      return TakeSingle(step, run_on, run_memory, storage.count_rule_block_items);
+    case ParticlesArray::kCountRuleEnergyChange:
+      return TakeSingle(step, run_on, run_memory, storage.count_rule_energy_change);
+    case ParticlesArray::kCountRuleEnergyLost:
+      return TakeSingle(step, run_on, run_memory, storage.count_rule_energy_lost);
     default:
       break;
   }
@@ -546,7 +550,7 @@ std::expected<Particles, ParticlesFailure> BuildParticlesFromEntries(
     RunMemory& run_memory
 ) {
   // Steps: 1 the processor  2 the settings  3 the plan against the estimate  4 one memory piece for each copy of each
-  // entry, in the order of the estimate
+  // entry, in the order of the estimate  5 the stack of the count rule's GPU functions
   // Step 1: a processor that cannot run is reported before the block is touched, so a GPU asked for in a build without
   // GPU code fails here whatever block was passed.
   if (!CheckCanRunOn(settings.run_on).has_value()) {
@@ -572,6 +576,10 @@ std::expected<Particles, ParticlesFailure> BuildParticlesFromEntries(
   std::expected<std::unique_ptr<ParticlesStorage>, ParticlesFailure> storage = BuildStorage(settings, plan, run_memory);
   if (!storage.has_value()) {
     return std::unexpected(storage.error());
+  }
+  // Step 5: taken at setup, so a GPU too full for it fails before the first pass.
+  if (const std::expected<void, ParticlesFailure> reserved = ApplyCountRuleStack(settings); !reserved.has_value()) {
+    return std::unexpected(reserved.error());
   }
   return ParticlesAccess::Make(std::move(*storage));
 }
@@ -775,7 +783,9 @@ std::uint64_t ComputeAllocatedBytes(const Particles& particles) {
   if (storage.sum_buffers.has_value()) {
     bytes += storage.sum_buffers->byte_count();
   }
-  return bytes + ComputeBytes(storage.lowest_failing_id) + ComputeBytes(storage.run_on_failure);
+  return bytes + ComputeBytes(storage.lowest_failing_id) + ComputeBytes(storage.run_on_failure)
+      + ComputeBytes(storage.count_rule_statuses) + ComputeBytes(storage.count_rule_block_items)
+      + ComputeBytes(storage.count_rule_energy_change) + ComputeBytes(storage.count_rule_energy_lost);
 }
 
 void ApplyNextParticleIdForTest(Particles& particles, std::uint64_t next_particle_id) {

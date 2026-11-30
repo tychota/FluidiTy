@@ -12,8 +12,7 @@
 //   hold eight each and the particle at position 599 is in chunk 74.
 //
 // Owns:    ComputeChunkNumbersOnGpu
-// Uses:    RunOnCallStatus (base/run_on_call.h), CellRun
-// (particles/adjust_particle_count_steps.h)
+// Uses:    RunOnCallStatus (base/run_on_call.h), CellRun (particles/adjust_particle_count_steps.h),
 //          ParticleSizeLevel (particles/particle_fields.h), SizeLevel (grid/grid_ids.h), PlateSide
 //          (contact/solid_shapes.h)
 // Used by: tests/particles/count_rule_on_gpu.test.cc, and testing/count_rule_runner_gpu.cu, which defines it
@@ -34,8 +33,9 @@ namespace fluidity::particles {
 // Writes to chunk_numbers[p] the chunk of the particle at run position p, or kNoChunk when it is not too small for a
 // cell of size level `cell_size_level`, by one GPU thread running ApplyToEachChunkOfRun, and sets *chunk_count to the
 // number of chunks. The arrays are CPU memory of one entry for each run position; plate_side may be empty (the run then
-// holds one side). Requires: the three arrays have the same length, which is 1 or more, and chunk_numbers has that
-// length. Fails: kOutOfMemory  the GPU memory of the call could not be had
+// holds one side).
+// Requires: the three arrays have the same length, which is 1 or more, and chunk_numbers has that length.
+// Fails: kOutOfMemory  the GPU memory of the call could not be had
 //        kCallFailed   a GPU function did not start or failed, or a copy failed
 RunOnCallStatus ComputeChunkNumbersOnGpu(
     std::span<const ParticleSizeLevel> size_level,

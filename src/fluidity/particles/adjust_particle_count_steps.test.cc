@@ -298,9 +298,9 @@ TEST(ComputeIsMergeDue, EightAtOnce_TwoToSevenAtTheMaximum) {
   EXPECT_FALSE(ComputeIsMergeDue(2, 1, 16));
 }
 
-// The visit that the GPU thread of a cell runs numbers the particles as ComputeCellChunks does, and calls for the
-// chunks in chunk order: here two classes by plate side, a particle of the cell's size level, and a class of ten that
-// is cut into eight and two.
+// The visit that a thread of a cell runs numbers the particles as ComputeCellChunks does, and calls for the chunks in
+// chunk order: here two classes by plate side, a particle of the cell's size level, and a class of thirteen that is
+// cut into eight and five.
 TEST(ApplyToEachChunkOfRun, MatchesTheNumbersOfComputeCellChunks) {
   const std::array<std::uint32_t, 16> plates = {7, 8, 7, 7, 9, 7, 7, 7, 7, 7, 7, 7, 8, 7, 7, 7};
   TestRun run;
@@ -329,6 +329,125 @@ TEST(ApplyToEachChunkOfRun, MatchesTheNumbersOfComputeCellChunks) {
   // Plate 7 has thirteen too small particles (eight and five), plate 8 has two; the particle of plate 9 is the cell's
   // size.
   EXPECT_EQ(member_counts, (std::vector<std::uint32_t>{8, 5, 2}));
+}
+
+// Numbers the particles of `run` by the visit: the chunk of each run position, and the chunk count.
+std::uint32_t
+ComputeNumbersByVisit(const CellRun& run, grid::SizeLevel cell_size_level, std::vector<std::uint32_t>& chunk_numbers) {
+  chunk_numbers.assign(run.particle_count, kNoChunk);
+  std::uint32_t chunk_count = 0;
+  ApplyToEachChunkOfRun(
+      run,
+      cell_size_level,
+      [&](std::uint32_t chunk_number, const std::uint32_t* member_positions, std::uint32_t member_count) {
+        chunk_count = chunk_number + 1;
+        for (std::uint32_t member = 0; member < member_count; ++member) {
+          chunk_numbers[member_positions[member]] = chunk_number;
+        }
+      }
+  );
+  return chunk_count;
+}
+
+// A run of 600 particles, every sixth of the cell's size, in two flags values and two plate sides, is cut as
+// ComputeCellChunks cuts it. The visit runs on the CPU too, so the run the GPU test cuts with one GPU thread is checked
+// here in every build.
+TEST(ApplyToEachChunkOfRun, RunOfSixHundred_MatchesComputeCellChunks) {
+  TestRun run;
+  for (int position = 0; position < 600; ++position) {
+    run.Add(position % 6 == 0 ? 1 : 2, position % 3 == 0 ? kCarriesFittedChange : 0, position % 5 == 0 ? 4 : 5);
+  }
+  std::vector<std::uint32_t> expected_numbers(600, 99);
+  const std::uint32_t expected_count = ComputeCellChunks(run.ToCellRun(), grid::SizeLevel{1}, expected_numbers.data());
+  std::vector<std::uint32_t> found_numbers;
+  EXPECT_EQ(ComputeNumbersByVisit(run.ToCellRun(), grid::SizeLevel{1}, found_numbers), expected_count);
+  EXPECT_EQ(found_numbers, expected_numbers);
+  EXPECT_GT(expected_count, 40U);
+}
+
+// Two size levels that are both too small, and no plate side array: the classes are the size levels and the flags.
+TEST(ApplyToEachChunkOfRun, TwoTooSmallSizeLevelsWithoutPlateSides_MatchesComputeCellChunks) {
+  TestRun run;
+  for (int position = 0; position < 40; ++position) {
+    run.Add(position % 4 == 0 ? 2 : 3, position % 7 == 0 ? 0 : kCarriesFittedChange, 1);
+  }
+  CellRun cell_run = run.ToCellRun();
+  cell_run.plate_side = nullptr;
+  std::vector<std::uint32_t> expected_numbers(40, 99);
+  const std::uint32_t expected_count = ComputeCellChunks(cell_run, grid::SizeLevel{1}, expected_numbers.data());
+  std::vector<std::uint32_t> found_numbers;
+  EXPECT_EQ(ComputeNumbersByVisit(cell_run, grid::SizeLevel{1}, found_numbers), expected_count);
+  EXPECT_EQ(found_numbers, expected_numbers);
+}
+
+// One parent of eleven generations makes 8^11 = 2^33 descendants, more than a 32-bit count holds; the thread's count
+// saturates and the total keeps the exact number.
+TEST(ComputeDescendantTotal, OneParentOfElevenGenerations_IsTwoToThe33) {
+  CountRuleStatus tally;
+  tally.split_parent_count_by_generation[11] = 1;
+  EXPECT_EQ(ComputeDescendantTotal(tally), std::uint64_t{1} << 33U);
+}
+
+TEST(ComputeDescendantTotal, ParentsOfSeveralGenerations_AddTheirDescendants) {
+  CountRuleStatus tally;
+  tally.split_parent_count_by_generation[1] = 3;
+  tally.split_parent_count_by_generation[2] = 2;
+  tally.split_parent_count_by_generation[11] = 2;
+  EXPECT_EQ(ComputeDescendantTotal(tally), (3 * 8) + (2 * 64) + (std::uint64_t{2} << 33U));
+}
+
+TEST(ComputeDescendantTotal, ManyParentsOfManyGenerations_SaturateAtTheCeiling) {
+  CountRuleStatus tally;
+  tally.split_parent_count_by_generation[15] = std::uint64_t{1} << 40U;
+  tally.split_parent_count_by_generation[1] = 5;
+  EXPECT_EQ(ComputeDescendantTotal(tally), kNewParticleTotalCeiling);
+  const CountRuleStatus no_parents;
+  EXPECT_EQ(ComputeDescendantTotal(no_parents), 0U);
+}
+
+TEST(ComputeSplitGenerations, ElevenGenerations_AreReachableInAFrameOfTwelveSizeLevels) {
+  // A size level 0 particle in a cell of the smallest size level of a frame of twelve.
+  const int generations = ComputeSplitGenerations(ParticleSizeLevel{0}, grid::SizeLevel{11}, 11);
+  EXPECT_EQ(generations, 11);
+  EXPECT_EQ(ComputeDescendantCount(generations), std::uint64_t{1} << 33U);
+}
+
+// A pass with 2^33 new particles has room by the limits of a try that allows them, and is rejected by the 32-bit
+// counts, with the excess over 2^32 - 1.
+TEST(ComputeRoomExcess, MoreThan32BitsOfNewParticles_IsRejectedWhateverTheRoom) {
+  const RoomOfMaterial roomy = {
+      .waiting_count = 0,
+      .removal_mark_count = 0,
+      .particle_count = 1,
+      .max_added_per_try = std::uint64_t{1} << 40U,
+      .max_particle_count = std::uint64_t{1} << 40U,
+  };
+  EXPECT_EQ(ComputeRoomExcess(kLargestNewParticleCountPerMaterial, 1, roomy), 0.0);
+  const double excess = ComputeRoomExcess(std::uint64_t{1} << 33U, 1, roomy);
+  EXPECT_EQ(excess, static_cast<double>((std::uint64_t{1} << 33U) - kLargestNewParticleCountPerMaterial));
+}
+
+TEST(ComputeRoomExcess, WaitingListThenParticleLimit_AreCheckedInThatOrder) {
+  const RoomOfMaterial room = {
+      .waiting_count = 10,
+      .removal_mark_count = 2,
+      .particle_count = 100,
+      .max_added_per_try = 50,
+      .max_particle_count = 150,
+  };
+  // 41 new particles: the waiting list would hold 51, one more than its 50.
+  EXPECT_EQ(ComputeRoomExcess(41, 3, room), 1.0);
+  // 40 new particles: the list holds 50; the particles after are 100 - (2 + 0) + 50 = 148, within 150.
+  EXPECT_EQ(ComputeRoomExcess(40, 0, room), 0.0);
+  // The same pass under a limit of 140 particles: 148 - 140 = 8 too many.
+  const RoomOfMaterial tight = {
+      .waiting_count = 10,
+      .removal_mark_count = 2,
+      .particle_count = 100,
+      .max_added_per_try = 50,
+      .max_particle_count = 140,
+  };
+  EXPECT_EQ(ComputeRoomExcess(40, 0, tight), 8.0);
 }
 
 }  // namespace

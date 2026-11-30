@@ -28,21 +28,24 @@
 // Uses:    CPU-only guard (base/cpu_only.h), StaggeredGrid (grid/staggered_grid.h), CellBlockRange (grid/grid_ids.h),
 //          ParticlesTry (particles/particles_try.h), ParticlesFailure (particles/particles_error.h),
 //          MemoryEstimateEntry (base/memory_count.h), RunOn (base/run_on.h)
-// On the GPU: the same pass as launches over the steps of particles/adjust_particle_count_steps.h (the GPU half is
-//   particles/adjust_particle_count_gpu.h): one thread for each particle counts the descendants it makes and one for
-//   each active cell counts its merged chunks; the host reads the tallies, checks the room and the ids, and makes the
-//   places with one exclusive prefix sum of each count array; then the same threads write their own places of the
-//   waiting list, their own removal marks and their own merge_wait_passes. A thread's place is a sum of integers, so
-//   the bytes do not depend on the order of the threads, and the ids are the CPU's, block by block and inside a block
-//   material by material. The working arrays are the material's count_rule_counts (one entry for each particle) and
-//   count_rule_cell_counts (one for each cell place), the order buffers of the prefix sums and, for the length of the
-//   call, a status record, one number of new particles for each block and material, and two energy partials for each
-//   block. The call may be made with the grid and the particles on either processor, the same for both.
-// Implementation uses: ComputeSplitGenerations, ComputeDescendant, ComputeParticleEnergy, ComputeCellChunks,
-//          ComputeIsMergeDue (particles/adjust_particle_count_steps.h), ComputeMergedParticle,
-//          ComputeMergedFractions (particles/split_and_merge_math.h), BuildFieldsToRead, BuildMergeWaitPassesToChange
-//          (particles/particles_try.h, particles/particles_storage.h), ComputeExclusivePrefixSum
-//          (base/stable_order.h), math::TreeSumOf (base/tree_sum.h)
+// On both processors: the pass is a chain of launches over the steps of particles/adjust_particle_count_steps.h, each a
+//   loop with one item for each particle, cell place or block; the GPU runs each loop as one thread for each item
+//   (particles/adjust_particle_count_gpu.h), the CPU as a loop in order, so both processors cut, decide, write and add
+//   up with the same functions. One item for each particle counts the descendants it makes and one for each active cell
+//   counts its merged chunks; the host reads the tallies, checks the room and the ids, and makes the places with one
+//   exclusive prefix sum of each count array; then the same items write their own places of the waiting list, their own
+//   removal marks and their own merge_wait_passes. An item's place is a sum of integers, so the bytes do not depend on
+//   the order of the threads, and the ids are block by block and inside a block material by material. The working
+//   arrays are the storage's, counted in the memory estimate: the material's count_rule_counts (one entry for each
+//   particle) and count_rule_cell_counts (one for each cell place), and, for all materials, a status record for each
+//   material, one number of new particles for each block and material, and two energy partials for each block; the
+//   order buffers serve the prefix sums. Nothing is allocated while a pass runs. The call may be made with the grid and
+//   the particles on either processor, the same for both.
+// Implementation uses: ComputeSplitGenerations, ComputeDescendant, ComputeParticleEnergy, ApplyToEachChunkOfRun,
+//          ComputeIsMergeDue, ComputeDescendantTotal, ComputeRoomExcess (particles/adjust_particle_count_steps.h),
+//          ComputeMergedParticle, ComputeMergedFractions (particles/split_and_merge_math.h), BuildFieldsToRead,
+//          BuildMergeWaitPassesToChange (particles/particles_try.h, particles/particles_storage.h),
+//          ComputeExclusivePrefixSum (base/stable_order.h), math::TreeSumOf (base/tree_sum.h)
 // Used by: ResizeCells at every resize pass, and the tests of the particles module
 // Read:    docs/method-paper/fluidity-method.typ <sec-particles>
 
@@ -102,7 +105,7 @@ struct AdjustParticleCountResult {
 //   a split of a split by split_and_merge_math.h, with the parent's fitted velocity change read as zero when
 //   kCarriesFittedChange is off (the children keep the parent's stored matrix and flags). The parent gets removal mark
 //   255.
-//   Merges: per active cell of the block in cell place order, ComputeCellChunks cuts the too small particles into
+//   Merges: per active cell of the block in cell place order, ApplyToEachChunkOfRun cuts the too small particles into
 //   chunks (classes in the order of their first member, each class in runs of eight by ascending id, the remainder
 //   last). A chunk of eight is due now. In a chunk of two to seven every member's merge_wait_passes grows by one
 //   (saturating at 255), and the chunk is due when its first member's count has reached kMaxMergeWaitPasses; a chunk
@@ -125,7 +128,9 @@ struct AdjustParticleCountResult {
 //   Energies: kinetic_energy_change is, per block, the sum over its splits in grouped order of the energy of the
 //   descendants minus that of the parent, then minus the kinetic_energy_lost of its merges in chunk order, and then
 //   math::TreeSumOf over the block partials in block order; the partial of a block adds the materials in order,
-//   each its splits then its merges. Integer counts are sums over blocks.
+//   each its splits then its merges. Integer counts are sums over blocks. The CPU and the GPU give the same bits for
+//   every number of the result: one function adds each block's partial in one order, and the build forbids contraction
+//   of multiply and add on both processors.
 //   Across range cuts the arrays, ids and counts are equal bytes; the energies are equal within the float
 //   tolerance, |a - b| <= floor + 1e-13 max(|a|, |b|), since each call tree-sums its own blocks and the caller adds
 //   the calls; the cut test takes as floor 1e-13 times the largest energy of its case.
@@ -139,8 +144,7 @@ struct AdjustParticleCountResult {
 //   and cleared by each successful grouping. Calls may follow each other over other blocks (a range cut into pieces),
 //   but a call over a block already adjusted is stale, whatever the first call did there.
 // Fails: kBadInput          `grid` is not on the processor of the particles, or `cell_blocks` is not inside the blocks
-// of the try's grouping,
-//                           or is empty while the grouping has a block (A116)
+//                           of the try's grouping, or is empty while the grouping has a block
 //        kGroupingStale     this try did not group (the grouping is an earlier try's), or it grouped for another grid
 //                           version than `grid`'s (material 0, magnitude 0), or a block of the range was
 //                           adjusted since the grouping (material 0; magnitude the blocks adjusted in the range), or
@@ -148,18 +152,23 @@ struct AdjustParticleCountResult {
 //        kTooManyParticles  the new particles do not fit the material's waiting list (max_added_per_try), or the
 //                           material would have more than max_particle_count particles after the next grouping: the
 //                           particles it holds that no split or merge replaces, plus the waiting ones, plus the new
-//                           ones (material_index; magnitude the excess)
+//                           ones, or the pass would make more than 2^32 - 1 new particles of the material, whatever the
+//                           room (the counts and places are 32-bit; kLargestNewParticleCountPerMaterial), on the CPU
+//                           and on the GPU alike (material_index; magnitude the excess over the first limit that
+//                           fails, in that order)
 //        kIdsExhausted      the new ids would pass the largest 64-bit number (material 0; magnitude the try's next
 //                           id)
-//        kRunOnCallFailed   a GPU call failed (the particles are on the GPU; then the try must be rejected, since some
-//                           of its arrays may be partly written)
-//        kInternalFault, kOutOfMemory  a read of the arrays, the removal marks or the prefix sum failed in a way no
-//                           call produces, or the memory of the prefix sum, or on the GPU the memory of the call or
-//                           the stack of its functions, could not be had (magnitude the bytes asked); kInternalFault
-//                           also when the try's adjusted-block array does not have one byte per block of the grouping,
-//                           which no call produces
-//        On failure the try is unchanged: nothing waits that did not before, no id was given, no mark or
-//        merge_wait_passes was written, and no block is marked adjusted.
+//        kRunOnCallFailed   a GPU call failed (the particles are on the GPU)
+//        kInternalFault     a read of the arrays, the removal marks or the prefix sum failed in a way no call
+//                           produces; also when the try's adjusted-block array does not have one byte per block of the
+//                           grouping, or the storage lacks a working record for the range, which no call produces
+//        kOutOfMemory       the prefix sum could not get its memory (magnitude the bytes asked); no other memory is
+//                           asked for in a pass
+//        Every check is made before the first write, and no memory is allocated while the pass runs, so a failure
+//        leaves the try unchanged: nothing waits that did not before, no id was given, no mark or merge_wait_passes was
+//        written, and no block is marked adjusted. The exception is a failure of the merge_wait_passes arrays or of a
+//        launch after them (kRunOnCallFailed, or kInternalFault from the arrays): the arrays may be partly written and
+//        written marks may be set, so the caller rejects the try.
 // Read: docs/method-paper/fluidity-method.typ <sec-particles>
 std::expected<AdjustParticleCountResult, ParticlesFailure>
 AdjustParticleCount(ParticlesTry& particles_try, const grid::StaggeredGrid& grid, grid::CellBlockRange cell_blocks);
@@ -174,8 +183,9 @@ AdjustParticleCount(ParticlesTry& particles_try, const grid::StaggeredGrid& grid
 // Method: the thread that decides a chunk keeps its eight particles and the merge made from them as locals, more than
 //   the driver's default stack of 1,024 B per thread (particles/adjust_particle_count_gpu.h states the bytes), and the
 //   driver gives each resident thread that stack. The bytes per thread come from the compiled functions
-//   (cudaFuncGetAttributes). The first AdjustParticleCount on the GPU reserves the stack, so a GPU too full for it
-//   fails there with kOutOfMemory.
+//   (cudaFuncGetAttributes). BuildParticles reserves the stack at setup when the particles are on the GPU and a
+//   material may be split and merged, so a GPU too full for it fails there with kOutOfMemory. A plan that runs the
+//   count rule and the contact stage on the GPU adds both entries, this one and BuildContactStackEstimate's.
 // Example: 55,296 resident threads of a 36-multiprocessor sm_120 card, times the bytes per thread of the compiled
 //   function (kCountRuleStackBytes at most). RunOn::kCpu: 0.
 // Fails: kRunOnCallFailed  RunOn::kGpu cannot run (CheckCanRunOn), or a query of the GPU failed.

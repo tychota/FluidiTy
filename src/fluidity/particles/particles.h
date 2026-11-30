@@ -115,8 +115,11 @@ class Particles {
 // Method: checks the processor, then the settings, then takes one memory piece for each copy of each entry that
 //   BuildParticlesArrayPlan lists (particles/particle_memory_estimate.h): the committed and try copies of each array of
 //   each material, the arrays of a try, the working buffers, the waiting list, and the arrays that exist once (the
-//   order buffers, the sum buffers, the lowest failing id and the GPU failure). The block is not larger than its
-//   estimate needs, so a RunMemory built from the estimate is used up to the byte.
+//   order buffers, the sum buffers, the lowest failing id and the GPU failure, and the count rule's working records).
+//   The run memory is no larger than its estimate needs, so a RunMemory built from the estimate is used up to the byte.
+//   On the GPU, when a material may be split and merged, it then raises the per-thread stack of the driver to what the
+//   count rule's GPU functions need (BuildCountRuleStackEstimate states the bytes), which the driver takes outside the
+//   run memory.
 // Example: for one liquid of 1,000 particles with 100 waiting and 64 blocks, a RunMemory of
 //   ComputeRunMemoryBytes(BuildParticlesMemoryEstimate(settings), {}, MemoryWhere::kRunOn) bytes has
 //   unused_bytes() == 0 afterwards.
@@ -128,7 +131,8 @@ class Particles {
 //                           above kMaxIngredientCount (magnitude the value); the most items of the order buffers,
 //                           which hold 32-bit indexes, is above 2^32 - 1 (magnitude the item count)
 //        kOutOfMemory       a piece does not fit in the run memory, or the processor could not give it (material_index
-//                           the material of the array, magnitude the bytes of the piece asked)
+//                           the material of the array, magnitude the bytes of the piece asked); or the GPU could not
+//                           provide the stack of the count rule's functions (material 0, magnitude the bytes)
 //        kRunOnCallFailed   CheckCanRunOn failed for settings.run_on, or a call to it failed
 //        kInternalFault     the pieces BuildParticles takes differ from the estimate (a fault in FluidiTy)
 //        On failure no Particles is returned; the pieces already taken stay in the run memory (a piece is never freed

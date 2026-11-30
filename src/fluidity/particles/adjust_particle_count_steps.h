@@ -30,8 +30,10 @@
 //   the descendants of each particle, one for the merged particles of each cell place), then writing steps for each
 //   particle and each cell place that write only the places the sums give them. A cell's chunks are made by one thread
 //   (ApplyToEachChunkOfRun), whatever the number of particles of the cell and however the particles fall into thread
-//   blocks, so the chunks are the CPU's. The merge of a chunk is worked out in each launch that needs it (the counting
-//   step, the energy step, the writing step) from the same unchanged values, so no thread keeps it.
+//   blocks. The CPU runs the same steps in a loop over the items, so both processors cut, decide, write and add up with
+//   one coding. The merge of a chunk is worked out in each launch that needs it (the counting step, the energy step,
+//   the writing step) from the values of before the pass: only the writing launches write, and a writing thread reads
+//   what it writes before it writes it, so no thread keeps the merge.
 //
 // Words:
 //   generation  one split of a particle into eight, so k generations give 8^k descendants
@@ -42,7 +44,8 @@
 //   tally       the counts one counting step adds to the status record of the pass
 // Owns:    kReplacedRemovalMark, ComputeSplitGenerations, ComputeDescendantCount, ComputeDescendant,
 //          ComputeParticleEnergy, kNoChunk, kMaxChunkMembers, CellRun, ComputeCellChunks, ComputeIncreasedWaitPasses,
-//          ComputeIsMergeDue, CountRuleStatus, ApplyStatusSum, kLargestDescendantCountOfParent, CountRuleInputs,
+//          ComputeIsMergeDue, CountRuleStatus, ApplyStatusSum, ComputeDescendantTotal, kNewParticleTotalCeiling,
+//          kLargestNewParticleCountPerMaterial, RoomOfMaterial, ComputeRoomExcess, CountRuleInputs,
 //          CountRuleOutputs, CountRulePlaces, FindBlockOffsetOfParticle, ToBlockSizeLevel, CellRunBounds, FindCellRun,
 //          ApplyToEachChunkOfRun, ChunkKind, ChunkDecision, ComputeNewMemberWaitPasses, ToOneParticle,
 //          ComputeChunkDecision, ApplyToEachDecidedChunkOfCell, ComputeParticleCountAt, ComputeCellCountAt,
@@ -175,7 +178,8 @@ struct CellRun {
 };
 
 // Writes, for each particle of `run`, the number of the chunk it belongs to, or kNoChunk when it is not too small for
-// the cell, and returns the number of chunks of the cell.
+// the cell, and returns the number of chunks of the cell. The pass itself cuts with ApplyToEachChunkOfRun, which keeps
+// a frame of fixed size; this function is the reference the tests compare it with.
 //
 // Method: for each particle in run order that is too small and has no earlier particle of its class, a class starts.
 //   One sweep over the run per class, from the class's first member to the end of the run, numbers the members of
@@ -248,12 +252,16 @@ FLUIDITY_CPU_AND_GPU constexpr bool ComputeIsMergeDue(
 
 // A tally of one pass over one material. The counting steps return one for each item and the loop adds them with
 // integer additions, which give the same total in any order. Every field is a count of particles unless it says
-// chunks.
+// chunks or parents.
 struct CountRuleStatus {
   std::uint64_t marked_particle_count = 0;  // Particles of the range whose removal mark is not 0.
   std::uint64_t mismatched_particle_count = 0;  // Candidates: size level differs from the cell's.
-  std::uint64_t split_parent_count = 0;  // Particles that split.
-  std::uint64_t descendant_count = 0;  // Descendants of all parents, each parent's count capped at 2^32 - 1.
+  std::uint64_t split_parent_count = 0;  // Particles that split (parents).
+  // Parents by generations: entry g is the number of parents that split g generations (entries 1 to
+  // grid::kMaxSizeLevels - 1; entry 0 stays 0). ComputeDescendantTotal turns them into the number of descendants.
+  // A plain array, since GPU code cannot call std::array's member functions.
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+  std::uint64_t split_parent_count_by_generation[grid::kMaxSizeLevels] = {};
   std::uint64_t merged_chunk_count = 0;  // Chunks (not particles) that merge.
   std::uint64_t merged_member_count = 0;  // Particles the merges replace.
   std::uint64_t skipped_chunk_count = 0;  // Chunks (not particles) whose merge the `gap` test turned down.
@@ -268,7 +276,9 @@ FLUIDITY_CPU_AND_GPU inline void ApplyStatusSum(CountRuleStatus& total, const Co
   total.marked_particle_count += part.marked_particle_count;
   total.mismatched_particle_count += part.mismatched_particle_count;
   total.split_parent_count += part.split_parent_count;
-  total.descendant_count += part.descendant_count;
+  for (int generations = 0; generations < grid::kMaxSizeLevels; ++generations) {
+    total.split_parent_count_by_generation[generations] += part.split_parent_count_by_generation[generations];
+  }
   total.merged_chunk_count += part.merged_chunk_count;
   total.merged_member_count += part.merged_member_count;
   total.skipped_chunk_count += part.skipped_chunk_count;
@@ -277,9 +287,67 @@ FLUIDITY_CPU_AND_GPU inline void ApplyStatusSum(CountRuleStatus& total, const Co
   total.changed_wait_passes_count += part.changed_wait_passes_count;
 }
 
-// The most descendants one parent adds to the counts of a pass: the counts are 32-bit, and the room of a try is far
-// below it, so a parent above it fails the room check whatever its exact count.
-inline constexpr std::uint64_t kLargestDescendantCountOfParent = 0xFFFFFFFFULL;
+// A count of new particles never grows past this, so adding the counts of many parents or materials cannot wrap, and a
+// total that passes it is far above any room: 2^60.
+inline constexpr std::uint64_t kNewParticleTotalCeiling = std::uint64_t{1} << 60U;
+
+// The most new particles (descendants and merged particles) one material may make in one pass: the counts and places of
+// the prefix sums are 32-bit. A pass that would make more is rejected whatever the room (ComputeRoomExcess), on the CPU
+// and on the GPU alike. The count of one parent saturates at this number.
+inline constexpr std::uint64_t kLargestNewParticleCountPerMaterial = 0xFFFFFFFFULL;
+
+// Computes the number of descendants of all the parents of `tally`, saturating at kNewParticleTotalCeiling: the sum
+// over the generation counts g of (parents that split g generations) x 8^g. It is what a loop that adds 8^g for each
+// parent, saturating after each addition, gives, in any order of the parents. Example: 3 parents of 1 generation and 2
+// of 2 generations: 3 x 8 + 2 x 64 = 152. One parent of 11 generations:
+//   8^11 = 8,589,934,592, above the 32-bit counts of a thread.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ComputeDescendantTotal(const CountRuleStatus& tally) noexcept {
+  std::uint64_t total = 0;
+  for (int generations = 1; generations < grid::kMaxSizeLevels; ++generations) {
+    const std::uint64_t descendants_of_parent = ComputeDescendantCount(generations);
+    const std::uint64_t parent_count = tally.split_parent_count_by_generation[generations];
+    const std::uint64_t term = parent_count > kNewParticleTotalCeiling / descendants_of_parent
+        ? kNewParticleTotalCeiling
+        : parent_count * descendants_of_parent;
+    total = total + term < kNewParticleTotalCeiling ? total + term : kNewParticleTotalCeiling;
+  }
+  return total;
+}
+
+// What the try holds of one material and what it may hold, for the room check of one pass. Counts of particles.
+struct RoomOfMaterial {
+  std::uint64_t waiting_count = 0;  // Particles in the waiting list now.
+  std::uint64_t removal_mark_count = 0;  // Entries of removal_marks that are not 0: replaced by earlier calls.
+  std::uint64_t particle_count = 0;  // Particles in the try's arrays.
+  std::uint64_t max_added_per_try = 0;  // The waiting list's size.
+  std::uint64_t max_particle_count = 0;  // The particles of the material after the next grouping.
+};
+
+// Gives the excess over the room for the new particles of one material in one pass, or 0 when they fit. Checks in this
+// order: the waiting list holds max_added_per_try particles; the grouping that follows keeps the particles no split or
+// merge replaces, the waiting ones and the new ones, which must stay within max_particle_count; and the new particles
+// of the pass are at most kLargestNewParticleCountPerMaterial. The first check that fails gives its excess.
+// Units: particles.
+// Requires: `new_particle_total` is at most kNewParticleTotalCeiling; `replaced_by_this_pass` is the number of parents
+//   and merged members of the pass, at most the particles of the try.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): two counts of particles, as the callers name them.
+inline double
+ComputeRoomExcess(std::uint64_t new_particle_total, std::uint64_t replaced_by_this_pass, const RoomOfMaterial& room) {
+  const std::uint64_t waiting_after = room.waiting_count + new_particle_total;
+  if (waiting_after > room.max_added_per_try) {
+    return static_cast<double>(waiting_after - room.max_added_per_try);
+  }
+  const std::uint64_t replaced_total = room.removal_mark_count + replaced_by_this_pass;
+  const std::uint64_t particles_after = room.particle_count - replaced_total + waiting_after;
+  if (particles_after > room.max_particle_count) {
+    return static_cast<double>(particles_after - room.max_particle_count);
+  }
+  if (new_particle_total > kLargestNewParticleCountPerMaterial) {
+    return static_cast<double>(new_particle_total - kLargestNewParticleCountPerMaterial);
+  }
+  return 0;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
 // What the steps read of one material for a range of cell blocks. Every pointer is on the processor that runs the
 // step.
@@ -312,7 +380,11 @@ struct CountRuleOutputs {
   contact::PlateSide* waiting_plate_side = nullptr;
   std::uint8_t* removal_marks = nullptr;  // One byte for each particle of the material.
   // The try's merge_wait_passes for the whole material, or null when no value of the range changes: then nothing is
-  // written to it.
+  // written to it. Aliasing: this is the same buffer as input.fields.merge_wait_passes whenever every block of the
+  // range was already written in this try, so the steps read and write one array. That is safe: a
+  // thread writes merge_wait_passes only of the particles it owns (the particle of a particle thread, the particles
+  // of the chunks of a cell thread), reads those values before it writes them, and no other thread of its launch reads
+  // them; the counting and energy launches, which read every value, run before the writing launches.
   std::uint8_t* merge_wait_passes_to_write = nullptr;
 };
 
@@ -322,7 +394,9 @@ struct CountRuleOutputs {
 struct CountRulePlaces {
   const std::uint32_t* particle_places = nullptr;  // One entry for each particle of the range.
   const std::uint32_t* cell_places = nullptr;  // 64 entries for each block of the range.
-  std::uint64_t descendant_total = 0;  // The sum of all descendant counts: the entry after the last of particle_places.
+  // The sum of all descendant counts: the entry after the last of particle_places. It is ComputeDescendantTotal of the
+  // pass's tally, which is below the cap of a thread's count whenever the room check has passed.
+  std::uint64_t descendant_total = 0;
   std::uint64_t merged_total = 0;  // The sum of all merge counts: the entry after the last of cell_places.
   // The ids given before the material's first particle of each block, counted from first_id: the new particles of
   // earlier blocks of every material and of earlier materials in this block. Entry [block_offset * id_stride +
@@ -569,8 +643,10 @@ FLUIDITY_CPU_AND_GPU void ApplyToEachDecidedChunkOfCell(
 }
 
 // The counting step of one particle: item `particle_rank` of the range. Writes the number of descendants the particle
-// makes (0 when it does not split, capped at 2^32 - 1) to particle_counts[particle_rank] and returns the tally of the
-// particle: whether its removal mark is set, whether its size level differs from its cell's, and its split.
+// makes (0 when it does not split, capped at kLargestNewParticleCountPerMaterial) to particle_counts[particle_rank]
+// and returns the tally of the particle: whether its removal mark is set, whether its size level differs from its
+// cell's, and its split with its generations. The cap changes no place that is used: a pass whose descendants
+// (ComputeDescendantTotal) pass the cap is rejected before any count becomes a place.
 // Requires: particle_rank is below fields.particle_count; particle_counts has an entry for it.
 FLUIDITY_CPU_AND_GPU inline CountRuleStatus ComputeParticleCountAt(
     const CountRuleInputs& input,
@@ -598,10 +674,10 @@ FLUIDITY_CPU_AND_GPU inline CountRuleStatus ComputeParticleCountAt(
   }
   const std::uint64_t descendant_count = ComputeDescendantCount(generations);
   const std::uint64_t capped_count =
-      descendant_count < kLargestDescendantCountOfParent ? descendant_count : kLargestDescendantCountOfParent;
+      descendant_count < kLargestNewParticleCountPerMaterial ? descendant_count : kLargestNewParticleCountPerMaterial;
   particle_counts[particle_rank] = static_cast<std::uint32_t>(capped_count);
   tally.split_parent_count = 1;
-  tally.descendant_count = capped_count;
+  tally.split_parent_count_by_generation[generations] = 1;
   return tally;
 }
 

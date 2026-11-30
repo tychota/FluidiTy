@@ -16,14 +16,16 @@
 //   try buffer       the other buffer of an ArrayPair, the one a try writes
 //   waiting list     particles that were given an id and have no index yet
 // Owns:    ArrayPair, WaitingList, MaterialStorage, ParticlesStorage, ParticlesAccess, ToStorage, ToMaterialArrays,
-//          BuildParticlesFromEntries, ComputeAllocatedBytes, ApplyNextParticleIdForTest, ApplyCommittedIdForTest,
-//          ApplyMergeWaitPassesForTest, CommittedStateForTest, ApplyCommittedStateForTest, MaterialTryState,
-//          ParticlesTryState, ParticlesTryAccess, ToArrayBit, BuildFieldsFromBuffers, ApplyRemovalMarkForTest,
-//          FindFirstPartlyWrittenBlock, ApplyGroupingWrittenMarks, BuildMergeWaitPassesToChange
+//          BuildParticlesFromEntries, ApplyCountRuleStack, ComputeAllocatedBytes, ApplyNextParticleIdForTest,
+//          ApplyCommittedIdForTest, ApplyMergeWaitPassesForTest, CommittedStateForTest, ApplyCommittedStateForTest,
+//          MaterialTryState, ParticlesTryState, ParticlesTryAccess, ToArrayBit, BuildFieldsFromBuffers,
+//          ApplyRemovalMarkForTest, FindFirstPartlyWrittenBlock, ApplyGroupingWrittenMarks,
+//          BuildMergeWaitPassesToChange
 // Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), MemoryEstimateEntry (base/memory_count.h),
 //          RunMemory (base/run_memory.h), OrderBuffers (base/stable_order.h), SumBuffers (base/ordered_sums.h),
 //          Particles, ParticlesSettings (particles/particles.h), MaterialArrays (particles/material_arrays.h),
-//          ParticlesTry (particles/particles_try.h), ParticlesArray (particles/particle_memory_estimate.h)
+//          ParticlesTry (particles/particles_try.h), ParticlesArray (particles/particle_memory_estimate.h),
+//          CountRuleStatus (particles/adjust_particle_count_steps.h)
 // Used by: particles/particles_cpu.cc, the try, adding and grouping of the particles module, and its tests
 // Read:    docs/method-paper/fluidity-method.typ <sec-particles>
 
@@ -50,6 +52,7 @@
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/particles/adjust_particle_count_steps.h"
 #include "fluidity/particles/material_arrays.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particle_memory_estimate.h"
@@ -114,8 +117,8 @@ struct MaterialStorage {
   Buffer<std::uint32_t> first_order;
   Buffer<std::uint32_t> second_order;
   Buffer<std::uint64_t> regroup_working_array;
-  // GPU only, for a material that may be split and merged: the number of descendants of each particle of a range, then
-  // its exclusive prefix sum in place (one entry for each particle), and the number of merged particles of each cell
+  // For a material that may be split and merged: the number of descendants of each particle of a range, then its
+  // exclusive prefix sum in place (one entry for each particle), and the number of merged particles of each cell
   // place of the range, likewise (one entry for each cell place).
   Buffer<std::uint32_t> count_rule_counts;
   Buffer<std::uint32_t> count_rule_cell_counts;
@@ -145,6 +148,14 @@ struct ParticlesStorage {
   // move check. A grouping uses lowest_failing_id for the outside id and the kept count.
   mutable Buffer<std::uint64_t> lowest_failing_id;
   mutable Buffer<ParticlesFailure> run_on_failure;
+  // The count rule's working records, empty when no material may be split and merged. Zeroed or written whole by each
+  // pass before use, so nothing is allocated while a pass runs.
+  Buffer<CountRuleStatus> count_rule_statuses;  // One for each material that may be split and merged.
+  // The new particles of each block and each such material: entry [block * (number of such materials) + the material's
+  // rank among them].
+  Buffer<std::uint64_t> count_rule_block_items;
+  Buffer<double> count_rule_energy_change;  // One partial for each cell block.
+  Buffer<double> count_rule_energy_lost;  // One partial for each cell block.
 };
 
 // What a try has done to one material so far.
@@ -177,8 +188,9 @@ constexpr std::uint32_t ToArrayBit(ParticlesArray array) {
   return std::uint32_t{1} << static_cast<std::uint32_t>(array);
 }
 
-// Every ParticlesArray has a bit in the 32 bits of changed_arrays.
-static_assert(static_cast<std::uint32_t>(ParticlesArray::kRunOnFailure) < 32);
+// Every array of a material has a bit in the 32 bits of changed_arrays; the arrays that exist once come after
+// kCountRuleCellCounts and have none.
+static_assert(static_cast<std::uint32_t>(ParticlesArray::kCountRuleCellCounts) < 32);
 
 // The way the module's own code gets inside a ParticlesTry. Each function requires a try that holds its state.
 struct ParticlesTryAccess {
@@ -211,6 +223,15 @@ inline const ParticlesStorage& ToStorage(const Particles& particles) {
 
 // The raw pointers of the arrays of one material. Requires: material_index < material_count().
 MaterialArrays ToMaterialArrays(Particles& particles, std::size_t material_index);
+
+// Raises the GPU's per-thread stack to what the count rule's GPU functions need, once, when the particles are built on
+// the GPU and some material may be split and merged; does nothing otherwise, and in a build without GPU code. The
+// driver takes the memory at once and keeps it, so a GPU too full for it fails here, at setup, and not in a pass.
+// BuildParticles calls it after the buffers are built.
+// Fails: kOutOfMemory     the GPU could not provide the stack (magnitude the bytes: the stack of the largest function
+//                         times the threads the GPU holds at once)
+//        kRunOnCallFailed a query or the setting failed, or the GPU gave a smaller stack than asked
+std::expected<void, ParticlesFailure> ApplyCountRuleStack(const ParticlesSettings& settings);
 
 // Checks the settings alone, as BuildParticles does before it takes any memory. Zero materials is allowed.
 // Fails: kBadInput for max_cell_blocks of 0; for a material, with its index, a material_id of 0 (magnitude 0), a

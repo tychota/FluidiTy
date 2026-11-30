@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -12,18 +12,14 @@
 #include <utility>
 #include <vector>
 
-#include "fluidity/base/mat3.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/tree_sum.h"
-#include "fluidity/base/vec3.h"
 #include "fluidity/grid/cell_block_range.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/staggered_grid.h"
-#include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/grid/testing/thread_replay.h"
-#include "fluidity/particles/add_particles.h"
 #include "fluidity/particles/adjust_particle_count.h"
 #include "fluidity/particles/adjust_particle_count_steps.h"
 #include "fluidity/particles/group_particles_by_block.h"
@@ -33,29 +29,26 @@
 #include "fluidity/particles/particles_snapshot.h"
 #include "fluidity/particles/particles_storage.h"
 #include "fluidity/particles/particles_try.h"
+#include "fluidity/particles/testing/count_rule_cases.h"
 #include "fluidity/particles/testing/particles_support.h"
 #include "fluidity/particles/testing/snapshot_support.h"
 
-// The GPU half of the count rule runs the per-item steps of particles/adjust_particle_count_steps.h as launches. This
-// test runs the same steps on the CPU for every thread of every launch, in launch order and in reverse and with one
-// thread for several items, in the order the GPU half runs the launches (count, sum, ids, energies, write), and
-// compares each pass of the 17-pass case of the count rule, and a cell whose particles span two thread blocks, with the
-// passes of AdjustParticleCount: the result of every pass and the committed snapshot after it, byte for byte. A step
-// that read what another thread of its launch writes, or a place that depended on the order of the threads, would
-// show. The sums stand in for ComputeExclusivePrefixSum: plain exclusive sums of integers, which give the same places.
-// Energies are compared with design 6.6's float tolerance, |a - b| <= floor + 1e-13 max(|a|, |b|).
+// The count rule runs the per-item steps of particles/adjust_particle_count_steps.h as launches: on the GPU one thread
+// for each item, on the CPU a loop over the items. This test runs the same steps on the CPU for every thread of every
+// launch, in launch order and in reverse and with one thread for several items, in the order the launches run (count,
+// sum, ids, energies, write), and compares each pass of every case of particles/testing/count_rule_cases.h with the
+// passes of AdjustParticleCount: the result of every pass and the committed snapshot after it, byte for byte, the two
+// energies included. The cases hold the 17-pass cascade, a cell whose particles span two thread blocks, a drawn cloud
+// with snow, flags off, a chunk the `gap` turns down, a mixture, two plate sides, a particle limit just met and the
+// three-level cascade, so every branch of the steps runs. A step that read what another thread of its launch writes,
+// or a place that depended on the order of the threads, would show. The sums stand in for ComputeExclusivePrefixSum:
+// plain exclusive sums of integers, which give the same places.
 
 namespace fluidity::particles {
 namespace {
 
-constexpr grid::GridVersion kVersion{.value = 1};
-constexpr std::size_t kRoom = 512;  // One surface split makes 64 descendants; the crowd below makes a few more.
-constexpr int kPassCount = 17;
-constexpr double kEnergyRelativeTolerance = 1e-13;
 constexpr std::size_t kSeveralItemsPerThread = 7;
-constexpr std::size_t kCrowdMatchingCount = 250;
-
-using Grid = std::expected<grid::TestGrid, grid::GridFailure>;
+constexpr std::uint32_t kSmallRangeBlocks = 3;
 
 // How a pass runs: the count rule of the library, or the steps replayed thread by thread.
 struct PassMode {
@@ -175,7 +168,7 @@ std::expected<AdjustParticleCountResult, ParticlesFailure> ApplyReplayedCountPas
     replayed.places = {
         .particle_places = replayed.particle_places.data(),
         .cell_places = replayed.cell_places.data(),
-        .descendant_total = replayed.tally.descendant_count,
+        .descendant_total = ComputeDescendantTotal(replayed.tally),
         .merged_total = replayed.tally.merged_chunk_count,
         .block_id_offsets = nullptr,
         .id_stride = static_cast<std::uint32_t>(materials.size()),
@@ -183,7 +176,7 @@ std::expected<AdjustParticleCountResult, ParticlesFailure> ApplyReplayedCountPas
         .first_id = first_id,
         .first_item = state.materials[replayed.material_index].waiting_count,
     };
-    all_new_particle_total += replayed.tally.descendant_count + replayed.tally.merged_chunk_count;
+    all_new_particle_total += ComputeDescendantTotal(replayed.tally) + replayed.tally.merged_chunk_count;
     if (replayed.tally.changed_wait_passes_count != 0) {
       const std::expected<ArrayToChange<std::uint8_t>, ParticlesFailure> change =
           BuildMergeWaitPassesToChange(particles_try, replayed.material_index, range);
@@ -236,7 +229,7 @@ std::expected<AdjustParticleCountResult, ParticlesFailure> ApplyReplayedCountPas
     result.waiting_particle_count += replayed.tally.waiting_particle_count;
     result.lone_particle_count += replayed.tally.lone_particle_count;
     material_state.removal_mark_count += replayed.tally.split_parent_count + replayed.tally.merged_member_count;
-    material_state.waiting_count += replayed.tally.descendant_count + replayed.tally.merged_chunk_count;
+    material_state.waiting_count += ComputeDescendantTotal(replayed.tally) + replayed.tally.merged_chunk_count;
   }
   state.next_particle_id = first_id + all_new_particle_total;
   std::fill_n(state.is_block_adjusted.begin() + range.first_block, range.block_count, std::uint8_t{1});
@@ -249,100 +242,25 @@ std::expected<AdjustParticleCountResult, ParticlesFailure> ApplyReplayedCountPas
   return result;
 }
 
-// The particles of `particles` moved along x by `shift` metres.
-std::vector<TestParticle> BuildShifted(std::vector<TestParticle> particles, double shift) {
-  for (TestParticle& particle : particles) {
-    particle.position.x += shift;
+// A try of the case's materials on the CPU, with the case's first commit done on step 0's grid.
+std::expected<TestParticles, ParticlesFailure>
+BuildCommittedCase(const grid::StaggeredGrid& first_grid, const CountCase& count_case) {
+  std::vector<MaterialParticlesSettings> materials;
+  materials.reserve(count_case.materials.size());
+  for (const CountCaseMaterial& material : count_case.materials) {
+    materials.push_back(material.settings);
   }
-  return particles;
-}
-
-// A liquid on the CPU with room for the cases below, with `particles` added, grouped on `grid` and committed. With
-// `material_count` 2 a second split-and-merge material (the gas markers) holds the same particles.
-std::expected<TestParticles, ParticlesFailure> BuildCommittedLiquid(
-    const grid::StaggeredGrid& grid,
-    const std::vector<TestParticle>& particles,
-    std::size_t material_count
-) {
-  const std::array<MaterialParticlesSettings, 6> six_materials = BuildSixMaterials();
-  std::vector<MaterialParticlesSettings> materials = {six_materials[0]};
-  if (material_count == 2) {
-    materials.push_back(six_materials[4]);
-  }
-  for (MaterialParticlesSettings& material : materials) {
-    material.max_particle_count = 1024;
-  }
-  std::expected<TestParticles, ParticlesFailure> built = BuildTestParticles(materials, kRoom, kTestGridCellBlocks);
+  std::expected<TestParticles, ParticlesFailure> built =
+      BuildTestParticles(materials, count_case.max_added_per_try, kTestGridCellBlocks);
   if (!built.has_value()) {
     return built;
   }
-  std::expected<ParticlesTry, ParticlesFailure> first = BuildTry(built->particles);
-  if (!first.has_value()) {
-    return std::unexpected(first.error());
-  }
-  const NewParticlesArrays arrays = BuildNewParticlesArrays(particles);
-  for (std::size_t material = 0; material < material_count; ++material) {
-    if (const auto added = AddParticles(*first, material, arrays.ToNewParticles(), AddReason::kFromSource);
-        !added.has_value()) {
-      return std::unexpected(added.error());
-    }
-  }
-  if (const auto grouped = GroupParticlesByBlock(*first, grid); !grouped.has_value()) {
-    return std::unexpected(grouped.error());
-  }
-  if (const auto committed = CommitTry(built->particles, std::move(*first), 0.5); !committed.has_value()) {
+  if (const std::expected<void, ParticlesFailure> committed =
+          ApplyFirstCommit(built->particles, first_grid, count_case);
+      !committed.has_value()) {
     return std::unexpected(committed.error());
   }
   return built;
-}
-
-// The surface-split parent (id 1, in a cell of the smallest size level of grid A), the three waiting (ids 2 to 4, in a
-// cell of size level 0) and the eight close (ids 5 to 12, in another cell of size level 0).
-std::vector<TestParticle> BuildCascadeCase() {
-  std::vector<TestParticle> particles = BuildSplitParent();
-  std::vector<TestParticle> waiting = BuildShifted(BuildEightClose(), 10.0);
-  waiting.resize(3);
-  particles.insert(particles.end(), waiting.begin(), waiting.end());
-  const std::vector<TestParticle> close = BuildShifted(BuildEightClose(), 6.0);
-  particles.insert(particles.end(), close.begin(), close.end());
-  return particles;
-}
-
-// 250 particles of size level 0 in the big cell {0,0,0}, then 20 of size level 1 in the big cell {1,0,0} of the same
-// block: grouped, the 20 are the particles 250 to 269 of the block, so the cell's run starts in the first thread block
-// of 256 threads and ends in the second. Eight close particles twice (two chunks of eight, which merge) and four more
-// (a chunk of four, which waits).
-std::vector<TestParticle> BuildCrowdCase() {
-  std::vector<TestParticle> particles;
-  particles.reserve(kCrowdMatchingCount + 20);
-  for (std::size_t index = 0; index < kCrowdMatchingCount; ++index) {
-    particles.push_back({
-        .position = {.x = 0.1 + (0.003 * static_cast<double>(index)), .y = 0.5, .z = 0.5},
-        .size_level = ParticleSizeLevel{0},
-        .mass = 1.0,
-        .rest_volume = 1.0,
-        .volume_ratio = 1,
-        .velocity = {.x = 0.0, .y = 0.0, .z = 0.0},
-        .fitted_velocity_change = Mat3{},
-        .flags = kCarriesFittedChange,
-    });
-  }
-  // The eight close of BuildEightClose stand at kPointP; this moves them to the centre of the big cell {1,0,0}.
-  const std::vector<TestParticle> close = BuildEightClose();
-  for (const std::size_t count : {std::size_t{8}, std::size_t{8}, std::size_t{4}}) {
-    for (std::size_t index = 0; index < count; ++index) {
-      TestParticle particle = close[index];
-      particle.position = {
-          .x = particle.position.x - kPointP.x + 1.5,
-          .y = particle.position.y - kPointP.y + 0.5,
-          .z = particle.position.z - kPointP.z + 0.5,
-      };
-      particle.velocity = {.x = 0.25 * static_cast<double>(index), .y = -0.5, .z = 0.125};
-      particle.flags = kCarriesFittedChange;
-      particles.push_back(particle);
-    }
-  }
-  return particles;
 }
 
 // What a run of passes gave: the result of each pass, and the committed snapshot after it.
@@ -351,38 +269,31 @@ struct PassHistory {
   std::vector<ParticlesSnapshot> snapshots;
 };
 
-// A run of passes: how many split-and-merge materials hold the particles and how many blocks a range holds at most.
-struct PassRun {
-  std::size_t material_count = 1;
-  std::uint32_t max_blocks_per_range = 0;
-  int pass_count = 0;
-};
-
-// Runs `run.pass_count` committed passes of the count rule on `grid`, as ApplyCommittedCountPass does, with the count
-// rule of `mode`: BuildTry, GroupParticlesByBlock, the pass over each range, GroupParticlesByBlock, CommitTry.
+// Runs the passes of `count_case` with the count rule of `mode`, the grid cut into ranges of at most `max_blocks`
+// blocks (0: one range), as ApplyCommittedCountPass does: BuildTry, GroupParticlesByBlock, the pass over each range,
+// GroupParticlesByBlock, CommitTry.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-PassHistory BuildPassHistory(
-    const grid::StaggeredGrid& grid,
-    const std::vector<TestParticle>& particles,
-    const PassRun& run,
-    const PassMode& mode
-) {
+PassHistory BuildPassHistory(const CountCase& count_case, std::uint32_t max_blocks, const PassMode& mode) {
   PassHistory record;
-  std::expected<TestParticles, ParticlesFailure> built = BuildCommittedLiquid(grid, particles, run.material_count);
+  std::expected<CaseGrids, grid::GridFailure> case_grids = BuildCaseGrids(count_case, RunOn::kCpu);
+  EXPECT_TRUE(case_grids.has_value());
+  if (!case_grids.has_value()) {
+    return record;
+  }
+  std::expected<TestParticles, ParticlesFailure> built = BuildCommittedCase(case_grids->grids[0].grid, count_case);
   EXPECT_TRUE(built.has_value());
   if (!built.has_value()) {
     return record;
   }
-  std::expected<std::vector<grid::CellBlockRange>, grid::GridFailure> ranges =
-      grid::BuildRanges(grid, run.max_blocks_per_range);
-  EXPECT_TRUE(ranges.has_value());
-  if (!ranges.has_value()) {
-    return record;
-  }
-  for (int pass = 1; pass <= run.pass_count; ++pass) {
+  for (int pass = 1; pass <= ComputePassCount(count_case); ++pass) {
+    const grid::StaggeredGrid& grid = FindGridOfPass(*case_grids, count_case, pass);
+    const std::uint32_t blocks_per_range = max_blocks == 0 ? grid.counts().cell_blocks : max_blocks;
+    std::expected<std::vector<grid::CellBlockRange>, grid::GridFailure> ranges =
+        grid::BuildRanges(grid, blocks_per_range);
+    EXPECT_TRUE(ranges.has_value());
     std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(built->particles);
     EXPECT_TRUE(particles_try.has_value());
-    if (!particles_try.has_value()) {
+    if (!ranges.has_value() || !particles_try.has_value()) {
       return record;
     }
     EXPECT_TRUE(GroupParticlesByBlock(*particles_try, grid).has_value());
@@ -391,7 +302,7 @@ PassHistory BuildPassHistory(
       const std::expected<AdjustParticleCountResult, ParticlesFailure> call = mode.is_replay
           ? ApplyReplayedCountPass(*particles_try, grid, range, mode)
           : AdjustParticleCount(*particles_try, grid, range);
-      EXPECT_TRUE(call.has_value()) << "pass " << pass;
+      EXPECT_TRUE(call.has_value()) << count_case.name << ", pass " << pass;
       if (!call.has_value()) {
         return record;
       }
@@ -410,30 +321,12 @@ PassHistory BuildPassHistory(
   return record;
 }
 
-// Design 6.6: |a - b| <= floor + 1e-13 max(|a|, |b|), with the floor `largest_energy` times 1e-13.
-// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-bool ComputeIsEnergyNear(double left, double right, double largest_energy) {
-  const double energy_floor = kEnergyRelativeTolerance * largest_energy;
-  return std::abs(left - right)
-      <= energy_floor + (kEnergyRelativeTolerance * std::max(std::abs(left), std::abs(right)));
-}
-
-double FindLargestEnergy(const std::vector<AdjustParticleCountResult>& results) {
-  double largest_energy = 0.0;
-  for (const AdjustParticleCountResult& result : results) {
-    largest_energy =
-        std::max({largest_energy, std::abs(result.kinetic_energy_lost), std::abs(result.kinetic_energy_change)});
-  }
-  return largest_energy;
-}
-
-// Checks that `actual` has the passes of `expected`: every count and every snapshot to the bit, the energies within the
-// tolerance.
+// Checks that `actual` has the passes of `expected`: every count, both energies and every snapshot to the bit. The two
+// runs are on one processor with the same ranges, so even the energies are the same bits.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 void CheckSameHistory(const PassHistory& expected, const PassHistory& actual, const std::string& label) {
   ASSERT_EQ(actual.results.size(), expected.results.size()) << label;
   ASSERT_EQ(actual.snapshots.size(), expected.snapshots.size()) << label;
-  const double largest_energy = FindLargestEnergy(expected.results);
   for (std::size_t pass = 0; pass < expected.results.size(); ++pass) {
     const AdjustParticleCountResult& want = expected.results[pass];
     const AdjustParticleCountResult& got = actual.results[pass];
@@ -444,8 +337,14 @@ void CheckSameHistory(const PassHistory& expected, const PassHistory& actual, co
     EXPECT_EQ(got.mismatched_particle_count, want.mismatched_particle_count) << where;
     EXPECT_EQ(got.waiting_particle_count, want.waiting_particle_count) << where;
     EXPECT_EQ(got.lone_particle_count, want.lone_particle_count) << where;
-    EXPECT_TRUE(ComputeIsEnergyNear(got.kinetic_energy_lost, want.kinetic_energy_lost, largest_energy)) << where;
-    EXPECT_TRUE(ComputeIsEnergyNear(got.kinetic_energy_change, want.kinetic_energy_change, largest_energy)) << where;
+    EXPECT_EQ(
+        std::bit_cast<std::uint64_t>(got.kinetic_energy_lost),
+        std::bit_cast<std::uint64_t>(want.kinetic_energy_lost)
+    ) << where;
+    EXPECT_EQ(
+        std::bit_cast<std::uint64_t>(got.kinetic_energy_change),
+        std::bit_cast<std::uint64_t>(want.kinetic_energy_change)
+    ) << where;
     EXPECT_EQ(FindFirstSnapshotDifference(expected.snapshots[pass], actual.snapshots[pass]), std::string{}) << where;
   }
 }
@@ -465,55 +364,71 @@ std::string BuildModeText(const PassMode& mode) {
   return order + ", " + (mode.launch.thread_count == 0 ? "one item per thread" : "seven items per thread");
 }
 
-// The 17 passes of the cascade case: the surface parent splits into 64 and the eight close merge in pass 1, the three
-// merge in pass 16. One and two split-and-merge materials (the ids alternate block by block with two), the grid in one
-// range and in ranges of 3 blocks.
+// Says what the CPU's passes of a case must show, so that the case does run the branch it was made for: the numbers
+// are worked by hand from the particles of the case.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(AdjustParticleCount, StepsInEveryThreadOrder_GiveTheSeventeenPassesBytes) {
-  const Grid built_grid = BuildCascadeGrid(0, kVersion, RunOn::kCpu);
-  ASSERT_TRUE(built_grid.has_value());
-  const grid::StaggeredGrid& grid = built_grid->grid;
-  const std::uint32_t block_count = grid.counts().cell_blocks;
-  const std::vector<TestParticle> particles = BuildCascadeCase();
-  for (const std::size_t material_count : {std::size_t{1}, std::size_t{2}}) {
-    for (const std::uint32_t max_blocks : {block_count, std::uint32_t{3}}) {
-      const PassRun run = {
-          .material_count = material_count,
-          .max_blocks_per_range = max_blocks,
-          .pass_count = kPassCount,
-      };
-      const PassHistory expected = BuildPassHistory(grid, particles, run, {});
-      ASSERT_EQ(expected.results.size(), static_cast<std::size_t>(kPassCount));
-      EXPECT_EQ(expected.results[0].split_count, material_count);
-      EXPECT_EQ(expected.results[15].merged_group_count, material_count);
-      for (const PassMode& mode : BuildReplayModes()) {
-        CheckSameHistory(
-            expected,
-            BuildPassHistory(grid, particles, run, mode),
-            BuildModeText(mode) + ", " + std::to_string(material_count) + " materials, " + std::to_string(max_blocks)
-                + " blocks a range"
-        );
-      }
+void CheckTheCaseRunsItsBranch(const CountCase& count_case, const PassHistory& expected) {
+  const std::vector<AdjustParticleCountResult>& results = expected.results;
+  ASSERT_EQ(results.size(), static_cast<std::size_t>(ComputePassCount(count_case))) << count_case.name;
+  const std::size_t material_count = count_case.materials.size();
+  if (count_case.name.starts_with("cascade")) {
+    // The surface parent splits into 64 and the eight close merge in pass 1; the three merge in pass 16.
+    EXPECT_EQ(results[0].split_count, material_count);
+    EXPECT_EQ(results[0].merged_group_count, material_count);
+    EXPECT_EQ(results[15].merged_group_count, material_count);
+  } else if (count_case.name == "crowd") {
+    EXPECT_EQ(results[0].merged_group_count, 2U);
+    EXPECT_EQ(results[0].waiting_particle_count, 4U);
+    EXPECT_EQ(results[0].mismatched_particle_count, 20U);
+  } else if (count_case.name == "flags off and on") {
+    // One parent and one chunk of eight in each of the two materials, with and without the flag.
+    EXPECT_EQ(results[0].split_count, 2U);
+    EXPECT_EQ(results[0].merged_group_count, 2U);
+    EXPECT_GT(results[0].kinetic_energy_lost, 0.0);
+  } else if (count_case.name == "chunk too spread to merge") {
+    for (const AdjustParticleCountResult& result : results) {
+      EXPECT_EQ(result.skipped_too_spread_count, 1U);
+    }
+    EXPECT_EQ(results[0].merged_group_count, 1U);
+    EXPECT_EQ(results[1].merged_group_count, 0U);
+  } else if (count_case.name == "mixture of three liquids") {
+    EXPECT_EQ(results[0].split_count, 1U);
+    EXPECT_EQ(results[0].merged_group_count, 1U);
+    EXPECT_EQ(results[15].merged_group_count, 1U);
+  } else if (count_case.name == "two plate sides") {
+    // The cell of the close particles holds two classes of eight; the three waiting ones are a third class.
+    EXPECT_EQ(results[0].split_count, 1U);
+    EXPECT_EQ(results[0].merged_group_count, 2U);
+    EXPECT_EQ(results[0].waiting_particle_count, 3U);
+    EXPECT_EQ(results[15].merged_group_count, 1U);
+  } else if (count_case.name == "particle limit just met") {
+    EXPECT_EQ(results[0].split_count, 1U);
+    EXPECT_EQ(results[0].merged_group_count, 1U);
+  } else if (count_case.name == "three levels") {
+    const std::array<std::size_t, 4> merged = {8, 1, 0, 0};
+    const std::array<std::size_t, 4> split = {0, 0, 1, 8};
+    for (std::size_t pass = 0; pass < results.size(); ++pass) {
+      EXPECT_EQ(results[pass].merged_group_count, merged[pass]) << pass;
+      EXPECT_EQ(results[pass].split_count, split[pass]) << pass;
     }
   }
 }
 
-// A cell whose run of 20 particles crosses the first thread block's last item (particle 256): two chunks of eight merge
-// and a chunk of four waits, whichever thread makes which item.
+// Every case, the grid in one range and in ranges of 3 blocks, replayed in every order.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(AdjustParticleCount, CellAcrossTwoThreadBlocks_StepsGiveTheChunksOfTheCpu) {
-  const Grid built_grid = BuildBigCellsGrid(kVersion, RunOn::kCpu);
-  ASSERT_TRUE(built_grid.has_value());
-  const grid::StaggeredGrid& grid = built_grid->grid;
-  const std::vector<TestParticle> particles = BuildCrowdCase();
-  const PassRun run = {.material_count = 1, .max_blocks_per_range = grid.counts().cell_blocks, .pass_count = 2};
-  const PassHistory expected = BuildPassHistory(grid, particles, run, {});
-  ASSERT_EQ(expected.results.size(), 2U);
-  EXPECT_EQ(expected.results[0].merged_group_count, 2U);
-  EXPECT_EQ(expected.results[0].waiting_particle_count, 4U);
-  EXPECT_EQ(expected.results[0].mismatched_particle_count, 20U);
-  for (const PassMode& mode : BuildReplayModes()) {
-    CheckSameHistory(expected, BuildPassHistory(grid, particles, run, mode), BuildModeText(mode));
+TEST(AdjustParticleCount, StepsInEveryThreadOrder_GiveTheBytesOfTheCpu) {
+  for (const CountCase& count_case : BuildCountCases()) {
+    for (const std::uint32_t max_blocks : {std::uint32_t{0}, kSmallRangeBlocks}) {
+      const PassHistory expected = BuildPassHistory(count_case, max_blocks, {});
+      CheckTheCaseRunsItsBranch(count_case, expected);
+      for (const PassMode& mode : BuildReplayModes()) {
+        CheckSameHistory(
+            expected,
+            BuildPassHistory(count_case, max_blocks, mode),
+            count_case.name + ", " + BuildModeText(mode) + ", " + std::to_string(max_blocks) + " blocks a range"
+        );
+      }
+    }
   }
 }
 

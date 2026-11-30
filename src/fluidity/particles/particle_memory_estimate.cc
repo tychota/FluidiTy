@@ -11,11 +11,11 @@
 #include "fluidity/base/mat3.h"
 #include "fluidity/base/memory_count.h"
 #include "fluidity/base/ordered_sums.h"
-#include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/particles/adjust_particle_count_steps.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles.h"
 #include "fluidity/particles/particles_error.h"
@@ -87,6 +87,8 @@ std::string_view FindOwnName(ParticlesArray array) {
     case ParticlesArray::kRegroupWorkingArray:
       return "particles: regroup working array";
     case ParticlesArray::kCountRuleCounts:
+    case ParticlesArray::kCountRuleCellCounts:
+      // Two entries of one name, as the paper's table lists them: the counts of the particles, then of the cell places.
       return "particles: count rule counts";
     case ParticlesArray::kOrderBuffers:
       return "particles: order buffers";
@@ -96,6 +98,14 @@ std::string_view FindOwnName(ParticlesArray array) {
       return "particles: lowest failing id";
     case ParticlesArray::kRunOnFailure:
       return "particles: GPU failure";
+    case ParticlesArray::kCountRuleStatuses:
+      return "particles: count rule statuses";
+    case ParticlesArray::kCountRuleBlockItems:
+      return "particles: count rule new particles of block";
+    case ParticlesArray::kCountRuleEnergyChange:
+      return "particles: count rule energy change of block";
+    case ParticlesArray::kCountRuleEnergyLost:
+      return "particles: count rule energy lost of block";
   }
   return "";
 }
@@ -157,6 +167,7 @@ class PlanBuilder {
           std::max(order_max_count, AddSaturating(material.max_particle_count, settings_.max_added_per_try));
       sum_max_count = std::max<std::uint64_t>(sum_max_count, material.max_particle_count);
     }
+    AddCountRuleRecords();
     AddOrderAndSumBuffers(order_max_count, sum_max_count);
     return std::move(plan_);
   }
@@ -311,12 +322,12 @@ class PlanBuilder {
       AddWaiting(ParticlesArray::kPlateSide, index, sizeof(contact::PlateSide));
     }
 
-    if (settings_.run_on == RunOn::kGpu && may_be_split_and_merged) {
+    if (may_be_split_and_merged) {
       // The counts of the count rule's two prefix sums, which a sum writes over in place: one entry for the particles,
       // then one for the cell places. Two buffers, since a prefix sum starts at the first entry of its buffer.
       AddWorking(ParticlesArray::kCountRuleCounts, index, count, sizeof(std::uint32_t));
       AddWorking(
-          ParticlesArray::kCountRuleCounts,
+          ParticlesArray::kCountRuleCellCounts,
           index,
           MultiplySaturating(blocks, grid::kCellPlacesPerBlock),
           sizeof(std::uint32_t)
@@ -335,6 +346,39 @@ class PlanBuilder {
     Add(ParticlesArray::kSumBuffers, false, 0, sum_bytes, 1, 1, KeptFor::kWholeRun, sum_max_count);
     Add(ParticlesArray::kLowestFailingId, false, 0, 1, sizeof(std::uint64_t), 1, KeptFor::kWholeRun, 1);
     Add(ParticlesArray::kRunOnFailure, false, 0, 1, sizeof(ParticlesFailure), 1, KeptFor::kWholeRun, 1);
+  }
+
+  // The count rule's working records, once per Particles, when some material may be split and merged: one status for
+  // each such material, one number of new particles for each cell block and such material, and the two energy partials
+  // of each cell block.
+  void AddCountRuleRecords() {
+    std::uint64_t material_count = 0;
+    for (const MaterialParticlesSettings& material : settings_.materials) {
+      material_count += material.count_rule == CountRule::kMayBeSplitAndMerged ? 1 : 0;
+    }
+    if (material_count == 0) {
+      return;
+    }
+    const std::uint64_t blocks = settings_.max_cell_blocks;
+    const std::uint64_t block_items = MultiplySaturating(blocks, material_count);
+    Add(ParticlesArray::kCountRuleStatuses,
+        false,
+        0,
+        material_count,
+        sizeof(CountRuleStatus),
+        1,
+        KeptFor::kWholeRun,
+        material_count);
+    Add(ParticlesArray::kCountRuleBlockItems,
+        false,
+        0,
+        block_items,
+        sizeof(std::uint64_t),
+        1,
+        KeptFor::kWholeRun,
+        block_items);
+    Add(ParticlesArray::kCountRuleEnergyChange, false, 0, blocks, sizeof(double), 1, KeptFor::kWholeRun, blocks);
+    Add(ParticlesArray::kCountRuleEnergyLost, false, 0, blocks, sizeof(double), 1, KeptFor::kWholeRun, blocks);
   }
 
   const ParticlesSettings& settings_;

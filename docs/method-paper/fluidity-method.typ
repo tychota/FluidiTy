@@ -3175,8 +3175,8 @@ per cell block or per added particle is not part of the bytes per particle.
       [`cell_begin`], [cell block], [256], [2], [all],
       [written marks], [cell block], [2], [1], [all, inside a try],
       [loaded block origin], [cell block], [4], [1], [batched run],
-      [count rule counts], [particle], [4], [1], [may be split and merged, GPU only],
-      [count rule counts], [cell place], [4], [1], [may be split and merged, GPU only],
+      [count rule counts], [particle], [4], [1], [may be split and merged],
+      [count rule counts], [cell place], [4], [1], [may be split and merged],
       table.hline(stroke: 0.6pt),
     )
   }),
@@ -3189,9 +3189,9 @@ per cell block or per added particle is not part of the bytes per particle.
     counted over `max_particle_count + max_added_per_try` items. `group_begin` has `max_cell_blocks + 1` items,
     `cell_begin` 4 bytes for each of 64 places for each of the `max_cell_blocks`, 256 bytes for a block, and the
     written marks and the loaded block origin one
-    item for each of them. The two "count rule counts" lines are the prefix-sum buffers of the count rule on the GPU:
-    4 bytes for each particle (`max_particle_count`) and 4 bytes for each cell place (`max_cell_blocks` × 64), and
-    they exist only on the GPU. Once per run, `Particles` also holds the order buffers and the sum
+    item for each of them. The two "count rule counts" lines are the prefix-sum buffers of the count rule on either
+    processor: 4 bytes for each particle (`max_particle_count`) and 4 bytes for each cell place (`max_cell_blocks` ×
+    64). Once per run, `Particles` also holds the order buffers and the sum
     buffers of the grouping and the sums, and one entry each for the lowest failing id and the GPU failure.],
 ) <tab-particle-memory>
 
@@ -3204,9 +3204,12 @@ of $N$ liquids adds $8 N$ bytes in each of two buffers, 16 $N$ more. Snow has no
 72 + 8 bytes more in each buffer. The ten common arrays are $8 + 24 + 24 + 24 + 72 + 8 + 8 + 8 + 1 + 1 = 178$ bytes,
 so snow has $178 + 80 = 258$ bytes in each of two buffers; with the same 49 bytes of try and grouping space that is
 $2 times 258 + 49 = 565$ bytes. A springy solid carries `springy_deformation` and `plate_side`, also 80 bytes more than
-the common arrays, and so has the same 565 bytes. Gas markers carry no extra array: 407 bytes. On the GPU a material
+the common arrays, and so has the same 565 bytes. Gas markers carry no extra array: 407 bytes. A material
 that may be split and merged adds the 4 + 4 bytes of the count rule counts, 4 for each particle and 4 for each cell
-place, so one liquid takes 411 bytes for each particle and also 4 bytes for each cell place.
+place, so one liquid takes 411 bytes for each particle and also 4 bytes for each cell place. When some material may be
+split and merged, `Particles` also holds the count rule's working records once, four more entries: 200 bytes of status
+for each such material, 8 bytes of new particles for each cell block and such material, and two energy partials of 8
+bytes for each cell block, so a pass allocates nothing.
 
 #figure(
   align(left, {
@@ -3228,7 +3231,7 @@ place, so one liquid takes 411 bytes for each particle and also 4 bytes for each
   }),
   caption: [Bytes per particle at `max_particle_count`, from the entries of @tab-particle-memory. "Try and grouping" is
     24 + 1 for `velocity.for_this_step` and the removal mark, and 8 + 4 + 4 + 8 for the grouping. The waiting list and
-    the lines per cell block are not included, and neither are the GPU's count rule counts: 4 more bytes per particle
+    the lines per cell block are not included, and neither are the count rule counts: 4 more bytes per particle
     (and 4 per cell place) for a material that may be split and merged.],
 ) <tab-particle-memory-sums>
 
@@ -3647,22 +3650,28 @@ order is summed, and the block sums are added by the tree sum in block order (@s
 less for merges with a positive gap, where it is minus the energy the merges lost. Mass and rest volume are exact up to
 the fixed-order sums, and momentum is exact. The integer counts are sums of per-block values.
 
-*On the GPU.* The pass is a chain of launches, each with one thread for each item, and no thread reads what another
-thread of its launch writes. One thread for each particle counts the descendants it makes (0 unless it is too large) and
-one thread for each active cell cuts the cell's too small particles into chunks and counts the chunks that merge; the
-cell's thread makes the chunks alone, whatever the number of particles of the cell and whichever thread blocks they
-fall into, so the chunks are the CPU's. The threads add their tallies to a status record with integer atomic additions.
-The host reads the record, makes the checks of the CPU in the same order (marks, then room, then ids), and turns each
-of the two arrays of counts into places with an exclusive prefix sum of integers (@sec-stable-order). A thread's place
-in the waiting list is its sum plus the merged particles of the earlier blocks (for a parent) or the descendants of the
-blocks up to its own (for a merge), and its id is the same count from the ids given before its block, which one thread
-sums over the new particles of every block and material in order. Then the same threads write their own places, their
-own removal marks and their own `merge_wait_passes`. The energies are one partial for each block, made by one thread for
-each block in grouped order and summed by the tree sum on the CPU, so the places, the ids and the counts are the CPU's
-bytes and the energies are within the tolerance of the sums. The thread that decides a chunk keeps its eight particles
-and the merge made from them as locals, more than the driver's default stack of 1,024 bytes, so the memory plan of a run
-that uses the GPU adds the entry "particles: GPU stack of the count rule" (`BuildCountRuleStackEstimate`), counted
-once for the largest stack of its modules.
+*On the GPU.* The pass is a chain of launches, each with one item for each particle, cell place or block, and no item
+reads what another item of its launch writes. The GPU runs each launch as one thread for each item; the CPU runs the
+same functions in a loop over the items, so both processors count, decide, write and add up with one coding, and the
+counts, the ids, the snapshot bytes and the two energies are the same bits on both. One item for each particle counts
+the descendants it makes (0 unless it is too large) and one item for each active cell cuts the cell's too small
+particles into chunks and counts the chunks that merge; the cell's item makes the chunks alone, whatever the number of
+particles of the cell and whichever thread blocks they fall into. The items add their tallies to a status record with
+integer additions, one counter for each number of generations of a split, so that the host forms the number of
+descendants exactly as a loop over the parents would. The host reads the record, makes the checks in the same order
+(marks, then room, then ids), and turns each of the two arrays of counts into places with an exclusive prefix sum of
+integers (@sec-stable-order). A pass that would make more than $2^(32) - 1$ new particles of a material fails with
+`kTooManyParticles`, whatever the room, because the counts and places are 32-bit. An item's place in the waiting list is
+its sum plus the merged particles of the earlier blocks (for a parent) or the descendants of the blocks up to its own
+(for a merge), and its id is the same count from the ids given before its block, which one thread sums over the new
+particles of every block and material in order. Then the same items write their own places, their own removal marks and
+their own `merge_wait_passes`. The energies are one partial for each block, made by one item for each block in grouped
+order and summed by the tree sum on the CPU, so the places, the ids, the counts and the energies are the same on both
+processors. Every working array of the pass is one of the memory entries of @tab-particle-memory, so no pass allocates.
+The thread that decides a chunk keeps its eight particles and the merge made from them as locals, more than the driver's
+default stack of 1,024 bytes, so the memory plan of a run that uses the GPU adds the entry "particles: GPU stack of the
+count rule" (`BuildCountRuleStackEstimate`), counted once for the largest stack of its modules, and `BuildParticles`
+raises the stack when it builds the particles.
 
 *The bound.* A group of two or more particles of one class persists at most 16 passes after it last gained a member,
 unless the gap test stops it; at most one lone particle per cell, material, side, `flags` and size level

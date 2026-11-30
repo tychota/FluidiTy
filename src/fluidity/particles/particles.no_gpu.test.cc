@@ -9,9 +9,11 @@
 #include <utility>
 
 #include "fluidity/base/buffer.h"
+#include "fluidity/base/memory_count.h"
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/particles/adjust_particle_count.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles_error.h"
 #include "fluidity/particles/particles_snapshot.h"
@@ -78,6 +80,13 @@ TEST(ComputeAmounts, OnGpuWithoutAGpu_IsRunOnCallFailed) {
   EXPECT_EQ(result.error().error, ParticlesError::kRunOnCallFailed);
   EXPECT_EQ(per_block[0].mass, 7.0);
   EXPECT_EQ(per_block[1].mass, 8.0);
+}
+
+// The stack entry of the count rule asks the GPU, so a machine without one says kRunOnCallFailed.
+TEST(BuildCountRuleStackEstimate, GpuWithoutAGpu_IsRunOnCallFailed) {
+  const std::expected<MemoryEstimateEntry, ParticlesFailure> entry = BuildCountRuleStackEstimate(RunOn::kGpu);
+  ASSERT_FALSE(entry.has_value());
+  EXPECT_EQ(entry.error().error, ParticlesError::kRunOnCallFailed);
 }
 
 }  // namespace

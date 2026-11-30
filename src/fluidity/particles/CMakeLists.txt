@@ -97,6 +97,7 @@ fluidity_add_test_library(
   testing/grouping_reference.cc
   testing/snapshot_support.cc
   testing/count_rule_reference.cc
+  testing/count_rule_cases.cc
   GPU_SOURCES
   testing/count_rule_runner_gpu.cu
   LINKS

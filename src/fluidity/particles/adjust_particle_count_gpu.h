@@ -8,18 +8,20 @@
 //   ids, turns the counts into places with ComputeExclusivePrefixSum, and reads the energies. The functions here are
 //   the launches in between, each a thin loop over a step of particles/adjust_particle_count_steps.h with one thread
 //   for each item: the particles, the cell places or the blocks of a range. Every pointer is GPU memory. No function
-//   waits for the GPU except where it says so: the CPU half's reads of GPU memory wait. This header is used only when
-//   GPU code is compiled in, so the CPU file names it only under `#if defined(FLUIDITY_HAS_GPU)`. It uses the C++20
-//   subset and includes no CPU-only header.
+//   waits for the GPU except where it says so: the CPU half's reads of GPU memory wait. The CPU half runs the same
+//   chain with CPU functions of the same signatures (a loop over the items of the same steps). This header is used only
+//   when GPU code is compiled in, so the CPU file names it only under `#if defined(FLUIDITY_HAS_GPU)`. It uses the
+//   C++20 subset and includes no CPU-only header.
 //
 // Stack: a thread that decides a chunk keeps the eight particles of the chunk and the merge made from them as locals,
 //   and the thread that writes a merged particle also keeps the fractions of its members. ptxas (-Xptxas=-v, release
 //   build, the build log of the CUDA container) gave the GPU functions of this file these stack frames: WriteCells
 //   2,112 bytes on sm_86 (1,808 on sm_89 and sm_120), AddBlockEnergies 1,888 bytes on sm_86 and sm_89 (1,808 on
-//   sm_120), CountCells 1,248 to 1,264 bytes, and none for the others. kCountRuleStackBytes is the largest, 2,112 bytes
-//   per thread, more than the driver's default stack of 1,024 bytes, so BuildCountRuleStackEstimate
-//   (particles/adjust_particle_count.h) gives the run's memory plan the entry for it, and the first count pass on the
-//   GPU reserves it (ReserveCountRuleStackOnGpu). A test pins the number.
+//   sm_120), CountCells 1,248 to 1,264 bytes, CountParticles 200 bytes (its tally with the counters of the
+//   generations), and none for the others. kCountRuleStackBytes is the largest, 2,112 bytes per thread, more than the
+//   driver's default stack of 1,024 bytes, so BuildCountRuleStackEstimate (particles/adjust_particle_count.h) gives the
+//   run's memory plan the entry for it, and BuildParticles reserves it at setup (ReserveCountRuleStackOnGpu through
+//   ApplyCountRuleStack), so a GPU too full for it fails there. A test pins the number.
 //
 // Owns:    CountParticlesOnGpu, CountCellsOnGpu, WriteBlockItemCountsOnGpu, ScanBlockItemCountsOnGpu,
 //          AddBlockEnergiesOnGpu, WriteParticlesOnGpu, WriteCellsOnGpu, WaitForCountRuleOnGpu, kCountRuleStackBytes,
@@ -61,8 +63,8 @@ RunOnCallStatus
 WriteBlockItemCountsOnGpu(const CountRuleInputs& input, const CountRulePlaces& places, std::uint64_t* block_items);
 
 // One thread does an exclusive prefix sum, in order, of block_items[0 .. entry_count - 1] in place: block by block and,
-// inside a block, material by material, so entry [block * stride + pass_index] becomes the number of new particles of
-// every material in the earlier blocks and of the earlier materials in its own block: the ids given before it.
+// inside a block, material by material, so entry [block * stride + material_rank] becomes the number of new particles
+// of every material in the earlier blocks and of the earlier materials in its own block: the ids given before it.
 // Requires: block_items is GPU memory of entry_count entries; entry_count is 1 or more.
 // Fails: kCallFailed  the launch did not start
 RunOnCallStatus ScanBlockItemCountsOnGpu(std::uint64_t* block_items, std::size_t entry_count);

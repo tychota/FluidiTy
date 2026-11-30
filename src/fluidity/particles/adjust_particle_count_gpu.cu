@@ -35,7 +35,9 @@ __device__ void AddTallyToStatus(CountRuleStatus* status, const CountRuleStatus&
   add(&status->marked_particle_count, tally.marked_particle_count);
   add(&status->mismatched_particle_count, tally.mismatched_particle_count);
   add(&status->split_parent_count, tally.split_parent_count);
-  add(&status->descendant_count, tally.descendant_count);
+  for (int generations = 1; generations < grid::kMaxSizeLevels; ++generations) {
+    add(&status->split_parent_count_by_generation[generations], tally.split_parent_count_by_generation[generations]);
+  }
   add(&status->merged_chunk_count, tally.merged_chunk_count);
   add(&status->merged_member_count, tally.merged_member_count);
   add(&status->skipped_chunk_count, tally.skipped_chunk_count);

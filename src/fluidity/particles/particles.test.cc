@@ -290,7 +290,7 @@ TEST(BuildParticles, EntriesDisagreeWithWalk_IsInternalFault) {
 TEST(BuildParticlesMemoryEstimate, EveryMaterialKind_MatchesAllocation) {
   const std::array<MaterialParticlesSettings, 6> materials = BuildSixAtTestLimit();
   // Bytes per particle: liquid, mixture of 3, snow, springy solid, gas markers, liquid with a plate side.
-  const std::array<std::uint64_t, 6> bytes_per_particle = {407, 407 + 48, 565, 565, 407, 407 + 16};
+  const std::array<std::uint64_t, 6> bytes_per_particle = {411, 411 + 48, 565, 565, 411, 411 + 16};
   for (std::size_t index = 0; index < materials.size(); ++index) {
     const std::array one = {materials[index]};
     const ParticlesSettings settings = BuildSettings(one, kBlocks);
@@ -360,7 +360,7 @@ void ApplyWaitingListEntries(std::vector<ExpectedEntry>& entries, bool is_snow) 
 
 // The entries of a material with `count` particles, as design 5.11 item 8 lists them, in the order BuildParticles takes
 // them. The waiting list and the arrays only a try uses are listed too.
-void ApplyMaterialEntries(std::vector<ExpectedEntry>& entries, std::uint64_t count, bool is_snow, RunOn run_on) {
+void ApplyMaterialEntries(std::vector<ExpectedEntry>& entries, std::uint64_t count, bool is_snow) {
   entries.push_back(BuildTwoCopies("particles: id", count, 8));
   entries.push_back(BuildTwoCopies("particles: position", count, 24));
   entries.push_back(BuildTwoCopies("particles: position when grouped", count, 24));
@@ -388,7 +388,7 @@ void ApplyMaterialEntries(std::vector<ExpectedEntry>& entries, std::uint64_t cou
   entries.push_back(BuildOneCopy("particles: second order", count + kWaiting, 4));
   entries.push_back(BuildOneCopy("particles: regroup working array", count, 8));
   ApplyWaitingListEntries(entries, is_snow);
-  if (run_on == RunOn::kGpu && !is_snow) {
+  if (!is_snow) {
     // Two entries of one copy, as the paper's table lists them: 4 bytes for each particle, then 4 for each of the 4096
     // cell places.
     entries.push_back(BuildOneCopy("particles: count rule counts", count, 4));
@@ -445,23 +445,33 @@ std::array<MaterialParticlesSettings, 2> BuildLiquidAndSnow() {
 //   places a prefix sum writes): 4097. CPU 4 x 4097 + 8192 = 24580 bytes; GPU 6 x 4097 + 4096 = 28678 bytes. Sum
 //   buffers: the larger of 1000 and 64 blocks: 1000 items; the CPU needs none, the GPU 14 x 1000 + 128 = 14128 bytes.
 //   Lowest failing id 1 x 8; GPU failure 1 x 24.
+// Count rule (the liquid may be split and merged, snow keeps its count): counts 4 bytes for each of the 1000 particles
+//   and 4 for each of the 4096 cell places; once, a status record of 25 numbers of 8 bytes (200 bytes) for the one
+//   such material, 64 blocks of 8 bytes of new particles for each block and such material, and two energy partials of
+//   64 x 8 bytes each.
 TEST(BuildParticlesMemoryEstimate, LiquidWithSnow_MatchTheDesignEntries) {
   const std::array<MaterialParticlesSettings, 2> materials = BuildLiquidAndSnow();
   for (const RunOn run_on : {RunOn::kCpu, RunOn::kGpu}) {
     ParticlesSettings settings = BuildSettings(materials, kBlocks);
     settings.run_on = run_on;
     std::vector<ExpectedEntry> expected;
-    ApplyMaterialEntries(expected, kLiquidLimit, false, run_on);
-    ApplyMaterialEntries(expected, kSnowLimit, true, run_on);
+    ApplyMaterialEntries(expected, kLiquidLimit, false);
+    ApplyMaterialEntries(expected, kSnowLimit, true);
     const std::vector<MemoryEstimateEntry> estimate = BuildParticlesMemoryEstimate(settings);
-    // Liquid 31 entries (33 on the GPU), snow 33, and 4 that exist once.
+    // Liquid 33 entries, snow 33, the 4 records of the count rule (the liquid may be split and merged), and 4 that
+    // exist once.
     const bool is_gpu = run_on == RunOn::kGpu;
-    ASSERT_EQ(expected.size(), is_gpu ? 66U : 64U);
-    ASSERT_EQ(estimate.size(), expected.size() + 4U) << static_cast<int>(run_on);
+    ASSERT_EQ(expected.size(), 66U);
+    ASSERT_EQ(estimate.size(), expected.size() + 8U) << static_cast<int>(run_on);
     for (std::size_t position = 0; position < expected.size(); ++position) {
       CheckEntry(estimate[position], expected[position], position);
     }
-    const std::size_t once = expected.size();
+    const std::size_t records = expected.size();
+    CheckOnceEntry(estimate[records], "particles: count rule statuses", 200);
+    CheckOnceEntry(estimate[records + 1], "particles: count rule new particles of block", std::uint64_t{kBlocks} * 8U);
+    CheckOnceEntry(estimate[records + 2], "particles: count rule energy change of block", std::uint64_t{kBlocks} * 8U);
+    CheckOnceEntry(estimate[records + 3], "particles: count rule energy lost of block", std::uint64_t{kBlocks} * 8U);
+    const std::size_t once = records + 4;
     CheckOnceEntry(estimate[once], "particles: order buffers", is_gpu ? 28678 : 24580);
     CheckOnceEntry(estimate[once + 1], "particles: sum buffers", is_gpu ? 14128 : 0);
     CheckOnceEntry(estimate[once + 2], "particles: lowest failing id", 8);
@@ -522,11 +532,12 @@ std::uint64_t ComputeBytesOfOne(MaterialParticlesSettings material, const OneMat
 }
 
 // Bytes added by each unit of a limit, worked by hand from the bytes of the entries above.
-//   Per particle: liquid 2 x 179 + 25 + 24 = 407 (the 24 are keys 8, two orders 8, regroup array 8); on the GPU 411
-//   (the count rule counts 4); snow 2 x 258 + 25 + 24 = 565.
+//   Per particle: liquid 2 x 179 + 25 + 24 = 407 (the 24 are keys 8, two orders 8, regroup array 8) and 4 for the count
+//   rule counts: 411; snow 2 x 258 + 25 + 24 = 565.
 //   Per waiting particle: the waiting list 155 (snow 234) and, because grouping takes the waiting ones too, keys and
 //   two orders 16: liquid 171, snow 250.
-//   Per block: 2 x 8 (group_begin) + 2 x 256 (cell_begin) + 2 + 4 = 534; the liquid adds 4 x 64 = 256 on the GPU.
+//   Per block: 2 x 8 (group_begin) + 2 x 256 (cell_begin) + 2 + 4 = 534; the liquid adds 4 x 64 = 256 for the count
+//   rule counts of its cell places, 8 for its new particles of the block and 2 x 8 for the energy partials: 534 + 280.
 TEST(BuildParticlesMemoryEstimate, EachLimit_AddsTheBytesOfTheDesign) {
   struct Case {
     MaterialParticlesSettings material{};
@@ -541,16 +552,16 @@ TEST(BuildParticlesMemoryEstimate, EachLimit_AddsTheBytesOfTheDesign) {
       Case{
           .material = liquid,
           .run_on = RunOn::kCpu,
-          .bytes_per_particle = 407,
+          .bytes_per_particle = 411,
           .bytes_per_waiting = 171,
-          .bytes_per_block = 534,
+          .bytes_per_block = 534 + 280,
       },
       Case{
           .material = liquid,
           .run_on = RunOn::kGpu,
           .bytes_per_particle = 411,
           .bytes_per_waiting = 171,
-          .bytes_per_block = 534 + 256,
+          .bytes_per_block = 534 + 280,
       },
       Case{
           .material = snow,
