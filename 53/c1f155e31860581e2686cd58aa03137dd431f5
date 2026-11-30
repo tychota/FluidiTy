@@ -1,0 +1,61 @@
+src/fluidity/particles/particle_checks_steps.h
+  s_56b1e1a5849079::t_d128fafc4e478c 1-264
+docs/method-paper/fluidity-method.typ
+  s_56b1e1a5849079::t_a58d99c82c39ba 3734-3759
+src/fluidity/particles/CMakeLists.txt
+  s_56b1e1a5849079::t_b400f1d7f4f3fc 3-4,8,23-24,32-33,47,67-73
+src/fluidity/particles/add_particles.h
+  s_56b1e1a5849079::t_6a8dfad2f19353 23
+src/fluidity/particles/check_particles_cpu.cc
+  s_56b1e1a5849079::t_fa4d87f8847755 1-148
+src/fluidity/particles/check_particles_gpu.cu
+  s_56b1e1a5849079::t_664f9c9752fd7b 1-105
+src/fluidity/particles/check_particles_gpu.h
+  s_56b1e1a5849079::t_9fa1c0af3af12c 1-53
+src/fluidity/particles/compute_amounts_cpu.cc
+  s_56b1e1a5849079::t_77245747eb66eb 1-119
+src/fluidity/particles/compute_amounts_gpu.cu
+  s_56b1e1a5849079::t_a0a25ddc9a5bec 1-58
+src/fluidity/particles/compute_amounts_gpu.h
+  s_56b1e1a5849079::t_235671f2d0a264 1-36
+src/fluidity/particles/particle_checks_steps.test.cc
+  s_56b1e1a5849079::t_23899dcfa294c8 1-266
+src/fluidity/particles/particle_fields.h
+  s_56b1e1a5849079::t_bcf309d7d7e497 17,46-49
+src/fluidity/particles/particles.check_particles.test.cc
+  s_56b1e1a5849079::t_6c52e9f1a224f3 1-231
+src/fluidity/particles/particles.compute_amounts.test.cc
+  s_56b1e1a5849079::t_9ae2769b5a399d 1-134
+src/fluidity/particles/particles.h
+  s_56b1e1a5849079::t_ec9e61dde2837e 23,187-204,206-219,221-247
+src/fluidity/particles/particles.no_gpu.test.cc
+  s_56b1e1a5849079::t_faf3d96c9cc768 13,37-52
+src/fluidity/particles/particles_storage.h
+  s_56b1e1a5849079::t_c49a163cdeefcc 139-142
+src/fluidity/particles/particles_try.h
+  s_56b1e1a5849079::t_0a533d4a42303a 30-31,158-169
+src/fluidity/particles/particles_try.test.cc
+  s_56b1e1a5849079::t_613fb26b9d6bba 6,915-955
+tests/particles/CMakeLists.txt
+  s_56b1e1a5849079::t_b80eb10f857fe9 1-25
+tests/particles/amounts_in_every_range_cut.test.cc
+  s_56b1e1a5849079::t_f1f534f0d27e18 1-142
+tests/particles/amounts_on_gpu.test.cc
+  s_56b1e1a5849079::t_e5d12dcd44e67a 1-254
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "53c1f155e31860581e2686cd58aa03137dd431f5",
+  "prompts": {},
+  "sessions": {
+    "s_56b1e1a5849079": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "136ad03a-4993-4f8e-9f9d-944a01a4a85b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}

@@ -1,0 +1,38 @@
+src/fluidity/particles/particles_snapshot.h
+  s_56b1e1a5849079::t_92cbb63d4de2ee 1-159
+src/fluidity/particles/particles_snapshot_cpu.cc
+  s_56b1e1a5849079::t_c60ddce07361f5 1-272,274-411,414-415,417-418,420,427,431,435,445-446,452,456,458-459,463,467,470,472,482
+  s_56b1e1a5849079::t_a06b2480ab187e 412-413,416,419,421-426,428-430,432-434,436-444,447-451,453-455,457,460-462,464-466,468-469,471,473-481,483-487
+src/fluidity/particles/CMakeLists.txt
+  s_56b1e1a5849079::t_ca3c0d8e04f218 15,34,73,81-83,94-96
+src/fluidity/particles/particles.no_gpu.test.cc
+  s_56b1e1a5849079::t_b80cd90073616e 9,14,17-18,39-64
+src/fluidity/particles/particles_snapshot.test.cc
+  s_56b1e1a5849079::t_21a098fcb6aafb 1-254
+src/fluidity/particles/testing/snapshot_support.cc
+  s_56b1e1a5849079::t_6aa50a29061018 1-342
+src/fluidity/particles/testing/snapshot_support.h
+  s_56b1e1a5849079::t_b90018460f3fbd 1-83
+tests/particles/CMakeLists.txt
+  s_56b1e1a5849079::t_0d88859c92f5c6 120,146-169
+tests/particles/snapshot_on_gpu.test.cc
+  s_56b1e1a5849079::t_76bae88dfea90a 1-75
+tests/particles/snapshot_round_trip.test.cc
+  s_56b1e1a5849079::t_0cc0dea90346d4 1-218
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "320d1fcff41a59764e8283261651319f8f309bdc",
+  "prompts": {},
+  "sessions": {
+    "s_56b1e1a5849079": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "136ad03a-4993-4f8e-9f9d-944a01a4a85b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}

@@ -1,0 +1,39 @@
+src/fluidity/particles/CMakeLists.txt
+  s_56b1e1a5849079::t_cd68969c079510 6,38
+src/fluidity/particles/group_particles_by_block.h
+  s_56b1e1a5849079::t_a3abc95028f6d3 9-11,64-65,69,71-72
+src/fluidity/particles/group_particles_by_block_cpu.cc
+  s_56b1e1a5849079::t_a04f107cced5c2 29-34,197-308,337-347,352-354,366-369,371,376,388-392,401-402,439-447,463-570,581-585,598,622,653-657
+src/fluidity/particles/group_particles_by_block_gpu.cu
+  s_56b1e1a5849079::t_8d6adceeff7313 1-169
+src/fluidity/particles/group_particles_by_block_gpu.h
+  s_56b1e1a5849079::t_c7d4779c955338 1-91
+src/fluidity/particles/group_particles_by_block_steps.h
+  s_56b1e1a5849079::t_79660bf85988f8 1-2,4-5,14-21,25-30,32,38,73-228
+src/fluidity/particles/particles_storage.h
+  s_56b1e1a5849079::t_c078b4e3a75c67 257-261
+src/fluidity/particles/particles_try_cpu.cc
+  s_56b1e1a5849079::t_d85914bff55d8b 673-674,678-680,684-687
+tests/particles/CMakeLists.txt
+  s_56b1e1a5849079::t_85168baf819794 120-144
+tests/particles/grouping_on_gpu.test.cc
+  s_56b1e1a5849079::t_b55141b3c04ff9 1-463
+tests/particles/grouping_steps_in_every_thread_order.test.cc
+  s_56b1e1a5849079::t_2ad26fb86ab960 1-410
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c84df33ead63419d548ec695a8e0888035836ed1",
+  "prompts": {},
+  "sessions": {
+    "s_56b1e1a5849079": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "136ad03a-4993-4f8e-9f9d-944a01a4a85b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
