@@ -682,6 +682,25 @@ TEST(CheckGrouping, PositionWrittenForSomeBlocks_MeasuresTheNewestPositionOfEach
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(CheckGrouping, WrittenMarksOfNoSize_IsInternalFault) {
+  GroupedSix grouped = BuildGroupedSix(kVersion);
+  Particles& particles = grouped.test_particles.particles;
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(particles);
+  ASSERT_TRUE(particles_try.has_value());
+  ASSERT_TRUE(
+      BuildFieldsToChange(*particles_try, 0, {.first_block = 0, .block_count = 1}, ToFieldList({Field::kPosition}))
+          .has_value()
+  );
+  // The marks have one entry for each block, so a buffer of no size is made by hand. The fill reads them and fails.
+  ToStorage(particles).arrays[0].written_marks = Buffer<FieldList>();
+  const std::expected<void, ParticlesFailure> checked =
+      CheckGrouping(*particles_try, grouped.grid.grid, {.max_move_since_grouped = 0.5});
+  ASSERT_FALSE(checked.has_value());
+  EXPECT_EQ(checked.error().error, ParticlesError::kInternalFault);
+  EXPECT_EQ(checked.error().material_index, 0U);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(CheckGrouping, MovedTooFar_NamesLowestId) {
   GroupedSix grouped = BuildGroupedSix(kVersion);
   std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(grouped.test_particles.particles);
