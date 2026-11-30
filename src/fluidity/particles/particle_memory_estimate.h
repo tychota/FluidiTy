@@ -12,7 +12,8 @@
 //   keep one, and so do the working buffers of grouping and the waiting list.
 //   Example: one liquid takes 407 bytes for each particle of its limit: 2 x 179 for the committed and try copies of
 //   its common arrays, 25 for the try (the velocity for this step and the removal mark), and 16 + 8 for the grouping
-//   keys, the two orders and the regroup working array. Each cell block of the limit adds 2 x (8 + 256) + 6 bytes.
+//   keys, the two orders and the regroup working array. Each cell block of the limit adds 2 x (8 + 256) + 2 bytes, and
+//   a liquid adds 4 x 64 = 256 more for the count rule counts of its cell places (on both processors).
 //
 // Per particle of max_particle_count, from method paper <tab-particle-memory>:
 //   committed + try (2 copies)  id 8, position 24, position_when_grouped 24, velocity for next step 24,
@@ -24,7 +25,7 @@
 //   working buffers (1 copy)    grouping keys 8 and two orders 4 + 4 (per particle of the limit plus the most waiting),
 //                               regroup working array 8
 // Per cell block of max_cell_blocks: group_begin 8 (one item more than the blocks), cell_begin 256, written marks 2
-//   and loaded block origin 4 (try only).
+//   (try only).
 // Once per Particles: the order buffers, the sum buffers, the lowest failing id (8) and the GPU failure
 //   (sizeof(ParticlesFailure)). A material that may be split and merged also takes 4 bytes for each particle and 4 for
 //   each cell place (max_particle_count and max_cell_blocks x 64), for the counts and places of the count rule's prefix
@@ -85,7 +86,6 @@ enum class ParticlesArray : std::uint8_t {
   kVelocityForThisStep,
   kRemovalMarks,
   kWrittenMarks,
-  kLoadedBlockOrigin,
   kGroupingKeys,
   kFirstOrder,
   kSecondOrder,
@@ -117,8 +117,9 @@ struct ParticlesArrayPlan {
 // material's arrays as the per-particle table of the header comment lists them, then the arrays that exist once.
 //
 // Method: for each material, the committed + try arrays, then the try-only arrays, the working buffers, the waiting
-//   list (every carried array except position_when_grouped and the velocity for this step) and, on the GPU for a
-//   material that may be split and merged, the count rule counts of its particles and those of its cell places. Then
+//   list (every carried array except position_when_grouped and the velocity for this step) and, for a material
+//   that may be split and merged, on both processors, the count rule counts of its particles and those of its cell
+//   places. Then
 //   the order buffers, sized for the larger of the most particles one material groups at once (max_particle_count +
 //   max_added_per_try) and the cell places of max_cell_blocks plus one, which a prefix sum writes; the sum buffers,
 //   sized for the larger of the largest max_particle_count and max_cell_blocks; the lowest failing id; the GPU failure.
@@ -128,9 +129,9 @@ struct ParticlesArrayPlan {
 //   Each entry is CountedPer::kGivenCount, MemoryWhere::kRunOn and KeptFor::kWholeRun, except the try-only arrays,
 //   which are KeptFor::kOneStepTry. The order buffers and the sum buffers are one entry of their exact bytes
 //   (bytes_each 1).
-// Example: one liquid lists 13 entries with two copies (its 11 arrays and group_begin and cell_begin), 4 try-only
+// Example: one liquid lists 13 entries with two copies (its 11 arrays and group_begin and cell_begin), 3 try-only
 //   entries, 4 working entries, 10 waiting list entries and the two entries of the count rule counts (one for the
-//   particles, one for the cell places): 33 entries. Then come, for the liquid, the 4 entries of the count rule's
+//   particles, one for the cell places): 32 entries. Then come, for the liquid, the 4 entries of the count rule's
 //   working records, and the 4 entries that exist once.
 // Requires: nothing. Counts saturate instead of wrapping.
 // Fails: never.
@@ -142,7 +143,7 @@ std::vector<ParticlesArrayPlan> BuildParticlesArrayPlan(const ParticlesSettings&
 // Units: bytes, through ComputeMemoryBytes.
 // Example: one liquid of 1,000 particles with no waiting list on a grid of room for 1 cell block: the entries add up
 //   to 411 x 1,000 bytes for the particles (407 for its arrays and 4 for the count rule counts of the particles),
-//   2 x (8 + 256) + 6 = 534 for the one block, plus 4 x 64 = 256 for the count rule counts of its cell places, 8 for
+//   2 x (8 + 256) + 2 = 530 for the one block, plus 4 x 64 = 256 for the count rule counts of its cell places, 8 for
 //   its new particles of the block and 2 x 8 for the energy partials, the order buffers and sum buffers of
 //   ComputeOrderBuffersSize and ComputeSumBuffersSize, and the entries kept once: 200 for the status of the count
 //   rule, 8 + 8 + 8 for the new particles and the two energies of the block (one block), and 8 + 24 for the lowest

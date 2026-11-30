@@ -64,7 +64,7 @@ struct MaterialParticlesSettings {
 struct ParticlesSettings {
   std::span<const MaterialParticlesSettings> materials;  // material_index is the position in this list.
   std::size_t max_added_per_try = 0;  // Limit on particles waiting to be grouped in.
-  // Sizes group_begin, cell_begin, written marks and loaded block origin: the grid's GridSettings::max_cell_blocks
+  // Sizes group_begin, cell_begin, and written marks: the grid's GridSettings::max_cell_blocks
   // (for a loaded try, the batch plan's max_loaded_blocks). Zero: kBadInput. A grid with more blocks is
   // kTooManyParticles at grouping, magnitude = block count.
   std::uint32_t max_cell_blocks = 0;
@@ -142,9 +142,9 @@ std::expected<Particles, ParticlesFailure> BuildParticles(const ParticlesSetting
 
 // Raises the limits: max_particle_counts, one for each material and each at least the material's current particle
 // count, and max_cell_blocks, at least the object's current value (so at least the committed grouping's block count).
-// Reallocates the particle arrays and the per-block tables (group_begin, cell_begin, written marks, loaded block
-// origin) at the new limits and copies the committed values. It takes max_cell_blocks, so step::ApplyLimits raises the
-// grid limit and the particles' block limit in one call.
+// Reallocates the particle arrays and the per-block tables (group_begin, cell_begin, written marks) at the new limits
+// and copies the committed values. It takes max_cell_blocks, so step::ApplyLimits raises the grid limit and the
+// particles' block limit in one call.
 //
 // Method: checks the call, builds the whole new set of arrays as pieces of `run_memory`, the new run memory that
 //   step::ApplyLimits reserved for the whole new plan, then copies the committed values of each array
@@ -210,7 +210,8 @@ BuildFieldsToRead(const Particles& particles, std::size_t material_index, grid::
 //                           out of order, the id before it); or the range is not inside the blocks of the committed
 //                           grouping, or it is empty while the grouping has a block (magnitude the block count)
 //        kRunOnCallFailed   a read of the grouping tables, a GPU function or a copy of the check failed
-//        kInternalFault     a read failed in a way no call produces
+//        kInternalFault     a read failed in a way no call produces, or the GPU failure record is not the one of the
+//                           lowest failing id
 // Read: docs/method-paper/fluidity-method.typ <sec-particle-checks>
 std::expected<void, ParticlesFailure> CheckParticles(const Particles& particles, grid::CellBlockRange cell_blocks);
 

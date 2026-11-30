@@ -382,7 +382,6 @@ void ApplyMaterialEntries(std::vector<ExpectedEntry>& entries, std::uint64_t cou
   entries.push_back(BuildOneStep("particles: velocity for this step", count, 24));
   entries.push_back(BuildOneStep("particles: removal marks", count, 1));
   entries.push_back(BuildOneStep("particles: written marks", kBlocks, 2));
-  entries.push_back(BuildOneStep("particles: loaded block origin", kBlocks, 4));
   entries.push_back(BuildOneCopy("particles: grouping keys", count + kWaiting, 8));
   entries.push_back(BuildOneCopy("particles: first order", count + kWaiting, 4));
   entries.push_back(BuildOneCopy("particles: second order", count + kWaiting, 4));
@@ -435,7 +434,7 @@ std::array<MaterialParticlesSettings, 2> BuildLiquidAndSnow() {
 //
 // Liquid: committed and try arrays 8 + 24 + 24 + 24 + 72 + 8 + 8 + 8 + 1 + 1 + 1 (merge wait passes) = 179 bytes, two
 //   copies. group_begin: 65 items of 8; cell_begin: 4096 items of 4. Try only: velocity for this step 24 and removal
-//   marks 1 for each particle; written marks 2 and loaded block origin 4 for each block. One copy: grouping keys 8
+//   marks 1 for each particle; written marks 2 for each block. One copy: grouping keys 8
 //   and two orders of 4 for 1000 + 100 items, regroup working array 8 for 1000. Waiting list, 100 items, every array
 //   except position when grouped and velocity for this step: 8 + 24 + 24 + 72 + 8 + 8 + 8 + 1 + 1 + 1 = 155 bytes.
 // Snow: no merge wait passes, springy deformation 72 and permanent volume change 8 in their place and in the waiting
@@ -458,10 +457,10 @@ TEST(BuildParticlesMemoryEstimate, LiquidWithSnow_MatchTheDesignEntries) {
     ApplyMaterialEntries(expected, kLiquidLimit, false);
     ApplyMaterialEntries(expected, kSnowLimit, true);
     const std::vector<MemoryEstimateEntry> estimate = BuildParticlesMemoryEstimate(settings);
-    // Liquid 33 entries, snow 33, the 4 records of the count rule (the liquid may be split and merged), and 4 that
+    // Liquid 32 entries, snow 32, the 4 records of the count rule (the liquid may be split and merged), and 4 that
     // exist once.
     const bool is_gpu = run_on == RunOn::kGpu;
-    ASSERT_EQ(expected.size(), 66U);
+    ASSERT_EQ(expected.size(), 64U);
     ASSERT_EQ(estimate.size(), expected.size() + 8U) << static_cast<int>(run_on);
     for (std::size_t position = 0; position < expected.size(); ++position) {
       CheckEntry(estimate[position], expected[position], position);
@@ -536,8 +535,8 @@ std::uint64_t ComputeBytesOfOne(MaterialParticlesSettings material, const OneMat
 //   rule counts: 411; snow 2 x 258 + 25 + 24 = 565.
 //   Per waiting particle: the waiting list 155 (snow 234) and, because grouping takes the waiting ones too, keys and
 //   two orders 16: liquid 171, snow 250.
-//   Per block: 2 x 8 (group_begin) + 2 x 256 (cell_begin) + 2 + 4 = 534; the liquid adds 4 x 64 = 256 for the count
-//   rule counts of its cell places, 8 for its new particles of the block and 2 x 8 for the energy partials: 534 + 280.
+//   Per block: 2 x 8 (group_begin) + 2 x 256 (cell_begin) + 2 = 530; the liquid adds 4 x 64 = 256 for the count
+//   rule counts of its cell places, 8 for its new particles of the block and 2 x 8 for the energy partials: 530 + 280.
 TEST(BuildParticlesMemoryEstimate, EachLimit_AddsTheBytesOfTheDesign) {
   struct Case {
     MaterialParticlesSettings material{};
@@ -554,28 +553,28 @@ TEST(BuildParticlesMemoryEstimate, EachLimit_AddsTheBytesOfTheDesign) {
           .run_on = RunOn::kCpu,
           .bytes_per_particle = 411,
           .bytes_per_waiting = 171,
-          .bytes_per_block = 534 + 280,
+          .bytes_per_block = 530 + 280,
       },
       Case{
           .material = liquid,
           .run_on = RunOn::kGpu,
           .bytes_per_particle = 411,
           .bytes_per_waiting = 171,
-          .bytes_per_block = 534 + 280,
+          .bytes_per_block = 530 + 280,
       },
       Case{
           .material = snow,
           .run_on = RunOn::kCpu,
           .bytes_per_particle = 565,
           .bytes_per_waiting = 250,
-          .bytes_per_block = 534,
+          .bytes_per_block = 530,
       },
       Case{
           .material = snow,
           .run_on = RunOn::kGpu,
           .bytes_per_particle = 565,
           .bytes_per_waiting = 250,
-          .bytes_per_block = 534,
+          .bytes_per_block = 530,
       },
   };
   for (const Case& test_case : cases) {
@@ -652,8 +651,10 @@ void CheckThreeParticlesAreKept(const Particles& particles) {
   EXPECT_EQ(positions[0].x + positions[1].y + positions[2].z, 15.0);
 }
 
-// A value of the pattern of one array: different for every material, array and index, so a copy that skips an array,
-// shifts it or stops short is seen. `salt` names the array of the material.
+// A value of the pattern of one array: different for every array and index, and for every material too, except in the
+// arrays of one-byte values and enums, whose value is 1 + (salt + index) % 100 and so repeats across the materials (the
+// salt of an array is 100 x (material + 1) + its position). A copy that skips an array, shifts it or stops short is
+// seen. `salt` names the array of the material.
 template <BufferValue Value>
 Value ComputePatternValue(std::uint32_t salt, std::size_t index) {
   const double number = (1000.0 * salt) + static_cast<double>(index) + 1.0;
@@ -820,6 +821,9 @@ void CheckPatternPointers(const Particles& particles, std::size_t index, const M
   ASSERT_TRUE(all.has_value()) << index;
   EXPECT_EQ(all->ingredient_fractions != nullptr, material.ingredient_count > 1) << index;
   EXPECT_EQ(all->springy_deformation != nullptr, material.extra_fields.has_springy_deformation) << index;
+  EXPECT_EQ(all->permanent_volume_change != nullptr, material.extra_fields.has_permanent_volume_change) << index;
+  EXPECT_EQ(all->plate_side != nullptr, material.extra_fields.has_plate_side) << index;
+  EXPECT_EQ(all->merge_wait_passes != nullptr, material.count_rule == CountRule::kMayBeSplitAndMerged) << index;
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
@@ -864,8 +868,16 @@ TEST(ApplyParticleLimits, RaisedBlockLimit_ReallocatesBlockTables) {
   ASSERT_TRUE(particles.has_value());
   WritePatterns(*particles);
 
+  const std::uint64_t next_particle_id_before = particles->next_particle_id();
+  const std::uint64_t grouping_version_before = particles->grouping_version();
+  const std::uint64_t grid_version_before = particles->grid_version().value;
   const std::array<std::size_t, 6> limits = {kLimit, kLimit, kLimit, kLimit, kLimit, kLimit};
   ASSERT_TRUE(ApplyParticleLimits(*particles, limits, 128, new_memory).has_value());
+  EXPECT_EQ(particles->next_particle_id(), next_particle_id_before);
+  EXPECT_EQ(particles->grouping_version(), grouping_version_before);
+  EXPECT_EQ(particles->grid_version().value, grid_version_before);
+  EXPECT_EQ(particles->time(), 1.5);
+  EXPECT_EQ(particles->state_version(), 2U);
   for (std::size_t index = 0; index < materials.size(); ++index) {
     const MaterialStorage& arrays = ToStorage(*particles).arrays[index];
     EXPECT_EQ(arrays.group_begin.committed.size(), 129U) << index;
@@ -873,7 +885,6 @@ TEST(ApplyParticleLimits, RaisedBlockLimit_ReallocatesBlockTables) {
     EXPECT_EQ(arrays.cell_begin.committed.size(), 128U * 64U) << index;
     EXPECT_EQ(arrays.cell_begin.for_try.size(), 128U * 64U) << index;
     EXPECT_EQ(arrays.written_marks.size(), 128U) << index;
-    EXPECT_EQ(arrays.loaded_block_origin.size(), 128U) << index;
   }
   EXPECT_EQ(ToStorage(*particles).max_cell_blocks, 128U);
   // The limits, the counts and the versions are kept, and so is every value of every array.

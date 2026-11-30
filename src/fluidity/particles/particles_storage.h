@@ -111,7 +111,6 @@ struct MaterialStorage {
   Buffer<Vec3> velocity_for_this_step;
   Buffer<std::uint8_t> removal_marks;
   Buffer<FieldList> written_marks;
-  Buffer<std::uint32_t> loaded_block_origin;
   // Working buffers.
   Buffer<std::uint64_t> grouping_keys;
   Buffer<std::uint32_t> first_order;

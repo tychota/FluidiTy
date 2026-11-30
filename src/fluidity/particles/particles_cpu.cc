@@ -43,10 +43,10 @@ ParticlesFailure ToPieceFailure(BufferError error, const ParticlesArrayPlan& ste
   return failure;
 }
 
-// Takes one memory piece of step.item_count values for `buffer`. The entry of the step must count exactly these bytes.
+// Sets `buffer` to one memory piece of step.item_count values. The entry of the step must count exactly these bytes.
 template <BufferValue Value>
 std::expected<void, ParticlesFailure>
-TakePiece(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memory, Buffer<Value>& buffer) {
+ApplyPiece(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memory, Buffer<Value>& buffer) {
   const std::uint64_t entry_bytes = step.entry.given_count * step.entry.bytes_each;
   const std::uint64_t piece_bytes = step.item_count * sizeof(Value);
   if (entry_bytes != piece_bytes) {
@@ -63,58 +63,58 @@ TakePiece(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memory, B
 // An array of one buffer.
 template <BufferValue Value>
 std::expected<void, ParticlesFailure>
-TakeSingle(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memory, Buffer<Value>& buffer) {
+ApplySingle(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memory, Buffer<Value>& buffer) {
   if (step.entry.copies != 1) {
     return std::unexpected(ToFault(step.material_index));
   }
-  return TakePiece(step, run_on, run_memory, buffer);
+  return ApplyPiece(step, run_on, run_memory, buffer);
 }
 
 // An array of a committed buffer and a try buffer, taken in this order.
 template <BufferValue Value>
 std::expected<void, ParticlesFailure>
-TakePair(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memory, ArrayPair<Value>& pair) {
+ApplyPair(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memory, ArrayPair<Value>& pair) {
   if (step.entry.copies != 2) {
     return std::unexpected(ToFault(step.material_index));
   }
-  if (const std::expected<void, ParticlesFailure> taken = TakePiece(step, run_on, run_memory, pair.committed);
+  if (const std::expected<void, ParticlesFailure> taken = ApplyPiece(step, run_on, run_memory, pair.committed);
       !taken.has_value()) {
     return taken;
   }
-  return TakePiece(step, run_on, run_memory, pair.for_try);
+  return ApplyPiece(step, run_on, run_memory, pair.for_try);
 }
 
 std::expected<void, ParticlesFailure>
-TakeWaitingListPiece(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memory, WaitingList& waiting_list) {
+ApplyWaitingListPiece(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memory, WaitingList& waiting_list) {
   switch (step.array) {
     case ParticlesArray::kId:
-      return TakeSingle(step, run_on, run_memory, waiting_list.id);
+      return ApplySingle(step, run_on, run_memory, waiting_list.id);
     case ParticlesArray::kPosition:
-      return TakeSingle(step, run_on, run_memory, waiting_list.position);
+      return ApplySingle(step, run_on, run_memory, waiting_list.position);
     case ParticlesArray::kVelocityForNextStep:
-      return TakeSingle(step, run_on, run_memory, waiting_list.velocity_for_next_step);
+      return ApplySingle(step, run_on, run_memory, waiting_list.velocity_for_next_step);
     case ParticlesArray::kFittedVelocityChange:
-      return TakeSingle(step, run_on, run_memory, waiting_list.fitted_velocity_change);
+      return ApplySingle(step, run_on, run_memory, waiting_list.fitted_velocity_change);
     case ParticlesArray::kMass:
-      return TakeSingle(step, run_on, run_memory, waiting_list.mass);
+      return ApplySingle(step, run_on, run_memory, waiting_list.mass);
     case ParticlesArray::kRestVolume:
-      return TakeSingle(step, run_on, run_memory, waiting_list.rest_volume);
+      return ApplySingle(step, run_on, run_memory, waiting_list.rest_volume);
     case ParticlesArray::kVolumeRatio:
-      return TakeSingle(step, run_on, run_memory, waiting_list.volume_ratio);
+      return ApplySingle(step, run_on, run_memory, waiting_list.volume_ratio);
     case ParticlesArray::kFlags:
-      return TakeSingle(step, run_on, run_memory, waiting_list.flags);
+      return ApplySingle(step, run_on, run_memory, waiting_list.flags);
     case ParticlesArray::kSizeLevel:
-      return TakeSingle(step, run_on, run_memory, waiting_list.size_level);
+      return ApplySingle(step, run_on, run_memory, waiting_list.size_level);
     case ParticlesArray::kMergeWaitPasses:
-      return TakeSingle(step, run_on, run_memory, waiting_list.merge_wait_passes);
+      return ApplySingle(step, run_on, run_memory, waiting_list.merge_wait_passes);
     case ParticlesArray::kIngredientFractions:
-      return TakeSingle(step, run_on, run_memory, waiting_list.ingredient_fractions);
+      return ApplySingle(step, run_on, run_memory, waiting_list.ingredient_fractions);
     case ParticlesArray::kSpringyDeformation:
-      return TakeSingle(step, run_on, run_memory, waiting_list.springy_deformation);
+      return ApplySingle(step, run_on, run_memory, waiting_list.springy_deformation);
     case ParticlesArray::kPermanentVolumeChange:
-      return TakeSingle(step, run_on, run_memory, waiting_list.permanent_volume_change);
+      return ApplySingle(step, run_on, run_memory, waiting_list.permanent_volume_change);
     case ParticlesArray::kPlateSide:
-      return TakeSingle(step, run_on, run_memory, waiting_list.plate_side);
+      return ApplySingle(step, run_on, run_memory, waiting_list.plate_side);
     default:
       break;
   }
@@ -122,65 +122,63 @@ TakeWaitingListPiece(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& ru
 }
 
 std::expected<void, ParticlesFailure>
-TakeMaterialPiece(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memory, MaterialStorage& material) {
+ApplyMaterialPiece(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memory, MaterialStorage& material) {
   if (step.is_waiting_list) {
-    return TakeWaitingListPiece(step, run_on, run_memory, material.waiting_list);
+    return ApplyWaitingListPiece(step, run_on, run_memory, material.waiting_list);
   }
   switch (step.array) {
     case ParticlesArray::kId:
-      return TakePair(step, run_on, run_memory, material.id);
+      return ApplyPair(step, run_on, run_memory, material.id);
     case ParticlesArray::kPosition:
-      return TakePair(step, run_on, run_memory, material.position);
+      return ApplyPair(step, run_on, run_memory, material.position);
     case ParticlesArray::kPositionWhenGrouped:
-      return TakePair(step, run_on, run_memory, material.position_when_grouped);
+      return ApplyPair(step, run_on, run_memory, material.position_when_grouped);
     case ParticlesArray::kVelocityForNextStep:
-      return TakePair(step, run_on, run_memory, material.velocity_for_next_step);
+      return ApplyPair(step, run_on, run_memory, material.velocity_for_next_step);
     case ParticlesArray::kFittedVelocityChange:
-      return TakePair(step, run_on, run_memory, material.fitted_velocity_change);
+      return ApplyPair(step, run_on, run_memory, material.fitted_velocity_change);
     case ParticlesArray::kMass:
-      return TakePair(step, run_on, run_memory, material.mass);
+      return ApplyPair(step, run_on, run_memory, material.mass);
     case ParticlesArray::kRestVolume:
-      return TakePair(step, run_on, run_memory, material.rest_volume);
+      return ApplyPair(step, run_on, run_memory, material.rest_volume);
     case ParticlesArray::kVolumeRatio:
-      return TakePair(step, run_on, run_memory, material.volume_ratio);
+      return ApplyPair(step, run_on, run_memory, material.volume_ratio);
     case ParticlesArray::kFlags:
-      return TakePair(step, run_on, run_memory, material.flags);
+      return ApplyPair(step, run_on, run_memory, material.flags);
     case ParticlesArray::kSizeLevel:
-      return TakePair(step, run_on, run_memory, material.size_level);
+      return ApplyPair(step, run_on, run_memory, material.size_level);
     case ParticlesArray::kMergeWaitPasses:
-      return TakePair(step, run_on, run_memory, material.merge_wait_passes);
+      return ApplyPair(step, run_on, run_memory, material.merge_wait_passes);
     case ParticlesArray::kIngredientFractions:
-      return TakePair(step, run_on, run_memory, material.ingredient_fractions);
+      return ApplyPair(step, run_on, run_memory, material.ingredient_fractions);
     case ParticlesArray::kSpringyDeformation:
-      return TakePair(step, run_on, run_memory, material.springy_deformation);
+      return ApplyPair(step, run_on, run_memory, material.springy_deformation);
     case ParticlesArray::kPermanentVolumeChange:
-      return TakePair(step, run_on, run_memory, material.permanent_volume_change);
+      return ApplyPair(step, run_on, run_memory, material.permanent_volume_change);
     case ParticlesArray::kPlateSide:
-      return TakePair(step, run_on, run_memory, material.plate_side);
+      return ApplyPair(step, run_on, run_memory, material.plate_side);
     case ParticlesArray::kGroupBegin:
-      return TakePair(step, run_on, run_memory, material.group_begin);
+      return ApplyPair(step, run_on, run_memory, material.group_begin);
     case ParticlesArray::kCellBegin:
-      return TakePair(step, run_on, run_memory, material.cell_begin);
+      return ApplyPair(step, run_on, run_memory, material.cell_begin);
     case ParticlesArray::kVelocityForThisStep:
-      return TakeSingle(step, run_on, run_memory, material.velocity_for_this_step);
+      return ApplySingle(step, run_on, run_memory, material.velocity_for_this_step);
     case ParticlesArray::kRemovalMarks:
-      return TakeSingle(step, run_on, run_memory, material.removal_marks);
+      return ApplySingle(step, run_on, run_memory, material.removal_marks);
     case ParticlesArray::kWrittenMarks:
-      return TakeSingle(step, run_on, run_memory, material.written_marks);
-    case ParticlesArray::kLoadedBlockOrigin:
-      return TakeSingle(step, run_on, run_memory, material.loaded_block_origin);
+      return ApplySingle(step, run_on, run_memory, material.written_marks);
     case ParticlesArray::kGroupingKeys:
-      return TakeSingle(step, run_on, run_memory, material.grouping_keys);
+      return ApplySingle(step, run_on, run_memory, material.grouping_keys);
     case ParticlesArray::kFirstOrder:
-      return TakeSingle(step, run_on, run_memory, material.first_order);
+      return ApplySingle(step, run_on, run_memory, material.first_order);
     case ParticlesArray::kSecondOrder:
-      return TakeSingle(step, run_on, run_memory, material.second_order);
+      return ApplySingle(step, run_on, run_memory, material.second_order);
     case ParticlesArray::kRegroupWorkingArray:
-      return TakeSingle(step, run_on, run_memory, material.regroup_working_array);
+      return ApplySingle(step, run_on, run_memory, material.regroup_working_array);
     case ParticlesArray::kCountRuleCounts:
-      return TakeSingle(step, run_on, run_memory, material.count_rule_counts);
+      return ApplySingle(step, run_on, run_memory, material.count_rule_counts);
     case ParticlesArray::kCountRuleCellCounts:
-      return TakeSingle(step, run_on, run_memory, material.count_rule_cell_counts);
+      return ApplySingle(step, run_on, run_memory, material.count_rule_cell_counts);
     default:
       break;
   }
@@ -188,7 +186,7 @@ TakeMaterialPiece(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_m
 }
 
 std::expected<void, ParticlesFailure>
-TakeOrderBuffers(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memory, ParticlesStorage& storage) {
+ApplyOrderBuffers(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memory, ParticlesStorage& storage) {
   const OrderBuffersSize size = ComputeOrderBuffersSize(run_on);
   const std::uint64_t bytes = (std::uint64_t{size.bytes_per_item} * step.item_count) + size.fixed_bytes;
   if (step.entry.copies != 1 || step.entry.bytes_each != 1 || step.entry.given_count != bytes) {
@@ -204,7 +202,7 @@ TakeOrderBuffers(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_me
 }
 
 std::expected<void, ParticlesFailure>
-TakeSumBuffers(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memory, ParticlesStorage& storage) {
+ApplySumBuffers(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memory, ParticlesStorage& storage) {
   const SumBuffersSize size = ComputeSumBuffersSize(run_on);
   const std::uint64_t bytes = (std::uint64_t{size.bytes_per_item} * step.item_count) + size.fixed_bytes;
   if (step.entry.copies != 1 || step.entry.bytes_each != 1 || step.entry.given_count != bytes) {
@@ -219,33 +217,33 @@ TakeSumBuffers(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memo
   return {};
 }
 
-// Takes the memory piece or pieces of one step of the plan into `storage`.
+// Sets the buffers of `storage` that one step of the plan names to their memory pieces.
 std::expected<void, ParticlesFailure>
-TakeStep(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memory, ParticlesStorage& storage) {
+ApplyStep(const ParticlesArrayPlan& step, RunOn run_on, RunMemory& run_memory, ParticlesStorage& storage) {
   switch (step.array) {
     case ParticlesArray::kOrderBuffers:
-      return TakeOrderBuffers(step, run_on, run_memory, storage);
+      return ApplyOrderBuffers(step, run_on, run_memory, storage);
     case ParticlesArray::kSumBuffers:
-      return TakeSumBuffers(step, run_on, run_memory, storage);
+      return ApplySumBuffers(step, run_on, run_memory, storage);
     case ParticlesArray::kLowestFailingId:
-      return TakeSingle(step, run_on, run_memory, storage.lowest_failing_id);
+      return ApplySingle(step, run_on, run_memory, storage.lowest_failing_id);
     case ParticlesArray::kRunOnFailure:
-      return TakeSingle(step, run_on, run_memory, storage.run_on_failure);
+      return ApplySingle(step, run_on, run_memory, storage.run_on_failure);
     case ParticlesArray::kCountRuleStatuses:
-      return TakeSingle(step, run_on, run_memory, storage.count_rule_statuses);
+      return ApplySingle(step, run_on, run_memory, storage.count_rule_statuses);
     case ParticlesArray::kCountRuleBlockItems:
-      return TakeSingle(step, run_on, run_memory, storage.count_rule_block_items);
+      return ApplySingle(step, run_on, run_memory, storage.count_rule_block_items);
     case ParticlesArray::kCountRuleEnergyChange:
-      return TakeSingle(step, run_on, run_memory, storage.count_rule_energy_change);
+      return ApplySingle(step, run_on, run_memory, storage.count_rule_energy_change);
     case ParticlesArray::kCountRuleEnergyLost:
-      return TakeSingle(step, run_on, run_memory, storage.count_rule_energy_lost);
+      return ApplySingle(step, run_on, run_memory, storage.count_rule_energy_lost);
     default:
       break;
   }
   if (step.material_index >= storage.arrays.size()) {
     return std::unexpected(ToFault(step.material_index));
   }
-  return TakeMaterialPiece(step, run_on, run_memory, storage.arrays[step.material_index]);
+  return ApplyMaterialPiece(step, run_on, run_memory, storage.arrays[step.material_index]);
 }
 
 }  // namespace
@@ -310,7 +308,7 @@ BuildStorage(const ParticlesSettings& settings, const std::vector<ParticlesArray
   storage->cpu_memory = settings.cpu_memory;
   storage->arrays.resize(settings.materials.size());
   for (const ParticlesArrayPlan& step : plan) {
-    if (const std::expected<void, ParticlesFailure> taken = TakeStep(step, settings.run_on, run_memory, *storage);
+    if (const std::expected<void, ParticlesFailure> taken = ApplyStep(step, settings.run_on, run_memory, *storage);
         !taken.has_value()) {
       return std::unexpected(taken.error());
     }
@@ -438,10 +436,10 @@ std::uint64_t ComputeBytes(const MaterialStorage& material) {
       + ComputeBytes(material.permanent_volume_change) + ComputeBytes(material.plate_side)
       + ComputeBytes(material.group_begin) + ComputeBytes(material.cell_begin)
       + ComputeBytes(material.velocity_for_this_step) + ComputeBytes(material.removal_marks)
-      + ComputeBytes(material.written_marks) + ComputeBytes(material.loaded_block_origin)
-      + ComputeBytes(material.grouping_keys) + ComputeBytes(material.first_order) + ComputeBytes(material.second_order)
-      + ComputeBytes(material.regroup_working_array) + ComputeBytes(material.count_rule_counts)
-      + ComputeBytes(material.count_rule_cell_counts) + ComputeBytes(material.waiting_list);
+      + ComputeBytes(material.written_marks) + ComputeBytes(material.grouping_keys) + ComputeBytes(material.first_order)
+      + ComputeBytes(material.second_order) + ComputeBytes(material.regroup_working_array)
+      + ComputeBytes(material.count_rule_counts) + ComputeBytes(material.count_rule_cell_counts)
+      + ComputeBytes(material.waiting_list);
 }
 
 template <BufferValue Value>

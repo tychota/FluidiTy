@@ -76,8 +76,6 @@ std::string_view FindOwnName(ParticlesArray array) {
       return "particles: removal marks";
     case ParticlesArray::kWrittenMarks:
       return "particles: written marks";
-    case ParticlesArray::kLoadedBlockOrigin:
-      return "particles: loaded block origin";
     case ParticlesArray::kGroupingKeys:
       return "particles: grouping keys";
     case ParticlesArray::kFirstOrder:
@@ -289,7 +287,6 @@ class PlanBuilder {
     AddWorking(ParticlesArray::kVelocityForThisStep, index, count, sizeof(Vec3), KeptFor::kOneStepTry);
     AddWorking(ParticlesArray::kRemovalMarks, index, count, sizeof(std::uint8_t), KeptFor::kOneStepTry);
     AddWorking(ParticlesArray::kWrittenMarks, index, blocks, sizeof(FieldList), KeptFor::kOneStepTry);
-    AddWorking(ParticlesArray::kLoadedBlockOrigin, index, blocks, sizeof(std::uint32_t), KeptFor::kOneStepTry);
 
     const std::uint64_t grouped_count = AddSaturating(count, settings_.max_added_per_try);
     AddWorking(ParticlesArray::kGroupingKeys, index, grouped_count, sizeof(std::uint64_t));
