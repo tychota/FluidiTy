@@ -45,7 +45,8 @@ namespace fluidity::transfer {
 // accumulator holds zeros, which is the state before any source. Columns are the constant and the offset along X, Y
 // and Z, in that order.
 struct LinearFitAccumulator {
-  // Entry [equation line][column], zero below the diagonal. Columns are in the unit of the values for the line.
+  // Entry [equation line][column], zero below the diagonal. The constant column has no unit; X, Y and Z are in cell
+  // widths.
   double upper_triangle[4][4] = {};
   // One entry per equation line of the triangle, in the unit of the values.
   double right_side[4] = {};
@@ -96,7 +97,9 @@ namespace detail {
 
 // The triangle and its right side while the columns are moved to their pivots, and which unknown each column holds.
 struct PivotedSystem {
-  double entries[4][5];  // Four equation lines of four triangle entries then the right side, in the unit of the values.
+  // Four equation lines of four triangle entries (the constant with no unit, X, Y, Z in cell widths), then the right
+  // side, in the unit of the values.
+  double entries[4][5];
   int unknown_of_column[4];  // 0 for the constant, 1 for X, 2 for Y, 3 for Z.
 };
 
