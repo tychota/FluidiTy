@@ -360,6 +360,8 @@ class ParticlesTry {
   // not counted. Requires: material_index < the particles' material_count() (assert in debug builds).
   [[nodiscard]] std::size_t particle_count(std::size_t material_index) const;
   [[nodiscard]] std::size_t waiting_count() const;  // Added to any material and not yet grouped in.
+  // The materials of the Particles this try was built from, whether or not a material holds particles.
+  [[nodiscard]] std::size_t material_count() const;
 };
 // Copies nothing: the try reads the committed buffers. Requires: `particles` outlives the try and is not moved while
 // it lives. Fails: kTryInProgress, the particles unchanged.
