@@ -1,0 +1,23 @@
+AGENTS.md
+  s_57b17a821364a4::t_bcb2b81be0a3dc 587-591
+tools/check_commit.py
+  s_57b17a821364a4::t_29616b4f7fcfa0 72-73,75,193,767-768,771-778
+tools/check_commit_test.py
+  s_57b17a821364a4::t_f6962ff4703c1e 1255-1278
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "48e6b806ab16209ccfd6f7aaf64743bdacd0cd24",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
