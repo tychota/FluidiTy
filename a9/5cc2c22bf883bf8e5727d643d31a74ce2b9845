@@ -1,0 +1,23 @@
+src/fluidity/particles/adjust_particle_count.h
+  s_56b1e1a5849079::t_d1adecbf7beb72 82,134,147
+src/fluidity/particles/adjust_particle_count_steps.h
+  s_56b1e1a5849079::t_c03df57aaecffd 128,397,549
+src/fluidity/particles/split_and_merge_math.h
+  s_56b1e1a5849079::t_138103fd093623 101-102,150,261
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a95cc2c22bf883bf8e5727d643d31a74ce2b9845",
+  "prompts": {},
+  "sessions": {
+    "s_56b1e1a5849079": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "136ad03a-4993-4f8e-9f9d-944a01a4a85b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
