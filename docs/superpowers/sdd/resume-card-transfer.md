@@ -50,7 +50,7 @@ QR over every source.
 
 ## Parked for the module end (fewer than 25)
 
-P11-M-b (sort-pass kInternalFault needs an injected failure), P23-M4 (scene helper dedup), P20-M2 (serial id scan),
+check_commit.py:75 help line 128 columns, P11-M-b (sort-pass kInternalFault needs an injected failure), P23-M4 (scene helper dedup), P20-M2 (serial id scan),
 P23 GPU scene gaps, P3-M8, P3-M9, P3-n-1 (paper), P8-m2, P9-m-n3 per-material counts, cmake comment at
 fluidity_targets.cmake:17 omits the Clang flag, group_particles_by_block_cpu.cc:618-633 read-after-write without an id
 test. Dated records left with old figures: tradeoff-particles.md, plan-decisions.md (T + 8, 3.2 m²).

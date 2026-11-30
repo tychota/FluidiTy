@@ -111,7 +111,9 @@ std::expected<void, TransferFailure> CheckMaterialSets(
     std::span<const std::span<const std::uint8_t>> material_sets, std::size_t material_count);
 // transfer_settings.h (formula)
 inline constexpr int kMaxSidesAtFace = 2;                     // NEW. One plate. See decision 5.
-inline constexpr std::array<double, 3> kFillRadiiInCells{2.0, 3.0, 4.0};  // NEW. Tried in this order.
+inline constexpr int kFillRadiusTries = 3;                    // NEW. Ruling 17: no array in a shared header.
+// NEW. The fill radius of try 0, 1, 2: 2, 3, 4 cells, tried in this order.
+FLUIDITY_CPU_AND_GPU constexpr double ComputeFillRadiusInCells(int try_index);
 inline constexpr double kFillPivotTolerance = 1e-10;          // NEW. Ratio to the largest pivot (main).
 // The spread's pivot floor is grid::kMinPivotShare (1e-12 of the trace, the same number from main); this
 // design first declared it again as kSpreadPivotTolerance.
@@ -131,7 +133,7 @@ enum class FaceValueKind : std::uint8_t {                     // NEW
   //   kFromParticles. The later group "Deep liquid without particles" appends it as the fifth value.
 };
 struct SidesAtFace {                                          // NEW
-  std::array<contact::PlateSide, kMaxSidesAtFace> side;  // Sides of the particles that reach this face.
+  contact::PlateSide side[kMaxSidesAtFace];  // Sides of the particles that reach this face (C array, Ruling 17).
   std::uint8_t count;                                 // In order of first appearance in the fixed order.
 };
 struct GridFromParticles {                                    // NEW. Buffers, valid for one step try. One
@@ -182,6 +184,9 @@ struct FilledVelocity {                                       // NEW
   double velocity;  // m/s, along the face's axis, for a particle on `side`.
   FillKind kind;
 };
+struct FilledVelocitiesAtFace {                               // NEW (Ruling 17). 48 bytes.
+  FilledVelocity at_side[kMaxSidesAtFace];                    // Read as filled[f].at_side[k].
+};
 struct GridSnapshot {                                         // NEW. Read-only once saved. One per set and time.
   GridTime time;
   grid::FaceValues<double> velocity;                          // m/s.
@@ -189,11 +194,11 @@ struct GridSnapshot {                                         // NEW. Read-only 
   grid::FaceValues<std::uint8_t> is_source;                   // 1 when other faces may be filled from this one.
   grid::FaceValues<contact::PlateSide> side;                  // The face's own side at `time`.
   grid::FaceValues<std::uint8_t> outside_solid;               // From SolidsAtFaces at `time`.
-  grid::FaceValues<std::array<FilledVelocity, kMaxSidesAtFace>> filled;  // One entry per side in sides_reaching.
+  grid::FaceValues<FilledVelocitiesAtFace> filled;           // One entry per side in sides_reaching.
   // After pressure only: the same, filled from solved source faces only (5.5), for every face and every side in
   // sides_reaching (a face with no solved source and no solid is kNoSolvedSource, not an error). Empty before
   // forces, and after pressure when no solve wrote this set's faces (was_solved null).
-  grid::FaceValues<std::array<FilledVelocity, kMaxSidesAtFace>> filled_from_solved;
+  grid::FaceValues<FilledVelocitiesAtFace> filled_from_solved;
   MaterialSetKey material_set;
   grid::GridVersion grid_version;
   std::uint64_t step_try;
@@ -286,6 +291,16 @@ struct MixResult {                                            // NEW
 };
 FLUIDITY_CPU_AND_GPU constexpr MixResult MixParticleVelocity(const MixInputs& inputs) noexcept;
 ```
+
+As built (Task 5): `FaceValueKind`, `SidesAtFace`, `FillKind`, `FilledVelocity` and `FilledVelocitiesAtFace` are
+declared in the shared header `face_value_types.h`, not in `grid_from_particles.h` and `grid_snapshot.h`, which are
+CPU only because they hold `grid::FaceValues`; both include it, as do `on_processor_views.h` and the shared formulas.
+`GridTime` stays in `grid_snapshot.h`. Ruling 17: a shared header holds no `std::array` and no namespace-scope array
+indexed at run time (nvcc rejects `std::array::operator[]` on the device; a namespace-scope constexpr array has no
+device storage); the two pointers of `GridSnapshotOnProcessor` are `const FilledVelocitiesAtFace*`.
+`BuildCellsFromParticles` fails `kBadInput` for `ingredient_count` 0, and `BuildGridSnapshot` fails `kBadInput` for
+`GridTime::kBeforeForces` with `FilledFromSolved::kKept`, each before any piece: `kNotKept` is passed for every
+before-forces snapshot and for an after-pressure snapshot of a set no solve writes.
 
 Added by the reconciliation of 2026-11-14 (all NEW). `SolidsAtFaces` is declared here, not in a later module,
 so that transfer compiles before solids exists; the solids module fills it. One `SolidsAtFaces` per time
@@ -542,7 +557,7 @@ particles' try.
 and `CellsFromParticles` of the set holding the liquid, after `ParticlesToGrid`.
 
 **For the sand module:** sand is a material set of its own (`solids::MaterialSetFaces` needs one
-`AtSolidFaces` rule per set, and sand's differs from snow's); it uses `kFillRadiiInCells` like every material
+`AtSolidFaces` rule per set, and sand's differs from snow's); it uses `ComputeFillRadiusInCells` like every material
 (decision 4), so no sand-specific fill radius exists here.
 
 ### From the grid as built (2026-11-26)
@@ -1013,7 +1028,7 @@ in the one that moves the particle), [18] Stomakhin 2014 (solids on a staggered 
 | `MacFaceDeposit3D`, `NormalizedLiquidMacFaces3D` | `GridFromParticles` | NEW |
 | `MacParticleGatherResult3D`, `LiquidBoundaryParticleGather3D` | `GridAtParticle` | NEW |
 | per-call scratch of the stages (the plans' `TransferScratch`, `BuildTransferScratch`, `transfer_scratch.h`, replaced) | `TransferBuffers`, `BuildTransferBuffers`, `transfer_buffers.h` (working buffers) | DECIDED (A31) |
-| new names with no old one | `TransferError`, `TransferFailure`, `TransferSettings`, `SidesAtFace`, `GridTime`, `FillKind`, `MixInputs`, `MixResult`, `kMaxSidesAtFace`, `kFillRadiiInCells`, `kWrongMaterialSet`, `ToName`, `FaceValueKind::kFromGridOnlyRegion` (cell resize's request) | NEW |
+| new names with no old one | `TransferError`, `TransferFailure`, `TransferSettings`, `SidesAtFace`, `GridTime`, `FillKind`, `MixInputs`, `MixResult`, `kMaxSidesAtFace`, `kFillRadiusTries`, `ComputeFillRadiusInCells`, `kWrongMaterialSet`, `ToName`, `FaceValueKind::kFromGridOnlyRegion` (cell resize's request) | NEW |
 
 ## 10. Not ported
 
@@ -1063,7 +1078,7 @@ instruction" below means: recommended option (owner's standing instruction, 2026
    Decision: (a), for faces written by either solve (A5); a set no solve writes passes null. Standing
    instruction (owner-questions Q23).
 4. **Fill radii.** `main`: liquids try 2 cell widths then copy the nearest face; elastic particles also try
-   3 and 4. Options: (a) `kFillRadiiInCells{2, 3, 4}` for every material; (b) `{2}` for all; (c) per
+   3 and 4. Options: (a) radii 2, 3, 4 (`ComputeFillRadiusInCells`) for every material; (b) `{2}` for all; (c) per
    material. Recommendation: (a); one rule, fewer grid-only particles, border of 4 cells for the snapshot stages.
    Decision: (a). Standing instruction (owner-questions Q24).
 5. **`kMaxSidesAtFace = 2`.** Enough for one plate. Cutting with several plates meeting at an edge needs
