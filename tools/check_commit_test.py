@@ -1252,6 +1252,30 @@ def test_the_tools_tests_run_one_pytest_for_each_test_file(monkeypatch, capsys, 
     assert tested == ["one_test.py", "two_test.py"]
 
 
+def test_the_rules_step_runs_one_pytest_for_each_reference_test_file(monkeypatch, capsys, tools_with_two_test_files):
+    folder = tools_with_two_test_files / "reference" / "transfer"
+    folder.mkdir(parents=True)
+    (folder / "x_test.py").write_text("", encoding="utf-8")
+    (tools_with_two_test_files / "reference" / "test_top.py").write_text("", encoding="utf-8")
+    fake = FakeRun()
+    run_gate(monkeypatch, capsys, tools_with_two_test_files, fake, "--only", "rules")
+    tested = sorted(Path(command[-1]).name for command in pytest_commands(fake))
+    assert tested == ["one_test.py", "test_top.py", "two_test.py", "x_test.py"]
+
+
+def test_the_rules_step_runs_none_without_the_reference_folder(monkeypatch, capsys, tools_with_two_test_files):
+    fake = FakeRun()
+    run_gate(monkeypatch, capsys, tools_with_two_test_files, fake, "--only", "rules")
+    assert not any("reference" in command[-1] for command in pytest_commands(fake))
+
+
+def test_a_changed_reference_file_defeats_the_unchanged_skip(monkeypatch, capsys, tools_with_two_test_files):
+    fake = FakeRun(changed=["reference/transfer/x_test.py"])
+    _, lines = run_gate(monkeypatch, capsys, tools_with_two_test_files, fake, "--speed", "quick")
+    assert len(pytest_commands(fake)) == 2
+    assert check_commit.NOT_RUN_TOOLS_TESTS not in lines
+
+
 def test_a_failing_tools_test_file_fails_the_rules_step_and_the_others_still_run(
     monkeypatch, capsys, tools_with_two_test_files
 ):

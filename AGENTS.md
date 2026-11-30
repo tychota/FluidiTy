@@ -584,10 +584,11 @@ section 9 lists as open for a module, work on that name stops and the owner is a
     staged changes add. Read it, fix it or answer it; a note never fails the gate.
   - `PASS rules`: `tools/check_rules.py` reports no FAIL under `src/`, `tests/` and `docs/method-paper/`, the pytest
     suite of `tools/` passes, and `actionlint` accepts the files of `.github/workflows/`. The files are checked
-    several at once, and the same scan lists the doubtful lines. The pytest suite runs one process per test file, all
-    at once. At `quick` speed the suite is left out (`NOT RUN tools tests (quick, tools unchanged)`) while no changed
-    file is under `tools/`, `cmake/` or `.github/` or is one of the files the tests read: a top-level `CMakeLists.txt`,
-    `pyproject.toml` or `uv.lock`, `AGENTS.md` or `docs/glossary.md` (`TOOLS_TEST_FOLDERS` and `TOOLS_TEST_INPUTS` in
+    several at once, and the same scan lists the doubtful lines. The pytest suite runs one process per test file of
+    `tools/` and, when the folder exists, of `reference/` at any depth, all at once. At `quick` speed the suite is
+    left out (`NOT RUN tools tests (quick, tools unchanged)`) while no changed file is under `tools/`, `cmake/`,
+    `.github/` or `reference/` or is one of the files the tests read: a top-level `CMakeLists.txt`, `pyproject.toml`
+    or `uv.lock`, `AGENTS.md` or `docs/glossary.md` (`TOOLS_TEST_FOLDERS` and `TOOLS_TEST_INPUTS` in
     `tools/check_commit.py` list them in one place); at `commit` and `full` speed it always runs.
   - `PASS message`: `tools/check_message.py` accepts the message of every commit the push would send, that is, of
     `@{upstream}..HEAD`, or of `HEAD` alone when the branch has no upstream or nothing is unpushed. A message passes

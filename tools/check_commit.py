@@ -69,9 +69,10 @@ The steps, in order:
           At commit and full speed the same scan also writes the doubtful lines of the commit being checked
           (--also-notes-since): the staged lines when the tree differs from HEAD, else the lines of HEAD (HEAD~1..HEAD),
           so the files are read once. The pytest suite
-          runs one pytest process for each test file of tools/, all at once. At quick speed it is left out, with a
+          runs one pytest process for each test file of tools/ and, when the folder exists, of reference/ at any depth,
+          all at once. At quick speed it is left out, with a
           line `NOT RUN tools tests (quick, tools unchanged)`, while no changed file is under a folder of
-          TOOLS_TEST_FOLDERS (tools/, cmake/, .github/) or is one of the files of TOOLS_TEST_INPUTS (CMakeLists.txt,
+          TOOLS_TEST_FOLDERS (tools/, cmake/, .github/, reference/) or is one of the files of TOOLS_TEST_INPUTS (CMakeLists.txt,
           pyproject.toml, uv.lock, AGENTS.md, docs/glossary.md); a change that git cannot list runs it. The rules check and actionlint always run.
   cpu     (always, at commit and full speed) fetch the Conan packages (Conan keeps its home in out/conan-home), then configure, build and test the
           debug and the release CPU presets of the platform the gate runs on. ctest runs one test per core at once.
@@ -189,7 +190,7 @@ TOP_LEVEL_BUILD_FILES = frozenset(
 # project with them), and the workflow that check_message_test.py reads. The files: the top-level CMakeLists.txt,
 # pyproject.toml and uv.lock (the same test), and the glossary and AGENTS.md that check_rules_test.py reads as they
 # are (the banned words and the allowed verbs).
-TOOLS_TEST_FOLDERS = ("tools", "cmake", ".github")
+TOOLS_TEST_FOLDERS = ("tools", "cmake", ".github", "reference")
 TOOLS_TEST_INPUTS = frozenset({"CMakeLists.txt", "pyproject.toml", "uv.lock", "AGENTS.md", "docs/glossary.md"})
 # The build folder keeps, after a successful Conan install and configure, a hash of everything those two read; a quick
 # run that finds the same hash does neither. CMake writes the list of test programs next to it (see
@@ -763,12 +764,18 @@ class Gate:
         return not any(affects_tools_tests(path) for path in changed)
 
     def tools_test_commands(self, tools: Path) -> list[list[str]]:
-        """One pytest command for each test file of tools/, so they can run at once. With no test file found it is one
+        """One pytest command for each test file of tools/, then one for each test file found at any depth under
+        reference/ when that folder exists, so they can run at once. With no test file found in tools/ it is one
         command for the whole folder, as before."""
         files = sorted({*tools.glob("*_test.py"), *tools.glob("test_*.py")})
-        if not files:
-            return [[sys.executable, "-m", "pytest", "-q", str(tools)]]
-        return [[sys.executable, "-m", "pytest", "-q", str(file)] for file in files]
+        commands = [[sys.executable, "-m", "pytest", "-q", str(file)] for file in files]
+        if not commands:
+            commands = [[sys.executable, "-m", "pytest", "-q", str(tools)]]
+        reference = self.repo_root / "reference"
+        if reference.is_dir():
+            reference_files = sorted({*reference.rglob("*_test.py"), *reference.rglob("test_*.py")})
+            commands += [[sys.executable, "-m", "pytest", "-q", str(file)] for file in reference_files]
+        return commands
 
     def check_rules(self, lists_doubtful_lines: bool = False, skips_unchanged_tools_tests: bool = False) -> Outcome:
         tools = self.repo_root / "tools"
