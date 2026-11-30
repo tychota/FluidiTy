@@ -802,7 +802,7 @@ WriteParticleGroups(ParticlesTry& loaded, const grid::GridPiece& piece, const Pa
     return std::unexpected(inside.error());
   }
 
-  // Step 3: before any array is written, so a piece that does not fit leaves the loaded try as it was.
+  // Step 3: before any array is written, so a piece that does not fit leaves the arrays of the loaded try as they were.
   const std::expected<std::vector<std::vector<std::uint64_t>>, ParticlesFailure> group_begins =
       ComputeLoadedGroupBegins(loaded_storage, whole_storage, whole_state, map->block_in_whole_grid);
   if (!group_begins.has_value()) {
@@ -852,6 +852,8 @@ WriteParticleGroups(ParticlesTry& loaded, const grid::GridPiece& piece, const Pa
       .block_in_whole_grid = std::move(map->block_in_whole_grid),
       .range_in_piece = piece.range(),
       .range_in_whole_grid = piece.range_in_whole_grid(),
+      .whole_state = &whole_state,
+      .whole_grouping_count = whole_state.grouping_count,
   };
   return map->copies;
 }
@@ -904,6 +906,11 @@ ReadParticleGroups(const ParticlesTry& loaded, grid::CellBlockRange range, Field
   if (const std::expected<void, ParticlesFailure> grouped = CheckWholeIsGrouped(whole_state, loaded_state.grid_version);
       !grouped.has_value()) {
     return std::unexpected(grouped.error());
+  }
+  const bool is_loaded_from_this_grouping = loaded_grid_piece.whole_state == &whole_state
+      && loaded_grid_piece.whole_grouping_count == whole_state.grouping_count;
+  if (!is_loaded_from_this_grouping) {
+    return std::unexpected(ParticlesFailure{.error = ParticlesError::kGroupingStale});
   }
   const std::uint64_t range_end = std::uint64_t{range.first_block} + range.block_count;
   if (range_end > whole_state.block_count) {

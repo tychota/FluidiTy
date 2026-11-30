@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -12,8 +13,10 @@
 #include <utility>
 #include <vector>
 
+#include "fluidity/base/mat3.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
+#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/cell_block_range.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
@@ -42,6 +45,7 @@ constexpr double kCommitTime = 0.25;  // s.
 constexpr Vec3 kMove{.x = 0.125, .y = 0, .z = 0};  // m, exact in binary.
 constexpr grid::CellBlockRange kAllBlocks{.first_block = 0, .block_count = kThreeBlocks};
 constexpr grid::CellBlockRange kMiddleBlock{.first_block = 1, .block_count = 1};
+constexpr grid::CellBlockRange kFirstBlock{.first_block = 0, .block_count = 1};
 
 // Particles of one liquid, on the CPU, with room for the six on three blocks.
 TestParticles BuildLiquidParticles(std::size_t max_particle_count) {
@@ -197,6 +201,183 @@ bool ApplyLiftOfRange(ParticlesTry& particles_try, grid::CellBlockRange range) {
         change->velocity.for_next_step.read[particle] + Vec3{.x = 0, .y = 0, .z = 1};
   }
   return true;
+}
+
+// The nine arrays ReadParticleGroups copies back, in the order of Field.
+constexpr std::array<Field, 9> kReadBackFields = {
+    Field::kPosition,
+    Field::kVelocityForNextStep,
+    Field::kVelocityForThisStep,
+    Field::kFittedVelocityChange,
+    Field::kVolumeRatio,
+    Field::kFlags,
+    Field::kSpringyDeformation,
+    Field::kPermanentVolumeChange,
+    Field::kPlateSide,
+};
+
+void ApplyWordsAppended(const Vec3& value, std::vector<std::uint64_t>& words) {
+  words.push_back(std::bit_cast<std::uint64_t>(value.x));
+  words.push_back(std::bit_cast<std::uint64_t>(value.y));
+  words.push_back(std::bit_cast<std::uint64_t>(value.z));
+}
+
+void ApplyWordsAppended(const Mat3& value, std::vector<std::uint64_t>& words) {
+  for (const double entry :
+       {value.xx, value.xy, value.xz, value.yx, value.yy, value.yz, value.zx, value.zy, value.zz}) {
+    words.push_back(std::bit_cast<std::uint64_t>(entry));
+  }
+}
+
+// The values of `field` for `particle`, as words, compared by field and never by memory. Empty when `fields` holds no
+// such array.
+std::vector<std::uint64_t> ToWordsOf(const ParticleFields& fields, Field field, std::size_t particle) {
+  std::vector<std::uint64_t> words;
+  switch (field) {
+    case Field::kPosition:
+      ApplyWordsAppended(fields.position[particle], words);
+      break;
+    case Field::kVelocityForNextStep:
+      ApplyWordsAppended(fields.velocity.for_next_step[particle], words);
+      break;
+    case Field::kVelocityForThisStep:
+      if (fields.velocity.for_this_step != nullptr) {
+        ApplyWordsAppended(fields.velocity.for_this_step[particle], words);
+      }
+      break;
+    case Field::kFittedVelocityChange:
+      if (fields.fitted_velocity_change != nullptr) {
+        ApplyWordsAppended(fields.fitted_velocity_change[particle], words);
+      }
+      break;
+    case Field::kVolumeRatio:
+      if (fields.volume_ratio != nullptr) {
+        words.push_back(std::bit_cast<std::uint64_t>(fields.volume_ratio[particle]));
+      }
+      break;
+    case Field::kFlags:
+      if (fields.flags != nullptr) {
+        words.push_back(fields.flags[particle]);
+      }
+      break;
+    case Field::kSpringyDeformation:
+      if (fields.springy_deformation != nullptr) {
+        ApplyWordsAppended(fields.springy_deformation[particle], words);
+      }
+      break;
+    case Field::kPermanentVolumeChange:
+      if (fields.permanent_volume_change != nullptr) {
+        words.push_back(std::bit_cast<std::uint64_t>(fields.permanent_volume_change[particle]));
+      }
+      break;
+    case Field::kPlateSide:
+      if (fields.plate_side != nullptr) {
+        words.push_back(fields.plate_side[particle].plate_id);
+        words.push_back(static_cast<std::uint64_t>(fields.plate_side[particle].side));
+      }
+      break;
+    default:
+      break;
+  }
+  return words;
+}
+
+// Changes the values of `field` of every particle of `range` of one material in a loaded try. Every changed value
+// differs from the old one in its bits, except for the velocity for this step, which has no old value.
+bool ApplyChangeOfField(ParticlesTry& particles_try, std::size_t material, grid::CellBlockRange range, Field field) {
+  const std::expected<ParticleFields, ParticlesFailure> fields = BuildFieldsToRead(particles_try, material, range);
+  const std::expected<ParticleFieldsToChange, ParticlesFailure> change =
+      BuildFieldsToChange(particles_try, material, range, ToFieldList({field}));
+  if (!fields.has_value() || !change.has_value()) {
+    return false;
+  }
+  constexpr Vec3 kShift{.x = 0.5, .y = 0.25, .z = 0.125};  // Exact in binary.
+  for (std::uint64_t particle = fields->group_begin[0]; particle < fields->group_begin[range.block_count]; ++particle) {
+    switch (field) {
+      case Field::kPosition:
+        change->position.write[particle] = change->position.read[particle] + kShift;
+        break;
+      case Field::kVelocityForNextStep:
+        change->velocity.for_next_step.write[particle] = change->velocity.for_next_step.read[particle] + kShift;
+        break;
+      case Field::kVelocityForThisStep:
+        // The loaded try holds no value for this array, since the whole try wrote none: there is nothing to read.
+        change->velocity.for_this_step.write[particle] = {.x = static_cast<double>(particle), .y = 0.5, .z = 0.25};
+        break;
+      case Field::kFittedVelocityChange: {
+        Mat3 changed = change->fitted_velocity_change.read[particle];
+        changed.xx += 0.5;
+        changed.zz += 0.25;
+        change->fitted_velocity_change.write[particle] = changed;
+        break;
+      }
+      case Field::kVolumeRatio:
+        change->volume_ratio.write[particle] = change->volume_ratio.read[particle] + 0.5;
+        break;
+      case Field::kFlags:
+        change->flags.write[particle] = static_cast<std::uint8_t>(change->flags.read[particle] ^ 3U);
+        break;
+      case Field::kSpringyDeformation: {
+        Mat3 changed = change->springy_deformation.read[particle];
+        changed.xx += 0.5;
+        changed.zz += 0.25;
+        change->springy_deformation.write[particle] = changed;
+        break;
+      }
+      case Field::kPermanentVolumeChange:
+        change->permanent_volume_change.write[particle] = change->permanent_volume_change.read[particle] + 0.5;
+        break;
+      case Field::kPlateSide: {
+        contact::PlateSide changed = change->plate_side.read[particle];
+        changed.plate_id += 7;
+        change->plate_side.write[particle] = changed;
+        break;
+      }
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
+// The values of `field` of every particle of one material, one word vector for each particle.
+std::vector<std::vector<std::uint64_t>> BuildWordsOfAll(const ParticleFields& fields, Field field) {
+  std::vector<std::vector<std::uint64_t>> collected;
+  collected.reserve(fields.particle_count);
+  for (std::size_t particle = 0; particle < fields.particle_count; ++particle) {
+    collected.push_back(ToWordsOf(fields, field, particle));
+  }
+  return collected;
+}
+
+// The materials of BuildSixMaterials that carry `field`, found by asking BuildFieldsToChange for it.
+std::vector<MaterialParticlesSettings> FindMaterialsCarrying(Field field) {
+  std::vector<MaterialParticlesSettings> carrying;
+  std::expected<grid::TestGrid, grid::GridFailure> built_grid = BuildThreeBlockGrid(kVersion, RunOn::kCpu);
+  const std::array<MaterialParticlesSettings, 6> materials = BuildSixMaterials();
+  std::expected<TestParticles, ParticlesFailure> particles =
+      BuildTestParticles(materials, kMaxAddedPerTry, kTestGridCellBlocks);
+  EXPECT_TRUE(built_grid.has_value() && particles.has_value());
+  if (!built_grid.has_value() || !particles.has_value()) {
+    return carrying;
+  }
+  // BuildFieldsToChange asks for a grouped try, so the particles hold some.
+  const bool is_added = ApplyAddOfEveryMaterial(particles->particles, built_grid->grid, kMaxAddedPerTry).has_value();
+  EXPECT_TRUE(is_added);
+  if (!is_added) {
+    return carrying;
+  }
+  std::expected<ParticlesTry, ParticlesFailure> particles_try = BuildTry(particles->particles);
+  EXPECT_TRUE(particles_try.has_value());
+  if (!particles_try.has_value()) {
+    return carrying;
+  }
+  for (std::size_t material = 0; material < materials.size(); ++material) {
+    if (BuildFieldsToChange(*particles_try, material, kAllBlocks, ToFieldList({field})).has_value()) {
+      carrying.push_back(materials[material]);
+    }
+  }
+  return carrying;
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
@@ -628,6 +809,148 @@ TEST(ReadParticleGroups, LoadedTryRegrouped_IsGroupingStale) {
 
   const std::expected<void, ParticlesFailure> read =
       ReadParticleGroups(*loaded_try, holder.piece->range_in_whole_grid(), ToFieldList({Field::kPosition}), *whole_try);
+
+  ASSERT_FALSE(read.has_value());
+  EXPECT_EQ(read.error().error, ParticlesError::kGroupingStale);
+}
+
+// For each array, the materials that carry it go through Write, a change of that array in the loaded range, and Read.
+// ReadParticleGroups names one list for every material, so a material that lacks the array takes no part in its round.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ParticleGroups, RoundTrip_SameBytes) {
+  std::expected<grid::TestGrid, grid::GridFailure> built_grid = BuildThreeBlockGrid(kVersion, RunOn::kCpu);
+  ASSERT_TRUE(built_grid.has_value());
+  constexpr std::size_t kCountEach = 12;
+  std::size_t carried_pairs = 0;
+  std::size_t changed_particles = 0;
+  for (const Field field : kReadBackFields) {
+    const std::vector<MaterialParticlesSettings> materials = FindMaterialsCarrying(field);
+    ASSERT_FALSE(materials.empty()) << "field " << static_cast<int>(field);
+    carried_pairs += materials.size();
+    std::expected<TestParticles, ParticlesFailure> whole =
+        BuildTestParticles(materials, kCountEach, kTestGridCellBlocks);
+    std::expected<TestParticles, ParticlesFailure> loaded =
+        BuildTestParticles(materials, kCountEach, kTestGridCellBlocks);
+    ASSERT_TRUE(whole.has_value());
+    ASSERT_TRUE(loaded.has_value());
+    ASSERT_TRUE(ApplyAddOfEveryMaterial(whole->particles, built_grid->grid, kCountEach).has_value());
+    std::expected<ParticlesTry, ParticlesFailure> whole_try = BuildTry(whole->particles);
+    std::expected<ParticlesTry, ParticlesFailure> loaded_try = BuildTry(loaded->particles);
+    ASSERT_TRUE(whole_try.has_value());
+    ASSERT_TRUE(loaded_try.has_value());
+    PieceHolder holder;
+    // The drawn positions all lie in block 0, so that block is the range and blocks 1 and 2 are its border.
+    const std::array<grid::CellBlockIndex, 2> border = {
+        grid::CellBlockIndex{.value = 1},
+        grid::CellBlockIndex{.value = 2},
+    };
+    ASSERT_TRUE(ApplyPiece(holder, built_grid->grid, kFirstBlock, border));
+    ASSERT_TRUE(WriteParticleGroups(*loaded_try, *holder.piece, *whole_try).has_value());
+    std::vector<std::vector<std::vector<std::vector<std::uint64_t>>>> before_by_material;
+    for (std::size_t material = 0; material < materials.size(); ++material) {
+      ASSERT_TRUE(ApplyChangeOfField(*loaded_try, material, holder.piece->range(), field));
+      const std::expected<ParticleFields, ParticlesFailure> whole_fields =
+          BuildFieldsToRead(*whole_try, material, kAllBlocks);
+      ASSERT_TRUE(whole_fields.has_value());
+      std::vector<std::vector<std::vector<std::uint64_t>>>& before = before_by_material.emplace_back();
+      for (const Field other : kReadBackFields) {
+        before.push_back(BuildWordsOfAll(*whole_fields, other));
+      }
+    }
+
+    ASSERT_TRUE(ReadParticleGroups(*loaded_try, holder.piece->range_in_whole_grid(), ToFieldList({field}), *whole_try)
+                    .has_value());
+
+    for (std::size_t material = 0; material < materials.size(); ++material) {
+      const std::expected<ParticleFields, ParticlesFailure> whole_fields =
+          BuildFieldsToRead(*whole_try, material, kAllBlocks);
+      const std::expected<ParticleFields, ParticlesFailure> loaded_fields =
+          BuildFieldsToRead(*loaded_try, material, kAllBlocks);
+      const std::expected<ParticleFields, ParticlesFailure> whole_range_fields =
+          BuildFieldsToRead(*whole_try, material, kFirstBlock);
+      const std::expected<ParticleFields, ParticlesFailure> loaded_range_fields =
+          BuildFieldsToRead(*loaded_try, material, kFirstBlock);
+      ASSERT_TRUE(whole_fields.has_value() && loaded_fields.has_value());
+      ASSERT_TRUE(whole_range_fields.has_value() && loaded_range_fields.has_value());
+      ASSERT_EQ(whole_fields->particle_count, loaded_fields->particle_count);
+      const std::uint64_t range_begin = whole_fields->group_begin[kFirstBlock.first_block];
+      const std::uint64_t range_end = whole_fields->group_begin[kFirstBlock.first_block + 1];
+      ASSERT_EQ(loaded_fields->group_begin[kFirstBlock.first_block], range_begin);
+      ASSERT_EQ(loaded_fields->group_begin[kFirstBlock.first_block + 1], range_end);
+      changed_particles += range_end - range_begin;
+      for (std::size_t particle = range_begin; particle < range_end; ++particle) {
+        EXPECT_EQ(ToWordsOf(*whole_range_fields, field, particle), ToWordsOf(*loaded_range_fields, field, particle))
+            << "field " << static_cast<int>(field) << " material " << material << " particle " << particle;
+      }
+      for (std::size_t other_index = 0; other_index < kReadBackFields.size(); ++other_index) {
+        const Field other = kReadBackFields[other_index];
+        if (other == Field::kVelocityForThisStep) {
+          continue;  // Null outside the blocks a stage wrote: compared above for the range.
+        }
+        for (std::size_t particle = 0; particle < whole_fields->particle_count; ++particle) {
+          const bool is_copied = other == field && particle >= range_begin && particle < range_end;
+          const std::vector<std::uint64_t> expected = is_copied ? ToWordsOf(*loaded_fields, other, particle)
+                                                                : before_by_material[material][other_index][particle];
+          if (is_copied) {
+            EXPECT_NE(expected, before_by_material[material][other_index][particle]) << "the change changed nothing";
+          }
+          EXPECT_EQ(ToWordsOf(*whole_fields, other, particle), expected)
+              << "field " << static_cast<int>(field) << " read " << static_cast<int>(other) << " material " << material
+              << " particle " << particle;
+        }
+      }
+    }
+  }
+  EXPECT_EQ(carried_pairs > kReadBackFields.size(), true);
+  EXPECT_GT(changed_particles, 0U);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ReadParticleGroups, WholeRegroupedWithSameCounts_IsGroupingStale) {
+  std::optional<SixOnThreeBlocks> six = BuildSix(kMaxParticleCount);
+  ASSERT_TRUE(six.has_value());
+  std::expected<ParticlesTry, ParticlesFailure> whole_try = BuildTry(six->whole.particles);
+  std::expected<ParticlesTry, ParticlesFailure> loaded_try = BuildTry(six->loaded.particles);
+  ASSERT_TRUE(whole_try.has_value());
+  ASSERT_TRUE(loaded_try.has_value());
+  PieceHolder holder;
+  ASSERT_TRUE(ApplyPieceWithBorder(holder, six->built_grid.grid, kMiddleBlock));
+  ASSERT_TRUE(WriteParticleGroups(*loaded_try, *holder.piece, *whole_try).has_value());
+  const std::expected<void, ParticlesFailure> first_read =
+      ReadParticleGroups(*loaded_try, holder.piece->range_in_whole_grid(), ToFieldList({Field::kPosition}), *whole_try);
+  ASSERT_TRUE(first_read.has_value());
+  // No particle moved, so every block keeps its count, but the groups of the whole try are made again.
+  ASSERT_TRUE(GroupParticlesByBlock(*whole_try, six->built_grid.grid).has_value());
+
+  const std::expected<void, ParticlesFailure> read =
+      ReadParticleGroups(*loaded_try, holder.piece->range_in_whole_grid(), ToFieldList({Field::kPosition}), *whole_try);
+
+  ASSERT_FALSE(read.has_value());
+  EXPECT_EQ(read.error().error, ParticlesError::kGroupingStale);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ReadParticleGroups, AnotherWholeTryOfTheSameShape_IsGroupingStale) {
+  std::optional<SixOnThreeBlocks> six = BuildSix(kMaxParticleCount);
+  ASSERT_TRUE(six.has_value());
+  std::expected<ParticlesTry, ParticlesFailure> whole_try = BuildTry(six->whole.particles);
+  TestParticles other_whole = BuildLiquidParticles(kMaxParticleCount);
+  ASSERT_TRUE(ApplyCommitOfSixOnThreeBlocks(other_whole.particles, six->built_grid.grid));
+  std::expected<ParticlesTry, ParticlesFailure> other_whole_try = BuildTry(other_whole.particles);
+  std::expected<ParticlesTry, ParticlesFailure> loaded_try = BuildTry(six->loaded.particles);
+  ASSERT_TRUE(whole_try.has_value());
+  ASSERT_TRUE(other_whole_try.has_value());
+  ASSERT_TRUE(loaded_try.has_value());
+  PieceHolder holder;
+  ASSERT_TRUE(ApplyPieceWithBorder(holder, six->built_grid.grid, kMiddleBlock));
+  ASSERT_TRUE(WriteParticleGroups(*loaded_try, *holder.piece, *whole_try).has_value());
+
+  const std::expected<void, ParticlesFailure> read = ReadParticleGroups(
+      *loaded_try,
+      holder.piece->range_in_whole_grid(),
+      ToFieldList({Field::kPosition}),
+      *other_whole_try
+  );
 
   ASSERT_FALSE(read.has_value());
   EXPECT_EQ(read.error().error, ParticlesError::kGroupingStale);

@@ -171,13 +171,20 @@ struct MaterialTryState {
   bool has_written_marks = false;
 };
 
+struct ParticlesTryState;
+
 // What WriteParticleGroups loaded into a try: where each loaded block came from, and the range the batch owns. Kept in
 // the try, since only the CPU code of the module reads it.
 struct LoadedGridPiece {
-  // The loaded block origin: for each block of the piece, in the piece's block order, its index in the whole grid.
+  // The piece map: for each block of the piece, in the piece's block order, its index in the whole grid.
   std::vector<grid::CellBlockIndex> block_in_whole_grid;
   grid::CellBlockRange range_in_piece{};  // The range as a run of the piece's blocks.
   grid::CellBlockRange range_in_whole_grid{};  // The same blocks as indexes of the whole grid.
+  // The state of the whole try that was loaded from, and its grouping_count then. ReadParticleGroups compares them
+  // with the whole try it is given: a different try, or a regroup in between, leaves the loaded particles in other
+  // places. Only compared, never read through.
+  const ParticlesTryState* whole_state = nullptr;
+  std::uint64_t whole_grouping_count = 0;
 };
 
 // What a try holds. The committed values are in the ParticlesStorage and change only at a commit.
@@ -187,6 +194,9 @@ struct ParticlesTryState {
   std::uint32_t block_count = 0;  // Blocks of the try's grouping: the committed one until the try groups.
   grid::GridVersion grid_version{.value = 0};  // The grid version of that grouping.
   bool has_grouped = false;  // GroupParticlesByBlock ran in this try.
+  // How many times GroupParticlesByBlock succeeded in this try. A regroup can move particles inside a block and keep
+  // every block count, so this is what tells a copy of the try's groups from the groups it holds now.
+  std::uint64_t grouping_count = 0;
   // One byte for each block of the try's grouping: 1 when AdjustParticleCount adjusted the block since the last
   // grouping, else 0. Each successful grouping sets every byte to 0. Empty until the try groups.
   std::vector<std::uint8_t> is_block_adjusted;

@@ -83,9 +83,8 @@ struct WriteParticleGroupsResult {
 //   at least the piece's particles.
 // Fails: kBadInput          the two tries are the same, belong to the same Particles, or `whole` is on the GPU
 //        kGroupingStale     `whole` has waiting particles or removal marks (material_index, magnitude their number),
-//        its
-//                           grouping was made for another grid version than piece.grid().version(), or the piece map
-//                           names a block that its grouping does not have (magnitude the block index)
+//                           its grouping was made for another grid version than piece.grid().version(), or the piece
+//                           map names a block that its grouping does not have (magnitude the block index)
 //        kTooManyParticles  the piece holds more particles of a material than `loaded` can (material_index, magnitude
 //                           the count), or it has more blocks than `loaded` has room for (magnitude the block count)
 //        kWrongFields       the two tries do not carry the same arrays, or hold another number of materials or another
@@ -108,7 +107,8 @@ WriteParticleGroups(ParticlesTry& loaded, const grid::GridPiece& piece, const Pa
 //   `range`, then the fields, for every material. 4 checks that the blocks of the range hold the same number of
 //   particles in `loaded` and in `whole`, block by block. 5 copies each named array of each material with one
 //   ReadBuffer of the range's particles into the try buffer of `whole`: particle i of loaded block b of the range
-//   goes to particle group_begin_whole[range.first_block + b - range_in_piece.first_block] + i of the whole try.
+//   goes to particle group_begin_whole[range.first_block + b - range_in_piece.first_block]
+//   + (i - group_begin_loaded[b]) of the whole try.
 //   6 sets the written marks of the range's blocks and the arrays' bits in the try's record, so the first copy of an
 //   array points the whole try at its try buffer, and the newest value of every other block stays where it was.
 //   Nothing in the loaded try changes.
@@ -122,8 +122,9 @@ WriteParticleGroups(ParticlesTry& loaded, const grid::GridPiece& piece, const Pa
 //                           `range` is not the range of the piece last written (magnitude range.first_block)
 //        kGroupingStale     `loaded` was not written by a successful WriteParticleGroups, was regrouped since, or has
 //                           waiting particles or removal marks (material_index, magnitude their number); or `whole` has
-//                           waiting particles, removal marks or another grid version than the piece, or its blocks of
-//                           the range no longer hold the particles that were loaded
+//                           waiting particles, removal marks or another grid version than the piece, or it is not the
+//                           try, in the grouping, that was loaded from, or its blocks of the range hold another
+//                           particle count
 //        kWrongFields       `fields` names kMass, kMergeWaitPasses, a bit that is no Field, or an array that a
 //                           material does not carry (material_index, magnitude the value of the first such Field in bit
 //                           order); or the two tries do not carry the same arrays
