@@ -95,6 +95,7 @@ fluidity_add_test_library(
   SOURCES
   testing/particles_support.cc
   testing/grouping_reference.cc
+  testing/loaded_groups_reference.cc
   testing/snapshot_support.cc
   testing/count_rule_reference.cc
   testing/count_rule_cases.cc
@@ -127,6 +128,12 @@ fluidity_add_test(
 
 fluidity_add_test(
   grouping_reference_test SOURCES testing/grouping_reference.test.cc LABEL cpu LINKS fluidity_particles_test_support
+)
+fluidity_add_test(
+  loaded_groups_reference_test
+  SOURCES testing/loaded_groups_reference.test.cc
+  LABEL cpu
+  LINKS fluidity_particles_test_support
 )
 fluidity_add_test(newest_values_model_test SOURCES testing/newest_values_model.test.cc LABEL cpu)
 
