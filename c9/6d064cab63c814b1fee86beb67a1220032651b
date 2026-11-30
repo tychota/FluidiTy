@@ -1,0 +1,43 @@
+src/fluidity/transfer/CMakeLists.txt
+  s_57b17a821364a4::t_0f71ce866c63dc 2-3,5-7,9-11,17,21-27
+src/fluidity/transfer/cells_from_particles.h
+  s_57b17a821364a4::t_5dd9302e21db59 1-47
+src/fluidity/transfer/face_value_types.h
+  s_57b17a821364a4::t_26625e6949d180 1-62
+src/fluidity/transfer/grid_at_particle.h
+  s_57b17a821364a4::t_62a429b5285eed 1-53
+src/fluidity/transfer/grid_from_particles.h
+  s_57b17a821364a4::t_157f62a1dbdb15 1-48
+src/fluidity/transfer/grid_snapshot.h
+  s_57b17a821364a4::t_d1de66c6ac5f92 1-62
+src/fluidity/transfer/on_processor_views.h
+  s_57b17a821364a4::t_8cbb2d12bb37cb 1-48
+src/fluidity/transfer/on_processor_views.shared.gpu_compile.test.cu
+  s_57b17a821364a4::t_fa08372fab971c 1-57
+src/fluidity/transfer/solids_at_faces.h
+  s_57b17a821364a4::t_792e5e342ed06f 1-42
+src/fluidity/transfer/transfer_arrays.h
+  s_57b17a821364a4::t_e034581e220f99 1-102
+src/fluidity/transfer/transfer_arrays.no_gpu.test.cc
+  s_57b17a821364a4::t_fcebdbd4f155c2 1-43
+src/fluidity/transfer/transfer_arrays.test.cc
+  s_57b17a821364a4::t_9c0ad4fe29fb2e 1-275
+src/fluidity/transfer/transfer_arrays_cpu.cc
+  s_57b17a821364a4::t_a531861bd48f4d 1-230
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c96d064cab63c814b1fee86beb67a1220032651b",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}

@@ -1,0 +1,21 @@
+src/fluidity/transfer/transfer_arrays.h
+  s_57b17a821364a4::t_b160160d13760a 6-12,48,77
+src/fluidity/transfer/transfer_arrays_cpu.cc
+  s_57b17a821364a4::t_7d19b86d80809f 134
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ac29bf5ad69ae912d021b208734b0411f6e92ef4",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
