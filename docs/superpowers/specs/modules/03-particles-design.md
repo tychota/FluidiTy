@@ -235,7 +235,7 @@ struct MaterialParticlesSettings {
 struct ParticlesSettings {
   std::span<const MaterialParticlesSettings> materials;  // material_index is the position in this list.
   std::size_t max_added_per_try = 0;                     // Limit on particles waiting to be grouped in.
-  // Sizes group_begin, cell_begin, written marks and loaded block origin: the grid's
+  // Sizes group_begin, cell_begin and written marks: the grid's
   // GridSettings::max_cell_blocks (for a loaded try, the batch plan's max_loaded_blocks). Zero: kBadInput.
   // A grid with more blocks is kTooManyParticles at grouping, magnitude = block count.
   std::uint32_t max_cell_blocks = 0;
@@ -286,7 +286,7 @@ class Particles {
 std::expected<Particles, ParticlesFailure> BuildParticles(const ParticlesSettings& settings, RunMemory& run_memory);
 // Not inside a try. max_particle_counts: one per material, each at least the current count; max_cell_blocks: at least
 // the current value (so at least the committed grouping's block count). Builds the arrays and the per-block tables
-// (group_begin, cell_begin, written marks, loaded block origin) again at the new limits as pieces of run_memory, the
+// (group_begin, cell_begin, written marks) again at the new limits as pieces of run_memory, the
 // new block step::ApplyLimits reserved for the whole new plan, copies the committed values, and only then replaces the
 // old arrays. The old arrays free nothing (their block is freed whole by the step). Time, versions, grid version,
 // next_particle_id, counts and the committed grouping are kept; the arrays of a try, the working buffers and the
@@ -720,7 +720,7 @@ std::expected<Particles, ParticlesFailure> BuildParticlesFromSnapshot(const Part
 enum class ParticlesArray : std::uint8_t {
   kId, kPosition, kPositionWhenGrouped, kVelocityForNextStep, kFittedVelocityChange, kMass, kRestVolume, kVolumeRatio,
   kFlags, kSizeLevel, kMergeWaitPasses, kIngredientFractions, kSpringyDeformation, kPermanentVolumeChange, kPlateSide,
-  kGroupBegin, kCellBegin, kVelocityForThisStep, kRemovalMarks, kWrittenMarks, kLoadedBlockOrigin, kGroupingKeys,
+  kGroupBegin, kCellBegin, kVelocityForThisStep, kRemovalMarks, kWrittenMarks, kGroupingKeys,
   kFirstOrder, kSecondOrder, kRegroupWorkingArray, kCountRuleCounts, kCountRuleCellCounts, kOrderBuffers, kSumBuffers,
   kLowestFailingId, kRunOnFailure, kCountRuleStatuses, kCountRuleBlockItems, kCountRuleEnergyChange,
   kCountRuleEnergyLost,
@@ -1306,13 +1306,12 @@ These fix what 5.3 to 5.10 leave open. Every task follows them.
    `size_level` 1, `merge_wait_passes` 1 (count rule), and when carried `ingredient_fractions` 8 N,
    `springy_deformation` 72, `permanent_volume_change` 8, `plate_side` 8; `group_begin` 8 (`max_cell_blocks + 1`
    items) and `cell_begin` 4 (`max_cell_blocks * 64`). `copies = 1`, `kOneStepTry`: `velocity.for_this_step` 24 and
-   removal marks 1 (`max_particle_count`); written marks 2 and loaded block origin 4 (`max_cell_blocks`; the loaded
-   block origin buffer is allocated and counted, and nothing reads it). `copies = 1`: grouping keys 8 and two orders
-   of 4 (`max_particle_count + max_added_per_try`), the regroup working array 8 (`max_particle_count`), the waiting
-   list (`max_added_per_try` items of every carried array but `position_when_grouped`; entries `"particles: waiting
-   list: ..."`), and, for a material that may be split and merged, on both processors, two entries named
-   `"particles: count rule counts"`: the counts of the particles 4 (`max_particle_count`) and of the cell places 4
-   (`max_cell_blocks * 64`).
+   removal marks 1 (`max_particle_count`); written marks 2 (`max_cell_blocks`). `copies = 1`: grouping keys 8 and two
+   orders of 4 (`max_particle_count + max_added_per_try`), the regroup working array 8 (`max_particle_count`), the
+   waiting list (`max_added_per_try` items of every carried array but `position_when_grouped`; entries
+   `"particles: waiting list: ..."`), and, for a material that may be split and merged, on both processors, two
+   entries named `"particles: count rule counts"`: the counts of the particles 4 (`max_particle_count`) and of the
+   cell places 4 (`max_cell_blocks * 64`).
    Once per `Particles`, `copies = 1`: `"particles: order buffers"` and `"particles: sum buffers"`, one entry each,
    with `given_count` = their bytes and `bytes_each = 1` (the base contract's `bytes_each` is 32-bit); the bytes are
    `bytes_per_item x items + fixed_bytes` of `ComputeOrderBuffersSize` / `ComputeSumBuffersSize`, with order buffer
@@ -1325,8 +1324,8 @@ These fix what 5.3 to 5.10 leave open. Every task follows them.
    (`BuildParticlesArrayPlan`) walks a material's arrays for both `BuildParticles` and the estimate, so they cannot
    drift. The per-block byte "adjusted since the last grouping" (5.6) is a host `std::vector`, not an entry.
    One liquid that may be split and merged is 411 B per particle on both processors (407 B of arrays and 4 B of
-   counts); 171 B per waiting liquid particle (155 B of waiting list and 16 B of grouping keys and orders); 534 B per
-   cell block (2 x (8 + 256) + 6; the extra `group_begin` item is 16 B once) plus 280 B for each such material (256 B of
+   counts); 171 B per waiting liquid particle (155 B of waiting list and 16 B of grouping keys and orders); 530 B per
+   cell block (2 x (8 + 256) + 2; the extra `group_begin` item is 16 B once) plus 280 B for each such material (256 B of
    cell place counts, 8 B of new particles of the block, 2 x 8 B of energy partials).
 9. **Test fixtures and random values.** Tests draw values with `SplitMix64` (seed 20261114, doubles as
    `(x >> 11) * 0x1p-53`), never a `<random>` distribution, which differs between standard libraries.
@@ -1402,15 +1401,14 @@ copied to the CPU between stages; other modules' `.cu` files receive `ParticleFi
 | `cell_begin` | 256 per cell block per material (4 x 64) | 2 | all | committed + try |
 | waiting list | one buffer of every carried array | 1 | `max_added_per_try` items | working buffers |
 | written marks | 2 per cell block per material (a `FieldList`) | 1 | all | try only |
-| loaded block origin | 4 per loaded cell block (allocated and counted; nothing reads it) | 1 | loaded particles of a batched run | try only |
 | count rule counts, two entries `"particles: count rule counts"` | 4 per particle, 4 per cell place | 1 | count rule `kMayBeSplitAndMerged`, both processors | working buffers |
 | count rule records, once: statuses, new particles of block, energy change and lost of block | 200 per material; 8 per block per material; 8 + 8 per block | 1 | when a material may be split and merged | working buffers |
 
 Per particle, at `max_particle_count`: one liquid that may be split and merged 411 B on both processors (407 B of
 arrays, 5.11 item 8, and 4 B of counts); mixture of N: + 16 N; snow 565 B and springy solid with side 565 B (no
-counts); gas markers 411 B; per waiting liquid particle 171 B; per cell block 534 B, and for each material that may be
+counts); gas markers 411 B; per waiting liquid particle 171 B; per cell block 530 B, and for each material that may be
 split and merged 280 B more (256 B of cell place counts, 8 B of new particles of the block and 2 x 8 B of energy
-partials), so 814 B for one liquid. A batched run counts these entries twice: once for the
+partials), so 810 B for one liquid. A batched run counts these entries twice: once for the
 whole particles in CPU memory at `max_particle_count`, once for the loaded particles on the GPU at the batch plan's
 loaded limit (the run's processor; in a CPU run with `max_loaded_blocks > 0` both are CPU memory and the copies are CPU
 to CPU, counted the same). This is the placement rule of `plan-decisions.md` "Buffers in batched runs" applied to
@@ -1510,7 +1508,7 @@ unless stated; "rel" means relative to the largest term of the sum. Every test g
 | `ComputeAmounts, AnyRangeCut_SameBytes` | `ComputeAmountsPerBlock` over 1-block ranges, tree-summed, against `ComputeAmounts` over all blocks | identical | bytes |
 | `CheckParticles, OnTry_SeesNewestValues` | NaN written into one try array | `kBadInput` on the try; the committed check passes | exact |
 | `BuildParticles, LiquidOnly_AllocatesNoExtraArrays` | one liquid | extra pointers null; bytes equal `BuildParticlesMemoryEstimate` | exact |
-| `BuildParticlesMemoryEstimate, LiquidWithSnow_MatchTheDesignEntries` | a liquid that may be split and merged and a snow material, on `kCpu` and `kGpu` | 411 B and 565 B per particle, 171 B per waiting liquid particle, 534 B + 280 B per block for a liquid (256 B of cell place counts, 8 B of new particles of the block, 2 x 8 B of energy partials), order and sum buffer items as 5.11 item 8 with `given_count` = bytes, the four once-only count rule records | exact |
+| `BuildParticlesMemoryEstimate, LiquidWithSnow_MatchTheDesignEntries` | a liquid that may be split and merged and a snow material, on `kCpu` and `kGpu` | 411 B and 565 B per particle, 171 B per waiting liquid particle, 530 B + 280 B per block for a liquid (256 B of cell place counts, 8 B of new particles of the block, 2 x 8 B of energy partials), order and sum buffer items as 5.11 item 8 with `given_count` = bytes, the four once-only count rule records; 64 entries in all | exact |
 | `BuildCountRuleStackEstimate, OnCpu_CountsNothing` / on the GPU (label `gpu`) | `RunOn::kCpu` / `RunOn::kGpu` | no bytes / `kDriverStack` entry, `kCountRuleStackBytes` pinned at 2,112 | exact |
 | `BuildParticlesMemoryEstimate, EveryMaterialKind_MatchesAllocation` | the six layouts of 5.1 | sum of entries equals bytes allocated | exact |
 | `ReadSnapshot` then `BuildParticlesFromSnapshot` | all kinds | equal snapshots | bytes |

@@ -136,6 +136,10 @@ A design must no longer say "until the owner answers".
 - From render output: one export name per ingredient in the ingredient table (used for `share_<name>`).
 - From batches: `InternalForceBudget` is summed per block.
 - Materials question 6 (recommended): one surface tension against air per scene, else `kSurfaceTensionsDiffer`.
+- Ruling 11 (step stage 4, fix round 3): `ComputeInternalForces` takes a block list that may include border blocks
+  (the step passes the range plus stage 4's touching border); each particle's result depends on that particle alone,
+  and the border values are thrown away. `ComputeParticleFriction` stays on the range. (Materials 3.1 comment and
+  the "Cell blocks and border" rule say so.)
 
 ## 08 Solids
 
@@ -222,6 +226,19 @@ A design must no longer say "until the owner answers".
   for the resized grid; `ComputeStepDuration` includes grid-only face speeds; ranges are built from the try
   grid after stage 2; a `run_stages` callback; the batched `BuildSimulation` layout; a `StepArray` table
   generated from the memory estimate entries; `max_blocks_per_batch` from `BuildBatchPlan`.
+- From cell resize and batches, particle border rule (2026-11-30; design 3.11, 3.1, 7): `StageTable` declares
+  `particle_fields_written`, `particle_fields_set_idempotently` and `particle_fields_read_in_border`
+  (`std::array<particles::FieldList, kStageCount>`), `kStages` gives their production values (pass 1: stage 3 writes
+  `kPlateSide` idempotently and reads `kPosition`, `kVelocityForNextStep` and `kFittedVelocityChange` in border
+  blocks; stage 4 reads nine fields in border blocks (the
+  six of `ParticlesToGrid`, and `kSpringyDeformation`, `kPermanentVolumeChange`, `kVolumeRatio` for
+  `ComputeInternalForces`); stage 9 reads `kPosition`; stage 16 writes eight fields; stage 20 writes `kPlateSide`;
+  every entry of every stage is exact, the others empty), the arrays cover `run` and `run_whole_grid`,
+  `RejectContext` gains `Stage stage` (set with `module = kBatches`, `kBadInput`; `StepResult::rejected_in` is
+  `kFindSolidSurfaces` then), and the test `kStages, ParticleFieldLists_AreTheProductionValues` is added.
+- Stage 4 (Ruling 11, fix round 3): `materials::ComputeInternalForces` runs over the stage's range plus its touching
+  border (a block list that includes border blocks), not the range alone; `ComputeParticleFriction` stays on the
+  range. New test `TryStep, InternalForceInBorderBlocks_SameFaceSumsAsOnePiece`.
 - Cancel: between stages always; inside a solve through the solve's cancel input.
 - Foundation's `CopyBuffer` and `ReadMemoryAvailable` exist.
 - From contact (plan P19, 2026-11-15; FOR THE OWNER): `kTooCloseToCall/kSqueezedBetweenSolids` is not always

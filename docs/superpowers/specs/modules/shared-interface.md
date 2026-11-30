@@ -86,7 +86,7 @@ Rules the built headers follow:
 - CMake: every target is created through `cmake/fluidity_targets.cmake` (configuring fails, naming the target,
   otherwise): `fluidity_add_test(<name> SOURCES <files...> LABEL <cpu|gpu|no_gpu> [LINKS <targets...>])` and
   `fluidity_add_test_library(<name> SOURCES <files...> [GPU_SOURCES <files...>] [LINKS <targets...>])` for
-  test-only static libraries (a module names its own, such as `fluidity_grid_test_helpers`).
+  test-only static libraries (a module names its own, such as `fluidity_grid_testing`).
 
 ### `base/cpu_and_gpu.h`, `base/cpu_only.h`
 
@@ -538,7 +538,7 @@ passes), `stable_order_steps.h` (the per-thread steps of the GPU order and prefi
 (the fixed inputs of the GPU math check; renamed from `run_on_gpu_check_math.h`). `run_on_call.h` and
 `gpu_launch.cuh` above are meant for every module's GPU halves, as patterns to copy, not for callers.
 
-### Test support (`base/test_support.h`, library `fluidity_base_test_support`; tests only)
+### Test support (`fluidity/base/testing/base_support.h`, library `fluidity_base_testing`; tests only)
 
 ```cpp
 std::uint64_t ToBits(double value);
@@ -567,7 +567,8 @@ std::string FindResultDigestFile();
 ```
 
 A module's own test helpers go into its own library made with `fluidity_add_test_library` (for example
-`fluidity_grid_test_helpers`, `fluidity_step_test_support`), linking `fluidity_base_test_support` when they need it.
+`fluidity_grid_testing`, `fluidity_particles_test_support`, `fluidity_step_test_support`), linking
+`fluidity_base_testing` when they need it.
 
 ## (b) Cross-module names
 
@@ -604,10 +605,10 @@ A module's own test helpers go into its own library made with `fluidity_add_test
 | Particles in a try | `particles::ParticlesTry`, `ParticleFields`, `ParticleFieldsToChange` | particles | `ParticleGroups` |
 | Particle order | by (`CellPlaceIndex` of the containing active cell, id), `group_begin` per block, `cell_begin` per cell place | particles | (cell block, id) |
 | Memory estimate entries of particles | `particles::BuildParticlesMemoryEstimate` | particles | `particles::BuildMemoryEstimate` |
-| A complete neighbourhood | `particles::FindNeighbourhood` with `NeighbourhoodInputs { outside_solid; face_side; }`; the field `is_grid_only_region` is not in the first version (A64, 2026-11-15; it returns with "Deep liquid without particles (later; needs review)") | particles | `grid::FindNeighbourhood`, `can_hold_liquid` |
-| Split, merge, count changes | `SplitParticle`, `MergeParticles`, `AdjustParticleCount` taking `grid_before_resize` and `grid` with their `NeighbourhoodInputs`; called only inside the resize transaction; every liquid cell holds particles of its own `size_level` (eight of level `l + 1` merge into one of level `l` when their cells merge, one splits into eight when its cell splits; drifted particles keep their level and are counted) (A64, 2026-11-15); **every** resize pass also splits a too-large and merges too-small particles of `kMayBeSplitAndMerged` materials (chunks of eight, or two to seven after `kMaxMergeWaitPasses = 16` passes; per-particle `merge_wait_passes`; `AdjustParticleCountResult::{mismatched_particle_count, waiting_particle_count, lone_particle_count, incomplete_split_count, kinetic_energy_change}`; g.11.3) (A67, 2026-11-15) | particles | one-grid forms; "deep liquid needs no particles"; drifted particles keep their level (A64, replaced by A67) |
+| A complete neighbourhood | not built in particles: no `FindNeighbourhood` or `NeighbourhoodInputs` (no file declares them; `AdjustParticleCount` takes no neighbourhood input, A129, A130) (`is_grid_only_region` is not in the first version, A64, 2026-11-15) | particles (not built) | `particles::FindNeighbourhood`, `grid::FindNeighbourhood`, `can_hold_liquid` |
+| Split, merge, count changes | `particles::AdjustParticleCount(ParticlesTry&, const grid::StaggeredGrid&, grid::CellBlockRange)` returning `std::expected<AdjustParticleCountResult, ParticlesFailure>`; the split and merge formulas are `ComputeSplitOffset`, `ComputeMergedFractions` and the others of `split_and_merge_math.h` (no `SplitParticle`, `MergeParticles`); called only inside the resize transaction; every liquid cell holds particles of its own `size_level` (eight of level `l + 1` merge into one of level `l` when their cells merge, one splits into eight when its cell splits; a particle whose level differs from its cell's is counted in `mismatched_particle_count`) (A64, 2026-11-15); **every** resize pass also splits a too-large and merges too-small particles of `kMayBeSplitAndMerged` materials (chunks of eight, or two to seven after `kMaxMergeWaitPasses = 16` passes; per-particle `merge_wait_passes`; `AdjustParticleCountResult::{split_count, merged_group_count, skipped_too_spread_count, kinetic_energy_lost, mismatched_particle_count, waiting_particle_count, lone_particle_count, kinetic_energy_change}`; g.11.3) (A67, 2026-11-15) | particles | `grid_before_resize`, the two-grid forms, `SplitParticle`, `MergeParticles`; "deep liquid needs no particles" (A64, replaced by A67) |
 | Batch copies of particles | `particles::WriteParticleGroups`, `ReadParticleGroups` | particles | |
-| Restart from a snapshot | `particles::BuildParticlesFromSnapshot(const ParticlesSettings&, const ParticlesSnapshot&, const grid::StaggeredGrid&)`; `SnapshotFields { bool all = true; FieldList fields{}; }`, `kOutputSnapshotFields` | particles | two-argument form |
+| Restart from a snapshot | `particles::BuildParticlesFromSnapshot(const ParticlesSettings&, const ParticlesSnapshot&, const grid::StaggeredGrid&, RunMemory&)` returning `std::expected<Particles, ParticlesFailure>`; `SnapshotFields { bool all = true; FieldList fields{}; }`, `kOutputSnapshotFields` | particles | the form without a run memory |
 | A marker no longer needed | `particles::RemoveReason::kMarkerNotNeeded` | particles | |
 | Plate side identity | `contact::PlateSide { plate_id; SolidSide side; }`; on particles `plate_side` | contact, particles | `SideId`, `SolidSideId`, `solid_side` |
 | Domain sides | `contact::DomainSide { kLeft, kRight, kFront, kBack, kBottom, kTop }` | contact | `grid::DomainSide` |
@@ -666,9 +667,9 @@ A module's own test helpers go into its own library made with `fluidity_add_test
 | Step snapshot | `step::SimulationSnapshot` with `std::optional<gas::GasAmountsSnapshot> gas` and the committed `held_velocity_gradient_size`, `merge_ready_step_count` (A63, 2026-11-15); `is_grid_only_region`, `grid_only_current_volume`, `grid_only_ingredient_volume` are not in the first version (A64, 2026-11-15) | step | |
 | Capability names | `step::CapabilityLevel { kCanRun, kExperimental, kUnavailable }` (the full list); `CapabilityReason::kMaterialSetsNotValid`; `SuggestedChange::kPutAllLiquidsInOneSet`; `kCapabilityReasonCount = 16` at most (A24 removed `kViscousLiquidWithSnow`, A27 `kViscousLiquidWithFreeSolid`; lower by one for each of `kViscousLiquidWithInclinedSolid`, `kViscousLiquidWithMovingSolidThroughCells`, `kViscousLiquidAtSizeChange` the viscosity plan lifts, 13 if all three are); `kRejectReasonCount = 23`, `kSuggestedChangeCount = 12` (A27: no `kSetViscosityToZero`; the sand module appends it back with `kViscousLiquidWithSand`, stable name `set_viscosity_to_zero`, and the add-on's repair), `kStepLimitCount = 11` | step | `liquids_that_do_not_mix_are_blended`, `kLiquidsThatDoNotMixTouch`, `step::Support`, `kSupported`; `kViscousLiquidWithSnow`, `"viscous_liquid_with_snow"` (A24); `kViscousLiquidWithFreeSolid`, `"viscous_liquid_with_free_solid"`, `kSetViscosityToZero` and `"set_viscosity_to_zero"` in the main sequence (A27) |
 | Transfer buffers and builders | `transfer::TransferBuffers`, `BuildTransferBuffers`, `BuildSolidsAtFaces`, `BuildGridFromParticles`, `BuildGridSnapshot(..., FilledFromSolved)`, `BuildCellsFromParticles`, `ToSolidsAtFacesOnProcessor`, `ToGridSnapshotOnProcessor`; each stage has one form, taking `TransferBuffers&` last (g.5; A31); each builder takes `RunMemory& run_memory` last (A58, 2026-11-15) | transfer | `TransferScratch`, `BuildTransferScratch`; the stage forms without working buffers |
-| Particle limits and amounts | `particles::ApplyParticleLimits(Particles&, max_particle_counts, max_cell_blocks)`; `ComputeAmounts` -> `std::expected<ParticleAmounts, ParticlesFailure>`, `ComputeAmountsPerBlock` -> `std::expected<void, ParticlesFailure>` (g.5) | particles | NaN signalling |
+| Particle limits and amounts | `particles::ApplyParticleLimits(Particles&, std::span<const std::size_t> max_particle_counts, std::uint32_t max_cell_blocks, RunMemory&)` returning `std::expected<void, ParticlesFailure>`; `ComputeAmounts` -> `std::expected<ParticleAmounts, ParticlesFailure>`, `ComputeAmountsPerBlock` -> `std::expected<void, ParticlesFailure>` (g.5) | particles | NaN signalling |
 | Solids buffers | `solids::BuildSolidsBuffers(settings, max_particle_count, max_cell_blocks, RunMemory& run_memory)`, `BuildSolidCoverageValues(RunOn, max_cell_blocks, RunMemory& run_memory)` (A58, 2026-11-15), `MotionMap` (move-only view into `SolidsBuffers`), `WriteBlockPartialsRange` (g.5, g.6) | solids | |
-| Step plumbing | `step::RandomWords`, `ComputeRandomWords`, `ComputeSignedUnitValue`; `StageOutcome` (`step_error.h`); `StageTable::run_whole_grid`; `kStages`; `FindLoadedTry`, `FindLoadedGridBuffers`, `BlockCopy`, `WriteStepArrayBlocks`, three-argument `ApplyGridPiece` (g.5, g.6) | step | two-argument `ApplyGridPiece` |
+| Step plumbing | `step::RandomWords`, `ComputeRandomWords`, `ComputeSignedUnitValue`; `StageOutcome` (`step_error.h`); `StageTable::run_whole_grid`; `StageTable::particle_fields_written`, `particle_fields_set_idempotently` and `particle_fields_read_in_border` (the particle border rule, design 11, 5.8); `RejectContext::stage`; `kStages`; `FindLoadedTry`, `FindLoadedGridBuffers`, `BlockCopy`, `WriteStepArrayBlocks`, three-argument `ApplyGridPiece` (g.5, g.6) | step | two-argument `ApplyGridPiece` |
 | Buffers in batched runs | placement rule; `step::ArrayPlace`, `StepArray::whole_place`; `FindCpuGridCopy`, `FindContactReactionBuffers`; `gas::MarkerGridInputs` and the CPU form of `FindMarkerChanges` (g.6) | step, solids, gas | CPU block ids of a GPU grid |
 | Resized grid handed to the step (reconcile) | `step::ResizedCells { cells; cell_buffer; cell_buffer_count; cpu_resized_grid; }`, `BuildResizedGrid(ResizeTry&, const ResizedCells&)`, `ApplyResizedCpuGridCopy(ResizeTry&, grid::StaggeredGrid&&)` (`resize_access.h`); `cell_resize::GridCopies { kNone, kHeldByCellResize, kHeldByStep }`, `CellResizeSettings::grid_copies`, `BuildCellResizeMemoryEstimate(ingredient_count, grid_run_on = RunOn::kCpu, grid_copies = GridCopies::kNone)` (g.7); kept by A41 (2026-11-15): `FindCellsThatMustSplit`, the list edit, `BuildResizeMap`, grouping and the marker upkeep still read CPU tables in a GPU run; only `choose_cell_size` stops being a reader; on a GPU grid `ComputeCellSizeChanges`' `size_change` bytes are read back in one counted copy (1 B per cell place) | step, cell resize | the CPU grid copy refreshed with `grid::ReadGrid` after a committed resize (Appendix B row B5) |
 | Copy report reset (reconcile) | `pressure::ResetSolveCopyReport(PressureBuffers&)`, `viscosity::ResetSolveCopyReport(ViscosityBuffers&)`, `gas::ResetSolveCopyReport(GasBuffers&)`: zero the held `SolveBatches`' report, nothing for one-piece buffers; the step calls them per try (g.3, g.7) | pressure, viscosity, gas, step | |
@@ -715,13 +716,12 @@ rule `cell_size_rule.h` (g.10.1; A41, A61–A63, 2026-11-15). Every later module
 grids and pieces and calls `ComputeWantedCellWidth` per active cell.
 
 **Particles** (particles design, 3.1 to 3.8). The particle arrays. 3.1 the views (`ParticleFields`,
-`ParticleFieldsToChange`, `Field`, `FieldList`); 3.2 `Particles`, settings, `ApplyParticleLimits`,
-`ComputeAmounts`, `ComputeAmountsPerBlock`; 3.3 `ParticlesTry`, `CommitTry`, `CheckParticles`; 3.4 grouping;
-3.5 count changes (`AddParticles`, `RemoveParticles`, `FindNeighbourhood`, `SplitParticle`, `MergeParticles`,
-`AdjustParticleCount`); 3.6 split, merge and refill math; 3.7 snapshots and `BuildParticlesMemoryEstimate`; 3.8
-`WriteParticleGroups`, `ReadParticleGroups`. Contact, transfer and materials read and change the views; the
-step adds, groups and commits; gas markers go through it; cell resize splits and merges inside its
-transaction and batches copy groups; I/O and render output read snapshots.
+`ParticleFieldsToChange`, `Field`, `FieldList`); 3.2 `Particles`, settings, `ApplyParticleLimits`, `ComputeAmounts`,
+`ComputeAmountsPerBlock`; 3.3 `ParticlesTry`, `CommitTry`, `CheckParticles`; 3.4 grouping; 3.5 count changes
+(`AddParticles`, `RemoveParticles`, `AdjustParticleCount`); 3.6 split, merge and refill math; 3.7 snapshots and
+`BuildParticlesMemoryEstimate`; 3.8 `WriteParticleGroups`, `ReadParticleGroups`. Contact, transfer and materials read
+and change the views; the step adds, groups and commits; gas markers go through it; cell resize splits and merges
+inside its transaction and batches copy groups; I/O and render output read snapshots.
 
 **Transfer** (transfer design, 3). Particles to grid and back, once per material set. Material sets
 (`MaterialSetKey`, `ToMaterialSetKey`, `CheckMaterialSets`); `GridFromParticles` and `FaceValueKind`;
@@ -939,13 +939,13 @@ reached through types an earlier module declares and the step fills, or through 
 
 Order numbers and file numbers differ, so designs name each other ("the gas design"), not by number.
 
-How earlier modules avoid needing later ones: contact takes plain pointers and numbers the step passes;
-particles' `NeighbourhoodInputs` holds raw arrays (transfer's `SolidsAtFaces::outside_solid`; the cell resize
-region is not in the first version, A64, 2026-11-15); transfer declares `SolidsAtFaces` (solids fills it) and takes
-`was_solved` as plain arrays; pressure declares `SolidCoverage`, `FreeSolidPush` and the gas arrays (solids and gas
-fill them; `is_grid_only_region`, filled by cell resize, is not in the first version, A64, 2026-11-15); grid owns
-the cell size rule because both the step and cell resize, later modules, read it (A41, 2026-11-15); viscosity takes a span of ingredient viscosities and a `ViscositySceneSummary` the step fills. An
-input left null until its later module exists is tested both null and hand-filled.
+How earlier modules avoid needing later ones: contact takes plain pointers and numbers the step passes; the cell
+resize region is not in the first version (A64, 2026-11-15); transfer declares `SolidsAtFaces` (solids fills it) and
+takes `was_solved` as plain arrays; pressure declares `SolidCoverage`, `FreeSolidPush` and the gas arrays (solids and
+gas fill them; `is_grid_only_region`, filled by cell resize, is not in the first version, A64, 2026-11-15); grid owns
+the cell size rule because both the step and cell resize, later modules, read it (A41, 2026-11-15); viscosity takes a
+span of ingredient viscosities and a `ViscositySceneSummary` the step fills. An input left null until its later module
+exists is tested both null and hand-filled.
 
 ## (g) Shared declarations decided while writing the plans
 
@@ -1304,7 +1304,8 @@ std::expected<GridSnapshot, TransferFailure> BuildGridSnapshot(RunOn run_on, std
                                                               RunMemory& run_memory);
 std::expected<CellsFromParticles, TransferFailure> BuildCellsFromParticles(RunOn run_on,
     std::uint32_t max_cell_blocks, std::uint32_t ingredient_count, RunMemory& run_memory);
-// TransferError gains kOutOfMemory as its last value, returned only by these builders (reconcile item 31).
+// TransferError gains kInternalFault and, as its last value, kOutOfMemory (returned only by these builders, reconcile
+// item 31).
 SolidsAtFacesOnProcessor ToSolidsAtFacesOnProcessor(const SolidsAtFaces& solids);
 GridSnapshotOnProcessor ToGridSnapshotOnProcessor(const GridSnapshot& snapshot);
 // Each stage (ParticlesToGrid, SaveGridBeforeForces, SaveGridAfterPressure, GridToParticles,
@@ -1313,7 +1314,8 @@ GridSnapshotOnProcessor ToGridSnapshotOnProcessor(const GridSnapshot& snapshot);
 }  // namespace fluidity::transfer
 
 namespace fluidity::particles {
-// ApplyParticleLimits(Particles&, std::span<const std::size_t> max_particle_counts, std::uint32_t max_cell_blocks)
+// ApplyParticleLimits(Particles&, std::span<const std::size_t> max_particle_counts, std::uint32_t max_cell_blocks,
+// RunMemory&) returns std::expected<void, ParticlesFailure>
 // ComputeAmounts returns std::expected<ParticleAmounts, ParticlesFailure>; ComputeAmountsPerBlock returns
 // std::expected<void, ParticlesFailure>. ParticleFields and ParticleFieldsToChange carry RunOn run_on.
 }  // namespace fluidity::particles
@@ -2001,7 +2003,7 @@ namespace fluidity::particles {
 //                                            // kKeepsItsCount materials. Field::kMergeWaitPasses.
 inline constexpr std::uint8_t kMaxMergeWaitPasses = 16;   // Starting value, about 16 committed steps.
 // AdjustParticleCountResult gains:
-//   std::size_t mismatched_particle_count, waiting_particle_count, lone_particle_count, incomplete_split_count;
+//   std::size_t mismatched_particle_count, waiting_particle_count, lone_particle_count;
 //   double kinetic_energy_change;   // J, energy(after) - energy(before), energy = (m/2)(|v|^2 + (w^2/4)|C|_F^2).
 }  // namespace fluidity::particles
 namespace fluidity::step {
@@ -2037,7 +2039,7 @@ review)", last. The first version keeps slab batches and the pinned surface. Whe
 in horizontal slabs; one slab of <n> block layers at the smallest cell needs <b> and the <p> has room for <b>; at
 this cell size batches hold a plan area up to about <a> m² (this scene: <a> m²); batches cut by columns, which remove
 that limit, come later`, with `a_max = room x 16 w_min² / (layers x bytes_per_loaded_block)` (I/O test
-`BuildBudgetLines, WideSceneLayerDoesNotFit_NamesPlanAreaLimit`: pool 10 x 5 m at 1 cm, 50 m² against about 3.2 m²).
+`BuildBudgetLines, WideSceneLayerDoesNotFit_NamesPlanAreaLimit`: pool 10 x 5 m at 1 cm, 50 m² against about 2.6 m²).
 
 #### (g.11.5) Solids and pressure: viscous push, guided inertia (A59, A60, 2026-11-15)
 
@@ -2108,8 +2110,8 @@ buffer of a per-item plus fixed size is one `kGivenCount` entry at its exact byt
 - **C1. Who runs the joint velocity-and-pressure solve.** Viscosity, as `SolveViscosityAndPressure`; the
   `VelocityResponse` hook is removed from pressure. Owner answers A5, A6; viscosity and pressure designs,
   "Decisions".
-- **C2. Split and merge at a cell size that no longer exists.** `SplitParticle`, `MergeParticles` and
-  `AdjustParticleCount` take the grids before and after the resize, inside the resize transaction.
+- **C2. Split and merge at a cell size that no longer exists.** `AdjustParticleCount` runs inside the resize
+  transaction (no `SplitParticle`, `MergeParticles`).
   `changes-to-apply.md` (particles); particles and cell resize and batches designs, "Decisions".
 - **C3. Liquid volume per cell eighth and face-piece centres.** Pressure provides `CellEighthGeometry` and
   `FacePieceCentre` in viscous scenes. `changes-to-apply.md` (pressure, viscosity); pressure design, "Decisions".

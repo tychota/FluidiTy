@@ -163,6 +163,9 @@ struct RejectContext {                 // Compact, never allocates. Zero where n
   double magnitude = 0;                // What was measured, in the unit the reason names.
   double limit = 0;                    // What was allowed, same unit.
   CapabilityReason capability{};       // Only with kNotSupportedNow (3.4).
+  // NEW (batches). Only with module = kBatches and module_error = kBadInput from CheckParticleWriteBack: the stage
+  // that breaks the particle border rule (design 11, 5.8).
+  Stage stage = Stage::kNone;
 };
 
 enum class StepError : std::uint8_t {  // The module's error enum, for everything that is not a try.
@@ -776,6 +779,9 @@ struct StepResult {                    // D name.
   bool committed = false;              // D.
   RejectReason reject_reason = RejectReason::kNone;  // D.
   Stage rejected_in = Stage::kNone;    // The stage that failed. kNone with kBadStepInputs.
+  // With a batched CheckParticleWriteBack failure (11, 3.7), which runs before any stage of the try:
+  // kFindSolidSurfaces, the first stage handed to run_stages; the stage that breaks the border rule is
+  // RejectContext::stage.
   std::optional<double> shorter_step_duration;       // s. D. Present exactly when the kind is kShortenStep.
   std::optional<SimulationLimits> limits_needed;     // Present exactly when the kind is kRaiseLimits.
   RejectContext context{};
@@ -1005,9 +1011,40 @@ struct StageTable {                    // Indexed by Stage. Null: not a stage he
   // runs on the whole grid. A64: kMoveParticles has no whole-grid part in the first version (replaced:
   // "kMoveParticles: the move_grid_only_liquid callback").
   std::array<StageFunction, kStageCount> run_whole_grid{};
+  // NEW (the particle border rule of design 11, 5.8; read by batches::CheckParticleWriteBack, which a one-piece run
+  // never calls). Indexed by Stage; an empty list for a stage that writes or reads no particle field this way. Each
+  // entry lists exactly the fields of its stage, for every stage, inside or outside the batched passes, and covers
+  // the stage's `run` and its `run_whole_grid` part (no production part writes a particle field).
+  // The particle fields the stage's `run` or `run_whole_grid` writes.
+  std::array<particles::FieldList, kStageCount> particle_fields_written{};
+  // The subset it writes idempotently: the same value whether it starts from the value the pass started with or from
+  // one an earlier range already wrote.
+  std::array<particles::FieldList, kStageCount> particle_fields_set_idempotently{};
+  // The fields it reads in border blocks (blocks the stage reads but does not own), whose values a later range loads
+  // after an earlier range wrote them back.
+  std::array<particles::FieldList, kStageCount> particle_fields_read_in_border{};
 };
-extern const StageTable kStages;       // The production stages 1 to 20 of 5.2 (kResizeCells is recorded only
-                                       //   by AdvanceTo).
+// The production stages 1 to 20 of 5.2 (kResizeCells is recorded only by AdvanceTo). The values of the three particle
+// field arrays, entry by entry (the test in 7 checks them exactly; CheckParticleWriteBack reads only the stages
+// inside a batched pass and stage 17):
+//   1, 2: empty (they add, remove and regroup particles, which no field list names).
+//   3: written {kPlateSide}, idempotent {kPlateSide} (ApplyPlateSides); read in border blocks {kPosition,
+//      kVelocityForNextStep, kFittedVelocityChange} (ComputeSolidCoverage: the particle's corner velocity).
+//   4: read in border blocks {kPosition, kVelocityForNextStep, kFittedVelocityChange, kMass, kFlags, kPlateSide}
+//      (the six fields of ParticlesToGrid, transfer 6) and {kSpringyDeformation, kPermanentVolumeChange,
+//      kVolumeRatio} (ComputeInternalForces, which stage 4 runs over the range and its touching border, 5.2 item 4;
+//      its rest density needs rest_volume, which has no Field because no stage of a batched pass changes it, and
+//      kMass is listed; kInternalForcePerArea is a materials array that stage 4 fills in the border itself, so no
+//      write-back carries it). ComputeParticleFriction runs on the range only: nothing for it.
+//   9: read in border blocks {kPosition} (ComputeDistanceToSurface).
+//   15: empty (GridAtParticle is no particle field).
+//   16: written, none idempotent: {kPosition, kVelocityForNextStep, kVelocityForThisStep, kFittedVelocityChange,
+//       kFlags, kVolumeRatio, kSpringyDeformation, kPermanentVolumeChange} (5.5: the list given to
+//       BuildFieldsToChange plus the state arrays the material carries).
+//   20: written {kPlateSide} (ApplyPlateRemoval), no idempotent mark: the mark is defined only for the stages
+//      inside a batched pass, and stage 20 runs once, on the whole state, outside one.
+//   Every other entry is empty.
+extern const StageTable kStages;
 // TryStep is exactly TryStepWithStages(simulation, step_inputs, kStages). Stages 1 and 2 run on the whole state;
 // the ranges are then built from the try grid (one range, every block, in a one-piece run); with
 // StepCallbacks::run_stages set, stages 3 to 19 run through it; stages 20 and 21 run here. Which stages run is
@@ -1359,7 +1396,8 @@ amounts' processor.
   need of any function launched, so the run plan adds the `kRunOn` sum and the largest `kDriverStack` entry of the
   modules, not their sum (A115; Foundation `ComputeLargestEntryBytes`). The 3,600 B is read from the compiled code, not from a run: the plan treats it as a
   floor until a GPU run confirms the reported bytes.
-- **Border sizes.** On the sloped-surface scene (218 blocks), a range of 8 blocks needs up to 97 blocks as near
+- **Border sizes.** On the
+  sloped-surface scene (218 blocks), a range of 8 blocks needs up to 97 blocks as near
   border and 174 as wide border, about 12 times the range at the near width. The batch plan chooses its range size
   with the border in mind and sizes piece buffers by the stacked total.
 - **Sums across batches.** Block partials go into whole-grid `CellBlockValues` at their whole-grid index (the piece
@@ -1532,9 +1570,13 @@ working buffers; no stage receives a writable pointer reachable from committed v
    `solids::FindGridEdgesOpenToSky(grid, domain_box, solids_try, grid_edge_is_open_to_sky)`. In a batched run
    `run` is called once per batch; it builds the solids try and runs the contact checks only in its first call of
    a try (the try number is kept in the try state) and reuses them after.
-4. **`ParticlesToGrid`**. `materials::ComputeInternalForces(InternalForcesInputs{table, particles_try, blocks,
-   step_duration, smallest_cell_width}, material_settings, material_buffers)`;
-   `materials::ComputeParticleFriction(table, particles_try, blocks, material_buffers)`; for X in sets:
+4. **`ParticlesToGrid`**. `materials::ComputeInternalForces(InternalForcesInputs{table, particles_try,
+   blocks_and_border, step_duration, smallest_cell_width}, material_settings, material_buffers)`, where
+   `blocks_and_border` is the stage's `blocks` plus its touching border: the loaded blocks `ParticlesToGrid` reads
+   `internal_force_per_area` of (transfer 5.2). Like every stage it runs on the range plus the borders of the later
+   stages; the values computed in the border blocks are thrown away (11, 5.8). In a one-piece run it is every block;
+   `materials::ComputeParticleFriction(table, particles_try, blocks, material_buffers)` stays on `blocks` (its output
+   is used only by stage 16 on its own particles); for X in sets:
    `transfer::ParticlesToGrid(ParticlesToGridInputs{grid, blocks, particles_try, mask(X), solids_at_start,
    material_buffers.internal_force_per_area(), try_number}, transfer, X.grid_from_particles, transfer_buffers)`,
    then
@@ -2500,6 +2542,18 @@ background pressure equals atmosphere + that step's `sealed_gas_pressure`; stage
 BatchedFireBesideWater_WithinStepTolerance` (was `..._SameBytes`); the split-and-merge part of `Cut,
 PlateThroughBlock_SidesNeverMix`. Batched against one piece is compared within the solver's tolerance (the step
 design 6.4 tolerances for whole runs); batched against batched with another cut, and a repeat, identical bytes.
+`kStages, ParticleFieldLists_AreTheProductionValues` (NEW, particle border rule of design 11, 5.8): the three
+`particle_fields_*` arrays of `kStages` equal the values listed at `kStages` in 3.11, entry by entry, exact:
+stage 3, stage 4 (nine read fields), stage 9, stage 16 (eight written fields), stage 20 and the empty entries
+(1, 2, 5 to 8, 10 to 15, 17 to 19) are each checked as stated.
+`TryStep, InternalForceInBorderBlocks_SameFaceSumsAsOnePiece` (NEW, with design 11 item 11): a snow block and a
+springy block cut by a range boundary. Before the run, `BuildFieldsToChange` hand-sets a deformed state for the
+particles of stage 4's touching border layer around each cut: `springy_deformation` not the identity and
+`permanent_volume_change` not 0, so their internal force is not zero (asserted on the one-piece result). The loaded
+`internal_force_per_area` buffer is filled with a sentinel first, so the old call on `blocks` alone, which leaves border
+entries as loaded, gives different face sums (the test names that old form and checks that it differs). Face sums of
+`ParticlesToGrid` in one piece and in batches of every cut: equal, exact (pass-1 results, as in design 11 5.9; the
+border particles' internal force is computed in stage 4, 5.2 item 4).
 
 **Reference and proofs: none.** The step is sequencing and bookkeeping; each formula it runs has its module's
 reference. `LiquidTransaction.lean` proves that a function which returns its input on reject returns its
@@ -2732,7 +2786,8 @@ replaced by A17 (11.12).
 14. **`StageTable::run_whole_grid` and the loaded-try access** (`FindLoadedTry`, `FindLoadedGridBuffers`,
     `ApplyGridPiece`, `BlockCopy`, `WriteStepArrayBlocks`). Decision: `plan-decisions.md` "Cell resize and
     batches" (batches plan Tasks 35, 36). Partly replaced: `run_whole_grid` gains `kFindSolidSurfaces` (11.23) and
-    `ApplyGridPiece` takes a third argument (11.24).
+    `ApplyGridPiece` takes a third argument (11.24). `StageTable` also gains the three `particle_fields_*` arrays and
+    `RejectContext` the `stage` field for the particle border rule (11, 5.8; `changes-to-apply.md` 10).
 15. **Foundation as built.** `RunOn`/`RunOnError` in `base/run_on.h`; `MemoryEstimateEntry::where`; memory sizes are
     `sizeof`; ~~`BufferError::kRunOnMismatch` maps to `kBadInput`~~ (withdrawn by decision 36, A30);
     `processor_description.h`. Decision:

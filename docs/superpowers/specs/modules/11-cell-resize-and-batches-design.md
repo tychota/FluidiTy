@@ -72,7 +72,7 @@ file and messages (I/O and CLI).
 | `src/adaptive_liquid_core_transport_3d.cc:130-310` | Grid-only cells exchange amounts: each outgoing face piece takes the share `flow x duration / current volume` of every amount the giving cell had at step start | Ported. Fails when a cell ends above its geometric volume; refuses any flow to a particle cell and any mixture |
 | `src/adaptive_liquid_particle_exchange_3d.cc`, `host/adaptive_liquid_owner_exchange_3d.h` | Flow across a face between the two regions; the last particle of the cell absorbs the mass correction | Works only when no particle leaves its cell (a fixture); a particle that enters a grid-only cell rejects the try (`liquid_adaptive_step_3d.cc:2053`). Not ported (5.6) |
 | `src/liquid_adaptive_step_3d.cc:1225-1228` | In grid-only cells the committed face velocity is the start velocity of the next step | The old paper says it is followed back along the flow ("advected semi-Lagrangian", line 253); the code keeps it in place. Fixed (5.5) |
-| `src/liquid_adaptive_family_candidate_3d.cc` | A particle split or merge is checked on the old cells for the old size and on the new cells for the new size, inside the same try as the cell change | This is the answer to conflict C2 (5.4); it was tied to one named particle per try |
+| `src/liquid_adaptive_family_candidate_3d.cc` | A particle split or merge is checked on the old cells for the old size and on the new cells for the new size, inside the same try as the cell change | `main`'s two-grid check is not ported (A130): `AdjustParticleCount` takes the resized grid only (5.4); it was tied to one named particle per try |
 | `proofs/Fluidity/VolumeTransport.lean` | Trilinear weights of the whitewater volume output sum to one | Not about this module |
 | Batched execution | Nothing. `cuda/liquid_arena_3d_host.cc` reserves one arena with page-locked CPU mirrors of every range | Part B is new |
 
@@ -278,7 +278,7 @@ struct ResizeCellsReport {
                                        //   (merge_wait_passes) mismatched particles.
   ResizePlan plan{};
   // CHANGED (A67): the result of the extended particles::AdjustParticleCount of this pass, run at every pass. Its new
-  // fields mismatched_particle_count, waiting_particle_count, lone_particle_count, incomplete_split_count and
+  // fields mismatched_particle_count, waiting_particle_count, lone_particle_count and
   // kinetic_energy_change (J, after minus before) are the report's; ResizeCells copies kinetic_energy_change and
   // mismatched_particle_count into step::ResizeResult (below). All zero after a failed pass.
   particles::AdjustParticleCountResult particle_count{};
@@ -581,8 +581,8 @@ enum class BatchesError : std::uint8_t {
 // BuildBudgetLines, ModeReason::kLayerDoesNotFitProcessor). Plain data, CPU and GPU.
 struct SlabLimit {
   std::uint32_t blocks_per_layer = 0;     // (domain cells along x / 4) * (along y / 4) at the smallest width.
-  std::uint32_t loaded_layer_count = 0;   // Layers the thinnest allowed slab loads in pass 1: T_min + 8, with
-                                          //   T_min = max(1, ceil(min_blocks_per_batch / blocks_per_layer)); so >= 9.
+  std::uint32_t loaded_layer_count = 0;   // Layers the thinnest allowed slab loads in pass 1: T_min + 10, with
+                                          //   T_min = max(1, ceil(min_blocks_per_batch / blocks_per_layer)); so >= 11.
                                           //   0: no slab limit was computed (the failure was not the pass slab's).
   std::uint64_t bytes_per_full_loaded_block = 0;  // bytes_per_loaded_block + particles_per_block x
                                                   //   bytes_per_loaded_particle (512 particles x headroom, A65).
@@ -598,6 +598,11 @@ struct BatchesFailure {                // The error value of every std::expected
   grid::CellBlockId block{};           // First block of the failing range. Zero when unused.
   step::Module module = step::Module::kStep;  // Only with kModuleFailed.
   std::uint8_t module_error = 0;
+  // NEW. Only with kBadInput from CheckParticleWriteBack: the first stage, in table order, that breaks the border
+  // rule (5.8): the writing stage for a write without the idempotent mark, the reading stage for the order cases (it
+  // reads in border blocks before a writer of the field, is that writer, or follows a whole-state writer that a
+  // batched run runs after it). Stage::kNone otherwise.
+  step::Stage stage = step::Stage::kNone;
   std::uint64_t needed_bytes = 0;
   std::uint64_t allowed_bytes = 0;
   // NEW (A68). Filled by BuildBatchPlan with kBatchDoesNotFit when the pass slab (T < 1 or max_blocks_per_batch <
@@ -718,6 +723,30 @@ std::expected<void, BatchesFailure> WriteBatch(BatchedRun& batched_run, step::St
 // (plan decision, 2026-11-14, buffers in batched runs), its bytes added to bytes_from_processor (part of the load).
 std::expected<void, BatchesFailure> ReadBatch(BatchedRun& batched_run, step::StepTry& step_try,
                                               grid::CellBlockRange range, StagePlace pass);
+// NEW (the border rule of 5.8; private, CPU only, called by ApplyStagesInBatches before the first load). Checks the
+// stage table for one pass. `write_back` is what ReadBatch writes back to the whole try in that pass (pass 1
+// {kPlateSide}; pass 2 every field BuildFieldsToChange accepts). The stages checked are those of [first, last] that
+// kStagePlaces puts in a batched pass: pass 1 is [3, 9]; pass 2 is [14, 19] without stage 17, which runs whole on the
+// CPU (5.8 step 4, as design 10 runs it). For each field of `write_back` that a checked stage reads in border blocks
+// (StageTable::particle_fields_read_in_border, 11 in section 4) the rule has two parts:
+//   (a) every checked stage that writes the field (particle_fields_written) sets it idempotently
+//       (particle_fields_set_idempotently);
+//   (b) every checked stage that reads it in border blocks has an index above that of every checked stage that
+//       writes it, so none is also a writer (a writer reads the field only for the particles it writes).
+// Part (c), for every field whatever `write_back`: a stage of [first, last] that kStagePlaces puts outside a batched
+// pass (today stage 17) runs before the later stages of the range in one piece but after them in batches (5.8 step
+// 4), so it must not write a field that a later checked stage of the range (18, 19) reads in border blocks.
+// Part (c) checks border reads only: the table has no list of own-particle reads, and a stage's `run_whole_grid` part
+// is merged into the stage's entry. A stage's reads of its own particles and the place of a whole-grid part are
+// covered by the stage-order rule (5.8, the guard test on stage order) and by design 10's statement that no
+// production part writes a particle field.
+// Stages are checked in table order; the first stage that breaks (a), (b) or (c) is named in
+// BatchesFailure::stage: the writing stage for (a), the reading stage for (b) and (c). Fails kBadInput.
+// ApplyStagesInBatches then returns kStageFailed, module = kBatches, module_error = kBadInput, and
+// RejectContext::stage (10, 3.1) = that stage; the step's rejected_in is kFindSolidSurfaces, since no stage has run.
+// Changes nothing.
+std::expected<void, BatchesFailure> CheckParticleWriteBack(const step::StageTable& stages, step::Stage first,
+                                                           step::Stage last, particles::FieldList write_back);
 // A sum over the whole grid from one partial per cell block: math::TreeSum over the blocks by block index.
 // ComputeTreeSum over block_count() values with `sum_buffers`, allocating nothing; a block count above
 // sum_buffers.max_count() or a failed GPU read returns a quiet NaN (documented). CHANGED (A31): one form, taking
@@ -731,8 +760,8 @@ double ComputeSumOverBlocks(const grid::CellBlockValues<double>& block_partial_s
 ```cpp
 struct StackedBorder { const Buffer<grid::CellBlockIndex>* blocks; std::uint32_t count; };
 // One buffer-form grid::FindBorderBlocks per layer, the two buffers used in turn; only counts come back. Pass 1
-// widths {kTouchingCells, kTouchingCells, kFourCellWidths, kTouchingCells}, pass 2 {kFourCellWidths,
-// kTouchingCells}, listed from the last stage backwards.
+// widths {kTouchingCells, kTouchingCells, kFourCellWidths, kTouchingCells, kTouchingCells} (stages 9, 8, 5, 4, 3),
+// pass 2 {kFourCellWidths, kTouchingCells}, listed from the last stage backwards.
 std::expected<StackedBorder, BatchesFailure> FindStackedBorder(const grid::StaggeredGrid& grid,
     grid::CellBlockRange range, std::span<const grid::BorderWidth> widths_from_last_stage,
     grid::BorderSearchBuffers& search_buffers, Buffer<grid::CellBlockIndex>& layer_a,
@@ -861,13 +890,15 @@ enum class BuilderBuffersSharing : std::uint8_t { kOnePerGrid, kOneForAllGrids }
   and owns the list of new cells and the rule between new cells of neighbouring cubes (measured as never broken on 16
   random grids, not proven; step design 5.3). `FindCellsThatMustSplit` splits committed cells on the CPU and is not
   involved. This design owns no test of new cells.
-- **Border sizes.** On the sloped-surface scene (9,584 cells, 218 blocks, ranges of 8 blocks), a range of 8 blocks
-  needs up to 97 blocks as near border and 174 as wide border: about 12 times the range at the near width. Choose the
-  range size with the border in mind, and size piece buffers by the stacked total (range plus every layer). Layers are
-  found from the last stage's width to the first; range plus border so far above `kMaxSetBlocks = 14,128,181` blocks
-  fails `kTooManyCellBlocks`; an empty range is `kBadInput` in `BuildGridPiece`; a border list smaller than the stages
-  need is not detected (readers then answer none). The grid's piece tests run on 5 to 16 random grids of one frame and
-  16 framed grids: plan a piece test at the run's real range sizes.
+- **Border sizes.** (Each figure is the largest single border of one range, not a stacked total.) On the
+  sloped-surface scene (9,584 cells, 218 blocks, ranges of 8 blocks), a range of 8 blocks needs up to 97 blocks as near
+  border and 174 as wide border:
+  about 12 times the range at the near width. Choose the range size with the border in mind, and size piece buffers by
+  the stacked total (range plus every layer). Layers are found from the last stage's width to the first; range plus
+  border so far above `kMaxSetBlocks = 14,128,181` blocks fails `kTooManyCellBlocks`; an empty range is `kBadInput` in
+  `BuildGridPiece`; a border list smaller than the stages need is not detected (readers then answer none). The grid's
+  piece tests run on 5 to 16 random grids of one frame and 16 framed grids: plan a piece test at the run's real range
+  sizes.
 - **Sums across batches.** Each block's partial goes into a whole-grid `CellBlockValues` at its whole-grid index
   (`block_in_whole_grid` gives it), and one `math::TreeSum` runs after the last batch. A tree sum per piece, added
   up, is not bit-identical to the whole grid's.
@@ -893,22 +924,20 @@ enum class BuilderBuffersSharing : std::uint8_t { kOnePerGrid, kOneForAllGrids }
 `ComputeAmounts`, `ComputeAmountsPerBlock`, `AddParticles` with `AddReason::kRefillRegion`, `RemoveParticles`
 with `RemoveReason::kIntoGridOnlyRegion`, `NewParticles`, `RefillCell`, `ComputeRefillParticle`,
 `GroupParticlesByBlock`, `CheckGrouping`, `CheckParticles(const ParticlesTry&, grid::CellBlockRange)`,
-`CountRule`, `NeighbourhoodInputs` (`outside_solid`, `face_side`, `is_grid_only_region`, null in the first version
-(A64); the step and this module pass `transfer::SolidsAtFaces::outside_solid` and `side`), `ParticlesSettings::cpu_memory`,
-`BuildParticlesMemoryEstimate`, and the two-grid count changes called only inside the resize transaction:
+`CountRule`, `ParticlesSettings::cpu_memory`, `BuildParticlesMemoryEstimate`, and the count change called only inside
+the resize transaction, on one grid (owner A129, A130: no `NeighbourhoodInputs`, no `SplitParticle` or
+`MergeParticles`):
 
 ```cpp
 std::expected<AdjustParticleCountResult, ParticlesFailure> AdjustParticleCount(
-    ParticlesTry& particles_try, const grid::StaggeredGrid& grid_before_resize,
-    const NeighbourhoodInputs& neighbourhood_before_resize, const grid::StaggeredGrid& grid,
-    const NeighbourhoodInputs& neighbourhood, grid::CellBlockRange cell_blocks);
-// SplitParticle and MergeParticles take the same two pairs. AdjustParticleCountResult as particles 3.5.
-// CHANGED (A67; signature unchanged): also splits or merges every particle of a kMayBeSplitAndMerged material whose
+    ParticlesTry& particles_try, const grid::StaggeredGrid& grid, grid::CellBlockRange cell_blocks);
+// AdjustParticleCountResult as particles 3.5. Called on the grid after the resize, after GroupParticlesByBlock for it.
+// CHANGED (A67): also splits or merges every particle of a kMayBeSplitAndMerged material whose
 // size_level differs from its active cell's level on `grid` (too large: split, repeated to the smallest level in a
 // smallest-level cell; too small: merged in chunks of eight in cell place order then ascending id, or of two to seven
 // after kMaxMergeWaitPasses = 16 passes; per-particle merge_wait_passes); the result gains mismatched_particle_count,
-// waiting_particle_count, lone_particle_count, incomplete_split_count, kinetic_energy_change. Called with
-// grid_before_resize == grid (the committed grid both times) for a pass that changes no cell (5.1 step 3).
+// waiting_particle_count, lone_particle_count, kinetic_energy_change. For a pass that changes no cell (5.1 step 3) it
+// is called with the committed grid.
 std::expected<void, ParticlesFailure> WriteParticleGroups(ParticlesTry& loaded, const grid::GridPiece& piece,
                                                           const ParticlesTry& whole);
 // range: whole-grid block indexes, equal to the range of the piece last written into `loaded`.
@@ -969,7 +998,7 @@ loaded instance's `MaterialBuffers`),
 `ComputeInternalForceTotal`.
 
 **Solids (PROVIDED, per `changes-to-apply.md` 08):** `ComputeSolidsAtFaces` (the resized grid at the committed
-pose, for `NeighbourhoodInputs`), `SolidCoverageValues`, `ToSolidCoverage`, `BuildMotionMap`,
+pose), `SolidCoverageValues`, `ToSolidCoverage`, `BuildMotionMap`,
 `ApplyPressureToSolids`. Per-solid sums are block partials then a tree sum, independent of where batches are
 cut; no `FreeSolidPush` list is merged across batches. NEW (plan decision, 2026-11-14, buffers in batched runs;
 solids plan Tasks 13, 28, 38): `std::expected<void, SolidsFailure> WriteBlockPartialsRange(const SolidsBuffers&
@@ -1112,6 +1141,21 @@ module:
     committed) and swaps the CPU copy pair with no copy. ~~`choose_cell_size` receives
     `committed_grid.tables(RunOn::kCpu)`~~ **replaced** (A41): `choose_cell_size` is removed; stage 2 fills new
     cells with `grid::FindNewCellNeighbors` (A118).
+11. NEW (the border rule of 5.8; step design 3.11 declares it, `changes-to-apply.md` 10): `StageTable` gains three
+    arrays beside `run`, each `std::array<particles::FieldList, kStageCount>`: `particle_fields_written` (the particle
+    fields the stage's `run` or `run_whole_grid` writes), `particle_fields_set_idempotently` (the subset it writes
+    idempotently: the stage gives the same value whether it starts from the value the pass started with or from a
+    value an earlier range already wrote) and `particle_fields_read_in_border` (the fields it reads in border blocks,
+    whose values a later range loads after an earlier range wrote them back). `RejectContext` gains `Stage stage`, set
+    from `BatchesFailure::stage`. Production values (`kStages`): the one list of design 10, 3.11 at `kStages` (every
+    entry exact, inside or outside the batched passes; test in design 10, section 7). In short: pass 1: stage 3 writes
+    and sets idempotently `{kPlateSide}` (once, from the solid surfaces and the position, by `ApplyPlateSides`; a set
+    side is never changed, solids 5.9) and reads `{kPosition, kVelocityForNextStep, kFittedVelocityChange}` in border
+    blocks; stage 4 reads nine fields in border blocks (`ParticlesToGrid`'s six, and `kSpringyDeformation`,
+    `kPermanentVolumeChange`, `kVolumeRatio` for `ComputeInternalForces`, which stage 4 runs over its border too);
+    stage 9 reads `{kPosition}`. Pass 2: stage 16 writes eight fields (design 10 5.5), none idempotently; stage 15
+    writes none; no stage of pass 2 reads a particle field in a border block. Stage 17 writes none; stage 20 writes
+    `{kPlateSide}`. `CheckParticleWriteBack` (3.7) checks the table.
 
 **I/O and CLI (PROVIDED, per `changes-to-apply.md` 12):** the scene file carries `CellResizeSettings` and
 `BatchSettings` with their defaults; the `run` and `resume` commands build `CellResize` and, for a batched
@@ -1180,7 +1224,7 @@ measured in the sand module.
    (5.3 rules 3 to 5).
 3. ~~If the plan is empty, no particle wants a split or merge and no wait array changes: `RejectResize`, `resized =
    false`, no error.~~ **Replaced** (A67): if the plan is empty and no wait array changes, `particles::AdjustParticleCount`
-   runs at once with the committed grid as both grids (and the end-pose inputs as both inputs) on the particle try,
+   runs at once with the committed grid on the particle try,
    after `particles::GroupParticlesByBlock` for that grid in the same try (owner, 2026-11-29: AdjustParticleCount is
    `kGroupingStale` unless the try was grouped in this try for this grid, so a particle that drifted since the step's
    grouping is judged by its current cell);
@@ -1212,12 +1256,11 @@ measured in the sand module.
    air pocket's `first_cell_index` to the smallest cell place of the new grid that carries its label.
 6. `solids::ComputeSolidsAtFaces` on the new grid at the committed pose; `GroupParticlesByBlock` for the new
    grid. (Not in the first version, A64: `ApplyRegionTransfer` (5.6); `GroupParticlesByBlock`.)
-7. `particles::AdjustParticleCount` with the committed grid and its `NeighbourhoodInputs` (from the end-pose
-   `SolidsAtFaces`; `is_grid_only_region` null, A64) and the new grid with its inputs (5.4, 5.3 "Particles in deep
-   cells"); CHANGED (A67): at **every** pass, over all blocks, so the particles of changed cells and every particle
-   that moved across a size change since the last pass are brought to their cell's level (5.4); not run again when
-   step 3 already ran it;
-   `GroupParticlesByBlock` if anything was split or merged. The result goes to `ResizeCellsReport::particle_count`
+7. `particles::AdjustParticleCount(particles_try, grid, cell_blocks)` on the new grid, after the grouping of step 6
+   (5.4, 5.3 "Particles in deep cells"); CHANGED (A67): at **every** pass, over all blocks, so the particles of
+   changed cells and every particle that moved across a size change since the last pass are brought to their cell's
+   level (5.4); not run again when step 3 already ran it;
+   `GroupParticlesByBlock` again if anything was split or merged. The result goes to `ResizeCellsReport::particle_count`
    and its energy change and mismatched count to `step::ResizeResult` (3.4).
 8. Check: totals of mass, rest volume, current volume and each ingredient volume over liquid particles (A64; the
    later group adds the grid-only cells) before and after agree within `kAmountTolerance` times the total
@@ -1380,25 +1423,14 @@ small cells from 7 down to 1; cell `k` sends what it lacks through the inner fac
 lowest set bit cleared (`ComputeInnerFaceFlows`, the tree of `adaptive_liquid_remap_3d.cc:482-501`); the 5
 inner faces outside the tree get 0. Each small cell then has the flow imbalance per volume of `B`.
 
-**Conflict C2, settled as on `main` (`changes-to-apply.md` 03).** The particles design asks: parent complete at
-its own size, each child complete at the next size. Neither grid alone can answer both, but both grids are
-alive inside this transaction: the committed grid for the old size, the resized grid for the new one
-(`liquid_adaptive_family_candidate_3d.cc` checks "the parent on the old coarse bank and each of eight
-children on the new fine bank"). So `AdjustParticleCount`, `SplitParticle` and `MergeParticles` take both: a
-split checks the parent on `grid_before_resize` and the 8 children on `grid`; a merge checks each particle on
-`grid_before_resize` and the merged position on `grid`. ~~Consequence, stated plainly: a particle is split or
-merged only in the resize that changes the cells around it, and only when it is at least 1.5 cell widths
-inside the changed region on both grids. A particle that drifts across an existing size change is never split
-or merged: it keeps its `size_level` for good (it is a valid particle; it is counted in
-`skipped_incomplete_count`).~~ **Replaced** (A67): the both-grid check stays only for the cells the pass changes,
-and it no longer refuses a split: a split whose parent or children lack a complete neighbourhood on either grid is
-made and counted in `incomplete_split_count` (the split keeps mass, momentum and angular momentum whatever the
-neighbourhood; only its energy is exact for a complete one, and the energy difference is reported). A merge in a
-changed cell that the both-grid check refuses leaves its particles too small for their cell; the next pass merges
-them by the rule below (gap test only). The cell size rule moves the small cells with the surface, so the liquid near
-the surface is split where it stands instead of crossing a size change. Option A of `shared-interface.md` (a flag
-from the last `GridToParticles`) would never be set for a drifting particle either, because a fit within 1.5
-widths of a size change is not complete.
+**Conflict C2, settled by owner A130 (particles 11.21).** `AdjustParticleCount` takes the resized grid only and makes
+no neighbourhood check (`main`'s check of the parent on the old grid and the children on the new one is not ported):
+a split whose parent or children lack a complete neighbourhood is made like any other (it keeps mass, momentum and
+angular momentum whatever the neighbourhood; only its energy is exact for a complete one, and the energy difference is
+reported in `kinetic_energy_change`). A merge the gap test refuses leaves its particles too small for their cell; the
+next pass merges them by the rule below. A particle that drifts across a size change is split or merged at the next
+pass. The cell size rule moves the small cells with the surface, so the liquid near the surface is split where it
+stands instead of crossing a size change.
 
 **Particles whose size no longer matches their cell (NEW, A67; particles 5.4 to 5.6 own the maths).** One wording
 (A65): every liquid cell holds about eight particles of its own size: a particle's `size_level` is its cell's level,
@@ -1609,25 +1641,45 @@ stage wrote in border blocks, so the load carries a **stacked border**: the bord
 around it the border of the stage before, and so on (`FindStackedBorder`: one buffer-form
 `grid::FindBorderBlocks` per layer on the run's processor, two buffers of `max_loaded_blocks` used in turn, only
 counts come back; A17), and stage `i` runs on the range plus the borders of the stages after it. Pass 1 stacks
-touching, touching, four cell widths, touching (about four layers of blocks at the biggest size in the range);
+touching, touching, four cell widths, touching, touching (the borders of stages 9, 8, 5, 4 and 3, the last because
+`ComputeSolidCoverage` reads the particles of stage 3's own touching border; about five layers of blocks at the
+biggest size in the range; the slab figures of 5.9 and the A68 rows count these five: `T + 10`);
 pass 2 stacks four cell widths and touching (about two), because `velocity_after_pressure` is a whole-grid array
 and needs no border. The piece is built with the buffer form of `grid::BuildGridPiece`; its map is read back once
 per load (4 B per loaded block) to compute the `BlockCopy` runs on the CPU. Values computed in border blocks are
-thrown away: the batch that owns those blocks computes the same bytes (5.10). Pass 1 copies its results for
-the solve from the loaded arrays into the whole-grid arrays on the GPU (`WriteStepArrayBlocks` slices; a range is
-one run of blocks in both, at `range()` in the piece and `range_in_whole_grid()` in the whole grid) and its
-geometry with `pressure::WriteSnapshotRange` (A15), and `ReadBatch` returns to the CPU only what pass 2 needs,
-with `particles::ReadParticleGroups` for the range only.
+thrown away: the batch that owns those blocks computes the same bytes (5.10). **Border rule (owner, Ruling 1, as refined
+by the coordinator):** a pass writes a particle field back to the whole try (`ReadBatch`) that a stage of the pass reads
+in border blocks only if (a) every stage of the pass that writes it sets it idempotently: the stage gives the same value
+whether it starts from the value the pass started with or from a value an earlier range already wrote; and (b) every
+stage that reads it in border blocks comes after every stage of the pass that writes it, and a writer reads it only for
+the particles it writes (not in its own outer border). Then a reader sees the same values as in one piece: later in the
+pass than every writer, it runs on a range plus the borders of the later stages, where the writers have already
+recomputed the same values. Today that is pass 1's `kPlateSide` (set once, from the solid surfaces and the position;
+`ApplyPlateSides`), written by stage 3 and read by stage 4 (`ParticlesToGrid`). The step does not use the count
+`ApplyPlateSides` returns (design 10, 5.2 item 3 drops it), so a count that includes border particles is harmless.
+Stage 4's `ComputeInternalForces` runs over the range plus stage 4's touching border, as every stage runs on the
+range plus the borders of the later stages, so `ParticlesToGrid` finds the internal force of border particles
+computed (design 10, 5.2 item 4; the values in border blocks are thrown away, but a failure of a border particle
+fails the range that computed it: the try is rejected either way, as in 07, section 6). The guard is
+`CheckParticleWriteBack` (3.7) over the stage table (section 4, item 11). Pass 1 copies its results for the solve from
+the loaded arrays into the whole-grid arrays on the GPU (`WriteStepArrayBlocks` slices; a range is one run of blocks in
+both, at `range()` in the piece and `range_in_whole_grid()` in the whole grid) and its geometry with
+`pressure::WriteSnapshotRange` (A15), and `ReadBatch` returns to the CPU only what pass 2 needs, with
+`particles::ReadParticleGroups` for the range only.
 
 `ApplyStagesInBatches` (`<proc-apply-stages-in-batches>`): 1 cut: the largest `n <= plan.max_blocks_per_batch` for
 which every range of `grid::BuildRanges(try grid, n)` with its pass-1 stacked border has at most
 `max_loaded_blocks` blocks (bisection with `FindStackedBorder`); none: `kStageFailed`, `module = kBatches`,
-`module_error = kBatchDoesNotFit`; 2 pass 1 per range: `WriteBatch`, the `run` of stages 3 to 9, `ReadBatch`; 3
-stage 3's `run_whole_grid`, stage 9's `run_whole_grid`, then 10 to 13 on the whole try; 4 pass 2 (14, 15, 16, 18, 19 `run`), then (later group
-only, A64) 16's `run_whole_grid`, stage 17, 19's `run_whole_grid`. A stage outcome other than `kNone` ends the call. After stage 13
-the solvers' `SolveCopyReport`s are summed into `BatchReport`. If the guard test on stage order (batched pass order
-against the one-piece order of stages 16 to 18) fails, or a stage rejects on incomplete inputs in the outer border
-blocks of a piece, the implementer stops and reports: the fix belongs in the module that owns the stage.
+`module_error = kBatchDoesNotFit`; 1a before any load, `CheckParticleWriteBack` for each pass with that pass's
+write-back set (pass 1: first 3, last 9; pass 2: first 14, last 19, stage 17 not a batched stage but checked by part
+(c)); a failure: `kStageFailed`, `module = kBatches`, `module_error = kBadInput`, `context.stage` =
+`BatchesFailure::stage`, `rejected_in` = `kFindSolidSurfaces` (nothing has run; design 10, 3.1); 2
+pass 1 per range: `WriteBatch`, the `run` of stages 3 to 9, `ReadBatch`; 3 stage 3's `run_whole_grid`, stage 9's
+`run_whole_grid`, then 10 to 13 on the whole try; 4 pass 2 (14, 15, 16, 18, 19 `run`), then (later group only, A64) 16's
+`run_whole_grid`, stage 17, 19's `run_whole_grid`. A stage outcome other than `kNone` ends the call. After stage 13 the
+solvers' `SolveCopyReport`s are summed into `BatchReport`. If the guard test on stage order (batched pass order against
+the one-piece order of stages 16 to 18) fails, or a stage rejects on incomplete inputs in the outer border blocks of a
+piece, the implementer stops and reports: the fix belongs in the module that owns the stage.
 
 ### 5.9 The solves, and what a batched run costs
 
@@ -1682,18 +1734,19 @@ RunPlan::allowed_bytes`.
    bytes_per_loaded_particle), limits.max_cell_blocks)`, with `(1 - solve_piece_share) * room` in place of
    `allowed - whole` for `kInPieces`; `max_loaded_particles = max_loaded_blocks * particles_per_block`.
 4. Blocks are ordered `z` first, so a range is a slab: `layer = (domain cells along x / 4) * (along y / 4)` at the
-   smallest width; `T = floor(max_loaded_blocks / layer) - 8`; `max_blocks_per_batch = T * layer`;
+   smallest width; `T = floor(max_loaded_blocks / layer) - 10`; `max_blocks_per_batch = T * layer`;
    `kBatchDoesNotFit` when `T < 1` or `max_blocks_per_batch < min_blocks_per_batch`. `range_share_of_loaded =
-   T / (T + 8)`; `batch_count = ceil(start blocks / max_blocks_per_batch)`; `bytes_copied_per_try = (2 /
+   T / (T + 10)`; `batch_count = ceil(start blocks / max_blocks_per_batch)`; `bytes_copied_per_try = (2 /
    range_share_of_loaded + 2) * start blocks * (per block + particles_per_block * per particle)`. CHANGED (A66):
    `start blocks = counts.start_cell_blocks` (the blocks of `step::BuildStartCells`' grid, not of an all-smallest
    cover). NEW (A68): `slab_limit` is filled here, on success and on this item's `kBatchDoesNotFit` (3.7): with `L =
    blocks_per_layer`, `b = per block + particles_per_block * per particle` (`bytes_per_full_loaded_block`), `R` = the
-   room of item 3, `T_min = max(1, ceil(min_blocks_per_batch / L))`, `n = T_min + 8`: `needed_bytes = n L b`,
+   room of item 3, `T_min = max(1, ceil(min_blocks_per_batch / L))`, `n = T_min + 10`: `needed_bytes = n L b`,
    `plan_area = X Y` (domain extents), `max_plan_area = R x 16 w_min² / (n b)` (a block covers `(4 w_min)²` of plan
-   area, so a slab of `n` layers of area `a` needs `n a b / (16 w_min²)` bytes). Worked (`tradeoff-particles.md` 1.6):
-   `R` about 9.6 GB, `b` about 540 kB, `n = 9`: about 3.2 m² at 1 cm, 0.8 m² at 0.5 cm; the pool 10 x 5 m at 1 cm
-   (`L` = 250 x 125 = 31,250) needs `9 x 31,250 x 540 kB` = 152 GB and cannot run batched in this version.
+   area, so a slab of `n` layers of area `a` needs `n a b / (16 w_min²)` bytes). Worked (method of
+   `tradeoff-particles.md` 1.6, five layers):
+   `R` about 9.6 GB, `b` about 540 kB, `n = 11`: about 2.6 m² at 1 cm, 0.65 m² at 0.5 cm; the pool 10 x 5 m at 1 cm
+   (`L` = 250 x 125 = 31,250) needs `11 x 31,250 x 540 kB` = 186 GB and cannot run batched in this version.
 5. CPU: every `where = kCpu` row (the particles, the per-try arrays only particle stages read, and in `kInPieces`
    the solvers' working buffers) at most `RunPlan::allowed_cpu_bytes`, else `kStateDoesNotFitCpu`.
 6. Report: `max_solve_loaded_blocks`, `solve_batch_count` (start grid, bisection as `pressure::ApplySolveBatches`
@@ -1714,7 +1767,7 @@ the free memory of the day (`ReadMemoryAvailable(run_on)`, its `free_bytes`).
 pass 1 down, the snapshot before forces and what pass 2 reads of transfer's arrays, 25 kB; pass 2 up, 79 + 25
 kB; pass 2 down, the changed particle arrays, 66 kB. About 275 kB per block of a range, and the uploads are
 multiplied by `1 / range_share_of_loaded`. Blocks are ordered by `z` first, so a range is a horizontal slab and
-its border is the layers above and below: a slab of `T` layers loads `T + 8` layers in pass 1. A range thinner
+its border is the layers above and below: a slab of `T` layers loads `T + 10` layers in pass 1. A range thinner
 than one layer of the scene has more border than content. With `kInPieces`, add per try the solves' copies:
 `solve_bytes_per_iteration` times the iteration count, plus the equation build (about 5 sweeps) and the
 correction and check (2 sweeps); `BatchReport` measures them.
@@ -1793,13 +1846,14 @@ analytic error stays within its test's tolerance and within 1.2 x the reach-8 er
 comparison; otherwise 8 stays.
 
 **(2) Coarser cells on calm surfaces (later)** (decision 42) **together with batches cut by columns or tiles
-(later).** Design sketch, marked later, no task in the first version. *Why:* a slab batch must hold `T + 8 >= 9`
+(later).** Design sketch, marked later, no task in the first version. *Why:* a slab batch must hold `T + 10 >= 11`
 layers of smallest-level blocks, each layer `(X / 4 w_min) x (Y / 4 w_min)` blocks at `b` (about 540 kB) per loaded
 block, inside the room `R` the plan leaves (about 9.6 GB of a 13.05 GB budget), so the plan area is capped at
-`a_max = R x 16 w_min² / (9 b)`: about 3.2 m² at 1 cm and 0.8 m² at 0.5 cm (`SlabLimit`, 5.9 item 4). *Sketch:* each
-batch is an x-y tile of blocks spanning every height; the batch plan chooses a tile side `s` (in blocks) so that
-`(s + 2 kBorderLayers)² x (blocks per column) x b <= R`, with `kBorderLayers = 4` (a name for the later group: the
-stacked border's depth in blocks on each side, the 4 + 4 of a slab's `T + 8`); borders become four lateral sides of
+`a_max = R x 16 w_min² / (11 b)`: about 2.6 m² at 1 cm and 0.65 m² at 0.5 cm (`SlabLimit`, 5.9 item 4).
+*Sketch:* each batch is an x-y tile of blocks spanning every height; the batch plan chooses a tile side `s` (in
+blocks) so that
+`(s + 2 kBorderLayers)² x (blocks per column) x b <= R`, with `kBorderLayers = 5` (a name for the later group: the
+stacked border's depth in blocks on each side, the 5 + 5 of a slab's `T + 10`); borders become four lateral sides of
 `kBorderLayers` block columns (none above or below); solve pieces become tiles with the same borders; the fixed-order
 rule for sums that cross batches stays (block partials, tree sum in the whole grid's block order, 5.10), and the batch
 order keeps ascending block index inside each tile; the stage places (5.8) do not change. Since blocks are ordered `z`
@@ -1931,14 +1985,20 @@ terms), demanded within `1e-13` of the cell width.
 | Two liquids, material sets (NEW; A64 form) | two non-mixing liquids, deep, side by side, both in the one liquid set, with a snow set beside them; 50 steps | first version: snow cells keep their size, every liquid cell holds particles of its level, each material's particle totals kept per resize, `MaterialSetKey` checked; later group: `ApplyGridOnlyRegionToGrid` adds every record to the liquid set's arrays and nothing to the snow set's; no record holds two materials; cells along the contact stay in the particle region; each set's `MaterialSetKey` checked (`kWrongMaterialSet` on a swapped array) | exact |
 | Gas beside liquid (NEW, A10; A64 form) | smoke over a moving water surface in a deep tank, cells resized every step | the seven gas arrays remapped: gas amount kept; every cell holding or touching gas at the smallest size; (later group: no grid-only cell touches a gas cell); gas markers never removed `kIntoGridOnlyRegion`; `ComputeLiquidTotals` with the liquid set leaves the markers out | `kAmountTolerance`; exact |
 | Full-particle comparison (not in the first version, A64) | standing wave in a deep tank, with and without the grid-only region, same cells | surface height within one smallest cell; kinetic energy within 5 % over 2 s | as stated |
-| C2 (CHANGED, A67) | region of 5 x 5 x 5 cells split in one resize, particles everywhere | every particle is split with the conservation of particles 5.4; ~~the others keep their size and are counted~~ those less than 1.5 widths inside on either grid are counted in `incomplete_split_count` (count from positions, test side) | particles' tolerances |
+| C2 (CHANGED, A67, A130) | region of 5 x 5 x 5 cells split in one resize, particles everywhere | every particle is split with the conservation of particles 5.4; none is refused | particles' tolerances |
 | ~~Drift across a size change~~ **replaced** (A67) | ~~a particle carried across an existing size change, then several resizes~~ a smallest-level particle carried down across an existing size change into a coarser cell, then several resizes | ~~never split or merged; counted in `skipped_incomplete_count`~~ counted in `mismatched_particle_count` at the first pass after the crossing; merged within 16 passes or counted as lone (`ResizeCells, DriftAcrossSizeChange_MatchedOrCounted`, replaces `..., DriftAcrossSizeChange_NeverSplit`) | exact |
 | Failed resize | make each of steps 4 to 8 of 5.1 fail (limit of blocks, limit of particles, a NaN) | snapshot bytes equal to those taken after the step's commit; `state_version` unchanged; the storage is given back and the next step commits | exact |
 | Nothing to do (CHANGED, A67) | resize twice in a row, no mismatched particle | second call: `resized = false`, same `state_version`, `mismatched_particle_count` 0 | exact |
-| Slab limit named (NEW, A68) | pool 0.8 x 0.8 m at `w_min` 0.0125 m (`blocks_per_layer` 16 x 16 = 256), allowed bytes chosen so the loaded room holds 8 layers of full blocks plus 100 B; the same with room for 10 layers | first: `kBatchDoesNotFit` with `slab_limit` {256, 9, `b`, room, `9 x 256 x b`, 0.64 m², `room x 16 x 0.0125² / (9 b)`} and `needed_bytes`, `allowed_bytes` equal to its two byte fields; `max_plan_area` in [0.5688, 0.5690] m² (8/9 of 0.64); second: a plan with `T` = 2 and the same `slab_limit` formula (`BuildBatchPlan, LayerDoesNotFit_ReportsSlabLimit`, `..., Fits_ReportsSlabLimit`) | exact; 1e-15 relative for the area |
+| Slab limit named (NEW, A68) | pool 0.8 x 0.8 m at `w_min` 0.0125 m (`blocks_per_layer` 16 x 16 = 256), allowed bytes chosen so the loaded room holds 10 layers of full blocks plus 100 B; the same with room for 12 layers | first: `kBatchDoesNotFit` with `slab_limit` {256, 11, `b`, room, `11 x 256 x b`, 0.64 m², `room x 16 x 0.0125² / (11 b)`} and `needed_bytes`, `allowed_bytes` equal to its two byte fields; `max_plan_area` in [0.5817, 0.5819] m² (10/11 of 0.64); second: a plan with `T` = 2 and the same `slab_limit` formula (`BuildBatchPlan, LayerDoesNotFit_ReportsSlabLimit`, `..., Fits_ReportsSlabLimit`) | exact; 1e-15 relative for the area |
 | Batch plan (changed, A15) | rows chosen so the whole-grid arrays are below and above the share; allowed bytes between the batched layout with solves in pieces and the one with whole solves; a solve piece below three layers; CPU rows above `allowed_cpu_bytes`; a layer wider than a batch; one and three material sets | `kWholeGridOnProcessor`, `kInPieces` (every row sum below `allowed_bytes`), `kBatchDoesNotFit`, `kStateDoesNotFitCpu`, `kBatchDoesNotFit`; `max_loaded_blocks` falls with each extra set; runs with no GPU (`BuildBatchPlan, WholeGridBelowShare_SolveOnProcessor`, `..., WholeGridAboveShare_SolveInPieces`, `..., FitsOnlyWithSolvesInPieces`, `..., SolvePieceBelowThreeLayers_IsBatchDoesNotFit`, `..., CpuRowsAboveAllowedCpu_IsStateDoesNotFitCpu`, `..., LayerWiderThanABatch_IsBatchDoesNotFit`, `..., MoreMaterialSets_FewerLoadedBlocks`, `..., RunOnGpuWithoutAGpu_StillPlans`) | exact |
 | Plan report (NEW, A15) | open-top wave; closed box | `bytes_on_processor`, `bytes_on_cpu` equal `ComputeMemoryBytes` of the rows by `where`; `solve_loads_per_iteration == 3 * solve_batch_count` (wave), `4 *` (box) (`BuildBatchPlan, ReportsBudgetsAndCopies`) | exact |
 | Stacked border (changed, A15: pass 1 only) | for each stage k of pass 1, the run parts after k null, on a mixed-size grid (deep tank after 5 resizes) | the arrays pass 1 wrote, batched against the same stages on the whole grid: same bytes (`ApplyStagesInBatches, PassOneStagePrefix_SameBytesAsWholeGrid`; replaces `EveryStagePrefix_SameBytesAsOnePiece`) | exact |
+| Particle border rule (NEW, Ruling 1) | hand-made stage tables for one pass, `write_back` `{kPosition}`: (1) writer W (index 5) writes `{kPosition}` without the idempotent mark, reader R (index 7) reads it in border blocks | `CheckParticleWriteBack` fails `kBadInput` with `stage` = W, the writing stage (`CheckParticleWriteBack, WrittenBackFieldWithoutIdempotentMark_IsCaught`); the same table with W's mark set, or with `write_back` `{kMass}`, or with R reading only `{kMass}`, or with no stage reading `{kPosition}` in border blocks, passes | exact |
+| Particle border rule, order (NEW) | the table of the row above with W's mark set and the indices swapped (reader at 5, idempotent writer at 7); and a stage that both writes `{kPosition}` idempotently and reads it in border blocks | fails `kBadInput` with `stage` = the reader (5; the stage itself in the second table) (`CheckParticleWriteBack, ReaderBeforeWriter_IsCaught`, `..., WriterReadingItsOwnBorder_IsCaught`); a reader at 7 after the idempotent writer at 5 passes | exact |
+| Particle border rule, stage 17 (CHANGED) | pass 2 call (`first` 14, `last` 19) on a table where stage 17 writes `{kPosition}` and stage 18 reads `{kPosition}` in border blocks, `write_back` `{kPosition}`; then stage 17 writing `{kMass}` instead; then stage 17 writing `{kPosition}` with the reader at stage 16 | first: `kBadInput` with `stage` = 18, because one piece runs 17 before 18 and a batched run after it (`CheckParticleWriteBack, WholeStateWriterBeforeBatchedReader_IsCaught`); the other two succeed; the same writer at stage 16 without the mark fails with `stage` = 16; production stage 17 (empty entry) passes (`..., ProductionPassTwo_Passes`) | exact |
+| Particle border rule, production (NEW) | the real `kStages` and `kStagePlaces`, pass 1 (first 3, last 9, `write_back` `{kPlateSide}`) and pass 2 (first 14, last 19, `write_back` every field `BuildFieldsToChange` accepts) | `CheckParticleWriteBack` returns success for both; `ApplyStagesInBatches` passes its check (`CheckParticleWriteBack, ProductionPassOne_Passes`, `..., ProductionPassTwo_Passes`); the values of the arrays are checked in design 10, section 7 | exact |
+| Particle border rule, caller (CHANGED) | `ApplyStagesInBatches` with the production table except that stage 3's `particle_fields_set_idempotently` is empty, so pass 1 (`write_back` `{kPlateSide}`) finds stage 3 writing `kPlateSide` without the mark while stage 4 reads it in border blocks | `kStageFailed`, `module` `kBatches`, `module_error` `kBadInput`, `context.stage` = 3 (`ApplyStagesInBatches, BadStageTable_ReportsTheStage`), `rejected_in` = `kFindSolidSurfaces`, nothing loaded | exact |
+| Internal force in border blocks (NEW, Ruling 11) | a snow block and a springy block cut by a range boundary, batches of several cuts, against one piece; the particles of stage 4's touching border layer around each cut are hand-set to a deformed state (`springy_deformation` not the identity, `permanent_volume_change` not 0), so their internal force is not zero; the loaded `internal_force_per_area` is filled with a sentinel first | the face sums of `ParticlesToGrid` (stage 4) equal in one piece and in batches: `ComputeInternalForces` ran over the border too; the old call on the range alone gives different sums (checked) (`ApplyStagesInBatches, InternalForceAcrossRangeCut_SameFaceSumsAsOnePiece`; design 10 row `TryStep, InternalForceInBorderBlocks_SameFaceSumsAsOnePiece`) | exact (pass-1 results, as the stacked-border row above) |
 | Stacked border, buffer form (NEW, A17) | 100 random grids, CPU buffers | `FindStackedBorder` equals the vector form of `grid::FindBorderBlocks` layer by layer (the span form is retired, grid Ruling 66) (`FindStackedBorder, PassOne_EqualsRepeatedFindBorderBlocks`) | exact |
 | Piece map (NEW, A17) | loads of several ranges | `bytes_from_processor` grows by 4 B per loaded block per load (`WriteBatch, PieceMapReadBackOncePerLoad`) | exact |
 | Pass-1 geometry (NEW, A15) | after pass 1 | the whole buffers' snapshot rows equal `FindLiquidSurface` on the whole try (`ReadBatch, PassOneGeometryEqualsWholeGrid`) | exact |
@@ -2008,7 +2068,7 @@ Outline (amended 2026-11-15, A41 to A64): 1 why resizing is its own transaction 
 shared wanted width (depth, solids, shear with the reference speed, times the refinement volume's factor (A78, A79); the surface smallest),
 the held gradient and the merge wait of time and steps, and particles that follow their cells' levels in deep
 liquid with the cost bound (`<proc-compute-cell-size-changes>`); items 6 to 8 below only with the later group (A64); 3 the cells that must also split; 4 remap of amounts, pressures, labels and face flows; 5
-splitting particles needs both grids, and (A65 to A67) particle size follows the cell: the start on
+splitting particles runs on the resized grid, and (A65 to A67) particle size follows the cell: the start on
 `BuildStartCells`' grid, mismatched particles split or merged at every pass, the energy of a merge; 6 two regions and one ledger, one material per record; 7 the grid-only
 region inside a step; 8 region transfer by particles; 9 batches: what stays on the GPU in each mode, two
 passes, the stacked border, the three ways to run and how the planner chooses and reports the memory budgets and
@@ -2093,7 +2153,7 @@ energy`; (A68) `SlabLimit`, `plan-area limit` (`max_plan_area`), `slab batch`, `
 |---|---|---|
 | (none) | `SlabLimit`, `BatchPlan::slab_limit`, `BatchesFailure::slab_limit`, `bytes_per_full_loaded_block`, `loaded_batch_room_bytes`, `max_plan_area` | NEW (A68) |
 | (none) | `ResizeResult::size_change_kinetic_energy`, `ResizeResult::mismatched_particle_count` (step's, decided here) | NEW (A67) |
-| `skipped_incomplete_count` as the drift count of C2 | `skipped_incomplete_count` is removed from `AdjustParticleCountResult` (nothing is skipped any more); drifted particles are counted in `mismatched_particle_count` (counted at the start of the pass), incomplete splits in `incomplete_split_count`; `kinetic_energy_lost` (merges only) stays beside the new `kinetic_energy_change`, which is the one wired into the reports (particles' names) | CHANGED (A67) |
+| `skipped_incomplete_count` as the drift count of C2 | `skipped_incomplete_count` is removed from `AdjustParticleCountResult` (nothing is skipped any more); drifted particles are counted in `mismatched_particle_count` (counted at the start of the pass); `kinetic_energy_lost` (merges only) stays beside the new `kinetic_energy_change`, which is the one wired into the reports (particles' names) | CHANGED (A67) |
 
 Replaced on 2026-11-14 (A29, A31): `grid::ReleaseBuffers` -> `grid::TakeBuffers`; `SumScratch` / `OrderScratch`
 -> `SumBuffers` / `OrderBuffers`; `GridScratch` -> `grid::GridBuilderBuffers`; "scratch" -> "working buffers";
@@ -2143,7 +2203,7 @@ Decision: Q5 `RegionKind { kParticleRegion, kGridOnlyRegion }`, `owner` banned a
 Q24 a; Q39, Q40, Q41 as proposed; Q42 a; all recommended option (owner's standing instruction, 2026-11-14).
 Q41 (`BuildGrid` on the CPU in a GPU run) is replaced by owner answer A17 (decision 18).
 Q16 / C1: viscosity runs the joint solve (`viscosity::SolveViscosityAndPressure`), owner answer A5 and A6.
-Q17 / C2: both grids, as question 4 below, `changes-to-apply.md` (03 Particles).
+Q17 / C2: one grid, as question 4 below (owner A130).
 
 1. **How liquid crosses between the two regions.** `main` moves amounts by the face flow and corrects one
    particle's mass, and rejects a particle that enters a grid-only cell.
@@ -2168,17 +2228,12 @@ Q17 / C2: both grids, as question 4 below, `changes-to-apply.md` (03 Particles).
    ingredient_volume; }`; b) `LiquidAmount` with the same fields. Recommendation: a and a.
    Decision: a and a: `carried_velocity`, no `grid_velocity`; `GridOnlyAmounts`. Source: recommended option
    (owner's standing instruction, 2026-11-14).
-4. **Conflict C2 / Q17: both grids, as on `main`.** `AdjustParticleCount` runs inside `ResizeCells` and
-   takes the committed grid for the old size and the resized grid for the new one (section 4). A particle
-   that drifts across a size change is then never split or merged. Option a of Q17 (a flag) has the same
-   consequence and needs transfer and a flag bit; option c drops the check. Recommendation: both grids.
-   Please confirm the consequence is acceptable; the alternative is a new split rule for incomplete
-   neighbourhoods, which is an experiment.
-   Decision: both grids; `AdjustParticleCount`, `SplitParticle` and `MergeParticles` take two grids and two
-   `NeighbourhoodInputs` and are called only inside the resize transaction; ~~a particle that drifts across an
-   existing size change is never split or merged (5.4)~~ **replaced** by decision 50 (A67: such a particle is split
-   or merged at the next pass; the both-grid check counts an incomplete split instead of refusing it). Source:
-   `changes-to-apply.md` (03 Particles, "Conflict C2 is settled as module 11 designed it"); owner answer A67.
+4. **Conflict C2 / Q17: one grid (owner A130).** `AdjustParticleCount` runs inside `ResizeCells` on the resized grid,
+   after `GroupParticlesByBlock` for it, and makes no neighbourhood check (section 4). A particle that drifts across a
+   size change is split or merged at the next pass (decision 50). Decision: one grid;
+   `AdjustParticleCount(ParticlesTry&, const grid::StaggeredGrid&, grid::CellBlockRange)`, no `SplitParticle`,
+   `MergeParticles` or `NeighbourhoodInputs`; called only inside the resize transaction. Source: owner answers A129,
+   A130 (particles Ruling 16, planning f37902e9); A67 for the drifting particle.
 5. **The cell size rule is new.** `main` only decides from wanted widths the caller supplies. Proposed:
    smallest cells within 8 smallest widths of the surface and 2 of a solid, then width proportional to the
    distance; merge after 0.25 s; no camera wish; snow, sand and cut solids keep one size. Alternatives: a
@@ -2434,11 +2489,10 @@ Q17 / C2: both grids, as question 4 below, `changes-to-apply.md` (03 Particles).
     purpose, because they test the coarsening cascade and its time; they say so. Source: owner answer A66;
     `plan-decisions.md` A66.
 50. **(A67) Mismatched particles at every pass.** `ResizeCells` calls the extended `particles::AdjustParticleCount` at
-    every pass over all blocks; the "nothing to do" check (5.1 step 3) runs it on the committed grid as both grids
+    every pass over all blocks; the "nothing to do" check (5.1 step 3) runs it on the committed grid
     and is "nothing to do" only when it finds no mismatched particle (plan decision: the count is the pass's own, no
-    extra pass or copy; requires `AdjustParticleCount` to accept the same grid twice, a read-only aliasing); a
-    particles-only change commits a same-cell resize with `version + 1`. The both-grid check stays only for changed
-    cells and counts an incomplete split instead of refusing it. The statement "a particle that drifts across an
+    extra pass or copy); a particles-only change commits a same-cell resize with `version + 1`. No split is refused for
+    an incomplete neighbourhood (A130). The statement "a particle that drifts across an
     existing size change ... keeps its `size_level` for good" is **replaced**. Report: the new
     `AdjustParticleCountResult` fields in `ResizeCellsReport::particle_count`; `kinetic_energy_change` and
     `mismatched_particle_count` copied into the new `step::ResizeResult::size_change_kinetic_energy` and
@@ -2464,6 +2518,16 @@ Q17 / C2: both grids, as question 4 below, `changes-to-apply.md` (03 Particles).
     than `w_min` nor coarsen any surface. Product, not harmonic mean (the harmonic mean cannot say "as the physics
     wants" and bounds the result between the two widths). Source: A72, A73, A77, A78, A79; `plan-decisions.md`
     "Refinement volume (A78, A79; reshapes A72, A73, A77)".
+53. **The border rule is about write-back (Ruling 1, refined by the coordinator, 2026-11-30).** The first wording
+    (no stage reads border particle values an earlier range wrote) contradicted pass 1: `ReadBatch` writes
+    `kPlateSide` back per range and stages 3 and 4 read it in the next range's border. Decision: a field a stage reads
+    in border blocks is written back only if every stage of the pass that writes it does so idempotently, every
+    reader comes after every writer and a writer reads it only for the particles it writes; the guard
+    `CheckParticleWriteBack` checks the stage table (`particle_fields_written`, `particle_fields_set_idempotently`,
+    `particle_fields_read_in_border`) and fails `kBadInput` naming the first stage in table order that breaks it. It
+    also fails a stage placed outside the passes between their stages (stage 17) that writes a field a later stage of
+    the range reads in border blocks, since one piece and batches run it in a different order (part (c), fix round 3).
+    Source: owner answer, round 1 (a), 2026-11-30, as refined by the coordinator ruling of the same day.
 
 **Open**
 
@@ -2499,6 +2563,6 @@ Q17 / C2: both grids, as question 4 below, `changes-to-apply.md` (03 Particles).
    report calibration findings to the owner instead of changing defaults.
 9. (A64) The gating tolerance 5 % of `GridOnlyRegion, StandingWave_KeepsAmplitude` is a starting value.
 10. (A67) `kMaxMergeWaitPasses = 16` and a lone particle persisting without a time bound (`plan-decisions.md` owner
-    question 1 of A65–A68); splits no longer refused for an incomplete neighbourhood (question 2).
+    question 1 of A65–A68); no split is refused for an incomplete neighbourhood (A130).
 11. (A68) The surface-reach decision rule's 1.2 x factor, and the tile side rule of 5.11 (2), are starting values
     for the later groups.

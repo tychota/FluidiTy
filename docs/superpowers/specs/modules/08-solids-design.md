@@ -887,7 +887,7 @@ material_index, cell_blocks)`, `BuildFieldsToChange` with `Field::kPlateSide`, `
 `Field::kFittedVelocityChange`; `ParticleFields::cell_blocks`, `id`, `position`, `mass`, `size_level`,
 `velocity.for_next_step`, `fitted_velocity_change`, `rest_volume`, `plate_side`, `group_begin`, `cell_begin`;
 `ParticleFieldsToChange::velocity.for_next_step`, `fitted_velocity_change`, `plate_side`; `ArrayToChange`.
-`plate_side` is copied by `SplitParticle`, required equal by `MergeParticles` (`kParticlesDiffer`), moved by
+`plate_side` is kept by `AdjustParticleCount` (split children keep it; a merge class has one), moved by
 regrouping and by `WriteParticleGroups`/`ReadParticleGroups`, and stored by `ParticlesSnapshot`: that is how
 the cut history survives (5.9).
 

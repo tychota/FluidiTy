@@ -301,7 +301,8 @@ struct InternalForcesInputs {
   std::span<const double> smallest_cell_width;  // m, per material_index: smallest cell that holds it.
 };
 struct InternalForcesResult { double step_limit = 0; };  // s. +infinity when nothing has internal force.
-// Fills internal_force_per_area for every particle of the range. Fails: kStepTooLong, kDeformationCollapsed,
+// Fills internal_force_per_area for every particle of the blocks it is given: stage 4 gives the range plus its
+// touching border (Ruling 11), a one-piece run every block. Fails: kStepTooLong, kDeformationCollapsed,
 // kMaterialUnstable, kWrongFields, kNotFinite, kBuffersTooSmall, kRunOnCallFailed.
 std::expected<InternalForcesResult, MaterialsFailure> ComputeInternalForces(
     const InternalForcesInputs& inputs, const MaterialSettings& settings, MaterialBuffers& buffers);
@@ -680,7 +681,13 @@ is the same formula in a loop.
   `math::TreeSum` per block, then a `math::TreeSum` over blocks (5.8). The reported failure is the lowest
   particle id (an integer minimum over the error codes), so it is the same on every run.
 - **Cell blocks and border.** Every operation takes a `CellBlockRange` and touches only its particles,
-  faces, cells. No border cell is read: the reach of a particle onto faces is transfer's concern.
+  faces, cells. No border cell is read: the reach of a particle onto faces is transfer's concern. One exception
+  (Ruling 11): stage 4 calls `ComputeInternalForces` with the range plus the touching border it loads, a block list
+  that includes border blocks, because `ParticlesToGrid` reads the internal force of border particles; each
+  particle's result depends on that particle alone, so the values computed in the border blocks are the ones its own
+  range computes, and they are thrown away. A failure of a border particle is not thrown away: it fails the range that
+  computed it, and the try is rejected either way, as its own range would reject it (the particle named may differ from
+  the one a single piece names). `ComputeParticleFriction` stays on the range.
   `ComputeOwnMotionShares` reads the corners of the particle's own cell only.
 - **Memory estimate entries** (`BuildMaterialsMemoryEstimate`): 72 B per particle with internal force, 8 B friction, 16 B
   shares, 9 B working buffers, all `kOneStepTry`, `copies = 1`; 24 B per face place `kOneCall`; 24 B per cell block

@@ -63,9 +63,11 @@ change of x velocity per meter of y).
 // transfer_error.h (formula)                                                        all names NEW
 enum class TransferError : std::uint8_t {
   kNone,                 // No error. For shared formulas that report through a TransferError*.
-  kBadInput,             // A value is not finite or out of range (negative mass, a share outside 0..1).
+  kBadInput,             // A value is not finite or out of range (negative mass, a share outside 0..1). Particles never
+                         //   hands a mass at or below 0 to this module; the mass check is defensive (5.2).
   kWrongGridVersion,     // An array was built for another grid version or another step try.
-  kParticlesNotGrouped,  // Particles are not grouped by cell block at their current positions.
+  kParticlesNotGrouped,  // The try's grouping does not fit: a particle waits, is marked, moved, or was grouped for
+                         //   another grid version.
   kNoFaceOnSameSide,     // On one axis, no nearby face is on the particle's side. Active cells are missing.
   kTooManySidesAtFace,   // Particles on more than kMaxSidesAtFace different sides reach one face.
   kFaceCannotBeFilled,   // A face needs a filled value but has no source face and no solid velocity.
@@ -73,6 +75,8 @@ enum class TransferError : std::uint8_t {
   kWrongMaterialSet,     // NEW. An input array was written for another material set than material_is_counted.
   kNotFinite,            // A sum or a result overflowed.
   kRunOnCallFailed,      // CheckCanRunOn failed for the chosen processor, or a call to it failed.
+  kInternalFault,        // NEW. A state no input produces: a fault in FluidiTy, not in the scene (a particles or grid
+                         //   kInternalFault, or a particles error these calls cannot cause). Report it with the scene.
   kOutOfMemory,          // NEW (A58; reconcile item 31). Last value. Only the builders: the run's RunMemory or
                          //   the processor could not hold a buffer; magnitude = bytes asked.
 };
@@ -130,8 +134,8 @@ struct SidesAtFace {                                          // NEW
 };
 struct GridFromParticles {                                    // NEW. Buffers, valid for one step try. One
                                                               //   instance per material set; sums of that set only.
-  grid::FaceValues<double> mass;            // kg.
-  grid::FaceValues<double> momentum;        // kg m/s, along the face's axis.
+  grid::FaceValues<double> mass;            // kg. For the gas set: a sum of marker weights, not kg (5.8).
+  grid::FaceValues<double> momentum;        // kg m/s, along the face's axis (marker weight m/s for the gas set).
   grid::FaceValues<double> force;           // N, along the face's axis. Zero where no solid particle reaches.
   grid::FaceValues<double> weight_sum;      // No unit. Sum of the normalised weights the face received.
   grid::FaceValues<double> velocity;        // m/s. Zero unless value_kind is kFromParticles. Later stages
@@ -146,7 +150,7 @@ struct GridFromParticles {                                    // NEW. Buffers, v
 struct ParticlesToGridInputs {                                // NEW
   const grid::StaggeredGrid& grid;
   grid::CellBlockRange blocks;                  // Faces owned by these blocks are written.
-  const particles::ParticlesTry& particles_try; // Grouped. Counted materials only are read, border blocks too.
+  const particles::ParticlesTry& particles_try; // Grouped (4). Counted materials only are read, border blocks too.
   std::span<const std::uint8_t> material_is_counted;  // NEW. The set (material_set.h).
   const SolidsAtFaces& solids_at_start;         // Sides and outside_solid at the start of the step.
   // Pa, one matrix per particle in grouped order. One entry per material_index, on the simulation's
@@ -365,15 +369,55 @@ std::vector<MemoryEstimateEntry> BuildTransferMemoryEstimate(std::uint32_t ingre
                                                std::size_t sets_without_solve);     // NEW parameter.
 ```
 
-Contracts common to the four stages and `ComputeCellsFromParticles`. Inputs are read-only. Each call works on
-one material set: it reads only particles of counted materials, writes only that set's arrays, and records the
+Contracts common to the four stages and `ComputeCellsFromParticles`. Inputs are read-only in their newest values
+(`BuildFieldsToRead` may copy committed values into the try's buffer, 4). Each call works on
+one material set: it reads only particles of counted materials (the grouping check is per try: a moved or marked
+particle of an uncounted material fails the call too), writes only that set's arrays, and records the
 set's `MaterialSetKey`; an input array of another set is `kWrongMaterialSet`. A bad `material_is_counted`
-(wrong length, an entry not 0 or 1, no 1) is `kBadInput`. A failed stage sets `step_try` of its output to
-zero, so any later stage returns `kWrongStageOrder`; the committed state is never touched because the step
-works on a trial copy. The reported failure is the first in a fixed order: by pass (5.2), then by stable
-particle id or face index. Results are identical bytes for the same input on the same processor and build,
-do not depend on how the grid is cut into block ranges, and do not depend on the other sets or on the order in
-which the sets are run. No floating-point total over ranges is computed here; the result counts are integers.
+(length other than `particles_try.material_count()`, an entry not 0 or 1, no 1) is `kBadInput`. A failed stage sets
+`step_try` of its output to zero, so any later stage returns `kWrongStageOrder`; the committed state is never touched
+because the step works on a trial copy. The reported failure is the first in a fixed order: by pass (5.2), then by
+stable particle id or face index. Results are identical for the same input on the same processor and build, do not
+depend on how the grid is cut into block ranges, and do not depend on the other sets or on the order in which the sets
+are run. No floating-point total over ranges is computed here; the result counts are integers. "Identical" and "equal"
+for outputs mean every field equal, a double to the bit, compared as field words: the bytes of each field in declaration
+order, padding skipped (`SidesAtFace`, `SolidsAtFaces::side`, `GridSnapshot::side`, `FilledVelocity`, `GridAtParticle`
+and `TransferFailure` hold a `contact::PlateSide` or padding). `ToFieldWords` (in `testing/transfer_scenes.h`, one
+overload per type, as `particles::ToFieldWords`) produces them; digests of outputs are taken from the field words, never
+from the bytes of a struct. A stage writes every slot past a count with a fixed empty value, so every field of an output
+is defined and the words cover all slots: `SidesAtFace::side[k]` for `k >= count` is `{0, kNoPlate}`, and
+`GridSnapshot::filled[f][k]` for `k` at or past the number of sides reaching face `f` (all `k` for a face no particle
+reaches) is `{{0, kNoPlate}, 0.0, kNotNeeded}`. A material that does not carry an array has it null in `ParticleFields`:
+a null `plate_side` reads as `{0, kNoPlate}` for every particle of the material, a null `ingredient_fractions` as
+fraction 1. Every other array a stage reads (`position`, `velocity.for_next_step`, `fitted_velocity_change`, `mass`,
+`rest_volume`, `volume_ratio`, `flags`) is never null. Every call that reads particle positions (`ParticlesToGrid`,
+`ComputeCellsFromParticles`, `GridToParticles`) first runs `CheckGrouping` with `GroupingSettings{}` and then checks the
+positions of counted materials finite, lowest index first (`CheckParticleInput`, 5.2 pass 1; `kBadInput` with the
+particle id), because `NaN > limit` is false in `CheckGrouping`. `SaveGridBeforeForces` and `SaveGridAfterPressure` read
+no particles.
+
+Failures of other modules are mapped in this place only, by the private `ToTransferFailure` (6, `failure_mapping.h`),
+one overload per source type; section 4 and decision 17 point here. A `ParticlesFailure` keeps its particle id and
+magnitude and loses `material_index` (`TransferFailure` has no such field); `kNone` is never passed (debug assertion).
+A mapped failure sets `step_try` of the output to zero like any other.
+
+| Source value | `TransferError` |
+|---|---|
+| `particles::ParticlesError::kBadInput` | `kBadInput` |
+| `kGroupingStale`, `kMovedTooFarSinceGrouped` | `kParticlesNotGrouped` |
+| `ParticlesError::kRunOnCallFailed` | `kRunOnCallFailed` |
+| `ParticlesError::kInternalFault`, and any other `ParticlesError` | `kInternalFault` |
+| `grid::GridError::kBadInput`, `kTooManyCellBlocks` (a caller's grid is larger than the buffers) | `kBadInput` |
+| `GridError::kWrongGridVersion` | `kWrongGridVersion` |
+| `GridError::kPositionOutsideGrid` (unreachable: calls that read positions check them finite first) | `kInternalFault` |
+| `GridError::kRunOnCallFailed` | `kRunOnCallFailed` |
+| `GridError::kOutOfMemory` | `kOutOfMemory` (magnitude = bytes asked) |
+| `GridError::kInternalFault`, and any other `GridError` | `kInternalFault` |
+| `BufferError::kOutOfMemory`, `kRunMemoryTooSmall` | `kOutOfMemory` (magnitude = bytes asked) |
+| `BufferError::kRunOnCallFailed` | `kRunOnCallFailed` |
+| `BufferError::kSizeMismatch` (transfer's builders size every buffer from the same limits, as grid's `kInternalFault` row does; a scene too large is refused by the plan's caps first) | `kInternalFault` |
+| `RunOnError` from `CheckCanRunOn` (the chosen processor cannot run) | `kRunOnCallFailed` |
+| any other `BufferError` | `kInternalFault` |
 
 ## 4. Consumes from other modules
 
@@ -385,8 +429,8 @@ with the name its section 3 has).
 
 **Foundation, A58 (EXISTS; Foundation Tasks 17 to 19, `base/run_memory.h`):** `RunMemory`, `BuildRunMemory`,
 `BuildBuffer(RunOn, std::size_t, RunMemory&)`, the `RunMemory&` forms of `BuildSumBuffers` and `BuildOrderBuffers`,
-`ComputeRunMemoryBytes(estimate, counts, MemoryWhere where)`, `BufferError::kRunMemoryTooSmall` (mapped to this
-module's `kOutOfMemory`).
+`ComputeRunMemoryBytes(estimate, counts, MemoryWhere where)`, `BufferError::kRunMemoryTooSmall` (mapped by
+section 3).
 
 **Foundation additions (EXISTS, `shared-interface.md` section (a) and `changes-to-apply.md`):**
 `template <typename T> struct PerParticleVelocity { T for_next_step; T for_this_step; }` (owner A1);
@@ -419,17 +463,25 @@ The scaling this design describes in 5.1 is the grid's (5.4): transfer supplies 
 section 6 with `grid::BorderWidth`, `BuildRangeWithBorder` (which returns `std::expected`, A116) and `FindBorderBlocks` in the grid's fixed block
 order.
 
-**Particles (PROVIDED by particles 3.1 to 3.4).** `particles::ParticlesTry`, `material_count()`;
-`BuildFieldsToRead(particles_try, material_index, cell_blocks)` gives a `ParticleFields` per material with
+**Particles (PROVIDED by particles 3.1 to 3.4, as built).** `particles::ParticlesTry`; `ParticlesTry::material_count()`
+(PROVIDED by particles, added by transfer Task 0: the built `ParticlesTry` has only `particle_count(material_index)`
+and `waiting_count()`); `BuildFieldsToRead(const ParticlesTry&, material_index, cell_blocks)` returns
+`std::expected<ParticleFields, ParticlesFailure>` and gives a `ParticleFields` per material with
 `id` (stable `std::uint64_t`), `position` (m), `velocity.for_next_step` (m/s), `mass` (kg, all ingredients
-together), `rest_volume` (m3),
-`volume_ratio`, `ingredient_fractions`, `fitted_velocity_change` (1/s), `flags` (`kCarriesFittedChange`;
-`kHasOwnMotion` off is this design's `is_new`), `plate_side` (`contact::PlateSide`), `group_begin` and
-`cell_begin`. Transfer never writes particles: the step copies results into `ParticleFieldsToChange`.
-Grouping: particles of one cell block are contiguous and ordered by (cell place in block, stable id), with
-the first particle of every cell place in `cell_begin` (particles 5.8). `CheckGrouping` and
-`Particles::grid_version()` tell whether the grouping fits the grid and the current positions; otherwise this
-module returns `kParticlesNotGrouped`.
+together; for gas markers a positive weight, not a physical mass), `rest_volume` (m3),
+`volume_ratio`, `ingredient_fractions` (null when the material has one ingredient), `fitted_velocity_change` (1/s),
+`flags` (`kCarriesFittedChange`; `kHasOwnMotion` off is this design's `is_new`), `plate_side` (`contact::PlateSide`;
+null when the material has none), `group_begin` and `cell_begin`. The call may copy committed values into the try's
+buffer and changes no newest value, so each stage calls it once per material before any parallel work. Transfer never
+writes particles: the step copies results into `ParticleFieldsToChange`. Grouping, per material: blocks in the grid's
+block order, inside a block by cell place, then by ascending id. `group_begin[b]` is the first particle of block `b`;
+`cell_begin` holds the first particle of every cell place, counted from `group_begin[b]`, and a place ends where the
+next place of the block starts or at the end of the block's group. An index is valid for one grouping version.
+`CheckGrouping(particles_try, grid, GroupingSettings{})` alone decides whether the grouping fits the grid and the
+current positions; transfer calls it with `GroupingSettings{}` (`max_move_since_grouped = 0`), whatever limit the step
+grouped with; its `kGroupingStale` and `kMovedTooFarSinceGrouped` are `kParticlesNotGrouped` (section 3). Rule: the step
+groups with `max_move_since_grouped = 0` before transfer, and transfer's own check uses 0 too, so every particle lies in
+the cell `FindCellAt` gives at its exact position (the gathering rule of "From the grid as built").
 
 **Contact (PROVIDED by contact 3.2).**
 
@@ -537,7 +589,7 @@ Notation used only here: particle `p`, face `f` of axis `a`, raw weight `w`, off
 
 **5.1 Same-side weights (ported from `DepositCore`, now the only path).** For one particle and one axis the
 grid gives the nearby faces. A face is `same_side` for the particle when `outside_solid && face side ==
-particle side`. Over the same-side faces only:
+particle side` (a null `plate_side` array: `{0, kNoPlate}` on both). Over the same-side faces only:
 
 ```text
 S = sum w                      n_f = w_f / S                  (normalised weight, sums to 1)
@@ -556,11 +608,16 @@ numbers of `main` come back to rounding), domain sides, plates and size steps.
 
 **5.2 `ParticlesToGrid`.** Passes, also the order in which failures are reported:
 
-1. Check inputs: `material_is_counted` (5.8), grid version, grouping, and for counted materials only finite
-   positions, velocities and fitted changes, `mass >= 0`.
+1. Check inputs: `material_is_counted` (5.8), grid version, grouping (`CheckGrouping` with `GroupingSettings{}`: a
+   position written after grouping fails here first as `kParticlesNotGrouped`; `NaN > limit` is false, so a NaN
+   position passes it), and for counted materials only finite positions (checked explicitly, so a NaN position cannot
+   slip through), velocities and fitted changes, `mass >= 0` (particles never hands a mass at or below 0 to this
+   module: the check is defensive, made by `CheckParticleInput`).
 2. Per particle of a counted material, per axis: compute `S`, `G`, `mu` (5.1) into the working buffers (`TransferBuffers`).
-3. Per face of the range: visit the cells from `FindCellsNearFace` in their order, and in each cell the
-   particles of counted materials in stable-id order. For each particle with positive `ComputeFaceWeight`:
+3. Per face of the range: visit the source blocks in increasing block index; in each, material by material
+   (ascending `material_index` among the counted), each in grouped order (block, cell place, id), the particles of
+   the cells `FindCellsNearFace` names (`cell_begin` counts from `group_begin[b]`). For each particle with positive
+   `ComputeFaceWeight`:
    record its side in
    `sides_reaching` (first appearance; a third side is `kTooManySidesAtFace`); if `same_side`, add
 
@@ -579,7 +636,7 @@ starting at zero. With several counted materials (each has its own arrays in the
 block's partial is fed material by material in ascending `material_index` among the counted materials only,
 each in (cell place, id) order; materials outside the set are skipped, not visited with weight zero. This
 refines the programme's "ordered by stable particle id" (decision 1). It is written with one partial per block
-so that a block-owned GPU scheme would produce the same bytes (6). The sequence of additions for a face of one
+so that a block-owned GPU scheme would produce the same values (6). The sequence of additions for a face of one
 set is therefore exactly the one a try holding only that set's materials (in the same relative order) would
 give.
 
@@ -700,14 +757,15 @@ Rules. (1) A call reads particles of counted materials only; no weight of anothe
 computed, so it can neither add to this set's sums nor raise `kTooManySidesAtFace`, `kNoFaceOnSameSide` or
 `kBadInput` here. (2) Sources, fills and directly read faces are the set's own (5.4). (3) `SolidsAtFaces` is
 shared: one per time for all sets. (4) Order within a set: 5.2 for faces, the comment of
-`ComputeCellsFromParticles` for cells; both skip uncounted materials, so a set's bytes equal those of a try
+`ComputeCellsFromParticles` for cells; both skip uncounted materials, so a set's outputs equal those of a try
 holding only that set's materials in the same relative order. (5) Every output records the set's
 `MaterialSetKey`; a stage handed an array of another set returns `kWrongMaterialSet`. (6) `CheckMaterialSets`
 (once, in the step's capability check) makes the sets disjoint and complete, so the lowest counted material
 identifies a set. (7) The set holding the liquid leaves the gas markers out of its face and cell sums (A10):
 markers change neither the liquid's face velocity nor its `mixture_density` and `sensed_volume_ratio`; the gas
-set's faces carry the markers' velocity only. (8) (Not in the first version, A64.) `kFromGridOnlyRegion` appears only in the set holding the
-liquid set. A scene with one set passes all ones and behaves as before material sets existed.
+set's faces carry the markers' velocity only, and the gas set's face `mass` sums are marker weights, not kg (the
+`mass` of a gas marker is a positive weight). (8) (Not in the first version, A64.) `kFromGridOnlyRegion` appears only in
+the set holding the liquid set. A scene with one set passes all ones and behaves as before material sets existed.
 
 **Memory per extra set** (grid: 240 face places, 64 cell places per cell block; `I` scene ingredients):
 `GridFromParticles` 58 B x 240 = 13 920 B; `GridSnapshot` before forces 52 B x 240 = 12 480 B; after pressure
@@ -739,11 +797,14 @@ buffer per border face and a merge GPU function.
 **Measurement that would overturn it:** on the owner's hardware run of the breaking-wave scene, if
 `ParticlesToGrid` (passes 2 to 4) takes more than twice the time of `GridToParticles`, or more than 30 % of
 the step, move to block-owned with border merge. The order contract of 5.2 (one partial per source block,
-partials added by block index) was chosen so that this move changes no output byte.
+partials added by block index) was chosen so that this move changes no output value.
 
 **Shared formula headers (private):** `same_side_weights.h` (5.1), `face_sums.h` (`ComputeFaceSums`),
 `linear_fit.h` (QR of 5.4), `fill_face.h`, `velocity_fit.h` (spread, Cholesky, 5.6), `grid_at_particle.h`
-(`ComputeGridAtParticle`). Public formulas: `mix_particle_velocity.h`, `filled_velocity.h`.
+(`ComputeGridAtParticle`), `particle_input_check.h` (`CheckParticleInput`: the per-particle check of 5.2 pass 1, walking
+a range of particles, lowest index first). Public formulas: `mix_particle_velocity.h`, `filled_velocity.h`.
+**CPU-only private header (not a formula header):** `failure_mapping.h` (`ToTransferFailure`, the mapping of section 3;
+`transfer_error.h` declares `TransferError` and `TransferFailure`).
 
 **CPU loop shape.** Plain loops over particles (pass 2, `GridToParticles`) and faces (passes 3, 4, snapshots),
 each calling the shared formula. Threads are allowed per destination: one face or one particle is written by
@@ -775,7 +836,16 @@ groups of every block that `FindCellsNearFace` can name: the border is `grid::Bo
 stages write faces of `blocks` and read source faces up to 4 cell widths away
 (`grid::BorderWidth::kFourCellWidths`). `GridToParticles(blocks)` writes particles grouped
 in `blocks` and reads snapshot faces within the particle reach. A batched run must load those borders; the
-one-piece run passes all blocks. Outputs are identical either way.
+one-piece run passes all blocks. Outputs are identical either way (every field equal) because of the border rule of
+design 11 (5.8): a pass writes a particle field back to the whole try that a stage reads in border blocks only if (a)
+every stage of the pass that writes it sets it idempotently and (b) every stage that reads it in border blocks comes
+after every stage of the pass that writes it (today pass 1's `kPlateSide`, set once by `ApplyPlateSides`).
+`ParticlesToGrid` reads `position`, `velocity.for_next_step`, `fitted_velocity_change`, `mass`, `flags` and
+`plate_side` of border particles, so it is such a reader and sees the values of a one-piece run. It also reads
+`rest_volume` and `internal_force_per_area` of border particles; the step computes the internal force in the border
+too (design 10, 5.2 item 4). The guard
+`CheckParticleWriteBack` and its tests are in design 11 (sections 3.7, 7). `SplitIntoTwoRanges_SameFields` (7) is the
+test of Ruling 1: one piece against batches with a read-only border.
 
 ## 7. Tests
 
@@ -791,8 +861,17 @@ test's own magnitude: `M = sum of |contribution|` for a sum, `U` = largest speed
 | `ParticlesToGrid, InternalForce_AddsUpToZeroPerParticle` | one particle, random symmetric matrix, with and without a plate | sum of face forces per axis is 0 | `64 eps M` |
 | `ParticlesToGrid, CompleteNeighbourhood_ConservesAngularMomentum` | uniform cells, no plate | `sum x_f x q_f = sum m (x x v + part from fitted change, spread h^2/4)` | `1e-12` scale |
 | `ParticlesToGrid, WeightSumThresholds_SetValueKind` | weight sums 0, at the minimum, above | `kNoValue`, `kTooFewParticles` (velocity 0), `kFromParticles` | exact |
-| `ParticlesToGrid, StorageOrderChanged_SameBytes` / `SplitIntoTwoRanges_SameBytes` / `RunTwice_SameBytes` | same ids, shuffled storage; half ranges; repeat | identical bytes | exact |
-| `ParticlesToGrid, NegativeMass_IsBadInputForLowestId` / `NoSameSideFace_...` / `ThreeSides_...` | two bad particles | error, lowest id, axis | exact |
+| `ParticlesToGrid, StorageOrderChanged_SameFields` / `SplitIntoTwoRanges_SameFields` / `RunTwice_SameFields` | same ids, shuffled storage; half ranges (`SplitIntoTwoRanges_SameFields` is the read-only-border test of Ruling 1, section 6: one piece against batches); repeat | every field of the outputs equal as field words (`ToFieldWords`) | exact |
+| `ParticlesToGrid, NonFiniteVelocity_IsBadInputForLowestId` / `NoSameSideFace_...` / `ThreeSides_...` | two bad particles, the lower id later in grouped order (a first-in-storage-order report fails); the bad value is a non-finite `velocity.for_next_step` written with `BuildFieldsToChange` after grouping; the last two rows give the particles plate sides (`AddParticles` with `plate_side`, or `BuildFieldsToChange(kPlateSide)`) so the faces have no same-side or three sides | error, lowest id, axis | exact |
+| `NonFinitePositionAfterGrouping_IsNeverAccepted` (one row per call: `ParticlesToGrid`, `ComputeCellsFromParticles`, `GridToParticles`) | a position set to +inf, then to NaN, with `BuildFieldsToChange(kPosition)` after grouping | +inf: `kParticlesNotGrouped` with that id; NaN (`NaN > limit` is false in `CheckGrouping`): `kBadInput` with that id from the explicit finite check, never success and never `kInternalFault`, in each of the three calls | exact |
+| `ParticlesToGrid, FailedCall_SetsStepTryToZero` | the non-finite velocity of the row above, then `SaveGridBeforeForces` with that output | `step_try` of the output is 0; the next stage returns `kWrongStageOrder` | exact |
+| `CheckParticleInput, BadValues_AreBadInputLowestIndexFirst` | `CheckParticleInput` on a hand-made `ParticleFields` range: mass -1, mass NaN, a non-finite fitted change, a non-finite velocity, a non-finite position (each alone, then two bad particles) | `kBadInput` with the offending value as magnitude; the lowest index first | exact |
+| `ParticlesToGrid, ParticleMovedOneUlp_IsParticlesNotGrouped` | one particle moved by one ulp on one axis with `BuildFieldsToChange(kPosition)` after grouping (transfer's `CheckGrouping` uses `GroupingSettings{}`, limit 0; a step limit or any positive limit would accept it) | `kParticlesNotGrouped` with that particle's id | exact |
+| `ParticlesToGrid, TwoCountedMaterials_SumInMaterialThenGroupedOrder` | two counted materials over two cell places in each of two source blocks; in each block the later cell place holds material 0 and the earlier one material 1, ids interleaved across the materials and, for material 0, across its two places (the higher id in the earlier place); contributions `1e16`, `1`, `-1e16` placed so that cell-major order, merged id order (also inside one material), material-then-grouped order and one partial per (block, material) all round differently | the face sum equals the sum fed per block in increasing block index, in each block material by material (ascending `material_index`), each in grouped order; none of the other orders | exact |
+| `ParticlesToGrid, NullPlateSide_ReadsAsNoPlate` | a material without `plate_side` within reach of faces carrying a plate side, against the same particles with explicit `{0, kNoPlate}` (a null read as "any side" fails) | every output field equal | exact |
+| `ComputeCellsFromParticles, OneIngredientMaterial_SameAsFractionOne` | a one-ingredient material (`ingredient_fractions` always null) | `ingredient_volume[cell * I + first_ingredient]` equals the cell's `current_volume`, the other columns 0; the face sums equal the formula with fraction 1 | exact |
+| `ToTransferFailure, EveryOtherModuleError_MapsAsSection3` | every `ParticlesError`, `GridError` and `BufferError` value (`kNone` excluded) and a `RunOnError` through the overloads | the table of section 3; id and magnitude kept, `material_index` dropped; grid and buffer `kRunOnCallFailed` stay `kRunOnCallFailed`, `kOutOfMemory` stays `kOutOfMemory`, `kInternalFault` stays `kInternalFault`; `kSizeMismatch` gives `kInternalFault`; a `RunOnError` from `CheckCanRunOn` gives `kRunOnCallFailed`; values these calls cannot return give `kInternalFault` | exact |
+| `ToFieldWords, PaddingDiffers_FieldsEqual` | two `GridAtParticle` (24 double bit patterns, reason, bool: 26 words), `SidesAtFace`, `FilledVelocity` and `TransferFailure` values with the same fields and different padding bytes (0x00 and 0xFF); two `SidesAtFace` and two `filled` entries with count 1 and one slot past it written by a stage | the `ToFieldWords` overloads give equal words (all slots, so the empty slots are defined: `{0, kNoPlate}`, `{{0, kNoPlate}, 0.0, kNotNeeded}`); a changed field gives different words | exact |
 | `SaveGridBeforeForces, LinearFieldAcrossPlate_FillIsExact` | side A holds `a + b . x`, side B holds 1e30 | filled value for A is `a + b . x_f`, kind `kFitted` | `1e-11 U` |
 | `SaveGrid..., ObliqueSolid_NoMotionThroughIt` | normal `{0.6, 0, 0.8}`, solid velocity differs at the two times | `(vector - solid_velocity) . normal = 0`, each snapshot with its own time | `1e-12 U` |
 | `SaveGrid..., CoplanarSources_CopiesNearest` / `NoSourceButSolid_...` / `Nothing_IsFaceCannotBeFilled` / `SourcesAtThreeWidths_FitsAtSecondRadius` / `TooFewParticlesFace_IsNotASource` | as named | kinds, tie to lowest `FacePlaceIndex` | exact kinds |
@@ -808,8 +887,8 @@ test's own magnitude: `M = sum of |contribution|` for a sum, `U` = largest speed
 | `BuildTransferBuffers, IntoRunMemory_HandsOutExactlyTheEstimate` NEW (A58) | 2 sets (one without solve), 3 ingredients, 2 materials, 1,000 particles and blocks; CPU block of `ComputeRunMemoryBytes` of the estimate; every builder into it | `handed_out_bytes() == reserved_bytes()` | exact |
 | `BuildGridSnapshot, RunMemoryOnePieceShort_IsOutOfMemory` NEW (A58, release builds) | a 256 B block, 8 blocks | `kOutOfMemory`, magnitude = the first piece's bytes | exact |
 | `SaveGridAfterPressure, NoSolveForSet_EveryUsableFaceRead` | `was_solved` and `cell_was_solved` null, a 1e30 face that would be unsolved | `filled_from_solved` empty, no `kFromSolve`, particle reads every usable face as before forces | exact |
-| `MaterialSets, TwoSetsApart_SameBytesAsSeparateRuns` | set A liquid, set B a springy block with internal force and a plate side, more than four cell widths plus the touching border apart, one grid; the four stages and `ComputeCellsFromParticles` per set on the try with both, then on a try holding only A (B's materials removed, indexes renumbered in the same order) and only B; sets run in both orders | identical bytes of `GridFromParticles`, both snapshots, `CellsFromParticles`, `GridAtParticle` and results (keys compared by material, not index) | exact |
-| `MaterialSets, ParticleOfSetANeverAddsToSetB` | A and B interleaved in the same cells, on both sides of a plate; then A's mass, velocity, fitted change and internal force multiplied by 1e30, and a third side given to A | B's `GridFromParticles`, `sides_reaching`, snapshots and `CellsFromParticles` unchanged bytes; B's call reports no error | exact |
+| `MaterialSets, TwoSetsApart_SameFieldsAsSeparateRuns` | set A liquid, set B a springy block with internal force and a plate side, more than four cell widths plus the touching border apart, one grid; the four stages and `ComputeCellsFromParticles` per set on the try with both, then on a try holding only A (B's materials removed, indexes renumbered in the same order) and only B; sets run in both orders | every field equal of `GridFromParticles`, both snapshots, `CellsFromParticles`, `GridAtParticle` and results (keys compared by material, not index) | exact |
+| `MaterialSets, ParticleOfSetANeverAddsToSetB` | A and B interleaved in the same cells, on both sides of a plate; then A's mass, velocity, fitted change and internal force multiplied by 1e30, and a third side given to A | B's `GridFromParticles`, `sides_reaching`, snapshots and `CellsFromParticles` unchanged in every field; B's call reports no error | exact |
 | `ComputeCellsFromParticles, GasMarkersLeftOut_LiquidSumsUnchanged` | liquid surface cells holding gas markers; liquid set's mask excludes the gas material | `mass`, `rest_volume`, `current_volume`, `ingredient_volume`, `ComputeMixtureDensity`, `ComputeSensedVolumeRatio` equal the run without markers; liquid `GridFromParticles` equal too | exact |
 | `GridToParticles, SetMask_WritesOnlyCountedMaterials` | three materials, two counted; the third buffer filled with a byte pattern | the third buffer unchanged; counts only of the two | exact |
 | `MaterialSets, BadMaskOrWrongSet_IsReported` | mask too short, an entry 2, all zero; set A's snapshot with set B's mask; `CheckMaterialSets` with a material in two sets and one in none | `kBadInput` with the material index; `kWrongMaterialSet`; `kBadInput`, lowest index first | exact |
@@ -834,10 +913,11 @@ against the filled values and gather outputs, `1e-9 U` (liquid radii differ only
 **GPU tests** (compiled here, run by the owner): every case above through `RunOn::kGpu`, compared with the
 CPU within: face sums `1e-13 M`; face and particle velocities `1e-12 U + 1e-12 |value|`; fitted and exact
 change `1e-10 U / h + 1e-10 |value|`; filled velocities `1e-9 U`; kinds, reasons, counts and the reported
-failure exactly. Since both sides call the same formulas in the same order with contraction off, the expected
-difference is zero and these bounds are deliberately loose. Plus `RunTwice_SameBytes`,
-`StorageOrderChanged_SameBytes`, `SplitIntoTwoRanges_SameBytes`, `TwoSetsApart_SameBytesAsSeparateRuns` and
-`ParticleOfSetANeverAddsToSetB` on the device.
+failure exactly, as `ToFieldWords` of the `TransferFailure` (a non-finite `velocity.for_next_step` written after
+grouping, lowest id 5, reports `kBadInput` for id 5 on both). Since both sides call the same formulas in the same order
+with contraction off, the expected difference is zero and these bounds are deliberately loose. Plus
+`RunTwice_SameFields`, `StorageOrderChanged_SameFields`, `SplitIntoTwoRanges_SameFields`,
+`TwoSetsApart_SameFieldsAsSeparateRuns` and `ParticleOfSetANeverAddsToSetB` on the device.
 **In the container without a GPU (`no_gpu`):** all shared formulas (they are the CPU tests), and
 `ParticlesToGrid, GpuWithoutAGpu_IsRunOnCallFailed`. Only the launch, indexing and buffer code stays untested
 until hardware.
@@ -937,7 +1017,7 @@ instruction" below means: recommended option (owner's standing instruction, 2026
    face. Options:
    (a) `for block (by index) { partial = 0; for particle (by cell, then id) partial += c; sum += partial; }`;
    (b) `for particle in merge_by_id(all blocks) sum += c;`. Both are repeatable. Recommendation: (a); it is
-   also independent of batching and lets a block-owned GPU scheme give the same bytes later.
+   also independent of batching and lets a block-owned GPU scheme give the same values later.
    Decision: (a), applied per material set over counted materials only (5.2, 5.8). Standing instruction
    (owner-questions Q21).
 2. **`PerParticleVelocity::state` (your O3).** `state` also appears in `saved_state` and `state_version`.
@@ -1015,9 +1095,9 @@ instruction" below means: recommended option (owner's standing instruction, 2026
     `BuildGridFromParticles`, `BuildGridSnapshot` and `BuildCellsFromParticles` take `RunMemory& run_memory` last
     (section 3); `BuildTransferMemoryEstimate` has one row per array. Source: owner answer A58; `plan-decisions.md`
     item 3.
-17. **`kOutOfMemory` (reconcile item 31).** Decision: `TransferError::kOutOfMemory` appended as the twelfth and last
-    value, returned only by the builders (for `BufferError::kOutOfMemory`, `kRunMemoryTooSmall` and the grid's
-    `kOutOfMemory`), magnitude = bytes asked; the plan decision that mapped them to `kRunOnCallFailed` is
+17. **`kOutOfMemory` (reconcile item 31).** Decision: `TransferError::kOutOfMemory` appended as the last
+    value (after `kInternalFault`, item 20), returned only by the builders (the sources it maps from are in the table of
+    section 3), magnitude = bytes asked; the plan decision that mapped them to `kRunOnCallFailed` is
     **replaced**. Source: `plan-decisions.md` item 11.
 18. **Particle size follows the cell (A65).** Every liquid cell holds about eight particles of its own size: a
     particle's `size_level` is its cell's level, its rest volume `(w/2)³`, so a cell k levels coarser than the smallest holds 8 particles each
@@ -1031,3 +1111,17 @@ instruction" below means: recommended option (owner's standing instruction, 2026
     passes is summed and fitted by its cell, as every particle is; split children and merged particles carry the
     split or merged `C`. A68 (later work): the column cut would change only which blocks a batch holds; transfer's
     per-block order is unchanged. Source: `plan-decisions.md` A66, A67, A68.
+20. **A fault inside particles or grid (Ruling 5).** `BuildFieldsToRead` and `CheckGrouping` can return
+    `ParticlesError::kInternalFault`, grid `GridError::kInternalFault`. Options: (a) `TransferError::kInternalFault`
+    before `kOutOfMemory`; (b) `kRunOnCallFailed`; (c) `kBadInput`. Decision: (a), same shape as particles and grid
+    (both end `kInternalFault`, `kOutOfMemory`); the mapping of every failure is stated once in section 3. Source:
+    recommended option (coordinator, transfer rulings 2026-11-30).
+21. **The mass check stays (Ruling 4).** Particles never hands a mass at or below 0 to transfer. Decision: the
+    `mass >= 0` check of pass 1 stays as a defensive check, tested on a hand-made `ParticleFields`; the stage-level
+    failure tests use a non-finite `velocity.for_next_step` written after grouping (+inf fails the
+    grouping check, `kParticlesNotGrouped`; NaN passes it and fails pass 1's explicit finite check, `kBadInput`; both
+    have their own test; the explicit check is also covered at `CheckParticleInput`; Ruling 4's "or position" is
+    narrowed). Source: owner answer, round 1 (d), 2026-11-30.
+22. **"Identical" means every field equal (Ruling 7).** Padding of a struct is not part of a result; null `plate_side`
+    and `ingredient_fractions` have fixed readings (section 3). Source: transfer rulings 2026-11-30 (follows the
+    `PlateSide` padding failure on Linux, particles `ToFieldWords`).
