@@ -453,9 +453,10 @@ FluidiTy's own array file holds only the saved state and internal run records.
   For doubles only `--fmad=false` matters: an NVIDIA GPU always keeps subnormal doubles and rounds double division
   and square root correctly, so the last three flags matter for single precision only. Host code uses
   `-ffp-contract=off` (GCC, Clang) and `/fp:precise` (MSVC). No fast-math anywhere.
-- **MSVC traps.** GCC and Clang build with `-Wshadow`, standing for MSVC C4456 to C4459: never let a local hide a
-  local, a parameter, a member or a namespace-scope name. Library targets (exceptions off) define `_HAS_EXCEPTIONS=0`
-  against C4530; still avoid `std::vector` range insert, assign and range constructors there.
+- **MSVC traps.** GCC builds with `-Wshadow`, and Clang with `-Wshadow` and `-Wshadow-field-in-constructor`, standing
+  for MSVC C4456 to C4459: never let a local hide a local, a parameter, a member or a namespace-scope name. Library
+  targets (exceptions off) define `_HAS_EXCEPTIONS=0` against C4530; still avoid `std::vector` range insert, assign and
+  range constructors there.
 - **Format.** Google C++ style through the repository's clang-format 23.1 settings: 120 columns, two-space
   indent, `//` comments, braces on every control-flow body.
 - **Targets.** Every C++ and CUDA target is created through the helpers of `cmake/fluidity_targets.cmake`
