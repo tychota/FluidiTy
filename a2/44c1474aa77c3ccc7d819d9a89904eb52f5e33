@@ -1,0 +1,25 @@
+AGENTS.md
+  s_57b17a821364a4::t_5633b67b845c7b 456-458
+cmake/fluidity_targets.cmake
+  s_57b17a821364a4::t_f22a0d1b995190 14-18,42,47,64-69
+src/fluidity/grid/testing/grid_support.cc
+  s_57b17a821364a4::t_a4ead841bf4a6c 1125-1128,1130-1133
+src/fluidity/grid/testing/grid_support.h
+  s_57b17a821364a4::t_25efc53219206e 378-381
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a244c1474aa77c3ccc7d819d9a89904eb52f5e33",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
