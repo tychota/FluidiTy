@@ -10,13 +10,18 @@ fluidity_add_headers(
   on_processor_views.h
   solids_at_faces.h
   transfer_arrays.h
+  transfer_buffers.h
+  transfer_memory_estimate.h
   transfer_error.h
   transfer_message.h
   transfer_settings.h
   velocity_fit.h
 )
 
-target_sources(fluidity PRIVATE material_set.cc transfer_arrays_cpu.cc transfer_message.cc)
+target_sources(
+  fluidity
+  PRIVATE material_set.cc transfer_arrays_cpu.cc transfer_buffers_cpu.cc transfer_memory_estimate.cc transfer_message.cc
+)
 
 fluidity_add_test(failure_mapping_test SOURCES failure_mapping.test.cc LABEL cpu)
 fluidity_add_test(linear_fit_test SOURCES linear_fit.test.cc LABEL cpu)
@@ -33,6 +38,8 @@ fluidity_add_test(
 )
 fluidity_add_test(transfer_arrays_test SOURCES transfer_arrays.test.cc LABEL cpu)
 fluidity_add_test(transfer_arrays_no_gpu_test SOURCES transfer_arrays.no_gpu.test.cc LABEL no_gpu)
+fluidity_add_test(transfer_buffers_test SOURCES transfer_buffers.test.cc LABEL cpu)
+fluidity_add_test(transfer_memory_estimate_test SOURCES transfer_memory_estimate.test.cc LABEL cpu)
 fluidity_add_test(transfer_settings_test SOURCES transfer_settings.test.cc LABEL cpu)
 fluidity_add_test(transfer_error_shared_gpu_compile_test SOURCES transfer_error.shared.gpu_compile.test.cu LABEL no_gpu)
 fluidity_add_test(transfer_message_test SOURCES transfer_message.test.cc LABEL cpu)

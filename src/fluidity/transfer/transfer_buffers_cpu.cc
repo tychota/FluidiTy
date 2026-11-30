@@ -1,0 +1,79 @@
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <limits>
+#include <utility>
+
+#include "fluidity/base/buffer.h"
+#include "fluidity/base/check_can_run_on.h"
+#include "fluidity/base/run_memory.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/grid/nearby_face_weights.h"
+#include "fluidity/transfer/failure_mapping.h"
+#include "fluidity/transfer/transfer_buffers.h"
+#include "fluidity/transfer/transfer_error.h"
+
+namespace fluidity::transfer {
+namespace {
+
+// Takes one piece of `run_memory` for `buffer` and moves the built values into it. `item_count` items of Value make
+// the piece, and a failure reports their bytes as the bytes asked. On failure `buffer` is unchanged.
+// Requires: item_count x sizeof(Value) fits in 64 bits.
+template <BufferValue Value>
+std::expected<void, TransferFailure>
+BuildPiece(RunOn run_on, std::size_t item_count, RunMemory& run_memory, Buffer<Value>& buffer) {
+  std::expected<Buffer<Value>, BufferError> built = BuildBuffer<Value>(run_on, item_count, run_memory);
+  if (!built.has_value()) {
+    return std::unexpected(ToTransferFailure(built.error(), std::uint64_t{item_count} * sizeof(Value)));
+  }
+  buffer = std::move(*built);
+  return {};
+}
+
+}  // namespace
+
+std::expected<TransferBuffers, TransferFailure>
+BuildTransferBuffers(RunOn run_on, std::size_t max_particle_count, std::size_t material_count, RunMemory& run_memory) {
+  // Step 1: the processor, then the two counts that give the pieces a size.
+  const std::expected<void, RunOnError> can_run = CheckCanRunOn(run_on);
+  if (!can_run.has_value()) {
+    return std::unexpected(ToTransferFailure(can_run.error()));
+  }
+  // Requires: one processor for the buffers and the block.
+  assert(run_on == run_memory.run_on());
+  if (max_particle_count == 0 || material_count == 0) {
+    return std::unexpected(TransferFailure{.error = TransferError::kBadInput});
+  }
+
+  // Step 2: the bytes of the sums and of the offsets. A count whose bytes do not fit in 64 bits cannot be held by any
+  // block, so it fails as out of memory with the largest 64-bit number asked.
+  constexpr std::uint64_t kLargestByteCount = std::numeric_limits<std::uint64_t>::max();
+  constexpr std::uint64_t kSumBytesPerParticle = kNearbyFaceSumsPerParticle * sizeof(grid::NearbyFaceSums);
+  constexpr std::uint64_t kOffsetBytesPerMaterial = sizeof(std::uint64_t);
+  const bool sum_bytes_wrap = std::uint64_t{max_particle_count} > kLargestByteCount / kSumBytesPerParticle;
+  const bool offset_bytes_wrap = std::uint64_t{material_count} > kLargestByteCount / kOffsetBytesPerMaterial;
+  if (sum_bytes_wrap || offset_bytes_wrap) {
+    return std::unexpected(
+        TransferFailure{.error = TransferError::kOutOfMemory, .magnitude = static_cast<double>(kLargestByteCount)}
+    );
+  }
+  const std::size_t sum_count = max_particle_count * kNearbyFaceSumsPerParticle;
+
+  // Step 3: the three pieces in the order the members are declared.
+  TransferBuffers transfer_buffers;
+  std::expected<void, TransferFailure> built =
+      BuildPiece(run_on, sum_count, run_memory, transfer_buffers.nearby_face_sums_);
+  if (built.has_value()) {
+    built = BuildPiece(run_on, material_count, run_memory, transfer_buffers.particle_offset_by_material_);
+  }
+  if (built.has_value()) {
+    built = BuildPiece(run_on, 1, run_memory, transfer_buffers.status_record_);
+  }
+  if (!built.has_value()) {
+    return std::unexpected(built.error());
+  }
+  return transfer_buffers;
+}
+
+}  // namespace fluidity::transfer
