@@ -72,6 +72,8 @@ class GridValues {
   static_assert(kPlacesPerBlock >= 1, "a block holds at least one place");
 
  public:
+  // An empty value: room 0, bound to no grid, run_on() of a default Buffer (CPU). The state of a moved-from value.
+  GridValues() = default;
   GridValues(const GridValues&) = delete;
   GridValues& operator=(const GridValues&) = delete;
   GridValues(GridValues&& other) noexcept

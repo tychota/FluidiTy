@@ -85,11 +85,11 @@
 //   weighted spread the symmetric 3 x 3 matrix of the weighted offsets from the mean (grid/weight_curve.h)
 // Owns:    NearbyFaceList, NearbyFaceMask, NearbyFaceFit, NearbyFaceWeights, FaceWeight, FindNearbyFaces, ToMaskOfAll,
 //          NearbyFaceSums, ToNearbyFaceSums, ComputeNearbyFaceWeights, ComputeFaceWeight (for a list entry and for a
-//          face); and, for this header's own functions and the tests of the
+//          face), CholeskyInverse, ComputeCholeskyInverse; and, for this header's own functions and the tests of the
 //          grid only, FindNearbyFacesWithRoom, ComputeCandidateWindowQuarter, ComputeIsInCandidateWindow,
 //          ApplyNearbyFaceInsert, RawFaceWeight, ComputeRawFaceWeight, ComputeIsKept, ComputeScaledFaceWeight,
-//          ComputeKeptFaceWeight, ComputeIsCandidateFace, ComputeIsCompleteNeighbourhood, CholeskyInverse,
-//          ComputeCholeskySolution, ComputeCholeskyInverse, kFindNearbyFacesCallBytes
+//          ComputeKeptFaceWeight, ComputeIsCandidateFace, ComputeIsCompleteNeighbourhood,
+//          ComputeCholeskySolution, kFindNearbyFacesCallBytes
 // Uses:    Axis (base/axis.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), Mat3 (base/mat3.h), math::Floor, math::Sqrt,
 //          math::IsFinite (base/scalar_math.h), Vec3 (base/vec3.h), FindCellAt (grid/find_cell_at.h), GridTables,
 //          GridFrame, ToCellId, ToSizeLevel, ToAxis, ComputeCellWidth, ComputeFacePosition, ComputeFaceArea,
@@ -530,7 +530,6 @@ ComputeIsCompleteNeighbourhood(const GridTables& tables, const NearbyFaceList& l
 }
 
 // The inverse of a symmetric matrix by Cholesky factorisation, and whether the factorisation found a usable pivot.
-// For this header's own functions only.
 struct CholeskyInverse {
   bool is_invertible;  // False when a pivot is at most kMinPivotShare times the trace, or is not finite.
   Mat3 inverse;  // Symmetric. Zero when is_invertible is false.
@@ -549,8 +548,7 @@ FLUIDITY_CPU_AND_GPU inline Vec3 ComputeCholeskySolution(Mat3 factor, Vec3 right
   return {.x = solution_x, .y = solution_y, .z = solution_z};
 }
 
-// Computes the inverse of a symmetric matrix by a Cholesky factorisation that stops at a small pivot. For this header's
-// own functions only.
+// Computes the inverse of a symmetric matrix by a Cholesky factorisation that stops at a small pivot.
 //
 // Method: reads the entries on and below the diagonal, A = L L^T with L zero above its diagonal. Taking the matrix
 //   rows in turn, each entry of L is its matrix entry minus the products of the entries to its left in that row and

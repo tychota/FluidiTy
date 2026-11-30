@@ -406,6 +406,51 @@ TEST(GridValues, MovedFrom_IsBoundToNoneWithNoRoom) {
   EXPECT_EQ(built->max_cell_blocks(), 0U);
 }
 
+// A default-made value is empty and unbound; a built value moved into it brings its room, binding and contents, and a
+// default-made value moved into a bound one leaves that one empty and unbound. A CPU value moved from reads as the
+// default-made one, since Buffer's move keeps run_on().
+TEST(GridValues, DefaultMade_IsEmptyAndMovable) {
+  const FaceValues<double> empty_face_values;
+  const CellValues<double> empty_cell_values;
+  EXPECT_EQ(empty_face_values.max_cell_blocks(), 0U);
+  EXPECT_EQ(empty_face_values.buffer().size(), 0U);
+  EXPECT_EQ(empty_face_values.block_count(), 0U);
+  EXPECT_EQ(empty_face_values.grid_version().value, 0U);
+  EXPECT_EQ(empty_cell_values.max_cell_blocks(), 0U);
+  EXPECT_EQ(empty_cell_values.buffer().size(), 0U);
+  EXPECT_EQ(empty_cell_values.block_count(), 0U);
+  EXPECT_EQ(empty_cell_values.grid_version().value, 0U);
+
+  const TestGrid test_grid = BuildGridOfBlocks(2, {.value = 6});
+  RunMemory run_memory = BuildCpuRunMemory(kTwoMebibytes);
+  std::expected<CellValues<double>, GridFailure> built = BuildCellValues<double>(RunOn::kCpu, 4, run_memory);
+  ASSERT_TRUE(built.has_value());
+  ASSERT_TRUE(ApplyGridVersion(*built, test_grid.grid).has_value());
+  CheckWriteThenReadReturnsTheSameValues(*built);
+  const std::size_t bound_place_count = std::size_t{2} * kCellPlacesPerBlock;
+  const std::vector<double> built_contents(built->data(), built->data() + bound_place_count);
+
+  CellValues<double> target;
+  target = std::move(*built);
+  EXPECT_EQ(target.max_cell_blocks(), 4U);
+  EXPECT_EQ(target.block_count(), 2U);
+  EXPECT_EQ(target.grid_version().value, 6U);
+  EXPECT_EQ(target.run_on(), RunOn::kCpu);
+  EXPECT_EQ(std::vector<double>(target.data(), target.data() + bound_place_count), built_contents);
+  EXPECT_EQ(built->max_cell_blocks(), 0U);
+  EXPECT_EQ(built->block_count(), 0U);
+  EXPECT_EQ(built->grid_version().value, 0U);
+  EXPECT_EQ(built->run_on(), empty_cell_values.run_on());
+  EXPECT_EQ(built->data(), nullptr);
+
+  CellValues<double> emptied;
+  target = std::move(emptied);
+  EXPECT_EQ(target.max_cell_blocks(), 0U);
+  EXPECT_EQ(target.block_count(), 0U);
+  EXPECT_EQ(target.grid_version().value, 0U);
+  EXPECT_EQ(target.data(), nullptr);
+}
+
 // Move assignment gives the target the room, version and block count of the source, and leaves the source bound to no
 // grid with no room; a read of the source then fails with kWrongGridVersion.
 TEST(GridValues, MoveAssignment_TakesEverythingFromTheSource) {
