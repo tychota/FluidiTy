@@ -3177,7 +3177,6 @@ per cell block or per added particle is not part of the bytes per particle.
       [`group_begin`], [cell block, and one more], [8], [2], [all],
       [`cell_begin`], [cell block], [256], [2], [all],
       [written marks], [cell block], [2], [1], [all, inside a try],
-      [loaded block origin], [cell block], [4], [1], [batched run],
       [count rule counts], [particle], [4], [1], [may be split and merged],
       [count rule counts], [cell place], [4], [1], [may be split and merged],
       table.hline(stroke: 0.6pt),
@@ -3191,10 +3190,9 @@ per cell block or per added particle is not part of the bytes per particle.
     for one liquid 179 − 24 = 155 bytes each. The two orders are
     counted over `max_particle_count + max_added_per_try` items. `group_begin` has `max_cell_blocks + 1` items,
     `cell_begin` 4 bytes for each of 64 places for each of the `max_cell_blocks`, 256 bytes for a block, and the
-    written marks and the loaded block origin one
-    item for each of them. The two "count rule counts" lines are the prefix-sum buffers of the count rule on either
-    processor: 4 bytes for each particle (`max_particle_count`) and 4 bytes for each cell place (`max_cell_blocks` ×
-    64). Once per run, `Particles` also holds the order buffers and the sum
+    written marks one item for each block. The two "count rule counts" lines are the prefix-sum buffers of the count
+    rule on either processor: 4 bytes for each particle (`max_particle_count`) and 4 bytes for each cell place
+    (`max_cell_blocks` × 64). Once per run, `Particles` also holds the order buffers and the sum
     buffers of the grouping and the sums, and one entry each for the lowest failing id and the GPU failure.],
 ) <tab-particle-memory>
 
