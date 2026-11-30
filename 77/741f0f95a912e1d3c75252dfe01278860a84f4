@@ -1,0 +1,47 @@
+CMakeLists.txt
+  s_57b17a821364a4::t_ffb6578d2be33c 80
+src/fluidity/transfer/CMakeLists.txt
+  s_57b17a821364a4::t_8165bfe6c80831 1-14
+src/fluidity/transfer/failure_mapping.h
+  s_57b17a821364a4::t_f4371a610c2318 1-112
+src/fluidity/transfer/failure_mapping.test.cc
+  s_57b17a821364a4::t_17fcef6e84a860 1-259
+src/fluidity/transfer/material_set.cc
+  s_57b17a821364a4::t_ed8258c7313f88 1-80
+src/fluidity/transfer/material_set.h
+  s_57b17a821364a4::t_4786347522d1cd 1-60
+src/fluidity/transfer/material_set.test.cc
+  s_57b17a821364a4::t_52d9a0e5e62f93 1-108
+src/fluidity/transfer/transfer_error.h
+  s_57b17a821364a4::t_89d7964872a613 1-76
+src/fluidity/transfer/transfer_error.shared.gpu_compile.test.cu
+  s_57b17a821364a4::t_d17f239da56998 1-40
+src/fluidity/transfer/transfer_message.cc
+  s_57b17a821364a4::t_2f42a95f1584be 1-84
+src/fluidity/transfer/transfer_message.h
+  s_57b17a821364a4::t_bd772159de972b 1-34
+src/fluidity/transfer/transfer_message.test.cc
+  s_57b17a821364a4::t_a609989f293a33 1-178
+src/fluidity/transfer/transfer_settings.h
+  s_57b17a821364a4::t_0dc4f2780ab6f6 1-36
+tests/CMakeLists.txt
+  s_57b17a821364a4::t_d04e97e2c79472 7
+tests/transfer/CMakeLists.txt
+  s_57b17a821364a4::t_6a6f2b84cf53d4 1
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "77741f0f95a912e1d3c75252dfe01278860a84f4",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
