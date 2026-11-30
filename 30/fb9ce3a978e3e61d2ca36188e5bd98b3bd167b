@@ -1,0 +1,70 @@
+tests/particles/CMakeLists.txt
+  s_56b1e1a5849079::t_baa32a85252034 256-280
+tests/particles/particles_scenes.test.cc
+  s_56b1e1a5849079::t_9f2874047fea90 1-512
+tests/particles/particles_scenes_on_gpu.test.cc
+  s_56b1e1a5849079::t_2f7b216a2b38cc 1-467
+src/fluidity/particles/particles.h
+  s_56b1e1a5849079::t_1e77156f8796bc 119,127,138,149,153-156,166,185,211,226
+  s_56b1e1a5849079::t_3b835d4b8d30b7 119
+  s_56b1e1a5849079::t_fdb686e6720e69 127,138,149,153-156,166,185
+  h_745d560834e283 211,226
+src/fluidity/particles/particles_snapshot_cpu.cc
+  s_56b1e1a5849079::t_49ab5f679bf206 273
+  h_745d560834e283 273
+src/fluidity/particles/particles_storage.h
+  s_56b1e1a5849079::t_885ec08bc17d91 154-155,354-355
+  s_56b1e1a5849079::t_d7bc8950b17357 174-175
+  s_56b1e1a5849079::t_d73497e109715c 154-155
+  s_56b1e1a5849079::t_2fcddf5ba263a8 354-355
+src/fluidity/particles/particles_try.h
+  s_56b1e1a5849079::t_bc8050b5aa7e26 116,142,157,181
+  h_745d560834e283 142,157
+  s_56b1e1a5849079::t_e96e641ac64621 116,181
+src/fluidity/particles/particles_try_cpu.cc
+  s_56b1e1a5849079::t_2d0bdf15b7af0d 308-309
+  h_745d560834e283 308-309
+src/fluidity/particles/adjust_particle_count.h
+  s_56b1e1a5849079::t_d1adecbf7beb72 82,134,147
+  s_56b1e1a5849079::t_13391e5e6c18f6 82
+  h_745d560834e283 134
+  s_56b1e1a5849079::t_b4eadcdef7634a 147
+src/fluidity/particles/adjust_particle_count_steps.h
+  s_56b1e1a5849079::t_c03df57aaecffd 397,549
+  s_56b1e1a5849079::t_ee5715fe102333 397
+  h_745d560834e283 128,549
+src/fluidity/particles/split_and_merge_math.h
+  s_56b1e1a5849079::t_138103fd093623 261
+  s_56b1e1a5849079::t_3840e9729953d0 102
+  s_56b1e1a5849079::t_cb1eae0fc0f28d 101,150
+  s_1167835584bc52::t_fc9d951f861009 261
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "30fb9ce3a978e3e61d2ca36188e5bd98b3bd167b",
+  "prompts": {},
+  "humans": {
+    "h_745d560834e283": {
+      "author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  },
+  "sessions": {
+    "s_1167835584bc52": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "agent-a17b0c74d39ba25f2",
+        "model": "unknown"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    },
+    "s_56b1e1a5849079": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "136ad03a-4993-4f8e-9f9d-944a01a4a85b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
