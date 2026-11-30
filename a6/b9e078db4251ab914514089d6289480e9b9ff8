@@ -1,0 +1,29 @@
+src/fluidity/transfer/CMakeLists.txt
+  s_57b17a821364a4::t_bcdd481cfad5a0 8,16,22-27,38
+src/fluidity/transfer/linear_fit.h
+  s_57b17a821364a4::t_03d50f1d7a266a 1-224
+src/fluidity/transfer/linear_fit.shared.gpu_compile.test.cu
+  s_57b17a821364a4::t_d0071d7b5c9c58 1-37
+src/fluidity/transfer/linear_fit.test.cc
+  s_57b17a821364a4::t_b4ce2717b19c4a 1-407
+src/fluidity/transfer/velocity_fit.h
+  s_57b17a821364a4::t_7a221f4eddffc6 1-39
+src/fluidity/transfer/velocity_fit.test.cc
+  s_57b17a821364a4::t_6ec01b671ae44b 1-69
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a6b9e078db4251ab914514089d6289480e9b9ff8",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
