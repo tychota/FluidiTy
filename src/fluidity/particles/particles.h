@@ -64,7 +64,7 @@ struct MaterialParticlesSettings {
 struct ParticlesSettings {
   std::span<const MaterialParticlesSettings> materials;  // material_index is the position in this list.
   std::size_t max_added_per_try = 0;  // Limit on particles waiting to be grouped in.
-  // Sizes group_begin, cell_begin, and written marks: the grid's GridSettings::max_cell_blocks
+  // Sizes group_begin, cell_begin and written marks: the grid's GridSettings::max_cell_blocks
   // (for a loaded try, the batch plan's max_loaded_blocks). Zero: kBadInput. A grid with more blocks is
   // kTooManyParticles at grouping, magnitude = block count.
   std::uint32_t max_cell_blocks = 0;

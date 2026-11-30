@@ -119,10 +119,10 @@ struct ParticlesArrayPlan {
 // Method: for each material, the committed + try arrays, then the try-only arrays, the working buffers, the waiting
 //   list (every carried array except position_when_grouped and the velocity for this step) and, for a material
 //   that may be split and merged, on both processors, the count rule counts of its particles and those of its cell
-//   places. Then
-//   the order buffers, sized for the larger of the most particles one material groups at once (max_particle_count +
-//   max_added_per_try) and the cell places of max_cell_blocks plus one, which a prefix sum writes; the sum buffers,
-//   sized for the larger of the largest max_particle_count and max_cell_blocks; the lowest failing id; the GPU failure.
+//   places. Then the order buffers, sized for the larger of the most particles one material groups at once
+//   (max_particle_count + max_added_per_try) and the cell places of max_cell_blocks plus one, which a prefix sum
+//   writes; the sum buffers, sized for the larger of the largest max_particle_count and max_cell_blocks; the lowest
+//   failing id; the GPU failure.
 //   Before the order buffers, when some material may be split and merged, come the count rule's statuses, numbers of
 //   new particles for each block and two energy partials for each block.
 //   ingredient_count is read as at most kMaxIngredientCount, so a settings value out of range still gives an estimate.

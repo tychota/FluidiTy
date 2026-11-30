@@ -139,11 +139,11 @@ struct AdjustParticleCountResult {
 // Example: see the file header.
 // Requires: GroupParticlesByBlock ran in this same try for `grid` (its grid version) and no stage moved, added or
 //   removed a particle since (a move after the grouping is not detected; the call reads the particles as grouped);
-//   `grid` and the particles are on one processor, which is the CPU or the GPU. A grouping
-//   that an earlier try committed does not do: particles may have moved since, so group again first. A block is
-//   adjusted once between two groupings: the try keeps a byte for every block, set by a successful call for its range
-//   and cleared by each successful grouping. Calls may follow each other over other blocks (a range cut into pieces),
-//   but a call over a block already adjusted is stale, whatever the first call did there.
+//   `grid` and the particles are on one processor, which is the CPU or the GPU. A grouping that an earlier try
+//   committed does not do: particles may have moved since, so group again first. A block is adjusted once between two
+//   groupings: the try keeps a byte for every block, set by a successful call for its range and cleared by each
+//   successful grouping. Calls may follow each other over other blocks (a range cut into pieces), but a call over a
+//   block already adjusted is stale, whatever the first call did there.
 // Fails: kBadInput          `grid` is not on the processor of the particles, or `cell_blocks` is not inside the blocks
 //                           of the try's grouping, or is empty while the grouping has a block
 //        kGroupingStale     this try did not group (the grouping is an earlier try's), or it grouped for another grid
