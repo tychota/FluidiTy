@@ -1,0 +1,1908 @@
+{
+ "modules": [
+  {
+   "design_written": true,
+   "plan_written": true,
+   "id": "10",
+   "name": "step",
+   "functions": [
+    {
+     "name": "Stage sequencing and the try frame (StageTable, skip rules, set order, ranges)",
+     "class": "Structure",
+     "components": [
+      "solver",
+      "grid",
+      "particles",
+      "buffers"
+     ],
+     "C": 4,
+     "K": 2,
+     "F": 4,
+     "P": 2,
+     "failure_modes": [
+      "Stage order broken (force before the stage-5 snapshot), so own_motion counts it twice",
+      "Results change with how the grid is cut into ranges (failure picked by range order)",
+      "Skipped-stage choice drifts from the one-time ready-scene rule"
+     ],
+     "built": false,
+     "S": 13.12
+    },
+    {
+     "name": "Try and commit with a byte-exact reject (swaps, RejectTry, fallible CommitTry, unusable marking)",
+     "class": "Structure",
+     "components": [
+      "solver",
+      "particles",
+      "grid",
+      "solids",
+      "gas",
+      "buffers"
+     ],
+     "C": 4,
+     "K": 2,
+     "F": 4,
+     "P": 2,
+     "failure_modes": [
+      "A stage gets a writable pointer into committed values, so a reject leaves the state changed",
+      "Partial commit (one module fails after another succeeded) not marked unusable",
+      "Grid storage not taken back on reject, so the next try's version or bytes differ"
+     ],
+     "built": false,
+     "S": 13.12
+    },
+    {
+     "name": "Reject reasons, module-error mapping and failure selection",
+     "class": "Signal",
+     "components": [
+      "solver"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 3,
+     "P": 1,
+     "failure_modes": [
+      "Module error mapped to the wrong RejectKind (capacity treated as shorten)",
+      "New module error values fall into kStageFailed silently"
+     ],
+     "built": false,
+     "S": 3.0
+    },
+    {
+     "name": "Capability check (CheckSceneCanRun: every finding, levels, suggested changes)",
+     "class": "Signal",
+     "components": [
+      "solver",
+      "scene file",
+      "add-on UI"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "failure_modes": [
+      "A check stops at the first error and misses findings",
+      "Findings in the wrong order or with the wrong solid or material id"
+     ],
+     "built": false,
+     "S": 3.75
+    },
+    {
+     "name": "Run plan and memory estimate (counts, allowed bytes, fit, mode choice, planned copies)",
+     "class": "Regulate",
+     "components": [
+      "solver",
+      "buffers",
+      "grid",
+      "particles"
+     ],
+     "C": 4,
+     "K": 2,
+     "F": 4,
+     "P": 3,
+     "failure_modes": [
+      "Estimate differs from what the build hands out, so OutOfMemory or waste",
+      "Headroom too small for sources or refinement, causing a series of limit raises",
+      "Driver-stack floor per thread wrong on real hardware"
+     ],
+     "built": false,
+     "S": 15.75
+    },
+    {
+     "name": "BuildSimulation: one reserved block per processor, buffers built as pieces, first grid from start cells",
+     "class": "Store",
+     "components": [
+      "buffers",
+      "grid",
+      "particles",
+      "solver"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 3,
+     "failure_modes": [
+      "A builder piece does not fit the block (planner bug)",
+      "GPU free memory changes between plan and reserve, or the driver spills to shared memory"
+     ],
+     "built": false,
+     "S": 10.12
+    },
+    {
+     "name": "ApplyLimits: raise limits mid-run, byte-identical to a run started with large limits",
+     "class": "Regulate",
+     "components": [
+      "buffers",
+      "grid",
+      "particles",
+      "solver"
+     ],
+     "C": 4,
+     "K": 2,
+     "F": 4,
+     "P": 3,
+     "failure_modes": [
+      "Old plus new block exceed allowed bytes during the raise",
+      "A result depends on buffer capacity (padding), so bytes differ after raises",
+      "limits_raised callback leaks the new block on failure"
+     ],
+     "built": false,
+     "S": 15.75
+    },
+    {
+     "name": "Step duration choice (11 limits, even steps to the target)",
+     "class": "Regulate",
+     "components": [
+      "solver"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "failure_modes": [
+      "Stale or infinite committed limits make steps too long and rejects repeat",
+      "Even-step rounding leaves a tiny last step"
+     ],
+     "built": false,
+     "S": 2.5
+    },
+    {
+     "name": "AdvanceTo loop and callbacks (retries, raises, exact landing, resize and on_step_done order)",
+     "class": "Structure",
+     "components": [
+      "solver",
+      "add-on UI"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 3,
+     "P": 1,
+     "failure_modes": [
+      "Last step lands one ulp short of the target time",
+      "Retry or raise counts mis-tracked (endless loop or early stop)"
+     ],
+     "built": false,
+     "S": 4.5
+    },
+    {
+     "name": "AddNewParticles (counter-keyed sources, open-sea removal and refill, gas marker upkeep)",
+     "class": "Convert",
+     "components": [
+      "particles",
+      "gas",
+      "solver"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 2,
+     "failure_modes": [
+      "Source jitter depends on the step (wrong Philox key)",
+      "A reject consumes ids or child numbers"
+     ],
+     "built": false,
+     "S": 8.44
+    },
+    {
+     "name": "ChooseActiveCells (block marking, fill from the top, size-step check across cubes, build on the run's processor, regroup)",
+     "class": "Structure",
+     "components": [
+      "grid",
+      "particles",
+      "gas",
+      "buffers"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 4,
+     "P": 3,
+     "failure_modes": [
+      "New cells of neighbouring cubes break the one-size-step rule (measured, not proven)",
+      "GPU-built grid differs from the CPU builder or the batched CPU copy",
+      "Values carried by CellId wrong for new cells"
+     ],
+     "built": false,
+     "S": 21.0
+    },
+    {
+     "name": "Physics-stage glue for stages 3 to 15 (solids, forces, waves, surface, coupled equations, gas solve, snapshots)",
+     "class": "Transfer",
+     "components": [
+      "solver",
+      "grid",
+      "solids",
+      "gas",
+      "particles"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 4,
+     "P": 2,
+     "failure_modes": [
+      "Coupling arrays sized or ordered differently from the equations",
+      "Gas reads liquid values from the wrong time level",
+      "Gravity product not formed once per axis, so gas cannot undo it exactly"
+     ],
+     "built": false,
+     "S": 17.5
+    },
+    {
+     "name": "MoveParticles glue (mix, contact move, travel check, material response)",
+     "class": "Convert",
+     "components": [
+      "particles",
+      "solver"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 3,
+     "P": 2,
+     "failure_modes": [
+      "Lowest-id over-travel particle depends on the range cut",
+      "Contact errors mapped wrongly"
+     ],
+     "built": false,
+     "S": 5.62
+    },
+    {
+     "name": "CheckStep and the next CommittedStepLimits",
+     "class": "Signal",
+     "components": [
+      "solver",
+      "particles",
+      "solids"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 3,
+     "P": 1,
+     "failure_modes": [
+      "Reductions not exact in every order, so limits change with the batch cut",
+      "A non-finite value slips through to the commit"
+     ],
+     "built": false,
+     "S": 3.0
+    },
+    {
+     "name": "Snapshot and resume, byte-exact",
+     "class": "Store",
+     "components": [
+      "buffers",
+      "grid",
+      "particles",
+      "solids",
+      "gas",
+      "scene file"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 4,
+     "P": 1,
+     "failure_modes": [
+      "Some committed state left out, so the resumed run diverges",
+      "Particles regrouped on load, changing order and bytes"
+     ],
+     "built": false,
+     "S": 5.25
+    },
+    {
+     "name": "Resize hand-over (ResizeTry, BuildResizedGrid, CPU grid copy, CommitResize/RejectResize)",
+     "class": "Transfer",
+     "components": [
+      "grid",
+      "particles",
+      "gas",
+      "buffers"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 4,
+     "P": 2,
+     "failure_modes": [
+      "CPU and GPU resized grids disagree in version or block count",
+      "CPU grid-copy pair not swapped, or swapped stale, in a batched GPU run"
+     ],
+     "built": false,
+     "S": 9.84
+    },
+    {
+     "name": "Batched-run seam (StepArray placement, loaded try, grid pieces, stage 17 on the CPU, mirrors, counted copies)",
+     "class": "Transfer",
+     "components": [
+      "buffers",
+      "grid",
+      "particles",
+      "solids",
+      "gas",
+      "solver"
+     ],
+     "C": 5,
+     "K": 3,
+     "F": 5,
+     "P": 4,
+     "failure_modes": [
+      "Wrong bytes across batch cuts (partials summed per piece, carrier arrays missing)",
+      "Copy counts disagree with BatchPlan, so the plan does not fit",
+      "Stage-17 CPU instance reads stale partials"
+     ],
+     "built": false,
+     "S": 35.0
+    },
+    {
+     "name": "GPU forms of the step's own stages (1, 2, 6, 16, 19, 20) with CPU/GPU parity",
+     "class": "Convert",
+     "components": [
+      "solver",
+      "grid",
+      "particles",
+      "buffers"
+     ],
+     "C": 4,
+     "K": 2,
+     "F": 4,
+     "P": 3,
+     "failure_modes": [
+      "CPU and GPU differ beyond tolerance, or two GPU runs differ",
+      "A hidden array goes to the CPU between stages, breaking the copy budget"
+     ],
+     "built": false,
+     "S": 15.75
+    },
+    {
+     "name": "BuildStartCells (refine to the wanted width, then closure passes)",
+     "class": "Structure",
+     "components": [
+      "grid",
+      "scene file"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 2,
+     "P": 1,
+     "failure_modes": [
+      "Depth bound misses the free surface, so cells come out too coarse",
+      "Refinement factors break monotonicity, so the fixed point never arrives"
+     ],
+     "built": false,
+     "S": 7.5
+    },
+    {
+     "name": "Cancellation and failed processor",
+     "class": "Signal",
+     "components": [
+      "solver"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "failure_modes": [
+      "Cancel inside a solve not honoured until it ends",
+      "Snapshot read after kRunOnCallFailed"
+     ],
+     "built": false,
+     "S": 1.25
+    }
+   ],
+   "module_score": 211.78,
+   "papers": 7,
+   "paper_sections_written": 0,
+   "engineering_credit": 54.0,
+   "built_fraction": 0.0,
+   "hardest": "The batched-run seam: placing every try array, loading pieces, the stage-17 CPU instance, mirrors and counted copies so bytes and estimates match across cuts and processors.",
+   "summary": "The step module is mostly orchestration and bookkeeping (stage order, try and commit, rejects, duration, AdvanceTo), largely ported and well specified, so knownness is low. Most risk sits in the sizing and memory machinery (plan, one block, limit raises), the batched layout and the new-cell fill in ChooseActiveCells, which must stay byte-exact across cuts, processors and raises."
+  },
+  {
+   "design_written": true,
+   "plan_written": true,
+   "module_score_first_version": 192.23,
+   "id": "11",
+   "name": "cell resize and batches",
+   "functions": [
+    {
+     "name": "Depth below the surface (repeated minimum through liquid cells, capped)",
+     "class": "Convert",
+     "components": [
+      "grid",
+      "cell resize"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 2,
+     "P": 2,
+     "failure_modes": [
+      "GPU fixed-point loop stops too early across block ranges",
+      "Closed bubbles not taken as a surface, so cells under them merge"
+     ],
+     "built": false,
+     "deferred": false,
+     "S": 4.69
+    },
+    {
+     "name": "Velocity gradient size (3x3 Frobenius norm on mixed-size cells)",
+     "class": "Convert",
+     "components": [
+      "grid",
+      "cell resize"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 2,
+     "P": 1,
+     "failure_modes": [
+      "Wrong neighbour beside bigger or smaller cells biases off-diagonal terms"
+     ],
+     "built": false,
+     "deferred": false,
+     "S": 3.75
+    },
+    {
+     "name": "Per-cell size change and two-part pass with merge hysteresis, same bytes on CPU, GPU and any cut",
+     "class": "Regulate",
+     "components": [
+      "grid",
+      "cell resize",
+      "step fields"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 4,
+     "P": 2,
+     "failure_modes": [
+      "Flicker: cells split and merge repeatedly (thresholds are starting values)",
+      "Part 2 before part 1 finishes on every range gives cut-dependent bytes",
+      "Wait counters run through a failed resize or saturate wrongly"
+     ],
+     "built": false,
+     "deferred": false,
+     "S": 13.12
+    },
+    {
+     "name": "Resize plan: split cap, closure, refused splits on keep-size cells, merges checked against the size-step rule",
+     "class": "Structure",
+     "components": [
+      "cell resize",
+      "grid (CPU)"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 3,
+     "P": 2,
+     "failure_modes": [
+      "Closure misses a corner touch two levels bigger",
+      "Closure on a large grid passes max_cell_count"
+     ],
+     "built": false,
+     "deferred": false,
+     "S": 5.62
+    },
+    {
+     "name": "SplitCell and MergeCells on the sorted cell list, then grid rebuild",
+     "class": "Structure",
+     "components": [
+      "cell resize",
+      "grid"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "failure_modes": [
+      "List order broken after an edit, so BuildGrid rejects it"
+     ],
+     "built": false,
+     "deferred": false,
+     "S": 1.25
+    },
+    {
+     "name": "ResizeMap: source kind and old index for every new cell and face place",
+     "class": "Structure",
+     "components": [
+      "cell resize",
+      "grid"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 2,
+     "failure_modes": [
+      "Surviving face pieces mapped to the wrong old piece",
+      "Map built from a stale CPU grid copy in a batched GPU run"
+     ],
+     "built": false,
+     "deferred": false,
+     "S": 8.44
+    },
+    {
+     "name": "Remap of cell values (limited-slope split, sum merge, means, labels, gas, air pockets)",
+     "class": "Transfer",
+     "components": [
+      "cell resize",
+      "gas",
+      "step fields",
+      "pressure"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 2,
+     "failure_modes": [
+      "Gas amount not kept across split or merge",
+      "Limiter lets a small cell go negative",
+      "Air pocket first cell left pointing into the old grid"
+     ],
+     "built": false,
+     "deferred": false,
+     "S": 8.44
+    },
+    {
+     "name": "Face velocity remap with inner face flows on a spanning tree",
+     "class": "Transfer",
+     "components": [
+      "cell resize",
+      "grid faces"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 2,
+     "failure_modes": [
+      "Spurious divergence after split seen by the next pressure solve",
+      "Merged face flow summed in a different order on CPU and GPU"
+     ],
+     "built": false,
+     "deferred": false,
+     "S": 8.44
+    },
+    {
+     "name": "Particle size follows the cell (AdjustParticleCount every pass, both-grid check)",
+     "class": "Transfer",
+     "components": [
+      "particles",
+      "cell resize",
+      "step"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 4,
+     "P": 2,
+     "failure_modes": [
+      "Too-large particles reach the surface band unsplit",
+      "Merge waits and lone particles accumulate without bound"
+     ],
+     "built": false,
+     "deferred": false,
+     "S": 13.12
+    },
+    {
+     "name": "ResizeCells transaction: try, check, commit or reject byte-exact, GPU grid copy paths, copy counting",
+     "class": "Structure",
+     "components": [
+      "cell resize",
+      "step",
+      "grid",
+      "gas",
+      "solids"
+     ],
+     "C": 4,
+     "K": 2,
+     "F": 4,
+     "P": 3,
+     "failure_modes": [
+      "A late failure leaves a partial change",
+      "CPU and GPU resized grids diverge or the CPU copy goes stale",
+      "Copy counts disagree with the budget shown"
+     ],
+     "built": false,
+     "deferred": false,
+     "S": 15.75
+    },
+    {
+     "name": "Liquid totals and the conservation check",
+     "class": "Signal",
+     "components": [
+      "cell resize",
+      "particles",
+      "base TreeSum"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "failure_modes": [
+      "Gas markers counted as liquid mass",
+      "Check flickers at the tolerance edge"
+     ],
+     "built": false,
+     "deferred": false,
+     "S": 2.5
+    },
+    {
+     "name": "Cell resize buffers, memory estimate rows, refinement factors upload per key",
+     "class": "Store",
+     "components": [
+      "cell resize",
+      "RunMemory",
+      "I/O refinement volume"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 2,
+     "failure_modes": [
+      "Estimate rows differ from what is handed out",
+      "Refinement key not uploaded after a key change"
+     ],
+     "built": false,
+     "deferred": false,
+     "S": 3.12
+    },
+    {
+     "name": "BuildBatchPlan: whole-grid or piecewise solves, loaded block and particle sizing, slab limit, budgets equal to the allocation",
+     "class": "Regulate",
+     "components": [
+      "batches",
+      "step plan",
+      "pressure",
+      "viscosity",
+      "gas"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 4,
+     "P": 4,
+     "failure_modes": [
+      "Planned budget differs from the allocation, so a run plans fine then runs out of memory",
+      "Slab limit makes wide scenes infeasible (10 x 5 m pool needs about 152 GB)",
+      "Uncalibrated headroom overflows under mismatched particles"
+     ],
+     "built": false,
+     "deferred": false,
+     "S": 24.5
+    },
+    {
+     "name": "Stage and array placement (kStagePlaces, whole-grid parts of stages 3, 9, 19)",
+     "class": "Structure",
+     "components": [
+      "batches",
+      "step stage table",
+      "step arrays"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 3,
+     "P": 2,
+     "failure_modes": [
+      "An array read by a later pass has no whole instance",
+      "A global stage part run per range gives cut-dependent results"
+     ],
+     "built": false,
+     "deferred": false,
+     "S": 5.62
+    },
+    {
+     "name": "Stacked border and the per-try cut by bisection",
+     "class": "Structure",
+     "components": [
+      "batches",
+      "grid border search"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 4,
+     "P": 3,
+     "failure_modes": [
+      "Border one layer too thin: values silently wrong",
+      "Border about 12x the range, so no cut fits",
+      "Too-small border list not detected"
+     ],
+     "built": false,
+     "deferred": false,
+     "S": 15.75
+    },
+    {
+     "name": "WriteBatch and ReadBatch: build the piece, rebind arrays, copy block runs and particle groups, write back",
+     "class": "Transfer",
+     "components": [
+      "batches",
+      "step",
+      "particles",
+      "pressure",
+      "solids",
+      "grid"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 5,
+     "P": 4,
+     "failure_modes": [
+      "Stale binding passes the version check, so a stage reads another piece",
+      "Border blocks written back over the owner's values",
+      "Copy volume makes batched steps several times slower than planned"
+     ],
+     "built": false,
+     "deferred": false,
+     "S": 28.0
+    },
+    {
+     "name": "ApplyStagesInBatches: two passes, solves whole or in pieces, cancel between batches",
+     "class": "Structure",
+     "components": [
+      "batches",
+      "step",
+      "pressure",
+      "viscosity",
+      "gas",
+      "surface"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 4,
+     "P": 4,
+     "failure_modes": [
+      "Batched stage order differs from one-piece order",
+      "Batched run outside the one-piece tolerance, or bytes differ between cuts"
+     ],
+     "built": false,
+     "deferred": false,
+     "S": 24.5
+    },
+    {
+     "name": "Sums across batches in fixed order",
+     "class": "Signal",
+     "components": [
+      "batches",
+      "base TreeSum"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 3,
+     "P": 2,
+     "failure_modes": [
+      "A module sums per piece, so totals depend on the cut",
+      "Block count above SumBuffers capacity returns an unchecked NaN"
+     ],
+     "built": false,
+     "deferred": false,
+     "S": 5.62
+    },
+    {
+     "name": "Grid-only region inside a step (grid-only amounts, carried velocity, blend in overlap layers)",
+     "class": "Convert",
+     "components": [
+      "cell resize",
+      "transfer",
+      "pressure",
+      "viscosity",
+      "step"
+     ],
+     "C": 5,
+     "K": 4,
+     "F": 5,
+     "P": 3,
+     "failure_modes": [
+      "Velocity blend at the band edge unstable (Ferstl 2016)",
+      "Energy loss on coarse semi-Lagrangian cells damps waves",
+      "Grid-only cells drained or overfilled"
+     ],
+     "built": false,
+     "deferred": true,
+     "S": 37.5
+    },
+    {
+     "name": "Region transfer and its ledger (cells to grid-only and back, border refill)",
+     "class": "Transfer",
+     "components": [
+      "cell resize",
+      "particles",
+      "materials",
+      "gas"
+     ],
+     "C": 4,
+     "K": 4,
+     "F": 5,
+     "P": 3,
+     "failure_modes": [
+      "Liquid counted twice or lost when a cell changes holder",
+      "Momentum not carried by removed particles",
+      "Refill oscillates at the border"
+     ],
+     "built": false,
+     "deferred": true,
+     "S": 30.0
+    }
+   ],
+   "module_score": 259.75,
+   "papers": 12,
+   "paper_sections_written": 0,
+   "engineering_credit": 77.92,
+   "built_fraction": 0.0,
+   "hardest": "The batched execution core (WriteBatch/ReadBatch plus ApplyStagesInBatches): cut-independent bytes with stacked borders and block-run copies across CPU/GPU, under a planner whose budget must equal the allocation.",
+   "summary": "First-version resize is mostly ported, well-known numerics around a byte-exact transaction; its real risks are uncalibrated hysteresis and every-pass particle size matching. Batches and the deferred grid-only region carry most of the score: silent, scene-dependent failures, a hard slab-limit feasibility bound, and a research-grade grid-only region with reported instability."
+  },
+  {
+   "design_written": true,
+   "plan_written": true,
+   "id": "12",
+   "name": "I/O and CLI",
+   "functions": [
+    {
+     "name": "Strict scene file reading and all-findings check",
+     "class": "Signal",
+     "components": [
+      "scene file",
+      "schemas"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 3,
+     "P": 2,
+     "failure_modes": [
+      "FlatBuffers parser does not refuse unknown fields as assumed",
+      "Check order differs between check and run, so first findings differ"
+     ],
+     "built": false,
+     "S": 5.62
+    },
+    {
+     "name": "Defaults filled once and derived values into ReadyScene (physical vs presentation tables)",
+     "class": "Convert",
+     "components": [
+      "scene file",
+      "ready scene",
+      "materials",
+      "solids",
+      "gas"
+     ],
+     "C": 4,
+     "K": 1,
+     "F": 4,
+     "P": 1,
+     "failure_modes": [
+      "A step-changing field put in presentation, so the fingerprint misses it and resume continues a different run",
+      "A derived value (angular velocity, default inertia) wrong without a loud failure"
+     ],
+     "built": false,
+     "S": 7.0
+    },
+    {
+     "name": "Start particle seeding on the adaptive start cells",
+     "class": "Convert",
+     "components": [
+      "particles",
+      "grid",
+      "contact"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 2,
+     "failure_modes": [
+      "Mass off at coarse boundary cells or near solids",
+      "Jitter keying changed, so the same seed gives different bytes"
+     ],
+     "built": false,
+     "S": 8.44
+    },
+    {
+     "name": "Refinement volume builder (box, ellipsoid, closed-mesh parity raster, camera factor, pyramid, keys)",
+     "class": "Convert",
+     "components": [
+      "grid",
+      "scene file",
+      "OpenVDB files"
+     ],
+     "C": 4,
+     "K": 2,
+     "F": 3,
+     "P": 2,
+     "failure_modes": [
+      "Parity rule mishandles rows through vertices or edges (holes, streaks)",
+      "Camera term over-refines and blows the memory budget"
+     ],
+     "built": false,
+     "S": 11.25
+    },
+    {
+     "name": "Run and output fingerprints and the continuing rule",
+     "class": "Regulate",
+     "components": [
+      "run folder",
+      "ready scene"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 4,
+     "P": 1,
+     "failure_modes": [
+      "A physical field left out of the hash, so a changed scene resumes silently",
+      "Unstable executable digest refuses every resume"
+     ],
+     "built": false,
+     "S": 3.5
+    },
+    {
+     "name": "Array file format (aligned raw arrays beyond 2 GB, streaming BLAKE3, Python decoder)",
+     "class": "Store",
+     "components": [
+      "saved state",
+      "frame inputs",
+      "ready scene"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 3,
+     "P": 2,
+     "failure_modes": [
+      "Uninitialised padding makes equal runs differ in bytes",
+      "Extent trusted before verification on a damaged file"
+     ],
+     "built": false,
+     "S": 5.62
+    },
+    {
+     "name": "Append-only file list with chained check bytes and torn-end recovery",
+     "class": "Store",
+     "components": [
+      "run folder"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 3,
+     "P": 1,
+     "failure_modes": [
+      "Torn last entry accepted or cuts too much",
+      "Readers infer existence from a directory scan"
+     ],
+     "built": false,
+     "S": 4.5
+    },
+    {
+     "name": "Listing transaction, crash cleanup, retention, fault-injection table",
+     "class": "Transfer",
+     "components": [
+      "run folder",
+      "file system"
+     ],
+     "C": 4,
+     "K": 1,
+     "F": 4,
+     "P": 2,
+     "failure_modes": [
+      "Crash between rename and list entry blocks the next writer",
+      "Windows or network-folder rename/flush semantics lose a listed file",
+      "Retention deletes a saved state before its replacement is listed"
+     ],
+     "built": false,
+     "S": 8.75
+    },
+    {
+     "name": "Writer lock and read-only lock probe",
+     "class": "Regulate",
+     "components": [
+      "run folder",
+      "OS"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 3,
+     "P": 2,
+     "failure_modes": [
+      "Windows lock hides the holder bytes",
+      "Stale lock after a crash misread as held"
+     ],
+     "built": false,
+     "S": 3.75
+    },
+    {
+     "name": "Saved state and stored frame inputs (complete committed state of every module)",
+     "class": "Store",
+     "components": [
+      "saved state",
+      "particles",
+      "grid",
+      "pressure",
+      "gas",
+      "solids",
+      "cell resize",
+      "render output"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 5,
+     "P": 2,
+     "failure_modes": [
+      "A value the next step reads is not stored, so a resumed run drifts frames later",
+      "Snapshot packing order differs between digest and file"
+     ],
+     "built": false,
+     "S": 11.25
+    },
+    {
+     "name": "Run build and frame loop orchestration (resume, start-from, callbacks, limits_raised rebuild, mode forced or rechosen)",
+     "class": "Structure",
+     "components": [
+      "step",
+      "cell resize",
+      "batches",
+      "render output",
+      "run folder"
+     ],
+     "C": 4,
+     "K": 2,
+     "F": 5,
+     "P": 3,
+     "failure_modes": [
+      "Continue differs from uninterrupted for some material or mode",
+      "limits_raised rebuild loses waiting records",
+      "Saved state listed for an incomplete frame"
+     ],
+     "built": false,
+     "S": 18.0
+    },
+    {
+     "name": "Output queue and single worker",
+     "class": "Transfer",
+     "components": [
+      "output worker",
+      "CPU snapshots"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 4,
+     "P": 2,
+     "failure_modes": [
+      "Simulation thread hangs on a full queue after the worker fails",
+      "Snapshot memory exceeds the plan"
+     ],
+     "built": false,
+     "S": 6.56
+    },
+    {
+     "name": "Planned cost before a run (budget, mode and verdict, fit suggestions, exact budget lines)",
+     "class": "Regulate",
+     "components": [
+      "step plan",
+      "batches",
+      "budget lines"
+     ],
+     "C": 4,
+     "K": 2,
+     "F": 3,
+     "P": 3,
+     "failure_modes": [
+      "Plan underestimates memory, so a run said to fit fails",
+      "Line templates drift from the add-on's parser"
+     ],
+     "built": false,
+     "S": 13.5
+    },
+    {
+     "name": "Measured cost and time projection",
+     "class": "Signal",
+     "components": [
+      "run report",
+      "events"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 3,
+     "P": 2,
+     "failure_modes": [
+      "Rejected-try copies double-counted, giving false warnings",
+      "Projection from too few frames is absurd"
+     ],
+     "built": false,
+     "S": 5.62
+    },
+    {
+     "name": "Failures, messages, stable names and exit codes",
+     "class": "Signal",
+     "components": [
+      "io",
+      "all module errors"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "failure_modes": [
+      "An enumerator added without a name or message",
+      "Failure mapped to the wrong exit code"
+     ],
+     "built": false,
+     "S": 2.5
+    },
+    {
+     "name": "CLI commands, event protocol and stop requests (CLI11, events, heartbeat, stdin helper, signals)",
+     "class": "Signal",
+     "components": [
+      "cli",
+      "add-on protocol",
+      "threads"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 3,
+     "P": 2,
+     "failure_modes": [
+      "Heartbeat stalls during a long solve",
+      "Closed stdin not handled as stop_after_frame, leaving an orphan"
+     ],
+     "built": false,
+     "S": 5.62
+    },
+    {
+     "name": "Read-only queries (report, check --cache, read-particle)",
+     "class": "Signal",
+     "components": [
+      "run folder",
+      "ready scene",
+      "frame inputs"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "failure_modes": [
+      "Reflection diff misses nested fields, so check --cache says same"
+     ],
+     "built": false,
+     "S": 3.75
+    },
+    {
+     "name": "Output declarations and rebuild from kept frame inputs",
+     "class": "Structure",
+     "components": [
+      "render output",
+      "run folder",
+      "add-on"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 2,
+     "failure_modes": [
+      "Declared channels differ from what was written",
+      "Rebuild runs for a product that needs the simulation"
+     ],
+     "built": false,
+     "S": 8.44
+    }
+   ],
+   "module_score": 133.69,
+   "papers": 7,
+   "paper_sections_written": 0,
+   "engineering_credit": 34.09,
+   "built_fraction": 0.0,
+   "hardest": "Run build and frame loop orchestration: continue equals uninterrupted byte for byte across every material, cell resize and both batched modes, which depends on every module's saved state being complete.",
+   "summary": "I/O and CLI has little numerics beyond the refinement volume and start seeding; it is mostly ported, well-understood engineering (files, hashing, locking, protocol). The risk is in silent exactness failures (a missing saved-state value, a misclassified physical field) and in the cross-module run orchestration and budget."
+  },
+  {
+   "design_written": true,
+   "plan_written": true,
+   "id": "13",
+   "name": "surface, foam and spray (render output)",
+   "functions": [
+    {
+     "name": "Motion sample on a sparse lattice near the surface (RecordStep, CPU)",
+     "class": "Transfer",
+     "components": [
+      "step recorder",
+      "grid",
+      "lattice",
+      "pressure surface distances"
+     ],
+     "C": 4,
+     "K": 2,
+     "F": 4,
+     "P": 3,
+     "S": 15.75,
+     "failure_modes": [
+      "Face interpolation at mixed-size or solid-adjacent faces marks points not known, or known with the wrong value, so the surface and foam lose motion",
+      "A border narrower than the 2-spacing neighbour reach at batch cuts gives different values per batch",
+      "Sample read-back per committed step grows past the time budget at high samples_per_frame"
+     ],
+     "built": false
+    },
+    {
+     "name": "Try/commit recording, batch-invariant ordering and frame liquid totals",
+     "class": "Structure",
+     "components": [
+      "step recorder",
+      "cell resize ComputeLiquidTotals",
+      "step callbacks"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 4,
+     "P": 2,
+     "S": 9.84,
+     "failure_modes": [
+      "A rejected try leaks events or samples into the record (stale pending state)",
+      "Ordering or the TreeSum over whole-grid block index depends on where batches were cut, so BatchedEqualsOnePiece fails",
+      "The max_events_per_step cut made per call instead of over the whole step drops the wrong events"
+     ],
+     "built": false
+    },
+    {
+     "name": "Foam source detection (Ihmsen measures with normals and curvature taken from the distance field)",
+     "class": "Convert",
+     "components": [
+      "step recorder",
+      "foam_source.h shared formulas"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 3,
+     "P": 2,
+     "S": 11.25,
+     "failure_modes": [
+      "Central-difference curvature is noisy on a coarse distance field, so crests are missed or over-fired",
+      "The normal-known threshold (0.5) silently zeroes I_crest across large regions (only counted)",
+      "Ramp defaults are scene-dependent: no foam, or a flood that hits max_events"
+     ],
+     "built": false
+    },
+    {
+     "name": "Step recorder on the GPU (device passes, prefix sum, read-backs, copy counts)",
+     "class": "Transfer",
+     "components": [
+      "step_recorder_gpu.cu",
+      "device working buffers",
+      "run memory"
+     ],
+     "C": 4,
+     "K": 2,
+     "F": 4,
+     "P": 3,
+     "S": 15.75,
+     "failure_modes": [
+      "CPU and GPU disagree on the known flag near the weight floor, or the point list differs",
+      "Working buffers sized by limits overflow or waste device memory the solver needs",
+      "Copy counts are miscounted against the run cost; untestable without hardware ('compiled, not run')"
+     ],
+     "built": false
+    },
+    {
+     "name": "Lattice blocks, trilinear reading, liquid motion in time and moved point",
+     "class": "Structure",
+     "components": [
+      "lattice.h",
+      "motion_sample.h"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 2.5,
+     "failure_modes": [
+      "Block key packing overflows past 2^20 offsets for far coordinates",
+      "A missing neighbour point returns 0 as an answer instead of not known"
+     ],
+     "built": false
+    },
+    {
+     "name": "Surface field (split wide particles, ordered trilinear splat, Gaussian, open share at solids, cut at solids, ingredient shares)",
+     "class": "Convert",
+     "components": [
+      "surface field",
+      "particles snapshot",
+      "contact distances",
+      "order buffers"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 4,
+     "P": 3,
+     "S": 21.0,
+     "failure_modes": [
+      "An inner surface or gap appears where particle sizes change or where particles are very coarse (A65 split rule)",
+      "The open-share division near thin or moving solids gives a wrong height or a spurious crossing",
+      "Field parts or blocks exceed the limits on large scenes, so the surface is left out (kTooManyFieldParts)"
+     ],
+     "built": false
+    },
+    {
+     "name": "Mesh from the field, safe by construction (six tetrahedra, no merging into corners)",
+     "class": "Convert",
+     "components": [
+      "surface mesh"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 2,
+     "S": 8.44,
+     "failure_modes": [
+      "Near-zero values (tie rule) produce flat or near-degenerate triangles that fail the checks",
+      "Edge-key vertex sharing breaks at block boundaries, so the mesh is open",
+      "Vertex count blows past max_vertices at half-cell spacing"
+     ],
+     "built": false
+    },
+    {
+     "name": "Mesh checks (open/overused edges, pinched vertices, orientation, flat triangles, crossing pairs, volume/Euler)",
+     "class": "Signal",
+     "components": [
+      "check_surface_mesh"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 3,
+     "P": 2,
+     "S": 5.62,
+     "failure_modes": [
+      "The crossing-pair sweep misses near-coplanar intersections or flags shared-edge neighbours",
+      "The sweep is O(n^2) on dense meshes and too slow per frame"
+     ],
+     "built": false
+    },
+    {
+     "name": "Moving the last mesh (advect, Newton pull-back, edge-length and topology tests)",
+     "class": "Convert",
+     "components": [
+      "move_surface_mesh",
+      "output interval"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 4,
+     "P": 2,
+     "S": 17.5,
+     "failure_modes": [
+      "Pull-back fails often in fast flows, so ids rarely survive (silent quality loss)",
+      "Piece-count and Euler agreement passes while the mesh has drifted from the field locally",
+      "Moved vertices leave the recorded lattice reach (kMotionNotKnown) in splashes"
+     ],
+     "built": false
+    },
+    {
+     "name": "Frame strategy: blob labels, per-blob moved-or-built choice, whole-mesh fallback, ids and ages",
+     "class": "Regulate",
+     "components": [
+      "surface_frame",
+      "blob labelling"
+     ],
+     "C": 4,
+     "K": 4,
+     "F": 4,
+     "P": 2,
+     "S": 21.88,
+     "failure_modes": [
+      "Mapping moved pieces to field blobs is ambiguous when blobs merge or split, so wrong pieces are kept",
+      "A kept moved piece crosses a built one, so the whole frame is rebuilt and temporal coherence is lost often",
+      "Age transfer to new vertices flickers between frames (temporal popping in renders)"
+     ],
+     "built": false
+    },
+    {
+     "name": "Volume offset, droplets and volume accounting against liquid totals",
+     "class": "Regulate",
+     "components": [
+      "volume_offset",
+      "surface_frame",
+      "cell resize totals"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 1,
+     "S": 6.75,
+     "failure_modes": [
+      "An offset pass makes the mesh unsafe or inverts thin parts; halving or dropping leaves blobs visibly short",
+      "The per-blob material volume attribution is wrong for particles near the zero set (droplet versus blob)",
+      "liquid_volume_outside_surfaces is nonzero from attribution, not physics, and is misread"
+     ],
+     "built": false
+    },
+    {
+     "name": "Several materials in a group: material labels and the inner sheet for two liquids",
+     "class": "Convert",
+     "components": [
+      "surface mesh",
+      "ingredient shares"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 1,
+     "S": 6.75,
+     "failure_modes": [
+      "The inner sheet's seam vertices do not coincide with the outer mesh, so it is open or crosses",
+      "Share noise produces a ragged inner sheet or label speckle"
+     ],
+     "built": false
+    },
+    {
+     "name": "Foam particle life cycle (add with owed counts and jitter, drag and wind motion, solid contact, kind hysteresis, removal)",
+     "class": "Convert",
+     "components": [
+      "foam_and_spray",
+      "foam_motion.h",
+      "gas wind",
+      "contact"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 2,
+     "S": 8.44,
+     "failure_modes": [
+      "Particles tunnel through thin or fast-turning solids between pieces",
+      "Foam with unknown liquid velocity keeps a stale velocity and drifts off the surface",
+      "Particle count hits max_foam_particles in large breaking waves (counted, visually starved)"
+     ],
+     "built": false
+    },
+    {
+     "name": "Counted volumes (foam and gas) with zero, unknown and absent kept apart",
+     "class": "Convert",
+     "components": [
+      "volume_frame",
+      "gas snapshot",
+      "order buffers"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 3,
+     "P": 1,
+     "S": 4.5,
+     "failure_modes": [
+      "Weight redistribution to known points breaks the count sum beside solids",
+      "The gas cell lookup across size levels picks the wrong cell, or the volume does not end at the liquid"
+     ],
+     "built": false
+    },
+    {
+     "name": "Output field contract and witness-driven format table",
+     "class": "Signal",
+     "components": [
+      "output_channels",
+      "format_table",
+      "Blender add-on witnesses"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 3,
+     "P": 3,
+     "S": 6.75,
+     "failure_modes": [
+      "chosen and ChooseFormat drift apart (guarded by static_assert)",
+      "Witnesses in Blender 5.3 fail for the last candidate, so channels are withdrawn from the promise",
+      "Blender's channel names or units differ from the table (velocity unit, int64 ids)"
+     ],
+     "built": false
+    },
+    {
+     "name": "Open-format writers (Alembic, USD, OpenVDB, solid-motion JSON) with the axis conversion and metadata",
+     "class": "Transfer",
+     "components": [
+      "interchange writers",
+      "io::OutputFile"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 4,
+     "P": 4,
+     "S": 13.78,
+     "failure_modes": [
+      "Alembic Y-up conversion or triangle winding is wrong, so the mesh renders inverted or rotated",
+      "USD file sequences are not read natively by Blender (the manual says unsupported), which may sink the USD candidates",
+      "Velocity scale or time code mismatch gives wrong motion blur silently"
+     ],
+     "built": false
+    },
+    {
+     "name": "Third-party library integration (OpenUSD static with plugin resources, Alembic Ogawa, OpenVDB, oneTBB, Imath, zlib via Conan)",
+     "class": "Structure",
+     "components": [
+      "fluidity_interchange target",
+      "Conan",
+      "CMake"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 4,
+     "S": 11.81,
+     "failure_modes": [
+      "Static OpenUSD cannot register schemas, or its plugInfo resources go missing at run time",
+      "Conan Center lacks a newest release or forces HDF5/Blosc/Boost; version conflicts between OpenVDB and OpenUSD dependencies",
+      "Build time and binary size of OpenUSD on three platforms is excessive"
+     ],
+     "built": false
+    },
+    {
+     "name": "Frame orchestration, render output snapshot and resume, settings check and memory estimate",
+     "class": "Structure",
+     "components": [
+      "render_frame",
+      "RenderOutput",
+      "run memory",
+      "I/O worker"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 4,
+     "P": 2,
+     "S": 6.56,
+     "failure_modes": [
+      "A resume from a snapshot does not give identical frames (missing owed counts or last sample)",
+      "The memory estimate disagrees with what is handed out (kOutOfMemory off by one)",
+      "Thread count changes the RenderFrame bytes through a shared sum"
+     ],
+     "built": false
+    }
+   ],
+   "module_score": 194.88,
+   "papers": 15,
+   "paper_sections_written": 0,
+   "engineering_credit": 58.46,
+   "built_fraction": 0.0,
+   "hardest": "The per-blob frame strategy coupled with moving the last mesh: matching moved pieces to field blobs through merges and splits while keeping the mixed mesh safe and ids coherent has no direct paper recipe.",
+   "summary": "Module 13 records liquid motion and foam sources on a sparse lattice inside the step (CPU and GPU, batch-invariant, under try/commit), then on a CPU worker builds a safe-by-construction surface mesh with per-blob reuse of the moved last mesh, foam particles, counted volumes, and writes them to open formats chosen by a witness-driven table. Most risk sits in the surface field and frame strategy (new couplings on mixed-size particles and solids) and in the OpenUSD/Blender interchange, whose feasibility depends on external libraries and Blender's readers."
+  },
+  {
+   "design_written": true,
+   "plan_written": true,
+   "id": "14",
+   "name": "Blender add-on",
+   "functions": [
+    {
+     "name": "Role, shape, motion and scene-field tables (one source for enums, labels, units)",
+     "class": "Structure",
+     "components": [
+      "roles.py",
+      "scene_fields.py",
+      "property groups"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "failure_modes": [
+      "A scene-file leaf has no table row, so a label or unit disagrees with the file"
+     ],
+     "built": false,
+     "S": 2.5
+    },
+    {
+     "name": "Scene reader: Blender data to an immutable SceneDescription (matrices, half sizes, layered-action keys, slices under 8 ms)",
+     "class": "Transfer",
+     "components": [
+      "scene_reader.py (bpy)"
+     ],
+     "C": 4,
+     "K": 2,
+     "F": 4,
+     "P": 4,
+     "failure_modes": [
+      "Orientation or half size wrong for sheared, mirrored or scaled matrices",
+      "Parent, constraint or driver motion read as static",
+      "Blender 5.3 layered-action API differs from what was probed"
+     ],
+     "built": false,
+     "S": 18.38
+    },
+    {
+     "name": "Wind from Blender force fields",
+     "class": "Convert",
+     "components": [
+      "force_fields.py",
+      "scene_reader"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 3,
+     "failure_modes": [
+      "Key times merged or interpolated wrong across fields",
+      "A field setting not honoured is dropped without a finding"
+     ],
+     "built": false,
+     "S": 10.12
+    },
+    {
+     "name": "Refinement zones and camera term export (box, ellipsoid, closed mesh, PLY, camera FOV)",
+     "class": "Convert",
+     "components": [
+      "zone_mesh.py",
+      "scene_reader",
+      "scene_file"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 3,
+     "failure_modes": [
+      "n-gon triangulation differs from bmesh, so open-edge counts are wrong",
+      "PLY layout differs from what I/O reads"
+     ],
+     "built": false,
+     "S": 10.12
+    },
+    {
+     "name": "Scene file writer and scene digest",
+     "class": "Transfer",
+     "components": [
+      "scene_file.py"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 3,
+     "P": 1,
+     "failure_modes": [
+      "A path the schema does not define fails the native check",
+      "Ids unstable across edits, so findings map to the wrong object"
+     ],
+     "built": false,
+     "S": 4.5
+    },
+    {
+     "name": "Substance presets and four reference scenes",
+     "class": "Store",
+     "components": [
+      "presets.py",
+      "operators"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "failure_modes": [
+      "Preset numbers drift from I/O's presets"
+     ],
+     "built": false,
+     "S": 2.5
+    },
+    {
+     "name": "Quick check, findings merge and order, repair table",
+     "class": "Signal",
+     "components": [
+      "quick_check.py",
+      "findings.py"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 2,
+     "P": 2,
+     "failure_modes": [
+      "Duplicate or missing findings when quick and native lists merge",
+      "Over the 100 ms target on large scenes"
+     ],
+     "built": false,
+     "S": 4.69
+    },
+    {
+     "name": "Native facts mirrors and one-shot calls",
+     "class": "Transfer",
+     "components": [
+      "native_facts.py",
+      "native_calls.py"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 3,
+     "P": 2,
+     "failure_modes": [
+      "Event schema drift becomes NATIVE_CALL_FAILED",
+      "Exit codes 3 and 1/2 confused"
+     ],
+     "built": false,
+     "S": 3.75
+    },
+    {
+     "name": "Finding the native executable and packaging (per-platform bin, CUDA runtime, RUNPATH, extension build)",
+     "class": "Structure",
+     "components": [
+      "native_executable.py",
+      "manifest",
+      "packager"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 4,
+     "failure_modes": [
+      "Executable bit lost in the zip or read-only extension folder",
+      "CPU run fails without a driver because a GPU library cannot resolve",
+      "Manifest rejected by extension validate"
+     ],
+     "built": false,
+     "S": 11.81
+    },
+    {
+     "name": "Journal reading (complete lines, 16 KiB limit, protocol and sequence checks)",
+     "class": "Transfer",
+     "components": [
+      "events.py"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 3,
+     "P": 1,
+     "failure_modes": [
+      "A line split at the byte limit dropped or parsed twice"
+     ],
+     "built": false,
+     "S": 3.0
+    },
+    {
+     "name": "Run state machine and the three facts",
+     "class": "Regulate",
+     "components": [
+      "run_state.py"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 3,
+     "P": 1,
+     "failure_modes": [
+      "Frame facts mixed up or moving backwards",
+      "A missing transition leaves the UI stuck"
+     ],
+     "built": false,
+     "S": 4.5
+    },
+    {
+     "name": "Run supervisor worker thread (process groups, pause and cancel, never blocking, follow a run from an earlier session)",
+     "class": "Structure",
+     "components": [
+      "supervisor.py",
+      "native process"
+     ],
+     "C": 4,
+     "K": 2,
+     "F": 4,
+     "P": 3,
+     "failure_modes": [
+      "Worker thread or pipe blocks the solver or UI",
+      "Process orphaned, or killed on file load",
+      "Windows vs POSIX process-group differences"
+     ],
+     "built": false,
+     "S": 15.75
+    },
+    {
+     "name": "Cache comparison, staleness, run records and folders",
+     "class": "Regulate",
+     "components": [
+      "run_state",
+      "run_folder.py",
+      "run record"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 3,
+     "P": 2,
+     "failure_modes": [
+      "Edit marked stale wrongly, so Rebuild Outputs offered where a new run is needed"
+     ],
+     "built": false,
+     "S": 5.62
+    },
+    {
+     "name": "Link plan building (declarations, fingerprint agreement, create/repoint/leave)",
+     "class": "Convert",
+     "components": [
+      "output_plan.py"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 3,
+     "P": 1,
+     "failure_modes": [
+      "Mixed fingerprints accepted",
+      "Registry match wrong, so artists' objects are duplicated"
+     ],
+     "built": false,
+     "S": 4.5
+    },
+    {
+     "name": "Link transaction in Blender (cache files, Mesh Sequence Cache, volume sequences, Transform Cache; all or nothing)",
+     "class": "Transfer",
+     "components": [
+      "output_links.py (bpy)",
+      "registry"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 4,
+     "P": 4,
+     "failure_modes": [
+      "Partial apply after an exception leaves dangling caches",
+      "Blender 5.3 data API gaps force importer fallbacks",
+      "Materials or modifiers on the artist's object lost on relink"
+     ],
+     "built": false,
+     "S": 24.5
+    },
+    {
+     "name": "Witness tests deciding USD vs Alembic (headless Blender harness W1-W10, Cycles motion-blur measure, results to the format table)",
+     "class": "Signal",
+     "components": [
+      "tools/blender/witness",
+      "write_witness_files",
+      "format table"
+     ],
+     "C": 4,
+     "K": 4,
+     "F": 4,
+     "P": 4,
+     "failure_modes": [
+      "Measurement artefacts record a false pass or fail and pick the wrong format",
+      "Fixture preconditions false, so cases are NOT_RUN",
+      "Blender reader behaviour differs from assumptions, cascading into removed writers and routes"
+     ],
+     "built": false,
+     "S": 30.62
+    },
+    {
+     "name": "Blender UI layer (property groups, operators, panels, timer within 4 ms, idempotent register)",
+     "class": "Structure",
+     "components": [
+      "properties.py",
+      "operators",
+      "panels.py",
+      "ui_timer.py",
+      "handlers.py"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 3,
+     "P": 3,
+     "failure_modes": [
+      "Holding a bpy object across a timer crashes after undo or file load",
+      "Register/unregister leaks timers, threads or handlers"
+     ],
+     "built": false,
+     "S": 6.75
+    },
+    {
+     "name": "Starter node assets (point display, fire volume material, foam-on-surface mask)",
+     "class": "Convert",
+     "components": [
+      "node_assets.py"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 2,
+     "P": 3,
+     "failure_modes": [
+      "Node identifiers change in Blender 5.3",
+      "An edited group overwritten instead of versioned"
+     ],
+     "built": false,
+     "S": 5.62
+    }
+   ],
+   "module_score": 169.25,
+   "papers": 11,
+   "paper_sections_written": 0,
+   "engineering_credit": 50.77,
+   "built_fraction": 0.0,
+   "hardest": "The witness tests: a headless Blender 5.3 harness measuring reader behaviour on writer output to choose a format, with no paper and knock-on removal of writers and link routes.",
+   "summary": "The Blender add-on computes no physics; its weight sits in the Blender-dependent parts (witness tests, the all-or-nothing link transaction, the keyed-motion scene reader) plus the non-blocking supervisor and packaging. The pure-logic layer is large but textbook, and its failures are mostly caught by unit tests."
+  }
+ ]
+}

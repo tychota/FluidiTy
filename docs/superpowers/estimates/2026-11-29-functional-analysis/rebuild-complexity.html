@@ -1,0 +1,366 @@
+<title>Rebuild complexity</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap');
+:root{
+  --bg:#f5f6f8;--surface:#ffffff;--ink:#1b2230;--ink-2:#4b5566;--ink-3:#6b7485;--line:#d8dce4;--track:#e8ebf0;
+  --accent:#3b5bdb;--accent-soft:#e6ebfb;--done:#2b8f5c;--done-soft:#e3f3ea;--left:#d39a2e;--left-soft:#fbf1dc;
+  --risk:#c0392f;--risk-soft:#f9e4e2;--deferred:#b3b9c4;--hatch:#f5f6f8;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#12151b;--surface:#1a1e26;--ink:#e7eaf0;--ink-2:#aab2c0;--ink-3:#8790a0;--line:#2d333e;--track:#262b35;
+    --accent:#8196f2;--accent-soft:#232a45;--done:#4cbb80;--done-soft:#183026;--left:#e3b356;--left-soft:#33291a;
+    --risk:#ea6a5f;--risk-soft:#3a1f1d;--deferred:#5a616e;--hatch:#1a1e26;color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#12151b;--surface:#1a1e26;--ink:#e7eaf0;--ink-2:#aab2c0;--ink-3:#8790a0;--line:#2d333e;--track:#262b35;
+  --accent:#8196f2;--accent-soft:#232a45;--done:#4cbb80;--done-soft:#183026;--left:#e3b356;--left-soft:#33291a;
+  --risk:#ea6a5f;--risk-soft:#3a1f1d;--deferred:#5a616e;--hatch:#1a1e26;color-scheme:dark;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 'IBM Plex Sans',system-ui,-apple-system,'Segoe UI',sans-serif;
+  padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));padding-block:32px 56px}
+main{max-width:1080px;margin:0 auto}
+h1{font-size:1.7rem;line-height:1.2;margin:0 0 6px;font-weight:600}
+h2{font-size:1.2rem;margin:44px 0 10px;font-weight:600}
+h3{font-size:1rem;margin:26px 0 8px;font-weight:600}
+p{margin:0 0 12px;max-width:72ch}
+.lede{color:var(--ink-2);margin-bottom:22px}
+.mono,.mid,.num{font-family:'IBM Plex Mono',ui-monospace,Menlo,Consolas,monospace}
+.sub{color:var(--ink-3);font-size:.82em}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin:8px 0 18px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px 18px}
+.card .big{font:500 2.3rem/1.1 'IBM Plex Mono',ui-monospace,monospace;color:var(--ink)}
+.card .label{color:var(--ink-3);font-size:.85rem;margin-bottom:4px}
+.card p{margin:8px 0 0;font-size:.93rem;color:var(--ink-2)}
+.card.primary{border-color:var(--accent);background:var(--accent-soft)}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:0 0 10px}
+.fact{border-left:3px solid var(--line);padding:2px 10px}
+.fact b{display:block;font:500 1.15rem 'IBM Plex Mono',ui-monospace,monospace}
+.fact span{color:var(--ink-3);font-size:.82rem}
+.fact.done{border-color:var(--done)}.fact.left{border-color:var(--left)}.fact.credit{border-color:var(--accent)}.fact.risk{border-color:var(--risk)}
+.note{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:10px 14px;font-size:.92rem;color:var(--ink-2);max-width:none}
+.legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:.85rem;color:var(--ink-2);margin:6px 0 12px}
+.legend i{display:inline-block;width:12px;height:12px;border-radius:2px;margin-right:6px;vertical-align:-1px}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.brow{display:grid;grid-template-columns:minmax(120px,210px) 1fr;gap:4px 14px;padding:7px 0;border-bottom:1px solid var(--line)}
+.brow:last-child{border-bottom:0}
+.blabel{font-size:.9rem;align-self:center}
+.blabel .mid{color:var(--ink-3);font-size:.8rem;margin-right:4px}
+.btracks{min-width:0}
+.track{display:flex;height:14px;background:var(--track);border-radius:3px;overflow:hidden}
+.track.thin{height:6px;margin-top:3px;background:transparent}
+.seg{display:block;height:100%}
+.seg.done{background:var(--done)}.seg.left{background:var(--left)}.seg.credit{background:var(--accent);border-radius:2px}
+.seg.deferred{background:repeating-linear-gradient(135deg,var(--deferred) 0 4px,var(--hatch) 4px 7px)}
+i.deferred{background:repeating-linear-gradient(135deg,var(--deferred) 0 3px,var(--hatch) 3px 5px)}
+i.done{background:var(--done)}i.left{background:var(--left)}i.credit{background:var(--accent)}
+.bnote{font-size:.78rem;color:var(--ink-3);margin-top:3px;font-family:'IBM Plex Mono',ui-monospace,monospace}
+@media (max-width:560px){.brow{grid-template-columns:1fr}.blabel{align-self:start}}
+.tablewrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--surface);max-width:100%}
+table{border-collapse:collapse;width:100%;font-size:.86rem}
+th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{font-weight:600;color:var(--ink-2);background:var(--bg);position:sticky;top:0}
+td.num,th.num{text-align:right;white-space:nowrap}
+td.mod{white-space:nowrap}
+td.hard{min-width:220px;max-width:300px}
+td.fm{min-width:240px}
+td.fm ul{margin:0;padding-left:16px}
+tr.total td{font-weight:600;background:var(--bg)}
+.calib td{min-width:150px}
+.calib td:first-child{min-width:130px;font-weight:500}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:18px}
+ol.risks{padding-left:0;list-style:none;counter-reset:r;margin:0}
+ol.risks li{counter-increment:r;display:grid;grid-template-columns:2.2em 1fr;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
+ol.risks li:last-child{border-bottom:0}
+ol.risks li::before{content:counter(r);font:500 .95rem 'IBM Plex Mono',ui-monospace,monospace;color:var(--risk);background:var(--risk-soft);border-radius:6px;text-align:center;height:1.9em;line-height:1.9em}
+.tag{display:inline-block;font:500 .74rem 'IBM Plex Mono',ui-monospace,monospace;color:var(--ink-2);border:1px solid var(--line);border-radius:4px;padding:0 6px;margin-right:6px}
+.risks .what{font-weight:500}
+.risks .why{color:var(--ink-2);font-size:.9rem}
+ul.open li{margin-bottom:8px}
+.hb{display:inline-block;font:500 .74rem 'IBM Plex Mono',ui-monospace,monospace;border-radius:4px;padding:0 6px;white-space:nowrap}
+.hb.prevented{background:var(--done-soft);color:var(--done)}.hb.rejected{background:var(--accent-soft);color:var(--accent)}.hb.accepted{background:var(--left-soft);color:var(--ink-2)}.hb.open{background:var(--risk-soft);color:var(--risk)}
+.bs.yes{color:var(--done)}.bs.partly{color:var(--left)}.bs.no{color:var(--ink-3)}
+.mini{display:flex;height:10px;background:var(--track);border-radius:2px;overflow:hidden;margin-top:4px}
+ul.limits li{margin-bottom:8px;max-width:80ch}
+code{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:.88em;background:var(--track);padding:1px 4px;border-radius:3px}
+</style>
+<main>
+<h1>How much of the FluidiTy rebuild is done</h1>
+<p class="lede">A functional complexity estimate built from three independent readings of all 17 module designs, plans and the built code, as of 29 November 2026. Scores measure difficulty and unknowns, not hours.</p>
+
+<div class="cards">
+  <div class="card primary"><div class="label">Overall done: functions, components, failure modes and design</div><div class="big">33.6%</div>
+  <p>Every module has a written design and plan (700.0 points of credit), and the built work adds 1,482.3 points across functions, components and handled failure modes, out of a whole of 6,492.1.</p></div>
+  <div class="card"><div class="label">Code only: functions, components, failure modes</div><div class="big">25.6%</div>
+  <p>Foundation, contact and grid carry their GPU structures and many of the hard failure modes with them, so the code-only figure is higher than for functions alone; the batched solves, multigrid, face-owned gathers and split placement are still to build.</p></div>
+</div>
+<div class="facts">
+  <div class="fact"><b>5,792.1</b><span>code work: functions + components + failure modes</span></div>
+  <div class="fact done"><b>1,482.3</b><span>built</span></div>
+  <div class="fact left"><b>4,309.8</b><span>left to build</span></div>
+  <div class="fact credit"><b>700.0</b><span>engineering credit, all written</span></div>
+</div>
+<p class="note">Corrections applied on top of the readers' scores. Particles: Task 13 (remove particles) is approved on a branch and lands next, so it counts as built; Task 14 (checks and amounts) is being built and counts as not built, which puts particles' functions at 51.2 of 146.2 (35.0%). Module 11: the grid-only region is deferred by design; it is drawn in the module chart and listed with the failure modes but left out of every total, of module 11's credit and of the failure-mode sum. All GPU code written so far is compiled, not run: the container has no GPU, so every built item that depends on the GPU (the parallel grid build, border marking, the contact kernel, radix order, tree sums, GPU math) still carries hardware risk.</p>
+
+<h2>The three parts of the work</h2>
+<p>Functions say what each module must achieve; components are the GPU data structures and parallel algorithms those functions stand on; failure modes are the cross-cutting ways a run can go wrong, each handled as work of its own. The owner asked that the second and third count as major sources of complexity, so they are added to the functional score rather than folded into it. A partly built component or failure-mode handling counts as half.</p>
+<div class="legend"><span><i class="done"></i>built</span><span><i class="left"></i>left to build</span><span><i class="credit"></i>engineering credit</span></div>
+<div class="panel">
+<div class="brow"><div class="blabel">Functions</div><div class="btracks"><div class="track" role="img" aria-label="462.1 built, 2,140.8 left"><span class="seg done" style="width:17.75%"></span><span class="seg left" style="width:82.25%"></span></div><div class="bnote">462.1 built · 2,140.8 left · 17.8% done</div></div></div>
+<div class="brow"><div class="blabel">Components</div><div class="btracks"><div class="track" role="img" aria-label="679.8 built, 1,474.4 left"><span class="seg done" style="width:26.12%"></span><span class="seg left" style="width:56.65%"></span></div><div class="bnote">679.8 built · 1,474.4 left · 31.6% done</div></div></div>
+<div class="brow"><div class="blabel">Failure modes</div><div class="btracks"><div class="track" role="img" aria-label="340.5 built, 694.5 left"><span class="seg done" style="width:13.08%"></span><span class="seg left" style="width:26.68%"></span></div><div class="bnote">340.5 built · 694.5 left · 32.9% done</div></div></div>
+<div class="brow"><div class="blabel">Engineering credit</div><div class="btracks"><div class="track" role="img" aria-label="credit 700.0"><span class="seg credit" style="width:26.89%"></span></div><div class="bnote">700.0 · every design and plan written</div></div></div>
+</div>
+<h2>Module scores, built and left</h2>
+<p>Each bar is a module's code complexity, split into built and left; the thin bar under it is the engineering credit for its design and plan. All bars share one scale.</p>
+<div class="legend"><span><i class="done"></i>built</span><span><i class="left"></i>left to build</span><span><i class="deferred"></i>deferred, not counted</span><span><i class="credit"></i>engineering credit</span></div>
+<div class="panel">
+<div class="brow"><div class="blabel"><span class="mid">00</span> Foundation</div>
+<div class="btracks"><div class="track" role="img" aria-label="58.1 built of 58.1"><span class="seg done" style="width:22.35%"></span><span class="seg left" style="width:0.00%"></span></div>
+<div class="track thin" role="img" aria-label="credit 10.5"><span class="seg credit" style="width:4.02%"></span></div>
+<div class="bnote">58.1 built of 58.1 · credit 10.5</div></div></div>
+<div class="brow"><div class="blabel"><span class="mid">01</span> Contact</div>
+<div class="btracks"><div class="track" role="img" aria-label="164.6 built of 164.6"><span class="seg done" style="width:63.38%"></span><span class="seg left" style="width:0.00%"></span></div>
+<div class="track thin" role="img" aria-label="credit 32.1"><span class="seg credit" style="width:12.36%"></span></div>
+<div class="bnote">164.6 built of 164.6 · credit 32.1</div></div></div>
+<div class="brow"><div class="blabel"><span class="mid">01b</span> Mesh solids</div>
+<div class="btracks"><div class="track" role="img" aria-label="0.0 built of 209.3"><span class="seg done" style="width:0.00%"></span><span class="seg left" style="width:80.57%"></span></div>
+<div class="track thin" role="img" aria-label="credit 62.8"><span class="seg credit" style="width:24.17%"></span></div>
+<div class="bnote">0.0 built of 209.3 · credit 62.8</div></div></div>
+<div class="brow"><div class="blabel"><span class="mid">02</span> Grid</div>
+<div class="btracks"><div class="track" role="img" aria-label="188.2 built of 188.2"><span class="seg done" style="width:72.45%"></span><span class="seg left" style="width:0.00%"></span></div>
+<div class="track thin" role="img" aria-label="credit 53.6"><span class="seg credit" style="width:20.65%"></span></div>
+<div class="bnote">188.2 built of 188.2 · credit 53.6</div></div></div>
+<div class="brow"><div class="blabel"><span class="mid">03</span> Particles</div>
+<div class="btracks"><div class="track" role="img" aria-label="51.2 built of 146.2"><span class="seg done" style="width:19.71%"></span><span class="seg left" style="width:36.57%"></span></div>
+<div class="track thin" role="img" aria-label="credit 35.1"><span class="seg credit" style="width:13.51%"></span></div>
+<div class="bnote">51.2 built of 146.2 · credit 35.1</div></div></div>
+<div class="brow"><div class="blabel"><span class="mid">04</span> Transfer</div>
+<div class="btracks"><div class="track" role="img" aria-label="0.0 built of 132.1"><span class="seg done" style="width:0.00%"></span><span class="seg left" style="width:50.85%"></span></div>
+<div class="track thin" role="img" aria-label="credit 29.7"><span class="seg credit" style="width:11.44%"></span></div>
+<div class="bnote">0.0 built of 132.1 · credit 29.7</div></div></div>
+<div class="brow"><div class="blabel"><span class="mid">05</span> Pressure</div>
+<div class="btracks"><div class="track" role="img" aria-label="0.0 built of 247.8"><span class="seg done" style="width:0.00%"></span><span class="seg left" style="width:95.38%"></span></div>
+<div class="track thin" role="img" aria-label="credit 74.3"><span class="seg credit" style="width:28.61%"></span></div>
+<div class="bnote">0.0 built of 247.8 · credit 74.3</div></div></div>
+<div class="brow"><div class="blabel"><span class="mid">06</span> Viscosity</div>
+<div class="btracks"><div class="track" role="img" aria-label="0.0 built of 195.3"><span class="seg done" style="width:0.00%"></span><span class="seg left" style="width:75.19%"></span></div>
+<div class="track thin" role="img" aria-label="credit 49.8"><span class="seg credit" style="width:19.17%"></span></div>
+<div class="bnote">0.0 built of 195.3 · credit 49.8</div></div></div>
+<div class="brow"><div class="blabel"><span class="mid">07</span> Materials</div>
+<div class="btracks"><div class="track" role="img" aria-label="0.0 built of 46.8"><span class="seg done" style="width:0.00%"></span><span class="seg left" style="width:18.00%"></span></div>
+<div class="track thin" role="img" aria-label="credit 11.2"><span class="seg credit" style="width:4.32%"></span></div>
+<div class="bnote">0.0 built of 46.8 · credit 11.2</div></div></div>
+<div class="brow"><div class="blabel"><span class="mid">08</span> Solids</div>
+<div class="btracks"><div class="track" role="img" aria-label="0.0 built of 131.4"><span class="seg done" style="width:0.00%"></span><span class="seg left" style="width:50.60%"></span></div>
+<div class="track thin" role="img" aria-label="credit 39.4"><span class="seg credit" style="width:15.18%"></span></div>
+<div class="bnote">0.0 built of 131.4 · credit 39.4</div></div></div>
+<div class="brow"><div class="blabel"><span class="mid">09</span> Gas</div>
+<div class="btracks"><div class="track" role="img" aria-label="0.0 built of 123.1"><span class="seg done" style="width:0.00%"></span><span class="seg left" style="width:47.40%"></span></div>
+<div class="track thin" role="img" aria-label="credit 35.1"><span class="seg credit" style="width:13.51%"></span></div>
+<div class="bnote">0.0 built of 123.1 · credit 35.1</div></div></div>
+<div class="brow"><div class="blabel"><span class="mid">15</span> Sand</div>
+<div class="btracks"><div class="track" role="img" aria-label="0.0 built of 58.2"><span class="seg done" style="width:0.00%"></span><span class="seg left" style="width:22.43%"></span></div>
+<div class="track thin" role="img" aria-label="credit 11.4"><span class="seg credit" style="width:4.37%"></span></div>
+<div class="bnote">0.0 built of 58.2 · credit 11.4</div></div></div>
+<div class="brow"><div class="blabel"><span class="mid">10</span> Step</div>
+<div class="btracks"><div class="track" role="img" aria-label="0.0 built of 211.8"><span class="seg done" style="width:0.00%"></span><span class="seg left" style="width:81.53%"></span></div>
+<div class="track thin" role="img" aria-label="credit 54.0"><span class="seg credit" style="width:20.79%"></span></div>
+<div class="bnote">0.0 built of 211.8 · credit 54.0</div></div></div>
+<div class="brow"><div class="blabel"><span class="mid">11</span> Cell resize and batches</div>
+<div class="btracks"><div class="track" role="img" aria-label="0.0 built of 192.2 · 67.5 deferred, not counted"><span class="seg done" style="width:0.00%"></span><span class="seg left" style="width:74.01%"></span><span class="seg deferred" style="width:25.99%"></span></div>
+<div class="track thin" role="img" aria-label="credit 57.7"><span class="seg credit" style="width:22.20%"></span></div>
+<div class="bnote">0.0 built of 192.2 · 67.5 deferred, not counted · credit 57.7</div></div></div>
+<div class="brow"><div class="blabel"><span class="mid">12</span> I/O and CLI</div>
+<div class="btracks"><div class="track" role="img" aria-label="0.0 built of 133.7"><span class="seg done" style="width:0.00%"></span><span class="seg left" style="width:51.47%"></span></div>
+<div class="track thin" role="img" aria-label="credit 34.1"><span class="seg credit" style="width:13.12%"></span></div>
+<div class="bnote">0.0 built of 133.7 · credit 34.1</div></div></div>
+<div class="brow"><div class="blabel"><span class="mid">13</span> Surface, foam and spray</div>
+<div class="btracks"><div class="track" role="img" aria-label="0.0 built of 194.9"><span class="seg done" style="width:0.00%"></span><span class="seg left" style="width:75.02%"></span></div>
+<div class="track thin" role="img" aria-label="credit 58.5"><span class="seg credit" style="width:22.51%"></span></div>
+<div class="bnote">0.0 built of 194.9 · credit 58.5</div></div></div>
+<div class="brow"><div class="blabel"><span class="mid">14</span> Blender add-on</div>
+<div class="btracks"><div class="track" role="img" aria-label="0.0 built of 169.2"><span class="seg done" style="width:0.00%"></span><span class="seg left" style="width:65.16%"></span></div>
+<div class="track thin" role="img" aria-label="credit 50.8"><span class="seg credit" style="width:19.55%"></span></div>
+<div class="bnote">0.0 built of 169.2 · credit 50.8</div></div></div>
+</div>
+
+<h2>Per module</h2>
+<p>Score is the sum of function scores S; built is the S of built functions; credit is 0.15 &times; score &times; (1 + min(papers, 10)/10). Papers are the external references the design relies on; paper sections are the sections the method paper already covers. Failure modes are the first listed for the two largest functions still to build (for finished modules, the two largest overall).</p>
+<div class="tablewrap"><table>
+<thead><tr><th>Module</th><th class="num">Score</th><th class="num">Built</th><th class="num">Built %</th><th class="num">Credit</th><th class="num">Papers</th><th class="num">Paper sections</th><th>Hardest function</th><th>Top failure modes</th></tr></thead>
+<tbody>
+<tr><td class="mod"><span class="mid">00</span> Foundation</td><td class="num">58.1</td><td class="num">58.1</td><td class="num">100%</td><td class="num">10.5</td><td class="num">2</td><td class="num">8</td><td class="hard">Stable order and grouping that is deterministic on the GPU (radix sort, prefix sum), with fixed-order tree sums</td><td class="fm"><ul><li>unstable ties giving run-to-run differences</li><li>thread-count-dependent result</li></ul></td></tr>
+<tr><td class="mod"><span class="mid">01</span> Contact</td><td class="num">164.6</td><td class="num">164.6</td><td class="num">100%</td><td class="num">32.1</td><td class="num">3</td><td class="num">6</td><td class="hard">MoveParticle start/slide/settle with the wedge solver (SolveSmallestCorrection) near several solids, cusps and turning solids</td><td class="fm"><ul><li>kStartsInNarrowGap false positive near cusp</li><li>kTooManyHits in necks of touching balls</li></ul></td></tr>
+<tr><td class="mod"><span class="mid">01b</span> Mesh solids</td><td class="num">209.3</td><td class="num">0.0</td><td class="num">0%</td><td class="num">62.8</td><td class="num">10</td><td class="num">0</td><td class="hard">First hit on a mesh grown by a radius through seven convex pieces per triangle, with a guarantee that no path slips between pieces under rounding</td><td class="fm"><ul><li>leak between pieces at shared edges under rounding</li><li>dense meshes lose travel silently</li></ul></td></tr>
+<tr><td class="mod"><span class="mid">02</span> Grid</td><td class="num">188.2</td><td class="num">188.2</td><td class="num">100%</td><td class="num">53.6</td><td class="num">9</td><td class="num">9</td><td class="hard">Border blocks of a range (forward marking on CPU and GPU, stacked borders) so that grid pieces answer every reader as the whole grid</td><td class="fm"><ul><li>border too small: piece readers silently return none</li><li>a kernel reading what another thread writes</li></ul></td></tr>
+<tr><td class="mod"><span class="mid">03</span> Particles</td><td class="num">146.2</td><td class="num">51.2</td><td class="num">35%</td><td class="num">35.1</td><td class="num">6</td><td class="num">9</td><td class="hard">AdjustParticleCount: split cascades to the smallest level, chunks of eight with waiting counts, same bytes on CPU, GPU and any range cut</td><td class="fm"><ul><li>particles pile up beyond eight per cell</li><li>8^k descendants written by one thread (load imbalance)</li></ul></td></tr>
+<tr><td class="mod"><span class="mid">04</span> Transfer</td><td class="num">132.1</td><td class="num">0.0</td><td class="num">0%</td><td class="num">29.7</td><td class="num">5</td><td class="num">0</td><td class="hard">Filled faces across plates and solids (QR fits at radii 2/3/4, solid correction) and the after-pressure solved-only rule</td><td class="fm"><ul><li>order differs between cuts</li><li>rank loss copied from nearest face silently</li></ul></td></tr>
+<tr><td class="mod"><span class="mid">05</span> Pressure</td><td class="num">247.8</td><td class="num">0.0</td><td class="num">0%</td><td class="num">74.3</td><td class="num">16</td><td class="num">0</td><td class="hard">Batched out-of-core solve (SolveBatches) together with the mixed-size ladder, which must give the one-piece result for every cut</td><td class="fm"><ul><li>cut-dependent bytes</li><li>merge crossing blobs</li></ul></td></tr>
+<tr><td class="mod"><span class="mid">06</span> Viscosity</td><td class="num">195.3</td><td class="num">0.0</td><td class="num">0%</td><td class="num">49.8</td><td class="num">7</td><td class="num">0</td><td class="hard">Coupled unknowns of the joint solve (material band faces, guided free solids, sealed gas blobs) whose derivation is still under independent review (reconcile item 23)</td><td class="fm"><ul><li>derivation unreviewed (item 23)</li><li>impractical runtime for syrup</li></ul></td></tr>
+<tr><td class="mod"><span class="mid">07</span> Materials</td><td class="num">46.8</td><td class="num">0.0</td><td class="num">0%</td><td class="num">11.2</td><td class="num">6</td><td class="num">0</td><td class="hard">Support rule and internal force on grid faces with an honest omitted-impulse budget (replaces the force floor)</td><td class="fm"><ul><li>low-mass faces blow up</li><li>near-flat deformation passes</li></ul></td></tr>
+<tr><td class="mod"><span class="mid">08</span> Solids</td><td class="num">131.4</td><td class="num">0.0</td><td class="num">0%</td><td class="num">39.4</td><td class="num">10</td><td class="num">0</td><td class="hard">Blocking-material faces and the viscous material band: material inertia and stick put into the liquid solves, with write-back into each material set</td><td class="fm"><ul><li>piston receiving volume 7.6 % vs 1 %</li><li>faces without mass stay one way</li></ul></td></tr>
+<tr><td class="mod"><span class="mid">09</span> Gas</td><td class="num">123.1</td><td class="num">0.0</td><td class="num">0%</td><td class="num">35.1</td><td class="num">9</td><td class="num">0</td><td class="hard">Gas beside liquid: sealed blobs listed for the liquid solve, background pressure per blob with equalise, held and coupled cases</td><td class="fm"><ul><li>blobs joining or splitting</li><li>lagged open gas instability</li></ul></td></tr>
+<tr><td class="mod"><span class="mid">15</span> Sand</td><td class="num">58.2</td><td class="num">0.0</td><td class="num">0%</td><td class="num">11.4</td><td class="num">3</td><td class="num">0</td><td class="hard">Eight-step diagnosis of the settling creep: no paper or prior run establishes the cause</td><td class="fm"><ul><li>creep cause not found</li><li>second hit ignored</li></ul></td></tr>
+<tr><td class="mod"><span class="mid">10</span> Step</td><td class="num">211.8</td><td class="num">0.0</td><td class="num">0%</td><td class="num">54.0</td><td class="num">7</td><td class="num">0</td><td class="hard">The batched-run seam: placing every try array, loading pieces, the stage-17 CPU instance, mirrors and counted copies so bytes and estimates match across cuts and processors.</td><td class="fm"><ul><li>Wrong bytes across batch cuts (partials summed per piece, carrier arrays missing)</li><li>New cells of neighbouring cubes break the one-size-step rule (measured, not proven)</li></ul></td></tr>
+<tr><td class="mod"><span class="mid">11</span> Cell resize and batches</td><td class="num">192.2<br><span class="sub">+67.5 deferred</span></td><td class="num">0.0</td><td class="num">0%</td><td class="num">57.7</td><td class="num">12</td><td class="num">0</td><td class="hard">The batched execution core (WriteBatch/ReadBatch plus ApplyStagesInBatches): cut-independent bytes with stacked borders and block-run copies across CPU/GPU, under a planner whose budget must equal the allocation.</td><td class="fm"><ul><li>Stale binding passes the version check, so a stage reads another piece</li><li>Planned budget differs from the allocation, so a run plans fine then runs out of memory</li></ul></td></tr>
+<tr><td class="mod"><span class="mid">12</span> I/O and CLI</td><td class="num">133.7</td><td class="num">0.0</td><td class="num">0%</td><td class="num">34.1</td><td class="num">7</td><td class="num">0</td><td class="hard">Run build and frame loop orchestration: continue equals uninterrupted byte for byte across every material, cell resize and both batched modes, which depends on every module&#x27;s saved state being complete.</td><td class="fm"><ul><li>Continue differs from uninterrupted for some material or mode</li><li>Plan underestimates memory, so a run said to fit fails</li></ul></td></tr>
+<tr><td class="mod"><span class="mid">13</span> Surface, foam and spray</td><td class="num">194.9</td><td class="num">0.0</td><td class="num">0%</td><td class="num">58.5</td><td class="num">15</td><td class="num">0</td><td class="hard">The per-blob frame strategy coupled with moving the last mesh: matching moved pieces to field blobs through merges and splits while keeping the mixed mesh safe and ids coherent has no direct paper recipe.</td><td class="fm"><ul><li>Mapping moved pieces to field blobs is ambiguous when blobs merge or split, so wrong pieces are kept</li><li>An inner surface or gap appears where particle sizes change or where particles are very coarse (A65 split rule)</li></ul></td></tr>
+<tr><td class="mod"><span class="mid">14</span> Blender add-on</td><td class="num">169.2</td><td class="num">0.0</td><td class="num">0%</td><td class="num">50.8</td><td class="num">11</td><td class="num">0</td><td class="hard">The witness tests: a headless Blender 5.3 harness measuring reader behaviour on writer output to choose a format, with no paper and knock-on removal of writers and link routes.</td><td class="fm"><ul><li>Measurement artefacts record a false pass or fail and pick the wrong format</li><li>Partial apply after an exception leaves dangling caches</li></ul></td></tr>
+<tr class="total"><td>Total, 17 modules</td><td class="num">2,602.9</td><td class="num">462.1</td><td class="num">18%</td><td class="num">700.0</td><td></td><td class="num">32</td><td colspan="2">The deferred grid-only region of module 11 (67.5) is left out of every total.</td></tr>
+</tbody></table></div>
+
+<h2>Where the complexity sits</h2>
+<h3>By function class</h3>
+<p>Convert (solves, fits, formulas) is the largest class left at 730.4 (34% of what is left). Transfer is the most lopsided: only 9% of it is built, and the 513.4 left (24%) is mostly batched copies, particle-grid transfer, coupling arrays between solids, materials and the liquid solves, and the Blender link. The built work is weighted towards Structure (grid build, borders, try and commit), which is why the code-only fraction is lower than the amount of written C++ suggests.</p>
+<div class="panel">
+<div class="brow"><div class="blabel">Convert</div><div class="btracks"><div class="track" role="img" aria-label="131.9 built, 730.4 left"><span class="seg done" style="width:15.29%"></span><span class="seg left" style="width:84.71%"></span></div><div class="bnote">131.9 built · 730.4 left · 34.1% of what is left · 74 functions</div></div></div>
+<div class="brow"><div class="blabel">Transfer</div><div class="btracks"><div class="track" role="img" aria-label="49.1 built, 513.4 left"><span class="seg done" style="width:5.70%"></span><span class="seg left" style="width:59.53%"></span></div><div class="bnote">49.1 built · 513.4 left · 24.0% of what is left · 40 functions</div></div></div>
+<div class="brow"><div class="blabel">Structure</div><div class="btracks"><div class="track" role="img" aria-label="146.1 built, 342.0 left"><span class="seg done" style="width:16.95%"></span><span class="seg left" style="width:39.66%"></span></div><div class="bnote">146.1 built · 342.0 left · 16.0% of what is left · 46 functions</div></div></div>
+<div class="brow"><div class="blabel">Regulate</div><div class="btracks"><div class="track" role="img" aria-label="75.2 built, 264.8 left"><span class="seg done" style="width:8.73%"></span><span class="seg left" style="width:30.71%"></span></div><div class="bnote">75.2 built · 264.8 left · 12.4% of what is left · 30 functions</div></div></div>
+<div class="brow"><div class="blabel">Signal</div><div class="btracks"><div class="track" role="img" aria-label="33.6 built, 197.6 left"><span class="seg done" style="width:3.89%"></span><span class="seg left" style="width:22.91%"></span></div><div class="bnote">33.6 built · 197.6 left · 9.2% of what is left · 43 functions</div></div></div>
+<div class="brow"><div class="blabel">Store</div><div class="btracks"><div class="track" role="img" aria-label="26.1 built, 92.7 left"><span class="seg done" style="width:3.03%"></span><span class="seg left" style="width:10.75%"></span></div><div class="bnote">26.1 built · 92.7 left · 4.3% of what is left · 22 functions</div></div></div>
+</div>
+
+<h3>By knownness</h3>
+<p>497.8 points of what is left (23.3%) sit at K4 or K5, where the papers do not give the answer and behaviour must be found by experiment. The built part had a larger share at that level (148.1, 32.1% of built code, almost all in contact and grid), so the team has already crossed the kind of unknowns that remain, but not the specific ones: the coupled viscous unknowns, mesh first-hit and slide, the sand creep and the Blender witness tests. 1,464.2 points left (68%) have F4 or F5 (silent or scene-dependent failures) and 471.2 (22%) have P4 or P5 (time, memory or feasibility risk).</p>
+<div class="panel">
+<div class="brow"><div class="blabel">K1 textbook, ported</div><div class="btracks"><div class="track" role="img" aria-label="42.2 built, 256.3 left"><span class="seg done" style="width:4.74%"></span><span class="seg left" style="width:28.77%"></span></div><div class="bnote">42.2 built · 256.3 left · 12.0% of what is left</div></div></div>
+<div class="brow"><div class="blabel">K2 known, small adaptation</div><div class="btracks"><div class="track" role="img" aria-label="91.1 built, 676.5 left"><span class="seg done" style="width:10.23%"></span><span class="seg left" style="width:75.94%"></span></div><div class="bnote">91.1 built · 676.5 left · 31.6% of what is left</div></div></div>
+<div class="brow"><div class="blabel">K3 known, new application</div><div class="btracks"><div class="track" role="img" aria-label="180.6 built, 710.2 left"><span class="seg done" style="width:20.28%"></span><span class="seg left" style="width:79.72%"></span></div><div class="bnote">180.6 built · 710.2 left · 33.2% of what is left</div></div></div>
+<div class="brow"><div class="blabel">K4 partly unknown</div><div class="btracks"><div class="track" role="img" aria-label="110.6 built, 377.0 left"><span class="seg done" style="width:12.42%"></span><span class="seg left" style="width:42.32%"></span></div><div class="bnote">110.6 built · 377.0 left · 17.6% of what is left</div></div></div>
+<div class="brow"><div class="blabel">K5 research</div><div class="btracks"><div class="track" role="img" aria-label="37.5 built, 120.8 left"><span class="seg done" style="width:4.21%"></span><span class="seg left" style="width:13.55%"></span></div><div class="bnote">37.5 built · 120.8 left · 5.6% of what is left</div></div></div>
+</div>
+
+<h3>By component</h3>
+<p>Readers named the components each function touches. A function's score is split equally across the components it names, so this view shows where remaining work lands, not which module owns it; grid and particles appear large because almost every later module reads or writes them.</p>
+<div class="panel">
+<div class="brow"><div class="blabel">Solvers (pressure, viscosity, gas)</div><div class="btracks"><div class="track" role="img" aria-label="0.0 built, 314.7 left"><span class="seg done" style="width:0.00%"></span><span class="seg left" style="width:70.42%"></span></div><div class="bnote">0.0 built · 314.7 left · 14.7% of what is left</div></div></div>
+<div class="brow"><div class="blabel">Particles, transfer and materials</div><div class="btracks"><div class="track" role="img" aria-label="57.3 built, 314.3 left"><span class="seg done" style="width:12.82%"></span><span class="seg left" style="width:70.32%"></span></div><div class="bnote">57.3 built · 314.3 left · 14.7% of what is left</div></div></div>
+<div class="brow"><div class="blabel">Contact, solids and mesh tree</div><div class="btracks"><div class="track" role="img" aria-label="142.8 built, 304.1 left"><span class="seg done" style="width:31.95%"></span><span class="seg left" style="width:68.05%"></span></div><div class="bnote">142.8 built · 304.1 left · 14.2% of what is left</div></div></div>
+<div class="brow"><div class="blabel">Grid</div><div class="btracks"><div class="track" role="img" aria-label="101.9 built, 289.3 left"><span class="seg done" style="width:22.81%"></span><span class="seg left" style="width:64.73%"></span></div><div class="bnote">101.9 built · 289.3 left · 13.5% of what is left</div></div></div>
+<div class="brow"><div class="blabel">Blender add-on</div><div class="btracks"><div class="track" role="img" aria-label="0.0 built, 151.6 left"><span class="seg done" style="width:0.00%"></span><span class="seg left" style="width:33.93%"></span></div><div class="bnote">0.0 built · 151.6 left · 7.1% of what is left</div></div></div>
+<div class="brow"><div class="blabel">Step and sizing</div><div class="btracks"><div class="track" role="img" aria-label="26.6 built, 149.5 left"><span class="seg done" style="width:5.94%"></span><span class="seg left" style="width:33.46%"></span></div><div class="bnote">26.6 built · 149.5 left · 7.0% of what is left</div></div></div>
+<div class="brow"><div class="blabel">Render output</div><div class="btracks"><div class="track" role="img" aria-label="0.0 built, 136.9 left"><span class="seg done" style="width:0.00%"></span><span class="seg left" style="width:30.62%"></span></div><div class="bnote">0.0 built · 136.9 left · 6.4% of what is left</div></div></div>
+<div class="brow"><div class="blabel">I/O and scene file</div><div class="btracks"><div class="track" role="img" aria-label="5.6 built, 130.7 left"><span class="seg done" style="width:1.26%"></span><span class="seg left" style="width:29.26%"></span></div><div class="bnote">5.6 built · 130.7 left · 6.1% of what is left</div></div></div>
+<div class="brow"><div class="blabel">Buffers and memory</div><div class="btracks"><div class="track" role="img" aria-label="25.4 built, 125.3 left"><span class="seg done" style="width:5.69%"></span><span class="seg left" style="width:28.05%"></span></div><div class="bnote">25.4 built · 125.3 left · 5.9% of what is left</div></div></div>
+<div class="brow"><div class="blabel">Batches and CPU-GPU copies</div><div class="btracks"><div class="track" role="img" aria-label="19.5 built, 108.7 left"><span class="seg done" style="width:4.37%"></span><span class="seg left" style="width:24.32%"></span></div><div class="bnote">19.5 built · 108.7 left · 5.1% of what is left</div></div></div>
+<div class="brow"><div class="blabel">GPU</div><div class="btracks"><div class="track" role="img" aria-label="41.9 built, 75.7 left"><span class="seg done" style="width:9.37%"></span><span class="seg left" style="width:16.94%"></span></div><div class="bnote">41.9 built · 75.7 left · 3.5% of what is left</div></div></div>
+<div class="brow"><div class="blabel">Foundation, build and proofs</div><div class="btracks"><div class="track" role="img" aria-label="41.0 built, 40.0 left"><span class="seg done" style="width:9.17%"></span><span class="seg left" style="width:8.96%"></span></div><div class="bnote">41.0 built · 40.0 left · 1.9% of what is left</div></div></div>
+</div>
+
+<h2>Components</h2>
+<p>40 components, scored on GPU data-structure work G, parallel-algorithm work A, reliability R and performance risk Perf: score = 4 &times; (1 + (G&minus;1)/2) &times; (1 + (A&minus;1)/2) &times; (1 + (R&minus;1)/4) &times; (1 + (Perf&minus;1)/4). 679.8 of 2,154.2 is built (31.6%); 536.6 of that built value sits in components whose GPU half has never run. The four biggest components, the batch pieces, the batched solve sweeps, the face-owned particle-to-grid sums and the multigrid ladder, are all unbuilt and all rated Perf 5: each may need a redesign once it is measured.</p>
+<div class="tablewrap"><table>
+<thead><tr><th>Component</th><th>Built</th><th class="num">G</th><th class="num">A</th><th class="num">R</th><th class="num">Perf</th><th class="num">Score</th><th style="min-width:180px">Score, built or left</th><th>Main concern</th></tr></thead>
+<tbody>
+<tr><td style="min-width:240px">Loaded batch pieces (WriteBatch/ReadBatch: block runs, particle groups, rebinding, write-back)<br><span class="sub">batches, step, particles, pressure, viscosity, gas, render</span></td><td class="bs no">no</td><td class="num">5</td><td class="num">4</td><td class="num">5</td><td class="num">5</td><td class="num">120.0</td><td><div class="mini"><span class="seg done" style="width:0.0%"></span><span class="seg left" style="width:100.0%"></span></div></td><td style="min-width:240px">Border blocks never written back; copy volume may make batched steps several times slower.</td></tr>
+<tr><td style="min-width:240px">Batched out-of-core solve sweeps and per-try cut by bisection (SolveBatches, sums across batches)<br><span class="sub">batches, pressure, viscosity, gas</span></td><td class="bs no">no</td><td class="num">4</td><td class="num">5</td><td class="num">5</td><td class="num">5</td><td class="num">120.0</td><td><div class="mini"><span class="seg done" style="width:0.0%"></span><span class="seg left" style="width:100.0%"></span></div></td><td style="min-width:240px">One-piece result for every cut; 60 iterations x sweeps of copies; border ~12x range.</td></tr>
+<tr><td style="min-width:240px">Face-owned sums for particle-to-grid (per-face gather in fixed block order, same-side weights)<br><span class="sub">transfer, materials internal force, solids</span></td><td class="bs no">no</td><td class="num">4</td><td class="num">5</td><td class="num">4</td><td class="num">5</td><td class="num">105.0</td><td><div class="mini"><span class="seg done" style="width:0.0%"></span><span class="seg left" style="width:87.5%"></span></div></td><td style="min-width:240px">No atomics: each face gathers from groups; must be &lt; 2x GridToParticles or the scheme changes; 4.7 kB stack.</td></tr>
+<tr><td style="min-width:240px">Pressure ladder levels and multigrid sweeps on mixed sizes (size-level merges, rung by block, direct-solve room)<br><span class="sub">pressure, viscosity (outer), gas</span></td><td class="bs no">no</td><td class="num">5</td><td class="num">4</td><td class="num">4</td><td class="num">5</td><td class="num">105.0</td><td><div class="mini"><span class="seg done" style="width:0.0%"></span><span class="seg left" style="width:87.5%"></span></div></td><td style="min-width:240px">Rungs in GPU memory; preconditioner SPD with sealed blobs; direct-solve room may run out.</td></tr>
+<tr><td style="min-width:240px">Parallel grid build: key, stable sort, mark, prefix sum, scatter, byte-equal to the CPU builder<br><span class="sub">grid, step ChooseActiveCells, cell resize</span></td><td class="bs yes">yes</td><td class="num">4</td><td class="num">5</td><td class="num">4</td><td class="num">4</td><td class="num">91.9</td><td><div class="mini"><span class="seg done" style="width:76.6%"></span><span class="seg left" style="width:0.0%"></span></div></td><td style="min-width:240px">Byte-for-byte equal to the CPU build, first failure equal across processors, no thread reads another&#x27;s write. GPU half compiled, never run.</td></tr>
+<tr><td style="min-width:240px">Compaction and placement for split/merge (AdjustParticleCount: cascades to smallest level, chunks of eight, prefix-sum places)<br><span class="sub">particles, cell resize, step</span></td><td class="bs no">no</td><td class="num">4</td><td class="num">5</td><td class="num">4</td><td class="num">4</td><td class="num">91.9</td><td><div class="mini"><span class="seg done" style="width:0.0%"></span><span class="seg left" style="width:76.6%"></span></div></td><td style="min-width:240px">8^k descendants per thread, same ids on CPU, GPU and any range cut, waiting and lone particles.</td></tr>
+<tr><td style="min-width:240px">Cell block ranges, border blocks (forward marking CPU/GPU) and stacked borders<br><span class="sub">grid, cell resize and batches, transfer, pressure, viscosity</span></td><td class="bs yes">yes</td><td class="num">4</td><td class="num">4</td><td class="num">5</td><td class="num">4</td><td class="num">87.5</td><td><div class="mini"><span class="seg done" style="width:72.9%"></span><span class="seg left" style="width:0.0%"></span></div></td><td style="min-width:240px">A border too thin makes piece readers silently answer none; 3.6 kB stack, 199 MB driver stack. GPU half compiled, never run.</td></tr>
+<tr><td style="min-width:240px">Contact move kernel (swept first hit, slide, settle) under register and stack pressure<br><span class="sub">contact, step MoveParticles</span></td><td class="bs yes">yes</td><td class="num">4</td><td class="num">3</td><td class="num">5</td><td class="num">5</td><td class="num">80.0</td><td><div class="mini"><span class="seg done" style="width:66.7%"></span><span class="seg left" style="width:0.0%"></span></div></td><td style="min-width:240px">255 registers, 12.8 kB stack per thread, 707 MB driver stack; divergent paths; compiled, never run.</td></tr>
+<tr><td style="min-width:240px">Mesh contact traversal kernel (grown triangle as seven convex pieces, no-miss under rounding)<br><span class="sub">mesh solids, contact</span></td><td class="bs no">no</td><td class="num">3</td><td class="num">4</td><td class="num">5</td><td class="num">5</td><td class="num">80.0</td><td><div class="mini"><span class="seg done" style="width:0.0%"></span><span class="seg left" style="width:66.7%"></span></div></td><td style="min-width:240px">No path may slip between pieces; divergent threads near meshes; exact rational oracle.</td></tr>
+<tr><td style="min-width:240px">Viscous sample storage (by-block order, by-face grouping, sqrt(dt W)) and two-pass gathers<br><span class="sub">viscosity</span></td><td class="bs no">no</td><td class="num">4</td><td class="num">4</td><td class="num">4</td><td class="num">4</td><td class="num">76.6</td><td><div class="mini"><span class="seg done" style="width:0.0%"></span><span class="seg left" style="width:63.8%"></span></div></td><td style="min-width:240px">Gather not scatter; layout must be deterministic; about 0.9 GB for the syrup scene.</td></tr>
+<tr><td style="min-width:240px">CG solve with fixed-order dot products, sealed mean removal, restarts, many-block GPU<br><span class="sub">pressure, viscosity inner, gas</span></td><td class="bs no">no</td><td class="num">3</td><td class="num">5</td><td class="num">4</td><td class="num">4</td><td class="num">73.5</td><td><div class="mini"><span class="seg done" style="width:0.0%"></span><span class="seg left" style="width:61.2%"></span></div></td><td style="min-width:240px">No atomic reductions; one-thread phases; false acceptance from running residual.</td></tr>
+<tr><td style="min-width:240px">cell_begin / group_begin grouping indexes (by block, cell place, id)<br><span class="sub">particles, transfer, pressure (distance), contact, batches</span></td><td class="bs partly">partly</td><td class="num">4</td><td class="num">4</td><td class="num">3</td><td class="num">4</td><td class="num">65.6</td><td><div class="mini"><span class="seg done" style="width:27.3%"></span><span class="seg left" style="width:27.3%"></span></div></td><td style="min-width:240px">CPU grouping built; GPU grouping (radix + prefix sum, lowest failing id) not built.</td></tr>
+<tr><td style="min-width:240px">ResizeMap and remap tables (old index per new cell and face; inner face flows on a spanning tree)<br><span class="sub">cell resize, particles, gas, pressure</span></td><td class="bs no">no</td><td class="num">4</td><td class="num">4</td><td class="num">4</td><td class="num">3</td><td class="num">65.6</td><td><div class="mini"><span class="seg done" style="width:0.0%"></span><span class="seg left" style="width:54.7%"></span></div></td><td style="min-width:240px">Built from a stale CPU copy in batched GPU runs; merged flows summed in one order.</td></tr>
+<tr><td style="min-width:240px">Sparse mixed-size block grid and its tables (ids, blocks, neighbour tables, face pieces, corners, states, face kinds)<br><span class="sub">grid, every grid reader: transfer, pressure, viscosity, solids, gas, cell resize, render</span></td><td class="bs yes">yes</td><td class="num">5</td><td class="num">3</td><td class="num">4</td><td class="num">3</td><td class="num">63.0</td><td><div class="mini"><span class="seg done" style="width:52.5%"></span><span class="seg left" style="width:0.0%"></span></div></td><td style="min-width:240px">240 face places per block, signed integer addressing, face piece stored once at size steps; 32-bit face index caps blocks at 17,895,697. GPU half compiled, never run.</td></tr>
+<tr><td style="min-width:240px">Deterministic connected labels (propagation, pointer jumping, join across batches)<br><span class="sub">pressure air pockets, gas blobs, render blobs, solids open-to-sky</span></td><td class="bs no">no</td><td class="num">3</td><td class="num">5</td><td class="num">4</td><td class="num">3</td><td class="num">63.0</td><td><div class="mini"><span class="seg done" style="width:0.0%"></span><span class="seg left" style="width:52.5%"></span></div></td><td style="min-width:240px">Schedule-independent labels; long blobs converge slowly; join across batches.</td></tr>
+<tr><td style="min-width:240px">Mesh box tree (Morton order, neighbours, angle-weighted pseudo-normals) and mesh buffers<br><span class="sub">mesh solids, contact, solids coverage, pressure clip</span></td><td class="bs no">no</td><td class="num">4</td><td class="num">3</td><td class="num">4</td><td class="num">4</td><td class="num">61.2</td><td><div class="mini"><span class="seg done" style="width:0.0%"></span><span class="seg left" style="width:51.0%"></span></div></td><td style="min-width:240px">Built once on CPU; must fit GPU with 96 B extra stack per search.</td></tr>
+<tr><td style="min-width:240px">Motion-sample lattice (sparse lattice blocks near the surface) and GPU step recorder<br><span class="sub">render</span></td><td class="bs no">no</td><td class="num">4</td><td class="num">3</td><td class="num">4</td><td class="num">4</td><td class="num">61.2</td><td><div class="mini"><span class="seg done" style="width:0.0%"></span><span class="seg left" style="width:51.0%"></span></div></td><td style="min-width:240px">Border narrower than neighbour reach differs per batch; buffers compete with the solver.</td></tr>
+<tr><td style="min-width:240px">Pressure equation storage (connections, blob rows, rank-m guided solid term, Schur elimination of sealed gas)<br><span class="sub">pressure, viscosity, gas, solids</span></td><td class="bs no">no</td><td class="num">4</td><td class="num">3</td><td class="num">5</td><td class="num">3</td><td class="num">60.0</td><td><div class="mini"><span class="seg done" style="width:0.0%"></span><span class="seg left" style="width:50.0%"></span></div></td><td style="min-width:240px">Must stay SPD; elimination not proven; column dependence gives zero pivot.</td></tr>
+<tr><td style="min-width:240px">Stable radix order, grouping by destination, exclusive prefix sum<br><span class="sub">base, grid, particles, pressure labels, render</span></td><td class="bs yes">yes</td><td class="num">3</td><td class="num">4</td><td class="num">4</td><td class="num">3</td><td class="num">52.5</td><td><div class="mini"><span class="seg done" style="width:43.8%"></span><span class="seg left" style="width:0.0%"></span></div></td><td style="min-width:240px">Toolkit sort not documented stable, so own radix; uint32 prefix totals. GPU half compiled, never run.</td></tr>
+<tr><td style="min-width:240px">Nearby-face weight tables across size changes (integer candidates, scaled weights, mean, spread, Cholesky; face form)<br><span class="sub">grid, transfer, viscosity, render</span></td><td class="bs yes">yes</td><td class="num">3</td><td class="num">3</td><td class="num">4</td><td class="num">4</td><td class="num">49.0</td><td><div class="mini"><span class="seg done" style="width:40.8%"></span><span class="seg left" style="width:0.0%"></span></div></td><td style="min-width:240px">Bound kMaxNearbyFaces proven 212 (was 76); 3.4 kB GPU stack per thread; ill-conditioned spread.</td></tr>
+</tbody></table></div>
+<p class="sub" style="margin-top:8px">The 20 largest of 40 shown; the other 20 add 581.6 (223.1 built).</p>
+
+<h2>Failure modes as work</h2>
+<p>50 cross-cutting failure modes, scored on difficulty to handle D and frequency in real scenes E: score = 3 &times; D &times; (1 + (E&minus;1)/2). Handling is prevented by design, detected and rejected (the try is shortened or refused), accepted as a stated limit, or still open. 340.5 of 1,035.0 is built (32.9%); the grid-only band edge (22.5) is deferred with module 11 and not counted.</p>
+<div class="facts"><div class="fact done"><b>414.0</b><span>prevented: 19 modes, 160.5 built</span></div><div class="fact credit"><b>276.0</b><span>rejected: 14 modes, 112.5 built</span></div><div class="fact left"><b>159.0</b><span>accepted: 8 modes, 43.5 built</span></div><div class="fact risk"><b>186.0</b><span>open: 8 modes, 24.0 built</span></div></div>
+<div class="tablewrap"><table>
+<thead><tr><th>Failure mode</th><th>Handling</th><th>Built</th><th class="num">D</th><th class="num">E</th><th class="num">Score</th><th>How the design handles it</th></tr></thead>
+<tbody>
+<tr><td style="min-width:220px">A block or batch cut that changes sums<br><span class="sub">base, grid, particles, transfer, pressure, viscosity, batches, render</span></td><td><span class="hb prevented">prevented</span></td><td class="bs partly">partly</td><td class="num">5</td><td class="num">5</td><td class="num">45.0</td><td style="min-width:260px">Fixed-order tree sums, face-owned gathers, stacked borders, BatchedEqualsOnePiece tests; base and grid built, the consumers not.</td></tr>
+<tr><td style="min-width:220px">A mesh first hit slipping between the pieces of a grown triangle<br><span class="sub">mesh solids</span></td><td><span class="hb prevented">prevented</span></td><td class="bs no">no</td><td class="num">5</td><td class="num">4</td><td class="num">37.5</td><td style="min-width:260px">Seven convex pieces with shared rounding rule, exact rational test reference.</td></tr>
+<tr><td style="min-width:220px">Different bytes on CPU and GPU, or between two GPU runs<br><span class="sub">base, contact, grid, particles, all GPU halves</span></td><td><span class="hb prevented">prevented</span></td><td class="bs partly">partly</td><td class="num">5</td><td class="num">4</td><td class="num">37.5</td><td style="min-width:260px">Bit-identical math, self-check, lowest-id failure; every GPU half compiled, never run.</td></tr>
+<tr><td style="min-width:220px">A collision in a corner or wedge between several solids<br><span class="sub">contact, mesh solids</span></td><td><span class="hb accepted">accepted</span></td><td class="bs yes">yes</td><td class="num">5</td><td class="num">3</td><td class="num">30.0</td><td style="min-width:260px">Wedge solver and rest gap; known limits: false kStartsInNarrowGap at cusps, kTooManyHits in necks, array order moves position by an ulp.</td></tr>
+<tr><td style="min-width:220px">A capacity limit hit mid-run (raise limits byte-identically)<br><span class="sub">step, particles, grid, batches, io</span></td><td><span class="hb rejected">rejected</span></td><td class="bs partly">partly</td><td class="num">4</td><td class="num">4</td><td class="num">30.0</td><td style="min-width:260px">kRaiseLimits, ApplyLimits with old+new block under allowed bytes; no result depends on capacity. ApplyParticleLimits built; ApplyLimits not.</td></tr>
+<tr><td style="min-width:220px">A solve that does not converge (syrup, stiff viscosity, batched sweeps)<br><span class="sub">viscosity, pressure, gas, batches</span></td><td><span class="hb open">open</span></td><td class="bs no">no</td><td class="num">5</td><td class="num">3</td><td class="num">30.0</td><td style="min-width:260px">kVelocitySolveDidNotConverge / kPressureSolveDidNotConverge reject; batched syrup needs hundreds to thousands of sweeps (impractical runtime).</td></tr>
+<tr><td style="min-width:220px">Added-mass instability of light solids and blocking materials<br><span class="sub">pressure, solids, viscosity, materials</span></td><td><span class="hb prevented">prevented</span></td><td class="bs no">no</td><td class="num">5</td><td class="num">3</td><td class="num">30.0</td><td style="min-width:260px">In-solve coupling (A18, A26, A27) with write-back; elimination not proven in Lean.</td></tr>
+<tr><td style="min-width:220px">Sand settling creep<br><span class="sub">sand, materials</span></td><td><span class="hb accepted">accepted</span></td><td class="bs no">no</td><td class="num">5</td><td class="num">3</td><td class="num">30.0</td><td style="min-width:260px">kSandSettlingCreep known limit; eight-step diagnosis, cause unknown.</td></tr>
+<tr><td style="min-width:220px">An unsafe render mesh or lost surface ids in fast flow<br><span class="sub">render</span></td><td><span class="hb rejected">rejected</span></td><td class="bs no">no</td><td class="num">4</td><td class="num">4</td><td class="num">30.0</td><td style="min-width:260px">Checks reject, whole-mesh fallback; pull-back fails often in splashes (silent quality loss).</td></tr>
+<tr><td style="min-width:220px">A plate seen from the wrong side / two sides at one face<br><span class="sub">contact, transfer, pressure, solids</span></td><td><span class="hb prevented">prevented</span></td><td class="bs partly">partly</td><td class="num">4</td><td class="num">3</td><td class="num">24.0</td><td style="min-width:260px">Plate side rule in contact built; capability kThinSolidInsideOneCell and kMoreThanOnePlateNearAFace (kMaxSidesAtFace=2) not built.</td></tr>
+<tr><td style="min-width:220px">A solid thinner than the tolerance or a cell (leak through)<br><span class="sub">contact, mesh solids, pressure, grid</span></td><td><span class="hb rejected">rejected</span></td><td class="bs partly">partly</td><td class="num">4</td><td class="num">3</td><td class="num">24.0</td><td style="min-width:260px">kSolidTooThin built for analytic solids; mesh thin parts are a known limit (A94), measured not bounded; kCellSplitBySolid not built.</td></tr>
+<tr><td style="min-width:220px">Dense meshes and sharp grooves (16-hit rest, grooves under 32.8 deg)<br><span class="sub">mesh solids</span></td><td><span class="hb accepted">accepted</span></td><td class="bs no">no</td><td class="num">4</td><td class="num">3</td><td class="num">24.0</td><td style="min-width:260px">Rest after 16 mesh hits loses travel silently; sharp grooves end in kEndsTooCloseToSolid.</td></tr>
+<tr><td style="min-width:220px">A resize cascade or flicker (split/merge repeat)<br><span class="sub">cell resize, particles</span></td><td><span class="hb open">open</span></td><td class="bs no">no</td><td class="num">4</td><td class="num">3</td><td class="num">24.0</td><td style="min-width:260px">Merge hysteresis and wait counters; thresholds are starting values, not calibrated.</td></tr>
+<tr><td style="min-width:220px">A border one layer too thin (silently wrong values)<br><span class="sub">grid, batches, render</span></td><td><span class="hb open">open</span></td><td class="bs partly">partly</td><td class="num">4</td><td class="num">3</td><td class="num">24.0</td><td style="min-width:260px">Grid border marking built; a too-small border list is not detected (readers answer none).</td></tr>
+<tr><td style="min-width:220px">GPU register, stack or driver-stack exhaustion<br><span class="sub">contact, grid, mesh solids, transfer, render</span></td><td><span class="hb open">open</span></td><td class="bs partly">partly</td><td class="num">4</td><td class="num">3</td><td class="num">24.0</td><td style="min-width:260px">Contact 255 regs / 12.8 kB stack; grid 3.6 kB; mesh +96 B; transfer 4.7 kB; driver-stack floor unknown on hardware.</td></tr>
+</tbody></table></div>
+<h3>The eight open failure modes</h3>
+<p>These have no settled handling in the designs yet; together they score 186.0.</p>
+<div class="panel"><ul class="open">
+<li><b>A solve that does not converge (syrup, stiff viscosity, batched sweeps)</b> <span class="sub">(viscosity, pressure, gas, batches; score 30.0; built no)</span><br>kVelocitySolveDidNotConverge / kPressureSolveDidNotConverge reject; batched syrup needs hundreds to thousands of sweeps (impractical runtime).</li>
+<li><b>A resize cascade or flicker (split/merge repeat)</b> <span class="sub">(cell resize, particles; score 24.0; built no)</span><br>Merge hysteresis and wait counters; thresholds are starting values, not calibrated.</li>
+<li><b>A border one layer too thin (silently wrong values)</b> <span class="sub">(grid, batches, render; score 24.0; built partly)</span><br>Grid border marking built; a too-small border list is not detected (readers answer none).</li>
+<li><b>GPU register, stack or driver-stack exhaustion</b> <span class="sub">(contact, grid, mesh solids, transfer, render; score 24.0; built partly)</span><br>Contact 255 regs / 12.8 kB stack; grid 3.6 kB; mesh +96 B; transfer 4.7 kB; driver-stack floor unknown on hardware.</li>
+<li><b>Particles piling up beyond eight per cell, waiting or lone groups persisting</b> <span class="sub">(particles, cell resize; score 24.0; built no)</span><br>AdjustParticleCount chunks and waits; unbounded accumulation named as a risk.</li>
+<li><b>Batched copy cost that dominates (performance failure)</b> <span class="sub">(batches, pressure, viscosity, gas; score 24.0; built no)</span><br>Copy time 60 iterations x sweeps; may force redesign after measurement.</li>
+<li><b>Coupled viscous unknowns derived wrongly</b> <span class="sub">(viscosity, solids, gas; score 22.5; built no)</span><br>Derivation still under independent review (reconcile item 23).</li>
+<li><b>A display watchdog killing a long launch</b> <span class="sub">(grid, pressure, batches; score 13.5; built no)</span><br>Named in grid failure modes; no handling designed beyond splitting launches.</li>
+</ul></div>
+
+<h2>Riskiest functions ahead</h2>
+<p>The ten largest functions still to build, with the failure each is most likely to show. All ten have F4 or F5, so their failures would be silent or scene-dependent rather than caught by a unit test.</p>
+<div class="panel"><ol class="risks">
+<li><div><span class="tag">06 viscosity</span><span class="tag">S 45.0</span><div class="what">Coupled unknowns in the joint solve (material band faces, guided free solids, sealed gas)</div><div class="why">The derivation is still under independent review; a rank-deficient guide Jacobian gives a block that is not positive definite, and the solve stalls or answers wrongly.</div></div></li>
+<li><div><span class="tag">05 pressure</span><span class="tag">S 43.8</span><div class="what">Batched out-of-core pressure solve</div><div class="why">Bytes change with the batch cut, or the copy time (about 60 iterations times the sweeps) dominates the step.</div></div></li>
+<li><div><span class="tag">01b mesh solids</span><span class="tag">S 37.5</span><div class="what">First hit on a mesh grown by a radius (seven convex pieces per triangle)</div><div class="why">A path slips between pieces at a shared edge under rounding, so a particle enters the mesh with no error raised.</div></div></li>
+<li><div><span class="tag">06 viscosity</span><span class="tag">S 35.0</span><div class="what">Batched joint viscous solve</div><div class="why">Hundreds to thousands of sweeps per step make thick liquids such as syrup impractically slow in batched mode.</div></div></li>
+<li><div><span class="tag">10 step</span><span class="tag">S 35.0</span><div class="what">Batched-run seam (array placement, loaded try, grid pieces, stage 17 on the CPU)</div><div class="why">Partials summed per piece or a missing carrier array give wrong bytes across batch cuts; the stage-17 CPU instance can read stale partials.</div></div></li>
+<li><div><span class="tag">05 pressure</span><span class="tag">S 30.6</span><div class="what">Mixed-size multigrid ladder</div><div class="why">A merge crossing sealed blobs makes the preconditioner non-symmetric-positive, or the direct-solve room runs out and the Jacobi fallback slows convergence.</div></div></li>
+<li><div><span class="tag">14 Blender add-on</span><span class="tag">S 30.6</span><div class="what">Witness tests choosing USD or Alembic in headless Blender</div><div class="why">A measurement artefact records a false pass or fail, picks the wrong format, and removes writers and link routes downstream.</div></div></li>
+<li><div><span class="tag">01b mesh solids</span><span class="tag">S 30.0</span><div class="what">Slide with several hits on one mesh</div><div class="why">On dense meshes the particle rests after 16 hits and loses travel silently; rounding picks the wrong normal at right-angled corners.</div></div></li>
+<li><div><span class="tag">01b mesh solids</span><span class="tag">S 30.0</span><div class="what">Turning mesh: stepping search and swept carry</div><div class="why">Close calls near turning concave parts, and a carry that crosses a part of the mesh.</div></div></li>
+<li><div><span class="tag">15 sand</span><span class="tag">S 30.0</span><div class="what">Diagnosis of the heap's settling creep</div><div class="why">No paper or earlier run names the cause; the eight-step diagnosis may end without one and need an owner decision.</div></div></li>
+</ol></div>
+
+<h2>Method and limits</h2>
+<h3>Scoring</h3>
+<p>Each module was split into the things it must achieve (255 functions counted, plus the two deferred ones), each classed by the functional basis and scored on intrinsic complexity C, knownness K, failure modes F and feasibility P, each 1 to 5. A function's score is S = C &times; (1 + (K&minus;1)/2) &times; (1 + (F&minus;1)/4) &times; (1 + (P&minus;1)/4), so one step of K weighs twice a step of F or P. I recomputed every S from its four integers rather than trusting the readers' rounded values. Built means built and tested in the rebuild tree. The overall fraction is (built + credit) / (code complexity + credit); credit is 21% of that whole, so the overall figure leans on the convention that a written, paper-backed design is worth 15 to 30% of a module's code.</p>
+
+<h3>Components and failure modes</h3>
+<p>A fourth reader scored components and failure modes in a second pass with its own formulas (above). Built shares count yes in full and partly as half. Total work = functions 2,602.9 + components 2,154.2 + failure modes 1,035.0 + engineering credit 700.0 = 6,492.1. Credit is still computed from the functional scores only. On functions alone the figures would be 35.2% overall and 17.8% code only.</p>
+<h3>Calibration across the three readers</h3>
+<p>Reader A scored foundation, contact, mesh solids, grid, particles and transfer; reader B pressure, viscosity, materials, solids, gas and sand; reader C step, cell resize and batches, I/O, surface output and the Blender add-on. I matched functions of the same nature across groups (eight sets, 39 scores) and compared each score with its set's geometric mean. The cells show S and C/K/F/P.</p>
+<div class="tablewrap calib"><table>
+<thead><tr><th>Kind of function</th><th>Reader A</th><th>Reader B</th><th>Reader C</th></tr></thead>
+<tbody>
+<tr><td>Fixed-order sums</td><td>Foundation 10.1 <span class="sub">(3/2/3/3)</span></td><td>Solids 3.8 <span class="sub">(2/1/3/2)</span></td><td>Cell resize and batches 5.6 <span class="sub">(2/2/3/2)</span></td></tr>
+<tr><td>Batched copies</td><td>Particles 15.8 <span class="sub">(3/3/4/3)</span></td><td>Gas 15.8 <span class="sub">(3/3/3/4)</span><br>Viscosity 35.0 <span class="sub">(4/4/4/5)</span><br>Pressure 43.8 <span class="sub">(5/4/4/5)</span></td><td>Cell resize and batches 28.0 <span class="sub">(4/3/5/4)</span><br>Step 35.0 <span class="sub">(5/3/5/4)</span></td></tr>
+<tr><td>GPU builds and GPU halves</td><td>Grid 30.6 <span class="sub">(5/3/4/4)</span><br>Particles 13.8 <span class="sub">(3/2/4/4)</span><br>Transfer 18.4 <span class="sub">(3/3/4/4)</span></td><td>Pressure 18.4 <span class="sub">(4/2/4/4)</span><br>Materials 3.8 <span class="sub">(2/1/2/3)</span></td><td>Step 15.8 <span class="sub">(4/2/4/3)</span><br>Surface, foam and spray 15.8 <span class="sub">(4/2/4/3)</span></td></tr>
+<tr><td>Coupled solves and multi-surface responses</td><td>Contact 31.2 <span class="sub">(5/4/5/2)</span><br>Mesh solids 30.0 <span class="sub">(4/5/5/2)</span></td><td>Pressure 21.9 <span class="sub">(4/4/4/2)</span><br>Viscosity 45.0 <span class="sub">(5/5/5/3)</span><br>Pressure 30.6 <span class="sub">(5/3/4/4)</span></td><td>Surface, foam and spray 21.9 <span class="sub">(4/4/4/2)</span></td></tr>
+<tr><td>Try and commit</td><td>Particles 17.5 <span class="sub">(4/3/4/2)</span></td><td>none</td><td>Step 13.1 <span class="sub">(4/2/4/2)</span><br>Cell resize and batches 15.8 <span class="sub">(4/2/4/3)</span></td></tr>
+<tr><td>Buffers and memory estimate rows</td><td>Foundation 2.5 <span class="sub">(2/1/2/1)</span><br>Transfer 3.1 <span class="sub">(2/1/2/2)</span><br>Particles 5.6 <span class="sub">(3/1/3/2)</span></td><td>Pressure 3.1 <span class="sub">(2/1/2/2)</span><br>Viscosity 3.8 <span class="sub">(2/1/2/3)</span></td><td>Cell resize and batches 3.1 <span class="sub">(2/1/2/2)</span></td></tr>
+<tr><td>Error names and failure records</td><td>Grid 1.2 <span class="sub">(1/1/2/1)</span><br>Contact 2.5 <span class="sub">(2/1/2/1)</span></td><td>Pressure 1.2 <span class="sub">(1/1/2/1)</span></td><td>Step 3.0 <span class="sub">(2/1/3/1)</span><br>I/O and CLI 2.5 <span class="sub">(2/1/2/1)</span></td></tr>
+<tr><td>Snapshots</td><td>Particles 6.8 <span class="sub">(3/2/3/1)</span></td><td>none</td><td>Step 5.2 <span class="sub">(3/1/4/1)</span><br>I/O and CLI 11.2 <span class="sub">(3/2/5/2)</span></td></tr>
+</tbody></table></div>
+<p style="margin-top:12px">Geometric-mean ratio to the set mean: A 1.07 (14 scores), B 0.87 (12), C 1.05 (13). Mean offsets on K: A +0.23, B &minus;0.12, C &minus;0.14; on F: A +0.06, B &minus;0.33, C +0.24. B's lower ratio comes from small items where its function is a lighter use of the same idea (a per-solid reaction sum against the GPU tree-sum primitive, plain failure records), while B scores the hardest kinds highest (batched solves, coupled unknowns). The offsets are not one-directional and every mean offset is under a third of a point, well inside the one-point scorer variance, so <strong>no per-group factor is applied</strong> (1.00 for each reader). Applying the three ratios anyway would move the overall fraction to 34.2% and the code-only fraction to 16.5%.</p>
+
+<h3>Limits</h3>
+<ul class="limits">
+<li>Scorers vary by about one point on K and F. One point of K changes a function's score by 20 to 50%; across a module the errors partly cancel, but a module total could be off by 10 to 15%.</li>
+<li>Some readers read the plans' test tables by their headings only, so "built and tested" reflects the presence of tested functions, not a review of each test.</li>
+<li>Built GPU functions (grid's parallel build, contact's GPU batch, foundation's sorts and sums) are counted at full value though they have never run on hardware; their real failure modes are still unmeasured.</li>
+<li>Batching, try and commit and CPU/GPU parity recur in several modules. Each module scores its own side of the seam, which is deliberate, but it means the totals weight cross-cutting determinism heavily.</li>
+<li>The three parts use different formulas, so their relative weight (functions 45%, components 37%, failure modes 18% of the code work) is set by the formula scales and the owner's choice, not measured. Components and failure modes overlap with the functions that use them by design: a batched solve appears as a function, a component and a failure mode.</li>
+<li>One reader scored all components and failure modes, so the second pass has no cross-reader check; its scores carry the same one-point variance.</li>
+<li>Paper sections only exist for foundation, contact, grid and particles; the zeros for other modules are real, not missing data.</li>
+<li>Scores are relative difficulty. They do not convert to hours, and a K5 function can take far longer than its score suggests if the experiment does not converge.</li>
+</ul>
+</main>

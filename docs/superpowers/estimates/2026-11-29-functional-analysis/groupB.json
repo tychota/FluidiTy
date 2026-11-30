@@ -1,0 +1,1587 @@
+{
+ "modules": [
+  {
+   "id": "05",
+   "name": "pressure",
+   "functions": [
+    {
+     "name": "Distance to liquid surface from particles (radius per size level, 27-block search, per-material fields)",
+     "class": "Convert",
+     "components": [
+      "particles",
+      "grid"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 3,
+     "S": 10.125,
+     "failure_modes": [
+      "air read inside coarse cells if radius rule wrong (A65)",
+      "27-block neighbourhood misses particles across size changes",
+      "corner values not filled at every lattice place across piece borders"
+     ],
+     "built": false
+    },
+    {
+     "name": "Clip cells and face pieces: six tetrahedra, filled/air/open volumes, open area, solid volume rate, pressure distance, liquid share",
+     "class": "Convert",
+     "components": [
+      "grid",
+      "solids coverage"
+     ],
+     "C": 4,
+     "K": 2,
+     "F": 4,
+     "P": 2,
+     "S": 13.125,
+     "failure_modes": [
+      "big face not equal to sum of its pieces (leak)",
+      "degenerate tetrahedra at zero distances",
+      "kCellSplitBySolid on thin solids",
+      "liquid_share floor hides bad surfaces"
+     ],
+     "built": false
+    },
+    {
+     "name": "Cell eighths and liquid-covered centres for viscosity",
+     "class": "Convert",
+     "components": [
+      "grid"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 3,
+     "P": 1,
+     "S": 9.0,
+     "failure_modes": [
+      "eighths not summing to filled_volume",
+      "centroid of empty parts undefined"
+     ],
+     "built": false
+    },
+    {
+     "name": "Curvature, surface-tension jump and capillary step limit",
+     "class": "Convert",
+     "components": [
+      "grid"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 3,
+     "P": 1,
+     "S": 3.0,
+     "failure_modes": [
+      "flat gradient gives kSurfaceDirectionUnclear",
+      "parasitic currents at size steps"
+     ],
+     "built": false
+    },
+    {
+     "name": "Boundary between two immiscible liquids (per-material distance, low_share, jump)",
+     "class": "Convert",
+     "components": [
+      "particles",
+      "grid"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 4,
+     "P": 2,
+     "S": 13.125,
+     "failure_modes": [
+      "sign flips give spurious jumps",
+      "curvature noise on thin layers",
+      "batch concatenation order"
+     ],
+     "built": false
+    },
+    {
+     "name": "Air pockets: labelling, classes, open-to-sky, blob_id lineage, polytropic pressure and step limit",
+     "class": "Structure",
+     "components": [
+      "grid",
+      "solids",
+      "step"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 4,
+     "P": 3,
+     "S": 21.0,
+     "failure_modes": [
+      "vent vs wall decided by block allocation",
+      "kAirPocketFateUnknown aborts tries",
+      "lineage ties and split/merge gas amount loss",
+      "labels differ across batches"
+     ],
+     "built": false
+    },
+    {
+     "name": "Pressure law, mixture bulk stiffness, carried pressure, volume correction (64-bisection in sealed blobs)",
+     "class": "Convert",
+     "components": [
+      "grid",
+      "materials"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 1,
+     "S": 6.75,
+     "failure_modes": [
+      "kPressureLawOutOfRange",
+      "drift correction fighting the solve",
+      "carried pressure missing after resize"
+     ],
+     "built": false
+    },
+    {
+     "name": "Equation build: connections, face density, air-end precedence, blobs and classes, incompatible volume, pressure offset",
+     "class": "Structure",
+     "components": [
+      "solver",
+      "grid"
+     ],
+     "C": 4,
+     "K": 2,
+     "F": 4,
+     "P": 3,
+     "S": 15.75,
+     "failure_modes": [
+      "sealed blob mismatch from moving solids",
+      "asymmetric or non-positive operator",
+      "cell order leaking into the constant",
+      "wrong reference pressure precedence"
+     ],
+     "built": false
+    },
+    {
+     "name": "Guided free-solid rank-m term and guided solid motion (J, J^T M J Cholesky)",
+     "class": "Convert",
+     "components": [
+      "solver",
+      "solids"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 3,
+     "P": 2,
+     "S": 11.25,
+     "failure_modes": [
+      "dependent columns give zero pivot",
+      "pivot drift of hinge",
+      "dq mismatch with direct product"
+     ],
+     "built": false
+    },
+    {
+     "name": "Coupling inside the solve: blocking-material faces and sealed gas blob Schur elimination",
+     "class": "Convert",
+     "components": [
+      "solver",
+      "materials",
+      "gas"
+     ],
+     "C": 4,
+     "K": 4,
+     "F": 4,
+     "P": 2,
+     "S": 21.875,
+     "failure_modes": [
+      "added-mass instability if lagged",
+      "elimination not proven (Lean gap)",
+      "blob row check fails silently",
+      "precedence between gas paths"
+     ],
+     "built": false
+    },
+    {
+     "name": "Mixed-size multigrid ladder: size-level merges, rung 1 by block, direct-solve room, Cholesky terminal blobs",
+     "class": "Convert",
+     "components": [
+      "solver",
+      "grid"
+     ],
+     "C": 5,
+     "K": 3,
+     "F": 4,
+     "P": 4,
+     "S": 30.625,
+     "failure_modes": [
+      "merge crossing blobs",
+      "preconditioner not SPD with sealed blobs",
+      "direct-solve room exhausted (Jacobi fallback slows)",
+      "memory of rungs on GPU"
+     ],
+     "built": false
+    },
+    {
+     "name": "Conjugate-gradient solve with fixed-order sums, sealed mean removal, restarts, cancel, many-block GPU",
+     "class": "Convert",
+     "components": [
+      "solver",
+      "GPU"
+     ],
+     "C": 4,
+     "K": 2,
+     "F": 4,
+     "P": 4,
+     "S": 18.375,
+     "failure_modes": [
+      "non-convergence at max_iterations",
+      "nondeterminism from reductions",
+      "one-thread phases leftover",
+      "false acceptance from running residual"
+     ],
+     "built": false
+    },
+    {
+     "name": "Correction and independent check (one stop rule, flow imbalance report)",
+     "class": "Signal",
+     "components": [
+      "solver"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 2.5,
+     "failure_modes": [
+      "check reading solver vectors instead of velocity",
+      "limit calibration on four scenes"
+     ],
+     "built": false
+    },
+    {
+     "name": "Pieces exposed for the joint viscous solve (GivenTerms, blob forms, CoupledVelocities, coupled push)",
+     "class": "Transfer",
+     "components": [
+      "solver",
+      "viscosity"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 4,
+     "P": 1,
+     "S": 10.5,
+     "failure_modes": [
+      "sign conventions differ between forms",
+      "kLeftOut vs kIncluded mixups",
+      "short buffers"
+     ],
+     "built": false
+    },
+    {
+     "name": "Batched out-of-core solves: SolveBatches cut, load, gather/scatter, label join, sweeps, copy report",
+     "class": "Transfer",
+     "components": [
+      "buffers",
+      "grid pieces",
+      "CPU-GPU copies"
+     ],
+     "C": 5,
+     "K": 4,
+     "F": 4,
+     "P": 5,
+     "S": 43.75,
+     "failure_modes": [
+      "cut-dependent bytes",
+      "border width too small",
+      "copy time dominates (60 iterations x sweeps)",
+      "failure key differs from one piece",
+      "staging bound"
+     ],
+     "built": false
+    },
+    {
+     "name": "Deterministic connected labels (propagation, pointer jumping, join across batches)",
+     "class": "Structure",
+     "components": [
+      "GPU",
+      "grid"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 3,
+     "S": 10.125,
+     "failure_modes": [
+      "schedule-dependent labels",
+      "slow convergence of propagation on long blobs"
+     ],
+     "built": false
+    },
+    {
+     "name": "Buffers, memory estimate, RunMemory exactness, WriteSnapshotRange",
+     "class": "Store",
+     "components": [
+      "buffers"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 2,
+     "S": 3.125,
+     "failure_modes": [
+      "estimate not equal to handed-out bytes",
+      "corner places on piece borders"
+     ],
+     "built": false
+    },
+    {
+     "name": "Open-sea relaxation and second-order Stokes wave",
+     "class": "Convert",
+     "components": [
+      "grid"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 2.5,
+     "failure_modes": [
+      "dispersion solve wrong",
+      "reflection from zones"
+     ],
+     "built": false
+    },
+    {
+     "name": "Failure reporting (PressureFailure, first failure by stage then index)",
+     "class": "Signal",
+     "components": [
+      "solver"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 1.25,
+     "failure_modes": [
+      "different failure in batched vs one piece"
+     ],
+     "built": false
+    }
+   ],
+   "module_score": 247.75,
+   "papers": 16,
+   "paper_sections_written": 0,
+   "engineering_credit": 74.33,
+   "built_fraction": 0.0,
+   "hardest": "Batched out-of-core solve (SolveBatches) together with the mixed-size ladder, which must give the one-piece result for every cut",
+   "summary": "The largest module of the group: liquid geometry, air pockets, equations with in-solve coupling of blocking materials, sealed gas and guided free solids, a mixed-size multigrid-preconditioned CG on GPU, and an out-of-core batched form shared with viscosity and gas. Design and plan (64 tasks) are written; nothing is built and the method paper has no pressure section yet.",
+   "design_written": true,
+   "plan_written": true
+  },
+  {
+   "id": "06",
+   "name": "viscosity",
+   "functions": [
+    {
+     "name": "Cell viscosity from ingredient volumes, one-ring fill",
+     "class": "Convert",
+     "components": [
+      "grid",
+      "transfer"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 1,
+     "P": 1,
+     "S": 1.0,
+     "failure_modes": [
+      "cell with liquid but no particle takes zero"
+     ],
+     "built": false
+    },
+    {
+     "name": "Stretch samples with open-volume divisor (invariant with pressure flow imbalance)",
+     "class": "Convert",
+     "components": [
+      "grid",
+      "pressure geometry"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 2,
+     "P": 1,
+     "S": 3.75,
+     "failure_modes": [
+      "invariant broken by area mismatch"
+     ],
+     "built": false
+    },
+    {
+     "name": "Edge shear samples: stick at solids, free-surface face substitution, connectivity check",
+     "class": "Convert",
+     "components": [
+      "grid",
+      "contact"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 4,
+     "P": 2,
+     "S": 17.5,
+     "failure_modes": [
+      "kLiquidAtEdgeNotConnected",
+      "kNoFacePairForShear",
+      "wrong distance to solid halves shear"
+     ],
+     "built": false
+    },
+    {
+     "name": "Fitted shear samples at size changes and inclined solids (four independent nearest positions)",
+     "class": "Convert",
+     "components": [
+      "grid"
+     ],
+     "C": 4,
+     "K": 4,
+     "F": 4,
+     "P": 3,
+     "S": 26.25,
+     "failure_modes": [
+      "kTooFewNearbyFaces",
+      "ill-conditioned fit",
+      "energy not positive at size steps",
+      "exclusions kept forever (tests fail)"
+     ],
+     "built": false
+    },
+    {
+     "name": "Sample order by block, by-face grouping, sqrt(dt W) storage for symmetric operator",
+     "class": "Structure",
+     "components": [
+      "buffers",
+      "GPU"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 3,
+     "S": 10.125,
+     "failure_modes": [
+      "nondeterministic layout",
+      "scatter instead of gather"
+     ],
+     "built": false
+    },
+    {
+     "name": "Inner velocity solve: diagonal-scaled CG, two gather passes, true-error recheck",
+     "class": "Convert",
+     "components": [
+      "solver",
+      "GPU"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 4,
+     "S": 11.812,
+     "failure_modes": [
+      "kVelocitySolveDidNotConverge for syrup",
+      "stiff systems at 10 Pa s"
+     ],
+     "built": false
+    },
+    {
+     "name": "Outer pressure loop with measured responses (32 kept, orthogonalised)",
+     "class": "Convert",
+     "components": [
+      "solver",
+      "pressure pieces"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 4,
+     "P": 3,
+     "S": 21.0,
+     "failure_modes": [
+      "stagnation (kPressureSolveDidNotConverge)",
+      "inexact inner solve corrupts responses",
+      "many inner solves per step (cost)"
+     ],
+     "built": false
+    },
+    {
+     "name": "Coupled unknowns: material band faces (stick), guided free-solid blocks, sealed gas blob unknowns",
+     "class": "Convert",
+     "components": [
+      "solver",
+      "solids",
+      "gas",
+      "materials"
+     ],
+     "C": 5,
+     "K": 5,
+     "F": 5,
+     "P": 3,
+     "S": 45.0,
+     "failure_modes": [
+      "derivation unreviewed (item 23)",
+      "band boundary leaves material inconsistent",
+      "two-solid samples drop force",
+      "non-SPD block if J rank deficient"
+     ],
+     "built": false
+    },
+    {
+     "name": "Slip length (Navier) at fixed and driven solids",
+     "class": "Regulate",
+     "components": [
+      "contact"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 2,
+     "P": 1,
+     "S": 3.75,
+     "failure_modes": [
+      "infinite slip must give exact zero"
+     ],
+     "built": false
+    },
+    {
+     "name": "Force on every solid by momentum exchange (stored R coefficients, per-solid tree sums)",
+     "class": "Signal",
+     "components": [
+      "solids"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 3,
+     "P": 2,
+     "S": 11.25,
+     "failure_modes": [
+      "force of second solid on a sample lost",
+      "guide reaction mixed in"
+     ],
+     "built": false
+    },
+    {
+     "name": "Batched joint solve (sweeps, by-face view rebuilt per load, hundreds to thousands of sweeps)",
+     "class": "Transfer",
+     "components": [
+      "buffers",
+      "CPU-GPU copies"
+     ],
+     "C": 4,
+     "K": 4,
+     "F": 4,
+     "P": 5,
+     "S": 35.0,
+     "failure_modes": [
+      "impractical runtime for syrup",
+      "border width two layers wrong",
+      "cut-dependent bytes"
+     ],
+     "built": false
+    },
+    {
+     "name": "Capability exclusions (moving, inclined solid, size change at surface)",
+     "class": "Signal",
+     "components": [
+      "step"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 1,
+     "P": 1,
+     "S": 1.0,
+     "failure_modes": [
+      "exclusion never lifted"
+     ],
+     "built": false
+    },
+    {
+     "name": "Viscosity advice (XPIC-derived smoothing ratio, four-cell decay, Reynolds)",
+     "class": "Signal",
+     "components": [
+      "step planner"
+     ],
+     "C": 1,
+     "K": 4,
+     "F": 2,
+     "P": 1,
+     "S": 3.125,
+     "failure_modes": [
+      "project's own derivation may be off"
+     ],
+     "built": false
+    },
+    {
+     "name": "Buffers and memory estimate (about 0.9 GB for syrup scene)",
+     "class": "Store",
+     "components": [
+      "buffers"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 3,
+     "S": 3.75,
+     "failure_modes": [
+      "memory exhaustion on GPU"
+     ],
+     "built": false
+    },
+    {
+     "name": "Power lost to viscosity and samples snapshot",
+     "class": "Signal",
+     "components": [
+      "solver"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 1,
+     "P": 1,
+     "S": 1.0,
+     "failure_modes": [
+      "negative power indicates bug"
+     ],
+     "built": false
+    }
+   ],
+   "module_score": 195.31,
+   "papers": 7,
+   "paper_sections_written": 0,
+   "engineering_credit": 49.8,
+   "built_fraction": 0.0,
+   "hardest": "Coupled unknowns of the joint solve (material band faces, guided free solids, sealed gas blobs) whose derivation is still under independent review (reconcile item 23)",
+   "summary": "Variational viscosity on a mixed-size staggered grid solved jointly with pressure by an outer loop over a CG velocity solve, now carrying blocking-material faces, guided free solids and sealed gas as unknowns plus slip length and solid force reports. Design and plan (40 tasks) are written; nothing is built and the paper has no viscosity section.",
+   "design_written": true,
+   "plan_written": true
+  },
+  {
+   "id": "07",
+   "name": "materials",
+   "functions": [
+    {
+     "name": "Material table: checks, derived spans, gas rules, export names",
+     "class": "Store",
+     "components": [
+      "scene file",
+      "particles"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 2.5,
+     "failure_modes": [
+      "bad table accepted",
+      "export name collisions"
+     ],
+     "built": false
+    },
+    {
+     "name": "Stretch directions by one-sided Jacobi rotations",
+     "class": "Convert",
+     "components": [
+      "particles"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 3,
+     "P": 2,
+     "S": 5.625,
+     "failure_modes": [
+      "near-flat deformation passes",
+      "non-convergence in 16 sweeps",
+      "GPU register pressure"
+     ],
+     "built": false
+    },
+    {
+     "name": "Snow response (clamp, permanent volume, hardening)",
+     "class": "Convert",
+     "components": [
+      "particles"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 2.5,
+     "failure_modes": [
+      "volume not conserved by clamp"
+     ],
+     "built": false
+    },
+    {
+     "name": "Springy solid neo-Hookean force",
+     "class": "Convert",
+     "components": [
+      "particles"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 1.25,
+     "failure_modes": [
+      "J <= 0 collapse"
+     ],
+     "built": false
+    },
+    {
+     "name": "One route: start/end of step response, (I + dt L) F, volume_ratio invariant, state check",
+     "class": "Structure",
+     "components": [
+      "particles"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 3,
+     "P": 2,
+     "S": 3.75,
+     "failure_modes": [
+      "L on wrong side",
+      "collapsed deformation hidden"
+     ],
+     "built": false
+    },
+    {
+     "name": "Internal force on faces with support rule and omitted-impulse budget (fixed-order sums)",
+     "class": "Transfer",
+     "components": [
+      "grid",
+      "transfer"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 4,
+     "P": 2,
+     "S": 13.125,
+     "failure_modes": [
+      "low-mass faces blow up",
+      "omitted impulse grows silently",
+      "range-cut dependence"
+     ],
+     "built": false
+    },
+    {
+     "name": "Sound speed bound and step limit",
+     "class": "Regulate",
+     "components": [
+      "step"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 4,
+     "P": 1,
+     "S": 5.25,
+     "failure_modes": [
+      "bound not an upper bound in oblique directions",
+      "kMaterialUnstable"
+     ],
+     "built": false
+    },
+    {
+     "name": "Travel share rule, per-particle friction, cell squeeze values",
+     "class": "Regulate",
+     "components": [
+      "particles",
+      "pressure"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 2.5,
+     "failure_modes": [
+      "travel near surface misclassified"
+     ],
+     "built": false
+    },
+    {
+     "name": "Work identity oracle and work rates",
+     "class": "Signal",
+     "components": [
+      "tests"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 3,
+     "P": 1,
+     "S": 4.5,
+     "failure_modes": [
+      "mismatch beside solids reported only"
+     ],
+     "built": false
+    },
+    {
+     "name": "Hit handling for snow (drop fitted change)",
+     "class": "Signal",
+     "components": [
+      "contact"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 1,
+     "P": 1,
+     "S": 1.0,
+     "failure_modes": [
+      "fitted change kept after hit"
+     ],
+     "built": false
+    },
+    {
+     "name": "Batch operations on CPU/GPU, buffers from RunMemory, lowest-id failure",
+     "class": "Store",
+     "components": [
+      "buffers",
+      "GPU"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 3,
+     "S": 3.75,
+     "failure_modes": [
+      "CPU between GPU stages",
+      "estimate mismatch"
+     ],
+     "built": false
+    },
+    {
+     "name": "Extension points for sand",
+     "class": "Structure",
+     "components": [
+      "materials"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 1,
+     "P": 1,
+     "S": 1.0,
+     "failure_modes": [
+      "enum growth breaks counts"
+     ],
+     "built": false
+    }
+   ],
+   "module_score": 46.75,
+   "papers": 6,
+   "paper_sections_written": 0,
+   "engineering_credit": 11.22,
+   "built_fraction": 0.0,
+   "hardest": "Support rule and internal force on grid faces with an honest omitted-impulse budget (replaces the force floor)",
+   "summary": "Material table plus one per-particle route for liquid, gas, snow and springy solids (Jacobi stretch directions, snow return, neo-Hookean), the support rule for face forces, sound speed step limit and work identity. Mostly ported maths with low unknowns; design and plan (28 tasks) are written, nothing is built.",
+   "design_written": true,
+   "plan_written": true
+  },
+  {
+   "id": "08",
+   "name": "solids",
+   "functions": [
+    {
+     "name": "Solid settings and one contact::Solid array per try (time and try tags)",
+     "class": "Store",
+     "components": [
+      "contact",
+      "step"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 2.5,
+     "failure_modes": [
+      "stale array used (kWrongTime)"
+     ],
+     "built": false
+    },
+    {
+     "name": "Driven paths: keys, no jump inside a step, travel and turn limits, wave paddle, leaving scene",
+     "class": "Regulate",
+     "components": [
+      "step"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 2.5,
+     "failure_modes": [
+      "key inside step",
+      "travel too far"
+     ],
+     "built": false
+    },
+    {
+     "name": "Free-solid dynamics: gyroscopic term, guides (rail, hinge), pose after step, commit and reject",
+     "class": "Convert",
+     "components": [
+      "solids"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 3,
+     "P": 1,
+     "S": 9.0,
+     "failure_modes": [
+      "hinge drift",
+      "guide projection inconsistent with solve"
+     ],
+     "built": false
+    },
+    {
+     "name": "Solids at faces: velocity sample and plate side",
+     "class": "Transfer",
+     "components": [
+      "grid",
+      "transfer"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 2,
+     "S": 3.125,
+     "failure_modes": [
+      "wrong side near plate"
+     ],
+     "built": false
+    },
+    {
+     "name": "Solid coverage at corners: analytic solids and blocking-material particle distances (27-block search)",
+     "class": "Convert",
+     "components": [
+      "grid",
+      "particles"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 4,
+     "P": 3,
+     "S": 11.812,
+     "failure_modes": [
+      "particle radius exceeds block reach",
+      "ties between owners",
+      "leaks through thin solids"
+     ],
+     "built": false
+    },
+    {
+     "name": "Open-to-sky flood over block boxes (CPU flood, GPU occupancy)",
+     "class": "Structure",
+     "components": [
+      "grid",
+      "CPU-GPU copies"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 2,
+     "S": 8.438,
+     "failure_modes": [
+      "vent misread as wall"
+     ],
+     "built": false
+    },
+    {
+     "name": "Motion map and transpose (corner areas, push and turning push, work identity)",
+     "class": "Transfer",
+     "components": [
+      "solver",
+      "grid"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 4,
+     "P": 3,
+     "S": 21.0,
+     "failure_modes": [
+      "piston receiving volume 7.6 % vs 1 %",
+      "map and snapshot disagree",
+      "one owner per corner"
+     ],
+     "built": false
+    },
+    {
+     "name": "Apply pressure to solids: per-group sums, guided motion, driven work",
+     "class": "Convert",
+     "components": [
+      "solids"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 3,
+     "P": 2,
+     "S": 5.625,
+     "failure_modes": [
+      "kSolidMovesTooFar after pressure"
+     ],
+     "built": false
+    },
+    {
+     "name": "Blocking-material faces for the liquid solve and write-back of solved velocities (A18)",
+     "class": "Transfer",
+     "components": [
+      "materials",
+      "solver"
+     ],
+     "C": 3,
+     "K": 4,
+     "F": 4,
+     "P": 2,
+     "S": 16.406,
+     "failure_modes": [
+      "faces without mass stay one way",
+      "double counting of internal force",
+      "lighter-than-water instability if wrong"
+     ],
+     "built": false
+    },
+    {
+     "name": "Viscous material band faces, free-solid inputs and write-back of viscous solve (A26, A27)",
+     "class": "Transfer",
+     "components": [
+      "viscosity",
+      "materials"
+     ],
+     "C": 3,
+     "K": 4,
+     "F": 4,
+     "P": 2,
+     "S": 16.406,
+     "failure_modes": [
+      "band edge inconsistency",
+      "larger-mass set choice"
+     ],
+     "built": false
+    },
+    {
+     "name": "Contact reactions summed per solid (fixed order, batched block partials)",
+     "class": "Transfer",
+     "components": [
+      "contact"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 3,
+     "P": 2,
+     "S": 3.75,
+     "failure_modes": [
+      "batch-cut dependence"
+     ],
+     "built": false
+    },
+    {
+     "name": "CollideSolids: material faces at solids and two-set contact on shared faces",
+     "class": "Convert",
+     "components": [
+      "grid",
+      "materials"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 4,
+     "P": 2,
+     "S": 13.125,
+     "failure_modes": [
+      "unclear normal",
+      "momentum not conserved per axis"
+     ],
+     "built": false
+    },
+    {
+     "name": "DriveWaves stage",
+     "class": "Transfer",
+     "components": [
+      "pressure"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 1,
+     "P": 1,
+     "S": 1.0,
+     "failure_modes": [
+      "double application of relaxation"
+     ],
+     "built": false
+    },
+    {
+     "name": "Cutting: plate sides, minimum plate thickness, reconnection, cut work",
+     "class": "Structure",
+     "components": [
+      "particles",
+      "transfer"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 4,
+     "P": 1,
+     "S": 10.5,
+     "failure_modes": [
+      "particles across plate",
+      "cut stays open needs two sets"
+     ],
+     "built": false
+    },
+    {
+     "name": "Exchange checks: push, turning push, driven work, no penetration",
+     "class": "Signal",
+     "components": [
+      "solids"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 2.5,
+     "failure_modes": [
+      "floors hide small errors"
+     ],
+     "built": false
+    },
+    {
+     "name": "Liquid force on every solid report",
+     "class": "Signal",
+     "components": [
+      "solids",
+      "viscosity"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 2,
+     "P": 1,
+     "S": 3.75,
+     "failure_modes": [
+      "missing viscous share"
+     ],
+     "built": false
+    }
+   ],
+   "module_score": 131.44,
+   "papers": 10,
+   "paper_sections_written": 0,
+   "engineering_credit": 39.43,
+   "built_fraction": 0.0,
+   "hardest": "Blocking-material faces and the viscous material band: material inertia and stick put into the liquid solves, with write-back into each material set",
+   "summary": "Solid motion kinds, free-solid dynamics with guides, solid coverage on the grid, the motion map and its transpose shared with pressure, blocking-material and viscous band faces, material-to-material face contact, cutting plates and exchange checks. Design and plan (45 tasks) are written, nothing is built; the piston receiving-volume defect is carried as known open physics.",
+   "design_written": true,
+   "plan_written": true
+  },
+  {
+   "id": "09",
+   "name": "gas",
+   "functions": [
+    {
+     "name": "Gas amounts per cell: store, try and commit, snapshots",
+     "class": "Store",
+     "components": [
+      "grid",
+      "buffers"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 2,
+     "S": 3.125,
+     "failure_modes": [
+      "try leaking into commit"
+     ],
+     "built": false
+    },
+    {
+     "name": "Gas geometry from the liquid snapshot (kGas cells, liquid-closed pieces as moving boundary, open edges)",
+     "class": "Convert",
+     "components": [
+      "pressure geometry"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 4,
+     "P": 1,
+     "S": 10.5,
+     "failure_modes": [
+      "liquid surface velocity not conserved into gas",
+      "unknown edges closed wrongly"
+     ],
+     "built": false
+    },
+    {
+     "name": "Starting amounts under moving geometry (handover, new cells, mass bookkeeping)",
+     "class": "Convert",
+     "components": [
+      "grid"
+     ],
+     "C": 3,
+     "K": 4,
+     "F": 4,
+     "P": 1,
+     "S": 13.125,
+     "failure_modes": [
+      "mass lost to closed cells",
+      "order dependence of handover"
+     ],
+     "built": false
+    },
+    {
+     "name": "Sources and wind sampling (eighth-centre coverage)",
+     "class": "Convert",
+     "components": [
+      "scene file"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 1,
+     "P": 1,
+     "S": 1.0,
+     "failure_modes": [
+      "big cell half covered"
+     ],
+     "built": false
+    },
+    {
+     "name": "Burn (exact exponential)",
+     "class": "Convert",
+     "components": [
+      "grid"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 1,
+     "P": 1,
+     "S": 1.0,
+     "failure_modes": [
+      "ignition threshold flicker"
+     ],
+     "built": false
+    },
+    {
+     "name": "Gravity take-back, wind and lift",
+     "class": "Convert",
+     "components": [
+      "grid"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 3,
+     "P": 1,
+     "S": 4.5,
+     "failure_modes": [
+      "still air pushed by round-trip error"
+     ],
+     "built": false
+    },
+    {
+     "name": "Background pressure per blob: equalise, rate, held at atmosphere, coupled blob",
+     "class": "Convert",
+     "components": [
+      "solver"
+     ],
+     "C": 4,
+     "K": 4,
+     "F": 4,
+     "P": 2,
+     "S": 21.875,
+     "failure_modes": [
+      "blobs joining or splitting",
+      "kBackgroundPressureOutOfRange",
+      "rates disagree with liquid solve"
+     ],
+     "built": false
+    },
+    {
+     "name": "Added volume rate and sealed-blob check through pressure (equations built twice)",
+     "class": "Transfer",
+     "components": [
+      "pressure"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 3,
+     "P": 2,
+     "S": 11.25,
+     "failure_modes": [
+      "blob list differs between the two builds"
+     ],
+     "built": false
+    },
+    {
+     "name": "Gas pressure solve via SolvePressure",
+     "class": "Convert",
+     "components": [
+      "solver"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 3,
+     "P": 2,
+     "S": 5.625,
+     "failure_modes": [
+      "kPressureSolveFailed",
+      "cancel mapping"
+     ],
+     "built": false
+    },
+    {
+     "name": "Flow of amounts (donor cell, volume-implied divisor)",
+     "class": "Convert",
+     "components": [
+      "grid"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 2,
+     "S": 8.438,
+     "failure_modes": [
+      "kStepTooLongForGasFlow",
+      "uniform state not kept"
+     ],
+     "built": false
+    },
+    {
+     "name": "Gas seen by liquid and sealed blob list for the liquid solve (ApplyGasStepStart)",
+     "class": "Transfer",
+     "components": [
+      "pressure",
+      "viscosity"
+     ],
+     "C": 3,
+     "K": 4,
+     "F": 5,
+     "P": 2,
+     "S": 18.75,
+     "failure_modes": [
+      "lagged open gas instability",
+      "air pocket and gas double meaning",
+      "precedence errors"
+     ],
+     "built": false
+    },
+    {
+     "name": "Marker upkeep (add at eighths, remove, velocity)",
+     "class": "Regulate",
+     "components": [
+      "particles"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 2,
+     "P": 2,
+     "S": 4.688,
+     "failure_modes": [
+      "markers in liquid",
+      "too few samples per cell"
+     ],
+     "built": false
+    },
+    {
+     "name": "Results: temperature range, mass balance, step limit",
+     "class": "Signal",
+     "components": [
+      "step"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 2.5,
+     "failure_modes": [
+      "volume error double counted"
+     ],
+     "built": false
+    },
+    {
+     "name": "Capability check and scene rules",
+     "class": "Signal",
+     "components": [
+      "step"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 1,
+     "P": 1,
+     "S": 1.0,
+     "failure_modes": [
+      "two gas laws disagree"
+     ],
+     "built": false
+    },
+    {
+     "name": "Batched gas path (CPU marker upkeep, batched solve)",
+     "class": "Transfer",
+     "components": [
+      "buffers",
+      "CPU-GPU copies"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 3,
+     "P": 4,
+     "S": 15.75,
+     "failure_modes": [
+      "copy cost",
+      "CPU grid copy stale"
+     ],
+     "built": false
+    }
+   ],
+   "module_score": 123.13,
+   "papers": 9,
+   "paper_sections_written": 0,
+   "engineering_credit": 35.09,
+   "built_fraction": 0.0,
+   "hardest": "Gas beside liquid: sealed blobs listed for the liquid solve, background pressure per blob with equalise, held and coupled cases",
+   "summary": "Low-Mach gas on the shared grid with three stored scalars, burn, lift, background pressure per blob and a second pressure solve, coupled to liquid both ways (sealed blobs solved in the liquid solve, other gas one step late). Design and plan (31 tasks) are written, nothing is built.",
+   "design_written": true,
+   "plan_written": true
+  },
+  {
+   "id": "15",
+   "name": "sand",
+   "functions": [
+    {
+     "name": "Sand kind wiring into the materials route",
+     "class": "Structure",
+     "components": [
+      "materials"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 1,
+     "P": 1,
+     "S": 1.0,
+     "failure_modes": [
+      "enum counts out of sync"
+     ],
+     "built": false
+    },
+    {
+     "name": "Drucker-Prager return in Hencky strain",
+     "class": "Convert",
+     "components": [
+      "particles"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 3,
+     "P": 1,
+     "S": 3.0,
+     "failure_modes": [
+      "division at cone tip",
+      "case misclassified near cone"
+     ],
+     "built": false
+    },
+    {
+     "name": "Sand sound speed bound",
+     "class": "Regulate",
+     "components": [
+      "step"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 3,
+     "P": 1,
+     "S": 3.0,
+     "failure_modes": [
+      "kMaterialUnstable"
+     ],
+     "built": false
+    },
+    {
+     "name": "Deformation split at a hit with friction-response derivative (any normal, moving solid)",
+     "class": "Convert",
+     "components": [
+      "contact",
+      "particles"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 4,
+     "P": 2,
+     "S": 13.125,
+     "failure_modes": [
+      "second hit ignored",
+      "stick/slip threshold flips"
+     ],
+     "built": false
+    },
+    {
+     "name": "Faces kParticlesOnly, support rule, travel share",
+     "class": "Regulate",
+     "components": [
+      "solids",
+      "transfer"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 1.25,
+     "failure_modes": [
+      "approach speed lost on faces"
+     ],
+     "built": false
+    },
+    {
+     "name": "Eight-step settling creep diagnosis",
+     "class": "Signal",
+     "components": [
+      "tests",
+      "step"
+     ],
+     "C": 4,
+     "K": 5,
+     "F": 5,
+     "P": 2,
+     "S": 30.0,
+     "failure_modes": [
+      "creep cause not found",
+      "time-step and grid-shift sensitivity",
+      "owner decision needed"
+     ],
+     "built": false
+    },
+    {
+     "name": "Sand reference scene, preset and additions to step, I/O, render, add-on",
+     "class": "Structure",
+     "components": [
+      "scene file",
+      "add-on UI"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 2,
+     "P": 3,
+     "S": 5.625,
+     "failure_modes": [
+      "Blender preset mismatch"
+     ],
+     "built": false
+    },
+    {
+     "name": "GPU instantiation of sand per-particle functions",
+     "class": "Structure",
+     "components": [
+      "GPU"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 1,
+     "P": 2,
+     "S": 1.25,
+     "failure_modes": [
+      "CPU-GPU case mismatch at cone"
+     ],
+     "built": false
+    }
+   ],
+   "module_score": 58.25,
+   "papers": 3,
+   "paper_sections_written": 0,
+   "engineering_credit": 11.36,
+   "built_fraction": 0.0,
+   "hardest": "Eight-step diagnosis of the settling creep: no paper or prior run establishes the cause",
+   "summary": "Sand as one more material kind (Drucker-Prager return in Hencky strain, sound bound, deformation split at a hit with friction-response derivative) plus an eight-rung diagnosis of the heap's settling creep. Design and plan (34 tasks) are written, nothing is built; the creep diagnosis is genuine research.",
+   "design_written": true,
+   "plan_written": true
+  }
+ ]
+}

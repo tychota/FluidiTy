@@ -1,0 +1,1376 @@
+{
+ "convention": "built_equiv counts 'yes' fully and 'partly' as half; all GPU code compiled, never run; particles Tasks 1-13 built, Task 14 not.",
+ "totals": {
+  "components": {
+   "count": 40,
+   "total": 2154.19,
+   "built_yes": 632.95,
+   "partly": 93.62,
+   "built_equiv": 679.76,
+   "left": 1474.43,
+   "n_yes": 14,
+   "n_partly": 2,
+   "n_no": 24
+  },
+  "failure_modes": {
+   "count": 50,
+   "total": 1057.5,
+   "built_yes": 138.0,
+   "partly": 405.0,
+   "built_equiv": 340.5,
+   "left": 717.0,
+   "n_yes": 8,
+   "n_partly": 18,
+   "n_no": 24
+  }
+ },
+ "components": [
+  {
+   "name": "Loaded batch pieces (WriteBatch/ReadBatch: block runs, particle groups, rebinding, write-back)",
+   "kind": "data",
+   "modules": [
+    "batches",
+    "step",
+    "particles",
+    "pressure",
+    "viscosity",
+    "gas",
+    "render"
+   ],
+   "built": "no",
+   "G": 5,
+   "A": 4,
+   "R": 5,
+   "Perf": 5,
+   "score": 120.0,
+   "why": "Border blocks never written back; copy volume may make batched steps several times slower."
+  },
+  {
+   "name": "Batched out-of-core solve sweeps and per-try cut by bisection (SolveBatches, sums across batches)",
+   "kind": "algo",
+   "modules": [
+    "batches",
+    "pressure",
+    "viscosity",
+    "gas"
+   ],
+   "built": "no",
+   "G": 4,
+   "A": 5,
+   "R": 5,
+   "Perf": 5,
+   "score": 120.0,
+   "why": "One-piece result for every cut; 60 iterations x sweeps of copies; border ~12x range."
+  },
+  {
+   "name": "Face-owned sums for particle-to-grid (per-face gather in fixed block order, same-side weights)",
+   "kind": "algo",
+   "modules": [
+    "transfer",
+    "materials internal force",
+    "solids"
+   ],
+   "built": "no",
+   "G": 4,
+   "A": 5,
+   "R": 4,
+   "Perf": 5,
+   "score": 105.0,
+   "why": "No atomics: each face gathers from groups; must be < 2x GridToParticles or the scheme changes; 4.7 kB stack."
+  },
+  {
+   "name": "Pressure ladder levels and multigrid sweeps on mixed sizes (size-level merges, rung by block, direct-solve room)",
+   "kind": "data",
+   "modules": [
+    "pressure",
+    "viscosity (outer)",
+    "gas"
+   ],
+   "built": "no",
+   "G": 5,
+   "A": 4,
+   "R": 4,
+   "Perf": 5,
+   "score": 105.0,
+   "why": "Rungs in GPU memory; preconditioner SPD with sealed blobs; direct-solve room may run out."
+  },
+  {
+   "name": "Parallel grid build: key, stable sort, mark, prefix sum, scatter, byte-equal to the CPU builder",
+   "kind": "algo",
+   "modules": [
+    "grid",
+    "step ChooseActiveCells",
+    "cell resize"
+   ],
+   "built": "yes",
+   "G": 4,
+   "A": 5,
+   "R": 4,
+   "Perf": 4,
+   "score": 91.88,
+   "why": "Byte-for-byte equal to the CPU build, first failure equal across processors, no thread reads another's write. GPU half compiled, never run."
+  },
+  {
+   "name": "Compaction and placement for split/merge (AdjustParticleCount: cascades to smallest level, chunks of eight, prefix-sum places)",
+   "kind": "algo",
+   "modules": [
+    "particles",
+    "cell resize",
+    "step"
+   ],
+   "built": "no",
+   "G": 4,
+   "A": 5,
+   "R": 4,
+   "Perf": 4,
+   "score": 91.88,
+   "why": "8^k descendants per thread, same ids on CPU, GPU and any range cut, waiting and lone particles."
+  },
+  {
+   "name": "Cell block ranges, border blocks (forward marking CPU/GPU) and stacked borders",
+   "kind": "data",
+   "modules": [
+    "grid",
+    "cell resize and batches",
+    "transfer",
+    "pressure",
+    "viscosity"
+   ],
+   "built": "yes",
+   "G": 4,
+   "A": 4,
+   "R": 5,
+   "Perf": 4,
+   "score": 87.5,
+   "why": "A border too thin makes piece readers silently answer none; 3.6 kB stack, 199 MB driver stack. GPU half compiled, never run."
+  },
+  {
+   "name": "Contact move kernel (swept first hit, slide, settle) under register and stack pressure",
+   "kind": "kernel",
+   "modules": [
+    "contact",
+    "step MoveParticles"
+   ],
+   "built": "yes",
+   "G": 4,
+   "A": 3,
+   "R": 5,
+   "Perf": 5,
+   "score": 80.0,
+   "why": "255 registers, 12.8 kB stack per thread, 707 MB driver stack; divergent paths; compiled, never run."
+  },
+  {
+   "name": "Mesh contact traversal kernel (grown triangle as seven convex pieces, no-miss under rounding)",
+   "kind": "kernel",
+   "modules": [
+    "mesh solids",
+    "contact"
+   ],
+   "built": "no",
+   "G": 3,
+   "A": 4,
+   "R": 5,
+   "Perf": 5,
+   "score": 80.0,
+   "why": "No path may slip between pieces; divergent threads near meshes; exact rational oracle."
+  },
+  {
+   "name": "Viscous sample storage (by-block order, by-face grouping, sqrt(dt W)) and two-pass gathers",
+   "kind": "data",
+   "modules": [
+    "viscosity"
+   ],
+   "built": "no",
+   "G": 4,
+   "A": 4,
+   "R": 4,
+   "Perf": 4,
+   "score": 76.56,
+   "why": "Gather not scatter; layout must be deterministic; about 0.9 GB for the syrup scene."
+  },
+  {
+   "name": "CG solve with fixed-order dot products, sealed mean removal, restarts, many-block GPU",
+   "kind": "algo",
+   "modules": [
+    "pressure",
+    "viscosity inner",
+    "gas"
+   ],
+   "built": "no",
+   "G": 3,
+   "A": 5,
+   "R": 4,
+   "Perf": 4,
+   "score": 73.5,
+   "why": "No atomic reductions; one-thread phases; false acceptance from running residual."
+  },
+  {
+   "name": "cell_begin / group_begin grouping indexes (by block, cell place, id)",
+   "kind": "data",
+   "modules": [
+    "particles",
+    "transfer",
+    "pressure (distance)",
+    "contact",
+    "batches"
+   ],
+   "built": "partly",
+   "G": 4,
+   "A": 4,
+   "R": 3,
+   "Perf": 4,
+   "score": 65.62,
+   "why": "CPU grouping built; GPU grouping (radix + prefix sum, lowest failing id) not built."
+  },
+  {
+   "name": "ResizeMap and remap tables (old index per new cell and face; inner face flows on a spanning tree)",
+   "kind": "data",
+   "modules": [
+    "cell resize",
+    "particles",
+    "gas",
+    "pressure"
+   ],
+   "built": "no",
+   "G": 4,
+   "A": 4,
+   "R": 4,
+   "Perf": 3,
+   "score": 65.62,
+   "why": "Built from a stale CPU copy in batched GPU runs; merged flows summed in one order."
+  },
+  {
+   "name": "Sparse mixed-size block grid and its tables (ids, blocks, neighbour tables, face pieces, corners, states, face kinds)",
+   "kind": "data",
+   "modules": [
+    "grid",
+    "every grid reader: transfer, pressure, viscosity, solids, gas, cell resize, render"
+   ],
+   "built": "yes",
+   "G": 5,
+   "A": 3,
+   "R": 4,
+   "Perf": 3,
+   "score": 63.0,
+   "why": "240 face places per block, signed integer addressing, face piece stored once at size steps; 32-bit face index caps blocks at 17,895,697. GPU half compiled, never run."
+  },
+  {
+   "name": "Deterministic connected labels (propagation, pointer jumping, join across batches)",
+   "kind": "algo",
+   "modules": [
+    "pressure air pockets",
+    "gas blobs",
+    "render blobs",
+    "solids open-to-sky"
+   ],
+   "built": "no",
+   "G": 3,
+   "A": 5,
+   "R": 4,
+   "Perf": 3,
+   "score": 63.0,
+   "why": "Schedule-independent labels; long blobs converge slowly; join across batches."
+  },
+  {
+   "name": "Mesh box tree (Morton order, neighbours, angle-weighted pseudo-normals) and mesh buffers",
+   "kind": "data",
+   "modules": [
+    "mesh solids",
+    "contact",
+    "solids coverage",
+    "pressure clip"
+   ],
+   "built": "no",
+   "G": 4,
+   "A": 3,
+   "R": 4,
+   "Perf": 4,
+   "score": 61.25,
+   "why": "Built once on CPU; must fit GPU with 96 B extra stack per search."
+  },
+  {
+   "name": "Motion-sample lattice (sparse lattice blocks near the surface) and GPU step recorder",
+   "kind": "data",
+   "modules": [
+    "render"
+   ],
+   "built": "no",
+   "G": 4,
+   "A": 3,
+   "R": 4,
+   "Perf": 4,
+   "score": 61.25,
+   "why": "Border narrower than neighbour reach differs per batch; buffers compete with the solver."
+  },
+  {
+   "name": "Pressure equation storage (connections, blob rows, rank-m guided solid term, Schur elimination of sealed gas)",
+   "kind": "data",
+   "modules": [
+    "pressure",
+    "viscosity",
+    "gas",
+    "solids"
+   ],
+   "built": "no",
+   "G": 4,
+   "A": 3,
+   "R": 5,
+   "Perf": 3,
+   "score": 60.0,
+   "why": "Must stay SPD; elimination not proven; column dependence gives zero pivot."
+  },
+  {
+   "name": "Stable radix order, grouping by destination, exclusive prefix sum",
+   "kind": "algo",
+   "modules": [
+    "base",
+    "grid",
+    "particles",
+    "pressure labels",
+    "render"
+   ],
+   "built": "yes",
+   "G": 3,
+   "A": 4,
+   "R": 4,
+   "Perf": 3,
+   "score": 52.5,
+   "why": "Toolkit sort not documented stable, so own radix; uint32 prefix totals. GPU half compiled, never run."
+  },
+  {
+   "name": "Nearby-face weight tables across size changes (integer candidates, scaled weights, mean, spread, Cholesky; face form)",
+   "kind": "data",
+   "modules": [
+    "grid",
+    "transfer",
+    "viscosity",
+    "render"
+   ],
+   "built": "yes",
+   "G": 3,
+   "A": 3,
+   "R": 4,
+   "Perf": 4,
+   "score": 49.0,
+   "why": "Bound kMaxNearbyFaces proven 212 (was 76); 3.4 kB GPU stack per thread; ill-conditioned spread."
+  },
+  {
+   "name": "Surface field, safe mesh by six tetrahedra, mesh moving and per-blob frame strategy",
+   "kind": "algo",
+   "modules": [
+    "render"
+   ],
+   "built": "no",
+   "G": 3,
+   "A": 3,
+   "R": 4,
+   "Perf": 4,
+   "score": 49.0,
+   "why": "Edge-key sharing across blocks; O(n^2) crossing sweep; pull-back fails in fast flow."
+  },
+  {
+   "name": "Step try frame across modules (StepArray placement, byte-exact reject, fallible commit, unusable marking)",
+   "kind": "data",
+   "modules": [
+    "step",
+    "every module"
+   ],
+   "built": "no",
+   "G": 4,
+   "A": 2,
+   "R": 5,
+   "Perf": 3,
+   "score": 45.0,
+   "why": "Partial commit must mark the simulation unusable; grid storage taken back on reject."
+  },
+  {
+   "name": "Depth-below-surface fixed point and per-cell size decision (two-part pass, hysteresis)",
+   "kind": "algo",
+   "modules": [
+    "cell resize"
+   ],
+   "built": "no",
+   "G": 3,
+   "A": 4,
+   "R": 4,
+   "Perf": 2,
+   "score": 43.75,
+   "why": "Part 2 before part 1 on every range gives cut-dependent bytes; flicker."
+  },
+  {
+   "name": "Grid-to-particle gathers (velocity, fitted and exact change) and filled-face QR fits",
+   "kind": "algo",
+   "modules": [
+    "transfer"
+   ],
+   "built": "no",
+   "G": 3,
+   "A": 3,
+   "R": 4,
+   "Perf": 3,
+   "score": 42.0,
+   "why": "Rank loss copied silently from the nearest face; spread not invertible near walls."
+  },
+  {
+   "name": "Liquid distance field from particles (radius per level, 27-block search, corner values across pieces)",
+   "kind": "algo",
+   "modules": [
+    "pressure",
+    "solids coverage",
+    "render"
+   ],
+   "built": "no",
+   "G": 3,
+   "A": 3,
+   "R": 4,
+   "Perf": 3,
+   "score": 42.0,
+   "why": "27-block reach misses particles across size changes."
+  },
+  {
+   "name": "Fixed-order tree sums without atomics (TreeSum, layered sums)",
+   "kind": "algo",
+   "modules": [
+    "base",
+    "particles amounts",
+    "transfer",
+    "solids",
+    "pressure CG",
+    "render"
+   ],
+   "built": "yes",
+   "G": 2,
+   "A": 5,
+   "R": 3,
+   "Perf": 3,
+   "score": 40.5,
+   "why": "Same bits whatever thread count, padding by count not buffer size. GPU half compiled, never run."
+  },
+  {
+   "name": "Grid pieces (translated neighbours, outside pieces), grid buffers, lent builder buffers, value binding",
+   "kind": "data",
+   "modules": [
+    "grid",
+    "batches",
+    "every stage that reads a piece"
+   ],
+   "built": "yes",
+   "G": 4,
+   "A": 2,
+   "R": 4,
+   "Perf": 3,
+   "score": 39.38,
+   "why": "Version check must stop a stale binding; builder buffers must not move while lent."
+  },
+  {
+   "name": "GPU math with bit-identical CPU/GPU results and the CheckCanRunOn self-check",
+   "kind": "algo",
+   "modules": [
+    "base",
+    "every GPU half"
+   ],
+   "built": "yes",
+   "G": 2,
+   "A": 4,
+   "R": 4,
+   "Perf": 2,
+   "score": 32.81,
+   "why": "No FMA contraction, own Rodrigues; compiled, never run."
+  },
+  {
+   "name": "Two-buffer particle try with per-block written marks, swap on commit",
+   "kind": "data",
+   "modules": [
+    "particles",
+    "step",
+    "batches"
+   ],
+   "built": "yes",
+   "G": 3,
+   "A": 2,
+   "R": 5,
+   "Perf": 2,
+   "score": 30.0,
+   "why": "Write pointer must never reach committed values; arrays written for some blocks only show the newest value per block."
+  },
+  {
+   "name": "Snapshots and saved state (exact grouping, every module's committed state)",
+   "kind": "data",
+   "modules": [
+    "particles",
+    "step",
+    "io",
+    "render"
+   ],
+   "built": "no",
+   "G": 3,
+   "A": 2,
+   "R": 5,
+   "Perf": 2,
+   "score": 30.0,
+   "why": "Any missing value makes a resumed run drift frames later."
+  },
+  {
+   "name": "Memory estimate rows and a run plan whose budget equals the allocation",
+   "kind": "data",
+   "modules": [
+    "base",
+    "grid",
+    "particles",
+    "step",
+    "batches",
+    "io",
+    "render"
+   ],
+   "built": "partly",
+   "G": 3,
+   "A": 1,
+   "R": 4,
+   "Perf": 5,
+   "score": 28.0,
+   "why": "Rows built for base, grid, particles; step RunPlan, BatchPlan and planned cost not built; driver-stack floor unknown on hardware."
+  },
+  {
+   "name": "Gas amounts per cell (try/commit), markers and blob background pressures",
+   "kind": "data",
+   "modules": [
+    "gas",
+    "pressure"
+   ],
+   "built": "no",
+   "G": 3,
+   "A": 2,
+   "R": 4,
+   "Perf": 2,
+   "score": 26.25,
+   "why": "Try leaking into commit; mass across moving geometry."
+  },
+  {
+   "name": "Buffers and RunMemory (one reserved block per processor, 256-byte pieces, slices, locked memory)",
+   "kind": "data",
+   "modules": [
+    "base",
+    "every module"
+   ],
+   "built": "yes",
+   "G": 3,
+   "A": 1,
+   "R": 4,
+   "Perf": 3,
+   "score": 21.0,
+   "why": "Pieces never freed alone; free GPU memory read after context creation. GPU half compiled, never run."
+  },
+  {
+   "name": "Cell and face clipping by six tetrahedra (filled/air/open volumes, open areas)",
+   "kind": "algo",
+   "modules": [
+    "pressure",
+    "viscosity",
+    "solids"
+   ],
+   "built": "no",
+   "G": 2,
+   "A": 2,
+   "R": 4,
+   "Perf": 2,
+   "score": 19.69,
+   "why": "Big face must equal the sum of its pieces or liquid leaks."
+  },
+  {
+   "name": "Grid value snapshots (before forces, after pressure) and per-set transfer arrays",
+   "kind": "data",
+   "modules": [
+    "transfer",
+    "pressure",
+    "viscosity",
+    "gas",
+    "render"
+   ],
+   "built": "no",
+   "G": 3,
+   "A": 1,
+   "R": 3,
+   "Perf": 3,
+   "score": 18.0,
+   "why": "Solved-only rule; values bound to a grid version."
+  },
+  {
+   "name": "Analytic solid array per try with left-out mask (64 bits) and reaction records",
+   "kind": "data",
+   "modules": [
+    "contact",
+    "solids",
+    "step"
+   ],
+   "built": "yes",
+   "G": 2,
+   "A": 2,
+   "R": 3,
+   "Perf": 2,
+   "score": 16.88,
+   "why": "Only first 64 solids can be left out; time and try tags guard staleness (solids side not built)."
+  },
+  {
+   "name": "Third-party output libraries (OpenUSD static, Alembic, OpenVDB, oneTBB)",
+   "kind": "data",
+   "modules": [
+    "render",
+    "io",
+    "add-on"
+   ],
+   "built": "no",
+   "G": 2,
+   "A": 1,
+   "R": 3,
+   "Perf": 4,
+   "score": 15.75,
+   "why": "Static OpenUSD plugin resources; dependency conflicts; binary size."
+  },
+  {
+   "name": "Per-material particle arrays with stable ids, ingredients, limits, memory estimate",
+   "kind": "data",
+   "modules": [
+    "particles",
+    "transfer",
+    "materials",
+    "contact",
+    "step",
+    "io"
+   ],
+   "built": "yes",
+   "G": 3,
+   "A": 1,
+   "R": 3,
+   "Perf": 2,
+   "score": 15.0,
+   "why": "SoA arrays per material, saturating counts, ApplyParticleLimits copy on raise."
+  },
+  {
+   "name": "Particle removal compaction with reasons and amounts (Task 13)",
+   "kind": "algo",
+   "modules": [
+    "particles",
+    "step (open sides, open sea)"
+   ],
+   "built": "yes",
+   "G": 2,
+   "A": 2,
+   "R": 3,
+   "Perf": 1,
+   "score": 13.5,
+   "why": "Approved on its branch; stable compaction keeps order."
+  },
+  {
+   "name": "Run folder, array file format, append-only file list, output queue",
+   "kind": "data",
+   "modules": [
+    "io",
+    "render",
+    "add-on"
+   ],
+   "built": "no",
+   "G": 2,
+   "A": 1,
+   "R": 4,
+   "Perf": 2,
+   "score": 13.12,
+   "why": "Torn last entry, uninitialised padding, rename semantics on Windows."
+  }
+ ],
+ "failure_modes": [
+  {
+   "name": "A block or batch cut that changes sums",
+   "modules": [
+    "base",
+    "grid",
+    "particles",
+    "transfer",
+    "pressure",
+    "viscosity",
+    "batches",
+    "render"
+   ],
+   "handling": "prevented",
+   "D": 5,
+   "E": 5,
+   "built": "partly",
+   "score": 45.0,
+   "note": "Fixed-order tree sums, face-owned gathers, stacked borders, BatchedEqualsOnePiece tests; base and grid built, the consumers not."
+  },
+  {
+   "name": "A mesh first hit slipping between the pieces of a grown triangle",
+   "modules": [
+    "mesh solids"
+   ],
+   "handling": "prevented",
+   "D": 5,
+   "E": 4,
+   "built": "no",
+   "score": 37.5,
+   "note": "Seven convex pieces with shared rounding rule, exact rational test reference."
+  },
+  {
+   "name": "Different bytes on CPU and GPU, or between two GPU runs",
+   "modules": [
+    "base",
+    "contact",
+    "grid",
+    "particles",
+    "all GPU halves"
+   ],
+   "handling": "prevented",
+   "D": 5,
+   "E": 4,
+   "built": "partly",
+   "score": 37.5,
+   "note": "Bit-identical math, self-check, lowest-id failure; every GPU half compiled, never run."
+  },
+  {
+   "name": "A collision in a corner or wedge between several solids",
+   "modules": [
+    "contact",
+    "mesh solids"
+   ],
+   "handling": "accepted",
+   "D": 5,
+   "E": 3,
+   "built": "yes",
+   "score": 30.0,
+   "note": "Wedge solver and rest gap; known limits: false kStartsInNarrowGap at cusps, kTooManyHits in necks, array order moves position by an ulp."
+  },
+  {
+   "name": "A capacity limit hit mid-run (raise limits byte-identically)",
+   "modules": [
+    "step",
+    "particles",
+    "grid",
+    "batches",
+    "io"
+   ],
+   "handling": "rejected",
+   "D": 4,
+   "E": 4,
+   "built": "partly",
+   "score": 30.0,
+   "note": "kRaiseLimits, ApplyLimits with old+new block under allowed bytes; no result depends on capacity. ApplyParticleLimits built; ApplyLimits not."
+  },
+  {
+   "name": "A solve that does not converge (syrup, stiff viscosity, batched sweeps)",
+   "modules": [
+    "viscosity",
+    "pressure",
+    "gas",
+    "batches"
+   ],
+   "handling": "open",
+   "D": 5,
+   "E": 3,
+   "built": "no",
+   "score": 30.0,
+   "note": "kVelocitySolveDidNotConverge / kPressureSolveDidNotConverge reject; batched syrup needs hundreds to thousands of sweeps (impractical runtime)."
+  },
+  {
+   "name": "Added-mass instability of light solids and blocking materials",
+   "modules": [
+    "pressure",
+    "solids",
+    "viscosity",
+    "materials"
+   ],
+   "handling": "prevented",
+   "D": 5,
+   "E": 3,
+   "built": "no",
+   "score": 30.0,
+   "note": "In-solve coupling (A18, A26, A27) with write-back; elimination not proven in Lean."
+  },
+  {
+   "name": "Sand settling creep",
+   "modules": [
+    "sand",
+    "materials"
+   ],
+   "handling": "accepted",
+   "D": 5,
+   "E": 3,
+   "built": "no",
+   "score": 30.0,
+   "note": "kSandSettlingCreep known limit; eight-step diagnosis, cause unknown."
+  },
+  {
+   "name": "An unsafe render mesh or lost surface ids in fast flow",
+   "modules": [
+    "render"
+   ],
+   "handling": "rejected",
+   "D": 4,
+   "E": 4,
+   "built": "no",
+   "score": 30.0,
+   "note": "Checks reject, whole-mesh fallback; pull-back fails often in splashes (silent quality loss)."
+  },
+  {
+   "name": "A plate seen from the wrong side / two sides at one face",
+   "modules": [
+    "contact",
+    "transfer",
+    "pressure",
+    "solids"
+   ],
+   "handling": "prevented",
+   "D": 4,
+   "E": 3,
+   "built": "partly",
+   "score": 24.0,
+   "note": "Plate side rule in contact built; capability kThinSolidInsideOneCell and kMoreThanOnePlateNearAFace (kMaxSidesAtFace=2) not built."
+  },
+  {
+   "name": "A solid thinner than the tolerance or a cell (leak through)",
+   "modules": [
+    "contact",
+    "mesh solids",
+    "pressure",
+    "grid"
+   ],
+   "handling": "rejected",
+   "D": 4,
+   "E": 3,
+   "built": "partly",
+   "score": 24.0,
+   "note": "kSolidTooThin built for analytic solids; mesh thin parts are a known limit (A94), measured not bounded; kCellSplitBySolid not built."
+  },
+  {
+   "name": "Dense meshes and sharp grooves (16-hit rest, grooves under 32.8 deg)",
+   "modules": [
+    "mesh solids"
+   ],
+   "handling": "accepted",
+   "D": 4,
+   "E": 3,
+   "built": "no",
+   "score": 24.0,
+   "note": "Rest after 16 mesh hits loses travel silently; sharp grooves end in kEndsTooCloseToSolid."
+  },
+  {
+   "name": "A resize cascade or flicker (split/merge repeat)",
+   "modules": [
+    "cell resize",
+    "particles"
+   ],
+   "handling": "open",
+   "D": 4,
+   "E": 3,
+   "built": "no",
+   "score": 24.0,
+   "note": "Merge hysteresis and wait counters; thresholds are starting values, not calibrated."
+  },
+  {
+   "name": "A border one layer too thin (silently wrong values)",
+   "modules": [
+    "grid",
+    "batches",
+    "render"
+   ],
+   "handling": "open",
+   "D": 4,
+   "E": 3,
+   "built": "partly",
+   "score": 24.0,
+   "note": "Grid border marking built; a too-small border list is not detected (readers answer none)."
+  },
+  {
+   "name": "GPU register, stack or driver-stack exhaustion",
+   "modules": [
+    "contact",
+    "grid",
+    "mesh solids",
+    "transfer",
+    "render"
+   ],
+   "handling": "open",
+   "D": 4,
+   "E": 3,
+   "built": "partly",
+   "score": 24.0,
+   "note": "Contact 255 regs / 12.8 kB stack; grid 3.6 kB; mesh +96 B; transfer 4.7 kB; driver-stack floor unknown on hardware."
+  },
+  {
+   "name": "Air pocket fate unknown, vent read as wall",
+   "modules": [
+    "pressure",
+    "solids",
+    "gas"
+   ],
+   "handling": "rejected",
+   "D": 4,
+   "E": 3,
+   "built": "no",
+   "score": 24.0,
+   "note": "kAirPocketFateUnknown aborts the try; open-to-sky flood over block boxes."
+  },
+  {
+   "name": "Particles piling up beyond eight per cell, waiting or lone groups persisting",
+   "modules": [
+    "particles",
+    "cell resize"
+   ],
+   "handling": "open",
+   "D": 4,
+   "E": 3,
+   "built": "no",
+   "score": 24.0,
+   "note": "AdjustParticleCount chunks and waits; unbounded accumulation named as a risk."
+  },
+  {
+   "name": "A material instability (sound speed, low-mass faces, J <= 0)",
+   "modules": [
+    "materials",
+    "sand"
+   ],
+   "handling": "rejected",
+   "D": 4,
+   "E": 3,
+   "built": "no",
+   "score": 24.0,
+   "note": "kMaterialUnstable / kStepTooLong; support rule with omitted-impulse budget replaces the force floor."
+  },
+  {
+   "name": "A plan that fits but runs out of memory (estimate not equal to allocation)",
+   "modules": [
+    "step",
+    "batches",
+    "io",
+    "every module estimate"
+   ],
+   "handling": "prevented",
+   "D": 4,
+   "E": 3,
+   "built": "partly",
+   "score": 24.0,
+   "note": "Estimate rows exact by construction (RunMemory exactness tests); planner not built."
+  },
+  {
+   "name": "A resumed run that differs",
+   "modules": [
+    "io",
+    "step",
+    "particles",
+    "every module saved state",
+    "render"
+   ],
+   "handling": "prevented",
+   "D": 4,
+   "E": 3,
+   "built": "no",
+   "score": 24.0,
+   "note": "Fingerprints and the continuing rule; byte-exact snapshot of every committed value."
+  },
+  {
+   "name": "Batched copy cost that dominates (performance failure)",
+   "modules": [
+    "batches",
+    "pressure",
+    "viscosity",
+    "gas"
+   ],
+   "handling": "open",
+   "D": 4,
+   "E": 3,
+   "built": "no",
+   "score": 24.0,
+   "note": "Copy time 60 iterations x sweeps; may force redesign after measurement."
+  },
+  {
+   "name": "A particle fast enough to cross several cells in a step",
+   "modules": [
+    "step",
+    "particles",
+    "contact",
+    "materials"
+   ],
+   "handling": "rejected",
+   "D": 3,
+   "E": 4,
+   "built": "partly",
+   "score": 22.5,
+   "note": "Travel limit (half a cell, per particle width) estimated from committed values, checked on the try, kShortenStep; contact refuses far out-of-domain paths. Step not built."
+  },
+  {
+   "name": "Coupled viscous unknowns derived wrongly",
+   "modules": [
+    "viscosity",
+    "solids",
+    "gas"
+   ],
+   "handling": "open",
+   "D": 5,
+   "E": 2,
+   "built": "no",
+   "score": 22.5,
+   "note": "Derivation still under independent review (reconcile item 23)."
+  },
+  {
+   "name": "Mass loss in split/merge or resize",
+   "modules": [
+    "particles",
+    "cell resize",
+    "gas"
+   ],
+   "handling": "prevented",
+   "D": 3,
+   "E": 4,
+   "built": "partly",
+   "score": 22.5,
+   "note": "Formulas keep mass exactly (built); ComputeAmounts and the conservation check (Task 14, resize) not built."
+  },
+  {
+   "name": "Rounding near cell sides (containing cell, grouping, touching rule)",
+   "modules": [
+    "grid",
+    "particles",
+    "contact"
+   ],
+   "handling": "prevented",
+   "D": 3,
+   "E": 4,
+   "built": "yes",
+   "score": 22.5,
+   "note": "Integer addressing and tie rules; contact touching rule and rim-edge fix."
+  },
+  {
+   "name": "Grid-only region at a band edge (not in the first version)",
+   "modules": [
+    "cell resize",
+    "transfer"
+   ],
+   "handling": "accepted",
+   "D": 5,
+   "E": 2,
+   "built": "no",
+   "score": 22.5,
+   "note": "Excluded (A64); blend at the band edge unstable (Ferstl 2016), energy loss on coarse cells."
+  },
+  {
+   "name": "A particle squeezed between a moving and a fixed solid",
+   "modules": [
+    "contact",
+    "solids"
+   ],
+   "handling": "rejected",
+   "D": 4,
+   "E": 2,
+   "built": "yes",
+   "score": 18.0,
+   "note": "kSqueezedBetweenSolids under 0.8953 deg (one face) or 1.7906 deg (two); met at step start, no shorter step cures it, so the run stops."
+  },
+  {
+   "name": "A turning solid close call (slow approach, flush turning boxes, carry off a face)",
+   "modules": [
+    "contact",
+    "mesh solids"
+   ],
+   "handling": "rejected",
+   "D": 4,
+   "E": 2,
+   "built": "yes",
+   "score": 18.0,
+   "note": "kSlowApproachToTurningSolid after 128 advances; kTurningSolidNearOtherSolid at flush seams; third-order drift accepted."
+  },
+  {
+   "name": "A cell size that cannot be met (domain too large, size-step rule, slab limit)",
+   "modules": [
+    "grid",
+    "step",
+    "cell resize",
+    "batches"
+   ],
+   "handling": "rejected",
+   "D": 3,
+   "E": 3,
+   "built": "partly",
+   "score": 18.0,
+   "note": "kDomainTooLargeForSmallestCell / kDoesNotFit; shared cell size rule built; new-cell size-step facts measured, not proven; 10x5 m pool needs ~152 GB slab."
+  },
+  {
+   "name": "A solve accepted falsely or nondeterministic (running residual, reductions)",
+   "modules": [
+    "pressure",
+    "viscosity"
+   ],
+   "handling": "prevented",
+   "D": 3,
+   "E": 3,
+   "built": "no",
+   "score": 18.0,
+   "note": "Independent check on velocity with one stop rule, true-error recheck, fixed-order dot products."
+  },
+  {
+   "name": "A liquid leak at a size step (big face not equal to sum of pieces)",
+   "modules": [
+    "grid",
+    "pressure",
+    "transfer"
+   ],
+   "handling": "prevented",
+   "D": 3,
+   "E": 3,
+   "built": "partly",
+   "score": 18.0,
+   "note": "Face pieces stored once (grid built); clip and equation build not built."
+  },
+  {
+   "name": "Sealed gas blobs joining or splitting, background pressure out of range",
+   "modules": [
+    "gas",
+    "pressure"
+   ],
+   "handling": "rejected",
+   "D": 4,
+   "E": 2,
+   "built": "no",
+   "score": 18.0,
+   "note": "kBackgroundPressureOutOfRange; equalise on join; rates must agree with the liquid solve."
+  },
+  {
+   "name": "A merge that adds energy",
+   "modules": [
+    "particles"
+   ],
+   "handling": "prevented",
+   "D": 3,
+   "E": 3,
+   "built": "yes",
+   "score": 18.0,
+   "note": "Positive-gap merge; Lean proof built."
+  },
+  {
+   "name": "Memory exhaustion mid-run",
+   "modules": [
+    "base",
+    "step",
+    "io"
+   ],
+   "handling": "rejected",
+   "D": 3,
+   "E": 3,
+   "built": "partly",
+   "score": 18.0,
+   "note": "One reserved block per processor up front; kOutOfMemory at raise only. RunMemory built."
+  },
+  {
+   "name": "A partial commit or reject that leaves the state changed",
+   "modules": [
+    "step",
+    "particles",
+    "grid",
+    "gas"
+   ],
+   "handling": "prevented",
+   "D": 4,
+   "E": 2,
+   "built": "partly",
+   "score": 18.0,
+   "note": "Two buffers and swaps (particles built); fallible CommitTry marks unusable (step not built)."
+  },
+  {
+   "name": "First failure differs between processors or cuts",
+   "modules": [
+    "all modules",
+    "step"
+   ],
+   "handling": "prevented",
+   "D": 3,
+   "E": 3,
+   "built": "partly",
+   "score": 18.0,
+   "note": "Lowest id / first by stage then index; built in contact, grid, particles."
+  },
+  {
+   "name": "A library or Blender version change",
+   "modules": [
+    "io",
+    "render",
+    "add-on"
+   ],
+   "handling": "accepted",
+   "D": 3,
+   "E": 3,
+   "built": "no",
+   "score": 18.0,
+   "note": "Blender 5.3 only (A48), witness tests choose USD vs Alembic; static OpenUSD."
+  },
+  {
+   "name": "Two liquids that do not mix blended or with spurious jumps",
+   "modules": [
+    "pressure",
+    "render"
+   ],
+   "handling": "accepted",
+   "D": 4,
+   "E": 2,
+   "built": "no",
+   "score": 18.0,
+   "note": "kLiquidsThatDoNotMixAreBlended until the sharp boundary exists; sign flips on thin layers."
+  },
+  {
+   "name": "A particle leaving through an open side",
+   "modules": [
+    "step",
+    "particles",
+    "contact"
+   ],
+   "handling": "prevented",
+   "D": 2,
+   "E": 4,
+   "built": "partly",
+   "score": 15.0,
+   "note": "Step removes particles beyond open sides before they travel far; RemoveParticles with reasons built (Task 13); contact kBadInput if not."
+  },
+  {
+   "name": "Friction between solids that move differently",
+   "modules": [
+    "contact",
+    "solids"
+   ],
+   "handling": "accepted",
+   "D": 3,
+   "E": 2,
+   "built": "yes",
+   "score": 13.5,
+   "note": "Mean over orders; can pass sticking in 5.5 % of responses."
+  },
+  {
+   "name": "A display watchdog killing a long launch",
+   "modules": [
+    "grid",
+    "pressure",
+    "batches"
+   ],
+   "handling": "open",
+   "D": 3,
+   "E": 2,
+   "built": "no",
+   "score": 13.5,
+   "note": "Named in grid failure modes; no handling designed beyond splitting launches."
+  },
+  {
+   "name": "NaN propagation",
+   "modules": [
+    "base",
+    "particles",
+    "step",
+    "all modules"
+   ],
+   "handling": "rejected",
+   "D": 3,
+   "E": 2,
+   "built": "partly",
+   "score": 13.5,
+   "note": "Input checks in base/contact/grid; CheckParticles (Task 14) and CheckStep not built; tree sums can hide NaN by comparison."
+  },
+  {
+   "name": "A crash mid-write or torn file list",
+   "modules": [
+    "io"
+   ],
+   "handling": "prevented",
+   "D": 3,
+   "E": 2,
+   "built": "no",
+   "score": 13.5,
+   "note": "Listing transaction, chained check bytes, torn-end recovery, fault-injection table."
+  },
+  {
+   "name": "A wave paddle receiving volume",
+   "modules": [
+    "solids",
+    "step"
+   ],
+   "handling": "accepted",
+   "D": 3,
+   "E": 2,
+   "built": "no",
+   "score": 13.5,
+   "note": "kWavePaddleReceivingVolume known limit (7.6 % vs 1 %)."
+  },
+  {
+   "name": "An orphaned process or blocked UI",
+   "modules": [
+    "add-on",
+    "cli"
+   ],
+   "handling": "prevented",
+   "D": 3,
+   "E": 2,
+   "built": "no",
+   "score": 13.5,
+   "note": "Supervisor thread, process groups, closed stdin as stop_after_frame."
+  },
+  {
+   "name": "Foam tunnelling or hitting its count cap",
+   "modules": [
+    "render"
+   ],
+   "handling": "accepted",
+   "D": 2,
+   "E": 3,
+   "built": "no",
+   "score": 12.0,
+   "note": "Counted, not failed."
+  },
+  {
+   "name": "More blocks than the limit (17,895,697)",
+   "modules": [
+    "grid",
+    "step",
+    "io"
+   ],
+   "handling": "rejected",
+   "D": 2,
+   "E": 2,
+   "built": "partly",
+   "score": 9.0,
+   "note": "Grid refuses above kMaxCellBlocksLimit; the run plan and scene check are not built."
+  },
+  {
+   "name": "Read and write arrays that alias",
+   "modules": [
+    "particles",
+    "contact",
+    "grid"
+   ],
+   "handling": "rejected",
+   "D": 2,
+   "E": 2,
+   "built": "yes",
+   "score": 9.0,
+   "note": "Checked before access; the one allowed exact overlap in MoveParticles (A128)."
+  },
+  {
+   "name": "Index or prefix overflow (uint32 totals, face places)",
+   "modules": [
+    "base",
+    "grid",
+    "particles"
+   ],
+   "handling": "prevented",
+   "D": 2,
+   "E": 2,
+   "built": "yes",
+   "score": 9.0,
+   "note": "Limits chosen so totals fit; saturating memory counts."
+  },
+  {
+   "name": "A last step that lands short of the target time",
+   "modules": [
+    "step"
+   ],
+   "handling": "prevented",
+   "D": 1,
+   "E": 3,
+   "built": "no",
+   "score": 6.0,
+   "note": "Even steps to the target, exact landing."
+  }
+ ]
+}

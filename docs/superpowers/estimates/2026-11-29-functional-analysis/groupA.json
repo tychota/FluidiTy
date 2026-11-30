@@ -1,0 +1,1450 @@
+{
+ "modules": [
+  {
+   "id": "00",
+   "name": "foundation",
+   "functions": [
+    {
+     "name": "Scalar, vector and matrix math with bit-identical CPU/GPU results (Rodrigues rotation)",
+     "class": "Convert",
+     "components": [
+      "base math"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 2,
+     "S": 3.125,
+     "failure_modes": [
+      "platform transcendental functions differ in last bits CPU vs GPU",
+      "FMA contraction sneaking in through flags"
+     ],
+     "built": true
+    },
+    {
+     "name": "RunOn choice and CheckCanRunOn with a GPU math self-check",
+     "class": "Signal",
+     "components": [
+      "processor",
+      "build"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 3,
+     "P": 3,
+     "S": 6.75,
+     "failure_modes": [
+      "wrong numerical flags not caught until hardware run",
+      "no-GPU machine crashes or hangs instead of failing"
+     ],
+     "built": true
+    },
+    {
+     "name": "Buffer: arrays on the chosen processor, slices, copies, locked memory",
+     "class": "Store",
+     "components": [
+      "buffers"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 3,
+     "P": 2,
+     "S": 3.75,
+     "failure_modes": [
+      "failed GPU copy leaves target unspecified (accepted)",
+      "size overflow on huge counts"
+     ],
+     "built": true
+    },
+    {
+     "name": "RunMemory: one reserved block handing out 256-byte pieces",
+     "class": "Store",
+     "components": [
+      "buffers"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 3,
+     "P": 2,
+     "S": 5.625,
+     "failure_modes": [
+      "piece outliving block",
+      "estimate and allocation drifting apart (block too small mid-run)"
+     ],
+     "built": true
+    },
+    {
+     "name": "Sums in one fixed tree order on CPU and GPU",
+     "class": "Convert",
+     "components": [
+      "solver base"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 3,
+     "S": 10.125,
+     "failure_modes": [
+      "thread-count-dependent result",
+      "NaN hidden by comparisons in largest magnitude"
+     ],
+     "built": true
+    },
+    {
+     "name": "Stable ordering, grouping by destination and exclusive prefix sum (GPU radix sort)",
+     "class": "Structure",
+     "components": [
+      "solver base",
+      "GPU"
+     ],
+     "C": 4,
+     "K": 2,
+     "F": 3,
+     "P": 3,
+     "S": 13.5,
+     "failure_modes": [
+      "unstable ties giving run-to-run differences",
+      "uint32 overflow of prefix totals",
+      "toolkit sort not documented stable"
+     ],
+     "built": true
+    },
+    {
+     "name": "Memory count and estimate rows (saturating)",
+     "class": "Regulate",
+     "components": [
+      "sizing"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 2.5,
+     "failure_modes": [
+      "wrap-around on huge counts",
+      "rows not matching what builders allocate"
+     ],
+     "built": true
+    },
+    {
+     "name": "Processor description and free GPU memory after context creation",
+     "class": "Signal",
+     "components": [
+      "processor"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 2,
+     "P": 2,
+     "S": 1.562,
+     "failure_modes": [
+      "context bytes counted as free"
+     ],
+     "built": true
+    },
+    {
+     "name": "Build and gate toolchain: CUDA container, rules check, clang-format/tidy, CI",
+     "class": "Structure",
+     "components": [
+      "build",
+      "CI"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 3,
+     "S": 10.125,
+     "failure_modes": [
+      "gate reporting CUDA step passed when Docker is down",
+      "Windows CUDA job not green"
+     ],
+     "built": true
+    },
+    {
+     "name": "PerParticleVelocity type (for_next_step, for_this_step)",
+     "class": "Store",
+     "components": [
+      "particles"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 1,
+     "P": 1,
+     "S": 1.0,
+     "failure_modes": [
+      "fields swapped by callers"
+     ],
+     "built": true
+    }
+   ],
+   "module_score": 58.06,
+   "papers": 2,
+   "paper_sections_written": 8,
+   "engineering_credit": 10.45,
+   "built_fraction": 1.0,
+   "hardest": "Stable order and grouping that is deterministic on the GPU (radix sort, prefix sum), with fixed-order tree sums",
+   "summary": "Shared base: math with stated CPU/GPU bit equality, buffers, one reserved memory block per run, fixed-order sums, stable ordering, memory counts and the build/gate toolchain. All built and CPU-tested; GPU halves compiled, never run."
+  },
+  {
+   "id": "01",
+   "name": "contact",
+   "functions": [
+    {
+     "name": "Solid shapes, pose, motion, shape-changing turn, CheckSolid",
+     "class": "Structure",
+     "components": [
+      "solids",
+      "contact"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 2.5,
+     "failure_modes": [
+      "spin about tilted normal miscounted as turn",
+      "bad input accepted"
+     ],
+     "built": true
+    },
+    {
+     "name": "Distance, normal and face to each shape (true distance for sphere/cylinder, tie rules)",
+     "class": "Convert",
+     "components": [
+      "contact"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 3,
+     "P": 1,
+     "S": 4.5,
+     "failure_modes": [
+      "degenerate normal at centre or axis",
+      "tie order changes face"
+     ],
+     "built": true
+    },
+    {
+     "name": "Contact tolerance from scene scale; thin-feature check",
+     "class": "Regulate",
+     "components": [
+      "contact",
+      "step"
+     ],
+     "C": 2,
+     "K": 3,
+     "F": 3,
+     "P": 1,
+     "S": 6.0,
+     "failure_modes": [
+      "tolerance too small for far-from-origin scenes",
+      "features below 1024 tol refused"
+     ],
+     "built": true
+    },
+    {
+     "name": "Friction response of one velocity (stick/slip, world frame)",
+     "class": "Convert",
+     "components": [
+      "contact"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 2.5,
+     "failure_modes": [
+      "round trip through fast solid frame erasing small sideways speed",
+      "product vs quotient at stick limit"
+     ],
+     "built": true
+    },
+    {
+     "name": "Closed-form first hit on non-turning solids (box intervals, sphere and cylinder roots) with touching rule",
+     "class": "Convert",
+     "components": [
+      "contact"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 4,
+     "P": 1,
+     "S": 14.0,
+     "failure_modes": [
+      "path through grown rim edge missed (found and fixed)",
+      "rounding re-hits the solid just touched"
+     ],
+     "built": true
+    },
+    {
+     "name": "First hit on turning solids by stepping search with second-order advance",
+     "class": "Convert",
+     "components": [
+      "contact"
+     ],
+     "C": 4,
+     "K": 4,
+     "F": 4,
+     "P": 2,
+     "S": 21.875,
+     "failure_modes": [
+      "close call kSlowApproachToTurningSolid on hovering paths",
+      "overstated curvature bound"
+     ],
+     "built": true
+    },
+    {
+     "name": "Start classification and move to rest gap of several near surfaces (wedge solver, cusps)",
+     "class": "Regulate",
+     "components": [
+      "contact"
+     ],
+     "C": 5,
+     "K": 5,
+     "F": 5,
+     "P": 2,
+     "S": 37.5,
+     "failure_modes": [
+      "kStartsInNarrowGap false positive near cusp",
+      "squeeze between closing solids not cured by shorter step",
+      "array order changes position by an ulp"
+     ],
+     "built": true
+    },
+    {
+     "name": "Slide after hits: joint response on up to four surfaces, carry in a turning solid's axes",
+     "class": "Convert",
+     "components": [
+      "contact"
+     ],
+     "C": 5,
+     "K": 4,
+     "F": 5,
+     "P": 2,
+     "S": 31.25,
+     "failure_modes": [
+      "kTooManyHits in necks of touching balls",
+      "kSecondReactingSolid in a crease at every step length",
+      "carry leaves particle off a turning face"
+     ],
+     "built": true
+    },
+    {
+     "name": "Settle and end check (d >= tol/2)",
+     "class": "Signal",
+     "components": [
+      "contact"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 4,
+     "P": 1,
+     "S": 10.5,
+     "failure_modes": [
+      "settle pushes into an untouched solid",
+      "particle drifts off last tol/8 of a box top"
+     ],
+     "built": true
+    },
+    {
+     "name": "Solid reaction record (velocity change per reacting solid)",
+     "class": "Transfer",
+     "components": [
+      "contact",
+      "solids"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 3,
+     "P": 1,
+     "S": 4.5,
+     "failure_modes": [
+      "double counting with pressure impulses",
+      "zero change claiming the record"
+     ],
+     "built": true
+    },
+    {
+     "name": "MoveParticles batch on CPU and GPU: call checks, failure by lowest id, left-out solids, GPU stack",
+     "class": "Transfer",
+     "components": [
+      "contact",
+      "GPU",
+      "buffers"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 4,
+     "P": 4,
+     "S": 24.5,
+     "failure_modes": [
+      "255 registers and 12.8 kB stack per thread, 707 MB driver stack",
+      "per-call CPU-GPU synchronisation",
+      "GPU path never run"
+     ],
+     "built": true
+    },
+    {
+     "name": "Errors, close-call reasons and stable names",
+     "class": "Signal",
+     "components": [
+      "contact",
+      "CLI"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 2.5,
+     "failure_modes": [
+      "wrong cure flag tells step to retry forever"
+     ],
+     "built": true
+    },
+    {
+     "name": "Plate side and nearest solid surface sample",
+     "class": "Signal",
+     "components": [
+      "contact",
+      "transfer"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 2.5,
+     "failure_modes": [
+      "tie on equal distances picks wrong solid"
+     ],
+     "built": true
+    }
+   ],
+   "module_score": 164.62,
+   "papers": 3,
+   "paper_sections_written": 6,
+   "engineering_credit": 32.1,
+   "built_fraction": 1.0,
+   "hardest": "MoveParticle start/slide/settle with the wedge solver (SolveSmallestCorrection) near several solids, cusps and turning solids",
+   "summary": "Moves one particle per step without entering analytic solids (flat, plate, box, sphere, cylinder, domain box): swept first hit, friction response, slide, rest gap. Built and heavily tested on the CPU; the GPU batch is compiled, not run, and the design lists many measured known limits."
+  },
+  {
+   "id": "01b",
+   "name": "mesh solids",
+   "functions": [
+    {
+     "name": "Mesh shape in Solid, errors and MeshProblem",
+     "class": "Structure",
+     "components": [
+      "contact"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 2.5,
+     "failure_modes": [
+      "layout padding change breaks ABI static_assert"
+     ],
+     "built": false
+    },
+    {
+     "name": "Builder: Morton order, tree of boxes, neighbours, angle-weighted vertex normals",
+     "class": "Structure",
+     "components": [
+      "mesh tree"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 2,
+     "P": 2,
+     "S": 7.031,
+     "failure_modes": [
+      "same input different bytes",
+      "tree depth beyond 24"
+     ],
+     "built": false
+    },
+    {
+     "name": "Mesh checks: closed, orientation, flat triangles, sharp edges, self-crossing",
+     "class": "Signal",
+     "components": [
+      "mesh tree",
+      "I/O"
+     ],
+     "C": 4,
+     "K": 2,
+     "F": 3,
+     "P": 3,
+     "S": 13.5,
+     "failure_modes": [
+      "touching parts reported either way within rounding",
+      "self-crossing test slow on 1M triangles"
+     ],
+     "built": false
+    },
+    {
+     "name": "Thinnest wall measure by inward rays",
+     "class": "Convert",
+     "components": [
+      "mesh tree",
+      "step"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 4,
+     "P": 2,
+     "S": 13.125,
+     "failure_modes": [
+      "thin spot between sample points missed (measure, not bound)"
+     ],
+     "built": false
+    },
+    {
+     "name": "Distance and inside test by tree search (Baerentzen-Aanaes pseudo-normals)",
+     "class": "Convert",
+     "components": [
+      "mesh tree",
+      "contact"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 4,
+     "P": 3,
+     "S": 11.812,
+     "failure_modes": [
+      "normal sensitive near edges (1e-6 turn)",
+      "inside test wrong on self-crossing mesh",
+      "grid-side stages pay tree searches"
+     ],
+     "built": false
+    },
+    {
+     "name": "First hit on a non-turning mesh: seven convex pieces per grown triangle as intervals",
+     "class": "Convert",
+     "components": [
+      "contact",
+      "mesh tree"
+     ],
+     "C": 5,
+     "K": 4,
+     "F": 5,
+     "P": 3,
+     "S": 37.5,
+     "failure_modes": [
+      "leak between pieces at shared edges under rounding",
+      "hit reported 0.8% beyond grown triangle",
+      "cost of tree traversal per particle"
+     ],
+     "built": false
+    },
+    {
+     "name": "Far/near start cases and resting sweep at tol/2",
+     "class": "Regulate",
+     "components": [
+      "contact"
+     ],
+     "C": 3,
+     "K": 5,
+     "F": 4,
+     "P": 1,
+     "S": 15.75,
+     "failure_modes": [
+      "decisions taken by last bits at shared edges",
+      "re-hit loops on flat faces"
+     ],
+     "built": false
+    },
+    {
+     "name": "Repeated move-out to rest gap in concave corners",
+     "class": "Regulate",
+     "components": [
+      "contact"
+     ],
+     "C": 3,
+     "K": 4,
+     "F": 4,
+     "P": 1,
+     "S": 13.125,
+     "failure_modes": [
+      "grooves sharper than 32.8 degrees end in kEndsTooCloseToSolid"
+     ],
+     "built": false
+    },
+    {
+     "name": "Slide with several hits on one mesh, surface-list replacement, rest after 16 mesh hits",
+     "class": "Regulate",
+     "components": [
+      "contact"
+     ],
+     "C": 4,
+     "K": 5,
+     "F": 5,
+     "P": 2,
+     "S": 30.0,
+     "failure_modes": [
+      "dense meshes lose travel silently",
+      "wrong normal chosen by rounding at right-angled corners"
+     ],
+     "built": false
+    },
+    {
+     "name": "Turning mesh: stepping search and swept carry in own axes",
+     "class": "Convert",
+     "components": [
+      "contact"
+     ],
+     "C": 4,
+     "K": 4,
+     "F": 5,
+     "P": 3,
+     "S": 30.0,
+     "failure_modes": [
+      "close calls near turning concave parts",
+      "carry crossing a part"
+     ],
+     "built": false
+    },
+    {
+     "name": "Mesh-aware distance, velocity sample, contact scale for other modules",
+     "class": "Transfer",
+     "components": [
+      "contact",
+      "solids",
+      "viscosity",
+      "surface"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 3,
+     "P": 3,
+     "S": 6.75,
+     "failure_modes": [
+      "caller uses mesh-less form and reads bounding box",
+      "coverage cost with large mesh"
+     ],
+     "built": false
+    },
+    {
+     "name": "Mesh buffers, memory estimate and MoveParticles on CPU/GPU with meshes",
+     "class": "Store",
+     "components": [
+      "buffers",
+      "GPU"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 4,
+     "S": 11.812,
+     "failure_modes": [
+      "96 B stack per search on top of contact's",
+      "divergent threads near meshes",
+      "never run on GPU"
+     ],
+     "built": false
+    },
+    {
+     "name": "Exact rational test reference for no-miss guarantee",
+     "class": "Signal",
+     "components": [
+      "tests"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 2,
+     "P": 2,
+     "S": 9.375,
+     "failure_modes": [
+      "reference itself wrong",
+      "slow exact arithmetic limits case count"
+     ],
+     "built": false
+    },
+    {
+     "name": "Thin-part finding against 2.5 smallest cells",
+     "class": "Signal",
+     "components": [
+      "step",
+      "I/O",
+      "add-on"
+     ],
+     "C": 2,
+     "K": 3,
+     "F": 4,
+     "P": 1,
+     "S": 7.0,
+     "failure_modes": [
+      "thin container leaks level or stops with kCellSplitBySolid (known limit, never blocking)"
+     ],
+     "built": false
+    }
+   ],
+   "module_score": 209.28,
+   "papers": 10,
+   "paper_sections_written": 0,
+   "engineering_credit": 62.78,
+   "built_fraction": 0.0,
+   "hardest": "First hit on a mesh grown by a radius through seven convex pieces per triangle, with a guarantee that no path slips between pieces under rounding",
+   "summary": "Closed triangle meshes as solids: tree of boxes, true distance with pseudo-normal inside test, interval first hit on grown triangles, resting sweep, concave-corner slide and turning meshes. Designed and planned only; nothing built, and several limits (16 hits, overlap share, fallback volume) are left to measurement."
+  },
+  {
+   "id": "02",
+   "name": "grid",
+   "functions": [
+    {
+     "name": "Ids, addressing, fixed block order",
+     "class": "Structure",
+     "components": [
+      "grid"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 2.5,
+     "failure_modes": [
+      "coordinate range overflow at extreme levels"
+     ],
+     "built": true
+    },
+    {
+     "name": "CPU grid build: id checks, sort, siblings, size-step rule, blocks, neighbour tables, states, face kinds",
+     "class": "Structure",
+     "components": [
+      "grid"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 4,
+     "P": 2,
+     "S": 17.5,
+     "failure_modes": [
+      "face piece stored twice or missing at plane 4",
+      "first failure differs between processors"
+     ],
+     "built": true
+    },
+    {
+     "name": "Parallel GPU build (key, stable sort, mark, prefix sum, scatter) equal byte for byte",
+     "class": "Structure",
+     "components": [
+      "grid",
+      "GPU"
+     ],
+     "C": 5,
+     "K": 3,
+     "F": 4,
+     "P": 4,
+     "S": 30.625,
+     "failure_modes": [
+      "a kernel reading what another thread writes",
+      "prefix sum adding words of an earlier launch",
+      "never run on hardware"
+     ],
+     "built": true
+    },
+    {
+     "name": "Readers: FindCellAt, touching cells, face pieces, corners, cells near face, face search",
+     "class": "Structure",
+     "components": [
+      "grid"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 2,
+     "S": 8.438,
+     "failure_modes": [
+      "position one ulp below a side lands in next cell",
+      "corner stored in a block with no touching cell"
+     ],
+     "built": true
+    },
+    {
+     "name": "Weight curve (quadratic B-spline)",
+     "class": "Convert",
+     "components": [
+      "grid"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 1,
+     "P": 1,
+     "S": 1.0,
+     "failure_modes": [
+      "none significant"
+     ],
+     "built": true
+    },
+    {
+     "name": "Nearby faces across size changes: candidates in integers, scaled weights, mean, spread, Cholesky",
+     "class": "Convert",
+     "components": [
+      "grid",
+      "transfer"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 4,
+     "P": 3,
+     "S": 21.0,
+     "failure_modes": [
+      "kMaxNearbyFaces bound wrong (was 76, now proven 212)",
+      "ill-conditioned spread losing digits",
+      "3.4 kB per thread of GPU stack"
+     ],
+     "built": true
+    },
+    {
+     "name": "Weight seen from one face (face form, list-rule membership)",
+     "class": "Convert",
+     "components": [
+      "grid",
+      "transfer"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 4,
+     "P": 3,
+     "S": 15.75,
+     "failure_modes": [
+      "mismatch with list form by a bit",
+      "per-face cost repeating touching-cell search"
+     ],
+     "built": true
+    },
+    {
+     "name": "Ranges, border blocks forward form CPU/GPU, stacked borders",
+     "class": "Structure",
+     "components": [
+      "grid",
+      "batches",
+      "GPU"
+     ],
+     "C": 4,
+     "K": 4,
+     "F": 5,
+     "P": 4,
+     "S": 35.0,
+     "failure_modes": [
+      "border too small: piece readers silently return none",
+      "3.6 kB stack, 199 MB driver stack",
+      "display watchdog on long launches"
+     ],
+     "built": true
+    },
+    {
+     "name": "Grid pieces on CPU and GPU (translated neighbours, outside pieces)",
+     "class": "Transfer",
+     "components": [
+      "grid",
+      "batches"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 4,
+     "P": 3,
+     "S": 15.75,
+     "failure_modes": [
+      "two pieces with equal block count pass each other's version check",
+      "corner places not mapping to the whole grid"
+     ],
+     "built": true
+    },
+    {
+     "name": "Grid buffers, lent builder buffers, value binding, ReadGrid",
+     "class": "Store",
+     "components": [
+      "grid",
+      "buffers"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 3,
+     "S": 10.125,
+     "failure_modes": [
+      "builder buffers moved while lent",
+      "stale values read after rebinding"
+     ],
+     "built": true
+    },
+    {
+     "name": "Memory estimate and driver stack entries",
+     "class": "Regulate",
+     "components": [
+      "sizing"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 3,
+     "P": 3,
+     "S": 6.75,
+     "failure_modes": [
+      "estimate not equal to allocation",
+      "stack entries summed instead of max"
+     ],
+     "built": true
+    },
+    {
+     "name": "Shared cell size rule and refinement factor pyramid",
+     "class": "Regulate",
+     "components": [
+      "grid",
+      "cell resize",
+      "I/O"
+     ],
+     "C": 3,
+     "K": 4,
+     "F": 3,
+     "P": 1,
+     "S": 11.25,
+     "failure_modes": [
+      "shear factor uncalibrated",
+      "thin zone inside big cell missed"
+     ],
+     "built": true
+    },
+    {
+     "name": "New cell neighbour facts for filling empty space",
+     "class": "Regulate",
+     "components": [
+      "grid",
+      "step"
+     ],
+     "C": 3,
+     "K": 4,
+     "F": 3,
+     "P": 1,
+     "S": 11.25,
+     "failure_modes": [
+      "new cells of neighbouring cubes break the size-step rule (measured, not proven)"
+     ],
+     "built": true
+    },
+    {
+     "name": "Errors and failure records",
+     "class": "Signal",
+     "components": [
+      "grid",
+      "CLI"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 1.25,
+     "failure_modes": [
+      "internal fault reported as bad input"
+     ],
+     "built": true
+    }
+   ],
+   "module_score": 188.19,
+   "papers": 9,
+   "paper_sections_written": 9,
+   "engineering_credit": 53.63,
+   "built_fraction": 1.0,
+   "hardest": "Border blocks of a range (forward marking on CPU and GPU, stacked borders) so that grid pieces answer every reader as the whole grid",
+   "summary": "Sparse cell blocks with cells of mixed sizes, face pieces, corners, nearby-face weights with a measured spread, a byte-equal parallel GPU build, borders and grid pieces, and the shared cell size rule. Built and CPU-tested (912 tests); GPU functions compiled, never run."
+  },
+  {
+   "id": "03",
+   "name": "particles",
+   "functions": [
+    {
+     "name": "Per-material arrays, limits, ApplyParticleLimits, memory estimate",
+     "class": "Store",
+     "components": [
+      "particles",
+      "buffers"
+     ],
+     "C": 3,
+     "K": 1,
+     "F": 3,
+     "P": 2,
+     "S": 5.625,
+     "failure_modes": [
+      "estimate drifting from allocation",
+      "limit raise losing committed values"
+     ],
+     "built": true
+    },
+    {
+     "name": "Try and commit with two buffers per array and per-block written marks",
+     "class": "Structure",
+     "components": [
+      "particles"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 4,
+     "P": 2,
+     "S": 17.5,
+     "failure_modes": [
+      "write pointer at a committed buffer",
+      "array written for some blocks only",
+      "read==write aliasing bug"
+     ],
+     "built": true
+    },
+    {
+     "name": "Grouping by cell block, cell place and id on the CPU",
+     "class": "Structure",
+     "components": [
+      "particles",
+      "grid"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 2,
+     "S": 8.438,
+     "failure_modes": [
+      "position on a cell side grouped in the wrong cell",
+      "removed particle outside grid misreported"
+     ],
+     "built": true
+    },
+    {
+     "name": "Grouping on the GPU",
+     "class": "Structure",
+     "components": [
+      "particles",
+      "GPU"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 4,
+     "P": 4,
+     "S": 13.781,
+     "failure_modes": [
+      "lowest failing id race",
+      "million-particle repeat differs"
+     ],
+     "built": false
+    },
+    {
+     "name": "AddParticles to the waiting list with ids and counted copies",
+     "class": "Transfer",
+     "components": [
+      "particles"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 2,
+     "S": 3.125,
+     "failure_modes": [
+      "id overflow",
+      "copy counts wrong"
+     ],
+     "built": true
+    },
+    {
+     "name": "RemoveParticles with reasons and amounts",
+     "class": "Transfer",
+     "components": [
+      "particles"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 1.25,
+     "failure_modes": [
+      "index not ascending accepted",
+      "removed on loaded try"
+     ],
+     "built": false
+    },
+    {
+     "name": "Split, merge and refill formulas (shared)",
+     "class": "Convert",
+     "components": [
+      "particles"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 1,
+     "S": 6.75,
+     "failure_modes": [
+      "energy gained by merge",
+      "offset H/4 losing energy"
+     ],
+     "built": true
+    },
+    {
+     "name": "Lean proof that a positive gap merge adds no energy",
+     "class": "Signal",
+     "components": [
+      "proofs"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 1,
+     "P": 2,
+     "S": 7.5,
+     "failure_modes": [
+      "statement not matching the code's formula"
+     ],
+     "built": true
+    },
+    {
+     "name": "AdjustParticleCount on the CPU: split cascades, chunks, waiting and lone particles",
+     "class": "Regulate",
+     "components": [
+      "particles",
+      "cell resize"
+     ],
+     "C": 5,
+     "K": 4,
+     "F": 4,
+     "P": 2,
+     "S": 27.344,
+     "failure_modes": [
+      "particles pile up beyond eight per cell",
+      "waiting groups persist",
+      "range cut changes chunks"
+     ],
+     "built": false
+    },
+    {
+     "name": "AdjustParticleCount on the GPU with prefix-sum places",
+     "class": "Regulate",
+     "components": [
+      "particles",
+      "GPU"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 4,
+     "P": 4,
+     "S": 24.5,
+     "failure_modes": [
+      "8^k descendants written by one thread (load imbalance)",
+      "ids differ from CPU"
+     ],
+     "built": false
+    },
+    {
+     "name": "CheckParticles and ComputeAmounts (block partials then tree sum)",
+     "class": "Signal",
+     "components": [
+      "particles"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 2,
+     "S": 3.125,
+     "failure_modes": [
+      "NaN masked",
+      "cut-dependent totals"
+     ],
+     "built": false
+    },
+    {
+     "name": "Snapshots and restore of the exact grouping",
+     "class": "Store",
+     "components": [
+      "particles",
+      "I/O"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 3,
+     "P": 1,
+     "S": 6.75,
+     "failure_modes": [
+      "restored order not the grouping of position_when_grouped"
+     ],
+     "built": false
+    },
+    {
+     "name": "Write and read particle groups for a batched run",
+     "class": "Transfer",
+     "components": [
+      "particles",
+      "batches",
+      "GPU"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 4,
+     "P": 3,
+     "S": 15.75,
+     "failure_modes": [
+      "border blocks copied back",
+      "piece map read per load cost",
+      "partly written arrays"
+     ],
+     "built": false
+    },
+    {
+     "name": "Errors, fields and field lists",
+     "class": "Signal",
+     "components": [
+      "particles"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 1,
+     "P": 1,
+     "S": 1.0,
+     "failure_modes": [
+      "bit values collide"
+     ],
+     "built": true
+    },
+    {
+     "name": "Per-particle references for split choice, chunks and loaded sets",
+     "class": "Signal",
+     "components": [
+      "tests"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 2,
+     "P": 1,
+     "S": 3.75,
+     "failure_modes": [
+      "reference shares the rule's code"
+     ],
+     "built": false
+    }
+   ],
+   "module_score": 146.19,
+   "papers": 6,
+   "paper_sections_written": 9,
+   "engineering_credit": 35.09,
+   "built_fraction": 0.342,
+   "hardest": "AdjustParticleCount: split cascades to the smallest level, chunks of eight with waiting counts, same bytes on CPU, GPU and any range cut",
+   "summary": "Per-material particle arrays with stable ids, a two-buffer try and commit, grouping by cell block and cell place, split/merge/refill, count keeping, snapshots and batch copies. Arrays, try/commit, add, CPU grouping and the formulas with a Lean merge proof are built; remove, checks/amounts (in progress), GPU grouping, count keeping, snapshots and batch copies are not."
+  },
+  {
+   "id": "04",
+   "name": "transfer",
+   "functions": [
+    {
+     "name": "Material sets, keys, errors",
+     "class": "Signal",
+     "components": [
+      "transfer",
+      "step"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 3,
+     "P": 1,
+     "S": 3.0,
+     "failure_modes": [
+      "array of another set accepted"
+     ],
+     "built": false
+    },
+    {
+     "name": "Builders of per-set arrays and their memory estimate",
+     "class": "Store",
+     "components": [
+      "buffers"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 2,
+     "S": 3.125,
+     "failure_modes": [
+      "rows not matching allocation"
+     ],
+     "built": false
+    },
+    {
+     "name": "Same-side weights and per-particle NearbyFaceSums carried across ranges",
+     "class": "Convert",
+     "components": [
+      "transfer",
+      "grid"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 4,
+     "P": 3,
+     "S": 15.75,
+     "failure_modes": [
+      "sums computed outside the particle's range",
+      "plate side mask not decidable from the face"
+     ],
+     "built": false
+    },
+    {
+     "name": "ParticlesToGrid face-owned sums in fixed block order",
+     "class": "Transfer",
+     "components": [
+      "transfer",
+      "grid",
+      "particles"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 4,
+     "P": 4,
+     "S": 24.5,
+     "failure_modes": [
+      "order differs between cuts",
+      "weights computed twice (cost)",
+      "kTooManySidesAtFace"
+     ],
+     "built": false
+    },
+    {
+     "name": "Internal force deposit for solid materials",
+     "class": "Convert",
+     "components": [
+      "transfer",
+      "materials"
+     ],
+     "C": 2,
+     "K": 2,
+     "F": 3,
+     "P": 2,
+     "S": 5.625,
+     "failure_modes": [
+      "forces not summing to zero per particle"
+     ],
+     "built": false
+    },
+    {
+     "name": "Grid snapshots before forces and after pressure, solved-only rule",
+     "class": "Store",
+     "components": [
+      "transfer",
+      "pressure"
+     ],
+     "C": 3,
+     "K": 2,
+     "F": 4,
+     "P": 2,
+     "S": 9.844,
+     "failure_modes": [
+      "gravity counted (1-kept) times if saved late",
+      "volume drift with moving solid"
+     ],
+     "built": false
+    },
+    {
+     "name": "Filled faces: QR fit at radii 2,3,4, nearest source, solid velocity, solid correction",
+     "class": "Convert",
+     "components": [
+      "transfer",
+      "solids"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 5,
+     "P": 3,
+     "S": 24.0,
+     "failure_modes": [
+      "rank loss copied from nearest face silently",
+      "kFaceCannotBeFilled",
+      "motion through oblique solid"
+     ],
+     "built": false
+    },
+    {
+     "name": "GridToParticles: velocity, fitted change, exact change, grid-only reasons",
+     "class": "Convert",
+     "components": [
+      "transfer"
+     ],
+     "C": 4,
+     "K": 3,
+     "F": 4,
+     "P": 3,
+     "S": 21.0,
+     "failure_modes": [
+      "spread not invertible near walls",
+      "fitted change wrong with uncentred values"
+     ],
+     "built": false
+    },
+    {
+     "name": "MixParticleVelocity",
+     "class": "Convert",
+     "components": [
+      "transfer",
+      "step"
+     ],
+     "C": 1,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 1.25,
+     "failure_modes": [
+      "shares outside 0..1"
+     ],
+     "built": false
+    },
+    {
+     "name": "ComputeCellsFromParticles (mixture density, sensed volume ratio)",
+     "class": "Transfer",
+     "components": [
+      "transfer",
+      "pressure"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 2,
+     "S": 3.125,
+     "failure_modes": [
+      "gas markers polluting liquid density"
+     ],
+     "built": false
+    },
+    {
+     "name": "GPU halves: thread per face and per particle, failure minimum, stack entry",
+     "class": "Transfer",
+     "components": [
+      "transfer",
+      "GPU"
+     ],
+     "C": 3,
+     "K": 3,
+     "F": 4,
+     "P": 4,
+     "S": 18.375,
+     "failure_modes": [
+      "4.7 kB stack per thread",
+      "ParticlesToGrid slower than 2x GridToParticles forces a scheme change"
+     ],
+     "built": false
+    },
+    {
+     "name": "Python least-squares reference",
+     "class": "Signal",
+     "components": [
+      "tests"
+     ],
+     "C": 2,
+     "K": 1,
+     "F": 2,
+     "P": 1,
+     "S": 2.5,
+     "failure_modes": [
+      "reference tolerance hides QR bug"
+     ],
+     "built": false
+    }
+   ],
+   "module_score": 132.09,
+   "papers": 5,
+   "paper_sections_written": 0,
+   "engineering_credit": 29.72,
+   "built_fraction": 0.0,
+   "hardest": "Filled faces across plates and solids (QR fits at radii 2/3/4, solid correction) and the after-pressure solved-only rule",
+   "summary": "Moves velocity between particles and grid per material set: same-side face sums in a fixed order, two snapshots with filled faces, fitted and exact velocity changes, and the mix of own motion. Designed and planned only; its method sections still need rewriting for the grid as built, and nothing is built."
+  }
+ ]
+}
