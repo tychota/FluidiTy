@@ -47,7 +47,7 @@ TEST(ApplySpreadInverse, DiagonalInverse_HandProduct) {
 }
 
 TEST(ApplySpreadInverse, OffDiagonalInverse_UsesEachMatrixRowTimesTheSum) {
-  // Matrix rows {1, 2, 0}, {0, 1, 3}, {0, 0, 1} times {1, 1, 1} give {3, 4, 1}; the transpose would give {1, 3, 4}.
+  // Matrix lines {1, 2, 0}, {0, 1, 3}, {0, 0, 1} times {1, 1, 1} give {3, 4, 1}; the transpose would give {1, 3, 4}.
   const Mat3 inverse_weighted_spread = {
       .xx = 1,
       .xy = 2,

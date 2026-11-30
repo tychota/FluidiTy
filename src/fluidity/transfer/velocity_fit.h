@@ -29,7 +29,7 @@ namespace fluidity::transfer {
 // Units: 1/m^2 for the inverse, m times the velocity for the sum (the offsets are in meters here), so the change is
 //   the velocity per meter. Pass offsets and spread in the same length unit.
 // Order: the product is Mat3 times Vec3, each axis added in x, y, z order.
-// Example: with the inverse of a diagonal spread {1, 1/2, 1/4} the inverse is diag {1, 2, 4}; the sum {1, 1, 1}
+// Example: with a diagonal spread {1, 1/2, 1/4}, the inverse is diag {1, 2, 4}; the sum {1, 1, 1}
 //   gives {1, 2, 4}.
 FLUIDITY_CPU_AND_GPU constexpr Vec3
 ApplySpreadInverse(Mat3 inverse_weighted_spread, Vec3 weighted_offset_value_sum) noexcept {

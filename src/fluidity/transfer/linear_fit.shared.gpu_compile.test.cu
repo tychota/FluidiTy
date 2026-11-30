@@ -23,7 +23,19 @@ __global__ void ComputeWithEverySharedFit(const Vec3* offsets_in_cell_widths, co
   ApplyFitSource(accumulator, offsets_in_cell_widths[0], values[0]);
   const LinearFit streamed_fit = SolveLinearFit(accumulator);
   const LinearFit array_fit = SolveLinearFit(offsets_in_cell_widths, values, 4);
-  const Vec3 change = ApplySpreadInverse(kIdentity, array_fit.change);
+  // Built here: a namespace-scope constant has no storage on the GPU.
+  const Mat3 identity = {
+      .xx = 1,
+      .xy = 0,
+      .xz = 0,
+      .yx = 0,
+      .yy = 1,
+      .yz = 0,
+      .zx = 0,
+      .zy = 0,
+      .zz = 1,
+  };
+  const Vec3 change = ApplySpreadInverse(identity, array_fit.change);
   results[0] = streamed_fit.has_full_rank ? streamed_fit.value : array_fit.value;
   results[1] = change.x + change.y + change.z;
 }

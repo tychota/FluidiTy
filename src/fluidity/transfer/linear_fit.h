@@ -11,8 +11,10 @@
 //   Whether the sources pin the fit down comes from a QR of that triangle that moves the column with the most left to
 //   explain to the front at each step. In exact arithmetic its pivots are the pivots of the same QR of all the
 //   equations, because both have the same columns' lengths and angles. A pivot at or below kFillPivotTolerance
-//   times the first (largest) pivot means the offsets lie, within that ratio, on a plane or a line: the fit is not
-//   used. The ratio keeps the test the same whatever the unit of the values and the size of the offsets.
+//   times the first (largest) pivot means the offsets lie, within that ratio, on a plane, on a line or at a point, or
+//   are fewer than four distinct places: the fit is not used. The ratio keeps the test the same under a uniform scale
+//   of the whole system. The values never enter a pivot, so they do not affect the test; the offsets alone do, and
+//   scaling them alone changes the ratio.
 //
 // Words:
 //   offset   the source face's centre minus the filled face's centre, in cell widths of the filled face's cell
@@ -35,17 +37,18 @@
 
 namespace fluidity::transfer {
 
-// The 4x4 triangle and the pivoted system are plain C arrays inside structs: the CUDA compiler does not index a
-// std::array, and these headers are shared with GPU code.
+// The 4x4 triangle and the pivoted system are plain C arrays inside structs, not std::array: the CUDA compiler does
+// not index a std::array, and these headers are shared with GPU code.
 // NOLINTBEGIN(modernize-avoid-c-arrays)
 
 // The running state of a fit: the equations seen so far, reduced to a 4x4 triangle and its right side. A new
 // accumulator holds zeros, which is the state before any source. Columns are the constant and the offset along X, Y
-// and Z, in that order. Plain arrays, not std::array, because the CUDA compiler does not index a std::array.
+// and Z, in that order.
 struct LinearFitAccumulator {
-  double upper_triangle[4][4] =
-      {};  // Entry [row_index][column], zero below the diagonal. Unit of the values for the row_index.
-  double right_side[4] = {};  // One entry per triangle row_index, in the unit of the values.
+  // Entry [equation line][column], zero below the diagonal. Columns are in the unit of the values for the line.
+  double upper_triangle[4][4] = {};
+  // One entry per equation line of the triangle, in the unit of the values.
+  double right_side[4] = {};
 };
 
 // The fitted line at the filled face.
@@ -57,12 +60,13 @@ struct LinearFit {
 
 // Adds the equation `constant + change . offset = value` of one source to the accumulator.
 //
-// Method: rotates the row_index [1, offset | value] into the triangle by one Givens rotation per column, from the
-// constant
-//   to Z. A column whose entry in the row_index is exactly zero needs no rotation. The result depends on the order of
-//   the calls, in the last bits only.
+// Method: rotates the equation [1, offset | value] into the triangle by one Givens rotation per column, from the
+//   constant to Z. A column whose entry in the equation is exactly zero needs no rotation. The result depends on the
+//   order of the calls, in the last bits only.
 // Units: the offset is in cell widths and the value in the unit of the quantity fitted.
-// Failure: none reported. A non-finite offset or value makes the fit non-finite, and the solve then reports rank loss.
+// Failure: none reported. A non-finite offset makes the triangle non-finite, and the solve then reports rank loss.
+//   The rank depends on the offsets only: the value never enters a pivot. A non-finite value gives a non-finite
+//   fitted value with full rank, so the caller checks its values before any fit.
 FLUIDITY_CPU_AND_GPU inline void
 ApplyFitSource(LinearFitAccumulator& accumulator, Vec3 offset_in_cell_widths, double value) {
   double equation_row[4] = {1.0, offset_in_cell_widths.x, offset_in_cell_widths.y, offset_in_cell_widths.z};
@@ -87,6 +91,8 @@ ApplyFitSource(LinearFitAccumulator& accumulator, Vec3 offset_in_cell_widths, do
     equation_right_side = cosine * equation_right_side - sine * triangle_right_part;
   }
 }
+
+namespace detail {
 
 // The triangle and its right side while the columns are moved to their pivots, and which unknown each column holds.
 struct PivotedSystem {
@@ -174,24 +180,27 @@ FLUIDITY_CPU_AND_GPU inline LinearFit SolveByBackSubstitution(const PivotedSyste
   };
 }
 
+}  // namespace detail
+
 // Solves the fit from the accumulated triangle, and says whether the sources pinned it down.
 //
 // Method: for each step moves the column with the largest remaining length (the first among equals) to the front,
 //   zeroes the entries below its diagonal by Givens rotations and records the pivot. The first pivot is the largest.
 //   Full rank needs every pivot to be above kFillPivotTolerance times the first one. Back substitution then gives
-//   the constants.
+//   the value and the change.
 // Failure: has_full_rank is false for an empty accumulator, for offsets on a plane or a line within the ratio, and
-//   for non-finite entries. value and change are then 0.
+//   for non-finite offsets. value and change are then 0. The rank depends on the offsets only, so a non-finite value
+//   in the right side gives full rank and a non-finite value and change.
 FLUIDITY_CPU_AND_GPU inline LinearFit SolveLinearFit(const LinearFitAccumulator& accumulator) {
-  PivotedSystem system = BuildPivotedSystem(accumulator);
+  detail::PivotedSystem system = detail::BuildPivotedSystem(accumulator);
   double largest_pivot = 0.0;
   bool has_full_rank = true;
   for (int step = 0; step < 4; ++step) {
-    const int longest_column = FindLongestColumn(system, step);
+    const int longest_column = detail::FindLongestColumn(system, step);
     if (longest_column != step) {
-      ApplyColumnSwap(system, step, longest_column);
+      detail::ApplyColumnSwap(system, step, longest_column);
     }
-    ApplyEliminationBelowPivot(system, step);
+    detail::ApplyEliminationBelowPivot(system, step);
     const double pivot = math::Abs(system.entries[step][step]);
     if (step == 0) {
       largest_pivot = pivot;
@@ -203,7 +212,7 @@ FLUIDITY_CPU_AND_GPU inline LinearFit SolveLinearFit(const LinearFitAccumulator&
   if (!has_full_rank) {
     return {.value = 0.0, .change = Vec3{.x = 0.0, .y = 0.0, .z = 0.0}, .has_full_rank = false};
   }
-  return SolveByBackSubstitution(system);
+  return detail::SolveByBackSubstitution(system);
 }
 
 // Fits the sources in the order given: the same as ApplyFitSource for each source on a new accumulator, then

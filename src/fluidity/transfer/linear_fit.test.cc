@@ -284,6 +284,41 @@ TEST(SolveLinearFit, ThinButAboveTheRatio_KeepsFullRank) {
   EXPECT_NEAR(fit.change.z, 5000.0, 1e-5);
 }
 
+TEST(SolveLinearFit, OneSidedNearlyConstantX_LosesRankOnlyWithPivoting) {
+  // 49 sources with Y and Z from -3 to 3 and X = 3.5 plus or minus 3e-10 (plus when Y + Z is odd), all inside radius
+  // 4. The X column is almost parallel to the constant column. The pivoted last-to-first ratio is 2.5e-11, below the
+  // 1e-10 tolerance, so the fit is lost. A solve without column moves that compares every diagonal entry with the
+  // largest one has the ratio 1.5e-10 and accepts it.
+  std::vector<Vec3> offsets;
+  std::vector<double> values;
+  for (int offset_z = -3; offset_z <= 3; ++offset_z) {
+    for (int offset_y = -3; offset_y <= 3; ++offset_y) {
+      const bool is_odd = ((offset_y + offset_z) % 2) != 0;
+      offsets.push_back({
+          .x = is_odd ? 3.5 + 3e-10 : 3.5 - 3e-10,
+          .y = static_cast<double>(offset_y),
+          .z = static_cast<double>(offset_z),
+      });
+      values.push_back(1.0 + static_cast<double>(offset_y));
+    }
+  }
+  EXPECT_TRUE(CheckRankLoss(SolveFromVectors(offsets, values)));
+}
+
+TEST(SolveLinearFit, NaNValue_GivesNaNValueWithFullRank) {
+  // The rank depends on the offsets only. A NaN value is neither hidden as rank loss nor replaced.
+  const std::vector<Vec3> offsets = {
+      {.x = 0, .y = 0, .z = 0},
+      {.x = 1, .y = 0, .z = 0},
+      {.x = 0, .y = 1, .z = 0},
+      {.x = 0, .y = 0, .z = 1},
+  };
+  const std::vector<double> values = {std::numeric_limits<double>::quiet_NaN(), 1.0, 2.0, 3.0};
+  const LinearFit fit = SolveFromVectors(offsets, values);
+  EXPECT_TRUE(fit.has_full_rank);
+  EXPECT_TRUE(std::isnan(fit.value));
+}
+
 TEST(SolveLinearFit, FourPointsInGeneralPosition_HasFullRank) {
   const std::vector<Vec3> offsets = {
       {.x = 0, .y = 0, .z = 0},
