@@ -67,6 +67,14 @@ FindLowestFailureOnGpu(const ParticlesStorage& storage, const ParticleFields& fi
   if (lowest_failing_id == kNoFailingParticleId) {
     return ParticlesFailure{};
   }
+  // The record is cleared first, so a record left by an earlier check, even one of the same id, cannot pass the id
+  // test below.
+  const ParticlesFailure cleared_failure{};
+  if (const std::expected<void, BufferError> cleared =
+          WriteBuffer(std::span<const ParticlesFailure>(&cleared_failure, 1), storage.run_on_failure, 0);
+      !cleared.has_value()) {
+    return std::unexpected(ToParticlesFailure(cleared.error(), sizeof(ParticlesFailure)));
+  }
   const RunOnCallStatus written =
       WriteLowestFailureOnGpu(fields, storage.lowest_failing_id.data(), storage.run_on_failure.data());
   if (written != RunOnCallStatus::kDone) {
@@ -78,7 +86,8 @@ FindLowestFailureOnGpu(const ParticlesStorage& storage, const ParticleFields& fi
       !read.has_value()) {
     return std::unexpected(ToParticlesFailure(read.error(), sizeof(ParticlesFailure)));
   }
-  // The record must be that of the lowest id found. Another id, or none, means no thread wrote the record.
+  // The record must be that of the lowest id found. The record was cleared before the call and real ids start at 1,
+  // so a record without that id means no thread wrote it.
   if (failure.particle_id != lowest_failing_id) {
     return std::unexpected(ParticlesFailure{.error = ParticlesError::kInternalFault, .particle_id = lowest_failing_id});
   }
