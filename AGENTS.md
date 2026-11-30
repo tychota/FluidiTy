@@ -110,8 +110,8 @@ particle and cell verbs of the glossary:
   `ApplyForces`, `DriveWaves`, `CollideSolids`, `FindLiquidSurface`, `SolveViscosityAndPressure`,
   `SolvePressure`, `SaveGridAfterPressure`, `GridToParticles`, `MoveParticles`, `MakeFoamAndSpray`,
   `CheckStep`, `CommitStep`, `ResizeCells`.
-- Particle verbs: `AddParticles`, `SplitParticle`, `MergeParticles`, `RemoveParticles`, `AdjustParticleCount`,
-  `MixParticleVelocity`, `GroupParticlesByBlock`.
+- Particle verbs: `AddParticles`, `RemoveParticles`, `AdjustParticleCount`, `MixParticleVelocity`,
+  `GroupParticlesByBlock`.
 - Cell verbs: `SplitCell`, `MergeCells`.
 
 ## Comment rules
