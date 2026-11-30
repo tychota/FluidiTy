@@ -1,0 +1,14 @@
+src/fluidity/particles/particles_snapshot_cpu.cc
+  h_745d560834e283 273
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "74db9e67ea708e9a3b93ad994684f6e1e12acddf",
+  "prompts": {},
+  "humans": {
+    "h_745d560834e283": {
+      "author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
