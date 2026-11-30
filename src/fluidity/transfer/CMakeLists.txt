@@ -5,6 +5,7 @@ fluidity_add_headers(
   grid_at_particle.h
   grid_from_particles.h
   grid_snapshot.h
+  linear_fit.h
   material_set.h
   on_processor_views.h
   solids_at_faces.h
@@ -12,11 +13,18 @@ fluidity_add_headers(
   transfer_error.h
   transfer_message.h
   transfer_settings.h
+  velocity_fit.h
 )
 
 target_sources(fluidity PRIVATE material_set.cc transfer_arrays_cpu.cc transfer_message.cc)
 
 fluidity_add_test(failure_mapping_test SOURCES failure_mapping.test.cc LABEL cpu)
+fluidity_add_test(linear_fit_test SOURCES linear_fit.test.cc LABEL cpu)
+fluidity_add_test(
+  linear_fit_shared_gpu_compile_test
+  SOURCES linear_fit.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
 fluidity_add_test(material_set_test SOURCES material_set.test.cc LABEL cpu)
 fluidity_add_test(
   on_processor_views_shared_gpu_compile_test
@@ -28,3 +36,4 @@ fluidity_add_test(transfer_arrays_no_gpu_test SOURCES transfer_arrays.no_gpu.tes
 fluidity_add_test(transfer_settings_test SOURCES transfer_settings.test.cc LABEL cpu)
 fluidity_add_test(transfer_error_shared_gpu_compile_test SOURCES transfer_error.shared.gpu_compile.test.cu LABEL no_gpu)
 fluidity_add_test(transfer_message_test SOURCES transfer_message.test.cc LABEL cpu)
+fluidity_add_test(velocity_fit_test SOURCES velocity_fit.test.cc LABEL cpu)
