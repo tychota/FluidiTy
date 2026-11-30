@@ -1,0 +1,27 @@
+docs/method-paper/figures/filled_face.typ
+  s_57b17a821364a4::t_13db58d7f0dabb 65-88
+docs/method-paper/figures/fixed_order.typ
+  s_57b17a821364a4::t_4986d3c567ff83 56,70-71
+docs/method-paper/figures/grid_snapshots.typ
+  s_57b17a821364a4::t_3ce07de0ebb685 33
+docs/method-paper/figures/same_side_weights.typ
+  s_57b17a821364a4::t_b3b959aea075e7 43,45,69,77-83,86-89,91-93
+docs/method-paper/fluidity-method.typ
+  s_57b17a821364a4::t_3a8d9fe070c21c 3887-3888,4038-4039,4168-4169
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ee5e50b7803e25af40b97360b495c83db201a81e",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
