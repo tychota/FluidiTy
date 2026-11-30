@@ -412,9 +412,10 @@ TEST(ComputeSplitGenerations, ElevenGenerations_AreReachableInAFrameOfTwelveSize
   EXPECT_EQ(ComputeDescendantCount(generations), std::uint64_t{1} << 33U);
 }
 
-// A pass with 2^33 new particles has room by the limits of a try that allows them, and is rejected by the 32-bit
-// counts, with the excess over 2^32 - 1.
-TEST(ComputeRoomExcess, MoreThan32BitsOfNewParticles_IsRejectedWhateverTheRoom) {
+// The private form of the third check. A pass with 2^33 new particles has room by the limits of a try that allows them,
+// which BuildParticles never builds (it bounds max_particle_count + max_added_per_try by 2^32 - 1), and is flagged as
+// beyond the 32-bit counts, with the excess over 2^32 - 1. The caller turns the flag into kInternalFault.
+TEST(ComputeRoomExcess, MoreThan32BitsOfNewParticlesInARoomNoParticlesHas_IsFlaggedBeyondTheCounts) {
   const RoomOfMaterial roomy = {
       .waiting_count = 0,
       .removal_mark_count = 0,
@@ -422,9 +423,12 @@ TEST(ComputeRoomExcess, MoreThan32BitsOfNewParticles_IsRejectedWhateverTheRoom) 
       .max_added_per_try = std::uint64_t{1} << 40U,
       .max_particle_count = std::uint64_t{1} << 40U,
   };
-  EXPECT_EQ(ComputeRoomExcess(kLargestNewParticleCountPerMaterial, 1, roomy), 0.0);
-  const double excess = ComputeRoomExcess(std::uint64_t{1} << 33U, 1, roomy);
-  EXPECT_EQ(excess, static_cast<double>((std::uint64_t{1} << 33U) - kLargestNewParticleCountPerMaterial));
+  const RoomCheck fits = ComputeRoomExcess(kLargestNewParticleCountPerMaterial, 1, roomy);
+  EXPECT_EQ(fits.excess, 0.0);
+  EXPECT_FALSE(fits.is_beyond_32_bit_counts);
+  const RoomCheck beyond = ComputeRoomExcess(std::uint64_t{1} << 33U, 1, roomy);
+  EXPECT_EQ(beyond.excess, static_cast<double>((std::uint64_t{1} << 33U) - kLargestNewParticleCountPerMaterial));
+  EXPECT_TRUE(beyond.is_beyond_32_bit_counts);
 }
 
 TEST(ComputeRoomExcess, WaitingListThenParticleLimit_AreCheckedInThatOrder) {
@@ -436,9 +440,9 @@ TEST(ComputeRoomExcess, WaitingListThenParticleLimit_AreCheckedInThatOrder) {
       .max_particle_count = 150,
   };
   // 41 new particles: the waiting list would hold 51, one more than its 50.
-  EXPECT_EQ(ComputeRoomExcess(41, 3, room), 1.0);
+  EXPECT_EQ(ComputeRoomExcess(41, 3, room).excess, 1.0);
   // 40 new particles: the list holds 50; the particles after are 100 - (2 + 0) + 50 = 148, within 150.
-  EXPECT_EQ(ComputeRoomExcess(40, 0, room), 0.0);
+  EXPECT_EQ(ComputeRoomExcess(40, 0, room).excess, 0.0);
   // The same pass under a limit of 140 particles: 148 - 140 = 8 too many.
   const RoomOfMaterial tight = {
       .waiting_count = 10,
@@ -447,7 +451,7 @@ TEST(ComputeRoomExcess, WaitingListThenParticleLimit_AreCheckedInThatOrder) {
       .max_added_per_try = 50,
       .max_particle_count = 140,
   };
-  EXPECT_EQ(ComputeRoomExcess(40, 0, tight), 8.0);
+  EXPECT_EQ(ComputeRoomExcess(40, 0, tight).excess, 8.0);
 }
 
 }  // namespace

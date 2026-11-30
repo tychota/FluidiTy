@@ -10,8 +10,9 @@
 //   particles with and without kCarriesFittedChange (the stored matrix read as zero, and its energy lost), a mixture
 //   whose fractions merge, two plate sides in one cell, a particle limit that is just met, a cell whose run crosses
 //   the limit of a thread block, and the cascade from fine cells to coarse ones and back.
-//   Example: the case "flags off" holds the split parent and the eight close particles with their kCarriesFittedChange
-//   flag cleared and a stored matrix that is not zero.
+//   Example: the case "flags off and on" holds the split parent, the eight close particles and the three
+//   waiting ones with their kCarriesFittedChange flag cleared and a stored matrix that is not zero, and a second
+//   material with the flag on.
 //
 // Owns:    CaseGrid, CountCaseMaterial, CountCase, BuildCascadeCountCase, BuildCountCases, ComputePassCount,
 //          CaseGrids, BuildCaseGrids, FindGridOfPass, ApplyFirstCommit, ApplyFittedChangeOffForTest

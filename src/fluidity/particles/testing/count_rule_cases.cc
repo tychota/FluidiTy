@@ -252,7 +252,7 @@ CountCase BuildMixtureCase() {
 
 // The cascade particles in a liquid that carries a plate side: the parent and the three waiting on one side, and the
 // close ones on two sides that alternate in id order inside one cell, so the cell holds two classes of eight that merge
-// at once, one class of three that waits, and the descendants of the parent keep its side.
+// at once, the three that wait are in another cell, and the descendants of the parent keep its side.
 CountCase BuildPlateSidesCase() {
   CountCase count_case;
   count_case.name = "two plate sides";

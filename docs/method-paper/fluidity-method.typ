@@ -188,8 +188,11 @@ tolerance that each module states, as an absolute floor plus a term relative to 
 results bit-identical across GPU models, compilers or machines. The reason is that floating-point addition depends
 on order. In doubles, (0.1 + 0.2) + 0.3 gives 0.6000000000000001, while 0.1 + (0.2 + 0.3) gives 0.6. The CPU loop
 and the GPU function add the same numbers in different orders, so their last bits can differ. The sums of
-@sec-fixed-order-sums are the exception: they add the same pairs in the same order on both processors, so they give
-the same bits, unless the result is NaN, whose bits IEEE 754 leaves open.
+@sec-fixed-order-sums are the first exception: they add the same pairs in the same order on both processors, so they
+give the same bits, unless the result is NaN, whose bits IEEE 754 leaves open. The count rule of
+@sec-adjust-count is a second exception: one coding of its steps runs on both processors, in a fixed order, with no
+contraction and only addition, subtraction, multiplication, division and square root, so its counts, places, ids,
+snapshot bytes and energies are the same bits.
 
 A single math function has no sum whose order could differ, so it is a narrower case than a whole operation, and
 the math functions that the shared formulas call come in two groups. Floor, absolute value, minimum, maximum and
@@ -3204,12 +3207,12 @@ of $N$ liquids adds $8 N$ bytes in each of two buffers, 16 $N$ more. Snow has no
 72 + 8 bytes more in each buffer. The ten common arrays are $8 + 24 + 24 + 24 + 72 + 8 + 8 + 8 + 1 + 1 = 178$ bytes,
 so snow has $178 + 80 = 258$ bytes in each of two buffers; with the same 49 bytes of try and grouping space that is
 $2 times 258 + 49 = 565$ bytes. A springy solid carries `springy_deformation` and `plate_side`, also 80 bytes more than
-the common arrays, and so has the same 565 bytes. Gas markers carry no extra array: 407 bytes. A material
-that may be split and merged adds the 4 + 4 bytes of the count rule counts, 4 for each particle and 4 for each cell
-place, so one liquid takes 411 bytes for each particle and also 4 bytes for each cell place. When some material may be
-split and merged, `Particles` also holds the count rule's working records once, four more entries: 200 bytes of status
-for each such material, 8 bytes of new particles for each cell block and such material, and two energy partials of 8
-bytes for each cell block, so a pass allocates nothing.
+the common arrays, and so has the same 565 bytes. Gas markers carry no extra array: 407 bytes before the count rule
+counts, 411 with them. A material that may be split and merged adds the 4 + 4 bytes of the count rule counts, 4 for
+each particle and 4 for each cell place, so one liquid takes 411 bytes for each particle and also 4 bytes for each
+cell place. When some material may be split and merged, `Particles` also holds the count rule's working records once,
+four more entries: 200 bytes of status for each such material, 8 bytes of new particles for each cell block and such
+material, and two energy partials of 8 bytes for each cell block, so a pass allocates no run memory and no GPU memory.
 
 #figure(
   align(left, {
@@ -3660,18 +3663,20 @@ particles of the cell and whichever thread blocks they fall into. The items add 
 integer additions, one counter for each number of generations of a split, so that the host forms the number of
 descendants exactly as a loop over the parents would. The host reads the record, makes the checks in the same order
 (marks, then room, then ids), and turns each of the two arrays of counts into places with an exclusive prefix sum of
-integers (@sec-stable-order). A pass that would make more than $2^(32) - 1$ new particles of a material fails with
-`kTooManyParticles`, whatever the room, because the counts and places are 32-bit. An item's place in the waiting list is
+integers (@sec-stable-order). A pass whose new particles of a material do not fit its room fails with
+`kTooManyParticles`. The waiting-list check also holds the new particles of a material
+below $2^(32) - 1$, the width of the counts and places, because `BuildParticles` bounds
+`max_particle_count + max_added_per_try` by $2^(32) - 1$. An item's place in the waiting list is
 its sum plus the merged particles of the earlier blocks (for a parent) or the descendants of the blocks up to its own
 (for a merge), and its id is the same count from the ids given before its block, which one thread sums over the new
 particles of every block and material in order. Then the same items write their own places, their own removal marks and
 their own `merge_wait_passes`. The energies are one partial for each block, made by one item for each block in grouped
 order and summed by the tree sum on the CPU, so the places, the ids, the counts and the energies are the same on both
-processors. Every working array of the pass is one of the memory entries of @tab-particle-memory, so no pass allocates.
-The thread that decides a chunk keeps its eight particles and the merge made from them as locals, more than the driver's
-default stack of 1,024 bytes, so the memory plan of a run that uses the GPU adds the entry "particles: GPU stack of the
-count rule" (`BuildCountRuleStackEstimate`), counted once for the largest stack of its modules, and `BuildParticles`
-raises the stack when it builds the particles.
+processors. Every working array of the pass is one of the memory entries of @tab-particle-memory, so a pass allocates
+no run memory and no GPU memory. The thread that decides a chunk keeps its eight particles and the merge made from
+them as locals, more than the driver's default stack of 1,024 bytes, so the memory plan of a run that uses the GPU
+adds the entry "particles: GPU stack of the count rule" (`BuildCountRuleStackEstimate`), counted once for the largest
+stack of its modules, and `BuildParticles` raises the stack when it builds the particles.
 
 *The bound.* A group of two or more particles of one class persists at most 16 passes after it last gained a member,
 unless the gap test stops it; at most one lone particle per cell, material, side, `flags` and size level

@@ -39,8 +39,8 @@
 //   arrays are the storage's, counted in the memory estimate: the material's count_rule_counts (one entry for each
 //   particle) and count_rule_cell_counts (one for each cell place), and, for all materials, a status record for each
 //   material, one number of new particles for each block and material, and two energy partials for each block; the
-//   order buffers serve the prefix sums. Nothing is allocated while a pass runs. The call may be made with the grid and
-//   the particles on either processor, the same for both.
+//   order buffers serve the prefix sums. No run memory or GPU memory is allocated while a pass runs. The call may be
+//   made with the grid and the particles on either processor, the same for both.
 // Implementation uses: ComputeSplitGenerations, ComputeDescendant, ComputeParticleEnergy, ApplyToEachChunkOfRun,
 //          ComputeIsMergeDue, ComputeDescendantTotal, ComputeRoomExcess (particles/adjust_particle_count_steps.h),
 //          ComputeMergedParticle, ComputeMergedFractions (particles/split_and_merge_math.h), BuildFieldsToRead,
@@ -152,23 +152,25 @@ struct AdjustParticleCountResult {
 //        kTooManyParticles  the new particles do not fit the material's waiting list (max_added_per_try), or the
 //                           material would have more than max_particle_count particles after the next grouping: the
 //                           particles it holds that no split or merge replaces, plus the waiting ones, plus the new
-//                           ones, or the pass would make more than 2^32 - 1 new particles of the material, whatever the
-//                           room (the counts and places are 32-bit; kLargestNewParticleCountPerMaterial), on the CPU
-//                           and on the GPU alike (material_index; magnitude the excess over the first limit that
-//                           fails, in that order)
+//                           ones (material_index; magnitude the excess over the first limit that fails, in that
+//                           order). The waiting-list check also holds the new particles of a material below 2^32 - 1,
+//                           the width of the counts and places, because BuildParticles bounds
+//                           max_particle_count + max_added_per_try by 2^32 - 1
 //        kIdsExhausted      the new ids would pass the largest 64-bit number (material 0; magnitude the try's next
 //                           id)
 //        kRunOnCallFailed   a GPU call failed (the particles are on the GPU)
 //        kInternalFault     a read of the arrays, the removal marks or the prefix sum failed in a way no call
 //                           produces; also when the try's adjusted-block array does not have one byte per block of the
-//                           grouping, or the storage lacks a working record for the range, which no call produces
-//        kOutOfMemory       the prefix sum could not get its memory (magnitude the bytes asked); no other memory is
-//                           asked for in a pass
-//        Every check is made before the first write, and no memory is allocated while the pass runs, so a failure
-//        leaves the try unchanged: nothing waits that did not before, no id was given, no mark or merge_wait_passes was
-//        written, and no block is marked adjusted. The exception is a failure of the merge_wait_passes arrays or of a
-//        launch after them (kRunOnCallFailed, or kInternalFault from the arrays): the arrays may be partly written and
-//        written marks may be set, so the caller rejects the try.
+//                           grouping, or the storage lacks a working record for the range, or a pass would make
+//                           more than 2^32 - 1 new particles of a material past the room checks, which no call
+//                           produces
+//        No failure of a pass is kOutOfMemory: the prefix sum allocates nothing.
+//        Every check is made before the first write, and no run memory or GPU memory is allocated while the pass runs
+//        (the host builds small lists of one entry for each material or block), so a failure leaves the try unchanged:
+//        nothing waits that did not before, no id was given, no mark or merge_wait_passes was written, and no block is
+//        marked adjusted. The exception is a failure of the merge_wait_passes arrays or of a launch or a read after
+//        them (kRunOnCallFailed, or kInternalFault from the arrays): the arrays may be partly written and written marks
+//        may be set, so the caller rejects the try.
 // Read: docs/method-paper/fluidity-method.typ <sec-particles>
 std::expected<AdjustParticleCountResult, ParticlesFailure>
 AdjustParticleCount(ParticlesTry& particles_try, const grid::StaggeredGrid& grid, grid::CellBlockRange cell_blocks);

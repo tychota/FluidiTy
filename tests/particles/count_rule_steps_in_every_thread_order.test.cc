@@ -14,6 +14,8 @@
 
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/tree_sum.h"
+#include "fluidity/base/vec3.h"
+#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/cell_block_range.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
@@ -364,6 +366,66 @@ std::string BuildModeText(const PassMode& mode) {
   return order + ", " + (mode.launch.thread_count == 0 ? "one item per thread" : "seven items per thread");
 }
 
+// After pass 1 of the case "flags off and on": the 64 descendants of the parent (mass 8 / 64) of the liquid, whose
+// kCarriesFittedChange flag is cleared, all have the parent's velocity {1, 2, 3}, since its matrix is read as zero;
+// those of the gas markers, whose flag is on, differ from it.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+void CheckFlagsOffBranchRan(const ParticlesSnapshot& after_pass_one) {
+  constexpr double kDescendantMass = 8.0 / 64.0;
+  const std::array<std::size_t, 2> materials = {0, 1};
+  for (const std::size_t material_index : materials) {
+    const ParticlesSnapshot::Material& material = after_pass_one.materials[material_index];
+    std::size_t descendant_count = 0;
+    std::size_t descendants_with_the_parent_velocity = 0;
+    for (std::size_t index = 0; index < material.particle_count; ++index) {
+      if (material.mass[index] != kDescendantMass) {
+        continue;
+      }
+      ++descendant_count;
+      const Vec3 velocity = material.velocity_for_next_step[index];
+      descendants_with_the_parent_velocity += velocity.x == 1.0 && velocity.y == 2.0 && velocity.z == 3.0 ? 1 : 0;
+    }
+    EXPECT_EQ(descendant_count, 64U) << material_index;
+    if (material_index == 0) {
+      EXPECT_EQ(descendants_with_the_parent_velocity, 64U);
+      for (const std::uint8_t flags : material.flags) {
+        EXPECT_EQ(flags & kCarriesFittedChange, 0);
+      }
+    } else {
+      EXPECT_LT(descendants_with_the_parent_velocity, 64U);
+    }
+  }
+}
+
+// After pass 1 of the case "two plate sides": the cell of the close particles gave two merged particles of mass 8, one
+// of side A with the velocity of its class, zero, and one of side B with {0.5, 0, -0.25}; the descendants of the parent
+// keep side A.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+void CheckPlateSidesBranchRan(const ParticlesSnapshot& after_pass_one) {
+  const ParticlesSnapshot::Material& material = after_pass_one.materials[0];
+  std::size_t merged_of_side_a = 0;
+  std::size_t merged_of_side_b = 0;
+  for (std::size_t index = 0; index < material.particle_count; ++index) {
+    if (material.mass[index] != 8.0) {
+      continue;
+    }
+    const Vec3 velocity = material.velocity_for_next_step[index];
+    if (material.plate_side[index].side == contact::SolidSide::kAlongNormal) {
+      ++merged_of_side_a;
+      EXPECT_NEAR(velocity.x, 0.0, 1e-12);
+      EXPECT_NEAR(velocity.y, 0.0, 1e-12);
+      EXPECT_NEAR(velocity.z, 0.0, 1e-12);
+    } else {
+      ++merged_of_side_b;
+      EXPECT_NEAR(velocity.x, 0.5, 1e-12);
+      EXPECT_NEAR(velocity.y, 0.0, 1e-12);
+      EXPECT_NEAR(velocity.z, -0.25, 1e-12);
+    }
+  }
+  EXPECT_EQ(merged_of_side_a, 1U);
+  EXPECT_EQ(merged_of_side_b, 1U);
+}
+
 // Says what the CPU's passes of a case must show, so that the case does run the branch it was made for: the numbers
 // are worked by hand from the particles of the case.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
@@ -385,6 +447,7 @@ void CheckTheCaseRunsItsBranch(const CountCase& count_case, const PassHistory& e
     EXPECT_EQ(results[0].split_count, 2U);
     EXPECT_EQ(results[0].merged_group_count, 2U);
     EXPECT_GT(results[0].kinetic_energy_lost, 0.0);
+    CheckFlagsOffBranchRan(expected.snapshots[0]);
   } else if (count_case.name == "chunk too spread to merge") {
     for (const AdjustParticleCountResult& result : results) {
       EXPECT_EQ(result.skipped_too_spread_count, 1U);
@@ -401,9 +464,12 @@ void CheckTheCaseRunsItsBranch(const CountCase& count_case, const PassHistory& e
     EXPECT_EQ(results[0].merged_group_count, 2U);
     EXPECT_EQ(results[0].waiting_particle_count, 3U);
     EXPECT_EQ(results[15].merged_group_count, 1U);
+    CheckPlateSidesBranchRan(expected.snapshots[0]);
   } else if (count_case.name == "particle limit just met") {
     EXPECT_EQ(results[0].split_count, 1U);
     EXPECT_EQ(results[0].merged_group_count, 1U);
+    // 12 particles, 9 replaced, 65 new: the 68 of the limit, which fits exactly.
+    EXPECT_EQ(expected.snapshots[0].materials[0].particle_count, 68U);
   } else if (count_case.name == "three levels") {
     const std::array<std::size_t, 4> merged = {8, 1, 0, 0};
     const std::array<std::size_t, 4> split = {0, 0, 1, 8};

@@ -292,8 +292,9 @@ FLUIDITY_CPU_AND_GPU inline void ApplyStatusSum(CountRuleStatus& total, const Co
 inline constexpr std::uint64_t kNewParticleTotalCeiling = std::uint64_t{1} << 60U;
 
 // The most new particles (descendants and merged particles) one material may make in one pass: the counts and places of
-// the prefix sums are 32-bit. A pass that would make more is rejected whatever the room (ComputeRoomExcess), on the CPU
-// and on the GPU alike. The count of one parent saturates at this number.
+// the prefix sums are 32-bit. No pass of a Particles reaches it: BuildParticles keeps max_particle_count +
+// max_added_per_try within 2^32 - 1, so the waiting-list check of ComputeRoomExcess already holds the new particles of
+// a material below it. The count of one parent saturates at this number.
 inline constexpr std::uint64_t kLargestNewParticleCountPerMaterial = 0xFFFFFFFFULL;
 
 // Computes the number of descendants of all the parents of `tally`, saturating at kNewParticleTotalCeiling: the sum
@@ -323,29 +324,41 @@ struct RoomOfMaterial {
   std::uint64_t max_particle_count = 0;  // The particles of the material after the next grouping.
 };
 
+// What ComputeRoomExcess found for one material in one pass.
+struct RoomCheck {
+  double excess = 0;  // Particles over the first limit that failed, in the order of the checks; 0 when they fit.
+  bool is_beyond_32_bit_counts = false;  // The new particles passed kLargestNewParticleCountPerMaterial.
+};
+
 // Gives the excess over the room for the new particles of one material in one pass, or 0 when they fit. Checks in this
 // order: the waiting list holds max_added_per_try particles; the grouping that follows keeps the particles no split or
 // merge replaces, the waiting ones and the new ones, which must stay within max_particle_count; and the new particles
 // of the pass are at most kLargestNewParticleCountPerMaterial. The first check that fails gives its excess.
+// The third check cannot fail for the room of a Particles: BuildParticles rejects settings whose
+// max_particle_count + max_added_per_try is above 2^32 - 1, so the first check already keeps the new particles below
+// it. A caller treats is_beyond_32_bit_counts as an internal fault.
 // Units: particles.
 // Requires: `new_particle_total` is at most kNewParticleTotalCeiling; `replaced_by_this_pass` is the number of parents
 //   and merged members of the pass, at most the particles of the try.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters): two counts of particles, as the callers name them.
-inline double
+inline RoomCheck
 ComputeRoomExcess(std::uint64_t new_particle_total, std::uint64_t replaced_by_this_pass, const RoomOfMaterial& room) {
   const std::uint64_t waiting_after = room.waiting_count + new_particle_total;
   if (waiting_after > room.max_added_per_try) {
-    return static_cast<double>(waiting_after - room.max_added_per_try);
+    return {.excess = static_cast<double>(waiting_after - room.max_added_per_try)};
   }
   const std::uint64_t replaced_total = room.removal_mark_count + replaced_by_this_pass;
   const std::uint64_t particles_after = room.particle_count - replaced_total + waiting_after;
   if (particles_after > room.max_particle_count) {
-    return static_cast<double>(particles_after - room.max_particle_count);
+    return {.excess = static_cast<double>(particles_after - room.max_particle_count)};
   }
   if (new_particle_total > kLargestNewParticleCountPerMaterial) {
-    return static_cast<double>(new_particle_total - kLargestNewParticleCountPerMaterial);
+    return {
+        .excess = static_cast<double>(new_particle_total - kLargestNewParticleCountPerMaterial),
+        .is_beyond_32_bit_counts = true,
+    };
   }
-  return 0;
+  return {};
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 

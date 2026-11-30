@@ -399,13 +399,17 @@ std::expected<AdjustParticleCountResult, ParticlesFailure> AdjustParticleCountWi
     descendant_totals[pass_index] = ComputeDescendantTotal(tally);
     const std::uint64_t new_particle_total =
         std::min(descendant_totals[pass_index] + tally.merged_chunk_count, kNewParticleTotalCeiling);
-    const double excess = ComputeRoomExcess(
+    const RoomCheck room_check = ComputeRoomExcess(
         new_particle_total,
         tally.split_parent_count + tally.merged_member_count,
         BuildRoomOfMaterial(storage, state.materials[material], material)
     );
-    if (excess > 0) {
-      return std::unexpected(ToFailure(ParticlesError::kTooManyParticles, material, excess));
+    if (room_check.is_beyond_32_bit_counts) {
+      // No settings produce this: BuildParticles bounds max_added_per_try below 2^32 - 1.
+      return std::unexpected(ToFailure(ParticlesError::kInternalFault, material, 0));
+    }
+    if (room_check.excess > 0) {
+      return std::unexpected(ToFailure(ParticlesError::kTooManyParticles, material, room_check.excess));
     }
     all_new_particle_total = std::min(all_new_particle_total + new_particle_total, kNewParticleTotalCeiling);
   }

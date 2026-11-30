@@ -142,8 +142,11 @@ std::vector<ParticlesArrayPlan> BuildParticlesArrayPlan(const ParticlesSettings&
 // Units: bytes, through ComputeMemoryBytes.
 // Example: one liquid of 1,000 particles with no waiting list on a grid of room for 1 cell block: the entries add up
 //   to 411 x 1,000 bytes for the particles (407 for its arrays and 4 for the count rule counts of the particles),
-//   2 x (8 x 2 + 256) + 6 for the one block, the order buffers and sum buffers of ComputeOrderBuffersSize and
-//   ComputeSumBuffersSize, and 8 + 24 bytes of the two records.
+//   2 x (8 + 256) + 6 = 534 for the one block, plus 4 x 64 = 256 for the count rule counts of its cell places, 8 for
+//   its new particles of the block and 2 x 8 for the energy partials, the order buffers and sum buffers of
+//   ComputeOrderBuffersSize and ComputeSumBuffersSize, and the entries kept once: 200 for the status of the count
+//   rule, 8 + 8 + 8 for the new particles and the two energies of the block (one block), and 8 + 24 for the lowest
+//   failing id and the GPU failure.
 // Requires: nothing. Fails: never.
 std::vector<MemoryEstimateEntry> BuildParticlesMemoryEstimate(const ParticlesSettings& settings);
 
