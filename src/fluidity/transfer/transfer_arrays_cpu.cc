@@ -131,7 +131,7 @@ std::expected<GridSnapshot, TransferFailure> BuildGridSnapshot(
   if (!processor.has_value()) {
     return std::unexpected(processor.error());
   }
-  // Design 5.3 and 5.5: values filled from solved source faces exist after pressure only.
+  // Design 3 and 5.5: values filled from solved source faces exist after pressure only.
   if (time == GridTime::kBeforeForces && filled_from_solved == FilledFromSolved::kKept) {
     return std::unexpected(TransferFailure{.error = TransferError::kBadInput});
   }
