@@ -3884,9 +3884,8 @@ below 0, has nothing to give or to read: that is the error `kNoFaceOnSameSide`.
 #figure(
   same-side-weights-figure(),
   placement: auto,
-  caption: [One particle beside a plate, with its nearby faces on the three face sets of a vertical slice (the Y faces
-    are seen end on). Faces across the plate are hollow and left out; each kept face is a dot whose area is its weight
-    $hat(w)_f$. The mean offset $bold(m)$ (arrow) points toward the kept faces.],
+  caption: [The mean offset $bold(m)$ (arrow, drawn 3 times larger) points from the particle toward the kept faces.
+    Dot area is the weight $hat(w)_f$; faces across the plate are hollow and left out; Y faces are seen end on.],
 ) <fig-same-side-weights>
 
 == Particles to the grid <sec-particles-to-grid>
@@ -4036,9 +4035,8 @@ instead of scanning every face, and the snapshot stages read source faces up to 
 #figure(
   filled-face-figure(),
   placement: auto,
-  caption: [One face $f$ filled for a particle on the other side of a plate. The source faces of the particle's side
-    inside the dashed circle of radius 2 give the fit; the fitted velocity at $f$ then loses its part along the
-    plate's normal $bold(n)$.],
+  caption: [The correction at a filled face $f$: the fitted velocity loses its part along the plate's normal
+    $bold(n)$ and keeps the part along the plate.],
 ) <fig-filled-face>
 
 *After the pressure.* The second snapshot fills in the same way, with sides and solids at the end pose, and one more
@@ -4167,8 +4165,8 @@ example is extreme on purpose: it shows that the order of additions is part of t
 #figure(
   fixed-order-figure(),
   placement: auto,
-  caption: [The worked example. One partial for each source block, added by block index, gives the same values in the
-    face-owned loop and in a block-owned scheme; one running sum over the whole visit gives another value.],
+  caption: [One partial for each source block, added by block index, gives $0$ in both schemes; the running sum over
+    the whole visit (not used) gives $1$.],
 ) <fig-fixed-order>
 
 *Ranges and borders.* `ParticlesToGrid` for a range of blocks writes the faces the range owns and reads the particle

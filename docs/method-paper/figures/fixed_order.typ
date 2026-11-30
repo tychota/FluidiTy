@@ -53,7 +53,7 @@
   // Right: the partials.
   draw-partials-line(
     "loop",
-    3.2,
+    3.6,
     "face-owned loop (CPU and GPU)",
     [block 0 \ $10^16$],
     [block 1 \ $-10^16$],
@@ -67,6 +67,6 @@
     [block 1 \ $-10^16$],
     [sum \ $0$],
   )
-  content((5.4, 0.2 + 0.75), anchor: "west", padding: 0.0, label[one running sum (not used)])
-  labelled-box("running", (10.8, 0.2), 1.7, 0.9, label[sum \ $1$], box-fill: white)
+  content((5.4, -0.1 + 0.75), anchor: "west", padding: 0.0, label[one running sum (not used)])
+  labelled-box("running", (10.8, -0.1), 1.7, 0.9, label[sum \ $1$], box-fill: white)
 })

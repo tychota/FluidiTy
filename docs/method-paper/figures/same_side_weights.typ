@@ -40,8 +40,9 @@
   let unit = 0.82
   let cell-count-x = 5
   let cell-count-y = 4
-  let position = (2.35, 1.7)
+  let position = (2.1, 1.7)
   let plate-x = 1.8
+  let offset-scale = 3.0
   let to-drawing(point) = cell-grid-point(origin, unit, point)
   let cells = range(cell-count-y).map(y => range(cell-count-x).map(x => (x, y, 0))).flatten().chunks(3)
   cell-grid(origin, cells, unit: unit)
@@ -65,7 +66,7 @@
     circle(to-drawing(centre), radius: 0.07, fill: white, stroke: guide-stroke + palette.muted.darken(35%))
   }
   for (centre, raw-weight) in kept.zip(raw-weights) {
-    let dot-radius = calc.max(0.4 * calc.sqrt(raw-weight / weight-sum), 0.035)
+    let dot-radius = 0.4 * calc.sqrt(raw-weight / weight-sum)
     circle(to-drawing(centre), radius: dot-radius, fill: palette.liquid, stroke: none)
   }
   line(
@@ -73,13 +74,23 @@
     to-drawing((plate-x, cell-count-y + 0.1)),
     stroke: 2.2 * geometry-stroke + palette.solid,
   )
-  let mean-point = (position.at(0) + mean-offset.at(0), position.at(1) + mean-offset.at(1))
+  // The offset is small, so the arrow is drawn `offset-scale` times larger; the caption says so.
+  let mean-point = (
+    position.at(0) + offset-scale * mean-offset.at(0),
+    position.at(1) + offset-scale * mean-offset.at(1),
+  )
+  // A white underlay keeps the arrow readable where it crosses a dot.
+  line(to-drawing(position), to-drawing(mean-point), stroke: 3.0 * geometry-stroke + white)
   coloured-arrow(to-drawing(position), to-drawing(mean-point), colour: palette.highlight, small: true)
   particle-dot(to-drawing(position))
+  // The label stays off the dots: a key under the panel title names the arrow.
+  let (key-x, key-y) = to-drawing((cell-count-x * 0.5, -0.12))
+  let key-height = key-y - 0.6
+  coloured-arrow((key-x - 0.35, key-height), (key-x + 0.05, key-height), colour: palette.highlight, small: true)
   content(
-    to-drawing((position.at(0) + mean-offset.at(0) / 2, position.at(1) + mean-offset.at(1) / 2)),
-    anchor: "south-west",
-    padding: 0.1,
+    (key-x + 0.05, key-height),
+    anchor: "west",
+    padding: 0.08,
     text(fill: palette.highlight, size: inset-label-size, $bold(m)$),
   )
   content(to-drawing((plate-x, cell-count-y + 0.1)), anchor: "south", text(size: inset-label-size)[plate])

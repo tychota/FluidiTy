@@ -62,11 +62,30 @@
   // The face f: the fitted velocity, the normal and the corrected velocity.
   let (face-x, face-y) = to-drawing(face-centre)
   circle((face-x, face-y), radius: 0.1, fill: white, stroke: geometry-stroke + palette.liquid)
-  content((face-x, face-y), anchor: "north-east", padding: 0.1, label[face _f_])
-  coloured-arrow((face-x, face-y), (face-x + 0.8, face-y - 0.5), colour: palette.liquid, small: true)
-  content((face-x + 0.8, face-y - 0.5), anchor: "west", padding: 0.08, label[fitted $bold(v)$])
-  coloured-arrow((face-x, face-y), (face-x, face-y + 0.6), colour: black, small: true)
-  content((face-x, face-y + 0.6), anchor: "east", padding: 0.08, label[corrected])
+  content((face-x, face-y), anchor: "south-east", padding: 0.1, label[face _f_])
+  // The fitted velocity is (1.0, -0.7) in drawing units. The correction removes its part along the plate's normal
+  // (the x direction, plate at rest), so the corrected velocity is (0, -0.7): it keeps the downward part and loses
+  // the sideways part.
+  coloured-arrow((face-x, face-y), (face-x + 1.0, face-y - 0.7), colour: palette.liquid, small: true)
+  content(
+    (face-x + 1.0, face-y - 0.7),
+    anchor: "west",
+    padding: 0.08,
+    frame: "rect",
+    fill: white,
+    stroke: none,
+    label[fitted $bold(v)$],
+  )
+  coloured-arrow((face-x, face-y), (face-x, face-y - 0.7), colour: black, small: true)
+  content(
+    (face-x, face-y - 0.7),
+    anchor: "north",
+    padding: 0.08,
+    frame: "rect",
+    fill: white,
+    stroke: none,
+    label[corrected],
+  )
   coloured-arrow(
     (to-drawing((plate-x, 3.5)).at(0), to-drawing((plate-x, 3.5)).at(1)),
     (to-drawing((plate-x, 3.5)).at(0) + 0.6, to-drawing((plate-x, 3.5)).at(1)),

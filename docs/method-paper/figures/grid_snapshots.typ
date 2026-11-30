@@ -30,7 +30,7 @@
     content(((stage-start + stage-end) / 2, -0.6), text(size: 6.4pt, stage-name))
   }
   coloured-arrow((0, 0), (end-x + 0.3, 0), small: true)
-  content((end-x + 0.3, 0.0), anchor: "south-east", padding: 0.06, label[time])
+  content((end-x - 0.3, 0.0), anchor: "south-east", padding: 0.1, label[time])
   coloured-arrow((0, 0), (0, 4.4), small: true)
   content((0.0, 4.4), anchor: "south-west", padding: 0.06, label[velocity along $bold(g)_"grav"$])
 
