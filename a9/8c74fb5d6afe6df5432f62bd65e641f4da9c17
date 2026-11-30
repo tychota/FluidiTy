@@ -1,0 +1,46 @@
+docs/superpowers/specs/modules/shared-interface.md
+  s_57b17a821364a4::t_6aa51eedc02f81 2042
+docs/superpowers/specs/modules/11-cell-resize-and-batches-design.md
+  s_57b17a821364a4::t_f36e9ce881d288 954,1617-1618,1748-1749,1850,1852
+docs/superpowers/specs/modules/04-transfer-design.md
+  s_57b17a821364a4::t_55f5c43c49f80b 905-907,934-941
+  s_57b17a821364a4::t_e2bb28731ec775 724-725
+  s_57b17a821364a4::t_472353e97351a3 794-797
+  s_57b17a821364a4::t_5b110d753dd18b 925-927
+  s_57b17a821364a4::t_93efe561a19fce 892
+  s_57b17a821364a4::t_bcdc32bbfb7bae 73-75,177-178,193-195,216-217,261-262,673-678,694-696,698-704,787-790,841-842
+  s_57b17a821364a4::t_684264ed47eeae 943-944
+  s_57b17a821364a4::t_b0476e91cbcf1e 942
+  s_57b17a821364a4::t_65c43e3661edfb 793
+  s_57b17a821364a4::t_4c054e77ede87a 824-827
+  s_57b17a821364a4::t_c0c087024daa17 403,886,890,908
+  s_57b17a821364a4::t_b87269bb1290ea 791-792
+docs/superpowers/specs/modules/02-grid-design.md
+  s_57b17a821364a4::t_684264ed47eeae 680-681
+  s_57b17a821364a4::t_6cd817a3b3b341 719
+  s_57b17a821364a4::t_472353e97351a3 1724
+  s_57b17a821364a4::t_5b110d753dd18b 720
+  s_57b17a821364a4::t_ce1fcdc958a9c1 717-718
+docs/superpowers/specs/modules/08-solids-design.md
+  s_57b17a821364a4::t_f36e9ce881d288 1829-1830
+docs/superpowers/specs/modules/changes-to-apply.md
+  s_57b17a821364a4::t_f36e9ce881d288 540
+docs/superpowers/specs/modules/12-io-and-cli-design.md
+  s_57b17a821364a4::t_6aa51eedc02f81 1757,2073
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a98c74fb5d6afe6df5432f62bd65e641f4da9c17",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
