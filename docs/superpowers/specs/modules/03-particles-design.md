@@ -1,6 +1,7 @@
 # Particles module design
 
-Status: current design, trimmed 2026-11-27 before planning. Module 3 of the rebuild (after grid, before transfer).
+Status: as built (Tasks 1 to 24 on `rebuild`; brought to the as-built state 2026-11-30). Module 3 of the rebuild (after
+grid, before transfer). GPU code is compiled, not run (6.3).
 Names shared between modules are fixed in `shared-interface.md`.
 
 ## 1. Purpose
@@ -50,7 +51,8 @@ split children and refill positions (which survive unchanged as an x, y, z bit o
 ## 3. Public interface
 
 Folder `src/fluidity/particles/` (tests of scenes in `tests/particles/`), namespace `fluidity::particles`. Every name
-is NEW unless marked DECIDED.
+is NEW unless section 9 marks it DECIDED. The declarations are those of the headers as built; a comment keeps
+what a header's comment says about meaning, order and failures.
 
 ### 3.1 `particle_fields.h` (shared, `FLUIDITY_CPU_AND_GPU`, C++20 subset)
 
@@ -58,49 +60,53 @@ is NEW unless marked DECIDED.
 inline constexpr std::uint32_t kMaxIngredientCount = 8;  // Limit per material. Same value as main.
 
 // Bits of the per-particle flags byte.
-inline constexpr std::uint8_t kCarriesFittedChange = 1;  // DECIDED word. Off: fitted_velocity_change is ignored.
+inline constexpr std::uint8_t kCarriesFittedChange = 1;  // Off: fitted_velocity_change is ignored.
 inline constexpr std::uint8_t kHasOwnMotion = 2;  // Off until the particle has been through one GridToParticles.
 
+// The most the fractions of one particle may differ from 1 in their sum. No unit. 8 ingredients, a few rounding steps
+// each. CheckParticles and AddParticles use it.
+inline constexpr double kFractionSumTolerance = 1e-12;
+
 // How big a particle is, as a step on the same ladder as the grid's cell sizes: eight particles of size level l
-// fill one cell of size level l. 0 is the biggest; each step halves the width. A type of its own (A132), because
+// fill one cell of size level l. 0 is the biggest; each step halves the width. A type of its own, because
 // a particle's size level can differ from the size level of the cell it is in, until the count rule splits or
 // merges it. Code names the cell's value cell_size_level, never size_level alone.
 enum class ParticleSizeLevel : std::uint8_t {};
 // The size level of the cells that particles of this size fill, and back: the only two places where a particle's
-// size level and a cell's meet.
+// size level and a cell's meet. The number does not change.
 FLUIDITY_CPU_AND_GPU constexpr grid::SizeLevel ToSizeLevel(ParticleSizeLevel size_level) noexcept;
 FLUIDITY_CPU_AND_GPU constexpr ParticleSizeLevel ToParticleSizeLevel(grid::SizeLevel cell_size_level) noexcept;
-// One step smaller (the children of a split) and one step bigger (a merged particle). Requires: the step exists
-// (not below the frame's smallest level, not above 0), checked by assert.
+// One step smaller (the particles a split makes) and one step bigger (a merged particle). Requires: the step exists:
+// for ComputeSmallerSizeLevel the size level is below grid::kMaxSizeLevels - 1, for ComputeBiggerSizeLevel it is
+// above 0. Checked by assert; a release build does not check it.
 FLUIDITY_CPU_AND_GPU constexpr ParticleSizeLevel ComputeSmallerSizeLevel(ParticleSizeLevel size_level) noexcept;
 FLUIDITY_CPU_AND_GPU constexpr ParticleSizeLevel ComputeBiggerSizeLevel(ParticleSizeLevel size_level) noexcept;
 
-// Views of one material's arrays for one run of cell blocks. Pointers are CPU pointers when the particles were
+// Pointers to one material's arrays for one run of cell blocks. Pointers are CPU pointers when the particles were
 // built for RunOn::kCpu and GPU pointers for RunOn::kGpu. A null pointer means the material does not carry that
 // array. An index into these arrays is valid for one grouping_version only.
 struct ParticleFields {
-  grid::CellBlockRange cell_blocks{};               // The blocks these views cover.
+  grid::CellBlockRange cell_blocks{};               // The blocks these pointers cover.
   RunOn run_on = RunOn::kCpu;                       // kGpu: GPU pointers.
   std::size_t particle_count = 0;
-  const std::uint64_t* id = nullptr;                // Stable identity. Never zero, never reused. DECIDED word.
+  const std::uint64_t* id = nullptr;                // Stable identity. Never zero, never reused.
   const Vec3* position = nullptr;                   // m, world.
-  const Vec3* position_when_grouped = nullptr;      // m, world. DECIDED.
-  PerParticleVelocity<const Vec3*> velocity{};      // m/s, world. for_this_step is null outside a try. DECIDED (A1).
-  const Mat3* fitted_velocity_change = nullptr;     // 1/s. Papers: APIC matrix C. DECIDED.
+  const Vec3* position_when_grouped = nullptr;      // m, world.
+  PerParticleVelocity<const Vec3*> velocity{};      // m/s, world. for_this_step is null outside a try.
+  const Mat3* fitted_velocity_change = nullptr;     // 1/s. Papers: APIC matrix C.
   const double* mass = nullptr;                     // kg. For gas markers: a positive weight, not a physical mass.
-  const double* rest_volume = nullptr;              // m3, at rest density. Papers: reference volume V0. DECIDED (A4).
+  const double* rest_volume = nullptr;              // m3, at rest density. Papers: reference volume V0.
   const double* volume_ratio = nullptr;             // No unit, positive. Current volume / rest volume. Papers: J.
-                                                    // DECIDED (A4).
   const std::uint8_t* flags = nullptr;              // kCarriesFittedChange | kHasOwnMotion.
-  const ParticleSizeLevel* size_level = nullptr;    // The particle's own size (below). Not always its cell's level.
+  const ParticleSizeLevel* size_level = nullptr;    // The particle's own size (above). Not always its cell's level.
   // Resize passes this particle has waited, too small for its cell, for a chunk of eight; saturates at
   // 255; 0 when it matches its cell or was just made. Null for a material with CountRule::kKeepsItsCount.
   const std::uint8_t* merge_wait_passes = nullptr;
   std::uint32_t ingredient_count = 1;               // 1..kMaxIngredientCount.
   const double* ingredient_fractions = nullptr;     // No unit. [particle * ingredient_count + ingredient]. Each
                                                     // row sums to 1. Null when ingredient_count is 1.
-  const Mat3* springy_deformation = nullptr;        // No unit. Papers: elastic deformation gradient. DECIDED (A4).
-  const double* permanent_volume_change = nullptr;  // Natural log. DECIDED (A4). Papers: log plastic Jacobian.
+  const Mat3* springy_deformation = nullptr;        // No unit. Papers: elastic deformation gradient.
+  const double* permanent_volume_change = nullptr;  // Natural log. Papers: log plastic Jacobian.
   const contact::PlateSide* plate_side = nullptr;   // Which side of a plate the particle is on.
   const std::uint64_t* group_begin = nullptr;       // [block - cell_blocks.first_block], count = block_count + 1.
                                                     // Particles of block b are [group_begin[b], group_begin[b+1]).
@@ -119,7 +125,7 @@ struct ArrayToChange {
 };
 
 // An array a stage may change during a step. The same values name the arrays a snapshot or a batch copy carries
-// (3.7, 3.8); kMass names an array no stage changes, so BuildFieldsToChange refuses it with kWrongFields.
+// (3.7, 3.8); kMass names an array no stage changes, so BuildFieldsToChange returns kWrongFields for it.
 enum class Field : std::uint16_t {
   kPosition = 1,
   kVelocityForNextStep = 2,
@@ -132,18 +138,18 @@ enum class Field : std::uint16_t {
   kPlateSide = 256,
   kMass = 512,                 // Snapshot and batch copy only.
   kMergeWaitPasses = 1024,     // Written only by AdjustParticleCount (its written mark); snapshot and
-                               // batch copy; BuildFieldsToChange refuses it with kWrongFields, as kMass.
+                               // batch copy; BuildFieldsToChange returns kWrongFields for it, as for kMass.
 };
-struct FieldList { std::uint16_t bits = 0; };  // Any combination of Field values.
-constexpr FieldList ToFieldList(std::initializer_list<Field> fields);  // Bitwise or.
-constexpr bool HasField(FieldList list, Field field);
+struct FieldList { std::uint16_t bits = 0; };  // Any combination of Field values, one bit each.
+constexpr FieldList ToFieldList(std::initializer_list<Field> fields);  // The bitwise or of their values.
+constexpr bool HasField(FieldList list, Field field);                  // Whether the list holds the field.
 
 struct ParticleFieldsToChange {  // Same blocks and order as the ParticleFields it was built with.
   grid::CellBlockRange cell_blocks{};
   RunOn run_on = RunOn::kCpu;          // Set from the particles.
   std::size_t particle_count = 0;
   ArrayToChange<Vec3> position{};
-  PerParticleVelocity<ArrayToChange<Vec3>> velocity{};  // for_next_step, for_this_step (A1).
+  PerParticleVelocity<ArrayToChange<Vec3>> velocity{};  // for_next_step, for_this_step.
   ArrayToChange<Mat3> fitted_velocity_change{};
   ArrayToChange<double> volume_ratio{};
   ArrayToChange<std::uint8_t> flags{};
@@ -161,9 +167,11 @@ struct ParticleAmounts {
 };
 ```
 
-### 3.2 `particles.h` (CPU only)
+### 3.2 `particles_error.h` (shared), `particles_error_message.h`, `particles.h` (CPU only)
 
 ```cpp
+// particles_error.h. Values keep their numbers: a new value is added last, except that kInternalFault and
+// kOutOfMemory stay the last two.
 enum class ParticlesError : std::uint8_t {
   kNone,                    // No error.
   kBadInput,                // A value is not finite, not positive where it must be, or a span has the wrong size.
@@ -181,18 +189,17 @@ enum class ParticlesError : std::uint8_t {
   kOutOfMemory,             // A building function (or ComputeAmounts' one-call GPU memory, the accepted
                             // exception) could not get its memory; magnitude = bytes asked. Nothing changed.
 };
-std::string_view ToMessage(ParticlesError error);
-// The enumerator's name without the k, in lower snake case ("too_many_particles"). The stable
-// code the CLI and the add-on show.
-std::string_view ToName(ParticlesError error);
 
-struct ParticlesFailure {  // The error value of every std::expected here (A2).
+struct ParticlesFailure {  // The error value of every std::expected here.
   ParticlesError error = ParticlesError::kNone;
   std::uint32_t material_index = 0;  // At byte 4, so the struct is 24 bytes on both processors.
   std::uint64_t particle_id = 0;     // The failing particle; on the GPU the one with the lowest id. Zero when
                                      // no particle is involved.
-  double magnitude = 0;              // The offending value, or the amount by which a limit was passed.
+  double magnitude = 0;              // Three readings: the offending value; the amount by which a limit was passed;
+                                     // for a limit set below the current count (a particle limit) or the current
+                                     // value (the block limit), that current count or value.
 };
+// static_asserts: sizeof 24; offsets 4, 8, 16 for material_index, particle_id, magnitude.
 
 // Liquid and gas markers may be split and merged; snow and springy solids keep their count.
 enum class CountRule : std::uint8_t { kMayBeSplitAndMerged, kKeepsItsCount };
@@ -203,6 +210,20 @@ struct ExtraFields {  // Arrays beyond the common ones. A material pays only for
   bool has_plate_side = false;               // Springy solids; any material in a scene with a plate.
 };
 
+// particles_error_message.h
+// The sentence for a person, saying what the user can do; never empty. An out-of-range value gives the text of an
+// unknown error.
+std::string_view ToMessage(ParticlesError error);
+// The enumerator's name without the k, in lower snake case ("too_many_particles"). The stable code the CLI and
+// the add-on show. An out-of-range value gives "unknown".
+std::string_view ToName(ParticlesError error);
+// The one place where a BufferError becomes a ParticlesFailure (material_index 0, particle_id 0; the caller sets the
+// material). kOutOfMemory and kRunMemoryTooSmall give kOutOfMemory with magnitude = bytes_asked; kRunOnCallFailed
+// gives kRunOnCallFailed; kSizeMismatch, kNone and an out-of-range value give kInternalFault. magnitude is 0 for
+// every error but kOutOfMemory.
+ParticlesFailure ToParticlesFailure(BufferError error, std::uint64_t bytes_asked);
+
+// particles.h
 struct MaterialParticlesSettings {
   std::uint64_t material_id = 0;         // Stable id from the ready scene. Nonzero, unique.
   std::uint32_t ingredient_count = 1;    // Ingredients of one material mix freely; two materials never mix.
@@ -214,8 +235,8 @@ struct MaterialParticlesSettings {
 struct ParticlesSettings {
   std::span<const MaterialParticlesSettings> materials;  // material_index is the position in this list.
   std::size_t max_added_per_try = 0;                     // Limit on particles waiting to be grouped in.
-  // Sizes group_begin, cell_begin, written marks and loaded block origin: the
-  // grid's GridSettings::max_cell_blocks (for a loaded try, the batch plan's max_loaded_blocks). Zero: kBadInput.
+  // Sizes group_begin, cell_begin, written marks and loaded block origin: the grid's
+  // GridSettings::max_cell_blocks (for a loaded try, the batch plan's max_loaded_blocks). Zero: kBadInput.
   // A grid with more blocks is kTooManyParticles at grouping, magnitude = block count.
   std::uint32_t max_cell_blocks = 0;
   RunOn run_on = RunOn::kCpu;
@@ -224,58 +245,102 @@ struct ParticlesSettings {
   CpuMemory cpu_memory = CpuMemory::kOrdinary;
 };
 
-// Owns every per-particle array, on the CPU or on the GPU. Move-only. Committed values change only in
-// CommitTry and ApplyParticleLimits.
+// Owns every per-particle array, on the CPU or on the GPU. Move-only (copying is deleted). Committed values change
+// only in CommitTry and ApplyParticleLimits. A moved-from object holds nothing: call none of its functions but the
+// destructor and assignment.
 class Particles {
  public:
-  double time() const;                     // s. The committed time the values describe.
-  std::uint64_t state_version() const;     // DECIDED. Grows by one at each CommitTry.
-  std::uint64_t grouping_version() const;  // Grows whenever the committed order changes.
-  grid::GridVersion grid_version() const;  // The grid version the committed grouping was made for.
-  std::uint64_t next_particle_id() const;  // Greater than every id ever given.
-  RunOn run_on() const;
-  std::size_t material_count() const;
-  const MaterialParticlesSettings& material(std::size_t material_index) const;
-  std::size_t particle_count(std::size_t material_index) const;
+  Particles(Particles&& other) noexcept;
+  Particles& operator=(Particles&& other) noexcept;
+  ~Particles();
+  [[nodiscard]] double time() const;                     // s. The committed time the values describe.
+  [[nodiscard]] std::uint64_t state_version() const;     // Grows by one at each CommitTry.
+  [[nodiscard]] std::uint64_t grouping_version() const;  // Grows whenever the committed order changes.
+  [[nodiscard]] grid::GridVersion grid_version() const;  // The grid version the committed grouping was made for.
+  [[nodiscard]] std::uint64_t next_particle_id() const;  // Greater than every id ever given.
+  [[nodiscard]] RunOn run_on() const;
+  [[nodiscard]] std::size_t material_count() const;
+  // Requires: material_index < material_count(), here and in particle_count (assert in debug builds).
+  [[nodiscard]] const MaterialParticlesSettings& material(std::size_t material_index) const;
+  [[nodiscard]] std::size_t particle_count(std::size_t material_index) const;  // The committed particles.
 };
 
-// Allocates every array at its limit. kBadInput, kOutOfMemory, kRunOnCallFailed. Every array is a
-// piece of run_memory, the RunMemory of settings.run_on (in a GPU run, CPU particles get the run's cpu_run_memory,
-// built with settings.cpu_memory). Requires: settings.run_on == run_memory.run_on() (debug assertion). On failure
-// no Particles is returned; the pieces already taken stay in the block (a piece is never freed alone).
+// Allocates every array at its limit, as pieces of run_memory, in the order of BuildParticlesMemoryEstimate. A fresh
+// object holds no particle: every count 0, time 0, both versions 0, grid version 0, next_particle_id 1. The run
+// memory built from the estimate is used up to the byte. On the GPU, when a material may be split and merged, it then
+// raises the per-thread stack of the driver to what the count rule's GPU functions need (BuildCountRuleStackEstimate
+// states the bytes); the driver takes that stack outside the run memory.
+// Requires: settings.run_on == run_memory.run_on() (assert in debug builds, after CheckCanRunOn passed). In a GPU
+// run, CPU particles get the run's cpu_run_memory, built with settings.cpu_memory. The run memory outlives the
+// particles; settings.materials need only live during the call.
+// Fails: kBadInput max_cell_blocks 0; a material_id 0 or repeated (material_index: the later one); a
+//          max_particle_count 0 (material_index, magnitude 0); an ingredient_count 0 or above kMaxIngredientCount
+//          (magnitude the value); the most items of the order buffers, which hold 32-bit indexes, above 2^32 - 1
+//          (magnitude the item count).
+//        kOutOfMemory a piece does not fit in the run memory or the processor could not give it (material_index of
+//          the array, magnitude the bytes of the piece); or the GPU could not provide the stack of the count rule's
+//          functions (material 0, magnitude the bytes).
+//        kRunOnCallFailed CheckCanRunOn failed for settings.run_on, or a call to it failed.
+//        kInternalFault the pieces taken differ from the estimate.
+//        No Particles is returned; the pieces already taken stay in the block (a piece is never freed alone).
 std::expected<Particles, ParticlesFailure> BuildParticles(const ParticlesSettings& settings, RunMemory& run_memory);
-// Not inside a try (kTryInProgress). max_particle_counts: one per material, each at least the current count;
-// max_cell_blocks: at least settings' current value (so at least the committed grouping's block count).
-// Reallocates the particle arrays and the per-block tables (group_begin, cell_begin, written marks, loaded
-// block origin) at the new limits and copies the committed values. kBadInput, kOutOfMemory, kRunOnCallFailed;
-// on failure the particles are unchanged and usable. It takes max_cell_blocks, so
-// step::ApplyLimits raises the grid limit and the particles' block limit in one call. The new
-// arrays are pieces of run_memory, the new block step::ApplyLimits reserved for the whole new plan; the old arrays
-// free nothing (their block is freed whole by the step). Requires: particles.run_on() == run_memory.run_on().
+// Not inside a try. max_particle_counts: one per material, each at least the current count; max_cell_blocks: at least
+// the current value (so at least the committed grouping's block count). Builds the arrays and the per-block tables
+// (group_begin, cell_begin, written marks, loaded block origin) again at the new limits as pieces of run_memory, the
+// new block step::ApplyLimits reserved for the whole new plan, copies the committed values, and only then replaces the
+// old arrays. The old arrays free nothing (their block is freed whole by the step). Time, versions, grid version,
+// next_particle_id, counts and the committed grouping are kept; the arrays of a try, the working buffers and the
+// waiting list start as zero bytes. It takes max_cell_blocks, so step::ApplyLimits raises the grid limit and the
+// particles' block limit in one call. Requires: particles.run_on() == run_memory.run_on() (assert in debug builds).
+// Fails: kBadInput max_particle_counts has another size than material_count(); a limit is below the current count of
+//          its material (material_index, magnitude the current count); max_cell_blocks is below the current value
+//          (magnitude the current value); or the new limits fail the checks of BuildParticles (a limit of 0 fails,
+//          material_index and magnitude 0).
+//        kTryInProgress inside a try. kOutOfMemory, kRunOnCallFailed, kInternalFault as BuildParticles, or a copy
+//          failed. On failure the particles are unchanged and usable; the pieces already taken stay in the block.
 std::expected<void, ParticlesFailure> ApplyParticleLimits(Particles& particles,
                                                           std::span<const std::size_t> max_particle_counts,
                                                           std::uint32_t max_cell_blocks, RunMemory& run_memory);
-// kBadInput for a range that is not inside the grouping's blocks, and for an empty range except when the
-// grouping has no block (A116).
+// The committed arrays of one material for a run of cell blocks of the committed grouping: ParticleFields for
+// particle 0 of the material; the range's particles are [group_begin[0], group_begin[block_count]). An array the
+// material does not carry is null; velocity.for_this_step is null. A material with no grouping yet, or a grid with no
+// block, gives 0 particles.
+// Fails: kBadInput material_index is not below material_count(), or the range is not inside the blocks of the
+//          committed grouping, or it is empty while the grouping has a block.
+//        kRunOnCallFailed the read of group_begin from the GPU failed. kInternalFault that read failed in a way
+//          no call produces.
 std::expected<ParticleFields, ParticlesFailure> BuildFieldsToRead(const Particles& particles,
                                                                   std::size_t material_index,
                                                                   grid::CellBlockRange cell_blocks);
-// Checks every committed value of the given cell blocks: finite, positive where required, fractions sum to 1
-// within kFractionSumTolerance, ids ascending inside each cell place.
-std::expected<void, ParticlesFailure> CheckParticles(const Particles& particles,
-                                                     grid::CellBlockRange cell_blocks);
-inline constexpr double kFractionSumTolerance = 1e-12;  // No unit. 8 ingredients, a few rounding steps each.
+// Checks every committed value of the given cell blocks, for every material: finite where a value is a number, above
+// 0 where it must be (mass, rest volume, volume ratio), a size level below grid::kMaxSizeLevels, fractions finite, at
+// least 0 and summing to 1 within kFractionSumTolerance, ids ascending inside each cell place. The rules of one
+// particle apply in a fixed order and the first that fails is reported. Of every particle that fails, in any
+// material, the answer is the one with the lowest id over all materials (ids are unique across them); on the GPU that
+// id is an integer minimum. Requires: two checks of one Particles, or of it and of its try, do not run at once.
+// Fails: kBadInput a value breaks a rule: material_index of the holder, particle_id the lowest failing id,
+//          magnitude the offending value (NaN for a value that is not a number; for an id out of order, the id before
+//          it); or the range is not inside the committed grouping, or is empty while the grouping has a block
+//          (magnitude the block count).
+//        kRunOnCallFailed, kInternalFault a read, GPU function or copy failed.
+std::expected<void, ParticlesFailure> CheckParticles(const Particles& particles, grid::CellBlockRange cell_blocks);
 
 // Sums over the cell blocks of `fields`: one partial per block (particles of the block in grouped order), then
 // math::TreeSum over the block partials in block order, per component. The result for a run of blocks is the
-// same whether the run was loaded in one piece or in batches. Chooses the processor from fields.run_on.
-// kOutOfMemory (the GPU path's one-call GpuArray of one ParticleAmounts per block), kRunOnCallFailed. Never NaN as
-// a failure signal. One form (A31, 11.11): it takes no buffers because its callers
-// pass views of particles of any owner; a caller that must not allocate uses ComputeAmountsPerBlock.
+// same whether the run was loaded in one piece or in batches. Chooses the processor from fields.run_on. The tree sum
+// runs on the CPU for both processors, so the bits are equal on both unless a value is NaN. A NaN is never a failure
+// signal. One form (11.11): it takes no buffers because its callers pass fields of particles of any owner; a
+// caller that must not allocate uses ComputeAmountsPerBlock.
+// Requires: `fields` holds mass, rest_volume, volume_ratio, velocity.for_next_step and group_begin of its range,
+// unless its range has no block.
+// Fails: kOutOfMemory the GPU path's one-call GpuArray of one ParticleAmounts per block could not be built
+//          (magnitude the bytes). kRunOnCallFailed CheckCanRunOn failed, or a GPU function or copy failed.
 std::expected<ParticleAmounts, ParticlesFailure> ComputeAmounts(const ParticleFields& fields);
-// The block partials of ComputeAmounts, one per block of fields.cell_blocks, so a caller that
-// sees the grid in several ranges can tree-sum over the whole grid. kBadInput when per_block.size() is not
-// fields.cell_blocks.block_count; kOutOfMemory, kRunOnCallFailed; per_block is unchanged on failure.
+// The block partials of ComputeAmounts, one per block of fields.cell_blocks in block order, so a caller that sees the
+// grid in several ranges can tree-sum over the whole grid. Written to per_block[block - first block].
+// Fails: kBadInput per_block.size() is not fields.cell_blocks.block_count (magnitude the size given); kOutOfMemory,
+//        kRunOnCallFailed as ComputeAmounts. per_block is unchanged on failure, except after kRunOnCallFailed from
+//        the GPU path (a failed final copy or free), which leaves it unspecified.
 std::expected<void, ParticlesFailure> ComputeAmountsPerBlock(const ParticleFields& fields,
                                                              std::span<ParticleAmounts> per_block);
 ```
@@ -283,28 +348,58 @@ std::expected<void, ParticlesFailure> ComputeAmountsPerBlock(const ParticleField
 ### 3.3 `particles_try.h` (CPU only)
 
 ```cpp
-// The values of one try of a step or of a resize. Reads see the newest value of each array. Dropping it
-// changes nothing.
+// The values of one try of a step or of a resize. Reads see the newest value of each array. Dropping it acts as
+// RejectTry. Move-only; a moved-from try holds no try (call none of its functions but the destructor and assignment).
+// Must be destroyed before the Particles it was built from.
 class ParticlesTry {
  public:
-  std::size_t particle_count(std::size_t material_index) const;  // After the last grouping of this try.
-  std::size_t waiting_count() const;         // Added and not yet grouped in.
+  ParticlesTry(ParticlesTry&& other) noexcept;
+  ParticlesTry& operator=(ParticlesTry&& other) noexcept;
+  ~ParticlesTry();
+  // The material's particles after the last grouping of this try, or the committed ones before any; waiting ones are
+  // not counted. Requires: material_index < the particles' material_count() (assert in debug builds).
+  [[nodiscard]] std::size_t particle_count(std::size_t material_index) const;
+  [[nodiscard]] std::size_t waiting_count() const;  // Added to any material and not yet grouped in.
 };
-std::expected<ParticlesTry, ParticlesFailure> BuildTry(Particles& particles);  // kTryInProgress.
-// kBadInput for a range that is not inside the grouping's blocks, and for an empty range except when the
-// grouping has no block (A116).
+// Copies nothing: the try reads the committed buffers. Requires: `particles` outlives the try and is not moved while
+// it lives. Fails: kTryInProgress, the particles unchanged.
+std::expected<ParticlesTry, ParticlesFailure> BuildTry(Particles& particles);
+// The newest arrays of one material for a range of cell blocks of the try's grouping (the committed grouping before
+// any); ParticleFields for particle 0 of the material. An array a stage wrote for some blocks of the range and not for
+// the others has its newest values in two buffers: the call first copies the committed values of each unwritten block
+// into the try buffer without marking them written, then points at the try buffer; no newest value changes. Only
+// CommitTry reports kArrayPartlyWritten. velocity.for_this_step is null unless every block of the range was written
+// for it. Particles that wait have no index, so no field covers them.
+// Fails: kBadInput the material index is not below the material count, or the range is not inside the blocks of the
+//          try's grouping, or it is empty while the grouping has a block.
+//        kRunOnCallFailed, kInternalFault a read of group_begin or of the written marks, or a copy, failed.
 std::expected<ParticleFields, ParticlesFailure> BuildFieldsToRead(const ParticlesTry& particles_try,
                                                                   std::size_t material_index,
                                                                   grid::CellBlockRange cell_blocks);
-// kWrongFields when `fields` names kMass, kMergeWaitPasses or an array the material does not carry.
+// The arrays of `fields` for one material and a range of the try's grouping, to be changed: the newest values to read
+// and the place to write (5.11 item 2). Marks the range written for every array of `fields`. No committed buffer is
+// ever a write pointer. An array `fields` does not name is {nullptr, nullptr}.
+// Requires: the try's arrays are not unspecified after a failed stage; after one, only RejectTry applies.
+// Fails: kBadInput as BuildFieldsToRead. kWrongFields `fields` names kMass, kMergeWaitPasses, a bit that is no Field
+//          or an array the material does not carry (magnitude the value of the first such Field in bit order).
+//        kRunOnCallFailed, kInternalFault a read or copy failed. No mark is set on failure.
 std::expected<ParticleFieldsToChange, ParticlesFailure> BuildFieldsToChange(
     ParticlesTry& particles_try, std::size_t material_index, grid::CellBlockRange cell_blocks, FieldList fields);
-// CheckParticles on the try's newest values (stage CheckStep).
+// CheckParticles on the try's newest values (stage CheckStep), the range checked against the try's grouping; the
+// failures of CheckParticles and of BuildFieldsToRead of the try.
 std::expected<void, ParticlesFailure> CheckParticles(const ParticlesTry& particles_try,
                                                      grid::CellBlockRange cell_blocks);
-// The try's values become the committed values. Bumps state_version, sets time. No array is copied.
-// kGroupingStale (a particle waits or carries a removal mark: a try adds and removes only before it groups,
-// 5.7), kArrayPartlyWritten. On failure the try is dropped and the committed values are unchanged.
+// The try's values become the committed values. Sets time, adds one to state_version and, when the try grouped, one to
+// grouping_version, and takes the try's counts, grid version and block count. No array is copied: for each array the
+// try changed, the buffer that holds the try becomes the committed one. The try is used up, whatever the result.
+// Requires: the try was built from `particles`, of which no other try is alive.
+// Fails: kGroupingStale a particle waits or carries a removal mark (a try adds and removes only before it groups,
+//          5.7; material_index; magnitude the waiting particles plus the marks set).
+//        kArrayPartlyWritten a changed array is written for some cell blocks and not all (material_index; magnitude the
+//          first cell block that lacks a mark). Checked after kGroupingStale.
+//        kRunOnCallFailed the read of the written marks from the GPU failed. kInternalFault the try was moved from, or
+//          that read failed in a way no call produces.
+//        On failure the try is dropped; committed values, ids and versions are unchanged.
 std::expected<void, ParticlesFailure> CommitTry(Particles& particles, ParticlesTry&& particles_try,
                                               double committed_time);
 void RejectTry(Particles& particles, ParticlesTry&& particles_try);  // Committed values, ids, versions unchanged.
@@ -314,15 +409,37 @@ void RejectTry(Particles& particles, ParticlesTry&& particles_try);  // Committe
 
 ```cpp
 struct GroupingSettings {
-  double max_move_since_grouped = 0;  // m. Given by the step from the transfer module's rule. Zero: regroup always.
+  double max_move_since_grouped = 0;  // m. Given by the step from the transfer module's rule. Zero: regroup
+                                      // whenever any particle moved at all (one that did not cannot have changed cell).
 };
 // Reorders every array of every material so that particles of one cell block are contiguous, blocks in the
 // grid's block order, particles inside a block by the cell place of their active cell, then by ascending id.
-// Brings in added particles, drops removed ones, sets position_when_grouped = position. DECIDED name.
-// kOutsideGrid (lowest id), kTooManyParticles. On failure the try's grouping is unchanged.
+// Brings in added particles, drops removed ones, sets position_when_grouped = position. A particle with
+// a removal mark is never looked up. A stage that wrote an array for some cell blocks only has the committed values of
+// the unwritten blocks copied into the try buffer first, so the move reads the newest value of every block. Every
+// array of every material is then written in full: the written marks of every block of the new grouping are set for
+// every carried array, the values of velocity.for_this_step are dropped, and the waiting list, the removal marks and
+// the try's "adjusted since the last grouping" bytes (5.6) are cleared. A grouping of a loaded try forgets the piece
+// WriteParticleGroups copied, so ReadParticleGroups then says kGroupingStale. Every check is made for every material
+// before any array is written. Requires: `grid` is on the processor of the particles and is the grid they live in.
+// Fails: kBadInput the grid is not on the processor of the particles.
+//        kTooManyParticles the grid has more cell blocks than max_cell_blocks (magnitude the block count).
+//        kOutsideGrid a kept particle is in no active cell: the lowest id over all materials (ids are unique across
+//          them), material_index the holder, magnitude 0.
+//        kRunOnCallFailed a GPU call failed. kInternalFault the order buffers are missing, a sort pass failed, or the
+//          written marks could not be written.
+//        On failure the try's grouping, waiting list and removal marks are unchanged, except after kRunOnCallFailed
+//        from the GPU move of the arrays: earlier materials are then already regrouped, the failing one's tables and
+//        arrays are unspecified, and the try still records the old grid, so the grouping, waiting lists and removal
+//        marks of every material are unspecified and the try must be rejected.
 std::expected<void, ParticlesFailure> GroupParticlesByBlock(ParticlesTry& particles_try,
                                                           const grid::StaggeredGrid& grid);
-// Ok when the try's grouping can still be used: nothing waiting, same grid layout, nobody moved too far.
+// Ok when the try's grouping can still be used: nothing waiting or marked, same grid layout, nobody moved too far.
+// The position read is the newest of each cell block (as BuildFieldsToRead of the try).
+// Fails: kGroupingStale a particle waits, a removal mark is set, or the grid version differs (no particle).
+//        kMovedTooFarSinceGrouped an axis of position - position_when_grouped is above the limit: particle_id the
+//          lowest such id over all materials, material_index the holder, magnitude the largest excess of its axes.
+//        kRunOnCallFailed a GPU call failed.
 std::expected<void, ParticlesFailure> CheckGrouping(const ParticlesTry& particles_try,
                                                   const grid::StaggeredGrid& grid,
                                                   const GroupingSettings& settings);
@@ -333,13 +450,15 @@ std::expected<void, ParticlesFailure> CheckGrouping(const ParticlesTry& particle
 `add_particles.h`, `remove_particles.h`, `adjust_particle_count.h`.
 
 ```cpp
-// DECIDED. kRefillRegion (kept, A64): material already counted on the grid, not new: gas markers added by
-// gas::FindMarkerChanges (first version) and, later, liquid handed over by a grid-only region.
+// The reason only labels the returned amounts. kRefillRegion (kept): material already counted on the
+// grid, not new: gas markers added by gas::FindMarkerChanges (first version) and, later, liquid handed over by a
+// grid-only region.
 enum class AddReason : std::uint8_t { kFromSource, kRefillRegion };
+// The reason changes nothing but the label; the removal mark holds 1 plus its value.
 enum class RemoveReason : std::uint8_t {
   kLeftDomain,
   kThroughOutlet,
-  kIntoGridOnlyRegion,  // Not in the first version (A64): no caller until the later group; kept so the values
+  kIntoGridOnlyRegion,  // Not used in the first version: no caller until the later group; kept so the values
                         // after it keep their numbers.
   kMarkerNotNeeded,  // A gas marker gas::FindMarkerChanges no longer wants.
 };
@@ -360,23 +479,46 @@ struct NewParticles {  // One entry per new particle, all spans the same length 
 struct AddParticlesResult {
   std::uint64_t first_id = 0;  // Ids are first_id, first_id + 1, ... in input order.
   ParticleAmounts added{};     // Summed in input order.
-  // One per WriteBuffer slice call into a buffer
-  // outside CPU memory, and their bytes; both 0 when the particles are in CPU memory (a CPU run, or a batched run
-  // whose particles are in locked CPU memory). The step adds them to StepReport::copies.
+  // One per slice write into a buffer outside CPU memory, and their bytes; both 0 when the particles are in CPU
+  // memory (a CPU run, or a batched run whose particles are in locked CPU memory). The step adds them to
+  // StepReport::copies.
   std::uint32_t copy_count = 0;
   std::uint64_t bytes_copied = 0;
 };
 // New particles wait in the try until GroupParticlesByBlock. They start with kHasOwnMotion off and
-// merge_wait_passes 0 when the material carries it; NewParticles has no span for it. DECIDED name.
+// merge_wait_passes 0 when the material carries it; NewParticles has no span for it. Checks the index,
+// the spans, the values and the room, then the ids; fitted_velocity_change and volume_ratio may be empty, the other
+// arrays beyond the common ones must be given exactly when the material carries them; values finite, mass, rest_volume
+// and volume_ratio positive, size_level below grid::kMaxSizeLevels, fractions at least 0 and summing to 1 within
+// kFractionSumTolerance. The room is max_added_per_try for the waiting list and max_particle_count for the material's
+// particles with the waiting ones. kCarriesFittedChange is set when fitted_velocity_change is given.
 // No _gpu.cu: for both processors it validates the CPU spans, sums amounts on the CPU and writes the waiting list
 // with slice WriteBuffer.
-// kBadInput, kWrongFields, kTooManyParticles, kIdsExhausted. On failure the try is unchanged.
+// Fails: kBadInput the index is not below the material count (magnitude the index), a span has the wrong length
+//          (magnitude the length it has), or a value is not finite, not positive, out of range, or the fractions of a
+//          particle do not sum to 1 (magnitude the value or the sum); particle_id 0.
+//        kWrongFields an array the material carries is missing, or one it does not carry is given.
+//        kTooManyParticles the waiting list or the material would exceed its limit (magnitude the excess).
+//        kIdsExhausted. kRunOnCallFailed, kOutOfMemory a slice write to the GPU failed. kInternalFault a slice write
+//          does not fit its buffer (the room check rules it out).
+//        On failure the try is unchanged: no id was given and nothing waits that did not before.
 std::expected<AddParticlesResult, ParticlesFailure> AddParticles(
     ParticlesTry& particles_try, std::size_t material_index, const NewParticles& new_particles, AddReason reason);
 
-struct RemoveParticlesResult { ParticleAmounts removed{}; };  // Summed in index order.
-// particle_indexes: ascending, valid for the try's current grouping. DECIDED name. kBadInput on an index out of
-// range, not ascending, or already removed, and on a loaded try (5.10); the try is then unchanged.
+struct RemoveParticlesResult { ParticleAmounts removed{}; };  // Summed in index order on the CPU.
+// Marks the listed particles as removed and returns their amounts (of the newest values); they stay readable until
+// the grouping of the same try drops them. particle_indexes: ascending, valid for the try's current grouping; the mark
+// is 1 + RemoveReason. On the CPU the amounts are summed in index order; on the GPU the list is cut into
+// runs of 256 entries, each run is summed in list order by one thread, and the CPU adds the run sums in run order, so
+// the GPU sum differs from the CPU one by rounding only. An empty list marks nothing and returns zero amounts.
+// Fails: kBadInput the material index is not below the material count (magnitude the index); the reason is no
+//          RemoveReason (magnitude its number); the try is a loaded try (one WriteParticleGroups was called on, 5.10;
+//          magnitude the material index); an index is out of range, not above the one before it, or already marked
+//          (magnitude that index); particle_id 0.
+//        kRunOnCallFailed, kOutOfMemory a GPU write, function or read failed. kInternalFault the marks or the GPU
+//          working array hold fewer entries than the indexes need, or a read failed in a way no call produces.
+//        On failure the try is unchanged and nothing is marked, except for a failure of the marking itself on the GPU:
+//        then the marks of the listed particles are unspecified and only RejectTry applies.
 std::expected<RemoveParticlesResult, ParticlesFailure> RemoveParticles(
     ParticlesTry& particles_try, std::size_t material_index, std::span<const std::size_t> particle_indexes,
     RemoveReason reason);
@@ -385,70 +527,119 @@ std::expected<RemoveParticlesResult, ParticlesFailure> RemoveParticles(
 // Starting value: about 16 committed steps, since ResizeCells runs once per committed step.
 inline constexpr std::uint8_t kMaxMergeWaitPasses = 16;
 
-// Counts are integer sums of block partials; energies are block partials then math::TreeSum over blocks.
+// Counts are integer sums of block partials; energies are block partials then math::TreeSumOf over blocks.
 struct AdjustParticleCountResult {
   std::size_t split_count = 0;               // Particles split (a repeated split of one particle counts once).
-  std::size_t merged_group_count = 0;
-  std::size_t skipped_too_spread_count = 0;  // Chunks not merged: the gap test fails; retried next pass.  
-  double kinetic_energy_lost = 0;            // J, zero or more. Merges only: sum of their kinetic_energy_lost.
+  std::size_t merged_group_count = 0;        // Chunks merged into one particle.
+  std::size_t skipped_too_spread_count = 0;  // Chunks not merged: the gap test fails; retried next pass.
+  double kinetic_energy_lost = 0;            // J, zero or more. Merges only: sum of their kinetic_energy_lost. For a
+                                             // class without kCarriesFittedChange the fitted energy of the merged
+                                             // particle counts as lost too.
   std::size_t mismatched_particle_count = 0; // Candidates at the start of the pass: size_level != the level of
                                              // their active cell on grid.
   std::size_t waiting_particle_count = 0;    // Too-small particles left after the pass in chunks of two to seven
-                                             // (waiting, or refused by the gap test).
+                                             // and in chunks, of eight included, the gap test left unmerged.
   std::size_t lone_particle_count = 0;       // Too-small particles left alone in their chunk (cannot merge).
   double kinetic_energy_change = 0;          // J, energy(after) - energy(before) over every split and merge (5.6):
                                              // 0 up to rounding for splits, <= 0 for merges.
 };
 // Applies the rule of section 5.6 to every material that may be split and merged, in the given cell blocks of
-// `grid`, the grid the try was grouped for in this same try (kGroupingStale otherwise, owner 2026-11-29: a grouping
-// of an earlier try or for another grid is stale, so every particle is judged by its current cell): every particle whose size_level differs from
-// its active cell's level on grid is split (too large) or merged with its cell's like particles (too small); every
-// other particle's merge_wait_passes becomes 0. Called by ResizeCells at every resize pass, also when no cell
-// changed. DECIDED name. Fails only on kBadInput (the range, rule of A116: a range not inside the grouping's blocks,
-// or an empty one unless the grouping has no block), kGroupingStale, kTooManyParticles (waiting room or particle
-// limit: the step raises the limit), kIdsExhausted, kInternalFault, kOutOfMemory, kRunOnCallFailed; the try is then
-// unchanged.
+// `grid`: every particle whose size_level differs from its active cell's level on grid is split (too large) or merged
+// with its cell's like particles (too small); every other particle's merge_wait_passes becomes 0. Called by
+// ResizeCells at every resize pass, also when no cell changed. Works on either processor, the grid and
+// the particles on the same one, with the same steps (5.6, 6.3). No pass allocates run or GPU memory.
+// Requires: GroupParticlesByBlock ran in this same try for `grid` and no stage moved, added or removed a particle
+// since (a grouping an earlier try committed does not do: particles may have moved). A block is adjusted once between
+// two groupings: a successful call sets a byte for each block of its range, a successful grouping clears them; calls
+// over other blocks may follow (a range cut into pieces), a call over an adjusted block is stale.
+// Fails: kBadInput `grid` is not on the processor of the particles, or the range is not inside the grouping's blocks,
+//          or is empty while the grouping has a block.
+//        kGroupingStale this try did not group, or grouped for another grid version than `grid`'s (material 0,
+//          magnitude 0); a block of the range was adjusted since the grouping (material 0; magnitude the blocks
+//          adjusted in the range); or a particle of the range carries a removal mark (material_index; magnitude the
+//          particles marked).
+//        kTooManyParticles the new particles do not fit the waiting list (max_added_per_try), or the material would
+//          have more than max_particle_count particles after the next grouping (material_index; magnitude the excess
+//          over the first limit that fails, in that order); the step raises the limit.
+//        kIdsExhausted (material 0; magnitude the try's next id). kRunOnCallFailed a GPU call failed.
+//        kInternalFault a read, a removal mark or the prefix sum failed in a way no call produces; the adjusted-block
+//          bytes do not number one per grouped block; the storage lacks a working record; or a pass would make more
+//          than 2^32 - 1 new particles of a material.
+//        No failure is kOutOfMemory. Every check is made before the first write, so a failure leaves the try
+//        unchanged (nothing waits that did not before, no id given, no mark or merge_wait_passes written, no block
+//        marked adjusted), except a failure of the merge_wait_passes arrays or of a launch or read after them
+//        (kRunOnCallFailed, or kInternalFault from the arrays): the caller rejects the try.
 std::expected<AdjustParticleCountResult, ParticlesFailure> AdjustParticleCount(
     ParticlesTry& particles_try, const grid::StaggeredGrid& grid, grid::CellBlockRange cell_blocks);
+// The estimate entry "particles: GPU stack of the count rule": MemoryWhere::kDriverStack, kGivenCount, kWholeRun,
+// bytes_each the local bytes per thread of the count rule's largest GPU function, given_count the threads the GPU can
+// hold at once (threads per multiprocessor x multiprocessors). For RunOn::kCpu it counts nothing. The driver keeps one
+// stack, so a plan's total takes the largest driver-stack entry of its modules, not their sum (base/memory_count.h);
+// a plan that runs the count rule and the contact stage on the GPU adds both entries (this one and
+// BuildContactStackEstimate's). BuildParticles reserves the stack at setup, so a GPU too full for it fails there with
+// kOutOfMemory. Fails: kRunOnCallFailed RunOn::kGpu cannot run, or a query of the GPU failed.
+std::expected<MemoryEstimateEntry, ParticlesFailure> BuildCountRuleStackEstimate(RunOn run_on);
 ```
 
 ### 3.6 `split_and_merge_math.h` (shared, `FLUIDITY_CPU_AND_GPU`)
 
 ```cpp
 struct OneParticle {  // The values split, merge and refill work on.
-  Vec3 position{};
+  Vec3 position{};                 // m.
   Vec3 velocity{};                 // m/s. velocity.for_next_step.
-  Mat3 fitted_velocity_change{};
-  double mass = 0;
-  double rest_volume = 0;
-  double volume_ratio = 1;
+  Mat3 fitted_velocity_change{};   // 1/s.
+  double mass = 0;                 // kg.
+  double rest_volume = 0;          // m3.
+  double volume_ratio = 1;         // No unit. Current volume / rest volume.
 };
-inline constexpr double kMergeGapFloor = 1e-9;  // No unit, in cell widths squared. Section 5.5.
-double ComputeSplitOffset(double parent_cell_width);                                    // m. sqrt(3)/4 * width.
-OneParticle ComputeSplitChild(const OneParticle& parent, double split_offset, int child_index);  // 0..7.
+// A merge is done only when its gap is above this: no unit, in cell widths squared. Section 5.5.
+inline constexpr double kMergeGapFloor = 1e-9;
+namespace split_and_merge_internal {  // In the same header, for the three functions below.
+FLUIDITY_CPU_AND_GPU constexpr double ComputeSumOfSquares(Mat3 matrix) noexcept;        // Of the nine entries.
+FLUIDITY_CPU_AND_GPU constexpr Mat3 ComputeOuterProduct(Vec3 first, Vec3 second) noexcept;  // Entry (a, b): first[a]
+                                                                                            // * second[b].
+}  // namespace split_and_merge_internal
+// m. sqrt(3)/4 * width, which is sqrt(spread(H) - spread(H/2)). Requires: a positive finite width.
+FLUIDITY_CPU_AND_GPU inline double ComputeSplitOffset(double parent_cell_width) noexcept;
+// Child 0..7 of a split (assert); the sign of x, y, z is bit 0, 1, 2 of the index (0 is the low side). Velocity: the
+// parent's plus the fitted change times the move; mass and rest volume an eighth; volume ratio and fitted change
+// copied.
+FLUIDITY_CPU_AND_GPU inline OneParticle ComputeSplitChild(const OneParticle& parent, double split_offset,
+                                                          int child_index) noexcept;
 struct MergedParticle {
   OneParticle particle{};
-  double gap = 0;                  // No unit. Section 5.5.
-  double kinetic_energy_lost = 0;  // J.
+  double gap = 0;                  // No unit. Section 5.5. Above kMergeGapFloor to merge.
+  double kinetic_energy_lost = 0;  // J. Children's energy minus the merged particle's. Zero or more when gap > 0.
 };
-MergedParticle ComputeMergedParticle(const OneParticle* particles, int particle_count, double small_cell_width);
+// 2 to 8 particles of one material and size level, sorted by id (assert on the count); sums run in the given order.
+FLUIDITY_CPU_AND_GPU inline MergedParticle ComputeMergedParticle(const OneParticle* particles, int particle_count,
+                                                                 double small_cell_width) noexcept;
+// The fractions of a merged particle: for each ingredient, the sum over the children of fraction x current volume,
+// divided by the sum of the current volumes, in particle order. fractions: [particle * ingredient_count +
+// ingredient]; current_volumes[particle] = volume_ratio x rest_volume, m3; merged[ingredient] is written for every
+// ingredient. Requires: 2 to 8 particles (assert), `merged` does not overlap the inputs.
+FLUIDITY_CPU_AND_GPU inline void ComputeMergedFractions(const double* fractions, const double* current_volumes,
+                                                        int particle_count, std::uint32_t ingredient_count,
+                                                        double* merged) noexcept;
 struct RefillCell {
-  Vec3 cell_center{};
+  Vec3 cell_center{};              // m.
   double cell_width = 0;           // m.
   double current_volume = 0;       // m3: the volume the cell's particles hold (seeding a cell; the grid-only
-                                   //   region's hand-over is not in the first version, A64).
+                                   //   region's hand-over is not in the first version).
   double density = 0;              // kg/m3.
   double volume_ratio = 1;         // At the cell centre.
   Vec3 velocity{};                 // m/s, at the cell centre.
   Mat3 fitted_velocity_change{};   // 1/s.
 };
-OneParticle ComputeRefillParticle(const RefillCell& cell, int particle_count, int particle_index);  // count 1..9.
+// count 1..9, index below count (assert).
+FLUIDITY_CPU_AND_GPU inline OneParticle ComputeRefillParticle(const RefillCell& cell, int particle_count,
+                                                              int particle_index) noexcept;
 ```
 
 ### 3.7 `particles_snapshot.h` and `particle_memory_estimate.h` (CPU only)
 
 ```cpp
-struct ParticlesSnapshot {  // DECIDED word. CPU-owned copy of the committed values at one state_version.
+struct ParticlesSnapshot {  // CPU-owned copy of the committed values at one state_version.
   // Every array is in grouped order and has particle_count
   // entries (ingredient_fractions: particle_count * ingredient_count). An array the material does not carry, or
   // the read did not ask for, is empty. Names, units and frames as in ParticleFields.
@@ -492,18 +683,62 @@ inline constexpr SnapshotFields kOutputSnapshotFields{
     .all = false,
     .fields = ToFieldList({Field::kPosition, Field::kVelocityForNextStep, Field::kVolumeRatio}),
 };
-// Blocking. Not inside a try. On the GPU this is the one large copy to the CPU this module makes.
+// Blocking. Not inside a try. On the GPU this is the one large copy to the CPU this module makes. One slice read per
+// array and material. Asking for an array a material does not carry is no error (playback asks the same fields of
+// every material). A fresh object gives empty arrays.
+// Fails: kTryInProgress. kWrongFields fields.all is false and fields names kVelocityForThisStep.
+//        kRunOnCallFailed a read from the GPU failed (material_index of the array). kInternalFault.
+//        On failure no snapshot is returned and the particles are unchanged.
 std::expected<ParticlesSnapshot, ParticlesFailure> ReadSnapshot(const Particles& particles, SnapshotFields fields);
-// Takes the grid the snapshot's grouping was made for (the committed grid rebuilt from the
-// saved active cells). Accepts only a full snapshot whose materials match settings (kBadInput, kWrongFields) and
-// whose order is the grouping of position_when_grouped on grid (kGroupingStale). Rebuilds group_begin and
-// cell_begin; every value, id and next_particle_id is restored to the byte.
-// Arrays are pieces of run_memory, as BuildParticles.
+// Takes the grid the snapshot's grouping was made for (the committed grid rebuilt from the saved active cells); the
+// grid is on the CPU even for particles on the GPU, because the cell places are looked up there. Accepts only a full
+// snapshot whose materials match settings and whose order is the grouping of position_when_grouped on grid. Rebuilds
+// group_begin and cell_begin; every value, id and next_particle_id is restored to the byte; the object gets the
+// snapshot's time and state_version, grouping_version 1, the version and block count of `grid`. Arrays are pieces of
+// run_memory, as BuildParticles.
+// Fails: kBadInput the snapshot is an output snapshot, `grid` is not on the CPU, the number of materials differs, or an
+//          array has a size that fits neither the material's carried arrays nor none (material_index, magnitude the
+//          size found); or a failure of BuildParticles for the settings.
+//        kWrongFields a material_id or ingredient_count differs from settings, an array is given that the material
+//          does not carry, or a carried array is empty while particle_count is above 0 (material_index).
+//        kTooManyParticles a particle_count is above max_particle_count (material_index, magnitude the count), or
+//          `grid` has more cell blocks than settings.max_cell_blocks (magnitude the block count).
+//        kGroupingStale the stored order is not the grouping of position_when_grouped on `grid`, or a
+//          position_when_grouped lies in no active cell of it (material_index, particle_id the first particle that
+//          breaks the order, magnitude its index).
+//        kOutOfMemory, kRunOnCallFailed, kInternalFault as BuildParticles, or a slice write failed. On failure no
+//          Particles is returned; the pieces already taken stay in `run_memory`.
 std::expected<Particles, ParticlesFailure> BuildParticlesFromSnapshot(const ParticlesSettings& settings,
                                                                     const ParticlesSnapshot& snapshot,
                                                                     const grid::StaggeredGrid& grid,
                                                                     RunMemory& run_memory);
-// The memory estimate entries BuildParticles allocates from. The sizing estimate reads the same entries (6.4).
+
+// particle_memory_estimate.h. An array BuildParticles takes as memory pieces: kId to kCellBegin kept with two copies
+// per material; the try-only, working and count-rule counts arrays (kVelocityForThisStep to kCountRuleCellCounts) with
+// one copy per material; the last eight once per Particles (the order buffers, the sum buffers, the lowest failing id,
+// the GPU failure, and the count rule's four records, which exist only when some material may be split and merged).
+enum class ParticlesArray : std::uint8_t {
+  kId, kPosition, kPositionWhenGrouped, kVelocityForNextStep, kFittedVelocityChange, kMass, kRestVolume, kVolumeRatio,
+  kFlags, kSizeLevel, kMergeWaitPasses, kIngredientFractions, kSpringyDeformation, kPermanentVolumeChange, kPlateSide,
+  kGroupBegin, kCellBegin, kVelocityForThisStep, kRemovalMarks, kWrittenMarks, kLoadedBlockOrigin, kGroupingKeys,
+  kFirstOrder, kSecondOrder, kRegroupWorkingArray, kCountRuleCounts, kCountRuleCellCounts, kOrderBuffers, kSumBuffers,
+  kLowestFailingId, kRunOnFailure, kCountRuleStatuses, kCountRuleBlockItems, kCountRuleEnergyChange,
+  kCountRuleEnergyLost,
+};
+struct ParticlesArrayPlan {  // One step of the walk: an array, its material and the entry that counts it.
+  ParticlesArray array = ParticlesArray::kId;
+  bool is_waiting_list = false;      // The waiting list's copy of `array`, sized by max_added_per_try.
+  std::uint32_t material_index = 0;  // 0 for the arrays that exist once.
+  std::uint64_t item_count = 0;      // Values in each buffer of the entry; for the order and sum buffers, max_count.
+  MemoryEstimateEntry entry;
+};
+// Every array BuildParticles takes as a memory piece, in the order it takes them: material by material, then the
+// arrays that exist once (5.11 item 8). ingredient_count is read as at most kMaxIngredientCount; counts saturate.
+// Fails: never.
+std::vector<ParticlesArrayPlan> BuildParticlesArrayPlan(const ParticlesSettings& settings);
+// The entries of BuildParticlesArrayPlan, in the same order. The sizing estimate reads the same entries (6.4).
+// BuildParticles hands out exactly these entries, so a RunMemory of ComputeRunMemoryBytes(estimate, {}, kRunOn)
+// bytes is used up to the byte. Fails: never.
 std::vector<MemoryEstimateEntry> BuildParticlesMemoryEstimate(const ParticlesSettings& settings);
 ```
 
@@ -515,33 +750,58 @@ and, per material, `max_particle_count` = the batch plan's loaded particle limit
 is never committed.
 
 ```cpp
+// What the read of the piece map cost: the counted copies from the GPU. Both are 0 for a piece on the CPU.
+struct WriteParticleGroupsResult {
+  std::uint32_t copy_count = 0;
+  std::uint64_t bytes_copied = 0;  // 4 for each loaded block when the piece is on the GPU.
+};
 // Replaces every value of `loaded` by the groups of the blocks of `piece`, in the piece's block order (the
 // grid's fixed order): for piece block b, the particles of whole-grid block piece.block_in_whole_grid()[b], in
 // their grouped order, with the newest values of `whole` of every carried array (id, mass, rest_volume,
 // size_level, position_when_grouped, merge_wait_passes and the fractions included; velocity.for_this_step
-// when `whole` wrote it).
+// for the blocks where `whole` wrote it).
 // group_begin and cell_begin are rebuilt for piece.grid(); the loaded grouping is marked as made for
-// piece.grid().version(); the loaded try's earlier writes and removal marks are forgotten; `loaded` remembers
-// block_in_whole_grid for ReadParticleGroups (for a piece on the GPU, read back once from
-// block_in_whole_grid_buffer(): 4 bytes per loaded block, one counted copy, returned in the result).
-// Fails: kGroupingStale (whole has waiting particles, or its grouping is not for the whole grid of piece),
-// kTooManyParticles (the piece holds more particles of a material than loaded can), kWrongFields (the two
-// tries do not carry the same arrays), kRunOnCallFailed. On failure `whole` is unchanged and `loaded` holds no
-// usable grouping (kGroupingStale until the next successful call).
-struct WriteParticleGroupsResult {
-  std::uint32_t copy_count = 0;
-  std::uint64_t bytes_copied = 0;
-};  // The read of the piece map: 0 and 0 for a CPU piece.
+// piece.grid().version(); the loaded try's earlier writes and removal marks are forgotten and every array it carries
+// counts as written for every loaded block (velocity.for_this_step for the blocks it was copied for); `loaded`
+// remembers the piece map and the ranges for ReadParticleGroups (for a piece on the GPU, read back once from
+// block_in_whole_grid_buffer() into a host list of the loaded try: 4 bytes per loaded block, one counted copy,
+// returned in the result). After the call it is a loaded try: RemoveParticles on it is kBadInput. No count pass runs
+// on it: the stages that add particles, choose the active cells and resize the cells run on the whole try.
+// Requires: `loaded` and `whole` are different tries of different Particles with the same materials, ingredient counts
+// and carried arrays; `whole` is on the CPU; `loaded` and the piece may be on either processor; `loaded` was built
+// with max_cell_blocks for at least the piece's blocks and a particle limit for at least its particles.
+// Fails: kBadInput the two tries are the same, belong to the same Particles, or `whole` is on the GPU.
+//        kGroupingStale `whole` has waiting particles or removal marks (material_index, magnitude their number), its
+//          grouping was made for another grid version than piece.grid().version(), or the piece map names a block
+//          its grouping does not have (magnitude the block index).
+//        kTooManyParticles the piece holds more particles of a material than `loaded` can (material_index, magnitude
+//          the count), or has more blocks than `loaded` has room for (magnitude the block count).
+//        kWrongFields the two tries do not carry the same arrays, or hold another number of materials or another
+//          ingredient count (material_index).
+//        kRunOnCallFailed a read of the piece map or a write into `loaded` failed. kInternalFault a read or write
+//          failed in a way no call produces, or the piece map holds fewer entries than the piece has blocks.
+//        On failure `whole` is unchanged and `loaded` holds no usable grouping (ReadParticleGroups gives
+//        kGroupingStale until the next successful call; its values are unspecified).
 std::expected<WriteParticleGroupsResult, ParticlesFailure> WriteParticleGroups(
     ParticlesTry& loaded, const grid::GridPiece& piece, const ParticlesTry& whole);
 // Copies back, for the blocks of `range` only (whole-grid block indexes; it must be the range of the piece last
 // written into `loaded`), the arrays named in `fields` from `loaded` into the try buffers of `whole`, and marks
 // them written for those blocks (CommitTry's kArrayPartlyWritten check counts them). A loaded try holds no removal
-// mark (5.7). Values of border blocks are not copied.
-// Fails: kBadInput (range is not the loaded piece's range), kGroupingStale (loaded has waiting particles or was
-// regrouped since WriteParticleGroups), kWrongFields (a field the material does not carry, kMass, or
-// kMergeWaitPasses: no stage of a loaded try changes it),
-// kRunOnCallFailed. On failure `whole` is unchanged.
+// mark. Values of border blocks are not copied. Requires: as WriteParticleGroups for the two tries; each named array
+// was written by a stage for the range's blocks of `loaded` (an array it did not write comes back unchanged).
+// Fails: kBadInput the two tries are the same, belong to the same Particles, or `whole` is on the GPU; or `range` is
+//          not the range of the piece last written (magnitude range.first_block).
+//        kGroupingStale `loaded` was not written by a successful WriteParticleGroups, was regrouped since, or has
+//          waiting particles or removal marks (material_index, magnitude their number); or `whole` has waiting
+//          particles, removal marks or another grid version than the piece, is not the try (identity of the whole
+//          try, not only the counts) and grouping that was loaded from, or its blocks of the range hold another
+//          particle count.
+//        kWrongFields `fields` names kMass, kMergeWaitPasses (no stage of a loaded try changes it), a bit that is no
+//          Field, or an array a material does not carry (material_index, magnitude the value of the first such Field in
+//          bit order); or the two tries do not carry the same arrays.
+//        kRunOnCallFailed a read from `loaded` or a write of the marks failed. kInternalFault.
+//        On failure no written mark of `whole` is set. After kRunOnCallFailed the values of the range in the try
+//        buffers of `whole` are unspecified and only RejectTry applies.
 std::expected<void, ParticlesFailure> ReadParticleGroups(const ParticlesTry& loaded, grid::CellBlockRange range,
                                                          FieldList fields, ParticlesTry& whole);
 ```
@@ -576,7 +836,7 @@ these, all under `src/fluidity/base/`, with the declarations of their headers:
 (`contact/solid_shapes.h`), 8 bytes, equality means same side, `{0, SolidSide::kNoPlate}` means no plate.
 `contact::MoveParticles(const MoveParticlesInputs&, const MovedParticles&, ContactBuffers&)` takes raw arrays, not
 `ParticleFieldsToChange`: the step fills `MoveParticlesInputs` from the read pointers and `MovedParticles` from the
-write pointers of the views. Contact fails a call in which an output shares a byte with an input (`kBadInput`),
+write pointers of the arrays. Contact fails a call in which an output shares a byte with an input (`kBadInput`),
 except that an output may be exactly its own input array (5.3); this is NEW in contact, made by the first task of
 the particles plan.
 
@@ -594,7 +854,7 @@ the particles plan.
   `kNoIndex` outside the grid.
 - `GridPiece::block_in_whole_grid()` is empty for a piece on the GPU, whose map is `block_in_whole_grid_buffer()`.
   For a piece on the GPU `WriteParticleGroups` reads `block_in_whole_grid_buffer()` back once per load (4 bytes per
-  loaded block, one counted copy) into the loaded try's own table, the loaded block origin of 6.4, which
+  loaded block, one counted copy) into a host list of the loaded try, which
   `ReadParticleGroups` then uses.
 - `BuildRangeWithBorder` returns `std::expected<RangeWithBorder, GridFailure>`. An empty range is `kBadInput` in every
   function that takes a range, except over a grid with no block (A116); this module's functions that take a
@@ -620,14 +880,14 @@ the particles plan.
 `velocity.for_next_step`, `velocity.for_this_step`, `fitted_velocity_change`, `flags` through
 `ParticleFieldsToChange`; `GridToParticles` turns `kHasOwnMotion` on and turns `kCarriesFittedChange` off when it
 could not fit. Its sums over one face run block by block and, inside a block, in this module's grouped order
-(cell place, then id). Its material-subset input (`material_is_counted`, A8, A10) chooses which materials' views
+(cell place, then id). Its material-subset input (`material_is_counted`, A8, A10) chooses which materials' arrays
 it reads; nothing changes here.
 
 **Materials (PROVIDED, materials 3):** `materials::BuildParticlesSettings` gives one `MaterialParticlesSettings`
 per material (ingredient count, `ExtraFields` and `CountRule` from `MaterialKind`: liquid and gas
 `kMayBeSplitAndMerged`; snow and springy solid `kKeepsItsCount`); `materials::ApplyMaterialResponse` changes
 `volume_ratio`, `springy_deformation`, `permanent_volume_change`; `materials::ComputeOwnMotionShares` reads the
-views.
+`ParticleFields`.
 
 **Solids (PROVIDED, solids 3.8):** `solids::ApplyPlateSides` and `ApplyPlateRemoval` set and clear `plate_side`
 through `particles::ArrayToChange<contact::PlateSide>`.
@@ -675,7 +935,7 @@ inside its start region and outside every solid, `rest_volume = (w/2)³`, `mass 
 cells with `merge_wait_passes` 0. Sources keep `rest_volume = (w_min/2)³` (they are at the surface).
 
 **Surface, foam and spray (PROVIDED, render output 3):** reads an output snapshot
-(`kOutputSnapshotFields`) and writes the simulation-particle playback files (A14); reads `ParticlesTry` views in
+(`kOutputSnapshotFields`) and writes the simulation-particle playback files (A14); reads `ParticlesTry` arrays in
 `make_foam_and_spray`.
 
 **For the sand module:** sand particles use the snow layout (`springy_deformation`, `permanent_volume_change`,
@@ -785,9 +1045,10 @@ kinetic_energy_lost = sum energy(c) - energy(merged)
 
 The merge is done only if `gap > kMergeGapFloor`; a chunk that fails the gap test is counted in
 `skipped_too_spread_count` and retried. The gap test is the row-sum bound of `main`
-(`liquid_resampling_3d.cc:244-259`) without interval arithmetic; `kMergeGapFloor = 1e-9` covers the rounding of
-at most 28 pair products. With a positive gap the energy lost is zero or more. Eight children fresh from a split
-have gap exactly zero and are not merged back until they have moved closer; `main` behaves the same.
+(`liquid_resampling_3d.cc:244-259`) without interval arithmetic; `kMergeGapFloor = 1e-9` is far above the
+rounding of the outer products and sums that form the gap. With a positive gap the energy lost is zero or more.
+Eight children fresh from a split have gap exactly zero and are not merged back until they have moved closer; `main`
+behaves the same.
 Conserved: mass, rest volume, current volume, each ingredient volume, momentum, angular momentum including the
 fitted part. Not conserved, and returned: kinetic energy (numerics report 7.3). The merged particle gets
 a new id, `size_level - 1`, and the common flags.
@@ -800,9 +1061,12 @@ into ranges. Reference: one flat list of all particles of the material sorted wi
 
 ### 5.6 `AdjustParticleCount` (new: `main` has no caller that chooses)
 
-Called by the cell resize design in step 7 of `ResizeCells` at **every** resize pass, over all
-blocks, inside the resize transaction, once the try is grouped for the resized grid `grid`. For each
-material with `CountRule::kMayBeSplitAndMerged`, for each cell block of `grid` in the range, in block order:
+Called by the cell resize design in step 7 of `ResizeCells` at **every** resize pass, over all blocks, inside the
+resize transaction, once `ResizeCells` has grouped the try for the resized grid `grid` in this same try
+(`kGroupingStale` otherwise, 3.5). A block is adjusted once between two groupings: the try keeps one byte per block of
+its grouping, "adjusted since the last grouping", set by a successful call for its range and cleared by each
+successful grouping, and a call over an adjusted block is `kGroupingStale`. Both processors run the same steps (6.3).
+For each material with `CountRule::kMayBeSplitAndMerged`, for each cell block of `grid` in the range, in block order:
 
 0. **Candidates.** A particle is a candidate when its `size_level` differs from the level of its active cell on
    `grid` (counted in `mismatched_particle_count`). `kCarriesFittedChange` does not matter: a particle with it off
@@ -831,10 +1095,10 @@ material with `CountRule::kMayBeSplitAndMerged`, for each cell block of `grid` i
      not 15.
    - A remainder of one cannot merge: its `merge_wait_passes` grows likewise; it stays, a valid particle,
      counted in `lone_particle_count`. If a later pass gives it company, its old count lets the new chunk merge
-     at once.
+     at once only when it is the chunk's first particle (the lowest id).
    - The only refusal is the gap test (`gap <= kMergeGapFloor`): the chunk is not merged,
-     adds one to `skipped_too_spread_count`, its members count as waiting and keep their counts, and it is
-     retried at the next pass.
+     adds one to `skipped_too_spread_count`, its members count as waiting and keep the counts they have after that
+     pass's increase (a chunk of eight its old ones), and it is retried at the next pass.
    A merged particle has `size_level - 1`; if that still differs from `c` it is a candidate of the next pass.
 3. **Per-field rule of a merge** (the 2-to-8 maths of 5.5, stated per field): mass and rest volume: sums;
    position: mass-weighted centre; velocity: mass-weighted mean (momentum exact); `C*`: the formula of 5.5
@@ -853,19 +1117,21 @@ material with `CountRule::kMayBeSplitAndMerged`, for each cell block of `grid` i
    energy(before)` summed over its splits (grouped order) then its merges (chunk order), then `math::TreeSum`
    over the block partials in block order, is `kinetic_energy_change`: 0 up to rounding for splits (the spread
    term absorbs the offsets), `<= 0` for merges with a positive gap (`-kinetic_energy_lost` of the merges).
-   Integer counts are sums of block partials.
+   Integer counts are sums of block partials. Across range cuts the arrays, ids and counts are equal bytes; the
+   energies are equal within the float tolerance of 6.6 (floor 1e-13 x the largest energy), because each call
+   tree-sums its own blocks and the caller adds the calls.
 5. **Bound.** A group of two or more same-level particles of one class persists at most `kMaxMergeWaitPasses`
-   passes after its first member became too small (so at most 16 after it stops gaining members), unless the
-   gap test refuses it; at most one lone particle per cell, material, side, flags and level persists without a
-   time bound. Both are reported (`waiting_particle_count`, `lone_particle_count`; the step's
-   `StepReport::mismatched_particle_count`).
+   passes after the group last gained a member, unless the gap test refuses it; at most one lone particle per cell,
+   material, side, flags and level persists without a time bound. Both are reported (`waiting_particle_count`,
+   `lone_particle_count`; the step's `StepReport::mismatched_particle_count`).
 
-Ids (plan Global Constraints): blocks in order; inside a block first the split descendants of each split
-particle in grouped order (`8^k` consecutive ids per parent, descendant order), then the merged particles in cell
-place order, chunks in order. Places in the waiting list come from integer prefix sums of per-block counts, so a
+Ids: block by block; inside a block material by material, and inside a material first the split descendants of each
+split particle in grouped order (`8^k` consecutive ids per parent, descendant order), then the merged particles in
+cell place order, chunks in order, so the ids do not depend on how the blocks are cut into ranges. Places in the
+waiting list come from integer prefix sums of per-block counts, so a
 pass that would exceed `max_added_per_try` or the particle limit writes nothing (`kTooManyParticles`; the step
 raises the limit, as today). Memory: `merge_wait_passes`, 1 B per particle in two buffers (entry
-`"particles: merge wait passes"`, 6.4).
+`"particles: merge wait passes"`, 6.4); the pass's working records are estimate entries too (5.11 item 8).
 
 All particles of a merge are in one active cell, so a cell block never needs another block's particles. Split
 children may land in a neighbouring block; they wait in the try and are placed by the next grouping.
@@ -918,7 +1184,7 @@ material changes. Reference: a per-particle loop over the snapshot before the pa
 ### 5.8 Grouping
 
 1. For every particle (kept and waiting): `grid::FindCellAt(tables, position, near)`. `kNoIndex`: `kOutsideGrid`
-   (lowest id reported).
+   (the lowest id over all materials).
 2. Order each material by (`grid::CellPlaceIndex` of the containing active cell, id): cell blocks in the grid's
    order, cell places inside a block, ids inside a place. Keys are unique, so the order does not depend on
    the sort used.
@@ -931,7 +1197,8 @@ bytes per cell block per material in each of the two buffers; ids ascend inside 
 block; the sort has the same two passes, with a key 6 bits wider.
 
 `CheckGrouping` fails with `kMovedTooFarSinceGrouped` when any axis of `position - position_when_grouped` exceeds
-`max_move_since_grouped`. Not ported: the 1.5-cell shifted bins and incoming-order ties.
+`max_move_since_grouped`; it reports the lowest such id over all materials. Not ported: the 1.5-cell shifted bins and
+incoming-order ties.
 
 **Property.** After grouping, the arrays are a permutation of the kept and the waiting particles without the removed
 ones; particle i lies in the group of block b exactly when `ToCellBlockIndex(FindCellAt(tables, position_i))` is b,
@@ -947,7 +1214,8 @@ Evidence: property; `group_begin` and `cell_begin` of one small case by value.
   between two groupings a particle may have moved into another cell without being regrouped
   (`max_move_since_grouped > 0`). `BuildParticlesFromSnapshot` therefore finds the cell place of each
   `position_when_grouped` on the given grid, checks that the stored order is (that cell place, id)
-  (`kGroupingStale` otherwise), and rebuilds `group_begin` and `cell_begin` from it. No array is reordered, so a
+  (`kGroupingStale` otherwise), and rebuilds `group_begin` and `cell_begin` from it. The grid is on the CPU even for
+  particles on the GPU. No array is reordered, so a
   continued run sums in the order of the uninterrupted one. `velocity.for_this_step` is never stored (it is made
   inside a try).
 - An output snapshot (`kOutputSnapshotFields`, render output and particle playback) carries `position`,
@@ -965,20 +1233,23 @@ grid's fixed order).
 
 1. `WriteParticleGroups` first, for a piece on the GPU, reads `block_in_whole_grid_buffer()` back once (4 bytes per
    loaded block, one counted copy, returned in `WriteParticleGroupsResult`; 0 and 0 for a CPU piece) into the loaded
-   try's own table. It then copies, block by block of the piece, the whole try's group of the matching whole-grid
+   try's own host list. It then copies, block by block of the piece, the whole try's group of the matching whole-grid
    block (`block_in_whole_grid`), every carried array, with slices of `WriteBuffer` (one slice per block and
    array; blocks of a range are one run in the whole arrays, so a range costs one slice per array). Inside a
    block the order is the whole try's grouped order, so `cell_begin` of a block is copied unchanged and
    `group_begin` is the running sum of the block counts. Particle `i` of loaded block `b` is particle
    `group_begin_whole[block_in_whole_grid[b]] + (i - group_begin_loaded[b])` of the whole try.
 2. Stages change the loaded try through `BuildFieldsToChange` as in a one-piece run. No stage adds particles to,
-   removes particles from (`RemoveParticles` on a loaded try is `kBadInput`, 5.7) or regroups a loaded try (stages `AddNewParticles` (1),
+   removes particles from (`RemoveParticles` on a loaded try is `kBadInput`, 3.5) or regroups a loaded try
+   (stages `AddNewParticles` (1),
    `ChooseActiveCells` (2) and `ResizeCells` (21) run on the whole state on the CPU); `ReadParticleGroups` refuses one
    that was (`kGroupingStale`).
 3. `ReadParticleGroups` copies the named arrays of the range's blocks back into the whole try's write buffers
    (5.3 step 2 applies: the first copy of an array points it at the try buffer) and records the blocks as
    written. Border blocks are not copied back: the batch that
-   owns them computes the same bytes (cell resize and batches, 5.10).
+   owns them computes the same bytes (cell resize and batches, 5.10). The call checks the identity of the whole try
+   and its grouping, not only the counts (`kGroupingStale`), and gives `kBadInput` when the two tries are the same or
+   belong to the same `Particles`.
 4. Every per-particle value depends only on the particle and its neighbourhood, and every sum of this module is
    per block then `math::TreeSum` over blocks, so this module's operations give identical bytes for any cut of
    the ranges, given the same inputs. A batched step as a whole agrees with a one-piece step within the solver's
@@ -1004,7 +1275,10 @@ These fix what 5.3 to 5.10 leave open. Every task follows them.
    other; every block written: both are the try buffer; some written: the committed values of the unwritten blocks
    of the range are first copied into the try buffer (one slice `CopyBuffer` per run of blocks), then both are the
    try buffer. The range is then marked written. `velocity.for_this_step` has one buffer; its `read` is null unless
-   every block of the range was written in this try.
+   every block of the range was written in this try. A read of the newest values of a partly written array
+   (`BuildFieldsToRead` and `CheckParticles` of a try, `CheckGrouping`, the grouping) fills the unwritten blocks from
+   the committed buffer in the same way and marks nothing: only `CommitTry` reports `kArrayPartlyWritten`. A
+   grouping writes every array in full, so it sets every block's mark for it.
 3. **Removal marks.** One byte per grouped particle, try only: 0 kept, `1 + RemoveReason` removed, 255 replaced by a
    split or a merge (not a removal, not in any removed amount). Set only before the try's grouping, which clears
    them (5.7).
@@ -1024,28 +1298,42 @@ These fix what 5.3 to 5.10 leave open. Every task follows them.
 7. **Sums.** `ComputeAmounts`: per block in grouped order (`mass`, `rest_volume`, `volume_ratio * rest_volume`,
    `mass * velocity.for_next_step` per component), then `math::TreeSum` over the block partials per component; the
    tree sum runs on the CPU for both processors and the per-block function is shared, so the header promises the
-   same bits on both unless NaN. Added and removed amounts: in input or index order. Merge sums: ascending id.
+   same bits on both unless NaN. Added amounts: in input order. Removed amounts: in index order on the CPU; on the GPU
+   per 256 entries of the list, then in run order. Merge sums: ascending id.
 8. **Memory estimate entries**, per material, all `CountedPer::kGivenCount`, `where = kRunOn`, `kWholeRun` unless
    said. `copies = 2`, `given_count = max_particle_count`: `id` 8, `position` 24, `position_when_grouped` 24,
    `velocity.for_next_step` 24, `fitted_velocity_change` 72, `mass` 8, `rest_volume` 8, `volume_ratio` 8, `flags` 1,
    `size_level` 1, `merge_wait_passes` 1 (count rule), and when carried `ingredient_fractions` 8 N,
    `springy_deformation` 72, `permanent_volume_change` 8, `plate_side` 8; `group_begin` 8 (`max_cell_blocks + 1`
    items) and `cell_begin` 4 (`max_cell_blocks * 64`). `copies = 1`, `kOneStepTry`: `velocity.for_this_step` 24 and
-   removal marks 1 (`max_particle_count`); written marks 2 and loaded block origin 4 (`max_cell_blocks`).
-   `copies = 1`: grouping keys 8 and two orders of 4 (`max_particle_count + max_added_per_try`), the regroup working
-   array 8 (`max_particle_count`), the waiting list (`max_added_per_try`). Once per `Particles`: `"particles: order
-   buffers"` and `"particles: sum buffers"` (one entry each, `given_count` 1, `bytes_each = bytes_per_item x
-   max_count + fixed_bytes` of `ComputeOrderBuffersSize` / `ComputeSumBuffersSize`), `"particles: lowest failing
-   id"` (1 x 8) and `"particles: GPU failure"` (1 x `sizeof(ParticlesFailure)`). One function walks a material's
-   arrays for both `BuildParticles` and the estimate, so they cannot drift. One liquid: 407 B per particle. On the
-   GPU the count rule adds `"particles: count rule counts"`: 4 B per particle and 4 B per cell place
-   (`max_cell_blocks * 64`), for the counts and places of its prefix sums.
+   removal marks 1 (`max_particle_count`); written marks 2 and loaded block origin 4 (`max_cell_blocks`; the loaded
+   block origin buffer is allocated and counted, and nothing reads it). `copies = 1`: grouping keys 8 and two orders
+   of 4 (`max_particle_count + max_added_per_try`), the regroup working array 8 (`max_particle_count`), the waiting
+   list (`max_added_per_try` items of every carried array but `position_when_grouped`; entries `"particles: waiting
+   list: ..."`), and, for a material that may be split and merged, on both processors, two entries named
+   `"particles: count rule counts"`: the counts of the particles 4 (`max_particle_count`) and of the cell places 4
+   (`max_cell_blocks * 64`).
+   Once per `Particles`, `copies = 1`: `"particles: order buffers"` and `"particles: sum buffers"`, one entry each,
+   with `given_count` = their bytes and `bytes_each = 1` (the base contract's `bytes_each` is 32-bit); the bytes are
+   `bytes_per_item x items + fixed_bytes` of `ComputeOrderBuffersSize` / `ComputeSumBuffersSize`, with order buffer
+   items = max(max over the materials of `max_particle_count + max_added_per_try`, `64 x max_cell_blocks + 1`) and
+   sum buffer items = max(max over the materials of `max_particle_count`, `max_cell_blocks`); `"particles: lowest
+   failing id"` (1 x 8) and `"particles: GPU failure"` (1 x `sizeof(ParticlesFailure)`). When some material may be
+   split and merged, four more, once: `"particles: count rule statuses"` 200 B (`sizeof(CountRuleStatus)`) per such
+   material, `"particles: count rule new particles of block"` 8 B per block per such material, `"particles: count
+   rule energy change of block"` and `"particles: count rule energy lost of block"` 8 B per block each. One function
+   (`BuildParticlesArrayPlan`) walks a material's arrays for both `BuildParticles` and the estimate, so they cannot
+   drift. The per-block byte "adjusted since the last grouping" (5.6) is a host `std::vector`, not an entry.
+   One liquid that may be split and merged is 411 B per particle on both processors (407 B of arrays and 4 B of
+   counts); 171 B per waiting liquid particle (155 B of waiting list and 16 B of grouping keys and orders); 534 B per
+   cell block (2 x (8 + 256) + 6; the extra `group_begin` item is 16 B once) plus 280 B for each such material (256 B of
+   cell place counts, 8 B of new particles of the block, 2 x 8 B of energy partials).
 9. **Test fixtures and random values.** Tests draw values with `SplitMix64` (seed 20261114, doubles as
    `(x >> 11) * 0x1p-53`), never a `<random>` distribution, which differs between standard libraries.
 
 ## 6. CPU and GPU
 
-**6.1 Shared headers.** `particle_fields.h` (views, flags, amounts) and `split_and_merge_math.h` (5.4, 5.5, 5.7
+**6.1 Shared headers.** `particle_fields.h` (field pointers, flags, amounts) and `split_and_merge_math.h` (5.4, 5.5, 5.7
 formulas). Both backends call the same `ComputeSplitChild`, `ComputeMergedParticle`, `ComputeRefillParticle`.
 
 **6.2 CPU.** One `std::vector`-like buffer pair per array per material, allocated in `BuildParticles`, never
@@ -1064,12 +1352,21 @@ copied to the CPU between stages; other modules' `.cu` files receive `ParticleFi
   (`base/stable_order.h`), first by id, then by cell place index (unique keys make the result independent of
   the sort used); one gather per array into the other buffer; `group_begin` and `cell_begin` by a search over
   the sorted keys.
-- `AdjustParticleCount`: one thread per particle for the split count and the split, one per active cell for the merge chunks;
-  each thread writes its own fixed places in the waiting list (place = prefix sum of per-thread counts, an
-  integer scan), so results do not depend on thread timing. Ids are `next_particle_id + place`. A
-  surface-cell parent's thread writes all `8^k` descendants (its count in the scan is `8^k`); the per-cell
-  thread forms the classes and chunks in the stable order of 5.6 and writes `merge_wait_passes` of its cell's
-  particles, so the CPU, the GPU and any range cut give the same bytes.
+- `AdjustParticleCount`: one chain of launches over the steps of `adjust_particle_count_steps.h`, the same steps on
+  both processors (the CPU runs each as a loop, the GPU as one thread per particle, cell place or block). The counting
+  steps give each item's tally: an item per particle counts the descendants it makes (a surface-cell parent counts
+  `8^k`), an item per active cell counts its merged chunks. The host reads the tallies, checks the room and the ids,
+  and makes the places with two exclusive prefix sums (one per particle, one per cell place); the writing steps then
+  write their own places of the waiting list, their own removal marks and `merge_wait_passes`, and the per-cell step
+  forms the classes and chunks in the stable order of 5.6. Ids come from an exclusive prefix sum of the per-block,
+  per-material counts: block by block, inside a block material by material. Integer sums and a fixed order of the
+  block energies make the bytes independent of thread timing, so the CPU, the GPU and any range cut give the same
+  bytes (the energies within 6.6 across range cuts). No pass allocates run or GPU memory; its working records are
+  estimate entries (5.11 item 8). A thread that decides a chunk keeps its eight particles and the merge as locals,
+  at most `kCountRuleStackBytes` = 2,112 B, above the driver's default stack of 1,024 B: `BuildCountRuleStackEstimate`
+  gives the plan its entry and `BuildParticles` raises the stack at setup.
+- `RemoveParticles` has a GPU path (`remove_particles_gpu.cu`) for the removed amounts: runs of 256 entries are summed
+  by one thread each and the CPU adds the run sums in run order.
 - Sums: `ComputeAmounts` writes one partial per block (one thread per block, grouped order) and sums the
   partials with `ComputeTreeSum` (`base/ordered_sums.h`), which follows `math::TreeSum`: the CPU and the GPU sum
   in the same order. Merge sums are per thread, at most eight terms, in id order. No floating-point atomics
@@ -1082,7 +1379,8 @@ copied to the CPU between stages; other modules' `.cu` files receive `ParticleFi
 - Returned to the CPU: one status record per call (`ParticlesFailure`, counts, the `AdjustParticleCountResult` numbers),
   not counted (a status record). The reported failure is the one with the lowest particle id (an integer minimum).
   `ReadSnapshot` is the only large copy and is explicit.
-- Status until the owner's hardware run: "GPU: compiled, not run".
+- Status until the owner's hardware run: "GPU: compiled, not run" (`docs/gpu-runs.md` lists the nine GPU test
+  programs).
 
 **6.4 Memory-count table** (bytes per particle; all values are doubles as on `main`, precision is not tuned here).
 
@@ -1104,18 +1402,22 @@ copied to the CPU between stages; other modules' `.cu` files receive `ParticleFi
 | `cell_begin` | 256 per cell block per material (4 x 64) | 2 | all | committed + try |
 | waiting list | one buffer of every carried array | 1 | `max_added_per_try` items | working buffers |
 | written marks | 2 per cell block per material (a `FieldList`) | 1 | all | try only |
-| loaded block origin | 4 per loaded cell block | 1 | loaded particles of a batched run | try only |
+| loaded block origin | 4 per loaded cell block (allocated and counted; nothing reads it) | 1 | loaded particles of a batched run | try only |
+| count rule counts, two entries `"particles: count rule counts"` | 4 per particle, 4 per cell place | 1 | count rule `kMayBeSplitAndMerged`, both processors | working buffers |
+| count rule records, once: statuses, new particles of block, energy change and lost of block | 200 per material; 8 per block per material; 8 + 8 per block | 1 | when a material may be split and merged | working buffers |
 
-Per particle, at `max_particle_count`: one liquid 2 x 179 + 56 = 414 B; mixture of N: + 16 N; snow 2 x 258 + 56 = 572 B;
-springy solid with side 2 x 258 + 56 = 572 B; gas markers 414 B. A batched run counts these entries twice: once for the
+Per particle, at `max_particle_count`: one liquid that may be split and merged 411 B on both processors (407 B of
+arrays, 5.11 item 8, and 4 B of counts); mixture of N: + 16 N; snow 565 B and springy solid with side 565 B (no
+counts); gas markers 411 B; per waiting liquid particle 171 B; per cell block 534 B, and for each material that may be
+split and merged 280 B more (256 B of cell place counts, 8 B of new particles of the block and 2 x 8 B of energy
+partials), so 814 B for one liquid. A batched run counts these entries twice: once for the
 whole particles in CPU memory at `max_particle_count`, once for the loaded particles on the GPU at the batch plan's
 loaded limit (the run's processor; in a CPU run with `max_loaded_blocks > 0` both are CPU memory and the copies are CPU
 to CPU, counted the same). This is the placement rule of `plan-decisions.md` "Buffers in batched runs" applied to
 particles: the whole particles are carried between passes and kept by the commit, so they live in CPU memory (`where =
 kCpu`, part of `MemoryEstimate::on_cpu`); the loaded try is built by `step::BuildSimulation` at `max_loaded_particles`
 per material and `max_loaded_blocks` (step plan Appendix A). `WriteParticleGroups` and `ReadParticleGroups` move their
-arrays inside a batch load, which counts one copy (its arrays are bytes, not copies). Plan measure: 407 B per liquid
-particle with entries from `sizeof` (405 B without `merge_wait_passes`; the 414 B above is the design's estimate).
+arrays inside a batch load, which counts one copy (its arrays are bytes, not copies). The entries come from `sizeof`.
 `BuildParticlesMemoryEstimate` returns exactly the entries `BuildParticles` allocates from, as `CountedPer::kGivenCount`
 entries with `given_count = max_particle_count` of each material. "committed + try" is `KeptFor::kWholeRun` with `copies
 = 2`, "try only" is `kOneStepTry`, "working buffers" is `kWholeRun` too (every array is a piece of the run's block,
@@ -1135,12 +1437,15 @@ per pass and call `WriteParticleGroups` and `ReadParticleGroups` (5.10) for the 
 against run. Floating-point values, CPU against GPU: `|a - b| <= floor + 1e-13 * max(|a|, |b|)` with floor
 `1e-13 * cell_width` for positions, `1e-13 * largest speed in the case` for velocities, `1e-13 * largest value in
 the case` for amounts and fitted change. (Every formula here is a short chain of IEEE operations with contraction
-off, so equality is expected; the tolerance is what the tests demand.)
+off, so equality is expected; the tolerance is what the tests demand.) The energies of the count rule across range
+cuts take the same tolerance, with floor `1e-13 * largest energy of the case`.
 
 ## 7. Tests
 
 Analytic and conservation (CPU, then the same cases on GPU within 6.6). `H = 1`, values chosen exact in binary
-unless stated; "rel" means relative to the largest term of the sum.
+unless stated; "rel" means relative to the largest term of the sum. Every test grid of the particles tests has room
+`kTestGridCellBlocks` = 144 blocks (the cascade grid A needs 144, B 80), and a test on a cascade grid sets
+`max_cell_blocks` to it; the limit test of `ApplyParticleLimits` uses a small grid.
 
 | Test | Setup | Expected | Tolerance |
 |---|---|---|---|
@@ -1155,23 +1460,29 @@ unless stated; "rel" means relative to the largest term of the sum.
 | `ComputeMergedParticle, KeepsAngularMomentum` | 5 particles, random fixed values | orbital + fitted angular momentum unchanged | 1e-13 rel |
 | `ComputeMergedParticle, EnergyNeverGrows` | 1000 fixed-seed cases with gap > floor | `kinetic_energy_lost >= -1e-13 * energy` | as stated |
 | `ComputeRefillParticle, NineParticles_KeepCellAmounts` | V = 1, density 1000, J = 0.5 | masses sum to 1000, rest volumes to 2, momentum to `1000 v` | 1e-14 rel |
-| `AdjustParticleCount, TryGroupedForOtherGrid_IsStale` | try grouped for one grid, called with a grid of another version | `kGroupingStale`; try unchanged | exact |
+| `AdjustParticleCount, TryGroupedForOtherGrid_IsStale` / `TryNotGroupedInThisTry_IsStale` | try grouped for one grid, called with a grid of another version / a try that did not group, over the grouping an earlier try committed | `kGroupingStale`; try unchanged | exact |
 | `AdjustParticleCount, Snow_IsLeftAlone` | a snow material with particles whose `size_level` differs from their cell's | no split, no merge, `mismatched_particle_count` 0; arrays unchanged | bytes |
-| `AdjustParticleCount, TwoFarApart_AreNotMerged` | two level-1 particles `2 h` apart in one level-0 cell, 17 passes | never merged; `skipped_too_spread_count` 1 at pass 16 and 17; both keep their values | exact |
+| `AdjustParticleCount, TwoFarApart_AreNotMerged` | two level-1 particles `2 h` apart in one level-0 cell, 17 passes | never merged; `skipped_too_spread_count` 0 before pass 16 and 1 at pass 16 and 17; `waiting_particle_count` 2; both keep their values, `merge_wait_passes` 17 after pass 17 | exact |
+| `AdjustParticleCount, EightTooSpread_StayUnmergedWithTheirCounts` | eight level-1 particles in one level-0 cell whose spread fails the gap test; refused at the first pass | `skipped_too_spread_count` 1, `waiting_particle_count` 8; a chunk of eight keeps its old counts, a chunk of two to seven the counts after that pass's increase | exact |
+| `AdjustParticleCount, LoneParticleJoined_MergesAtOnceOnlyAsFirst` | a lone level-1 particle P with `merge_wait_passes` 15, then a second particle Q joins its class (Q of higher id / of lower id) | P first: the chunk's first count reaches 16 and it merges at once; Q first: the chunk waits | exact |
 | `AdjustParticleCount, DifferentSides_FormTwoClasses` | eight level-1 particles in one level-0 cell, four on each side of a plate | no chunk of eight: two classes of four, `waiting_particle_count` 8 at pass 1 | exact |
 | `AdjustParticleCount, WhoIsSplit_MatchesPerParticleReference` | property of 5.6: 3 fixed-seed grids of 2 and 3 size levels, 200 liquid particles and 50 snow particles each at random levels | the set of split particles equals the per-particle reference's | exact |
-| `AdjustParticleCount, Chunks_MatchFlatSortReference` | property of 5.5: the same grids, too-small particles of 2 plate sides and 2 flag values | the chunks equal the flat sort's, on one range and on 1-block ranges | exact |
+| `AdjustParticleCount, Chunks_MatchFlatSortReference` | property of 5.5: the same grids, too-small particles of 2 plate sides and 2 flag values | the chunks equal the flat sort's, on one range and on 1-block ranges; arrays, ids and counts equal bytes on every cut, the energies within the tolerance of 6.6 (floor 1e-13 x the largest energy) | exact |
 | `GroupParticlesByBlock, Groups_MatchPerParticleReference` | property of 5.8: the same grids plus positions on a cell side and one `std::nextafter` step below it | groups and cell runs equal the reference's | exact |
 | `WriteParticleGroups, LoadedSet_MatchesFilterReference` | property of 5.10: a piece of 3 range blocks and its border | the loaded ids equal the filtered whole try's, per block, in order | exact |
 | `BuildFieldsToRead, RangeOutsideGrid_IsBadInput` / `EmptyRange_IsBadInput` | a range past the last block / `{0, 0}` on a grid with blocks | `kBadInput` | exact |
 | `AddParticles, GivesConsecutiveIds_AndNoOwnMotion` | 5 particles | ids n..n+4, flag off, amounts returned | exact |
 | `AddParticles, OnCpu_NoCopyCounted` (A17) | particles on the CPU | `copy_count` 0, `bytes_copied` 0 | exact |
 | `AddParticles, OnGpu_CopiesCountedPerArray` (A17, label `gpu`) | 5 liquid particles | `copy_count` = the number of waiting-list arrays written (defaults included); `bytes_copied` = 5 x the sum of their `sizeof` | exact |
-| `ApplyParticleLimits, RaisedBlockLimit_ReallocatesBlockTables` / `LowerBlockLimit_IsBadInput` | `max_cell_blocks` 64 -> 128 with particle limits unchanged / 64 -> 32 | limits, counts, versions, next id kept; allocated bytes equal the entries at 128 blocks / `kBadInput`, particles unchanged | exact |
+| `ApplyParticleLimits, RaisedBlockLimit_ReallocatesBlockTables` / `LowerBlockLimit_IsBadInput` | `max_cell_blocks` 64 -> 128 with particle limits unchanged / 64 -> 32 | limits, counts, versions, next id kept; allocated bytes equal the entries at 128 blocks / `kBadInput`, magnitude the current block limit, particles unchanged | exact |
+| `BuildParticles, ZeroMaxParticleCount_IsBadInput` / `ApplyParticleLimits, ZeroMaxParticleCount_IsBadInput` / `BelowCurrentCount_IsBadInput` | a material with `max_particle_count` 0 / a limit of 0 / a limit below the current count | `kBadInput`, the material's `material_index`; for the limit below the count the magnitude is the current count; particles unchanged | exact |
+| `RemoveParticles, MomentumOfMixedMagnitudes_IsSummedInIndexOrder` (CPU; GPU, label `gpu`) | removed list of mixed magnitudes | CPU: the sum in index order, by bytes; GPU: the sum per 256 entries, then in run order | bytes; GPU 6.6 |
 | `RemoveParticles, MarkerNotNeeded_ReturnsAmounts` | gas markers, 3 removed with `kMarkerNotNeeded` | amounts of the three; dropped at the next grouping | exact |
 | `GroupParticlesByBlock, AnyInputOrder_SameResult` | same particles in 3 shuffles, mixed-size layout | identical arrays | bytes |
 | `GroupParticlesByBlock, InsideCell_IdsAscend` | 3 blocks of 2 sizes | `group_begin`, `cell_begin` and order as computed by hand | exact |
-| `GroupParticlesByBlock, ParticleOutsideGrid_ReportsLowestId` | two outside | `kOutsideGrid`, the failure names the lower id | exact |
+| `GroupParticlesByBlock, ParticleOutsideGrid_ReportsLowestId` / `OutsideInTwoMaterials_NamesTheLowestIdOfAllMaterials` | two outside, then two outside in two materials | `kOutsideGrid`, the failure names the lower id and the material that holds it | exact |
+| `CheckParticles, BadInTwoMaterials_NamesTheLowestIdOfAllMaterials` / `CheckGrouping, MovedInTwoMaterials_NamesTheLowestIdOfAllMaterials` | a bad value, and a move beyond the limit, in two materials | `kBadInput` / `kMovedTooFarSinceGrouped` name the lowest id over all materials and its `material_index` | exact |
+| `BuildFieldsToRead, ArrayWrittenForSomeBlocksOfTheRange_ShowsTheNewestValueOfEachBlock` / `GroupParticlesByBlock, ArrayWrittenForSomeBlocks_GroupsTheNewestValueOfEachBlock` / `CheckGrouping, PositionWrittenForSomeBlocks_MeasuresTheNewestPositionOfEachBlock` | position changed for some blocks of a try, then a read, a grouping and a grouping check over all blocks | each sees the newest value of every block and none fails `kArrayPartlyWritten`; the unwritten blocks are copied without a mark, so `CommitTry` after a read alone still gives `kArrayPartlyWritten` | exact |
 | `CheckGrouping, AfterAdd_IsStale` / `MovedTooFar` | as named | the two errors | exact |
 | `RejectTry, AfterEveryKindOfChange_ChangesNothing` | add, remove, split, merge, group, change each field, then reject | snapshot before equals snapshot after, including `next_particle_id` and versions | bytes |
 | `CommitTry, ChangedArraysOnly_NoCopy` | change velocity only | other arrays' buffer addresses unchanged; `state_version` + 1 | exact |
@@ -1185,20 +1496,25 @@ unless stated; "rel" means relative to the largest term of the sum.
 | `AdjustParticleCount, EightSmallInLargeCell_MergeInOnePass` | "eight close" (level 1) on `BigCells` | `merged_group_count` 1 at the first pass; one level-0 particle at `P`, mass 8 | amounts 1e-13 rel |
 | `AdjustParticleCount, ThreeSmallInLargeCell_MergeAfterSixteenPasses` | the first three of "eight close" on `BigCells`; one committed resize try per pass | passes 1 to 15: `waiting_particle_count` 3, `merge_wait_passes` = pass number; pass 16 (not 15): `merged_group_count` 1, one level-0 particle of mass 3 | exact; amounts 1e-13 rel |
 | `AdjustParticleCount, LoneSmallParticle_StaysAndIsCounted` | one level-1 particle at `P` on `BigCells`; 260 passes | `lone_particle_count` 1 every pass; arrays unchanged except `merge_wait_passes`, which reads 20 after 20 passes and 255 after 260 | exact |
+| `AdjustParticleCount, SecondCallOverAdjustedBlock_IsStale` / `SecondCallOverMergedBlock_IsStaleOtherRangesAllowed` | a call over some blocks, then a second over a block already adjusted, and over other blocks | `kGroupingStale` (material 0, magnitude the adjusted blocks) with the try unchanged; the other blocks succeed; a grouping clears the bytes | exact |
+| `AdjustParticleCount, TwoMaterials_IdsGoBlockByBlock` | two liquid materials with splits in two blocks | ids: block 0 material 0, block 0 material 1, then block 1; the same ids on any range cut | exact |
 | `AdjustParticleCount, MergeEnergy_MatchesAnalytic` | eight 1 kg particles at `(±h/4, ±h/4, ±h/4)` of a cell of width `2h` (`h` = 0.5, the "eight close" positions), velocity `(±1, 0, 0)` m/s by the sign of x, `C = 0` | merged `C*_xx = 0.25/h` = 0.5 per second, all else 0; energy before `8 x 0.5 x 1² = 4 J`, after `(8/2) h² (0.25/h)² = 0.25 J`; `kinetic_energy_change` -3.75 J, `kinetic_energy_lost` 3.75 J; gap 0.6875 | 1e-12 rel |
 | `AdjustParticleCount, SplitThenMerge_MassAndMomentumExact` | split the "split parent" (regroup for `CentreSplit`, then one pass), move the children to the "eight close" positions, merge (regroup for `BigCells`, then one pass) | merged mass 8 and rest volume 2 equal the parent's; merged momentum equals the test's own child-order sum of the children's momenta | bytes; momentum against the parent 1e-15 rel |
-| `AdjustParticleCount, AnyBatchCut_SameBytes` | grid A with the surface-split parent, the three waiting and the eight close; 17 passes, each with one call per range of `grid::BuildRanges(grid, n)`, n = all, 1, 3 | identical result numbers and committed snapshot bytes (`merge_wait_passes` included) | bytes |
+| `AdjustParticleCount, AnyBatchCut_SameBytes` | grid A with the surface-split parent, the three waiting and the eight close; 17 passes, each with one call per range of `grid::BuildRanges(grid, n)`, n = all, 1, 3 | identical result counts and committed snapshot bytes (`merge_wait_passes` included); the energies within the tolerance of 6.6 | bytes; energies 6.6 |
 | `AdjustParticleCount, OnGpu_SameBytesAsCpu` (label `gpu`) | every A67 case above on the GPU | identical result numbers and snapshot bytes | bytes |
 | `ComputeRefillParticle, EightParticles_AtCellEighthCentres` | centre {0,0,0}, `h = 1`, V = 1, density 1000, J = 1, n = 8 | positions at `±0.25` in eighth order 0, 7, 1, 6, 2, 5, 3, 4; each `rest_volume` 0.125 = `(h/2)³`, mass 125 | exact |
-| `AdjustParticleCount, AnyRangeCut_SameBytes` | the whole grid in one range, then in 1-block and 3-block ranges | identical arrays and result numbers | bytes |
-| `AdjustParticleCount, ThreeLevelCascade_KeepsAmounts` | grids A (big cells 1..6 at level 1, big cells 2..5 at level 2), B (1..6 at level 1), C (all level 0), 128-block room; 64 level-2 liquid particles at the level-2 cell centres of big cell (3,3,3), `m` = `rest_volume` = 1/64, v {1,2,3}, C = 0; each step regroups for the next grid, then one pass: A to B, B to C, then C to B, B to A | `merged_group_count` 8 then 1, one level-0 particle at {3.5,3.5,3.5} of mass 1; then `split_count` 1 then 8, 64 level-2 particles; amounts equal before and after each call; `kinetic_energy_lost` 0 | 1e-13 rel; energy 1e-15 J |
+| `AdjustParticleCount, AnyRangeCut_SameBytes` | the whole grid in one range, then in 1-block and 3-block ranges | identical arrays, ids and result counts; the energies within the tolerance of 6.6 (floor 1e-13 x the largest energy) | bytes; energies 6.6 |
+| `AdjustParticleCount, ThreeLevelCascade_KeepsAmounts` | grids A (big cells 1..6 at level 1, big cells 2..5 at level 2), B (1..6 at level 1), C (all level 0), room of `kTestGridCellBlocks` blocks; 64 level-2 liquid particles at the level-2 cell centres of big cell (3,3,3), `m` = `rest_volume` = 1/64, v {1,2,3}, C = 0; each step regroups for the next grid, then one pass: A to B, B to C, then C to B, B to A | `merged_group_count` 8 then 1, one level-0 particle at {3.5,3.5,3.5} of mass 1; then `split_count` 1 then 8, 64 level-2 particles; amounts equal before and after each call; `kinetic_energy_lost` 0 | 1e-13 rel; energy 1e-15 J |
 | `BuildParticles, IntoRunMemory_HandsOutExactlyTheEstimate` | the six fixture materials, CPU block of `ComputeRunMemoryBytes(BuildParticlesMemoryEstimate(settings), {}, kRunOn)` | `handed_out_bytes() == reserved_bytes()` | exact |
 | `ParticlesError, OutOfMemory_IsTheLastValue` | enum | `kOutOfMemory` is the 13th and last value; `ToName` `"out_of_memory"` | exact |
 | `ComputeAmounts, AnyRangeCut_SameBytes` | `ComputeAmountsPerBlock` over 1-block ranges, tree-summed, against `ComputeAmounts` over all blocks | identical | bytes |
 | `CheckParticles, OnTry_SeesNewestValues` | NaN written into one try array | `kBadInput` on the try; the committed check passes | exact |
 | `BuildParticles, LiquidOnly_AllocatesNoExtraArrays` | one liquid | extra pointers null; bytes equal `BuildParticlesMemoryEstimate` | exact |
+| `BuildParticlesMemoryEstimate, LiquidWithSnow_MatchTheDesignEntries` | a liquid that may be split and merged and a snow material, on `kCpu` and `kGpu` | 411 B and 565 B per particle, 171 B per waiting liquid particle, 534 B + 280 B per block for a liquid (256 B of cell place counts, 8 B of new particles of the block, 2 x 8 B of energy partials), order and sum buffer items as 5.11 item 8 with `given_count` = bytes, the four once-only count rule records | exact |
+| `BuildCountRuleStackEstimate, OnCpu_CountsNothing` / on the GPU (label `gpu`) | `RunOn::kCpu` / `RunOn::kGpu` | no bytes / `kDriverStack` entry, `kCountRuleStackBytes` pinned at 2,112 | exact |
 | `BuildParticlesMemoryEstimate, EveryMaterialKind_MatchesAllocation` | the six layouts of 5.1 | sum of entries equals bytes allocated | exact |
 | `ReadSnapshot` then `BuildParticlesFromSnapshot` | all kinds | equal snapshots | bytes |
+| `BuildParticlesFromSnapshot, OneThingWrong_FailsWithTheStatedError` | a snapshot with a count above the limit, a block count above the limit, a position in no active cell, a grid on the GPU | `kTooManyParticles` twice (magnitude the count, the block count), `kGroupingStale`, `kBadInput`; no Particles returned | exact |
 | `BuildParticlesFromSnapshot, UngroupedMove_RestoresOrder` | `max_move_since_grouped > 0`; a particle moved into another cell since the last grouping; full snapshot, rebuild, one more step in both | same order, `group_begin`, `cell_begin`; the next step's committed bytes equal | bytes |
 | `BuildParticlesFromSnapshot, OutputSnapshot_IsBadInput` | snapshot read with `kOutputSnapshotFields` | `kBadInput` | exact |
 | `ReadSnapshot, OutputFields_CarryConstantArrays` | liquid mixture of 3, snow | `id`, `rest_volume`, `size_level`, fractions, `position`, `velocity_for_next_step`, `volume_ratio` filled; every other vector empty | exact |
@@ -1206,6 +1522,7 @@ unless stated; "rel" means relative to the largest term of the sum.
 | `WriteParticleGroups` then `ReadParticleGroups`, `RoundTrip_SameBytes` | piece of 3 range blocks and 4 border blocks, all kinds | loaded `group_begin`, `cell_begin` as computed by hand; after changing positions in the loaded try and reading the range back, the whole try's range blocks equal the loaded values and border blocks are untouched | bytes |
 | `ReadParticleGroups, EveryRangeRead_CommitSucceeds` / `OneRangeMissing_IsPartlyWritten` | 3 ranges, velocity changed in each loaded try; read back all / all but one | `CommitTry` succeeds / `kArrayPartlyWritten` | exact |
 | `WriteParticleGroups, PieceTooFull_IsTooManyParticles` | loaded limit below the piece's count | `kTooManyParticles`; whole try unchanged | exact |
+| `ReadParticleGroups, WholeRegroupedWithSameCounts_IsGroupingStale` / `AnotherWholeTryOfTheSameShape_IsGroupingStale` / `WriteParticleGroups, SameTryForBoth_IsBadInput` | the whole try regrouped with the same counts after the load; a second whole try of the same shape; one try given as both | `kGroupingStale` / `kGroupingStale` / `kBadInput`; whole unchanged | exact |
 | `ParticleGroups, BatchedAndWhole_SameBytes` | a stage sequence that changes velocity and position, run on the whole try and in 1-, 2- and 5-block batches | identical committed arrays | bytes |
 | `ToName, EveryError_LowerSnakeCase` | every `ParticlesError` | the enumerator's name without `k`, lower snake case; all distinct | exact |
 
@@ -1289,7 +1606,7 @@ cutting). Klar 2016 moves to the sand module.
 | `LiquidStateCapacities3D` growth | `ApplyParticleLimits` | NEW |
 | scratch (working memory of the grouping and the sums; the plans' `OrderScratch`, `SumScratch`) | working buffers: `order_buffers` (`OrderBuffers`), `sum_buffers` (`SumBuffers`) | DECIDED (A31) |
 | checkpoint read-back, `Readback` | `ReadSnapshot`, `ParticlesSnapshot` | DECIDED words |
-| other NEW names | `ParticleFields`, `ParticleFieldsToChange`, `ArrayToChange`, `Field`, `FieldList`, `ExtraFields`, `CountRule`, `MaterialParticlesSettings`, `ParticlesSettings`, `NewParticles`, `OneParticle`, `MergedParticle`, `RefillCell`, `GroupingSettings`, `size_level` (per particle), `CheckGrouping`, `CheckParticles`, `ComputeAmounts`, `ComputeAmountsPerBlock`, `SnapshotFields`, `kOutputSnapshotFields`, `ToFieldList`, `HasField`, `ToName`, `BuildParticlesMemoryEstimate` | NEW |
+| other NEW names | `ParticleFields`, `ParticleFieldsToChange`, `ArrayToChange`, `Field`, `FieldList`, `ExtraFields`, `CountRule`, `MaterialParticlesSettings`, `ParticlesSettings`, `NewParticles`, `OneParticle`, `MergedParticle`, `RefillCell`, `GroupingSettings`, `size_level` (per particle), `CheckGrouping`, `CheckParticles`, `ComputeAmounts`, `ComputeAmountsPerBlock`, `SnapshotFields`, `kOutputSnapshotFields`, `ToFieldList`, `HasField`, `ToName`, `ToParticlesFailure`, `BuildParticlesMemoryEstimate`, `ParticlesArray`, `ParticlesArrayPlan`, `BuildParticlesArrayPlan`, `ComputeMergedFractions`, `BuildCountRuleStackEstimate`, `WriteParticleGroupsResult`, `kFractionSumTolerance` | NEW |
 
 ## 10. Not ported
 
@@ -1334,8 +1651,8 @@ recommended option under the owner's standing instruction of 2026-11-14.
 - **11.8** The names `kHasOwnMotion`, `size_level`, `CountRule`, `ParticleAmounts` as written. Recommended option.
 - **11.9** Plan decisions beyond the design (`plan-decisions.md` "Particles"): `ParticlesSettings::max_cell_blocks`
   sizes the per-block tables (zero is `kBadInput`); `ApplyParticleLimits` raises the particle and block limits in one
-  call; the views carry `RunOn run_on`; `ComputeAmounts` returns `std::expected` and never signals with NaN; the
-  entries come from `sizeof` (6.4). Source: plan decision, 2026-11-14.
+  call; `ParticleFields` carries `RunOn run_on`; `ComputeAmounts` returns `std::expected` and never signals with NaN;
+  the entries come from `sizeof` (6.4). Source: plan decision, 2026-11-14.
 - **11.10** `AddParticlesResult::copy_count` and `bytes_copied` count the copies of `AddParticles`; the step adds them
   to `StepReport::copies`; in a batched run the whole particles stay in CPU memory (6.4). Source: A17.
 - **11.11** No word "scratch": working buffers. Every Foundation call takes the storage's `order_buffers` or
@@ -1376,3 +1693,17 @@ recommended option under the owner's standing instruction of 2026-11-14.
 - **11.23** Coordinator rulings, 2026-11-27: the range rule of A116 in every function
   taking a range, so `BuildFieldsToRead` returns `std::expected`; five error values that only the single forms returned
   are gone.
+- **11.25** `max_particle_count` 0 is `kBadInput` in `BuildParticles` and `ApplyParticleLimits`; the magnitude of a
+  limit below the current count is the current count. Source: owner answer, 2026-11-29.
+- **11.26** A read of a partly written array (the grouping, `CheckGrouping`, a try's `BuildFieldsToRead`) copies the
+  committed values of the unwritten blocks into the try buffer without marking them; only `CommitTry` reports
+  `kArrayPartlyWritten` (3.3, 5.11 item 2). Source: coordinator ruling.
+- **11.27** `CheckParticles`, `kOutsideGrid` and `kMovedTooFarSinceGrouped` name the lowest failing id over all
+  materials, with the `material_index` that holds it (6.3). Source: coordinator ruling.
+- **11.28** The try keeps one byte per block, "adjusted since the last grouping"; a count pass over an adjusted block
+  is `kGroupingStale`. Ids go block by block, then material inside a block. Across range cuts the arrays, ids and
+  counts are equal bytes and the energies equal within the tolerance of 6.6 (5.6). Source: coordinator rulings.
+- **11.29** The order buffers hold max(`max_particle_count + max_added_per_try`, `64 x max_cell_blocks + 1`) items and
+  the sum buffers max(`max_particle_count`, `max_cell_blocks`) items (5.11 item 8). Source: plan decision, accepted by
+  review.
+- **11.30** `ParticlesFailure` is the error value of every `std::expected` of this module (A2).

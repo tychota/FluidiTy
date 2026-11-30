@@ -535,9 +535,9 @@ smaller set does each checker accept?
 - Design sections: 5.5 Property, 5.6 with its Property (steps 0 to 2 and 5), 5.11.
 - Decided: `struct CountRuleParticle { std::uint64_t id; Vec3 position; ParticleSizeLevel size_level;
   contact::PlateSide plate_side; std::uint8_t flags; std::uint8_t merge_wait_passes; }` (no snapshot type, so no
-  later task is needed); `enum class ChunkOutcome { kMergesNow, kWaits, kLone }`; `struct CountRuleExpectation {
-  std::vector<std::uint64_t> split_ids; std::vector<int> generations; std::vector<std::vector<std::uint64_t>>
-  chunks; std::vector<ChunkOutcome> outcomes; }` (chunks in the order the rule visits them, each in ascending id).
+  later task is needed); `enum class ChunkFate : std::uint8_t { kMergesNow, kWaits, kLone }`;
+  `struct CountRuleExpectation { std::vector<std::uint64_t> split_ids; std::vector<int> generations;
+  std::vector<std::vector<std::uint64_t>> chunks; std::vector<ChunkFate> fates; }` (chunks in the order the rule visits them, each in ascending id).
   `BuildCountRuleReference(const grid::GridTables&, std::span<const CountRuleParticle>, CountRule)`: per particle
   `FindCellAt` and `ToSizeLevel`; chunks from one flat `std::sort` by (cell, class, id), classes ordered by their
   first member's id; outcome: eight members merge now; two to seven merge now exactly when the first member's
