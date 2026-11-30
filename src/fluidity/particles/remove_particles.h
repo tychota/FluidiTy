@@ -59,7 +59,8 @@ struct RemoveParticlesResult {
 // Marks the listed particles of a material in the try as removed and returns their amounts. They stay readable until
 // the grouping of the same try drops them.
 //
-// Method: checks, in this order, the material index and the reason, then the indexes (each below the material's
+// Method: checks, in this order, the material index and the reason, that the try is not a loaded try (one that
+//   WriteParticleGroups was called on, which never removes), then the indexes (each below the material's
 //   particle count in the try, strictly ascending, none already marked), and then marks. The amounts are those of
 //   the newest values of mass, rest_volume, volume_ratio and velocity.for_next_step: the current volume of a particle
 //   is volume_ratio * rest_volume and its momentum mass * velocity.for_next_step. On the CPU they are summed in index
@@ -71,7 +72,8 @@ struct RemoveParticlesResult {
 // Order: amounts follow the order of `particle_indexes`, which ascends.
 // Example: see the file header.
 // Fails: kBadInput          the material index is not below the material count (magnitude the index); the reason is not
-//                           a RemoveReason (magnitude its number); an index is not below the material's particle count,
+//                           a RemoveReason (magnitude its number); the try is a loaded try (magnitude the material
+//                           index); an index is not below the material's particle count,
 //                           is not above the one before it, or names a particle that already has a removal mark
 //                           (magnitude that index). particle_id is 0 and material_index is set.
 //        kRunOnCallFailed, kOutOfMemory  a GPU write, GPU function or read failed (magnitude the bytes asked for an

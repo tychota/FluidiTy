@@ -713,6 +713,8 @@ GroupParticlesByBlock(ParticlesTry& particles_try, const grid::StaggeredGrid& gr
   state.grid_version = grid.version();
   state.has_grouped = true;
   state.is_block_adjusted.assign(block_count, 0);
+  // The groups are no longer those WriteParticleGroups copied.
+  state.loaded_piece.reset();
   return {};
 }
 

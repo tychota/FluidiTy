@@ -18,8 +18,8 @@
 // Owns:    ArrayPair, WaitingList, MaterialStorage, ParticlesStorage, ParticlesAccess, ToStorage, ToMaterialArrays,
 //          BuildParticlesFromEntries, ApplyCountRuleStack, ComputeAllocatedBytes, ApplyNextParticleIdForTest,
 //          ApplyCommittedIdForTest, ApplyMergeWaitPassesForTest, CommittedStateForTest, ApplyCommittedStateForTest,
-//          MaterialTryState, ParticlesTryState, ParticlesTryAccess, ToArrayBit, BuildFieldsFromBuffers,
-//          ApplyRemovalMarkForTest, FindFirstPartlyWrittenBlock, ApplyGroupingWrittenMarks,
+//          MaterialTryState, LoadedGridPiece, ParticlesTryState, ParticlesTryAccess, ToArrayBit,
+//          BuildFieldsFromBuffers, ApplyRemovalMarkForTest, FindFirstPartlyWrittenBlock, ApplyGroupingWrittenMarks,
 //          BuildMergeWaitPassesToChange
 // Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), MemoryEstimateEntry (base/memory_count.h),
 //          RunMemory (base/run_memory.h), OrderBuffers (base/stable_order.h), SumBuffers (base/ordered_sums.h),
@@ -171,6 +171,15 @@ struct MaterialTryState {
   bool has_written_marks = false;
 };
 
+// What WriteParticleGroups loaded into a try: where each loaded block came from, and the range the batch owns. Kept in
+// the try, since only the CPU code of the module reads it.
+struct LoadedGridPiece {
+  // The loaded block origin: for each block of the piece, in the piece's block order, its index in the whole grid.
+  std::vector<grid::CellBlockIndex> block_in_whole_grid;
+  grid::CellBlockRange range_in_piece{};  // The range as a run of the piece's blocks.
+  grid::CellBlockRange range_in_whole_grid{};  // The same blocks as indexes of the whole grid.
+};
+
 // What a try holds. The committed values are in the ParticlesStorage and change only at a commit.
 struct ParticlesTryState {
   std::vector<MaterialTryState> materials;  // One for each material.
@@ -181,6 +190,11 @@ struct ParticlesTryState {
   // One byte for each block of the try's grouping: 1 when AdjustParticleCount adjusted the block since the last
   // grouping, else 0. Each successful grouping sets every byte to 0. Empty until the try groups.
   std::vector<std::uint8_t> is_block_adjusted;
+  // Set when WriteParticleGroups was called on this try: a loaded try never removes particles.
+  bool is_loaded_try = false;
+  // The piece of the last successful WriteParticleGroups. Empty until then, after a failed call, and after a grouping
+  // of this try: ReadParticleGroups needs it.
+  std::optional<LoadedGridPiece> loaded_piece;
 };
 
 // The bit of an array in MaterialTryState::changed_arrays.

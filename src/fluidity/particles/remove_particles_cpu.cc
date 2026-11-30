@@ -171,7 +171,8 @@ std::expected<RemoveParticlesResult, ParticlesFailure> RemoveParticles(
     std::span<const std::size_t> particle_indexes,
     RemoveReason reason
 ) {
-  // Steps: 1 the material and the reason  2 the indexes  3 the arrays  4 the amounts and the marked check  5 the marks
+  // Steps: 1 the material, the reason and the kind of try  2 the indexes  3 the arrays  4 the amounts and the marked
+  // check  5 the marks
   ParticlesTryState& state = ParticlesTryAccess::State(particles_try);
   ParticlesStorage& storage = ToStorage(ParticlesTryAccess::Owner(particles_try));
 
@@ -182,6 +183,11 @@ std::expected<RemoveParticlesResult, ParticlesFailure> RemoveParticles(
   }
   if (reason > RemoveReason::kMarkerNotNeeded) {
     return std::unexpected(ToBadInput(material_index, static_cast<double>(static_cast<std::uint8_t>(reason))));
+  }
+  // A loaded try holds the groups of a grid piece, and the whole try keeps the particles of the other pieces: a removal
+  // there would leave the two apart, and ReadParticleGroups carries no removal mark. Removals go to the whole try.
+  if (state.is_loaded_try) {
+    return std::unexpected(ToBadInput(material_index, static_cast<double>(material_index)));
   }
   MaterialTryState& material_state = state.materials[material_index];
   MaterialStorage& arrays = storage.arrays[material_index];

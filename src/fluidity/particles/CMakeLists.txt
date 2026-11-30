@@ -11,6 +11,7 @@ fluidity_add_headers(
   material_arrays.h
   particle_checks_steps.h
   particle_fields.h
+  particle_groups.h
   particle_memory_estimate.h
   particles.h
   particles_error.h
@@ -32,6 +33,7 @@ target_sources(
     check_particles_cpu.cc
     compute_amounts_cpu.cc
     group_particles_by_block_cpu.cc
+    particle_groups_cpu.cc
     particle_memory_estimate.cc
     particles_cpu.cc
     particles_error_message.cc
@@ -84,6 +86,9 @@ fluidity_add_test(
 )
 
 fluidity_add_test(particle_fields_test SOURCES particle_fields.test.cc LABEL cpu)
+fluidity_add_test(
+  particle_groups_test SOURCES particle_groups.test.cc LABEL cpu LINKS fluidity_particles_test_support
+)
 fluidity_add_test(particles_error_test SOURCES particles_error.test.cc LABEL cpu)
 fluidity_add_test(particles_shared_gpu_compile_test SOURCES particles.shared.gpu_compile.test.cu LABEL no_gpu)
 fluidity_add_test(split_and_merge_math_test SOURCES split_and_merge_math.test.cc LABEL cpu)

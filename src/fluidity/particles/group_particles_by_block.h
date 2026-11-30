@@ -59,7 +59,8 @@ struct GroupingSettings {
 //   for every material before any array is written, so a failure leaves the grouping of the try as it was. Clears the
 //   waiting list and the removal marks of the try. Every array of every material is then written in full: the
 //   written marks of every block of the new grouping are set for every carried array, and the values of
-//   velocity.for_this_step, made for the old order, are dropped.
+//   velocity.for_this_step, made for the old order, are dropped. A grouping of a loaded try forgets the piece
+//   WriteParticleGroups copied, so ReadParticleGroups then says kGroupingStale.
 // Order: blocks in the grid's block order, then cell places inside a block, then ids ascending.
 // Example: see the file header.
 // Requires: `grid` is on the processor of the particles and is the grid the particles live in.
