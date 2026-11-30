@@ -6,9 +6,9 @@
 // Idea: ParticlesToGrid computes, for each particle and each axis, the sums that its faces need (grid::NearbyFaceSums).
 //   Those sums live in one buffer of three per particle, which every material set and stage reuses in turn. Beside it
 //   sit one offset per material and one status record that a GPU stage fills and the CPU reads back. The record
-//   starts as "no failure" (kNoFailureKey). All three are
-//   pieces of the run's memory (RunMemory), taken in the order the members are declared; a piece that was handed out
-//   is never given back, even when a later piece does not fit.
+//   starts as "no failure" (kNoFailureKey, the same value as grid::kNoFailureKey). All three are pieces of the run's
+//   memory (RunMemory), taken in the order the members are declared; a piece that was handed out is never given back,
+//   even when a later piece does not fit.
 //
 // Words:
 //   nearby face sums  the three grid::NearbyFaceSums of one particle, one for each axis
@@ -107,6 +107,9 @@ class TransferBuffers {
 // Requires: run_on == run_memory.run_on() when run_on can run (assert in debug builds).
 // Fails: kRunOnCallFailed  CheckCanRunOn(run_on) failed (a GPU asked for on a machine or build without one); nothing is
 //                          taken from run_memory
+//        (mapped)          storing kNoFailureKey failed (a GPU copy): the BufferError through ToTransferFailure
+//                          (kRunOnCallFailed, or kInternalFault), after all three pieces were taken; they stay
+//                          counted in run_memory.handed_out_bytes()
 //        kBadInput         max_particle_count or material_count is 0; nothing is taken from run_memory
 //        kOutOfMemory      run_memory could not hold a piece, or the bytes of the sums or of the offsets do
 //                          not fit in 64 bits; magnitude = the bytes asked for that piece, the largest 64-bit number
