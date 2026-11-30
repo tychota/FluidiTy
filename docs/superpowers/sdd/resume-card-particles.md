@@ -1,29 +1,24 @@
-# Resume card: particles, building (written 2026-11-29, end of the second build session)
+# Resume card: particles, built (written 2026-11-29, end of the second build session)
 
 For a fresh coordinator session. Read this, then `how-to-run-a-module.md` and `dispatch-template.md` beside it,
 then the ledger (its "Tasks" part and the "Session 1, after the resume card" lines hold every hand-back).
 
 ## Where things are
 
-- Code: worktree `../FluidiTy-rebuild`, branch `rebuild`. Local head `d7b08fa9` = Tasks 1 to 19, NOT pushed (pushed:
-  `e5401a14`, whose CI is red only on the three Windows jobs: MSVC C4456, fixed in Task 19's commits). The full gate on
-  d7b08fa9 failed twice only on debug grid functional tests timing out under load 29 (mediaanalysisd, CrowdStrike):
-  rerun `uv run python tools/check_commit.py --speed full` on a quiet machine, then push and read CI.
-- `../FluidiTy-proof` (warm builds, Lean built) and `../FluidiTy-fix` (no Lean: `--only` steps) are free.
-- Estimate page: https://claude.ai/artifact/5jWA3R12E9aNFbaG7EZeE5 (33.6% overall, 25.6% code).
+- The particles module is BUILT: Tasks 1 to 24 on `rebuild`, pushed at `cd569b97` (history rewritten on 2026-11-30 at
+  the owner's request to fold the comment pass into its owning commits; notes copied), CI green on all nine jobs.
+- GPU code is compiled, not run: `docs/gpu-runs.md` lists the nine gpu test programs for the owner's hardware run.
+- Estimate page: https://claude.ai/artifact/5jWA3R12E9aNFbaG7EZeE5.
 
-## State of the tasks
+## What is left for the particles module
 
-| Task | State |
-|---|---|
-| 1 to 19 | closed, on rebuild (19 not yet pushed) |
-| 20 to 24 | open; no brief yet (20 = count pass on the GPU) |
-
-## What to do first
-
-1. Full gate on d7b08fa9 when quiet; push; read CI (Windows must be green).
-2. Write the Task 20 brief (GPU count pass: copy Rulings 13 to 19 into it; MSVC shadowing note) and dispatch in
-   `../FluidiTy-proof` on a branch from the rebuild head; Opus review (device). Then Tasks 21 to 24.
+1. Bring the design (03-particles-design.md) to as-built: Task 24's report (`task-24-report.md`, as-built list) plus the
+   ledger's audit lines and Rulings 8 to 20; the plan's ChunkOutcome -> ChunkFate; docs/design/programme.md row 2b still
+   names SplitParticle and MergeParticles.
+2. Owner questions still open: (a) the batches design: state that no stage of a batched pass reads particle values of
+   border blocks an earlier range of the same pass wrote (true today), with a guard test; (b) the one-line
+   `_HAS_EXCEPTIONS=0` for MSVC targets without exceptions (ends C4530 for good).
+3. Parked Minors are in the ledger by task (each with file:line); fold them into the next module's first fix batch.
 
 ## Rulings since the last card (details in the ledger)
 
