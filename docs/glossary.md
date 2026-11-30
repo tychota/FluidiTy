@@ -171,6 +171,12 @@ listed; they arrive with the module that settles them (`docs/design/programme.md
 | `own_motion_in_travel` | No unit, 0 to 1. Share of own motion also used to move the particle in this step. | separation_factor, beta |
 | `MixParticleVelocity` | Combines grid velocity and own motion. | BlendHistory |
 | `used_grid_only` | The particle followed the grid velocity only. | old_pic_fallback, new_pic_fallback |
+| `GridOnlyReason`, `grid_only_reason` | Why a particle took the grid velocity only: `kNone`, `kNewParticle`, `kTooFewParticlesNearby`, `kFilledWithoutFitBeforeForces`, `kFilledWithoutFitAfterPressure`, `kSpreadNotInvertible`, the first that applies (`<sec-grid-to-particles>`). With a reason, `own_motion` is 0 and the fitted change is not carried. | low_mass_fallback, pic_initialized |
+| `before_forces`, `after_pressure`, `GridSnapshot`, `SaveGridBeforeForces`, `SaveGridAfterPressure` | The two saved grid velocities of a step: right after `ParticlesToGrid`, before any force acts, and right after the pressure solve (`<sec-grid-snapshots>`). `own_motion` is measured against the first, so gravity and every other change of the grid reach a particle once, whatever `own_motion_kept` is. | kOldSnapshot, kNewSnapshot |
+| `source face`, `is_source` | A face whose velocity a fit may use to fill another face of the same set: `kFromParticles` or `kFromSolve`, outside every solid, on the filled side. A `kTooFewParticles` or `kNoValue` face never is one; a face another set filled never is one (`<sec-filled-faces>`). | donor |
+| `filled face`, `FilledVelocity`, `FillKind`, `ComputeFilledVelocity` | The value a particle on one side of a plate reads from a face it cannot read directly, made once for each face and each side in `sides_reaching`: a linear fit over source faces (`kFitted`), the nearest source face (`kNearestSource`) or the solid's velocity (`kSolidVelocity`). Reading a face of a solved cell can also give `kNoSolvedSource`. | ghost, continuation (for a filled face; noted only beside: face, faces, fill, filled, velocity), wall continuation |
+| `weight_sum`, `min_weight_sum_at_face` | No unit. The sum of the scaled weights a face received, how many particle shares reached it. At or below `min_weight_sum_at_face` (default 0) the face is `kTooFewParticles`. | minimum_face_mass |
+| `sides_reaching`, `SidesAtFace` | The plate sides of the particles that reach a face, at most two (`kMaxSidesAtFace`), in order of first appearance. A third is `kTooManySidesAtFace`. | side_tag |
 | `fitted_velocity_change` | 1/s. Best fit of how grid velocity varies around the particle. Comment: "papers: APIC matrix C". | velocity slopes, affine |
 | `exact_velocity_change` | 1/s. Derivative of the interpolated velocity. Comment: "papers: velocity gradient L". | velocity gradient |
 | `carries_fitted_change` | Yes or no: the particle carries a fitted velocity change. | affine_enabled |
@@ -330,7 +336,7 @@ The code uses the plain name. The comment on the field gives the textbook word o
 | Say | Plain meaning | Never say |
 | --- | --- | --- |
 | `MaterialKind::kLiquid`, `kGas`, `kSnow`, `kSpringySolid` | The kinds of material. A springy solid deforms under force and returns to its shape. Textbook: elastic solid. | |
-| `material set` | Materials that share one grid velocity. Materials that do not mix are in separate sets; every liquid is in one set, and gas markers are in one set. | |
+| `material set`, `material_is_counted`, `MaterialSetKey` | Materials that share one grid velocity. Materials that do not mix are in separate sets; every liquid is in one set, and gas markers are in one set. Each transfer stage runs once for each set and reads only the particles of counted materials (`<sec-material-sets>`). | |
 | `stiffness_against_shear` | Pa. Textbook: shear modulus, mu. | shear_modulus (as a name) |
 | `stiffness_against_squeeze` | Pa. Textbook: Lame lambda. | lame_lambda (as a name) |
 | `springy_stretch` | No unit. How far the material is stretched along each of its three main directions, in the part that springs back. Textbook: elastic stretches. | elastic_stretches (as a name), elastic (as a name) |
