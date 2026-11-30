@@ -4,12 +4,17 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
+#include <optional>
 #include <vector>
 
 #include "fluidity/base/run_on.h"
 #include "fluidity/grid/cell_block_range.h"
+#include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_piece.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/testing/grid_piece_support.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles_snapshot.h"
 #include "fluidity/particles/testing/particles_support.h"
@@ -74,7 +79,17 @@ TEST(BuildLoadedIdsReference, SixOnThreeBlocksWithRangeOnePlusBorder_GivesTheHan
   ASSERT_EQ(piece->border_blocks.size(), 2U);
   EXPECT_EQ(piece->border_blocks[0].value, 0U);
   EXPECT_EQ(piece->border_blocks[1].value, 2U);
-  const Lists lists = BuildLoadedIdsReference(built->grid.tables(RunOn::kCpu), BuildWholeMap(), BuildSixSnapshot(), 0);
+  std::optional<grid::PieceBuffersRoom> room = grid::BuildPieceBuffersRoom(3);
+  ASSERT_TRUE(room.has_value());
+  const std::expected<grid::GridPiece, grid::GridFailure> grid_piece =
+      grid::BuildGridPiece(built->grid, piece->range, piece->border_blocks, room->buffers);
+  ASSERT_TRUE(grid_piece.has_value());
+  const Lists lists = BuildLoadedIdsReference(
+      built->grid.tables(RunOn::kCpu),
+      grid_piece->block_in_whole_grid(),
+      BuildSixSnapshot(),
+      0
+  );
   EXPECT_EQ(lists, (Lists{{2, 4, 6}, {1}, {3, 5}}));
 }
 
@@ -119,6 +134,18 @@ TEST(FindFirstLoadedDifference, ReferenceOwnOutput_GivesNoDifference) {
   EXPECT_EQ(FindFirstLoadedDifference(expected, ToArrays(expected).ToFields()), "");
   const Lists with_empty{{2, 4, 6}, {}, {3, 5}};
   EXPECT_EQ(FindFirstLoadedDifference(with_empty, ToArrays(with_empty).ToFields()), "");
+}
+
+TEST(FindFirstLoadedDifference, NoBlockWithNullGroupBegin_NamesTheNullArray) {
+  ParticleFields fields;
+  fields.cell_blocks = {.first_block = 0, .block_count = 0};
+  fields.particle_count = 0;
+  EXPECT_EQ(FindFirstLoadedDifference(Lists{}, fields), "group_begin is null");
+}
+
+TEST(FindFirstLoadedDifference, NoBlockWithGroupBegin_GivesNoDifference) {
+  const Lists expected{};
+  EXPECT_EQ(FindFirstLoadedDifference(expected, ToArrays(expected).ToFields()), "");
 }
 
 TEST(FindFirstLoadedDifference, ABorderBlockLeftOut_NamesTheBlockCount) {

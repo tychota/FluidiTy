@@ -20,7 +20,8 @@ std::string ToText(std::uint64_t value) {
   return std::to_string(value);
 }
 
-// The whole-grid block that holds the cell of `position_when_grouped`, or kNoIndex for a position in no cell.
+// The whole-grid block that holds the cell of `position_when_grouped`, or kNoIndex for a position in no active cell
+// (a committed grouping holds none).
 std::uint32_t
 FindBlockOfParticle(const grid::GridTables& whole, const ParticlesSnapshot::Material& material, std::size_t particle) {
   const grid::CellPlaceIndex cell_place = grid::FindCellAt(whole, material.position_when_grouped[particle]);
@@ -41,11 +42,15 @@ std::vector<std::vector<std::uint64_t>> BuildLoadedIdsReference(
   assert(material_index < whole_snapshot.materials.size());
   const ParticlesSnapshot::Material& material = whole_snapshot.materials[material_index];
   assert(material.position_when_grouped.size() == material.particle_count);
+  std::vector<std::uint32_t> block_of_particle(material.particle_count);
+  for (std::size_t particle = 0; particle < material.particle_count; ++particle) {
+    block_of_particle[particle] = FindBlockOfParticle(whole, material, particle);
+  }
   std::vector<std::vector<std::uint64_t>> ids_of_piece_block(piece_map.size());
   for (std::size_t piece_block = 0; piece_block < piece_map.size(); ++piece_block) {
     assert(piece_map[piece_block].value < whole.block_count);
     for (std::size_t particle = 0; particle < material.particle_count; ++particle) {
-      if (FindBlockOfParticle(whole, material, particle) == piece_map[piece_block].value) {
+      if (block_of_particle[particle] == piece_map[piece_block].value) {
         ids_of_piece_block[piece_block].push_back(material.id[particle]);
       }
     }
@@ -91,14 +96,16 @@ FindFirstLoadedDifference(const std::vector<std::vector<std::uint64_t>>& expecte
   if (loaded.particle_count != expected_particle_count) {
     return "particle count is " + ToText(loaded.particle_count) + ", expected " + ToText(expected_particle_count);
   }
-  if (loaded.group_begin == nullptr && expected_block_count > 0) {
+  if (loaded.group_begin == nullptr) {
     return "group_begin is null";
   }
   std::uint64_t expected_begin = 0;
   for (std::size_t block = 0; block <= expected_block_count; ++block) {
     if (loaded.group_begin[block] != expected_begin) {
+      const std::string meaning = block < expected_block_count ? "the begin of block " + ToText(block)
+                                                               : std::string("the end of the last block");
       return "group_begin[" + ToText(block) + "] is " + ToText(loaded.group_begin[block]) + ", expected "
-          + ToText(expected_begin) + " (the begin of block " + ToText(block) + ")";
+          + ToText(expected_begin) + " (" + meaning + ")";
     }
     if (block < expected_block_count) {
       expected_begin += expected[block].size();
