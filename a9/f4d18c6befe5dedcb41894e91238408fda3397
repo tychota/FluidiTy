@@ -1,0 +1,31 @@
+src/fluidity/transfer/CMakeLists.txt
+  s_57b17a821364a4::t_cbb5990eb406ab 13-14,22-25,42-43
+src/fluidity/transfer/transfer_buffers.h
+  s_57b17a821364a4::t_7851d73a59c819 1-7,10-15,17,20-36,37,39-41,42-45,50-104,106-110,114-119
+src/fluidity/transfer/transfer_buffers.test.cc
+  s_57b17a821364a4::t_a377c6e11f35dd 1-4,6-26,28-80,82-85,102-129,131-133,147-159,163-168,171-264,266-287
+src/fluidity/transfer/transfer_buffers_cpu.cc
+  s_57b17a821364a4::t_a0b17b04414353 2-6,8-17,19-78,90-93
+src/fluidity/transfer/transfer_memory_estimate.cc
+  s_57b17a821364a4::t_1d20560191b43b 1-15,17-53,56-140
+src/fluidity/transfer/transfer_memory_estimate.h
+  s_57b17a821364a4::t_54e2d70b202a8d 1-9,12-17,20-51,55-64
+src/fluidity/transfer/transfer_memory_estimate.test.cc
+  s_57b17a821364a4::t_7444392e067466 1-10,12-98,163-172
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a9f4d18c6befe5dedcb41894e91238408fda3397",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
