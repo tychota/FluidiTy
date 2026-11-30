@@ -688,8 +688,10 @@ For each face of the range and each side in `sides_reaching`:
 2. Least-squares fit `velocity ~ c0 + c . offset` with offsets in cell widths. Every source feeds, in the search
    order, a running Givens QR of the rows `[1, offset | velocity]` (a 4x4 `R` and its right side: fixed memory, no
    cap on the number of sources: radius 3 has 125 same-size sources, radius 4 has 343). The rank comes from a
-   column-pivoted QR of that 4x4 `R` (the pivots of a pivoted QR of all the rows, in exact arithmetic); a pivot below
-   `kFillPivotTolerance` times the largest means rank loss. Radii 2, 3, 4 are tried in order until the fit has full
+   column-pivoted QR of that 4x4 `R` (the pivots of a pivoted QR of all the rows, in exact arithmetic); a pivot at or
+   below `kFillPivotTolerance` times the largest means rank loss (as built, Task 13: "at or below", so a fit with no
+   source, all pivots 0, loses rank). The rank depends on the offsets only; values are finite by the input check
+   (Ruling 10). Radii 2, 3, 4 are tried in order until the fit has full
    rank (`kFitted`, value `c0`).
 3. Rank loss at every radius: copy the nearest source face, ties to the lowest `FacePlaceIndex`
    (`kNearestSource`); with no source face, use the solid velocity if a solid of side `s` is at the face
