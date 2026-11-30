@@ -4,26 +4,18 @@ For a fresh coordinator session. Read this, then `how-to-run-a-module.md` and `d
 then the ledger `../FluidiTy-rebuild/.superpowers/sdd/2026-11-30-rebuild-04-transfer/progress.md` (its "Rulings"
 part and its last lines hold every hand-back of this session).
 
-## Where things are
+## Where things are (updated 2026-11-30, late)
 
-- Plan: `docs/superpowers/plans/2026-11-14-rebuild-04-transfer.md`, rewritten whole (planning commit cf9519e1;
-  revisions file beside it). Tasks 0 to 29, 4a, 13a; 4 folded into 3, 27 into 26; Task L1 moved to the cell-resize
-  plan group. 1,080 lines (over rule 10's 900, accepted: 31 entries with fixed inputs). Coverage table at its end.
-- Design 04 (and 02, 03, 07, 08, 10, 11, 12, shared-interface, changes-to-apply) settled: planning commits 27008ca4,
-  9f7deb54, a98c74fb, all pushed to `rebuild-planning`.
-- `rebuild` pushed at f3e1e455 (fix batch 1 landed: -Wshadow and -Wshadow-field-in-constructor, `_HAS_EXCEPTIONS=0`,
-  loaded_block_origin removed, particles Minors and tests). Full gate PASS. CI for f3e1e455: read once and report.
-- BASE for tasks: f3e1e455.
-
-## Open tasks
-
-- Task 0 (`ParticlesTry::material_count()`): CLOSED. Opus APPROVED; landed as 86d1d7b4 on rebuild (not pushed;
-  the next push carries it); design 03 3.3 line in planning commit c890c8f0. Two Minors parked (docstring wording at
-  particles_try.h:70-71; after-commit test could commit grouped particles). New BASE: 86d1d7b4.
-- Next with no dependency: Task 1 (paper text, numerics, Opus review), Task 4a (definition, Opus review; grid
-  `GridValues() = default` and public `ComputeCholeskyInverse`), Task 13a (mechanical, Sonnet review; gate runs
-  `reference/` tests with subfolders). Then Task 3 (needs 1), Task 2 (needs 1), Task 5 (needs 3, 4a).
-- At most two building jobs. Touches must be disjoint to run in parallel (1 and 4a, 1 and 13a are disjoint).
+- Plan: `docs/superpowers/plans/2026-11-14-rebuild-04-transfer.md` (Task 6 Touches amended). Design 04 updated for
+  Ruling 17 and as-built Tasks 5, 6, 13 (planning fb50436c, 07ad739b, 560b3bc4).
+- `rebuild` pushed at b6e6be74 (Tasks 0, 13a, 4a, 1, 3, 2, 5, 13, 6). CI for b6e6be74: read once.
+  Landed, not pushed: Task 9 (0537d5b0). BASE for new tasks: the rebuild head.
+- Closed: Tasks 0, 1, 2, 3, 4a, 5, 6, 9, 13, 13a.
+- Running at writing: Task 7 (FluidiTy-proof, transfer-task-07), Task 14 (FluidiTy-fix, transfer-task-14).
+- Next: Task 8, 11 (need 7); 10 (7, 8); 15 (7, 8); 16 (6, 7, ...). Every transfer task adds lines to
+  `transfer/CMakeLists.txt`: treated as add-only, merged at landing (rule 8 reading, told to the owner).
+- Fix batch 2 (parked Minors): Task 3's failure_mapping.test.cc:211-225 (names the table), :42-175 (no per-enumerator
+  static_assert), :229 (no release kNone test), material_set.test.cc:63-64 comment.
 
 ## Rulings of this module (details in the ledger)
 
@@ -38,14 +30,15 @@ checks positions finite. 11 (coordinator): stage 4's ComputeInternalForces runs 
 stacks five layers (slab T + 10).
 12-14 (owner, round 2): fill every face, `FillKind::kNoSolvedSource` (4); gate runs the Python reference; grid gets
 `GridValues() = default`. 15 sizeof is the memory authority (61, 67, 115 B per face). 16 no fit cap: running Givens
-QR over every source.
+QR over every source. 17 (coordinator): no std::array and no runtime-indexed namespace-scope array in a shared
+header read on the device; C arrays; FilledVelocitiesAtFace; kFillRadiusTries + ComputeFillRadiusInCells.
 
 ## Owner items open
 
 - The session link for git notes: none recorded this session (local CLI session f42f5f69-...). Commits without a note:
   rebuild 02115830, a244c147..f3e1e455 (8), ec610d3d when landed; planning 27008ca4, 9f7deb54, a98c74fb, cf9519e1.
   Ask once; add notes with `tools/add_session_note.py` (models: claude-opus-5-5, claude-sonnet-5-5).
-- Told, not asked (owner may overturn): Rulings 9, 10, 11, 15, 16; kSolidVelocity kept where a solid is at a face
+- Told, not asked (owner may overturn): Rulings 9, 10, 11, 15, 16, 17; kNoFailureKey ~0 in the status record; kSolidVelocity kept where a solid is at a face
   with no solved source.
 
 ## Parked for the module end (fewer than 25)
