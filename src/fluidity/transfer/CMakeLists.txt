@@ -7,6 +7,7 @@ fluidity_add_headers(
   grid_snapshot.h
   linear_fit.h
   material_set.h
+  mix_particle_velocity.h
   on_processor_views.h
   solids_at_faces.h
   transfer_arrays.h
@@ -32,6 +33,12 @@ fluidity_add_test(
   LABEL no_gpu
 )
 fluidity_add_test(material_set_test SOURCES material_set.test.cc LABEL cpu)
+fluidity_add_test(mix_particle_velocity_test SOURCES mix_particle_velocity.test.cc LABEL cpu)
+fluidity_add_test(
+  mix_particle_velocity_shared_gpu_compile_test
+  SOURCES mix_particle_velocity.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
 fluidity_add_test(
   on_processor_views_shared_gpu_compile_test
   SOURCES on_processor_views.shared.gpu_compile.test.cu
