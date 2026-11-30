@@ -61,6 +61,51 @@ void ApplyAddOfFirst(ParticlesTry& particles_try, std::size_t count) {
   ASSERT_TRUE(added.has_value());
 }
 
+TEST(ParticlesTry, MaterialCount_IsTheMaterialsOfTheParticles) {
+  const std::array<MaterialParticlesSettings, 6> six_materials = BuildSixMaterials();
+  std::expected<TestParticles, ParticlesFailure> six =
+      BuildTestParticles(six_materials, kMaxAddedPerTry, kTestGridCellBlocks);
+  ASSERT_TRUE(six.has_value());
+  std::expected<ParticlesTry, ParticlesFailure> six_try = BuildTry(six->particles);
+  ASSERT_TRUE(six_try.has_value());
+  EXPECT_EQ(six_try->material_count(), 6U);
+  // Three particles in material 2 only: the count is of materials, not of materials that hold particles.
+  const std::vector<TestParticle> three = BuildSixOnThreeBlocks();
+  const NewParticlesArrays arrays = BuildNewParticlesArrays(std::span<const TestParticle>(three).first(3));
+  // Material 2 is the snow, which carries a springy deformation and a permanent volume change.
+  const std::vector<Mat3> springy_deformation(
+      3,
+      Mat3{.xx = 1, .xy = 0, .xz = 0, .yx = 0, .yy = 1, .yz = 0, .zx = 0, .zy = 0, .zz = 1}
+  );
+  const std::vector<double> permanent_volume_change(3, 0.0);
+  NewParticles snow_particles = arrays.ToNewParticles();
+  snow_particles.springy_deformation = springy_deformation;
+  snow_particles.permanent_volume_change = permanent_volume_change;
+  ASSERT_TRUE(AddParticles(*six_try, 2, snow_particles, AddReason::kFromSource).has_value());
+  EXPECT_EQ(six_try->material_count(), 6U);
+
+  const std::span<const MaterialParticlesSettings> first_two = std::span(six_materials).first(2);
+  std::expected<TestParticles, ParticlesFailure> two =
+      BuildTestParticles(first_two, kMaxAddedPerTry, kTestGridCellBlocks);
+  ASSERT_TRUE(two.has_value());
+  std::expected<ParticlesTry, ParticlesFailure> two_try = BuildTry(two->particles);
+  ASSERT_TRUE(two_try.has_value());
+  EXPECT_EQ(two_try->material_count(), 2U);
+}
+
+TEST(ParticlesTry, MaterialCountAfterCommit_IsUnchanged) {
+  const std::array<MaterialParticlesSettings, 6> six_materials = BuildSixMaterials();
+  std::expected<TestParticles, ParticlesFailure> six =
+      BuildTestParticles(six_materials, kMaxAddedPerTry, kTestGridCellBlocks);
+  ASSERT_TRUE(six.has_value());
+  std::expected<ParticlesTry, ParticlesFailure> first_try = BuildTry(six->particles);
+  ASSERT_TRUE(first_try.has_value());
+  ASSERT_TRUE(CommitTry(six->particles, std::move(*first_try), 0.5).has_value());
+  std::expected<ParticlesTry, ParticlesFailure> second_try = BuildTry(six->particles);
+  ASSERT_TRUE(second_try.has_value());
+  EXPECT_EQ(second_try->material_count(), 6U);
+}
+
 TEST(BuildTry, WhileAnotherTryLives_IsTryInProgress) {
   TestParticles test_particles = BuildLiquidParticles();
   std::expected<ParticlesTry, ParticlesFailure> first = BuildTry(test_particles.particles);

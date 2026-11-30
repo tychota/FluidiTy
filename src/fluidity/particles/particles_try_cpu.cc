@@ -510,6 +510,11 @@ void ParticlesTry::Drop() {
   state_.reset();
 }
 
+std::size_t ParticlesTry::material_count() const {
+  assert(state_ != nullptr);
+  return state_->materials.size();
+}
+
 std::size_t ParticlesTry::particle_count(std::size_t material_index) const {
   assert(state_ != nullptr && material_index < state_->materials.size());
   return state_->materials[material_index].particle_count;

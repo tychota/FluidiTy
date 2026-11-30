@@ -67,6 +67,10 @@ class ParticlesTry {
   ParticlesTry& operator=(ParticlesTry&& other) noexcept;
   ~ParticlesTry();
 
+  // The materials of the particles this try was built on: the same number before and after any commit, whether or not
+  // a material holds particles. Requires: this try is not moved from, checked by assert in debug builds.
+  [[nodiscard]] std::size_t material_count() const;
+
   // The particles of the material after the last grouping of this try, or the committed particles before any. Added
   // particles that still wait are not counted. Requires: material_index < the particles' material_count(), checked by
   // assert in debug builds.
