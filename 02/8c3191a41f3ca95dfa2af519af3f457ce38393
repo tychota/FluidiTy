@@ -1,0 +1,19 @@
+docs/superpowers/estimates/2026-11-29-functional-analysis/README.md
+  s_56b1e1a5849079::t_589e79645494c7 17
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "028c3191a41f3ca95dfa2af519af3f457ce38393",
+  "prompts": {},
+  "sessions": {
+    "s_56b1e1a5849079": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "136ad03a-4993-4f8e-9f9d-944a01a4a85b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
