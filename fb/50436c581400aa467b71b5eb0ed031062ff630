@@ -1,0 +1,21 @@
+docs/superpowers/specs/modules/04-transfer-design.md
+  s_57b17a821364a4::t_c778c7a0fe8626 114-116,136,187-189,197,201,295-304,560,1031,1081
+docs/superpowers/sdd/resume-card-transfer.md
+  s_57b17a821364a4::t_1fa8cdf965adc0 53
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "fb50436c581400aa467b71b5eb0ed031062ff630",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
