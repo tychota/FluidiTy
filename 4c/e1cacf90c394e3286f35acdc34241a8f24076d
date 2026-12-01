@@ -1,0 +1,31 @@
+src/fluidity/transfer/CMakeLists.txt
+  s_57b17a821364a4::t_6550c403d93e4a 12-13,49-59,87-89
+src/fluidity/transfer/particle_input_check.h
+  s_57b17a821364a4::t_e5153c9d7372bf 1-130
+src/fluidity/transfer/particle_input_check.shared.gpu_compile.test.cu
+  s_57b17a821364a4::t_116132822d12e4 1-35
+src/fluidity/transfer/particle_input_check.test.cc
+  s_57b17a821364a4::t_33b8d53c26f382 1-207
+src/fluidity/transfer/same_side_weights.h
+  s_57b17a821364a4::t_8df489e0672912 1-126
+src/fluidity/transfer/same_side_weights.shared.gpu_compile.test.cu
+  s_57b17a821364a4::t_de7cb85046e956 1-67
+src/fluidity/transfer/same_side_weights.test.cc
+  s_57b17a821364a4::t_aa343288baec48 1-393
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4ce1cacf90c394e3286f35acdc34241a8f24076d",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
