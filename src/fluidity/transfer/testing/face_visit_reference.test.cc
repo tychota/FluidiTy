@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <set>
 #include <span>
@@ -18,11 +19,16 @@
 #include "fluidity/base/axis.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
+#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/find_cell_at.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
+#include "fluidity/transfer/solids_at_faces.h"
 #include "fluidity/transfer/testing/transfer_scenes.h"
+#include "fluidity/transfer/transfer_arrays.h"
+#include "fluidity/transfer/transfer_error.h"
 
 namespace fluidity::transfer {
 namespace {
@@ -229,6 +235,28 @@ TEST(BuildFaceVisitReference, SizeStepSmallerCellSide_ReachesFacesOfTheSmallerSi
   EXPECT_EQ(reached.count_with_area, 18);
 }
 
+// The Y faces of the same particle at x = 0.84 m, y = z = 0.37 m, in the cell (8,3,3) of 0.1 m. In 0.05 m units the
+// reach is less than 3 steps on each axis (0.15 m). The 0.1 m pieces of the cells x = 8 and 9 have centres at x 17 and
+// 19, planes y at 6, 8 and 10, centres z at 5, 7 and 9: 18 pieces. The bigger cells at x in [0.6, 0.8) m touch the
+// particle's cell at its low x side and at y in [0.2, 0.6), z in [0.2, 0.6); their pieces in the plane y = 0.4 m (8)
+// are 0.2 m wide with centres x 14 (0.14 m away), z 6 and 10 (0.07 m and 0.13 m away): 2 pieces of one size level
+// more. Their planes y = 0.2 m and y = 0.6 m are 0.17 m and 0.23 m away.
+TEST(BuildFaceVisitReference, SizeStepSmallerCellSide_ReachesYFacesOfBothSizes) {
+  const auto size_step = BuildSizeStepGrid(RunOn::kCpu);
+  ASSERT_TRUE(size_step.has_value());
+  const grid::GridTables tables = size_step->grid.tables(RunOn::kCpu);
+  const Vec3 position{.x = 0.84, .y = 0.37, .z = 0.37};
+  ASSERT_EQ(FindCellCoordAt(tables, position).x, 8);
+  const ReachedFaces smaller = FindReachedFaces(tables, Axis::kY, position, 0.1 * 0.1);
+  const ReachedFaces bigger = FindReachedFaces(tables, Axis::kY, position, 0.2 * 0.2);
+  EXPECT_EQ(
+      smaller.points,
+      BuildUnion({BuildLatticeProduct({17, 19}, {6, 8, 10}, {5, 7, 9}), BuildLatticeProduct({14}, {8}, {6, 10})})
+  );
+  EXPECT_EQ(smaller.count_with_area, 18);
+  EXPECT_EQ(bigger.count_with_area, 2);
+}
+
 // Two blocks (cells x = 3 and x = 4) around the face at x = 0.4 m. Id 4 (material 0) is in the later of the two cell
 // places of block 0, id 9 (material 1) in the earlier one, id 2 (material 0) in block 1.
 std::vector<ReferenceParticle> BuildOrderParticles() {
@@ -337,6 +365,33 @@ TEST(FindFirstFaceVisitDifference, BiggerCellSkipped_NamesTheMissingIdOfTheBigge
     }
   }
   EXPECT_EQ(FindFirstFaceVisitDifference(visit, without_the_bigger_cell).rfind("missing id 1: ", 0), 0U);
+}
+
+// The face of the bigger cells at {0.7, 0.4, 0.3} m, in the plane y = 0.4 m. The particle of the bigger cell reaches
+// it, and so do two particles of smaller cells, 0.14 m and 0.12 m away in x.
+TEST(FindFirstFaceVisitDifference, SmallerCellsSkipped_NamesTheMissingIdOfASmallerCell) {
+  const auto size_step = BuildSizeStepGrid(RunOn::kCpu);
+  ASSERT_TRUE(size_step.has_value());
+  const grid::GridTables tables = size_step->grid.tables(RunOn::kCpu);
+  const std::vector<ReferenceParticle> particles = {
+      {.id = 1, .material_index = 0, .position = {.x = 0.75, .y = 0.37, .z = 0.37}, .contribution = 1.0},
+      {.id = 2, .material_index = 0, .position = {.x = 0.84, .y = 0.37, .z = 0.37}, .contribution = 1.0},
+      {.id = 3, .material_index = 0, .position = {.x = 0.82, .y = 0.42, .z = 0.43}, .contribution = 1.0},
+  };
+  const grid::FacePlaceIndex face = FindFaceAt(tables, Axis::kY, {.x = 0.7, .y = 0.4, .z = 0.3});
+  ASSERT_NE(face.value, grid::kNoIndex);
+  const FaceVisit visit = BuildFaceVisitReference(tables, particles, face);
+  ASSERT_EQ(visit.id.size(), 3U);
+  EXPECT_EQ(FindFirstFaceVisitDifference(visit, visit.id), "");
+  std::vector<std::uint64_t> without_the_smaller_cells;
+  for (const std::uint64_t id : visit.id) {
+    if (id == 1) {
+      without_the_smaller_cells.push_back(id);
+    }
+  }
+  const std::string words = FindFirstFaceVisitDifference(visit, without_the_smaller_cells);
+  const bool is_named = words.starts_with("missing id 2: ") || words.starts_with("missing id 3: ");
+  EXPECT_TRUE(is_named) << words;
 }
 
 TEST(FindFirstFaceVisitDifference, OrderFaults_NameTheFirstDifferingPosition) {
@@ -461,6 +516,149 @@ TEST_F(TwoCountedMaterialsScene, Visit_SixOrdersAreDifferent) {
   const std::array<double, 6> sums = ComputeSumsInEveryOrder(visit);
   EXPECT_EQ(FindEqualSums(sums), "");
   EXPECT_EQ(sums[0], ComputeOrderedSumReference(visit));
+}
+
+// The arrays of a SolidsAtFaces of PlateAtY(0.4) on the uniform grid, read to the CPU. The plate has the faces of its
+// plane inside it, the faces at y < 0.4 m on {7, kAgainstNormal} and those at y > 0.4 m on {7, kAlongNormal}.
+struct PlateAtYArrays {
+  std::vector<std::uint8_t> outside_solid;
+  std::vector<contact::PlateSide> side;
+};
+
+std::expected<PlateAtYArrays, TransferFailure> BuildPlateAtYArrays(const grid::StaggeredGrid& staggered_grid) {
+  const std::array<SceneMaterialKind, 1> kinds = {SceneMaterialKind::kPlainLiquid};
+  const auto materials = BuildSceneMaterials(kinds);
+  auto scene_particles = BuildSceneParticles(RunOn::kCpu, staggered_grid, {}, materials);
+  if (!scene_particles.has_value()) {
+    return std::unexpected(TransferFailure{.error = TransferError::kInternalFault});
+  }
+  auto scene_arrays =
+      BuildSceneArrays(RunOn::kCpu, scene_particles->owner->particles, staggered_grid, 1, FilledFromSolved::kNotKept);
+  if (!scene_arrays.has_value()) {
+    return std::unexpected(scene_arrays.error());
+  }
+  const std::array<contact::Solid, 1> solids = {PlateAtY(0.4)};
+  const auto applied = ApplySolidsAtFaces(scene_arrays->solids_at_start, staggered_grid, solids, 0.0);
+  if (!applied.has_value()) {
+    return std::unexpected(TransferFailure{.error = TransferError::kInternalFault});
+  }
+  const std::size_t place_count =
+      std::size_t{staggered_grid.tables(RunOn::kCpu).block_count} * grid::kFacePlacesPerBlock;
+  PlateAtYArrays arrays;
+  arrays.outside_solid.resize(place_count);
+  arrays.side.resize(place_count);
+  const bool is_read = grid::ReadValues(scene_arrays->solids_at_start.outside_solid, arrays.outside_solid).has_value()
+      && grid::ReadValues(scene_arrays->solids_at_start.side, arrays.side).has_value();
+  if (!is_read) {
+    return std::unexpected(TransferFailure{.error = TransferError::kInternalFault});
+  }
+  return arrays;
+}
+
+constexpr contact::PlateSide kAlongPlate = {.plate_id = kPlateId, .side = contact::SolidSide::kAlongNormal};
+constexpr contact::PlateSide kAgainstPlate = {.plate_id = kPlateId, .side = contact::SolidSide::kAgainstNormal};
+
+ReferenceParticle BuildParticleOnPlateSide(std::uint64_t id, contact::PlateSide plate_side) {
+  return {
+      .id = id,
+      .material_index = 0,
+      .position = {.x = 0.53, .y = 0.47, .z = 0.55},
+      .plate_side = plate_side,
+      .contribution = 1.0,
+  };
+}
+
+// The plate y = 0.4 m cuts the X faces into two sides: the pieces at y = 0.45 m and 0.55 m are on {7, kAlongNormal},
+// those at y = 0.35 m on {7, kAgainstNormal}. A particle at y = 0.47 m reaches the pieces at y = 0.35, 0.45 and 0.55 m.
+// Both particles are visited at the piece {0.5, 0.45, 0.55}; only the one on the same side adds, and with the weight it
+// has over its same-side faces, which is larger than its weight over all three.
+class PlateSideScene : public testing::Test {
+ protected:
+  void SetUp() override {
+    auto built = BuildUniformGrid(RunOn::kCpu);
+    ASSERT_TRUE(built.has_value());
+    uniform = std::make_unique<grid::TestGrid>(*std::move(built));
+    tables = uniform->grid.tables(RunOn::kCpu);
+    auto built_arrays = BuildPlateAtYArrays(uniform->grid);
+    ASSERT_TRUE(built_arrays.has_value());
+    arrays = *std::move(built_arrays);
+    face_sides = {.outside_solid = arrays.outside_solid, .side = arrays.side};
+    particles = {BuildParticleOnPlateSide(1, kAlongPlate), BuildParticleOnPlateSide(2, kAgainstPlate)};
+  }
+
+  std::unique_ptr<grid::TestGrid> uniform;
+  grid::GridTables tables{};
+  PlateAtYArrays arrays;
+  FaceSidesAtPlaces face_sides;
+  std::vector<ReferenceParticle> particles;
+};
+
+TEST_F(PlateSideScene, FaceOnTheAlongSide_BothAreVisitedOnlyTheAlongParticleAdds) {
+  const grid::FacePlaceIndex face = FindFaceAt(tables, Axis::kX, {.x = 0.5, .y = 0.45, .z = 0.55});
+  ASSERT_NE(face.value, grid::kNoIndex);
+  ASSERT_EQ(face_sides.side[face.value], kAlongPlate);
+  const FaceVisit visit = BuildFaceVisitReference(tables, particles, face, face_sides);
+  ASSERT_EQ(visit.id, (std::vector<std::uint64_t>{1, 2}));
+  EXPECT_EQ(visit.is_same_side, (std::vector<std::uint8_t>{1, 0}));
+  EXPECT_EQ(visit.contribution[1], 0.0);
+  EXPECT_EQ(ComputeOrderedSumReference(visit), visit.contribution[0]);
+  // The same particle with every face kept (no plate) gives the face a smaller weight.
+  ReferenceParticle no_plate_particle = particles[0];
+  no_plate_particle.plate_side = {};
+  const FaceVisit no_plate_visit = BuildFaceVisitReference(tables, std::span(&no_plate_particle, 1), face);
+  ASSERT_EQ(no_plate_visit.id.size(), 1U);
+  EXPECT_GT(visit.contribution[0], 0.0);
+  EXPECT_GT(visit.contribution[0], no_plate_visit.contribution[0]);
+}
+
+TEST_F(PlateSideScene, FaceOnTheAgainstSide_BothAreVisitedOnlyTheAgainstParticleAdds) {
+  const grid::FacePlaceIndex face = FindFaceAt(tables, Axis::kX, {.x = 0.5, .y = 0.35, .z = 0.55});
+  ASSERT_NE(face.value, grid::kNoIndex);
+  ASSERT_EQ(face_sides.side[face.value], kAgainstPlate);
+  const FaceVisit visit = BuildFaceVisitReference(tables, particles, face, face_sides);
+  ASSERT_EQ(visit.id, (std::vector<std::uint64_t>{1, 2}));
+  EXPECT_EQ(visit.is_same_side, (std::vector<std::uint8_t>{0, 1}));
+  EXPECT_EQ(visit.contribution[0], 0.0);
+  EXPECT_EQ(ComputeOrderedSumReference(visit), visit.contribution[1]);
+}
+
+// What the visits of one particle give over every X face of the grid.
+struct SameSideTotals {
+  double weight_sum = 0.0;
+  int visited_faces = 0;
+  int adding_faces = 0;
+};
+
+SameSideTotals ComputeSameSideTotals(
+    const grid::GridTables& tables,
+    const ReferenceParticle& particle,
+    const FaceSidesAtPlaces& face_sides
+) {
+  SameSideTotals totals;
+  const std::size_t face_count = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < face_count; ++place) {
+    const grid::FacePlaceIndex face{.value = static_cast<std::uint32_t>(place)};
+    if (!ComputeIsFacePiece(tables, place) || grid::ToAxis(face) != Axis::kX) {
+      continue;
+    }
+    const FaceVisit visit = BuildFaceVisitReference(tables, std::span(&particle, 1), face, face_sides);
+    totals.visited_faces += static_cast<int>(visit.id.size());
+    for (std::size_t entry = 0; entry < visit.id.size(); ++entry) {
+      totals.weight_sum += visit.contribution[entry];
+      totals.adding_faces += static_cast<int>(visit.is_same_side[entry]);
+    }
+  }
+  return totals;
+}
+
+// Over every X face, a particle's same-side weights add up to 1, and its faces on the other side add 0.
+TEST_F(PlateSideScene, EveryXFace_SameSideWeightsOfOneParticleAddUpToOne) {
+  for (const ReferenceParticle& particle : particles) {
+    const SameSideTotals totals = ComputeSameSideTotals(tables, particle, face_sides);
+    EXPECT_NEAR(totals.weight_sum, 1.0, 1e-12) << "particle " << particle.id;
+    EXPECT_EQ(totals.visited_faces, 27) << "particle " << particle.id;
+    EXPECT_LT(totals.adding_faces, totals.visited_faces) << "particle " << particle.id;
+  }
 }
 
 }  // namespace

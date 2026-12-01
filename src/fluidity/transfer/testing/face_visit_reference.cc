@@ -12,6 +12,7 @@
 
 #include "fluidity/base/axis.h"
 #include "fluidity/base/vec3.h"
+#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
@@ -24,6 +25,7 @@ namespace {
 struct VisitEntry {
   std::uint64_t id;
   double contribution;
+  std::uint8_t is_same_side;
   std::uint32_t source_block;
   std::size_t material_index;
   std::uint32_t cell_place;
@@ -39,11 +41,33 @@ int FindFaceInList(const grid::NearbyFaceList& list, grid::FacePlaceIndex face) 
   return -1;
 }
 
+// Makes the mask of the faces of `list` that are on the side of a particle: bit i is set when face i is outside every
+// solid and carries `particle_side`. A face inside a solid carries {0, kNoPlate}, which a particle with no plate side
+// would match, so the outside test comes first. Empty arrays of `face_sides` read as no solid and no plate side.
+grid::NearbyFaceMask
+BuildSideMask(const grid::NearbyFaceList& list, const FaceSidesAtPlaces& face_sides, contact::PlateSide particle_side) {
+  grid::NearbyFaceMask mask{};
+  for (int position = 0; position < list.count; ++position) {
+    const std::uint32_t face_place = list.faces[position].value;
+    const bool is_outside_solid = face_sides.outside_solid.empty() || face_sides.outside_solid[face_place] != 0;
+    const contact::PlateSide face_side = face_sides.side.empty() ? contact::PlateSide{} : face_sides.side[face_place];
+    if (is_outside_solid && face_side == particle_side) {
+      mask.bits[position / 64] |= std::uint64_t{1} << static_cast<unsigned>(position % 64);
+    }
+  }
+  return mask;
+}
+
+bool ComputeIsBitSet(const grid::NearbyFaceMask& mask, int position_in_list) {
+  return ((mask.bits[position_in_list / 64] >> static_cast<unsigned>(position_in_list % 64)) & 1U) != 0;
+}
+
 FaceVisit ToFaceVisit(const std::vector<VisitEntry>& entries) {
   FaceVisit visit;
   for (const VisitEntry& entry : entries) {
     visit.id.push_back(entry.id);
     visit.contribution.push_back(entry.contribution);
+    visit.is_same_side.push_back(entry.is_same_side);
     visit.source_block.push_back(entry.source_block);
     visit.material_index.push_back(entry.material_index);
     visit.cell_place.push_back(entry.cell_place);
@@ -141,7 +165,8 @@ std::string BuildEntryWords(const FaceVisit& visit, std::size_t entry) {
 FaceVisit BuildFaceVisitReference(
     const grid::GridTables& tables,
     std::span<const ReferenceParticle> counted_particles,
-    grid::FacePlaceIndex face
+    grid::FacePlaceIndex face,
+    const FaceSidesAtPlaces& face_sides
 ) {
   const Axis axis = grid::ToAxis(face);
   std::vector<VisitEntry> entries;
@@ -157,15 +182,26 @@ FaceVisit BuildFaceVisitReference(
     if (position_in_list < 0) {
       continue;
     }
-    const grid::NearbyFaceWeights weights =
+    // The particle is visited when the face has weight above 0 with every listed face kept: that says it reaches it.
+    const grid::NearbyFaceWeights weights_of_all_faces =
         grid::ComputeNearbyFaceWeights(tables, list, particle.position, grid::ToMaskOfAll(list));
-    const double weight = grid::ComputeFaceWeight(tables, weights, position_in_list).weight;
-    if (!(weight > 0.0)) {
+    const double weight_of_all_faces = grid::ComputeFaceWeight(tables, weights_of_all_faces, position_in_list).weight;
+    if (!(weight_of_all_faces > 0.0)) {
       continue;
+    }
+    // It adds only when the face is on its side, with its weight normalised over its same-side faces.
+    const grid::NearbyFaceMask same_side_mask = BuildSideMask(list, face_sides, particle.plate_side);
+    const bool is_same_side = ComputeIsBitSet(same_side_mask, position_in_list);
+    double same_side_weight = 0.0;
+    if (is_same_side) {
+      const grid::NearbyFaceWeights weights_of_same_side_faces =
+          grid::ComputeNearbyFaceWeights(tables, list, particle.position, same_side_mask);
+      same_side_weight = grid::ComputeFaceWeight(tables, weights_of_same_side_faces, position_in_list).weight;
     }
     entries.push_back({
         .id = particle.id,
-        .contribution = weight * particle.contribution,
+        .contribution = same_side_weight * particle.contribution,
+        .is_same_side = static_cast<std::uint8_t>(is_same_side ? 1 : 0),
         .source_block = grid::ToCellBlockIndex(list.cell).value,
         .material_index = particle.material_index,
         .cell_place = list.cell.value,

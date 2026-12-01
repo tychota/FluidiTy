@@ -14,16 +14,21 @@
 //   Example: two blocks, block 0 holds particle 4 of material 0 in a later cell place and particle 9 of material 1 in
 //   an earlier one, block 1 holds particle 2 of material 0. The visit is 4, 9, 2.
 //
-// The weights here are the ones a particle gives when every face of its list is kept (ToMaskOfAll). A stage that
-//   keeps only the faces of the particle's own plate side divides by another sum, so this reference decides which
-//   particles reach a face and in what order, and its contributions are those of the all-faces case.
+// Sides: every particle that reaches the face is visited, whatever its side. Only a same-side particle adds to the
+//   face: one whose plate side equals the side of the face and whose face is outside every solid. Its weight is
+//   normalised over its same-side faces, the faces of its list that are outside every solid and carry its plate side.
+//   A visited particle on the other side adds 0. The reference builds that mask from the two arrays of
+//   FaceSidesAtPlaces; it does not call the stage's FindSameSideFaces.
 //
 // Words:
 //   counted particle  a particle of a material that the call counts; the caller passes only those
 //   `source_block`    the cell block that holds the cell the particle is in (the cell FindCellAt gives)
 //   cell place        the place of that cell in the grid's cell arrays: block * 64 + place in the block
-//   contribution      what the particle adds to the face: its weight at the face times its own value
-// Owns:    ReferenceParticle, FaceVisit, BuildFaceVisitReference, ComputeOrderedSumReference,
+//   contribution      what the particle adds to the face: its same-side weight at the face times its own value, or 0
+//                     for a particle on the other side
+//   same side         a particle and a face are on the same side when the face is outside every solid and its side
+//                     equals the particle's plate side
+// Owns:    ReferenceParticle, FaceSidesAtPlaces, FaceVisit, BuildFaceVisitReference, ComputeOrderedSumReference,
 //          FindFirstFaceVisitDifference, SumOrder, ComputeSumInOrder, kTwoCountedMaterialsVelocityX,
 //          kTwoCountedMaterialsParticles, kTwoCountedMaterialsFace
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, PlateSide, GridTables, FacePlaceIndex
@@ -56,17 +61,27 @@ struct ReferenceParticle {
   std::uint64_t id = 0;  // The particle's stable id.
   std::size_t material_index = 0;  // The position of the particle's material in the scene's materials.
   Vec3 position{};  // m, world. The exact position the grid is asked about.
-  // Carried for the sum tests that group by side; the visit does not read it, because a particle reaches a face
-  // whatever its side.
+  // The side the particle is committed to, or {0, kNoPlate}. A particle reaches a face whatever its side; only a
+  // particle on the face's side adds to it.
   contact::PlateSide plate_side{};
   double contribution = 0;  // The particle's own value, before the weight: mass times velocity along the face's axis.
 };
 
-// The particles that reach one face, in the order the face adds them, one entry in each array per particle. The arrays
-// have equal length.
+// What a face is, as the stage reads it, for every face place of the grid. Both arrays are indexed by face place.
+struct FaceSidesAtPlaces {
+  // 0 for a face inside a solid, else not 0. Empty: every face is outside every solid.
+  std::span<const std::uint8_t> outside_solid;
+  // The plate side a face carries. Empty: every face carries {0, kNoPlate}.
+  std::span<const contact::PlateSide> side;
+};
+
+// The particles that reach one face, in the order the face visits them, one entry in each array per particle. The
+// arrays have equal length.
 struct FaceVisit {
   std::vector<std::uint64_t> id;  // Particle ids, in visit order.
-  std::vector<double> contribution;  // The particle's weight at the face times ReferenceParticle::contribution.
+  // The particle's same-side weight at the face times ReferenceParticle::contribution; 0 when it is not same side.
+  std::vector<double> contribution;
+  std::vector<std::uint8_t> is_same_side;  // 1 when the particle is on the face's side and adds, 0 when it adds 0.
   std::vector<std::uint32_t> source_block;  // Index of the cell block of the particle's cell.
   std::vector<std::size_t> material_index;  // The particle's material index.
   std::vector<std::uint32_t> cell_place;  // Cell place of the particle's cell: block * 64 + place in the block.
@@ -76,21 +91,26 @@ struct FaceVisit {
 //
 // Method: for each particle, FindNearbyFaces at its exact position and the axis of `face`, then the weights with every
 //   listed face kept (ToMaskOfAll). The particle reaches the face when the face is listed and its weight is above 0.
-//   A face exactly one and a half cell widths away is listed and has weight 0, so it is not reached. The reaching
-//   particles are put in one flat std::sort by (block of the particle's cell, material index, cell place, id).
+//   A face exactly one and a half cell widths away is listed and has weight 0, so it is not reached. Each reaching
+//   particle is then tested for its side: when the face is on the particle's side, the weight is made again with only
+//   the particle's same-side faces kept (outside every solid and carrying the particle's plate side), and the
+//   contribution is that weight times the particle's value; otherwise the contribution is 0. The reaching particles
+//   are put in one flat std::sort by (block of the particle's cell, material index, cell place, id).
 // Units: m, world, for the positions; the contribution has the unit of ReferenceParticle::contribution.
 // Requires: `tables` is a grid on the CPU; `face` is a place of one of its blocks; every particle in
-// `counted_particles`
-//   belongs to a counted material (the caller leaves out the others) and has a finite position.
+//   `counted_particles` belongs to a counted material (the caller leaves out the others) and has a finite position;
+//   each non-empty array of `face_sides` covers every face place of the grid.
 // Fails: a particle outside every cell fails the running test (gtest ADD_FAILURE, naming the particle) and the call
 //   gives an empty visit. Call it where a running test can record a failure.
 FaceVisit BuildFaceVisitReference(
     const grid::GridTables& tables,
     std::span<const ReferenceParticle> counted_particles,
-    grid::FacePlaceIndex face
+    grid::FacePlaceIndex face,
+    const FaceSidesAtPlaces& face_sides = {}
 );
 
-// Adds the contributions of `visit` as the stated rule orders them, with no tree sum.
+// Adds the contributions of `visit` as the stated rule orders them, with no tree sum. A particle that is not same side
+// has contribution 0 and adds nothing.
 //
 // Method: a running double sum for each source block, started at zero and fed in the order of `visit` (it must be
 //   sorted by block first, as BuildFaceVisitReference leaves it); then the block sums added in block order, starting
@@ -155,10 +175,9 @@ inline constexpr std::array<double, 12> kTwoCountedMaterialsVelocityX = {
     -1e16,
 };
 
-// The particles, in add order (ids 1 to 12), at the positions the seeded search found: SplitMix64{kTestSeed} drew x, y
-// and z in turn for each particle inside its cell, and the 94th set of positions drawn was the first (of at most
-// 100,000) whose six sums differ. Cells: ids 1, 3, 7, 9 in (3,5,5); 2, 8 in (3,5,6); 4, 6, 10, 12 in (4,5,5); 5, 11 in
-// (4,5,6).
+// The particles, in add order (ids 1 to 12), at positions found by a seeded search: SplitMix64{kTestSeed} drew x, y
+// and z in turn for each particle inside its cell, until the six sums differed. The test Visit_SixOrdersAreDifferent
+// checks that they do. Cells: ids 1, 3, 7, 9 in (3,5,5); 2, 8 in (3,5,6); 4, 6, 10, 12 in (4,5,5); 5, 11 in (4,5,6).
 inline constexpr std::array<ReferenceParticle, 12> kTwoCountedMaterialsParticles = {
     {
         {
