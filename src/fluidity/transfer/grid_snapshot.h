@@ -119,8 +119,9 @@ struct SaveGridInputs {
 //   the call; the arrays of the border blocks of `inputs.grid` hold the values of the whole grid when `inputs.grid` is
 //   a grid piece.
 // Fails: kBadInput            material_is_counted is not one entry of 0 or 1 with at least one 1 (magnitude = the
-//                             material index at fault or the length), `blocks` reaches past the grid's blocks, or
-//                             before_forces.time is not kBeforeForces
+//                             material index at fault; its length is not checked, because this stage has no try that
+//                             gives the material count, and trailing 0 entries name the same set), `blocks` reaches
+//                             past the grid's blocks, or before_forces.time is not kBeforeForces
 //        kWrongStageOrder     grid_from_particles.step_try is 0: ParticlesToGrid did not succeed
 //        kWrongMaterialSet    grid_from_particles was written for another set than the mask
 //        kWrongGridVersion    an input or output array is bound to another grid version or block count
@@ -180,10 +181,12 @@ SaveGridBeforeForces(const SaveGridInputs& inputs, GridSnapshot& before_forces, 
 //   the caller does not change them during the call; the arrays of the border blocks of `inputs.grid` hold the values
 //   of the whole grid when `inputs.grid` is a grid piece.
 // Fails: kBadInput            material_is_counted is not one entry of 0 or 1 with at least one 1 (magnitude = the
-//                             material index at fault or the length), `blocks` reaches past the grid's blocks, or
-//                             `was_solved` is not null and `after_pressure` was built without filled_from_solved
-//                             (magnitude -1), `velocity_after_pressure` is `after_pressure.velocity` (-2), or
-//                             `was_solved` is `after_pressure.is_source` or `after_pressure.outside_solid` (-3)
+//                             material index at fault; its length is not checked, because this stage has no try that
+//                             gives the material count, and trailing 0 entries name the same set), `blocks` reaches
+//                             past the grid's blocks, or `was_solved` is not null and `after_pressure` was built
+//                             without filled_from_solved (magnitude -1), `velocity_after_pressure` is
+//                             `after_pressure.velocity` (-2), or `was_solved` is `after_pressure.is_source` or
+//                             `after_pressure.outside_solid` (-3)
 //        kWrongStageOrder     after_pressure.time is not kAfterPressure, or grid_from_particles.step_try is 0
 //        kWrongMaterialSet    grid_from_particles was written for another set than the mask
 //        kWrongGridVersion    an input or output array is bound to another grid version or block count

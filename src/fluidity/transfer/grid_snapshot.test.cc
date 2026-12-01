@@ -754,6 +754,23 @@ TEST(SaveGridBeforeForces, OutputOfAnotherSet_IsWrongMaterialSet) {
   EXPECT_TRUE(same_set_result.has_value());
 }
 
+TEST(SaveGridBeforeForces, MaskWithTrailingZeros_NamesTheSameSet) {
+  const std::array<contact::Solid, 1> plate = {PlateAtX(0.6)};
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  auto scene = BuildSnapshotScene(*std::move(uniform), plate, [](Vec3, Axis) {
+    return 0.0;
+  });
+  ASSERT_TRUE(scene.has_value());
+  const std::vector<std::uint8_t> short_mask = {0, 1};
+  const std::vector<std::uint8_t> long_mask = {0, 1, 0, 0};
+
+  // The stage has no try, so it cannot see the length of the mask: the set is the lowest counted index and the count.
+  scene->face_values.grid_from_particles.material_set = ToKeyOf(short_mask);
+  scene->material_is_counted = long_mask;
+  EXPECT_TRUE(ApplyStageToBlockOf(*scene, 0).has_value());
+}
+
 TEST(SaveGridBeforeForces, GridFromParticlesNotSaved_IsWrongStageOrder) {
   auto uniform = BuildUniformGrid(RunOn::kCpu);
   ASSERT_TRUE(uniform.has_value());
