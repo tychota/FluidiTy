@@ -31,8 +31,8 @@
 //          (transfer/cells_from_particles_steps.h), TransferFailure (transfer/transfer_error.h), TransferStatusRecord
 //          (transfer/transfer_status_record.h)
 // Used by: transfer/cells_from_particles_cpu.cc, transfer/transfer_buffers_cpu.cc,
-// transfer/transfer_memory_estimate.cc,
-//          the GPU test of ComputeCellsFromParticles, and transfer/cells_from_particles_gpu.cu, which defines them
+//          transfer/transfer_memory_estimate.cc, the GPU test of ComputeCellsFromParticles, and
+//          transfer/cells_from_particles_gpu.cu, which defines them
 // Read:    docs/method-paper/fluidity-method.typ <sec-transfer>
 
 #pragma once

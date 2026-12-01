@@ -13,8 +13,8 @@
 // Rounding: the sums of a cell are the CPU's code (ApplyCellSumsAt) compiled for the GPU with --fmad=false (no fused
 // multiply-add), as the CPU builds forbid contraction, so the fields equal the CPU's bit for bit unless a value is NaN.
 //
-// Stack: the frame of each GPU function is stated in transfer/cells_from_particles_gpu.h, once the container's build
-// log has measured it.
+// Stack: the frame of each GPU function is stated in transfer/cells_from_particles_gpu.h, as the container's build log
+// measured it.
 // Read: docs/method-paper/fluidity-method.typ <sec-transfer>
 
 #include <cuda_runtime.h>

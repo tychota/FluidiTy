@@ -18,10 +18,9 @@
 // Owns:    CellsFromParticles, CellsFromParticlesInputs, ComputeCellsFromParticles, and, from
 //          transfer/cells_from_particles_steps.h, ComputeMixtureDensity and ComputeSensedVolumeRatio
 // Uses:    CPU-only guard (base/cpu_only.h), CellValues, GridVersion (grid/grid_values.h, grid/grid_ids.h),
-// CellBlockRange
-//          (grid/grid_ids.h), StaggeredGrid (grid/staggered_grid.h), ParticlesTry (particles/particles_try.h), Buffer
-//          (base/buffer.h), MaterialSetKey (transfer/material_set.h), TransferBuffers (transfer/transfer_buffers.h),
-//          TransferFailure (transfer/transfer_error.h)
+//          CellBlockRange (grid/grid_ids.h), StaggeredGrid (grid/staggered_grid.h), ParticlesTry
+//          (particles/particles_try.h), Buffer (base/buffer.h), MaterialSetKey (transfer/material_set.h),
+//          TransferBuffers (transfer/transfer_buffers.h), TransferFailure (transfer/transfer_error.h)
 // Implementation uses: ToMaterialSetKey (transfer/material_set.h), CheckGridVersion (grid/grid_values.h),
 //          BuildFieldsToRead (particles/particles_try.h), CheckGrouping, GroupingSettings
 //          (particles/group_particles_by_block.h), the per-item steps (transfer/cells_from_particles_steps.h), the GPU
@@ -85,8 +84,8 @@ struct CellsFromParticlesInputs {
 // Writes mass, rest_volume, current_volume and ingredient_volume of every cell place of `inputs.blocks`, from the
 // particles of the counted materials that stand in those blocks (design 04, 3 and 5.8 rule 7).
 //
-// Method: Step 1 checks the inputs. Step 2 checks the values of the counted particles of the range
-// (CheckParticleInput).
+// Method: Step 1 checks the inputs.
+//   Step 2 checks the values of the counted particles of the range (CheckParticleInput).
 //   Step 3 gives each cell place of the range, in ascending cell place index, its amounts (ApplyCellSumsAt): the
 //   counted materials in ascending material index, inside a material the particles of the cell in grouped order
 //   (ascending id). A particle adds its mass, its rest volume and its current volume, volume_ratio * rest_volume, to

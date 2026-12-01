@@ -499,6 +499,13 @@ BuildCellsFromParticlesScene(RunOn run_on, const ParticlesToGridCase& scene_case
 std::expected<void, TransferFailure>
 ApplyCellsFromParticlesToScene(CellsFromParticlesScene& scene, grid::CellBlockRange blocks);
 
+// Sets every place of the four arrays of the scene's cells_from_particles to 1e300: the three cell arrays over their
+// bound blocks and the whole ingredient_volume buffer. A test calls it before ComputeCellsFromParticles, so a stage
+// that skips a cell with no particle, or adds to the output instead of writing it, leaves 1e300 where the sums are
+// not. Works on a scene on either processor.
+// Fails the test (ADD_FAILURE) when a write fails.
+void WriteLargeValuesToCells(CellsFromParticlesScene& scene);
+
 // The amounts of one cell place, the members of CellsFromParticles for one place.
 struct CellAmounts {
   double mass = 0;  // kg.

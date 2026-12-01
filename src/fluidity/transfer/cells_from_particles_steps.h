@@ -139,7 +139,7 @@ FLUIDITY_CPU_AND_GPU inline RangeParticle
 FindRangeParticle(const CellsFromParticlesCall& call, std::uint64_t counted_index) noexcept {
   assert(counted_index < call.range_particle_count);
   std::uint32_t material = call.counted_material_index[0];
-  RangeParticles range = FindRangeParticles(call.fields[material], call.blocks);
+  RangeParticles range = {};
   for (std::uint32_t counted = 0; counted < call.counted_count; ++counted) {
     material = call.counted_material_index[counted];
     range = FindRangeParticles(call.fields[material], call.blocks);

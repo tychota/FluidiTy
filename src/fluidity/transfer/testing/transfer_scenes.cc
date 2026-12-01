@@ -1980,6 +1980,20 @@ ApplyCellsFromParticlesToScene(CellsFromParticlesScene& scene, grid::CellBlockRa
   );
 }
 
+void WriteLargeValuesToCells(CellsFromParticlesScene& scene) {
+  constexpr double kLargeValue = 1e300;
+  CellsFromParticles& cells = scene.scene.scene_arrays.cells_from_particles;
+  const std::vector<double> large_cell_values(
+      std::size_t{cells.mass.block_count()} * grid::kCellPlacesPerBlock,
+      kLargeValue
+  );
+  EXPECT_TRUE(grid::WriteValues(std::span<const double>(large_cell_values), &cells.mass).has_value());
+  EXPECT_TRUE(grid::WriteValues(std::span<const double>(large_cell_values), &cells.rest_volume).has_value());
+  EXPECT_TRUE(grid::WriteValues(std::span<const double>(large_cell_values), &cells.current_volume).has_value());
+  const std::vector<double> large_ingredient_values(cells.ingredient_volume.size(), kLargeValue);
+  EXPECT_TRUE(WriteBuffer(std::span<const double>(large_ingredient_values), cells.ingredient_volume).has_value());
+}
+
 namespace {
 
 // For this file only: adds the ingredient amounts of one spec of a material with `material_ingredient_count`

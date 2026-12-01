@@ -128,8 +128,11 @@ TEST(ComputeCellsFromParticles, OnGpuRunTwice_SameFields) {
   auto scene = BuildCellsFromParticlesScene(RunOn::kGpu, cases[1]);
   ASSERT_TRUE(scene.has_value());
   const grid::CellBlockRange all_blocks = scene->scene.test_grid->grid.all_blocks();
+  // Every output place holds 1e300 before each call, so a cell left unwritten or added to gives other words.
+  WriteLargeValuesToCells(*scene);
   ASSERT_TRUE(ApplyCellsFromParticlesToScene(*scene, all_blocks).has_value());
   const std::vector<std::uint64_t> first_words = ReadOutputWords(*scene);
+  WriteLargeValuesToCells(*scene);
   ASSERT_TRUE(ApplyCellsFromParticlesToScene(*scene, all_blocks).has_value());
   EXPECT_GT(first_words.size(), 1000U);
   EXPECT_EQ(first_words, ReadOutputWords(*scene));

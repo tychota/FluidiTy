@@ -15,8 +15,9 @@
 // builds its own call, and the indexing is the shared ApplyCellSumsAt that the CPU stage also runs, so a GPU half that
 // drops or wrongly indexes its own copy of a list does not show here; only the GPU test checks that copy.
 //
-// Which wrong GPU half each test rejects: a thread that writes an entry of another cell, or a cell that adds to the
-// output instead of writing it, gives other field words in one of the orders; a failure that is the first to finish
+// Which wrong GPU half each test rejects: a thread that writes an entry of another cell gives other field words in one
+// of the orders; a cell that adds to the output instead of writing it, or a cell with no particle that is left
+// unwritten, keeps the 1e300 that every output place holds before the replay; a failure that is the first to finish
 // instead of the smallest key gives another failure in the reverse order; a pass 1 that reads a particle outside the
 // range gives a failure where the CPU gives none for a half range; a write launch that matches the wrong key gives no
 // failure, another one, or two writers.
@@ -189,6 +190,7 @@ TEST(CellsFromParticlesSteps, EveryThreadBlockAndThread_SameFieldsAsCpu) {
       // What the CPU stage gives, on a scene of its own.
       auto cpu_scene = BuildCellsFromParticlesScene(RunOn::kCpu, scene_case);
       ASSERT_TRUE(cpu_scene.has_value()) << scene_case.name;
+      WriteLargeValuesToCells(*cpu_scene);
       const auto cpu_result = ApplyCellsFromParticlesToScene(*cpu_scene, range);
       if (!cpu_result.has_value()) {
         ++failing_scene_count;
@@ -198,9 +200,10 @@ TEST(CellsFromParticlesSteps, EveryThreadBlockAndThread_SameFieldsAsCpu) {
 
       for (const grid::LaunchOrder order : grid::kLaunchOrders) {
         for (const std::size_t thread_count : {std::size_t{0}, std::size_t{5}}) {
-          // A fresh scene for each replay, so a cell that no thread wrote cannot keep an older value.
+          // A fresh scene for each replay, filled with 1e300, so a cell that no thread wrote keeps 1e300 and differs.
           auto replay_scene = BuildCellsFromParticlesScene(RunOn::kCpu, scene_case);
           ASSERT_TRUE(replay_scene.has_value()) << label;
+          WriteLargeValuesToCells(*replay_scene);
           auto lists = BuildReplayLists(*replay_scene, range);
           ASSERT_TRUE(lists.has_value()) << label;
           const CellsFromParticlesCall call = BuildReplayCall(*replay_scene, *lists, range);

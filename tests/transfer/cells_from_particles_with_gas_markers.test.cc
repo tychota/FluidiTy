@@ -217,8 +217,13 @@ TEST(ComputeCellsFromParticles, SplitIntoTwoRanges_SameFields) {
         {.first_block = half, .block_count = all_blocks.block_count - half}
     );
     if (!whole_result.has_value()) {
-      // The failing scene: the halves that hold the bad particles fail with the same failure.
-      EXPECT_TRUE(!first_half.has_value() || !second_half.has_value()) << scene_case.name;
+      // The failing scene: the half that holds the bad particle with the smallest id gives the whole run's failure.
+      // The other half fails with its own smallest id, or not at all.
+      const bool is_first_half_failure_whole =
+          !first_half.has_value() && ToFieldWords(first_half.error()) == ToFieldWords(whole_result.error());
+      const bool is_second_half_failure_whole =
+          !second_half.has_value() && ToFieldWords(second_half.error()) == ToFieldWords(whole_result.error());
+      EXPECT_TRUE(is_first_half_failure_whole || is_second_half_failure_whole) << scene_case.name;
       continue;
     }
     ++split_scene_count;

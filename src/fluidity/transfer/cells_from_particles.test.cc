@@ -122,7 +122,9 @@ TEST(ComputeSensedVolumeRatio, HalfCompressed_IsHalf) {
 // Two particles of a mixture in one cell, by hand: A has mass 2 kg, rest volume 1e-3 m3, volume ratio 0.5 and fractions
 // 0.25, 0.75, 0; B has mass 3 kg, rest volume 2e-3 m3, volume ratio 0.75 and fractions 0.5, 0, 0.5. Their current
 // volumes are 5e-4 and 1.5e-3 m3, so the cell holds mass 5 kg, rest volume 3e-3 m3, current volume 2e-3 m3 and
-// ingredient volumes 8.75e-4, 3.75e-4 and 7.5e-4 m3, which add up to the current volume.
+// ingredient volumes 8.75e-4, 3.75e-4 and 7.5e-4 m3, which add up to the current volume. The two particles together
+// use all three ingredients of the mixture (A the first two, B the first and the third), so the cell has three
+// entries.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(ComputeCellsFromParticles, TwoIngredients_RowSumsToCurrentVolume) {
   ParticlesToGridCase scene_case;
@@ -277,6 +279,8 @@ TEST(ComputeCellsFromParticles, EverySuccessScene_EqualsTheReferenceToTheBit) {
   for (const ParticlesToGridCase& scene_case : cases) {
     const auto scene = BuildScene(scene_case);
     ASSERT_NE(scene, nullptr) << scene_case.name;
+    // Every output place holds 1e300 before the call, so a cell the stage leaves unwritten or adds to differs.
+    WriteLargeValuesToCells(*scene);
     const auto result = ApplyStageToWholeGrid(*scene);
     if (!result.has_value()) {
       continue;
