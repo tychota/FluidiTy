@@ -56,7 +56,7 @@ TEST(CheckMaterialSets, DisjointAndComplete_Succeeds) {
 }
 
 TEST(CheckMaterialSets, MaterialInTwoSets_IsBadInputForLowest) {
-  // Materials 1 and 2 are each counted twice or less; material 1 is the lowest at fault.
+  // Material 1 is in both sets and is the only one at fault.
   const std::array<std::uint8_t, 3> first_set = {1, 1, 0};
   const std::array<std::uint8_t, 3> second_set = {0, 1, 1};
   const std::array<std::span<const std::uint8_t>, 2> material_sets = {first_set, second_set};
