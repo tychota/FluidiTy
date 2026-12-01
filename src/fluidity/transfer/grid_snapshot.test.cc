@@ -338,6 +338,56 @@ TEST(SaveGridBeforeForces, ObliqueSolid_TakesOffMotionThroughIt) {
   EXPECT_NEAR(entry.velocity, -0.32, 1e-12);
 }
 
+// Fills the X face beside an oblique floor when the only Z sources lie on one plane `plane_offset_x` widths from it
+// along x, and sets `entry` to the value the stage wrote.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+void ApplyObliqueFloorFillFromZPlane(double plane_offset_x, FilledVelocity& entry) {
+  const std::array<contact::Solid, 1> solids = {ObliqueFloor()};
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  const auto field = [](Vec3, Axis axis) {
+    return axis == Axis::kX ? 1.0 : 5.0;
+  };
+  auto scene = BuildSnapshotScene(*std::move(uniform), solids, field);
+  ASSERT_TRUE(scene.has_value());
+  const std::optional<std::uint32_t> face = FindFaceAt(*scene, Axis::kX, {.x = 0.6, .y = 0.55, .z = 0.35});
+  ASSERT_TRUE(face.has_value());
+  FaceEdits edits = ReadFaceEdits(*scene);
+  const grid::GridTables tables = scene->test_grid->grid.tables(RunOn::kCpu);
+  // Every Z face but those on the plane has no value, and those within 3 widths across and below 4 along z hold 5.
+  for (std::uint32_t place = 0; place < edits.value_kind.size(); ++place) {
+    const grid::FacePlaceIndex candidate = {.value = place};
+    if (tables.face_piece_kinds[place] == grid::FacePieceKind::kNotAPiece || grid::ToAxis(candidate) != Axis::kZ) {
+      continue;
+    }
+    const Vec3 position = grid::ComputeFacePosition(tables, candidate);
+    const double offset_x = (position.x - 0.6) / 0.1;
+    const double offset_y = (position.y - 0.55) / 0.1;
+    const double offset_z = (position.z - 0.35) / 0.1;
+    const bool is_on_plane = std::abs(offset_x - plane_offset_x) < 1e-9;
+    const bool is_in_reach = std::abs(offset_y) < 3.0 + 1e-9 && std::abs(offset_z) < 4.0 - 1e-9;
+    edits.value_kind[place] = is_on_plane && is_in_reach ? FaceValueKind::kFromParticles : FaceValueKind::kNoValue;
+  }
+  edits.value_kind[*face] = FaceValueKind::kNoValue;
+  edits.sides_reaching[*face] = ToOneSide(kNoSide);
+  WriteFaceEdits(edits, *scene);
+  ASSERT_TRUE(ApplyStageToBlockOf(*scene, *face).has_value());
+  entry = ReadFilledAt(*scene, *face).at_side[0];
+}
+
+// The Z faces of the oblique floor's other axis lie on one plane 3.5 widths from the filled face, on either side of it.
+// Their offsets are the largest the fill may use, and a search that starts beside the face and reaches 4 widths sees
+// them only from the start that lies on their side. The Z value is then the nearest source, 5, and the vector is
+// (1, 0, 5): the part through the floor is 0.6 + 0.8 x 5 = 4.6 and the value 1 - 0.6 x 4.6 = -1.76.
+TEST(SaveGridBeforeForces, ObliqueSolid_OtherAxisSourcesAtFourWidths_AreUsed) {
+  for (const double plane_offset_x : {3.5, -3.5}) {
+    FilledVelocity entry = {};
+    ApplyObliqueFloorFillFromZPlane(plane_offset_x, entry);
+    EXPECT_EQ(entry.kind, FillKind::kFitted) << plane_offset_x;
+    EXPECT_NEAR(entry.velocity, -1.76, 1e-12) << plane_offset_x;
+  }
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(SaveGridBeforeForces, Nothing_IsFaceCannotBeFilled) {
   auto uniform = BuildUniformGrid(RunOn::kCpu);

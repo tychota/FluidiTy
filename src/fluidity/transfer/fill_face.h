@@ -4,13 +4,12 @@
 //   plate side from the faces near it, and removes the motion that would go through a solid.
 //
 // Idea: a face that no particle of a plate side gave a value to has no velocity for that side. The faces of the same
-// axis, the
-//   same plate side and outside every solid, whose own value is trusted, are its source faces. A straight line fitted
-//   through them gives the velocity at the face. Source faces within 2 cell widths are tried first, then 3, then 4. A
-//   fit needs source faces that do not all lie on one plane, so the radius grows until it has them. When no radius
-//   gives a fit, the nearest source face is copied, and when there is none, the velocity of the solid beside the face
-//   is used. Last, a face beside an oblique solid may not let fluid through it: the part of the velocity vector that
-//   goes into or out of the solid is taken off the answer.
+//   axis, the same plate side and outside every solid, whose own value is trusted, are its source faces. A straight
+//   line fitted through them gives the velocity at the face. Source faces within 2 cell widths are tried first, then 3,
+//   then 4. A fit needs source faces that do not all lie on one plane, so the radius grows until it has them. When no
+//   radius gives a fit, the nearest source face is copied, and when there is none, the velocity of the solid beside the
+//   face is used. Last, a face beside an oblique solid may not let fluid through it: the part of the velocity vector
+//   that goes into or out of the solid is taken off the answer.
 //
 // Words:
 //   source face  a face of the filled face's axis whose own value other faces may be filled from, outside every solid,
@@ -19,14 +18,15 @@
 //   solved face  a face that a pressure or viscosity solve wrote (was_solved)
 // Owns:    ComputeIsSourceOnSide, ComputeFill; and, for this header's functions only, detail::AxisFill,
 //          detail::FillTarget, detail::SolidAtFace, detail::ReadAxis, detail::ToVectorWithAxis,
-//          detail::ComputeIsFacePlaceUsable,
-//          detail::FindSolidAtFace, detail::ComputeOffsetInCellWidths,
-//          detail::FindStartFaceOfAxis, detail::ComputeIsWithinRadius,
+//          detail::ComputeIsFacePlaceUsable, detail::FindSolidAtFace, detail::ComputeOffsetInCellWidths,
+//          detail::SearchStarts, detail::ComputeQuarterOfOffset, detail::FindQuarterStarts,
+//          detail::ComputeIsWithinRadius, detail::FitSources, detail::ApplySourcesOfStart,
 //          detail::ComputeAxisFill
-// Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), Axis (base/axis.h), math::IsFinite, math::Abs
+// Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), Axis (base/axis.h), math::IsFinite, math::Abs, math::Max
 //          (base/scalar_math.h), Vec3, math::Dot (base/vec3.h), PlateSide, SolidVelocitySample
 //          (contact/solid_shapes.h), BuildFaceSearch, FindNextFace, ComputeFaceCenterInQuarterWidths, QuarterWidthPoint
-//          (grid/face_search.h), GridTables, ToSizeLevel, ToAxis (grid/grid_tables.h), the id types (grid/grid_ids.h),
+//          (grid/face_search.h), FindFacePieces, CellFacePieces (grid/touching_cells.h), GridTables, FindCellLow,
+//          FindCellHigh, ToSizeLevel, ToAxis (grid/grid_tables.h), the id types (grid/grid_ids.h),
 //          FillKind, FilledVelocity (transfer/face_value_types.h), LinearFitAccumulator, ApplyFitSource, SolveLinearFit
 //          (transfer/linear_fit.h), GridSnapshotOnProcessor, SolidsAtFacesOnProcessor (transfer/on_processor_views.h),
 //          TransferError (transfer/transfer_error.h), kFillRadiusTries, ComputeFillRadiusInCells
@@ -46,6 +46,7 @@
 #include "fluidity/grid/face_search.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/touching_cells.h"
 #include "fluidity/transfer/face_value_types.h"
 #include "fluidity/transfer/linear_fit.h"
 #include "fluidity/transfer/on_processor_views.h"
@@ -176,28 +177,71 @@ ComputeOffsetInCellWidths(const grid::GridTables& tables, const FillTarget& targ
   };
 }
 
-// Finds a face piece of `axis` to start the search for another axis from: the one in the block of `face` whose centre
-// is nearest to the target, the lowest place among equals. kNoIndex when the block holds none.
-FLUIDITY_CPU_AND_GPU inline grid::FacePlaceIndex
-FindStartFaceOfAxis(const grid::GridTables& tables, const FillTarget& target, grid::FacePlaceIndex face, Axis axis) {
-  const std::uint32_t block = grid::ToCellBlockIndex(face).value;
-  const std::uint32_t first_place =
-      (block * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock)) + (80U * static_cast<std::uint32_t>(axis));
-  grid::FacePlaceIndex nearest = {.value = grid::kNoIndex};
-  double nearest_squared_distance = 0;
-  for (std::uint32_t place_in_axis = 0; place_in_axis < 80U; ++place_in_axis) {
-    const grid::FacePlaceIndex candidate = {.value = first_place + place_in_axis};
-    if (tables.face_piece_kinds[candidate.value] == grid::FacePieceKind::kNotAPiece) {
-      continue;
-    }
-    const Vec3 offset_in_cell_widths = ComputeOffsetInCellWidths(tables, target, candidate);
-    const double squared_distance = math::Dot(offset_in_cell_widths, offset_in_cell_widths);
-    if (nearest.value == grid::kNoIndex || squared_distance < nearest_squared_distance) {
-      nearest = candidate;
-      nearest_squared_distance = squared_distance;
+// The face pieces a fit's searches start from, and how they share the source faces.
+struct SearchStarts {
+  // The start of each search, kNoIndex for one that does not run. For the filled face's own axis: the face itself at
+  // entry 0. For another axis: entry q is a face piece of that axis beside the filled face, in quarter q.
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays): a plain array, since GPU code cannot call std::array's member functions.
+  grid::FacePlaceIndex faces[4] = {{grid::kNoIndex}, {grid::kNoIndex}, {grid::kNoIndex}, {grid::kNoIndex}};
+  // True for another axis: a search then keeps only the source faces in its start's quarter.
+  bool is_split_by_quarter = false;
+  Axis filled_axis = Axis::kX;  // The axis of the filled face: the first axis of a quarter.
+  Axis searched_axis = Axis::kX;  // The axis whose velocity is fitted: the second axis of a quarter.
+};
+
+// Gives the quarter 0..3 of an offset: 2 when its part along `first_axis` is not below 0, plus 1 when its part along
+// `second_axis` is not below 0. A zero part counts as not below 0, so every offset is in exactly one quarter.
+FLUIDITY_CPU_AND_GPU inline int ComputeQuarterOfOffset(Vec3 offset_in_cell_widths, Axis first_axis, Axis second_axis) {
+  const int first_part = ReadAxis(offset_in_cell_widths, first_axis) >= 0.0 ? 2 : 0;
+  const int second_part = ReadAxis(offset_in_cell_widths, second_axis) >= 0.0 ? 1 : 0;
+  return first_part + second_part;
+}
+
+// Finds, for each of the four quarters, the face piece of `searched_axis` beside the filled face to start a search
+// from: of the face pieces of that axis on the sides of the filled face's two cells, the one whose centre is nearest to
+// the target in that quarter, the lowest place among equals. A quarter with no such face piece gets kNoIndex.
+//
+// Why four: a search reaches at most 4 cell widths from its start. A source face and a start in one quarter have
+// offsets of one sign on both quarter axes, so when the source is within 4 of the target the two are less than 4 apart
+// on those axes, and one start sees them all. A single start would miss the sources on the far side of it.
+FLUIDITY_CPU_AND_GPU inline SearchStarts FindQuarterStarts(
+    const grid::GridTables& tables,
+    const FillTarget& target,
+    grid::FacePlaceIndex face,
+    Axis filled_axis,
+    Axis searched_axis
+) {
+  SearchStarts starts;
+  starts.is_split_by_quarter = true;
+  starts.filled_axis = filled_axis;
+  starts.searched_axis = searched_axis;
+  const grid::CellPlaceIndex cell_low = grid::FindCellLow(tables, face);
+  const grid::CellPlaceIndex cell_high = grid::FindCellHigh(tables, face);
+  for (int side_number = 0; side_number < 2; ++side_number) {
+    const grid::CellPlaceIndex cell = side_number == 0 ? cell_low : cell_high;
+    const grid::CellFacePieces pieces = grid::FindFacePieces(tables, cell);
+    for (int piece_number = 0; piece_number < pieces.count; ++piece_number) {
+      const grid::FacePlaceIndex candidate = pieces.faces[piece_number];
+      if (grid::ToAxis(candidate) != searched_axis || !ComputeIsFacePlaceUsable(tables, candidate)) {
+        continue;
+      }
+      const Vec3 candidate_offset = ComputeOffsetInCellWidths(tables, target, candidate);
+      const int quarter = ComputeQuarterOfOffset(candidate_offset, filled_axis, searched_axis);
+      const grid::FacePlaceIndex held = starts.faces[quarter];
+      bool is_nearer = held.value == grid::kNoIndex;
+      if (!is_nearer) {
+        const Vec3 held_offset = ComputeOffsetInCellWidths(tables, target, held);
+        const double candidate_squared_distance = math::Dot(candidate_offset, candidate_offset);
+        const double held_squared_distance = math::Dot(held_offset, held_offset);
+        is_nearer = candidate_squared_distance < held_squared_distance
+            || (candidate_squared_distance == held_squared_distance && candidate.value < held.value);
+      }
+      if (is_nearer) {
+        starts.faces[quarter] = candidate;
+      }
     }
   }
-  return nearest;
+  return starts;
 }
 
 // Says whether an offset lies strictly within `radius_in_cell_widths` of zero on every axis.
@@ -209,68 +253,99 @@ ComputeIsWithinRadius(Vec3 offset_in_cell_widths, double radius_in_cell_widths) 
   return is_x_within && is_y_within && is_z_within;
 }
 
+// The source faces of a fit so far: the fit's sums and the nearest source face.
+struct FitSources {
+  LinearFitAccumulator accumulator;
+  bool has_nearest_source = false;
+  double nearest_squared_distance = 0;  // Cell widths squared.
+  std::uint32_t nearest_place = grid::kNoIndex;
+  double nearest_velocity = 0;  // m/s.
+};
+
+// Adds to `fit_sources` every source face of one search start that lies strictly within `radius_in_cell_widths` of the
+// target and, for starts split by quarter, in the start's quarter.
+//
+// Method: walks a face search from `start_face` out to the radius plus the start's offset from the target, streams the
+//   kept source faces into the fit in the search's ascending place order (ApplyFitSource), and keeps the nearest one by
+//   centre distance, the lowest face place index among equals (compared here, not left to the search order).
+// Requires: `start_face` is a face piece of the grid.
+FLUIDITY_CPU_AND_GPU inline void ApplySourcesOfStart(
+    const grid::GridTables& tables,
+    const GridSnapshotOnProcessor& snapshot,
+    const FillTarget& target,
+    const SearchStarts& starts,
+    grid::FacePlaceIndex start_face,
+    double radius_in_cell_widths,
+    FitSources& fit_sources
+) {
+  const Vec3 start_offset = ComputeOffsetInCellWidths(tables, target, start_face);
+  const double start_slack_in_cell_widths =
+      math::Max(math::Abs(start_offset.x), math::Max(math::Abs(start_offset.y), math::Abs(start_offset.z)));
+  const int start_quarter = ComputeQuarterOfOffset(start_offset, starts.filled_axis, starts.searched_axis);
+  grid::FaceSearch search =
+      grid::BuildFaceSearch(tables, start_face, radius_in_cell_widths + start_slack_in_cell_widths);
+  for (grid::FacePlaceIndex source = grid::FindNextFace(tables, &search); source.value != grid::kNoIndex;
+       source = grid::FindNextFace(tables, &search)) {
+    if (!ComputeIsSourceOnSide(snapshot, target.was_solved, target.side, source.value)) {
+      continue;
+    }
+    const Vec3 offset_in_cell_widths = ComputeOffsetInCellWidths(tables, target, source);
+    if (!ComputeIsWithinRadius(offset_in_cell_widths, radius_in_cell_widths)) {
+      continue;
+    }
+    const int source_quarter = ComputeQuarterOfOffset(offset_in_cell_widths, starts.filled_axis, starts.searched_axis);
+    if (starts.is_split_by_quarter && source_quarter != start_quarter) {
+      continue;
+    }
+    ApplyFitSource(fit_sources.accumulator, offset_in_cell_widths, snapshot.velocity[source.value]);
+    const double squared_distance = math::Dot(offset_in_cell_widths, offset_in_cell_widths);
+    const bool is_nearer = squared_distance < fit_sources.nearest_squared_distance
+        || (squared_distance == fit_sources.nearest_squared_distance && source.value < fit_sources.nearest_place);
+    if (!fit_sources.has_nearest_source || is_nearer) {
+      fit_sources.has_nearest_source = true;
+      fit_sources.nearest_squared_distance = squared_distance;
+      fit_sources.nearest_place = source.value;
+      fit_sources.nearest_velocity = snapshot.velocity[source.value];
+    }
+  }
+}
+
 // Steps 2 and 3 of the fill, for the faces of one axis: the velocity along that axis at the target, from the source
 // faces near it.
 //
-// Method: for each radius in ComputeFillRadiusInCells order, walks the face search from `start_face`, streams every
-//   source face into a fit (ApplyFitSource, in the search's ascending place order), and returns the fitted value at the
-//   first radius whose fit has full rank. When no radius has, copies the nearest source face of the largest radius, the
-//   lowest place among equals by centre distance, or else the solid's velocity along the axis, or else finds nothing.
-//   The target is the filled face itself when `start_face` is a face of its own axis: the search is then exact. For
-//   another axis `start_face` is a face of that axis near the target; the search radius grows by the start's offset
-//   from the target and a source face is kept only when it lies strictly within the radius of the target. A search
-//   reaches at most 4 cell widths from its start, so at the largest radius some source faces of another axis that lie
-//   within 4 cell widths of the target but farther than 4 from the start are not seen.
-// Requires: `start_face` is a face piece of the grid, or has the index kNoIndex, which finds no source face.
+// Method: for each radius in ComputeFillRadiusInCells order, adds the source faces of every start of `starts`
+//   (ApplySourcesOfStart) and returns the fitted value at the first radius whose fit has full rank. The fit order is
+//   the start's quarter, then the search's ascending place order; the order changes the result only by rounding. When
+//   no radius has full rank, copies the nearest source face of the largest radius, or else the solid's velocity along
+//   the axis, or else finds nothing.
+//   Own axis: the one start is the filled face itself, so the search is exact. Another axis: the four quarter starts
+//   (FindQuarterStarts) see every source face within the radius, 4 included.
+// Requires: `starts` is from FindQuarterStarts or has the filled face at entry 0 and kNoIndex elsewhere; a start is a
+//   face piece of the grid or kNoIndex, which runs no search.
 FLUIDITY_CPU_AND_GPU inline AxisFill ComputeAxisFill(
     const grid::GridTables& tables,
     const GridSnapshotOnProcessor& snapshot,
     const FillTarget& target,
-    grid::FacePlaceIndex start_face,
+    const SearchStarts& starts,
     const SolidAtFace& solid,
     Axis axis
 ) {
-  double start_slack_in_cell_widths = 0;
-  if (start_face.value != grid::kNoIndex) {
-    const Vec3 start_offset = ComputeOffsetInCellWidths(tables, target, start_face);
-    start_slack_in_cell_widths =
-        math::Max(math::Abs(start_offset.x), math::Max(math::Abs(start_offset.y), math::Abs(start_offset.z)));
-  }
-  const bool is_search_exact = start_slack_in_cell_widths == 0.0;
-  bool has_nearest_source = false;
-  double nearest_squared_distance = 0;
-  double nearest_velocity = 0;
-  for (int try_index = 0; try_index < kFillRadiusTries && start_face.value != grid::kNoIndex; ++try_index) {
+  FitSources fit_sources;
+  for (int try_index = 0; try_index < kFillRadiusTries; ++try_index) {
     const double radius_in_cell_widths = ComputeFillRadiusInCells(try_index);
-    grid::FaceSearch search =
-        grid::BuildFaceSearch(tables, start_face, radius_in_cell_widths + start_slack_in_cell_widths);
-    LinearFitAccumulator accumulator;
-    has_nearest_source = false;
-    for (grid::FacePlaceIndex source = grid::FindNextFace(tables, &search); source.value != grid::kNoIndex;
-         source = grid::FindNextFace(tables, &search)) {
-      if (!ComputeIsSourceOnSide(snapshot, target.was_solved, target.side, source.value)) {
-        continue;
-      }
-      const Vec3 offset_in_cell_widths = ComputeOffsetInCellWidths(tables, target, source);
-      if (!is_search_exact && !ComputeIsWithinRadius(offset_in_cell_widths, radius_in_cell_widths)) {
-        continue;
-      }
-      ApplyFitSource(accumulator, offset_in_cell_widths, snapshot.velocity[source.value]);
-      const double squared_distance = math::Dot(offset_in_cell_widths, offset_in_cell_widths);
-      // Strictly less keeps the first source of a distance, which is the lowest place.
-      if (!has_nearest_source || squared_distance < nearest_squared_distance) {
-        has_nearest_source = true;
-        nearest_squared_distance = squared_distance;
-        nearest_velocity = snapshot.velocity[source.value];
+    fit_sources = FitSources{};
+    for (const grid::FacePlaceIndex start_face : starts.faces) {
+      if (start_face.value != grid::kNoIndex) {
+        ApplySourcesOfStart(tables, snapshot, target, starts, start_face, radius_in_cell_widths, fit_sources);
       }
     }
-    const LinearFit fit = SolveLinearFit(accumulator);
+    const LinearFit fit = SolveLinearFit(fit_sources.accumulator);
     if (fit.has_full_rank) {
       return {.velocity = fit.value, .kind = FillKind::kFitted, .is_found = true};
     }
   }
-  if (has_nearest_source) {
-    return {.velocity = nearest_velocity, .kind = FillKind::kNearestSource, .is_found = true};
+  if (fit_sources.has_nearest_source) {
+    return {.velocity = fit_sources.nearest_velocity, .kind = FillKind::kNearestSource, .is_found = true};
   }
   if (solid.is_present) {
     return {.velocity = ReadAxis(solid.solid_velocity, axis), .kind = FillKind::kSolidVelocity, .is_found = true};
@@ -335,7 +410,10 @@ FLUIDITY_CPU_AND_GPU inline FilledVelocity ComputeFill(
   const detail::SolidAtFace solid = detail::FindSolidAtFace(solids, face, side);
 
   // Step 3: the face's own axis, from the face itself.
-  const detail::AxisFill own_axis_fill = detail::ComputeAxisFill(tables, snapshot, target, face, solid, axis);
+  detail::SearchStarts own_axis_starts;
+  own_axis_starts.faces[0] = face;
+  const detail::AxisFill own_axis_fill =
+      detail::ComputeAxisFill(tables, snapshot, target, own_axis_starts, solid, axis);
   if (!own_axis_fill.is_found) {
     if (was_solved == nullptr) {
       *error = TransferError::kFaceCannotBeFilled;
@@ -358,9 +436,9 @@ FLUIDITY_CPU_AND_GPU inline FilledVelocity ComputeFill(
       if (detail::ReadAxis(solid.normal_out_of_solid, other_axis) == 0.0) {
         continue;
       }
-      const grid::FacePlaceIndex start_face = detail::FindStartFaceOfAxis(tables, target, face, other_axis);
+      const detail::SearchStarts other_axis_starts = detail::FindQuarterStarts(tables, target, face, axis, other_axis);
       const detail::AxisFill other_axis_fill =
-          detail::ComputeAxisFill(tables, snapshot, target, start_face, solid, other_axis);
+          detail::ComputeAxisFill(tables, snapshot, target, other_axis_starts, solid, other_axis);
       velocity_vector = detail::ToVectorWithAxis(velocity_vector, other_axis, other_axis_fill.velocity);
     }
     velocity_vector = detail::ToVectorWithAxis(velocity_vector, axis, own_axis_fill.velocity);
