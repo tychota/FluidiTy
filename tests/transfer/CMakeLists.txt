@@ -1,1 +1,17 @@
-# Functional tests of the transfer module go here, one file each. None yet.
+# Functional tests of the transfer module, one file each.
+
+fluidity_add_test(
+  fits_against_exact_reference_functional_test
+  SOURCES
+  fits_against_exact_reference.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+)
+# The cases the exact reference wrote (reference/transfer/least_squares.py).
+target_compile_definitions(
+  fits_against_exact_reference_functional_test
+  PRIVATE
+    FLUIDITY_LEAST_SQUARES_CASES_PATH="${CMAKE_CURRENT_SOURCE_DIR}/data/least_squares_cases.txt"
+)
