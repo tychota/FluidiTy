@@ -598,7 +598,7 @@ unchanged-tools skip counts `reference/`, nothing changes without the folder. **
 **Kind:** numerics. **Review:** Opus: (1) is the reference independent of the hand-written QR and Cholesky? (2) does a
 nearly rank-deficient case discriminate? (3) which plausible wrong implementation do the tests accept? **Needs:** Task
 13, Task 13a, Task 4a. **Touches:** `reference/transfer/least_squares.py`, `reference/transfer/least_squares_test.py`,
-`tests/transfer/data/least_squares_cases.txt`, `tests/transfer/fits_against_least_squares.test.cc`,
+`tests/transfer/data/least_squares_cases.txt`, `tests/transfer/fits_against_exact_reference.test.cc`,
 `tests/transfer/CMakeLists.txt` (no `pyproject.toml` change).
 
 **Brief:**
