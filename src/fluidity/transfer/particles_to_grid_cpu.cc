@@ -1,5 +1,4 @@
 #include <array>
-#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -310,7 +309,6 @@ std::expected<ParticlesToGridResult, TransferFailure> ParticlesToGrid(
 ) {
   // A failed call leaves the output invalid, so a later stage reports kWrongStageOrder.
   grid_from_particles.step_try = 0;
-  assert(transfer_buffers.run_on() == inputs.grid.run_on());
   if (inputs.grid.run_on() != RunOn::kCpu || transfer_buffers.run_on() != RunOn::kCpu) {
     return std::unexpected(TransferFailure{.error = TransferError::kRunOnCallFailed});
   }

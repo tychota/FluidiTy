@@ -26,6 +26,8 @@
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/particles/particle_fields.h"
+#include "fluidity/particles/particles_try.h"
 #include "fluidity/particles/testing/particles_support.h"
 #include "fluidity/transfer/face_value_types.h"
 #include "fluidity/transfer/grid_from_particles.h"
@@ -186,6 +188,20 @@ std::optional<std::size_t> FindFaceAt(const StageScene& scene, Axis axis, Vec3 c
   return std::nullopt;
 }
 
+// The stored index (0 for the first spec, 1 for the second; ids run 1, 2 in that order) of the particle at each
+// grouped index of material 0, for a scene of two particles; nullopt when the arrays cannot be read.
+std::optional<std::array<std::size_t, 2>> FindGroupedOrder(const StageScene& scene) {
+  const auto fields =
+      particles::BuildFieldsToRead(scene.scene_particles.particles_try, 0, scene.test_grid->grid.all_blocks());
+  if (!fields.has_value() || fields->particle_count != 2) {
+    return std::nullopt;
+  }
+  return std::array<std::size_t, 2>{
+      static_cast<std::size_t>(fields->id[0] - 1),
+      static_cast<std::size_t>(fields->id[1] - 1),
+  };
+}
+
 // A symmetric matrix with entries drawn from [-1e3, 1e3] by `generator`.
 Mat3 BuildSymmetricMatrix(particles::SplitMix64& generator) {
   const auto draw = [&generator] {
@@ -246,8 +262,10 @@ TEST(ParticlesToGrid, InternalForce_AddsUpToZeroPerParticle) {
 // are those of the quadratic curve at offsets in cell widths: a face 0 widths away has 0.75, 1 width away 0.125, half a
 // width away 0.5, and 1.5 widths away 0. The X face at (0.6, 0.55, 0.55) is half a width away on x (0.5, and the other
 // X face of the cell, at 0.5, has 0.5 too, so the x weights sum to 1), at the particle's own y and z (0.75 each, the
-// y weights 0.125 + 0.75 + 0.125 sum to 1). Its normalised weight is therefore 0.5 x 0.75 x 0.75 = 0.28125. Every
-// other face of the grid is more than 1.5 widths away on some axis, or has the weight 0.
+// y weights 0.125 + 0.75 + 0.125 sum to 1). Its normalised weight is therefore 0.5 x 0.75 x 0.75 = 0.28125. The
+// normalisation divides by sums that equal 1 up to rounding. The far face, at (0.2, 0.15, 0.15), is more than 1.5
+// widths away on x, so its weight is 0. (Other X faces near the particle, such as the 18 at x 0.5 or 0.6, have positive
+// weights too.)
 TEST(ParticlesToGrid, WeightSumThresholds_SetValueKind) {
   ParticleSpec spec;
   spec.position = {.x = 0.55, .y = 0.55, .z = 0.55};
@@ -264,7 +282,7 @@ TEST(ParticlesToGrid, WeightSumThresholds_SetValueKind) {
   const auto first = ApplyStageToScene(*scene, TransferSettings{.min_weight_sum_at_face = 0.0});
   ASSERT_TRUE(first.has_value());
   FaceData data = ReadFaceData(*scene);
-  EXPECT_NEAR(data.weight_sum[*face_place], 0.28125, 1e-15);
+  EXPECT_NEAR(data.weight_sum[*face_place], 0.28125, 4 * kEpsilon);
   EXPECT_EQ(data.value_kind[*face_place], FaceValueKind::kFromParticles);
   EXPECT_EQ(data.velocity[*face_place], 3.0);
   EXPECT_EQ(data.weight_sum[*far_face_place], 0.0);
@@ -521,17 +539,121 @@ TEST(ParticlesToGrid, UnusableCallNumbers_AreBadInput) {
   auto scene = BuildOneParticleScene(spec);
   ASSERT_TRUE(scene.has_value());
   const double not_a_number = std::numeric_limits<double>::quiet_NaN();
-  EXPECT_EQ(
-      ApplyStageToScene(*scene, TransferSettings{.min_weight_sum_at_face = not_a_number}).error().error,
-      TransferError::kBadInput
-  );
-  EXPECT_EQ(
-      ApplyStageToScene(*scene, TransferSettings{.min_weight_sum_at_face = -0.5}).error().error,
-      TransferError::kBadInput
-  );
-  EXPECT_EQ(ApplyStageToScene(*scene, kNoMinimum, 0).error().error, TransferError::kBadInput);
+  const auto not_a_number_minimum = ApplyStageToScene(*scene, TransferSettings{.min_weight_sum_at_face = not_a_number});
+  ASSERT_FALSE(not_a_number_minimum.has_value());
+  EXPECT_EQ(not_a_number_minimum.error().error, TransferError::kBadInput);
+  const auto negative_minimum = ApplyStageToScene(*scene, TransferSettings{.min_weight_sum_at_face = -0.5});
+  ASSERT_FALSE(negative_minimum.has_value());
+  EXPECT_EQ(negative_minimum.error().error, TransferError::kBadInput);
+  const auto zero_try = ApplyStageToScene(*scene, kNoMinimum, 0);
+  ASSERT_FALSE(zero_try.has_value());
+  EXPECT_EQ(zero_try.error().error, TransferError::kBadInput);
   const std::array<const Mat3*, 2> two_matrices = {nullptr, nullptr};
-  EXPECT_EQ(ApplyStageToScene(*scene, kNoMinimum, 1, two_matrices).error().error, TransferError::kBadInput);
+  const auto bad_force_list = ApplyStageToScene(*scene, kNoMinimum, 1, two_matrices);
+  ASSERT_FALSE(bad_force_list.has_value());
+  EXPECT_EQ(bad_force_list.error().error, TransferError::kBadInput);
+}
+
+// Two bad inputs at once: the check that comes first in the header's order reports, and its magnitude says which.
+TEST(ParticlesToGrid, TwoBadInputs_TheEarlierCheckReports) {
+  ParticleSpec spec;
+  spec.position = {.x = 0.55, .y = 0.55, .z = 0.55};
+  spec.mass = 2.0;
+  auto scene = BuildOneParticleScene(spec);
+  ASSERT_TRUE(scene.has_value());
+  const std::array<const Mat3*, 2> two_matrices = {nullptr, nullptr};
+
+  // A mask of two entries (magnitude 2) and step_try 0 (magnitude 0): the mask comes first.
+  scene->material_is_counted = {1, 1};
+  const auto mask_and_try = ApplyStageToScene(*scene, kNoMinimum, 0);
+  ASSERT_FALSE(mask_and_try.has_value());
+  EXPECT_EQ(mask_and_try.error().error, TransferError::kBadInput);
+  EXPECT_EQ(mask_and_try.error().magnitude, 2.0);
+  scene->material_is_counted = {1};
+
+  // A negative minimum (magnitude -0.5) and step_try 0: the settings come before step_try.
+  const auto minimum_and_try = ApplyStageToScene(*scene, TransferSettings{.min_weight_sum_at_face = -0.5}, 0);
+  ASSERT_FALSE(minimum_and_try.has_value());
+  EXPECT_EQ(minimum_and_try.error().magnitude, -0.5);
+
+  // step_try 0 (magnitude 0) and a force list of two entries for one material (magnitude 2): step_try comes first.
+  const auto try_and_force_list = ApplyStageToScene(*scene, kNoMinimum, 0, two_matrices);
+  ASSERT_FALSE(try_and_force_list.has_value());
+  EXPECT_EQ(try_and_force_list.error().error, TransferError::kBadInput);
+  EXPECT_EQ(try_and_force_list.error().magnitude, 0.0);
+
+  // A force list of three entries (magnitude 3) and two particles for buffers of one (magnitude 2): the force list
+  // comes first.
+  const std::array<ParticleSpec, 2> two_specs = {
+      ParticleSpec{.position = {.x = 0.45, .y = 0.45, .z = 0.45}, .mass = 1.0},
+      {.position = {.x = 0.55, .y = 0.45, .z = 0.45}, .mass = 1.0},
+  };
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  const std::array<SceneMaterialKind, 1> kinds = {SceneMaterialKind::kPlainLiquid};
+  auto two_particle_scene = BuildStageScene(*std::move(uniform), two_specs, kinds, {});
+  ASSERT_TRUE(two_particle_scene.has_value());
+  auto memory = BuildRunMemory(RunOn::kCpu, 65536);
+  ASSERT_TRUE(memory.has_value());
+  auto one_particle_buffers = BuildTransferBuffers(RunOn::kCpu, 1, 1, *memory);
+  ASSERT_TRUE(one_particle_buffers.has_value());
+  const std::array<const Mat3*, 3> three_matrices = {nullptr, nullptr, nullptr};
+  const ParticlesToGridInputs inputs = {
+      .grid = two_particle_scene->test_grid->grid,
+      .blocks = two_particle_scene->test_grid->grid.all_blocks(),
+      .particles_try = two_particle_scene->scene_particles.particles_try,
+      .material_is_counted = two_particle_scene->material_is_counted,
+      .solids_at_start = two_particle_scene->scene_arrays.solids_at_start,
+      .internal_force_per_area = three_matrices,
+      .step_try = 1,
+  };
+  const auto force_list_and_count =
+      ParticlesToGrid(inputs, kNoMinimum, two_particle_scene->scene_arrays.grid_from_particles, *one_particle_buffers);
+  ASSERT_FALSE(force_list_and_count.has_value());
+  EXPECT_EQ(force_list_and_count.error().error, TransferError::kBadInput);
+  EXPECT_EQ(force_list_and_count.error().magnitude, 3.0);
+}
+
+// Two particles with different force matrices and rest volumes, in two cells, give the X face at (0.6, 0.55, 0.55) a
+// force that is computed by hand. h = 0.1 m; on each axis the weight curve is 0.75 - d^2 for d (in widths) within 0.5
+// and 0.5 (1.5 - |d|)^2 from 0.5 to 1.5, and the weights of a complete neighbourhood add up to 1, so the change of the
+// weight with the particle's position is, per axis, -w'(d) / h times the other two weights.
+//   A at (0.55, 0.55, 0.55): d = (0.5, 0, 0) widths, weights (0.5, 0.75, 0.75), w'(0.5) = -1, w'(0) = 0, so the
+//     change is (10 x 0.75 x 0.75, 0, 0) = (5.625, 0, 0) 1/m.
+//   B at (0.55, 0.65, 0.55): d = (0.5, -1, 0), weights (0.5, 0.125, 0.75), w'(-1) = 0.5, so the change is
+//     (10 x 0.125 x 0.75, -10 x 0.5 x 0.5 x 0.75, 0) = (0.9375, -1.875, 0) 1/m.
+// The force is -(V_A row_X(M_A) . change_A + V_B row_X(M_B) . change_B). The particles are stored in the order B, A;
+// their matrices are given in grouped order, which the test reads from the particles' stable ids.
+TEST(ParticlesToGrid, InternalForce_IsTheHandValueOfTwoParticles) {
+  const std::array<ParticleSpec, 2> specs = {
+      ParticleSpec{.position = {.x = 0.55, .y = 0.65, .z = 0.55}, .mass = 1.0, .rest_volume = 5e-4},
+      {.position = {.x = 0.55, .y = 0.55, .z = 0.55}, .mass = 1.0, .rest_volume = 2e-3},
+  };
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  const std::array<SceneMaterialKind, 1> kinds = {SceneMaterialKind::kPlainLiquid};
+  auto scene = BuildStageScene(*std::move(uniform), specs, kinds, {});
+  ASSERT_TRUE(scene.has_value());
+  const Mat3 matrix_of_a = {.xx = 100, .xy = 3, .xz = 5, .yx = 7, .yy = 9, .yz = 13, .zx = 17, .zy = 19, .zz = 23};
+  const Mat3 matrix_of_b =
+      {.xx = 40, .xy = 30, .xz = 50, .yx = 11, .yy = 90, .yz = 130, .zx = 170, .zy = 190, .zz = 230};
+  const std::optional<std::array<std::size_t, 2>> grouped_to_stored = FindGroupedOrder(*scene);
+  ASSERT_TRUE(grouped_to_stored.has_value());
+  // Stored 0 is B, stored 1 is A.
+  const std::array<Mat3, 2> stored_matrices = {matrix_of_b, matrix_of_a};
+  const std::array<Mat3, 2> grouped_matrices = {
+      stored_matrices[(*grouped_to_stored)[0]],
+      stored_matrices[(*grouped_to_stored)[1]],
+  };
+  const std::array<const Mat3*, 1> matrix_per_material = {grouped_matrices.data()};
+  ASSERT_TRUE(ApplyStageToScene(*scene, kNoMinimum, 1, matrix_per_material).has_value());
+  const FaceData data = ReadFaceData(*scene);
+  const auto face_place = FindFaceAt(*scene, Axis::kX, {.x = 0.6, .y = 0.55, .z = 0.55});
+  ASSERT_TRUE(face_place.has_value());
+  const double force_of_a = -2e-3 * (100 * 5.625);
+  const double force_of_b = -5e-4 * ((40 * 0.9375) + (30 * -1.875));
+  EXPECT_NEAR(data.force[*face_place], force_of_a + force_of_b, 1e-12);
+  EXPECT_NEAR(force_of_a + force_of_b, -1.115625, 1e-12);
 }
 
 }  // namespace

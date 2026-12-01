@@ -2,8 +2,12 @@
 //
 // Each test builds a scene on a test grid, runs the stage once on the whole grid and compares the face arrays with a
 // quantity that does not come from the stage: conserved totals, a field every face must reproduce, or the angular
-// momentum of the particles. A stage that took the mean of the weights instead of normalising them, added the fitted
-// term with the wrong sign, or left out the mean-offset correction would pass none of the linear-field tests.
+// momentum of the particles. Which test rejects which wrong stage: unnormalised weights (the mean of the weights, or
+// the raw weights) pass both linear-field velocity checks and fail the mass totals of AnyCloud and of the size-step
+// linear test; a fitted term with the wrong sign passes the complete-neighbourhood linear test and AnyCloud, and fails
+// the size-step linear test and the angular momentum test; leaving out the mean-offset correction passes the
+// complete-neighbourhood linear test and the constant-velocity test, and fails AnyCloud (momentum) and the size-step
+// linear test.
 //
 // Sides: the plate of the first test stands at y = 0.4 m on the size-step grid. A particle that carries a plate side
 // must stand where the faces around it carry that side. FindSideOfParticle gives each cloud particle the plate side the
@@ -38,6 +42,7 @@
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/particles/testing/particles_support.h"
+#include "fluidity/transfer/face_sums.h"
 #include "fluidity/transfer/face_value_types.h"
 #include "fluidity/transfer/grid_from_particles.h"
 #include "fluidity/transfer/on_processor_views.h"
@@ -263,6 +268,53 @@ FindSideOfParticle(const StageScene& probe, Vec3 position, contact::PlateSide pr
   return std::nullopt;
 }
 
+// M of design 7: for each axis, the sum over the particles and the faces they reach of the absolute value of the
+// momentum a particle gives a face. It scales the rounding of the momentum totals. Each contribution is made as the
+// stage makes it (ComputeFaceContribution), for the faces on the particle's side.
+std::array<double, 3> ComputeAbsoluteMomentumScale(const StageScene& probe, std::span<const ParticleSpec> specs) {
+  const grid::GridTables tables = probe.test_grid->grid.tables(RunOn::kCpu);
+  const SolidsAtFacesOnProcessor solids = ToSolidsAtFacesOnProcessor(probe.scene_arrays.solids_at_start);
+  std::array<double, 3> scale{};
+  for (const ParticleSpec& spec : specs) {
+    for (std::size_t axis_number = 0; axis_number < 3; ++axis_number) {
+      const auto axis = static_cast<Axis>(axis_number);
+      grid::GridError grid_error = grid::GridError::kNone;
+      const grid::NearbyFaceList face_list = grid::FindNearbyFaces(
+          tables,
+          spec.position,
+          axis,
+          grid::CellBlockIndex{.value = grid::kNoIndex},
+          &grid_error
+      );
+      EXPECT_EQ(grid_error, grid::GridError::kNone);
+      const grid::NearbyFaceMask same_side_mask = FindSameSideFaces(face_list, solids, spec.plate_side);
+      const grid::NearbyFaceWeights face_weights =
+          grid::ComputeNearbyFaceWeights(tables, face_list, spec.position, same_side_mask);
+      const grid::NearbyFaceSums sums = grid::ToNearbyFaceSums(face_weights);
+      for (int position_in_list = 0; position_in_list < face_list.count; ++position_in_list) {
+        const std::uint64_t mask_word = same_side_mask.bits[position_in_list / 64];
+        const bool is_kept = ((mask_word >> static_cast<unsigned>(position_in_list % 64)) & 1U) != 0;
+        if (!is_kept) {
+          continue;
+        }
+        const grid::FaceWeight face_weight =
+            grid::ComputeFaceWeight(tables, face_list.faces[position_in_list], spec.position, face_list.cell, sums);
+        const FaceContribution contribution = ComputeFaceContribution(
+            face_weight,
+            axis,
+            spec.mass,
+            spec.velocity,
+            &spec.fitted_velocity_change,
+            nullptr,
+            0.0
+        );
+        scale[axis_number] += std::abs(contribution.momentum);
+      }
+    }
+  }
+  return scale;
+}
+
 // ---- tests ---------------------------------------------------------------------------------------------------------
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
@@ -309,9 +361,9 @@ TEST(ParticlesToGrid, AnyCloud_ConservesMassAndMomentum) {
   ASSERT_TRUE(result.has_value());
   const FaceData data = ReadFaceData(*scene);
 
-  // Per axis: the face totals equal the particle totals. M is a bound of the sum of the absolute contributions: each
-  // particle gives at most its mass times (its speed along the axis plus the largest fitted term, 3 entries of at most
-  // 1 times an offset of at most 0.3 m).
+  // Per axis: the face totals equal the particle totals. M is design 7's scale: the sum of the absolute values of the
+  // momentum contributions.
+  const std::array<double, 3> momentum_scale = ComputeAbsoluteMomentumScale(*probe, specs);
   std::array<double, 3> mass_totals{};
   std::array<double, 3> momentum_totals{};
   for (const std::size_t place : data.piece_place) {
@@ -321,13 +373,11 @@ TEST(ParticlesToGrid, AnyCloud_ConservesMassAndMomentum) {
   }
   double particle_mass = 0;
   std::array<double, 3> particle_momentum{};
-  std::array<double, 3> momentum_scale{};
   for (const ParticleSpec& spec : specs) {
     particle_mass += spec.mass;
     const std::array<double, 3> velocity = {spec.velocity.x, spec.velocity.y, spec.velocity.z};
     for (std::size_t axis = 0; axis < 3; ++axis) {
       particle_momentum[axis] += spec.mass * velocity[axis];
-      momentum_scale[axis] += spec.mass * (std::abs(velocity[axis]) + 0.9);
     }
   }
   for (std::size_t axis = 0; axis < 3; ++axis) {
@@ -439,11 +489,14 @@ TEST(ParticlesToGrid, LinearFieldParticlesSizedToTheirCell_IsReproduced) {
   }
   ASSERT_EQ(specs.size(), 3584U);
 
-  // At the size step and at the sides of the domain the faces of a particle are not centred on it: the mean offset mu
-  // of the faces of axis a is not 0. A face then receives m n (v_p,a + C_a . (r - mu)), and the sum over the faces is
-  // the particle's momentum only because the offset is centred by mu. The field a + B x is therefore reproduced
-  // when the particle's velocity is the field's value at its weighted mean face position, x_p + mu: the velocity
-  // GridToParticles reads from the field before it subtracts C . mu. Each particle gets that velocity, per axis.
+  // Ruling 20: momentum conservation wins over exact linear reproduction where mu != 0. At the size step and at the
+  // sides of the domain the faces of a particle are not centred on it: the mean offset mu of the faces of axis a is
+  // not 0, and no transfer with masses m n_f can both keep the particle's momentum and give every face the field a + B
+  // x_f (the sum over faces of m n_f x_f is m (x_p + mu)). A particle with the velocity of the field at x_p would leave
+  // the faces off by B mu. A face then receives m n (v_p,a + C_a . (r - mu)), and the sum over the faces is the
+  // particle's momentum only because the offset is centred by mu. The field a + B x is therefore reproduced when the
+  // particle's velocity is the field's value at its weighted mean face position, x_p + mu: the velocity GridToParticles
+  // reads from the field before it subtracts C . mu. Each particle gets that velocity, per axis.
   auto probe_grid = BuildSizeStepGrid(RunOn::kCpu);
   ASSERT_TRUE(probe_grid.has_value());
   const auto probe = BuildStageScene(*std::move(probe_grid), {}, SceneMaterialKind::kPlainLiquid, {});
@@ -471,9 +524,11 @@ TEST(ParticlesToGrid, LinearFieldParticlesSizedToTheirCell_IsReproduced) {
     spec.velocity = {.x = shifted(0).x, .y = shifted(1).y, .z = shifted(2).z};
     const double offset_size = std::abs(sums.axis[0].mean_offset.x) + std::abs(sums.axis[1].mean_offset.y)
         + std::abs(sums.axis[2].mean_offset.z);
-    particle_with_offset_count += offset_size > 1e-6 ? 1 : 0;
+    const bool is_near_size_step = std::abs(spec.position.x - 0.8) <= 0.3;
+    particle_with_offset_count += (offset_size > 1e-6 && is_near_size_step) ? 1 : 0;
   }
-  // The test is not empty: many particles stand where their faces are not centred on them.
+  // The test is not empty: many particles within 0.3 m of the size step at x = 0.8 m, whose faces are in the checked
+  // window, stand where their faces are not centred on them.
   EXPECT_GT(particle_with_offset_count, 100);
 
   const double largest_speed = ComputeLargestSpeed(specs);
