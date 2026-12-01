@@ -577,7 +577,8 @@ sections below are not yet rewritten for it; the transfer plan applies it.
   computes them in the piece: exact for every particle that adds to a face of `blocks` when the piece holds `blocks`,
   its touching border, and the touching border of both (design 11 5.8: in pass 1, stage 3's layer). A112's "carried"
   is not needed there. Pass 2 reports a failure only for a particle whose cell's block is in `blocks`; the sums of the
-  other loaded particles may be wrong and are never read by a face of `blocks`. (Ruling 21, coordinator, owner told,
+  particles of the first touching layer are read by faces of `blocks` and equal the whole grid's; the sums of the
+  particles beyond it may be wrong and are never read by a face of `blocks`. (Ruling 21, coordinator, owner told,
   2026-12-01.)
 - **Gathered where `FindCellAt` puts it.** Each particle is gathered in the range of `FindCellAt` at the exact double
   position its weights use; a particle moved since it was grouped is grouped again first (A112). A cell owns its low
