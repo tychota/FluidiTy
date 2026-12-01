@@ -19,6 +19,7 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
+#include "fluidity/grid/face_search.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/staggered_grid.h"
@@ -27,6 +28,9 @@
 
 namespace fluidity::transfer {
 namespace {
+
+// The reference accepts the radii the face search accepts: a change of one limit must change the other.
+static_assert(kMaxFillSourcesRadius == grid::kMaxFaceSearchRadius);
 
 constexpr double kSmallCellWidth = 0.1;  // m. The cell width of the uniform grid and of the small cells of the step.
 constexpr double kPositionTolerance = 1e-9;  // m. Face centres are within rounding of their plane.
