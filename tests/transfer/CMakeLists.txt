@@ -39,3 +39,27 @@ fluidity_add_test(
   LINKS
   fluidity_transfer_test_support
 )
+
+fluidity_add_test(
+  particles_to_grid_orders_and_failures_functional_test
+  SOURCES
+  particles_to_grid_orders_and_failures.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_transfer_test_support
+)
+
+fluidity_add_test(
+  particles_to_grid_in_batches_functional_test
+  SOURCES
+  particles_to_grid_in_batches.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_transfer_test_support
+)

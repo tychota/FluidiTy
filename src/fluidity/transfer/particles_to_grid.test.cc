@@ -33,6 +33,7 @@
 #include "fluidity/transfer/face_value_types.h"
 #include "fluidity/transfer/grid_from_particles.h"
 #include "fluidity/transfer/material_set.h"
+#include "fluidity/transfer/testing/face_visit_reference.h"
 #include "fluidity/transfer/testing/transfer_scenes.h"
 #include "fluidity/transfer/transfer_arrays.h"
 #include "fluidity/transfer/transfer_buffers.h"
@@ -813,6 +814,297 @@ TEST(ParticlesToGrid, InternalForce_IsTheHandValueOfTwoParticles) {
   const double force_of_b = -5e-4 * ((40 * 0.9375) + (30 * -1.875));
   EXPECT_NEAR(data.force[*face_place], force_of_a + force_of_b, 1e-12);
   EXPECT_NEAR(force_of_a + force_of_b, -1.115625, 1e-12);
+}
+
+// ---- order of failures, and sides ----------------------------------------------------------------------------------
+
+constexpr double kInfinity = std::numeric_limits<double>::infinity();
+
+// The grouped index (position in the arrays of material 0) of the particle with `particle_id`, or nullopt.
+std::optional<std::size_t> FindGroupedIndexOfId(const StageScene& scene, std::uint64_t particle_id) {
+  const auto fields =
+      particles::BuildFieldsToRead(scene.scene_particles.particles_try, 0, scene.test_grid->grid.all_blocks());
+  if (!fields.has_value()) {
+    return std::nullopt;
+  }
+  for (std::size_t index = 0; index < fields->particle_count; ++index) {
+    if (fields->id[index] == particle_id) {
+      return index;
+    }
+  }
+  return std::nullopt;
+}
+
+// `count` specs of material 0 (ids 1..count), 1 kg each, in cells of the block with cells 4..7 on x, and of the block
+// below it on y, far from the particles a test places by hand. The spec of id n stands at x 0.05 + 0.1 (n mod 12),
+// y 0.15, z 0.15.
+std::vector<ParticleSpec> BuildFillerSpecs(std::size_t count) {
+  std::vector<ParticleSpec> specs;
+  for (std::size_t index = 0; index < count; ++index) {
+    ParticleSpec spec;
+    spec.position = {.x = 0.05 + (0.1 * static_cast<double>((index + 1) % 12)), .y = 0.15, .z = 0.15};
+    spec.mass = 1.0;
+    spec.velocity = {.x = 1.0, .y = 0.0, .z = 0.0};
+    specs.push_back(spec);
+  }
+  return specs;
+}
+
+// Eighteen particles of two materials (ids 1 to 14 of material 0, 15 to 18 of material 1) on the uniform grid. The
+// particle of id 12 stands in cell place 0 of the cell block with cells 4..7 on each axis and the particle of id 5 in
+// place 40 of it, so id 12 comes before id 5 in grouped order. Both are bad when a test writes a velocity to them.
+std::optional<StageScene> BuildTwoBadParticleScene() {
+  std::vector<ParticleSpec> specs = BuildFillerSpecs(18);
+  for (std::size_t index = 14; index < 18; ++index) {
+    specs[index].material_index = 1;
+  }
+  specs[11].position = {.x = 0.45, .y = 0.45, .z = 0.45};
+  specs[4].position = {.x = 0.45, .y = 0.65, .z = 0.65};
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  if (!uniform.has_value()) {
+    return std::nullopt;
+  }
+  const std::array<SceneMaterialKind, 2> kinds = {
+      SceneMaterialKind::kLiquidWithPlateSide,
+      SceneMaterialKind::kLiquidWithPlateSide,
+  };
+  return BuildStageScene(*std::move(uniform), specs, kinds, {});
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ParticlesToGrid, NonFiniteVelocity_IsBadInputForLowestId) {
+  auto scene = BuildTwoBadParticleScene();
+  ASSERT_TRUE(scene.has_value());
+  const std::optional<std::size_t> index_of_5 = FindGroupedIndexOfId(*scene, 5);
+  const std::optional<std::size_t> index_of_12 = FindGroupedIndexOfId(*scene, 12);
+  ASSERT_TRUE(index_of_5.has_value());
+  ASSERT_TRUE(index_of_12.has_value());
+  ASSERT_LT(*index_of_12, *index_of_5);  // A report of the first bad particle in grouped order would name id 12.
+  for (const std::uint64_t particle_id : {std::uint64_t{5}, std::uint64_t{12}}) {
+    ASSERT_TRUE(ApplyVelocityToParticle(
+                    scene->scene_particles,
+                    scene->test_grid->grid,
+                    particle_id,
+                    {.x = kInfinity, .y = 0.0, .z = 0.0}
+    )
+                    .has_value());
+  }
+  const auto result = ApplyStageToScene(*scene, kNoMinimum);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, TransferError::kBadInput);
+  EXPECT_EQ(result.error().particle_id, 5U);
+  EXPECT_EQ(result.error().magnitude, kInfinity);
+  EXPECT_EQ(scene->scene_arrays.grid_from_particles.step_try, 0U);
+}
+
+// Ids 9 and 4 carry a plate side that no face carries (no solid: every face holds {0, kNoPlate}), so neither has a
+// same-side face. Id 9 stands in an earlier cell place than id 4. The lowest id is reported, with the axis X, the first
+// axis the particle sums look at.
+TEST(ParticlesToGrid, NoSameSideFace_IsReportedForLowestId) {
+  std::vector<ParticleSpec> specs = BuildFillerSpecs(12);
+  specs[8].position = {.x = 0.45, .y = 0.65, .z = 0.45};  // Id 9, cell place 8 of its block.
+  specs[3].position = {.x = 0.45, .y = 0.75, .z = 0.65};  // Id 4, cell place 44 of its block.
+  specs[8].plate_side = kAgainstPlate;
+  specs[3].plate_side = kAgainstPlate;
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  const std::array<SceneMaterialKind, 1> kinds = {SceneMaterialKind::kLiquidWithPlateSide};
+  auto scene = BuildStageScene(*std::move(uniform), specs, kinds, {});
+  ASSERT_TRUE(scene.has_value());
+  const std::optional<std::size_t> index_of_4 = FindGroupedIndexOfId(*scene, 4);
+  const std::optional<std::size_t> index_of_9 = FindGroupedIndexOfId(*scene, 9);
+  ASSERT_TRUE(index_of_4.has_value());
+  ASSERT_TRUE(index_of_9.has_value());
+  ASSERT_LT(*index_of_9, *index_of_4);
+  const auto result = ApplyStageToScene(*scene, kNoMinimum);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, TransferError::kNoFaceOnSameSide);
+  EXPECT_EQ(result.error().particle_id, 4U);
+  EXPECT_EQ(result.error().axis, Axis::kX);
+  EXPECT_EQ(scene->scene_arrays.grid_from_particles.step_try, 0U);
+}
+
+// The side a face carries in the three-sides test, by the height of its centre: below 0.52 m no plate, from 0.52 to
+// 0.68 m the plate kPlateId against its normal, from 0.68 m a plate 9 along its normal. The thresholds sit between the
+// face centres (multiples of 0.05 m), so no rounding decides a face.
+contact::PlateSide FindSideByHeight(Vec3 face_position, Axis /*axis*/) {
+  constexpr contact::PlateSide kOtherPlateAlong = {.plate_id = 9, .side = contact::SolidSide::kAlongNormal};
+  if (face_position.z < 0.52) {
+    return {};
+  }
+  return face_position.z < 0.68 ? kAgainstPlate : kOtherPlateAlong;
+}
+
+// Ids 28, 29 and 30 stand in cells of one block at heights 0.49, 0.56 and 0.69 m, on three different plate sides, each
+// with faces of its own side around it. The faces in the middle height are reached by all three, so a third side
+// reaches them. The failure names the lowest such face, and the particle that brings the third side (id 30, the last
+// of the three in the visit).
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ParticlesToGrid, ThreeSides_IsTooManySidesAtFace) {
+  std::vector<ParticleSpec> specs = BuildFillerSpecs(30);
+  specs[27].position = {.x = 0.55, .y = 0.55, .z = 0.49};
+  specs[28].position = {.x = 0.55, .y = 0.55, .z = 0.56};
+  specs[28].plate_side = kAgainstPlate;
+  specs[29].position = {.x = 0.55, .y = 0.55, .z = 0.69};
+  specs[29].plate_side = {.plate_id = 9, .side = contact::SolidSide::kAlongNormal};
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  const std::array<SceneMaterialKind, 1> kinds = {SceneMaterialKind::kLiquidWithPlateSide};
+  auto scene = BuildStageScene(*std::move(uniform), specs, kinds, {});
+  ASSERT_TRUE(scene.has_value());
+  ASSERT_TRUE(
+      ApplySolidsAtFacesByFunction(scene->scene_arrays.solids_at_start, scene->test_grid->grid, 0.0, FindSideByHeight)
+          .has_value()
+  );
+  const auto result = ApplyStageToScene(*scene, kNoMinimum);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, TransferError::kTooManySidesAtFace);
+  EXPECT_EQ(result.error().particle_id, 30U);
+
+  // The lowest face reached by the three particles is the one reported. The reference lists every particle that
+  // reaches a face, whatever its side.
+  const grid::GridTables tables = scene->test_grid->grid.tables(RunOn::kCpu);
+  const std::array<ReferenceParticle, 3> three = {
+      ReferenceParticle{.id = 28, .position = specs[27].position},
+      ReferenceParticle{.id = 29, .position = specs[28].position},
+      ReferenceParticle{.id = 30, .position = specs[29].position},
+  };
+  std::optional<std::uint32_t> lowest_face_reached_by_three;
+  const std::size_t place_count = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < place_count && !lowest_face_reached_by_three.has_value(); ++place) {
+    if (tables.face_piece_kinds[place] == grid::FacePieceKind::kNotAPiece) {
+      continue;
+    }
+    const grid::FacePlaceIndex face = {.value = static_cast<std::uint32_t>(place)};
+    const FaceVisit visit = BuildFaceVisitReference(tables, three, face, FaceSidesAtPlaces{});
+    if (visit.id.size() == three.size()) {
+      lowest_face_reached_by_three = face.value;
+    }
+  }
+  ASSERT_TRUE(lowest_face_reached_by_three.has_value());
+  EXPECT_EQ(result.error().face.value, *lowest_face_reached_by_three);
+  EXPECT_EQ(result.error().axis, grid::ToAxis(result.error().face));
+}
+
+TEST(ParticlesToGrid, ParticleMovedOneUlp_IsParticlesNotGrouped) {
+  const std::array<ParticleSpec, 3> specs = {
+      ParticleSpec{.position = {.x = 0.55, .y = 0.55, .z = 0.55}, .mass = 1.0},
+      {.position = {.x = 0.57, .y = 0.55, .z = 0.55}, .mass = 1.0},
+      {.position = {.x = 0.35, .y = 0.55, .z = 0.55}, .mass = 1.0},
+  };
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  const std::array<SceneMaterialKind, 1> kinds = {SceneMaterialKind::kPlainLiquid};
+  auto scene = BuildStageScene(*std::move(uniform), specs, kinds, {});
+  ASSERT_TRUE(scene.has_value());
+  ASSERT_TRUE(ApplyStageToScene(*scene, kNoMinimum).has_value());
+  const double moved_x = std::nextafter(0.57, kInfinity);
+  ASSERT_NE(moved_x, 0.57);
+  ASSERT_TRUE(
+      ApplyPositionToParticle(scene->scene_particles, scene->test_grid->grid, 2, {.x = moved_x, .y = 0.55, .z = 0.55})
+          .has_value()
+  );
+  const auto result = ApplyStageToScene(*scene, kNoMinimum);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, TransferError::kParticlesNotGrouped);
+  EXPECT_EQ(result.error().particle_id, 2U);
+}
+
+// A position set after the grouping is never accepted: +infinity moved the particle out of its group, a NaN passes the
+// comparison of the grouping check (NaN is not above the limit) and is stopped by the explicit finite check.
+TEST(ParticlesToGrid, NonFinitePositionAfterGrouping_IsNeverAccepted) {
+  const std::array<ParticleSpec, 2> specs = {
+      ParticleSpec{.position = {.x = 0.55, .y = 0.55, .z = 0.55}, .mass = 1.0},
+      {.position = {.x = 0.57, .y = 0.55, .z = 0.55}, .mass = 1.0},
+  };
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  const std::array<SceneMaterialKind, 1> kinds = {SceneMaterialKind::kPlainLiquid};
+  auto scene = BuildStageScene(*std::move(uniform), specs, kinds, {});
+  ASSERT_TRUE(scene.has_value());
+  ASSERT_TRUE(
+      ApplyPositionToParticle(scene->scene_particles, scene->test_grid->grid, 2, {.x = kInfinity, .y = 0.55, .z = 0.55})
+          .has_value()
+  );
+  const auto infinite = ApplyStageToScene(*scene, kNoMinimum);
+  ASSERT_FALSE(infinite.has_value());
+  EXPECT_EQ(infinite.error().error, TransferError::kParticlesNotGrouped);
+  EXPECT_EQ(infinite.error().particle_id, 2U);
+  ASSERT_TRUE(ApplyPositionToParticle(
+                  scene->scene_particles,
+                  scene->test_grid->grid,
+                  2,
+                  {.x = std::numeric_limits<double>::quiet_NaN(), .y = 0.55, .z = 0.55}
+  )
+                  .has_value());
+  const auto not_a_number = ApplyStageToScene(*scene, kNoMinimum);
+  ASSERT_FALSE(not_a_number.has_value());
+  EXPECT_EQ(not_a_number.error().error, TransferError::kBadInput);
+  EXPECT_EQ(not_a_number.error().particle_id, 2U);
+}
+
+// The side a face carries in the null-side test: faces with their centre at x of 0.7 m or more carry the plate kPlateId
+// along its normal, the others no plate.
+contact::PlateSide FindSideBeyondSeven(Vec3 face_position, Axis /*axis*/) {
+  return face_position.x >= 0.7 - 1e-9
+      ? contact::PlateSide{.plate_id = kPlateId, .side = contact::SolidSide::kAlongNormal}
+      : contact::PlateSide{};
+}
+
+// Particles of a material with no plate_side array read as {0, kNoPlate}: they add to the faces that carry no plate and
+// stay out of the faces beyond 0.7 m that carry one. The same particles with an explicit {0, kNoPlate} give the same
+// output field for field. A null read as "any side" would put mass on the faces at 0.7 m and beyond.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ParticlesToGrid, NullPlateSide_ReadsAsNoPlate) {
+  std::vector<ParticleSpec> specs;
+  const std::array<double, 8> xs = {0.5, 0.52, 0.54, 0.56, 0.58, 0.6, 0.61, 0.62};
+  for (std::size_t index = 0; index < xs.size(); ++index) {
+    ParticleSpec spec;
+    spec.position = {.x = xs[index], .y = 0.5 + (0.01 * static_cast<double>(index)), .z = 0.55};
+    spec.mass = 1.0 + static_cast<double>(index);
+    spec.velocity = {.x = 1.0 + static_cast<double>(index), .y = -2.0, .z = 0.5};
+    specs.push_back(spec);
+  }
+  std::vector<std::vector<std::uint64_t>> words;
+  for (const SceneMaterialKind kind : {SceneMaterialKind::kPlainLiquid, SceneMaterialKind::kLiquidWithPlateSide}) {
+    auto uniform = BuildUniformGrid(RunOn::kCpu);
+    ASSERT_TRUE(uniform.has_value());
+    const std::array<SceneMaterialKind, 1> kinds = {kind};
+    auto scene = BuildStageScene(*std::move(uniform), specs, kinds, {});
+    ASSERT_TRUE(scene.has_value());
+    ASSERT_TRUE(ApplySolidsAtFacesByFunction(
+                    scene->scene_arrays.solids_at_start,
+                    scene->test_grid->grid,
+                    0.0,
+                    FindSideBeyondSeven
+    )
+                    .has_value());
+    const auto result = ApplyStageToScene(*scene, kNoMinimum);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_GT(result->face_count_from_particles, 0U);
+    const FaceData data = ReadFaceData(*scene);
+    const grid::GridTables tables = scene->test_grid->grid.tables(RunOn::kCpu);
+    double mass_beyond_seven = 0;
+    double mass_elsewhere = 0;
+    for (std::size_t place = 0; place < data.mass.size(); ++place) {
+      if (data.piece_kind[place] == grid::FacePieceKind::kNotAPiece) {
+        continue;
+      }
+      const Vec3 centre = grid::ComputeFacePosition(tables, {.value = static_cast<std::uint32_t>(place)});
+      const bool is_beyond_seven = centre.x >= 0.7 - 1e-9;
+      (is_beyond_seven ? mass_beyond_seven : mass_elsewhere) += data.mass[place] + data.weight_sum[place];
+    }
+    EXPECT_EQ(mass_beyond_seven, 0.0);
+    EXPECT_GT(mass_elsewhere, 0.0);
+    words.push_back(ToFieldWords(
+        scene->test_grid->grid,
+        scene->test_grid->grid.all_blocks(),
+        scene->scene_arrays.grid_from_particles
+    ));
+  }
+  ASSERT_EQ(words.size(), 2U);
+  EXPECT_FALSE(words[0].empty());
+  EXPECT_EQ(words[0], words[1]);
 }
 
 }  // namespace
