@@ -17,6 +17,18 @@ target_compile_definitions(
 )
 
 fluidity_add_test(
+  transfer_formulas_main_comparison_functional_test
+  SOURCES
+  formulas_main_comparison.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_transfer_test_support
+)
+
+fluidity_add_test(
   face_sums_against_visit_reference_functional_test
   SOURCES
   face_sums_against_visit_reference.test.cc
