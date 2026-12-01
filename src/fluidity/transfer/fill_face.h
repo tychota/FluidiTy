@@ -162,11 +162,21 @@ FindSolidAtFace(const SolidsAtFacesOnProcessor& solids, grid::FacePlaceIndex fac
   return no_solid;
 }
 
+// Says whether the face piece `face` is of a block whose size level is within one of the target's. Only such a face
+// has an offset ComputeOffsetInCellWidths can give, and only such a face is a source of the fill (design 5.4).
+FLUIDITY_CPU_AND_GPU inline bool
+ComputeIsFaceWithinOneSizeLevel(const grid::GridTables& tables, const FillTarget& target, grid::FacePlaceIndex face) {
+  const auto face_size_level = static_cast<int>(grid::ToSizeLevel(tables, grid::ToCellBlockIndex(face)));
+  const int size_level_difference = face_size_level - target.size_level;
+  return size_level_difference >= -1 && size_level_difference <= 1;
+}
+
 // Gives the offset of the face piece `face` from the target, in widths of the target's cell, exactly.
 //
 // Method: the difference of the two centres in quarter widths, over 4. Each centre is an integer below 2^23, so the
 //   difference and the quotient are exact doubles.
-// Requires: `face` is a place of a block of the target's size level, or one size level bigger or smaller.
+// Requires: `face` is a place of a block of the target's size level, or one size level bigger or smaller
+//   (ComputeIsFaceWithinOneSizeLevel).
 FLUIDITY_CPU_AND_GPU inline Vec3
 ComputeOffsetInCellWidths(const grid::GridTables& tables, const FillTarget& target, grid::FacePlaceIndex face) {
   const grid::QuarterWidthPoint face_centre = grid::ComputeFaceCenterInQuarterWidths(tables, face, target.size_level);
@@ -201,9 +211,12 @@ FLUIDITY_CPU_AND_GPU inline int ComputeQuarterOfOffset(Vec3 offset_in_cell_width
 // from: of the face pieces of that axis on the sides of the filled face's two cells, the one whose centre is nearest to
 // the target in that quarter, the lowest place among equals. A quarter with no such face piece gets kNoIndex.
 //
-// Why four: a search reaches at most 4 cell widths from its start. A source face and a start in one quarter have
-// offsets of one sign on both quarter axes, so when the source is within 4 of the target the two are less than 4 apart
-// on those axes, and one start sees them all. A single start would miss the sources on the far side of it.
+// Why four: a search reaches at most 4 cell widths from its start. When a start and a source face in one quarter are
+// both of the target's size level, their offsets have one sign on both quarter axes, so when the source is within 4 of
+// the target the two are less than 4 apart on those axes, and one start sees them all. A single start would miss the
+// sources on the far side of it. Known gap at size steps (Task 19 check, I1): a start of another size level reads its
+// radius in widths of its own level, and finds only the faces within one size level of its own, so it can miss sources
+// that a search from the filled face would find.
 FLUIDITY_CPU_AND_GPU inline SearchStarts FindQuarterStarts(
     const grid::GridTables& tables,
     const FillTarget& target,
@@ -223,6 +236,9 @@ FLUIDITY_CPU_AND_GPU inline SearchStarts FindQuarterStarts(
     for (int piece_number = 0; piece_number < pieces.count; ++piece_number) {
       const grid::FacePlaceIndex candidate = pieces.faces[piece_number];
       if (grid::ToAxis(candidate) != searched_axis || !ComputeIsFacePlaceUsable(tables, candidate)) {
+        continue;
+      }
+      if (!ComputeIsFaceWithinOneSizeLevel(tables, target, candidate)) {
         continue;
       }
       const Vec3 candidate_offset = ComputeOffsetInCellWidths(tables, target, candidate);
@@ -265,9 +281,12 @@ struct FitSources {
 // Adds to `fit_sources` every source face of one search start that lies strictly within `radius_in_cell_widths` of the
 // target and, for starts split by quarter, in the start's quarter.
 //
-// Method: walks a face search from `start_face` out to the radius plus the start's offset from the target, streams the
-//   kept source faces into the fit in the search's ascending place order (ApplyFitSource), and keeps the nearest one by
-//   centre distance, the lowest face place index among equals (compared here, not left to the search order).
+// Method: walks a face search from `start_face` out to the radius plus the start's largest offset part from the target
+//   (both counted in widths of the target's size level; for a start of another size level the search reads that
+//   number in widths of the start's own level, a known gap at size steps), skips a source face of a size level more
+//   than one from the target's before its offset is computed, streams the kept source faces into the fit in the
+//   search's ascending place order (ApplyFitSource), and keeps the nearest one by centre distance, the lowest face
+//   place index among equals (compared here, not left to the search order).
 // Requires: `start_face` is a face piece of the grid.
 FLUIDITY_CPU_AND_GPU inline void ApplySourcesOfStart(
     const grid::GridTables& tables,
@@ -287,6 +306,9 @@ FLUIDITY_CPU_AND_GPU inline void ApplySourcesOfStart(
   for (grid::FacePlaceIndex source = grid::FindNextFace(tables, &search); source.value != grid::kNoIndex;
        source = grid::FindNextFace(tables, &search)) {
     if (!ComputeIsSourceOnSide(snapshot, target.was_solved, target.side, source.value)) {
+      continue;
+    }
+    if (!ComputeIsFaceWithinOneSizeLevel(tables, target, source)) {
       continue;
     }
     const Vec3 offset_in_cell_widths = ComputeOffsetInCellWidths(tables, target, source);
@@ -319,7 +341,8 @@ FLUIDITY_CPU_AND_GPU inline void ApplySourcesOfStart(
 //   no radius has full rank, copies the nearest source face of the largest radius, or else the solid's velocity along
 //   the axis, or else finds nothing.
 //   Own axis: the one start is the filled face itself, so the search is exact. Another axis: the four quarter starts
-//   (FindQuarterStarts) see every source face within the radius, 4 included.
+//   (FindQuarterStarts) see every source face within the radius, 4 included, when all are of the target's size level.
+//   At size steps they can miss some (the known gap, Task 19 check, I1).
 // Requires: `starts` is from FindQuarterStarts or has the filled face at entry 0 and kNoIndex elsewhere; a start is a
 //   face piece of the grid or kNoIndex, which runs no search.
 FLUIDITY_CPU_AND_GPU inline AxisFill ComputeAxisFill(

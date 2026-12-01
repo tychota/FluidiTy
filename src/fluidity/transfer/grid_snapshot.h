@@ -95,9 +95,10 @@ struct SaveGridInputs {
 //   `inputs.blocks`, in ascending face place index, one entry of `filled` for each side in its sides_reaching, in that
 //   order: the face's own velocity with kind kNotNeeded when the side reads it (ComputeFilledVelocity), else the fill
 //   (ComputeFill: a fit over source faces within 2, 3 or 4 cell widths, the nearest source face, or the solid's
-//   velocity, with the motion through an oblique solid taken off). An entry past the sides is the empty value. Places
-//   that hold no face piece get velocity 0, kNoValue, is_source 0, the empty side, outside_solid 1 and empty entries.
-//   filled_from_solved is not touched.
+//   velocity, with the motion through an oblique solid taken off). An entry past the sides is the empty value. In
+//   the blocks of `inputs.blocks`, places that hold no face piece get empty entries. The entries of `filled` for
+//   blocks outside `inputs.blocks` are not written. Places that hold no face piece get velocity 0, kNoValue,
+//   is_source 0, the empty side and outside_solid 1. filled_from_solved is not touched.
 // Order of failures: by step, then by lowest face place index (step 3). The processor check (kRunOnCallFailed) comes
 //   before step 1. Step 1 checks, in this order: the material mask, the range, the time of `before_forces`
 //   (kBeforeForces), the step try of `grid_from_particles` (not 0), its material set against the mask, then the grid
@@ -107,9 +108,9 @@ struct SaveGridInputs {
 //   normal reaching the face at x = 0.6 m: that face's entry for the side holds the fit of the faces at x = 0.5 m and
 //   0.4 m on that side, kind kFitted, and a face at x = 0.5 m read directly holds its own velocity, kind kNotNeeded.
 // Requires: `inputs.grid` and `before_forces` are on the CPU; the arrays of `inputs.solids`,
-// `inputs.grid_from_particles`
-//   and `before_forces` are bound to `inputs.grid`; the caller does not change them during the call; the arrays of the
-//   border blocks of `inputs.grid` hold the values of the whole grid when `inputs.grid` is a grid piece.
+//   `inputs.grid_from_particles` and `before_forces` are bound to `inputs.grid`; the caller does not change them during
+//   the call; the arrays of the border blocks of `inputs.grid` hold the values of the whole grid when `inputs.grid` is
+//   a grid piece.
 // Fails: kBadInput            material_is_counted is not one entry of 0 or 1 with at least one 1 (magnitude = the
 //                             material index at fault or the length), `blocks` reaches past the grid's blocks, or
 //                             before_forces.time is not kBeforeForces

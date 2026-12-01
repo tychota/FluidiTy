@@ -10,8 +10,9 @@
 //   blocks, chosen by position around its block, and stores where the walk is, not a list.
 //   Readers. All are total: FindCellsNearFace, BuildFaceSearch and FindNextFace give a defined answer for any face
 //   index, kNoIndex included (count 0, a search of no block, kNoIndex), when every block index entry of the tables
-//   is kNoIndex or below block_count, as in every built grid. The other functions are for this header's own
-//   functions only, and their Requires lines say what they need.
+//   is kNoIndex or below block_count, as in every built grid. ComputeFaceCenterInQuarterWidths is public too
+//   (transfer/fill_face.h reads it); the other functions are for this header's own functions only. The Requires
+//   lines say what each needs.
 //
 // Words:
 //   touching cell   an active cell that shares a side, an edge or a corner with a given cell
@@ -27,7 +28,8 @@
 //          (grid/touching_cells.h), GridTables, FindCellLow, FindCellHigh, FindCellBlock, ToSizeLevel, ToAxis,
 //          ComputeHighPlaceCoord, ApplyAscendingInsert (grid/grid_tables.h), the id types and constants
 //          (grid/grid_ids.h)
-// Used by: the particle stages that look for nearby faces, nearby_face_weights.h, and the tests of the grid
+// Used by: the particle stages that look for nearby faces, nearby_face_weights.h, transfer/fill_face.h, and the tests
+//          of the grid
 // Read:    docs/method-paper/fluidity-method.typ <sec-nearby-faces>, <sec-face-search>
 
 #pragma once

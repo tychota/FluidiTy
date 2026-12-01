@@ -20,12 +20,14 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
+#include "fluidity/grid/face_search.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/particles/testing/particles_support.h"
 #include "fluidity/transfer/face_value_types.h"
 #include "fluidity/transfer/fill_face.h"
 #include "fluidity/transfer/filled_velocity.h"
@@ -386,6 +388,157 @@ TEST(SaveGridBeforeForces, ObliqueSolid_OtherAxisSourcesAtFourWidths_AreUsed) {
     EXPECT_EQ(entry.kind, FillKind::kFitted) << plane_offset_x;
     EXPECT_NEAR(entry.velocity, -1.76, 1e-12) << plane_offset_x;
   }
+}
+
+// Adds to `cells` the cells of size level `size_level` whose coordinates are within `first..last` on each axis, but
+// not those whose coordinates are within `hole_first..hole_last` on each axis.
+void ApplyCellsOfBoxWithHole(
+    grid::SizeLevel size_level,
+    int first,
+    int last,
+    int hole_first,
+    int hole_last,
+    std::vector<grid::CellId>& cells
+) {
+  for (int z = first; z <= last; ++z) {
+    for (int y = first; y <= last; ++y) {
+      for (int x = first; x <= last; ++x) {
+        const bool is_in_hole =
+            x >= hole_first && x <= hole_last && y >= hole_first && y <= hole_last && z >= hole_first && z <= hole_last;
+        if (!is_in_hole) {
+          cells.push_back(grid::ToCellId(size_level, {.x = x, .y = y, .z = z}));
+        }
+      }
+    }
+  }
+}
+
+// Builds a grid of 3 size levels and two size steps, biggest cells 0.4 m wide, origin {0,0,0}: the size-level-0 cells
+// 0..3 on each axis but the split cells 1..2, the size-level-1 cells 2..5 but the split cells 3..4, and the
+// size-level-2 cells 6..9 (0.1 m wide, x, y and z in [0.6, 1.0) m).
+std::expected<grid::TestGrid, grid::GridFailure> BuildTwoSizeStepGrid() {
+  const grid::GridFrame frame{.origin = {.x = 0, .y = 0, .z = 0}, .biggest_cell_width = 0.4, .size_level_count = 3};
+  std::vector<grid::CellId> cells;
+  ApplyCellsOfBoxWithHole(grid::SizeLevel{0}, 0, 3, 1, 2, cells);
+  ApplyCellsOfBoxWithHole(grid::SizeLevel{1}, 2, 5, 3, 4, cells);
+  ApplyCellsOfBoxWithHole(grid::SizeLevel{2}, 6, 9, 10, 9, cells);
+  const grid::GridInputs inputs{.frame = frame, .active_cells = cells, .version = {.value = 1}};
+  return grid::BuildTestGrid(inputs, {.max_cell_blocks = particles::kTestGridCellBlocks, .run_on = RunOn::kCpu});
+}
+
+// A search from a start of size level l + 1 meets face pieces of size level l + 2. They are not sources of a fill of
+// size level l, and their offsets cannot be read at l (a shift of -1): only faces within one size level of the filled
+// face's count.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(SaveGridBeforeForces, StartOfOtherSizeLevel_NeverReachesFacesTwoSizeLevelsAway) {
+  auto step_grid = BuildTwoSizeStepGrid();
+  ASSERT_TRUE(step_grid.has_value());
+  auto scene = BuildSnapshotScene(*std::move(step_grid), {}, [](Vec3, Axis) {
+    return 1.0;
+  });
+  ASSERT_TRUE(scene.has_value());
+  // The target: the size-level-0 X face at x = 0.4 m beside two size-level-0 cells. The start: the size-level-1 X face
+  // at x = 0.4 m, y and z = 0.5 m, one size level bigger. Only the size-level-2 faces hold values.
+  const std::optional<std::uint32_t> target_place = FindFaceAt(*scene, Axis::kX, {.x = 0.4, .y = 0.2, .z = 0.2});
+  const std::optional<std::uint32_t> start_place = FindFaceAt(*scene, Axis::kX, {.x = 0.4, .y = 0.5, .z = 0.5});
+  ASSERT_TRUE(target_place.has_value());
+  ASSERT_TRUE(start_place.has_value());
+  const grid::GridTables tables = scene->test_grid->grid.tables(RunOn::kCpu);
+  FaceEdits edits = ReadFaceEdits(*scene);
+  std::size_t two_levels_away_count = 0;
+  for (std::uint32_t place = 0; place < edits.value_kind.size(); ++place) {
+    const grid::FacePlaceIndex face = {.value = place};
+    if (tables.face_piece_kinds[place] == grid::FacePieceKind::kNotAPiece) {
+      continue;
+    }
+    const auto size_level = static_cast<int>(grid::ToSizeLevel(tables, grid::ToCellBlockIndex(face)));
+    const bool is_size_level_2 = size_level == 2;
+    edits.value_kind[place] = is_size_level_2 ? FaceValueKind::kFromParticles : FaceValueKind::kNoValue;
+    edits.sides_reaching[place] = SidesAtFace{};
+    two_levels_away_count += is_size_level_2 && grid::ToAxis(face) == Axis::kX ? 1 : 0;
+  }
+  ASSERT_GT(two_levels_away_count, 0U);
+  WriteFaceEdits(edits, *scene);
+  ASSERT_TRUE(ApplyStageToBlockOf(*scene, *target_place).has_value());
+
+  const GridSnapshotOnProcessor snapshot = ToGridSnapshotOnProcessor(scene->scene_arrays.before_forces);
+  const detail::FillTarget target = {
+      .centre = grid::ComputeFaceCenterInQuarterWidths(tables, {.value = *target_place}, 0),
+      .size_level = 0,
+      .side = kNoSide,
+      .was_solved = nullptr,
+  };
+  EXPECT_TRUE(detail::ComputeIsFaceWithinOneSizeLevel(tables, target, {.value = *start_place}));
+  detail::SearchStarts starts;
+  starts.faces[0] = {.value = *start_place};
+  detail::FitSources fit_sources;
+  detail::ApplySourcesOfStart(tables, snapshot, target, starts, {.value = *start_place}, 2.0, fit_sources);
+  EXPECT_FALSE(fit_sources.has_nearest_source);
+
+  // The other direction: a size-level-2 target never takes a size-level-0 face.
+  const detail::FillTarget finest_target = {.centre = {}, .size_level = 2, .side = kNoSide, .was_solved = nullptr};
+  EXPECT_FALSE(detail::ComputeIsFaceWithinOneSizeLevel(tables, finest_target, {.value = *target_place}));
+  const std::optional<std::uint32_t> finest_place = FindFaceAt(*scene, Axis::kX, {.x = 0.6, .y = 0.65, .z = 0.65});
+  ASSERT_TRUE(finest_place.has_value());
+  EXPECT_FALSE(detail::ComputeIsFaceWithinOneSizeLevel(tables, target, {.value = *finest_place}));
+}
+
+// Known gap at size steps, waiting for an owner decision (Task 19 check, I1): a face search around a given centre and
+// size level in the grid, or the approximation recorded in design 5.4. The X face at x = 0.6 m beside an oblique
+// floor, the size-level-0 cell above its cell_high split into 8 size-level-1 cells, and the only Z source at
+// (0.85, 0.55, 0.4) m, offset (+2.5, 0, +0.5) widths: the exact fit gives Z one source at radii 3 and 4, so Z copies
+// it, 5, and the value is 1 - 0.6 x (0.6 + 0.8 x 5) = -1.76. The quarter start of size level 1 reads its radius in
+// widths of its own level, misses the source and the value is 0.64.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(SaveGridBeforeForces, DISABLED_ObliqueSolid_SizeStepOtherAxisSource_IsUsed) {
+  const std::array<contact::Solid, 1> solids = {ObliqueFloor()};
+  const grid::GridFrame frame{.origin = {.x = 0, .y = 0, .z = 0}, .biggest_cell_width = 0.1, .size_level_count = 2};
+  std::vector<grid::CellId> cells;
+  for (int z = 0; z <= 11; ++z) {
+    for (int y = 0; y <= 11; ++y) {
+      for (int x = 0; x <= 11; ++x) {
+        const bool is_split = x == 6 && y == 5 && z == 4;
+        if (!is_split) {
+          cells.push_back(grid::ToCellId(grid::SizeLevel{0}, {.x = x, .y = y, .z = z}));
+        }
+      }
+    }
+  }
+  for (int z = 8; z <= 9; ++z) {
+    for (int y = 10; y <= 11; ++y) {
+      for (int x = 12; x <= 13; ++x) {
+        cells.push_back(grid::ToCellId(grid::SizeLevel{1}, {.x = x, .y = y, .z = z}));
+      }
+    }
+  }
+  const grid::GridInputs inputs{.frame = frame, .active_cells = cells, .version = {.value = 1}};
+  auto step_grid =
+      grid::BuildTestGrid(inputs, {.max_cell_blocks = particles::kTestGridCellBlocks, .run_on = RunOn::kCpu});
+  ASSERT_TRUE(step_grid.has_value());
+  const auto field = [](Vec3, Axis axis) {
+    return axis == Axis::kX ? 1.0 : 5.0;
+  };
+  auto scene = BuildSnapshotScene(*std::move(step_grid), solids, field);
+  ASSERT_TRUE(scene.has_value());
+  const std::optional<std::uint32_t> face = FindFaceAt(*scene, Axis::kX, {.x = 0.6, .y = 0.55, .z = 0.35});
+  const std::optional<std::uint32_t> only_source = FindFaceAt(*scene, Axis::kZ, {.x = 0.85, .y = 0.55, .z = 0.4});
+  ASSERT_TRUE(face.has_value());
+  ASSERT_TRUE(only_source.has_value());
+  FaceEdits edits = ReadFaceEdits(*scene);
+  const grid::GridTables tables = scene->test_grid->grid.tables(RunOn::kCpu);
+  for (std::uint32_t place = 0; place < edits.value_kind.size(); ++place) {
+    const grid::FacePlaceIndex candidate = {.value = place};
+    if (tables.face_piece_kinds[place] != grid::FacePieceKind::kNotAPiece && grid::ToAxis(candidate) == Axis::kZ) {
+      edits.value_kind[place] = place == *only_source ? FaceValueKind::kFromParticles : FaceValueKind::kNoValue;
+    }
+  }
+  edits.value_kind[*face] = FaceValueKind::kNoValue;
+  edits.sides_reaching[*face] = ToOneSide(kNoSide);
+  WriteFaceEdits(edits, *scene);
+  ASSERT_TRUE(ApplyStageToBlockOf(*scene, *face).has_value());
+  const FilledVelocity entry = ReadFilledAt(*scene, *face).at_side[0];
+  EXPECT_EQ(entry.kind, FillKind::kFitted);
+  EXPECT_NEAR(entry.velocity, -1.76, 1e-12);
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.

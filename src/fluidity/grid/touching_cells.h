@@ -28,7 +28,7 @@
 //          ToBlockLocalCoord, ComputeMovedAlongAxis, ToFacePlaceIndex, ApplyAscendingInsert,
 //          ComputeIsActiveCellPlace, FindLocalCellPlace, FindActiveCellHolding, FindCellBlock, ToSizeLevel
 //          (grid/grid_tables.h), the id types and constants (grid/grid_ids.h)
-// Used by: face_search.h, the grid's builders and the tests of the grid
+// Used by: face_search.h, transfer/fill_face.h (FindFacePieces), the grid's builders and the tests of the grid
 // Read:    docs/method-paper/fluidity-method.typ <sec-face-pieces>
 
 #pragma once
