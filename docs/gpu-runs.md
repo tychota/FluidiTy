@@ -481,7 +481,8 @@ The four GPU stages of transfer (`src/fluidity/transfer/particles_to_grid_gpu.cu
 `grid_to_particles_gpu.cu`, `cells_from_particles_gpu.cu`) run for the first time here. The five test programs are
 `particles_to_grid_on_gpu_functional_test`, `grid_snapshot_on_gpu_functional_test`,
 `grid_to_particles_on_gpu_functional_test`, `cells_from_particles_on_gpu_functional_test` and
-`material_sets_on_gpu_functional_test` (31 tests). Each runs the same scenes on the CPU and on the GPU.
+`material_sets_on_gpu_functional_test` (31 tests). Each runs its scenes on the GPU and compares them with the CPU,
+except the two set tests of `material_sets_on_gpu_functional_test`, which compare the GPU with itself.
 
 - Pass: every test passes, `repeat run: PASS`, and no line of `notes-first.txt` begins with one of the transfer notes
   below, except the stack lines.
