@@ -225,9 +225,10 @@ BuildMergedBlocks(std::span<const grid::CellBlockIndex> blocks, std::span<const 
 
 // The border blocks of `range` as the step stacks them for this stage: the touching layer around the range, then the
 // touching layer around the range and that layer (stage 3's layer, which the sums of the first layer's particles
-// need). Ascending, outside the range. Fails the running test and gives nothing when a search fails.
+// need). With `is_second_layer_left_out` only the first layer. Ascending, outside the range. Fails the running test and
+// gives nothing when a search fails.
 std::optional<std::vector<grid::CellBlockIndex>>
-BuildPieceBorder(const grid::StaggeredGrid& whole_grid, grid::CellBlockRange range) {
+BuildPieceBorder(const grid::StaggeredGrid& whole_grid, grid::CellBlockRange range, bool is_second_layer_left_out) {
   std::vector<grid::CellBlockIndex> range_blocks;
   range_blocks.reserve(range.block_count);
   for (std::uint32_t offset = 0; offset < range.block_count; ++offset) {
@@ -237,6 +238,9 @@ BuildPieceBorder(const grid::StaggeredGrid& whole_grid, grid::CellBlockRange ran
   if (!first_layer.has_value()) {
     ADD_FAILURE() << "the first layer cannot be found for the range starting at " << range.first_block;
     return std::nullopt;
+  }
+  if (is_second_layer_left_out) {
+    return *first_layer;
   }
   const std::vector<grid::CellBlockIndex> range_and_first_layer = BuildMergedBlocks(range_blocks, *first_layer);
   const auto second_layer =
@@ -248,12 +252,14 @@ BuildPieceBorder(const grid::StaggeredGrid& whole_grid, grid::CellBlockRange ran
   return BuildMergedBlocks(*first_layer, *second_layer);
 }
 
-// Loads the batch of `range` from `whole`: the range with two touching layers around it, the piece, a loaded try
-// filled by WriteParticleGroups, the arrays bound to the piece and the solids at its faces. Fails the running test and
-// gives nothing when a step fails.
-std::optional<Batch> BuildBatch(const WholeScene& whole, grid::CellBlockRange range) {
+// Loads the batch of `range` from `whole`: the range with two touching layers around it (one when
+// `is_second_layer_left_out`, which is short of what the stage needs), the piece, a loaded try filled by
+// WriteParticleGroups, the arrays bound to the piece and the solids at its faces. Fails the running test and gives
+// nothing when a step fails.
+std::optional<Batch>
+BuildBatch(const WholeScene& whole, grid::CellBlockRange range, bool is_second_layer_left_out = false) {
   const grid::StaggeredGrid& whole_grid = whole.test_grid->grid;
-  const auto piece_border = BuildPieceBorder(whole_grid, range);
+  const auto piece_border = BuildPieceBorder(whole_grid, range, is_second_layer_left_out);
   if (!piece_border.has_value()) {
     return std::nullopt;
   }
@@ -364,6 +370,31 @@ bool ComputeIsInRange(const Batch& batch, std::uint64_t particle_id) {
   return false;
 }
 
+// How many blocks of the range of `batch` hold values that differ from the whole run's, block by block through the
+// piece map. The stage ran on the batch and on `whole` already.
+std::uint64_t ComputeBlocksDifferingFromWholeRun(const WholeScene& whole, const Batch& batch) {
+  std::uint64_t blocks_differing = 0;
+  const auto piece_map = batch.piece->block_in_whole_grid();
+  for (std::uint32_t offset = 0; offset < batch.piece->range().block_count; ++offset) {
+    const std::uint32_t block_in_piece = batch.piece->range().first_block + offset;
+    const std::uint32_t block_in_whole = piece_map[block_in_piece].value;
+    const std::vector<std::uint64_t> piece_words = ToFieldWords(
+        batch.piece->grid(),
+        {.first_block = block_in_piece, .block_count = 1},
+        batch.scene_arrays.grid_from_particles
+    );
+    const std::vector<std::uint64_t> whole_words = ToFieldWords(
+        whole.test_grid->grid,
+        {.first_block = block_in_whole, .block_count = 1},
+        whole.scene_arrays.grid_from_particles
+    );
+    if (piece_words != whole_words) {
+      ++blocks_differing;
+    }
+  }
+  return blocks_differing;
+}
+
 // ---- tests ---------------------------------------------------------------------------------------------------------
 
 // Each range of the cut equals the whole-grid run, block by block through the piece map. The cut has the ranges of
@@ -445,8 +476,8 @@ TEST(ParticlesToGrid, SplitIntoFourRanges_SameFields) {
 // The grid of the grid test ParticleSums_NeedAFaceBeyondTheNearBorder (BuildCarriedSumsCells, cells 1 m wide at the
 // biggest size level) with a particle at {0.95, 0.5, 0.5} m. In the piece of the size-level-1 block of x in [2, 4)
 // and its touching layer alone, that particle's sums would miss a face of the layer beyond; with the second touching
-// layer they equal the whole grid's, and so do the fields of every range of one block. No solid: every particle has no
-// plate side.
+// layer they equal the whole grid's, and so do the fields of every range of one block. The test checks that the first
+// layer alone gives a wrong field for some range. No solid: every particle has no plate side.
 TEST(ParticlesToGrid, CarriedSumsGeometry_SameFieldsAsOneRun) {
   const std::vector<grid::CellId> cells = grid::BuildCarriedSumsCells();
   const grid::GridInputs inputs = grid::ToInputs(grid::ToUnitFrame(2), cells);
@@ -477,10 +508,21 @@ TEST(ParticlesToGrid, CarriedSumsGeometry_SameFieldsAsOneRun) {
   ASSERT_TRUE(whole.has_value());
   const std::uint32_t block_count = whole->test_grid->grid.counts().cell_blocks;
   CheckBatchesEqualWholeRun(*whole, 1, std::vector<std::uint32_t>(block_count, 1), 0);
+
+  // Self-check (the whole run was made above): with the first layer alone, some range of one block gets a field that
+  // differs from the whole run's.
+  std::uint64_t blocks_differing_with_first_layer = 0;
+  for (std::uint32_t first_block = 0; first_block < block_count; ++first_block) {
+    auto short_batch = BuildBatch(*whole, {.first_block = first_block, .block_count = 1}, true);
+    ASSERT_TRUE(short_batch.has_value());
+    ASSERT_TRUE(ApplyStageToBatch(*short_batch).has_value());
+    blocks_differing_with_first_layer += ComputeBlocksDifferingFromWholeRun(*whole, *short_batch);
+  }
+  EXPECT_GE(blocks_differing_with_first_layer, 1U);
 }
 
-// The scene of the test below: 16 cells 1 m wide along x, one cell thick in y and z, and seven particles at
-// positions_x, the last two on the side along the plate's normal.
+// The scene of the test below: 16 cells 1 m wide along x, one cell thick in y and z, and a particle at each of
+// positions_x, those beyond x = 11 m on the side along the plate's normal.
 std::optional<WholeScene> BuildLineScene(std::span<const double> positions_x) {
   std::vector<grid::CellId> cells;
   cells.reserve(16);

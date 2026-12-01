@@ -879,7 +879,8 @@ TEST(ParticlesToGrid, NonFiniteVelocity_IsBadInputForLowestId) {
   ASSERT_TRUE(index_of_5.has_value());
   ASSERT_TRUE(index_of_12.has_value());
   ASSERT_LT(*index_of_12, *index_of_5);  // A report of the first bad particle in grouped order would name id 12.
-  // Id 16 is of material 1: a stage that reads only the first material, or reports the last one, misses id 5.
+  // Id 16 is of material 1: a stage that reads only the last material, or reports the last bad one, reports id 16
+  // instead of id 5.
   for (const std::uint64_t particle_id : {std::uint64_t{5}, std::uint64_t{12}, std::uint64_t{16}}) {
     ASSERT_TRUE(ApplyVelocityToParticle(
                     scene->scene_particles,
@@ -906,8 +907,8 @@ TEST(ParticlesToGrid, NoSameSideFace_IsReportedForLowestId) {
   specs[3].position = {.x = 0.45, .y = 0.75, .z = 0.65};  // Id 4, cell place 44 of its block.
   specs[8].plate_side = kAgainstPlate;
   specs[3].plate_side = kAgainstPlate;
-  // Id 14 is of material 1 and has no face on its side either: a stage that reads only the first material, or
-  // reports the last one, misses id 4.
+  // Id 14 is of material 1 and has no face on its side either: a stage that reads only the last material, or
+  // reports the last bad one, reports id 14 instead of id 4.
   specs[13].material_index = 1;
   specs[13].plate_side = kAgainstPlate;
   auto uniform = BuildUniformGrid(RunOn::kCpu);

@@ -99,8 +99,9 @@ struct ParticlesToGridResult {
 //   mean of 3 m/s, and result.face_count_from_particles counts the faces with a weight sum above the minimum.
 // Requires: `inputs.grid`, `grid_from_particles` and `transfer_buffers` are on the CPU; `grid_from_particles` and the
 //   arrays of `inputs.solids_at_start` are bound to `inputs.grid`; `particles_try` was built on the same grid; the
-//   caller does not change the particles during the call. In a piece, the sums of a particle of `blocks` or of the
-//   touching layer around it equal the whole grid's when the piece also holds the next touching layer.
+//   caller does not change the particles during the call. In a piece, the piece holds `blocks`, its touching border and
+//   the touching border of those: then the sums of a particle of `blocks` or of that first touching layer equal the
+//   whole grid's.
 // Fails: kBadInput            min_weight_sum_at_face is not finite or is negative (magnitude = it), step_try is 0,
 //                             `blocks` reaches past the grid's blocks, material_is_counted is not one entry of 0 or 1
 //                             for each material with at least one 1 (magnitude = the material index at fault or the
@@ -112,8 +113,10 @@ struct ParticlesToGridResult {
 //        kWrongGridVersion    an input array is bound to another grid version or block count
 //        kParticlesNotGrouped the grouping is stale or a particle moved since it was grouped
 //        kNoFaceOnSameSide    a counted particle of a block of `blocks` has no same-side face on an axis (the lowest
-//                             id, the axis). A loaded particle of a border block is not reported: no face of `blocks`
-//                             uses its sums, and a piece that lacks faces it reads may show none on its side
+//                             id, the axis). A loaded particle of a border block is not reported: a particle of the
+//                             first touching layer has the whole grid's sums, so the call that owns its block
+//                             reports it; a particle further out may have wrong sums and no face of `blocks`
+//                             reads them
 //        kTooManySidesAtFace  more than kMaxSidesAtFace sides reach one face (the particle that brought the third
 //                             side, the lowest such face place index, its axis)
 //        kInternalFault       the grid or the particles module reported a fault no input causes

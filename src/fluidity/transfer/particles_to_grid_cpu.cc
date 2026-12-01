@@ -211,9 +211,9 @@ bool ComputeIsCellInRange(const ParticlesToGridInputs& inputs, const grid::GridT
 // For this file only: step 2. For each counted particle and each axis, the sums of its same-side weights, written to
 // the buffers of `transfer_buffers` at (offset of the material + index of the particle) x 3 + axis; and the offset of
 // every material. Reports the failing particle with the lowest id over the counted particles whose cell is in a block
-// of `inputs.blocks`. A loaded particle of a border block that fails is not reported: no face of the range uses its
-// sums, and they may differ from the whole grid's there, because the piece need not hold every face they read. The
-// batch whose range holds the particle reports it, so the outcome is that of one piece.
+// of `inputs.blocks`. A loaded particle of a border block that fails is not reported here. A particle of the first
+// touching layer has the whole grid's sums, so the batch whose range holds it reports it. A particle further out may
+// have wrong sums, because the piece lacks faces it reads, and no face of the range reads them.
 std::expected<void, TransferFailure> ComputeAllParticleSums(
     const ParticlesToGridInputs& inputs,
     const CountedParticles& counted,
