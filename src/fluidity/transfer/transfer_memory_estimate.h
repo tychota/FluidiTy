@@ -66,12 +66,12 @@ std::vector<MemoryEstimateEntry> BuildTransferMemoryEstimate(
     std::size_t sets_without_solve
 );
 
-// Builds the estimate entry of the stack the GPU's ParticlesToGrid needs, which BuildTransferBuffers takes on the GPU
-// outside the run's memory: "transfer: GPU stack of ParticlesToGrid", kGivenCount, kWholeRun,
-// MemoryWhere::kDriverStack, the local bytes per thread of its largest GPU function (bytes_each) for every thread the
-// GPU can hold at once (given_count: threads per multiprocessor x multiprocessors). For RunOn::kCpu the entry counts
-// nothing. The driver keeps one stack, so a run's total takes the largest driver-stack entry of its modules, not their
-// sum (base/memory_count.h).
+// Builds the estimate entry of the stack the GPU's ParticlesToGrid and snapshot stages need, which
+// BuildTransferBuffers takes on the GPU outside the run's memory: "transfer: GPU stack of the transfer stages",
+// kGivenCount, kWholeRun, MemoryWhere::kDriverStack, the local bytes per thread of its largest GPU function
+// (bytes_each) for every thread the GPU can hold at once (given_count: threads per multiprocessor x multiprocessors).
+// For RunOn::kCpu the entry counts nothing. The driver keeps one stack, so a run's total takes the largest
+// driver-stack entry of its modules, not their sum (base/memory_count.h).
 //
 // Method: the pass-2 thread keeps the list of the faces near its particle and its weights as locals, more than the
 //   driver's default stack of 1,024 bytes per thread (transfer/particles_to_grid_gpu.h and transfer/grid_snapshot_gpu.h

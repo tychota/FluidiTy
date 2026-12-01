@@ -103,8 +103,9 @@ class TransferBuffers {
 // each array as one piece of `run_memory`, in the order nearby face sums (3 x max_particle_count entries of 56 bytes:
 // 168 bytes per particle), offsets (material_count entries of 8 bytes), status record (72 bytes).
 // The pieces come zeroed; the builder then stores kNoFailureKey in the status record's failure_key. On the GPU it then
-// reserves the per-thread stack that the GPU functions of ParticlesToGrid need (ReserveParticlesToGridStackOnGpu,
-// transfer/particles_to_grid_gpu.h), so a GPU too full for it fails here.
+// reserves the per-thread stack that the GPU functions of ParticlesToGrid and of the snapshot stages need, the larger
+// of the two (ReserveParticlesToGridStackOnGpu, transfer/particles_to_grid_gpu.h; the sizes are read by
+// ReadGridSnapshotStackOnGpu, transfer/grid_snapshot_gpu.h), so a GPU too full for it fails here.
 //
 // Requires: run_on == run_memory.run_on() when run_on can run (assert in debug builds).
 // Fails: kRunOnCallFailed  CheckCanRunOn(run_on) failed (a GPU asked for on a machine or build without one); nothing is

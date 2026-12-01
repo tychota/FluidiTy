@@ -20,9 +20,8 @@
 //   copy pass   the pass that saves the values of every face place of the grid
 //   fill pass   the pass that finds, for every side of every face place of the range, the velocity a particle on that
 //               side reads
-//   fill item   one face place of the range and one number below kMaxSidesAtFace: item i is the place i /
-//   kMaxSidesAtFace
-//               of the range and the side i % kMaxSidesAtFace
+//   fill item   one face place of the range and one side number below kMaxSidesAtFace: item i is the place
+//               i / kMaxSidesAtFace of the range and the side i % kMaxSidesAtFace
 // Owns:    kPassFills, SnapshotFaceValues, SnapshotOutputs, GridSnapshotCall, ToReadOnlyArrays,
 //          ComputeFilledVelocityFromSolved, ApplyFaceCopyAt, ComputeFillFailureKey, ApplyFillAt,
 //          ApplyFillFailureIfKeyMatches

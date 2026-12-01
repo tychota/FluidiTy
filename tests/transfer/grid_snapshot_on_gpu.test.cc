@@ -147,9 +147,9 @@ void CheckSameStage(
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(SaveGridSnapshots, EverySceneOnGpu_MatchesCpu) {
+TEST(SaveGridSnapshots, OnGpu_MatchesCpu) {
   const std::vector<SnapshotCase> cases = BuildSnapshotCases();
-  ASSERT_EQ(cases.size(), 26U);
+  ASSERT_EQ(cases.size(), 27U);
   for (const SnapshotCase& snapshot_case : cases) {
     const auto inputs = BuildSnapshotInputs(snapshot_case);
     ASSERT_TRUE(inputs.has_value()) << snapshot_case.name;
@@ -271,6 +271,64 @@ TEST(SaveGridSnapshots, OnGpuNothingToFillFrom_ReportsTheCpuFailure) {
   EXPECT_EQ(gpu_result.error().error, TransferError::kFaceCannotBeFilled);
   EXPECT_EQ(ToFieldWords(gpu_result.error()), ToFieldWords(cpu_result.error()));
   EXPECT_EQ(gpu_scene->scene_arrays.before_forces.step_try, 0U);
+}
+
+// Both sides of one face fail with different errors: side 0 kNotFinite, side 1 kFaceCannotBeFilled. The GPU must give
+// side 0's failure, the one with the smaller key, whichever thread finishes last. A key of the face place alone leaves
+// the answer to the thread order.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(SaveGridSnapshots, OnGpuTwoSidesOfAFaceFailDifferently_ReportsSideZero) {
+  const std::vector<SnapshotCase> cases = BuildSnapshotCases();
+  const SnapshotCase* const snapshot_case = FindCase(cases, "TwoSidesOfAFaceFailDifferently");
+  ASSERT_NE(snapshot_case, nullptr);
+  const auto inputs = BuildSnapshotInputs(*snapshot_case);
+  ASSERT_TRUE(inputs.has_value());
+  auto cpu_scene = BuildSnapshotScene(RunOn::kCpu, *snapshot_case, *inputs);
+  auto gpu_scene = BuildSnapshotScene(RunOn::kGpu, *snapshot_case, *inputs);
+  ASSERT_TRUE(cpu_scene.has_value());
+  ASSERT_TRUE(gpu_scene.has_value());
+  const auto cpu_result = ApplySaveGridBeforeForcesToScene(*cpu_scene);
+  ASSERT_FALSE(cpu_result.has_value());
+  EXPECT_EQ(cpu_result.error().error, TransferError::kNotFinite);
+  // Run it several times: with one key for the face, which thread wins would vary from run to run.
+  for (int run = 0; run < 5; ++run) {
+    const auto gpu_result = ApplySaveGridBeforeForcesToScene(*gpu_scene);
+    ASSERT_FALSE(gpu_result.has_value());
+    EXPECT_EQ(gpu_result.error().error, TransferError::kNotFinite);
+    EXPECT_EQ(ToFieldWords(gpu_result.error()), ToFieldWords(cpu_result.error()));
+  }
+}
+
+// The input checks are host code shared by both processors, but they read arrays that live on the GPU: a stage that
+// follows no successful ParticlesToGrid (step try 0) is kWrongStageOrder, and a call for the solved flags of a snapshot
+// built without room for them is kBadInput with magnitude -1, whose empty filled_from_solved is on the CPU.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(SaveGridSnapshots, OnGpuInputChecks_GiveTheCpuFailures) {
+  const std::vector<SnapshotCase> cases = BuildSnapshotCases();
+  const SnapshotCase* const stage_order_case = FindCase(cases, "NothingToFillFrom");
+  const SnapshotCase* const solve_case = FindCase(cases, "SolvedOnlyFillWithHugeUnsolvedValue");
+  ASSERT_NE(stage_order_case, nullptr);
+  ASSERT_NE(solve_case, nullptr);
+
+  const auto stage_order_inputs = BuildSnapshotInputs(*stage_order_case);
+  ASSERT_TRUE(stage_order_inputs.has_value());
+  auto stage_order_scene = BuildSnapshotScene(RunOn::kGpu, *stage_order_case, *stage_order_inputs);
+  ASSERT_TRUE(stage_order_scene.has_value());
+  stage_order_scene->scene_arrays.grid_from_particles.step_try = 0;
+  const auto stage_order_result = ApplySaveGridBeforeForcesToScene(*stage_order_scene);
+  ASSERT_FALSE(stage_order_result.has_value());
+  EXPECT_EQ(stage_order_result.error().error, TransferError::kWrongStageOrder);
+
+  const auto solve_inputs = BuildSnapshotInputs(*solve_case);
+  ASSERT_TRUE(solve_inputs.has_value());
+  auto solve_scene = BuildSnapshotScene(RunOn::kGpu, *solve_case, *solve_inputs);
+  ASSERT_TRUE(solve_scene.has_value());
+  ASSERT_TRUE(solve_scene->has_solve);
+  solve_scene->scene_arrays.after_pressure.filled_from_solved = {};
+  const auto no_room_result = ApplySaveGridAfterPressureToScene(*solve_scene);
+  ASSERT_FALSE(no_room_result.has_value());
+  EXPECT_EQ(no_room_result.error().error, TransferError::kBadInput);
+  EXPECT_EQ(no_room_result.error().magnitude, -1.0);
 }
 
 TEST(SaveGridSnapshots, StackOfTheGpuFunctions_IsWrittenToTheNotes) {

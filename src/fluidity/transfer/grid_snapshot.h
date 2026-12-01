@@ -16,8 +16,10 @@
 //          GridFromParticles (transfer/grid_from_particles.h), SolidsAtFaces (transfer/solids_at_faces.h),
 //          TransferBuffers (transfer/transfer_buffers.h), TransferFailure (transfer/transfer_error.h),
 //          PlateSide (contact/solid_shapes.h)
-// Implementation uses: ComputeFilledVelocity (transfer/filled_velocity.h), ComputeFill, ComputeIsSourceOnSide
-//          (transfer/fill_face.h), ToMaterialSetKey
+// Implementation uses: the per-item steps (transfer/grid_snapshot_steps.h), which the CPU half
+//          (transfer/grid_snapshot_cpu.cc) runs in a loop and the GPU half (transfer/grid_snapshot_gpu.h, defined in
+//          transfer/grid_snapshot_gpu.cu) runs one thread for each item; ComputeFilledVelocity
+//          (transfer/filled_velocity.h), ComputeFill, ComputeIsSourceOnSide (transfer/fill_face.h), ToMaterialSetKey
 //          (transfer/material_set.h), CheckGridVersion (grid/grid_values.h), ToGridSnapshotOnProcessor,
 //          ToSolidsAtFacesOnProcessor (transfer/transfer_arrays.h), ToTransferFailure (transfer/failure_mapping.h)
 // Used by: the snapshot stages and the grid-to-particle stage
@@ -100,16 +102,20 @@ struct SaveGridInputs {
 //   the blocks of `inputs.blocks`, places that hold no face piece get empty entries. The entries of `filled` for
 //   blocks outside `inputs.blocks` are not written. Places that hold no face piece get velocity 0, kNoValue,
 //   is_source 0, the empty side and outside_solid 1. filled_from_solved is not touched.
-// Order of failures: by step, then by lowest face place index (step 3). The processor check (kRunOnCallFailed) comes
-//   before step 1. Step 1 checks, in this order: the material mask, the range, the time of `before_forces`
-//   (kBeforeForces), the step try of `grid_from_particles` (not 0), its material set against the mask, then the grid
-//   version and block count of every array the call reads or writes. The earlier check wins when two inputs are bad.
+// Processors: the stage runs on the processor of `inputs.grid`, the CPU or the GPU, and gives the same arrays and the
+//   same failure on both. On the GPU, step 2 is one launch and step 3 another, and the stage writes
+//   `transfer_buffers.status_record()` (the smallest failure key of step 3); it reads nothing else of the buffers.
+// Order of failures: by step, then by lowest face place index, then side (step 3). The processor check
+//   (kRunOnCallFailed) comes before step 1. Step 1 checks, in this order: the material mask, the range, the time of
+//   `before_forces` (kBeforeForces), the step try of `grid_from_particles` (not 0), its material set against the mask,
+//   then the grid version and block count of every array the call reads or writes. The earlier check wins when two
+//   inputs are bad.
 // Units: SI, as GridSnapshot.
 // Example: one plate at x = 0.6 m, the faces on the plane x = 0.6 m inside it, particles of the side against its
 //   normal reaching the face at x = 0.6 m: that face's entry for the side holds the fit of the faces at x = 0.5 m and
 //   0.4 m on that side, kind kFitted, and a face at x = 0.5 m read directly holds its own velocity, kind kNotNeeded.
-// Requires: `inputs.grid` and `before_forces` are on the CPU; the arrays of `inputs.solids`,
-//   `inputs.grid_from_particles` and `before_forces` are bound to `inputs.grid`; the caller does not change them during
+// Requires: the arrays of `inputs.solids`, `inputs.grid_from_particles`, `before_forces` and `transfer_buffers` are on
+//   the processor of `inputs.grid`, and bound to `inputs.grid`; the caller does not change them during
 //   the call; the arrays of the border blocks of `inputs.grid` hold the values of the whole grid when `inputs.grid` is
 //   a grid piece.
 // Fails: kBadInput            material_is_counted is not one entry of 0 or 1 with at least one 1 (magnitude = the
@@ -122,10 +128,16 @@ struct SaveGridInputs {
 //                             face place index, its axis)
 //        kInternalFault       a face reaches more sides than kMaxSidesAtFace, or the fill reports a fault
 //        kNotFinite           a filled value is not finite
-//        kRunOnCallFailed     a processor other than the CPU
+//        kRunOnCallFailed     an array is on another processor than `inputs.grid`, `inputs.grid`'s processor cannot run
+//                             (CheckCanRunOn), or a GPU launch or copy failed
+//        kOutOfMemory         the GPU could not allocate the one-entry buffer that carries a failure back (the bytes
+//                             asked are not given)
+//        (mapped)             any other status of the GPU half: through ToBufferError and ToTransferFailure, as
+//                             kRunOnCallFailed or kInternalFault
 //        A failed call sets before_forces.step_try to 0, so any later stage reports kWrongStageOrder. The arrays then
 //        hold unspecified values: they are valid, with step_try, grid_version, material_set and time, only when the
-//        call succeeds. `transfer_buffers` is not changed.
+//        call succeeds. On the GPU `transfer_buffers.status_record()` is written, whether the call succeeds or
+//        fails; on the CPU `transfer_buffers` is not changed.
 // Read: docs/method-paper/fluidity-method.typ <sec-transfer>
 std::expected<void, TransferFailure>
 SaveGridBeforeForces(const SaveGridInputs& inputs, GridSnapshot& before_forces, TransferBuffers& transfer_buffers);
@@ -146,6 +158,8 @@ SaveGridBeforeForces(const SaveGridInputs& inputs, GridSnapshot& before_forces, 
 //   are the empty value. Places that hold no face piece get velocity 0, kNoValue, is_source 0, the empty side and
 //   outside_solid 1. The entries of `filled` and `filled_from_solved` for blocks outside `inputs.blocks` are not
 //   written. With `was_solved` null, `filled_from_solved` is not touched.
+// Processors: as SaveGridBeforeForces. On the GPU, steps 3 and 4 are one launch, in which each thread runs both for its
+//   own side of its own face.
 // Order of failures: by step, then in steps 3 and 4 by face place index, then side, `filled` before
 //   `filled_from_solved`. The processor check (kRunOnCallFailed) comes before step 1. Step 1 checks, in this order: the
 //   material mask, the range, the time of `after_pressure` (a before-forces output is kWrongStageOrder), the step try
@@ -158,8 +172,10 @@ SaveGridBeforeForces(const SaveGridInputs& inputs, GridSnapshot& before_forces, 
 //   except the faces on the plane x = 0.7 m, which hold 1e30 and are not solved: `filled` fits all source faces, so
 //   the 1e30 enters it, and `filled_from_solved` for the side holds the fit of the solved faces only, kind kFitted,
 //   so the 1e30 changes it not at all.
-// Requires: `inputs.grid` and `after_pressure` are on the CPU; `velocity_after_pressure`, `was_solved` (when not null),
-//   the arrays of `inputs.solids`, `inputs.grid_from_particles` and `after_pressure` are bound to `inputs.grid`;
+// Requires: `velocity_after_pressure`, `was_solved` (when not null), the arrays of `inputs.solids`,
+//   `inputs.grid_from_particles`, `after_pressure` and `transfer_buffers` are on the processor of `inputs.grid` and
+//   bound to `inputs.grid` (the empty `after_pressure.filled_from_solved` of a snapshot built without one is on the CPU
+//   whatever the processor);
 //   `inputs.solids` is at the end pose; `velocity_after_pressure` and `was_solved` are not `after_pressure`'s arrays;
 //   the caller does not change them during the call; the arrays of the border blocks of `inputs.grid` hold the values
 //   of the whole grid when `inputs.grid` is a grid piece.
@@ -175,10 +191,16 @@ SaveGridBeforeForces(const SaveGridInputs& inputs, GridSnapshot& before_forces, 
 //                             (the lowest face place index, its axis). `filled_from_solved` never gives this.
 //        kInternalFault       a face reaches more sides than kMaxSidesAtFace, or a fill reports a fault
 //        kNotFinite           a filled value is not finite
-//        kRunOnCallFailed     a processor other than the CPU
+//        kRunOnCallFailed     an array is on another processor than `inputs.grid`, `inputs.grid`'s processor cannot run
+//                             (CheckCanRunOn), or a GPU launch or copy failed
+//        kOutOfMemory         the GPU could not allocate the one-entry buffer that carries a failure back (the bytes
+//                             asked are not given)
+//        (mapped)             any other status of the GPU half: through ToBufferError and ToTransferFailure, as
+//                             kRunOnCallFailed or kInternalFault
 //        A failed call sets after_pressure.step_try to 0, so any later stage reports kWrongStageOrder. The arrays then
 //        hold unspecified values: they are valid, with step_try, grid_version, material_set and time, only when the
-//        call succeeds. `transfer_buffers` is not changed.
+//        call succeeds. On the GPU `transfer_buffers.status_record()` is written, whether the call succeeds or
+//        fails; on the CPU `transfer_buffers` is not changed.
 // Read: docs/method-paper/fluidity-method.typ <sec-transfer>
 std::expected<void, TransferFailure> SaveGridAfterPressure(
     const SaveGridInputs& inputs,

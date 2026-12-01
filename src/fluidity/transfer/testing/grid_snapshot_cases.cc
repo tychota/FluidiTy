@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <random>
@@ -463,6 +464,34 @@ SnapshotCase BuildNothingCase() {
   return snapshot_case;
 }
 
+// One face that two sides reach, with one source face a width away that holds a NaN and no solid. The side that no
+// solid gives (the first) reads the source and fails kNotFinite; the side of the plate (the second) finds no source
+// of its side and fails kFaceCannotBeFilled. Both items fail, with different errors, so only the order by face place
+// and then side picks the first.
+SnapshotCase BuildTwoSidesFailDifferentlyCase() {
+  SnapshotCase snapshot_case;
+  snapshot_case.name = "TwoSidesOfAFaceFailDifferently";
+  snapshot_case.velocity_at_face = ComputeZero;
+  snapshot_case.block_of_face = SnapshotFaceAddress{.axis = Axis::kX, .centre = kFilledFaceCentre};
+  snapshot_case.edit_faces = [](const grid::GridTables& tables, SnapshotFaceEdits& edits) {
+    const std::optional<std::uint32_t> face = FindFacePlace(tables, Axis::kX, kFilledFaceCentre);
+    const std::optional<std::uint32_t> source = FindFacePlace(
+        tables,
+        Axis::kX,
+        {.x = kFilledFaceCentre.x - 0.1, .y = kFilledFaceCentre.y, .z = kFilledFaceCentre.z}
+    );
+    if (!face.has_value() || !source.has_value()) {
+      return false;
+    }
+    ApplyNoValues(edits);
+    edits.value_kind[*source] = FaceValueKind::kFromParticles;
+    edits.velocity[*source] = std::numeric_limits<double>::quiet_NaN();
+    edits.sides_reaching[*face] = ToTwoSides(kNoSide, kAlongPlate);
+    return true;
+  };
+  return snapshot_case;
+}
+
 // Sources: the plane two widths below the filled face (all of it within three widths on y and z), and on the plane one
 // width below only the ring of faces two widths away across. The plane three widths below holds decoys of 1000 m/s,
 // which radius 3 leaves out because its test is strict.
@@ -901,6 +930,7 @@ std::vector<SnapshotCase> BuildSnapshotCases() {
   cases.push_back(BuildThreeSizeLevelsCase("SourcesOneSizeLevelAwayAndDecoysTwoAway", true, 1e30));
   cases.push_back(BuildSizeStepOtherAxisSourceCase());
   cases.push_back(BuildNothingCase());
+  cases.push_back(BuildTwoSidesFailDifferentlyCase());
   cases.push_back(BuildSourcesAtThreeWidthsCase());
   cases.push_back(BuildOneSourceCase("OneSourceAtFourWidths", -4.0));
   cases.push_back(BuildOneSourceCase("OneSourceAtThreeWidths", -3.0));

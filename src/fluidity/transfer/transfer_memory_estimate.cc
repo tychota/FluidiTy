@@ -149,7 +149,7 @@ std::vector<MemoryEstimateEntry> BuildTransferMemoryEstimate(
 
 std::expected<MemoryEstimateEntry, TransferFailure> BuildTransferStackEstimate(RunOn run_on) {
   MemoryEstimateEntry entry = {
-      .name = "transfer: GPU stack of ParticlesToGrid",
+      .name = "transfer: GPU stack of the transfer stages",
       .counted_per = CountedPer::kGivenCount,
       .given_count = 0,
       .bytes_each = 0,

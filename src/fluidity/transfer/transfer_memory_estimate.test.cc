@@ -174,7 +174,7 @@ TEST(BuildTransferMemoryEstimate, EveryEntry_IsInTheRunsMemoryForTheWholeRun) {
 TEST(BuildTransferStackEstimate, OnCpu_CountsNothingInTheDriverStack) {
   const std::expected<MemoryEstimateEntry, TransferFailure> entry = BuildTransferStackEstimate(RunOn::kCpu);
   ASSERT_TRUE(entry.has_value());
-  EXPECT_EQ(entry->name, "transfer: GPU stack of ParticlesToGrid");
+  EXPECT_EQ(entry->name, "transfer: GPU stack of the transfer stages");
   EXPECT_EQ(entry->where, MemoryWhere::kDriverStack);
   EXPECT_EQ(entry->kept_for, KeptFor::kWholeRun);
   EXPECT_EQ(ComputeMemoryBytes(std::vector<MemoryEstimateEntry>{*entry}, BuildCounts(1000)), 0U);

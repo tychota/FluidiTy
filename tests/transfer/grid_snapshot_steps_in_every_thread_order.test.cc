@@ -8,7 +8,7 @@
 // starts after the copy launch has covered every thread, as the GPU's default stream orders them. It compares what the
 // replay writes and the failure it finds with what SaveGridBeforeForces and SaveGridAfterPressure give on the CPU for
 // the same scene, for every scene of the unit tests of the two stages and of the functional test of the fills
-// (transfer/testing/ grid_snapshot_cases.h), including the scenes that end in a failure, the stage after the pressure
+// (transfer/testing/grid_snapshot_cases.h), including the scenes that end in a failure, the stage after the pressure
 // solve with the flags of the faces a solve wrote, and the scene beside an oblique floor at a size step, where the fill
 // is not exact (design 5.4) and both processors must give the same inexact value. It compares the field words of every
 // face place of the range: the saved values, the sides, the entries of `filled` and, with a solve, of
@@ -22,8 +22,9 @@
 // Which wrong GPU half each test rejects: a thread that writes an entry of another item, or a fill that reads a place
 // before the copy launch has saved it, gives other field words in one of the orders; a failure that is the first to
 // finish instead of the smallest key gives another failure in the reverse order; a key that orders by face place alone
-// gives, for a face whose two sides fail differently, the failure of the wrong side; a write launch that matches the
-// wrong key gives no failure, another one, or two writers.
+// gives two threads the one key for the face whose two sides both fail (the scene TwoSidesOfAFaceFailDifferently), so
+// two threads write the failure, and the test of that scene fails on the count of writers; a write launch that matches
+// the wrong key gives no failure, another one, or two writers.
 
 #include <gtest/gtest.h>
 
@@ -240,17 +241,17 @@ void CheckCaseInEveryThreadOrder(
   }
 }
 
-TEST(GridSnapshotSteps, EveryThreadOrder_SameFieldsAsCpu) {
+TEST(GridSnapshotSteps, EveryThreadBlockAndThread_SameFieldsAsCpu) {
   const std::vector<SnapshotCase> cases = BuildSnapshotCases();
-  ASSERT_EQ(cases.size(), 26U);
+  ASSERT_EQ(cases.size(), 27U);
   std::size_t failing_stage_count = 0;
   for (const SnapshotCase& snapshot_case : cases) {
     const auto inputs = BuildSnapshotInputs(snapshot_case);
     ASSERT_TRUE(inputs.has_value()) << snapshot_case.name;
     CheckCaseInEveryThreadOrder(snapshot_case, *inputs, failing_stage_count);
   }
-  // The scenes with nothing to fill from fail on both snapshots, and the replay must give their failure.
-  EXPECT_GE(failing_stage_count, 6U);
+  // Four scenes fail on both snapshots, and the replay must give their failure.
+  EXPECT_EQ(failing_stage_count, 8U);
 }
 
 // A face that reaches three sides is a fault of FluidiTy: the item of side 0 reports it with the number of sides and
@@ -284,6 +285,45 @@ TEST(GridSnapshotSteps, ThreeSidesAtAFace_IsInternalFaultInEveryThreadOrder) {
   for (const grid::LaunchOrder order : grid::kLaunchOrders) {
     for (const std::size_t thread_count : {std::size_t{0}, std::size_t{5}}) {
       auto replay_scene = BuildSnapshotScene(RunOn::kCpu, *found, inputs);
+      ASSERT_TRUE(replay_scene.has_value());
+      SceneArrays& arrays = replay_scene->scene_arrays;
+      const GridSnapshotCall call = BuildReplayCall(
+          *replay_scene,
+          arrays.before_forces,
+          arrays.solids_at_start,
+          arrays.grid_from_particles.velocity.data(),
+          nullptr
+      );
+      const std::optional<TransferFailure> failure =
+          ApplyStepsInReplay(call, {.order = order, .thread_count = thread_count});
+      ASSERT_TRUE(failure.has_value());
+      EXPECT_EQ(ToFieldWords(*failure), ToFieldWords(before_result.error()));
+    }
+  }
+}
+
+// Both sides of one face fail, with different errors: the item of side 0 reads a source that holds a NaN (kNotFinite)
+// and the item of side 1 finds no source of its side (kFaceCannotBeFilled). The failure is that of side 0 in every
+// order of the threads, and exactly one thread writes it: a key of the face place alone gives both items one key, so
+// two threads write, and ReadFailureInReplay counts them.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(GridSnapshotSteps, TwoSidesOfAFaceFailDifferently_ReportSideZeroInEveryThreadOrder) {
+  const std::vector<SnapshotCase> cases = BuildSnapshotCases();
+  const auto found = std::ranges::find_if(cases, [](const SnapshotCase& snapshot_case) {
+    return snapshot_case.name == "TwoSidesOfAFaceFailDifferently";
+  });
+  ASSERT_NE(found, cases.end());
+  const auto inputs = BuildSnapshotInputs(*found);
+  ASSERT_TRUE(inputs.has_value());
+  auto cpu_scene = BuildSnapshotScene(RunOn::kCpu, *found, *inputs);
+  ASSERT_TRUE(cpu_scene.has_value());
+  const std::expected<void, TransferFailure> before_result = ApplySaveGridBeforeForcesToScene(*cpu_scene);
+  ASSERT_FALSE(before_result.has_value());
+  EXPECT_EQ(before_result.error().error, TransferError::kNotFinite);
+
+  for (const grid::LaunchOrder order : grid::kLaunchOrders) {
+    for (const std::size_t thread_count : {std::size_t{0}, std::size_t{5}}) {
+      auto replay_scene = BuildSnapshotScene(RunOn::kCpu, *found, *inputs);
       ASSERT_TRUE(replay_scene.has_value());
       SceneArrays& arrays = replay_scene->scene_arrays;
       const GridSnapshotCall call = BuildReplayCall(

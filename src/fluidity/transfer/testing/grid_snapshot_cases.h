@@ -146,10 +146,11 @@ struct SnapshotScene {
 };
 
 // Gives the cases, in this order: the scenes of SaveGridBeforeForces (fills across a plate, from the nearest source,
-// from a solid, through an oblique solid, at the largest radius, across size steps, with nothing to read, and the
-// functional scenes with 6 % of the faces empty on two grids), then the scenes of SaveGridAfterPressure (no solve, a
-// moved solid, the velocity after the solve, faces filled from solved faces only, a face no solved source reaches).
-// Each case has a name that says what it is. Four cases end in a failure of the stage on both snapshots.
+// from a solid, through an oblique solid, at the largest radius, across size steps, with nothing to read, with the two
+// sides of one face failing differently, and the functional scenes with 6 % of the faces empty on two grids), then the
+// scenes of SaveGridAfterPressure (no solve, a moved solid, the velocity after the solve, faces filled from solved
+// faces only, a face no solved source reaches). Each case has a name that says what it is. Four cases end in a failure
+// of the stage on both snapshots.
 std::vector<SnapshotCase> BuildSnapshotCases();
 
 // Builds the values of every array of `snapshot_case` on the CPU, after its edit.

@@ -28,9 +28,8 @@ namespace {
 
 #if defined(FLUIDITY_HAS_GPU)
 // Reserves the per-thread stack that the GPU functions of ParticlesToGrid and of the snapshot stages need
-// (particles_to_grid_gpu.h, grid_snapshot_gpu.h), taken from
-// the driver now so that a GPU too full for it fails at setup. kOutOfMemory reports the bytes the driver would hold:
-// the stack of every thread the GPU can run at once.
+// (particles_to_grid_gpu.h, grid_snapshot_gpu.h), taken from the driver now so that a GPU too full for it fails at
+// setup. kOutOfMemory reports the bytes the driver would hold: the stack of every thread the GPU can run at once.
 std::expected<void, TransferFailure> ReserveGpuStack() {
   std::uint64_t bytes_per_thread = 0;
   std::uint64_t resident_threads = 0;
