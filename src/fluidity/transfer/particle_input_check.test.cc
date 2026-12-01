@@ -63,6 +63,8 @@ constexpr TransferFailure kUntouched = {.particle_id = 99, .magnitude = 7.0};
 // One bad value in the particle at `index`.
 enum class BadValue : std::uint8_t {
   kNegativeMass,
+  kZeroMass,
+  kNegativeZeroMass,
   kNanMass,
   kInfiniteMass,
   kNonFiniteFittedChange,
@@ -76,6 +78,12 @@ double ApplyBadValue(HandMadeRange& range, std::size_t index, BadValue bad_value
     case BadValue::kNegativeMass:
       range.masses[index] = -1.0;
       return -1.0;
+    case BadValue::kZeroMass:
+      range.masses[index] = 0.0;
+      return 0.0;
+    case BadValue::kNegativeZeroMass:
+      range.masses[index] = -0.0;
+      return -0.0;
     case BadValue::kNanMass:
       range.masses[index] = kNan;
       return kNan;
@@ -95,8 +103,10 @@ double ApplyBadValue(HandMadeRange& range, std::size_t index, BadValue bad_value
   return 0.0;
 }
 
-constexpr std::array<BadValue, 6> kEveryBadValue = {
+constexpr std::array<BadValue, 8> kEveryBadValue = {
     BadValue::kNegativeMass,
+    BadValue::kZeroMass,
+    BadValue::kNegativeZeroMass,
     BadValue::kNanMass,
     BadValue::kInfiniteMass,
     BadValue::kNonFiniteFittedChange,
@@ -109,6 +119,7 @@ void CheckMagnitudeIs(double actual, double expected) {
     EXPECT_TRUE(std::isnan(actual));
   } else {
     EXPECT_EQ(actual, expected);
+    EXPECT_EQ(std::signbit(actual), std::signbit(expected));
   }
 }
 
@@ -179,8 +190,8 @@ TEST(CheckParticleInput, VectorWithTwoBadComponents_ReportsTheFirst) {
 
 TEST(CheckParticleInput, GoodRange_LeavesTheFailureUntouched) {
   HandMadeRange range(4);
-  range.masses[1] = 0.0;
-  range.masses[2] = -0.0;
+  range.masses[1] = 1e-300;
+  range.masses[2] = 3.5;
   TransferFailure failure = kUntouched;
   EXPECT_EQ(CheckParticleInput(range.ToFields(), 0, 4, &failure), TransferError::kNone);
   EXPECT_EQ(failure.error, TransferError::kNone);

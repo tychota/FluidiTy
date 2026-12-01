@@ -30,8 +30,8 @@ namespace fluidity::transfer {
 // except that kInternalFault and kOutOfMemory stay the last two.
 enum class TransferError : std::uint8_t {
   kNone,  // No error. For shared formulas that report through a TransferError*.
-  // A value is not finite or out of range, such as a negative mass or a share outside 0 to 1. Particles never hands a
-  // mass at or below 0 to this module, so the mass check is defensive.
+  // A value is not finite or out of range, such as a mass at or below 0 or a share outside 0 to 1. Particles never
+  // hands a mass at or below 0 to this module, so the mass check guards that promise.
   kBadInput,
   kWrongGridVersion,  // An array was built for another grid version or another step try.
   // The grouping of the try does not fit: a particle waits, is marked, has moved too far, or was grouped for another
