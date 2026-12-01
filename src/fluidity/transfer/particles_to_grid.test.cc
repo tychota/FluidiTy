@@ -1,0 +1,538 @@
+#include "fluidity/transfer/particles_to_grid.h"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
+
+#include "fluidity/base/axis.h"
+#include "fluidity/base/mat3.h"
+#include "fluidity/base/run_memory.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/base/vec3.h"
+#include "fluidity/contact/solid_shapes.h"
+#include "fluidity/grid/grid_error.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/grid_values.h"
+#include "fluidity/grid/staggered_grid.h"
+#include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/particles/testing/particles_support.h"
+#include "fluidity/transfer/face_value_types.h"
+#include "fluidity/transfer/grid_from_particles.h"
+#include "fluidity/transfer/material_set.h"
+#include "fluidity/transfer/testing/transfer_scenes.h"
+#include "fluidity/transfer/transfer_arrays.h"
+#include "fluidity/transfer/transfer_buffers.h"
+#include "fluidity/transfer/transfer_error.h"
+#include "fluidity/transfer/transfer_settings.h"
+
+namespace fluidity::transfer {
+namespace {
+
+constexpr double kEpsilon = std::numeric_limits<double>::epsilon();
+constexpr TransferSettings kNoMinimum = {.min_weight_sum_at_face = 0.0};
+constexpr contact::PlateSide kAgainstPlate = {.plate_id = kPlateId, .side = contact::SolidSide::kAgainstNormal};
+
+// The grid, the particles and the arrays of one test. `test_grid` is first, so it is destroyed last.
+struct StageScene {
+  std::unique_ptr<grid::TestGrid> test_grid;
+  SceneParticles scene_particles;
+  SceneArrays scene_arrays;
+  std::vector<std::uint8_t> material_is_counted;
+};
+
+// Builds the scene: the particles of `specs` on `test_grid`, one material of each of `kinds`, all counted, and the
+// solids at the faces of `solids` (none: no solid anywhere).
+std::optional<StageScene> BuildStageScene(
+    grid::TestGrid test_grid,
+    std::span<const ParticleSpec> specs,
+    std::span<const SceneMaterialKind> kinds,
+    std::span<const contact::Solid> solids
+) {
+  auto moved_grid = std::make_unique<grid::TestGrid>(std::move(test_grid));
+  const auto materials = BuildSceneMaterials(kinds);
+  auto scene_particles = BuildSceneParticles(RunOn::kCpu, moved_grid->grid, specs, materials);
+  if (!scene_particles.has_value()) {
+    return std::nullopt;
+  }
+  auto scene_arrays =
+      BuildSceneArrays(RunOn::kCpu, scene_particles->owner->particles, moved_grid->grid, 1, FilledFromSolved::kNotKept);
+  if (!scene_arrays.has_value()) {
+    return std::nullopt;
+  }
+  if (!ApplySolidsAtFaces(scene_arrays->solids_at_start, moved_grid->grid, solids, 0.0).has_value()) {
+    return std::nullopt;
+  }
+  return StageScene{
+      .test_grid = std::move(moved_grid),
+      .scene_particles = std::move(*scene_particles),
+      .scene_arrays = std::move(*scene_arrays),
+      .material_is_counted = std::vector<std::uint8_t>(kinds.size(), 1),
+  };
+}
+
+// One particle of the plain liquid on the uniform grid with no solid.
+std::optional<StageScene> BuildOneParticleScene(const ParticleSpec& spec) {
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  if (!uniform.has_value()) {
+    return std::nullopt;
+  }
+  const std::array<ParticleSpec, 1> specs = {spec};
+  const std::array<SceneMaterialKind, 1> kinds = {SceneMaterialKind::kPlainLiquid};
+  return BuildStageScene(*std::move(uniform), specs, kinds, {});
+}
+
+// Runs the stage on the whole grid with the scene's own buffers.
+std::expected<ParticlesToGridResult, TransferFailure> ApplyStageToScene(
+    StageScene& scene,
+    const TransferSettings& settings,
+    std::uint64_t step_try = 1,
+    std::span<const Mat3* const> internal_force_per_area = {}
+) {
+  const ParticlesToGridInputs inputs = {
+      .grid = scene.test_grid->grid,
+      .blocks = scene.test_grid->grid.all_blocks(),
+      .particles_try = scene.scene_particles.particles_try,
+      .material_is_counted = scene.material_is_counted,
+      .solids_at_start = scene.scene_arrays.solids_at_start,
+      .internal_force_per_area = internal_force_per_area,
+      .step_try = step_try,
+  };
+  return ParticlesToGrid(inputs, settings, scene.scene_arrays.grid_from_particles, scene.scene_arrays.transfer_buffers);
+}
+
+// Every face place of the output, on the CPU.
+struct FaceData {
+  std::vector<double> mass;
+  std::vector<double> momentum;
+  std::vector<double> force;
+  std::vector<double> weight_sum;
+  std::vector<double> velocity;
+  std::vector<FaceValueKind> value_kind;
+  std::vector<grid::FacePieceKind> piece_kind;
+};
+
+template <typename Value>
+std::vector<Value> ReadAll(const grid::FaceValues<Value>& values) {
+  std::vector<Value> everything(std::size_t{values.block_count()} * grid::kFacePlacesPerBlock);
+  const std::expected<void, grid::GridFailure> read = grid::ReadValues(values, everything);
+  EXPECT_TRUE(read.has_value());
+  return everything;
+}
+
+FaceData ReadFaceData(const StageScene& scene) {
+  const GridFromParticles& output = scene.scene_arrays.grid_from_particles;
+  const grid::GridTables tables = scene.test_grid->grid.tables(RunOn::kCpu);
+  FaceData data = {
+      .mass = ReadAll(output.mass),
+      .momentum = ReadAll(output.momentum),
+      .force = ReadAll(output.force),
+      .weight_sum = ReadAll(output.weight_sum),
+      .velocity = ReadAll(output.velocity),
+      .value_kind = ReadAll(output.value_kind),
+      .piece_kind = {},
+  };
+  for (std::size_t place = 0; place < data.mass.size(); ++place) {
+    data.piece_kind.push_back(tables.face_piece_kinds[place]);
+  }
+  return data;
+}
+
+// The totals of one quantity over the face pieces of each axis, and the totals of the absolute values.
+struct AxisTotals {
+  std::array<double, 3> sum{};
+  std::array<double, 3> sum_of_absolute_values{};
+};
+
+AxisTotals ComputeAxisTotals(const FaceData& data, const std::vector<double>& quantity) {
+  AxisTotals totals;
+  for (std::size_t place = 0; place < quantity.size(); ++place) {
+    if (data.piece_kind[place] == grid::FacePieceKind::kNotAPiece) {
+      continue;
+    }
+    const auto axis = static_cast<std::size_t>(grid::ToAxis({.value = static_cast<std::uint32_t>(place)}));
+    totals.sum[axis] += quantity[place];
+    totals.sum_of_absolute_values[axis] += std::abs(quantity[place]);
+  }
+  return totals;
+}
+
+// The place of the face piece of `axis` whose centre is `centre`, within rounding.
+std::optional<std::size_t> FindFaceAt(const StageScene& scene, Axis axis, Vec3 centre) {
+  const grid::GridTables tables = scene.test_grid->grid.tables(RunOn::kCpu);
+  const std::size_t place_count = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < place_count; ++place) {
+    const grid::FacePlaceIndex face = {.value = static_cast<std::uint32_t>(place)};
+    if (tables.face_piece_kinds[place] == grid::FacePieceKind::kNotAPiece || grid::ToAxis(face) != axis) {
+      continue;
+    }
+    const Vec3 position = grid::ComputeFacePosition(tables, face);
+    const bool is_there = std::abs(position.x - centre.x) < 1e-9 && std::abs(position.y - centre.y) < 1e-9
+        && std::abs(position.z - centre.z) < 1e-9;
+    if (is_there) {
+      return place;
+    }
+  }
+  return std::nullopt;
+}
+
+// A symmetric matrix with entries drawn from [-1e3, 1e3] by `generator`.
+Mat3 BuildSymmetricMatrix(particles::SplitMix64& generator) {
+  const auto draw = [&generator] {
+    return 2e3 * particles::ComputeNextUnitDouble(generator) - 1e3;
+  };
+  const double xx = draw();
+  const double yy = draw();
+  const double zz = draw();
+  const double xy = draw();
+  const double xz = draw();
+  const double yz = draw();
+  return {.xx = xx, .xy = xy, .xz = xz, .yx = xy, .yy = yy, .yz = yz, .zx = xz, .zy = yz, .zz = zz};
+}
+
+// Runs one particle with a random symmetric internal force matrix and checks that each axis's face forces add to 0.
+void CheckForcesAddUpToZero(StageScene& scene) {
+  particles::SplitMix64 generator{.state = particles::kTestSeed};
+  const std::vector<Mat3> matrices = {BuildSymmetricMatrix(generator)};
+  const std::array<const Mat3*, 1> matrix_per_material = {matrices.data()};
+  const auto result = ApplyStageToScene(scene, kNoMinimum, 1, matrix_per_material);
+  ASSERT_TRUE(result.has_value());
+  const FaceData data = ReadFaceData(scene);
+  const AxisTotals forces = ComputeAxisTotals(data, data.force);
+  for (std::size_t axis = 0; axis < 3; ++axis) {
+    EXPECT_GT(forces.sum_of_absolute_values[axis], 0.0) << "axis " << axis;
+    EXPECT_NEAR(forces.sum[axis], 0.0, 64 * kEpsilon * forces.sum_of_absolute_values[axis]) << "axis " << axis;
+  }
+}
+
+TEST(ParticlesToGrid, InternalForce_AddsUpToZeroPerParticle) {
+  // No plate: one particle near the middle of the uniform grid.
+  ParticleSpec spec;
+  spec.position = {.x = 0.53, .y = 0.47, .z = 0.58};
+  spec.mass = 1.0;
+  spec.rest_volume = 1e-3;
+  auto without_plate = BuildOneParticleScene(spec);
+  ASSERT_TRUE(without_plate.has_value());
+  CheckForcesAddUpToZero(*without_plate);
+
+  // A plate at x = 0.6 m: the particle stands at 0.57 m on the side against its normal, so some faces it reaches are
+  // not on its side and the weights are normalised over the others.
+  ParticleSpec spec_beside_plate;
+  spec_beside_plate.position = {.x = 0.57, .y = 0.5, .z = 0.5};
+  spec_beside_plate.mass = 1.0;
+  spec_beside_plate.rest_volume = 1e-3;
+  spec_beside_plate.plate_side = kAgainstPlate;
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  const std::array<ParticleSpec, 1> specs = {spec_beside_plate};
+  const std::array<SceneMaterialKind, 1> kinds = {SceneMaterialKind::kLiquidWithPlateSide};
+  const std::array<contact::Solid, 1> solids = {PlateAtX(0.6)};
+  auto with_plate = BuildStageScene(*std::move(uniform), specs, kinds, solids);
+  ASSERT_TRUE(with_plate.has_value());
+  CheckForcesAddUpToZero(*with_plate);
+}
+
+// One particle at the middle of the cell with cell coordinates (5, 5, 5), {0.55, 0.55, 0.55}. On each axis its weights
+// are those of the quadratic curve at offsets in cell widths: a face 0 widths away has 0.75, 1 width away 0.125, half a
+// width away 0.5, and 1.5 widths away 0. The X face at (0.6, 0.55, 0.55) is half a width away on x (0.5, and the other
+// X face of the cell, at 0.5, has 0.5 too, so the x weights sum to 1), at the particle's own y and z (0.75 each, the
+// y weights 0.125 + 0.75 + 0.125 sum to 1). Its normalised weight is therefore 0.5 x 0.75 x 0.75 = 0.28125. Every
+// other face of the grid is more than 1.5 widths away on some axis, or has the weight 0.
+TEST(ParticlesToGrid, WeightSumThresholds_SetValueKind) {
+  ParticleSpec spec;
+  spec.position = {.x = 0.55, .y = 0.55, .z = 0.55};
+  spec.mass = 2.0;
+  spec.velocity = {.x = 3.0, .y = 0.0, .z = 0.0};
+  auto scene = BuildOneParticleScene(spec);
+  ASSERT_TRUE(scene.has_value());
+  const auto face_place = FindFaceAt(*scene, Axis::kX, {.x = 0.6, .y = 0.55, .z = 0.55});
+  const auto far_face_place = FindFaceAt(*scene, Axis::kX, {.x = 0.2, .y = 0.15, .z = 0.15});
+  ASSERT_TRUE(face_place.has_value());
+  ASSERT_TRUE(far_face_place.has_value());
+
+  // Minimum 0: the face has weight above 0, so it has a velocity.
+  const auto first = ApplyStageToScene(*scene, TransferSettings{.min_weight_sum_at_face = 0.0});
+  ASSERT_TRUE(first.has_value());
+  FaceData data = ReadFaceData(*scene);
+  EXPECT_NEAR(data.weight_sum[*face_place], 0.28125, 1e-15);
+  EXPECT_EQ(data.value_kind[*face_place], FaceValueKind::kFromParticles);
+  EXPECT_EQ(data.velocity[*face_place], 3.0);
+  EXPECT_EQ(data.weight_sum[*far_face_place], 0.0);
+  EXPECT_EQ(data.value_kind[*far_face_place], FaceValueKind::kNoValue);
+  const double face_weight_sum = data.weight_sum[*face_place];
+
+  // Minimum equal to the weight sum: too few particles, and the velocity is 0.
+  const auto at_minimum = ApplyStageToScene(*scene, TransferSettings{.min_weight_sum_at_face = face_weight_sum});
+  ASSERT_TRUE(at_minimum.has_value());
+  data = ReadFaceData(*scene);
+  EXPECT_EQ(data.value_kind[*face_place], FaceValueKind::kTooFewParticles);
+  EXPECT_EQ(data.velocity[*face_place], 0.0);
+  EXPECT_EQ(data.weight_sum[*face_place], face_weight_sum);
+  EXPECT_EQ(data.value_kind[*far_face_place], FaceValueKind::kNoValue);
+  EXPECT_GT(at_minimum->face_count_too_few_particles, 0U);
+
+  // Minimum one step below the weight sum: the face has a velocity again.
+  const double just_below = std::nextafter(face_weight_sum, 0.0);
+  const auto above_minimum = ApplyStageToScene(*scene, TransferSettings{.min_weight_sum_at_face = just_below});
+  ASSERT_TRUE(above_minimum.has_value());
+  data = ReadFaceData(*scene);
+  EXPECT_EQ(data.value_kind[*face_place], FaceValueKind::kFromParticles);
+  EXPECT_EQ(data.velocity[*face_place], 3.0);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ParticlesToGrid, CountsAreTheFacesOfEachKind) {
+  ParticleSpec spec;
+  spec.position = {.x = 0.55, .y = 0.55, .z = 0.55};
+  spec.mass = 2.0;
+  auto scene = BuildOneParticleScene(spec);
+  ASSERT_TRUE(scene.has_value());
+  const auto result = ApplyStageToScene(*scene, TransferSettings{.min_weight_sum_at_face = 0.1});
+  ASSERT_TRUE(result.has_value());
+  const FaceData data = ReadFaceData(*scene);
+  std::uint64_t from_particles = 0;
+  std::uint64_t too_few = 0;
+  for (std::size_t place = 0; place < data.value_kind.size(); ++place) {
+    if (data.piece_kind[place] == grid::FacePieceKind::kNotAPiece) {
+      continue;
+    }
+    from_particles += data.value_kind[place] == FaceValueKind::kFromParticles ? 1 : 0;
+    too_few += data.value_kind[place] == FaceValueKind::kTooFewParticles ? 1 : 0;
+  }
+  EXPECT_EQ(result->face_count_from_particles, from_particles);
+  EXPECT_EQ(result->face_count_too_few_particles, too_few);
+  EXPECT_GT(from_particles, 0U);
+  EXPECT_GT(too_few, 0U);
+  EXPECT_EQ(ToFieldWords(*result), (std::vector<std::uint64_t>{from_particles, too_few}));
+}
+
+TEST(ParticlesToGrid, Success_SetsKeyVersionAndTry) {
+  ParticleSpec spec;
+  spec.position = {.x = 0.55, .y = 0.55, .z = 0.55};
+  spec.mass = 2.0;
+  auto scene = BuildOneParticleScene(spec);
+  ASSERT_TRUE(scene.has_value());
+  ASSERT_TRUE(ApplyStageToScene(*scene, kNoMinimum, 7).has_value());
+  const GridFromParticles& output = scene->scene_arrays.grid_from_particles;
+  EXPECT_EQ(output.step_try, 7U);
+  EXPECT_EQ(output.grid_version.value, scene->test_grid->grid.version().value);
+  EXPECT_EQ(output.material_set, (MaterialSetKey{.lowest_material_index = 0, .counted_material_count = 1}));
+}
+
+// A particle sits on the border of a cell, of a cell block, or of the size step. It belongs to one cell, so its mass
+// is added once, and the weights it gives add up to 1 on each axis, so every axis's face totals equal its mass and its
+// momentum.
+struct BoundaryCase {
+  const char* name;
+  bool is_size_step_grid;
+  Vec3 position;
+};
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ParticlesToGrid, ParticleOnCellBoundary_ConservesMass) {
+  const std::array<BoundaryCase, 5> cases = {
+      BoundaryCase{
+          .name = "x on a cell border",
+          .is_size_step_grid = false,
+          .position = {.x = 0.5, .y = 0.43, .z = 0.37},
+      },
+      {.name = "all axes on cell borders", .is_size_step_grid = false, .position = {.x = 0.5, .y = 0.5, .z = 0.5}},
+      {.name = "on a face centre", .is_size_step_grid = false, .position = {.x = 0.5, .y = 0.55, .z = 0.55}},
+      {.name = "on a block border", .is_size_step_grid = false, .position = {.x = 0.4, .y = 0.4, .z = 0.4}},
+      {.name = "on the size step", .is_size_step_grid = true, .position = {.x = 0.8, .y = 0.43, .z = 0.37}},
+  };
+  const Vec3 velocity = {.x = 1.5, .y = -2.0, .z = 0.75};
+  constexpr double kMass = 2.5;
+  for (const BoundaryCase& boundary_case : cases) {
+    ParticleSpec spec;
+    spec.position = boundary_case.position;
+    spec.velocity = velocity;
+    spec.mass = kMass;
+    auto grid_result = boundary_case.is_size_step_grid ? BuildSizeStepGrid(RunOn::kCpu) : BuildUniformGrid(RunOn::kCpu);
+    ASSERT_TRUE(grid_result.has_value()) << boundary_case.name;
+    const std::array<ParticleSpec, 1> specs = {spec};
+    const std::array<SceneMaterialKind, 1> kinds = {SceneMaterialKind::kPlainLiquid};
+    auto scene = BuildStageScene(*std::move(grid_result), specs, kinds, {});
+    ASSERT_TRUE(scene.has_value()) << boundary_case.name;
+    const auto result = ApplyStageToScene(*scene, kNoMinimum);
+    ASSERT_TRUE(result.has_value()) << boundary_case.name;
+    const FaceData data = ReadFaceData(*scene);
+    const AxisTotals masses = ComputeAxisTotals(data, data.mass);
+    const AxisTotals momenta = ComputeAxisTotals(data, data.momentum);
+    const std::array<double, 3> speed = {velocity.x, velocity.y, velocity.z};
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+      EXPECT_NEAR(masses.sum[axis], kMass, 64 * kEpsilon * masses.sum_of_absolute_values[axis])
+          << boundary_case.name << " axis " << axis;
+      EXPECT_NEAR(momenta.sum[axis], kMass * speed[axis], 64 * kEpsilon * momenta.sum_of_absolute_values[axis])
+          << boundary_case.name << " axis " << axis;
+    }
+  }
+}
+
+TEST(ParticlesToGrid, MaskOfWrongLength_IsBadInput) {
+  ParticleSpec spec;
+  spec.position = {.x = 0.55, .y = 0.55, .z = 0.55};
+  spec.mass = 2.0;
+  auto scene = BuildOneParticleScene(spec);
+  ASSERT_TRUE(scene.has_value());
+  ASSERT_TRUE(ApplyStageToScene(*scene, kNoMinimum, 5).has_value());
+  ASSERT_EQ(scene->scene_arrays.grid_from_particles.step_try, 5U);
+  scene->material_is_counted = {1, 1};
+  const auto too_long = ApplyStageToScene(*scene, kNoMinimum, 6);
+  ASSERT_FALSE(too_long.has_value());
+  EXPECT_EQ(too_long.error().error, TransferError::kBadInput);
+  EXPECT_EQ(too_long.error().magnitude, 2.0);
+  EXPECT_EQ(scene->scene_arrays.grid_from_particles.step_try, 0U);
+  scene->material_is_counted = {};
+  const auto empty = ApplyStageToScene(*scene, kNoMinimum, 6);
+  ASSERT_FALSE(empty.has_value());
+  EXPECT_EQ(empty.error().error, TransferError::kBadInput);
+  scene->material_is_counted = {2};
+  const auto bad_entry = ApplyStageToScene(*scene, kNoMinimum, 6);
+  ASSERT_FALSE(bad_entry.has_value());
+  EXPECT_EQ(bad_entry.error().error, TransferError::kBadInput);
+  scene->material_is_counted = {0};
+  const auto none_counted = ApplyStageToScene(*scene, kNoMinimum, 6);
+  ASSERT_FALSE(none_counted.has_value());
+  EXPECT_EQ(none_counted.error().error, TransferError::kBadInput);
+}
+
+TEST(ParticlesToGrid, OtherGridVersion_IsWrongGridVersion) {
+  ParticleSpec spec;
+  spec.position = {.x = 0.55, .y = 0.55, .z = 0.55};
+  spec.mass = 2.0;
+  auto scene = BuildOneParticleScene(spec);
+  ASSERT_TRUE(scene.has_value());
+  ASSERT_TRUE(ApplyStageToScene(*scene, kNoMinimum).has_value());
+
+  // An output array bound to no grid (a moved-from array holds version 0).
+  {
+    grid::FaceValues<double> taken = std::move(scene->scene_arrays.grid_from_particles.velocity);
+    const auto result = ApplyStageToScene(*scene, kNoMinimum);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().error, TransferError::kWrongGridVersion);
+    scene->scene_arrays.grid_from_particles.velocity = std::move(taken);
+  }
+  ASSERT_TRUE(ApplyStageToScene(*scene, kNoMinimum).has_value());
+
+  // An output array bound to a grid of 9 blocks, where this grid has 27: the version number is the same.
+  auto one_layer = BuildOneLayerGrid(RunOn::kCpu);
+  ASSERT_TRUE(one_layer.has_value());
+  ASSERT_TRUE(grid::ApplyGridVersion(scene->scene_arrays.grid_from_particles.mass, one_layer->grid).has_value());
+  const auto other_block_count = ApplyStageToScene(*scene, kNoMinimum);
+  ASSERT_FALSE(other_block_count.has_value());
+  EXPECT_EQ(other_block_count.error().error, TransferError::kWrongGridVersion);
+  ASSERT_TRUE(grid::ApplyGridVersion(scene->scene_arrays.grid_from_particles.mass, scene->test_grid->grid).has_value());
+
+  // The solids at the start of the step, written for another grid version.
+  scene->scene_arrays.solids_at_start.grid_version = {.value = 2};
+  const auto other_solids = ApplyStageToScene(*scene, kNoMinimum);
+  ASSERT_FALSE(other_solids.has_value());
+  EXPECT_EQ(other_solids.error().error, TransferError::kWrongGridVersion);
+}
+
+TEST(ParticlesToGrid, CountAboveBufferLimit_IsBadInput) {
+  const std::array<ParticleSpec, 5> specs = {
+      ParticleSpec{.position = {.x = 0.45, .y = 0.45, .z = 0.45}, .mass = 1.0},
+      {.position = {.x = 0.47, .y = 0.45, .z = 0.45}, .mass = 1.0},
+      {.position = {.x = 0.55, .y = 0.45, .z = 0.45}, .mass = 1.0},
+      {.position = {.x = 0.57, .y = 0.45, .z = 0.45}, .mass = 1.0},
+      {.position = {.x = 0.65, .y = 0.45, .z = 0.45}, .mass = 1.0},
+  };
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  const std::array<SceneMaterialKind, 1> kinds = {SceneMaterialKind::kPlainLiquid};
+  auto scene = BuildStageScene(*std::move(uniform), specs, kinds, {});
+  ASSERT_TRUE(scene.has_value());
+  constexpr std::uint64_t kBlockBytes = 65536;
+
+  // Buffers for 4 particles: the scene has 5.
+  auto few_particles_memory = BuildRunMemory(RunOn::kCpu, kBlockBytes);
+  ASSERT_TRUE(few_particles_memory.has_value());
+  auto few_particles = BuildTransferBuffers(RunOn::kCpu, 4, 1, *few_particles_memory);
+  ASSERT_TRUE(few_particles.has_value());
+  const ParticlesToGridInputs inputs = {
+      .grid = scene->test_grid->grid,
+      .blocks = scene->test_grid->grid.all_blocks(),
+      .particles_try = scene->scene_particles.particles_try,
+      .material_is_counted = scene->material_is_counted,
+      .solids_at_start = scene->scene_arrays.solids_at_start,
+      .internal_force_per_area = {},
+      .step_try = 1,
+  };
+  const auto too_many_particles =
+      ParticlesToGrid(inputs, kNoMinimum, scene->scene_arrays.grid_from_particles, *few_particles);
+  ASSERT_FALSE(too_many_particles.has_value());
+  EXPECT_EQ(too_many_particles.error().error, TransferError::kBadInput);
+  EXPECT_EQ(too_many_particles.error().magnitude, 5.0);
+
+  // Buffers for exactly 5 particles are enough.
+  auto exact_memory = BuildRunMemory(RunOn::kCpu, kBlockBytes);
+  ASSERT_TRUE(exact_memory.has_value());
+  auto exact = BuildTransferBuffers(RunOn::kCpu, 5, 1, *exact_memory);
+  ASSERT_TRUE(exact.has_value());
+  EXPECT_TRUE(ParticlesToGrid(inputs, kNoMinimum, scene->scene_arrays.grid_from_particles, *exact).has_value());
+}
+
+TEST(ParticlesToGrid, MaterialCountAboveBufferLimit_IsBadInput) {
+  const std::array<ParticleSpec, 2> specs = {
+      ParticleSpec{.position = {.x = 0.45, .y = 0.45, .z = 0.45}, .mass = 1.0, .material_index = 0},
+      {.position = {.x = 0.55, .y = 0.45, .z = 0.45}, .mass = 1.0, .material_index = 1},
+  };
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  const std::array<SceneMaterialKind, 2> kinds = {SceneMaterialKind::kPlainLiquid, SceneMaterialKind::kPlainLiquid};
+  auto scene = BuildStageScene(*std::move(uniform), specs, kinds, {});
+  ASSERT_TRUE(scene.has_value());
+  constexpr std::uint64_t kBlockBytes = 65536;
+  auto one_material_memory = BuildRunMemory(RunOn::kCpu, kBlockBytes);
+  ASSERT_TRUE(one_material_memory.has_value());
+  auto one_material = BuildTransferBuffers(RunOn::kCpu, 100, 1, *one_material_memory);
+  ASSERT_TRUE(one_material.has_value());
+  const ParticlesToGridInputs inputs = {
+      .grid = scene->test_grid->grid,
+      .blocks = scene->test_grid->grid.all_blocks(),
+      .particles_try = scene->scene_particles.particles_try,
+      .material_is_counted = scene->material_is_counted,
+      .solids_at_start = scene->scene_arrays.solids_at_start,
+      .internal_force_per_area = {},
+      .step_try = 1,
+  };
+  const auto result = ParticlesToGrid(inputs, kNoMinimum, scene->scene_arrays.grid_from_particles, *one_material);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, TransferError::kBadInput);
+  EXPECT_EQ(result.error().magnitude, 2.0);
+}
+
+TEST(ParticlesToGrid, UnusableCallNumbers_AreBadInput) {
+  ParticleSpec spec;
+  spec.position = {.x = 0.55, .y = 0.55, .z = 0.55};
+  spec.mass = 2.0;
+  auto scene = BuildOneParticleScene(spec);
+  ASSERT_TRUE(scene.has_value());
+  const double not_a_number = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_EQ(
+      ApplyStageToScene(*scene, TransferSettings{.min_weight_sum_at_face = not_a_number}).error().error,
+      TransferError::kBadInput
+  );
+  EXPECT_EQ(
+      ApplyStageToScene(*scene, TransferSettings{.min_weight_sum_at_face = -0.5}).error().error,
+      TransferError::kBadInput
+  );
+  EXPECT_EQ(ApplyStageToScene(*scene, kNoMinimum, 0).error().error, TransferError::kBadInput);
+  const std::array<const Mat3*, 2> two_matrices = {nullptr, nullptr};
+  EXPECT_EQ(ApplyStageToScene(*scene, kNoMinimum, 1, two_matrices).error().error, TransferError::kBadInput);
+}
+
+}  // namespace
+}  // namespace fluidity::transfer

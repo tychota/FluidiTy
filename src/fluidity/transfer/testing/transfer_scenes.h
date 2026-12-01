@@ -26,7 +26,7 @@
 //          TestGrid, GridFailure, SizeLevel, ParticleSizeLevel, ParticleFields, MaterialParticlesSettings, Particles,
 //          ParticlesTry, ParticlesFailure, TestParticles, Solid, PlateSide, TransferBuffers, SolidsAtFaces,
 //          GridFromParticles, GridSnapshot, MaterialSetKey, CellsFromParticles, FilledFromSolved,
-//          TransferFailure (transfer/)
+//          ParticlesToGridResult, TransferFailure (transfer/)
 // Implementation uses: BuildTestParticles, ComputeNextUnitDouble, kTestSeed, kTestGridCellBlocks,
 //          kTestMaxParticleCount (particles/testing/particles_support.h), BuildTestGrid
 //          (grid/testing/grid_support.h), BuildTransferMemoryEstimate (transfer/transfer_memory_estimate.h),
@@ -70,6 +70,7 @@
 #include "fluidity/transfer/grid_from_particles.h"
 #include "fluidity/transfer/grid_snapshot.h"
 #include "fluidity/transfer/material_set.h"
+#include "fluidity/transfer/particles_to_grid.h"
 #include "fluidity/transfer/solids_at_faces.h"
 #include "fluidity/transfer/transfer_arrays.h"
 #include "fluidity/transfer/transfer_buffers.h"
@@ -301,6 +302,7 @@ std::expected<GridFromParticlesWithMemory, TransferFailure> BuildGridFromParticl
 //   FilledVelocity       4 words: plate id and side, the bits of velocity, kind.
 //   TransferFailure      5 words: error, particle_id, face, axis, the bits of magnitude.
 //   GridAtParticle       26 words: the 24 double bit patterns of the four vectors and matrices, the reason, the flag.
+//   ParticlesToGridResult 2 words: face_count_from_particles, face_count_too_few_particles.
 // Overloads of an array output, taking the grid and a CellBlockRange: the words of every face place of the blocks
 //   first_block..first_block + block_count - 1 in index order (for CellsFromParticles every cell place), each place's
 //   members in declaration order, then the members that do not belong to a place (time, material_set, grid_version,
@@ -312,8 +314,7 @@ std::expected<GridFromParticlesWithMemory, TransferFailure> BuildGridFromParticl
 //   CellsFromParticles   per cell place: mass, rest_volume, current_volume, then its ingredient_count values of
 //                        ingredient_volume.
 //   SolidsAtFaces        per face piece: outside_solid, side, every field of solid_velocity.
-//   The outputs of the particles-to-grid and grid-to-particles stages have no overload yet; the task that adds
-//   each of those types adds its overload.
+//   The output of the grid-to-particles stage has no overload yet; the task that adds its type adds the overload.
 // Requires: for an array output, `staggered_grid` is on the CPU and the arrays are bound to it. Call it where a running
 //   test can record a failure.
 // Fails: an array output gives an empty vector and fails the running test (gtest ADD_FAILURE, naming what failed)
@@ -325,6 +326,7 @@ std::vector<std::uint64_t> ToFieldWords(const SidesAtFace& sides_at_face);
 std::vector<std::uint64_t> ToFieldWords(const FilledVelocity& filled_velocity);
 std::vector<std::uint64_t> ToFieldWords(const TransferFailure& transfer_failure);
 std::vector<std::uint64_t> ToFieldWords(const GridAtParticle& grid_at_particle);
+std::vector<std::uint64_t> ToFieldWords(const ParticlesToGridResult& particles_to_grid_result);
 std::vector<std::uint64_t> ToFieldWords(
     const grid::StaggeredGrid& staggered_grid,
     grid::CellBlockRange block_range,

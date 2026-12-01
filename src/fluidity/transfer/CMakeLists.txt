@@ -11,6 +11,7 @@ fluidity_add_headers(
   mix_particle_velocity.h
   on_processor_views.h
   particle_input_check.h
+  particles_to_grid.h
   same_side_weights.h
   solids_at_faces.h
   transfer_arrays.h
@@ -25,7 +26,7 @@ fluidity_add_headers(
 
 target_sources(
   fluidity
-  PRIVATE material_set.cc transfer_arrays_cpu.cc transfer_buffers_cpu.cc transfer_memory_estimate.cc transfer_message.cc
+  PRIVATE material_set.cc particles_to_grid_cpu.cc transfer_arrays_cpu.cc transfer_buffers_cpu.cc transfer_memory_estimate.cc transfer_message.cc
 )
 
 fluidity_add_test(
@@ -102,3 +103,6 @@ fluidity_add_test(
   face_visit_reference_test SOURCES testing/face_visit_reference.test.cc LABEL cpu LINKS fluidity_transfer_test_support
 )
 fluidity_add_test(face_sums_test SOURCES face_sums.test.cc LABEL cpu LINKS fluidity_transfer_test_support)
+fluidity_add_test(
+  particles_to_grid_test SOURCES particles_to_grid.test.cc LABEL cpu LINKS fluidity_transfer_test_support
+)

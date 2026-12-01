@@ -44,6 +44,7 @@
 #include "fluidity/transfer/grid_from_particles.h"
 #include "fluidity/transfer/grid_snapshot.h"
 #include "fluidity/transfer/material_set.h"
+#include "fluidity/transfer/particles_to_grid.h"
 #include "fluidity/transfer/solids_at_faces.h"
 #include "fluidity/transfer/transfer_arrays.h"
 #include "fluidity/transfer/transfer_buffers.h"
@@ -1042,6 +1043,10 @@ std::vector<std::uint64_t> ToFieldWords(const GridAtParticle& grid_at_particle) 
   words.push_back(static_cast<std::uint64_t>(grid_at_particle.grid_only_reason));
   words.push_back(grid_at_particle.carries_fitted_change ? 1U : 0U);
   return words;
+}
+
+std::vector<std::uint64_t> ToFieldWords(const ParticlesToGridResult& particles_to_grid_result) {
+  return {particles_to_grid_result.face_count_from_particles, particles_to_grid_result.face_count_too_few_particles};
 }
 
 std::vector<std::uint64_t> ToFieldWords(
