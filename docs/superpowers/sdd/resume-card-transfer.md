@@ -37,6 +37,10 @@ header read on the device; C arrays; FilledVelocitiesAtFace; kFillRadiusTries + 
 
 ## Owner items open
 
+- ASK (Task 19 check I1): at a size step, step 4 of a fill misses other-axis sources design 5.4 uses (the face search
+  is relative to its start; quarter starts of another level read the radius in the wrong widths). Recommendation: a
+  grid face search around a given centre and size level (design 02 line), one search per other axis from the filled
+  face. Alternative: record the approximation in 5.4. The case is a DISABLED test in grid_snapshot.test.cc.
 - The session link for git notes: none recorded this session (local CLI session f42f5f69-...). Commits without a note:
   rebuild 02115830, a244c147..f3e1e455 (8), ec610d3d when landed; planning 27008ca4, 9f7deb54, a98c74fb, cf9519e1.
   Ask once; add notes with `tools/add_session_note.py` (models: claude-opus-5-5, claude-sonnet-5-5).
