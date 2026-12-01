@@ -640,9 +640,9 @@ numbers of `main` come back to rounding), domain sides, plates and size steps.
 1. Check inputs: `material_is_counted` (5.8), grid version, grouping (`CheckGrouping` with `GroupingSettings{}`: a
    position written after grouping fails here first as `kParticlesNotGrouped`; `NaN > limit` is false, so a NaN
    position passes it), and for counted materials only finite positions (checked explicitly, so a NaN position cannot
-   slip through), velocities and fitted changes, masses finite and at least 0 (-0.0 passes; +inf and NaN fail with the
-   mass as
-   magnitude, Ruling 19; particles never hands such a mass to this module: the check is defensive, made by
+   slip through), velocities and fitted changes, masses finite and above 0 (0, -0.0, NaN and +inf fail with the mass
+   as magnitude, Ruling 19 as amended: step 4 decides a face's kind from the weight sum, so a mass of 0 would give a
+   NaN velocity; particles never hands such a mass to this module, decision 21: the check is defensive, made by
    `CheckParticleInput`).
 2. Per particle of a counted material, per axis: compute `S`, `G`, `mu` (5.1) into the working buffers (`TransferBuffers`).
 3. Per face of the range: visit the source blocks in increasing block index; in each, material by material
@@ -1180,7 +1180,7 @@ instruction" below means: recommended option (owner's standing instruction, 2026
     (both end `kInternalFault`, `kOutOfMemory`); the mapping of every failure is stated once in section 3. Source:
     recommended option (coordinator, transfer rulings 2026-11-30).
 21. **The mass check stays (Ruling 4).** Particles never hands a mass at or below 0 to transfer. Decision: the
-    mass check of pass 1 (finite and `>= 0`, Ruling 19) stays as a defensive check, tested on a hand-made
+    mass check of pass 1 (finite and `> 0`, Ruling 19) stays as a defensive check, tested on a hand-made
     `ParticleFields`; the stage-level
     failure tests use a non-finite `velocity.for_next_step` written after grouping (+inf fails the
     grouping check, `kParticlesNotGrouped`; NaN passes it and fails pass 1's explicit finite check, `kBadInput`; both
