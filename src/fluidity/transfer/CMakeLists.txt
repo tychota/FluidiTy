@@ -9,6 +9,8 @@ fluidity_add_headers(
   material_set.h
   mix_particle_velocity.h
   on_processor_views.h
+  particle_input_check.h
+  same_side_weights.h
   solids_at_faces.h
   transfer_arrays.h
   transfer_buffers.h
@@ -44,6 +46,17 @@ fluidity_add_test(
   SOURCES on_processor_views.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
+fluidity_add_test(particle_input_check_test SOURCES particle_input_check.test.cc LABEL cpu)
+fluidity_add_test(
+  particle_input_check_shared_gpu_compile_test
+  SOURCES particle_input_check.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(
+  same_side_weights_shared_gpu_compile_test
+  SOURCES same_side_weights.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
 fluidity_add_test(transfer_arrays_test SOURCES transfer_arrays.test.cc LABEL cpu)
 fluidity_add_test(transfer_arrays_no_gpu_test SOURCES transfer_arrays.no_gpu.test.cc LABEL no_gpu)
 fluidity_add_test(transfer_buffers_test SOURCES transfer_buffers.test.cc LABEL cpu)
@@ -70,4 +83,7 @@ fluidity_add_test_library(
 )
 fluidity_add_test(
   transfer_scenes_test SOURCES testing/transfer_scenes.test.cc LABEL cpu LINKS fluidity_transfer_test_support
+)
+fluidity_add_test(
+  same_side_weights_test SOURCES same_side_weights.test.cc LABEL cpu LINKS fluidity_transfer_test_support
 )
