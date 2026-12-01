@@ -75,6 +75,7 @@ fluidity_add_test(velocity_fit_test SOURCES velocity_fit.test.cc LABEL cpu)
 fluidity_add_test_library(
   fluidity_transfer_test_support
   SOURCES
+  testing/face_visit_reference.cc
   testing/fill_sources_reference.cc
   testing/transfer_scenes.cc
   LINKS
@@ -90,4 +91,7 @@ fluidity_add_test(
 )
 fluidity_add_test(
   same_side_weights_test SOURCES same_side_weights.test.cc LABEL cpu LINKS fluidity_transfer_test_support
+)
+fluidity_add_test(
+  face_visit_reference_test SOURCES testing/face_visit_reference.test.cc LABEL cpu LINKS fluidity_transfer_test_support
 )
