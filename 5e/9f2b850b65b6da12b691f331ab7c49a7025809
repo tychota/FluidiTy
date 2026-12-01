@@ -1,0 +1,27 @@
+tests/transfer/material_sets_across_stages.test.cc
+  s_57b17a821364a4::t_d14f6e9d5d1745 1-844,858
+  s_57b17a821364a4::t_b346d01b829999 845-857,859-881
+tests/transfer/failures_across_stages.test.cc
+  s_57b17a821364a4::t_1dbadd4f75b968 1-281
+  s_57b17a821364a4::t_9266a62a4a4747 282
+tests/transfer/CMakeLists.txt
+  s_57b17a821364a4::t_cfa45a6a608a48 198-233
+tests/transfer/material_sets_on_gpu.test.cc
+  s_57b17a821364a4::t_7746513eb39df6 1-1153
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5e9f2b850b65b6da12b691f331ab7c49a7025809",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
