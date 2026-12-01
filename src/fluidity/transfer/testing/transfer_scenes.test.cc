@@ -1,5 +1,6 @@
 #include "fluidity/transfer/testing/transfer_scenes.h"
 
+#include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -1185,15 +1186,6 @@ TEST(ToFieldWords, SnapshotNonPieceChanged_SameWords) {
   EXPECT_EQ(ComputeWordsOfBlockZero(*snapshot_case), base_words);
 }
 
-TEST(ToFieldWords, SnapshotRangePastTheGrid_GivesNoWords) {
-  auto snapshot_case = BuildSnapshotCase();
-  ASSERT_TRUE(snapshot_case.has_value());
-  const grid::CellBlockRange past_end = {.first_block = ComputeBlockCount(snapshot_case->uniform), .block_count = 1};
-  EXPECT_TRUE(
-      ToFieldWords(snapshot_case->uniform.grid, past_end, snapshot_case->scene.scene_arrays.before_forces).empty()
-  );
-}
-
 // The number of face places of the blocks of `block_range` that hold a face piece.
 std::size_t ComputeFacePieceCount(const grid::StaggeredGrid& staggered_grid, grid::CellBlockRange block_range) {
   const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
@@ -1285,6 +1277,80 @@ TEST(ToFieldWords, GridSnapshot_WordCountFollowsTheRange) {
       ToFieldWords(staggered_grid, kBlockZero, snapshot).size(),
       (ComputeFacePieceCount(staggered_grid, kBlockZero) * 14) + 5
   );
+}
+
+// Each failure of an array overload fails the enclosing test and gives no words.
+TEST(ToFieldWords, RangePastTheGrid_FailsTheTest_GivesNoWords) {
+  auto solid_scene = BuildSolidScene();
+  ASSERT_TRUE(solid_scene.has_value());
+  const grid::StaggeredGrid& staggered_grid = solid_scene->uniform.grid;
+  const SceneArrays& arrays = solid_scene->scene.scene_arrays;
+  const grid::CellBlockRange past_end = {.first_block = ComputeBlockCount(solid_scene->uniform), .block_count = 1};
+  std::vector<std::uint64_t> words = {1};
+  EXPECT_NONFATAL_FAILURE(words = ToFieldWords(staggered_grid, past_end, arrays.grid_from_particles), "reaches past");
+  EXPECT_TRUE(words.empty());
+  EXPECT_NONFATAL_FAILURE(words = ToFieldWords(staggered_grid, past_end, arrays.before_forces), "reaches past");
+  EXPECT_TRUE(words.empty());
+  EXPECT_NONFATAL_FAILURE(words = ToFieldWords(staggered_grid, past_end, arrays.cells_from_particles), "reaches past");
+  EXPECT_TRUE(words.empty());
+  EXPECT_NONFATAL_FAILURE(words = ToFieldWords(staggered_grid, past_end, arrays.solids_at_start), "reaches past");
+  EXPECT_TRUE(words.empty());
+}
+
+TEST(ToFieldWords, ArraysBoundToNoGrid_FailTheTest_GiveNoWords) {
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  const GridFromParticles unbound_grid_from_particles;
+  const GridSnapshot unbound_snapshot;
+  const CellsFromParticles unbound_cells;
+  const SolidsAtFaces unbound_solids;
+  std::vector<std::uint64_t> words = {1};
+  EXPECT_NONFATAL_FAILURE(
+      words = ToFieldWords(uniform->grid, kBlockZero, unbound_grid_from_particles),
+      "bound to no grid"
+  );
+  EXPECT_TRUE(words.empty());
+  EXPECT_NONFATAL_FAILURE(words = ToFieldWords(uniform->grid, kBlockZero, unbound_snapshot), "bound to no grid");
+  EXPECT_TRUE(words.empty());
+  EXPECT_NONFATAL_FAILURE(words = ToFieldWords(uniform->grid, kBlockZero, unbound_cells), "bound to no grid");
+  EXPECT_TRUE(words.empty());
+  EXPECT_NONFATAL_FAILURE(words = ToFieldWords(uniform->grid, kBlockZero, unbound_solids), "bound to no grid");
+  EXPECT_TRUE(words.empty());
+}
+
+// Arrays bound to the 9 blocks of the one-layer grid, read against the 27 blocks of the uniform grid.
+TEST(ToFieldWords, ArraysOfAnotherBlockCount_FailTheTest_GiveNoWords) {
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  auto one_layer = BuildOneLayerGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  ASSERT_TRUE(one_layer.has_value());
+  ASSERT_NE(ComputeBlockCount(*uniform), ComputeBlockCount(*one_layer));
+  auto scene = BuildEmptyScene(one_layer->grid, 3, FilledFromSolved::kNotKept);
+  ASSERT_TRUE(scene.has_value());
+  const SceneArrays& arrays = scene->scene_arrays;
+  std::vector<std::uint64_t> words = {1};
+  EXPECT_NONFATAL_FAILURE(words = ToFieldWords(uniform->grid, kBlockZero, arrays.grid_from_particles), "blocks but");
+  EXPECT_TRUE(words.empty());
+  EXPECT_NONFATAL_FAILURE(words = ToFieldWords(uniform->grid, kBlockZero, arrays.before_forces), "blocks but");
+  EXPECT_TRUE(words.empty());
+  EXPECT_NONFATAL_FAILURE(words = ToFieldWords(uniform->grid, kBlockZero, arrays.cells_from_particles), "blocks but");
+  EXPECT_TRUE(words.empty());
+  EXPECT_NONFATAL_FAILURE(words = ToFieldWords(uniform->grid, kBlockZero, arrays.solids_at_start), "blocks but");
+  EXPECT_TRUE(words.empty());
+}
+
+// An ingredient_count whose values do not fit in the ingredient_volume buffer.
+TEST(ToFieldWords, CellsWithOtherIngredientCount_FailTheTest_GiveNoWords) {
+  auto solid_scene = BuildSolidScene();
+  ASSERT_TRUE(solid_scene.has_value());
+  CellsFromParticles& cells = solid_scene->scene.scene_arrays.cells_from_particles;
+  cells.ingredient_count = 1000;
+  std::vector<std::uint64_t> words = {1};
+  EXPECT_NONFATAL_FAILURE(
+      words = ToFieldWords(solid_scene->uniform.grid, kBlockZero, cells),
+      "ingredient_count need at least"
+  );
+  EXPECT_TRUE(words.empty());
 }
 
 }  // namespace

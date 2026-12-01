@@ -312,10 +312,15 @@ std::expected<GridFromParticlesWithMemory, TransferFailure> BuildGridFromParticl
 //   CellsFromParticles   per cell place: mass, rest_volume, current_volume, then its ingredient_count values of
 //                        ingredient_volume.
 //   SolidsAtFaces        per face piece: outside_solid, side, every field of solid_velocity.
-// Requires: for an array output, `staggered_grid` is on the CPU and the arrays are bound to it.
-// Fails: an array output gives an empty vector when the range reaches past the grid's blocks or a read of an array
-//   fails (kWrongGridVersion for an array bound to no grid). A real output is never empty, so an empty result cannot
-//   equal one.
+//   The outputs of the particles-to-grid and grid-to-particles stages have no overload yet; the task that adds
+//   each of those types adds its overload.
+// Requires: for an array output, `staggered_grid` is on the CPU and the arrays are bound to it. Call it where a running
+//   test can record a failure.
+// Fails: an array output gives an empty vector and fails the running test (gtest ADD_FAILURE, naming what failed)
+//   when the range reaches past the grid's blocks, when an array is bound to no grid or holds another block count than
+//   the grid (for ingredient_volume, fewer values than the grid's blocks and ingredient_count need), or when a read of
+//   an array fails. Every array the overload reads is checked. A failed read can therefore never make a test pass,
+//   even a test that compares two failed results as equal.
 std::vector<std::uint64_t> ToFieldWords(const SidesAtFace& sides_at_face);
 std::vector<std::uint64_t> ToFieldWords(const FilledVelocity& filled_velocity);
 std::vector<std::uint64_t> ToFieldWords(const TransferFailure& transfer_failure);

@@ -1,5 +1,7 @@
 #include "fluidity/transfer/testing/transfer_scenes.h"
 
+#include <gtest/gtest.h>
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -941,17 +943,47 @@ void ApplyMaterialSetKeyWords(const MaterialSetKey& key, std::vector<std::uint64
   words.push_back(key.counted_material_count);
 }
 
-// Copies all the bound values of `values` to `cpu_values`. False when the values are bound to no grid or the copy
-// failed; `cpu_values` is then unspecified.
+// Copies all the bound values of `values` to `cpu_values`. When the values are bound to no grid, hold a block count
+// other than `grid_block_count`, or the copy fails, the running test fails with the name of `values` and the reason,
+// and the result is false; `cpu_values` is then unspecified.
 template <typename Value, int kPlacesPerBlock>
-bool ReadAllValues(const grid::GridValues<Value, kPlacesPerBlock>& values, std::vector<Value>& cpu_values) {
-  cpu_values.clear();
-  cpu_values.resize(std::size_t{values.block_count()} * kPlacesPerBlock);
-  return grid::ReadValues<Value, kPlacesPerBlock>(values, cpu_values).has_value();
+bool ReadAllValues(
+    const char* values_name,
+    const grid::GridValues<Value, kPlacesPerBlock>& values,
+    std::uint32_t grid_block_count,
+    std::vector<Value>& cpu_values
+) {
+  if (values.grid_version().value == 0) {
+    ADD_FAILURE() << "ToFieldWords: " << values_name << " is bound to no grid";
+    return false;
+  }
+  if (values.block_count() != grid_block_count) {
+    ADD_FAILURE() << "ToFieldWords: " << values_name << " holds " << values.block_count() << " blocks but the grid has "
+                  << grid_block_count;
+    return false;
+  }
+  cpu_values = std::vector<Value>(std::size_t{values.block_count()} * kPlacesPerBlock);
+  const std::expected<void, grid::GridFailure> read = grid::ReadValues<Value, kPlacesPerBlock>(values, cpu_values);
+  if (!read.has_value()) {
+    ADD_FAILURE() << "ToFieldWords: reading " << values_name << " failed with grid error "
+                  << static_cast<int>(read.error().error);
+    return false;
+  }
+  return true;
+}
+
+// Copies `ingredient_volume` to `cpu_ingredient_volume`, which has the buffer's size. When the copy fails the running
+// test fails and the result is false.
+bool ReadIngredientVolume(const Buffer<double>& ingredient_volume, std::vector<double>& cpu_ingredient_volume) {
+  if (!ReadBuffer(ingredient_volume, std::span<double>(cpu_ingredient_volume)).has_value()) {
+    ADD_FAILURE() << "ToFieldWords: reading cells_from_particles.ingredient_volume failed";
+    return false;
+  }
+  return true;
 }
 
 // The face places of the blocks of `block_range` that hold a face piece, in index order. Empty with `is_in_grid`
-// false when the range reaches past the grid's blocks.
+// false, and the running test failed, when the range reaches past the grid's blocks.
 struct FacePlacesOfRange {
   bool is_in_grid = false;
   std::vector<std::size_t> places;
@@ -962,6 +994,8 @@ FacePlacesOfRange FindFacePlacesOfRange(const grid::StaggeredGrid& staggered_gri
   FacePlacesOfRange found;
   const std::uint64_t end_block = std::uint64_t{block_range.first_block} + block_range.block_count;
   if (end_block > tables.block_count) {
+    ADD_FAILURE() << "ToFieldWords: the range of blocks " << block_range.first_block << " + " << block_range.block_count
+                  << " reaches past the grid's " << tables.block_count << " blocks";
     return found;
   }
   found.is_in_grid = true;
@@ -1016,6 +1050,7 @@ std::vector<std::uint64_t> ToFieldWords(
     const GridFromParticles& grid_from_particles
 ) {
   const FacePlacesOfRange found = FindFacePlacesOfRange(staggered_grid, block_range);
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
   std::vector<double> mass;
   std::vector<double> momentum;
   std::vector<double> force;
@@ -1023,12 +1058,17 @@ std::vector<std::uint64_t> ToFieldWords(
   std::vector<double> velocity;
   std::vector<FaceValueKind> value_kind;
   std::vector<SidesAtFace> sides_reaching;
-  const bool is_read = found.is_in_grid && ReadAllValues(grid_from_particles.mass, mass)
-      && ReadAllValues(grid_from_particles.momentum, momentum) && ReadAllValues(grid_from_particles.force, force)
-      && ReadAllValues(grid_from_particles.weight_sum, weight_sum)
-      && ReadAllValues(grid_from_particles.velocity, velocity)
-      && ReadAllValues(grid_from_particles.value_kind, value_kind)
-      && ReadAllValues(grid_from_particles.sides_reaching, sides_reaching);
+  const bool is_read = found.is_in_grid
+      && ReadAllValues("grid_from_particles.mass", grid_from_particles.mass, tables.block_count, mass)
+      && ReadAllValues("grid_from_particles.momentum", grid_from_particles.momentum, tables.block_count, momentum)
+      && ReadAllValues("grid_from_particles.force", grid_from_particles.force, tables.block_count, force)
+      && ReadAllValues("grid_from_particles.weight_sum", grid_from_particles.weight_sum, tables.block_count, weight_sum)
+      && ReadAllValues("grid_from_particles.velocity", grid_from_particles.velocity, tables.block_count, velocity)
+      && ReadAllValues("grid_from_particles.value_kind", grid_from_particles.value_kind, tables.block_count, value_kind)
+      && ReadAllValues("grid_from_particles.sides_reaching",
+                       grid_from_particles.sides_reaching,
+                       tables.block_count,
+                       sides_reaching);
   std::vector<std::uint64_t> words;
   if (!is_read) {
     return words;
@@ -1054,6 +1094,7 @@ std::vector<std::uint64_t> ToFieldWords(
     const GridSnapshot& grid_snapshot
 ) {
   const FacePlacesOfRange found = FindFacePlacesOfRange(staggered_grid, block_range);
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
   std::vector<double> velocity;
   std::vector<FaceValueKind> value_kind;
   std::vector<std::uint8_t> is_source;
@@ -1062,12 +1103,20 @@ std::vector<std::uint64_t> ToFieldWords(
   std::vector<FilledVelocitiesAtFace> filled;
   std::vector<FilledVelocitiesAtFace> filled_from_solved;
   const bool has_filled_from_solved = grid_snapshot.filled_from_solved.grid_version().value != 0;
-  bool is_read = found.is_in_grid && ReadAllValues(grid_snapshot.velocity, velocity)
-      && ReadAllValues(grid_snapshot.value_kind, value_kind) && ReadAllValues(grid_snapshot.is_source, is_source)
-      && ReadAllValues(grid_snapshot.side, side) && ReadAllValues(grid_snapshot.outside_solid, outside_solid)
-      && ReadAllValues(grid_snapshot.filled, filled);
+  bool is_read = found.is_in_grid
+      && ReadAllValues("grid_snapshot.velocity", grid_snapshot.velocity, tables.block_count, velocity)
+      && ReadAllValues("grid_snapshot.value_kind", grid_snapshot.value_kind, tables.block_count, value_kind)
+      && ReadAllValues("grid_snapshot.is_source", grid_snapshot.is_source, tables.block_count, is_source)
+      && ReadAllValues("grid_snapshot.side", grid_snapshot.side, tables.block_count, side)
+      && ReadAllValues("grid_snapshot.outside_solid", grid_snapshot.outside_solid, tables.block_count, outside_solid)
+      && ReadAllValues("grid_snapshot.filled", grid_snapshot.filled, tables.block_count, filled);
   if (is_read && has_filled_from_solved) {
-    is_read = ReadAllValues(grid_snapshot.filled_from_solved, filled_from_solved);
+    is_read = ReadAllValues(
+        "grid_snapshot.filled_from_solved",
+        grid_snapshot.filled_from_solved,
+        tables.block_count,
+        filled_from_solved
+    );
   }
   std::vector<std::uint64_t> words;
   if (!is_read) {
@@ -1100,6 +1149,8 @@ std::vector<std::uint64_t> ToFieldWords(
   const std::uint64_t end_block = std::uint64_t{block_range.first_block} + block_range.block_count;
   std::vector<std::uint64_t> words;
   if (end_block > tables.block_count) {
+    ADD_FAILURE() << "ToFieldWords: the range of blocks " << block_range.first_block << " + " << block_range.block_count
+                  << " reaches past the grid's " << tables.block_count << " blocks";
     return words;
   }
   constexpr auto kCellPlaces = static_cast<std::size_t>(grid::kCellPlacesPerBlock);
@@ -1108,13 +1159,25 @@ std::vector<std::uint64_t> ToFieldWords(
   std::vector<double> rest_volume;
   std::vector<double> current_volume;
   std::vector<double> ingredient_volume(cells_from_particles.ingredient_volume.size());
-  const bool is_read = ReadAllValues(cells_from_particles.mass, mass)
-      && ReadAllValues(cells_from_particles.rest_volume, rest_volume)
-      && ReadAllValues(cells_from_particles.current_volume, current_volume)
-      && ReadBuffer(cells_from_particles.ingredient_volume, std::span<double>(ingredient_volume)).has_value();
+  const bool is_read = ReadAllValues("cells_from_particles.mass", cells_from_particles.mass, tables.block_count, mass)
+      && ReadAllValues("cells_from_particles.rest_volume",
+                       cells_from_particles.rest_volume,
+                       tables.block_count,
+                       rest_volume)
+      && ReadAllValues("cells_from_particles.current_volume",
+                       cells_from_particles.current_volume,
+                       tables.block_count,
+                       current_volume)
+      && ReadIngredientVolume(cells_from_particles.ingredient_volume, ingredient_volume);
   const std::size_t first_place = std::size_t{block_range.first_block} * kCellPlaces;
   const std::size_t end_place = static_cast<std::size_t>(end_block) * kCellPlaces;
-  if (!is_read || end_place * ingredient_count > ingredient_volume.size()) {
+  if (!is_read) {
+    return words;
+  }
+  if (std::size_t{tables.block_count} * kCellPlaces * ingredient_count > ingredient_volume.size()) {
+    ADD_FAILURE() << "ToFieldWords: cells_from_particles.ingredient_volume holds " << ingredient_volume.size()
+                  << " values but the grid and ingredient_count need at least "
+                  << std::size_t{tables.block_count} * kCellPlaces * ingredient_count;
     return words;
   }
   for (std::size_t place = first_place; place < end_place; ++place) {
@@ -1138,11 +1201,20 @@ std::vector<std::uint64_t> ToFieldWords(
     const SolidsAtFaces& solids_at_faces
 ) {
   const FacePlacesOfRange found = FindFacePlacesOfRange(staggered_grid, block_range);
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
   std::vector<std::uint8_t> outside_solid;
   std::vector<contact::PlateSide> side;
   std::vector<contact::SolidVelocitySample> solid_velocity;
-  const bool is_read = found.is_in_grid && ReadAllValues(solids_at_faces.outside_solid, outside_solid)
-      && ReadAllValues(solids_at_faces.side, side) && ReadAllValues(solids_at_faces.solid_velocity, solid_velocity);
+  const bool is_read = found.is_in_grid
+      && ReadAllValues("solids_at_faces.outside_solid",
+                       solids_at_faces.outside_solid,
+                       tables.block_count,
+                       outside_solid)
+      && ReadAllValues("solids_at_faces.side", solids_at_faces.side, tables.block_count, side)
+      && ReadAllValues("solids_at_faces.solid_velocity",
+                       solids_at_faces.solid_velocity,
+                       tables.block_count,
+                       solid_velocity);
   std::vector<std::uint64_t> words;
   if (!is_read) {
     return words;
