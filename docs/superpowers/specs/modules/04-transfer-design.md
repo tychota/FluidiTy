@@ -166,6 +166,8 @@ struct ParticlesToGridResult {                                // NEW
   std::uint64_t face_count_from_particles;
   std::uint64_t face_count_too_few_particles;
 };
+// Requires: the piece holds `blocks`, its touching border and the touching border of those (otherwise the sums of
+// border particles differ from the whole grid's). (Ruling 21, coordinator, owner told, 2026-12-01.)
 std::expected<ParticlesToGridResult, TransferFailure> ParticlesToGrid(
     const ParticlesToGridInputs& inputs, const TransferSettings& settings, GridFromParticles& grid_from_particles,
     TransferBuffers& transfer_buffers);
@@ -569,10 +571,14 @@ and `CellsFromParticles` of the set holding the liquid, after `ParticlesToGrid`.
 What the grid's code decides and this design must follow (grid design 3.7, 5.4, 5.5, 12; A112, A114). The method
 sections below are not yet rewritten for it; the transfer plan applies it.
 
-- **Sums made in the particle's range, carried.** A particle's `NearbyFaceSums` (three fields: `weight_sum`,
-  `raw_weight_change_sum`, `mean_offset`; 56 B per axis, 168 B per particle) are computed in the range that holds
-  the particle's cell and carried with the particle. The near border does not cover them: they read faces two
-  touching steps away (A112; grid test `BuildRangeWithBorder.ParticleSums_NeedAFaceBeyondTheNearBorder`).
+- **Sums made in the piece, two touching layers out.** A particle's `NearbyFaceSums` (three fields: `weight_sum`,
+  `raw_weight_change_sum`, `mean_offset`; 56 B per axis, 168 B per particle) read faces two touching steps from the
+  faces it adds to (A112; grid test `BuildRangeWithBorder.ParticleSums_NeedAFaceBeyondTheNearBorder`). The stage
+  computes them in the piece: exact for every particle that adds to a face of `blocks` when the piece holds `blocks`,
+  its touching border, and the touching border of both (design 11 5.8: in pass 1, stage 3's layer). A112's "carried"
+  is not needed there. Pass 2 reports a failure only for a particle whose cell's block is in `blocks`; the sums of the
+  other loaded particles may be wrong and are never read by a face of `blocks`. (Ruling 21, coordinator, owner told,
+  2026-12-01.)
 - **Gathered where `FindCellAt` puts it.** Each particle is gathered in the range of `FindCellAt` at the exact double
   position its weights use; a particle moved since it was grouped is grouped again first (A112). A cell owns its low
   sides, not its high sides: a particle on the high side of a range cell belongs to the next cell, possibly a border
@@ -645,6 +651,9 @@ numbers of `main` come back to rounding), domain sides, plates and size steps.
    NaN velocity; particles never hands such a mass to this module, decision 21: the check is defensive, made by
    `CheckParticleInput`).
 2. Per particle of a counted material, per axis: compute `S`, `G`, `mu` (5.1) into the working buffers (`TransferBuffers`).
+   A failure here is reported only for a particle whose cell's block (`ToCellBlockIndex(FindCellAt(...))`) is in
+   `blocks`: the sums of the outer loaded particles may be wrong and no face of `blocks` reads them, so a batch fails
+   exactly when one piece does. (Ruling 21, coordinator, owner told, 2026-12-01.)
 3. Per face of the range: visit the source blocks in increasing block index; in each, material by material
    (ascending `material_index` among the counted), each in grouped order (block, cell place, id), the particles of
    the cells `FindCellsNearFace` names (`cell_begin` counts from `group_begin[b]`). For each particle with positive
@@ -887,7 +896,9 @@ result struct or the failure record, nothing else. Reading a buffer back is an e
 
 **Ranges and border.** `ParticlesToGrid(blocks)` writes faces owned by `blocks` and reads the particle
 groups of every block that `FindCellsNearFace` can name: the border is `grid::BorderWidth::kTouchingCells`
-(the cells touching a face's two cells; `main`'s mixed-size weights reached two cell widths). The snapshot
+(the cells touching a face's two cells; `main`'s mixed-size weights reached two cell widths), and the piece also holds
+the touching border of that border, so the sums of every particle that adds to a face of `blocks` are exact (design
+11 5.8: in pass 1, stage 3's layer; Ruling 21). The snapshot
 stages write faces of `blocks` and read source faces up to 4 cell widths away
 (`grid::BorderWidth::kFourCellWidths`). `GridToParticles(blocks)` writes particles grouped
 in `blocks` and reads snapshot faces within the particle reach. A batched run must load those borders; the

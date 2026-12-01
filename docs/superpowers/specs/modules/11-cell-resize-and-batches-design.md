@@ -1643,7 +1643,10 @@ around it the border of the stage before, and so on (`FindStackedBorder`: one bu
 counts come back; A17), and stage `i` runs on the range plus the borders of the stages after it. Pass 1 stacks
 touching, touching, four cell widths, touching, touching (the borders of stages 9, 8, 5, 4 and 3, the last because
 `ComputeSolidCoverage` reads the particles of stage 3's own touching border; about five layers of blocks at the
-biggest size in the range; the slab figures of 5.9 and the A68 rows count these five: `T + 10`);
+biggest size in the range; the slab figures of 5.9 and the A68 rows count these five: `T + 10`; stage 3's layer also
+serves stage 4: the sums of a particle in stage 4's border read faces one touching layer further (design 04, section
+4); a row of 7 checks that the layer after stage 4's in `kStages` order is at least `kTouchingCells`; Ruling 21,
+coordinator, owner told, 2026-12-01);
 pass 2 stacks four cell widths and touching (about two), because `velocity_after_pressure` is a whole-grid array
 and needs no border. The piece is built with the buffer form of `grid::BuildGridPiece`; its map is read back once
 per load (4 B per loaded block) to compute the `BlockCopy` runs on the CPU. Values computed in border blocks are
@@ -2042,6 +2045,7 @@ copies). Replaced byte identity between modes (`plan-decisions.md` "Batched solv
 |---|---|
 | `ApplyStagesInBatches, EveryStagePrefix_SameBytesAsOnePiece` | `ApplyStagesInBatches, PassOneStagePrefix_SameBytesAsWholeGrid` (local pass-1 outputs only: the border check) |
 | `ApplyStagesInBatches, CutInsideALayer_SameBytes` | `ApplyStagesInBatches, CutInsideALayer_SameBytesAsLayerCut` |
+| (none; Ruling 21, coordinator, owner told, 2026-12-01) | `ApplyStagesInBatches, CarriedSumsGeometry_SameFieldsAsOnePiece` |
 | `ApplyStagesInBatches, Small*_SameBytesAsOnePieceForEveryCut` (4: wave, syrup, fire, snow) | `..._SameBytesForEveryCut` and `..._WithinStepToleranceOfOnePiece` (4 each, both batched modes) |
 | `Batches, FloatingBox_SameBytesAsOnePiece` (handed by solids) | `Batches, FloatingBox_WithinStepToleranceOfOnePiece` |
 | `TryStep, BatchedFireBesideWater_SameBytes` (handed by gas) | `TryStep, BatchedFireBesideWater_WithinStepTolerance` |

@@ -31,3 +31,6 @@
   not 0.
 - Task 15 (as built): offsets compared within 1e-12 cell widths; no own-face skip (a solved face is its own source in
   5.5); `FillSourcesExpectation` says whether an empty list is allowed.
+
+- Ruling 21 (coordinator, owner told, 2026-12-01), for the step/batches plan (module 10/11): the `kStages` layer row
+  checks that the layer after stage 4's in `kStages` order is at least `kTouchingCells` (design 11 5.8, section 7).

@@ -1465,8 +1465,9 @@ surrounding cells needs more than the border promises (open point for the pressu
 
 **Transfer and the near width (A112).** `BuildRangeWithBorder` keeps one width, `kTouchingCells`, for the transfer
 step: it holds what a face piece of the range needs to weigh a particle, given the particle's `NearbyFaceSums`. Two
-conditions bind the transfer design: a particle's sums are computed in the range that holds the particle's cell and
-carried with the particle (the sums read faces two touching steps away, beyond the near border); and each particle
+conditions bind the transfer design: a particle's sums are computed where the particle's cell and one touching layer
+beyond it are loaded, and carried only when a piece is narrower (the sums read faces two touching steps away, beyond
+the near border; Ruling 21, coordinator, owner told, 2026-12-01); and each particle
 is gathered in the range of `FindCellAt` at the exact position its weights use (a particle moved since it was grouped
 is grouped again first).
 
@@ -2229,8 +2230,9 @@ Each question keeps its text. "Recommended option" means: recommended option (ow
     does; it includes every bigger block up to size level 0 of each block of the set and of each block read (a stated
     superset; about 9 % more border blocks). The near width also covers, for each face piece of the set, the cells
     that can list it as a nearby face; `BuildRangeWithBorder` keeps one width, and the three-argument form of 3.7 is
-    not built. Binding the transfer design: a particle's sums are computed in the range holding its cell and carried
-    with it, and each particle is gathered in the range of `FindCellAt` at the exact position its weights use. A
+    not built. Binding the transfer design: a particle's sums are computed where its cell and one touching layer beyond
+    it are loaded, carried only when a piece is narrower (Ruling 21), and each particle is gathered in the range of
+    `FindCellAt` at the exact position its weights use. A
     reader called outside the rule in a grid piece returns none, like the grid's edge. Replaces the rule "from the
     set's cells only" of 5.5 and the comment of `BorderWidth` in 3.7. Source: owner answers A111, A112 (2026-11-23).
 46. **(A113) Border search by forward marking.** One place of the set at a time runs the shared marking functions and

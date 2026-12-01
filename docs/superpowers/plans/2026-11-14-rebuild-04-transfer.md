@@ -724,10 +724,18 @@ which plausible wrong implementation do the tests accept? **Needs:** Task 16. **
   fails if not), `StorageOrderChanged_SameFields` (scene B adds the cloud in a seeded shuffle of its
   cells, stable inside each cell: ids differ across cells and agree in order inside each, as design 7's row says),
   `RunTwice_SameFields`, `SplitIntoTwoRanges_SameFields` (Review Focus 4, Ruling 1: the size-step cloud of 200,
-  `BuildRanges(grid, n)` with n = 5 (two ranges of the 10 blocks); each range with `BuildRangeWithBorder`, a
-  `GridPiece`, a loaded try (a second `BuildSceneParticles` owner with the same materials) by
+  `BuildRanges(grid, n)` with n = 5 (two ranges of the 10 blocks); each range with the two-layer piece (Ruling 21,
+  coordinator, owner told, 2026-12-01: the range, `FindBorderBlocks(range, kTouchingCells)` and
+  `FindBorderBlocks(that, kTouchingCells)`, in place of `BuildRangeWithBorder`; the stage gates a pass-2 failure on
+  `ToCellBlockIndex(FindCellAt(...))` in `inputs.blocks`, the block the grouping already gives, which makes M5's
+  comment "the batch that owns them computes the same values" true), a `GridPiece`, a loaded try
+  (a second `BuildSceneParticles` owner with the same materials) by
   `WriteParticleGroups(loaded, piece, whole)`, `ParticlesToGrid` on the piece with its range; each face of the range
-  equals the one-piece run through `block_in_whole_grid()`, by `ToFieldWords`).
+  equals the one-piece run through `block_in_whole_grid()`, by `ToFieldWords`). Two rows on the carried-sums geometry
+  (a transfer scene with a particle in the touching layer that reaches a range face and a face in the layer beyond),
+  `blocks` = the range: (1) fields equal to one piece, exact; (2) a particle in the outer layer placed so that in the
+  piece it has no same-side face (its same-side faces lie outside the piece) while it has one in the whole grid: the
+  batch succeeds and equals one piece. Row (2) fails on today's code, row (1) passes.
 - If the design is wrong: stop BLOCKED with the grid, the range and the two field lists.
 
 - [ ] Failing tests; fix what they show in `particles_to_grid_cpu.cc`; gate; commit. Subject: `Test the order, failures
