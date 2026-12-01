@@ -937,12 +937,17 @@ test's own magnitude: `M = sum of |contribution|` for a sum, `U` = largest speed
 | `MaterialSets, BadMaskOrWrongSet_IsReported` | mask too short, an entry 2, all zero; set A's snapshot with set B's mask; `CheckMaterialSets` with a material in two sets and one in none | `kBadInput` with the material index; `kWrongMaterialSet`; `kBadInput`, lowest index first | exact |
 | `TransferError, EveryValue_HasNameAndMessage` | every enumerator | `ToName` is the lower snake case name without `k`, unique; `ToMessage` not empty | exact |
 
-**Python reference (one piece listed):** `reference/transfer/least_squares.py`, about 60 lines: the fill
-fit and the fitted change through `numpy.linalg.lstsq` on explicit lists of weights, offsets and values.
-It removes one uncertainty analytic tests cannot: that the streamed Givens QR with its pivoted rank check and the
-Cholesky spread solve return the least-squares answer for data that is not linear and for nearly rank-deficient face
-sets (expected values there have no closed form). Compared within `1e-9 U`. `transfers.py` and
-`mac_transport_3d.py` are not ported.
+**Python reference (one piece listed; owner, 2026-12-01, Ruling 18):** `reference/transfer/least_squares.py`: the
+fill fit and the fitted change solved exactly with Python's `fractions` on the double inputs (a 4x4 and a 3x3
+rational solve), independent of the hand-written QR and Cholesky and of LAPACK. It removes one uncertainty analytic
+tests cannot: that the streamed Givens QR with its pivoted rank check and the Cholesky spread solve return the
+least-squares answer for data that is not linear and for face sets near rank loss as the grid builds them. Those are
+lattice sets: for the spread, a layer of faces whose weight is 1e-6 to 1e-12 of the trace (a particle near a cell
+edge), oblique plates dropping far faces, and a size-step stencil; for the fill, lattice sources on one plane plus one
+source a cell off it, and exactly flat lattice sets, which must lose rank. Random points a small distance off a plane
+are not used: no double method, NumPy's included, is a reference there (measured 2026-12-01: NumPy 5e-5 U off the
+exact answer), and grid faces are never thin that way. Compared within `1e-9 U`; measured near 1e-16 U on 3,371
+lattice sets with shares down to 1.2e-12. `transfers.py` and `mac_transport_3d.py` are not ported.
 **Lean proofs: none.** The identities this module relies on (`sum n = 1`, `sum n rc = 0`, `sum dn = 0`,
 linear reproduction given an invertible spread) are three-line algebra and are checked numerically on random
 neighbourhoods above. `UniformTransfer.lean` proves the quadratic weight curve (grid's decision) and the

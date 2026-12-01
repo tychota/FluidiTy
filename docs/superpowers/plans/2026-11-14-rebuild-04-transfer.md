@@ -598,26 +598,29 @@ unchanged-tools skip counts `reference/`, nothing changes without the folder. **
 nearly rank-deficient case discriminate? (3) which plausible wrong implementation do the tests accept? **Needs:** Task
 13, Task 13a, Task 4a. **Touches:** `reference/transfer/least_squares.py`, `reference/transfer/least_squares_test.py`,
 `tests/transfer/data/least_squares_cases.txt`, `tests/transfer/fits_against_least_squares.test.cc`,
-`tests/transfer/CMakeLists.txt`, `pyproject.toml`, `uv.lock`.
+`tests/transfer/CMakeLists.txt` (no `pyproject.toml` change).
 
 **Brief:**
 - Design sections: 7 ("Python reference"), 5.4 step 2, 5.6.
 - Consumes, checked: `grid::ComputeCholeskyInverse` (public from Task 4a, `grid/nearby_face_weights.h`),
   `SolveLinearFit`, `ApplySpreadInverse` (Task 13).
-- Decided: `fill_fit(offsets, values)` and `fitted_change(weights, centred_offsets, values)` through
-  `numpy.linalg.lstsq` (the second on rows scaled by `sqrt(weight)`), about 60 lines, Z-up. `write_cases(path)` writes
-  40 cases, `numpy.random.default_rng(20261114)`: 20 non-linear (`sin(3 x) + y^2 - z`), 20 nearly rank-deficient
-  (coplanar offsets plus `1e-6` along the normal); 6 of each kind have 65 to 343 sources (Ruling 16); one per line `kind
-  count offsets... weights... values... expected...`, every number `float.hex`. NumPy (newest 2.x that resolves) joins
-  the `dev` group. The gate runs the Python test (Task 13a).
+- Decided (Ruling 18, owner 2026-12-01; replaces the NumPy cases): `fill_fit(offsets, values)` and
+  `fitted_change(weights, centred_offsets, values)` solved exactly with `fractions.Fraction` on the double inputs,
+  rounded once to double; no NumPy, no new dependency. `write_cases(path)` writes 40 cases from
+  `random.Random(20261114)`, one per line `kind count offsets... weights... values... expected...`, every number
+  `float.hex`: 16 non-linear on lattice offsets (`sin(3 x) + y^2 - z`, 6 of them 65 to 343 sources, Ruling 16); 12
+  spread cases from 3x3x3 quadratic stencils of one face axis with the particle 1e-3 to 1e-6 cells from a cell edge
+  (layer weight share 1e-6 to 1e-12), half with an oblique plate dropping the far faces, two on a size-step stencil;
+  12 fill cases of lattice sources on one plane plus one source a cell off it (full rank) and exactly flat sets (rank
+  loss). Values are centred on their weighted mean for the spread (A114).
 - Tests: Python `test_cases_file_is_current` (regenerate into `tmp_path`, equal text),
-  `test_fill_fit_reproduces_linear_data`. Functional, `cpu`, 40 cases: `SolveLinearFit, MatchesLeastSquaresReference`
-  (streamed fit, the cases above 64 sources included) and `ApplySpreadInverse, MatchesLeastSquaresReference` (the case's
-  spread inverted by the grid's `ComputeCholeskyInverse`, then the product) within `1e-9 U` (`U` the case's largest
-  `|value|`); a case NumPy ranks deficient must lose rank in C++.
+  `test_fill_fit_reproduces_linear_data`, `test_flat_lattice_set_loses_rank`. Functional, `cpu`, 40 cases:
+  `SolveLinearFit, MatchesExactReference` and `ApplySpreadInverse, MatchesExactReference` (the case's spread inverted
+  by the grid's `ComputeCholeskyInverse`, then the product, values centred) within `1e-9 U`; a case the reference
+  ranks deficient loses rank in C++; a spread case whose share is at or below `grid::kMinPivotShare` is declined.
 
-- [ ] Failing tests; write the reference and data; run both; gate; commit. Subject: `Check the two fits against a NumPy
-      least-squares reference`. Body: the uncertainty it removes (design 7).
+- [ ] Failing tests; write the reference and data; run both; gate; commit. Subject: `Check the two fits against an
+      exact reference`. Body: the uncertainty it removes (design 7).
 
 ### Task 15: Which source faces a fill uses, stated per face
 
