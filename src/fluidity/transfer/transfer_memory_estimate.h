@@ -74,11 +74,11 @@ std::vector<MemoryEstimateEntry> BuildTransferMemoryEstimate(
 // sum (base/memory_count.h).
 //
 // Method: the pass-2 thread keeps the list of the faces near its particle and its weights as locals, more than the
-//   driver's default stack of 1,024 bytes per thread (transfer/particles_to_grid_gpu.h states the bytes by function),
-//   and the driver gives each resident thread that stack. The bytes per thread come from the compiled functions
-//   (cudaFuncGetAttributes).
+//   driver's default stack of 1,024 bytes per thread (transfer/particles_to_grid_gpu.h and transfer/grid_snapshot_gpu.h
+//   state the bytes by function; the entry takes the larger of the two files' largest), and the driver gives each
+//   resident thread that stack. The bytes per thread come from the compiled functions (cudaFuncGetAttributes).
 // Example: 55,296 resident threads of a 36-multiprocessor sm_120 card, times the bytes per thread of the compiled
-//   functions (kParticlesToGridStackBytes at most). RunOn::kCpu: 0.
+//   functions (kParticlesToGridStackBytes or kGridSnapshotStackBytes at most). RunOn::kCpu: 0.
 // Fails: kRunOnCallFailed  RunOn::kGpu cannot run (CheckCanRunOn), or a query of the GPU failed.
 // Read: docs/method-paper/fluidity-method.typ <sec-memory-estimate>
 std::expected<MemoryEstimateEntry, TransferFailure> BuildTransferStackEstimate(RunOn run_on);

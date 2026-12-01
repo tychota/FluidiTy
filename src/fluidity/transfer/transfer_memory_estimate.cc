@@ -21,6 +21,7 @@
 
 #if defined(FLUIDITY_HAS_GPU)
 #include "fluidity/base/run_on_call.h"
+#include "fluidity/transfer/grid_snapshot_gpu.h"
 #include "fluidity/transfer/particles_to_grid_gpu.h"
 #endif
 
@@ -166,6 +167,7 @@ std::expected<MemoryEstimateEntry, TransferFailure> BuildTransferStackEstimate(R
   std::uint64_t bytes_per_thread = 0;
   std::uint64_t resident_threads = 0;
   if (ReadParticlesToGridStackOnGpu(&bytes_per_thread) != RunOnCallStatus::kDone
+      || ReadGridSnapshotStackOnGpu(&bytes_per_thread) != RunOnCallStatus::kDone
       || ComputeParticlesToGridResidentThreadsOnGpu(&resident_threads) != RunOnCallStatus::kDone) {
     return std::unexpected(TransferFailure{.error = TransferError::kRunOnCallFailed});
   }
