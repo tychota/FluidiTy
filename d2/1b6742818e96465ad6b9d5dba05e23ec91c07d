@@ -1,0 +1,29 @@
+src/fluidity/transfer/grid_to_particles.h
+  s_57b17a821364a4::t_96efd070945975 122-123
+src/fluidity/transfer/grid_to_particles_gpu.cu
+  s_57b17a821364a4::t_8ca225f52fa189 7,16-18,76-89,91-92,95,115-140,160-161,299,303-304
+src/fluidity/transfer/grid_to_particles_gpu.h
+  s_57b17a821364a4::t_b74fe7010ef970 19-25,93-95,98-100
+src/fluidity/transfer/grid_to_particles_steps.h
+  s_57b17a821364a4::t_23e5c2caa04bb6 23-24,166-186,193-195,201-215
+src/fluidity/transfer/testing/grid_to_particles_cases.h
+  s_57b17a821364a4::t_3040c07f023fe6 4
+tests/transfer/grid_to_particles_on_gpu.test.cc
+  s_57b17a821364a4::t_19c36e9a576f4f 267-300
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d21b6742818e96465ad6b9d5dba05e23ec91c07d",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
