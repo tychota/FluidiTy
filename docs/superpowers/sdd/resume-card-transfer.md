@@ -4,18 +4,16 @@ For a fresh coordinator session. Read this, then `how-to-run-a-module.md` and `d
 then the ledger `../FluidiTy-rebuild/.superpowers/sdd/2026-11-30-rebuild-04-transfer/progress.md` (its "Rulings"
 part and its last lines hold every hand-back of this session).
 
-## Where things are (updated 2026-11-30, late)
+## Where things are (updated 2026-12-01, morning)
 
-- Plan: `docs/superpowers/plans/2026-11-14-rebuild-04-transfer.md` (Task 6 Touches amended). Design 04 updated for
-  Ruling 17 and as-built Tasks 5, 6, 13 (planning fb50436c, 07ad739b, 560b3bc4).
-- `rebuild` pushed at b6e6be74 (Tasks 0, 13a, 4a, 1, 3, 2, 5, 13, 6). CI for b6e6be74: read once.
-  Landed, not pushed: Task 9 (0537d5b0). BASE for new tasks: the rebuild head.
-- Closed: Tasks 0, 1, 2, 3, 4a, 5, 6, 9, 13, 13a.
-- Running at writing: Task 7 (FluidiTy-proof, transfer-task-07), Task 14 (FluidiTy-fix, transfer-task-14).
-- Next: Task 8, 11 (need 7); 10 (7, 8); 15 (7, 8); 16 (6, 7, ...). Every transfer task adds lines to
-  `transfer/CMakeLists.txt`: treated as add-only, merged at landing (rule 8 reading, told to the owner).
-- Fix batch 2 (parked Minors): Task 3's failure_mapping.test.cc:211-225 (names the table), :42-175 (no per-enumerator
-  static_assert), :229 (no release kNone test), material_set.test.cc:63-64 comment.
+- Plan `docs/superpowers/plans/2026-11-14-rebuild-04-transfer.md` with as-built notes in the `-revisions.md` beside it
+  (last section: Tasks 7, 10, 14, 15). Design 04 updated for Rulings 17, 18, 19 and as-built Tasks 5, 6, 13.
+- `rebuild` pushed at f7caedc0. CI for f7caedc0: read once. Closed: Tasks 0-11, 13, 13a, 14, 15, fix batches 1 and 2.
+- Running at writing: Task 12 (FluidiTy-proof, transfer-task-12). Then 16 (needs 12), 17, 18, 19 (13, 15, 16), 20, 21,
+  22, ... Every transfer task adds lines to `transfer/CMakeLists.txt`: add-only, merged at landing (both sides kept).
+- Overnight lessons: reviews found real defects in almost every task (keep Opus on definition and numerics); test
+  helpers must fail the test on bad input (ADD_FAILURE), never return an empty result silently; agents may never run
+  `git reset`; give every agent a report path and ask it to write the file.
 
 ## Rulings of this module (details in the ledger)
 
@@ -31,14 +29,15 @@ stacks five layers (slab T + 10).
 12-14 (owner, round 2): fill every face, `FillKind::kNoSolvedSource` (4); gate runs the Python reference; grid gets
 `GridValues() = default`. 15 sizeof is the memory authority (61, 67, 115 B per face). 16 no fit cap: running Givens
 QR over every source. 17 (coordinator): no std::array and no runtime-indexed namespace-scope array in a shared
-header read on the device; C arrays; FilledVelocitiesAtFace; kFillRadiusTries + ComputeFillRadiusInCells.
+header read on the device; C arrays; FilledVelocitiesAtFace; kFillRadiusTries + ComputeFillRadiusInCells (as built). 18 (owner): exact rational reference on lattice sets
+(Task 14), no NumPy. 19 (coordinator): outside_solid never null (kInternalFault); a mass finite and >= 0.
 
 ## Owner items open
 
 - The session link for git notes: none recorded this session (local CLI session f42f5f69-...). Commits without a note:
   rebuild 02115830, a244c147..f3e1e455 (8), ec610d3d when landed; planning 27008ca4, 9f7deb54, a98c74fb, cf9519e1.
   Ask once; add notes with `tools/add_session_note.py` (models: claude-opus-5-5, claude-sonnet-5-5).
-- Told, not asked (owner may overturn): Rulings 9, 10, 11, 15, 16, 17; kNoFailureKey ~0 in the status record; kSolidVelocity kept where a solid is at a face
+- Told, not asked (owner may overturn): Rulings 9, 10, 11, 15, 16, 17, 19; kNoFailureKey ~0 in the status record; kSolidVelocity kept where a solid is at a face
   with no solved source.
 
 ## Parked for the module end (fewer than 25)
