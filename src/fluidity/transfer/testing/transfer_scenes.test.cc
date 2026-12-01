@@ -666,6 +666,8 @@ struct MovingPlateSummary {
   int faces_inside = 0;
   int faces_with_wrong_inside = 0;
   int faces_moving_at_1 = 0;
+  int faces_at_x_0_7 = 0;
+  int faces_at_x_0_7_against_normal = 0;
 };
 
 // Against a plate whose middle plane is x = 0.8 m.
@@ -680,6 +682,12 @@ ComputeMovingPlateSummary(const grid::StaggeredGrid& staggered_grid, const Solid
     summary.faces_inside += outside_solid[piece.place] == 0 ? 1 : 0;
     summary.faces_with_wrong_inside += (outside_solid[piece.place] == 0) == is_inside ? 0 : 1;
     summary.faces_moving_at_1 += at_face.has_solid && at_face.solid_velocity.x == 1.0 ? 1 : 0;
+    // At 0.2 s the plate stands at x = 0.8 m with its normal along +x, so a face at x = 0.7 m is on its kAgainstNormal
+    // side. At 0 s the plate is at x = 0.6 m and the same face is on its kAlongNormal side.
+    if (std::abs(piece.position.x - 0.7) <= 0.01) {
+      ++summary.faces_at_x_0_7;
+      summary.faces_at_x_0_7_against_normal += at_face.side.side == contact::SolidSide::kAgainstNormal ? 1 : 0;
+    }
   }
   return summary;
 }
@@ -698,6 +706,8 @@ TEST(ApplySolidsAtFaces, MovingPlate_UsesTheElapsedTime) {
   EXPECT_EQ(summary.faces_inside, 144);
   EXPECT_EQ(summary.faces_with_wrong_inside, 0);
   EXPECT_GT(summary.faces_moving_at_1, 0);
+  EXPECT_GT(summary.faces_at_x_0_7, 0);
+  EXPECT_EQ(summary.faces_at_x_0_7_against_normal, summary.faces_at_x_0_7);
 }
 
 struct FloorFaceSummary {
