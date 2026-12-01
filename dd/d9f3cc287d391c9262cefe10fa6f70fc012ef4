@@ -1,0 +1,21 @@
+src/fluidity/transfer/face_sums.h
+  s_57b17a821364a4::t_1e66c4081a0757 95-97,389-391
+src/fluidity/transfer/face_sums.test.cc
+  s_57b17a821364a4::t_61feac9d7a734d 63-73,100,113,282-339
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ddd9f3cc287d391c9262cefe10fa6f70fc012ef4",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
