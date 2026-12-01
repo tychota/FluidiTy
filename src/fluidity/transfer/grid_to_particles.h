@@ -19,11 +19,13 @@
 //          GridAtParticle, kGridOnlyReasonCount (transfer/grid_at_particle.h), GridSnapshot
 //          (transfer/grid_snapshot.h), TransferBuffers (transfer/transfer_buffers.h), TransferFailure
 //          (transfer/transfer_error.h)
-// Implementation uses: ComputeGridAtParticle (transfer/grid_at_particle.h), ToMaterialSetKey
-//          (transfer/material_set.h), CheckGridVersion (grid/grid_values.h), BuildFieldsToRead
-//          (particles/particles_try.h), CheckGrouping, GroupingSettings (particles/group_particles_by_block.h),
-//          CheckParticleInput (transfer/particle_input_check.h), ToGridSnapshotOnProcessor
-//          (transfer/transfer_arrays.h), ToTransferFailure (transfer/failure_mapping.h)
+// Implementation uses: the per-item steps (transfer/grid_to_particles_steps.h), which the CPU half
+//          (transfer/grid_to_particles_cpu.cc) runs in a loop and the GPU half (transfer/grid_to_particles_gpu.h,
+//          defined in transfer/grid_to_particles_gpu.cu) runs one thread for each item; ComputeGridAtParticle
+//          (transfer/grid_at_particle.h), ToMaterialSetKey (transfer/material_set.h), CheckGridVersion
+//          (grid/grid_values.h), BuildFieldsToRead (particles/particles_try.h), CheckGrouping, GroupingSettings
+//          (particles/group_particles_by_block.h), ToGridSnapshotOnProcessor (transfer/transfer_arrays.h),
+//          ToTransferFailure (transfer/failure_mapping.h)
 // Used by: the step
 // Read:    docs/method-paper/fluidity-method.typ <sec-grid-to-particles>, <proc-grid-to-particles>
 
@@ -82,6 +84,11 @@ struct GridToParticlesResult {
 //   directly, or the value filled for the particle's plate side), the weighted means, the fit, the correction by the
 //   mean offset, and the first reason that applies. The reason counts are integer sums. Uncounted materials are not
 //   read and their buffers are not touched.
+// Processors: the stage runs on the processor of `inputs.grid`, the CPU or the GPU, and gives the same records, the
+//   same counts and the same failure on both. On the GPU, the check of the values of the particles (step 1, last
+//   part) is one launch and steps 2 to 7 are another, with one thread for each counted particle of the range in
+//   each; the stage writes `transfer_buffers.status_record()` (the smallest failure key and the integer reason
+//   counts).
 // Order of failures: by step, then by lowest stable particle id. The processor check (kRunOnCallFailed) comes before
 //   step 1. Step 1 checks, in this order: the material mask, the range, the buffers (one for each material), the
 //   time, step try and set of the two snapshots, the room of `filled_from_solved` against `cell_was_solved`, the grid
@@ -92,8 +99,9 @@ struct GridToParticlesResult {
 // Example: one counted particle with velocity {1, 0, 0} m/s deep inside a size level, no plate, the same field
 //   `{1, 0, 0}` in both snapshots: its entry holds grid_velocity_at_particle {1, 0, 0}, own_motion {0, 0, 0}, reason
 //   kNone, and result.particle_count_by_reason[0] is 1.
-// Requires: `inputs.grid`, both snapshots, `inputs.particles_try`, `grid_at_particles` and `transfer_buffers` are on
-//   the CPU; the arrays of the snapshots and `cell_was_solved` are bound to `inputs.grid`; `particles_try` was built on
+// Requires: `inputs.grid`, both snapshots, `inputs.particles_try`, `grid_at_particles` (each buffer that holds a
+//   record), `transfer_buffers` and `cell_was_solved` are on one processor, the processor of `inputs.grid`; the arrays
+//   of the snapshots and `cell_was_solved` are bound to `inputs.grid`; `particles_try` was built on
 //   the same grid and is the one ParticlesToGrid read; the caller does not change them during the call. In a piece,
 //   the piece holds `blocks` and the border blocks that the particles' reach and the fills need.
 // Fails: kBadInput            material_is_counted is not one entry of 0 or 1 for each material with at least one 1
@@ -113,10 +121,14 @@ struct GridToParticlesResult {
 //        kInternalFault       a nearby face has no entry for the particle's side, or the grid or the particles module
 //                             reported a fault no input causes
 //        kNotFinite           a result is not finite (the lowest particle id)
-//        kRunOnCallFailed     the arrays are not on the CPU, or a failure mapped from the grid or particles module
+//        kRunOnCallFailed     an array is on another processor than `inputs.grid`, that processor cannot run
+//                             (CheckCanRunOn), a GPU launch or copy failed, or a failure mapped from the grid or
+//                             particles module
+//        kOutOfMemory         the GPU could not allocate the ranges of the materials or the one-entry buffer that
+//                             carries a failure back (the bytes asked are not given)
 //        After a failure in step 1 nothing is written. After a later failure, the entries of the counted materials
-//        in `blocks` hold unspecified values. This CPU half does not change `transfer_buffers`; it is passed
-//        non-const as in the other stages, for the reason counts that the GPU half adds to its status record.
+//        in `blocks` hold unspecified values. On the GPU `transfer_buffers.status_record()` is written, whether the
+//        call succeeds or fails; on the CPU `transfer_buffers` is not changed.
 // Read: docs/method-paper/fluidity-method.typ <sec-grid-to-particles>, <proc-grid-to-particles>
 std::expected<GridToParticlesResult, TransferFailure> GridToParticles(
     const GridToParticlesInputs& inputs,

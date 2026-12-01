@@ -66,20 +66,21 @@ std::vector<MemoryEstimateEntry> BuildTransferMemoryEstimate(
     std::size_t sets_without_solve
 );
 
-// Builds the estimate entry of the stack the GPU's ParticlesToGrid, snapshot and ComputeCellsFromParticles stages need,
-// which BuildTransferBuffers takes on the GPU outside the run's memory: "transfer: GPU stack of the transfer stages",
-// kGivenCount, kWholeRun, MemoryWhere::kDriverStack, the local bytes per thread of its largest GPU function
-// (bytes_each) for every thread the GPU can hold at once (given_count: threads per multiprocessor x multiprocessors).
-// For RunOn::kCpu the entry counts nothing. The driver keeps one stack, so a run's total takes the largest
-// driver-stack entry of its modules, not their sum (base/memory_count.h).
+// Builds the estimate entry of the stack the GPU's ParticlesToGrid, snapshot, GridToParticles and
+// ComputeCellsFromParticles stages need, which BuildTransferBuffers takes on the GPU outside the run's memory:
+// "transfer: GPU stack of the transfer stages", kGivenCount, kWholeRun, MemoryWhere::kDriverStack, the local bytes per
+// thread of its largest GPU function (bytes_each) for every thread the GPU can hold at once (given_count: threads per
+// multiprocessor x multiprocessors). For RunOn::kCpu the entry counts nothing. The driver keeps one stack, so a run's
+// total takes the largest driver-stack entry of its modules, not their sum (base/memory_count.h).
 //
 // Method: the pass-2 thread keeps the list of the faces near its particle and its weights as locals, more than the
 //   driver's default stack of 1,024 bytes per thread (transfer/particles_to_grid_gpu.h, transfer/grid_snapshot_gpu.h
-//   and transfer/cells_from_particles_gpu.h state the bytes by function; the entry takes the largest of the files'
-//   largest), and the driver gives each resident thread that stack. The bytes per thread come from the compiled
-//   functions (cudaFuncGetAttributes).
+//   transfer/grid_to_particles_gpu.h and transfer/cells_from_particles_gpu.h state the bytes by function; the entry
+//   takes the largest of the files' largest), and the driver gives each resident thread that stack. The bytes per
+//   thread come from the compiled functions (cudaFuncGetAttributes).
 // Example: 55,296 resident threads of a 36-multiprocessor sm_120 card, times the bytes per thread of the compiled
-//   functions (kParticlesToGridStackBytes at most). RunOn::kCpu: 0.
+//   functions (kParticlesToGridStackBytes, kGridSnapshotStackBytes, kGridToParticlesStackBytes or
+//   kCellsFromParticlesStackBytes at most). RunOn::kCpu: 0.
 // Fails: kRunOnCallFailed  RunOn::kGpu cannot run (CheckCanRunOn), or a query of the GPU failed.
 // Read: docs/method-paper/fluidity-method.typ <sec-memory-estimate>
 std::expected<MemoryEstimateEntry, TransferFailure> BuildTransferStackEstimate(RunOn run_on);

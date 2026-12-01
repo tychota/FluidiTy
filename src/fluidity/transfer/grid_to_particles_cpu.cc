@@ -8,10 +8,8 @@
 #include "fluidity/base/buffer.h"
 #include "fluidity/base/check_can_run_on.h"
 #include "fluidity/base/run_on.h"
-#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
-#include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/particles/group_particles_by_block.h"
@@ -22,12 +20,18 @@
 #include "fluidity/transfer/grid_at_particle.h"
 #include "fluidity/transfer/grid_snapshot.h"
 #include "fluidity/transfer/grid_to_particles.h"
+#include "fluidity/transfer/grid_to_particles_steps.h"
 #include "fluidity/transfer/material_set.h"
-#include "fluidity/transfer/on_processor_views.h"
-#include "fluidity/transfer/particle_input_check.h"
+#include "fluidity/transfer/particles_to_grid_steps.h"
 #include "fluidity/transfer/transfer_arrays.h"
 #include "fluidity/transfer/transfer_buffers.h"
 #include "fluidity/transfer/transfer_error.h"
+#include "fluidity/transfer/transfer_status_record.h"
+
+#if defined(FLUIDITY_HAS_GPU)
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/transfer/grid_to_particles_gpu.h"
+#endif
 
 namespace fluidity::transfer {
 namespace {
@@ -79,33 +83,45 @@ CheckSnapshotVersions(const grid::StaggeredGrid& staggered_grid, const GridSnaps
   return {};
 }
 
-// For this file only: checks that every array of the call is on the CPU, and that the CPU can run.
-std::expected<void, TransferFailure> CheckProcessors(
+// For this file only: checks that every array of the call is on the processor of the grid, and that the processor can
+// run. The empty filled_from_solved of a snapshot built without one is on the CPU whatever the processor, so it counts
+// only when it has room; a call that has none for its solved flags fails later, with its own bad-input magnitude.
+// Returns the processor.
+std::expected<RunOn, TransferFailure> CheckProcessors(
     const GridToParticlesInputs& inputs,
     std::span<Buffer<GridAtParticle>> grid_at_particles,
     const TransferBuffers& transfer_buffers
 ) {
-  // The GPU half of this stage is not written yet: every array must be on the CPU.
-  const std::array<RunOn, 4> array_processors = {
-      inputs.grid.run_on(),
-      transfer_buffers.run_on(),
-      inputs.before_forces.velocity.run_on(),
-      inputs.after_pressure.velocity.run_on(),
-  };
+  const RunOn run_on = inputs.grid.run_on();
+  std::vector<RunOn> array_processors = {transfer_buffers.run_on()};
+  for (const GridSnapshot* snapshot : {&inputs.before_forces, &inputs.after_pressure}) {
+    array_processors.push_back(snapshot->velocity.run_on());
+    array_processors.push_back(snapshot->value_kind.run_on());
+    array_processors.push_back(snapshot->is_source.run_on());
+    array_processors.push_back(snapshot->side.run_on());
+    array_processors.push_back(snapshot->outside_solid.run_on());
+    array_processors.push_back(snapshot->filled.run_on());
+    if (snapshot->filled_from_solved.max_cell_blocks() != 0) {
+      array_processors.push_back(snapshot->filled_from_solved.run_on());
+    }
+  }
+  if (inputs.cell_was_solved != nullptr) {
+    array_processors.push_back(inputs.cell_was_solved->run_on());
+  }
   for (const RunOn array_processor : array_processors) {
-    if (array_processor != RunOn::kCpu) {
+    if (array_processor != run_on) {
       return std::unexpected(TransferFailure{.error = TransferError::kRunOnCallFailed});
     }
   }
   for (const Buffer<GridAtParticle>& buffer : grid_at_particles) {
-    if (buffer.size() != 0 && buffer.run_on() != RunOn::kCpu) {
+    if (buffer.size() != 0 && buffer.run_on() != run_on) {
       return std::unexpected(TransferFailure{.error = TransferError::kRunOnCallFailed});
     }
   }
-  if (!CheckCanRunOn(RunOn::kCpu).has_value()) {
+  if (!CheckCanRunOn(run_on).has_value()) {
     return std::unexpected(TransferFailure{.error = TransferError::kRunOnCallFailed});
   }
-  return {};
+  return run_on;
 }
 
 // For this file only: the part of step 1 that needs no particle: the mask, the range, the buffers, the two snapshots
@@ -173,11 +189,10 @@ CheckCallInputs(const GridToParticlesInputs& inputs, std::span<Buffer<GridAtPart
 }
 
 // For this file only: step 1 from the arrays of the particles on: reads the arrays of each counted material for the
-// range, checks the grouping, then checks the values of the counted particles of the range and reports the lowest id
-// that fails. Returns the arrays of every material; an entry of an uncounted material is empty.
-std::expected<std::vector<particles::ParticleFields>, TransferFailure> ReadCountedParticles(
-    const GridToParticlesInputs& inputs
-) {
+// range on the processor `run_on`, and checks the grouping. The values of the counted particles are checked later, by
+// pass 1 of the processor. Returns the arrays of every material; an entry of an uncounted material is empty.
+std::expected<std::vector<particles::ParticleFields>, TransferFailure>
+ReadCountedParticles(const GridToParticlesInputs& inputs, RunOn run_on) {
   const std::size_t material_count = inputs.particles_try.material_count();
   std::vector<particles::ParticleFields> all_fields(material_count);
   for (std::size_t material = 0; material < material_count; ++material) {
@@ -189,7 +204,7 @@ std::expected<std::vector<particles::ParticleFields>, TransferFailure> ReadCount
     if (!fields.has_value()) {
       return std::unexpected(ToTransferFailure(fields.error()));
     }
-    if (fields->run_on != RunOn::kCpu) {
+    if (fields->run_on != run_on) {
       return std::unexpected(TransferFailure{.error = TransferError::kRunOnCallFailed});
     }
     all_fields[material] = *fields;
@@ -199,107 +214,165 @@ std::expected<std::vector<particles::ParticleFields>, TransferFailure> ReadCount
   if (!grouping_checked.has_value()) {
     return std::unexpected(ToTransferFailure(grouping_checked.error()));
   }
-  TransferFailure first_failure;
-  for (std::size_t material = 0; material < material_count; ++material) {
-    if (inputs.material_is_counted[material] == 0) {
-      continue;
-    }
-    const particles::ParticleFields& fields = all_fields[material];
-    TransferFailure failure;
-    CheckParticleInput(fields, fields.group_begin[0], fields.group_begin[fields.cell_blocks.block_count], &failure);
-    const bool is_lower = failure.error != TransferError::kNone
-        && (first_failure.error == TransferError::kNone || failure.particle_id < first_failure.particle_id);
-    if (is_lower) {
-      first_failure = failure;
-    }
-  }
-  if (first_failure.error != TransferError::kNone) {
-    return std::unexpected(first_failure);
-  }
   return all_fields;
 }
 
-// For this file only: keeps `candidate` in `first_failure` when its particle has a lower id, so the report does not
-// depend on the grouped order.
-void ApplyLowestIdFailure(TransferFailure& first_failure, const TransferFailure& candidate) {
-  if (first_failure.error == TransferError::kNone || candidate.particle_id < first_failure.particle_id) {
-    first_failure = candidate;
+// For this file only: the counted materials of the call, in ascending material index: the arrays of the particles and
+// the buffer of the records.
+struct CountedMaterials {
+  std::vector<particles::ParticleFields> fields;
+  std::vector<GridAtParticle*> grid_at_particle;
+};
+
+// For this file only: gathers the counted entries of `all_fields` and of the buffers, in ascending material index.
+CountedMaterials GatherCountedMaterials(
+    const GridToParticlesInputs& inputs,
+    const std::vector<particles::ParticleFields>& all_fields,
+    std::span<Buffer<GridAtParticle>> grid_at_particles
+) {
+  CountedMaterials counted;
+  for (std::size_t material = 0; material < all_fields.size(); ++material) {
+    if (inputs.material_is_counted[material] != 0) {
+      counted.fields.push_back(all_fields[material]);
+      counted.grid_at_particle.push_back(grid_at_particles[material].data());
+    }
   }
+  return counted;
 }
+
+// For this file only: the call of the per-item steps, on the processor of `inputs.grid`: the arrays are those of the
+// grid, the snapshots and `cell_was_solved`; the particles and the records are given by `materials`.
+GridToParticlesCall BuildStepsCall(
+    const GridToParticlesInputs& inputs,
+    RunOn run_on,
+    const std::vector<CountedMaterialParticles>& materials,
+    std::uint64_t item_count
+) {
+  return {
+      .tables = inputs.grid.tables(run_on),
+      .before_forces = ToGridSnapshotOnProcessor(inputs.before_forces),
+      .after_pressure = ToGridSnapshotOnProcessor(inputs.after_pressure),
+      .cell_was_solved = inputs.cell_was_solved == nullptr ? nullptr : inputs.cell_was_solved->data(),
+      .materials = materials.data(),
+      .material_count = static_cast<std::uint32_t>(materials.size()),
+      .item_count = item_count,
+  };
+}
+
+// For this file only: the two passes on the CPU, over the particles of the range in each material's grouped order.
+// Pass 1 checks the values of each particle and reports the lowest id that fails; pass 2 gives each particle its record
+// and counts its reason, and reports the failing particle with the lowest id. Each pass reports through the failure
+// key, as the GPU does, so an id that fits no key is kInternalFault on both processors. A particle that fails is not
+// written.
+std::expected<GridToParticlesResult, TransferFailure> ApplyPassesOnCpu(const GridToParticlesCall& call) {
+  FirstFailure first_check_failure;
+  for (std::uint64_t item = 0; item < call.item_count; ++item) {
+    const TransferFailure failure = CheckValuesAt(call, item);
+    if (failure.error != TransferError::kNone) {
+      ApplyFailureOffer(first_check_failure, kPassCheckInput, failure.particle_id, failure);
+    }
+  }
+  if (first_check_failure.key != kNoFailureKey) {
+    return std::unexpected(ToReportedFailure(first_check_failure));
+  }
+  GridToParticlesResult result = {.particle_count_by_reason = {}};
+  FirstFailure first_record_failure;
+  for (std::uint64_t item = 0; item < call.item_count; ++item) {
+    GridOnlyReason reason = GridOnlyReason::kNone;
+    const TransferFailure failure = ApplyGridAtParticleAt(call, item, &reason);
+    if (failure.error != TransferError::kNone) {
+      ApplyFailureOffer(first_record_failure, kPassGridAtParticle, failure.particle_id, failure);
+      continue;
+    }
+    ++result.particle_count_by_reason[static_cast<std::size_t>(reason)];
+  }
+  if (first_record_failure.key != kNoFailureKey) {
+    return std::unexpected(ToReportedFailure(first_record_failure));
+  }
+  return result;
+}
+
+// For this file only: the two passes on the CPU, with the range of each counted material read from its group_begin.
+std::expected<GridToParticlesResult, TransferFailure>
+ApplyStepsOnCpu(const GridToParticlesInputs& inputs, const CountedMaterials& counted) {
+  std::vector<CountedMaterialParticles> materials;
+  std::uint64_t item_count = 0;
+  for (std::size_t index = 0; index < counted.fields.size(); ++index) {
+    const particles::ParticleFields& fields = counted.fields[index];
+    const std::uint64_t first_particle = fields.group_begin[0];
+    const std::uint64_t end_particle = fields.group_begin[fields.cell_blocks.block_count];
+    const CountedMaterialParticles material = BuildCountedMaterialParticles(
+        fields,
+        counted.grid_at_particle[index],
+        first_particle,
+        end_particle,
+        item_count
+    );
+    materials.push_back(material);
+    item_count += material.particle_count;
+  }
+  return ApplyPassesOnCpu(BuildStepsCall(inputs, RunOn::kCpu, materials, item_count));
+}
+
+#if defined(FLUIDITY_HAS_GPU)
+// For this file only: the two passes on the GPU. The GPU half reads the ranges and copies them to the GPU.
+std::expected<GridToParticlesResult, TransferFailure> ApplyStepsOnGpu(
+    const GridToParticlesInputs& inputs,
+    const CountedMaterials& counted,
+    TransferBuffers& transfer_buffers
+) {
+  const GridToParticlesCall call = BuildStepsCall(inputs, RunOn::kGpu, {}, 0);
+  const GridToParticlesGpuLists lists = {.fields = counted.fields, .grid_at_particle = counted.grid_at_particle};
+  GridToParticlesGpuAnswer answer;
+  const RunOnCallStatus status = GridToParticlesOnGpu(call, lists, transfer_buffers.status_record().data(), &answer);
+  if (status != RunOnCallStatus::kDone) {
+    return std::unexpected(ToTransferFailure(ToBufferError(status), 0));
+  }
+  if (answer.failure.error != TransferError::kNone) {
+    return std::unexpected(answer.failure);
+  }
+  GridToParticlesResult result = {.particle_count_by_reason = answer.particle_count_by_reason};
+  return result;
+}
+#endif
 
 }  // namespace
 
 std::expected<GridToParticlesResult, TransferFailure> GridToParticles(
     const GridToParticlesInputs& inputs,
     std::span<Buffer<GridAtParticle>> grid_at_particles,
-    TransferBuffers& transfer_buffers  // NOLINT(misc-const-correctness): non-const as in the other stages.
+    TransferBuffers& transfer_buffers  // NOLINT(misc-const-correctness): the GPU half writes its status record.
 ) {
   // Steps: 1 check the inputs  2 to 7 ComputeGridAtParticle for each particle  8 count the reasons
-  const std::expected<void, TransferFailure> processors_checked =
-      CheckProcessors(inputs, grid_at_particles, transfer_buffers);
-  if (!processors_checked.has_value()) {
-    return std::unexpected(processors_checked.error());
+  const std::expected<RunOn, TransferFailure> run_on = CheckProcessors(inputs, grid_at_particles, transfer_buffers);
+  if (!run_on.has_value()) {
+    return std::unexpected(run_on.error());
   }
 
-  // Step 1: check the inputs, in the order of the failures the header lists.
+  // Step 1: check the inputs, in the order of the failures the header lists. The values of the particles are checked
+  // by pass 1 below.
   const std::expected<MaterialSetKey, TransferFailure> set_key = CheckCallInputs(inputs, grid_at_particles);
   if (!set_key.has_value()) {
     return std::unexpected(set_key.error());
   }
   const std::expected<std::vector<particles::ParticleFields>, TransferFailure> all_fields =
-      ReadCountedParticles(inputs);
+      ReadCountedParticles(inputs, *run_on);
   if (!all_fields.has_value()) {
     return std::unexpected(all_fields.error());
   }
+  const CountedMaterials counted = GatherCountedMaterials(inputs, *all_fields, grid_at_particles);
 
   // Steps 2 to 7: each particle, in its material's grouped order. A particle that fails is not written; the failure
   // with the lowest id is kept, so the report does not depend on the grouped order.
-  const grid::GridTables tables = inputs.grid.tables(RunOn::kCpu);
-  const GridSnapshotOnProcessor before_arrays = ToGridSnapshotOnProcessor(inputs.before_forces);
-  const GridSnapshotOnProcessor after_arrays = ToGridSnapshotOnProcessor(inputs.after_pressure);
-  const std::uint8_t* const solved_flags = inputs.cell_was_solved == nullptr ? nullptr : inputs.cell_was_solved->data();
-  GridToParticlesResult result = {.particle_count_by_reason = {}};
-  TransferFailure first_failure;
-  for (std::size_t material = 0; material < all_fields->size(); ++material) {
-    if (inputs.material_is_counted[material] == 0) {
-      continue;
-    }
-    const particles::ParticleFields& fields = (*all_fields)[material];
-    GridAtParticle* const written = grid_at_particles[material].data();
-    const std::uint64_t range_end = fields.group_begin[fields.cell_blocks.block_count];
-    for (std::uint64_t particle = fields.group_begin[0]; particle < range_end; ++particle) {
-      const contact::PlateSide particle_side =
-          fields.plate_side == nullptr ? contact::PlateSide{} : fields.plate_side[particle];
-      TransferError error = TransferError::kNone;
-      grid::FacePlaceIndex failing_face = {.value = grid::kNoIndex};
-      const GridAtParticle grid_at_particle = ComputeGridAtParticle(
-          tables,
-          before_arrays,
-          after_arrays,
-          solved_flags,
-          fields.position[particle],
-          particle_side,
-          fields.velocity.for_next_step[particle],
-          fields.flags[particle],
-          &error,
-          &failing_face
-      );
-      if (error != TransferError::kNone) {
-        TransferFailure failure = {.error = error, .particle_id = fields.id[particle], .face = failing_face};
-        if (failing_face.value != grid::kNoIndex) {
-          failure.axis = grid::ToAxis(failing_face);
-        }
-        ApplyLowestIdFailure(first_failure, failure);
-        continue;
-      }
-      written[particle] = grid_at_particle;
-      ++result.particle_count_by_reason[static_cast<std::size_t>(grid_at_particle.grid_only_reason)];
-    }
+  if (*run_on == RunOn::kGpu) {
+#if defined(FLUIDITY_HAS_GPU)
+    return ApplyStepsOnGpu(inputs, counted, transfer_buffers);
+#else
+    // Without GPU code CheckCanRunOn never accepts the GPU, so no caller reaches this.
+    return std::unexpected(TransferFailure{.error = TransferError::kRunOnCallFailed});
+#endif
   }
-  if (first_failure.error != TransferError::kNone) {
-    return std::unexpected(first_failure);
-  }
-  return result;
+  return ApplyStepsOnCpu(inputs, counted);
 }
 
 }  // namespace fluidity::transfer
