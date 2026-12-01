@@ -1,0 +1,39 @@
+src/fluidity/transfer/fill_face.h
+  s_57b17a821364a4::t_20a88c04e807e5 1-362
+  s_57b17a821364a4::t_9f1f0e950061fd 363-377
+src/fluidity/transfer/fill_face.shared.gpu_compile.test.cu
+  s_57b17a821364a4::t_ce138744521165 1-56
+src/fluidity/transfer/grid_snapshot.test.cc
+  s_57b17a821364a4::t_446ca083b1cb5b 1-444
+  s_57b17a821364a4::t_e77db5f89856b1 445-677
+tests/transfer/grid_snapshot_fills.test.cc
+  s_57b17a821364a4::t_d9b2d7842c6d9e 1-416
+  s_57b17a821364a4::t_8c2ce54bcc9056 417-425
+src/fluidity/transfer/filled_velocity.h
+  s_57b17a821364a4::t_49423e4b74736e 1-73
+src/fluidity/transfer/grid_snapshot_cpu.cc
+  s_57b17a821364a4::t_cab2998c96741f 1-221
+  s_57b17a821364a4::t_0b9967d35c9ab1 222-229
+src/fluidity/transfer/CMakeLists.txt
+  s_57b17a821364a4::t_ee4fb0c70c8d02 6-7,31,40-44,116-118
+src/fluidity/transfer/grid_snapshot.h
+  s_57b17a821364a4::t_e00b831ed6f0c3 12,14-21,31-32,37,39,41-43,63-65,76-130
+tests/transfer/CMakeLists.txt
+  s_57b17a821364a4::t_f2518c6355bbfb 42-53
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c9a8a2b34b10093c67ecc791174975bacb18aac7",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
