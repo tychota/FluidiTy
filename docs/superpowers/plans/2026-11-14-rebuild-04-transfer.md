@@ -672,8 +672,8 @@ instead of normalised weights, the fitted term with the wrong sign, no `mu` corr
   kInternalFault`: a grid error inside `ComputeParticleSums` in step 2 (Task 11), or a failure of another module in
   step 1 converted by `ToTransferFailure` (Task 3's mapping test); steps 3 and 4 reach cells through
   `FindCellsNearFace`, so the stage needs no cell of its own and has no `kInternalFault` branch of its own.
-- As built Task 8: this task adds `ToFieldWords(ParticlesToGridResult)` to `transfer/testing/transfer_scenes.h` (the type did
-  not exist at Task 8).
+- As built Task 8: this task adds `ToFieldWords(ParticlesToGridResult)` to `transfer/testing/transfer_scenes.h` (the
+  type did not exist at Task 8).
 - Tests: section 7 rows with their setups, plus these sizes and plan additions. Unit, `cpu`: `ParticlesToGrid,
   InternalForce_AddsUpToZeroPerParticle` (a second case at `{0.57,0.5,0.5}` beside `PlateAtX(0.6)`; matrix entries in
   `[-1e3,1e3]` from `SplitMix64{kTestSeed}`, rest volume 1e-3), `WeightSumThresholds_SetValueKind` (one particle at
@@ -881,8 +881,8 @@ force)? **Needs:** Task 9, Task 20. **Touches:** `src/fluidity/transfer/grid_at_
   (Ruling 12). Checks as Task 16 (mask, versions, `BuildFieldsToRead`, `CheckGrouping`, `CheckParticleInput`: one
   failure order for all stages). Reasons in enum order; with a reason `own_motion`, the fitted change and
   `carries_fitted_change` are 0, 0, false.
-- As built Task 8: this task adds `ToFieldWords(GridToParticlesResult)` to `transfer/testing/transfer_scenes.h` (the type did
-  not exist at Task 8).
+- As built Task 8: this task adds `ToFieldWords(GridToParticlesResult)` to `transfer/testing/transfer_scenes.h` (the
+  type did not exist at Task 8).
 - Tests: section 7 rows with their setups, plus: unit, `cpu` (over the one block holding the particle under test, for
   the 50 ms rule): plan-added `GridAtParticleSize_Is200Bytes`,
   `PrivateForm_PositionOutsideGrid_IsInternalFault` (`ComputeGridAtParticle`); `LinearField_VelocityAndFitExact` and
