@@ -1,0 +1,19 @@
+docs/superpowers/specs/modules/04-transfer-design.md
+  s_57b17a821364a4::t_6cd68ab0f38cbf 419-420,633-634,643-644,1183-1184
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "189cabb744f3cf73c68bef88b70f4d3b22a2da0d",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
