@@ -1190,8 +1190,8 @@ TEST(SaveGridAfterPressure, FaceBeyondSolvedCells_ReachedBySolvedParticle_IsFill
   SolvedFillResult result{};
   ApplySolvedOnlyFill(1e30, result);
 
-  // The face is no solved face and touches no solved face on its own plane, yet it has solved sources within 2 widths
-  // (the radius is strict, so offsets -1 to +1): the planes x = 0.5 and 0.6 m. The plane x = 0.7 m holds 1e30 and is
+  // The face is not solved, yet it has solved sources within 2 widths (the radius is strict, so offsets -1 to +1):
+  // the planes x = 0.5 and 0.6 m. The plane x = 0.7 m holds 1e30 and is
   // not solved, so it never enters.
   EXPECT_EQ(result.filled_from_solved.kind, FillKind::kFitted);
   EXPECT_NEAR(result.filled_from_solved.velocity, result.face_position_field, 1e-12);
