@@ -75,11 +75,15 @@ fluidity_add_test(velocity_fit_test SOURCES velocity_fit.test.cc LABEL cpu)
 fluidity_add_test_library(
   fluidity_transfer_test_support
   SOURCES
+  testing/fill_sources_reference.cc
   testing/transfer_scenes.cc
   LINKS
   fluidity_particles_test_support
   fluidity_grid_testing
   fluidity_base_testing
+)
+fluidity_add_test(
+  fill_sources_reference_test SOURCES testing/fill_sources_reference.test.cc LABEL cpu LINKS fluidity_transfer_test_support
 )
 fluidity_add_test(
   transfer_scenes_test SOURCES testing/transfer_scenes.test.cc LABEL cpu LINKS fluidity_transfer_test_support
