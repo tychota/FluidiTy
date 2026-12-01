@@ -2242,15 +2242,15 @@ covered. A stage calls these readers from places kept in the set only, never a l
 needs a stacked layer.
 
 The border at `kTouchingCells` holds what a face piece of the range needs to weigh a particle, given the particle's
-sums (`NearbyFaceSums`); it does not hold what is needed to make the sums. A particle's list holds face pieces of
-the cells that touch its own cell, and those can lie beyond the near border of another range. Example: the cells
-$[0, 1)$ and $[1, 2)$ are active, and $[-1, 0)$ and $[2, 3)$ are split. The range of the block of $x$ in $[2, 4)$ holds
-the face piece at $x = 2$. A particle of $[0, 1)$ near $x = 0.95$ lists it, and also the face piece at $x = -0.5$, which
-is not in that range's border (unit test `ParticleSums_NeedAFaceBeyondTheNearBorder`). So the sums of a particle are
-made in the range that holds the particle's cell, where the cell is in the set, and carried with the particle. A face
-piece of another range reads the carried sums, so in a run in batches every range makes its sums before any range
-reads them. And each particle is handled by the range that holds `FindCellAt` of the exact position its weights use: a
-particle grouped at an old position and moved since is grouped again first.
+sums (`NearbyFaceSums`); it does not hold what is needed to make the sums. A particle's list holds face pieces of the
+cells that touch its own cell, and those can lie beyond the near border of another range. Example: the cells $[0, 1)$
+and $[1, 2)$ are active, and $[-1, 0)$ and $[2, 3)$ are split. The range of the block of $x$ in $[2, 4)$ holds the
+face piece at $x = 2$. A particle of $[0, 1)$ near $x = 0.95$ lists it, and also the face piece at $x = -0.5$, which
+is not in that range's border (unit test `ParticleSums_NeedAFaceBeyondTheNearBorder`). So the piece holds the touching
+border of its touching border, and the sums of a particle are made in the piece, for the particles of the range and of
+the first touching layer; no stage carries them from one range to another. And each particle is handled by the range
+that holds `FindCellAt` of the exact position its weights use: a particle grouped at an old position and moved since
+is grouped again first.
 
 In a grid piece, a reader called for a place outside what the rule covers gives none, the same answer as the edge of the
 grid. For a position outside the cells of the range, `FindCellAt` may give a border cell, when the piece was built
@@ -3930,8 +3930,8 @@ order of first appearance. At most two sides are kept (`kMaxSidesAtFace`, enough
     within a step the lowest particle id or face first. Nothing is published on failure.],
   ([Check inputs], [The mask must name at least one material and match the try. The grid version and the grouping
     (`CheckGrouping`: a position written after the grouping fails here as `kParticlesNotGrouped`) are checked. For the
-    counted materials only, every position, velocity and fitted change must be finite, and every `mass` at least 0; a
-    mass at or below 0 never reaches this module, so that check is defensive. A NaN position is caught by the explicit
+    counted materials only, every position, velocity and fitted change must be finite, and every `mass` above 0 (a mass
+    of 0, -0.0 or below fails). A NaN position is caught by the explicit
     finite check, because `NaN > limit` is false in the grouping check.]),
   ([Per particle and axis, three sums], [For each particle of a counted material and each axis, build the mask of
     @sec-same-side-weights and take $W$, $bold(G)$ and $bold(m)$ from the grid, into the working buffers. $W <= 0$ is
@@ -4010,8 +4010,8 @@ same set, of the same axis, with `is_source` set, which holds for `kFromParticle
   ([Fit at three radii], [Fit $v approx c_0 + bold(c) dot "offset"$ to the source faces, with offsets in cell widths:
     every source, in the search order, feeds a running Givens QR of the lines (1, offset, $v$) (a 4 by 4 triangle and
     its right side: fixed memory, however many sources; radius 3 has 125 same-size sources and radius 4 has 343). The
-    rank comes from a column-pivoted QR of that 4 by 4 triangle; a pivot below `kFillPivotTolerance` ($10^(-10)$) times
-    the largest means rank loss. Try the radii 2, 3 and 4 cell widths in order, until the fit has full rank
+    rank comes from a column-pivoted QR of that 4 by 4 triangle; a pivot at or below `kFillPivotTolerance` ($10^(-10)$)
+    times the largest means rank loss. Try the radii 2, 3 and 4 cell widths in order, until the fit has full rank
     (`kFitted`, the value $c_0$).]),
   ([Nearest source or solid], [Rank loss at every radius: copy the nearest source face, ties to the lowest
     `FacePlaceIndex` (`kNearestSource`). With no source face at all, use the velocity of a solid of side $s$ at the face
@@ -4170,17 +4170,19 @@ example is extreme on purpose: it shows that the order of additions is part of t
 ) <fig-fixed-order>
 
 *Ranges and borders.* `ParticlesToGrid` for a range of blocks writes the faces the range owns and reads the particle
-groups of every block that `FindCellsNearFace` can name: the border is the cells touching a face's two cells
-(`BorderWidth::kTouchingCells`). The snapshot stages write faces of the range and read source faces up to 4 cell widths
-away (`BorderWidth::kFourCellWidths`). `GridToParticles` writes particles grouped in the range and reads snapshot faces
+groups of its piece, which holds the range, its touching border (`BorderWidth::kTouchingCells`) and the touching
+border of that border. The snapshot stages write faces of the range and read source faces up to 4 cell widths away
+(`BorderWidth::kFourCellWidths`). `GridToParticles` writes particles grouped in the range and reads snapshot faces
 within the particle's reach. A batched run loads those borders; a run of one piece passes all blocks; and the outputs
-are identical, every field equal, either way. This needs one more rule for what a batch writes back. A particle field
-that a stage reads in border blocks may be written back to the whole try only if every stage of the pass that writes it
-sets it idempotently and every stage that reads it in border blocks comes after every stage that writes it. Today that
-holds for `plate_side`, set once by `ApplyPlateSides`. `ParticlesToGrid` reads `position`, `velocity.for_next_step`,
-`fitted_velocity_change`, `mass`, `flags` and `plate_side` of border particles, and `rest_volume` and
-`internal_force_per_area` too; the step computes the internal force in the border as well, so it sees the values of a
-run of one piece.
+are identical, every field equal, either way. The sums of a particle are made inside the piece, for the particles of
+the range and of the first touching layer, and they equal the whole grid's. A pass 2 failure is reported only for a
+particle of the range, since a particle further out may have wrong sums that no face of the range reads. This needs
+one more rule for what a batch writes back. A particle field that a stage reads in border blocks may be written back
+to the whole try only if every stage of the pass that writes it sets it idempotently and every stage that reads it in
+border blocks comes after every stage that writes it. Today that holds for `plate_side`, set once by
+`ApplyPlateSides`. `ParticlesToGrid` reads `position`, `velocity.for_next_step`, `fitted_velocity_change`, `mass`,
+`flags` and `plate_side` of border particles, and `rest_volume` and `internal_force_per_area` too; the step computes
+the internal force in the border as well, so it sees the values of a run of one piece.
 
 == Material sets <sec-material-sets>
 
