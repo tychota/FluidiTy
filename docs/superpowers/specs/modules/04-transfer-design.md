@@ -416,7 +416,8 @@ a null `plate_side` reads as `{0, kNoPlate}` for every particle of the material,
 fraction 1. Every other array a stage reads (`position`, `velocity.for_next_step`, `fitted_velocity_change`, `mass`,
 `rest_volume`, `volume_ratio`, `flags`) is never null. `SolidsAtFaces::outside_solid` is never null either (Ruling 19):
 a shared formula given a null one fails `kInternalFault` (`ComputeParticleSums`, before any face is read); there is no
-"outside every solid" default. A null face `side` reads as `{0, kNoPlate}`, as a null `plate_side`. Every call that reads particle positions (`ParticlesToGrid`,
+"outside every solid" default. A null face `side` reads as `{0, kNoPlate}`, as a null `plate_side`. Every call that
+reads particle positions (`ParticlesToGrid`,
 `ComputeCellsFromParticles`, `GridToParticles`) first runs `CheckGrouping` with `GroupingSettings{}` and then checks the
 positions of counted materials finite, lowest id first (`CheckParticleInput`, 5.2 pass 1; `kBadInput` with the
 particle id), because `NaN > limit` is false in `CheckGrouping`. `SaveGridBeforeForces` and `SaveGridAfterPressure` read
@@ -629,7 +630,8 @@ These are the grid's numbers (grid 5.4, steps 5 to 7): `S`, `G`, `mu` are `weigh
 `FaceWeight::weight`, `weight_change`, `offset_from_mean`. Transfer builds the `NearbyFaceMask` from the
 same-side rule and calls the grid; it does not repeat the arithmetic.
 
-`S > 0` false on any axis (`S` at or below 0, or NaN) is `kNoFaceOnSameSide`. Nothing here assumes 27 faces, equal face sizes or weights
+`S > 0` false on any axis (`S` at or below 0, or NaN) is `kNoFaceOnSameSide`. Nothing here assumes 27 faces, equal face
+sizes or weights
 that add up to 1, so one formula serves the complete uniform case (where `S = 1`, `G = 0`, `mu = 0` and the
 numbers of `main` come back to rounding), domain sides, plates and size steps.
 
@@ -638,7 +640,8 @@ numbers of `main` come back to rounding), domain sides, plates and size steps.
 1. Check inputs: `material_is_counted` (5.8), grid version, grouping (`CheckGrouping` with `GroupingSettings{}`: a
    position written after grouping fails here first as `kParticlesNotGrouped`; `NaN > limit` is false, so a NaN
    position passes it), and for counted materials only finite positions (checked explicitly, so a NaN position cannot
-   slip through), velocities and fitted changes, masses finite and at least 0 (-0.0 passes; +inf and NaN fail with the mass as
+   slip through), velocities and fitted changes, masses finite and at least 0 (-0.0 passes; +inf and NaN fail with the
+   mass as
    magnitude, Ruling 19; particles never hands such a mass to this module: the check is defensive, made by
    `CheckParticleInput`).
 2. Per particle of a counted material, per axis: compute `S`, `G`, `mu` (5.1) into the working buffers (`TransferBuffers`).
@@ -1177,7 +1180,8 @@ instruction" below means: recommended option (owner's standing instruction, 2026
     (both end `kInternalFault`, `kOutOfMemory`); the mapping of every failure is stated once in section 3. Source:
     recommended option (coordinator, transfer rulings 2026-11-30).
 21. **The mass check stays (Ruling 4).** Particles never hands a mass at or below 0 to transfer. Decision: the
-    mass check of pass 1 (finite and `>= 0`, Ruling 19) stays as a defensive check, tested on a hand-made `ParticleFields`; the stage-level
+    mass check of pass 1 (finite and `>= 0`, Ruling 19) stays as a defensive check, tested on a hand-made
+    `ParticleFields`; the stage-level
     failure tests use a non-finite `velocity.for_next_step` written after grouping (+inf fails the
     grouping check, `kParticlesNotGrouped`; NaN passes it and fails pass 1's explicit finite check, `kBadInput`; both
     have their own test; the explicit check is also covered at `CheckParticleInput`; Ruling 4's "or position" is
