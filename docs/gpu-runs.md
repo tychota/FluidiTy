@@ -508,6 +508,17 @@ except the two set tests of `material_sets_on_gpu_functional_test`, which compar
   with GPU and demand equal bits; a failure there means a stage read or wrote across sets. The linear-field and
   angular-momentum tests of `ParticlesToGrid` on the GPU must reproduce the field and conserve the angular momentum as
   the CPU does.
+- Not yet covered by a test, to look at in the first run:
+  - A whole chain on the GPU: each stage's GPU test reads inputs built on the CPU, and the set tests compare the GPU
+    with itself. Run the two-sets chain once with `RunOn::kGpu` and once with `RunOn::kCpu` and compare the digests.
+  - The stack on sm_120: the measured local size of each function equals the `ptxas` figure; the driver's final stack
+    limit is the largest need of every module, not only transfer's (about 240 MB reserved at 4,336 bytes per thread).
+  - A batch whose outer-layer particle fails the particle sums while its range succeeds: on the GPU the batch must
+    succeed, as on the CPU.
+  - The failure-write launches of the particle sums and the face sums: the scenes with no same-side face (lowest id 4)
+    and with three sides at a face must report the CPU's failure.
+  - Time: `ParticlesToGrid` against `GridToParticles`. If the first takes more than twice the second, or more than
+    30 % of the step, the face sums move to block-owned sums.
 
 ## What the single run cannot show
 
