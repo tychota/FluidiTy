@@ -457,8 +457,8 @@ struct FieldScene {
 // `velocity_before_forces` gives at its centre and axis, and, after pressure, `velocity_after_pressure`. Both
 // snapshots are saved over every block of the grid (try 1, solids at time 0). A face within 0.16 m (on each axis) of a
 // particle (its reach is 0.15 m) reaches that particle's plate side, so a particle on a plate side other than a face's
-// own reads a filled value there. No solve wrote the set: no cell is solved. Fails: the failure of any builder or of a
-// snapshot stage, as a TransferFailure.
+// own reads a filled value there. No solve wrote the set: no cell is solved.
+// Fails: the failure of any builder or of a snapshot stage, as a TransferFailure.
 std::expected<FieldScene, TransferFailure> BuildFieldScene(
     grid::TestGrid test_grid,
     std::span<const ParticleSpec> specs,

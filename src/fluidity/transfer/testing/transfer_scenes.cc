@@ -2059,7 +2059,7 @@ BuildCellsReference(const ParticlesToGridCase& scene_case, const CellsFromPartic
 namespace {
 
 // For this file only: the sides a face reaches in a field scene: its own side when it is outside every solid, then the
-// plate side of each spec within 0.2 m of its centre, once each, at most kMaxSidesAtFace.
+// plate side of each spec within 0.16 m of its centre, once each, at most kMaxSidesAtFace.
 SidesAtFace FindSidesOfFieldFace(
     Vec3 face_centre,
     bool is_outside_solid,

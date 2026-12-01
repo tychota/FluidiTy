@@ -467,7 +467,7 @@ TEST(GridToParticles, ExactChangeUniformInterior_IsTwiceThePosition) {
 
 // By hand, at x_p = 0.04 against the domain side: the faces x = 0 (weight 0.59, slope -8 1/m) and x = 0.1 (weight
 // 0.405, slope 9 1/m) are there, x = -0.1 is not. The interpolant is f = 0.01 N1 / (N0 + N1), as the face x = 0 holds 0
-// and the face x = 0.1 holds 0.01 m^2/s^2, so f' = 0.01 (9 x 0.995 - 0.405 x 1) / 0.995^2 = 0.0863615 1/s, not
+// and the face x = 0.1 holds 0.01 m/s, so f' = 0.01 (9 x 0.995 - 0.405 x 1) / 0.995^2 = 0.0863615 1/s, not
 // 2 x_p = 0.08 1/s.
 TEST(GridToParticles, ExactChangeDomainSide_IsQuotientRuleDerivative) {
   const std::optional<GridAtParticle> record = BuildSquareFieldGridAtParticle(BuildFieldCases()[2]);
@@ -479,25 +479,27 @@ TEST(GridToParticles, ExactChangeDomainSide_IsQuotientRuleDerivative) {
   EXPECT_NEAR(record->exact_velocity_change.xz, 0.0, 1e-9);
 }
 
-constexpr double kLargeConstant = 1073741824.0;  // m/s. 2^30: with steps of 0.25 every face value is exact.
+// m/s. 2^30: the field steps by multiples of 0.0625, so every face value is exact.
+constexpr double kLargeConstant = 1073741824.0;
 
-// u_x = 2^30 + 0.25 k_x - 0.125 k_y + 0.0625 k_z, where k is the face position in cell widths rounded to a whole
-// number, so every value is a double with no rounding error. The field is linear: the change of u_x is
-// {2.5, -1.25, 0.625} 1/s and u_y and u_z are 0. The moments of values this large lose their digits unless the values
-// are centred first.
+// u_x = 2^30 + 0.25 k_x - 0.125 k_y + 0.0625 k_z. A face of the X axis lies at a whole number of cell widths along X,
+// so k_x is that number; along Y and Z it lies half a cell width above a cell place, so k_y and k_z are the index of
+// the cell place below (the floor). Every value is a double with no rounding error. The field is linear: the change
+// of u_x is {2.5, -1.25, 0.625} 1/s and u_y and u_z are 0. The moments of values this large lose their digits unless
+// the values are centred first.
 double ComputeFieldOnTheIntegerStep(Vec3 face_position, Axis axis) {
   if (axis != Axis::kX) {
     return 0.0;
   }
   const double steps_x = std::round(face_position.x / kCellWidth);
-  const double steps_y = std::round(face_position.y / kCellWidth);
-  const double steps_z = std::round(face_position.z / kCellWidth);
+  const double steps_y = std::floor(face_position.y / kCellWidth);
+  const double steps_z = std::floor(face_position.z / kCellWidth);
   return kLargeConstant + (0.25 * steps_x) - (0.125 * steps_y) + (0.0625 * steps_z);
 }
 
 // The fit takes the values minus their weighted mean (A114). Uncentred, the moment of values near 2^30 is a sum of
-// terms of about 1e3 whose exact sum is 0, and its rounding of about 1e-12 is divided by the spread h^2/4: the change
-// is wrong by about 1e-9 1/s. Centred, the terms are about 1e-4 and the change is right to 1e-12 1/s.
+// terms up to about 1e7 whose exact sum is near 0, and its rounding of about 1e-9 divided by the spread h^2/4 makes
+// the change wrong by about 1e-6 1/s. Centred, the terms are about 1e-3 and the change is right to 1e-12 1/s.
 TEST(GridToParticles, LargeConstantInTheField_FittedChangeStillExact) {
   const FieldCase field_case = BuildFieldCases()[0];
   auto scene = BuildCaseScene(field_case, {.x = 0.0, .y = 0.0, .z = 0.0}, ComputeFieldOnTheIntegerStep);
