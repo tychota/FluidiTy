@@ -3,8 +3,10 @@
 // Each test builds a scene on the uniform test grid with two saved grid velocities given by functions, runs the stage
 // on the whole grid and compares each particle's record with a value that does not come from the stage. Which test
 // rejects which wrong stage: a stage that measures own motion against the snapshot saved after the forces gives the
-// particle back only part of the gravity step (FreeFall, with its control); a stage that drops the mean-offset
-// correction or the real spread fails the linear tests of the unit file and the velocity check of SameSnapshots.
+// particle back only part of the gravity step (FreeFall, with its control). A stage that drops the mean-offset
+// correction or the real spread is rejected only by the linear tests of the unit file: here the cloud is in the
+// complete interior, where the mean offset is 0 and the spread is the same as the real one, and with equal snapshots
+// the own motion cancels any such error.
 
 #include <gtest/gtest.h>
 
@@ -88,7 +90,7 @@ bool ComputeIsSameVelocity(Vec3 velocity, Vec3 expected, double largest_speed) {
 
 // The number of records whose grid velocity plus own motion is no velocity of `specs` not taken by an earlier record.
 // The grouped order differs from the add order, so each record is matched by its value.
-std::size_t CountUnmatchedRecords(const FieldScene& scene, const std::vector<ParticleSpec>& specs) {
+std::size_t ComputeUnmatchedRecordCount(const FieldScene& scene, const std::vector<ParticleSpec>& specs) {
   constexpr double kLargestSpeed = 1.5;  // m/s. The field and the perturbation stay below it.
   std::vector<bool> is_taken(specs.size(), false);
   std::size_t unmatched_count = 0;
@@ -113,7 +115,7 @@ TEST(GridToParticles, SameSnapshots_ParticleVelocityComesBack) {
       ApplyGridToParticlesToScene(*scene, scene->test_grid->grid.all_blocks());
   ASSERT_TRUE(result.has_value());
   EXPECT_EQ(result->particle_count_by_reason[static_cast<std::size_t>(GridOnlyReason::kNone)], 200U);
-  EXPECT_EQ(CountUnmatchedRecords(*scene, specs), 0U);
+  EXPECT_EQ(ComputeUnmatchedRecordCount(*scene, specs), 0U);
 }
 
 constexpr Vec3 kOldVelocity = {.x = 0.3, .y = -0.2, .z = 0.1};
@@ -150,7 +152,7 @@ std::vector<Vec3> ComputeVelocityChanges(const FieldScene& scene, double own_mot
 
 // The number of particles whose velocity change along Z is not `expected_change_z` within `tolerance`, or whose change
 // along X or Y is not 0.
-std::size_t CountWrongChanges(const std::vector<Vec3>& changes, double expected_change_z, double tolerance) {
+std::size_t ComputeWrongChangeCount(const std::vector<Vec3>& changes, double expected_change_z, double tolerance) {
   std::size_t wrong_count = 0;
   for (const Vec3 change : changes) {
     const bool is_right = std::abs(change.x) <= tolerance && std::abs(change.y) <= tolerance
@@ -165,9 +167,9 @@ std::size_t CountWrongChanges(const std::vector<Vec3>& changes, double expected_
 // share above 0.
 void CheckGravityGained(const FieldScene& scene, const FieldScene& control, double kept_share) {
   const double tolerance = 1e-12 * std::abs(kGravityStep);
-  EXPECT_EQ(CountWrongChanges(ComputeVelocityChanges(scene, kept_share), kGravityStep, tolerance), 0U);
+  EXPECT_EQ(ComputeWrongChangeCount(ComputeVelocityChanges(scene, kept_share), kGravityStep, tolerance), 0U);
   const double control_change_z = (1.0 - kept_share) * kGravityStep;
-  EXPECT_EQ(CountWrongChanges(ComputeVelocityChanges(control, kept_share), control_change_z, tolerance), 0U);
+  EXPECT_EQ(ComputeWrongChangeCount(ComputeVelocityChanges(control, kept_share), control_change_z, tolerance), 0U);
 }
 
 TEST(GridToParticles, FreeFall_GainsGravityOnceForAnyKeptShare) {

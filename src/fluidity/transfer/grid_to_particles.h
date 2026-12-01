@@ -5,11 +5,10 @@
 //   change, and why the particle follows the grid only, if it does.
 //
 // Idea: after the solves, each particle reads the velocity of the faces near it, with the weights it gave them. It
-// reads
-//   them twice, in the snapshot before the forces and in the one after pressure, so everything the grid did in between
-//   reaches the particle once. The particle's own motion is its velocity minus the grid velocity before the forces; it
-//   is what the grid did not give it. One thread of work owns one particle, so the result does not depend on how the
-//   particles are shared among threads or on how the grid is cut into ranges of cell blocks.
+//   reads them twice, in the snapshot before the forces and in the one after pressure, so everything the grid did in
+//   between reaches the particle once. The particle's own motion is its velocity minus the grid velocity before the
+//   forces; it is what the grid did not give it. One thread of work owns one particle, so the result does not depend on
+//   how the particles are shared among threads or on how the grid is cut into ranges of cell blocks.
 //
 // Words:
 //   counted material  a material whose entry in material_is_counted is 1; the set is the counted materials
@@ -85,8 +84,8 @@ struct GridToParticlesResult {
 //   read and their buffers are not touched.
 // Order of failures: by step, then by lowest stable particle id. The processor check (kRunOnCallFailed) comes before
 //   step 1. Step 1 checks, in this order: the material mask, the range, the buffers (one for each material), the
-//   time, step try and set of the two snapshots, the grid version and block count of every array, the room of
-//   `filled_from_solved` against `cell_was_solved`, the arrays of each counted material (BuildFieldsToRead), the
+//   time, step try and set of the two snapshots, the room of `filled_from_solved` against `cell_was_solved`, the grid
+//   version and block count of every array, the arrays of each counted material (BuildFieldsToRead), the
 //   grouping (CheckGrouping with limit 0), and the values of the counted particles of `blocks` (CheckParticleInput,
 //   lowest id first). The earlier check wins when two inputs are bad.
 // Units: SI, as GridAtParticle.
@@ -116,12 +115,13 @@ struct GridToParticlesResult {
 //        kNotFinite           a result is not finite (the lowest particle id)
 //        kRunOnCallFailed     the arrays are not on the CPU, or a failure mapped from the grid or particles module
 //        After a failure in step 1 nothing is written. After a later failure, the entries of the counted materials
-//        in `blocks` hold unspecified values. `transfer_buffers` is not changed.
+//        in `blocks` hold unspecified values. This CPU half does not change `transfer_buffers`; it is passed
+//        non-const as in the other stages, for the reason counts that the GPU half adds to its status record.
 // Read: docs/method-paper/fluidity-method.typ <sec-grid-to-particles>, <proc-grid-to-particles>
 std::expected<GridToParticlesResult, TransferFailure> GridToParticles(
     const GridToParticlesInputs& inputs,
     std::span<Buffer<GridAtParticle>> grid_at_particles,
-    const TransferBuffers& transfer_buffers
+    TransferBuffers& transfer_buffers
 );
 
 }  // namespace fluidity::transfer

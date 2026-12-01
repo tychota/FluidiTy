@@ -22,12 +22,13 @@
 //          kMixtureIngredientCount, BuildSceneMaterials, SceneParticles, BuildSceneParticles, ApplyVelocityToParticle,
 //          ApplyPositionToParticle, BuildCloud, SceneArrays, BuildSceneArrays, GridFromParticlesWithMemory,
 //          BuildGridFromParticlesByFunction, ToFieldWords, SceneGridKind, ParticlesToGridCase,
-//          BuildParticlesToGridCases, ParticlesToGridScene, BuildParticlesToGridScene, ApplyParticlesToGridToScene
+//          BuildParticlesToGridCases, ParticlesToGridScene, BuildParticlesToGridScene, ApplyParticlesToGridToScene,
+//          FieldScene, BuildFieldScene, ApplyGridToParticlesToScene
 // Uses:    CPU-only guard (base/cpu_only.h), Axis (base/axis.h), Mat3, Vec3, RunOn, RunMemory, StaggeredGrid,
 //          TestGrid, GridFailure, SizeLevel, ParticleSizeLevel, ParticleFields, MaterialParticlesSettings, Particles,
 //          ParticlesTry, ParticlesFailure, TestParticles, Solid, PlateSide, TransferBuffers, SolidsAtFaces,
 //          GridFromParticles, GridSnapshot, MaterialSetKey, CellsFromParticles, FilledFromSolved,
-//          ParticlesToGridResult, TransferFailure (transfer/)
+//          ParticlesToGridResult, GridToParticlesResult, GridAtParticle, TransferFailure (transfer/)
 // Implementation uses: BuildTestParticles, ComputeNextUnitDouble, kTestSeed, kTestGridCellBlocks,
 //          kTestMaxParticleCount (particles/testing/particles_support.h), BuildTestGrid
 //          (grid/testing/grid_support.h), BuildTransferMemoryEstimate (transfer/transfer_memory_estimate.h),
@@ -451,10 +452,10 @@ struct FieldScene {
 // Builds a scene of one material of kind `kind` with the particles of `specs`, the solids of `solids` at rest, and two
 // saved grid velocities: every face outside every solid is kFromParticles with the velocity that
 // `velocity_before_forces` gives at its centre and axis, and, after pressure, `velocity_after_pressure`. Both
-// snapshots are saved over every block of the grid (try 1, solids at time 0). A face within 0.2 m (on each axis) of a
-// particle reaches that particle's plate side, so a particle on a plate side other than a face's own reads a filled
-// value there. No solve wrote the set: no cell is solved.
-// Fails: the failure of any builder or of a snapshot stage, as a TransferFailure.
+// snapshots are saved over every block of the grid (try 1, solids at time 0). A face within 0.16 m (on each axis) of a
+// particle (its reach is 0.15 m) reaches that particle's plate side, so a particle on a plate side other than a face's
+// own reads a filled value there. No solve wrote the set: no cell is solved. Fails: the failure of any builder or of a
+// snapshot stage, as a TransferFailure.
 std::expected<FieldScene, TransferFailure> BuildFieldScene(
     grid::TestGrid test_grid,
     std::span<const ParticleSpec> specs,

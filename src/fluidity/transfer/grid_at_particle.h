@@ -19,8 +19,8 @@
 //          ToMaskOfAll, ComputeNearbyFaceWeights, ComputeFaceWeight, NearbyFaceFit (grid/nearby_face_weights.h),
 //          FillKind, FaceValueKind, FilledVelocity, FilledVelocitiesAtFace (transfer/face_value_types.h),
 //          ComputeIsSourceOnSide (transfer/fill_face.h), GridSnapshotOnProcessor (transfer/on_processor_views.h),
-//          TransferError (transfer/transfer_error.h), kMaxSidesAtFace (transfer/transfer_settings.h),
-//          ApplySpreadInverse (transfer/velocity_fit.h), kHasOwnMotion (particles/particle_fields.h)
+//          TransferError (transfer/transfer_error.h), ApplySpreadInverse (transfer/velocity_fit.h), kHasOwnMotion
+//          (particles/particle_fields.h)
 // Used by: the grid-to-particle stage and the mixing of particle velocity (transfer/)
 // Read:    docs/method-paper/fluidity-method.typ <sec-transfer>
 
@@ -43,7 +43,6 @@
 #include "fluidity/transfer/fill_face.h"
 #include "fluidity/transfer/on_processor_views.h"
 #include "fluidity/transfer/transfer_error.h"
-#include "fluidity/transfer/transfer_settings.h"
 #include "fluidity/transfer/velocity_fit.h"
 
 namespace fluidity::transfer {

@@ -1844,8 +1844,8 @@ SidesAtFace FindSidesOfFieldFace(
     add_side(own_side);
   }
   for (const ParticleSpec& spec : specs) {
-    const bool is_near = std::abs(spec.position.x - face_centre.x) < 0.2
-        && std::abs(spec.position.y - face_centre.y) < 0.2 && std::abs(spec.position.z - face_centre.z) < 0.2;
+    const bool is_near = std::abs(spec.position.x - face_centre.x) < 0.16
+        && std::abs(spec.position.y - face_centre.y) < 0.16 && std::abs(spec.position.z - face_centre.z) < 0.16;
     if (is_near) {
       add_side(spec.plate_side);
     }

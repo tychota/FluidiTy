@@ -232,7 +232,7 @@ void ApplyLowestIdFailure(TransferFailure& first_failure, const TransferFailure&
 std::expected<GridToParticlesResult, TransferFailure> GridToParticles(
     const GridToParticlesInputs& inputs,
     std::span<Buffer<GridAtParticle>> grid_at_particles,
-    const TransferBuffers& transfer_buffers
+    TransferBuffers& transfer_buffers  // NOLINT(misc-const-correctness): non-const as in the other stages.
 ) {
   // Steps: 1 check the inputs  2 to 7 ComputeGridAtParticle for each particle  8 count the reasons
   const std::expected<void, TransferFailure> processors_checked =
