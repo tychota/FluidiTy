@@ -92,9 +92,9 @@ FLUIDITY_CPU_AND_GPU constexpr double ComputeMatrixRowDot(Mat3 matrix, Axis axis
 // Computes what one same-side particle adds to one face.
 //
 // Method: with n the face weight, the mass is mass * n; the velocity term is the value of `velocity` along `axis`,
-// plus,
-//   only when `fitted_velocity_change` is not null, the dot of its matrix row for `axis` with the weight's offset from
-//   the mean; the momentum is the mass term times the velocity term, so (mass * n) * velocity term, left to right.
+//   plus, only when `fitted_velocity_change` is not null, the dot of its matrix row for `axis` with the weight's
+//   offset from the mean; the momentum is the mass term times the velocity term, so (mass * n) * velocity term, left
+//   to right.
 //   The force is -(rest_volume * dot of the matrix row of `internal_force_per_area` for `axis` with the weight
 //   change), and 0 when that matrix is null. Each product is its own rounded operation.
 // Units: mass in kg, velocity in m/s, the fitted change in 1/s, the force matrix in Pa, rest_volume in m3, the weight
@@ -386,8 +386,9 @@ FLUIDITY_CPU_AND_GPU inline bool ApplyBlockToFace(
 //   partial rounds to -1e16), where one running sum over all three gives 1.
 // Requires: `tables` is a built grid and `face` a place of one of its blocks (a place of no face piece has no cells and
 //   gives kNoValue); `inputs` is valid for that grid's version and grouping; every counted particle's sums were made
-//   by ComputeParticleSums for its position and plate side; masses are positive (a mass of 0 everywhere gives a NaN
-//   velocity).
+//   by ComputeParticleSums for its position and plate side; every counted mass is above 0 (checked by
+//   CheckParticleInput in pass 1, design decision 21); `failure` is not null. If every same-side particle that
+//   reaches the face had mass 0, the kind would still be kFromParticles and the velocity NaN.
 // Fails: *failure is untouched on success.
 //        kTooManySidesAtFace  more than kMaxSidesAtFace different sides reach the face. *failure holds the id of the
 //                             particle that brought the third side, the face and its axis. The returned sums mean

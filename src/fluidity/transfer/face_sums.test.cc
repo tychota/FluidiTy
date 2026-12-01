@@ -60,6 +60,17 @@ TEST(ComputeFaceContribution, NoFittedChange_MomentumIsMassTimesVelocity) {
   EXPECT_EQ(contribution.weight, 0.5);
 }
 
+// 0.1 x 0.3 x 0.7 groups as (0.1 x 0.3) x 0.7 = 0.020999999999999998 and as 0.1 x (0.3 x 0.7) = 0.021.
+TEST(ComputeFaceContribution, MassTimesWeightFirst_ThenTimesTheVelocityTerm) {
+  const grid::FaceWeight face_weight = BuildFaceWeight(0.3, {.x = 0, .y = 0, .z = 0}, {.x = 0, .y = 0, .z = 0});
+  const FaceContribution contribution =
+      ComputeFaceContribution(face_weight, Axis::kX, 0.1, {.x = 0.7, .y = 0, .z = 0}, nullptr, nullptr, 0.0);
+  const double mass_term = 0.1 * 0.3;
+  EXPECT_EQ(contribution.mass, mass_term);
+  EXPECT_EQ(contribution.momentum, mass_term * 0.7);
+  EXPECT_NE(contribution.momentum, 0.1 * (0.3 * 0.7));
+}
+
 TEST(ComputeFaceContribution, AlongYAndZ_TakeTheVelocityOfThatAxis) {
   const grid::FaceWeight face_weight = BuildFaceWeight(0.5, {.x = 0, .y = 0, .z = 0}, {.x = 0, .y = 0, .z = 0});
   const Vec3 velocity = {.x = 3, .y = 4, .z = 5};
@@ -86,7 +97,7 @@ TEST(ComputeFaceContribution, FittedChange_AddsTheMatrixRowOfTheAxisDotTheOffset
   EXPECT_EQ(contribution.momentum, 2.0);
 }
 
-TEST(ComputeFaceContribution, InternalForce_IsMinusRestVolumeTimesMatrixRowDotWeightChange) {
+TEST(ComputeFaceContribution, InternalForce_IsMinusRestVolumeTimesRowDotWeightChange) {
   const grid::FaceWeight face_weight = BuildFaceWeight(0.5, {.x = 0, .y = 0, .z = 0}, {.x = 4, .y = 5, .z = 6});
   const Mat3 internal_force_per_area =
       {.xx = 1, .xy = 2, .xz = 3, .yx = 7, .yy = 8, .yz = 9, .zx = 0, .zy = 0, .zz = 0};
@@ -99,7 +110,7 @@ TEST(ComputeFaceContribution, InternalForce_IsMinusRestVolumeTimesMatrixRowDotWe
       &internal_force_per_area,
       2e-3
   );
-  EXPECT_DOUBLE_EQ(contribution.force, -0.064);
+  EXPECT_EQ(contribution.force, -0.064);
 }
 
 // The particles of one test with the arrays ComputeFaceSums reads, on the uniform grid.
@@ -266,6 +277,64 @@ TEST(ComputeFaceSums, FaceWithOneParticle_EqualsItsContribution) {
   EXPECT_EQ(face_sums.kind, FaceValueKind::kFromParticles);
   EXPECT_EQ(face_sums.sides_reaching.count, 1);
   EXPECT_EQ(face_sums.sides_reaching.side[0], kNoSide);
+}
+
+// The face weight that the first particle of `material` gives the face kTwoCountedMaterialsFace.
+grid::FaceWeight ComputeWeightOfFirstParticle(const SumsScene& scene, std::size_t material) {
+  const Vec3 position = scene.fields[material].position[0];
+  return grid::ComputeFaceWeight(
+      scene.tables,
+      kTwoCountedMaterialsFace,
+      position,
+      grid::FindCellAt(scene.tables, position),
+      scene.particle_sums[scene.material_offset[material] * 3]
+  );
+}
+
+// Two materials with one particle each, near the X face of kTwoCountedMaterialsFace. Material 0's particle carries a
+// fitted velocity change and its material has no force array; material 1's particle has a fitted velocity change in its
+// array that its flags do not carry, and its material has a force array. The face adds the two contributions in
+// material order, so the fitted change reaches the momentum of the first only and the force comes from the second only.
+TEST(ComputeFaceSums, FittedChangeFlag_GatesTheMatrixWhileTheForceArrayFollowsItsMaterial) {
+  const Mat3 fitted_velocity_change = {.xx = 2, .xy = 0, .xz = 0, .yx = 0, .yy = 0, .yz = 0, .zx = 0, .zy = 0, .zz = 0};
+  std::array<ParticleSpec, 2> specs = {
+      BuildPlainParticle({.x = 0.42, .y = 0.55, .z = 0.56}, {.x = 3, .y = 0, .z = 0}, 2.0),
+      BuildPlainParticle({.x = 0.43, .y = 0.55, .z = 0.56}, {.x = 5, .y = 0, .z = 0}, 4.0),
+  };
+  specs[0].fitted_velocity_change = fitted_velocity_change;
+  specs[0].flags = particles::kHasOwnMotion | particles::kCarriesFittedChange;
+  specs[1].fitted_velocity_change = fitted_velocity_change;
+  specs[1].material_index = 1;
+  const std::array<SceneMaterialKind, 2> kinds = {SceneMaterialKind::kPlainLiquid, SceneMaterialKind::kPlainLiquid};
+  const auto scene = BuildSumsScene(specs, kinds, {});
+  ASSERT_TRUE(scene.has_value());
+  const std::vector<Mat3> force_matrices_of_material_1 = {
+      {.xx = 1, .xy = 2, .xz = 3, .yx = 0, .yy = 0, .yz = 0, .zx = 0, .zy = 0, .zz = 0},
+  };
+  const std::array<const Mat3*, 2> force_matrices_by_material = {nullptr, force_matrices_of_material_1.data()};
+  FaceSumsInputs inputs = BuildInputs(*scene, 0.0);
+  inputs.internal_force_per_area = force_matrices_by_material.data();
+
+  const grid::FaceWeight weight_0 = ComputeWeightOfFirstParticle(*scene, 0);
+  const grid::FaceWeight weight_1 = ComputeWeightOfFirstParticle(*scene, 1);
+  ASSERT_GT(weight_0.weight, 0.0);
+  ASSERT_GT(weight_1.weight, 0.0);
+  const double offset_dot = 2.0 * weight_0.offset_from_mean.x;
+  const double expected_momentum_0 = (2.0 * weight_0.weight) * (3.0 + offset_dot);
+  const double expected_momentum_1 = (4.0 * weight_1.weight) * 5.0;
+  const double rest_volume_1 = scene->fields[1].rest_volume[0];
+  const double expected_force_1 =
+      -(rest_volume_1
+        * (1.0 * weight_1.weight_change.x + 2.0 * weight_1.weight_change.y + 3.0 * weight_1.weight_change.z));
+  ASSERT_NE(offset_dot, 0.0);
+  ASSERT_NE(expected_force_1, 0.0);
+
+  TransferFailure failure;
+  const FaceSums face_sums = ComputeFaceSums(scene->tables, kTwoCountedMaterialsFace, inputs, &failure);
+  EXPECT_EQ(failure.error, TransferError::kNone);
+  EXPECT_EQ(face_sums.momentum, expected_momentum_0 + expected_momentum_1);
+  EXPECT_EQ(face_sums.force, 0.0 + expected_force_1);
+  EXPECT_EQ(face_sums.sides_reaching.count, 1);
 }
 
 TEST(ComputeFaceSums, WeightSumAtTheMinimum_IsTooFewParticlesWithVelocityZero) {
