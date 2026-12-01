@@ -19,9 +19,9 @@
 //   differs): FillSidesOfRange (the fill pass) 2,992 (3,168 on sm_120), WriteFailureOfFill 2,992 (3,264 on sm_120),
 //   SaveFaceValuesOfGrid (the copy pass) 0 and ResetStatusRecord 0. A fill thread keeps the most: the fit's sums and
 //   the face search of ComputeFill. kGridSnapshotStackBytes is the largest, 3,264 bytes per thread, more than the
-//   driver's default stack of 1,024 bytes and less than kParticlesToGridStackBytes, so the stack that
-//   BuildTransferBuffers reserves (the larger of the two figures, read from the compiled functions) and the entry of
-//   BuildTransferStackEstimate cover both.
+//   driver's default stack of 1,024 bytes and less than kParticlesToGridStackBytes and kGridToParticlesStackBytes, so
+//   the stack that BuildTransferBuffers reserves (the largest figure of the four transfer stages, read from the
+//   compiled functions) and the entry of BuildTransferStackEstimate cover it.
 //
 // Owns:    GridSnapshotOnGpu, kGridSnapshotStackBytes, ReadGridSnapshotStackOnGpu
 // Uses:    RunOnCallStatus (base/run_on_call.h), GridSnapshotCall (transfer/grid_snapshot_steps.h), TransferFailure

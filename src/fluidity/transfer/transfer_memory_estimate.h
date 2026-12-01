@@ -8,7 +8,7 @@
 //   after pressure 115 x 240 (67 x 240 for a set no solve writes), CellsFromParticles (24 + 8 I) x 64 for I
 //   ingredients: 59,856 + 512 I bytes for a set a solve writes. The working buffers cost 168 bytes per particle.
 //   SolidsAtFaces and GridAtParticle are not here: the step's two SolidsAtFaces (start and end) are counted by
-//   solids::BuildSolidsMemoryEstimate (design 08, GPU layout; design 10), and GridAtParticle belongs to the step.
+//   solids::BuildSolidsMemoryEstimate (the solids module), and GridAtParticle belongs to the step.
 //
 // Words:
 //   memory estimate  the list of entries of a module or a run: every array it will allocate

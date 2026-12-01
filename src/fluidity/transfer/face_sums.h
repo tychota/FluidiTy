@@ -365,7 +365,7 @@ FLUIDITY_CPU_AND_GPU inline bool ApplyBlockToFace(
   return true;
 }
 
-// Computes the sums of one face (design 04, 5.2 steps 3 and 4), in the order of the file header.
+// Computes the sums of one face (steps 3 and 4 of ParticlesToGrid), in the order of the file header.
 //
 // Method: 1. FindCellsNearFace names the cells whose particles can reach the face, in ascending cell place index, so
 //   the cells of one block are consecutive. 2. For each block in that order: one partial each of mass, momentum, force
@@ -387,7 +387,7 @@ FLUIDITY_CPU_AND_GPU inline bool ApplyBlockToFace(
 // Requires: `tables` is a built grid and `face` a place of one of its blocks (a place of no face piece has no cells and
 //   gives kNoValue); `inputs` is valid for that grid's version and grouping; every counted particle's sums were made
 //   by ComputeParticleSums for its position and plate side; every counted mass is above 0 (checked by
-//   CheckParticleInput in pass 1, design decision 21); `failure` is not null. If every same-side particle that
+//   CheckParticleInput in pass 1); `failure` is not null. If every same-side particle that
 //   reaches the face had mass 0, the kind would still be kFromParticles and the velocity NaN.
 // Fails: *failure is untouched on success.
 //        kTooManySidesAtFace  more than kMaxSidesAtFace different sides reach the face. *failure holds the id of the

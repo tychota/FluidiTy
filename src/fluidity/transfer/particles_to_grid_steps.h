@@ -4,7 +4,7 @@
 //   place), and give the CPU loops and a CPU test of every thread order the very same functions, so both processors
 //   write the same arrays and find the same first failure.
 //
-// Idea: ParticlesToGrid has three passes over items (design 04, 5.2). Pass 1 checks the values of each counted
+// Idea: ParticlesToGrid has three passes over items. Pass 1 checks the values of each counted
 //   particle, pass 2 computes the sums of each counted particle (ComputeParticleSums), and pass 3 gives each face place
 //   of the range its sums, its velocity and its kind (ComputeFaceSums). Each item writes only its own entries: its
 //   three sums, or its face's seven values. The first failure is the smallest failure key. A key is the pass in the
@@ -191,8 +191,7 @@ CheckParticleAt(const ParticlesToGridCall& call, std::uint64_t counted_index) no
 // them, since the sums of a failed particle are never read.
 // Returns the failure of the particle (kNoFaceOnSameSide or kInternalFault, its id and the axis), or an empty failure
 // when it has none or when its cell is not in a block of call.blocks: a loaded border particle that fails is not
-// reported here, since the call that owns its block reports it and no face of the range reads its sums (design 04,
-// 5.2 step 2).
+// reported here, since the call that owns its block reports it and no face of the range reads its sums.
 FLUIDITY_CPU_AND_GPU inline TransferFailure
 ApplyParticleSumsAt(const ParticlesToGridCall& call, std::uint64_t counted_index) noexcept {
   const CountedParticle counted = FindCountedParticle(call, counted_index);

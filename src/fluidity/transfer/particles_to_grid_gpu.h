@@ -23,7 +23,8 @@
 //   3,448 bytes per thread, more than the driver's default stack of 1,024 bytes, so BuildTransferStackEstimate
 //   (transfer/transfer_memory_estimate.h) gives the run's memory estimate the entry for it, and BuildTransferBuffers on
 //   the GPU reserves it at setup (ReserveParticlesToGridStackOnGpu), so a GPU too full for it fails there. The GPU test
-//   pins the number against the compiler's figure on the hardware.
+//   reads the frames the compiler gave on the hardware, writes the largest to the notes and fails when it is above this
+//   number.
 //
 // Owns:    ParticlesToGridGpuLists, ParticlesToGridGpuAnswer, ParticlesToGridOnGpu, kParticlesToGridStackBytes,
 //          ReadParticlesToGridStackOnGpu, ReserveParticlesToGridStackOnGpu, ComputeParticlesToGridResidentThreadsOnGpu

@@ -131,7 +131,7 @@ std::expected<GridSnapshot, TransferFailure> BuildGridSnapshot(
   if (!processor.has_value()) {
     return std::unexpected(processor.error());
   }
-  // Design 3 and 5.5: values filled from solved source faces exist after pressure only.
+  // Values filled from solved source faces exist after pressure only.
   if (time == GridTime::kBeforeForces && filled_from_solved == FilledFromSolved::kKept) {
     return std::unexpected(TransferFailure{.error = TransferError::kBadInput});
   }
@@ -186,7 +186,8 @@ std::expected<CellsFromParticles, TransferFailure> BuildCellsFromParticles(
   }
 
   // Step 3: one volume per ingredient and cell place. The three arrays above passed the room check, so the room is at
-  // most kMaxCellBlocksLimit blocks and this count, at most 2^32 x 2^31, does not wrap a 64-bit integer.
+  // most kMaxCellBlocksLimit (below 2^25) blocks, and this count, below 2^25 x 64 x 2^32 = 2^63, does not wrap a
+  // 64-bit integer.
   const std::uint64_t volume_count =
       std::uint64_t{max_cell_blocks} * grid::kCellPlacesPerBlock * std::uint64_t{ingredient_count};
   std::expected<Buffer<double>, BufferError> volumes =

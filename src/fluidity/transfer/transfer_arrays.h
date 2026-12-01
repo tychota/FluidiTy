@@ -74,8 +74,8 @@ BuildGridFromParticles(RunOn run_on, std::uint32_t max_cell_blocks, RunMemory& r
 // Builds the arrays of a GridSnapshot for `time`, in the order velocity, value_kind, is_source, side, outside_solid,
 // filled and, with kKept only, filled_from_solved. With kNotKept, filled_from_solved is an empty grid value: room 0,
 // on the CPU, a null data(), whatever `run_on` is, and nothing is taken from run_memory for it. step_try is 0.
-// Requires and fails as BuildSolidsAtFaces, and also fails kBadInput for time kBeforeForces with kKept (design 3 and
-// 5.5: the array exists after pressure only); nothing is taken from run_memory in that case.
+// Requires and fails as BuildSolidsAtFaces, and also fails kBadInput for time kBeforeForces with kKept (the array
+// exists after pressure only); nothing is taken from run_memory in that case.
 std::expected<GridSnapshot, TransferFailure> BuildGridSnapshot(
     RunOn run_on,
     std::uint32_t max_cell_blocks,

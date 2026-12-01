@@ -76,7 +76,7 @@ struct ParticlesToGridResult {
 };
 
 // Writes mass, momentum, force, weight_sum, velocity, value_kind and sides_reaching of every face piece of
-// `inputs.blocks`, from the particles of the counted materials (design 04, 5.2).
+// `inputs.blocks`, from the particles of the counted materials.
 //
 // Method: Step 1 checks the inputs. Step 2 computes, for each counted particle and each axis, the sums of its
 //   same-side weights (ComputeParticleSums) into `transfer_buffers`. Step 3 gives each face of the range, in ascending

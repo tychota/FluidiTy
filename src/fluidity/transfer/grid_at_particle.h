@@ -139,15 +139,16 @@ FLUIDITY_CPU_AND_GPU inline void ApplyAxisValue(Vec3& vector, int axis_number, d
 // Computes what the two snapshots say at one particle: the grid velocity after pressure at its position, its own
 // motion, the fitted and the exact velocity change, and why it follows the grid only, if it does.
 //
-// Method: steps 2 to 7 of <proc-grid-to-particles>; step 1, the checks of the inputs, belongs to the stage. For each
-//   axis, in the order X, Y, Z: step 2 takes all the nearby faces of the position with their weights (no face is
-//   left out); step 3 reads the value of each face with positive weight in both snapshots (ReadFaceValue; a particle
-//   in a solved cell reads the solved-only entries after pressure); step 4 forms the two weighted means and, from the
-//   values minus their mean, the moment of offset times value and the exact change, in list order; step 5 applies
-//   the grid's inverse spread to each moment (in SI, the grid returns 1/m^2) when the fit is kFull, else keeps the
-//   plain means; step 6 subtracts the fit dotted with the mean offset from each mean, which brings a linear field
-//   back exactly at the particle; step 7 finds the first reason that applies and, with one, zeroes the own motion and
-//   the fitted change. A face of weight 0 (exactly 1.5 widths away) is not read: it has no value and adds nothing.
+// Method: steps 2 to 7 of the procedure <proc-grid-to-particles> of the method paper; step 1, the checks of the
+//   inputs, belongs to the stage. For each axis, in the order X, Y, Z: step 2 takes all the nearby faces of the
+//   position with their weights (no face is left out); step 3 reads the value of each face with positive weight in
+//   both snapshots (ReadFaceValue; a particle in a solved cell reads the solved-only entries after pressure); step 4
+//   forms the two weighted means and, from the values minus their mean, the moment of offset times value and the
+//   exact change, in list order; step 5 applies the grid's inverse spread to each moment (in SI, the grid returns
+//   1/m^2) when the fit is kFull, else keeps the plain means; step 6 subtracts the fit dotted with the mean offset
+//   from each mean, which brings a linear field back exactly at the particle; step 7 finds the first reason that
+//   applies and, with one, zeroes the own motion and the fitted change. A face of weight 0 (exactly 1.5 widths away)
+//   is not read: it has no value and adds nothing.
 // Units: m, m/s and s, world frame.
 // Order: the reasons, in enum order. A face counts as "nearby" for a reason when its weight is positive.
 // Example: in the interior of one size level with the same field a + B x in both snapshots, a particle with velocity
@@ -250,6 +251,7 @@ FLUIDITY_CPU_AND_GPU inline GridAtParticle ComputeGridAtParticle(
     }
     // The values are centred on their mean first: the fit then does not magnify the rounding of the offsets by the
     // size of the field (grid/nearby_face_weights.h, "What rounding allows for a fit of values").
+    // The first loop returned on any read error, so every read in this loop succeeds.
     Vec3 moment_before{};
     Vec3 moment_after{};
     Vec3 exact_change_of_axis{};

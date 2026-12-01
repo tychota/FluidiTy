@@ -82,7 +82,7 @@ struct CellsFromParticlesInputs {
 };
 
 // Writes mass, rest_volume, current_volume and ingredient_volume of every cell place of `inputs.blocks`, from the
-// particles of the counted materials that stand in those blocks (design 04, 3 and 5.8 rule 7).
+// particles of the counted materials that stand in those blocks.
 //
 // Method: Step 1 checks the inputs.
 //   Step 2 checks the values of the counted particles of the range (CheckParticleInput).

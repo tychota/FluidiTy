@@ -90,7 +90,7 @@ struct SaveGridInputs {
 };
 
 // Saves the face velocities of one material set before the forces, with the velocity every plate side reads at every
-// face (design 04, 5.3 and 5.4).
+// face.
 //
 // Method: Step 1 checks the inputs. Step 2 copies velocity and value_kind from `inputs.grid_from_particles`, side and
 //   outside_solid from `inputs.solids`, and sets is_source to 1 for a face of kind kFromParticles or kFromSolve and to
@@ -143,7 +143,7 @@ std::expected<void, TransferFailure>
 SaveGridBeforeForces(const SaveGridInputs& inputs, GridSnapshot& before_forces, TransferBuffers& transfer_buffers);
 
 // Saves the face velocities of one material set after the pressure solve, with the velocity every plate side reads at
-// every face, from all source faces and from solved source faces only (design 04, 3, 5.4 and 5.5).
+// every face, from all source faces and from solved source faces only.
 //
 // Method: Step 1 checks the inputs. Step 2 copies velocity from `velocity_after_pressure`, side and outside_solid from
 //   `inputs.solids`, and value_kind from `inputs.grid_from_particles`, except that a face with `was_solved` 1 and kind

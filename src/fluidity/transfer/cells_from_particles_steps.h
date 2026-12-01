@@ -5,7 +5,7 @@
 //   or a cell place), and give the CPU loops and a CPU test of every thread order the very same functions, so both
 //   processors write the same arrays and find the same first failure.
 //
-// Idea: ComputeCellsFromParticles has two passes over items (design 04, 3 and 5.8 rule 7). Pass 1 checks the values of
+// Idea: ComputeCellsFromParticles has two passes over items. Pass 1 checks the values of
 //   each counted particle that is stored in a block of the range (CheckParticleInput). Pass 2 gives each cell place of
 //   the range its amounts (ApplyCellSumsAt): a cell is one thread's own, and it adds up the particles of the counted
 //   materials that stand in it, material by material in ascending material index and inside a material in grouped
@@ -153,7 +153,7 @@ FindRangeParticle(const CellsFromParticlesCall& call, std::uint64_t counted_inde
 
 // Pass 1 for one particle: checks the values of the counted particle `counted_index` of the range as CheckParticleInput
 // does (position, velocity, fitted change and mass). A particle outside the range is never given here: the stage reads
-// no border, so it reports none (design 04, 5.2 step 2, Ruling 21).
+// no border, so it reports none.
 // Returns kBadInput with the particle's id and the offending value, or an empty failure (error kNone).
 FLUIDITY_CPU_AND_GPU inline TransferFailure
 CheckRangeParticleAt(const CellsFromParticlesCall& call, std::uint64_t counted_index) noexcept {

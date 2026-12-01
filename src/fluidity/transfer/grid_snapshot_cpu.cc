@@ -315,7 +315,7 @@ ApplyStepsOnProcessor(const GridSnapshotCall& call, RunOn run_on, TransferBuffer
 }  // namespace
 
 std::expected<void, TransferFailure>
-// NOLINTNEXTLINE(misc-const-correctness): every stage of the module takes its working buffers mutably (design 04, 3).
+// NOLINTNEXTLINE(misc-const-correctness): every stage of the module takes its working buffers mutably.
 SaveGridBeforeForces(const SaveGridInputs& inputs, GridSnapshot& before_forces, TransferBuffers& transfer_buffers) {
   // A failed call leaves the output invalid, so a later stage reports kWrongStageOrder.
   before_forces.step_try = 0;
@@ -353,7 +353,7 @@ std::expected<void, TransferFailure> SaveGridAfterPressure(
     const grid::FaceValues<double>& velocity_after_pressure,
     const grid::FaceValues<std::uint8_t>* was_solved,
     GridSnapshot& after_pressure,
-    // NOLINTNEXTLINE(misc-const-correctness): every stage takes its working buffers mutably (design 04, 3).
+    // NOLINTNEXTLINE(misc-const-correctness): every stage takes its working buffers mutably.
     TransferBuffers& transfer_buffers
 ) {
   // A failed call leaves the output invalid, so a later stage reports kWrongStageOrder.

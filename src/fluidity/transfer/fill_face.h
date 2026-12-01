@@ -163,7 +163,7 @@ FindSolidAtFace(const SolidsAtFacesOnProcessor& solids, grid::FacePlaceIndex fac
 }
 
 // Says whether the face piece `face` is of a block whose size level is within one of the target's. Only such a face
-// has an offset ComputeOffsetInCellWidths can give, and only such a face is a source of the fill (design 5.4).
+// has an offset ComputeOffsetInCellWidths can give, and only such a face is a source of the fill.
 FLUIDITY_CPU_AND_GPU inline bool
 ComputeIsFaceWithinOneSizeLevel(const grid::GridTables& tables, const FillTarget& target, grid::FacePlaceIndex face) {
   const auto face_size_level = static_cast<int>(grid::ToSizeLevel(tables, grid::ToCellBlockIndex(face)));

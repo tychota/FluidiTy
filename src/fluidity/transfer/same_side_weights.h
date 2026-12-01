@@ -16,7 +16,7 @@
 //          (contact/solid_shapes.h), NearbyFaceList, NearbyFaceMask, NearbyFaceSums, FindNearbyFaces,
 //          ComputeNearbyFaceWeights, ToNearbyFaceSums (grid/nearby_face_weights.h), GridTables (grid/grid_tables.h),
 //          TransferError (transfer/transfer_error.h), SolidsAtFacesOnProcessor (transfer/on_processor_views.h)
-// Used by: the particle-to-grid stage, the cells-from-particles stage and the grid-to-particle stage
+// Used by: the per-item steps of the particle-to-grid stage (transfer/particles_to_grid_steps.h)
 // Read:    docs/method-paper/fluidity-method.typ <sec-transfer>
 
 #pragma once

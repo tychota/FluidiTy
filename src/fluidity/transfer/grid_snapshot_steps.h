@@ -4,7 +4,7 @@
 //   (a face place, or a face place and a plate side), and give the CPU loops and a CPU test of every thread order the
 //   very same functions, so both processors write the same arrays and find the same first failure.
 //
-// Idea: a snapshot stage has two passes over items (design 04, 5.3 to 5.5). The copy pass gives every face place of the
+// Idea: a snapshot stage has two passes over items. The copy pass gives every face place of the
 //   grid its saved velocity, kind, source flag, side and outside-solid flag (ApplyFaceCopyAt). It covers every block,
 //   because a fill reads source faces up to 4 cell widths away. The fill pass, which starts when the copy pass is done,
 //   gives each plate side of each face place of the range its entry of `filled`, and with a solve its entry of

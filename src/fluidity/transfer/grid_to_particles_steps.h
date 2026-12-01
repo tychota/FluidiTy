@@ -4,7 +4,7 @@
 //   and a CPU test of every thread order the very same functions, so both processors write the same records, count the
 //   same reasons and find the same first failure.
 //
-// Idea: GridToParticles has two passes over the counted particles of the range (design 04, 5.6). Pass 1 checks the
+// Idea: GridToParticles has two passes over the counted particles of the range. Pass 1 checks the
 //   values of each particle (CheckValuesAt). Pass 2 gives each particle its record (ApplyGridAtParticleAt) and says
 //   which reason, if any, it took the grid velocity only for. Each item writes only its own particle's record, so the
 //   records do not depend on how the particles are shared among threads. The reasons are counted by integer sums, which

@@ -1,7 +1,7 @@
 // The check of the values of a range of particles before they are spread onto the grid.
 //
-// Purpose: give the particle-to-grid stage one shared check that every value it reads from a particle is usable, and
-//   that names the same particle whatever order the particles are grouped in.
+// Purpose: give the stages that read particle values one shared check that every value it reads from a particle is
+//   usable, and that names the same particle whatever order the particles are grouped in.
 //
 // Idea: a position, a velocity, a fitted velocity change or a mass that is not finite or not above 0 would spread
 //   garbage onto many faces (a face of mass-0 particles would get a NaN velocity). The check walks the range once
@@ -12,7 +12,8 @@
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), Vec3, Mat3, math::IsFinite (base/vec3.h, base/mat3.h,
 //          base/scalar_math.h), ParticleFields, kCarriesFittedChange (particles/particle_fields.h), TransferError,
 //          TransferFailure (transfer/transfer_error.h)
-// Used by: the particle-to-grid stage, in its first pass
+// Used by: the first pass of the particle-to-grid, grid-to-particle and cells-from-particles stages, through their
+//          per-item steps
 // Read:    docs/method-paper/fluidity-method.typ <sec-transfer>
 
 #pragma once

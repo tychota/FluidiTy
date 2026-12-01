@@ -76,8 +76,7 @@ struct GridToParticlesResult {
   std::array<std::uint64_t, kGridOnlyReasonCount> particle_count_by_reason;
 };
 
-// Writes one GridAtParticle for every particle of the counted materials that is grouped in `inputs.blocks`
-// (design 04, 5.6).
+// Writes one GridAtParticle for every particle of the counted materials that is grouped in `inputs.blocks`.
 //
 // Method: Step 1 checks the inputs. Steps 2 to 7 run ComputeGridAtParticle for each particle in its material's grouped
 //   order: the nearby faces and their weights with no face left out, the value of each face in both snapshots (read

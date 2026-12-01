@@ -260,11 +260,11 @@ ParticlesToGridCall BuildStepsCall(
   };
 }
 
-// For this file only: passes 1 and 2 on the CPU. Pass 1 checks the values of each counted particle and reports the
-// lowest id that fails. Pass 2 computes the sums of each counted particle and reports the failing particle with the
-// lowest id among those whose cell is in a block of the range (ApplyParticleSumsAt says why a border particle is not
-// reported). Each pass reports through the failure key, as the GPU does, so an id that fits no key is kInternalFault on
-// both processors.
+// For this file only: passes 1 and 2 on the CPU (the first part of step 1 and step 2 of the header). Pass 1 checks the
+// values of each counted particle and reports the lowest id that fails. Pass 2 computes the sums of each counted
+// particle and reports the failing particle with the lowest id among those whose cell is in a block of the range
+// (ApplyParticleSumsAt says why a border particle is not reported). Each pass reports through the failure key, as the
+// GPU does, so an id that fits no key is kInternalFault on both processors.
 std::expected<void, TransferFailure> ApplyParticlePassesOnCpu(const ParticlesToGridCall& call) {
   FirstFailure first_check_failure;
   for (std::uint64_t counted_index = 0; counted_index < call.counted_particle_count; ++counted_index) {
@@ -289,8 +289,9 @@ std::expected<void, TransferFailure> ApplyParticlePassesOnCpu(const ParticlesToG
   return {};
 }
 
-// For this file only: steps 3 and 4 on the CPU. Gives each face place of the range its sums, in ascending face place
-// index, and returns the counts of the faces by kind, or the failure of the lowest face.
+// For this file only: pass 3 on the CPU, which is steps 3 and 4 of the header. Gives each face place of the range its
+// sums, in ascending face place index, and returns the counts of the faces by kind, or the failure of the lowest
+// face.
 std::expected<ParticlesToGridResult, TransferFailure> ApplyFacePassOnCpu(const ParticlesToGridCall& call) {
   ParticlesToGridResult result = {.face_count_from_particles = 0, .face_count_too_few_particles = 0};
   const std::uint64_t place_count =
@@ -371,8 +372,8 @@ std::expected<ParticlesToGridResult, TransferFailure> ParticlesToGrid(
   }
   const ParticlesToGridCall call = BuildStepsCall(inputs, settings, *counted, grid_from_particles, transfer_buffers);
 
-  // Steps 1 to 4 on the processor: the check of the values, the sums of each particle, the sums, the velocity and the
-  // kind of each face of the range.
+  // The rest of step 1 (the check of the values), then steps 2 to 4 on the processor: the sums of each particle, then
+  // the sums, the velocity and the kind of each face of the range.
   std::expected<ParticlesToGridResult, TransferFailure> result =
       ParticlesToGridResult{.face_count_from_particles = 0, .face_count_too_few_particles = 0};
   if (*run_on == RunOn::kGpu) {
