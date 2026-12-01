@@ -30,7 +30,7 @@ stacks five layers (slab T + 10).
 `GridValues() = default`. 15 sizeof is the memory authority (61, 67, 115 B per face). 16 no fit cap: running Givens
 QR over every source. 17 (coordinator): no std::array and no runtime-indexed namespace-scope array in a shared
 header read on the device; C arrays; FilledVelocitiesAtFace; kFillRadiusTries + ComputeFillRadiusInCells (as built). 18 (owner): exact rational reference on lattice sets
-(Task 14), no NumPy. 19 (coordinator): outside_solid never null (kInternalFault); a mass finite and >= 0.
+(Task 14), no NumPy. 19 (coordinator): outside_solid never null (kInternalFault); a mass finite and > 0 (amended after Task 12).
 
 ## Owner items open
 
