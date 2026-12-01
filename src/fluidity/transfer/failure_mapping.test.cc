@@ -210,7 +210,8 @@ bool ComputeRunOnEntryMaps(const RunOnMapping& entry) {
 }
 
 // A table has one entry for each enumerator after kNone, and kNone is 0, so the size is the last enumerator's value.
-// A new enumerator added after the last one makes these fail until its entry is written.
+// An enumerator inserted before the named last one makes these fail until its entry is written. One appended after
+// it does not: whoever appends one also renames the last enumerator here.
 static_assert(kParticlesTable.size() == static_cast<std::size_t>(particles::ParticlesError::kOutOfMemory));
 static_assert(kGridTable.size() == static_cast<std::size_t>(grid::GridError::kOutOfMemory));
 static_assert(kBufferTable.size() == static_cast<std::size_t>(BufferError::kRunMemoryTooSmall));
