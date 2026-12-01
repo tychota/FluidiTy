@@ -1,10 +1,13 @@
 #include "fluidity/transfer/testing/fill_sources_reference.h"
 
+#include <gtest/gtest.h>
+
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <format>
 #include <optional>
 #include <span>
 #include <string>
@@ -24,6 +27,11 @@ struct CentreInHalfWidths {
   std::array<std::int64_t, 3> along_axis;
 };
 
+// 2 to the power of a small non-negative exponent, as a signed integer. The shift is made unsigned.
+std::int64_t ComputePowerOfTwo(int exponent) {
+  return static_cast<std::int64_t>(std::uint64_t{1} << static_cast<unsigned>(exponent));
+}
+
 // The size level of the block of a face place.
 int ComputeFaceSizeLevel(const grid::GridTables& tables, grid::FacePlaceIndex face) {
   return static_cast<int>(grid::ToSizeLevel(tables, grid::ToCellBlockIndex(face)));
@@ -40,7 +48,7 @@ CentreInHalfWidths ComputeCentreInHalfWidths(const grid::GridTables& tables, gri
   const int face_size_level = ComputeFaceSizeLevel(tables, face);
   const double face_cell_width = grid::ComputeCellWidth(tables.frame, static_cast<grid::SizeLevel>(face_size_level));
   const int smallest_size_level = static_cast<int>(tables.frame.size_level_count) - 1;
-  const std::int64_t scale_to_smallest = std::int64_t{1} << (smallest_size_level - face_size_level);
+  const std::int64_t scale_to_smallest = ComputePowerOfTwo(smallest_size_level - face_size_level);
   const auto to_half_widths = [&](double position_along_axis, double origin_along_axis) {
     const double half_widths = 2.0 * (position_along_axis - origin_along_axis) / face_cell_width;
     return static_cast<std::int64_t>(std::llround(half_widths)) * scale_to_smallest;
@@ -68,14 +76,31 @@ bool ComputeIsFactsComplete(const grid::GridTables& tables, const SnapshotFacts&
       && facts.side.size() == face_place_count;
 }
 
+// The face place and the offset, every digit of each coordinate (shortest text that reads back the same double).
 std::string BuildFaceDescription(const SourceFace& source_face) {
-  return "face " + std::to_string(source_face.face.value) + " at offset {"
-      + std::to_string(source_face.offset_in_cell_widths.x) + ", " + std::to_string(source_face.offset_in_cell_widths.y)
-      + ", " + std::to_string(source_face.offset_in_cell_widths.z) + "}";
+  return std::format(
+      "face {} at offset {{{}, {}, {}}}",
+      source_face.face.value,
+      source_face.offset_in_cell_widths.x,
+      source_face.offset_in_cell_widths.y,
+      source_face.offset_in_cell_widths.z
+  );
 }
 
 bool ComputeIsSameOffset(Vec3 first, Vec3 second) {
-  return first.x == second.x && first.y == second.y && first.z == second.z;
+  return std::abs(first.x - second.x) <= kFillSourceOffsetTolerance
+      && std::abs(first.y - second.y) <= kFillSourceOffsetTolerance
+      && std::abs(first.z - second.z) <= kFillSourceOffsetTolerance;
+}
+
+// The first entry of an ascending list that is not above its predecessor, or the size when the list is ascending.
+std::size_t FindFirstOutOfOrderEntry(std::span<const SourceFace> sources) {
+  for (std::size_t entry = 1; entry < sources.size(); ++entry) {
+    if (sources[entry].face.value <= sources[entry - 1].face.value) {
+      return entry;
+    }
+  }
+  return sources.size();
 }
 
 }  // namespace
@@ -88,14 +113,25 @@ std::vector<SourceFace> BuildFillSourcesReference(
     double radius_in_cell_widths
 ) {
   std::vector<SourceFace> sources;
-  if (!ComputeIsFacePiece(tables, face) || !ComputeIsFactsComplete(tables, facts)) {
+  if (!ComputeIsFacePiece(tables, face)) {
+    ADD_FAILURE() << "BuildFillSourcesReference: face place " << face.value << " is not a face piece of the grid";
+    return sources;
+  }
+  if (!ComputeIsFactsComplete(tables, facts)) {
+    ADD_FAILURE() << "BuildFillSourcesReference: a vector of the snapshot facts is not as long as the face places";
+    return sources;
+  }
+  const bool is_radius_in_range = radius_in_cell_widths > 0.0 && radius_in_cell_widths <= kMaxFillSourcesRadius;
+  if (!is_radius_in_range) {
+    ADD_FAILURE() << "BuildFillSourcesReference: radius " << radius_in_cell_widths << " is not in (0, "
+                  << kMaxFillSourcesRadius << "] cell widths";
     return sources;
   }
   const Axis filled_axis = grid::ToAxis(face);
   const int filled_size_level = ComputeFaceSizeLevel(tables, face);
   const int smallest_size_level = static_cast<int>(tables.frame.size_level_count) - 1;
-  const double half_widths_per_cell_width =
-      static_cast<double>(std::int64_t{2} << (smallest_size_level - filled_size_level));
+  const auto half_widths_per_cell_width =
+      static_cast<double>(ComputePowerOfTwo(smallest_size_level - filled_size_level + 1));
   const double radius_in_half_widths = radius_in_cell_widths * half_widths_per_cell_width;
   const CentreInHalfWidths filled_centre = ComputeCentreInHalfWidths(tables, face);
 
@@ -117,7 +153,7 @@ std::vector<SourceFace> BuildFillSourcesReference(
     for (std::size_t axis_number = 0; axis_number < 3; ++axis_number) {
       distance_in_half_widths[axis_number] =
           candidate_centre.along_axis[axis_number] - filled_centre.along_axis[axis_number];
-      const double absolute_distance = static_cast<double>(std::llabs(distance_in_half_widths[axis_number]));
+      const auto absolute_distance = static_cast<double>(std::llabs(distance_in_half_widths[axis_number]));
       is_inside_radius = is_inside_radius && absolute_distance < radius_in_half_widths;
     }
     if (!is_inside_radius) {
@@ -136,12 +172,23 @@ std::vector<SourceFace> BuildFillSourcesReference(
   return sources;
 }
 
-std::string FindFirstFillSourcesDifference(std::span<const SourceFace> expected, std::span<const SourceFace> actual) {
-  for (std::size_t entry = 1; entry < actual.size(); ++entry) {
-    if (actual[entry].face.value <= actual[entry - 1].face.value) {
-      return "the actual list is out of order: " + BuildFaceDescription(actual[entry]) + " follows "
-          + BuildFaceDescription(actual[entry - 1]);
-    }
+std::string FindFirstFillSourcesDifference(
+    std::span<const SourceFace> expected,
+    std::span<const SourceFace> actual,
+    FillSourcesExpectation expectation
+) {
+  const std::size_t expected_disorder = FindFirstOutOfOrderEntry(expected);
+  if (expected_disorder < expected.size()) {
+    return "the expected list is out of order: " + BuildFaceDescription(expected[expected_disorder]) + " follows "
+        + BuildFaceDescription(expected[expected_disorder - 1]);
+  }
+  const std::size_t actual_disorder = FindFirstOutOfOrderEntry(actual);
+  if (actual_disorder < actual.size()) {
+    return "the actual list is out of order: " + BuildFaceDescription(actual[actual_disorder]) + " follows "
+        + BuildFaceDescription(actual[actual_disorder - 1]);
+  }
+  if (expectation == FillSourcesExpectation::kHasSources && expected.empty() && actual.empty()) {
+    return "both lists are empty, but the filled face has sources";
   }
   std::size_t expected_entry = 0;
   std::size_t actual_entry = 0;
@@ -167,14 +214,10 @@ std::string FindFirstFillSourcesDifference(std::span<const SourceFace> expected,
   return {};
 }
 
-std::optional<SourceFace>
-FindNearestSourceReference(std::span<const SourceFace> sources, grid::FacePlaceIndex filled_face) {
+std::optional<SourceFace> FindNearestSourceReference(std::span<const SourceFace> sources) {
   std::optional<SourceFace> nearest_source;
   double nearest_squared_distance = 0.0;
   for (const SourceFace& source : sources) {
-    if (source.face.value == filled_face.value) {
-      continue;
-    }
     const Vec3 offset = source.offset_in_cell_widths;
     const double squared_distance = (offset.x * offset.x) + (offset.y * offset.y) + (offset.z * offset.z);
     const bool is_nearer = !nearest_source.has_value() || squared_distance < nearest_squared_distance;
