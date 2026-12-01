@@ -184,6 +184,17 @@ void ApplyNoValues(FaceEdits& edits) {
   }
 }
 
+// Gives every face of the block that holds `place` no reaching side, but the faces of `kept_places`: the stage then
+// fills only those faces, which keeps a test of one face fast.
+void ApplyNoReachingSidesExcept(FaceEdits& edits, std::uint32_t place, std::span<const std::uint32_t> kept_places) {
+  const std::uint32_t block_first_place = (place / kFacePlaces) * kFacePlaces;
+  for (std::uint32_t block_place = block_first_place; block_place < block_first_place + kFacePlaces; ++block_place) {
+    if (std::ranges::find(kept_places, block_place) == kept_places.end()) {
+      edits.sides_reaching[block_place] = SidesAtFace{};
+    }
+  }
+}
+
 // The place of the face piece of `axis` whose centre is `centre`, within rounding.
 std::optional<std::uint32_t> FindFaceAt(const SnapshotScene& scene, Axis axis, Vec3 centre) {
   const grid::GridTables tables = scene.test_grid->grid.tables(RunOn::kCpu);
@@ -958,23 +969,73 @@ BuildSolvedFlags(const SnapshotScene& scene, const std::function<bool(std::size_
   return SolvedFlags{.run_memory = std::move(owned_memory), .was_solved = std::move(*built)};
 }
 
-// Runs SaveGridAfterPressure over the one block that holds `place`, on the face values of the scene as the velocity
-// after the solve and its solids at the end of the step.
-std::expected<void, TransferFailure>
-ApplyAfterStageToBlockOf(SnapshotScene& scene, std::uint32_t place, const SolvedFlags* flags) {
+// The velocity after a solve, with the memory it lives in. `run_memory` is first, so it is destroyed last.
+struct VelocityAfterPressure {
+  std::unique_ptr<RunMemory> run_memory;
+  grid::FaceValues<double> velocity;
+};
+
+// Builds a velocity array for the grid of `scene` that holds the velocity of the face values plus `shift` m/s.
+std::optional<VelocityAfterPressure> BuildVelocityAfterPressure(const SnapshotScene& scene, double shift) {
+  const grid::StaggeredGrid& staggered_grid = scene.test_grid->grid;
+  const std::size_t place_count = std::size_t{staggered_grid.counts().cell_blocks} * kFacePlaces;
+  auto run_memory = BuildRunMemory(RunOn::kCpu, ComputeRunMemoryPieceBytes(place_count * sizeof(double)));
+  if (!run_memory.has_value()) {
+    return std::nullopt;
+  }
+  auto owned_memory = std::make_unique<RunMemory>(std::move(*run_memory));
+  auto built = grid::BuildFaceValues<double>(staggered_grid, *owned_memory);
+  if (!built.has_value()) {
+    return std::nullopt;
+  }
+  std::vector<double> velocity = ReadAll(scene.face_values.grid_from_particles.velocity);
+  for (double& value : velocity) {
+    value += shift;
+  }
+  WriteAll(velocity, *built);
+  return VelocityAfterPressure{.run_memory = std::move(owned_memory), .velocity = std::move(*built)};
+}
+
+// Runs SaveGridAfterPressure over the block `first_block` with the given arrays and the solids at the end of the step.
+std::expected<void, TransferFailure> ApplyAfterStageWithArrays(
+    SnapshotScene& scene,
+    std::uint32_t first_block,
+    const grid::FaceValues<double>& velocity_after_pressure,
+    const grid::FaceValues<std::uint8_t>* was_solved
+) {
   const SaveGridInputs inputs = {
       .grid = scene.test_grid->grid,
-      .blocks = {.first_block = place / kFacePlaces, .block_count = 1},
+      .blocks = {.first_block = first_block, .block_count = 1},
       .material_is_counted = scene.material_is_counted,
       .grid_from_particles = scene.face_values.grid_from_particles,
       .solids = scene.scene_arrays.solids_at_end,
   };
   return SaveGridAfterPressure(
       inputs,
-      scene.face_values.grid_from_particles.velocity,
-      flags == nullptr ? nullptr : &flags->was_solved,
+      velocity_after_pressure,
+      was_solved,
       scene.scene_arrays.after_pressure,
       scene.scene_arrays.transfer_buffers
+  );
+}
+
+// Runs SaveGridAfterPressure over the one block that holds `place`, with the velocity of the face values plus
+// `velocity_shift` as the velocity after the solve and the solids at the end of the step.
+std::expected<void, TransferFailure> ApplyAfterStageToBlockOf(
+    SnapshotScene& scene,
+    std::uint32_t place,
+    const SolvedFlags* flags,
+    double velocity_shift = 0.0
+) {
+  const std::optional<VelocityAfterPressure> after_solve = BuildVelocityAfterPressure(scene, velocity_shift);
+  if (!after_solve.has_value()) {
+    return std::unexpected(TransferFailure{.error = TransferError::kInternalFault});
+  }
+  return ApplyAfterStageWithArrays(
+      scene,
+      place / kFacePlaces,
+      after_solve->velocity,
+      flags == nullptr ? nullptr : &flags->was_solved
   );
 }
 
@@ -1107,6 +1168,7 @@ void ApplySolvedOnlyFill(double unsolved_value, SolvedFillResult& result) {
   }
   edits.value_kind[*face] = FaceValueKind::kNoValue;
   edits.sides_reaching[*face] = ToOneSide(kNoSide);
+  ApplyNoReachingSidesExcept(edits, *face, std::array{*face});
   WriteFaceEdits(edits, *scene);
   const auto is_solved = [&](std::size_t place) {
     const grid::FacePlaceIndex candidate = {.value = static_cast<std::uint32_t>(place)};
@@ -1128,8 +1190,9 @@ TEST(SaveGridAfterPressure, FaceBeyondSolvedCells_ReachedBySolvedParticle_IsFill
   SolvedFillResult result{};
   ApplySolvedOnlyFill(1e30, result);
 
-  // The face is no solved face and touches no solved face on its own plane, yet it has solved sources within 2 widths:
-  // the planes x = 0.4, 0.5 and 0.8 m. The plane x = 0.7 m holds 1e30 and is not solved, so it never enters.
+  // The face is no solved face and touches no solved face on its own plane, yet it has solved sources within 2 widths
+  // (the radius is strict, so offsets -1 to +1): the planes x = 0.5 and 0.6 m. The plane x = 0.7 m holds 1e30 and is
+  // not solved, so it never enters.
   EXPECT_EQ(result.filled_from_solved.kind, FillKind::kFitted);
   EXPECT_NEAR(result.filled_from_solved.velocity, result.face_position_field, 1e-12);
   // The fill from every source face does take the 1e30 faces in.
@@ -1177,10 +1240,17 @@ TEST(SaveGridAfterPressure, SolvedNoValueFace_IsFromSolve) {
   edits.sides_reaching[*solved_face] = ToOneSide(kNoSide);
   edits.value_kind[*unsolved_face] = FaceValueKind::kNoValue;
   edits.velocity[*unsolved_face] = 9.0;
-  edits.sides_reaching[*unsolved_face] = ToOneSide(kNoSide);
+  // Two solved faces that have a kind keep it: a solve changes only a face without one.
+  const std::optional<std::uint32_t> from_particles_face =
+      FindFaceAt(*scene, Axis::kX, {.x = 0.6, .y = 0.65, .z = 0.55});
+  const std::optional<std::uint32_t> too_few_face = FindFaceAt(*scene, Axis::kX, {.x = 0.6, .y = 0.55, .z = 0.45});
+  ASSERT_TRUE(from_particles_face.has_value() && too_few_face.has_value());
+  edits.value_kind[*from_particles_face] = FaceValueKind::kFromParticles;
+  edits.value_kind[*too_few_face] = FaceValueKind::kTooFewParticles;
+  ApplyNoReachingSidesExcept(edits, *solved_face, std::array{*solved_face});
   WriteFaceEdits(edits, *scene);
   auto flags = BuildSolvedFlags(*scene, [&](std::size_t place) {
-    return place == *solved_face;
+    return place == *solved_face || place == *from_particles_face || place == *too_few_face;
   });
   ASSERT_TRUE(flags.has_value());
 
@@ -1194,6 +1264,10 @@ TEST(SaveGridAfterPressure, SolvedNoValueFace_IsFromSolve) {
   EXPECT_EQ(ReadAll(snapshot.velocity)[*solved_face], 0.7);
   EXPECT_EQ(ReadAll(snapshot.value_kind)[*unsolved_face], FaceValueKind::kNoValue);
   EXPECT_EQ(ReadAll(snapshot.is_source)[*unsolved_face], 0);
+  EXPECT_EQ(ReadAll(snapshot.value_kind)[*from_particles_face], FaceValueKind::kFromParticles);
+  EXPECT_EQ(ReadAll(snapshot.is_source)[*from_particles_face], 1);
+  EXPECT_EQ(ReadAll(snapshot.value_kind)[*too_few_face], FaceValueKind::kTooFewParticles);
+  EXPECT_EQ(ReadAll(snapshot.is_source)[*too_few_face], 0);
   const FilledVelocity solved_entry = ReadAfterSolvedOnlyAt(*scene, *solved_face).at_side[0];
   EXPECT_EQ(solved_entry.kind, FillKind::kNotNeeded);
   EXPECT_EQ(solved_entry.velocity, 0.7);
@@ -1250,6 +1324,7 @@ TEST(SaveGridAfterPressure, FarSprayFace_IsNoSolvedSourceNotAFailure) {
   FaceEdits edits = ReadFaceEdits(*scene);
   edits.value_kind[*face] = FaceValueKind::kNoValue;
   edits.sides_reaching[*face] = ToOneSide(kNoSide);
+  ApplyNoReachingSidesExcept(edits, *face, std::array{*face});
   WriteFaceEdits(edits, *scene);
   // The solve wrote no face at all, so no solved face is within 4 widths.
   auto flags = BuildSolvedFlags(*scene, [](std::size_t) {
@@ -1289,6 +1364,7 @@ TEST(SaveGridAfterPressure, NoSolvedSourceButSolid_UsesSolidVelocity) {
   FaceEdits edits = ReadFaceEdits(*scene);
   edits.value_kind[*face] = FaceValueKind::kNoValue;
   edits.sides_reaching[*face] = ToOneSide(kNoSide);
+  ApplyNoReachingSidesExcept(edits, *face, std::array{*face});
   WriteFaceEdits(edits, *scene);
   auto flags = BuildSolvedFlags(*scene, [](std::size_t) {
     return false;
@@ -1301,6 +1377,142 @@ TEST(SaveGridAfterPressure, NoSolvedSourceButSolid_UsesSolidVelocity) {
   const FilledVelocity solved_entry = ReadAfterSolvedOnlyAt(*scene, *face).at_side[0];
   EXPECT_EQ(solved_entry.kind, FillKind::kSolidVelocity);
   EXPECT_NEAR(solved_entry.velocity, 0.1, 1e-15);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(SaveGridAfterPressure, VelocityAfterPressureDiffers_EveryStageReadsIt) {
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  auto scene = BuildSnapshotScene(*std::move(uniform), {}, [](Vec3 position, Axis axis) {
+    return ComputeLinearField(position, axis);
+  });
+  ASSERT_TRUE(scene.has_value());
+  const std::optional<std::uint32_t> fitted_face = FindFaceAt(*scene, Axis::kX, kFilledFaceCentre);
+  const std::optional<std::uint32_t> read_face = FindFaceAt(*scene, Axis::kX, {.x = 0.5, .y = 0.55, .z = 0.55});
+  ASSERT_TRUE(fitted_face.has_value() && read_face.has_value());
+  FaceEdits edits = ReadFaceEdits(*scene);
+  edits.value_kind[*fitted_face] = FaceValueKind::kNoValue;
+  edits.sides_reaching[*fitted_face] = ToOneSide(kNoSide);
+  edits.sides_reaching[*read_face] = ToOneSide(kNoSide);
+  ApplyNoReachingSidesExcept(edits, *fitted_face, std::array{*fitted_face, *read_face});
+  WriteFaceEdits(edits, *scene);
+  constexpr double kShift = 1.0;  // m/s between the velocity after the solve and the velocity from the particles.
+
+  ASSERT_TRUE(ApplyAfterStageToBlockOf(*scene, *fitted_face, nullptr, kShift).has_value());
+
+  // The saved velocity, a face read directly and a fitted face all follow the velocity after the solve.
+  const GridSnapshot& snapshot = scene->scene_arrays.after_pressure;
+  EXPECT_EQ(ReadAll(snapshot.velocity)[*read_face], edits.velocity[*read_face] + kShift);
+  const FilledVelocity read_entry = ReadAfterFilledAt(*scene, *read_face).at_side[0];
+  EXPECT_EQ(read_entry.kind, FillKind::kNotNeeded);
+  EXPECT_EQ(read_entry.velocity, edits.velocity[*read_face] + kShift);
+  const FilledVelocity fitted_entry = ReadAfterFilledAt(*scene, *fitted_face).at_side[0];
+  EXPECT_EQ(fitted_entry.kind, FillKind::kFitted);
+  EXPECT_NEAR(fitted_entry.velocity, ComputeLinearField(kFilledFaceCentre, Axis::kX) + kShift, 1e-11);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(SaveGridAfterPressure, UnsolvedSourceFace_FilledFromSolvedIsFittedNotRead) {
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  auto scene = BuildSnapshotScene(
+      *std::move(uniform),
+      {},
+      [](Vec3 position, Axis axis) {
+        return ComputeLinearField(position, axis);
+      },
+      FilledFromSolved::kKept
+  );
+  ASSERT_TRUE(scene.has_value());
+  const std::optional<std::uint32_t> face = FindFaceAt(*scene, Axis::kX, kFilledFaceCentre);
+  ASSERT_TRUE(face.has_value());
+  FaceEdits edits = ReadFaceEdits(*scene);
+  // The face has a value from the particles, 1e30, but no solve wrote it: only `filled` may read it as it is.
+  edits.velocity[*face] = 1e30;
+  edits.value_kind[*face] = FaceValueKind::kFromParticles;
+  edits.sides_reaching[*face] = ToOneSide(kNoSide);
+  ApplyNoReachingSidesExcept(edits, *face, std::array{*face});
+  WriteFaceEdits(edits, *scene);
+  const grid::GridTables tables = scene->test_grid->grid.tables(RunOn::kCpu);
+  auto flags = BuildSolvedFlags(*scene, [&](std::size_t place) {
+    const grid::FacePlaceIndex candidate = {.value = static_cast<std::uint32_t>(place)};
+    return tables.face_piece_kinds[place] != grid::FacePieceKind::kNotAPiece && grid::ToAxis(candidate) == Axis::kX
+        && place != *face;
+  });
+  ASSERT_TRUE(flags.has_value());
+
+  ASSERT_TRUE(ApplyAfterStageToBlockOf(*scene, *face, &*flags).has_value());
+
+  const FilledVelocity plain_entry = ReadAfterFilledAt(*scene, *face).at_side[0];
+  EXPECT_EQ(plain_entry.kind, FillKind::kNotNeeded);
+  EXPECT_EQ(plain_entry.velocity, 1e30);
+  const FilledVelocity solved_entry = ReadAfterSolvedOnlyAt(*scene, *face).at_side[0];
+  EXPECT_EQ(solved_entry.kind, FillKind::kFitted);
+  EXPECT_NEAR(solved_entry.velocity, ComputeLinearField(kFilledFaceCentre, Axis::kX), 1e-12);
+}
+
+TEST(SaveGridAfterPressure, SolvedFlagsWithoutRoom_IsBadInputMinusOne) {
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  auto scene = BuildSnapshotScene(*std::move(uniform), {}, [](Vec3, Axis) {
+    return 0.0;
+  });
+  ASSERT_TRUE(scene.has_value());
+  auto flags = BuildSolvedFlags(*scene, [](std::size_t) {
+    return true;
+  });
+  ASSERT_TRUE(flags.has_value());
+
+  const std::expected<void, TransferFailure> stage_result = ApplyAfterStageToBlockOf(*scene, 0, &*flags);
+
+  ASSERT_FALSE(stage_result.has_value());
+  EXPECT_EQ(stage_result.error().error, TransferError::kBadInput);
+  EXPECT_EQ(stage_result.error().magnitude, -1.0);
+}
+
+TEST(SaveGridAfterPressure, VelocityIsTheSnapshotsOwn_IsBadInputMinusTwo) {
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  auto scene = BuildSnapshotScene(*std::move(uniform), {}, [](Vec3, Axis) {
+    return 0.0;
+  });
+  ASSERT_TRUE(scene.has_value());
+
+  const std::expected<void, TransferFailure> stage_result =
+      ApplyAfterStageWithArrays(*scene, 0, scene->scene_arrays.after_pressure.velocity, nullptr);
+
+  ASSERT_FALSE(stage_result.has_value());
+  EXPECT_EQ(stage_result.error().error, TransferError::kBadInput);
+  EXPECT_EQ(stage_result.error().magnitude, -2.0);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(SaveGridAfterPressure, SolvedFlagsAreTheSnapshotsOwn_IsBadInputMinusThree) {
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  auto scene = BuildSnapshotScene(
+      *std::move(uniform),
+      {},
+      [](Vec3, Axis) {
+        return 0.0;
+      },
+      FilledFromSolved::kKept
+  );
+  ASSERT_TRUE(scene.has_value());
+  const std::optional<VelocityAfterPressure> after_solve = BuildVelocityAfterPressure(*scene, 0.0);
+  ASSERT_TRUE(after_solve.has_value());
+
+  const std::expected<void, TransferFailure> is_source_result =
+      ApplyAfterStageWithArrays(*scene, 0, after_solve->velocity, &scene->scene_arrays.after_pressure.is_source);
+  const std::expected<void, TransferFailure> outside_solid_result =
+      ApplyAfterStageWithArrays(*scene, 0, after_solve->velocity, &scene->scene_arrays.after_pressure.outside_solid);
+
+  ASSERT_FALSE(is_source_result.has_value());
+  EXPECT_EQ(is_source_result.error().error, TransferError::kBadInput);
+  EXPECT_EQ(is_source_result.error().magnitude, -3.0);
+  ASSERT_FALSE(outside_solid_result.has_value());
+  EXPECT_EQ(outside_solid_result.error().error, TransferError::kBadInput);
+  EXPECT_EQ(outside_solid_result.error().magnitude, -3.0);
 }
 
 }  // namespace

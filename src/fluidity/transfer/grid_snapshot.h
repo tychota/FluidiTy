@@ -146,15 +146,18 @@ SaveGridBeforeForces(const SaveGridInputs& inputs, GridSnapshot& before_forces, 
 //   are the empty value. Places that hold no face piece get velocity 0, kNoValue, is_source 0, the empty side and
 //   outside_solid 1. The entries of `filled` and `filled_from_solved` for blocks outside `inputs.blocks` are not
 //   written. With `was_solved` null, `filled_from_solved` is not touched.
-// Order of failures: by step, then by lowest face place index (step 3). The processor check (kRunOnCallFailed) comes
-//   before step 1. Step 1 checks, in this order: the material mask, the range, the time of `after_pressure` (a
-//   before-forces output is kWrongStageOrder), the step try of `grid_from_particles` (not 0), its material set against
-//   the mask, whether `after_pressure.filled_from_solved` has room when `was_solved` is not null, then the grid version
-//   and block count of every array the call reads or writes. The earlier check wins when two inputs are bad.
+// Order of failures: by step, then in steps 3 and 4 by face place index, then side, `filled` before
+//   `filled_from_solved`. The processor check (kRunOnCallFailed) comes before step 1. Step 1 checks, in this order: the
+//   material mask, the range, the time of `after_pressure` (a before-forces output is kWrongStageOrder), the step try
+//   of `grid_from_particles` (not 0), its material set against the mask, whether `after_pressure.filled_from_solved`
+//   has room when `was_solved` is not null, whether `velocity_after_pressure` is `after_pressure.velocity`, whether
+//   `was_solved` is `after_pressure.is_source` or `after_pressure.outside_solid`, then the grid version and block
+//   count of every array the call reads or writes. The earlier check wins when two inputs are bad.
 // Units: SI, as GridSnapshot. `velocity_after_pressure` is m/s.
-// Example: as SaveGridBeforeForces, with the face at x = 0.5 m solved and the face at x = 0.4 m not solved: `filled`
-//   fits both faces, and `filled_from_solved` for the side holds the fit of the solved faces only, so a 1e30 value in
-//   an unsolved face changes `filled_from_solved` not at all.
+// Example: a face on the plane x = 0.6 m of kind kNoValue, with every other X face of kind kFromParticles and solved
+//   except the faces on the plane x = 0.7 m, which hold 1e30 and are not solved: `filled` fits all source faces, so
+//   the 1e30 enters it, and `filled_from_solved` for the side holds the fit of the solved faces only, kind kFitted,
+//   so the 1e30 changes it not at all.
 // Requires: `inputs.grid` and `after_pressure` are on the CPU; `velocity_after_pressure`, `was_solved` (when not null),
 //   the arrays of `inputs.solids`, `inputs.grid_from_particles` and `after_pressure` are bound to `inputs.grid`;
 //   `inputs.solids` is at the end pose; `velocity_after_pressure` and `was_solved` are not `after_pressure`'s arrays;
@@ -163,6 +166,8 @@ SaveGridBeforeForces(const SaveGridInputs& inputs, GridSnapshot& before_forces, 
 // Fails: kBadInput            material_is_counted is not one entry of 0 or 1 with at least one 1 (magnitude = the
 //                             material index at fault or the length), `blocks` reaches past the grid's blocks, or
 //                             `was_solved` is not null and `after_pressure` was built without filled_from_solved
+//                             (magnitude -1), `velocity_after_pressure` is `after_pressure.velocity` (-2), or
+//                             `was_solved` is `after_pressure.is_source` or `after_pressure.outside_solid` (-3)
 //        kWrongStageOrder     after_pressure.time is not kAfterPressure, or grid_from_particles.step_try is 0
 //        kWrongMaterialSet    grid_from_particles was written for another set than the mask
 //        kWrongGridVersion    an input or output array is bound to another grid version or block count

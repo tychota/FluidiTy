@@ -108,20 +108,23 @@ CheckArrayVersions(const SaveGridInputs& inputs, const GridSnapshot& snapshot, c
 }
 
 // For this file only: checks that an after-pressure call has room for what it writes and does not read what it writes.
+// The failures are kBadInput with magnitude -1 (no room for filled_from_solved), -2 (`velocity_after_pressure` is the
+// snapshot's own velocity) or -3 (`was_solved` is the snapshot's own is_source or outside_solid). The mask and range
+// checks never give a negative magnitude, so the three tell which input is at fault.
 std::expected<void, TransferFailure> CheckAfterPressureArrays(const GridSnapshot& snapshot, const StageCall& call) {
   if (call.was_solved != nullptr && snapshot.filled_from_solved.max_cell_blocks() == 0) {
-    return std::unexpected(BuildBadInput(0.0));
+    return std::unexpected(BuildBadInput(-1.0));
   }
   const bool is_velocity_aliased = call.velocity_after_pressure->data() == snapshot.velocity.data();
   if (is_velocity_aliased) {
-    return std::unexpected(BuildBadInput(1.0));
+    return std::unexpected(BuildBadInput(-2.0));
   }
   if (call.was_solved != nullptr) {
     const std::uint8_t* const solved_flags = call.was_solved->data();
     const bool is_solved_aliased =
         solved_flags == snapshot.is_source.data() || solved_flags == snapshot.outside_solid.data();
     if (is_solved_aliased) {
-      return std::unexpected(BuildBadInput(2.0));
+      return std::unexpected(BuildBadInput(-3.0));
     }
   }
   return {};
@@ -224,8 +227,9 @@ FilledVelocity ComputeSolvedOnlyEntry(
 }
 
 // For this file only: steps 3 and 4. Gives each face piece of the range its entries of `filled`, in ascending place
-// order, and with `was_solved` not null its entries of `filled_from_solved`. Reports the first face that cannot be
-// filled from every source face.
+// order, and with `was_solved` not null its entries of `filled_from_solved`. Steps 3 and 4 alternate face by face and
+// side by side. Reports the first failure in that order: a face that cannot be filled from every source face
+// (step 3), or a filled value that is not finite (either step).
 std::expected<void, TransferFailure> ApplyFills(
     const SaveGridInputs& inputs,
     const grid::GridTables& tables,
