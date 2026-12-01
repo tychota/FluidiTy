@@ -23,12 +23,15 @@
 //          ApplyPositionToParticle, BuildCloud, SceneArrays, BuildSceneArrays, GridFromParticlesWithMemory,
 //          BuildGridFromParticlesByFunction, ToFieldWords, SceneGridKind, ParticlesToGridCase,
 //          BuildParticlesToGridCases, ParticlesToGridScene, BuildParticlesToGridScene, ApplyParticlesToGridToScene,
-//          FieldScene, BuildFieldScene, ApplyGridToParticlesToScene
+//          FieldScene, BuildFieldScene, ApplyGridToParticlesToScene, CellsFromParticlesScene,
+//          BuildCellsFromParticlesCases, BuildCellsFromParticlesScene, ApplyCellsFromParticlesToScene, CellAmounts,
+//          BuildCellsReference
 // Uses:    CPU-only guard (base/cpu_only.h), Axis (base/axis.h), Mat3, Vec3, RunOn, RunMemory, StaggeredGrid,
 //          TestGrid, GridFailure, SizeLevel, ParticleSizeLevel, ParticleFields, MaterialParticlesSettings, Particles,
 //          ParticlesTry, ParticlesFailure, TestParticles, Solid, PlateSide, TransferBuffers, SolidsAtFaces,
 //          GridFromParticles, GridSnapshot, MaterialSetKey, CellsFromParticles, FilledFromSolved,
-//          ParticlesToGridResult, GridToParticlesResult, GridAtParticle, TransferFailure (transfer/)
+//          ParticlesToGridResult, GridToParticlesResult, GridAtParticle, ComputeCellsFromParticles, TransferFailure
+//          (transfer/)
 // Implementation uses: BuildTestParticles, ComputeNextUnitDouble, kTestSeed, kTestGridCellBlocks,
 //          kTestMaxParticleCount (particles/testing/particles_support.h), BuildTestGrid
 //          (grid/testing/grid_support.h), BuildTransferMemoryEstimate (transfer/transfer_memory_estimate.h),
@@ -468,5 +471,50 @@ std::expected<FieldScene, TransferFailure> BuildFieldScene(
 // Runs GridToParticles on the blocks `blocks` of the scene's grid with the scene's own buffers.
 std::expected<GridToParticlesResult, TransferFailure>
 ApplyGridToParticlesToScene(FieldScene& scene, grid::CellBlockRange blocks);
+
+// One scene of ComputeCellsFromParticles: the scene of a case built with room for every ingredient of its materials.
+// Move-only.
+struct CellsFromParticlesScene {
+  ParticlesToGridScene scene;  // The arrays of cells_from_particles hold `ingredient_count` ingredients per cell.
+  std::uint32_t ingredient_count;  // The ingredients of all the case's materials: 3 for a mixture, 1 for any other.
+  // One entry for each material: the scene ingredient index of its first ingredient, the materials numbered in order.
+  std::vector<std::uint32_t> first_ingredient_of_material;
+};
+
+// Gives the scenes of ComputeCellsFromParticles, on the CPU, in this order: a cloud of mixtures; three materials of
+// wide-range masses standing together in dense cells (a plain liquid, a mixture, gas markers), all counted; the same
+// with only the mixture counted; the same with only the gas markers counted; a cloud of mixtures across the size step;
+// a sparse cloud that leaves most cells empty; then a failing one (a non-finite velocity for the lowest of three ids).
+// Every particle has its own mass, rest volume and volume ratio, so a sum taken from the rest volume instead of the
+// current volume differs. Each case has a name that says what it is.
+std::vector<ParticlesToGridCase> BuildCellsFromParticlesCases();
+
+// Builds the scene of `scene_case` on `run_on` as BuildParticlesToGridScene does (the solids are not used), with the
+// ingredient count and the first ingredient of each material taken from the case's kinds.
+// Fails: as BuildParticlesToGridScene.
+std::expected<CellsFromParticlesScene, TransferFailure>
+BuildCellsFromParticlesScene(RunOn run_on, const ParticlesToGridCase& scene_case);
+
+// Runs ComputeCellsFromParticles on the blocks `blocks` of the scene's grid, with the scene's own buffers, step_try 1.
+std::expected<void, TransferFailure>
+ApplyCellsFromParticlesToScene(CellsFromParticlesScene& scene, grid::CellBlockRange blocks);
+
+// The amounts of one cell place, the members of CellsFromParticles for one place.
+struct CellAmounts {
+  double mass = 0;  // kg.
+  double rest_volume = 0;  // m3.
+  double current_volume = 0;  // m3.
+  std::vector<double> ingredient_volume;  // m3. One entry for each scene ingredient.
+};
+
+// The amounts of every cell place of `scene`'s grid, from the specs of `scene_case`, with no use of the grouping, the
+// per-item steps or the stage: each spec goes to the cell FindCellAt gives for its position, the counted materials in
+// ascending material index and the specs of a material in the order listed, which is ascending id. A product and a sum
+// are single operations in the order the stage documents, so the stage must equal it to the bit. The result has one
+// entry for each cell place of the grid's blocks, in cell place order.
+// Requires: the scene was built from `scene_case`, and no spec's mass or rest volume is left to a default other than
+//   mass / 1000 m3.
+std::vector<CellAmounts>
+BuildCellsReference(const ParticlesToGridCase& scene_case, const CellsFromParticlesScene& scene);
 
 }  // namespace fluidity::transfer

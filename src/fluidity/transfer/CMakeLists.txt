@@ -1,5 +1,7 @@
 fluidity_add_headers(
   cells_from_particles.h
+  cells_from_particles_gpu.h
+  cells_from_particles_steps.h
   face_sums.h
   face_value_types.h
   failure_mapping.h
@@ -33,14 +35,15 @@ fluidity_add_headers(
 
 target_sources(
   fluidity
-  PRIVATE grid_snapshot_cpu.cc grid_to_particles_cpu.cc material_set.cc particles_to_grid_cpu.cc transfer_arrays_cpu.cc transfer_buffers_cpu.cc transfer_memory_estimate.cc transfer_message.cc
+  PRIVATE cells_from_particles_cpu.cc grid_snapshot_cpu.cc grid_to_particles_cpu.cc material_set.cc particles_to_grid_cpu.cc transfer_arrays_cpu.cc transfer_buffers_cpu.cc transfer_memory_estimate.cc transfer_message.cc
 )
-fluidity_add_gpu_sources(grid_snapshot_gpu.cu particles_to_grid_gpu.cu)
+fluidity_add_gpu_sources(cells_from_particles_gpu.cu grid_snapshot_gpu.cu particles_to_grid_gpu.cu)
 # ptxas prints the stack frame and the spills of each GPU function for each architecture, so every compile of the file
-# with CUDA shows the stack each pass keeps against the driver's default (particles_to_grid_gpu.h,
-# grid_snapshot_gpu.h).
+# with CUDA shows the stack each pass keeps against the driver's default (cells_from_particles_gpu.h,
+# particles_to_grid_gpu.h, grid_snapshot_gpu.h).
 # Source properties are seen only in the folder that made the target, so the line names the library's folder.
 set_source_files_properties(
+  cells_from_particles_gpu.cu
   grid_snapshot_gpu.cu
   particles_to_grid_gpu.cu
   TARGET_DIRECTORY fluidity
@@ -146,4 +149,10 @@ fluidity_add_test(
 )
 fluidity_add_test(
   grid_snapshot_no_gpu_test SOURCES grid_snapshot.no_gpu.test.cc LABEL no_gpu LINKS fluidity_transfer_test_support
+)
+fluidity_add_test(
+  cells_from_particles_test SOURCES cells_from_particles.test.cc LABEL cpu LINKS fluidity_transfer_test_support
+)
+fluidity_add_test(
+  cells_from_particles_no_gpu_test SOURCES cells_from_particles.no_gpu.test.cc LABEL no_gpu LINKS fluidity_transfer_test_support
 )

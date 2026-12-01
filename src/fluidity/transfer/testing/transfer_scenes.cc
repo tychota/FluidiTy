@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -1716,8 +1717,12 @@ std::vector<ParticlesToGridCase> BuildParticlesToGridCases() {
   return cases;
 }
 
+namespace {
+
+// For this file only: BuildParticlesToGridScene with the scene's ingredient count given, so a scene of mixtures can
+// build the arrays of ComputeCellsFromParticles with room for every ingredient.
 std::expected<ParticlesToGridScene, TransferFailure>
-BuildParticlesToGridScene(RunOn run_on, const ParticlesToGridCase& scene_case) {
+BuildSceneOfCase(RunOn run_on, const ParticlesToGridCase& scene_case, std::uint32_t ingredient_count) {
   // Steps: 1 the grids  2 the particles  3 the arrays  4 the solids  5 the velocities after the grouping  6 the forces
   // Step 1: the grid on the processor and, for the GPU, its twin on the CPU.
   auto built_grid = BuildGridOfKind(scene_case.grid_kind, run_on);
@@ -1756,8 +1761,13 @@ BuildParticlesToGridScene(RunOn run_on, const ParticlesToGridCase& scene_case) {
   }
 
   // Step 3.
-  auto scene_arrays =
-      BuildSceneArrays(run_on, scene_particles->owner->particles, test_grid->grid, 1, FilledFromSolved::kNotKept);
+  auto scene_arrays = BuildSceneArrays(
+      run_on,
+      scene_particles->owner->particles,
+      test_grid->grid,
+      ingredient_count,
+      FilledFromSolved::kNotKept
+  );
   if (!scene_arrays.has_value()) {
     return std::unexpected(scene_arrays.error());
   }
@@ -1799,6 +1809,13 @@ BuildParticlesToGridScene(RunOn run_on, const ParticlesToGridCase& scene_case) {
   return scene;
 }
 
+}  // namespace
+
+std::expected<ParticlesToGridScene, TransferFailure>
+BuildParticlesToGridScene(RunOn run_on, const ParticlesToGridCase& scene_case) {
+  return BuildSceneOfCase(run_on, scene_case, 1);
+}
+
 std::expected<ParticlesToGridResult, TransferFailure>
 ApplyParticlesToGridToScene(ParticlesToGridScene& scene, grid::CellBlockRange blocks) {
   const ParticlesToGridInputs inputs = {
@@ -1816,6 +1833,213 @@ ApplyParticlesToGridToScene(ParticlesToGridScene& scene, grid::CellBlockRange bl
       scene.scene_arrays.grid_from_particles,
       scene.scene_arrays.transfer_buffers
   );
+}
+
+namespace {
+
+// For this file only: the ingredients a material of `kind` has.
+std::uint32_t ComputeIngredientCountOfKind(SceneMaterialKind kind) {
+  return kind == SceneMaterialKind::kMixtureOfThree ? static_cast<std::uint32_t>(kMixtureIngredientCount) : 1U;
+}
+
+// Gives each spec of `specs` the material index `index % kinds.size()` (so the materials stand together in every
+// cell), a mass of 1e-6 to 1 kg (a ratio of up to 1e6, so the order of the additions shows in the bits of a sum), a
+// rest volume of 1e-4 to 2e-4 m3, a volume ratio of 0.5 to 1.5, and, for a mixture, three random fractions that sum
+// to 1.
+void ApplyRandomAmounts(
+    std::vector<ParticleSpec>& specs,
+    std::span<const SceneMaterialKind> kinds,
+    std::uint64_t seed
+) {
+  particles::SplitMix64 generator{.state = seed};
+  std::size_t index = 0;
+  for (ParticleSpec& spec : specs) {
+    spec.material_index = index % kinds.size();
+    spec.mass = std::pow(10.0, (6.0 * particles::ComputeNextUnitDouble(generator)) - 6.0);
+    spec.rest_volume = 1e-4 * (1.0 + particles::ComputeNextUnitDouble(generator));
+    spec.volume_ratio = 0.5 + particles::ComputeNextUnitDouble(generator);
+    const double first_fraction = particles::ComputeNextUnitDouble(generator);
+    const double second_fraction = (1.0 - first_fraction) * particles::ComputeNextUnitDouble(generator);
+    spec.ingredient_fractions = {first_fraction, second_fraction, 1.0 - first_fraction - second_fraction};
+    ++index;
+  }
+}
+
+// A case with the given kinds, grid, cloud and mask, its amounts drawn from `seed`.
+ParticlesToGridCase BuildAmountsCase(
+    const std::string& name,
+    SceneGridKind grid_kind,
+    std::vector<SceneMaterialKind> kinds,
+    std::vector<ParticleSpec> specs,
+    std::uint64_t seed
+) {
+  ParticlesToGridCase scene_case;
+  scene_case.name = name;
+  scene_case.grid_kind = grid_kind;
+  scene_case.kinds = std::move(kinds);
+  scene_case.specs = std::move(specs);
+  ApplyRandomAmounts(scene_case.specs, scene_case.kinds, seed);
+  return scene_case;
+}
+
+}  // namespace
+
+std::vector<ParticlesToGridCase> BuildCellsFromParticlesCases() {
+  const std::vector<SceneMaterialKind> three_kinds = {
+      SceneMaterialKind::kPlainLiquid,
+      SceneMaterialKind::kMixtureOfThree,
+      SceneMaterialKind::kGasMarkers,
+  };
+  std::vector<ParticlesToGridCase> cases;
+  cases.push_back(BuildAmountsCase(
+      "CloudOfMixtures",
+      SceneGridKind::kUniform,
+      {SceneMaterialKind::kMixtureOfThree},
+      BuildCloud(300, {.x = 0.3, .y = 0.3, .z = 0.3}, {.x = 0.9, .y = 0.9, .z = 0.9}),
+      particles::kTestSeed + 21
+  ));
+  const ParticlesToGridCase dense = BuildAmountsCase(
+      "ThreeMaterialsStandingTogetherAllCounted",
+      SceneGridKind::kUniform,
+      three_kinds,
+      BuildCloud(240, {.x = 0.3, .y = 0.3, .z = 0.3}, {.x = 0.5, .y = 0.5, .z = 0.5}),
+      particles::kTestSeed + 22
+  );
+  cases.push_back(dense);
+  ParticlesToGridCase mixture_only = dense;
+  mixture_only.name = "ThreeMaterialsOnlyTheMixtureCounted";
+  mixture_only.material_is_counted = {0, 1, 0};
+  cases.push_back(mixture_only);
+  ParticlesToGridCase gas_only = dense;
+  gas_only.name = "ThreeMaterialsOnlyTheGasMarkersCounted";
+  gas_only.material_is_counted = {0, 0, 1};
+  cases.push_back(gas_only);
+  cases.push_back(BuildAmountsCase(
+      "CloudOfMixturesAcrossTheSizeStep",
+      SceneGridKind::kSizeStep,
+      {SceneMaterialKind::kMixtureOfThree},
+      BuildCloud(200, {.x = 0.1, .y = 0.1, .z = 0.1}, {.x = 1.5, .y = 0.7, .z = 0.7}),
+      particles::kTestSeed + 23
+  ));
+  cases.push_back(BuildAmountsCase(
+      "SparseCloudLeavesMostCellsEmpty",
+      SceneGridKind::kUniform,
+      {SceneMaterialKind::kPlainLiquid},
+      BuildCloud(12, {.x = 0.1, .y = 0.1, .z = 0.1}, {.x = 1.1, .y = 1.1, .z = 1.1}),
+      particles::kTestSeed + 24
+  ));
+  ParticlesToGridCase failing = BuildAmountsCase(
+      "NonFiniteVelocityLowestIdIsFive",
+      SceneGridKind::kUniform,
+      {SceneMaterialKind::kPlainLiquid},
+      BuildCloud(30, {.x = 0.3, .y = 0.3, .z = 0.3}, {.x = 0.9, .y = 0.9, .z = 0.9}),
+      particles::kTestSeed + 25
+  );
+  const Vec3 infinite = {.x = std::numeric_limits<double>::infinity(), .y = 0.0, .z = 0.0};
+  failing.velocity_after_grouping = {{5, infinite}, {12, infinite}, {16, infinite}};
+  cases.push_back(failing);
+  return cases;
+}
+
+std::expected<CellsFromParticlesScene, TransferFailure>
+BuildCellsFromParticlesScene(RunOn run_on, const ParticlesToGridCase& scene_case) {
+  std::vector<std::uint32_t> first_ingredient_of_material;
+  std::uint32_t ingredient_count = 0;
+  for (const SceneMaterialKind kind : scene_case.kinds) {
+    first_ingredient_of_material.push_back(ingredient_count);
+    ingredient_count += ComputeIngredientCountOfKind(kind);
+  }
+  if (ingredient_count == 0) {
+    return std::unexpected(TransferFailure{.error = TransferError::kBadInput});
+  }
+  std::expected<ParticlesToGridScene, TransferFailure> scene = BuildSceneOfCase(run_on, scene_case, ingredient_count);
+  if (!scene.has_value()) {
+    return std::unexpected(scene.error());
+  }
+  return CellsFromParticlesScene{
+      .scene = std::move(*scene),
+      .ingredient_count = ingredient_count,
+      .first_ingredient_of_material = std::move(first_ingredient_of_material),
+  };
+}
+
+std::expected<void, TransferFailure>
+ApplyCellsFromParticlesToScene(CellsFromParticlesScene& scene, grid::CellBlockRange blocks) {
+  const CellsFromParticlesInputs inputs = {
+      .grid = scene.scene.test_grid->grid,
+      .blocks = blocks,
+      .particles_try = scene.scene.scene_particles.particles_try,
+      .material_is_counted = scene.scene.material_is_counted,
+      .first_ingredient_of_material = scene.first_ingredient_of_material,
+      .step_try = 1,
+  };
+  return ComputeCellsFromParticles(
+      inputs,
+      scene.scene.scene_arrays.cells_from_particles,
+      scene.scene.scene_arrays.transfer_buffers
+  );
+}
+
+namespace {
+
+// For this file only: adds the ingredient amounts of one spec of a material with `material_ingredient_count`
+// ingredients, whose first ingredient is `first_ingredient`, to `cell_amounts`, each product and sum on its own.
+void ApplyIngredientAmounts(
+    const ParticleSpec& spec,
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): a count and an index, in the order of the call.
+    std::uint32_t material_ingredient_count,
+    std::uint32_t first_ingredient,
+    double particle_current_volume,
+    CellAmounts& cell_amounts
+) {
+  for (std::uint32_t ingredient = 0; ingredient < material_ingredient_count; ++ingredient) {
+    const double fraction = material_ingredient_count == 1 ? 1.0 : spec.ingredient_fractions[ingredient];
+    const double ingredient_amount = fraction * particle_current_volume;
+    cell_amounts.ingredient_volume[first_ingredient + ingredient] += ingredient_amount;
+  }
+}
+
+}  // namespace
+
+std::vector<CellAmounts>
+BuildCellsReference(const ParticlesToGridCase& scene_case, const CellsFromParticlesScene& scene) {
+  const grid::StaggeredGrid& staggered_grid = scene.scene.grid_on_cpu();
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  const std::size_t place_count = std::size_t{staggered_grid.counts().cell_blocks} * grid::kCellPlacesPerBlock;
+  std::vector<CellAmounts> amounts(place_count);
+  for (CellAmounts& cell_amounts : amounts) {
+    cell_amounts.ingredient_volume.assign(scene.ingredient_count, 0.0);
+  }
+  for (std::size_t material = 0; material < scene_case.kinds.size(); ++material) {
+    if (scene.scene.material_is_counted[material] == 0) {
+      continue;
+    }
+    const std::uint32_t material_ingredient_count = ComputeIngredientCountOfKind(scene_case.kinds[material]);
+    for (const ParticleSpec& spec : scene_case.specs) {
+      if (spec.material_index != material) {
+        continue;
+      }
+      const grid::CellPlaceIndex cell = grid::FindCellAt(tables, spec.position);
+      EXPECT_NE(cell.value, grid::kNoIndex) << "a spec stands outside every cell";
+      if (cell.value == grid::kNoIndex) {
+        continue;
+      }
+      const double rest_volume = spec.rest_volume.value_or(spec.mass / 1000);
+      const double particle_current_volume = spec.volume_ratio * rest_volume;
+      CellAmounts& cell_amounts = amounts[cell.value];
+      cell_amounts.mass += spec.mass;
+      cell_amounts.rest_volume += rest_volume;
+      cell_amounts.current_volume += particle_current_volume;
+      ApplyIngredientAmounts(
+          spec,
+          material_ingredient_count,
+          scene.first_ingredient_of_material[material],
+          particle_current_volume,
+          cell_amounts
+      );
+    }
+  }
+  return amounts;
 }
 
 namespace {
