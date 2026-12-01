@@ -1,0 +1,19 @@
+src/fluidity/transfer/grid_to_particles.test.cc
+  s_57b17a821364a4::t_a0455dbf53491b 844-878,880-883,885-886,888-889,892,894-895,900-916,1046-1126,1315-1316,1367-1370,1599,1603-1612
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b84359f224599f96ec296fafc685e1eeaaef08f6",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
