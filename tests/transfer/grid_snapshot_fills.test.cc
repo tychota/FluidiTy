@@ -5,7 +5,13 @@
 // computed from the reference's source faces (transfer/testing/fill_sources_reference.h), which finds them without the
 // face search: a face search or a fit that used other source faces would give other values, because every source has
 // its own value. The second test cuts the grid into ranges, loads each range with its border as a grid piece, and
-// compares each range's snapshot with the one the whole-grid call wrote for the same blocks.
+// compares each range's snapshot with the one the whole-grid call wrote for the same blocks, over 4 ranges.
+//
+// Not covered here: a fill that copies the nearest source face, and step 4 (the motion taken off at an oblique solid).
+// The reference models neither: step 4 changes the value of a face on a solid whose normal has a part along its axis,
+// which ApplyHoles leaves alone, and with holes on about 6 % of the faces a fit almost never lacks full rank. The
+// unit tests of SaveGridBeforeForces cover both: CoplanarSources_CopiesNearest, ObliqueSolid_TakesOffMotionThroughIt
+// and ObliqueSolid_OtherAxisSourcesAtFourWidths_AreUsed.
 
 #include <gtest/gtest.h>
 
@@ -340,7 +346,7 @@ std::vector<Value> ToPieceValues(const std::vector<Value>& whole_values, std::sp
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(SaveGridBeforeForces, SplitIntoTwoRanges_SameFields) {
+TEST(SaveGridBeforeForces, SplitIntoRanges_SameFields) {
   auto size_step = BuildSizeStepGrid(RunOn::kCpu);
   ASSERT_TRUE(size_step.has_value());
   std::optional<FillScene> scene = BuildFillScene(*std::move(size_step), {});

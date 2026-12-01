@@ -51,8 +51,8 @@ namespace fluidity::transfer {
 inline constexpr double kMaxFillSourcesRadius = 4.0;
 
 // The largest difference per coordinate, in cell widths of the filled face, between an expected and an actual offset
-// that FindFirstFillSourcesDifference accepts. The stage subtracts absolute positions, so an offset carries about
-// eps times the distance from the origin in widths; 1e-12 is far above that for the grids of the tests and far below
+// that FindFirstFillSourcesDifference accepts. The stage builds its offsets exactly (quarter-width integers over 4), as
+// the reference does, so equal offsets agree to the last bit; 1e-12 leaves room for another producer and is far below
 // any wrong face (an offset moves by at least 1/8).
 inline constexpr double kFillSourceOffsetTolerance = 1e-12;
 
@@ -67,8 +67,7 @@ struct SourceFace {
   grid::FacePlaceIndex face;
   // No unit. The source's centre minus the filled face's centre, in widths of the filled face's cell, world axes. Each
   // coordinate is strictly inside the radius it was found for. The reference builds it exactly (an integer over a
-  // power of two); the stage builds it from differences of absolute positions, so the checker compares it within
-  // kFillSourceOffsetTolerance.
+  // power of two), and so does the stage; the checker compares within kFillSourceOffsetTolerance all the same.
   Vec3 offset_in_cell_widths;
 };
 

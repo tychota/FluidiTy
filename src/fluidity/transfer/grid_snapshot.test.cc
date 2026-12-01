@@ -272,7 +272,7 @@ TEST(SaveGridBeforeForces, CoplanarSources_CopiesNearest) {
 
   ASSERT_TRUE(ApplyStageToBlockOf(*scene, *face).has_value());
 
-  // The tie goes to the lower face place index, whatever the order of the search: the two velocities differ, so a tie
+  // The tie goes to the lower face place index, which the stage compares itself: the two velocities differ, so a tie
   // broken the other way gives the other value.
   const std::uint32_t lower_place = std::min(*source_below, *source_above);
   const double lower_velocity = lower_place == *source_below ? 1.0 : 2.0;
@@ -458,6 +458,54 @@ TEST(SaveGridBeforeForces, SourcesAtThreeWidths_FitsAtSecondRadius) {
   const FilledVelocity entry = ReadFilledAt(*scene, *face).at_side[0];
   EXPECT_EQ(entry.kind, FillKind::kFitted);
   EXPECT_NEAR(entry.velocity, ComputeLinearField(kFilledFaceCentre, Axis::kX), 1e-11);
+}
+
+// Fills the X face at kFilledFaceCentre from the one source face `source_offset_x` widths from it along x, which holds
+// 7 m/s, and gives the stage's result: the error, or the entry written.
+std::expected<FilledVelocity, TransferError> ApplyOneSourceFill(double source_offset_x) {
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  if (!uniform.has_value()) {
+    return std::unexpected(TransferError::kInternalFault);
+  }
+  auto scene = BuildSnapshotScene(*std::move(uniform), {}, [](Vec3, Axis) {
+    return 0.0;
+  });
+  if (!scene.has_value()) {
+    return std::unexpected(TransferError::kInternalFault);
+  }
+  const std::optional<std::uint32_t> face = FindFaceAt(*scene, Axis::kX, kFilledFaceCentre);
+  const std::optional<std::uint32_t> source = FindFaceAt(
+      *scene,
+      Axis::kX,
+      {.x = kFilledFaceCentre.x + (0.1 * source_offset_x), .y = kFilledFaceCentre.y, .z = kFilledFaceCentre.z}
+  );
+  if (!face.has_value() || !source.has_value()) {
+    return std::unexpected(TransferError::kInternalFault);
+  }
+  FaceEdits edits = ReadFaceEdits(*scene);
+  ApplyNoValues(edits);
+  edits.value_kind[*source] = FaceValueKind::kFromParticles;
+  edits.velocity[*source] = 7.0;
+  edits.sides_reaching[*face] = ToOneSide(kNoSide);
+  WriteFaceEdits(edits, *scene);
+  const std::expected<void, TransferFailure> stage_result = ApplyStageToBlockOf(*scene, *face);
+  if (!stage_result.has_value()) {
+    return std::unexpected(stage_result.error().error);
+  }
+  return ReadFilledAt(*scene, *face).at_side[0];
+}
+
+// The radius is strict: a source face exactly 4 widths away is out, one 3 widths away is in. A lone source cannot
+// fit, so the one that is in is copied.
+TEST(SaveGridBeforeForces, SourceExactlyAtTheLargestRadius_IsOutAndOneInside_IsIn) {
+  const std::expected<FilledVelocity, TransferError> at_radius = ApplyOneSourceFill(-4.0);
+  ASSERT_FALSE(at_radius.has_value());
+  EXPECT_EQ(at_radius.error(), TransferError::kFaceCannotBeFilled);
+
+  const std::expected<FilledVelocity, TransferError> inside_radius = ApplyOneSourceFill(-3.0);
+  ASSERT_TRUE(inside_radius.has_value());
+  EXPECT_EQ(inside_radius->kind, FillKind::kNearestSource);
+  EXPECT_EQ(inside_radius->velocity, 7.0);
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
