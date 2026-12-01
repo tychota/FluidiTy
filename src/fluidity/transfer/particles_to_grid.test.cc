@@ -835,9 +835,8 @@ std::optional<std::size_t> FindGroupedIndexOfId(const StageScene& scene, std::ui
   return std::nullopt;
 }
 
-// `count` specs of material 0 (ids 1..count), 1 kg each, in cells of the block with cells 4..7 on x, and of the block
-// below it on y, far from the particles a test places by hand. The spec of id n stands at x 0.05 + 0.1 (n mod 12),
-// y 0.15, z 0.15.
+// `count` specs of material 0 (ids 1..count), 1 kg each, along x at y = z = 0.15 m, far from the particles a test
+// places by hand. The spec of id n stands at x 0.05 + 0.1 (n mod 12) m, so the cells 0..11 on x, in three blocks.
 std::vector<ParticleSpec> BuildFillerSpecs(std::size_t count) {
   std::vector<ParticleSpec> specs;
   for (std::size_t index = 0; index < count; ++index) {
@@ -880,7 +879,8 @@ TEST(ParticlesToGrid, NonFiniteVelocity_IsBadInputForLowestId) {
   ASSERT_TRUE(index_of_5.has_value());
   ASSERT_TRUE(index_of_12.has_value());
   ASSERT_LT(*index_of_12, *index_of_5);  // A report of the first bad particle in grouped order would name id 12.
-  for (const std::uint64_t particle_id : {std::uint64_t{5}, std::uint64_t{12}}) {
+  // Id 16 is of material 1: a stage that reads only the first material, or reports the last one, misses id 5.
+  for (const std::uint64_t particle_id : {std::uint64_t{5}, std::uint64_t{12}, std::uint64_t{16}}) {
     ASSERT_TRUE(ApplyVelocityToParticle(
                     scene->scene_particles,
                     scene->test_grid->grid,
@@ -897,18 +897,25 @@ TEST(ParticlesToGrid, NonFiniteVelocity_IsBadInputForLowestId) {
   EXPECT_EQ(scene->scene_arrays.grid_from_particles.step_try, 0U);
 }
 
-// Ids 9 and 4 carry a plate side that no face carries (no solid: every face holds {0, kNoPlate}), so neither has a
-// same-side face. Id 9 stands in an earlier cell place than id 4. The lowest id is reported, with the axis X, the first
-// axis the particle sums look at.
+// Ids 9 and 4 of material 0 and id 14 of material 1 carry a plate side that no face carries (no solid: every face
+// holds {0, kNoPlate}), so none has a same-side face. Id 9 stands in an earlier cell place than id 4. The lowest id is
+// reported, with the axis X, the first axis the particle sums look at.
 TEST(ParticlesToGrid, NoSameSideFace_IsReportedForLowestId) {
-  std::vector<ParticleSpec> specs = BuildFillerSpecs(12);
+  std::vector<ParticleSpec> specs = BuildFillerSpecs(14);
   specs[8].position = {.x = 0.45, .y = 0.65, .z = 0.45};  // Id 9, cell place 8 of its block.
   specs[3].position = {.x = 0.45, .y = 0.75, .z = 0.65};  // Id 4, cell place 44 of its block.
   specs[8].plate_side = kAgainstPlate;
   specs[3].plate_side = kAgainstPlate;
+  // Id 14 is of material 1 and has no face on its side either: a stage that reads only the first material, or
+  // reports the last one, misses id 4.
+  specs[13].material_index = 1;
+  specs[13].plate_side = kAgainstPlate;
   auto uniform = BuildUniformGrid(RunOn::kCpu);
   ASSERT_TRUE(uniform.has_value());
-  const std::array<SceneMaterialKind, 1> kinds = {SceneMaterialKind::kLiquidWithPlateSide};
+  const std::array<SceneMaterialKind, 2> kinds = {
+      SceneMaterialKind::kLiquidWithPlateSide,
+      SceneMaterialKind::kLiquidWithPlateSide,
+  };
   auto scene = BuildStageScene(*std::move(uniform), specs, kinds, {});
   ASSERT_TRUE(scene.has_value());
   const std::optional<std::size_t> index_of_4 = FindGroupedIndexOfId(*scene, 4);
@@ -1051,6 +1058,33 @@ contact::PlateSide FindSideBeyondSeven(Vec3 face_position, Axis /*axis*/) {
       : contact::PlateSide{};
 }
 
+// The mass and weight sums on the faces at x of 0.7 m or more when `specs` run on the uniform grid with no plate
+// anywhere. Gives 0 when the scene cannot be built or the stage fails.
+double ComputeMassBeyondSevenWithNoPlate(std::span<const ParticleSpec> specs) {
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  if (!uniform.has_value()) {
+    return 0.0;
+  }
+  const std::array<SceneMaterialKind, 1> kinds = {SceneMaterialKind::kPlainLiquid};
+  auto scene = BuildStageScene(*std::move(uniform), specs, kinds, {});
+  if (!scene.has_value() || !ApplyStageToScene(*scene, kNoMinimum).has_value()) {
+    return 0.0;
+  }
+  const FaceData data = ReadFaceData(*scene);
+  const grid::GridTables tables = scene->test_grid->grid.tables(RunOn::kCpu);
+  double mass_beyond_seven = 0;
+  for (std::size_t place = 0; place < data.mass.size(); ++place) {
+    if (data.piece_kind[place] == grid::FacePieceKind::kNotAPiece) {
+      continue;
+    }
+    const Vec3 centre = grid::ComputeFacePosition(tables, {.value = static_cast<std::uint32_t>(place)});
+    if (centre.x >= 0.7 - 1e-9) {
+      mass_beyond_seven += data.mass[place] + data.weight_sum[place];
+    }
+  }
+  return mass_beyond_seven;
+}
+
 // Particles of a material with no plate_side array read as {0, kNoPlate}: they add to the faces that carry no plate and
 // stay out of the faces beyond 0.7 m that carry one. The same particles with an explicit {0, kNoPlate} give the same
 // output field for field. A null read as "any side" would put mass on the faces at 0.7 m and beyond.
@@ -1096,6 +1130,9 @@ TEST(ParticlesToGrid, NullPlateSide_ReadsAsNoPlate) {
     }
     EXPECT_EQ(mass_beyond_seven, 0.0);
     EXPECT_GT(mass_elsewhere, 0.0);
+    // The particles do reach the faces at 0.7 m and beyond when those carry no plate, so the zero above is the plate
+    // side's doing: a null side read as "any side" would give mass there.
+    EXPECT_GT(ComputeMassBeyondSevenWithNoPlate(specs), 0.0);
     words.push_back(ToFieldWords(
         scene->test_grid->grid,
         scene->test_grid->grid.all_blocks(),

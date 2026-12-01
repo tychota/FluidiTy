@@ -15,9 +15,9 @@
 // run reports when it must, and succeeds otherwise.
 //
 // Sides: the plate of the size-step scene stands at y = 0.4 m. A particle that carries a plate side must
-// stand where the faces around it carry that side. FindSideOfParticle gives each cloud particle the side the stage
-// would give it at its position: the side it prefers when it has weight on every axis, else the other plate side, else
-// no plate.
+// stand where the faces around it carry that side. FindSideOfParticle gives each cloud particle a side for which the
+// stage finds a same-side face on every axis at its position: the side it prefers when that works, else the other
+// plate side, else no plate.
 
 #include <gtest/gtest.h>
 

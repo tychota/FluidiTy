@@ -5,11 +5,11 @@
 // plausibly use all give different doubles, and demands the contract's order to the bit. The second adds the same
 // particles in another order in the arrays (the cells in a seeded shuffle, the particles of one cell in their old
 // order) and demands every output field equal: the stage may depend on the grouped order, not on the ids' values or on
-// where the arrays keep a particle. The third runs the stage twice on one scene.
+// the order in which the particles were added. The third runs the stage twice on one scene.
 //
 // Which wrong stage each test rejects: a stage that sums cell by cell across the materials, material by material across
 // the whole face, by id inside one material, with one partial for each block and material, or with one running sum for
-// the whole face fails the first test; a stage that orders by id value, or by position in the arrays, fails the second;
+// the whole face fails the first test; a stage that orders by id value, or by the order of adding, fails the second;
 // a stage that adds into the old output instead of writing it fails the third.
 
 #include <gtest/gtest.h>
@@ -188,8 +188,7 @@ TEST(ParticlesToGrid, TwoCountedMaterials_SumInMaterialThenGroupedOrder) {
   }
 }
 
-// ---- order in the arrays and repetition
-// ----------------------------------------------------------------------------------
+// ---- order in the arrays and repetition ----------------------------------------------------------------------------
 
 // 150 particles of two materials in [0.3, 0.6)^3, in a cloud drawn from the seed: a particle's velocity has a random
 // sign and a size from 1e-6 to 1e6 m/s on each axis, so the order of the additions shows in the bits of a sum. Material
