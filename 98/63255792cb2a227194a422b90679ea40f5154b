@@ -1,0 +1,25 @@
+src/fluidity/transfer/testing/transfer_main_comparison_cases.h
+  s_57b17a821364a4::t_e159a4baf0255c 1-319
+  s_57b17a821364a4::t_ffb1c7ae0f1bf7 320-332
+tests/transfer/formulas_main_comparison.test.cc
+  s_57b17a821364a4::t_7467025b70e13d 1-460
+  s_57b17a821364a4::t_be5dc5fbf127be 461-535
+tests/transfer/CMakeLists.txt
+  s_57b17a821364a4::t_ad6c734c0f9a4f 19-30
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9863255792cb2a227194a422b90679ea40f5154b",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
