@@ -1,0 +1,21 @@
+reference/transfer/least_squares.py
+  s_57b17a821364a4::t_bf916c8f3c889a 5-7,26,40-43,160-163,167-173,180-181,183-187,191-192,194,206,221-227
+tests/transfer/data/least_squares_cases.txt
+  s_57b17a821364a4::t_e9a83c3c73f8da 18-20,22-40
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "32f5414f7e8f34b8ccd925e14cdfb276cc88252d",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
