@@ -26,6 +26,7 @@
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/particles/group_particles_by_block.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles_try.h"
 #include "fluidity/particles/testing/particles_support.h"
@@ -263,9 +264,10 @@ TEST(ParticlesToGrid, InternalForce_AddsUpToZeroPerParticle) {
 // width away 0.5, and 1.5 widths away 0. The X face at (0.6, 0.55, 0.55) is half a width away on x (0.5, and the other
 // X face of the cell, at 0.5, has 0.5 too, so the x weights sum to 1), at the particle's own y and z (0.75 each, the
 // y weights 0.125 + 0.75 + 0.125 sum to 1). Its normalised weight is therefore 0.5 x 0.75 x 0.75 = 0.28125. The
-// normalisation divides by sums that equal 1 up to rounding. The far face, at (0.2, 0.15, 0.15), is more than 1.5
-// widths away on x, so its weight is 0. (Other X faces near the particle, such as the 18 at x 0.5 or 0.6, have positive
-// weights too.)
+// positions 0.55 m and 0.6 m and the width 0.1 m are not dyadic, so each offset d and each sum that should be 1
+// carries rounding: d = 0.5 + 4e-16, the raw weight is 0.2812499999999998 and the sums are 1 - 9e-16, and the weight
+// comes out 1 ulp above 0.28125. The far face, at (0.2, 0.15, 0.15), is more than 1.5 widths away on x, so its weight
+// is 0. (Other X faces near the particle, such as the 18 at x 0.5 or 0.6, have positive weights too.)
 TEST(ParticlesToGrid, WeightSumThresholds_SetValueKind) {
   ParticleSpec spec;
   spec.position = {.x = 0.55, .y = 0.55, .z = 0.55};
@@ -554,7 +556,29 @@ TEST(ParticlesToGrid, UnusableCallNumbers_AreBadInput) {
   EXPECT_EQ(bad_force_list.error().error, TransferError::kBadInput);
 }
 
-// Two bad inputs at once: the check that comes first in the header's order reports, and its magnitude says which.
+// The inputs of one call on the scene's own grid, particles and arrays, over every block.
+ParticlesToGridInputs BuildInputsOfScene(
+    const StageScene& scene,
+    std::uint64_t step_try,
+    std::span<const Mat3* const> internal_force_per_area = {}
+) {
+  return {
+      .grid = scene.test_grid->grid,
+      .blocks = scene.test_grid->grid.all_blocks(),
+      .particles_try = scene.scene_particles.particles_try,
+      .material_is_counted = scene.material_is_counted,
+      .solids_at_start = scene.scene_arrays.solids_at_start,
+      .internal_force_per_area = internal_force_per_area,
+      .step_try = step_try,
+  };
+}
+
+// Two bad inputs at once: the check that comes first in the header's order reports. The order is the processor check,
+// then the mask, the settings, step_try, the range, the force list, the material count, the particle count, the grid
+// versions, the arrays, the grouping and the values: 11 adjacent pairs. Each case below has both inputs bad, and the
+// two checks give different errors or magnitudes, so the output says which one reported.
+// The processor check against the mask is the one pair this test cannot show: it needs a grid or buffers on the GPU,
+// and the test support builds CPU scenes only.
 TEST(ParticlesToGrid, TwoBadInputs_TheEarlierCheckReports) {
   ParticleSpec spec;
   spec.position = {.x = 0.55, .y = 0.55, .z = 0.55};
@@ -562,56 +586,187 @@ TEST(ParticlesToGrid, TwoBadInputs_TheEarlierCheckReports) {
   auto scene = BuildOneParticleScene(spec);
   ASSERT_TRUE(scene.has_value());
   const std::array<const Mat3*, 2> two_matrices = {nullptr, nullptr};
+  const TransferSettings negative_minimum = {.min_weight_sum_at_face = -0.5};
 
-  // A mask of two entries (magnitude 2) and step_try 0 (magnitude 0): the mask comes first.
+  // Mask against settings: a mask of two entries (magnitude 2) and a negative minimum (magnitude -0.5).
   scene->material_is_counted = {1, 1};
-  const auto mask_and_try = ApplyStageToScene(*scene, kNoMinimum, 0);
-  ASSERT_FALSE(mask_and_try.has_value());
-  EXPECT_EQ(mask_and_try.error().error, TransferError::kBadInput);
-  EXPECT_EQ(mask_and_try.error().magnitude, 2.0);
+  const auto mask_and_minimum = ApplyStageToScene(*scene, negative_minimum);
+  ASSERT_FALSE(mask_and_minimum.has_value());
+  EXPECT_EQ(mask_and_minimum.error().error, TransferError::kBadInput);
+  EXPECT_EQ(mask_and_minimum.error().magnitude, 2.0);
   scene->material_is_counted = {1};
 
-  // A negative minimum (magnitude -0.5) and step_try 0: the settings come before step_try.
-  const auto minimum_and_try = ApplyStageToScene(*scene, TransferSettings{.min_weight_sum_at_face = -0.5}, 0);
+  // Settings against step_try: a negative minimum (magnitude -0.5) and step_try 0 (magnitude 0).
+  const auto minimum_and_try = ApplyStageToScene(*scene, negative_minimum, 0);
   ASSERT_FALSE(minimum_and_try.has_value());
+  EXPECT_EQ(minimum_and_try.error().error, TransferError::kBadInput);
   EXPECT_EQ(minimum_and_try.error().magnitude, -0.5);
 
-  // step_try 0 (magnitude 0) and a force list of two entries for one material (magnitude 2): step_try comes first.
-  const auto try_and_force_list = ApplyStageToScene(*scene, kNoMinimum, 0, two_matrices);
-  ASSERT_FALSE(try_and_force_list.has_value());
-  EXPECT_EQ(try_and_force_list.error().error, TransferError::kBadInput);
-  EXPECT_EQ(try_and_force_list.error().magnitude, 0.0);
+  // step_try against the range: step_try 0 (magnitude 0) and blocks 20 to 29 of 27 (magnitude 30, the end).
+  ParticlesToGridInputs try_inputs = BuildInputsOfScene(*scene, 0);
+  try_inputs.blocks = {.first_block = 20, .block_count = 10};
+  const auto try_and_range = ParticlesToGrid(
+      try_inputs,
+      kNoMinimum,
+      scene->scene_arrays.grid_from_particles,
+      scene->scene_arrays.transfer_buffers
+  );
+  ASSERT_FALSE(try_and_range.has_value());
+  EXPECT_EQ(try_and_range.error().error, TransferError::kBadInput);
+  EXPECT_EQ(try_and_range.error().magnitude, 0.0);
 
-  // A force list of three entries (magnitude 3) and two particles for buffers of one (magnitude 2): the force list
-  // comes first.
+  // The range against the force list: blocks 20 to 29 (magnitude 30) and a force list of two entries (magnitude 2).
+  ParticlesToGridInputs list_inputs = BuildInputsOfScene(*scene, 1, two_matrices);
+  list_inputs.blocks = {.first_block = 20, .block_count = 10};
+  const auto range_and_force_list = ParticlesToGrid(
+      list_inputs,
+      kNoMinimum,
+      scene->scene_arrays.grid_from_particles,
+      scene->scene_arrays.transfer_buffers
+  );
+  ASSERT_FALSE(range_and_force_list.has_value());
+  EXPECT_EQ(range_and_force_list.error().error, TransferError::kBadInput);
+  EXPECT_EQ(range_and_force_list.error().magnitude, 30.0);
+
+  // Three particles of two materials against buffers of one particle and one material.
+  const std::array<ParticleSpec, 3> three_specs = {
+      ParticleSpec{.position = {.x = 0.45, .y = 0.45, .z = 0.45}, .mass = 1.0, .material_index = 0},
+      {.position = {.x = 0.47, .y = 0.45, .z = 0.45}, .mass = 1.0, .material_index = 0},
+      {.position = {.x = 0.55, .y = 0.45, .z = 0.45}, .mass = 1.0, .material_index = 1},
+  };
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  const std::array<SceneMaterialKind, 2> two_kinds = {SceneMaterialKind::kPlainLiquid, SceneMaterialKind::kPlainLiquid};
+  auto three_particle_scene = BuildStageScene(*std::move(uniform), three_specs, two_kinds, {});
+  ASSERT_TRUE(three_particle_scene.has_value());
+  auto memory = BuildRunMemory(RunOn::kCpu, 65536);
+  ASSERT_TRUE(memory.has_value());
+  auto one_material_buffers = BuildTransferBuffers(RunOn::kCpu, 1, 1, *memory);
+  ASSERT_TRUE(one_material_buffers.has_value());
+  GridFromParticles& three_particle_output = three_particle_scene->scene_arrays.grid_from_particles;
+
+  // The force list against the material count: a force list of three entries (magnitude 3) and two materials for
+  // buffers of one (magnitude 2).
+  const std::array<const Mat3*, 3> three_matrices = {nullptr, nullptr, nullptr};
+  const auto force_list_and_materials = ParticlesToGrid(
+      BuildInputsOfScene(*three_particle_scene, 1, three_matrices),
+      kNoMinimum,
+      three_particle_output,
+      *one_material_buffers
+  );
+  ASSERT_FALSE(force_list_and_materials.has_value());
+  EXPECT_EQ(force_list_and_materials.error().error, TransferError::kBadInput);
+  EXPECT_EQ(force_list_and_materials.error().magnitude, 3.0);
+
+  // The material count against the particle count: two materials (magnitude 2) and three particles (magnitude 3),
+  // both over the buffers of one material and one particle.
+  const auto materials_and_particles = ParticlesToGrid(
+      BuildInputsOfScene(*three_particle_scene, 1),
+      kNoMinimum,
+      three_particle_output,
+      *one_material_buffers
+  );
+  ASSERT_FALSE(materials_and_particles.has_value());
+  EXPECT_EQ(materials_and_particles.error().error, TransferError::kBadInput);
+  EXPECT_EQ(materials_and_particles.error().magnitude, 2.0);
+
+  // The particle count against the grid versions: three particles (magnitude 3) for buffers of one particle and two
+  // materials, and an output array bound to no grid (version 0, kWrongGridVersion).
+  auto two_material_buffers = BuildTransferBuffers(RunOn::kCpu, 1, 2, *memory);
+  ASSERT_TRUE(two_material_buffers.has_value());
+  grid::FaceValues<double> taken_velocity = std::move(three_particle_output.velocity);
+  const auto particles_and_versions = ParticlesToGrid(
+      BuildInputsOfScene(*three_particle_scene, 1),
+      kNoMinimum,
+      three_particle_output,
+      *two_material_buffers
+  );
+  ASSERT_FALSE(particles_and_versions.has_value());
+  EXPECT_EQ(particles_and_versions.error().error, TransferError::kBadInput);
+  EXPECT_EQ(particles_and_versions.error().magnitude, 3.0);
+  three_particle_output.velocity = std::move(taken_velocity);
+
+  // The grid versions against the arrays, the arrays against the grouping, and the grouping against the values. The
+  // particles of this scene stand on a grid of 9 cell blocks, while the output arrays are bound to the grid of 27, so
+  // the arrays of the particles cannot be read over 27 blocks (kBadInput). Particle 1 is at x 0.55 m, and particle 2
+  // at x 0.57 m.
+  auto one_layer = BuildOneLayerGrid(RunOn::kCpu);
+  ASSERT_TRUE(one_layer.has_value());
   const std::array<ParticleSpec, 2> two_specs = {
-      ParticleSpec{.position = {.x = 0.45, .y = 0.45, .z = 0.45}, .mass = 1.0},
-      {.position = {.x = 0.55, .y = 0.45, .z = 0.45}, .mass = 1.0},
+      ParticleSpec{.position = {.x = 0.55, .y = 0.55, .z = 0.55}, .mass = 1.0},
+      {.position = {.x = 0.57, .y = 0.55, .z = 0.55}, .mass = 1.0},
+  };
+  const std::array<SceneMaterialKind, 1> kinds = {SceneMaterialKind::kPlainLiquid};
+  auto layer_particles = BuildSceneParticles(RunOn::kCpu, one_layer->grid, two_specs, BuildSceneMaterials(kinds));
+  ASSERT_TRUE(layer_particles.has_value());
+  auto big_grid = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(big_grid.has_value());
+  auto big_arrays =
+      BuildSceneArrays(RunOn::kCpu, layer_particles->owner->particles, big_grid->grid, 1, FilledFromSolved::kNotKept);
+  ASSERT_TRUE(big_arrays.has_value());
+  ASSERT_TRUE(ApplySolidsAtFaces(big_arrays->solids_at_start, big_grid->grid, {}, 0.0).has_value());
+  std::optional<StageScene> big_scene = StageScene{
+      .test_grid = std::make_unique<grid::TestGrid>(*std::move(big_grid)),
+      .scene_particles = std::move(*layer_particles),
+      .scene_arrays = std::move(*big_arrays),
+      .material_is_counted = {1},
+  };
+  const auto arrays_alone = ApplyStageToScene(*big_scene, kNoMinimum);
+  ASSERT_FALSE(arrays_alone.has_value());
+  EXPECT_EQ(arrays_alone.error().error, TransferError::kBadInput);
+
+  // Grid versions against arrays.
+  grid::FaceValues<double> taken_mass = std::move(big_scene->scene_arrays.grid_from_particles.mass);
+  const auto versions_and_arrays = ApplyStageToScene(*big_scene, kNoMinimum);
+  ASSERT_FALSE(versions_and_arrays.has_value());
+  EXPECT_EQ(versions_and_arrays.error().error, TransferError::kWrongGridVersion);
+  big_scene->scene_arrays.grid_from_particles.mass = std::move(taken_mass);
+
+  // Arrays against grouping: particle 1 moves to x 0.15 m, another cell block, so the grouping is stale.
+  ASSERT_TRUE(ApplyPositionToParticle(big_scene->scene_particles, one_layer->grid, 1, {.x = 0.15, .y = 0.55, .z = 0.55})
+                  .has_value());
+  const auto stale_alone = particles::CheckGrouping(
+      big_scene->scene_particles.particles_try,
+      one_layer->grid,
+      particles::GroupingSettings{}
+  );
+  ASSERT_FALSE(stale_alone.has_value());
+  const auto arrays_and_grouping = ApplyStageToScene(*big_scene, kNoMinimum);
+  ASSERT_FALSE(arrays_and_grouping.has_value());
+  EXPECT_EQ(arrays_and_grouping.error().error, TransferError::kBadInput);
+}
+
+// The grouping against the values, on a scene whose grid agrees with its particles: particle 2 has a velocity that is
+// not a number (kBadInput, particle 2) and particle 1 has moved to another cell block (kParticlesNotGrouped).
+TEST(ParticlesToGrid, StaleGrouping_ComesBeforeABadValue) {
+  const std::array<ParticleSpec, 2> specs = {
+      ParticleSpec{.position = {.x = 0.55, .y = 0.55, .z = 0.55}, .mass = 1.0},
+      {.position = {.x = 0.57, .y = 0.55, .z = 0.55}, .mass = 1.0},
   };
   auto uniform = BuildUniformGrid(RunOn::kCpu);
   ASSERT_TRUE(uniform.has_value());
   const std::array<SceneMaterialKind, 1> kinds = {SceneMaterialKind::kPlainLiquid};
-  auto two_particle_scene = BuildStageScene(*std::move(uniform), two_specs, kinds, {});
-  ASSERT_TRUE(two_particle_scene.has_value());
-  auto memory = BuildRunMemory(RunOn::kCpu, 65536);
-  ASSERT_TRUE(memory.has_value());
-  auto one_particle_buffers = BuildTransferBuffers(RunOn::kCpu, 1, 1, *memory);
-  ASSERT_TRUE(one_particle_buffers.has_value());
-  const std::array<const Mat3*, 3> three_matrices = {nullptr, nullptr, nullptr};
-  const ParticlesToGridInputs inputs = {
-      .grid = two_particle_scene->test_grid->grid,
-      .blocks = two_particle_scene->test_grid->grid.all_blocks(),
-      .particles_try = two_particle_scene->scene_particles.particles_try,
-      .material_is_counted = two_particle_scene->material_is_counted,
-      .solids_at_start = two_particle_scene->scene_arrays.solids_at_start,
-      .internal_force_per_area = three_matrices,
-      .step_try = 1,
-  };
-  const auto force_list_and_count =
-      ParticlesToGrid(inputs, kNoMinimum, two_particle_scene->scene_arrays.grid_from_particles, *one_particle_buffers);
-  ASSERT_FALSE(force_list_and_count.has_value());
-  EXPECT_EQ(force_list_and_count.error().error, TransferError::kBadInput);
-  EXPECT_EQ(force_list_and_count.error().magnitude, 3.0);
+  auto scene = BuildStageScene(*std::move(uniform), specs, kinds, {});
+  ASSERT_TRUE(scene.has_value());
+  const double not_a_number = std::numeric_limits<double>::quiet_NaN();
+  ASSERT_TRUE(ApplyVelocityToParticle(
+                  scene->scene_particles,
+                  scene->test_grid->grid,
+                  2,
+                  {.x = not_a_number, .y = 0.0, .z = 0.0}
+  )
+                  .has_value());
+  const auto value_alone = ApplyStageToScene(*scene, kNoMinimum);
+  ASSERT_FALSE(value_alone.has_value());
+  EXPECT_EQ(value_alone.error().error, TransferError::kBadInput);
+  EXPECT_EQ(value_alone.error().particle_id, 2U);
+  ASSERT_TRUE(
+      ApplyPositionToParticle(scene->scene_particles, scene->test_grid->grid, 1, {.x = 0.15, .y = 0.55, .z = 0.55})
+          .has_value()
+  );
+  const auto both = ApplyStageToScene(*scene, kNoMinimum);
+  ASSERT_FALSE(both.has_value());
+  EXPECT_EQ(both.error().error, TransferError::kParticlesNotGrouped);
 }
 
 // Two particles with different force matrices and rest volumes, in two cells, give the X face at (0.6, 0.55, 0.55) a
@@ -639,6 +794,10 @@ TEST(ParticlesToGrid, InternalForce_IsTheHandValueOfTwoParticles) {
       {.xx = 40, .xy = 30, .xz = 50, .yx = 11, .yy = 90, .yz = 130, .zx = 170, .zy = 190, .zz = 230};
   const std::optional<std::array<std::size_t, 2>> grouped_to_stored = FindGroupedOrder(*scene);
   ASSERT_TRUE(grouped_to_stored.has_value());
+  // Grouped order is A then B, so it differs from the stored order (B, A); a stage that indexed by stored order would
+  // read the matrices swapped.
+  ASSERT_EQ((*grouped_to_stored)[0], 1U);
+  ASSERT_EQ((*grouped_to_stored)[1], 0U);
   // Stored 0 is B, stored 1 is A.
   const std::array<Mat3, 2> stored_matrices = {matrix_of_b, matrix_of_a};
   const std::array<Mat3, 2> grouped_matrices = {

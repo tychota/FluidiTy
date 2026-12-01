@@ -87,11 +87,12 @@ struct ParticlesToGridResult {
 //   velocity = momentum / mass. A particle adds its mass to a face once, through the weights of the faces on its side:
 //   the weights of one particle sum to 1 on each axis. The result counts are integer sums.
 // Order of failures: by step, then by lowest stable particle id (steps 1 and 2) or lowest face place index (step 3).
-//   Step 1 checks, in this order: the material mask, the settings (min_weight_sum_at_face), step_try, the range,
-//   the force list, the material count against the buffers, the particle count against the buffers, the grid version
-//   of every input array, the arrays of each counted material (BuildFieldsToRead), the grouping (CheckGrouping with
-//   limit 0), and the values of the counted particles (CheckParticleInput, whose lowest failing id over all counted
-//   materials is reported). The earlier check wins when two inputs are bad.
+//   The processor check (kRunOnCallFailed) comes before step 1. Step 1 then checks, in this order: the material mask,
+//   the settings (min_weight_sum_at_face), step_try, the range, the force list, the material count against the
+//   buffers, the particle count against the buffers, the grid version of every input array, the arrays of each
+//   counted material (BuildFieldsToRead), the grouping (CheckGrouping with limit 0), and the values of the counted
+//   particles (CheckParticleInput, whose lowest failing id over all counted materials is reported). The earlier check
+//   wins when two inputs are bad.
 // Units: SI, as GridFromParticles.
 // Example: one counted particle of mass 2 kg and velocity {3, 0, 0} m/s deep inside a size level, no plate: the X faces
 //   it reaches hold masses that add up to 2 kg and momenta that add up to 6 kg m/s, each face's velocity is a weighted
