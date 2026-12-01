@@ -377,8 +377,12 @@ FLUIDITY_CPU_AND_GPU inline bool ApplyBlockToFace(
 //   added to the face's totals, in block order, starting at zero. 4. With weight_sum 0 the kind is kNoValue; with
 //   weight_sum at or below `min_weight_sum_at_face` it is kTooFewParticles and the velocity 0; otherwise it is
 //   kFromParticles and velocity = momentum / mass.
-//   A fitted velocity change counts only for a particle whose flags carry kCarriesFittedChange (a null flags array
-//   carries none); a null plate_side array reads as no plate; a null rest_volume array reads as 0.
+//   A fitted velocity change counts only for a particle whose flags carry kCarriesFittedChange. The one rule for null
+//   arrays across the transfer formulas (design 3): `plate_side` is the only particle array that may be null, and
+//   reads as no plate, and so does a null `side` of the solids; the arrays of the fractions and
+//   `internal_force_per_area` may be null. Every other array the stage reads is not null. Where this file also reads a
+//   null `flags`, `fitted_velocity_change`, `rest_volume` or `id` as a default, that is a defensive guard for a caller
+//   outside the stages; no stage passes one.
 // Units: as FaceContribution.
 // Example: a face reached by one same-side particle of mass 2 kg and weight 0.5, velocity 3 m/s: mass 1 kg, momentum
 //   3 kg m/s, weight_sum 0.5, velocity 3 m/s, kind kFromParticles when 0.5 is above the minimum.
