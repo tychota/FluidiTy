@@ -20,9 +20,9 @@
 //                   one of its own whose centres lie strictly within a radius of its centre on each axis
 //   quarter width   a quarter of the width of a cell of the start's size level, the unit of a face search's test
 // Owns:    kMaxCellsNearFace, CellsNearFace, FindCellsNearFace, kMaxFaceSearchRadius, kMaxFaceSearchBlocks, FaceSearch,
-//          BuildFaceSearch, FindNextFace; and, for this header's own functions only, ApplyCellNearFaceInsert,
-//          ComputeClampedFaceSearchRadius, FindBlockAtCoord, ApplyFaceSearchBlockInsert, QuarterWidthPoint,
-//          ComputeFaceCenterInQuarterWidths and ComputeIsWithinQuarterRadius
+//          BuildFaceSearch, FindNextFace, QuarterWidthPoint, ComputeFaceCenterInQuarterWidths; and, for this
+//          header's own functions only, ApplyCellNearFaceInsert, ComputeClampedFaceSearchRadius, FindBlockAtCoord,
+//          ApplyFaceSearchBlockInsert and ComputeIsWithinQuarterRadius
 // Uses:    Axis (base/axis.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), TouchingCells, FindTouchingCells
 //          (grid/touching_cells.h), GridTables, FindCellLow, FindCellHigh, FindCellBlock, ToSizeLevel, ToAxis,
 //          ComputeHighPlaceCoord, ApplyAscendingInsert (grid/grid_tables.h), the id types and constants
@@ -189,8 +189,8 @@ FLUIDITY_CPU_AND_GPU constexpr void ApplyFaceSearchBlockInsert(FaceSearch& searc
   ApplyAscendingInsert(search.blocks, search.block_count, CellBlockIndex{block});
 }
 
-// The centre of a face piece in quarter widths of the start's size level, from the frame's origin. For this header's
-// own functions and for FindNearbyFacesWithRoom (grid/nearby_face_weights.h) only.
+// The centre of a face piece in quarter widths of the start's size level, from the frame's origin. Also used by
+// FindNearbyFacesWithRoom (grid/nearby_face_weights.h) and by transfer's fills (transfer/fill_face.h).
 struct QuarterWidthPoint {
   std::int64_t x;
   std::int64_t y;
@@ -200,8 +200,9 @@ struct QuarterWidthPoint {
 // Computes the centre of the face piece at a face place in quarter widths of size level start_size_level, l. With m
 // its block's size level and g the coordinate of its high cell place, the centre is g h_m along its axis and
 // (g + 1/2) h_m across, and h_m = 2^(l - m) h_l: g 2^(l - m + 2) quarter widths along and (2 g + 1) 2^(l - m + 1)
-// across, integers for m = l - 1, l or l + 1. For this header's own functions and for FindNearbyFacesWithRoom
-// (grid/nearby_face_weights.h) only.
+// across, integers for m = l - 1, l or l + 1. Differences over 4 are exact offsets in widths of a cell of size level
+// l. Also used by FindNearbyFacesWithRoom (grid/nearby_face_weights.h) and by transfer's fills
+// (transfer/fill_face.h).
 // Requires: `face` is a place of block 0..block_count - 1, of size level l - 1, l or l + 1.
 FLUIDITY_CPU_AND_GPU constexpr QuarterWidthPoint
 ComputeFaceCenterInQuarterWidths(const GridTables& tables, FacePlaceIndex face, int start_size_level) noexcept {
