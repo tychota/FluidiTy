@@ -1,0 +1,25 @@
+src/fluidity/transfer/particles_to_grid_gpu.h
+  s_57b17a821364a4::t_76d072192f746b 105-106
+src/fluidity/transfer/particles_to_grid_steps.h
+  s_57b17a821364a4::t_25a42f970756f9 227
+src/fluidity/transfer/transfer_memory_estimate.h
+  s_57b17a821364a4::t_873b2810548874 17-19
+tests/transfer/particles_to_grid_steps_in_every_thread_order.test.cc
+  s_57b17a821364a4::t_9e82870a039396 14-17
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5494707d02fd1044afa2156622da2390b8ecf91a",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
