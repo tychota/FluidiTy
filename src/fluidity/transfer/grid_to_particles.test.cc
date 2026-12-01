@@ -841,21 +841,79 @@ TEST(GridToParticles, EachReason_IsReportedAndCounted) {
   }
 }
 
+// Makes the face at `place` a face the particle on `side` reads through `filled`: it is no source, and its entry for
+// `side` has kind `kind`. Returns how many entries it changed, 0 or 1.
+std::size_t ApplyFilledKindToFace(
+    std::uint32_t place,
+    contact::PlateSide side,
+    FillKind kind,
+    std::vector<std::uint8_t>& is_source,
+    std::vector<FilledVelocitiesAtFace>& filled
+) {
+  is_source[place] = 0;
+  for (FilledVelocity& entry : filled[place].at_side) {
+    if (entry.side == side) {
+      entry.kind = kind;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// Does that for every face near `position`. Returns how many entries it changed.
+std::size_t ApplyFilledKindNear(
+    const grid::GridTables& tables,
+    Vec3 position,
+    contact::PlateSide side,
+    FillKind kind,
+    std::vector<std::uint8_t>& is_source,
+    std::vector<FilledVelocitiesAtFace>& filled
+) {
+  std::size_t changed_count = 0;
+  for (const std::uint32_t place : FindFacePlacesNear(tables, position)) {
+    changed_count += ApplyFilledKindToFace(place, side, kind, is_source, filled);
+  }
+  return changed_count;
+}
+
 // One layer of cells in z: the faces of a particle span only two Z planes and one layer of X and Y faces, so the
-// spread of its X faces has no third direction. The particle with a flag of own motion gets kSpreadNotInvertible; the
-// new one, which has the same faces, gets kNewParticle, the earlier reason.
+// spread of its X faces has no third direction. Four particles with that spread and a flag of own motion, except the
+// first: the new one gets kNewParticle; the one with a too-few X face after pressure gets kTooFewParticlesNearby; the
+// one with a filled X face after pressure gets kFilledWithoutFitAfterPressure; the last has none of these and gets
+// kSpreadNotInvertible. Each earlier reason wins over the spread.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(GridToParticles, OneLayerGrid_SpreadNotInvertibleAfterNewParticle) {
-  const std::array<GridOnlyReason, 2> expected_reasons = {
+TEST(GridToParticles, OneLayerGrid_SpreadNotInvertibleComesAfterTheOtherReasons) {
+  const std::array<GridOnlyReason, 4> expected_reasons = {
       GridOnlyReason::kNewParticle,
+      GridOnlyReason::kTooFewParticlesNearby,
+      GridOnlyReason::kFilledWithoutFitAfterPressure,
       GridOnlyReason::kSpreadNotInvertible,
   };
-  const std::array<ParticleSpec, 2> specs = {
+  const std::array<ParticleSpec, 4> specs = {
       BuildReasonSpec({.x = 0.234, .y = 0.246, .z = 0.547}, kFlagsWithoutOwnMotion, {}),
+      BuildReasonSpec({.x = 0.571, .y = 0.246, .z = 0.547}, kFlagsWithOwnMotion, {}),
+      BuildReasonSpec({.x = 0.917, .y = 0.246, .z = 0.547}, kFlagsWithOwnMotion, {}),
       BuildReasonSpec({.x = 0.571, .y = 0.583, .z = 0.547}, kFlagsWithOwnMotion, {}),
   };
   auto scene = BuildSpecsScene(BuildOneLayerGrid(RunOn::kCpu), specs, {}, ComputeLinearField, ComputeLinearField);
   ASSERT_TRUE(scene.has_value());
+  const grid::GridTables tables = scene->test_grid->grid.tables(RunOn::kCpu);
+  GridSnapshot& after_pressure = scene->scene_arrays.after_pressure;
+  std::vector<FaceValueKind> kinds_after = ReadAllFaces(after_pressure.value_kind);
+  std::vector<std::uint8_t> is_source_after = ReadAllFaces(after_pressure.is_source);
+  std::vector<FilledVelocitiesAtFace> filled_after = ReadAllFaces(after_pressure.filled);
+  kinds_after[FindHeaviestFace(tables, specs[1].position, Axis::kX)] = FaceValueKind::kTooFewParticles;
+  const std::size_t changed_count = ApplyFilledKindToFace(
+      FindHeaviestFace(tables, specs[2].position, Axis::kX),
+      kNoPlateSide,
+      FillKind::kNearestSource,
+      is_source_after,
+      filled_after
+  );
+  EXPECT_EQ(changed_count, 1U);
+  WriteAllFaces(kinds_after, after_pressure.value_kind);
+  WriteAllFaces(is_source_after, after_pressure.is_source);
+  WriteAllFaces(filled_after, after_pressure.filled);
 
   const std::expected<GridToParticlesResult, TransferFailure> result =
       ApplyGridToParticlesToScene(*scene, scene->test_grid->grid.all_blocks());
@@ -876,30 +934,6 @@ struct FilledCase {
   bool is_too_few_after_pressure;  // Also mark the heaviest X face kTooFewParticles after pressure.
   GridOnlyReason expected_reason;
 };
-
-// Makes every face near `position` a face the particle on `side` reads through `filled`: it is no source, and its
-// entry for `side` has kind `kind`. Returns how many entries it changed.
-std::size_t ApplyFilledKindNear(
-    const grid::GridTables& tables,
-    Vec3 position,
-    contact::PlateSide side,
-    FillKind kind,
-    std::vector<std::uint8_t>& is_source,
-    std::vector<FilledVelocitiesAtFace>& filled
-) {
-  std::size_t changed_count = 0;
-  for (const std::uint32_t place : FindFacePlacesNear(tables, position)) {
-    is_source[place] = 0;
-    for (FilledVelocity& entry : filled[place].at_side) {
-      if (entry.side == side) {
-        entry.kind = kind;
-        ++changed_count;
-        break;
-      }
-    }
-  }
-  return changed_count;
-}
 
 // Particles at x = 0.571 m, on lattice points apart in y and z. A face no particle's weight reaches is no source: the
 // particle reads the entry of `filled`, whatever the entry's kind says. The control, whose faces are unchanged, gets no
@@ -996,6 +1030,87 @@ TEST(GridToParticles, FilledFaces_GiveTheReasonOfTheirSnapshot) {
   WriteAllFaces(filled_before, before_forces.filled);
   WriteAllFaces(filled_after, after_pressure.filled);
   WriteAllFaces(kinds_after, after_pressure.value_kind);
+
+  const std::expected<GridToParticlesResult, TransferFailure> result =
+      ApplyGridToParticlesToScene(*scene, scene->test_grid->grid.all_blocks());
+
+  ASSERT_TRUE(result.has_value());
+  CheckReasonCounts(*result, expected_reasons);
+  const std::vector<GridAtParticle> records = ReadGridAtParticlesById(*scene, specs.size());
+  for (std::size_t index = 0; index < cases.size(); ++index) {
+    SCOPED_TRACE(index);
+    CheckGridAtParticleReason(records[index], cases[index].expected_reason);
+  }
+}
+
+// One filled face of one axis is enough: the particle reads all three axes, and each axis is checked alone. Each case
+// fills the heaviest face of one axis, before the forces or after pressure; the particle gets that snapshot's reason.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(GridToParticles, FilledFaceOnOneAxis_GivesTheReasonOfItsSnapshot) {
+  struct AxisCase {
+    bool is_before_forces;
+    Axis axis;
+    GridOnlyReason expected_reason;
+  };
+  const std::array<AxisCase, 6> cases = {
+      AxisCase{
+          .is_before_forces = true,
+          .axis = Axis::kX,
+          .expected_reason = GridOnlyReason::kFilledWithoutFitBeforeForces,
+      },
+      AxisCase{
+          .is_before_forces = true,
+          .axis = Axis::kY,
+          .expected_reason = GridOnlyReason::kFilledWithoutFitBeforeForces,
+      },
+      AxisCase{
+          .is_before_forces = true,
+          .axis = Axis::kZ,
+          .expected_reason = GridOnlyReason::kFilledWithoutFitBeforeForces,
+      },
+      AxisCase{
+          .is_before_forces = false,
+          .axis = Axis::kX,
+          .expected_reason = GridOnlyReason::kFilledWithoutFitAfterPressure,
+      },
+      AxisCase{
+          .is_before_forces = false,
+          .axis = Axis::kY,
+          .expected_reason = GridOnlyReason::kFilledWithoutFitAfterPressure,
+      },
+      AxisCase{
+          .is_before_forces = false,
+          .axis = Axis::kZ,
+          .expected_reason = GridOnlyReason::kFilledWithoutFitAfterPressure,
+      },
+  };
+  std::vector<ParticleSpec> specs;
+  std::vector<GridOnlyReason> expected_reasons;
+  for (std::size_t index = 0; index < cases.size(); ++index) {
+    specs.push_back(BuildReasonSpec(ComputeLatticePosition(index), kFlagsWithOwnMotion, {}));
+    expected_reasons.push_back(cases[index].expected_reason);
+  }
+  auto scene = BuildSpecsScene(BuildUniformGrid(RunOn::kCpu), specs, {}, ComputeLinearField, ComputeLinearField);
+  ASSERT_TRUE(scene.has_value());
+  const grid::GridTables tables = scene->test_grid->grid.tables(RunOn::kCpu);
+  GridSnapshot& before_forces = scene->scene_arrays.before_forces;
+  GridSnapshot& after_pressure = scene->scene_arrays.after_pressure;
+  std::vector<std::uint8_t> is_source_before = ReadAllFaces(before_forces.is_source);
+  std::vector<std::uint8_t> is_source_after = ReadAllFaces(after_pressure.is_source);
+  std::vector<FilledVelocitiesAtFace> filled_before = ReadAllFaces(before_forces.filled);
+  std::vector<FilledVelocitiesAtFace> filled_after = ReadAllFaces(after_pressure.filled);
+  for (std::size_t index = 0; index < cases.size(); ++index) {
+    const AxisCase& axis_case = cases[index];
+    const std::uint32_t place = FindHeaviestFace(tables, specs[index].position, axis_case.axis);
+    const std::size_t changed_count = axis_case.is_before_forces
+        ? ApplyFilledKindToFace(place, kNoPlateSide, FillKind::kNearestSource, is_source_before, filled_before)
+        : ApplyFilledKindToFace(place, kNoPlateSide, FillKind::kNearestSource, is_source_after, filled_after);
+    EXPECT_EQ(changed_count, 1U);
+  }
+  WriteAllFaces(is_source_before, before_forces.is_source);
+  WriteAllFaces(is_source_after, after_pressure.is_source);
+  WriteAllFaces(filled_before, before_forces.filled);
+  WriteAllFaces(filled_after, after_pressure.filled);
 
   const std::expected<GridToParticlesResult, TransferFailure> result =
       ApplyGridToParticlesToScene(*scene, scene->test_grid->grid.all_blocks());
@@ -1197,7 +1312,8 @@ TEST(GridToParticles, ParticleInSolvedCell_ReadsSolvedFacesOnly) {
 TEST(GridToParticles, SolvedParticleReadsNoSolvedSourceFace_IsFaceCannotBeFilled) {
   // Ids 1 and 2 are in cells of one cell block, id 1 in the cell that comes last in the grouped order, and the faces
   // they read are all in that block. The X faces with x at or above 0.5 m are unsolved and have no solved source within
-  // 4 cell widths, and no solid is near.
+  // 4 cell widths, and no solid is near. The Y and Z faces stay solved: the fill of an X face reads X faces only, so
+  // this is the same as unsolving every axis there.
   const std::array<Vec3, 2> positions = {
       Vec3{.x = 1.072, .y = 0.633, .z = 0.627},
       Vec3{.x = 0.972, .y = 0.572, .z = 0.568},
@@ -1248,8 +1364,10 @@ TEST(GridToParticles, SolvedParticleReadsNoSolvedSourceFace_IsFaceCannotBeFilled
   }
 }
 
-// The faces and cells with x below 0.5 m are solved: the spray at x = 1.072 m is more than 4 cell widths from every
-// solved face.
+// The X faces with x below 0.5 m are solved, the X faces at or above it are not, and the Y and Z faces stay solved
+// everywhere; only the cell of `solved_position` is solved. The fill of an X face takes its sources among X faces
+// alone, so the solved Y and Z faces change nothing and an X-only scene is equivalent to one with every axis
+// unsolved at x >= 0.5 m: the spray at x = 1.072 m is more than 4 cell widths from every solved X face.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(SaveGridAfterPressure, FarSprayFaceWithNoSolid_Succeeds) {
   const Vec3 solved_position = {.x = 0.234, .y = 0.246, .z = 0.238};
@@ -1478,9 +1596,19 @@ TEST(GridToParticles, AfterFailedSnapshot_IsWrongStageOrder) {
   ASSERT_FALSE(before_try_2.has_value());
   EXPECT_EQ(before_try_2.error().error, TransferError::kWrongStageOrder);
 
-  // Both in try 1 works. Before the forces with step try 0 does not, and the order comes before the set.
+  // Both in try 1 works. Both with step try 0 are equal and still do not work: no snapshot was saved.
   ASSERT_TRUE(ApplyBeforeForcesAgain(scene));
   ASSERT_TRUE(run_stage().has_value());
+  scene.scene_arrays.before_forces.step_try = 0;
+  scene.scene_arrays.after_pressure.step_try = 0;
+  const std::expected<GridToParticlesResult, TransferFailure> both_try_0 = run_stage();
+  ASSERT_FALSE(both_try_0.has_value());
+  EXPECT_EQ(both_try_0.error().error, TransferError::kWrongStageOrder);
+  scene.scene_arrays.before_forces.step_try = 1;
+  scene.scene_arrays.after_pressure.step_try = 1;
+  ASSERT_TRUE(run_stage().has_value());
+
+  // Before the forces with step try 0 does not work, and the order comes before the set.
   scene.scene_arrays.before_forces.step_try = 0;
   scene.scene_arrays.after_pressure.material_set = {.lowest_material_index = 1, .counted_material_count = 1};
   const std::expected<GridToParticlesResult, TransferFailure> not_valid = run_stage();
