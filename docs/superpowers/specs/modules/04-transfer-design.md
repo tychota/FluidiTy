@@ -451,35 +451,34 @@ transfer stages", which counts nothing for `RunOn::kCpu`; both are in 6. `BuildT
 `sets_without_solve <= material_set_count` and `ingredient_count` from 1 to 2^28.
 
 Contracts common to the four stages and `ComputeCellsFromParticles`. Inputs are read-only in their newest values
-(`BuildFieldsToRead` may copy committed values into the try's buffer, 4). Each call works on
-one material set: it reads only particles of counted materials (the grouping check is per try: a moved or marked
-particle of an uncounted material fails the call too), writes only that set's arrays, and records the
-set's `MaterialSetKey`; an input array of another set is `kWrongMaterialSet`. A bad `material_is_counted`
-(length other than `particles_try.material_count()`, an entry not 0 or 1, no 1) is `kBadInput`; as built, the
-snapshot stages read no try and check only the entries (a mask with trailing zeros names the same set). A failed stage sets
-`step_try` of its output to zero, so any later stage returns `kWrongStageOrder`; the committed state is never touched
-because the step works on a trial copy. The reported failure is the first in a fixed order: by pass (5.2), then by
-stable particle id or face index. Results are identical for the same input on the same processor and build, do not
-depend on how the grid is cut into block ranges, and do not depend on the other sets or on the order in which the sets
-are run. No floating-point total over ranges is computed here; the result counts are integers. "Identical" and "equal"
-for outputs mean every field equal, a double to the bit, compared as field words: the bytes of each field in declaration
-order, padding skipped (`SidesAtFace`, `SolidsAtFaces::side`, `GridSnapshot::side`, `FilledVelocity`, `GridAtParticle`
-and `TransferFailure` hold a `contact::PlateSide` or padding). `ToFieldWords` (in `testing/transfer_scenes.h`, one
-overload per type, as `particles::ToFieldWords`) produces them; digests of outputs are taken from the field words, never
-from the bytes of a struct. A stage writes every slot past a count with a fixed empty value, so every field of an output
-is defined and the words cover all slots: `SidesAtFace::side[k]` for `k >= count` is `{0, kNoPlate}`, and
-`GridSnapshot::filled[f][k]` for `k` at or past the number of sides reaching face `f` (all `k` for a face no particle
-reaches) is `{{0, kNoPlate}, 0.0, kNotNeeded}`. A material that does not carry an array has it null in `ParticleFields`:
-a null `plate_side` reads as `{0, kNoPlate}` for every particle of the material, a null `ingredient_fractions` as
-fraction 1. Every other array a stage reads (`position`, `velocity.for_next_step`, `fitted_velocity_change`, `mass`,
-`rest_volume`, `volume_ratio`, `flags`) is never null. `SolidsAtFaces::outside_solid` is never null either (Ruling 19):
-a shared formula given a null one fails `kInternalFault` (`ComputeParticleSums`, before any face is read); there is no
-"outside every solid" default. A null face `side` reads as `{0, kNoPlate}`, as a null `plate_side`. Every call that
-reads particle positions (`ParticlesToGrid`,
-`ComputeCellsFromParticles`, `GridToParticles`) first runs `CheckGrouping` with `GroupingSettings{}` and then checks the
-positions of counted materials finite, lowest id first (`CheckParticleInput`, 5.2 pass 1; `kBadInput` with the
-particle id), because `NaN > limit` is false in `CheckGrouping`. `SaveGridBeforeForces` and `SaveGridAfterPressure` read
-no particles.
+(`BuildFieldsToRead` may copy committed values into the try's buffer, 4). Each call works on one material set: it reads
+only particles of counted materials (the grouping check is per try: a moved or marked particle of an uncounted material
+fails the call too), writes only that set's arrays, and records the set's `MaterialSetKey`; an input array of another
+set is `kWrongMaterialSet`. A bad `material_is_counted` (length other than `particles_try.material_count()`, an entry
+not 0 or 1, no 1) is `kBadInput`; as built, the snapshot stages read no try and check only the entries (a mask with
+trailing zeros names the same set). A failed stage sets `step_try` of its output to zero, so any later stage returns
+`kWrongStageOrder`; the committed state is never touched because the step works on a trial copy. The reported failure is
+the first in a fixed order: by pass (5.2), then by stable particle id or face index. Results are identical for the same
+input on the same processor and build, do not depend on how the grid is cut into block ranges, and do not depend on the
+other sets or on the order in which the sets are run. No floating-point total over ranges is computed here; the result
+counts are integers. "Identical" and "equal" for outputs mean every field equal, a double to the bit, compared as field
+words: the bytes of each field in declaration order, padding skipped (`SidesAtFace`, `SolidsAtFaces::side`,
+`GridSnapshot::side`, `FilledVelocity`, `GridAtParticle` and `TransferFailure` hold a `contact::PlateSide` or padding).
+`ToFieldWords` (in `testing/transfer_scenes.h`, one overload per type, as `particles::ToFieldWords`) produces them;
+digests of outputs are taken from the field words, never from the bytes of a struct. A stage writes every slot past a
+count with a fixed empty value, so every field of an output is defined and the words cover all slots:
+`SidesAtFace::side[k]` for `k >= count` is `{0, kNoPlate}`, and `GridSnapshot::filled[f][k]` for `k` at or past the
+number of sides reaching face `f` (all `k` for a face no particle reaches) is `{{0, kNoPlate}, 0.0, kNotNeeded}`. A
+material that does not carry an array has it null in `ParticleFields`: a null `plate_side` reads as `{0, kNoPlate}` for
+every particle of the material, a null `ingredient_fractions` as fraction 1. Every other array a stage reads
+(`position`, `velocity.for_next_step`, `fitted_velocity_change`, `mass`, `rest_volume`, `volume_ratio`, `flags`) is
+never null. `SolidsAtFaces::outside_solid` is never null either (Ruling 19): a shared formula given a null one fails
+`kInternalFault` (`ComputeParticleSums`, before any face is read); there is no "outside every solid" default. A null
+face `side` reads as `{0, kNoPlate}`, as a null `plate_side`. Every call that reads particle positions
+(`ParticlesToGrid`, `ComputeCellsFromParticles`, `GridToParticles`) first runs `CheckGrouping` with `GroupingSettings{}`
+and then checks the positions of counted materials finite, lowest id first (`CheckParticleInput`, 5.2 pass 1;
+`kBadInput` with the particle id), because `NaN > limit` is false in `CheckGrouping`. `SaveGridBeforeForces` and
+`SaveGridAfterPressure` read no particles.
 
 As built (Tasks 11 to 26): before its first step each stage checks that its arrays, the buffers and the grid are on one
 processor and that the processor can run (`kRunOnCallFailed`). Step 1 then checks in a fixed order, the earlier check
