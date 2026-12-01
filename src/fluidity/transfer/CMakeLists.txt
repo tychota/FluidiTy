@@ -1,5 +1,6 @@
 fluidity_add_headers(
   cells_from_particles.h
+  face_sums.h
   face_value_types.h
   failure_mapping.h
   grid_at_particle.h
@@ -27,6 +28,11 @@ target_sources(
   PRIVATE material_set.cc transfer_arrays_cpu.cc transfer_buffers_cpu.cc transfer_memory_estimate.cc transfer_message.cc
 )
 
+fluidity_add_test(
+  face_sums_shared_gpu_compile_test
+  SOURCES face_sums.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
 fluidity_add_test(failure_mapping_test SOURCES failure_mapping.test.cc LABEL cpu)
 fluidity_add_test(linear_fit_test SOURCES linear_fit.test.cc LABEL cpu)
 fluidity_add_test(
@@ -95,3 +101,4 @@ fluidity_add_test(
 fluidity_add_test(
   face_visit_reference_test SOURCES testing/face_visit_reference.test.cc LABEL cpu LINKS fluidity_transfer_test_support
 )
+fluidity_add_test(face_sums_test SOURCES face_sums.test.cc LABEL cpu LINKS fluidity_transfer_test_support)

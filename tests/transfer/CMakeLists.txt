@@ -15,3 +15,15 @@ target_compile_definitions(
   PRIVATE
     FLUIDITY_LEAST_SQUARES_CASES_PATH="${CMAKE_CURRENT_SOURCE_DIR}/data/least_squares_cases.txt"
 )
+
+fluidity_add_test(
+  face_sums_against_visit_reference_functional_test
+  SOURCES
+  face_sums_against_visit_reference.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_transfer_test_support
+)
