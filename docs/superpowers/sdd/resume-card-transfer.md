@@ -43,6 +43,13 @@ header read on the device; C arrays; FilledVelocitiesAtFace; kFillRadiusTries + 
 
 ## Owner items open
 
+- From the final review (open, for the step module or a transfer follow-up): M6 a GridToParticles in a solved cell
+  can read `filled_from_solved` entries an earlier try wrote when this try saved with `was_solved` null (smallest fix:
+  SaveGridAfterPressure with null `was_solved` writes kNoSolvedSource over the range); M7 an empty side slot
+  `{0, kNoPlate}` matches a no-plate particle (fix: pass `sides_reaching` into ComputeGridAtParticle, an API change);
+  M9 duplicated helpers. First-GPU-run checks: in the final review (`final-review.md`, last section).
+- Too-long material mask reports its length (design silent; written down as built). GPU face-sum bound scales by
+  the array maximum (accepted).
 - ASK (Task 19 check I1): at a size step, step 4 of a fill misses other-axis sources design 5.4 uses (the face search
   is relative to its start; quarter starts of another level read the radius in the wrong widths). Recommendation: a
   grid face search around a given centre and size level (design 02 line), one search per other axis from the filled

@@ -455,7 +455,8 @@ Contracts common to the four stages and `ComputeCellsFromParticles`. Inputs are 
 one material set: it reads only particles of counted materials (the grouping check is per try: a moved or marked
 particle of an uncounted material fails the call too), writes only that set's arrays, and records the
 set's `MaterialSetKey`; an input array of another set is `kWrongMaterialSet`. A bad `material_is_counted`
-(length other than `particles_try.material_count()`, an entry not 0 or 1, no 1) is `kBadInput`. A failed stage sets
+(length other than `particles_try.material_count()`, an entry not 0 or 1, no 1) is `kBadInput`; as built, the
+snapshot stages read no try and check only the entries (a mask with trailing zeros names the same set). A failed stage sets
 `step_try` of its output to zero, so any later stage returns `kWrongStageOrder`; the committed state is never touched
 because the step works on a trial copy. The reported failure is the first in a fixed order: by pass (5.2), then by
 stable particle id or face index. Results are identical for the same input on the same processor and build, do not
