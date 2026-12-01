@@ -1,0 +1,21 @@
+src/fluidity/transfer/fill_face.h
+  s_57b17a821364a4::t_c246820be398db 217,286,345
+src/fluidity/transfer/grid_snapshot.test.cc
+  s_57b17a821364a4::t_6fdd8668593b7c 486
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "de65eb7025fcde149de7c6985041e7827fd7e18d",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
