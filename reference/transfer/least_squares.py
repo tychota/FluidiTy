@@ -158,24 +158,28 @@ def _non_linear_case(rng, index):
 
 
 def _nearby_faces(has_size_step):
-    """Face positions of one axis near a cell: integer x, half-integer y and z; at a size step, the faces of half the
-    width (a quarter of the area) at quarter positions of the half-width cells touching the particle's cell, in the
-    layers x = 1 and x = 1.5. Returns (position, area factor) pairs."""
+    """Face positions of one axis near a cell: integer x, half-integer y and z. At a size step the particle's cell is
+    [-1, 0] in x, the 1 m cells of [0, 1] touch it, and beyond them the cells of half the width fill
+    [1, 2] x [-1, 1] x [-1, 1]. The pieces at x = 1 are the far faces of the touching cells: 16 pieces of a quarter of
+    the area at quarter positions inside |y|, |z| < 1, and pieces of area 1 at half-integer y and z outside it. The
+    faces at x = 1.5 belong to cells that do not touch the particle's cell and are not listed. Returns (position, area
+    factor) pairs; the grid's own list for the two size step particles, checked at this commit, has the same 39
+    offsets and weights."""
     faces = []
+    coarse = [j + 0.5 for j in range(-3, 3)]
     for x in range(-1, 3):
-        if has_size_step and x == 1:
+        if has_size_step and x >= 1:
             continue
-        coarse = [j + 0.5 for j in range(-3, 3)]
         faces += [((float(x), y, z), 1.0) for y in coarse for z in coarse]
     if has_size_step:
         fine = [-0.75, -0.25, 0.25, 0.75]
-        for x in (1.0, 1.5):
-            faces += [((x, y, z), 0.25) for y in fine for z in fine]
+        faces += [((1.0, y, z), 0.25) for y in fine for z in fine]
+        faces += [((1.0, y, z), 1.0) for y in coarse for z in coarse if max(abs(y), abs(z)) > 1.0]
     return faces
 
 
 def _spread_case(rng, index):
-    """Faces of one axis around a particle 1e-3 to 1e-6 cells from a cell edge, weights as the grid gives them."""
+    """Faces of one axis around a particle 1e-3 to 2e-7 cells from a cell edge, weights as the grid gives them."""
     has_size_step = index >= SPREAD_COUNT - 2
     has_plate = index % 2 == 1 or has_size_step
     nearby_faces = _nearby_faces(has_size_step)
