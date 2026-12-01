@@ -8,7 +8,9 @@
 #include "fluidity/base/axis.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/scalar_math.h"
+#include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
+#include "fluidity/grid/find_cell_at.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
@@ -194,9 +196,24 @@ std::expected<CountedParticles, TransferFailure> ReadCountedParticles(const Part
   return counted;
 }
 
+// For this file only: true when the cell that holds `position` is in a block of `inputs.blocks`, or when no cell holds
+// it (a position of no block is not a border particle).
+bool ComputeIsCellInRange(const ParticlesToGridInputs& inputs, const grid::GridTables& tables, Vec3 position) {
+  const grid::CellPlaceIndex cell = grid::FindCellAt(tables, position);
+  if (cell.value == grid::kNoIndex) {
+    return true;
+  }
+  const std::uint32_t cell_block = grid::ToCellBlockIndex(cell).value;
+  const bool is_at_or_after_first = cell_block >= inputs.blocks.first_block;
+  return is_at_or_after_first && cell_block - inputs.blocks.first_block < inputs.blocks.block_count;
+}
+
 // For this file only: step 2. For each counted particle and each axis, the sums of its same-side weights, written to
 // the buffers of `transfer_buffers` at (offset of the material + index of the particle) x 3 + axis; and the offset of
-// every material. Reports the failing particle with the lowest id over all counted materials.
+// every material. Reports the failing particle with the lowest id over the counted particles whose cell is in a block
+// of `inputs.blocks`. A loaded particle of a border block that fails is not reported: no face of the range uses its
+// sums, and they may differ from the whole grid's there, because the piece need not hold every face they read. The
+// batch whose range holds the particle reports it, so the outcome is that of one piece.
 std::expected<void, TransferFailure> ComputeAllParticleSums(
     const ParticlesToGridInputs& inputs,
     const CountedParticles& counted,
@@ -228,7 +245,9 @@ std::expected<void, TransferFailure> ComputeAllParticleSums(
       }
       const std::uint64_t particle_id = fields.id[particle];
       const bool is_lowest_failure = !has_failure || particle_id < lowest_failure.particle_id;
-      if (error != TransferError::kNone && is_lowest_failure) {
+      const bool is_reported_failure = error != TransferError::kNone && is_lowest_failure
+          && ComputeIsCellInRange(inputs, tables, fields.position[particle]);
+      if (is_reported_failure) {
         has_failure = true;
         lowest_failure = {.error = error, .particle_id = particle_id, .axis = failing_axis};
       }
