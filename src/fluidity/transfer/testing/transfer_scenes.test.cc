@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <span>
 #include <utility>
@@ -31,6 +33,7 @@
 #include "fluidity/particles/testing/particles_support.h"
 #include "fluidity/transfer/cells_from_particles.h"
 #include "fluidity/transfer/face_value_types.h"
+#include "fluidity/transfer/grid_at_particle.h"
 #include "fluidity/transfer/grid_from_particles.h"
 #include "fluidity/transfer/grid_snapshot.h"
 #include "fluidity/transfer/material_set.h"
@@ -947,6 +950,341 @@ TEST(BuildGridFromParticlesByFunction, PlateAtX_OutsideFacesCarryFunctionValueWi
   EXPECT_EQ(hand_made->grid_from_particles.step_try, 1U);
   EXPECT_EQ(hand_made->grid_from_particles.grid_version.value, uniform->grid.version().value);
   EXPECT_EQ(ComputeWrongHandMadeFaceCount(uniform->grid, hand_made->grid_from_particles), 0);
+}
+
+// A value of type `Value` whose padding bytes start as `padding`, then `fill` sets its fields. Nothing writes the
+// padding after that, so two calls with different `padding` differ in padding only.
+template <typename Value, typename Fill>
+std::vector<std::uint64_t> ToWordsWithPadding(std::byte padding, const Fill& fill) {
+  alignas(Value) std::array<std::byte, sizeof(Value)> object_bytes{};
+  object_bytes.fill(padding);
+  Value& value = *new (object_bytes.data()) Value;
+  fill(value);
+  return ToFieldWords(value);
+}
+
+constexpr contact::PlateSide kAlongSide = {.plate_id = kPlateId, .side = SolidSide::kAlongNormal};
+constexpr contact::PlateSide kAgainstSide = {.plate_id = kPlateId, .side = SolidSide::kAgainstNormal};
+constexpr std::byte kZeroBytes{0x00};
+constexpr std::byte kOnesBytes{0xFF};
+
+void ApplyGridAtParticleValues(GridAtParticle& value) {
+  value.grid_velocity_at_particle = {.x = 1.5, .y = -2.5, .z = 0.25};
+  value.own_motion = {.x = 0.125, .y = 0.0, .z = -0.0};
+  value.fitted_velocity_change = {.xx = 1, .xy = 2, .xz = 3, .yx = 4, .yy = 5, .yz = 6, .zx = 7, .zy = 8, .zz = 9};
+  value.exact_velocity_change =
+      {.xx = -1, .xy = -2, .xz = -3, .yx = -4, .yy = -5, .yz = -6, .zx = -7, .zy = -8, .zz = -9};
+  value.grid_only_reason = GridOnlyReason::kSpreadNotInvertible;
+  value.carries_fitted_change = true;
+}
+
+void ApplySidesAtFaceValues(SidesAtFace& value) {
+  value.side[0] = kAlongSide;
+  value.side[1] = kAgainstSide;
+  value.count = 2;
+}
+
+void ApplyFilledVelocityValues(FilledVelocity& value) {
+  value.side = kAgainstSide;
+  value.velocity = -0.75;
+  value.kind = FillKind::kFitted;
+}
+
+void ApplyTransferFailureValues(TransferFailure& value) {
+  value.error = TransferError::kFaceCannotBeFilled;
+  value.particle_id = 41;
+  value.face = {.value = 1234};
+  value.axis = Axis::kZ;
+  value.magnitude = 0.5;
+}
+
+TEST(ToFieldWords, PaddingDiffers_FieldsEqual) {
+  const auto particle_zero = ToWordsWithPadding<GridAtParticle>(kZeroBytes, ApplyGridAtParticleValues);
+  const auto particle_ones = ToWordsWithPadding<GridAtParticle>(kOnesBytes, ApplyGridAtParticleValues);
+  EXPECT_EQ(particle_zero.size(), 26U);
+  EXPECT_EQ(particle_zero, particle_ones);
+
+  const auto sides_zero = ToWordsWithPadding<SidesAtFace>(kZeroBytes, ApplySidesAtFaceValues);
+  const auto sides_ones = ToWordsWithPadding<SidesAtFace>(kOnesBytes, ApplySidesAtFaceValues);
+  EXPECT_EQ(sides_zero.size(), 5U);
+  EXPECT_EQ(sides_zero, sides_ones);
+
+  const auto filled_zero = ToWordsWithPadding<FilledVelocity>(kZeroBytes, ApplyFilledVelocityValues);
+  const auto filled_ones = ToWordsWithPadding<FilledVelocity>(kOnesBytes, ApplyFilledVelocityValues);
+  EXPECT_EQ(filled_zero.size(), 4U);
+  EXPECT_EQ(filled_zero, filled_ones);
+
+  const auto failure_zero = ToWordsWithPadding<TransferFailure>(kZeroBytes, ApplyTransferFailureValues);
+  const auto failure_ones = ToWordsWithPadding<TransferFailure>(kOnesBytes, ApplyTransferFailureValues);
+  EXPECT_EQ(failure_zero.size(), 5U);
+  EXPECT_EQ(failure_zero, failure_ones);
+
+  // The words hold the fields: the side of kAgainstNormal is -1 widened to 64 bits.
+  const std::vector<std::uint64_t> expected_filled = {
+      kPlateId,
+      ~std::uint64_t{0},
+      std::bit_cast<std::uint64_t>(-0.75),
+      static_cast<std::uint64_t>(FillKind::kFitted),
+  };
+  EXPECT_EQ(filled_zero, expected_filled);
+}
+
+TEST(ToFieldWords, OneChangedField_DifferentWords) {
+  const auto base_particle = ToWordsWithPadding<GridAtParticle>(kZeroBytes, ApplyGridAtParticleValues);
+  const auto changed_particle = ToWordsWithPadding<GridAtParticle>(kZeroBytes, [](GridAtParticle& value) {
+    ApplyGridAtParticleValues(value);
+    value.exact_velocity_change.zz = std::nextafter(-9.0, 0.0);
+  });
+  EXPECT_NE(base_particle, changed_particle);
+
+  // A zero and a negative zero are different bits, so they are different words.
+  const auto negative_zero = ToWordsWithPadding<GridAtParticle>(kZeroBytes, [](GridAtParticle& value) {
+    ApplyGridAtParticleValues(value);
+    value.own_motion.y = -0.0;
+  });
+  EXPECT_NE(base_particle, negative_zero);
+
+  const auto base_failure = ToWordsWithPadding<TransferFailure>(kZeroBytes, ApplyTransferFailureValues);
+  const auto changed_failure = ToWordsWithPadding<TransferFailure>(kZeroBytes, [](TransferFailure& value) {
+    ApplyTransferFailureValues(value);
+    value.axis = Axis::kY;
+  });
+  EXPECT_NE(base_failure, changed_failure);
+}
+
+void ApplyOneSideCountedValues(SidesAtFace& value) {
+  value.side[0] = kAlongSide;
+  value.side[1] = {.plate_id = 0, .side = SolidSide::kNoPlate};
+  value.count = 1;
+}
+
+TEST(ToFieldWords, EmptyEntryPastCount_PaddingDiffers_WordsEqual) {
+  const auto first = ToWordsWithPadding<SidesAtFace>(kZeroBytes, ApplyOneSideCountedValues);
+  const auto second = ToWordsWithPadding<SidesAtFace>(kOnesBytes, ApplyOneSideCountedValues);
+  EXPECT_EQ(first, second);
+}
+
+TEST(ToFieldWords, StaleEntryPastCount_DifferentWords) {
+  const auto empty_entry = ToWordsWithPadding<SidesAtFace>(kZeroBytes, ApplyOneSideCountedValues);
+  const auto stale_entry = ToWordsWithPadding<SidesAtFace>(kZeroBytes, [](SidesAtFace& value) {
+    ApplyOneSideCountedValues(value);
+    value.side[1] = kAgainstSide;
+  });
+  EXPECT_NE(empty_entry, stale_entry);
+}
+
+// The faces of block 0 of `staggered_grid` that hold a face piece and a place that holds none, when there is one.
+struct PlacesOfBlockZero {
+  std::size_t piece_place = 0;
+  std::size_t non_piece_place = 0;
+  bool has_non_piece = false;
+};
+
+PlacesOfBlockZero FindPlacesOfBlockZero(const grid::StaggeredGrid& staggered_grid) {
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  PlacesOfBlockZero found;
+  bool has_piece = false;
+  for (std::size_t place = 0; place < static_cast<std::size_t>(grid::kFacePlacesPerBlock); ++place) {
+    const bool is_piece = tables.face_piece_kinds[place] != grid::FacePieceKind::kNotAPiece;
+    if (is_piece && !has_piece) {
+      found.piece_place = place;
+      has_piece = true;
+    }
+    if (!is_piece && !found.has_non_piece) {
+      found.non_piece_place = place;
+      found.has_non_piece = true;
+    }
+  }
+  return found;
+}
+
+std::vector<FilledVelocitiesAtFace> ReadFilled(const GridSnapshot& grid_snapshot) {
+  std::vector<FilledVelocitiesAtFace> filled(
+      std::size_t{grid_snapshot.filled.block_count()} * grid::kFacePlacesPerBlock
+  );
+  const auto read = grid::ReadValues<FilledVelocitiesAtFace, grid::kFacePlacesPerBlock>(grid_snapshot.filled, filled);
+  EXPECT_TRUE(read.has_value());
+  return filled;
+}
+
+// A before-forces snapshot on the uniform grid whose `filled` entries are all empty except the first side of one face
+// piece, with the places of block 0 that the tests change.
+struct SnapshotCase {
+  grid::TestGrid uniform;
+  EmptyScene scene;
+  PlacesOfBlockZero places;
+  std::vector<FilledVelocitiesAtFace> filled;
+};
+
+void WriteFilled(SnapshotCase& snapshot_case, const std::vector<FilledVelocitiesAtFace>& values) {
+  const auto written = grid::WriteValues<FilledVelocitiesAtFace, grid::kFacePlacesPerBlock>(
+      values,
+      &snapshot_case.scene.scene_arrays.before_forces.filled
+  );
+  ASSERT_TRUE(written.has_value());
+}
+
+std::vector<std::uint64_t> ComputeWordsOfBlockZero(const SnapshotCase& snapshot_case) {
+  return ToFieldWords(
+      snapshot_case.uniform.grid,
+      {.first_block = 0, .block_count = 1},
+      snapshot_case.scene.scene_arrays.before_forces
+  );
+}
+
+std::optional<SnapshotCase> BuildSnapshotCase() {
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  if (!uniform.has_value()) {
+    return std::nullopt;
+  }
+  auto scene = BuildEmptyScene(uniform->grid, 3, FilledFromSolved::kNotKept);
+  if (!scene.has_value()) {
+    return std::nullopt;
+  }
+  const PlacesOfBlockZero places = FindPlacesOfBlockZero(uniform->grid);
+  std::vector<FilledVelocitiesAtFace> filled = ReadFilled(scene->scene_arrays.before_forces);
+  for (FilledVelocitiesAtFace& entry : filled) {
+    entry.at_side[0] = FilledVelocity{};
+    entry.at_side[1] = FilledVelocity{};
+  }
+  filled[places.piece_place].at_side[0] = {.side = kAlongSide, .velocity = 2.0, .kind = FillKind::kFitted};
+  SnapshotCase snapshot_case{
+      .uniform = std::move(*uniform),
+      .scene = std::move(*scene),
+      .places = places,
+      .filled = std::move(filled),
+  };
+  WriteFilled(snapshot_case, snapshot_case.filled);
+  return snapshot_case;
+}
+
+TEST(ToFieldWords, SnapshotEntryPastSideCountChanged_DifferentWords) {
+  auto snapshot_case = BuildSnapshotCase();
+  ASSERT_TRUE(snapshot_case.has_value());
+  ASSERT_TRUE(snapshot_case->places.has_non_piece);
+  const std::vector<std::uint64_t> base_words = ComputeWordsOfBlockZero(*snapshot_case);
+  ASSERT_FALSE(base_words.empty());
+  EXPECT_EQ(ComputeWordsOfBlockZero(*snapshot_case), base_words);
+
+  std::vector<FilledVelocitiesAtFace> stale = snapshot_case->filled;
+  stale[snapshot_case->places.piece_place].at_side[1].velocity = 1.0;
+  WriteFilled(*snapshot_case, stale);
+  EXPECT_NE(ComputeWordsOfBlockZero(*snapshot_case), base_words);
+}
+
+TEST(ToFieldWords, SnapshotNonPieceChanged_SameWords) {
+  auto snapshot_case = BuildSnapshotCase();
+  ASSERT_TRUE(snapshot_case.has_value());
+  ASSERT_TRUE(snapshot_case->places.has_non_piece);
+  const std::vector<std::uint64_t> base_words = ComputeWordsOfBlockZero(*snapshot_case);
+  ASSERT_FALSE(base_words.empty());
+
+  std::vector<FilledVelocitiesAtFace> beside = snapshot_case->filled;
+  beside[snapshot_case->places.non_piece_place].at_side[0].velocity = 5.0;
+  WriteFilled(*snapshot_case, beside);
+  EXPECT_EQ(ComputeWordsOfBlockZero(*snapshot_case), base_words);
+}
+
+TEST(ToFieldWords, SnapshotRangePastTheGrid_GivesNoWords) {
+  auto snapshot_case = BuildSnapshotCase();
+  ASSERT_TRUE(snapshot_case.has_value());
+  const grid::CellBlockRange past_end = {.first_block = ComputeBlockCount(snapshot_case->uniform), .block_count = 1};
+  EXPECT_TRUE(
+      ToFieldWords(snapshot_case->uniform.grid, past_end, snapshot_case->scene.scene_arrays.before_forces).empty()
+  );
+}
+
+// The number of face places of the blocks of `block_range` that hold a face piece.
+std::size_t ComputeFacePieceCount(const grid::StaggeredGrid& staggered_grid, grid::CellBlockRange block_range) {
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  const std::size_t first_place = std::size_t{block_range.first_block} * grid::kFacePlacesPerBlock;
+  const std::size_t end_place = first_place + (std::size_t{block_range.block_count} * grid::kFacePlacesPerBlock);
+  std::size_t piece_count = 0;
+  for (std::size_t place = first_place; place < end_place; ++place) {
+    piece_count += tables.face_piece_kinds[place] != grid::FacePieceKind::kNotAPiece ? 1 : 0;
+  }
+  return piece_count;
+}
+
+constexpr grid::CellBlockRange kBlockZero = {.first_block = 0, .block_count = 1};
+
+// The uniform grid and an empty scene whose solids_at_start holds a plate at x = 0.6 m.
+struct SolidScene {
+  grid::TestGrid uniform;
+  EmptyScene scene;
+};
+
+std::optional<SolidScene> BuildSolidScene() {
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  if (!uniform.has_value()) {
+    return std::nullopt;
+  }
+  auto scene = BuildEmptyScene(uniform->grid, 3, FilledFromSolved::kNotKept);
+  if (!scene.has_value()) {
+    return std::nullopt;
+  }
+  const std::array<contact::Solid, 1> solids = {PlateAtX(0.6)};
+  if (!ApplySolidsAtFaces(scene->scene_arrays.solids_at_start, uniform->grid, solids, 0.0).has_value()) {
+    return std::nullopt;
+  }
+  return SolidScene{.uniform = std::move(*uniform), .scene = std::move(*scene)};
+}
+
+// Per face piece: outside_solid 1 word, side 2, the sample 1 + 1 + 2 + 3 + 3 + 1 = 11; then time and grid version.
+TEST(ToFieldWords, SolidsAtFaces_WordCountFollowsTheRange) {
+  auto solid_scene = BuildSolidScene();
+  ASSERT_TRUE(solid_scene.has_value());
+  const grid::StaggeredGrid& staggered_grid = solid_scene->uniform.grid;
+  const SolidsAtFaces& solids_at_faces = solid_scene->scene.scene_arrays.solids_at_start;
+  const grid::CellBlockRange all_blocks = {.first_block = 0, .block_count = ComputeBlockCount(solid_scene->uniform)};
+  EXPECT_EQ(
+      ToFieldWords(staggered_grid, kBlockZero, solids_at_faces).size(),
+      (ComputeFacePieceCount(staggered_grid, kBlockZero) * 14) + 2
+  );
+  EXPECT_EQ(
+      ToFieldWords(staggered_grid, all_blocks, solids_at_faces).size(),
+      (ComputeFacePieceCount(staggered_grid, all_blocks) * 14) + 2
+  );
+}
+
+// Per cell place: mass, rest volume, current volume and 3 ingredient volumes; then count, key (2), version, try.
+TEST(ToFieldWords, CellsFromParticles_WordCountFollowsTheRange) {
+  auto solid_scene = BuildSolidScene();
+  ASSERT_TRUE(solid_scene.has_value());
+  const grid::StaggeredGrid& staggered_grid = solid_scene->uniform.grid;
+  const CellsFromParticles& cells = solid_scene->scene.scene_arrays.cells_from_particles;
+  const std::size_t block_count = ComputeBlockCount(solid_scene->uniform);
+  EXPECT_EQ(ToFieldWords(staggered_grid, kBlockZero, cells).size(), (64 * 6) + 5);
+  EXPECT_EQ(
+      ToFieldWords(staggered_grid, {.first_block = 0, .block_count = ComputeBlockCount(solid_scene->uniform)}, cells)
+          .size(),
+      (block_count * 64 * 6) + 5
+  );
+}
+
+// Per face piece: 5 doubles, kind, 5 words of sides; then key (2), version, try.
+TEST(ToFieldWords, GridFromParticles_WordCountFollowsTheRange) {
+  auto solid_scene = BuildSolidScene();
+  ASSERT_TRUE(solid_scene.has_value());
+  const grid::StaggeredGrid& staggered_grid = solid_scene->uniform.grid;
+  const GridFromParticles& from_particles = solid_scene->scene.scene_arrays.grid_from_particles;
+  EXPECT_EQ(
+      ToFieldWords(staggered_grid, kBlockZero, from_particles).size(),
+      (ComputeFacePieceCount(staggered_grid, kBlockZero) * 11) + 4
+  );
+}
+
+// Per face piece: velocity, kind, is_source, side (2), outside_solid, 2 filled entries of 4 words; time first, then
+// key (2), version, try. filled_from_solved is not kept, so it adds nothing.
+TEST(ToFieldWords, GridSnapshot_WordCountFollowsTheRange) {
+  auto solid_scene = BuildSolidScene();
+  ASSERT_TRUE(solid_scene.has_value());
+  const grid::StaggeredGrid& staggered_grid = solid_scene->uniform.grid;
+  const GridSnapshot& snapshot = solid_scene->scene.scene_arrays.before_forces;
+  EXPECT_EQ(
+      ToFieldWords(staggered_grid, kBlockZero, snapshot).size(),
+      (ComputeFacePieceCount(staggered_grid, kBlockZero) * 14) + 5
+  );
 }
 
 }  // namespace

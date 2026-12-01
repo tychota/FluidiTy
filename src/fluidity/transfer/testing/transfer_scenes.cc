@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -37,6 +38,7 @@
 #include "fluidity/transfer/cells_from_particles.h"
 #include "fluidity/transfer/face_value_types.h"
 #include "fluidity/transfer/failure_mapping.h"
+#include "fluidity/transfer/grid_at_particle.h"
 #include "fluidity/transfer/grid_from_particles.h"
 #include "fluidity/transfer/grid_snapshot.h"
 #include "fluidity/transfer/material_set.h"
@@ -877,6 +879,282 @@ std::expected<GridFromParticlesWithMemory, TransferFailure> BuildGridFromParticl
       .run_memory = std::move(owned_memory),
       .grid_from_particles = std::move(grid_from_particles),
   };
+}
+
+namespace {
+
+// The words below follow ToFieldWords in transfer_scenes.h. Each helper appends the words of one value to `words`.
+
+void ApplyDoubleWords(double value, std::vector<std::uint64_t>& words) {
+  words.push_back(std::bit_cast<std::uint64_t>(value));
+}
+
+void ApplyVec3Words(const Vec3& value, std::vector<std::uint64_t>& words) {
+  ApplyDoubleWords(value.x, words);
+  ApplyDoubleWords(value.y, words);
+  ApplyDoubleWords(value.z, words);
+}
+
+void ApplyMat3Words(const Mat3& value, std::vector<std::uint64_t>& words) {
+  for (const double entry :
+       {value.xx, value.xy, value.xz, value.yx, value.yy, value.yz, value.zx, value.zy, value.zz}) {
+    ApplyDoubleWords(entry, words);
+  }
+}
+
+// The side is widened as a signed value, so kAgainstNormal (-1) is the same 64 bits on every compiler.
+void ApplyPlateSideWords(const contact::PlateSide& plate_side, std::vector<std::uint64_t>& words) {
+  words.push_back(plate_side.plate_id);
+  words.push_back(static_cast<std::uint64_t>(static_cast<std::int64_t>(plate_side.side)));
+}
+
+void ApplyFilledVelocityWords(const FilledVelocity& filled_velocity, std::vector<std::uint64_t>& words) {
+  ApplyPlateSideWords(filled_velocity.side, words);
+  ApplyDoubleWords(filled_velocity.velocity, words);
+  words.push_back(static_cast<std::uint64_t>(filled_velocity.kind));
+}
+
+void ApplySidesAtFaceWords(const SidesAtFace& sides_at_face, std::vector<std::uint64_t>& words) {
+  for (const contact::PlateSide& plate_side : sides_at_face.side) {
+    ApplyPlateSideWords(plate_side, words);
+  }
+  words.push_back(sides_at_face.count);
+}
+
+void ApplyFilledVelocitiesAtFaceWords(const FilledVelocitiesAtFace& filled, std::vector<std::uint64_t>& words) {
+  for (const FilledVelocity& filled_velocity : filled.at_side) {
+    ApplyFilledVelocityWords(filled_velocity, words);
+  }
+}
+
+void ApplySolidVelocitySampleWords(const contact::SolidVelocitySample& sample, std::vector<std::uint64_t>& words) {
+  words.push_back(sample.has_solid ? 1U : 0U);
+  words.push_back(sample.solid_index);
+  ApplyPlateSideWords(sample.side, words);
+  ApplyVec3Words(sample.normal_out_of_solid, words);
+  ApplyVec3Words(sample.solid_velocity, words);
+  ApplyDoubleWords(sample.distance, words);
+}
+
+void ApplyMaterialSetKeyWords(const MaterialSetKey& key, std::vector<std::uint64_t>& words) {
+  words.push_back(key.lowest_material_index);
+  words.push_back(key.counted_material_count);
+}
+
+// Copies all the bound values of `values` to `cpu_values`. False when the values are bound to no grid or the copy
+// failed; `cpu_values` is then unspecified.
+template <typename Value, int kPlacesPerBlock>
+bool ReadAllValues(const grid::GridValues<Value, kPlacesPerBlock>& values, std::vector<Value>& cpu_values) {
+  cpu_values.clear();
+  cpu_values.resize(std::size_t{values.block_count()} * kPlacesPerBlock);
+  return grid::ReadValues<Value, kPlacesPerBlock>(values, cpu_values).has_value();
+}
+
+// The face places of the blocks of `block_range` that hold a face piece, in index order. Empty with `is_in_grid`
+// false when the range reaches past the grid's blocks.
+struct FacePlacesOfRange {
+  bool is_in_grid = false;
+  std::vector<std::size_t> places;
+};
+
+FacePlacesOfRange FindFacePlacesOfRange(const grid::StaggeredGrid& staggered_grid, grid::CellBlockRange block_range) {
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  FacePlacesOfRange found;
+  const std::uint64_t end_block = std::uint64_t{block_range.first_block} + block_range.block_count;
+  if (end_block > tables.block_count) {
+    return found;
+  }
+  found.is_in_grid = true;
+  const std::size_t first_place = std::size_t{block_range.first_block} * kFacePlaces;
+  const std::size_t end_place = static_cast<std::size_t>(end_block) * kFacePlaces;
+  for (std::size_t place = first_place; place < end_place; ++place) {
+    if (tables.face_piece_kinds[place] != grid::FacePieceKind::kNotAPiece) {
+      found.places.push_back(place);
+    }
+  }
+  return found;
+}
+
+}  // namespace
+
+std::vector<std::uint64_t> ToFieldWords(const SidesAtFace& sides_at_face) {
+  std::vector<std::uint64_t> words;
+  ApplySidesAtFaceWords(sides_at_face, words);
+  return words;
+}
+
+std::vector<std::uint64_t> ToFieldWords(const FilledVelocity& filled_velocity) {
+  std::vector<std::uint64_t> words;
+  ApplyFilledVelocityWords(filled_velocity, words);
+  return words;
+}
+
+std::vector<std::uint64_t> ToFieldWords(const TransferFailure& transfer_failure) {
+  std::vector<std::uint64_t> words;
+  words.push_back(static_cast<std::uint64_t>(transfer_failure.error));
+  words.push_back(transfer_failure.particle_id);
+  words.push_back(transfer_failure.face.value);
+  words.push_back(static_cast<std::uint64_t>(transfer_failure.axis));
+  ApplyDoubleWords(transfer_failure.magnitude, words);
+  return words;
+}
+
+std::vector<std::uint64_t> ToFieldWords(const GridAtParticle& grid_at_particle) {
+  std::vector<std::uint64_t> words;
+  ApplyVec3Words(grid_at_particle.grid_velocity_at_particle, words);
+  ApplyVec3Words(grid_at_particle.own_motion, words);
+  ApplyMat3Words(grid_at_particle.fitted_velocity_change, words);
+  ApplyMat3Words(grid_at_particle.exact_velocity_change, words);
+  words.push_back(static_cast<std::uint64_t>(grid_at_particle.grid_only_reason));
+  words.push_back(grid_at_particle.carries_fitted_change ? 1U : 0U);
+  return words;
+}
+
+std::vector<std::uint64_t> ToFieldWords(
+    const grid::StaggeredGrid& staggered_grid,
+    grid::CellBlockRange block_range,
+    const GridFromParticles& grid_from_particles
+) {
+  const FacePlacesOfRange found = FindFacePlacesOfRange(staggered_grid, block_range);
+  std::vector<double> mass;
+  std::vector<double> momentum;
+  std::vector<double> force;
+  std::vector<double> weight_sum;
+  std::vector<double> velocity;
+  std::vector<FaceValueKind> value_kind;
+  std::vector<SidesAtFace> sides_reaching;
+  const bool is_read = found.is_in_grid && ReadAllValues(grid_from_particles.mass, mass)
+      && ReadAllValues(grid_from_particles.momentum, momentum) && ReadAllValues(grid_from_particles.force, force)
+      && ReadAllValues(grid_from_particles.weight_sum, weight_sum)
+      && ReadAllValues(grid_from_particles.velocity, velocity)
+      && ReadAllValues(grid_from_particles.value_kind, value_kind)
+      && ReadAllValues(grid_from_particles.sides_reaching, sides_reaching);
+  std::vector<std::uint64_t> words;
+  if (!is_read) {
+    return words;
+  }
+  for (const std::size_t place : found.places) {
+    ApplyDoubleWords(mass[place], words);
+    ApplyDoubleWords(momentum[place], words);
+    ApplyDoubleWords(force[place], words);
+    ApplyDoubleWords(weight_sum[place], words);
+    ApplyDoubleWords(velocity[place], words);
+    words.push_back(static_cast<std::uint64_t>(value_kind[place]));
+    ApplySidesAtFaceWords(sides_reaching[place], words);
+  }
+  ApplyMaterialSetKeyWords(grid_from_particles.material_set, words);
+  words.push_back(grid_from_particles.grid_version.value);
+  words.push_back(grid_from_particles.step_try);
+  return words;
+}
+
+std::vector<std::uint64_t> ToFieldWords(
+    const grid::StaggeredGrid& staggered_grid,
+    grid::CellBlockRange block_range,
+    const GridSnapshot& grid_snapshot
+) {
+  const FacePlacesOfRange found = FindFacePlacesOfRange(staggered_grid, block_range);
+  std::vector<double> velocity;
+  std::vector<FaceValueKind> value_kind;
+  std::vector<std::uint8_t> is_source;
+  std::vector<contact::PlateSide> side;
+  std::vector<std::uint8_t> outside_solid;
+  std::vector<FilledVelocitiesAtFace> filled;
+  std::vector<FilledVelocitiesAtFace> filled_from_solved;
+  const bool has_filled_from_solved = grid_snapshot.filled_from_solved.grid_version().value != 0;
+  bool is_read = found.is_in_grid && ReadAllValues(grid_snapshot.velocity, velocity)
+      && ReadAllValues(grid_snapshot.value_kind, value_kind) && ReadAllValues(grid_snapshot.is_source, is_source)
+      && ReadAllValues(grid_snapshot.side, side) && ReadAllValues(grid_snapshot.outside_solid, outside_solid)
+      && ReadAllValues(grid_snapshot.filled, filled);
+  if (is_read && has_filled_from_solved) {
+    is_read = ReadAllValues(grid_snapshot.filled_from_solved, filled_from_solved);
+  }
+  std::vector<std::uint64_t> words;
+  if (!is_read) {
+    return words;
+  }
+  words.push_back(static_cast<std::uint64_t>(grid_snapshot.time));
+  for (const std::size_t place : found.places) {
+    ApplyDoubleWords(velocity[place], words);
+    words.push_back(static_cast<std::uint64_t>(value_kind[place]));
+    words.push_back(is_source[place]);
+    ApplyPlateSideWords(side[place], words);
+    words.push_back(outside_solid[place]);
+    ApplyFilledVelocitiesAtFaceWords(filled[place], words);
+    if (has_filled_from_solved) {
+      ApplyFilledVelocitiesAtFaceWords(filled_from_solved[place], words);
+    }
+  }
+  ApplyMaterialSetKeyWords(grid_snapshot.material_set, words);
+  words.push_back(grid_snapshot.grid_version.value);
+  words.push_back(grid_snapshot.step_try);
+  return words;
+}
+
+std::vector<std::uint64_t> ToFieldWords(
+    const grid::StaggeredGrid& staggered_grid,
+    grid::CellBlockRange block_range,
+    const CellsFromParticles& cells_from_particles
+) {
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  const std::uint64_t end_block = std::uint64_t{block_range.first_block} + block_range.block_count;
+  std::vector<std::uint64_t> words;
+  if (end_block > tables.block_count) {
+    return words;
+  }
+  constexpr auto kCellPlaces = static_cast<std::size_t>(grid::kCellPlacesPerBlock);
+  const std::size_t ingredient_count{cells_from_particles.ingredient_count};
+  std::vector<double> mass;
+  std::vector<double> rest_volume;
+  std::vector<double> current_volume;
+  std::vector<double> ingredient_volume(cells_from_particles.ingredient_volume.size());
+  const bool is_read = ReadAllValues(cells_from_particles.mass, mass)
+      && ReadAllValues(cells_from_particles.rest_volume, rest_volume)
+      && ReadAllValues(cells_from_particles.current_volume, current_volume)
+      && ReadBuffer(cells_from_particles.ingredient_volume, std::span<double>(ingredient_volume)).has_value();
+  const std::size_t first_place = std::size_t{block_range.first_block} * kCellPlaces;
+  const std::size_t end_place = static_cast<std::size_t>(end_block) * kCellPlaces;
+  if (!is_read || end_place * ingredient_count > ingredient_volume.size()) {
+    return words;
+  }
+  for (std::size_t place = first_place; place < end_place; ++place) {
+    ApplyDoubleWords(mass[place], words);
+    ApplyDoubleWords(rest_volume[place], words);
+    ApplyDoubleWords(current_volume[place], words);
+    for (std::size_t ingredient = 0; ingredient < ingredient_count; ++ingredient) {
+      ApplyDoubleWords(ingredient_volume[(place * ingredient_count) + ingredient], words);
+    }
+  }
+  words.push_back(cells_from_particles.ingredient_count);
+  ApplyMaterialSetKeyWords(cells_from_particles.material_set, words);
+  words.push_back(cells_from_particles.grid_version.value);
+  words.push_back(cells_from_particles.step_try);
+  return words;
+}
+
+std::vector<std::uint64_t> ToFieldWords(
+    const grid::StaggeredGrid& staggered_grid,
+    grid::CellBlockRange block_range,
+    const SolidsAtFaces& solids_at_faces
+) {
+  const FacePlacesOfRange found = FindFacePlacesOfRange(staggered_grid, block_range);
+  std::vector<std::uint8_t> outside_solid;
+  std::vector<contact::PlateSide> side;
+  std::vector<contact::SolidVelocitySample> solid_velocity;
+  const bool is_read = found.is_in_grid && ReadAllValues(solids_at_faces.outside_solid, outside_solid)
+      && ReadAllValues(solids_at_faces.side, side) && ReadAllValues(solids_at_faces.solid_velocity, solid_velocity);
+  std::vector<std::uint64_t> words;
+  if (!is_read) {
+    return words;
+  }
+  for (const std::size_t place : found.places) {
+    words.push_back(outside_solid[place]);
+    ApplyPlateSideWords(side[place], words);
+    ApplySolidVelocitySampleWords(solid_velocity[place], words);
+  }
+  ApplyDoubleWords(solids_at_faces.time, words);
+  words.push_back(solids_at_faces.grid_version.value);
+  return words;
 }
 
 }  // namespace fluidity::transfer

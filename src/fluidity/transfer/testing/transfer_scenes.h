@@ -21,7 +21,7 @@
 //          ObliqueFloor, ApplySolidsAtFaces, ApplySolidsAtFacesByFunction, ParticleSpec, SceneMaterialKind,
 //          kMixtureIngredientCount, BuildSceneMaterials, SceneParticles, BuildSceneParticles, ApplyVelocityToParticle,
 //          ApplyPositionToParticle, BuildCloud, SceneArrays, BuildSceneArrays, GridFromParticlesWithMemory,
-//          BuildGridFromParticlesByFunction
+//          BuildGridFromParticlesByFunction, ToFieldWords
 // Uses:    CPU-only guard (base/cpu_only.h), Axis (base/axis.h), Mat3, Vec3, RunOn, RunMemory, StaggeredGrid,
 //          TestGrid, GridFailure, SizeLevel, ParticleSizeLevel, ParticleFields, MaterialParticlesSettings, Particles,
 //          ParticlesTry, ParticlesFailure, TestParticles, Solid, PlateSide, TransferBuffers, SolidsAtFaces,
@@ -56,6 +56,7 @@
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_error.h"
+#include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/particles/particle_fields.h"
@@ -64,6 +65,8 @@
 #include "fluidity/particles/particles_try.h"
 #include "fluidity/particles/testing/particles_support.h"
 #include "fluidity/transfer/cells_from_particles.h"
+#include "fluidity/transfer/face_value_types.h"
+#include "fluidity/transfer/grid_at_particle.h"
 #include "fluidity/transfer/grid_from_particles.h"
 #include "fluidity/transfer/grid_snapshot.h"
 #include "fluidity/transfer/material_set.h"
@@ -282,6 +285,60 @@ std::expected<GridFromParticlesWithMemory, TransferFailure> BuildGridFromParticl
     const SolidsAtFaces& solids,
     MaterialSetKey material_set,
     const std::function<double(Vec3 face_position, Axis axis)>& velocity_at_face
+);
+
+// The field words of an output: the bytes of each field in declaration order, as 64-bit words, with padding skipped.
+// Two outputs are identical exactly when their words are equal, a double to the bit. A digest of an output is taken
+// from these words, never from the bytes of a struct, because the padding bytes of a struct are not defined.
+//
+// Words: a double is its bit pattern; a PlateSide is two words, plate_id and then side as a signed value widened to
+//   64 bits; an enum or a flag is its value; a Vec3 is 3 words, a Mat3 is 9, from xx across the first line to zz.
+// Example: ToFieldWords(SidesAtFace) is {side[0].plate_id, side[0].side, side[1].plate_id, side[1].side, count}: 5
+//   words. Two values with the same fields and different padding give the same 5 words.
+// Overloads of one value, in declaration order of the fields:
+//   SidesAtFace          5 words: the two sides, then count. Both sides are read, so an entry past count must hold the
+//                        empty side {0, kNoPlate} for two equal outputs to give equal words.
+//   FilledVelocity       4 words: plate id and side, the bits of velocity, kind.
+//   TransferFailure      5 words: error, particle_id, face, axis, the bits of magnitude.
+//   GridAtParticle       26 words: the 24 double bit patterns of the four vectors and matrices, the reason, the flag.
+// Overloads of an array output, taking the grid and a CellBlockRange: the words of every face place of the blocks
+//   first_block..first_block + block_count - 1 in index order (for CellsFromParticles every cell place), each place's
+//   members in declaration order, then the members that do not belong to a place (time, material_set, grid_version,
+//   step_try) in declaration order. A face place that holds no face piece (kNotAPiece) is skipped. The arrays are read
+//   to the CPU first.
+//   GridFromParticles    per face piece: mass, momentum, force, weight_sum, velocity, value_kind, sides_reaching.
+//   GridSnapshot         time first; per face piece: velocity, value_kind, is_source, side, outside_solid, every entry
+//                        of filled (both sides), and, when filled_from_solved is bound to a grid, every entry of it.
+//   CellsFromParticles   per cell place: mass, rest_volume, current_volume, then its ingredient_count values of
+//                        ingredient_volume.
+//   SolidsAtFaces        per face piece: outside_solid, side, every field of solid_velocity.
+// Requires: for an array output, `staggered_grid` is on the CPU and the arrays are bound to it.
+// Fails: an array output gives an empty vector when the range reaches past the grid's blocks or a read of an array
+//   fails (kWrongGridVersion for an array bound to no grid). A real output is never empty, so an empty result cannot
+//   equal one.
+std::vector<std::uint64_t> ToFieldWords(const SidesAtFace& sides_at_face);
+std::vector<std::uint64_t> ToFieldWords(const FilledVelocity& filled_velocity);
+std::vector<std::uint64_t> ToFieldWords(const TransferFailure& transfer_failure);
+std::vector<std::uint64_t> ToFieldWords(const GridAtParticle& grid_at_particle);
+std::vector<std::uint64_t> ToFieldWords(
+    const grid::StaggeredGrid& staggered_grid,
+    grid::CellBlockRange block_range,
+    const GridFromParticles& grid_from_particles
+);
+std::vector<std::uint64_t> ToFieldWords(
+    const grid::StaggeredGrid& staggered_grid,
+    grid::CellBlockRange block_range,
+    const GridSnapshot& grid_snapshot
+);
+std::vector<std::uint64_t> ToFieldWords(
+    const grid::StaggeredGrid& staggered_grid,
+    grid::CellBlockRange block_range,
+    const CellsFromParticles& cells_from_particles
+);
+std::vector<std::uint64_t> ToFieldWords(
+    const grid::StaggeredGrid& staggered_grid,
+    grid::CellBlockRange block_range,
+    const SolidsAtFaces& solids_at_faces
 );
 
 }  // namespace fluidity::transfer
