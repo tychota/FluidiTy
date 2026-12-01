@@ -98,7 +98,7 @@ struct ParticleSums {
 //        kNoFaceOnSameSide  W is at or below 0 on *failing_axis, or is NaN: no kept face has weight there.
 //        kInternalFault     `solids_at_faces.outside_solid` is null (*failing_axis is X), the position is outside
 //                           every active cell, or the grid reports any other error for *failing_axis. A stage
-//                           checks the grouping first, so no input reaches this.
+//                           checks the grouping first and always binds outside_solid, so no input reaches this.
 //        On failure the returned sums mean nothing from *failing_axis on.
 FLUIDITY_CPU_AND_GPU inline ParticleSums ComputeParticleSums(
     const grid::GridTables& tables,
