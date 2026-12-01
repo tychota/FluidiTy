@@ -39,6 +39,7 @@
 #include "fluidity/transfer/failure_mapping.h"
 #include "fluidity/transfer/grid_from_particles.h"
 #include "fluidity/transfer/grid_snapshot.h"
+#include "fluidity/transfer/material_set.h"
 #include "fluidity/transfer/solids_at_faces.h"
 #include "fluidity/transfer/transfer_arrays.h"
 #include "fluidity/transfer/transfer_buffers.h"
@@ -221,7 +222,7 @@ std::expected<MaterialArrays, particles::ParticlesFailure> BuildMaterialArrays(
     arrays.velocity.push_back(spec.velocity);
     arrays.fitted_velocity_change.push_back(spec.fitted_velocity_change);
     arrays.mass.push_back(spec.mass);
-    arrays.rest_volume.push_back(spec.rest_volume);
+    arrays.rest_volume.push_back(spec.rest_volume.value_or(spec.mass / 1000));
     arrays.volume_ratio.push_back(spec.volume_ratio);
     arrays.size_level.push_back(*size_level);
     if (material.ingredient_count > 1) {
@@ -775,6 +776,7 @@ std::expected<SceneArrays, TransferFailure> BuildSceneArrays(
 std::expected<GridFromParticlesWithMemory, TransferFailure> BuildGridFromParticlesByFunction(
     const grid::StaggeredGrid& staggered_grid,
     const SolidsAtFaces& solids,
+    MaterialSetKey material_set,
     const std::function<double(Vec3 face_position, Axis axis)>& velocity_at_face
 ) {
   // Steps: 1 read the solids  2 compute each face  3 build the memory and the arrays  4 write them
@@ -870,6 +872,7 @@ std::expected<GridFromParticlesWithMemory, TransferFailure> BuildGridFromParticl
     return write_failure(written);
   }
   grid_from_particles.step_try = 1;
+  grid_from_particles.material_set = material_set;
   return GridFromParticlesWithMemory{
       .run_memory = std::move(owned_memory),
       .grid_from_particles = std::move(grid_from_particles),

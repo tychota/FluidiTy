@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <ranges>
 #include <span>
 #include <utility>
 #include <vector>
@@ -32,6 +33,7 @@
 #include "fluidity/transfer/face_value_types.h"
 #include "fluidity/transfer/grid_from_particles.h"
 #include "fluidity/transfer/grid_snapshot.h"
+#include "fluidity/transfer/material_set.h"
 #include "fluidity/transfer/solids_at_faces.h"
 #include "fluidity/transfer/transfer_arrays.h"
 #include "fluidity/transfer/transfer_error.h"
@@ -112,14 +114,27 @@ TEST(BuildSizeStepGrid, HasTwoLevelsAndNineBlocks) {
   EXPECT_EQ(ComputeBlockCount(*size_step), 10U);
 }
 
-TEST(BuildOneLayerGrid, Has9Blocks) {
+TEST(BuildOneLayerGrid, Has9BlocksAllInZCell5) {
   const auto one_layer = BuildOneLayerGrid(RunOn::kCpu);
   ASSERT_TRUE(one_layer.has_value());
   EXPECT_EQ(ComputeBlockCount(*one_layer), 9U);
   EXPECT_EQ(one_layer->grid.counts().active_cells, 144U);
 }
 
-// A spec with the default rest volume, which a designated initializer takes from the mass.
+// The layer is the z cell 5, z in [0.5, 0.6) m: no face centre lies outside [0.5, 0.6] m.
+TEST(BuildOneLayerGrid, EveryFaceLiesInZCell5) {
+  const auto one_layer = BuildOneLayerGrid(RunOn::kCpu);
+  ASSERT_TRUE(one_layer.has_value());
+  const std::vector<FacePiece> pieces = BuildFacePieces(one_layer->grid);
+  ASSERT_FALSE(pieces.empty());
+  const auto [lowest, highest] = std::ranges::minmax(pieces | std::views::transform([](const FacePiece& piece) {
+                                                       return piece.position.z;
+                                                     }));
+  EXPECT_NEAR(lowest, 0.5, kPlaneTolerance);
+  EXPECT_NEAR(highest, 0.6, kPlaneTolerance);
+}
+
+// A spec with no rest volume of its own, so the build gives it mass / 1000.
 ParticleSpec BuildSpec(Vec3 position, double mass, std::size_t material_index) {
   return {.position = position, .mass = mass, .material_index = material_index};
 }
@@ -247,6 +262,45 @@ TEST(BuildSceneParticles, TwoMaterials_IdsFollowAddOrderAndGroupByCellThenId) {
   EXPECT_EQ(ReadGroupedMaterial(*scene, uniform->grid, 1), expected_with_side);
 }
 
+// The rest volume follows the mass set after the spec was made, and a rest volume the spec gives is kept.
+TEST(BuildSceneParticles, RestVolume_FollowsTheMassUnlessGiven) {
+  const auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  ParticleSpec follows_mass = BuildSpec({.x = 0.35, .y = 0.35, .z = 0.35}, 1, 0);
+  follows_mass.mass = 4;
+  ParticleSpec copied = follows_mass;
+  copied.position = {.x = 0.55, .y = 0.35, .z = 0.35};
+  copied.mass = 8;
+  ParticleSpec given = follows_mass;
+  given.position = {.x = 0.75, .y = 0.35, .z = 0.35};
+  given.rest_volume = 0.5;
+  const std::vector<ParticleSpec> specs = {follows_mass, copied, given};
+  const std::array<SceneMaterialKind, 1> kinds = {SceneMaterialKind::kPlainLiquid};
+  const auto materials = BuildSceneMaterials(kinds);
+  const auto scene = BuildSceneParticles(RunOn::kCpu, uniform->grid, specs, materials);
+  ASSERT_TRUE(scene.has_value());
+  const GroupedMaterial grouped = ReadGroupedMaterial(*scene, uniform->grid, 0);
+  // Grouped by cell block: x 0.35, 0.55 and 0.75 are three cells apart, in x order.
+  EXPECT_EQ(grouped.mass, (std::vector<double>{4, 8, 4}));
+  EXPECT_EQ(grouped.rest_volume, (std::vector<double>{4.0 / 1000, 8.0 / 1000, 0.5}));
+}
+
+// A material's limit is kTestMaxParticleCount, or its number of specs when that is larger.
+TEST(BuildSceneParticles, ParticleLimit_IsTheTestLimitOrTheSpecCountWhenLarger) {
+  const auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  const std::size_t many = particles::kTestMaxParticleCount + 1;
+  std::vector<ParticleSpec> specs =
+      BuildCloud(static_cast<int>(many), {.x = 0.3, .y = 0.3, .z = 0.3}, {.x = 0.9, .y = 0.9, .z = 0.9});
+  specs.push_back(BuildSpec({.x = 0.35, .y = 0.35, .z = 0.35}, 1, 1));
+  const auto materials = BuildSceneMaterials(kPlainThenPlateSide);
+  const auto scene = BuildSceneParticles(RunOn::kCpu, uniform->grid, specs, materials);
+  ASSERT_TRUE(scene.has_value());
+  EXPECT_EQ(scene->owner->particles.material(0).max_particle_count, many);
+  EXPECT_EQ(scene->owner->particles.material(1).max_particle_count, particles::kTestMaxParticleCount);
+  EXPECT_EQ(scene->particles_try.particle_count(0), many);
+}
+
 TEST(BuildSceneParticles, Gpu_IsRunOnCallFailed) {
   const auto uniform = BuildUniformGrid(RunOn::kCpu);
   ASSERT_TRUE(uniform.has_value());
@@ -280,6 +334,26 @@ TEST(ApplyVelocityToParticle, AfterGrouping_KeepsTheGrouping) {
   const std::vector<double> expected_velocity = {0, 0, 0, 1, 2, 3, 0, 0, 0};
   EXPECT_EQ(ReadVelocityValues(*scene, uniform->grid, 1), expected_velocity);
   EXPECT_EQ(ReadGroupedMaterial(*scene, uniform->grid, 1).ids, (std::vector<std::uint64_t>{4, 6, 5}));
+}
+
+// Id 6 changes and the nonzero velocities of ids 4 and 5 stay: a write must copy the other particles' values over.
+TEST(ApplyVelocityToParticle, OtherParticlesKeepTheirNonzeroVelocities) {
+  const auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  std::vector<ParticleSpec> specs = BuildSixSpecs();
+  specs[1].velocity = {.x = 1, .y = 2, .z = 3};  // Id 4.
+  specs[3].velocity = {.x = 4, .y = 5, .z = 6};  // Id 5.
+  specs[5].velocity = {.x = 7, .y = 8, .z = 9};  // Id 6.
+  const auto materials = BuildSceneMaterials(kPlainThenPlateSide);
+  auto scene = BuildSceneParticles(RunOn::kCpu, uniform->grid, specs, materials);
+  ASSERT_TRUE(scene.has_value());
+  // Material 1 in grouped order holds the ids 4, 6, 5.
+  const std::vector<double> before = {1, 2, 3, 7, 8, 9, 4, 5, 6};
+  EXPECT_EQ(ReadVelocityValues(*scene, uniform->grid, 1), before);
+
+  ASSERT_TRUE(ApplyVelocityToParticle(*scene, uniform->grid, 6, {.x = 10, .y = 20, .z = 30}).has_value());
+  const std::vector<double> after = {1, 2, 3, 10, 20, 30, 4, 5, 6};
+  EXPECT_EQ(ReadVelocityValues(*scene, uniform->grid, 1), after);
 }
 
 TEST(ApplyVelocityToParticle, UnknownId_IsBadInput) {
@@ -474,6 +548,152 @@ TEST(ApplySolidsAtFaces, PlateAtX_XFacesOnThePlaneAreInsideTheSolid) {
       .faces_with_wrong_values = 0,
   };
   EXPECT_EQ(ComputePlateFaceSummary(uniform->grid, solids_at_faces), expected);
+}
+
+// An empty scene on `staggered_grid` whose solids_at_start holds `solids` at `elapsed` seconds.
+std::expected<EmptyScene, TransferFailure> BuildSceneWithSolids(
+    const grid::StaggeredGrid& staggered_grid,
+    std::span<const contact::Solid> solids,
+    double elapsed
+) {
+  auto scene = BuildEmptyScene(staggered_grid, 3, FilledFromSolved::kKept);
+  if (!scene.has_value()) {
+    return scene;
+  }
+  const std::expected<void, grid::GridFailure> applied =
+      ApplySolidsAtFaces(scene->scene_arrays.solids_at_start, staggered_grid, solids, elapsed);
+  if (!applied.has_value()) {
+    return std::unexpected(TransferFailure{.error = TransferError::kInternalFault});
+  }
+  return scene;
+}
+
+// The side a face at height `height` m above the plane of a plate has: within 0.2 m (twice the cell width) of the
+// plate's surface it has the side it lies on, and inside the plate or farther out it has none.
+contact::PlateSide ComputeExpectedPlateSide(double height) {
+  const double distance_to_surface = std::abs(height) - 0.01;
+  if (distance_to_surface <= 0 || distance_to_surface > 0.2) {
+    return {};
+  }
+  return {.plate_id = kPlateId, .side = height < 0 ? SolidSide::kAgainstNormal : SolidSide::kAlongNormal};
+}
+
+struct PlateAtYSummary {
+  int faces_inside = 0;
+  int faces_against = 0;
+  int faces_along = 0;
+  int faces_with_wrong_values = 0;
+};
+
+PlateAtYSummary
+ComputePlateAtYSummary(const grid::StaggeredGrid& staggered_grid, const SolidsAtFaces& solids_at_faces) {
+  const std::vector<std::uint8_t> outside_solid = ReadAll(solids_at_faces.outside_solid);
+  const std::vector<contact::PlateSide> side = ReadAll(solids_at_faces.side);
+  PlateAtYSummary summary;
+  for (const FacePiece& piece : BuildFacePieces(staggered_grid)) {
+    const double height = piece.position.y - 0.4;
+    const bool is_inside = std::abs(height) <= 0.01;
+    summary.faces_inside += outside_solid[piece.place] == 0 ? 1 : 0;
+    summary.faces_against += side[piece.place].side == SolidSide::kAgainstNormal ? 1 : 0;
+    summary.faces_along += side[piece.place].side == SolidSide::kAlongNormal ? 1 : 0;
+    const bool is_right =
+        (outside_solid[piece.place] == 0) == is_inside && side[piece.place] == ComputeExpectedPlateSide(height);
+    summary.faces_with_wrong_values += is_right ? 0 : 1;
+  }
+  return summary;
+}
+
+// PlateAtY(0.4) cuts the Y faces on the plane y = 0.4 m, and gives the faces on each side of it their side.
+TEST(ApplySolidsAtFaces, PlateAtY_FacesFollowThePlaneY) {
+  const auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  const std::array<contact::Solid, 1> solids = {PlateAtY(0.4)};
+  const auto scene = BuildSceneWithSolids(uniform->grid, solids, 0.0);
+  ASSERT_TRUE(scene.has_value());
+  const PlateAtYSummary summary = ComputePlateAtYSummary(uniform->grid, scene->scene_arrays.solids_at_start);
+  EXPECT_EQ(summary.faces_with_wrong_values, 0);
+  EXPECT_EQ(summary.faces_inside, 144);
+  EXPECT_TRUE(summary.faces_against > 0 && summary.faces_along > 0);
+}
+
+struct SearchDistanceSummary {
+  int size_level_0_faces_with_side = 0;
+  int size_level_0_faces_without_side = 0;
+  int size_level_1_faces_with_side = 0;
+  int size_level_1_faces_without_side = 0;
+};
+
+// Counts the faces 0.29 m from the plate's surface in the size-level-0 block (x = 0.3 m) and the faces at least 0.24 m
+// from it in a size-level-1 block (x above 0.85 m), by whether they have a side.
+SearchDistanceSummary
+ComputeSearchDistanceSummary(const grid::StaggeredGrid& staggered_grid, const SolidsAtFaces& solids_at_faces) {
+  const std::vector<contact::PlateSide> side = ReadAll(solids_at_faces.side);
+  SearchDistanceSummary summary;
+  for (const FacePiece& piece : BuildFacePieces(staggered_grid)) {
+    const bool has_side = side[piece.place].side != SolidSide::kNoPlate;
+    const bool is_in_size_level_0_at_0p3 = std::abs(piece.position.x - 0.3) < kPlaneTolerance;
+    const bool is_in_size_level_1 = piece.position.x > 0.85;
+    summary.size_level_0_faces_with_side += is_in_size_level_0_at_0p3 && has_side ? 1 : 0;
+    summary.size_level_0_faces_without_side += is_in_size_level_0_at_0p3 && !has_side ? 1 : 0;
+    summary.size_level_1_faces_with_side += is_in_size_level_1 && has_side ? 1 : 0;
+    summary.size_level_1_faces_without_side += is_in_size_level_1 && !has_side ? 1 : 0;
+  }
+  return summary;
+}
+
+// The search distance is twice the cell width of the face's own cell block: 0.4 m for size-level-0 faces and 0.2 m for
+// size-level-1 faces. A face 0.3 m from PlateAtX(0.6) has a side in a size-level-0 block and none in a size-level-1
+// block.
+TEST(ApplySolidsAtFaces, SizeStepGrid_SearchDistanceFollowsTheFacesOwnCellWidth) {
+  const auto size_step = BuildSizeStepGrid(RunOn::kCpu);
+  ASSERT_TRUE(size_step.has_value());
+  const std::array<contact::Solid, 1> solids = {PlateAtX(0.6)};
+  const auto scene = BuildSceneWithSolids(size_step->grid, solids, 0.0);
+  ASSERT_TRUE(scene.has_value());
+  const SearchDistanceSummary summary =
+      ComputeSearchDistanceSummary(size_step->grid, scene->scene_arrays.solids_at_start);
+  EXPECT_GT(summary.size_level_0_faces_with_side, 0);
+  EXPECT_EQ(summary.size_level_0_faces_without_side, 0);
+  EXPECT_GT(summary.size_level_1_faces_without_side, 0);
+  EXPECT_EQ(summary.size_level_1_faces_with_side, 0);
+}
+
+struct MovingPlateSummary {
+  int faces_inside = 0;
+  int faces_with_wrong_inside = 0;
+  int faces_moving_at_1 = 0;
+};
+
+// Against a plate whose middle plane is x = 0.8 m.
+MovingPlateSummary
+ComputeMovingPlateSummary(const grid::StaggeredGrid& staggered_grid, const SolidsAtFaces& solids_at_faces) {
+  const std::vector<std::uint8_t> outside_solid = ReadAll(solids_at_faces.outside_solid);
+  const std::vector<contact::SolidVelocitySample> solid_velocity = ReadAll(solids_at_faces.solid_velocity);
+  MovingPlateSummary summary;
+  for (const FacePiece& piece : BuildFacePieces(staggered_grid)) {
+    const bool is_inside = std::abs(piece.position.x - 0.8) <= 0.01;
+    const contact::SolidVelocitySample& at_face = solid_velocity[piece.place];
+    summary.faces_inside += outside_solid[piece.place] == 0 ? 1 : 0;
+    summary.faces_with_wrong_inside += (outside_solid[piece.place] == 0) == is_inside ? 0 : 1;
+    summary.faces_moving_at_1 += at_face.has_solid && at_face.solid_velocity.x == 1.0 ? 1 : 0;
+  }
+  return summary;
+}
+
+// A plate moving at 1 m/s along x is at x = 0.8 m after 0.2 s: the faces on the plane x = 0.8 m are inside it and the
+// faces on x = 0.6 m are not.
+TEST(ApplySolidsAtFaces, MovingPlate_UsesTheElapsedTime) {
+  const auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  contact::Solid plate = PlateAtX(0.6);
+  plate.motion.linear_velocity = {.x = 1, .y = 0, .z = 0};
+  const std::array<contact::Solid, 1> solids = {plate};
+  const auto scene = BuildSceneWithSolids(uniform->grid, solids, 0.2);
+  ASSERT_TRUE(scene.has_value());
+  const MovingPlateSummary summary = ComputeMovingPlateSummary(uniform->grid, scene->scene_arrays.solids_at_start);
+  EXPECT_EQ(summary.faces_inside, 144);
+  EXPECT_EQ(summary.faces_with_wrong_inside, 0);
+  EXPECT_GT(summary.faces_moving_at_1, 0);
 }
 
 struct FloorFaceSummary {
@@ -690,6 +910,28 @@ int ComputeWrongHandMadeFaceCount(
   return faces_wrong;
 }
 
+constexpr MaterialSetKey kOneMaterialSet = {.lowest_material_index = 0, .counted_material_count = 1};
+
+TEST(BuildGridFromParticlesByFunction, MaterialSet_IsTheKeyGiven) {
+  const auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  auto scene = BuildEmptyScene(uniform->grid, 3, FilledFromSolved::kNotKept);
+  ASSERT_TRUE(scene.has_value());
+  SolidsAtFaces& solids_at_faces = scene->scene_arrays.solids_at_start;
+  const std::array<contact::Solid, 1> solids = {PlateAtX(0.6)};
+  ASSERT_TRUE(ApplySolidsAtFaces(solids_at_faces, uniform->grid, solids, 0.0).has_value());
+
+  const MaterialSetKey second_set = {.lowest_material_index = 1, .counted_material_count = 2};
+  const auto first =
+      BuildGridFromParticlesByFunction(uniform->grid, solids_at_faces, kOneMaterialSet, ComputeVelocityAtFace);
+  const auto second =
+      BuildGridFromParticlesByFunction(uniform->grid, solids_at_faces, second_set, ComputeVelocityAtFace);
+  ASSERT_TRUE(first.has_value());
+  ASSERT_TRUE(second.has_value());
+  EXPECT_EQ(first->grid_from_particles.material_set, kOneMaterialSet);
+  EXPECT_EQ(second->grid_from_particles.material_set, second_set);
+}
+
 TEST(BuildGridFromParticlesByFunction, PlateAtX_OutsideFacesCarryFunctionValueWithSide) {
   const auto uniform = BuildUniformGrid(RunOn::kCpu);
   ASSERT_TRUE(uniform.has_value());
@@ -699,7 +941,8 @@ TEST(BuildGridFromParticlesByFunction, PlateAtX_OutsideFacesCarryFunctionValueWi
   const std::array<contact::Solid, 1> solids = {PlateAtX(0.6)};
   ASSERT_TRUE(ApplySolidsAtFaces(solids_at_faces, uniform->grid, solids, 0.0).has_value());
 
-  const auto hand_made = BuildGridFromParticlesByFunction(uniform->grid, solids_at_faces, ComputeVelocityAtFace);
+  const auto hand_made =
+      BuildGridFromParticlesByFunction(uniform->grid, solids_at_faces, kOneMaterialSet, ComputeVelocityAtFace);
   ASSERT_TRUE(hand_made.has_value());
   EXPECT_EQ(hand_made->grid_from_particles.step_try, 1U);
   EXPECT_EQ(hand_made->grid_from_particles.grid_version.value, uniform->grid.version().value);

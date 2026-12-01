@@ -25,7 +25,8 @@
 // Uses:    CPU-only guard (base/cpu_only.h), Axis (base/axis.h), Mat3, Vec3, RunOn, RunMemory, StaggeredGrid,
 //          TestGrid, GridFailure, SizeLevel, ParticleSizeLevel, ParticleFields, MaterialParticlesSettings, Particles,
 //          ParticlesTry, ParticlesFailure, TestParticles, Solid, PlateSide, TransferBuffers, SolidsAtFaces,
-//          GridFromParticles, GridSnapshot, CellsFromParticles, FilledFromSolved, TransferFailure (transfer/)
+//          GridFromParticles, GridSnapshot, MaterialSetKey, CellsFromParticles, FilledFromSolved,
+//          TransferFailure (transfer/)
 // Implementation uses: BuildTestParticles, ComputeNextUnitDouble, kTestSeed, kTestGridCellBlocks,
 //          kTestMaxParticleCount (particles/testing/particles_support.h), BuildTestGrid
 //          (grid/testing/grid_support.h), BuildTransferMemoryEstimate (transfer/transfer_memory_estimate.h),
@@ -65,6 +66,7 @@
 #include "fluidity/transfer/cells_from_particles.h"
 #include "fluidity/transfer/grid_from_particles.h"
 #include "fluidity/transfer/grid_snapshot.h"
+#include "fluidity/transfer/material_set.h"
 #include "fluidity/transfer/solids_at_faces.h"
 #include "fluidity/transfer/transfer_arrays.h"
 #include "fluidity/transfer/transfer_buffers.h"
@@ -81,7 +83,9 @@ std::expected<grid::TestGrid, grid::GridFailure> BuildUniformGrid(RunOn run_on);
 
 // Two size levels, biggest cells 0.2 m wide, origin {0,0,0}. The size-level-0 cells cover x in [0, 0.8) m, the
 // size-level-1 cells (0.1 m wide) cover x in [0.8, 1.6) m, and y and z are in [0, 0.8) m for both: 1 cell block of
-// size level 0 and 8 of size level 1, 9 in all.
+// size level 0 and 8 of size level 1 hold the active cells. The grid has 10 cell blocks: the size-level-0 cells over
+// x in [0.8, 1.6) m are split cells, and they need a size-level-0 block of their own that holds no active cell. (The
+// first count of 9 is superseded.)
 std::expected<grid::TestGrid, grid::GridFailure> BuildSizeStepGrid(RunOn run_on);
 
 // As the uniform grid, but z holds the cell 5 only (z in [0.5, 0.6) m): the cells 0..11 on x and y and one layer in
@@ -106,6 +110,10 @@ contact::Solid ObliqueFloor();
 
 // Fills the arrays of `solids_at_faces` for `solids` at `elapsed` seconds into the step, for every face piece of the
 // grid, in its face place order.
+//
+// A face farther than twice its cell width from every solid gets no side ({0, kNoPlate}). A particle that carries a
+// plate side must therefore stand where the faces around it carry that side, or it has no face on its own side. A test
+// that needs a side farther out uses ApplySolidsAtFacesByFunction.
 //
 // Method: for the face piece's centre, ComputeSolidVelocitySample with a search distance of twice the cell width of
 //   the face's cell block gives side and solid_velocity. outside_solid is 0 when ComputeDistanceToSolid of any solid
@@ -156,7 +164,9 @@ struct ParticleSpec {
   Vec3 velocity{};  // m/s, world. Becomes velocity.for_next_step.
   Mat3 fitted_velocity_change{};  // 1/s. Papers: APIC matrix C.
   double mass = 0;  // kg.
-  double rest_volume = mass / 1000;  // m3. The default is the volume of water at 1,000 kg per m3.
+  // m3. Empty: mass / 1000 when the particle is built, the volume of water at 1,000 kg per m3, so a mass set after
+  // the spec is made still gives its rest volume.
+  std::optional<double> rest_volume = std::nullopt;
   double volume_ratio = 1;  // No unit. Current volume / rest volume.
   // The particle's own size level. Empty: the size level of the cell that holds the position.
   std::optional<particles::ParticleSizeLevel> size_level = std::nullopt;
@@ -188,9 +198,8 @@ struct SceneParticles {
 //   of material 1.
 // Requires: `staggered_grid` is on the CPU; every position lies in a cell of it unless the spec gives its size level.
 // Fails: kRunOnCallFailed  `run_on` is RunOn::kGpu (the scenes are CPU only for now)
-//        kBadInput         a spec's material_index is not below materials.size(), or a spec without a size level lies
-//        in
-//                          no cell of the grid
+//        kBadInput         a spec's material_index is not below materials.size(), or a spec with no size level is
+//                          outside every cell
 //        (others)          the failure of BuildTestParticles, BuildTry, AddParticles, GroupParticlesByBlock or
 //                          BuildFieldsToChange
 std::expected<SceneParticles, particles::ParticlesFailure> BuildSceneParticles(
@@ -263,13 +272,15 @@ struct GridFromParticlesWithMemory {
 // Method: for each face piece, the face is kNoValue with count 0 when `solids` says its centre is inside a solid
 //   (outside_solid 0). Otherwise velocity is velocity_at_face(centre, axis), value_kind kFromParticles, mass 1 kg,
 //   momentum = velocity (kg m/s), weight_sum 1, force 0, and sides_reaching holds one side, that of `solids`
-//   at the face. A place with no face piece is kNoValue. step_try is 1, grid_version the grid's, material_set {0, 0}.
+//   at the face. A place with no face piece is kNoValue. step_try is 1, grid_version the grid's, material_set
+//   `material_set`.
 // Units: m/s along the face's axis for velocity_at_face; m, world, for the position.
 // Requires: `solids` is bound to `staggered_grid`, and both are on the CPU.
 // Fails: the failure of BuildRunMemory, BuildGridFromParticles or ApplyGridVersion, or of a read of `solids`.
 std::expected<GridFromParticlesWithMemory, TransferFailure> BuildGridFromParticlesByFunction(
     const grid::StaggeredGrid& staggered_grid,
     const SolidsAtFaces& solids,
+    MaterialSetKey material_set,
     const std::function<double(Vec3 face_position, Axis axis)>& velocity_at_face
 );
 
