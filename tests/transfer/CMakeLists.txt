@@ -195,3 +195,39 @@ fluidity_add_test(
   LINKS
   fluidity_transfer_test_support
 )
+
+fluidity_add_test(
+  failures_across_stages_functional_test
+  SOURCES
+  failures_across_stages.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_transfer_test_support
+)
+
+fluidity_add_test(
+  material_sets_across_stages_functional_test
+  SOURCES
+  material_sets_across_stages.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_transfer_test_support
+)
+
+fluidity_add_test(
+  material_sets_on_gpu_functional_test
+  SOURCES
+  material_sets_on_gpu.test.cc
+  LABEL
+  gpu
+  TIER
+  functional
+  LINKS
+  fluidity_transfer_test_support
+)
