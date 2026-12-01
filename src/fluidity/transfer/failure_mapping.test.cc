@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 
 #include "fluidity/base/axis.h"
 #include "fluidity/base/buffer.h"
@@ -208,16 +209,29 @@ bool ComputeRunOnEntryMaps(const RunOnMapping& entry) {
   return failure.error == entry.expected && failure.magnitude == 0.0;
 }
 
+// A table has one entry for each enumerator after kNone, and kNone is 0, so the size is the last enumerator's value.
+// A new enumerator added after the last one makes these fail until its entry is written.
+static_assert(kParticlesTable.size() == static_cast<std::size_t>(particles::ParticlesError::kOutOfMemory));
+static_assert(kGridTable.size() == static_cast<std::size_t>(grid::GridError::kOutOfMemory));
+static_assert(kBufferTable.size() == static_cast<std::size_t>(BufferError::kRunMemoryTooSmall));
+static_assert(kRunOnTable.size() == static_cast<std::size_t>(RunOnError::kGpuMathDiffers));
+
+constexpr int kNoFailingEntry = -1;
+
+// Returns the numeric source value of the first entry that does not map as expected, or kNoFailingEntry.
 template <typename Table, typename EntryMaps>
-bool ComputeEveryEntryMaps(const Table& table, EntryMaps entry_maps) {
-  return std::ranges::all_of(table, entry_maps);
+int FindFirstFailingEntry(const Table& table, EntryMaps entry_maps) {
+  const auto failing = std::ranges::find_if(table, [&](const auto& entry) {
+    return !entry_maps(entry);
+  });
+  return failing == table.end() ? kNoFailingEntry : static_cast<int>(failing->source);
 }
 
 TEST(ToTransferFailure, EveryOtherModuleError_MapsAsSection3) {
-  EXPECT_TRUE(ComputeEveryEntryMaps(kParticlesTable, ComputeParticlesEntryMaps));
-  EXPECT_TRUE(ComputeEveryEntryMaps(kGridTable, ComputeGridEntryMaps));
-  EXPECT_TRUE(ComputeEveryEntryMaps(kBufferTable, ComputeBufferEntryMaps));
-  EXPECT_TRUE(ComputeEveryEntryMaps(kRunOnTable, ComputeRunOnEntryMaps));
+  EXPECT_EQ(FindFirstFailingEntry(kParticlesTable, ComputeParticlesEntryMaps), kNoFailingEntry);
+  EXPECT_EQ(FindFirstFailingEntry(kGridTable, ComputeGridEntryMaps), kNoFailingEntry);
+  EXPECT_EQ(FindFirstFailingEntry(kBufferTable, ComputeBufferEntryMaps), kNoFailingEntry);
+  EXPECT_EQ(FindFirstFailingEntry(kRunOnTable, ComputeRunOnEntryMaps), kNoFailingEntry);
 }
 
 TEST(ToTransferFailure, ValueOutsideEveryEnumerator_IsInternalFault) {
@@ -236,6 +250,13 @@ TEST(ToTransferFailure, ValueOutsideEveryEnumerator_IsInternalFault) {
 #if defined(NDEBUG)
 TEST(ToTransferFailure, NoneIsPassed_StopsInADebugBuild) {
   GTEST_SKIP() << "release build: assert compiles to nothing";
+}
+
+TEST(ToTransferFailure, NoneIsPassed_IsInternalFaultInAReleaseBuild) {
+  EXPECT_EQ(ToTransferFailure(particles::ParticlesFailure{}).error, TransferError::kInternalFault);
+  EXPECT_EQ(ToTransferFailure(grid::GridFailure{}).error, TransferError::kInternalFault);
+  EXPECT_EQ(ToTransferFailure(BufferError::kNone, 0).error, TransferError::kInternalFault);
+  EXPECT_EQ(ToTransferFailure(RunOnError::kNone).error, TransferError::kInternalFault);
 }
 #else
 TEST(ToTransferFailure, ParticlesNoneIsPassed_StopsInADebugBuild) {
