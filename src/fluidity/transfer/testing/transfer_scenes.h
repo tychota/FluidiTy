@@ -21,7 +21,8 @@
 //          ObliqueFloor, ApplySolidsAtFaces, ApplySolidsAtFacesByFunction, ParticleSpec, SceneMaterialKind,
 //          kMixtureIngredientCount, BuildSceneMaterials, SceneParticles, BuildSceneParticles, ApplyVelocityToParticle,
 //          ApplyPositionToParticle, BuildCloud, SceneArrays, BuildSceneArrays, GridFromParticlesWithMemory,
-//          BuildGridFromParticlesByFunction, ToFieldWords
+//          BuildGridFromParticlesByFunction, ToFieldWords, SceneGridKind, ParticlesToGridCase,
+//          BuildParticlesToGridCases, ParticlesToGridScene, BuildParticlesToGridScene, ApplyParticlesToGridToScene
 // Uses:    CPU-only guard (base/cpu_only.h), Axis (base/axis.h), Mat3, Vec3, RunOn, RunMemory, StaggeredGrid,
 //          TestGrid, GridFailure, SizeLevel, ParticleSizeLevel, ParticleFields, MaterialParticlesSettings, Particles,
 //          ParticlesTry, ParticlesFailure, TestParticles, Solid, PlateSide, TransferBuffers, SolidsAtFaces,
@@ -47,6 +48,8 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "fluidity/base/axis.h"
@@ -75,6 +78,7 @@
 #include "fluidity/transfer/transfer_arrays.h"
 #include "fluidity/transfer/transfer_buffers.h"
 #include "fluidity/transfer/transfer_error.h"
+#include "fluidity/transfer/transfer_settings.h"
 
 namespace fluidity::transfer {
 
@@ -126,8 +130,9 @@ contact::Solid ObliqueFloor();
 // Units: m, world, and seconds.
 // Example: PlateAtX(0.6) on the uniform grid: the face at x = 0.6 m is inside (outside_solid 0, side {0, kNoPlate}),
 //   the face at x = 0.5 m is on {7, kAgainstNormal} and the face at x = 0.7 m on {7, kAlongNormal}.
-// Requires: `solids_at_faces` is bound to `staggered_grid` (ApplyGridVersion) and both are on the CPU; each solid
-//   passed CheckSolid.
+// Requires: `solids_at_faces` is bound to `staggered_grid` (ApplyGridVersion); `staggered_grid` is on the CPU, and
+//   `solids_at_faces` is on the CPU or, for a GPU scene, on the GPU with `staggered_grid` its twin on the CPU; each
+//   solid passed CheckSolid.
 // Fails: the GridFailure of the first ReadValues or WriteValues that fails (kWrongGridVersion for an array bound to no
 //   grid).
 std::expected<void, grid::GridFailure> ApplySolidsAtFaces(
@@ -198,10 +203,15 @@ struct SceneParticles {
 // writes the flags of each spec through BuildFieldsToChange(kFlags) over every cell block. The try is left open: no
 // CommitTry. A material's limit is kTestMaxParticleCount or its number of specs when that is larger.
 //
+// The particles live on `run_on`. On the GPU they are built as the GPU tests of the particles build them: one run
+// memory of the estimate on the GPU, the flags written to the try's buffer of the flags after the grouping. Then
+// `staggered_grid` is a GPU grid, and `grid_on_cpu` is the same grid built on the CPU, which gives the cell, and so
+// the size level, of each spec; a null `grid_on_cpu` means `staggered_grid`, which must then be on the CPU.
+//
 // Example: specs for materials 0, 1, 0 give the ids 1 and 2 to the two specs of material 0 and the id 3 to the spec
 //   of material 1.
-// Requires: `staggered_grid` is on the CPU; every position lies in a cell of it unless the spec gives its size level.
-// Fails: kRunOnCallFailed  `run_on` is RunOn::kGpu (the scenes are CPU only for now)
+// Requires: every position lies in a cell of the grid on the CPU unless the spec gives its size level.
+// Fails: kRunOnCallFailed  `run_on` is RunOn::kGpu and no GPU can run
 //        kBadInput         a spec's material_index is not below materials.size(), or a spec with no size level is
 //                          outside every cell
 //        (others)          the failure of BuildTestParticles, BuildTry, AddParticles, GroupParticlesByBlock or
@@ -210,11 +220,13 @@ std::expected<SceneParticles, particles::ParticlesFailure> BuildSceneParticles(
     RunOn run_on,
     const grid::StaggeredGrid& staggered_grid,
     std::span<const ParticleSpec> specs,
-    std::span<const particles::MaterialParticlesSettings> materials
+    std::span<const particles::MaterialParticlesSettings> materials,
+    const grid::StaggeredGrid* grid_on_cpu = nullptr
 );
 
 // Writes `velocity` as the velocity for the next step of the particle with `particle_id`, after the grouping, through
-// BuildFieldsToChange over every cell block. The grouping stays valid.
+// BuildFieldsToChange over every cell block. The grouping stays valid. On GPU particles the array is read to the CPU,
+// changed and written back.
 // Fails: kBadInput  no particle has that id
 //        (others)   the failure of BuildFieldsToRead or BuildFieldsToChange
 std::expected<void, particles::ParticlesFailure> ApplyVelocityToParticle(
@@ -347,5 +359,67 @@ std::vector<std::uint64_t> ToFieldWords(
     grid::CellBlockRange block_range,
     const SolidsAtFaces& solids_at_faces
 );
+
+// The grids the cases of ParticlesToGrid use.
+enum class SceneGridKind : std::uint8_t {
+  kUniform,  // BuildUniformGrid.
+  kSizeStep,  // BuildSizeStepGrid.
+  kOneLayer,  // BuildOneLayerGrid.
+};
+
+// One scene of ParticlesToGrid: what to build and how the stage is called. A case may end in a failure; the tests run
+// every case on the CPU and compare the other processor, or another order of the threads, with what the CPU gave.
+struct ParticlesToGridCase {
+  std::string name;
+  SceneGridKind grid_kind = SceneGridKind::kUniform;
+  std::vector<SceneMaterialKind> kinds;  // One material for each entry.
+  std::vector<ParticleSpec> specs;
+  std::vector<contact::Solid> solids;  // At rest, at time 0. Empty: no solid.
+  // Not empty: the plate side of each face, from its centre and axis (ApplySolidsAtFacesByFunction), instead of
+  // `solids`.
+  std::function<contact::PlateSide(Vec3 face_position, Axis axis)> plate_side_at_face;
+  std::vector<std::uint8_t> material_is_counted;  // One 0 or 1 for each material. Empty: every material counted.
+  // After the grouping, the velocity for the next step of the particles with these ids is set to these velocities.
+  std::vector<std::pair<std::uint64_t, Vec3>> velocity_after_grouping;
+  double min_weight_sum_at_face = 0.0;  // The TransferSettings of the call.
+};
+
+// Gives the scenes of the stage, on the CPU, in this order: the successful ones (an interior cloud with no plate; a
+// cloud on the size step with a plate, random velocities and fitted changes; two counted materials of wide-range
+// velocities; the second of two materials alone; a sparse cloud with a minimum weight sum that makes some faces too
+// few), then the failing ones (a non-finite velocity for the lowest of three ids, a particle with no face on its side,
+// a third side at a face). Each case has a name that says what it is. Particle sides are chosen so that a successful
+// case has a face on every particle's side.
+std::vector<ParticlesToGridCase> BuildParticlesToGridCases();
+
+// The grids, particles and arrays of one case, on one processor. `test_grid` is declared first, so it is destroyed
+// last. Move-only.
+struct ParticlesToGridScene {
+  std::unique_ptr<grid::TestGrid> test_grid;  // On the processor of the scene.
+  // The same grid on the CPU, for reading and for the cells of the specs; null when the scene is on the CPU.
+  std::unique_ptr<grid::TestGrid> cpu_grid;
+  SceneParticles scene_particles;
+  SceneArrays scene_arrays;
+  std::vector<std::uint8_t> material_is_counted;
+  TransferSettings settings;
+
+  // The grid whose tables the CPU can read: the scene's own on the CPU, else its twin.
+  [[nodiscard]] const grid::StaggeredGrid& grid_on_cpu() const {
+    return cpu_grid != nullptr ? cpu_grid->grid : test_grid->grid;
+  }
+};
+
+// Builds the scene of `scene_case` on `run_on`: the grid and, for the GPU, its twin on the CPU; the particles
+// (BuildSceneParticles); the arrays of one set (BuildSceneArrays, one ingredient, no solve); the solids at the faces
+// (the arrays are written through the grid on the CPU); and the velocities after the grouping.
+// Fails: the failure of the builders, as a TransferFailure (ToTransferFailure), and kBadInput for a mask whose length
+//   is not the number of materials.
+std::expected<ParticlesToGridScene, TransferFailure>
+BuildParticlesToGridScene(RunOn run_on, const ParticlesToGridCase& scene_case);
+
+// Runs ParticlesToGrid on the blocks `blocks` of the scene's grid, with the scene's own buffers and settings,
+// step_try 1.
+std::expected<ParticlesToGridResult, TransferFailure>
+ApplyParticlesToGridToScene(ParticlesToGridScene& scene, grid::CellBlockRange blocks);
 
 }  // namespace fluidity::transfer

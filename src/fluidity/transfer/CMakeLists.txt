@@ -14,6 +14,8 @@ fluidity_add_headers(
   on_processor_views.h
   particle_input_check.h
   particles_to_grid.h
+  particles_to_grid_gpu.h
+  particles_to_grid_steps.h
   same_side_weights.h
   solids_at_faces.h
   transfer_arrays.h
@@ -30,6 +32,7 @@ target_sources(
   fluidity
   PRIVATE grid_snapshot_cpu.cc material_set.cc particles_to_grid_cpu.cc transfer_arrays_cpu.cc transfer_buffers_cpu.cc transfer_memory_estimate.cc transfer_message.cc
 )
+fluidity_add_gpu_sources(particles_to_grid_gpu.cu)
 
 fluidity_add_test(
   face_sums_shared_gpu_compile_test
@@ -115,4 +118,7 @@ fluidity_add_test(
 )
 fluidity_add_test(
   grid_snapshot_test SOURCES grid_snapshot.test.cc LABEL cpu LINKS fluidity_transfer_test_support
+)
+fluidity_add_test(
+  particles_to_grid_no_gpu_test SOURCES particles_to_grid.no_gpu.test.cc LABEL no_gpu LINKS fluidity_transfer_test_support
 )

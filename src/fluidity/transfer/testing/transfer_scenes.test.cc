@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "fluidity/base/axis.h"
+#include "fluidity/base/check_can_run_on.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
@@ -305,7 +306,10 @@ TEST(BuildSceneParticles, ParticleLimit_IsTheTestLimitOrTheSpecCountWhenLarger) 
   EXPECT_EQ(scene->particles_try.particle_count(0), many);
 }
 
-TEST(BuildSceneParticles, Gpu_IsRunOnCallFailed) {
+TEST(BuildSceneParticles, GpuWithoutAGpu_IsRunOnCallFailed) {
+  if (CheckCanRunOn(RunOn::kGpu).has_value()) {
+    GTEST_SKIP() << "this machine has a GPU: the scenes of a GPU are built by the GPU tests";
+  }
   const auto uniform = BuildUniformGrid(RunOn::kCpu);
   ASSERT_TRUE(uniform.has_value());
   const auto materials = BuildSceneMaterials(kPlainThenPlateSide);

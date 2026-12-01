@@ -77,12 +77,15 @@ FLUIDITY_CPU_AND_GPU inline double ComputeFirstNonFiniteEntry(Mat3 matrix) noexc
 //        the range, and magnitude the first offending value (for a vector or a matrix, its first non-finite
 //        component, which may be NaN or infinite; for a bad mass, the mass: 0, -0.0, negative, infinite or NaN).
 //        On success `failure` is untouched and the answer is kNone.
+// clang-tidy: first_index and end_index are the two ends of one range; the swappable-parameters check flags them.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline TransferError CheckParticleInput(
     const particles::ParticleFields& particle_fields,
     std::size_t first_index,
     std::size_t end_index,
     TransferFailure* failure
 ) noexcept {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
   assert(failure != nullptr);
   assert(first_index <= end_index && end_index <= particle_fields.particle_count);
   bool has_failure = false;

@@ -24,9 +24,10 @@
 //          (transfer/transfer_error.h)
 // Implementation uses: ToMaterialSetKey (transfer/material_set.h), CheckGridVersion (grid/grid_values.h),
 //          BuildFieldsToRead (particles/particles_try.h), CheckGrouping, GroupingSettings
-//          (particles/group_particles_by_block.h), CheckParticleInput (transfer/particle_input_check.h),
-//          ComputeParticleSums (transfer/same_side_weights.h), ComputeFaceSums (transfer/face_sums.h),
-//          ToTransferFailure (transfer/failure_mapping.h)
+//          (particles/group_particles_by_block.h), the per-item steps (transfer/particles_to_grid_steps.h: the
+//          check of the values, ComputeParticleSums, ComputeFaceSums), the GPU half
+//          (transfer/particles_to_grid_gpu.h, when GPU code is compiled in), ToTransferFailure
+//          (transfer/failure_mapping.h)
 // Used by: the step, and the stages that save and read the grid values
 // Read:    docs/method-paper/fluidity-method.typ <sec-transfer>
 
@@ -87,8 +88,9 @@ struct ParticlesToGridResult {
 //   velocity = momentum / mass. A particle adds its mass to a face once, through the weights of the faces on its side:
 //   the weights of one particle sum to 1 on each axis. The result counts are integer sums.
 // Order of failures: by step, then by lowest stable particle id (steps 1 and 2) or lowest face place index (step 3).
-//   The processor check (kRunOnCallFailed) comes before step 1. Step 1 then checks, in this order: the material mask,
-//   the settings (min_weight_sum_at_face), step_try, the range, the force list, the material count against the
+//   The processor check (kRunOnCallFailed) comes before step 1. On both processors the values of the counted particles
+//   are checked after the grouping, as the first part of the passes. Step 1 then checks, in this order: the material
+//   mask, the settings (min_weight_sum_at_face), step_try, the range, the force list, the material count against the
 //   buffers, the particle count against the buffers, the grid version of every input array, the arrays of each
 //   counted material (BuildFieldsToRead), the grouping (CheckGrouping with limit 0), and the values of the counted
 //   particles (CheckParticleInput, whose lowest failing id over all counted materials is reported). The earlier check
@@ -97,9 +99,11 @@ struct ParticlesToGridResult {
 // Example: one counted particle of mass 2 kg and velocity {3, 0, 0} m/s deep inside a size level, no plate: the X faces
 //   it reaches hold masses that add up to 2 kg and momenta that add up to 6 kg m/s, each face's velocity is a weighted
 //   mean of 3 m/s, and result.face_count_from_particles counts the faces with a weight sum above the minimum.
-// Requires: `inputs.grid`, `grid_from_particles` and `transfer_buffers` are on the CPU; `grid_from_particles` and the
-//   arrays of `inputs.solids_at_start` are bound to `inputs.grid`; `particles_try` was built on the same grid; the
-//   caller does not change the particles during the call. In a piece, the piece holds `blocks`, its touching border and
+// Requires: `inputs.grid`, `grid_from_particles`, the arrays of `inputs.solids_at_start`, `transfer_buffers` and
+//   `particles_try` are on one processor, the CPU or the GPU; on the GPU every pointer of `internal_force_per_area`
+//   is GPU memory (the list itself is CPU memory); `grid_from_particles` and the arrays of `inputs.solids_at_start`
+//   are bound to `inputs.grid`; `particles_try` was built on the same grid; the caller does not change the particles
+//   during the call. In a piece, the piece holds `blocks`, its touching border and
 //   the touching border of those: then the sums of a particle of `blocks` or of that first touching layer equal the
 //   whole grid's.
 // Fails: kBadInput            min_weight_sum_at_face is not finite or is negative (magnitude = it), step_try is 0,
@@ -119,8 +123,14 @@ struct ParticlesToGridResult {
 //                             reads them
 //        kTooManySidesAtFace  more than kMaxSidesAtFace sides reach one face (the particle that brought the third
 //                             side, the lowest such face place index, its axis)
-//        kInternalFault       the grid or the particles module reported a fault no input causes
-//        kRunOnCallFailed     a processor other than the CPU, or a failure mapped from the grid or particles module
+//        kInternalFault       the grid or the particles module reported a fault no input causes, or a failing particle
+//        id
+//                             or face place index is at or above 2^56, which no failure key holds
+//        kRunOnCallFailed     the arrays are not all on the processor of the grid, that processor cannot run, or a
+//        failure
+//                             mapped from the grid or particles module or from a GPU call (a GPU call that fails
+//                             leaves the outputs unspecified)
+//        kOutOfMemory         the GPU could not hold the copies of the call's lists (magnitude 0)
 //        A failed call sets grid_from_particles.step_try to 0, so any later stage reports kWrongStageOrder. The face
 //        arrays then hold unspecified values: they are valid, with step_try, grid_version and material_set, only
 //        when the call succeeds. `transfer_buffers` is a working area and holds unspecified values after any call.

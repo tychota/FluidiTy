@@ -5,10 +5,12 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -17,6 +19,7 @@
 
 #include "fluidity/base/axis.h"
 #include "fluidity/base/buffer.h"
+#include "fluidity/base/check_can_run_on.h"
 #include "fluidity/base/mat3.h"
 #include "fluidity/base/memory_count.h"
 #include "fluidity/base/run_memory.h"
@@ -33,8 +36,10 @@
 #include "fluidity/particles/add_particles.h"
 #include "fluidity/particles/group_particles_by_block.h"
 #include "fluidity/particles/particle_fields.h"
+#include "fluidity/particles/particle_memory_estimate.h"
 #include "fluidity/particles/particles.h"
 #include "fluidity/particles/particles_error.h"
+#include "fluidity/particles/particles_storage.h"
 #include "fluidity/particles/particles_try.h"
 #include "fluidity/particles/testing/particles_support.h"
 #include "fluidity/transfer/cells_from_particles.h"
@@ -44,7 +49,9 @@
 #include "fluidity/transfer/grid_from_particles.h"
 #include "fluidity/transfer/grid_snapshot.h"
 #include "fluidity/transfer/material_set.h"
+#include "fluidity/transfer/on_processor_views.h"
 #include "fluidity/transfer/particles_to_grid.h"
+#include "fluidity/transfer/same_side_weights.h"
 #include "fluidity/transfer/solids_at_faces.h"
 #include "fluidity/transfer/transfer_arrays.h"
 #include "fluidity/transfer/transfer_buffers.h"
@@ -289,12 +296,97 @@ std::expected<void, particles::ParticlesFailure> WriteFlags(
   return {};
 }
 
+// Writes the flags of each spec to the particles of one material of GPU particles, which the grouping has placed. The
+// grouping wrote every array of the try's buffers, so the newest flags and ids are there: the ids are read to the CPU,
+// the flags are made from them, and the array is written back. BuildFieldsToChange keeps the books of the written
+// array, as it does for the CPU.
+std::expected<void, particles::ParticlesFailure> WriteFlagsOnGpu(
+    particles::Particles& scene_particles,
+    particles::ParticlesTry& particles_try,
+    const grid::StaggeredGrid& staggered_grid,
+    std::size_t material_index,
+    const AddedSpecs& added_specs
+) {
+  const std::size_t particle_count = particles_try.particle_count(material_index);
+  if (particle_count == 0) {
+    return {};
+  }
+  const std::expected<particles::ParticleFieldsToChange, particles::ParticlesFailure> change =
+      particles::BuildFieldsToChange(
+          particles_try,
+          material_index,
+          staggered_grid.all_blocks(),
+          particles::ToFieldList({particles::Field::kFlags})
+      );
+  if (!change.has_value()) {
+    return std::unexpected(change.error());
+  }
+  particles::MaterialStorage& arrays = particles::ToStorage(scene_particles).arrays[material_index];
+  std::vector<std::uint64_t> ids(particle_count);
+  std::vector<std::uint8_t> flags(particle_count);
+  if (!ReadBuffer(arrays.id.for_try, 0, std::span<std::uint64_t>(ids)).has_value()) {
+    return std::unexpected(particles::ParticlesFailure{.error = particles::ParticlesError::kRunOnCallFailed});
+  }
+  for (std::size_t particle = 0; particle < particle_count; ++particle) {
+    flags[particle] = added_specs.specs[added_specs.spec_of_id[ids[particle] - added_specs.first_id]].flags;
+  }
+  if (!WriteBuffer(std::span<const std::uint8_t>(flags), arrays.flags.for_try, 0).has_value()) {
+    return std::unexpected(particles::ParticlesFailure{.error = particles::ParticlesError::kRunOnCallFailed});
+  }
+  return {};
+}
+
 // One value of one particle to write.
 struct ParticleWrite {
   std::uint64_t particle_id;
   particles::Field field;
   Vec3 value;
 };
+
+// Writes `write.value` to the particle with `write.particle_id` of GPU particles: reads the material's ids, and the
+// array the field names, to the CPU, changes the value and writes the array back. Only the position and the velocity
+// for the next step are supported. Returns whether the material holds that id.
+std::expected<bool, particles::ParticlesFailure> ApplyValueToGpuParticle(
+    SceneParticles& scene_particles,
+    const grid::StaggeredGrid& staggered_grid,
+    std::size_t material,
+    const ParticleWrite& write
+) {
+  const std::size_t particle_count = scene_particles.particles_try.particle_count(material);
+  particles::MaterialStorage& arrays = particles::ToStorage(scene_particles.owner->particles).arrays[material];
+  std::vector<std::uint64_t> ids(particle_count);
+  if (particle_count != 0 && !ReadBuffer(arrays.id.for_try, 0, std::span<std::uint64_t>(ids)).has_value()) {
+    return std::unexpected(particles::ParticlesFailure{.error = particles::ParticlesError::kRunOnCallFailed});
+  }
+  const auto found = std::ranges::find(ids, write.particle_id);
+  if (found == ids.end()) {
+    return false;
+  }
+  const bool is_position = write.field == particles::Field::kPosition;
+  if (!is_position && write.field != particles::Field::kVelocityForNextStep) {
+    return std::unexpected(BuildBadInputFailure());
+  }
+  const std::expected<particles::ParticleFieldsToChange, particles::ParticlesFailure> change =
+      particles::BuildFieldsToChange(
+          scene_particles.particles_try,
+          material,
+          staggered_grid.all_blocks(),
+          particles::ToFieldList({write.field})
+      );
+  if (!change.has_value()) {
+    return std::unexpected(change.error());
+  }
+  Buffer<Vec3>& array = is_position ? arrays.position.for_try : arrays.velocity_for_next_step.for_try;
+  std::vector<Vec3> values(particle_count);
+  if (!ReadBuffer(array, 0, std::span<Vec3>(values)).has_value()) {
+    return std::unexpected(particles::ParticlesFailure{.error = particles::ParticlesError::kRunOnCallFailed});
+  }
+  values[static_cast<std::size_t>(found - ids.begin())] = write.value;
+  if (!WriteBuffer(std::span<const Vec3>(values), array, 0).has_value()) {
+    return std::unexpected(particles::ParticlesFailure{.error = particles::ParticlesError::kRunOnCallFailed});
+  }
+  return true;
+}
 
 // Writes the value of `write` into the array that `select_array` names, for the particle with its id.
 template <typename SelectArray>
@@ -310,6 +402,17 @@ std::expected<void, particles::ParticlesFailure> ApplyValueToParticle(
         particles::BuildFieldsToRead(scene_particles.particles_try, material, blocks);
     if (!fields.has_value()) {
       return std::unexpected(fields.error());
+    }
+    if (fields->run_on == RunOn::kGpu) {
+      const std::expected<bool, particles::ParticlesFailure> is_written =
+          ApplyValueToGpuParticle(scene_particles, staggered_grid, material, write);
+      if (!is_written.has_value()) {
+        return std::unexpected(is_written.error());
+      }
+      if (*is_written) {
+        return {};
+      }
+      continue;
     }
     const std::uint64_t* const ids_end = fields->id + fields->particle_count;
     const std::uint64_t* const found = std::find(fields->id, ids_end, write.particle_id);
@@ -545,17 +648,75 @@ std::vector<particles::MaterialParticlesSettings> BuildSceneMaterials(std::span<
   return materials;
 }
 
+namespace {
+
+// Builds particles on `run_on` for `materials`: on the CPU as BuildTestParticles does, on the GPU as the GPU tests of
+// the particles do, with one run memory of the estimate's bytes for the processor. Fails kRunOnCallFailed when the GPU
+// cannot run.
+std::expected<particles::TestParticles, particles::ParticlesFailure> BuildParticlesOn(
+    RunOn run_on,
+    std::span<const particles::MaterialParticlesSettings> materials,
+    std::size_t max_added_per_try,
+    std::uint32_t max_cell_blocks
+) {
+  if (run_on == RunOn::kCpu) {
+    return particles::BuildTestParticles(materials, max_added_per_try, max_cell_blocks);
+  }
+  if (!CheckCanRunOn(run_on).has_value()) {
+    return std::unexpected(particles::ParticlesFailure{.error = particles::ParticlesError::kRunOnCallFailed});
+  }
+  const particles::ParticlesSettings settings = {
+      .materials = materials,
+      .max_added_per_try = max_added_per_try,
+      .max_cell_blocks = max_cell_blocks,
+      .run_on = run_on,
+  };
+  const std::vector<MemoryEstimateEntry> estimate = particles::BuildParticlesMemoryEstimate(settings);
+  const MemoryCounts no_counts;
+  const std::uint64_t bytes = ComputeRunMemoryBytes(estimate, no_counts, MemoryWhere::kRunOn);
+  std::expected<RunMemory, BufferError> run_memory = BuildRunMemory(run_on, bytes);
+  if (!run_memory.has_value()) {
+    return std::unexpected(particles::ParticlesFailure{.error = particles::ParticlesError::kOutOfMemory});
+  }
+  auto owned_memory = std::make_unique<RunMemory>(std::move(*run_memory));
+  std::expected<particles::Particles, particles::ParticlesFailure> built_particles =
+      particles::BuildParticles(settings, *owned_memory);
+  if (!built_particles.has_value()) {
+    return std::unexpected(built_particles.error());
+  }
+  return particles::TestParticles{.run_memory = std::move(owned_memory), .particles = std::move(*built_particles)};
+}
+
+// Writes the flags of each spec to the particles of every material of `scene_particles`, on its processor.
+std::expected<void, particles::ParticlesFailure> WriteFlagsOfEveryMaterial(
+    RunOn run_on,
+    particles::Particles& scene_particles,
+    particles::ParticlesTry& particles_try,
+    const grid::StaggeredGrid& staggered_grid,
+    const AddedSpecs& added_specs
+) {
+  for (std::size_t material = 0; material < particles_try.material_count(); ++material) {
+    const std::expected<void, particles::ParticlesFailure> flags_written = run_on == RunOn::kGpu
+        ? WriteFlagsOnGpu(scene_particles, particles_try, staggered_grid, material, added_specs)
+        : WriteFlags(particles_try, staggered_grid, material, added_specs);
+    if (!flags_written.has_value()) {
+      return flags_written;
+    }
+  }
+  return {};
+}
+
+}  // namespace
+
 std::expected<SceneParticles, particles::ParticlesFailure> BuildSceneParticles(
     RunOn run_on,
     const grid::StaggeredGrid& staggered_grid,
     std::span<const ParticleSpec> specs,
-    std::span<const particles::MaterialParticlesSettings> materials
+    std::span<const particles::MaterialParticlesSettings> materials,
+    const grid::StaggeredGrid* grid_on_cpu
 ) {
   // Steps: 1 check the request  2 build the particles and a try  3 add each material  4 group  5 write the flags
-  // Step 1: the scenes are CPU only until the GPU builders exist.
-  if (run_on == RunOn::kGpu) {
-    return std::unexpected(particles::ParticlesFailure{.error = particles::ParticlesError::kRunOnCallFailed});
-  }
+  // Step 1.
   for (const ParticleSpec& spec : specs) {
     if (spec.material_index >= materials.size()) {
       return std::unexpected(BuildBadInputFailure());
@@ -570,7 +731,7 @@ std::expected<SceneParticles, particles::ParticlesFailure> BuildSceneParticles(
     limited.back().max_particle_count = std::max(particles::kTestMaxParticleCount, specs_of_material[material].size());
   }
   auto built =
-      particles::BuildTestParticles(limited, std::max<std::size_t>(specs.size(), 1), staggered_grid.max_cell_blocks());
+      BuildParticlesOn(run_on, limited, std::max<std::size_t>(specs.size(), 1), staggered_grid.max_cell_blocks());
   if (!built.has_value()) {
     return std::unexpected(built.error());
   }
@@ -582,7 +743,7 @@ std::expected<SceneParticles, particles::ParticlesFailure> BuildSceneParticles(
   }
 
   // Step 3: one AddParticles per material, ascending, so ids follow the add order.
-  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  const grid::GridTables tables = (grid_on_cpu != nullptr ? *grid_on_cpu : staggered_grid).tables(RunOn::kCpu);
   std::vector<std::size_t> spec_of_id;
   std::uint64_t first_id = 0;
   for (std::size_t material = 0; material < limited.size(); ++material) {
@@ -619,16 +780,11 @@ std::expected<SceneParticles, particles::ParticlesFailure> BuildSceneParticles(
   }
 
   // Step 5: AddParticles sets the flags itself, so the flags of each spec are written after the grouping, by id.
-  for (std::size_t material = 0; material < limited.size(); ++material) {
-    if (const std::expected<void, particles::ParticlesFailure> flags_written = WriteFlags(
-            *particles_try,
-            staggered_grid,
-            material,
-            {.specs = specs, .spec_of_id = spec_of_id, .first_id = first_id}
-        );
-        !flags_written.has_value()) {
-      return std::unexpected(flags_written.error());
-    }
+  const AddedSpecs added_specs = {.specs = specs, .spec_of_id = spec_of_id, .first_id = first_id};
+  if (const std::expected<void, particles::ParticlesFailure> flags_written =
+          WriteFlagsOfEveryMaterial(run_on, owner->particles, *particles_try, staggered_grid, added_specs);
+      !flags_written.has_value()) {
+    return std::unexpected(flags_written.error());
   }
   return SceneParticles{.owner = std::move(owner), .particles_try = std::move(*particles_try)};
 }
@@ -1232,6 +1388,348 @@ std::vector<std::uint64_t> ToFieldWords(
   ApplyDoubleWords(solids_at_faces.time, words);
   words.push_back(solids_at_faces.grid_version.value);
   return words;
+}
+
+// ---- the scenes of ParticlesToGrid ---------------------------------------------------------------------------------
+
+namespace {
+
+constexpr contact::PlateSide kAgainstPlate = {.plate_id = kPlateId, .side = contact::SolidSide::kAgainstNormal};
+constexpr contact::PlateSide kAlongPlate = {.plate_id = kPlateId, .side = contact::SolidSide::kAlongNormal};
+
+std::expected<grid::TestGrid, grid::GridFailure> BuildGridOfKind(SceneGridKind grid_kind, RunOn run_on) {
+  switch (grid_kind) {
+    case SceneGridKind::kUniform:
+      return BuildUniformGrid(run_on);
+    case SceneGridKind::kSizeStep:
+      return BuildSizeStepGrid(run_on);
+    case SceneGridKind::kOneLayer:
+      break;
+  }
+  return BuildOneLayerGrid(run_on);
+}
+
+// True when ComputeParticleSums finds a face on `plate_side` on every axis for a particle at `position`.
+bool ComputeHasFacesOnSide(
+    const grid::GridTables& tables,
+    const SolidsAtFacesOnProcessor& solids,
+    Vec3 position,
+    contact::PlateSide plate_side
+) {
+  TransferError error = TransferError::kInternalFault;
+  Axis failing_axis = Axis::kX;
+  ComputeParticleSums(tables, position, plate_side, solids, &error, &failing_axis);
+  return error == TransferError::kNone;
+}
+
+// The plate side a particle at `position` is given in a scene: `preferred` when it has faces on that side on every
+// axis, else the other plate side, else no plate. None when no side has faces.
+std::optional<contact::PlateSide> FindSideOfParticle(
+    const grid::GridTables& tables,
+    const SolidsAtFacesOnProcessor& solids,
+    Vec3 position,
+    contact::PlateSide preferred
+) {
+  const contact::PlateSide other = preferred == kAgainstPlate ? kAlongPlate : kAgainstPlate;
+  for (const contact::PlateSide candidate : {preferred, other, contact::PlateSide{}}) {
+    if (ComputeHasFacesOnSide(tables, solids, position, candidate)) {
+      return candidate;
+    }
+  }
+  return std::nullopt;
+}
+
+// Draws a value in [-1, 1].
+double ComputeNextSignedDouble(particles::SplitMix64& generator) {
+  return (2.0 * particles::ComputeNextUnitDouble(generator)) - 1.0;
+}
+
+// Gives each spec of `specs` a random velocity and fitted change, and a mass of 1 to 1.4 times 0.125e-3 kg. Every third
+// spec does not carry its fitted change.
+void ApplyRandomValues(std::vector<ParticleSpec>& specs, std::uint64_t seed) {
+  particles::SplitMix64 generator{.state = seed};
+  std::size_t index = 0;
+  for (ParticleSpec& spec : specs) {
+    spec.mass = 0.125e-3 * (1.0 + (0.1 * static_cast<double>(index % 5)));
+    spec.velocity = {
+        .x = ComputeNextSignedDouble(generator),
+        .y = ComputeNextSignedDouble(generator),
+        .z = ComputeNextSignedDouble(generator),
+    };
+    spec.fitted_velocity_change = {
+        .xx = ComputeNextSignedDouble(generator),
+        .xy = ComputeNextSignedDouble(generator),
+        .xz = ComputeNextSignedDouble(generator),
+        .yx = ComputeNextSignedDouble(generator),
+        .yy = ComputeNextSignedDouble(generator),
+        .yz = ComputeNextSignedDouble(generator),
+        .zx = ComputeNextSignedDouble(generator),
+        .zy = ComputeNextSignedDouble(generator),
+        .zz = ComputeNextSignedDouble(generator),
+    };
+    spec.flags =
+        index % 3 == 0 ? particles::kHasOwnMotion : (particles::kCarriesFittedChange | particles::kHasOwnMotion);
+    ++index;
+  }
+}
+
+// One cloud in the middle of the uniform grid, no solid.
+ParticlesToGridCase BuildInteriorCloudCase() {
+  ParticlesToGridCase scene_case;
+  scene_case.name = "InteriorCloudNoPlate";
+  scene_case.kinds = {SceneMaterialKind::kPlainLiquid};
+  scene_case.specs = BuildCloud(300, {.x = 0.3, .y = 0.3, .z = 0.3}, {.x = 0.9, .y = 0.9, .z = 0.9});
+  ApplyRandomValues(scene_case.specs, particles::kTestSeed + 3);
+  return scene_case;
+}
+
+// A cloud across the size step with a plate at y = 0.4 m. The side of each particle comes from a probe scene with the
+// same grid and plate and no particle.
+std::expected<ParticlesToGridCase, TransferFailure> BuildSizeStepPlateCase() {
+  ParticlesToGridCase scene_case;
+  scene_case.name = "SizeStepCloudWithPlate";
+  scene_case.grid_kind = SceneGridKind::kSizeStep;
+  scene_case.kinds = {SceneMaterialKind::kLiquidWithPlateSide};
+  scene_case.solids = {PlateAtY(0.4)};
+  ParticlesToGridCase probe_case = scene_case;
+  probe_case.name = "probe";
+  const std::expected<ParticlesToGridScene, TransferFailure> probe = BuildParticlesToGridScene(RunOn::kCpu, probe_case);
+  if (!probe.has_value()) {
+    return std::unexpected(probe.error());
+  }
+  const grid::GridTables tables = probe->grid_on_cpu().tables(RunOn::kCpu);
+  const SolidsAtFacesOnProcessor solids = ToSolidsAtFacesOnProcessor(probe->scene_arrays.solids_at_start);
+  scene_case.specs = BuildCloud(200, {.x = 0.1, .y = 0.1, .z = 0.1}, {.x = 1.5, .y = 0.7, .z = 0.7});
+  ApplyRandomValues(scene_case.specs, particles::kTestSeed + 1);
+  for (ParticleSpec& spec : scene_case.specs) {
+    const contact::PlateSide preferred = spec.position.y > 0.4 ? kAlongPlate : kAgainstPlate;
+    const std::optional<contact::PlateSide> side = FindSideOfParticle(tables, solids, spec.position, preferred);
+    if (!side.has_value()) {
+      return std::unexpected(TransferFailure{.error = TransferError::kInternalFault});
+    }
+    spec.plate_side = *side;
+  }
+  return scene_case;
+}
+
+// 150 particles of two materials in [0.3, 0.6)^3, drawn from the seed: a particle's velocity has a random sign and a
+// size from 1e-6 to 1e6 m/s on each axis, so the order of the additions shows in the bits of a sum. Material 0 takes
+// the even draws and material 1 the odd ones.
+std::vector<ParticleSpec> BuildWideRangeSpecs() {
+  std::vector<ParticleSpec> specs = BuildCloud(150, {.x = 0.3, .y = 0.3, .z = 0.3}, {.x = 0.6, .y = 0.6, .z = 0.6});
+  particles::SplitMix64 generator{.state = particles::kTestSeed + 7};
+  const auto draw = [&generator] {
+    const double sign = particles::ComputeNextUnitDouble(generator) < 0.5 ? -1.0 : 1.0;
+    return sign * std::pow(10.0, (12.0 * particles::ComputeNextUnitDouble(generator)) - 6.0);
+  };
+  std::size_t index = 0;
+  for (ParticleSpec& spec : specs) {
+    spec.velocity = {.x = draw(), .y = draw(), .z = draw()};
+    spec.mass = 1.0 + (0.25 * static_cast<double>(index % 4));
+    spec.material_index = index % 2;
+    ++index;
+  }
+  return specs;
+}
+
+// `count` particles of mass 1 kg and velocity {1, 0, 0} m/s along a line of the uniform grid at y = z = 0.15 m.
+std::vector<ParticleSpec> BuildFillerSpecs(std::size_t count) {
+  std::vector<ParticleSpec> specs;
+  for (std::size_t index = 0; index < count; ++index) {
+    ParticleSpec spec;
+    spec.position = {.x = 0.05 + (0.1 * static_cast<double>((index + 1) % 12)), .y = 0.15, .z = 0.15};
+    spec.mass = 1.0;
+    spec.velocity = {.x = 1.0, .y = 0.0, .z = 0.0};
+    specs.push_back(spec);
+  }
+  return specs;
+}
+
+// The side a face carries in the three-sides case, by the height of its centre: below 0.52 m no plate, from 0.52 to
+// 0.68 m the plate kPlateId against its normal, from 0.68 m a plate 9 along its normal.
+contact::PlateSide FindSideByHeight(Vec3 face_position, Axis /*axis*/) {
+  constexpr contact::PlateSide kOtherPlateAlong = {.plate_id = 9, .side = contact::SolidSide::kAlongNormal};
+  if (face_position.z < 0.52) {
+    return {};
+  }
+  return face_position.z < 0.68 ? kAgainstPlate : kOtherPlateAlong;
+}
+
+// Eighteen particles of two materials (ids 1 to 14 of material 0, 15 to 18 of material 1); the velocities of the ids 5,
+// 12 and 16 are +infinity after the grouping. Id 12 stands in an earlier cell place than id 5.
+ParticlesToGridCase BuildNonFiniteVelocityCase() {
+  ParticlesToGridCase scene_case;
+  scene_case.name = "NonFiniteVelocityLowestIdIsFive";
+  scene_case.kinds = {SceneMaterialKind::kLiquidWithPlateSide, SceneMaterialKind::kLiquidWithPlateSide};
+  scene_case.specs = BuildFillerSpecs(18);
+  for (std::size_t index = 14; index < 18; ++index) {
+    scene_case.specs[index].material_index = 1;
+  }
+  scene_case.specs[11].position = {.x = 0.45, .y = 0.45, .z = 0.45};
+  scene_case.specs[4].position = {.x = 0.45, .y = 0.65, .z = 0.65};
+  const Vec3 infinite = {.x = std::numeric_limits<double>::infinity(), .y = 0.0, .z = 0.0};
+  scene_case.velocity_after_grouping = {{5, infinite}, {12, infinite}, {16, infinite}};
+  return scene_case;
+}
+
+// Ids 9 and 4 of material 0 and id 14 of material 1 carry a plate side that no face carries (no solid), so none has a
+// same-side face; the lowest id, 4, is reported, with the axis X.
+ParticlesToGridCase BuildNoSameSideCase() {
+  ParticlesToGridCase scene_case;
+  scene_case.name = "NoFaceOnSameSideLowestIdIsFour";
+  scene_case.kinds = {SceneMaterialKind::kLiquidWithPlateSide, SceneMaterialKind::kLiquidWithPlateSide};
+  scene_case.specs = BuildFillerSpecs(14);
+  scene_case.specs[8].position = {.x = 0.45, .y = 0.65, .z = 0.45};
+  scene_case.specs[3].position = {.x = 0.45, .y = 0.75, .z = 0.65};
+  scene_case.specs[8].plate_side = kAgainstPlate;
+  scene_case.specs[3].plate_side = kAgainstPlate;
+  scene_case.specs[13].material_index = 1;
+  scene_case.specs[13].plate_side = kAgainstPlate;
+  return scene_case;
+}
+
+// Ids 28, 29 and 30 stand at heights 0.49, 0.56 and 0.69 m on three different plate sides, each with faces of its own
+// side around it, so a third side reaches the faces at the middle height.
+ParticlesToGridCase BuildThreeSidesCase() {
+  ParticlesToGridCase scene_case;
+  scene_case.name = "ThreeSidesAtFace";
+  scene_case.kinds = {SceneMaterialKind::kLiquidWithPlateSide};
+  scene_case.specs = BuildFillerSpecs(30);
+  scene_case.specs[27].position = {.x = 0.55, .y = 0.55, .z = 0.49};
+  scene_case.specs[28].position = {.x = 0.55, .y = 0.55, .z = 0.56};
+  scene_case.specs[28].plate_side = kAgainstPlate;
+  scene_case.specs[29].position = {.x = 0.55, .y = 0.55, .z = 0.69};
+  scene_case.specs[29].plate_side = {.plate_id = 9, .side = contact::SolidSide::kAlongNormal};
+  scene_case.plate_side_at_face = FindSideByHeight;
+  return scene_case;
+}
+
+}  // namespace
+
+std::vector<ParticlesToGridCase> BuildParticlesToGridCases() {
+  std::vector<ParticlesToGridCase> cases;
+  cases.push_back(BuildInteriorCloudCase());
+
+  const std::expected<ParticlesToGridCase, TransferFailure> size_step_case = BuildSizeStepPlateCase();
+  EXPECT_TRUE(size_step_case.has_value()) << "the size step case cannot be built";
+  if (size_step_case.has_value()) {
+    cases.push_back(*size_step_case);
+  }
+
+  ParticlesToGridCase two_materials;
+  two_materials.name = "TwoCountedMaterialsOfWideRangeVelocities";
+  two_materials.kinds = {SceneMaterialKind::kLiquidWithPlateSide, SceneMaterialKind::kLiquidWithPlateSide};
+  two_materials.specs = BuildWideRangeSpecs();
+  cases.push_back(two_materials);
+
+  ParticlesToGridCase second_only = two_materials;
+  second_only.name = "SecondOfTwoMaterialsCounted";
+  second_only.material_is_counted = {0, 1};
+  cases.push_back(second_only);
+
+  ParticlesToGridCase sparse;
+  sparse.name = "SparseCloudWithAMinimumWeightSum";
+  sparse.kinds = {SceneMaterialKind::kPlainLiquid};
+  sparse.specs = BuildCloud(40, {.x = 0.3, .y = 0.3, .z = 0.3}, {.x = 0.9, .y = 0.9, .z = 0.9});
+  ApplyRandomValues(sparse.specs, particles::kTestSeed + 5);
+  sparse.min_weight_sum_at_face = 0.3;
+  cases.push_back(sparse);
+
+  cases.push_back(BuildNonFiniteVelocityCase());
+  cases.push_back(BuildNoSameSideCase());
+  cases.push_back(BuildThreeSidesCase());
+  return cases;
+}
+
+std::expected<ParticlesToGridScene, TransferFailure>
+BuildParticlesToGridScene(RunOn run_on, const ParticlesToGridCase& scene_case) {
+  // Steps: 1 the grids  2 the particles  3 the arrays  4 the solids  5 the velocities after the grouping
+  // Step 1: the grid on the processor and, for the GPU, its twin on the CPU.
+  auto built_grid = BuildGridOfKind(scene_case.grid_kind, run_on);
+  if (!built_grid.has_value()) {
+    return std::unexpected(ToTransferFailure(built_grid.error()));
+  }
+  auto test_grid = std::make_unique<grid::TestGrid>(std::move(*built_grid));
+  std::unique_ptr<grid::TestGrid> cpu_grid;
+  if (run_on == RunOn::kGpu) {
+    auto built_twin = BuildGridOfKind(scene_case.grid_kind, RunOn::kCpu);
+    if (!built_twin.has_value()) {
+      return std::unexpected(ToTransferFailure(built_twin.error()));
+    }
+    cpu_grid = std::make_unique<grid::TestGrid>(std::move(*built_twin));
+  }
+  const grid::StaggeredGrid& grid_on_cpu = cpu_grid != nullptr ? cpu_grid->grid : test_grid->grid;
+  std::vector<std::uint8_t> material_is_counted = scene_case.material_is_counted;
+  if (material_is_counted.empty()) {
+    material_is_counted.assign(scene_case.kinds.size(), 1);
+  }
+  if (material_is_counted.size() != scene_case.kinds.size()) {
+    return std::unexpected(TransferFailure{.error = TransferError::kBadInput});
+  }
+
+  // Step 2.
+  const std::vector<particles::MaterialParticlesSettings> materials = BuildSceneMaterials(scene_case.kinds);
+  auto scene_particles = BuildSceneParticles(
+      run_on,
+      test_grid->grid,
+      scene_case.specs,
+      materials,
+      cpu_grid != nullptr ? &cpu_grid->grid : nullptr
+  );
+  if (!scene_particles.has_value()) {
+    return std::unexpected(ToTransferFailure(scene_particles.error()));
+  }
+
+  // Step 3.
+  auto scene_arrays =
+      BuildSceneArrays(run_on, scene_particles->owner->particles, test_grid->grid, 1, FilledFromSolved::kNotKept);
+  if (!scene_arrays.has_value()) {
+    return std::unexpected(scene_arrays.error());
+  }
+
+  // Step 4: the arrays are written through the grid on the CPU, which gives the face centres.
+  const std::expected<void, grid::GridFailure> solids_applied = scene_case.plate_side_at_face
+      ? ApplySolidsAtFacesByFunction(scene_arrays->solids_at_start, grid_on_cpu, 0.0, scene_case.plate_side_at_face)
+      : ApplySolidsAtFaces(scene_arrays->solids_at_start, grid_on_cpu, scene_case.solids, 0.0);
+  if (!solids_applied.has_value()) {
+    return std::unexpected(ToTransferFailure(solids_applied.error()));
+  }
+
+  // Step 5.
+  for (const std::pair<std::uint64_t, Vec3>& velocity : scene_case.velocity_after_grouping) {
+    const std::expected<void, particles::ParticlesFailure> written =
+        ApplyVelocityToParticle(*scene_particles, test_grid->grid, velocity.first, velocity.second);
+    if (!written.has_value()) {
+      return std::unexpected(ToTransferFailure(written.error()));
+    }
+  }
+  return ParticlesToGridScene{
+      .test_grid = std::move(test_grid),
+      .cpu_grid = std::move(cpu_grid),
+      .scene_particles = std::move(*scene_particles),
+      .scene_arrays = std::move(*scene_arrays),
+      .material_is_counted = std::move(material_is_counted),
+      .settings = {.min_weight_sum_at_face = scene_case.min_weight_sum_at_face},
+  };
+}
+
+std::expected<ParticlesToGridResult, TransferFailure>
+ApplyParticlesToGridToScene(ParticlesToGridScene& scene, grid::CellBlockRange blocks) {
+  const ParticlesToGridInputs inputs = {
+      .grid = scene.test_grid->grid,
+      .blocks = blocks,
+      .particles_try = scene.scene_particles.particles_try,
+      .material_is_counted = scene.material_is_counted,
+      .solids_at_start = scene.scene_arrays.solids_at_start,
+      .internal_force_per_area = {},
+      .step_try = 1,
+  };
+  return ParticlesToGrid(
+      inputs,
+      scene.settings,
+      scene.scene_arrays.grid_from_particles,
+      scene.scene_arrays.transfer_buffers
+  );
 }
 
 }  // namespace fluidity::transfer
