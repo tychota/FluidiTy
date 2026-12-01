@@ -8,6 +8,7 @@ fluidity_add_headers(
   grid_at_particle.h
   grid_from_particles.h
   grid_snapshot.h
+  grid_to_particles.h
   linear_fit.h
   material_set.h
   mix_particle_velocity.h
@@ -30,7 +31,7 @@ fluidity_add_headers(
 
 target_sources(
   fluidity
-  PRIVATE grid_snapshot_cpu.cc material_set.cc particles_to_grid_cpu.cc transfer_arrays_cpu.cc transfer_buffers_cpu.cc transfer_memory_estimate.cc transfer_message.cc
+  PRIVATE grid_snapshot_cpu.cc grid_to_particles_cpu.cc material_set.cc particles_to_grid_cpu.cc transfer_arrays_cpu.cc transfer_buffers_cpu.cc transfer_memory_estimate.cc transfer_message.cc
 )
 fluidity_add_gpu_sources(particles_to_grid_gpu.cu)
 # ptxas prints the stack frame and the spills of each GPU function for each architecture, so every compile of the file
@@ -122,6 +123,14 @@ fluidity_add_test(
 )
 fluidity_add_test(
   grid_snapshot_test SOURCES grid_snapshot.test.cc LABEL cpu LINKS fluidity_transfer_test_support
+)
+fluidity_add_test(
+  grid_to_particles_test SOURCES grid_to_particles.test.cc LABEL cpu LINKS fluidity_transfer_test_support
+)
+fluidity_add_test(
+  grid_at_particle_shared_gpu_compile_test
+  SOURCES grid_at_particle.shared.gpu_compile.test.cu
+  LABEL no_gpu
 )
 fluidity_add_test(
   particles_to_grid_no_gpu_test SOURCES particles_to_grid.no_gpu.test.cc LABEL no_gpu LINKS fluidity_transfer_test_support

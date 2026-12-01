@@ -29,6 +29,18 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  grid_to_particles_values_functional_test
+  SOURCES
+  grid_to_particles_values.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_transfer_test_support
+)
+
+fluidity_add_test(
   particles_to_grid_values_functional_test
   SOURCES
   particles_to_grid_values.test.cc

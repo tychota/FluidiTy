@@ -73,6 +73,7 @@
 #include "fluidity/transfer/grid_at_particle.h"
 #include "fluidity/transfer/grid_from_particles.h"
 #include "fluidity/transfer/grid_snapshot.h"
+#include "fluidity/transfer/grid_to_particles.h"
 #include "fluidity/transfer/material_set.h"
 #include "fluidity/transfer/particles_to_grid.h"
 #include "fluidity/transfer/solids_at_faces.h"
@@ -340,6 +341,7 @@ std::vector<std::uint64_t> ToFieldWords(const FilledVelocity& filled_velocity);
 std::vector<std::uint64_t> ToFieldWords(const TransferFailure& transfer_failure);
 std::vector<std::uint64_t> ToFieldWords(const GridAtParticle& grid_at_particle);
 std::vector<std::uint64_t> ToFieldWords(const ParticlesToGridResult& particles_to_grid_result);
+std::vector<std::uint64_t> ToFieldWords(const GridToParticlesResult& grid_to_particles_result);
 std::vector<std::uint64_t> ToFieldWords(
     const grid::StaggeredGrid& staggered_grid,
     grid::CellBlockRange block_range,
@@ -431,5 +433,39 @@ BuildParticlesToGridScene(RunOn run_on, const ParticlesToGridCase& scene_case);
 // step_try 1.
 std::expected<ParticlesToGridResult, TransferFailure>
 ApplyParticlesToGridToScene(ParticlesToGridScene& scene, grid::CellBlockRange blocks);
+
+// The grid, particles and arrays of a scene whose two grid velocities are given by functions, on the CPU. `test_grid`
+// is declared first, so it is destroyed last; `velocity_memory` is declared before the array that lives in it.
+// Move-only.
+struct FieldScene {
+  std::unique_ptr<grid::TestGrid> test_grid;
+  SceneParticles scene_particles;
+  SceneArrays scene_arrays;
+  GridFromParticlesWithMemory face_values;
+  std::unique_ptr<RunMemory> velocity_memory;
+  grid::FaceValues<double> velocity_after_pressure;  // The array SaveGridAfterPressure copied from.
+  std::vector<std::uint8_t> material_is_counted;
+  std::vector<Buffer<GridAtParticle>> grid_at_particles;  // One buffer for each material, as long as its particles.
+};
+
+// Builds a scene of one material of kind `kind` with the particles of `specs`, the solids of `solids` at rest, and two
+// saved grid velocities: every face outside every solid is kFromParticles with the velocity that
+// `velocity_before_forces` gives at its centre and axis, and, after pressure, `velocity_after_pressure`. Both
+// snapshots are saved over every block of the grid (try 1, solids at time 0). A face within 0.2 m (on each axis) of a
+// particle reaches that particle's plate side, so a particle on a plate side other than a face's own reads a filled
+// value there. No solve wrote the set: no cell is solved.
+// Fails: the failure of any builder or of a snapshot stage, as a TransferFailure.
+std::expected<FieldScene, TransferFailure> BuildFieldScene(
+    grid::TestGrid test_grid,
+    std::span<const ParticleSpec> specs,
+    SceneMaterialKind kind,
+    std::span<const contact::Solid> solids,
+    const std::function<double(Vec3 face_position, Axis axis)>& velocity_before_forces,
+    const std::function<double(Vec3 face_position, Axis axis)>& velocity_after_pressure
+);
+
+// Runs GridToParticles on the blocks `blocks` of the scene's grid with the scene's own buffers.
+std::expected<GridToParticlesResult, TransferFailure>
+ApplyGridToParticlesToScene(FieldScene& scene, grid::CellBlockRange blocks);
 
 }  // namespace fluidity::transfer

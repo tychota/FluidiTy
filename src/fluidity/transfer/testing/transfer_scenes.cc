@@ -48,6 +48,7 @@
 #include "fluidity/transfer/grid_at_particle.h"
 #include "fluidity/transfer/grid_from_particles.h"
 #include "fluidity/transfer/grid_snapshot.h"
+#include "fluidity/transfer/grid_to_particles.h"
 #include "fluidity/transfer/material_set.h"
 #include "fluidity/transfer/on_processor_views.h"
 #include "fluidity/transfer/particles_to_grid.h"
@@ -57,6 +58,7 @@
 #include "fluidity/transfer/transfer_buffers.h"
 #include "fluidity/transfer/transfer_error.h"
 #include "fluidity/transfer/transfer_memory_estimate.h"
+#include "fluidity/transfer/transfer_settings.h"
 
 namespace fluidity::transfer {
 namespace {
@@ -1205,6 +1207,15 @@ std::vector<std::uint64_t> ToFieldWords(const ParticlesToGridResult& particles_t
   return {particles_to_grid_result.face_count_from_particles, particles_to_grid_result.face_count_too_few_particles};
 }
 
+std::vector<std::uint64_t> ToFieldWords(const GridToParticlesResult& grid_to_particles_result) {
+  std::vector<std::uint64_t> words;
+  words.reserve(grid_to_particles_result.particle_count_by_reason.size());
+  for (const std::uint64_t particle_count : grid_to_particles_result.particle_count_by_reason) {
+    words.push_back(particle_count);
+  }
+  return words;
+}
+
 std::vector<std::uint64_t> ToFieldWords(
     const grid::StaggeredGrid& staggered_grid,
     grid::CellBlockRange block_range,
@@ -1805,6 +1816,212 @@ ApplyParticlesToGridToScene(ParticlesToGridScene& scene, grid::CellBlockRange bl
       scene.scene_arrays.grid_from_particles,
       scene.scene_arrays.transfer_buffers
   );
+}
+
+namespace {
+
+// For this file only: the sides a face reaches in a field scene: its own side when it is outside every solid, then the
+// plate side of each spec within 0.2 m of its centre, once each, at most kMaxSidesAtFace.
+SidesAtFace FindSidesOfFieldFace(
+    Vec3 face_centre,
+    bool is_outside_solid,
+    contact::PlateSide own_side,
+    std::span<const ParticleSpec> specs
+) {
+  SidesAtFace sides;
+  const auto add_side = [&sides](contact::PlateSide side) {
+    for (std::uint8_t side_number = 0; side_number < sides.count; ++side_number) {
+      if (sides.side[side_number] == side) {
+        return;
+      }
+    }
+    if (sides.count < kMaxSidesAtFace) {
+      sides.side[sides.count] = side;
+      ++sides.count;
+    }
+  };
+  if (is_outside_solid) {
+    add_side(own_side);
+  }
+  for (const ParticleSpec& spec : specs) {
+    const bool is_near = std::abs(spec.position.x - face_centre.x) < 0.2
+        && std::abs(spec.position.y - face_centre.y) < 0.2 && std::abs(spec.position.z - face_centre.z) < 0.2;
+    if (is_near) {
+      add_side(spec.plate_side);
+    }
+  }
+  return sides;
+}
+
+}  // namespace
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): the two functions are the two times, in the order of the steps.
+std::expected<FieldScene, TransferFailure> BuildFieldScene(
+    grid::TestGrid test_grid,
+    std::span<const ParticleSpec> specs,
+    SceneMaterialKind kind,
+    std::span<const contact::Solid> solids,
+    const std::function<double(Vec3 face_position, Axis axis)>& velocity_before_forces,
+    const std::function<double(Vec3 face_position, Axis axis)>& velocity_after_pressure
+) {
+  // Steps: 1 particles and arrays  2 the first velocities and the sides  3 the velocity after pressure
+  //        4 both snapshots  5 the output buffers
+  auto moved_grid = std::make_unique<grid::TestGrid>(std::move(test_grid));
+  const grid::StaggeredGrid& staggered_grid = moved_grid->grid;
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  const std::size_t place_count = std::size_t{tables.block_count} * kFacePlaces;
+
+  // Step 1.
+  const std::array<SceneMaterialKind, 1> kinds = {kind};
+  const auto materials = BuildSceneMaterials(kinds);
+  auto scene_particles = BuildSceneParticles(RunOn::kCpu, staggered_grid, specs, materials);
+  if (!scene_particles.has_value()) {
+    return std::unexpected(ToTransferFailure(scene_particles.error()));
+  }
+  auto scene_arrays =
+      BuildSceneArrays(RunOn::kCpu, scene_particles->owner->particles, staggered_grid, 1, FilledFromSolved::kNotKept);
+  if (!scene_arrays.has_value()) {
+    return std::unexpected(scene_arrays.error());
+  }
+  for (SolidsAtFaces* solids_at_faces : {&scene_arrays->solids_at_start, &scene_arrays->solids_at_end}) {
+    const std::expected<void, grid::GridFailure> applied =
+        ApplySolidsAtFaces(*solids_at_faces, staggered_grid, solids, 0.0);
+    if (!applied.has_value()) {
+      return std::unexpected(ToTransferFailure(applied.error()));
+    }
+  }
+  const std::vector<std::uint8_t> material_is_counted = {1};
+  const std::expected<MaterialSetKey, TransferFailure> set_key = ToMaterialSetKey(material_is_counted, 1);
+  if (!set_key.has_value()) {
+    return std::unexpected(set_key.error());
+  }
+
+  // Step 2.
+  auto face_values =
+      BuildGridFromParticlesByFunction(staggered_grid, scene_arrays->solids_at_start, *set_key, velocity_before_forces);
+  if (!face_values.has_value()) {
+    return std::unexpected(face_values.error());
+  }
+  std::vector<std::uint8_t> outside_solid(place_count);
+  std::vector<contact::PlateSide> own_side(place_count);
+  std::vector<SidesAtFace> sides_reaching(place_count);
+  const bool is_read = grid::ReadValues(scene_arrays->solids_at_start.outside_solid, outside_solid).has_value()
+      && grid::ReadValues(scene_arrays->solids_at_start.side, own_side).has_value();
+  if (!is_read) {
+    return std::unexpected(TransferFailure{.error = TransferError::kInternalFault});
+  }
+  for (std::size_t place = 0; place < place_count; ++place) {
+    if (tables.face_piece_kinds[place] == grid::FacePieceKind::kNotAPiece) {
+      continue;
+    }
+    const grid::FacePlaceIndex face = {.value = static_cast<std::uint32_t>(place)};
+    sides_reaching[place] = FindSidesOfFieldFace(
+        grid::ComputeFacePosition(tables, face),
+        outside_solid[place] != 0,
+        own_side[place],
+        specs
+    );
+  }
+  const std::expected<void, grid::GridFailure> sides_written =
+      grid::WriteValues<SidesAtFace, grid::kFacePlacesPerBlock>(
+          sides_reaching,
+          &face_values->grid_from_particles.sides_reaching
+      );
+  if (!sides_written.has_value()) {
+    return std::unexpected(ToTransferFailure(sides_written.error()));
+  }
+
+  // Step 3: the velocity after pressure, in memory of its own.
+  auto velocity_run_memory = BuildRunMemory(RunOn::kCpu, ComputeRunMemoryPieceBytes(place_count * sizeof(double)));
+  if (!velocity_run_memory.has_value()) {
+    return std::unexpected(ToTransferFailure(velocity_run_memory.error(), 0));
+  }
+  auto velocity_memory = std::make_unique<RunMemory>(std::move(*velocity_run_memory));
+  auto velocity_values = grid::BuildFaceValues<double>(staggered_grid, *velocity_memory);
+  if (!velocity_values.has_value()) {
+    return std::unexpected(ToTransferFailure(velocity_values.error()));
+  }
+  std::vector<double> velocity(place_count);
+  for (std::size_t place = 0; place < place_count; ++place) {
+    if (tables.face_piece_kinds[place] != grid::FacePieceKind::kNotAPiece && outside_solid[place] != 0) {
+      const grid::FacePlaceIndex face = {.value = static_cast<std::uint32_t>(place)};
+      velocity[place] = velocity_after_pressure(grid::ComputeFacePosition(tables, face), grid::ToAxis(face));
+    }
+  }
+  const std::expected<void, grid::GridFailure> velocity_written =
+      grid::WriteValues<double, grid::kFacePlacesPerBlock>(velocity, &*velocity_values);
+  if (!velocity_written.has_value()) {
+    return std::unexpected(ToTransferFailure(velocity_written.error()));
+  }
+
+  // Step 4.
+  const SaveGridInputs inputs = {
+      .grid = staggered_grid,
+      .blocks = staggered_grid.all_blocks(),
+      .material_is_counted = material_is_counted,
+      .grid_from_particles = face_values->grid_from_particles,
+      .solids = scene_arrays->solids_at_start,
+  };
+  const std::expected<void, TransferFailure> before_saved =
+      SaveGridBeforeForces(inputs, scene_arrays->before_forces, scene_arrays->transfer_buffers);
+  if (!before_saved.has_value()) {
+    return std::unexpected(before_saved.error());
+  }
+  const SaveGridInputs inputs_at_end = {
+      .grid = staggered_grid,
+      .blocks = staggered_grid.all_blocks(),
+      .material_is_counted = material_is_counted,
+      .grid_from_particles = face_values->grid_from_particles,
+      .solids = scene_arrays->solids_at_end,
+  };
+  const std::expected<void, TransferFailure> after_saved = SaveGridAfterPressure(
+      inputs_at_end,
+      *velocity_values,
+      nullptr,
+      scene_arrays->after_pressure,
+      scene_arrays->transfer_buffers
+  );
+  if (!after_saved.has_value()) {
+    return std::unexpected(after_saved.error());
+  }
+
+  // Step 5.
+  std::vector<Buffer<GridAtParticle>> grid_at_particles;
+  for (std::size_t material = 0; material < scene_particles->owner->particles.material_count(); ++material) {
+    auto buffer = BuildBuffer<GridAtParticle>(
+        RunOn::kCpu,
+        scene_particles->owner->particles.material(material).max_particle_count
+    );
+    if (!buffer.has_value()) {
+      return std::unexpected(ToTransferFailure(buffer.error(), 0));
+    }
+    grid_at_particles.push_back(std::move(*buffer));
+  }
+  return FieldScene{
+      .test_grid = std::move(moved_grid),
+      .scene_particles = std::move(*scene_particles),
+      .scene_arrays = std::move(*scene_arrays),
+      .face_values = std::move(*face_values),
+      .velocity_memory = std::move(velocity_memory),
+      .velocity_after_pressure = std::move(*velocity_values),
+      .material_is_counted = material_is_counted,
+      .grid_at_particles = std::move(grid_at_particles),
+  };
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+std::expected<GridToParticlesResult, TransferFailure>
+ApplyGridToParticlesToScene(FieldScene& scene, grid::CellBlockRange blocks) {
+  const GridToParticlesInputs inputs = {
+      .grid = scene.test_grid->grid,
+      .blocks = blocks,
+      .particles_try = scene.scene_particles.particles_try,
+      .material_is_counted = scene.material_is_counted,
+      .before_forces = scene.scene_arrays.before_forces,
+      .after_pressure = scene.scene_arrays.after_pressure,
+      .cell_was_solved = nullptr,
+  };
+  return GridToParticles(inputs, scene.grid_at_particles, scene.scene_arrays.transfer_buffers);
 }
 
 }  // namespace fluidity::transfer
