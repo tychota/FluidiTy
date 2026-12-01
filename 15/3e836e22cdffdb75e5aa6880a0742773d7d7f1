@@ -1,0 +1,39 @@
+src/fluidity/transfer/grid_snapshot.h
+  s_57b17a821364a4::t_b79ea099abeabc 19-22,105-112,117-118,131-136,139-140,161-162,175-178,194-199,202-203
+src/fluidity/transfer/grid_snapshot_steps.h
+  s_57b17a821364a4::t_72d081182b44a6 23-24
+src/fluidity/transfer/testing/grid_snapshot_cases.cc
+  s_57b17a821364a4::t_95f7a9057b1d43 10,467-494,933
+src/fluidity/transfer/testing/grid_snapshot_cases.h
+  s_57b17a821364a4::t_64ec7433b3057a 149-153
+src/fluidity/transfer/transfer_buffers.h
+  s_57b17a821364a4::t_a98175e397fef8 106-108
+src/fluidity/transfer/transfer_buffers_cpu.cc
+  s_57b17a821364a4::t_26c295dc3bd4a8 31-32
+src/fluidity/transfer/transfer_memory_estimate.cc
+  s_57b17a821364a4::t_169529aa35021c 152
+src/fluidity/transfer/transfer_memory_estimate.h
+  s_57b17a821364a4::t_1685ab7eeb54c8 69-74
+src/fluidity/transfer/transfer_memory_estimate.test.cc
+  s_57b17a821364a4::t_6497938f490ecd 177
+tests/transfer/grid_snapshot_on_gpu.test.cc
+  s_57b17a821364a4::t_66ebbf252c3efc 150,152,276-333
+tests/transfer/grid_snapshot_steps_in_every_thread_order.test.cc
+  s_57b17a821364a4::t_a00db4f9c0fad6 11,25-27,244,246,253-254,301-339
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "153e836e22cdffdb75e5aa6880a0742773d7d7f1",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
