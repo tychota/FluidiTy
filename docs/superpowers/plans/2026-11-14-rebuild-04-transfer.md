@@ -327,7 +327,7 @@ Task 0, Task 6. **Touches:** `src/fluidity/transfer/testing/transfer_scenes.h`, 
 - Decided, in `fluidity::transfer` (every later task uses these names):
   - Grids, each `(RunOn)`, room `kTestGridCellBlocks`: `BuildUniformGrid` (width 0.1, origin 0, cells 0..11 per axis, 27
     blocks; complete neighbourhoods in `[0.3, 0.9)`), `BuildSizeStepGrid` (biggest width 0.2, two levels; level-0 cells
-    for `x` in `[0, 0.8)`, level-1 (0.1 m) for `x` in `[0.8, 1.6)`; `y`, `z` in `[0, 0.8)`; 9 blocks),
+    for `x` in `[0, 0.8)`, level-1 (0.1 m) for `x` in `[0.8, 1.6)`; `y`, `z` in `[0, 0.8)`; 10 cell blocks, 9 of them with active cells (as built, Task 7)),
     `BuildOneLayerGrid` (width 0.1, `x`, `y` cells 0..11, `z` cell 5 only: 3 x 3 x 1 = 9 blocks).
   - Solids: `kPlateId = 7`; `PlateAtX(x)` a `contact::Solid` from `ToSolid` of a `Plate` at rest, centre `{x, 0.6,
     0.6}`, normal `{1,0,0}`, half thickness 0.01, large enough to cut the domain; `PlateAtY(y)` centre `{0.8, y, 0.6}`,
@@ -720,7 +720,7 @@ which plausible wrong implementation do the tests accept? **Needs:** Task 16. **
   fails if not), `StorageOrderChanged_SameFields` (scene B adds the cloud in a seeded shuffle of its
   cells, stable inside each cell: ids differ across cells and agree in order inside each, as design 7's row says),
   `RunTwice_SameFields`, `SplitIntoTwoRanges_SameFields` (Review Focus 4, Ruling 1: the size-step cloud of 200,
-  `BuildRanges(grid, n)` with n = 5 (two ranges; 1 and 3 give 9 and 3); each range with `BuildRangeWithBorder`, a
+  `BuildRanges(grid, n)` with n = 5 (two ranges of the 10 blocks); each range with `BuildRangeWithBorder`, a
   `GridPiece`, a loaded try (a second `BuildSceneParticles` owner with the same materials) by
   `WriteParticleGroups(loaded, piece, whole)`, `ParticlesToGrid` on the piece with its range; each face of the range
   equals the one-piece run through `block_in_whole_grid()`, by `ToFieldWords`).

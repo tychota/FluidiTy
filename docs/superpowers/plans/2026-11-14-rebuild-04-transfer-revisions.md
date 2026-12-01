@@ -12,3 +12,14 @@
   memory figures are the authority (Ruling 15: Task 6). `transfer_arrays.h` declares the builders (Task 5); scene
   materials name their kinds and Task 10 records the `TwoCountedMaterials` scene (Tasks 7, 10, 17). Each stage task
   lists its `kInternalFault` test and its input checks.
+
+## As built during the build (2026-12-01)
+
+- Task 7: `BuildSizeStepGrid` has 10 cell blocks (the split level-0 cells at x 4..7 need a level-0 block with no
+  active cell); 9 hold active cells. The test keeps its name. `BuildRanges(grid, 3)` gives 3, 3, 3, 1.
+- Task 7: faces farther than twice their cell width from every solid get no side from `ApplySolidsAtFaces`; tests
+  that need a side there (Tasks 12, 16) use `ApplySolidsAtFacesByFunction`. `BuildGridFromParticlesByFunction`
+  takes the `MaterialSetKey`; `ParticleSpec::rest_volume` is resolved at build time.
+- Task 14: Ruling 18 (owner): exact rational reference on lattice sets; no NumPy.
+- Rulings 17 (no `std::array` in shared device headers) and the shared `transfer_status_record.h` (Task 6).
+
