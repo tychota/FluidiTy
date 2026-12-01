@@ -200,7 +200,7 @@ FaceVisit BuildFaceVisitReference(
     }
     entries.push_back({
         .id = particle.id,
-        .contribution = same_side_weight * particle.contribution,
+        .contribution = is_same_side ? (particle.mass * same_side_weight) * particle.velocity_term : 0.0,
         .is_same_side = static_cast<std::uint8_t>(is_same_side ? 1 : 0),
         .source_block = grid::ToCellBlockIndex(list.cell).value,
         .material_index = particle.material_index,

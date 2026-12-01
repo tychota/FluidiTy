@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <memory>
 #include <set>
 #include <span>
@@ -58,6 +59,11 @@ std::set<LatticePoint> BuildLatticeProduct(
   return points;
 }
 
+// Face facts for a scene with no solid: every face is outside every solid and carries no plate side.
+FaceSidesAtPlaces BuildFaceSidesWithNoSolid() {
+  return {.outside_solid = {}, .side = {}};
+}
+
 // The points of all the sets together.
 std::set<LatticePoint> BuildUnion(const std::vector<std::set<LatticePoint>>& sets) {
   std::set<LatticePoint> everything;
@@ -87,7 +93,7 @@ struct ReachedFaces {
 constexpr double kFarAway = 0.5;
 
 ReachedFaces FindReachedFaces(const grid::GridTables& tables, Axis axis, Vec3 position, double area) {
-  const ReferenceParticle particle{.id = 1, .material_index = 0, .position = position, .contribution = 1.0};
+  const ReferenceParticle particle{.id = 1, .material_index = 0, .position = position, .velocity_term = 1.0};
   ReachedFaces reached;
   const std::size_t face_count = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
   for (std::size_t place = 0; place < face_count; ++place) {
@@ -98,7 +104,8 @@ ReachedFaces FindReachedFaces(const grid::GridTables& tables, Axis axis, Vec3 po
     const Vec3 centre = grid::ComputeFacePosition(tables, face);
     const bool is_far = std::abs(centre.x - position.x) > kFarAway || std::abs(centre.y - position.y) > kFarAway
         || std::abs(centre.z - position.z) > kFarAway;
-    if (is_far || BuildFaceVisitReference(tables, std::span(&particle, 1), face).id.empty()) {
+    if (is_far
+        || BuildFaceVisitReference(tables, std::span(&particle, 1), face, BuildFaceSidesWithNoSolid()).id.empty()) {
       continue;
     }
     reached.points.insert(ToLatticePoint(grid::ComputeFacePosition(tables, face)));
@@ -261,9 +268,9 @@ TEST(BuildFaceVisitReference, SizeStepSmallerCellSide_ReachesYFacesOfBothSizes) 
 // places of block 0, id 9 (material 1) in the earlier one, id 2 (material 0) in block 1.
 std::vector<ReferenceParticle> BuildOrderParticles() {
   return {
-      {.id = 4, .material_index = 0, .position = {.x = 0.35, .y = 0.55, .z = 0.65}, .contribution = 1.0},
-      {.id = 9, .material_index = 1, .position = {.x = 0.35, .y = 0.55, .z = 0.55}, .contribution = 1.0},
-      {.id = 2, .material_index = 0, .position = {.x = 0.45, .y = 0.55, .z = 0.55}, .contribution = 1.0},
+      {.id = 4, .material_index = 0, .position = {.x = 0.35, .y = 0.55, .z = 0.65}, .velocity_term = 1.0},
+      {.id = 9, .material_index = 1, .position = {.x = 0.35, .y = 0.55, .z = 0.55}, .velocity_term = 1.0},
+      {.id = 2, .material_index = 0, .position = {.x = 0.45, .y = 0.55, .z = 0.55}, .velocity_term = 1.0},
   };
 }
 
@@ -278,7 +285,7 @@ class OrderScene : public testing::Test {
     const grid::FacePlaceIndex face = FindFaceAt(tables, Axis::kX, kFaceAtPlane04);
     ASSERT_NE(face.value, grid::kNoIndex);
     particles = BuildOrderParticles();
-    visit = BuildFaceVisitReference(tables, particles, face);
+    visit = BuildFaceVisitReference(tables, particles, face, BuildFaceSidesWithNoSolid());
   }
 
   std::unique_ptr<grid::TestGrid> uniform;
@@ -319,7 +326,7 @@ TEST(BuildFaceVisitReference, ParticleOutsideEveryCell_FailsTheTestWithNoVisit) 
   const ReferenceParticle outside{.id = 5, .material_index = 0, .position = {.x = -3.0, .y = 0.5, .z = 0.5}};
   FaceVisit visit;
   EXPECT_NONFATAL_FAILURE(
-      visit = BuildFaceVisitReference(tables, std::span(&outside, 1), face),
+      visit = BuildFaceVisitReference(tables, std::span(&outside, 1), face, BuildFaceSidesWithNoSolid()),
       "particle 5 has no list of nearby faces"
   );
   EXPECT_TRUE(visit.id.empty());
@@ -332,12 +339,17 @@ TEST(FindFirstFaceVisitDifference, TouchingCellsOnly_NamesTheMissingIdOfAFarther
   const grid::GridTables tables = uniform->grid.tables(RunOn::kCpu);
   // The face at x = 0.5 m has the cells 4 and 5 on its sides. The particles of the cells 3 and 6 are 0.11 m away.
   const std::vector<ReferenceParticle> particles = {
-      {.id = 1, .material_index = 0, .position = {.x = 0.39, .y = 0.55, .z = 0.55}, .contribution = 1.0},
-      {.id = 2, .material_index = 0, .position = {.x = 0.45, .y = 0.55, .z = 0.55}, .contribution = 1.0},
-      {.id = 3, .material_index = 0, .position = {.x = 0.55, .y = 0.55, .z = 0.55}, .contribution = 1.0},
-      {.id = 4, .material_index = 0, .position = {.x = 0.61, .y = 0.55, .z = 0.55}, .contribution = 1.0},
+      {.id = 1, .material_index = 0, .position = {.x = 0.39, .y = 0.55, .z = 0.55}, .velocity_term = 1.0},
+      {.id = 2, .material_index = 0, .position = {.x = 0.45, .y = 0.55, .z = 0.55}, .velocity_term = 1.0},
+      {.id = 3, .material_index = 0, .position = {.x = 0.55, .y = 0.55, .z = 0.55}, .velocity_term = 1.0},
+      {.id = 4, .material_index = 0, .position = {.x = 0.61, .y = 0.55, .z = 0.55}, .velocity_term = 1.0},
   };
-  const FaceVisit visit = BuildFaceVisitReference(tables, particles, FindFaceAt(tables, Axis::kX, kFaceAtPlane05));
+  const FaceVisit visit = BuildFaceVisitReference(
+      tables,
+      particles,
+      FindFaceAt(tables, Axis::kX, kFaceAtPlane05),
+      BuildFaceSidesWithNoSolid()
+  );
   ASSERT_EQ(visit.id, (std::vector<std::uint64_t>{1, 2, 3, 4}));
   EXPECT_EQ(FindFirstFaceVisitDifference(visit, visit.id), "");
   const std::vector<std::uint64_t> cells_beside_the_face = {2, 3};
@@ -349,13 +361,13 @@ TEST(FindFirstFaceVisitDifference, BiggerCellSkipped_NamesTheMissingIdOfTheBigge
   ASSERT_TRUE(size_step.has_value());
   const grid::GridTables tables = size_step->grid.tables(RunOn::kCpu);
   const std::vector<ReferenceParticle> particles = {
-      {.id = 1, .material_index = 0, .position = {.x = 0.75, .y = 0.37, .z = 0.37}, .contribution = 1.0},
-      {.id = 2, .material_index = 0, .position = {.x = 0.84, .y = 0.37, .z = 0.37}, .contribution = 1.0},
-      {.id = 3, .material_index = 0, .position = {.x = 0.82, .y = 0.27, .z = 0.37}, .contribution = 1.0},
+      {.id = 1, .material_index = 0, .position = {.x = 0.75, .y = 0.37, .z = 0.37}, .velocity_term = 1.0},
+      {.id = 2, .material_index = 0, .position = {.x = 0.84, .y = 0.37, .z = 0.37}, .velocity_term = 1.0},
+      {.id = 3, .material_index = 0, .position = {.x = 0.82, .y = 0.27, .z = 0.37}, .velocity_term = 1.0},
   };
   const grid::FacePlaceIndex face = FindFaceAt(tables, Axis::kX, {.x = 0.8, .y = 0.35, .z = 0.35});
   ASSERT_NE(face.value, grid::kNoIndex);
-  const FaceVisit visit = BuildFaceVisitReference(tables, particles, face);
+  const FaceVisit visit = BuildFaceVisitReference(tables, particles, face, BuildFaceSidesWithNoSolid());
   ASSERT_EQ(visit.id.size(), 3U);
   EXPECT_EQ(FindFirstFaceVisitDifference(visit, visit.id), "");
   std::vector<std::uint64_t> without_the_bigger_cell;
@@ -374,32 +386,37 @@ TEST(FindFirstFaceVisitDifference, SmallerCellsSkipped_NamesTheMissingIdOfASmall
   ASSERT_TRUE(size_step.has_value());
   const grid::GridTables tables = size_step->grid.tables(RunOn::kCpu);
   const std::vector<ReferenceParticle> particles = {
-      {.id = 1, .material_index = 0, .position = {.x = 0.75, .y = 0.37, .z = 0.37}, .contribution = 1.0},
-      {.id = 2, .material_index = 0, .position = {.x = 0.84, .y = 0.37, .z = 0.37}, .contribution = 1.0},
-      {.id = 3, .material_index = 0, .position = {.x = 0.82, .y = 0.42, .z = 0.43}, .contribution = 1.0},
+      {.id = 1, .material_index = 0, .position = {.x = 0.75, .y = 0.37, .z = 0.37}, .velocity_term = 1.0},
+      {.id = 2, .material_index = 0, .position = {.x = 0.84, .y = 0.37, .z = 0.37}, .velocity_term = 1.0},
+      {.id = 3, .material_index = 0, .position = {.x = 0.82, .y = 0.42, .z = 0.43}, .velocity_term = 1.0},
   };
   const grid::FacePlaceIndex face = FindFaceAt(tables, Axis::kY, {.x = 0.7, .y = 0.4, .z = 0.3});
   ASSERT_NE(face.value, grid::kNoIndex);
-  const FaceVisit visit = BuildFaceVisitReference(tables, particles, face);
+  const FaceVisit visit = BuildFaceVisitReference(tables, particles, face, BuildFaceSidesWithNoSolid());
   ASSERT_EQ(visit.id.size(), 3U);
   EXPECT_EQ(FindFirstFaceVisitDifference(visit, visit.id), "");
-  std::vector<std::uint64_t> without_the_smaller_cells;
-  for (const std::uint64_t id : visit.id) {
-    if (id == 1) {
-      without_the_smaller_cells.push_back(id);
-    }
-  }
+  std::vector<std::uint64_t> without_the_smaller_cells = visit.id;
+  std::erase_if(without_the_smaller_cells, [](std::uint64_t id) {
+    return id != 1;
+  });
   const std::string words = FindFirstFaceVisitDifference(visit, without_the_smaller_cells);
-  const bool is_named = words.starts_with("missing id 2: ") || words.starts_with("missing id 3: ");
-  EXPECT_TRUE(is_named) << words;
+  const auto first_smaller_cell_id = std::ranges::find_if(visit.id, [](std::uint64_t id) {
+    return id != 1;
+  });
+  ASSERT_NE(first_smaller_cell_id, visit.id.end());
+  EXPECT_TRUE(words.starts_with("missing id " + std::to_string(*first_smaller_cell_id) + ": ")) << words;
 }
 
 TEST(FindFirstFaceVisitDifference, OrderFaults_NameTheFirstDifferingPosition) {
   const auto uniform = BuildUniformGrid(RunOn::kCpu);
   ASSERT_TRUE(uniform.has_value());
   const grid::GridTables tables = uniform->grid.tables(RunOn::kCpu);
-  const FaceVisit visit =
-      BuildFaceVisitReference(tables, BuildOrderParticles(), FindFaceAt(tables, Axis::kX, kFaceAtPlane04));
+  const FaceVisit visit = BuildFaceVisitReference(
+      tables,
+      BuildOrderParticles(),
+      FindFaceAt(tables, Axis::kX, kFaceAtPlane04),
+      BuildFaceSidesWithNoSolid()
+  );
   ASSERT_EQ(visit.id, (std::vector<std::uint64_t>{4, 9, 2}));
   // A block's particles merged by id: 2, 4, 9.
   const std::vector<std::uint64_t> merged_by_id = {2, 4, 9};
@@ -427,11 +444,12 @@ TEST(FindFirstFaceVisitDifference, UncountedMaterialKept_NamesTheExtraId) {
   // A particle of an uncounted material 2 reaches the face too, but the caller leaves it out of the call.
   std::vector<ReferenceParticle> all_particles = counted_particles;
   all_particles.push_back(
-      {.id = 20, .material_index = 2, .position = {.x = 0.35, .y = 0.56, .z = 0.56}, .contribution = 1.0}
+      {.id = 20, .material_index = 2, .position = {.x = 0.35, .y = 0.56, .z = 0.56}, .velocity_term = 1.0}
   );
-  const FaceVisit with_uncounted_particle = BuildFaceVisitReference(tables, all_particles, face);
+  const FaceVisit with_uncounted_particle =
+      BuildFaceVisitReference(tables, all_particles, face, BuildFaceSidesWithNoSolid());
   ASSERT_EQ(with_uncounted_particle.id.size(), 4U);
-  const FaceVisit counted_only = BuildFaceVisitReference(tables, counted_particles, face);
+  const FaceVisit counted_only = BuildFaceVisitReference(tables, counted_particles, face, BuildFaceSidesWithNoSolid());
   const std::string words = FindFirstFaceVisitDifference(counted_only, with_uncounted_particle.id);
   EXPECT_EQ(words.rfind("extra id 20: ", 0), 0U) << words;
 }
@@ -455,7 +473,7 @@ std::string FindSceneShapeFault(const grid::GridTables& tables) {
     const grid::CellCoord cell = FindCellCoordAt(tables, particle.position);
     const grid::CellCoord expected_cell = cells_by_position_in_material[index % 6];
     const bool is_shape = particle.id == index + 1 && particle.material_index == index / 6
-        && particle.contribution == kTwoCountedMaterialsVelocityX[index] && cell.x == expected_cell.x
+        && particle.velocity_term == kTwoCountedMaterialsVelocityX[index] && cell.x == expected_cell.x
         && cell.y == expected_cell.y && cell.z == expected_cell.z;
     if (!is_shape) {
       return "particle " + std::to_string(index + 1) + " is not where the scene puts it";
@@ -494,7 +512,12 @@ class TwoCountedMaterialsScene : public testing::Test {
     ASSERT_TRUE(built.has_value());
     uniform = std::make_unique<grid::TestGrid>(*std::move(built));
     tables = uniform->grid.tables(RunOn::kCpu);
-    visit = BuildFaceVisitReference(tables, kTwoCountedMaterialsParticles, kTwoCountedMaterialsFace);
+    visit = BuildFaceVisitReference(
+        tables,
+        kTwoCountedMaterialsParticles,
+        kTwoCountedMaterialsFace,
+        BuildFaceSidesWithNoSolid()
+    );
   }
 
   std::unique_ptr<grid::TestGrid> uniform;
@@ -564,7 +587,7 @@ ReferenceParticle BuildParticleOnPlateSide(std::uint64_t id, contact::PlateSide 
       .material_index = 0,
       .position = {.x = 0.53, .y = 0.47, .z = 0.55},
       .plate_side = plate_side,
-      .contribution = 1.0,
+      .velocity_term = 1.0,
   };
 }
 
@@ -605,7 +628,8 @@ TEST_F(PlateSideScene, FaceOnTheAlongSide_BothAreVisitedOnlyTheAlongParticleAdds
   // The same particle with every face kept (no plate) gives the face a smaller weight.
   ReferenceParticle no_plate_particle = particles[0];
   no_plate_particle.plate_side = {};
-  const FaceVisit no_plate_visit = BuildFaceVisitReference(tables, std::span(&no_plate_particle, 1), face);
+  const FaceVisit no_plate_visit =
+      BuildFaceVisitReference(tables, std::span(&no_plate_particle, 1), face, BuildFaceSidesWithNoSolid());
   ASSERT_EQ(no_plate_visit.id.size(), 1U);
   EXPECT_GT(visit.contribution[0], 0.0);
   EXPECT_GT(visit.contribution[0], no_plate_visit.contribution[0]);
@@ -657,8 +681,24 @@ TEST_F(PlateSideScene, EveryXFace_SameSideWeightsOfOneParticleAddUpToOne) {
     const SameSideTotals totals = ComputeSameSideTotals(tables, particle, face_sides);
     EXPECT_NEAR(totals.weight_sum, 1.0, 1e-12) << "particle " << particle.id;
     EXPECT_EQ(totals.visited_faces, 27) << "particle " << particle.id;
-    EXPECT_LT(totals.adding_faces, totals.visited_faces) << "particle " << particle.id;
   }
+}
+
+// The particle along the plate adds at 18 of the 27 faces it reaches, the one against it at 9.
+TEST_F(PlateSideScene, EveryXFace_AddingFacesAreEighteenAlongAndNineAgainst) {
+  EXPECT_EQ(ComputeSameSideTotals(tables, particles[0], face_sides).adding_faces, 18);
+  EXPECT_EQ(ComputeSameSideTotals(tables, particles[1], face_sides).adding_faces, 9);
+}
+
+// A visited particle on the other side adds 0 whatever its value, so a NaN value does not reach the sum.
+TEST_F(PlateSideScene, OtherSideParticleWithNanValue_AddsZeroSoTheSumStaysFinite) {
+  const grid::FacePlaceIndex face = FindFaceAt(tables, Axis::kX, {.x = 0.5, .y = 0.45, .z = 0.55});
+  ASSERT_NE(face.value, grid::kNoIndex);
+  particles[1].velocity_term = std::numeric_limits<double>::quiet_NaN();
+  const FaceVisit visit = BuildFaceVisitReference(tables, particles, face, face_sides);
+  ASSERT_EQ(visit.is_same_side, (std::vector<std::uint8_t>{1, 0}));
+  EXPECT_EQ(visit.contribution[1], 0.0);
+  EXPECT_TRUE(std::isfinite(ComputeOrderedSumReference(visit)));
 }
 
 }  // namespace

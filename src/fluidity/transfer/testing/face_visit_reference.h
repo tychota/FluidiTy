@@ -20,12 +20,16 @@
 //   A visited particle on the other side adds 0. The reference builds that mask from the two arrays of
 //   FaceSidesAtPlaces; it does not call the stage's FindSameSideFaces.
 //
+// Grouping: a contribution is computed in the order design 04 writes the momentum term, `m_p n_f (v_p,a + ...)`, left
+//   to right: `(mass * weight) * velocity_term`. The particles-to-grid stage must group its product the same way, so
+//   that its momentum and this reference agree to the bit and not only to rounding.
+//
 // Words:
 //   counted particle  a particle of a material that the call counts; the caller passes only those
 //   `source_block`    the cell block that holds the cell the particle is in (the cell FindCellAt gives)
 //   cell place        the place of that cell in the grid's cell arrays: block * 64 + place in the block
-//   contribution      what the particle adds to the face: its same-side weight at the face times its own value, or 0
-//                     for a particle on the other side
+//   contribution      what the particle adds to the face: (mass * its same-side weight at the face) * its velocity
+//                     term, or 0 for a particle on the other side
 //   same side         a particle and a face are on the same side when the face is outside every solid and its side
 //                     equals the particle's plate side
 // Owns:    ReferenceParticle, FaceSidesAtPlaces, FaceVisit, BuildFaceVisitReference, ComputeOrderedSumReference,
@@ -64,7 +68,9 @@ struct ReferenceParticle {
   // The side the particle is committed to, or {0, kNoPlate}. A particle reaches a face whatever its side; only a
   // particle on the face's side adds to it.
   contact::PlateSide plate_side{};
-  double contribution = 0;  // The particle's own value, before the weight: mass times velocity along the face's axis.
+  double mass = 1.0;  // kg. The particle's mass.
+  // The velocity term of the face's axis, before the weight: v_p,a plus the carried change term, in m/s.
+  double velocity_term = 0;
 };
 
 // What a face is, as the stage reads it, for every face place of the grid. Both arrays are indexed by face place.
@@ -79,7 +85,7 @@ struct FaceSidesAtPlaces {
 // arrays have equal length.
 struct FaceVisit {
   std::vector<std::uint64_t> id;  // Particle ids, in visit order.
-  // The particle's same-side weight at the face times ReferenceParticle::contribution; 0 when it is not same side.
+  // (mass * same-side weight) * velocity term of the particle; 0 when it is not same side, whatever its value.
   std::vector<double> contribution;
   std::vector<std::uint8_t> is_same_side;  // 1 when the particle is on the face's side and adds, 0 when it adds 0.
   std::vector<std::uint32_t> source_block;  // Index of the cell block of the particle's cell.
@@ -94,9 +100,9 @@ struct FaceVisit {
 //   A face exactly one and a half cell widths away is listed and has weight 0, so it is not reached. Each reaching
 //   particle is then tested for its side: when the face is on the particle's side, the weight is made again with only
 //   the particle's same-side faces kept (outside every solid and carrying the particle's plate side), and the
-//   contribution is that weight times the particle's value; otherwise the contribution is 0. The reaching particles
-//   are put in one flat std::sort by (block of the particle's cell, material index, cell place, id).
-// Units: m, world, for the positions; the contribution has the unit of ReferenceParticle::contribution.
+//   contribution is (mass * that weight) * the particle's velocity term; otherwise the contribution is 0. The reaching
+//   particles are put in one flat std::sort by (block of the particle's cell, material index, cell place, id).
+// Units: m, world, for the positions; the contribution is in kg m/s.
 // Requires: `tables` is a grid on the CPU; `face` is a place of one of its blocks; every particle in
 //   `counted_particles` belongs to a counted material (the caller leaves out the others) and has a finite position;
 //   each non-empty array of `face_sides` covers every face place of the grid.
@@ -106,7 +112,7 @@ FaceVisit BuildFaceVisitReference(
     const grid::GridTables& tables,
     std::span<const ReferenceParticle> counted_particles,
     grid::FacePlaceIndex face,
-    const FaceSidesAtPlaces& face_sides = {}
+    const FaceSidesAtPlaces& face_sides
 );
 
 // Adds the contributions of `visit` as the stated rule orders them, with no tree sum. A particle that is not same side
@@ -158,7 +164,7 @@ double ComputeSumInOrder(const FaceVisit& visit, SumOrder sum_order);
 // hold particles of both materials: the earlier place holds the lowest and the highest id of a material and the later
 // place the middle one, so the ids of one material interleave across its places.
 //
-// The contribution of a particle is its mass (1 kg) times kTwoCountedMaterialsVelocityX, by id: the values 1e16, 1 and
+// The mass of a particle is 1 kg and its velocity term is kTwoCountedMaterialsVelocityX, by id: the values 1e16, 1 and
 // -1e16 make each addition round, so the six orders of SumOrder add up to six different doubles.
 inline constexpr std::array<double, 12> kTwoCountedMaterialsVelocityX = {
     1e16,
@@ -184,74 +190,74 @@ inline constexpr std::array<ReferenceParticle, 12> kTwoCountedMaterialsParticles
             .id = 1,
             .material_index = 0,
             .position = {.x = 0.32104163304356625, .y = 0.5393277624672435, .z = 0.5884854199193602},
-            .contribution = 1e+16,
+            .velocity_term = 1e+16,
         },
         {
             .id = 2,
             .material_index = 0,
             .position = {.x = 0.35636123570112677, .y = 0.560252725590717, .z = 0.6616189186023951},
-            .contribution = 1,
+            .velocity_term = 1,
         },
         {
             .id = 3,
             .material_index = 0,
             .position = {.x = 0.3160980239851813, .y = 0.5429544672007108, .z = 0.5851839021835278},
-            .contribution = -1e+16,
+            .velocity_term = -1e+16,
         },
         {
             .id = 4,
             .material_index = 0,
             .position = {.x = 0.48562968921754096, .y = 0.591579752064635, .z = 0.574465776827978},
-            .contribution = 1,
+            .velocity_term = 1,
         },
         {
             .id = 5,
             .material_index = 0,
             .position = {.x = 0.43237588376504577, .y = 0.527215642162509, .z = 0.6038435613538335},
-            .contribution = 1e+16,
+            .velocity_term = 1e+16,
         },
         {
             .id = 6,
             .material_index = 0,
             .position = {.x = 0.450492014092407, .y = 0.5065112704063576, .z = 0.5877245066027265},
-            .contribution = -1e+16,
+            .velocity_term = -1e+16,
         },
         {
             .id = 7,
             .material_index = 1,
             .position = {.x = 0.385112415315485, .y = 0.5150389259925804, .z = 0.5125755268554271},
-            .contribution = 1,
+            .velocity_term = 1,
         },
         {
             .id = 8,
             .material_index = 1,
             .position = {.x = 0.30072776092787884, .y = 0.5560289810041255, .z = 0.6443854002306616},
-            .contribution = 1,
+            .velocity_term = 1,
         },
         {
             .id = 9,
             .material_index = 1,
             .position = {.x = 0.3316139078717453, .y = 0.5395413500626001, .z = 0.5603204335925049},
-            .contribution = 1,
+            .velocity_term = 1,
         },
         {
             .id = 10,
             .material_index = 1,
             .position = {.x = 0.46437758705983995, .y = 0.5505225992510999, .z = 0.5738512705668056},
-            .contribution = 1e+16,
+            .velocity_term = 1e+16,
         },
         {
             .id = 11,
             .material_index = 1,
             // NOLINTNEXTLINE(modernize-use-std-numbers): a drawn coordinate, not the constant it is near.
             .position = {.x = 0.49482423951703125, .y = 0.5644358493432372, .z = 0.603420149719287},
-            .contribution = 1,
+            .velocity_term = 1,
         },
         {
             .id = 12,
             .material_index = 1,
             .position = {.x = 0.45285979066295906, .y = 0.5334467564973422, .z = 0.5567665087004933},
-            .contribution = -1e+16,
+            .velocity_term = -1e+16,
         },
     },
 };
