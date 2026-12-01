@@ -245,6 +245,13 @@ enum class GridOnlyReason : std::uint8_t {                    // NEW. First that
   kSpreadNotInvertible,            // The nearby faces do not span three directions on some axis.
 };
 inline constexpr int kGridOnlyReasonCount = 6;
+// As built (Task 22): a nearby face is one of positive weight. ParticlesToGrid records a plate side in sides_reaching
+// only for a positive weight, so a face of weight 0 may have no entry for the side and is not read (reading it could be
+// kInternalFault; a face that is itself a source of that side reads fine).
+// As built (Task 22): ComputeGridAtParticle takes a defaulted out-parameter grid::FacePlaceIndex* failing_face (null
+// allowed), written on kFaceCannotBeFilled and on the kInternalFault of a face it reads (not for a position outside
+// every active cell), so the stage can fill TransferFailure.face on both processors; the GPU half's per-item function
+// uses the same signature.
 struct GridAtParticle {                                       // NEW
   Vec3 grid_velocity_at_particle;  // m/s, after pressure.                                   DECIDED
   Vec3 own_motion;                 // m/s. Particle velocity minus grid velocity before forces at the
