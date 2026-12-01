@@ -897,7 +897,11 @@ between stages.
 | `TransferStatusRecord` (shared `transfer_status_record.h`, as built Task 6) | `failure_key` (`kNoFailureKey` = all ones when none, so the integer minimum keeps the first), 6 reason counts, 2 face counts | transfer, one per pass | 72 |
 
 GPU functions: one thread per particle for pass 2 and for `GridToParticles`; one thread per face for passes
-3 and 4 and for the fills; one launch per set and stage. The counted material indexes are read from the host
+3 and 4; one launch per set and stage. As built (Task 21): the fill pass has one thread per face place and plate side
+of the range (item i is place i / kMaxSidesAtFace, side i % kMaxSidesAtFace); the copy pass has one thread per face
+place of the grid. They are two launches on the default stream, the copy first. A fill failure key is
+`ToTransferFailureKey(kPassFills, place * kMaxSidesAtFace + side)`, with the place index of the whole grid, so the
+first failure is the lowest place, then the lowest side. The counted material indexes are read from the host
 `material_is_counted` before launch and passed as a short list in ascending order; a face thread loops over
 that list, so the device never reads the mask. The first failure is kept with an integer minimum on
 (pass, id), which does not depend on thread order. Reason counts and face counts are integer sums. Returned to the CPU per call: the

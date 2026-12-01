@@ -854,8 +854,9 @@ fill thread keep, and where is it written? (3) which plausible wrong implementat
 **Brief:**
 - Design sections: 6 (one thread per face for the fills), 3, 7 ("GPU tests").
 - Decided: one grid-stride function over face places and sides calling `ApplyFillAt(...)` (copies the face's values,
-  writes `ComputeFill`'s result, returns the failure key); key `ToTransferFailureKey(pass, face)`, `atomicMin`. Measure
-  the fill function's frame, write it, add a `kDriverStack` entry if above the default.
+  writes `ComputeFill`'s result, returns the failure key); key `ToTransferFailureKey(pass, place x kMaxSidesAtFace +
+  side)` (as built: one fill thread per face place and side, a copy launch before it), `atomicMin`. Measure the fill
+  function's frame, write it, add a `kDriverStack` entry if above the default.
 - Tests: functional `cpu`: `GridSnapshotSteps, EveryThreadBlockAndThread_SameFieldsAsCpu` (every scene of Tasks 19 and
   20, `ComputeLaunchSize(face places x kMaxSidesAtFace)`, launch order and reverse). `no_gpu`: `SaveGridBeforeForces,
   GpuWithoutAGpu_IsRunOnCallFailed`, `SaveGridAfterPressure, GpuWithoutAGpu_IsRunOnCallFailed`. `gpu`:
