@@ -9,14 +9,15 @@
 //
 // Words:
 //   source face  a face whose own value other faces may be filled from
-// Owns:    GridTime, GridSnapshot, SaveGridInputs, SaveGridBeforeForces
+// Owns:    GridTime, GridSnapshot, SaveGridInputs, SaveGridBeforeForces, SaveGridAfterPressure
 // Uses:    CPU-only guard (base/cpu_only.h), FaceValues, GridVersion (grid/grid_values.h, grid/grid_ids.h),
 //          CellBlockRange (grid/grid_ids.h), StaggeredGrid (grid/staggered_grid.h), MaterialSetKey
 //          (transfer/material_set.h), FaceValueKind, FilledVelocitiesAtFace (transfer/face_value_types.h),
 //          GridFromParticles (transfer/grid_from_particles.h), SolidsAtFaces (transfer/solids_at_faces.h),
 //          TransferBuffers (transfer/transfer_buffers.h), TransferFailure (transfer/transfer_error.h),
 //          PlateSide (contact/solid_shapes.h)
-// Implementation uses: ComputeFilledVelocity (transfer/filled_velocity.h), ToMaterialSetKey
+// Implementation uses: ComputeFilledVelocity (transfer/filled_velocity.h), ComputeFill, ComputeIsSourceOnSide
+//          (transfer/fill_face.h), ToMaterialSetKey
 //          (transfer/material_set.h), CheckGridVersion (grid/grid_values.h), ToGridSnapshotOnProcessor,
 //          ToSolidsAtFacesOnProcessor (transfer/transfer_arrays.h), ToTransferFailure (transfer/failure_mapping.h)
 // Used by: the snapshot stages and the grid-to-particle stage
@@ -128,5 +129,58 @@ struct SaveGridInputs {
 // Read: docs/method-paper/fluidity-method.typ <sec-transfer>
 std::expected<void, TransferFailure>
 SaveGridBeforeForces(const SaveGridInputs& inputs, GridSnapshot& before_forces, TransferBuffers& transfer_buffers);
+
+// Saves the face velocities of one material set after the pressure solve, with the velocity every plate side reads at
+// every face, from all source faces and from solved source faces only (design 04, 3, 5.4 and 5.5).
+//
+// Method: Step 1 checks the inputs. Step 2 copies velocity from `velocity_after_pressure`, side and outside_solid from
+//   `inputs.solids`, and value_kind from `inputs.grid_from_particles`, except that a face with `was_solved` 1 and kind
+//   kNoValue is recorded as kFromSolve (a solve writes no kind); is_source is 1 for a face of kind kFromParticles or
+//   kFromSolve and 0 for every other kind, for every face piece of every block of `inputs.grid`. Step 3 gives each face
+//   piece of `inputs.blocks`, in ascending face place index, one entry of `filled` for each side in its sides_reaching,
+//   in that order, as SaveGridBeforeForces does, from every source face. Step 4, when `was_solved` is not null, gives
+//   each of those faces and sides one entry of `filled_from_solved`: the face's own velocity with kind kNotNeeded when
+//   the face is a source face of that side that a solve wrote, else the fill from solved source faces only
+//   (ComputeFill with `was_solved`). A face with no solved source face and no solid of the side gets kind
+//   kNoSolvedSource and velocity 0, which is not a failure. Entries past the sides, and places that hold no face piece,
+//   are the empty value. Places that hold no face piece get velocity 0, kNoValue, is_source 0, the empty side and
+//   outside_solid 1. The entries of `filled` and `filled_from_solved` for blocks outside `inputs.blocks` are not
+//   written. With `was_solved` null, `filled_from_solved` is not touched.
+// Order of failures: by step, then by lowest face place index (step 3). The processor check (kRunOnCallFailed) comes
+//   before step 1. Step 1 checks, in this order: the material mask, the range, the time of `after_pressure` (a
+//   before-forces output is kWrongStageOrder), the step try of `grid_from_particles` (not 0), its material set against
+//   the mask, whether `after_pressure.filled_from_solved` has room when `was_solved` is not null, then the grid version
+//   and block count of every array the call reads or writes. The earlier check wins when two inputs are bad.
+// Units: SI, as GridSnapshot. `velocity_after_pressure` is m/s.
+// Example: as SaveGridBeforeForces, with the face at x = 0.5 m solved and the face at x = 0.4 m not solved: `filled`
+//   fits both faces, and `filled_from_solved` for the side holds the fit of the solved faces only, so a 1e30 value in
+//   an unsolved face changes `filled_from_solved` not at all.
+// Requires: `inputs.grid` and `after_pressure` are on the CPU; `velocity_after_pressure`, `was_solved` (when not null),
+//   the arrays of `inputs.solids`, `inputs.grid_from_particles` and `after_pressure` are bound to `inputs.grid`;
+//   `inputs.solids` is at the end pose; `velocity_after_pressure` and `was_solved` are not `after_pressure`'s arrays;
+//   the caller does not change them during the call; the arrays of the border blocks of `inputs.grid` hold the values
+//   of the whole grid when `inputs.grid` is a grid piece.
+// Fails: kBadInput            material_is_counted is not one entry of 0 or 1 with at least one 1 (magnitude = the
+//                             material index at fault or the length), `blocks` reaches past the grid's blocks, or
+//                             `was_solved` is not null and `after_pressure` was built without filled_from_solved
+//        kWrongStageOrder     after_pressure.time is not kAfterPressure, or grid_from_particles.step_try is 0
+//        kWrongMaterialSet    grid_from_particles was written for another set than the mask
+//        kWrongGridVersion    an input or output array is bound to another grid version or block count
+//        kFaceCannotBeFilled  a side reaches a face that has no source face and no solid of that side, in `filled`
+//                             (the lowest face place index, its axis). `filled_from_solved` never gives this.
+//        kInternalFault       a face reaches more sides than kMaxSidesAtFace, or a fill reports a fault
+//        kNotFinite           a filled value is not finite
+//        kRunOnCallFailed     a processor other than the CPU
+//        A failed call sets after_pressure.step_try to 0, so any later stage reports kWrongStageOrder. The arrays then
+//        hold unspecified values: they are valid, with step_try, grid_version, material_set and time, only when the
+//        call succeeds. `transfer_buffers` is not changed.
+// Read: docs/method-paper/fluidity-method.typ <sec-transfer>
+std::expected<void, TransferFailure> SaveGridAfterPressure(
+    const SaveGridInputs& inputs,
+    const grid::FaceValues<double>& velocity_after_pressure,
+    const grid::FaceValues<std::uint8_t>* was_solved,
+    GridSnapshot& after_pressure,
+    TransferBuffers& transfer_buffers
+);
 
 }  // namespace fluidity::transfer

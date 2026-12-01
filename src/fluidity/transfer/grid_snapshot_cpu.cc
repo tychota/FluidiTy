@@ -13,6 +13,7 @@
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/transfer/face_value_types.h"
 #include "fluidity/transfer/failure_mapping.h"
+#include "fluidity/transfer/fill_face.h"
 #include "fluidity/transfer/filled_velocity.h"
 #include "fluidity/transfer/grid_from_particles.h"
 #include "fluidity/transfer/grid_snapshot.h"
@@ -46,9 +47,19 @@ std::expected<void, TransferFailure> CheckBoundToGrid(const grid::StaggeredGrid&
   return {};
 }
 
+// For this file only: what one stage reads and writes beside SaveGridInputs and the snapshot.
+struct StageCall {
+  GridTime time;  // The time the stage saves.
+  // The face velocity the snapshot copies. Null before the forces, where the face values of SaveGridInputs are read.
+  const grid::FaceValues<double>* velocity_after_pressure;
+  // Null before the forces and when no solve wrote the set's faces.
+  const grid::FaceValues<std::uint8_t>* was_solved;
+};
+
 // For this file only: checks the grid version of every array the call reads or writes, in the order the arrays are
-// declared: the face values, the solids, the snapshot.
-std::expected<void, TransferFailure> CheckArrayVersions(const SaveGridInputs& inputs, const GridSnapshot& snapshot) {
+// declared: the face values, the solids, the snapshot, then the arrays of an after-pressure call.
+std::expected<void, TransferFailure>
+CheckArrayVersions(const SaveGridInputs& inputs, const GridSnapshot& snapshot, const StageCall& call) {
   const grid::StaggeredGrid& staggered_grid = inputs.grid;
   const std::expected<void, grid::GridFailure> face_values_version_checked =
       grid::CheckGridVersion(staggered_grid, inputs.grid_from_particles.grid_version);
@@ -79,12 +90,46 @@ std::expected<void, TransferFailure> CheckArrayVersions(const SaveGridInputs& in
       return check;
     }
   }
+  if (call.velocity_after_pressure != nullptr) {
+    const std::expected<void, TransferFailure> velocity_checked =
+        CheckBoundToGrid(staggered_grid, *call.velocity_after_pressure);
+    if (!velocity_checked.has_value()) {
+      return velocity_checked;
+    }
+  }
+  if (call.was_solved != nullptr) {
+    const std::expected<void, TransferFailure> solved_checked = CheckBoundToGrid(staggered_grid, *call.was_solved);
+    if (!solved_checked.has_value()) {
+      return solved_checked;
+    }
+    return CheckBoundToGrid(staggered_grid, snapshot.filled_from_solved);
+  }
+  return {};
+}
+
+// For this file only: checks that an after-pressure call has room for what it writes and does not read what it writes.
+std::expected<void, TransferFailure> CheckAfterPressureArrays(const GridSnapshot& snapshot, const StageCall& call) {
+  if (call.was_solved != nullptr && snapshot.filled_from_solved.max_cell_blocks() == 0) {
+    return std::unexpected(BuildBadInput(0.0));
+  }
+  const bool is_velocity_aliased = call.velocity_after_pressure->data() == snapshot.velocity.data();
+  if (is_velocity_aliased) {
+    return std::unexpected(BuildBadInput(1.0));
+  }
+  if (call.was_solved != nullptr) {
+    const std::uint8_t* const solved_flags = call.was_solved->data();
+    const bool is_solved_aliased =
+        solved_flags == snapshot.is_source.data() || solved_flags == snapshot.outside_solid.data();
+    if (is_solved_aliased) {
+      return std::unexpected(BuildBadInput(2.0));
+    }
+  }
   return {};
 }
 
 // For this file only: step 1. Checks the inputs in the order the header lists. Returns the set's key.
 std::expected<MaterialSetKey, TransferFailure>
-CheckCallInputs(const SaveGridInputs& inputs, const GridSnapshot& snapshot) {
+CheckCallInputs(const SaveGridInputs& inputs, const GridSnapshot& snapshot, const StageCall& call) {
   const std::expected<MaterialSetKey, TransferFailure> set_key =
       ToMaterialSetKey(inputs.material_is_counted, inputs.material_is_counted.size());
   if (!set_key.has_value()) {
@@ -94,7 +139,11 @@ CheckCallInputs(const SaveGridInputs& inputs, const GridSnapshot& snapshot) {
   if (range_end > inputs.grid.counts().cell_blocks) {
     return std::unexpected(BuildBadInput(static_cast<double>(range_end)));
   }
-  if (snapshot.time != GridTime::kBeforeForces) {
+  if (snapshot.time != call.time) {
+    // A before-forces output handed to the after-pressure stage is an order fault; the reverse is a bad input.
+    if (call.time == GridTime::kAfterPressure) {
+      return std::unexpected(TransferFailure{.error = TransferError::kWrongStageOrder});
+    }
     return std::unexpected(BuildBadInput(static_cast<double>(snapshot.time)));
   }
   if (inputs.grid_from_particles.step_try == 0) {
@@ -108,7 +157,13 @@ CheckCallInputs(const SaveGridInputs& inputs, const GridSnapshot& snapshot) {
         }
     );
   }
-  const std::expected<void, TransferFailure> versions_checked = CheckArrayVersions(inputs, snapshot);
+  if (call.time == GridTime::kAfterPressure) {
+    const std::expected<void, TransferFailure> arrays_checked = CheckAfterPressureArrays(snapshot, call);
+    if (!arrays_checked.has_value()) {
+      return std::unexpected(arrays_checked.error());
+    }
+  }
+  const std::expected<void, TransferFailure> versions_checked = CheckArrayVersions(inputs, snapshot, call);
   if (!versions_checked.has_value()) {
     return std::unexpected(versions_checked.error());
   }
@@ -116,10 +171,16 @@ CheckCallInputs(const SaveGridInputs& inputs, const GridSnapshot& snapshot) {
 }
 
 // For this file only: step 2. Copies the face values and the solids' answers into the snapshot for every block of the
-// grid, and marks the source faces. A place that holds no face piece gets the fixed empty values.
-void ApplyFaceCopies(const SaveGridInputs& inputs, const grid::GridTables& tables, GridSnapshot& snapshot) {
+// grid, and marks the source faces. A place that holds no face piece gets the fixed empty values. A face that a solve
+// wrote (`was_solved` 1) and that has no value kind is recorded as kFromSolve; `was_solved` is null before the forces.
+void ApplyFaceCopies(
+    const SaveGridInputs& inputs,
+    const double* own_velocity,
+    const std::uint8_t* was_solved,
+    const grid::GridTables& tables,
+    GridSnapshot& snapshot
+) {
   const std::uint64_t place_count = std::uint64_t{tables.block_count} * grid::kFacePlacesPerBlock;
-  const double* const own_velocity = inputs.grid_from_particles.velocity.data();
   const FaceValueKind* const own_kind = inputs.grid_from_particles.value_kind.data();
   const std::uint8_t* const own_outside_solid = inputs.solids.outside_solid.data();
   const contact::PlateSide* const own_side = inputs.solids.side.data();
@@ -132,22 +193,44 @@ void ApplyFaceCopies(const SaveGridInputs& inputs, const grid::GridTables& table
       snapshot.outside_solid.data()[place] = 1;
       continue;
     }
-    const bool is_trusted =
-        own_kind[place] == FaceValueKind::kFromParticles || own_kind[place] == FaceValueKind::kFromSolve;
+    const bool is_solved_without_kind =
+        was_solved != nullptr && was_solved[place] != 0 && own_kind[place] == FaceValueKind::kNoValue;
+    const FaceValueKind saved_kind = is_solved_without_kind ? FaceValueKind::kFromSolve : own_kind[place];
+    const bool is_trusted = saved_kind == FaceValueKind::kFromParticles || saved_kind == FaceValueKind::kFromSolve;
     snapshot.velocity.data()[place] = own_velocity[place];
-    snapshot.value_kind.data()[place] = own_kind[place];
+    snapshot.value_kind.data()[place] = saved_kind;
     snapshot.is_source.data()[place] = is_trusted ? 1 : 0;
     snapshot.side.data()[place] = own_side[place];
     snapshot.outside_solid.data()[place] = own_outside_solid[place];
   }
 }
 
-// For this file only: step 3. Gives each face piece of the range its entries of `filled`, in ascending place order.
-// Reports the first face that cannot be filled.
+// For this file only: the entry of `filled_from_solved` for one side at one face. A solved source face of the side is
+// read directly; any other face is filled from the solved source faces only, and a face with none and no solid is
+// kNoSolvedSource, not an error.
+FilledVelocity ComputeSolvedOnlyEntry(
+    const grid::GridTables& tables,
+    const GridSnapshotOnProcessor& snapshot_arrays,
+    const SolidsAtFacesOnProcessor& solids,
+    const std::uint8_t* was_solved,
+    const FilledVelocityInputs& wanted,
+    TransferError* error
+) {
+  *error = TransferError::kNone;
+  if (ComputeIsSourceOnSide(snapshot_arrays, was_solved, wanted.side, wanted.face.value)) {
+    return {.side = wanted.side, .velocity = snapshot_arrays.velocity[wanted.face.value], .kind = FillKind::kNotNeeded};
+  }
+  return ComputeFill(tables, snapshot_arrays, solids, wanted.face, wanted.side, was_solved, error);
+}
+
+// For this file only: steps 3 and 4. Gives each face piece of the range its entries of `filled`, in ascending place
+// order, and with `was_solved` not null its entries of `filled_from_solved`. Reports the first face that cannot be
+// filled from every source face.
 std::expected<void, TransferFailure> ApplyFills(
     const SaveGridInputs& inputs,
     const grid::GridTables& tables,
     const SolidsAtFacesOnProcessor& solids,
+    const std::uint8_t* was_solved,
     GridSnapshot& snapshot
 ) {
   const GridSnapshotOnProcessor snapshot_arrays = ToGridSnapshotOnProcessor(snapshot);
@@ -157,6 +240,7 @@ std::expected<void, TransferFailure> ApplyFills(
   const std::uint64_t end_place = first_place + std::uint64_t{inputs.blocks.block_count} * places_per_block;
   for (std::uint64_t place = first_place; place < end_place; ++place) {
     FilledVelocitiesAtFace face_entries{};
+    FilledVelocitiesAtFace solved_only_entries{};
     const grid::FacePlaceIndex face = {.value = static_cast<std::uint32_t>(place)};
     if (tables.face_piece_kinds[place] != grid::FacePieceKind::kNotAPiece) {
       const SidesAtFace& reaching_sides = sides_reaching[place];
@@ -184,9 +268,26 @@ std::expected<void, TransferFailure> ApplyFills(
           return std::unexpected(TransferFailure{.error = error, .face = face, .axis = grid::ToAxis(face)});
         }
         face_entries.at_side[side_entry] = filled_velocity;
+        if (was_solved != nullptr) {
+          const FilledVelocity solved_only_velocity = ComputeSolvedOnlyEntry(
+              tables,
+              snapshot_arrays,
+              solids,
+              was_solved,
+              {.face = face, .side = reaching_sides.side[side_entry]},
+              &error
+          );
+          if (error != TransferError::kNone) {
+            return std::unexpected(TransferFailure{.error = error, .face = face, .axis = grid::ToAxis(face)});
+          }
+          solved_only_entries.at_side[side_entry] = solved_only_velocity;
+        }
       }
     }
     snapshot.filled.data()[place] = face_entries;
+    if (was_solved != nullptr) {
+      snapshot.filled_from_solved.data()[place] = solved_only_entries;
+    }
   }
   return {};
 }
@@ -203,18 +304,19 @@ SaveGridBeforeForces(const SaveGridInputs& inputs, GridSnapshot& before_forces, 
   }
 
   // Step 1: check the inputs, in the order of the failures the header lists.
-  const std::expected<MaterialSetKey, TransferFailure> set_key = CheckCallInputs(inputs, before_forces);
+  const StageCall call = {.time = GridTime::kBeforeForces, .velocity_after_pressure = nullptr, .was_solved = nullptr};
+  const std::expected<MaterialSetKey, TransferFailure> set_key = CheckCallInputs(inputs, before_forces, call);
   if (!set_key.has_value()) {
     return std::unexpected(set_key.error());
   }
   const grid::GridTables tables = inputs.grid.tables(RunOn::kCpu);
 
   // Step 2: the face values, the sides and the source flags, for every block, because a fill reads the border.
-  ApplyFaceCopies(inputs, tables, before_forces);
+  ApplyFaceCopies(inputs, inputs.grid_from_particles.velocity.data(), nullptr, tables, before_forces);
 
   // Step 3: the entries of each face of the range.
   const SolidsAtFacesOnProcessor solids = ToSolidsAtFacesOnProcessor(inputs.solids);
-  const std::expected<void, TransferFailure> fills_applied = ApplyFills(inputs, tables, solids, before_forces);
+  const std::expected<void, TransferFailure> fills_applied = ApplyFills(inputs, tables, solids, nullptr, before_forces);
   if (!fills_applied.has_value()) {
     return fills_applied;
   }
@@ -223,6 +325,51 @@ SaveGridBeforeForces(const SaveGridInputs& inputs, GridSnapshot& before_forces, 
   before_forces.material_set = *set_key;
   before_forces.grid_version = inputs.grid.version();
   before_forces.step_try = inputs.grid_from_particles.step_try;
+  return {};
+}
+
+std::expected<void, TransferFailure> SaveGridAfterPressure(
+    const SaveGridInputs& inputs,
+    const grid::FaceValues<double>& velocity_after_pressure,
+    const grid::FaceValues<std::uint8_t>* was_solved,
+    GridSnapshot& after_pressure,
+    // NOLINTNEXTLINE(misc-const-correctness): every stage takes its working buffers mutably (design 04, 3).
+    TransferBuffers& transfer_buffers
+) {
+  // A failed call leaves the output invalid, so a later stage reports kWrongStageOrder.
+  after_pressure.step_try = 0;
+  if (inputs.grid.run_on() != RunOn::kCpu || transfer_buffers.run_on() != RunOn::kCpu) {
+    return std::unexpected(TransferFailure{.error = TransferError::kRunOnCallFailed});
+  }
+
+  // Step 1: check the inputs, in the order of the failures the header lists.
+  const StageCall call = {
+      .time = GridTime::kAfterPressure,
+      .velocity_after_pressure = &velocity_after_pressure,
+      .was_solved = was_solved,
+  };
+  const std::expected<MaterialSetKey, TransferFailure> set_key = CheckCallInputs(inputs, after_pressure, call);
+  if (!set_key.has_value()) {
+    return std::unexpected(set_key.error());
+  }
+  const grid::GridTables tables = inputs.grid.tables(RunOn::kCpu);
+  const std::uint8_t* const solved_flags = was_solved == nullptr ? nullptr : was_solved->data();
+
+  // Step 2: the solved velocities, the sides and the source flags, for every block, because a fill reads the border.
+  ApplyFaceCopies(inputs, velocity_after_pressure.data(), solved_flags, tables, after_pressure);
+
+  // Steps 3 and 4: the entries of each face of the range, from every source face and from solved source faces only.
+  const SolidsAtFacesOnProcessor solids = ToSolidsAtFacesOnProcessor(inputs.solids);
+  const std::expected<void, TransferFailure> fills_applied =
+      ApplyFills(inputs, tables, solids, solved_flags, after_pressure);
+  if (!fills_applied.has_value()) {
+    return fills_applied;
+  }
+
+  // The output becomes valid only now: its key, its version and its try make it valid.
+  after_pressure.material_set = *set_key;
+  after_pressure.grid_version = inputs.grid.version();
+  after_pressure.step_try = inputs.grid_from_particles.step_try;
   return {};
 }
 

@@ -17,6 +17,8 @@
 #include <vector>
 
 #include "fluidity/base/axis.h"
+#include "fluidity/base/memory_count.h"
+#include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
@@ -62,7 +64,8 @@ struct SnapshotScene {
 std::optional<SnapshotScene> BuildSnapshotScene(
     grid::TestGrid test_grid,
     std::span<const contact::Solid> solids,
-    const std::function<double(Vec3 face_position, Axis axis)>& velocity_at_face
+    const std::function<double(Vec3 face_position, Axis axis)>& velocity_at_face,
+    FilledFromSolved filled_from_solved = FilledFromSolved::kNotKept
 ) {
   auto moved_grid = std::make_unique<grid::TestGrid>(std::move(test_grid));
   const std::array<ParticleSpec, 1> specs = {ParticleSpec{.position = {.x = 0.45, .y = 0.45, .z = 0.45}, .mass = 1e-3}};
@@ -73,11 +76,14 @@ std::optional<SnapshotScene> BuildSnapshotScene(
     return std::nullopt;
   }
   auto scene_arrays =
-      BuildSceneArrays(RunOn::kCpu, scene_particles->owner->particles, moved_grid->grid, 1, FilledFromSolved::kNotKept);
+      BuildSceneArrays(RunOn::kCpu, scene_particles->owner->particles, moved_grid->grid, 1, filled_from_solved);
   if (!scene_arrays.has_value()) {
     return std::nullopt;
   }
   if (!ApplySolidsAtFaces(scene_arrays->solids_at_start, moved_grid->grid, solids, 0.0).has_value()) {
+    return std::nullopt;
+  }
+  if (!ApplySolidsAtFaces(scene_arrays->solids_at_end, moved_grid->grid, solids, 0.0).has_value()) {
     return std::nullopt;
   }
   const std::vector<std::uint8_t> mask = {1};
@@ -922,6 +928,379 @@ TEST(ComputeFill, FacePlacePastTheGrid_IsInternalFault) {
   EXPECT_EQ(past_fill.kind, FillKind::kNotNeeded);
   EXPECT_EQ(no_piece_error, TransferError::kInternalFault);
   EXPECT_EQ(no_piece_fill.kind, FillKind::kNotNeeded);
+}
+
+// The flags of the faces a solve wrote, with the memory they live in. `run_memory` is first, so it is destroyed last.
+struct SolvedFlags {
+  std::unique_ptr<RunMemory> run_memory;
+  grid::FaceValues<std::uint8_t> was_solved;
+};
+
+// Builds flags for the grid of `scene` with `is_solved(place)` for each place.
+std::optional<SolvedFlags>
+BuildSolvedFlags(const SnapshotScene& scene, const std::function<bool(std::size_t)>& is_solved) {
+  const grid::StaggeredGrid& staggered_grid = scene.test_grid->grid;
+  const std::size_t place_count = std::size_t{staggered_grid.counts().cell_blocks} * kFacePlaces;
+  auto run_memory = BuildRunMemory(RunOn::kCpu, ComputeRunMemoryPieceBytes(place_count));
+  if (!run_memory.has_value()) {
+    return std::nullopt;
+  }
+  auto owned_memory = std::make_unique<RunMemory>(std::move(*run_memory));
+  auto built = grid::BuildFaceValues<std::uint8_t>(staggered_grid, *owned_memory);
+  if (!built.has_value()) {
+    return std::nullopt;
+  }
+  std::vector<std::uint8_t> flags(place_count);
+  for (std::size_t place = 0; place < place_count; ++place) {
+    flags[place] = is_solved(place) ? 1 : 0;
+  }
+  WriteAll(flags, *built);
+  return SolvedFlags{.run_memory = std::move(owned_memory), .was_solved = std::move(*built)};
+}
+
+// Runs SaveGridAfterPressure over the one block that holds `place`, on the face values of the scene as the velocity
+// after the solve and its solids at the end of the step.
+std::expected<void, TransferFailure>
+ApplyAfterStageToBlockOf(SnapshotScene& scene, std::uint32_t place, const SolvedFlags* flags) {
+  const SaveGridInputs inputs = {
+      .grid = scene.test_grid->grid,
+      .blocks = {.first_block = place / kFacePlaces, .block_count = 1},
+      .material_is_counted = scene.material_is_counted,
+      .grid_from_particles = scene.face_values.grid_from_particles,
+      .solids = scene.scene_arrays.solids_at_end,
+  };
+  return SaveGridAfterPressure(
+      inputs,
+      scene.face_values.grid_from_particles.velocity,
+      flags == nullptr ? nullptr : &flags->was_solved,
+      scene.scene_arrays.after_pressure,
+      scene.scene_arrays.transfer_buffers
+  );
+}
+
+// The entries of `filled` or `filled_from_solved` of the after-pressure snapshot at `place`.
+FilledVelocitiesAtFace ReadAfterFilledAt(const SnapshotScene& scene, std::uint32_t place) {
+  return ReadAll(scene.scene_arrays.after_pressure.filled)[place];
+}
+
+FilledVelocitiesAtFace ReadAfterSolvedOnlyAt(const SnapshotScene& scene, std::uint32_t place) {
+  return ReadAll(scene.scene_arrays.after_pressure.filled_from_solved)[place];
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(SaveGridAfterPressure, NoSolveForSet_EveryUsableFaceRead) {
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  // One face holds 1e30, the value an unsolved face would have: with no solve, it is usable and read as it is.
+  auto scene = BuildSnapshotScene(*std::move(uniform), {}, [](Vec3 position, Axis axis) {
+    return ComputeLinearField(position, axis);
+  });
+  ASSERT_TRUE(scene.has_value());
+  const std::optional<std::uint32_t> face = FindFaceAt(*scene, Axis::kX, kFilledFaceCentre);
+  ASSERT_TRUE(face.has_value());
+  FaceEdits edits = ReadFaceEdits(*scene);
+  edits.velocity[*face] = 1e30;
+  WriteFaceEdits(edits, *scene);
+
+  ASSERT_TRUE(ApplyAfterStageToBlockOf(*scene, *face, nullptr).has_value());
+
+  const GridSnapshot& snapshot = scene->scene_arrays.after_pressure;
+  EXPECT_EQ(snapshot.filled_from_solved.max_cell_blocks(), 0U);
+  const std::vector<FaceValueKind> kinds = ReadAll(snapshot.value_kind);
+  EXPECT_EQ(std::count(kinds.begin(), kinds.end(), FaceValueKind::kFromSolve), 0);
+  const std::vector<FilledVelocitiesAtFace> filled = ReadAll(snapshot.filled);
+  const std::uint32_t block = *face / kFacePlaces;
+  std::size_t read_count = 0;
+  for (std::uint32_t place = block * kFacePlaces; place < (block + 1) * kFacePlaces; ++place) {
+    for (std::uint8_t side_entry = 0; side_entry < edits.sides_reaching[place].count; ++side_entry) {
+      EXPECT_EQ(filled[place].at_side[side_entry].kind, FillKind::kNotNeeded);
+      EXPECT_EQ(filled[place].at_side[side_entry].velocity, edits.velocity[place]);
+      ++read_count;
+    }
+  }
+  EXPECT_GT(read_count, 100U);
+  EXPECT_EQ(filled[*face].at_side[0].velocity, 1e30);
+  EXPECT_EQ(snapshot.step_try, scene->face_values.grid_from_particles.step_try);
+  EXPECT_EQ(snapshot.time, GridTime::kAfterPressure);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(SaveGridSnapshots, ObliqueSolid_NoMotionThroughIt) {
+  contact::Solid floor_at_start = ObliqueFloor();
+  floor_at_start.motion.linear_velocity = {.x = 0.1, .y = 0.0, .z = 0.0};
+  contact::Solid floor_at_end = ObliqueFloor();
+  floor_at_end.motion.linear_velocity = {.x = 0.0, .y = 0.0, .z = 0.3};
+  const std::array<contact::Solid, 1> solids_at_start = {floor_at_start};
+  const std::array<contact::Solid, 1> solids_at_end = {floor_at_end};
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  // Every X face holds 1 m/s and every Z face 2 m/s, so a fit gives 1 and 2 at the face.
+  const auto field = [](Vec3, Axis axis) {
+    if (axis == Axis::kX) {
+      return 1.0;
+    }
+    return axis == Axis::kZ ? 2.0 : 0.0;
+  };
+  auto scene = BuildSnapshotScene(*std::move(uniform), solids_at_start, field);
+  ASSERT_TRUE(scene.has_value());
+  constexpr double kStepDuration = 0.01;  // s.
+  ASSERT_TRUE(
+      ApplySolidsAtFaces(scene->scene_arrays.solids_at_end, scene->test_grid->grid, solids_at_end, kStepDuration)
+          .has_value()
+  );
+  const std::optional<std::uint32_t> face = FindFaceAt(*scene, Axis::kX, {.x = 0.6, .y = 0.55, .z = 0.35});
+  ASSERT_TRUE(face.has_value());
+  FaceEdits edits = ReadFaceEdits(*scene);
+  edits.value_kind[*face] = FaceValueKind::kNoValue;
+  edits.sides_reaching[*face] = ToOneSide(kNoSide);
+  WriteFaceEdits(edits, *scene);
+
+  ASSERT_TRUE(ApplyStageToBlockOf(*scene, *face).has_value());
+  ASSERT_TRUE(ApplyAfterStageToBlockOf(*scene, *face, nullptr).has_value());
+
+  // By hand, with the normal {0.6, 0, 0.8}: the vector at the face is (1, 0, 2). Before the forces the solid moves at
+  // (0.1, 0, 0), so the part through it is 0.6 x 0.9 + 0.8 x 2 = 2.14 and the value along x is 1 - 0.6 x 2.14 =
+  // -0.284. After the pressure the solid moves at (0, 0, 0.3): 0.6 x 1 + 0.8 x 1.7 = 1.96 and 1 - 0.6 x 1.96 = -0.176.
+  const FilledVelocity before_entry = ReadFilledAt(*scene, *face).at_side[0];
+  const FilledVelocity after_entry = ReadAfterFilledAt(*scene, *face).at_side[0];
+  EXPECT_EQ(before_entry.kind, FillKind::kFitted);
+  EXPECT_NEAR(before_entry.velocity, -0.284, 1e-12);
+  EXPECT_EQ(after_entry.kind, FillKind::kFitted);
+  EXPECT_NEAR(after_entry.velocity, -0.176, 1e-12);
+}
+
+// What a face filled from solved sources reads, with and without the unsolved faces holding `unsolved_value`.
+struct SolvedFillResult {
+  FilledVelocity filled = {};
+  FilledVelocity filled_from_solved = {};
+  double face_position_field = 0.0;
+};
+
+// Fills the X face on the plane x = 0.6 m, which no solve wrote, over a linear field. Every other X face holds the
+// field and is solved but the faces on the plane x = 0.7 m, which hold `unsolved_value` and are not solved.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+void ApplySolvedOnlyFill(double unsolved_value, SolvedFillResult& result) {
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  auto scene = BuildSnapshotScene(
+      *std::move(uniform),
+      {},
+      [](Vec3 position, Axis axis) {
+        return ComputeLinearField(position, axis);
+      },
+      FilledFromSolved::kKept
+  );
+  ASSERT_TRUE(scene.has_value());
+  const std::optional<std::uint32_t> face = FindFaceAt(*scene, Axis::kX, kFilledFaceCentre);
+  ASSERT_TRUE(face.has_value());
+  FaceEdits edits = ReadFaceEdits(*scene);
+  const grid::GridTables tables = scene->test_grid->grid.tables(RunOn::kCpu);
+  const auto is_on_unsolved_plane = [&](std::size_t place) {
+    const grid::FacePlaceIndex candidate = {.value = static_cast<std::uint32_t>(place)};
+    return tables.face_piece_kinds[place] != grid::FacePieceKind::kNotAPiece && grid::ToAxis(candidate) == Axis::kX
+        && std::abs(grid::ComputeFacePosition(tables, candidate).x - 0.7) < 1e-9;
+  };
+  for (std::size_t place = 0; place < edits.velocity.size(); ++place) {
+    if (is_on_unsolved_plane(place)) {
+      edits.velocity[place] = unsolved_value;
+    }
+  }
+  edits.value_kind[*face] = FaceValueKind::kNoValue;
+  edits.sides_reaching[*face] = ToOneSide(kNoSide);
+  WriteFaceEdits(edits, *scene);
+  const auto is_solved = [&](std::size_t place) {
+    const grid::FacePlaceIndex candidate = {.value = static_cast<std::uint32_t>(place)};
+    return tables.face_piece_kinds[place] != grid::FacePieceKind::kNotAPiece && grid::ToAxis(candidate) == Axis::kX
+        && place != *face && !is_on_unsolved_plane(place);
+  };
+  auto flags = BuildSolvedFlags(*scene, is_solved);
+  ASSERT_TRUE(flags.has_value());
+
+  ASSERT_TRUE(ApplyAfterStageToBlockOf(*scene, *face, &*flags).has_value());
+
+  result.filled = ReadAfterFilledAt(*scene, *face).at_side[0];
+  result.filled_from_solved = ReadAfterSolvedOnlyAt(*scene, *face).at_side[0];
+  result.face_position_field = ComputeLinearField(kFilledFaceCentre, Axis::kX);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(SaveGridAfterPressure, FaceBeyondSolvedCells_ReachedBySolvedParticle_IsFilled) {
+  SolvedFillResult result{};
+  ApplySolvedOnlyFill(1e30, result);
+
+  // The face is no solved face and touches no solved face on its own plane, yet it has solved sources within 2 widths:
+  // the planes x = 0.4, 0.5 and 0.8 m. The plane x = 0.7 m holds 1e30 and is not solved, so it never enters.
+  EXPECT_EQ(result.filled_from_solved.kind, FillKind::kFitted);
+  EXPECT_NEAR(result.filled_from_solved.velocity, result.face_position_field, 1e-12);
+  // The fill from every source face does take the 1e30 faces in.
+  EXPECT_GT(std::abs(result.filled.velocity - result.face_position_field), 1.0);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(SaveGridAfterPressure, FilledFromSolved_UsesSolvedSourcesOnly) {
+  SolvedFillResult with_huge_value{};
+  SolvedFillResult with_small_value{};
+  ApplySolvedOnlyFill(1e30, with_huge_value);
+  ApplySolvedOnlyFill(-3.0, with_small_value);
+
+  // What the unsolved plane holds changes nothing of the fill from solved sources, to the last bit.
+  EXPECT_EQ(with_huge_value.filled_from_solved.kind, with_small_value.filled_from_solved.kind);
+  EXPECT_EQ(
+      std::bit_cast<std::uint64_t>(with_huge_value.filled_from_solved.velocity),
+      std::bit_cast<std::uint64_t>(with_small_value.filled_from_solved.velocity)
+  );
+  EXPECT_NE(
+      std::bit_cast<std::uint64_t>(with_huge_value.filled.velocity),
+      std::bit_cast<std::uint64_t>(with_small_value.filled.velocity)
+  );
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(SaveGridAfterPressure, SolvedNoValueFace_IsFromSolve) {
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  auto scene = BuildSnapshotScene(
+      *std::move(uniform),
+      {},
+      [](Vec3, Axis) {
+        return 0.0;
+      },
+      FilledFromSolved::kKept
+  );
+  ASSERT_TRUE(scene.has_value());
+  const std::optional<std::uint32_t> solved_face = FindFaceAt(*scene, Axis::kX, kFilledFaceCentre);
+  const std::optional<std::uint32_t> unsolved_face = FindFaceAt(*scene, Axis::kX, {.x = 0.6, .y = 0.45, .z = 0.55});
+  ASSERT_TRUE(solved_face.has_value() && unsolved_face.has_value());
+  FaceEdits edits = ReadFaceEdits(*scene);
+  edits.value_kind[*solved_face] = FaceValueKind::kNoValue;
+  edits.velocity[*solved_face] = 0.7;
+  edits.sides_reaching[*solved_face] = ToOneSide(kNoSide);
+  edits.value_kind[*unsolved_face] = FaceValueKind::kNoValue;
+  edits.velocity[*unsolved_face] = 9.0;
+  edits.sides_reaching[*unsolved_face] = ToOneSide(kNoSide);
+  WriteFaceEdits(edits, *scene);
+  auto flags = BuildSolvedFlags(*scene, [&](std::size_t place) {
+    return place == *solved_face;
+  });
+  ASSERT_TRUE(flags.has_value());
+
+  ASSERT_TRUE(ApplyAfterStageToBlockOf(*scene, *solved_face, &*flags).has_value());
+
+  // A solve writes no kind: the solved face with no kind is recorded as from the solve, a source, and read directly
+  // from solved faces. The unsolved one stays without a value and is no source.
+  const GridSnapshot& snapshot = scene->scene_arrays.after_pressure;
+  EXPECT_EQ(ReadAll(snapshot.value_kind)[*solved_face], FaceValueKind::kFromSolve);
+  EXPECT_EQ(ReadAll(snapshot.is_source)[*solved_face], 1);
+  EXPECT_EQ(ReadAll(snapshot.velocity)[*solved_face], 0.7);
+  EXPECT_EQ(ReadAll(snapshot.value_kind)[*unsolved_face], FaceValueKind::kNoValue);
+  EXPECT_EQ(ReadAll(snapshot.is_source)[*unsolved_face], 0);
+  const FilledVelocity solved_entry = ReadAfterSolvedOnlyAt(*scene, *solved_face).at_side[0];
+  EXPECT_EQ(solved_entry.kind, FillKind::kNotNeeded);
+  EXPECT_EQ(solved_entry.velocity, 0.7);
+  const FilledVelocity plain_entry = ReadAfterFilledAt(*scene, *solved_face).at_side[0];
+  EXPECT_EQ(plain_entry.kind, FillKind::kNotNeeded);
+  EXPECT_EQ(plain_entry.velocity, 0.7);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(SaveGridAfterPressure, BeforeForcesSnapshotPassed_IsWrongStageOrder) {
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  auto scene = BuildSnapshotScene(*std::move(uniform), {}, [](Vec3, Axis) {
+    return 0.0;
+  });
+  ASSERT_TRUE(scene.has_value());
+  const SaveGridInputs inputs = {
+      .grid = scene->test_grid->grid,
+      .blocks = {.first_block = 0, .block_count = 1},
+      .material_is_counted = scene->material_is_counted,
+      .grid_from_particles = scene->face_values.grid_from_particles,
+      .solids = scene->scene_arrays.solids_at_end,
+  };
+  scene->scene_arrays.before_forces.step_try = 4;
+
+  const std::expected<void, TransferFailure> stage_result = SaveGridAfterPressure(
+      inputs,
+      scene->face_values.grid_from_particles.velocity,
+      nullptr,
+      scene->scene_arrays.before_forces,
+      scene->scene_arrays.transfer_buffers
+  );
+
+  ASSERT_FALSE(stage_result.has_value());
+  EXPECT_EQ(stage_result.error().error, TransferError::kWrongStageOrder);
+  EXPECT_EQ(scene->scene_arrays.before_forces.step_try, 0U);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(SaveGridAfterPressure, FarSprayFace_IsNoSolvedSourceNotAFailure) {
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  auto scene = BuildSnapshotScene(
+      *std::move(uniform),
+      {},
+      [](Vec3 position, Axis axis) {
+        return ComputeLinearField(position, axis);
+      },
+      FilledFromSolved::kKept
+  );
+  ASSERT_TRUE(scene.has_value());
+  const std::optional<std::uint32_t> face = FindFaceAt(*scene, Axis::kX, kFilledFaceCentre);
+  ASSERT_TRUE(face.has_value());
+  FaceEdits edits = ReadFaceEdits(*scene);
+  edits.value_kind[*face] = FaceValueKind::kNoValue;
+  edits.sides_reaching[*face] = ToOneSide(kNoSide);
+  WriteFaceEdits(edits, *scene);
+  // The solve wrote no face at all, so no solved face is within 4 widths.
+  auto flags = BuildSolvedFlags(*scene, [](std::size_t) {
+    return false;
+  });
+  ASSERT_TRUE(flags.has_value());
+
+  const std::expected<void, TransferFailure> stage_result = ApplyAfterStageToBlockOf(*scene, *face, &*flags);
+
+  ASSERT_TRUE(stage_result.has_value());
+  const FilledVelocity solved_entry = ReadAfterSolvedOnlyAt(*scene, *face).at_side[0];
+  EXPECT_EQ(solved_entry.kind, FillKind::kNoSolvedSource);
+  EXPECT_EQ(solved_entry.velocity, 0.0);
+  const FilledVelocity plain_entry = ReadAfterFilledAt(*scene, *face).at_side[0];
+  EXPECT_EQ(plain_entry.kind, FillKind::kFitted);
+  EXPECT_EQ(scene->scene_arrays.after_pressure.step_try, scene->face_values.grid_from_particles.step_try);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(SaveGridAfterPressure, NoSolvedSourceButSolid_UsesSolidVelocity) {
+  contact::Solid floor = ObliqueFloor();
+  floor.motion.linear_velocity = {.x = 0.1, .y = 0.0, .z = 0.0};
+  const std::array<contact::Solid, 1> solids = {floor};
+  auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  auto scene = BuildSnapshotScene(
+      *std::move(uniform),
+      solids,
+      [](Vec3, Axis) {
+        return 0.0;
+      },
+      FilledFromSolved::kKept
+  );
+  ASSERT_TRUE(scene.has_value());
+  const std::optional<std::uint32_t> face = FindFaceAt(*scene, Axis::kX, {.x = 0.6, .y = 0.55, .z = 0.35});
+  ASSERT_TRUE(face.has_value());
+  FaceEdits edits = ReadFaceEdits(*scene);
+  edits.value_kind[*face] = FaceValueKind::kNoValue;
+  edits.sides_reaching[*face] = ToOneSide(kNoSide);
+  WriteFaceEdits(edits, *scene);
+  auto flags = BuildSolvedFlags(*scene, [](std::size_t) {
+    return false;
+  });
+  ASSERT_TRUE(flags.has_value());
+
+  ASSERT_TRUE(ApplyAfterStageToBlockOf(*scene, *face, &*flags).has_value());
+
+  // No solved source, but a solid at the face: its 0.1 m/s along x, not kNoSolvedSource.
+  const FilledVelocity solved_entry = ReadAfterSolvedOnlyAt(*scene, *face).at_side[0];
+  EXPECT_EQ(solved_entry.kind, FillKind::kSolidVelocity);
+  EXPECT_NEAR(solved_entry.velocity, 0.1, 1e-15);
 }
 
 }  // namespace
