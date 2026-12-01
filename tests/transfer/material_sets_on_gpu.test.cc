@@ -59,6 +59,7 @@
 #include "fluidity/transfer/solids_at_faces.h"
 #include "fluidity/transfer/testing/transfer_scenes.h"
 #include "fluidity/transfer/transfer_arrays.h"
+#include "fluidity/transfer/transfer_buffers.h"
 #include "fluidity/transfer/transfer_error.h"
 #include "fluidity/transfer/transfer_message.h"
 #include "fluidity/transfer/transfer_settings.h"
@@ -82,6 +83,9 @@ struct SceneCase {
   std::vector<std::vector<Mat3>> internal_force_of_material;
   // After the grouping, the velocity for the next step of each of these particles is set to NaN.
   std::vector<std::uint64_t> ids_with_velocity_not_a_number;
+  // After the grouping, the position of each of these particles is set to NaN. The grouping check lets a NaN position
+  // through, so only a stage that reads positions of uncounted materials would see it.
+  std::vector<std::uint64_t> ids_with_position_not_a_number;
 };
 
 // One set: its mask, where each of its materials starts among the scene's ingredients, and the arrays and the buffers
@@ -119,6 +123,11 @@ struct ChainScene {
   }
   [[nodiscard]] const grid::StaggeredGrid& grid_of_scene() const {
     return test_grid->grid;
+  }
+  // The one set of working buffers of the scene, passed to the stages of every set in turn (design 04, section 5.8).
+  // It is the first set's, sized for all the materials of the try.
+  [[nodiscard]] TransferBuffers& shared_transfer_buffers() const {
+    return set_runs.front()->arrays.transfer_buffers;
   }
 };
 
@@ -219,6 +228,14 @@ std::optional<ChainScene> BuildChainScene(RunOn run_on, const SceneCase& scene_c
       return std::nullopt;
     }
   }
+  for (const std::uint64_t particle_id : scene_case.ids_with_position_not_a_number) {
+    const Vec3 not_a_number = {.x = kNotANumber, .y = kNotANumber, .z = kNotANumber};
+    if (!ApplyPositionToParticle(*scene.scene_particles, scene.test_grid->grid, particle_id, not_a_number)
+             .has_value()) {
+      ADD_FAILURE() << "the position of particle " << particle_id << " cannot be written";
+      return std::nullopt;
+    }
+  }
   scene.particle_count_of_material.assign(scene_case.kinds.size(), 0);
   for (const ParticleSpec& spec : scene_case.specs) {
     ++scene.particle_count_of_material[spec.material_index];
@@ -255,7 +272,7 @@ std::expected<void, TransferFailure> ApplyCellsFromParticles(const ChainScene& s
       .first_ingredient_of_material = set_run.first_ingredient_of_material,
       .step_try = 1,
   };
-  return ComputeCellsFromParticles(inputs, set_run.arrays.cells_from_particles, set_run.arrays.transfer_buffers);
+  return ComputeCellsFromParticles(inputs, set_run.arrays.cells_from_particles, scene.shared_transfer_buffers());
 }
 
 std::expected<void, TransferFailure> ApplyParticlesToGridOfSet(const ChainScene& scene, SetRun& set_run) {
@@ -272,7 +289,7 @@ std::expected<void, TransferFailure> ApplyParticlesToGridOfSet(const ChainScene&
       inputs,
       TransferSettings{.min_weight_sum_at_face = 0.0},
       set_run.arrays.grid_from_particles,
-      set_run.arrays.transfer_buffers
+      scene.shared_transfer_buffers()
   );
   if (!result.has_value()) {
     return std::unexpected(result.error());
@@ -295,7 +312,7 @@ std::expected<void, TransferFailure> ApplySaveGridBeforeForces(const ChainScene&
   return SaveGridBeforeForces(
       BuildSaveGridInputs(scene, set_run, set_run.arrays.solids_at_start),
       set_run.arrays.before_forces,
-      set_run.arrays.transfer_buffers
+      scene.shared_transfer_buffers()
   );
 }
 
@@ -307,7 +324,7 @@ std::expected<void, TransferFailure> ApplySaveGridAfterPressure(const ChainScene
       set_run.arrays.grid_from_particles.velocity,
       nullptr,
       set_run.arrays.after_pressure,
-      set_run.arrays.transfer_buffers
+      scene.shared_transfer_buffers()
   );
 }
 
@@ -321,7 +338,7 @@ std::expected<void, TransferFailure> ApplyGridToParticlesOfSet(const ChainScene&
       .after_pressure = set_run.arrays.after_pressure,
       .cell_was_solved = nullptr,
   };
-  const auto result = GridToParticles(inputs, set_run.grid_at_particles, set_run.arrays.transfer_buffers);
+  const auto result = GridToParticles(inputs, set_run.grid_at_particles, scene.shared_transfer_buffers());
   if (!result.has_value()) {
     return std::unexpected(result.error());
   }
@@ -329,20 +346,54 @@ std::expected<void, TransferFailure> ApplyGridToParticlesOfSet(const ChainScene&
   return {};
 }
 
-// A stage of one set: its name for messages and the call.
+// A stage of one set: its name for messages, the call, and the step_try of the array it writes (null for
+// GridToParticles, which writes records without one).
 struct NamedStage {
   const char* name;
   std::expected<void, TransferFailure> (*apply)(const ChainScene& scene, SetRun& set_run);
+  std::uint64_t (*step_try_of_output)(const SetRun& set_run);
 };
+
+std::uint64_t ReadStepTryOfCells(const SetRun& set_run) {
+  return set_run.arrays.cells_from_particles.step_try;
+}
+
+std::uint64_t ReadStepTryOfFaces(const SetRun& set_run) {
+  return set_run.arrays.grid_from_particles.step_try;
+}
+
+std::uint64_t ReadStepTryOfBeforeForces(const SetRun& set_run) {
+  return set_run.arrays.before_forces.step_try;
+}
+
+std::uint64_t ReadStepTryOfAfterPressure(const SetRun& set_run) {
+  return set_run.arrays.after_pressure.step_try;
+}
 
 // The five stages in the order of a step.
 std::array<NamedStage, 5> BuildStagesInStepOrder() {
   return {
-      NamedStage{.name = "ComputeCellsFromParticles", .apply = &ApplyCellsFromParticles},
-      NamedStage{.name = "ParticlesToGrid", .apply = &ApplyParticlesToGridOfSet},
-      NamedStage{.name = "SaveGridBeforeForces", .apply = &ApplySaveGridBeforeForces},
-      NamedStage{.name = "SaveGridAfterPressure", .apply = &ApplySaveGridAfterPressure},
-      NamedStage{.name = "GridToParticles", .apply = &ApplyGridToParticlesOfSet},
+      NamedStage{
+          .name = "ComputeCellsFromParticles",
+          .apply = &ApplyCellsFromParticles,
+          .step_try_of_output = &ReadStepTryOfCells,
+      },
+      NamedStage{
+          .name = "ParticlesToGrid",
+          .apply = &ApplyParticlesToGridOfSet,
+          .step_try_of_output = &ReadStepTryOfFaces,
+      },
+      NamedStage{
+          .name = "SaveGridBeforeForces",
+          .apply = &ApplySaveGridBeforeForces,
+          .step_try_of_output = &ReadStepTryOfBeforeForces,
+      },
+      NamedStage{
+          .name = "SaveGridAfterPressure",
+          .apply = &ApplySaveGridAfterPressure,
+          .step_try_of_output = &ReadStepTryOfAfterPressure,
+      },
+      NamedStage{.name = "GridToParticles", .apply = &ApplyGridToParticlesOfSet, .step_try_of_output = nullptr},
   };
 }
 
@@ -674,6 +725,7 @@ SceneCase BuildInterleavedCase(Poison poison) {
     for (std::uint64_t particle_id = 1; particle_id <= 200; ++particle_id) {
       scene_case.ids_with_velocity_not_a_number.push_back(particle_id);
     }
+    scene_case.ids_with_position_not_a_number = {7};
   }
   scene_case.specs.insert(scene_case.specs.end(), block_specs.begin(), block_specs.end());
   scene_case.internal_force_of_material = {

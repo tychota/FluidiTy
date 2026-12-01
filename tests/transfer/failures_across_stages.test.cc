@@ -87,11 +87,13 @@ Vec3 BuildBadPosition(Vec3 position, Axis axis, double value) {
 
 constexpr std::array<Axis, 3> kAllAxes = {Axis::kX, Axis::kY, Axis::kZ};
 
-// The three checks every call gets, as one description: `run_stage` calls the stage on its scene, `move_particle`
-// writes a position for the particle with `particle_id` after the grouping.
+// The checks every call gets, as one description: `run_stage` calls the stage on its scene, `move_particle`
+// writes a position for the particle with `particle_id` after the grouping, and `read_step_try` reads the step_try of
+// the array the stage writes (empty for GridToParticles, which writes records without one).
 struct StageUnderTest {
   std::function<std::expected<void, TransferFailure>()> run_stage;
   std::function<bool(std::uint64_t particle_id, Vec3 position)> move_particle;
+  std::function<std::uint64_t()> read_step_try;
 };
 
 // Runs the checks of one stage: the call succeeds on the grouped particles, then for each axis a +infinity position
@@ -108,15 +110,24 @@ void CheckNonFinitePositionIsNeverAccepted(const StageUnderTest& stage, Vec3 bad
     ASSERT_FALSE(infinite.has_value()) << label << ": +infinity was accepted";
     EXPECT_EQ(infinite.error().error, TransferError::kParticlesNotGrouped) << label;
     EXPECT_EQ(infinite.error().particle_id, kBadParticleId) << label;
+    if (stage.read_step_try) {
+      EXPECT_EQ(stage.read_step_try(), 0U) << label << ": step_try after the grouping failure";
+    }
 
     ASSERT_TRUE(stage.move_particle(kBadParticleId, BuildBadPosition(bad_particle_position, axis, kNotANumber)));
     const std::expected<void, TransferFailure> not_a_number = stage.run_stage();
     ASSERT_FALSE(not_a_number.has_value()) << label << ": NaN was accepted";
     EXPECT_EQ(not_a_number.error().error, TransferError::kBadInput) << label;
     EXPECT_EQ(not_a_number.error().particle_id, kBadParticleId) << label;
+    if (stage.read_step_try) {
+      EXPECT_EQ(stage.read_step_try(), 0U) << label << ": step_try after the bad-input failure";
+    }
 
     ASSERT_TRUE(stage.move_particle(kBadParticleId, bad_particle_position));
     EXPECT_TRUE(stage.run_stage().has_value()) << label << ": the particle is back and the call still fails";
+    if (stage.read_step_try) {
+      EXPECT_EQ(stage.read_step_try(), 1U) << label << ": step_try after the successful call";
+    }
   }
 }
 
@@ -146,6 +157,10 @@ TEST(ParticlesToGrid, NonFinitePositionAfterGrouping_IsNeverAccepted) {
             return ApplyPositionToParticle(scene->scene_particles, scene->grid_on_cpu(), particle_id, position)
                 .has_value();
           },
+      .read_step_try =
+          [&scene] {
+            return scene->scene_arrays.grid_from_particles.step_try;
+          },
   };
   CheckNonFinitePositionIsNeverAccepted(stage, scene_case.specs[kBadParticleId - 1].position);
   EXPECT_EQ(scene->scene_arrays.grid_from_particles.step_try, 1U);
@@ -169,6 +184,10 @@ TEST(ComputeCellsFromParticles, NonFinitePositionAfterGrouping_IsNeverAccepted) 
                        position
             )
                 .has_value();
+          },
+      .read_step_try =
+          [&scene] {
+            return scene->scene.scene_arrays.cells_from_particles.step_try;
           },
   };
   CheckNonFinitePositionIsNeverAccepted(stage, scene_case.specs[kBadParticleId - 1].position);
@@ -204,6 +223,7 @@ TEST(GridToParticles, NonFinitePositionAfterGrouping_IsNeverAccepted) {
             return ApplyPositionToParticle(scene->scene_particles, scene->test_grid->grid, particle_id, position)
                 .has_value();
           },
+      .read_step_try = nullptr,
   };
   CheckNonFinitePositionIsNeverAccepted(stage, specs[kBadParticleId - 1].position);
 }

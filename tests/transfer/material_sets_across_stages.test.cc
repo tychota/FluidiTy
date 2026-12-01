@@ -58,6 +58,7 @@
 #include "fluidity/transfer/solids_at_faces.h"
 #include "fluidity/transfer/testing/transfer_scenes.h"
 #include "fluidity/transfer/transfer_arrays.h"
+#include "fluidity/transfer/transfer_buffers.h"
 #include "fluidity/transfer/transfer_error.h"
 #include "fluidity/transfer/transfer_message.h"
 #include "fluidity/transfer/transfer_settings.h"
@@ -81,6 +82,9 @@ struct SceneCase {
   std::vector<std::vector<Mat3>> internal_force_of_material;
   // After the grouping, the velocity for the next step of each of these particles is set to NaN.
   std::vector<std::uint64_t> ids_with_velocity_not_a_number;
+  // After the grouping, the position of each of these particles is set to NaN. The grouping check lets a NaN position
+  // through, so only a stage that reads positions of uncounted materials would see it.
+  std::vector<std::uint64_t> ids_with_position_not_a_number;
 };
 
 // One set: its mask, where each of its materials starts among the scene's ingredients, and the arrays and the buffers
@@ -118,6 +122,11 @@ struct ChainScene {
   }
   [[nodiscard]] const grid::StaggeredGrid& grid_of_scene() const {
     return test_grid->grid;
+  }
+  // The one set of working buffers of the scene, passed to the stages of every set in turn (design 04, section 5.8).
+  // It is the first set's, sized for all the materials of the try.
+  [[nodiscard]] TransferBuffers& shared_transfer_buffers() const {
+    return set_runs.front()->arrays.transfer_buffers;
   }
 };
 
@@ -218,6 +227,14 @@ std::optional<ChainScene> BuildChainScene(RunOn run_on, const SceneCase& scene_c
       return std::nullopt;
     }
   }
+  for (const std::uint64_t particle_id : scene_case.ids_with_position_not_a_number) {
+    const Vec3 not_a_number = {.x = kNotANumber, .y = kNotANumber, .z = kNotANumber};
+    if (!ApplyPositionToParticle(*scene.scene_particles, scene.test_grid->grid, particle_id, not_a_number)
+             .has_value()) {
+      ADD_FAILURE() << "the position of particle " << particle_id << " cannot be written";
+      return std::nullopt;
+    }
+  }
   scene.particle_count_of_material.assign(scene_case.kinds.size(), 0);
   for (const ParticleSpec& spec : scene_case.specs) {
     ++scene.particle_count_of_material[spec.material_index];
@@ -254,7 +271,7 @@ std::expected<void, TransferFailure> ApplyCellsFromParticles(const ChainScene& s
       .first_ingredient_of_material = set_run.first_ingredient_of_material,
       .step_try = 1,
   };
-  return ComputeCellsFromParticles(inputs, set_run.arrays.cells_from_particles, set_run.arrays.transfer_buffers);
+  return ComputeCellsFromParticles(inputs, set_run.arrays.cells_from_particles, scene.shared_transfer_buffers());
 }
 
 std::expected<void, TransferFailure> ApplyParticlesToGridOfSet(const ChainScene& scene, SetRun& set_run) {
@@ -271,7 +288,7 @@ std::expected<void, TransferFailure> ApplyParticlesToGridOfSet(const ChainScene&
       inputs,
       TransferSettings{.min_weight_sum_at_face = 0.0},
       set_run.arrays.grid_from_particles,
-      set_run.arrays.transfer_buffers
+      scene.shared_transfer_buffers()
   );
   if (!result.has_value()) {
     return std::unexpected(result.error());
@@ -294,7 +311,7 @@ std::expected<void, TransferFailure> ApplySaveGridBeforeForces(const ChainScene&
   return SaveGridBeforeForces(
       BuildSaveGridInputs(scene, set_run, set_run.arrays.solids_at_start),
       set_run.arrays.before_forces,
-      set_run.arrays.transfer_buffers
+      scene.shared_transfer_buffers()
   );
 }
 
@@ -306,7 +323,7 @@ std::expected<void, TransferFailure> ApplySaveGridAfterPressure(const ChainScene
       set_run.arrays.grid_from_particles.velocity,
       nullptr,
       set_run.arrays.after_pressure,
-      set_run.arrays.transfer_buffers
+      scene.shared_transfer_buffers()
   );
 }
 
@@ -320,7 +337,7 @@ std::expected<void, TransferFailure> ApplyGridToParticlesOfSet(const ChainScene&
       .after_pressure = set_run.arrays.after_pressure,
       .cell_was_solved = nullptr,
   };
-  const auto result = GridToParticles(inputs, set_run.grid_at_particles, set_run.arrays.transfer_buffers);
+  const auto result = GridToParticles(inputs, set_run.grid_at_particles, scene.shared_transfer_buffers());
   if (!result.has_value()) {
     return std::unexpected(result.error());
   }
@@ -328,20 +345,54 @@ std::expected<void, TransferFailure> ApplyGridToParticlesOfSet(const ChainScene&
   return {};
 }
 
-// A stage of one set: its name for messages and the call.
+// A stage of one set: its name for messages, the call, and the step_try of the array it writes (null for
+// GridToParticles, which writes records without one).
 struct NamedStage {
   const char* name;
   std::expected<void, TransferFailure> (*apply)(const ChainScene& scene, SetRun& set_run);
+  std::uint64_t (*step_try_of_output)(const SetRun& set_run);
 };
+
+std::uint64_t ReadStepTryOfCells(const SetRun& set_run) {
+  return set_run.arrays.cells_from_particles.step_try;
+}
+
+std::uint64_t ReadStepTryOfFaces(const SetRun& set_run) {
+  return set_run.arrays.grid_from_particles.step_try;
+}
+
+std::uint64_t ReadStepTryOfBeforeForces(const SetRun& set_run) {
+  return set_run.arrays.before_forces.step_try;
+}
+
+std::uint64_t ReadStepTryOfAfterPressure(const SetRun& set_run) {
+  return set_run.arrays.after_pressure.step_try;
+}
 
 // The five stages in the order of a step.
 std::array<NamedStage, 5> BuildStagesInStepOrder() {
   return {
-      NamedStage{.name = "ComputeCellsFromParticles", .apply = &ApplyCellsFromParticles},
-      NamedStage{.name = "ParticlesToGrid", .apply = &ApplyParticlesToGridOfSet},
-      NamedStage{.name = "SaveGridBeforeForces", .apply = &ApplySaveGridBeforeForces},
-      NamedStage{.name = "SaveGridAfterPressure", .apply = &ApplySaveGridAfterPressure},
-      NamedStage{.name = "GridToParticles", .apply = &ApplyGridToParticlesOfSet},
+      NamedStage{
+          .name = "ComputeCellsFromParticles",
+          .apply = &ApplyCellsFromParticles,
+          .step_try_of_output = &ReadStepTryOfCells,
+      },
+      NamedStage{
+          .name = "ParticlesToGrid",
+          .apply = &ApplyParticlesToGridOfSet,
+          .step_try_of_output = &ReadStepTryOfFaces,
+      },
+      NamedStage{
+          .name = "SaveGridBeforeForces",
+          .apply = &ApplySaveGridBeforeForces,
+          .step_try_of_output = &ReadStepTryOfBeforeForces,
+      },
+      NamedStage{
+          .name = "SaveGridAfterPressure",
+          .apply = &ApplySaveGridAfterPressure,
+          .step_try_of_output = &ReadStepTryOfAfterPressure,
+      },
+      NamedStage{.name = "GridToParticles", .apply = &ApplyGridToParticlesOfSet, .step_try_of_output = nullptr},
   };
 }
 
@@ -712,6 +763,7 @@ SceneCase BuildInterleavedCase(Poison poison) {
     for (std::uint64_t particle_id = 1; particle_id <= 200; ++particle_id) {
       scene_case.ids_with_velocity_not_a_number.push_back(particle_id);
     }
+    scene_case.ids_with_position_not_a_number = {7};
   }
   scene_case.specs.insert(scene_case.specs.end(), block_specs.begin(), block_specs.end());
   scene_case.internal_force_of_material = {
@@ -791,20 +843,27 @@ TEST(MaterialSets, BadMaskOrWrongSet_IsReported) {
   const std::vector<std::uint8_t> block_mask = scene->set_runs[1]->material_is_counted;
 
   // A mask of the wrong length is kBadInput in the three stages that know the material count from the try; the two
-  // snapshot stages take the count from the mask itself.
-  const std::vector<std::vector<std::uint8_t>> too_short_masks = {{1}, {1, 0, 0}, {}};
-  for (const std::vector<std::uint8_t>& mask : too_short_masks) {
+  // snapshot stages take the count from the mask itself. The magnitude is the mask size: for a too-short mask it is the
+  // first material index with no entry (design 3). For the too-long mask the design is silent; the code reports the
+  // mask size, which names no material, and the test pins that.
+  const std::vector<std::vector<std::uint8_t>> wrong_length_masks = {{1}, {}, {1, 0, 0}};
+  for (const std::vector<std::uint8_t>& mask : wrong_length_masks) {
     liquid_run.material_is_counted = mask;
     const std::string label = "a mask of " + std::to_string(mask.size()) + " entries";
     const auto cells = ApplyCellsFromParticles(*scene, liquid_run);
     ASSERT_FALSE(cells.has_value()) << label;
     EXPECT_EQ(cells.error().error, TransferError::kBadInput) << label << " cells";
+    EXPECT_EQ(cells.error().magnitude, static_cast<double>(mask.size())) << label << " cells";
+    EXPECT_EQ(liquid_run.arrays.cells_from_particles.step_try, 0U) << label << " cells";
     const auto faces = ApplyParticlesToGridOfSet(*scene, liquid_run);
     ASSERT_FALSE(faces.has_value()) << label;
     EXPECT_EQ(faces.error().error, TransferError::kBadInput) << label << " ParticlesToGrid";
+    EXPECT_EQ(faces.error().magnitude, static_cast<double>(mask.size())) << label << " ParticlesToGrid";
+    EXPECT_EQ(liquid_run.arrays.grid_from_particles.step_try, 0U) << label << " ParticlesToGrid";
     const auto records = ApplyGridToParticlesOfSet(*scene, liquid_run);
     ASSERT_FALSE(records.has_value()) << label;
     EXPECT_EQ(records.error().error, TransferError::kBadInput) << label << " GridToParticles";
+    EXPECT_EQ(records.error().magnitude, static_cast<double>(mask.size())) << label << " GridToParticles";
   }
 
   // An entry that is not 0 or 1 names its material index; a mask that counts nothing is bad too.
@@ -820,15 +879,18 @@ TEST(MaterialSets, BadMaskOrWrongSet_IsReported) {
       const std::expected<void, TransferFailure> applied = stage.apply(*scene, liquid_run);
       ASSERT_FALSE(applied.has_value()) << stage.name << " with " << name;
       EXPECT_EQ(applied.error().error, TransferError::kBadInput) << stage.name << " with " << name;
+      if (stage.step_try_of_output != nullptr) {
+        EXPECT_EQ(stage.step_try_of_output(liquid_run), 0U) << stage.name << " with " << name;
+      }
       if (mask == &entry_two) {
         EXPECT_EQ(applied.error().magnitude, 1.0) << stage.name << " with " << name << ": the material at fault";
       }
     }
   }
 
-  // The arrays of set A with the mask of set B: kWrongMaterialSet, and the magnitude is the lowest material of the set
-  // the arrays were written for. The chain of A ran first, so its arrays are valid; each failure zeroes the output it
-  // was given, so the snapshots are saved again before the next check.
+  // The arrays of set A with the mask of set B: kWrongMaterialSet (no magnitude is defined). The chain of A ran first,
+  // so its arrays are valid; each failure zeroes the output it was given, so the snapshots are saved again before the
+  // next check.
   liquid_run.material_is_counted = liquid_mask;
   ASSERT_TRUE(ApplyParticlesToGridOfSet(*scene, liquid_run).has_value());
   ASSERT_TRUE(ApplySaveGridBeforeForces(*scene, liquid_run).has_value());
@@ -837,11 +899,9 @@ TEST(MaterialSets, BadMaskOrWrongSet_IsReported) {
   const auto before_with_other_mask = ApplySaveGridBeforeForces(*scene, liquid_run);
   ASSERT_FALSE(before_with_other_mask.has_value());
   EXPECT_EQ(before_with_other_mask.error().error, TransferError::kWrongMaterialSet);
-  EXPECT_EQ(before_with_other_mask.error().magnitude, 0.0);
   const auto after_with_other_mask = ApplySaveGridAfterPressure(*scene, liquid_run);
   ASSERT_FALSE(after_with_other_mask.has_value());
   EXPECT_EQ(after_with_other_mask.error().error, TransferError::kWrongMaterialSet);
-  EXPECT_EQ(after_with_other_mask.error().magnitude, 0.0);
   liquid_run.material_is_counted = liquid_mask;
   ASSERT_TRUE(ApplySaveGridBeforeForces(*scene, liquid_run).has_value());
   ASSERT_TRUE(ApplySaveGridAfterPressure(*scene, liquid_run).has_value());
@@ -849,7 +909,6 @@ TEST(MaterialSets, BadMaskOrWrongSet_IsReported) {
   const auto records_with_other_mask = ApplyGridToParticlesOfSet(*scene, liquid_run);
   ASSERT_FALSE(records_with_other_mask.has_value());
   EXPECT_EQ(records_with_other_mask.error().error, TransferError::kWrongMaterialSet);
-  EXPECT_EQ(records_with_other_mask.error().magnitude, 0.0);
 }
 
 TEST(MaterialSets, TwoSetsOfFourMaterials_AreCheckedLowestMaterialFirst) {
