@@ -280,7 +280,7 @@ TEST(BuildSceneParticles, RestVolume_FollowsTheMassUnlessGiven) {
   const auto scene = BuildSceneParticles(RunOn::kCpu, uniform->grid, specs, materials);
   ASSERT_TRUE(scene.has_value());
   const GroupedMaterial grouped = ReadGroupedMaterial(*scene, uniform->grid, 0);
-  // Grouped by cell block: x 0.35, 0.55 and 0.75 are three cells apart, in x order.
+  // Grouped by cell block: x 0.35, 0.55 and 0.75 are in cells 3, 5 and 7, in x order.
   EXPECT_EQ(grouped.mass, (std::vector<double>{4, 8, 4}));
   EXPECT_EQ(grouped.rest_volume, (std::vector<double>{4.0 / 1000, 8.0 / 1000, 0.5}));
 }
