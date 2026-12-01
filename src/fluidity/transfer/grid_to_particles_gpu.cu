@@ -4,7 +4,7 @@
 // every thread of a launch in launch order and in reverse. Each thread writes only the record of its own particle. The
 // operations between threads are the integer atomic minimum of the failure key in the status record and the integer
 // additions of the reason counts, so the records and the counts do not depend on the order of the threads. No
-// floating-point value is summed between threads. After the first failure of pass 2, one more launch lets the thread
+// floating-point value is summed between threads. After the first failure of a pass, one more launch lets the thread
 // that holds the smallest key write its failure to a buffer of one entry, which the CPU reads once. Launches, the wait
 // and statuses go through base/gpu_launch.cuh. Every call uses the default stream, so a launch sees what the one
 // before it wrote.
@@ -13,8 +13,9 @@
 // multiply-add), as the CPU builds forbid contraction, so the records equal the CPU's bit for bit.
 //
 // Stack: the frame of each GPU function is in transfer/grid_to_particles_gpu.h, measured by ptxas (the build log of the
-// CUDA container). A pass-2 thread keeps the most, as the lists of the nearby faces and the fits of the three axes are
-// its locals. Read: docs/method-paper/fluidity-method.typ <sec-grid-to-particles>
+// CUDA container): MoveGridToParticles and WriteFailureOfRecord keep the most, 4,256 bytes (4,336 on sm_120), as the
+// lists of the nearby faces and the fits of the three axes are the locals of ComputeGridAtParticle; the functions of
+// pass 1 and the status reset keep none. Read: docs/method-paper/fluidity-method.typ <sec-grid-to-particles>
 
 #include <cuda_runtime.h>
 
@@ -72,17 +73,26 @@ __global__ void MoveGridToParticles(const GridToParticlesCall call, TransferStat
   }
 }
 
-// The failure of the particle whose key in `pass` is `failure_key`: its thread writes it to *failure_out. The threads
-// recompute their items; pass 2 writes the same records again.
-__global__ void WriteFailureOfPass(
-    const GridToParticlesCall call,
-    std::uint32_t pass,
-    std::uint64_t failure_key,
-    TransferFailure* failure_out
-) {
+// The failure of the particle whose key in pass 1 is `failure_key`: its thread writes it to *failure_out. The threads
+// recompute their items with CheckValuesAt only.
+__global__ void
+WriteFailureOfCheck(const GridToParticlesCall call, std::uint64_t failure_key, TransferFailure* failure_out) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < call.item_count; item += stride.item_step) {
-    const TransferFailure failure = ApplyFailureOfItemIfKeyMatches(call, pass, item, failure_key);
+    const TransferFailure failure = ApplyFailureOfCheckIfKeyMatches(call, item, failure_key);
+    if (failure.error != TransferError::kNone) {
+      *failure_out = failure;
+    }
+  }
+}
+
+// The failure of the particle whose key in pass 2 is `failure_key`: its thread writes it to *failure_out. The threads
+// recompute their items; pass 2 writes the same records again.
+__global__ void
+WriteFailureOfRecord(const GridToParticlesCall call, std::uint64_t failure_key, TransferFailure* failure_out) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.item_count; item += stride.item_step) {
+    const TransferFailure failure = ApplyFailureOfRecordIfKeyMatches(call, item, failure_key);
     if (failure.error != TransferError::kNone) {
       *failure_out = failure;
     }
@@ -100,6 +110,32 @@ RunOnCallStatus CopyToGpu(Value* gpu_values, const Value* cpu_values, std::size_
 template <typename Value>
 RunOnCallStatus CopyToCpu(Value* cpu_values, const Value* gpu_values, std::size_t count) {
   return ToRunOnCallStatus(cudaMemcpy(cpu_values, gpu_values, sizeof(Value) * count, cudaMemcpyDeviceToHost));
+}
+
+// Launches the failure write of `pass` and waits: WriteFailureOfCheck for pass 1, WriteFailureOfRecord for pass 2, so
+// each launch keeps only the frame of its pass.
+RunOnCallStatus LaunchFailureWrite(
+    const GridToParticlesCall& call,
+    std::uint32_t pass,
+    std::uint64_t failure_key,
+    TransferFailure* failure_out
+) {
+  if (pass == kPassCheckInput) {
+    return ApplyGpuFunctionAndWaitOnFailure(
+        WriteFailureOfCheck,
+        ComputeLaunchSize(call.item_count),
+        call,
+        failure_key,
+        failure_out
+    );
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      WriteFailureOfRecord,
+      ComputeLaunchSize(call.item_count),
+      call,
+      failure_key,
+      failure_out
+  );
 }
 
 // Reads the failure of `failure_key` in `pass` to *failure: one launch lets the thread that holds the key write it to a
@@ -121,15 +157,8 @@ RunOnCallStatus ReadFailureOfKey(
   if (const RunOnCallStatus copied = CopyToGpu(failure_buffer.values(), failure, 1); copied != RunOnCallStatus::kDone) {
     return copied;
   }
-  if (const RunOnCallStatus started = ApplyGpuFunctionAndWaitOnFailure(
-          WriteFailureOfPass,
-          ComputeLaunchSize(call.item_count),
-          call,
-          pass,
-          failure_key,
-          failure_buffer.values()
-      );
-      started != RunOnCallStatus::kDone) {
+  const RunOnCallStatus started = LaunchFailureWrite(call, pass, failure_key, failure_buffer.values());
+  if (started != RunOnCallStatus::kDone) {
     return started;
   }
   if (const RunOnCallStatus copied = CopyToCpu(failure, failure_buffer.values(), 1); copied != RunOnCallStatus::kDone) {
@@ -267,11 +296,12 @@ RunOnCallStatus GridToParticlesOnGpu(
 }
 
 RunOnCallStatus ReadGridToParticlesStackOnGpu(std::uint64_t* largest_bytes) {
-  const std::array<cudaError_t, 4> errors = {
+  const std::array<cudaError_t, 5> errors = {
       ApplyLargerStack(ResetStatusRecord, largest_bytes),
       ApplyLargerStack(CheckValuesOfParticles, largest_bytes),
       ApplyLargerStack(MoveGridToParticles, largest_bytes),
-      ApplyLargerStack(WriteFailureOfPass, largest_bytes),
+      ApplyLargerStack(WriteFailureOfCheck, largest_bytes),
+      ApplyLargerStack(WriteFailureOfRecord, largest_bytes),
   };
   for (const cudaError_t error : errors) {
     if (error != cudaSuccess) {

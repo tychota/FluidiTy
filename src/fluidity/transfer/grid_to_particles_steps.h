@@ -20,8 +20,8 @@
 //   range        the cell blocks whose particles a call writes: for each counted material, the particles from
 //                group_begin[0] to group_begin[block_count] of its arrays
 // Owns:    kPassGridAtParticle, CountedMaterialParticles, GridToParticlesCall, ItemParticle,
-// BuildCountedMaterialParticles,
-//          FindItemParticle, CheckValuesAt, ApplyGridAtParticleAt, ApplyFailureOfItemIfKeyMatches
+//          BuildCountedMaterialParticles, FindItemParticle, CheckValuesAt, ApplyGridAtParticleAt,
+//          ApplyFailureOfCheckIfKeyMatches, ApplyFailureOfRecordIfKeyMatches, ApplyFailureOfItemIfKeyMatches
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), PlateSide (contact/solid_shapes.h), kNoIndex, FacePlaceIndex
 //          (grid/grid_ids.h), GridTables, ToAxis (grid/grid_tables.h), ParticleFields (particles/particle_fields.h),
 //          GridAtParticle, GridOnlyReason, ComputeGridAtParticle (transfer/grid_at_particle.h),
@@ -163,9 +163,44 @@ ApplyGridAtParticleAt(const GridToParticlesCall& call, std::uint64_t item, GridO
   return TransferFailure{};
 }
 
+// The write launch of a failed pass 1 for one particle: the failure of the particle of item `item` when its key in
+// pass 1 is `failure_key`, else an empty failure (error kNone). It runs CheckValuesAt again and nothing of pass 2, so
+// its GPU function keeps only the frame of pass 1.
+FLUIDITY_CPU_AND_GPU inline TransferFailure ApplyFailureOfCheckIfKeyMatches(
+    const GridToParticlesCall& call,
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): an item number and a failure key, in the order of the call.
+    std::uint64_t item,
+    std::uint64_t failure_key
+) noexcept {
+  const TransferFailure failure = CheckValuesAt(call, item);
+  if (failure.error != TransferError::kNone
+      && ToTransferFailureKey(kPassCheckInput, failure.particle_id) == failure_key) {
+    return failure;
+  }
+  return TransferFailure{};
+}
+
+// The write launch of a failed pass 2 for one particle: the failure of the particle of item `item` when its key in
+// pass 2 is `failure_key`, else an empty failure (error kNone). It runs ApplyGridAtParticleAt again, so the record of
+// the particle is written with the same value again.
+FLUIDITY_CPU_AND_GPU inline TransferFailure ApplyFailureOfRecordIfKeyMatches(
+    const GridToParticlesCall& call,
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): an item number and a failure key, in the order of the call.
+    std::uint64_t item,
+    std::uint64_t failure_key
+) noexcept {
+  GridOnlyReason reason = GridOnlyReason::kNone;
+  const TransferFailure failure = ApplyGridAtParticleAt(call, item, &reason);
+  if (failure.error != TransferError::kNone
+      && ToTransferFailureKey(kPassGridAtParticle, failure.particle_id) == failure_key) {
+    return failure;
+  }
+  return TransferFailure{};
+}
+
 // The write launch of a failed pass for one particle: the failure of the particle of item `item` in `pass`
-// (kPassCheckInput or kPassGridAtParticle) when its key is `failure_key`, else an empty failure (error kNone). It runs
-// the pass's own item function again, so pass 2 writes the same record again.
+// (kPassCheckInput or kPassGridAtParticle) when its key is `failure_key`, else an empty failure (error kNone). The
+// CPU replay of the launch calls this; the GPU launches call the function of their pass.
 FLUIDITY_CPU_AND_GPU inline TransferFailure ApplyFailureOfItemIfKeyMatches(
     const GridToParticlesCall& call,
     std::uint32_t pass,
@@ -174,13 +209,8 @@ FLUIDITY_CPU_AND_GPU inline TransferFailure ApplyFailureOfItemIfKeyMatches(
     std::uint64_t failure_key
 ) noexcept {
   assert(pass == kPassCheckInput || pass == kPassGridAtParticle);
-  GridOnlyReason reason = GridOnlyReason::kNone;
-  const TransferFailure failure =
-      pass == kPassCheckInput ? CheckValuesAt(call, item) : ApplyGridAtParticleAt(call, item, &reason);
-  if (failure.error != TransferError::kNone && ToTransferFailureKey(pass, failure.particle_id) == failure_key) {
-    return failure;
-  }
-  return TransferFailure{};
+  return pass == kPassCheckInput ? ApplyFailureOfCheckIfKeyMatches(call, item, failure_key)
+                                 : ApplyFailureOfRecordIfKeyMatches(call, item, failure_key);
 }
 
 }  // namespace fluidity::transfer

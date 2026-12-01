@@ -1,8 +1,7 @@
 // Test-only: the scenes of the GridToParticles tests that run the stage as the GPU runs it, and on the GPU.
 //
 // Purpose: give the test of every thread order and the GPU test of GridToParticles the same list of scenes: the scenes
-// of
-//   the unit tests and of the functional tests of the stage (the linear and square fields, each reason, the solved
+//   of the unit tests and of the functional tests of the stage (the linear and square fields, each reason, the solved
 //   cells, the mask of materials), and the clouds of ParticlesToGrid read back through both snapshots.
 //
 // Idea: a scene is the grid, the particles, both saved snapshots, the solved cells and the buffers of the records of

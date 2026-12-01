@@ -74,7 +74,7 @@ std::vector<MemoryEstimateEntry> BuildTransferMemoryEstimate(
 // total takes the largest driver-stack entry of its modules, not their sum (base/memory_count.h).
 //
 // Method: the pass-2 thread keeps the list of the faces near its particle and its weights as locals, more than the
-//   driver's default stack of 1,024 bytes per thread (transfer/particles_to_grid_gpu.h, transfer/grid_snapshot_gpu.h
+//   driver's default stack of 1,024 bytes per thread (transfer/particles_to_grid_gpu.h, transfer/grid_snapshot_gpu.h,
 //   transfer/grid_to_particles_gpu.h and transfer/cells_from_particles_gpu.h state the bytes by function; the entry
 //   takes the largest of the files' largest), and the driver gives each resident thread that stack. The bytes per
 //   thread come from the compiled functions (cudaFuncGetAttributes).

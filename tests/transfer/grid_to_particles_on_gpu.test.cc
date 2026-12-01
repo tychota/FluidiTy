@@ -264,6 +264,40 @@ TEST(GridToParticles, OnGpuRunTwice_SameFields) {
 // Three particles of the scene of 200 have a velocity that is not finite, written after the grouping: both processors
 // report kBadInput for the lowest id, 5, with the same field words, on every run (a failure that is the first to finish
 // would vary from run to run).
+// Runs the stage on each cell block alone, on both processors, in the order of the blocks. A block after the first
+// starts at a nonzero group_begin[0], so the GPU half must read the first particle of its range, not assume 0. Each
+// call must count what the CPU counts, and the records, written block by block, must match the CPU's.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(GridToParticles, OnGpuOneBlockAtATime_MatchesCpu) {
+  const std::vector<StageCase> cases = BuildStageCases();
+  const StageCase* const stage_case = FindCase(cases, "SameSnapshotsParticleVelocityComesBack");
+  ASSERT_NE(stage_case, nullptr);
+  auto cpu_scene = BuildStageSceneOnCpu(*stage_case);
+  ASSERT_TRUE(cpu_scene.has_value());
+  auto gpu_scene = BuildStageSceneOnGpu(*cpu_scene);
+  ASSERT_TRUE(gpu_scene.has_value());
+  const grid::CellBlockRange all_blocks = gpu_scene->test_grid->grid.all_blocks();
+  ASSERT_GT(all_blocks.block_count, 1U);
+  std::uint64_t particles_counted = 0;
+  for (std::uint32_t block = all_blocks.first_block; block < all_blocks.first_block + all_blocks.block_count; ++block) {
+    const grid::CellBlockRange one_block = {.first_block = block, .block_count = 1};
+    const auto cpu_result = ApplyGridToParticlesToStageScene(*cpu_scene, one_block);
+    const auto gpu_result = ApplyGridToParticlesToStageScene(*gpu_scene, one_block);
+    ASSERT_TRUE(cpu_result.has_value()) << "block " << block;
+    ASSERT_TRUE(gpu_result.has_value()) << "block " << block;
+    EXPECT_EQ(ToFieldWords(*gpu_result), ToFieldWords(*cpu_result)) << "block " << block;
+    for (const std::uint64_t count : cpu_result->particle_count_by_reason) {
+      particles_counted += count;
+    }
+  }
+  EXPECT_GT(particles_counted, 1U);
+  const auto cpu_records = ReadGridAtParticles(*cpu_scene);
+  const auto gpu_records = ReadGridAtParticles(*gpu_scene);
+  ASSERT_TRUE(cpu_records.has_value());
+  ASSERT_TRUE(gpu_records.has_value());
+  CheckSameRecords("one block at a time", *cpu_records, *gpu_records);
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(GridToParticles, OnGpuNonFiniteVelocity_ReportsTheCpuFailure) {
   const std::vector<StageCase> cases = BuildStageCases();

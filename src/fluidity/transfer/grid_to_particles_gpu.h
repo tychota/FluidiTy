@@ -16,8 +16,13 @@
 //
 // Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container, CUDA 13.4.1) gave the GPU functions of
 //   transfer/grid_to_particles_gpu.cu these stack frames, in bytes for each thread (sm_86 and sm_89, then sm_120 when
-//   it differs): MoveGridToParticles (pass 2) and WriteFailureOfPass 0, CheckValuesOfParticles (pass 1) 0 and
-//   ResetStatusRecord 0. They are being measured.
+//   it differs): MoveGridToParticles (pass 2) 4,256 (4,336 on sm_120), WriteFailureOfRecord (the failure write of pass
+//   2) 4,256 (4,336 on sm_120), CheckValuesOfParticles (pass 1) 0, WriteFailureOfCheck (the failure write of pass 1) 0
+//   and ResetStatusRecord 0. The two pass-2 functions keep the most, equal to each other: the lists of the faces near
+//   the particle and the fits of the three axes are the locals of ComputeGridAtParticle. The failure write of each
+//   pass is its own function, so the write of pass 1 keeps none and no function keeps the sum of both passes.
+//   kGridToParticlesStackBytes is the largest, 4,336 bytes per thread, more than the driver's default stack of 1,024
+//   bytes, so BuildTransferStackEstimate (transfer/transfer_memory_estimate.h) takes it into the run's memory estimate.
 //
 // Owns:    GridToParticlesGpuLists, GridToParticlesGpuAnswer, GridToParticlesOnGpu, kGridToParticlesStackBytes,
 //          ReadGridToParticlesStackOnGpu
@@ -85,13 +90,14 @@ RunOnCallStatus GridToParticlesOnGpu(
 );
 
 // The local bytes per thread that the stack paragraph of this file's header states, and that the GPU test pins: the
-// largest local memory any GPU function of GridToParticlesOnGpu may keep. Bytes.
-inline constexpr std::uint64_t kGridToParticlesStackBytes = 4904;
+// largest local memory any GPU function of GridToParticlesOnGpu may keep, on the architecture where it keeps the most
+// (sm_120). Bytes.
+inline constexpr std::uint64_t kGridToParticlesStackBytes = 4336;
 
 // Raises *largest_bytes to the most local memory per thread that any GPU function of GridToParticlesOnGpu keeps, as the
-// compiler sized it (cudaFuncGetAttributes, localSizeBytes): the status reset, the two passes and the failure write.
-// Requires: largest_bytes is not null.
-// Fails: kCallFailed  a query failed; all four reads run before any error is checked, so *largest_bytes is then raised
+// compiler sized it (cudaFuncGetAttributes, localSizeBytes): the status reset, the two passes and the failure write of
+// each pass. Requires: largest_bytes is not null. Fails: kCallFailed  a query failed; all five reads run before any
+// error is checked, so *largest_bytes is then raised
 //        by every read that succeeded, including those after the failing one
 RunOnCallStatus ReadGridToParticlesStackOnGpu(std::uint64_t* largest_bytes);
 

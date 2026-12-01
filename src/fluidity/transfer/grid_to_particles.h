@@ -119,7 +119,8 @@ struct GridToParticlesResult {
 //        kFaceCannotBeFilled  a particle in a solved cell reads a face whose solved-only entry is kNoSolvedSource (the
 //                             lowest particle id, the face)
 //        kInternalFault       a nearby face has no entry for the particle's side, or the grid or the particles module
-//                             reported a fault no input causes
+//                             reported a fault no input causes, or the id of a failing particle is at or above 2^56,
+//                             which no failure key holds
 //        kNotFinite           a result is not finite (the lowest particle id)
 //        kRunOnCallFailed     an array is on another processor than `inputs.grid`, that processor cannot run
 //                             (CheckCanRunOn), a GPU launch or copy failed, or a failure mapped from the grid or
