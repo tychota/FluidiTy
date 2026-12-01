@@ -1,0 +1,56 @@
+src/fluidity/transfer/testing/grid_to_particles_cases.h
+  s_57b17a821364a4::t_36a923319ca6c6 1-113
+  s_57b17a821364a4::t_6e2d96f5d3526d 114-119
+src/fluidity/transfer/transfer_memory_estimate.cc
+  s_57b17a821364a4::t_5025fcdb8c3cf0 26,174
+tests/transfer/grid_to_particles_steps_in_every_thread_order.test.cc
+  s_57b17a821364a4::t_f0022a8476ad44 1-309
+src/fluidity/transfer/grid_to_particles.no_gpu.test.cc
+  s_57b17a821364a4::t_60b48ba2c1840d 1-37
+src/fluidity/transfer/grid_to_particles_steps.h
+  s_57b17a821364a4::t_b02b0b4632f323 1-183
+  s_57b17a821364a4::t_8bdd00dc7f25b1 184-186
+src/fluidity/transfer/testing/grid_to_particles_cases.cc
+  s_57b17a821364a4::t_bf3c62dbea8f2e 1-1198,1203,1205,1207,1209,1242
+  s_57b17a821364a4::t_447bbeb00cb7a5 1199-1202,1204,1206,1208,1210-1237,1244,1246,1248
+  s_57b17a821364a4::t_806685dedeb628 1238-1241,1243,1245,1247,1249-1280
+tests/transfer/grid_to_particles_on_gpu.test.cc
+  s_57b17a821364a4::t_e4f1b29406c550 1-303,329,338
+  s_57b17a821364a4::t_083ac63d436cca 304-328,331,333-337,348
+  s_57b17a821364a4::t_18d5ee4663ce08 330,332,339-347,349-353
+src/fluidity/transfer/grid_to_particles.h
+  s_57b17a821364a4::t_37a5a5e3818966 22-28,87-91,102-104,124-128,130-131
+src/fluidity/transfer/grid_to_particles_cpu.cc
+  s_57b17a821364a4::t_a75766c0213792 23,25,29-34,86-90,95-110,112,117,121,124,192-195,207,217-237,239-272,275-276,278-292,295-312,314,317-338,344,347-349,352-353,359,363,367-373,375
+src/fluidity/transfer/CMakeLists.txt
+  s_57b17a821364a4::t_84efbdadc1ae20 16-17,42-44,47,52,119,165-167
+src/fluidity/transfer/grid_to_particles_gpu.h
+  s_57b17a821364a4::t_6f0a457817c85f 1-98
+src/fluidity/transfer/transfer_buffers_cpu.cc
+  s_57b17a821364a4::t_1721e2cb54f8c8 24,32-35,42
+tests/transfer/CMakeLists.txt
+  s_57b17a821364a4::t_1704d1c21a50e5 175-197
+  s_57b17a821364a4::t_4f9f2e157ab5a5 174
+src/fluidity/transfer/grid_to_particles_gpu.cu
+  s_57b17a821364a4::t_3e1f11061a97ea 1-284
+src/fluidity/transfer/transfer_buffers.h
+  s_57b17a821364a4::t_f65b74eae254fd 106-110
+src/fluidity/transfer/transfer_memory_estimate.h
+  s_57b17a821364a4::t_11aed7c4231080 69-74,78-80,82-83
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "930b0b322feac2b90e75360131322e4b384a52d2",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
