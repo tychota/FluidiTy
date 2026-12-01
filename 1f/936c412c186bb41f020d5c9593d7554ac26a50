@@ -1,0 +1,23 @@
+src/fluidity/transfer/testing/transfer_scenes.cc
+  s_57b17a821364a4::t_a6bb7bd6af175f 42,225,779,875
+src/fluidity/transfer/testing/transfer_scenes.h
+  s_57b17a821364a4::t_ea83a4df7026d0 28-29,69,86-88,114-117,167-169,201-202,275-276,283
+src/fluidity/transfer/testing/transfer_scenes.test.cc
+  s_57b17a821364a4::t_897a1daec1eb24 12,36,117,124-137,265-303,339-358,553-698,913-934,944-945
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1f936c412c186bb41f020d5c9593d7554ac26a50",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
