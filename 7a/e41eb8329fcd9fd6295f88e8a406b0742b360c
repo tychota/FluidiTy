@@ -1,0 +1,49 @@
+tests/transfer/grid_snapshot_steps_in_every_thread_order.test.cc
+  s_57b17a821364a4::t_0e873140743681 1-307
+  s_57b17a821364a4::t_57cd15500c1346 308-318
+src/fluidity/transfer/grid_snapshot_steps.h
+  s_57b17a821364a4::t_00adca7ce32f22 1-251
+src/fluidity/transfer/testing/grid_snapshot_cases.h
+  s_57b17a821364a4::t_72f658938927dd 1-173
+  s_57b17a821364a4::t_f11e11f3c99906 174
+src/fluidity/transfer/testing/grid_snapshot_cases.cc
+  s_57b17a821364a4::t_4320f835ef3093 1-1079
+  s_57b17a821364a4::t_c506f32123d45a 1080-1082
+tests/transfer/grid_snapshot_on_gpu.test.cc
+  s_57b17a821364a4::t_6eac58c91407a0 1-287
+  s_57b17a821364a4::t_89030a644be2ff 288-290
+src/fluidity/transfer/CMakeLists.txt
+  s_57b17a821364a4::t_4adca194a3d311 11-12,37,39-40,42-47,109,138-140
+src/fluidity/transfer/grid_snapshot.no_gpu.test.cc
+  s_57b17a821364a4::t_74b209ebb0f606 1-55
+src/fluidity/transfer/grid_snapshot_cpu.cc
+  s_57b17a821364a4::t_6674d4c0e58910 5,7,17,25-30,179-183,185-187,189-211,214-220,222,225-228,230-231,235-277,283-314,322-325,334-341,366-371,378-385
+src/fluidity/transfer/grid_snapshot_gpu.cu
+  s_57b17a821364a4::t_e3f3d019ee995d 1-203
+src/fluidity/transfer/grid_snapshot_gpu.h
+  s_57b17a821364a4::t_b815975fbf768a 1-71
+src/fluidity/transfer/transfer_buffers_cpu.cc
+  s_57b17a821364a4::t_cf156cae9245c4 22,30-31,38
+src/fluidity/transfer/transfer_memory_estimate.cc
+  s_57b17a821364a4::t_9a767d2bb97272 24,170
+src/fluidity/transfer/transfer_memory_estimate.h
+  s_57b17a821364a4::t_c48da50876bda0 77-79,81
+tests/transfer/CMakeLists.txt
+  s_57b17a821364a4::t_b4247d8fcecd1c 102-125
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7ae41eb8329fcd9fd6295f88e8a406b0742b360c",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
