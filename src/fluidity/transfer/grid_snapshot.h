@@ -9,10 +9,16 @@
 //
 // Words:
 //   source face  a face whose own value other faces may be filled from
-// Owns:    GridTime, GridSnapshot
+// Owns:    GridTime, GridSnapshot, SaveGridInputs, SaveGridBeforeForces
 // Uses:    CPU-only guard (base/cpu_only.h), FaceValues, GridVersion (grid/grid_values.h, grid/grid_ids.h),
-//          MaterialSetKey (transfer/material_set.h), FaceValueKind, FilledVelocitiesAtFace
-//          (transfer/face_value_types.h), PlateSide (contact/solid_shapes.h)
+//          CellBlockRange (grid/grid_ids.h), StaggeredGrid (grid/staggered_grid.h), MaterialSetKey
+//          (transfer/material_set.h), FaceValueKind, FilledVelocitiesAtFace (transfer/face_value_types.h),
+//          GridFromParticles (transfer/grid_from_particles.h), SolidsAtFaces (transfer/solids_at_faces.h),
+//          TransferBuffers (transfer/transfer_buffers.h), TransferFailure (transfer/transfer_error.h),
+//          PlateSide (contact/solid_shapes.h)
+// Implementation uses: ComputeFilledVelocity (transfer/filled_velocity.h), ToMaterialSetKey
+//          (transfer/material_set.h), CheckGridVersion (grid/grid_values.h), ToGridSnapshotOnProcessor,
+//          ToSolidsAtFacesOnProcessor (transfer/transfer_arrays.h), ToTransferFailure (transfer/failure_mapping.h)
 // Used by: the snapshot stages and the grid-to-particle stage
 // Read:    docs/method-paper/fluidity-method.typ <sec-transfer>
 
@@ -22,12 +28,19 @@
 #include "fluidity/base/cpu_only.h"
 
 #include <cstdint>
+#include <expected>
+#include <span>
 
 #include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_values.h"
+#include "fluidity/grid/staggered_grid.h"
 #include "fluidity/transfer/face_value_types.h"
+#include "fluidity/transfer/grid_from_particles.h"
 #include "fluidity/transfer/material_set.h"
+#include "fluidity/transfer/solids_at_faces.h"
+#include "fluidity/transfer/transfer_buffers.h"
+#include "fluidity/transfer/transfer_error.h"
 #include "fluidity/transfer/transfer_settings.h"
 
 namespace fluidity::transfer {
@@ -47,7 +60,9 @@ struct GridSnapshot {
   grid::FaceValues<std::uint8_t> is_source;  // 1 when other faces may be filled from this one.
   grid::FaceValues<contact::PlateSide> side;  // The face's own side at `time`.
   grid::FaceValues<std::uint8_t> outside_solid;  // From SolidsAtFaces at `time`.
-  // One entry per side in sides_reaching.
+  // One entry per side in sides_reaching: {side, velocity, kind}. A side that reads the face's own value has the face's
+  // velocity and kind kNotNeeded. An entry past the sides reaching the face is the empty value, {{0, kNoPlate}, 0,
+  // kNotNeeded}.
   grid::FaceValues<FilledVelocitiesAtFace> filled;
   // After pressure only: the same, filled from solved source faces only, for every face and every side in
   // sides_reaching. An empty grid value (room 0, always on the CPU, null data) before the forces, and after pressure
@@ -57,5 +72,60 @@ struct GridSnapshot {
   grid::GridVersion grid_version{.value = 0};
   std::uint64_t step_try = 0;  // Which try of which step wrote this. Zero means not valid.
 };
+
+// What the snapshot stages read.
+struct SaveGridInputs {
+  const grid::StaggeredGrid& grid;
+  // The cell blocks whose faces are filled. The snapshot's other arrays are written for every block of `grid`, because
+  // a fill reads source faces up to 4 cell widths away: a batch loads the border of its range into `grid`.
+  grid::CellBlockRange blocks;
+  // The set: one entry per material index, each 0 or 1, at least one 1. Must give grid_from_particles.material_set.
+  std::span<const std::uint8_t> material_is_counted;
+  // velocity, value_kind and sides_reaching are read.
+  const GridFromParticles& grid_from_particles;
+  const SolidsAtFaces& solids;  // At the snapshot's time: side, outside_solid and the solid velocity.
+};
+
+// Saves the face velocities of one material set before the forces, with the velocity every plate side reads at every
+// face (design 04, 5.3 and 5.4).
+//
+// Method: Step 1 checks the inputs. Step 2 copies velocity and value_kind from `inputs.grid_from_particles`, side and
+//   outside_solid from `inputs.solids`, and sets is_source to 1 for a face of kind kFromParticles or kFromSolve and to
+//   0 for every other kind, for every face piece of every block of `inputs.grid`. Step 3 gives each face piece of
+//   `inputs.blocks`, in ascending face place index, one entry of `filled` for each side in its sides_reaching, in that
+//   order: the face's own velocity with kind kNotNeeded when the side reads it (ComputeFilledVelocity), else the fill
+//   (ComputeFill: a fit over source faces within 2, 3 or 4 cell widths, the nearest source face, or the solid's
+//   velocity, with the motion through an oblique solid taken off). An entry past the sides is the empty value. Places
+//   that hold no face piece get velocity 0, kNoValue, is_source 0, the empty side, outside_solid 1 and empty entries.
+//   filled_from_solved is not touched.
+// Order of failures: by step, then by lowest face place index (step 3). The processor check (kRunOnCallFailed) comes
+//   before step 1. Step 1 checks, in this order: the material mask, the range, the time of `before_forces`
+//   (kBeforeForces), the step try of `grid_from_particles` (not 0), its material set against the mask, then the grid
+//   version and block count of every array the call reads or writes. The earlier check wins when two inputs are bad.
+// Units: SI, as GridSnapshot.
+// Example: one plate at x = 0.6 m, the faces on the plane x = 0.6 m inside it, particles of the side against its
+//   normal reaching the face at x = 0.6 m: that face's entry for the side holds the fit of the faces at x = 0.5 m and
+//   0.4 m on that side, kind kFitted, and a face at x = 0.5 m read directly holds its own velocity, kind kNotNeeded.
+// Requires: `inputs.grid` and `before_forces` are on the CPU; the arrays of `inputs.solids`,
+// `inputs.grid_from_particles`
+//   and `before_forces` are bound to `inputs.grid`; the caller does not change them during the call; the arrays of the
+//   border blocks of `inputs.grid` hold the values of the whole grid when `inputs.grid` is a grid piece.
+// Fails: kBadInput            material_is_counted is not one entry of 0 or 1 with at least one 1 (magnitude = the
+//                             material index at fault or the length), `blocks` reaches past the grid's blocks, or
+//                             before_forces.time is not kBeforeForces
+//        kWrongStageOrder     grid_from_particles.step_try is 0: ParticlesToGrid did not succeed
+//        kWrongMaterialSet    grid_from_particles was written for another set than the mask
+//        kWrongGridVersion    an input or output array is bound to another grid version or block count
+//        kFaceCannotBeFilled  a side reaches a face that has no source face and no solid of that side (the lowest
+//                             face place index, its axis)
+//        kInternalFault       a face reaches more sides than kMaxSidesAtFace, or the fill reports a fault
+//        kNotFinite           a filled value is not finite
+//        kRunOnCallFailed     a processor other than the CPU
+//        A failed call sets before_forces.step_try to 0, so any later stage reports kWrongStageOrder. The arrays then
+//        hold unspecified values: they are valid, with step_try, grid_version, material_set and time, only when the
+//        call succeeds. `transfer_buffers` is not changed.
+// Read: docs/method-paper/fluidity-method.typ <sec-transfer>
+std::expected<void, TransferFailure>
+SaveGridBeforeForces(const SaveGridInputs& inputs, GridSnapshot& before_forces, TransferBuffers& transfer_buffers);
 
 }  // namespace fluidity::transfer

@@ -3,6 +3,8 @@ fluidity_add_headers(
   face_sums.h
   face_value_types.h
   failure_mapping.h
+  fill_face.h
+  filled_velocity.h
   grid_at_particle.h
   grid_from_particles.h
   grid_snapshot.h
@@ -26,7 +28,7 @@ fluidity_add_headers(
 
 target_sources(
   fluidity
-  PRIVATE material_set.cc particles_to_grid_cpu.cc transfer_arrays_cpu.cc transfer_buffers_cpu.cc transfer_memory_estimate.cc transfer_message.cc
+  PRIVATE grid_snapshot_cpu.cc material_set.cc particles_to_grid_cpu.cc transfer_arrays_cpu.cc transfer_buffers_cpu.cc transfer_memory_estimate.cc transfer_message.cc
 )
 
 fluidity_add_test(
@@ -35,6 +37,11 @@ fluidity_add_test(
   LABEL no_gpu
 )
 fluidity_add_test(failure_mapping_test SOURCES failure_mapping.test.cc LABEL cpu)
+fluidity_add_test(
+  fill_face_shared_gpu_compile_test
+  SOURCES fill_face.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
 fluidity_add_test(linear_fit_test SOURCES linear_fit.test.cc LABEL cpu)
 fluidity_add_test(
   linear_fit_shared_gpu_compile_test
@@ -105,4 +112,7 @@ fluidity_add_test(
 fluidity_add_test(face_sums_test SOURCES face_sums.test.cc LABEL cpu LINKS fluidity_transfer_test_support)
 fluidity_add_test(
   particles_to_grid_test SOURCES particles_to_grid.test.cc LABEL cpu LINKS fluidity_transfer_test_support
+)
+fluidity_add_test(
+  grid_snapshot_test SOURCES grid_snapshot.test.cc LABEL cpu LINKS fluidity_transfer_test_support
 )
