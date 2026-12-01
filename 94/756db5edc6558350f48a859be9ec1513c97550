@@ -1,0 +1,19 @@
+docs/gpu-runs.md
+  s_57b17a821364a4::t_fb7c06cc91dd70 511-521
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "94756db5edc6558350f48a859be9ec1513c97550",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
