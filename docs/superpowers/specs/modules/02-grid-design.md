@@ -946,6 +946,14 @@ struct FaceSearch { FacePlaceIndex face; double radius; CellBlockIndex blocks[kM
                     int block_count; int next_block; int next_place; };   // As built: 4 padding bytes.
 FaceSearch BuildFaceSearch(const GridTables& tables, FacePlaceIndex face, double radius_in_cell_widths);
 FacePlaceIndex FindNextFace(const GridTables& tables, FaceSearch* search);   // kNoIndex when done
+// Added (as built, transfer Task 19, 2026-12-01; Ruling 22, coordinator, owner told): public, for transfer's fills
+// (transfer/fill_face.h).
+struct QuarterWidthPoint { std::int64_t x; std::int64_t y; std::int64_t z; };
+// The centre of the face piece `face` in quarter widths of a cell of size level start_size_level, from the frame's
+// origin: exact integers, below 2^22 in magnitude. Requires: `face` is a place of a block below block_count, of size
+// level start_size_level - 1, start_size_level or start_size_level + 1. Differences over 4 are exact offsets in cell
+// widths, so two distances compare equal exactly when the centres are equally far.   (grid, transfer)
+QuarterWidthPoint ComputeFaceCenterInQuarterWidths(const GridTables& tables, FacePlaceIndex face, int start_size_level);
 
 // border_block_steps.h (private shared header, reached through cell_block_range.h; as built, 2026-11-26, section 12)
 enum class BorderWidth : std::uint8_t {

@@ -605,6 +605,8 @@ sections below are not yet rewritten for it; the transfer plan applies it.
 - **Offsets far from the origin.** An offset is a difference of absolute positions and carries about `eps` times the
   distance from the origin: 4e-12 on a fitted value at 1,300 m with 3 m cells (grid 5.4, Ruling 72). Tolerances of
   transfer tests carry that term; offsets relative to the cell are an open owner question.
+  Fill offsets are exact (quarter-width integers, grid `ComputeFaceCenterInQuarterWidths`, Ruling 22); the eps
+  term applies to particle-to-face offsets only.
 - **Weights across a size change.** The weight a particle gives a face of another size than its cell: the distance
   divided by the particle's cell width, times the face's area over that width squared (1/4 for a smaller face, 4 for
   a bigger one). Checked by hand in exact fractions on a 1 m cell beside 0.5 m cells, list and face forms (grid test
