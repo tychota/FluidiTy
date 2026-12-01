@@ -2,7 +2,9 @@
 
 Purpose: give the streamed QR of a fill (transfer/linear_fit.h) and the Cholesky spread solve of a particle's fitted
   change (transfer/velocity_fit.h) an answer that shares no code with them. The normal equations are solved with
-  `fractions.Fraction` on the double inputs, so nothing is rounded until the answer is converted to a double once.
+  `fractions.Fraction` on the double inputs. A fill rounds nothing until its answer is converted to a double once. A
+  spread first centres its offsets and values on their weighted means in doubles, with the same operations in the
+  same order as the C++ test, then solves the centred system exactly (the centring costs at most 3.1e-16 U).
   No NumPy, no LAPACK, no hand written QR or Cholesky.
 
 Why exact: for data a small distance off a plane no double method is a reference (NumPy is 5e-5 U off the exact
@@ -21,7 +23,7 @@ Words:
 Cases file: one case per line, `kind count offsets... weights... values... expected...`, every number float.hex.
   offsets are x, y, z per source. expected is 7 numbers: the fill value, the fill change (3), the fitted change (3).
   A fill the reference finds flat writes `nan` for its 4 numbers; a spread whose pivot share is below
-  DECLINED_PIVOT_SHARE writes `nan` for its 3 numbers (the grid declines it).
+  NO_INVERSE_PIVOT_SHARE writes `nan` for its 3 numbers (the grid gives it no inverse).
 """
 
 import math
@@ -35,8 +37,10 @@ SPREAD_COUNT = 12
 FILL_COUNT = 12
 MANY_SOURCE_COUNT = 6
 ACCEPTED_PIVOT_SHARE = 2e-12
-DECLINED_PIVOT_SHARE = 5e-13
-DECLINED_INDEX = 5
+NO_INVERSE_PIVOT_SHARE = 5e-13
+NO_INVERSE_INDEX = 5
+NEAR_FLOOR_INDEX = 7
+PLATE_PIVOT_SHARE = 1e-8
 
 
 def _solve(matrix, right_side):
@@ -153,34 +157,41 @@ def _non_linear_case(rng, index):
     return "non_linear", offsets, weights, values
 
 
-def _stencil_faces(has_size_step):
-    """Face positions of one axis near a cell: integer x, half-integer y and z; at x = 1 of a size step, faces of
-    half the width (a quarter of the area) at quarter positions. Returns (position, area factor) pairs."""
+def _nearby_faces(has_size_step):
+    """Face positions of one axis near a cell: integer x, half-integer y and z; at a size step, the faces of half the
+    width (a quarter of the area) at quarter positions of the half-width cells touching the particle's cell, in the
+    layers x = 1 and x = 1.5. Returns (position, area factor) pairs."""
     faces = []
     for x in range(-1, 3):
         if has_size_step and x == 1:
-            fine = [0.5 * m + 0.25 for m in range(-6, 6)]
-            faces += [((1.0, y, z), 0.25) for y in fine for z in fine]
-        else:
-            coarse = [j + 0.5 for j in range(-3, 3)]
-            faces += [((float(x), y, z), 1.0) for y in coarse for z in coarse]
+            continue
+        coarse = [j + 0.5 for j in range(-3, 3)]
+        faces += [((float(x), y, z), 1.0) for y in coarse for z in coarse]
+    if has_size_step:
+        fine = [-0.75, -0.25, 0.25, 0.75]
+        for x in (1.0, 1.5):
+            faces += [((x, y, z), 0.25) for y in fine for z in fine]
     return faces
 
 
 def _spread_case(rng, index):
     """Faces of one axis around a particle 1e-3 to 1e-6 cells from a cell edge, weights as the grid gives them."""
-    has_plate = index % 2 == 1
     has_size_step = index >= SPREAD_COUNT - 2
-    stencil = _stencil_faces(has_size_step)
+    has_plate = index % 2 == 1 or has_size_step
+    nearby_faces = _nearby_faces(has_size_step)
     while True:
-        # The case DECLINED_INDEX sits so close to the edge that the grid declines its spread.
-        if index == DECLINED_INDEX:
-            exponent_range = (-8.0, -7.0)
+        # The case NO_INVERSE_INDEX sits so close to the edge that the grid gives its spread no inverse.
+        if index == NO_INVERSE_INDEX:
+            exponent_range = (-6.7, -6.2)
+        elif index == NEAR_FLOOR_INDEX:
+            exponent_range = (-6.2, -5.7)
         else:
             exponent_range = (-6.0, -5.0) if index % 4 == 3 else (-6.0, -3.0)
         edge_distance = 10 ** rng.uniform(*exponent_range)
+        # At a size step the half-width layer x = 1 is the far one: it gets the particle's thin side.
+        particle_side = -1.0 if has_size_step else rng.choice([1.0, -1.0])
         particle = (
-            rng.choice([0.5 - edge_distance, -0.5 + edge_distance]),
+            particle_side * (0.5 - edge_distance),
             rng.uniform(-0.5, 0.5),
             rng.uniform(-0.5, 0.5),
         )
@@ -192,7 +203,7 @@ def _spread_case(rng, index):
         normal = [c / length for c in normal]
         plate_distance = rng.uniform(0.05, 0.4)
         offsets, weights = [], []
-        for position, area_factor in stencil:
+        for position, area_factor in nearby_faces:
             offset = tuple(position[a] - particle[a] for a in range(3))
             weight = _curve(offset[0]) * _curve(offset[1]) * _curve(offset[2]) * area_factor
             if weight <= 0.0:
@@ -207,7 +218,13 @@ def _spread_case(rng, index):
         values = [_field(field, tuple(o[a] + particle[a] for a in range(3))) for o in offsets]
         centred_offsets, _ = centre(weights, offsets, values)
         share = pivot_share(weights, centred_offsets)
-        if share > ACCEPTED_PIVOT_SHARE or share < DECLINED_PIVOT_SHARE:
+        if has_plate and share >= PLATE_PIVOT_SHARE:
+            continue
+        if index == NEAR_FLOOR_INDEX and not 2e-12 <= share <= 4e-12:
+            continue
+        if index == NO_INVERSE_INDEX and not 3e-13 <= share < NO_INVERSE_PIVOT_SHARE:
+            continue
+        if share > ACCEPTED_PIVOT_SHARE or share < NO_INVERSE_PIVOT_SHARE:
             return "spread", offsets, weights, values
 
 
