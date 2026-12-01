@@ -676,6 +676,14 @@ set's particles and the faces they reach (because `sum n = 1`, `sum n rc = 0`); 
 add up to zero per axis (`sum dn = 0`); a particle adds to its own set's arrays only. Fixed: fixed point
 removed; one path instead of three. New: `weight_sum`, `sides_reaching`, material sets.
 
+Linear fields at faces: with `v_p = a + B x_p` and fitted change `B`, a particle gives face `f` the value
+`(a + B x_f - B mu_p)_a`, so a face holds `(a + B x_f)_a` exactly only where every particle that reaches it has
+`mu = 0` (complete neighbourhoods). No deposit with masses `m_p n_f` can do better while conserving momentum:
+`sum_f m_p n_f x_f = m_p (x_p + mu_p)`, so exact face values and exact momentum together need `sum_p m_p mu_p = 0`.
+Momentum is kept. A face holds `(a + B x_f)_a` exactly when each particle's velocity on axis `a` is the field at its
+mean face position, `(a + B (x_p + mu_p))_a`, and GridToParticles brings a linear grid field back exactly at the
+particle by subtracting `fitted . mu` (5.6). (Ruling 20, coordinator, 2026-12-01.)
+
 **5.3 `SaveGridBeforeForces` and why it comes before forces.** It copies `velocity` and `value_kind`,
 records each face's side and `outside_solid` at the start pose, marks sources, and fills faces (5.4).
 `own_motion` is defined against this snapshot: `own_motion = v_p - (before-forces grid velocity at p)`. The
@@ -904,7 +912,7 @@ test's own magnitude: `M = sum of |contribution|` for a sum, `U` = largest speed
 | `ParticlesToGrid, AnyCloud_ConservesMassAndMomentum` | 200 random particles over a size step and a plate, random fitted changes | per axis, face totals equal particle totals | `64 eps M` |
 | `ParticlesToGrid, ConstantVelocity_EveryFaceHasIt` | all particles at `{1, -2, 3}` m/s | velocity at each `kFromParticles` face | `8 eps U` |
 | `ParticlesToGrid, LinearFieldCompleteNeighbourhood_IsReproduced` | uniform cells, `v = a + B x`, fitted change `B` | face velocity `a + B x_f` | `1e-13 U` |
-| `ParticlesToGrid, LinearFieldParticlesSizedToTheirCell_IsReproduced` (NEW, A65) | size-step grid; 8 particles per cell at its cell-eighth centres (`±w/4`), mass `1000 (w/2)³` (1 kg in the 0.2 m cells, 0.125 kg in the 0.1 m cells), `v = a + B x`, fitted change `B` | every `kFromParticles` face with centre in `x` `[0.4, 1.2]`, `y`, `z` `[0.2, 0.6]`: `(a + B x_f)_axis`; per axis face mass sum = particle mass sum | `1e-13 U`; `64 eps M` |
+| `ParticlesToGrid, LinearFieldParticlesSizedToTheirCell_IsReproduced` (NEW, A65) | size-step grid; 8 particles per cell at its cell-eighth centres (`±w/4`), mass `1000 (w/2)³` (1 kg in the 0.2 m cells, 0.125 kg in the 0.1 m cells), fitted change `B`; velocity on axis `a` the field at the particle's mean face position, `(a + B (x_p + mu_p,a))_a`, with `mu_p,a` from `ComputeParticleSums` (5.2: with `v = a + B x_p` the faces near the size step are off by `B mu`, up to 1.6e-3 U) | every `kFromParticles` face with centre in `x` `[0.4, 1.2]`, `y`, `z` `[0.2, 0.6]`: `(a + B x_f)_axis`; per axis face mass sum = particle mass sum; a stage without the `mu` correction, with `+mu`, or with the fitted term's sign flipped fails | `1e-13 U`; `64 eps M` |
 | `ParticlesToGrid, InternalForce_AddsUpToZeroPerParticle` | one particle, random symmetric matrix, with and without a plate | sum of face forces per axis is 0 | `64 eps M` |
 | `ParticlesToGrid, CompleteNeighbourhood_ConservesAngularMomentum` | uniform cells, no plate | `sum x_f x q_f = sum m (x x v + part from fitted change, spread h^2/4)` | `1e-12` scale |
 | `ParticlesToGrid, WeightSumThresholds_SetValueKind` | weight sums 0, at the minimum, above | `kNoValue`, `kTooFewParticles` (velocity 0), `kFromParticles` | exact |
@@ -1163,12 +1171,14 @@ instruction" below means: recommended option (owner's standing instruction, 2026
     section 3), magnitude = bytes asked; the plan decision that mapped them to `kRunOnCallFailed` is
     **replaced**. Source: `plan-decisions.md` item 11.
 18. **Particle size follows the cell (A65).** Every liquid cell holds about eight particles of its own size: a
-    particle's `size_level` is its cell's level, its rest volume `(w/2)³`, so a cell k levels coarser than the smallest holds 8 particles each
-    of `8^k` times the smallest particle's volume. Decision: no change to the method. The face sums weigh each
-    particle by `m_p n_f` and the fits use the particle's cell width, so a linear field is reproduced across a size
-    change whatever the particle masses (new test `ParticlesToGrid, LinearFieldParticlesSizedToTheirCell_IsReproduced`,
-    plan Task 9); `min_weight_sum_at_face` counts shares, about equal at every level (decision 8, amended). Source:
-    owner answer A65; `plan-decisions.md` "Owner answers A65–A68 applied", A65.
+    particle's `size_level` is its cell's level, its rest volume `(w/2)³`, so a cell k levels coarser than the smallest
+    holds 8 particles each of `8^k` times the smallest particle's volume. Decision: no change to the method. The face
+    sums weigh each particle by `m_p n_f` and the fits use the particle's cell width, so, whatever the particle masses,
+    a face holds a linear field `a + B x_f` exactly across a size change when each particle's velocity is the field at
+    its mean face position `x_p + mu_p` (5.2), and GridToParticles brings a linear grid field back exactly at the
+    particle (5.6) (new test `ParticlesToGrid, LinearFieldParticlesSizedToTheirCell_IsReproduced`, plan Task 16);
+    `min_weight_sum_at_face` counts shares, about equal at every level (decision 8, amended). Source: owner answer A65;
+    `plan-decisions.md` "Owner answers A65–A68 applied", A65.
 19. **Other answers of the A65–A68 pass.** A66 (start on the adaptive grid): the first transfer reads the seeded start
     particles like any step. A67 (drifted particles): a particle whose `size_level` differs from its cell for a few
     passes is summed and fitted by its cell, as every particle is; split children and merged particles carry the
