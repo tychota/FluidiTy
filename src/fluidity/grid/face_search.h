@@ -11,8 +11,8 @@
 //   Readers. All are total: FindCellsNearFace, BuildFaceSearch and FindNextFace give a defined answer for any face
 //   index, kNoIndex included (count 0, a search of no block, kNoIndex), when every block index entry of the tables
 //   is kNoIndex or below block_count, as in every built grid. ComputeFaceCenterInQuarterWidths is public too
-//   (transfer/fill_face.h reads it); the other functions are for this header's own functions only. The Requires
-//   lines say what each needs.
+//   (grid/nearby_face_weights.h and transfer/fill_face.h read it); the other functions are for this header's own
+//   functions only. The Requires lines say what each needs.
 //
 // Words:
 //   touching cell   an active cell that shares a side, an edge or a corner with a given cell

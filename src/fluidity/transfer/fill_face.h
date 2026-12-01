@@ -21,7 +21,7 @@
 //          detail::ComputeIsFacePlaceUsable, detail::FindSolidAtFace, detail::ComputeOffsetInCellWidths,
 //          detail::SearchStarts, detail::ComputeQuarterOfOffset, detail::FindQuarterStarts,
 //          detail::ComputeIsWithinRadius, detail::FitSources, detail::ApplySourcesOfStart,
-//          detail::ComputeAxisFill
+//          detail::ComputeAxisFill, detail::ComputeIsFaceWithinOneSizeLevel
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), Axis (base/axis.h), math::IsFinite, math::Abs, math::Max
 //          (base/scalar_math.h), Vec3, math::Dot (base/vec3.h), PlateSide, SolidVelocitySample
 //          (contact/solid_shapes.h), BuildFaceSearch, FindNextFace, ComputeFaceCenterInQuarterWidths, QuarterWidthPoint
@@ -214,7 +214,7 @@ FLUIDITY_CPU_AND_GPU inline int ComputeQuarterOfOffset(Vec3 offset_in_cell_width
 // Why four: a search reaches at most 4 cell widths from its start. When a start and a source face in one quarter are
 // both of the target's size level, their offsets have one sign on both quarter axes, so when the source is within 4 of
 // the target the two are less than 4 apart on those axes, and one start sees them all. A single start would miss the
-// sources on the far side of it. Known gap at size steps (Task 19 check, I1): a start of another size level reads its
+// sources on the far side of it. At size steps this is not exact: a start of another size level reads its
 // radius in widths of its own level, and finds only the faces within one size level of its own, so it can miss sources
 // that a search from the filled face would find.
 FLUIDITY_CPU_AND_GPU inline SearchStarts FindQuarterStarts(
@@ -282,8 +282,8 @@ struct FitSources {
 // target and, for starts split by quarter, in the start's quarter.
 //
 // Method: walks a face search from `start_face` out to the radius plus the start's largest offset part from the target
-//   (both counted in widths of the target's size level; for a start of another size level the search reads that
-//   number in widths of the start's own level, a known gap at size steps), skips a source face of a size level more
+//   (both counted in widths of the target's size level; for a start of another size level the search reads that number
+//   in widths of the start's own level, so it is not exact at size steps), skips a source face of a size level more
 //   than one from the target's before its offset is computed, streams the kept source faces into the fit in the
 //   search's ascending place order (ApplyFitSource), and keeps the nearest one by centre distance, the lowest face
 //   place index among equals (compared here, not left to the search order).
@@ -342,7 +342,7 @@ FLUIDITY_CPU_AND_GPU inline void ApplySourcesOfStart(
 //   the axis, or else finds nothing.
 //   Own axis: the one start is the filled face itself, so the search is exact. Another axis: the four quarter starts
 //   (FindQuarterStarts) see every source face within the radius, 4 included, when all are of the target's size level.
-//   At size steps they can miss some (the known gap, Task 19 check, I1).
+//   At size steps they can miss some (see the disabled size-step test in grid_snapshot.test.cc).
 // Requires: `starts` is from FindQuarterStarts or has the filled face at entry 0 and kNoIndex elsewhere; a start is a
 //   face piece of the grid or kNoIndex, which runs no search.
 FLUIDITY_CPU_AND_GPU inline AxisFill ComputeAxisFill(

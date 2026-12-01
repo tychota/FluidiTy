@@ -438,7 +438,7 @@ TEST(SaveGridBeforeForces, StartOfOtherSizeLevel_NeverReachesFacesTwoSizeLevelsA
   });
   ASSERT_TRUE(scene.has_value());
   // The target: the size-level-0 X face at x = 0.4 m beside two size-level-0 cells. The start: the size-level-1 X face
-  // at x = 0.4 m, y and z = 0.5 m, one size level bigger. Only the size-level-2 faces hold values.
+  // at x = 0.4 m, y and z = 0.5 m, one size level smaller. Only the size-level-2 faces hold values.
   const std::optional<std::uint32_t> target_place = FindFaceAt(*scene, Axis::kX, {.x = 0.4, .y = 0.2, .z = 0.2});
   const std::optional<std::uint32_t> start_place = FindFaceAt(*scene, Axis::kX, {.x = 0.4, .y = 0.5, .z = 0.5});
   ASSERT_TRUE(target_place.has_value());
@@ -483,7 +483,7 @@ TEST(SaveGridBeforeForces, StartOfOtherSizeLevel_NeverReachesFacesTwoSizeLevelsA
   EXPECT_FALSE(detail::ComputeIsFaceWithinOneSizeLevel(tables, target, {.value = *finest_place}));
 }
 
-// Known gap at size steps, waiting for an owner decision (Task 19 check, I1): a face search around a given centre and
+// Not exact at size steps, and disabled until the design decides between a face search around a given centre and
 // size level in the grid, or the approximation recorded in design 5.4. The X face at x = 0.6 m beside an oblique
 // floor, the size-level-0 cell above its cell_high split into 8 size-level-1 cells, and the only Z source at
 // (0.85, 0.55, 0.4) m, offset (+2.5, 0, +0.5) widths: the exact fit gives Z one source at radii 3 and 4, so Z copies
