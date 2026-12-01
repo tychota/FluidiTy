@@ -88,16 +88,6 @@ SumsResult ComputeSums(
   };
 }
 
-double ComputeComponentOf(Vec3 vector, int axis_number) {
-  if (axis_number == 0) {
-    return vector.x;
-  }
-  if (axis_number == 1) {
-    return vector.y;
-  }
-  return vector.z;
-}
-
 // True when bit `bit_index` of the mask is set, that is, when face `bit_index` of its list is kept.
 bool ComputeIsMaskBitSet(const grid::NearbyFaceMask& mask, int bit_index) {
   const auto word = static_cast<std::size_t>(bit_index / 64);
@@ -118,11 +108,11 @@ void CheckVectorsAreEqual(Vec3 actual, Vec3 expected) {
 }
 
 // The sums over the kept faces of one axis of what each face takes from the particle at `position`: the normalised
-// weights, the weight changes and the weighted centred offsets, each along the axis of the faces.
+// weights, the weight changes and the weighted centred offsets, all three components of the vectors.
 struct FaceSumsOfAxis {
   double weight = 0;
-  double weight_change_along_axis = 0;
-  double weighted_centred_offset_along_axis = 0;
+  Vec3 weight_change_sum = {};
+  Vec3 weighted_centred_offset_sum = {};
   int kept_face_count = 0;
 };
 
@@ -136,6 +126,7 @@ FaceSumsOfAxis ComputeKeptFaceSums(
   const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
   const SolidsAtFacesOnProcessor solids = ToSolidsAtFacesOnProcessor(solid_scene.scene_arrays.solids_at_start);
   const SumsResult outcome = ComputeSums(staggered_grid, solid_scene, position, particle_side);
+  EXPECT_EQ(outcome.error, TransferError::kNone);
   grid::GridError grid_error = grid::GridError::kInternalFault;
   const grid::NearbyFaceList face_list = grid::FindNearbyFaces(
       tables,
@@ -161,9 +152,16 @@ FaceSumsOfAxis ComputeKeptFaceSums(
         outcome.particle_sums.axis[axis_number]
     );
     face_sums.weight += face_weight.weight;
-    face_sums.weight_change_along_axis += ComputeComponentOf(face_weight.weight_change, axis_number);
-    face_sums.weighted_centred_offset_along_axis +=
-        face_weight.weight * ComputeComponentOf(face_weight.offset_from_mean, axis_number);
+    face_sums.weight_change_sum = {
+        .x = face_sums.weight_change_sum.x + face_weight.weight_change.x,
+        .y = face_sums.weight_change_sum.y + face_weight.weight_change.y,
+        .z = face_sums.weight_change_sum.z + face_weight.weight_change.z,
+    };
+    face_sums.weighted_centred_offset_sum = {
+        .x = face_sums.weighted_centred_offset_sum.x + face_weight.weight * face_weight.offset_from_mean.x,
+        .y = face_sums.weighted_centred_offset_sum.y + face_weight.weight * face_weight.offset_from_mean.y,
+        .z = face_sums.weighted_centred_offset_sum.z + face_weight.weight * face_weight.offset_from_mean.z,
+    };
     ++face_sums.kept_face_count;
   }
   return face_sums;
@@ -260,7 +258,8 @@ TEST(ComputeParticleSums, BesidePlate_WeightChangesSumToZero) {
   for (int axis_number = 0; axis_number < 3; ++axis_number) {
     const FaceSumsOfAxis face_sums =
         ComputeKeptFaceSums(uniform->grid, *solid_scene, kBesideThePlate, kAgainstThePlate, axis_number);
-    EXPECT_NEAR(face_sums.weight_change_along_axis, 0.0, 16 * kEps / kCellWidth) << "axis " << axis_number;
+    SCOPED_TRACE(axis_number);
+    CheckVectorIsNearZero(face_sums.weight_change_sum, 16 * kEps / kCellWidth);
   }
 }
 
@@ -273,7 +272,8 @@ TEST(ComputeParticleSums, BesidePlate_CentredOffsetsHaveZeroMean) {
   for (int axis_number = 0; axis_number < 3; ++axis_number) {
     const FaceSumsOfAxis face_sums =
         ComputeKeptFaceSums(uniform->grid, *solid_scene, kBesideThePlate, kAgainstThePlate, axis_number);
-    EXPECT_NEAR(face_sums.weighted_centred_offset_along_axis, 0.0, 16 * kEps * kCellWidth) << "axis " << axis_number;
+    SCOPED_TRACE(axis_number);
+    CheckVectorIsNearZero(face_sums.weighted_centred_offset_sum, 16 * kEps * kCellWidth);
   }
 }
 
@@ -300,6 +300,30 @@ TEST(ComputeParticleSums, NoFaceOnSameSideOnTwoAxes_ReportsTheFirstAxis) {
   const SumsResult outcome = ComputeSums(uniform->grid, *solid_scene, kBesideThePlate, other_plate_side);
   EXPECT_EQ(outcome.error, TransferError::kNoFaceOnSameSide);
   EXPECT_EQ(outcome.failing_axis, Axis::kX);
+}
+
+TEST(ComputeParticleSums, NullOutsideSolid_IsInternalFaultOnX) {
+  const auto uniform = BuildUniformGrid(RunOn::kCpu);
+  ASSERT_TRUE(uniform.has_value());
+  const auto solid_scene = BuildSolidScene(uniform->grid, {});
+  ASSERT_TRUE(solid_scene.has_value());
+  const grid::GridTables tables = uniform->grid.tables(RunOn::kCpu);
+  SolidsAtFacesOnProcessor solids = ToSolidsAtFacesOnProcessor(solid_scene->scene_arrays.solids_at_start);
+  solids.outside_solid = nullptr;
+  TransferError error = TransferError::kNone;
+  Axis failing_axis = Axis::kZ;
+  ComputeParticleSums(tables, {.x = 0.53, .y = 0.47, .z = 0.61}, kNoSide, solids, &error, &failing_axis);
+  EXPECT_EQ(error, TransferError::kInternalFault);
+  EXPECT_EQ(failing_axis, Axis::kX);
+}
+
+TEST(ComputeHasSameSideWeight, OnlyAWeightSumAboveZeroHasWeight) {
+  EXPECT_TRUE(ComputeHasSameSideWeight(1.0));
+  EXPECT_TRUE(ComputeHasSameSideWeight(std::numeric_limits<double>::denorm_min()));
+  EXPECT_FALSE(ComputeHasSameSideWeight(0.0));
+  EXPECT_FALSE(ComputeHasSameSideWeight(-0.0));
+  EXPECT_FALSE(ComputeHasSameSideWeight(-1.0));
+  EXPECT_FALSE(ComputeHasSameSideWeight(std::numeric_limits<double>::quiet_NaN()));
 }
 
 TEST(ComputeParticleSums, PositionOutsideGrid_IsInternalFault) {

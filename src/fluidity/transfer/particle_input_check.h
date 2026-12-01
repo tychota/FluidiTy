@@ -3,7 +3,7 @@
 // Purpose: give the particle-to-grid stage one shared check that every value it reads from a particle is usable, and
 //   that names the same particle whatever order the particles are grouped in.
 //
-// Idea: a position, a velocity or a fitted velocity change that is not finite, or a negative mass, would spread
+// Idea: a position, a velocity, a fitted velocity change or a mass that is not finite, or a negative mass, would spread
 //   garbage onto many faces. The check walks the range once and keeps the failing particle with the lowest stable id.
 //   Grouped order is not id order, so "the first failing index" would name a particle that depends on the grouping;
 //   the lowest id does not.
@@ -65,16 +65,17 @@ FLUIDITY_CPU_AND_GPU inline double ComputeFirstNonFiniteEntry(Mat3 matrix) noexc
 // Checks the particles with indexes first_index to end_index - 1 and reports the failing one with the lowest id.
 //
 // A particle fails when its position is not finite, its velocity.for_next_step is not finite, its fitted velocity
-// change is not finite while its flags carry one (kCarriesFittedChange), or its mass is below 0 or NaN. A particle
-// with several bad values reports the first in that order. Nothing else is read: not for_this_step, not the grouping.
+// change is not finite while its flags carry one (kCarriesFittedChange), or its mass is not finite or is below 0
+// (a mass of -0.0 is good). A particle with several bad values reports the first in that order. Nothing else is read:
+// not for_this_step, not the grouping.
 // Units: the offending value in its own unit: m, m/s, 1/s or kg.
-// Requires: `particle_fields` has id, position, velocity.for_next_step, mass and flags arrays (fitted_velocity_change
-// too
-//   when any particle carries one), valid for the indexes first_index <= i < end_index <=
-//   particle_fields.particle_count. `failure` is not null. Particle ids are distinct, as particles guarantees.
+// Requires: `particle_fields` has id, position, velocity.for_next_step, mass and flags arrays, and
+//   fitted_velocity_change when any particle carries one, valid for the indexes
+//   first_index <= i < end_index <= particle_fields.particle_count. `failure` is not null. Particle ids are
+//   distinct, as particles guarantees.
 // Fails: kBadInput  `failure` gets error kBadInput, particle_id the id of the failing particle with the lowest id of
 //        the range, and magnitude the first offending value (for a vector or a matrix, its first non-finite
-//        component, which may be NaN or infinite; for a negative mass, the mass; for a NaN mass, NaN).
+//        component, which may be NaN or infinite; for a bad mass, the mass: negative, infinite or NaN).
 //        On success `failure` is untouched and the answer is kNone.
 FLUIDITY_CPU_AND_GPU inline TransferError CheckParticleInput(
     const particles::ParticleFields& particle_fields,
@@ -92,6 +93,8 @@ FLUIDITY_CPU_AND_GPU inline TransferError CheckParticleInput(
     if (has_failure && particle_id > failing_id) {
       continue;
     }
+    const double particle_mass = particle_fields.mass[particle];
+    const bool is_good_mass = math::IsFinite(particle_mass) && particle_mass >= 0;
     bool has_bad_value = false;
     double bad_value = 0;
     if (!math::IsFinite(particle_fields.position[particle])) {
@@ -106,9 +109,9 @@ FLUIDITY_CPU_AND_GPU inline TransferError CheckParticleInput(
     ) {
       has_bad_value = true;
       bad_value = ComputeFirstNonFiniteEntry(particle_fields.fitted_velocity_change[particle]);
-    } else if (!(particle_fields.mass[particle] >= 0)) {
+    } else if (!is_good_mass) {
       has_bad_value = true;
-      bad_value = particle_fields.mass[particle];
+      bad_value = particle_mass;
     }
     if (has_bad_value) {
       has_failure = true;

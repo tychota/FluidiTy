@@ -29,6 +29,7 @@ struct HandMadeRange {
         velocities(count, Vec3{.x = 1, .y = 2, .z = 3}),
         fitted_changes(count, kIdentity),
         masses(count, 1.0),
+        this_step_velocities(count, Vec3{.x = kNan, .y = kNan, .z = kNan}),
         flags(count, particles::kCarriesFittedChange) {
     for (std::size_t index = 0; index < count; ++index) {
       ids[index] = index + 1;
@@ -41,6 +42,7 @@ struct HandMadeRange {
     fields.id = ids.data();
     fields.position = positions.data();
     fields.velocity.for_next_step = velocities.data();
+    fields.velocity.for_this_step = this_step_velocities.data();
     fields.fitted_velocity_change = fitted_changes.data();
     fields.mass = masses.data();
     fields.flags = flags.data();
@@ -52,6 +54,7 @@ struct HandMadeRange {
   std::vector<Vec3> velocities;
   std::vector<Mat3> fitted_changes;
   std::vector<double> masses;
+  std::vector<Vec3> this_step_velocities;  // Not finite on purpose: the check must not read them.
   std::vector<std::uint8_t> flags;
 };
 
@@ -61,6 +64,7 @@ constexpr TransferFailure kUntouched = {.particle_id = 99, .magnitude = 7.0};
 enum class BadValue : std::uint8_t {
   kNegativeMass,
   kNanMass,
+  kInfiniteMass,
   kNonFiniteFittedChange,
   kNonFiniteVelocity,
   kNonFinitePosition,
@@ -75,6 +79,9 @@ double ApplyBadValue(HandMadeRange& range, std::size_t index, BadValue bad_value
     case BadValue::kNanMass:
       range.masses[index] = kNan;
       return kNan;
+    case BadValue::kInfiniteMass:
+      range.masses[index] = kInfinity;
+      return kInfinity;
     case BadValue::kNonFiniteFittedChange:
       range.fitted_changes[index].yz = kInfinity;
       return kInfinity;
@@ -88,9 +95,10 @@ double ApplyBadValue(HandMadeRange& range, std::size_t index, BadValue bad_value
   return 0.0;
 }
 
-constexpr std::array<BadValue, 5> kEveryBadValue = {
+constexpr std::array<BadValue, 6> kEveryBadValue = {
     BadValue::kNegativeMass,
     BadValue::kNanMass,
+    BadValue::kInfiniteMass,
     BadValue::kNonFiniteFittedChange,
     BadValue::kNonFiniteVelocity,
     BadValue::kNonFinitePosition,
@@ -172,6 +180,7 @@ TEST(CheckParticleInput, VectorWithTwoBadComponents_ReportsTheFirst) {
 TEST(CheckParticleInput, GoodRange_LeavesTheFailureUntouched) {
   HandMadeRange range(4);
   range.masses[1] = 0.0;
+  range.masses[2] = -0.0;
   TransferFailure failure = kUntouched;
   EXPECT_EQ(CheckParticleInput(range.ToFields(), 0, 4, &failure), TransferError::kNone);
   EXPECT_EQ(failure.error, TransferError::kNone);

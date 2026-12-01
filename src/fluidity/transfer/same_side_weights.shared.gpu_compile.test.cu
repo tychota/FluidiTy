@@ -23,8 +23,8 @@
 namespace fluidity::transfer {
 namespace {
 
-// Finds the same-side mask of the first position and the sums of every position, and writes the mask words, the error,
-// the failing axis and the first weight sum to the results.
+// Finds the same-side mask and the sums of the first position, and writes the mask words, the error, the failing axis
+// and the weight sum of each axis to the results.
 __global__ void ComputeSameSideSums(
     const grid::GridTables* tables,
     const SolidsAtFacesOnProcessor* solids_at_faces,
