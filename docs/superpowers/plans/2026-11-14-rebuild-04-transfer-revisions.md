@@ -24,3 +24,10 @@
 - Rulings 17 (no `std::array` in shared device headers) and the shared `transfer_status_record.h` (Task 6).
 - Task 10: the size-step particle is at x 0.84 (at 0.85 the plane x 1.0 is exactly 1.5 widths away, so no hand list
   is possible); Task 22's `ExactChange` case at x 0.85 should check the same before it is written.
+- Task 10 (as built): `BuildFaceVisitReference` takes the face sides (`FaceSidesAtPlaces`, no default; no solid is
+  passed explicitly); `FaceVisit` holds `is_same_side`; the ordered sum adds same-side particles only, weight over the
+  same-side mask, each contribution grouped as design 04 writes it, `(m_p * n_f) * velocity_term`. Task 12 passes the
+  sides read from the same `SolidsAtFaces` the stage receives, groups its sum the same way, and asserts some sums are
+  not 0.
+- Task 15 (as built): offsets compared within 1e-12 cell widths; no own-face skip (a solved face is its own source in
+  5.5); `FillSourcesExpectation` says whether an empty list is allowed.
