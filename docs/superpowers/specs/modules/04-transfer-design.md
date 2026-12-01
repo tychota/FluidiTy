@@ -663,8 +663,9 @@ sections below follow it (as built, Task 29: the transfer plan applied it, Tasks
 - **Gathered where `FindCellAt` puts it.** Each particle is gathered in the range of `FindCellAt` at the exact double
   position its weights use; a particle moved since it was grouped is grouped again first (A112). A cell owns its low
   sides, not its high sides: a particle on the high side of a range cell belongs to the next cell, possibly a border
-  cell, where `FindNearbyFaces` lists fewer face pieces with no error. The stage checks `ToCellBlockIndex(list.cell)`
-  against the piece's range and fails otherwise.
+  cell, where `FindNearbyFaces` lists fewer face pieces with no error. As built, no stage checks
+  `ToCellBlockIndex(list.cell)` against the range: the stages pass `kNoIndex` to `FindNearbyFaces`, and grouping
+  (`CheckGrouping`, run first) already puts each particle in the cell `FindCellAt` gives.
 - **Centred values before a fit.** Values are centred on their weighted mean before a fit; the pivot floor stays
   `kMinPivotShare = 1e-12` (A114). The fit takes `NearbyFaceWeights::fit` and `inverse_weighted_spread` from the
   grid, so that "W below `kMinWeightSum` is `kMeanOnly`" is kept, and maps `kMeanOnly` to the module's own outcome.
@@ -1022,7 +1023,7 @@ between stages.
 | `GridSnapshot` x 2 | velocity, kind, `is_source`, side, `outside_solid`, `filled` (and `filled_from_solved` after pressure) | per material set, read-only once saved | 67 to 115 per face |
 | `CellsFromParticles` | 3 doubles + 1 per scene ingredient | per material set | 24 + 8 I per cell |
 | `GridAtParticle` | 24 doubles, 2 bytes | `Buffer<GridAtParticle>` per material, owned by the step | 200 per particle |
-| `TransferStatusRecord` (shared `transfer_status_record.h`, as built Task 6) | `failure_key` (`kNoFailureKey` = all ones when none, so the integer minimum keeps the first), 6 reason counts, 2 face counts | transfer, one per pass | 72 |
+| `TransferStatusRecord` (shared `transfer_status_record.h`, as built Task 6) | `failure_key` (`kNoFailureKey` = all ones when none, so the integer minimum keeps the first), 6 reason counts, 2 face counts | transfer, one per call, read after each pass | 72 |
 
 GPU functions, as built (Tasks 18 to 25): each call is a few launches on the default stream, one thread per item of
 work, each thread writing only its own item. `ParticlesToGrid`: pass 1 and pass 2 one thread per counted particle, pass
@@ -1031,16 +1032,15 @@ work, each thread writing only its own item. `ParticlesToGrid`: pass 1 and pass 
 `ComputeCellsFromParticles`: a check launch (per counted particle of the range) and a cell launch (per cell place of the
 range). The snapshot stages: the copy pass has one thread per face place of the grid; the fill pass one thread per face
 place and plate side of the range (item i is place i / kMaxSidesAtFace, side i % kMaxSidesAtFace; with a solve the
-thread makes both of its entries), the copy launch first. A fill failure key is
-`ToTransferFailureKey(kPassFills, place * kMaxSidesAtFace + side)`, with the place index of the whole grid, so the
-first failure is the lowest place, then the lowest side. The counted material indexes are read from the host
-`material_is_counted` before launch and passed as a short list in ascending order; a face thread loops over
-that list, so the device never reads the mask. The first failure is kept with an integer minimum on the failure key
-(pass, id), which does not depend on thread order (`kNoFailureKey` when none). Reason counts
-and face counts are integer sums. Returned to the CPU per call: the 72-byte status record (one in `TransferBuffers`,
-reset by each call), read once, and, when a pass failed, the one failure that the failing thread writes to a one-entry
-buffer, read once on that path. Reading a buffer back is an explicit `ReadValues` on a `FaceValues` or `ReadBuffer` on a
-`Buffer`.
+thread makes both of its entries), the copy launch first. A fill failure key is `ToTransferFailureKey(kPassFills, place
+* kMaxSidesAtFace + side)`, with the place index of the whole grid, so the first failure is the lowest place, then the
+lowest side. The counted material indexes are read from the host `material_is_counted` before launch and passed as a
+short list in ascending order; a face thread loops over that list, so the device never reads the mask. The first failure
+is kept with an integer minimum on the failure key (pass, id), which does not depend on thread order (`kNoFailureKey`
+when none). Reason counts and face counts are integer sums. Returned to the CPU per call: the 72-byte status record (one
+in `TransferBuffers`, reset by each call), read after each pass that writes it (three for ParticlesToGrid, two for
+GridToParticles), and, when a pass failed, the one failure that the failing thread writes to a one-entry buffer, read
+once on that path. Reading a buffer back is an explicit `ReadValues` on a `FaceValues` or `ReadBuffer` on a `Buffer`.
 
 **Ranges and border.** `ParticlesToGrid(blocks)` writes faces owned by `blocks` and reads the particle
 groups of every block that `FindCellsNearFace` can name: the border is `grid::BorderWidth::kTouchingCells`
