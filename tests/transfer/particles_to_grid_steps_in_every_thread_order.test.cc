@@ -11,8 +11,10 @@
 //
 // After a failed pass the replay also runs the write launch that reads the failure (ApplyParticleFailureIfKeyMatches
 // and ApplyFaceFailureIfKeyMatches), and takes the failure from the one thread that holds the smallest key. The scene
-// of the internal force is replayed with its list of force matrices, so a list that is dropped or indexed wrongly gives
-// other forces.
+// of the internal force is replayed with its list of force matrices, and its force sums must not depend on the order
+// of the threads. The replay builds its own call, and the indexing is the shared ApplyParticleSumsAt that the CPU stage
+// also runs, so a GPU half that drops or wrongly indexes its own copy of the list does not show here; only the GPU test
+// checks that copy.
 //
 // Which wrong GPU half each test rejects: a thread that writes an entry of another item, or a pass that depends on the
 // order of the threads, gives other field words in one of the orders; a failure that is the first to finish instead of

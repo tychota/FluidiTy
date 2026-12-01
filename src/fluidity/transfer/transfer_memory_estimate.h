@@ -14,7 +14,9 @@
 //   memory estimate  the list of entries of a module or a run: every array it will allocate
 //   set              the materials that share one grid velocity (transfer/material_set.h)
 // Owns:    BuildTransferMemoryEstimate, BuildTransferStackEstimate
-// Uses:    CPU-only guard (base/cpu_only.h), MemoryEstimateEntry (base/memory_count.h)
+// Uses:    CPU-only guard (base/cpu_only.h), MemoryEstimateEntry (base/memory_count.h), RunOn (base/run_on.h),
+//          TransferFailure (transfer/transfer_error.h), CheckCanRunOn and the GPU half's stack readers
+//          (transfer/particles_to_grid_gpu.h)
 // Used by: the step's run plan. BuildTransferBuffers and the builders of transfer_arrays.h hand out the same bytes;
 //          their tests compare the two
 // Read:    docs/method-paper/fluidity-method.typ <sec-memory-estimate>

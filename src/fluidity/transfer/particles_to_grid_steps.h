@@ -224,6 +224,7 @@ FLUIDITY_CPU_AND_GPU inline TransferFailure ApplyParticleFailureIfKeyMatches(
     std::uint64_t counted_index,
     std::uint64_t failure_key
 ) noexcept {
+  assert(pass == kPassCheckInput || pass == kPassParticleSums);
   const TransferFailure failure =
       pass == kPassCheckInput ? CheckParticleAt(call, counted_index) : ApplyParticleSumsAt(call, counted_index);
   if (failure.error != TransferError::kNone && ToTransferFailureKey(pass, failure.particle_id) == failure_key) {

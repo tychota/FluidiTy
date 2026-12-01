@@ -102,7 +102,8 @@ inline constexpr std::uint64_t kParticlesToGridStackBytes = 3448;
 // compiler sized it (cudaFuncGetAttributes, localSizeBytes): the status reset, the three passes, and the two failure
 // writes.
 // Requires: largest_bytes is not null.
-// Fails: kCallFailed  a query failed; *largest_bytes is then unchanged or raised by the functions read before it
+// Fails: kCallFailed  a query failed; all six reads run before any error is checked, so *largest_bytes is then raised
+//        by every read that succeeded, including those after the failing one
 RunOnCallStatus ReadParticlesToGridStackOnGpu(std::uint64_t* largest_bytes);
 
 // Raises the per-thread stack of the current GPU to at least bytes_per_thread (cudaDeviceSetLimit with
