@@ -30,14 +30,15 @@ stacks five layers (slab T + 10).
 `GridValues() = default`. 15 sizeof is the memory authority (61, 67, 115 B per face). 16 no fit cap: running Givens
 QR over every source. 17 (coordinator): no std::array and no runtime-indexed namespace-scope array in a shared
 header read on the device; C arrays; FilledVelocitiesAtFace; kFillRadiusTries + ComputeFillRadiusInCells (as built). 18 (owner): exact rational reference on lattice sets
-(Task 14), no NumPy. 19 (coordinator): outside_solid never null (kInternalFault); a mass finite and > 0 (amended after Task 12).
+(Task 14), no NumPy. 19 (coordinator): outside_solid never null (kInternalFault); a mass finite and > 0 (amended after Task 12). 20
+(coordinator): momentum conservation wins over exact linear faces where mu != 0 (Task 16).
 
 ## Owner items open
 
 - The session link for git notes: none recorded this session (local CLI session f42f5f69-...). Commits without a note:
   rebuild 02115830, a244c147..f3e1e455 (8), ec610d3d when landed; planning 27008ca4, 9f7deb54, a98c74fb, cf9519e1.
   Ask once; add notes with `tools/add_session_note.py` (models: claude-opus-5-5, claude-sonnet-5-5).
-- Told, not asked (owner may overturn): Rulings 9, 10, 11, 15, 16, 17, 19; kNoFailureKey ~0 in the status record; kSolidVelocity kept where a solid is at a face
+- Told, not asked (owner may overturn): Rulings 9, 10, 11, 15, 16, 17, 19, 20; kNoFailureKey ~0 in the status record; kSolidVelocity kept where a solid is at a face
   with no solved source.
 
 ## Parked for the module end (fewer than 25)
