@@ -22,4 +22,5 @@
   takes the `MaterialSetKey`; `ParticleSpec::rest_volume` is resolved at build time.
 - Task 14: Ruling 18 (owner): exact rational reference on lattice sets; no NumPy.
 - Rulings 17 (no `std::array` in shared device headers) and the shared `transfer_status_record.h` (Task 6).
-
+- Task 10: the size-step particle is at x 0.84 (at 0.85 the plane x 1.0 is exactly 1.5 widths away, so no hand list
+  is possible); Task 22's `ExactChange` case at x 0.85 should check the same before it is written.

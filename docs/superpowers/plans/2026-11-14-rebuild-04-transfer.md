@@ -460,8 +460,9 @@ materials)? Which smaller set does each checker accept? **Needs:** Task 7, Task 
   `kTwoCountedMaterialsVelocityX`. None found: stop BLOCKED with the best trial.
 - Tests, unit, hand scenes: uniform grid, a particle at `{0.53, 0.47, 0.61}` reaches the 27 faces of each axis around
   it; a particle exactly on `x = 0.5` and one `nextafter` below it: lists by hand from the cell `FindCellAt` gives each;
-  size-step grid, particles at `x = 0.75` and `x = 0.85` either side of the size step: lists by hand from the face
-  lattice, face pieces of both sizes; order: ids 4, 2, 9 over two cell places and two blocks give the visit listed by
+  size-step grid, particles at `x = 0.75` and `x = 0.84` (as built: at 0.85 the plane x 1.0 is exactly 1.5 widths away)
+  either side of the size step: lists by hand from the face lattice, face pieces of both sizes; order: ids 4, 2, 9 over
+  two cell places and two blocks give the visit listed by
   hand. Each checker names the fault for five wrong visits built by hand: touching cells only, cells one size level
   bigger skipped, a block's particles merged by id, cell-major order, an uncounted material kept;
   `TwoCountedMaterialsScene_SixOrdersAreDifferent`.
