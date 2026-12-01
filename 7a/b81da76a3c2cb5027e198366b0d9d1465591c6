@@ -1,0 +1,23 @@
+src/fluidity/transfer/testing/face_visit_reference.cc
+  s_57b17a821364a4::t_43e73f4a5175c8 15,28,44-64,70,168-169,185-186,188-189,192-200,203-204
+src/fluidity/transfer/testing/face_visit_reference.h
+  s_57b17a821364a4::t_dd3a360b54e531 17-21,27-31,64-65,70-79,82-84,94-98,101-102,108-109,112-113,178-180
+src/fluidity/transfer/testing/face_visit_reference.test.cc
+  s_57b17a821364a4::t_71f181c26d9a03 11,22,26,28,30-31,238-259,370-396,521-663
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7ab81da76a3c2cb5027e198366b0d9d1465591c6",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
