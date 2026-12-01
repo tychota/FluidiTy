@@ -12,19 +12,15 @@
 // Rounding: the sums of a face are the CPU's code (ComputeFaceSums) compiled for the GPU with --fmad=false (no fused
 // multiply-add), as the CPU builds forbid contraction, so the fields equal the CPU's bit for bit.
 //
-// Stack: a pass-1 thread keeps one TransferFailure and a few registers. A pass-2 thread keeps the list of the faces
-// near its particle (grid::NearbyFaceList), its mask and its weights, written by ComputeParticleSums for one axis at a
-// time. The pass-3 thread keeps the most: the cells near its face (grid::CellsNearFace: 112 entries of 4 bytes and a
-// count, 452 bytes), the two lists of touching cells that FindCellsNearFace builds (about 230 bytes each), the face's
-// four block partials and four totals (64 bytes), its FaceSums (about 96 bytes with the sides) and a FaceWeight and
-// NearbyFaceSums copy per particle (about 150 bytes): near 1,300 bytes, above the driver's default stack of 1,024. The
-// compiler's own figure for each function is read by ReadParticlesToGridStackOnGpu, which the GPU test writes to the
-// notes file, so the hardware run reports the real number. The local memory of a GPU function without a call stack is
-// sized by the driver at launch, so the larger frame needs no setting.
+// Stack: the frame of each GPU function is in transfer/particles_to_grid_gpu.h, measured by ptxas (the build log of the
+// CUDA container). A pass-2 thread, and the thread of WriteFailureOfParticle that runs the same sums, keep the most,
+// well above the driver's default stack of 1,024 bytes, so the CPU half reserves the larger stack at setup
+// (ReserveParticlesToGridStackOnGpu) and the memory estimate counts it (BuildTransferStackEstimate).
 // Read: docs/method-paper/fluidity-method.typ <sec-transfer>
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -109,9 +105,8 @@ __global__ void WriteFailureOfParticle(
   const GridStride stride = ComputeGridStride();
   for (std::size_t counted_index = stride.first_item; counted_index < call.counted_particle_count;
        counted_index += stride.item_step) {
-    const TransferFailure failure =
-        pass == kPassCheckInput ? CheckParticleAt(call, counted_index) : ApplyParticleSumsAt(call, counted_index);
-    if (failure.error != TransferError::kNone && ToTransferFailureKey(pass, failure.particle_id) == failure_key) {
+    const TransferFailure failure = ApplyParticleFailureIfKeyMatches(call, pass, counted_index, failure_key);
+    if (failure.error != TransferError::kNone) {
       *failure_out = failure;
     }
   }
@@ -126,10 +121,8 @@ WriteFailureOfFace(const ParticlesToGridCall call, std::uint64_t failure_key, Tr
   const GridStride stride = ComputeGridStride();
   for (std::size_t place_in_range = stride.first_item; place_in_range < place_count;
        place_in_range += stride.item_step) {
-    FaceValueKind kind = FaceValueKind::kNoValue;
-    const TransferFailure failure = ApplyFaceSumsAt(call, place_in_range, &kind);
-    if (failure.error != TransferError::kNone
-        && ToTransferFailureKey(kPassFaceSums, failure.face.value) == failure_key) {
+    const TransferFailure failure = ApplyFaceFailureIfKeyMatches(call, place_in_range, failure_key);
+    if (failure.error != TransferError::kNone) {
       *failure_out = failure;
     }
   }
@@ -333,19 +326,72 @@ RunOnCallStatus ParticlesToGridOnGpu(
   if (const RunOnCallStatus freed = counted_material_index_on_gpu.Free(); freed != RunOnCallStatus::kDone) {
     return freed;
   }
-  return RunOnCallStatus::kDone;
+  return internal_force_on_gpu.Free();
 }
 
 RunOnCallStatus ReadParticlesToGridStackOnGpu(std::uint64_t* largest_bytes) {
-  if (const cudaError_t error = ApplyLargerStack(CheckValuesOfParticles, largest_bytes); error != cudaSuccess) {
+  const std::array<cudaError_t, 6> errors = {
+      ApplyLargerStack(ResetStatusRecord, largest_bytes),
+      ApplyLargerStack(CheckValuesOfParticles, largest_bytes),
+      ApplyLargerStack(SumWeightsOfParticles, largest_bytes),
+      ApplyLargerStack(SumFacesOfRange, largest_bytes),
+      ApplyLargerStack(WriteFailureOfParticle, largest_bytes),
+      ApplyLargerStack(WriteFailureOfFace, largest_bytes),
+  };
+  for (const cudaError_t error : errors) {
+    if (error != cudaSuccess) {
+      return ToRunOnCallStatus(error);
+    }
+  }
+  return RunOnCallStatus::kDone;
+}
+
+RunOnCallStatus ReserveParticlesToGridStackOnGpu(std::uint64_t bytes_per_thread) {
+  // Steps: 1 the stack now  2 raise it  3 check what the driver gave
+  // Step 1.
+  std::size_t current_bytes = 0;
+  if (const cudaError_t error = cudaDeviceGetLimit(&current_bytes, cudaLimitStackSize); error != cudaSuccess) {
     return ToRunOnCallStatus(error);
   }
-  if (const cudaError_t error = ApplyLargerStack(SumWeightsOfParticles, largest_bytes); error != cudaSuccess) {
+  if (current_bytes >= bytes_per_thread) {
+    return RunOnCallStatus::kDone;
+  }
+  // Step 2: the driver takes the memory now, so a GPU too full to hold it says so here.
+  const cudaError_t set_error = cudaDeviceSetLimit(cudaLimitStackSize, static_cast<std::size_t>(bytes_per_thread));
+  if (set_error == cudaErrorMemoryAllocation) {
+    // Not a sticky error: reading it clears it, so the next GPU call does not report it again.
+    static_cast<void>(cudaGetLastError());
+    return RunOnCallStatus::kOutOfMemory;
+  }
+  if (set_error != cudaSuccess) {
+    return ToRunOnCallStatus(set_error);
+  }
+  // Step 3: the driver may round the value; it must not be below what the functions need.
+  std::size_t given_bytes = 0;
+  if (const cudaError_t error = cudaDeviceGetLimit(&given_bytes, cudaLimitStackSize); error != cudaSuccess) {
     return ToRunOnCallStatus(error);
   }
-  if (const cudaError_t error = ApplyLargerStack(SumFacesOfRange, largest_bytes); error != cudaSuccess) {
+  return given_bytes >= bytes_per_thread ? RunOnCallStatus::kDone : RunOnCallStatus::kCallFailed;
+}
+
+RunOnCallStatus ComputeParticlesToGridResidentThreadsOnGpu(std::uint64_t* resident_threads) {
+  int device = 0;
+  if (const cudaError_t error = cudaGetDevice(&device); error != cudaSuccess) {
     return ToRunOnCallStatus(error);
   }
+  int threads_per_multiprocessor = 0;
+  if (const cudaError_t error =
+          cudaDeviceGetAttribute(&threads_per_multiprocessor, cudaDevAttrMaxThreadsPerMultiProcessor, device);
+      error != cudaSuccess) {
+    return ToRunOnCallStatus(error);
+  }
+  int multiprocessor_count = 0;
+  if (const cudaError_t error = cudaDeviceGetAttribute(&multiprocessor_count, cudaDevAttrMultiProcessorCount, device);
+      error != cudaSuccess) {
+    return ToRunOnCallStatus(error);
+  }
+  *resident_threads =
+      static_cast<std::uint64_t>(threads_per_multiprocessor) * static_cast<std::uint64_t>(multiprocessor_count);
   return RunOnCallStatus::kDone;
 }
 

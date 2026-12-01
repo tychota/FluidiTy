@@ -17,8 +17,36 @@
 #include "fluidity/transfer/transfer_error.h"
 #include "fluidity/transfer/transfer_status_record.h"
 
+#if defined(FLUIDITY_HAS_GPU)
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/transfer/particles_to_grid_gpu.h"
+#endif
+
 namespace fluidity::transfer {
 namespace {
+
+#if defined(FLUIDITY_HAS_GPU)
+// Reserves the per-thread stack that the GPU functions of ParticlesToGrid need (particles_to_grid_gpu.h), taken from
+// the driver now so that a GPU too full for it fails at setup. kOutOfMemory reports the bytes the driver would hold:
+// the stack of every thread the GPU can run at once.
+std::expected<void, TransferFailure> ReserveGpuStack() {
+  std::uint64_t bytes_per_thread = 0;
+  std::uint64_t resident_threads = 0;
+  if (ReadParticlesToGridStackOnGpu(&bytes_per_thread) != RunOnCallStatus::kDone
+      || ComputeParticlesToGridResidentThreadsOnGpu(&resident_threads) != RunOnCallStatus::kDone) {
+    return std::unexpected(TransferFailure{.error = TransferError::kRunOnCallFailed});
+  }
+  const RunOnCallStatus reserved = ReserveParticlesToGridStackOnGpu(bytes_per_thread);
+  if (reserved == RunOnCallStatus::kOutOfMemory) {
+    const double stack_bytes = static_cast<double>(bytes_per_thread) * static_cast<double>(resident_threads);
+    return std::unexpected(TransferFailure{.error = TransferError::kOutOfMemory, .magnitude = stack_bytes});
+  }
+  if (reserved != RunOnCallStatus::kDone) {
+    return std::unexpected(TransferFailure{.error = TransferError::kRunOnCallFailed});
+  }
+  return {};
+}
+#endif
 
 // Takes one piece of `run_memory` for `buffer` and moves the built values into it. `item_count` items of Value make
 // the piece, and a failure reports their bytes as the bytes asked. On failure `buffer` is unchanged.
@@ -87,6 +115,15 @@ BuildTransferBuffers(RunOn run_on, std::size_t max_particle_count, std::size_t m
   if (!written.has_value()) {
     return std::unexpected(ToTransferFailure(written.error(), sizeof(TransferStatusRecord)));
   }
+
+#if defined(FLUIDITY_HAS_GPU)
+  // Step 5: the stage's stack, taken now so that a GPU too full for it fails here rather than at the first launch.
+  if (run_on == RunOn::kGpu) {
+    if (const std::expected<void, TransferFailure> reserved = ReserveGpuStack(); !reserved.has_value()) {
+      return std::unexpected(reserved.error());
+    }
+  }
+#endif
   return transfer_buffers;
 }
 

@@ -14,7 +14,19 @@
 //   that path only. This header is used only when GPU code is compiled in, so the CPU file names it only under
 //   `#if defined(FLUIDITY_HAS_GPU)`. It uses the C++20 subset and includes no CPU-only header.
 //
-// Owns:    ParticlesToGridGpuLists, ParticlesToGridGpuAnswer, ParticlesToGridOnGpu, ReadParticlesToGridStackOnGpu
+// Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container, CUDA 13.4.1) gave the GPU functions of
+//   transfer/particles_to_grid_gpu.cu these stack frames, in bytes for each thread (sm_86 and sm_89, then sm_120 when
+//   it differs): SumWeightsOfParticles (pass 2) 3,448 (2,768 on sm_120), WriteFailureOfParticle 3,440 (2,768 on
+//   sm_120), SumFacesOfRange (pass 3) 1,656, WriteFailureOfFace 1,656, CheckValuesOfParticles (pass 1) 0 and
+//   ResetStatusRecord 0. The pass-2 thread keeps the largest frame: the list of the faces near its particle, its
+//   weights and the grid's search for them (grid/nearby_face_weights.h). kParticlesToGridStackBytes is the largest,
+//   3,448 bytes per thread, more than the driver's default stack of 1,024 bytes, so BuildTransferStackEstimate
+//   (transfer/transfer_memory_estimate.h) gives the run's memory estimate the entry for it, and BuildTransferBuffers on
+//   the GPU reserves it at setup (ReserveParticlesToGridStackOnGpu), so a GPU too full for it fails there. The GPU test
+//   pins the number against the compiler's figure on the hardware.
+//
+// Owns:    ParticlesToGridGpuLists, ParticlesToGridGpuAnswer, ParticlesToGridOnGpu, kParticlesToGridStackBytes,
+//          ReadParticlesToGridStackOnGpu, ReserveParticlesToGridStackOnGpu, ComputeParticlesToGridResidentThreadsOnGpu
 // Uses:    RunOnCallStatus (base/run_on_call.h), Mat3 (base/mat3.h), ParticleFields (particles/particle_fields.h),
 //          ParticlesToGridCall (transfer/particles_to_grid_steps.h), TransferFailure (transfer/transfer_error.h),
 //          TransferStatusRecord (transfer/transfer_status_record.h)
@@ -82,12 +94,27 @@ RunOnCallStatus ParticlesToGridOnGpu(
     ParticlesToGridGpuAnswer* answer
 );
 
+// The local bytes per thread that the stack paragraph of this file's header states, and that the GPU test pins: the
+// largest local memory any GPU function of ParticlesToGridOnGpu may keep. Bytes.
+inline constexpr std::uint64_t kParticlesToGridStackBytes = 3448;
+
 // Raises *largest_bytes to the most local memory per thread that any GPU function of ParticlesToGridOnGpu keeps, as the
-// compiler sized it: the check of a particle, the sums of a particle and the sums of a face. The face thread keeps the
-// most (the cells near the face, the face's partial sums and its sides). A function above the driver's default stack of
-// 1,024 bytes is a function the hardware run must report.
+// compiler sized it (cudaFuncGetAttributes, localSizeBytes): the status reset, the three passes, and the two failure
+// writes.
 // Requires: largest_bytes is not null.
 // Fails: kCallFailed  a query failed; *largest_bytes is then unchanged or raised by the functions read before it
 RunOnCallStatus ReadParticlesToGridStackOnGpu(std::uint64_t* largest_bytes);
+
+// Raises the per-thread stack of the current GPU to at least bytes_per_thread (cudaDeviceSetLimit with
+// cudaLimitStackSize), so the first launch never has to grow it. A stack already large enough is left as it is. The
+// limit belongs to the GPU's context and the driver keeps it until the process ends.
+// Fails: kOutOfMemory  the GPU could not provide the stack; the error is cleared, so the next GPU call does not see it
+//        kCallFailed   another query or the setting failed, or the GPU gave a smaller stack than asked
+RunOnCallStatus ReserveParticlesToGridStackOnGpu(std::uint64_t bytes_per_thread);
+
+// Reads the threads the current GPU can hold at once: maxThreadsPerMultiProcessor x multiProcessorCount, the number of
+// threads the driver keeps a stack for.
+// Fails: kCallFailed  a query failed; *resident_threads is then unchanged
+RunOnCallStatus ComputeParticlesToGridResidentThreadsOnGpu(std::uint64_t* resident_threads);
 
 }  // namespace fluidity::transfer

@@ -4,10 +4,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <string_view>
 #include <vector>
 
 #include "fluidity/base/memory_count.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/transfer/transfer_error.h"
 #include "fluidity/transfer/transfer_status_record.h"
 
 namespace fluidity::transfer {
@@ -166,6 +169,15 @@ TEST(BuildTransferMemoryEstimate, EveryEntry_IsInTheRunsMemoryForTheWholeRun) {
     EXPECT_EQ(entry.kept_for, KeptFor::kWholeRun) << entry.name;
     EXPECT_TRUE(entry.name.starts_with("transfer: ")) << entry.name;
   }
+}
+
+TEST(BuildTransferStackEstimate, OnCpu_CountsNothingInTheDriverStack) {
+  const std::expected<MemoryEstimateEntry, TransferFailure> entry = BuildTransferStackEstimate(RunOn::kCpu);
+  ASSERT_TRUE(entry.has_value());
+  EXPECT_EQ(entry->name, "transfer: GPU stack of ParticlesToGrid");
+  EXPECT_EQ(entry->where, MemoryWhere::kDriverStack);
+  EXPECT_EQ(entry->kept_for, KeptFor::kWholeRun);
+  EXPECT_EQ(ComputeMemoryBytes(std::vector<MemoryEstimateEntry>{*entry}, BuildCounts(1000)), 0U);
 }
 
 }  // namespace

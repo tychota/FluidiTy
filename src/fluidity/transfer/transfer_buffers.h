@@ -102,7 +102,9 @@ class TransferBuffers {
 // Builds the working buffers for at most `max_particle_count` particles and `material_count` materials on `run_on`,
 // each array as one piece of `run_memory`, in the order nearby face sums (3 x max_particle_count entries of 56 bytes:
 // 168 bytes per particle), offsets (material_count entries of 8 bytes), status record (72 bytes).
-// The pieces come zeroed; the builder then stores kNoFailureKey in the status record's failure_key.
+// The pieces come zeroed; the builder then stores kNoFailureKey in the status record's failure_key. On the GPU it then
+// reserves the per-thread stack that the GPU functions of ParticlesToGrid need (ReserveParticlesToGridStackOnGpu,
+// transfer/particles_to_grid_gpu.h), so a GPU too full for it fails here.
 //
 // Requires: run_on == run_memory.run_on() when run_on can run (assert in debug builds).
 // Fails: kRunOnCallFailed  CheckCanRunOn(run_on) failed (a GPU asked for on a machine or build without one); nothing is
@@ -114,6 +116,9 @@ class TransferBuffers {
 //        kOutOfMemory      run_memory could not hold a piece, or the bytes of the sums or of the offsets do
 //                          not fit in 64 bits; magnitude = the bytes asked for that piece, the largest 64-bit number
 //                          when they wrap. Pieces taken before it stay counted in run_memory.handed_out_bytes().
+//        kOutOfMemory      (also) the GPU could not provide the stack; magnitude = the stack bytes of every thread the
+//                          GPU can run at once; the pieces stay counted
+//        kRunOnCallFailed  (also) a query or the setting of the GPU stack failed
 //        On failure nothing is returned.
 // Read: docs/method-paper/fluidity-method.typ <sec-transfer>
 std::expected<TransferBuffers, TransferFailure>

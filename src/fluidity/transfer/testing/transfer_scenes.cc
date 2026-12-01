@@ -1473,6 +1473,69 @@ void ApplyRandomValues(std::vector<ParticleSpec>& specs, std::uint64_t seed) {
   }
 }
 
+// A symmetric matrix with entries drawn from [-1e3, 1e3] Pa by `generator`.
+Mat3 BuildSymmetricForceMatrix(particles::SplitMix64& generator) {
+  const auto draw = [&generator] {
+    return 1e3 * ComputeNextSignedDouble(generator);
+  };
+  const double xx = draw();
+  const double yy = draw();
+  const double zz = draw();
+  const double xy = draw();
+  const double xz = draw();
+  const double yz = draw();
+  return {.xx = xx, .xy = xy, .xz = xz, .yx = xy, .yy = yy, .yz = yz, .zx = xz, .zy = yz, .zz = zz};
+}
+
+// Two materials with one random symmetric force matrix for each particle: 120 particles of the plain liquid in
+// [0.3, 0.8)^3 with random velocities and fitted changes and a rest volume of 1e-3 m3, material 0 for the even draws
+// and material 1 for the odd ones. The faces' forces are not 0, since each particle's matrix is not 0.
+ParticlesToGridCase BuildInternalForceCase() {
+  ParticlesToGridCase scene_case;
+  scene_case.name = "InternalForceOfTwoMaterials";
+  scene_case.kinds = {SceneMaterialKind::kPlainLiquid, SceneMaterialKind::kPlainLiquid};
+  scene_case.specs = BuildCloud(120, {.x = 0.3, .y = 0.3, .z = 0.3}, {.x = 0.8, .y = 0.8, .z = 0.8});
+  ApplyRandomValues(scene_case.specs, particles::kTestSeed + 9);
+  std::size_t index = 0;
+  for (ParticleSpec& spec : scene_case.specs) {
+    spec.rest_volume = 1e-3;
+    spec.material_index = index % 2;
+    ++index;
+  }
+  scene_case.has_internal_force = true;
+  return scene_case;
+}
+
+// The force matrices of `scene_case` on `run_on`: one buffer for each material with a matrix for each of its particles,
+// written with WriteBuffer so that a GPU buffer holds them, and the pointer to each buffer's first matrix.
+// Fails: the failure of BuildBuffer or WriteBuffer, as a TransferFailure.
+std::expected<void, TransferFailure>
+BuildInternalForce(RunOn run_on, const ParticlesToGridCase& scene_case, ParticlesToGridScene& scene) {
+  std::vector<std::size_t> particle_count_of_material(scene_case.kinds.size(), 0);
+  for (const ParticleSpec& spec : scene_case.specs) {
+    ++particle_count_of_material[spec.material_index];
+  }
+  particles::SplitMix64 generator{.state = particles::kTestSeed + 13};
+  for (const std::size_t particle_count : particle_count_of_material) {
+    std::vector<Mat3> matrices;
+    matrices.reserve(particle_count);
+    for (std::size_t particle = 0; particle < particle_count; ++particle) {
+      matrices.push_back(BuildSymmetricForceMatrix(generator));
+    }
+    std::expected<Buffer<Mat3>, BufferError> buffer = BuildBuffer<Mat3>(run_on, particle_count);
+    if (!buffer.has_value()) {
+      return std::unexpected(ToTransferFailure(buffer.error(), particle_count * sizeof(Mat3)));
+    }
+    const std::expected<void, BufferError> written = WriteBuffer<Mat3>(std::span<const Mat3>(matrices), *buffer);
+    if (!written.has_value()) {
+      return std::unexpected(ToTransferFailure(written.error(), particle_count * sizeof(Mat3)));
+    }
+    scene.internal_force_per_area.push_back(buffer->data());
+    scene.internal_force_buffers.push_back(std::move(*buffer));
+  }
+  return {};
+}
+
 // One cloud in the middle of the uniform grid, no solid.
 ParticlesToGridCase BuildInteriorCloudCase() {
   ParticlesToGridCase scene_case;
@@ -1634,6 +1697,7 @@ std::vector<ParticlesToGridCase> BuildParticlesToGridCases() {
   ApplyRandomValues(sparse.specs, particles::kTestSeed + 5);
   sparse.min_weight_sum_at_face = 0.3;
   cases.push_back(sparse);
+  cases.push_back(BuildInternalForceCase());
 
   cases.push_back(BuildNonFiniteVelocityCase());
   cases.push_back(BuildNoSameSideCase());
@@ -1643,7 +1707,7 @@ std::vector<ParticlesToGridCase> BuildParticlesToGridCases() {
 
 std::expected<ParticlesToGridScene, TransferFailure>
 BuildParticlesToGridScene(RunOn run_on, const ParticlesToGridCase& scene_case) {
-  // Steps: 1 the grids  2 the particles  3 the arrays  4 the solids  5 the velocities after the grouping
+  // Steps: 1 the grids  2 the particles  3 the arrays  4 the solids  5 the velocities after the grouping  6 the forces
   // Step 1: the grid on the processor and, for the GPU, its twin on the CPU.
   auto built_grid = BuildGridOfKind(scene_case.grid_kind, run_on);
   if (!built_grid.has_value()) {
@@ -1703,14 +1767,25 @@ BuildParticlesToGridScene(RunOn run_on, const ParticlesToGridCase& scene_case) {
       return std::unexpected(ToTransferFailure(written.error()));
     }
   }
-  return ParticlesToGridScene{
+  ParticlesToGridScene scene = {
       .test_grid = std::move(test_grid),
       .cpu_grid = std::move(cpu_grid),
       .scene_particles = std::move(*scene_particles),
       .scene_arrays = std::move(*scene_arrays),
       .material_is_counted = std::move(material_is_counted),
       .settings = {.min_weight_sum_at_face = scene_case.min_weight_sum_at_face},
+      .internal_force_buffers = {},
+      .internal_force_per_area = {},
   };
+
+  // Step 6: the force matrices on the scene's processor.
+  if (scene_case.has_internal_force) {
+    if (const std::expected<void, TransferFailure> built = BuildInternalForce(run_on, scene_case, scene);
+        !built.has_value()) {
+      return std::unexpected(built.error());
+    }
+  }
+  return scene;
 }
 
 std::expected<ParticlesToGridResult, TransferFailure>
@@ -1721,7 +1796,7 @@ ApplyParticlesToGridToScene(ParticlesToGridScene& scene, grid::CellBlockRange bl
       .particles_try = scene.scene_particles.particles_try,
       .material_is_counted = scene.material_is_counted,
       .solids_at_start = scene.scene_arrays.solids_at_start,
-      .internal_force_per_area = {},
+      .internal_force_per_area = scene.internal_force_per_area,
       .step_try = 1,
   };
   return ParticlesToGrid(

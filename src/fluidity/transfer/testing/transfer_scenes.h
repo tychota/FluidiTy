@@ -53,6 +53,7 @@
 #include <vector>
 
 #include "fluidity/base/axis.h"
+#include "fluidity/base/buffer.h"
 #include "fluidity/base/mat3.h"
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
@@ -382,14 +383,17 @@ struct ParticlesToGridCase {
   // After the grouping, the velocity for the next step of the particles with these ids is set to these velocities.
   std::vector<std::pair<std::uint64_t, Vec3>> velocity_after_grouping;
   double min_weight_sum_at_face = 0.0;  // The TransferSettings of the call.
+  // True: the call gets the force matrices of every counted particle, one symmetric matrix of random entries in
+  // [-1e3, 1e3] Pa for each particle of each material, built on the scene's processor.
+  bool has_internal_force = false;
 };
 
 // Gives the scenes of the stage, on the CPU, in this order: the successful ones (an interior cloud with no plate; a
 // cloud on the size step with a plate, random velocities and fitted changes; two counted materials of wide-range
 // velocities; the second of two materials alone; a sparse cloud with a minimum weight sum that makes some faces too
-// few), then the failing ones (a non-finite velocity for the lowest of three ids, a particle with no face on its side,
-// a third side at a face). Each case has a name that says what it is. Particle sides are chosen so that a successful
-// case has a face on every particle's side.
+// few; two materials with an internal force matrix for each particle), then the failing ones (a non-finite velocity for
+// the lowest of three ids, a particle with no face on its side, a third side at a face). Each case has a name that says
+// what it is. Particle sides are chosen so that a successful case has a face on every particle's side.
 std::vector<ParticlesToGridCase> BuildParticlesToGridCases();
 
 // The grids, particles and arrays of one case, on one processor. `test_grid` is declared first, so it is destroyed
@@ -402,6 +406,11 @@ struct ParticlesToGridScene {
   SceneArrays scene_arrays;
   std::vector<std::uint8_t> material_is_counted;
   TransferSettings settings;
+  // The force matrices of the scene's particles, one buffer for each material on the scene's processor, and the
+  // pointer to each buffer's first matrix that the call takes (a CPU list of pointers into the processor's memory).
+  // Both empty when the case has no internal force.
+  std::vector<Buffer<Mat3>> internal_force_buffers;
+  std::vector<const Mat3*> internal_force_per_area;
 
   // The grid whose tables the CPU can read: the scene's own on the CPU, else its twin.
   [[nodiscard]] const grid::StaggeredGrid& grid_on_cpu() const {
@@ -411,7 +420,8 @@ struct ParticlesToGridScene {
 
 // Builds the scene of `scene_case` on `run_on`: the grid and, for the GPU, its twin on the CPU; the particles
 // (BuildSceneParticles); the arrays of one set (BuildSceneArrays, one ingredient, no solve); the solids at the faces
-// (the arrays are written through the grid on the CPU); and the velocities after the grouping.
+// (the arrays are written through the grid on the CPU); the velocities after the grouping; and the force matrices when
+// the case has an internal force (written to the processor's buffers with WriteBuffer).
 // Fails: the failure of the builders, as a TransferFailure (ToTransferFailure), and kBadInput for a mask whose length
 //   is not the number of materials.
 std::expected<ParticlesToGridScene, TransferFailure>

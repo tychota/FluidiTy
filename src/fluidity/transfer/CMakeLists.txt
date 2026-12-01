@@ -33,6 +33,10 @@ target_sources(
   PRIVATE grid_snapshot_cpu.cc material_set.cc particles_to_grid_cpu.cc transfer_arrays_cpu.cc transfer_buffers_cpu.cc transfer_memory_estimate.cc transfer_message.cc
 )
 fluidity_add_gpu_sources(particles_to_grid_gpu.cu)
+# ptxas prints the stack frame and the spills of each GPU function for each architecture, so every compile of the file
+# with CUDA shows the stack each pass keeps against the driver's default (particles_to_grid_gpu.h).
+# Source properties are seen only in the folder that made the target, so the line names the library's folder.
+set_source_files_properties(particles_to_grid_gpu.cu TARGET_DIRECTORY fluidity PROPERTIES COMPILE_OPTIONS "-Xptxas=-v")
 
 fluidity_add_test(
   face_sums_shared_gpu_compile_test

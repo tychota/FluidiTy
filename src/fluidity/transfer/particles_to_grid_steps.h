@@ -214,6 +214,24 @@ ApplyParticleSumsAt(const ParticlesToGridCall& call, std::uint64_t counted_index
   return {.error = error, .particle_id = fields.id[particle], .axis = failing_axis};
 }
 
+// The write launch of a failed pass 1 or 2 for one particle: the failure of the counted particle `counted_index` of
+// `pass` (kPassCheckInput or kPassParticleSums) when its key is `failure_key`, else an empty failure (error kNone). It
+// runs the pass's own item function again, so pass 2 writes the same three sums again.
+FLUIDITY_CPU_AND_GPU inline TransferFailure ApplyParticleFailureIfKeyMatches(
+    const ParticlesToGridCall& call,
+    std::uint32_t pass,
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): an item index and a failure key, in the order of the call.
+    std::uint64_t counted_index,
+    std::uint64_t failure_key
+) noexcept {
+  const TransferFailure failure =
+      pass == kPassCheckInput ? CheckParticleAt(call, counted_index) : ApplyParticleSumsAt(call, counted_index);
+  if (failure.error != TransferError::kNone && ToTransferFailureKey(pass, failure.particle_id) == failure_key) {
+    return failure;
+  }
+  return TransferFailure{};
+}
+
 // Pass 3 and the kind of one face place: for the place `place_in_range` of the range (0 is the first place of the first
 // block of call.blocks), ComputeFaceSums, then the seven values of the face to call.outputs. A place that holds no face
 // piece is left as it is. *kind is the kind written, or kNoValue for a place with no piece and for a failure.
@@ -242,6 +260,23 @@ ApplyFaceSumsAt(const ParticlesToGridCall& call, std::uint64_t place_in_range, F
   call.outputs.sides_reaching[place] = face_sums.sides_reaching;
   *kind = face_sums.kind;
   return failure;
+}
+
+// The write launch of a failed pass 3 for one face place: the failure of the place `place_in_range` when its key is
+// `failure_key` (pass 3, the absolute face place index), else an empty failure (error kNone). It runs
+// ApplyFaceSumsAt again, so a face that does not fail writes the same values again.
+FLUIDITY_CPU_AND_GPU inline TransferFailure ApplyFaceFailureIfKeyMatches(
+    const ParticlesToGridCall& call,
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): an item index and a failure key, in the order of the call.
+    std::uint64_t place_in_range,
+    std::uint64_t failure_key
+) noexcept {
+  FaceValueKind kind = FaceValueKind::kNoValue;
+  const TransferFailure failure = ApplyFaceSumsAt(call, place_in_range, &kind);
+  if (failure.error != TransferError::kNone && ToTransferFailureKey(kPassFaceSums, failure.face.value) == failure_key) {
+    return failure;
+  }
+  return TransferFailure{};
 }
 
 }  // namespace fluidity::transfer

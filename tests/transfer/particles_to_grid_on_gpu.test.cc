@@ -9,8 +9,15 @@
 // particles stored in another order, and in two ranges of cell blocks, and must come out as the same field words. The
 // field words of every result go to WriteResultDigest, so a repeat run shows that the GPU wrote the same bytes twice.
 //
-// Scenes with an internal force are not run here: the stage takes the pointers to the force matrices on the GPU, which
-// no scene of this module builds yet.
+// The scene of the internal force runs here too: its force matrices are GPU buffers built with WriteBuffer, and the
+// stage takes the CPU list of their pointers, which the GPU half copies to the GPU. The sums of the force are compared
+// like the other sums.
+//
+// Deviation from design 04, section 7: the bound of the sums is scaled by the largest absolute value of the whole
+// array, not by each face's own largest term M, which the test cannot see. This is looser than the design for a small
+// face in the scene of wide-range velocities (values of 1e16 give a floor near 1e3) and stricter where the terms of a
+// face cancel. Since the expected difference is zero, and any bit difference is written to the notes file, the looser
+// floor hides nothing.
 
 #include <gtest/gtest.h>
 
@@ -181,7 +188,7 @@ std::vector<ParticleSpec> BuildShuffledSpecs(const std::vector<ParticleSpec>& sp
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(ParticlesToGrid, EverySceneOnGpu_MatchesCpu) {
   const std::vector<ParticlesToGridCase> cases = BuildParticlesToGridCases();
-  ASSERT_GE(cases.size(), 8U);
+  ASSERT_GE(cases.size(), 9U);
   for (const ParticlesToGridCase& scene_case : cases) {
     auto cpu_scene = BuildParticlesToGridScene(RunOn::kCpu, scene_case);
     auto gpu_scene = BuildParticlesToGridScene(RunOn::kGpu, scene_case);
@@ -319,6 +326,7 @@ TEST(ParticlesToGrid, StackOfTheGpuFunctions_IsWrittenToTheNotes) {
       + std::to_string(largest_bytes) + " bytes; the driver's default stack is 1024"
   );
   EXPECT_GT(largest_bytes, 0U);
+  EXPECT_LE(largest_bytes, kParticlesToGridStackBytes);
 }
 
 }  // namespace

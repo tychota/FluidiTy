@@ -13,7 +13,7 @@
 // Words:
 //   memory estimate  the list of entries of a module or a run: every array it will allocate
 //   set              the materials that share one grid velocity (transfer/material_set.h)
-// Owns:    BuildTransferMemoryEstimate
+// Owns:    BuildTransferMemoryEstimate, BuildTransferStackEstimate
 // Uses:    CPU-only guard (base/cpu_only.h), MemoryEstimateEntry (base/memory_count.h)
 // Used by: the step's run plan. BuildTransferBuffers and the builders of transfer_arrays.h hand out the same bytes;
 //          their tests compare the two
@@ -26,9 +26,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <vector>
 
 #include "fluidity/base/memory_count.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/transfer/transfer_error.h"
 
 namespace fluidity::transfer {
 
@@ -60,5 +63,22 @@ std::vector<MemoryEstimateEntry> BuildTransferMemoryEstimate(
     std::size_t material_set_count,
     std::size_t sets_without_solve
 );
+
+// Builds the estimate entry of the stack the GPU's ParticlesToGrid needs, which BuildTransferBuffers takes on the GPU
+// outside the run's memory: "transfer: GPU stack of ParticlesToGrid", kGivenCount, kWholeRun,
+// MemoryWhere::kDriverStack, the local bytes per thread of its largest GPU function (bytes_each) for every thread the
+// GPU can hold at once (given_count: threads per multiprocessor x multiprocessors). For RunOn::kCpu the entry counts
+// nothing. The driver keeps one stack, so a run's total takes the largest driver-stack entry of its modules, not their
+// sum (base/memory_count.h).
+//
+// Method: the pass-2 thread keeps the list of the faces near its particle and its weights as locals, more than the
+//   driver's default stack of 1,024 bytes per thread (transfer/particles_to_grid_gpu.h states the bytes by function),
+//   and the driver gives each resident thread that stack. The bytes per thread come from the compiled functions
+//   (cudaFuncGetAttributes).
+// Example: 55,296 resident threads of a 36-multiprocessor sm_120 card, times the bytes per thread of the compiled
+//   functions (kParticlesToGridStackBytes at most). RunOn::kCpu: 0.
+// Fails: kRunOnCallFailed  RunOn::kGpu cannot run (CheckCanRunOn), or a query of the GPU failed.
+// Read: docs/method-paper/fluidity-method.typ <sec-memory-estimate>
+std::expected<MemoryEstimateEntry, TransferFailure> BuildTransferStackEstimate(RunOn run_on);
 
 }  // namespace fluidity::transfer

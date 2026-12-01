@@ -7,9 +7,11 @@
 #include <expected>
 #include <vector>
 
+#include "fluidity/base/memory_count.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/transfer/testing/transfer_scenes.h"
 #include "fluidity/transfer/transfer_error.h"
+#include "fluidity/transfer/transfer_memory_estimate.h"
 
 namespace fluidity::transfer {
 namespace {
@@ -30,6 +32,14 @@ TEST(ParticlesToGrid, GpuWithoutAGpu_IsRunOnCallFailed) {
   const auto result = ApplyParticlesToGridToScene(*cpu_scene, cpu_scene->test_grid->grid.all_blocks());
   ASSERT_TRUE(result.has_value());
   EXPECT_GT(result->face_count_from_particles, 0U);
+}
+
+// The stack of the GPU functions is read from the compiled functions of a GPU that can run, so a machine without one
+// gives kRunOnCallFailed rather than an entry of 0 bytes.
+TEST(ParticlesToGrid, GpuStackEstimateWithoutAGpu_IsRunOnCallFailed) {
+  const std::expected<MemoryEstimateEntry, TransferFailure> entry = BuildTransferStackEstimate(RunOn::kGpu);
+  ASSERT_FALSE(entry.has_value());
+  EXPECT_EQ(entry.error().error, TransferError::kRunOnCallFailed);
 }
 
 }  // namespace

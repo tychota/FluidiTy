@@ -88,7 +88,9 @@ struct ParticlesToGridResult {
 //   velocity = momentum / mass. A particle adds its mass to a face once, through the weights of the faces on its side:
 //   the weights of one particle sum to 1 on each axis. The result counts are integer sums.
 // Order of failures: by step, then by lowest stable particle id (steps 1 and 2) or lowest face place index (step 3).
-//   The processor check (kRunOnCallFailed) comes before step 1. On both processors the values of the counted particles
+//   The check of the processor (kRunOnCallFailed) of the buffers, the solids and the output arrays against the grid's,
+//   and that the processor can run, comes before step 1. The check of the processor of each counted material's
+//   particle arrays is inside step 1, after BuildFieldsToRead. On both processors the values of the counted particles
 //   are checked after the grouping, as the first part of the passes. Step 1 then checks, in this order: the material
 //   mask, the settings (min_weight_sum_at_face), step_try, the range, the force list, the material count against the
 //   buffers, the particle count against the buffers, the grid version of every input array, the arrays of each
@@ -123,13 +125,12 @@ struct ParticlesToGridResult {
 //                             reads them
 //        kTooManySidesAtFace  more than kMaxSidesAtFace sides reach one face (the particle that brought the third
 //                             side, the lowest such face place index, its axis)
-//        kInternalFault       the grid or the particles module reported a fault no input causes, or a failing particle
-//        id
-//                             or face place index is at or above 2^56, which no failure key holds
+//        kInternalFault       the grid or the particles module reported a fault no input causes, or the id of a
+//                             failing particle or a failing face place index is at or above 2^56, which no failure
+//                             key holds
 //        kRunOnCallFailed     the arrays are not all on the processor of the grid, that processor cannot run, or a
-//        failure
-//                             mapped from the grid or particles module or from a GPU call (a GPU call that fails
-//                             leaves the outputs unspecified)
+//                             failure mapped from the grid or particles module or from a GPU call (a GPU call that
+//                             fails leaves the outputs unspecified)
 //        kOutOfMemory         the GPU could not hold the copies of the call's lists (magnitude 0)
 //        A failed call sets grid_from_particles.step_try to 0, so any later stage reports kWrongStageOrder. The face
 //        arrays then hold unspecified values: they are valid, with step_try, grid_version and material_set, only

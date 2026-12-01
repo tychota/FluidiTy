@@ -9,14 +9,21 @@
 // words, the counts, and the failure as field words. It runs every scene of the stage on the whole grid and on each
 // half of its blocks, so a particle that fails outside the range of a half is not reported by either.
 //
+// After a failed pass the replay also runs the write launch that reads the failure (ApplyParticleFailureIfKeyMatches
+// and ApplyFaceFailureIfKeyMatches), and takes the failure from the one thread that holds the smallest key. The scene
+// of the internal force is replayed with its list of force matrices, so a list that is dropped or indexed wrongly gives
+// other forces.
+//
 // Which wrong GPU half each test rejects: a thread that writes an entry of another item, or a pass that depends on the
 // order of the threads, gives other field words in one of the orders; a failure that is the first to finish instead of
 // the smallest key gives another failure in the reverse order; a pass 2 that reports a border particle gives a failure
 // where the CPU gives none for a half range; a key that does not put an earlier pass first gives the failure of pass 2
-// where pass 1 failed.
+// where pass 1 failed; a write launch that matches the wrong key or the wrong pass gives no failure, another one, or
+// two writers.
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -26,6 +33,7 @@
 
 #include "fluidity/base/run_on.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/nearby_face_weights.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/thread_replay.h"
@@ -91,7 +99,8 @@ ParticlesToGridCall BuildReplayCall(ParticlesToGridScene& scene, ReplayLists& li
               .particle_sums = lists.particle_sums.data(),
               .material_offset = lists.material_offset.data(),
               .solids = ToSolidsAtFacesOnProcessor(scene.scene_arrays.solids_at_start),
-              .internal_force_per_area = nullptr,
+              .internal_force_per_area =
+                  scene.internal_force_per_area.empty() ? nullptr : scene.internal_force_per_area.data(),
               .min_weight_sum_at_face = scene.settings.min_weight_sum_at_face,
           },
       .particle_sums_to_write = lists.particle_sums.data(),
@@ -114,6 +123,37 @@ struct ReplayResult {
   ParticlesToGridResult result = {.face_count_from_particles = 0, .face_count_too_few_particles = 0};
 };
 
+// Reads the failure of the pass `pass` with the smallest key `first.key` as the GPU half does: one launch over the
+// items of the pass, in which the thread that holds the key writes its failure to a buffer of one entry. A key of an id
+// or a face that does not fit is kInternalFault with no launch. Exactly one thread must write; a key that no thread
+// holds leaves kInternalFault, as the GPU half does.
+TransferFailure ReadFailureInReplay(
+    const ParticlesToGridCall& call,
+    grid::ReplayLaunch launch,
+    std::uint32_t pass,
+    const FirstFailure& first
+) {
+  if (first.key == kInternalFaultFailureKey) {
+    return ToReportedFailure(first);
+  }
+  TransferFailure failure_in_buffer = {.error = TransferError::kInternalFault};
+  std::size_t writer_count = 0;
+  const std::size_t place_count = std::size_t{call.blocks.block_count} * grid::kFacePlacesPerBlock;
+  const std::size_t item_count = pass == kPassFaceSums ? place_count : call.counted_particle_count;
+  grid::ApplyEveryThreadOfLaunch(item_count, launch, [&](std::size_t item) {
+    const TransferFailure failure = pass == kPassFaceSums
+        ? ApplyFaceFailureIfKeyMatches(call, item, first.key)
+        : ApplyParticleFailureIfKeyMatches(call, pass, item, first.key);
+    if (failure.error != TransferError::kNone) {
+      failure_in_buffer = failure;
+      ++writer_count;
+    }
+    return true;
+  });
+  EXPECT_EQ(writer_count, 1U) << "pass " << pass;
+  return failure_in_buffer;
+}
+
 // Runs the three passes of the GPU half over every thread of `launch`, each pass after the one before it, and stops
 // after a pass that failed. Each thread offers a failure to the first failure by its key, and a successful face to the
 // counts, as the GPU functions do.
@@ -127,7 +167,7 @@ ReplayResult ApplyPassesInReplay(const ParticlesToGridCall& call, grid::ReplayLa
     return true;
   });
   if (first_check_failure.key != kNoFailureKey) {
-    return {.failure = ToReportedFailure(first_check_failure)};
+    return {.failure = ReadFailureInReplay(call, launch, kPassCheckInput, first_check_failure)};
   }
   FirstFailure first_sums_failure;
   grid::ApplyEveryThreadOfLaunch(call.counted_particle_count, launch, [&](std::size_t counted_index) {
@@ -138,7 +178,7 @@ ReplayResult ApplyPassesInReplay(const ParticlesToGridCall& call, grid::ReplayLa
     return true;
   });
   if (first_sums_failure.key != kNoFailureKey) {
-    return {.failure = ToReportedFailure(first_sums_failure)};
+    return {.failure = ReadFailureInReplay(call, launch, kPassParticleSums, first_sums_failure)};
   }
   ReplayResult outcome;
   FirstFailure first_face_failure;
@@ -155,7 +195,7 @@ ReplayResult ApplyPassesInReplay(const ParticlesToGridCall& call, grid::ReplayLa
     return true;
   });
   if (first_face_failure.key != kNoFailureKey) {
-    return {.failure = ToReportedFailure(first_face_failure)};
+    return {.failure = ReadFailureInReplay(call, launch, kPassFaceSums, first_face_failure)};
   }
   return outcome;
 }
@@ -174,7 +214,7 @@ std::vector<grid::CellBlockRange> BuildRanges(const grid::StaggeredGrid& stagger
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(ParticlesToGridSteps, EveryThreadBlockAndThread_SameFieldsAsCpu) {
   const std::vector<ParticlesToGridCase> cases = BuildParticlesToGridCases();
-  ASSERT_GE(cases.size(), 8U);
+  ASSERT_GE(cases.size(), 9U);
   std::size_t failing_case_count = 0;
   for (const ParticlesToGridCase& scene_case : cases) {
     auto reference_scene = BuildParticlesToGridScene(RunOn::kCpu, scene_case);
@@ -227,6 +267,27 @@ TEST(ParticlesToGridSteps, EveryThreadBlockAndThread_SameFieldsAsCpu) {
   }
   // The failing scenes fail on the whole grid, and one of them may succeed on a half that holds neither bad particle.
   EXPECT_GE(failing_case_count, 3U);
+}
+
+// Guards the replay above against a scene whose forces are all 0, which a dropped force list would also give.
+TEST(ParticlesToGridSteps, InternalForceScene_GivesFacesWithForce) {
+  const std::vector<ParticlesToGridCase> cases = BuildParticlesToGridCases();
+  const auto found = std::ranges::find_if(cases, [](const ParticlesToGridCase& scene_case) {
+    return scene_case.has_internal_force;
+  });
+  ASSERT_NE(found, cases.end());
+  auto scene = BuildParticlesToGridScene(RunOn::kCpu, *found);
+  ASSERT_TRUE(scene.has_value());
+  ASSERT_EQ(scene->internal_force_per_area.size(), found->kinds.size());
+  const auto result = ApplyParticlesToGridToScene(*scene, scene->grid_on_cpu().all_blocks());
+  ASSERT_TRUE(result.has_value());
+  const GridFromParticles& output = scene->scene_arrays.grid_from_particles;
+  std::vector<double> force(std::size_t{output.force.block_count()} * grid::kFacePlacesPerBlock);
+  ASSERT_TRUE(grid::ReadValues(output.force, force).has_value());
+  const auto is_nonzero = [](double value) {
+    return value != 0.0;
+  };
+  EXPECT_GT(std::ranges::count_if(force, is_nonzero), 100);
 }
 
 TEST(ParticlesToGridSteps, FailureKeys_OrderByPassThenId) {

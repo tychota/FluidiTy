@@ -4,16 +4,25 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <limits>
 #include <string_view>
 #include <vector>
 
+#include "fluidity/base/check_can_run_on.h"
 #include "fluidity/base/memory_count.h"
+#include "fluidity/base/run_on.h"
 #include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/nearby_face_weights.h"
 #include "fluidity/transfer/face_value_types.h"
 #include "fluidity/transfer/transfer_buffers.h"
+#include "fluidity/transfer/transfer_error.h"
 #include "fluidity/transfer/transfer_status_record.h"
+
+#if defined(FLUIDITY_HAS_GPU)
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/transfer/particles_to_grid_gpu.h"
+#endif
 
 namespace fluidity::transfer {
 namespace {
@@ -136,5 +145,37 @@ std::vector<MemoryEstimateEntry> BuildTransferMemoryEstimate(
   return estimate;
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
+
+std::expected<MemoryEstimateEntry, TransferFailure> BuildTransferStackEstimate(RunOn run_on) {
+  MemoryEstimateEntry entry = {
+      .name = "transfer: GPU stack of ParticlesToGrid",
+      .counted_per = CountedPer::kGivenCount,
+      .given_count = 0,
+      .bytes_each = 0,
+      .copies = 1,
+      .kept_for = KeptFor::kWholeRun,
+      .where = MemoryWhere::kDriverStack,
+  };
+  if (run_on == RunOn::kCpu) {
+    return entry;
+  }
+  if (!CheckCanRunOn(run_on).has_value()) {
+    return std::unexpected(TransferFailure{.error = TransferError::kRunOnCallFailed});
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  std::uint64_t bytes_per_thread = 0;
+  std::uint64_t resident_threads = 0;
+  if (ReadParticlesToGridStackOnGpu(&bytes_per_thread) != RunOnCallStatus::kDone
+      || ComputeParticlesToGridResidentThreadsOnGpu(&resident_threads) != RunOnCallStatus::kDone) {
+    return std::unexpected(TransferFailure{.error = TransferError::kRunOnCallFailed});
+  }
+  entry.given_count = resident_threads;
+  entry.bytes_each = static_cast<std::uint32_t>(bytes_per_thread);
+  return entry;
+#else
+  // Without GPU code CheckCanRunOn never accepts the GPU, so no caller reaches this.
+  return std::unexpected(TransferFailure{.error = TransferError::kRunOnCallFailed});
+#endif
+}
 
 }  // namespace fluidity::transfer
