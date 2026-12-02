@@ -1345,6 +1345,17 @@ TEST(ComputeGridAtParticle, NoPlateParticleAtFaceWithoutItsSide_IsInternalFault)
     return error;
   };
 
+  // Every face the particle reads is a source face of its side in both snapshots, so a lookup of the side that came
+  // after the direct read of a source face would let the failures below pass.
+  for (const Axis axis : {Axis::kX, Axis::kY, Axis::kZ}) {
+    const std::vector<WeightedFace> read_faces = FindPositiveWeightFaces(tables, field_case.position, axis);
+    EXPECT_FALSE(read_faces.empty());
+    for (const WeightedFace& read_face : read_faces) {
+      EXPECT_TRUE(ComputeIsSourceOnSide(before_arrays, nullptr, no_plate, read_face.place));
+      EXPECT_TRUE(ComputeIsSourceOnSide(after_arrays, nullptr, no_plate, read_face.place));
+    }
+  }
+
   // As built, every face the particle reads records the side {0, kNoPlate}: it reads them.
   EXPECT_EQ(run_with_recorded_sides(), TransferError::kNone);
 
@@ -1720,6 +1731,85 @@ TEST(GridToParticles, AfterFailedSnapshot_IsWrongStageOrder) {
   ASSERT_FALSE(other_set.has_value());
   EXPECT_EQ(other_set.error().error, TransferError::kWrongMaterialSet);
   EXPECT_EQ(other_set.error().magnitude, 1.0);
+}
+
+// The three tests below change only `grid_from_particles` of a scene whose snapshots are valid and of one try, so a
+// failure can come from no other input.
+std::optional<FieldScene> BuildSceneWithValidSnapshots(const FieldCase& field_case) {
+  return BuildCaseScene(field_case, ComputeLinearFieldVector(field_case.position), ComputeLinearField);
+}
+
+TEST(GridToParticles, GridFromParticlesOfAnotherTry_IsWrongStageOrder) {
+  const FieldCase field_case = BuildFieldCases()[0];
+  auto built = BuildSceneWithValidSnapshots(field_case);
+  ASSERT_TRUE(built.has_value());
+  FieldScene& scene = *built;
+  ASSERT_TRUE(ApplyStageToBlockOf(scene, field_case.position).has_value());
+  ASSERT_EQ(scene.scene_arrays.before_forces.step_try, scene.face_values.grid_from_particles.step_try);
+
+  for (const std::uint64_t other_try : {std::uint64_t{0}, scene.scene_arrays.before_forces.step_try + 1}) {
+    scene.face_values.grid_from_particles.step_try = other_try;
+    const std::expected<GridToParticlesResult, TransferFailure> result =
+        ApplyStageToBlockOf(scene, field_case.position);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().error, TransferError::kWrongStageOrder);
+  }
+}
+
+TEST(GridToParticles, GridFromParticlesOfAnotherSet_IsWrongMaterialSet) {
+  const FieldCase field_case = BuildFieldCases()[0];
+  auto built = BuildSceneWithValidSnapshots(field_case);
+  ASSERT_TRUE(built.has_value());
+  FieldScene& scene = *built;
+  ASSERT_TRUE(ApplyStageToBlockOf(scene, field_case.position).has_value());
+
+  scene.face_values.grid_from_particles.material_set = {.lowest_material_index = 1, .counted_material_count = 1};
+  const std::expected<GridToParticlesResult, TransferFailure> result = ApplyStageToBlockOf(scene, field_case.position);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, TransferError::kWrongMaterialSet);
+  EXPECT_EQ(result.error().magnitude, 1.0);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(GridToParticles, GridFromParticlesOfAnotherGrid_IsWrongGridVersion) {
+  const FieldCase field_case = BuildFieldCases()[0];
+  auto built = BuildSceneWithValidSnapshots(field_case);
+  ASSERT_TRUE(built.has_value());
+  FieldScene& scene = *built;
+  GridFromParticles& grid_from_particles = scene.face_values.grid_from_particles;
+  ASSERT_TRUE(ApplyStageToBlockOf(scene, field_case.position).has_value());
+
+  // The version written on the struct.
+  const grid::GridVersion bound_version = grid_from_particles.grid_version;
+  grid_from_particles.grid_version = {.value = bound_version.value + 1};
+  const std::expected<GridToParticlesResult, TransferFailure> other_version =
+      ApplyStageToBlockOf(scene, field_case.position);
+  ASSERT_FALSE(other_version.has_value());
+  EXPECT_EQ(other_version.error().error, TransferError::kWrongGridVersion);
+  grid_from_particles.grid_version = bound_version;
+  ASSERT_TRUE(ApplyStageToBlockOf(scene, field_case.position).has_value());
+
+  // The sides array bound to no grid (a moved-from array holds version 0): the only array the call reads from it.
+  {
+    grid::FaceValues<SidesAtFace> taken = std::move(grid_from_particles.sides_reaching);
+    const std::expected<GridToParticlesResult, TransferFailure> unbound =
+        ApplyStageToBlockOf(scene, field_case.position);
+    ASSERT_FALSE(unbound.has_value());
+    EXPECT_EQ(unbound.error().error, TransferError::kWrongGridVersion);
+    grid_from_particles.sides_reaching = std::move(taken);
+  }
+  ASSERT_TRUE(ApplyStageToBlockOf(scene, field_case.position).has_value());
+
+  // The sides array bound to a grid of another block count: the version number is the same.
+  auto one_layer = BuildOneLayerGrid(RunOn::kCpu);
+  ASSERT_TRUE(one_layer.has_value());
+  ASSERT_TRUE(grid::ApplyGridVersion(grid_from_particles.sides_reaching, one_layer->grid).has_value());
+  const std::expected<GridToParticlesResult, TransferFailure> other_block_count =
+      ApplyStageToBlockOf(scene, field_case.position);
+  ASSERT_FALSE(other_block_count.has_value());
+  EXPECT_EQ(other_block_count.error().error, TransferError::kWrongGridVersion);
+  ASSERT_TRUE(grid::ApplyGridVersion(grid_from_particles.sides_reaching, scene.test_grid->grid).has_value());
+  EXPECT_TRUE(ApplyStageToBlockOf(scene, field_case.position).has_value());
 }
 
 }  // namespace

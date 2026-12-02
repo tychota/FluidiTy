@@ -102,7 +102,10 @@ struct SaveGridInputs {
 //   velocity, with the motion through an oblique solid taken off). An entry past the sides is the empty value. In
 //   the blocks of `inputs.blocks`, places that hold no face piece get empty entries. The entries of `filled` for
 //   blocks outside `inputs.blocks` are not written. Places that hold no face piece get velocity 0, kNoValue,
-//   is_source 0, the empty side and outside_solid 1. filled_from_solved is not touched.
+//   is_source 0, the empty side and outside_solid 1. With room in `filled_from_solved`, the entry of each side that
+//   reaches a face of `inputs.blocks` is also written, as {side, 0, kNoSolvedSource} (as SaveGridAfterPressure with
+//   `was_solved` null), and the array is checked for grid version and processor like the others; with no room it is
+//   not touched.
 // Processors: the stage runs on the processor of `inputs.grid`, the CPU or the GPU, and gives the same arrays and the
 //   same failure on both. On the GPU, step 2 is one launch and step 3 another, and the stage writes
 //   `transfer_buffers.status_record()` (the smallest failure key of step 3); it reads nothing else of the buffers.
