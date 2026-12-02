@@ -565,6 +565,55 @@ TEST(BuildFaceSearchAroundPoint, AroundOwnCentreOnTwoSizeGrid_GivesFaceSearchFac
   CheckAroundOwnCentreGivesFaceSearchFaces(tables, tables.block_count);
 }
 
+// As SmallerBlocksUnderUnlinkedPosition_AreFoundById, for a search around a point: with the link of block (0,0,0) to
+// block (1,0,0) cleared, a search around the centre of the X face piece of {3,0,0} still finds the size-level-1 face
+// piece between {8,0,0} and {9,0,0}, and gives the walk of the whole grid.
+TEST(BuildFaceSearchAroundPoint, SmallerBlocksUnderUnlinkedPosition_AreFoundById) {
+  const std::vector<CellId> cells = BuildCellBesideSplitBlock();
+  const std::expected<TestGrid, GridFailure> test_grid = BuildTestGrid(ToInputs(ToUnitFrame(2), cells));
+  ASSERT_TRUE(test_grid.has_value());
+  const GridTables tables = ToTablesOf(test_grid);
+  const FacePlaceIndex face = FindFacePlace(tables, ToFacePieceId(Axis::kX, SizeLevel{0}, {.x = 3, .y = 0, .z = 0}));
+  const FacePlaceIndex smaller_face =
+      FindFacePlace(tables, ToFacePieceId(Axis::kX, SizeLevel{1}, {.x = 9, .y = 0, .z = 0}));
+  ASSERT_NE(face.value, kNoIndex);
+  ASSERT_NE(smaller_face.value, kNoIndex);
+  const std::vector<std::uint32_t> whole_grid_faces = FindWalkedFaces(tables, face, 4.0);
+  EXPECT_TRUE(std::ranges::contains(whole_grid_faces, smaller_face.value));
+  CopiedTables grid_piece;
+  CopyTables(tables, grid_piece);
+  constexpr std::size_t kHighXEntry = 13 + 1;
+  grid_piece.same_size_level_blocks.at((27 * std::size_t{ToCellBlockIndex(face).value}) + kHighXEntry) = kNoIndex;
+  const QuarterWidthPoint center = ComputeFaceCenterInQuarterWidths(tables, face, 0);
+  const FaceSearch search = BuildFaceSearchAroundPoint(grid_piece.tables, Axis::kX, center, 0, 4.0);
+  EXPECT_EQ(FindGivenFaces(grid_piece.tables, search), whole_grid_faces);
+}
+
+// The centre {-5, -5, -5}, in block -1 on each axis and on no face piece, searched for Z faces at radius 4 (16 quarter
+// widths). Z face pieces of cell {x, y, z} have their centre at {4x + 2, 4y + 2, 4z}, so those strictly within 16 are
+// x, y and z in -5..2, 8 x 8 x 8, among them those at -18 and -20, in block -2, that a block position cut toward 0
+// would miss.
+TEST(BuildFaceSearchAroundPoint, NegativeCentreBetweenFacePieces_FindsFacePiecesOfBlockBelow) {
+  const std::vector<CellId> cells = BuildBoxOfCells(-6, 5);
+  const std::expected<TestGrid, GridFailure> test_grid = BuildTestGrid(ToInputs(ToUnitFrame(1), cells));
+  ASSERT_TRUE(test_grid.has_value());
+  const GridTables tables = ToTablesOf(test_grid);
+  const FaceSearch search = BuildFaceSearchAroundPoint(tables, Axis::kZ, {.x = -5, .y = -5, .z = -5}, 0, 4.0);
+  const std::vector<std::uint32_t> given_faces = FindGivenFaces(tables, search);
+  std::vector<std::uint32_t> expected_faces;
+  for (std::int32_t z = -5; z <= 2; ++z) {
+    for (std::int32_t y = -5; y <= 2; ++y) {
+      for (std::int32_t x = -5; x <= 2; ++x) {
+        expected_faces.push_back(
+            FindFacePlace(tables, ToFacePieceId(Axis::kZ, SizeLevel{0}, {.x = x, .y = y, .z = z})).value
+        );
+      }
+    }
+  }
+  std::ranges::sort(expected_faces);
+  EXPECT_EQ(given_faces, expected_faces);
+}
+
 // In the two-size grid the X face piece between the big cell {0,0,0} and the small cells {2,0,0} (size level 1) has its
 // centre at {4, 1, 1} quarter widths of size level 0. Z face pieces within 3 quarter widths (radius 0.75) of it on
 // each axis: the bottom of the big cell, centre {2, 2, 0}, and the bottoms and middles of the small cells {2,0,0},
@@ -628,6 +677,10 @@ TEST(BuildFaceSearchAroundPoint, OutOfRangeArguments_FindNothing) {
   );
   const QuarterWidthPoint far_center = {.x = 2'199'023'255'552, .y = 0, .z = 0};
   EXPECT_TRUE(FindGivenFaces(tables, BuildFaceSearchAroundPoint(tables, Axis::kZ, far_center, 0, 1.0)).empty());
+  // Below the 2^40 bound, but its block coordinate 2^33 would wrap to 0 in 32 bits and read the blocks around the
+  // origin.
+  const QuarterWidthPoint wrapping_center = {.x = 137'438'953'472, .y = 0, .z = 0};
+  EXPECT_EQ(BuildFaceSearchAroundPoint(tables, Axis::kZ, wrapping_center, 0, 1.0).block_count, 0);
   EXPECT_TRUE(FindGivenFaces(tables, BuildFaceSearchAroundPoint(tables, Axis::kZ, center, 0, 0.0)).empty());
   const GridTables no_grid_tables;
   EXPECT_TRUE(

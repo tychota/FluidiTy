@@ -423,6 +423,9 @@ struct FaceReaderMistakes {
   std::size_t cells_near_face_entries_past_count_not_no_index = 0;
   std::size_t walks_not_the_checkers = 0;  // The chosen face pieces at each radius, against the filtered checker.
   std::size_t walks_out_of_order = 0;
+  // The chosen face pieces at each radius: a search around the face piece's own centre, axis and size level
+  // (BuildFaceSearchAroundPoint) gives other face pieces than the search from it (BuildFaceSearch).
+  std::size_t point_searches_not_the_face_searches = 0;
   std::size_t search_blocks_out_of_order = 0;  // Not strictly ascending, or not kNoIndex from block_count on.
   // In the grid piece, not the whole grid's walk in the kept blocks.
   std::size_t grid_piece_walks_not_the_whole_grids = 0;
@@ -595,6 +598,11 @@ FaceReaderCheck FindFaceReaderMistakes(
       const std::vector<std::uint32_t> checker_faces = FindCheckerFacesWithin(tables, checker, face_piece, radius);
       mistakes.walks_not_the_checkers += walked_faces == checker_faces ? 0 : 1;
       mistakes.walks_out_of_order += ComputeIsStrictlyAscending(walked_faces) ? 0 : 1;
+      const auto face_size_level = static_cast<int>(ToSizeLevel(tables, ToCellBlockIndex(face)));
+      const QuarterWidthPoint face_center = ComputeFaceCenterInQuarterWidths(tables, face, face_size_level);
+      const FaceSearch point_search =
+          BuildFaceSearchAroundPoint(tables, ToAxis(face), face_center, face_size_level, radius);
+      mistakes.point_searches_not_the_face_searches += FindGivenFaces(tables, point_search) == walked_faces ? 0 : 1;
       const FaceSearch search = BuildFaceSearch(tables, face, radius);
       const std::vector<std::uint32_t> blocks = ToListedPlaces(search.blocks, search.block_count);
       const bool are_blocks_in_order =
@@ -658,6 +666,10 @@ FaceReaderCases CheckFaceReadersMatchGeometricChecker(
     );
     CheckNoMistake("FindNextFace: the filtered checker's face pieces", mistakes.walks_not_the_checkers);
     CheckNoMistake("FindNextFace: strictly ascending", mistakes.walks_out_of_order);
+    CheckNoMistake(
+        "BuildFaceSearchAroundPoint: around a face piece's centre, the face pieces of BuildFaceSearch",
+        mistakes.point_searches_not_the_face_searches
+    );
     CheckNoMistake("BuildFaceSearch: blocks strictly ascending", mistakes.search_blocks_out_of_order);
     CheckNoMistake(
         "grid piece: FindNextFace gives the kept face pieces",

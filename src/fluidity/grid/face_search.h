@@ -1,33 +1,38 @@
-// The active cells near a face piece, and the walk over the face pieces within a radius of one.
+// The active cells near a face piece, and the walk over the face pieces within a radius of a face piece or a point.
 //
 // Purpose: give every stage the active cells near a face piece and a search that lists, one by one, the face pieces of
-//   its axis within a radius, from the tables of one grid version, on the CPU or the GPU.
+//   an axis within a radius of a face piece or of a point, from the tables of one grid version, on the CPU or the GPU.
 //
 // Idea: two questions about the surroundings of one face piece. Which cells can list it? Its two cells and their
 //   touching cells, at most 112, in a plain fixed array (FindCellsNearFace). Which face pieces lie near it? A face
-//   search walks the face pieces of its axis, one size level bigger, the same
-//   or one smaller, within a radius of at most 4 of its widths (BuildFaceSearch, FindNextFace). It reads at most 270
-//   blocks, chosen by position around its block, and stores where the walk is, not a list.
-//   Readers. All are total: FindCellsNearFace, BuildFaceSearch and FindNextFace give a defined answer for any face
-//   index, kNoIndex included (count 0, a search of no block, kNoIndex), when every block index entry of the tables
-//   is kNoIndex or below block_count, as in every built grid. ComputeFaceCenterInQuarterWidths is public too
+//   search walks the face pieces of one axis, one size level bigger, the same or one smaller, within a radius of at
+//   most 4 widths of the start's size level, around a face piece (BuildFaceSearch) or around a given point
+//   (BuildFaceSearchAroundPoint), with FindNextFace. It reads at most 270 blocks, chosen by position around a block,
+//   and stores where the walk is, not a list.
+//   Readers. All are total: FindCellsNearFace, BuildFaceSearch, BuildFaceSearchAroundPoint and FindNextFace give a
+//   defined answer for any face index, kNoIndex included (count 0, a search of no block, kNoIndex), and for any point
+//   and size level, when every block index entry of the tables is kNoIndex or below block_count, as in every built
+//   grid. ComputeFaceCenterInQuarterWidths is public too
 //   (grid/nearby_face_weights.h and transfer/fill_face.h read it); the other functions are for this header's own
 //   functions only. The Requires lines say what each needs.
 //
 // Words:
 //   touching cell   an active cell that shares a side, an edge or a corner with a given cell
 //   cells near a face  a face piece's cell_low, its cell_high and the touching cells of either
-//   face search     a walk from one face piece, the start, over the face pieces of its axis and of size levels within
-//                   one of its own whose centres lie strictly within a radius of its centre on each axis
+//   face search     a walk from one face piece or one point, the start, over the face pieces of one axis and of size
+//                   levels within one of the start's whose centres lie strictly within a radius of its centre on
+//                   each axis
 //   quarter width   a quarter of the width of a cell of the start's size level, the unit of a face search's test
 // Owns:    kMaxCellsNearFace, CellsNearFace, FindCellsNearFace, kMaxFaceSearchRadius, kMaxFaceSearchBlocks, FaceSearch,
-//          BuildFaceSearch, FindNextFace, QuarterWidthPoint, ComputeFaceCenterInQuarterWidths; and, for this
-//          header's own functions only, ApplyCellNearFaceInsert, ComputeClampedFaceSearchRadius, FindBlockAtCoord,
-//          ApplyFaceSearchBlockInsert and ComputeIsWithinQuarterRadius
+//          BuildFaceSearch, BuildFaceSearchAroundPoint, FindNextFace, QuarterWidthPoint,
+//          ComputeFaceCenterInQuarterWidths; and, for this header's own functions only, ApplyCellNearFaceInsert,
+//          ComputeClampedFaceSearchRadius, FindBlockAtCoord, ApplyFaceSearchBlockInsert, ComputeIsWithinQuarterRadius,
+//          ApplyFaceSearchBlocksAround, ComputeBlockCoordOfQuarterWidths, kMaxQuarterWidthCoord,
+//          FaceSearchStart and FindFaceSearchStart
 // Uses:    Axis (base/axis.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), TouchingCells, FindTouchingCells
 //          (grid/touching_cells.h), GridTables, FindCellLow, FindCellHigh, FindCellBlock, ToSizeLevel, ToAxis,
-//          ComputeHighPlaceCoord, ApplyAscendingInsert (grid/grid_tables.h), the id types and constants
-//          (grid/grid_ids.h)
+//          ComputeHighPlaceCoord, ApplyAscendingInsert (grid/grid_tables.h), the id types and constants, and
+//          ComputeIsCoordInRange, ComputeBiggerCellCoord (grid/grid_ids.h)
 // Used by: the particle stages that look for nearby faces, nearby_face_weights.h, transfer/fill_face.h, and the tests
 //          of the grid
 // Read:    docs/method-paper/fluidity-method.typ <sec-nearby-faces>, <sec-face-search>
@@ -145,8 +150,9 @@ struct QuarterWidthPoint {
   std::int64_t z;
 };
 
-// A walk over the face pieces near one face piece, made by BuildFaceSearch and moved on by FindNextFace. It stores no
-// list of face pieces, only where the walk is. A default-made value is a search of no block, from face kNoIndex.
+// A walk over the face pieces near one face piece or one point, made by BuildFaceSearch or BuildFaceSearchAroundPoint
+// and moved on by FindNextFace. It stores no list of face pieces, only where the walk is. A default-made value is a
+// search of no block, from face kNoIndex.
 struct FaceSearch {
   FLUIDITY_CPU_AND_GPU constexpr FaceSearch() noexcept {
     for (CellBlockIndex& entry : blocks) {
@@ -160,10 +166,10 @@ struct FaceSearch {
   // is kNoIndex.
   bool is_around_point = false;
   Axis point_axis = Axis::kX;  // The axis of the faces to find, when is_around_point.
-  int point_size_level =
-      0;  // The size level of the unit and of the radius, 0..kMaxSizeLevels - 1, when is_around_point.
+  // The size level of the unit and of the radius, 0..kMaxSizeLevels - 1, when is_around_point.
+  int point_size_level = 0;
   QuarterWidthPoint point_center = {.x = 0, .y = 0, .z = 0};  // The centre, when is_around_point.
-  // No unit: widths of a cell of the start's size level, 0..kMaxFaceSearchRadius, as BuildFaceSearch clamped it.
+  // No unit: widths of a cell of the start's size level, 0..kMaxFaceSearchRadius, as the builder clamped it.
   double radius = 0;
   // The blocks to read, blocks[0..block_count - 1], in ascending index order, each once; kNoIndex from block_count on.
   // NOLINTNEXTLINE(modernize-avoid-c-arrays): a plain array, since GPU code cannot call std::array's member functions.
@@ -237,8 +243,10 @@ ComputeFaceCenterInQuarterWidths(const GridTables& tables, FacePlaceIndex face, 
   };
 }
 
-// Says whether two centres in quarter widths lie strictly within `quarter_radius` of each other on every axis. Each
-// distance is an integer below 2^23, so its double is exact. For this header's own functions only.
+// Says whether two centres in quarter widths lie strictly within `quarter_radius` of each other on every axis. For
+// this header's own functions only. The centres of a grid, and the centre of a search around a point, are below 2^40 in
+// magnitude, so each distance is an integer below 2^41 and its double is exact; a hand-made search with a stored
+// centre near the ends of the 64-bit range makes the difference overflow.
 FLUIDITY_CPU_AND_GPU constexpr bool
 ComputeIsWithinQuarterRadius(QuarterWidthPoint first, QuarterWidthPoint second, double quarter_radius) noexcept {
   const auto to_distance = [](std::int64_t first_coord, std::int64_t second_coord) {
@@ -407,6 +415,10 @@ FLUIDITY_CPU_AND_GPU constexpr std::int64_t ComputeBlockCoordOfQuarterWidths(std
   return is_below_block_start ? quotient - 1 : quotient;
 }
 
+// The bound on the magnitude of a centre of a search around a point, in quarter widths: 2^40. For this header's own
+// functions only.
+inline constexpr std::int64_t kMaxQuarterWidthCoord = 1'099'511'627'776;
+
 // Makes a face search of the faces of `axis` around a given point, instead of around a face piece: the blocks that
 // hold every face piece FindNextFace may give, and the walk at its beginning. The walk gives the face pieces of `axis`
 // of size levels size_level - 1, size_level and size_level + 1 whose centres lie strictly within the radius of `center`
@@ -424,9 +436,9 @@ FLUIDITY_CPU_AND_GPU constexpr std::int64_t ComputeBlockCoordOfQuarterWidths(std
 // Units: `center` in quarter widths of a cell of size level `size_level`, from the frame's origin, the unit of
 //   ComputeFaceCenterInQuarterWidths; radius_in_cell_widths in widths of a cell of that size level, no unit.
 // Example: on a grid of one size level, cells 1 m wide, with blocks all around, the centre {0, 2, 2} of the X face
-//   piece between cells {-1,0,0} and {0,0,0}, searched for Z faces at radius 1.5 (6 quarter widths), gives the 8 Z face
-//   pieces whose centres have x = -2 or 2, y = -2 or 2 and z = 0 or 4 quarter widths; x = -6 and 6 lie on the radius
-//   and are out.
+//   piece between cells {-1,0,0} and {0,0,0}, searched for Z faces at radius 1.5 (6 quarter widths), gives the 12 Z
+//   face pieces whose centres have x = -2 or 2, y = -2, 2 or 6 and z = 0 or 4 quarter widths; x = -6 and 6, and z = -4
+//   and 8, lie on the radius or past it and are out.
 // Requires: tables as BuildFaceSearch. Any `axis`, `center` and radius: a size_level outside 0..kMaxSizeLevels - 1, a
 //   centre whose block position lies outside -kMaxCoord..kMaxCoord on an axis, and the tables of no grid give a search
 //   of no block, whose walk gives nothing. A radius is clamped as at BuildFaceSearch. The coordinates of `center` are
@@ -450,17 +462,30 @@ FLUIDITY_CPU_AND_GPU constexpr FaceSearch BuildFaceSearchAroundPoint(
   if (size_level < 0 || size_level >= kMaxSizeLevels) {
     return search;
   }
-  constexpr std::int64_t kMaxQuarterWidthCoord = 1'099'511'627'776;  // 2^40.
-  const auto is_in_range = [](std::int64_t quarter_widths) {
-    return quarter_widths > -kMaxQuarterWidthCoord && quarter_widths < kMaxQuarterWidthCoord;
-  };
-  if (!is_in_range(center.x) || !is_in_range(center.y) || !is_in_range(center.z)) {
+  const bool is_center_x_in_range = center.x > -kMaxQuarterWidthCoord && center.x < kMaxQuarterWidthCoord;
+  const bool is_center_y_in_range = center.y > -kMaxQuarterWidthCoord && center.y < kMaxQuarterWidthCoord;
+  const bool is_center_z_in_range = center.z > -kMaxQuarterWidthCoord && center.z < kMaxQuarterWidthCoord;
+  const bool is_center_in_range = is_center_x_in_range && is_center_y_in_range && is_center_z_in_range;
+  if (!is_center_in_range) {
+    return search;
+  }
+  const std::int64_t block_coord_x = ComputeBlockCoordOfQuarterWidths(center.x);
+  const std::int64_t block_coord_y = ComputeBlockCoordOfQuarterWidths(center.y);
+  const std::int64_t block_coord_z = ComputeBlockCoordOfQuarterWidths(center.z);
+  // The block coordinates are checked as 64-bit integers: the 32-bit cast below would wrap a far one into range.
+  constexpr std::int64_t kMaxBlockCoord = kMaxCoord;
+  const bool is_block_coord_x_in_range = block_coord_x >= -kMaxBlockCoord && block_coord_x <= kMaxBlockCoord;
+  const bool is_block_coord_y_in_range = block_coord_y >= -kMaxBlockCoord && block_coord_y <= kMaxBlockCoord;
+  const bool is_block_coord_z_in_range = block_coord_z >= -kMaxBlockCoord && block_coord_z <= kMaxBlockCoord;
+  const bool is_block_coord_in_range =
+      is_block_coord_x_in_range && is_block_coord_y_in_range && is_block_coord_z_in_range;
+  if (!is_block_coord_in_range) {
     return search;
   }
   const CellCoord block_coord = {
-      .x = static_cast<std::int32_t>(ComputeBlockCoordOfQuarterWidths(center.x)),
-      .y = static_cast<std::int32_t>(ComputeBlockCoordOfQuarterWidths(center.y)),
-      .z = static_cast<std::int32_t>(ComputeBlockCoordOfQuarterWidths(center.z)),
+      .x = static_cast<std::int32_t>(block_coord_x),
+      .y = static_cast<std::int32_t>(block_coord_y),
+      .z = static_cast<std::int32_t>(block_coord_z),
   };
   if (!ComputeIsCoordInRange(block_coord) || tables.block_count == 0) {
     return search;
@@ -472,7 +497,7 @@ FLUIDITY_CPU_AND_GPU constexpr FaceSearch BuildFaceSearchAroundPoint(
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
 // What a face search walks around: the axis of the faces to find, the size level of the unit and radius, and the
-// centre.
+// centre. For this header's own functions only: FindNextFace.
 struct FaceSearchStart {
   bool is_known = false;  // False when the search has no usable start, so its walk gives nothing.
   Axis axis = Axis::kX;
@@ -508,15 +533,16 @@ FindFaceSearchStart(const GridTables& tables, const FaceSearch& search) noexcept
   return start;
 }
 
-// Finds the next face piece of a face search: the next face piece, in ascending FacePlaceIndex, of the start's axis,
-// of size level l - 1, l or l + 1 for the start's size level l, whose centre lies strictly within the radius of the
-// start's centre on each axis. kNoIndex when the walk is finished, and on every later call.
+// Finds the next face piece of a face search: the next face piece, in ascending FacePlaceIndex, of the search's axis
+// (the start face piece's, or the point search's), of size level l - 1, l or l + 1 for the search's size level l,
+// whose centre lies strictly within the radius of the search's centre on each axis. kNoIndex when the walk is finished,
+// and on every later call.
 //
-// Method: reads the search's blocks in order, and in each the 80 face places of the start's axis in order, from where
+// Method: reads the search's blocks in order, and in each the 80 face places of the search's axis in order, from where
 //   the last call stopped; a place counts when it is a face piece (any kind but kNotAPiece) and lies within. "Within"
 //   is tested on exact numbers. Both centres are counted in quarter widths of h_l from the origin, which are integers:
 //   every face piece of size levels l - 1, l and l + 1 has its centre on that lattice. On each axis the distance, an
-//   integer below 2^23 and so an exact double, is compared with 4 r, exact for the clamped radius r: |n_g - n_f| < 4 r.
+//   integer below 2^41 and so an exact double, is compared with 4 r, exact for the clamped radius r: |n_g - n_f| < 4 r.
 //   That is |x_g - x_f| < r h_l without rounding. The frame's origin and width play no part, so the answer is the same
 //   in every frame and on the CPU and the GPU. The distance is the same from either centre, so at one radius two face
 //   pieces of one size level find each other or neither. Between size levels the radius counts the start's own width,
@@ -526,12 +552,13 @@ FindFaceSearchStart(const GridTables& tables, const FaceSearch& search) noexcept
 // Example: on a grid of one size level, cells 1 m wide, radius 1.5 around an X face piece away from the grid's edge
 //   gives 27 face pieces, itself included: along the axis the planes 0 and 4 quarter widths away count and 8 does not
 //   (the bound is 6); across, the centres 0 and 4 away count.
-// Requires: tables as BuildFaceSearch. A null `search` gives kNoIndex. A FaceSearch not made by BuildFaceSearch for
-//   these tables never makes a read outside the tables: a start that is no face piece of the tables gives kNoIndex,
-//   entries of `blocks` at or beyond block_count and blocks of other size levels are skipped, block_count is read as at
-//   most kMaxFaceSearchBlocks, and next_block below 0 or next_place outside 0..80 give kNoIndex. The face pieces it
-//   gives then mean nothing. A search belongs to the tables it was made for: continued after the tables change, as for
-//   a new grid version, its walk reads only places of the new tables, and the face pieces it gives mean nothing.
+// Requires: tables as BuildFaceSearch. A null `search` gives kNoIndex. A FaceSearch not made by BuildFaceSearch or
+//   BuildFaceSearchAroundPoint for these tables never makes a read outside the tables: a start that is no face piece of
+//   the tables gives kNoIndex, entries of `blocks` at or beyond block_count and blocks of other size levels are
+//   skipped, block_count is read as at most kMaxFaceSearchBlocks, and next_block below 0 or next_place outside 0..80
+//   give kNoIndex. The face pieces it gives then mean nothing. A search belongs to the tables it was made for:
+//   continued after the tables change, as for a new grid version, its walk reads only places of the new tables, and the
+//   face pieces it gives mean nothing.
 // Read: docs/method-paper/fluidity-method.typ <sec-face-search>, <sec-face-pieces>
 FLUIDITY_CPU_AND_GPU constexpr FacePlaceIndex FindNextFace(const GridTables& tables, FaceSearch* search) noexcept {
   constexpr FacePlaceIndex kNoFace = {.value = kNoIndex};
