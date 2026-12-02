@@ -16,9 +16,9 @@
 //
 // Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container, CUDA 13.4.1) gave the GPU functions of
 //   transfer/grid_snapshot_gpu.cu these stack frames, in bytes for each thread (sm_86 and sm_89, then sm_120 when it
-//   differs): FillSidesOfRange (the fill pass) 2,992 (3,168 on sm_120), WriteFailureOfFill 2,992 (3,264 on sm_120),
+//   differs): FillSidesOfRange (the fill pass) 2,768 (3,184 on sm_120), WriteFailureOfFill 2,768 (3,184 on sm_120),
 //   SaveFaceValuesOfGrid (the copy pass) 0 and ResetStatusRecord 0. A fill thread keeps the most: the fit's sums and
-//   the face search of ComputeFill. kGridSnapshotStackBytes is the largest, 3,264 bytes per thread, more than the
+//   the face search of ComputeFill. kGridSnapshotStackBytes is the largest, 3,184 bytes per thread, more than the
 //   driver's default stack of 1,024 bytes and less than kParticlesToGridStackBytes and kGridToParticlesStackBytes, so
 //   the stack that BuildTransferBuffers reserves (the largest figure of the four transfer stages, read from the
 //   compiled functions) and the entry of BuildTransferStackEstimate cover it.
@@ -59,7 +59,7 @@ GridSnapshotOnGpu(const GridSnapshotCall& call, TransferStatusRecord* status_rec
 
 // The local bytes per thread that the stack paragraph of this file's header states, and that the GPU test pins: the
 // largest local memory any GPU function of GridSnapshotOnGpu may keep. Bytes.
-inline constexpr std::uint64_t kGridSnapshotStackBytes = 3264;
+inline constexpr std::uint64_t kGridSnapshotStackBytes = 3184;
 
 // Raises *largest_bytes to the most local memory per thread that any GPU function of GridSnapshotOnGpu keeps, as the
 // compiler sized it (cudaFuncGetAttributes, localSizeBytes): the status reset, the two passes and the failure write.

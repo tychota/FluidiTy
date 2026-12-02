@@ -19,10 +19,11 @@
 //                  velocity change, the dot of that matrix row for the axis with the offset from the mean
 //   same side  the face is outside every solid and carries the particle's plate side
 // Owns:    FaceContribution, ComputeFaceContribution, FaceSums, FaceSumsInputs, ComputeFaceSums; and, for this
-//          header's own functions only, ComputeAlongAxis, ComputeMatrixRowDot, ParticleRange, FindParticlesInCell,
-//          FacePartials, EntryRange, ApplyCellToFace, ApplyContribution, ApplySideReaching, ComputeIsSameSide,
+//          header's own functions only, ComputeMatrixRowDot, ParticleRange, FindParticlesInCell, FacePartials,
+//          EntryRange, ApplyCellToFace, ApplyContribution, ApplySideReaching, ComputeIsSameSide,
 //          ComputeParticleContribution, ApplyBlockToFace
-// Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), Axis (base/axis.h), Mat3 (base/mat3.h), Vec3 (base/vec3.h),
+// Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), Axis, math::ComputeAlongAxis (base/axis.h), Mat3 (base/mat3.h),
+// Vec3 (base/vec3.h),
 //          PlateSide (contact/solid_shapes.h), CellsNearFace, FindCellsNearFace (grid/face_search.h), FaceWeight,
 //          NearbyFaceSums, ComputeFaceWeight (grid/nearby_face_weights.h), GridTables, ToAxis, ToCellBlockIndex
 //          (grid/), the id types (grid/grid_ids.h), ParticleFields, kCarriesFittedChange (particles/particle_fields.h),
@@ -61,19 +62,6 @@ struct FaceContribution {
   double force;  // N. 0 without an internal force matrix.
   double weight;  // No unit. The particle's normalised weight at the face.
 };
-
-// For this header's own functions only: the value of `vector` along `axis`.
-FLUIDITY_CPU_AND_GPU constexpr double ComputeAlongAxis(Vec3 vector, Axis axis) noexcept {
-  switch (axis) {
-    case Axis::kX:
-      return vector.x;
-    case Axis::kY:
-      return vector.y;
-    case Axis::kZ:
-      break;
-  }
-  return vector.z;
-}
 
 // For this header's own functions only: the dot of the matrix row of `axis` with `vector`, the operations of
 // Mat3 * Vec3 for that matrix row.
@@ -119,7 +107,7 @@ FLUIDITY_CPU_AND_GPU inline FaceContribution ComputeFaceContribution(
 ) noexcept {
   // NOLINTEND(bugprone-easily-swappable-parameters)
   const double weighted_mass = mass * face_weight.weight;
-  double velocity_term = ComputeAlongAxis(velocity, axis);
+  double velocity_term = math::ComputeAlongAxis(velocity, axis);
   if (fitted_velocity_change != nullptr) {
     const double fitted_term = ComputeMatrixRowDot(*fitted_velocity_change, axis, face_weight.offset_from_mean);
     velocity_term = velocity_term + fitted_term;

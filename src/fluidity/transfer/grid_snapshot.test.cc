@@ -391,8 +391,8 @@ void ApplyObliqueFloorFillFromZPlane(
 }
 
 // The Z faces of the oblique floor's other axis lie on one plane 3.5 widths from the filled face, on either side of it.
-// Their offsets are the largest the fill may use, and a search that starts beside the face and reaches 4 widths sees
-// them only from the start that lies on their side. The Z value is then the nearest source, 5, and the vector is
+// Their offsets are the largest the fill may use, and the search around the filled face's centre reaches them on both
+// sides. The Z value is then the nearest source, 5, and the vector is
 // (1, 0, 5): the part through the floor is 0.6 + 0.8 x 5 = 4.6 and the value 1 - 0.6 x 4.6 = -1.76.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(SaveGridBeforeForces, ObliqueSolid_OtherAxisSourcesAtFourWidths_AreUsed) {
@@ -450,9 +450,8 @@ std::expected<grid::TestGrid, grid::GridFailure> BuildTwoSizeStepGrid() {
   return grid::BuildTestGrid(inputs, {.max_cell_blocks = particles::kTestGridCellBlocks, .run_on = RunOn::kCpu});
 }
 
-// A search from a start of size level l + 1 meets face pieces of size level l + 2. They are not sources of a fill of
-// size level l, and their offsets cannot be read at l (a shift of -1): only faces within one size level of the filled
-// face's count.
+// A face piece of size level l + 2 is not a source of a fill of size level l, and its offset cannot be read at l (a
+// shift of -1): only faces within one size level of the filled face's count.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(SaveGridBeforeForces, StartOfOtherSizeLevel_NeverReachesFacesTwoSizeLevelsAway) {
   auto step_grid = BuildTwoSizeStepGrid();
@@ -493,10 +492,8 @@ TEST(SaveGridBeforeForces, StartOfOtherSizeLevel_NeverReachesFacesTwoSizeLevelsA
       .was_solved = nullptr,
   };
   EXPECT_TRUE(detail::ComputeIsFaceWithinOneSizeLevel(tables, target, {.value = *start_place}));
-  detail::SearchStarts starts;
-  starts.faces[0] = {.value = *start_place};
   detail::FitSources fit_sources;
-  detail::ApplySourcesOfStart(tables, snapshot, target, starts, {.value = *start_place}, 2.0, fit_sources);
+  detail::ApplySourcesAtRadius(tables, snapshot, target, Axis::kX, 2.0, fit_sources);
   EXPECT_FALSE(fit_sources.has_nearest_source);
 
   // The other direction: a size-level-2 target never takes a size-level-0 face.
@@ -507,14 +504,12 @@ TEST(SaveGridBeforeForces, StartOfOtherSizeLevel_NeverReachesFacesTwoSizeLevelsA
   EXPECT_FALSE(detail::ComputeIsFaceWithinOneSizeLevel(tables, target, {.value = *finest_place}));
 }
 
-// Not exact at size steps, and disabled until the design decides between a face search around a given centre and
-// size level in the grid, or the approximation recorded in design 5.4. The X face at x = 0.6 m beside an oblique
-// floor, the size-level-0 cell above its cell_high split into 8 size-level-1 cells, and the only Z source at
-// (0.85, 0.55, 0.4) m, offset (+2.5, 0, +0.5) widths: the exact fit gives Z one source at radii 3 and 4, so Z copies
-// it, 5, and the value is 1 - 0.6 x (0.6 + 0.8 x 5) = -1.76. The quarter start of size level 1 reads its radius in
-// widths of its own level, misses the source and the value is 0.64.
+// The other axis's search is around the filled face's centre, so a source at a size step is found. The X face at
+// x = 0.6 m beside an oblique floor, the size-level-0 cell above its cell_high split into 8 size-level-1 cells, and
+// the only Z source at (0.85, 0.55, 0.4) m, offset (+2.5, 0, +0.5) widths: Z has one source at radii 3 and 4, so Z
+// copies it, 5, and the value is 1 - 0.6 x (0.6 + 0.8 x 5) = -1.76.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(SaveGridBeforeForces, DISABLED_ObliqueSolid_SizeStepOtherAxisSource_IsUsed) {
+TEST(SaveGridBeforeForces, ObliqueSolid_SizeStepOtherAxisSource_IsUsed) {
   const std::array<contact::Solid, 1> solids = {ObliqueFloor()};
   const grid::GridFrame frame{.origin = {.x = 0, .y = 0, .z = 0}, .biggest_cell_width = 0.1, .size_level_count = 2};
   std::vector<grid::CellId> cells;

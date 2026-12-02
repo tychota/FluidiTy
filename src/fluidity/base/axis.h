@@ -12,7 +12,7 @@
 //
 // Words:
 //   up  the direction opposite to gravity, +Z.
-// Owns:    Axis, kUp, math::UnitVector
+// Owns:    Axis, kUp, math::UnitVector, math::ComputeAlongAxis
 // Uses:    Vec3 (base/vec3.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h)
 // Used by: every module
 // Read:    docs/method-paper/fluidity-method.typ <sec-conventions>, <fig-axes>
@@ -52,6 +52,21 @@ FLUIDITY_CPU_AND_GPU constexpr Vec3 UnitVector(Axis axis) noexcept {
       break;
   }
   return kUp;
+}
+
+// Reads the part of `vector` along `axis`, in the unit of the vector.
+//
+// Example: ComputeAlongAxis({1, 2, 3}, Axis::kY) = 2.
+FLUIDITY_CPU_AND_GPU constexpr double ComputeAlongAxis(Vec3 vector, Axis axis) noexcept {
+  switch (axis) {
+    case Axis::kX:
+      return vector.x;
+    case Axis::kY:
+      return vector.y;
+    case Axis::kZ:
+      break;
+  }
+  return vector.z;
 }
 
 }  // namespace math
