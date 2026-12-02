@@ -1,0 +1,29 @@
+src/fluidity/grid/face_search.h
+  s_57b17a821364a4::t_9d9aad9d9891cc 139-147,158-165,174,254-326,384,398-451,453-457,460-463,465-466,468-469,472-509,547-553
+src/fluidity/grid/face_search.test.cc
+  s_57b17a821364a4::t_d96b6d05423c66 519-637
+src/fluidity/grid/grid_tables.shared.gpu_compile.test.cu
+  s_57b17a821364a4::t_5aad256dc7a01f 190,197-205
+src/fluidity/grid/testing/grid_functions_answers.h
+  s_57b17a821364a4::t_fe775aaf7f5ca7 207-211,226-227,231-241
+src/fluidity/grid/testing/grid_functions_runner_gpu.h
+  s_57b17a821364a4::t_366037eacf03cd 61-63
+tests/grid/cell_surroundings.gpu.test.cc
+  s_57b17a821364a4::t_64bcad6cfd82e2 241-242
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3b8ce4017ddec66ba28c83771613c1191ad9c560",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
