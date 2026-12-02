@@ -211,7 +211,14 @@ function(fluidity_add_test name)
         SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]"
     )
   else()
-    gtest_discover_tests(${name} DISCOVERY_MODE PRE_TEST PROPERTIES LABELS "${arg_LABEL};${module_name};${arg_TIER}")
+    # The listing of a program's tests runs when ctest starts, many programs at once; under machine load the default
+    # 5 s timed out on programs whose listing takes 0.01 s alone, so it gets 60 s.
+    gtest_discover_tests(
+      ${name}
+      DISCOVERY_MODE PRE_TEST
+      DISCOVERY_TIMEOUT 60
+      PROPERTIES LABELS "${arg_LABEL};${module_name};${arg_TIER}"
+    )
   endif()
 endfunction()
 
