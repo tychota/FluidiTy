@@ -30,15 +30,11 @@
 #include "fluidity/transfer/grid_snapshot_steps.h"
 #include "fluidity/transfer/transfer_error.h"
 #include "fluidity/transfer/transfer_settings.h"
+#include "fluidity/transfer/transfer_stage_gpu.cuh"
 #include "fluidity/transfer/transfer_status_record.h"
 
 namespace fluidity::transfer {
 namespace {
-
-// The status record starts a call at no failure and zero counts, one thread.
-__global__ void ResetStatusRecord(TransferStatusRecord* status_record) {
-  *status_record = TransferStatusRecord{};
-}
 
 // The copy pass: one thread for each face place of the grid saves that place's values.
 __global__ void SaveFaceValuesOfGrid(const GridSnapshotCall call, std::uint64_t place_count) {
@@ -78,19 +74,6 @@ __global__ void WriteFailureOfFill(
   }
 }
 
-// Copies `count` values from CPU memory to GPU memory.
-template <typename Value>
-RunOnCallStatus CopyToGpu(Value* gpu_values, const Value* cpu_values, std::size_t count) {
-  return ToRunOnCallStatus(cudaMemcpy(gpu_values, cpu_values, sizeof(Value) * count, cudaMemcpyHostToDevice));
-}
-
-// Copies `count` values from GPU memory to CPU memory. The copy waits for the GPU, so it also reports an error of the
-// work before it.
-template <typename Value>
-RunOnCallStatus CopyToCpu(Value* cpu_values, const Value* gpu_values, std::size_t count) {
-  return ToRunOnCallStatus(cudaMemcpy(cpu_values, gpu_values, sizeof(Value) * count, cudaMemcpyDeviceToHost));
-}
-
 // The number of face places of every block of the grid.
 std::uint64_t ComputeGridPlaceCount(const GridSnapshotCall& call) {
   return std::uint64_t{call.tables.block_count} * static_cast<std::uint64_t>(grid::kFacePlacesPerBlock);
@@ -105,33 +88,17 @@ std::uint64_t ComputeFillItemCount(const GridSnapshotCall& call) {
 // Reads the failure of `failure_key` to *failure: one launch lets the thread that holds the key write it to a buffer of
 // one entry, which is read. A key that no thread holds (no input gives one) leaves kInternalFault.
 RunOnCallStatus ReadFailureOfKey(const GridSnapshotCall& call, std::uint64_t failure_key, TransferFailure* failure) {
-  *failure = TransferFailure{.error = TransferError::kInternalFault};
-  if (failure_key == kInternalFaultFailureKey) {
-    return RunOnCallStatus::kDone;
-  }
-  GpuArray<TransferFailure> failure_buffer;
-  if (const RunOnCallStatus built = failure_buffer.Build(1); built != RunOnCallStatus::kDone) {
-    return built;
-  }
-  if (const RunOnCallStatus copied = CopyToGpu(failure_buffer.values(), failure, 1); copied != RunOnCallStatus::kDone) {
-    return copied;
-  }
   const std::uint64_t item_count = ComputeFillItemCount(call);
-  if (const RunOnCallStatus started = ApplyGpuFunctionAndWaitOnFailure(
-          WriteFailureOfFill,
-          ComputeLaunchSize(item_count),
-          call,
-          item_count,
-          failure_key,
-          failure_buffer.values()
-      );
-      started != RunOnCallStatus::kDone) {
-    return started;
-  }
-  if (const RunOnCallStatus copied = CopyToCpu(failure, failure_buffer.values(), 1); copied != RunOnCallStatus::kDone) {
-    return copied;
-  }
-  return failure_buffer.Free();
+  return ReadFailureThroughBuffer(failure_key, failure, [&](TransferFailure* failure_buffer) {
+    return ApplyGpuFunctionAndWaitOnFailure(
+        WriteFailureOfFill,
+        ComputeLaunchSize(item_count),
+        call,
+        item_count,
+        failure_key,
+        failure_buffer
+    );
+  });
 }
 
 }  // namespace

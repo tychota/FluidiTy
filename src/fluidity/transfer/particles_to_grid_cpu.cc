@@ -26,6 +26,7 @@
 #include "fluidity/transfer/transfer_buffers.h"
 #include "fluidity/transfer/transfer_error.h"
 #include "fluidity/transfer/transfer_settings.h"
+#include "fluidity/transfer/transfer_stage_checks.h"
 #include "fluidity/transfer/transfer_status_record.h"
 
 #if defined(FLUIDITY_HAS_GPU)
@@ -47,11 +48,6 @@ struct CountedParticles {
   std::uint64_t particle_count = 0;  // The particles of all counted materials.
 };
 
-// For this file only: a bad-input failure with `magnitude` and no particle or face.
-TransferFailure BuildBadInput(double magnitude) {
-  return {.error = TransferError::kBadInput, .magnitude = magnitude};
-}
-
 // For this file only: checks the numbers and the range of the call that are not arrays: step_try, the minimum weight
 // sum and the range of blocks.
 std::expected<void, TransferFailure>
@@ -67,20 +63,6 @@ CheckCallNumbers(const ParticlesToGridInputs& inputs, const TransferSettings& se
   const std::uint64_t range_end = std::uint64_t{inputs.blocks.first_block} + inputs.blocks.block_count;
   if (range_end > inputs.grid.counts().cell_blocks) {
     return std::unexpected(BuildBadInput(static_cast<double>(range_end)));
-  }
-  return {};
-}
-
-// For this file only: checks that `values` is bound to the grid of the call, by version and by block count.
-template <typename Values>
-std::expected<void, TransferFailure> CheckBoundToGrid(const grid::StaggeredGrid& staggered_grid, const Values& values) {
-  const std::expected<void, grid::GridFailure> version_checked =
-      grid::CheckGridVersion(staggered_grid, values.grid_version());
-  if (!version_checked.has_value()) {
-    return std::unexpected(ToTransferFailure(version_checked.error()));
-  }
-  if (values.block_count() != staggered_grid.counts().cell_blocks) {
-    return std::unexpected(TransferFailure{.error = TransferError::kWrongGridVersion});
   }
   return {};
 }

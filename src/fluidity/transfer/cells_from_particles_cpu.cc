@@ -8,7 +8,6 @@
 #include "fluidity/base/buffer.h"
 #include "fluidity/base/check_can_run_on.h"
 #include "fluidity/base/run_on.h"
-#include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
@@ -23,6 +22,7 @@
 #include "fluidity/transfer/particles_to_grid_steps.h"
 #include "fluidity/transfer/transfer_buffers.h"
 #include "fluidity/transfer/transfer_error.h"
+#include "fluidity/transfer/transfer_stage_checks.h"
 #include "fluidity/transfer/transfer_status_record.h"
 
 #if defined(FLUIDITY_HAS_GPU)
@@ -44,25 +44,6 @@ struct CountedParticles {
   std::vector<std::uint64_t> material_offset;
   std::uint64_t range_particle_count = 0;  // The particles of all counted materials that stand in the range.
 };
-
-// For this file only: a bad-input failure with `magnitude` and no particle or face.
-TransferFailure BuildBadInput(double magnitude) {
-  return {.error = TransferError::kBadInput, .magnitude = magnitude};
-}
-
-// For this file only: checks that `values` is bound to the grid of the call, by version and by block count.
-template <typename Values>
-std::expected<void, TransferFailure> CheckBoundToGrid(const grid::StaggeredGrid& staggered_grid, const Values& values) {
-  const std::expected<void, grid::GridFailure> version_checked =
-      grid::CheckGridVersion(staggered_grid, values.grid_version());
-  if (!version_checked.has_value()) {
-    return std::unexpected(ToTransferFailure(version_checked.error()));
-  }
-  if (values.block_count() != staggered_grid.counts().cell_blocks) {
-    return std::unexpected(TransferFailure{.error = TransferError::kWrongGridVersion});
-  }
-  return {};
-}
 
 // For this file only: checks the numbers of the call that are not arrays: step_try, the range, the ingredient count and
 // the list of first ingredients.

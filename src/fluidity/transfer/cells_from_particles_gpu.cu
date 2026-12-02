@@ -30,15 +30,11 @@
 #include "fluidity/transfer/cells_from_particles_gpu.h"
 #include "fluidity/transfer/cells_from_particles_steps.h"
 #include "fluidity/transfer/transfer_error.h"
+#include "fluidity/transfer/transfer_stage_gpu.cuh"
 #include "fluidity/transfer/transfer_status_record.h"
 
 namespace fluidity::transfer {
 namespace {
-
-// The status record starts a call at no failure and zero counts, one thread.
-__global__ void ResetStatusRecord(TransferStatusRecord* status_record) {
-  *status_record = TransferStatusRecord{};
-}
 
 // Pass 1: one thread for each counted particle of the range checks its values and offers a failure's key.
 __global__ void CheckValuesOfParticles(const CellsFromParticlesCall call, TransferStatusRecord* status_record) {
@@ -97,19 +93,6 @@ __global__ void WriteFailureOfCell(
   }
 }
 
-// Copies `count` values from CPU memory to GPU memory.
-template <typename Value>
-RunOnCallStatus CopyToGpu(Value* gpu_values, const Value* cpu_values, std::size_t count) {
-  return ToRunOnCallStatus(cudaMemcpy(gpu_values, cpu_values, sizeof(Value) * count, cudaMemcpyHostToDevice));
-}
-
-// Copies `count` values from GPU memory to CPU memory. The copy waits for the GPU, so it also reports an error of the
-// work before it.
-template <typename Value>
-RunOnCallStatus CopyToCpu(Value* cpu_values, const Value* gpu_values, std::size_t count) {
-  return ToRunOnCallStatus(cudaMemcpy(cpu_values, gpu_values, sizeof(Value) * count, cudaMemcpyDeviceToHost));
-}
-
 // The number of cell places of the range.
 std::uint64_t ComputePlaceCount(const CellsFromParticlesCall& call) {
   return std::uint64_t{call.blocks.block_count} * static_cast<std::uint64_t>(grid::kCellPlacesPerBlock);
@@ -123,39 +106,25 @@ RunOnCallStatus ReadFailureOfKey(
     std::uint64_t failure_key,
     TransferFailure* failure
 ) {
-  *failure = TransferFailure{.error = TransferError::kInternalFault};
-  if (failure_key == kInternalFaultFailureKey) {
-    return RunOnCallStatus::kDone;
-  }
-  GpuArray<TransferFailure> failure_buffer;
-  if (const RunOnCallStatus built = failure_buffer.Build(1); built != RunOnCallStatus::kDone) {
-    return built;
-  }
-  if (const RunOnCallStatus copied = CopyToGpu(failure_buffer.values(), failure, 1); copied != RunOnCallStatus::kDone) {
-    return copied;
-  }
-  const RunOnCallStatus started = pass == kPassCellSums ? ApplyGpuFunctionAndWaitOnFailure(
-                                                              WriteFailureOfCell,
-                                                              ComputeLaunchSize(ComputePlaceCount(call)),
-                                                              call,
-                                                              ComputePlaceCount(call),
-                                                              failure_key,
-                                                              failure_buffer.values()
-                                                          )
-                                                        : ApplyGpuFunctionAndWaitOnFailure(
-                                                              WriteFailureOfParticle,
-                                                              ComputeLaunchSize(call.range_particle_count),
-                                                              call,
-                                                              failure_key,
-                                                              failure_buffer.values()
-                                                          );
-  if (started != RunOnCallStatus::kDone) {
-    return started;
-  }
-  if (const RunOnCallStatus copied = CopyToCpu(failure, failure_buffer.values(), 1); copied != RunOnCallStatus::kDone) {
-    return copied;
-  }
-  return failure_buffer.Free();
+  return ReadFailureThroughBuffer(failure_key, failure, [&](TransferFailure* failure_buffer) {
+    if (pass == kPassCellSums) {
+      return ApplyGpuFunctionAndWaitOnFailure(
+          WriteFailureOfCell,
+          ComputeLaunchSize(ComputePlaceCount(call)),
+          call,
+          ComputePlaceCount(call),
+          failure_key,
+          failure_buffer
+      );
+    }
+    return ApplyGpuFunctionAndWaitOnFailure(
+        WriteFailureOfParticle,
+        ComputeLaunchSize(call.range_particle_count),
+        call,
+        failure_key,
+        failure_buffer
+    );
+  });
 }
 
 // Waits for the GPU, reads the status record to *record and, when it holds a failure of `pass`, the failure to
@@ -167,16 +136,9 @@ RunOnCallStatus ReadOutcomeOfPass(
     TransferStatusRecord* record,
     TransferFailure* failure
 ) {
-  if (const RunOnCallStatus waited = CheckGpuWork(); waited != RunOnCallStatus::kDone) {
-    return waited;
-  }
-  if (const RunOnCallStatus read = CopyToCpu(record, status_record, 1); read != RunOnCallStatus::kDone) {
-    return read;
-  }
-  if (record->failure_key == kNoFailureKey) {
-    return RunOnCallStatus::kDone;
-  }
-  return ReadFailureOfKey(call, pass, record->failure_key, failure);
+  return ReadStatusRecordAndFailure(status_record, record, [&](std::uint64_t failure_key) {
+    return ReadFailureOfKey(call, pass, failure_key, failure);
+  });
 }
 
 }  // namespace

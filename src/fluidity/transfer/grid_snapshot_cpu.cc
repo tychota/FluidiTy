@@ -21,6 +21,7 @@
 #include "fluidity/transfer/transfer_buffers.h"
 #include "fluidity/transfer/transfer_error.h"
 #include "fluidity/transfer/transfer_settings.h"
+#include "fluidity/transfer/transfer_stage_checks.h"
 
 #if defined(FLUIDITY_HAS_GPU)
 #include "fluidity/base/buffer.h"
@@ -30,25 +31,6 @@
 
 namespace fluidity::transfer {
 namespace {
-
-// For this file only: a bad-input failure with `magnitude` and no particle or face.
-TransferFailure BuildBadInput(double magnitude) {
-  return {.error = TransferError::kBadInput, .magnitude = magnitude};
-}
-
-// For this file only: checks that `values` is bound to the grid of the call, by version and by block count.
-template <typename Values>
-std::expected<void, TransferFailure> CheckBoundToGrid(const grid::StaggeredGrid& staggered_grid, const Values& values) {
-  const std::expected<void, grid::GridFailure> version_checked =
-      grid::CheckGridVersion(staggered_grid, values.grid_version());
-  if (!version_checked.has_value()) {
-    return std::unexpected(ToTransferFailure(version_checked.error()));
-  }
-  if (values.block_count() != staggered_grid.counts().cell_blocks) {
-    return std::unexpected(TransferFailure{.error = TransferError::kWrongGridVersion});
-  }
-  return {};
-}
 
 // For this file only: what one stage reads and writes beside SaveGridInputs and the snapshot.
 struct StageCall {

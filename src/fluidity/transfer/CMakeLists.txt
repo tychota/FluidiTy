@@ -31,6 +31,8 @@ fluidity_add_headers(
   transfer_error.h
   transfer_message.h
   transfer_settings.h
+  transfer_stage_checks.h
+  transfer_stage_gpu.cuh
   transfer_status_record.h
   velocity_fit.h
 )
