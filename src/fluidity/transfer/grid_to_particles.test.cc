@@ -1276,6 +1276,10 @@ bool ComputeIsOnUnsolvedPlane(Vec3 face_position, Axis axis) {
   return axis == Axis::kX && std::abs(face_position.x - 0.6) < 1e-9;
 }
 
+bool ComputeIsEveryFaceSolved(Vec3 /*face_position*/, Axis /*axis*/) {
+  return true;
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(GridToParticles, ParticleInSolvedCell_ReadsSolvedFacesOnly) {
   const Vec3 position = {.x = 0.534, .y = 0.571, .z = 0.547};
@@ -1308,6 +1312,50 @@ TEST(GridToParticles, ParticleInSolvedCell_ReadsSolvedFacesOnly) {
   ASSERT_TRUE(unsolved_result.has_value());
   const GridAtParticle unsolved = ReadGridAtParticlesById(scene->field, 1)[0];
   EXPECT_GT(std::abs(unsolved.grid_velocity_at_particle.x - expected_velocity.x), 1e6);
+}
+
+// A save after pressure that no solve wrote clears the solved-only entries an earlier save of the same arrays wrote, so
+// a call given the solved cells cannot read them.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(GridToParticles, SavedAgainWithNoSolve_LeavesNoStaleSolvedEntry) {
+  const Vec3 position = {.x = 0.534, .y = 0.571, .z = 0.547};
+  const std::array<ParticleSpec, 1> specs = {BuildReasonSpec(position, kFlagsWithOwnMotion, {})};
+  const std::array<Vec3, 1> solved_cells = {position};
+  auto scene = BuildSolvedScene(specs, ComputeLinearField, ComputeLinearField, ComputeIsEveryFaceSolved, solved_cells);
+  ASSERT_TRUE(scene.has_value());
+  ASSERT_TRUE(ApplyStageToSolvedScene(*scene, true).has_value());
+  const grid::GridTables tables = scene->field.test_grid->grid.tables(RunOn::kCpu);
+  const std::vector<WeightedFace> faces = FindPositiveWeightFaces(tables, position, Axis::kX);
+  ASSERT_FALSE(faces.empty());
+  const std::vector<FilledVelocitiesAtFace> written_by_solve =
+      ReadAllFaces(scene->after_arrays.after_pressure.filled_from_solved);
+  EXPECT_NE(written_by_solve[faces.front().place].at_side[0].kind, FillKind::kNoSolvedSource);
+
+  // The same arrays saved again over every block, with no solve.
+  const SaveGridInputs inputs = {
+      .grid = scene->field.test_grid->grid,
+      .blocks = scene->field.test_grid->grid.all_blocks(),
+      .material_is_counted = scene->field.material_is_counted,
+      .grid_from_particles = scene->field.face_values.grid_from_particles,
+      .solids = scene->field.scene_arrays.solids_at_end,
+  };
+  ASSERT_TRUE(SaveGridAfterPressure(
+                  inputs,
+                  scene->field.velocity_after_pressure,
+                  nullptr,
+                  scene->after_arrays.after_pressure,
+                  scene->after_arrays.transfer_buffers
+  )
+                  .has_value());
+
+  const std::vector<FilledVelocitiesAtFace> cleared =
+      ReadAllFaces(scene->after_arrays.after_pressure.filled_from_solved);
+  EXPECT_EQ(cleared[faces.front().place].at_side[0].kind, FillKind::kNoSolvedSource);
+  EXPECT_EQ(cleared[faces.front().place].at_side[0].velocity, 0.0);
+  const std::expected<GridToParticlesResult, TransferFailure> result = ApplyStageToSolvedScene(*scene, true);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, TransferError::kFaceCannotBeFilled);
+  EXPECT_EQ(result.error().particle_id, 1U);
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.

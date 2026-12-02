@@ -69,7 +69,8 @@ struct GridSnapshot {
   grid::FaceValues<FilledVelocitiesAtFace> filled;
   // After pressure only: the same, filled from solved source faces only, for every face and every side in
   // sides_reaching. An empty grid value (room 0, always on the CPU, null data) before the forces, and after pressure
-  // when no solve wrote this set's faces.
+  // when no solve wrote this set's faces and the caller wants none. With room and no solve, every entry of a side
+  // reaching a face is kNoSolvedSource.
   grid::FaceValues<FilledVelocitiesAtFace> filled_from_solved;
   MaterialSetKey material_set{};
   grid::GridVersion grid_version{.value = 0};
@@ -158,7 +159,9 @@ SaveGridBeforeForces(const SaveGridInputs& inputs, GridSnapshot& before_forces, 
 //   kNoSolvedSource and velocity 0, which is not a failure. Entries past the sides, and places that hold no face piece,
 //   are the empty value. Places that hold no face piece get velocity 0, kNoValue, is_source 0, the empty side and
 //   outside_solid 1. The entries of `filled` and `filled_from_solved` for blocks outside `inputs.blocks` are not
-//   written. With `was_solved` null, `filled_from_solved` is not touched.
+//   written. With `was_solved` null and room in `filled_from_solved`, the entry of each side that reaches a face of
+//   `inputs.blocks` is {side, 0, kNoSolvedSource}, so no entry keeps an earlier try's value and a particle in a solved
+//   cell that reads one fails (GridToParticles, kFaceCannotBeFilled).
 // Processors: as SaveGridBeforeForces. On the GPU, steps 3 and 4 are one launch, in which each thread runs both for its
 //   own side of its own face.
 // Order of failures: by step, then in steps 3 and 4 by face place index, then side, `filled` before

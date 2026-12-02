@@ -68,8 +68,8 @@ struct SnapshotFaceValues {
   const std::uint8_t* was_solved = nullptr;
 };
 
-// The arrays of the snapshot one stage writes, indexed by face place index. filled_from_solved is null when the stage
-// writes none.
+// The arrays of the snapshot one stage writes, indexed by face place index. filled_from_solved is null when the
+// snapshot has no room for one.
 struct SnapshotOutputs {
   double* velocity = nullptr;
   FaceValueKind* value_kind = nullptr;
@@ -166,12 +166,14 @@ ComputeFillFailureKey(const GridSnapshotCall& call, std::uint64_t item_in_range)
 
 // The fill pass for one item: for the place and the side that `item_in_range` names (item 0 is side 0 of the first
 // place of the first block of call.blocks), writes the side's entry of `filled` and, when
-// call.outputs.filled_from_solved is not null, of `filled_from_solved` to call.outputs. Run it after the copy pass has
-// saved every place.
+// call.outputs.filled_from_solved is not null, of `filled_from_solved` to call.outputs. With no `was_solved` that entry
+// is {side, 0, kNoSolvedSource} for a side that reaches the place, so no entry keeps an earlier try's value. Run it
+// after the copy pass has saved every place.
 //
 // Method: a side number at or past the sides reaching the place, and every item of a place that holds no face piece,
 //   writes the empty entry {{0, kNoPlate}, 0, kNotNeeded}. Else the entry of `filled` is ComputeFilledVelocity, and the
-//   entry of `filled_from_solved` is ComputeFilledVelocityFromSolved. On a failure the item's entries are not written.
+//   entry of `filled_from_solved` is ComputeFilledVelocityFromSolved, or kNoSolvedSource with velocity 0 when
+//   `was_solved` is null. On a failure the item's entries are not written.
 // Returns the failure of the item (kInternalFault with the place's side count as magnitude, for a place that reaches
 // more sides than kMaxSidesAtFace, reported by the item of side 0 and with no entry written by the others; or the
 // error of a fill, kFaceCannotBeFilled, kNotFinite or kInternalFault, with the face and its axis), or an empty failure
@@ -219,6 +221,16 @@ ApplyFillAt(const GridSnapshotCall& call, std::uint64_t item_in_range) noexcept 
   }
   if (call.outputs.filled_from_solved == nullptr) {
     call.outputs.filled[place].at_side[side_entry] = filled_velocity;
+    return TransferFailure{};
+  }
+  if (call.face_values.was_solved == nullptr) {
+    // No solve wrote this try: no entry may keep an earlier try's value, so GridToParticles never reads one.
+    call.outputs.filled[place].at_side[side_entry] = filled_velocity;
+    call.outputs.filled_from_solved[place].at_side[side_entry] = {
+        .side = wanted.side,
+        .velocity = 0.0,
+        .kind = FillKind::kNoSolvedSource,
+    };
     return TransferFailure{};
   }
   const FilledVelocity solved_only_velocity =

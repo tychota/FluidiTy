@@ -105,6 +105,8 @@ CheckArrayVersions(const SaveGridInputs& inputs, const GridSnapshot& snapshot, c
     if (!solved_checked.has_value()) {
       return solved_checked;
     }
+  }
+  if (snapshot.filled_from_solved.max_cell_blocks() != 0) {
     return CheckBoundToGrid(staggered_grid, snapshot.filled_from_solved);
   }
   return {};
@@ -207,9 +209,9 @@ std::expected<RunOn, TransferFailure> CheckProcessors(
   }
   if (call.was_solved != nullptr) {
     array_processors.push_back(call.was_solved->run_on());
-    if (snapshot.filled_from_solved.max_cell_blocks() != 0) {
-      array_processors.push_back(snapshot.filled_from_solved.run_on());
-    }
+  }
+  if (snapshot.filled_from_solved.max_cell_blocks() != 0) {
+    array_processors.push_back(snapshot.filled_from_solved.run_on());
   }
   for (const RunOn array_processor : array_processors) {
     if (array_processor != run_on) {
@@ -224,7 +226,8 @@ std::expected<RunOn, TransferFailure> CheckProcessors(
 
 // For this file only: the call of the per-item steps, on the processor of `inputs.grid`: the arrays are those of the
 // grid, the face values, the solids and the snapshot. `own_velocity` is the velocity the snapshot saves and
-// `was_solved` is null before the forces and when no solve wrote the set's faces.
+// `was_solved` is null before the forces and when no solve wrote the set's faces. The snapshot's filled_from_solved is
+// given whenever it has room, so a null `was_solved` still clears its entries (ApplyFillAt).
 GridSnapshotCall BuildStepsCall(
     const SaveGridInputs& inputs,
     RunOn run_on,
@@ -250,7 +253,7 @@ GridSnapshotCall BuildStepsCall(
           .side = snapshot.side.data(),
           .outside_solid = snapshot.outside_solid.data(),
           .filled = snapshot.filled.data(),
-          .filled_from_solved = was_solved == nullptr ? nullptr : snapshot.filled_from_solved.data(),
+          .filled_from_solved = snapshot.filled_from_solved.data(),
       },
   };
 }
@@ -265,7 +268,7 @@ void ApplyFaceCopiesOnCpu(const GridSnapshotCall& call) {
 }
 
 // For this file only: steps 3 and 4 on the CPU. Gives each side of each face piece of the range its entries of
-// `filled`, and with `was_solved` not null its entries of `filled_from_solved`, in ascending face place order and
+// `filled`, and when it has room its entries of `filled_from_solved`, in ascending face place order and
 // inside a place by side. Reports the first failure in that order, the lowest failure key of the GPU: a face that
 // cannot be filled from every source face (step 3), or a filled value that is not finite (either step).
 std::expected<void, TransferFailure> ApplyFillsOnCpu(const GridSnapshotCall& call) {
