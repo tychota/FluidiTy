@@ -18,6 +18,7 @@
 #include "fluidity/particles/particles_try.h"
 #include "fluidity/transfer/failure_mapping.h"
 #include "fluidity/transfer/grid_at_particle.h"
+#include "fluidity/transfer/grid_from_particles.h"
 #include "fluidity/transfer/grid_snapshot.h"
 #include "fluidity/transfer/grid_to_particles.h"
 #include "fluidity/transfer/grid_to_particles_steps.h"
@@ -105,6 +106,7 @@ std::expected<RunOn, TransferFailure> CheckProcessors(
       array_processors.push_back(snapshot->filled_from_solved.run_on());
     }
   }
+  array_processors.push_back(inputs.grid_from_particles.sides_reaching.run_on());
   if (inputs.cell_was_solved != nullptr) {
     array_processors.push_back(inputs.cell_was_solved->run_on());
   }
@@ -152,7 +154,8 @@ CheckCallInputs(const GridToParticlesInputs& inputs, std::span<Buffer<GridAtPart
   const GridSnapshot& after_pressure = inputs.after_pressure;
   const bool is_time_right =
       before_forces.time == GridTime::kBeforeForces && after_pressure.time == GridTime::kAfterPressure;
-  const bool is_try_valid = before_forces.step_try != 0 && before_forces.step_try == after_pressure.step_try;
+  const bool is_try_valid = before_forces.step_try != 0 && before_forces.step_try == after_pressure.step_try
+      && inputs.grid_from_particles.step_try == before_forces.step_try;
   if (!is_time_right || !is_try_valid) {
     return std::unexpected(TransferFailure{.error = TransferError::kWrongStageOrder});
   }
@@ -166,9 +169,27 @@ CheckCallInputs(const GridToParticlesInputs& inputs, std::span<Buffer<GridAtPart
       );
     }
   }
+  if (inputs.grid_from_particles.material_set != *set_key) {
+    return std::unexpected(
+        TransferFailure{
+            .error = TransferError::kWrongMaterialSet,
+            .magnitude = static_cast<double>(inputs.grid_from_particles.material_set.lowest_material_index),
+        }
+    );
+  }
   const bool is_solved_read = inputs.cell_was_solved != nullptr;
   if (is_solved_read && after_pressure.filled_from_solved.max_cell_blocks() == 0) {
     return std::unexpected(BuildBadInput(-1.0));
+  }
+  const std::expected<void, grid::GridFailure> sides_version_checked =
+      grid::CheckGridVersion(inputs.grid, inputs.grid_from_particles.grid_version);
+  if (!sides_version_checked.has_value()) {
+    return std::unexpected(ToTransferFailure(sides_version_checked.error()));
+  }
+  const std::expected<void, TransferFailure> sides_checked =
+      CheckBoundToGrid(inputs.grid, inputs.grid_from_particles.sides_reaching);
+  if (!sides_checked.has_value()) {
+    return std::unexpected(sides_checked.error());
   }
   const std::expected<void, TransferFailure> before_checked = CheckSnapshotVersions(inputs.grid, before_forces, false);
   if (!before_checked.has_value()) {
@@ -253,6 +274,7 @@ GridToParticlesCall BuildStepsCall(
       .before_forces = ToGridSnapshotOnProcessor(inputs.before_forces),
       .after_pressure = ToGridSnapshotOnProcessor(inputs.after_pressure),
       .cell_was_solved = inputs.cell_was_solved == nullptr ? nullptr : inputs.cell_was_solved->data(),
+      .sides_reaching = inputs.grid_from_particles.sides_reaching.data(),
       .materials = materials.data(),
       .material_count = static_cast<std::uint32_t>(materials.size()),
       .item_count = item_count,

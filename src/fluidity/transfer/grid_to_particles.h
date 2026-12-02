@@ -16,9 +16,9 @@
 // Owns:    GridToParticlesInputs, GridToParticlesResult, GridToParticles
 // Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), CellBlockRange (grid/grid_ids.h), CellValues
 //          (grid/grid_values.h), StaggeredGrid (grid/staggered_grid.h), ParticlesTry (particles/particles_try.h),
-//          GridAtParticle, kGridOnlyReasonCount (transfer/grid_at_particle.h), GridSnapshot
-//          (transfer/grid_snapshot.h), TransferBuffers (transfer/transfer_buffers.h), TransferFailure
-//          (transfer/transfer_error.h)
+//          GridAtParticle, kGridOnlyReasonCount (transfer/grid_at_particle.h), GridFromParticles
+//          (transfer/grid_from_particles.h), GridSnapshot (transfer/grid_snapshot.h), TransferBuffers
+//          (transfer/transfer_buffers.h), TransferFailure (transfer/transfer_error.h)
 // Implementation uses: the per-item steps (transfer/grid_to_particles_steps.h), which the CPU half
 //          (transfer/grid_to_particles_cpu.cc) runs in a loop and the GPU half (transfer/grid_to_particles_gpu.h,
 //          defined in transfer/grid_to_particles_gpu.cu) runs one thread for each item; ComputeGridAtParticle
@@ -45,6 +45,7 @@
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/particles/particles_try.h"
 #include "fluidity/transfer/grid_at_particle.h"
+#include "fluidity/transfer/grid_from_particles.h"
 #include "fluidity/transfer/grid_snapshot.h"
 #include "fluidity/transfer/transfer_buffers.h"
 #include "fluidity/transfer/transfer_error.h"
@@ -64,6 +65,9 @@ struct GridToParticlesInputs {
   std::span<const std::uint8_t> material_is_counted;
   const GridSnapshot& before_forces;  // Saved by SaveGridBeforeForces.
   const GridSnapshot& after_pressure;  // Saved by SaveGridAfterPressure, in the same try.
+  // Written by ParticlesToGrid in the same try as both snapshots. Only sides_reaching is read: the plate sides that
+  // reach each face, which say which entries of the snapshots a particle may read.
+  const GridFromParticles& grid_from_particles;
   // One entry per cell: 1 when the cell was solved. A particle in such a cell reads, after pressure, the entries of
   // `after_pressure.filled_from_solved`. From the solve that wrote this set's faces; null when none did (as
   // was_solved in SaveGridAfterPressure).
@@ -90,19 +94,20 @@ struct GridToParticlesResult {
 //   counts).
 // Order of failures: by step, then by lowest stable particle id. The processor check (kRunOnCallFailed) comes before
 //   step 1. Step 1 checks, in this order: the material mask, the range, the buffers (one for each material), the
-//   time, step try and set of the two snapshots, the room of `filled_from_solved` against `cell_was_solved`, the grid
-//   version and block count of every array, the arrays of each counted material (BuildFieldsToRead), the
-//   grouping (CheckGrouping with limit 0), and the values of the counted particles of `blocks` (CheckParticleInput,
-//   lowest id first). The earlier check wins when two inputs are bad.
+//   time, step try and set of the two snapshots and of `grid_from_particles`, the room of `filled_from_solved` against
+//   `cell_was_solved`, the grid version and block count of every array, the arrays of each counted material
+//   (BuildFieldsToRead), the grouping (CheckGrouping with limit 0), and the values of the counted particles of `blocks`
+//   (CheckParticleInput, lowest id first). The earlier check wins when two inputs are bad.
 // Units: SI, as GridAtParticle.
 // Example: one counted particle with velocity {1, 0, 0} m/s deep inside a size level, no plate, the same field
 //   `{1, 0, 0}` in both snapshots: its entry holds grid_velocity_at_particle {1, 0, 0}, own_motion {0, 0, 0}, reason
 //   kNone, and result.particle_count_by_reason[0] is 1.
-// Requires: `inputs.grid`, both snapshots, `inputs.particles_try`, `grid_at_particles` (each buffer that holds a
-//   record), `transfer_buffers` and `cell_was_solved` are on one processor, the processor of `inputs.grid`; the arrays
-//   of the snapshots and `cell_was_solved` are bound to `inputs.grid`; `particles_try` was built on
-//   the same grid and is the one ParticlesToGrid read; the caller does not change them during the call. In a piece,
-//   the piece holds `blocks` and the border blocks that the particles' reach and the fills need.
+// Requires: `inputs.grid`, both snapshots, `inputs.grid_from_particles`, `inputs.particles_try`, `grid_at_particles`
+//   (each buffer that holds a record), `transfer_buffers` and `cell_was_solved` are on one processor, the processor of
+//   `inputs.grid`; the arrays of the snapshots, `inputs.grid_from_particles.sides_reaching` and `cell_was_solved` are
+//   bound to `inputs.grid`; `particles_try` was built on the same grid and is the one ParticlesToGrid read; the caller
+//   does not change them during the call. In a piece, the piece holds `blocks` and the border blocks that the
+//   particles' reach and the fills need.
 // Fails: kBadInput            material_is_counted is not one entry of 0 or 1 for each material with at least one 1
 //                             (magnitude = the material index at fault or the length), `blocks` reaches past the
 //                             grid's blocks, `grid_at_particles` has fewer buffers than materials, a buffer of a
@@ -110,16 +115,17 @@ struct GridToParticlesResult {
 //                             material index), `cell_was_solved` is not null and `after_pressure` was built without
 //                             filled_from_solved, or a counted particle has a position, velocity, fitted change or
 //                             mass that is not usable (the lowest id, the value in magnitude)
-//        kWrongStageOrder     a snapshot has step_try 0, the two snapshots are of different tries, or one has the
-//                             wrong time
-//        kWrongMaterialSet    a snapshot was written for another set than the mask
+//        kWrongStageOrder     a snapshot has step_try 0, the two snapshots are of different tries, one has the
+//                             wrong time, or `grid_from_particles` is of another try than the snapshots
+//        kWrongMaterialSet    a snapshot or `grid_from_particles` was written for another set than the mask
 //        kWrongGridVersion    an input array is bound to another grid version or block count
 //        kParticlesNotGrouped the grouping is stale or a particle moved since it was grouped
 //        kFaceCannotBeFilled  a particle in a solved cell reads a face whose solved-only entry is kNoSolvedSource (the
 //                             lowest particle id, the face)
-//        kInternalFault       a nearby face has no entry for the particle's side, or the grid or the particles module
-//                             reported a fault no input causes, or the id of a failing particle is at or above 2^56,
-//                             which no failure key holds
+//        kInternalFault       a nearby face has none of its sides_reaching equal to the particle's side (a particle
+//                             with no plate included: an empty entry never matches), or the grid or the particles
+//                             module reported a fault no input causes, or the id of a failing particle is at or above
+//                             2^56, which no failure key holds
 //        kNotFinite           a result is not finite (the lowest particle id)
 //        kRunOnCallFailed     an array is on another processor than `inputs.grid`, that processor cannot run
 //                             (CheckCanRunOn), a GPU launch or copy failed, or a failure mapped from the grid or

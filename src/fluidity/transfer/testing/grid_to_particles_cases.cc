@@ -331,6 +331,7 @@ StageScene ToStageScene(FieldScene&& field) {
   scene.test_grid = std::move(field.test_grid);
   scene.scene_particles = std::make_unique<SceneParticles>(std::move(field.scene_particles));
   scene.scene_arrays = std::make_unique<SceneArrays>(std::move(field.scene_arrays));
+  scene.face_values = std::make_unique<GridFromParticlesWithMemory>(std::move(field.face_values));
   scene.material_is_counted = field.material_is_counted;
   scene.grid_at_particles = std::move(field.grid_at_particles);
   return scene;
@@ -1188,6 +1189,14 @@ std::expected<StageScene, TransferFailure> BuildStageSceneOnGpu(const StageScene
       !copied.has_value()) {
     return std::unexpected(copied.error());
   }
+  GridFromParticles& gpu_face_values = scene.scene_arrays->grid_from_particles;
+  if (const auto copied = CopyAllFaces(cpu_scene.grid_from_particles().sides_reaching, gpu_face_values.sides_reaching);
+      !copied.has_value()) {
+    return std::unexpected(copied.error());
+  }
+  gpu_face_values.material_set = cpu_scene.grid_from_particles().material_set;
+  gpu_face_values.grid_version = staggered_grid.version();
+  gpu_face_values.step_try = cpu_scene.grid_from_particles().step_try;
   if (cpu_scene.solved_arrays != nullptr) {
     auto solved_arrays = BuildSceneArrays(RunOn::kGpu, particles_of_scene, staggered_grid, 1, FilledFromSolved::kKept);
     if (!solved_arrays.has_value()) {
@@ -1253,6 +1262,7 @@ ApplyGridToParticlesToStageScene(StageScene& scene, grid::CellBlockRange blocks)
       .before_forces = scene.scene_arrays->before_forces,
       .after_pressure =
           scene.solved_arrays != nullptr ? scene.solved_arrays->after_pressure : scene.scene_arrays->after_pressure,
+      .grid_from_particles = scene.grid_from_particles(),
       .cell_was_solved = scene.has_solved_cells && scene.is_solved_cells_read ? &scene.cell_was_solved : nullptr,
   };
   return GridToParticles(inputs, scene.grid_at_particles, scene.scene_arrays->transfer_buffers);

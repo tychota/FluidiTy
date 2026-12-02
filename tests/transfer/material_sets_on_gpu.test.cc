@@ -336,6 +336,7 @@ std::expected<void, TransferFailure> ApplyGridToParticlesOfSet(const ChainScene&
       .material_is_counted = set_run.material_is_counted,
       .before_forces = set_run.arrays.before_forces,
       .after_pressure = set_run.arrays.after_pressure,
+      .grid_from_particles = set_run.arrays.grid_from_particles,
       .cell_was_solved = nullptr,
   };
   const auto result = GridToParticles(inputs, set_run.grid_at_particles, scene.shared_transfer_buffers());

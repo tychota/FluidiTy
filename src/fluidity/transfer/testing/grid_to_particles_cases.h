@@ -57,6 +57,8 @@ struct StageScene {
   std::unique_ptr<SceneArrays> scene_arrays;
   // The snapshot after pressure that keeps filled_from_solved, for a scene with solved cells.
   std::unique_ptr<SceneArrays> solved_arrays;
+  // The face values the snapshots were saved from, for a scene built from a field scene; else scene_arrays holds them.
+  std::unique_ptr<GridFromParticlesWithMemory> face_values;
   std::unique_ptr<RunMemory> cell_memory;
   grid::CellValues<std::uint8_t> cell_was_solved;  // Bound only in a scene with solved cells.
   bool has_solved_cells = false;
@@ -72,6 +74,10 @@ struct StageScene {
   // The grid whose tables the CPU can read: the scene's own on the CPU, else its twin.
   [[nodiscard]] const grid::StaggeredGrid& grid_on_cpu() const {
     return cpu_grid != nullptr ? cpu_grid->grid : test_grid->grid;
+  }
+  // The face values the call reads the sides of.
+  [[nodiscard]] const GridFromParticles& grid_from_particles() const {
+    return face_values != nullptr ? face_values->grid_from_particles : scene_arrays->grid_from_particles;
   }
   // The snapshot after pressure that the call reads.
   [[nodiscard]] const GridSnapshot& after_pressure() const {

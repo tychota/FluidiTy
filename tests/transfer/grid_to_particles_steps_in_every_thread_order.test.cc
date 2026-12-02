@@ -86,6 +86,7 @@ BuildReplayCall(StageScene& scene, grid::CellBlockRange blocks, std::vector<Coun
       .before_forces = ToGridSnapshotOnProcessor(scene.scene_arrays->before_forces),
       .after_pressure = ToGridSnapshotOnProcessor(scene.after_pressure()),
       .cell_was_solved = scene.has_solved_cells && scene.is_solved_cells_read ? scene.cell_was_solved.data() : nullptr,
+      .sides_reaching = scene.grid_from_particles().sides_reaching.data(),
       .materials = materials.data(),
       .material_count = static_cast<std::uint32_t>(materials.size()),
       .item_count = item_count,

@@ -529,6 +529,7 @@ TEST(ComputeGridAtParticle, PositionOutsideGrid_IsInternalFault) {
       before_arrays,
       after_arrays,
       nullptr,
+      scene->face_values.grid_from_particles.sides_reaching.data(),
       outside,
       no_plate,
       no_velocity,
@@ -1266,6 +1267,7 @@ ApplyStageToSolvedScene(SolvedScene& scene, bool is_solved_cells_read) {
       .material_is_counted = scene.field.material_is_counted,
       .before_forces = scene.field.scene_arrays.before_forces,
       .after_pressure = scene.after_arrays.after_pressure,
+      .grid_from_particles = scene.field.face_values.grid_from_particles,
       .cell_was_solved = is_solved_cells_read ? &scene.cell_was_solved : nullptr,
   };
   return GridToParticles(inputs, scene.field.grid_at_particles, scene.after_arrays.transfer_buffers);
@@ -1312,6 +1314,54 @@ TEST(GridToParticles, ParticleInSolvedCell_ReadsSolvedFacesOnly) {
   ASSERT_TRUE(unsolved_result.has_value());
   const GridAtParticle unsolved = ReadGridAtParticlesById(scene->field, 1)[0];
   EXPECT_GT(std::abs(unsolved.grid_velocity_at_particle.x - expected_velocity.x), 1e6);
+}
+
+// A particle with no plate matches a side only among the recorded sides of a face: the empty entry past them, which
+// holds {0, kNoPlate}, never matches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ComputeGridAtParticle, NoPlateParticleAtFaceWithoutItsSide_IsInternalFault) {
+  const FieldCase field_case = BuildFieldCases()[0];
+  auto scene = BuildCaseScene(field_case, ComputeLinearFieldVector(field_case.position), ComputeLinearField);
+  ASSERT_TRUE(scene.has_value());
+  const grid::GridTables tables = scene->test_grid->grid.tables(RunOn::kCpu);
+  const GridSnapshotOnProcessor before_arrays = ToGridSnapshotOnProcessor(scene->scene_arrays.before_forces);
+  const GridSnapshotOnProcessor after_arrays = ToGridSnapshotOnProcessor(scene->scene_arrays.after_pressure);
+  std::vector<SidesAtFace> recorded_sides = ReadAllFaces(scene->face_values.grid_from_particles.sides_reaching);
+  const contact::PlateSide no_plate = {};
+  const auto run_with_recorded_sides = [&] {
+    TransferError error = TransferError::kNone;
+    static_cast<void>(ComputeGridAtParticle(
+        tables,
+        before_arrays,
+        after_arrays,
+        nullptr,
+        recorded_sides.data(),
+        field_case.position,
+        no_plate,
+        ComputeLinearFieldVector(field_case.position),
+        particles::kHasOwnMotion,
+        &error
+    ));
+    return error;
+  };
+
+  // As built, every face the particle reads records the side {0, kNoPlate}: it reads them.
+  EXPECT_EQ(run_with_recorded_sides(), TransferError::kNone);
+
+  // Every face records a plate side only: the particle has no entry among them.
+  const contact::PlateSide plate_side = {.plate_id = 7, .side = contact::SolidSide::kAgainstNormal};
+  for (SidesAtFace& recorded : recorded_sides) {
+    recorded.side[0] = plate_side;
+    recorded.side[1] = {};
+    recorded.count = 1;
+  }
+  EXPECT_EQ(run_with_recorded_sides(), TransferError::kInternalFault);
+
+  // Every face records no side: the empty entries {0, kNoPlate} hold no match either.
+  for (SidesAtFace& recorded : recorded_sides) {
+    recorded.count = 0;
+  }
+  EXPECT_EQ(run_with_recorded_sides(), TransferError::kInternalFault);
 }
 
 // A save after pressure that no solve wrote clears the solved-only entries an earlier save of the same arrays wrote, so
@@ -1542,6 +1592,7 @@ TEST(GridToParticles, SetMask_WritesOnlyCountedMaterials) {
       .material_is_counted = scene->material_is_counted,
       .before_forces = arrays.before_forces,
       .after_pressure = arrays.after_pressure,
+      .grid_from_particles = arrays.grid_from_particles,
       .cell_was_solved = nullptr,
   };
 

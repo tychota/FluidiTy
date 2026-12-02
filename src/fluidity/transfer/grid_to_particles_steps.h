@@ -25,8 +25,8 @@
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), PlateSide (contact/solid_shapes.h), kNoIndex, FacePlaceIndex
 //          (grid/grid_ids.h), GridTables, ToAxis (grid/grid_tables.h), ParticleFields (particles/particle_fields.h),
 //          GridAtParticle, GridOnlyReason, ComputeGridAtParticle (transfer/grid_at_particle.h),
-//          GridSnapshotOnProcessor (transfer/on_processor_views.h), CheckParticleInput
-//          (transfer/particle_input_check.h), kPassCheckInput, ToTransferFailureKey
+//          SidesAtFace (transfer/face_value_types.h), GridSnapshotOnProcessor (transfer/on_processor_views.h),
+//          CheckParticleInput (transfer/particle_input_check.h), kPassCheckInput, ToTransferFailureKey
 //          (transfer/particles_to_grid_steps.h), TransferError, TransferFailure (transfer/transfer_error.h)
 // Used by: the CPU half of GridToParticles (transfer/grid_to_particles_cpu.cc), its GPU half
 //          (transfer/grid_to_particles_gpu.cu) and the tests of the steps in every thread order
@@ -42,6 +42,7 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/particles/particle_fields.h"
+#include "fluidity/transfer/face_value_types.h"
 #include "fluidity/transfer/grid_at_particle.h"
 #include "fluidity/transfer/on_processor_views.h"
 #include "fluidity/transfer/particle_input_check.h"
@@ -69,6 +70,8 @@ struct GridToParticlesCall {
   GridSnapshotOnProcessor before_forces{};
   GridSnapshotOnProcessor after_pressure{};
   const std::uint8_t* cell_was_solved = nullptr;  // Null when no solve wrote the set's faces.
+  // The sides reaching each face place, from the try both snapshots were saved from.
+  const SidesAtFace* sides_reaching = nullptr;
   const CountedMaterialParticles* materials = nullptr;  // One entry for each counted material, ascending.
   std::uint32_t material_count = 0;
   std::uint64_t item_count = 0;  // The particles of the range of all counted materials.
@@ -144,6 +147,7 @@ ApplyGridAtParticleAt(const GridToParticlesCall& call, std::uint64_t item, GridO
       call.before_forces,
       call.after_pressure,
       call.cell_was_solved,
+      call.sides_reaching,
       fields.position[particle],
       particle_side,
       fields.velocity.for_next_step[particle],

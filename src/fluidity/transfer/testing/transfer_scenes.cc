@@ -2257,6 +2257,7 @@ ApplyGridToParticlesToScene(FieldScene& scene, grid::CellBlockRange blocks) {
       .material_is_counted = scene.material_is_counted,
       .before_forces = scene.scene_arrays.before_forces,
       .after_pressure = scene.scene_arrays.after_pressure,
+      .grid_from_particles = scene.face_values.grid_from_particles,
       .cell_was_solved = nullptr,
   };
   return GridToParticles(inputs, scene.grid_at_particles, scene.scene_arrays.transfer_buffers);

@@ -17,10 +17,10 @@
 //          (base/mat3.h), math::IsFinite (base/scalar_math.h), PlateSide (contact/solid_shapes.h), GridError
 //          (grid/grid_error.h), FacePlaceIndex (grid/grid_ids.h), GridTables (grid/grid_tables.h), FindNearbyFaces,
 //          ToMaskOfAll, ComputeNearbyFaceWeights, ComputeFaceWeight, NearbyFaceFit (grid/nearby_face_weights.h),
-//          FillKind, FaceValueKind, FilledVelocity, FilledVelocitiesAtFace (transfer/face_value_types.h),
+//          FillKind, FaceValueKind, SidesAtFace, FilledVelocity, FilledVelocitiesAtFace (transfer/face_value_types.h),
 //          ComputeIsSourceOnSide (transfer/fill_face.h), GridSnapshotOnProcessor (transfer/on_processor_views.h),
-//          TransferError (transfer/transfer_error.h), ApplySpreadInverse (transfer/velocity_fit.h), kHasOwnMotion
-//          (particles/particle_fields.h)
+//          kMaxSidesAtFace (transfer/transfer_settings.h), TransferError (transfer/transfer_error.h),
+//          ApplySpreadInverse (transfer/velocity_fit.h), kHasOwnMotion (particles/particle_fields.h)
 // Used by: the grid-to-particle stage and the mixing of particle velocity (transfer/)
 // Read:    docs/method-paper/fluidity-method.typ <sec-transfer>
 
@@ -43,6 +43,7 @@
 #include "fluidity/transfer/fill_face.h"
 #include "fluidity/transfer/on_processor_views.h"
 #include "fluidity/transfer/transfer_error.h"
+#include "fluidity/transfer/transfer_settings.h"
 #include "fluidity/transfer/velocity_fit.h"
 
 namespace fluidity::transfer {
@@ -89,37 +90,49 @@ enum class SnapshotEntries : std::uint8_t {
 
 // Gives the value a particle on `particle_side` reads at the face `place` of `snapshot`.
 //
-// Method: with kFromAllSources, a face that is a source face of the side is read directly from `velocity`, which is
-//   valid in every block, else from the entry of `filled` for the side. With kFromSolvedSources the entry of
-//   `filled_from_solved` for the side is always read: it holds the face's own velocity for a solved source face. An
-//   entry is found by its side, scanning from the first, so an entry past the sides that reach the face is found only
-//   by a particle with no plate side.
+// Method: the particle's side is looked up first among the face's recorded sides, `recorded_sides.side[0 .. count)`;
+//   an empty entry past `count` never matches, not even for a particle with no plate side. Then, with kFromAllSources,
+//   a face that is a source face of the side is read directly from `velocity`, which is valid in every block, else
+//   from the entry of `filled` of the side's number. With kFromSolvedSources the entry of `filled_from_solved` of the
+//   side's number is always read: it holds the face's own velocity for a solved source face. The entry of side number
+//   i is the one for `recorded_sides.side[i]`.
+// Requires: `recorded_sides` is the face's sides_reaching, from the try both snapshots were saved from.
 // Fails: *error is kNone on success.
 //        kFaceCannotBeFilled  kFromSolvedSources and the entry is kNoSolvedSource
-//        kInternalFault       the face has no entry for the side: the snapshot was not made from this particle
+//        kInternalFault       the face has no recorded side equal to the particle's: the snapshot was not made from
+//                             this particle
 FLUIDITY_CPU_AND_GPU inline FaceRead ReadFaceValue(
     const GridSnapshotOnProcessor& snapshot,
     SnapshotEntries entries_to_read,
     std::uint32_t place,
     contact::PlateSide particle_side,
+    const SidesAtFace& recorded_sides,
     TransferError* error
 ) noexcept {
   *error = TransferError::kNone;
+  int side_number = -1;
+  const int recorded_count = recorded_sides.count;
+  const int checked_count = recorded_count < kMaxSidesAtFace ? recorded_count : kMaxSidesAtFace;
+  for (int side_entry = 0; side_entry < checked_count; ++side_entry) {
+    if (recorded_sides.side[side_entry] == particle_side) {
+      side_number = side_entry;
+      break;
+    }
+  }
+  if (side_number < 0) {
+    *error = TransferError::kInternalFault;
+    return {.velocity = 0.0, .kind = FillKind::kNotNeeded};
+  }
   const bool is_all_sources = entries_to_read == SnapshotEntries::kFromAllSources;
   if (is_all_sources && ComputeIsSourceOnSide(snapshot, nullptr, particle_side, place)) {
     return {.velocity = snapshot.velocity[place], .kind = FillKind::kNotNeeded};
   }
   const FilledVelocitiesAtFace* entries = is_all_sources ? snapshot.filled : snapshot.filled_from_solved;
-  for (const FilledVelocity& entry : entries[place].at_side) {
-    if (entry.side == particle_side) {
-      if (!is_all_sources && entry.kind == FillKind::kNoSolvedSource) {
-        *error = TransferError::kFaceCannotBeFilled;
-      }
-      return {.velocity = entry.velocity, .kind = entry.kind};
-    }
+  const FilledVelocity& entry = entries[place].at_side[side_number];
+  if (!is_all_sources && entry.kind == FillKind::kNoSolvedSource) {
+    *error = TransferError::kFaceCannotBeFilled;
   }
-  *error = TransferError::kInternalFault;
-  return {.velocity = 0.0, .kind = FillKind::kNotNeeded};
+  return {.velocity = entry.velocity, .kind = entry.kind};
 }
 
 // Sets one entry of `vector`: 0 is x, 1 is y, 2 is z.
@@ -155,13 +168,15 @@ FLUIDITY_CPU_AND_GPU inline void ApplyAxisValue(Vec3& vector, int axis_number, d
 //   a + B x_p gets grid_velocity_at_particle = a + B x_p, own_motion 0, fitted and exact change B, reason kNone.
 // Requires: `tables`, both snapshots and `cell_was_solved` (when not null) belong to one grid version and one
 //   processor; `cell_was_solved` has one entry per cell place and is null only when no solve wrote the set;
-//   `after_pressure.filled_from_solved` is not null when `cell_was_solved` is not null; `error` is not null;
-//   `failing_face` is null or valid.
+//   `after_pressure.filled_from_solved` is not null when `cell_was_solved` is not null; `sides_reaching` has one entry
+//   per face place, the sides of the try that both snapshots were saved from; `error` is not null; `failing_face` is
+//   null or valid.
 // Fails: *error is kNone on success.
 //        kFaceCannotBeFilled  a particle in a solved cell reads a face whose solved-only entry is kNoSolvedSource
 //                             (*failing_face is that face)
-//        kInternalFault       the position is outside every active cell, or a nearby face has no entry for the
-//                             particle's side in a snapshot (*failing_face is that face)
+//        kInternalFault       the position is outside every active cell, or a nearby face has none of its recorded
+//                             sides (`sides_reaching`) equal to the particle's side, a particle with no plate
+//                             included (*failing_face is that face)
 //        kNotFinite           a result is not finite
 //        On failure the returned record means nothing.
 // Read: docs/method-paper/fluidity-method.typ <sec-grid-to-particles>, <proc-grid-to-particles>, <eq-fit>,
@@ -173,6 +188,7 @@ FLUIDITY_CPU_AND_GPU inline GridAtParticle ComputeGridAtParticle(
     const GridSnapshotOnProcessor& before_forces,
     const GridSnapshotOnProcessor& after_pressure,
     const std::uint8_t* cell_was_solved,
+    const SidesAtFace* sides_reaching,
     Vec3 position,
     contact::PlateSide particle_side,
     Vec3 velocity,
@@ -220,17 +236,19 @@ FLUIDITY_CPU_AND_GPU inline GridAtParticle ComputeGridAtParticle(
         continue;
       }
       const std::uint32_t place = face_list.faces[face_number].value;
+      const SidesAtFace& recorded_sides = sides_reaching[place];
       TransferError read_error = TransferError::kNone;
       const detail::FaceRead read_before = detail::ReadFaceValue(
           before_forces,
           detail::SnapshotEntries::kFromAllSources,
           place,
           particle_side,
+          recorded_sides,
           &read_error
       );
       if (read_error == TransferError::kNone) {
         const detail::FaceRead read_after =
-            detail::ReadFaceValue(after_pressure, entries_after, place, particle_side, &read_error);
+            detail::ReadFaceValue(after_pressure, entries_after, place, particle_side, recorded_sides, &read_error);
         mean_after += face_weight.weight * read_after.velocity;
         has_filled_without_fit_after = has_filled_without_fit_after || read_after.kind == FillKind::kNearestSource
             || read_after.kind == FillKind::kSolidVelocity;
@@ -261,16 +279,18 @@ FLUIDITY_CPU_AND_GPU inline GridAtParticle ComputeGridAtParticle(
         continue;
       }
       const std::uint32_t place = face_list.faces[face_number].value;
+      const SidesAtFace& recorded_sides = sides_reaching[place];
       TransferError read_error = TransferError::kNone;
       const detail::FaceRead read_before = detail::ReadFaceValue(
           before_forces,
           detail::SnapshotEntries::kFromAllSources,
           place,
           particle_side,
+          recorded_sides,
           &read_error
       );
       const detail::FaceRead read_after =
-          detail::ReadFaceValue(after_pressure, entries_after, place, particle_side, &read_error);
+          detail::ReadFaceValue(after_pressure, entries_after, place, particle_side, recorded_sides, &read_error);
       const double centred_before = read_before.velocity - mean_before;
       const double centred_after = read_after.velocity - mean_after;
       moment_before = moment_before + ((face_weight.weight * centred_before) * face_weight.offset_from_mean);
