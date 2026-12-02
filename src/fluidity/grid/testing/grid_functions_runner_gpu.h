@@ -58,8 +58,9 @@
 //
 // Reached by FindCellsNearFaceOf, through FindCellsNearFace (cell_surroundings.gpu.test.cc): ApplyCellNearFaceInsert
 //
-// Reached by FindFaceSearchWalk, through BuildFaceSearch and FindNextFace (cell_surroundings.gpu.test.cc):
-//   ApplyFaceSearchBlockInsert, ComputeClampedFaceSearchRadius, ComputeIsCoordInRange,
+// Reached by FindFaceSearchWalk, through BuildFaceSearch, BuildFaceSearchAroundPoint and FindNextFace
+//   (cell_surroundings.gpu.test.cc): ApplyFaceSearchBlockInsert, ApplyFaceSearchBlocksAround,
+//   ComputeBlockCoordOfQuarterWidths, ComputeClampedFaceSearchRadius, ComputeIsCoordInRange, FindFaceSearchStart,
 //   ComputeIsWithinQuarterRadius, FindBlockAtCoord
 //
 // Reached by ComputeFormulaResult, through ComputeCellWidthsBySizeLevel

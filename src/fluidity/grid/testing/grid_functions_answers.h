@@ -204,8 +204,11 @@ FLUIDITY_CPU_AND_GPU inline CellsNearFace FindCellsNearFaceOf(const GridTables& 
 
 // The query of a face search: its start and its radius.
 struct FaceSearchQuery {
-  FacePlaceIndex face;  // The start.
-  double radius_in_cell_widths;  // Widths of a cell of the start's size level, as BuildFaceSearch says.
+  FacePlaceIndex face{};  // The start.
+  double radius_in_cell_widths = 0;  // Widths of a cell of the start's size level, as BuildFaceSearch says.
+  // True: search with BuildFaceSearchAroundPoint around the start's own centre and size level, for the start's axis,
+  // instead of BuildFaceSearch. The walk is then the same as for BuildFaceSearch.
+  bool is_around_own_centre = false;
 };
 
 // The most face places a walk keeps.
@@ -220,10 +223,22 @@ struct FaceSearchWalk {
 };
 static_assert(sizeof(FaceSearchWalk) == 4100, "one 32-bit count and 1,024 32-bit indexes, with no padding");
 
-// Answers one face search query: builds the search, then calls FindNextFace until it gives kNoIndex.
+// Answers one face search query: builds the search (a start with no face piece in the tables gives BuildFaceSearch's),
+// then calls FindNextFace until it gives kNoIndex.
 FLUIDITY_CPU_AND_GPU inline FaceSearchWalk FindFaceSearchWalk(const GridTables& tables, const FaceSearchQuery& query) {
   FaceSearchWalk walk{};
   FaceSearch search = BuildFaceSearch(tables, query.face, query.radius_in_cell_widths);
+  const bool is_start_in_tables = ToCellBlockIndex(query.face).value < tables.block_count;
+  if (query.is_around_own_centre && is_start_in_tables) {
+    const auto size_level = static_cast<int>(ToSizeLevel(tables, ToCellBlockIndex(query.face)));
+    search = BuildFaceSearchAroundPoint(
+        tables,
+        ToAxis(query.face),
+        ComputeFaceCenterInQuarterWidths(tables, query.face, size_level),
+        size_level,
+        query.radius_in_cell_widths
+    );
+  }
   for (FacePlaceIndex face = FindNextFace(tables, &search); face.value != kNoIndex;
        face = FindNextFace(tables, &search)) {
     if (walk.faces_found < kMaxFaceSearchWalkFaces) {

@@ -136,6 +136,15 @@ inline constexpr double kMaxFaceSearchRadius = 4.0;
 // and 8 smaller positions under each of the first 27, 27 + 27 + 216.
 inline constexpr int kMaxFaceSearchBlocks = 270;
 
+// A point in quarter widths of a size level, from the frame's origin: the centre of a start face piece, or the given
+// centre of a search around a point. Also used by
+// FindNearbyFacesWithRoom (grid/nearby_face_weights.h) and by transfer's fills (transfer/fill_face.h).
+struct QuarterWidthPoint {
+  std::int64_t x;
+  std::int64_t y;
+  std::int64_t z;
+};
+
 // A walk over the face pieces near one face piece, made by BuildFaceSearch and moved on by FindNextFace. It stores no
 // list of face pieces, only where the walk is. A default-made value is a search of no block, from face kNoIndex.
 struct FaceSearch {
@@ -146,6 +155,14 @@ struct FaceSearch {
   }
 
   FacePlaceIndex face = {.value = kNoIndex};  // The face piece the search starts from: the start.
+  // False for a search from a face piece (BuildFaceSearch): the walk reads the axis, size level and centre from `face`.
+  // True for a search around a point (BuildFaceSearchAroundPoint): the walk reads the three fields below, and `face`
+  // is kNoIndex.
+  bool is_around_point = false;
+  Axis point_axis = Axis::kX;  // The axis of the faces to find, when is_around_point.
+  int point_size_level =
+      0;  // The size level of the unit and of the radius, 0..kMaxSizeLevels - 1, when is_around_point.
+  QuarterWidthPoint point_center = {.x = 0, .y = 0, .z = 0};  // The centre, when is_around_point.
   // No unit: widths of a cell of the start's size level, 0..kMaxFaceSearchRadius, as BuildFaceSearch clamped it.
   double radius = 0;
   // The blocks to read, blocks[0..block_count - 1], in ascending index order, each once; kNoIndex from block_count on.
@@ -154,7 +171,7 @@ struct FaceSearch {
   int block_count = 0;  // 0..kMaxFaceSearchBlocks.
   int next_block = 0;  // The entry of `blocks` the walk reads next, 0..block_count; block_count when finished.
   int next_place = 0;  // The place on the start's axis, 0..79, the walk reads next in that block; 80 past its last.
-  // The struct holds 4 padding bytes after `face`, which no function writes: compare searches field by field.
+  // The struct holds padding bytes, which no function writes: compare searches field by field.
 };
 
 // Clamps a face search radius: kMaxFaceSearchRadius above it, +infinity included; 0 for a radius that is not above 0,
@@ -190,14 +207,6 @@ FLUIDITY_CPU_AND_GPU constexpr void ApplyFaceSearchBlockInsert(FaceSearch& searc
   }
   ApplyAscendingInsert(search.blocks, search.block_count, CellBlockIndex{block});
 }
-
-// The centre of a face piece in quarter widths of the start's size level, from the frame's origin. Also used by
-// FindNearbyFacesWithRoom (grid/nearby_face_weights.h) and by transfer's fills (transfer/fill_face.h).
-struct QuarterWidthPoint {
-  std::int64_t x;
-  std::int64_t y;
-  std::int64_t z;
-};
 
 // Computes the centre of the face piece at a face place in quarter widths of size level start_size_level, l. With m
 // its block's size level and g the coordinate of its high cell place, the centre is g h_m along its axis and
@@ -240,6 +249,79 @@ ComputeIsWithinQuarterRadius(QuarterWidthPoint first, QuarterWidthPoint second, 
   const bool is_y_within = to_distance(first.y, second.y) < quarter_radius;
   const bool is_z_within = to_distance(first.z, second.z) < quarter_radius;
   return is_x_within && is_y_within && is_z_within;
+}
+
+// Inserts into the search's blocks the blocks a search around the block position B of size level l reads: the 27
+// positions of size level l around B, the 8 positions of size level l + 1 under each, and the 27 positions of size
+// level l - 1 around the position of the bigger block. `block` is the block at B, kNoIndex when the tables hold none;
+// the positions are then found by id. For this header's own functions only: BuildFaceSearch and
+// BuildFaceSearchAroundPoint, whose Method and proof are at BuildFaceSearch.
+// Requires: size_level is 0..kMaxSizeLevels - 1, `block` is kNoIndex or the block of that size level at block_coord,
+//   below block_count.
+FLUIDITY_CPU_AND_GPU constexpr void ApplyFaceSearchBlocksAround(
+    FaceSearch& search,
+    const GridTables& tables,
+    int size_level,
+    std::uint32_t block,
+    CellCoord block_coord
+) noexcept {
+  // Step 2: each position of size level l around the block, and the 8 positions of size level l + 1 under it.
+  for (int entry = 0; entry < 27; ++entry) {
+    const CellCoord around_coord = {
+        .x = block_coord.x + (entry % 3) - 1,
+        .y = block_coord.y + ((entry / 3) % 3) - 1,
+        .z = block_coord.z + (entry / 9) - 1,
+    };
+    const std::uint32_t around_block = block != kNoIndex
+        ? tables.same_size_level_blocks[(static_cast<std::uint64_t>(block) * 27) + entry]
+        : FindBlockAtCoord(tables, size_level, around_coord);
+    ApplyFaceSearchBlockInsert(search, around_block);
+    if (around_block != kNoIndex) {
+      for (int cell_eighth = 0; cell_eighth < 8; ++cell_eighth) {
+        const std::uint64_t smaller_entry = (static_cast<std::uint64_t>(around_block) * 8) + cell_eighth;
+        ApplyFaceSearchBlockInsert(search, tables.smaller_blocks[smaller_entry]);
+      }
+      continue;
+    }
+    // A grid piece may hold smaller blocks under a position whose block it did not load. Past the frame's smallest
+    // size level no block exists, and past size level 15 no id can be made.
+    const bool is_smaller_size_level_in_frame =
+        size_level + 1 < static_cast<int>(tables.frame.size_level_count) && size_level + 1 < kMaxSizeLevels;
+    if (!is_smaller_size_level_in_frame) {
+      continue;
+    }
+    for (int cell_eighth = 0; cell_eighth < 8; ++cell_eighth) {
+      const CellCoord smaller_coord = {
+          .x = (2 * around_coord.x) + (cell_eighth % 2),
+          .y = (2 * around_coord.y) + ((cell_eighth / 2) % 2),
+          .z = (2 * around_coord.z) + (cell_eighth / 4),
+      };
+      ApplyFaceSearchBlockInsert(search, FindBlockAtCoord(tables, size_level + 1, smaller_coord));
+    }
+  }
+  // Step 3: the 27 positions of size level l - 1 around the position of the bigger block.
+  if (size_level == 0) {
+    return;
+  }
+  const std::uint32_t bigger_block = block != kNoIndex ? tables.bigger_block[block] : kNoIndex;
+  const CellCoord bigger_coord = {
+      .x = ComputeBiggerCellCoord(block_coord.x, 1),
+      .y = ComputeBiggerCellCoord(block_coord.y, 1),
+      .z = ComputeBiggerCellCoord(block_coord.z, 1),
+  };
+  for (int entry = 0; entry < 27; ++entry) {
+    if (bigger_block != kNoIndex) {
+      const std::uint64_t around_entry = (static_cast<std::uint64_t>(bigger_block) * 27) + entry;
+      ApplyFaceSearchBlockInsert(search, tables.same_size_level_blocks[around_entry]);
+      continue;
+    }
+    const CellCoord around_bigger_coord = {
+        .x = bigger_coord.x + (entry % 3) - 1,
+        .y = bigger_coord.y + ((entry / 3) % 3) - 1,
+        .z = bigger_coord.z + (entry / 9) - 1,
+    };
+    ApplyFaceSearchBlockInsert(search, FindBlockAtCoord(tables, size_level - 1, around_bigger_coord));
+  }
 }
 
 // Makes a face search from `face`, the start: the blocks that hold every face piece FindNextFace may give, and the
@@ -299,7 +381,7 @@ ComputeIsWithinQuarterRadius(QuarterWidthPoint first, QuarterWidthPoint second, 
 // Read: docs/method-paper/fluidity-method.typ <sec-face-search>, <sec-face-pieces>, <sec-cell-blocks>
 FLUIDITY_CPU_AND_GPU constexpr FaceSearch
 BuildFaceSearch(const GridTables& tables, FacePlaceIndex face, double radius_in_cell_widths) noexcept {
-  // Steps: 1 check the start  2 the positions of (i) and (iii)  3 the positions of (ii)
+  // Steps: 1 check the start  2, 3 the positions of (i), (iii) and (ii), in ApplyFaceSearchBlocksAround
   FaceSearch search;
   search.face = face;
   search.radius = ComputeClampedFaceSearchRadius(radius_in_cell_widths);
@@ -313,62 +395,117 @@ BuildFaceSearch(const GridTables& tables, FacePlaceIndex face, double radius_in_
   }
   const auto size_level = static_cast<int>(ToSizeLevel(tables, CellBlockIndex{block}));
   const CellCoord block_coord = ToCellCoord(CellId{.value = tables.block_ids[block].value});
-  // Step 2: each position of size level l around the block, and the 8 positions of size level l + 1 under it.
-  for (int entry = 0; entry < 27; ++entry) {
-    const std::uint32_t around_block = tables.same_size_level_blocks[(static_cast<std::uint64_t>(block) * 27) + entry];
-    ApplyFaceSearchBlockInsert(search, around_block);
-    if (around_block != kNoIndex) {
-      for (int cell_eighth = 0; cell_eighth < 8; ++cell_eighth) {
-        const std::uint64_t smaller_entry = (static_cast<std::uint64_t>(around_block) * 8) + cell_eighth;
-        ApplyFaceSearchBlockInsert(search, tables.smaller_blocks[smaller_entry]);
-      }
-      continue;
-    }
-    // A grid piece may hold smaller blocks under a position whose block it did not load. Past the frame's smallest
-    // size level no block exists, and past size level 15 no id can be made.
-    const bool is_smaller_size_level_in_frame =
-        size_level + 1 < static_cast<int>(tables.frame.size_level_count) && size_level + 1 < kMaxSizeLevels;
-    if (!is_smaller_size_level_in_frame) {
-      continue;
-    }
-    const CellCoord around_coord = {
-        .x = block_coord.x + (entry % 3) - 1,
-        .y = block_coord.y + ((entry / 3) % 3) - 1,
-        .z = block_coord.z + (entry / 9) - 1,
-    };
-    for (int cell_eighth = 0; cell_eighth < 8; ++cell_eighth) {
-      const CellCoord smaller_coord = {
-          .x = (2 * around_coord.x) + (cell_eighth % 2),
-          .y = (2 * around_coord.y) + ((cell_eighth / 2) % 2),
-          .z = (2 * around_coord.z) + (cell_eighth / 4),
-      };
-      ApplyFaceSearchBlockInsert(search, FindBlockAtCoord(tables, size_level + 1, smaller_coord));
-    }
-  }
-  // Step 3: the 27 positions of size level l - 1 around the position of the bigger block.
-  if (size_level == 0) {
+  ApplyFaceSearchBlocksAround(search, tables, size_level, block, block_coord);
+  return search;
+}
+
+// Computes the floor of a quarter-width coordinate divided by 16, the block coordinate that holds it. For this
+// header's own functions only.
+FLUIDITY_CPU_AND_GPU constexpr std::int64_t ComputeBlockCoordOfQuarterWidths(std::int64_t quarter_widths) noexcept {
+  const std::int64_t quotient = quarter_widths / 16;
+  const bool is_below_block_start = quarter_widths % 16 != 0 && quarter_widths < 0;
+  return is_below_block_start ? quotient - 1 : quotient;
+}
+
+// Makes a face search of the faces of `axis` around a given point, instead of around a face piece: the blocks that
+// hold every face piece FindNextFace may give, and the walk at its beginning. The walk gives the face pieces of `axis`
+// of size levels size_level - 1, size_level and size_level + 1 whose centres lie strictly within the radius of `center`
+// on each axis, in ascending FacePlaceIndex, with the rules of BuildFaceSearch. Use it when the centre is not a face
+// piece of the searched axis: a search around the centre of a face piece of another axis, for example, or around a
+// face piece of a size level whose own blocks are not in the tables.
+//
+// Method: the same blocks as BuildFaceSearch, with B the block position of size level `size_level` that holds
+//   `center`, floor(center / 16) on each axis. The proof at BuildFaceSearch holds for any centre p with
+//   4 B <= p < 4 B + 4 in widths h_l, which is what B gives: a face piece G within r <= 4 has its centre at
+//   4 B - 4 < q < 4 B + 8, and the same case work puts its block among the positions BuildFaceSearch reads. The block
+//   at B need not exist: its positions are then found by id, which costs up to 27 + 27 + 216 binary searches.
+//   For the centre of a face piece of the searched axis, the face pieces are those of BuildFaceSearch from it; the
+//   blocks may differ, since a start at plane 4 of its block is at the low plane of block B + 1 here.
+// Units: `center` in quarter widths of a cell of size level `size_level`, from the frame's origin, the unit of
+//   ComputeFaceCenterInQuarterWidths; radius_in_cell_widths in widths of a cell of that size level, no unit.
+// Example: on a grid of one size level, cells 1 m wide, with blocks all around, the centre {0, 2, 2} of the X face
+//   piece between cells {-1,0,0} and {0,0,0}, searched for Z faces at radius 1.5 (6 quarter widths), gives the 8 Z face
+//   pieces whose centres have x = -2 or 2, y = -2 or 2 and z = 0 or 4 quarter widths; x = -6 and 6 lie on the radius
+//   and are out.
+// Requires: tables as BuildFaceSearch. Any `axis`, `center` and radius: a size_level outside 0..kMaxSizeLevels - 1, a
+//   centre whose block position lies outside -kMaxCoord..kMaxCoord on an axis, and the tables of no grid give a search
+//   of no block, whose walk gives nothing. A radius is clamped as at BuildFaceSearch. The coordinates of `center` are
+//   below 2^40 in magnitude for the walk's differences to be exact, as every centre of a grid is.
+// Read: docs/method-paper/fluidity-method.typ <sec-face-search>, <sec-face-pieces>, <sec-cell-blocks>
+// clang-tidy: an axis, a size level and a radius; the swappable-parameters check flags the integer and the double.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU constexpr FaceSearch BuildFaceSearchAroundPoint(
+    const GridTables& tables,
+    Axis axis,
+    QuarterWidthPoint center,
+    int size_level,
+    double radius_in_cell_widths
+) noexcept {
+  FaceSearch search;
+  search.is_around_point = true;
+  search.point_axis = axis;
+  search.point_size_level = size_level;
+  search.point_center = center;
+  search.radius = ComputeClampedFaceSearchRadius(radius_in_cell_widths);
+  if (size_level < 0 || size_level >= kMaxSizeLevels) {
     return search;
   }
-  const std::uint32_t bigger_block = tables.bigger_block[block];
-  const CellCoord bigger_coord = {
-      .x = ComputeBiggerCellCoord(block_coord.x, 1),
-      .y = ComputeBiggerCellCoord(block_coord.y, 1),
-      .z = ComputeBiggerCellCoord(block_coord.z, 1),
+  constexpr std::int64_t kMaxQuarterWidthCoord = 1'099'511'627'776;  // 2^40.
+  const auto is_in_range = [](std::int64_t quarter_widths) {
+    return quarter_widths > -kMaxQuarterWidthCoord && quarter_widths < kMaxQuarterWidthCoord;
   };
-  for (int entry = 0; entry < 27; ++entry) {
-    if (bigger_block != kNoIndex) {
-      const std::uint64_t around_entry = (static_cast<std::uint64_t>(bigger_block) * 27) + entry;
-      ApplyFaceSearchBlockInsert(search, tables.same_size_level_blocks[around_entry]);
-      continue;
-    }
-    const CellCoord around_bigger_coord = {
-        .x = bigger_coord.x + (entry % 3) - 1,
-        .y = bigger_coord.y + ((entry / 3) % 3) - 1,
-        .z = bigger_coord.z + (entry / 9) - 1,
-    };
-    ApplyFaceSearchBlockInsert(search, FindBlockAtCoord(tables, size_level - 1, around_bigger_coord));
+  if (!is_in_range(center.x) || !is_in_range(center.y) || !is_in_range(center.z)) {
+    return search;
   }
+  const CellCoord block_coord = {
+      .x = static_cast<std::int32_t>(ComputeBlockCoordOfQuarterWidths(center.x)),
+      .y = static_cast<std::int32_t>(ComputeBlockCoordOfQuarterWidths(center.y)),
+      .z = static_cast<std::int32_t>(ComputeBlockCoordOfQuarterWidths(center.z)),
+  };
+  if (!ComputeIsCoordInRange(block_coord) || tables.block_count == 0) {
+    return search;
+  }
+  const std::uint32_t block = FindBlockAtCoord(tables, size_level, block_coord);
+  ApplyFaceSearchBlocksAround(search, tables, size_level, block, block_coord);
   return search;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// What a face search walks around: the axis of the faces to find, the size level of the unit and radius, and the
+// centre.
+struct FaceSearchStart {
+  bool is_known = false;  // False when the search has no usable start, so its walk gives nothing.
+  Axis axis = Axis::kX;
+  int size_level = 0;
+  QuarterWidthPoint center = {.x = 0, .y = 0, .z = 0};
+};
+
+// Reads the start of a search: the stored point of a search around a point, else the start face piece. For this
+// header's own functions only: FindNextFace. Not known for a stored size level outside 0..kMaxSizeLevels - 1, a stored
+// axis that is no axis, a start place of no block and a start that is no face piece.
+FLUIDITY_CPU_AND_GPU constexpr FaceSearchStart
+FindFaceSearchStart(const GridTables& tables, const FaceSearch& search) noexcept {
+  FaceSearchStart start;
+  if (search.is_around_point) {
+    const bool is_size_level_in_range = search.point_size_level >= 0 && search.point_size_level < kMaxSizeLevels;
+    const bool is_axis_known = static_cast<int>(search.point_axis) <= 2;
+    start.is_known = is_size_level_in_range && is_axis_known;
+    start.axis = search.point_axis;
+    start.size_level = search.point_size_level;
+    start.center = search.point_center;
+    return start;
+  }
+  if (ToCellBlockIndex(search.face).value >= tables.block_count) {
+    return start;
+  }
+  if (tables.face_piece_kinds[search.face.value] == FacePieceKind::kNotAPiece) {
+    return start;
+  }
+  start.is_known = true;
+  start.axis = ToAxis(search.face);
+  start.size_level = static_cast<int>(ToSizeLevel(tables, ToCellBlockIndex(search.face)));
+  start.center = ComputeFaceCenterInQuarterWidths(tables, search.face, start.size_level);
+  return start;
 }
 
 // Finds the next face piece of a face search: the next face piece, in ascending FacePlaceIndex, of the start's axis,
@@ -401,22 +538,19 @@ FLUIDITY_CPU_AND_GPU constexpr FacePlaceIndex FindNextFace(const GridTables& tab
   if (search == nullptr) {
     return kNoFace;
   }
-  const FacePlaceIndex start = search->face;
-  if (ToCellBlockIndex(start).value >= tables.block_count) {
-    return kNoFace;
-  }
-  if (tables.face_piece_kinds[start.value] == FacePieceKind::kNotAPiece) {
-    return kNoFace;
-  }
   const bool is_next_block_in_range = search->next_block >= 0;
   const bool is_next_place_in_range = search->next_place >= 0 && search->next_place <= 80;
   if (!is_next_block_in_range || !is_next_place_in_range) {
     return kNoFace;
   }
   const int block_count = search->block_count < kMaxFaceSearchBlocks ? search->block_count : kMaxFaceSearchBlocks;
-  const auto axis_offset = 80U * static_cast<std::uint32_t>(ToAxis(start));
-  const auto start_size_level = static_cast<int>(ToSizeLevel(tables, ToCellBlockIndex(start)));
-  const QuarterWidthPoint start_center = ComputeFaceCenterInQuarterWidths(tables, start, start_size_level);
+  const FaceSearchStart start = FindFaceSearchStart(tables, *search);
+  if (!start.is_known) {
+    return kNoFace;
+  }
+  const int start_size_level = start.size_level;
+  const QuarterWidthPoint start_center = start.center;
+  const auto axis_offset = 80U * static_cast<std::uint32_t>(start.axis);
   const double quarter_radius = 4.0 * ComputeClampedFaceSearchRadius(search->radius);
   for (; search->next_block < block_count; ++search->next_block, search->next_place = 0) {
     const std::uint32_t block = search->blocks[search->next_block].value;

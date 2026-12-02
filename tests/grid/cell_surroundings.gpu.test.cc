@@ -238,6 +238,8 @@ TEST(BuildFaceSearch, OnGpu_WalksLikeCpu) {
     for (const FacePlaceIndex face : built.face_places.at(grid_index)) {
       queries.push_back({.face = face, .radius_in_cell_widths = 1.5});
       queries.push_back({.face = face, .radius_in_cell_widths = kLargerRadius});
+      queries.push_back({.face = face, .radius_in_cell_widths = 1.5, .is_around_own_centre = true});
+      queries.push_back({.face = face, .radius_in_cell_widths = kLargerRadius, .is_around_own_centre = true});
     }
     const GridOnBothProcessors& grid = built.grids.at(grid_index);
     const GridTables cpu_tables = grid.on_cpu.grid.tables(RunOn::kCpu);

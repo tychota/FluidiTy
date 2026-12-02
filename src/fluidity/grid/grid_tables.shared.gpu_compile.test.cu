@@ -187,13 +187,22 @@ __global__ void ComputeWithEverySharedGridFunction(
   results[result_index++] = cell_corners.corners[place % 8U].value + face_corners.corners[place % 4U].value;
   const CellsAroundEdge around_edge = FindCellsAroundEdge(tables, CellPlaceIndex{place}, axis, Axis::kZ, values[1] & 3);
   results[result_index++] = around_edge.cells[place % 4U].value + (around_edge.is_same_size ? 1U : 0U);
-  // face_search.h: the cells near a face piece and a face search from it.
+  // face_search.h: the cells near a face piece and a face search from it, and one around a point.
   const CellsNearFace cells_near_face = FindCellsNearFace(tables, face);
   results[result_index++] = static_cast<std::uint64_t>(cells_near_face.count)
       + cells_near_face.cells[place % static_cast<std::uint32_t>(kMaxCellsNearFace)].value;
   FaceSearch face_search = BuildFaceSearch(tables, face, frame.origin.y);
   results[result_index++] =
       FindNextFace(tables, &face_search).value + static_cast<std::uint64_t>(face_search.block_count);
+  FaceSearch point_search = BuildFaceSearchAroundPoint(
+      tables,
+      axis,
+      {.x = values[1], .y = values[2], .z = values[3]},
+      static_cast<int>(size_level),
+      frame.origin.y
+  );
+  results[result_index++] =
+      FindNextFace(tables, &point_search).value + static_cast<std::uint64_t>(point_search.block_count);
   // The per-item rules of the tables in parallel (<proc-build-grid-in-parallel> P9 to P12). The written tables stand in
   // for the ones the GridTables reads: only the calls matter here.
   results[result_index++] = ApplyBlockNeighboursWriteAt(
