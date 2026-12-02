@@ -15,7 +15,8 @@
 // Uses:    GpuArray, CheckGpuWork, ToRunOnCallStatus (base/gpu_launch.cuh), RunOnCallStatus (base/run_on_call.h),
 //          kNoFailureKey and TransferStatusRecord (transfer/transfer_status_record.h), TransferFailure and
 //          TransferError (transfer/transfer_error.h), kInternalFaultFailureKey (transfer/particles_to_grid_steps.h)
-// Used by: the four stages' `_gpu.cu` files; private to the module, never a `.h` or `.cc` file
+// Used by: the four stages' `_gpu.cu` files (ReadStatusRecordAndFailure by all but the snapshots, which read their
+//          own record); private to the module, never a `.h` or `.cc` file
 // Read:    docs/method-paper/fluidity-method.typ <sec-transfer>
 
 #pragma once
