@@ -1,0 +1,19 @@
+docs/superpowers/specs/modules/02-grid-design.md
+  s_57b17a821364a4::t_6f9c7b59819764 952
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1df5ceb204aa98ea3d9ead8cfff007dac6c2dee6",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
