@@ -207,8 +207,10 @@ struct GridSnapshot {                                         // NEW. Read-only 
   grid::FaceValues<std::uint8_t> outside_solid;               // From SolidsAtFaces at `time`.
   grid::FaceValues<FilledVelocitiesAtFace> filled;           // One entry per side in sides_reaching.
   // After pressure only: the same, filled from solved source faces only (5.5), for every face and every side in
-  // sides_reaching (a face with no solved source and no solid is kNoSolvedSource, not an error). Empty before
-  // forces, and after pressure when no solve wrote this set's faces (was_solved null).
+  // sides_reaching (a face with no solved source and no solid is kNoSolvedSource, not an error). Empty (no room)
+  // before forces, and after pressure when no solve wrote this set's faces and the caller wants none. With room and
+  // was_solved null, every entry of a side reaching a face of the range is {side, 0, kNoSolvedSource}
+  // (as built, Task 32; Ruling 24).
   grid::FaceValues<FilledVelocitiesAtFace> filled_from_solved;
   MaterialSetKey material_set;
   grid::GridVersion grid_version;
@@ -255,8 +257,9 @@ enum class GridOnlyReason : std::uint8_t {                    // NEW. First that
 };
 inline constexpr int kGridOnlyReasonCount = 6;
 // As built (Task 22): a nearby face is one of positive weight. ParticlesToGrid records a plate side in sides_reaching
-// only for a positive weight, so a face of weight 0 may have no entry for the side and is not read (reading it could be
-// kInternalFault; a face that is itself a source of that side reads fine).
+// only for a positive weight, so a face of weight 0 may have no entry for the side and is not read. A read face whose
+// recorded sides (the first `count` of sides_reaching) do not hold the particle's side, a particle with no plate
+// included, is kInternalFault, even when the face is a source of that side.
 // As built (Task 22): ComputeGridAtParticle takes a defaulted out-parameter grid::FacePlaceIndex* failing_face (null
 // allowed), written on kFaceCannotBeFilled and on the kInternalFault of a face it reads (not for a position outside
 // every active cell), so the stage can fill TransferFailure.face on both processors; the GPU half's per-item function
@@ -279,6 +282,9 @@ struct GridToParticlesInputs {                                // NEW
   std::span<const std::uint8_t> material_is_counted;  // NEW. Both snapshots must be of this set.
   const GridSnapshot& before_forces;
   const GridSnapshot& after_pressure;
+  // Written by ParticlesToGrid in the same try and for the same set as both snapshots; only
+  // sides_reaching is read: it says which snapshot entries a particle may read.
+  const GridFromParticles& grid_from_particles;
   // 1 per cell: particles in this cell read after-pressure values from solved faces only (5.5). From the
   // solve that wrote this set's faces; null when none did (as was_solved in SaveGridAfterPressure).
   // GridToParticles fails kFaceCannotBeFilled (the particle's id, the face) when a particle in a solved cell reads
@@ -335,7 +341,7 @@ arrays and `time`, `GridSnapshotOnProcessor` seven pointers, `filled_from_solved
 `GridOnlyReason`, `kGridOnlyReasonCount` (6) and `GridAtParticle` (200 bytes, asserted) are declared in the public
 shared header `grid_at_particle.h`, not in `grid_to_particles.h`, together with the formula that the stage and the
 step's mixing share: `FLUIDITY_CPU_AND_GPU GridAtParticle ComputeGridAtParticle(tables, before_forces_view,
-after_pressure_view, cell_was_solved, position, particle_side, velocity, flags, TransferError* error,
+after_pressure_view, cell_was_solved, sides_reaching, position, particle_side, velocity, flags, TransferError* error,
 grid::FacePlaceIndex* failing_face = nullptr)`; it runs steps 2 to 7 of the paper's procedure (5.6) for one
 particle, and
 `GridToParticlesInputs`, `GridToParticlesResult` and `GridToParticles` stay in `grid_to_particles.h`.
@@ -485,7 +491,8 @@ processor and that the processor can run (`kRunOnCallFailed`). Step 1 then check
 winning when two inputs are bad: the material mask; `min_weight_sum_at_face` not finite or negative and `step_try` 0
 (`kBadInput`; only the stages that take them); `blocks` past the grid's blocks and a buffer or a list of the wrong
 size (`kBadInput`); the identity of every input array (`kWrongStageOrder` for a snapshot or `GridFromParticles` with
-`step_try` 0, two snapshots of different tries or one saved at the wrong time; `kWrongMaterialSet`;
+`step_try` 0, two snapshots of different tries, a `GridFromParticles` read with snapshots of another try, or one saved
+at the wrong time; `kWrongMaterialSet`;
 `kWrongGridVersion` for another grid version or block count); the arrays of each counted material
 (`BuildFieldsToRead`); the grouping; the values of the counted particles (`CheckParticleInput`: `velocity.for_next_step`
 and position always, the fitted change only for a particle whose flags carry one, the mass finite and above 0; lowest
@@ -842,10 +849,9 @@ from the face itself. The other axes of step 4 search from up to four start face
 one per quarter of the offsets (the nearest face of that axis on the sides of the filled face's two cells), each
 keeping only the sources of its quarter, so that no source is counted twice; with every source of the filled face's
 size level this finds every source within the radius, and the order of feeding changes the result by rounding only.
-At a size step a start of another size level reads the radius in widths of its own level and can miss sources that a
-search from the filled face would find (the disabled test `SaveGridBeforeForces,
-DISABLED_ObliqueSolid_SizeStepOtherAxisSource_IsUsed` is such a case; it concerns the other axes of step 4 only):
-whether to change the grid's search or to record this as the rule is an open owner question. The nearest source of
+Step 4 searches the faces of each other axis around the filled face's centre with
+`grid::BuildFaceSearchAroundPoint`, with the radius in widths of the filled face's cell, so that a size step loses no
+source (Ruling 23, owner; Task 31). The nearest source of
 step 3 is the nearest, by centre distance and then lowest `FacePlaceIndex`, of the sources of the largest radius tried
 (4). With a solid of side `s` at the face, an axis that finds no source takes the solid's velocity along it; the kind
 (`kSolidVelocity` included) is that of the face's own axis. The face's `filled[s]` entry holds the face's own
@@ -866,7 +872,10 @@ solved cell reads a `kNoSolvedSource` entry. `was_solved` and `cell_was_solved` 
 set's faces (A5: `SolvePressure` or `SolveViscosityAndPressure`, through `pressure::ComputeWasSolved`; for the
 gas set, `gas::SolveGas` through `SolvedGasArrays`). For a
 set no solve writes they are null: no face is solved, every usable face is read directly or filled once, and
-`filled_from_solved` stays empty. A face that was `kFromGridOnlyRegion` keeps that kind when solved (not in the
+`filled_from_solved` is empty or, when the snapshot has room for it, holds `kNoSolvedSource` with velocity 0 for every
+side reaching a face of the range, even where a solid of the side is at the face (no `kSolidVelocity`), so no entry of
+an earlier try is ever read (as built, Task 32; Ruling 24). A face that was `kFromGridOnlyRegion` keeps that kind
+when solved (not in the
 first version, A64).
 
 **5.6 `GridToParticles`.** Per particle of a counted material, per axis `a`, over all nearby faces `f` of
@@ -901,8 +910,11 @@ mean) dn_f`, equal to the formulas above because `sum dn_f = 0`, but not in roun
 fit is `kFull`, else both fits are dropped and the plain means are kept. After pressure a particle in a solved cell
 (`cell_was_solved` of the cell `FindNearbyFaces` gives on the first axis) reads the `filled_from_solved` entry of
 every face, the face's own velocity included for a solved source; before forces and for an unsolved cell it reads the
-face's own velocity when the face is a source of its side, else the `filled` entry. A face with no entry for the
-particle's side is `kInternalFault` (the snapshots were not made from this particle), with the face in the failure; a
+face's own velocity when the face is a source of its side, else the `filled` entry. First, the particle's side is
+looked up among the face's recorded sides (the first `count` of `GridFromParticles::sides_reaching`; entry i of a
+snapshot belongs to `side[i]`), before the direct read. A face where it is not found, a particle with no plate
+included, is `kInternalFault` (the snapshots were not made from this particle), with the face in the failure
+(as built, Task 32; Ruling 24); a
 `kNoSolvedSource` entry read by a particle in a solved cell is `kFaceCannotBeFilled`, with the face. The reasons use the
 same faces: `kTooFewParticlesNearby` when a face of positive weight is `kTooFewParticles` in either snapshot,
 `kFilledWithoutFit...` when one reads a `kNearestSource` or `kSolidVelocity` value, `kSpreadNotInvertible` when the

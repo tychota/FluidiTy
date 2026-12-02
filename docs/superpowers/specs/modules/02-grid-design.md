@@ -946,6 +946,11 @@ struct FaceSearch { FacePlaceIndex face; double radius; CellBlockIndex blocks[kM
                     int block_count; int next_block; int next_place; };   // As built: 4 padding bytes.
 FaceSearch BuildFaceSearch(const GridTables& tables, FacePlaceIndex face, double radius_in_cell_widths);
 FacePlaceIndex FindNextFace(const GridTables& tables, FaceSearch* search);   // kNoIndex when done
+// Added (as built, transfer Task 30; Ruling 23, owner):
+FaceSearch BuildFaceSearchAroundPoint(const GridTables& tables, Axis axis, QuarterWidthPoint center, int size_level,
+                                      double radius_in_cell_widths);
+// Faces of `axis` around a point, in quarter widths and widths of size level `size_level`; same blocks, window,
+// strict radius and order as BuildFaceSearch.
 // Added (as built, transfer Task 19, 2026-12-01; Ruling 22, coordinator, owner told): public, for transfer's fills
 // (transfer/fill_face.h).
 struct QuarterWidthPoint { std::int64_t x; std::int64_t y; std::int64_t z; };
