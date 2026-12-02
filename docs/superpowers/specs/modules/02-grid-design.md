@@ -949,7 +949,7 @@ FacePlaceIndex FindNextFace(const GridTables& tables, FaceSearch* search);   // 
 // Added (as built, transfer Task 30; Ruling 23, owner):
 FaceSearch BuildFaceSearchAroundPoint(const GridTables& tables, Axis axis, QuarterWidthPoint center, int size_level,
                                       double radius_in_cell_widths);
-// Faces of `axis` around a point, in quarter widths and widths of size level `size_level`; same blocks, window,
+// Faces of `axis` around a point, in quarter widths and widths of size level `size_level`; the same faces, window,
 // strict radius and order as BuildFaceSearch.
 // Added (as built, transfer Task 19, 2026-12-01; Ruling 22, coordinator, owner told): public, for transfer's fills
 // (transfer/fill_face.h).
