@@ -33,6 +33,23 @@ TEST(Axis, UnitVectorOfY_PointsAlongY) {
   EXPECT_EQ(ToArray(kAlongY), (std::array{0.0, 1.0, 0.0}));
 }
 
+TEST(Axis, ComputeAlongAxis_ReadsEachAxis) {
+  constexpr Vec3 kVector = {.x = 1, .y = 2, .z = 3};
+  static_assert(math::ComputeAlongAxis(kVector, Axis::kX) == 1);
+  static_assert(math::ComputeAlongAxis(kVector, Axis::kY) == 2);
+  static_assert(math::ComputeAlongAxis(kVector, Axis::kZ) == 3);
+  EXPECT_EQ(math::ComputeAlongAxis(kVector, Axis::kX), 1);
+  EXPECT_EQ(math::ComputeAlongAxis(kVector, Axis::kY), 2);
+  EXPECT_EQ(math::ComputeAlongAxis(kVector, Axis::kZ), 3);
+}
+
+TEST(Axis, ComputeAlongAxisOfOutOfRangeValue_ReadsZ) {
+  constexpr Vec3 kVector = {.x = 1, .y = 2, .z = 3};
+  constexpr auto kOutOfRange = static_cast<Axis>(7);
+  static_assert(math::ComputeAlongAxis(kVector, kOutOfRange) == 3);
+  EXPECT_EQ(math::ComputeAlongAxis(kVector, kOutOfRange), 3);
+}
+
 TEST(Axis, XCrossY_IsUp) {
   // Right-handed axes: the third axis is up.
   constexpr Vec3 kCross = math::Cross(math::UnitVector(Axis::kX), math::UnitVector(Axis::kY));

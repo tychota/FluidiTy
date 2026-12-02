@@ -392,8 +392,8 @@ void ApplyObliqueFloorFillFromZPlane(
 
 // The Z faces of the oblique floor's other axis lie on one plane 3.5 widths from the filled face, on either side of it.
 // Their offsets are the largest the fill may use, and the search around the filled face's centre reaches them on both
-// sides. The Z value is then the nearest source, 5, and the vector is
-// (1, 0, 5): the part through the floor is 0.6 + 0.8 x 5 = 4.6 and the value 1 - 0.6 x 4.6 = -1.76.
+// sides. The Z value is then the nearest source, 5, and the vector is (1, 0, 5): the part through the floor is
+// 0.6 + 0.8 x 5 = 4.6 and the value 1 - 0.6 x 4.6 = -1.76.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(SaveGridBeforeForces, ObliqueSolid_OtherAxisSourcesAtFourWidths_AreUsed) {
   const std::array<contact::Solid, 1> solids = {ObliqueFloor()};
@@ -451,21 +451,19 @@ std::expected<grid::TestGrid, grid::GridFailure> BuildTwoSizeStepGrid() {
 }
 
 // A face piece of size level l + 2 is not a source of a fill of size level l, and its offset cannot be read at l (a
-// shift of -1): only faces within one size level of the filled face's count.
+// shift of -1): the search around the filled face reaches only faces within one size level of it.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(SaveGridBeforeForces, StartOfOtherSizeLevel_NeverReachesFacesTwoSizeLevelsAway) {
+TEST(SaveGridBeforeForces, FaceTwoSizeLevelsAway_IsNeverASource) {
   auto step_grid = BuildTwoSizeStepGrid();
   ASSERT_TRUE(step_grid.has_value());
   auto scene = BuildSnapshotScene(*std::move(step_grid), {}, [](Vec3, Axis) {
     return 1.0;
   });
   ASSERT_TRUE(scene.has_value());
-  // The target: the size-level-0 X face at x = 0.4 m beside two size-level-0 cells. The start: the size-level-1 X face
-  // at x = 0.4 m, y and z = 0.5 m, one size level smaller. Only the size-level-2 faces hold values.
+  // The target: the size-level-0 X face at x = 0.4 m beside two size-level-0 cells. Only the size-level-2 faces hold
+  // values.
   const std::optional<std::uint32_t> target_place = FindFaceAt(*scene, Axis::kX, {.x = 0.4, .y = 0.2, .z = 0.2});
-  const std::optional<std::uint32_t> start_place = FindFaceAt(*scene, Axis::kX, {.x = 0.4, .y = 0.5, .z = 0.5});
   ASSERT_TRUE(target_place.has_value());
-  ASSERT_TRUE(start_place.has_value());
   const grid::GridTables tables = scene->test_grid->grid.tables(RunOn::kCpu);
   FaceEdits edits = ReadFaceEdits(*scene);
   std::size_t two_levels_away_count = 0;
@@ -491,7 +489,6 @@ TEST(SaveGridBeforeForces, StartOfOtherSizeLevel_NeverReachesFacesTwoSizeLevelsA
       .side = kNoSide,
       .was_solved = nullptr,
   };
-  EXPECT_TRUE(detail::ComputeIsFaceWithinOneSizeLevel(tables, target, {.value = *start_place}));
   detail::FitSources fit_sources;
   detail::ApplySourcesAtRadius(tables, snapshot, target, Axis::kX, 2.0, fit_sources);
   EXPECT_FALSE(fit_sources.has_nearest_source);

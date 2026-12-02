@@ -23,12 +23,12 @@
 //          EntryRange, ApplyCellToFace, ApplyContribution, ApplySideReaching, ComputeIsSameSide,
 //          ComputeParticleContribution, ApplyBlockToFace
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), Axis, math::ComputeAlongAxis (base/axis.h), Mat3 (base/mat3.h),
-// Vec3 (base/vec3.h),
-//          PlateSide (contact/solid_shapes.h), CellsNearFace, FindCellsNearFace (grid/face_search.h), FaceWeight,
-//          NearbyFaceSums, ComputeFaceWeight (grid/nearby_face_weights.h), GridTables, ToAxis, ToCellBlockIndex
-//          (grid/), the id types (grid/grid_ids.h), ParticleFields, kCarriesFittedChange (particles/particle_fields.h),
-//          FaceValueKind, SidesAtFace, kMaxSidesAtFace (transfer/), SolidsAtFacesOnProcessor
-//          (transfer/on_processor_views.h), TransferError, TransferFailure (transfer/transfer_error.h)
+//          Vec3 (base/vec3.h), PlateSide (contact/solid_shapes.h), CellsNearFace, FindCellsNearFace
+//          (grid/face_search.h), FaceWeight, NearbyFaceSums, ComputeFaceWeight (grid/nearby_face_weights.h),
+//          GridTables, ToAxis, ToCellBlockIndex (grid/), the id types (grid/grid_ids.h), ParticleFields,
+//          kCarriesFittedChange (particles/particle_fields.h), FaceValueKind, SidesAtFace, kMaxSidesAtFace (transfer/),
+//          SolidsAtFacesOnProcessor (transfer/on_processor_views.h), TransferError, TransferFailure
+//          (transfer/transfer_error.h)
 // Used by: the particle-to-grid stage on both processors
 // Read:    docs/method-paper/fluidity-method.typ <sec-transfer>
 
