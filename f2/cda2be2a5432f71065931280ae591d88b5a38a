@@ -1,0 +1,23 @@
+src/fluidity/base/axis.test.cc
+  s_57b17a821364a4::t_6e1a7dbba830e1 36-52
+src/fluidity/transfer/face_sums.h
+  s_57b17a821364a4::t_bbb2559bd915b9 26-31
+src/fluidity/transfer/grid_snapshot.test.cc
+  s_57b17a821364a4::t_21bffdf9ad82af 395-396,454,456,463-464
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f2cda2be2a5432f71065931280ae591d88b5a38a",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
