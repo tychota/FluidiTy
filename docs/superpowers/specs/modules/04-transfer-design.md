@@ -687,10 +687,10 @@ sections below follow it (as built, Task 29: the transfer plan applied it, Tasks
   mask rule must be decidable from the face alone (same plate side, `outside_solid`, value present), applied by
   transfer, and the weight of a face the mask leaves out is never added to a sum. Asking about such a face is
   allowed: a weight above 0 says the particle reaches it, which is the predicate 5.2 step 3 records the side with.
-- **Fills use the face search.** The fill walks `BuildFaceSearch` / `FindNextFace`, which give only face pieces of
-  size levels `l - 1`, `l` and `l + 1` (`l` the start's own), strictly within the radius, radius in the start's
-  widths, at most 4 (Ruling 56; owner confirmation open). The `kFourCellWidths` border is exactly the face search's
-  block set.
+- **Fills use the face search.** The fill walks `BuildFaceSearchAroundPoint` / `FindNextFace` around the filled face's
+  centre (Task 31), which give only face pieces of size levels `l - 1`, `l` and `l + 1` (`l` the filled face's own),
+  strictly within the radius, radius in the filled face's widths, at most 4 (Ruling 56; owner confirmation open). The
+  `kFourCellWidths` border is exactly the face search's block set.
 - **Offsets far from the origin.** An offset is a difference of absolute positions and carries about `eps` times the
   distance from the origin: 4e-12 on a fitted value at 1,300 m with 3 m cells (grid 5.4, Ruling 72). Tolerances of
   transfer tests carry that term; offsets relative to the cell are an open owner question.
@@ -819,7 +819,8 @@ reads face `f` directly when `same_side` holds at the snapshot's time and `value
 For each face of the range and each side in `sides_reaching`:
 
 1. Source faces: same axis, `is_source`, `outside_solid`, side `s`, centre within the radius (in widths of
-   the filled face's cell), from `grid::FaceSearch` (`BuildFaceSearch`, `FindNextFace`) in its order.
+   the filled face's cell), from `grid::BuildFaceSearchAroundPoint` around the filled face's centre and `FindNextFace`,
+   in its order (as built, Task 31).
 2. Least-squares fit `velocity ~ c0 + c . offset` with offsets in cell widths. Every source feeds, in the search
    order, a running Givens QR of the rows `[1, offset | velocity]` (a 4x4 `R` and its right side: fixed memory, no
    cap on the number of sources: radius 3 has 125 same-size sources, radius 4 has 343). The rank comes from a
@@ -844,17 +845,12 @@ the grid instead of scanning every face.
 
 As built (Tasks 19 and 20): a source lies strictly inside the radius on every axis (a cube, not a ball: an offset
 exactly one radius away on one axis is out), with offsets in widths of the filled face's cell, exact quarter-width
-integers (Ruling 22), and its size level is within one of the filled face's. The fit of the face's own axis searches
-from the face itself. The other axes of step 4 search from up to four start faces of that axis beside the filled face,
-one per quarter of the offsets (the nearest face of that axis on the sides of the filled face's two cells), each
-keeping only the sources of its quarter, so that no source is counted twice; with every source of the filled face's
-size level this finds every source within the radius, and the order of feeding changes the result by rounding only.
-Step 4 searches the faces of each other axis around the filled face's centre with
-`grid::BuildFaceSearchAroundPoint`, with the radius in widths of the filled face's cell, so that a size step loses no
-source (Ruling 23, owner; Task 31). The nearest source of
-step 3 is the nearest, by centre distance and then lowest `FacePlaceIndex`, of the sources of the largest radius tried
-(4). With a solid of side `s` at the face, an axis that finds no source takes the solid's velocity along it; the kind
-(`kSolidVelocity` included) is that of the face's own axis. The face's `filled[s]` entry holds the face's own
+integers (Ruling 22), and its size level is within one of the filled face's. Every axis, the face's own included,
+searches the faces of that axis around the filled face's centre with `grid::BuildFaceSearchAroundPoint`, with the radius
+in widths of the filled face's cell, so that a size step loses no source (Ruling 23, owner; Task 31). The nearest source
+of step 3 is the nearest, by centre distance and then lowest `FacePlaceIndex`, of the sources of the largest radius
+tried (4). With a solid of side `s` at the face, an axis that finds no source takes the solid's velocity along it; the
+kind (`kSolidVelocity` included) is that of the face's own axis. The face's `filled[s]` entry holds the face's own
 velocity with kind `kNotNeeded` when the side reads the face directly. A non-finite corrected value is `kNotFinite`.
 
 **5.5 `SaveGridAfterPressure`.** Same procedure on the velocity after the pressure solve, with sides and
