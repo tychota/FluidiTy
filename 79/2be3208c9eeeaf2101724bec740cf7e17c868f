@@ -1,0 +1,39 @@
+src/fluidity/transfer/CMakeLists.txt
+  s_57b17a821364a4::t_6cebb4a4077f5b 34-35
+src/fluidity/transfer/cells_from_particles_cpu.cc
+  s_57b17a821364a4::t_cefa938f96b396 25
+src/fluidity/transfer/cells_from_particles_gpu.cu
+  s_57b17a821364a4::t_0ec0d723851458 33,109-127,139-141
+src/fluidity/transfer/grid_snapshot_cpu.cc
+  s_57b17a821364a4::t_76c7834f3c99a6 24
+src/fluidity/transfer/grid_snapshot_gpu.cu
+  s_57b17a821364a4::t_74d23f193a14ff 33,92-101
+src/fluidity/transfer/grid_to_particles_cpu.cc
+  s_57b17a821364a4::t_277a80fb4eb31d 30
+src/fluidity/transfer/grid_to_particles_gpu.cu
+  s_57b17a821364a4::t_1205a1360f3fa1 34,132-134,146-148
+src/fluidity/transfer/particles_to_grid_cpu.cc
+  s_57b17a821364a4::t_ae5f864b2a7c32 29
+src/fluidity/transfer/particles_to_grid_gpu.cu
+  s_57b17a821364a4::t_611ea3c846798c 35,140-158,170-172
+src/fluidity/transfer/transfer_stage_checks.h
+  s_57b17a821364a4::t_42d20b473d3375 1-53
+src/fluidity/transfer/transfer_stage_gpu.cuh
+  s_57b17a821364a4::t_a8a1350135262d 1-106
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "792be3208c9eeeaf2101724bec740cf7e17c868f",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
