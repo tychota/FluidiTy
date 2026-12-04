@@ -1,0 +1,21 @@
+src/fluidity/contact/solid_contact_steps.h
+  s_57b17a821364a4::t_b55bd39c35bab4 141,172-185,357,666-667,738-740,3957-3958
+src/fluidity/contact/testing/solid_contact_round_solid_hit_rounding_cases.h
+  s_57b17a821364a4::t_270adfdd369b9a 152-153,155,157
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "dfa2a7502c93154626c61f41814b706bbd012024",
+  "prompts": {},
+  "sessions": {
+    "s_57b17a821364a4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f42f5f69-4bf9-44a2-996e-3cca2c0fb061",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
