@@ -291,6 +291,8 @@ The pressure module adds the symbols of @tab-notation-pressure.
     [$d_"surf"$, $d_"solid"$], [`distance_to_surface` and `distance_to_solid`, in metres: negative inside; not the
       contact $d$],
     [$d_"low"$, $d_"high"$], [the part of the `pressure_distance` that lies in the low and in the high cell, in metres],
+    [$b_"low"$, $b_"high"$], [the signed distance to the boundary of two liquids at the low and at the high centre, in
+      metres: negative on the side of the lower material],
     [$sigma$, $kappa$], [`surface_tension` in N/m and `surface_curvature` in 1/m, positive where the liquid bulges out],
     [$theta$], [`liquid_share`, no unit, 0.05 to 1],
     [$K$, $K_0$], [`bulk_stiffness` and its value at rest, in Pa],
@@ -4288,12 +4290,13 @@ here it is built from particles because every liquid cell holds some.
 *Two liquids that do not mix.* For each liquid material that touches another, the same distance is computed from that
 material's particles only, in a field of its own. Between two materials $a < b$ the distance to their boundary is
 $(d_a - d_b) \/ 2$, at corners and at centres: negative on the side of $a$. A face piece between two liquid cells
-whose two centre values differ in sign is crossed by the boundary, and the boundary lies at the share
-$d_"low" \/ (d_"low" - d_"high")$ of the way between the two centres, raised to at least 0.05 like the liquid share
-below. The curvature of the boundary is read as in @sec-tension from the boundary distance, in the low cell, signed
-so that it is positive when the low liquid bulges out. A cell within two cell widths of the boundary, on either side,
-therefore also gets its distances at the curvature points. The density in series and the jump across such a boundary
-follow Kang, Fedkiw and Liu [24] (@sec-pressure).
+whose two centre values differ in sign is crossed by the boundary, and the boundary lies at the `low_share` $b_"low"
+\/ (b_"low" - b_"high")$ of the way from the low centre to the high centre, where $b_"low"$ and $b_"high"$ are the
+boundary distances at the two centres. The `low_share` is raised to at least 0.05 like the liquid share below. The
+curvature of the boundary is read as in @sec-tension from the boundary distance, in the low cell, signed so that it is
+positive when the low liquid bulges out. A cell within two cell widths of the boundary, on either side, therefore also
+gets its distances at the curvature points. The density in series and the jump across such a boundary follow Kang,
+Fedkiw and Liu [24] (@sec-pressure).
 
 *Liquid cells and their volumes.* A cell is `kLiquid` when the distance at its centre is negative and its
 `filled_volume` is positive. To find that volume, the cell is cut into six tetrahedra that share the diagonal from
@@ -4360,7 +4363,8 @@ the surface-tension steps need, and the step limit that goes with it, are in @se
     (`kWrongGridVersion`), the particles moved since they were grouped (`kParticlesNotGrouped`, step 1), the distance is
     flat at a surface cell (`kSurfaceDirectionUnclear`, step 6), a thin solid splits a liquid cell
     (`kCellSplitBySolid`, step 8), or the step is longer than the surface-tension limit
-    (`kStepTooLongForSurfaceTension`, step 7). When several fail, the one reported is the first in the fixed order
+    (`kStepTooLongForSurfaceTension`, step 7), a call it runs on fails (`kRunOnCallFailed`), or an internal check
+    fails (`kInternalFault`). When several fail, the one reported is the first in the fixed order
     of @sec-conventions. On failure the mark stays 0, so no snapshot of these buffers is valid and every later reader
     fails with `kWrongStageOrder`.],
   ("1", [Distance to the surface], [At every corner, centre and curvature point that a later step reads, take the
@@ -4368,8 +4372,9 @@ the surface-tension steps need, and the step limit that goes with it, are in @se
     point's block, capped at two cell widths.]),
   ("1b", [Boundary between two liquids], [For each liquid material that touches another, repeat step 1 with that
     material's particles only. Between materials $a < b$ the boundary distance is $(d_a - d_b) \/ 2$, at corners and
-    centres. A face piece between two `kLiquid` cells whose centre values differ in sign is crossed: its share is
-    $d_"low" \/ (d_"low" - d_"high")$, raised to at least 0.05. Take its curvature as in step 6 from the boundary
+    centres. A face piece between two `kLiquid` cells whose centre values differ in sign is crossed: its `low_share` is
+    $b_"low" \/ (b_"low" - b_"high")$ from the boundary distances $b_"low"$ and $b_"high"$ at its two centres,
+    raised to at least 0.05. Take its curvature as in step 6 from the boundary
     distance, in the low cell, positive when the low liquid bulges out, and its surface tension from the pair of
     materials.]),
   ("2", [Liquid cells], [A cell is `kLiquid` when its centre distance is negative and its `filled_volume` is
@@ -4386,13 +4391,14 @@ the surface-tension steps need, and the step limit that goes with it, are in @se
     own four corners. `open_area` is the part with solid distance above 0, `air_open_area` the part of it with liquid
     distance above 0, and `solid_volume_rate` is the blocked area times the solid's velocity along the face normal.]),
   ("5", [Pressure distance], [For a face piece between two liquid cells, `pressure_distance` is `center_distance`.
-    For one between a liquid cell and an air cell, take the `liquid_share` of @eq:liquid-share, raise it to at least
-    0.05 (counting each raise in `lengthened_distance_count`) and multiply it by `center_distance`.]),
+    For one between a liquid cell and an air cell, take the `liquid_share` of @eq:liquid-share, raise it to the
+    floor of 0.05 (counting each raise in `lengthened_distance_count`) and multiply it by `center_distance`.]),
   ("6", [Curvature], [For every liquid cell that touches air, from its centre distance and its 18 curvature points
     at the cell's own width, take the gradient and the second derivatives by centred differences and form the curvature
     of @eq:curvature. A gradient shorter than `1e-8` is `kSurfaceDirectionUnclear`.]),
-  ("7", [Step limit], [Over the surface cells, take $sqrt((rho_"low" + rho_"high") h^3 \/ (4 pi sigma))$ and keep the
-    smallest. A `step_duration` above it is `kStepTooLongForSurfaceTension`.]),
+  ("7", [Step limit], [Over the surface cells, take $sqrt((rho_"low" + rho_"high") h^3 \/ (4 pi sigma))$, a quarter
+    of the period of the shortest surface wave a cell can hold, and keep the smallest. A `step_duration` above it is
+    `kStepTooLongForSurfaceTension`.]),
   ("8", [Thin solid], [A `kLiquid` cell with liquid on both sides of a thin solid is `kCellSplitBySolid`.]),
 )
 
@@ -4411,9 +4417,9 @@ are in series, so their resistance to acceleration adds, and the density of the 
 
 $ rho_f = (rho_"low" d_"low" + rho_"high" d_"high") / (d_"low" + d_"high"), $ <eq:face-density>
 
-the `face_density`. The parts are half the width of each cell, or, at a boundary between two liquids, the shares
-$d_"low" = "low_share" dot "pressure_distance"$ and $d_"high" = (1 - "low_share") dot "pressure_distance"$ of
-@sec-liquid-surface. At an end that is air, the density of the liquid cell alone is used. Then
+the `face_density`. The parts are half the width of each cell, or, at a boundary between two liquids, the parts
+$d_"low" = "low_share" dot "pressure_distance"$ and $d_"high" = (1 - "low_share") dot "pressure_distance"$, with the
+`low_share` of @sec-liquid-surface. At an end that is air, the density of the liquid cell alone is used. Then
 
 $ "velocity_per_pressure" = (Delta t) / (rho_f dot "pressure_distance"), \
   "flow_per_pressure" = "open_area" dot "velocity_per_pressure". $
@@ -4430,16 +4436,17 @@ $ "reference_pressure" = p_"air" + sigma kappa, \
   "pressure_jump" = 0, $
 
 where $sigma kappa$ is the surface tension times the curvature (@sec-tension), so surface tension is counted once. The
-air pressure $p_"air"$ is taken from the first of these that applies, in this order. If the air cell belongs to a sealed
-gas blob, the connection is a connection to the blob and its other end is the pressure of the blob plus the reference
-pressure. Otherwise, if the air cell holds tracked gas (`holds_tracked_gas`), it is the `gas_pressure_above_atmosphere`
-of that cell, which is the pressure committed at the end of the last step because the gas solve runs after the liquid's:
-one step late. Otherwise, if the cell is in an enclosed and resolved air pocket, it is the pocket's
-`pressure_above_atmosphere` (@sec-air-pockets). Otherwise it is 0, the atmosphere; this includes the air beyond the edge
-of the grid, and a face piece at the edge of the grid with open area has air at atmosphere on its other end. At a
-boundary between two liquids there is no reference pressure, and the surface tension is a jump instead:
-$"pressure_jump" = -sigma kappa$, with no viscous term, because the joint solve of a viscous scene carries the viscous
-stress itself.
+air pressure $p_"air"$ is taken from the first of these that applies, in this order. If the air cell belongs to a
+sealed gas blob, the connection is a connection to the blob and its other end is the pressure of the blob plus $sigma
+kappa$ plus the `gas_pressure_above_background`, the amount by which the blob's gas is above the background pressure
+of the gas around it. Otherwise, if the air cell holds tracked gas (`holds_tracked_gas`), it is the
+`gas_pressure_above_atmosphere` of that cell, which is the pressure committed at the end of the last step because the
+gas solve runs after the liquid's: one step late. Otherwise, if the cell is in an enclosed and resolved air pocket, it
+is the pocket's `pressure_above_atmosphere` (@sec-air-pockets). Otherwise it is 0, the atmosphere; this includes the
+air beyond the edge of the grid, and a face piece at the edge of the grid with open area has air at atmosphere on its
+other end. At a boundary between two liquids there is no reference pressure, and the surface tension is a jump
+instead: $"pressure_jump" = -sigma kappa$, with no viscous term, because the joint solve of a viscous scene carries
+the viscous stress itself.
 
 *What a cell receives.* With $s = +1$ for the low cell of a face piece and $s = -1$ for the high cell, the flow through
 the piece counts as outflow of the low cell and inflow of the high cell. The flow in the velocity before the pressure
@@ -4472,9 +4479,10 @@ then the connections by ascending `face_piece_index`, then the faces of blocking
 (`face_piece_index`, `material_set`), then the terms of sealed gas blobs by ascending `face_piece_index`. One thread
 adds all the terms of one cell. The faces of blocking materials, such as snow, and the sealed gas blobs enter the
 equations of the solve in this way; their terms come with the coupled solve and not with this section. A cell that
-pushes a free solid has one more term: $Delta t$ times the cell's own force and torque on the solid for each unit of
-pressure, each divided by the solid's mass or its inertia and multiplied by the sums of those forces and torques over
-all cells that push the same solid, taken in the solid's sorted order.
+pushes a free solid has one more term, added on the left side: $Delta t$ times the cell's own force and torque on the
+solid for each unit of pressure, each divided by the solid's mass or by its inertia at the start of the step, and
+multiplied by the sum over all cells that push the same solid, taken in the solid's sorted order, of each cell's force
+and torque times that cell's pressure. It couples the cell to every other cell that pushes the solid.
 
 *A check of the signs.* Take two cells of one size with the density $rho$ and the centre distance $d$, whose only
 opening is the face piece between them, of area $A$, and give that face the velocity $u > 0$ from the low cell to the
@@ -4515,7 +4523,7 @@ Inside a sealed blob (below) the volume cannot change, so the rates of its cells
 $lambda$ so that the filled volumes times the clamped rates add up to 0: $lambda$ is found by 64 bisections of the
 condition $sum "filled_volume" dot "clamp"("raw_rate" - lambda, plus.minus "max_rate") = 0$.
 
-*Blobs and the free constant.* If every cell of a connected set of equations has liquid on all sides, pressure appears
+*Blobs and the free constant.* If every cell of a connected set of equations has no air end, pressure appears
 in the equations only as differences, and adding one number to every pressure of the set changes nothing: the equations
 fix the pressure up to a constant, as in the check above. A blob is such a connected set of equations; its label is the
 smallest `cell_index` of its cells. Cells are in one blob when they are joined by connections, by pushing the same free
@@ -4557,8 +4565,9 @@ surface. The distance field is flat at a surface cell when $|bold(g)| < 10^(-8)$
 then unclear:
 `kSurfaceDirectionUnclear`.
 
-*A step that is too long.* Surface tension is applied at the start of a step, so a step longer than the period of the
-fastest surface wave that a cell can hold lets the surface oscillate with growing size. Over the surface cells, the
+*A step that is too long.* Surface tension is applied at the start of a step, so a step longer than a quarter of
+the period of the shortest surface wave that a cell can hold (wavelength $2 h$) lets the surface oscillate with
+growing size. Over the surface cells, the
 smallest of
 
 $ Delta t_sigma = sqrt(((rho_"low" + rho_"high") h^3) / (4 pi sigma)) $

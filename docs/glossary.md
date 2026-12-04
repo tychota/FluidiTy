@@ -53,7 +53,7 @@ listed; they arrive with the module that settles them (`docs/design/programme.md
 | `into_...`, `out_of_...` | Direction of a flow or normal, always naming the thing: `flow_into_liquid`, `normal_out_of_solid`. | inward (without the thing), outward (without the thing), outward_normal |
 | `touching` | Shares a boundary with. | incident |
 | `partly_filled_cell` | A cell crossed by a solid or by the liquid surface. | cut cell |
-| `open_area` | m2. Area of a face not blocked by solid. | |
+| `open_area` | m2. Area of a face not blocked by solid. | aperture |
 | `open_fraction` | No unit, 0 to 1. The open area as a fraction of the face area. | aperture |
 | `liquid_covered_area` | m2. Area of a solid face that liquid touches. | wetted |
 | `cell_eighth` | One of the 8 sub-boxes of a cell, numbered `x + 2 y + 4 z`, 0..7, where each of x, y and z is 0 for the low half and 1 for the high half (`ComputeSmallCell`, `ComputeCellEighth`). | octant |
@@ -230,9 +230,9 @@ listed; they arrive with the module that settles them (`docs/design/programme.md
 | `face_density` | kg/m3. The density of the liquid on the path between two cell centres, the two parts in series (`<eq:face-density>`). | inverse_density, mobility |
 | `GeometrySnapshot` | Where the liquid is in one try: distances, volumes, areas, curvature. Built once, read by pressure, viscosity, solids, gas and the checks. | FrozenLiquidBoundaryGeometry3D, freeze (for building the snapshot; noted only beside: snapshot, geometry, liquid, boundary) |
 | `distance_to_solid` | m. Distance to the nearest solid, negative inside it. | signed distance |
-| `AirPocket` | A connected body of air cells enclosed by liquid, solid or the edge of the grid, with its class `kVented`, `kUnknownFrontier` or `kEnclosed`. | cavity, LiquidAirComponent3D |
+| `AirPocket` | A connected body of air cells bounded by liquid, solid or the edge of the grid, with its class `kVented`, `kUnknownFrontier` or `kEnclosed`. | cavity, LiquidAirComponent3D |
 | `bulk_stiffness` | Pa. How many pascals a liquid needs for one unit of relative volume loss, at the pressure it is at. Textbook: bulk modulus. | bulk_modulus |
-| `ladder`, `rung` | The coarser equation sets that one pass down and up corrects a solve with (`<sec-pressure-solve>`). A rung is one of them; rung 0 is the cell equations themselves, and each rung above merges the cells of the one below. Textbook: multigrid hierarchy, level. | multigrid hierarchy, hierarchy |
+| `ladder`, `rung` | The coarser equation sets that one pass down and up corrects a solve with (`<sec-pressure-solve>`). A rung is one of them; rung 0 is the cell equations themselves, and each rung above merges the cells of the one below. Textbook: multigrid hierarchy, level. | hierarchy (alone) |
 | `own_weight` | m3/(Pa s). Of a cell equation: the squeeze allowance plus the flow per pressure of every connection, the number that multiplies the cell's own pressure. Textbook: diagonal of the matrix. | |
 | `connection_scale` | No unit, 0 to 1 for each face piece. A factor on the flow per pressure of a connection in the ladder and in `own_weight`, given by the joint viscosity and pressure solve so that the ladder follows the viscous response of the faces; 1 when none is given. | |
 | `PressureBuffers` | The working buffers of the pressure stages. | MacPressureWorkspace3D |
