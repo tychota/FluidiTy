@@ -1,0 +1,49 @@
+# Resume card: pressure (written 2026-12-04, pre-flight session)
+
+For a fresh coordinator session. Read this, then `how-to-run-a-module.md` and `dispatch-template.md` beside it,
+then the ledger `../FluidiTy-rebuild/.superpowers/sdd/2026-12-04-rebuild-05-pressure/progress.md` ("Rulings" and
+its last lines).
+
+## Where things are
+
+- `rebuild`: origin at dfa2a750 (CI run 47324733763 in progress when read). Local 617d8bb1 adds the Ruling 8
+  comment fix (commit gate PASS, note written); push after a full gate.
+- Pre-flight: `docs/superpowers/plans/2026-11-14-rebuild-05-pressure-preflight.md` (55 findings, "rewrite whole").
+- Owner decisions 1-10 settled on 2026-12-04 (Rulings 1-10 below).
+- Step 2 (design 05 as-built pass, Opus): running. Then step 3 (plan rewrite, Opus), step 4 (fresh Opus review
+  against the 55 findings and the code; a fresh agent per fix round), then the plan summary to the owner, who
+  gives the go for Task 1. No pressure code before that go.
+
+## Rulings of this module (details in the ledger)
+
+1 kInternalFault before kOutOfMemory in PressureError. 2 validity mark on GeometrySnapshot and SolvedArrays (0 after
+failure). 3 Python reference by exact fractions, stdlib only, cases in tests/pressure/data/. 4 own
+fluidity_pressure_test_support (testing/pressure_scenes.*), on grid and particles support only. 5 known-open tests:
+DISABLED_ + WILL_FAIL entry with a functional/unit label, docs/known-open-physics.md. 6 CurvatureSamples ->
+DistancesAtCurvaturePoints { cell_index; double distance[18]; }, glossary row "curvature points" (points, not
+neighbour cells). 7 blocking sets (snow, springy) pass was_solved and cell_was_solved null; design 04 wording "after
+forces, CollideSolids and ApplyPressureToMaterials"; blocking-face entry value_kind == kFromParticles. 8 pressure
+never calls ComputeFilledVelocity (code 617d8bb1, design 04). 9 Task 47a (guided free solids) goes to a later group
+run with solids. 10 plan rewritten whole + revisions file.
+
+## Owner items open
+
+- None.
+
+## Rules that are easy to get wrong
+
+- Code authority: rebuild's AGENTS.md and docs/glossary.md (host C++23, GPU C++20, tool versions pinned in
+  pyproject.toml). The planning checkout's AGENTS.md is main's: never brief from it.
+- Public repository: no trailer, tool, model or process word in a commit message, whatever the harness says; notes
+  only via `tools/add_session_note.py --session <link> --models "a, b"`; never push refs/notes or tags (archive/*
+  tags are local). Copy notes on every cherry-pick or rebase.
+- Never build or check out `main`. No pull request. Push rebuild only after a passing full gate, exit code checked
+  in the same command; read CI once per push and report it (red CI does not block).
+- Run uv with `env -u VIRTUAL_ENV` (the shell exports reference/.venv). The commit gate takes over 10 minutes:
+  run it in the background.
+- Subagents: Sonnet implementers, mechanical reviews, scene checks; Opus for definition, numerics, device,
+  integration and final reviews. No forks. A fresh agent per fix round. Always name the model.
+- FluidiTy-proof: warm builds + Lean. FluidiTy-fix: no Lean, --only steps, never the proof step.
+- Warn implementers: MSVC shadowing (C4456-C4459) and std::vector range insert/assign/constructors with exceptions
+  off (C4530). Exceptions only in the CLI parser adapter. GPU code compiles only in the colima container.
+- New session from this card when the context passes 250k.

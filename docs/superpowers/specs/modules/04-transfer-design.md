@@ -208,7 +208,7 @@ struct GridSnapshot {                                         // NEW. Read-only 
   grid::FaceValues<FilledVelocitiesAtFace> filled;           // One entry per side in sides_reaching.
   // After pressure only: the same, filled from solved source faces only (5.5), for every face and every side in
   // sides_reaching (a face with no solved source and no solid is kNoSolvedSource, not an error). Empty (no room)
-  // before forces, and after pressure when no solve wrote this set's faces and the caller wants none. With room and
+  // before forces, and after pressure for a set that passes was_solved null and wants none. With room and
   // was_solved null, every entry of a side reaching a face of the range is {side, 0, kNoSolvedSource}
   // (as built, Task 32; Ruling 24).
   grid::FaceValues<FilledVelocitiesAtFace> filled_from_solved;
@@ -227,18 +227,20 @@ std::expected<void, TransferFailure> SaveGridBeforeForces(const SaveGridInputs& 
                                                           TransferBuffers& transfer_buffers);
 // velocity_after_pressure: m/s, the set's face velocity after the solve that wrote it (pressure::SolvePressure
 // or viscosity::SolveViscosityAndPressure for the liquid set, gas::SolveGas through SolvedGasArrays for the gas
-// set). For a set that no solve writes (snow, springy solids), the set's
-// GridFromParticles::velocity after forces and solids::CollideSolids.
-// was_solved: 1 for each face that solve corrected (pressure::ComputeWasSolved); null when no solve wrote the
-// set's faces. A face with was_solved whose value_kind was kNoValue is recorded as kFromSolve in the snapshot;
+// set). For a blocking set (snow, springy solids), the set's GridFromParticles::velocity after forces,
+// solids::CollideSolids and solids::ApplyPressureToMaterials (which writes the velocity the liquid's solve gave
+// its faces in contact with the liquid).
+// was_solved: 1 for each face that solve corrected (pressure::ComputeWasSolved); null for a blocking set, whose
+// solved faces stay kFromParticles sources (pressure design, Ruling 7), and for a set no solve reaches.
+// A face with was_solved whose value_kind was kNoValue is recorded as kFromSolve in the snapshot;
 // no solve writes a FaceValueKind. Other kinds are kept. A face with no solved source never fails here
 // (FillKind::kNoSolvedSource, 5.5); the plain `filled` entries fail kFaceCannotBeFilled as before forces (5.4).
 std::expected<void, TransferFailure> SaveGridAfterPressure(
     const SaveGridInputs& inputs, const grid::FaceValues<double>& velocity_after_pressure,
     const grid::FaceValues<std::uint8_t>* was_solved, GridSnapshot& after_pressure,
     TransferBuffers& transfer_buffers);
-// filled_velocity.h (formula). For callers that need a value where no particle of the snapshot's set reaches
-// (pressure, on the before-forces snapshot of the set holding the liquid).
+// filled_velocity.h (formula). The value a particle of one side reads at any face of a saved snapshot; used by
+// the before-forces snapshot stage.
 struct FilledVelocityInputs {                                 // NEW
   grid::FacePlaceIndex face;
   contact::PlateSide side;
@@ -286,7 +288,8 @@ struct GridToParticlesInputs {                                // NEW
   // sides_reaching is read: it says which snapshot entries a particle may read.
   const GridFromParticles& grid_from_particles;
   // 1 per cell: particles in this cell read after-pressure values from solved faces only (5.5). From the
-  // solve that wrote this set's faces; null when none did (as was_solved in SaveGridAfterPressure).
+  // solve that wrote this set's faces; null for a blocking set and a set no solve reaches (as was_solved in
+  // SaveGridAfterPressure).
   // GridToParticles fails kFaceCannotBeFilled (the particle's id, the face) when a particle in a solved cell reads
   // a face whose filled_from_solved entry is kNoSolvedSource (5.5).
   const grid::CellValues<std::uint8_t>* cell_was_solved;
@@ -324,7 +327,7 @@ indexed at run time (nvcc rejects `std::array::operator[]` on the device; a name
 device storage); the two pointers of `GridSnapshotOnProcessor` are `const FilledVelocitiesAtFace*`.
 `BuildCellsFromParticles` fails `kBadInput` for `ingredient_count` 0, and `BuildGridSnapshot` fails `kBadInput` for
 `GridTime::kBeforeForces` with `FilledFromSolved::kKept`, each before any piece: `kNotKept` is passed for every
-before-forces snapshot and for an after-pressure snapshot of a set no solve writes.
+before-forces snapshot and for an after-pressure snapshot of a set that passes `was_solved` null.
 
 As built (Tasks 3, 5 and 22): `TransferFailure` has a default for every field (error `kNone`, id 0, face
 `grid::kNoIndex`, axis X, magnitude 0) and is 32 bytes with `particle_id` at 8, `face` at 16, `axis` at 20 and
@@ -423,7 +426,7 @@ std::expected<SolidsAtFaces, TransferFailure> BuildSolidsAtFaces(RunOn run_on, s
                                                                  RunMemory& run_memory);
 std::expected<GridFromParticles, TransferFailure> BuildGridFromParticles(RunOn run_on, std::uint32_t max_cell_blocks,
                                                                          RunMemory& run_memory);
-enum class FilledFromSolved : std::uint8_t { kNotKept, kKept };  // kNotKept: a set no solve writes.
+enum class FilledFromSolved : std::uint8_t { kNotKept, kKept };  // kNotKept: a set passing was_solved null.
 std::expected<GridSnapshot, TransferFailure> BuildGridSnapshot(RunOn run_on, std::uint32_t max_cell_blocks,
                                                               GridTime time, FilledFromSolved filled_from_solved,
                                                               RunMemory& run_memory);
@@ -432,7 +435,7 @@ std::expected<CellsFromParticles, TransferFailure> BuildCellsFromParticles(RunOn
 
 // transfer_memory_estimate.h (CPU only). The rows this module's buffers allocate from (base/memory_count.h).
 // Rows of GridFromParticles, both GridSnapshots and CellsFromParticles carry copies = material_set_count;
-// sets_without_solve is how many sets no solve writes (their filled_from_solved row is not allocated).
+// sets_without_solve is how many sets pass was_solved null (their filled_from_solved row is not allocated).
 // Changed (A58): one row per array (a row that summed several arrays is split by member), so
 // ComputeRunMemoryBytes of the rows equals the bytes the builders hand out.
 std::vector<MemoryEstimateEntry> BuildTransferMemoryEstimate(std::uint32_t ingredient_count, std::size_t material_count,
@@ -615,8 +618,8 @@ This design first wrote `contact::SideId` (a 64-bit integer) and `contact::PerPa
 array the step passes, and `pressure::ComputeWasSolved(equations, was_solved, cell_was_solved)` for the two
 arrays this module reads (`grid::FaceValues<std::uint8_t>`, `grid::CellValues<std::uint8_t>`). Transfer
 includes no pressure header and depends on no pressure hook (A5): the step passes the arrays, and transfer
-itself records `kFromSolve` for faces either solve wrote. Pressure may call `ComputeFilledVelocity` on the
-before-forces snapshot of the set holding the liquid.
+itself records `kFromSolve` for faces either solve wrote. Blocking sets (snow, springy solids) pass `was_solved`
+and `cell_was_solved` null (pressure design, Ruling 7).
 
 **Viscosity (PROVIDED by viscosity 3):** in scenes with a viscous ingredient the velocity after the solve
 comes from `viscosity::SolveViscosityAndPressure` (A5, A6); `was_solved` and `cell_was_solved` still come from
@@ -630,8 +633,9 @@ decision 7), which the step passes into `MixInputs`. The gas material passes sha
 **Solids (PROVIDED by solids 3):** `solids::ComputeSolidsAtFaces` fills `SolidsAtFaces` at the start pose
 (elapsed 0) and at the end pose (elapsed `step_duration`). `solids::CollideSolids` reads each set's
 `GridFromParticles` (`mass`, `value_kind`, `velocity` through `MaterialSetFaces`) and that set's
-`CellsFromParticles::mass`, and changes the set's `velocity` in place before `SaveGridAfterPressure` of a set
-no solve writes.
+`CellsFromParticles::mass`, and changes the set's `velocity` in place; after the liquid's solve
+`solids::ApplyPressureToMaterials` writes each blocking set's solved face velocities into the same `velocity`,
+before that set's `SaveGridAfterPressure` (with `was_solved` null).
 
 **Step (PROVIDED by step 3, after `changes-to-apply.md` "10 Step"):** holds the scene's material sets (from
 I/O: which materials form a set) as one `material_is_counted` array per set, checks them once with
@@ -866,8 +870,11 @@ side `s` is at the face (`kSolidVelocity`), else `kNoSolvedSource` with velocity
 that nothing solved never fails the stage. `GridToParticles` fails `kFaceCannotBeFilled` only when a particle in a
 solved cell reads a `kNoSolvedSource` entry. `was_solved` and `cell_was_solved` come from whichever solve wrote the
 set's faces (A5: `SolvePressure` or `SolveViscosityAndPressure`, through `pressure::ComputeWasSolved`; for the
-gas set, `gas::SolveGas` through `SolvedGasArrays`). For a
-set no solve writes they are null: no face is solved, every usable face is read directly or filled once, and
+gas set, `gas::SolveGas` through `SolvedGasArrays`). For a blocking set (snow, springy solids) they are null,
+although `solids::ApplyPressureToMaterials` writes its faces' solved velocity: those faces are `kFromParticles`
+sources carrying it, and a `cell_was_solved` would make its particles read a solved-only fit and drop valid faces
+(pressure design, Ruling 7). For a set passing null no face is solved, every usable face is read directly or
+filled once, and
 `filled_from_solved` is empty or, when the snapshot has room for it, holds `kNoSolvedSource` with velocity 0 for every
 side reaching a face of the range, even where a solid of the side is at the face (no `kSolidVelocity`), so no entry of
 an earlier try is ever read (as built, Task 32; Ruling 24). A face that was `kFromGridOnlyRegion` keeps that kind
@@ -949,9 +956,11 @@ scene's (I/O, carried by the step); transfer only honours `material_is_counted`.
 for set in material_sets (any order; outputs do not depend on it):
   ParticlesToGrid(set) -> grid_from_particles[set];  ComputeCellsFromParticles(set) -> cells_from_particles[set]
   SaveGridBeforeForces(set) -> before_forces[set]
-... forces, solids::CollideSolids (the contact rule between sets at shared faces), the solves ...
+... forces, solids::CollideSolids (the contact rule between sets at shared faces), the solves,
+    solids::ApplyPressureToMaterials (the blocking sets' solved face velocities) ...
 for set in material_sets:
-  SaveGridAfterPressure(set, velocity of that set after its solve or after CollideSolids, was_solved or null)
+  SaveGridAfterPressure(set, velocity of that set after its solve, or for a blocking set after forces,
+                        solids::CollideSolids and solids::ApplyPressureToMaterials; was_solved, null for a blocking set)
   GridToParticles(set) -> grid_at_particles[m] for each counted material m
 ```
 
@@ -971,9 +980,9 @@ the set holding the liquid set. A scene with one set passes all ones and behaves
 
 **Memory per extra set** (grid: 240 face places, 64 cell places per cell block; `I` scene ingredients):
 `GridFromParticles` 61 B x 240 = 14 640 B; `GridSnapshot` before forces 67 B x 240 = 16 080 B; after pressure
-115 B x 240 = 27 600 B (67 B x 240 = 16 080 B for a set no solve writes: `filled_from_solved` is not
+115 B x 240 = 27 600 B (67 B x 240 = 16 080 B for a set passing `was_solved` null: `filled_from_solved` is not
 allocated); `CellsFromParticles` (24 + 8 I) B x 64 = 1 536 + 512 I B. Total 59 856 + 512 I bytes per cell
-block (about 60 kB, 48 336 + 512 I for a set no solve writes). Figures are `sizeof` per face (the memory estimate
+block (about 60 kB, 48 336 + 512 I for a set passing null). Figures are `sizeof` per face (the memory estimate
 equals what the builders hand out, section 7): `GridFromParticles` 5 doubles 40 + kind 1 + `SidesAtFace` 20
 (2 x `PlateSide` 8 + count 1, padded) = 61; snapshot before forces velocity 8 + kind 1 + `is_source` 1 + side 8 +
 `outside_solid` 1 + `filled` 2 x `FilledVelocity` 24 = 48, total 67; `filled_from_solved` adds 48, total 115.
@@ -1314,7 +1323,8 @@ instruction" below means: recommended option (owner's standing instruction, 2026
 3. **"Solved faces only" after pressure, for every scene.** `main` applies 5.5 only in one scene mode.
    Options: (a) always, for particles in solved cells; (b) never; (c) a setting. Recommendation: (a); a scene
    mode is an anti-goal and this rule is what removed the 2 % volume drift.
-   Decision: (a), for faces written by either solve (A5); a set no solve writes passes null. Standing
+   Decision: (a), for faces written by either solve (A5); a blocking set (snow, springy solids) passes null
+   (pressure design, Ruling 7). Standing
    instruction (owner-questions Q23).
 4. **Fill radii.** `main`: liquids try 2 cell widths then copy the nearest face; elastic particles also try
    3 and 4. Options: (a) radii 2, 3, 4 (`ComputeFillRadiusInCells`) for every material; (b) `{2}` for all; (c) per
