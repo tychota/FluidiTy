@@ -44,6 +44,12 @@
 #import "figures/grid_snapshots.typ": grid-snapshots-figure
 #import "figures/filled_face.typ": filled-face-figure
 #import "figures/fixed_order.typ": fixed-order-figure
+#import "figures/pressure_partly_filled_cell.typ": partly-filled-cell-figure
+#import "figures/pressure_face_piece_flow.typ": face-piece-flow-figure
+#import "figures/pressure_air_pockets.typ": air-pockets-figure
+#import "figures/pressure_ladder.typ": pressure-ladder-figure
+#import "figures/pressure_coupled_faces.typ": coupled-faces-figure
+#import "figures/pressure_solve_batches.typ": solve-batches-figure
 
 #let serif = ("Equity OT A", "Libertinus Serif")
 #let sans = ("Hermes Maia OT 3", "Libertinus Sans")
@@ -4310,12 +4316,21 @@ distance below 0 and solid distance above 0 is an exact shape that can be clippe
 are above 0. A tetrahedron whose four liquid distances are all 0 holds no liquid. The solid may have any shape, because
 only its distance at the corners is read.
 
-A cell that a solid or the surface crosses is a `partly_filled_cell`. When a scene has a viscous ingredient, the
+A cell that a solid or the surface crosses is a `partly_filled_cell` (@fig-partly-filled-cell). When a scene has a
+viscous ingredient, the
 liquid part of each tetrahedron (it is convex, since both distances are linear in it) is cut further by the three
 mid-planes of the cell, and the volume of each piece goes to the cell eighth it lies in. The eight values add up to
 `filled_volume` within rounding. The same clipping gives the centre and area of the solid's surface that liquid
 touches inside the cell (`liquid_covered_solid_centre`, `liquid_covered_area`), and for a face piece the centre of its
 open part under liquid (`liquid_covered_open_centre`). The viscosity solve reads these; the pressure does not.
+
+#figure(
+  partly-filled-cell-figure(),
+  placement: auto,
+  caption: [A cell that a slanted solid and the liquid plane cross: all six tetrahedra share the diagonal from corner
+    0 to corner 7, and the liquid part of each one is clipped exactly, as the cut shows in the first. A face
+    piece is cut along its own diagonal into two triangles.],
+) <fig-partly-filled-cell>
 
 *Areas, from one source.* A face piece is cut into two triangles along the diagonal that the tetrahedra give it. Its
 `open_area` is the part of the triangles whose solid distance is above 0, and its `air_open_area` the part of that
@@ -4345,6 +4360,16 @@ where $theta$ is the `liquid_share`, the part of the way from the liquid centre 
 liquid (Gibou et al. [23]). A surface that lies very near the liquid centre would give a share near 0 and a huge
 `flow_per_pressure`, so the share is raised to at least `kMinLiquidShare`, 0.05, and each raise is counted in
 `lengthened_distance_count`.
+
+Between a big cell and four small ones the pressure distance is found piece by piece (@fig-face-piece-flow).
+
+#figure(
+  face-piece-flow-figure(),
+  placement: auto,
+  caption: [Each of the four face pieces of the big cell carries its own flow and its own `pressure_distance`, the
+    sum of $d_"low"$ and $d_"high"$ measured from the two centres; where the other end is air, the distance
+    stops at the surface, the `liquid_share` of the way.],
+) <fig-face-piece-flow>
 
 *Two limits.* A thin solid that leaves liquid on both of its sides inside one `kLiquid` cell cannot be described by
 the cell's single pressure: that is the error `kCellSplitBySolid`, and the remedy is smaller cells. The curvature that
@@ -4632,6 +4657,16 @@ overlap, then to the lower old `blob_id`. Gas that reaches a vented pocket, a po
 recorded in the `BlobHistory`; gas that reaches an unknown frontier is `kAirPocketFateUnknown`. A newly enclosed,
 resolved pocket with no gas starts at `atmosphere_pressure`, 101325 Pa.
 
+The three classes are drawn in @fig-air-pockets.
+
+#figure(
+  air-pockets-figure(),
+  placement: auto,
+  caption: [The enclosed bubble is closed in by liquid, the vented pocket reaches the sky, and the pocket on the
+    right opens into a block that does not exist and touches a solid, so no one knows where its opening
+    leads.],
+) <fig-air-pockets>
+
 *Pressure.* An enclosed pocket that is resolved follows
 
 $ p = p_"rest" (V_"rest" / V_"air")^gamma, \
@@ -4680,6 +4715,15 @@ of its equations. Up: the value of each coarser cell is copied to its members, a
 follows. A blob that has at most 32 cells at rung 0 passes to rung 1 unchanged and is solved there, not smoothed at
 rung 0. The direct solve has room for a fixed number of values; a blob that does not fit takes one pass down and one
 up at its last rung instead, counted in `blobs_without_direct_solve`.
+
+@fig-pressure-ladder shows the merges for a blob of mixed sizes.
+
+#figure(
+  pressure-ladder-figure(),
+  placement: auto,
+  caption: [Rung 1 merges the four small siblings into their big cell first; rung 2 merges cells whose halved
+    coordinates agree. The gather goes up the ladder and the copy to the members comes back down.],
+) <fig-pressure-ladder>
 
 *A sealed blob.* The equations of a sealed blob fix its pressure only up to a constant, and they can be solved only if
 the right side adds up to 0. No cell is pinned. The right side of the conjugate gradient method has the total of each
@@ -4943,6 +4987,16 @@ equation of the blob is checked as a cell is: $|"inflow_gas" + "heat_volume_rate
 with the inflow taken from the corrected velocity; the largest such rate is `max_sealed_gas_volume_error_rate`, and it
 is not part of the `net_volume_change`.
 
+@fig-coupled-faces shows both kinds of term in one column.
+
+#figure(
+  coupled-faces-figure(),
+  placement: auto,
+  caption: [A column of liquid under a layer of snow, beside a sealed gas pocket drawn as one extra node: the snow
+    adds a two-point weight at each face, the gas node joins the cells around the pocket, and both are solved
+    with the liquid.],
+) <fig-coupled-faces>
+
 *Why the system stays symmetric.* Every term of a material is $g (bold(e)_a - bold(e)_b)(bold(e)_a - bold(e)_b)^T$ for
 two solved ends or $g bold(e) bold(e)^T$ for one, with $g > 0$, the same form as a connection. Eliminating a blob is
 taking the Schur complement of a symmetric positive semidefinite system with a positive pivot, which is again one. The
@@ -5009,6 +5063,15 @@ they are one sweep: *three sweeps for each iteration, four with a sealed blob.* 
 equations takes about 5 sweeps (counts, equations, labels, relabel and classes, rung 1) and, when a sealed blob
 exists, the volume correction takes 64 sweeps of two cell arrays, one for each bisection. After them the correction of
 the velocity and the check take 2 sweeps, and a restart of the iteration costs 2.
+
+@fig-solve-batches draws the sweeps of one iteration.
+
+#figure(
+  solve-batches-figure(),
+  placement: auto,
+  caption: [One iteration over three solve batches: sweeps A to D load every batch in turn, the rungs from 1 up sit
+    on the processor between sweeps B and C, and each load writes a batch in and reads it back.],
+) <fig-solve-batches>
 
 *Sums and labels do not depend on the cut.* There are two sum rules, and both are those of step 20 of
 @proc-solve-pressure. A grid-wide total is one partial for each cell block, its places in ascending order, and then
