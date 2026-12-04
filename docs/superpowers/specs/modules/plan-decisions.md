@@ -955,7 +955,7 @@ void ResetSolveCopyReport(SolveBatches& batches);
   a connection; its far end lies in the same touching layer as a connection's, so no special handling. The solved
   material velocity of an entry is written by the batch whose range stores the entry's face place (the input is
   sorted by `face_piece_index`, so each batch writes one contiguous run).
-- **Failures and cancel.** A sweep runs every batch and keeps the smallest failure key (step, cell, face piece:
+- **Failures and cancel.** A sweep runs every batch and keeps the smallest failure key (key number, place, detail:
   an integer minimum, exact), so the failure is the one-piece failure. The cancel flag is read before every batch
   load (`kCancelled`). In the batched layout every output (`SolvedArrays`, `AirPocketArrays`, viscosity's two
   outputs, gas try amounts) is written only in the last write-back sweep after acceptance, so on any failure the

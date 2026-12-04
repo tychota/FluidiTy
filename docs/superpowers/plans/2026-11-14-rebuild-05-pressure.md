@@ -291,8 +291,8 @@ Consumed names are in `src/fluidity/{base,grid,particles,transfer,contact}/*.h`,
   Size_Is16Bytes`; `ToPressureFailureKey, PlaceAboveTwoToThe24_KeepsItsOrder` (pass 3, cell place `2^24 + 5`, 1 detail:
   `3 * 2^56 + 2^24 + 5`; face place `2^30`, detail 7 of 18: item `18 * 2^30 + 7`),
   `ItemAtTwoToThe56_IsInternalFaultKey`, `DetailNotBelowDetailsPerPlace_IsInternalFaultKey`,
-  `ItemProductOverflows_IsInternalFaultKey` (place 2^60, detail 0 of 18), `PassAt255_IsInternalFaultKey` (pass 255,
-  place 0). Rejects: a skipped entry; a 32-bit place; an unchecked product.
+  `ItemProductOverflows_IsInternalFaultKey` (place 2^60 + 1, detail 0 of 16, wraps to 16: key `2^64 - 2`),
+  `PassAt255_IsInternalFaultKey` (pass 255, place 0). Rejects: a skipped entry; a 32-bit place; an unchecked product.
 ### Task 16: Add the scenes the pressure tests share
 - [ ] **Kind:** integration. **Review:** Opus: (1) does each grid hold the blocks its test says? (2) do ids follow add
   order? **Needs:** 15. **Touches:** `testing/pressure_scenes.{h,cc,test.cc}`. **Brief:** Design 7 "Where the tests
@@ -374,19 +374,18 @@ Consumed names are in `src/fluidity/{base,grid,particles,transfer,contact}/*.h`,
   with `order_buffers`. Plan decision: same bits unless NaN (minima of exact differences and `math::Length`), stated in
   the docstring. Device files over Task 21's scenes; `gpu` by `CheckSameBitsOrBothNaN`.
 ### Task 24: Find the liquid cells and the open area of every face piece
-- [ ] **Kind:** numerics. **Review:** Opus: (1) trace a size-step piece through areas and distance; (2) mark 0 on any
-  failure? **Needs:** 7, 22. **Touches:** `liquid_surface.{h,test.cc}`, `liquid_surface_{cpu.cc,steps.h}`,
+- [ ] **Kind:** numerics. **Review:** Opus: (1) trace a size-step piece through areas, distance; (2) mark 0 on failure?
+  **Needs:** 7, 22. **Touches:** `liquid_surface.{h,test.cc}`, `liquid_surface_{cpu.cc,steps.h}`,
   `geometry_snapshot.{h,cc,test.cc}`, `tests/pressure/liquid_surface_geometry.test.cc`. **Brief:** Design 3
-  `LiquidSurfaceInputs`, `FindLiquidSurface`, `ToGeometrySnapshotOnProcessor`; 5 steps 2 to 5, 8; port
-  `main:liquid_boundary_geometry_3d.cc:765-1072, 1077-1286` (no obstacles, freezes, override). Plan decisions: `kLiquid`
-  (centre `< 0`, filled `> 0`), else `kSolid` (open 0), else `kAir`; an open grid edge is `kLiquidToAir` (share 1, half
-  width); `kLiquidToSolid` for a `kSolid` cell or open 0. Unit, `BuildBoxGrid` 4 x 4 x 4 of 0.1 m:
+  `LiquidSurfaceInputs`, `FindLiquidSurface`, `ToGeometrySnapshotOnProcessor`; 5 steps 2-5, 8; port
+  `main:liquid_boundary_geometry_3d.cc:765-1072, 1077-1286` (no obstacles, freezes, override). Decisions: `kLiquid`
+  (centre `<0`, filled `>0`), else `kSolid` (open 0), else `kAir`; an open edge is `kLiquidToAir` (share 1, half width);
+  `kLiquidToSolid` for a `kSolid` cell or open 0. Unit, `BuildBoxGrid` 4^3, 0.1 m:
   `SolidOfOtherGridVersion_IsWrongGridVersion`, `StepTryZero_IsBadInput`, `ThinSolidWallInCell_IsCellSplitBySolid`,
-  `SolidVolumeRate_IsBlockedAreaTimesNormalVelocity`, `PrivateForm_FacePlacePastTheGrid_IsInternalFault`, Review Focus 3
-  (H centre + 1e-9); `ToGeometrySnapshotOnProcessor, PointsAtTheSnapshotArrays` (viscous null). Functional, both grids:
-  row "Clipping, flat surface" (`FlatSurface_VolumesAndAreasExact` H 0.137, `FlatSurfaceSlantedSolid_MatchesPolyhedra`,
-  `BigFace_EqualsSumOfItsFourPieces`), row `AllZeroMask_IsNoLiquid`, Review Focus 5. Rejects: a big face clipped along
-  the other diagonal.
+  `SolidVolumeRate_IsBlockedAreaTimesNormalVelocity`, `PrivateForm_FacePlacePastTheGrid_IsInternalFault`, Focus 3 (H
+  centre+1e-9); `ToGeometrySnapshotOnProcessor, PointsAtTheSnapshotArrays` (viscous null). Functional, both: row
+  "Clipping, flat surface" (`FlatSurface_VolumesAndAreasExact` H 0.137, `FlatSurfaceSlantedSolid_MatchesPolyhedra`,
+  `BigFace_EqualsSumOfItsFourPieces`), `AllZeroMask_IsNoLiquid`, Focus 5. Rejects: big face cut on other diagonal.
 ### Task 25: Add surface curvature to the liquid snapshot
 - [ ] **Kind:** numerics. **Review:** Opus: (1) is the limit the smallest over surface cells? **Needs:** 24.
   **Touches:** `liquid_surface_{cpu.cc,steps.h}`, `liquid_surface.test.cc`,
@@ -415,12 +414,12 @@ Consumed names are in `src/fluidity/{base,grid,particles,transfer,contact}/*.h`,
   `liquid_boundary_geometry_3d.cc:1175-1235`. Scenes gain `BuildTwoLiquidSurfaces(grid, boundary_height, top_height)`.
   Oil (800, material 1) over water (1000, material 0) in a closed box 0.4 x 0.4 x 0.8: `BuildBoxGrid` w 0.05 (1,024
   cells) and `BuildTwoLevelGrid` 4 x 4 x 8 big cells of 0.1 m split in `[0, 0.4) x [0, 0.4) x [0.1, 0.4)` (464 cells).
-  Oil drop grids (Tasks 51, 74 reuse them): `BuildBoxGrid` 24 x 24 x 32 of 0.0125 m (18,432 cells, 8 block layers of 36
-  blocks), `BuildTwoLevelGrid` 12 x 12 x 16 big cells of 0.025 m split in `[0.025, 0.275)^2 x [0.075, 0.325)` (8,000 +
-  1,304 = 9,304 cells); water fills the box, oil the sphere R 8 w = 0.1 m at (0.15, 0.15, 0.2). Unit:
-  `LiquidsApart_IsEmpty`, `FieldsOfOtherGridVersion_IsWrongGridVersion`, `StaleGeometry_IsWrongStageOrder`; functional:
-  `FlatBoundary_LowShareExact` (z 0.2375: 0.25, 1e-12, curvature 0), `OilDrop_CurvatureTwoOverRadius` (2 %, positive for
-  an oil low cell), `CrossedPieces_ReturnedInFaceOrder`. Rejects: no flip for a water low cell.
+  Oil drop grids, both origin (0, 0, 0) (Tasks 51, 74 reuse them): `BuildBoxGrid` 24 x 24 x 32 of 0.0125 m (18,432
+  cells, 8 block layers of 36 blocks), `BuildTwoLevelGrid` 12 x 12 x 16 big cells of 0.025 m split in `[0.025, 0.275)^2
+  x [0.075, 0.325)` (8,000 + 1,304 = 9,304 cells); water fills the box, oil the sphere R 8 w = 0.1 m at (0.15, 0.15,
+  0.2). Unit: `LiquidsApart_IsEmpty`, `FieldsOfOtherGridVersion_IsWrongGridVersion`, `StaleGeometry_IsWrongStageOrder`;
+  functional: `FlatBoundary_LowShareExact` (z 0.2375: 0.25, 1e-12, curvature 0), `OilDrop_CurvatureTwoOverRadius` (2 %,
+  positive for an oil low cell), `CrossedPieces_ReturnedInFaceOrder`. Rejects: no flip for a water low cell.
 ### Task 29: Find the boundary between two liquids on the GPU
 - [ ] **Kind:** device. **Review:** Opus: (1) is the compaction in ascending piece order? **Needs:** 27, 28.
   **Touches:** `material_boundary_cpu.cc`, device files of `material_boundary`. **Brief:** One thread per piece
@@ -607,14 +606,14 @@ Consumed names are in `src/fluidity/{base,grid,particles,transfer,contact}/*.h`,
   `RisingGasPressureFollowedEachSolve` (100, 150, 225 Pa), "Two liquids at rest" (oil 800 over water 1000, boundary z
   0.2375, Task 28's two grids, public path `ComputeDistanceToSurface` (all, then each material) to `SolvePressure`).
 ### Task 51: Test two liquids that do not mix over many steps
-- [ ] **Kind:** integration. **Review:** Opus: (1) does each step rebuild the fields from the moved boundary? **Needs:**
-  50. **Touches:** `tests/pressure/two_liquids_over_steps.test.cc`. **Brief:** Closed box 0.4 x 0.4 x 0.8, w 0.05 (1,024
+- [ ] **Kind:** integration. **Review:** Opus: (1) fields rebuilt from the moved boundary each step? **Needs:** 50.
+  **Touches:** `tests/pressure/two_liquids_over_steps.test.cc`. **Brief:** Closed box 0.4 x 0.4 x 0.8, w 0.05 (1,024
   cells), oil 800 over water 1000, g 9.81, `mixture_density` by hand; each step `before = previous after - g dt` on Z
-  pieces, the boundary moved by dt times the mean vertical velocity of its crossed pieces, fields rebuilt. Functional,
-  dt 0.005: `FlatLayersAtRest_HydrostaticWithJump` (`p_low - p_high = g (1000 * 0.0125 + 800 * 0.0375)`),
-  `OilDropNoGravity_JumpIsTwoSigmaOverRadius` (0.03, Task 28's drop, R 8 w, 2 %), `LighterLayerStaysFlatForHundredSteps`
-  (`1e-3 w`; `max|u| <= 2e-5 w`), `BumpUnderLighterLayer_DoesNotGrow` (`0.2375 + 0.1 w cos(2 pi x / 0.4)`, 100 steps: at
-  most `1.05 * 0.1 w`), `BumpUnderHeavierLayer_Grows` (swapped: above `0.1 w`). Rejects: the jump reversed.
+  pieces, boundary moved by dt x mean vertical velocity of its pieces, fields rebuilt. Functional, dt 0.005:
+  `FlatLayersAtRest_HydrostaticWithJump` (`p_low - p_high = g (1000 * 0.0125 + 800 * 0.0375)`),
+  `LighterLayerStaysFlatForHundredSteps` (`1e-3 w`; `max|u| <= 2e-5 w`), `BumpUnderLighterLayer_DoesNotGrow` (`0.2375 +
+  0.1 w cos(2 pi x / 0.4)`, 100 steps: <= `1.05 * 0.1 w`), `BumpUnderHeavierLayer_Grows` (swapped: > `0.1 w`),
+  `OilDropNoGravity_JumpIsTwoSigmaOverRadius` (0.03, Task 28's drops, one solve, 2 %). Rejects: the jump reversed.
 ### Task 52: Check repeat runs and list the GPU scene runs
 - [ ] **Kind:** device. **Review:** Opus: (1) does every `gpu` scene write its digest? **Needs:** 29, 31, 45, 49, 51.
   **Touches:** `tests/pressure/pressure_scenes_repeat.test.cc`, `tests/pressure/pressure_scenes_on_gpu.test.cc`.
@@ -810,8 +809,9 @@ Consumed names are in `src/fluidity/{base,grid,particles,transfer,contact}/*.h`,
 - [ ] **Kind:** numerics. **Review:** Opus: (1) are indexes a prefix sum? (2) are 64 bisections 64 sweeps? **Needs:**
   36, 55, 74. **Touches:** `pressure_equations_cpu.cc`, `volume_correction_cpu.cc`, `pressure_buffers_access.h`,
   `tests/pressure/equations_in_batches.test.cc`. **Brief:** Design 5 F. Functional: rows `BuildPressureEquations,
-  InBatches_...` (the mixed-size scene `({4, 4, 32}, 1)`, 8 layers; Task 54's faces; checked: the solid in two batches,
-  the blob in three at the 3x load), `ComputeVolumeCorrectionRate, InBatches_...` (four batches),
+  InBatches_...` (the mixed-size scene `({4, 4, 32}, 1)`; Task 54's faces; `max_loaded_blocks` 7 and 10 (one big block
+  needs 6 border blocks): at 7 `batches.range(b)` holds the liquid blob in 3+ batches, the slanted solid's crossed cells
+  in 2+, else BLOCKED with the batch map), `ComputeVolumeCorrectionRate, InBatches_...` (four batches),
   `BuildPressureEquations, CancelBetweenBatches_IsCancelled` (a hook at load 3). Rejects: indexes counted per batch.
 ### Task 76: Build and apply the pressure ladder in batches
 - [ ] **Kind:** numerics. **Review:** Opus: (1) is rung 1 independent of the cut? **Needs:** 42, 75. **Touches:**
