@@ -1,0 +1,23 @@
+docs/method-paper/figures/pressure_coupled_faces.typ
+  s_692660330c23af::t_23432bd44c1e78 42
+docs/method-paper/figures/pressure_face_piece_flow.typ
+  s_692660330c23af::t_e2540bbba62af0 37-38,52,54-55,60,62-67
+docs/method-paper/fluidity-method.typ
+  s_692660330c23af::t_b777f3d4c6509e 4724-4726,4999-5001
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "72134932dce60568280d646c86dae1efc7ba5435",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
