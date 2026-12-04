@@ -4931,11 +4931,11 @@ the weight in m³/(Pa s) and the velocity of the material's face in m/s. The wei
 cell has an equation. The pressure of an unsolved end is 0 whatever the cell holds: gas and the pressure of an air
 pocket push no solid. Each solved end gets the `material_face_weight` added to its own weight, and the flow of the
 face replaces the part that the coverage of the solids had put there: with $s_e = +1$ for the low end and $-1$ for the
-high end, `flow_imbalance_before_pressure` gets $-s_e ("blocked_area" dot "velocity_before_pressure" -
-"coverage_volume_rate")$, where `coverage_volume_rate` is the set's share of the `solid_volume_rate` of the piece. A
-face with two solved ends also adds $-"material_face_weight"$ between them and so joins their blobs; a face with an
-unsolved end is a reference end of its blob. A face with no solved end, with `face_mass` or `blocked_area` not above
-0, is `kBadInput`.
+high end, `flow_imbalance_before_pressure` has $-s_e ("blocked_area" dot "velocity_before_pressure" -
+"coverage_volume_rate")$ added to it, which removes the coverage part (it entered once) and adds the face's flow,
+where `coverage_volume_rate` is the set's share of the `solid_volume_rate` of the piece. A face with two solved ends
+also adds $-"material_face_weight"$ between them and so joins their blobs; a face with an unsolved end is a reference
+end of its blob. A face with no solved end, with `face_mass` or `blocked_area` not above 0, is `kBadInput`.
 
 This is the split of Fang et al. [40]: the internal force of the material acts first (`ApplyForces`), and then one
 solve holds its inertia together with the liquid's. The velocity of the face after the solve is
@@ -4944,18 +4944,21 @@ end at 0. The flow it carries through the blocked area counts in the `volume_err
 module writes it into the set's grid velocity.
 
 *A sealed gas blob.* Gas that touches liquid and is enclosed by it is a sealed gas blob, one more unknown of the
-solve: its pressure $p_"gas"$, in Pa above the atmosphere. It acts as a spring. Gas that is compressed slowly, with $p
-V^gamma$ constant and the `heat_ratio` $gamma = 1.4$, loses the fraction $1 \/ (gamma p_"atmosphere")$ of its volume
-for each pascal, so in a step it gives up the volume $"gas_volume" (p_"gas" - p_"gas,carried") \/ (gamma
-p_"atmosphere")$, and per second, as for a cell in @eq:squeeze-allowance,
+solve: its pressure $p_"gas"$, in Pa above the atmosphere. It acts as a spring. Gas that is compressed too fast to
+exchange heat, with $p V^gamma$ constant and the `heat_ratio` $gamma = 1.4$, loses the fraction $1 \/ (gamma
+p_"atmosphere")$ of its volume for each pascal, so in a step it gives up the volume $"gas_volume" (p_"gas" -
+p_"gas,carried") \/ (gamma p_"atmosphere")$, and per second, as for a cell in @eq:squeeze-allowance,
 
 $ "gas_squeeze_allowance" = "gas_volume" / (gamma p_"atmosphere" Delta t), \
   "gas_squeeze_allowance" dot p_"gas" + \
   sum_i g_i (p_"gas" - p_i) = "gas_right_side". $ <eq:sealed-gas-row>
 
-The allowance is in m³/(Pa s), like that of a liquid cell. The papers write $"gas_volume" \/ (gamma p thin Delta
-t^2)$, which differs from it by the factor $Delta t$, the scaling of the equation (Aanjaneya [41] and Patkar et al.
-[42] couple bubbles to the liquid in one solve for stability). The sum is over the connections $i$ whose air end is a
+The allowance is in m³/(Pa s), like that of a liquid cell. The papers write their equation without $Delta t$ in the
+flow terms, with the term $"gas_volume" \/ (p thin Delta t^2)$ for their isothermal gas; FluidiTy uses the
+`heat_ratio` $gamma$. Its flow terms are multiplied by $Delta t$ (since $g = A Delta t \/ (rho d)$), so its allowance is
+the papers' term times $Delta t$, with $gamma$ in place of the isothermal law: $"gas_volume" \/ (gamma p thin Delta
+t^2) dot Delta t = "gas_volume" \/ (gamma p thin Delta t)$ (Aanjaneya et al. [41] and Patkar et al. [42] couple
+bubbles to the liquid in one solve for stability). The sum is over the connections $i$ whose air end is a
 cell of the blob, with $g_i$ the `flow_per_pressure` of $i$, $p_i$ the pressure of its liquid cell, and the other end
 of $i$ at $p_"gas" + o_i$, where $o_i = sigma kappa + "gas_pressure_above_background"$ is the offset of the air cell.
 The right side is
@@ -5055,14 +5058,14 @@ makes the partial sums of the error of each sealed blob and the largest error of
 sealed blobs' totals, runs the weighted Jacobi pass down at rung 0, forms the error of the equations and gathers it
 into rung 1. The rungs from 1 up are whole on the processor and are done between B and C. Sweep C spreads from rung 1
 and runs the pass up, which gives the ladder's result $bold(z)_"raw"$, with the partials of $bold(r) dot
-bold(z)_"raw"$ and, for each sealed gas blob, of its volume-weighted $bold(z)_"raw"$. Sweep D makes $bold(z)$,
+bold(z)_"raw"$ and, for each `kSealed` liquid blob, of its volume-weighted $bold(z)_"raw"$. Sweep D makes $bold(z)$,
 $bold(d)$ and the part of $bold(q)$ from the cells, with the partials of $bold(d) dot bold(q)$ and the totals of the
-pushes of each free solid and of each gas blob. The step sizes $alpha$ and $rho \/ rho_"before"$ and the stop test are
-computed on the processor between the sweeps. With no sealed blob there is no total to remove between A and B, and
-they are one sweep: *three sweeps for each iteration, four with a sealed blob.* Before the iterations the build of the
-equations takes about 5 sweeps (counts, equations, labels, relabel and classes, rung 1) and, when a sealed blob
-exists, the volume correction takes 64 sweeps of two cell arrays, one for each bisection. After them the correction of
-the velocity and the check take 2 sweeps, and a restart of the iteration costs 2.
+pushes of each free solid and, for each gas blob, of $g_i d_i$. The step sizes $alpha$ and $rho \/ rho_"before"$ and
+the stop test are computed on the processor between the sweeps. With no sealed blob there is no total to remove
+between A and B, and they are one sweep: *three sweeps for each iteration, four with a sealed blob.* Before the
+iterations the build of the equations takes about 5 sweeps (counts, equations, labels, relabel and classes, rung 1)
+and, when a sealed blob exists, the volume correction takes 64 sweeps of two cell arrays, one for each bisection.
+After them the correction of the velocity and the check take 2 sweeps, and a restart of the iteration costs 2.
 
 @fig-solve-batches draws the sweeps of one iteration.
 
