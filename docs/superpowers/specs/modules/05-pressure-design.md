@@ -10,7 +10,7 @@ owner answers A26 and A27 (in the joint solve material face velocities and free-
 unknowns, through the `CoupledVelocities` forms; decision 17).
 As built of the modules it uses, 2026-12-04: every name, path and failure value from base, grid, particles, transfer
 and contact is the code's (`rebuild` at dfa2a750), and pressure Rulings 1 to 10 of the pre-flight are applied
-(decision 30).
+(decision 30), then Rulings 11 to 20 of the coordinator (decision 31).
 
 ## 1. Purpose
 
@@ -145,6 +145,7 @@ enum class PressureError : std::uint8_t {
   kBadInput,                 // A value is not finite or out of range, or an array has the wrong size.
   kWrongGridVersion,         // An input was built for another grid version.
   kWrongStageOrder,          // NEW (Ruling 2). A snapshot or solved arrays with validity mark 0, or of another try.
+  kParticlesNotGrouped,      // NEW (Ruling 11). Particles moved since they were grouped. Group them again.
   kSurfaceDirectionUnclear,  // The distance field is flat at a surface cell, so curvature has no direction.
   kCellSplitBySolid,         // A thin solid leaves liquid on both of its sides inside one cell. Use smaller cells.
   kStepTooLongForSurfaceTension,  // step_duration exceeds the surface tension limit. Shorten the step.
@@ -160,13 +161,18 @@ enum class PressureError : std::uint8_t {
                              // batch that cannot hold one range with its border (A15).
   kInternalFault,            // NEW (Ruling 1). A state no input produces: a fault in FluidiTy, not in the scene.
   kOutOfMemory,              // NEW (A58). A building function could not take its buffers
-                             // (BufferError::kRunMemoryTooSmall, or a plain allocation failed);
-                             // magnitude = bytes asked.
-};  // 18 values.
+                             // (BufferError::kRunMemoryTooSmall, or a plain allocation failed), or a GPU half
+                             // could not allocate its one-entry failure record (Ruling 12); magnitude = bytes asked.
+};  // 19 values.
 // Which function returns which (plan decision): kStepTooLongForSurfaceTension by FindLiquidSurface;
 // kStepTooLongForAirPocket by FindAirPockets; kPressureLawOutOfRange by BuildPressureEquations when a kLiquid
-// cell's bulk_stiffness is not > 0 (and by ComputePressureLawState). kOutOfMemory only by the building functions
-// BuildPressureBuffers and BuildSolveBatches (A58).
+// cell's bulk_stiffness is not > 0 (and by ComputePressureLawState); kParticlesNotGrouped by
+// ComputeDistanceToSurface (CheckGrouping). kOutOfMemory by the building functions BuildPressureBuffers and
+// BuildSolveBatches (A58), and by any function with a GPU half when the GPU cannot allocate the one-entry failure
+// record that half takes per call, as transfer's stages do (Ruling 12; a GPU-only failure, never on the CPU).
+// Stale inputs (Ruling 18): an output marked not valid after a failure (step_try 0, build_number 0) or written by
+// an older call (another step_try or build_number) is kWrongStageOrder; kWrongGridVersion only for an input of
+// another grid version or block count.
 struct PressureFailure {    // The error value of every std::expected here. Never allocates.
   PressureError error = PressureError::kNone;
   grid::CellPlaceIndex cell_index{.value = grid::kNoIndex};        // First failing cell, or kNoIndex.
@@ -176,7 +182,8 @@ struct PressureFailure {    // The error value of every std::expected here. Neve
 };  // The GPU writes it and the CPU reads it back: size and offsets fixed by static_assert, as TransferFailure.
 // failure_mapping.h (CPU only, private; NEW, Ruling 1). ToPressureFailure, one overload per source, as transfer's:
 //   particles::ParticlesFailure: kBadInput -> kBadInput; kRunOnCallFailed -> kRunOnCallFailed; kGroupingStale and
-//     kMovedTooFarSinceGrouped -> open (section 11); every other value -> kInternalFault. Keeps magnitude.
+//     kMovedTooFarSinceGrouped -> kParticlesNotGrouped (Ruling 11, as transfer/failure_mapping.h); every other
+//     value -> kInternalFault. Keeps magnitude.
 //   grid::GridFailure: kBadInput, kTooManyCellBlocks -> kBadInput; kWrongGridVersion, kRunOnCallFailed and
 //     kOutOfMemory (bytes as magnitude) stay; every other value (kPositionOutsideGrid included) -> kInternalFault.
 //   BufferError: kOutOfMemory, kRunMemoryTooSmall -> kOutOfMemory (magnitude = bytes asked); kRunOnCallFailed stays;
@@ -301,8 +308,10 @@ const SolveCopyReport* ReadSolveCopyReport(const PressureBuffers& buffers);
 // batches::ReadBatch calls it after pass 1. piece_buffers in the one-piece layout, whole_buffers in either, both
 // otherwise kBadInput; kWrongGridVersion: a piece of another grid; kWrongStageOrder: the piece buffers' geometry mark
 // is 0. Requires: both on one processor (debug assertion, A30). Sets the whole buffers' geometry mark to 0 first;
-// on failure it stays 0 (the whole geometry is not valid). How the whole snapshot gets its mark after the last range
-// is open (section 11).
+// on failure it stays 0 (the whole geometry is not valid). On success it copies the piece buffers' mark into the
+// whole buffers' mark (Ruling 13): every range of one pass carries the same try, so after the last range the whole
+// mark is that try. A failure (of this call, or of the pass-1 call on the piece, whose mark is then 0) leaves it 0;
+// the step rejects the try and runs no further range of that pass.
 std::expected<void, PressureFailure> WriteSnapshotRange(const PressureBuffers& piece_buffers,
                                                         const grid::GridPiece& piece, PressureBuffers& whole_buffers);
 ```
@@ -357,7 +366,8 @@ struct SurfaceDistanceInputs {
 // (transfer/material_set.h); the step gives transfer the liquid set's own mask.
 // Fails: kBadInput (a material index that is not counted, a one-material field with an all-zero
 // material_is_counted, a mask whose size is not the material count, or more one-material fields than
-// max_boundary_materials), kWrongGridVersion, kNotFinite, kRunOnCallFailed, kInternalFault (mapped). Overwrites only
+// max_boundary_materials), kWrongGridVersion, kParticlesNotGrouped (CheckGrouping, Ruling 11), kNotFinite,
+// kRunOnCallFailed, kInternalFault (mapped). Overwrites only
 // the field named by material_index. With an all-zero material_is_counted the kAllLiquidMaterials field is "no
 // liquid". On failure that field holds unspecified values; with kAllLiquidMaterials the buffers' geometry mark is 0
 // (set before the first write), so the snapshot of these buffers is not valid.
@@ -499,7 +509,10 @@ std::expected<void, PressureFailure> ApplyOpenSeaRelaxation(
 ```
 
 ```cpp
-// pressure_equations.h (shared types, CPU-only functions)     PressureEquations, cell_equation, cell_connection,
+// pressure_equation_types.h (shared, Ruling 15: no <expected>): kNoEquation, kNoBlob, CellEquation, CellConnection,
+// BlobClass, PressureBlob, FreeSolidPush, FreeSolidInertia, MaterialBoundary, SealedBlobCheck, BlockingMaterialFace,
+// SealedGasBlob. pressure_equations.h (CPU only; includes the types header): EquationInputs, EquationArrays,
+// PressureEquations and the functions.   PressureEquations, cell_equation, cell_connection,
 //                                               added_volume_rate, squeeze_allowance, pressure_offset DECIDED
 inline constexpr std::uint32_t kNoEquation = 0xFFFFFFFFu;  // NEW (declared). A connection end with no equation.
 inline constexpr std::uint32_t kNoBlob = 0xFFFFFFFFu;      // NEW (gas). blob_of_cell of a cell with no equation.
@@ -545,7 +558,7 @@ struct FreeSolidPush {             // Motion map of one free solid, from the sol
 // origin_at_start. Pressure ships the unguided solid (Ruling 9): J is the six axis columns, xi_0 = 0, G = M^-1.
 // The guided group, built with the solids module, adds `solids::AllowedMotions allowed_motions` (J =
 // columns[0..column_count), rows V then Omega, world axes, about origin_at_start; xi_0 = prescribed_motion, from
-// solids::ComputeAllowedMotions; pressure_equations.h then includes the shared, header-only solids/guide_math.h).
+// solids::ComputeAllowedMotions; pressure_equation_types.h then includes the shared, header-only solids/guide_math.h).
 struct FreeSolidInertia {
   double mass = 0;                           // kg, > 0.
   Mat3 inertia_at_start{};                   // kg m2, world axes, about origin_at_start; symmetric positive.
@@ -629,8 +642,9 @@ struct PressureEquations {         // Lives in PressureBuffers. Read-only once r
   const grid::FaceValues<double>* velocity_before_pressure = nullptr;  // The input's view; for unconnected pieces.
   SealedBlobCheck sealed_blob_check = SealedBlobCheck::kWhenBuilt;      // NEW. Copied from EquationInputs.
   double max_volume_error_rate = 0;         // NEW (plan decision). Copied from EquationInputs.
-  // NEW (plan decision). Every function taking PressureEquations fails kWrongGridVersion when the buffers have
-  // been rebuilt since (build_number differs) or after a failed build.
+  // NEW (plan decision; Ruling 18). Every function taking PressureEquations fails kWrongStageOrder when the buffers
+  // have been rebuilt since (build_number differs) or after a failed build (the buffers' build number is 0), and
+  // kWrongGridVersion only for equations of another grid version.
   const EquationArrays* arrays = nullptr;
   std::uint64_t build_number = 0;
   std::uint64_t step_try = 0;  // NEW (Ruling 2). The geometry's step_try; SolvePressure copies it to SolvedArrays.
@@ -643,7 +657,7 @@ struct PressureEquations {         // Lives in PressureBuffers. Read-only once r
 // sealed_gas_blob_of_cell index past the list), kWrongGridVersion, kWrongStageOrder (geometry mark),
 // kCellSplitBySolid, kPressureLawOutOfRange, kSealedBlobVolumeMismatch (kWhenBuilt only), kNotFinite, kCancelled
 // (batched layout), kRunOnCallFailed, kInternalFault. On failure the buffers hold no valid equations: a
-// PressureEquations of an earlier build on them fails kWrongGridVersion.
+// PressureEquations of an earlier build on them fails kWrongStageOrder (Ruling 18).
 std::expected<PressureEquations, PressureFailure> BuildPressureEquations(
     const EquationInputs& inputs, PressureBuffers& buffers);
 // Replaces added_volume_rate and refreshes blobs. For a caller (gas) that needs blob totals first. With
@@ -662,7 +676,7 @@ std::expected<std::uint32_t, PressureFailure> ComputeEquationIndexes(
 std::expected<void, PressureFailure> ComputeBlobOfCell(const PressureEquations& equations,
                                                        grid::CellValues<std::uint32_t>& blob_of_cell);
 
-// free_solid_guide_math.h (shared)                                                     NEW (A59)
+// free_solid_guide_math.h (shared; FreeSolidInertia from pressure_equation_types.h)    NEW (A59)
 // The free-solid inverse mass of step 15. Pressure ships the unguided form (Ruling 9): J = the six axis columns, so
 // G = M^-1 = diag(I / mass, inertia_at_start^-1). The guided form (Batty 2007, Aanjaneya 2018; literature-practice.md
 // topic 3), built with the solids module: J^T M J (m x m, m = column_count <= 6) factored by Cholesky in a fixed
@@ -753,15 +767,16 @@ struct SolveResult {
 // copies the step discards (in the batched layout they keep their bytes). cancel_requested may be null; it is
 // read at a progress read before the first iteration, then every iterations_per_progress_read iterations, and in
 // the batched layout before every batch load; it gives kCancelled. Fails: kBadInput (a coupling span of the wrong
-// size), kWrongGridVersion, kEquationsNotPositive, kNotConverged, kNotFinite, kCancelled, kRunOnCallFailed,
-// kInternalFault.
+// size), kWrongGridVersion, kWrongStageOrder (equations not current, Ruling 18), kEquationsNotPositive,
+// kNotConverged, kNotFinite, kCancelled, kRunOnCallFailed, kInternalFault, kOutOfMemory (GPU record, Ruling 12).
 std::expected<SolveResult, PressureFailure> SolvePressure(
     const PressureEquations& equations, const SolveSettings& settings,
     const std::atomic<bool>* cancel_requested, SolvedArrays& outputs, PressureBuffers& buffers);
 
 // flow_imbalance.h (CPU only): the pieces of SolvePressure, exposed for the joint solve, checks and tests.
-// Every piece (this header and the two below) fails kWrongGridVersion on equations that are not current, and a
-// failed piece leaves its output arrays or buffers with unspecified values (Ruling 2); it changes nothing else.
+// Every piece (this header and the two below) fails kWrongStageOrder on equations that are not current and
+// kWrongGridVersion on arrays of another grid version (Ruling 18), and a failed piece leaves its output arrays or
+// buffers with unspecified values (Ruling 2); it changes nothing else.
 // A24: no piece returns kBadInput because the equations hold a blocking-material face or a sealed gas blob. The
 // forms without a blob buffer (both ComputePressurePush forms, ComputeVolumeError,
 // ComputeOwnWeight, ComputeStartPressure) accept material faces and, given equations with sealed_gas_blob_count > 0,
@@ -914,13 +929,13 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(const Pre
 // g_c * connection_scale (A18; A24 for a non-null scale, which no caller passes today). Rung 1 is
 // numbered by (cell block, blob, merged CellId); rungs 1 and deeper and the factors stay on the processor (A15).
 // Stays in buffers until the next BuildPressureLadder, BuildPressureEquations or SolvePressure on these buffers.
-// Returns the rung count. On failure the buffers hold no ladder: ApplyPressureLadder fails kWrongGridVersion.
+// Returns the rung count. On failure the buffers hold no ladder: ApplyPressureLadder fails kWrongStageOrder.
 std::expected<int, PressureFailure> BuildPressureLadder(
     const PressureEquations& equations, const grid::FaceValues<double>* connection_scale, PressureBuffers& buffers);
 // One pass down and up the built ladder (step 18): pressure_change, Pa, from volume_error, m3/s. Linear,
 // symmetric and positive on each blob; each kSealed blob's input total is removed first (shared out by
-// filled_volume) and its volume-weighted mean is removed from the result. kWrongGridVersion when the ladder was
-// built for other equations. In the batched layout, used alone, it takes 4 sweeps.
+// filled_volume) and its volume-weighted mean is removed from the result. kWrongStageOrder when the ladder was
+// built for other equations (Ruling 18). In the batched layout, used alone, it takes 4 sweeps.
 std::expected<void, PressureFailure> ApplyPressureLadder(
     const PressureEquations& equations, const grid::CellValues<double>& volume_error,
     grid::CellValues<double>& pressure_change, PressureBuffers& buffers);
@@ -1132,8 +1147,9 @@ processor, a precondition (A30, no error value). Grid's `BuildGridBuffers`, `Bui
 namespace fluidity::math {  // Shared.
 // base/tree_sum.h: sum over a perfect binary tree on the indices; missing leaves count as 0. Same bits on both.
 FLUIDITY_CPU_AND_GPU double TreeSum(const double* values, std::size_t count);   // also TreeSumOf(count, value_at)
-// base/scalar_math.h: Floor, Abs, Sqrt, Cbrt, Exp, Expm1, Log, Pow, Sin, Cos, Min, Max, IsFinite, IsNan. No Tanh,
-// Sinh or Cosh (the open sea needs them: open, section 11).
+// base/scalar_math.h: Floor, Abs, Sqrt, Cbrt, Exp, Expm1, Log, Pow, Sin, Cos, Min, Max, IsFinite, IsNan; and NEW
+// (Ruling 14) Tanh, Sinh, Cosh in the group that may differ in the last bits, added by the pressure plan's first
+// base task, for the open sea's dispersion and second-order wave.
 }
 // base/ordered_sums.h: the same tree over a whole buffer, on its processor, with the working buffers last.
 std::expected<double, BufferError> ComputeTreeSum(const Buffer<double>& values, std::size_t count, SumBuffers& buffers);
@@ -1244,7 +1260,10 @@ the same either way. **Blocking sets** (snow, springy solids) pass `was_solved` 
 built with `kNotKept`: their faces beside the liquid are `kFromParticles` sources, and
 `solids::ApplyPressureToMaterials` writes the solved velocity into them, so they already carry it; a
 `cell_was_solved` would make their particles read a solved-only fit and drop valid faces (Ruling 7). The gas set
-takes its two arrays from `gas::SolveGas` (`SolvedGasArrays`).
+takes its two arrays from `gas::SolveGas` (`SolvedGasArrays`). *Loading into a grid piece (Ruling 17).*
+`ComputeWasSolved` writes both arrays bound to the grid the equations were solved on (the whole grid); when transfer
+runs on a grid piece in a batched run, loading `was_solved` and `cell_was_solved` into that piece (on its processor,
+bound to its version) is the step's or the batches' job, not pressure's.
 
 **Contact (PROVIDED, `src/fluidity/contact/` as built):** `DomainSide`, `DomainBox`; `ComputeDistanceToSolid` and
 `ComputeSolidVelocity`, which the solids module uses to fill `SolidCoverage` (all in `contact/solid_shapes.h`).
@@ -1833,7 +1852,7 @@ Analytic and conservation, CPU (label `cpu`), each on uniform cells and on two s
 | Two liquids at rest (NEW, C4) | Oil (800) over water (1000) in a closed box, two size levels; sigma between them; public path `ComputeDistanceToSurface` -> `FindLiquidSurface` -> `FindMaterialBoundaries` -> `BuildPressureEquations` -> `SolvePressure` | pressure jumps by `rho_oil g h` across layers, `low_share` exact for a flat boundary, velocity after stays 0 (the sharp boundary is delivered; no exclusion test) | solve limit; `1e-12` |
 | `ComputeDistanceToSurface, AllZeroMask_IsNoLiquid` (NEW) | Particles of a gas material only, `material_is_counted` all zero, `kAllLiquidMaterials`; then the same mask with a material index | every distance positive (`+2 cell widths`; A64: no grid-only cell exists), `FindLiquidSurface` gives every open cell `kAir` and no equation; with a material index `kBadInput` | exact |
 | `ComputeDistanceToSurface, ParticlesSizedToTheirCell_NoAirInsideCoarseCells` (NEW, A65; plan Task 14) | Grid of width 0.1 m, two levels: level-0 cells (0.1 m) for `z` in `[0, 0.2)`, level-1 cells (0.05 m) for `z` in `[0.2, 0.4)`, `x`, `y` in `[0, 0.4)`; 8 particles per cell with `z` centre below 0.3 at its cell-eighth centres (`±w/4`), `size_level` of the cell; `particle_radius_in_cell_widths` 0.5 | every corner and centre with `z <= 0.25` negative; the coarse centre `(0.05, 0.05, 0.05)` reads `sqrt(3) 0.025 - 0.05 = -0.0066987298`; the same particles all given level 1 read `+0.0183012702` there (the hole a single radius leaves) | `1e-15` m |
-| `ToName, EveryError` (NEW) | Every `PressureError` value | 18 values, `kInternalFault` then `kOutOfMemory` last (`"internal_fault"`, `"out_of_memory"`); lower snake case of the name without `k`, all distinct | exact |
+| `ToName, EveryError` (NEW) | Every `PressureError` value | 19 values (`kParticlesNotGrouped`, Ruling 11, is `"particles_not_grouped"`), `kInternalFault` then `kOutOfMemory` last (`"internal_fault"`, `"out_of_memory"`); lower snake case of the name without `k`, all distinct | exact |
 | `ToPressureFailure, EveryMappedValue` (NEW, Ruling 1; `failure_mapping.test.cc`) | Every `ParticlesError`, `GridError`, `BufferError` and `RunOnError` value but `kNone` | the value of the mapping table of section 3; magnitude kept where stated | exact |
 | `<Function>, <ImpossibleState>_IsInternalFault` (NEW, Ruling 1) | One test per state mapped to `kInternalFault` (a `BufferError::kSizeMismatch` from a builder, a grid or particles fault no input causes), through the private form of the call that can meet it | `kInternalFault`, nothing written | exact |
 | `FindLiquidSurface, FailedCall_LaterReadersAreWrongStageOrder` (NEW, Ruling 2) | A snapshot of a successful call, then a failing call (`kCellSplitBySolid`) on the same buffers; then the old snapshot given to `FindAirPockets`, `BuildPressureEquations`, `ComputeEquationIndexes`; then a snapshot with `step_try` 0 | `kWrongStageOrder` from each reader, nothing written; the mark 0 also after a failed `ComputeDistanceToSurface` of the liquid field | exact |
@@ -1974,7 +1993,10 @@ blob's mean, and velocity against `ProjectMacPressure3D` at twice the old stoppi
 pressure and pressure law against `ComputeGeometry`, `EvaluateLiquidCavity3D`, `EvaluateLiquidEosAtPressure3D`
 at `1e-12` relative. A18: `main`'s one-face snow trial `SolvePlanarSnowPressureTrial3D` (`mixed_contact_3d.cc:432-534`;
 4 x 8 x 4 cells of 0.05 m, snow mass 0.0375 kg, incoming -0.1 m/s) against the same scene with that face as one
-`BlockingMaterialFace`: material velocity and `face_mass * (u - u*)` at twice the old stopping limit.
+`BlockingMaterialFace`: material velocity and `face_mass * (u - u*)` at twice the old stopping limit. A case for
+which no test of `main` states a value (Ruling 16) is not computed by running `main`: it is covered by a hand
+fixture of this section or by a case of the exact Fraction reference above, and the comparison test lists it as
+left out with that reason.
 
 **GPU (label `gpu`, compiled here, run by the owner):** every row above within the tolerance of section 6; the
 repeat-run test on identical bytes for pressure, velocity and all records; a case of at least 2 million
@@ -2326,22 +2348,22 @@ Decisions taken after this design was first written (recorded in the pressure pl
     (8) Pressure never calls `transfer::ComputeFilledVelocity`. (9) Guided free solids are built with the solids
     module; pressure ships the unguided term. (10) The plan is rewritten whole from this design, with
     `2026-11-14-rebuild-05-pressure-revisions.md`.
+31. **Rulings 11 to 20 (coordinator, 2026-12-04, from the as-built pass).** (11) `PressureError::kParticlesNotGrouped`
+    (19 values), mapped from particles' `kGroupingStale` and `kMovedTooFarSinceGrouped`, as transfer. (12)
+    `kOutOfMemory` also from a GPU half that cannot allocate its one-entry failure record, as transfer's stages. (13)
+    Each `WriteSnapshotRange` copies the piece buffers' mark into the whole buffers' mark; a failure leaves it 0. (14)
+    `math::Tanh`, `Sinh`, `Cosh` are added to `base/scalar_math.h` (may-differ group) by a base task first in the
+    pressure plan. (15) The shared types move to `pressure_equation_types.h`; `pressure_equations.h` is CPU only.
+    (16) Comparisons with `main` use only the values its own tests expect; a case with none uses a hand fixture or
+    the exact reference. (17) Loading `was_solved` and `cell_was_solved` into a grid piece is the step's or batches'.
+    (18) One stale-input rule: an output not valid after a failure, or of an older call, is `kWrongStageOrder`,
+    `PressureEquations` and the ladder included; `kWrongGridVersion` only for another grid version or block count.
+    (19) `CountBlocksInLargestLayer` lives in `testing/pressure_scenes.h`. (20) The as-built choices of decision 30
+    stand: the mark is `step_try`, `SolvePressure` takes `SolvedArrays&`, `AirPocketArrays` has no mark,
+    `FreeSolidInertia { mass, inertia_at_start }` and `ComputeGuidedInverseMass` for the six axis columns.
 
 **Open** (left undecided by the plans; for the owner):
 
-- Which `PressureError` a stale grouping becomes (`ParticlesError::kGroupingStale`, `kMovedTooFarSinceGrouped`, met
-  by `ComputeDistanceToSurface`'s `CheckGrouping`): transfer has `kParticlesNotGrouped`; pressure has no such value
-  (`kWrongStageOrder` or a new `kParticlesNotGrouped` are the candidates).
-- `kOutOfMemory` outside the building functions: transfer's stages also return it when the GPU cannot allocate the
-  one-entry failure buffer (`transfer/grid_snapshot.h`); this design keeps it to the building functions, so every
-  pressure GPU failure record must be a piece of `PressureBuffers`.
-- How the whole buffers' geometry mark is set after the last `WriteSnapshotRange` of a batched pass 1 (Ruling 2).
-- The open sea needs `tanh` (dispersion) and `sinh`, `cosh` (the second-order wave) on both processors;
-  `base/scalar_math.h` has none: a base addition (may-differ group) or the open-sea math written with `math::Exp`.
-- `pressure_equations.h` is written as "shared types, CPU-only functions"; a shared header may not include
-  `<expected>` (`AGENTS.md`, "Language"), so it needs a split into a shared types header and a CPU header.
-- The comparisons against `main` read only the values `main`'s own tests expect; where none exists for a case
-  listed under "Against the proof of concept", the case needs another source.
 - The material's own volumetric stiffness inside the solve (half of the volumetric response in Fang et al.
   2020): needs materials to drop the volumetric part of `ApplyInternalForce` and material cells to get rows.
 - The sealed gas elimination is tested, not proved in Lean.
