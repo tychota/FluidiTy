@@ -4,22 +4,16 @@ For a fresh coordinator session. Read this, then `how-to-run-a-module.md` and `d
 then the ledger `../FluidiTy-rebuild/.superpowers/sdd/2026-11-30-rebuild-04-transfer/progress.md` (its "Rulings"
 part and its last lines hold every hand-back of this session).
 
-## Where things are (updated 2026-12-01, afternoon)
+## Where things are (2026-12-04: MODULE CLOSED)
 
-- Plan `docs/superpowers/plans/2026-11-14-rebuild-04-transfer.md`, as-built notes in `-revisions.md`. Design 04
-  updated for Rulings 17-22 and as-built Tasks 5, 6, 13, 21, 22.
-- `rebuild` pushed at 4077aefd; landed on top, not pushed: Task 23 (5bd4da97, a7ad2688). CI for 4077aefd: read once.
-- Closed: Tasks 0-23 except 24, 25 (and 4, 27 folded); fix batches 1-3. Running at writing: Task 24 (FluidiTy-fix,
-  GPU GridToParticles), Task 25 (FluidiTy-proof, cells on both processors). Then 26 (failure contract, material sets),
-  28 (main's test values), 29 (final review), the as-built audit and fix batch 4.
-- Fix batch 4 (parked): Task 22 check minors 1-6 (comments in grid_to_particles.test.cc, transfer_scenes.cc:1824,
-  transfer_scenes.h:457, grid_to_particles_cpu.cc:235 NOLINT reason, a unit); Task 19's
-  ObliqueSolid_OtherAxisSourcesAtFourWidths_AreUsed 50-64 ms. Task 26 gets: linear-field and angular-momentum GPU
-  scenes (Task 18 m5); uncounted particles never read (Task 23 M3).
-- Every transfer task adds lines to the CMakeLists files: add-only, both sides kept at landing.
-- Lessons: reviews found real defects in almost every task; agents stop when the gate moves to the background (brief:
-  no sleep loop) and are resumed when it ends; the coordinator fixes comment-only findings itself; a gate run must
-  not overlap a cherry-pick in the clone.
+- `rebuild` pushed at f2cda2be; full gate PASS; CI run 47222640970 green (9 jobs). Every task closed (0-33; 4 and 27
+  folded), final review done, design 04 as built, method paper and docs/gpu-runs.md current.
+- Owner round of 2026-12-02 settled: Rulings 23 (fill search around the filled face, grid
+  BuildFaceSearchAroundPoint), 24 (no stale solved-only fill; side matched among recorded sides), helper fold, gtest
+  listing timeout 60 s; Rulings 17-22 accepted. Session notes on every commit (local refs/notes/claude-session).
+- Left for later modules: contact's third copy of ComputeAlongAxis (contact/solid_contact_steps.h); search cost at a
+  missing block (up to 270 lookups); the GPU processor-check tests need a GPU machine; the first GPU run checklist is in
+  docs/gpu-runs.md (transfer section).
 
 ## Rulings of this module (details in the ledger)
 
@@ -43,22 +37,7 @@ header read on the device; C arrays; FilledVelocitiesAtFace; kFillRadiusTries + 
 
 ## Owner items open
 
-- From the final review (open, for the step module or a transfer follow-up): M6 a GridToParticles in a solved cell
-  can read `filled_from_solved` entries an earlier try wrote when this try saved with `was_solved` null (smallest fix:
-  SaveGridAfterPressure with null `was_solved` writes kNoSolvedSource over the range); M7 an empty side slot
-  `{0, kNoPlate}` matches a no-plate particle (fix: pass `sides_reaching` into ComputeGridAtParticle, an API change);
-  M9 duplicated helpers. First-GPU-run checks: in the final review (`final-review.md`, last section).
-- Too-long material mask reports its length (design silent; written down as built). GPU face-sum bound scales by
-  the array maximum (accepted).
-- ASK (Task 19 check I1): at a size step, step 4 of a fill misses other-axis sources design 5.4 uses (the face search
-  is relative to its start; quarter starts of another level read the radius in the wrong widths). Recommendation: a
-  grid face search around a given centre and size level (design 02 line), one search per other axis from the filled
-  face. Alternative: record the approximation in 5.4. The case is a DISABLED test in grid_snapshot.test.cc.
-- The session link for git notes: none recorded this session (local CLI session f42f5f69-...). Commits without a note:
-  rebuild 02115830, a244c147..f3e1e455 (8), ec610d3d when landed; planning 27008ca4, 9f7deb54, a98c74fb, cf9519e1.
-  Ask once; add notes with `tools/add_session_note.py` (models: claude-opus-5-5, claude-sonnet-5-5).
-- Told, not asked (owner may overturn): Rulings 9, 10, 11, 15, 16, 17, 19, 20, 21, 22; kNoFailureKey ~0 in the status record; kSolidVelocity kept where a solid is at a face
-  with no solved source.
+- None for transfer.
 
 ## Parked for the module end (fewer than 25)
 
