@@ -156,5 +156,33 @@ TEST(Cos, ThirdOfPi_IsOneHalf) {
   EXPECT_NEAR(math::Cos(std::numbers::pi / 3.0), 0.5, kLastBitsTolerance);
 }
 
+TEST(Tanh, Half_IsClosedForm) {
+  const double e = std::numbers::e;
+  EXPECT_NEAR(math::Tanh(0.5), (e - 1.0) / (e + 1.0), kLastBitsTolerance);
+}
+
+TEST(Tanh, EightHundred_IsOne) {
+  // Sinh(800) / Cosh(800) would be infinity over infinity, NaN. The direct call saturates at exactly 1.
+  EXPECT_EQ(math::Tanh(800.0), 1.0);
+}
+
+TEST(Sinh, One_IsHalfOfEMinusInverse) {
+  const double e = std::numbers::e;
+  EXPECT_NEAR(math::Sinh(1.0), 0.5 * (e - 1.0 / e), kLastBitsTolerance);
+}
+
+TEST(Cosh, One_IsHalfOfEPlusInverse) {
+  const double e = std::numbers::e;
+  EXPECT_NEAR(math::Cosh(1.0), 0.5 * (e + 1.0 / e), kLastBitsTolerance);
+}
+
+TEST(Cosh, SquareMinusSinhSquare_IsOne) {
+  for (const double value : {0.3, 1.0, 3.0}) {
+    const double cosh_value = math::Cosh(value);
+    const double sinh_value = math::Sinh(value);
+    EXPECT_NEAR(cosh_value * cosh_value - sinh_value * sinh_value, 1.0, 1e-12) << "value " << value;
+  }
+}
+
 }  // namespace
 }  // namespace fluidity

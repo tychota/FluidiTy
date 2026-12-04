@@ -12,17 +12,18 @@
 //     from these and from add, subtract, multiply and divide also gives the same bits, as math::Length does.
 //     A result that is NaN is the exception: IEEE 754 leaves the bits of a NaN open, so each processor may give
 //     its own NaN, as Sqrt(-1) does.
-//   May differ in the last bits between CPU and GPU: Cbrt, Exp, Expm1, Log, Pow, Sin and Cos. Each processor
-//     calls its own library, and IEEE 754 does not require these to be correctly rounded. Any formula that uses
-//     one of them, such as math::Rotation, is compared between the CPU and the GPU with a tolerance.
+//   May differ in the last bits between CPU and GPU: Cbrt, Exp, Expm1, Log, Pow, Sin, Cos, Tanh, Sinh and
+//     Cosh. Each processor calls its own library, and IEEE 754 does not require these to be correctly rounded.
+//     Any formula that uses one of them, such as math::Rotation, is compared between the CPU and the GPU with a
+//     tolerance.
 //
 // Words:
 //   NaN               "not a number", the double that 0.0 / 0.0 gives. It compares unequal to every double.
 //   correctly rounded the exact answer rounded once to the nearest double
 //   rounding unit     the gap between a double and the next larger double
 // Owns:    math::Floor, math::Abs, math::Sqrt, math::Cbrt, math::Exp, math::Expm1, math::Log, math::Pow,
-//          math::Sin, math::Cos, math::Min, math::Max, math::IsFinite(double), math::IsNan,
-//          math::kPositiveInfinity
+//          math::Sin, math::Cos, math::Tanh, math::Sinh, math::Cosh, math::Min, math::Max,
+//          math::IsFinite(double), math::IsNan, math::kPositiveInfinity
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), the CUDA math library under the CUDA compiler
 // Used by: base/vec3.h, base/mat3.h, every shared header with a formula
 // Read:    docs/method-paper/fluidity-method.typ <sec-conventions>
@@ -186,6 +187,46 @@ FLUIDITY_CPU_AND_GPU inline double Cos(double angle) noexcept {
   return ::cos(angle);
 #else
   return std::cos(angle);
+#endif
+}
+
+// Computes the hyperbolic tangent, (e^x - e^-x) / (e^x + e^-x), of a value.
+//
+// Method: may differ in the last bits between CPU and GPU. The library function is called directly, never
+//   Sinh(value) / Cosh(value): that quotient is infinity over infinity, so NaN, once the value passes about 710.
+// Example: Tanh(0) = 0. Tanh(0.5) is (e - 1) / (e + 1) within a few rounding units. Tanh(800) is exactly 1.
+// Read: docs/method-paper/fluidity-method.typ <sec-conventions>
+FLUIDITY_CPU_AND_GPU inline double Tanh(double value) noexcept {
+#if defined(__CUDACC__)
+  return ::tanh(value);
+#else
+  return std::tanh(value);
+#endif
+}
+
+// Computes the hyperbolic sine, (e^x - e^-x) / 2, of a value.
+//
+// Method: may differ in the last bits between CPU and GPU.
+// Example: Sinh(0) = 0. Sinh(1) is (e - 1 / e) / 2 within a few rounding units.
+// Read: docs/method-paper/fluidity-method.typ <sec-conventions>
+FLUIDITY_CPU_AND_GPU inline double Sinh(double value) noexcept {
+#if defined(__CUDACC__)
+  return ::sinh(value);
+#else
+  return std::sinh(value);
+#endif
+}
+
+// Computes the hyperbolic cosine, (e^x + e^-x) / 2, of a value.
+//
+// Method: may differ in the last bits between CPU and GPU.
+// Example: Cosh(0) = 1. Cosh(1) is (e + 1 / e) / 2 within a few rounding units.
+// Read: docs/method-paper/fluidity-method.typ <sec-conventions>
+FLUIDITY_CPU_AND_GPU inline double Cosh(double value) noexcept {
+#if defined(__CUDACC__)
+  return ::cosh(value);
+#else
+  return std::cosh(value);
 #endif
 }
 

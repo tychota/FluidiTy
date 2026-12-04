@@ -42,22 +42,9 @@ constexpr std::array<const char*, kSameBitsResultCount> kSameBitsNames = {
 };
 
 constexpr std::array<const char*, kLastBitsResultCount> kLastBitsNames = {
-    "Cbrt",
-    "Exp",
-    "Expm1",
-    "Log",
-    "Pow",
-    "Sin",
-    "Cos",
-    "Rotation xx",
-    "Rotation xy",
-    "Rotation xz",
-    "Rotation yx",
-    "Rotation yy",
-    "Rotation yz",
-    "Rotation zx",
-    "Rotation zy",
-    "Rotation zz",
+    "Cbrt",        "Exp",         "Expm1",       "Log",         "Pow",         "Sin",         "Cos",
+    "Tanh",        "Sinh",        "Cosh",        "Rotation xx", "Rotation xy", "Rotation xz", "Rotation yx",
+    "Rotation yy", "Rotation yz", "Rotation zx", "Rotation zy", "Rotation zz",
 };
 
 // The results of every input on the GPU and on the CPU.

@@ -6,10 +6,10 @@
 // Idea: ComputeSharedMathResults computes, for one input, one result per shared function. It is marked
 //   FLUIDITY_CPU_AND_GPU, so the GPU function and the CPU loop of the test call the same code. The results come in two
 //   arrays: same_bits for Floor, Abs, Sqrt, Min, Max, IsFinite, Length, Normalized, TreeSum, TreeSumOf and
-//   LargerMagnitude, which IEEE 754 rounds exactly; last_bits for Cbrt, Exp, Expm1, Log, Pow, Sin, Cos and Rotation,
-//   which call each processor's own library. ComputeSharedMathOnGpu copies the inputs to the GPU, runs one thread per
-//   input, and copies the results back. Each Sqrt of a negative value gives NaN on both processors, whose bits may
-//   differ.
+//   LargerMagnitude, which IEEE 754 rounds exactly; last_bits for Cbrt, Exp, Expm1, Log, Pow, Sin, Cos, Tanh,
+//   Sinh, Cosh and Rotation, which call each processor's own library. ComputeSharedMathOnGpu copies the inputs to
+//   the GPU, runs one thread per input, and copies the results back. Each Sqrt of a negative value gives NaN on both
+//   processors, whose bits may differ.
 //
 // Owns:    kSharedMathInputCount, kSameBitsResultCount, kLastBitsResultCount, SharedMathInputs, SharedMathResult,
 //          BuildSharedMathInput, ComputeSharedMathResults, ComputeSharedMathOnGpu
@@ -39,8 +39,9 @@ inline constexpr int kSharedMathInputCount = 64;
 // or 0) twice, Length, the three axes of Normalized, TreeSum and TreeSumOf of seven values, and LargerMagnitude.
 inline constexpr int kSameBitsResultCount = 14;
 
-// Results that may differ in the last bits: Cbrt, Exp, Expm1, Log, Pow, Sin, Cos and the nine entries of Rotation.
-inline constexpr int kLastBitsResultCount = 16;
+// Results that may differ in the last bits: Cbrt, Exp, Expm1, Log, Pow, Sin, Cos, Tanh, Sinh, Cosh and the nine
+// entries of Rotation.
+inline constexpr int kLastBitsResultCount = 19;
 
 // One fixed input. No unit: the test compares numbers, not quantities.
 struct SharedMathInputs {
@@ -108,15 +109,18 @@ FLUIDITY_CPU_AND_GPU inline SharedMathResult ComputeSharedMathResults(SharedMath
   results.last_bits[4] = math::Pow(positive_value, input.other * 0.1);
   results.last_bits[5] = math::Sin(input.value);
   results.last_bits[6] = math::Cos(input.value);
-  results.last_bits[7] = rotation.xx;
-  results.last_bits[8] = rotation.xy;
-  results.last_bits[9] = rotation.xz;
-  results.last_bits[10] = rotation.yx;
-  results.last_bits[11] = rotation.yy;
-  results.last_bits[12] = rotation.yz;
-  results.last_bits[13] = rotation.zx;
-  results.last_bits[14] = rotation.zy;
-  results.last_bits[15] = rotation.zz;
+  results.last_bits[7] = math::Tanh(input.value);
+  results.last_bits[8] = math::Sinh(input.value);
+  results.last_bits[9] = math::Cosh(input.value);
+  results.last_bits[10] = rotation.xx;
+  results.last_bits[11] = rotation.xy;
+  results.last_bits[12] = rotation.xz;
+  results.last_bits[13] = rotation.yx;
+  results.last_bits[14] = rotation.yy;
+  results.last_bits[15] = rotation.yz;
+  results.last_bits[16] = rotation.zx;
+  results.last_bits[17] = rotation.zy;
+  results.last_bits[18] = rotation.zz;
   return results;
 }
 
