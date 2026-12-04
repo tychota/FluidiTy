@@ -4658,8 +4658,9 @@ positive but not exact.
 coarser cells, and the equations of a coarser cell are plain sums of those of its members: its `squeeze_allowance` is
 the sum of theirs, and the connection between two coarser cells is the sum of the connections between their members.
 A connection to an air end adds its `flow_per_pressure` to the own weight of the coarser cell. The terms of free
-solids are left out of the ladder, and the connections of a sealed gas blob stay reference ends; the conjugate gradient
-method still sees them, so the answer is the same and only the speed is affected.
+solids are left out of the ladder, the connections of a sealed gas blob stay reference ends, and the faces of blocking
+materials stay in; the conjugate gradient method still sees all of them, so the answer is the same and only the speed
+is affected.
 
 The merge follows the size levels of @sec-cell-sizes. A rung takes the smallest cells still present, the siblings of
 one big cell, and merges the eight of them into their big cell. When only cells of size level 0 remain, a rung merges
@@ -4697,11 +4698,12 @@ $ bold(r) = bold(b) - A bold(p), quad bold(z) = L bold(r), \
 
 where $bold(r)$ is the error of the equations, the first direction is $bold(z)$, and $rho_"before"$ is $rho$ of the
 iteration before. If $bold(d) dot bold(q) <= 0$ or $rho <= 0$, the equations are not positive and the solve stops with
-`kEquationsNotPositive`. Every 8 iterations, and before the first, the solve reads its progress and the flag
-`cancel_requested`; when the flag is set it stops with `kCancelled`. The operator $A$ includes the terms that the
-ladder leaves out: for a free solid the term $Delta t$ times the push of the cell on the solid, times the solid's
-inverse mass applied to the sums of the pushes of all its cells. A `push` is the force and torque that 1 Pa in a cell
-puts on the solid. The term of a sealed gas blob is subtracted in the same way, as one rank-one term for each blob.
+`kEquationsNotPositive`. Every `iterations_per_progress_read` iterations (8 by default), and before the first, the solve
+reads its progress and the flag `cancel_requested`; when the flag is set it stops with `kCancelled`. The operator $A$
+includes the terms that the ladder leaves out: for a free solid the term $Delta t$ times the push of the cell on the
+solid, times the solid's inverse mass applied to the sums of the pushes of all its cells. A `push` is the force and
+torque that 1 Pa in a cell puts on the solid. The term of a sealed gas blob is subtracted in the same way, as one
+rank-one term for each blob.
 
 *Sums in a fixed order.* Every dot product, norm and total in the iteration is one partial sum for each cell block, its
 elements added in ascending index, and then `math::TreeSum` over the block partials in the grid's fixed block order
@@ -4712,10 +4714,11 @@ is made by one thread, its own term first and then its members in ascending inde
 threads run, on their number or on the size of the device, so the same input gives the same bits.
 
 *The check, and when to stop.* The pressure is only as good as the velocity it gives, so the solve is judged by the
-corrected velocity and by nothing else. When the running error $bold(r)$ of the iteration says that the solve is done,
+corrected velocity and by nothing else. The running error $bold(r)$ of the iteration is tested against the same limits
+as the check, with $bold(r)$ in place of the `volume_error` (the limits are given below). When $bold(r)$ passes them,
 the velocity is corrected with @eq:correct and the `volume_error` of every cell is computed from that velocity, with
 the formula of @sec-pressure: the inflow minus outflow of the corrected velocity, plus the `added_volume_rate`, minus
-the squeeze. The result is accepted when in every cell $c$
+the squeeze. The check then repeats the test from that velocity, and the result is accepted when in every cell $c$
 
 $ |"volume_error"_c| <= \
   "max_volume_error_rate" dot "filled_volume"_c, $ <eq:volume-error-limit>
@@ -4730,8 +4733,9 @@ volume. Pressures and velocities are written to the outputs only when the check 
 
 *The volume budget.* The same sums report how much liquid the step made or lost: `net_volume_change` is $Delta t$ times
 the signed sum of the `volume_error` of all cells, and `total_volume_change` is $Delta t$ times the sum of their
-absolute values, both in m³. A sealed blob that was given less than it can absorb leaves the rest here, because the
-check never subtracts it.
+absolute values, both in m³. A sealed blob whose right side does not add up to 0, by less than the limit of step 16,
+is given more than it can absorb; the solve works on the part it can absorb, and the rest, its
+`incompatible_volume_rate`, stays here because the check never subtracts it.
 
 *Who else solves.* One rule accepts every solve. The joint viscosity-and-pressure solve of Larionov, Batty and Bridson
 [9], which a scene with a viscous ingredient runs instead of `SolvePressure`, has a loop of its own over the same
@@ -4747,8 +4751,10 @@ liquid, are the exception.
 *Two liquids.* A boundary between two liquids that do not mix is one more connection. Its `face_density` is the series
 density of the two shares of its `pressure_distance`, and its jump $-sigma kappa$ is on the right side of @eq:pressure.
 The distance to the boundary is $(d_a - d_b) \/ 2$ with one distance for each material (@sec-liquid-surface), so the
-boundary is sharp, as in Kang, Fedkiw and Liu [24]: the pressure jumps across it, no cell holds a smeared mixture of the
-two there, and the same ladder, iteration and check solve it. The second test of the check is the one made for it.
+boundary is sharp, as in Kang, Fedkiw and Liu [24]: the pressure jumps across it, and neither density nor pressure is
+smoothed across it: each face takes the series density of its two sides. A cell near the boundary can still hold
+particles of both liquids. The same ladder, iteration and check solve it. The second test of the check is the one made
+for it.
 
 #procedure(
   [`BuildPressureEquations` and `SolvePressure`, the pressure of every cell],
@@ -4790,15 +4796,17 @@ two there, and the same ladder, iteration and check solve it. The second test of
     \/ "correction_duration"$ and `added_volume_rate` as `raw_rate` clamped to $plus.minus$`max_rate`. In a sealed blob
     first find the shift $lambda$ by 64 bisections so that the sum of `filled_volume` times the clamped
     $"raw_rate" - lambda$ is 0.]),
-  ("18", [Ladder], [Build the rungs: rung 0 is the equations, without free-solid terms and with blob connections as
-    reference ends. Merge by size level, then by $floor("cell_coord" \/ 2)$, never across a blob, with plain sums for
-    the coarser equations. Remove each sealed blob's input total, shared by `filled_volume`. One pass is one weighted
-    Jacobi pass with weight 2/3 down, a direct solve of each blob of at most 32 coarser cells (one cell grounded in a
-    sealed blob), and one weighted Jacobi pass up, then the mean of each sealed blob is removed.]),
+  ("18", [Ladder], [Build the rungs: rung 0 is the equations, without free-solid terms, with the faces of blocking
+    materials kept and with blob connections as reference ends. Merge by size level, then by
+    $floor("cell_coord" \/ 2)$, never across a blob, with plain sums for the coarser equations. Remove each sealed
+    blob's input total, shared by `filled_volume`. One pass is one weighted Jacobi pass with weight 2/3 down, a direct
+    solve of each blob of at most 32 coarser cells (one cell grounded in a sealed blob), and one weighted Jacobi pass
+    up, then the mean of each sealed blob is removed.]),
   ("19", [Iteration], [Iterate as in @eq:pressure-iteration. A dot product that is not above 0 where it must be is
-    `kEquationsNotPositive`. Before the first iteration and every 8 iterations read the progress and `cancel_requested`;
-    a set flag is `kCancelled`. When the running error says "done", go to step 21; if the check fails, restart from the
-    true error. The right side has each sealed blob's total removed, and the check uses the true right side.]),
+    `kEquationsNotPositive`. Before the first iteration and every `iterations_per_progress_read` iterations (8 by
+    default) read the progress and `cancel_requested`; a set flag is `kCancelled`. When the running error passes the
+    limits of step 21, go to step 21; if the check fails, restart from the true error. The right side has each sealed
+    blob's total removed, and the check uses the true right side.]),
   ("20", [Order of sums], [Make every dot product, norm and report total from one partial for each cell block and
     `math::TreeSum` over the block partials in the grid's block order. Make the total of a group from its members in
     each block in ascending index, then `math::TreeSum` over its block partials in ascending block order. Make the sum
@@ -4842,8 +4850,8 @@ fits the period follows from the dispersion relation
 
 $ omega^2 = g k tanh(k D), quad omega = 2 pi \/ T. $ <eq:dispersion>
 
-With $x = k D$ and $q = omega^2 D \/ g$ this is $x tanh x = q$, which has one positive root. It is found once, by 64
-bisections in $[0, q + 2 sqrt(q)]$, and $k = x \/ D$. A second-order wave carries a little water forward with it; in a
+With $y = k D$ and $q = omega^2 D \/ g$ this is $y tanh y = q$, which has one positive root. It is found once, by 64
+bisections in $[0, q + 2 sqrt(q)]$, and $k = y \/ D$. A second-order wave carries a little water forward with it; in a
 domain with closed sides that water must come back, so the target velocity includes a return current that cancels the
 forward flow, and the zone adds no net water to the domain.
 
