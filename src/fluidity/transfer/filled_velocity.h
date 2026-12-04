@@ -1,7 +1,7 @@
 // The velocity a particle of one plate side reads at any face of a saved snapshot.
 //
-// Purpose: give code that needs a face velocity where no particle of the snapshot's material set gave one,
-//   such as the pressure solve, the same value a particle would read.
+// Purpose: give code that needs a face velocity where no particle of the snapshot's material set gave one the
+//   same value a particle would read.
 //
 // Idea: a snapshot keeps, for each face, the velocity the particles gave it and a flag for whether other faces may be
 //   filled from it. A particle on one plate side reads the face's own velocity when the face is a source face for that
@@ -14,7 +14,7 @@
 //          (transfer/face_value_types.h), ComputeFill, ComputeIsSourceOnSide, detail::ComputeIsFacePlaceUsable
 //          (transfer/fill_face.h), GridSnapshotOnProcessor, SolidsAtFacesOnProcessor
 //          (transfer/on_processor_views.h), TransferError (transfer/transfer_error.h)
-// Used by: the before-forces snapshot stage, and the pressure solve
+// Used by: the before-forces snapshot stage
 // Read:    docs/method-paper/fluidity-method.typ <sec-transfer>
 
 #pragma once
