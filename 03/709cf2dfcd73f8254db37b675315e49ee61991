@@ -1,0 +1,39 @@
+CMakeLists.txt
+  s_692660330c23af::t_bd1e1b32e39901 81
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_a0979e992b1e57 1-15
+src/fluidity/pressure/failure_mapping.h
+  s_692660330c23af::t_b8a108eba264d5 1-112
+src/fluidity/pressure/failure_mapping.test.cc
+  s_692660330c23af::t_0743c65a3e2681 1-203
+src/fluidity/pressure/pressure_error.h
+  s_692660330c23af::t_ad7e4d987edc36 1-80
+src/fluidity/pressure/pressure_error.shared.gpu_compile.test.cu
+  s_692660330c23af::t_071424528e1122 1-31
+src/fluidity/pressure/pressure_error_message.cc
+  s_692660330c23af::t_0af91a2368f57c 1-110
+src/fluidity/pressure/pressure_error_message.h
+  s_692660330c23af::t_2f86542c14e179 1-35
+src/fluidity/pressure/pressure_error_message.test.cc
+  s_692660330c23af::t_eda56711db5fc0 1-128
+tests/CMakeLists.txt
+  s_692660330c23af::t_05fb4ead408d25 7
+tests/pressure/CMakeLists.txt
+  s_692660330c23af::t_88c1949037f89f 1
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "03709cf2dfcd73f8254db37b675315e49ee61991",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
