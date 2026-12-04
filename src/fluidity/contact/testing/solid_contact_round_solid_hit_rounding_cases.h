@@ -149,11 +149,12 @@ inline DoubleDoubleVec3 ComputeReferenceOwnPoint(const RoundScene& scene, double
   const Vec3 linear_velocity = solid.motion.linear_velocity;
   // One world axis, each difference and the pose's product exact.
   const auto compute_world_axis = [&](Axis axis) {
-    const DoubleDouble offset = ComputeExactSum(ComputeCoordinate(start, axis), -ComputeCoordinate(origin, axis));
+    const DoubleDouble offset =
+        ComputeExactSum(math::ComputeAlongAxis(start, axis), -math::ComputeAlongAxis(origin, axis));
     const DoubleDouble relative_speed =
-        ComputeExactSum(ComputeCoordinate(velocity, axis), -ComputeCoordinate(linear_velocity, axis));
+        ComputeExactSum(math::ComputeAlongAxis(velocity, axis), -math::ComputeAlongAxis(linear_velocity, axis));
     const DoubleDouble solid_travel_before =
-        ComputeExactProduct(ComputeCoordinate(linear_velocity, axis), scene.start_elapsed);
+        ComputeExactProduct(math::ComputeAlongAxis(linear_velocity, axis), scene.start_elapsed);
     return ComputeDifference(
         ComputeSum(offset, ComputeProduct(relative_speed, ToDoubleDouble(elapsed))),
         solid_travel_before

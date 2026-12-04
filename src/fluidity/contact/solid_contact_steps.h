@@ -138,7 +138,7 @@
 //   out of range   of a solid for one move: so far from the start that no phase can find it near; the move leaves it
 //                  out of its reads (left_out_solids)
 //   particle reach  m. How far from its start a particle may go while the solids out of range stay left out
-// Owns:    Sweep, FacePlane, StartCase, OwnPath, HitTime, ComputeCoordinate, ComputeColumn, ToFacePlane,
+// Owns:    Sweep, FacePlane, StartCase, OwnPath, HitTime, ComputeColumn, ToFacePlane,
 //          ComputeIsClosedSide, ComputeFaceDistance, ComputeDistanceForParticle, ComputeVelocityFromSurface,
 //          ComputeStartCase, ComputeIsRestingOnBoundingSurface, ComputeOwnPath, ToFirstHit, FindEntryThroughFacePlanes,
 //          FindHitOnConvexSolid, FindHitOnDomainBox, FindSphereHit, TimeInterval, ComputeTimeInsideGrownWall,
@@ -169,19 +169,20 @@
 //          ComputeIsLevelWithBoundingSurface, ComputeIsPassedAtBoundingSurfaceLevel, ComputeIsRestingOnOtherFacePlane,
 //          ComputeIsLevelWithOtherBoxFacePlane
 // Uses:    Vec3, math::Dot, math::Cross, math::Length, math::IsFinite (base/vec3.h), Mat3, kIdentity, math::Transpose,
-//          math::Determinant (base/mat3.h), Axis (base/axis.h), math::Abs, math::Sqrt, math::Max (base/scalar_math.h),
-//          PerParticleVelocity (base/per_particle_velocity.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), ContactError,
-//          ContactCloseCall, ContactFailure (contact/contact_error.h), Solid, SolidShape, SolidFace, SolidSide,
-//          PlateSide, SolidPose, ClosedSides, DomainSide, DistanceToSolid, kNoSolid, ComputeSolidPose,
-//          ComputeSolidVelocity, ComputeDistanceToSolid, ComputeDistanceToCylinder, ComputeShapeTurningAngularVelocity,
-//          kNegligibleTurnShare (contact/solid_shapes.h), SolidContactInputs, SolidContactResult, SolidReaction,
-//          ContactKind, FirstHit, kMaxHitsPerStep, kMaxAdvanceCount, kTurningSolidHitGapShare,
-//          kTouchedRuleRestingGapShare, kBoundingSurfaceRestingDepthShare, kBoundingSurfaceSinkShare, kRimHitGapShare,
-//          kMaxRimAdvanceCount, kMaxRestGapMoveInTolerances, kMaxRestGapIterations, kMaxConstrainingSurfaces,
-//          kSameNormalAxisDifference, kMaxCorrectionRefinements, kVelocityPairLimitShare, kVelocityTripleLimit,
-//          kMaxSqueezeOutSpeedFactor, kMaxUsedDirections, kMaxFrictionOrders, CorrectedQuantity, CorrectionTargets,
-//          SmallestCorrection, kApproachLeftAfterResponseShare, ComputeContactResponse,
-//          ComputeLargestApproachLeftAfterResponse (contact/solid_contact_types.h)
+//          math::Determinant (base/mat3.h), Axis, math::ComputeAlongAxis (base/axis.h), math::Abs, math::Sqrt,
+//          math::Max (base/scalar_math.h), PerParticleVelocity (base/per_particle_velocity.h), FLUIDITY_CPU_AND_GPU
+//          (base/cpu_and_gpu.h), ContactError, ContactCloseCall, ContactFailure (contact/contact_error.h), Solid,
+//          SolidShape, SolidFace, SolidSide, PlateSide, SolidPose, ClosedSides, DomainSide, DistanceToSolid, kNoSolid,
+//          ComputeSolidPose, ComputeSolidVelocity, ComputeDistanceToSolid, ComputeDistanceToCylinder,
+//          ComputeShapeTurningAngularVelocity, kNegligibleTurnShare (contact/solid_shapes.h), SolidContactInputs,
+//          SolidContactResult, SolidReaction, ContactKind, FirstHit, kMaxHitsPerStep, kMaxAdvanceCount,
+//          kTurningSolidHitGapShare, kTouchedRuleRestingGapShare, kBoundingSurfaceRestingDepthShare,
+//          kBoundingSurfaceSinkShare, kRimHitGapShare, kMaxRimAdvanceCount, kMaxRestGapMoveInTolerances,
+//          kMaxRestGapIterations, kMaxConstrainingSurfaces, kSameNormalAxisDifference, kMaxCorrectionRefinements,
+//          kVelocityPairLimitShare, kVelocityTripleLimit, kMaxSqueezeOutSpeedFactor, kMaxUsedDirections,
+//          kMaxFrictionOrders, CorrectedQuantity, CorrectionTargets, SmallestCorrection,
+//          kApproachLeftAfterResponseShare, ComputeContactResponse, ComputeLargestApproachLeftAfterResponse
+//          (contact/solid_contact_types.h)
 // Used by: contact/solid_contact.h, whose FindFirstHit calls FindFirstHitOnSolid for each solid and whose MoveParticle
 //          calls the steps of a particle's move
 // Read:    docs/method-paper/fluidity-method.typ <sec-first-hit>, <eq:hit-time>, <proc-find-first-hit>,
@@ -258,19 +259,6 @@ struct TimeInterval {
   bool has_exit = false;  // false: once inside, the path never leaves.
   double exit_elapsed = 0;  // s, since the start of the sweep, at least entry_elapsed up to rounding.
 };
-
-// Returns the coordinate of vector along one axis.
-FLUIDITY_CPU_AND_GPU constexpr double ComputeCoordinate(Vec3 vector, Axis axis) {
-  switch (axis) {
-    case Axis::kX:
-      return vector.x;
-    case Axis::kY:
-      return vector.y;
-    case Axis::kZ:
-      break;
-  }
-  return vector.z;
-}
 
 // Returns the column of axes for one own axis: that axis in world axes.
 FLUIDITY_CPU_AND_GPU constexpr Vec3 ComputeColumn(Mat3 axes, Axis axis) {
@@ -366,7 +354,7 @@ FLUIDITY_CPU_AND_GPU constexpr DistanceToSolid ComputeFaceDistance(SolidPose pos
   // Method paper <sec-solid-shapes>:  p = A^T (x - o)
   const Vec3 own_point = math::Transpose(pose.axes) * (point - pose.origin);
   return {
-      .distance = face_plane.sign_out_of_solid * ComputeCoordinate(own_point, face_plane.axis) - face_plane.offset,
+      .distance = face_plane.sign_out_of_solid * math::ComputeAlongAxis(own_point, face_plane.axis) - face_plane.offset,
       .normal_out_of_solid = face_plane.sign_out_of_solid * ComputeColumn(pose.axes, face_plane.axis),
       .face = face_plane.face,
   };
@@ -675,8 +663,8 @@ FLUIDITY_CPU_AND_GPU inline FirstHit FindEntryThroughFacePlanes(
     const FacePlane face_plane = face_planes[plane_index];
     const double sign_out_of_solid = face_plane.sign_out_of_solid;
     const double start_gap =
-        sign_out_of_solid * ComputeCoordinate(own_start, face_plane.axis) - face_plane.offset - contact_tolerance;
-    const double gap_rate = sign_out_of_solid * ComputeCoordinate(own_velocity, face_plane.axis);  // m/s
+        sign_out_of_solid * math::ComputeAlongAxis(own_start, face_plane.axis) - face_plane.offset - contact_tolerance;
+    const double gap_rate = sign_out_of_solid * math::ComputeAlongAxis(own_velocity, face_plane.axis);  // m/s
     if (start_gap > 0) {
       // The solid lies behind this plane, so a path that never reaches the plane never reaches the solid.
       if (gap_rate >= 0) {
@@ -747,9 +735,9 @@ FLUIDITY_CPU_AND_GPU inline bool ComputeIsRestingOnOtherFacePlane(
       continue;
     }
     const double sign_out_of_solid = face_plane.sign_out_of_solid;
-    const double start_gap = sign_out_of_solid * ComputeCoordinate(own_path.start, face_plane.axis) - face_plane.offset
-        - contact_tolerance;  // m
-    const double gap_rate = sign_out_of_solid * ComputeCoordinate(own_path.velocity, face_plane.axis);  // m/s
+    const double start_gap = sign_out_of_solid * math::ComputeAlongAxis(own_path.start, face_plane.axis)
+        - face_plane.offset - contact_tolerance;  // m
+    const double gap_rate = sign_out_of_solid * math::ComputeAlongAxis(own_path.velocity, face_plane.axis);  // m/s
     if (ComputeIsRestingOnBoundingSurface(contact_tolerance, start_gap, gap_rate, sweep.duration)) {
       return true;
     }
@@ -3966,8 +3954,8 @@ FLUIDITY_CPU_AND_GPU inline bool ComputeIsLevelWithOtherBoxFacePlane(
   // One flag over all six planes: the planes are few, and the loop keeps a fixed order on CPU and GPU.
   bool is_level = false;
   for (const FacePlane& face_plane : box_faces) {
-    const double gap = face_plane.sign_out_of_solid * ComputeCoordinate(own_point, face_plane.axis) - face_plane.offset
-        - contact_tolerance;  // m
+    const double gap = face_plane.sign_out_of_solid * math::ComputeAlongAxis(own_point, face_plane.axis)
+        - face_plane.offset - contact_tolerance;  // m
     const bool is_other_face = face_plane.face != face_of_distance;
     is_level = is_level || (is_other_face && ComputeIsLevelWithBoundingSurface(contact_tolerance, gap));
   }
