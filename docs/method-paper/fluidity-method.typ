@@ -4254,14 +4254,15 @@ decides where the liquid is: which cells hold liquid, how much of each face piec
 surface is from each cell. This part of the paper follows that order. @sec-liquid-surface says where the liquid is,
 @sec-pressure gives the equation of one cell and the velocity correction that follows from it, @sec-tension adds surface
 tension, @sec-pressure-law lets a cell be squeezed a little, and @sec-air-pockets deals with the air that the liquid
-encloses.
+encloses. @sec-pressure-solve then solves the equations of all cells and checks the result, and @sec-open-sea pulls the
+velocity near the sides of the domain toward a wave.
 
 The module owns `FindLiquidSurface` and the `GeometrySnapshot` it returns (one for each try, read by the pressure
 equations and by later stages), the distance to the liquid surface, the boundary between two liquids that do not mix,
-the `PressureEquations`, surface tension as a jump in pressure, the `PressureLaw` and the air pockets. It does not own
-the grid and its face pieces (@sec-grid), the velocity before the pressure, the mixture density and the sensed volume
-ratio of a cell (@sec-transfer), or the solid shapes and the distance to a solid (@sec-contact). It never reads the
-surface that is drawn on the screen.
+the `PressureEquations`, surface tension as a jump in pressure, the `PressureLaw`, the air pockets, the solve and its
+check and the open-sea relaxation. It does not own the grid and its face pieces (@sec-grid), the velocity before the
+pressure, the mixture density and the sensed volume ratio of a cell (@sec-transfer), or the solid shapes and the
+distance to a solid (@sec-contact). It never reads the surface that is drawn on the screen.
 
 == Where the liquid is <sec-liquid-surface>
 
@@ -4630,6 +4631,212 @@ its volume, $root(3, 3 V_"air" \/ (4 pi))$, is at least `min_radius_in_cells` (2
 in the pocket; a smaller pocket is at the atmosphere. Only enclosed resolved pockets use @eq:air-pocket-pressure; every
 other pocket is at the atmosphere. A pocket makes the step shorter too: with its radius $r$, the step must stay below
 $0.5 r sqrt(rho \/ (3 gamma p))$, or `kStepTooLongForAirPocket` is the error.
+
+== Solving for the pressure <sec-pressure-solve>
+
+@eq:pressure written for every cell at once is one large system of equations. Each connection adds to it a term of the
+form $g (e_a - e_b)(e_a - e_b)^T$ with $g > 0$ (the same term with one end only at an air end), so the system is
+symmetric and positive semidefinite: positive definite in every blob that has a reference end or a squeezable cell, and
+definite up to a constant in a sealed blob. That is the kind of system the conjugate gradient method solves: it improves
+the pressure by one direction per iteration, each direction chosen to be independent of the earlier ones in the sense of
+the equations. Alone it is slow on a large grid, because a change in one cell spreads by about one cell per iteration.
+The cure, as in McAdams, Sifakis and Teran [25] and in Wang, Sun and Zhu [6] for cells of mixed sizes, is to correct
+every iteration by one pass down and up a ladder of coarser sets of equations. Papers call it a multigrid V-cycle; here
+each set is a rung, and the ladder is only a helper of the conjugate gradient method, so it needs to be symmetric and
+positive but not exact.
+
+*The ladder.* Rung 0 is the cell equations themselves. Each rung above it merges the cells of the rung below into
+coarser cells, and the equations of a coarser cell are plain sums of those of its members: its `squeeze_allowance` is
+the sum of theirs, and the connection between two coarser cells is the sum of the connections between their members.
+A connection to an air end adds its `flow_per_pressure` to the own weight of the coarser cell. The terms of free
+solids are left out of the ladder, and the connections of a sealed gas blob stay reference ends; the conjugate gradient
+method still sees them, so the answer is the same and only the speed is affected.
+
+The merge follows the size levels of @sec-cell-sizes. A rung takes the smallest cells still present, the siblings of
+one big cell, and merges the eight of them into their big cell. When only cells of size level 0 remain, a rung merges
+the cells whose `cell_coord` halved is the same, $floor("cell_coord" \/ 2)$ along each axis, with a floor that is also
+right for negative coordinates (`grid::ComputeBigCell`). A merge never crosses a blob, so a coarser cell has members of
+one blob only. The members of a coarser cell lie in one cell block, since a block is 4 cells wide and aligned, so rung 1
+is built block by block, and the deeper rungs are built from rung 1 with the stable order of @sec-stable-order: by blob,
+then by merged cell id.
+
+On each rung the pass has the same three parts. Down: one damped local pass, weighted Jacobi with the weight 2/3, which
+for each cell takes the error of its own equation divided by its `own_weight`, the number that multiplies the pressure
+of the cell in its equation, and applies two thirds of it; then the errors of the members are added into their coarser
+cell. At the end of the ladder: a blob that has at most 32 coarser cells is solved directly, by Cholesky decomposition
+of its equations. Up: the value of each coarser cell is copied to its members, and one more weighted Jacobi pass
+follows. A blob that has at most 32 cells at rung 0 passes to rung 1 unchanged and is solved there, not smoothed at
+rung 0. The direct solve has room for a fixed number of values; a blob that does not fit takes one pass down and one
+up at its last rung instead, counted in `blobs_without_direct_solve`.
+
+*A sealed blob.* The equations of a sealed blob fix its pressure only up to a constant, and they can be solved only if
+the right side adds up to 0. No cell is pinned. The right side of the conjugate gradient method has the total of each
+sealed blob removed, shared among its cells in proportion to `filled_volume`. The pass down and up removes the mean of
+each sealed blob from its result. Inside the direct solve of a sealed blob, and only there, one cell is grounded to
+make the small system definite.
+
+*The iteration.* Write $A$ for the left side of @eq:pressure as an operator on the pressures, $bold(b)$ for its right
+side and $L$ for one pass down and up the ladder. Starting from the pressure $bold(p)$ of the last step, one iteration
+is
+
+$ bold(r) = bold(b) - A bold(p), quad bold(z) = L bold(r), \
+  rho = bold(r) dot bold(z), \
+  bold(d) = bold(z) + (rho / rho_"before") bold(d), \
+  bold(q) = A bold(d), quad alpha = rho / (bold(d) dot bold(q)), \
+  bold(p) <- bold(p) + alpha bold(d), \
+  bold(r) <- bold(r) - alpha bold(q), $ <eq:pressure-iteration>
+
+where $bold(r)$ is the error of the equations, the first direction is $bold(z)$, and $rho_"before"$ is $rho$ of the
+iteration before. If $bold(d) dot bold(q) <= 0$ or $rho <= 0$, the equations are not positive and the solve stops with
+`kEquationsNotPositive`. Every 8 iterations, and before the first, the solve reads its progress and the flag
+`cancel_requested`; when the flag is set it stops with `kCancelled`. The operator $A$ includes the terms that the
+ladder leaves out: for a free solid the term $Delta t$ times the push of the cell on the solid, times the solid's
+inverse mass applied to the sums of the pushes of all its cells. A `push` is the force and torque that 1 Pa in a cell
+puts on the solid. The term of a sealed gas blob is subtracted in the same way, as one rank-one term for each blob.
+
+*Sums in a fixed order.* Every dot product, norm and total in the iteration is one partial sum for each cell block, its
+elements added in ascending index, and then `math::TreeSum` over the block partials in the grid's fixed block order
+(@sec-fixed-order-sums). The total of a group, such as a blob, a sealed gas blob, the pushes of a free solid or an air
+pocket's volume, is the same: for each cell block the members of the group in ascending index, then `math::TreeSum` over
+the group's block partials in ascending block order. The sum for one cell, its equation or a merge into a coarser cell,
+is made by one thread, its own term first and then its members in ascending index. No sum depends on the order in which
+threads run, on their number or on the size of the device, so the same input gives the same bits.
+
+*The check, and when to stop.* The pressure is only as good as the velocity it gives, so the solve is judged by the
+corrected velocity and by nothing else. When the running error $bold(r)$ of the iteration says that the solve is done,
+the velocity is corrected with @eq:correct and the `volume_error` of every cell is computed from that velocity, with
+the formula of @sec-pressure: the inflow minus outflow of the corrected velocity, plus the `added_volume_rate`, minus
+the squeeze. The result is accepted when in every cell $c$
+
+$ |"volume_error"_c| <= \
+  "max_volume_error_rate" dot "filled_volume"_c, $ <eq:volume-error-limit>
+
+with `max_volume_error_rate` $= 2 dot 10^(-5)$ 1/s, and, if any `pressure_jump` or surface tension term is not 0, when
+also $norm("volume_error")_2 <= 10^(-3) norm(bold(b))_2$ (the `jump_error_fraction` of the norm of the right side).
+The second test is there because a jump or a surface tension term can make the right side large while the cells pass
+the first. A running error drifts from the true one by rounding, so when the check fails the iteration restarts from the
+true error $bold(b) - A bold(p)$ and a fresh first direction. A solve that is not accepted after `max_iterations`
+(256) iterations is `kNotConverged`. There is no limit in absolute m³/s: the tolerance of a cell follows its own
+volume. Pressures and velocities are written to the outputs only when the check passes.
+
+*The volume budget.* The same sums report how much liquid the step made or lost: `net_volume_change` is $Delta t$ times
+the signed sum of the `volume_error` of all cells, and `total_volume_change` is $Delta t$ times the sum of their
+absolute values, both in m³. A sealed blob that was given less than it can absorb leaves the rest here, because the
+check never subtracts it.
+
+*Who else solves.* One rule accepts every solve. The joint viscosity-and-pressure solve of Larionov, Batty and Bridson
+[9], which a scene with a viscous ingredient runs instead of `SolvePressure`, has a loop of its own over the same
+pieces: the ladder, built with a `connection_scale` for each connection (no unit, 0 to 1; 1 when none is given), which
+multiplies the `flow_per_pressure` of a connection in the ladder and in the `own_weight` so that the ladder follows the
+viscous response of the faces; the push of the free solids; the correction; and the check above, whose acceptance is the
+stop rule of that loop too. The gas solve calls `SolvePressure` on its own equations: a `kGas` cell has the equation of
+a `kLiquid` cell, so the ladder, the iteration and the check are the same, with the right side the gas provides. The
+liquid reads the pressure of gas at an air end from the gas's last committed step, one step late, because the gas solve
+runs after the liquid's; where the liquid dominates this is harmless, and sealed gas blobs, which are solved with the
+liquid, are the exception.
+
+*Two liquids.* A boundary between two liquids that do not mix is one more connection. Its `face_density` is the series
+density of the two shares of its `pressure_distance`, and its jump $-sigma kappa$ is on the right side of @eq:pressure.
+The distance to the boundary is $(d_a - d_b) \/ 2$ with one distance for each material (@sec-liquid-surface), so the
+boundary is sharp, as in Kang, Fedkiw and Liu [24]: the pressure jumps across it, no cell holds a smeared mixture of the
+two there, and the same ladder, iteration and check solve it. The second test of the check is the one made for it.
+
+#procedure(
+  [`BuildPressureEquations` and `SolvePressure`, the pressure of every cell],
+  <proc-solve-pressure>,
+  breakable: true,
+  inputs: [the `GeometrySnapshot` of the try, the `velocity_before_pressure`, the `carried_pressure`, the densities,
+    surface tensions and `PressureLaw` of the scene, the `added_volume_rate` inputs, the solids' push terms, the
+    `step_duration`, the solve limits, and a flag `cancel_requested`.],
+  outputs: [the pressure of every cell, the `velocity_after_pressure` of every face piece, the `net_volume_change` and
+    `total_volume_change` of the step, and a mark `step_try`.],
+  fails: [an input is out of range or not finite (`kBadInput`, `kNotFinite`), of another grid version
+    (`kWrongGridVersion`) or from another stage (`kWrongStageOrder`), a stiffness is not above 0
+    (`kPressureLawOutOfRange`, step 14), a sealed blob cannot absorb its right side (`kSealedBlobVolumeMismatch`, step
+    16), the equations are not positive (`kEquationsNotPositive`, step 19), a cancel is requested (`kCancelled`,
+    step 19) or the check is not passed in `max_iterations` iterations (`kNotConverged`, step 21). On failure no
+    output is published.],
+  ("13", [Per connection], [For each face piece between two cells, take the `face_density` of @eq:face-density from
+    the two parts of the `pressure_distance` (half widths, or the shares of a boundary between two liquids, or the
+    liquid cell alone at an air end), then `velocity_per_pressure` and `flow_per_pressure`. At an air end set
+    `reference_pressure` to the air pressure plus $sigma kappa$ and `pressure_jump` to 0, with the air pressure taken in
+    this order: a sealed gas blob (the connection becomes a connection to the blob), the gas pressure of the last step
+    for a cell with tracked gas, the pocket's pressure for an enclosed resolved pocket, else 0. At a boundary between
+    two liquids set `pressure_jump` to $-sigma kappa$. A `kLiquid` cell with `mixture_density` 0 takes the density of
+    the touching `kLiquid` cell with mass that has the lowest cell place, else the `lightest_density`.]),
+  ("14", [Per cell], [Set `squeeze_allowance` to $V \/ (K Delta t)$, where for a mixture $1 \/ K$ is the sum over the
+    ingredients of volume share over stiffness at the `carried_pressure`. Set `flow_imbalance_before_pressure` to
+    minus the sum over the cell's face pieces of $s$ times the flow of @eq:flow-imbalance.]),
+  ("15", [The cell equation], [Form @eq:pressure for each `kLiquid` and `kGas` cell, adding terms in this order: the
+    own term, the connections by ascending `face_piece_index`, the faces of blocking materials by ascending
+    (`face_piece_index`, `material_set`), then the terms of sealed gas blobs by ascending `face_piece_index`. At an air
+    end the other pressure is the `reference_pressure`. Add the term of each free solid that the cell pushes.]),
+  ("16", [Blobs and the free constant], [Label each blob by its smallest `cell_index` and join cells through
+    connections, through a shared free solid, through blocking-material faces with an equation at both ends and through
+    a shared sealed gas blob. Class it `kHasReferencePressure`, else `kCanBeSqueezed`, else `kSealed`. For a sealed blob
+    take the sum of its right sides as `incompatible_volume_rate`; above `max_volume_error_rate` times its
+    `filled_volume` the build fails with `kSealedBlobVolumeMismatch`. Pin no cell. After the solve shift each sealed
+    blob by `pressure_offset`. Take blob totals as in step 20.]),
+  ("17", [Volume correction], [For each cell take $"raw_rate" = (ln "target_volume_ratio" - ln "sensed_volume_ratio")
+    \/ "correction_duration"$ and `added_volume_rate` as `raw_rate` clamped to $plus.minus$`max_rate`. In a sealed blob
+    first find the shift $lambda$ by 64 bisections so that the sum of `filled_volume` times the clamped
+    $"raw_rate" - lambda$ is 0.]),
+  ("18", [Ladder], [Build the rungs: rung 0 is the equations, without free-solid terms and with blob connections as
+    reference ends. Merge by size level, then by $floor("cell_coord" \/ 2)$, never across a blob, with plain sums for
+    the coarser equations. Remove each sealed blob's input total, shared by `filled_volume`. One pass is one weighted
+    Jacobi pass with weight 2/3 down, a direct solve of each blob of at most 32 coarser cells (one cell grounded in a
+    sealed blob), and one weighted Jacobi pass up, then the mean of each sealed blob is removed.]),
+  ("19", [Iteration], [Iterate as in @eq:pressure-iteration. A dot product that is not above 0 where it must be is
+    `kEquationsNotPositive`. Before the first iteration and every 8 iterations read the progress and `cancel_requested`;
+    a set flag is `kCancelled`. When the running error says "done", go to step 21; if the check fails, restart from the
+    true error. The right side has each sealed blob's total removed, and the check uses the true right side.]),
+  ("20", [Order of sums], [Make every dot product, norm and report total from one partial for each cell block and
+    `math::TreeSum` over the block partials in the grid's block order. Make the total of a group from its members in
+    each block in ascending index, then `math::TreeSum` over its block partials in ascending block order. Make the sum
+    of one cell in one thread, own term first, then members in ascending index.]),
+  ("21", [Correction and check], [Correct each face piece with @eq:correct, with the `reference_pressure` at a missing
+    end, and let a piece with no connection keep `velocity_before_pressure`. From that velocity only, form
+    `volume_error`. Accept when @eq:volume-error-limit holds in every cell and, if any jump or surface tension term is
+    not 0, when the 2-norm of the `volume_error` is at most `jump_error_fraction` times that of the right side. Add up
+    `net_volume_change` and `total_volume_change`. After `max_iterations` without acceptance fail with `kNotConverged`.
+    Publish the pressure and the velocity only when the check passes.]),
+)
+
+== The open sea <sec-open-sea>
+
+A scene with an ocean has waves coming in at one side of the domain and calming at another, so the water neither
+piles up nor empties. At the side where waves enter, the open-sea side, and at the outlet, the grid velocity is pulled
+toward a target, in a zone along the side. This follows the relaxation zones of Jacobsen, Fuhrman and Fredsøe [20]. It
+runs before the pressure, so the `velocity_before_pressure` that @sec-pressure reads is the relaxed one. The zone
+changes velocities and nothing else: no liquid leaves through either side, both stay closed in the pressure equations,
+and the solve that follows removes whatever net flow the relaxation leaves.
+
+*The zone and its weight.* A zone has a width, measured into the domain from its side, and a `pull_rate` in 1/s; a rate
+of 0 turns the zone off. A face in the zone has a position $x$ that is 0 at the inner edge of the zone and 1 at the side
+of the domain. The pull grows smoothly with $x$ along the `ramp`, which is 0 at the inner edge and 1 at the side and
+has slope 0 at both, so the target is felt gradually and the zone shows no seam:
+
+$ "ramp"(x) = x^2 (3 - 2x), \
+  w = 1 - e^(-"ramp"(x) dot "pull_rate" dot Delta t), \
+  u <- u + w (u_"target" - u). $ <eq:relaxation>
+
+The velocity of the face moves the share $w$ of the way to the target. The exponential form is the exact answer of
+relaxing at the rate $"ramp"(x) dot "pull_rate"$ while the target stays the same, so the pull over a time does not
+depend on how it is cut into steps: two steps of half the length pull as one step does. For a face at $x = 1$ the weight
+is $1 - e^(-"pull_rate" Delta t)$.
+
+*The targets.* At the outlet the target is 0. At the open-sea side it is the velocity of the wave at the face's position
+at the end of the step. The wave is a second-order wave in water of finite depth: a wave of the given `wave_height`,
+`wave_period` $T$, travel direction and phase, in water of the `water_depth` $D$ above a flat bed, whose surface and
+velocity have a first part and a smaller second part at twice the frequency. In finite depth the wave number $k$ that
+fits the period follows from the dispersion relation
+
+$ omega^2 = g k tanh(k D), quad omega = 2 pi \/ T. $ <eq:dispersion>
+
+With $x = k D$ and $q = omega^2 D \/ g$ this is $x tanh x = q$, which has one positive root. It is found once, by 64
+bisections in $[0, q + 2 sqrt(q)]$, and $k = x \/ D$. A second-order wave carries a little water forward with it; in a
+domain with closed sides that water must come back, so the target velocity includes a return current that cancels the
+forward flow, and the zone adds no net water to the domain.
 
 // Every floating figure and procedure is placed before the references start.
 #place.flush()
