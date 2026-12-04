@@ -1,0 +1,31 @@
+docs/method-paper/figures/pressure_air_pockets.typ
+  s_692660330c23af::t_68b09c143659a0 1-67
+docs/method-paper/figures/pressure_coupled_faces.typ
+  s_692660330c23af::t_796be58dd94262 1-49
+docs/method-paper/figures/pressure_face_piece_flow.typ
+  s_692660330c23af::t_150f2bdc7b086a 1-79
+docs/method-paper/figures/pressure_ladder.typ
+  s_692660330c23af::t_c9cdc06b8f4ca2 1-44
+docs/method-paper/figures/pressure_partly_filled_cell.typ
+  s_692660330c23af::t_598a82589a26b1 1-131
+docs/method-paper/figures/pressure_solve_batches.typ
+  s_692660330c23af::t_5aa3839aa3ff2e 1-55
+docs/method-paper/fluidity-method.typ
+  s_692660330c23af::t_c7338937046bd3 47-52,4319-4320,4327-4334,4364-4373,4660-4669,4719-4727,4990-4999,5067-5075
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "775a4af00dc623e97f064b43643ce1700d8ecf96",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
