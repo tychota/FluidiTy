@@ -34,8 +34,8 @@
   rect(at(0, 0), at(1, 1), fill: white, stroke: geometry-stroke + black)
   rect(at(1, 0), at(1.5, 0.5), fill: fill-emphasis, stroke: geometry-stroke + black)
   rect(at(1, 0.5), at(1.5, 1), fill: fill-emphasis, stroke: geometry-stroke + black)
-  rect(at(1, 1), at(1.5, 1.5), fill: palette.air, stroke: geometry-stroke + black)
-  content(at(1.25, 1.25), label[air])
+  rect(at(1.5, 0.5), at(2, 1), fill: palette.air, stroke: geometry-stroke + black)
+  content(at(1.75, 0.9), label[air])
   content(at(0.5, 0.1), label[big cell])
   content(at(1.25, 0.12), label[small])
 
@@ -49,19 +49,22 @@
   content(at(0.8, 0.29), anchor: "south", label[flow])
   content(at(0.8, 0.79), anchor: "south", label[flow])
 
-  // The liquid surface across the air cell's side: the upper small cell's pressure_distance ends there.
+  // The liquid surface inside the air cell: the air-end piece's pressure_distance runs along its flow, ending there.
   let liquid-share = 0.6
-  let surface-height = 0.75 + liquid-share * 0.5
-  line(at(1, surface-height), at(1.5, surface-height), stroke: (
+  let surface-x = 1.25 + liquid-share * 0.5
+  line(at(surface-x, 0.5), at(surface-x, 1), stroke: (
     paint: palette.liquid,
     thickness: 1.4 * geometry-stroke,
     dash: "dashed",
   ))
-  content(at(1.5, surface-height), anchor: "west", padding: 0.12, text(fill: palette.liquid.darken(25%),
+  content(at(surface-x, 1.02), anchor: "south", padding: 0.05, text(fill: palette.liquid.darken(25%),
     size: inset-label-size)[liquid surface])
-  dimension-line(at(1.38, 0.75), at(1.38, surface-height), colour: palette.highlight)
-  content(at(1.5, 0.78), anchor: "north-west", padding: 0.1, text(fill: palette.highlight,
-    size: inset-label-size)[#code-label[pressure_distance] \
+  coloured-arrow(at(1.3, 0.75), at(1.48, 0.75), colour: flow-colour, small: true)
+  line(at(1.25, 0.75), at(1.25, 0.6), stroke: (paint: gray, thickness: guide-stroke, dash: "dotted"))
+  line(at(surface-x, 0.75), at(surface-x, 0.6), stroke: (paint: gray, thickness: guide-stroke, dash: "dotted"))
+  dimension-line(at(1.25, 0.62), at(surface-x, 0.62), colour: palette.highlight)
+  content(at(2.0, 0.62), anchor: "west", padding: 0.1, text(fill: palette.highlight,
+    size: inset-label-size)[#code-label[pressure_distance] = \
     #code-label[liquid_share] \u{00D7} #code-label[center_distance]])
 
   // The two parts of the lower piece's pressure_distance, measured along the +X axis below the cells.

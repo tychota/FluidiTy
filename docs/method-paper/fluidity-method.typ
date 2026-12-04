@@ -4721,8 +4721,9 @@ up at its last rung instead, counted in `blobs_without_direct_solve`.
 #figure(
   pressure-ladder-figure(),
   placement: auto,
-  caption: [Rung 1 merges the four small siblings into their big cell first; rung 2 merges cells whose halved
-    coordinates agree. The gather goes up the ladder and the copy to the members comes back down.],
+  caption: [Rung 1 merges the small siblings into their big cell first (four in this slice, eight in 3D); rung 2
+    merges cells whose halved coordinates agree. The gather is the pass down the ladder and the copy to the
+    members is the pass back up.],
 ) <fig-pressure-ladder>
 
 *A sealed blob.* The equations of a sealed blob fix its pressure only up to a constant, and they can be solved only if
@@ -4995,9 +4996,9 @@ is not part of the `net_volume_change`.
 #figure(
   coupled-faces-figure(),
   placement: auto,
-  caption: [A column of liquid under a layer of snow, beside a sealed gas pocket drawn as one extra node: the snow
-    adds a two-point weight at each face, the gas node joins the cells around the pocket, and both are solved
-    with the liquid.],
+  caption: [A column of liquid under a layer of snow, with a sealed gas pocket inside it drawn aside as one extra
+    node: the snow adds a two-point weight at each face, the gas node joins the cells around the pocket, and both
+    are solved with the liquid.],
 ) <fig-coupled-faces>
 
 *Why the system stays symmetric.* Every term of a material is $g (bold(e)_a - bold(e)_b)(bold(e)_a - bold(e)_b)^T$ for

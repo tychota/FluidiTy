@@ -39,7 +39,7 @@
   for (from, to) in (((1, 1.5), (0.8, 1.5)), ((2, 1.5), (2.2, 1.5)), ((1.5, 1), (1.5, 0.8)), ((1.5, 2), (1.5, 2.2))) {
     coloured-arrow(at(..from), at(..to), colour: palette.liquid, small: true)
   }
-  line(at(2.0, 1.5), node-point, stroke: (paint: gray, thickness: guide-stroke, dash: "dotted"))
+  line(at(2.0, 1.25), node-point, stroke: (paint: gray, thickness: guide-stroke, dash: "dotted"))
   circle(node-point, radius: 0.5, fill: palette.air, stroke: geometry-stroke + black, name: "gas-node")
   content("gas-node.center", label[$p_"gas"$])
   content((node-point.at(0), node-point.at(1) - 0.7), anchor: "north", align(center, label[one extra node: \
