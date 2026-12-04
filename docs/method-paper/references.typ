@@ -116,3 +116,25 @@ Method for Dynamic Interface Tracking]. DOI 10.1145/3730399.
 
 [37] #link("https://markjgillespie.com/Research/SubgridMarchingTets/")[Subgrid Marching Tetrahedra] (2026). DOI
 10.1145/3811358. #link("https://github.com/hbaktash/subgrid-marching")[Official implementation].
+
+[38] Banks, Henshaw, Schwendeman (2014). #link("https://arxiv.org/pdf/1308.5913")[An analysis of a new stable
+partitioned algorithm for FSI problems. Part I: Incompressible flow and elastic solids]. J. Comput. Phys. 269.
+
+[39] Robinson-Mosher, Schroeder, Fedkiw (2011).
+#link("https://www.cs.ucr.edu/~craigs/papers/2010-spd-sfi/paper.pdf")[A symmetric positive definite formulation for
+monolithic fluid structure interaction]. J. Comput. Phys. 230(4).
+
+[40] Fang et al. (2020).
+#link("https://www.math.ucla.edu/~cffjiang/research/fang2020iqmpm/fang2020iqmpm.pdf")[IQ-MPM: An Interface Quadrature
+Material Point Method for Non-sticky Strongly Two-Way Coupled Nonlinear Solids and Fluids]. ACM TOG 39(4).
+
+[41] Aanjaneya (2013).
+#link("https://stacks.stanford.edu/file/druid:pk959jq5605/thesis-augmented.pdf")[A monolithic mass tracking
+formulation for bubbles in incompressible flow]. Stanford thesis; J. Comput. Phys. 247 (2013).
+
+[42] Patkar et al. (2013).
+#link("https://pages.cs.wisc.edu/~aanjneya/papers/HLEFBGD/subgrid_bubbles.pdf")[A hybrid Lagrangian-Eulerian
+formulation for bubble generation and dynamics]. ACM SCA.
+
+[43] Smith, Bjorstad, Gropp (1996). Domain Decomposition: Parallel Multilevel Methods for Elliptic Partial Differential
+Equations. Cambridge University Press.

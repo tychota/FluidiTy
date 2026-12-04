@@ -4257,14 +4257,16 @@ surface is from each cell. This part of the paper follows that order. @sec-liqui
 @sec-pressure gives the equation of one cell and the velocity correction that follows from it, @sec-tension adds surface
 tension, @sec-pressure-law lets a cell be squeezed a little, and @sec-air-pockets deals with the air that the liquid
 encloses. @sec-pressure-solve then solves the equations of all cells and checks the result, and @sec-open-sea pulls the
-velocity near the sides of the domain toward a wave.
+velocity near the sides of the domain toward a wave. @sec-coupled-solve puts blocking materials and sealed gas into the
+same solve, and @sec-solve-in-batches solves it when the grid does not fit on the processor.
 
 The module owns `FindLiquidSurface` and the `GeometrySnapshot` it returns (one for each try, read by the pressure
 equations and by later stages), the distance to the liquid surface, the boundary between two liquids that do not mix,
 the `PressureEquations`, surface tension as a jump in pressure, the `PressureLaw`, the air pockets, the solve and its
-check and the open-sea relaxation. It does not own the grid and its face pieces (@sec-grid), the velocity before the
-pressure, the mixture density and the sensed volume ratio of a cell (@sec-transfer), or the solid shapes and the
-distance to a solid (@sec-contact). It never reads the surface that is drawn on the screen.
+check, the terms of blocking materials and sealed gas, the solve in batches and the open-sea relaxation. It does not
+own the grid and its face pieces (@sec-grid), the velocity before the pressure, the mixture density and the sensed
+volume ratio of a cell (@sec-transfer), or the solid shapes and the distance to a solid (@sec-contact). It never reads
+the surface that is drawn on the screen.
 
 == Where the liquid is <sec-liquid-surface>
 
@@ -4478,7 +4480,7 @@ added in a fixed order: its own term (the `squeeze_allowance` term and the part 
 then the connections by ascending `face_piece_index`, then the faces of blocking materials by ascending
 (`face_piece_index`, `material_set`), then the terms of sealed gas blobs by ascending `face_piece_index`. One thread
 adds all the terms of one cell. The faces of blocking materials, such as snow, and the sealed gas blobs enter the
-equations of the solve in this way; their terms come with the coupled solve and not with this section. A cell that
+equations of the solve in this way; their terms are given in @sec-coupled-solve, not here. A cell that
 pushes a free solid has one more term, added on the left side: $Delta t$ times the cell's own force and torque on the
 solid for each unit of pressure, each divided by the solid's mass or by its inertia at the start of the step, and
 multiplied by the sum over all cells that push the same solid, taken in the solid's sorted order, of each cell's force
@@ -4854,6 +4856,226 @@ With $y = k D$ and $q = omega^2 D \/ g$ this is $y tanh y = q$, which has one po
 bisections in $[0, q + 2 sqrt(q)]$, and $k = y \/ D$. A second-order wave carries a little water forward with it; in a
 domain with closed sides that water must come back, so the target velocity includes a return current that cancels the
 forward flow, and the zone adds no net water to the domain.
+
+== Blocking materials and sealed gas in the same solve <sec-coupled-solve>
+
+The liquid does not push alone. Snow and springy solids, the blocking materials, have a mass and a velocity of their
+own where their particles block part of a face piece, and an enclosed pocket of gas is a stiff spring. Suppose the
+solve took the velocity of the material and the pressure of the gas as given, and let each answer the liquid one step
+later. The liquid has an added mass: the mass of liquid that must be accelerated when the body moves. When it is
+larger than the body's own mass the lagged push makes every step's error larger than the step before, and no step
+length cures that (Banks, Henshaw and Schwendeman [38]); the scheme is most fragile when neither side dominates
+(Robinson-Mosher, Schroeder and Fedkiw [39]). Snow is lighter than the water it displaces, and a gas pocket answers a
+push at once, so both are in that case. They therefore enter the solve of @sec-pressure-solve as terms of the
+equations, and only what is said at the end of this section stays one step late. The tangential motion of a material
+stays its own.
+
+*A face of a blocking material.* On a face piece beside a `kLiquid` cell where the set's particles give a trusted
+velocity, the material has a `BlockingMaterialFace` with its `blocked_area`, in m², and its `face_mass`, in kg, the
+mass that moves with the face. A pressure difference between the two ends of the piece, the low end and the high end,
+pushes this mass with the force `blocked_area` times that difference, so in one step it changes the velocity of the
+material by $Delta t dot "blocked_area" \/ "face_mass"$ for each pascal, and the flow through the blocked area by
+
+$ "material_face_weight" = (Delta t dot "blocked_area"^2) / "face_mass", \
+  "blocking_material_velocity_after_pressure" = \
+  "velocity_before_pressure" + \
+  (Delta t dot "blocked_area") / "face_mass" dot (p_"low" - p_"high"), $
+  <eq:material-face>
+
+the weight in m³/(Pa s) and the velocity of the material's face in m/s. The weight has the shape of the
+`flow_per_pressure` of a connection, so the face is a two-point term between its two ends. An end is solved when its
+cell has an equation. The pressure of an unsolved end is 0 whatever the cell holds: gas and the pressure of an air
+pocket push no solid. Each solved end gets the `material_face_weight` added to its own weight, and the flow of the
+face replaces the part that the coverage of the solids had put there: with $s_e = +1$ for the low end and $-1$ for the
+high end, `flow_imbalance_before_pressure` gets $-s_e ("blocked_area" dot "velocity_before_pressure" -
+"coverage_volume_rate")$, where `coverage_volume_rate` is the set's share of the `solid_volume_rate` of the piece. A
+face with two solved ends also adds $-"material_face_weight"$ between them and so joins their blobs; a face with an
+unsolved end is a reference end of its blob. A face with no solved end, with `face_mass` or `blocked_area` not above
+0, is `kBadInput`.
+
+This is the split of Fang et al. [40]: the internal force of the material acts first (`ApplyForces`), and then one
+solve holds its inertia together with the liquid's. The velocity of the face after the solve is
+`blocking_material_velocity_after_pressure`, written in the order of the input once the check passes, with an unsolved
+end at 0. The flow it carries through the blocked area counts in the `volume_error` of each solved end, and the solids
+module writes it into the set's grid velocity.
+
+*A sealed gas blob.* Gas that touches liquid and is enclosed by it is a sealed gas blob, one more unknown of the
+solve: its pressure $p_"gas"$, in Pa above the atmosphere. It acts as a spring. Gas that is compressed slowly, with $p
+V^gamma$ constant and the `heat_ratio` $gamma = 1.4$, loses the fraction $1 \/ (gamma p_"atmosphere")$ of its volume
+for each pascal, so in a step it gives up the volume $"gas_volume" (p_"gas" - p_"gas,carried") \/ (gamma
+p_"atmosphere")$, and per second, as for a cell in @eq:squeeze-allowance,
+
+$ "gas_squeeze_allowance" = "gas_volume" / (gamma p_"atmosphere" Delta t), \
+  "gas_squeeze_allowance" dot p_"gas" + \
+  sum_i g_i (p_"gas" - p_i) = "gas_right_side". $ <eq:sealed-gas-row>
+
+The allowance is in m³/(Pa s), like that of a liquid cell. The papers write $"gas_volume" \/ (gamma p thin Delta
+t^2)$, which differs from it by the factor $Delta t$, the scaling of the equation (Aanjaneya [41] and Patkar et al.
+[42] couple bubbles to the liquid in one solve for stability). The sum is over the connections $i$ whose air end is a
+cell of the blob, with $g_i$ the `flow_per_pressure` of $i$, $p_i$ the pressure of its liquid cell, and the other end
+of $i$ at $p_"gas" + o_i$, where $o_i = sigma kappa + "gas_pressure_above_background"$ is the offset of the air cell.
+The right side is
+
+$ "gas_right_side" = "inflow_gas" + "heat_volume_rate" + \
+  "boundary_volume_rate" + \
+  "gas_squeeze_allowance" dot p_"gas,carried" - sum_i g_i o_i, $
+
+where $"inflow_gas" = sum_i -s_i ("open_area"_i dot "velocity_before_pressure"_i +
+"solid_volume_rate"_i)$ with $s_i = +1$ when the air cell is the low end of the piece, `heat_volume_rate` is the
+volume that heating adds to the gas, `boundary_volume_rate` the volume that solids moving into the blob through pieces
+that are not liquid add, and $p_"gas,carried"$ the `pressure_above_atmosphere` the blob had at the end of the last step.
+
+The unknown is removed exactly. Solving @eq:sealed-gas-row for $p_"gas"$,
+
+$ "gas_pivot" = "gas_squeeze_allowance" + sum_i g_i, \
+  p_"gas" = ("gas_right_side" + sum_i g_i p_i) / "gas_pivot", $ <eq:sealed-gas-elimination>
+
+and the pivot is above 0. A liquid cell with a connection $i$ to the blob keeps $g_i$ in its own weight, once, as for
+any air end; putting $p_"gas"$ of @eq:sealed-gas-elimination into its equation gives it $g_i o_i + g_i
+"gas_right_side" \/ "gas_pivot"$ on the right side, and the operator subtracts $(g_i \/ "gas_pivot") sum_j g_j p_j$
+from its left side: one term of rank one for each blob, like the term of a free solid, whose sum is the total of a
+group in the fixed order of @sec-pressure-solve. All the cells joined to one gas blob are one liquid blob,
+`kCanBeSqueezed` unless it has a reference end.
+
+After the solve, $p_"gas"$ comes from the total of the group of $g_i p_i$ and is written to `sealed_gas_pressure`. The
+equation of the blob is checked as a cell is: $|"inflow_gas" + "heat_volume_rate" + "boundary_volume_rate" -
+"gas_squeeze_allowance" (p_"gas" - p_"gas,carried")|$ must be at most `max_volume_error_rate` times the `gas_volume`,
+with the inflow taken from the corrected velocity; the largest such rate is `max_sealed_gas_volume_error_rate`, and it
+is not part of the `net_volume_change`.
+
+*Why the system stays symmetric.* Every term of a material is $g (bold(e)_a - bold(e)_b)(bold(e)_a - bold(e)_b)^T$ for
+two solved ends or $g bold(e) bold(e)^T$ for one, with $g > 0$, the same form as a connection. Eliminating a blob is
+taking the Schur complement of a symmetric positive semidefinite system with a positive pivot, which is again one. The
+ladder of @sec-pressure-solve keeps the faces of blocking materials (a face with two solved ends adds its weight to
+the pair weight of its piece, which is made if the piece had no connection; one solved end adds it to the own weight),
+leaves out the rank-one term as it does for free solids, and keeps the connections to a gas blob as reference ends.
+
+*The joint viscous solve.* A scene with a viscous ingredient solves its equations with the joint solve of
+@sec-pressure-solve instead, and there nothing is eliminated except as follows. The liquid sticks to the material and
+to a free solid, so the velocity of each face of a blocking material and the motion of each free solid, its velocity
+and angular velocity, are unknowns of the viscous velocity solve, and the weight $"material_face_weight"$ and the
+rank-one term of the solid do not apply. The pieces see these unknowns as given velocities: a solved end of a material
+face gets $-s_e ("blocked_area" dot "face_velocity" - "coverage_volume_rate")$ in its `volume_error`, with
+`face_velocity` the velocity of the face, and a cell with entries of free solids gets minus its push times the change
+of the solid's motion since `free_solid_motion_before_pressure`. The signs are those that give the free-solid term of
+@sec-pressure in the operator. In return the viscous solve receives the impulses of the pressure, $Delta t dot
+"blocked_area" (p_"low" - p_"high")$ for a face and $Delta t$ times the sum of the pushes times the pressures for a
+solid, and adds $"material_face_weight" dot "face_mass" \/ "velocity_diagonal"$ to the outer diagonal for each solved
+end. A sealed gas blob is kept there as one more unknown, not eliminated: a liquid face's velocity beside it answers
+its end pressures through the viscous velocity solve, so no two-point weight exists. Its equation is that of
+@eq:sealed-gas-row with the solved velocity in the inflow, its diagonal is $"gas_squeeze_allowance" + sum_i g_i
+"connection_scale"_i$, and it starts from its carried pressure.
+
+*What stays one step late.* The pressure of gas at an air end follows the order of step 13 of @proc-solve-pressure: a
+sealed gas blob, then the pressure of the last step for a cell with tracked gas, then an enclosed resolved pocket,
+then 0. So open gas, gas above a free surface that is not sealed, slivers, held blobs and cells that touch gas are
+read one step late, which is harmless where the liquid dominates. *What is left out.* The material's own stiffness
+against volume change is not in the solve. `ApplyInternalForce` already applies the full stress, and a squeeze
+allowance for the material would count it twice, so only the inertia of the material is held here (Fang et al. [40]
+hold half of the volumetric response too). Whether to add a part of it stays open.
+
+== Solving in batches <sec-solve-in-batches>
+
+A grid of the largest scenes does not fit in the memory of the processor that runs the step. In a run in the batched
+layout (`RunMode::kBatchedWithSolvesInPieces`) the state and the geometry stay whole on the processor, and the buffers
+of the solver live in CPU memory. A solve batch is a range of consecutive cell blocks with its border blocks
+(@sec-cell-blocks, @sec-particle-copies), loaded to the processor to do one share of one sweep and then copied back.
+
+*What stays on the processor, and what is copied.* The geometry of the first pass of the snapshot (corner and centre
+distances, `CellGeometry`, `FacePieceGeometry`, the distances at curvature points, the distances of each material,
+`CellEighthGeometry`, `FacePieceCentre`), the inputs of the step's solve (the velocity before pressure, the cell
+arrays, the coverage, the motion map, the blocking-material faces and free-solid entries), `blob_of_cell`,
+`pocket_of_cell`, rung 1 and the rungs above it with their factors, the lists of blobs, pockets, free solids and gas
+blobs, `gas_pivot` and `gas_right_side` of each blob, and every block partial, group total and progress record are
+whole on the processor. Every other array that has one value for each place is copied for each sweep: the
+`CellEquation`s and the equation of each cell, the connections and their lists, the lists of material faces and blob
+terms, the weights of rung 0, the vectors of the solve, the `volume_error`, and the working buffers of air pockets and
+labels. They are streamed through the loaded batch: from the whole copy into the batch with `WriteBatchValues` and
+`WriteBatchGroups`, and the blocks of its range back with `ReadBatchValues` and `ReadBatchGroups`. About 250 B for
+each cell are streamed in a sweep, 16 kB for a full block of 64 cells.
+
+*Sweeps.* A sweep loads every batch once, in order, with `LoadSolveBatch`, and reads the flag `cancel_requested`
+before every load. A sweep ends where the next part needs a total that every batch contributes to. One iteration of
+@eq:pressure-iteration needs four. Sweep A updates the pressure and the error with the whole direction $bold(q)$ and
+makes the partial sums of the error of each sealed blob and the largest error of each block. Sweep B removes the
+sealed blobs' totals, runs the weighted Jacobi pass down at rung 0, forms the error of the equations and gathers it
+into rung 1. The rungs from 1 up are whole on the processor and are done between B and C. Sweep C spreads from rung 1
+and runs the pass up, which gives the ladder's result $bold(z)_"raw"$, with the partials of $bold(r) dot
+bold(z)_"raw"$ and, for each sealed gas blob, of its volume-weighted $bold(z)_"raw"$. Sweep D makes $bold(z)$,
+$bold(d)$ and the part of $bold(q)$ from the cells, with the partials of $bold(d) dot bold(q)$ and the totals of the
+pushes of each free solid and of each gas blob. The step sizes $alpha$ and $rho \/ rho_"before"$ and the stop test are
+computed on the processor between the sweeps. With no sealed blob there is no total to remove between A and B, and
+they are one sweep: *three sweeps for each iteration, four with a sealed blob.* Before the iterations the build of the
+equations takes about 5 sweeps (counts, equations, labels, relabel and classes, rung 1) and, when a sealed blob
+exists, the volume correction takes 64 sweeps of two cell arrays, one for each bisection. After them the correction of
+the velocity and the check take 2 sweeps, and a restart of the iteration costs 2.
+
+*Sums and labels do not depend on the cut.* There are two sum rules, and both are those of step 20 of
+@proc-solve-pressure. A grid-wide total is one partial for each cell block, its places in ascending order, and then
+one `math::TreeSum` over the block partials in block order. A per-group total, of a blob, an air pocket, a free solid
+or a sealed gas blob, is for each block its members in ascending order, and then the `math::TreeSum` over the block
+partials of the group in ascending block order. A partial belongs to one block, so a cut of the grid into batches
+changes neither. The labels of blobs, air pockets and gas blobs are made in three parts. Inside each loaded batch the
+smallest whole-grid cell place reachable inside the batch is propagated; `JoinLabelsAcrossBatches` then joins the
+labels over the border cells; one more sweep relabels. The result is the labels of one piece. The indexes of the
+equations follow `ComputeExclusivePrefixSum` over the block counts, then count locally. The ladder is numbered by
+block (step 18 of @proc-solve-pressure), so rung 1 is the same for every cut. The boundaries between two liquids are
+found for each batch and concatenated in batch order, which is the order of face pieces.
+
+*Free solids, sealed gas blobs, material faces.* The entries of free solids, their inverse inertias, `gas_pivot`,
+`gas_right_side` and the lists stay whole. The push entries and blob terms of a cell are streamed with its equation.
+The totals of pushes of each solid and of each gas blob come from the per-group rule, and $p_"gas"$ is recovered from
+the per-group total of $g_i p_i$. A material face is stored with the equations of its two cells like a connection, and
+the batch whose range stores its face place writes its velocity after the pressure. Those places are one contiguous
+run, because the input is sorted by `face_piece_index`.
+
+*Failures, cancel and outputs.* A sweep runs every batch and keeps the smallest failure key, as an integer minimum
+over the key number, the place and the detail, so the failure reported is the failure of one piece. `SolvedArrays` and
+`AirPocketArrays` are written only in the last write-back sweep, after the check has passed, so on a failure the
+outputs keep their bytes.
+
+*Iterations, copies and agreement.* The number of iterations is that of one piece, with the same preconditioner except
+for the room of the direct solve, which is smaller in the batched layout. A solve streams about 250 B for each cell in
+each sweep, and an iteration copies 50 to 65 kB for each block with its border. Copies are serial: they do not overlap
+the work of the processor. `SolveCopyReport` counts loads, sweeps and bytes in each direction. The arithmetic is the
+same for both layouts, so a batched solve normally gives the bytes of one piece and does not depend on the cut. The
+test is agreement within the tolerance of the solver, because of the smaller direct solve. A batched solve with
+another cut, and a repeat, give identical bytes.
+
+*An alternative that was rejected.* Pieces that overlap, with a coarse correction inside the outer conjugate gradient
+method, are what textbooks call an additive Schwarz method (Smith, Bjorstad and Gropp [43]). Here it needs two to four
+times the iterations, makes the preconditioner another one and copies more for each iteration of the one-piece solve.
+It is worth a new look when a measured breaking-wave solve needs more than 60 iterations in a try, when copying takes
+more than 80 % of the time of solving, or when the whole rungs and their factors need more than a quarter of the
+memory of the GPU.
+
+#procedure(
+  [`SolvePressure` in batches, the pressure of every cell with the solver buffers in CPU memory],
+  <proc-solve-pressure-in-batches>,
+  breakable: true,
+  inputs: [those of @proc-solve-pressure, with the buffers in the batched layout and the plan of the solve batches.],
+  outputs: [those of @proc-solve-pressure, the same bytes as a solve of one piece within the tolerance of the solver,
+    and the `SolveCopyReport`.],
+  fails: [the failures of @proc-solve-pressure, with the smallest failure key over all batches of a sweep. A cancel
+    is read before every load. No output is written on failure.],
+  ("Keep and place", [Leave the geometry of the first pass, the inputs of the solve, the labels of blobs and pockets,
+    the rungs from 1 up with their factors, the lists, the block partials and the totals whole on the processor. Put
+    every other array with one value for each place in CPU memory, and plan the solve batches over the blocks, each
+    with its border.]),
+  ("Build in sweeps", [Over about 5 sweeps count the equations of each block, form them, label blobs, pockets and gas
+    blobs inside each batch, join the labels over the borders and relabel, class the blobs, and build rung 1 block by
+    block. Number the equations by the prefix sum over the block counts.]),
+  ("Correct the volume", [When a sealed blob exists, find its shift $lambda$ of step 17 with 64 sweeps of two cell
+    arrays, one for each bisection; otherwise skip this step.]),
+  ("Iterate", [Run sweeps A to D of the iteration over the batches, with the rungs from 1 up between B and C and the
+    step sizes and the stop test on the processor between sweeps: three sweeps for each iteration, four with a sealed
+    blob. Read the progress and the flag `cancel_requested` as in step 19.]),
+  ("Correct and check", [In 2 sweeps correct the velocity of each face piece and form the `volume_error`, then test
+    the check of step 21; when it fails, restart from the true error for 2 sweeps more.]),
+  ("Write back", [Only after the check has passed, in the last write-back sweep, write `SolvedArrays` and
+    `AirPocketArrays`, with the velocity of each material face from the batch that stores its face place, and report the
+    loads, sweeps and bytes in each direction in the `SolveCopyReport`.]),
+)
 
 // Every floating figure and procedure is placed before the references start.
 #place.flush()
