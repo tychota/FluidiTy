@@ -9,11 +9,10 @@ its last lines).
 - `rebuild`: pushed at 617d8bb1 (Ruling 8 comment fix; full gate PASS; CI run 47346784409 queued when read).
 - Pre-flight: `docs/superpowers/plans/2026-11-14-rebuild-05-pressure-preflight.md` (55 findings, "rewrite whole").
 - Owner decisions 1-10 settled on 2026-12-04; coordinator Rulings 11-26 from the as-built, rewrite and review reports.
-- Design 05 as built (planning bbd2ddef). Plan rewritten whole (f1d61603), 84 tasks (0-83). Review 1 (0/8/9) ->
-  fix 1 (d8823b53, 900 lines, heading = commit subject, one checkbox per task). Review 2 (0/3/8) -> fix 2 (failure key
-  per item kind `kPass<Items>`, the oil drop's own grids, sized mixed-size scene). Review 3 (fresh Opus, narrow) next.
-  Each fix round uses a fresh agent; then the plan summary goes to the owner, who gives the go for Task 1. No pressure
-  code before that go.
+- Design 05 as built (planning bbd2ddef). Plan rewritten whole (f1d61603): 84 tasks (0-83), 900 lines, heading =
+  commit subject, one checkbox per task. Reviews (fresh Opus each): 1 0/8/9, 2 0/3/8, 3 0/1/3, 4 APPROVED 0/0/3; fix
+  rounds 1-2 Opus, 3 Sonnet, review 4's three Minors fixed by the coordinator. Plan approved by review.
+- NEXT: the owner reads the plan summary and gives the go for Task 1. No pressure code before that go.
 
 ## Rulings of this module (details in the ledger)
 

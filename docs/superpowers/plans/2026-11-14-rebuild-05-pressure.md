@@ -379,8 +379,8 @@ Consumed names are in `src/fluidity/{base,grid,particles,transfer,contact}/*.h`,
   `geometry_snapshot.{h,cc,test.cc}`, `tests/pressure/liquid_surface_geometry.test.cc`. **Brief:** Design 3
   `LiquidSurfaceInputs`, `FindLiquidSurface`, `ToGeometrySnapshotOnProcessor`; 5 steps 2-5, 8; port
   `main:liquid_boundary_geometry_3d.cc:765-1072, 1077-1286` (no obstacles, freezes, override). Decisions: `kLiquid`
-  (centre `<0`, filled `>0`), else `kSolid` (open 0), else `kAir`; an open edge is `kLiquidToAir` (share 1, half width);
-  `kLiquidToSolid` for a `kSolid` cell or open 0. Unit, `BuildBoxGrid` 4^3, 0.1 m:
+  (centre `<0`, filled `>0`), else `kSolid` (open 0), else `kAir`; an open grid edge is `kLiquidToAir` (share 1, half
+  width); `kLiquidToSolid` for a `kSolid` cell or open 0. Unit, `BuildBoxGrid` 4^3, 0.1 m:
   `SolidOfOtherGridVersion_IsWrongGridVersion`, `StepTryZero_IsBadInput`, `ThinSolidWallInCell_IsCellSplitBySolid`,
   `SolidVolumeRate_IsBlockedAreaTimesNormalVelocity`, `PrivateForm_FacePlacePastTheGrid_IsInternalFault`, Focus 3 (H
   centre+1e-9); `ToGeometrySnapshotOnProcessor, PointsAtTheSnapshotArrays` (viscous null). Functional, both: row
@@ -609,7 +609,7 @@ Consumed names are in `src/fluidity/{base,grid,particles,transfer,contact}/*.h`,
 - [ ] **Kind:** integration. **Review:** Opus: (1) fields rebuilt from the moved boundary each step? **Needs:** 50.
   **Touches:** `tests/pressure/two_liquids_over_steps.test.cc`. **Brief:** Closed box 0.4 x 0.4 x 0.8, w 0.05 (1,024
   cells), oil 800 over water 1000, g 9.81, `mixture_density` by hand; each step `before = previous after - g dt` on Z
-  pieces, boundary moved by dt x mean vertical velocity of its pieces, fields rebuilt. Functional, dt 0.005:
+  pieces, boundary moved by dt x mean vertical velocity of its crossed pieces, fields rebuilt. Functional, dt 0.005:
   `FlatLayersAtRest_HydrostaticWithJump` (`p_low - p_high = g (1000 * 0.0125 + 800 * 0.0375)`),
   `LighterLayerStaysFlatForHundredSteps` (`1e-3 w`; `max|u| <= 2e-5 w`), `BumpUnderLighterLayer_DoesNotGrow` (`0.2375 +
   0.1 w cos(2 pi x / 0.4)`, 100 steps: <= `1.05 * 0.1 w`), `BumpUnderHeavierLayer_Grows` (swapped: > `0.1 w`),
