@@ -217,7 +217,23 @@ listed; they arrive with the module that settles them (`docs/design/programme.md
 | `added_volume_rate` | m3/s. Volume added to a cell per second. | source (for this; noted only beside: volume, rate, added, liquid, inflow, cell, cells) |
 | `PressureEquations` | All cell equations of one solve. | PreparedMacPressureSystem3D, system (for a set of linear equations; noted only beside: linear, equations, solve, solver, matrix) |
 | `squeeze_allowance` | How much a cell may be squeezed. | compliance |
-| `pressure_offset` | The free constant in the pressure. | gauge |
+| `pressure_offset` | The free constant in the pressure. | gauge, pin (for the free constant; noted only beside: pressure, offset, blob, constant) |
+| `volume_error` | m3/s. What is left of a cell's balance after the pressure has corrected the velocity: flow imbalance plus added volume rate minus the squeeze. 0 where the cell's equation holds exactly. | residual (for what is left of a cell's balance; noted only beside: cell, cells, volume, flow, balance, pressure, equation, equations) |
+| `equation_error` | The right side of a cell's equation minus its left side, for the pressure found so far. | true_residuals |
+| `carried_pressure` | Pa. The pressure a cell had at the end of the last step, to which a squeezed cell returns. | previous_pressure |
+| `velocity_before_pressure`, `velocity_after_pressure` | m/s. The velocity of a face piece just before and just after the pressure solve (`<eq:correct>`). | predicted_normal_velocity, corrected_face_velocities |
+| `filled_volume` | m3. The part of a cell that holds liquid. | fluid_volume |
+| `solid_volume_rate` | m3/s. The flow a moving solid carries through the blocked part of a face piece, along the face's +axis. | prescribed_wall_flux, integrated_inward_wall_flux |
+| `flow_per_pressure`, `velocity_per_pressure` | m3/(Pa s) and (m/s)/Pa. How much a pressure difference of 1 Pa across a connection changes the flow, and the velocity, of its face piece in one step. | conductance, pressure_to_velocity_scale |
+| `pressure_distance`, `liquid_share` | m, and no unit. The distance over which a pressure difference acts, and the part of the way from a liquid centre to an air centre that lies in the liquid (`<sec-liquid-surface>`). | pressure_gradient_distance, theta (for the liquid share; noted only beside: liquid, share, pressure, distance, surface) |
+| `reference_pressure` | Pa. The pressure at an air end of a connection: air pressure plus surface tension times curvature. It does not move with the solve. | exterior_pressure |
+| `face_density` | kg/m3. The density of the liquid on the path between two cell centres, the two parts in series (`<eq:face-density>`). | inverse_density, mobility |
+| `GeometrySnapshot` | Where the liquid is in one try: distances, volumes, areas, curvature. Built once, read by pressure, viscosity, solids, gas and the checks. | FrozenLiquidBoundaryGeometry3D, freeze (for building the snapshot; noted only beside: snapshot, geometry, liquid, boundary) |
+| `distance_to_solid` | m. Distance to the nearest solid, negative inside it. | signed distance |
+| `AirPocket` | A connected body of air cells enclosed by liquid, solid or the edge of the grid, with its class `kVented`, `kUnknownFrontier` or `kEnclosed`. | cavity, LiquidAirComponent3D |
+| `bulk_stiffness` | Pa. How many pascals a liquid needs for one unit of relative volume loss, at the pressure it is at. Textbook: bulk modulus. | bulk_modulus |
+| `ladder`, `rung` | The coarser equation sets that one pass down and up corrects a solve with. A rung is one of them. Textbook: multigrid hierarchy, level. | multigrid hierarchy, hierarchy |
+| `PressureBuffers` | The working buffers of the pressure stages. | MacPressureWorkspace3D |
 
 ## Mixed-size grid
 

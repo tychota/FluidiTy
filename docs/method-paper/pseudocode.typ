@@ -13,8 +13,10 @@
 // optional. `breakable: true` lets a procedure taller than a page continue on the next one. A named argument
 // `closing` gives one unnumbered line after the last step, such as where the same procedure runs in another form.
 // Every positional argument is one step, as a pair `([short name], [what the step does])`. Steps are numbered from
-// 1 in the order given. A named argument `step-prefix`, such as "P", is written before every step number, for a
-// procedure whose steps the code cites as `// Step P1:` to keep them apart from those of another procedure.
+// 1 in the order given. A step written as a triple `("number", [short name], [what the step does])` is shown under
+// the number it names, a string such as "1b", for a step that the code cites as `// Step 1b:`. A named argument
+// `step-prefix`, such as "P", is written before every step number, for a procedure whose steps the code cites as
+// `// Step P1:` to keep them apart from those of another procedure.
 #let procedure(title, label, ..steps) = {
   let named = steps.named()
   let step-prefix = named.at("step-prefix", default: "")
@@ -37,9 +39,13 @@
     .pos()
     .enumerate()
     .map(((index, step)) => {
-      let (short-name, body) = step
+      let (shown-number, short-name, body) = if step.len() == 3 {
+        step
+      } else {
+        (str(index + 1), step.at(0), step.at(1))
+      }
       (
-        text(font: procedure-font, weight: "bold", number-type: "lining", step-prefix + str(index + 1)),
+        text(font: procedure-font, weight: "bold", number-type: "lining", step-prefix + shown-number),
         [#text(font: procedure-font, weight: "bold", short-name). #body],
       )
     })
