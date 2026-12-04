@@ -1,0 +1,25 @@
+src/fluidity/base/scalar_math.h
+  s_692660330c23af::t_b7c23898984fd5 15-18,25-26,193-232
+src/fluidity/base/scalar_math.test.cc
+  s_692660330c23af::t_2b4736592752f8 159-186
+src/fluidity/base/testing/shared_math_runner_gpu.h
+  s_692660330c23af::t_85b9265edfbc9a 9-12,42-44,112-123
+tests/base/scalar_math_shared_on_gpu.test.cc
+  s_692660330c23af::t_5748ba36070b8b 45-47
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "93ffdb195577b0459393b754c611b14edb556037",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
