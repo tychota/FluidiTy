@@ -34,3 +34,21 @@
   | 21 | 30 | 41 | 29, 23 | 61 | 82 |
   | | | 42 | folded into 2, 28, 50 | 62 | 83 |
   | | | | | 63 | For later modules |
+- 2026-12-04: fix round 1 after the plan review (Important I1 to I8, Minor M1 to M9; Rulings 21 to 26, recorded as
+  design decision 32). Tasks changed: every task (one checkbox per task, the heading is the commit subject, numbered
+  review questions, `Needs:` as numbers), and in substance 1, 2, 5, 6, 8 to 18, 21, 23, 24, 28, 30, 32, 33, 36, 38 to
+  42, 44, 47, 49, 50, 52, 53, 55, 58, 61, 65, 66, 68, 69, 72, 75 to 78, 81, 82. The open-sea pair moves after the test
+  scenes, and the batched scenes come before the GPU task that runs them; plan cut from 1,014 to 900 lines (Ruling 24).
+
+  Task numbers, old -> new (all others keep their number):
+
+  | Old | New |
+  |---|---|
+  | 13 | 17 |
+  | 14 | 18 |
+  | 15 | 13 |
+  | 16 | 14 |
+  | 17 | 15 |
+  | 18 | 16 |
+  | 81 | 82 |
+  | 82 | 81 (the snow layer and sealed gas batched rows move to 78) |

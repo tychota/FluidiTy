@@ -6,13 +6,15 @@ its last lines).
 
 ## Where things are
 
-- `rebuild`: origin at dfa2a750 (CI run 47324733763 in progress when read). Local 617d8bb1 adds the Ruling 8
-  comment fix (commit gate PASS, note written); push after a full gate.
+- `rebuild`: pushed at 617d8bb1 (Ruling 8 comment fix; full gate PASS; CI run 47346784409 queued when read).
 - Pre-flight: `docs/superpowers/plans/2026-11-14-rebuild-05-pressure-preflight.md` (55 findings, "rewrite whole").
-- Owner decisions 1-10 settled on 2026-12-04 (Rulings 1-10 below).
-- Step 2 (design 05 as-built pass, Opus): running. Then step 3 (plan rewrite, Opus), step 4 (fresh Opus review
-  against the 55 findings and the code; a fresh agent per fix round), then the plan summary to the owner, who
-  gives the go for Task 1. No pressure code before that go.
+- Owner decisions 1-10 settled on 2026-12-04; coordinator Rulings 11-24 from the as-built and rewrite reports.
+- Design 05 as built (planning bbd2ddef, then Ruling 11-20 edits in f1d61603). Plan rewritten whole (f1d61603):
+  84 tasks (0-83), 1,014 lines; Ruling 24: the first fix round brings it to <= 900 lines, and also fixes the
+  snow-layer x* in design 05 (Ruling 22) and the guided tolerance (Ruling 23).
+- Step 4: fresh Opus review against the 55 findings and the code (`plan-review.md` in the ledger folder) running.
+  Each fix round uses a fresh agent; then the plan summary goes to the owner, who gives the go for Task 1. No
+  pressure code before that go.
 
 ## Rulings of this module (details in the ledger)
 
@@ -25,6 +27,11 @@ neighbour cells). 7 blocking sets (snow, springy) pass was_solved and cell_was_s
 forces, CollideSolids and ApplyPressureToMaterials"; blocking-face entry value_kind == kFromParticles. 8 pressure
 never calls ComputeFilledVelocity (code 617d8bb1, design 04). 9 Task 47a (guided free solids) goes to a later group
 run with solids. 10 plan rewritten whole + revisions file.
+11-20 (coordinator): kParticlesNotGrouped; kOutOfMemory from GPU stages; batched mark copied by WriteSnapshotRange;
+base Tanh/Sinh/Cosh task; pressure_equation_types.h split; main values only from main's tests; was_solved loading
+is step/batches'; stale input = kWrongStageOrder; CountBlocksInLargestLayer in pressure scenes; step_try marks.
+21-24 (coordinator): rewrite's 16 decisions accepted; snow x* = -9.8100e-3 m; guided tolerance 1e-14 of the largest
+entry; plan <= 900 lines.
 
 ## Owner items open
 

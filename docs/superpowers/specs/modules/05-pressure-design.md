@@ -214,7 +214,10 @@ struct FacePieceCentre {                   // 24 bytes per face place.
 ```
 
 ```cpp
-// geometry_snapshot.h (shared)                         snapshot DECIDED, GeometrySnapshot NEW
+// geometry_types.h (shared)                            snapshot DECIDED
+// The element types of the geometry and the device view of a snapshot. grid/grid_values.h is CPU only, so the
+// snapshot that holds grid value arrays is in the CPU-only geometry_snapshot.h below, and GPU code reads its arrays
+// through GeometrySnapshotOnProcessor (plan decision, as transfer/on_processor_views.h).
 enum class CellContent : std::uint8_t {
   kLiquid,  // Centre inside liquid, filled_volume > 0.
   kAir,
@@ -238,6 +241,17 @@ struct FacePieceGeometry {
   double liquid_share = 1;       // 0..1, part of the centre-to-centre line inside liquid. 1 unless kLiquidToAir.
   FacePieceEnds ends = FacePieceEnds::kNoLiquid;
 };
+FLUIDITY_CPU_AND_GPU double ComputeOpenFraction(const FacePieceGeometry& piece, double area);  // 0..1 DECIDED word
+// NEW (plan decision). Plain pointers to a GeometrySnapshot's arrays on the processor they were built for, indexed by
+// cell or face place index of the snapshot's grid version. The viscous two are null when the snapshot has none.
+struct GeometrySnapshotOnProcessor {
+  const CellGeometry* cells;
+  const FacePieceGeometry* face_pieces;
+  const CellEighthGeometry* cell_eighths;      // viscosity_geometry.h
+  const FacePieceCentre* face_piece_centres;
+};
+
+// geometry_snapshot.h (CPU only)                        GeometrySnapshot NEW
 struct GeometrySnapshot {        // Read-only once returned. Lives in PressureBuffers.
   const grid::CellValues<CellGeometry>* cells;
   const grid::FaceValues<FacePieceGeometry>* face_pieces;
@@ -256,7 +270,9 @@ struct GeometrySnapshot {        // Read-only once returned. Lives in PressureBu
   std::uint64_t step_try = 0;
   const std::uint64_t* arrays_step_try = nullptr;
 };
-FLUIDITY_CPU_AND_GPU double ComputeOpenFraction(const FacePieceGeometry& piece, double area);  // 0..1 DECIDED word
+// NEW (plan decision). The device view of `snapshot`'s arrays (as transfer's ToGridSnapshotOnProcessor). Checks
+// nothing: callers check the mark first. Requires: every non-null array on one processor (debug assertion).
+GeometrySnapshotOnProcessor ToGeometrySnapshotOnProcessor(const GeometrySnapshot& snapshot);
 
 // geometry_clip_math.h (shared). NEW (from solids). The blocked part of a face piece, shared out to its four
 // corners with the same two triangles that give open_area: corner_area[c] = integral over the blocked part of
@@ -279,7 +295,9 @@ struct BufferSizes {
   // max_cells / 64); holds a SolveBatches built with stacked widths {kTouchingCells}.
   std::uint32_t max_loaded_blocks = 0;
   // NEW (A15). Doubles of direct-solve factor room; 0 means the layout's default: 32 * max_cells in one piece,
-  // 4 * max_cells in the batched layout. Terminal blobs take room in ascending first-cell order.
+  // 4 * max_cells in the batched layout. Terminal blobs take room in ascending first-cell order; a blob takes m * m
+  // doubles (its square dense factor), m = its unknowns after grounding: a kSealed blob drops its grounded cell, a
+  // blob with a reference pressure or squeeze allowance keeps all its coarse cells (plan decision).
   std::uint32_t max_direct_solve_values = 0;
 };
 // Owns the working buffers of this module on one processor. No allocation after it is built. The committed
@@ -302,6 +320,8 @@ std::expected<std::unique_ptr<PressureBuffers>, PressureFailure> BuildPressureBu
 // NEW (A15). The buffers' SolveBatches and its copy report; null in one piece.
 const SolveBatches* FindSolveBatches(const PressureBuffers& buffers);
 const SolveCopyReport* ReadSolveCopyReport(const PressureBuffers& buffers);
+// NEW (plan decision). ResetSolveCopyReport of the buffers' SolveBatches; does nothing in one piece.
+void ResetSolveCopyReport(PressureBuffers& buffers);
 // NEW (A15). Pass 1 into whole geometry, both batched modes: copies the range blocks of every pass-1 row
 // (ComputeDistanceToSurface and FindLiquidSurface outputs) and the snapshot's largest values (maxima, exact) from
 // one-piece buffers bound to piece.grid() into whole buffers bound to the whole grid (GPU to GPU, or CPU to CPU).
@@ -318,14 +338,8 @@ std::expected<void, PressureFailure> WriteSnapshotRange(const PressureBuffers& p
 
 ```cpp
 // liquid_surface.h (CPU only)                                    FindLiquidSurface DECIDED
-// Curvature points (Ruling 6): the 18 points at one cell width around a surface cell's centre, by z, then y, then x
-// (offsets -1, 0, 1 each), without the centre and the 8 corners, at the cell's own width also beside a size step.
-// They are points, not neighbour cells. Their offsets come from a FLUIDITY_CPU_AND_GPU function, not a namespace-scope
-// table (Ruling 17 of transfer).
-struct DistancesAtCurvaturePoints {
-  grid::CellPlaceIndex cell_index;
-  double distance[18];  // m, distance_to_surface at each curvature point, in the order above. A C array (Ruling 17).
-};
+// DistancesAtCurvaturePoints is in surface_tension.h (shared), since the GPU half of ComputeDistanceToSurface
+// writes it.
 struct SurfaceDistances {                          // distance_to_surface, m.
   // Every lattice place (125 per block) of every block of the range and of its border blocks, from
   // grid::ComputeCornerPosition (the grid's position rule: every place of one point holds the same value).
@@ -396,6 +410,14 @@ std::expected<GeometrySnapshot, PressureFailure> FindLiquidSurface(
     const LiquidSurfaceInputs& inputs, PressureBuffers& buffers);
 
 // surface_tension.h (shared)
+// Curvature points (Ruling 6): the 18 points at one cell width around a surface cell's centre, by z, then y, then x
+// (offsets -1, 0, 1 each), without the centre and the 8 corners, at the cell's own width also beside a size step.
+// They are points, not neighbour cells. Their offsets come from a FLUIDITY_CPU_AND_GPU function, not a namespace-scope
+// table (Ruling 17 of transfer). Plan decision: this shared header holds the struct, which a GPU half writes.
+struct DistancesAtCurvaturePoints {
+  grid::CellPlaceIndex cell_index;
+  double distance[18];  // m, distance_to_surface at each curvature point, in the order above. A C array (Ruling 17).
+};
 // center_distance: m, distance_to_surface at the cell centre; distance: m, at its 18 curvature points.
 FLUIDITY_CPU_AND_GPU PressureError ComputeSurfaceCurvature(
     double center_distance, const double distance[18], double cell_width, double* surface_curvature);
@@ -495,10 +517,10 @@ struct OpenSeaSettings {
   double open_sea_zone_width = 1, outlet_zone_width = 1;  // m, measured into the domain.
   double open_sea_pull_rate = 0, outlet_pull_rate = 0;    // 1/s. 0 turns the zone off.
 };
-struct OpenSeaWaveSample { double surface_height = 0; Vec3 velocity{}; };  // m world Z; m/s.
+// OpenSeaWaveAtPoint (surface height, m world Z; velocity, m/s) is in open_sea_math.h (shared), below.
 class ReadyOpenSea;  // Settings checked, wave number solved once.
 std::expected<ReadyOpenSea, PressureFailure> BuildOpenSea(const OpenSeaSettings& settings, double gravity);
-OpenSeaWaveSample ComputeOpenSeaWave(const ReadyOpenSea& open_sea, Vec3 position, double time);
+OpenSeaWaveAtPoint ComputeOpenSeaWave(const ReadyOpenSea& open_sea, Vec3 position, double time);
 // Pulls face velocities inside the two zones toward the wave (open-sea side) or toward rest (outlet).
 // Called by solids::DriveWaves, which the step calls in stage DriveWaves (plan decision). Fails: kBadInput,
 // kWrongGridVersion, kNotFinite, kRunOnCallFailed. On failure `velocity` (the liquid set's face velocity) holds
@@ -977,6 +999,10 @@ Added by the coupling decision (A18, `plan-decisions.md` "Coupling inside the pr
 
 ```cpp
 // cell_equation_math.h (shared). Per-element formulas of section 5 C2.
+struct ConnectionCoefficients {      // NEW (plan decision). What one connection or material face passes per pascal.
+  double velocity_per_pressure = 0;  // (m/s)/Pa
+  double flow_per_pressure = 0;      // m3/(Pa s)
+};
 // flow_per_pressure = dt * A^2 / m (m3/(Pa s)); velocity_per_pressure = dt * A / m ((m/s)/Pa).
 FLUIDITY_CPU_AND_GPU ConnectionCoefficients ComputeMaterialFaceCoefficients(double blocked_area, double face_mass,
                                                                            double step_duration);
@@ -987,6 +1013,97 @@ FLUIDITY_CPU_AND_GPU double ComputeGasSqueezeAllowance(double gas_volume, double
 FLUIDITY_CPU_AND_GPU double ComputeMaterialVelocityAfterPressure(double velocity_before_pressure,
                                                                  double velocity_per_pressure, double pressure_low,
                                                                  double pressure_high);
+```
+
+Shared helpers the plan builds (plan decisions, all NEW; Ruling 21). Every function is `FLUIDITY_CPU_AND_GPU` unless
+marked CPU; units m, m2, m3, s, Pa unless stated. One entry per name: its signature, then what it gives.
+
+```cpp
+// geometry_clip_math.h (shared), beside ComputeBlockedCornerAreas. Corner arrays in grid::FindCornerPlaces order.
+inline constexpr double kMinLiquidShare = 0.05;  // The smallest liquid_share of a liquid-to-air piece (step 5).
+struct FaceAreas { double open_area = 0; double air_open_area = 0; };  // m2 of one face piece.
+FaceAreas ComputeFaceAreas(const double distance_to_surface[4], const double distance_to_solid[4], double area);
+//   Over the triangles {0,1,3} and {0,2,3}, as ComputeBlockedCornerAreas.
+struct LiquidShare { double share = 1; bool was_raised = false; };
+LiquidShare ComputeLiquidShare(double distance_liquid, double distance_other);  // share in [kMinLiquidShare, 1];
+//   was_raised when it was raised to kMinLiquidShare (counted in lengthened_distance_count).
+int ToTetrahedronCorner(int tetrahedron, int vertex);  // Cell corner 0..7 of vertex 0..3 of tetrahedron 0..5:
+//   {0,1,3,7} {0,1,5,7} {0,2,3,7} {0,2,6,7} {0,4,5,7} {0,4,6,7}; a table local to the function.
+struct CellVolumes { double filled_volume = 0; double air_volume = 0; double open_volume = 0; };  // m3
+CellVolumes ComputeCellVolumes(const double distance_to_surface[8], const double distance_to_solid[8],
+                               double cell_width);  // The six tetrahedra, at most 8 clip vertices each.
+PressureError CheckCellSplitBySolid(const double distance_to_surface[8], const double distance_to_solid[8]);
+//   kCellSplitBySolid when the open wet corners form two or more groups joined along open cell edges; else kNone.
+void ComputeCellEighthVolumes(const double distance_to_surface[8], const double distance_to_solid[8],
+                              double cell_width, double filled_volume_in_cell_eighth[8]);  // CellEighthGeometry bits.
+struct CoveredPart { Vec3 centre_offset{}; double area = 0; };  // m from the cell's low corner; m2.
+CoveredPart ComputeLiquidCoveredSolid(const double distance_to_surface[8], const double distance_to_solid[8],
+                                      double cell_width);  // The solid surface that liquid touches in the cell.
+Vec3 ComputeLiquidCoveredOpenCentre(const double distance_to_surface[4], const double distance_to_solid[4],
+                                    double area, Axis axis);  // m from the piece's low corner; its centre if empty.
+// surface_tension.h (shared)
+inline constexpr double kMinSurfaceGradient = 1e-8;  // No unit. A shorter gradient: kSurfaceDirectionUnclear.
+grid::CellCoord ToCurvaturePointOffset(int point);   // Offsets in {-1, 0, 1} of curvature point 0..17.
+// air_pocket_math.h (shared), beside ComputeAirPocketPressure (step 12)
+double ComputeGasAmount(double volume, double pressure, double heat_ratio);  // m3 Pa^(1/heat_ratio): V p^(1/h).
+double ComputeEquivalentRadius(double volume);                                // cbrt(3 V / (4 pi)).
+double ComputeAirPocketStepLimit(double equivalent_radius, double liquid_density, double pressure,
+                                 double heat_ratio);  // s: 0.5 radius sqrt(rho / (3 heat_ratio pressure)).
+// cell_equation_math.h (shared), steps 13, 14 and 21
+double ComputeFaceDensity(double density_low, double distance_low, double density_high,
+                          double distance_high);  // kg/m3: (rho_low d_low + rho_high d_high) / (d_low + d_high).
+ConnectionCoefficients ComputeConnectionCoefficients(double open_area, double face_density,
+                                                     double pressure_distance, double step_duration);
+double ComputeSqueezeAllowance(double filled_volume, double bulk_stiffness, double step_duration);
+//   m3/(Pa s): V / (K dt); 0 when K is +infinity.
+double ComputeVelocityAfterPressure(double velocity_before_pressure, double velocity_per_pressure,
+                                    double pressure_low, double pressure_high, double pressure_jump);
+//   m/s: u + velocity_per_pressure (p_low - p_high + jump).
+double ComputeVolumeErrorOfCell(double flow_imbalance, double added_volume_rate, double squeeze_allowance,
+                                double pressure, double carried_pressure);  // m3/s: f + a - s (p - c).
+// open_sea_math.h (shared), section 5 E. open_sea.h includes it.
+struct OpenSeaWaveAtPoint { double surface_height = 0; Vec3 velocity{}; };  // m world Z; m/s.
+struct StokesWave {              // The plain coefficients ReadyOpenSea holds.
+  double still_water_height, water_depth, wave_height, wave_number, angular_frequency, phase_at_origin;
+  Vec3 travel_direction;
+};
+double ComputeWaveNumber(double wave_period, double water_depth, double gravity);  // 1/m. Root of
+//   x tanh x = q, q = omega^2 depth / g, by 64 bisections in [0, q + 2 sqrt(q)], divided by depth.
+double ComputeRelaxationWeight(double zone_position, double pull_rate, double step_duration);
+//   -Expm1(-x^2 (3 - 2x) pull_rate dt), x = zone_position in [0, 1].
+OpenSeaWaveAtPoint ComputeStokesWave(const StokesWave& wave, Vec3 position, double time);  // With return current.
+// block_sums_steps.h (shared) and block_sums.h (CPU), step 20
+double ComputeBlockPartial(const double* values, std::uint32_t values_per_block, std::uint32_t block);
+//   The block's values in ascending place, one running sum.
+double ComputeGroupBlockPartial(const double* values, const std::uint32_t* member_place, std::uint32_t begin,
+                                std::uint32_t end);  // One group's members in one block, entries [begin, end).
+std::expected<void, PressureFailure> ComputeBlockPartials(const Buffer<double>& values,  // CPU
+    std::uint32_t values_per_block, std::uint32_t block_count, Buffer<double>& block_partials);
+std::expected<double, PressureFailure> ComputeTotalOfBlocks(const Buffer<double>& block_partials,  // CPU
+    std::uint32_t block_count, SumBuffers& sum_buffers);  // ComputeTreeSum over the partials, block order.
+std::expected<void, PressureFailure> ComputeGroupTotals(const Buffer<double>& group_block_partials,  // CPU
+    const Buffer<std::uint32_t>& first_partial_of_group, std::uint32_t group_count, Buffer<double>& group_totals);
+//   Each group: math::TreeSum of its block partials in ascending block (one thread per group on the GPU).
+// pressure_status_record.h (shared), section 6 "Failures on the GPU"
+inline constexpr std::uint64_t kNoFailureKey = ~std::uint64_t{0};
+inline constexpr std::uint64_t kInternalFaultFailureKey = kNoFailureKey - 1;
+inline constexpr std::uint64_t kFailureKeyItemLimit = std::uint64_t{1} << 56U;
+struct PressureStatusRecord {    // 16 bytes, layout by static_assert. One per GPU call.
+  std::uint64_t failure_key = kNoFailureKey;  // Smallest key offered (atomicMin).
+  std::uint64_t count = 0;                    // The call's integer count (for example lengthened_distance_count).
+};
+std::uint64_t ToPressureFailureKey(std::uint32_t step, std::uint64_t place, std::uint32_t detail,
+                                   std::uint32_t details_per_place);
+//   (step << 56) | item, item = place * details_per_place + detail (Ruling 25, as transfer's ToTransferFailureKey);
+//   kInternalFaultFailureKey when detail >= details_per_place or item >= kFailureKeyItemLimit (checked without
+//   overflow). place: the cell place of a per-cell step, the face place of a per-face step; details_per_place 1
+//   unless a place has several items (the 18 curvature points of a cell).
+// label_propagation.h (shared), section 6 "label propagation"
+bool ApplySmallestLabel(std::uint32_t* labels, std::uint32_t item, const std::uint32_t* joined_items,
+                        std::uint32_t joined_count);  // labels[item] = min with its joined items'; true if changed.
+bool ApplyPointerJump(std::uint32_t* labels, std::uint32_t item);  // labels[item] = labels[labels[item]]; as above.
+// Each private <op>_gpu.h, as transfer's: inline constexpr std::uint64_t k<Op>StackBytes (measured with
+// -Xptxas=-v) and RunOnCallStatus Read<Op>StackOnGpu(std::uint64_t* largest_bytes).
 ```
 
 Added by the batched-solve decision (A15, `plan-decisions.md` "Batched solves (A15)"); all NEW. It lives in
@@ -1593,9 +1710,10 @@ A26, A27, C2 last item): the forms with a blob buffer and `CoupledVelocities`, `
     `BuildStableOrder`). Rung 0 is never terminal: a blob of at most 32 equations passes one to one into rung 1,
     is not smoothed at rung 0, and gets its direct solve there (the same mathematics). Direct-solve room:
     `max_direct_solve_values` (one piece `32 * max_cells`, batched layout `4 * max_cells`); terminal blobs take
-    room in ascending first-cell order, and a blob beyond the room gets one weighted-Jacobi pass down and one up
-    at its terminal rung instead, counted in `SolveResult::blobs_without_direct_solve`. `ApplyPressureLadder`
-    first removes each sealed blob's input total, shared by `filled_volume` (the transpose of the mean removal).
+    room in ascending first-cell order, `m * m` doubles each with `m` the blob's unknowns after grounding, and a
+    blob beyond the room gets one weighted-Jacobi pass down and one up at its terminal rung instead, counted in
+    `SolveResult::blobs_without_direct_solve`. `ApplyPressureLadder` first removes each sealed blob's input total,
+    shared by `filled_volume` (the transpose of the mean removal).
 19. *Iteration.* `error = right side - equations(p)`; `z = ladder(error)`; `rz = dot(error, z)`;
     direction `d = z + (rz / rz_before) d`; `q = equations(d)`; `dq = dot(d, q)`; `dq <= 0` or `rz <= 0` gives
     `kEquationsNotPositive`; `p += (rz/dq) d`; `error -= (rz/dq) q`. A progress read happens before the first
@@ -1705,17 +1823,20 @@ receiving volume; a known-open test, section 7).
 **Shared formula headers:** `geometry_clip_math.h` (tetrahedron and triangle clipping), `surface_tension.h`,
 `pressure_law.h`, `air_pocket_math.h`, `cell_equation_math.h` (connection coefficients, one cell's equation
 sum, velocity correction, volume error; A18: material-face coefficients, gas squeeze allowance, material velocity
-after pressure), `open_sea_math.h`, `free_solid_guide_math.h` (A59), `math::TreeSum`; and one `<operation>_steps.h`
-per GPU operation, the per-item steps both halves run. Each shared header has a `.shared.gpu_compile.test.cu`. In a
-shared header read on the device (transfer Ruling 17): no `std::array` and no namespace-scope array indexed at run
-time; a fixed-size member is a C array with the `NOLINTNEXTLINE(modernize-avoid-c-arrays)` comment
-(`DistancesAtCurvaturePoints::distance`, `CellEighthGeometry::filled_volume_in_cell_eighth`,
-`GuidedInverseMass::values`); the corners of the six tetrahedra of step 3 and the offsets of the 18 curvature points
-come from `FLUIDITY_CPU_AND_GPU` functions (or a table local to the function), as transfer's
-`ComputeFillRadiusInCells`. **Failures on the GPU** (finding 3.2), as transfer: each failing item offers a 64-bit
-failure key `(step, cell or face place, detail)`, `kNoFailureKey = ~0`; an atomic minimum on a status record
-(`pressure_status_record.h`, shared, layout fixed by `static_assert`); then a second launch, in which the item whose
-key equals the minimum writes the `PressureFailure`.
+after pressure), `open_sea_math.h`, `free_solid_guide_math.h` (A59), `geometry_types.h`, `block_sums_steps.h`,
+`label_propagation.h`, `pressure_status_record.h` (section 3 lists their names), `math::TreeSum`; and one
+`<operation>_steps.h` per GPU operation, the per-item steps both halves run. Each shared header has a
+`.shared.gpu_compile.test.cu`. In a shared header read on the device (transfer Ruling 17): no `std::array` and no
+namespace-scope array indexed at run time; a fixed-size member is a C array with the
+`NOLINTNEXTLINE(modernize-avoid-c-arrays)` comment (`DistancesAtCurvaturePoints::distance`,
+`CellEighthGeometry::filled_volume_in_cell_eighth`, `GuidedInverseMass::values`); the corners of the six tetrahedra of
+step 3 and the offsets of the 18 curvature points come from `FLUIDITY_CPU_AND_GPU` functions (or a table local to the
+function), as transfer's `ComputeFillRadiusInCells`. **Failures on the GPU**, as transfer: each failing item offers a
+64-bit failure key `ToPressureFailureKey(step, place, detail, details_per_place)` = `(step << 56) | item` with a 56-bit
+item (Ruling 25), `kNoFailureKey = ~0`; an atomic minimum on a status record (`pressure_status_record.h`, shared, layout
+fixed by `static_assert`); then a second launch, in which the item whose key equals the minimum writes the
+`PressureFailure`; an item that does not fit 56 bits reports `kInternalFault`. GPU code reads a snapshot's arrays
+through `GeometrySnapshotOnProcessor` (`geometry_types.h`), never through grid value types.
 
 **CPU.** Plain loops over cells, then face pieces, of the block range; each destination value is written by
 one loop iteration, so the loops over destinations may be split across threads without changing a result.
@@ -1733,7 +1854,7 @@ The CPU solve is the same algorithm with the same sums in the same order.
 | `CellEquation`, `CellConnection` | structs above | equations, connections |
 | connection list per equation | `uint32` offsets and (connection, other equation) pairs | equations + 1, 2 x connections |
 | ladder rungs: own weight, connection weight, member list per coarse cell, coarse cell of each cell | `double`, `double`, `uint32`, `uint32` | under 8/7 of rung 0 in total for uniform cells |
-| direct-solve blocks | `double` factor, at most 32 x 32 each | terminal blobs |
+| direct-solve blocks | `double` factor, `m x m` each (`m` <= 32 unknowns after grounding) | terminal blobs |
 | solve vectors `p`, error, `z`, `d`, `q`, products | `double` | 6 x equations |
 | `volume_error` | `double` | cells |
 | `pressure`, `velocity_after_pressure` (step: try copies passed as `SolvedArrays`) | `double` | cells, face pieces |
@@ -1756,8 +1877,8 @@ per group sums its block partials (A15); material lists and each blob's connecti
 `BuildGroupsByDestination`, each cell gathers (A18); vector updates; velocity correction per
 face piece; volume error per cell from its face pieces in fixed order. The step sizes `rz/dq` are computed and
 kept on the device; after convergence, failure or cancel every function returns at once on the finished flag. The
-first failure is the one with the smallest stage number, then the smallest cell or face piece index (an
-integer minimum, exact).
+first failure is the one with the smallest key: the smallest step number, then the smallest item of that step
+(cell or face place, then detail; an integer minimum, exact).
 
 **Returned to the CPU:** the progress record every `iterations_per_progress_read` iterations; at the end
 `FlowImbalanceReport`, the `PressureBlob` and `AirPocket` lists and the snapshot's two scalars. Fields are read
@@ -1859,7 +1980,7 @@ Analytic and conservation, CPU (label `cpu`), each on uniform cells and on two s
 | `SolvePressure, FailedSolve_MarkIsZero` (NEW, Ruling 2) | `SolvedArrays` with `step_try` of an earlier success, then a solve that fails `kNotConverged` (`max_iterations` 1); then a success | `step_try` 0 after the failure; the equations' `step_try` after the success | exact |
 | `BuildPressureBuffers, IntoRunMemory_HandsOutExactlyTheEstimate` (NEW, A58) | `BufferSizes` of 10 blocks with every flag on, one piece and batched (loaded 4), `kCpu`; one CPU `RunMemory` of exactly the sum of `ComputeRunMemoryBytes(BuildPressureMemoryEstimate(sizes, kCpu), counts, where)` over both `where`, passed as both blocks (a CPU run) | build succeeds; `handed_out_bytes() == reserved_bytes()` | exact |
 | `BuildPressureBuffers, RunMemoryOneByteShort_IsOutOfMemory` (NEW, A58) | The same with one fewer byte reserved | `kOutOfMemory`, `magnitude` = bytes the last piece asked | exact |
-| `ComputeGuidedInverseMass, SixAxisColumns_IsInverseMass` (NEW, A59; the first version, Ruling 9) | Box 0.1 m, 0.5 kg, a full (non-diagonal) inertia tensor; no allowed motions (the six axis columns) | `G` equals `diag(1/m I, I⁻¹)` | `1e-15` relative |
+| `ComputeGuidedInverseMass, SixAxisColumns_IsInverseMass` (NEW, A59; the first version, Ruling 9) | Box 0.1 m, 0.5 kg, a full (non-diagonal) inertia tensor; no allowed motions (the six axis columns) | `G` equals `diag(1/m I, I⁻¹)` | `1e-14` of each block's largest entry (Ruling 23: a Cholesky inverse against an adjugate) |
 | `ComputeGuidedInverseMass, HingeColumn_IsOneOverMomentAboutPivot` (NEW, A59; guided group, with solids, Ruling 9) | Same box, hinge axis `a = (0, 1, 0)` through `p = o + (0, 0, 0.5)` | `aᵀ G_ΩΩ a = 1 / (I_yy + m 0.25)`; `G` symmetric, rank 1 | `1e-14` relative |
 | `SolvePressure, GuidedFreeSolid_DqEqualsDirectProduct` (NEW, A59; guided group, Ruling 9) | The symmetric-equations scene's free solid with a hinge, then a rail; 10 random `d` | `dq` equals `d . (A d)` with the free block `dt (K J)(Jᵀ M J)⁻¹(K J)ᵀ` formed directly | `1e-12` relative |
 | `SolvePressure, TiltedRailInLiquid_MovesOnlyAlongRail` (NEW, A59; guided group, Ruling 9) | Domain box 0.4 m, water to 0.3 m, w 0.025 m; box 0.1 m of 500 kg/m3 centred at z 0.15 on a rail `d = (cos 30°, 0, sin 30°)`; gravity, one step `dt = 1e-3` s; update by `ComputeGuidedSolidMotion` | `|V - (V . d) d| <= 1e-12 |V|`; `Omega` exactly 0; `V . d > 0` (buoyancy wins); solve passes its check | as stated |
@@ -1868,7 +1989,7 @@ Analytic and conservation, CPU (label `cpu`), each on uniform cells and on two s
 | Ladder as preconditioner (NEW, A5) | `BuildPressureLadder` with a random `connection_scale` in `[0.1, 1]` | `ApplyPressureLadder` is symmetric (`x.L y = y.L x`) and positive on each blob; with scale 1 it equals the ladder `SolvePressure` builds | `1e-12` relative |
 | `BuildPressureLadder, FirstRungMembersShareOneBlock` (NEW, A15) | 100 random three-level grids, two blobs each | every rung-1 coarse cell's members lie in one block; rung-1 order is (block, blob, merged id) | exact |
 | `BuildPressureLadder, BlobOfTwentyEquations_PassesOneToOneIntoRungOne` (NEW, A15) | A 20-cell drop beside a big body of water | 20 rung-1 cells with one member each; the drop is terminal at rung 1 | exact |
-| `BuildPressureLadder, DirectSolveRoomFull_LaterBlobsWithoutDirectSolve` (NEW, A15) | Three 10-cell drops, room 250 values | the first two (ascending first cell) get factors, the third is counted in `blobs_without_direct_solve` | exact |
+| `BuildPressureLadder, DirectSolveRoomFull_LaterBlobsWithoutDirectSolve` (NEW, A15) | Three 10-cell drops, room 250 values | a drop touches air, so it keeps its 10 unknowns and takes `10 * 10 = 100` values (Ruling 26): the first two (ascending first cell) get factors (`100 + 100 <= 250 < 300`), the third is counted in `blobs_without_direct_solve` | exact |
 | `SolvePressure, FreeSolidRankOne_DqEqualsDirectProduct` (NEW, A15) | The symmetric-equations scene with its free solid, 10 random `d` | `dq` from the shared arithmetic equals `d . (A d)` summed directly | `1e-12` relative |
 
 Coupling inside the solve (NEW, A18), CPU:
@@ -1919,11 +2040,11 @@ dt)`), the lagged one symplectic Euler, unstable for `omega dt > 2`.
 
 | Test | Setup | Expected | Tolerance |
 |---|---|---|---|
-| `PressureScene, WaterOnSnowLayer_InterfaceHoldsAndCarriesTheWeight` | `BuildBoxGrid` w 0.05, 4 x 4 x 8 (0.2 x 0.2 x 0.4 m), walls and floor; snow layer top at z 0.1: 16 fully blocked Z pieces, each an entry (A 0.0025, `m_s = 300 w^3 = 0.0375 kg`); water to H 0.3 (`h_w` 0.2); g 9.81; dt 0.01; snow stand-in per face `u_s_before = u_s_after_prev + dt (-k x - m_s g) / m_s`, k 475 N/m. `M = 0.4375 kg`, `p_1 = 1716.75 Pa`, `x* = -9.8098e-3 m`, `omega = 31.6`. Start at `x*`, hydrostatic, at rest; 500 steps | `|x_n - x*| <= 1.3e-7 m` each step, no trend (means of steps 1-100 and 401-500 within 1.3e-7 m); interface pressure `1.5 p(z 0.125) - 0.5 p(z 0.175) = 1000 g h_w = 1962 Pa`; push per area `m_s (u_after - u_before) / (dt A) = -p_1` | twice the pressure bound; `1e-9` relative |
+| `PressureScene, WaterOnSnowLayer_InterfaceHoldsAndCarriesTheWeight` | `BuildBoxGrid` w 0.05, 4 x 4 x 8 (0.2 x 0.2 x 0.4 m), walls and floor; snow layer top at z 0.1: 16 fully blocked Z pieces, each an entry (A 0.0025, `m_s = 300 w^3 = 0.0375 kg`); water to H 0.3 (`h_w` 0.2); g 9.81; dt 0.01; snow stand-in per face `u_s_before = u_s_after_prev + dt (-k x - m_s g) / m_s`, k 475 N/m. `M = 0.4375 kg`, `p_1 = 1716.75 Pa`, `x* = -(A p_1 + m_s g) / k = -9.8100e-3 m` (Ruling 22; the test computes `x*` from this formula, never from a written value), `omega = 31.6`. Start at `x*`, hydrostatic, at rest; 500 steps | `|x_n - x*| <= 1.3e-7 m` each step, no trend (means of steps 1-100 and 401-500 within 1.3e-7 m); interface pressure `1.5 p(z 0.125) - 0.5 p(z 0.175) = 1000 g h_w = 1962 Pa`; push per area `m_s (u_after - u_before) / (dt A) = -p_1` | twice the pressure bound; `1e-9` relative |
 | `PressureScene, LightSnowLayer_StableWhereLagGrows` | Same, `m_s / M = 0.0857`, start at `x* + 0.1 w`, 500 steps | max `|x - x*|` over steps 401-500 `<= 1.02 * 0.1 w`. Lagged reference at dt / 10: velocity difference times `-M / m_s = -11.67` per step (steps 2 to 5); at dt: grows at least 5 times per step | 1 % on the growth factor |
 | `PressureScene, FloatingSnowLayer_FloatsAtDisplacedDepth` | `BuildBoxGrid` w 0.025, 16 x 2 x 12 (0.4 x 0.05 x 0.3 m); snow layer of density 200, t 0.1 m over x in [0, 0.2]; free surface over [0.2, 0.4]; each step rebuild the snapshot, 16 entries (A w^2, m 0.0125 kg); `z_b + h_r = 0.295`, `z_b* = 0.1375`, `h_r* = 0.1575`. Start at rest at equilibrium, dt 0.01, 300 steps | `|z_b - z_b*| <= 1e-6 w` each step; `h_r - z_c = 0.2 t` within `1e-6 w`; `z_b + h_r` kept within the solve limit | as stated |
 | `PressureScene, FloatingSnowLayer_OscillationDoesNotGrowWhereLagGrows` | Start `z_b* - 0.2 w`, `h_r* + 0.2 w`, dt 0.01, 500 steps | max `|z_b - z_b*|` over the last 100 `<= 1.02 * 0.2 w`; mean `z_b` over the last 300 within `0.03 w` of `z_b*`. Lagged reference at 0.001 s: grows at least 5 times per step, steps 2 to 5 (`M / m >= 6.9`) | as stated |
-| `PressureScene, SealedGasAboveColumn_PeriodIsSpringPeriod` | `BuildBoxGrid` w 0.025, 2 x 2 x 16 (A 0.0025 m2, 0.4 m), side walls and closed top, bottom open; no gravity; water z [0.05, 0.25] (`m = 0.5 kg`); 24 cells above one `SealedGasBlob` (V 3.75e-4, p0 101325, 1.4); `k = 2364.3 N/m`, `omega = 68.765 1/s`; u0 1e-4 m/s, dt `0.1 / omega = 1.4542e-3 s`, 50 periods (3142 steps) | period (mean of periods 1 to 5) `= 2 pi dt / atan(omega dt)` within 0.05 % and within 0.5 % of `2 pi / omega = 0.091371 s`; each period's largest `|u|` not above the previous; per-step factor `1 / sqrt(1.01)` | `1e-4` relative on the factor |
+| `PressureScene, SealedGasAboveColumn_PeriodIsSpringPeriod` | `BuildBoxGrid` w 0.025, 2 x 2 x 16 (A 0.0025 m2, 0.4 m), side walls and closed top, bottom open; no gravity; water z [0.05, 0.25] (`m = 0.5 kg`); 24 cells above one `SealedGasBlob` (V 3.75e-4, p0 101325, 1.4); `k = 2364.3 N/m`, `omega = 68.765 1/s`; u0 1e-4 m/s, dt `0.1 / omega = 1.4542e-3 s`, 3142 steps (50 periods of `2 pi / omega`, 49.8 of the coupled period) | period (mean of periods 1 to 5) `= 2 pi dt / atan(omega dt)` within 0.05 % and within 0.5 % of `2 pi / omega = 0.091373 s`; each period's largest `|u|` not above the previous; per-step factor `1 / sqrt(1.01)` | `1e-4` relative on the factor |
 | `PressureScene, SealedGasAboveColumn_StableWhereLagGrows` | Same, u0 1e-9 m/s, dt `4 / omega = 0.058169 s` (about 54 times the lagged air-pocket limit 1.084e-3 s), 79 steps | `|u|` never grows, factor `1 / sqrt(17) = 0.24254`; lagged reference: `|u|` times 13.928 per step, steps 2 to 4 | `1e-4`; 1 % |
 | `PressureScene, SealedGasHeatedAboveStillWater_RisesInTheSameSolve` | Closed box 0.2 x 0.2 x 0.4, w 0.05, water to 0.2 at rest, g 9.81; gas above one `SealedGasBlob` (V 0.008) with `heat_volume_rate = (0.4 / 1.4) * 35000 * 1.25e-4 / 101325`; one solve at dt 0.03 s (ten times the lagged limit 3.0e-3 s) | `sealed_gas_pressure = 0.4 * 546.875 * 0.03 = 6.5625 Pa`; liquid pressure `6.5625 + 1000 g (0.2 - z)` at centres; water velocity 0 | `1e-9` relative; pressure bound; velocity bound |
 
@@ -2343,7 +2464,7 @@ Decisions taken after this design was first written (recorded in the pressure pl
     `fluidity_pressure_test_support`; transfer's test support is not linked. (5) Known-open tests: `DISABLED_` plus
     a `WILL_FAIL` entry with its tier label, and `docs/known-open-physics.md`. (6) `CurvatureSamples` became
     `DistancesAtCurvaturePoints { cell_index; distance[18]; }` and `ComputeSurfaceCurvature(center_distance,
-    distance[18], cell_width, surface_curvature*)`; "curvature points" defined at `liquid_surface.h`. (7) Blocking
+    distance[18], cell_width, surface_curvature*)`; "curvature points" defined at `surface_tension.h`. (7) Blocking
     sets pass `was_solved` and `cell_was_solved` null; a blocking face enters when `value_kind == kFromParticles`.
     (8) Pressure never calls `transfer::ComputeFilledVelocity`. (9) Guided free solids are built with the solids
     module; pressure ships the unguided term. (10) The plan is rewritten whole from this design, with
@@ -2361,6 +2482,18 @@ Decisions taken after this design was first written (recorded in the pressure pl
     (19) `CountBlocksInLargestLayer` lives in `testing/pressure_scenes.h`. (20) The as-built choices of decision 30
     stand: the mark is `step_try`, `SolvePressure` takes `SolvedArrays&`, `AirPocketArrays` has no mark,
     `FreeSolidInertia { mass, inertia_at_start }` and `ComputeGuidedInverseMass` for the six axis columns.
+32. **Rulings 21 to 26 (coordinator, 2026-12-04, from the plan rewrite and its review).** (21) The plan's own
+    decisions stand, and section 3 lists every public name the plan builds (the shared helpers after
+    `cell_equation_math.h`, `ConnectionCoefficients`, `ResetSolveCopyReport(PressureBuffers&)`). From the plan
+    review: `GeometrySnapshot` is CPU only beside the shared `geometry_types.h` and its device view
+    `GeometrySnapshotOnProcessor` (as transfer's `on_processor_views.h`), and
+    `DistancesAtCurvaturePoints` is in the shared `surface_tension.h`; `OpenSeaWaveSample` is now
+    `OpenSeaWaveAtPoint` (no "sample" in a name). (22) Snow layer: `x* = -(A p_1 + m_s g) / k = -9.8100e-3 m`,
+    computed by the test. (23) `ComputeGuidedInverseMass` is tested to `1e-14` of each block's largest entry. (24) The
+    plan stays within 500 to 900 lines. (25) The GPU failure key is transfer's: `(step << 56) | item`, `item = place *
+    details_per_place + detail` in 56 bits, `kInternalFault` only when the item does not fit. (26) A terminal blob
+    takes `m * m` doubles of direct-solve room, `m` its unknowns after grounding (a sealed blob drops its grounded
+    cell; a blob touching air keeps all).
 
 **Open** (left undecided by the plans; for the owner):
 
