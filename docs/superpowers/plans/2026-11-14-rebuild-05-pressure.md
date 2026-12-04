@@ -68,9 +68,9 @@ helpers included; section 7 the tests; "Ruling N" is its decision 30, 31 or 32) 
 - **Errors.** `PressureError` has 19 values, ending `kInternalFault`, `kOutOfMemory`; every failure of particles, grid,
   base and transfer is mapped in `failure_mapping.h` only. A state no input produces is `kInternalFault` in every build,
   listed under `Fails:`, reached by a test through a private form; never `kBadInput`, never an `assert` alone.
-  `kOutOfMemory` also from a GPU half that cannot allocate its failure record (Ruling 12). The failure reported is the
-  smallest step number, then the smallest item of that step (cell place of a per-cell step, face place of a per-face
-  step, then detail).
+  `kOutOfMemory` also from a GPU half that cannot allocate its failure record (Ruling 12). The failure reported has the
+  smallest key: a `kPass<Items>` of the `_steps.h` per item kind (from 1 in the CPU half's order, below 255, never a
+  design step label; design 3), then the item (cell, corner or face place, then detail); no two items share a key.
 - **Validity marks (Rulings 2, 13, 18, 20).** `GeometrySnapshot` and `SolvedArrays` carry `step_try`: 0 before a write,
   the try on success. An input marked not valid (`step_try` or build number 0) or written by an older call is
   `kWrongStageOrder`, equations and ladder included; `kWrongGridVersion` only for another grid version or block count.
@@ -87,7 +87,7 @@ helpers included; section 7 the tests; "Ruling N" is its decision 30, 31 or 32) 
   / dt`. Batched against one piece: discrete equal, the build `_SameFields`, solves within those bounds; two cuts, a
   repeat: `_SameFields`.
 - **GPU.** `AGENTS.md` "Structure". GPU code reads a snapshot through `GeometrySnapshotOnProcessor`, never a grid value
-  type. A failing item offers `ToPressureFailureKey(step, place, detail, details_per_place)` (Task 15: `(step << 56) |
+  type. A failing item offers `ToPressureFailureKey(pass, place, detail, details_per_place)` (Task 15: `(pass << 56) |
   item`, 56-bit item, else `kInternalFault`) by `atomicMin` to the call's `PressureStatusRecord`; a second launch lets
   the minimum's item write the `PressureFailure`. A device task for operation `<op>`, public header `<header>` (the same
   stem unless named), creates its "device files": `<op>_gpu.h`, `<op>_gpu.cu`, `<header>.no_gpu.test.cc`
@@ -102,21 +102,16 @@ helpers included; section 7 the tests; "Ruling N" is its decision 30, 31 or 32) 
 ## Before you start
 
 On `rebuild`: Foundation, contact, grid, particles and transfer are built (`617d8bb1` holds Ruling 8's comment). Prove
-it, in a worktree with the Lean project:
-
-```bash
-cd /Users/tychota/Documents/Code/openSource/FluidiTy-rebuild && uv run python tools/check_commit.py --speed full
-```
-
-Expected: exit 0. Consumed names are in `src/fluidity/{base,grid,particles,transfer,contact}/*.h`,
-`base/testing/base_support.h`, `grid/testing/{grid_support,thread_replay}.h`, `particles/testing/particles_support.h`.
-The gate runs every `reference/**/*_test.py`.
+it in a worktree with the Lean project, expecting exit 0:
+`cd /Users/tychota/Documents/Code/openSource/FluidiTy-rebuild && uv run python tools/check_commit.py --speed full`.
+Consumed names are in `src/fluidity/{base,grid,particles,transfer,contact}/*.h`, `base/testing/base_support.h`,
+`grid/testing/{grid_support,thread_replay}.h`, `particles/testing/particles_support.h`. The gate runs every
+`reference/**/*_test.py`.
 
 ## Review Focus
 
-1. **A sealed blob with a large carried pressure** (1e5 Pa), compatible only to rounding: no drift along the blob
-   constant; the offset restores the mean. Pinned: Task 44 `SolvePressure,
-   SealedCubeWithLargeCarriedPressure_KeepsMean`.
+1. **A sealed blob with a large carried pressure** (1e5 Pa), compatible only to rounding: no drift along its constant;
+   the offset restores the mean. Pinned: Task 44 `SolvePressure, SealedCubeWithLargeCarriedPressure_KeepsMean`.
 2. **Negative cell coordinates in the ladder merge** (`grid::ComputeBigCell` halves with a floor). Pinned: Task 41
    `BuildPressureLadder, NegativeCoordinates_MergeWithFloor`.
 3. **The surface a hair above a cell centre:** `liquid_share` raised to 0.05 and counted. Pinned: Task 24
@@ -239,8 +234,9 @@ The gate runs every `reference/**/*_test.py`.
   `InfiniteSoundSpeed_IsCannotBeSqueezed`, `CannotBeSqueezed_HasInfiniteStiffness`,
   `TaitBelowLowestPressure_IsOutOfRange` (`-K0 / 7`); row "Air pocket law" `HalfVolume_IsTwoToTheHeatRatio` ((1e-3,
   101325) at 5e-4) and `ComputeGasAmount, MergeOfTwoPockets_Adds` ((1e-3, 101325), (2e-3, 120000));
-  `ComputeEquivalentRadius` (0.02), `ComputeAirPocketStepLimit, MatchesFormula` (0.02, 1000, 101325, 1.4). Glossary:
-  pressure law, `bulk_stiffness`, gas amount. Rejects: Tait stiffness `K0`.
+  `ComputeEquivalentRadius` (V `4 pi 0.02^3 / 3` = 3.35103e-5 m3: r 0.02 m, 1e-13 relative), `ComputeAirPocketStepLimit,
+  MatchesFormula` (r 0.02, 1000, 101325, 1.4: 4.8474914e-4 s, 1e-7 relative). Glossary: pressure law, `bulk_stiffness`,
+  gas amount. Rejects: Tait stiffness `K0`.
 ### Task 11: Add the coefficients of one pressure connection
 - [ ] **Kind:** numerics. **Review:** Opus: (1) recompute the series density. **Needs:** 5. **Touches:**
   `cell_equation_math.{h,test.cc}`, `docs/glossary.md`. **Brief:** Design 3 `ConnectionCoefficients` and the helpers of
@@ -262,7 +258,7 @@ The gate runs every `reference/**/*_test.py`.
   `PressureEquationTypes, Sizes_AreMeasuredAndWritten`. Glossary: `reference_pressure`, `added_volume_rate`,
   `carried_pressure`. Rejects: a 6 x 6 inverse that is not symmetric.
 ### Task 13: Add the block sums every pressure total uses
-- [ ] **Kind:** numerics. **Review:** Opus: (1) trace the hand case through partials and tree. **Needs:** 5.
+- [ ] **Kind:** numerics. **Review:** Opus: (1) trace the hand case through partials and tree. **Needs:** 2, 5.
   **Touches:** `block_sums.{h,test.cc}`, `block_sums_steps.h`, `block_sums_cpu.cc`. **Brief:** Design 3 helpers of
   `block_sums_steps.h` and `block_sums.h`; 5 step 20; before every total that uses them. Unit: `ComputeTotalOfBlocks,
   TwoBlockPartials_AreAddedByTheTree` (block 0 `{1e16}`, block 1 `{-1e16, 1}`: 0; one running sum gives 1),
@@ -292,10 +288,11 @@ The gate runs every `reference/**/*_test.py`.
   (sum 0 bytes, order `4 * 2400 + 8192`), `CellsNotAMultipleOf64_IsBadInput`; rows
   `IntoRunMemory_HandsOutExactlyTheEstimate` (one piece; Task 71 the batched case),
   `RunMemoryOneByteShort_IsOutOfMemory`; `PrivateForm_SizeMismatch_IsInternalFault`; `PressureStatusRecord,
-  Size_Is16Bytes`; `ToPressureFailureKey, PlaceAboveTwoToThe24_KeepsItsOrder` (step 3, cell place `2^24 + 5`, 1 detail:
+  Size_Is16Bytes`; `ToPressureFailureKey, PlaceAboveTwoToThe24_KeepsItsOrder` (pass 3, cell place `2^24 + 5`, 1 detail:
   `3 * 2^56 + 2^24 + 5`; face place `2^30`, detail 7 of 18: item `18 * 2^30 + 7`),
-  `ItemAtTwoToThe56_IsInternalFaultKey`, `DetailNotBelowDetailsPerPlace_IsInternalFaultKey`. Rejects: a skipped entry; a
-  32-bit place.
+  `ItemAtTwoToThe56_IsInternalFaultKey`, `DetailNotBelowDetailsPerPlace_IsInternalFaultKey`,
+  `ItemProductOverflows_IsInternalFaultKey` (place 2^60, detail 0 of 18), `PassAt255_IsInternalFaultKey` (pass 255,
+  place 0). Rejects: a skipped entry; a 32-bit place; an unchecked product.
 ### Task 16: Add the scenes the pressure tests share
 - [ ] **Kind:** integration. **Review:** Opus: (1) does each grid hold the blocks its test says? (2) do ids follow add
   order? **Needs:** 15. **Touches:** `testing/pressure_scenes.{h,cc,test.cc}`. **Brief:** Design 7 "Where the tests
@@ -312,14 +309,13 @@ The gate runs every `reference/**/*_test.py`.
 ### Task 17: Add the open-sea wave
 - [ ] **Kind:** numerics. **Review:** Opus: (1) does the bisection bracket hold the root? **Needs:** 0, 2, 5.
   **Touches:** `open_sea_math.{h,test.cc}`, `open_sea.{h,test.cc}`, `open_sea_cpu.cc`. **Brief:** Design 3 `open_sea.h`
-  and the `open_sea_math.h` helpers (`OpenSeaWaveAtPoint` among them), 5 E; port `main:ocean_boundary_3d.cc:14-140`
-  (Z-up). Plan decision: `ReadyOpenSea` copyable, with a `StokesWave`. Unit: row "Open sea" `ComputeWaveNumber,
-  SatisfiesDispersion` (depth 0.5, period 1.2, g 9.81: 1e-10); `ComputeRelaxationWeight, ZoneEdges` (0; x 1, rate 2, dt
-  0.01: `1 - exp(-0.02)`); `ComputeOpenSeaWave, ZeroHeight_IsStillWaterAtRest`, `SmallHeight_IsFirstOrderWave` (height
-  1e-6, depth 0.5, period 1.2: surface `0.5 + 0.5e-6 cos(k x - omega t)`, horizontal velocity `(H/2) omega cosh(k (z +
-  d)) / sinh(k d) cos(...)`, 4 positions x 3 times, `k` by the test's own bisection, 1e-9 of the amplitude);
-  `BuildOpenSea, SecondHarmonicTooLarge_IsBadInput` (above 0.25), `DirectionNotHorizontal_IsBadInput`. Rejects: the
-  deep-water `k`.
+  and `open_sea_math.h` helpers (`OpenSeaWaveAtPoint` too), 5 E; port `main:ocean_boundary_3d.cc:14-140` (Z-up). Plan
+  decision: `ReadyOpenSea` copyable, with a `StokesWave`. Unit: row "Open sea" `ComputeWaveNumber, SatisfiesDispersion`
+  (depth 0.5, period 1.2, g 9.81: 1e-10); `ComputeRelaxationWeight, ZoneEdges` (0; x 1, rate 2, dt 0.01: `1 -
+  exp(-0.02)`); `ComputeOpenSeaWave, ZeroHeight_IsStillWaterAtRest`, `SmallHeight_IsFirstOrderWave` (height 1e-6, depth
+  0.5, period 1.2: surface `0.5 + 0.5e-6 cos(k x - omega t)`, horizontal velocity `(H/2) omega cosh(k (z + d)) / sinh(k
+  d) cos(...)`, 4 positions x 3 times, `k` by the test's bisection, 1e-9 of the amplitude); `BuildOpenSea,
+  SecondHarmonicTooLarge_IsBadInput` (above 0.25), `DirectionNotHorizontal_IsBadInput`. Rejects: the deep-water `k`.
 ### Task 18: Relax face velocities in the open-sea zones
 - [ ] **Kind:** device. **Review:** Opus: (1) zone position along the side's axis? **Needs:** 16, 17. **Touches:**
   `open_sea.h`, `open_sea_relaxation_{cpu.cc,steps.h}`, `open_sea.relaxation.test.cc`, device files of
@@ -373,10 +369,10 @@ The gate runs every `reference/**/*_test.py`.
 ### Task 23: Compute the distance to the surface on the GPU
 - [ ] **Kind:** device. **Review:** Opus: (1) is the same-bits promise true? **Needs:** 21. **Touches:**
   `distance_to_surface_{cpu.cc,steps.h}`, `liquid_surface.h`, device files of `distance_to_surface` (header
-  `liquid_surface.distance`). **Brief:** One thread per corner, centre and point (18 details per cell in its failure
-  key); points compacted in cell order by `BuildGroupsByDestination` with `order_buffers`. Plan decision: same bits
-  unless NaN (minima of exact differences and `math::Length`), stated in the docstring. Device files over Task 21's
-  scenes; `gpu` compares with `CheckSameBitsOrBothNaN`.
+  `liquid_surface.distance`). **Brief:** One thread per corner, centre and point (keys `kPassCorners` 1, `kPassCentres`
+  2, `kPassCurvaturePoints` 3 with 18 details per cell); points compacted in cell order by `BuildGroupsByDestination`
+  with `order_buffers`. Plan decision: same bits unless NaN (minima of exact differences and `math::Length`), stated in
+  the docstring. Device files over Task 21's scenes; `gpu` by `CheckSameBitsOrBothNaN`.
 ### Task 24: Find the liquid cells and the open area of every face piece
 - [ ] **Kind:** numerics. **Review:** Opus: (1) trace a size-step piece through areas and distance; (2) mark 0 on any
   failure? **Needs:** 7, 22. **Touches:** `liquid_surface.{h,test.cc}`, `liquid_surface_{cpu.cc,steps.h}`,
@@ -408,8 +404,9 @@ The gate runs every `reference/**/*_test.py`.
 ### Task 27: Find the liquid surface on the GPU
 - [ ] **Kind:** device. **Review:** Opus: (1) are the count and limit block reductions then an integer sum and an exact
   minimum? **Needs:** 23, 25, 26. **Touches:** `liquid_surface_{cpu.cc,steps.h}`, device files of `liquid_surface`.
-  **Brief:** Design 6: clip cells, clip pieces, eighths and centres, curvature, one GPU function each. Device files over
-  Tasks 24 to 26 scenes, phase by phase; `gpu` adds `OnGpuFailure_ReportsTheCpuFailure`.
+  **Brief:** Design 6: clip cells, clip pieces, eighths and centres, curvature, one GPU function each, the CPU half in
+  that order (keys `kPassClipCells` 1 to `kPassCurvature` 5, design 3). Device files over Tasks 24 to 26 scenes, phase
+  by phase; `gpu` adds `OnGpuFailure_ReportsTheCpuFailure`.
 ### Task 28: Find the boundary between two liquids that do not mix
 - [ ] **Kind:** numerics. **Review:** Opus: (1) trace a crossed piece's `low_share`, density and curvature sign.
   **Needs:** 2, 12, 25. **Touches:** `material_boundary.{h,test.cc}`, `material_boundary_{cpu.cc,steps.h}`,
@@ -418,13 +415,16 @@ The gate runs every `reference/**/*_test.py`.
   `liquid_boundary_geometry_3d.cc:1175-1235`. Scenes gain `BuildTwoLiquidSurfaces(grid, boundary_height, top_height)`.
   Oil (800, material 1) over water (1000, material 0) in a closed box 0.4 x 0.4 x 0.8: `BuildBoxGrid` w 0.05 (1,024
   cells) and `BuildTwoLevelGrid` 4 x 4 x 8 big cells of 0.1 m split in `[0, 0.4) x [0, 0.4) x [0.1, 0.4)` (464 cells).
-  Unit: `LiquidsApart_IsEmpty`, `FieldsOfOtherGridVersion_IsWrongGridVersion`, `StaleGeometry_IsWrongStageOrder`;
-  functional: `FlatBoundary_LowShareExact` (z 0.2375: 0.25, 1e-12, curvature 0), `OilDrop_CurvatureTwoOverRadius` (R 8
-  w: 2 %, positive for an oil low cell), `CrossedPieces_ReturnedInFaceOrder`. Rejects: no flip for a water low cell.
+  Oil drop grids (Tasks 51, 74 reuse them): `BuildBoxGrid` 24 x 24 x 32 of 0.0125 m (18,432 cells, 8 block layers of 36
+  blocks), `BuildTwoLevelGrid` 12 x 12 x 16 big cells of 0.025 m split in `[0.025, 0.275)^2 x [0.075, 0.325)` (8,000 +
+  1,304 = 9,304 cells); water fills the box, oil the sphere R 8 w = 0.1 m at (0.15, 0.15, 0.2). Unit:
+  `LiquidsApart_IsEmpty`, `FieldsOfOtherGridVersion_IsWrongGridVersion`, `StaleGeometry_IsWrongStageOrder`; functional:
+  `FlatBoundary_LowShareExact` (z 0.2375: 0.25, 1e-12, curvature 0), `OilDrop_CurvatureTwoOverRadius` (2 %, positive for
+  an oil low cell), `CrossedPieces_ReturnedInFaceOrder`. Rejects: no flip for a water low cell.
 ### Task 29: Find the boundary between two liquids on the GPU
 - [ ] **Kind:** device. **Review:** Opus: (1) is the compaction in ascending piece order? **Needs:** 27, 28.
-  **Touches:** `material_boundary_cpu.cc`, device files of `material_boundary`. **Brief:** One thread per piece; crossed
-  pieces compacted by `BuildGroupsByDestination`. Device files on Task 28's flat boundary and oil drop.
+  **Touches:** `material_boundary_cpu.cc`, device files of `material_boundary`. **Brief:** One thread per piece
+  (`kPassCrossedPieces` 1), crossed ones compacted by `BuildGroupsByDestination`. Device files on Task 28's scenes.
 ### Task 30: Find air pockets and what became of their gas
 - [ ] **Kind:** numerics. **Review:** Opus: (1) do labels give the smallest index for any schedule? (2) trace a split
   bubble's gas shares. **Needs:** 10, 13, 24. **Touches:** `air_pockets.{h,test.cc}`, `air_pockets_cpu.cc`,
@@ -449,14 +449,14 @@ The gate runs every `reference/**/*_test.py`.
   **Touches:** `pressure_equations.{h,test.cc}`, `pressure_equations_{cpu.cc,steps.h}`,
   `testing/pressure_scenes.{h,cc}`. **Brief:** Design 3 `pressure_equations.h` (CPU only), `ComputeEquationIndexes`, 5
   step 13; port `mac_pressure_3d_system.cc:279-473`. Scenes gain `EquationSceneArrays` (`.inputs(grid, snapshot)`),
-  `BuildHydrostaticColumn` and `BuildMixedSizeScene`, design 7's "mixed-size case with solids": `BuildTwoLevelGrid` 4 x
-  4 x 4 big cells of 0.1 m split in `[0.2, 0.4)^3`, liquid below z 0.33, solid `(x + z - 0.12) / sqrt(2)`, density 1000,
-  a free solid of Task 12's mass and inertia with 3 hand pushes. Unit: Review Focus 4 (gas 300 Pa, enclosed resolved
-  pocket 200, vented pocket, grid edge: 300, 200, 0, 0, each plus sigma curvature),
-  `MaterialBoundaryEntry_SetsJumpAndSeriesDensity` (0.3, 0.03, 2: jump -0.06),
-  `CellWithoutParticles_TakesNeighbourDensity`, `NonFiniteDensity_IsBadInput`, `ConnectionsOrderedByFacePiece`,
-  `PrivateForm_ConnectionEndPastTheGrid_IsInternalFault`; row `ComputeEquationIndexes, MatchesBuild` (the mixed-size
-  scene and a `kGas` copy). Rejects: pocket before gas.
+  `BuildHydrostaticColumn` and `BuildMixedSizeScene(RunOn, big_cell_count, height_offset h)`, design 7's "mixed-size
+  case with solids": `BuildTwoLevelGrid`, big cells of 0.1 m split in `[0.2, 0.4)^2 x [0.2, 0.4 + h)`, liquid below z
+  `0.33 + h`, solid `(x + z - 0.12 - h) / sqrt(2)`, density 1000, a free solid of Task 12's mass and inertia with 3 hand
+  pushes; "the mixed-size scene" is `({4, 4, 4}, 0)`. Unit: Review Focus 4 (gas 300 Pa, enclosed resolved pocket 200,
+  vented pocket, grid edge: 300, 200, 0, 0, each plus sigma curvature), `MaterialBoundaryEntry_SetsJumpAndSeriesDensity`
+  (0.3, 0.03, 2: jump -0.06), `CellWithoutParticles_TakesNeighbourDensity`, `NonFiniteDensity_IsBadInput`,
+  `ConnectionsOrderedByFacePiece`, `PrivateForm_ConnectionEndPastTheGrid_IsInternalFault`; row `ComputeEquationIndexes,
+  MatchesBuild` (the mixed-size scene and a `kGas` copy). Rejects: pocket before gas.
 ### Task 33: Build the pressure equation of every liquid cell
 - [ ] **Kind:** numerics. **Review:** Opus: (1) is the term order the design's? (2) trace one push through `G`.
   **Needs:** 10, 32. **Touches:** `pressure_equations_{cpu.cc,steps.h}`, `pressure_equations.test.cc`,
@@ -532,9 +532,9 @@ The gate runs every `reference/**/*_test.py`.
   cell, `m * m` doubles per terminal blob (`m` its coarse cells, less the grounded one of a `kSealed` blob). Unit: row
   "Ladder" `CoarseEqualsMergeOfFineOfSpread` (two-level, two blobs, 1e-12), Review Focus 2 (origin (-0.8, -0.8, -0.8),
   coords -3..2), `MergeNeverCrossesABlob`, `SmallestLevelMergesFirst`, `StaleEquations_IsWrongStageOrder`, rows
-  `BlobOfTwentyEquations_...`, `DirectSolveRoomFull_...` (three 10-cell drops touching air, room 250; the comment states
-  `100 + 100 <= 250 < 300`); functional row `FirstRungMembersShareOneBlock` (the first 100 of
-  `BuildShuffledRandomGrids()`, two blobs each, against a test-side sort). Rejects: truncating `/ 2`.
+  `BlobOfTwentyEquations_...`, `DirectSolveRoomFull_...` (three 10-cell drops touching air, room 250; comment: `100 +
+  100 <= 250 < 300`); functional row `FirstRungMembersShareOneBlock` (the first 100 of `BuildShuffledRandomGrids()`, two
+  blobs each (liquid at centre x < 1 or > 2 m); against a test-side sort). Rejects: truncating `/ 2`.
 ### Task 42: Add one pass down and up the pressure ladder
 - [ ] **Kind:** numerics. **Review:** Opus: (1) is the sealed total removed first and the mean last? **Needs:** 41.
   **Touches:** `pressure_ladder.h`, `pressure_ladder_{cpu.cc,steps.h}`, `pressure_ladder.pass.test.cc`,
@@ -607,14 +607,14 @@ The gate runs every `reference/**/*_test.py`.
   `RisingGasPressureFollowedEachSolve` (100, 150, 225 Pa), "Two liquids at rest" (oil 800 over water 1000, boundary z
   0.2375, Task 28's two grids, public path `ComputeDistanceToSurface` (all, then each material) to `SolvePressure`).
 ### Task 51: Test two liquids that do not mix over many steps
-- [ ] **Kind:** integration. **Review:** Opus: (1) does each step rebuild the fields from the moved boundary?
-  **Needs:** 50. **Touches:** `tests/pressure/two_liquids_over_steps.test.cc`. **Brief:** Closed box 0.4 x 0.4 x 0.8, w
-  0.05 (1,024 cells), oil 800 over water 1000, g 9.81, `mixture_density` by hand; each step `before = previous after -
-  g dt` on Z pieces, the boundary moved by dt times the mean vertical velocity of its crossed pieces, fields rebuilt.
-  Functional, dt 0.005: `FlatLayersAtRest_HydrostaticWithJump` (`p_low - p_high = g (1000 * 0.0125 + 800 * 0.0375)`),
-  `OilDropNoGravity_JumpIsTwoSigmaOverRadius` (0.03, R 8 w, 2 %), `LighterLayerStaysFlatForHundredSteps` (`1e-3 w`;
-  `max|u| <= 2e-5 w`), `BumpUnderLighterLayer_DoesNotGrow` (`0.2375 + 0.1 w cos(2 pi x / 0.4)`, 100 steps: at most
-  `1.05 * 0.1 w`), `BumpUnderHeavierLayer_Grows` (swapped: above `0.1 w`). Rejects: the jump reversed.
+- [ ] **Kind:** integration. **Review:** Opus: (1) does each step rebuild the fields from the moved boundary? **Needs:**
+  50. **Touches:** `tests/pressure/two_liquids_over_steps.test.cc`. **Brief:** Closed box 0.4 x 0.4 x 0.8, w 0.05 (1,024
+  cells), oil 800 over water 1000, g 9.81, `mixture_density` by hand; each step `before = previous after - g dt` on Z
+  pieces, the boundary moved by dt times the mean vertical velocity of its crossed pieces, fields rebuilt. Functional,
+  dt 0.005: `FlatLayersAtRest_HydrostaticWithJump` (`p_low - p_high = g (1000 * 0.0125 + 800 * 0.0375)`),
+  `OilDropNoGravity_JumpIsTwoSigmaOverRadius` (0.03, Task 28's drop, R 8 w, 2 %), `LighterLayerStaysFlatForHundredSteps`
+  (`1e-3 w`; `max|u| <= 2e-5 w`), `BumpUnderLighterLayer_DoesNotGrow` (`0.2375 + 0.1 w cos(2 pi x / 0.4)`, 100 steps: at
+  most `1.05 * 0.1 w`), `BumpUnderHeavierLayer_Grows` (swapped: above `0.1 w`). Rejects: the jump reversed.
 ### Task 52: Check repeat runs and list the GPU scene runs
 - [ ] **Kind:** device. **Review:** Opus: (1) does every `gpu` scene write its digest? **Needs:** 29, 31, 45, 49, 51.
   **Touches:** `tests/pressure/pressure_scenes_repeat.test.cc`, `tests/pressure/pressure_scenes_on_gpu.test.cc`.
@@ -689,12 +689,11 @@ The gate runs every `reference/**/*_test.py`.
   **Brief:** Lists by `BuildGroupsByDestination`; every-thread replay and `gpu` on Tasks 54 to 56 scenes (equations,
   ladder, solve; solve bounds; twice `_SameFields`); `no_gpu` `CoupledOnGpuWithoutAGpu_IsRunOnCallFailed`.
 ### Task 60: Run the coupled pressure pieces on the GPU
-- [ ] **Kind:** device. **Review:** Opus: (1) is each free solid's push sum per-group with no atomics? **Needs:**
-  58, 59. **Touches:** `solve_pieces_gpu.{h,cu}`,
-  `tests/pressure/coupled_pieces_steps_in_every_thread_order.test.cc`,
-  `tests/pressure/coupled_pieces_on_gpu.test.cc`. **Brief:** Material and free-solid buffers whole on the GPU.
-  `gpu`: rows `CoupledSolvePieces, OnGpu_EqualsCpu` (Task 55's column with Task 54's faces) and
-  `CoupledVelocityPieces, OnGpu_EqualsCpu` (Task 58's values).
+- [ ] **Kind:** device. **Review:** Opus: (1) is each free solid's push sum per-group with no atomics? **Needs:** 58,
+  59. **Touches:** `solve_pieces_gpu.{h,cu}`, `tests/pressure/coupled_pieces_steps_in_every_thread_order.test.cc`,
+  `tests/pressure/coupled_pieces_on_gpu.test.cc`. **Brief:** Material and free-solid buffers whole on the GPU. `gpu`:
+  rows `CoupledSolvePieces, OnGpu_EqualsCpu` (Task 55's column with Task 54's faces) and `CoupledVelocityPieces,
+  OnGpu_EqualsCpu` (Task 58's values).
 ### Task 61: Test liquid resting on and floating a light material
 - [ ] **Kind:** integration. **Review:** Opus: (1) recompute `x*` and `omega`; (2) does the lagged reference grow as
   stated? **Needs:** 56. **Touches:** `testing/pressure_scenes.{h,cc}`, `tests/pressure/snow_layer_scenes.test.cc`.
@@ -805,15 +804,15 @@ The gate runs every `reference/**/*_test.py`.
   72, 73. **Touches:** `air_pockets_cpu.cc`, `material_boundary_cpu.cc`,
   `tests/pressure/pockets_and_boundaries_in_batches.test.cc`. **Brief:** Design 5 F. Functional, one piece and loaded 3
   and 5 times `CountBlocksInLargestLayer`: rows `FindAirPockets, InBatches_...` (domain box 0.8 x 0.8 x 1.6, w 0.05, two
-  bubbles, one across a boundary, a vented column), `FindMaterialBoundaries, InBatches_SameEntries` (Task 28's oil drop
-  across a boundary). Rejects: labels not joined.
+  bubbles, one across a boundary, a vented column), `FindMaterialBoundaries, InBatches_SameEntries` (Task 28's uniform
+  drop grid; the drop, in block layers 2 to 5, crossed by a cut of each load). Rejects: labels not joined.
 ### Task 75: Build the pressure equations in batches
 - [ ] **Kind:** numerics. **Review:** Opus: (1) are indexes a prefix sum? (2) are 64 bisections 64 sweeps? **Needs:**
   36, 55, 74. **Touches:** `pressure_equations_cpu.cc`, `volume_correction_cpu.cc`, `pressure_buffers_access.h`,
   `tests/pressure/equations_in_batches.test.cc`. **Brief:** Design 5 F. Functional: rows `BuildPressureEquations,
-  InBatches_...` (the mixed-size scene on 8 layers, its solid in two batches, Task 54's faces, a blob over three
-  batches), `ComputeVolumeCorrectionRate, InBatches_...` (four batches), `BuildPressureEquations,
-  CancelBetweenBatches_IsCancelled` (a hook at the third load). Rejects: indexes counted per batch alone.
+  InBatches_...` (the mixed-size scene `({4, 4, 32}, 1)`, 8 layers; Task 54's faces; checked: the solid in two batches,
+  the blob in three at the 3x load), `ComputeVolumeCorrectionRate, InBatches_...` (four batches),
+  `BuildPressureEquations, CancelBetweenBatches_IsCancelled` (a hook at load 3). Rejects: indexes counted per batch.
 ### Task 76: Build and apply the pressure ladder in batches
 - [ ] **Kind:** numerics. **Review:** Opus: (1) is rung 1 independent of the cut? **Needs:** 42, 75. **Touches:**
   `pressure_ladder_{cpu.cc,steps.h}`, `tests/pressure/ladder_in_batches.test.cc`. **Brief:** Design 5 F, 18; alone the
@@ -827,8 +826,8 @@ The gate runs every `reference/**/*_test.py`.
   `testing/pressure_scenes.{h,cc}`, `tests/pressure/pressure_solve_in_batches.test.cc`. **Brief:** Design 5 F; the six
   steps of `<proc-solve-pressure-in-batches>`. Scenes gain `CompareBatchedWithOnePiece`: a scene solved in one piece and
   with `max_loaded_blocks` 3, 5 and 7 times `CountBlocksInLargestLayer`, checked against design 6's batched tolerances,
-  the three cuts `_SameFields`. Functional: rows `TwoCellFixturesInATallGrid_SameAsOnePiece` (Task 39's fixtures in
-  `BuildTallBoxGrid(RunOn::kCpu, 1, {4, 4, 32})`, `kSolid` elsewhere),
+  the three cuts `_SameFields`. Functional: rows `TwoCellFixturesInATallGrid_SameAsOnePiece` (Task 39's hand geometry,
+  rates and reference on two neighbouring cells of `BuildTallBoxGrid(RunOn::kCpu, 1, {4, 4, 32})`, the rest `kSolid`),
   `CancelBetweenBatches_ReturnsCancelledOutputsUntouched` (7th load), `FailureInOneBatch_PublishesNothing` (NaN in the
   last batch: `kNotFinite`, that cell), `SweepsPerIteration` (3; 4 with a sealed blob). Rejects: outputs per batch.
 ### Task 78: Run the pressure pieces and the coupled scenes in batches
@@ -846,10 +845,11 @@ The gate runs every `reference/**/*_test.py`.
   group partial. Device files on `BuildTallBoxGrid(run_on, 0.1, {8, 8, 64})`; `gpu`: `ApplySolveBatches,
   OnGpu_SameCutAsCpu`, `WriteBatchValues, OnGpu_LoadedEqualsWholeThroughTheMap`.
 ### Task 80: Build the pressure equations in batches on the GPU
-- [ ] **Kind:** device. **Review:** Opus: (1) is the batched GPU build `_SameFields` as one piece? **Needs:** 75, 79.
-  **Touches:** `{pressure_equations,air_pockets,volume_correction,material_boundary}_gpu.cu`,
+- [ ] **Kind:** device. **Review:** Opus: (1) is the batched GPU build `_SameFields` as one piece? **Needs:** 29, 75,
+  79. **Touches:** `{pressure_equations,air_pockets,volume_correction,material_boundary}_gpu.cu`,
   `tests/pressure/equations_in_batches_on_gpu.test.cc`. **Brief:** `gpu`: `BuildPressureEquations,
-  InBatchesOnGpu_SameFieldsAsOnePieceOnGpu`, `FindAirPockets, InBatchesOnGpu_SameFields` (Tasks 74, 75).
+  InBatchesOnGpu_SameFieldsAsOnePieceOnGpu`, `FindAirPockets, InBatchesOnGpu_SameFields` (Tasks 74, 75),
+  `FindMaterialBoundaries, InBatchesOnGpu_SameEntries` (Task 74's drop).
 ### Task 81: Test batched pressure solves against one piece
 - [ ] **Kind:** integration. **Review:** Opus: (1) are the three cuts `_SameFields`? (2) is each analytic expectation
   kept? **Needs:** 78. **Touches:** `tests/pressure/batched_scenes.test.cc`. **Brief:** Design "Batched against one
@@ -862,10 +862,10 @@ The gate runs every `reference/**/*_test.py`.
   entry raised to every function's frame? **Needs:** 47, 80, 81. **Touches:** `pressure_ladder_gpu.cu`,
   `pressure_solve_gpu.cu`, `solve_pieces_gpu.cu`, `pressure_memory_estimate.cc`, `pressure_solve.no_gpu.test.cc`,
   `tests/pressure/pressure_solve_in_batches_on_gpu.test.cc`. **Brief:** `gpu`: `SolvePressureInBatches,
-  OnGpu_WithinToleranceOfOnePieceOnGpu` (Task 81's scenes), `OnGpuTwice_SameFields`, `OnGpuTwoCuts_SameFields`,
-  `TwoMillionEquationsInBatches_Converges` (128^3, loaded a quarter: prints seconds and bytes per iteration); `no_gpu`
-  `BatchedLayoutOnGpuWithoutAGpu_IsRunOnCallFailed`. The stack entry of Task 47 becomes the largest frame of every
-  pressure GPU function, Tasks 59, 60, 79, 80 and this one included.
+  OnGpu_WithinToleranceOfOnePieceOnGpu` (Task 81's scenes and Task 78's two coupled rows), `OnGpuTwice_SameFields`,
+  `OnGpuTwoCuts_SameFields`, `TwoMillionEquationsInBatches_Converges` (128^3, loaded a quarter: prints seconds and bytes
+  per iteration); `no_gpu` `BatchedLayoutOnGpuWithoutAGpu_IsRunOnCallFailed`. The stack entry of Task 47 becomes the
+  largest frame of every pressure GPU function, Tasks 59, 60, 79, 80 and this one included.
 ### Task 83: Record pressure as compiled for the GPU and not run
 - [ ] **Kind:** mechanical. **Review:** Sonnet, scoped to: the reread files, `docs/gpu-runs.md`, the as-built list.
   **Needs:** all. **Touches:** those files, `docs/gpu-runs.md`, `tools/check_rules_allowed_names.txt` (if asked).

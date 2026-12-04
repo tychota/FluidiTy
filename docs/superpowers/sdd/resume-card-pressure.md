@@ -8,13 +8,12 @@ its last lines).
 
 - `rebuild`: pushed at 617d8bb1 (Ruling 8 comment fix; full gate PASS; CI run 47346784409 queued when read).
 - Pre-flight: `docs/superpowers/plans/2026-11-14-rebuild-05-pressure-preflight.md` (55 findings, "rewrite whole").
-- Owner decisions 1-10 settled on 2026-12-04; coordinator Rulings 11-24 from the as-built and rewrite reports.
-- Design 05 as built (planning bbd2ddef, then Ruling 11-20 edits in f1d61603). Plan rewritten whole (f1d61603):
-  84 tasks (0-83), 1,014 lines; Ruling 24: the first fix round brings it to <= 900 lines, and also fixes the
-  snow-layer x* in design 05 (Ruling 22) and the guided tolerance (Ruling 23).
-- Step 4: fresh Opus review against the 55 findings and the code (`plan-review.md` in the ledger folder) running.
-  Each fix round uses a fresh agent; then the plan summary goes to the owner, who gives the go for Task 1. No
-  pressure code before that go.
+- Owner decisions 1-10 settled on 2026-12-04; coordinator Rulings 11-26 from the as-built, rewrite and review reports.
+- Design 05 as built (planning bbd2ddef). Plan rewritten whole (f1d61603), 84 tasks (0-83). Review 1 (0/8/9) ->
+  fix 1 (d8823b53, 900 lines, heading = commit subject, one checkbox per task). Review 2 (0/3/8) -> fix 2 (failure key
+  per item kind `kPass<Items>`, the oil drop's own grids, sized mixed-size scene). Review 3 (fresh Opus, narrow) next.
+  Each fix round uses a fresh agent; then the plan summary goes to the owner, who gives the go for Task 1. No pressure
+  code before that go.
 
 ## Rulings of this module (details in the ledger)
 
@@ -31,7 +30,8 @@ run with solids. 10 plan rewritten whole + revisions file.
 base Tanh/Sinh/Cosh task; pressure_equation_types.h split; main values only from main's tests; was_solved loading
 is step/batches'; stale input = kWrongStageOrder; CountBlocksInLargestLayer in pressure scenes; step_try marks.
 21-24 (coordinator): rewrite's 16 decisions accepted; snow x* = -9.8100e-3 m; guided tolerance 1e-14 of the largest
-entry; plan <= 900 lines.
+entry; plan <= 900 lines. 25 failure key as transfer's ((pass << 56) | item, 56-bit item).
+26 direct-solve room m * m doubles per blob, m = unknowns after grounding.
 
 ## Owner items open
 

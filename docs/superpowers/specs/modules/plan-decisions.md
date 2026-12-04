@@ -2383,7 +2383,7 @@ std::expected<LiquidTotals, CellResizeFailure> ComputeLiquidTotals(
   `ComputeLaunchShape`, `kBuildLaunchBlocks` dropped for `ComputeLaunchSize`.
 - Pressure Task 12: `launch_size.h` deleted (base's `ComputeLaunchSize`); Task 28: `block_sums.h` CPU-only with
   `ComputeTotalOfBlocks(const Buffer<double>& block_partials, std::uint32_t block_count, SumBuffers& sum_buffers)`, the
-  per-block partial in shared `block_sum_steps.h`. Task 55: `solve_batches.cc` -> `solve_batches_cpu.cc`;
+  per-block partial in shared `block_sums_steps.h`. Task 55: `solve_batches.cc` -> `solve_batches_cpu.cc`;
   `SolveBatches` owns an `OrderBuffers`.
 - Batches Task 37: `double ComputeSumOverBlocks(const grid::CellBlockValues<double>& block_partial_sums, SumBuffers& sum_buffers);`
 - Working buffers members: `PressureBuffers`, `GasBuffers`, `ViscosityBuffers`, `CellResize` (both), `particles` storage

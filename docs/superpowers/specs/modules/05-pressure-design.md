@@ -1088,16 +1088,28 @@ std::expected<void, PressureFailure> ComputeGroupTotals(const Buffer<double>& gr
 inline constexpr std::uint64_t kNoFailureKey = ~std::uint64_t{0};
 inline constexpr std::uint64_t kInternalFaultFailureKey = kNoFailureKey - 1;
 inline constexpr std::uint64_t kFailureKeyItemLimit = std::uint64_t{1} << 56U;
+inline constexpr std::uint32_t kFailureKeyPassLimit = 255;  // Pass 255 could reach kInternalFaultFailureKey.
 struct PressureStatusRecord {    // 16 bytes, layout by static_assert. One per GPU call.
   std::uint64_t failure_key = kNoFailureKey;  // Smallest key offered (atomicMin).
   std::uint64_t count = 0;                    // The call's integer count (for example lengthened_distance_count).
 };
-std::uint64_t ToPressureFailureKey(std::uint32_t step, std::uint64_t place, std::uint32_t detail,
+std::uint64_t ToPressureFailureKey(std::uint32_t pass, std::uint64_t place, std::uint32_t detail,
                                    std::uint32_t details_per_place);
-//   (step << 56) | item, item = place * details_per_place + detail (Ruling 25, as transfer's ToTransferFailureKey);
-//   kInternalFaultFailureKey when detail >= details_per_place or item >= kFailureKeyItemLimit (checked without
-//   overflow). place: the cell place of a per-cell step, the face place of a per-face step; details_per_place 1
-//   unless a place has several items (the 18 curvature points of a cell).
+//   (pass << 56) | item, item = place * details_per_place + detail (Ruling 25, as transfer's ToTransferFailureKey);
+//   kInternalFaultFailureKey when pass >= kFailureKeyPassLimit, detail >= details_per_place or item >=
+//   kFailureKeyItemLimit (the product checked without overflow). place: the item's cell, corner or face place;
+//   details_per_place 1 unless a place has several items (the 18 curvature points of a cell).
+//   pass: a key number, never a design step label (no "1b", "3b"). Each <op>_steps.h names one constant
+//   kPass<Items> per item kind, as transfer's kPassCheckInput (transfer/particles_to_grid_steps.h), numbered from 1
+//   in the order the CPU half runs the kinds, each static_assert-ed below kFailureKeyPassLimit. Two item kinds of
+//   one call never share a number, and the item is unique within a kind, so no two items of one call share a key;
+//   the smallest key is the CPU half's first failure. An operation with one item kind has kPass<Items> = 1.
+//   distance_to_surface_steps.h (step 1 and the points of step 6): kPassCorners = 1 (corner place),
+//     kPassCentres = 2 (cell place), kPassCurvaturePoints = 3 (cell place, 18 details).
+//   liquid_surface_steps.h: kPassClipCells = 1 (steps 2, 3, 8; cell place), kPassClipFacePieces = 2 (steps 4, 5;
+//     face place), kPassCellEighths = 3 (step 3b; cell place), kPassFacePieceCentres = 4 (step 3b; face place),
+//     kPassCurvature = 5 (step 6; cell place).
+//   material_boundary_steps.h (step 1b): kPassCrossedPieces = 1 (face place).
 // label_propagation.h (shared), section 6 "label propagation"
 bool ApplySmallestLabel(std::uint32_t* labels, std::uint32_t item, const std::uint32_t* joined_items,
                         std::uint32_t joined_count);  // labels[item] = min with its joined items'; true if changed.
@@ -1791,8 +1803,8 @@ geometry stay whole on the run's processor; solver buffers go to CPU memory.
   recovered from the per-group sum of `g_c p_c`. A material face is stored with the rows of its two cells like a
   connection; its solved velocity is written by the batch whose range stores its face place (one contiguous run,
   the input being sorted by `face_piece_index`).
-- *Failures, cancel, outputs.* A sweep runs every batch and keeps the smallest failure key (step, cell, face
-  piece; an integer minimum), so the failure is the one-piece failure. `SolvedArrays` and `AirPocketArrays` are
+- *Failures, cancel, outputs.* A sweep runs every batch and keeps the smallest failure key (key number, place,
+  detail; an integer minimum), so the failure is the one-piece failure. `SolvedArrays` and `AirPocketArrays` are
   written only in the last write-back sweep after acceptance; on any failure the outputs keep their bytes.
 - *Iteration count and copies:* the one-piece count (same preconditioner except the direct-solve room); about
   250 B per cell streamed per sweep (16 kB per full block), 50 to 65 kB per block per iteration with the border;
@@ -1832,10 +1844,13 @@ namespace-scope array indexed at run time; a fixed-size member is a C array with
 `CellEighthGeometry::filled_volume_in_cell_eighth`, `GuidedInverseMass::values`); the corners of the six tetrahedra of
 step 3 and the offsets of the 18 curvature points come from `FLUIDITY_CPU_AND_GPU` functions (or a table local to the
 function), as transfer's `ComputeFillRadiusInCells`. **Failures on the GPU**, as transfer: each failing item offers a
-64-bit failure key `ToPressureFailureKey(step, place, detail, details_per_place)` = `(step << 56) | item` with a 56-bit
-item (Ruling 25), `kNoFailureKey = ~0`; an atomic minimum on a status record (`pressure_status_record.h`, shared, layout
-fixed by `static_assert`); then a second launch, in which the item whose key equals the minimum writes the
-`PressureFailure`; an item that does not fit 56 bits reports `kInternalFault`. GPU code reads a snapshot's arrays
+64-bit failure key `ToPressureFailureKey(pass, place, detail, details_per_place)` = `(pass << 56) | item` with a 56-bit
+item (Ruling 25), `kNoFailureKey = ~0`; `pass` is a key number of the operation's `_steps.h`, one `kPass<Items>` per
+item kind, numbered from 1 in the order the CPU half runs the kinds (corners, centres, curvature points are three),
+never a design step label, so no two items of one call share a key (section 3, `pressure_status_record.h`); an atomic minimum
+on a status record (`pressure_status_record.h`, shared, layout fixed by `static_assert`); then a second launch, in which
+the item whose key equals the minimum writes the `PressureFailure`; an item that does not fit 56 bits, or a pass at or
+above 255, reports `kInternalFault`. GPU code reads a snapshot's arrays
 through `GeometrySnapshotOnProcessor` (`geometry_types.h`), never through grid value types.
 
 **CPU.** Plain loops over cells, then face pieces, of the block range; each destination value is written by
@@ -1877,8 +1892,8 @@ per group sums its block partials (A15); material lists and each blob's connecti
 `BuildGroupsByDestination`, each cell gathers (A18); vector updates; velocity correction per
 face piece; volume error per cell from its face pieces in fixed order. The step sizes `rz/dq` are computed and
 kept on the device; after convergence, failure or cancel every function returns at once on the finished flag. The
-first failure is the one with the smallest key: the smallest step number, then the smallest item of that step
-(cell or face place, then detail; an integer minimum, exact).
+first failure is the one with the smallest key: the smallest key number (`kPass<Items>`, the CPU half's order of item
+kinds), then the smallest item of that kind (cell, corner or face place, then detail; an integer minimum, exact).
 
 **Returned to the CPU:** the progress record every `iterations_per_progress_read` iterations; at the end
 `FlowImbalanceReport`, the `PressureBlob` and `AirPocket` lists and the snapshot's two scalars. Fields are read
@@ -1987,7 +2002,7 @@ Analytic and conservation, CPU (label `cpu`), each on uniform cells and on two s
 | `SolvePressure, HingedBodyInLiquid_KeepsThePivot` (NEW, A59; guided group, Ruling 9) | Same domain box; box 0.1 m of 2000 kg/m3, hinge axis `(0, 1, 0)` through a point 0.1 m above its centre, start velocity 0, gravity plus an off-centre push (box tilted 10°) | pivot velocity `V + Omega x (p - o)` `<= 1e-12 (|V| + |Omega| 0.1)`; `Omega_x = Omega_z = 0` exactly | as stated |
 | `SolvePressure, AxisAlignedGuides_Unchanged` (NEW, A59; guided group, Ruling 9) | The symmetric-equations scene's free solid and the coupled free-solid scene, six axis columns | pressure and velocity after equal the reference built with `M⁻¹` directly | `1e-12` relative |
 | Ladder as preconditioner (NEW, A5) | `BuildPressureLadder` with a random `connection_scale` in `[0.1, 1]` | `ApplyPressureLadder` is symmetric (`x.L y = y.L x`) and positive on each blob; with scale 1 it equals the ladder `SolvePressure` builds | `1e-12` relative |
-| `BuildPressureLadder, FirstRungMembersShareOneBlock` (NEW, A15) | 100 random three-level grids, two blobs each | every rung-1 coarse cell's members lie in one block; rung-1 order is (block, blob, merged id) | exact |
+| `BuildPressureLadder, FirstRungMembersShareOneBlock` (NEW, A15) | The first 100 of `BuildShuffledRandomGrids()` (four size levels in a 3 x 3 x 3 box of 1 m cells), two blobs each: liquid in cells whose centre has `x < 1` or `x > 2` m, air between | every rung-1 coarse cell's members lie in one block; rung-1 order is (block, blob, merged id) | exact |
 | `BuildPressureLadder, BlobOfTwentyEquations_PassesOneToOneIntoRungOne` (NEW, A15) | A 20-cell drop beside a big body of water | 20 rung-1 cells with one member each; the drop is terminal at rung 1 | exact |
 | `BuildPressureLadder, DirectSolveRoomFull_LaterBlobsWithoutDirectSolve` (NEW, A15) | Three 10-cell drops, room 250 values | a drop touches air, so it keeps its 10 unknowns and takes `10 * 10 = 100` values (Ruling 26): the first two (ascending first cell) get factors (`100 + 100 <= 250 < 300`), the third is counted in `blobs_without_direct_solve` | exact |
 | `SolvePressure, FreeSolidRankOne_DqEqualsDirectProduct` (NEW, A15) | The symmetric-equations scene with its free solid, 10 random `d` | `dq` from the shared arithmetic equals `d . (A d)` summed directly | `1e-12` relative |
@@ -2491,7 +2506,8 @@ Decisions taken after this design was first written (recorded in the pressure pl
     `OpenSeaWaveAtPoint` (no "sample" in a name). (22) Snow layer: `x* = -(A p_1 + m_s g) / k = -9.8100e-3 m`,
     computed by the test. (23) `ComputeGuidedInverseMass` is tested to `1e-14` of each block's largest entry. (24) The
     plan stays within 500 to 900 lines. (25) The GPU failure key is transfer's: `(step << 56) | item`, `item = place *
-    details_per_place + detail` in 56 bits, `kInternalFault` only when the item does not fit. (26) A terminal blob
+    details_per_place + detail` in 56 bits, `kInternalFault` only when the item does not fit (after review 2, the
+    first field is a `kPass<Items>` key number per item kind, below 255, section 3). (26) A terminal blob
     takes `m * m` doubles of direct-solve room, `m` its unknowns after grounding (a sealed blob drops its grounded
     cell; a blob touching air keeps all).
 
