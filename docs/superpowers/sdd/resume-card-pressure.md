@@ -12,7 +12,11 @@ its last lines).
 - Design 05 as built (planning bbd2ddef). Plan rewritten whole (f1d61603): 84 tasks (0-83), 900 lines, heading =
   commit subject, one checkbox per task. Reviews (fresh Opus each): 1 0/8/9, 2 0/3/8, 3 0/1/3, 4 APPROVED 0/0/3; fix
   rounds 1-2 Opus, 3 Sonnet, review 4's three Minors fixed by the coordinator. Plan approved by review.
-- NEXT: the owner reads the plan summary and gives the go for Task 1. No pressure code before that go.
+- EXECUTING (owner's go, 2026-12-04). Tasks 0-4 complete on rebuild (93ffdb19 .. 72134932, local, not pushed).
+  Task 5 in progress. The ledger's "Tasks" part is the progress record; parked Minors are listed there.
+- Machine: colima VM 4 CPUs / 8 GB on 18 GB; one CUDA gate at a time (Ruling 27); gate in FluidiTy-rebuild (warm).
+  Swapping made a cold build take 4.5 h: ask the owner to quit Activity Monitor and heavy apps. Finished agents
+  may leave sleep loops: TaskStop them after their hand-back.
 
 ## Rulings of this module (details in the ledger)
 
