@@ -1,0 +1,41 @@
+docs/glossary.md
+  s_692660330c23af::t_bd465b0fb96136 232-234
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_29ceeb9f45f836 3-5,8,20-27
+src/fluidity/pressure/geometry_clip_math.h
+  s_692660330c23af::t_725b48339245bd 1-253
+src/fluidity/pressure/geometry_clip_math.shared.gpu_compile.test.cu
+  s_692660330c23af::t_5a7d8af06bcbfe 1-37
+src/fluidity/pressure/geometry_clip_math.test.cc
+  s_692660330c23af::t_2c9665e6ff1314 1-132
+src/fluidity/pressure/geometry_snapshot.h
+  s_692660330c23af::t_fe6bde77cc54b7 1-51
+src/fluidity/pressure/geometry_types.h
+  s_692660330c23af::t_403887164b7e8e 1-90
+src/fluidity/pressure/geometry_types.test.cc
+  s_692660330c23af::t_8293c865803f0b 1-32
+src/fluidity/pressure/viscosity_geometry.h
+  s_692660330c23af::t_35d54a2c618e5c 1-42
+src/fluidity/pressure/viscosity_geometry.test.cc
+  s_692660330c23af::t_1e53f2b4607bee 1-26
+tests/pressure/CMakeLists.txt
+  s_692660330c23af::t_79c5619fdecda2 2-13
+tests/pressure/blocked_corner_areas_on_random_corners.test.cc
+  s_692660330c23af::t_d8908f0ed6f171 1-90
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "52fd2fda3e4e2795b63c7ff71b7c33b361267efc",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
