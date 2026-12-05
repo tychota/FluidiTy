@@ -99,8 +99,9 @@ class ReadyOpenSea {
 //   low_corner below high_corner on every axis; open_sea_side and outlet_side different.
 // Returns: the ReadyOpenSea.
 // Fails: kBadInput when a number is not finite or out of range, a side is repeated, or the wave's second harmonic
-//   is above kMaxSecondHarmonicRatio (magnitude = the ratio, limit = kMaxSecondHarmonicRatio). kNotFinite when the
-//   wave number or a coefficient is not finite (a period or depth beyond the range of the formulas).
+//   is above kMaxSecondHarmonicRatio (magnitude = the ratio, limit = kMaxSecondHarmonicRatio). kNotFinite when q
+//   is outside the normal range of doubles, or the wave number or the harmonic ratio is not finite (a period or
+//   depth beyond the range of the formulas).
 // Example: a wave of height 0.1 m and period 1.2 s in water 0.5 m deep gives wave number 3.07 1/m.
 std::expected<ReadyOpenSea, PressureFailure> BuildOpenSea(const OpenSeaSettings& settings, double gravity);
 

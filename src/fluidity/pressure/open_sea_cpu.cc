@@ -67,6 +67,7 @@ std::expected<ReadyOpenSea, PressureFailure> BuildOpenSea(const OpenSeaSettings&
     return std::unexpected(MakeFailure(PressureError::kNotFinite));
   }
   const double harmonic_ratio = ComputeSecondHarmonicRatio(wave_number, wave.water_depth, wave.wave_height);
+  // The ratio is not finite when the wave number or the depth is far outside the formulas.
   if (!math::IsFinite(harmonic_ratio)) {
     return std::unexpected(MakeFailure(PressureError::kNotFinite));
   }
@@ -86,7 +87,7 @@ std::expected<ReadyOpenSea, PressureFailure> BuildOpenSea(const OpenSeaSettings&
       .wave_height = wave.wave_height,
       .wave_number = wave_number,
       .angular_frequency = angular_frequency,
-      .phase_at_origin = wave.phase_at_origin,
+      .phase_at_origin = std::remainder(wave.phase_at_origin, kFullTurn),
       .travel_direction = ready_settings.wave.travel_direction,
   };
   return ReadyOpenSea(ready_settings, stokes_wave);

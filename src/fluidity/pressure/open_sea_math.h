@@ -7,10 +7,11 @@
 // Idea: a regular wave in water of finite depth travels at a speed that depends on its period and the depth. Its
 //   angular frequency omega obeys omega^2 = g k tanh(k depth), which fixes the wave number k. With x = k depth and
 //   q = omega^2 depth / g this reads x tanh x = q. The left side starts at 0 and only grows, and it stays below x and
-//   below x^2, so the root is at least q and at least sqrt(q). The upper end q + 2 sqrt(q) of the interval is above
-//   the root for every q (the test checks it over 12 decades of q): for small q the root is near sqrt(q) (shallow
-//   water) and for large q it is near q (deep water). 64 bisections of [0, q + 2 sqrt(q)] give the root. The
-//   deep-water k = omega^2 / g is wrong at the depth of a scene: use the root of this relation.
+//   below x^2, so the root is at least q and at least sqrt(q). The upper end u = q + 2 sqrt(q) of the interval is
+//   above the root for every q: tanh x >= x / (1 + x) for x >= 0, so u tanh u >= u^2 / (1 + u), and
+//   u^2 - q (1 + u) = 2 q sqrt(q) + 3 q > 0 gives u tanh u > q. For small q the root is near sqrt(q) (shallow
+//   water) and for large q it is near q (deep water). 64 bisections of [0, u] give the root. The deep-water
+//   k = omega^2 / g is wrong at the depth of a scene: use the root of this relation.
 //   The wave is a second-order Stokes wave. Its first harmonic has the surface height (H / 2) cos(phase) and the
 //   horizontal velocity (H / 2) omega cosh(k (z + depth)) / sinh(k depth) cos(phase), with z the height above the
 //   still water. The second harmonic and a return current are added so that no net water flows with the wave.
@@ -57,7 +58,7 @@ struct StokesWave {
   double wave_height;  // m, crest to trough of the first harmonic, not negative.
   double wave_number;  // 1/m, positive. The root of the dispersion relation for the period and depth.
   double angular_frequency;  // rad/s, positive, 2 pi / wave_period.
-  double phase_at_origin;  // rad, the phase at the world origin at time 0.
+  double phase_at_origin;  // rad, the phase at the world origin at time 0. BuildOpenSea reduces it to [-pi, pi].
   Vec3 travel_direction;  // No unit, a horizontal unit vector (z = 0), world.
 };
 
@@ -66,10 +67,10 @@ struct StokesWave {
 // [0, q + 2 sqrt(q)], and divides by the depth.
 // Requires: wave_period (s), water_depth (m) and gravity (m/s2) are finite and positive, and q is finite and
 //   positive.
-// Returns: k in 1/m. The remaining error is below (q + 2 sqrt(q)) / 2^64 in x, far below the rounding of x.
-// Example: wave_period 1.2 s, water_depth 0.5 m, gravity 9.81 m/s2 gives q = 1.397, x = 1.534, k = 3.07 1/m. Deep water
-// would
-//   give k = omega^2 / g = 2.79 1/m instead, which is wrong at this depth.
+// Returns: k in 1/m. In doubles the bracket stops shrinking at one ulp of x, so x is off by about one ulp of x plus
+//   the effect of the rounding of Tanh.
+// Example: wave_period 1.2 s, water_depth 0.5 m, gravity 9.81 m/s2 gives q = 1.397, x = 1.534, k = 3.07 1/m. Deep
+//   water would give k = omega^2 / g = 2.79 1/m instead, which is wrong at this depth.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 // clang-tidy: the period, the depth and the gravity are three quantities of different units, and the names say which is
 // which.
@@ -137,15 +138,15 @@ ComputeRelaxationWeight(double zone_position, double pull_rate, double step_dura
 // Computes the surface height and the water velocity of a second-order wave in finite depth, with its return
 // current, at a point and a time. The height is still_water_height + A cos(phase) + A r cos(2 phase), with
 // A = wave_height / 2 and r the ratio of ComputeSecondHarmonicRatio. The velocity points along travel_direction,
-// plus a vertical part. Points above the surface or below the bed take the velocity at the surface or the bed.
-// A wave of height 0 gives the still water height and zero velocity.
-// Requires: every field of `wave` finite, depth, wave number and angular frequency positive, wave_height not
+// plus a vertical part. Points above the still water height or below the bed take the velocity at the still water
+// height or the bed. A wave of height 0 gives the still water height and zero velocity. Requires: every field of `wave`
+// finite, depth, wave number and angular frequency positive, wave_height not
 //   negative, travel_direction a horizontal unit vector. position (m, world) and time (s) are finite.
 // Returns: the height in m, world Z, and the velocity in m/s, world. A huge position or time can overflow the
 //   phase to a non-finite result; the caller checks.
 // Precision: the plain phase k (d . position) - omega time + phase_at_origin is not reduced to one turn; its
-//   rounding grows with the size of the position and the time, and Cos and Sin differ in the last bits between the
-//   CPU and the GPU.
+//   rounding grows with the size of the position and the time (BuildOpenSea reduces phase_at_origin once, exactly),
+//   and Cos and Sin differ in the last bits between the CPU and the GPU.
 // Example: wave_height 1e-6 m, depth 0.5 m, still_water_height 0.5 m at phase 0 gives a surface height of
 //   0.5 + 0.5e-6 m.
 FLUIDITY_CPU_AND_GPU inline OpenSeaWaveAtPoint ComputeStokesWave(const StokesWave& wave, Vec3 position, double time) {

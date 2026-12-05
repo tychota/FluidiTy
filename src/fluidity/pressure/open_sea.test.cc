@@ -20,10 +20,10 @@ namespace {
 constexpr double kGravity = 9.81;  // m/s2
 constexpr double kFullTurn = 2 * std::numbers::pi;  // rad
 
-// The root of x tanh x = q by plain bisection in [0, 1e3], with the library tanh: no bracket of the code under test.
+// The root of x tanh x = q by plain bisection in [0, 1e4], with the library tanh: no bracket of the code under test.
 double FindDispersionRoot(double dispersion_target) {
   double lower_phase = 0;
-  double upper_phase = 1e3;
+  double upper_phase = 1e4;
   for (int bisection = 0; bisection < 200; ++bisection) {
     const double middle_phase = 0.5 * (lower_phase + upper_phase);
     if (middle_phase * std::tanh(middle_phase) < dispersion_target) {
@@ -119,9 +119,9 @@ TEST(ComputeOpenSeaWave, SmallHeight_IsFirstOrderWave) {
   // about 0.14 rad at x = 0.5 m, a change of 7e-8 m in the surface height.
   const double angular_frequency = kFullTurn / 1.2;  // rad/s
   const double wave_number = FindDispersionRoot(angular_frequency * angular_frequency * 0.5 / kGravity) / 0.5;  // 1/m
-  // The second harmonic and the return current are about 5.5e-13 m and 1.4e-12 m/s here, far above 1e-9 of the
-  // amplitude (5e-16), so a tolerance of that size would fail the correct wave. The tolerance is 1e-11 absolute: 7
-  // times the larger second order term, yet 7e3 times below the shift of the deep-water k.
+  // The second-order terms reach 2.2e-12 here (second harmonic 5.5e-13 m, return current 1.4e-12 m/s, second
+  // harmonic velocity up to 1.4e-12 m/s); 1e-11 is 4.6 times that and 1e3 times below the smallest miss of the
+  // deep-water k (1.1e-8). It is 2e-5 of the amplitude (5e-7 m).
   const double tolerance = 1e-11;
   const std::array<Vec3, 4> positions = {
       Vec3{.x = 0, .y = 0, .z = 0.5},

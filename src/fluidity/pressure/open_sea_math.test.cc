@@ -13,10 +13,10 @@ namespace {
 constexpr double kGravity = 9.81;  // m/s2
 constexpr double kFullTurn = 2 * std::numbers::pi;  // rad
 
-// The root of x tanh x = q by plain bisection in [0, 1e3], with the library tanh: no bracket of the code under test.
+// The root of x tanh x = q by plain bisection in [0, 1e4], with the library tanh: no bracket of the code under test.
 double FindDispersionRoot(double dispersion_target) {
   double lower_phase = 0;
-  double upper_phase = 1e3;
+  double upper_phase = 1e4;
   for (int bisection = 0; bisection < 200; ++bisection) {
     const double middle_phase = 0.5 * (lower_phase + upper_phase);
     if (middle_phase * std::tanh(middle_phase) < dispersion_target) {
@@ -63,10 +63,10 @@ TEST(ComputeWaveNumber, ExtremeDepths_MatchTheirLimits) {
 }
 
 TEST(ComputeWaveNumber, ManyDispersionTargets_MatchAWiderBisection) {
-  // q from 1e-6 to 1e3 in 36 steps of a factor 1.47: the result matches a bisection that starts from the wider
-  // interval [0, 1e3]. A root outside [0, q + 2 sqrt(q)] would show as a difference.
+  // q from 1e-6 to 1e3 in 36 steps of a factor 10^0.25: the result matches a bisection that starts from the wider
+  // interval [0, 1e4]. A root outside [0, q + 2 sqrt(q)] would show as a difference.
   for (int step = 0; step <= 36; ++step) {
-    const double dispersion_target = 1e-6 * std::pow(1.47, step);
+    const double dispersion_target = 1e-6 * std::pow(10.0, 0.25 * step);
     // omega = 2 pi / period with period 1 s and the depth chosen so that q = omega^2 depth / g.
     const double water_depth = dispersion_target * kGravity / (kFullTurn * kFullTurn);
     const double wave_number = ComputeWaveNumber(1.0, water_depth, kGravity);
@@ -140,6 +140,50 @@ TEST(ComputeStokesWave, SteepWave_FollowsSecondOrderTheory) {
       -amplitude * amplitude * wave.angular_frequency / (2 * wave.water_depth * depth_tanh);
   EXPECT_NEAR(mean_bed_velocity, expected_return_current, 1e-12);
   EXPECT_LT(expected_return_current, -1e-3);
+}
+
+// The second-order velocity (m/s) along x and z of the test wave at x = -0.3 / k, written with cosh and sinh. The
+// phase there is -omega time, because phase_at_origin is 0.3. The bed is at height 0.
+struct SecondOrderVelocity {
+  double horizontal;
+  double vertical;
+};
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: the height (m) and the time (s) have different units, and the names say which is which.
+SecondOrderVelocity ComputeSecondOrderVelocity(const StokesWave& wave, double height_above_bed, double time) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  const double amplitude = 0.5 * wave.wave_height;  // m
+  const double wave_number = wave.wave_number;  // 1/m
+  const double angular_frequency = wave.angular_frequency;  // rad/s
+  const double depth_sinh = std::sinh(wave_number * wave.water_depth);
+  const double depth_tanh = std::tanh(wave_number * wave.water_depth);
+  const double return_current = -amplitude * amplitude * angular_frequency / (2 * wave.water_depth * depth_tanh);
+  const double second_order_scale = 0.75 * amplitude * amplitude * angular_frequency * wave_number
+      / (depth_sinh * depth_sinh * depth_sinh * depth_sinh);
+  const double phase = -angular_frequency * time;  // rad
+  const double bed_phase = wave_number * height_above_bed;  // rad
+  return {
+      .horizontal = return_current + amplitude * angular_frequency * std::cosh(bed_phase) / depth_sinh * std::cos(phase)
+          + second_order_scale * std::cosh(2 * bed_phase) * std::cos(2 * phase),
+      .vertical = amplitude * angular_frequency * std::sinh(bed_phase) / depth_sinh * std::sin(phase)
+          + second_order_scale * std::sinh(2 * bed_phase) * std::sin(2 * phase),
+  };
+}
+
+TEST(ComputeStokesWave, SteepWave_VelocityFollowsSecondOrderTheory) {
+  const StokesWave wave = BuildTestWave(0.1, {.x = 1, .y = 0, .z = 0});
+  // Two phases (time 0 and 0.2 s) and three heights above the bed: the second harmonic is 5 percent of the first
+  // there, so a wrong factor, power or sign shows far above 1e-12 m/s.
+  for (const double time : {0.0, 0.2}) {
+    for (const double height_above_bed : {0.0, 0.25, 0.5}) {  // m
+      const SecondOrderVelocity expected = ComputeSecondOrderVelocity(wave, height_above_bed, time);
+      const OpenSeaWaveAtPoint at_point =
+          ComputeStokesWave(wave, {.x = -0.3 / wave.wave_number, .y = 0, .z = height_above_bed}, time);
+      EXPECT_NEAR(at_point.velocity.x, expected.horizontal, 1e-12);
+      EXPECT_NEAR(at_point.velocity.z, expected.vertical, 1e-12);
+    }
+  }
 }
 
 TEST(ComputeStokesWave, PointsOutsideTheWater_TakeTheEdgeVelocity) {
