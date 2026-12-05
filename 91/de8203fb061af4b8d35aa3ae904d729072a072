@@ -1,0 +1,29 @@
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_6f521bc3bab4f3 3-4,19,72-77
+src/fluidity/pressure/block_sums.h
+  s_692660330c23af::t_0550c42e25d4df 1-90
+src/fluidity/pressure/block_sums.shared.gpu_compile.test.cu
+  s_692660330c23af::t_b05fa09facc786 1-34
+src/fluidity/pressure/block_sums.test.cc
+  s_692660330c23af::t_b8b9aebd467bd1 1-150
+src/fluidity/pressure/block_sums_cpu.cc
+  s_692660330c23af::t_2a722967fb11da 1-90
+src/fluidity/pressure/block_sums_steps.h
+  s_692660330c23af::t_6c687a58942577 1-76
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "91de8203fb061af4b8d35aa3ae904d729072a072",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
