@@ -150,6 +150,7 @@ fluidity_add_test_library(
   fluidity_pressure_test_support
   SOURCES
   testing/corner_places_reference.cc
+  testing/curvature_cells_reference.cc
   testing/open_sea_relaxation_scenes.cc
   testing/pressure_scenes.cc
   LINKS
@@ -163,6 +164,12 @@ fluidity_add_test(
 fluidity_add_test(
   pressure_corner_places_reference_test
   SOURCES testing/corner_places_reference.test.cc
+  LABEL cpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_curvature_cells_reference_test
+  SOURCES testing/curvature_cells_reference.test.cc
   LABEL cpu
   LINKS fluidity_pressure_test_support
 )
