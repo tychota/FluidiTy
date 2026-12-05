@@ -30,7 +30,7 @@ constexpr double kCellWidth = 1e-3;  // m, the cells of the sphere scene.
 constexpr double kSphereRadius = 8 * kCellWidth;  // m.
 constexpr double kSurfaceTension = 0.0728;  // N/m, water against air.
 constexpr double kWaterDensity = 1000.0;  // kg/m3.
-constexpr double kCurvatureTolerance = 0.02;  // Relative, at 8 cell widths.
+constexpr double kCurvatureTolerance = 0.01;  // Relative, at 8 cell widths: the worst of the scene is 0.46 %.
 constexpr double kLimitTolerance = 1e-4;  // Relative: the limit is a closed formula.
 constexpr double kStepDuration = 1e-4;  // s, shorter than every limit of these scenes.
 constexpr std::uint64_t kStepTry = 5;
@@ -48,6 +48,11 @@ double ComputeDistanceToSphere(Vec3 position, const void* /*context*/) {
   const double dy = position.y - centre.y;
   const double dz = position.z - centre.z;
   return std::sqrt((dx * dx) + (dy * dy) + (dz * dz)) - kSphereRadius;
+}
+
+// Liquid fills the box [-0.2, 0.2]^3 m exactly: the distance is the largest absolute coordinate minus 0.2 m.
+double ComputeDistanceToBox(Vec3 position, const void* /*context*/) {
+  return std::max({std::abs(position.x), std::abs(position.y), std::abs(position.z)}) - 0.2;
 }
 
 // Liquid below the plane z = 10 m, far above the grid: every cell is liquid, and only the cells at the grid edge touch
@@ -143,8 +148,9 @@ bool ComputeIsSurfaceCellOfSphere(Vec3 centre) {
 }
 
 // Checks the curvature of the cell at `place`: for a surface cell of the reference, near that of the sphere through its
-// centre, 2 / (R + centre distance): the centre lies up to 0.87 w inside the surface, so that is up to 14 % above
-// 2 / R = 250 1/m, which stays a lower bound; for any other cell, 0. Returns whether the cell is a surface cell.
+// centre, 2 / (R + centre distance): the centre lies up to 1 w inside the surface (a point at 1 w is outside), so that
+// is up to 14 % above 2 / R = 250 1/m (13.3 % in this scene), which stays a lower bound; for any other cell, 0. Returns
+// whether the cell is a surface cell.
 bool CheckCurvatureOfCell(const grid::GridTables& tables, const GeometrySnapshot& snapshot, std::uint32_t place) {
   const grid::CellPlaceIndex cell = {.value = place};
   const double surface_curvature = snapshot.cells->data()[place].surface_curvature;
@@ -225,6 +231,24 @@ TEST(FindLiquidSurface, StepLimit_IsSmallestOverSurfaceCells) {
   ASSERT_TRUE(run->snapshot.has_value());
   const double big_cell_limit = 1.0455 * std::pow(2.0, 1.5);
   EXPECT_NEAR(run->snapshot->surface_tension_step_limit, big_cell_limit, kLimitTolerance * big_cell_limit);
+}
+
+TEST(FindLiquidSurface, SurfaceCellsOfTheSmallSizeLevel_StepLimitUsesTheirOwnWidth) {
+  // The liquid fills the split box exactly: its 4 x 4 x 4 cells of 0.1 m are liquid and the 56 outer ones touch the air
+  // of the big cells around them, so every surface cell is small and the limit is 1.0455 s. A base width of 0.2 m for
+  // every cell would give 2.957 s.
+  auto test_grid = BuildTwoLevelGrid(
+      RunOn::kCpu,
+      {.x = -0.4, .y = -0.4, .z = -0.4},
+      0.1,
+      {.x = 4, .y = 4, .z = 4},
+      {.low_corner = {.x = -0.2, .y = -0.2, .z = -0.2}, .high_corner = {.x = 0.2, .y = 0.2, .z = 0.2}}
+  );
+  ASSERT_TRUE(test_grid.has_value());
+  const std::unique_ptr<SurfaceRun> run = BuildSurfaceRun(std::move(*test_grid), ComputeDistanceToBox, kSurfaceTension);
+  ASSERT_NE(run, nullptr);
+  ASSERT_TRUE(run->snapshot.has_value());
+  EXPECT_NEAR(run->snapshot->surface_tension_step_limit, 1.0455, kLimitTolerance * 1.0455);
 }
 
 }  // namespace

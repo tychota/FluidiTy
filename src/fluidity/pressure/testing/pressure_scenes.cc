@@ -558,6 +558,8 @@ SurfaceDistances SurfaceArrays::distances() const {
       .around_surface_cells = std::span<const DistancesAtCurvaturePoints>(stored->around_surface_cells),
       .grid_version = stored->at_corners.grid_version(),
       .block_count = stored->at_corners.block_count(),
+      .material_index = kAllLiquidMaterials,
+      .has_curvature_points = stored->has_curvature_points,
   };
 }
 
@@ -614,11 +616,13 @@ std::expected<SurfaceArrays, grid::GridFailure> BuildSurfaceFromFunction(
           .at_corners = std::move(*at_corners),
           .at_centers = std::move(*at_centers),
           .around_surface_cells = {},
+          .has_curvature_points = false,
       }),
   };
   if (!(surface_tension_max > 0.0)) {
     return arrays;
   }
+  arrays.stored->has_curvature_points = true;
 
   // Step 3: the curvature cells, by the rule of distance_to_surface_steps.h over the whole grid as the range, and the
   // 18 points of each. The range is the whole grid, so the rule reads only centre distances written in step 2.

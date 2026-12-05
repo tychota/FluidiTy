@@ -452,9 +452,19 @@ TEST(ComputeDistanceToSurface, SurfaceTensionZero_HasNoCurvaturePoints) {
 
   ASSERT_TRUE(without_tension.has_value());
   EXPECT_TRUE(without_tension->around_surface_cells.empty());
+  EXPECT_FALSE(without_tension->has_curvature_points);
+  EXPECT_EQ(without_tension->material_index, kAllLiquidMaterials);
   inputs.surface_tension_max = kWaterSurfaceTension;
   const auto with_tension = ComputeDistanceToSurface(inputs, *scene->held.buffers);
   ASSERT_TRUE(with_tension.has_value());
+  EXPECT_TRUE(with_tension->has_curvature_points);
+  inputs.material_index = 0;
+  const auto one_material = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+  ASSERT_TRUE(one_material.has_value());
+  EXPECT_EQ(one_material->material_index, 0U);
+  EXPECT_TRUE(one_material->has_curvature_points);
+  inputs.material_index = kAllLiquidMaterials;
+  ASSERT_TRUE(ComputeDistanceToSurface(inputs, *scene->held.buffers).has_value());
   // The liquid is the 4 layers of cells below 0.2 m, 8 x 8 each: the cells of the bottom and top layers touch the grid
   // edge or air, the cells of the two layers between them do so only at the 28 cells beside a side of the box.
   // 64 + 64 + 28 + 28 = 184.

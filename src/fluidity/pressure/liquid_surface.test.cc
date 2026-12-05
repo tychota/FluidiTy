@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <numbers>
+#include <span>
 #include <utility>
 
 #include "fluidity/base/axis.h"
@@ -25,6 +27,7 @@
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
@@ -69,7 +72,8 @@ double ComputeDistanceToPlateOnFace(Vec3 position, const void* /*context*/) {
 }
 
 // Open only within 0.02 m of the point (-0.1, -0.1, 0.2) m, and solid everywhere else: that point is a corner of the
-// small cells of the scenes with two cell sizes and the middle of an edge of the big cell above, not a corner of it.
+// small cells of the scenes with two cell sizes and the centre of the bottom face of the big cell above, not a corner
+// of it.
 double ComputeDistanceToOpenSpotAtHangingCorner(Vec3 position, const void* /*context*/) {
   const double dx = position.x + 0.1;
   const double dy = position.y + 0.1;
@@ -525,10 +529,10 @@ TEST(FindLiquidSurface, LiquidBesideAPlateOnAFace_IsLiquidToSolidWithOpenAreaZer
 
 TEST(FindLiquidSurface, SolidBigCellBesideAnOpenCorner_IsLiquidToSolid) {
   // Cells of 0.1 m in the box [-0.2, 0.2) m on each axis, cells of 0.2 m around it. The solid fills everything but a
-  // ball of 0.02 m around (-0.1, -0.1, 0.2), a corner of four small cells and only the middle of an edge of the big
-  // cell above, whose 8 own corners are all inside the solid: that big cell is kSolid. The small cell {-0.15, -0.15,
-  // 0.15} below the piece at z = 0.2 m has the open corner, so the piece has open area above 0 and still ends at a
-  // solid, because the cell across it is kSolid.
+  // ball of 0.02 m around (-0.1, -0.1, 0.2), a corner of four small cells and only the centre of the bottom face of
+  // the big cell above, whose 8 own corners are all inside the solid: that big cell is kSolid. The small cell {-0.15,
+  // -0.15, 0.15} below the piece at z = 0.2 m has the open corner, so the piece has open area above 0 and still ends at
+  // a solid, because the cell across it is kSolid.
   auto test_grid = BuildTwoLevelGrid(
       RunOn::kCpu,
       {.x = -0.4, .y = -0.4, .z = -0.4},
@@ -743,6 +747,89 @@ TEST(FindLiquidSurface, StepShorterThanLimit_SnapshotCarriesTheLimit) {
   ASSERT_TRUE(snapshot.has_value());
   EXPECT_NEAR(snapshot->surface_tension_step_limit, 1.0455, 1.0455e-4);
   EXPECT_EQ(ToGeometryMark(*scene), kStepTry);
+}
+
+TEST(FindLiquidSurface, DistancesMadeWithoutCurvaturePoints_AreBadInput) {
+  // The distances are made at sigma 0 (no curvature cells), then the call asks for sigma 0.0728: the first surface
+  // cell, {0, 0, 0} at the grid edge, would have no record.
+  double height = 0.2;
+  const std::unique_ptr<Scene> scene = BuildBoxScene({
+      .distance_to_surface = ComputeDistanceToHorizontalPlane,
+      .surface_context = &height,
+      .surface_tension_max = 0.0,
+  });
+  ASSERT_NE(scene, nullptr);
+  scene->surface_tension_max = kWaterSurfaceTension;
+  ToGeometryMark(*scene) = kMarkBefore;
+
+  const std::expected<GeometrySnapshot, PressureFailure> snapshot =
+      FindLiquidSurface(scene->inputs(), *scene->held.buffers);
+
+  ASSERT_FALSE(snapshot.has_value());
+  EXPECT_EQ(snapshot.error().error, PressureError::kBadInput);
+  EXPECT_EQ(ToGeometryMark(*scene), kMarkBefore);
+}
+
+TEST(FindLiquidSurface, DistancesOfOneMaterial_AreBadInput) {
+  double height = 0.2;
+  const std::unique_ptr<Scene> scene = BuildBoxScene({
+      .distance_to_surface = ComputeDistanceToHorizontalPlane,
+      .surface_context = &height,
+      .surface_tension_max = kWaterSurfaceTension,
+  });
+  ASSERT_NE(scene, nullptr);
+  LiquidSurfaceInputs inputs = scene->inputs();
+  inputs.distance_to_surface.material_index = 0;
+  ToGeometryMark(*scene) = kMarkBefore;
+
+  const std::expected<GeometrySnapshot, PressureFailure> snapshot = FindLiquidSurface(inputs, *scene->held.buffers);
+
+  ASSERT_FALSE(snapshot.has_value());
+  EXPECT_EQ(snapshot.error().error, PressureError::kBadInput);
+  EXPECT_EQ(ToGeometryMark(*scene), kMarkBefore);
+}
+
+// Liquid inside the sphere of radius 0.7 m around (0.2, 0.2, -0.5) m: the top of the liquid in the box is a curved
+// surface near z = 0.2 m, with curvature 2 / 0.7 = 2.9 1/m, not 0.
+double ComputeDistanceToLargeSphere(Vec3 position, const void* /*context*/) {
+  const double dx = position.x - 0.2;
+  const double dy = position.y - 0.2;
+  const double dz = position.z + 0.5;
+  return std::sqrt((dx * dx) + (dy * dy) + (dz * dz)) - 0.7;
+}
+
+// Solid in the box [0.1, 0.2]^3 m grown by 0.01 m: it covers the 8 corners of cell {1, 1, 1} only.
+double ComputeDistanceToSolidCoveringOneCell(Vec3 position, const void* /*context*/) {
+  const double dx = std::abs(position.x - 0.15);
+  const double dy = std::abs(position.y - 0.15);
+  const double dz = std::abs(position.z - 0.15);
+  return std::max({dx, dy, dz}) - 0.06;
+}
+
+TEST(FindLiquidSurface, SolidCoveringALiquidCellBesideAir_HasARecordButIsNotASurfaceCell) {
+  // Cell {1, 1, 1} has centre distance -0.0457 m and air above it, so ComputeDistanceToSurface writes its record, but
+  // the solid makes it kSolid: it keeps surface_curvature 0, while the liquid cell {2, 2, 1} beside air has a value.
+  const std::unique_ptr<Scene> scene = BuildBoxScene({
+      .distance_to_surface = ComputeDistanceToLargeSphere,
+      .distance_to_solid = ComputeDistanceToSolidCoveringOneCell,
+      .surface_tension_max = kWaterSurfaceTension,
+  });
+  ASSERT_NE(scene, nullptr);
+  const std::uint32_t covered_place = ToCellPlace({.x = 1, .y = 1, .z = 1});
+  const std::span<const DistancesAtCurvaturePoints> records = scene->surface.distances().around_surface_cells;
+  ASSERT_TRUE(std::ranges::any_of(records, [covered_place](const DistancesAtCurvaturePoints& record) {
+    return record.cell_index.value == covered_place;
+  }));
+
+  const std::expected<GeometrySnapshot, PressureFailure> snapshot =
+      FindLiquidSurface(scene->inputs(), *scene->held.buffers);
+
+  ASSERT_TRUE(snapshot.has_value());
+  EXPECT_EQ(ReadCell(*snapshot, covered_place).content, CellContent::kSolid);
+  EXPECT_EQ(ReadCell(*snapshot, covered_place).surface_curvature, 0.0);
+  const CellGeometry& beside_air = ReadCell(*snapshot, ToCellPlace({.x = 2, .y = 2, .z = 1}));
+  EXPECT_EQ(beside_air.content, CellContent::kLiquid);
+  EXPECT_GT(beside_air.surface_curvature, 1.0);
 }
 
 TEST(FindLiquidSurface, FlatDistanceAtSurfaceCell_IsSurfaceDirectionUnclear) {

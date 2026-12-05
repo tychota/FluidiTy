@@ -54,13 +54,23 @@ std::expected<void, PressureFailure> CheckNumbers(const LiquidSurfaceInputs& inp
   return {};
 }
 
-// For this file only: step 2. Checks that every array the call reads is given.
+// For this file only: step 2. Checks that every array the call reads is given, and that the distances are the field
+// this call reads: the all-liquids field, with curvature points when a surface tension is asked.
 std::expected<void, PressureFailure> CheckArraysAreGiven(const LiquidSurfaceInputs& inputs) {
   const bool is_everything_given = inputs.grid != nullptr && inputs.distance_to_surface.at_corners != nullptr
       && inputs.distance_to_surface.at_centers != nullptr && inputs.solids.distance_to_solid != nullptr
       && inputs.solids.solid_normal_velocity != nullptr;
   if (!is_everything_given) {
     return BuildFailure(PressureError::kBadInput);
+  }
+  const bool is_all_liquids_field = inputs.distance_to_surface.material_index == kAllLiquidMaterials;
+  if (!is_all_liquids_field) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(inputs.distance_to_surface.material_index));
+  }
+  const bool are_curvature_points_missing =
+      inputs.surface_tension_max > 0 && !inputs.distance_to_surface.has_curvature_points;
+  if (are_curvature_points_missing) {
+    return BuildFailure(PressureError::kBadInput, inputs.surface_tension_max);
   }
   return {};
 }
@@ -204,8 +214,10 @@ FindRecordOfCell(std::span<const DistancesAtCurvaturePoints> records, std::uint3
 
 // For this file only: pass 5 (step 6, and step 7 over the same cells). Writes the surface_curvature of every surface
 // cell of the range, in ascending cell place, stops at the first failure, and returns the smallest step limit over the
-// surface cells (+infinity when there is none). A surface cell without a record of curvature points is a state that
-// ComputeDistanceToSurface does not produce when it ran with the same surface tension: kInternalFault.
+// surface cells (+infinity when there is none). A surface cell without a record of curvature points is
+// kInternalFault: no input reaches it, since the checks of step 2 pass only the all-liquids field made with a surface
+// tension above 0, and for that field ComputeDistanceToSurface writes a record for every liquid cell that touches air
+// or the grid edge across any part of a side (the rule for the all-liquids field), which includes every surface cell.
 std::expected<double, PressureFailure> ApplyCurvaturePass(
     const LiquidSurfaceCall& call,
     std::span<const DistancesAtCurvaturePoints> records,

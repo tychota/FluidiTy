@@ -749,6 +749,8 @@ ComputeDistanceToSurface(const SurfaceDistanceInputs& inputs, PressureBuffers& b
           std::span<const DistancesAtCurvaturePoints>(arrays.curvature_point_distances.data(), record_count),
       .grid_version = inputs.grid->version(),
       .block_count = inputs.grid->counts().cell_blocks,
+      .material_index = inputs.material_index,
+      .has_curvature_points = inputs.surface_tension_max > 0,
   };
 }
 

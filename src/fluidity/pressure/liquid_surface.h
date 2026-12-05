@@ -92,6 +92,11 @@ struct SurfaceDistances {
   grid::GridVersion grid_version{};  // The version of the grid the arrays were written for.
   // The block count of that grid: the places [0, block_count x places per block) hold values.
   std::uint32_t block_count = 0;
+  // The material_index of the call that wrote the arrays. FindLiquidSurface reads only kAllLiquidMaterials.
+  std::uint32_t material_index = kAllLiquidMaterials;
+  // Whether that call wrote the curvature cells: it had surface_tension_max above 0. FindLiquidSurface needs them when
+  // it is given a surface tension.
+  bool has_curvature_points = false;
 };
 
 // What ComputeDistanceToSurface reads. The arrays of buffers are written, so none of them is an input.
@@ -127,6 +132,8 @@ struct SurfaceDistanceInputs {
 //   that material only (the one_material_corner_distances and one_material_centre_distances entry numbered by the
 //   material's rank among the counted materials) and, when surface_tension_max is above 0, the curvature cells of every
 //   cell whose centre distance is below 2 cell widths in size.
+// Records: the returned SurfaceDistances holds the material_index of the call and whether curvature points were
+//   written (surface_tension_max above 0), which FindLiquidSurface checks.
 // Units: m for every distance, N/m for surface_tension_max.
 // Order: ascending corner place, ascending cell place, then ascending cell place and curvature point. The failure
 //   reported is the first of that order, which is the one with the smallest failure key.
@@ -200,8 +207,8 @@ struct LiquidSurfaceInputs {
   SolidCoverage solids;  // Bound to the same grid version as the distances.
   double step_start_time = 0;  // s, finite. Solids and liquid are evaluated at this time; the snapshot carries it.
   double step_duration = 0;  // s, finite and above 0.
-  // N/m, finite and not negative. 0 skips the curvature and the step limit; above 0 needs the curvature cells of
-  // distance_to_surface, written with the same surface tension.
+  // N/m, finite and not negative. 0 skips the curvature and the step limit; above 0 needs distance_to_surface to hold
+  // the curvature cells (has_curvature_points), so it was made with a surface tension above 0.
   double surface_tension_max = 0;
   double lightest_density = 0;  // kg/m3, finite and not negative; above 0 when surface_tension_max is above 0.
   bool has_viscous_ingredient = false;  // Not read: the cell eighths and the face piece centres are not written.
@@ -229,13 +236,13 @@ struct LiquidSurfaceInputs {
 //   ComputeLiquidShare of the two centre distances, 1 at a grid edge, raised to at least kMinLiquidShare and counted in
 //   lengthened_distance_count when raised; pressure_distance the share times the centre distance. A piece with no
 //   liquid end keeps liquid_share 1 and pressure_distance 0.
-//   When surface_tension_max is above 0, a third pass follows (steps 6 and 7): for each surface cell, in ascending cell
-//   place, surface_curvature is ComputeSurfaceCurvature of its centre distance and the 18 distances of its curvature
-//   points at the cell's own width (distance_to_surface.around_surface_cells), positive where the liquid bulges out;
-//   the step limit of the cell is ComputeSurfaceTensionStepLimit(0, lightest_density, w, surface_tension_max), and
-//   the snapshot's surface_tension_step_limit is the smallest over the surface cells, not over all cells. Every other
-//   cell has surface_curvature 0. With surface_tension_max 0 no curvature is computed, every surface_curvature is 0
-//   and the limit is +infinity; a call with no surface cell has the limit +infinity too.
+//   When surface_tension_max is above 0, pass 5, the third that runs, follows (steps 6 and 7): for each surface cell,
+//   in ascending cell place, surface_curvature is ComputeSurfaceCurvature of its centre distance and the 18 distances
+//   of its curvature points at the cell's own width (distance_to_surface.around_surface_cells), positive where the
+//   liquid bulges out; the step limit of the cell is ComputeSurfaceTensionStepLimit(0, lightest_density, w,
+//   surface_tension_max), and the snapshot's surface_tension_step_limit is the smallest over the surface cells, not
+//   over all cells. Every other cell has surface_curvature 0. With surface_tension_max 0 no curvature is computed,
+//   every surface_curvature is 0 and the limit is +infinity; a call with no surface cell has the limit +infinity too.
 // Units: m, m2, m3, s, N/m, as the fields of CellGeometry and FacePieceGeometry say.
 // Order: ascending cell place, then ascending face place. The failure reported is the first of that order.
 // Example: 4 x 4 x 4 cells of 0.1 m, liquid below z = 0.2 m, no solid: the 32 cells below are kLiquid with
@@ -243,9 +250,13 @@ struct LiquidSurfaceInputs {
 //   centre distances -0.05 m and 0.05 m give liquid_share 0.5 and pressure_distance 0.5 x 0.1 m = 0.05 m.
 // Requires: `buffers` was built for at least as many blocks as the grid has, and the grid, the buffers, the distances
 //   and the solids are on one processor, the CPU. The grid and the arrays are not changed during the call.
+//   distance_to_surface was made by ComputeDistanceToSurface with material_index kAllLiquidMaterials and, when
+//   surface_tension_max is above 0, with a surface tension above 0 (it records both).
 // Fails: kBadInput          step_try is 0; a time, duration, surface tension or density out of range; a null grid,
-//                           distance array or solid array; a range outside the grid or empty on a grid with blocks; a
-//                           face piece that is kOutsidePiece, which a whole grid has none of
+//                           distance array or solid array; distances of a one-material field (material_index is not
+//                           kAllLiquidMaterials); a surface tension above 0 with distances made without curvature
+//                           points; a range outside the grid or empty on a grid with blocks; a face piece that is
+//                           kOutsidePiece, which a whole grid has none of
 //        kWrongGridVersion  the distances or the solids are bound to another grid version or block count, or the grid
 //                           has more blocks than the buffers were built for
 //        kNotFinite         a corner distance of a cell or face piece, a centre distance or a solid normal velocity is
@@ -260,8 +271,10 @@ struct LiquidSurfaceInputs {
 //                           run, or it is the GPU, which this call does not run on
 //        kInternalFault     an item of a block the grid does not have, a corner of an active cell that has no place, a
 //                           face piece without its four corners, or a surface cell that has no record in
-//                           distance_to_surface.around_surface_cells (distances written without the same surface
-//                           tension), which no call gives; cell_index is the cell place
+//                           distance_to_surface.around_surface_cells although the distances hold curvature points
+//                           of the all-liquids field, which no call gives (ComputeDistanceToSurface writes a record
+//                           for every liquid cell that touches air or the grid edge across any part of a side);
+//                           cell_index is the cell place
 //        A check that fails changes nothing: the buffers and the geometry mark are as before. The geometry mark of the
 //        buffers is set to 0 just before the first write and to inputs.step_try on success, so after a failure that
 //        starts writing no snapshot of these buffers is valid. The arrays written so far have unspecified values.

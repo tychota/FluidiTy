@@ -220,6 +220,7 @@ struct SurfaceArrays {
     grid::CellValues<double> at_centers;  // m, every cell place (64 per block) of every block, active or not.
     // One entry per curvature cell, ascending cell place; empty when surface_tension_max was 0.
     std::vector<DistancesAtCurvaturePoints> around_surface_cells;
+    bool has_curvature_points = false;  // Whether surface_tension_max was above 0.
   };
 
   std::unique_ptr<RunMemory> run_memory;  // Declared first, so it is destroyed after the arrays that are pieces of it.
