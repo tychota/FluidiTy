@@ -1,0 +1,33 @@
+docs/glossary.md
+  s_692660330c23af::t_470a66e1737e58 230
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_de53532f4507b8 5,9,58-69
+src/fluidity/pressure/free_solid_guide_math.h
+  s_692660330c23af::t_0efb0a9ad65e84 1-114
+src/fluidity/pressure/free_solid_guide_math.shared.gpu_compile.test.cu
+  s_692660330c23af::t_0a33e3ceff7f7b 1-43
+src/fluidity/pressure/free_solid_guide_math.test.cc
+  s_692660330c23af::t_b055af71f5f94f 1-241
+src/fluidity/pressure/pressure_equation_types.h
+  s_692660330c23af::t_ec7bec3c2f9620 1-155
+src/fluidity/pressure/pressure_equation_types.shared.gpu_compile.test.cu
+  s_692660330c23af::t_94f85fb558893d 1-47
+src/fluidity/pressure/pressure_equation_types.test.cc
+  s_692660330c23af::t_6bc9929dc441c4 1-65
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "5ac8964a205da18ee8d880a5f892fe6e035fb2f2",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
