@@ -1,0 +1,25 @@
+src/fluidity/pressure/liquid_surface.h
+  s_692660330c23af::t_2e5b3b1d16c956 214,259-264
+src/fluidity/pressure/liquid_surface.test.cc
+  s_692660330c23af::t_c4a30c9352ab92 66-79,419-422,497-562
+src/fluidity/pressure/liquid_surface_steps.h
+  s_692660330c23af::t_2da2ec7fa4e0f6 3-4,24,28-33,235,242,260,269
+tests/pressure/liquid_surface_geometry.test.cc
+  s_692660330c23af::t_90b2af7e5f848f 892-894,937-955
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "32d56f8e177341d3471ed25ad16d5021049bccca",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
