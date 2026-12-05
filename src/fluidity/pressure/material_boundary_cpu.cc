@@ -16,6 +16,17 @@
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_error.h"
 
+#if defined(FLUIDITY_HAS_GPU)
+#include <utility>
+
+#include "fluidity/base/buffer.h"
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/base/stable_order.h"
+#include "fluidity/pressure/failure_mapping.h"
+#include "fluidity/pressure/material_boundary_gpu.h"
+#include "fluidity/pressure/pressure_status_record.h"
+#endif
+
 namespace fluidity::pressure {
 namespace {
 
@@ -100,7 +111,7 @@ bool ComputeIsFieldOfGrid(const SurfaceDistances& field, const grid::StaggeredGr
 
 // For this file only: step 5. Checks that the geometry and the two fields are of the grid's version and block count,
 // that the buffers were built for at least as many blocks as the grid has, and that the arrays hold every place they
-// are read at.
+// are read at, the lists of the GPU half included (the buffers build them on either processor).
 std::expected<void, PressureFailure>
 CheckArraysHoldTheGrid(const MaterialBoundaryInputs& inputs, const PressureBuffers& buffers) {
   const grid::StaggeredGrid& staggered_grid = *inputs.grid;
@@ -122,16 +133,19 @@ CheckArraysHoldTheGrid(const MaterialBoundaryInputs& inputs, const PressureBuffe
   const std::size_t face_place_count = std::size_t{block_count} * static_cast<std::size_t>(grid::kFacePlacesPerBlock);
   const bool do_fields_hold_the_grid = inputs.low_material.at_centers->size() >= cell_place_count
       && inputs.high_material.at_centers->size() >= cell_place_count;
-  const bool does_list_hold_the_grid = ToPressureArrays(buffers).material_boundaries.size() >= face_place_count;
-  if (!do_fields_hold_the_grid || !does_list_hold_the_grid) {
+  const PressureArrays& arrays = ToPressureArrays(buffers);
+  const bool does_list_hold_the_grid = arrays.material_boundaries.size() >= face_place_count;
+  const bool do_crossed_lists_hold_the_grid = arrays.crossed_piece_destinations.size() >= face_place_count
+      && arrays.crossed_piece_order.size() >= face_place_count
+      && arrays.crossed_group_starts.size() >= kCrossedPieceDestinationCount + 1;
+  if (!do_fields_hold_the_grid || !does_list_hold_the_grid || !do_crossed_lists_hold_the_grid) {
     return BuildFailure(PressureError::kBadInput, block_count_value);
   }
   return {};
 }
 
-// For this file only: step 6. Checks that the grid, the buffers and the arrays are on one processor, that this
-// processor can run, and that it is the CPU: the GPU half of this call comes later, and a call on the GPU fails as the
-// GPU halves of the earlier stages did before theirs.
+// For this file only: step 6. Checks that the grid, the buffers and the arrays are on one processor, and that this
+// processor can run: the CPU, or a GPU in a build with GPU code and a usable GPU.
 std::expected<void, PressureFailure>
 CheckProcessors(const MaterialBoundaryInputs& inputs, const PressureBuffers& buffers) {
   const RunOn run_on = inputs.grid->run_on();
@@ -141,15 +155,7 @@ CheckProcessors(const MaterialBoundaryInputs& inputs, const PressureBuffers& buf
   if (!are_arrays_on_one_processor) {
     return BuildFailure(PressureError::kRunOnCallFailed);
   }
-  if (const std::expected<void, PressureFailure> on_one_processor =
-          CheckCallIsOnOneProcessor(run_on, buffers.run_on(), run_on);
-      !on_one_processor.has_value()) {
-    return std::unexpected(on_one_processor.error());
-  }
-  if (run_on != RunOn::kCpu) {
-    return BuildFailure(PressureError::kRunOnCallFailed);
-  }
-  return {};
+  return CheckCallIsOnOneProcessor(run_on, buffers.run_on(), run_on);
 }
 
 // For this file only: the one pass on the CPU. Looks at every face place of the range's blocks in ascending order,
@@ -173,6 +179,150 @@ ApplyCrossedPiecePass(const MaterialBoundaryCall& call, MaterialBoundary* entrie
     }
   }
   return entry_count;
+}
+
+#if defined(FLUIDITY_HAS_GPU)
+// For this file only: the failure of a GPU call that did not end as kDone.
+PressureFailure ToGpuFailure(RunOnCallStatus status) {
+  return ToPressureFailure(ToBufferError(status), kMaterialBoundaryGpuStateBytes);
+}
+
+// For this file only: the failure of a buffer call, with `bytes` the bytes asked.
+std::unexpected<PressureFailure> BuildBufferFailure(BufferError error, std::uint64_t bytes) {
+  return std::unexpected(ToPressureFailure(error, bytes));
+}
+
+// For this file only: reads the state of the call from the GPU. The copy waits for the GPU, so it also reports an error
+// of the work before it.
+std::expected<MaterialBoundaryGpuState, PressureFailure> ReadGpuState(const Buffer<MaterialBoundaryGpuState>& state) {
+  MaterialBoundaryGpuState on_cpu;
+  const std::expected<void, BufferError> read = ReadBuffer<MaterialBoundaryGpuState>(state, std::span(&on_cpu, 1));
+  if (!read.has_value()) {
+    return BuildBufferFailure(read.error(), kMaterialBoundaryGpuStateBytes);
+  }
+  return on_cpu;
+}
+
+// For this file only: reads item `index` of a GPU buffer of 32-bit values.
+std::expected<std::uint32_t, PressureFailure> ReadGpuValue(const Buffer<std::uint32_t>& values, std::size_t index) {
+  std::uint32_t on_cpu = 0;
+  const std::expected<void, BufferError> read = ReadBuffer<std::uint32_t>(values, index, std::span(&on_cpu, 1));
+  if (!read.has_value()) {
+    return BuildBufferFailure(read.error(), sizeof(std::uint32_t));
+  }
+  return on_cpu;
+}
+
+// For this file only: the failure the state holds, or success when the status record holds none. The smallest key is
+// the CPU half's first failure, since the key orders by face place. The key kInternalFaultFailureKey is the fault; a
+// key that no thread holds leaves the fault the state started with.
+std::expected<void, PressureFailure>
+ReportFailureOfState(const MaterialBoundaryCall& call, Buffer<MaterialBoundaryGpuState>& state) {
+  const std::expected<MaterialBoundaryGpuState, PressureFailure> found = ReadGpuState(state);
+  if (!found.has_value()) {
+    return std::unexpected(found.error());
+  }
+  const std::uint64_t failure_key = found->status.failure_key;
+  if (failure_key == kNoFailureKey) {
+    return {};
+  }
+  if (failure_key == kInternalFaultFailureKey) {
+    return BuildFailure(PressureError::kInternalFault);
+  }
+  if (const RunOnCallStatus started = WriteMaterialBoundaryFailureOnGpu(call, failure_key, state.data());
+      started != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(started));
+  }
+  const std::expected<MaterialBoundaryGpuState, PressureFailure> written = ReadGpuState(state);
+  if (!written.has_value()) {
+    return std::unexpected(written.error());
+  }
+  return std::unexpected(written->failure);
+}
+
+// For this file only: the one pass on the GPU. The choice writes the destination of each face place of the range, the
+// grouping by destination lists the crossed pieces first in ascending face place, and one thread for each crossed piece
+// writes its entry at its position in that list. Returns the entry count. A failing choice ends the call before the
+// grouping: the failure is the one with the smallest key, the CPU half's first. The lists of the grouping and the order
+// buffers are the arrays' own; kInternalFault when the order buffers are missing.
+std::expected<std::size_t, PressureFailure>
+ApplyCrossedPiecePassOnGpu(const MaterialBoundaryCall& call, PressureArrays& arrays) {
+  const std::size_t item_count =
+      std::size_t{call.blocks.block_count} * static_cast<std::size_t>(grid::kFacePlacesPerBlock);
+  if (item_count == 0) {
+    return std::size_t{0};
+  }
+  if (!arrays.order_buffers.has_value()) {
+    return BuildFailure(PressureError::kInternalFault);
+  }
+  auto built = BuildBuffer<MaterialBoundaryGpuState>(RunOn::kGpu, 1);
+  if (!built.has_value()) {
+    return BuildBufferFailure(built.error(), kMaterialBoundaryGpuStateBytes);
+  }
+  Buffer<MaterialBoundaryGpuState> state = std::move(*built);
+  if (const RunOnCallStatus reset = ResetMaterialBoundaryStateOnGpu(state.data()); reset != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(reset));
+  }
+  Buffer<std::uint32_t>& destination = arrays.crossed_piece_destinations;
+  Buffer<std::uint32_t>& crossed_order = arrays.crossed_piece_order;
+  Buffer<std::uint32_t>& first_of_group = arrays.crossed_group_starts;
+  if (const RunOnCallStatus chosen = ApplyCrossedPieceChoiceOnGpu(call, destination.data(), state.data());
+      chosen != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(chosen));
+  }
+  if (const std::expected<void, PressureFailure> reported = ReportFailureOfState(call, state); !reported.has_value()) {
+    return std::unexpected(reported.error());
+  }
+  if (const std::expected<void, BufferError> grouped = BuildGroupsByDestination(
+          destination,
+          item_count,
+          kCrossedPieceDestinationCount,
+          first_of_group,
+          crossed_order,
+          *arrays.order_buffers
+      );
+      !grouped.has_value()) {
+    return BuildBufferFailure(grouped.error(), item_count * sizeof(std::uint32_t));
+  }
+  // The crossed pieces are destination 0, so the start of group 1 is their number.
+  const std::expected<std::uint32_t, PressureFailure> crossed_count =
+      ReadGpuValue(first_of_group, kCrossedPieceDestination + 1);
+  if (!crossed_count.has_value()) {
+    return std::unexpected(crossed_count.error());
+  }
+  if (*crossed_count > arrays.material_boundaries.size()) {
+    // No call gives this: the list holds one entry for each face place of the grid.
+    return BuildFailure(PressureError::kInternalFault, static_cast<double>(*crossed_count));
+  }
+  if (const RunOnCallStatus written = ApplyCrossedPieceEntriesOnGpu(
+          call,
+          crossed_order.data(),
+          *crossed_count,
+          arrays.material_boundaries.data(),
+          state.data()
+      );
+      written != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(written));
+  }
+  if (const std::expected<void, PressureFailure> reported = ReportFailureOfState(call, state); !reported.has_value()) {
+    return std::unexpected(reported.error());
+  }
+  return std::size_t{*crossed_count};
+}
+#endif
+
+// For this file only: the one pass on the processor of the call.
+std::expected<std::size_t, PressureFailure> ApplyCrossedPiecePassOnProcessor(
+    [[maybe_unused]] RunOn run_on,
+    const MaterialBoundaryCall& call,
+    PressureArrays& arrays
+) {
+#if defined(FLUIDITY_HAS_GPU)
+  if (run_on != RunOn::kCpu) {
+    return ApplyCrossedPiecePassOnGpu(call, arrays);
+  }
+#endif
+  return ApplyCrossedPiecePass(call, arrays.material_boundaries.data());
 }
 
 }  // namespace
@@ -203,10 +353,11 @@ FindMaterialBoundaries(const MaterialBoundaryInputs& inputs, PressureBuffers& bu
   }
 
   PressureArrays& arrays = ToPressureArrays(buffers);
+  const RunOn run_on = inputs.grid->run_on();
   const MaterialBoundaryCall call = {
-      .tables = inputs.grid->tables(RunOn::kCpu),
+      .tables = inputs.grid->tables(run_on),
       .blocks = inputs.blocks,
-      .face_pieces = inputs.geometry.face_pieces->data(),
+      .face_pieces = ToGeometrySnapshotOnProcessor(inputs.geometry).face_pieces,
       .low_material_centre_distance = inputs.low_material.at_centers->data(),
       .high_material_centre_distance = inputs.high_material.at_centers->data(),
       .low_material_points =
@@ -222,7 +373,7 @@ FindMaterialBoundaries(const MaterialBoundaryInputs& inputs, PressureBuffers& bu
       .surface_tension = inputs.surface_tension,
   };
   const std::expected<std::size_t, PressureFailure> entry_count =
-      ApplyCrossedPiecePass(call, arrays.material_boundaries.data());
+      ApplyCrossedPiecePassOnProcessor(run_on, call, arrays);
   if (!entry_count.has_value()) {
     return std::unexpected(entry_count.error());
   }

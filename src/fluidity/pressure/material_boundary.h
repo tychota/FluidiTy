@@ -27,8 +27,10 @@
 //          GeometrySnapshot (pressure/geometry_snapshot.h), SurfaceDistances (pressure/liquid_surface.h),
 //          MaterialBoundary (pressure/pressure_equation_types.h), PressureBuffers (pressure/pressure_buffers.h),
 //          PressureFailure (pressure/pressure_error.h)
-// Implementation uses: the steps of pressure/material_boundary_steps.h, CheckCallIsOnOneProcessor
-//          (pressure/liquid_surface.h), ToPressureArrays (pressure/pressure_buffers_access.h)
+// Implementation uses: the steps of pressure/material_boundary_steps.h, its GPU half
+//          (pressure/material_boundary_gpu.h), BuildGroupsByDestination (base/stable_order.h),
+//          CheckCallIsOnOneProcessor (pressure/liquid_surface.h), ToPressureArrays
+//          (pressure/pressure_buffers_access.h)
 // Used by: the step's pressure stage (BuildPressureEquations reads the list), and the tests
 // Read:    docs/method-paper/fluidity-method.typ <sec-liquid-surface>
 
@@ -101,9 +103,14 @@ struct MaterialBoundaryInputs {
 //   drop's low-coordinate side the low cell is water, b_low_cell is below 0, nothing is negated: -2 / r.
 // Units: m for distances, N/m for surface_tension, 1/m for the curvature, no unit for low_share.
 // Order: the list is sorted by face_piece_index, ascending. The failure reported is the first of that order.
+// Processors: on the CPU one loop over the face places stops at the first failure. On the GPU one thread decides each
+//   face place, the crossed pieces are compacted in ascending face place with BuildGroupsByDestination and the
+//   order buffers and lists of `buffers`, one thread writes each entry, and the failure is the one with the smallest
+//   failure key. Both give the same list and the same bytes unless a value is NaN, and the same failure, since the
+//   smallest key is the CPU's first failure. On the GPU the returned span points into GPU memory.
 // Requires: `buffers` was built for at least as many blocks as the grid has; the grid, the buffers, the geometry's
-//   arrays and the two fields are on one processor, and it is the CPU in this version (a GPU call fails). The grid and
-//   the arrays are not changed during the call. The returned span lives in `buffers` until the next call that writes
+//   arrays and the two fields are on one processor, which can run (CheckCallIsOnOneProcessor). The grid and the
+//   arrays are not changed during the call. The returned span lives in `buffers` until the next call that writes
 //   its boundary list.
 // Checks, in this order: the pointers and surface_tension (kBadInput); the two fields are of two liquid materials in
 //   ascending order and, for a surface tension above 0, hold curvature points (kBadInput); the range (kBadInput); the
@@ -114,7 +121,8 @@ struct MaterialBoundaryInputs {
 //                           negative; a low_material whose material_index is not below high_material's, or either of
 //                           them kAllLiquidMaterials; a surface tension above 0 with a field made without curvature
 //                           points; a range outside the grid or empty on a grid with blocks; a field or the
-//                           buffers' boundary list too small for the grid's places; a crossed piece whose low cell
+//                           buffers' boundary list or crossed piece lists too small for the grid's places; a
+//                           crossed piece whose low cell
 //                           or high cell lies in a block outside the range (with a surface tension above 0)
 //        kWrongStageOrder   the geometry's step_try is 0, or the mark kept beside its arrays is another try's
 //        kWrongGridVersion  the geometry or a field is bound to another grid version or block count, or the grid has
@@ -124,13 +132,14 @@ struct MaterialBoundaryInputs {
 //        kSurfaceDirectionUnclear  the gradient of the boundary distance at the low cell or at the high cell is shorter
 //                           than kMinSurfaceGradient; face_piece_index is the piece
 //        kRunOnCallFailed   the grid, the buffers and the arrays are not on one processor, that processor cannot run,
-//                           or it is the GPU (its half comes later)
+//                           or a GPU call failed
 //        kInternalFault     a face piece of a block the grid does not have, a kLiquidToLiquid piece whose cell the
 //                           tables do not give, or a crossed piece whose low cell or high cell has no record of
 //                           curvature points in a field although the range holds the cell; a field made with the
 //                           curvature rule of ComputeDistanceToSurface leaves a cell without a record only where its
 //                           distance is at the cap, and a cell inside one of the two liquids is within two cell
-//                           widths of its boundary
+//                           widths of its boundary; on the GPU also order buffers missing, more crossed pieces than
+//                           the list holds, or a failure key that no item holds, which no call gives
 //        A check that fails changes nothing. Once the pass starts, a failure leaves the buffers' boundary list with
 //        unspecified entries. No span is returned on failure.
 // Read: docs/method-paper/fluidity-method.typ <sec-liquid-surface>

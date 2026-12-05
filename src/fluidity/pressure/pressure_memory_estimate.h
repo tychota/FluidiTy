@@ -42,7 +42,9 @@ namespace fluidity::pressure {
 //     4 bytes), counted on both processors; face piece geometry (face places).
 //   3 cell eighths (96 bytes per cell place) and face piece centres (24 bytes per face place), only with
 //     has_viscous_ingredient.
-//   4 material boundaries (one per face place at most), cell equations, equation of each cell, first equation of each
+//   4 material boundaries (one per face place at most); the crossed piece lists of the GPU half of
+//     FindMaterialBoundaries: destinations and order (4 bytes per face place each) and group starts (3 values of 4
+//     bytes), counted on both processors; cell equations, equation of each cell, first equation of each
 //     cell block, connections (one per face place at most), connection offsets (max_cells + 1) and connection pairs
 //     (2 per connection, 8 bytes).
 //   5 the ladder, rungs 1 and up: own weights (8 bytes), member lists and the coarse cell of each cell (4 bytes),

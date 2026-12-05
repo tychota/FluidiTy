@@ -76,6 +76,9 @@ std::vector<std::uint64_t> BuildArrayBytes(const PressureArrays& arrays, bool ha
     bytes.push_back(ComputeBufferByteCount(arrays.face_piece_centres.buffer()));
   }
   bytes.push_back(ComputeBufferByteCount(arrays.material_boundaries));
+  bytes.push_back(ComputeBufferByteCount(arrays.crossed_piece_destinations));
+  bytes.push_back(ComputeBufferByteCount(arrays.crossed_piece_order));
+  bytes.push_back(ComputeBufferByteCount(arrays.crossed_group_starts));
   bytes.push_back(ComputeBufferByteCount(arrays.cell_equations));
   bytes.push_back(ComputeBufferByteCount(arrays.equation_of_cell));
   bytes.push_back(ComputeBufferByteCount(arrays.first_equation_of_block));
@@ -167,6 +170,9 @@ void CheckGeometryAndEquationCounts(const PressureArrays& arrays, bool has_visco
           arrays.face_piece_centres.buffer().size(),
           has_viscous_ingredient ? 2400U : 0U
       ),
+      BuildCountCheck("crossed piece destinations", arrays.crossed_piece_destinations.size(), 2400),
+      BuildCountCheck("crossed piece order", arrays.crossed_piece_order.size(), 2400),
+      BuildCountCheck("crossed group starts", arrays.crossed_group_starts.size(), 3),
       BuildCountCheck("first equation of block", arrays.first_equation_of_block.size(), 10),
       BuildCountCheck("connection offsets", arrays.connection_offsets.size(), 641),
       BuildCountCheck("connection pairs", arrays.connection_pairs.size(), 4800),

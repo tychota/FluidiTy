@@ -231,6 +231,9 @@ TEST(BuildPressureMemoryEstimate, EntryList_IsTheHandCountedListInOrder) {
   };
   const std::vector<ExpectedEntry> later_entries = {
       BuildExpectedEntry("pressure: material boundaries", 2400U * 32U),
+      BuildExpectedEntry("pressure: crossed piece destinations", 2400U * 4U),
+      BuildExpectedEntry("pressure: crossed piece order", 2400U * 4U),
+      BuildExpectedEntry("pressure: crossed group starts", 3U * 4U),
       BuildExpectedEntry("pressure: cell equations", 640U * 56U),
       BuildExpectedEntry("pressure: equation of cell", 640U * 4U),
       BuildExpectedEntry("pressure: first equation of block", 10U * 4U),

@@ -1,6 +1,6 @@
 // The per-item steps that find the face pieces crossed by the boundary between two liquids that do not mix.
 //
-// Purpose: give each face place of FindMaterialBoundaries one function, so the CPU loop and a later GPU half decide the
+// Purpose: give each face place of FindMaterialBoundaries one function, so the CPU loop and the GPU half decide the
 //   same pieces, write the same entries and find the same first failure.
 //
 // Idea: a face piece is crossed when it lies between two liquid cells, one holds each of the two materials, and the
@@ -28,10 +28,12 @@
 //                      material's side
 //   crossed piece      a face piece between two kLiquid cells, one holding each material, whose boundary distances at
 //                      the centres differ in sign
-// Owns:    kPassCrossedPieces, MaterialBoundaryCall, ComputeBoundaryDistance, ComputeIsOnLowMaterialSide,
+// Owns:    kPassCrossedPieces, kCrossedPieceDestination, kOtherPieceDestination, kCrossedPieceDestinationCount,
+//          MaterialBoundaryCall, ComputeBoundaryDistance, ComputeIsOnLowMaterialSide,
 //          ComputeIsPieceCrossed, DistancesToTheTwoMaterials, ComputeHoldTheTwoMaterials, ComputeUnraisedLowShare,
 //          ComputeLowShare, LowCellSide, ToLowCellSide, ComputeBoundaryCurvature, ComputeCellBoundaryCurvature,
-//          CrossedPieceResult, ComputeCrossedPieceAt, ComputeMaterialBoundaryFailureKey, ToMaterialBoundaryItemFailure
+//          CrossedPieceResult, ComputeCrossedPieceAt, ComputeMaterialBoundaryFailureKey, ToMaterialBoundaryItemFailure,
+//          ApplyCrossedPieceChoiceAt, ApplyCrossedPieceEntryAt, FindMaterialBoundaryFailureIfKeyMatches
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), GridTables,
 //          ComputeCellWidth, ToSizeLevel, FindCellLow, FindCellHigh (grid/grid_tables.h), the id types
 //          (grid/grid_ids.h), FacePieceGeometry, FacePieceEnds (pressure/geometry_types.h), kMinLiquidShare
@@ -40,7 +42,8 @@
 //          (pressure/pressure_status_record.h), DistancesAtCurvaturePoints, ComputeSurfaceCurvature,
 //          kCurvaturePointCount (pressure/surface_tension.h), CurvatureCall, FindRecordOfCell
 //          (pressure/liquid_surface_steps.h)
-// Used by: the CPU half of FindMaterialBoundaries (pressure/material_boundary_cpu.cc) and the tests of the steps
+// Used by: the CPU half of FindMaterialBoundaries (pressure/material_boundary_cpu.cc), its GPU half
+//          (pressure/material_boundary_gpu.cu) and the tests of the steps
 // Read:    docs/method-paper/fluidity-method.typ <sec-liquid-surface>
 
 #pragma once
@@ -67,6 +70,12 @@ namespace fluidity::pressure {
 // The one pass of the items of FindMaterialBoundaries, as the failure key names it: the crossed pieces (face place).
 inline constexpr std::uint32_t kPassCrossedPieces = 1;
 static_assert(kPassCrossedPieces < kFailureKeyPassLimit, "a pass number must fit the failure key");
+
+// The destinations of the GPU half's compaction (BuildGroupsByDestination): group 0 is the crossed pieces, group 1
+// every other face place of the range.
+inline constexpr std::uint32_t kCrossedPieceDestination = 0;
+inline constexpr std::uint32_t kOtherPieceDestination = 1;
+inline constexpr std::uint32_t kCrossedPieceDestinationCount = 2;
 
 // Everything the per-item functions read, valid on the processor the functions run on.
 struct MaterialBoundaryCall {
@@ -337,6 +346,60 @@ FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeMaterialBoundaryFailureKey(s
 FLUIDITY_CPU_AND_GPU constexpr PressureFailure
 ToMaterialBoundaryItemFailure(PressureError error, std::uint32_t face_place) noexcept {
   return {.error = error, .face_piece_index = {.value = face_place}};
+}
+
+// The first step of the GPU half's two: decides the face place `face_place` and writes where its piece goes. Writes
+// kCrossedPieceDestination to *destination_of_item when the piece is crossed and kOtherPieceDestination otherwise,
+// a failing item included; returns the failure key of the item (ComputeMaterialBoundaryFailureKey) when
+// ComputeCrossedPieceAt reports an error, else kNoFailureKey. Writes no entry, so the grouping that follows lists the
+// crossed pieces in ascending face place and the second step writes the entries in that order.
+// destination_of_item: not null; the item's own value, one 32-bit value for each face place of the range.
+// Requires: as ComputeCrossedPieceAt.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyCrossedPieceChoiceAt(
+    const MaterialBoundaryCall& call,
+    std::uint32_t face_place,
+    std::uint32_t* destination_of_item
+) noexcept {
+  const CrossedPieceResult result = ComputeCrossedPieceAt(call, face_place);
+  if (result.error != PressureError::kNone) {
+    *destination_of_item = kOtherPieceDestination;
+    return ComputeMaterialBoundaryFailureKey(face_place);
+  }
+  *destination_of_item = result.is_crossed ? kCrossedPieceDestination : kOtherPieceDestination;
+  return kNoFailureKey;
+}
+
+// The second step of the GPU half: writes the entry of the crossed piece at face place `face_place` to *entry. The
+// piece was found crossed by ApplyCrossedPieceChoiceAt, and this step runs ComputeCrossedPieceAt again, so the bytes
+// are the CPU half's. Returns kNoFailureKey, or kInternalFaultFailureKey when the piece is not crossed or fails, which
+// no call gives: the choice just found it crossed and the arrays are not changed between the two steps. entry: not
+// null; written only when the piece is crossed and does not fail.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t
+ApplyCrossedPieceEntryAt(const MaterialBoundaryCall& call, std::uint32_t face_place, MaterialBoundary* entry) noexcept {
+  const CrossedPieceResult result = ComputeCrossedPieceAt(call, face_place);
+  if (result.error != PressureError::kNone || !result.is_crossed) {
+    return kInternalFaultFailureKey;
+  }
+  *entry = result.boundary;
+  return kNoFailureKey;
+}
+
+// The failure of the item at `face_place` when its failure key equals `failure_key`, else the default PressureFailure
+// (error kNone). Compares the key first, so only the thread that holds the key runs the item again. Writes no array.
+// The CPU half and the second launch of the GPU half build a failure from here, so both give the same fields.
+FLUIDITY_CPU_AND_GPU inline PressureFailure FindMaterialBoundaryFailureIfKeyMatches(
+    const MaterialBoundaryCall& call,
+    std::uint32_t face_place,
+    std::uint64_t failure_key
+) noexcept {
+  if (ComputeMaterialBoundaryFailureKey(face_place) != failure_key) {
+    return {};
+  }
+  const PressureError error = ComputeCrossedPieceAt(call, face_place).error;
+  if (error == PressureError::kNone) {
+    return {};
+  }
+  return ToMaterialBoundaryItemFailure(error, face_place);
 }
 
 // NOLINTEND(modernize-avoid-c-arrays)

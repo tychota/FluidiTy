@@ -13,6 +13,7 @@
 #include "fluidity/pressure/distance_to_surface_steps.h"
 #include "fluidity/pressure/free_solid_guide_math.h"
 #include "fluidity/pressure/geometry_types.h"
+#include "fluidity/pressure/material_boundary_steps.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
@@ -150,6 +151,11 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
   // working buffers.
   const std::vector<MemoryEstimateEntry> later_entries = {
       BuildCountedEntry("pressure: material boundaries", kFace, kElementBytes<MaterialBoundary>),
+      // The crossed pieces of the GPU half of FindMaterialBoundaries, on either processor: the destination of each face
+      // place, the face places listed by destination, and the start of each destination group.
+      BuildCountedEntry("pressure: crossed piece destinations", kFace, kIndexBytes),
+      BuildCountedEntry("pressure: crossed piece order", kFace, kIndexBytes),
+      BuildGivenEntry("pressure: crossed group starts", kCrossedPieceDestinationCount + 1, kIndexBytes),
       BuildCountedEntry("pressure: cell equations", kCell, kElementBytes<CellEquation>),
       BuildCountedEntry("pressure: equation of cell", kCell, kIndexBytes),
       BuildCountedEntry("pressure: first equation of block", CountedPer::kCellBlock, kIndexBytes),

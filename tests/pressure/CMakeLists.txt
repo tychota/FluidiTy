@@ -121,9 +121,33 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  material_boundary_on_gpu_functional_test
+  SOURCES
+  material_boundary_on_gpu.test.cc
+  LABEL
+  gpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+fluidity_add_test(
   material_boundary_shapes_functional_test
   SOURCES
   material_boundary_shapes.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+fluidity_add_test(
+  material_boundary_steps_in_every_thread_order_functional_test
+  SOURCES
+  material_boundary_steps_in_every_thread_order.test.cc
   LABEL
   cpu
   TIER

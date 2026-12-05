@@ -354,6 +354,15 @@ std::expected<void, PressureFailure> BuildArrays(
     return walk.TakeBuffer("pressure: material boundaries", arrays.material_boundaries);
   });
   then([&] {
+    return walk.TakeBuffer("pressure: crossed piece destinations", arrays.crossed_piece_destinations);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: crossed piece order", arrays.crossed_piece_order);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: crossed group starts", arrays.crossed_group_starts);
+  });
+  then([&] {
     return walk.TakeBuffer("pressure: cell equations", arrays.cell_equations);
   });
   then([&] {

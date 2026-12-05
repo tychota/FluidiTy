@@ -94,6 +94,12 @@ struct PressureArrays {
 
   // Entry group 4: the equations and their connections.
   Buffer<MaterialBoundary> material_boundaries;  // One per face place at most.
+  // The crossed pieces of the GPU half of FindMaterialBoundaries (material_boundary_steps.h): the destination of each
+  // face place of the range, the face places of the range listed by destination, and the start of each destination
+  // group.
+  Buffer<std::uint32_t> crossed_piece_destinations;  // One per face place.
+  Buffer<std::uint32_t> crossed_piece_order;  // One per face place.
+  Buffer<std::uint32_t> crossed_group_starts;  // kCrossedPieceDestinationCount + 1.
   Buffer<CellEquation> cell_equations;  // One per cell place at most.
   Buffer<std::uint32_t> equation_of_cell;  // One per cell place.
   Buffer<std::uint32_t> first_equation_of_block;  // One per cell block.
