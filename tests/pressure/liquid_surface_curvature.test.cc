@@ -1,0 +1,231 @@
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <limits>
+#include <memory>
+#include <utility>
+
+#include "fluidity/base/run_on.h"
+#include "fluidity/base/vec3.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/staggered_grid.h"
+#include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/pressure/geometry_snapshot.h"
+#include "fluidity/pressure/geometry_types.h"
+#include "fluidity/pressure/liquid_surface.h"
+#include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/testing/pressure_scenes.h"
+
+namespace fluidity::pressure {
+namespace {
+
+constexpr double kCellWidth = 1e-3;  // m, the cells of the sphere scene.
+constexpr double kSphereRadius = 8 * kCellWidth;  // m.
+constexpr double kSurfaceTension = 0.0728;  // N/m, water against air.
+constexpr double kWaterDensity = 1000.0;  // kg/m3.
+constexpr double kCurvatureTolerance = 0.02;  // Relative, at 8 cell widths.
+constexpr double kLimitTolerance = 1e-4;  // Relative: the limit is a closed formula.
+constexpr double kStepDuration = 1e-4;  // s, shorter than every limit of these scenes.
+constexpr std::uint64_t kStepTry = 5;
+constexpr std::int32_t kCellsPerAxis = 20;  // 5 cell blocks per axis, so the sphere and its curvature points fit.
+
+// The sphere of radius 8 w, with its centre at the lattice corner (10, 10, 10) w plus (0.3, 0.1, 0.2) w, so that no
+// cell centre lies on a symmetry plane of the sphere. The distance is negative inside.
+double ComputeDistanceToSphere(Vec3 position, const void* /*context*/) {
+  const Vec3 centre = {
+      .x = (10.0 + 0.3) * kCellWidth,
+      .y = (10.0 + 0.1) * kCellWidth,
+      .z = (10.0 + 0.2) * kCellWidth,
+  };
+  const double dx = position.x - centre.x;
+  const double dy = position.y - centre.y;
+  const double dz = position.z - centre.z;
+  return std::sqrt((dx * dx) + (dy * dy) + (dz * dz)) - kSphereRadius;
+}
+
+// Liquid below the plane z = 10 m, far above the grid: every cell is liquid, and only the cells at the grid edge touch
+// air or the edge.
+double ComputeDistanceToFarPlane(Vec3 position, const void* /*context*/) {
+  return position.z - 10.0;
+}
+
+double ComputeDistanceToNoSolid(Vec3 /*position*/, const void* /*context*/) {
+  return 1.0;
+}
+
+BufferSizes BuildSizesForBlocks(std::uint32_t block_count) {
+  return {
+      .max_cells = block_count * 64,
+      .max_face_pieces = block_count * 240,
+      .max_corners = block_count * 125,
+      .max_air_pockets = 8,
+      .max_free_solids = 3,
+      .max_boundary_materials = 2,
+  };
+}
+
+// A grid with its distance and solid arrays and its buffers, and the result of FindLiquidSurface on all its blocks.
+struct SurfaceRun {
+  grid::TestGrid test_grid;
+  SurfaceArrays surface;
+  SolidArrays solids;
+  PressureBuffersHeld held;
+  std::expected<GeometrySnapshot, PressureFailure> snapshot = std::unexpected(PressureFailure{});
+};
+
+std::unique_ptr<SurfaceRun>
+BuildSurfaceRun(grid::TestGrid test_grid, SurfaceDistanceFunction distance_to_surface, double surface_tension_max) {
+  auto surface = BuildSurfaceFromFunction(test_grid.grid, distance_to_surface, nullptr, surface_tension_max);
+  auto solids = BuildSolidFromFunction(test_grid.grid, ComputeDistanceToNoSolid, nullptr, nullptr);
+  auto held = BuildHeldPressureBuffers(BuildSizesForBlocks(test_grid.grid.counts().cell_blocks), RunOn::kCpu);
+  EXPECT_TRUE(surface.has_value());
+  EXPECT_TRUE(solids.has_value());
+  EXPECT_TRUE(held.has_value());
+  if (!surface.has_value() || !solids.has_value() || !held.has_value()) {
+    return nullptr;
+  }
+  auto run = std::make_unique<SurfaceRun>(SurfaceRun{
+      .test_grid = std::move(test_grid),
+      .surface = std::move(*surface),
+      .solids = std::move(*solids),
+      .held = std::move(*held),
+  });
+  const LiquidSurfaceInputs inputs = {
+      .grid = &run->test_grid.grid,
+      .blocks = run->test_grid.grid.all_blocks(),
+      .distance_to_surface = run->surface.distances(),
+      .solids = run->solids.coverage(),
+      .step_start_time = 0.0,
+      .step_duration = kStepDuration,
+      .surface_tension_max = surface_tension_max,
+      .lightest_density = surface_tension_max > 0 ? kWaterDensity : 0.0,
+      .step_try = kStepTry,
+  };
+  run->snapshot = FindLiquidSurface(inputs, *run->held.buffers);
+  return run;
+}
+
+std::unique_ptr<SurfaceRun> BuildSphereRun(double surface_tension_max) {
+  auto test_grid =
+      BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = kCellsPerAxis, .y = kCellsPerAxis, .z = kCellsPerAxis});
+  EXPECT_TRUE(test_grid.has_value());
+  if (!test_grid.has_value()) {
+    return nullptr;
+  }
+  return BuildSurfaceRun(std::move(*test_grid), ComputeDistanceToSphere, surface_tension_max);
+}
+
+// The reference for the surface cells of the sphere grid, from the analytic distance alone: a cell whose centre is
+// inside the sphere and that has one of the six points one cell width from its centre outside it. The sphere lies
+// inside the grid, so no cell touches the grid edge.
+bool ComputeIsSurfaceCellOfSphere(Vec3 centre) {
+  if (ComputeDistanceToSphere(centre, nullptr) >= 0) {
+    return false;
+  }
+  const std::array<Vec3, 6> neighbours = {
+      Vec3{.x = centre.x - kCellWidth, .y = centre.y, .z = centre.z},
+      Vec3{.x = centre.x + kCellWidth, .y = centre.y, .z = centre.z},
+      Vec3{.x = centre.x, .y = centre.y - kCellWidth, .z = centre.z},
+      Vec3{.x = centre.x, .y = centre.y + kCellWidth, .z = centre.z},
+      Vec3{.x = centre.x, .y = centre.y, .z = centre.z - kCellWidth},
+      Vec3{.x = centre.x, .y = centre.y, .z = centre.z + kCellWidth},
+  };
+  return std::ranges::any_of(neighbours, [](const Vec3& neighbour) {
+    return ComputeDistanceToSphere(neighbour, nullptr) >= 0;
+  });
+}
+
+// Checks the curvature of the cell at `place`: for a surface cell of the reference, near that of the sphere through its
+// centre, 2 / (R + centre distance): the centre lies up to 0.87 w inside the surface, so that is up to 14 % above
+// 2 / R = 250 1/m, which stays a lower bound; for any other cell, 0. Returns whether the cell is a surface cell.
+bool CheckCurvatureOfCell(const grid::GridTables& tables, const GeometrySnapshot& snapshot, std::uint32_t place) {
+  const grid::CellPlaceIndex cell = {.value = place};
+  const double surface_curvature = snapshot.cells->data()[place].surface_curvature;
+  const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+  if (!ComputeIsSurfaceCellOfSphere(centre)) {
+    EXPECT_EQ(surface_curvature, 0.0) << "other cell at place " << place;
+    return false;
+  }
+  const double centre_distance = ComputeDistanceToSphere(centre, nullptr);
+  const double expected_curvature = 2.0 / (kSphereRadius + centre_distance);
+  EXPECT_NEAR(surface_curvature, expected_curvature, kCurvatureTolerance * expected_curvature)
+      << "surface cell at place " << place;
+  EXPECT_GT(surface_curvature, (1.0 - kCurvatureTolerance) * 2.0 / kSphereRadius) << "place " << place;
+  return true;
+}
+
+TEST(FindLiquidSurface, SphereSurfaceCells_CurvatureNearTwoOverRadius) {
+  const std::unique_ptr<SurfaceRun> run = BuildSphereRun(kSurfaceTension);
+  ASSERT_NE(run, nullptr);
+  ASSERT_TRUE(run->snapshot.has_value());
+  const grid::GridTables tables = run->test_grid.grid.tables(RunOn::kCpu);
+  const std::uint32_t cell_place_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  std::size_t surface_cell_count = 0;
+  for (std::uint32_t place = 0; place < cell_place_count; ++place) {
+    if (!grid::ComputeIsActiveCellPlace(tables, {.value = place})) {
+      continue;
+    }
+    if (CheckCurvatureOfCell(tables, *run->snapshot, place)) {
+      ++surface_cell_count;
+    }
+  }
+  // 4 pi R^2 / w^2 = 804 cells of area w^2 would cover the sphere; the cells that touch air by a face are fewer.
+  EXPECT_GT(surface_cell_count, 500U);
+  EXPECT_LT(surface_cell_count, 1000U);
+}
+
+TEST(FindLiquidSurface, SphereAtZeroSurfaceTension_EveryCurvatureIsZero) {
+  const std::unique_ptr<SurfaceRun> run = BuildSphereRun(0.0);
+  ASSERT_NE(run, nullptr);
+  ASSERT_TRUE(run->snapshot.has_value());
+  const grid::GridTables tables = run->test_grid.grid.tables(RunOn::kCpu);
+  const std::uint32_t cell_place_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  for (std::uint32_t place = 0; place < cell_place_count; ++place) {
+    EXPECT_EQ(run->snapshot->cells->data()[place].surface_curvature, 0.0);
+  }
+}
+
+TEST(FindLiquidSurface, SphereAtZeroSurfaceTension_StepLimitIsInfinite) {
+  const std::unique_ptr<SurfaceRun> run = BuildSphereRun(0.0);
+  ASSERT_NE(run, nullptr);
+  ASSERT_TRUE(run->snapshot.has_value());
+  EXPECT_EQ(run->snapshot->surface_tension_step_limit, std::numeric_limits<double>::infinity());
+}
+
+TEST(FindLiquidSurface, SphereStepLimit_IsTheClosedFormAtTheCellWidth) {
+  // Water, sigma 0.0728, w = 1 mm: sqrt(1000 x 1e-9 / (4 pi x 0.0728)) = 1.0455e-3 s.
+  const std::unique_ptr<SurfaceRun> run = BuildSphereRun(kSurfaceTension);
+  ASSERT_NE(run, nullptr);
+  ASSERT_TRUE(run->snapshot.has_value());
+  EXPECT_NEAR(run->snapshot->surface_tension_step_limit, 1.0455e-3, kLimitTolerance * 1.0455e-3);
+}
+
+TEST(FindLiquidSurface, StepLimit_IsSmallestOverSurfaceCells) {
+  // Big cells of 0.2 m wide, the 8 middle ones split into cells of 0.1 m wide. The liquid fills the grid, so the only
+  // surface cells are the big cells at the grid edge: the limit is that of 0.2 m, 1.0455 s x 2^1.5 = 2.957 s. A limit
+  // over every cell would be that of the small cells, 1.0455 s, which are smaller and are not surface cells.
+  auto test_grid = BuildTwoLevelGrid(
+      RunOn::kCpu,
+      {.x = -0.4, .y = -0.4, .z = -0.4},
+      0.1,
+      {.x = 4, .y = 4, .z = 4},
+      {.low_corner = {.x = -0.2, .y = -0.2, .z = -0.2}, .high_corner = {.x = 0.2, .y = 0.2, .z = 0.2}}
+  );
+  ASSERT_TRUE(test_grid.has_value());
+  const std::unique_ptr<SurfaceRun> run =
+      BuildSurfaceRun(std::move(*test_grid), ComputeDistanceToFarPlane, kSurfaceTension);
+  ASSERT_NE(run, nullptr);
+  ASSERT_TRUE(run->snapshot.has_value());
+  const double big_cell_limit = 1.0455 * std::pow(2.0, 1.5);
+  EXPECT_NEAR(run->snapshot->surface_tension_step_limit, big_cell_limit, kLimitTolerance * big_cell_limit);
+}
+
+}  // namespace
+}  // namespace fluidity::pressure

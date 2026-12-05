@@ -34,6 +34,7 @@ constexpr double kCellWidth = 0.1;  // m, the cells of the box scenes: 4 x 4 x 4
 constexpr double kCellVolume = kCellWidth * kCellWidth * kCellWidth;  // m3.
 constexpr double kPieceArea = kCellWidth * kCellWidth;  // m2.
 constexpr double kTolerance = 1e-14;  // Areas and volumes of a few operations on numbers of the size of 1e-3.
+constexpr double kLightestDensity = 1000.0;  // kg/m3, water.
 constexpr std::uint64_t kStepTry = 7;
 constexpr std::uint64_t kMarkBefore = 9;  // A mark that a check leaves alone and a write sets to 0.
 
@@ -92,6 +93,7 @@ struct SceneFunctions {
   const void* surface_context = nullptr;
   SurfaceDistanceFunction distance_to_solid = ComputeDistanceToNoSolid;
   SolidNormalVelocityFunction solid_normal_velocity = nullptr;
+  double surface_tension_max = 0;  // N/m: above 0 writes the curvature cells and asks FindLiquidSurface for curvature.
 };
 
 // A grid, its distance and solid arrays written from functions, and buffers for the grid's blocks.
@@ -100,6 +102,8 @@ struct Scene {
   SurfaceArrays surface;
   SolidArrays solids;
   PressureBuffersHeld held;
+  double surface_tension_max = 0;  // N/m.
+  double step_duration = 0.01;  // s.
 
   [[nodiscard]] LiquidSurfaceInputs inputs() const {
     return {
@@ -108,14 +112,21 @@ struct Scene {
         .distance_to_surface = surface.distances(),
         .solids = solids.coverage(),
         .step_start_time = 0.25,
-        .step_duration = 0.01,
+        .step_duration = step_duration,
+        .surface_tension_max = surface_tension_max,
+        .lightest_density = surface_tension_max > 0 ? kLightestDensity : 0.0,
         .step_try = kStepTry,
     };
   }
 };
 
 std::unique_ptr<Scene> BuildSceneOnGrid(grid::TestGrid test_grid, const SceneFunctions& functions) {
-  auto surface = BuildSurfaceFromFunction(test_grid.grid, functions.distance_to_surface, functions.surface_context, 0);
+  auto surface = BuildSurfaceFromFunction(
+      test_grid.grid,
+      functions.distance_to_surface,
+      functions.surface_context,
+      functions.surface_tension_max
+  );
   EXPECT_TRUE(surface.has_value());
   auto solids =
       BuildSolidFromFunction(test_grid.grid, functions.distance_to_solid, functions.solid_normal_velocity, nullptr);
@@ -130,6 +141,7 @@ std::unique_ptr<Scene> BuildSceneOnGrid(grid::TestGrid test_grid, const SceneFun
       .surface = std::move(*surface),
       .solids = std::move(*solids),
       .held = std::move(*held),
+      .surface_tension_max = functions.surface_tension_max,
   });
 }
 
@@ -606,6 +618,67 @@ TEST(FindLiquidSurface, NotFiniteCorner_IsNotFiniteAtThePlace) {
   ASSERT_FALSE(snapshot.has_value());
   EXPECT_EQ(snapshot.error().error, PressureError::kNotFinite);
   EXPECT_EQ(snapshot.error().cell_index.value, 0U);
+  EXPECT_EQ(ToGeometryMark(*scene), 0U);
+}
+
+constexpr double kWaterSurfaceTension = 0.0728;  // N/m.
+
+TEST(FindLiquidSurface, StepLongerThanLimit_IsStepTooLongForSurfaceTension) {
+  // Cells of 0.1 m, water: sqrt(1000 x 0.1^3 / (4 pi x 0.0728)) = 1.0455 s, from 1.0455e-3 s at 1 mm and the scaling
+  // w^(3/2). A step of 2 s is longer.
+  double height = 0.2;
+  const std::unique_ptr<Scene> scene = BuildBoxScene({
+      .distance_to_surface = ComputeDistanceToHorizontalPlane,
+      .surface_context = &height,
+      .surface_tension_max = kWaterSurfaceTension,
+  });
+  ASSERT_NE(scene, nullptr);
+  scene->step_duration = 2.0;
+  ToGeometryMark(*scene) = kMarkBefore;
+
+  const std::expected<GeometrySnapshot, PressureFailure> snapshot =
+      FindLiquidSurface(scene->inputs(), *scene->held.buffers);
+
+  ASSERT_FALSE(snapshot.has_value());
+  EXPECT_EQ(snapshot.error().error, PressureError::kStepTooLongForSurfaceTension);
+  EXPECT_EQ(snapshot.error().magnitude, 2.0);
+  EXPECT_NEAR(snapshot.error().limit, 1.0455, 1.0455e-4);
+  EXPECT_EQ(ToGeometryMark(*scene), 0U);
+}
+
+TEST(FindLiquidSurface, StepShorterThanLimit_SnapshotCarriesTheLimit) {
+  double height = 0.2;
+  const std::unique_ptr<Scene> scene = BuildBoxScene({
+      .distance_to_surface = ComputeDistanceToHorizontalPlane,
+      .surface_context = &height,
+      .surface_tension_max = kWaterSurfaceTension,
+  });
+  ASSERT_NE(scene, nullptr);
+
+  const std::expected<GeometrySnapshot, PressureFailure> snapshot =
+      FindLiquidSurface(scene->inputs(), *scene->held.buffers);
+
+  ASSERT_TRUE(snapshot.has_value());
+  EXPECT_NEAR(snapshot->surface_tension_step_limit, 1.0455, 1.0455e-4);
+  EXPECT_EQ(ToGeometryMark(*scene), kStepTry);
+}
+
+TEST(FindLiquidSurface, FlatDistanceAtSurfaceCell_IsSurfaceDirectionUnclear) {
+  // Liquid everywhere, so the distance is -1 m at every point: the cells at the grid edge are surface cells, and their
+  // gradient is 0. The first in ascending cell place is cell {0, 0, 0}.
+  const std::unique_ptr<Scene> scene = BuildBoxScene({
+      .distance_to_surface = ComputeDistanceInsideLiquid,
+      .surface_tension_max = kWaterSurfaceTension,
+  });
+  ASSERT_NE(scene, nullptr);
+  ToGeometryMark(*scene) = kMarkBefore;
+
+  const std::expected<GeometrySnapshot, PressureFailure> snapshot =
+      FindLiquidSurface(scene->inputs(), *scene->held.buffers);
+
+  ASSERT_FALSE(snapshot.has_value());
+  EXPECT_EQ(snapshot.error().error, PressureError::kSurfaceDirectionUnclear);
+  EXPECT_EQ(snapshot.error().cell_index.value, ToCellPlace({.x = 0, .y = 0, .z = 0}));
   EXPECT_EQ(ToGeometryMark(*scene), 0U);
 }
 

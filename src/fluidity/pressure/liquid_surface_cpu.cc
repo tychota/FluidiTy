@@ -1,7 +1,10 @@
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <limits>
+#include <span>
 
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/scalar_math.h"
@@ -17,6 +20,7 @@
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/surface_tension.h"
 
 namespace fluidity::pressure {
 namespace {
@@ -184,13 +188,59 @@ std::expected<std::uint32_t, PressureFailure> ApplyFacePiecePass(const LiquidSur
   return lengthened_distance_count;
 }
 
+// For this file only: the record of the curvature points of the cell place `cell_place`, or null when `records` has
+// none. `records` is sorted by cell place, as SurfaceDistances::around_surface_cells is.
+const DistancesAtCurvaturePoints*
+FindRecordOfCell(std::span<const DistancesAtCurvaturePoints> records, std::uint32_t cell_place) {
+  const auto found =
+      std::ranges::lower_bound(records, cell_place, std::less<>{}, [](const DistancesAtCurvaturePoints& record) {
+        return record.cell_index.value;
+      });
+  if (found == records.end() || found->cell_index.value != cell_place) {
+    return nullptr;
+  }
+  return &*found;
+}
+
+// For this file only: pass 5 (step 6, and step 7 over the same cells). Writes the surface_curvature of every surface
+// cell of the range, in ascending cell place, stops at the first failure, and returns the smallest step limit over the
+// surface cells (+infinity when there is none). A surface cell without a record of curvature points is a state that
+// ComputeDistanceToSurface does not produce when it ran with the same surface tension: kInternalFault.
+std::expected<double, PressureFailure> ApplyCurvaturePass(
+    const LiquidSurfaceCall& call,
+    std::span<const DistancesAtCurvaturePoints> records,
+    double surface_tension,
+    double lightest_density
+) {
+  const std::uint32_t first_place = call.blocks.first_block * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  const std::uint32_t end_place =
+      first_place + (call.blocks.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock));
+  double smallest_step_limit = std::numeric_limits<double>::infinity();
+  for (std::uint32_t cell_place = first_place; cell_place < end_place; ++cell_place) {
+    if (!ComputeIsSurfaceCell(call, cell_place)) {
+      continue;
+    }
+    const DistancesAtCurvaturePoints* record = FindRecordOfCell(records, cell_place);
+    if (record == nullptr) {
+      return std::unexpected(ToLiquidSurfaceItemFailure(PressureError::kInternalFault, kPassCurvature, cell_place));
+    }
+    const SurfaceCellResult result = ComputeSurfaceCellAt(call, cell_place, *record, surface_tension, lightest_density);
+    if (result.error != PressureError::kNone) {
+      return std::unexpected(ToLiquidSurfaceItemFailure(result.error, kPassCurvature, cell_place));
+    }
+    call.cells[cell_place].surface_curvature = result.surface_curvature;
+    smallest_step_limit = std::min(smallest_step_limit, result.step_limit);
+  }
+  return smallest_step_limit;
+}
+
 }  // namespace
 
 std::expected<GeometrySnapshot, PressureFailure>
 FindLiquidSurface(const LiquidSurfaceInputs& inputs, PressureBuffers& buffers) {
   // Steps: 1 check the numbers  2 check the arrays are given  3 check the range  4 check the arrays hold the grid
   //   5 check the processors  then the passes: pass 1 the cells (steps 2, 3 and 8 of the design), pass 2 the face
-  //   pieces (steps 4 and 5)
+  //   pieces (steps 4 and 5), pass 5 the curvature and the step limit (steps 6 and 7)
   PressureArrays& arrays = ToPressureArrays(buffers);
   if (const std::expected<void, PressureFailure> checked = CheckNumbers(inputs); !checked.has_value()) {
     return std::unexpected(checked.error());
@@ -232,6 +282,30 @@ FindLiquidSurface(const LiquidSurfaceInputs& inputs, PressureBuffers& buffers) {
     return std::unexpected(lengthened_distance_count.error());
   }
 
+  // Steps 6 and 7: curvature and the step limit, only with surface tension.
+  double surface_tension_step_limit = std::numeric_limits<double>::infinity();
+  if (inputs.surface_tension_max > 0.0) {
+    const std::expected<double, PressureFailure> smallest_step_limit = ApplyCurvaturePass(
+        call,
+        inputs.distance_to_surface.around_surface_cells,
+        inputs.surface_tension_max,
+        inputs.lightest_density
+    );
+    if (!smallest_step_limit.has_value()) {
+      return std::unexpected(smallest_step_limit.error());
+    }
+    surface_tension_step_limit = *smallest_step_limit;
+    if (inputs.step_duration > surface_tension_step_limit) {
+      return std::unexpected(
+          PressureFailure{
+              .error = PressureError::kStepTooLongForSurfaceTension,
+              .magnitude = inputs.step_duration,
+              .limit = surface_tension_step_limit,
+          }
+      );
+    }
+  }
+
   arrays.geometry_step_try = inputs.step_try;
   return GeometrySnapshot{
       .cells = &arrays.cell_geometry,
@@ -240,7 +314,7 @@ FindLiquidSurface(const LiquidSurfaceInputs& inputs, PressureBuffers& buffers) {
       .step_duration = inputs.step_duration,
       .grid_version = inputs.grid->version(),
       .lengthened_distance_count = *lengthened_distance_count,
-      .surface_tension_step_limit = std::numeric_limits<double>::infinity(),
+      .surface_tension_step_limit = surface_tension_step_limit,
       .cell_eighths = nullptr,
       .face_piece_centres = nullptr,
       .step_try = inputs.step_try,

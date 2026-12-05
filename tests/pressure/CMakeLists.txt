@@ -73,6 +73,18 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  liquid_surface_curvature_functional_test
+  SOURCES
+  liquid_surface_curvature.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+fluidity_add_test(
   liquid_surface_geometry_functional_test
   SOURCES
   liquid_surface_geometry.test.cc

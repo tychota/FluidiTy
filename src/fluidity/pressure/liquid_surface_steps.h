@@ -12,23 +12,28 @@
 //   distances: see FindLiquidSurface (pressure/liquid_surface.h). Example: 0.1 m cells, a liquid plane at height 0.2 m,
 //   no solid: the cell below the plane has centre distance -0.05 m and filled_volume 0.001 m3, so it is kLiquid; the
 //   face piece above it has the other centre at +0.05 m, so it is kLiquidToAir with liquid_share 0.5 and
-//   pressure_distance 0.05 m. Two passes follow each other: pass 1 gives every cell place of the range, pass 2 every
-//   face place of the blocks of the range. A failing item is reported with its pass and place, and the first failure
-//   is the first in ascending place of the first failing pass.
+//   pressure_distance 0.05 m. Passes follow each other: pass 1 gives every cell place of the range, pass 2 every
+//   face place of the blocks of the range, and pass 5 the curvature of each surface cell (a kLiquid cell that touches
+//   air or the grid edge) with the longest step surface tension allows there. A failing item is reported with its pass
+//   and place, and the first failure is the first in ascending place of the first failing pass.
 //
 // Words:
 //   centre distance  the distance to the liquid surface at a cell's centre, m, negative inside the liquid
-// Owns:    kPassClipCells, kPassClipFacePieces, LiquidSurfaceCall, CellGeometryResult, FacePieceResult,
+//   surface cell     a kLiquid cell with a side that touches air or the grid edge, across any part of the side
+// Owns:    kPassClipCells, kPassClipFacePieces, kPassCurvature, ComputeIsSurfaceCell, SurfaceCellResult,
+//          ComputeSurfaceCellAt, LiquidSurfaceCall, CellGeometryResult, FacePieceResult,
 // ReadCellDistances,
 //          SplitRule, ComputeCellGeometryWithRule, ComputeCellContentAt, ComputeCellGeometryAt, FaceSide, ReadFaceSide,
 //          ApplyFacePieceEnds, ComputeFacePieceGeometryAt, ToLiquidSurfaceItemFailure
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), GridTables,
 // ComputeCellWidth,
 //          ToSizeLevel, ComputeIsActiveCellPlace, ComputeFaceArea, ComputeCellCenterDistance, FindCellLow, FindCellHigh
-//          (grid/grid_tables.h), FindCornerPlaces (grid/cell_corners.h), the id types (grid/grid_ids.h),
-//          ComputeFaceAreas, ComputeCellVolumes, CheckCellSplitBySolid, ComputeLiquidShare
+//          (grid/grid_tables.h), FindFacePieces (grid/touching_cells.h), FindCornerPlaces (grid/cell_corners.h), the id
+//          types (grid/grid_ids.h), ComputeFaceAreas, ComputeCellVolumes, CheckCellSplitBySolid, ComputeLiquidShare
 //          (pressure/geometry_clip_math.h), CellGeometry, FacePieceGeometry (pressure/geometry_types.h), PressureError,
-//          PressureFailure (pressure/pressure_error.h), kFailureKeyPassLimit (pressure/pressure_status_record.h)
+//          PressureFailure (pressure/pressure_error.h), kFailureKeyPassLimit (pressure/pressure_status_record.h),
+//          DistancesAtCurvaturePoints, ComputeSurfaceCurvature, ComputeSurfaceTensionStepLimit
+//          (pressure/surface_tension.h)
 // Used by: the CPU half of FindLiquidSurface (pressure/liquid_surface_cpu.cc) and the tests of the steps
 // Read:    docs/method-paper/fluidity-method.typ <sec-liquid-surface>
 
@@ -41,10 +46,12 @@
 #include "fluidity/grid/cell_corners.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/touching_cells.h"
 #include "fluidity/pressure/geometry_clip_math.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_status_record.h"
+#include "fluidity/pressure/surface_tension.h"
 
 namespace fluidity::pressure {
 
@@ -58,6 +65,11 @@ inline constexpr std::uint32_t kPassClipFacePieces = 2;
 static_assert(kPassClipCells < kFailureKeyPassLimit, "a pass number must fit the failure key");
 static_assert(kPassClipFacePieces < kFailureKeyPassLimit, "a pass number must fit the failure key");
 static_assert(kPassClipCells < kPassClipFacePieces, "the CPU half runs the cells first");
+// Step 6, the curvature of the surface cells (cell place). Numbers 3 and 4 belong to the passes that fill the cell
+// eighths and the face piece centres, which run before it.
+inline constexpr std::uint32_t kPassCurvature = 5;
+static_assert(kPassCurvature < kFailureKeyPassLimit, "a pass number must fit the failure key");
+static_assert(kPassClipFacePieces < kPassCurvature, "the CPU half runs the curvature after the face pieces");
 
 // Everything the per-item functions read and write, valid on the processor the functions run on.
 struct LiquidSurfaceCall {
@@ -318,6 +330,77 @@ ComputeFacePieceGeometryAt(const LiquidSurfaceCall& call, std::uint32_t face_pla
     return result;
   }
   ApplyFacePieceEnds(low_side, high_side, grid::ComputeCellCenterDistance(call.tables, face), result);
+  return result;
+}
+
+// Says whether the cell at `cell_place` is a surface cell: kLiquid in call.cells, with a side that touches air (a cell
+// across it whose centre distance is 0 or more) or the grid edge, across any part of the side. A cell beside a size
+// step has up to four face pieces on a side, so every cell across it is seen. This is the rule of
+// CurvatureRule::kLiquidBesideAir (pressure/distance_to_surface_steps.h), which chose the cells that have curvature
+// points, with liquid meaning kLiquid in call.cells rather than a centre distance below 0 alone.
+// Requires: pass 1 has written call.cells for the cell place; call.centre_distance_to_surface holds the cells across
+// each face piece of the cell.
+FLUIDITY_CPU_AND_GPU inline bool
+ComputeIsSurfaceCell(const LiquidSurfaceCall& call, std::uint32_t cell_place) noexcept {
+  if (call.cells[cell_place].content != CellContent::kLiquid) {
+    return false;
+  }
+  const grid::CellPlaceIndex cell = {.value = cell_place};
+  const grid::CellFacePieces face_pieces = grid::FindFacePieces(call.tables, cell);
+  for (int piece = 0; piece < face_pieces.count; ++piece) {
+    const grid::FacePlaceIndex face = face_pieces.faces[piece];
+    const grid::CellPlaceIndex low_cell = grid::FindCellLow(call.tables, face);
+    const grid::CellPlaceIndex high_cell = grid::FindCellHigh(call.tables, face);
+    const grid::CellPlaceIndex other_cell = low_cell.value == cell_place ? high_cell : low_cell;
+    if (other_cell.value == grid::kNoIndex) {
+      return true;
+    }
+    if (call.centre_distance_to_surface[other_cell.value] >= 0.0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The curvature of a surface cell and the longest step surface tension allows at it.
+struct SurfaceCellResult {
+  double surface_curvature = 0;  // 1/m, positive where the liquid bulges out. Meaningful when error is kNone.
+  double step_limit = 0;  // s. Meaningful when error is kNone.
+  // kNone; kNotFinite or kSurfaceDirectionUnclear (ComputeSurfaceCurvature); kInternalFault (a place of a block the
+  // grid does not have).
+  PressureError error = PressureError::kNone;
+};
+
+// Step 6 and step 7 for one surface cell: computes its curvature from the centre distance and the distances at its 18
+// curvature points (`around`, at the cell's own width), and the step limit sqrt((0 + lightest_density) w^3 / (4 pi
+// surface_tension)) with w the cell's width (0 for the density of the air side).
+// Requires: `around` holds the points of the cell at `cell_place`; surface_tension and lightest_density are above 0
+// and finite; call.centre_distance_to_surface holds the cell's centre.
+FLUIDITY_CPU_AND_GPU inline SurfaceCellResult ComputeSurfaceCellAt(
+    const LiquidSurfaceCall& call,
+    std::uint32_t cell_place,
+    const DistancesAtCurvaturePoints& around,
+    double surface_tension,
+    double lightest_density
+) noexcept {
+  SurfaceCellResult result;
+  const grid::CellBlockIndex block = grid::ToCellBlockIndex(grid::CellPlaceIndex{cell_place});
+  if (block.value >= call.tables.block_count) {
+    result.error = PressureError::kInternalFault;
+    return result;
+  }
+  const double cell_width = grid::ComputeCellWidth(call.tables.frame, grid::ToSizeLevel(call.tables, block));
+  result.error = ComputeSurfaceCurvature(
+      call.centre_distance_to_surface[cell_place],
+      around.distance,
+      cell_width,
+      &result.surface_curvature
+  );
+  if (result.error != PressureError::kNone) {
+    return result;
+  }
+  constexpr double kDensityOfAir = 0.0;  // kg/m3, the air side of the surface has no density here.
+  result.step_limit = ComputeSurfaceTensionStepLimit(kDensityOfAir, lightest_density, cell_width, surface_tension);
   return result;
 }
 
