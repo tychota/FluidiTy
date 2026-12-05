@@ -1088,8 +1088,8 @@ struct ViscousScene {
 };
 
 // Builds a viscous scene: liquid below `liquid_height_in_floor` m above the floor of the small cells, and a solid
-// slanted through the cell {1, 2, 0} of the box (or the cell whose low corner is 0.1 m, 0.2 m from the grid's) at 0.4
-// of that height.
+// slanted through the cell {1, 2, 0} of the box (or the cell of the two-size grid that holds the anchor (-0.25, -0.15)
+// m) at 0.4 of that height.
 ViscousScene BuildViscousScene(ViscousGrid kind, double liquid_height_in_floor) {
   const Vec3 origin =
       kind == ViscousGrid::kBox ? Vec3{.x = 0.37, .y = -0.21, .z = 0.12} : Vec3{.x = -0.4, .y = -0.4, .z = -0.4};
@@ -1203,6 +1203,12 @@ TEST(FindLiquidSurface, CoveredCentresAndArea_Exact) {
           EXPECT_NEAR(eighths.liquid_covered_solid_centre.x, exact.centre.x, kRelativeTolerance * cell_width);
           EXPECT_NEAR(eighths.liquid_covered_solid_centre.y, exact.centre.y, kRelativeTolerance * cell_width);
           EXPECT_NEAR(eighths.liquid_covered_solid_centre.z, exact.centre.z, kRelativeTolerance * cell_width);
+        } else {
+          // Nothing is covered: the centre is the cell's own centre.
+          const double tolerance = kRelativeTolerance * cell_width;
+          EXPECT_NEAR(eighths.liquid_covered_solid_centre.x, 0.5 * (box.low.x + box.high.x), tolerance);
+          EXPECT_NEAR(eighths.liquid_covered_solid_centre.y, 0.5 * (box.low.y + box.high.y), tolerance);
+          EXPECT_NEAR(eighths.liquid_covered_solid_centre.z, 0.5 * (box.low.z + box.high.z), tolerance);
         }
       }
       EXPECT_GT(covered_cell_count, 0);
@@ -1213,7 +1219,7 @@ TEST(FindLiquidSurface, CoveredCentresAndArea_Exact) {
 TEST(FindLiquidSurface, FacePieceCentres_AreWorldCentresOfTheWetOpenPart) {
   // No solid, liquid below the plane z = 0.12 + 0.05 m in a box whose low corner is (0.37, -0.21, 0.12) m. A piece of
   // axis x or y in the bottom layer is cut by the plane at half its height, so its wet part is the lower half, with
-  // centre z = 0.12 + 0.025 m. A piece of axis z at the floor lies wholly in the liquid and one a layer up wholly in
+  // centre z = 0.12 + 0.025 m. A piece of axis z at the floor lies wholly in the liquid and one two layers up wholly in
   // air: both keep their own centre.
   double height = 0.12 + 0.05;
   auto test_grid = BuildBoxGrid(RunOn::kCpu, {.x = 0.37, .y = -0.21, .z = 0.12}, kCellWidth, {.x = 4, .y = 4, .z = 4});
@@ -1268,7 +1274,9 @@ TEST(FindLiquidSurface, FacePieceCentres_AreWorldCentresOfTheWetOpenPart) {
 
 TEST(FindLiquidSurface, FacePieceCentres_TwoSizeGridAcrossAStep) {
   // Box [-0.2, 0.2) m with cells of 0.1 m inside cells of 0.2 m, no solid, liquid below z = -0.2 + 0.03 m: the piece of
-  // axis x at x = 0 m, centre (y, z) = (-0.15, -0.15), is wet below z = -0.17 m: wet part centre z = -0.2 + 0.015 m.
+  // axis x at x = 0.2 m, the step between the cells of 0.1 m and the cells of 0.2 m beyond, centre (y, z) = (-0.15,
+  // -0.15), is wet below z = -0.17 m: wet part centre z = -0.2 + 0.015 m. A centre placed from the corner 0 and the
+  // width of the high (big) cell would give y = -0.1 m.
   double height = -0.2 + 0.03;
   auto test_grid = BuildTwoLevelGrid(
       RunOn::kCpu,
@@ -1291,10 +1299,10 @@ TEST(FindLiquidSurface, FacePieceCentres_TwoSizeGridAcrossAStep) {
       FindLiquidSurface(scene->inputs(), *scene->held.buffers);
   ASSERT_TRUE(snapshot.has_value());
   const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
-  const std::uint32_t piece = FindPieceAt(tables, Axis::kX, {.x = 0.0, .y = -0.15, .z = -0.15});
+  const std::uint32_t piece = FindPieceAt(tables, Axis::kX, {.x = 0.2, .y = -0.15, .z = -0.15});
   ASSERT_NE(piece, grid::kNoIndex);
   const Vec3 centre = snapshot->face_piece_centres->data()[piece].liquid_covered_open_centre;
-  EXPECT_NEAR(centre.x, 0.0, 1e-12);
+  EXPECT_NEAR(centre.x, 0.2, 1e-12);
   EXPECT_NEAR(centre.y, -0.15, 1e-12);
   EXPECT_NEAR(centre.z, -0.2 + 0.015, 1e-12);
 }
@@ -1346,6 +1354,32 @@ TEST(FindLiquidSurface, ViscosityAskedWithoutTheArrays_IsBadInput) {
   ASSERT_FALSE(snapshot.has_value());
   EXPECT_EQ(snapshot.error().error, PressureError::kBadInput);
   EXPECT_EQ(ToGeometryMark(*scene), kMarkBefore);
+}
+
+TEST(FindLiquidSurface, ViscosityOnAGridWithMoreBlocksThanTheBuffers_IsWrongGridVersion) {
+  // The buffers were built with the viscous arrays for one block; the grid has more. The block count is the failure,
+  // not the size of the viscous arrays.
+  double height = 0.2;
+  auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = 8, .y = 4, .z = 4});
+  ASSERT_TRUE(test_grid.has_value());
+  ASSERT_GT(test_grid->grid.counts().cell_blocks, 1U);
+  const std::unique_ptr<Scene> scene = BuildSceneOnGrid(
+      std::move(*test_grid),
+      {
+          .distance_to_surface = ComputeDistanceToHorizontalPlane,
+          .surface_context = &height,
+          .has_viscous_ingredient = true,
+      }
+  );
+  ASSERT_NE(scene, nullptr);
+  auto small_buffers = BuildHeldPressureBuffers(BuildSizesForBlocks(1, true), RunOn::kCpu);
+  ASSERT_TRUE(small_buffers.has_value());
+
+  const std::expected<GeometrySnapshot, PressureFailure> snapshot =
+      FindLiquidSurface(scene->inputs(), *small_buffers->buffers);
+
+  ASSERT_FALSE(snapshot.has_value());
+  EXPECT_EQ(snapshot.error().error, PressureError::kWrongGridVersion);
 }
 
 TEST(LiquidSurfacePasses, EighthsAndCentres_HaveTheDesignKeys) {

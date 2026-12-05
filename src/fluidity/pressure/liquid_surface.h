@@ -240,15 +240,26 @@ struct LiquidSurfaceInputs {
 //   ComputeLiquidShare of the two centre distances, 1 at a grid edge, raised to at least kMinLiquidShare and counted in
 //   lengthened_distance_count when raised; pressure_distance the share times the centre distance. A piece with no
 //   liquid end keeps liquid_share 1 and pressure_distance 0.
-//   When surface_tension_max is above 0, pass 5, the third that runs, follows (steps 6 and 7): for each surface cell,
-//   in ascending cell place, surface_curvature is ComputeSurfaceCurvature of its centre distance and the 18 distances
-//   of its curvature points at the cell's own width (distance_to_surface.around_surface_cells), positive where the
-//   liquid bulges out; the step limit of the cell is ComputeSurfaceTensionStepLimit(0, lightest_density, w,
-//   surface_tension_max), and the snapshot's surface_tension_step_limit is the smallest over the surface cells, not
-//   over all cells. Every other cell has surface_curvature 0. With surface_tension_max 0 no curvature is computed,
-//   every surface_curvature is 0 and the limit is +infinity; a call with no surface cell has the limit +infinity too.
+//   With has_viscous_ingredient, passes 3 and 4 follow (step 3b). Pass 3 writes the CellEighthGeometry of each cell
+//   place of the range, in ascending cell place: the 8 filled volumes of the cell's eighths (ComputeCellEighthVolumes),
+//   which add up to filled_volume within round-off, the area of the solid surface that liquid touches and its centre
+//   (ComputeLiquidCoveredSolid, in world metres: the cell's corner 0 position plus the offset). A place with no active
+//   cell gets the default value; a cell with no covered solid has area 0 and its own centre. Pass 4 writes the
+//   FacePieceCentre of each face place of the range's blocks, in ascending face place: the world centre of the part of
+//   the piece that is open and in liquid (ComputeLiquidCoveredOpenCentre), the piece's own centre when that part is
+//   empty; a place with no face piece gets the default value. Neither pass clips again: both read the corner distances
+//   the clip passes read.
+//   When surface_tension_max is above 0, pass 5 follows, the third that runs without a viscous ingredient and the
+//   fifth with one (steps 6 and 7): for each surface cell, in ascending cell place, surface_curvature is
+//   ComputeSurfaceCurvature of its centre distance and the 18 distances of its curvature points at the cell's own width
+//   (distance_to_surface.around_surface_cells), positive where the liquid bulges out; the step limit of the cell is
+//   ComputeSurfaceTensionStepLimit(0, lightest_density, w, surface_tension_max), and the snapshot's
+//   surface_tension_step_limit is the smallest over the surface cells, not over all cells. Every other cell has
+//   surface_curvature 0. With surface_tension_max 0 no curvature is computed, every surface_curvature is 0 and the
+//   limit is +infinity; a call with no surface cell has the limit +infinity too.
 // Units: m, m2, m3, s, N/m, as the fields of CellGeometry and FacePieceGeometry say.
-// Order: ascending cell place, then ascending face place. The failure reported is the first of that order.
+// Order: pass 1 (ascending cell place), pass 2 (ascending face place), pass 3 (ascending cell place), pass 4
+//   (ascending face place), then pass 5 (ascending cell place). The failure reported is the first of that order.
 // Processors: on the CPU one loop for each pass stops at the first failure. On the GPU one GPU function runs each pass
 //   (pressure/liquid_surface_gpu.h), with one thread for each cell place of the range or each face place of its
 //   blocks, and the call reads the failure after passes 1 and 2, after passes 3 and 4 and after pass 5. The failure is
@@ -269,8 +280,10 @@ struct LiquidSurfaceInputs {
 // Fails: kBadInput          step_try is 0; a time, duration, surface tension or density out of range; a null grid,
 //                           distance array or solid array; distances of a one-material field (material_index is not
 //                           kAllLiquidMaterials); a surface tension above 0 with distances made without curvature
-//                           points; a range outside the grid or empty on a grid with blocks; a face piece that is
-//                           kOutsidePiece, which a whole grid has none of
+//                           points; has_viscous_ingredient with buffers built without the viscous arrays (cell
+//                           eighths and face piece centres) or too small for the grid's places; a range outside the
+//                           grid or empty on a grid with blocks; a face piece that is kOutsidePiece, which a whole grid
+//                           has none of
 //        kWrongGridVersion  the distances or the solids are bound to another grid version or block count, or the grid
 //                           has more blocks than the buffers were built for
 //        kNotFinite         a corner distance of a cell or face piece, a centre distance or a solid normal velocity is

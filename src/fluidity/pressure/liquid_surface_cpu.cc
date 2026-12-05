@@ -103,7 +103,8 @@ bool ComputeAreBoundToGrid(const Values& values, const grid::StaggeredGrid& stag
 }
 
 // For this file only: step 4. Checks that the distances and the solids are of the grid's version and block count, hold
-// every place of its blocks, and that the buffers were built for at least as many blocks as the grid has.
+// every place of its blocks, that the buffers were built for at least as many blocks as the grid has, and, when the
+// call asks for viscosity, that they hold the viscous arrays.
 std::expected<void, PressureFailure>
 CheckArraysHoldTheGrid(const LiquidSurfaceInputs& inputs, const PressureBuffers& buffers) {
   const grid::StaggeredGrid& staggered_grid = *inputs.grid;
@@ -125,6 +126,10 @@ CheckArraysHoldTheGrid(const LiquidSurfaceInputs& inputs, const PressureBuffers&
   if (!do_distances_hold_the_grid) {
     return BuildFailure(PressureError::kBadInput, block_count_value);
   }
+  const std::uint32_t buffer_block_count = buffers.max_cells() / static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  if (block_count > buffer_block_count) {
+    return BuildFailure(PressureError::kWrongGridVersion, block_count_value);
+  }
   if (inputs.has_viscous_ingredient) {
     const PressureArrays& arrays = ToPressureArrays(buffers);
     const bool do_viscous_arrays_hold_the_grid = arrays.cell_eighths.buffer().size() >= cell_place_count
@@ -133,10 +138,6 @@ CheckArraysHoldTheGrid(const LiquidSurfaceInputs& inputs, const PressureBuffers&
     if (!do_viscous_arrays_hold_the_grid) {
       return BuildFailure(PressureError::kBadInput, block_count_value);
     }
-  }
-  const std::uint32_t buffer_block_count = buffers.max_cells() / static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
-  if (block_count > buffer_block_count) {
-    return BuildFailure(PressureError::kWrongGridVersion, block_count_value);
   }
   return {};
 }
