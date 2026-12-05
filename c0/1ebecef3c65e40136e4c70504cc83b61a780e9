@@ -1,0 +1,21 @@
+src/fluidity/pressure/geometry_clip_math.h
+  s_692660330c23af::t_71f7bca90d9a80 690-691
+src/fluidity/pressure/geometry_clip_math.test.cc
+  s_692660330c23af::t_d61d4b18d15a02 296-314
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "c01ebecef3c65e40136e4c70504cc83b61a780e9",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
