@@ -5,6 +5,7 @@ fluidity_add_headers(
   geometry_types.h
   pressure_error.h
   pressure_error_message.h
+  surface_tension.h
   viscosity_geometry.h
 )
 
@@ -23,5 +24,11 @@ fluidity_add_test(pressure_viscosity_geometry_test SOURCES viscosity_geometry.te
 fluidity_add_test(
   pressure_geometry_clip_math_shared_gpu_compile_test
   SOURCES geometry_clip_math.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(pressure_surface_tension_test SOURCES surface_tension.test.cc LABEL cpu)
+fluidity_add_test(
+  pressure_surface_tension_shared_gpu_compile_test
+  SOURCES surface_tension.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
