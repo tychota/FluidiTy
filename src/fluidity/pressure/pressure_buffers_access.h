@@ -12,8 +12,9 @@
 //   mark  a number kept beside the arrays that tells a reader whether they were written: 0 means not written
 // Owns:    PressureArrays, ToPressureArrays, BuildPressureBuffersFromEstimate
 // Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), SumBuffers (base/ordered_sums.h), OrderBuffers
-//          (base/stable_order.h), the array types of pressure/geometry_types.h, pressure/pressure_equation_types.h,
-//          pressure/surface_tension.h, pressure/viscosity_geometry.h and pressure/free_solid_guide_math.h
+//          (base/stable_order.h), CellValues, FaceValues (grid/grid_values.h), the array types of
+//          pressure/geometry_types.h, pressure/pressure_equation_types.h, pressure/surface_tension.h,
+//          pressure/viscosity_geometry.h and pressure/free_solid_guide_math.h
 // Used by: the stages of the pressure module and their tests; private to the module
 // Read:    docs/method-paper/fluidity-method.typ <sec-memory-estimate>
 
@@ -37,6 +38,7 @@
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
+#include "fluidity/grid/grid_values.h"
 #include "fluidity/pressure/free_solid_guide_math.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
@@ -74,7 +76,8 @@ struct PressureArrays {
   std::vector<Buffer<double>> one_material_centre_distances;  // m, one per cell place in each copy.
 
   // Entry group 2: the clipped geometry and the curvature cell lists.
-  Buffer<CellGeometry> cell_geometry;  // One per cell place.
+  // One per cell place. Grid values, so a GeometrySnapshot can point at them; FindLiquidSurface binds them to the grid.
+  grid::CellValues<CellGeometry> cell_geometry;
   Buffer<double> centre_distance;  // m, one per cell place.
   Buffer<DistancesAtCurvaturePoints> curvature_point_distances;  // One per cell place.
   // The curvature cells of the distance to the surface (distance_to_surface_steps.h): the destination of each cell
@@ -82,7 +85,7 @@ struct PressureArrays {
   Buffer<std::uint32_t> curvature_cell_destinations;  // One per cell place.
   Buffer<std::uint32_t> curvature_cell_order;  // One per cell place.
   Buffer<std::uint32_t> curvature_group_starts;  // kCurvatureDestinationCount + 1.
-  Buffer<FacePieceGeometry> face_piece_geometry;  // One per face place.
+  grid::FaceValues<FacePieceGeometry> face_piece_geometry;  // One per face place, bound as cell_geometry is.
 
   // Entry group 3: only with has_viscous_ingredient, else empty.
   Buffer<CellEighthGeometry> cell_eighths;  // One per cell place.

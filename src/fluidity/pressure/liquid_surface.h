@@ -1,8 +1,10 @@
-// The distance to the liquid surface, from the particles of the liquid materials, and the solid geometry the solids
-// module gives the pressure stages.
+// The distance to the liquid surface, from the particles of the liquid materials, the solid geometry the solids
+// module gives the pressure stages, and the liquid cells and face pieces cut from them.
 //
 // Purpose: give the stages that find the liquid surface one array of the distance to the surface at every corner
-//   place and cell centre, and the distances at the curvature points of the cells that touch air.
+//   place and cell centre, and the distances at the curvature points of the cells that touch air; then cut every cell
+//   and every face piece of a range of blocks by that surface and by the solids, so no other stage computes a volume
+//   or an open area.
 //
 // Idea: the distance to the surface at a point is the smallest of |point - particle position| - radius over the nearby
 //   particles of the liquid materials, capped at +2 widths of the size level of the block that stores the point (the
@@ -24,18 +26,26 @@
 //   which fails its item: a minimum of exact differences, one product for each radius and math::Length of an offset,
 //   compiled without fused multiply-add.
 //
+//   FindLiquidSurface clips each cell into its liquid, air and open volumes and each face piece into its open area, and
+//   says what lies at the two ends of each face piece. A cell is liquid when the distance at its centre is negative
+//   and some of it is liquid outside every solid. The pressure distance of a connection between two liquid cells is
+//   the distance between their centres; to an air cell it is cut at the surface (the liquid share). Example: 0.1 m
+//   cells, a liquid plane 0.03 m above the centre of cell A and the air cell B above it: the centre distances are
+//   -0.03 m and 0.07 m, the liquid share is 0.03 / 0.10 = 0.3 and the pressure distance is 0.3 x 0.1 m = 0.03 m.
+//
 // Words:
 //   all-liquids field   the distances computed from the particles of every counted liquid material together
 //   one-material field  the distances computed from the particles of one liquid material only, in its own buffer
 //   curvature cell      a cell that gets the distances at its curvature points (pressure/distance_to_surface_steps.h)
 // Owns:    kAllLiquidMaterials, SurfaceDistances, SurfaceDistanceInputs, ComputeDistanceToSurface,
-//          CheckCallIsOnOneProcessor, SolidCoverage
+//          CheckCallIsOnOneProcessor, SolidCoverage, LiquidSurfaceInputs, FindLiquidSurface
 // Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), RunOn (base/run_on.h), StaggeredGrid,
 //          CellBlockRange, GridVersion, CornerValues, FaceValues (grid/staggered_grid.h, grid/grid_ids.h,
 //          grid/grid_values.h), ParticlesTry (particles/particles_try.h), DistancesAtCurvaturePoints
 //          (pressure/surface_tension.h), PressureBuffers (pressure/pressure_buffers.h), PressureFailure
-//          (pressure/pressure_error.h)
-// Implementation uses: the steps of pressure/distance_to_surface_steps.h, its GPU half
+//          (pressure/pressure_error.h), GeometrySnapshot (pressure/geometry_snapshot.h)
+// Implementation uses: the steps of pressure/liquid_surface_steps.h, the steps of pressure/distance_to_surface_steps.h,
+//          its GPU half
 //          (pressure/distance_to_surface_gpu.h), BuildGroupsByDestination (base/stable_order.h), ToPressureArrays
 //          (pressure/pressure_buffers_access.h), ToPressureFailure (pressure/failure_mapping.h), BuildFieldsToRead,
 //          CheckGrouping (particles)
@@ -57,6 +67,7 @@
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/particles/particles_try.h"
+#include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/surface_tension.h"
@@ -175,5 +186,73 @@ struct SolidCoverage {
   const grid::CornerValues<double>* distance_to_solid = nullptr;  // m, positive outside every solid.
   const grid::FaceValues<double>* solid_normal_velocity = nullptr;  // m/s along +axis, mean over the blocked part.
 };
+
+// What FindLiquidSurface reads.
+struct LiquidSurfaceInputs {
+  const grid::StaggeredGrid* grid = nullptr;
+  // The range: its cell places get a CellGeometry, and the face places of its blocks a FacePieceGeometry.
+  grid::CellBlockRange blocks{};
+  // The all-liquids field (kAllLiquidMaterials), for the same grid version. The corner values hold every corner of the
+  // range's cells and face pieces, and the centre values the cells of the range and the cells across a face piece of
+  // the range, which may lie in a border block.
+  SurfaceDistances distance_to_surface;
+  SolidCoverage solids;  // Bound to the same grid version as the distances.
+  double step_start_time = 0;  // s, finite. Solids and liquid are evaluated at this time; the snapshot carries it.
+  double step_duration = 0;  // s, finite and above 0.
+  double surface_tension_max = 0;  // N/m, finite and not negative.
+  double lightest_density = 0;  // kg/m3, finite and not negative; above 0 when surface_tension_max is above 0.
+  bool has_viscous_ingredient = false;  // Not read: the cell eighths and the face piece centres are not written.
+  std::uint64_t step_try = 0;  // Which try of which step this is. Not 0: 0 means "no valid arrays".
+};
+
+// Cuts every cell place of a range of blocks and every face place of those blocks by the liquid surface and by the
+// solids, and returns the snapshot of the result.
+//
+// Method: three checks, then two passes (pressure/liquid_surface_steps.h). Pass 1 writes the CellGeometry of each cell
+//   place of the range, in ascending cell place. A place that holds no active cell gets the default CellGeometry
+//   (kSolid, no volume). For an active cell: the cell is cut into six tetrahedra that share the diagonal from corner 0
+//   to corner 7 (ComputeCellVolumes), so filled_volume is the part with surface distance below 0 and solid distance
+//   above 0, air_volume the part with both above 0 and open_volume the part with solid distance above 0. The cell is
+//   kLiquid when the distance at its centre is below 0 and filled_volume is above 0; else kSolid when open_volume is 0;
+//   else kAir. A cell whose centre distance is below 0 that a thin solid leaves with liquid on two sides is
+//   kCellSplitBySolid (CheckCellSplitBySolid). Pass 2 writes the FacePieceGeometry of each face place of the range's
+//   blocks, in ascending face place. A face place with no face piece gets the default value. For a face piece:
+//   open_area and air_open_area are clipped from its own four corners (ComputeFaceAreas), solid_volume_rate is (area -
+//   open_area) times the solid normal velocity, and ends and the pressure distance follow the two cells across it. A
+//   grid edge side holds no cell and is read as air. Both passes are loops of per-item functions; the surface curvature
+//   of a cell is 0 and the snapshot's surface_tension_step_limit is +infinity, whatever surface_tension_max is. Ends of
+//   a face piece: kNoLiquid when neither cell is kLiquid. Else kLiquidToSolid when open_area is 0 or the other cell is
+//   kSolid: liquid_share 1, pressure_distance 0. Else kLiquidToLiquid when both are kLiquid: liquid_share 1,
+//   pressure_distance the centre distance. Else kLiquidToAir (an air cell or an open grid edge): liquid_share from
+//   ComputeLiquidShare of the two centre distances, 1 at a grid edge, raised to at least kMinLiquidShare and counted in
+//   lengthened_distance_count when raised; pressure_distance the share times the centre distance. A piece with no
+//   liquid end keeps liquid_share 1 and pressure_distance 0.
+// Units: m, m2, m3, s, N/m, as the fields of CellGeometry and FacePieceGeometry say.
+// Order: ascending cell place, then ascending face place. The failure reported is the first of that order.
+// Example: 4 x 4 x 4 cells of 0.1 m, liquid below z = 0.2 m, no solid: the 32 cells below are kLiquid with
+//   filled_volume 0.001 m3, the 32 above kAir; each of the 16 face pieces between the layers is kLiquidToAir: the
+//   centre distances -0.05 m and 0.05 m give liquid_share 0.5 and pressure_distance 0.5 x 0.1 m = 0.05 m.
+// Requires: `buffers` was built for at least as many blocks as the grid has, and the grid, the buffers, the distances
+//   and the solids are on one processor, the CPU. The grid and the arrays are not changed during the call.
+// Fails: kBadInput          step_try is 0; a time, duration, surface tension or density out of range; a null grid,
+//                           distance array or solid array; a range outside the grid or empty on a grid with blocks; a
+//                           face piece that is kOutsidePiece, which a whole grid has none of
+//        kWrongGridVersion  the distances or the solids are bound to another grid version or block count, or the grid
+//                           has more blocks than the buffers were built for
+//        kNotFinite         a corner distance of a cell or face piece, a centre distance or a solid normal velocity is
+//                           not finite; cell_index (a cell) or face_piece_index (a face piece) is the item
+//        kCellSplitBySolid  a cell as above; cell_index is the cell place
+//        kRunOnCallFailed   the grid, the buffers and the arrays are not on one processor, that processor cannot run,
+//        or
+//                           it is the GPU, which this call does not run on
+//        kInternalFault     an item of a block the grid does not have, or a face piece without its four corners, which
+//                           no call gives
+//        A check that fails changes nothing: the buffers and the geometry mark are as before. The geometry mark of the
+//        buffers is set to 0 just before the first write and to inputs.step_try on success, so after a failure that
+//        starts writing no snapshot of these buffers is valid. The arrays written so far have unspecified values.
+//        Nothing is returned on failure.
+// Read: docs/method-paper/fluidity-method.typ <sec-liquid-surface>, <proc-find-liquid-surface>
+std::expected<GeometrySnapshot, PressureFailure>
+FindLiquidSurface(const LiquidSurfaceInputs& inputs, PressureBuffers& buffers);
 
 }  // namespace fluidity::pressure

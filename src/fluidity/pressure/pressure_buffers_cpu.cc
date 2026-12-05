@@ -17,6 +17,8 @@
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
+#include "fluidity/grid/grid_error.h"
+#include "fluidity/grid/grid_values.h"
 #include "fluidity/pressure/failure_mapping.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
@@ -116,6 +118,45 @@ class EntryWalk {
     return BuildCopy(**entry, buffer);
   }
 
+  // The cell values from the next entry, which has one copy of one value per cell place: the entry's piece, made by
+  // grid::BuildCellValues, bound to no grid.
+  template <BufferValue Value>
+  std::expected<void, PressureFailure> TakeCellValues(std::string_view name, grid::CellValues<Value>& values) {
+    const std::expected<const MemoryEstimateEntry*, PressureFailure> entry = ReadGridValuesEntry(name, sizeof(Value));
+    if (!entry.has_value()) {
+      return std::unexpected(entry.error());
+    }
+    if (ComputeItemCount(**entry, counts_) != counts_.cell_places) {
+      return std::unexpected(BuildInternalFault());
+    }
+    std::expected<grid::CellValues<Value>, grid::GridFailure> built =
+        grid::BuildCellValues<Value>(ProcessorOf(**entry), BlockCount(), BlockOf(**entry));
+    if (!built.has_value()) {
+      return std::unexpected(ToPressureFailure(built.error()));
+    }
+    values = std::move(*built);
+    return {};
+  }
+
+  // As TakeCellValues, for the next entry of one value per face place.
+  template <BufferValue Value>
+  std::expected<void, PressureFailure> TakeFaceValues(std::string_view name, grid::FaceValues<Value>& values) {
+    const std::expected<const MemoryEstimateEntry*, PressureFailure> entry = ReadGridValuesEntry(name, sizeof(Value));
+    if (!entry.has_value()) {
+      return std::unexpected(entry.error());
+    }
+    if (ComputeItemCount(**entry, counts_) != counts_.face_places) {
+      return std::unexpected(BuildInternalFault());
+    }
+    std::expected<grid::FaceValues<Value>, grid::GridFailure> built =
+        grid::BuildFaceValues<Value>(ProcessorOf(**entry), BlockCount(), BlockOf(**entry));
+    if (!built.has_value()) {
+      return std::unexpected(ToPressureFailure(built.error()));
+    }
+    values = std::move(*built);
+    return {};
+  }
+
   // One buffer for each copy of the next entry, which may have none.
   template <BufferValue Value>
   std::expected<void, PressureFailure> TakeBuffers(std::string_view name, std::vector<Buffer<Value>>& buffers) {
@@ -190,6 +231,21 @@ class EntryWalk {
     return &entry;
   }
 
+  // The next entry for grid values: as ReadEntry, and the entry has one copy.
+  std::expected<const MemoryEstimateEntry*, PressureFailure>
+  ReadGridValuesEntry(std::string_view name, std::size_t item_bytes) {
+    const std::expected<const MemoryEstimateEntry*, PressureFailure> entry = ReadEntry(name, item_bytes);
+    if (entry.has_value() && (*entry)->copies != 1) {
+      return std::unexpected(BuildInternalFault());
+    }
+    return entry;
+  }
+
+  // The cell blocks the grid values are built for, as the counts of the run give them.
+  [[nodiscard]] std::uint32_t BlockCount() const {
+    return static_cast<std::uint32_t>(counts_.cell_blocks);
+  }
+
   [[nodiscard]] RunMemory& BlockOf(const MemoryEstimateEntry& entry) const {
     return entry.where == MemoryWhere::kCpu ? blocks_.cpu_run_memory : blocks_.run_memory;
   }
@@ -262,7 +318,7 @@ std::expected<void, PressureFailure> BuildArrays(
 
   // Entries 2: the clipped geometry.
   then([&] {
-    return walk.TakeBuffer("pressure: cell geometry", arrays.cell_geometry);
+    return walk.TakeCellValues("pressure: cell geometry", arrays.cell_geometry);
   });
   then([&] {
     return walk.TakeBuffer("pressure: centre distance", arrays.centre_distance);
@@ -280,7 +336,7 @@ std::expected<void, PressureFailure> BuildArrays(
     return walk.TakeBuffer("pressure: curvature group starts", arrays.curvature_group_starts);
   });
   then([&] {
-    return walk.TakeBuffer("pressure: face piece geometry", arrays.face_piece_geometry);
+    return walk.TakeFaceValues("pressure: face piece geometry", arrays.face_piece_geometry);
   });
 
   // Entries 3: the viscous scenes' two arrays, in the estimate only with the ingredient.

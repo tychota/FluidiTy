@@ -11,6 +11,7 @@ fluidity_add_headers(
   geometry_snapshot.h
   geometry_types.h
   liquid_surface.h
+  liquid_surface_steps.h
   open_sea.h
   open_sea_math.h
   open_sea_relaxation_gpu.h
@@ -32,6 +33,8 @@ target_sources(
   PRIVATE
     block_sums_cpu.cc
     distance_to_surface_cpu.cc
+    geometry_snapshot.cc
+    liquid_surface_cpu.cc
     open_sea_cpu.cc
     open_sea_relaxation_cpu.cc
     pressure_buffers_cpu.cc
@@ -59,6 +62,9 @@ fluidity_add_test(
 )
 fluidity_add_test(pressure_geometry_clip_math_test SOURCES geometry_clip_math.test.cc LABEL cpu)
 fluidity_add_test(pressure_geometry_types_test SOURCES geometry_types.test.cc LABEL cpu)
+fluidity_add_test(
+  pressure_geometry_snapshot_test SOURCES geometry_snapshot.test.cc LABEL cpu LINKS fluidity_pressure_test_support
+)
 fluidity_add_test(pressure_viscosity_geometry_test SOURCES viscosity_geometry.test.cc LABEL cpu)
 fluidity_add_test(
   pressure_geometry_clip_math_shared_gpu_compile_test
@@ -151,6 +157,14 @@ fluidity_add_test(
   SOURCES liquid_surface.distance.test.cc
   LABEL cpu
   LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_liquid_surface_test SOURCES liquid_surface.test.cc LABEL cpu LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_liquid_surface_steps_shared_gpu_compile_test
+  SOURCES liquid_surface_steps.shared.gpu_compile.test.cu
+  LABEL no_gpu
 )
 fluidity_add_test(
   pressure_liquid_surface_distance_no_gpu_test
