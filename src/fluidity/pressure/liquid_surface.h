@@ -47,7 +47,8 @@
 //          (pressure/pressure_error.h), GeometrySnapshot (pressure/geometry_snapshot.h)
 // Implementation uses: the steps of pressure/liquid_surface_steps.h, the steps of pressure/distance_to_surface_steps.h,
 //          its GPU half
-//          (pressure/distance_to_surface_gpu.h), BuildGroupsByDestination (base/stable_order.h), ToPressureArrays
+//          (pressure/distance_to_surface_gpu.h), the GPU half of FindLiquidSurface
+//          (pressure/liquid_surface_gpu.h), BuildGroupsByDestination (base/stable_order.h), ToPressureArrays
 //          (pressure/pressure_buffers_access.h), ToPressureFailure (pressure/failure_mapping.h), BuildFieldsToRead,
 //          CheckGrouping (particles)
 // Used by: FindLiquidSurface, FindMaterialBoundaries and the step
@@ -248,11 +249,21 @@ struct LiquidSurfaceInputs {
 //   every surface_curvature is 0 and the limit is +infinity; a call with no surface cell has the limit +infinity too.
 // Units: m, m2, m3, s, N/m, as the fields of CellGeometry and FacePieceGeometry say.
 // Order: ascending cell place, then ascending face place. The failure reported is the first of that order.
+// Processors: on the CPU one loop for each pass stops at the first failure. On the GPU one GPU function runs each pass
+//   (pressure/liquid_surface_gpu.h), with one thread for each cell place of the range or each face place of its
+//   blocks, and the call reads the failure after passes 1 and 2, after passes 3 and 4 and after pass 5. The failure is
+//   the one with the smallest failure key, which is the CPU's first failure: the key is the pass, then the place.
+//   lengthened_distance_count is an integer sum (a block sum, then one atomic add for each block) and the step limit
+//   an exact minimum (a block minimum, then one atomic minimum for each block), so both are the CPU's bits whatever the
+//   order of the threads. Every array is the CPU's to the bit, unless a value is NaN, which fails its item. The call
+//   allocates GPU memory of its own, one state of 56 bytes, and frees it before it returns.
 // Example: 4 x 4 x 4 cells of 0.1 m, liquid below z = 0.2 m, no solid: the 32 cells below are kLiquid with
 //   filled_volume 0.001 m3, the 32 above kAir; each of the 16 face pieces between the layers is kLiquidToAir: the
 //   centre distances -0.05 m and 0.05 m give liquid_share 0.5 and pressure_distance 0.5 x 0.1 m = 0.05 m.
 // Requires: `buffers` was built for at least as many blocks as the grid has, and the grid, the buffers, the distances
-//   and the solids are on one processor, the CPU. The grid and the arrays are not changed during the call.
+//   and the solids are on one processor, which can run (CheckCallIsOnOneProcessor); on the GPU the records of
+//   distance_to_surface.around_surface_cells are in GPU memory. The grid and the arrays are not changed during the
+//   call.
 //   distance_to_surface was made by ComputeDistanceToSurface with material_index kAllLiquidMaterials and, when
 //   surface_tension_max is above 0, with a surface tension above 0 (it records both).
 // Fails: kBadInput          step_try is 0; a time, duration, surface tension or density out of range; a null grid,
@@ -271,13 +282,14 @@ struct LiquidSurfaceInputs {
 //                           (s) and limit the step limit (s); no cell is named
 //        kCellSplitBySolid  a cell as above; cell_index is the cell place
 //        kRunOnCallFailed   the grid, the buffers and the arrays are not on one processor, that processor cannot
-//                           run, or it is the GPU, which this call does not run on
+//                           run (CheckCallIsOnOneProcessor), or a GPU call failed
+//        kOutOfMemory       the GPU could not provide the call's state (magnitude: the bytes asked)
 //        kInternalFault     an item of a block the grid does not have, a corner of an active cell that has no place, a
 //                           face piece without its four corners, or a surface cell that has no record in
 //                           distance_to_surface.around_surface_cells although the distances hold curvature points
 //                           of the all-liquids field, which no call gives (ComputeDistanceToSurface writes a record
-//                           for every liquid cell that touches air or the grid edge across any part of a side);
-//                           cell_index is the cell place
+//                           for every liquid cell that touches air or the grid edge across any part of a side), or
+//                           a failure key that no item holds, which no call gives; cell_index is the cell place
 //        A check that fails changes nothing: the buffers and the geometry mark are as before. The geometry mark of the
 //        buffers is set to 0 just before the first write and to inputs.step_try on success, so after a failure that
 //        starts writing no snapshot of these buffers is valid. The arrays written so far have unspecified values.

@@ -17,6 +17,7 @@
 
 #include "fluidity/base/axis.h"
 #include "fluidity/base/run_on.h"
+#include "fluidity/base/scalar_math.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
@@ -29,6 +30,7 @@
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_status_record.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 #include "fluidity/pressure/viscosity_geometry.h"
@@ -1354,6 +1356,134 @@ TEST(LiquidSurfacePasses, EighthsAndCentres_HaveTheDesignKeys) {
   const PressureFailure face_failure = ToLiquidSurfaceItemFailure(PressureError::kNotFinite, kPassFacePieceCentres, 29);
   EXPECT_EQ(face_failure.face_piece_index.value, 29U);
 }
+
+// ---- The per-item steps the GPU half runs ----
+
+TEST(LiquidSurfacePasses, FailureKey_IsPassThenPlace) {
+  EXPECT_EQ(ComputeLiquidSurfaceFailureKey(kPassClipCells, 5), ToPressureFailureKey(kPassClipCells, 5, 0, 1));
+  EXPECT_EQ(ComputeLiquidSurfaceFailureKey(kPassCurvature, 70), (std::uint64_t{kPassCurvature} << 56U) | 70U);
+  // A place of a lower pass is a smaller key than any place of a higher pass.
+  EXPECT_LT(ComputeLiquidSurfaceFailureKey(kPassClipFacePieces, 1U << 30U), ComputeLiquidSurfaceFailureKey(3, 0));
+  EXPECT_EQ(ComputeLiquidSurfaceFailureKey(255, 0), kInternalFaultFailureKey);
+}
+
+TEST(LiquidSurfacePasses, FindRecordOfCell_FindsOnlyTheRecordOfThatCell) {
+  std::array<DistancesAtCurvaturePoints, 3> records{};
+  records[0].cell_index = {.value = 3};
+  records[1].cell_index = {.value = 9};
+  records[2].cell_index = {.value = 40};
+  const CurvatureCall curvature = {.records = records.data(), .record_count = records.size()};
+  for (const DistancesAtCurvaturePoints& record : records) {
+    EXPECT_EQ(FindRecordOfCell(curvature, record.cell_index.value), &record);
+  }
+  for (const std::uint32_t missing : {0U, 4U, 10U, 41U}) {
+    EXPECT_EQ(FindRecordOfCell(curvature, missing), nullptr) << missing;
+  }
+  const CurvatureCall empty = {.records = nullptr, .record_count = 0};
+  EXPECT_EQ(FindRecordOfCell(empty, 3), nullptr);
+}
+
+// The call of the steps over the arrays of a box scene, with output arrays of its own.
+struct StepsOfScene {
+  std::vector<CellGeometry> cells = std::vector<CellGeometry>(64);
+  std::vector<FacePieceGeometry> face_pieces = std::vector<FacePieceGeometry>(240);
+  LiquidSurfaceCall call;
+  CurvatureCall curvature;
+};
+
+StepsOfScene BuildStepsOfScene(const Scene& scene) {
+  StepsOfScene steps;
+  const SurfaceArrays::Stored& surface = *scene.surface.stored;
+  const SolidArrays::Stored& solids = *scene.solids.stored;
+  steps.call = {
+      .tables = scene.test_grid.grid.tables(RunOn::kCpu),
+      .blocks = scene.test_grid.grid.all_blocks(),
+      .corner_distance_to_surface = surface.at_corners.data(),
+      .centre_distance_to_surface = surface.at_centers.data(),
+      .corner_distance_to_solid = solids.distance_to_solid.data(),
+      .solid_normal_velocity = solids.solid_normal_velocity.data(),
+      .cells = steps.cells.data(),
+      .face_pieces = steps.face_pieces.data(),
+  };
+  steps.curvature = {
+      .records = surface.around_surface_cells.data(),
+      .record_count = surface.around_surface_cells.size(),
+      .surface_tension = scene.surface_tension_max,
+      .lightest_density = kLightestDensity,
+  };
+  return steps;
+}
+
+TEST(LiquidSurfacePasses, ApplyAt_GoodItems_WriteTheirEntries) {
+  // Liquid below z = 0.2 m: the 16 cells of layer 1 (centre z = 0.15 m) are liquid under air, and the 16 cells of layer
+  // 0 touch the grid edge below, so all 32 liquid cells are surface cells.
+  double height = 0.2;
+  const std::unique_ptr<Scene> scene = BuildBoxScene({
+      .distance_to_surface = ComputeDistanceToHorizontalPlane,
+      .surface_context = &height,
+      .surface_tension_max = kWaterSurfaceTension,
+  });
+  ASSERT_NE(scene, nullptr);
+  StepsOfScene steps = BuildStepsOfScene(*scene);
+  for (std::uint32_t place = 0; place < 64; ++place) {
+    EXPECT_EQ(ApplyClipCellAt(steps.call, place), kNoFailureKey);
+    EXPECT_EQ(ToFieldWords(steps.cells[place]), ToFieldWords(ComputeCellGeometryAt(steps.call, place).geometry));
+  }
+  std::uint32_t raised_count = 0;
+  for (std::uint32_t place = 0; place < 240; ++place) {
+    bool was_share_raised = true;
+    EXPECT_EQ(ApplyClipFacePieceAt(steps.call, place, was_share_raised), kNoFailureKey);
+    EXPECT_EQ(
+        ToFieldWords(steps.face_pieces[place]),
+        ToFieldWords(ComputeFacePieceGeometryAt(steps.call, place).geometry)
+    );
+    raised_count += was_share_raised ? 1U : 0U;
+  }
+  EXPECT_EQ(raised_count, 0U);
+  const double expected_limit = ComputeSurfaceTensionStepLimit(0.0, kLightestDensity, kCellWidth, kWaterSurfaceTension);
+  std::uint32_t surface_cell_count = 0;
+  for (std::uint32_t place = 0; place < 64; ++place) {
+    double step_limit = 0.0;
+    EXPECT_EQ(ApplyCurvatureAt(steps.call, steps.curvature, place, step_limit), kNoFailureKey);
+    const bool is_surface_cell = ComputeIsSurfaceCell(steps.call, place);
+    surface_cell_count += is_surface_cell ? 1U : 0U;
+    EXPECT_EQ(step_limit, is_surface_cell ? expected_limit : math::kPositiveInfinity) << place;
+  }
+  EXPECT_EQ(surface_cell_count, 32U);
+}
+
+TEST(LiquidSurfacePasses, ApplyAt_FailingItem_GivesItsKey) {
+  // Liquid everywhere and a thin sheet: cell {2, 0, 0} is split (the split cell test above).
+  const std::unique_ptr<Scene> scene = BuildBoxScene({
+      .distance_to_surface = ComputeDistanceInsideLiquid,
+      .distance_to_solid = ComputeDistanceToDiagonalSheet,
+  });
+  ASSERT_NE(scene, nullptr);
+  StepsOfScene steps = BuildStepsOfScene(*scene);
+  const std::uint32_t split_place = ToCellPlace({.x = 2, .y = 0, .z = 0});
+  const std::uint64_t failure_key = ApplyClipCellAt(steps.call, split_place);
+  EXPECT_EQ(failure_key, ComputeLiquidSurfaceFailureKey(kPassClipCells, split_place));
+  EXPECT_EQ(ToFieldWords(steps.cells[split_place]), ToFieldWords(CellGeometry{}));
+  const PressureFailure failure =
+      FindLiquidSurfaceFailureIfKeyMatches(steps.call, steps.curvature, kPassClipCells, split_place, failure_key);
+  EXPECT_EQ(failure.error, PressureError::kCellSplitBySolid);
+  EXPECT_EQ(failure.cell_index.value, split_place);
+  // The key of another place, or of another pass, is no failure of this item.
+  EXPECT_EQ(
+      FindLiquidSurfaceFailureIfKeyMatches(steps.call, steps.curvature, kPassClipCells, split_place, failure_key + 1)
+          .error,
+      PressureError::kNone
+  );
+  EXPECT_EQ(
+      FindLiquidSurfaceFailureIfKeyMatches(steps.call, steps.curvature, kPassCurvature, split_place, failure_key).error,
+      PressureError::kNone
+  );
+  EXPECT_EQ(
+      FindLiquidSurfaceFailureIfKeyMatches(steps.call, steps.curvature, 99, split_place, failure_key).error,
+      PressureError::kNone
+  );
+}
+
 // NOLINTEND(readability-function-cognitive-complexity)
 
 }  // namespace

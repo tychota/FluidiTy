@@ -2,9 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
-#include <functional>
 #include <limits>
-#include <span>
 
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/scalar_math.h"
@@ -14,13 +12,22 @@
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/pressure/failure_mapping.h"
 #include "fluidity/pressure/geometry_snapshot.h"
-#include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/liquid_surface_steps.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_error.h"
-#include "fluidity/pressure/surface_tension.h"
+
+#if defined(FLUIDITY_HAS_GPU)
+#include <bit>
+#include <span>
+#include <utility>
+
+#include "fluidity/base/buffer.h"
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/pressure/liquid_surface_gpu.h"
+#include "fluidity/pressure/pressure_status_record.h"
+#endif
 
 namespace fluidity::pressure {
 namespace {
@@ -135,7 +142,7 @@ CheckArraysHoldTheGrid(const LiquidSurfaceInputs& inputs, const PressureBuffers&
 }
 
 // For this file only: step 5. Checks that the grid, the buffers and the arrays are on one processor, and that this
-// processor is the CPU, the only one this call runs on.
+// processor can run: the CPU, or a GPU in a build with GPU code and a usable GPU.
 std::expected<void, PressureFailure>
 CheckProcessors(const LiquidSurfaceInputs& inputs, const PressureBuffers& buffers) {
   const RunOn run_on = inputs.grid->run_on();
@@ -146,16 +153,7 @@ CheckProcessors(const LiquidSurfaceInputs& inputs, const PressureBuffers& buffer
   if (!are_arrays_on_one_processor) {
     return BuildFailure(PressureError::kRunOnCallFailed);
   }
-  if (const std::expected<void, PressureFailure> on_one_processor =
-          CheckCallIsOnOneProcessor(run_on, buffers.run_on(), run_on);
-      !on_one_processor.has_value()) {
-    return std::unexpected(on_one_processor.error());
-  }
-  // The GPU half is not written: a call on the GPU fails, never moves to the CPU.
-  if (run_on != RunOn::kCpu) {
-    return BuildFailure(PressureError::kRunOnCallFailed);
-  }
-  return {};
+  return CheckCallIsOnOneProcessor(run_on, buffers.run_on(), run_on);
 }
 
 // For this file only: the arrays of `buffers` the passes write, bound to the grid.
@@ -188,84 +186,104 @@ BindViscousArrays(const grid::StaggeredGrid& staggered_grid, PressureArrays& arr
   return {};
 }
 
+// For this file only: the failure of the item at `place` of pass `pass` whose step returned `failure_key`. The step is
+// run again, as the second launch of the GPU half runs it, so both halves build a failure the same way.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a pass number, a place index and a key; the names say which is which, and all are integers by design.
+std::unexpected<PressureFailure> BuildItemFailure(
+    const LiquidSurfaceCall& call,
+    const CurvatureCall& curvature,
+    std::uint32_t pass,
+    std::uint32_t place,
+    std::uint64_t failure_key
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  const PressureFailure failure = FindLiquidSurfaceFailureIfKeyMatches(call, curvature, pass, place, failure_key);
+  if (failure.error == PressureError::kNone) {
+    // The key came from the step of this very item, so the step fails again: no call gives a different answer.
+    return BuildFailure(PressureError::kInternalFault);
+  }
+  return std::unexpected(failure);
+}
+
+// For this file only: the first cell place of the range, and the number of cell places of the range.
+std::uint32_t ComputeFirstCellPlace(const LiquidSurfaceCall& call) {
+  return call.blocks.first_block * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+}
+
+std::uint32_t ComputeEndCellPlace(const LiquidSurfaceCall& call) {
+  return ComputeFirstCellPlace(call)
+      + (call.blocks.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock));
+}
+
+// For this file only: the first face place of the blocks of the range, and the end of them.
+std::uint32_t ComputeFirstFacePlace(const LiquidSurfaceCall& call) {
+  return call.blocks.first_block * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+}
+
+std::uint32_t ComputeEndFacePlace(const LiquidSurfaceCall& call) {
+  return ComputeFirstFacePlace(call)
+      + (call.blocks.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock));
+}
+
+// What the passes found besides the arrays they wrote: the two totals the snapshot carries.
+struct PassTotals {
+  std::uint32_t lengthened_distance_count = 0;
+  double surface_tension_step_limit = std::numeric_limits<double>::infinity();  // s.
+};
+
 // For this file only: pass 1. Writes the geometry of every cell place of the range, in ascending cell place, and stops
 // at the first failure.
-std::expected<void, PressureFailure> ApplyCellPass(const LiquidSurfaceCall& call) {
-  const std::uint32_t first_place = call.blocks.first_block * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
-  const std::uint32_t end_place =
-      first_place + (call.blocks.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock));
-  for (std::uint32_t cell_place = first_place; cell_place < end_place; ++cell_place) {
-    const CellGeometryResult result = ComputeCellGeometryAt(call, cell_place);
-    if (result.error != PressureError::kNone) {
-      return std::unexpected(ToLiquidSurfaceItemFailure(result.error, kPassClipCells, cell_place));
+std::expected<void, PressureFailure> ApplyCellPass(const LiquidSurfaceCall& call, const CurvatureCall& curvature) {
+  for (std::uint32_t cell_place = ComputeFirstCellPlace(call); cell_place < ComputeEndCellPlace(call); ++cell_place) {
+    const std::uint64_t failure_key = ApplyClipCellAt(call, cell_place);
+    if (failure_key != kNoFailureKey) {
+      return BuildItemFailure(call, curvature, kPassClipCells, cell_place, failure_key);
     }
-    call.cells[cell_place] = result.geometry;
   }
   return {};
 }
 
 // For this file only: pass 2. Writes the geometry of every face place of the blocks of the range, in ascending face
 // place, stops at the first failure, and counts the pieces whose liquid share was raised.
-std::expected<std::uint32_t, PressureFailure> ApplyFacePiecePass(const LiquidSurfaceCall& call) {
-  const std::uint32_t first_place = call.blocks.first_block * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
-  const std::uint32_t end_place =
-      first_place + (call.blocks.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock));
+std::expected<std::uint32_t, PressureFailure>
+ApplyFacePiecePass(const LiquidSurfaceCall& call, const CurvatureCall& curvature) {
   std::uint32_t lengthened_distance_count = 0;
-  for (std::uint32_t face_place = first_place; face_place < end_place; ++face_place) {
-    const FacePieceResult result = ComputeFacePieceGeometryAt(call, face_place);
-    if (result.error != PressureError::kNone) {
-      return std::unexpected(ToLiquidSurfaceItemFailure(result.error, kPassClipFacePieces, face_place));
+  for (std::uint32_t face_place = ComputeFirstFacePlace(call); face_place < ComputeEndFacePlace(call); ++face_place) {
+    bool was_share_raised = false;
+    const std::uint64_t failure_key = ApplyClipFacePieceAt(call, face_place, was_share_raised);
+    if (failure_key != kNoFailureKey) {
+      return BuildItemFailure(call, curvature, kPassClipFacePieces, face_place, failure_key);
     }
-    call.face_pieces[face_place] = result.geometry;
-    lengthened_distance_count += result.was_share_raised ? 1U : 0U;
+    lengthened_distance_count += was_share_raised ? 1U : 0U;
   }
   return lengthened_distance_count;
 }
 
 // For this file only: pass 3 (step 3b). Writes the eighths and the liquid-covered solid of every cell place of the
 // range, in ascending cell place, and stops at the first failure.
-std::expected<void, PressureFailure> ApplyCellEighthPass(const LiquidSurfaceCall& call) {
-  const std::uint32_t first_place = call.blocks.first_block * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
-  const std::uint32_t end_place =
-      first_place + (call.blocks.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock));
-  for (std::uint32_t cell_place = first_place; cell_place < end_place; ++cell_place) {
-    const CellEighthResult result = ComputeCellEighthsAt(call, cell_place);
-    if (result.error != PressureError::kNone) {
-      return std::unexpected(ToLiquidSurfaceItemFailure(result.error, kPassCellEighths, cell_place));
+std::expected<void, PressureFailure>
+ApplyCellEighthPass(const LiquidSurfaceCall& call, const CurvatureCall& curvature) {
+  for (std::uint32_t cell_place = ComputeFirstCellPlace(call); cell_place < ComputeEndCellPlace(call); ++cell_place) {
+    const std::uint64_t failure_key = ApplyCellEighthAt(call, cell_place);
+    if (failure_key != kNoFailureKey) {
+      return BuildItemFailure(call, curvature, kPassCellEighths, cell_place, failure_key);
     }
-    call.cell_eighths[cell_place] = result.geometry;
   }
   return {};
 }
 
 // For this file only: pass 4 (step 3b). Writes the liquid-covered open centre of every face place of the blocks of the
 // range, in ascending face place, and stops at the first failure.
-std::expected<void, PressureFailure> ApplyFacePieceCentrePass(const LiquidSurfaceCall& call) {
-  const std::uint32_t first_place = call.blocks.first_block * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
-  const std::uint32_t end_place =
-      first_place + (call.blocks.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock));
-  for (std::uint32_t face_place = first_place; face_place < end_place; ++face_place) {
-    const FacePieceCentreResult result = ComputeFacePieceCentreAt(call, face_place);
-    if (result.error != PressureError::kNone) {
-      return std::unexpected(ToLiquidSurfaceItemFailure(result.error, kPassFacePieceCentres, face_place));
+std::expected<void, PressureFailure>
+ApplyFacePieceCentrePass(const LiquidSurfaceCall& call, const CurvatureCall& curvature) {
+  for (std::uint32_t face_place = ComputeFirstFacePlace(call); face_place < ComputeEndFacePlace(call); ++face_place) {
+    const std::uint64_t failure_key = ApplyFacePieceCentreAt(call, face_place);
+    if (failure_key != kNoFailureKey) {
+      return BuildItemFailure(call, curvature, kPassFacePieceCentres, face_place, failure_key);
     }
-    call.face_piece_centres[face_place] = result.centre;
   }
   return {};
-}
-
-// For this file only: the record of the curvature points of the cell place `cell_place`, or null when `records` has
-// none. `records` is sorted by cell place, as SurfaceDistances::around_surface_cells is.
-const DistancesAtCurvaturePoints*
-FindRecordOfCell(std::span<const DistancesAtCurvaturePoints> records, std::uint32_t cell_place) {
-  const auto found =
-      std::ranges::lower_bound(records, cell_place, std::less<>{}, [](const DistancesAtCurvaturePoints& record) {
-        return record.cell_index.value;
-      });
-  if (found == records.end() || found->cell_index.value != cell_place) {
-    return nullptr;
-  }
-  return &*found;
 }
 
 // For this file only: pass 5 (step 6, and step 7 over the same cells). Writes the surface_curvature of every surface
@@ -274,32 +292,200 @@ FindRecordOfCell(std::span<const DistancesAtCurvaturePoints> records, std::uint3
 // kInternalFault: no input reaches it, since the checks of step 2 pass only the all-liquids field made with a surface
 // tension above 0, and for that field ComputeDistanceToSurface writes a record for every liquid cell that touches air
 // or the grid edge across any part of a side (the rule for the all-liquids field), which includes every surface cell.
-std::expected<double, PressureFailure> ApplyCurvaturePass(
-    const LiquidSurfaceCall& call,
-    std::span<const DistancesAtCurvaturePoints> records,
-    double surface_tension,
-    double lightest_density
-) {
-  const std::uint32_t first_place = call.blocks.first_block * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
-  const std::uint32_t end_place =
-      first_place + (call.blocks.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock));
+std::expected<double, PressureFailure>
+ApplyCurvaturePass(const LiquidSurfaceCall& call, const CurvatureCall& curvature) {
   double smallest_step_limit = std::numeric_limits<double>::infinity();
-  for (std::uint32_t cell_place = first_place; cell_place < end_place; ++cell_place) {
-    if (!ComputeIsSurfaceCell(call, cell_place)) {
-      continue;
+  for (std::uint32_t cell_place = ComputeFirstCellPlace(call); cell_place < ComputeEndCellPlace(call); ++cell_place) {
+    double step_limit = 0;
+    const std::uint64_t failure_key = ApplyCurvatureAt(call, curvature, cell_place, step_limit);
+    if (failure_key != kNoFailureKey) {
+      return BuildItemFailure(call, curvature, kPassCurvature, cell_place, failure_key);
     }
-    const DistancesAtCurvaturePoints* record = FindRecordOfCell(records, cell_place);
-    if (record == nullptr) {
-      return std::unexpected(ToLiquidSurfaceItemFailure(PressureError::kInternalFault, kPassCurvature, cell_place));
-    }
-    const SurfaceCellResult result = ComputeSurfaceCellAt(call, cell_place, *record, surface_tension, lightest_density);
-    if (result.error != PressureError::kNone) {
-      return std::unexpected(ToLiquidSurfaceItemFailure(result.error, kPassCurvature, cell_place));
-    }
-    call.cells[cell_place].surface_curvature = result.surface_curvature;
-    smallest_step_limit = std::min(smallest_step_limit, result.step_limit);
+    smallest_step_limit = std::min(smallest_step_limit, step_limit);
   }
   return smallest_step_limit;
+}
+
+// For this file only: passes 1 to 5 on the CPU, each stopping at the first failure.
+std::expected<PassTotals, PressureFailure> ApplyPassesOnCpu(
+    const LiquidSurfaceCall& call,
+    const CurvatureCall& curvature,
+    bool has_viscous_ingredient,
+    bool has_surface_tension
+) {
+  PassTotals totals;
+  if (const std::expected<void, PressureFailure> passed = ApplyCellPass(call, curvature); !passed.has_value()) {
+    return std::unexpected(passed.error());
+  }
+  const std::expected<std::uint32_t, PressureFailure> lengthened_distance_count = ApplyFacePiecePass(call, curvature);
+  if (!lengthened_distance_count.has_value()) {
+    return std::unexpected(lengthened_distance_count.error());
+  }
+  totals.lengthened_distance_count = *lengthened_distance_count;
+  // Step 3b: the cell eighths and the open centres, only with a viscous ingredient.
+  if (has_viscous_ingredient) {
+    if (const std::expected<void, PressureFailure> passed = ApplyCellEighthPass(call, curvature); !passed.has_value()) {
+      return std::unexpected(passed.error());
+    }
+    if (const std::expected<void, PressureFailure> passed = ApplyFacePieceCentrePass(call, curvature);
+        !passed.has_value()) {
+      return std::unexpected(passed.error());
+    }
+  }
+  // Steps 6 and 7: curvature and the step limit, only with surface tension.
+  if (has_surface_tension) {
+    const std::expected<double, PressureFailure> smallest_step_limit = ApplyCurvaturePass(call, curvature);
+    if (!smallest_step_limit.has_value()) {
+      return std::unexpected(smallest_step_limit.error());
+    }
+    totals.surface_tension_step_limit = *smallest_step_limit;
+  }
+  return totals;
+}
+
+#if defined(FLUIDITY_HAS_GPU)
+// For this file only: the failure of a GPU call that did not end as kDone.
+PressureFailure ToGpuFailure(RunOnCallStatus status) {
+  return ToPressureFailure(ToBufferError(status), kLiquidSurfaceGpuStateBytes);
+}
+
+// For this file only: the failure of a buffer call, with `bytes` the bytes asked.
+std::unexpected<PressureFailure> BuildBufferFailure(BufferError error, std::uint64_t bytes) {
+  return std::unexpected(ToPressureFailure(error, bytes));
+}
+
+// For this file only: reads the state of the call from the GPU. The copy waits for the GPU, so it also reports an error
+// of the work before it.
+std::expected<LiquidSurfaceGpuState, PressureFailure> ReadGpuState(const Buffer<LiquidSurfaceGpuState>& state) {
+  LiquidSurfaceGpuState on_cpu;
+  const std::expected<void, BufferError> read = ReadBuffer<LiquidSurfaceGpuState>(state, std::span(&on_cpu, 1));
+  if (!read.has_value()) {
+    return BuildBufferFailure(read.error(), kLiquidSurfaceGpuStateBytes);
+  }
+  return on_cpu;
+}
+
+// For this file only: the failure the state holds, or success when the status record holds none. The smallest key of
+// the passes so far is the CPU half's first failure, since the keys order by pass and then by place, and a pass that
+// follows a failing pass is never started. The key kInternalFaultFailureKey is the fault; a key that no thread holds
+// leaves the fault the state started with.
+std::expected<void, PressureFailure> ReportFailureOfState(
+    const LiquidSurfaceCall& call,
+    const CurvatureCall& curvature,
+    Buffer<LiquidSurfaceGpuState>& state
+) {
+  const std::expected<LiquidSurfaceGpuState, PressureFailure> found = ReadGpuState(state);
+  if (!found.has_value()) {
+    return std::unexpected(found.error());
+  }
+  const std::uint64_t failure_key = found->status.failure_key;
+  if (failure_key == kNoFailureKey) {
+    return {};
+  }
+  if (failure_key == kInternalFaultFailureKey) {
+    return BuildFailure(PressureError::kInternalFault);
+  }
+  if (const RunOnCallStatus started = WriteLiquidSurfaceFailureOnGpu(call, curvature, failure_key, state.data());
+      started != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(started));
+  }
+  const std::expected<LiquidSurfaceGpuState, PressureFailure> written = ReadGpuState(state);
+  if (!written.has_value()) {
+    return std::unexpected(written.error());
+  }
+  return std::unexpected(written->failure);
+}
+
+// For this file only: the one GPU launch of a pass that offers failure keys, then the failure of the call so far.
+// `start` is the launch of the passes; it runs and is checked before the state is read.
+template <typename StartPasses>
+std::expected<void, PressureFailure> ApplyPassesAndReportFailure(
+    const LiquidSurfaceCall& call,
+    const CurvatureCall& curvature,
+    Buffer<LiquidSurfaceGpuState>& state,
+    StartPasses start
+) {
+  if (const RunOnCallStatus started = start(); started != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(started));
+  }
+  return ReportFailureOfState(call, curvature, state);
+}
+
+// For this file only: passes 1 to 5 on the GPU, each group of passes followed by the failure of the call so far, which
+// is the smallest failure key offered, the CPU half's first failure. A failure of passes 1 and 2 ends the call before
+// pass 3, as it does on the CPU, and so on.
+std::expected<PassTotals, PressureFailure> ApplyPassesOnGpu(
+    const LiquidSurfaceCall& call,
+    const CurvatureCall& curvature,
+    bool has_viscous_ingredient,
+    bool has_surface_tension
+) {
+  auto built = BuildBuffer<LiquidSurfaceGpuState>(RunOn::kGpu, 1);
+  if (!built.has_value()) {
+    return BuildBufferFailure(built.error(), kLiquidSurfaceGpuStateBytes);
+  }
+  Buffer<LiquidSurfaceGpuState> state = std::move(*built);
+  LiquidSurfaceGpuState* const state_on_gpu = state.data();
+  if (const RunOnCallStatus reset = ResetLiquidSurfaceStateOnGpu(state_on_gpu); reset != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(reset));
+  }
+  const auto apply_clip_passes = [&] {
+    const RunOnCallStatus cells = ApplyClipCellsOnGpu(call, state_on_gpu);
+    return cells != RunOnCallStatus::kDone ? cells : ApplyClipFacePiecesOnGpu(call, state_on_gpu);
+  };
+  if (const std::expected<void, PressureFailure> passed =
+          ApplyPassesAndReportFailure(call, curvature, state, apply_clip_passes);
+      !passed.has_value()) {
+    return std::unexpected(passed.error());
+  }
+  if (has_viscous_ingredient) {
+    const auto apply_eighth_passes = [&] {
+      const RunOnCallStatus eighths = ApplyCellEighthsOnGpu(call, state_on_gpu);
+      return eighths != RunOnCallStatus::kDone ? eighths : ApplyFacePieceCentresOnGpu(call, state_on_gpu);
+    };
+    if (const std::expected<void, PressureFailure> passed =
+            ApplyPassesAndReportFailure(call, curvature, state, apply_eighth_passes);
+        !passed.has_value()) {
+      return std::unexpected(passed.error());
+    }
+  }
+  if (has_surface_tension) {
+    const auto apply_curvature_pass = [&] {
+      return ApplyCurvatureOnGpu(call, curvature, state_on_gpu);
+    };
+    if (const std::expected<void, PressureFailure> passed =
+            ApplyPassesAndReportFailure(call, curvature, state, apply_curvature_pass);
+        !passed.has_value()) {
+      return std::unexpected(passed.error());
+    }
+  }
+  const std::expected<LiquidSurfaceGpuState, PressureFailure> finished = ReadGpuState(state);
+  if (!finished.has_value()) {
+    return std::unexpected(finished.error());
+  }
+  PassTotals totals;
+  totals.lengthened_distance_count = static_cast<std::uint32_t>(finished->status.count);
+  if (has_surface_tension) {
+    totals.surface_tension_step_limit = std::bit_cast<double>(finished->smallest_step_limit_bits);
+  }
+  return totals;
+}
+#endif
+
+// For this file only: passes 1 to 5 on the processor of the call.
+std::expected<PassTotals, PressureFailure> ApplyPassesOnProcessor(
+    [[maybe_unused]] RunOn run_on,
+    const LiquidSurfaceCall& call,
+    const CurvatureCall& curvature,
+    bool has_viscous_ingredient,
+    bool has_surface_tension
+) {
+#if defined(FLUIDITY_HAS_GPU)
+  if (run_on != RunOn::kCpu) {
+    return ApplyPassesOnGpu(call, curvature, has_viscous_ingredient, has_surface_tension);
+  }
+#endif
+  return ApplyPassesOnCpu(call, curvature, has_viscous_ingredient, has_surface_tension);
 }
 
 }  // namespace
@@ -339,8 +525,9 @@ FindLiquidSurface(const LiquidSurfaceInputs& inputs, PressureBuffers& buffers) {
       return std::unexpected(bound.error());
     }
   }
+  const RunOn run_on = inputs.grid->run_on();
   const LiquidSurfaceCall call = {
-      .tables = inputs.grid->tables(RunOn::kCpu),
+      .tables = inputs.grid->tables(run_on),
       .blocks = inputs.blocks,
       .corner_distance_to_surface = inputs.distance_to_surface.at_corners->data(),
       .centre_distance_to_surface = inputs.distance_to_surface.at_centers->data(),
@@ -351,47 +538,28 @@ FindLiquidSurface(const LiquidSurfaceInputs& inputs, PressureBuffers& buffers) {
       .cell_eighths = inputs.has_viscous_ingredient ? arrays.cell_eighths.data() : nullptr,
       .face_piece_centres = inputs.has_viscous_ingredient ? arrays.face_piece_centres.data() : nullptr,
   };
-  if (const std::expected<void, PressureFailure> passed = ApplyCellPass(call); !passed.has_value()) {
-    return std::unexpected(passed.error());
+  const CurvatureCall curvature = {
+      .records = inputs.distance_to_surface.around_surface_cells.data(),
+      .record_count = inputs.distance_to_surface.around_surface_cells.size(),
+      .surface_tension = inputs.surface_tension_max,
+      .lightest_density = inputs.lightest_density,
+  };
+  const bool has_surface_tension = inputs.surface_tension_max > 0.0;
+  const std::expected<PassTotals, PressureFailure> totals =
+      ApplyPassesOnProcessor(run_on, call, curvature, inputs.has_viscous_ingredient, has_surface_tension);
+  if (!totals.has_value()) {
+    return std::unexpected(totals.error());
   }
-  const std::expected<std::uint32_t, PressureFailure> lengthened_distance_count = ApplyFacePiecePass(call);
-  if (!lengthened_distance_count.has_value()) {
-    return std::unexpected(lengthened_distance_count.error());
-  }
-
-  // Step 3b: the cell eighths and the open centres, only with a viscous ingredient.
-  if (inputs.has_viscous_ingredient) {
-    if (const std::expected<void, PressureFailure> passed = ApplyCellEighthPass(call); !passed.has_value()) {
-      return std::unexpected(passed.error());
-    }
-    if (const std::expected<void, PressureFailure> passed = ApplyFacePieceCentrePass(call); !passed.has_value()) {
-      return std::unexpected(passed.error());
-    }
-  }
-
-  // Steps 6 and 7: curvature and the step limit, only with surface tension.
-  double surface_tension_step_limit = std::numeric_limits<double>::infinity();
-  if (inputs.surface_tension_max > 0.0) {
-    const std::expected<double, PressureFailure> smallest_step_limit = ApplyCurvaturePass(
-        call,
-        inputs.distance_to_surface.around_surface_cells,
-        inputs.surface_tension_max,
-        inputs.lightest_density
+  if (has_surface_tension && inputs.step_duration > totals->surface_tension_step_limit) {
+    return std::unexpected(
+        PressureFailure{
+            .error = PressureError::kStepTooLongForSurfaceTension,
+            .magnitude = inputs.step_duration,
+            .limit = totals->surface_tension_step_limit,
+        }
     );
-    if (!smallest_step_limit.has_value()) {
-      return std::unexpected(smallest_step_limit.error());
-    }
-    surface_tension_step_limit = *smallest_step_limit;
-    if (inputs.step_duration > surface_tension_step_limit) {
-      return std::unexpected(
-          PressureFailure{
-              .error = PressureError::kStepTooLongForSurfaceTension,
-              .magnitude = inputs.step_duration,
-              .limit = surface_tension_step_limit,
-          }
-      );
-    }
   }
+  const double surface_tension_step_limit = totals->surface_tension_step_limit;
 
   arrays.geometry_step_try = inputs.step_try;
   return GeometrySnapshot{
@@ -400,7 +568,7 @@ FindLiquidSurface(const LiquidSurfaceInputs& inputs, PressureBuffers& buffers) {
       .step_start_time = inputs.step_start_time,
       .step_duration = inputs.step_duration,
       .grid_version = inputs.grid->version(),
-      .lengthened_distance_count = *lengthened_distance_count,
+      .lengthened_distance_count = totals->lengthened_distance_count,
       .surface_tension_step_limit = surface_tension_step_limit,
       .cell_eighths = inputs.has_viscous_ingredient ? &arrays.cell_eighths : nullptr,
       .face_piece_centres = inputs.has_viscous_ingredient ? &arrays.face_piece_centres : nullptr,

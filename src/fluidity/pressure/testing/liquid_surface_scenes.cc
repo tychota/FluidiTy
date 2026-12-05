@@ -1,0 +1,532 @@
+#include "fluidity/pressure/testing/liquid_surface_scenes.h"
+
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <limits>
+#include <memory>
+#include <numbers>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "fluidity/base/axis.h"
+#include "fluidity/base/buffer.h"
+#include "fluidity/base/run_memory.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/base/vec3.h"
+#include "fluidity/contact/solid_shapes.h"
+#include "fluidity/grid/grid_error.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/grid_values.h"
+#include "fluidity/grid/staggered_grid.h"
+#include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/pressure/failure_mapping.h"
+#include "fluidity/pressure/geometry_types.h"
+#include "fluidity/pressure/liquid_surface.h"
+#include "fluidity/pressure/liquid_surface_steps.h"
+#include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_buffers_access.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/surface_tension.h"
+#include "fluidity/pressure/testing/pressure_scenes.h"
+#include "fluidity/pressure/viscosity_geometry.h"
+
+namespace fluidity::pressure {
+namespace {
+
+constexpr double kWaterSurfaceTension = 0.0728;  // N/m.
+constexpr double kLightestDensity = 1000.0;  // kg/m3, water.
+constexpr std::uint64_t kStepTry = 7;
+constexpr double kStepStartTime = 0.25;  // s.
+constexpr std::size_t kBytesOfPieceSlack = 8192;  // Bytes: the 256-byte rounding of the pieces of a solid memory.
+
+// The distance to the liquid surface of the case: negative inside the liquid.
+double ComputeDistanceToLiquid(Vec3 position, const void* context) {
+  const auto& surface_case = *static_cast<const SurfaceCase*>(context);
+  switch (surface_case.surface_shape) {
+    case SurfaceShape::kPlane:
+      return position.z - surface_case.plane_height;
+    case SurfaceShape::kSphere:
+      return math::Length(position - surface_case.sphere_centre) - surface_case.sphere_radius;
+    case SurfaceShape::kEverywhereLiquid:
+      return -1.0;
+  }
+  return 0.0;
+}
+
+// The distance to the solid of the case: negative inside the solid.
+double ComputeDistanceToSolid(Vec3 position, const void* context) {
+  const auto& surface_case = *static_cast<const SurfaceCase*>(context);
+  switch (surface_case.solid_shape) {
+    case SolidShape::kNone:
+      return 1.0;
+    case SolidShape::kHalfSpace:
+      return position.x - 0.15;
+    case SolidShape::kSlanted: {
+      constexpr double kSlopeX = 0.3;  // m of height per m along x.
+      constexpr double kSlopeY = -0.2;  // m of height per m along y.
+      const double plane_height =
+          (0.4 * surface_case.plane_height) + (kSlopeX * (position.x - 0.15)) + (kSlopeY * (position.y - 0.25));
+      return (position.z - plane_height) / std::sqrt(1.0 + (kSlopeX * kSlopeX) + (kSlopeY * kSlopeY));
+    }
+    case SolidShape::kDiagonalSheet:
+      return (std::abs(position.x + position.y - 0.3) / std::numbers::sqrt2) - 0.01;
+  }
+  return 1.0;
+}
+
+// The solid velocity along +axis at a face place, for kSteady and kNotFiniteBeyondHighX.
+double ComputeSolidVelocityAt(Vec3 face_position, Axis axis, const void* context) {
+  const auto& surface_case = *static_cast<const SurfaceCase*>(context);
+  const bool is_not_finite =
+      surface_case.solid_velocity == SolidVelocity::kNotFiniteBeyondHighX && face_position.x > 0.55;
+  if (is_not_finite) {
+    return std::numeric_limits<double>::quiet_NaN();
+  }
+  switch (axis) {
+    case Axis::kX:
+      return 0.3;
+    case Axis::kY:
+      return -0.2;
+    case Axis::kZ:
+      return 0.1;
+  }
+  return 0.0;
+}
+
+BufferSizes BuildSizesForBlocks(std::uint32_t block_count, bool has_viscous_ingredient) {
+  return {
+      .max_cells = block_count * 64,
+      .max_face_pieces = block_count * 240,
+      .max_corners = block_count * 125,
+      .max_air_pockets = 8,
+      .max_free_solids = 3,
+      .max_boundary_materials = 2,
+      .has_viscous_ingredient = has_viscous_ingredient,
+  };
+}
+
+std::expected<grid::TestGrid, grid::GridFailure> BuildGridOfCase(RunOn run_on, const SurfaceCase& surface_case) {
+  if (surface_case.grid_kind == SurfaceGridKind::kBox) {
+    return BuildBoxGrid(run_on, {}, 0.1, {.x = 8, .y = 8, .z = 8});
+  }
+  const contact::DomainBox split_box = {
+      .low_corner = {.x = -0.2, .y = -0.2, .z = -0.2},
+      .high_corner = {.x = 0.2, .y = 0.2, .z = 0.2},
+  };
+  return BuildTwoLevelGrid(run_on, {.x = -0.4, .y = -0.4, .z = -0.4}, 0.1, {.x = 4, .y = 4, .z = 4}, split_box);
+}
+
+SurfaceCase BuildCase(
+    std::string name,
+    SurfaceGridKind grid_kind,
+    SurfaceShape surface_shape,
+    SolidShape solid_shape,
+    SolidVelocity solid_velocity,
+    bool has_viscous_ingredient,
+    double surface_tension_max
+) {
+  SurfaceCase surface_case;
+  surface_case.name = std::move(name);
+  surface_case.grid_kind = grid_kind;
+  surface_case.surface_shape = surface_shape;
+  surface_case.solid_shape = solid_shape;
+  surface_case.solid_velocity = solid_velocity;
+  surface_case.has_viscous_ingredient = has_viscous_ingredient;
+  surface_case.surface_tension_max = surface_tension_max;
+  if (grid_kind == SurfaceGridKind::kTwoSizeLevels) {
+    surface_case.sphere_centre = {.x = 0.05, .y = -0.05, .z = -0.1};
+    surface_case.sphere_radius = 0.25;
+    surface_case.plane_height = -0.043;
+  }
+  return surface_case;
+}
+
+std::unexpected<PressureFailure> BuildFailureOf(const grid::GridFailure& failure) {
+  return std::unexpected(ToPressureFailure(failure));
+}
+
+std::unexpected<PressureFailure> BuildFailureOf(BufferError error, std::uint64_t bytes) {
+  return std::unexpected(ToPressureFailure(error, bytes));
+}
+
+// Copies the arrays written on the CPU to GPU memory, for a GPU scene.
+std::expected<void, PressureFailure> BuildGpuCopies(SurfaceScene& scene) {
+  const SurfaceArrays::Stored& surface = *scene.surface_on_cpu.stored;
+  const SolidArrays::Stored& solids = *scene.solids_on_cpu.stored;
+  const grid::StaggeredGrid& gpu_grid = *scene.grid;
+  const std::uint32_t block_count = gpu_grid.counts().cell_blocks;
+  const std::size_t corner_count = std::size_t{block_count} * grid::kCornerPlacesPerBlock;
+  const std::size_t centre_count = std::size_t{block_count} * grid::kCellPlacesPerBlock;
+  const std::size_t face_count = std::size_t{block_count} * grid::kFacePlacesPerBlock;
+  scene.record_count = surface.around_surface_cells.size();
+
+  auto corners = BuildBuffer<double>(RunOn::kGpu, corner_count);
+  auto centres = BuildBuffer<double>(RunOn::kGpu, centre_count);
+  auto records = BuildBuffer<DistancesAtCurvaturePoints>(RunOn::kGpu, scene.record_count == 0 ? 1 : scene.record_count);
+  if (!corners.has_value() || !centres.has_value() || !records.has_value()) {
+    BufferError error = records.has_value() ? BufferError::kRunOnCallFailed : records.error();
+    error = centres.has_value() ? error : centres.error();
+    error = corners.has_value() ? error : corners.error();
+    return BuildFailureOf(error, corner_count * sizeof(double));
+  }
+  scene.gpu_corner_distances = std::move(*corners);
+  scene.gpu_centre_distances = std::move(*centres);
+  scene.gpu_curvature_records = std::move(*records);
+  const std::expected<void, BufferError> corners_written =
+      WriteBuffer<double>(std::span<const double>(surface.at_corners.data(), corner_count), scene.gpu_corner_distances);
+  const std::expected<void, BufferError> centres_written =
+      WriteBuffer<double>(std::span<const double>(surface.at_centers.data(), centre_count), scene.gpu_centre_distances);
+  if (!corners_written.has_value() || !centres_written.has_value()) {
+    return BuildFailureOf(!corners_written.has_value() ? corners_written.error() : centres_written.error(), 0);
+  }
+  if (scene.record_count != 0) {
+    const std::expected<void, BufferError> records_written = WriteBuffer<DistancesAtCurvaturePoints>(
+        std::span<const DistancesAtCurvaturePoints>(surface.around_surface_cells.data(), scene.record_count),
+        scene.gpu_curvature_records
+    );
+    if (!records_written.has_value()) {
+      return BuildFailureOf(records_written.error(), 0);
+    }
+  }
+
+  const std::size_t solid_bytes = ((corner_count + face_count) * sizeof(double)) + kBytesOfPieceSlack;
+  std::expected<RunMemory, BufferError> memory = BuildRunMemory(RunOn::kGpu, solid_bytes);
+  if (!memory.has_value()) {
+    return BuildFailureOf(memory.error(), solid_bytes);
+  }
+  scene.gpu_solid_memory = std::make_unique<RunMemory>(std::move(*memory));
+  auto solid_distances = grid::BuildCornerValues<double>(gpu_grid, *scene.gpu_solid_memory);
+  if (!solid_distances.has_value()) {
+    return BuildFailureOf(solid_distances.error());
+  }
+  auto solid_velocities = grid::BuildFaceValues<double>(gpu_grid, *scene.gpu_solid_memory);
+  if (!solid_velocities.has_value()) {
+    return BuildFailureOf(solid_velocities.error());
+  }
+  scene.gpu_solid_distances = std::move(*solid_distances);
+  scene.gpu_solid_velocities = std::move(*solid_velocities);
+  const std::expected<void, grid::GridFailure> distances_written = grid::WriteValues<double>(
+      std::span<const double>(solids.distance_to_solid.data(), corner_count),
+      &scene.gpu_solid_distances
+  );
+  if (!distances_written.has_value()) {
+    return BuildFailureOf(distances_written.error());
+  }
+  const std::expected<void, grid::GridFailure> velocities_written = grid::WriteValues<double>(
+      std::span<const double>(solids.solid_normal_velocity.data(), face_count),
+      &scene.gpu_solid_velocities
+  );
+  if (!velocities_written.has_value()) {
+    return BuildFailureOf(velocities_written.error());
+  }
+  return {};
+}
+
+std::uint64_t ToWordOf(double value) {
+  return std::bit_cast<std::uint64_t>(value);
+}
+
+void ApplyVec3ToWords(Vec3 value, std::vector<std::uint64_t>& words) {
+  words.push_back(ToWordOf(value.x));
+  words.push_back(ToWordOf(value.y));
+  words.push_back(ToWordOf(value.z));
+}
+
+}  // namespace
+
+std::vector<SurfaceCase> BuildSurfaceCases() {
+  std::vector<SurfaceCase> cases;
+  cases.push_back(BuildCase(
+      "BoxPlaneNoSolid",
+      SurfaceGridKind::kBox,
+      SurfaceShape::kPlane,
+      SolidShape::kNone,
+      SolidVelocity::kNone,
+      false,
+      0.0
+  ));
+  cases.push_back(BuildCase(
+      "BoxPlaneHalfSpaceSteadyTension",
+      SurfaceGridKind::kBox,
+      SurfaceShape::kPlane,
+      SolidShape::kHalfSpace,
+      SolidVelocity::kSteady,
+      false,
+      kWaterSurfaceTension
+  ));
+  cases.push_back(BuildCase(
+      "BoxSphereHalfSpaceTension",
+      SurfaceGridKind::kBox,
+      SurfaceShape::kSphere,
+      SolidShape::kHalfSpace,
+      SolidVelocity::kNone,
+      false,
+      kWaterSurfaceTension
+  ));
+  cases.push_back(BuildCase(
+      "BoxSphereSlantedViscousTension",
+      SurfaceGridKind::kBox,
+      SurfaceShape::kSphere,
+      SolidShape::kSlanted,
+      SolidVelocity::kSteady,
+      true,
+      kWaterSurfaceTension
+  ));
+  cases.push_back(BuildCase(
+      "TwoSizeLevelsPlaneSlantedViscousTension",
+      SurfaceGridKind::kTwoSizeLevels,
+      SurfaceShape::kPlane,
+      SolidShape::kSlanted,
+      SolidVelocity::kSteady,
+      true,
+      kWaterSurfaceTension
+  ));
+  cases.push_back(BuildCase(
+      "TwoSizeLevelsSphereNoSolidTension",
+      SurfaceGridKind::kTwoSizeLevels,
+      SurfaceShape::kSphere,
+      SolidShape::kNone,
+      SolidVelocity::kNone,
+      false,
+      kWaterSurfaceTension
+  ));
+  cases.push_back(BuildCase(
+      "TwoSizeLevelsSphereHalfSpaceViscous",
+      SurfaceGridKind::kTwoSizeLevels,
+      SurfaceShape::kSphere,
+      SolidShape::kHalfSpace,
+      SolidVelocity::kNone,
+      true,
+      0.0
+  ));
+  return cases;
+}
+
+std::vector<SurfaceCase> BuildFailingSurfaceCases() {
+  std::vector<SurfaceCase> cases;
+  cases.push_back(BuildCase(
+      "BoxDiagonalSheetSplitsCells",
+      SurfaceGridKind::kBox,
+      SurfaceShape::kEverywhereLiquid,
+      SolidShape::kDiagonalSheet,
+      SolidVelocity::kNone,
+      true,
+      0.0
+  ));
+  cases.push_back(BuildCase(
+      "BoxSolidVelocityNotFinite",
+      SurfaceGridKind::kBox,
+      SurfaceShape::kPlane,
+      SolidShape::kNone,
+      SolidVelocity::kNotFiniteBeyondHighX,
+      true,
+      0.0
+  ));
+  cases.push_back(BuildCase(
+      "BoxLiquidEverywhereWithTension",
+      SurfaceGridKind::kBox,
+      SurfaceShape::kEverywhereLiquid,
+      SolidShape::kNone,
+      SolidVelocity::kNone,
+      true,
+      kWaterSurfaceTension
+  ));
+  SurfaceCase too_long = BuildCase(
+      "TwoSizeLevelsStepTooLong",
+      SurfaceGridKind::kTwoSizeLevels,
+      SurfaceShape::kPlane,
+      SolidShape::kNone,
+      SolidVelocity::kNone,
+      false,
+      kWaterSurfaceTension
+  );
+  too_long.step_duration = 2.0;
+  cases.push_back(std::move(too_long));
+  return cases;
+}
+
+std::expected<std::unique_ptr<SurfaceScene>, PressureFailure>
+BuildSurfaceScene(RunOn run_on, const SurfaceCase& surface_case) {
+  auto scene = std::make_unique<SurfaceScene>();
+  scene->surface_case = surface_case;
+  scene->run_on = run_on;
+  std::expected<grid::TestGrid, grid::GridFailure> on_cpu = BuildGridOfCase(RunOn::kCpu, surface_case);
+  if (!on_cpu.has_value()) {
+    return BuildFailureOf(on_cpu.error());
+  }
+  scene->cpu_grid.emplace(std::move(*on_cpu));
+  scene->grid = &scene->cpu_grid->grid;
+  if (run_on != RunOn::kCpu) {
+    std::expected<grid::TestGrid, grid::GridFailure> on_run = BuildGridOfCase(run_on, surface_case);
+    if (!on_run.has_value()) {
+      return BuildFailureOf(on_run.error());
+    }
+    scene->gpu_grid.emplace(std::move(*on_run));
+    scene->grid = &scene->gpu_grid->grid;
+  }
+  std::expected<SurfaceArrays, grid::GridFailure> surface = BuildSurfaceFromFunction(
+      scene->cpu_grid->grid,
+      ComputeDistanceToLiquid,
+      &scene->surface_case,
+      surface_case.surface_tension_max
+  );
+  if (!surface.has_value()) {
+    return BuildFailureOf(surface.error());
+  }
+  scene->surface_on_cpu = std::move(*surface);
+  const bool has_velocity = surface_case.solid_velocity != SolidVelocity::kNone;
+  std::expected<SolidArrays, grid::GridFailure> solids = BuildSolidFromFunction(
+      scene->cpu_grid->grid,
+      ComputeDistanceToSolid,
+      has_velocity ? ComputeSolidVelocityAt : nullptr,
+      &scene->surface_case
+  );
+  if (!solids.has_value()) {
+    return BuildFailureOf(solids.error());
+  }
+  scene->solids_on_cpu = std::move(*solids);
+  if (run_on != RunOn::kCpu) {
+    if (const std::expected<void, PressureFailure> copied = BuildGpuCopies(*scene); !copied.has_value()) {
+      return std::unexpected(copied.error());
+    }
+  }
+  auto held = BuildHeldPressureBuffers(
+      BuildSizesForBlocks(scene->grid->counts().cell_blocks, surface_case.has_viscous_ingredient),
+      run_on
+  );
+  if (!held.has_value()) {
+    return std::unexpected(held.error());
+  }
+  scene->held = std::move(*held);
+  return scene;
+}
+
+LiquidSurfaceInputs BuildSurfaceInputs(const SurfaceScene& scene) {
+  LiquidSurfaceInputs inputs;
+  inputs.grid = scene.grid;
+  inputs.blocks = scene.grid->all_blocks();
+  if (scene.run_on == RunOn::kCpu) {
+    inputs.distance_to_surface = scene.surface_on_cpu.distances();
+    inputs.solids = scene.solids_on_cpu.coverage();
+  } else {
+    inputs.distance_to_surface = {
+        .at_corners = &scene.gpu_corner_distances,
+        .at_centers = &scene.gpu_centre_distances,
+        .around_surface_cells =
+            std::span<const DistancesAtCurvaturePoints>(scene.gpu_curvature_records.data(), scene.record_count),
+        .grid_version = scene.grid->version(),
+        .block_count = scene.grid->counts().cell_blocks,
+        .material_index = kAllLiquidMaterials,
+        .has_curvature_points = scene.surface_case.surface_tension_max > 0,
+    };
+    inputs.solids = {
+        .distance_to_solid = &scene.gpu_solid_distances,
+        .solid_normal_velocity = &scene.gpu_solid_velocities,
+    };
+  }
+  const double surface_tension_max = scene.surface_case.surface_tension_max;
+  inputs.step_start_time = kStepStartTime;
+  inputs.step_duration = scene.surface_case.step_duration;
+  inputs.surface_tension_max = surface_tension_max;
+  inputs.lightest_density = surface_tension_max > 0 ? kLightestDensity : 0.0;
+  inputs.has_viscous_ingredient = scene.surface_case.has_viscous_ingredient;
+  inputs.step_try = kStepTry;
+  return inputs;
+}
+
+std::expected<SurfaceFieldsOnCpu, PressureFailure>
+ReadSurfaceFields(const PressureBuffers& buffers, std::uint32_t block_count, ViscousArrays viscous_arrays) {
+  const PressureArrays& arrays = ToPressureArrays(buffers);
+  SurfaceFieldsOnCpu fields;
+  fields.cells.resize(std::size_t{block_count} * grid::kCellPlacesPerBlock);
+  fields.face_pieces.resize(std::size_t{block_count} * grid::kFacePlacesPerBlock);
+  if (const std::expected<void, grid::GridFailure> read =
+          grid::ReadValues<CellGeometry>(arrays.cell_geometry, std::span<CellGeometry>(fields.cells));
+      !read.has_value()) {
+    return BuildFailureOf(read.error());
+  }
+  if (const std::expected<void, grid::GridFailure> read = grid::ReadValues<FacePieceGeometry>(
+          arrays.face_piece_geometry,
+          std::span<FacePieceGeometry>(fields.face_pieces)
+      );
+      !read.has_value()) {
+    return BuildFailureOf(read.error());
+  }
+  if (viscous_arrays == ViscousArrays::kLeaveOut) {
+    return fields;
+  }
+  fields.cell_eighths.resize(fields.cells.size());
+  fields.face_piece_centres.resize(fields.face_pieces.size());
+  if (const std::expected<void, grid::GridFailure> read =
+          grid::ReadValues<CellEighthGeometry>(arrays.cell_eighths, std::span<CellEighthGeometry>(fields.cell_eighths));
+      !read.has_value()) {
+    return BuildFailureOf(read.error());
+  }
+  if (const std::expected<void, grid::GridFailure> read = grid::ReadValues<FacePieceCentre>(
+          arrays.face_piece_centres,
+          std::span<FacePieceCentre>(fields.face_piece_centres)
+      );
+      !read.has_value()) {
+    return BuildFailureOf(read.error());
+  }
+  return fields;
+}
+
+std::vector<std::uint64_t> ToFieldWords(const SurfaceFieldsOnCpu& fields) {
+  std::vector<std::uint64_t> words = ToFieldWords(std::span<const CellGeometry>(fields.cells));
+  for (const std::uint64_t word : ToFieldWords(std::span<const FacePieceGeometry>(fields.face_pieces))) {
+    words.push_back(word);
+  }
+  for (const CellEighthGeometry& eighths : fields.cell_eighths) {
+    for (const double volume : eighths.filled_volume_in_cell_eighth) {
+      words.push_back(ToWordOf(volume));
+    }
+    ApplyVec3ToWords(eighths.liquid_covered_solid_centre, words);
+    words.push_back(ToWordOf(eighths.liquid_covered_area));
+  }
+  for (const FacePieceCentre& centre : fields.face_piece_centres) {
+    ApplyVec3ToWords(centre.liquid_covered_open_centre, words);
+  }
+  return words;
+}
+
+std::unique_ptr<SurfaceReplay> BuildSurfaceReplay(const SurfaceScene& scene) {
+  auto replay = std::make_unique<SurfaceReplay>();
+  const grid::GridTables tables = scene.grid->tables(RunOn::kCpu);
+  const std::size_t cell_count = std::size_t{tables.block_count} * grid::kCellPlacesPerBlock;
+  const std::size_t face_count = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
+  replay->cells.resize(cell_count);
+  replay->face_pieces.resize(face_count);
+  replay->cell_eighths.resize(cell_count);
+  replay->face_piece_centres.resize(face_count);
+  const SurfaceArrays::Stored& surface = *scene.surface_on_cpu.stored;
+  const SolidArrays::Stored& solids = *scene.solids_on_cpu.stored;
+  replay->call = {
+      .tables = tables,
+      .blocks = scene.grid->all_blocks(),
+      .corner_distance_to_surface = surface.at_corners.data(),
+      .centre_distance_to_surface = surface.at_centers.data(),
+      .corner_distance_to_solid = solids.distance_to_solid.data(),
+      .solid_normal_velocity = solids.solid_normal_velocity.data(),
+      .cells = replay->cells.data(),
+      .face_pieces = replay->face_pieces.data(),
+      .cell_eighths = replay->cell_eighths.data(),
+      .face_piece_centres = replay->face_piece_centres.data(),
+  };
+  const double surface_tension_max = scene.surface_case.surface_tension_max;
+  replay->curvature = {
+      .records = surface.around_surface_cells.data(),
+      .record_count = surface.around_surface_cells.size(),
+      .surface_tension = surface_tension_max,
+      .lightest_density = surface_tension_max > 0 ? kLightestDensity : 0.0,
+  };
+  return replay;
+}
+
+}  // namespace fluidity::pressure

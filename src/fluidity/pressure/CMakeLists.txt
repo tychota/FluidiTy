@@ -11,6 +11,7 @@ fluidity_add_headers(
   geometry_snapshot.h
   geometry_types.h
   liquid_surface.h
+  liquid_surface_gpu.h
   liquid_surface_steps.h
   open_sea.h
   open_sea_math.h
@@ -41,13 +42,14 @@ target_sources(
     pressure_error_message.cc
     pressure_memory_estimate.cc
 )
-fluidity_add_gpu_sources(distance_to_surface_gpu.cu open_sea_relaxation_gpu.cu)
+fluidity_add_gpu_sources(distance_to_surface_gpu.cu liquid_surface_gpu.cu open_sea_relaxation_gpu.cu)
 # ptxas prints the stack frame and the spills of each GPU function for each architecture, so every compile of the file
 # with CUDA shows the stack the GPU functions keep against the driver's default (distance_to_surface_gpu.h,
-# open_sea_relaxation_gpu.h).
+# liquid_surface_gpu.h, open_sea_relaxation_gpu.h).
 # Source properties are seen only in the folder that made the target, so the line names the library's folder.
 set_source_files_properties(
   distance_to_surface_gpu.cu
+  liquid_surface_gpu.cu
   open_sea_relaxation_gpu.cu
   TARGET_DIRECTORY fluidity
   PROPERTIES COMPILE_OPTIONS "-Xptxas=-v"
@@ -172,6 +174,12 @@ fluidity_add_test(
   LABEL no_gpu
   LINKS fluidity_pressure_test_support
 )
+fluidity_add_test(
+  pressure_liquid_surface_no_gpu_test
+  SOURCES liquid_surface.no_gpu.test.cc
+  LABEL no_gpu
+  LINKS fluidity_pressure_test_support
+)
 fluidity_add_test(pressure_memory_estimate_test SOURCES pressure_memory_estimate.test.cc LABEL cpu)
 fluidity_add_test(pressure_buffers_test SOURCES pressure_buffers.test.cc LABEL cpu)
 fluidity_add_test(pressure_status_record_test SOURCES pressure_status_record.test.cc LABEL cpu)
@@ -189,6 +197,7 @@ fluidity_add_test_library(
   testing/corner_places_reference.cc
   testing/curvature_cells_reference.cc
   testing/distance_to_surface_scenes.cc
+  testing/liquid_surface_scenes.cc
   testing/open_sea_relaxation_scenes.cc
   testing/pressure_scenes.cc
   LINKS

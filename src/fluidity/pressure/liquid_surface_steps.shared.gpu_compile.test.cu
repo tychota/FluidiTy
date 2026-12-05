@@ -3,9 +3,11 @@
 // The GPU function below is never launched. Compiling it in the CUDA container makes the CUDA compiler read
 // ReadCellDistances, ComputeCellGeometryWithRule, ComputeCellContentAt, ComputeCellGeometryAt, ReadFaceSide,
 // ComputeFacePieceGeometryAt, ComputeCellEighthsAt, ComputeFacePieceCentreAt, ComputeIsSurfaceCell,
-// ComputeSurfaceCellAt and ToLiquidSurfaceItemFailure, and the
-// functions they use, in GPU code. A shared header that includes a CPU-only header fails to compile in the CUDA
-// container. That compile is the proof; the test only takes the function's address, which needs no GPU.
+// ComputeSurfaceCellAt, ToLiquidSurfaceItemFailure, FindRecordOfCell, ComputeCurvatureAt,
+// ComputeLiquidSurfaceFailureKey, ApplyClipCellAt, ApplyClipFacePieceAt, ApplyCellEighthAt, ApplyFacePieceCentreAt,
+// ApplyCurvatureAt and FindLiquidSurfaceFailureIfKeyMatches, and the functions they use, in GPU code. A shared header
+// that includes a CPU-only header fails to compile in the CUDA container. That compile is the proof; the test only
+// takes the function's address, which needs no GPU.
 
 #include <gtest/gtest.h>
 
@@ -42,6 +44,22 @@ __global__ void WriteGeometryOfItem(
   const FacePieceCentreResult centre = ComputeFacePieceCentreAt(*call, item);
   face_piece_centres[item] = centre.centre;
   failures[item] = ToLiquidSurfaceItemFailure(centre.error, kPassFacePieceCentres, item);
+  const CurvatureCall curvature_call = {
+      .records = around,
+      .record_count = 1,
+      .surface_tension = 0.0728,
+      .lightest_density = 1000.0,
+  };
+  bool was_share_raised = false;
+  double step_limit = 0.0;
+  std::uint64_t failure_key = ApplyClipCellAt(*call, item) & ApplyClipFacePieceAt(*call, item, was_share_raised);
+  failure_key &= ApplyCellEighthAt(*call, item) & ApplyFacePieceCentreAt(*call, item);
+  failure_key &= ApplyCurvatureAt(*call, curvature_call, item, step_limit);
+  failures[item] = FindLiquidSurfaceFailureIfKeyMatches(*call, curvature_call, kPassCurvature, item, failure_key);
+  cells[item].surface_curvature += FindRecordOfCell(curvature_call, item) == nullptr ? step_limit : 0.0;
+  if (ComputeCurvatureAt(*call, curvature_call, item).is_surface_cell) {
+    cells[item].distance_to_surface = static_cast<double>(ComputeLiquidSurfaceFailureKey(kPassCurvature, item));
+  }
   if (ComputeIsSurfaceCell(*call, item)) {
     const SurfaceCellResult surface_cell = ComputeSurfaceCellAt(*call, item, around[item], 0.0728, 1000.0);
     cells[item].surface_curvature = surface_cell.surface_curvature + surface_cell.step_limit;
