@@ -1,7 +1,11 @@
 fluidity_add_headers(
   failure_mapping.h
+  geometry_clip_math.h
+  geometry_snapshot.h
+  geometry_types.h
   pressure_error.h
   pressure_error_message.h
+  viscosity_geometry.h
 )
 
 target_sources(fluidity PRIVATE pressure_error_message.cc)
@@ -11,5 +15,13 @@ fluidity_add_test(pressure_error_message_test SOURCES pressure_error_message.tes
 fluidity_add_test(
   pressure_error_shared_gpu_compile_test
   SOURCES pressure_error.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(pressure_geometry_clip_math_test SOURCES geometry_clip_math.test.cc LABEL cpu)
+fluidity_add_test(pressure_geometry_types_test SOURCES geometry_types.test.cc LABEL cpu)
+fluidity_add_test(pressure_viscosity_geometry_test SOURCES viscosity_geometry.test.cc LABEL cpu)
+fluidity_add_test(
+  pressure_geometry_clip_math_shared_gpu_compile_test
+  SOURCES geometry_clip_math.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
