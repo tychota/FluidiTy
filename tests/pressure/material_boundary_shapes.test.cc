@@ -9,6 +9,7 @@
 #include <iostream>
 #include <memory>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -20,7 +21,9 @@
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/pressure/geometry_clip_math.h"
+#include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/material_boundary.h"
+#include "fluidity/pressure/material_boundary_steps.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/surface_tension.h"
@@ -445,8 +448,9 @@ TEST(FindMaterialBoundaries, LowShareBelowTheLeastShare_WeighsTheCurvaturesByThe
   // Oil sphere of radius 0.079 m at (0.13, 0.15, 0.15) m on cells of 0.1 m. The piece along x between the cells with
   // centre x = 0.05 m (water, r = 0.08 m, boundary distance -0.001 m) and x = 0.15 m (oil, r = 0.02 m, +0.059 m) has
   // the unraised share 0.001 / 0.06 = 1/60, which is raised to 0.05 for the pressure distance; the curvatures are
-  // weighted by 1/60 (the low cell's is 2 / 0.08 = 25 1/m, the high cell's 2 / 0.02 = 100 1/m, so the weights differ
-  // by 2.5 1/m).
+  // weighted by 1/60. The values weighed are the centred differences' at w = 0.1 m, signed (the low cell is water, so
+  // both are negative): -24.03 1/m at the low cell and -163.96 1/m at the high cell, so the raised and the unraised
+  // weight give curvatures that differ by (0.05 - 1/60) x 139.93 = 4.66 1/m.
   auto test_grid = BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, 0.1, {.x = 4, .y = 4, .z = 4});
   ASSERT_TRUE(test_grid.has_value());
   const std::unique_ptr<BoundaryScene> scene = BuildSphereScene(std::move(*test_grid), kSmallSphere);
@@ -613,6 +617,126 @@ TEST(FindMaterialBoundaries, AirBetweenTheMaterials_IsEmpty) {
 
   ASSERT_TRUE(boundaries.has_value());
   EXPECT_TRUE(boundaries->empty());
+}
+
+// ---- Pieces whose cells hold one material each but which are not between two liquids ----
+
+// The case of the BuildBoundaryCases list with this name, built on the CPU. Null when the case or its scene is missing.
+std::unique_ptr<BoundaryScene> BuildCpuSceneOfNamedCase(const std::string& name) {
+  for (const BoundaryCase& boundary_case : BuildBoundaryCases()) {
+    if (boundary_case.name != name) {
+      continue;
+    }
+    std::expected<std::unique_ptr<BoundaryScene>, PressureFailure> scene =
+        BuildBoundaryScene(RunOn::kCpu, boundary_case);
+    return scene.has_value() ? std::move(*scene) : nullptr;
+  }
+  return nullptr;
+}
+
+// What the pieces whose ends are `ends` look like to every rule of ComputeCrossedPieceAt but the ends rule.
+struct PiecesPastTheOtherRules {
+  std::size_t count = 0;  // Both cells exist, the boundary distance changes sign and the cells hold one material each.
+  std::size_t open_count = 0;  // Of those, the pieces with an open area above 0.
+};
+
+// Counts the pieces of `ends` that pass every rule but the ends rule, so that a test knows that the ends rule alone
+// keeps them out of the list.
+PiecesPastTheOtherRules ComputePiecesPastTheOtherRules(const BoundaryScene& scene, FacePieceEnds ends) {
+  const MaterialBoundaryCall call = BuildBoundaryCall(scene, kSurfaceTension);
+  const std::uint32_t face_place_count =
+      call.tables.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+  PiecesPastTheOtherRules found;
+  for (std::uint32_t place = 0; place < face_place_count; ++place) {
+    if (call.face_pieces[place].ends != ends) {
+      continue;
+    }
+    const grid::FacePlaceIndex face = {.value = place};
+    const grid::CellPlaceIndex low_cell = grid::FindCellLow(call.tables, face);
+    const grid::CellPlaceIndex high_cell = grid::FindCellHigh(call.tables, face);
+    if (low_cell.value == grid::kNoIndex || high_cell.value == grid::kNoIndex) {
+      continue;
+    }
+    const DistancesToTheTwoMaterials low = {
+        .to_low_material = call.low_material_centre_distance[low_cell.value],
+        .to_high_material = call.high_material_centre_distance[low_cell.value],
+    };
+    const DistancesToTheTwoMaterials high = {
+        .to_low_material = call.low_material_centre_distance[high_cell.value],
+        .to_high_material = call.high_material_centre_distance[high_cell.value],
+    };
+    const bool is_crossed = ComputeIsPieceCrossed(
+        ComputeBoundaryDistance(low.to_low_material, low.to_high_material),
+        ComputeBoundaryDistance(high.to_low_material, high.to_high_material)
+    );
+    if (is_crossed && ComputeHoldTheTwoMaterials(low, high)) {
+      ++found.count;
+      found.open_count += call.face_pieces[place].open_area > 0.0 ? 1 : 0;
+    }
+  }
+  return found;
+}
+
+// Runs the call over the whole grid of `scene` and expects an empty list.
+void CheckNoEntry(const BoundaryScene& scene) {
+  const std::expected<std::span<const MaterialBoundary>, PressureFailure> boundaries =
+      FindMaterialBoundaries(scene.inputs(kSurfaceTension), *scene.held.buffers);
+  ASSERT_TRUE(boundaries.has_value());
+  EXPECT_TRUE(boundaries->empty());
+}
+
+TEST(FindMaterialBoundaries, ThinSolidOnTheBoundaryFaces_IsNotCrossed) {
+  // A thin solid plate, 0.01 m thick and centred on z = 0.25 m, lies on the faces between the water cells (z = 0.225
+  // m) and the oil cells (z = 0.275 m) of the box of 8 x 8 cells of 0.05 m. The boundary is at z = 0.2375 m, so the
+  // boundary distance is -0.0125 m and +0.0375 m there and each cell holds its own material, but every piece is fully
+  // closed (open area 0) and both cells are liquid: the ends are kLiquidToSolid. Only the ends rule rejects the 64
+  // pieces. A rule that asks only that both cells exist lists them; one that asks that the piece is open does not.
+  const std::unique_ptr<BoundaryScene> scene = BuildCpuSceneOfNamedCase("ThinSolidOnTheBoundaryFaces");
+  ASSERT_NE(scene, nullptr);
+
+  const PiecesPastTheOtherRules past_the_other_rules =
+      ComputePiecesPastTheOtherRules(*scene, FacePieceEnds::kLiquidToSolid);
+
+  EXPECT_EQ(past_the_other_rules.count, kColumnsOfTheLayeredBox);
+  EXPECT_EQ(past_the_other_rules.open_count, 0U);
+  CheckNoEntry(*scene);
+}
+
+TEST(FindMaterialBoundaries, SolidCellHoldingWaterBesideOil_IsNotCrossed) {
+  // A layer of solid cells from z = 0.25 m to 0.30 m (centre z = 0.275 m; the solid reaches 0.01 m beyond) under the
+  // oil cells at z = 0.325 m, with the boundary at z = 0.3125 m. The particle fields do not see solids, so the solid
+  // cells have the water's distance -0.0375 m and the oil's +0.0375 m (boundary distance -0.0375 m), the oil cells
+  // above -0.0125 m in the oil's field and +0.0125 m in the water's (boundary distance +0.0125 m): the sign changes
+  // and the cells hold one material each. The pieces at z = 0.30 m end at a solid cell, kLiquidToSolid. A solid cell
+  // has no open face, so a rule that asks that the piece is open rejects these too: only a rule that asks that both
+  // cells exist lists them.
+  const std::unique_ptr<BoundaryScene> scene = BuildCpuSceneOfNamedCase("SolidCellsHoldingWater");
+  ASSERT_NE(scene, nullptr);
+
+  const PiecesPastTheOtherRules past_the_other_rules =
+      ComputePiecesPastTheOtherRules(*scene, FacePieceEnds::kLiquidToSolid);
+
+  EXPECT_EQ(past_the_other_rules.count, kColumnsOfTheLayeredBox);
+  EXPECT_EQ(past_the_other_rules.open_count, 0U);
+  CheckNoEntry(*scene);
+}
+
+TEST(FindMaterialBoundaries, AirCellHoldingWaterBesideOil_IsNotCrossed) {
+  // The cells below z = 0.25 m are air (the all-liquids field is positive there), yet the water's field is
+  // z - 0.2375 m, so the air cells at z = 0.225 m have the water's distance -0.0125 m and the oil's +0.0125 m (boundary
+  // distance -0.0125 m), and the oil cells at z = 0.275 m the oil's -0.0375 m and the water's +0.0375 m (+0.0375 m):
+  // the sign changes and the cells hold one material each. The 64 pieces between them are open, with the ends
+  // kLiquidToAir. A rule that asks that both cells exist or that the piece is open lists them; only the ends rule
+  // rejects them.
+  const std::unique_ptr<BoundaryScene> scene = BuildCpuSceneOfNamedCase("AirCellsHoldingWater");
+  ASSERT_NE(scene, nullptr);
+
+  const PiecesPastTheOtherRules past_the_other_rules =
+      ComputePiecesPastTheOtherRules(*scene, FacePieceEnds::kLiquidToAir);
+
+  EXPECT_EQ(past_the_other_rules.count, kColumnsOfTheLayeredBox);
+  EXPECT_EQ(past_the_other_rules.open_count, kColumnsOfTheLayeredBox);
+  CheckNoEntry(*scene);
 }
 
 TEST(FindMaterialBoundaries, CrossedPieces_ReturnedInFaceOrder) {

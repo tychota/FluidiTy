@@ -3,13 +3,16 @@
 // Runs FindMaterialBoundaries on the GPU for the scenes of pressure/testing/material_boundary_scenes.h and compares
 // each call with the CPU's on the same scene, to the bit: the list of crossed pieces, entry by entry (the face place,
 // the share, the surface tension and the curvature), in the order of the list. The GPU runs the same steps as the CPU
-// with contraction off and lists the crossed pieces in ascending face place, so the two lists are the same bytes unless
-// a value is NaN. A scene in which nothing is crossed would match any GPU half that writes nothing, so each scene but
-// one must hold a crossed piece, and the scenes that say so hold crossed pieces in more than one thread block of the
-// launch over the face places: a compaction that kept the pieces of one thread block, or lost their order across thread
-// blocks, gives another list. The results of every GPU run go to WriteResultDigest, so a repeat run shows that the GPU
-// wrote the same bytes twice. The call is also run in a range of some blocks, and a failing call must give the CPU's
-// failure, whichever thread finds its item last.
+// with contraction off and lists the crossed pieces in ascending face place, so the two lists are the same bytes
+// unless a value is NaN. A scene in which nothing is crossed would match any GPU half that writes nothing, so each
+// scene must hold a crossed piece except the four marked has_no_crossed_piece: a boundary below the box, and three
+// whose pieces have one material in each cell but are not between two liquids (a thin solid on the faces, solid cells
+// and air cells holding water), which a GPU half that skipped the ends rule would list against the CPU's empty list.
+// The scenes that say so hold crossed pieces in more than one thread block of the launch over the face places: a
+// compaction that kept the pieces of one thread block, or lost their order across thread blocks, gives another list.
+// The results of every GPU run go to WriteResultDigest, so a repeat run shows that the GPU wrote the same bytes twice.
+// The call is also run in a range of some blocks, and a failing call must give the CPU's failure, whichever thread
+// finds its item last.
 
 #include <gtest/gtest.h>
 

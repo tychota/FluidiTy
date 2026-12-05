@@ -21,11 +21,11 @@
 //   scene  the grid, the arrays and the buffers of one case on one processor
 // Owns:    kBoundarySurfaceTension, kBoundaryStepTry, kBoxWidth, Sphere, kDropRadius, kDropCentre, kDrop, kStepSphere,
 //          kSmallSphere, ComputeRadiusAbout, ComputeDistanceInsideLiquid, ComputeDistanceToWaterAroundSphere,
-//          ComputeDistanceToOilSphere, SceneFunctions, BoundaryGridKind, BoundaryShape, BoundaryCorruption,
-//          BoundaryCase, BuildBoundaryCases, BuildFailingBoundaryCases, BoundaryScene, BuildBoundaryScene,
-//          BuildLayeredScene, BuildSphereScene, BuildDropScene, BuildSceneFromFunctions, BuildLayeredBoxGrid,
-//          BuildLayeredTwoSizeLevelGrid, BuildDropBoxGrid, BuildDropTwoSizeLevelGrid, ReadBoundaryList,
-//          BuildBoundaryCall
+//          ComputeDistanceToOilSphere, SceneFunctions, BoundaryGridKind, BoundaryShape, BoundaryBlocker,
+//          BoundaryCorruption, BoundaryCase, BuildBoundaryCases, BuildFailingBoundaryCases, BoundaryScene,
+//          BuildBoundaryScene, BuildLayeredScene, BuildSphereScene, BuildDropScene, BuildSceneFromFunctions,
+//          BuildLayeredBoxGrid, BuildLayeredTwoSizeLevelGrid, BuildDropBoxGrid, BuildDropTwoSizeLevelGrid,
+//          ReadBoundaryList, BuildBoundaryCall
 // Uses:    CPU-only guard (base/cpu_only.h), RunOn, TestGrid, SurfaceArrays, SolidArrays, PressureBuffersHeld
 //          (pressure/testing/pressure_scenes.h), MaterialBoundaryInputs (pressure/material_boundary.h),
 //          MaterialBoundaryCall (pressure/material_boundary_steps.h), MaterialBoundary
@@ -107,12 +107,15 @@ struct SceneFunctions {
   SurfaceDistanceFunction distance_to_all_liquids = nullptr;
   SurfaceDistanceFunction distance_to_water = nullptr;  // Material 0.
   SurfaceDistanceFunction distance_to_oil = nullptr;  // Material 1.
+  // The distance to the solids, m, negative inside a solid. Null: no solid anywhere (+1 m).
+  SurfaceDistanceFunction distance_to_solid = nullptr;
 };
 
 // Which grid a case is built on.
 enum class BoundaryGridKind : std::uint8_t {
   kLayeredBox,  // BuildLayeredBoxGrid: 8 x 8 x 16 cells of 0.05 m, 1,024 cells.
-  // BuildLayeredTwoSizeLevelGrid: the same box with big cells of 0.1 m below z = 0.1 m, 464 cells.
+  // BuildLayeredTwoSizeLevelGrid: 4 x 4 x 8 big cells of 0.1 m, the part [0, 0.4)^2 x [0.1, 0.4) split into cells of
+  // 0.05 m: 464 cells.
   kLayeredTwoSizeLevels,
   kDropBox,  // BuildDropBoxGrid: 24 x 24 x 32 cells of 0.0125 m, 18,432 cells.
   kDropTwoSizeLevels,  // BuildDropTwoSizeLevelGrid: 9,304 cells of 0.025 m and 0.0125 m.
@@ -125,11 +128,31 @@ enum class BoundaryShape : std::uint8_t {
   kSphere,  // Oil inside BoundaryCase::sphere, water outside.
 };
 
+// What a case puts between the liquids besides the boundary, so that a piece whose two cells hold one material each is
+// still not a piece between two liquids. Each is a case on the layered box grid of one size level (8 x 8 x 16 cells of
+// 0.05 m, cell centres at z = 0.025 m + 0.05 m x k).
+enum class BoundaryBlocker : std::uint8_t {
+  kNone,
+  // A thin solid plate, 0.01 m thick, centred on z = 0.25 m, on the faces between the water cells at z = 0.225 m and
+  // the oil cells at z = 0.275 m (the boundary is at z = 0.2375 m): both cells are liquid and every piece is closed
+  // (open area 0), so its ends are kLiquidToSolid. Only the ends rule rejects it.
+  kThinSolidOnTheBoundaryFaces,
+  // A layer of solid cells, z from 0.25 m to 0.30 m (centre 0.275 m; the solid reaches 0.01 m beyond), under the oil
+  // cells at z = 0.325 m, with the boundary at z = 0.3125 m: the solid cells are inside the water's field (distance
+  // -0.0375 m; the particle fields do not see solids), so their boundary distance has the sign change against the oil
+  // cells above, and both hold one material each. Their pieces are kLiquidToSolid.
+  kSolidCellsHoldingWater,
+  // Air cells under the oil cells: every cell below z = 0.25 m is air for the all-liquids field, yet the water's field
+  // is z - 0.2375 m there (-0.0125 m at the cells z = 0.225 m), and the oil above has 0.2375 m - z. The pieces between
+  // the air cells at z = 0.225 m and the oil cells at z = 0.275 m are open and kLiquidToAir.
+  kAirCellsHoldingWater,
+};
+
 // What a failing case does to the scene before the call.
 enum class BoundaryCorruption : std::uint8_t {
   kNone,
-  // The low material's centre distance is NaN at every cell whose place is 5 modulo 211: every piece of a liquid cell
-  // among them fails with kNotFinite, in many places of the grid.
+  // The low material's centre distance is NaN at every cell whose place is 5 modulo 211: every piece between two liquid
+  // cells that touches one of them fails with kNotFinite, in many places of the grid.
   kNotFiniteCentres,
 };
 
@@ -143,6 +166,8 @@ struct BoundaryCase {
   Sphere sphere = kDrop;  // For kSphere.
   double surface_tension = kBoundarySurfaceTension;  // N/m, given to the call. 0 skips the curvature.
   BoundaryCorruption corruption = BoundaryCorruption::kNone;
+  // Only on kLayered cases of the layered box grid: the solid or the fields that the blocker adds to the scene.
+  BoundaryBlocker blocker = BoundaryBlocker::kNone;
   // The case has no crossed piece: the call succeeds with an empty list.
   bool has_no_crossed_piece = false;
   // The case has crossed pieces in more than one thread block of a launch over the face places of its grid (256
@@ -152,7 +177,8 @@ struct BoundaryCase {
 };
 
 // The cases whose call succeeds: layered boxes and spheres on the grids of one size level and of two size levels, with
-// and without surface tension, a case whose share is raised and a case without a crossed piece.
+// and without surface tension, a case whose share is raised, a case without a crossed piece and the three cases of a
+// BoundaryBlocker, whose pieces are not between two liquids (no crossed piece).
 std::vector<BoundaryCase> BuildBoundaryCases();
 
 // The cases whose call fails (each has the corruption of its name).
@@ -201,7 +227,13 @@ BuildBoundaryScene(RunOn run_on, const BoundaryCase& boundary_case);
 
 // CPU scenes of the shape test: the grid is given, the result is null when a builder failed.
 // Water below `boundary_height`, oil from there to `top_height`, from exact planes.
-std::unique_ptr<BoundaryScene> BuildLayeredScene(grid::TestGrid test_grid, double boundary_height, double top_height);
+// `distance_to_solid` as in SceneFunctions: null for no solid.
+std::unique_ptr<BoundaryScene> BuildLayeredScene(
+    grid::TestGrid test_grid,
+    double boundary_height,
+    double top_height,
+    SurfaceDistanceFunction distance_to_solid = nullptr
+);
 // A sphere of oil in water.
 std::unique_ptr<BoundaryScene> BuildSphereScene(grid::TestGrid test_grid, const Sphere& sphere);
 // The oil drop kDrop in water.

@@ -20,9 +20,11 @@
 // Which wrong GPU half each test rejects: a thread that writes a destination or an entry other than its own, or an
 // item written twice, gives other words in one of the orders; a failure that is the first to finish instead of the
 // smallest key gives another failure in the reverse order; a key that does not order by face place gives another
-// failure; a write launch that matches the wrong key gives no failure, another one, or two writers. A list that is not
-// in ascending face place, or that keeps the crossed pieces of one thread block, gives other words: the scenes have
-// crossed pieces in several thread blocks, and the test requires it.
+// failure; a write launch that matches the wrong key gives no failure, another one, or two writers. The listing by
+// destination is this test's own (BuildListByDestination), so a wrong compaction in the GPU half, a list that is not in
+// ascending face place or one that keeps the crossed pieces of one thread block, shows only in
+// material_boundary_on_gpu.test.cc. The check that the scenes have crossed pieces in several thread blocks only guards
+// the scenes, for that test, which shares them.
 
 #include <gtest/gtest.h>
 

@@ -194,6 +194,33 @@ TEST(ComputeLowShare, BoundaryAtTheHighCentre_IsOne) {
   EXPECT_EQ(ComputeLowShare(0.1, 0.0), 1.0);
 }
 
+// The distances at the centre of a cell inside the water (the low material), the oil (the high material) and a third
+// liquid, in m: the particles of a liquid are at a distance below 0 in that liquid's field only. The third liquid is
+// 0.05 m from the water's and from the oil's particles.
+constexpr DistancesToTheTwoMaterials kInsideTheWater = {.to_low_material = -0.01, .to_high_material = 0.01};
+constexpr DistancesToTheTwoMaterials kInsideTheOil = {.to_low_material = 0.01, .to_high_material = -0.01};
+constexpr DistancesToTheTwoMaterials kInsideAThirdLiquid = {.to_low_material = 0.05, .to_high_material = 0.05};
+
+TEST(ComputeHoldTheTwoMaterials, OneEachInEitherOrder_IsTrue) {
+  EXPECT_TRUE(ComputeHoldTheTwoMaterials(kInsideTheWater, kInsideTheOil));
+  EXPECT_TRUE(ComputeHoldTheTwoMaterials(kInsideTheOil, kInsideTheWater));
+}
+
+TEST(ComputeHoldTheTwoMaterials, WaterBesideAThirdLiquid_IsFalse) {
+  // One cell holds one of the two materials and the other holds neither: a rule that asks for one of the cells to hold
+  // a material, instead of one each, says true for all four of these.
+  EXPECT_FALSE(ComputeHoldTheTwoMaterials(kInsideTheWater, kInsideAThirdLiquid));
+  EXPECT_FALSE(ComputeHoldTheTwoMaterials(kInsideAThirdLiquid, kInsideTheWater));
+  EXPECT_FALSE(ComputeHoldTheTwoMaterials(kInsideTheOil, kInsideAThirdLiquid));
+  EXPECT_FALSE(ComputeHoldTheTwoMaterials(kInsideAThirdLiquid, kInsideTheOil));
+}
+
+TEST(ComputeHoldTheTwoMaterials, SameMaterialOnBothSides_IsFalse) {
+  EXPECT_FALSE(ComputeHoldTheTwoMaterials(kInsideTheWater, kInsideTheWater));
+  EXPECT_FALSE(ComputeHoldTheTwoMaterials(kInsideTheOil, kInsideTheOil));
+  EXPECT_FALSE(ComputeHoldTheTwoMaterials(kInsideAThirdLiquid, kInsideAThirdLiquid));
+}
+
 // The 18 values of `field` at the curvature points around the centre `centre`, at spacing `cell_width`.
 template <typename Field>
 std::array<double, kCurvaturePointCount> ReadAroundCentre(Field field, Vec3 centre, double cell_width) {

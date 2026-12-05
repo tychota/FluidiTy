@@ -99,8 +99,10 @@ struct MaterialBoundaryInputs {
 //   b_high_cell = 0.0375 m: low_share 0.25, curvature 0 (a plane). An oil drop of radius R in water, a face piece
 //   at its high-coordinate side between an oil low cell and a water high cell: b_low_cell is above 0, the
 //   boundary distance (R - r) has curvature -2 / r for its gradient pointing inward, negated: +2 / r at each of the
-//   two centres, and between them 2 / R at the crossing point, to the accuracy of the centred differences. At the
-//   drop's low-coordinate side the low cell is water, b_low_cell is below 0, nothing is negated: -2 / r.
+//   two centres, and between them 2 / R at the crossing point, to the accuracy of the centred differences and of the
+//   linear blend, each of second order in the cell width over R (on the box drop grid the blend alone is off by up to
+//   0.385 %, as much as the centred differences, and the two partly cancel). At the drop's low-coordinate side the low
+//   cell is water, b_low_cell is below 0, nothing is negated: -2 / r.
 // Units: m for distances, N/m for surface_tension, 1/m for the curvature, no unit for low_share.
 // Order: the list is sorted by face_piece_index, ascending. The failure reported is the first of that order.
 // Processors: on the CPU one loop over the face places stops at the first failure. On the GPU one thread decides each
@@ -122,8 +124,8 @@ struct MaterialBoundaryInputs {
 //                           them kAllLiquidMaterials; a surface tension above 0 with a field made without curvature
 //                           points; a range outside the grid or empty on a grid with blocks; a field or the
 //                           buffers' boundary list or crossed piece lists too small for the grid's places; a
-//                           crossed piece whose low cell
-//                           or high cell lies in a block outside the range (with a surface tension above 0)
+//                           crossed piece whose low cell or high cell lies in a block outside the range (with a
+//                           surface tension above 0)
 //        kWrongStageOrder   the geometry's step_try is 0, or the mark kept beside its arrays is another try's
 //        kWrongGridVersion  the geometry or a field is bound to another grid version or block count, or the grid has
 //                           more blocks than the buffers were built for
@@ -139,7 +141,9 @@ struct MaterialBoundaryInputs {
 //                           curvature rule of ComputeDistanceToSurface leaves a cell without a record only where its
 //                           distance is at the cap, and a cell inside one of the two liquids is within two cell
 //                           widths of its boundary; on the GPU also order buffers missing, more crossed pieces than
-//                           the list holds, or a failure key that no item holds, which no call gives
+//                           the list holds, a failure key that no item holds, BuildGroupsByDestination returning
+//                           kSizeMismatch (which ToPressureFailure maps to kInternalFault), or the entries launch
+//                           offering the fault key (kInternalFaultFailureKey), which no call gives
 //        A check that fails changes nothing. Once the pass starts, a failure leaves the buffers' boundary list with
 //        unspecified entries. No span is returned on failure.
 // Read: docs/method-paper/fluidity-method.typ <sec-liquid-surface>

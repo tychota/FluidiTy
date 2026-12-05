@@ -1,5 +1,6 @@
 #include "fluidity/pressure/testing/material_boundary_scenes.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -65,9 +66,15 @@ std::unique_ptr<BoundaryScene> BuildScene(
     grid::TestGrid test_grid,
     SurfaceArrays all_liquids,
     SurfaceArrays low_material,
-    SurfaceArrays high_material
+    SurfaceArrays high_material,
+    SurfaceDistanceFunction distance_to_solid
 ) {
-  auto solids = BuildSolidFromFunction(test_grid.grid, ComputeDistanceToNoSolid, nullptr, nullptr);
+  auto solids = BuildSolidFromFunction(
+      test_grid.grid,
+      distance_to_solid == nullptr ? ComputeDistanceToNoSolid : distance_to_solid,
+      nullptr,
+      nullptr
+  );
   auto held = BuildHeldPressureBuffers(BuildSizesForBlocks(test_grid.grid.counts().cell_blocks), RunOn::kCpu);
   if (!solids.has_value() || !held.has_value()) {
     return nullptr;
@@ -112,11 +119,74 @@ std::expected<grid::TestGrid, grid::GridFailure> BuildGridOfKind(RunOn run_on, B
   return BuildBoxGrid(run_on, {.x = 0.0, .y = 0.0, .z = 0.0}, 0.1, {.x = 4, .y = 4, .z = 4});
 }
 
+// The thin solid plate of thickness 0.01 m centred on z = 0.25 m: the distance to its surface, m, negative inside. The
+// lattice planes z = 0.25 m lie 0.005 m inside it, so no round-off of a corner position can open a face.
+double ComputeDistanceToPlateAt0Point25(Vec3 position, const void* /*context*/) {
+  return std::abs(position.z - 0.25) - 0.005;
+}
+
+// The layer of solid from z = 0.24 m to 0.31 m, which holds the cells from z = 0.25 m to 0.30 m with 0.01 m to spare on
+// each side: the distance to its surface, m, negative inside.
+double ComputeDistanceToLayerFrom0Point24To0Point31(Vec3 position, const void* /*context*/) {
+  return std::max(0.24 - position.z, position.z - 0.31);
+}
+
+// The liquids below z = 0.25 m are air: the all-liquids field is positive there and negative up to the top at 0.6 m.
+double ComputeDistanceToLiquidAbove0Point25(Vec3 position, const void* /*context*/) {
+  return std::max(0.25 - position.z, position.z - 0.6);
+}
+
+// The water's field of the air case: z - 0.2375 m everywhere, so negative in the air cells under the boundary.
+double ComputeDistanceToWaterBelow0Point2375(Vec3 position, const void* /*context*/) {
+  return position.z - 0.2375;
+}
+
+// The oil's field of the air case: negative from z = 0.2375 m up to the top at 0.6 m.
+double ComputeDistanceToOilFrom0Point2375To0Point6(Vec3 position, const void* /*context*/) {
+  return std::max(0.2375 - position.z, position.z - 0.6);
+}
+
+// The CPU scene of a layered case with a blocker.
+std::unique_ptr<BoundaryScene> BuildBlockedLayeredScene(grid::TestGrid test_grid, const BoundaryCase& boundary_case) {
+  switch (boundary_case.blocker) {
+    case BoundaryBlocker::kThinSolidOnTheBoundaryFaces:
+      return BuildLayeredScene(
+          std::move(test_grid),
+          boundary_case.boundary_height,
+          boundary_case.top_height,
+          ComputeDistanceToPlateAt0Point25
+      );
+    case BoundaryBlocker::kSolidCellsHoldingWater:
+      return BuildLayeredScene(
+          std::move(test_grid),
+          boundary_case.boundary_height,
+          boundary_case.top_height,
+          ComputeDistanceToLayerFrom0Point24To0Point31
+      );
+    case BoundaryBlocker::kAirCellsHoldingWater:
+      return BuildSceneFromFunctions(
+          std::move(test_grid),
+          {
+              .distance_to_all_liquids = ComputeDistanceToLiquidAbove0Point25,
+              .distance_to_water = ComputeDistanceToWaterBelow0Point2375,
+              .distance_to_oil = ComputeDistanceToOilFrom0Point2375To0Point6,
+          },
+          nullptr
+      );
+    case BoundaryBlocker::kNone:
+      break;
+  }
+  return BuildLayeredScene(std::move(test_grid), boundary_case.boundary_height, boundary_case.top_height);
+}
+
 // The CPU scene of a case, before its corruption.
 std::unique_ptr<BoundaryScene> BuildCpuSceneOfCase(const BoundaryCase& boundary_case) {
   std::expected<grid::TestGrid, grid::GridFailure> test_grid = BuildGridOfKind(RunOn::kCpu, boundary_case.grid_kind);
   if (!test_grid.has_value()) {
     return nullptr;
+  }
+  if (boundary_case.blocker != BoundaryBlocker::kNone) {
+    return BuildBlockedLayeredScene(std::move(*test_grid), boundary_case);
   }
   if (boundary_case.shape == BoundaryShape::kSphere) {
     return BuildSphereScene(std::move(*test_grid), boundary_case.sphere);
@@ -309,7 +379,12 @@ std::expected<grid::TestGrid, grid::GridFailure> BuildDropTwoSizeLevelGrid(RunOn
   return BuildTwoLevelGrid(run_on, {.x = 0.0, .y = 0.0, .z = 0.0}, 0.0125, {.x = 12, .y = 12, .z = 16}, split_box);
 }
 
-std::unique_ptr<BoundaryScene> BuildLayeredScene(grid::TestGrid test_grid, double boundary_height, double top_height) {
+std::unique_ptr<BoundaryScene> BuildLayeredScene(
+    grid::TestGrid test_grid,
+    double boundary_height,
+    double top_height,
+    SurfaceDistanceFunction distance_to_solid
+) {
   auto fields = BuildTwoLiquidSurfaces(test_grid.grid, boundary_height, top_height);
   if (!fields.has_value()) {
     return nullptr;
@@ -318,7 +393,8 @@ std::unique_ptr<BoundaryScene> BuildLayeredScene(grid::TestGrid test_grid, doubl
       std::move(test_grid),
       std::move(fields->all_liquids),
       std::move(fields->low_material),
-      std::move(fields->high_material)
+      std::move(fields->high_material),
+      distance_to_solid
   );
 }
 
@@ -342,7 +418,13 @@ BuildSceneFromFunctions(grid::TestGrid test_grid, const SceneFunctions& function
   if (!all_liquids.has_value() || !water.has_value() || !oil.has_value()) {
     return nullptr;
   }
-  return BuildScene(std::move(test_grid), std::move(*all_liquids), std::move(*water), std::move(*oil));
+  return BuildScene(
+      std::move(test_grid),
+      std::move(*all_liquids),
+      std::move(*water),
+      std::move(*oil),
+      functions.distance_to_solid
+  );
 }
 
 std::unique_ptr<BoundaryScene> BuildSphereScene(grid::TestGrid test_grid, const Sphere& sphere) {
@@ -511,6 +593,22 @@ std::vector<BoundaryCase> BuildBoundaryCases() {
       .grid_kind = BoundaryGridKind::kSmallCellBox,
       .shape = BoundaryShape::kSphere,
       .sphere = kSmallSphere,
+  });
+  cases.push_back({
+      .name = "ThinSolidOnTheBoundaryFaces",
+      .blocker = BoundaryBlocker::kThinSolidOnTheBoundaryFaces,
+      .has_no_crossed_piece = true,
+  });
+  cases.push_back({
+      .name = "SolidCellsHoldingWater",
+      .boundary_height = 0.3125,
+      .blocker = BoundaryBlocker::kSolidCellsHoldingWater,
+      .has_no_crossed_piece = true,
+  });
+  cases.push_back({
+      .name = "AirCellsHoldingWater",
+      .blocker = BoundaryBlocker::kAirCellsHoldingWater,
+      .has_no_crossed_piece = true,
   });
   return cases;
 }
