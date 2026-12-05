@@ -1,0 +1,50 @@
+src/fluidity/pressure/testing/open_sea_relaxation_scenes.h
+  s_692660330c23af::t_20160576423d58 1-102
+  s_692660330c23af::t_d8c366d45cf3b8 103-111
+src/fluidity/pressure/open_sea_relaxation_steps.h
+  s_692660330c23af::t_96eccdbef07487 1-186
+src/fluidity/pressure/testing/open_sea_relaxation_scenes.cc
+  s_692660330c23af::t_e74feda458f5c9 1-301
+  s_692660330c23af::t_07a9214fbdfe7c 302-334
+src/fluidity/pressure/open_sea.relaxation.test.cc
+  s_692660330c23af::t_4aad8a05ec09e1 1-455
+  s_692660330c23af::t_bba9d5b847c1bb 456-467
+docs/method-paper/fluidity-method.typ
+  s_692660330c23af::t_2509645f595e3d 4892-4897,4899-4902
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_6bda9bb6d7c0de 13-14,29-44,121-132,147
+src/fluidity/pressure/open_sea.h
+  s_692660330c23af::t_82ddeaa273323a 3-5,11-16,21,23,26-28,41-43,113-145
+src/fluidity/pressure/open_sea.relaxation.no_gpu.test.cc
+  s_692660330c23af::t_87625b037f4f58 1-43
+src/fluidity/pressure/open_sea_math.h
+  s_692660330c23af::t_12d92d15c581c2 73-75,77,102-104,107,124-126,129
+src/fluidity/pressure/open_sea_relaxation_cpu.cc
+  s_692660330c23af::t_723915716c1342 1-208
+src/fluidity/pressure/open_sea_relaxation_gpu.cu
+  s_692660330c23af::t_e5f2cbebc3af0c 1-187
+src/fluidity/pressure/open_sea_relaxation_gpu.h
+  s_692660330c23af::t_bc0da55fcd53e2 1-70
+tests/pressure/CMakeLists.txt
+  s_692660330c23af::t_2676d4dc579cb4 26-49
+tests/pressure/open_sea_relaxation_on_gpu.test.cc
+  s_692660330c23af::t_b8d71042d588ec 1-187
+tests/pressure/open_sea_relaxation_steps_in_every_thread_order.test.cc
+  s_692660330c23af::t_b394f4c78aa465 1-215
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3b648d517604ca45d10b68e7ffaaf955fbc44917",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
