@@ -1,5 +1,6 @@
 fluidity_add_headers(
   air_pocket_math.h
+  cell_equation_math.h
   failure_mapping.h
   geometry_clip_math.h
   geometry_snapshot.h
@@ -44,5 +45,11 @@ fluidity_add_test(pressure_air_pocket_math_test SOURCES air_pocket_math.test.cc 
 fluidity_add_test(
   pressure_air_pocket_math_shared_gpu_compile_test
   SOURCES air_pocket_math.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(pressure_cell_equation_math_test SOURCES cell_equation_math.test.cc LABEL cpu)
+fluidity_add_test(
+  pressure_cell_equation_math_shared_gpu_compile_test
+  SOURCES cell_equation_math.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
