@@ -1,0 +1,232 @@
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <span>
+
+#include "fluidity/base/run_on.h"
+#include "fluidity/base/scalar_math.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/staggered_grid.h"
+#include "fluidity/pressure/geometry_snapshot.h"
+#include "fluidity/pressure/liquid_surface.h"
+#include "fluidity/pressure/material_boundary.h"
+#include "fluidity/pressure/material_boundary_steps.h"
+#include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_buffers_access.h"
+#include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_error.h"
+
+namespace fluidity::pressure {
+namespace {
+
+// For this file only: a failure of a kind without a place, with the number that caused it as magnitude.
+std::unexpected<PressureFailure> BuildFailure(PressureError error, double magnitude = 0) {
+  return std::unexpected(PressureFailure{.error = error, .magnitude = magnitude});
+}
+
+// For this file only: step 1. Checks that every array the call reads is given and that the surface tension is a number
+// in range.
+std::expected<void, PressureFailure> CheckArraysAreGiven(const MaterialBoundaryInputs& inputs) {
+  const bool is_everything_given = inputs.grid != nullptr && inputs.low_material.at_centers != nullptr
+      && inputs.high_material.at_centers != nullptr && inputs.geometry.cells != nullptr
+      && inputs.geometry.face_pieces != nullptr && inputs.geometry.arrays_step_try != nullptr;
+  if (!is_everything_given) {
+    return BuildFailure(PressureError::kBadInput);
+  }
+  const bool is_tension_valid = math::IsFinite(inputs.surface_tension) && inputs.surface_tension >= 0.0;
+  if (!is_tension_valid) {
+    return BuildFailure(PressureError::kBadInput, inputs.surface_tension);
+  }
+  return {};
+}
+
+// For this file only: step 2. Checks that the two fields are of two liquid materials in ascending order, and, for a
+// surface tension above 0, that both hold the curvature points.
+std::expected<void, PressureFailure> CheckFieldsAreOfTwoMaterials(const MaterialBoundaryInputs& inputs) {
+  const std::uint32_t low_material_index = inputs.low_material.material_index;
+  const std::uint32_t high_material_index = inputs.high_material.material_index;
+  const bool are_one_material_fields =
+      low_material_index != kAllLiquidMaterials && high_material_index != kAllLiquidMaterials;
+  if (!are_one_material_fields) {
+    return BuildFailure(PressureError::kBadInput);
+  }
+  if (!(low_material_index < high_material_index)) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(low_material_index));
+  }
+  const bool are_points_missing = inputs.surface_tension > 0.0
+      && !(inputs.low_material.has_curvature_points && inputs.high_material.has_curvature_points);
+  if (are_points_missing) {
+    return BuildFailure(PressureError::kBadInput, inputs.surface_tension);
+  }
+  return {};
+}
+
+// For this file only: step 3. Checks the range.
+std::expected<void, PressureFailure> CheckRange(const MaterialBoundaryInputs& inputs) {
+  const std::uint32_t block_count = inputs.grid->counts().cell_blocks;
+  const std::uint64_t range_end = std::uint64_t{inputs.blocks.first_block} + inputs.blocks.block_count;
+  if (range_end > block_count) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(range_end));
+  }
+  if (inputs.blocks.block_count == 0 && block_count > 0) {
+    return BuildFailure(PressureError::kBadInput);
+  }
+  return {};
+}
+
+// For this file only: step 4. Checks that the geometry's arrays hold the result of this try: the mark kept beside them
+// is the snapshot's step_try, which is not 0.
+std::expected<void, PressureFailure> CheckGeometryIsOfThisTry(const MaterialBoundaryInputs& inputs) {
+  const bool is_mark_valid =
+      inputs.geometry.step_try != 0 && *inputs.geometry.arrays_step_try == inputs.geometry.step_try;
+  if (!is_mark_valid) {
+    return BuildFailure(PressureError::kWrongStageOrder, static_cast<double>(inputs.geometry.step_try));
+  }
+  return {};
+}
+
+// For this file only: whether values are bound to the grid's version and block count.
+template <typename Values>
+bool ComputeAreBoundToGrid(const Values& values, const grid::StaggeredGrid& staggered_grid) {
+  return values.grid_version().value == staggered_grid.version().value
+      && values.block_count() == staggered_grid.counts().cell_blocks;
+}
+
+// For this file only: whether a field was written for the grid's version and block count.
+bool ComputeIsFieldOfGrid(const SurfaceDistances& field, const grid::StaggeredGrid& staggered_grid) {
+  return field.grid_version.value == staggered_grid.version().value
+      && field.block_count == staggered_grid.counts().cell_blocks;
+}
+
+// For this file only: step 5. Checks that the geometry and the two fields are of the grid's version and block count,
+// that the buffers were built for at least as many blocks as the grid has, and that the arrays hold every place they
+// are read at.
+std::expected<void, PressureFailure>
+CheckArraysHoldTheGrid(const MaterialBoundaryInputs& inputs, const PressureBuffers& buffers) {
+  const grid::StaggeredGrid& staggered_grid = *inputs.grid;
+  const std::uint32_t block_count = staggered_grid.counts().cell_blocks;
+  const auto block_count_value = static_cast<double>(block_count);
+  const bool is_geometry_bound = inputs.geometry.grid_version.value == staggered_grid.version().value
+      && ComputeAreBoundToGrid(*inputs.geometry.cells, staggered_grid)
+      && ComputeAreBoundToGrid(*inputs.geometry.face_pieces, staggered_grid);
+  const bool are_fields_bound = ComputeIsFieldOfGrid(inputs.low_material, staggered_grid)
+      && ComputeIsFieldOfGrid(inputs.high_material, staggered_grid);
+  if (!is_geometry_bound || !are_fields_bound) {
+    return BuildFailure(PressureError::kWrongGridVersion, block_count_value);
+  }
+  const std::uint32_t buffer_block_count = buffers.max_cells() / static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  if (block_count > buffer_block_count) {
+    return BuildFailure(PressureError::kWrongGridVersion, block_count_value);
+  }
+  const std::size_t cell_place_count = std::size_t{block_count} * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
+  const std::size_t face_place_count = std::size_t{block_count} * static_cast<std::size_t>(grid::kFacePlacesPerBlock);
+  const bool do_fields_hold_the_grid = inputs.low_material.at_centers->size() >= cell_place_count
+      && inputs.high_material.at_centers->size() >= cell_place_count;
+  const bool does_list_hold_the_grid = ToPressureArrays(buffers).material_boundaries.size() >= face_place_count;
+  if (!do_fields_hold_the_grid || !does_list_hold_the_grid) {
+    return BuildFailure(PressureError::kBadInput, block_count_value);
+  }
+  return {};
+}
+
+// For this file only: step 6. Checks that the grid, the buffers and the arrays are on one processor, that this
+// processor can run, and that it is the CPU: the GPU half of this call comes later, and a call on the GPU fails as the
+// GPU halves of the earlier stages did before theirs.
+std::expected<void, PressureFailure>
+CheckProcessors(const MaterialBoundaryInputs& inputs, const PressureBuffers& buffers) {
+  const RunOn run_on = inputs.grid->run_on();
+  const bool are_arrays_on_one_processor = inputs.low_material.at_centers->run_on() == run_on
+      && inputs.high_material.at_centers->run_on() == run_on && inputs.geometry.cells->run_on() == run_on
+      && inputs.geometry.face_pieces->run_on() == run_on;
+  if (!are_arrays_on_one_processor) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
+  if (const std::expected<void, PressureFailure> on_one_processor =
+          CheckCallIsOnOneProcessor(run_on, buffers.run_on(), run_on);
+      !on_one_processor.has_value()) {
+    return std::unexpected(on_one_processor.error());
+  }
+  if (run_on != RunOn::kCpu) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
+  return {};
+}
+
+// For this file only: the one pass on the CPU. Looks at every face place of the range's blocks in ascending order,
+// writes the entry of each crossed piece to `entries` in that order, stops at the first failure, and returns the entry
+// count. `entries` holds a place for every face place of the grid, so the list cannot overflow.
+std::expected<std::size_t, PressureFailure>
+ApplyCrossedPiecePass(const MaterialBoundaryCall& call, MaterialBoundary* entries) {
+  const std::uint32_t first_face_place =
+      call.blocks.first_block * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+  const std::uint32_t end_face_place =
+      first_face_place + (call.blocks.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock));
+  std::size_t entry_count = 0;
+  for (std::uint32_t face_place = first_face_place; face_place < end_face_place; ++face_place) {
+    const CrossedPieceResult result = ComputeCrossedPieceAt(call, face_place);
+    if (result.error != PressureError::kNone) {
+      return std::unexpected(ToMaterialBoundaryItemFailure(result.error, face_place));
+    }
+    if (result.is_crossed) {
+      entries[entry_count] = result.boundary;
+      ++entry_count;
+    }
+  }
+  return entry_count;
+}
+
+}  // namespace
+
+std::expected<std::span<const MaterialBoundary>, PressureFailure>
+FindMaterialBoundaries(const MaterialBoundaryInputs& inputs, PressureBuffers& buffers) {
+  // Steps: 1 check the arrays are given  2 check the fields are of two materials  3 check the range  4 check the
+  //   geometry's mark  5 check the arrays hold the grid  6 check the processors  then pass kPassCrossedPieces: each
+  //   face place of the range's blocks in ascending order (step 1b of the design)
+  if (const std::expected<void, PressureFailure> checked = CheckArraysAreGiven(inputs); !checked.has_value()) {
+    return std::unexpected(checked.error());
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckFieldsAreOfTwoMaterials(inputs); !checked.has_value()) {
+    return std::unexpected(checked.error());
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckRange(inputs); !checked.has_value()) {
+    return std::unexpected(checked.error());
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckGeometryIsOfThisTry(inputs); !checked.has_value()) {
+    return std::unexpected(checked.error());
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckArraysHoldTheGrid(inputs, buffers);
+      !checked.has_value()) {
+    return std::unexpected(checked.error());
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckProcessors(inputs, buffers); !checked.has_value()) {
+    return std::unexpected(checked.error());
+  }
+
+  PressureArrays& arrays = ToPressureArrays(buffers);
+  const MaterialBoundaryCall call = {
+      .tables = inputs.grid->tables(RunOn::kCpu),
+      .blocks = inputs.blocks,
+      .face_pieces = inputs.geometry.face_pieces->data(),
+      .low_material_centre_distance = inputs.low_material.at_centers->data(),
+      .high_material_centre_distance = inputs.high_material.at_centers->data(),
+      .low_material_points =
+          {
+              .records = inputs.low_material.around_surface_cells.data(),
+              .record_count = inputs.low_material.around_surface_cells.size(),
+          },
+      .high_material_points =
+          {
+              .records = inputs.high_material.around_surface_cells.data(),
+              .record_count = inputs.high_material.around_surface_cells.size(),
+          },
+      .surface_tension = inputs.surface_tension,
+  };
+  const std::expected<std::size_t, PressureFailure> entry_count =
+      ApplyCrossedPiecePass(call, arrays.material_boundaries.data());
+  if (!entry_count.has_value()) {
+    return std::unexpected(entry_count.error());
+  }
+  return std::span<const MaterialBoundary>(arrays.material_boundaries.data(), *entry_count);
+}
+
+}  // namespace fluidity::pressure

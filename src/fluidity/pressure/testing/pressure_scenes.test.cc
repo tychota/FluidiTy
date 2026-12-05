@@ -534,6 +534,125 @@ TEST(BuildSurfaceFromFunction, NoDistanceFunction_FailsWithBadInput) {
   EXPECT_EQ(surface.error().error, grid::GridError::kBadInput);
 }
 
+// The number of records whose cell centre is 0.1 m or more from the plane (2 cell widths of 0.05 m), or whose first
+// curvature point (offset (0, -1, -1) of the cell width 0.05 m) is not the plane's distance there to the bit.
+std::size_t ComputeCountOfWrongNearSurfaceRecords(
+    std::span<const DistancesAtCurvaturePoints> records,
+    const grid::GridTables& tables
+) {
+  std::size_t wrong_count = 0;
+  for (const DistancesAtCurvaturePoints& record : records) {
+    const Vec3 centre = grid::ComputeCellCenter(tables, record.cell_index);
+    const bool is_near = std::abs(ComputeDistanceToPlane(centre, nullptr)) < 0.1;
+    const double expected_first_point =
+        ComputeDistanceToPlane({.x = centre.x, .y = centre.y - 0.05, .z = centre.z - 0.05}, nullptr);
+    const bool is_first_point_right = ComputeIsSameBits(record.distance[0], expected_first_point);
+    wrong_count += is_near && is_first_point_right ? 0U : 1U;
+  }
+  return wrong_count;
+}
+
+TEST(BuildOneMaterialSurfaceFromFunction, SurfaceTension_GivesPointsToCellsNearTheSurfaceOnBothSides) {
+  // 8 x 8 x 8 cells of 0.05 m: the centres are at z = 0.025 + 0.05 k m, so the distances to the plane z = 0.23 are
+  // -0.205, -0.155, -0.105, -0.055, -0.005, 0.045, 0.095 and 0.145 m. Those of layers 3 to 6 are below 2 cell widths =
+  // 0.1 m in magnitude: 4 layers of 64 cells, on both sides of the zero. The rule for the all-liquids field would give
+  // only the 64 liquid cells of layer 4 beside air.
+  const std::expected<grid::TestGrid, grid::GridFailure> built =
+      BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, 0.05, {.x = 8, .y = 8, .z = 8});
+  ASSERT_TRUE(built.has_value());
+  const std::expected<SurfaceArrays, grid::GridFailure> surface =
+      BuildOneMaterialSurfaceFromFunction(built->grid, 3, ComputeDistanceToPlane, nullptr, 0.07);
+  ASSERT_TRUE(surface.has_value());
+  const SurfaceDistances distances = surface->distances();
+  EXPECT_EQ(distances.material_index, 3U);
+  EXPECT_TRUE(distances.has_curvature_points);
+  EXPECT_EQ(distances.around_surface_cells.size(), 4U * 64U);
+  EXPECT_EQ(ComputeCountOfWrongNearSurfaceRecords(distances.around_surface_cells, built->grid.tables(RunOn::kCpu)), 0U);
+}
+
+TEST(BuildOneMaterialSurfaceFromFunction, NoSurfaceTension_HasNoPoints) {
+  const std::expected<grid::TestGrid, grid::GridFailure> built = BuildSplitCenterGrid();
+  ASSERT_TRUE(built.has_value());
+  const std::expected<SurfaceArrays, grid::GridFailure> surface =
+      BuildOneMaterialSurfaceFromFunction(built->grid, 0, ComputeDistanceToPlane, nullptr, 0.0);
+  ASSERT_TRUE(surface.has_value());
+  EXPECT_EQ(surface->distances().material_index, 0U);
+  EXPECT_FALSE(surface->distances().has_curvature_points);
+  EXPECT_TRUE(surface->distances().around_surface_cells.empty());
+}
+
+TEST(BuildOneMaterialSurfaceFromFunction, AllLiquidsIndex_FailsWithBadInput) {
+  const std::expected<grid::TestGrid, grid::GridFailure> built = BuildSplitCenterGrid();
+  ASSERT_TRUE(built.has_value());
+  const std::expected<SurfaceArrays, grid::GridFailure> surface =
+      BuildOneMaterialSurfaceFromFunction(built->grid, kAllLiquidMaterials, ComputeDistanceToPlane, nullptr, 0.0);
+  ASSERT_FALSE(surface.has_value());
+  EXPECT_EQ(surface.error().error, grid::GridError::kBadInput);
+}
+
+TEST(BuildSurfaceFromFunction, AllLiquidsField_CarriesTheAllLiquidsIndex) {
+  const std::expected<grid::TestGrid, grid::GridFailure> built = BuildSplitCenterGrid();
+  ASSERT_TRUE(built.has_value());
+  const std::expected<SurfaceArrays, grid::GridFailure> surface =
+      BuildSurfaceFromFunction(built->grid, ComputeDistanceToPlane, nullptr, 0.0);
+  ASSERT_TRUE(surface.has_value());
+  EXPECT_EQ(surface->distances().material_index, kAllLiquidMaterials);
+}
+
+TEST(BuildTwoLiquidSurfaces, WaterBelowOilBelowAir_GiveTheThreeFields) {
+  // 4 x 4 x 4 cells of 0.1 m, water below z = 0.18 m and oil from there to z = 0.4 m. At the centre z = 0.15 m the
+  // water's distance is -0.03 m, the oil's +0.03 m (0.18 - 0.15) and both liquids' -0.25 m (0.15 - 0.4); at z = 0.25 m
+  // they are +0.07 m, -0.07 m (the larger of 0.18 - 0.25 and 0.25 - 0.4) and -0.15 m.
+  const std::expected<grid::TestGrid, grid::GridFailure> built =
+      BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, 0.1, {.x = 4, .y = 4, .z = 4});
+  ASSERT_TRUE(built.has_value());
+  const std::expected<TwoLiquidSurfaces, grid::GridFailure> surfaces = BuildTwoLiquidSurfaces(built->grid, 0.18, 0.4);
+  ASSERT_TRUE(surfaces.has_value());
+  const SurfaceDistances all_liquids = surfaces->all_liquids.distances();
+  const SurfaceDistances water = surfaces->low_material.distances();
+  const SurfaceDistances oil = surfaces->high_material.distances();
+  EXPECT_EQ(all_liquids.material_index, kAllLiquidMaterials);
+  EXPECT_EQ(water.material_index, 0U);
+  EXPECT_EQ(oil.material_index, 1U);
+  EXPECT_FALSE(all_liquids.has_curvature_points);
+  EXPECT_TRUE(water.has_curvature_points);
+  EXPECT_TRUE(oil.has_curvature_points);
+  // The cell {1, 2, 1} has centre z = 0.15 m, its place is ((1 * 4) + 2) * 4 + 1 = 25; the cell {1, 2, 2} has z = 0.25
+  // m.
+  const std::size_t layer_one_place = 25;
+  const std::size_t layer_two_place = 41;
+  EXPECT_NEAR(water.at_centers->data()[layer_one_place], -0.03, kExactTolerance);
+  EXPECT_NEAR(oil.at_centers->data()[layer_one_place], 0.03, kExactTolerance);
+  EXPECT_NEAR(all_liquids.at_centers->data()[layer_one_place], -0.25, kExactTolerance);
+  EXPECT_NEAR(water.at_centers->data()[layer_two_place], 0.07, kExactTolerance);
+  EXPECT_NEAR(oil.at_centers->data()[layer_two_place], -0.07, kExactTolerance);
+  EXPECT_NEAR(all_liquids.at_centers->data()[layer_two_place], -0.15, kExactTolerance);
+  // The boundary distance of the two, (water - oil) / 2, is z - 0.18 m: -0.03 m and +0.07 m.
+  EXPECT_NEAR(
+      (water.at_centers->data()[layer_one_place] - oil.at_centers->data()[layer_one_place]) / 2.0,
+      -0.03,
+      kExactTolerance
+  );
+  EXPECT_NEAR(
+      (water.at_centers->data()[layer_two_place] - oil.at_centers->data()[layer_two_place]) / 2.0,
+      0.07,
+      kExactTolerance
+  );
+  // Both material fields hold points for the cells within 0.2 m of their zero: every cell of the box here.
+  EXPECT_EQ(water.around_surface_cells.size(), 64U);
+  EXPECT_EQ(oil.around_surface_cells.size(), 64U);
+}
+
+TEST(BuildTwoLiquidSurfaces, BoundaryAtOrAboveTheTop_FailsWithBadInput) {
+  const std::expected<grid::TestGrid, grid::GridFailure> built =
+      BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, 0.1, {.x = 4, .y = 4, .z = 4});
+  ASSERT_TRUE(built.has_value());
+  const std::expected<TwoLiquidSurfaces, grid::GridFailure> same_heights =
+      BuildTwoLiquidSurfaces(built->grid, 0.4, 0.4);
+  ASSERT_FALSE(same_heights.has_value());
+  EXPECT_EQ(same_heights.error().error, grid::GridError::kBadInput);
+}
+
 TEST(OpenTopBox, WallsAreZero) {
   const contact::DomainBox box = {
       .low_corner = {.x = 0.0, .y = 0.0, .z = 0.0},

@@ -121,6 +121,18 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  material_boundary_shapes_functional_test
+  SOURCES
+  material_boundary_shapes.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+fluidity_add_test(
   open_sea_relaxation_steps_in_every_thread_order_functional_test
   SOURCES
   open_sea_relaxation_steps_in_every_thread_order.test.cc

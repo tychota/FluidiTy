@@ -20,7 +20,8 @@
 // Owns:    BuildBoxGrid, BuildTwoLevelGrid, BuildTallBoxGrid, CountBlocksInLargestLayer, CellEighthParticles,
 //          BuildCellEighthParticles, PressureBuffersHeld, BuildHeldPressureBuffers, ToFieldWords,
 //          SurfaceDistanceFunction, SolidNormalVelocityFunction, SurfaceArrays, BuildSurfaceFromFunction,
-//          SolidArrays, BuildSolidFromFunction, DistanceToOpenTopBox, SnapshotArrays, BuildEmptySnapshot
+//          BuildOneMaterialSurfaceFromFunction, TwoLiquidSurfaces, BuildTwoLiquidSurfaces, SolidArrays,
+//          BuildSolidFromFunction, DistanceToOpenTopBox, SnapshotArrays, BuildEmptySnapshot
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, RunOn, RunMemory, TestGrid, GridFailure, CellCoord,
 //          StaggeredGrid, DomainBox, MaterialParticlesSettings, TestParticles, ParticlesTry, ParticlesFailure,
 //          BufferSizes, PressureBuffers, PressureFailure, CellGeometry, FacePieceGeometry, CellEquation,
@@ -221,6 +222,8 @@ struct SurfaceArrays {
     // One entry per curvature cell, ascending cell place; empty when surface_tension_max was 0.
     std::vector<DistancesAtCurvaturePoints> around_surface_cells;
     bool has_curvature_points = false;  // Whether surface_tension_max was above 0.
+    // The material the field belongs to: kAllLiquidMaterials for BuildSurfaceFromFunction, else the index it was given.
+    std::uint32_t material_index = kAllLiquidMaterials;
   };
 
   std::unique_ptr<RunMemory> run_memory;  // Declared first, so it is destroyed after the arrays that are pieces of it.
@@ -255,6 +258,47 @@ std::expected<SurfaceArrays, grid::GridFailure> BuildSurfaceFromFunction(
     const void* context,
     double surface_tension_max
 );
+
+// Writes the distance to the surface of one liquid material of `staggered_grid` from `distance_to_surface`, as
+// BuildSurfaceFromFunction writes the all-liquids field, with the field of a one-material call of
+// ComputeDistanceToSurface: its distances() carry `material_index`, and the curvature cells, when `surface_tension_max`
+// is above 0, are the cells whose centre distance is below 2 cell widths of their own in magnitude, on both sides of
+// the zero (the rule of a material index), not only the liquid cells beside air.
+//
+// Units: m, world, for positions and distances; N/m for `surface_tension_max`.
+// Requires: as BuildSurfaceFromFunction; `material_index` is not kAllLiquidMaterials.
+// Fails: kBadInput        `material_index` is kAllLiquidMaterials; the failures of BuildSurfaceFromFunction
+std::expected<SurfaceArrays, grid::GridFailure> BuildOneMaterialSurfaceFromFunction(
+    const grid::StaggeredGrid& staggered_grid,
+    std::uint32_t material_index,
+    SurfaceDistanceFunction distance_to_surface,
+    const void* context,
+    double surface_tension_max
+);
+
+// The three distance fields of oil over water: the all-liquids field and the field of each material.
+struct TwoLiquidSurfaces {
+  SurfaceArrays all_liquids;  // Both liquids together: a plane at the top, kAllLiquidMaterials, no curvature cells.
+  SurfaceArrays low_material;  // Water, material 0: the plane z = boundary_height, negative below it.
+  SurfaceArrays high_material;  // Oil, material 1: negative between the boundary and the top.
+};
+
+// Writes the fields of water (material 0) from the floor up to `boundary_height` and oil (material 1) from there up to
+// `top_height`, with air above, on any grid, from exact planes and no particles.
+//
+// Method: the water field is z - boundary_height; the oil field is the larger of boundary_height - z and
+//   z - top_height, negative inside the oil layer; the all-liquids field is z - top_height, since the boundary of the
+//   two liquids is not a surface of the liquid. The two material fields are written as
+//   BuildOneMaterialSurfaceFromFunction with a surface tension above 0, so they carry curvature points; the all-liquids
+//   field has none. The boundary distance of the two, (water - oil) / 2, is z - boundary_height everywhere.
+// Units: m, world.
+// Example: a box of 0.05 m cells, boundary_height 0.2375 m: the cells with centre z = 0.225 m and 0.275 m have boundary
+//   distances -0.0125 m and 0.0375 m, so a face piece between them has low_share 0.25.
+// Requires: `staggered_grid` is on the CPU; both heights are finite and boundary_height < top_height.
+// Fails: kBadInput        a height that is not finite, boundary_height at or above top_height, or the grid on the GPU
+//        (others)         the failures of BuildSurfaceFromFunction
+std::expected<TwoLiquidSurfaces, grid::GridFailure>
+BuildTwoLiquidSurfaces(const grid::StaggeredGrid& staggered_grid, double boundary_height, double top_height);
 
 // The solid geometry written for a whole grid, with the memory it lives in. Move-only, as SurfaceArrays: a
 // SolidCoverage from coverage() stays valid when the object is moved, until it is destroyed.

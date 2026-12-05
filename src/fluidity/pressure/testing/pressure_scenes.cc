@@ -558,17 +558,27 @@ SurfaceDistances SurfaceArrays::distances() const {
       .around_surface_cells = std::span<const DistancesAtCurvaturePoints>(stored->around_surface_cells),
       .grid_version = stored->at_corners.grid_version(),
       .block_count = stored->at_corners.block_count(),
-      .material_index = kAllLiquidMaterials,
+      .material_index = stored->material_index,
       .has_curvature_points = stored->has_curvature_points,
   };
 }
 
-std::expected<SurfaceArrays, grid::GridFailure> BuildSurfaceFromFunction(
+namespace {
+
+// For this file only: the one body of BuildSurfaceFromFunction and BuildOneMaterialSurfaceFromFunction.
+// `material_index` and `curvature_rule` are what the two public forms differ in.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a surface tension, a material index and a rule that the two callers pass in this order; the names say
+// which is which.
+std::expected<SurfaceArrays, grid::GridFailure> BuildSurfaceArrays(
     const grid::StaggeredGrid& staggered_grid,
     SurfaceDistanceFunction distance_to_surface,
     const void* context,
-    double surface_tension_max
+    double surface_tension_max,
+    std::uint32_t material_index,
+    CurvatureRule curvature_rule
 ) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
   const bool is_tension_valid = std::isfinite(surface_tension_max) && surface_tension_max >= 0.0;
   if (distance_to_surface == nullptr || !is_tension_valid) {
     return std::unexpected(grid::GridFailure{.error = grid::GridError::kBadInput});
@@ -617,6 +627,7 @@ std::expected<SurfaceArrays, grid::GridFailure> BuildSurfaceFromFunction(
           .at_centers = std::move(*at_centers),
           .around_surface_cells = {},
           .has_curvature_points = false,
+          .material_index = material_index,
       }),
   };
   if (!(surface_tension_max > 0.0)) {
@@ -624,12 +635,13 @@ std::expected<SurfaceArrays, grid::GridFailure> BuildSurfaceFromFunction(
   }
   arrays.stored->has_curvature_points = true;
 
-  // Step 3: the curvature cells, by the rule of distance_to_surface_steps.h over the whole grid as the range, and the
-  // 18 points of each. The range is the whole grid, so the rule reads only centre distances written in step 2.
+  // Step 3: the curvature cells, by the rule of distance_to_surface_steps.h that the caller chose, over the whole grid
+  // as the range, and the 18 points of each. The range is the whole grid, so the rule reads only centre distances
+  // written in step 2.
   DistanceToSurfaceCall call;
   call.tables = tables;
   call.blocks = staggered_grid.all_blocks();
-  call.curvature_rule = CurvatureRule::kLiquidBesideAir;
+  call.curvature_rule = curvature_rule;
   call.centre_distance = arrays.stored->at_centers.data();
   for (std::size_t place = 0; place < cell_place_count; ++place) {
     const CurvatureCellResult is_curvature = ComputeIsCurvatureCell(call, place);
@@ -656,6 +668,102 @@ std::expected<SurfaceArrays, grid::GridFailure> BuildSurfaceFromFunction(
     arrays.stored->around_surface_cells.push_back(entry);
   }
   return arrays;
+}
+
+}  // namespace
+
+std::expected<SurfaceArrays, grid::GridFailure> BuildSurfaceFromFunction(
+    const grid::StaggeredGrid& staggered_grid,
+    SurfaceDistanceFunction distance_to_surface,
+    const void* context,
+    double surface_tension_max
+) {
+  return BuildSurfaceArrays(
+      staggered_grid,
+      distance_to_surface,
+      context,
+      surface_tension_max,
+      kAllLiquidMaterials,
+      CurvatureRule::kLiquidBesideAir
+  );
+}
+
+std::expected<SurfaceArrays, grid::GridFailure> BuildOneMaterialSurfaceFromFunction(
+    const grid::StaggeredGrid& staggered_grid,
+    std::uint32_t material_index,
+    SurfaceDistanceFunction distance_to_surface,
+    const void* context,
+    double surface_tension_max
+) {
+  if (material_index == kAllLiquidMaterials) {
+    return std::unexpected(grid::GridFailure{.error = grid::GridError::kBadInput});
+  }
+  return BuildSurfaceArrays(
+      staggered_grid,
+      distance_to_surface,
+      context,
+      surface_tension_max,
+      material_index,
+      CurvatureRule::kNearSurface
+  );
+}
+
+namespace {
+
+// The distance to the oil-over-water scenes' fields, as a SurfaceDistanceFunction. `context` is a `const
+// TwoLiquidHeights*`.
+struct TwoLiquidHeights {
+  double boundary_height = 0;  // m.
+  double top_height = 0;  // m.
+};
+
+// Water below the boundary: the plane z = boundary_height, negative below it.
+double ComputeDistanceToWater(Vec3 position, const void* context) {
+  return position.z - static_cast<const TwoLiquidHeights*>(context)->boundary_height;
+}
+
+// Oil between the boundary and the top: negative in the layer, positive below it and above it.
+double ComputeDistanceToOil(Vec3 position, const void* context) {
+  const auto& heights = *static_cast<const TwoLiquidHeights*>(context);
+  return std::max(heights.boundary_height - position.z, position.z - heights.top_height);
+}
+
+// Both liquids together: the plane z = top_height. The inner boundary is not a surface of the liquid.
+double ComputeDistanceToBothLiquids(Vec3 position, const void* context) {
+  return position.z - static_cast<const TwoLiquidHeights*>(context)->top_height;
+}
+
+}  // namespace
+
+std::expected<TwoLiquidSurfaces, grid::GridFailure>
+BuildTwoLiquidSurfaces(const grid::StaggeredGrid& staggered_grid, double boundary_height, double top_height) {
+  const bool are_heights_valid =
+      std::isfinite(boundary_height) && std::isfinite(top_height) && boundary_height < top_height;
+  if (!are_heights_valid) {
+    return std::unexpected(grid::GridFailure{.error = grid::GridError::kBadInput});
+  }
+  constexpr double kSurfaceTensionMax = 1.0;  // N/m: any value above 0 writes the curvature cells.
+  const TwoLiquidHeights heights = {.boundary_height = boundary_height, .top_height = top_height};
+  std::expected<SurfaceArrays, grid::GridFailure> both =
+      BuildSurfaceFromFunction(staggered_grid, ComputeDistanceToBothLiquids, &heights, 0.0);
+  if (!both.has_value()) {
+    return std::unexpected(both.error());
+  }
+  std::expected<SurfaceArrays, grid::GridFailure> water =
+      BuildOneMaterialSurfaceFromFunction(staggered_grid, 0, ComputeDistanceToWater, &heights, kSurfaceTensionMax);
+  if (!water.has_value()) {
+    return std::unexpected(water.error());
+  }
+  std::expected<SurfaceArrays, grid::GridFailure> oil =
+      BuildOneMaterialSurfaceFromFunction(staggered_grid, 1, ComputeDistanceToOil, &heights, kSurfaceTensionMax);
+  if (!oil.has_value()) {
+    return std::unexpected(oil.error());
+  }
+  return TwoLiquidSurfaces{
+      .all_liquids = std::move(*both),
+      .low_material = std::move(*water),
+      .high_material = std::move(*oil),
+  };
 }
 
 SolidCoverage SolidArrays::coverage() const {

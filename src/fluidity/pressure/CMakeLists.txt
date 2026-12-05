@@ -13,6 +13,8 @@ fluidity_add_headers(
   liquid_surface.h
   liquid_surface_gpu.h
   liquid_surface_steps.h
+  material_boundary.h
+  material_boundary_steps.h
   open_sea.h
   open_sea_math.h
   open_sea_relaxation_gpu.h
@@ -36,6 +38,7 @@ target_sources(
     distance_to_surface_cpu.cc
     geometry_snapshot.cc
     liquid_surface_cpu.cc
+    material_boundary_cpu.cc
     open_sea_cpu.cc
     open_sea_relaxation_cpu.cc
     pressure_buffers_cpu.cc
@@ -179,6 +182,17 @@ fluidity_add_test(
   SOURCES liquid_surface.no_gpu.test.cc
   LABEL no_gpu
   LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_material_boundary_test
+  SOURCES material_boundary.test.cc
+  LABEL cpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_material_boundary_steps_shared_gpu_compile_test
+  SOURCES material_boundary_steps.shared.gpu_compile.test.cu
+  LABEL no_gpu
 )
 fluidity_add_test(pressure_memory_estimate_test SOURCES pressure_memory_estimate.test.cc LABEL cpu)
 fluidity_add_test(pressure_buffers_test SOURCES pressure_buffers.test.cc LABEL cpu)
