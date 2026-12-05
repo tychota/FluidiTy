@@ -7,7 +7,10 @@
 //   kSteadyStiffness has p = -K0 ln(volume_ratio), so its stiffness stays K0 at every pressure (textbook: Hencky).
 //   kStiffensUnderPressure has p = (K0 / 7) (volume_ratio^-7 - 1), so its stiffness K0 + 7 p grows with the pressure
 //   (textbook: Tait, exponent 7). K0 = rest_density rest_sound_speed^2 is the stiffness at zero pressure above the
-//   atmosphere. A liquid with an infinite rest sound speed cannot be squeezed whatever its kind says.
+//   atmosphere. A liquid with an infinite rest sound speed cannot be squeezed whatever its kind says. A
+//   kCannotBeSqueezed law ignores its rest sound speed, so materials may leave it at 0.
+//   Precision: the plain formulas are used. The log1p and expm1 paths that keep digits near zero pressure are not
+//   ported, because the lost digits are far below what the pressure equations resolve.
 //
 // Owns:    PressureLawKind, PressureLaw, PressureLawState, ComputePressureLawState
 // Uses:    PressureError (pressure/pressure_error.h), math::Exp, math::Pow, math::IsFinite (base/scalar_math.h),
@@ -36,7 +39,9 @@ enum class PressureLawKind : std::uint8_t {
 struct PressureLaw {
   PressureLawKind kind = PressureLawKind::kCannotBeSqueezed;
   double rest_density = 0;  // kg/m3 at zero pressure above the atmosphere.
-  double rest_sound_speed = 0;  // m/s. K0 = rest_density * rest_sound_speed^2. Infinity: cannot be squeezed.
+  // m/s. K0 = rest_density * rest_sound_speed^2. Infinity: cannot be squeezed.
+  // kCannotBeSqueezed ignores it.
+  double rest_sound_speed = 0;
 };
 
 // What a pressure law gives at one pressure.
@@ -53,13 +58,13 @@ struct PressureLawState {
 //   kStiffensUnderPressure: bulk_stiffness = K0 + 7 p; volume_ratio = (bulk_stiffness / K0)^(-1/7). The stiffness
 //     is not K0 except at p = 0.
 //   kCannotBeSqueezed, or an infinite rest_sound_speed: volume_ratio = 1; bulk_stiffness = infinity.
-//   density = rest_density / volume_ratio. The Tait stiffness is formed as K0 + 7 p, not by dividing K0 by 7, so it
-//   keeps its bits near the lowest pressure.
+//   density = rest_density / volume_ratio. The Tait stiffness is formed as K0 + 7 p, with no division by 7, so a
+//   pressure of exactly -K0 / 7 gives a stiffness of exactly 0 and is out of range.
 // Requires: state is not null. pressure_above_atmosphere is in Pa.
 // Returns: kNone and writes *state; kBadInput when pressure_above_atmosphere is not finite, rest_density is not
-//   finite and positive, rest_sound_speed is NaN or not positive, or K0 is not finite and positive;
-//   kPressureLawOutOfRange when kStiffensUnderPressure gets a pressure at or below -K0 / 7; kNotFinite when a result
-//   is not finite and positive. On an error *state is not written.
+//   finite and positive, rest_sound_speed of a squeezable kind is NaN or not positive, or K0 is not finite and
+//   positive; kPressureLawOutOfRange when kStiffensUnderPressure gets a pressure at or below -K0 / 7; kNotFinite
+//   when a result is not finite and positive. On an error *state is not written.
 // Example: rest_density 1000 kg/m3 and rest_sound_speed 1500 m/s give K0 = 2.25e9 Pa. kSteadyStiffness at 1e7 Pa
 //   gives volume_ratio = exp(-1e7 / 2.25e9) and bulk_stiffness 2.25e9 Pa.
 // Read: docs/method-paper/fluidity-method.typ <sec-pressure>
@@ -72,8 +77,9 @@ ComputePressureLawState(const PressureLaw& law, double pressure_above_atmosphere
   const bool kind_is_known = law.kind == PressureLawKind::kCannotBeSqueezed
       || law.kind == PressureLawKind::kSteadyStiffness || law.kind == PressureLawKind::kStiffensUnderPressure;
   const bool density_is_usable = math::IsFinite(law.rest_density) && law.rest_density > 0;
-  // Infinity is allowed: it names a liquid that cannot be squeezed. NaN fails the comparison.
-  const bool sound_speed_is_usable = law.rest_sound_speed > 0;
+  // Infinity is allowed: it names a liquid that cannot be squeezed. NaN fails the comparison. A law that cannot be
+  // squeezed ignores the sound speed.
+  const bool sound_speed_is_usable = law.kind == PressureLawKind::kCannotBeSqueezed || law.rest_sound_speed > 0;
   if (!kind_is_known || !density_is_usable || !sound_speed_is_usable || !math::IsFinite(pressure_above_atmosphere)) {
     return PressureError::kBadInput;
   }

@@ -5,8 +5,8 @@ fluidity_add_headers(
   geometry_snapshot.h
   geometry_types.h
   pressure_error.h
-  pressure_law.h
   pressure_error_message.h
+  pressure_law.h
   surface_tension.h
   viscosity_geometry.h
 )

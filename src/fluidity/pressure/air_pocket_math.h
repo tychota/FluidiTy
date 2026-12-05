@@ -6,8 +6,10 @@
 // Idea: an enclosed pocket holds a fixed amount of gas that is squeezed without heat flowing in or out, so
 //   pressure V^heat_ratio stays constant. Its pressure follows from its volume. The gas amount V p^(1 / heat_ratio)
 //   is the quantity that adds when two pockets merge. A pocket is as stiff as a sphere of the same volume, so its
-//   equivalent radius sets the shortest time in which it can ring: a step above the limit would let the pocket
-//   overshoot its own rest volume.
+//   equivalent radius sets the shortest time in which it can ring: a longer step would skip past a swing of the
+//   pocket's volume.
+//   Precision: the plain formulas are used. The expm1 and log1p paths for a small compression are not ported,
+//   because the digits they keep are far below what the pressure equations resolve.
 //
 // Owns:    ComputeAirPocketPressure, ComputeGasAmount, ComputeEquivalentRadius, ComputeAirPocketStepLimit
 // Uses:    math::Pow, math::Cbrt, math::Sqrt (base/scalar_math.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h)
