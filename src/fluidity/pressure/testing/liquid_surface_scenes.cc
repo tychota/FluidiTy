@@ -436,7 +436,7 @@ std::vector<SurfaceCase> BuildSurfaceCases() {
         SurfaceGridKind::kTwoSizeLevels,
         SurfaceShape::kCrease,
         SolidShape::kCrease,
-        SolidVelocity::kNone,
+        SolidVelocity::kSteady,
         false,
         0.0
     );
@@ -461,7 +461,7 @@ std::vector<SurfaceCase> BuildSurfaceCases() {
   cases.push_back(std::move(curvature_sphere));
   // The plane at 0.053 m: the liquid centre of a cell of 0.1 m is 0.003 m below it and the air centre 0.097 m above, so
   // every vertical face between them has a liquid share of 0.03, below the smallest share 0.05, which the call raises:
-  // 64 faces over the 8 cell blocks.
+  // 64 faces in the 4 bottom cell blocks, 16 in each.
   SurfaceCase raised_shares = BuildCase(
       "BoxPlaneRaisedShares",
       SurfaceGridKind::kBox,

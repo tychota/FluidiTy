@@ -533,9 +533,11 @@ double ComputeStepLimitOfItem(const SurfaceReplay& replay, std::size_t item) {
 }
 
 // The block minimum is exact only when it reads every warp. The case's smallest step limit lies at cell places that no
-// thread of warp 0 of thread block 0 holds (a launch over 512 cell places gives each thread one item, and warp 0 holds
-// places 0 to 31), while warp 0 itself holds surface cells with a larger limit, so a minimum that read warp 0 alone, or
-// thread block 0 alone, gives a larger limit than the CPU's. The CPU steps show that the scene has that property.
+// thread of warp 0 of thread block 0 holds (a launch over 576 cell places, 9 cell blocks, gives each thread one item,
+// and warp 0 holds places 0 to 31), while warp 0 itself holds surface cells with a larger limit, so a minimum that read
+// warp 0 alone gives a larger limit than the CPU's. The CPU steps show that the scene has that property. A minimum that
+// read thread block 0 alone is not caught here, since place 106 lies in it; `BlockReductions_AreExactOverAllThreads`
+// catches it.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(LiquidSurfaceSteps, SmallestLimitBeyondFirstWarp_IsHeldOnlyByLaterWarps) {
   constexpr std::size_t kWarpSize = 32;
