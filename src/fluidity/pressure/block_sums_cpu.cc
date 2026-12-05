@@ -68,7 +68,8 @@ std::expected<void, PressureFailure> ComputeGroupTotals(
   assert(group_block_partials.run_on() == RunOn::kCpu && first_partial_of_group.run_on() == RunOn::kCpu);
   assert(group_totals.run_on() == RunOn::kCpu);
   const std::uint64_t first_count = static_cast<std::uint64_t>(group_count) + 1;
-  if (first_partial_of_group.size() < first_count || group_totals.size() < group_count) {
+  const bool is_one_buffer = static_cast<const void*>(&group_block_partials) == static_cast<const void*>(&group_totals);
+  if (first_partial_of_group.size() < first_count || group_totals.size() < group_count || is_one_buffer) {
     return BadInput();
   }
   const std::uint32_t* first_partial = first_partial_of_group.data();

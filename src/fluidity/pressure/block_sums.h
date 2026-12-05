@@ -78,7 +78,8 @@ ComputeTotalOfBlocks(const Buffer<double>& block_partials, std::uint32_t block_c
 // Requires: all three buffers are CPU buffers, checked by assert in debug builds.
 // Fails: kBadInput  first_partial_of_group.size() is below group_count + 1, first_partial_of_group is not
 //                   non-decreasing over its first group_count + 1 entries, its entry group_count is above
-//                   group_block_partials.size(), or group_totals.size() is below group_count
+//                   group_block_partials.size(), group_totals.size() is below group_count, or
+//                   group_block_partials and group_totals are one buffer
 //        On failure group_totals is unchanged.
 std::expected<void, PressureFailure> ComputeGroupTotals(
     const Buffer<double>& group_block_partials,
