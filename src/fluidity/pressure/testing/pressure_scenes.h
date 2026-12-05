@@ -211,14 +211,19 @@ using SurfaceDistanceFunction = double (*)(Vec3 position, const void* context);
 // grid::ComputeFacePosition) and its axis. `context` is passed back unchanged.
 using SolidNormalVelocityFunction = double (*)(Vec3 face_position, Axis axis, const void* context);
 
-// The distance to the surface written for a whole grid, with the memory it lives in. Move-only; the arrays keep their
-// place when it is moved, so a SurfaceDistances from distances() stays valid until the object is destroyed.
+// The distance to the surface written for a whole grid, with the memory it lives in. Move-only. The arrays are held on
+// the heap, so a SurfaceDistances from distances() stays valid when the object is moved, until it is destroyed. After
+// a move the moved-from object holds no arrays and must not be read.
 struct SurfaceArrays {
+  struct Stored {
+    grid::CornerValues<double> at_corners;  // m, every lattice place (125 per block) of every block of the grid.
+    grid::CellValues<double> at_centers;  // m, every cell place (64 per block) of every block, active or not.
+    // One entry per curvature cell, ascending cell place; empty when surface_tension_max was 0.
+    std::vector<DistancesAtCurvaturePoints> around_surface_cells;
+  };
+
   std::unique_ptr<RunMemory> run_memory;  // Declared first, so it is destroyed after the arrays that are pieces of it.
-  grid::CornerValues<double> at_corners;  // m, every lattice place (125 per block) of every block of the grid.
-  grid::CellValues<double> at_centers;  // m, every cell place (64 per block) of every block, active or not.
-  // One entry per curvature cell, ascending cell place; empty when surface_tension_max was 0.
-  std::vector<DistancesAtCurvaturePoints> around_surface_cells;
+  std::unique_ptr<Stored> stored;  // The arrays; never null in an object a builder returned.
 
   // The record the stages read, over the arrays above.
   [[nodiscard]] SurfaceDistances distances() const;
@@ -239,8 +244,9 @@ struct SurfaceArrays {
 // Requires: `staggered_grid` is on the CPU. `distance_to_surface` is a function that gives a finite value at every
 //   position it is asked for; `context` is whatever it reads.
 // Fails: kBadInput        `distance_to_surface` is null, `surface_tension_max` is negative or not finite, or the grid
-// is
-//                         on the GPU
+//                         is on the GPU
+//        kInternalFault   the curvature-cell rule of distance_to_surface_steps.h reported a failure (a PressureError
+//                         is not mapped; it becomes this error)
 //        (others)         the failure of building the arrays: kOutOfMemory, kRunOnCallFailed
 std::expected<SurfaceArrays, grid::GridFailure> BuildSurfaceFromFunction(
     const grid::StaggeredGrid& staggered_grid,
@@ -249,11 +255,17 @@ std::expected<SurfaceArrays, grid::GridFailure> BuildSurfaceFromFunction(
     double surface_tension_max
 );
 
-// The solid geometry written for a whole grid, with the memory it lives in. Move-only, as SurfaceArrays.
+// The solid geometry written for a whole grid, with the memory it lives in. Move-only, as SurfaceArrays: a
+// SolidCoverage from coverage() stays valid when the object is moved, until it is destroyed.
 struct SolidArrays {
+  struct Stored {
+    grid::CornerValues<double> distance_to_solid;  // m, every lattice place of every block.
+    // m/s along +axis, every face place (240 per block) of every block.
+    grid::FaceValues<double> solid_normal_velocity;
+  };
+
   std::unique_ptr<RunMemory> run_memory;  // Declared first, so it is destroyed after the arrays.
-  grid::CornerValues<double> distance_to_solid;  // m, every lattice place of every block.
-  grid::FaceValues<double> solid_normal_velocity;  // m/s along +axis, every face place (240 per block) of every block.
+  std::unique_ptr<Stored> stored;  // The arrays; never null in an object a builder returned.
 
   // The record the stages read, over the arrays above.
   [[nodiscard]] SolidCoverage coverage() const;
@@ -285,19 +297,29 @@ std::expected<SolidArrays, grid::GridFailure> BuildSolidFromFunction(
 // Example: for the box [0, 1] m on each axis, the centre of the floor and any point of a wall give 0, the centre of the
 //   box gives 0.5 m, and the point {0.5, 0.5, 2} m above the open top gives sqrt(1.25) m, the distance to the rim of
 //   a side wall.
-// Requires: `context` points to a box whose high corner is above its low corner on each axis.
+// The value is never negative: it is 0 on a wall and positive everywhere else, inside the box and outside it, because
+//   the walls have no thickness and so no inside.
+// Requires: `context` points to a box whose high corner is above its low corner on each axis. The walls lie on lattice
+//   planes, at positions that origin + k x width gives exactly (for example, the grid's own edges). A wall between
+//   lattice planes, or off a plane by round-off, blocks nothing: a face is blocked only when the four corners of its
+//   open part read exactly 0, and a corner that reads 5.6e-17 m leaves the face fully open.
 double DistanceToOpenTopBox(Vec3 position, const void* context);
 
-// A geometry snapshot with the arrays it points at and the mark kept beside them. Move-only; snapshot() points at the
-// members, so it stays valid until the object is destroyed.
+// A geometry snapshot with the arrays it points at and the mark kept beside them. Move-only. The arrays and the kept
+// mark are held on the heap, so a GeometrySnapshot from snapshot() stays valid when the object is moved, until it is
+// destroyed.
 struct SnapshotArrays {
+  struct Stored {
+    grid::CellValues<CellGeometry> cells;
+    grid::FaceValues<FacePieceGeometry> face_pieces;
+    std::uint64_t arrays_step_try = 0;  // The kept mark the snapshot points at; readers compare it with `step_try`.
+  };
+
   std::unique_ptr<RunMemory> run_memory;  // Declared first, so it is destroyed after the arrays.
-  grid::CellValues<CellGeometry> cells;
-  grid::FaceValues<FacePieceGeometry> face_pieces;
-  std::uint64_t arrays_step_try = 0;  // The mark kept beside the arrays.
+  std::unique_ptr<Stored> stored;  // The arrays and the kept mark; never null in an object a builder returned.
   double step_duration = 0;  // s.
-  std::uint64_t step_try = 0;
-  grid::GridVersion grid_version{};
+  std::uint64_t step_try = 0;  // The try the snapshot claims to describe; a reader accepts it when it equals the mark.
+  grid::GridVersion grid_version{};  // The version of the grid the arrays were built for.
 
   // The snapshot of the arrays above.
   [[nodiscard]] GeometrySnapshot snapshot() const;

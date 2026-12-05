@@ -21,6 +21,7 @@
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/cell_block_range.h"
+#include "fluidity/grid/cell_corners.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_piece.h"
@@ -40,6 +41,7 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/testing/corner_places_reference.h"
+#include "fluidity/pressure/testing/curvature_cells_reference.h"
 
 namespace fluidity::pressure {
 namespace {
@@ -464,6 +466,65 @@ TEST(BuildSurfaceFromFunction, SurfaceTension_GivesPointsToLiquidCellsBesideAir)
   EXPECT_EQ(ComputeCountOfWrongCurvatureEntries(distances.around_surface_cells, tables, 0.25), 0U);
 }
 
+struct SphereContext {
+  Vec3 centre{};  // m, world.
+  double radius = 0;  // m.
+};
+
+// The distance to a sphere, in m: negative inside it.
+double ComputeDistanceToSphere(Vec3 position, const void* context) {
+  const SphereContext& sphere = *static_cast<const SphereContext*>(context);
+  return math::Length(position - sphere.centre) - sphere.radius;
+}
+
+// The active cells of BuildSplitCenterGrid: the 63 big cells of 0.2 m and the 8 cells of 0.1 m of the split cell.
+std::vector<grid::CellId> BuildSplitCenterCells() {
+  const grid::CellId split_cell = grid::ToCellId(grid::SizeLevel{0}, {.x = 1, .y = 1, .z = 1});
+  std::vector<grid::CellId> cells;
+  for (int coord_z = 0; coord_z < 4; ++coord_z) {
+    for (int coord_y = 0; coord_y < 4; ++coord_y) {
+      for (int coord_x = 0; coord_x < 4; ++coord_x) {
+        const grid::CellId big_cell = grid::ToCellId(grid::SizeLevel{0}, {.x = coord_x, .y = coord_y, .z = coord_z});
+        if (big_cell.value != split_cell.value) {
+          cells.push_back(big_cell);
+        }
+      }
+    }
+  }
+  for (int eighth = 0; eighth < 8; ++eighth) {
+    cells.push_back(grid::ComputeSmallCell(split_cell, eighth));
+  }
+  return cells;
+}
+
+TEST(BuildSurfaceFromFunction, SizeStep_GivesTheCurvatureCellsOfTheReference) {
+  // A sphere of 0.25 m around the centre of the split cell crosses the size step.
+  const std::expected<grid::TestGrid, grid::GridFailure> built = BuildSplitCenterGrid();
+  ASSERT_TRUE(built.has_value());
+  const SphereContext sphere = {.centre = {.x = 0.3, .y = 0.3, .z = 0.3}, .radius = 0.25};
+  const std::expected<SurfaceArrays, grid::GridFailure> surface =
+      BuildSurfaceFromFunction(built->grid, ComputeDistanceToSphere, &sphere, 0.07);
+  ASSERT_TRUE(surface.has_value());
+  const SurfaceDistances distances = surface->distances();
+  ASSERT_FALSE(distances.around_surface_cells.empty());
+  const grid::GridTables tables = built->grid.tables(RunOn::kCpu);
+  std::vector<grid::CellId> listed_cells;
+  for (const DistancesAtCurvaturePoints& entry : distances.around_surface_cells) {
+    listed_cells.push_back(grid::ToCellId(tables, entry.cell_index));
+  }
+  const std::vector<grid::CellId> active_cells = BuildSplitCenterCells();
+  const std::optional<std::string> difference = FindFirstCurvatureCellDifference(
+      CurvatureCellRule::kLiquidBesideAir,
+      tables.frame,
+      active_cells,
+      [&sphere](Vec3 position) {
+        return ComputeDistanceToSphere(position, &sphere);
+      },
+      listed_cells
+  );
+  EXPECT_FALSE(difference.has_value()) << difference.value_or("");
+}
+
 TEST(BuildSurfaceFromFunction, NoDistanceFunction_FailsWithBadInput) {
   const std::expected<grid::TestGrid, grid::GridFailure> built = BuildSplitCenterGrid();
   ASSERT_TRUE(built.has_value());
@@ -589,6 +650,54 @@ TEST(BuildEmptySnapshot, EveryCellIsSolid) {
   ASSERT_NE(snapshot.cells, nullptr);
   ASSERT_NE(snapshot.face_pieces, nullptr);
   EXPECT_EQ(ComputeCountOfPlacesThatAreNotClosed(snapshot, 2), 0U);
+}
+
+TEST(BuildSurfaceFromFunction, AMovedObject_KeepsItsRecordValid) {
+  const std::expected<grid::TestGrid, grid::GridFailure> built = BuildSplitCenterGrid();
+  ASSERT_TRUE(built.has_value());
+  const SphereContext sphere = {.centre = {.x = 0.3, .y = 0.3, .z = 0.3}, .radius = 0.25};
+  std::expected<SurfaceArrays, grid::GridFailure> surface =
+      BuildSurfaceFromFunction(built->grid, ComputeDistanceToSphere, &sphere, 0.07);
+  ASSERT_TRUE(surface.has_value());
+  const SurfaceDistances before_move = surface->distances();
+  const SurfaceArrays moved_to = std::move(*surface);
+  const SurfaceDistances after_move = moved_to.distances();
+  EXPECT_EQ(before_move.at_corners, after_move.at_corners);
+  EXPECT_EQ(before_move.at_centers, after_move.at_centers);
+  EXPECT_EQ(before_move.around_surface_cells.data(), after_move.around_surface_cells.data());
+  EXPECT_EQ(before_move.around_surface_cells.size(), after_move.around_surface_cells.size());
+  const Vec3 first_corner = grid::ComputeCornerPosition(built->grid.tables(RunOn::kCpu), grid::CornerPlaceIndex{0});
+  EXPECT_TRUE(ComputeIsSameBits(before_move.at_corners->data()[0], ComputeDistanceToSphere(first_corner, &sphere)));
+}
+
+TEST(BuildSolidFromFunction, AMovedObject_KeepsItsRecordValid) {
+  const std::expected<grid::TestGrid, grid::GridFailure> built = BuildSplitCenterGrid();
+  ASSERT_TRUE(built.has_value());
+  std::expected<SolidArrays, grid::GridFailure> solid =
+      BuildSolidFromFunction(built->grid, ComputeDistanceToPlane, ComputeNormalVelocityOfFacePlace, nullptr);
+  ASSERT_TRUE(solid.has_value());
+  const SolidCoverage before_move = solid->coverage();
+  const SolidArrays moved_to = std::move(*solid);
+  const SolidCoverage after_move = moved_to.coverage();
+  EXPECT_EQ(before_move.distance_to_solid, after_move.distance_to_solid);
+  EXPECT_EQ(before_move.solid_normal_velocity, after_move.solid_normal_velocity);
+  EXPECT_TRUE(ComputeIsSameBits(before_move.distance_to_solid->data()[0], 0.0 - kPlaneHeight));
+}
+
+TEST(BuildEmptySnapshot, AMovedObject_KeepsItsSnapshotValid) {
+  const std::expected<grid::TestGrid, grid::GridFailure> built = BuildSplitCenterGrid();
+  ASSERT_TRUE(built.has_value());
+  std::expected<SnapshotArrays, grid::GridFailure> arrays = BuildEmptySnapshot(built->grid, 0.01, 7);
+  ASSERT_TRUE(arrays.has_value());
+  const GeometrySnapshot before_move = arrays->snapshot();
+  const SnapshotArrays moved_to = std::move(*arrays);
+  const GeometrySnapshot after_move = moved_to.snapshot();
+  EXPECT_EQ(before_move.cells, after_move.cells);
+  EXPECT_EQ(before_move.face_pieces, after_move.face_pieces);
+  EXPECT_EQ(before_move.arrays_step_try, after_move.arrays_step_try);
+  ASSERT_NE(before_move.arrays_step_try, nullptr);
+  EXPECT_EQ(*before_move.arrays_step_try, 7U);
+  EXPECT_EQ(ComputeCountOfPlacesThatAreNotClosed(before_move, 2), 0U);
 }
 
 TEST(BuildEmptySnapshot, StepTryZero_FailsWithBadInput) {

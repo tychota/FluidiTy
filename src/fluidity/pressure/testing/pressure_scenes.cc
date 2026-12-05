@@ -553,11 +553,11 @@ double ComputeDistanceToBox(Vec3 position, Vec3 low_corner, Vec3 high_corner) {
 
 SurfaceDistances SurfaceArrays::distances() const {
   return {
-      .at_corners = &at_corners.buffer(),
-      .at_centers = &at_centers.buffer(),
-      .around_surface_cells = std::span<const DistancesAtCurvaturePoints>(around_surface_cells),
-      .grid_version = at_corners.grid_version(),
-      .block_count = at_corners.block_count(),
+      .at_corners = &stored->at_corners.buffer(),
+      .at_centers = &stored->at_centers.buffer(),
+      .around_surface_cells = std::span<const DistancesAtCurvaturePoints>(stored->around_surface_cells),
+      .grid_version = stored->at_corners.grid_version(),
+      .block_count = stored->at_corners.block_count(),
   };
 }
 
@@ -610,9 +610,11 @@ std::expected<SurfaceArrays, grid::GridFailure> BuildSurfaceFromFunction(
 
   SurfaceArrays arrays{
       .run_memory = std::move(*run_memory),
-      .at_corners = std::move(*at_corners),
-      .at_centers = std::move(*at_centers),
-      .around_surface_cells = {},
+      .stored = std::make_unique<SurfaceArrays::Stored>(SurfaceArrays::Stored{
+          .at_corners = std::move(*at_corners),
+          .at_centers = std::move(*at_centers),
+          .around_surface_cells = {},
+      }),
   };
   if (!(surface_tension_max > 0.0)) {
     return arrays;
@@ -624,7 +626,7 @@ std::expected<SurfaceArrays, grid::GridFailure> BuildSurfaceFromFunction(
   call.tables = tables;
   call.blocks = staggered_grid.all_blocks();
   call.curvature_rule = CurvatureRule::kLiquidBesideAir;
-  call.centre_distance = arrays.at_centers.data();
+  call.centre_distance = arrays.stored->at_centers.data();
   for (std::size_t place = 0; place < cell_place_count; ++place) {
     const CurvatureCellResult is_curvature = ComputeIsCurvatureCell(call, place);
     if (is_curvature.error != PressureError::kNone) {
@@ -647,13 +649,13 @@ std::expected<SurfaceArrays, grid::GridFailure> BuildSurfaceFromFunction(
       };
       entry.distance[point] = distance_to_surface(point_position, context);
     }
-    arrays.around_surface_cells.push_back(entry);
+    arrays.stored->around_surface_cells.push_back(entry);
   }
   return arrays;
 }
 
 SolidCoverage SolidArrays::coverage() const {
-  return {.distance_to_solid = &distance_to_solid, .solid_normal_velocity = &solid_normal_velocity};
+  return {.distance_to_solid = &stored->distance_to_solid, .solid_normal_velocity = &stored->solid_normal_velocity};
 }
 
 std::expected<SolidArrays, grid::GridFailure> BuildSolidFromFunction(
@@ -703,8 +705,10 @@ std::expected<SolidArrays, grid::GridFailure> BuildSolidFromFunction(
   }
   return SolidArrays{
       .run_memory = std::move(*run_memory),
-      .distance_to_solid = std::move(*at_corners),
-      .solid_normal_velocity = std::move(*at_faces),
+      .stored = std::make_unique<SolidArrays::Stored>(SolidArrays::Stored{
+          .distance_to_solid = std::move(*at_corners),
+          .solid_normal_velocity = std::move(*at_faces),
+      }),
   };
 }
 
@@ -722,8 +726,8 @@ double DistanceToOpenTopBox(Vec3 position, const void* context) {
 
 GeometrySnapshot SnapshotArrays::snapshot() const {
   return {
-      .cells = &cells,
-      .face_pieces = &face_pieces,
+      .cells = &stored->cells,
+      .face_pieces = &stored->face_pieces,
       .step_start_time = 0.0,
       .step_duration = step_duration,
       .grid_version = grid_version,
@@ -732,7 +736,7 @@ GeometrySnapshot SnapshotArrays::snapshot() const {
       .cell_eighths = nullptr,
       .face_piece_centres = nullptr,
       .step_try = step_try,
-      .arrays_step_try = &arrays_step_try,
+      .arrays_step_try = &stored->arrays_step_try,
   };
 }
 
@@ -771,9 +775,11 @@ BuildEmptySnapshot(const grid::StaggeredGrid& staggered_grid, double step_durati
   }
   return SnapshotArrays{
       .run_memory = std::move(*run_memory),
-      .cells = std::move(*cells),
-      .face_pieces = std::move(*face_pieces),
-      .arrays_step_try = step_try,
+      .stored = std::make_unique<SnapshotArrays::Stored>(SnapshotArrays::Stored{
+          .cells = std::move(*cells),
+          .face_pieces = std::move(*face_pieces),
+          .arrays_step_try = step_try,
+      }),
       .step_duration = step_duration,
       .step_try = step_try,
       .grid_version = staggered_grid.version(),
