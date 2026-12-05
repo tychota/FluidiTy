@@ -1,0 +1,40 @@
+src/fluidity/pressure/liquid_surface.distance.test.cc
+  s_692660330c23af::t_bc16d91772af38 44,46-49,71,78-81,84-85,99,112-113,116-125,145-148,153-161,164,177,194,213-215,239-240,243,249,252-786,795
+  s_692660330c23af::t_b923c8b7741c49 1-43,45,50-70,72-77,82-83,86-98,100-111,114-115,126-144,149-152,162-163,165-176,178-193,195-212,216-238,241-242,244-248,250-251,787-790
+  s_692660330c23af::t_864b342ef9e497 791-794,796-983
+src/fluidity/pressure/distance_to_surface_steps.h
+  s_692660330c23af::t_603bb1a61ca867 1-322
+  s_692660330c23af::t_8791eab545404f 323-474
+src/fluidity/pressure/liquid_surface.h
+  s_692660330c23af::t_3ce9a57c673246 1-156
+  s_692660330c23af::t_90a3bedc743441 157-162
+src/fluidity/pressure/distance_to_surface_cpu.cc
+  s_692660330c23af::t_13485e08d3ef15 1-358
+  s_692660330c23af::t_a724c4f1dacdfe 359-399
+tests/pressure/distance_to_surface_sets.test.cc
+  s_692660330c23af::t_b8f3154c28058b 11,20,48-49,74,85,94-96,100,106,113-123,126-133,149,166-167,175,179,181-209,211-265,267-272,274-307
+  s_692660330c23af::t_06fcdc400e728a 1-10,12-19,21-47,50-73,75-84,86-93,97-99,101-105,107-112,124-125,134-148,150-165,168-174,176-178,180,210,266,273,308-311
+  s_692660330c23af::t_2d3b045c207e46 312-434
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_6709bca3982171 6,12,33,122-126,146-151
+src/fluidity/pressure/distance_to_surface_steps.shared.gpu_compile.test.cu
+  s_692660330c23af::t_9c23f1cf5ab9fe 1-42
+tests/pressure/CMakeLists.txt
+  s_692660330c23af::t_f2be16cb79479a 39-50
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "83148b43221f959b20ddb76e7461f218f45ac327",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
