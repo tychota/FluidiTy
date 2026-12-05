@@ -5,15 +5,19 @@
 //
 // Idea: every array is built for the limits of the run, once, so no stage allocates. The limits are one record,
 //   BufferSizes. The same table of entries (pressure/pressure_memory_estimate.h) gives the bytes here and the pieces
-//   the builder hands out. This file holds the limits and the byte count; the class that owns the buffers comes with
-//   the builder.
+//   the builder hands out: BuildPressureBuffers walks the entries in order, one buffer per entry (a copy each when
+//   the entry has several), and takes each from the block its `where` names. The class that owns the buffers keeps
+//   them out of sight: the arrays are in pressure/pressure_buffers_access.h, which only the module's own code includes.
 //
 // Words:
 //   cell place      one position of a cell array: 64 per cell block
 //   face piece      one piece of a cell face, cut by solids (pressure/geometry_types.h)
 //   memory estimate the list of entries of a module: every array it will allocate
-// Owns:    BufferSizes, ComputeBufferBytes
-// Uses:    CPU-only guard (base/cpu_only.h), RunOn (base/run_on.h)
+// Owns:    BufferSizes, ComputeBufferBytes, PressureBuffers, BuildPressureBuffers
+// Uses:    CPU-only guard (base/cpu_only.h), RunMemory (base/run_memory.h), RunOn (base/run_on.h), PressureFailure
+//          (pressure/pressure_error.h)
+// Implementation uses: BuildPressureMemoryEstimate (pressure/pressure_memory_estimate.h), CheckCanRunOn
+//          (base/check_can_run_on.h), ToPressureFailure (pressure/failure_mapping.h)
 // Used by: the memory estimate of the pressure module and the step's run
 // Read:    docs/method-paper/fluidity-method.typ <sec-memory-estimate>
 
@@ -23,8 +27,14 @@
 #include "fluidity/base/cpu_only.h"
 
 #include <cstdint>
+#include <expected>
+#include <memory>
+#include <span>
 
+#include "fluidity/base/memory_count.h"
+#include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
+#include "fluidity/pressure/pressure_error.h"
 
 namespace fluidity::pressure {
 
@@ -61,5 +71,73 @@ struct BufferSizes {
 // Requires: the limits of BufferSizes hold; they are not checked here.
 // Fails: never.
 std::uint64_t ComputeBufferBytes(const BufferSizes& sizes, RunOn run_on);
+
+// The arrays of the pressure buffers, one per entry of the memory estimate. Defined in
+// pressure/pressure_buffers_access.h.
+struct PressureArrays;
+
+// The working buffers of the pressure module on one processor. Owns every array of the memory estimate and the two
+// validity marks beside them, both 0 until a stage writes them: the geometry mark (the step_try of the call that wrote
+// the geometry arrays) and the equations build number (the build that wrote the equations and the ladder). The
+// committed pressure, the pocket of each cell and the air pocket list are not here: the step owns them. Not copyable
+// and not movable: it is handed out as a unique_ptr, so the marks keep one address. No allocation after it is built.
+// The arrays are reached through pressure/pressure_buffers_access.h only.
+class PressureBuffers {
+ public:
+  PressureBuffers(const PressureBuffers&) = delete;
+  PressureBuffers& operator=(const PressureBuffers&) = delete;
+  PressureBuffers(PressureBuffers&&) = delete;
+  PressureBuffers& operator=(PressureBuffers&&) = delete;
+  ~PressureBuffers();
+
+  // The processor the buffers live on.
+  [[nodiscard]] RunOn run_on() const {
+    return run_on_;
+  }
+
+  // Cell places the buffers hold: BufferSizes::max_cells.
+  [[nodiscard]] std::uint32_t max_cells() const {
+    return max_cells_;
+  }
+
+ private:
+  friend PressureArrays& ToPressureArrays(PressureBuffers& buffers);
+  friend const PressureArrays& ToPressureArrays(const PressureBuffers& buffers);
+  friend std::expected<std::unique_ptr<PressureBuffers>, PressureFailure> BuildPressureBuffersFromEstimate(
+      const BufferSizes& sizes,
+      RunOn run_on,
+      RunMemory& run_memory,
+      RunMemory& cpu_run_memory,
+      std::span<const MemoryEstimateEntry> estimate
+  );
+
+  PressureBuffers(RunOn run_on, std::uint32_t max_cells);
+
+  RunOn run_on_;
+  std::uint32_t max_cells_;
+  std::unique_ptr<PressureArrays> arrays_;
+};
+
+// Builds the working buffers for the limits `sizes` on `run_on`: one buffer for each entry of
+// BuildPressureMemoryEstimate(sizes, run_on), in the estimate's order, a copy each for an entry with several copies.
+// An entry with MemoryWhere::kRunOn is a piece of `run_memory` (BuildBuffer, and BuildSumBuffers and BuildOrderBuffers
+// by their RunMemory& forms); an entry with MemoryWhere::kCpu is a piece of `cpu_run_memory`. The one-piece layout has
+// no kCpu entry, but a builder that builds on both processors takes both blocks: in a CPU run the caller passes the
+// same object twice. Each piece comes zeroed. The geometry mark and the equations build number are 0.
+//
+// Units: bytes. Each estimate entry stands for `copies` buffers of count x bytes_each bytes, so the bytes taken from
+//   each block equal ComputeRunMemoryBytes(estimate, counts, where): the build checks it and fails with kInternalFault
+//   when they differ.
+// Requires: run_on == run_memory.run_on() and cpu_run_memory.run_on() == RunOn::kCpu (assert in debug builds).
+// Fails: kRunOnCallFailed  CheckCanRunOn(run_on) failed; nothing is taken
+//        kBadInput         max_cells is not a multiple of 64, max_face_pieces is not max_cells / 64 * 240, or
+//                          max_corners is not max_cells / 64 * 125; nothing is taken
+//        kOutOfMemory      a piece does not fit; magnitude = the bytes asked for that piece
+//        kInternalFault    a buffer error no input causes, or the pieces taken differ from the estimate
+//        On failure nothing is returned. The blocks may have handed out pieces, which stay counted in
+//        handed_out_bytes(); the caller discards the blocks.
+// Read: docs/method-paper/fluidity-method.typ <sec-memory-estimate>
+std::expected<std::unique_ptr<PressureBuffers>, PressureFailure>
+BuildPressureBuffers(const BufferSizes& sizes, RunOn run_on, RunMemory& run_memory, RunMemory& cpu_run_memory);
 
 }  // namespace fluidity::pressure

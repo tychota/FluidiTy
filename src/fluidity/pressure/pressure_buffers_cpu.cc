@@ -1,0 +1,456 @@
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "fluidity/base/buffer.h"
+#include "fluidity/base/check_can_run_on.h"
+#include "fluidity/base/memory_count.h"
+#include "fluidity/base/ordered_sums.h"
+#include "fluidity/base/run_memory.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/base/stable_order.h"
+#include "fluidity/pressure/failure_mapping.h"
+#include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_buffers_access.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_memory_estimate.h"
+
+namespace fluidity::pressure {
+namespace {
+
+// Cell places, face pieces and corners of one cell block, as BufferSizes states them.
+constexpr std::uint64_t kCellPlacesInBlock = 64;
+constexpr std::uint64_t kFacePiecesInBlock = 240;
+constexpr std::uint64_t kCornersInBlock = 125;
+
+PressureFailure BuildInternalFault() {
+  return {.error = PressureError::kInternalFault};
+}
+
+// The product of two counts, or the largest 64-bit number when it does not fit: the bytes asked of a piece, which no
+// block can hold when it wraps.
+std::uint64_t MultiplySaturating(std::uint64_t left, std::uint64_t right) {
+  if (left != 0 && right > std::numeric_limits<std::uint64_t>::max() / left) {
+    return std::numeric_limits<std::uint64_t>::max();
+  }
+  return left * right;
+}
+
+// The counts of places of a run at the limits of `sizes`, with max_cells a multiple of 64.
+MemoryCounts BuildCounts(const BufferSizes& sizes) {
+  const std::uint64_t block_count = std::uint64_t{sizes.max_cells} / kCellPlacesInBlock;
+  return {
+      .cell_blocks = block_count,
+      .cell_places = block_count * kCellPlacesInBlock,
+      .face_places = block_count * kFacePiecesInBlock,
+      .corner_places = block_count * kCornersInBlock,
+      .particles = 0,
+  };
+}
+
+// The items of `entry` for one copy: the count its `counted_per` names.
+std::uint64_t ComputeItemCount(const MemoryEstimateEntry& entry, const MemoryCounts& counts) {
+  switch (entry.counted_per) {
+    case CountedPer::kCellBlock:
+      return counts.cell_blocks;
+    case CountedPer::kCellPlace:
+      return counts.cell_places;
+    case CountedPer::kFacePlace:
+      return counts.face_places;
+    case CountedPer::kCornerPlace:
+      return counts.corner_places;
+    case CountedPer::kParticle:
+      return counts.particles;
+    case CountedPer::kGivenCount:
+      break;
+  }
+  return entry.given_count;
+}
+
+// The processor of the run and the two blocks the pieces come from. In a CPU run the two blocks are one object.
+struct RunBlocks {
+  RunOn run_on;
+  RunMemory& run_memory;  // The block of the run's processor, for entries with MemoryWhere::kRunOn.
+  RunMemory& cpu_run_memory;  // The block of CPU memory, for entries with MemoryWhere::kCpu.
+};
+
+// What base's working buffers hold: the most values or items they serve and the bytes they take (the item count of
+// the estimate's entry, whose bytes_each is 1).
+struct WorkingBufferLimit {
+  std::size_t max_count;
+  std::uint64_t byte_count;
+};
+
+// Walks the entries of a memory estimate in order and builds one buffer for each, from the block the entry's `where`
+// names. Every Take function checks the entry it reads against the array it builds, so an estimate that disagrees with
+// the builder is kInternalFault, never a buffer of the wrong size.
+class EntryWalk {
+ public:
+  EntryWalk(std::span<const MemoryEstimateEntry> estimate, const MemoryCounts& counts, const RunBlocks& blocks)
+      : estimate_(estimate), counts_(counts), blocks_(blocks) {
+  }
+
+  // Whether every entry was taken.
+  [[nodiscard]] bool is_at_end() const {
+    return next_entry_ == estimate_.size();
+  }
+
+  // One buffer from the next entry, which must have one copy.
+  template <BufferValue Value>
+  std::expected<void, PressureFailure> TakeBuffer(std::string_view name, Buffer<Value>& buffer) {
+    const std::expected<const MemoryEstimateEntry*, PressureFailure> entry = ReadEntry(name, sizeof(Value));
+    if (!entry.has_value()) {
+      return std::unexpected(entry.error());
+    }
+    if ((*entry)->copies != 1) {
+      return std::unexpected(BuildInternalFault());
+    }
+    return BuildCopy(**entry, buffer);
+  }
+
+  // One buffer for each copy of the next entry, which may have none.
+  template <BufferValue Value>
+  std::expected<void, PressureFailure> TakeBuffers(std::string_view name, std::vector<Buffer<Value>>& buffers) {
+    const std::expected<const MemoryEstimateEntry*, PressureFailure> entry = ReadEntry(name, sizeof(Value));
+    if (!entry.has_value()) {
+      return std::unexpected(entry.error());
+    }
+    buffers.reserve((*entry)->copies);
+    for (std::uint32_t copy = 0; copy < (*entry)->copies; ++copy) {
+      Buffer<Value> buffer;
+      const std::expected<void, PressureFailure> built = BuildCopy(**entry, buffer);
+      if (!built.has_value()) {
+        return built;
+      }
+      buffers.push_back(std::move(buffer));
+    }
+    return {};
+  }
+
+  // The sum buffers from the next entry, which has one copy and states `limit.byte_count` items of 1 byte.
+  std::expected<void, PressureFailure>
+  TakeSumBuffers(std::string_view name, const WorkingBufferLimit& limit, std::optional<SumBuffers>& buffers) {
+    const std::expected<const MemoryEstimateEntry*, PressureFailure> entry = ReadEntry(name, 1);
+    if (!entry.has_value()) {
+      return std::unexpected(entry.error());
+    }
+    if ((*entry)->copies != 1 || (*entry)->given_count != limit.byte_count) {
+      return std::unexpected(BuildInternalFault());
+    }
+    std::expected<SumBuffers, BufferError> built =
+        BuildSumBuffers(ProcessorOf(**entry), limit.max_count, BlockOf(**entry));
+    if (!built.has_value()) {
+      return std::unexpected(ToPressureFailure(built.error(), limit.byte_count));
+    }
+    buffers.emplace(std::move(*built));
+    return {};
+  }
+
+  // The order buffers from the next entry, as the sum buffers.
+  std::expected<void, PressureFailure>
+  TakeOrderBuffers(std::string_view name, const WorkingBufferLimit& limit, std::optional<OrderBuffers>& buffers) {
+    const std::expected<const MemoryEstimateEntry*, PressureFailure> entry = ReadEntry(name, 1);
+    if (!entry.has_value()) {
+      return std::unexpected(entry.error());
+    }
+    if ((*entry)->copies != 1 || (*entry)->given_count != limit.byte_count) {
+      return std::unexpected(BuildInternalFault());
+    }
+    std::expected<OrderBuffers, BufferError> built =
+        BuildOrderBuffers(ProcessorOf(**entry), limit.max_count, BlockOf(**entry));
+    if (!built.has_value()) {
+      return std::unexpected(ToPressureFailure(built.error(), limit.byte_count));
+    }
+    buffers.emplace(std::move(*built));
+    return {};
+  }
+
+ private:
+  // The next entry, when its name and the bytes of one item are the ones the caller builds. A block for a driver stack
+  // is not a piece of either block, so it is a fault too.
+  std::expected<const MemoryEstimateEntry*, PressureFailure> ReadEntry(std::string_view name, std::size_t item_bytes) {
+    if (next_entry_ >= estimate_.size()) {
+      return std::unexpected(BuildInternalFault());
+    }
+    const MemoryEstimateEntry& entry = estimate_[next_entry_];
+    ++next_entry_;
+    const bool is_the_entry_asked_for = entry.name == name && entry.bytes_each == item_bytes;
+    const bool is_in_a_block = entry.where == MemoryWhere::kRunOn || entry.where == MemoryWhere::kCpu;
+    if (!is_the_entry_asked_for || !is_in_a_block) {
+      return std::unexpected(BuildInternalFault());
+    }
+    return &entry;
+  }
+
+  [[nodiscard]] RunMemory& BlockOf(const MemoryEstimateEntry& entry) const {
+    return entry.where == MemoryWhere::kCpu ? blocks_.cpu_run_memory : blocks_.run_memory;
+  }
+
+  [[nodiscard]] RunOn ProcessorOf(const MemoryEstimateEntry& entry) const {
+    return entry.where == MemoryWhere::kCpu ? RunOn::kCpu : blocks_.run_on;
+  }
+
+  // One copy of `entry` as a piece of its block.
+  template <BufferValue Value>
+  std::expected<void, PressureFailure> BuildCopy(const MemoryEstimateEntry& entry, Buffer<Value>& buffer) {
+    const std::uint64_t item_count = ComputeItemCount(entry, counts_);
+    std::expected<Buffer<Value>, BufferError> built =
+        BuildBuffer<Value>(ProcessorOf(entry), item_count, BlockOf(entry));
+    if (!built.has_value()) {
+      return std::unexpected(ToPressureFailure(built.error(), MultiplySaturating(item_count, entry.bytes_each)));
+    }
+    buffer = std::move(*built);
+    return {};
+  }
+
+  std::span<const MemoryEstimateEntry> estimate_;
+  MemoryCounts counts_;
+  RunBlocks blocks_;
+  std::size_t next_entry_ = 0;
+};
+
+// The bytes of the sum buffers of `run_on` for `max_count` values, and of the order buffers: what the estimate's two
+// working-buffer entries state as their item counts (bytes_each 1).
+std::uint64_t ComputeSumBufferBytes(RunOn run_on, std::uint64_t max_count) {
+  const SumBuffersSize size = ComputeSumBuffersSize(run_on);
+  return (std::uint64_t{size.bytes_per_item} * max_count) + size.fixed_bytes;
+}
+
+std::uint64_t ComputeOrderBufferBytes(RunOn run_on, std::uint64_t max_count) {
+  const OrderBuffersSize size = ComputeOrderBuffersSize(run_on);
+  return (std::uint64_t{size.bytes_per_item} * max_count) + size.fixed_bytes;
+}
+
+// Builds every array in the order of the memory estimate, one Take per entry. The two viscous entries exist only with
+// has_viscous_ingredient. The first failure stops the walk.
+std::expected<void, PressureFailure> BuildArrays(
+    const BufferSizes& sizes,
+    RunOn run_on,
+    const MemoryCounts& counts,
+    EntryWalk& walk,
+    PressureArrays& arrays
+) {
+  std::expected<void, PressureFailure> built = {};
+  // Runs `take_next` while no earlier entry failed.
+  const auto then = [&built](auto take_next) {
+    if (built.has_value()) {
+      built = take_next();
+    }
+  };
+
+  // Entries 1: corner distances, then the one-material copies.
+  then([&] {
+    return walk.TakeBuffer("pressure: corner distance to liquid", arrays.corner_distance_to_liquid);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: corner distance to solid", arrays.corner_distance_to_solid);
+  });
+  then([&] {
+    return walk.TakeBuffers("pressure: one-material corner distance", arrays.one_material_corner_distances);
+  });
+  then([&] {
+    return walk.TakeBuffers("pressure: one-material centre distance", arrays.one_material_centre_distances);
+  });
+
+  // Entries 2: the clipped geometry.
+  then([&] {
+    return walk.TakeBuffer("pressure: cell geometry", arrays.cell_geometry);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: centre distance", arrays.centre_distance);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: distances at curvature points", arrays.curvature_point_distances);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: face piece geometry", arrays.face_piece_geometry);
+  });
+
+  // Entries 3: the viscous scenes' two arrays, in the estimate only with the ingredient.
+  if (sizes.has_viscous_ingredient) {
+    then([&] {
+      return walk.TakeBuffer("pressure: cell eighths", arrays.cell_eighths);
+    });
+    then([&] {
+      return walk.TakeBuffer("pressure: face piece centres", arrays.face_piece_centres);
+    });
+  }
+
+  // Entries 4: material boundaries, equations and connections.
+  then([&] {
+    return walk.TakeBuffer("pressure: material boundaries", arrays.material_boundaries);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: cell equations", arrays.cell_equations);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: equation of cell", arrays.equation_of_cell);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: first equation of block", arrays.first_equation_of_block);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: connections", arrays.connections);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: connection offsets", arrays.connection_offsets);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: connection pairs", arrays.connection_pairs);
+  });
+
+  // Entries 5: the ladder.
+  then([&] {
+    return walk.TakeBuffer("pressure: ladder own weights", arrays.ladder_own_weights);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: ladder connection weights", arrays.ladder_connection_weights);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: ladder member lists", arrays.ladder_member_lists);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: ladder coarse cell of cell", arrays.ladder_coarse_cell_of_cell);
+  });
+
+  // Entries 6: the solve, the blobs, the sums, the air pockets, the free solids and the progress record.
+  then([&] {
+    return walk.TakeBuffer("pressure: direct-solve factors", arrays.direct_solve_factors);
+  });
+  then([&] {
+    return walk.TakeBuffers("pressure: solve vectors", arrays.solve_vectors);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: blob labels", arrays.blob_labels);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: blobs", arrays.blobs);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: block partials", arrays.block_partials);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: first partial of group", arrays.first_partial_of_group);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: group totals", arrays.group_totals);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: air pocket keys", arrays.air_pocket_keys);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: air pocket order", arrays.air_pocket_order);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: free solids: guided inverse mass", arrays.guided_inverse_masses);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: free solids: push sums", arrays.free_solid_push_sums);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: progress record", arrays.progress_record);
+  });
+
+  // Entries 7: the working buffers of base, for one value per cell block and one item per face piece.
+  const WorkingBufferLimit sum_limit = {
+      .max_count = counts.cell_blocks,
+      .byte_count = ComputeSumBufferBytes(run_on, counts.cell_blocks),
+  };
+  const WorkingBufferLimit order_limit = {
+      .max_count = sizes.max_face_pieces,
+      .byte_count = ComputeOrderBufferBytes(run_on, sizes.max_face_pieces),
+  };
+  then([&] {
+    return walk.TakeSumBuffers("pressure: sum buffers", sum_limit, arrays.sum_buffers);
+  });
+  then([&] {
+    return walk.TakeOrderBuffers("pressure: order buffers", order_limit, arrays.order_buffers);
+  });
+  return built;
+}
+
+// The bytes `block` handed out since it handed out `bytes_before`.
+std::uint64_t ComputeBytesHandedOut(const RunMemory& block, std::size_t bytes_before) {
+  return block.handed_out_bytes() - bytes_before;
+}
+
+}  // namespace
+
+PressureBuffers::PressureBuffers(RunOn run_on, std::uint32_t max_cells)
+    : run_on_(run_on), max_cells_(max_cells), arrays_(std::make_unique<PressureArrays>()) {
+}
+
+PressureBuffers::~PressureBuffers() = default;
+
+std::expected<std::unique_ptr<PressureBuffers>, PressureFailure> BuildPressureBuffersFromEstimate(
+    const BufferSizes& sizes,
+    RunOn run_on,
+    RunMemory& run_memory,
+    RunMemory& cpu_run_memory,
+    std::span<const MemoryEstimateEntry> estimate
+) {
+  const MemoryCounts counts = BuildCounts(sizes);
+  const bool one_block_for_both = &run_memory == &cpu_run_memory;
+  const std::size_t run_on_bytes_before = run_memory.handed_out_bytes();
+  const std::size_t cpu_bytes_before = cpu_run_memory.handed_out_bytes();
+
+  // Step 1: one buffer for each entry, in the estimate's order.
+  std::unique_ptr<PressureBuffers> buffers(new PressureBuffers(run_on, sizes.max_cells));
+  const RunBlocks blocks = {.run_on = run_on, .run_memory = run_memory, .cpu_run_memory = cpu_run_memory};
+  EntryWalk walk(estimate, counts, blocks);
+  const std::expected<void, PressureFailure> built = BuildArrays(sizes, run_on, counts, walk, *buffers->arrays_);
+  if (!built.has_value()) {
+    return std::unexpected(built.error());
+  }
+
+  // Step 2: every entry was used, and each block handed out what the estimate says for its `where`. The two sums are
+  // added when one block serves both, as in a CPU run.
+  const std::uint64_t run_on_estimate_bytes = ComputeRunMemoryBytes(estimate, counts, MemoryWhere::kRunOn);
+  const std::uint64_t cpu_estimate_bytes = ComputeRunMemoryBytes(estimate, counts, MemoryWhere::kCpu);
+  bool bytes_match = false;
+  if (one_block_for_both) {
+    const bool sums_fit = run_on_estimate_bytes <= std::numeric_limits<std::uint64_t>::max() - cpu_estimate_bytes;
+    bytes_match = sums_fit
+        && ComputeBytesHandedOut(run_memory, run_on_bytes_before) == run_on_estimate_bytes + cpu_estimate_bytes;
+  } else {
+    bytes_match = ComputeBytesHandedOut(run_memory, run_on_bytes_before) == run_on_estimate_bytes
+        && ComputeBytesHandedOut(cpu_run_memory, cpu_bytes_before) == cpu_estimate_bytes;
+  }
+  if (!walk.is_at_end() || !bytes_match) {
+    return std::unexpected(BuildInternalFault());
+  }
+  return buffers;
+}
+
+std::expected<std::unique_ptr<PressureBuffers>, PressureFailure>
+BuildPressureBuffers(const BufferSizes& sizes, RunOn run_on, RunMemory& run_memory, RunMemory& cpu_run_memory) {
+  // Step 1: the processor, then the three limits that fix the arrays' counts.
+  const std::expected<void, RunOnError> can_run = CheckCanRunOn(run_on);
+  if (!can_run.has_value()) {
+    return std::unexpected(ToPressureFailure(can_run.error()));
+  }
+  // Requires: one processor for the buffers and the block, and CPU memory for the second block.
+  assert(run_on == run_memory.run_on());
+  assert(cpu_run_memory.run_on() == RunOn::kCpu);
+  const std::uint64_t block_count = std::uint64_t{sizes.max_cells} / kCellPlacesInBlock;
+  const bool cells_fill_blocks = std::uint64_t{sizes.max_cells} % kCellPlacesInBlock == 0;
+  const bool face_pieces_fit_blocks = std::uint64_t{sizes.max_face_pieces} == block_count * kFacePiecesInBlock;
+  const bool corners_fit_blocks = std::uint64_t{sizes.max_corners} == block_count * kCornersInBlock;
+  if (!cells_fill_blocks || !face_pieces_fit_blocks || !corners_fit_blocks) {
+    return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
+  }
+
+  // Step 2: the estimate of these limits, then the walk.
+  const std::vector<MemoryEstimateEntry> estimate = BuildPressureMemoryEstimate(sizes, run_on);
+  return BuildPressureBuffersFromEstimate(sizes, run_on, run_memory, cpu_run_memory, estimate);
+}
+
+}  // namespace fluidity::pressure

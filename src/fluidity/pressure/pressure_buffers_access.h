@@ -1,0 +1,145 @@
+// The arrays inside PressureBuffers, for the code of the pressure module only.
+//
+// Purpose: let the stages of the pressure module read and write the arrays of PressureBuffers without making them part
+//   of its public face.
+//
+// Idea: PressureBuffers (pressure/pressure_buffers.h) owns a PressureArrays and shows only its processor and size.
+//   The stages and the tests of the module include this file, call ToPressureArrays and use the arrays by name.
+//   The members follow the entries of the memory estimate in order, one member per entry; an entry with several
+//   copies is a vector of buffers, one per copy.
+//
+// Words:
+//   mark  a number kept beside the arrays that tells a reader whether they were written: 0 means not written
+// Owns:    PressureArrays, ToPressureArrays, BuildPressureBuffersFromEstimate
+// Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), SumBuffers (base/ordered_sums.h), OrderBuffers
+//          (base/stable_order.h), the array types of pressure/geometry_types.h, pressure/pressure_equation_types.h,
+//          pressure/surface_tension.h, pressure/viscosity_geometry.h and pressure/free_solid_guide_math.h
+// Used by: the stages of the pressure module and their tests; private to the module
+// Read:    docs/method-paper/fluidity-method.typ <sec-memory-estimate>
+
+#pragma once
+
+// The guard comes first, so GPU code that includes this file stops at the guard before any library header.
+#include "fluidity/base/cpu_only.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <optional>
+#include <span>
+#include <vector>
+
+#include "fluidity/base/buffer.h"
+#include "fluidity/base/memory_count.h"
+#include "fluidity/base/ordered_sums.h"
+#include "fluidity/base/run_memory.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/base/stable_order.h"
+#include "fluidity/pressure/free_solid_guide_math.h"
+#include "fluidity/pressure/geometry_types.h"
+#include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/surface_tension.h"
+#include "fluidity/pressure/viscosity_geometry.h"
+
+namespace fluidity::pressure {
+
+// The push sums of one free solid: 48 bytes. Their type comes with the free-solid task; until then the bytes are
+// reserved as they are in the memory estimate.
+using FreeSolidPushSum = std::array<std::byte, 48>;
+
+// The progress record of the solve loop: 64 bytes. Its type comes with the status record task of the solve.
+using ProgressRecord = std::array<std::byte, 64>;
+
+// Copies of the solve vectors, as the memory estimate counts them.
+inline constexpr std::size_t kSolveVectorCount = 7;
+
+// Every array of the memory estimate, in the estimate's order. Sizes are those of the estimate at the limits the
+// buffers were built for (BufferSizes), counted per cell place, face place, corner place or as the entry states.
+// Each array comes zeroed. A vector holds one buffer per copy of its entry.
+struct PressureArrays {
+  // Entry group 1: the distance fields at the corners, then one-material copies (max_boundary_materials of each).
+  Buffer<double> corner_distance_to_liquid;  // m, one per corner place.
+  Buffer<double> corner_distance_to_solid;  // m, one per corner place.
+  std::vector<Buffer<double>> one_material_corner_distances;  // m, one per corner place in each copy.
+  std::vector<Buffer<double>> one_material_centre_distances;  // m, one per cell place in each copy.
+
+  // Entry group 2: the clipped geometry.
+  Buffer<CellGeometry> cell_geometry;  // One per cell place.
+  Buffer<double> centre_distance;  // m, one per cell place.
+  Buffer<DistancesAtCurvaturePoints> curvature_point_distances;  // One per cell place.
+  Buffer<FacePieceGeometry> face_piece_geometry;  // One per face place.
+
+  // Entry group 3: only with has_viscous_ingredient, else empty.
+  Buffer<CellEighthGeometry> cell_eighths;  // One per cell place.
+  Buffer<FacePieceCentre> face_piece_centres;  // One per face place.
+
+  // Entry group 4: the equations and their connections.
+  Buffer<MaterialBoundary> material_boundaries;  // One per face place at most.
+  Buffer<CellEquation> cell_equations;  // One per cell place at most.
+  Buffer<std::uint32_t> equation_of_cell;  // One per cell place.
+  Buffer<std::uint32_t> first_equation_of_block;  // One per cell block.
+  Buffer<CellConnection> connections;  // One per face place at most.
+  Buffer<std::uint32_t> connection_offsets;  // max_cells + 1.
+  // Two per connection, 8 bytes each. The type of the pair comes with the equations task.
+  Buffer<std::uint64_t> connection_pairs;
+
+  // Entry group 5: the ladder, rungs 1 and up, all rungs together.
+  Buffer<double> ladder_own_weights;  // 2 * max_cells.
+  Buffer<double> ladder_connection_weights;  // 2 * max_face_pieces.
+  Buffer<std::uint32_t> ladder_member_lists;  // 2 * max_cells.
+  Buffer<std::uint32_t> ladder_coarse_cell_of_cell;  // 2 * max_cells.
+
+  // Entry group 6: the solve, the blobs, the sums, the air pockets and the free solids.
+  Buffer<double> direct_solve_factors;  // max_direct_solve_values, or 32 * max_cells.
+  std::vector<Buffer<double>> solve_vectors;  // kSolveVectorCount copies, one double per cell place.
+  Buffer<std::uint32_t> blob_labels;  // One per cell place.
+  Buffer<PressureBlob> blobs;  // One per cell place at most.
+  Buffer<double> block_partials;  // One per cell place: the grid-wide partials and the per-group partials.
+  Buffer<std::uint32_t> first_partial_of_group;  // max_cells + 1.
+  Buffer<double> group_totals;  // One per cell place.
+  Buffer<std::uint64_t> air_pocket_keys;  // One per cell place.
+  Buffer<std::uint64_t> air_pocket_order;  // One per cell place.
+  Buffer<GuidedInverseMass> guided_inverse_masses;  // max_free_solids.
+  Buffer<FreeSolidPushSum> free_solid_push_sums;  // max_free_solids.
+  Buffer<ProgressRecord> progress_record;  // One.
+
+  // Entry group 7: the working buffers of base, for max_cells / 64 values and max_face_pieces items.
+  std::optional<SumBuffers> sum_buffers;
+  std::optional<OrderBuffers> order_buffers;
+
+  // The validity marks, 0 until a stage writes them. A GeometrySnapshot points at geometry_step_try.
+  std::uint64_t geometry_step_try = 0;  // The step_try of the call that wrote the geometry arrays.
+  std::uint64_t equations_build_number = 0;  // The build that wrote the equations and the ladder.
+};
+
+// The arrays of `buffers`. The reference is valid as long as `buffers` lives.
+inline PressureArrays& ToPressureArrays(PressureBuffers& buffers) {
+  return *buffers.arrays_;
+}
+inline const PressureArrays& ToPressureArrays(const PressureBuffers& buffers) {
+  return *buffers.arrays_;
+}
+
+// The private form of BuildPressureBuffers: walks `estimate` instead of BuildPressureMemoryEstimate(sizes, run_on),
+// so a test can hand it an estimate that disagrees with the builder. It does not check `sizes` or CheckCanRunOn: the
+// public form does both first.
+//
+// Method: takes the next entry, checks its name and bytes_each against the array it builds (kInternalFault when
+// they differ), builds the entry's copies from the block its `where` names with the item count the entry states, and
+// ends by checking that every entry was used and that the bytes each block handed out equal
+// ComputeRunMemoryBytes(estimate, counts of sizes, where) (kInternalFault otherwise). When `run_memory` and
+// `cpu_run_memory` are one object, its bytes equal the two sums added.
+// Fails: kOutOfMemory, kRunOnCallFailed as BuildPressureBuffers; kInternalFault as above.
+std::expected<std::unique_ptr<PressureBuffers>, PressureFailure> BuildPressureBuffersFromEstimate(
+    const BufferSizes& sizes,
+    RunOn run_on,
+    RunMemory& run_memory,
+    RunMemory& cpu_run_memory,
+    std::span<const MemoryEstimateEntry> estimate
+);
+
+}  // namespace fluidity::pressure
