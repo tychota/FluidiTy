@@ -17,3 +17,4 @@ PlateAtX  # decided name of the transfer test scene: the plate at a given x, rea
 PlateAtY  # decided name of the transfer test scene: the plate at a given y, read as a phrase in the tests
 ObliqueFloor  # decided name of the transfer test scene: the flat floor whose normal leans toward +x
 CountBlocksInLargestLayer  # decided name of the pressure test scene (Ruling 19): the most cell blocks with one block z coordinate, read as a phrase in the tests
+DistanceToOpenTopBox  # decided name of the pressure test scene function (plan Task 22): reads as a phrase, the distance to an open-top box, like the Distance of a shape

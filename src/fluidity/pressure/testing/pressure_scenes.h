@@ -14,16 +14,24 @@
 // Words:
 //   layer         the cell blocks that share one block z coordinate
 //   cell eighth   one of the 8 particles of a cell, each at the centre of one eighth of the cell
+//   A scene can also be given by a function of position: BuildSurfaceFromFunction and BuildSolidFromFunction write the
+//   distance to the liquid surface and the solid geometry of the whole grid from a function, and BuildEmptySnapshot
+//   gives a snapshot whose every cell is solid.
 // Owns:    BuildBoxGrid, BuildTwoLevelGrid, BuildTallBoxGrid, CountBlocksInLargestLayer, CellEighthParticles,
-//          BuildCellEighthParticles, PressureBuffersHeld, BuildHeldPressureBuffers, ToFieldWords
+//          BuildCellEighthParticles, PressureBuffersHeld, BuildHeldPressureBuffers, ToFieldWords,
+//          SurfaceDistanceFunction, SolidNormalVelocityFunction, SurfaceArrays, BuildSurfaceFromFunction,
+//          SolidArrays, BuildSolidFromFunction, DistanceToOpenTopBox, SnapshotArrays, BuildEmptySnapshot
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, RunOn, RunMemory, TestGrid, GridFailure, CellCoord,
 //          StaggeredGrid, DomainBox, MaterialParticlesSettings, TestParticles, ParticlesTry, ParticlesFailure,
 //          BufferSizes, PressureBuffers, PressureFailure, CellGeometry, FacePieceGeometry, CellEquation,
 //          CellConnection, PressureBlob, FreeSolidPush, FreeSolidInertia, MaterialBoundary, BlockingMaterialFace,
-//          SealedGasBlob
+//          SealedGasBlob, SurfaceDistances, SolidCoverage (pressure/liquid_surface.h), DistancesAtCurvaturePoints
+//          (pressure/surface_tension.h), GeometrySnapshot (pressure/geometry_snapshot.h), CornerValues, CellValues,
+//          FaceValues (grid/grid_values.h), Axis
 // Implementation uses: BuildTestGrid (grid/testing/grid_support.h), BuildTestParticles, kTestMaxParticleCount
 //          (particles/testing/particles_support.h), BuildPressureBuffers, BuildPressureMemoryEstimate
-//          (pressure/pressure_memory_estimate.h)
+//          (pressure/pressure_memory_estimate.h), ComputeCornerPosition (grid/cell_corners.h), ComputeCellCenter,
+//          ComputeFacePosition (grid/grid_tables.h), ComputeIsCurvatureCell (pressure/distance_to_surface_steps.h)
 // Used by: the tests of the pressure module (the library fluidity_pressure_test_support), never the library itself
 // Read:    docs/method-paper/fluidity-method.typ <sec-liquid-surface>
 
@@ -39,22 +47,27 @@
 #include <span>
 #include <vector>
 
+#include "fluidity/base/axis.h"
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/particles/particles.h"
 #include "fluidity/particles/particles_error.h"
 #include "fluidity/particles/particles_try.h"
 #include "fluidity/particles/testing/particles_support.h"
+#include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/geometry_types.h"
+#include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/surface_tension.h"
 
 namespace fluidity::pressure {
 
@@ -189,5 +202,117 @@ std::vector<std::uint64_t> ToFieldWords(std::span<const Value> values) {
   }
   return words;
 }
+
+// A distance to the liquid surface as a function of position, in m, world, for a test input such as a plane or a
+// sphere. `context` is the pointer the caller gave the builder, passed back unchanged.
+using SurfaceDistanceFunction = double (*)(Vec3 position, const void* context);
+
+// The solid velocity along +axis at a face place, in m/s, as a function of the place's position (m, world, from
+// grid::ComputeFacePosition) and its axis. `context` is passed back unchanged.
+using SolidNormalVelocityFunction = double (*)(Vec3 face_position, Axis axis, const void* context);
+
+// The distance to the surface written for a whole grid, with the memory it lives in. Move-only; the arrays keep their
+// place when it is moved, so a SurfaceDistances from distances() stays valid until the object is destroyed.
+struct SurfaceArrays {
+  std::unique_ptr<RunMemory> run_memory;  // Declared first, so it is destroyed after the arrays that are pieces of it.
+  grid::CornerValues<double> at_corners;  // m, every lattice place (125 per block) of every block of the grid.
+  grid::CellValues<double> at_centers;  // m, every cell place (64 per block) of every block, active or not.
+  // One entry per curvature cell, ascending cell place; empty when surface_tension_max was 0.
+  std::vector<DistancesAtCurvaturePoints> around_surface_cells;
+
+  // The record the stages read, over the arrays above.
+  [[nodiscard]] SurfaceDistances distances() const;
+};
+
+// Writes the distance to the liquid surface of `staggered_grid` from `distance_to_surface`, to compare a stage with an
+// exact value, with no particles.
+//
+// Method: every corner place of every block, from grid::ComputeCornerPosition (the grid's position rule, so every
+//   place of one point holds the same bits), including the places no cell of the block touches and the places of the
+//   border blocks; every cell place of every block at grid::ComputeCellCenter; and, when `surface_tension_max` is above
+//   0, the 18 curvature points of each curvature cell of the rule kLiquidBesideAir of distance_to_surface_steps.h, a
+//   liquid cell (centre distance below 0) that touches air (centre distance at or above 0) or the grid edge across any
+//   part of a side, at the cell's centre plus the offset of ToCurvaturePointOffset times the cell's width. The
+//   function's value is stored as given: it is not capped at 2 cell widths as the particle search caps it.
+// Units: m, world, for positions and distances; N/m for `surface_tension_max`.
+// Order: ascending corner place, ascending cell place; the curvature cells by ascending cell place.
+// Requires: `staggered_grid` is on the CPU. `distance_to_surface` is a function that gives a finite value at every
+//   position it is asked for; `context` is whatever it reads.
+// Fails: kBadInput        `distance_to_surface` is null, `surface_tension_max` is negative or not finite, or the grid
+// is
+//                         on the GPU
+//        (others)         the failure of building the arrays: kOutOfMemory, kRunOnCallFailed
+std::expected<SurfaceArrays, grid::GridFailure> BuildSurfaceFromFunction(
+    const grid::StaggeredGrid& staggered_grid,
+    SurfaceDistanceFunction distance_to_surface,
+    const void* context,
+    double surface_tension_max
+);
+
+// The solid geometry written for a whole grid, with the memory it lives in. Move-only, as SurfaceArrays.
+struct SolidArrays {
+  std::unique_ptr<RunMemory> run_memory;  // Declared first, so it is destroyed after the arrays.
+  grid::CornerValues<double> distance_to_solid;  // m, every lattice place of every block.
+  grid::FaceValues<double> solid_normal_velocity;  // m/s along +axis, every face place (240 per block) of every block.
+
+  // The record the stages read, over the arrays above.
+  [[nodiscard]] SolidCoverage coverage() const;
+};
+
+// Writes the solid distance and the solid velocity of `staggered_grid` from two functions of position.
+//
+// Method: every lattice place of every block, from grid::ComputeCornerPosition, as BuildSurfaceFromFunction writes the
+//   corners; every face place of every block, whatever its kind, at grid::ComputeFacePosition with the place's axis.
+//   A null `normal_velocity` writes 0 at every face place.
+// Units: m, world, for positions and the distance; m/s for the velocity.
+// Requires: `staggered_grid` is on the CPU; the functions give finite values.
+// Fails: kBadInput        `distance_to_solid` is null, or the grid is on the GPU
+//        (others)         the failure of building the arrays: kOutOfMemory, kRunOnCallFailed
+std::expected<SolidArrays, grid::GridFailure> BuildSolidFromFunction(
+    const grid::StaggeredGrid& staggered_grid,
+    SurfaceDistanceFunction distance_to_solid,
+    SolidNormalVelocityFunction normal_velocity,
+    const void* context
+);
+
+// The distance to the walls of an open-top box, as a SurfaceDistanceFunction. `context` is a `const
+// contact::DomainBox*` whose low corner and high corner give the box: the floor is the rectangle at z =
+// low_corner.z, the four side walls rise from it to z = high_corner.z, and the top is open.
+//
+// Method: the Euclidean distance to the nearest of the five rectangles (floor and four walls, each of no thickness):
+//   the point is moved to the nearest point of the rectangle, and the length of the move is the distance.
+// Units: m, world.
+// Example: for the box [0, 1] m on each axis, the centre of the floor and any point of a wall give 0, the centre of the
+//   box gives 0.5 m, and the point {0.5, 0.5, 2} m above the open top gives sqrt(1.25) m, the distance to the rim of
+//   a side wall.
+// Requires: `context` points to a box whose high corner is above its low corner on each axis.
+double DistanceToOpenTopBox(Vec3 position, const void* context);
+
+// A geometry snapshot with the arrays it points at and the mark kept beside them. Move-only; snapshot() points at the
+// members, so it stays valid until the object is destroyed.
+struct SnapshotArrays {
+  std::unique_ptr<RunMemory> run_memory;  // Declared first, so it is destroyed after the arrays.
+  grid::CellValues<CellGeometry> cells;
+  grid::FaceValues<FacePieceGeometry> face_pieces;
+  std::uint64_t arrays_step_try = 0;  // The mark kept beside the arrays.
+  double step_duration = 0;  // s.
+  std::uint64_t step_try = 0;
+  grid::GridVersion grid_version{};
+
+  // The snapshot of the arrays above.
+  [[nodiscard]] GeometrySnapshot snapshot() const;
+};
+
+// Builds the snapshot of a try that found no liquid: every cell is CellContent::kSolid with zero volumes, every face
+// piece is the default FacePieceGeometry (no open area, no liquid), and the kept mark is `step_try`, so a reader
+// accepts it.
+//
+// Units: s, for `step_duration`. The snapshot's step_start_time is 0 s, its surface_tension_step_limit is +infinity and
+//   its viscosity arrays are null.
+// Requires: `staggered_grid` is on the CPU; `step_try` is not 0 (0 means "no valid arrays").
+// Fails: kBadInput        `step_try` is 0, or the grid is on the GPU
+//        (others)         the failure of building the arrays
+std::expected<SnapshotArrays, grid::GridFailure>
+BuildEmptySnapshot(const grid::StaggeredGrid& staggered_grid, double step_duration, std::uint64_t step_try);
 
 }  // namespace fluidity::pressure

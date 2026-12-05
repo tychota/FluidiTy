@@ -8,16 +8,15 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
-#include <numeric>
 #include <optional>
 #include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
-#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/cell_block_range.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
@@ -30,12 +29,10 @@
 #include "fluidity/particles/group_particles_by_block.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles.h"
-#include "fluidity/particles/particles_error.h"
 #include "fluidity/particles/particles_try.h"
 #include "fluidity/particles/testing/particles_support.h"
 #include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
-#include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/testing/corner_places_reference.h"
 #include "fluidity/pressure/testing/curvature_cells_reference.h"
@@ -119,7 +116,10 @@ struct GridScene {
 
 // Builds random grid `grid_index` with 8 particles of material 0 in each cell whose centre is below `z_limit`; null
 // when a build fails.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a grid number and a height in m; the names say which is which and the types convert only by value.
 std::unique_ptr<GridScene> BuildGridScene(std::size_t grid_index, double z_limit) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
   const grid::RandomGridsWithCheckers& random_grids = grid::FindRandomGridsWithCheckers();
   const grid::StaggeredGrid& whole = random_grids.grids.at(grid_index).grid;
   const std::vector<particles::MaterialParticlesSettings> materials = BuildTwoLiquids();
@@ -242,6 +242,9 @@ void CheckCurvatureCells(GridScene& scene, std::size_t grid_index, Counts& count
 
 // Checks that a call over a range gives, for the cells of the range, the same centre distances and curvature cells as a
 // call over every block.
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this check compares every range of a grid in
+// loops.
 void CheckRangeAgainstWholeGrid(GridScene& scene, std::size_t grid_index) {
   const std::array<std::uint8_t, 2> mask = {1, 0};
   const std::uint32_t block_count = scene.whole->counts().cell_blocks;
@@ -280,6 +283,7 @@ void CheckRangeAgainstWholeGrid(GridScene& scene, std::size_t grid_index) {
   }
   EXPECT_EQ(next, ranged->around_surface_cells.size()) << "grid " << grid_index;
 }
+// NOLINTEND(readability-function-cognitive-complexity)
 
 // Checks every lattice place against Task 19's check, on a grid where every cell holds particles, with the scan capped
 // at the cap of the smallest cells at the point, so no two places of one point differ.
@@ -336,6 +340,8 @@ BuildParticleListInOrder(const GridScene& scene, std::span<const std::size_t> or
   return listed;
 }
 
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this test compares every place of three fills.
 TEST(DistanceToSurfaceOnRandomGrids, ParticleOrderPermuted_SameFields) {
   // The particles of a random grid added in the order of the grouping, in the reverse order and in a stride order, are
   // grouped into the same blocks with another order inside each block: the corners, the centres and the curvature
@@ -344,10 +350,13 @@ TEST(DistanceToSurfaceOnRandomGrids, ParticleOrderPermuted_SameFields) {
   const std::unique_ptr<GridScene> scene = BuildGridScene(kGridIndex, kPlaneZLimit);
   ASSERT_NE(scene, nullptr);
   const std::size_t particle_count = ReadMaterialZero(*scene).particle_count;
-  std::vector<std::size_t> in_order(particle_count);
-  std::iota(in_order.begin(), in_order.end(), std::size_t{0});
+  std::vector<std::size_t> in_order;
+  in_order.reserve(particle_count);
+  for (std::size_t particle = 0; particle < particle_count; ++particle) {
+    in_order.push_back(particle);
+  }
   std::vector<std::size_t> reversed(in_order);
-  std::reverse(reversed.begin(), reversed.end());
+  std::ranges::reverse(reversed);
   constexpr std::size_t kStride = 7919;  // A prime: it divides no particle count of the grid, so it permutes.
   ASSERT_NE(particle_count % kStride, 0U);
   std::vector<std::size_t> strided(particle_count);
@@ -411,6 +420,7 @@ TEST(DistanceToSurfaceOnRandomGrids, ParticleOrderPermuted_SameFields) {
   }
   EXPECT_GT(first_records.size(), 0U);
 }
+// NOLINTEND(readability-function-cognitive-complexity)
 
 TEST(DistanceToSurfaceOnRandomGrids, EveryLatticePlace_FollowsTask19) {
   // The first 3 random grids of at most 50 blocks, with particles in every cell: every place of every block, matched

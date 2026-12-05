@@ -14,8 +14,10 @@
 #include <utility>
 #include <vector>
 
+#include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
+#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/cell_corners.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
@@ -25,7 +27,6 @@
 #include "fluidity/particles/group_particles_by_block.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles.h"
-#include "fluidity/particles/particles_error.h"
 #include "fluidity/particles/particles_try.h"
 #include "fluidity/particles/testing/particles_support.h"
 #include "fluidity/pressure/distance_to_surface_steps.h"
@@ -46,6 +47,8 @@ constexpr double kQuarterWidthRadius = 0.25;  // Radius of the unit scenes, in c
 constexpr double kHalfWidthRadius = 0.5;  // The default radius, in cell widths.
 constexpr double kWaterSurfaceTension = 0.0728;  // N/m.
 constexpr std::uint32_t kBoxBlockCount = 8;  // 8 x 8 x 8 cells, 4 x 4 x 4 per block.
+constexpr std::size_t kBoxCornerPlaceCount = std::size_t{kBoxBlockCount} * 125U;  // 125 lattice places per block.
+constexpr std::size_t kBoxCellPlaceCount = std::size_t{kBoxBlockCount} * 64U;  // 64 cell places per block.
 constexpr std::uint64_t kMarkBefore = 7;  // A geometry mark that a call may leave or set to 0.
 
 // The limits of buffers for `block_count` cell blocks, with two one-material fields.
@@ -62,6 +65,7 @@ BufferSizes BuildSizesForBlocks(std::uint32_t block_count) {
 
 std::vector<particles::MaterialParticlesSettings> BuildLiquids(std::size_t count) {
   std::vector<particles::MaterialParticlesSettings> materials;
+  materials.reserve(count);
   for (std::size_t material = 0; material < count; ++material) {
     materials.push_back({
         .material_id = material + 1,
@@ -151,13 +155,19 @@ std::unique_ptr<Scene> BuildSceneFromParticles(
       particles::AddParticles(*particles_try, 0, arrays.ToNewParticles(), particles::AddReason::kFromSource);
   EXPECT_TRUE(added.has_value());
   EXPECT_TRUE(particles::GroupParticlesByBlock(*particles_try, test_grid.grid).has_value());
-  return std::make_unique<Scene>(
-      Scene{std::move(test_grid), std::move(owner), std::move(*particles_try), std::move(*held)}
-  );
+  return std::make_unique<Scene>(Scene{
+      .test_grid = std::move(test_grid),
+      .owner = std::move(owner),
+      .particles_try = std::move(*particles_try),
+      .held = std::move(*held),
+  });
 }
 
 // The box of 8 x 8 x 8 cells of 0.05 m with one particle at the centre of each cell whose centre is below `z_limit`.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a height in m and a material count; the names say which is which and the types convert only by value.
 std::unique_ptr<Scene> BuildBoxScene(double z_limit, std::size_t material_count) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
   auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = 8, .y = 8, .z = 8});
   EXPECT_TRUE(test_grid.has_value());
   if (!test_grid.has_value()) {
@@ -264,12 +274,14 @@ std::unique_ptr<Scene> BuildOneParticleScene(Vec3 position) {
   if (!test_grid.has_value()) {
     return nullptr;
   }
-  const std::array<particles::TestParticle, 1> listed = {{{
-      .position = position,
-      .size_level = particles::ParticleSizeLevel{0},
-      .mass = 1.0,
-      .rest_volume = 1e-3,
-  }}};
+  const std::array<particles::TestParticle, 1> listed = {
+      particles::TestParticle{
+          .position = position,
+          .size_level = particles::ParticleSizeLevel{0},
+          .mass = 1.0,
+          .rest_volume = 1e-3,
+      },
+  };
   return BuildSceneFromParticles(std::move(*test_grid), listed, 1, BuildSizesForBlocks(kBoxBlockCount));
 }
 
@@ -307,6 +319,8 @@ TEST(ComputeDistanceToSurface, OneParticle_IsDistanceMinusRadius) {
   CheckAgainstScan(scene->test_grid.grid, fields, *distances, kQuarterWidthRadius);
 }
 
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this test checks many places in loops.
 TEST(ComputeDistanceToSurface, FarFromParticles_IsCappedAtTwoWidths) {
   const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 1);  // 8 particles in each of the 256 cells below 0.2 m.
   ASSERT_NE(scene, nullptr);
@@ -318,7 +332,7 @@ TEST(ComputeDistanceToSurface, FarFromParticles_IsCappedAtTwoWidths) {
   const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
   // The top plane z = 0.4 m is 0.2125 m above the highest particle centre: 0.2 m from its ball, above the cap.
   std::size_t top_count = 0;
-  for (std::uint32_t place = 0; place < kBoxBlockCount * 125U; ++place) {
+  for (std::uint32_t place = 0; place < kBoxCornerPlaceCount; ++place) {
     if (std::abs(grid::ComputeCornerPosition(tables, {.value = place}).z - 0.4) < 1e-12) {
       EXPECT_EQ(distances->at_corners->data()[place], kDistanceCap) << "corner place " << place;
       ++top_count;
@@ -330,7 +344,10 @@ TEST(ComputeDistanceToSurface, FarFromParticles_IsCappedAtTwoWidths) {
   ASSERT_NE(inside_place, grid::kNoIndex);
   EXPECT_LT(distances->at_corners->data()[inside_place], kDistanceCap);
 }
+// NOLINTEND(readability-function-cognitive-complexity)
 
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this test checks many places in loops.
 TEST(ComputeDistanceToSurface, UncountedMaterial_IsNotRead) {
   const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 2);  // The particles are material 0's.
   ASSERT_NE(scene, nullptr);
@@ -340,11 +357,11 @@ TEST(ComputeDistanceToSurface, UncountedMaterial_IsNotRead) {
   const auto without = ComputeDistanceToSurface(BuildInputs(*scene, only_material_one, 0.5), *scene->held.buffers);
 
   ASSERT_TRUE(without.has_value());
-  const std::size_t corner_count = kBoxBlockCount * 125U;
+  const std::size_t corner_count = kBoxCornerPlaceCount;
   for (std::size_t place = 0; place < corner_count; ++place) {
     ASSERT_EQ(without->at_corners->data()[place], kDistanceCap) << "corner place " << place;
   }
-  for (std::size_t place = 0; place < kBoxBlockCount * 64U; ++place) {
+  for (std::size_t place = 0; place < kBoxCellPlaceCount; ++place) {
     ASSERT_EQ(without->at_centers->data()[place], kDistanceCap) << "cell place " << place;
   }
   const auto with = ComputeDistanceToSurface(BuildInputs(*scene, only_material_zero, 0.5), *scene->held.buffers);
@@ -354,13 +371,16 @@ TEST(ComputeDistanceToSurface, UncountedMaterial_IsNotRead) {
   ASSERT_NE(inside_place, grid::kNoIndex);
   EXPECT_LT(with->at_corners->data()[inside_place], kDistanceCap);
 }
+// NOLINTEND(readability-function-cognitive-complexity)
 
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this test checks many places in loops.
 TEST(ComputeDistanceToSurface, OneMaterialField_LeavesAllLiquidsFieldUntouched) {
   const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 2);
   ASSERT_NE(scene, nullptr);
   const std::array<std::uint8_t, 2> both = {1, 1};
-  const std::size_t corner_count = kBoxBlockCount * 125U;
-  const std::size_t cell_count = kBoxBlockCount * 64U;
+  const std::size_t corner_count = kBoxCornerPlaceCount;
+  const std::size_t cell_count = kBoxCellPlaceCount;
   const PressureArrays& arrays = ToPressureArrays(*scene->held.buffers);
   const auto all_liquids = ComputeDistanceToSurface(BuildInputs(*scene, both, 0.5), *scene->held.buffers);
   ASSERT_TRUE(all_liquids.has_value());
@@ -393,11 +413,12 @@ TEST(ComputeDistanceToSurface, OneMaterialField_LeavesAllLiquidsFieldUntouched) 
   one_material.material_index = 0;
   const auto first_only = ComputeDistanceToSurface(one_material, *scene->held.buffers);
   ASSERT_TRUE(first_only.has_value());
-  EXPECT_EQ(first_only->at_corners, &arrays.one_material_corner_distances[0]);
+  EXPECT_EQ(first_only->at_corners, arrays.one_material_corner_distances.data());
   for (std::size_t place = 0; place < corner_count; ++place) {
     ASSERT_EQ(first_only->at_corners->data()[place], corners_before[place]) << "corner place " << place;
   }
 }
+// NOLINTEND(readability-function-cognitive-complexity)
 
 TEST(ComputeDistanceToSurface, MoreMaterialFieldsThanBuffers_IsBadInput) {
   const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 3);
@@ -440,6 +461,8 @@ TEST(ComputeDistanceToSurface, SurfaceTensionZero_HasNoCurvaturePoints) {
   EXPECT_EQ(with_tension->around_surface_cells.size(), 184U);
 }
 
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this test checks many places in loops.
 TEST(ComputeDistanceToSurface, CurvatureCells_AreAscendingWithTheirPointDistances) {
   const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 1);
   ASSERT_NE(scene, nullptr);
@@ -471,6 +494,7 @@ TEST(ComputeDistanceToSurface, CurvatureCells_AreAscendingWithTheirPointDistance
     }
   }
 }
+// NOLINTEND(readability-function-cognitive-complexity)
 
 TEST(ComputeDistanceToSurface, RadiusInWidthsNotPositive_IsBadInput) {
   const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 1);
@@ -605,6 +629,8 @@ TEST(CheckCallIsOnCpu, AnyGpu_IsRunOnCallFailed) {
   }
 }
 
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this test checks many places in loops.
 TEST(ComputeDistanceToSurface, AllZeroMask_IsNoLiquid) {
   const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 2);
   ASSERT_NE(scene, nullptr);
@@ -615,15 +641,18 @@ TEST(ComputeDistanceToSurface, AllZeroMask_IsNoLiquid) {
   const auto distances = ComputeDistanceToSurface(inputs, *scene->held.buffers);
 
   ASSERT_TRUE(distances.has_value());
-  for (std::size_t place = 0; place < kBoxBlockCount * 125U; ++place) {
+  for (std::size_t place = 0; place < kBoxCornerPlaceCount; ++place) {
     ASSERT_EQ(distances->at_corners->data()[place], kDistanceCap);
   }
-  for (std::size_t place = 0; place < kBoxBlockCount * 64U; ++place) {
+  for (std::size_t place = 0; place < kBoxCellPlaceCount; ++place) {
     ASSERT_EQ(distances->at_centers->data()[place], kDistanceCap);
   }
   EXPECT_TRUE(distances->around_surface_cells.empty());
 }
+// NOLINTEND(readability-function-cognitive-complexity)
 
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this test checks many places in loops.
 TEST(ComputeDistanceToSurface, RangeOfOneBlock_FillsEveryCornerAndTheCentresOfThatBlock) {
   const std::unique_ptr<Scene> scene = BuildOneParticleScene({.x = 0.2, .y = 0.2, .z = 0.2});
   ASSERT_NE(scene, nullptr);
@@ -642,13 +671,13 @@ TEST(ComputeDistanceToSurface, RangeOfOneBlock_FillsEveryCornerAndTheCentresOfTh
   const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
   const particles::ParticleFields fields = ReadMaterialZero(scene->particles_try, scene->test_grid.grid);
   // Every lattice place of the grid is a function of position, so every one of the 8 blocks is written.
-  for (std::uint32_t place = 0; place < kBoxBlockCount * 125U; ++place) {
+  for (std::uint32_t place = 0; place < kBoxCornerPlaceCount; ++place) {
     const Vec3 position = grid::ComputeCornerPosition(tables, {.value = place});
     const double expected = ComputeDistanceByScan(fields, tables.frame, kQuarterWidthRadius, position, kDistanceCap);
     EXPECT_NEAR(distances->at_corners->data()[place], expected, kTolerance) << "corner place " << place;
   }
   // The centres are written for the places of block 3 only.
-  for (std::uint32_t place = 0; place < kBoxBlockCount * 64U; ++place) {
+  for (std::uint32_t place = 0; place < kBoxCellPlaceCount; ++place) {
     const bool is_in_range = place / 64U == 3;
     if (is_in_range) {
       const Vec3 position = grid::ComputeCellCenter(tables, {.value = place});
@@ -659,6 +688,7 @@ TEST(ComputeDistanceToSurface, RangeOfOneBlock_FillsEveryCornerAndTheCentresOfTh
     }
   }
 }
+// NOLINTEND(readability-function-cognitive-complexity)
 
 TEST(ComputeDistanceToSurface, RadiusOverflow_IsNotFinite) {
   // Cells of 2 m: a radius of 1e308 widths is 2e308 m, which is infinity.
@@ -704,6 +734,8 @@ TEST(ComputeDistanceToSurface, GeometryMark_IsZeroAfterTheAllLiquidsFieldAndOneM
   EXPECT_EQ(ToGeometryMark(*scene), 0U);
 }
 
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this test checks many places in loops.
 TEST(ComputeDistanceToSurface, ParticlesSizedToTheirCell_NoAirInsideCoarseCells) {
   // 3 x 3 x 3 coarse cells of 0.1 m, the centre one split into 8 cells of 0.05 m; 8 particles in each cell, of its
   // size.
@@ -751,7 +783,10 @@ TEST(ComputeDistanceToSurface, ParticlesSizedToTheirCell_NoAirInsideCoarseCells)
   EXPECT_NEAR(distances->at_corners->data()[origin_place], (std::sqrt(3.0) * 0.025) - 0.05, kTolerance);
   EXPECT_LT(distances->at_corners->data()[origin_place], -0.006);
 }
+// NOLINTEND(readability-function-cognitive-complexity)
 
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this test checks many places in loops.
 TEST(ComputeDistanceToSurface, PointHeldByTwoBlocks_HoldsOneValueAtEveryPlace) {
   // The two-level grid of the coarse-cell test, with one particle at {0.025, 0.025, 0.025} m. The point {0.1, 0.1, 0.2}
   // m is a lattice point of the coarse block (0.1 m cells) and of the fine block (0.05 m cells), which stores it. It is
@@ -764,12 +799,14 @@ TEST(ComputeDistanceToSurface, PointHeldByTwoBlocks_HoldsOneValueAtEveryPlace) {
   auto test_grid = BuildTwoLevelGrid(RunOn::kCpu, {}, 0.05, {.x = 3, .y = 3, .z = 3}, split_box);
   ASSERT_TRUE(test_grid.has_value());
   const std::uint32_t block_count = test_grid->grid.counts().cell_blocks;
-  const std::array<particles::TestParticle, 1> listed = {{{
-      .position = {.x = 0.025, .y = 0.025, .z = 0.025},
-      .size_level = particles::ParticleSizeLevel{0},
-      .mass = 1.0,
-      .rest_volume = 1e-3,
-  }}};
+  const std::array<particles::TestParticle, 1> listed = {
+      particles::TestParticle{
+          .position = {.x = 0.025, .y = 0.025, .z = 0.025},
+          .size_level = particles::ParticleSizeLevel{0},
+          .mass = 1.0,
+          .rest_volume = 1e-3,
+      },
+  };
   const std::unique_ptr<Scene> scene =
       BuildSceneFromParticles(std::move(*test_grid), listed, 1, BuildSizesForBlocks(block_count));
   ASSERT_NE(scene, nullptr);
@@ -801,6 +838,7 @@ TEST(ComputeDistanceToSurface, PointHeldByTwoBlocks_HoldsOneValueAtEveryPlace) {
   ASSERT_NE(coarse_place, grid::kNoIndex);
   EXPECT_EQ(distances->at_corners->data()[coarse_place], 0.1);
 }
+// NOLINTEND(readability-function-cognitive-complexity)
 
 // The active cell place whose centre is within 1e-12 m of `point`; kNoIndex when none.
 std::uint32_t FindCellPlaceAt(const grid::GridTables& tables, Vec3 point) {
@@ -833,6 +871,8 @@ bool ComputeIsInDesignNeighbourhood(const grid::GridTables& tables, std::uint32_
   return is_in;
 }
 
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this test checks many places in loops.
 TEST(ComputeDistanceToSurface, ParticleBeyondTheDesignNeighbourhood_IsStillFound) {
   // The design reads the particles of the 27 same-size-level blocks, the bigger block and the smaller blocks of the
   // point's block. This grid is a counterexample: 8 x 4 x 4 coarse cells of 0.1 m make two coarse blocks side by side,
@@ -849,6 +889,7 @@ TEST(ComputeDistanceToSurface, ParticleBeyondTheDesignNeighbourhood_IsStillFound
   ASSERT_TRUE(test_grid.has_value());
   const std::uint32_t block_count = test_grid->grid.counts().cell_blocks;
   std::vector<particles::TestParticle> listed;
+  listed.reserve(8);
   for (std::uint32_t eighth = 0; eighth < 8; ++eighth) {
     listed.push_back({
         .position =
@@ -881,6 +922,7 @@ TEST(ComputeDistanceToSurface, ParticleBeyondTheDesignNeighbourhood_IsStillFound
   ASSERT_TRUE(distances.has_value());
   EXPECT_NEAR(distances->at_centers->data()[fine_place], 0.0, kTolerance);
 }
+// NOLINTEND(readability-function-cognitive-complexity)
 
 // A call over the box grid's tables and one hand-made particle in block 0, for the steps. The arrays live in the test.
 struct HandMadeCall {
@@ -916,9 +958,9 @@ TEST(DistanceToSurfaceSteps, PrivateForm_PositionOutsideGrid_IsInternalFault) {
   BuildHandMadeCall(test_grid->grid, made);
 
   // The first place of a ninth block: a block the grid of 8 does not have.
-  EXPECT_EQ(ComputeCornerDistanceAt(made.call, kBoxBlockCount * 125U).error, PressureError::kInternalFault);
-  EXPECT_EQ(ComputeCentreDistanceAt(made.call, kBoxBlockCount * 64U).error, PressureError::kInternalFault);
-  EXPECT_EQ(ComputeCurvaturePointDistanceAt(made.call, kBoxBlockCount * 64U, 0).error, PressureError::kInternalFault);
+  EXPECT_EQ(ComputeCornerDistanceAt(made.call, kBoxCornerPlaceCount).error, PressureError::kInternalFault);
+  EXPECT_EQ(ComputeCentreDistanceAt(made.call, kBoxCellPlaceCount).error, PressureError::kInternalFault);
+  EXPECT_EQ(ComputeCurvaturePointDistanceAt(made.call, kBoxCellPlaceCount, 0).error, PressureError::kInternalFault);
 }
 
 TEST(DistanceToSurfaceSteps, ParticleSizeLevelPastTheLimit_IsBadInput) {

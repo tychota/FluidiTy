@@ -5,26 +5,41 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <memory>
+#include <optional>
 #include <span>
+#include <string>
+#include <utility>
 #include <vector>
 
+#include "fluidity/base/axis.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
+#include "fluidity/grid/cell_block_range.h"
 #include "fluidity/grid/grid_error.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_piece.h"
+#include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/staggered_grid.h"
+#include "fluidity/grid/testing/grid_piece_support.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles.h"
 #include "fluidity/particles/particles_error.h"
 #include "fluidity/particles/particles_try.h"
+#include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/geometry_types.h"
+#include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/surface_tension.h"
+#include "fluidity/pressure/testing/corner_places_reference.h"
 
 namespace fluidity::pressure {
 namespace {
@@ -295,6 +310,293 @@ TEST(ToFieldWords, PressureFailure_ListsEveryField) {
   EXPECT_EQ(words[0], static_cast<std::uint64_t>(PressureError::kBadInput));
   EXPECT_EQ(words[1], 5U);
   EXPECT_EQ(words[2], 9U);
+}
+
+constexpr double kPlaneHeight = 0.23;  // m, world: the plane z = 0.23.
+
+// The distance to the plane z = 0.23, in m: positive above it, negative below it.
+double ComputeDistanceToPlane(Vec3 position, const void* /*context*/) {
+  return position.z - kPlaneHeight;
+}
+
+bool ComputeIsSameBits(double first, double second) {
+  return std::bit_cast<std::uint64_t>(first) == std::bit_cast<std::uint64_t>(second);
+}
+
+// 4 x 4 x 4 big cells of 0.2 m from the origin, whose centre cell {1,1,1} is split in 8 cells of 0.1 m: block 0 is the
+// size-level-0 block of 63 big cells and block 1 the size-level-1 block of the 8 small cells.
+std::expected<grid::TestGrid, grid::GridFailure> BuildSplitCenterGrid() {
+  const contact::DomainBox split_box = {
+      .low_corner = {.x = 0.2, .y = 0.2, .z = 0.2},
+      .high_corner = {.x = 0.4, .y = 0.4, .z = 0.4},
+  };
+  return BuildTwoLevelGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, 0.1, {.x = 4, .y = 4, .z = 4}, split_box);
+}
+
+// A piece with the memory it lives in, declared first so that it is destroyed last. Never moved.
+struct HeldPiece {
+  HeldPiece() = default;
+  HeldPiece(const HeldPiece&) = delete;
+  HeldPiece& operator=(const HeldPiece&) = delete;
+  HeldPiece(HeldPiece&&) = delete;
+  HeldPiece& operator=(HeldPiece&&) = delete;
+  ~HeldPiece() = default;
+
+  std::optional<grid::PieceBuffersRoom> room;
+  std::optional<grid::GridPiece> piece;
+};
+
+// The piece of every block of `whole`, which has no border blocks.
+std::unique_ptr<HeldPiece> BuildPieceOfEveryBlock(const grid::StaggeredGrid& whole) {
+  auto held = std::make_unique<HeldPiece>();
+  const grid::CellBlockRange range = whole.all_blocks();
+  const std::expected<grid::RangeWithBorder, grid::GridFailure> range_with_border =
+      grid::BuildRangeWithBorder(whole, range);
+  EXPECT_TRUE(range_with_border.has_value());
+  if (!range_with_border.has_value()) {
+    return held;
+  }
+  std::optional<grid::PieceBuffersRoom> room = grid::BuildPieceBuffersRoom(whole.counts().cell_blocks);
+  EXPECT_TRUE(room.has_value());
+  if (!room.has_value()) {
+    return held;
+  }
+  held->room.emplace(std::move(*room));
+  std::expected<grid::GridPiece, grid::GridFailure> built =
+      grid::BuildGridPiece(whole, range, range_with_border->border_blocks, held->room->buffers);
+  EXPECT_TRUE(built.has_value());
+  if (built.has_value()) {
+    held->piece.emplace(std::move(*built));
+  }
+  return held;
+}
+
+// The number of cell places among the first `place_count` whose stored distance is not the plane's at the cell centre.
+std::size_t ComputeCountOfCentresOffThePlane(
+    const SurfaceDistances& distances,
+    const grid::GridTables& tables,
+    std::size_t place_count
+) {
+  std::size_t off_count = 0;
+  for (std::size_t place = 0; place < place_count; ++place) {
+    const Vec3 centre = grid::ComputeCellCenter(tables, grid::CellPlaceIndex{static_cast<std::uint32_t>(place)});
+    const double expected_distance = ComputeDistanceToPlane(centre, nullptr);
+    off_count += ComputeIsSameBits(distances.at_centers->data()[place], expected_distance) ? 0U : 1U;
+  }
+  return off_count;
+}
+
+TEST(BuildSurfaceFromFunction, PlaneAtCorners_IsExact) {
+  const std::expected<grid::TestGrid, grid::GridFailure> built = BuildSplitCenterGrid();
+  ASSERT_TRUE(built.has_value());
+  const std::expected<SurfaceArrays, grid::GridFailure> surface =
+      BuildSurfaceFromFunction(built->grid, ComputeDistanceToPlane, nullptr, 0.0);
+  ASSERT_TRUE(surface.has_value());
+  const SurfaceDistances distances = surface->distances();
+  ASSERT_NE(distances.at_corners, nullptr);
+  ASSERT_NE(distances.at_centers, nullptr);
+  EXPECT_EQ(distances.block_count, 2U);
+  EXPECT_EQ(distances.grid_version.value, built->grid.version().value);
+  EXPECT_TRUE(distances.around_surface_cells.empty());
+  // Corner {0.2, 0.2, 0.4} m is lattice point (2, 2, 4) of block 1: 0.4 - 0.23 m, to the bit.
+  const std::size_t place_of_point = 237;  // 125 + ((4 * 5) + 2) * 5 + 2.
+  EXPECT_TRUE(ComputeIsSameBits(distances.at_corners->data()[place_of_point], 0.4 - kPlaneHeight));
+  // Cell place 0 is the big cell {0,0,0}, centre {0.1, 0.1, 0.1} m.
+  EXPECT_TRUE(ComputeIsSameBits(distances.at_centers->data()[0], 0.1 - kPlaneHeight));
+  const grid::GridTables tables = built->grid.tables(RunOn::kCpu);
+  EXPECT_EQ(ComputeCountOfCentresOffThePlane(distances, tables, std::size_t{2} * grid::kCellPlacesPerBlock), 0U);
+}
+
+TEST(BuildSurfaceFromFunction, EveryLatticePlaceWritten) {
+  const std::expected<grid::TestGrid, grid::GridFailure> built = BuildSplitCenterGrid();
+  ASSERT_TRUE(built.has_value());
+  const std::expected<SurfaceArrays, grid::GridFailure> surface =
+      BuildSurfaceFromFunction(built->grid, ComputeDistanceToPlane, nullptr, 0.0);
+  ASSERT_TRUE(surface.has_value());
+  const std::unique_ptr<HeldPiece> held = BuildPieceOfEveryBlock(built->grid);
+  ASSERT_TRUE(held->piece.has_value());
+  const std::vector<double> expected = BuildExpectedCornerValues(built->grid, [](Vec3 position) {
+    return ComputeDistanceToPlane(position, nullptr);
+  });
+  const SurfaceDistances distances = surface->distances();
+  const std::span<const double> actual(distances.at_corners->data(), expected.size());
+  const std::optional<std::string> difference = FindFirstCornerDifference(expected, actual, *held->piece, built->grid);
+  EXPECT_FALSE(difference.has_value()) << difference.value_or("");
+}
+
+// The number of entries that are out of order with the one before, below the plane in no cell, or that hold a distance
+// other than the plane's at its curvature point, for cells `cell_width` wide.
+std::size_t ComputeCountOfWrongCurvatureEntries(
+    std::span<const DistancesAtCurvaturePoints> entries,
+    const grid::GridTables& tables,
+    double cell_width
+) {
+  std::size_t wrong_count = 0;
+  for (std::size_t entry_number = 0; entry_number < entries.size(); ++entry_number) {
+    const DistancesAtCurvaturePoints& entry = entries[entry_number];
+    const bool is_in_order = entry_number == 0 || entries[entry_number - 1].cell_index.value < entry.cell_index.value;
+    const Vec3 centre = grid::ComputeCellCenter(tables, entry.cell_index);
+    bool is_every_point_right = true;
+    for (int point = 0; point < kCurvaturePointCount; ++point) {
+      const grid::CellCoord offset = ToCurvaturePointOffset(point);
+      const double expected_distance = (centre.z + (static_cast<double>(offset.z) * cell_width)) - kPlaneHeight;
+      is_every_point_right = is_every_point_right && ComputeIsSameBits(entry.distance[point], expected_distance);
+    }
+    const bool is_liquid = centre.z < kPlaneHeight;
+    wrong_count += is_in_order && is_liquid && is_every_point_right ? 0U : 1U;
+  }
+  return wrong_count;
+}
+
+TEST(BuildSurfaceFromFunction, SurfaceTension_GivesPointsToLiquidCellsBesideAir) {
+  // 8 x 8 x 8 cells of 0.25 m with the low corner at z = -0.97 m, so the cell centres are at z = -0.845 + 0.25 k m.
+  const std::expected<grid::TestGrid, grid::GridFailure> built =
+      BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = -0.97}, 0.25, {.x = 8, .y = 8, .z = 8});
+  ASSERT_TRUE(built.has_value());
+  const std::expected<SurfaceArrays, grid::GridFailure> surface =
+      BuildSurfaceFromFunction(built->grid, ComputeDistanceToPlane, nullptr, 0.07);
+  ASSERT_TRUE(surface.has_value());
+  const SurfaceDistances distances = surface->distances();
+  // The centres of layers k = 0..4 are below the plane (0.155 m for k = 4), those of k = 5..7 above it. Layers 0 and 4
+  // hold 64 curvature cells each (the grid's bottom edge, air above); layers 1..3 hold the 28 cells of the sides.
+  EXPECT_EQ(distances.around_surface_cells.size(), 64U + 64U + (3U * 28U));
+  const grid::GridTables tables = built->grid.tables(RunOn::kCpu);
+  EXPECT_EQ(ComputeCountOfWrongCurvatureEntries(distances.around_surface_cells, tables, 0.25), 0U);
+}
+
+TEST(BuildSurfaceFromFunction, NoDistanceFunction_FailsWithBadInput) {
+  const std::expected<grid::TestGrid, grid::GridFailure> built = BuildSplitCenterGrid();
+  ASSERT_TRUE(built.has_value());
+  const std::expected<SurfaceArrays, grid::GridFailure> surface =
+      BuildSurfaceFromFunction(built->grid, nullptr, nullptr, 0.0);
+  ASSERT_FALSE(surface.has_value());
+  EXPECT_EQ(surface.error().error, grid::GridError::kBadInput);
+}
+
+TEST(OpenTopBox, WallsAreZero) {
+  const contact::DomainBox box = {
+      .low_corner = {.x = 0.0, .y = 0.0, .z = 0.0},
+      .high_corner = {.x = 1.0, .y = 1.0, .z = 1.0},
+  };
+  EXPECT_EQ(DistanceToOpenTopBox({.x = 0.5, .y = 0.5, .z = 0.0}, &box), 0.0);
+  EXPECT_EQ(DistanceToOpenTopBox({.x = 0.0, .y = 0.5, .z = 0.5}, &box), 0.0);
+  EXPECT_EQ(DistanceToOpenTopBox({.x = 1.0, .y = 0.25, .z = 1.0}, &box), 0.0);
+  EXPECT_EQ(DistanceToOpenTopBox({.x = 0.5, .y = 0.5, .z = 0.5}, &box), 0.5);
+  EXPECT_EQ(DistanceToOpenTopBox({.x = -1.0, .y = 0.5, .z = 0.5}, &box), 1.0);
+  // Above the open top: the nearest wall is the rim of a side wall, 0.5 m across and 1 m up.
+  EXPECT_DOUBLE_EQ(DistanceToOpenTopBox({.x = 0.5, .y = 0.5, .z = 2.0}, &box), std::sqrt(1.25));
+}
+
+double ComputeNormalVelocityOfFacePlace(Vec3 face_position, Axis axis, const void* /*context*/) {
+  return face_position.x + (2.0 * face_position.y) + (4.0 * face_position.z) + static_cast<double>(axis);
+}
+
+// The number of the first `place_count` face places whose stored velocity is not the function's at the place.
+std::size_t ComputeCountOfFacePlacesOffTheFunction(
+    const SolidCoverage& coverage,
+    const grid::GridTables& tables,
+    std::size_t place_count
+) {
+  std::size_t off_count = 0;
+  for (std::size_t place = 0; place < place_count; ++place) {
+    const grid::FacePlaceIndex face{static_cast<std::uint32_t>(place)};
+    const double expected_velocity =
+        ComputeNormalVelocityOfFacePlace(grid::ComputeFacePosition(tables, face), grid::ToAxis(face), nullptr);
+    off_count += ComputeIsSameBits(coverage.solid_normal_velocity->data()[place], expected_velocity) ? 0U : 1U;
+  }
+  return off_count;
+}
+
+// The first corner place of the solid distance of `solid` that differs from DistanceToOpenTopBox of `box`, as text;
+// empty when every lattice place of every block agrees. A failure to build the piece is a failure of the calling test.
+std::optional<std::string> FindFirstSolidCornerDifference(
+    const grid::StaggeredGrid& whole,
+    const SolidCoverage& coverage,
+    const contact::DomainBox& box
+) {
+  const std::unique_ptr<HeldPiece> held = BuildPieceOfEveryBlock(whole);
+  if (!held->piece.has_value()) {
+    return "no piece";
+  }
+  const std::vector<double> expected = BuildExpectedCornerValues(whole, [&box](Vec3 position) {
+    return DistanceToOpenTopBox(position, &box);
+  });
+  const std::span<const double> actual(coverage.distance_to_solid->data(), expected.size());
+  return FindFirstCornerDifference(expected, actual, *held->piece, whole);
+}
+
+TEST(BuildSolidFromFunction, EveryPlaceWritten) {
+  const std::expected<grid::TestGrid, grid::GridFailure> built = BuildSplitCenterGrid();
+  ASSERT_TRUE(built.has_value());
+  const contact::DomainBox box = {
+      .low_corner = {.x = 0.05, .y = 0.05, .z = 0.05},
+      .high_corner = {.x = 0.75, .y = 0.75, .z = 0.75},
+  };
+  const std::expected<SolidArrays, grid::GridFailure> solid =
+      BuildSolidFromFunction(built->grid, DistanceToOpenTopBox, ComputeNormalVelocityOfFacePlace, &box);
+  ASSERT_TRUE(solid.has_value());
+  const SolidCoverage coverage = solid->coverage();
+  ASSERT_NE(coverage.distance_to_solid, nullptr);
+  ASSERT_NE(coverage.solid_normal_velocity, nullptr);
+  const std::optional<std::string> difference = FindFirstSolidCornerDifference(built->grid, coverage, box);
+  EXPECT_FALSE(difference.has_value()) << difference.value_or("");
+  EXPECT_EQ(coverage.distance_to_solid->block_count(), 2U);
+  EXPECT_EQ(coverage.solid_normal_velocity->block_count(), 2U);
+  const grid::GridTables tables = built->grid.tables(RunOn::kCpu);
+  EXPECT_EQ(ComputeCountOfFacePlacesOffTheFunction(coverage, tables, std::size_t{2} * grid::kFacePlacesPerBlock), 0U);
+}
+
+TEST(BuildSolidFromFunction, NoVelocityFunction_GivesZeroEverywhere) {
+  const std::expected<grid::TestGrid, grid::GridFailure> built = BuildSplitCenterGrid();
+  ASSERT_TRUE(built.has_value());
+  const std::expected<SolidArrays, grid::GridFailure> solid =
+      BuildSolidFromFunction(built->grid, ComputeDistanceToPlane, nullptr, nullptr);
+  ASSERT_TRUE(solid.has_value());
+  const SolidCoverage coverage = solid->coverage();
+  for (std::uint32_t face = 0; face < 2 * grid::kFacePlacesPerBlock; ++face) {
+    EXPECT_EQ(coverage.solid_normal_velocity->data()[face], 0.0);
+  }
+}
+
+// The number of the first `place_count` cell places of `snapshot` that are not solid, plus the face places that have
+// open area.
+std::size_t ComputeCountOfPlacesThatAreNotClosed(const GeometrySnapshot& snapshot, std::size_t block_count) {
+  std::size_t open_count = 0;
+  for (std::size_t place = 0; place < block_count * grid::kCellPlacesPerBlock; ++place) {
+    open_count += snapshot.cells->data()[place].content == CellContent::kSolid ? 0U : 1U;
+  }
+  for (std::size_t place = 0; place < block_count * grid::kFacePlacesPerBlock; ++place) {
+    open_count += snapshot.face_pieces->data()[place].open_area == 0.0 ? 0U : 1U;
+  }
+  return open_count;
+}
+
+TEST(BuildEmptySnapshot, EveryCellIsSolid) {
+  const std::expected<grid::TestGrid, grid::GridFailure> built = BuildSplitCenterGrid();
+  ASSERT_TRUE(built.has_value());
+  const std::expected<SnapshotArrays, grid::GridFailure> arrays = BuildEmptySnapshot(built->grid, 0.01, 7);
+  ASSERT_TRUE(arrays.has_value());
+  const GeometrySnapshot snapshot = arrays->snapshot();
+  EXPECT_EQ(snapshot.step_try, 7U);
+  ASSERT_NE(snapshot.arrays_step_try, nullptr);
+  EXPECT_EQ(*snapshot.arrays_step_try, 7U);
+  EXPECT_EQ(snapshot.step_duration, 0.01);
+  EXPECT_EQ(snapshot.grid_version.value, built->grid.version().value);
+  EXPECT_EQ(snapshot.lengthened_distance_count, 0U);
+  EXPECT_TRUE(std::isinf(snapshot.surface_tension_step_limit));
+  EXPECT_EQ(snapshot.cell_eighths, nullptr);
+  EXPECT_EQ(snapshot.face_piece_centres, nullptr);
+  ASSERT_NE(snapshot.cells, nullptr);
+  ASSERT_NE(snapshot.face_pieces, nullptr);
+  EXPECT_EQ(ComputeCountOfPlacesThatAreNotClosed(snapshot, 2), 0U);
+}
+
+TEST(BuildEmptySnapshot, StepTryZero_FailsWithBadInput) {
+  const std::expected<grid::TestGrid, grid::GridFailure> built = BuildSplitCenterGrid();
+  ASSERT_TRUE(built.has_value());
+  const std::expected<SnapshotArrays, grid::GridFailure> arrays = BuildEmptySnapshot(built->grid, 0.01, 0);
+  ASSERT_FALSE(arrays.has_value());
+  EXPECT_EQ(arrays.error().error, grid::GridError::kBadInput);
 }
 
 }  // namespace

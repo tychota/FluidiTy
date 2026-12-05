@@ -11,6 +11,7 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/scalar_math.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/particles/group_particles_by_block.h"
 #include "fluidity/particles/particle_fields.h"
@@ -34,7 +35,10 @@ std::unexpected<PressureFailure> BuildFailure(PressureError error, double magnit
 
 // For this file only: the failure of a failing item. A corner place has no field of its own in PressureFailure, so pass
 // 1 reports it as magnitude; passes 2 and 3 report the cell place as cell_index.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a pass number and a place index; the names say which is which, and both are integers by design.
 std::unexpected<PressureFailure> BuildItemFailure(PressureError error, std::uint32_t pass, std::uint64_t place) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
   if (pass == kPassCorners) {
     return BuildFailure(error, static_cast<double>(place));
   }

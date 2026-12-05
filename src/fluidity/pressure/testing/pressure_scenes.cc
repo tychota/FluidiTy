@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <map>
 #include <memory>
 #include <span>
@@ -20,9 +22,11 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
+#include "fluidity/grid/cell_corners.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/particles/add_particles.h"
@@ -33,12 +37,16 @@
 #include "fluidity/particles/particles_error.h"
 #include "fluidity/particles/particles_try.h"
 #include "fluidity/particles/testing/particles_support.h"
+#include "fluidity/pressure/distance_to_surface_steps.h"
 #include "fluidity/pressure/failure_mapping.h"
+#include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/geometry_types.h"
+#include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_memory_estimate.h"
+#include "fluidity/pressure/surface_tension.h"
 
 namespace fluidity::pressure {
 namespace {
@@ -498,6 +506,277 @@ std::vector<std::uint64_t> ToFieldWords(const SealedGasBlob& value) {
       ToWord(value.pressure_above_atmosphere),
       ToWord(value.heat_volume_rate),
       ToWord(value.boundary_volume_rate),
+  };
+}
+
+namespace {
+
+// The bytes one array takes in a block of run memory: `room` blocks of `places_per_block` values of `value_bytes`
+// bytes, rounded up to a piece.
+std::size_t ComputePieceBytes(std::uint32_t room, std::size_t places_per_block, std::size_t value_bytes) {
+  return ComputeRunMemoryPieceBytes(std::size_t{room} * places_per_block * value_bytes);
+}
+
+// The room in blocks that grid values built for `staggered_grid` have: its blocks, and at least 1.
+std::uint32_t ComputeRoomOfGrid(const grid::StaggeredGrid& staggered_grid) {
+  return std::max<std::uint32_t>(staggered_grid.counts().cell_blocks, 1);
+}
+
+// Reserves one CPU block of `byte_count` bytes, as a failure of the grid's kind when it cannot.
+std::expected<std::unique_ptr<RunMemory>, grid::GridFailure> BuildCpuRunMemory(std::size_t byte_count) {
+  std::expected<RunMemory, BufferError> block = BuildRunMemory(RunOn::kCpu, byte_count);
+  if (!block.has_value()) {
+    return std::unexpected(grid::GridFailure{.error = grid::GridError::kOutOfMemory, .magnitude = byte_count});
+  }
+  return std::make_unique<RunMemory>(std::move(*block));
+}
+
+// Checks what every builder of this section needs of its grid: it is on the CPU, where the arrays are written.
+std::expected<void, grid::GridFailure> CheckGridIsOnCpu(const grid::StaggeredGrid& staggered_grid) {
+  if (staggered_grid.run_on() != RunOn::kCpu) {
+    return std::unexpected(grid::GridFailure{.error = grid::GridError::kBadInput});
+  }
+  return {};
+}
+
+// Distance in m from `position` to the box [low_corner, high_corner]; the box may have no extent on one axis.
+double ComputeDistanceToBox(Vec3 position, Vec3 low_corner, Vec3 high_corner) {
+  const Vec3 nearest = {
+      .x = std::clamp(position.x, low_corner.x, high_corner.x),
+      .y = std::clamp(position.y, low_corner.y, high_corner.y),
+      .z = std::clamp(position.z, low_corner.z, high_corner.z),
+  };
+  return math::Length(position - nearest);
+}
+
+}  // namespace
+
+SurfaceDistances SurfaceArrays::distances() const {
+  return {
+      .at_corners = &at_corners.buffer(),
+      .at_centers = &at_centers.buffer(),
+      .around_surface_cells = std::span<const DistancesAtCurvaturePoints>(around_surface_cells),
+      .grid_version = at_corners.grid_version(),
+      .block_count = at_corners.block_count(),
+  };
+}
+
+std::expected<SurfaceArrays, grid::GridFailure> BuildSurfaceFromFunction(
+    const grid::StaggeredGrid& staggered_grid,
+    SurfaceDistanceFunction distance_to_surface,
+    const void* context,
+    double surface_tension_max
+) {
+  const bool is_tension_valid = std::isfinite(surface_tension_max) && surface_tension_max >= 0.0;
+  if (distance_to_surface == nullptr || !is_tension_valid) {
+    return std::unexpected(grid::GridFailure{.error = grid::GridError::kBadInput});
+  }
+  if (const std::expected<void, grid::GridFailure> on_cpu = CheckGridIsOnCpu(staggered_grid); !on_cpu.has_value()) {
+    return std::unexpected(on_cpu.error());
+  }
+
+  // Step 1: the arrays, in one block of memory that holds both pieces.
+  const std::uint32_t room = ComputeRoomOfGrid(staggered_grid);
+  const std::size_t byte_count = ComputePieceBytes(room, grid::kCornerPlacesPerBlock, sizeof(double))
+      + ComputePieceBytes(room, grid::kCellPlacesPerBlock, sizeof(double));
+  std::expected<std::unique_ptr<RunMemory>, grid::GridFailure> run_memory = BuildCpuRunMemory(byte_count);
+  if (!run_memory.has_value()) {
+    return std::unexpected(run_memory.error());
+  }
+  std::expected<grid::CornerValues<double>, grid::GridFailure> at_corners =
+      grid::BuildCornerValues<double>(staggered_grid, **run_memory);
+  if (!at_corners.has_value()) {
+    return std::unexpected(at_corners.error());
+  }
+  std::expected<grid::CellValues<double>, grid::GridFailure> at_centers =
+      grid::BuildCellValues<double>(staggered_grid, **run_memory);
+  if (!at_centers.has_value()) {
+    return std::unexpected(at_centers.error());
+  }
+
+  // Step 2: every lattice place and every cell place, from the grid's own position rules.
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  const std::size_t corner_place_count = std::size_t{tables.block_count} * grid::kCornerPlacesPerBlock;
+  for (std::size_t place = 0; place < corner_place_count; ++place) {
+    const Vec3 position =
+        grid::ComputeCornerPosition(tables, grid::CornerPlaceIndex{static_cast<std::uint32_t>(place)});
+    at_corners->data()[place] = distance_to_surface(position, context);
+  }
+  const std::size_t cell_place_count = std::size_t{tables.block_count} * grid::kCellPlacesPerBlock;
+  for (std::size_t place = 0; place < cell_place_count; ++place) {
+    const Vec3 centre = grid::ComputeCellCenter(tables, grid::CellPlaceIndex{static_cast<std::uint32_t>(place)});
+    at_centers->data()[place] = distance_to_surface(centre, context);
+  }
+
+  SurfaceArrays arrays{
+      .run_memory = std::move(*run_memory),
+      .at_corners = std::move(*at_corners),
+      .at_centers = std::move(*at_centers),
+      .around_surface_cells = {},
+  };
+  if (!(surface_tension_max > 0.0)) {
+    return arrays;
+  }
+
+  // Step 3: the curvature cells, by the rule of distance_to_surface_steps.h over the whole grid as the range, and the
+  // 18 points of each. The range is the whole grid, so the rule reads only centre distances written in step 2.
+  DistanceToSurfaceCall call;
+  call.tables = tables;
+  call.blocks = staggered_grid.all_blocks();
+  call.curvature_rule = CurvatureRule::kLiquidBesideAir;
+  call.centre_distance = arrays.at_centers.data();
+  for (std::size_t place = 0; place < cell_place_count; ++place) {
+    const CurvatureCellResult is_curvature = ComputeIsCurvatureCell(call, place);
+    if (is_curvature.error != PressureError::kNone) {
+      return std::unexpected(grid::GridFailure{.error = grid::GridError::kInternalFault});
+    }
+    if (!is_curvature.is_curvature_cell) {
+      continue;
+    }
+    const grid::CellPlaceIndex cell{static_cast<std::uint32_t>(place)};
+    const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+    const double cell_width =
+        grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
+    DistancesAtCurvaturePoints entry{.cell_index = cell, .distance = {}};
+    for (int point = 0; point < kCurvaturePointCount; ++point) {
+      const grid::CellCoord offset = ToCurvaturePointOffset(point);
+      const Vec3 point_position = {
+          .x = centre.x + (static_cast<double>(offset.x) * cell_width),
+          .y = centre.y + (static_cast<double>(offset.y) * cell_width),
+          .z = centre.z + (static_cast<double>(offset.z) * cell_width),
+      };
+      entry.distance[point] = distance_to_surface(point_position, context);
+    }
+    arrays.around_surface_cells.push_back(entry);
+  }
+  return arrays;
+}
+
+SolidCoverage SolidArrays::coverage() const {
+  return {.distance_to_solid = &distance_to_solid, .solid_normal_velocity = &solid_normal_velocity};
+}
+
+std::expected<SolidArrays, grid::GridFailure> BuildSolidFromFunction(
+    const grid::StaggeredGrid& staggered_grid,
+    SurfaceDistanceFunction distance_to_solid,
+    SolidNormalVelocityFunction normal_velocity,
+    const void* context
+) {
+  if (distance_to_solid == nullptr) {
+    return std::unexpected(grid::GridFailure{.error = grid::GridError::kBadInput});
+  }
+  if (const std::expected<void, grid::GridFailure> on_cpu = CheckGridIsOnCpu(staggered_grid); !on_cpu.has_value()) {
+    return std::unexpected(on_cpu.error());
+  }
+  const std::uint32_t room = ComputeRoomOfGrid(staggered_grid);
+  const std::size_t byte_count = ComputePieceBytes(room, grid::kCornerPlacesPerBlock, sizeof(double))
+      + ComputePieceBytes(room, grid::kFacePlacesPerBlock, sizeof(double));
+  std::expected<std::unique_ptr<RunMemory>, grid::GridFailure> run_memory = BuildCpuRunMemory(byte_count);
+  if (!run_memory.has_value()) {
+    return std::unexpected(run_memory.error());
+  }
+  std::expected<grid::CornerValues<double>, grid::GridFailure> at_corners =
+      grid::BuildCornerValues<double>(staggered_grid, **run_memory);
+  if (!at_corners.has_value()) {
+    return std::unexpected(at_corners.error());
+  }
+  std::expected<grid::FaceValues<double>, grid::GridFailure> at_faces =
+      grid::BuildFaceValues<double>(staggered_grid, **run_memory);
+  if (!at_faces.has_value()) {
+    return std::unexpected(at_faces.error());
+  }
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  const std::size_t corner_place_count = std::size_t{tables.block_count} * grid::kCornerPlacesPerBlock;
+  for (std::size_t place = 0; place < corner_place_count; ++place) {
+    const Vec3 position =
+        grid::ComputeCornerPosition(tables, grid::CornerPlaceIndex{static_cast<std::uint32_t>(place)});
+    at_corners->data()[place] = distance_to_solid(position, context);
+  }
+  const std::size_t face_place_count = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    if (normal_velocity == nullptr) {
+      at_faces->data()[place] = 0.0;
+      continue;
+    }
+    const grid::FacePlaceIndex face{static_cast<std::uint32_t>(place)};
+    at_faces->data()[place] = normal_velocity(grid::ComputeFacePosition(tables, face), grid::ToAxis(face), context);
+  }
+  return SolidArrays{
+      .run_memory = std::move(*run_memory),
+      .distance_to_solid = std::move(*at_corners),
+      .solid_normal_velocity = std::move(*at_faces),
+  };
+}
+
+double DistanceToOpenTopBox(Vec3 position, const void* context) {
+  const contact::DomainBox& box = *static_cast<const contact::DomainBox*>(context);
+  const Vec3 low = box.low_corner;
+  const Vec3 high = box.high_corner;
+  const double to_floor = ComputeDistanceToBox(position, low, {.x = high.x, .y = high.y, .z = low.z});
+  const double to_low_x_side = ComputeDistanceToBox(position, low, {.x = low.x, .y = high.y, .z = high.z});
+  const double to_high_x_side = ComputeDistanceToBox(position, {.x = high.x, .y = low.y, .z = low.z}, high);
+  const double to_low_y_side = ComputeDistanceToBox(position, low, {.x = high.x, .y = low.y, .z = high.z});
+  const double to_high_y_side = ComputeDistanceToBox(position, {.x = low.x, .y = high.y, .z = low.z}, high);
+  return std::min({to_floor, to_low_x_side, to_high_x_side, to_low_y_side, to_high_y_side});
+}
+
+GeometrySnapshot SnapshotArrays::snapshot() const {
+  return {
+      .cells = &cells,
+      .face_pieces = &face_pieces,
+      .step_start_time = 0.0,
+      .step_duration = step_duration,
+      .grid_version = grid_version,
+      .lengthened_distance_count = 0,
+      .surface_tension_step_limit = std::numeric_limits<double>::infinity(),
+      .cell_eighths = nullptr,
+      .face_piece_centres = nullptr,
+      .step_try = step_try,
+      .arrays_step_try = &arrays_step_try,
+  };
+}
+
+std::expected<SnapshotArrays, grid::GridFailure>
+BuildEmptySnapshot(const grid::StaggeredGrid& staggered_grid, double step_duration, std::uint64_t step_try) {
+  if (step_try == 0) {
+    return std::unexpected(grid::GridFailure{.error = grid::GridError::kBadInput});
+  }
+  if (const std::expected<void, grid::GridFailure> on_cpu = CheckGridIsOnCpu(staggered_grid); !on_cpu.has_value()) {
+    return std::unexpected(on_cpu.error());
+  }
+  const std::uint32_t room = ComputeRoomOfGrid(staggered_grid);
+  const std::size_t byte_count = ComputePieceBytes(room, grid::kCellPlacesPerBlock, sizeof(CellGeometry))
+      + ComputePieceBytes(room, grid::kFacePlacesPerBlock, sizeof(FacePieceGeometry));
+  std::expected<std::unique_ptr<RunMemory>, grid::GridFailure> run_memory = BuildCpuRunMemory(byte_count);
+  if (!run_memory.has_value()) {
+    return std::unexpected(run_memory.error());
+  }
+  std::expected<grid::CellValues<CellGeometry>, grid::GridFailure> cells =
+      grid::BuildCellValues<CellGeometry>(staggered_grid, **run_memory);
+  if (!cells.has_value()) {
+    return std::unexpected(cells.error());
+  }
+  std::expected<grid::FaceValues<FacePieceGeometry>, grid::GridFailure> face_pieces =
+      grid::BuildFaceValues<FacePieceGeometry>(staggered_grid, **run_memory);
+  if (!face_pieces.has_value()) {
+    return std::unexpected(face_pieces.error());
+  }
+  const std::size_t cell_place_count = std::size_t{staggered_grid.counts().cell_blocks} * grid::kCellPlacesPerBlock;
+  for (std::size_t place = 0; place < cell_place_count; ++place) {
+    cells->data()[place] = CellGeometry{.content = CellContent::kSolid};
+  }
+  const std::size_t face_place_count = std::size_t{staggered_grid.counts().cell_blocks} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    face_pieces->data()[place] = FacePieceGeometry{.open_area = 0.0};
+  }
+  return SnapshotArrays{
+      .run_memory = std::move(*run_memory),
+      .cells = std::move(*cells),
+      .face_pieces = std::move(*face_pieces),
+      .arrays_step_try = step_try,
+      .step_duration = step_duration,
+      .step_try = step_try,
+      .grid_version = staggered_grid.version(),
   };
 }
 
