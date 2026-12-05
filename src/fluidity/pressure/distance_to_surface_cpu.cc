@@ -3,11 +3,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
 
 #include "fluidity/base/buffer.h"
+#include "fluidity/base/check_can_run_on.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/scalar_math.h"
 #include "fluidity/grid/grid_ids.h"
@@ -25,6 +27,13 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/surface_tension.h"
 
+#if defined(FLUIDITY_HAS_GPU)
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/base/stable_order.h"
+#include "fluidity/pressure/distance_to_surface_gpu.h"
+#include "fluidity/pressure/pressure_status_record.h"
+#endif
+
 namespace fluidity::pressure {
 namespace {
 
@@ -33,16 +42,13 @@ std::unexpected<PressureFailure> BuildFailure(PressureError error, double magnit
   return std::unexpected(PressureFailure{.error = error, .magnitude = magnitude});
 }
 
-// For this file only: the failure of a failing item. A corner place has no field of its own in PressureFailure, so pass
-// 1 reports it as magnitude; passes 2 and 3 report the cell place as cell_index.
+// For this file only: the failure of a failing item, as ToDistanceItemFailure gives it: a corner place has no field of
+// its own in PressureFailure, so pass 1 reports it as magnitude; passes 2 and 3 report the cell place as cell_index.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 // clang-tidy: a pass number and a place index; the names say which is which, and both are integers by design.
 std::unexpected<PressureFailure> BuildItemFailure(PressureError error, std::uint32_t pass, std::uint64_t place) {
   // NOLINTEND(bugprone-easily-swappable-parameters)
-  if (pass == kPassCorners) {
-    return BuildFailure(error, static_cast<double>(place));
-  }
-  return std::unexpected(PressureFailure{.error = error, .cell_index = {.value = static_cast<std::uint32_t>(place)}});
+  return std::unexpected(ToDistanceItemFailure(error, pass, place));
 }
 
 // For this file only: step 1. Checks the mask: one entry for each material, each 0 or 1. Returns the counted materials.
@@ -136,7 +142,8 @@ std::vector<std::uint8_t> BuildReadMask(const SurfaceDistanceInputs& inputs) {
   return is_read;
 }
 
-// For this file only: step 5, the arrays of each read material over every block of the grid, on the CPU.
+// For this file only: step 5, the arrays of each read material over every block of the grid, on the processor of the
+// grid and the buffers.
 std::expected<ReadParticles, PressureFailure> ReadMaterialArrays(
     const SurfaceDistanceInputs& inputs,
     const PressureBuffers& buffers,
@@ -155,10 +162,10 @@ std::expected<ReadParticles, PressureFailure> ReadMaterialArrays(
     if (!fields.has_value()) {
       return std::unexpected(ToPressureFailure(fields.error()));
     }
-    if (const std::expected<void, PressureFailure> on_cpu =
-            CheckCallIsOnCpu(inputs.grid->run_on(), buffers.run_on(), fields->run_on);
-        !on_cpu.has_value()) {
-      return std::unexpected(on_cpu.error());
+    if (const std::expected<void, PressureFailure> on_one_processor =
+            CheckCallIsOnOneProcessor(inputs.grid->run_on(), buffers.run_on(), fields->run_on);
+        !on_one_processor.has_value()) {
+      return std::unexpected(on_one_processor.error());
     }
     read.fields[material] = *fields;
   }
@@ -184,25 +191,15 @@ std::expected<void, PressureFailure> CheckParticleSizeLevels(const ReadParticles
   return {};
 }
 
-// For this file only: the largest radius of any read particle, in m: the radius of a particle of size level 0, the
-// widest cell, so it needs no scan and is the same bound on every processor. 0 when no particle is read, so a call
-// with no liquid gives the cap whatever the radius. The walk stays exact; it prunes less only when no particle of size
-// level 0 exists.
-double ComputeLargestParticleRadius(
-    const SurfaceDistanceInputs& inputs,
-    const ReadParticles& read,
-    const grid::GridFrame& frame
-) {
-  std::size_t read_particle_count = 0;
+// For this file only: the particles of every read material.
+std::uint64_t ComputeReadParticleCount(const ReadParticles& read) {
+  std::uint64_t read_particle_count = 0;
   for (std::size_t material = 0; material < read.fields.size(); ++material) {
     if (read.is_read[material] != 0) {
       read_particle_count += read.fields[material].particle_count;
     }
   }
-  if (read_particle_count == 0) {
-    return 0;
-  }
-  return inputs.particle_radius_in_cell_widths * grid::ComputeCellWidth(frame, grid::SizeLevel{0});
+  return read_particle_count;
 }
 
 // For this file only: the rule that chooses the curvature cells: none without surface tension, else the liquid cells
@@ -302,14 +299,358 @@ ApplyCurvaturePass(const DistanceToSurfaceCall& call, Buffer<DistancesAtCurvatur
   return record_count;
 }
 
+// For this file only: steps 6 to 8 on the CPU. Returns how many curvature records were written.
+std::expected<std::size_t, PressureFailure> ApplyPassesOnCpu(
+    const DistanceToSurfaceCall& call,
+    CurvatureRule curvature_rule,
+    Buffer<DistancesAtCurvaturePoints>& records
+) {
+  // Step 6.
+  if (const std::expected<void, PressureFailure> corners = ApplyCornerPass(call); !corners.has_value()) {
+    return std::unexpected(corners.error());
+  }
+  // Step 7.
+  if (const std::expected<void, PressureFailure> centres = ApplyCentrePass(call); !centres.has_value()) {
+    return std::unexpected(centres.error());
+  }
+  // Step 8.
+  if (curvature_rule == CurvatureRule::kNone) {
+    return std::size_t{0};
+  }
+  return ApplyCurvaturePass(call, records);
+}
+
+#if defined(FLUIDITY_HAS_GPU)
+// What a call keeps on the GPU besides the grid, the particles and the buffers: its own copies of the arrays of the
+// read materials, which the passes index by material, and the state.
+struct GpuCallMemory {
+  Buffer<particles::ParticleFields> fields;  // One entry for each material, as ReadParticles::fields.
+  Buffer<std::uint8_t> is_read;  // One byte for each material, as ReadParticles::is_read.
+  Buffer<DistanceGpuState> state;  // One entry: the status record and the failure.
+  std::vector<std::uint64_t> particle_count_of_material;  // On the CPU: the particles of each read material, else 0.
+};
+
+// For this file only: the failure of a GPU call that did not end as kDone.
+PressureFailure ToGpuFailure(RunOnCallStatus status) {
+  return ToPressureFailure(ToBufferError(status), kDistanceToSurfaceGpuStateBytes);
+}
+
+// For this file only: the failure of a buffer call, with `bytes` the bytes asked.
+std::unexpected<PressureFailure> BuildBufferFailure(BufferError error, std::uint64_t bytes) {
+  return std::unexpected(ToPressureFailure(error, bytes));
+}
+
+// For this file only: builds the GPU memory of a call: copies the arrays of the read materials to the GPU. The count of
+// materials is at least 1 for the buffers, which hold no memory when empty.
+std::expected<GpuCallMemory, PressureFailure> BuildGpuCallMemory(const ReadParticles& read) {
+  const std::size_t material_count = read.fields.size();
+  const std::size_t entry_count = material_count == 0 ? 1 : material_count;
+  GpuCallMemory memory;
+  auto fields = BuildBuffer<particles::ParticleFields>(RunOn::kGpu, entry_count);
+  if (!fields.has_value()) {
+    return BuildBufferFailure(fields.error(), entry_count * sizeof(particles::ParticleFields));
+  }
+  auto is_read = BuildBuffer<std::uint8_t>(RunOn::kGpu, entry_count);
+  if (!is_read.has_value()) {
+    return BuildBufferFailure(is_read.error(), entry_count);
+  }
+  auto state = BuildBuffer<DistanceGpuState>(RunOn::kGpu, 1);
+  if (!state.has_value()) {
+    return BuildBufferFailure(state.error(), kDistanceToSurfaceGpuStateBytes);
+  }
+  memory.fields = std::move(*fields);
+  memory.is_read = std::move(*is_read);
+  memory.state = std::move(*state);
+  if (material_count != 0) {
+    const std::expected<void, BufferError> fields_written =
+        WriteBuffer<particles::ParticleFields>(read.fields, memory.fields, 0);
+    const std::expected<void, BufferError> flags_written = WriteBuffer<std::uint8_t>(read.is_read, memory.is_read, 0);
+    if (!fields_written.has_value()) {
+      return BuildBufferFailure(fields_written.error(), entry_count * sizeof(particles::ParticleFields));
+    }
+    if (!flags_written.has_value()) {
+      return BuildBufferFailure(flags_written.error(), entry_count);
+    }
+  }
+  memory.particle_count_of_material.resize(material_count);
+  for (std::size_t material = 0; material < material_count; ++material) {
+    const bool is_read_material = read.is_read[material] != 0;
+    memory.particle_count_of_material[material] = is_read_material ? read.fields[material].particle_count : 0;
+  }
+  return memory;
+}
+
+// For this file only: reads the state of the call from the GPU. The copy waits for the GPU, so it also reports an error
+// of the work before it.
+std::expected<DistanceGpuState, PressureFailure> ReadGpuState(const Buffer<DistanceGpuState>& state) {
+  DistanceGpuState on_cpu;
+  const std::expected<void, BufferError> read = ReadBuffer<DistanceGpuState>(state, std::span(&on_cpu, 1));
+  if (!read.has_value()) {
+    return BuildBufferFailure(read.error(), kDistanceToSurfaceGpuStateBytes);
+  }
+  return on_cpu;
+}
+
+// For this file only: the failure the state holds, or success when the status record holds none. `write_failure` is
+// called with the smallest key and starts the launch that lets the thread of that key write its failure to the state.
+// A key that no thread holds leaves the fault the state started with; the key kInternalFaultFailureKey is the fault.
+template <typename WriteFailure>
+std::expected<void, PressureFailure>
+ReportFailureOfState(const Buffer<DistanceGpuState>& state, WriteFailure write_failure) {
+  const std::expected<DistanceGpuState, PressureFailure> found = ReadGpuState(state);
+  if (!found.has_value()) {
+    return std::unexpected(found.error());
+  }
+  const std::uint64_t failure_key = found->status.failure_key;
+  if (failure_key == kNoFailureKey) {
+    return {};
+  }
+  if (failure_key == kInternalFaultFailureKey) {
+    return BuildFailure(PressureError::kInternalFault);
+  }
+  if (const RunOnCallStatus started = write_failure(failure_key); started != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(started));
+  }
+  const std::expected<DistanceGpuState, PressureFailure> written = ReadGpuState(state);
+  if (!written.has_value()) {
+    return std::unexpected(written.error());
+  }
+  return std::unexpected(written->failure);
+}
+
+// For this file only: step 5 on the GPU, the last check: the key of the first read particle (material, then particle)
+// whose size level is not below grid::kMaxSizeLevels, found by an atomic minimum, and its size level value as
+// magnitude.
+std::expected<void, PressureFailure> CheckParticleSizeLevelsOnGpu(GpuCallMemory& memory) {
+  if (const RunOnCallStatus reset = ResetDistanceStateOnGpu(memory.state.data()); reset != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(reset));
+  }
+  if (const RunOnCallStatus offered =
+          OfferBadParticleSizeLevelsOnGpu(memory.fields.data(), memory.particle_count_of_material, memory.state.data());
+      offered != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(offered));
+  }
+  return ReportFailureOfState(memory.state, [&](std::uint64_t failure_key) {
+    return WriteBadParticleSizeLevelFailureOnGpu(
+        memory.fields.data(),
+        memory.particle_count_of_material,
+        failure_key,
+        memory.state.data()
+    );
+  });
+}
+
+// For this file only: reads item `index` of a GPU buffer of 32-bit values.
+std::expected<std::uint32_t, PressureFailure> ReadGpuValue(const Buffer<std::uint32_t>& values, std::size_t index) {
+  std::uint32_t on_cpu = 0;
+  const std::expected<void, BufferError> read = ReadBuffer<std::uint32_t>(values, index, std::span(&on_cpu, 1));
+  if (!read.has_value()) {
+    return BuildBufferFailure(read.error(), sizeof(std::uint32_t));
+  }
+  return on_cpu;
+}
+
+// For this file only: the curvature cells of pass 3 on the GPU. The choice writes the destination of each cell of the
+// range, the grouping by destination lists the curvature cells first in ascending place, and one thread for each
+// point of each curvature cell writes the record. Returns how many records it wrote. A cell whose choice failed is not
+// a curvature cell here, so its points are not computed, as on the CPU, which stops at the choice; its key is in the
+// status record, and so is the key of any failing point.
+std::expected<std::size_t, PressureFailure> ApplyCurvaturePassOnGpu(
+    const DistanceToSurfaceCall& call,
+    GpuCallMemory& memory,
+    Buffer<DistancesAtCurvaturePoints>& records,
+    OrderBuffers& order_buffers
+) {
+  const std::size_t cell_count =
+      std::size_t{call.blocks.block_count} * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
+  if (cell_count == 0) {
+    return std::size_t{0};
+  }
+  auto destination = BuildBuffer<std::uint32_t>(RunOn::kGpu, cell_count);
+  auto first_of_group = BuildBuffer<std::uint32_t>(RunOn::kGpu, kCurvatureDestinationCount + 1);
+  auto cell_in_range_of_record = BuildBuffer<std::uint32_t>(RunOn::kGpu, cell_count);
+  const std::uint64_t asked_bytes = cell_count * sizeof(std::uint32_t);
+  if (!destination.has_value()) {
+    return BuildBufferFailure(destination.error(), asked_bytes);
+  }
+  if (!first_of_group.has_value()) {
+    return BuildBufferFailure(first_of_group.error(), (kCurvatureDestinationCount + 1) * sizeof(std::uint32_t));
+  }
+  if (!cell_in_range_of_record.has_value()) {
+    return BuildBufferFailure(cell_in_range_of_record.error(), asked_bytes);
+  }
+  if (const RunOnCallStatus chosen = ChooseCurvatureCellsOnGpu(call, destination->data(), memory.state.data());
+      chosen != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(chosen));
+  }
+  if (const std::expected<void, BufferError> grouped = BuildGroupsByDestination(
+          *destination,
+          cell_count,
+          kCurvatureDestinationCount,
+          *first_of_group,
+          *cell_in_range_of_record,
+          order_buffers
+      );
+      !grouped.has_value()) {
+    return BuildBufferFailure(grouped.error(), asked_bytes);
+  }
+  // The curvature cells are destination 0, so the start of group 1 is their number.
+  const std::expected<std::uint32_t, PressureFailure> record_count = ReadGpuValue(*first_of_group, 1);
+  if (!record_count.has_value()) {
+    return std::unexpected(record_count.error());
+  }
+  if (*record_count > records.size()) {
+    // No call gives this: the records hold one entry for each cell place of the grid. The cell is the first that
+    // finds no room, as on the CPU.
+    const std::expected<std::uint32_t, PressureFailure> cell_without_room =
+        ReadGpuValue(*cell_in_range_of_record, records.size());
+    if (!cell_without_room.has_value()) {
+      return std::unexpected(cell_without_room.error());
+    }
+    const std::uint64_t first_place =
+        std::uint64_t{call.blocks.first_block} * static_cast<std::uint64_t>(grid::kCellPlacesPerBlock);
+    return BuildItemFailure(PressureError::kInternalFault, kPassCurvaturePoints, first_place + *cell_without_room);
+  }
+  if (const RunOnCallStatus computed = ComputeCurvaturePointsOnGpu(
+          call,
+          cell_in_range_of_record->data(),
+          *record_count,
+          records.data(),
+          memory.state.data()
+      );
+      computed != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(computed));
+  }
+  return std::size_t{*record_count};
+}
+
+// For this file only: steps 6 to 8 on the GPU: the corner and centre passes, then the curvature cells, then the one
+// failure of the call, which is the smallest failure key offered by any pass, the CPU half's first failure. A failure
+// of pass 1 or 2 ends the call before pass 3, as it does on the CPU.
+std::expected<std::size_t, PressureFailure> ApplyPassesOnGpu(
+    const DistanceToSurfaceCall& call,
+    GpuCallMemory& memory,
+    Buffer<DistancesAtCurvaturePoints>& records,
+    OrderBuffers& order_buffers
+) {
+  const auto write_failure = [&](std::uint64_t failure_key) {
+    return WriteDistanceFailureOnGpu(call, failure_key, memory.state.data());
+  };
+  if (const RunOnCallStatus reset = ResetDistanceStateOnGpu(memory.state.data()); reset != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(reset));
+  }
+  if (const RunOnCallStatus passed = ApplyCornerAndCentrePassesOnGpu(call, memory.state.data());
+      passed != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(passed));
+  }
+  if (const std::expected<void, PressureFailure> reported = ReportFailureOfState(memory.state, write_failure);
+      !reported.has_value()) {
+    return std::unexpected(reported.error());
+  }
+  if (call.curvature_rule == CurvatureRule::kNone) {
+    return std::size_t{0};
+  }
+  const std::expected<std::size_t, PressureFailure> written =
+      ApplyCurvaturePassOnGpu(call, memory, records, order_buffers);
+  if (!written.has_value()) {
+    return std::unexpected(written.error());
+  }
+  if (const std::expected<void, PressureFailure> reported = ReportFailureOfState(memory.state, write_failure);
+      !reported.has_value()) {
+    return std::unexpected(reported.error());
+  }
+  return *written;
+}
+#else
+// A GPU call is never accepted without GPU code (CheckCanRunOn), so this holds nothing.
+struct GpuCallMemory {};
+#endif
+
+// For this file only: the arrays of the read materials in GPU memory, for the call; null when there is no GPU memory.
+const particles::ParticleFields* ToGpuFields([[maybe_unused]] const std::optional<GpuCallMemory>& gpu_memory) {
+#if defined(FLUIDITY_HAS_GPU)
+  return gpu_memory.has_value() ? gpu_memory->fields.data() : nullptr;
+#else
+  return nullptr;
+#endif
+}
+
+const std::uint8_t* ToGpuIsRead([[maybe_unused]] const std::optional<GpuCallMemory>& gpu_memory) {
+#if defined(FLUIDITY_HAS_GPU)
+  return gpu_memory.has_value() ? gpu_memory->is_read.data() : nullptr;
+#else
+  return nullptr;
+#endif
+}
+
+// For this file only: the GPU memory of a call on `run_on`: none for the CPU.
+std::expected<std::optional<GpuCallMemory>, PressureFailure>
+BuildGpuCallMemoryIfOnGpu([[maybe_unused]] const ReadParticles& read, RunOn run_on) {
+  if (run_on == RunOn::kCpu) {
+    return std::optional<GpuCallMemory>{};
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  std::expected<GpuCallMemory, PressureFailure> memory = BuildGpuCallMemory(read);
+  if (!memory.has_value()) {
+    return std::unexpected(memory.error());
+  }
+  return std::optional<GpuCallMemory>(std::move(*memory));
+#else
+  return BuildFailure(PressureError::kRunOnCallFailed);
+#endif
+}
+
+#if defined(FLUIDITY_HAS_GPU)
+// For this file only: step 5, the last check, on the processor of the call.
+std::expected<void, PressureFailure>
+CheckSizeLevelsOnProcessor(const ReadParticles& read, std::optional<GpuCallMemory>& gpu_memory) {
+  if (gpu_memory.has_value()) {
+    return CheckParticleSizeLevelsOnGpu(*gpu_memory);
+  }
+  return CheckParticleSizeLevels(read);
+}
+
+// For this file only: steps 6 to 8 on the processor of the call.
+std::expected<std::size_t, PressureFailure> ApplyPassesOnProcessor(
+    const DistanceToSurfaceCall& call,
+    std::optional<GpuCallMemory>& gpu_memory,
+    PressureArrays& arrays
+) {
+  if (gpu_memory.has_value()) {
+    if (!arrays.order_buffers.has_value()) {
+      return BuildFailure(PressureError::kInternalFault);
+    }
+    return ApplyPassesOnGpu(call, *gpu_memory, arrays.curvature_point_distances, *arrays.order_buffers);
+  }
+  return ApplyPassesOnCpu(call, call.curvature_rule, arrays.curvature_point_distances);
+}
+#else
+// For this file only: step 5, the last check. Without GPU code every call is on the CPU.
+std::expected<void, PressureFailure>
+CheckSizeLevelsOnProcessor(const ReadParticles& read, const std::optional<GpuCallMemory>& /*gpu_memory*/) {
+  return CheckParticleSizeLevels(read);
+}
+
+// For this file only: steps 6 to 8. Without GPU code every call is on the CPU.
+std::expected<std::size_t, PressureFailure> ApplyPassesOnProcessor(
+    const DistanceToSurfaceCall& call,
+    const std::optional<GpuCallMemory>& /*gpu_memory*/,
+    PressureArrays& arrays
+) {
+  return ApplyPassesOnCpu(call, call.curvature_rule, arrays.curvature_point_distances);
+}
+#endif
+
 }  // namespace
 
 std::expected<void, PressureFailure>
-CheckCallIsOnCpu(RunOn grid_run_on, RunOn buffers_run_on, RunOn particle_arrays_run_on) {
-  const bool is_everything_on_cpu =
-      grid_run_on == RunOn::kCpu && buffers_run_on == RunOn::kCpu && particle_arrays_run_on == RunOn::kCpu;
-  if (!is_everything_on_cpu) {
+CheckCallIsOnOneProcessor(RunOn grid_run_on, RunOn buffers_run_on, RunOn particle_arrays_run_on) {
+  const bool is_everything_on_one_processor = grid_run_on == buffers_run_on && grid_run_on == particle_arrays_run_on;
+  if (!is_everything_on_one_processor) {
     return BuildFailure(PressureError::kRunOnCallFailed);
+  }
+  if (const std::expected<void, RunOnError> can_run = CheckCanRunOn(grid_run_on); !can_run.has_value()) {
+    return std::unexpected(ToPressureFailure(can_run.error()));
   }
   return {};
 }
@@ -342,11 +683,12 @@ ComputeDistanceToSurface(const SurfaceDistanceInputs& inputs, PressureBuffers& b
       !checked.has_value()) {
     return std::unexpected(checked.error());
   }
-  // Step 5: the processors, the arrays of each read material, then the grouping and the size levels.
-  if (const std::expected<void, PressureFailure> on_cpu =
-          CheckCallIsOnCpu(inputs.grid->run_on(), buffers.run_on(), RunOn::kCpu);
-      !on_cpu.has_value()) {
-    return std::unexpected(on_cpu.error());
+  // Step 5: the processor, the arrays of each read material, then the grouping and the size levels.
+  const RunOn run_on = inputs.grid->run_on();
+  if (const std::expected<void, PressureFailure> on_one_processor =
+          CheckCallIsOnOneProcessor(run_on, buffers.run_on(), run_on);
+      !on_one_processor.has_value()) {
+    return std::unexpected(on_one_processor.error());
   }
   const std::expected<ReadParticles, PressureFailure> read = ReadMaterialArrays(inputs, buffers, BuildReadMask(inputs));
   if (!read.has_value()) {
@@ -357,7 +699,12 @@ ComputeDistanceToSurface(const SurfaceDistanceInputs& inputs, PressureBuffers& b
       !grouped.has_value()) {
     return std::unexpected(ToPressureFailure(grouped.error()));
   }
-  if (const std::expected<void, PressureFailure> sized = CheckParticleSizeLevels(*read); !sized.has_value()) {
+  std::expected<std::optional<GpuCallMemory>, PressureFailure> gpu_memory = BuildGpuCallMemoryIfOnGpu(*read, run_on);
+  if (!gpu_memory.has_value()) {
+    return std::unexpected(gpu_memory.error());
+  }
+  if (const std::expected<void, PressureFailure> sized = CheckSizeLevelsOnProcessor(*read, *gpu_memory);
+      !sized.has_value()) {
     return std::unexpected(sized.error());
   }
 
@@ -368,37 +715,31 @@ ComputeDistanceToSurface(const SurfaceDistanceInputs& inputs, PressureBuffers& b
     arrays.geometry_step_try = 0;
   }
   const OutputArrays outputs = FindOutputArrays(inputs, arrays, *rank);
+  const grid::GridTables tables = inputs.grid->tables(run_on);
+  const bool is_on_gpu = gpu_memory->has_value();
   const DistanceToSurfaceCall call = {
-      .tables = inputs.grid->tables(RunOn::kCpu),
+      .tables = tables,
       .blocks = inputs.blocks,
-      .fields = read->fields.data(),
-      .is_read = read->is_read.data(),
+      .fields = is_on_gpu ? ToGpuFields(*gpu_memory) : read->fields.data(),
+      .is_read = is_on_gpu ? ToGpuIsRead(*gpu_memory) : read->is_read.data(),
       .material_count = static_cast<std::uint32_t>(read->fields.size()),
       .particle_radius_in_cell_widths = inputs.particle_radius_in_cell_widths,
-      .largest_particle_radius = ComputeLargestParticleRadius(inputs, *read, inputs.grid->tables(RunOn::kCpu).frame),
+      .largest_particle_radius = ComputeLargestParticleRadius(
+          inputs.particle_radius_in_cell_widths,
+          tables.frame,
+          ComputeReadParticleCount(*read)
+      ),
       .curvature_rule = curvature_rule,
       .corner_distance = outputs.corner_distance,
       .centre_distance = outputs.centre_distance,
   };
 
-  // Step 6.
-  if (const std::expected<void, PressureFailure> corners = ApplyCornerPass(call); !corners.has_value()) {
-    return std::unexpected(corners.error());
+  // Steps 6 to 8.
+  const std::expected<std::size_t, PressureFailure> written = ApplyPassesOnProcessor(call, *gpu_memory, arrays);
+  if (!written.has_value()) {
+    return std::unexpected(written.error());
   }
-  // Step 7.
-  if (const std::expected<void, PressureFailure> centres = ApplyCentrePass(call); !centres.has_value()) {
-    return std::unexpected(centres.error());
-  }
-  // Step 8.
-  std::size_t record_count = 0;
-  if (curvature_rule != CurvatureRule::kNone) {
-    const std::expected<std::size_t, PressureFailure> written =
-        ApplyCurvaturePass(call, arrays.curvature_point_distances);
-    if (!written.has_value()) {
-      return std::unexpected(written.error());
-    }
-    record_count = *written;
-  }
+  const std::size_t record_count = *written;
 
   const Buffer<double>& corner_buffer = inputs.material_index == kAllLiquidMaterials
       ? arrays.corner_distance_to_liquid

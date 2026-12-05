@@ -1,0 +1,139 @@
+// The GPU half of the distance to the liquid surface, private to pressure/: the declarations of what
+// pressure/distance_to_surface_gpu.cu defines.
+//
+// Purpose: let pressure/distance_to_surface_cpu.cc run ComputeDistanceToSurface on the GPU without including a CUDA
+//   header.
+//
+// Idea: the CPU half has checked the call, built the arrays of the read materials on the GPU and chosen the
+//   launches. The functions here are those launches, thin loops over the per-item functions of
+//   pressure/distance_to_surface_steps.h: one thread for each read particle (the check of size levels), corner place,
+//   cell place (the centre, then the choice of curvature cell) and curvature point. Each thread writes only the
+//   entries of its own item, so no value depends on the order of the threads. A failing item offers its failure key to
+//   a status record with an integer atomic minimum, so the failure reported is the CPU half's first, whatever the
+//   order of the threads; no floating-point atomic is used. The status record and the failure live in a
+//   DistanceGpuState, one GPU buffer that the CPU half builds for the call. A second launch lets the thread that
+//   holds the smallest key write its failure to the state. The curvature cells are compacted in cell order by the CPU
+//   half between two launches, with BuildGroupsByDestination, so the thread of a curvature point finds its cell in
+//   the list of curvature cells. This header is used only when GPU code is compiled in, so the CPU file names it only
+//   under `#if defined(FLUIDITY_HAS_GPU)`. It uses the C++20 subset and includes no CPU-only header.
+//
+// Same bits: the CPU half and the GPU half run one function for each item, so every distance is the same bits on both
+//   processors unless it is NaN: it is a minimum of exact differences, one product for each radius and
+//   math::Length of an offset, and the GPU functions are compiled without fused multiply-add. A NaN is never
+//   written: a candidate that is not finite fails its item.
+//
+// Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container, CUDA 13.4.1) gave the GPU functions of
+//   pressure/distance_to_surface_gpu.cu these stack frames, in bytes for each thread (sm_86, sm_89 and sm_120 alike):
+//   ApplyCurvatureChoicePass and WriteCurvatureFailure 624; ApplyCornerPass, ApplyCentrePass, ApplyCurvaturePointPass,
+//   WriteCornerFailure and WriteCentreFailure 512, the 128 pending blocks of the walk at 4 bytes each; ResetGpuState,
+//   OfferBadSizeLevels and WriteBadSizeLevelFailure 0. kDistanceToSurfaceStackBytes is the largest, 624 bytes per
+//   thread, less than the driver's default stack of 1,024 bytes, so no launch asks the driver for a larger stack.
+//
+// Owns:    DistanceGpuState, kDistanceToSurfaceGpuStateBytes, ResetDistanceStateOnGpu,
+//          OfferBadParticleSizeLevelsOnGpu, WriteBadParticleSizeLevelFailureOnGpu, ApplyCornerAndCentrePassesOnGpu,
+//          ChooseCurvatureCellsOnGpu, ComputeCurvaturePointsOnGpu, WriteDistanceFailureOnGpu,
+//          kDistanceToSurfaceStackBytes, ReadDistanceToSurfaceStackOnGpu
+// Uses:    RunOnCallStatus (base/run_on_call.h), DistanceToSurfaceCall (pressure/distance_to_surface_steps.h),
+//          ParticleFields (particles/particle_fields.h), PressureStatusRecord (pressure/pressure_status_record.h),
+//          PressureFailure (pressure/pressure_error.h), DistancesAtCurvaturePoints (pressure/surface_tension.h)
+// Used by: pressure/distance_to_surface_cpu.cc, the GPU test of the distance, and
+//          pressure/distance_to_surface_gpu.cu, which defines them
+// Read:    docs/method-paper/fluidity-method.typ <sec-liquid-surface>
+
+#pragma once
+
+#include <cstdint>
+#include <span>
+
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/particles/particle_fields.h"
+#include "fluidity/pressure/distance_to_surface_steps.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_status_record.h"
+#include "fluidity/pressure/surface_tension.h"
+
+namespace fluidity::pressure {
+
+// What a call keeps on the GPU: the status record, and the failure that the failure launch writes. The failure starts
+// as kInternalFault (ResetDistanceStateOnGpu), so a key that no thread holds, which no input gives, reports a fault.
+struct DistanceGpuState {
+  PressureStatusRecord status;
+  PressureFailure failure;
+};
+
+// Bytes. The state of a call: the 16-byte status record and the 32-byte failure. The .cu file checks it.
+inline constexpr std::uint64_t kDistanceToSurfaceGpuStateBytes = 48;
+static_assert(sizeof(DistanceGpuState) == kDistanceToSurfaceGpuStateBytes, "the header states the state's size");
+
+// Sets *state (GPU memory) to no failure, a zero count and the fault failure. One thread. The status of the launch.
+RunOnCallStatus ResetDistanceStateOnGpu(DistanceGpuState* state);
+
+// Offers the key of every read particle whose size level is not below grid::kMaxSizeLevels to state->status. One launch
+// for each material whose count is not 0.
+// Requires: fields_on_gpu holds one entry for each material, in GPU memory, whose size_level arrays cover that
+//   material's particle count; particle_count_of_material[material] is the count of a read material and 0 for any
+//   other, with one entry for each material; state is GPU memory that ResetDistanceStateOnGpu set.
+RunOnCallStatus OfferBadParticleSizeLevelsOnGpu(
+    const particles::ParticleFields* fields_on_gpu,
+    std::span<const std::uint64_t> particle_count_of_material,
+    DistanceGpuState* state
+);
+
+// Lets the thread of the particle whose key is `failure_key` write its failure (kBadInput, the size level value as
+// magnitude) to state->failure. Requires: as OfferBadParticleSizeLevelsOnGpu; failure_key is the smallest key offered.
+RunOnCallStatus WriteBadParticleSizeLevelFailureOnGpu(
+    const particles::ParticleFields* fields_on_gpu,
+    std::span<const std::uint64_t> particle_count_of_material,
+    std::uint64_t failure_key,
+    DistanceGpuState* state
+);
+
+// Runs pass 1 over every corner place of the grid and pass 2 over every cell place of call.blocks, writing
+// call.corner_distance and call.centre_distance and offering the key of each failing item to state->status. A grid or a
+// range with no block launches nothing for its pass.
+// Requires: call holds GPU pointers (tables, fields, is_read, corner_distance, centre_distance); state is GPU memory
+//   that ResetDistanceStateOnGpu set.
+RunOnCallStatus ApplyCornerAndCentrePassesOnGpu(const DistanceToSurfaceCall& call, DistanceGpuState* state);
+
+// Runs the choice of pass 3 over every cell place of call.blocks: destination_of_cell[i] is the destination of cell
+// place first place + i, kCurvatureCellDestination for a curvature cell and kOtherCellDestination for any other, a cell
+// whose choice failed included; the key of each failed choice is offered to state->status. Requires: as
+// ApplyCornerAndCentrePassesOnGpu, after it; destination_of_cell is GPU memory of call.blocks.block_count x 64 entries;
+// call.curvature_rule is not kNone.
+RunOnCallStatus ChooseCurvatureCellsOnGpu(
+    const DistanceToSurfaceCall& call,
+    std::uint32_t* destination_of_cell,
+    DistanceGpuState* state
+);
+
+// Runs the points of pass 3 over the curvature cells: for record `record` below record_count, with the cell place
+// first place + cell_in_range_of_record[record], writes records[record] (the cell and its 18 distances) and offers the
+// key of each failing point to state->status. Requires: as ChooseCurvatureCellsOnGpu, after it, and
+// cell_in_range_of_record lists the curvature cells in ascending place (the item order of the grouping by destination);
+// records holds record_count entries in GPU memory.
+RunOnCallStatus ComputeCurvaturePointsOnGpu(
+    const DistanceToSurfaceCall& call,
+    const std::uint32_t* cell_in_range_of_record,
+    std::uint64_t record_count,
+    DistancesAtCurvaturePoints* records,
+    DistanceGpuState* state
+);
+
+// Lets the thread whose item has the key `failure_key` write its failure to state->failure: the launch that matches
+// the pass of the key (corner places, cell places of pass 2, or cell places of pass 3). A key of another pass launches
+// nothing and leaves the fault. Requires: call as for the passes; failure_key is the smallest key offered by the passes
+// and is not kInternalFaultFailureKey.
+RunOnCallStatus
+WriteDistanceFailureOnGpu(const DistanceToSurfaceCall& call, std::uint64_t failure_key, DistanceGpuState* state);
+
+// The local bytes per thread that the stack paragraph of this file's header states, and that the GPU test pins: the
+// largest local memory any GPU function of the distance may keep. Bytes.
+inline constexpr std::uint64_t kDistanceToSurfaceStackBytes = 624;
+
+// Raises *largest_bytes to the most local memory per thread that any GPU function of this half keeps, as the compiler
+// sized it (cudaFuncGetAttributes, localSizeBytes), among all its GPU functions. Requires: largest_bytes is not null.
+// Fails: kCallFailed  a query failed; every read runs before any error is checked, so *largest_bytes is then raised by
+// every read that succeeded
+RunOnCallStatus ReadDistanceToSurfaceStackOnGpu(std::uint64_t* largest_bytes);
+
+}  // namespace fluidity::pressure

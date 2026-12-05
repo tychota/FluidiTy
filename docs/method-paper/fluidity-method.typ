@@ -4285,8 +4285,11 @@ where the minimum runs over the particles near $bold(x)$ and $r_p$ is the partic
 `particle_radius_in_cell_widths` times the width $h_l$ of the particle's size level $l$. The value is capped at two cell
 widths, so a point far from the liquid reads the cap and not the true distance. Only particles of counted materials
 are read: liquids, never gas markers or blocking materials, which reach this module as `SolidCoverage`. The particles
-near a point are found through the 27 cell blocks around the point's block, not by looking at every particle. A minimum
-is exact in any order, so no ordering rule is needed.
+near a point are found by walking the tree of cell blocks, from the biggest blocks that the ball of the cap plus the
+largest particle radius touches into their smaller blocks, and leaving out a block that is farther than the distance
+found so far plus that radius, not by looking at every particle. A minimum is exact in any order, so no ordering rule
+is needed, and the GPU, which runs one thread for each corner, centre and curvature point, gives the CPU's bits unless
+a value is NaN, which fails its item.
 
 The radius is chosen so that no point inside a liquid cell reads as air. Every liquid cell holds about eight particles
 of its own size (@sec-adjust-count), each standing for one eighth of the cell. A corner of a cell is

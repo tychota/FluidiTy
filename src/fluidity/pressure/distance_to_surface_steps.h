@@ -1,5 +1,5 @@
-// The per-item steps of the distance to the liquid surface: the same functions run in the CPU loops and, later, in the
-// GPU threads.
+// The per-item steps of the distance to the liquid surface: the same functions run in the CPU loops and in the GPU
+// threads.
 //
 // Purpose: give each item of ComputeDistanceToSurface (a corner place, a cell place, a curvature point) one function,
 //   so the CPU half, a CPU test of every thread order and the GPU half write the same distances to the bit and find
@@ -30,10 +30,15 @@
 //   curvature cell  a cell that gets the distances at its curvature points: a liquid cell that touches air or the grid
 //                   edge, or, for one material with surface tension, a cell with |centre distance| < 2 cell widths
 //   distance cap    +2 widths of the size level of the block that stores the value
-// Owns:    kPassCorners, kPassCentres, kPassCurvaturePoints, CurvatureRule, DistanceToSurfaceCall, DistanceResult,
-//          CurvatureCellResult, ComputeDistanceCap, RootBlockSpan, ComputeRootBlockSpan, ComputeDistanceAtPoint,
-//          ComputeCornerDistanceAt, FindStoringBlock, ComputeCentreDistanceAt, ComputeIsCurvatureCell,
-//          ComputeCurvaturePointDistanceAt, ComputeDistanceFailureKey
+// Owns:    kPassCorners, kPassCentres, kPassCurvaturePoints, kPassParticleSizeLevels, CurvatureRule,
+//          DistanceToSurfaceCall, DistanceResult, CurvatureCellResult, ComputeDistanceCap, RootBlockSpan,
+//          ComputeRootBlockSpan, ComputeDistanceAtPoint, ComputeCornerDistanceAt, FindStoringBlock,
+//          ComputeCentreDistanceAt, ComputeIsCurvatureCell, ComputeCurvaturePointDistanceAt, ComputeDistanceFailureKey,
+//          ComputeLargestParticleRadius, ToDistanceItemFailure, kCurvatureCellDestination, kOtherCellDestination,
+//          kCurvatureDestinationCount, ApplyCornerPassAt, ApplyCentrePassAt, ApplyCurvatureChoiceAt,
+//          ApplyCurvaturePointAt, FindCornerFailureIfKeyMatches, FindCentreFailureIfKeyMatches,
+//          FindCurvatureFailureIfKeyMatches, ComputeParticleSizeLevelKey, ApplyParticleSizeLevelCheckAt,
+//          FindParticleSizeLevelFailureIfKeyMatches
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::Min, math::IsFinite (base/scalar_math.h), Vec3,
 //          math::Length (base/vec3.h), GridTables, ComputeCellWidth, ToSizeLevel, ComputeCellCenter,
 //          ComputeIsActiveCellPlace, ComputeLocalPlaceCoord, FindCellLow, FindCellHigh, FindCellBlock
@@ -41,10 +46,11 @@
 //          (grid/cell_corners.h), FindFacePieces (grid/touching_cells.h), the id types, ComputePackedId, kIdCellMark,
 //          kMaxCoord (grid/grid_ids.h), ParticleFields, ToSizeLevel (particles/particle_fields.h),
 //          ToCurvaturePointOffset, kCurvaturePointCount (pressure/surface_tension.h), PressureError
-//          (pressure/pressure_error.h), ToPressureFailureKey, kFailureKeyPassLimit
+//          (pressure/pressure_error.h), PressureFailure, DistancesAtCurvaturePoints (pressure/surface_tension.h),
+//          ToPressureFailureKey, kFailureKeyPassLimit, kNoFailureKey, kInternalFaultFailureKey
 //          (pressure/pressure_status_record.h)
-// Used by: the CPU half of ComputeDistanceToSurface (pressure/distance_to_surface_cpu.cc), its GPU half and the tests
-//          of the steps
+// Used by: the CPU half of ComputeDistanceToSurface (pressure/distance_to_surface_cpu.cc), its GPU half
+//          (pressure/distance_to_surface_gpu.cu) and the tests of the steps
 // Read:    docs/method-paper/fluidity-method.typ <sec-liquid-surface>
 
 #pragma once
@@ -73,6 +79,11 @@ inline constexpr std::uint32_t kPassCurvaturePoints = 3;
 static_assert(kPassCorners < kFailureKeyPassLimit, "a pass number must fit the failure key");
 static_assert(kPassCentres < kFailureKeyPassLimit, "a pass number must fit the failure key");
 static_assert(kPassCurvaturePoints < kFailureKeyPassLimit, "a pass number must fit the failure key");
+// The check of the read particles' size levels, which both halves run before pass 1. On the GPU it is a launch of its
+// own with a record of its own, so its key is never compared with the keys of the passes: 4 only keeps the numbers of
+// one call apart.
+inline constexpr std::uint32_t kPassParticleSizeLevels = 4;
+static_assert(kPassParticleSizeLevels < kFailureKeyPassLimit, "a pass number must fit the failure key");
 
 // Which cells get the distances at their curvature points.
 enum class CurvatureRule : std::uint8_t {
@@ -106,8 +117,9 @@ struct DistanceToSurfaceCall {
 // A distance, and whether it can be kept.
 struct DistanceResult {
   double distance = 0;  // m. Meaningful when error is kNone.
-  // kNone; kNotFinite (a distance that is not finite, or a position that is not); kBadInput (a read particle's size
-  // level is not below grid::kMaxSizeLevels); kInternalFault (a place of a block the grid does not have).
+  // kNone; kNotFinite (a distance that is not finite, or a position that is not); kInternalFault (a place of a block
+  // the grid does not have); kBadInput (a read particle whose size level is not below grid::kMaxSizeLevels, which the
+  // check before the passes makes unreachable in a call).
   PressureError error = PressureError::kNone;
 };
 
@@ -125,7 +137,11 @@ FLUIDITY_CPU_AND_GPU inline double ComputeDistanceCap(const grid::GridTables& ta
 
 // Reads the particles of one block into `*distance`: lowers it to the smallest |point - position| - radius found.
 // Returns kNone, kNotFinite for a candidate that is not finite, or kBadInput for a particle size level that is not
-// below grid::kMaxSizeLevels. On an error `*distance` is unspecified. For this header's own functions.
+// below grid::kMaxSizeLevels. The kBadInput is a defensive path only: both halves of ComputeDistanceToSurface check the
+// size level of every read particle before any pass (the CPU loop over the particles, the GPU check with a failure
+// key), so after that check no walk reaches it, and no failure that a call reports comes from here; the failure a call
+// reports for a bad size level, and its magnitude, is the check's. On an error `*distance` is unspecified. For this
+// header's own functions.
 FLUIDITY_CPU_AND_GPU inline PressureError
 ApplyBlockParticles(const DistanceToSurfaceCall& call, std::uint32_t block, Vec3 point, double* distance) noexcept {
   for (std::uint32_t material = 0; material < call.material_count; ++material) {
@@ -220,8 +236,10 @@ struct RootBlockSpan {
 
 // Computes the first and the last block coordinate of size level 0 whose box can hold a particle within `reach` of
 // `coordinate`, on one axis: floor((coordinate - reach - origin) / block width) and floor((coordinate + reach - origin)
-// / block width), held to the range of a block coordinate: -(kMaxCoord + 1) / 4 = -2^16 to kMaxCoord / 4 = 2^16 - 1,
-// the block coordinates an id keeps. For this header's own functions.
+// / block width), each held to the range of a block coordinate: -(kMaxCoord + 1) / 4 = -2^16 to kMaxCoord / 4 =
+// 2^16 - 1, the block coordinates an id keeps. A ball wholly beyond one end of that range gives the one coordinate at
+// that end twice, which the walk then finds no block in, or a block that its box test prunes. For this header's own
+// functions.
 FLUIDITY_CPU_AND_GPU inline RootBlockSpan
 ComputeRootBlockSpan(double origin, double block_width, double coordinate, double reach) noexcept {
   constexpr std::int32_t kSmallestBlockCoord = -(grid::kMaxCoord + 1) / 4;
@@ -230,9 +248,13 @@ ComputeRootBlockSpan(double origin, double block_width, double coordinate, doubl
   const auto largest_block_coord = static_cast<double>(kLargestBlockCoord);
   const double first = math::Floor((coordinate - reach - origin) / block_width);
   const double last = math::Floor((coordinate + reach - origin) / block_width);
+  // Both ends are held to both bounds: a ball wholly beyond one end of the range would otherwise leave an end outside
+  // the range of std::int32_t, which a conversion cannot take.
   return {
-      .first_block_coord = static_cast<std::int32_t>(math::Max(first, smallest_block_coord)),
-      .last_block_coord = static_cast<std::int32_t>(math::Min(last, largest_block_coord)),
+      .first_block_coord =
+          static_cast<std::int32_t>(math::Min(math::Max(first, smallest_block_coord), largest_block_coord)),
+      .last_block_coord =
+          static_cast<std::int32_t>(math::Max(math::Min(last, largest_block_coord), smallest_block_coord)),
   };
 }
 
@@ -482,6 +504,238 @@ FLUIDITY_CPU_AND_GPU constexpr std::uint64_t
 ComputeDistanceFailureKey(std::uint32_t pass, std::uint64_t place, std::uint32_t detail) noexcept {
   const auto details_per_place = pass == kPassCurvaturePoints ? static_cast<std::uint32_t>(kCurvaturePointCount) : 1U;
   return ToPressureFailureKey(pass, place, detail, details_per_place);
+}
+
+// Computes the largest radius of any read particle, in m: the radius of a particle of size level 0, the widest cell, so
+// it needs no scan and is the same bound on every processor. 0 when `read_particle_count`, the particles of every read
+// material, is 0, so a call with no liquid gives the cap whatever the radius. The walk stays exact; it prunes less only
+// when no particle of size level 0 exists. Both halves of ComputeDistanceToSurface pass this value in
+// DistanceToSurfaceCall::largest_particle_radius, and the GPU half takes it from the CPU, never from a reduction over
+// the particles.
+FLUIDITY_CPU_AND_GPU inline double ComputeLargestParticleRadius(
+    double particle_radius_in_cell_widths,
+    const grid::GridFrame& frame,
+    std::uint64_t read_particle_count
+) noexcept {
+  if (read_particle_count == 0) {
+    return 0;
+  }
+  return particle_radius_in_cell_widths * grid::ComputeCellWidth(frame, grid::SizeLevel{0});
+}
+
+// The failure of the item of pass `pass` at place `place` whose step returned `error`: the corner place of pass 1 is
+// the magnitude, since a PressureFailure has no corner field; the cell place of passes 2 and 3 is cell_index.
+// Requires: error is not kNone.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a pass number and a place index; the names say which is which, and both are integers by design.
+FLUIDITY_CPU_AND_GPU inline PressureFailure
+ToDistanceItemFailure(PressureError error, std::uint32_t pass, std::uint64_t place) noexcept {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  if (pass == kPassCorners) {
+    return {.error = error, .magnitude = static_cast<double>(place)};
+  }
+  return {.error = error, .cell_index = {.value = static_cast<std::uint32_t>(place)}};
+}
+
+// The destinations of the cells of the range in the grouping that puts the curvature cells first: a curvature cell is
+// destination 0, every other cell, a failed one included, destination 1.
+inline constexpr std::uint32_t kCurvatureCellDestination = 0;
+inline constexpr std::uint32_t kOtherCellDestination = 1;
+inline constexpr std::uint32_t kCurvatureDestinationCount = 2;
+
+// Pass 1 for the GPU, one corner place: computes the distance at the place and writes
+// call.corner_distance[corner_place], or returns the failure key of the item. Returns kNoFailureKey on success, else
+// ComputeDistanceFailureKey(kPassCorners, corner_place, 0); a failing item writes nothing. Reads and writes only its
+// own place, so no value depends on the order of the items. Requires: call.corner_distance holds every corner place of
+// the grid.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t
+ApplyCornerPassAt(const DistanceToSurfaceCall& call, std::uint64_t corner_place) noexcept {
+  const DistanceResult result = ComputeCornerDistanceAt(call, corner_place);
+  if (result.error != PressureError::kNone) {
+    return ComputeDistanceFailureKey(kPassCorners, corner_place, 0);
+  }
+  call.corner_distance[corner_place] = result.distance;
+  return kNoFailureKey;
+}
+
+// Pass 2 for the GPU, one cell place of the range: as ApplyCornerPassAt, for call.centre_distance[cell_place] and the
+// key of kPassCentres. Requires: call.centre_distance holds every cell place of the range.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t
+ApplyCentrePassAt(const DistanceToSurfaceCall& call, std::uint64_t cell_place) noexcept {
+  const DistanceResult result = ComputeCentreDistanceAt(call, cell_place);
+  if (result.error != PressureError::kNone) {
+    return ComputeDistanceFailureKey(kPassCentres, cell_place, 0);
+  }
+  call.centre_distance[cell_place] = result.distance;
+  return kNoFailureKey;
+}
+
+// Pass 3 for the GPU, the choice, one cell place of the range: writes *destination_of_cell, kCurvatureCellDestination
+// for a curvature cell and kOtherCellDestination for any other cell, and returns the key of a failed choice. Returns
+// kNoFailureKey on success, else ComputeDistanceFailureKey(kPassCurvaturePoints, cell_place, 0), detail 0 being the
+// first of the cell's 18 items; a cell whose choice failed is destination kOtherCellDestination, so none of its points
+// is computed, as in the CPU half, which stops at the choice. Requires: call.centre_distance holds the range.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyCurvatureChoiceAt(
+    const DistanceToSurfaceCall& call,
+    std::uint64_t cell_place,
+    std::uint32_t* destination_of_cell
+) noexcept {
+  const CurvatureCellResult chosen = ComputeIsCurvatureCell(call, cell_place);
+  if (chosen.error != PressureError::kNone) {
+    *destination_of_cell = kOtherCellDestination;
+    return ComputeDistanceFailureKey(kPassCurvaturePoints, cell_place, 0);
+  }
+  *destination_of_cell = chosen.is_curvature_cell ? kCurvatureCellDestination : kOtherCellDestination;
+  return kNoFailureKey;
+}
+
+// Pass 3 for the GPU, one curvature point: item `item` of the curvature cells' 18 points is point item % 18 of record
+// item / 18. The record's cell is the range's first cell place plus cell_in_range_of_record[record], an entry of the
+// grouping that BuildGroupsByDestination made of the choices, which lists the curvature cells in ascending place.
+// Writes records[record].distance[point], and the record's cell_index when the point is 0, or returns the failure key
+// of the item. Returns kNoFailureKey on success, else ComputeDistanceFailureKey(kPassCurvaturePoints, cell place,
+// point); a failing item writes no distance. Reads and writes only its own entries. Requires: record < the number of
+// curvature cells; records holds that many entries. NOLINTBEGIN(bugprone-easily-swappable-parameters) clang-tidy: the
+// arrays are different types except the two integers, and the names say which is which.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyCurvaturePointAt(
+    const DistanceToSurfaceCall& call,
+    const std::uint32_t* cell_in_range_of_record,
+    DistancesAtCurvaturePoints* records,
+    std::uint64_t item
+) noexcept {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  const std::uint64_t record = item / static_cast<std::uint64_t>(kCurvaturePointCount);
+  const auto point = static_cast<int>(item % static_cast<std::uint64_t>(kCurvaturePointCount));
+  const std::uint64_t first_place =
+      std::uint64_t{call.blocks.first_block} * static_cast<std::uint64_t>(grid::kCellPlacesPerBlock);
+  const std::uint64_t cell_place = first_place + cell_in_range_of_record[record];
+  const DistanceResult result = ComputeCurvaturePointDistanceAt(call, cell_place, point);
+  if (result.error != PressureError::kNone) {
+    return ComputeDistanceFailureKey(kPassCurvaturePoints, cell_place, static_cast<std::uint32_t>(point));
+  }
+  records[record].distance[point] = result.distance;
+  if (point == 0) {
+    records[record].cell_index = {.value = static_cast<std::uint32_t>(cell_place)};
+  }
+  return kNoFailureKey;
+}
+
+// The failure of corner place `corner_place` when `failure_key` is the key of its item, else an empty failure. It
+// writes nothing, so the launch that reads the failure after a pass changes no distance.
+FLUIDITY_CPU_AND_GPU inline PressureFailure FindCornerFailureIfKeyMatches(
+    const DistanceToSurfaceCall& call,
+    std::uint64_t corner_place,
+    std::uint64_t failure_key
+) noexcept {
+  if (ComputeDistanceFailureKey(kPassCorners, corner_place, 0) != failure_key) {
+    return {};
+  }
+  const DistanceResult result = ComputeCornerDistanceAt(call, corner_place);
+  if (result.error == PressureError::kNone) {
+    return {};
+  }
+  return ToDistanceItemFailure(result.error, kPassCorners, corner_place);
+}
+
+// The failure of cell place `cell_place` in pass 2 when `failure_key` is the key of its item, else an empty failure.
+FLUIDITY_CPU_AND_GPU inline PressureFailure FindCentreFailureIfKeyMatches(
+    const DistanceToSurfaceCall& call,
+    std::uint64_t cell_place,
+    std::uint64_t failure_key
+) noexcept {
+  if (ComputeDistanceFailureKey(kPassCentres, cell_place, 0) != failure_key) {
+    return {};
+  }
+  const DistanceResult result = ComputeCentreDistanceAt(call, cell_place);
+  if (result.error == PressureError::kNone) {
+    return {};
+  }
+  return ToDistanceItemFailure(result.error, kPassCentres, cell_place);
+}
+
+// The failure of cell place `cell_place` in pass 3 when `failure_key` is the key of one of its 18 items, else an empty
+// failure. Detail 0 is the choice or, when the cell is a curvature cell, point 0; detail d of 1..17 is point d. The
+// thread of a cell checks all 18 keys, so exactly one thread matches a key and writes the failure.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a cell place and a failure key are both 64-bit integers, and each name says which one it is.
+FLUIDITY_CPU_AND_GPU inline PressureFailure FindCurvatureFailureIfKeyMatches(
+    const DistanceToSurfaceCall& call,
+    std::uint64_t cell_place,
+    std::uint64_t failure_key
+) noexcept {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  const std::uint64_t first_key = ComputeDistanceFailureKey(kPassCurvaturePoints, cell_place, 0);
+  const std::uint64_t last_key =
+      ComputeDistanceFailureKey(kPassCurvaturePoints, cell_place, static_cast<std::uint32_t>(kCurvaturePointCount - 1));
+  const bool is_key_of_cell =
+      first_key != kInternalFaultFailureKey && failure_key >= first_key && failure_key <= last_key;
+  if (!is_key_of_cell) {
+    return {};
+  }
+  const auto detail = static_cast<int>(failure_key - first_key);
+  const CurvatureCellResult chosen = ComputeIsCurvatureCell(call, cell_place);
+  if (chosen.error != PressureError::kNone) {
+    if (detail == 0) {
+      return ToDistanceItemFailure(chosen.error, kPassCurvaturePoints, cell_place);
+    }
+    return {};
+  }
+  if (!chosen.is_curvature_cell) {
+    return {};
+  }
+  const DistanceResult result = ComputeCurvaturePointDistanceAt(call, cell_place, detail);
+  if (result.error == PressureError::kNone) {
+    return {};
+  }
+  return ToDistanceItemFailure(result.error, kPassCurvaturePoints, cell_place);
+}
+
+// The key of the read particle `particle` of material `material` in the check of size levels: the keys order by
+// material, then particle, the order in which the CPU half looks. A particle number that does not fit the 32 bits a
+// detail has gives kInternalFaultFailureKey.
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t
+ComputeParticleSizeLevelKey(std::uint32_t material, std::uint64_t particle) noexcept {
+  constexpr std::uint32_t kDetailsPerMaterial = 0xFFFFFFFFU;
+  if (particle >= kDetailsPerMaterial) {
+    return kInternalFaultFailureKey;
+  }
+  return ToPressureFailureKey(
+      kPassParticleSizeLevels,
+      material,
+      static_cast<std::uint32_t>(particle),
+      kDetailsPerMaterial
+  );
+}
+
+// The size level check for the GPU, one particle: returns the key of the particle when its size level is not below
+// grid::kMaxSizeLevels, else kNoFailureKey. Reads nothing but the particle's size level.
+// Requires: fields[material] is a read material with size_level covering `particle`.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyParticleSizeLevelCheckAt(
+    const particles::ParticleFields* fields,
+    std::uint32_t material,
+    std::uint64_t particle
+) noexcept {
+  const auto size_level_value = static_cast<int>(static_cast<std::uint8_t>(fields[material].size_level[particle]));
+  if (size_level_value < grid::kMaxSizeLevels) {
+    return kNoFailureKey;
+  }
+  return ComputeParticleSizeLevelKey(material, particle);
+}
+
+// The failure of the particle `particle` of material `material` when `failure_key` is its key and its size level is not
+// below grid::kMaxSizeLevels, else an empty failure: kBadInput with the size level value as magnitude, as the CPU half
+// reports it.
+FLUIDITY_CPU_AND_GPU inline PressureFailure FindParticleSizeLevelFailureIfKeyMatches(
+    const particles::ParticleFields* fields,
+    std::uint32_t material,
+    std::uint64_t particle,
+    std::uint64_t failure_key
+) noexcept {
+  if (failure_key == kNoFailureKey || ApplyParticleSizeLevelCheckAt(fields, material, particle) != failure_key) {
+    return {};
+  }
+  const auto size_level_value = static_cast<int>(static_cast<std::uint8_t>(fields[material].size_level[particle]));
+  return {.error = PressureError::kBadInput, .magnitude = static_cast<double>(size_level_value)};
 }
 
 }  // namespace fluidity::pressure

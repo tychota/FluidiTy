@@ -1,0 +1,322 @@
+#include "fluidity/pressure/testing/distance_to_surface_scenes.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "fluidity/base/buffer.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/contact/solid_shapes.h"
+#include "fluidity/grid/grid_error.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/staggered_grid.h"
+#include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/particles/particle_fields.h"
+#include "fluidity/particles/particles.h"
+#include "fluidity/particles/particles_try.h"
+#include "fluidity/particles/testing/particles_support.h"
+#include "fluidity/pressure/distance_to_surface_steps.h"
+#include "fluidity/pressure/failure_mapping.h"
+#include "fluidity/pressure/liquid_surface.h"
+#include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_buffers_access.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/surface_tension.h"
+#include "fluidity/pressure/testing/pressure_scenes.h"
+
+namespace fluidity::pressure {
+namespace {
+
+constexpr std::size_t kMaterialCount = 2;  // Liquid materials of every scene; the particles are material 0's.
+constexpr double kWaterSurfaceTension = 0.0728;  // N/m.
+constexpr double kPlaneZLimit = 1.0;  // m, for the random grids, which span [0, 3) m.
+
+std::unexpected<PressureFailure> BuildBadInput() {
+  return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
+}
+
+// The case of a box or of two size levels.
+DistanceCase BuildSmallCase(
+    std::string name,
+    DistanceGridKind grid_kind,
+    double z_limit,
+    std::vector<std::uint8_t> material_is_counted,
+    std::uint32_t material_index,
+    double surface_tension_max
+) {
+  return {
+      .name = std::move(name),
+      .grid_kind = grid_kind,
+      .random_grid_index = 0,
+      .z_limit = z_limit,
+      .material_is_counted = std::move(material_is_counted),
+      .material_index = material_index,
+      .surface_tension_max = surface_tension_max,
+  };
+}
+
+DistanceCase BuildRandomCase(std::string name, std::size_t random_grid_index, std::uint32_t material_index) {
+  return {
+      .name = std::move(name),
+      .grid_kind = DistanceGridKind::kRandom,
+      .random_grid_index = random_grid_index,
+      .z_limit = kPlaneZLimit,
+      .material_is_counted = {1, 1},
+      .material_index = material_index,
+      .surface_tension_max = kWaterSurfaceTension,
+  };
+}
+
+std::vector<particles::MaterialParticlesSettings> BuildLiquids() {
+  std::vector<particles::MaterialParticlesSettings> materials;
+  materials.reserve(kMaterialCount);
+  for (std::size_t material = 0; material < kMaterialCount; ++material) {
+    materials.push_back({
+        .material_id = material + 1,
+        .ingredient_count = 1,
+        .max_particle_count = particles::kTestMaxParticleCount,
+    });
+  }
+  return materials;
+}
+
+BufferSizes BuildSizesForBlocks(std::uint32_t block_count) {
+  return {
+      .max_cells = block_count * 64,
+      .max_face_pieces = block_count * 240,
+      .max_corners = block_count * 125,
+      .max_air_pockets = 8,
+      .max_free_solids = 3,
+      .max_boundary_materials = 2,
+  };
+}
+
+// The grid of a box case or a case of two size levels on `run_on`.
+std::expected<grid::TestGrid, grid::GridFailure> BuildSmallGrid(RunOn run_on, const DistanceCase& distance_case) {
+  if (distance_case.grid_kind == DistanceGridKind::kBox) {
+    return BuildBoxGrid(run_on, {}, distance_case.box_cell_width, {.x = 8, .y = 8, .z = 8});
+  }
+  const contact::DomainBox split_box = {
+      .low_corner = {.x = -0.2, .y = -0.2, .z = -0.2},
+      .high_corner = {.x = 0.2, .y = 0.2, .z = 0.2},
+  };
+  return BuildTwoLevelGrid(run_on, {.x = -0.4, .y = -0.4, .z = -0.4}, 0.1, {.x = 4, .y = 4, .z = 4}, split_box);
+}
+
+// Builds the grids of `scene` for its case: sets cpu_grid, gpu_grid, grid and grid_on_cpu.
+std::expected<void, PressureFailure> BuildSceneGrids(DistanceScene& scene) {
+  const DistanceCase& distance_case = scene.distance_case;
+  if (distance_case.grid_kind == DistanceGridKind::kRandom) {
+    const grid::RandomGridsWithCheckers& random_grids = grid::FindRandomGridsWithCheckers();
+    if (distance_case.random_grid_index >= random_grids.grids.size()) {
+      return BuildBadInput();
+    }
+    const std::size_t index = distance_case.random_grid_index;
+    scene.grid_on_cpu = &random_grids.grids[index].grid;
+    if (scene.run_on == RunOn::kCpu) {
+      scene.grid = scene.grid_on_cpu;
+      return {};
+    }
+    const grid::GridInputs inputs = {
+        .frame = random_grids.frames[index],
+        .active_cells = random_grids.cell_lists[index],
+        .version = scene.grid_on_cpu->version(),
+    };
+    std::expected<grid::TestGrid, grid::GridFailure> built = grid::BuildTestGrid(inputs, {.run_on = scene.run_on});
+    if (!built.has_value()) {
+      return std::unexpected(ToPressureFailure(built.error()));
+    }
+    scene.gpu_grid.emplace(std::move(*built));
+    scene.grid = &scene.gpu_grid->grid;
+    return {};
+  }
+  std::expected<grid::TestGrid, grid::GridFailure> on_cpu = BuildSmallGrid(RunOn::kCpu, distance_case);
+  if (!on_cpu.has_value()) {
+    return std::unexpected(ToPressureFailure(on_cpu.error()));
+  }
+  scene.cpu_grid.emplace(std::move(*on_cpu));
+  scene.grid_on_cpu = &scene.cpu_grid->grid;
+  if (scene.run_on == RunOn::kCpu) {
+    scene.grid = scene.grid_on_cpu;
+    return {};
+  }
+  std::expected<grid::TestGrid, grid::GridFailure> on_gpu = BuildSmallGrid(scene.run_on, distance_case);
+  if (!on_gpu.has_value()) {
+    return std::unexpected(ToPressureFailure(on_gpu.error()));
+  }
+  scene.gpu_grid.emplace(std::move(*on_gpu));
+  scene.grid = &scene.gpu_grid->grid;
+  return {};
+}
+
+// The mask of the materials the field of `distance_case` reads: the counted ones, or the one material asked for.
+std::vector<std::uint8_t> BuildReadMaskOfCase(const DistanceCase& distance_case) {
+  std::vector<std::uint8_t> is_read = distance_case.material_is_counted;
+  for (std::size_t material = 0; material < is_read.size(); ++material) {
+    const bool is_asked_for =
+        distance_case.material_index == kAllLiquidMaterials || material == distance_case.material_index;
+    if (!is_asked_for) {
+      is_read[material] = 0;
+    }
+  }
+  return is_read;
+}
+
+CurvatureRule ComputeCurvatureRuleOfCase(const DistanceCase& distance_case) {
+  if (distance_case.surface_tension_max <= 0) {
+    return CurvatureRule::kNone;
+  }
+  return distance_case.material_index == kAllLiquidMaterials ? CurvatureRule::kLiquidBesideAir
+                                                             : CurvatureRule::kNearSurface;
+}
+
+}  // namespace
+
+std::vector<DistanceCase> BuildDistanceCases() {
+  std::vector<DistanceCase> cases;
+  cases.push_back(BuildSmallCase(
+      "BoxAllLiquidsWithTension",
+      DistanceGridKind::kBox,
+      0.2,
+      {1, 1},
+      kAllLiquidMaterials,
+      kWaterSurfaceTension
+  ));
+  cases.push_back(
+      BuildSmallCase("BoxOneMaterialWithTension", DistanceGridKind::kBox, 0.2, {1, 1}, 0, kWaterSurfaceTension)
+  );
+  cases.push_back(
+      BuildSmallCase("BoxNoLiquid", DistanceGridKind::kBox, 0.2, {0, 0}, kAllLiquidMaterials, kWaterSurfaceTension)
+  );
+  cases.push_back(BuildSmallCase(
+      "TwoSizeLevelsAllLiquidsWithTension",
+      DistanceGridKind::kTwoSizeLevels,
+      0.0,
+      {1, 1},
+      kAllLiquidMaterials,
+      kWaterSurfaceTension
+  ));
+  cases.push_back(BuildSmallCase(
+      "TwoSizeLevelsWithoutTension",
+      DistanceGridKind::kTwoSizeLevels,
+      0.0,
+      {1, 1},
+      kAllLiquidMaterials,
+      0.0
+  ));
+  cases.push_back(BuildRandomCase("RandomGridAllLiquids", 0, kAllLiquidMaterials));
+  cases.push_back(BuildRandomCase("RandomGridOneMaterial", 1, 0));
+  return cases;
+}
+
+std::expected<std::unique_ptr<DistanceScene>, PressureFailure>
+BuildDistanceScene(RunOn run_on, const DistanceCase& distance_case) {
+  if (distance_case.material_is_counted.size() != kMaterialCount) {
+    return BuildBadInput();
+  }
+  auto scene = std::make_unique<DistanceScene>();
+  scene->distance_case = distance_case;
+  scene->run_on = run_on;
+  if (const std::expected<void, PressureFailure> grids = BuildSceneGrids(*scene); !grids.has_value()) {
+    return std::unexpected(grids.error());
+  }
+  const std::vector<particles::MaterialParticlesSettings> materials = BuildLiquids();
+  auto eighths = BuildCellEighthParticles(run_on, *scene->grid, distance_case.z_limit, materials, scene->grid_on_cpu);
+  if (!eighths.has_value()) {
+    return std::unexpected(ToPressureFailure(eighths.error()));
+  }
+  scene->eighths = std::make_unique<CellEighthParticles>(std::move(*eighths));
+  auto held = BuildHeldPressureBuffers(BuildSizesForBlocks(scene->grid->counts().cell_blocks), run_on);
+  if (!held.has_value()) {
+    return std::unexpected(held.error());
+  }
+  scene->held = std::move(*held);
+  return scene;
+}
+
+SurfaceDistanceInputs BuildDistanceInputs(const DistanceScene& scene) {
+  return {
+      .grid = scene.grid,
+      .blocks = scene.grid->all_blocks(),
+      .particles_try = &scene.eighths->particles_try,
+      .material_is_counted = scene.distance_case.material_is_counted,
+      .material_index = scene.distance_case.material_index,
+      .particle_radius_in_cell_widths = scene.distance_case.particle_radius_in_cell_widths,
+      .surface_tension_max = scene.distance_case.surface_tension_max,
+  };
+}
+
+std::expected<DistanceFieldsOnCpu, PressureFailure>
+ReadDistanceFields(const SurfaceDistances& distances, const PressureBuffers& buffers) {
+  const std::size_t corner_count = std::size_t{distances.block_count} * grid::kCornerPlacesPerBlock;
+  const std::size_t centre_count = std::size_t{distances.block_count} * grid::kCellPlacesPerBlock;
+  DistanceFieldsOnCpu fields;
+  fields.at_corners.resize(corner_count);
+  fields.at_centers.resize(centre_count);
+  fields.around_surface_cells.resize(distances.around_surface_cells.size());
+  const std::expected<void, BufferError> corners_read =
+      ReadBuffer<double>(*distances.at_corners, 0, std::span<double>(fields.at_corners));
+  if (!corners_read.has_value()) {
+    return std::unexpected(ToPressureFailure(corners_read.error(), corner_count * sizeof(double)));
+  }
+  const std::expected<void, BufferError> centres_read =
+      ReadBuffer<double>(*distances.at_centers, 0, std::span<double>(fields.at_centers));
+  if (!centres_read.has_value()) {
+    return std::unexpected(ToPressureFailure(centres_read.error(), centre_count * sizeof(double)));
+  }
+  const std::expected<void, BufferError> records_read = ReadBuffer<DistancesAtCurvaturePoints>(
+      ToPressureArrays(buffers).curvature_point_distances,
+      0,
+      std::span<DistancesAtCurvaturePoints>(fields.around_surface_cells)
+  );
+  if (!records_read.has_value()) {
+    return std::unexpected(ToPressureFailure(records_read.error(), 0));
+  }
+  return fields;
+}
+
+std::expected<std::unique_ptr<ReplayCall>, PressureFailure> BuildReplayCall(const DistanceScene& scene) {
+  auto replay = std::make_unique<ReplayCall>();
+  const DistanceCase& distance_case = scene.distance_case;
+  replay->is_read = BuildReadMaskOfCase(distance_case);
+  replay->fields.resize(replay->is_read.size());
+  std::uint64_t read_particle_count = 0;
+  for (std::size_t material = 0; material < replay->is_read.size(); ++material) {
+    if (replay->is_read[material] == 0) {
+      continue;
+    }
+    const auto fields = particles::BuildFieldsToRead(scene.eighths->particles_try, material, scene.grid->all_blocks());
+    if (!fields.has_value()) {
+      return std::unexpected(ToPressureFailure(fields.error()));
+    }
+    replay->fields[material] = *fields;
+    read_particle_count += fields->particle_count;
+  }
+  const grid::GridTables tables = scene.grid->tables(RunOn::kCpu);
+  replay->corner_distance.assign(std::size_t{tables.block_count} * grid::kCornerPlacesPerBlock, 0.0);
+  replay->centre_distance.assign(std::size_t{tables.block_count} * grid::kCellPlacesPerBlock, 0.0);
+  replay->records.resize(std::size_t{tables.block_count} * grid::kCellPlacesPerBlock);
+  replay->call = {
+      .tables = tables,
+      .blocks = scene.grid->all_blocks(),
+      .fields = replay->fields.data(),
+      .is_read = replay->is_read.data(),
+      .material_count = static_cast<std::uint32_t>(replay->fields.size()),
+      .particle_radius_in_cell_widths = distance_case.particle_radius_in_cell_widths,
+      .largest_particle_radius =
+          ComputeLargestParticleRadius(distance_case.particle_radius_in_cell_widths, tables.frame, read_particle_count),
+      .curvature_rule = ComputeCurvatureRuleOfCase(distance_case),
+      .corner_distance = replay->corner_distance.data(),
+      .centre_distance = replay->centre_distance.data(),
+  };
+  return replay;
+}
+
+}  // namespace fluidity::pressure

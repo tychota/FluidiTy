@@ -1,0 +1,145 @@
+// Test-only: the scenes of the distance to the liquid surface that its every-thread-order test, its GPU test and its
+// no-GPU test share.
+//
+// Purpose: give every test of the GPU half of ComputeDistanceToSurface the same few grids, with the same particles,
+//   buffers and inputs, built on the CPU or on the GPU, and the arrays the replay of a GPU launch needs on the CPU.
+//
+// Idea: a case names a grid (a box of cells, a box of two size levels or one of the random grids of four size levels),
+//   the height below which every cell holds eight particles of material 0, the counted materials, the field asked for
+//   and the surface tension. A scene is the grid of that case on one processor with its particles in one open try,
+//   grouped, and the buffers the call writes. A GPU scene builds the grid and the particles on the GPU from the same
+//   cells as the CPU scene, so the two scenes hold the same particles. ReadDistanceFields copies the fields a call
+//   wrote to the CPU, from either processor. BuildReplayCall gives the CPU call of the per-item steps for the replay of
+//   a launch, with arrays of its own that start at zero, and the curvature rule worked out here from the case, not by
+//   ComputeDistanceToSurface, so a replay checks that function's own set-up too.
+//   Example: the case "BoxAllLiquidsWithTension" is a box of 8 x 8 x 8 cells of 0.05 m with particles in every cell
+//   whose centre is below 0.2 m: 4 layers of 64 cells, so 256 cells and 2,048 particles; its curvature cells are the
+//   liquid cells that touch air or the edge of the grid.
+//
+// Words:
+//   case   the choices that make a scene: the grid, the liquid, the counted materials and the field
+//   scene  the grid, the particles and the buffers of one case on one processor
+// Owns:    DistanceGridKind, DistanceCase, BuildDistanceCases, DistanceScene, BuildDistanceScene,
+//          BuildDistanceInputs, DistanceFieldsOnCpu, ReadDistanceFields, ReplayCall, BuildReplayCall
+// Uses:    CPU-only guard (base/cpu_only.h), RunOn, TestGrid, CellEighthParticles, PressureBuffersHeld
+//          (pressure/testing/pressure_scenes.h), SurfaceDistanceInputs, SurfaceDistances (pressure/liquid_surface.h),
+//          DistanceToSurfaceCall (pressure/distance_to_surface_steps.h), DistancesAtCurvaturePoints
+//          (pressure/surface_tension.h), PressureFailure, PressureBuffers
+// Implementation uses: BuildBoxGrid, BuildTwoLevelGrid, BuildCellEighthParticles, BuildHeldPressureBuffers
+//          (pressure/testing/pressure_scenes.h), FindRandomGridsWithCheckers, BuildTestGrid
+//          (grid/testing/grid_support.h), BuildFieldsToRead (particles/particle_fields.h)
+// Used by: the tests of the distance to the surface (the library fluidity_pressure_test_support), never the library
+//          itself
+// Read:    docs/method-paper/fluidity-method.typ <sec-liquid-surface>
+
+#pragma once
+
+// The guard comes first, so GPU code that includes this file stops at the guard before any library header.
+#include "fluidity/base/cpu_only.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "fluidity/base/run_on.h"
+#include "fluidity/grid/staggered_grid.h"
+#include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/particles/particle_fields.h"
+#include "fluidity/pressure/distance_to_surface_steps.h"
+#include "fluidity/pressure/liquid_surface.h"
+#include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/surface_tension.h"
+#include "fluidity/pressure/testing/pressure_scenes.h"
+
+namespace fluidity::pressure {
+
+// Which grid a case is built on.
+enum class DistanceGridKind : std::uint8_t {
+  // BuildBoxGrid: 8 x 8 x 8 cells of DistanceCase::box_cell_width from the origin, 8 cell blocks of one size level.
+  kBox,
+  // BuildTwoLevelGrid: big cells of 0.2 m, 4 x 4 x 4 of them from {-0.4, -0.4, -0.4} m, the 8 with centres at -0.1 and
+  // 0.1 m on each axis split into cells of 0.1 m.
+  kTwoSizeLevels,
+  kRandom,  // One of the random grids of four size levels (grid::FindRandomGridsWithCheckers), by random_grid_index.
+};
+
+// The choices of one scene.
+struct DistanceCase {
+  std::string name;
+  DistanceGridKind grid_kind = DistanceGridKind::kBox;
+  std::size_t random_grid_index = 0;  // Which random grid, for kRandom.
+  double box_cell_width = 0.05;  // m. The width of the cells of a kBox grid.
+  double z_limit = 0;  // m. Every active cell whose centre is below this holds 8 particles of material 0.
+  std::vector<std::uint8_t> material_is_counted;  // One entry for each of the scene's materials.
+  std::uint32_t material_index = kAllLiquidMaterials;  // The field asked for.
+  double surface_tension_max = 0;  // N/m.
+  double particle_radius_in_cell_widths = 0.5;
+};
+
+// The cases of the tests: a box with every liquid counted and with one material, a box with no counted material, two
+// size levels with and without surface tension, and two random grids of four size levels, one for each field.
+std::vector<DistanceCase> BuildDistanceCases();
+
+// A case built on one processor. Held through a pointer, since the grid, the particles and the buffers point into each
+// other and must not move.
+struct DistanceScene {
+  DistanceCase distance_case;
+  std::optional<grid::TestGrid> cpu_grid;  // The grid built on the CPU by the scene; empty for a random grid.
+  std::optional<grid::TestGrid> gpu_grid;  // The grid built on the GPU by the scene; empty for a CPU scene.
+  const grid::StaggeredGrid* grid = nullptr;  // The grid of the run: on `run_on`.
+  const grid::StaggeredGrid* grid_on_cpu = nullptr;  // The same grid built on the CPU.
+  // Declared after the grids, which it was built from, so it is destroyed first. Never null in a built scene.
+  std::unique_ptr<CellEighthParticles> eighths;
+  PressureBuffersHeld held;
+  RunOn run_on = RunOn::kCpu;
+};
+
+// Builds the grid of `distance_case` on `run_on`, 8 particles of material 0 in each cell below the height, two liquid
+// materials, and buffers for the grid's blocks with two one-material fields.
+// Fails: kRunOnCallFailed (a GPU without a GPU, from the grid or the buffers); the failure of the grid, the particles
+//   or the buffers, mapped to a PressureFailure; kBadInput when the case's list of counted materials does not hold two
+//   entries, or names a random grid that does not exist.
+std::expected<std::unique_ptr<DistanceScene>, PressureFailure>
+BuildDistanceScene(RunOn run_on, const DistanceCase& distance_case);
+
+// The inputs of ComputeDistanceToSurface for `scene`, over every block of its grid.
+SurfaceDistanceInputs BuildDistanceInputs(const DistanceScene& scene);
+
+// The fields a call wrote, on the CPU: every corner place, every cell place of the range's blocks, and the curvature
+// records.
+struct DistanceFieldsOnCpu {
+  std::vector<double> at_corners;  // m, one for each corner place of the grid.
+  std::vector<double> at_centers;  // m, one for each cell place of the grid's blocks.
+  std::vector<DistancesAtCurvaturePoints> around_surface_cells;  // As SurfaceDistances::around_surface_cells.
+};
+
+// Copies the arrays of `distances` to the CPU, from the processor of `buffers`. The records are read from the buffers'
+// curvature_point_distances, whose first around_surface_cells.size() entries they are.
+// Fails: the failure of a read, mapped to a PressureFailure.
+std::expected<DistanceFieldsOnCpu, PressureFailure>
+ReadDistanceFields(const SurfaceDistances& distances, const PressureBuffers& buffers);
+
+// The CPU call of the per-item steps for the replay of a launch, with the arrays it writes.
+struct ReplayCall {
+  std::vector<particles::ParticleFields> fields;  // One for each material, as the scene's try holds them.
+  std::vector<std::uint8_t> is_read;
+  std::vector<double> corner_distance;  // Start at 0.
+  std::vector<double> centre_distance;  // Start at 0.
+  std::vector<DistancesAtCurvaturePoints> records;  // One for each cell place of the grid, start at 0.
+  DistanceToSurfaceCall call;  // Points into the arrays above and into the scene.
+};
+
+// Builds the call of the steps for a CPU scene, over every block of its grid: the arrays of the counted materials, the
+// mask of the materials the field reads, the largest radius from the width of size level 0, and the curvature rule of
+// the case: none without surface tension, the liquid cells beside air for the all-liquids field, else the cells near
+// the surface.
+// Requires: the scene is on the CPU.
+// Fails: the failure of BuildFieldsToRead, mapped to a PressureFailure.
+std::expected<std::unique_ptr<ReplayCall>, PressureFailure> BuildReplayCall(const DistanceScene& scene);
+
+}  // namespace fluidity::pressure

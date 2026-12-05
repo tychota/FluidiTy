@@ -616,12 +616,15 @@ TEST(ComputeDistanceToSurface, BuffersBuiltForFewerBlocks_IsWrongGridVersion) {
   EXPECT_EQ(distances.error().magnitude, 8.0);
 }
 
-TEST(CheckCallIsOnCpu, AnyGpu_IsRunOnCallFailed) {
-  EXPECT_TRUE(CheckCallIsOnCpu(RunOn::kCpu, RunOn::kCpu, RunOn::kCpu).has_value());
-  const std::array<std::expected<void, PressureFailure>, 3> failures = {
-      CheckCallIsOnCpu(RunOn::kGpu, RunOn::kCpu, RunOn::kCpu),
-      CheckCallIsOnCpu(RunOn::kCpu, RunOn::kGpu, RunOn::kCpu),
-      CheckCallIsOnCpu(RunOn::kCpu, RunOn::kCpu, RunOn::kGpu),
+TEST(CheckCallIsOnOneProcessor, Mixed_IsRunOnCallFailed) {
+  EXPECT_TRUE(CheckCallIsOnOneProcessor(RunOn::kCpu, RunOn::kCpu, RunOn::kCpu).has_value());
+  const std::array<std::expected<void, PressureFailure>, 6> failures = {
+      CheckCallIsOnOneProcessor(RunOn::kGpu, RunOn::kCpu, RunOn::kCpu),
+      CheckCallIsOnOneProcessor(RunOn::kCpu, RunOn::kGpu, RunOn::kCpu),
+      CheckCallIsOnOneProcessor(RunOn::kCpu, RunOn::kCpu, RunOn::kGpu),
+      CheckCallIsOnOneProcessor(RunOn::kGpu, RunOn::kGpu, RunOn::kCpu),
+      CheckCallIsOnOneProcessor(RunOn::kGpu, RunOn::kCpu, RunOn::kGpu),
+      CheckCallIsOnOneProcessor(RunOn::kCpu, RunOn::kGpu, RunOn::kGpu),
   };
   for (const std::expected<void, PressureFailure>& failure : failures) {
     ASSERT_FALSE(failure.has_value());
@@ -774,6 +777,50 @@ TEST(DistanceToSurfaceSteps, RootBlockSpan_HoldsTheBlockCoordinatesOfAnId) {
           grid::ComputePackedId(grid::kIdCellMark, grid::SizeLevel{0}, {.x = wide.first_block_coord, .y = 0, .z = 0}),
   };
   EXPECT_EQ(grid::ToCellCoord(lowest_root).x, -65536);
+}
+
+TEST(DistanceToSurfaceSteps, RootBlockSpan_BallBeyondOneEnd_HoldsBothEndsToTheRange) {
+  // A ball wholly above the range gives the last block coordinate twice, one wholly below the first twice; neither end
+  // is left outside the range of an integer.
+  const RootBlockSpan above = ComputeRootBlockSpan(0.0, 0.2, 1e30, 1.0);
+  EXPECT_EQ(above.first_block_coord, 65535);
+  EXPECT_EQ(above.last_block_coord, 65535);
+  const RootBlockSpan below = ComputeRootBlockSpan(0.0, 0.2, -1e30, 1.0);
+  EXPECT_EQ(below.first_block_coord, -65536);
+  EXPECT_EQ(below.last_block_coord, -65536);
+}
+
+TEST(DistanceToSurfaceSteps, LargestParticleRadius_IsTheRadiusOfSizeLevelZeroOrZeroWithNoParticle) {
+  const auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = 8, .y = 8, .z = 8});
+  ASSERT_TRUE(test_grid.has_value());
+  const grid::GridFrame& frame = test_grid->grid.tables(RunOn::kCpu).frame;
+
+  EXPECT_EQ(ComputeLargestParticleRadius(kHalfWidthRadius, frame, 3), kHalfWidthRadius * kCellWidth);
+  EXPECT_EQ(ComputeLargestParticleRadius(kQuarterWidthRadius, frame, 1), kQuarterWidthRadius * kCellWidth);
+  EXPECT_EQ(ComputeLargestParticleRadius(kHalfWidthRadius, frame, 0), 0.0);
+}
+
+TEST(DistanceToSurfaceSteps, ItemFailureOfACornerPlace_PutsItInTheMagnitude) {
+  const PressureFailure corner = ToDistanceItemFailure(PressureError::kNotFinite, kPassCorners, 126);
+  EXPECT_EQ(corner.error, PressureError::kNotFinite);
+  EXPECT_EQ(corner.magnitude, 126.0);
+  EXPECT_EQ(corner.cell_index.value, grid::kNoIndex);
+}
+
+TEST(DistanceToSurfaceSteps, ItemFailureOfACellPlace_PutsItInTheCell) {
+  const PressureFailure centre = ToDistanceItemFailure(PressureError::kNotFinite, kPassCentres, 70);
+  EXPECT_EQ(centre.cell_index.value, 70U);
+  EXPECT_EQ(centre.magnitude, 0.0);
+  const PressureFailure point = ToDistanceItemFailure(PressureError::kInternalFault, kPassCurvaturePoints, 71);
+  EXPECT_EQ(point.error, PressureError::kInternalFault);
+  EXPECT_EQ(point.cell_index.value, 71U);
+}
+
+TEST(DistanceToSurfaceSteps, ParticleSizeLevelKey_OrdersByMaterialThenParticle) {
+  EXPECT_LT(ComputeParticleSizeLevelKey(0, 5), ComputeParticleSizeLevelKey(0, 6));
+  EXPECT_LT(ComputeParticleSizeLevelKey(0, 4000000000ULL), ComputeParticleSizeLevelKey(1, 0));
+  EXPECT_EQ(ComputeParticleSizeLevelKey(0, 0xFFFFFFFFULL), kInternalFaultFailureKey);
+  EXPECT_NE(ComputeParticleSizeLevelKey(0, 0), ComputeDistanceFailureKey(kPassCorners, 0, 0));
 }
 
 TEST(ComputeDistanceToSurface, GeometryMark_IsZeroAfterTheAllLiquidsFieldAndOneMaterialCurvatureCells) {
