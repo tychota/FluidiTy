@@ -1,0 +1,31 @@
+src/fluidity/pressure/distance_to_surface_cpu.cc
+  s_692660330c23af::t_a6efacfd62ceac 14,38-39,41
+src/fluidity/pressure/liquid_surface.distance.test.cc
+  s_692660330c23af::t_8b2a0acfa4fadb 17,20,50-51,68,158-163,167-168,170,277-284,322-323,335,347,349-350,360,364,374,376-377,382-383,416,421,464-465,497,632-633,644,647,652,654-655,674,680,691,737-738,786,788-789,802-809,841,874-875,892,925,961-963
+src/fluidity/pressure/testing/pressure_scenes.cc
+  s_692660330c23af::t_39b649373184e9 5,9,25,29,40,42,44,49,512-782
+src/fluidity/pressure/testing/pressure_scenes.h
+  s_692660330c23af::t_37b2c472083a7b 17-19,21-23,28-30,33-34,50,57,64,66,70,206-317
+src/fluidity/pressure/testing/pressure_scenes.test.cc
+  s_692660330c23af::t_eeecf2c7eb408f 8,12-13,15-16,19,23,25-27,29,35,37,41-42,315-601
+tests/pressure/distance_to_surface_sets.test.cc
+  s_692660330c23af::t_e3b69132494b62 17,119-120,122,245-247,286,343-344,353-357,359,423
+tools/check_rules_allowed_names.txt
+  s_692660330c23af::t_f188fc68dedaf3 20
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "73c7702fe4db479b4d36130a7e305d802a333863",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
