@@ -13,9 +13,7 @@ namespace fluidity::pressure {
 namespace {
 
 constexpr double kCellWidth = 0.035;  // m
-constexpr int kPointCount = 18;
-
-using Distances = std::array<double, kPointCount>;
+using Distances = std::array<double, kCurvaturePointCount>;
 
 // The distance field |p - centre| - radius of a sphere, in m.
 struct SphereField {
@@ -31,8 +29,9 @@ struct SphereField {
 };
 
 // Fills `distances` with the sphere's distance at the 18 curvature points of the cell centred at `cell_centre` (m).
-void ComputeSphereDistancesAround(const SphereField& field, Vec3 cell_centre, double width, Distances& distances) {
-  for (int point = 0; point < kPointCount; ++point) {
+template <typename Field>
+void ComputeSphereDistancesAround(const Field& field, Vec3 cell_centre, double width, Distances& distances) {
+  for (int point = 0; point < kCurvaturePointCount; ++point) {
     const grid::CellCoord offset = ToCurvaturePointOffset(point);
     distances[point] = field.ComputeDistance({
         .x = cell_centre.x + offset.x * width,
@@ -42,9 +41,19 @@ void ComputeSphereDistancesAround(const SphereField& field, Vec3 cell_centre, do
   }
 }
 
-double ComputeSphereCurvature(double radius_in_widths) {
-  const double radius = radius_in_widths * kCellWidth;
-  const SphereField field{.centre = {.x = 0, .y = 0, .z = 0}, .radius = radius};
+// The field (|p|^2 - R^2) / (2 R), in m: the zero level is the sphere of radius R about the origin and the gradient
+// has length 1 on it, but away from it the gradient length is |p| / R, so the field is not a distance.
+struct QuadraticSphereField {
+  double radius;  // m
+
+  [[nodiscard]] double ComputeDistance(Vec3 point) const {
+    const double squared_norm = point.x * point.x + point.y * point.y + point.z * point.z;
+    return (squared_norm - radius * radius) / (2 * radius);
+  }
+};
+
+template <typename Field>
+double ComputeSphereCurvature(const Field& field, double radius) {
   // A surface cell at (0.3 R, 0.5 R, sqrt(0.66) R) is off every axis, so no symmetry hides an error.
   const Vec3 cell_centre{.x = 0.3 * radius, .y = 0.5 * radius, .z = std::sqrt(1 - 0.09 - 0.25) * radius};
   Distances distances{};
@@ -55,6 +64,11 @@ double ComputeSphereCurvature(double radius_in_widths) {
       PressureError::kNone
   );
   return curvature;
+}
+
+double ComputeSphereCurvature(double radius_in_widths) {
+  const double radius = radius_in_widths * kCellWidth;
+  return ComputeSphereCurvature(SphereField{.centre = {.x = 0, .y = 0, .z = 0}, .radius = radius}, radius);
 }
 
 TEST(ComputeSurfaceTensionStepLimit, WaterAt35Millimetres_Is0p2165) {
@@ -70,10 +84,18 @@ TEST(ComputeSurfaceCurvature, SphereDistances_AreTwoOverRadius) {
   EXPECT_NEAR(ComputeSphereCurvature(16) * 16 * kCellWidth, 2.0, 2.0 * 0.005);
 }
 
+TEST(ComputeSurfaceCurvature, NonDistanceSphereField_IsTwoOverRadius) {
+  // Centred differences are exact on this quadratic, so the curvature is 2 / R to rounding. Without the n (H n) term
+  // it is 3 / R.
+  const double radius = 8 * kCellWidth;
+  const double curvature = ComputeSphereCurvature(QuadraticSphereField{.radius = radius}, radius);
+  EXPECT_NEAR(curvature * radius, 2.0, 2.0 * 1e-9);
+}
+
 TEST(ComputeSurfaceCurvature, PlaneDistances_AreZero) {
   // Distance = 0.3 x + 0.4 y + 0.5 z + 0.01 is linear, so every second difference is 0.
   Distances distances{};
-  for (int point = 0; point < kPointCount; ++point) {
+  for (int point = 0; point < kCurvaturePointCount; ++point) {
     const grid::CellCoord offset = ToCurvaturePointOffset(point);
     distances[point] = 0.01 + kCellWidth * (0.3 * offset.x + 0.4 * offset.y + 0.5 * offset.z);
   }
@@ -105,7 +127,7 @@ TEST(ComputeSurfaceCurvature, NotFiniteDistance_IsNotFinite) {
 TEST(ToCurvaturePointOffset, EighteenPointsByZThenYThenX) {
   // The outer pair of braces is std::array's own storage, so it takes no trailing comma.
   // NOLINTBEGIN(readability-trailing-comma)
-  const std::array<std::array<int, 3>, kPointCount> expected = {{
+  const std::array<std::array<int, 3>, kCurvaturePointCount> expected = {{
       {0, -1, -1},
       {-1, 0, -1},
       {0, 0, -1},
@@ -126,7 +148,7 @@ TEST(ToCurvaturePointOffset, EighteenPointsByZThenYThenX) {
       {0, 1, 1},
   }};
   // NOLINTEND(readability-trailing-comma)
-  for (int point = 0; point < 18; ++point) {
+  for (int point = 0; point < kCurvaturePointCount; ++point) {
     const grid::CellCoord offset = ToCurvaturePointOffset(point);
     EXPECT_EQ(offset.x, expected[point][0]) << point;
     EXPECT_EQ(offset.y, expected[point][1]) << point;
