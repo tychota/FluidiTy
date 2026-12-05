@@ -165,16 +165,10 @@ std::expected<ReadParticles, PressureFailure> ReadMaterialArrays(
   return read;
 }
 
-// For this file only: the largest radius of any read particle, in m: the radius of the read particle with the smallest
-// size level value, since the widest cells give the widest balls. 0 when no particle is read. A particle whose size
-// level is not below grid::kMaxSizeLevels counts as size level 0 here, the widest, so the bound stays valid; the steps
-// report it.
-double FindLargestParticleRadius(
-    const SurfaceDistanceInputs& inputs,
-    const ReadParticles& read,
-    const grid::GridFrame& frame
-) {
-  int smallest_size_level_value = grid::kMaxSizeLevels;
+// For this file only: step 5, the last check. Checks that every read particle has a size level below
+// grid::kMaxSizeLevels, before any pass runs, so the answer does not depend on which blocks the walk reads. Fails with
+// kBadInput and the size level value as magnitude.
+std::expected<void, PressureFailure> CheckParticleSizeLevels(const ReadParticles& read) {
   for (std::size_t material = 0; material < read.fields.size(); ++material) {
     if (read.is_read[material] == 0) {
       continue;
@@ -182,15 +176,33 @@ double FindLargestParticleRadius(
     const particles::ParticleFields& fields = read.fields[material];
     for (std::size_t particle = 0; particle < fields.particle_count; ++particle) {
       const int size_level_value = static_cast<int>(static_cast<std::uint8_t>(fields.size_level[particle]));
-      const int bounded_value = size_level_value < grid::kMaxSizeLevels ? size_level_value : 0;
-      smallest_size_level_value = std::min(smallest_size_level_value, bounded_value);
+      if (size_level_value >= grid::kMaxSizeLevels) {
+        return BuildFailure(PressureError::kBadInput, static_cast<double>(size_level_value));
+      }
     }
   }
-  if (smallest_size_level_value >= grid::kMaxSizeLevels) {
+  return {};
+}
+
+// For this file only: the largest radius of any read particle, in m: the radius of a particle of size level 0, the
+// widest cell, so it needs no scan and is the same bound on every processor. 0 when no particle is read, so a call
+// with no liquid gives the cap whatever the radius. The walk stays exact; it prunes less only when no particle of size
+// level 0 exists.
+double ComputeLargestParticleRadius(
+    const SurfaceDistanceInputs& inputs,
+    const ReadParticles& read,
+    const grid::GridFrame& frame
+) {
+  std::size_t read_particle_count = 0;
+  for (std::size_t material = 0; material < read.fields.size(); ++material) {
+    if (read.is_read[material] != 0) {
+      read_particle_count += read.fields[material].particle_count;
+    }
+  }
+  if (read_particle_count == 0) {
     return 0;
   }
-  const double widest_width = grid::ComputeCellWidth(frame, static_cast<grid::SizeLevel>(smallest_size_level_value));
-  return inputs.particle_radius_in_cell_widths * widest_width;
+  return inputs.particle_radius_in_cell_widths * grid::ComputeCellWidth(frame, grid::SizeLevel{0});
 }
 
 // For this file only: the rule that chooses the curvature cells: none without surface tension, else the liquid cells
@@ -305,7 +317,8 @@ CheckCallIsOnCpu(RunOn grid_run_on, RunOn buffers_run_on, RunOn particle_arrays_
 std::expected<SurfaceDistances, PressureFailure>
 ComputeDistanceToSurface(const SurfaceDistanceInputs& inputs, PressureBuffers& buffers) {
   // Steps: 1 check the mask  2 check the material index  3 check the range and the numbers  4 check the buffers
-  //   5 read the arrays of the particles and check the grouping  6 corners  7 centres  8 curvature cells
+  //   5 read the arrays of the particles, check the grouping and the size levels  6 corners  7 centres
+  //   8 curvature cells
   assert(inputs.grid != nullptr && inputs.particles_try != nullptr);
   PressureArrays& arrays = ToPressureArrays(buffers);
 
@@ -329,7 +342,7 @@ ComputeDistanceToSurface(const SurfaceDistanceInputs& inputs, PressureBuffers& b
       !checked.has_value()) {
     return std::unexpected(checked.error());
   }
-  // Step 5: the processors, the arrays of each read material, then the grouping.
+  // Step 5: the processors, the arrays of each read material, then the grouping and the size levels.
   if (const std::expected<void, PressureFailure> on_cpu =
           CheckCallIsOnCpu(inputs.grid->run_on(), buffers.run_on(), RunOn::kCpu);
       !on_cpu.has_value()) {
@@ -343,6 +356,9 @@ ComputeDistanceToSurface(const SurfaceDistanceInputs& inputs, PressureBuffers& b
           particles::CheckGrouping(*inputs.particles_try, *inputs.grid, particles::GroupingSettings{});
       !grouped.has_value()) {
     return std::unexpected(ToPressureFailure(grouped.error()));
+  }
+  if (const std::expected<void, PressureFailure> sized = CheckParticleSizeLevels(*read); !sized.has_value()) {
+    return std::unexpected(sized.error());
   }
 
   // The geometry mark goes to 0 before the first write of the all-liquids field and of the curvature cells, which a
@@ -359,7 +375,7 @@ ComputeDistanceToSurface(const SurfaceDistanceInputs& inputs, PressureBuffers& b
       .is_read = read->is_read.data(),
       .material_count = static_cast<std::uint32_t>(read->fields.size()),
       .particle_radius_in_cell_widths = inputs.particle_radius_in_cell_widths,
-      .largest_particle_radius = FindLargestParticleRadius(inputs, *read, inputs.grid->tables(RunOn::kCpu).frame),
+      .largest_particle_radius = ComputeLargestParticleRadius(inputs, *read, inputs.grid->tables(RunOn::kCpu).frame),
       .curvature_rule = curvature_rule,
       .corner_distance = outputs.corner_distance,
       .centre_distance = outputs.centre_distance,

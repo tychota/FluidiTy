@@ -711,6 +711,71 @@ TEST(ComputeDistanceToSurface, RadiusOverflow_IsNotFinite) {
   EXPECT_EQ(ToGeometryMark(*scene), 0U);
 }
 
+TEST(ComputeDistanceToSurface, RadiusWiderThanTheGrid_WalksEveryBlockOfSizeLevelZero) {
+  // A radius of 100 widths is 5 m on the box of 0.4 m: the ball of reach 5.1 m touches far more block positions than
+  // the grid has blocks, so every block of size level 0 is walked instead. One particle at {0.2, 0.2, 0.2} m.
+  const std::unique_ptr<Scene> scene = BuildOneParticleScene({.x = 0.2, .y = 0.2, .z = 0.2});
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 1> mask = {1};
+  constexpr double kWideRadiusInWidths = 100.0;
+
+  const auto distances = ComputeDistanceToSurface(BuildInputs(*scene, mask, kWideRadiusInWidths), *scene->held.buffers);
+
+  ASSERT_TRUE(distances.has_value());
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  // The particle's own corner is 5 m inside the ball, the corner 0.05 m away on x is 4.95 m inside, and the corner
+  // {0.4, 0, 0} is sqrt(0.12) m from the centre, 0.3464101615 m.
+  const std::uint32_t own_place = FindCornerPlaceAt(tables, {.x = 0.2, .y = 0.2, .z = 0.2});
+  const std::uint32_t near_place = FindCornerPlaceAt(tables, {.x = 0.25, .y = 0.2, .z = 0.2});
+  const std::uint32_t far_place = FindCornerPlaceAt(tables, {.x = 0.4, .y = 0.0, .z = 0.0});
+  ASSERT_NE(own_place, grid::kNoIndex);
+  ASSERT_NE(near_place, grid::kNoIndex);
+  ASSERT_NE(far_place, grid::kNoIndex);
+  EXPECT_NEAR(distances->at_corners->data()[own_place], -5.0, kTolerance);
+  EXPECT_NEAR(distances->at_corners->data()[near_place], -4.95, kTolerance);
+  EXPECT_NEAR(distances->at_corners->data()[far_place], std::sqrt(0.12) - 5.0, kTolerance);
+  const particles::ParticleFields fields = ReadMaterialZero(scene->particles_try, scene->test_grid.grid);
+  CheckAgainstScan(scene->test_grid.grid, fields, *distances, kWideRadiusInWidths);
+}
+
+TEST(ComputeDistanceToSurface, ReadParticleSizeLevelPastTheLimit_IsBadInputBeforeAnyPass) {
+  // Size level 16 is not below grid::kMaxSizeLevels. The particle lies far from the corner of place 0, so a pruned
+  // walk would never read it: the call must fail by the size level alone, and change nothing.
+  const std::unique_ptr<Scene> scene = BuildOneParticleScene({.x = 0.35, .y = 0.35, .z = 0.35});
+  ASSERT_NE(scene, nullptr);
+  const particles::ParticleFields fields = ReadMaterialZero(scene->particles_try, scene->test_grid.grid);
+  ASSERT_EQ(fields.particle_count, 1U);
+  // The array is the try's own memory, which the read form only promises not to change.
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast): the test makes the input a call cannot be given otherwise.
+  *const_cast<particles::ParticleSizeLevel*>(fields.size_level) = static_cast<particles::ParticleSizeLevel>(16);
+  const std::array<std::uint8_t, 1> mask = {1};
+  ToGeometryMark(*scene) = kMarkBefore;
+
+  const auto distances = ComputeDistanceToSurface(BuildInputs(*scene, mask, 0.5), *scene->held.buffers);
+
+  ASSERT_FALSE(distances.has_value());
+  EXPECT_EQ(distances.error().error, PressureError::kBadInput);
+  EXPECT_EQ(distances.error().magnitude, 16.0);
+  EXPECT_EQ(ToGeometryMark(*scene), kMarkBefore);
+}
+
+TEST(DistanceToSurfaceSteps, RootBlockSpan_HoldsTheBlockCoordinatesOfAnId) {
+  // Blocks of 0.2 m from the origin 0: the ball of reach 0.15 m around 0.3 m spans 0.15..0.45 m, blocks 0 to 2.
+  const RootBlockSpan inside = ComputeRootBlockSpan(0.0, 0.2, 0.3, 0.15);
+  EXPECT_EQ(inside.first_block_coord, 0);
+  EXPECT_EQ(inside.last_block_coord, 2);
+  // A reach beyond the coordinate range is held to -2^16..2^16 - 1, the block coordinates an id keeps, and the block
+  // at -2^16 is one of them.
+  const RootBlockSpan wide = ComputeRootBlockSpan(0.0, 0.2, 0.0, 1e30);
+  EXPECT_EQ(wide.first_block_coord, -65536);
+  EXPECT_EQ(wide.last_block_coord, 65535);
+  const grid::CellId lowest_root = {
+      .value =
+          grid::ComputePackedId(grid::kIdCellMark, grid::SizeLevel{0}, {.x = wide.first_block_coord, .y = 0, .z = 0}),
+  };
+  EXPECT_EQ(grid::ToCellCoord(lowest_root).x, -65536);
+}
+
 TEST(ComputeDistanceToSurface, GeometryMark_IsZeroAfterTheAllLiquidsFieldAndOneMaterialCurvatureCells) {
   const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 2);
   ASSERT_NE(scene, nullptr);

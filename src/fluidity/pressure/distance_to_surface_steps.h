@@ -9,21 +9,21 @@
 //   particles of the read materials, capped at +2 widths of the size level of the block that stores the point. A
 //   particle is a ball whose radius is particle_radius_in_cell_widths times the width of the particle's own size level,
 //   one product: particles are sized to their cell (eight per cell), so a radius in metres would leave the corners of
-//   big cells uncovered. Only the particles that can lower the distance are read. They are found by walking the
-//   tree of cell blocks from the blocks of size level 0 that the ball of reach cap + largest particle radius touches,
-//   into the smaller blocks of each block read, skipping a block whose box is farther than the distance found so far
-//   plus the largest particle radius. The 27 blocks of the point's own size level
-//   with the bigger block and the smaller blocks are not enough: a particle of a bigger cell has a ball as wide as its
-//   cell and can sit in a block of the same size level as the point's bigger block, beside it (a point in a block of
-//   size level 1 inside the first block of size level 0 and a particle in the second block of size level 0: see
-//   ParticleBeyondTheDesignNeighbourhood_IsStillFound). The minimum is exact in any order and a
-//   skipped block holds no particle that could lower it, so the result is the minimum over all the particles, to
-//   rounding. Three passes follow each other: pass 1 gives every corner place, pass 2 every cell place of the range,
-//   pass 3 the 18 curvature points of each curvature cell. A failing item is reported with its failure key (pass,
-//   place, detail), so the first failure is the same on every processor. A corner value is written at every lattice
-//   place of every block and is computed from the block that stores the point, so all the places of one point hold one
-//   value. Example: a particle of size level 0 in a grid with 0.05 m cells, radius 0.25 widths: its radius is 0.0125 m,
-//   and a point 0.1 m from its centre has the distance 0.0875 m.
+//   big cells uncovered. Only the particles that can lower the distance are read. They are found by walking the tree
+//   of cell blocks from the blocks of size level 0 that the ball of reach cap + largest particle radius touches, into
+//   the smaller blocks of each block read, and skipping a block whose box is farther than the distance found so far
+//   plus the largest particle radius. The 27 blocks of the point's own size level with the bigger block and the
+//   smaller blocks are not enough: a particle of a bigger cell has a ball as wide as its cell and can sit in a block
+//   of the same size level as the point's bigger block, beside it (a point in a block of size level 1 inside the
+//   first block of size level 0 and a particle in the second block of size level 0: see
+//   ParticleBeyondTheDesignNeighbourhood_IsStillFound). The minimum is exact in any order and a skipped block holds no
+//   particle that could lower it, so the result is the minimum over all the particles, to rounding. Three passes
+//   follow each other: pass 1 gives every corner place, pass 2 every cell place of the range, pass 3 the 18 curvature
+//   points of each curvature cell. A failing item is reported with its failure key (pass, place, detail), so the
+//   first failure is the same on every processor. A corner value is written at every lattice place of every block and
+//   is computed from the block that stores the point, so all the places of one point hold one value. Example: a
+//   particle of size level 0 in a grid with 0.05 m cells, radius 0.25 widths: its radius is 0.0125 m, and a point
+//   0.1 m from its centre has the distance 0.0875 m.
 //
 // Words:
 //   read material   a material whose particles are read: a liquid, never a gas marker or a blocking material
@@ -31,21 +31,20 @@
 //                   edge, or, for one material with surface tension, a cell with |centre distance| < 2 cell widths
 //   distance cap    +2 widths of the size level of the block that stores the value
 // Owns:    kPassCorners, kPassCentres, kPassCurvaturePoints, CurvatureRule, DistanceToSurfaceCall, DistanceResult,
-//          CurvatureCellResult, ComputeDistanceCap, ComputeDistanceAtPoint, ComputeCornerDistanceAt,
-//          FindStoringBlock, ComputeCentreDistanceAt, ComputeIsCurvatureCell, ComputeCurvaturePointDistanceAt,
-//          ComputeDistanceFailureKey
+//          CurvatureCellResult, ComputeDistanceCap, RootBlockSpan, ComputeRootBlockSpan, ComputeDistanceAtPoint,
+//          ComputeCornerDistanceAt, FindStoringBlock, ComputeCentreDistanceAt, ComputeIsCurvatureCell,
+//          ComputeCurvaturePointDistanceAt, ComputeDistanceFailureKey
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::Min, math::IsFinite (base/scalar_math.h), Vec3,
-// math::Length
-//          (base/vec3.h), GridTables, ComputeCellWidth, ToSizeLevel, ComputeCellCenter, ComputeIsActiveCellPlace,
-//          ComputeLocalPlaceCoord, FindCellLow, FindCellHigh (grid/grid_tables.h), ComputeCornerPosition,
-//          FindCornerPlaceInSizeLevel, LatticePoint (grid/cell_corners.h),
-//          FindFacePieces (grid/touching_cells.h), the id types (grid/grid_ids.h), ParticleFields, ToSizeLevel
-//          (particles/particle_fields.h), ToCurvaturePointOffset, kCurvaturePointCount (pressure/surface_tension.h),
-//          PressureError (pressure/pressure_error.h), ToPressureFailureKey, kFailureKeyPassLimit
+//          math::Length (base/vec3.h), GridTables, ComputeCellWidth, ToSizeLevel, ComputeCellCenter,
+//          ComputeIsActiveCellPlace, ComputeLocalPlaceCoord, FindCellLow, FindCellHigh, FindCellBlock
+//          (grid/grid_tables.h), ComputeCornerPosition, FindCornerPlaceInSizeLevel, LatticePoint
+//          (grid/cell_corners.h), FindFacePieces (grid/touching_cells.h), the id types, ComputePackedId, kIdCellMark,
+//          kMaxCoord (grid/grid_ids.h), ParticleFields, ToSizeLevel (particles/particle_fields.h),
+//          ToCurvaturePointOffset, kCurvaturePointCount (pressure/surface_tension.h), PressureError
+//          (pressure/pressure_error.h), ToPressureFailureKey, kFailureKeyPassLimit
 //          (pressure/pressure_status_record.h)
 // Used by: the CPU half of ComputeDistanceToSurface (pressure/distance_to_surface_cpu.cc), its GPU half and the tests
-// of
-//          the steps
+//          of the steps
 // Read:    docs/method-paper/fluidity-method.typ <sec-liquid-surface>
 
 #pragma once
@@ -96,8 +95,8 @@ struct DistanceToSurfaceCall {
   std::uint32_t material_count = 0;
   // No unit, above 0. A particle's radius is this times the width of its own size level (one product).
   double particle_radius_in_cell_widths = 0;
-  // m. The largest radius of any read particle: particle_radius_in_cell_widths times the width of the smallest size
-  // level value among the read particles; 0 when none is read. It bounds the blocks a point must look at.
+  // m. At least the radius of every read particle: particle_radius_in_cell_widths times the width of size level 0, the
+  // widest cell, or 0 when no particle is read. It bounds the blocks a point must look at.
   double largest_particle_radius = 0;
   CurvatureRule curvature_rule = CurvatureRule::kNone;
   double* corner_distance = nullptr;  // m, by corner place index of the whole grid. Written by pass 1, read for none.
@@ -156,10 +155,9 @@ ApplyBlockParticles(const DistanceToSurfaceCall& call, std::uint32_t block, Vec3
 
 // Computes the distance from `point` to the box of block `block`, in m: 0 for a point inside or on it.
 //
-// Method: the box of a block of size level l, with block coordinate c, is [origin + 4 c h_l, origin + (4 c + 4) h_l] on
-// each
-//   axis (a product then a sum); the distance is the length of the part of the point's offset that lies outside the box
-//   on each axis. No particle of the block is nearer to the point than this.
+// Method: the box of a block of size level l, with block coordinate c, is [origin + 4 c h_l, origin + (4 c + 4) h_l]
+//   on each axis (a product then a sum); the distance is the length of the part of the point's offset that lies
+//   outside the box on each axis. No particle of the block is nearer to the point than this.
 // Requires: block < tables.block_count.
 FLUIDITY_CPU_AND_GPU inline double
 ComputeDistanceToBlockBox(const grid::GridTables& tables, std::uint32_t block, Vec3 point) noexcept {
@@ -177,8 +175,8 @@ ComputeDistanceToBlockBox(const grid::GridTables& tables, std::uint32_t block, V
   return math::Length(outside);
 }
 
-// The most blocks waiting in the walk of one tree: one block, and 7 more for each size level the walk goes down, 15
-// levels.
+// The most blocks waiting in the walk of one tree: 8 for each of the grid::kMaxSizeLevels size levels. The real bound
+// is lower (1 + 7 x 14 = 99): each block read adds at most 8, and the walk goes down at most 14 size levels.
 inline constexpr int kMaxPendingBlocks = 8 * grid::kMaxSizeLevels;
 
 // Reads the particles of the tree of blocks under `root_block` into `*distance`: a block whose box is at least
@@ -214,36 +212,46 @@ ApplyBlockTree(const DistanceToSurfaceCall& call, std::uint32_t root_block, Vec3
   return PressureError::kNone;
 }
 
+// The first and the last block coordinate of size level 0 on one axis, both included.
+struct RootBlockSpan {
+  std::int32_t first_block_coord = 0;
+  std::int32_t last_block_coord = 0;
+};
+
 // Computes the first and the last block coordinate of size level 0 whose box can hold a particle within `reach` of
 // `coordinate`, on one axis: floor((coordinate - reach - origin) / block width) and floor((coordinate + reach - origin)
-// / block width), held to the range of a block coordinate. For this header's own functions.
-FLUIDITY_CPU_AND_GPU inline grid::CellCoord
+// / block width), held to the range of a block coordinate: -(kMaxCoord + 1) / 4 = -2^16 to kMaxCoord / 4 = 2^16 - 1,
+// the block coordinates an id keeps. For this header's own functions.
+FLUIDITY_CPU_AND_GPU inline RootBlockSpan
 ComputeRootBlockSpan(double origin, double block_width, double coordinate, double reach) noexcept {
-  const auto largest_block_coord = static_cast<double>(grid::kMaxCoord) / 4.0;
+  constexpr std::int32_t kSmallestBlockCoord = -(grid::kMaxCoord + 1) / 4;
+  constexpr std::int32_t kLargestBlockCoord = grid::kMaxCoord / 4;
+  const auto smallest_block_coord = static_cast<double>(kSmallestBlockCoord);
+  const auto largest_block_coord = static_cast<double>(kLargestBlockCoord);
   const double first = math::Floor((coordinate - reach - origin) / block_width);
   const double last = math::Floor((coordinate + reach - origin) / block_width);
   return {
-      .x = static_cast<std::int32_t>(math::Max(first, -largest_block_coord)),
-      .y = static_cast<std::int32_t>(math::Min(last, largest_block_coord)),
-      .z = 0,
+      .first_block_coord = static_cast<std::int32_t>(math::Max(first, smallest_block_coord)),
+      .last_block_coord = static_cast<std::int32_t>(math::Min(last, largest_block_coord)),
   };
 }
 
 // Computes the distance to the liquid surface at `point` (m, world), not above `cap` (m).
 //
 // Method: the distance starts at `cap`. Each block of size level 0 that the ball of reach cap +
-// call.largest_particle_radius
-//   around the point touches, found by its block coordinate, is walked with ApplyBlockTree. Each particle lowers the
-//   distance to |point - position| - radius, radius being call.particle_radius_in_cell_widths times the width of the
-//   particle's own size level. Differences of exact doubles, a product, a sum of squares and a square root: the same
-//   bits on the CPU and the GPU, unless a value is NaN.
+//   call.largest_particle_radius around the point touches is found by its block coordinate (its id is packed from
+//   the block coordinate, so the block at -2^16 is found too) and walked with ApplyBlockTree. Each particle lowers
+//   the distance to |point - position| - radius, radius being call.particle_radius_in_cell_widths times the width of
+//   the particle's own size level. Differences of exact doubles, a product, a sum of squares and a square root: the
+//   same bits on the CPU and the GPU, unless a value is NaN.
 // Units: m.
 // Example: one particle of size level 0 at the origin, 0.05 m cells, radius 0.25 widths, point {0.1, 0, 0}, cap 0.1:
-//   0.0875 m. With no particle read, the cap. A reach that is not finite is kNotFinite; a reach that touches more block
-//   positions than the grid has blocks walks the grid's blocks of size level 0 instead of counting positions.
-// Requires: the fields of every read material cover every block with a valid grouping; call.largest_particle_radius is
-// not
-//   below any read particle's radius; cap is finite.
+//   0.0875 m. With no particle read, the cap. A reach that is not finite is kNotFinite; a reach that touches more
+//   block positions than the grid has blocks walks the grid's blocks of size level 0 instead of counting positions.
+// Requires: the fields of every read material cover every block with a valid grouping, with no particle moved since
+//   (grid grouped with max_move_since_grouped 0), so every particle lies in the box of its block; a looser grouping
+//   must widen the skip test of ApplyBlockTree by the move, or a particle outside its block's box could be skipped.
+//   call.largest_particle_radius is not below any read particle's radius; cap is finite.
 FLUIDITY_CPU_AND_GPU inline DistanceResult
 ComputeDistanceAtPoint(const DistanceToSurfaceCall& call, Vec3 point, double cap) noexcept {
   double distance = cap;
@@ -253,11 +261,12 @@ ComputeDistanceAtPoint(const DistanceToSurfaceCall& call, Vec3 point, double cap
   }
   const double root_width = 4.0 * call.tables.frame.biggest_cell_width;
   const grid::GridFrame& frame = call.tables.frame;
-  const grid::CellCoord span_x = ComputeRootBlockSpan(frame.origin.x, root_width, point.x, reach);
-  const grid::CellCoord span_y = ComputeRootBlockSpan(frame.origin.y, root_width, point.y, reach);
-  const grid::CellCoord span_z = ComputeRootBlockSpan(frame.origin.z, root_width, point.z, reach);
-  const double span_block_count = (static_cast<double>(span_x.y) - span_x.x + 1.0)
-      * (static_cast<double>(span_y.y) - span_y.x + 1.0) * (static_cast<double>(span_z.y) - span_z.x + 1.0);
+  const RootBlockSpan span_x = ComputeRootBlockSpan(frame.origin.x, root_width, point.x, reach);
+  const RootBlockSpan span_y = ComputeRootBlockSpan(frame.origin.y, root_width, point.y, reach);
+  const RootBlockSpan span_z = ComputeRootBlockSpan(frame.origin.z, root_width, point.z, reach);
+  const double span_block_count = (static_cast<double>(span_x.last_block_coord) - span_x.first_block_coord + 1.0)
+      * (static_cast<double>(span_y.last_block_coord) - span_y.first_block_coord + 1.0)
+      * (static_cast<double>(span_z.last_block_coord) - span_z.first_block_coord + 1.0);
   if (span_block_count > static_cast<double>(call.tables.block_count)) {
     // The ball reaches more block positions than the grid has blocks: walk the blocks of size level 0 of the grid
     // instead.
@@ -272,12 +281,17 @@ ComputeDistanceAtPoint(const DistanceToSurfaceCall& call, Vec3 point, double cap
     }
     return {.distance = distance};
   }
-  for (std::int32_t block_z = span_z.x; block_z <= span_z.y; ++block_z) {
-    for (std::int32_t block_y = span_y.x; block_y <= span_y.y; ++block_y) {
-      for (std::int32_t block_x = span_x.x; block_x <= span_x.y; ++block_x) {
-        const grid::CellId low_cell =
-            grid::ToCellId(grid::SizeLevel{0}, {.x = 4 * block_x, .y = 4 * block_y, .z = 4 * block_z});
-        const grid::CellBlockIndex root = grid::FindCellBlock(call.tables, grid::ToCellBlockId(low_cell));
+  for (std::int32_t block_z = span_z.first_block_coord; block_z <= span_z.last_block_coord; ++block_z) {
+    for (std::int32_t block_y = span_y.first_block_coord; block_y <= span_y.last_block_coord; ++block_y) {
+      for (std::int32_t block_x = span_x.first_block_coord; block_x <= span_x.last_block_coord; ++block_x) {
+        const grid::CellBlockId root_id = {
+            .value = grid::ComputePackedId(
+                grid::kIdCellMark,
+                grid::SizeLevel{0},
+                {.x = block_x, .y = block_y, .z = block_z}
+            ),
+        };
+        const grid::CellBlockIndex root = grid::FindCellBlock(call.tables, root_id);
         if (root.value == grid::kNoIndex) {
           continue;
         }
@@ -297,8 +311,7 @@ ComputeDistanceAtPoint(const DistanceToSurfaceCall& call, Vec3 point, double cap
 // gives the same block, so the distance computed around it is the same at every place of the point.
 //
 // Method: the place's lattice point is the integer coordinate of the place in cells of its block's size level l; at
-// each
-//   size level m from the frame's smallest down to l the point has the coordinate 2^(m - l) times that, and
+//   each size level m from the frame's smallest down to l the point has the coordinate 2^(m - l) times that, and
 //   grid::FindCornerPlaceInSizeLevel looks for the blocks of size level m whose lattice holds it. The first size level
 //   with one gives the answer; the place's own block holds the point at size level l, so the search always ends there.
 // Requires: corner_place is a place of a block of the grid.

@@ -205,6 +205,48 @@ struct Counts {
   int grid_with_air_across_size_step_count = 0;  // Grids where "same size level only" leaves a cell out.
 };
 
+// Checks, to the bit, the centre distance of every cell place and the distance at every curvature point of every
+// record of `distances` against a scan of every particle, capped at 2 widths of the cell's own block. These are the
+// points where the pruned walk explores the most: on a half-filled grid the air above the liquid reaches the cap.
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ macro expands to a branch, and this check compares every place of a grid in loops.
+void CheckCentresAndCurvaturePointsAgainstScan(
+    const grid::GridTables& tables,
+    const particles::ParticleFields& fields,
+    const SurfaceDistances& distances,
+    std::size_t grid_index
+) {
+  const auto cap_of_cell = [&tables](grid::CellPlaceIndex cell) {
+    return 2.0 * grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
+  };
+  const std::uint32_t cell_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  for (std::uint32_t place = 0; place < cell_count; ++place) {
+    const grid::CellPlaceIndex cell = {.value = place};
+    const double expected =
+        std::min(ComputeDistanceByScan(fields, tables.frame, grid::ComputeCellCenter(tables, cell)), cap_of_cell(cell));
+    ASSERT_EQ(ToBits(distances.at_centers->data()[place]), ToBits(expected))
+        << "grid " << grid_index << " cell place " << place;
+  }
+  for (const DistancesAtCurvaturePoints& record : distances.around_surface_cells) {
+    const grid::CellPlaceIndex cell = record.cell_index;
+    const double cell_width =
+        grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
+    const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+    for (int point = 0; point < kCurvaturePointCount; ++point) {
+      const grid::CellCoord offset = ToCurvaturePointOffset(point);
+      const Vec3 position = {
+          .x = centre.x + (static_cast<double>(offset.x) * cell_width),
+          .y = centre.y + (static_cast<double>(offset.y) * cell_width),
+          .z = centre.z + (static_cast<double>(offset.z) * cell_width),
+      };
+      const double expected = std::min(ComputeDistanceByScan(fields, tables.frame, position), cap_of_cell(cell));
+      ASSERT_EQ(ToBits(record.distance[point]), ToBits(expected))
+          << "grid " << grid_index << " cell place " << cell.value << " point " << point;
+    }
+  }
+}
+// NOLINTEND(readability-function-cognitive-complexity)
+
 // Checks the liquid-beside-air cells of the all-liquids field against Task 20's reference and the near-surface cells of
 // the field of material 0 alone.
 void CheckCurvatureCells(GridScene& scene, std::size_t grid_index, Counts& counts) {
@@ -216,6 +258,7 @@ void CheckCurvatureCells(GridScene& scene, std::size_t grid_index, Counts& count
   const std::array<std::uint8_t, 2> mask = {1, 0};
   const auto all_liquids = ComputeDistanceToSurface(BuildInputs(scene, mask), *scene.held.buffers);
   ASSERT_TRUE(all_liquids.has_value()) << "grid " << grid_index;
+  CheckCentresAndCurvaturePointsAgainstScan(tables, fields, *all_liquids, grid_index);
   const std::vector<grid::CellId> actual = ToCellIds(tables, all_liquids->around_surface_cells);
   const auto beside_air =
       FindFirstCurvatureCellDifference(CurvatureCellRule::kLiquidBesideAir, scene.frame, scene.cells, scan, actual);

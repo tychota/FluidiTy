@@ -1,9 +1,8 @@
 // The distance to the liquid surface, from the particles of the liquid materials, and the solid geometry the solids
 // module gives the pressure stages.
 //
-// Purpose: give the stages that find the liquid surface one array of the distance to the surface at every corner place
-// and
-//   cell centre, and the distances at the curvature points of the cells that touch air.
+// Purpose: give the stages that find the liquid surface one array of the distance to the surface at every corner
+//   place and cell centre, and the distances at the curvature points of the cells that touch air.
 //
 // Idea: the distance to the surface at a point is the smallest of |point - particle position| - radius over the nearby
 //   particles of the liquid materials, capped at +2 widths of the size level of the block that stores the point (the
@@ -75,8 +74,8 @@ struct SurfaceDistances {
   // One entry per curvature cell, sorted by cell_index. Empty when surface_tension_max is 0.
   std::span<const DistancesAtCurvaturePoints> around_surface_cells;
   grid::GridVersion grid_version{};  // The version of the grid the arrays were written for.
-  std::uint32_t block_count =
-      0;  // The block count of that grid: the places [0, block_count x places per block) hold values.
+  // The block count of that grid: the places [0, block_count x places per block) hold values.
+  std::uint32_t block_count = 0;
 };
 
 // What ComputeDistanceToSurface reads. The arrays of buffers are written, so none of them is an input.
@@ -115,15 +114,14 @@ struct SurfaceDistanceInputs {
 // Units: m for every distance, N/m for surface_tension_max.
 // Order: ascending corner place, ascending cell place, then ascending cell place and curvature point. The failure
 //   reported is the first of that order, which is the one with the smallest failure key.
-// Requires: `buffers` is on the CPU and was built for at least as many blocks as the grid has; `inputs.grid` is on the
-// CPU.
-//   The grid and its particles are not changed during the call.
+// Requires: `buffers` is on the CPU and was built for at least as many blocks as the grid has; `inputs.grid` is on
+//   the CPU. The grid and its particles are not changed during the call.
 // Checks, in this order: the mask (length particles_try->material_count(), entries 0 or 1); the material index (a
-// counted
-//   material, with at least one one-material buffer per counted material); the range (inside the grid and not empty
-//   while the grid has blocks), the radius and the surface tension; the block count of the buffers; the processors;
-//   BuildFieldsToRead of each counted material; then particles::CheckGrouping(*particles_try, *grid,
-//   particles::GroupingSettings{}). A ParticlesFailure is mapped in failure_mapping.h.
+//   counted material, with at least one one-material buffer per counted material); the range (inside the grid and not
+//   empty while the grid has blocks), the radius and the surface tension; the block count of the buffers; the
+//   processors; BuildFieldsToRead of each counted material; particles::CheckGrouping(*particles_try, *grid,
+//   particles::GroupingSettings{}); then the size level of every read particle, before any pass. A ParticlesFailure
+//   is mapped in failure_mapping.h.
 // Fails: kBadInput          a mask whose length is not the material count or that holds a value other than 0 and 1; a
 //                           material index that is not counted, which includes any material index with an all-zero
 //                           mask; more counted materials than one-material buffers (max_boundary_materials), for a
