@@ -22,6 +22,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "fluidity/base/gpu_launch.cuh"
 #include "fluidity/base/run_on_call.h"
@@ -206,23 +207,23 @@ __global__ void Curvature(
   }
 }
 
-// The failure of the cell place whose key is `failure_key` in pass `pass`: its thread writes it to state->failure. The
-// threads recompute their items and write nothing else.
-__global__ void WriteCellFailure(
+// The failure of the item whose key is `failure_key` in pass `kPass`: its thread writes it to state->failure. The
+// threads compare their own key first, recompute only the item that holds it, and write nothing else. One instance for
+// each pass, so each keeps only the frame of its own pass.
+template <std::uint32_t kPass>
+__global__ void WriteFailureOfPass(
     const LiquidSurfaceCall call,
     const CurvatureCall curvature,
     std::uint64_t first_place,
     std::uint64_t item_count,
-    std::uint32_t pass,
     std::uint64_t failure_key,
     LiquidSurfaceGpuState* state
 ) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < item_count; item += stride.item_step) {
-    const PressureFailure failure = FindLiquidSurfaceFailureIfKeyMatches(
+    const PressureFailure failure = FindFailureOfPassIfKeyMatches<kPass>(
         call,
         curvature,
-        pass,
         static_cast<std::uint32_t>(first_place + item),
         failure_key
     );
@@ -232,28 +233,28 @@ __global__ void WriteCellFailure(
   }
 }
 
-// The same for the face place of passes 2 and 4.
-__global__ void WriteFacePieceFailure(
-    const LiquidSurfaceCall call,
-    const CurvatureCall curvature,
-    std::uint64_t first_place,
-    std::uint64_t item_count,
-    std::uint32_t pass,
-    std::uint64_t failure_key,
-    LiquidSurfaceGpuState* state
+// For the GPU test of ComputeBlockSum: every thread of every thread block adds its thread index; thread block b adds 0
+// + 1 + ... + 255.
+__global__ void SumThreadIndices(std::uint64_t* total) {
+  const std::uint64_t block_sum = ComputeBlockSum(threadIdx.x);
+  if (threadIdx.x == 0) {
+    atomicAdd(ToAtomicUint64(total), block_sum);
+  }
+}
+
+// For the GPU test of ComputeBlockMinimum: every thread offers `no_value`, except thread `lone_thread` of thread block
+// `lone_block`, which offers `lone_value`; each thread block takes its minimum and lowers *smallest once.
+__global__ void TakeLoneValueMinimum(
+    std::uint32_t lone_block,
+    std::uint32_t lone_thread,
+    std::uint64_t lone_value,
+    std::uint64_t no_value,
+    std::uint64_t* smallest
 ) {
-  const GridStride stride = ComputeGridStride();
-  for (std::size_t item = stride.first_item; item < item_count; item += stride.item_step) {
-    const PressureFailure failure = FindLiquidSurfaceFailureIfKeyMatches(
-        call,
-        curvature,
-        pass,
-        static_cast<std::uint32_t>(first_place + item),
-        failure_key
-    );
-    if (failure.error != PressureError::kNone) {
-      state->failure = failure;
-    }
+  const bool is_lone = blockIdx.x == lone_block && threadIdx.x == lone_thread;
+  const std::uint64_t block_smallest = ComputeBlockMinimum(is_lone ? lone_value : no_value, no_value);
+  if (threadIdx.x == 0 && block_smallest < no_value) {
+    atomicMin(ToAtomicUint64(smallest), block_smallest);
   }
 }
 
@@ -360,59 +361,103 @@ ApplyCurvatureOnGpu(const LiquidSurfaceCall& call, const CurvatureCall& curvatur
   );
 }
 
+namespace {
+
+// Launches the writer of pass kPass over the cell places or the face places of the range.
+template <std::uint32_t kPass>
+RunOnCallStatus ApplyFailureWriter(
+    const LiquidSurfaceCall& call,
+    const CurvatureCall& curvature,
+    std::uint64_t failure_key,
+    LiquidSurfaceGpuState* state
+) {
+  constexpr bool kIsFacePass = kPass == kPassClipFacePieces || kPass == kPassFacePieceCentres;
+  const std::uint64_t item_count = kIsFacePass ? ComputeFaceItemCount(call) : ComputeCellItemCount(call);
+  if (item_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  const std::uint64_t first_place = kIsFacePass ? ComputeFirstFacePlace(call) : ComputeFirstCellPlace(call);
+  return ApplyGpuFunctionAndWaitOnFailure(
+      WriteFailureOfPass<kPass>,
+      ComputeLaunchSize(item_count),
+      call,
+      curvature,
+      first_place,
+      item_count,
+      failure_key,
+      state
+  );
+}
+
+}  // namespace
+
 RunOnCallStatus WriteLiquidSurfaceFailureOnGpu(
     const LiquidSurfaceCall& call,
     const CurvatureCall& curvature,
     std::uint64_t failure_key,
     LiquidSurfaceGpuState* state
 ) {
-  const auto pass = static_cast<std::uint32_t>(failure_key >> 56U);
-  const bool is_cell_pass = pass == kPassClipCells || pass == kPassCellEighths || pass == kPassCurvature;
-  const bool is_face_pass = pass == kPassClipFacePieces || pass == kPassFacePieceCentres;
-  if (is_cell_pass) {
-    const std::uint64_t item_count = ComputeCellItemCount(call);
-    if (item_count == 0) {
+  switch (static_cast<std::uint32_t>(failure_key >> 56U)) {
+    case kPassClipCells:
+      return ApplyFailureWriter<kPassClipCells>(call, curvature, failure_key, state);
+    case kPassClipFacePieces:
+      return ApplyFailureWriter<kPassClipFacePieces>(call, curvature, failure_key, state);
+    case kPassCellEighths:
+      return ApplyFailureWriter<kPassCellEighths>(call, curvature, failure_key, state);
+    case kPassFacePieceCentres:
+      return ApplyFailureWriter<kPassFacePieceCentres>(call, curvature, failure_key, state);
+    case kPassCurvature:
+      return ApplyFailureWriter<kPassCurvature>(call, curvature, failure_key, state);
+    default:
       return RunOnCallStatus::kDone;
-    }
-    return ApplyGpuFunctionAndWaitOnFailure(
-        WriteCellFailure,
-        ComputeLaunchSize(item_count),
-        call,
-        curvature,
-        ComputeFirstCellPlace(call),
-        item_count,
-        pass,
-        failure_key,
-        state
-    );
   }
-  const std::uint64_t item_count = ComputeFaceItemCount(call);
-  if (!is_face_pass || item_count == 0) {
+}
+
+RunOnCallStatus ApplyBlockSumToThreadIndicesOnGpu(std::uint32_t thread_block_count, std::uint64_t* total) {
+  if (thread_block_count == 0) {
     return RunOnCallStatus::kDone;
   }
   return ApplyGpuFunctionAndWaitOnFailure(
-      WriteFacePieceFailure,
-      ComputeLaunchSize(item_count),
-      call,
-      curvature,
-      ComputeFirstFacePlace(call),
-      item_count,
-      pass,
-      failure_key,
-      state
+      SumThreadIndices,
+      {.thread_block_count = thread_block_count, .thread_block_size = kThreadBlockSize},
+      total
+  );
+}
+
+RunOnCallStatus ApplyBlockMinimumOfLoneValueOnGpu(
+    std::uint32_t thread_block_count,
+    std::uint32_t lone_block,
+    std::uint32_t lone_thread,
+    std::uint64_t lone_value,
+    std::uint64_t* smallest
+) {
+  if (thread_block_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      TakeLoneValueMinimum,
+      {.thread_block_count = thread_block_count, .thread_block_size = kThreadBlockSize},
+      lone_block,
+      lone_thread,
+      lone_value,
+      std::numeric_limits<std::uint64_t>::max(),
+      smallest
   );
 }
 
 RunOnCallStatus ReadLiquidSurfaceStackOnGpu(std::uint64_t* largest_bytes) {
-  const std::array<cudaError_t, 8> errors = {
+  const std::array<cudaError_t, 11> errors = {
       ApplyLargerStack(ResetGpuState, largest_bytes),
       ApplyLargerStack(ClipCells, largest_bytes),
       ApplyLargerStack(ClipFacePieces, largest_bytes),
       ApplyLargerStack(CellEighths, largest_bytes),
       ApplyLargerStack(FacePieceCentres, largest_bytes),
       ApplyLargerStack(Curvature, largest_bytes),
-      ApplyLargerStack(WriteCellFailure, largest_bytes),
-      ApplyLargerStack(WriteFacePieceFailure, largest_bytes),
+      ApplyLargerStack(WriteFailureOfPass<kPassClipCells>, largest_bytes),
+      ApplyLargerStack(WriteFailureOfPass<kPassClipFacePieces>, largest_bytes),
+      ApplyLargerStack(WriteFailureOfPass<kPassCellEighths>, largest_bytes),
+      ApplyLargerStack(WriteFailureOfPass<kPassFacePieceCentres>, largest_bytes),
+      ApplyLargerStack(WriteFailureOfPass<kPassCurvature>, largest_bytes),
   };
   for (const cudaError_t error : errors) {
     if (error != cudaSuccess) {

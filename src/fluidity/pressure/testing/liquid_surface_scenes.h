@@ -4,8 +4,9 @@
 //   from the same functions of position, and the call of the per-item steps that the replay of a launch needs on the
 //   CPU.
 //
-// Idea: a case names a grid (a box of 8 x 8 x 8 cells or two size levels), the shape of the liquid (a plane, a sphere
-//   or liquid everywhere), a solid (none, a half space, a slanted plane or a thin diagonal sheet), the solid velocity,
+// Idea: a case names a grid (a box of one size level, with its cell width and cells per axis, or two size levels), the
+//   shape of the liquid (a plane, a sphere, a crease or liquid everywhere), a solid (none, a half space, a slanted
+//   plane, a flat slanted plane, a crease or a thin diagonal sheet), the solid velocity,
 //   whether the call asks for the cell eighths and the open centres, the surface tension and the step duration. A scene
 //   writes the distance to the liquid surface, the curvature records and the solid geometry on the CPU from those
 //   functions (BuildSurfaceFromFunction, BuildSolidFromFunction), and a GPU scene copies the same bytes to GPU memory,
@@ -16,11 +17,20 @@
 //   cells have no surface direction (pass 5), and a step longer than the limit surface tension allows.
 //   Example: the case "BoxSphereHalfSpaceTension" is a box of 8 x 8 x 8 cells of 0.1 m, a liquid sphere of radius
 //   0.28 m cut by the solid x < 0.15 m, with surface tension 0.0728 N/m: it has surface cells and a step limit.
+//   The cases of BuildSurfaceCases include the scenes of the geometry tests (the box of cells of 0.05 m with the flat
+//   slanted solid, the creases across a big face of the two size levels) and of the curvature test (the sphere of
+//   radius 8 cell widths in 20 x 20 x 20 cells of 1 mm, 125 cell blocks), whose functions of position the tests of
+//   those scenes use from here, and cases whose liquid share is raised (BoxPlaneRaisedShares) and whose smallest step
+//   limit lies away from the first warp (TwoSizeLevelsSphereNoSolidTension: the only surface cell of warp 0 is a big
+//   cell of 0.2 m, whose limit is 2.83 times that of the cells of 0.1 m that hold the minimum).
 //
 // Words:
 //   case   the choices that make a scene: the grid, the liquid, the solid and what the call asks for
 //   scene  the grid, the arrays and the buffers of one case on one processor
-// Owns:    SurfaceGridKind, SurfaceShape, SolidShape, SolidVelocity, SurfaceCase, BuildSurfaceCases,
+// Owns:    CreaseField, CreaseFields, ComputeCreaseValue, ToAcrossCoordinates, BuildCreaseFields,
+//          ComputeDistanceToCreaseSolid, ComputeDistanceToCreaseSurface, BuildFlatSolidNormal, ComputeFlatSolidOffset,
+//          kCurvatureCellWidth, kCurvatureCellsPerAxis, kCurvatureSphereRadius, BuildCurvatureSphereCentre,
+//          SurfaceGridKind, SurfaceShape, SolidShape, SolidVelocity, SurfaceCase, BuildSurfaceCases,
 //          BuildFailingSurfaceCases, SurfaceScene, BuildSurfaceScene, BuildSurfaceInputs, SurfaceFieldsOnCpu,
 //          ViscousArrays, ReadSurfaceFields, SurfaceReplay, BuildSurfaceReplay
 // Uses:    CPU-only guard (base/cpu_only.h), RunOn, TestGrid, SurfaceArrays, SolidArrays, PressureBuffersHeld
@@ -38,6 +48,7 @@
 // The guard comes first, so GPU code that includes this file stops at the guard before any library header.
 #include "fluidity/base/cpu_only.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -46,6 +57,7 @@
 #include <string>
 #include <vector>
 
+#include "fluidity/base/axis.h"
 #include "fluidity/base/buffer.h"
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
@@ -64,9 +76,62 @@
 
 namespace fluidity::pressure {
 
+// ---- Fields that two test files share. ----
+
+// A field of two coordinates across a face, linear on each of the triangles {0,1,3} and {0,2,3} of the face's four
+// corner values: across_first and across_second are the two axes across the face, in x, y, z order, measured from the
+// face's low corner in units of its width; the field does not depend on the coordinate along the axis.
+struct CreaseField {
+  Axis axis = Axis::kX;
+  // m, at the face's corners 0 to 3: bit 0 the high first-across side, bit 1 the high second-across side.
+  std::array<double, 4> corner_value = {};
+  double low_u = 0;  // m, world.
+  double low_v = 0;  // m, world.
+  double width = 0;  // m, of the big face.
+};
+
+// The value of `field` at the point whose two coordinates across the field's axis are across_first and across_second
+// (m, world). The unit of the value is the unit of the corner values (m).
+double ComputeCreaseValue(const CreaseField& field, double across_first, double across_second);
+
+// The context of the two crease fields of one scene: one for the distance to the solid, one for the surface.
+struct CreaseFields {
+  CreaseField solid;
+  CreaseField surface;
+};
+
+// The two crease fields of the faces at 0.2 m of the two size levels of BuildSurfaceCases (the box [-0.2, 0.2)^3 of
+// cells of 0.1 m next to big cells of 0.2 m): on `axis`, the big face of the cell beyond it, [-0.2, 0) m across, is
+// four pieces of 0.1 m. The solid has corner values {-0.03, 0.05, -0.02, 0.04} m and the surface {-0.03, -0.02, 0.05,
+// 0.04} m, so the two fields cut the big face on different diagonals.
+CreaseFields BuildCreaseFields(Axis axis);
+
+// across_first and across_second of `position`: its two coordinates across `axis`, in x, y, z order.
+void ToAcrossCoordinates(Axis axis, Vec3 position, double& across_first, double& across_second);
+
+// The distance to the solid and to the surface of a CreaseFields passed as the context (a pointer to it).
+double ComputeDistanceToCreaseSolid(Vec3 position, const void* context);
+double ComputeDistanceToCreaseSurface(Vec3 position, const void* context);
+
+// The unit normal (0.3, -0.5, 0.8) / its length of the flat solid of the geometry tests, and its offset: the solid is
+// where dot(normal, point) < offset, and ComputeFlatSolidOffset puts the plane 0.013 m beyond `through` (m, world)
+// along the normal.
+Vec3 BuildFlatSolidNormal();
+double ComputeFlatSolidOffset(Vec3 through);
+
+// The sphere scene of the curvature test: a sphere of radius 8 cell widths, in 20 x 20 x 20 cells of 1 mm (125 cell
+// blocks), centred at the lattice corner (10, 10, 10) cell widths plus (0.3, 0.1, 0.2) cell widths, so that no cell
+// centre lies on a symmetry plane of the sphere.
+inline constexpr double kCurvatureCellWidth = 1e-3;  // m.
+inline constexpr std::int32_t kCurvatureCellsPerAxis = 20;
+inline constexpr double kCurvatureSphereRadius = 8 * kCurvatureCellWidth;  // m.
+Vec3 BuildCurvatureSphereCentre();  // m, world.
+
 // Which grid a case is built on.
 enum class SurfaceGridKind : std::uint8_t {
-  kBox,  // BuildBoxGrid: 8 x 8 x 8 cells of 0.1 m from the origin, 8 cell blocks of one size level.
+  // BuildBoxGrid: SurfaceCase::cells_per_axis cubed cells of SurfaceCase::cell_width from the origin (8 x 8 x 8 cells
+  // of 0.1 m, 8 cell blocks, unless the case says otherwise), of one size level.
+  kBox,
   // BuildTwoLevelGrid: big cells of 0.2 m, 4 x 4 x 4 of them from {-0.4, -0.4, -0.4} m, the 8 with centres at -0.1 and
   // 0.1 m on each axis split into cells of 0.1 m.
   kTwoSizeLevels,
@@ -77,6 +142,7 @@ enum class SurfaceShape : std::uint8_t {
   kPlane,  // Liquid below the plane z = SurfaceCase::plane_height.
   kSphere,  // Liquid inside the sphere of SurfaceCase::sphere_radius around SurfaceCase::sphere_centre.
   kEverywhereLiquid,  // The distance is -1 m at every point: no air anywhere, the grid edge is the surface.
+  kCrease,  // The surface field of BuildCreaseFields(SurfaceCase::crease_axis).
 };
 
 // The solid, whose distance is negative inside it.
@@ -86,6 +152,10 @@ enum class SolidShape : std::uint8_t {
   kSlanted,  // The solid below a plane through height 0.4 x plane_height at (0.15, 0.25) m, slopes 0.3 along x and -0.2
              // along y.
   kDiagonalSheet,  // A sheet of thickness 0.02 m along x + y = 0.3 m, the same in every z.
+  // The flat solid of the geometry tests: below the plane of BuildFlatSolidNormal through the centre of a box (0.2 m
+  // in each coordinate, as in a box of 8 cells of 0.05 m) or the origin (two size levels).
+  kFlatSlanted,
+  kCrease,  // The solid field of BuildCreaseFields(SurfaceCase::crease_axis).
 };
 
 // The velocity of the solid along +axis at every face place.
@@ -108,6 +178,15 @@ struct SurfaceCase {
   double plane_height = 0.137;  // m, world, for kPlane, and the scale of the solid of kSlanted.
   Vec3 sphere_centre = {.x = 0.3, .y = 0.25, .z = 0.2};  // m, world, for kSphere.
   double sphere_radius = 0.28;  // m, for kSphere.
+  double cell_width = 0.1;  // m, of the cells of a kBox grid.
+  std::int32_t cells_per_axis = 8;  // Cells of a kBox grid along each axis; a multiple of 4.
+  Axis crease_axis = Axis::kX;  // For kCrease.
+  // The case has liquid shares that the call raises to the smallest share: the count of lengthened distances is above
+  // 0, and a test requires it.
+  bool has_raised_shares = false;
+  // The case has surface tension and its smallest step limit lies at cell places that no thread of the first warp of
+  // the first thread block of pass 5 holds: a test requires it of the CPU steps.
+  bool has_smallest_limit_beyond_first_warp = false;
 };
 
 // The cases whose call succeeds: planes and spheres on both grids, with and without solid, tension and viscosity.

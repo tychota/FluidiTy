@@ -32,7 +32,7 @@
 //          ComputeCellEighthsAt, FacePieceCentreResult, ComputeFacePieceCentreAt, ToLiquidSurfaceItemFailure,
 //          CurvatureCall, FindRecordOfCell, CurvatureItemResult, ComputeCurvatureAt, ComputeLiquidSurfaceFailureKey,
 //          ApplyClipCellAt, ApplyClipFacePieceAt, ApplyCellEighthAt, ApplyFacePieceCentreAt, ApplyCurvatureAt,
-//          FindLiquidSurfaceFailureIfKeyMatches
+//          FindFailureOfPassIfKeyMatches, FindLiquidSurfaceFailureIfKeyMatches
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite, math::kPositiveInfinity (base/scalar_math.h),
 //          GridTables,
 //          ComputeCellWidth, ToSizeLevel, ComputeIsActiveCellPlace, ComputeFaceArea, ComputeCellCenterDistance,
@@ -701,10 +701,45 @@ FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyCurvatureAt(
   return kNoFailureKey;
 }
 
-// The failure of the item at `place` of pass `pass` when its failure key equals `failure_key`, else the default
-// PressureFailure (error kNone): the second launch of the GPU half and the CPU half's own failure both come from here.
+// The failure of the item at `place` of pass `kPass` when its failure key equals `failure_key`, else the default
+// PressureFailure (error kNone). Compares the key first, so only the thread that holds the key runs the item again.
 // Recomputes the item and writes no array. `place` is the cell place of passes 1, 3 and 5 and the face place of passes
-// 2 and 4; a pass that is not one of the five gives no failure.
+// 2 and 4. Each pass is its own instance, so the GPU function that writes the failure of one pass keeps only the frame
+// of that pass.
+template <std::uint32_t kPass>
+FLUIDITY_CPU_AND_GPU inline PressureFailure FindFailureOfPassIfKeyMatches(
+    const LiquidSurfaceCall& call,
+    const CurvatureCall& curvature,
+    std::uint32_t place,
+    std::uint64_t failure_key
+) noexcept {
+  static_assert(kPass >= kPassClipCells && kPass <= kPassCurvature, "a pass of FindLiquidSurface");
+  if (ComputeLiquidSurfaceFailureKey(kPass, place) != failure_key) {
+    return {};
+  }
+  PressureError error = PressureError::kNone;
+  if constexpr (kPass == kPassClipCells) {
+    error = ComputeCellGeometryAt(call, place).error;
+  } else if constexpr (kPass == kPassClipFacePieces) {
+    error = ComputeFacePieceGeometryAt(call, place).error;
+  } else if constexpr (kPass == kPassCellEighths) {
+    error = ComputeCellEighthsAt(call, place).error;
+  } else if constexpr (kPass == kPassFacePieceCentres) {
+    error = ComputeFacePieceCentreAt(call, place).error;
+  } else {
+    error = ComputeCurvatureAt(call, curvature, place).error;
+  }
+  if (error == PressureError::kNone) {
+    return {};
+  }
+  return ToLiquidSurfaceItemFailure(error, kPass, place);
+}
+
+// The failure of the item at `place` of pass `pass` when its failure key equals `failure_key`, else the default
+// PressureFailure (error kNone): the CPU half's own failure comes from here, and the second launch of the GPU half runs
+// the instance of FindFailureOfPassIfKeyMatches for its pass. `place` is the cell place of passes 1, 3 and 5 and the
+// face place of passes 2 and 4; a pass that is not one of the five gives no failure.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline PressureFailure FindLiquidSurfaceFailureIfKeyMatches(
     const LiquidSurfaceCall& call,
     const CurvatureCall& curvature,
@@ -712,30 +747,21 @@ FLUIDITY_CPU_AND_GPU inline PressureFailure FindLiquidSurfaceFailureIfKeyMatches
     std::uint32_t place,
     std::uint64_t failure_key
 ) noexcept {
-  PressureError error = PressureError::kNone;
+  // NOLINTEND(bugprone-easily-swappable-parameters)
   switch (pass) {
     case kPassClipCells:
-      error = ComputeCellGeometryAt(call, place).error;
-      break;
+      return FindFailureOfPassIfKeyMatches<kPassClipCells>(call, curvature, place, failure_key);
     case kPassClipFacePieces:
-      error = ComputeFacePieceGeometryAt(call, place).error;
-      break;
+      return FindFailureOfPassIfKeyMatches<kPassClipFacePieces>(call, curvature, place, failure_key);
     case kPassCellEighths:
-      error = ComputeCellEighthsAt(call, place).error;
-      break;
+      return FindFailureOfPassIfKeyMatches<kPassCellEighths>(call, curvature, place, failure_key);
     case kPassFacePieceCentres:
-      error = ComputeFacePieceCentreAt(call, place).error;
-      break;
+      return FindFailureOfPassIfKeyMatches<kPassFacePieceCentres>(call, curvature, place, failure_key);
     case kPassCurvature:
-      error = ComputeCurvatureAt(call, curvature, place).error;
-      break;
+      return FindFailureOfPassIfKeyMatches<kPassCurvature>(call, curvature, place, failure_key);
     default:
       return {};
   }
-  if (error == PressureError::kNone || ComputeLiquidSurfaceFailureKey(pass, place) != failure_key) {
-    return {};
-  }
-  return ToLiquidSurfaceItemFailure(error, pass, place);
 }
 
 // NOLINTEND(modernize-avoid-c-arrays)

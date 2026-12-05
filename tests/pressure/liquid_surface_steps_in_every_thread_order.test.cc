@@ -32,6 +32,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -351,12 +352,14 @@ std::unique_ptr<SurfaceScene> BuildCpuScene(const SurfaceCase& surface_case) {
   return scene.has_value() ? std::move(*scene) : nullptr;
 }
 
-// A successful outcome is not all one value: some cell is liquid, a viscous scene has liquid in some eighth, and a
-// scene with surface tension has a finite step limit. A replay that wrote nothing would equal an outcome of zeros.
+// A successful outcome is not all one value: some cell is liquid, a viscous scene has liquid in some eighth, a scene
+// with surface tension has a finite step limit, and a scene with raised shares has a count above 0 (without it a sum
+// that dropped every item would match). A replay that wrote nothing would equal an outcome of zeros.
 bool CheckOutcomeIsNotEmpty(const SurfaceCase& surface_case, const SurfaceCallResult& outcome) {
   const bool has_eighths = !surface_case.has_viscous_ingredient || outcome.covered_eighth_count > 0;
   const bool has_limit = surface_case.surface_tension_max <= 0 || std::isfinite(outcome.surface_tension_step_limit);
-  return outcome.liquid_cell_count > 0 && has_eighths && has_limit;
+  const bool has_count = !surface_case.has_raised_shares || outcome.lengthened_distance_count > 0;
+  return outcome.liquid_cell_count > 0 && has_eighths && has_limit && has_count;
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
@@ -455,10 +458,8 @@ TEST(LiquidSurfaceSteps, NotFiniteCorner_EveryPassNamesItsFirstItem) {
   ASSERT_NE(scene, nullptr);
   std::unique_ptr<SurfaceReplay> replay = BuildSurfaceReplay(*scene);
   const std::size_t corner_count = std::size_t{replay->call.tables.block_count} * grid::kCornerPlacesPerBlock;
-  std::vector<double> corners(
-      replay->call.corner_distance_to_surface,
-      replay->call.corner_distance_to_surface + corner_count
-  );
+  std::vector<double> corners(corner_count);
+  std::ranges::copy(std::span<const double>(replay->call.corner_distance_to_surface, corner_count), corners.begin());
   const grid::CellCorners corner_places = grid::FindCornerPlaces(replay->call.tables, grid::CellPlaceIndex{70});
   ASSERT_NE(corner_places.corners[3].value, grid::kNoIndex);
   corners[corner_places.corners[3].value] = std::numeric_limits<double>::quiet_NaN();
@@ -522,6 +523,51 @@ TEST(LiquidSurfaceSteps, NotFiniteCorner_EveryPassNamesItsFirstItem) {
       first_cell_key
   );
   EXPECT_EQ(wrong_pass.error, PressureError::kNone);
+}
+
+// The step limit of a thread of pass 5: the cell's own limit, +infinity for a cell that is not a surface cell.
+double ComputeStepLimitOfItem(const SurfaceReplay& replay, std::size_t item) {
+  double step_limit = math::kPositiveInfinity;
+  static_cast<void>(ApplyCurvatureAt(replay.call, replay.curvature, static_cast<std::uint32_t>(item), step_limit));
+  return step_limit;
+}
+
+// The block minimum is exact only when it reads every warp. The case's smallest step limit lies at cell places that no
+// thread of warp 0 of thread block 0 holds (a launch over 512 cell places gives each thread one item, and warp 0 holds
+// places 0 to 31), while warp 0 itself holds surface cells with a larger limit, so a minimum that read warp 0 alone, or
+// thread block 0 alone, gives a larger limit than the CPU's. The CPU steps show that the scene has that property.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(LiquidSurfaceSteps, SmallestLimitBeyondFirstWarp_IsHeldOnlyByLaterWarps) {
+  constexpr std::size_t kWarpSize = 32;
+  bool has_case = false;
+  for (const SurfaceCase& surface_case : BuildSurfaceCases()) {
+    if (!surface_case.has_smallest_limit_beyond_first_warp) {
+      continue;
+    }
+    has_case = true;
+    const std::unique_ptr<SurfaceScene> scene = BuildCpuScene(surface_case);
+    ASSERT_NE(scene, nullptr) << surface_case.name;
+    const SurfaceCallResult expected = ApplyOnCpu(*scene, scene->grid->all_blocks());
+    ASSERT_FALSE(expected.failure.has_value()) << surface_case.name;
+    const std::unique_ptr<SurfaceReplay> replay = BuildSurfaceReplay(*scene);
+    const std::size_t item_count = ComputeCellItemCount(replay->call);
+    // Pass 5 reads the cells that pass 1 wrote.
+    for (std::size_t item = 0; item < item_count; ++item) {
+      static_cast<void>(ApplyClipCellAt(replay->call, static_cast<std::uint32_t>(item)));
+    }
+    ASSERT_GT(item_count, 2 * kWarpSize) << surface_case.name;
+    double smallest_in_first_warp = math::kPositiveInfinity;
+    double smallest_after_first_warp = math::kPositiveInfinity;
+    for (std::size_t item = 0; item < item_count; ++item) {
+      const double step_limit = ComputeStepLimitOfItem(*replay, item);
+      double& smallest = item < kWarpSize ? smallest_in_first_warp : smallest_after_first_warp;
+      smallest = std::min(smallest, step_limit);
+    }
+    EXPECT_TRUE(std::isfinite(smallest_in_first_warp)) << surface_case.name;
+    EXPECT_LT(smallest_after_first_warp, smallest_in_first_warp) << surface_case.name;
+    EXPECT_EQ(smallest_after_first_warp, expected.surface_tension_step_limit) << surface_case.name;
+  }
+  EXPECT_TRUE(has_case);
 }
 
 }  // namespace

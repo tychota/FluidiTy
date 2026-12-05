@@ -25,17 +25,27 @@
 //
 // Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container, CUDA 13.4.1) gave the GPU functions of
 //   pressure/liquid_surface_gpu.cu these stack frames, in bytes for each thread. sm_86 and sm_89 alike: ClipCells
-//   1,920; ClipFacePieces 1,968; CellEighths 2,960; FacePieceCentres 592; Curvature 224; WriteCellFailure and
-//   WriteFacePieceFailure 4,128 (they hold every pass's item in one function); ResetGpuState 0. sm_120: ClipCells 448;
-//   ClipFacePieces 832; CellEighths 1,168; FacePieceCentres 464; Curvature 224; WriteCellFailure and
-//   WriteFacePieceFailure 1,424; ResetGpuState 0. No function spills. kLiquidSurfaceStackBytes is the largest over the
-//   three, 4,128 bytes per thread, above the driver's default stack of 1,024 bytes. No launch sets the stack limit:
-//   the functions have no recursion and no indirect call, and the driver raises the per-thread stack by itself for each
-//   launch as the GPU function needs (CUDA programming guide, cudaLimitStackSize).
+//   1,920; ClipFacePieces 1,968; CellEighths 2,960; FacePieceCentres 592; Curvature 224; the failure writers of passes
+//   1 to 5 (WriteFailureOfPass) 1,920, 1,968, 2,960, 592 and 224; the two reduction checks and ResetGpuState 0. sm_120:
+//   ClipCells 448; ClipFacePieces 832; CellEighths 1,168; FacePieceCentres 464; Curvature 224; the writers 448, 704,
+//   944, 464 and 224; the others 0. No function spills on sm_86 and sm_89. On sm_120 two functions spill, at 255
+//   registers: CellEighths (1,288 bytes of spill stores, 948 of spill loads) and the writer of pass 3 (1,248 and
+//   888).
+//   kLiquidSurfaceStackBytes is the largest, 2,960 bytes per thread, above the driver's default stack of 1,024
+//   bytes. No launch sets the stack limit: the functions have no recursion and no indirect call, and the driver raises
+//   the per-thread stack by itself for each launch as the GPU function needs (CUDA programming guide,
+//   cudaLimitStackSize), and keeps it raised, as the documentation says, for every later launch of the context. The
+//   raised stack is reserved for every thread that can be resident at once, so it is memory of the GPU that no buffer
+//   of the module holds and that the memory estimate of the pressure buffers does not count: 2,960 bytes x 1,536
+//   resident threads for each of the 128 multiprocessors of a GeForce RTX 4090 (sm_89) is about 0.58 GB, and about 0.31
+//   GB on the 68 multiprocessors of an RTX 3080 (sm_86), reserved until the context ends. A launch whose frame needs a
+//   raise can therefore fail on a GPU that the buffers nearly fill; each pass has its own failure writer, so the launch
+//   that writes a failure raises the stack no higher than the passes did.
 //
 // Owns:    LiquidSurfaceGpuState, kLiquidSurfaceGpuStateBytes, ResetLiquidSurfaceStateOnGpu, ApplyClipCellsOnGpu,
 //          ApplyClipFacePiecesOnGpu, ApplyCellEighthsOnGpu, ApplyFacePieceCentresOnGpu, ApplyCurvatureOnGpu,
-//          WriteLiquidSurfaceFailureOnGpu, kLiquidSurfaceStackBytes, ReadLiquidSurfaceStackOnGpu
+//          WriteLiquidSurfaceFailureOnGpu, kLiquidSurfaceStackBytes, ReadLiquidSurfaceStackOnGpu,
+//          ApplyBlockSumToThreadIndicesOnGpu, ApplyBlockMinimumOfLoneValueOnGpu
 // Uses:    RunOnCallStatus (base/run_on_call.h), LiquidSurfaceCall, CurvatureCall
 //          (pressure/liquid_surface_steps.h), PressureStatusRecord (pressure/pressure_status_record.h),
 //          PressureFailure (pressure/pressure_error.h)
@@ -101,7 +111,8 @@ RunOnCallStatus ApplyFacePieceCentresOnGpu(const LiquidSurfaceCall& call, Liquid
 RunOnCallStatus
 ApplyCurvatureOnGpu(const LiquidSurfaceCall& call, const CurvatureCall& curvature, LiquidSurfaceGpuState* state);
 
-// Lets the thread whose item has the key `failure_key` write its failure to state->failure: the launch over the places
+// Lets the thread whose item has the key `failure_key` write its failure to state->failure: the launch of the writer of
+// the key's pass (one GPU function for each pass) over the places
 // that match the pass of the key (cell places for passes 1, 3 and 5, face places for passes 2 and 4). A key of another
 // pass launches nothing and leaves the fault. Requires: call and curvature as for the passes; failure_key is the
 // smallest key offered by the passes and is not kInternalFaultFailureKey.
@@ -112,9 +123,31 @@ RunOnCallStatus WriteLiquidSurfaceFailureOnGpu(
     LiquidSurfaceGpuState* state
 );
 
+// For the GPU test of the block sum that pass 2 uses: launches thread_block_count thread blocks of kThreadBlockSize
+// threads (256), in which every thread sums its thread index over its thread block and adds the block's sum to *total
+// once. Adds thread_block_count x 32,640 (0 + 1 + ... + 255) to *total, which is 8-byte GPU memory the caller set.
+// Requires: total is GPU memory of one std::uint64_t, aligned to 8 bytes.
+// Fails: kCallFailed  the launch or the wait failed
+RunOnCallStatus ApplyBlockSumToThreadIndicesOnGpu(std::uint32_t thread_block_count, std::uint64_t* total);
+
+// For the GPU test of the block minimum that pass 5 uses: launches thread_block_count thread blocks of 256 threads, in
+// which thread `lone_thread` of thread block `lone_block` offers lone_value and every other thread offers the largest
+// std::uint64_t, which is no value. Lowers *smallest to lone_value when that is smaller, through the block minimum and
+// one atomic minimum for the block.
+// Requires: smallest is GPU memory of one std::uint64_t, aligned to 8 bytes; lone_block < thread_block_count and
+//   lone_thread < 256; lone_value is below the largest std::uint64_t.
+// Fails: kCallFailed  the launch or the wait failed
+RunOnCallStatus ApplyBlockMinimumOfLoneValueOnGpu(
+    std::uint32_t thread_block_count,
+    std::uint32_t lone_block,
+    std::uint32_t lone_thread,
+    std::uint64_t lone_value,
+    std::uint64_t* smallest
+);
+
 // The local bytes per thread that the stack paragraph of this file's header states, and that the GPU test pins: the
 // largest local memory any GPU function of this half may keep. Bytes.
-inline constexpr std::uint64_t kLiquidSurfaceStackBytes = 4128;
+inline constexpr std::uint64_t kLiquidSurfaceStackBytes = 2960;
 
 // Raises *largest_bytes to the most local memory per thread that any GPU function of this half keeps, as the compiler
 // sized it (cudaFuncGetAttributes, localSizeBytes), among all its GPU functions. Requires: largest_bytes is not null.

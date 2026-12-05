@@ -21,29 +21,28 @@
 #include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/testing/liquid_surface_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
 namespace {
 
-constexpr double kCellWidth = 1e-3;  // m, the cells of the sphere scene.
-constexpr double kSphereRadius = 8 * kCellWidth;  // m.
+constexpr double kCellWidth = kCurvatureCellWidth;  // m, the cells of the sphere scene (liquid_surface_scenes.h).
+constexpr double kSphereRadius = kCurvatureSphereRadius;  // m.
 constexpr double kSurfaceTension = 0.0728;  // N/m, water against air.
 constexpr double kWaterDensity = 1000.0;  // kg/m3.
 constexpr double kCurvatureTolerance = 0.01;  // Relative, at 8 cell widths: the worst of the scene is 0.46 %.
 constexpr double kLimitTolerance = 1e-4;  // Relative: the limit is a closed formula.
 constexpr double kStepDuration = 1e-4;  // s, shorter than every limit of these scenes.
 constexpr std::uint64_t kStepTry = 5;
-constexpr std::int32_t kCellsPerAxis = 20;  // 5 cell blocks per axis, so the sphere and its curvature points fit.
+// 5 cell blocks per axis, so the sphere and its curvature points fit.
+constexpr std::int32_t kCellsPerAxis = kCurvatureCellsPerAxis;
 
-// The sphere of radius 8 w, with its centre at the lattice corner (10, 10, 10) w plus (0.3, 0.1, 0.2) w, so that no
-// cell centre lies on a symmetry plane of the sphere. The distance is negative inside.
+// The sphere of radius 8 w of BuildCurvatureSphereCentre (the lattice corner (10, 10, 10) w plus (0.3, 0.1, 0.2) w, so
+// that no cell centre lies on a symmetry plane of the sphere), which the GPU test also runs. The distance is negative
+// inside.
 double ComputeDistanceToSphere(Vec3 position, const void* /*context*/) {
-  const Vec3 centre = {
-      .x = (10.0 + 0.3) * kCellWidth,
-      .y = (10.0 + 0.1) * kCellWidth,
-      .z = (10.0 + 0.2) * kCellWidth,
-  };
+  const Vec3 centre = BuildCurvatureSphereCentre();
   const double dx = position.x - centre.x;
   const double dy = position.y - centre.y;
   const double dz = position.z - centre.z;

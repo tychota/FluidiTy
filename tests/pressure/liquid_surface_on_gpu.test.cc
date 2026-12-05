@@ -9,15 +9,25 @@
 // also hold a liquid cell, and a finite step limit where it has surface tension. The results of every GPU run go to
 // WriteResultDigest, so a repeat run shows that the GPU wrote the same bytes twice. The call is also run in a range of
 // some blocks, and a failing call must give the CPU's failure, whichever thread finds its item last.
+//
+// The scenes are those of Tasks 24 to 26 (the box of cells of 0.05 m, the creases of a big face, the sphere of 125 cell
+// blocks) and scenes that need the two block reductions: a plane whose liquid shares are raised, so that the count of
+// lengthened distances is above 0 and spans several warps and thread blocks (OnGpu_MatchesCpu requires it), and a
+// scene whose smallest step limit lies beyond warp 0. BlockReductions_AreExactOverAllThreads runs the two
+// reductions on known values: 256 thread indices sum to 32,640 in every thread block, and one small value of the last
+// thread block, at thread 255, must be the minimum. A sum that read warp 0 alone, or never added the thread blocks
+// together, or a minimum that read one warp, gives other numbers.
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -25,6 +35,7 @@
 #include <utility>
 #include <vector>
 
+#include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/run_on_call.h"
 #include "fluidity/base/testing/base_support.h"
@@ -133,6 +144,10 @@ TEST(FindLiquidSurface, OnGpu_MatchesCpu) {
     if (surface_case.surface_tension_max > 0) {
       EXPECT_TRUE(std::isfinite(cpu.surface_tension_step_limit)) << surface_case.name;
     }
+    if (surface_case.has_raised_shares) {
+      EXPECT_GT(cpu.lengthened_distance_count, 0U) << surface_case.name;
+      EXPECT_GT(gpu.lengthened_distance_count, 0U) << surface_case.name;
+    }
     const std::vector<std::uint64_t> words = ToFieldWords(gpu.fields);
     WriteResultDigest("FindLiquidSurface on the GPU, " + surface_case.name, std::span<const std::uint64_t>(words));
   }
@@ -169,11 +184,19 @@ TEST(FindLiquidSurface, OnGpuRangeOfSomeBlocks_MatchesCpu) {
     ASSERT_FALSE(cpu.failure.has_value()) << surface_case.name;
     ASSERT_FALSE(gpu.failure.has_value()) << surface_case.name;
     CheckSamePhases(surface_case.name + " range", cpu, gpu);
+    if (surface_case.has_raised_shares) {
+      EXPECT_GT(cpu.lengthened_distance_count, 0U) << surface_case.name;
+      EXPECT_GT(gpu.lengthened_distance_count, 0U) << surface_case.name;
+    }
   }
 }
 
 // The cases that fail, each in another pass: a thin sheet that splits cells (pass 1), a solid velocity that is not
-// finite (pass 2), no surface direction (pass 5) and a step longer than the limit. Many items fail in each, so the GPU
+// finite (pass 2), no surface direction (pass 5) and a step longer than the limit. Passes 3 and 4 are not reached: each
+// error of pass 3 (a corner or centre distance that is not finite) is an error of pass 1 on the same input, and each
+// error of pass 4 (a corner distance that is not finite, a kOutsidePiece) is an error of pass 2, so with the passes 1
+// and 2 succeeding no input fails pass 3 or 4; the failure writers of those passes are run by the CPU test
+// NotFiniteCorner_EveryPassNamesItsFirstItem and compiled here. Many items fail in each case, so the GPU
 // reports the CPU's failure, the first item of the first failing pass, whichever thread finishes last. Run several
 // times: with a key that does not order the places, which thread wins would vary.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
@@ -191,6 +214,44 @@ TEST(FindLiquidSurface, OnGpuFailure_ReportsTheCpuFailure) {
       EXPECT_EQ(ToFieldWords(*gpu.failure), ToFieldWords(*cpu.failure)) << surface_case.name;
     }
   }
+}
+
+// Both reductions on known values, over thread blocks of 256 threads (kThreadBlockSize).
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(FindLiquidSurface, BlockReductions_AreExactOverAllThreads) {
+  constexpr std::uint32_t kThreadBlockCount = 5;
+  constexpr std::uint64_t kSumOfThreadIndices = 32'640;  // 0 + 1 + ... + 255.
+  constexpr std::uint64_t kNoValue = std::numeric_limits<std::uint64_t>::max();
+  constexpr std::uint64_t kLoneValue = 12'345;
+  auto total = BuildBuffer<std::uint64_t>(RunOn::kGpu, 1);
+  auto smallest = BuildBuffer<std::uint64_t>(RunOn::kGpu, 1);
+  ASSERT_TRUE(total.has_value());
+  ASSERT_TRUE(smallest.has_value());
+  const std::array<std::uint64_t, 1> zero = {0};
+  const std::array<std::uint64_t, 1> no_value = {kNoValue};
+  ASSERT_TRUE(WriteBuffer<std::uint64_t>(std::span<const std::uint64_t>(zero), *total).has_value());
+  ASSERT_TRUE(WriteBuffer<std::uint64_t>(std::span<const std::uint64_t>(no_value), *smallest).has_value());
+
+  ASSERT_EQ(ApplyBlockSumToThreadIndicesOnGpu(kThreadBlockCount, total->data()), RunOnCallStatus::kDone);
+  std::array<std::uint64_t, 1> read = {};
+  ASSERT_TRUE(ReadBuffer<std::uint64_t>(*total, std::span<std::uint64_t>(read)).has_value());
+  EXPECT_EQ(read[0], kThreadBlockCount * kSumOfThreadIndices);
+
+  // The smallest value sits in the last warp of the last thread block, and every other thread offers no value.
+  ASSERT_EQ(
+      ApplyBlockMinimumOfLoneValueOnGpu(kThreadBlockCount, kThreadBlockCount - 1, 255, kLoneValue, smallest->data()),
+      RunOnCallStatus::kDone
+  );
+  ASSERT_TRUE(ReadBuffer<std::uint64_t>(*smallest, std::span<std::uint64_t>(read)).has_value());
+  EXPECT_EQ(read[0], kLoneValue);
+
+  // Another place for it: thread 37 (warp 1) of thread block 0, with a smaller value than before.
+  ASSERT_EQ(
+      ApplyBlockMinimumOfLoneValueOnGpu(kThreadBlockCount, 0, 37, kLoneValue - 1, smallest->data()),
+      RunOnCallStatus::kDone
+  );
+  ASSERT_TRUE(ReadBuffer<std::uint64_t>(*smallest, std::span<std::uint64_t>(read)).has_value());
+  EXPECT_EQ(read[0], kLoneValue - 1);
 }
 
 TEST(FindLiquidSurface, StackOfTheGpuFunctions_IsWrittenToTheNotes) {

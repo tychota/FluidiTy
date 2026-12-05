@@ -26,6 +26,7 @@
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/testing/distance_to_surface_scenes.h"
+#include "fluidity/pressure/testing/liquid_surface_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
@@ -321,10 +322,9 @@ std::expected<grid::TestGrid, grid::GridFailure> BuildGridOfKind(GridKind kind) 
 FlatFields BuildFields(GridKind kind, bool has_solid) {
   FlatFields fields;
   fields.has_solid = has_solid;
-  const double length = std::sqrt((0.3 * 0.3) + (0.5 * 0.5) + (0.8 * 0.8));
-  fields.solid_normal = {.x = 0.3 / length, .y = -0.5 / length, .z = 0.8 / length};
+  fields.solid_normal = BuildFlatSolidNormal();
   const Vec3 through = kind == GridKind::kBox ? Vec3{.x = 0.2, .y = 0.2, .z = 0.2} : Vec3{.x = 0.0, .y = 0.0, .z = 0.0};
-  fields.solid_offset = math::Dot(fields.solid_normal, through) + 0.013;
+  fields.solid_offset = ComputeFlatSolidOffset(through);
   return fields;
 }
 
@@ -576,67 +576,11 @@ TEST(FindLiquidSurface, FlatSurfaceSlantedSolid_MatchesPolyhedra) {
 
 // ---- A big face and its four pieces. ----
 
-// A field of two coordinates across a face, linear on each of the triangles {0,1,3} and {0,2,3} of the face's four
-// corner values: across_first and across_second are the two axes across the face, in x, y, z order, measured from the
-// face's low corner in units of its width; the field does not depend on the coordinate along the axis.
-struct CreaseField {
-  Axis axis = Axis::kX;
-  // m, at the face's corners 0 to 3: bit 0 the high first-across side, bit 1 the high second-across side.
-  std::array<double, 4> corner_value = {};
-  double low_u = 0;  // m, world.
-  double low_v = 0;  // m, world.
-  double width = 0;  // m, of the big face.
-};
-
-double ComputeCreaseValue(const CreaseField& field, double across_first, double across_second) {
-  const double unit_u = (across_first - field.low_u) / field.width;
-  const double unit_v = (across_second - field.low_v) / field.width;
-  if (unit_u >= unit_v) {
-    return ((1.0 - unit_u) * field.corner_value[0]) + ((unit_u - unit_v) * field.corner_value[1])
-        + (unit_v * field.corner_value[3]);
-  }
-  return ((1.0 - unit_v) * field.corner_value[0]) + ((unit_v - unit_u) * field.corner_value[2])
-      + (unit_u * field.corner_value[3]);
-}
-
-// The context of the two crease fields of one scene: one for the distance to the solid, one for the surface.
-struct CreaseFields {
-  CreaseField solid;
-  CreaseField surface;
-};
+// The crease fields (CreaseField, CreaseFields, BuildCreaseFields, ComputeDistanceToCreaseSolid and ...Surface) are the
+// ones of pressure/testing/liquid_surface_scenes.h, which the GPU test runs too.
 
 Vec3 ToWorld(Axis axis, double along, double across_first, double across_second) {
   return BuildPoint(static_cast<int>(axis), along, across_first, across_second);
-}
-
-// across_first and across_second of a point: its two coordinates across `axis`, in x, y, z order.
-void ToAcrossCoordinates(Axis axis, Vec3 position, double& across_first, double& across_second) {
-  if (axis == Axis::kX) {
-    across_first = position.y;
-    across_second = position.z;
-  } else if (axis == Axis::kY) {
-    across_first = position.x;
-    across_second = position.z;
-  } else {
-    across_first = position.x;
-    across_second = position.y;
-  }
-}
-
-double ComputeDistanceToCreaseSolid(Vec3 position, const void* context) {
-  const CreaseField& field = static_cast<const CreaseFields*>(context)->solid;
-  double across_first = 0;
-  double across_second = 0;
-  ToAcrossCoordinates(field.axis, position, across_first, across_second);
-  return ComputeCreaseValue(field, across_first, across_second);
-}
-
-double ComputeDistanceToCreaseSurface(Vec3 position, const void* context) {
-  const CreaseField& field = static_cast<const CreaseFields*>(context)->surface;
-  double across_first = 0;
-  double across_second = 0;
-  ToAcrossCoordinates(field.axis, position, across_first, across_second);
-  return ComputeCreaseValue(field, across_first, across_second);
 }
 
 // The half space where `field` is above 0, on the triangle of corners {0,1,3} (triangle 0) or {0,2,3} (triangle 1),
@@ -765,21 +709,7 @@ TEST(FindLiquidSurface, BigFace_EqualsSumOfItsFourPieces) {
   // to the big diagonal, lies inside one big triangle.
   const double along = 0.2;
   for (const Axis axis : {Axis::kX, Axis::kY, Axis::kZ}) {
-    CreaseFields fields;
-    fields.solid = {
-        .axis = axis,
-        .corner_value = {-0.03, 0.05, -0.02, 0.04},
-        .low_u = -0.2,
-        .low_v = -0.2,
-        .width = 0.2,
-    };
-    fields.surface = {
-        .axis = axis,
-        .corner_value = {-0.03, -0.02, 0.05, 0.04},
-        .low_u = -0.2,
-        .low_v = -0.2,
-        .width = 0.2,
-    };
+    const CreaseFields fields = BuildCreaseFields(axis);
     auto test_grid = BuildGridOfKind(GridKind::kSizeStep);
     ASSERT_TRUE(test_grid.has_value());
     const std::unique_ptr<Scene> scene =

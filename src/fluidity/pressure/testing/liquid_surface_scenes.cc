@@ -1,5 +1,6 @@
 #include "fluidity/pressure/testing/liquid_surface_scenes.h"
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -37,6 +38,86 @@
 #include "fluidity/pressure/viscosity_geometry.h"
 
 namespace fluidity::pressure {
+
+// clang-tidy: the two coordinates across a face are adjacent parameters of one type, in the order their names give.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+double ComputeCreaseValue(const CreaseField& field, double across_first, double across_second) {
+  const double unit_u = (across_first - field.low_u) / field.width;
+  const double unit_v = (across_second - field.low_v) / field.width;
+  if (unit_u >= unit_v) {
+    return ((1.0 - unit_u) * field.corner_value[0]) + ((unit_u - unit_v) * field.corner_value[1])
+        + (unit_v * field.corner_value[3]);
+  }
+  return ((1.0 - unit_v) * field.corner_value[0]) + ((unit_v - unit_u) * field.corner_value[2])
+      + (unit_u * field.corner_value[3]);
+}
+
+CreaseFields BuildCreaseFields(Axis axis) {
+  CreaseFields fields;
+  fields.solid = {
+      .axis = axis,
+      .corner_value = {-0.03, 0.05, -0.02, 0.04},
+      .low_u = -0.2,
+      .low_v = -0.2,
+      .width = 0.2,
+  };
+  fields.surface = {
+      .axis = axis,
+      .corner_value = {-0.03, -0.02, 0.05, 0.04},
+      .low_u = -0.2,
+      .low_v = -0.2,
+      .width = 0.2,
+  };
+  return fields;
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): the two outputs are in the order their names give.
+void ToAcrossCoordinates(Axis axis, Vec3 position, double& across_first, double& across_second) {
+  if (axis == Axis::kX) {
+    across_first = position.y;
+    across_second = position.z;
+  } else if (axis == Axis::kY) {
+    across_first = position.x;
+    across_second = position.z;
+  } else {
+    across_first = position.x;
+    across_second = position.y;
+  }
+}
+
+double ComputeDistanceToCreaseSolid(Vec3 position, const void* context) {
+  const CreaseField& field = static_cast<const CreaseFields*>(context)->solid;
+  double across_first = 0;
+  double across_second = 0;
+  ToAcrossCoordinates(field.axis, position, across_first, across_second);
+  return ComputeCreaseValue(field, across_first, across_second);
+}
+
+double ComputeDistanceToCreaseSurface(Vec3 position, const void* context) {
+  const CreaseField& field = static_cast<const CreaseFields*>(context)->surface;
+  double across_first = 0;
+  double across_second = 0;
+  ToAcrossCoordinates(field.axis, position, across_first, across_second);
+  return ComputeCreaseValue(field, across_first, across_second);
+}
+
+Vec3 BuildFlatSolidNormal() {
+  const double length = std::sqrt((0.3 * 0.3) + (0.5 * 0.5) + (0.8 * 0.8));
+  return {.x = 0.3 / length, .y = -0.5 / length, .z = 0.8 / length};
+}
+
+double ComputeFlatSolidOffset(Vec3 through) {
+  return math::Dot(BuildFlatSolidNormal(), through) + 0.013;
+}
+
+Vec3 BuildCurvatureSphereCentre() {
+  return {
+      .x = (10.0 + 0.3) * kCurvatureCellWidth,
+      .y = (10.0 + 0.1) * kCurvatureCellWidth,
+      .z = (10.0 + 0.2) * kCurvatureCellWidth,
+  };
+}
+
 namespace {
 
 constexpr double kWaterSurfaceTension = 0.0728;  // N/m.
@@ -55,6 +136,10 @@ double ComputeDistanceToLiquid(Vec3 position, const void* context) {
       return math::Length(position - surface_case.sphere_centre) - surface_case.sphere_radius;
     case SurfaceShape::kEverywhereLiquid:
       return -1.0;
+    case SurfaceShape::kCrease: {
+      const CreaseFields fields = BuildCreaseFields(surface_case.crease_axis);
+      return ComputeDistanceToCreaseSurface(position, &fields);
+    }
   }
   return 0.0;
 }
@@ -76,6 +161,15 @@ double ComputeDistanceToSolid(Vec3 position, const void* context) {
     }
     case SolidShape::kDiagonalSheet:
       return (std::abs(position.x + position.y - 0.3) / std::numbers::sqrt2) - 0.01;
+    case SolidShape::kFlatSlanted: {
+      const double through = surface_case.grid_kind == SurfaceGridKind::kBox ? 4 * surface_case.cell_width : 0.0;
+      const Vec3 through_point = {.x = through, .y = through, .z = through};
+      return math::Dot(BuildFlatSolidNormal(), position) - ComputeFlatSolidOffset(through_point);
+    }
+    case SolidShape::kCrease: {
+      const CreaseFields fields = BuildCreaseFields(surface_case.crease_axis);
+      return ComputeDistanceToCreaseSolid(position, &fields);
+    }
   }
   return 1.0;
 }
@@ -113,7 +207,8 @@ BufferSizes BuildSizesForBlocks(std::uint32_t block_count, bool has_viscous_ingr
 
 std::expected<grid::TestGrid, grid::GridFailure> BuildGridOfCase(RunOn run_on, const SurfaceCase& surface_case) {
   if (surface_case.grid_kind == SurfaceGridKind::kBox) {
-    return BuildBoxGrid(run_on, {}, 0.1, {.x = 8, .y = 8, .z = 8});
+    const std::int32_t cells = surface_case.cells_per_axis;
+    return BuildBoxGrid(run_on, {}, surface_case.cell_width, {.x = cells, .y = cells, .z = cells});
   }
   const contact::DomainBox split_box = {
       .low_corner = {.x = -0.2, .y = -0.2, .z = -0.2},
@@ -287,7 +382,9 @@ std::vector<SurfaceCase> BuildSurfaceCases() {
       true,
       kWaterSurfaceTension
   ));
-  cases.push_back(BuildCase(
+  // The surface cell at cell place 6 is a big cell of 0.2 m (limit 2.96 s) and every surface cell of 0.1 m (limit
+  // 1.05 s, the smallest) is at place 106 or later, so the smallest limit lies beyond warp 0 of thread block 0.
+  SurfaceCase limit_beyond_first_warp = BuildCase(
       "TwoSizeLevelsSphereNoSolidTension",
       SurfaceGridKind::kTwoSizeLevels,
       SurfaceShape::kSphere,
@@ -295,7 +392,9 @@ std::vector<SurfaceCase> BuildSurfaceCases() {
       SolidVelocity::kNone,
       false,
       kWaterSurfaceTension
-  ));
+  );
+  limit_beyond_first_warp.has_smallest_limit_beyond_first_warp = true;
+  cases.push_back(std::move(limit_beyond_first_warp));
   cases.push_back(BuildCase(
       "TwoSizeLevelsSphereHalfSpaceViscous",
       SurfaceGridKind::kTwoSizeLevels,
@@ -305,6 +404,76 @@ std::vector<SurfaceCase> BuildSurfaceCases() {
       true,
       0.0
   ));
+  // The scenes of the geometry tests: the box of cells of 0.05 m with the flat slanted solid, and on two size levels
+  // the same plane with the flat solid and the creases across a big face on each axis.
+  SurfaceCase narrow_box = BuildCase(
+      "NarrowCellBoxPlaneFlatSlanted",
+      SurfaceGridKind::kBox,
+      SurfaceShape::kPlane,
+      SolidShape::kFlatSlanted,
+      SolidVelocity::kSteady,
+      false,
+      0.0
+  );
+  narrow_box.cell_width = 0.05;
+  cases.push_back(std::move(narrow_box));
+  SurfaceCase flat_size_step = BuildCase(
+      "TwoSizeLevelsPlaneFlatSlanted",
+      SurfaceGridKind::kTwoSizeLevels,
+      SurfaceShape::kPlane,
+      SolidShape::kFlatSlanted,
+      SolidVelocity::kSteady,
+      false,
+      0.0
+  );
+  flat_size_step.plane_height = 0.137;
+  cases.push_back(std::move(flat_size_step));
+  const std::array<std::string, 3> axis_names = {"X", "Y", "Z"};
+  for (const Axis axis : {Axis::kX, Axis::kY, Axis::kZ}) {
+    const std::string& axis_name = axis_names.at(static_cast<std::size_t>(axis));
+    SurfaceCase crease = BuildCase(
+        "TwoSizeLevelsCreaseAcross" + axis_name,
+        SurfaceGridKind::kTwoSizeLevels,
+        SurfaceShape::kCrease,
+        SolidShape::kCrease,
+        SolidVelocity::kNone,
+        false,
+        0.0
+    );
+    crease.crease_axis = axis;
+    cases.push_back(std::move(crease));
+  }
+  // The sphere of the curvature test, in 125 cell blocks.
+  SurfaceCase curvature_sphere = BuildCase(
+      "CurvatureSphere",
+      SurfaceGridKind::kBox,
+      SurfaceShape::kSphere,
+      SolidShape::kNone,
+      SolidVelocity::kNone,
+      false,
+      kWaterSurfaceTension
+  );
+  curvature_sphere.cell_width = kCurvatureCellWidth;
+  curvature_sphere.cells_per_axis = kCurvatureCellsPerAxis;
+  curvature_sphere.sphere_centre = BuildCurvatureSphereCentre();
+  curvature_sphere.sphere_radius = kCurvatureSphereRadius;
+  curvature_sphere.step_duration = 1e-4;
+  cases.push_back(std::move(curvature_sphere));
+  // The plane at 0.053 m: the liquid centre of a cell of 0.1 m is 0.003 m below it and the air centre 0.097 m above, so
+  // every vertical face between them has a liquid share of 0.03, below the smallest share 0.05, which the call raises:
+  // 64 faces over the 8 cell blocks.
+  SurfaceCase raised_shares = BuildCase(
+      "BoxPlaneRaisedShares",
+      SurfaceGridKind::kBox,
+      SurfaceShape::kPlane,
+      SolidShape::kNone,
+      SolidVelocity::kNone,
+      false,
+      0.0
+  );
+  raised_shares.plane_height = 0.053;
+  raised_shares.has_raised_shares = true;
+  cases.push_back(std::move(raised_shares));
   return cases;
 }
 
