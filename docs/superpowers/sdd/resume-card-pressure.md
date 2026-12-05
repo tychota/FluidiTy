@@ -12,16 +12,21 @@ its last lines).
 - Design 05 as built (planning bbd2ddef). Plan rewritten whole (f1d61603): 84 tasks (0-83), 900 lines, heading =
   commit subject, one checkbox per task. Reviews (fresh Opus each): 1 0/8/9, 2 0/3/8, 3 0/1/3, 4 APPROVED 0/0/3; fix
   rounds 1-2 Opus, 3 Sonnet, review 4's three Minors fixed by the coordinator. Plan approved by review.
-- EXECUTING (owner's go, 2026-12-04; overnight autonomy 2026-12-05). Tasks 0-23 complete on rebuild,
-  617d8bb1..725e5411 (with fix commits and one code-Minors batch aaf65441), LOCAL, NOT PUSHED (push at the module
-  end, Task 83, after a full gate). NEXT: Task 24 (find the liquid cells and the open area of every face piece); no
-  brief written yet. Each task: Sonnet implementer, review (Opus for numerics, device, definition, integration), fix
-  rounds by fresh Sonnet, scoped re-review. Briefs copy design sections (model: task-23-brief.md; generator
-  pattern: header block of task-05-brief.md, plan text verbatim, design copied, "Consumes, checked", notes). Rulings
-  30-35 added: ladder and group-partial counts; Minors batch; the surface distance walks the block tree exactly
-  (Ruling 33: design 05 section 3 and step 1 to be rewritten at the module end); curvature-list buffers in the
-  estimate (35). GPU code compiles in colima but never ran (no GPU here): on_gpu tests wait for a GPU machine.
-  Planning notes parked for the module end: P14-plan, P21-plan, P23-plan, P8-m2 (ledger).
+- EXECUTING (owner's go, 2026-12-04; overnight autonomy 2026-12-05). Tasks 0-29 complete on rebuild,
+  617d8bb1..148a07ea (with fix commits), LOCAL, NOT PUSHED (push at the module end, Task 83, after a full gate).
+  Task 30 (4a32f451) reviewed CHANGES_NEEDED 0/4/8: fix brief task-30-fix1-brief.md written (Ruling 40), to dispatch
+  after Task 31 commits. Task 31 (GPU air pockets) implementer running at handover from BASE 4a32f451; if no commit
+  after 4a32f451 exists, re-dispatch it from task-31-brief.md (check `git log` and `git status` first). NEXT after
+  them: Task 30 fix 1, Task 31 review (Opus, device), then Task 32. Each task: Sonnet implementer, review (Opus for
+  numerics, device, definition, integration), fix rounds by fresh Sonnet, scoped re-review. Pipeline: while a task
+  is under review, the next implementer runs; one gate at a time (only one implementer or fixer at once). Briefs:
+  scratchpad mkbrief.sh/mkreview.sh pattern (header of task-05-brief.md, plan text verbatim, design copied,
+  "Consumes, checked", "Coordinator decisions", the common Notes tail); GPU briefs copy task-27-brief.md's GPU
+  sections. Rulings 30-40 in the ledger (36 SurfaceDistances records material and curvature points; 37 failure writer
+  per pass, stack reservation stated; 38 boundary curvature interpolated at the crossing; 39 crossed needs the two
+  liquids; 40 an air cell is air_volume > 0 without tracked gas). GPU code compiles in colima but never ran.
+  Planning notes parked for the module end: P14-plan, P21-plan, P23-plan, P25-plan, P27-plan, P28-plan, P30-plan,
+  P8-m2 (ledger). Finished agents may leave a background gate: TaskStop them after their hand-back.
 - A subagent once stopped on an API access error (oauth_org_not_allowed, 403); a fresh agent finished from its tree.
 - Owner questions still open: colima at 8 CPUs (between gates; do not raise memory); skip the cuda step in the
   commit gate for paper-only changes (tooling commit).
