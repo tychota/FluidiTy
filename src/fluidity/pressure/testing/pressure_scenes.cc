@@ -33,6 +33,7 @@
 #include "fluidity/particles/particles_error.h"
 #include "fluidity/particles/particles_try.h"
 #include "fluidity/particles/testing/particles_support.h"
+#include "fluidity/pressure/failure_mapping.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equation_types.h"
@@ -202,10 +203,6 @@ particles::ParticlesFailure BuildBadInputParticlesFailure() {
   return {.error = particles::ParticlesError::kBadInput};
 }
 
-PressureFailure BuildOutOfMemoryFailure(std::uint64_t bytes_asked) {
-  return {.error = PressureError::kOutOfMemory, .magnitude = static_cast<double>(bytes_asked)};
-}
-
 MemoryCounts BuildCountsOfSizes(const BufferSizes& sizes) {
   const std::uint64_t blocks = sizes.max_cells / static_cast<std::uint64_t>(grid::kCellPlacesPerBlock);
   return {
@@ -289,7 +286,11 @@ std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthP
     const grid::StaggeredGrid* grid_on_cpu
 ) {
   // Steps: 1 check the request  2 collect the particles  3 build the particles and a try  4 add  5 group
-  // Step 1.
+  // Step 1: a GPU grid has no CPU tables, so the cells must come from a CPU grid.
+  const bool has_cell_tables = grid_on_cpu != nullptr || staggered_grid.run_on() == RunOn::kCpu;
+  if (!has_cell_tables) {
+    return std::unexpected(BuildBadInputParticlesFailure());
+  }
   if (materials.empty() || !ComputeCarriesOnlyCommonArrays(materials[0])) {
     return std::unexpected(BuildBadInputParticlesFailure());
   }
@@ -300,7 +301,11 @@ std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthP
   const std::size_t particle_count = arrays.position.size();
 
   // Step 3: material 0 holds up to kTestMaxParticleCount particles, or all of these when there are more.
-  std::vector<particles::MaterialParticlesSettings> limited(materials.begin(), materials.end());
+  std::vector<particles::MaterialParticlesSettings> limited;
+  limited.resize(materials.size());
+  for (std::size_t material_index = 0; material_index < materials.size(); ++material_index) {
+    limited[material_index] = materials[material_index];
+  }
   limited[0].max_particle_count = std::max(particles::kTestMaxParticleCount, particle_count);
   auto built =
       BuildParticlesOn(run_on, limited, std::max<std::size_t>(particle_count, 1), staggered_grid.max_cell_blocks());
@@ -360,13 +365,13 @@ std::expected<PressureBuffersHeld, PressureFailure> BuildHeldPressureBuffers(con
   const std::uint64_t first_block_bytes = run_on == RunOn::kCpu ? run_on_bytes + cpu_bytes : run_on_bytes;
   std::expected<RunMemory, BufferError> first_block = BuildRunMemory(run_on, first_block_bytes);
   if (!first_block.has_value()) {
-    return std::unexpected(BuildOutOfMemoryFailure(first_block_bytes));
+    return std::unexpected(ToPressureFailure(first_block.error(), first_block_bytes));
   }
   held.run_memory = std::make_unique<RunMemory>(std::move(*first_block));
   if (run_on != RunOn::kCpu) {
     std::expected<RunMemory, BufferError> cpu_block = BuildRunMemory(RunOn::kCpu, cpu_bytes);
     if (!cpu_block.has_value()) {
-      return std::unexpected(BuildOutOfMemoryFailure(cpu_bytes));
+      return std::unexpected(ToPressureFailure(cpu_block.error(), cpu_bytes));
     }
     held.cpu_run_memory = std::make_unique<RunMemory>(std::move(*cpu_block));
   }

@@ -29,7 +29,7 @@
 namespace fluidity::pressure {
 namespace {
 
-constexpr double kExactTolerance = 1e-12;  // m. Positions here are sums of a few exact binary fractions.
+constexpr double kExactTolerance = 1e-12;  // m, kg or m3. Values here are sums of a few exact binary fractions.
 
 // One liquid material with one ingredient and no extra array.
 std::vector<particles::MaterialParticlesSettings> BuildOneLiquid() {
@@ -132,7 +132,7 @@ TEST(BuildCellEighthParticles, EightPerCell) {
   EXPECT_EQ(fields.size_level[0], particles::ParticleSizeLevel{0});
 }
 
-TEST(BuildCellEighthParticles, TwoLevels_ParticlesTakeTheSizeLevelOfTheirCell) {
+TEST(BuildCellEighthParticles, TwoSizeLevels_ParticlesTakeTheSizeLevelOfTheirCell) {
   const contact::DomainBox split_box = {
       .low_corner = {.x = -0.2, .y = -0.2, .z = -0.2},
       .high_corner = {.x = 0.2, .y = 0.2, .z = 0.2},
@@ -148,6 +148,7 @@ TEST(BuildCellEighthParticles, TwoLevels_ParticlesTakeTheSizeLevelOfTheirCell) {
   const particles::ParticleFields fields = ReadAllFields(*eighths, built_grid->grid);
   ASSERT_EQ(fields.particle_count, eighths->particle_count);
   EXPECT_EQ(ComputeParticleCountOfSizeLevel(fields, particles::ParticleSizeLevel{1}), 8U * 32U);
+  CheckIdsFollowAddOrder(fields);
 }
 
 TEST(BuildCellEighthParticles, NoMaterial_FailsWithBadInput) {
@@ -190,7 +191,7 @@ TEST(BuildHeldPressureBuffers, SizesOfNoBlockCount_FailWithBadInput) {
   EXPECT_EQ(held.error().error, PressureError::kBadInput);
 }
 
-// A CellGeometry whose padding bytes are all `fill` and whose fields are set.
+// A value whose bytes are all `fill`; the caller then sets its fields.
 template <typename Value>
 Value BuildValueWithPaddingFilled(unsigned char fill) {
   std::array<unsigned char, sizeof(Value)> bytes{};

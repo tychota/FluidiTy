@@ -5,11 +5,11 @@
 //
 // Idea: a scene is a grid. BuildBoxGrid is one size level, BuildTwoLevelGrid is two size levels with the small cells
 //   inside a box, BuildTallBoxGrid is a column of cell blocks for the tests of layers. BuildCellEighthParticles then
-//   puts 8 particles in every cell below a height, so the cells hold liquid up to a level. The buffers a test hands to
-//   a stage come from BuildHeldPressureBuffers, which keeps the memory they live in beside them. ToFieldWords gives the
-//   words of a value, so two outputs are compared field by field with no padding read.
-//   Example: BuildTallBoxGrid(RunOn::kCpu, 0.1, {.x = 8, .y = 8, .z = 64}) has 2 x 2 x 16 = 64 cell blocks, 4 in each
-//   layer of one block z coordinate, so CountBlocksInLargestLayer gives 4.
+//   puts 8 particles in every cell below a height, so the cells hold liquid up to that height. The buffers a test hands
+//   to a stage come from BuildHeldPressureBuffers, which keeps the memory they live in beside them. ToFieldWords gives
+//   the words of a value, so two outputs are compared field by field with no padding read. Example:
+//   BuildTallBoxGrid(RunOn::kCpu, 0.1, {.x = 8, .y = 8, .z = 64}) has 2 x 2 x 16 = 64 cell blocks, 4 in each layer of
+//   one block z coordinate, so CountBlocksInLargestLayer gives 4.
 //
 // Words:
 //   layer         the cell blocks that share one block z coordinate
@@ -97,7 +97,7 @@ BuildTallBoxGrid(RunOn run_on, double cell_width, grid::CellCoord cell_count);
 
 // Counts the cell blocks of the largest layer of `staggered_grid`: the most blocks that share one block z coordinate.
 //
-// Method: the block z coordinate is that of the block's id, in cells of the block's own size level; blocks of every
+// Method: the block z coordinate is that of the block's id, in blocks of the block's own size level; blocks of every
 //   size level are counted together by that number.
 // Example: the grid of BuildTallBoxGrid with {8, 8, 64} cells has 16 layers of 4 blocks: 4.
 // Requires: `staggered_grid` is on the CPU.
@@ -127,7 +127,8 @@ struct CellEighthParticles {
 // Requires: `materials` is not empty, and material 0 has one ingredient and carries no array beyond the common ones
 //   (springy deformation, permanent volume change, plate side).
 // Fails: kRunOnCallFailed  `run_on` is RunOn::kGpu and no GPU can run
-//        kBadInput         `materials` is empty, or material 0 does not fit the Requires
+//        kBadInput         `materials` is empty, material 0 does not fit the Requires, or `staggered_grid` is a GPU
+//                          grid and `grid_on_cpu` is null
 //        (others)          the failure of BuildTestParticles, BuildTry, AddParticles or GroupParticlesByBlock
 std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthParticles(
     RunOn run_on,
@@ -149,7 +150,8 @@ struct PressureBuffersHeld {
 // passed as both memories, otherwise one block on the GPU and one on the CPU.
 //
 // Units: bytes, for the blocks.
-// Fails: as BuildPressureBuffers, and kOutOfMemory (magnitude: the bytes asked) when a block cannot be reserved.
+// Fails: as BuildPressureBuffers, and kRunOnCallFailed, or kOutOfMemory (magnitude: the bytes asked), when a block
+//   cannot be reserved.
 std::expected<PressureBuffersHeld, PressureFailure> BuildHeldPressureBuffers(const BufferSizes& sizes, RunOn run_on);
 
 // The field words of a value: the bytes of each field in declaration order, as 64-bit words, with padding skipped. Two
