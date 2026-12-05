@@ -12,12 +12,14 @@ its last lines).
 - Design 05 as built (planning bbd2ddef). Plan rewritten whole (f1d61603): 84 tasks (0-83), 900 lines, heading =
   commit subject, one checkbox per task. Reviews (fresh Opus each): 1 0/8/9, 2 0/3/8, 3 0/1/3, 4 APPROVED 0/0/3; fix
   rounds 1-2 Opus, 3 Sonnet, review 4's three Minors fixed by the coordinator. Plan approved by review.
-- EXECUTING (owner's go, 2026-12-04; overnight autonomy 2026-12-05). Tasks 0-20 committed on rebuild,
-  617d8bb1..d16820c6 (with fix commits and one code-Minors batch aaf65441), LOCAL, NOT PUSHED (push at the module
-  end, Task 83, after a full gate). Each task: Sonnet implementer, review (Opus for numerics, device, definition,
-  integration), fix rounds by fresh Sonnet, scoped Sonnet re-review. Briefs copy design sections (see task-21-brief.md);
-  review briefs task-NN-review-brief.md. Rulings 30-32 added (ladder and group-partial counts; Minors batch). GPU code
-  compiles in colima but never ran (no GPU here). Ledger "Tasks" holds every hand-back, ruling and parked Minor.
+- EXECUTING (owner's go, 2026-12-04; overnight autonomy 2026-12-05). Tasks 0-22 complete on rebuild,
+  617d8bb1..0aa6a8c7 (with fix commits and one code-Minors batch aaf65441), LOCAL, NOT PUSHED (push at the module
+  end, Task 83, after a full gate). Task 23 (GPU distance) was dispatched at 0aa6a8c7: check `git log` and the ledger
+  for its state. Each task: Sonnet implementer, review (Opus for numerics, device, definition, integration), fix
+  rounds by fresh Sonnet, scoped re-review. Briefs copy design sections (see task-23-brief.md); review briefs
+  task-NN-review-brief.md. Rulings 30-34 added: ladder and group-partial counts; Minors batch; the surface distance
+  walks the block tree exactly (design 05 section 3 and step 1 to be rewritten at the module end). GPU code compiles
+  in colima but never ran (no GPU here). Ledger "Tasks" holds every hand-back, ruling and parked Minor.
 - Owner questions still open: colima at 8 CPUs (between gates; do not raise memory); skip the cuda step in the
   commit gate for paper-only changes (tooling commit).
 - Machine: colima VM 4 CPUs / 8 GB on 18 GB; one CUDA gate at a time (Ruling 27); gate in FluidiTy-rebuild (warm).
