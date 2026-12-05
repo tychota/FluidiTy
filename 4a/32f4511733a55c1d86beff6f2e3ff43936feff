@@ -1,0 +1,35 @@
+docs/glossary.md
+  s_692660330c23af::t_7a82936dae9e92 242-248,369
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_e3ca7e5553fa6f 3-4,15,41,118-126
+src/fluidity/pressure/air_pockets.h
+  s_692660330c23af::t_f17fb72cee0acc 1-215
+src/fluidity/pressure/air_pockets.test.cc
+  s_692660330c23af::t_45d94f85c147aa 1-846
+src/fluidity/pressure/air_pockets_cpu.cc
+  s_692660330c23af::t_db71e79e9bc851 1-882
+src/fluidity/pressure/air_pockets_internal.h
+  s_692660330c23af::t_5872b9bb861616 1-49
+src/fluidity/pressure/label_propagation.h
+  s_692660330c23af::t_0de1634bafed10 1-91
+src/fluidity/pressure/label_propagation.shared.gpu_compile.test.cu
+  s_692660330c23af::t_bab9c9309b54eb 1-38
+src/fluidity/pressure/label_propagation.test.cc
+  s_692660330c23af::t_ccc0d167ac82dc 1-147
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "4a32f4511733a55c1d86beff6f2e3ff43936feff",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
