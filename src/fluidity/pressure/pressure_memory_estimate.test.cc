@@ -127,8 +127,10 @@ TEST(BuildPressureMemoryEstimate, WorkingBufferEntries_MatchBaseSizes) {
 
 TEST(BuildPressureMemoryEstimate, StoredSizes_AreSizeofNotPackedSizes) {
   const std::vector<MemoryEstimateEntry> estimate = BuildPressureMemoryEstimate(BuildTenBlockSizes(true), RunOn::kCpu);
-  // Hand counts at 640 cells, 2,400 face pieces, 1,250 corners; the structs hold padding, so none is the sum of its
-  // fields (a cell's content is one byte after five doubles, 48 bytes stored).
+  // Hand counts at 640 cells, 2,400 face pieces, 1,250 corners. The cell geometry (a one-byte content after five
+  // doubles: 48 bytes stored), face piece geometry, blobs, material boundaries, connections and distances at
+  // curvature points hold padding, so their stored size is above the sum of their fields. The cell equations
+  // (56 = 4 + 4 + 6 x 8) and the guided inverse mass (288 = 36 x 8) hold none.
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: cell geometry"), 640U * 48U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: face piece geometry"), 2400U * 48U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: cell equations"), 640U * 56U);
@@ -137,7 +139,7 @@ TEST(BuildPressureMemoryEstimate, StoredSizes_AreSizeofNotPackedSizes) {
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: connections"), 2400U * 80U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: distances at curvature points"), 640U * 152U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: free solids: guided inverse mass"), 3U * 288U);
-  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: free solids: force sums"), 3U * 48U);
+  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: free solids: push sums"), 3U * 48U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: progress record"), 64U);
 }
 
@@ -149,7 +151,7 @@ TEST(BuildPressureMemoryEstimate, CornerAndCentreEntries_FollowCopiesAndCounts) 
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: one-material corner distance"), 2U * 1250U * 8U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: one-material centre distance"), 2U * 640U * 8U);
   EXPECT_EQ(FindEntry(estimate, "pressure: solve vectors").copies, 7U);
-  EXPECT_EQ(FindEntry(estimate, "pressure: ladder weights").copies, 2U);
+  EXPECT_EQ(FindEntry(estimate, "pressure: ladder own weights").copies, 1U);
   EXPECT_EQ(
       ComputeEntryBytes(estimate, "pressure: air pocket keys")
           + ComputeEntryBytes(estimate, "pressure: air pocket order"),
@@ -184,6 +186,86 @@ TEST(BuildPressureMemoryEstimate, ViscousFlag_AddsEighthsAndCentres) {
   EXPECT_EQ(FindEntryCount(off, "pressure: cell eighths"), 0U);
   EXPECT_EQ(FindEntryCount(off, "pressure: face piece centres"), 0U);
   EXPECT_EQ(FindEntryCount(on, "pressure: cell eighths"), 1U);
+}
+
+// One expected entry of the ordered list: its name and its unrounded bytes at ten blocks.
+struct ExpectedEntry {
+  std::string_view name;
+  std::uint64_t bytes;
+};
+
+// The expected entry named `name` of `bytes` unrounded bytes.
+ExpectedEntry BuildExpectedEntry(std::string_view name, std::uint32_t bytes) {
+  return {.name = name, .bytes = bytes};
+}
+
+// Checks the whole ordered list of `estimate` against `expected`, name by name and byte by byte.
+void CheckOrderedEntries(const std::vector<MemoryEstimateEntry>& estimate, const std::vector<ExpectedEntry>& expected) {
+  ASSERT_EQ(estimate.size(), expected.size());
+  for (std::size_t index = 0; index < expected.size(); ++index) {
+    EXPECT_EQ(estimate[index].name, expected[index].name) << "entry " << index;
+    const std::vector<MemoryEstimateEntry> chosen = {estimate[index]};
+    EXPECT_EQ(ComputeMemoryBytes(chosen, BuildTenBlockCounts()), expected[index].bytes) << expected[index].name;
+  }
+}
+
+TEST(BuildPressureMemoryEstimate, EntryList_IsTheHandCountedListInOrder) {
+  // Hand counts at 640 cells (10 blocks), 2,400 face pieces, 1,250 corners, 2 boundary materials, 3 free solids, on
+  // the CPU (sum buffers 0 bytes, order buffers 4 * 2,400 + 8,192).
+  const std::vector<ExpectedEntry> first_entries = {
+      BuildExpectedEntry("pressure: corner distance to liquid", 1250U * 8U),
+      BuildExpectedEntry("pressure: corner distance to solid", 1250U * 8U),
+      BuildExpectedEntry("pressure: one-material corner distance", 2U * 1250U * 8U),
+      BuildExpectedEntry("pressure: one-material centre distance", 2U * 640U * 8U),
+      BuildExpectedEntry("pressure: cell geometry", 640U * 48U),
+      BuildExpectedEntry("pressure: centre distance", 640U * 8U),
+      BuildExpectedEntry("pressure: distances at curvature points", 640U * 152U),
+      BuildExpectedEntry("pressure: face piece geometry", 2400U * 48U),
+  };
+  const std::vector<ExpectedEntry> viscous_entries = {
+      BuildExpectedEntry("pressure: cell eighths", 640U * 96U),
+      BuildExpectedEntry("pressure: face piece centres", 2400U * 24U),
+  };
+  const std::vector<ExpectedEntry> later_entries = {
+      BuildExpectedEntry("pressure: material boundaries", 2400U * 32U),
+      BuildExpectedEntry("pressure: cell equations", 640U * 56U),
+      BuildExpectedEntry("pressure: equation of cell", 640U * 4U),
+      BuildExpectedEntry("pressure: first equation of block", 10U * 4U),
+      BuildExpectedEntry("pressure: connections", 2400U * 80U),
+      BuildExpectedEntry("pressure: connection offsets", 641U * 4U),
+      BuildExpectedEntry("pressure: connection pairs", 2U * 2400U * 8U),
+      BuildExpectedEntry("pressure: ladder own weights", 2U * 640U * 8U),
+      BuildExpectedEntry("pressure: ladder connection weights", 2U * 2400U * 8U),
+      BuildExpectedEntry("pressure: ladder member lists", 2U * 640U * 4U),
+      BuildExpectedEntry("pressure: ladder coarse cell of cell", 2U * 640U * 4U),
+      BuildExpectedEntry("pressure: direct-solve factors", 32U * 640U * 8U),
+      BuildExpectedEntry("pressure: solve vectors", 7U * 640U * 8U),
+      BuildExpectedEntry("pressure: blob labels", 640U * 4U),
+      BuildExpectedEntry("pressure: blobs", 640U * 32U),
+      BuildExpectedEntry("pressure: block partials", 640U * 8U),
+      BuildExpectedEntry("pressure: first partial of group", 641U * 4U),
+      BuildExpectedEntry("pressure: group totals", 640U * 8U),
+      BuildExpectedEntry("pressure: air pocket keys", 640U * 8U),
+      BuildExpectedEntry("pressure: air pocket order", 640U * 8U),
+      BuildExpectedEntry("pressure: free solids: guided inverse mass", 3U * 288U),
+      BuildExpectedEntry("pressure: free solids: push sums", 3U * 48U),
+      BuildExpectedEntry("pressure: progress record", 64U),
+      BuildExpectedEntry("pressure: sum buffers", 0U),
+      BuildExpectedEntry("pressure: order buffers", (4U * 2400U) + 8192U),
+  };
+  std::vector<ExpectedEntry> without_viscous = first_entries;
+  for (const ExpectedEntry& entry : later_entries) {
+    without_viscous.push_back(entry);
+  }
+  std::vector<ExpectedEntry> with_viscous = first_entries;
+  for (const ExpectedEntry& entry : viscous_entries) {
+    with_viscous.push_back(entry);
+  }
+  for (const ExpectedEntry& entry : later_entries) {
+    with_viscous.push_back(entry);
+  }
+  CheckOrderedEntries(BuildPressureMemoryEstimate(BuildTenBlockSizes(false), RunOn::kCpu), without_viscous);
+  CheckOrderedEntries(BuildPressureMemoryEstimate(BuildTenBlockSizes(true), RunOn::kCpu), with_viscous);
 }
 
 TEST(BuildPressureMemoryEstimate, OnGpuEntries_CountedWithoutAGpu) {

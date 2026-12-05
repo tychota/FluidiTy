@@ -9,6 +9,7 @@
 #include "fluidity/base/ordered_sums.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
+#include "fluidity/grid/grid_ids.h"
 #include "fluidity/pressure/free_solid_guide_math.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
@@ -20,11 +21,11 @@ namespace fluidity::pressure {
 namespace {
 
 // Cell places, face places and corner places of one cell block.
-constexpr std::uint32_t kCellPlacesInBlock = 64;
-constexpr std::uint32_t kFacePlacesInBlock = 240;
-constexpr std::uint32_t kCornerPlacesInBlock = 125;
+constexpr std::uint32_t kCellPlacesInBlock = grid::kCellPlacesPerBlock;
+constexpr std::uint32_t kFacePlacesInBlock = grid::kFacePlacesPerBlock;
+constexpr std::uint32_t kCornerPlacesInBlock = grid::kCornerPlacesPerBlock;
 
-// Two buffers have no type yet, so their bytes are stated here: the sums over the forces on one free solid (48 bytes,
+// Two buffers have no type yet, so their bytes are stated here: the push sums of one free solid (48 bytes,
 // built with the free-solid solve) and the progress record of the solve loop (64 bytes, built with the status record).
 constexpr std::uint32_t kFreeSolidSumBytes = 48;
 constexpr std::uint32_t kProgressRecordBytes = 64;
@@ -32,7 +33,8 @@ constexpr std::uint32_t kProgressRecordBytes = 64;
 // Direct-solve factor room per cell place when sizes.max_direct_solve_values is 0: 32 doubles.
 constexpr std::uint64_t kDefaultDirectSolveValuesPerCell = 32;
 
-// Copies of the solve vectors: seven buffers of one double per cell place.
+// Copies of the solve vectors: seven buffers of one double per cell place. They are p, the error, z, d, q, the
+// products and volume_error, one buffer each.
 constexpr std::uint32_t kSolveVectorCopies = 7;
 
 // The bytes of one stored element, as the entry's bytes_each.
@@ -68,9 +70,16 @@ MemoryEstimateEntry WithCopies(MemoryEstimateEntry entry, std::uint32_t copies) 
   return entry;
 }
 
-// Items of the ladder's arrays: all rungs together, under 8/7 of rung 0 when cells merge by 8, rounded up.
-std::uint64_t ComputeLadderItems(std::uint64_t cell_count) {
-  return ((8 * cell_count) + 6) / 7;
+// Items of each cell array of the ladder's rungs 1 and up, all rungs together: twice max_cells. A merge can leave a
+// blob of more than 32 cells barely shrunk and small blobs pass one to one, so this is a cap, not a proof; the
+// ladder builder checks it and fails kOutOfMemory when the rungs exceed it.
+std::uint64_t ComputeLadderCellItems(std::uint64_t cell_count) {
+  return 2 * cell_count;
+}
+
+// Items of the ladder's connection weights, all rungs together: twice max_face_pieces, a cap of the same kind.
+std::uint64_t ComputeLadderConnectionItems(std::uint64_t face_piece_count) {
+  return 2 * face_piece_count;
 }
 
 // Bytes of the sum buffers of `run_on` for `max_count` values, or of the order buffers for `max_count` items.
@@ -107,7 +116,8 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
   const std::uint64_t cell_count = sizes.max_cells;
   const std::uint64_t block_count = cell_count / kCellPlacesInBlock;
   const std::uint64_t face_piece_count = sizes.max_face_pieces;
-  const std::uint64_t ladder_items = ComputeLadderItems(cell_count);
+  const std::uint64_t ladder_cell_items = ComputeLadderCellItems(cell_count);
+  const std::uint64_t ladder_connection_items = ComputeLadderConnectionItems(face_piece_count);
   const std::uint64_t direct_solve_values = sizes.max_direct_solve_values != 0
       ? std::uint64_t{sizes.max_direct_solve_values}
       : kDefaultDirectSolveValuesPerCell * cell_count;
@@ -148,15 +158,20 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
       BuildCountedEntry("pressure: connections", kFace, kElementBytes<CellConnection>),
       BuildGivenEntry("pressure: connection offsets", cell_count + 1, kIndexBytes),
       BuildGivenEntry("pressure: connection pairs", 2 * face_piece_count, 2 * kIndexBytes),
-      WithCopies(BuildGivenEntry("pressure: ladder weights", ladder_items, kDoubleBytes), 2),
-      BuildGivenEntry("pressure: ladder member lists", ladder_items, kIndexBytes),
-      BuildGivenEntry("pressure: ladder big cell of cell", ladder_items, kIndexBytes),
+      BuildGivenEntry("pressure: ladder own weights", ladder_cell_items, kDoubleBytes),
+      BuildGivenEntry("pressure: ladder connection weights", ladder_connection_items, kDoubleBytes),
+      BuildGivenEntry("pressure: ladder member lists", ladder_cell_items, kIndexBytes),
+      BuildGivenEntry("pressure: ladder coarse cell of cell", ladder_cell_items, kIndexBytes),
       BuildGivenEntry("pressure: direct-solve factors", direct_solve_values, kDoubleBytes),
       WithCopies(BuildCountedEntry("pressure: solve vectors", kCell, kDoubleBytes), kSolveVectorCopies),
 
       BuildCountedEntry("pressure: blob labels", kCell, kIndexBytes),
       BuildCountedEntry("pressure: blobs", kCell, kElementBytes<PressureBlob>),
-      BuildCountedEntry("pressure: block partials", CountedPer::kCellBlock, kDoubleBytes),
+      // One double per cell place serves the grid-wide block partials and the per-group partials, one per (group,
+      // block) pair, which are at most one per cell place.
+      BuildCountedEntry("pressure: block partials", kCell, kDoubleBytes),
+      BuildGivenEntry("pressure: first partial of group", cell_count + 1, kIndexBytes),
+      BuildCountedEntry("pressure: group totals", kCell, kDoubleBytes),
       BuildCountedEntry("pressure: air pocket keys", kCell, kElementBytes<std::uint64_t>),
       BuildCountedEntry("pressure: air pocket order", kCell, kElementBytes<std::uint64_t>),
       BuildGivenEntry(
@@ -164,7 +179,7 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
           sizes.max_free_solids,
           kElementBytes<GuidedInverseMass>
       ),
-      BuildGivenEntry("pressure: free solids: force sums", sizes.max_free_solids, kFreeSolidSumBytes),
+      BuildGivenEntry("pressure: free solids: push sums", sizes.max_free_solids, kFreeSolidSumBytes),
       BuildGivenEntry("pressure: progress record", 1, kProgressRecordBytes),
 
       // One entry each for the two sets of working buffers, as base writes them: bytes_each 1, the whole size as the

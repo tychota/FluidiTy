@@ -43,12 +43,17 @@ namespace fluidity::pressure {
 //   4 material boundaries (one per face place at most), cell equations, equation of each cell, first equation of each
 //     cell block, connections (one per face place at most), connection offsets (max_cells + 1) and connection pairs
 //     (2 per connection, 8 bytes).
-//   5 the ladder: weights (8 bytes, copies 2), member lists and the big cell of each cell (4 bytes), each at
-//     8/7 of max_cells rounded up, since the rungs after the first add under 1/7 of it when cells merge by 8.
+//   5 the ladder, rungs 1 and up: own weights (8 bytes), member lists and the coarse cell of each cell (4 bytes),
+//     each 2 * max_cells items; connection weights (8 bytes), 2 * max_face_pieces items. A merge can leave a blob
+//     of more than 32 cells barely shrunk and small blobs pass one to one, so the count is a cap that
+//     BuildPressureLadder (a later task) checks, failing kOutOfMemory when the rungs exceed it.
 //   6 direct-solve factors (max_direct_solve_values doubles, default 32 * max_cells), solve vectors (8 bytes per
-//     cell place, copies 7), blob labels, blobs, block partials, air pocket keys and order (8 bytes each per cell
-//     place: 16 per cell), guided inverse mass (288 bytes per free solid, filled with M^-1), force sums (48 bytes per
-//     free solid; the type comes with the free-solid task), the progress record (one item of 64 bytes; the type comes
+//     cell place, copies 7: p, error, z, d, q, products and volume_error), blob labels, blobs, block partials
+//     (one double per cell place: it serves the grid-wide block partials and the per-group partials, one per
+//     (group, block) pair, at most one per cell place), first partial of group (max_cells + 1 uint32), group totals
+//     (max_cells doubles), air pocket keys and order (8 bytes each per cell place: 16 per cell), guided inverse mass
+//     (288 bytes per free solid, filled with M^-1), push sums (48 bytes per free solid; the type comes with the
+//     free-solid task), the progress record (one item of 64 bytes; the type comes
 //     with the status record task).
 //   7 the sum buffers and the order buffers of `run_on`, one entry each: kGivenCount, bytes_each 1, given_count the
 //     bytes of ComputeSumBuffersSize at max_cells / 64 values and of ComputeOrderBuffersSize at max_face_pieces
