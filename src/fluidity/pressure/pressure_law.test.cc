@@ -77,6 +77,18 @@ TEST(ComputePressureLawState, CannotBeSqueezed_AcceptsNoSoundSpeed) {
   EXPECT_TRUE(std::isinf(state.bulk_stiffness));
 }
 
+TEST(ComputePressureLawState, CannotBeSqueezed_IgnoresANaNSoundSpeed) {
+  PressureLaw law;
+  law.kind = PressureLawKind::kCannotBeSqueezed;
+  law.rest_density = 1000;
+  law.rest_sound_speed = std::numeric_limits<double>::quiet_NaN();
+  PressureLawState state;
+  ASSERT_EQ(ComputePressureLawState(law, 0, &state), PressureError::kNone);
+  EXPECT_EQ(state.volume_ratio, 1);
+  EXPECT_EQ(state.density, 1000);
+  EXPECT_TRUE(std::isinf(state.bulk_stiffness));
+}
+
 TEST(ComputePressureLawState, TaitBelowLowestPressure_IsOutOfRange) {
   const PressureLaw law = BuildLaw(PressureLawKind::kStiffensUnderPressure);
   const double lowest_pressure = -kRestStiffness / 7;

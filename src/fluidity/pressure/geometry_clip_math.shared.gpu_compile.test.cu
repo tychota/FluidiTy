@@ -1,5 +1,4 @@
-// Proves that the shared header pressure/geometry_clip_math.h and pressure/geometry_types.h compile as GPU code:
-// label no_gpu.
+// Proves that the shared header pressure/geometry_clip_math.h compiles as GPU code: label no_gpu.
 //
 // The GPU function below is never launched. Compiling it in the CUDA container makes the CUDA compiler generate GPU
 // code for the clipping functions, which GPU code calls in the equations. The CUDA compiler generates GPU code for a

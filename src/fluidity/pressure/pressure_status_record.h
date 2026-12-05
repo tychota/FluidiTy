@@ -21,7 +21,7 @@
 // Owns:    kNoFailureKey, kInternalFaultFailureKey, kFailureKeyItemLimit, kFailureKeyPassLimit, PressureStatusRecord,
 //          ToPressureFailureKey
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h)
-// Used by: every pressure call on the GPU, and the buffers of the pressure module (pressure/pressure_buffers.h)
+// Used by: every pressure call on the GPU (from the first GPU task)
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure>
 
 #pragma once

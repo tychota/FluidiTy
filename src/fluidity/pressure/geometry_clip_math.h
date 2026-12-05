@@ -186,7 +186,8 @@ FLUIDITY_CPU_AND_GPU inline void ApplyCornerWeightIntegrals(const TrianglePolygo
 // part of corner c's linear weight, taken in the two triangles {0,1,3} and {0,2,3} that give open_area. The corner
 // areas are >= 0 and add to area - open_area within round-off. The blocked part has distance_to_solid <= 0, so a
 // piece with all four distances 0 is blocked whole.
-// distance_to_solid: m at the piece's 4 corners, in grid::FindCornerPlaces order. area: m2, the piece's whole area.
+// distance_to_solid: m at the piece's 4 corners, in grid::FindCornerPlaces order; finite distances, the caller checks
+// (a NaN distance gives areas that no longer add up). area: m2, the piece's whole area.
 // corner_area: m2, written for the 4 corners; must not alias distance_to_solid.
 FLUIDITY_CPU_AND_GPU inline void
 ComputeBlockedCornerAreas(const double distance_to_solid[4], double area, double corner_area[4]) {
@@ -214,7 +215,8 @@ ComputeBlockedCornerAreas(const double distance_to_solid[4], double area, double
 // Gives the open area and the air open area of one face piece, over the triangles {0,1,3} and {0,2,3} as
 // ComputeBlockedCornerAreas does. A corner distance of exactly 0 counts as blocked and as inside liquid.
 // distance_to_surface: m at the 4 corners, negative inside the liquid. distance_to_solid: m at the 4 corners, negative
-// inside a solid. Both in grid::FindCornerPlaces order. area: m2, the piece's whole area.
+// inside a solid. Both in grid::FindCornerPlaces order; finite distances, the caller checks (a NaN distance gives a
+// finite open area with no sign of it). area: m2, the piece's whole area.
 FLUIDITY_CPU_AND_GPU inline FaceAreas
 ComputeFaceAreas(const double distance_to_surface[4], const double distance_to_solid[4], double area) {
   double open_fraction = 0.0;
@@ -245,6 +247,7 @@ ComputeFaceAreas(const double distance_to_surface[4], const double distance_to_s
 // is raised to at least kMinLiquidShare (was_raised then), and it is 1 when the other centre is not farther out than
 // the liquid one: the line does not leave the liquid.
 // distance_liquid: m, at the centre of the liquid cell, normally negative. distance_other: m, at the other centre.
+// Both are finite distances, the caller checks (a NaN distance gives 1, not raised).
 FLUIDITY_CPU_AND_GPU inline LiquidShare ComputeLiquidShare(double distance_liquid, double distance_other) {
   if (!(distance_other > distance_liquid)) {
     return {.share = 1.0, .was_raised = false};
@@ -587,7 +590,7 @@ FLUIDITY_CPU_AND_GPU inline CellPolygon ComputeSolidSurfacePolygon(const CellTet
 // Keeps the half of `tetrahedron` whose position along `axis` (0 = x, 1 = y, 2 = z) is above 0.5 (`high_bit` 1) or
 // below it (`high_bit` 0). A point on the mid-plane belongs to neither half, so the two halves add to the whole. The
 // distances of the result's points are overwritten by the plane distance (index 0), which is no longer needed.
-// clang-tidy: the adjacent pair follows the design's signature order; the swappable-parameters check flags it.
+// clang-tidy: two adjacent ints of one meaning each, an axis and a side bit; the swappable-parameters check flags them.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline CellTetrahedra
 ComputeHalfOfTetrahedron(const CellTetrahedron& tetrahedron, int axis, int high_bit) {
@@ -627,7 +630,8 @@ FLUIDITY_CPU_AND_GPU inline void ApplyEighthVolumes(const CellTetrahedra& tetrah
 
 // Gives the tetrahedron whose four points are corners ToTetrahedronCorner(tetrahedron_number, 0 to 3) of the cell,
 // with the corner distances.
-// clang-tidy: the adjacent pair follows the design's signature order; the swappable-parameters check flags it.
+// clang-tidy: two adjacent arrays of one meaning each, surface and solid distances, in the order of the other
+// functions here; the swappable-parameters check flags them.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline CellTetrahedron
 BuildCellTetrahedron(int tetrahedron_number, const double distance_to_surface[8], const double distance_to_solid[8]) {

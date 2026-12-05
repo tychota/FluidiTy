@@ -60,8 +60,8 @@ struct CellConnection {
   double velocity_per_pressure = 0;  // (m/s)/Pa = step_duration / (face_density pressure_distance).
   double flow_per_pressure = 0;  // m3/(Pa s) = open_area velocity_per_pressure.
   double pressure_jump = 0;  // Pa, high minus low at rest, between two liquids that do not mix.
-  // Pa at an end that is not an equation cell: surface tension plus, in this order, the sealed gas blob's
-  // gas_pressure_above_background (the blob's own pressure is the unknown), the tracked gas's pressure, the air
+  // Pa at an end that is not an equation cell: surface tension times curvature plus, in this order, the sealed gas
+  // blob's gas_pressure_above_background (the blob's own pressure is the unknown), the tracked gas's pressure, the air
   // pocket's pressure, else 0 (atmosphere).
   double reference_pressure = 0;
   double solid_volume_rate = 0;  // m3/s along +axis. Copied from the snapshot.

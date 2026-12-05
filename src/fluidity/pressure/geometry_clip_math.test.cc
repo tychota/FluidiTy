@@ -111,6 +111,18 @@ TEST(ComputeBlockedCornerAreas, OneBlockedCorner_SharesToItsNeighbours) {
   EXPECT_NEAR(corner_area[1], corner_area[2], 1e-18);
 }
 
+TEST(ComputeBlockedCornerAreas, OneBlockedCorner_GivesTheIntegralOfEachWeight) {
+  // Blocked where w3 >= 1/2 in each triangle, a quarter of it; the mean weights there are 1/6, 1/6, 2/3 (triangle
+  // {0,1,3}) and the same for {0,2,3}, so the corners get area/24, area/48, area/48 and area/6.
+  const std::array<double, 4> distance_to_solid = {1.0, 1.0, 1.0, -1.0};
+  std::array<double, 4> corner_area{};
+  ComputeBlockedCornerAreas(distance_to_solid.data(), kPieceArea, corner_area.data());
+  EXPECT_NEAR(corner_area[0], kPieceArea / 24.0, 1e-18);
+  EXPECT_NEAR(corner_area[1], kPieceArea / 48.0, 1e-18);
+  EXPECT_NEAR(corner_area[2], kPieceArea / 48.0, 1e-18);
+  EXPECT_NEAR(corner_area[3], kPieceArea / 6.0, 1e-18);
+}
+
 TEST(ComputeLiquidShare, NearZero_IsRaisedAndFlagged) {
   const LiquidShare liquid_share = ComputeLiquidShare(-1e-9, 0.1);
   EXPECT_EQ(liquid_share.share, kMinLiquidShare);

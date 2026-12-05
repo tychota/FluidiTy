@@ -177,7 +177,8 @@ TEST(ComputeGuidedInverseMass, UpperTriangleOfInertia_IsNotRead) {
 }
 
 TEST(ComputeGuidedInverseMass, MassZero_IsBadInput) {
-  for (const double mass : {0.0, -0.5, kQuietNan, kInfinity}) {
+  // 1e-309 is subnormal and > 0, but 1 / 1e-309 overflows to infinity.
+  for (const double mass : {0.0, -0.5, kQuietNan, kInfinity, 1e-309}) {
     FreeSolidInertia solid = BuildTurnedBox();
     solid.mass = mass;
     GuidedInverseMass inverse_mass = BuildMarker();

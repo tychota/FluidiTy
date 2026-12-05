@@ -47,15 +47,21 @@
 
 namespace fluidity::pressure {
 
-// The push sums of one free solid: 48 bytes. Their type comes with the free-solid task; until then the bytes are
-// reserved as they are in the memory estimate.
-using FreeSolidPushSum = std::array<std::byte, 48>;
+// Two buffers have no type yet, so their bytes are stated here, once, for the memory estimate and the builder: the
+// push sums of one free solid (built with the free-solid solve) and the progress record of the solve loop (built
+// with the status record).
+inline constexpr std::uint32_t kFreeSolidSumBytes = 48;
+inline constexpr std::uint32_t kProgressRecordBytes = 64;
 
-// The progress record of the solve loop: 64 bytes. Its type comes with the status record task of the solve.
-using ProgressRecord = std::array<std::byte, 64>;
+// The push sums of one free solid. Their type comes with the free-solid task; until then the bytes are reserved.
+using FreeSolidPushSum = std::array<std::byte, kFreeSolidSumBytes>;
 
-// Copies of the solve vectors, as the memory estimate counts them.
-inline constexpr std::size_t kSolveVectorCount = 7;
+// The progress record of the solve loop. Its type comes with the status record task of the solve.
+using ProgressRecord = std::array<std::byte, kProgressRecordBytes>;
+
+// Copies of the solve vectors: seven buffers of one double per cell place. They are p, the error, z, d, q, the
+// products and volume_error, one buffer each.
+inline constexpr std::uint32_t kSolveVectorCount = 7;
 
 // Every array of the memory estimate, in the estimate's order. Sizes are those of the estimate at the limits the
 // buffers were built for (BufferSizes), counted per cell place, face place, corner place or as the entry states.

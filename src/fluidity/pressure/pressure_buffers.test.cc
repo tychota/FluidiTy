@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "fluidity/base/buffer.h"
+#include "fluidity/base/check_can_run_on.h"
 #include "fluidity/base/memory_count.h"
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
@@ -256,6 +257,22 @@ TEST(BuildPressureBuffers, CellsNotAMultipleOf64_IsBadInput) {
   }
 }
 
+TEST(BuildPressureBuffers, GpuWithoutAGpu_IsRunOnCallFailedBeforeBadInput) {
+  if (CheckCanRunOn(RunOn::kGpu).has_value()) {
+    GTEST_SKIP() << "this machine has a GPU";
+  }
+  // The sizes are bad as well, so the error also tells which check comes first.
+  BufferSizes sizes = BuildTenBlockSizes(false);
+  sizes.max_cells = 641;
+  std::expected<RunMemory, BufferError> block = BuildCpuBlock(1U << 20U);
+  ASSERT_TRUE(block.has_value());
+  const std::expected<std::unique_ptr<PressureBuffers>, PressureFailure> built =
+      BuildPressureBuffers(sizes, RunOn::kGpu, *block, *block);
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, PressureError::kRunOnCallFailed);
+  EXPECT_EQ(block->handed_out_bytes(), 0U);
+}
+
 // The CPU block of a CPU run is the same object, passed twice.
 void CheckOneBlockHandsOutTheEstimate(const BufferSizes& sizes, std::uint64_t run_on_bytes) {
   std::expected<RunMemory, BufferError> one_block = BuildCpuBlock(run_on_bytes);
@@ -374,6 +391,13 @@ void ApplyExtraEntry(std::vector<MemoryEstimateEntry>& estimate) {
   estimate.push_back(estimate.front());
 }
 
+// An entry of no copies takes no bytes, so only the walk's end check can see it.
+void ApplyExtraEntryOfNoBytes(std::vector<MemoryEstimateEntry>& estimate) {
+  MemoryEstimateEntry extra_entry = estimate.front();
+  extra_entry.copies = 0;
+  estimate.push_back(extra_entry);
+}
+
 void ApplyMissingEntry(std::vector<MemoryEstimateEntry>& estimate) {
   const std::size_t index = FindEntryIndex(estimate, "pressure: block partials");
   estimate.erase(estimate.begin() + static_cast<std::ptrdiff_t>(index));
@@ -415,6 +439,7 @@ TEST(BuildPressureBuffers, PrivateForm_SizeMismatch_IsInternalFault) {
   const std::vector<EstimateChange> changes = {
       ApplyWrongBytesEach,
       ApplyExtraEntry,
+      ApplyExtraEntryOfNoBytes,
       ApplyMissingEntry,
       ApplyMissingLastEntry,
       ApplySwappedEntries,

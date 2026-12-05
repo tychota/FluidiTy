@@ -13,6 +13,7 @@
 #include "fluidity/pressure/free_solid_guide_math.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/viscosity_geometry.h"
@@ -25,17 +26,8 @@ constexpr std::uint32_t kCellPlacesInBlock = grid::kCellPlacesPerBlock;
 constexpr std::uint32_t kFacePlacesInBlock = grid::kFacePlacesPerBlock;
 constexpr std::uint32_t kCornerPlacesInBlock = grid::kCornerPlacesPerBlock;
 
-// Two buffers have no type yet, so their bytes are stated here: the push sums of one free solid (48 bytes,
-// built with the free-solid solve) and the progress record of the solve loop (64 bytes, built with the status record).
-constexpr std::uint32_t kFreeSolidSumBytes = 48;
-constexpr std::uint32_t kProgressRecordBytes = 64;
-
 // Direct-solve factor room per cell place when sizes.max_direct_solve_values is 0: 32 doubles.
 constexpr std::uint64_t kDefaultDirectSolveValuesPerCell = 32;
-
-// Copies of the solve vectors: seven buffers of one double per cell place. They are p, the error, z, d, q, the
-// products and volume_error, one buffer each.
-constexpr std::uint32_t kSolveVectorCopies = 7;
 
 // The bytes of one stored element, as the entry's bytes_each.
 template <typename Element>
@@ -163,7 +155,7 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
       BuildGivenEntry("pressure: ladder member lists", ladder_cell_items, kIndexBytes),
       BuildGivenEntry("pressure: ladder coarse cell of cell", ladder_cell_items, kIndexBytes),
       BuildGivenEntry("pressure: direct-solve factors", direct_solve_values, kDoubleBytes),
-      WithCopies(BuildCountedEntry("pressure: solve vectors", kCell, kDoubleBytes), kSolveVectorCopies),
+      WithCopies(BuildCountedEntry("pressure: solve vectors", kCell, kDoubleBytes), kSolveVectorCount),
 
       BuildCountedEntry("pressure: blob labels", kCell, kIndexBytes),
       BuildCountedEntry("pressure: blobs", kCell, kElementBytes<PressureBlob>),

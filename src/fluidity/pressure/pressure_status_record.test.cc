@@ -62,7 +62,7 @@ TEST(ToPressureFailureKey, ItemProductOverflows_IsInternalFaultKey) {
   // 16 * (2^60 + 1) wraps to 16 in 64 bits: an unchecked product would give item 16 and key 2^56 + 16.
   EXPECT_EQ(ToPressureFailureKey(1, (std::uint64_t{1} << 60U) + 1, 0, 16), kInternalFaultFailureKey);
   EXPECT_EQ(kInternalFaultFailureKey, ~std::uint64_t{0} - 1);
-  // The same place with an item that wraps to a value past the limit.
+  // Another place whose item wraps to a small value: 2 * (2^63 + 3) + 1 wraps to 7.
   EXPECT_EQ(ToPressureFailureKey(2, (std::uint64_t{1} << 63U) + 3, 1, 2), kInternalFaultFailureKey);
 }
 

@@ -35,8 +35,10 @@ struct ConnectionCoefficients {
 // Computes the density of the liquid on the path between two cell centres, the two parts in series (kg/m3):
 // (density_low distance_low + density_high distance_high) / (distance_low + distance_high).
 //
+// Two equal densities give that density.
+//
 // Requires: the densities are positive; the distances (m) are non-negative with a positive sum, each the part of
-//   the pressure distance that lies in its cell. Two equal densities give that density.
+//   the pressure distance that lies in its cell.
 //
 // clang-tidy: the two cells follow each other as (density, distance) pairs, low then high; the swappable-parameters
 // check flags the distance of the low cell and the density of the high cell.
@@ -44,6 +46,7 @@ struct ConnectionCoefficients {
 FLUIDITY_CPU_AND_GPU inline double
 ComputeFaceDensity(double density_low, double distance_low, double density_high, double distance_high) {
   // NOLINTEND(bugprone-easily-swappable-parameters)
+  assert(density_low > 0 && density_high > 0);
   assert(distance_low >= 0 && distance_high >= 0 && distance_low + distance_high > 0);
   const double mass_per_area_low = density_low * distance_low;
   const double mass_per_area_high = density_high * distance_high;

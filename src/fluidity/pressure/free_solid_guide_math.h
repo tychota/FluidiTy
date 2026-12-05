@@ -41,8 +41,8 @@ static_assert(sizeof(GuidedInverseMass) == 288, "the CPU and the GPU read one la
 //
 // Reads only the lower triangle of solid.inertia_at_start for the factor (entries yx, zx, zy); the upper triangle must
 // be finite but is otherwise not read. Fails with kBadInput when mass is not > 0, a value of the solid is not finite,
-// or a pivot of the Cholesky factor is not > 0 (an inertia that is not positive). Returns kNone on success. On
-// failure result is left as it was.
+// a pivot of the Cholesky factor is not > 0 (an inertia that is not positive), or an entry of G is not finite (a mass
+// so small that 1 / mass overflows). Returns kNone on success. On failure result is left as it was.
 FLUIDITY_CPU_AND_GPU inline PressureError
 ComputeGuidedInverseMass(const FreeSolidInertia& solid, GuidedInverseMass& result) {
   const Mat3 inertia = solid.inertia_at_start;
@@ -85,12 +85,13 @@ ComputeGuidedInverseMass(const FreeSolidInertia& solid, GuidedInverseMass& resul
   const double angular_yy = inverse_yy * inverse_yy + inverse_zy * inverse_zy;
   const double angular_zy = inverse_zz * inverse_zy;
   const double angular_zz = inverse_zz * inverse_zz;
-  if (!math::IsFinite(angular_xx) || !math::IsFinite(angular_yy) || !math::IsFinite(angular_zz)
-      || !math::IsFinite(angular_yx) || !math::IsFinite(angular_zx) || !math::IsFinite(angular_zy)) {
+  const double inverse_mass = 1 / solid.mass;
+  if (!math::IsFinite(inverse_mass) || !math::IsFinite(angular_xx) || !math::IsFinite(angular_yy)
+      || !math::IsFinite(angular_zz) || !math::IsFinite(angular_yx) || !math::IsFinite(angular_zx)
+      || !math::IsFinite(angular_zy)) {
     return PressureError::kBadInput;
   }
   // Step 4.
-  const double inverse_mass = 1 / solid.mass;
   for (auto& matrix_row : result.values) {
     for (double& entry : matrix_row) {
       entry = 0;

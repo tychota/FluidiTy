@@ -53,8 +53,8 @@ namespace fluidity::pressure {
 //     (group, block) pair, at most one per cell place), first partial of group (max_cells + 1 uint32), group totals
 //     (max_cells doubles), air pocket keys and order (8 bytes each per cell place: 16 per cell), guided inverse mass
 //     (288 bytes per free solid, filled with M^-1), push sums (48 bytes per free solid; the type comes with the
-//     free-solid task), the progress record (one item of 64 bytes; the type comes
-//     with the status record task).
+//     free-solid task), the progress record (one item of 64 bytes; the type
+//     comes with the status record task).
 //   7 the sum buffers and the order buffers of `run_on`, one entry each: kGivenCount, bytes_each 1, given_count the
 //     bytes of ComputeSumBuffersSize at max_cells / 64 values and of ComputeOrderBuffersSize at max_face_pieces
 //     items. The GPU holds both, the CPU holds the order buffers' digit counts and a second sequence.

@@ -37,6 +37,16 @@ fluidity_add_test(
   SOURCES geometry_clip_math.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
+fluidity_add_test(
+  pressure_geometry_types_shared_gpu_compile_test
+  SOURCES geometry_types.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(
+  pressure_viscosity_geometry_shared_gpu_compile_test
+  SOURCES viscosity_geometry.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
 fluidity_add_test(pressure_surface_tension_test SOURCES surface_tension.test.cc LABEL cpu)
 fluidity_add_test(
   pressure_surface_tension_shared_gpu_compile_test
