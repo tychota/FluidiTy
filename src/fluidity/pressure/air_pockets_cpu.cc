@@ -10,28 +10,32 @@
 #include "fluidity/base/scalar_math.h"
 #include "fluidity/base/stable_order.h"
 #include "fluidity/grid/grid_ids.h"
-#include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
-#include "fluidity/pressure/air_pocket_math.h"
 #include "fluidity/pressure/air_pockets.h"
 #include "fluidity/pressure/air_pockets_internal.h"
-#include "fluidity/pressure/block_sums.h"
+#include "fluidity/pressure/air_pockets_steps.h"
 #include "fluidity/pressure/failure_mapping.h"
 #include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/geometry_types.h"
-#include "fluidity/pressure/label_propagation.h"
+#include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_status_record.h"
+
+#if defined(FLUIDITY_HAS_GPU)
+#include <array>
+#include <utility>
+
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/pressure/air_pockets_gpu.h"
+#endif
 
 namespace fluidity::pressure {
 namespace {
 
-// The overlap key of a cell that is in no old pocket or in no new pocket: it sorts after every real key, since a pocket
-// index is below kNoAirPocket.
-constexpr std::uint64_t kNoOverlapKey = 0xFFFFFFFFFFFFFFFFULL;
-constexpr std::uint32_t kNoEntry = 0xFFFFFFFFU;
+static_assert(kNoAirPocket == kNoAirLabel, "the pocket index of a cell in no pocket is also its label");
 
 // For this file only: a failure of a kind without a place.
 std::unexpected<PressureFailure> BuildFailure(PressureError error, double magnitude = 0, double limit = 0) {
@@ -51,86 +55,37 @@ BuildCellFailure(PressureError error, std::uint32_t cell_place, double magnitude
   );
 }
 
-// For this file only: everything the passes over cells and face pieces read, on the CPU.
-struct AirCall {
-  grid::GridTables tables{};
-  const CellGeometry* cells = nullptr;
-  const FacePieceGeometry* face_pieces = nullptr;
-  const std::uint8_t* grid_edge_is_open_to_sky = nullptr;
-  const std::uint8_t* holds_tracked_gas = nullptr;  // Null: the scene has no gas.
-  std::uint32_t cell_place_count = 0;
-  std::uint32_t face_place_count = 0;
-};
-
-// For this file only: whether a cell place is an air cell: an active cell whose centre is in air and that holds no
-// tracked gas.
-bool ComputeIsAirCell(const AirCall& call, std::uint32_t cell_place) {
-  const bool is_active = call.tables.cell_states[cell_place] == grid::CellState::kActive;
-  const bool is_centre_in_air = call.cells[cell_place].content == CellContent::kAir;
-  const bool is_free_of_gas = call.holds_tracked_gas == nullptr || call.holds_tracked_gas[cell_place] == 0;
-  return is_active && is_centre_in_air && is_free_of_gas;
+// For this file only: the class of a pocket from its class rank.
+AirPocketClass ToAirPocketClass(std::uint32_t class_rank) {
+  if (class_rank == kClassRankVented) {
+    return AirPocketClass::kVented;
+  }
+  return class_rank == kClassRankUnknownFrontier ? AirPocketClass::kUnknownFrontier : AirPocketClass::kEnclosed;
 }
 
-// For this file only: where the air of one face piece leads.
-enum class OpeningKind : std::uint8_t {
-  kNone,  // No air in the open part, or an air cell beside a cell that is not an air cell.
-  kJoinsTwoAirCells,
-  kLeadsToAtmosphere,  // Out of the grid through an edge marked as open to the sky.
-  kLeadsToUnknownFrontier,  // Out of the grid through an edge that is not marked.
-};
-
-// For this file only: the opening of one face piece, or the error that its place or its tables cause.
-struct Opening {
-  OpeningKind kind = OpeningKind::kNone;
-  std::uint32_t air_cell = grid::kNoIndex;  // The air cell of an opening out of the grid, or the first of two.
-  std::uint32_t other_air_cell = grid::kNoIndex;  // The second air cell of an opening that joins two.
-  PressureError error = PressureError::kNone;
-};
-
-// For this file only: the opening of the face piece at `face_place`. A piece with no air, or none kept there, is
-// kNone. A piece of kind kOutsidePiece is kBadInput (the grid is a grid piece, which this call does not take); a
-// piece whose cell the tables do not give is kInternalFault.
-Opening ComputeOpeningOfFacePiece(const AirCall& call, std::uint32_t face_place) {
-  const grid::FacePieceKind piece_kind = call.tables.face_piece_kinds[face_place];
-  if (piece_kind == grid::FacePieceKind::kNotAPiece) {
-    return {};
-  }
-  if (piece_kind == grid::FacePieceKind::kOutsidePiece) {
-    return {.error = PressureError::kBadInput};
-  }
-  if (!(call.face_pieces[face_place].air_open_area > 0.0)) {
-    return {};
-  }
-  const grid::FacePlaceIndex face = {.value = face_place};
-  const std::uint32_t cell_low = grid::FindCellLow(call.tables, face).value;
-  const std::uint32_t cell_high = grid::FindCellHigh(call.tables, face).value;
-  if (piece_kind == grid::FacePieceKind::kBetweenCells) {
-    if (cell_low == grid::kNoIndex || cell_high == grid::kNoIndex) {
-      return {.error = PressureError::kInternalFault};
-    }
-    if (ComputeIsAirCell(call, cell_low) && ComputeIsAirCell(call, cell_high)) {
-      return {.kind = OpeningKind::kJoinsTwoAirCells, .air_cell = cell_low, .other_air_cell = cell_high};
-    }
-    return {};
-  }
-  // A grid edge piece has a cell on one side only: the high side for kGridEdgeLow, the low side for kGridEdgeHigh.
-  const std::uint32_t cell_inside = piece_kind == grid::FacePieceKind::kGridEdgeLow ? cell_high : cell_low;
-  if (cell_inside == grid::kNoIndex) {
-    return {.error = PressureError::kInternalFault};
-  }
-  if (!ComputeIsAirCell(call, cell_inside)) {
-    return {};
-  }
-  const bool is_open_to_sky = call.grid_edge_is_open_to_sky[face_place] != 0;
+// For this file only: the pocket a record stands for.
+AirPocket ToAirPocket(const AirPocketFields& record) {
   return {
-      .kind = is_open_to_sky ? OpeningKind::kLeadsToAtmosphere : OpeningKind::kLeadsToUnknownFrontier,
-      .air_cell = cell_inside,
+      .blob_id = record.blob_id,
+      .first_cell_index = {.value = record.first_cell_place},
+      .pocket_class = ToAirPocketClass(record.class_rank),
+      .air_volume = record.air_volume,
+      .rest_volume = record.rest_volume,
+      .rest_pressure = record.rest_pressure,
+      .pressure = record.pressure,
+      .pressure_above_atmosphere = record.pressure_above_atmosphere,
+      .is_resolved = record.is_resolved != 0,
   };
 }
 
-// For this file only: the failure of a face piece whose opening could not be found.
-std::unexpected<PressureFailure> BuildOpeningFailure(PressureError error, std::uint32_t face_place) {
-  return std::unexpected(PressureFailure{.error = error, .face_piece_index = {.value = face_place}});
+// For this file only: the record of a committed pocket, which the history reads: its blob_id and gas.
+AirPocketFields ToOldFields(const AirPocket& pocket) {
+  AirPocketFields record;
+  record.blob_id = pocket.blob_id;
+  record.rest_volume = pocket.rest_volume;
+  record.rest_pressure = pocket.rest_pressure;
+  record.first_cell_place = pocket.first_cell_index.value;
+  return record;
 }
 
 // For this file only: step 1 of the checks. Every pointer the call reads is given and every setting is in range.
@@ -221,8 +176,9 @@ CheckArraysAreOfTheGrid(const AirPocketInputs& inputs, const AirPocketArrays& ou
   return {};
 }
 
-// For this file only: step 5. The buffers' working arrays hold every cell place, the committed history is usable, and
-// the storage is not empty of room for the committed ids.
+// For this file only: step 5. The buffers' working arrays hold every cell place, the arrays of pocket_fields hold the
+// pockets of the storage and of the committed history, the committed history is usable, and the storage is not empty of
+// room for the committed ids.
 std::expected<void, PressureFailure>
 CheckSizes(const AirPocketInputs& inputs, const AirPocketArrays& outputs, const PressureArrays& arrays) {
   const std::size_t cell_place_count =
@@ -239,6 +195,12 @@ CheckSizes(const AirPocketInputs& inputs, const AirPocketArrays& outputs, const 
   }
   if (arrays.order_buffers->max_count() < cell_place_count) {
     return BuildFailure(PressureError::kBadInput, static_cast<double>(cell_place_count));
+  }
+  const std::size_t committed_pocket_count = inputs.committed == nullptr ? 0 : inputs.committed->pockets.size();
+  const bool do_records_hold_the_pockets = arrays.air_pocket_fields.size() >= outputs.pocket_storage.size()
+      && arrays.air_pocket_old_fields.size() >= committed_pocket_count;
+  if (!do_records_hold_the_pockets) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(outputs.pocket_storage.size()));
   }
   if (inputs.committed == nullptr) {
     return {};
@@ -263,50 +225,63 @@ CheckSizes(const AirPocketInputs& inputs, const AirPocketArrays& outputs, const 
   return {};
 }
 
-// For this file only: step 6. The grid, the buffers and every array are on the CPU: the GPU half is not built yet.
+// For this file only: step 6. The grid, the buffers and every array are on one processor, and that processor can run:
+// the CPU, or a GPU in a build with GPU code and a usable GPU. The pocket storage is always CPU memory.
 std::expected<void, PressureFailure>
 CheckProcessors(const AirPocketInputs& inputs, const AirPocketArrays& outputs, const PressureBuffers& buffers) {
-  bool is_everything_on_cpu = inputs.grid->run_on() == RunOn::kCpu && buffers.run_on() == RunOn::kCpu
-      && inputs.geometry.cells->run_on() == RunOn::kCpu && inputs.geometry.face_pieces->run_on() == RunOn::kCpu
-      && inputs.grid_edge_is_open_to_sky->run_on() == RunOn::kCpu && outputs.pocket_of_cell->run_on() == RunOn::kCpu;
+  const RunOn run_on = inputs.grid->run_on();
+  bool are_arrays_on_one_processor = inputs.geometry.cells->run_on() == run_on
+      && inputs.geometry.face_pieces->run_on() == run_on && inputs.grid_edge_is_open_to_sky->run_on() == run_on
+      && outputs.pocket_of_cell->run_on() == run_on;
   if (inputs.holds_tracked_gas != nullptr) {
-    is_everything_on_cpu = is_everything_on_cpu && inputs.holds_tracked_gas->run_on() == RunOn::kCpu;
+    are_arrays_on_one_processor = are_arrays_on_one_processor && inputs.holds_tracked_gas->run_on() == run_on;
   }
   if (inputs.committed != nullptr) {
-    is_everything_on_cpu = is_everything_on_cpu && inputs.committed->pocket_of_cell->run_on() == RunOn::kCpu;
+    are_arrays_on_one_processor = are_arrays_on_one_processor && inputs.committed->pocket_of_cell->run_on() == run_on;
   }
-  if (!is_everything_on_cpu) {
+  if (!are_arrays_on_one_processor) {
     return BuildFailure(PressureError::kRunOnCallFailed);
   }
-  return {};
+  return CheckCallIsOnOneProcessor(run_on, buffers.run_on(), run_on);
 }
 
-// For this file only: the label passes. Starts every air cell at its own place and every other cell at kNoAirPocket,
-// then lowers the labels over the joined pairs and by pointer jumping, pass after pass, until a pass changes nothing.
-// Each pass lowers a label to the smallest label within one more joined pair, so a grid of n cells is settled after n
-// passes and the pass that sees no change is the next: more than n + 2 passes contradicts the steps.
-std::expected<void, PressureFailure> ApplyLabelPasses(const AirCall& call, std::uint32_t* labels) {
+// For this file only: what the passes of one call produce besides the pocket_fields: the number of pockets, the history
+// of the gas and the step limit.
+struct PassResult {
+  std::uint32_t pocket_count = 0;
+  GasHistory history;
+  StepLimit step_limit;
+};
+
+// For this file only: the gas law and the limits of steps 11 and 12 from the inputs.
+AirPocketLaw BuildLaw(const AirPocketInputs& inputs) {
+  return {
+      .atmosphere_pressure = inputs.settings.atmosphere_pressure,
+      .heat_ratio = inputs.settings.heat_ratio,
+      .lightest_density = inputs.lightest_density,
+      .step_duration = inputs.geometry.step_duration,
+  };
+}
+
+// For this file only: the label passes of step 7. Starts every air cell at its own place and every other cell at
+// kNoAirPocket, then lowers the labels over the joined pairs and by pointer jumping, pass after pass, until a pass
+// changes nothing. Each pass lowers a label to the smallest label within one more joined pair, so a grid of n cells is
+// settled after n passes and the pass that sees no change is the next: more than n + 2 passes contradicts the steps.
+std::expected<void, PressureFailure> ApplyLabelPassesOnCpu(const AirPocketCall& call, std::uint32_t* labels) {
   for (std::uint32_t cell_place = 0; cell_place < call.cell_place_count; ++cell_place) {
-    labels[cell_place] = ComputeIsAirCell(call, cell_place) ? cell_place : kNoAirPocket;
+    WriteStartLabelAt(call, cell_place, labels);
   }
   const std::uint64_t pass_limit = std::uint64_t{call.cell_place_count} + 2;
   for (std::uint64_t pass = 0; pass < pass_limit; ++pass) {
     bool is_changed = false;
     for (std::uint32_t face_place = 0; face_place < call.face_place_count; ++face_place) {
-      const Opening opening = ComputeOpeningOfFacePiece(call, face_place);
-      if (opening.error != PressureError::kNone) {
-        return BuildOpeningFailure(opening.error, face_place);
+      const PressureError error = ApplyJoinedLabelsAt(call, face_place, labels, &is_changed);
+      if (error != PressureError::kNone) {
+        return std::unexpected(ToOpeningFailure(error, face_place));
       }
-      if (opening.kind != OpeningKind::kJoinsTwoAirCells) {
-        continue;
-      }
-      // Both calls run whatever the first returns: `||` would skip the second when the first changed a label.
-      const bool is_first_lowered = ApplySmallestLabel(labels, opening.air_cell, &opening.other_air_cell, 1);
-      const bool is_second_lowered = ApplySmallestLabel(labels, opening.other_air_cell, &opening.air_cell, 1);
-      is_changed = is_changed || is_first_lowered || is_second_lowered;
     }
     for (std::uint32_t cell_place = 0; cell_place < call.cell_place_count; ++cell_place) {
-      if (labels[cell_place] != kNoAirPocket && ApplyPointerJump(labels, cell_place)) {
+      if (ApplyPointerJumpAt(labels, cell_place)) {
         is_changed = true;
       }
     }
@@ -318,166 +293,39 @@ std::expected<void, PressureFailure> ApplyLabelPasses(const AirCall& call, std::
   return BuildFailure(PressureError::kInternalFault, static_cast<double>(pass_limit));
 }
 
-// For this file only: the classes of the pockets. A pocket is vented when one of its openings leads to the
-// atmosphere, else of an unknown frontier when one leads to an unknown frontier, else enclosed. `pockets` holds
-// kEnclosed everywhere on entry.
-std::expected<void, PressureFailure>
-ApplyPocketClasses(const AirCall& call, const std::uint32_t* pocket_of_cell, std::span<AirPocket> pockets) {
+// For this file only: step 9, the class of each pocket. A pocket takes the largest class rank offered by the face
+// pieces beside it, so it is vented when one opening leads to the atmosphere, else of an unknown frontier when one
+// leads to an unknown frontier, else enclosed. The pocket_fields hold kClassRankEnclosed everywhere on entry.
+std::expected<void, PressureFailure> ApplyClassesOnCpu(const AirPocketCall& call, const AirPocketWork& work) {
   for (std::uint32_t face_place = 0; face_place < call.face_place_count; ++face_place) {
-    const Opening opening = ComputeOpeningOfFacePiece(call, face_place);
-    if (opening.error != PressureError::kNone) {
-      return BuildOpeningFailure(opening.error, face_place);
+    const ClassOffer offer = ComputeClassOfferAt(call, work.pocket_of_cell, face_place);
+    if (offer.error != PressureError::kNone) {
+      return std::unexpected(ToOpeningFailure(offer.error, face_place));
     }
-    if (opening.kind == OpeningKind::kNone || opening.kind == OpeningKind::kJoinsTwoAirCells) {
-      continue;
-    }
-    AirPocket& pocket = pockets[pocket_of_cell[opening.air_cell]];
-    if (opening.kind == OpeningKind::kLeadsToAtmosphere) {
-      pocket.pocket_class = AirPocketClass::kVented;
-    } else if (pocket.pocket_class != AirPocketClass::kVented) {
-      pocket.pocket_class = AirPocketClass::kUnknownFrontier;
+    if (offer.pocket != kNoAirLabel) {
+      AirPocketFields& record = work.pocket_fields[offer.pocket];
+      record.class_rank = std::max(record.class_rank, offer.class_rank);
     }
   }
   return {};
 }
 
-// For this file only: the air volume of each pocket as a per-group total (design step 20): for each cell block the
-// pocket's cells in ascending place, one running sum starting at +0.0, then math::TreeSum over the block partials in
-// ascending block (ComputeGroupTotals). The arrays of `arrays` serve as scratch: air_pocket_keys holds the block last
-// counted for each pocket (block + 1, 0 for none) and air_pocket_order the number of partials written so far for each
-// pocket; block_partials holds the partials of all pockets side by side, first_partial_of_group where each pocket's
-// start, and group_totals the totals.
-std::expected<void, PressureFailure> ComputeAirVolumes(
-    const AirCall& call,
-    const std::uint32_t* pocket_of_cell,
-    std::span<AirPocket> pockets,
-    PressureArrays& arrays
-) {
-  const auto pocket_count = static_cast<std::uint32_t>(pockets.size());
-  std::uint64_t* last_block_mark = arrays.air_pocket_keys.data();
-  std::uint64_t* written_partial_count = arrays.air_pocket_order.data();
-  std::uint32_t* first_partial = arrays.first_partial_of_group.data();
-  double* block_partials = arrays.block_partials.data();
-  const auto cells_per_block = static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
-
-  // Step 1: count the blocks each pocket touches; entry pocket + 1 of first_partial holds the count.
-  for (std::uint32_t pocket = 0; pocket < pocket_count; ++pocket) {
-    last_block_mark[pocket] = 0;
-    first_partial[pocket + 1] = 0;
-  }
-  first_partial[0] = 0;
+// For this file only: the smallest size level of each pocket: the widest of its cells.
+void ApplySizeLevelsOnCpu(const AirPocketCall& call, const AirPocketWork& work) {
   for (std::uint32_t cell_place = 0; cell_place < call.cell_place_count; ++cell_place) {
-    const std::uint32_t pocket = pocket_of_cell[cell_place];
-    if (pocket == kNoAirPocket) {
-      continue;
+    const std::uint32_t pocket = work.pocket_of_cell[cell_place];
+    if (pocket != kNoAirLabel) {
+      AirPocketFields& record = work.pocket_fields[pocket];
+      record.smallest_size_level = std::min(record.smallest_size_level, ComputeCellSizeLevelAt(call, cell_place));
     }
-    const std::uint64_t block_mark = std::uint64_t{cell_place / cells_per_block} + 1;
-    if (last_block_mark[pocket] != block_mark) {
-      last_block_mark[pocket] = block_mark;
-      ++first_partial[pocket + 1];
-    }
-  }
-  // Step 2: the start of each pocket's partials. Their number is at most the number of air cells.
-  for (std::uint32_t pocket = 0; pocket < pocket_count; ++pocket) {
-    first_partial[pocket + 1] += first_partial[pocket];
-  }
-  // Step 3: one partial for each pocket and block: a running sum of the pocket's cells of the block, in ascending
-  // place since the cells are visited in that order.
-  for (std::uint32_t pocket = 0; pocket < pocket_count; ++pocket) {
-    last_block_mark[pocket] = 0;
-    written_partial_count[pocket] = 0;
-  }
-  for (std::uint32_t cell_place = 0; cell_place < call.cell_place_count; ++cell_place) {
-    const std::uint32_t pocket = pocket_of_cell[cell_place];
-    if (pocket == kNoAirPocket) {
-      continue;
-    }
-    const std::uint64_t block_mark = std::uint64_t{cell_place / cells_per_block} + 1;
-    if (last_block_mark[pocket] != block_mark) {
-      last_block_mark[pocket] = block_mark;
-      block_partials[first_partial[pocket] + written_partial_count[pocket]] = 0.0;
-      ++written_partial_count[pocket];
-    }
-    block_partials[first_partial[pocket] + written_partial_count[pocket] - 1] += call.cells[cell_place].air_volume;
-  }
-  // Step 4: the tree sum over each pocket's partials.
-  if (const std::expected<void, PressureFailure> summed =
-          ComputeGroupTotals(arrays.block_partials, arrays.first_partial_of_group, pocket_count, arrays.group_totals);
-      !summed.has_value()) {
-    return std::unexpected(summed.error());
-  }
-  for (std::uint32_t pocket = 0; pocket < pocket_count; ++pocket) {
-    const double air_volume = arrays.group_totals.data()[pocket];
-    if (!math::IsFinite(air_volume)) {
-      return BuildCellFailure(PressureError::kNotFinite, pockets[pocket].first_cell_index.value, air_volume);
-    }
-    pockets[pocket].air_volume = air_volume;
-  }
-  return {};
-}
-
-// For this file only: the width of the widest cell of each pocket, in m, written to widest_cell_width (one entry per
-// pocket). Every cell of a pocket is an active cell, so its size level gives its width.
-void ComputeWidestCellWidths(
-    const AirCall& call,
-    const std::uint32_t* pocket_of_cell,
-    std::size_t pocket_count,
-    double* widest_cell_width
-) {
-  for (std::size_t pocket = 0; pocket < pocket_count; ++pocket) {
-    widest_cell_width[pocket] = 0.0;
-  }
-  for (std::uint32_t cell_place = 0; cell_place < call.cell_place_count; ++cell_place) {
-    const std::uint32_t pocket = pocket_of_cell[cell_place];
-    if (pocket == kNoAirPocket) {
-      continue;
-    }
-    const grid::CellPlaceIndex cell = {.value = cell_place};
-    const grid::CellBlockIndex block = grid::ToCellBlockIndex(cell);
-    const double cell_width = grid::ComputeCellWidth(call.tables.frame, grid::ToSizeLevel(call.tables, block));
-    widest_cell_width[pocket] = std::max(widest_cell_width[pocket], cell_width);
   }
 }
 
-// For this file only: whether each pocket is resolved: its air volume is above 0 and its equivalent radius is at least
-// min_radius_in_cells widths of its widest cell.
-void ApplyResolvedFlags(double min_radius_in_cells, const double* widest_cell_width, std::span<AirPocket> pockets) {
-  for (std::size_t pocket = 0; pocket < pockets.size(); ++pocket) {
-    AirPocket& air_pocket = pockets[pocket];
-    const bool has_air = air_pocket.air_volume > 0.0;
-    const double equivalent_radius = ComputeEquivalentRadius(has_air ? air_pocket.air_volume : 0.0);
-    air_pocket.is_resolved = has_air && equivalent_radius >= min_radius_in_cells * widest_cell_width[pocket];
-  }
-}
-
-// For this file only: the overlap list. Each cell that is in an old pocket and in a new pocket has the key
-// (old pocket << 32) | new pocket. The cells are put in ascending key, ties in ascending cell place, by
-// BuildStableOrder, and each run of equal keys becomes one entry whose volume is the sum of the new air_volume of its
-// cells in ascending place. Entry keys go to air_pocket_order and entry volumes to group_totals. blob_labels holds the
-// order and is overwritten. Returns the number of entries.
-std::expected<std::uint32_t, PressureFailure> BuildOverlapList(
-    const AirCall& call,
-    const AirPockets& committed,
-    const std::uint32_t* pocket_of_cell,
-    PressureArrays& arrays
-) {
+// For this file only: the stable order of the cell places by the keys in air_pocket_keys, written to blob_labels, which
+// holds the labels until step 8 is done and the order afterwards. The cells with the largest key come last.
+std::expected<void, PressureFailure> ApplyOrderOfCells(const AirPocketCall& call, PressureArrays& arrays) {
   if (!arrays.order_buffers.has_value()) {
     return BuildFailure(PressureError::kInternalFault);
-  }
-  std::uint64_t* cell_keys = arrays.air_pocket_keys.data();
-  const std::uint32_t* old_pocket_of_cell = committed.pocket_of_cell->data();
-  std::uint32_t overlapped_cell_count = 0;
-  for (std::uint32_t cell_place = 0; cell_place < call.cell_place_count; ++cell_place) {
-    const std::uint32_t old_pocket = old_pocket_of_cell[cell_place];
-    const std::uint32_t new_pocket = pocket_of_cell[cell_place];
-    if (old_pocket != kNoAirPocket && old_pocket >= committed.pockets.size()) {
-      return BuildCellFailure(PressureError::kBadInput, cell_place, static_cast<double>(old_pocket));
-    }
-    const bool is_in_both = old_pocket != kNoAirPocket && new_pocket != kNoAirPocket;
-    cell_keys[cell_place] = is_in_both ? (std::uint64_t{old_pocket} << 32U) | new_pocket : kNoOverlapKey;
-    if (is_in_both) {
-      ++overlapped_cell_count;
-    }
   }
   if (const std::expected<void, BufferError> ordered = BuildStableOrder(
           arrays.air_pocket_keys,
@@ -489,228 +337,578 @@ std::expected<std::uint32_t, PressureFailure> BuildOverlapList(
       !ordered.has_value()) {
     return std::unexpected(ToPressureFailure(ordered.error(), 0));
   }
-  const std::uint32_t* order = arrays.blob_labels.data();
-  std::uint64_t* entry_keys = arrays.air_pocket_order.data();
-  double* entry_volumes = arrays.group_totals.data();
-  std::uint32_t entry_count = 0;
-  for (std::uint32_t position = 0; position < overlapped_cell_count; ++position) {
-    const std::uint32_t cell_place = order[position];
-    const std::uint64_t key = cell_keys[cell_place];
-    const bool is_next_entry = entry_count == 0 || entry_keys[entry_count - 1] != key;
-    if (is_next_entry) {
-      entry_keys[entry_count] = key;
-      entry_volumes[entry_count] = 0.0;
-      ++entry_count;
-    }
-    entry_volumes[entry_count - 1] += call.cells[cell_place].air_volume;
+  return {};
+}
+
+// For this file only: the exclusive prefix sum of the flags in first_partial_of_group over the cell places, in place:
+// entry i becomes the number of flags before position i, and entry cell_place_count the total.
+std::expected<void, PressureFailure> ApplyPrefixSumOfFlags(const AirPocketCall& call, PressureArrays& arrays) {
+  if (!arrays.order_buffers.has_value()) {
+    return BuildFailure(PressureError::kInternalFault);
   }
-  return entry_count;
+  if (const std::expected<void, BufferError> summed = ComputeExclusivePrefixSum(
+          arrays.first_partial_of_group,
+          call.cell_place_count,
+          arrays.first_partial_of_group,
+          *arrays.order_buffers
+      );
+      !summed.has_value()) {
+    return std::unexpected(ToPressureFailure(summed.error(), 0));
+  }
+  return {};
 }
 
-// For this file only: what the history of last step's gas needs besides the pockets.
-struct HistoryCall {
-  const AirPockets* committed = nullptr;
-  const std::uint64_t* entry_keys = nullptr;  // (old pocket << 32) | new pocket, ascending.
-  const double* entry_volumes = nullptr;  // m3, one per entry.
-  std::uint32_t entry_count = 0;
-  double* inherited_overlap = nullptr;  // m3, one per new pocket: the overlap behind its blob_id, 0 when none.
-  AirPocketSettings settings;
-  double atmosphere_root = 0;  // Pa^(1/heat_ratio): the atmosphere pressure to that power.
-};
-
-// For this file only: the new pocket of an entry, from its key.
-std::uint32_t ToNewPocket(const HistoryCall& call, std::uint32_t entry) {
-  return static_cast<std::uint32_t>(call.entry_keys[entry] & 0xFFFFFFFFULL);
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a count of pockets and a count of entries (or a radius), each named for what it is.
+// For this file only: step 10, the air volume and the resolved flag of each pocket. The keys are the pockets of the
+// cells; the stable order lists a pocket's cells in ascending place; the run flags and their prefix sum give each run
+// (a pocket's cells of one cell block) an index; each run's partial is one running sum; the volume of a pocket is
+// math::TreeSum over its partials in ascending block (design step 20).
+std::expected<void, PressureFailure> ApplyAirVolumesOnCpu(
+    const AirPocketCall& call,
+    const AirPocketWork& work,
+    PressureArrays& arrays,
+    std::uint32_t pocket_count,
+    double min_radius_in_cells
+) {
+  for (std::uint32_t cell_place = 0; cell_place < call.cell_place_count; ++cell_place) {
+    work.keys[cell_place] = work.pocket_of_cell[cell_place];
+  }
+  if (const std::expected<void, PressureFailure> ordered = ApplyOrderOfCells(call, arrays); !ordered.has_value()) {
+    return ordered;
+  }
+  for (std::uint32_t position = 0; position < call.cell_place_count; ++position) {
+    work.prefix_sums[position] = ComputeIsRunStartAt(work.pocket_of_cell, work.order, position) ? 1U : 0U;
+  }
+  if (const std::expected<void, PressureFailure> summed = ApplyPrefixSumOfFlags(call, arrays); !summed.has_value()) {
+    return summed;
+  }
+  for (std::uint32_t position = 0; position < call.cell_place_count; ++position) {
+    if (ComputeIsRunStartAt(work.pocket_of_cell, work.order, position)) {
+      work.run_partials[work.prefix_sums[position]] =
+          ComputeRunPartialAt(call, work.pocket_of_cell, work.order, position);
+    }
+  }
+  for (std::uint32_t pocket = 0; pocket < pocket_count; ++pocket) {
+    const std::uint64_t failure_key = ApplyAirVolumeOfPocketAt(
+        call,
+        work.pocket_of_cell,
+        work.order,
+        work.prefix_sums,
+        work.run_partials,
+        min_radius_in_cells,
+        pocket,
+        work.pocket_fields
+    );
+    if (failure_key != kNoFailureKey) {
+      return std::unexpected(FindAirVolumeFailureIfKeyMatches(work.pocket_fields, pocket, failure_key));
+    }
+  }
+  return {};
 }
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
-// For this file only: the entries [first_entry, end_entry) of the overlap list that belong to one old pocket.
-struct EntryRange {
-  std::uint32_t first_entry = 0;
-  std::uint32_t end_entry = 0;
-};
-
-// For this file only: what the entries of one old pocket say about where its gas can go: the
-// sum of its overlaps, in m3, and the entry of the receiver it nominates, the enclosed resolved pocket with the largest
-// overlap (the lowest pocket on a tie), kNoEntry when none is.
-struct OutgoingEdges {
-  double total_volume = 0;
-  std::uint32_t nominated_entry = kNoEntry;
-};
-
-// For this file only: sums the overlaps of one old pocket and finds its nomination. An edge into a pocket of class
-// kUnknownFrontier is kAirPocketFateUnknown: the gas can no longer be followed.
-std::expected<OutgoingEdges, PressureFailure>
-SummarizeEdges(const HistoryCall& call, std::span<const AirPocket> pockets, const EntryRange& entries) {
-  OutgoingEdges edges;
-  for (std::uint32_t entry = entries.first_entry; entry < entries.end_entry; ++entry) {
-    const AirPocket& new_pocket = pockets[ToNewPocket(call, entry)];
-    if (new_pocket.pocket_class == AirPocketClass::kUnknownFrontier) {
-      return BuildCellFailure(
-          PressureError::kAirPocketFateUnknown,
-          new_pocket.first_cell_index.value,
-          call.entry_volumes[entry]
+// For this file only: step 11, the overlap list. Each cell that is in an old pocket and in a new pocket has the key
+// (old pocket << 32) | new pocket. The cells are put in ascending key, ties in ascending cell place, by
+// BuildStableOrder, and each run of equal keys becomes one entry whose volume is the sum of the new air_volume of its
+// cells in ascending place. Entry keys go to air_pocket_order and entry volumes to group_totals. blob_labels holds the
+// order and is overwritten. Returns the number of entries.
+std::expected<std::uint32_t, PressureFailure>
+ApplyOverlapListOnCpu(const AirPocketCall& call, const AirPocketWork& work, PressureArrays& arrays) {
+  for (std::uint32_t cell_place = 0; cell_place < call.cell_place_count; ++cell_place) {
+    const std::uint64_t failure_key =
+        ApplyOverlapKeyAt(work.old_pocket_of_cell, work.pocket_of_cell, cell_place, work.old_pocket_count, work.keys);
+    if (failure_key != kNoFailureKey) {
+      return std::unexpected(
+          FindOverlapKeyFailureIfKeyMatches(work.old_pocket_of_cell, work.old_pocket_count, cell_place, failure_key)
       );
     }
-    edges.total_volume += call.entry_volumes[entry];
-    const bool is_receiver = new_pocket.pocket_class == AirPocketClass::kEnclosed && new_pocket.is_resolved;
-    const bool is_larger_than_nominated =
-        edges.nominated_entry == kNoEntry || call.entry_volumes[entry] > call.entry_volumes[edges.nominated_entry];
-    if (is_receiver && is_larger_than_nominated) {
-      edges.nominated_entry = entry;
+  }
+  if (const std::expected<void, PressureFailure> ordered = ApplyOrderOfCells(call, arrays); !ordered.has_value()) {
+    return std::unexpected(ordered.error());
+  }
+  for (std::uint32_t position = 0; position < call.cell_place_count; ++position) {
+    work.prefix_sums[position] = ComputeIsOverlapEntryStartAt(work.keys, work.order, position) ? 1U : 0U;
+  }
+  if (const std::expected<void, PressureFailure> summed = ApplyPrefixSumOfFlags(call, arrays); !summed.has_value()) {
+    return std::unexpected(summed.error());
+  }
+  for (std::uint32_t position = 0; position < call.cell_place_count; ++position) {
+    if (ComputeIsOverlapEntryStartAt(work.keys, work.order, position)) {
+      ApplyOverlapEntryAt(
+          call,
+          work.keys,
+          work.order,
+          position,
+          work.prefix_sums[position],
+          work.entry_keys,
+          work.entry_volumes
+      );
     }
   }
-  return edges;
+  return work.prefix_sums[call.cell_place_count];
 }
 
-// For this file only: one share of an old pocket's gas that goes to one new pocket.
-struct GasShare {
-  double amount = 0;  // m3 Pa^(1/heat_ratio).
-  double overlap = 0;  // m3: the overlap of the two pockets.
-  std::uint64_t old_blob_id = 0;
-  bool is_nominated = false;  // The new pocket is the one the old pocket nominated.
-};
+// For this file only: the numbering of the pockets, step 8, on the CPU. ApplyAirPocketIndexes writes the index of each
+// cell; each cell whose label is its own place starts a fresh record. Returns the number of pockets, or kBadInput when
+// the storage holds fewer.
+std::expected<std::uint32_t, PressureFailure>
+ApplyNumberingOnCpu(const AirPocketCall& call, const AirPocketWork& work, std::size_t storage_size) {
+  const std::expected<std::uint32_t, PressureFailure> numbered = ApplyAirPocketIndexes(
+      std::span<const std::uint32_t>(work.labels, call.cell_place_count),
+      std::span<std::uint32_t>(work.pocket_of_cell, call.cell_place_count)
+  );
+  if (!numbered.has_value()) {
+    return numbered;
+  }
+  if (*numbered > storage_size) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(*numbered), static_cast<double>(storage_size));
+  }
+  for (std::uint32_t cell_place = 0; cell_place < call.cell_place_count; ++cell_place) {
+    if (work.labels[cell_place] == cell_place) {
+      work.pocket_fields[work.pocket_of_cell[cell_place]] = BuildFreshAirPocketFields(cell_place);
+    }
+  }
+  return *numbered;
+}
 
-// For this file only: gives one share to the new pocket `new_index`: to the history when the pocket is vented or not
-// resolved, else to the pocket's gas, stored at atmosphere pressure. A nominated enclosed resolved pocket takes the old
-// blob_id when it has none, or when the overlap is larger than that of the old pocket it took it from, or equal with a
-// lower old blob_id.
-void ApplyGasShare(
-    const HistoryCall& call,
-    const GasShare& share,
-    std::uint32_t new_index,
-    std::span<AirPocket> pockets,
-    BlobHistory& history
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a count of pockets and a count of entries (or a radius), each named for what it is.
+// For this file only: steps 11 and 12 on the CPU: the history of last step's gas (when there is a committed history),
+// the pressures and the step limit. The pocket_fields hold step 10's class, volume and resolved flag.
+std::expected<PassResult, PressureFailure> ApplyHistoryAndPressuresOnCpu(
+    const AirPocketInputs& inputs,
+    const AirPocketWork& work,
+    std::uint32_t pocket_count,
+    std::uint32_t entry_count
 ) {
-  AirPocket& new_pocket = pockets[new_index];
-  if (new_pocket.pocket_class == AirPocketClass::kVented) {
-    history.vented += share.amount;
-    return;
-  }
-  if (!new_pocket.is_resolved) {
-    history.too_small += share.amount;
-    return;
-  }
-  // The volume that gas fills at the atmosphere pressure is its amount over atmosphere^(1 / heat_ratio).
-  new_pocket.rest_volume += share.amount / call.atmosphere_root;
-  const double inherited_overlap = call.inherited_overlap[new_index];
-  const bool is_first_nomination = new_pocket.blob_id == 0;
-  const bool is_larger_overlap = share.overlap > inherited_overlap;
-  const bool is_tie_with_lower_blob_id = share.overlap == inherited_overlap && share.old_blob_id < new_pocket.blob_id;
-  if (share.is_nominated && (is_first_nomination || is_larger_overlap || is_tie_with_lower_blob_id)) {
-    new_pocket.blob_id = share.old_blob_id;
-    call.inherited_overlap[new_index] = share.overlap;
-  }
-}
-
-// For this file only: shares out the gas of every tracked old pocket (design step 11) and returns what became of it.
-// The new pockets are `pockets`, with their class and is_resolved set. Their blob_id, rest_volume and rest_pressure are
-// 0 on entry; an enclosed resolved pocket gets its inherited gas and blob_id (neither when it got no share). The old
-// pockets are visited in ascending index and each one's edges in ascending new pocket, so every sum has one order.
-std::expected<BlobHistory, PressureFailure> ApplyGasHistory(const HistoryCall& call, std::span<AirPocket> pockets) {
-  const AirPockets& committed = *call.committed;
-  BlobHistory history = {.next_blob_id = committed.history.next_blob_id};
-  for (std::size_t pocket = 0; pocket < pockets.size(); ++pocket) {
-    call.inherited_overlap[pocket] = 0.0;
-  }
-  std::uint32_t end_entry = 0;
-  for (std::uint32_t old_index = 0; old_index < committed.pockets.size(); ++old_index) {
-    const AirPocket& old_pocket = committed.pockets[old_index];
-    const std::uint32_t first_entry = end_entry;
-    while (end_entry < call.entry_count && (call.entry_keys[end_entry] >> 32U) == old_index) {
-      ++end_entry;
-    }
-    if (old_pocket.blob_id == 0) {
-      continue;
-    }
-    const double gas_amount =
-        ComputeGasAmount(old_pocket.rest_volume, old_pocket.rest_pressure, call.settings.heat_ratio);
-    if (!math::IsFinite(gas_amount)) {
-      return BuildFailure(PressureError::kNotFinite, gas_amount);
-    }
-    const std::expected<OutgoingEdges, PressureFailure> edges =
-        SummarizeEdges(call, pockets, {.first_entry = first_entry, .end_entry = end_entry});
-    if (!edges.has_value()) {
-      return std::unexpected(edges.error());
-    }
-    if (!math::IsFinite(edges->total_volume)) {
-      return BuildFailure(PressureError::kNotFinite, edges->total_volume);
-    }
-    // No entry, or entries of volume 0 only: the gas found no pocket.
-    if (!(edges->total_volume > 0.0)) {
-      history.unmatched += gas_amount;
-      continue;
-    }
-    for (std::uint32_t entry = first_entry; entry < end_entry; ++entry) {
-      const GasShare share = {
-          .amount = gas_amount * (call.entry_volumes[entry] / edges->total_volume),
-          .overlap = call.entry_volumes[entry],
-          .old_blob_id = old_pocket.blob_id,
-          .is_nominated = entry == edges->nominated_entry,
-      };
-      ApplyGasShare(call, share, ToNewPocket(call, entry), pockets, history);
-    }
-  }
-  return history;
-}
-
-// For this file only: the smallest step limit over the enclosed resolved pockets, and the first cell of the pocket
-// that holds it.
-struct StepLimit {
-  double value = std::numeric_limits<double>::infinity();  // s.
-  std::uint32_t first_cell_place = grid::kNoIndex;
-};
-
-// For this file only: the gas and the pressure of each pocket, and the step limit. An enclosed resolved pocket takes
-// the atmosphere as its rest pressure, the volume of its gas (or its own air volume when it got none) as rest volume,
-// and a new blob_id when it inherited none; its pressure follows the gas law. Every other pocket is at the atmosphere
-// and carries no gas.
-std::expected<StepLimit, PressureFailure> ApplyPressures(
-    const AirPocketSettings& settings,
-    double lightest_density,
-    std::span<AirPocket> pockets,
-    std::uint64_t* next_blob_id
-) {
-  StepLimit step_limit;
-  for (AirPocket& pocket : pockets) {
-    const bool is_pressure_of_its_own = pocket.pocket_class == AirPocketClass::kEnclosed && pocket.is_resolved;
-    if (!is_pressure_of_its_own) {
-      pocket.blob_id = 0;
-      pocket.rest_volume = 0.0;
-      pocket.rest_pressure = 0.0;
-      pocket.pressure = settings.atmosphere_pressure;
-      pocket.pressure_above_atmosphere = 0.0;
-      continue;
-    }
-    if (!(lightest_density > 0.0)) {
-      return BuildFailure(PressureError::kBadInput, lightest_density);
-    }
-    if (!(pocket.rest_volume > 0.0)) {
-      pocket.rest_volume = pocket.air_volume;
-    }
-    pocket.rest_pressure = settings.atmosphere_pressure;
-    if (pocket.blob_id == 0) {
-      pocket.blob_id = *next_blob_id;
-      ++*next_blob_id;
-    }
-    pocket.pressure =
-        ComputeAirPocketPressure(pocket.rest_volume, pocket.rest_pressure, pocket.air_volume, settings.heat_ratio);
-    const bool is_pressure_usable = math::IsFinite(pocket.pressure) && pocket.pressure > 0.0;
-    if (!is_pressure_usable) {
-      return BuildCellFailure(PressureError::kNotFinite, pocket.first_cell_index.value, pocket.pressure);
-    }
-    pocket.pressure_above_atmosphere = pocket.pressure - settings.atmosphere_pressure;
-    const double pocket_step_limit = ComputeAirPocketStepLimit(
-        ComputeEquivalentRadius(pocket.air_volume),
-        lightest_density,
-        pocket.pressure,
-        settings.heat_ratio
+  const AirPocketLaw law = BuildLaw(inputs);
+  PassResult result;
+  result.pocket_count = pocket_count;
+  if (inputs.committed != nullptr) {
+    result.history.next_blob_id = inputs.committed->history.next_blob_id;
+    const PressureFailure failure = ApplyGasHistory(
+        law,
+        work.old_pocket_fields,
+        work.old_pocket_count,
+        work.entry_keys,
+        work.entry_volumes,
+        entry_count,
+        work.pocket_fields,
+        &result.history
     );
-    if (pocket_step_limit < step_limit.value) {
-      step_limit.value = pocket_step_limit;
-      step_limit.first_cell_place = pocket.first_cell_index.value;
+    if (failure.error != PressureError::kNone) {
+      return std::unexpected(failure);
     }
   }
-  return step_limit;
+  if (const PressureFailure failure =
+          ApplyPressures(law, work.pocket_fields, pocket_count, &result.history, &result.step_limit);
+      failure.error != PressureError::kNone) {
+    return std::unexpected(failure);
+  }
+  if (const PressureFailure failure = FindStepTooLongFailure(law, result.step_limit);
+      failure.error != PressureError::kNone) {
+    return std::unexpected(failure);
+  }
+  return result;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// For this file only: steps 7 to 12 on the CPU. Leaves the pockets in work.pocket_fields.
+std::expected<PassResult, PressureFailure> ApplyPassesOnCpu(
+    const AirPocketInputs& inputs,
+    const AirPocketCall& call,
+    const AirPocketWork& work,
+    std::size_t storage_size,
+    PressureArrays& arrays
+) {
+  // Step 7: label the air cells with the smallest cell place of their pocket.
+  if (const std::expected<void, PressureFailure> labelled = ApplyLabelPassesOnCpu(call, work.labels);
+      !labelled.has_value()) {
+    return std::unexpected(labelled.error());
+  }
+  // Step 8: number the pockets in ascending smallest cell place.
+  const std::expected<std::uint32_t, PressureFailure> pocket_count = ApplyNumberingOnCpu(call, work, storage_size);
+  if (!pocket_count.has_value()) {
+    return std::unexpected(pocket_count.error());
+  }
+  // Step 9: the class of each pocket.
+  if (const std::expected<void, PressureFailure> classified = ApplyClassesOnCpu(call, work); !classified.has_value()) {
+    return std::unexpected(classified.error());
+  }
+  // Step 10: air volumes as per-group totals, and which pockets are resolved.
+  ApplySizeLevelsOnCpu(call, work);
+  if (const std::expected<void, PressureFailure> summed =
+          ApplyAirVolumesOnCpu(call, work, arrays, *pocket_count, inputs.settings.min_radius_in_cells);
+      !summed.has_value()) {
+    return std::unexpected(summed.error());
+  }
+  // Step 11: the overlap list of last step's pockets and this step's.
+  std::uint32_t entry_count = 0;
+  if (inputs.committed != nullptr) {
+    for (std::uint32_t old_index = 0; old_index < work.old_pocket_count; ++old_index) {
+      arrays.air_pocket_old_fields.data()[old_index] = ToOldFields(inputs.committed->pockets[old_index]);
+    }
+    const std::expected<std::uint32_t, PressureFailure> entries = ApplyOverlapListOnCpu(call, work, arrays);
+    if (!entries.has_value()) {
+      return std::unexpected(entries.error());
+    }
+    entry_count = *entries;
+  }
+  // Steps 11 (the gas) and 12 (the pressures and the step limit).
+  return ApplyHistoryAndPressuresOnCpu(inputs, work, *pocket_count, entry_count);
+}
+
+#if defined(FLUIDITY_HAS_GPU)
+// For this file only: the failure of a GPU call that did not end as kDone.
+PressureFailure ToGpuFailure(RunOnCallStatus status) {
+  return ToPressureFailure(ToBufferError(status), kAirPocketGpuStateBytes);
+}
+
+// For this file only: the failure of a buffer call, with `bytes` the bytes asked.
+std::unexpected<PressureFailure> BuildBufferFailure(BufferError error, std::uint64_t bytes) {
+  return std::unexpected(ToPressureFailure(error, bytes));
+}
+
+// For this file only: reads the state of the call from the GPU. The copy waits for the GPU, so it also reports an error
+// of the work before it.
+std::expected<AirPocketGpuState, PressureFailure> ReadGpuState(const Buffer<AirPocketGpuState>& state) {
+  AirPocketGpuState on_cpu;
+  const std::expected<void, BufferError> read = ReadBuffer<AirPocketGpuState>(state, std::span(&on_cpu, 1));
+  if (!read.has_value()) {
+    return BuildBufferFailure(read.error(), kAirPocketGpuStateBytes);
+  }
+  return on_cpu;
+}
+
+// For this file only: reads item `index` of a GPU buffer of 32-bit values.
+std::expected<std::uint32_t, PressureFailure> ReadGpuValue(const Buffer<std::uint32_t>& values, std::size_t index) {
+  std::uint32_t on_cpu = 0;
+  const std::expected<void, BufferError> read = ReadBuffer<std::uint32_t>(values, index, std::span(&on_cpu, 1));
+  if (!read.has_value()) {
+    return BuildBufferFailure(read.error(), sizeof(std::uint32_t));
+  }
+  return on_cpu;
+}
+
+// For this file only: the failure the state holds after a pass whose items offer keys, or success when the status
+// record holds none. The smallest key is the CPU half's first failure, since the key orders by pass, then place. The
+// key kInternalFaultFailureKey is the fault; a key that no thread holds leaves the fault the state started with.
+std::expected<void, PressureFailure>
+ReportFailureOfState(const AirPocketCall& call, const AirPocketWork& work, Buffer<AirPocketGpuState>& state) {
+  const std::expected<AirPocketGpuState, PressureFailure> found = ReadGpuState(state);
+  if (!found.has_value()) {
+    return std::unexpected(found.error());
+  }
+  const std::uint64_t failure_key = found->status.failure_key;
+  if (failure_key == kNoFailureKey) {
+    return {};
+  }
+  if (failure_key == kInternalFaultFailureKey) {
+    return BuildFailure(PressureError::kInternalFault);
+  }
+  if (const RunOnCallStatus started = WriteAirPocketFailureOnGpu(call, work, failure_key, state.data());
+      started != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(started));
+  }
+  const std::expected<AirPocketGpuState, PressureFailure> written = ReadGpuState(state);
+  if (!written.has_value()) {
+    return std::unexpected(written.error());
+  }
+  return std::unexpected(written->failure);
+}
+
+// For this file only: the label passes of step 7 on the GPU. One pass is two launches and the device flag; the CPU
+// reads the flag and the status after each pass and stops at the first pass that lowered no label. More than n + 2
+// passes contradicts the steps, as on the CPU.
+std::expected<void, PressureFailure>
+ApplyLabelPassesOnGpu(const AirPocketCall& call, const AirPocketWork& work, Buffer<AirPocketGpuState>& state) {
+  if (const RunOnCallStatus started = ApplyStartLabelsOnGpu(call, work); started != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(started));
+  }
+  const std::uint64_t pass_limit = std::uint64_t{call.cell_place_count} + 2;
+  for (std::uint64_t pass = 0; pass < pass_limit; ++pass) {
+    if (const RunOnCallStatus passed = ApplyLabelPassOnGpu(call, work, state.data());
+        passed != RunOnCallStatus::kDone) {
+      return std::unexpected(ToGpuFailure(passed));
+    }
+    const std::expected<AirPocketGpuState, PressureFailure> found = ReadGpuState(state);
+    if (!found.has_value()) {
+      return std::unexpected(found.error());
+    }
+    if (found->status.failure_key != kNoFailureKey) {
+      return ReportFailureOfState(call, work, state);
+    }
+    if (found->is_label_lowered == 0) {
+      return {};
+    }
+  }
+  return BuildFailure(PressureError::kInternalFault, static_cast<double>(pass_limit));
+}
+
+// For this file only: the numbering of the pockets, step 8, on the GPU: the check of each label writes the root flags,
+// their exclusive prefix sum gives each root its index and the pocket count, and two launches write the indexes and the
+// fresh pocket_fields. Returns the number of pockets, or kBadInput when the storage holds fewer.
+std::expected<std::uint32_t, PressureFailure> ApplyNumberingOnGpu(
+    const AirPocketCall& call,
+    const AirPocketWork& work,
+    std::size_t storage_size,
+    PressureArrays& arrays,
+    Buffer<AirPocketGpuState>& state
+) {
+  if (const RunOnCallStatus checked = CheckLabelsOnGpu(call, work, state.data()); checked != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(checked));
+  }
+  if (const std::expected<void, PressureFailure> reported = ReportFailureOfState(call, work, state);
+      !reported.has_value()) {
+    return std::unexpected(reported.error());
+  }
+  if (const std::expected<void, PressureFailure> summed = ApplyPrefixSumOfFlags(call, arrays); !summed.has_value()) {
+    return std::unexpected(summed.error());
+  }
+  const std::expected<std::uint32_t, PressureFailure> pocket_count =
+      ReadGpuValue(arrays.first_partial_of_group, call.cell_place_count);
+  if (!pocket_count.has_value()) {
+    return pocket_count;
+  }
+  if (*pocket_count > storage_size) {
+    return BuildFailure(
+        PressureError::kBadInput,
+        static_cast<double>(*pocket_count),
+        static_cast<double>(storage_size)
+    );
+  }
+  if (const RunOnCallStatus written = WritePocketIndexesOnGpu(call, work); written != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(written));
+  }
+  return *pocket_count;
+}
+
+// For this file only: step 10 on the GPU, the same chain as ApplyAirVolumesOnCpu with a launch for each loop.
+std::expected<void, PressureFailure> ApplyAirVolumeChainOnGpu(
+    const AirPocketCall& call,
+    const AirPocketWork& work,
+    PressureArrays& arrays,
+    std::uint32_t pocket_count,
+    double min_radius_in_cells,
+    Buffer<AirPocketGpuState>& state
+) {
+  if (const RunOnCallStatus sized = ApplySizeLevelsOnGpu(call, work); sized != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(sized));
+  }
+  if (const RunOnCallStatus keyed = WritePocketKeysOnGpu(call, work); keyed != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(keyed));
+  }
+  if (const std::expected<void, PressureFailure> ordered = ApplyOrderOfCells(call, arrays); !ordered.has_value()) {
+    return ordered;
+  }
+  if (const RunOnCallStatus marked = MarkRunStartsOnGpu(call, work); marked != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(marked));
+  }
+  if (const std::expected<void, PressureFailure> summed = ApplyPrefixSumOfFlags(call, arrays); !summed.has_value()) {
+    return summed;
+  }
+  if (const RunOnCallStatus written = WriteRunPartialsOnGpu(call, work); written != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(written));
+  }
+  if (const RunOnCallStatus added = ApplyAirVolumesOnGpu(call, work, pocket_count, min_radius_in_cells, state.data());
+      added != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(added));
+  }
+  return ReportFailureOfState(call, work, state);
+}
+
+// For this file only: the pocket_fields of the committed pockets to the GPU, a few at a time, so no CPU array grows
+// with the pockets.
+std::expected<void, PressureFailure>
+WriteOldFieldsToGpu(std::span<const AirPocket> pockets, Buffer<AirPocketFields>& old_pocket_fields) {
+  constexpr std::size_t kWindowSize = 64;
+  std::array<AirPocketFields, kWindowSize> window;
+  for (std::size_t first = 0; first < pockets.size(); first += kWindowSize) {
+    const std::size_t window_size = std::min(kWindowSize, pockets.size() - first);
+    for (std::size_t index = 0; index < window_size; ++index) {
+      window[index] = ToOldFields(pockets[first + index]);
+    }
+    const std::expected<void, BufferError> written = WriteBuffer<AirPocketFields>(
+        std::span<const AirPocketFields>(window.data(), window_size),
+        old_pocket_fields,
+        first
+    );
+    if (!written.has_value()) {
+      return BuildBufferFailure(written.error(), window_size * sizeof(AirPocketFields));
+    }
+  }
+  return {};
+}
+
+// For this file only: step 11, the overlap list, on the GPU: the keys, the stable order, the entry flags and their
+// prefix sum, and one thread for each entry. Returns the number of entries.
+std::expected<std::uint32_t, PressureFailure> ApplyOverlapListOnGpu(
+    const AirPocketCall& call,
+    const AirPocketWork& work,
+    PressureArrays& arrays,
+    Buffer<AirPocketGpuState>& state
+) {
+  if (const RunOnCallStatus keyed = WriteOverlapKeysOnGpu(call, work, state.data()); keyed != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(keyed));
+  }
+  if (const std::expected<void, PressureFailure> reported = ReportFailureOfState(call, work, state);
+      !reported.has_value()) {
+    return std::unexpected(reported.error());
+  }
+  if (const std::expected<void, PressureFailure> ordered = ApplyOrderOfCells(call, arrays); !ordered.has_value()) {
+    return std::unexpected(ordered.error());
+  }
+  if (const RunOnCallStatus marked = MarkOverlapEntryStartsOnGpu(call, work); marked != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(marked));
+  }
+  if (const std::expected<void, PressureFailure> summed = ApplyPrefixSumOfFlags(call, arrays); !summed.has_value()) {
+    return std::unexpected(summed.error());
+  }
+  if (const RunOnCallStatus written = WriteOverlapEntriesOnGpu(call, work); written != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(written));
+  }
+  return ReadGpuValue(arrays.first_partial_of_group, call.cell_place_count);
+}
+
+// For this file only: steps 7 to 12 on the GPU. Leaves the pockets in work.pocket_fields, on the GPU.
+std::expected<PassResult, PressureFailure> ApplyPassesOnGpu(
+    const AirPocketInputs& inputs,
+    const AirPocketCall& call,
+    const AirPocketWork& work,
+    std::size_t storage_size,
+    PressureArrays& arrays
+) {
+  auto built = BuildBuffer<AirPocketGpuState>(RunOn::kGpu, 1);
+  if (!built.has_value()) {
+    return BuildBufferFailure(built.error(), kAirPocketGpuStateBytes);
+  }
+  Buffer<AirPocketGpuState> state = std::move(*built);
+  if (const RunOnCallStatus reset = ResetAirPocketStateOnGpu(state.data()); reset != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(reset));
+  }
+  // Step 7: label the air cells with the smallest cell place of their pocket.
+  if (const std::expected<void, PressureFailure> labelled = ApplyLabelPassesOnGpu(call, work, state);
+      !labelled.has_value()) {
+    return std::unexpected(labelled.error());
+  }
+  // Step 8: number the pockets in ascending smallest cell place.
+  const std::expected<std::uint32_t, PressureFailure> pocket_count =
+      ApplyNumberingOnGpu(call, work, storage_size, arrays, state);
+  if (!pocket_count.has_value()) {
+    return std::unexpected(pocket_count.error());
+  }
+  // Step 9: the class of each pocket.
+  if (const RunOnCallStatus offered = ApplyClassOffersOnGpu(call, work, state.data());
+      offered != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(offered));
+  }
+  if (const std::expected<void, PressureFailure> reported = ReportFailureOfState(call, work, state);
+      !reported.has_value()) {
+    return std::unexpected(reported.error());
+  }
+  // Step 10: air volumes as per-group totals, and which pockets are resolved.
+  if (const std::expected<void, PressureFailure> summed =
+          ApplyAirVolumeChainOnGpu(call, work, arrays, *pocket_count, inputs.settings.min_radius_in_cells, state);
+      !summed.has_value()) {
+    return std::unexpected(summed.error());
+  }
+  // Step 11: the overlap list of last step's pockets and this step's.
+  std::uint32_t entry_count = 0;
+  const bool has_history = inputs.committed != nullptr;
+  if (has_history) {
+    if (const std::expected<void, PressureFailure> written =
+            WriteOldFieldsToGpu(inputs.committed->pockets, arrays.air_pocket_old_fields);
+        !written.has_value()) {
+      return std::unexpected(written.error());
+    }
+    const std::expected<std::uint32_t, PressureFailure> entries = ApplyOverlapListOnGpu(call, work, arrays, state);
+    if (!entries.has_value()) {
+      return std::unexpected(entries.error());
+    }
+    entry_count = *entries;
+  }
+  // Steps 11 (the gas) and 12 (the pressures and the step limit), one thread.
+  const std::uint64_t next_blob_id = has_history ? inputs.committed->history.next_blob_id : 1;
+  if (const RunOnCallStatus sequential = ApplyHistoryAndPressuresOnGpu(
+          work,
+          BuildLaw(inputs),
+          has_history ? HistoryUse::kWithHistory : HistoryUse::kWithoutHistory,
+          *pocket_count,
+          entry_count,
+          next_blob_id,
+          state.data()
+      );
+      sequential != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(sequential));
+  }
+  const std::expected<AirPocketGpuState, PressureFailure> found = ReadGpuState(state);
+  if (!found.has_value()) {
+    return std::unexpected(found.error());
+  }
+  if (found->has_sequential_failed != 0) {
+    return std::unexpected(found->failure);
+  }
+  PassResult result;
+  result.pocket_count = *pocket_count;
+  result.history = found->history;
+  result.step_limit = found->step_limit;
+  return result;
+}
+
+// For this file only: the pockets from the pocket_fields on the GPU to the pocket storage, a few at a time.
+std::expected<void, PressureFailure>
+ReadPocketsFromGpu(const Buffer<AirPocketFields>& pocket_fields, std::span<AirPocket> pockets) {
+  constexpr std::size_t kWindowSize = 64;
+  std::array<AirPocketFields, kWindowSize> window;
+  for (std::size_t first = 0; first < pockets.size(); first += kWindowSize) {
+    const std::size_t window_size = std::min(kWindowSize, pockets.size() - first);
+    const std::expected<void, BufferError> read =
+        ReadBuffer<AirPocketFields>(pocket_fields, first, std::span<AirPocketFields>(window.data(), window_size));
+    if (!read.has_value()) {
+      return BuildBufferFailure(read.error(), window_size * sizeof(AirPocketFields));
+    }
+    for (std::size_t index = 0; index < window_size; ++index) {
+      pockets[first + index] = ToAirPocket(window[index]);
+    }
+  }
+  return {};
+}
+#endif
+
+// For this file only: steps 7 to 12 on the processor of the call, then the pockets to the storage.
+std::expected<PassResult, PressureFailure> ApplyPassesOnProcessor(
+    [[maybe_unused]] RunOn run_on,
+    const AirPocketInputs& inputs,
+    const AirPocketCall& call,
+    const AirPocketWork& work,
+    std::span<AirPocket> storage,
+    PressureArrays& arrays
+) {
+#if defined(FLUIDITY_HAS_GPU)
+  if (run_on != RunOn::kCpu) {
+    const std::expected<PassResult, PressureFailure> passes =
+        ApplyPassesOnGpu(inputs, call, work, storage.size(), arrays);
+    if (!passes.has_value()) {
+      return passes;
+    }
+    if (const std::expected<void, PressureFailure> read =
+            ReadPocketsFromGpu(arrays.air_pocket_fields, storage.first(passes->pocket_count));
+        !read.has_value()) {
+      return std::unexpected(read.error());
+    }
+    return passes;
+  }
+#endif
+  const std::expected<PassResult, PressureFailure> passes =
+      ApplyPassesOnCpu(inputs, call, work, storage.size(), arrays);
+  if (!passes.has_value()) {
+    return passes;
+  }
+  for (std::uint32_t pocket = 0; pocket < passes->pocket_count; ++pocket) {
+    storage[pocket] = ToAirPocket(work.pocket_fields[pocket]);
+  }
+  return passes;
 }
 
 }  // namespace
@@ -722,26 +920,20 @@ ApplyAirPocketIndexes(std::span<const std::uint32_t> labels, std::span<std::uint
   }
   std::uint32_t pocket_count = 0;
   for (std::uint32_t cell_place = 0; cell_place < labels.size(); ++cell_place) {
+    // The label is the smallest cell place of the pocket, so it is at most this cell's place, which also keeps it
+    // inside the grid, and the cell it names stands for the pocket, so its own label is itself.
+    if (ComputeLabelError(labels.data(), cell_place) != PressureError::kNone) {
+      return BuildCellFailure(PressureError::kInternalFault, cell_place, static_cast<double>(labels[cell_place]));
+    }
     const std::uint32_t label = labels[cell_place];
     if (label == kNoAirPocket) {
       pocket_of_cell[cell_place] = kNoAirPocket;
-      continue;
-    }
-    // The label is the smallest cell place of the pocket, so it is at most this cell's place, which also keeps it
-    // inside the grid.
-    if (label > cell_place) {
-      return BuildCellFailure(PressureError::kInternalFault, cell_place, static_cast<double>(label));
-    }
-    if (label == cell_place) {
+    } else if (label == cell_place) {
       pocket_of_cell[cell_place] = pocket_count;
       ++pocket_count;
-      continue;
+    } else {
+      pocket_of_cell[cell_place] = pocket_of_cell[label];
     }
-    // The cell the label names stands for the pocket, so its own label is itself.
-    if (labels[label] != label) {
-      return BuildCellFailure(PressureError::kInternalFault, cell_place, static_cast<double>(label));
-    }
-    pocket_of_cell[cell_place] = pocket_of_cell[label];
   }
   return pocket_count;
 }
@@ -776,9 +968,10 @@ FindAirPockets(const AirPocketInputs& inputs, AirPocketArrays outputs, PressureB
   }
 
   const grid::StaggeredGrid& staggered_grid = *inputs.grid;
+  const RunOn run_on = staggered_grid.run_on();
   const GeometrySnapshotOnProcessor geometry = ToGeometrySnapshotOnProcessor(inputs.geometry);
-  const AirCall call = {
-      .tables = staggered_grid.tables(RunOn::kCpu),
+  const AirPocketCall call = {
+      .tables = staggered_grid.tables(run_on),
       .cells = geometry.cells,
       .face_pieces = geometry.face_pieces,
       .grid_edge_is_open_to_sky = inputs.grid_edge_is_open_to_sky->data(),
@@ -786,96 +979,39 @@ FindAirPockets(const AirPocketInputs& inputs, AirPocketArrays outputs, PressureB
       .cell_place_count = staggered_grid.counts().cell_blocks * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock),
       .face_place_count = staggered_grid.counts().cell_blocks * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock),
   };
-  std::uint32_t* labels = arrays.blob_labels.data();
-  std::uint32_t* pocket_of_cell = outputs.pocket_of_cell->data();
-
-  // Step 7: label the air cells with the smallest cell place of their pocket.
-  if (const std::expected<void, PressureFailure> labelled = ApplyLabelPasses(call, labels); !labelled.has_value()) {
-    return std::unexpected(labelled.error());
-  }
-
-  // Step 8: number the pockets in ascending smallest cell place.
-  const std::expected<std::uint32_t, PressureFailure> numbered = ApplyAirPocketIndexes(
-      std::span<const std::uint32_t>(labels, call.cell_place_count),
-      std::span<std::uint32_t>(pocket_of_cell, call.cell_place_count)
-  );
-  if (!numbered.has_value()) {
-    return std::unexpected(numbered.error());
-  }
-  if (*numbered > outputs.pocket_storage.size()) {
-    return BuildFailure(
-        PressureError::kBadInput,
-        static_cast<double>(*numbered),
-        static_cast<double>(outputs.pocket_storage.size())
-    );
-  }
-  const std::span<AirPocket> pockets = outputs.pocket_storage.first(*numbered);
-  for (std::uint32_t cell_place = 0; cell_place < call.cell_place_count; ++cell_place) {
-    if (labels[cell_place] == cell_place) {
-      pockets[pocket_of_cell[cell_place]] = AirPocket{
-          .first_cell_index = {.value = cell_place},
-          .pocket_class = AirPocketClass::kEnclosed,
-      };
-    }
-  }
-
-  // Step 9: the class of each pocket.
-  if (const std::expected<void, PressureFailure> classified = ApplyPocketClasses(call, pocket_of_cell, pockets);
-      !classified.has_value()) {
-    return std::unexpected(classified.error());
-  }
-
-  // Step 10: air volumes as per-group totals, then which pockets are resolved (group_totals holds the widest widths).
-  if (const std::expected<void, PressureFailure> summed = ComputeAirVolumes(call, pocket_of_cell, pockets, arrays);
-      !summed.has_value()) {
-    return std::unexpected(summed.error());
-  }
-  ComputeWidestCellWidths(call, pocket_of_cell, pockets.size(), arrays.group_totals.data());
-  ApplyResolvedFlags(inputs.settings.min_radius_in_cells, arrays.group_totals.data(), pockets);
-
-  // Step 11: the gas of last step's pockets goes to this step's pockets.
-  BlobHistory history = {.next_blob_id = 1};
-  if (inputs.committed != nullptr) {
-    const std::expected<std::uint32_t, PressureFailure> entry_count =
-        BuildOverlapList(call, *inputs.committed, pocket_of_cell, arrays);
-    if (!entry_count.has_value()) {
-      return std::unexpected(entry_count.error());
-    }
-    const HistoryCall history_call = {
-        .committed = inputs.committed,
-        .entry_keys = arrays.air_pocket_order.data(),
-        .entry_volumes = arrays.group_totals.data(),
-        .entry_count = *entry_count,
-        .inherited_overlap = arrays.block_partials.data(),
-        .settings = inputs.settings,
-        .atmosphere_root = math::Pow(inputs.settings.atmosphere_pressure, 1.0 / inputs.settings.heat_ratio),
-    };
-    const std::expected<BlobHistory, PressureFailure> shared_out = ApplyGasHistory(history_call, pockets);
-    if (!shared_out.has_value()) {
-      return std::unexpected(shared_out.error());
-    }
-    history = *shared_out;
-  }
-
-  // Step 12: the pressure of each pocket, and the step limit over the enclosed resolved ones.
-  const std::expected<StepLimit, PressureFailure> step_limit =
-      ApplyPressures(inputs.settings, inputs.lightest_density, pockets, &history.next_blob_id);
-  if (!step_limit.has_value()) {
-    return std::unexpected(step_limit.error());
-  }
-  if (inputs.geometry.step_duration > step_limit->value) {
-    return BuildCellFailure(
-        PressureError::kStepTooLongForAirPocket,
-        step_limit->first_cell_place,
-        inputs.geometry.step_duration,
-        step_limit->value
-    );
+  // The labels array serves as the order once step 8 is done; the arrays of the volumes serve the overlap list after
+  // step 10: keys, prefix sums, and the order are rewritten, the entries have arrays of their own.
+  const AirPocketWork work = {
+      .labels = arrays.blob_labels.data(),
+      .pocket_of_cell = outputs.pocket_of_cell->data(),
+      .old_pocket_of_cell = inputs.committed != nullptr ? inputs.committed->pocket_of_cell->data() : nullptr,
+      .pocket_fields = arrays.air_pocket_fields.data(),
+      .old_pocket_fields = arrays.air_pocket_old_fields.data(),
+      .old_pocket_count =
+          inputs.committed != nullptr ? static_cast<std::uint32_t>(inputs.committed->pockets.size()) : 0,
+      .prefix_sums = arrays.first_partial_of_group.data(),
+      .order = arrays.blob_labels.data(),
+      .keys = arrays.air_pocket_keys.data(),
+      .run_partials = arrays.block_partials.data(),
+      .entry_keys = arrays.air_pocket_order.data(),
+      .entry_volumes = arrays.group_totals.data(),
+  };
+  const std::expected<PassResult, PressureFailure> passes =
+      ApplyPassesOnProcessor(run_on, inputs, call, work, outputs.pocket_storage, arrays);
+  if (!passes.has_value()) {
+    return std::unexpected(passes.error());
   }
   return AirPockets{
-      .pockets = pockets,
+      .pockets = outputs.pocket_storage.first(passes->pocket_count),
       .pocket_of_cell = outputs.pocket_of_cell,
-      .history = history,
-      .step_limit = step_limit->value,
+      .history =
+          {
+              .vented = passes->history.vented,
+              .too_small = passes->history.too_small,
+              .unmatched = passes->history.unmatched,
+              .next_blob_id = passes->history.next_blob_id,
+          },
+      .step_limit = passes->step_limit.value,
   };
 }
 

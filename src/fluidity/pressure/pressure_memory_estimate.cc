@@ -10,6 +10,7 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/pressure/air_pockets_steps.h"
 #include "fluidity/pressure/distance_to_surface_steps.h"
 #include "fluidity/pressure/free_solid_guide_math.h"
 #include "fluidity/pressure/geometry_types.h"
@@ -178,6 +179,9 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
       BuildCountedEntry("pressure: group totals", kCell, kDoubleBytes),
       BuildCountedEntry("pressure: air pocket keys", kCell, kElementBytes<std::uint64_t>),
       BuildCountedEntry("pressure: air pocket order", kCell, kElementBytes<std::uint64_t>),
+      // The pockets of this step and of the committed history, for FindAirPockets on either processor.
+      BuildGivenEntry("pressure: air pocket fields", sizes.max_air_pockets, kElementBytes<AirPocketFields>),
+      BuildGivenEntry("pressure: air pocket old fields", sizes.max_air_pockets, kElementBytes<AirPocketFields>),
       BuildGivenEntry(
           "pressure: free solids: guided inverse mass",
           sizes.max_free_solids,

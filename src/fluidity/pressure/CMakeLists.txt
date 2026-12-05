@@ -1,7 +1,9 @@
 fluidity_add_headers(
   air_pocket_math.h
   air_pockets.h
+  air_pockets_gpu.h
   air_pockets_internal.h
+  air_pockets_steps.h
   block_sums.h
   block_sums_steps.h
   cell_equation_math.h
@@ -51,16 +53,19 @@ target_sources(
     pressure_memory_estimate.cc
 )
 fluidity_add_gpu_sources(
+  air_pockets_gpu.cu
   distance_to_surface_gpu.cu
   liquid_surface_gpu.cu
   material_boundary_gpu.cu
   open_sea_relaxation_gpu.cu
 )
 # ptxas prints the stack frame and the spills of each GPU function for each architecture, so every compile of the file
-# with CUDA shows the stack the GPU functions keep against the driver's default (distance_to_surface_gpu.h,
+# with CUDA shows the stack the GPU functions keep against the driver's default (air_pockets_gpu.h,
+# distance_to_surface_gpu.h,
 # liquid_surface_gpu.h, material_boundary_gpu.h, open_sea_relaxation_gpu.h).
 # Source properties are seen only in the folder that made the target, so the line names the library's folder.
 set_source_files_properties(
+  air_pockets_gpu.cu
   distance_to_surface_gpu.cu
   liquid_surface_gpu.cu
   material_boundary_gpu.cu
@@ -123,6 +128,17 @@ fluidity_add_test(
 )
 fluidity_add_test(
   pressure_air_pockets_test SOURCES air_pockets.test.cc LABEL cpu LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_air_pockets_no_gpu_test
+  SOURCES air_pockets.no_gpu.test.cc
+  LABEL no_gpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_air_pockets_steps_shared_gpu_compile_test
+  SOURCES air_pockets_steps.shared.gpu_compile.test.cu
+  LABEL no_gpu
 )
 fluidity_add_test(pressure_cell_equation_math_test SOURCES cell_equation_math.test.cc LABEL cpu)
 fluidity_add_test(
@@ -234,6 +250,7 @@ fluidity_add_test(
 fluidity_add_test_library(
   fluidity_pressure_test_support
   SOURCES
+  testing/air_pockets_scenes.cc
   testing/corner_places_reference.cc
   testing/curvature_cells_reference.cc
   testing/distance_to_surface_scenes.cc

@@ -424,6 +424,12 @@ std::expected<void, PressureFailure> BuildArrays(
     return walk.TakeBuffer("pressure: air pocket order", arrays.air_pocket_order);
   });
   then([&] {
+    return walk.TakeBuffer("pressure: air pocket fields", arrays.air_pocket_fields);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: air pocket old fields", arrays.air_pocket_old_fields);
+  });
+  then([&] {
     return walk.TakeBuffer("pressure: free solids: guided inverse mass", arrays.guided_inverse_masses);
   });
   then([&] {

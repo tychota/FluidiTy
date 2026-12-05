@@ -253,6 +253,8 @@ TEST(BuildPressureMemoryEstimate, EntryList_IsTheHandCountedListInOrder) {
       BuildExpectedEntry("pressure: group totals", 640U * 8U),
       BuildExpectedEntry("pressure: air pocket keys", 640U * 8U),
       BuildExpectedEntry("pressure: air pocket order", 640U * 8U),
+      BuildExpectedEntry("pressure: air pocket fields", 8U * 72U),
+      BuildExpectedEntry("pressure: air pocket old fields", 8U * 72U),
       BuildExpectedEntry("pressure: free solids: guided inverse mass", 3U * 288U),
       BuildExpectedEntry("pressure: free solids: push sums", 3U * 48U),
       BuildExpectedEntry("pressure: progress record", 64U),

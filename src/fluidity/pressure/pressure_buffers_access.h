@@ -39,6 +39,7 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
 #include "fluidity/grid/grid_values.h"
+#include "fluidity/pressure/air_pockets_steps.h"
 #include "fluidity/pressure/free_solid_guide_math.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
@@ -124,6 +125,9 @@ struct PressureArrays {
   Buffer<double> group_totals;  // One per cell place.
   Buffer<std::uint64_t> air_pocket_keys;  // One per cell place.
   Buffer<std::uint64_t> air_pocket_order;  // One per cell place.
+  // The pockets of FindAirPockets (air_pockets_steps.h), this step's and last step's, one record each: max_air_pockets.
+  Buffer<AirPocketFields> air_pocket_fields;
+  Buffer<AirPocketFields> air_pocket_old_fields;
   Buffer<GuidedInverseMass> guided_inverse_masses;  // max_free_solids.
   Buffer<FreeSolidPushSum> free_solid_push_sums;  // max_free_solids.
   Buffer<ProgressRecord> progress_record;  // One.

@@ -33,9 +33,10 @@
 //          (grid/staggered_grid.h, grid/grid_ids.h, grid/grid_values.h), GeometrySnapshot
 //          (pressure/geometry_snapshot.h), PressureBuffers (pressure/pressure_buffers.h), PressureFailure
 //          (pressure/pressure_error.h)
-// Implementation uses: ApplySmallestLabel, ApplyPointerJump (pressure/label_propagation.h), ComputeAirPocketPressure,
-//          ComputeGasAmount, ComputeEquivalentRadius, ComputeAirPocketStepLimit (pressure/air_pocket_math.h),
-//          ComputeGroupTotals (pressure/block_sums.h), BuildStableOrder (base/stable_order.h), ToPressureArrays
+// Implementation uses: the steps of pressure/air_pockets_steps.h (which run ApplySmallestLabel, ApplyPointerJump
+//          (pressure/label_propagation.h), ComputeAirPocketPressure, ComputeGasAmount, ComputeEquivalentRadius and
+//          ComputeAirPocketStepLimit (pressure/air_pocket_math.h)), its GPU half (pressure/air_pockets_gpu.h),
+//          BuildStableOrder, ComputeExclusivePrefixSum (base/stable_order.h), ToPressureArrays
 //          (pressure/pressure_buffers_access.h), ApplyAirPocketIndexes (pressure/air_pockets_internal.h)
 // Used by: the step's pressure stage, the pressure equations (the pressure of an air end) and the cell size rule
 // Read:    docs/method-paper/fluidity-method.typ <sec-air-pockets>
@@ -141,13 +142,16 @@ struct AirPocketInputs {
 //     when a face piece of kind kBetweenCells between them has air_open_area above 0. Labels start as each air cell's
 //     own cell place and are lowered by ApplySmallestLabel over the joined pairs and ApplyPointerJump, pass after pass,
 //     until a pass changes nothing: each pocket's label is its smallest cell place, whatever the order of the passes.
+//     On the GPU one thread runs each face piece and each cell of a pass, and a device flag that any thread sets
+//     when it lowers a label says whether the pass changed anything; the CPU reads it after each pass.
 //   2 Classes: a face piece of kind kGridEdgeLow or kGridEdgeHigh whose one cell is an air cell and whose
 //     air_open_area is above 0 is an opening out of the grid: to the atmosphere when grid_edge_is_open_to_sky is 1 at
 //     the piece, else to an unknown frontier. A pocket is kVented if it has one of the first, else kUnknownFrontier if
 //     it has one of the second, else kEnclosed. An opening between an air cell and any other cell (liquid, solid,
 //     tracked gas) changes no class.
 //   3 Volumes: air_volume of a pocket is a per-group total: for each cell block the pocket's cells in ascending cell
-//     place, one running sum, then math::TreeSum over the block partials in ascending block (block_sums.h).
+//     place, one running sum, then math::TreeSum over the block partials in ascending block. Both processors list the
+//     cells by pocket with a stable order (BuildStableOrder) and add each pocket's runs in that order.
 //     A pocket is resolved when air_volume is above 0 and cbrt(3 air_volume / (4 pi)) is at least
 //     min_radius_in_cells times the width of the widest cell in the pocket.
 //   4 History: the overlap of an old pocket and a new one is the sum, over the cells they share (a cell in an old
@@ -158,7 +162,9 @@ struct AirPocketInputs {
 //     pocket that overlaps no new pocket (or only with volume 0) to history.unmatched. A share that reaches an enclosed
 //     resolved pocket is added to its gas, stored at atmosphere_pressure: rest_pressure = atmosphere_pressure and
 //     rest_volume = the sum of the shares / atmosphere_pressure^(1 / heat_ratio). The shares of one pocket add in
-//     ascending old pocket, then ascending new pocket. Each tracked old pocket nominates the enclosed resolved pocket
+//     ascending old pocket, then ascending new pocket. Both processors list the overlaps with a stable order on the key
+//     (old pocket << 32) | new pocket and sum each entry's cells in ascending place; the gas is shared out in one
+//     sequence (on the GPU in one thread). Each tracked old pocket nominates the enclosed resolved pocket
 //     with its largest overlap (the lowest pocket on a tie); a new pocket takes the blob_id of the nominating old
 //     pocket with the largest overlap with it, the lower old blob_id on a tie. A new enclosed resolved pocket that got
 //     no blob_id takes history.next_blob_id, and the counter goes up by one, in ascending first_cell_index. One
@@ -175,12 +181,14 @@ struct AirPocketInputs {
 //   2..4: one pocket of air_volume 27 x 0.05^3 m3, class kEnclosed, first_cell_index the place of cell (2, 2, 2); its
 //   radius is 0.093 m, below 2 cell widths of 0.1 m, so it is not resolved and sits at the atmosphere pressure.
 // Requires: `inputs.grid`, `buffers`, the geometry's arrays, grid_edge_is_open_to_sky, holds_tracked_gas, the
-//   committed pocket_of_cell and outputs.pocket_of_cell are on the CPU, bound to the grid's version and block count
-//   and not changed during the call; `buffers` was built for at least as many blocks as the grid has and with
-//   max_air_pockets at least outputs.pocket_storage.size(). The result's views live in `outputs` and `buffers`.
+//   committed pocket_of_cell and outputs.pocket_of_cell are on one processor, the grid's, bound to the grid's version
+//   and block count and not changed during the call; `buffers` was built for at least as many blocks as the grid has
+//   and with max_air_pockets at least outputs.pocket_storage.size(). The pocket storage and the committed pockets are
+//   CPU memory whatever the processor. The result's views live in `outputs` and `buffers`.
 // Checks, in this order: the pointers, settings and step duration; the range; the geometry's validity mark; the grid
 //   version and block count of every array and of the buffers; the sizes of the buffers' arrays and of the committed
-//   history; the processors. All of them run before the first write.
+//   history; the processors. All of them run before the first write. On the GPU the call allocates only the one-entry
+//   state of its GPU half, and frees it before it returns.
 // Fails: kBadInput          a null pointer; atmosphere_pressure or heat_ratio not finite and above 0;
 //                           min_radius_in_cells not finite or negative; a geometry step duration that is not finite
 //                           and above 0; a range that is not the whole grid; a committed pocket_of_cell value at or
@@ -199,9 +207,10 @@ struct AirPocketInputs {
 //        kStepTooLongForAirPocket  geometry.step_duration is above step_limit; cell_index is the first cell of the
 //                           pocket with the smallest limit, magnitude the step duration, limit the step limit
 //        kNotFinite         a pocket's air_volume, gas amount, overlap or pressure is not finite or not above 0 where
-//        it
-//                           must be; cell_index is the first cell of the pocket
-//        kRunOnCallFailed   the grid, the buffers or an array is not on the CPU (the GPU half is not built yet)
+//                           it must be; cell_index is the first cell of the pocket
+//        kRunOnCallFailed   the grid, the buffers and the arrays are not on one processor, that processor cannot run
+//                           (CheckCallIsOnOneProcessor), or a GPU call failed
+//        kOutOfMemory       the GPU half could not allocate its state; magnitude is the bytes asked
 //        kInternalFault     a state no input produces: a label that is no smallest cell place, a face piece whose cell
 //                           the tables do not give, labels still changing after more passes than the grid has cells,
 //                           missing order buffers, or a stable order that a size check turns down

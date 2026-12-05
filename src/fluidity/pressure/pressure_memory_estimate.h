@@ -55,7 +55,9 @@ namespace fluidity::pressure {
 //     cell place, copies 7: p, error, z, d, q, products and volume_error), blob labels, blobs, block partials
 //     (one double per cell place: it serves the grid-wide block partials and the per-group partials, one per
 //     (group, block) pair, at most one per cell place), first partial of group (max_cells + 1 uint32), group totals
-//     (max_cells doubles), air pocket keys and order (8 bytes each per cell place: 16 per cell), guided inverse mass
+//     (max_cells doubles), air pocket keys and order (8 bytes each per cell place: 16 per cell), air pocket fields
+//     and old pocket_fields (72 bytes each, max_air_pockets of each; the pockets of this step and of the committed
+//     history), guided inverse mass
 //     (288 bytes per free solid, filled with M^-1), push sums (48 bytes per free solid; the type comes with the
 //     free-solid task), the progress record (one item of 64 bytes; the type
 //     comes with the status record task).

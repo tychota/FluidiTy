@@ -98,6 +98,8 @@ std::vector<std::uint64_t> BuildArrayBytes(const PressureArrays& arrays, bool ha
   bytes.push_back(ComputeBufferByteCount(arrays.group_totals));
   bytes.push_back(ComputeBufferByteCount(arrays.air_pocket_keys));
   bytes.push_back(ComputeBufferByteCount(arrays.air_pocket_order));
+  bytes.push_back(ComputeBufferByteCount(arrays.air_pocket_fields));
+  bytes.push_back(ComputeBufferByteCount(arrays.air_pocket_old_fields));
   bytes.push_back(ComputeBufferByteCount(arrays.guided_inverse_masses));
   bytes.push_back(ComputeBufferByteCount(arrays.free_solid_push_sums));
   bytes.push_back(ComputeBufferByteCount(arrays.progress_record));
@@ -192,6 +194,8 @@ void CheckLadderAndSolveCounts(const PressureArrays& arrays) {
       BuildCountCheck("block partials", arrays.block_partials.size(), 640),
       BuildCountCheck("first partial of group", arrays.first_partial_of_group.size(), 641),
       BuildCountCheck("group totals", arrays.group_totals.size(), 640),
+      BuildCountCheck("air pocket fields", arrays.air_pocket_fields.size(), 8),
+      BuildCountCheck("air pocket old fields", arrays.air_pocket_old_fields.size(), 8),
       BuildCountCheck("guided inverse masses", arrays.guided_inverse_masses.size(), 3),
       BuildCountCheck("free solid push sums", arrays.free_solid_push_sums.size(), 3),
       BuildCountCheck("progress record", arrays.progress_record.size(), 1),
