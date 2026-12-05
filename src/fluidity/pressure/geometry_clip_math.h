@@ -21,8 +21,9 @@
 // Words:
 //   corner weight  inside one triangle, 1 at the corner and 0 at the other two, linear between
 // Owns:    ComputeBlockedCornerAreas, FaceAreas, ComputeFaceAreas, kMinLiquidShare, LiquidShare, ComputeLiquidShare,
-//          ToTetrahedronCorner, CellVolumes, ComputeCellVolumes, CheckCellSplitBySolid
-// Uses:    PressureError (pressure/pressure_error.h)
+//          ToTetrahedronCorner, CellVolumes, ComputeCellVolumes, CheckCellSplitBySolid, ComputeCellEighthVolumes,
+//          CoveredPart, ComputeLiquidCoveredSolid, ComputeLiquidCoveredOpenCentre
+// Uses:    PressureError (pressure/pressure_error.h), Vec3 (base/vec3.h), Axis (base/axis.h)
 // Used by: FindLiquidSurface, and the solids module for the corner areas of its faces
 // Read:    docs/method-paper/fluidity-method.typ <sec-liquid-surface>
 
@@ -30,7 +31,10 @@
 
 #include <cstdint>
 
+#include "fluidity/base/axis.h"
 #include "fluidity/base/cpu_and_gpu.h"
+#include "fluidity/base/scalar_math.h"
+#include "fluidity/base/vec3.h"
 #include "fluidity/pressure/pressure_error.h"
 
 namespace fluidity::pressure {
@@ -502,6 +506,292 @@ CheckCellSplitBySolid(const double distance_to_surface[8], const double distance
     wet_group_count += is_first_wet_corner_of_group ? 1 : 0;
   }
   return wet_group_count >= 2 ? PressureError::kCellSplitBySolid : PressureError::kNone;
+}
+
+namespace clip_detail {
+
+// A convex polygon of cell points: a triangle or quadrilateral cut by one plane has at most 5 points.
+struct CellPolygon {
+  CellPoint point[5];
+  int point_count;
+};
+
+// Keeps the part of `polygon` where distance `field` times `sign` is above 0, as ComputeClippedTetrahedron does for a
+// tetrahedron. Both distances and the position are linear along an edge, so a cut point is found by ComputeEdgeCut.
+FLUIDITY_CPU_AND_GPU inline CellPolygon ComputeClippedCellPolygon(const CellPolygon& polygon, int field, double sign) {
+  CellPolygon clipped{};
+  for (int point_number = 0; point_number < polygon.point_count; ++point_number) {
+    const CellPoint& current = polygon.point[point_number];
+    const CellPoint& next = polygon.point[(point_number + 1) % polygon.point_count];
+    const bool current_is_kept = sign * current.distance[field] > 0.0;
+    const bool next_is_kept = sign * next.distance[field] > 0.0;
+    if (current_is_kept) {
+      clipped.point[clipped.point_count++] = current;
+    }
+    if (current_is_kept && !next_is_kept) {
+      clipped.point[clipped.point_count++] = ComputeEdgeCut(current, next, field, sign);
+    } else if (!current_is_kept && next_is_kept) {
+      clipped.point[clipped.point_count++] = ComputeEdgeCut(next, current, field, sign);
+    }
+  }
+  return clipped;
+}
+
+// Gives the polygon where the solid distance (index 1) of `tetrahedron` is 0: a triangle when one point is open or one
+// is blocked, a quadrilateral when two are each, and no points when all four are on one side. A point is open when its
+// solid distance is above 0, as everywhere in this header. The polygon's points carry the surface distance too.
+FLUIDITY_CPU_AND_GPU inline CellPolygon ComputeSolidSurfacePolygon(const CellTetrahedron& tetrahedron) {
+  CellPoint open[4];
+  CellPoint blocked[4];
+  int open_count = 0;
+  int blocked_count = 0;
+  for (const CellPoint& point : tetrahedron.point) {
+    if (point.distance[1] > 0.0) {
+      open[open_count++] = point;
+    } else {
+      blocked[blocked_count++] = point;
+    }
+  }
+  CellPolygon polygon{};
+  if (open_count == 1) {
+    polygon.point[0] = ComputeEdgeCut(open[0], blocked[0], 1, 1.0);
+    polygon.point[1] = ComputeEdgeCut(open[0], blocked[1], 1, 1.0);
+    polygon.point[2] = ComputeEdgeCut(open[0], blocked[2], 1, 1.0);
+    polygon.point_count = 3;
+  } else if (open_count == 3) {
+    polygon.point[0] = ComputeEdgeCut(open[0], blocked[0], 1, 1.0);
+    polygon.point[1] = ComputeEdgeCut(open[1], blocked[0], 1, 1.0);
+    polygon.point[2] = ComputeEdgeCut(open[2], blocked[0], 1, 1.0);
+    polygon.point_count = 3;
+  } else if (open_count == 2) {
+    // The four edges between an open and a blocked point, in the order that goes round the quadrilateral.
+    polygon.point[0] = ComputeEdgeCut(open[0], blocked[0], 1, 1.0);
+    polygon.point[1] = ComputeEdgeCut(open[0], blocked[1], 1, 1.0);
+    polygon.point[2] = ComputeEdgeCut(open[1], blocked[1], 1, 1.0);
+    polygon.point[3] = ComputeEdgeCut(open[1], blocked[0], 1, 1.0);
+    polygon.point_count = 4;
+  }
+  return polygon;
+}
+
+// Keeps the half of `tetrahedron` whose position along `axis` (0 = x, 1 = y, 2 = z) is above 0.5 (`high_bit` 1) or
+// below it (`high_bit` 0). A point on the mid-plane belongs to neither half, so the two halves add to the whole. The
+// distances of the result's points are overwritten by the plane distance (index 0), which is no longer needed.
+FLUIDITY_CPU_AND_GPU inline CellTetrahedra
+ComputeHalfOfTetrahedron(const CellTetrahedron& tetrahedron, int axis, int high_bit) {
+  CellTetrahedron input = tetrahedron;
+  for (CellPoint& point : input.point) {
+    point.distance[0] = point.position[axis] - 0.5;
+  }
+  return ComputeClippedTetrahedron(input, 0, high_bit == 1 ? 1.0 : -1.0);
+}
+
+// Gives the volume, in cubic cell widths, of the part of `tetrahedron` that lies in cell eighth `eighth` (bit 0 = high
+// x, bit 1 = high y, bit 2 = high z), cutting the x, y and z mid-planes in turn.
+FLUIDITY_CPU_AND_GPU inline double ComputeVolumeInEighth(const CellTetrahedron& tetrahedron, int eighth) {
+  const CellTetrahedra x_half = ComputeHalfOfTetrahedron(tetrahedron, 0, ComputeCornerBit(eighth, 0));
+  double volume = 0.0;
+  for (int x_index = 0; x_index < x_half.tetrahedron_count; ++x_index) {
+    const CellTetrahedra y_half = ComputeHalfOfTetrahedron(x_half.tetrahedron[x_index], 1, ComputeCornerBit(eighth, 1));
+    for (int y_index = 0; y_index < y_half.tetrahedron_count; ++y_index) {
+      const CellTetrahedra z_half =
+          ComputeHalfOfTetrahedron(y_half.tetrahedron[y_index], 2, ComputeCornerBit(eighth, 2));
+      volume += ComputeTotalVolume(z_half);
+    }
+  }
+  return volume;
+}
+
+// Adds the volume of each tetrahedron of `tetrahedra` to the cell eighth it lies in, in cubic cell widths.
+// eighth_cell_widths: 8 cubic cell widths, bit 0 = high x, bit 1 = high y, bit 2 = high z; only added to.
+FLUIDITY_CPU_AND_GPU inline void ApplyEighthVolumes(const CellTetrahedra& tetrahedra, double eighth_cell_widths[8]) {
+  for (int index = 0; index < tetrahedra.tetrahedron_count; ++index) {
+    for (int eighth = 0; eighth < 8; ++eighth) {
+      eighth_cell_widths[eighth] += ComputeVolumeInEighth(tetrahedra.tetrahedron[index], eighth);
+    }
+  }
+}
+
+// Gives the tetrahedron whose four points are corners ToTetrahedronCorner(tetrahedron_number, 0 to 3) of the cell,
+// with the corner distances.
+FLUIDITY_CPU_AND_GPU inline CellTetrahedron
+BuildCellTetrahedron(int tetrahedron_number, const double distance_to_surface[8], const double distance_to_solid[8]) {
+  CellTetrahedron whole{};
+  for (int vertex = 0; vertex < 4; ++vertex) {
+    const int corner = ToTetrahedronCorner(tetrahedron_number, vertex);
+    for (int axis = 0; axis < 3; ++axis) {
+      whole.point[vertex].position[axis] = static_cast<double>(ComputeCornerBit(corner, axis));
+    }
+    whole.point[vertex].distance[0] = distance_to_surface[corner];
+    whole.point[vertex].distance[1] = distance_to_solid[corner];
+  }
+  return whole;
+}
+
+}  // namespace clip_detail
+
+// Gives the liquid volume of each of the 8 eighths of a cell: the open liquid of ComputeCellVolumes (surface distance
+// below 0, solid distance above 0, same six tetrahedra and same zero rule), with each clipped piece cut by the cell's
+// three mid-planes and its volume added to the eighth it lies in. The 8 values are >= 0 and add to
+// ComputeCellVolumes(...).filled_volume within round-off.
+// distance_to_surface: m at the 8 corners, negative inside the liquid. distance_to_solid: m at the 8 corners, negative
+// inside a solid. Both in grid::FindCornerPlaces order. cell_width: m, the cell's edge.
+// filled_volume_in_cell_eighth: m3, written for the 8 eighths, bit 0 = high x, bit 1 = high y, bit 2 = high z; must not
+// alias the distances.
+FLUIDITY_CPU_AND_GPU inline void ComputeCellEighthVolumes(
+    const double distance_to_surface[8],
+    const double distance_to_solid[8],
+    double cell_width,
+    double filled_volume_in_cell_eighth[8]
+) {
+  double eighth_cell_widths[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  for (int tetrahedron_number = 0; tetrahedron_number < 6; ++tetrahedron_number) {
+    const clip_detail::CellTetrahedron whole =
+        clip_detail::BuildCellTetrahedron(tetrahedron_number, distance_to_surface, distance_to_solid);
+    const clip_detail::CellTetrahedra open_part = clip_detail::ComputeClippedTetrahedron(whole, 1, 1.0);
+    for (int index = 0; index < open_part.tetrahedron_count; ++index) {
+      const clip_detail::CellTetrahedra filled_part =
+          clip_detail::ComputeClippedTetrahedron(open_part.tetrahedron[index], 0, -1.0);
+      clip_detail::ApplyEighthVolumes(filled_part, eighth_cell_widths);
+    }
+  }
+  const double cell_volume = cell_width * cell_width * cell_width;
+  for (int eighth = 0; eighth < 8; ++eighth) {
+    filled_volume_in_cell_eighth[eighth] = cell_volume * eighth_cell_widths[eighth];
+  }
+}
+
+// A part of a surface: where its centre is and how large it is.
+struct CoveredPart {
+  Vec3 centre_offset{};  // m from the cell's low corner (corner 0). The cell's centre when area is 0.
+  double area = 0;  // m2. 0 when the cell has no such part.
+};
+
+// Gives the solid surface that liquid touches in one cell: the zero set of the solid distance inside the six
+// tetrahedra of ToTetrahedronCorner, kept where the surface distance is below 0. Its area is the sum of the polygon
+// areas and its centre is their area-weighted centroid. A tetrahedron with all four solid distances on one side of 0
+// (open is above 0, as everywhere in this header) holds none of the surface; one with all four at 0 holds none either,
+// since it has no open side. A cell face lying exactly on the solid surface is therefore not counted.
+// distance_to_surface: m at the 8 corners, negative inside the liquid. distance_to_solid: m at the 8 corners, negative
+// inside a solid. Both in grid::FindCornerPlaces order. cell_width: m, the cell's edge.
+FLUIDITY_CPU_AND_GPU inline CoveredPart
+ComputeLiquidCoveredSolid(const double distance_to_surface[8], const double distance_to_solid[8], double cell_width) {
+  double area_cell_widths = 0.0;
+  double area_times_centre[3] = {0.0, 0.0, 0.0};
+  for (int tetrahedron_number = 0; tetrahedron_number < 6; ++tetrahedron_number) {
+    const clip_detail::CellTetrahedron whole =
+        clip_detail::BuildCellTetrahedron(tetrahedron_number, distance_to_surface, distance_to_solid);
+    const clip_detail::CellPolygon surface_polygon = clip_detail::ComputeSolidSurfacePolygon(whole);
+    const clip_detail::CellPolygon covered_polygon = clip_detail::ComputeClippedCellPolygon(surface_polygon, 0, -1.0);
+    // The fan of triangles from the first point: area = half the length of the cross product of its two edges.
+    for (int point_number = 1; point_number + 1 < covered_polygon.point_count; ++point_number) {
+      const clip_detail::CellPoint& first = covered_polygon.point[0];
+      const clip_detail::CellPoint& second = covered_polygon.point[point_number];
+      const clip_detail::CellPoint& third = covered_polygon.point[point_number + 1];
+      const Vec3 fan_edge_one = {
+          .x = second.position[0] - first.position[0],
+          .y = second.position[1] - first.position[1],
+          .z = second.position[2] - first.position[2],
+      };
+      const Vec3 fan_edge_two = {
+          .x = third.position[0] - first.position[0],
+          .y = third.position[1] - first.position[1],
+          .z = third.position[2] - first.position[2],
+      };
+      const double fan_area = 0.5 * math::Length(math::Cross(fan_edge_one, fan_edge_two));
+      area_cell_widths += fan_area;
+      for (int axis = 0; axis < 3; ++axis) {
+        const double fan_centre = (first.position[axis] + second.position[axis] + third.position[axis]) / 3.0;
+        area_times_centre[axis] += fan_area * fan_centre;
+      }
+    }
+  }
+  CoveredPart covered{};
+  if (area_cell_widths > 0.0) {
+    covered.area = cell_width * cell_width * area_cell_widths;
+    covered.centre_offset = {
+        .x = cell_width * area_times_centre[0] / area_cell_widths,
+        .y = cell_width * area_times_centre[1] / area_cell_widths,
+        .z = cell_width * area_times_centre[2] / area_cell_widths,
+    };
+  } else {
+    covered.centre_offset = {.x = 0.5 * cell_width, .y = 0.5 * cell_width, .z = 0.5 * cell_width};
+  }
+  return covered;
+}
+
+// Gives the centre of the open part of a face piece that lies in liquid: the part of the triangles {0,1,3} and {0,2,3}
+// where the solid distance is above 0 and the surface distance is at most 0 (as ComputeFaceAreas counts liquid). When
+// that part is empty the centre is the piece's centre. The piece is a square, so its side is sqrt(area).
+// distance_to_surface: m at the piece's 4 corners, negative inside the liquid. distance_to_solid: m at the 4 corners,
+// negative inside a solid. Both in grid::FindCornerPlaces order. area: m2, the piece's whole area. axis: the axis the
+// piece is normal to; its corners vary along the other two axes, the lower first (bit 0 of the corner is the lower).
+// Returns m from the piece's low corner (corner 0), 0 along `axis`.
+FLUIDITY_CPU_AND_GPU inline Vec3 ComputeLiquidCoveredOpenCentre(
+    const double distance_to_surface[4],
+    const double distance_to_solid[4],
+    double area,
+    Axis axis
+) {
+  double fraction_sum = 0.0;
+  double fraction_times_centre[2] = {0.0, 0.0};
+  for (int triangle_number = 0; triangle_number < 2; ++triangle_number) {
+    const clip_detail::TriangleValues triangle_solid_distance =
+        clip_detail::ComputeTriangleValues(distance_to_solid, triangle_number);
+    const clip_detail::TriangleValues triangle_surface_distance =
+        clip_detail::ComputeTriangleValues(distance_to_surface, triangle_number);
+    const clip_detail::TrianglePolygon open_part = clip_detail::ComputeClippedPolygon(
+        clip_detail::BuildWholeTriangle(),
+        triangle_solid_distance.value,
+        clip_detail::ClipSide::kAboveZero
+    );
+    const clip_detail::TrianglePolygon wet_open_part = clip_detail::ComputeClippedPolygon(
+        open_part,
+        triangle_surface_distance.value,
+        clip_detail::ClipSide::kZeroOrBelow
+    );
+    // Position of each point in units of the piece's side, from its corner weights.
+    double point_position[5][2] = {};
+    for (int point_number = 0; point_number < wet_open_part.point_count; ++point_number) {
+      for (int corner = 0; corner < 3; ++corner) {
+        const int piece_corner = clip_detail::ComputeTriangleCorner(triangle_number, corner);
+        const double weight = wet_open_part.points[point_number].weight[corner];
+        point_position[point_number][0] += weight * clip_detail::ComputeCornerBit(piece_corner, 0);
+        point_position[point_number][1] += weight * clip_detail::ComputeCornerBit(piece_corner, 1);
+      }
+    }
+    for (int point_number = 1; point_number + 1 < wet_open_part.point_count; ++point_number) {
+      clip_detail::TrianglePolygon fan{};
+      fan.points[0] = wet_open_part.points[0];
+      fan.points[1] = wet_open_part.points[point_number];
+      fan.points[2] = wet_open_part.points[point_number + 1];
+      fan.point_count = 3;
+      const double fan_fraction = clip_detail::ComputeAreaFraction(fan);
+      fraction_sum += fan_fraction;
+      for (int in_plane = 0; in_plane < 2; ++in_plane) {
+        const double fan_centre = (point_position[0][in_plane] + point_position[point_number][in_plane]
+                                   + point_position[point_number + 1][in_plane])
+            / 3.0;
+        fraction_times_centre[in_plane] += fan_fraction * fan_centre;
+      }
+    }
+  }
+  double first_position = 0.5;
+  double second_position = 0.5;
+  if (fraction_sum > 0.0) {
+    first_position = fraction_times_centre[0] / fraction_sum;
+    second_position = fraction_times_centre[1] / fraction_sum;
+  }
+  const double piece_side = math::Sqrt(area);
+  const double first_offset = piece_side * first_position;
+  const double second_offset = piece_side * second_position;
+  if (axis == Axis::kX) {
+    return {.x = 0.0, .y = first_offset, .z = second_offset};
+  }
+  if (axis == Axis::kY) {
+    return {.x = first_offset, .y = 0.0, .z = second_offset};
+  }
+  return {.x = first_offset, .y = second_offset, .z = 0.0};
 }
 
 // NOLINTEND(modernize-avoid-c-arrays, bugprone-easily-swappable-parameters)

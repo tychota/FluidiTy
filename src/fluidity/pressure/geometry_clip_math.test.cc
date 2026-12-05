@@ -8,6 +8,8 @@
 #include <numbers>
 #include <vector>
 
+#include "fluidity/base/axis.h"
+#include "fluidity/base/vec3.h"
 #include "fluidity/pressure/pressure_error.h"
 
 namespace fluidity::pressure {
@@ -259,6 +261,108 @@ TEST(CheckCellSplitBySolid, SolidCornersOnly_IsNone) {
   const std::array<double, 8> distance_to_surface = {-1, -1, -1, -1, -1, -1, -1, -1};
   const std::array<double, 8> distance_to_solid = {-1, -1, -1, -1, -1, -1, -1, -1};
   EXPECT_EQ(CheckCellSplitBySolid(distance_to_surface.data(), distance_to_solid.data()), PressureError::kNone);
+}
+
+// The distances of a cell of width kCellWidth at height z above its low corner: corner bit 2 is the high z.
+std::array<double, 8> BuildHeightDistances(double offset_below_height) {
+  std::array<double, 8> distance{};
+  for (int corner = 0; corner < 8; ++corner) {
+    const double corner_height = clip_detail::ComputeCornerBit(corner, 2) * kCellWidth;
+    distance[static_cast<std::size_t>(corner)] = corner_height - offset_below_height;
+  }
+  return distance;
+}
+
+TEST(ComputeCellEighthVolumes, FlatSurfaceAtThreeQuarters_IsExact) {
+  // The surface is z = 0.075 m: the four low eighths are full (0.05^3 m3), the four high ones hold 0.025 m of height.
+  const std::array<double, 8> distance_to_surface = BuildHeightDistances(0.075);
+  const std::array<double, 8> distance_to_solid = {1, 1, 1, 1, 1, 1, 1, 1};
+  std::array<double, 8> eighth_volume{};
+  ComputeCellEighthVolumes(distance_to_surface.data(), distance_to_solid.data(), kCellWidth, eighth_volume.data());
+  for (int eighth = 0; eighth < 8; ++eighth) {
+    const double expected_volume = clip_detail::ComputeCornerBit(eighth, 2) == 0 ? 1.25e-4 : 6.25e-5;
+    EXPECT_NEAR(eighth_volume[static_cast<std::size_t>(eighth)], expected_volume, 1e-12);
+  }
+}
+
+TEST(ComputeLiquidCoveredSolid, FlatFloorUnderLiquid_CentreAndAreaExact) {
+  // The floor is z = 0.02 m and the surface z = 0.07 m: liquid lies on the whole floor of the cell.
+  const std::array<double, 8> distance_to_surface = BuildHeightDistances(0.07);
+  const std::array<double, 8> distance_to_solid = BuildHeightDistances(0.02);
+  const CoveredPart covered =
+      ComputeLiquidCoveredSolid(distance_to_surface.data(), distance_to_solid.data(), kCellWidth);
+  EXPECT_NEAR(covered.area, 0.01, 1e-12);
+  EXPECT_NEAR(covered.centre_offset.x, 0.05, 1e-12);
+  EXPECT_NEAR(covered.centre_offset.y, 0.05, 1e-12);
+  EXPECT_NEAR(covered.centre_offset.z, 0.02, 1e-12);
+}
+
+TEST(ComputeLiquidCoveredSolid, SurfaceBelowTheFloor_HasNoCoveredPart) {
+  const std::array<double, 8> distance_to_surface = BuildHeightDistances(0.01);
+  const std::array<double, 8> distance_to_solid = BuildHeightDistances(0.02);
+  const CoveredPart covered =
+      ComputeLiquidCoveredSolid(distance_to_surface.data(), distance_to_solid.data(), kCellWidth);
+  EXPECT_EQ(covered.area, 0.0);
+}
+
+TEST(ComputeLiquidCoveredSolid, SurfaceAcrossTheFloor_CoversOnlyTheWetHalf) {
+  // Floor z = 0.02 m. The surface is the plane x = 0.04 m, liquid on the low x side: a 0.04 by 0.1 m part.
+  std::array<double, 8> distance_to_surface{};
+  for (int corner = 0; corner < 8; ++corner) {
+    distance_to_surface[static_cast<std::size_t>(corner)] =
+        clip_detail::ComputeCornerBit(corner, 0) * kCellWidth - 0.04;
+  }
+  const std::array<double, 8> distance_to_solid = BuildHeightDistances(0.02);
+  const CoveredPart covered =
+      ComputeLiquidCoveredSolid(distance_to_surface.data(), distance_to_solid.data(), kCellWidth);
+  EXPECT_NEAR(covered.area, 0.004, 1e-12);
+  EXPECT_NEAR(covered.centre_offset.x, 0.02, 1e-12);
+  EXPECT_NEAR(covered.centre_offset.y, 0.05, 1e-12);
+  EXPECT_NEAR(covered.centre_offset.z, 0.02, 1e-12);
+}
+
+TEST(ComputeLiquidCoveredOpenCentre, EmptyPart_IsPieceCentre) {
+  // An X piece (in-plane axes y and z) with all of it solid: the centre is the piece's centre, 0.05 m on y and z.
+  const std::array<double, 4> distance_to_surface = {-1, -1, -1, -1};
+  const std::array<double, 4> distance_to_solid = {-1, -1, -1, -1};
+  const Vec3 centre = ComputeLiquidCoveredOpenCentre(
+      distance_to_surface.data(),
+      distance_to_solid.data(),
+      kCellWidth * kCellWidth,
+      Axis::kX
+  );
+  EXPECT_NEAR(centre.x, 0.0, 1e-12);
+  EXPECT_NEAR(centre.y, 0.05, 1e-12);
+  EXPECT_NEAR(centre.z, 0.05, 1e-12);
+}
+
+TEST(ComputeLiquidCoveredOpenCentre, WholePieceWetOpen_IsPieceCentre) {
+  const std::array<double, 4> distance_to_surface = {-1, -1, -1, -1};
+  const std::array<double, 4> distance_to_solid = {1, 1, 1, 1};
+  const Vec3 centre = ComputeLiquidCoveredOpenCentre(
+      distance_to_surface.data(),
+      distance_to_solid.data(),
+      kCellWidth * kCellWidth,
+      Axis::kY
+  );
+  EXPECT_NEAR(centre.x, 0.05, 1e-12);
+  EXPECT_NEAR(centre.y, 0.0, 1e-12);
+  EXPECT_NEAR(centre.z, 0.05, 1e-12);
+}
+
+TEST(ComputeLiquidCoveredOpenCentre, LiquidOnTheLowHalf_IsCentreOfThatHalf) {
+  // A Z piece (in-plane axes x and y), liquid where x < 0.04 m: the part is 0.04 by 0.1 m, centred at x = 0.02 m.
+  const std::array<double, 4> distance_to_surface = {-0.04, 0.06, -0.04, 0.06};
+  const std::array<double, 4> distance_to_solid = {1, 1, 1, 1};
+  const Vec3 centre = ComputeLiquidCoveredOpenCentre(
+      distance_to_surface.data(),
+      distance_to_solid.data(),
+      kCellWidth * kCellWidth,
+      Axis::kZ
+  );
+  EXPECT_NEAR(centre.x, 0.02, 1e-12);
+  EXPECT_NEAR(centre.y, 0.05, 1e-12);
+  EXPECT_NEAR(centre.z, 0.0, 1e-12);
 }
 
 }  // namespace

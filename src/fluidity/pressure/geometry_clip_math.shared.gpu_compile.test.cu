@@ -28,6 +28,11 @@ ComputeWithEverySharedGeometryFunction(const CellGeometry* cells, const FacePiec
   const double cell_distance_to_solid[8] = {1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0};
   const CellVolumes volumes = ComputeCellVolumes(cell_distance_to_surface, cell_distance_to_solid, 1.0);
   const PressureError split_error = CheckCellSplitBySolid(cell_distance_to_surface, cell_distance_to_solid);
+  double eighth_volume[8];
+  ComputeCellEighthVolumes(cell_distance_to_surface, cell_distance_to_solid, 1.0, eighth_volume);
+  const CoveredPart covered_solid = ComputeLiquidCoveredSolid(cell_distance_to_surface, cell_distance_to_solid, 1.0);
+  const Vec3 open_centre = ComputeLiquidCoveredOpenCentre(distance_to_surface, distance_to_solid, 1.0, Axis::kZ);
+  output[1] = eighth_volume[0] + covered_solid.area + covered_solid.centre_offset.x + open_centre.x;
   output[0] = corner_area[0] + areas.open_area + areas.air_open_area + liquid_share.share
       + ComputeOpenFraction(pieces[0], 1.0) + volumes.filled_volume + volumes.air_volume + volumes.open_volume
       + static_cast<double>(split_error);

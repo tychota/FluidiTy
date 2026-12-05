@@ -56,6 +56,7 @@ listed; they arrive with the module that settles them (`docs/design/programme.md
 | `open_area` | m2. Area of a face not blocked by solid. | aperture |
 | `open_fraction` | No unit, 0 to 1. The open area as a fraction of the face area. | aperture |
 | `liquid_covered_area` | m2. Area of a solid face that liquid touches. | wetted |
+| `liquid_covered` | The part of a solid surface or of an open face piece that has liquid on it: `liquid_covered_solid_centre`, `liquid_covered_area`, `liquid_covered_open_centre` (`ComputeLiquidCoveredSolid`, `ComputeLiquidCoveredOpenCentre`). | wetted |
 | `cell_eighth` | One of the 8 sub-boxes of a cell, numbered `x + 2 y + 4 z`, 0..7, where each of x, y and z is 0 for the low half and 1 for the high half (`ComputeSmallCell`, `ComputeCellEighth`). | octant |
 | `distance_to_surface` | m. Distance to the liquid surface, negative inside the liquid. | signed distance |
 | `sample_weight` | Weight of one sample point in a sum that approximates an integral. | quadrature weight |
