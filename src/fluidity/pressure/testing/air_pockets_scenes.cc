@@ -129,24 +129,29 @@ std::unique_ptr<AirScene> BuildAirScene(grid::CellCoord cell_count, std::size_t 
   if (!test_grid.has_value()) {
     return nullptr;
   }
-  const std::uint32_t block_count = test_grid->grid.counts().cell_blocks;
+  return BuildAirSceneOnGrid(std::move(*test_grid), cell_count, pocket_storage_size);
+}
+
+std::unique_ptr<AirScene>
+BuildAirSceneOnGrid(grid::TestGrid test_grid, grid::CellCoord cell_count, std::size_t pocket_storage_size) {
+  const std::uint32_t block_count = test_grid.grid.counts().cell_blocks;
   std::expected<RunMemory, BufferError> block = BuildRunMemory(RunOn::kCpu, ComputeSceneBytes(block_count));
   if (!block.has_value()) {
     return nullptr;
   }
   auto run_memory = std::make_unique<RunMemory>(std::move(*block));
-  auto snapshot = BuildEmptySnapshot(test_grid->grid, kAirStepDuration, kAirStepTry);
-  auto sky = grid::BuildFaceValues<std::uint8_t>(test_grid->grid, *run_memory);
-  auto gas = grid::BuildCellValues<std::uint8_t>(test_grid->grid, *run_memory);
-  auto first = grid::BuildCellValues<std::uint32_t>(test_grid->grid, *run_memory);
-  auto second = grid::BuildCellValues<std::uint32_t>(test_grid->grid, *run_memory);
+  auto snapshot = BuildEmptySnapshot(test_grid.grid, kAirStepDuration, kAirStepTry);
+  auto sky = grid::BuildFaceValues<std::uint8_t>(test_grid.grid, *run_memory);
+  auto gas = grid::BuildCellValues<std::uint8_t>(test_grid.grid, *run_memory);
+  auto first = grid::BuildCellValues<std::uint32_t>(test_grid.grid, *run_memory);
+  auto second = grid::BuildCellValues<std::uint32_t>(test_grid.grid, *run_memory);
   auto held = BuildHeldPressureBuffers(BuildSizesForBlocks(block_count, pocket_storage_size), RunOn::kCpu);
   if (!snapshot.has_value() || !sky.has_value() || !gas.has_value() || !first.has_value() || !second.has_value()
       || !held.has_value()) {
     return nullptr;
   }
   auto scene = std::make_unique<AirScene>(AirScene{
-      .test_grid = std::move(*test_grid),
+      .test_grid = std::move(test_grid),
       .run_memory = std::move(run_memory),
       .snapshot_arrays = std::move(*snapshot),
       .grid_edge_is_open_to_sky = std::move(*sky),

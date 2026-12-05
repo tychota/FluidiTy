@@ -14,14 +14,19 @@
 //   proportion to the volume each part took over from it, and the larger part keeps the blob_id. The gas that left
 //   through a vent, went into a pocket too small to carry a pressure, or found no pocket is added up in a BlobHistory.
 //   Gas that now touches an unknown frontier cannot be followed: that is an error.
-//   Example: a pocket that holds its gas at 101325 Pa in 8 cells of air and is squeezed to 6 cells of the same size has
-//   the pressure 101325 (8 / 6)^1.4 Pa. When a tracked pocket with the gas amount G splits into a part of 5 cells and a
-//   part of 1 cell, all inside it, the part of 5 cells keeps the blob_id and gets 5 G / 6; the part of 1 cell gets G /
-//   6 and a new blob_id if it is resolved, and if it is too small that G / 6 is added to BlobHistory::too_small.
+//   Example: a tracked pocket of 150 cells of air splits into a part of 75 cells and a part of 50 cells, all inside
+//   it. With min_radius_in_cells = 2 (the default) both parts are resolved. The gas amount G is shared in proportion to
+//   the overlaps: 0.6 G goes to the part of 75 cells, which keeps the blob_id, and 0.4 G to the part of 50 cells, which
+//   gets a new blob_id. At atmosphere pressure the shares fill 90 and 60 cell volumes, 1.2 times the 75 and 50 cell
+//   volumes of air that each part holds, so each part has the pressure 101325 x 1.2^1.4 Pa. A part of 5 cells would
+//   have an equivalent radius of 1.06 cell widths, below 2, so it would not be resolved: it would get no blob_id and
+//   its share would be added to BlobHistory::too_small.
 //
 // Words:
-//   air cell          an active cell whose centre is in air (CellContent::kAir) and that holds no tracked gas
+//   air cell          an active cell with air_volume above 0, whatever holds its centre, that holds no tracked gas: a
+//                     liquid surface cell with air in it is an air cell
 //   opening           a face piece with air_open_area above 0 beside an air cell; it joins two air cells or leads out
+//   air pocket        a body of air cells joined by openings; its air_volume is the sum of air_volume over its cells
 //   vented            a pocket with an opening to the atmosphere (kVented)
 //   enclosed          a pocket whose openings all lead to air cells of the same pocket or to tracked gas (kEnclosed)
 //   unknown frontier  an opening out of the grid through an edge that is not marked as open to the sky
@@ -138,12 +143,15 @@ struct AirPocketInputs {
 // Finds the air pockets of one try, their classes, volumes and pressures, and the history of last step's tracked gas.
 //
 // Method: steps 9 to 12 of the design.
-//   1 Joins: an air cell is an active cell of CellContent::kAir that holds no tracked gas. Two air cells are joined
-//     when a face piece of kind kBetweenCells between them has air_open_area above 0. Labels start as each air cell's
-//     own cell place and are lowered by ApplySmallestLabel over the joined pairs and ApplyPointerJump, pass after pass,
-//     until a pass changes nothing: each pocket's label is its smallest cell place, whatever the order of the passes.
-//     On the GPU one thread runs each face piece and each cell of a pass, and a device flag that any thread sets
-//     when it lowers a label says whether the pass changed anything; the CPU reads it after each pass.
+//   1 Joins: an air cell is an active cell whose air_volume is above 0 (or not finite, which step 3 then reports),
+//     whatever its CellContent, that holds no tracked gas: the air in a liquid surface cell joins the pocket its open
+//     air pieces reach, so a thin channel of air under half a cell wide joins the pockets at its ends, and the pocket
+//     volume moves by the cell's air, not by a whole cell, when the cell's centre crosses the surface. Two air cells
+//     are joined when a face piece of kind kBetweenCells between them has air_open_area above 0. Labels start as each
+//     air cell's own cell place and are lowered by ApplySmallestLabel over the joined pairs and ApplyPointerJump, pass
+//     after pass, until a pass changes nothing: each pocket's label is its smallest cell place, whatever the order of
+//     the passes. On the GPU one thread runs each face piece and each cell of a pass, and a device flag that any thread
+//     sets when it lowers a label says whether the pass changed anything; the CPU reads it after each pass.
 //   2 Classes: a face piece of kind kGridEdgeLow or kGridEdgeHigh whose one cell is an air cell and whose
 //     air_open_area is above 0 is an opening out of the grid: to the atmosphere when grid_edge_is_open_to_sky is 1 at
 //     the piece, else to an unknown frontier. A pocket is kVented if it has one of the first, else kUnknownFrontier if
@@ -159,7 +167,7 @@ struct AirPocketInputs {
 //     blob_id is tracked: its gas amount ComputeGasAmount(rest_volume, rest_pressure, heat_ratio) is shared out among
 //     the new pockets it overlaps in proportion to the overlaps. A share that reaches a vented pocket is added to
 //     history.vented, one that reaches a pocket that is not resolved to history.too_small, and the gas of an old
-//     pocket that overlaps no new pocket (or only with volume 0) to history.unmatched. A share that reaches an enclosed
+//     pocket that overlaps no new pocket to history.unmatched. A share that reaches an enclosed
 //     resolved pocket is added to its gas, stored at atmosphere_pressure: rest_pressure = atmosphere_pressure and
 //     rest_volume = the sum of the shares / atmosphere_pressure^(1 / heat_ratio). The shares of one pocket add in
 //     ascending old pocket, then ascending new pocket. Both processors list the overlaps with a stable order on the key
@@ -176,7 +184,7 @@ struct AirPocketInputs {
 //     pressure, +infinity when there is none.
 // Units: m3, Pa (absolute unless named above atmosphere), s, kg/m3; gas amounts in m3 * Pa^(1/heat_ratio).
 // Order: pockets by first_cell_index; each cell's pocket_of_cell is its index in that order, kNoAirPocket for a cell
-//   that is not an air cell (liquid, solid, gas, tracked gas, or a place that holds no active cell).
+//   that is not an air cell (no air in it, tracked gas, or a place that holds no active cell).
 // Example: a box of 8 x 8 x 8 cells of 0.05 m, liquid everywhere except the cube of 3 x 3 x 3 cells of air at cells
 //   2..4: one pocket of air_volume 27 x 0.05^3 m3, class kEnclosed, first_cell_index the place of cell (2, 2, 2); its
 //   radius is 0.093 m, below 2 cell widths of 0.1 m, so it is not resolved and sits at the atmosphere pressure.
@@ -206,8 +214,9 @@ struct AirPocketInputs {
 //                           the first cell of that pocket, magnitude the overlap volume in m3
 //        kStepTooLongForAirPocket  geometry.step_duration is above step_limit; cell_index is the first cell of the
 //                           pocket with the smallest limit, magnitude the step duration, limit the step limit
-//        kNotFinite         a pocket's air_volume, gas amount, overlap or pressure is not finite or not above 0 where
-//                           it must be; cell_index is the first cell of the pocket
+//        kNotFinite         a pocket's air_volume, a tracked pocket's gas amount, or the total of its overlaps is not
+//                           finite, or an enclosed resolved pocket's pressure is not finite and above 0; cell_index is
+//                           the first cell of the pocket
 //        kRunOnCallFailed   the grid, the buffers and the arrays are not on one processor, that processor cannot run
 //                           (CheckCallIsOnOneProcessor), or a GPU call failed
 //        kOutOfMemory       the GPU half could not allocate its state; magnitude is the bytes asked

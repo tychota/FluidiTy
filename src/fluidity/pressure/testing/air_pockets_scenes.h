@@ -20,11 +20,11 @@
 //   scene  the grid, the arrays and the buffers of one case on one processor
 //   twin   the GPU copy of a CPU scene
 // Owns:    kAirCellWidth, kAirCellVolume, kAirAtmosphere, kAirHeatRatio, kAirLightestDensity, kAirStepDuration,
-//          kAirStepTry, CellBox, AirCells, TryCopies, AirScene, BuildAirScene, ToCellPlace, WriteGeometry,
-//          ApplySkyMarkOnTop, ApplyTrackedGas, BuildInputs, BuildOutputs, FindInScene, BuildAirPocketCall,
-//          AirStepSpec, AirCase, BuildAirCases, BuildFailingAirCases, BuildAirCaseScene, ApplyStep, ToCopiesOfStep,
-//          AirGpuScene, BuildAirGpuScene, ApplySceneToGpuScene, FindInGpuScene, ToFieldWords (AirPocket),
-//          WritePocketOfCell, ReadPocketOfCells
+//          kAirStepTry, CellBox, AirCells, TryCopies, AirScene, BuildAirScene, BuildAirSceneOnGrid, ToCellPlace,
+//          WriteGeometry, ApplySkyMarkOnTop, ApplyTrackedGas, BuildInputs, BuildOutputs, FindInScene,
+//          BuildAirPocketCall, AirStepSpec, AirCase, BuildAirCases, BuildFailingAirCases, BuildAirCaseScene, ApplyStep,
+//          ToCopiesOfStep, AirGpuScene, BuildAirGpuScene, ApplySceneToGpuScene, FindInGpuScene, ToFieldWords
+//          (AirPocket), WritePocketOfCell, ReadPocketOfCells
 // Uses:    CPU-only guard (base/cpu_only.h), RunOn, TestGrid, SnapshotArrays, PressureBuffersHeld
 //          (pressure/testing/pressure_scenes.h), AirPocketInputs, AirPocketArrays, AirPockets, AirPocket
 //          (pressure/air_pockets.h), AirPocketCall (pressure/air_pockets_steps.h), GeometrySnapshot
@@ -111,6 +111,11 @@ struct AirScene {
 // failed (the test fails).
 std::unique_ptr<AirScene>
 BuildAirScene(grid::CellCoord cell_count = {.x = 8, .y = 8, .z = 8}, std::size_t pocket_storage_size = 8);
+
+// Builds a scene as BuildAirScene does, on a CPU grid the caller built (for instance of two size levels), with
+// `cell_count` as the scene's cell_count field. Null when a builder failed (the test fails).
+std::unique_ptr<AirScene>
+BuildAirSceneOnGrid(grid::TestGrid test_grid, grid::CellCoord cell_count, std::size_t pocket_storage_size = 8);
 
 // The place of the cell at `coord`.
 std::uint32_t ToCellPlace(const AirScene& scene, grid::CellCoord coord);

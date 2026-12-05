@@ -20,7 +20,7 @@
 //   over the three values would give 1.0.
 //
 // Words:
-//   air cell        an active cell whose centre is in air and that holds no tracked gas
+//   air cell        an active cell with air_volume above 0, whatever holds its centre, that holds no tracked gas
 //   label           the smallest cell place of the pocket once the passes end (pressure/label_propagation.h)
 //   class rank      0 for enclosed, 1 for an unknown frontier, 2 for vented: a pocket takes the largest rank offered
 //   run             the entries of a sorted list that share one key (and, for volumes, one cell block)
@@ -99,7 +99,7 @@ inline constexpr std::uint32_t kNoEntry = 0xFFFFFFFFU;
 // Everything the per-item steps of the passes read, valid on the processor the steps run on.
 struct AirPocketCall {
   grid::GridTables tables{};
-  const CellGeometry* cells = nullptr;  // By cell place. Read: content and air_volume.
+  const CellGeometry* cells = nullptr;  // By cell place. Read: air_volume.
   const FacePieceGeometry* face_pieces = nullptr;  // By face place. Read: air_open_area.
   // 1 for a grid-edge face piece whose opening leads to the atmosphere, 0 for one that leads to an unknown frontier.
   const std::uint8_t* grid_edge_is_open_to_sky = nullptr;
@@ -108,13 +108,15 @@ struct AirPocketCall {
   std::uint32_t face_place_count = 0;
 };
 
-// Says whether a cell place is an air cell: an active cell whose centre is in air (CellContent::kAir) and that holds no
-// tracked gas.
+// Says whether a cell place is an air cell: an active cell with air in it (air_volume above 0, whatever holds the
+// cell's centre: a liquid surface cell with air in it counts) that holds no tracked gas. An air_volume that is not
+// finite counts too, so that the volume of its pocket reports it (kNotFinite).
 FLUIDITY_CPU_AND_GPU inline bool ComputeIsAirCell(const AirPocketCall& call, std::uint32_t cell_place) {
   const bool is_active = call.tables.cell_states[cell_place] == grid::CellState::kActive;
-  const bool is_centre_in_air = call.cells[cell_place].content == CellContent::kAir;
+  const double air_volume = call.cells[cell_place].air_volume;
+  const bool has_air = air_volume > 0.0 || !math::IsFinite(air_volume);
   const bool is_free_of_gas = call.holds_tracked_gas == nullptr || call.holds_tracked_gas[cell_place] == 0;
-  return is_active && is_centre_in_air && is_free_of_gas;
+  return is_active && has_air && is_free_of_gas;
 }
 
 // Where the air of one face piece leads.

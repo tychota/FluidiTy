@@ -267,6 +267,9 @@ AirPocketLaw BuildLaw(const AirPocketInputs& inputs) {
 // kNoAirPocket, then lowers the labels over the joined pairs and by pointer jumping, pass after pass, until a pass
 // changes nothing. Each pass lowers a label to the smallest label within one more joined pair, so a grid of n cells is
 // settled after n passes and the pass that sees no change is the next: more than n + 2 passes contradicts the steps.
+// Cost: a pass visits every face piece, so a pocket whose cells lie against the order of the face pieces can take about
+// one pass per cell, O(cells x face pieces) in the worst case. That is fine for this reference half of the CPU; note it
+// before a large run is put on the CPU.
 std::expected<void, PressureFailure> ApplyLabelPassesOnCpu(const AirPocketCall& call, std::uint32_t* labels) {
   for (std::uint32_t cell_place = 0; cell_place < call.cell_place_count; ++cell_place) {
     WriteStartLabelAt(call, cell_place, labels);
