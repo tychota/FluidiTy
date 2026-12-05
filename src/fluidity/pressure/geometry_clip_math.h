@@ -687,7 +687,8 @@ struct CoveredPart {
 // tetrahedra of ToTetrahedronCorner, kept where the surface distance is below 0. Its area is the sum of the polygon
 // areas and its centre is their area-weighted centroid. A tetrahedron with all four solid distances on one side of 0
 // (open is above 0, as everywhere in this header) holds none of the surface; one with all four at 0 holds none either,
-// since it has no open side. A cell face lying exactly on the solid surface is therefore not counted.
+// since it has no open side. A cell face lying exactly on the solid surface is counted once, by the cell on its
+// open side.
 // distance_to_surface: m at the 8 corners, negative inside the liquid. distance_to_solid: m at the 8 corners, negative
 // inside a solid. Both in grid::FindCornerPlaces order. cell_width: m, the cell's edge.
 FLUIDITY_CPU_AND_GPU inline CoveredPart

@@ -293,6 +293,25 @@ TEST(ComputeCellEighthVolumes, FlatSurfaceAtThreeQuarters_IsExact) {
   }
 }
 
+TEST(ComputeCellEighthVolumes, FlatSurfaceAcrossXThenY_FillsTheLowEighthsOfThatAxis) {
+  // The surface is x = 0.075 m, then y = 0.075 m, liquid on the low side: the eighths with the low bit of the cut axis
+  // are full (0.05^3 m3) and the ones with the high bit hold 0.025 m of width, which pins bits 0 and 1.
+  const std::array<double, 8> distance_to_solid = {1, 1, 1, 1, 1, 1, 1, 1};
+  for (int cut_axis = 0; cut_axis < 2; ++cut_axis) {
+    std::array<double, 8> distance_to_surface{};
+    for (int corner = 0; corner < 8; ++corner) {
+      distance_to_surface[static_cast<std::size_t>(corner)] =
+          clip_detail::ComputeCornerBit(corner, cut_axis) * kCellWidth - 0.075;
+    }
+    std::array<double, 8> eighth_volume{};
+    ComputeCellEighthVolumes(distance_to_surface.data(), distance_to_solid.data(), kCellWidth, eighth_volume.data());
+    for (int eighth = 0; eighth < 8; ++eighth) {
+      const double expected_volume = clip_detail::ComputeCornerBit(eighth, cut_axis) == 0 ? 1.25e-4 : 6.25e-5;
+      EXPECT_NEAR(eighth_volume[static_cast<std::size_t>(eighth)], expected_volume, 1e-12);
+    }
+  }
+}
+
 TEST(ComputeLiquidCoveredSolid, FlatFloorUnderLiquid_CentreAndAreaExact) {
   // The floor is z = 0.02 m and the surface z = 0.07 m: liquid lies on the whole floor of the cell.
   const std::array<double, 8> distance_to_surface = BuildHeightDistances(0.07);
