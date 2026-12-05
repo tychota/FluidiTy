@@ -1,0 +1,37 @@
+docs/method-paper/fluidity-method.typ
+  s_692660330c23af::t_1272275aa972d4 4896
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_9a0b93b43884c6 114-118
+src/fluidity/pressure/open_sea.h
+  s_692660330c23af::t_de74cdb6f084bf 136-137
+src/fluidity/pressure/open_sea_math.h
+  s_692660330c23af::t_fea58901846ce7 76,105,127
+src/fluidity/pressure/open_sea_relaxation_gpu.h
+  s_692660330c23af::t_e499155bd2abbe 29,51-52,65
+src/fluidity/pressure/open_sea_relaxation_steps.h
+  s_692660330c23af::t_29d575736b1e98 14-18,106
+src/fluidity/pressure/open_sea_relaxation_steps.shared.gpu_compile.test.cu
+  s_692660330c23af::t_191ab9ba590fbb 1-35
+src/fluidity/pressure/testing/open_sea_relaxation_scenes.h
+  s_692660330c23af::t_84237e8de64d01 89
+tests/pressure/open_sea_relaxation_on_gpu.test.cc
+  s_692660330c23af::t_7a59a31154b1d8 4-10,74-77,84
+tests/pressure/open_sea_relaxation_steps_in_every_thread_order.test.cc
+  s_692660330c23af::t_4c723f3f98f296 19-21,85-90,92-94,105,122-124,220-239
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f377ca81eb9d0d2e4f29e5748fa7b0b856fe8ee0",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
