@@ -1,0 +1,29 @@
+docs/glossary.md
+  s_692660330c23af::t_f12391476e71b0 59
+src/fluidity/pressure/geometry_clip_math.h
+  s_692660330c23af::t_42df8751945a09 24-26,34,36-37,511-796
+src/fluidity/pressure/geometry_clip_math.shared.gpu_compile.test.cu
+  s_692660330c23af::t_856eac768dc4d4 31-35
+src/fluidity/pressure/geometry_clip_math.test.cc
+  s_692660330c23af::t_1ffaf123d55bc3 11-12,266-367
+tests/pressure/CMakeLists.txt
+  s_692660330c23af::t_f82dd1f11a7c7b 14-25
+tests/pressure/cell_eighths_on_random_fields.test.cc
+  s_692660330c23af::t_d8ec2160df7959 1-66
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "7559fd558489e5f6fe19c0cd28e58bfe96a35ffe",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
