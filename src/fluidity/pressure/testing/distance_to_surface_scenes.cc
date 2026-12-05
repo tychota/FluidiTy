@@ -103,6 +103,13 @@ std::expected<grid::TestGrid, grid::GridFailure> BuildSmallGrid(RunOn run_on, co
   if (distance_case.grid_kind == DistanceGridKind::kBox) {
     return BuildBoxGrid(run_on, {}, distance_case.box_cell_width, {.x = 8, .y = 8, .z = 8});
   }
+  if (distance_case.grid_kind == DistanceGridKind::kSplitBesideParticles) {
+    const contact::DomainBox split_cell = {
+        .low_corner = {.x = 0.0, .y = 0.0, .z = 0.4},
+        .high_corner = {.x = 0.1, .y = 0.1, .z = 0.5},
+    };
+    return BuildTwoLevelGrid(run_on, {}, 0.05, {.x = 1, .y = 1, .z = 8}, split_cell);
+  }
   const contact::DomainBox split_box = {
       .low_corner = {.x = -0.2, .y = -0.2, .z = -0.2},
       .high_corner = {.x = 0.2, .y = 0.2, .z = 0.2},
@@ -213,6 +220,16 @@ std::vector<DistanceCase> BuildDistanceCases() {
   ));
   cases.push_back(BuildRandomCase("RandomGridAllLiquids", 0, kAllLiquidMaterials));
   cases.push_back(BuildRandomCase("RandomGridOneMaterial", 1, 0));
+  DistanceCase split_beside_particles = BuildSmallCase(
+      "SplitCellBesideParticlesOfAnotherRootBlock",
+      DistanceGridKind::kSplitBesideParticles,
+      0.4,
+      {1, 1},
+      kAllLiquidMaterials,
+      kWaterSurfaceTension
+  );
+  split_beside_particles.liquid_cells_at_least = 4;
+  cases.push_back(std::move(split_beside_particles));
   return cases;
 }
 

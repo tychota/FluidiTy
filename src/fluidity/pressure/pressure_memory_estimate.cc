@@ -10,6 +10,7 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/pressure/distance_to_surface_steps.h"
 #include "fluidity/pressure/free_solid_guide_math.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
@@ -131,6 +132,11 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
       BuildCountedEntry("pressure: cell geometry", kCell, kElementBytes<CellGeometry>),
       BuildCountedEntry("pressure: centre distance", kCell, kDoubleBytes),
       BuildCountedEntry("pressure: distances at curvature points", kCell, kElementBytes<DistancesAtCurvaturePoints>),
+      // The curvature cells of the distance to the surface, on either processor: the destination of each cell place,
+      // the cell places listed by destination, and the start of each destination group.
+      BuildCountedEntry("pressure: curvature cell destinations", kCell, kIndexBytes),
+      BuildCountedEntry("pressure: curvature cell order", kCell, kIndexBytes),
+      BuildGivenEntry("pressure: curvature group starts", kCurvatureDestinationCount + 1, kIndexBytes),
       BuildCountedEntry("pressure: face piece geometry", kFace, kElementBytes<FacePieceGeometry>),
   };
 

@@ -66,6 +66,9 @@ std::vector<std::uint64_t> BuildArrayBytes(const PressureArrays& arrays, bool ha
       ComputeBufferByteCount(arrays.cell_geometry),
       ComputeBufferByteCount(arrays.centre_distance),
       ComputeBufferByteCount(arrays.curvature_point_distances),
+      ComputeBufferByteCount(arrays.curvature_cell_destinations),
+      ComputeBufferByteCount(arrays.curvature_cell_order),
+      ComputeBufferByteCount(arrays.curvature_group_starts),
       ComputeBufferByteCount(arrays.face_piece_geometry),
   };
   if (has_viscous_ingredient) {
@@ -154,6 +157,9 @@ void CheckGeometryAndEquationCounts(const PressureArrays& arrays, bool has_visco
       BuildCountCheck("one-material centre distance copies", arrays.one_material_centre_distances.size(), 2),
       BuildCountCheck("last one-material centre distance", arrays.one_material_centre_distances[1].size(), 640),
       BuildCountCheck("cell geometry", arrays.cell_geometry.size(), 640),
+      BuildCountCheck("curvature cell destinations", arrays.curvature_cell_destinations.size(), 640),
+      BuildCountCheck("curvature cell order", arrays.curvature_cell_order.size(), 640),
+      BuildCountCheck("curvature group starts", arrays.curvature_group_starts.size(), 3),
       BuildCountCheck("face piece geometry", arrays.face_piece_geometry.size(), 2400),
       BuildCountCheck("cell eighths", arrays.cell_eighths.size(), has_viscous_ingredient ? 640U : 0U),
       BuildCountCheck("face piece centres", arrays.face_piece_centres.size(), has_viscous_ingredient ? 2400U : 0U),

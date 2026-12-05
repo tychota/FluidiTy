@@ -73,10 +73,15 @@ struct PressureArrays {
   std::vector<Buffer<double>> one_material_corner_distances;  // m, one per corner place in each copy.
   std::vector<Buffer<double>> one_material_centre_distances;  // m, one per cell place in each copy.
 
-  // Entry group 2: the clipped geometry.
+  // Entry group 2: the clipped geometry and the curvature cell lists.
   Buffer<CellGeometry> cell_geometry;  // One per cell place.
   Buffer<double> centre_distance;  // m, one per cell place.
   Buffer<DistancesAtCurvaturePoints> curvature_point_distances;  // One per cell place.
+  // The curvature cells of the distance to the surface (distance_to_surface_steps.h): the destination of each cell
+  // place, the cell places listed by destination, and the start of each destination group.
+  Buffer<std::uint32_t> curvature_cell_destinations;  // One per cell place.
+  Buffer<std::uint32_t> curvature_cell_order;  // One per cell place.
+  Buffer<std::uint32_t> curvature_group_starts;  // kCurvatureDestinationCount + 1.
   Buffer<FacePieceGeometry> face_piece_geometry;  // One per face place.
 
   // Entry group 3: only with has_viscous_ingredient, else empty.

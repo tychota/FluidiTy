@@ -65,6 +65,11 @@ enum class DistanceGridKind : std::uint8_t {
   // BuildTwoLevelGrid: big cells of 0.2 m, 4 x 4 x 4 of them from {-0.4, -0.4, -0.4} m, the 8 with centres at -0.1 and
   // 0.1 m on each axis split into cells of 0.1 m.
   kTwoSizeLevels,
+  // BuildTwoLevelGrid: a column of 1 x 1 x 8 big cells of 0.1 m from the origin, in two root blocks (cells 0 to 3
+  // and 4 to 7 in z). The big cell 4, z in [0.4, 0.5) m, is split into cells of 0.05 m. With z_limit 0.4 m only the
+  // big cells 0 to 3 hold particles, so the nearest particles of the small cells are in the other root block: the
+  // case of ParticleBeyondTheDesignNeighbourhood_IsStillFound.
+  kSplitBesideParticles,
   kRandom,  // One of the random grids of four size levels (grid::FindRandomGridsWithCheckers), by random_grid_index.
 };
 
@@ -79,10 +84,14 @@ struct DistanceCase {
   std::uint32_t material_index = kAllLiquidMaterials;  // The field asked for.
   double surface_tension_max = 0;  // N/m.
   double particle_radius_in_cell_widths = 0.5;
+  // The fewest cells with a negative centre distance, and the fewest curvature records with surface tension, that a
+  // test of the case expects: a scene in which nothing is written would match a GPU half that writes nothing.
+  std::size_t liquid_cells_at_least = 9;
 };
 
 // The cases of the tests: a box with every liquid counted and with one material, a box with no counted material, two
-// size levels with and without surface tension, and two random grids of four size levels, one for each field.
+// size levels with and without surface tension, two random grids of four size levels, one for each field, and a
+// split cell beside the particles of another root block.
 std::vector<DistanceCase> BuildDistanceCases();
 
 // A case built on one processor. Held through a pointer, since the grid, the particles and the buffers point into each

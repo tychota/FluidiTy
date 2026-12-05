@@ -220,6 +220,9 @@ TEST(BuildPressureMemoryEstimate, EntryList_IsTheHandCountedListInOrder) {
       BuildExpectedEntry("pressure: cell geometry", 640U * 48U),
       BuildExpectedEntry("pressure: centre distance", 640U * 8U),
       BuildExpectedEntry("pressure: distances at curvature points", 640U * 152U),
+      BuildExpectedEntry("pressure: curvature cell destinations", 640U * 4U),
+      BuildExpectedEntry("pressure: curvature cell order", 640U * 4U),
+      BuildExpectedEntry("pressure: curvature group starts", 3U * 4U),
       BuildExpectedEntry("pressure: face piece geometry", 2400U * 48U),
   };
   const std::vector<ExpectedEntry> viscous_entries = {

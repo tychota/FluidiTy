@@ -454,56 +454,56 @@ std::expected<std::uint32_t, PressureFailure> ReadGpuValue(const Buffer<std::uin
 // range, the grouping by destination lists the curvature cells first in ascending place, and one thread for each
 // point of each curvature cell writes the record. Returns how many records it wrote. A cell whose choice failed is not
 // a curvature cell here, so its points are not computed, as on the CPU, which stops at the choice; its key is in the
-// status record, and so is the key of any failing point.
-std::expected<std::size_t, PressureFailure> ApplyCurvaturePassOnGpu(
-    const DistanceToSurfaceCall& call,
-    GpuCallMemory& memory,
-    Buffer<DistancesAtCurvaturePoints>& records,
-    OrderBuffers& order_buffers
-) {
+// status record, and so is the key of any failing point. The lists of the grouping and the order buffers are
+// arrays' own; kInternalFault when they are too small or missing.
+std::expected<std::size_t, PressureFailure>
+ApplyCurvaturePassOnGpu(const DistanceToSurfaceCall& call, GpuCallMemory& memory, PressureArrays& arrays) {
+  Buffer<DistancesAtCurvaturePoints>& records = arrays.curvature_point_distances;
   const std::size_t cell_count =
       std::size_t{call.blocks.block_count} * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
   if (cell_count == 0) {
     return std::size_t{0};
   }
-  auto destination = BuildBuffer<std::uint32_t>(RunOn::kGpu, cell_count);
-  auto first_of_group = BuildBuffer<std::uint32_t>(RunOn::kGpu, kCurvatureDestinationCount + 1);
-  auto cell_in_range_of_record = BuildBuffer<std::uint32_t>(RunOn::kGpu, cell_count);
+  // The lists are the pressure buffers' own; the range uses their first cell_count entries.
+  if (!arrays.order_buffers.has_value()) {
+    return BuildFailure(PressureError::kInternalFault);
+  }
+  const bool lists_hold_the_range = arrays.curvature_cell_destinations.size() >= cell_count
+      && arrays.curvature_cell_order.size() >= cell_count
+      && arrays.curvature_group_starts.size() >= kCurvatureDestinationCount + 1;
+  if (!lists_hold_the_range) {
+    return BuildFailure(PressureError::kInternalFault);
+  }
+  Buffer<std::uint32_t>& destination = arrays.curvature_cell_destinations;
+  Buffer<std::uint32_t>& cell_in_range_of_record = arrays.curvature_cell_order;
+  Buffer<std::uint32_t>& first_of_group = arrays.curvature_group_starts;
   const std::uint64_t asked_bytes = cell_count * sizeof(std::uint32_t);
-  if (!destination.has_value()) {
-    return BuildBufferFailure(destination.error(), asked_bytes);
-  }
-  if (!first_of_group.has_value()) {
-    return BuildBufferFailure(first_of_group.error(), (kCurvatureDestinationCount + 1) * sizeof(std::uint32_t));
-  }
-  if (!cell_in_range_of_record.has_value()) {
-    return BuildBufferFailure(cell_in_range_of_record.error(), asked_bytes);
-  }
-  if (const RunOnCallStatus chosen = ChooseCurvatureCellsOnGpu(call, destination->data(), memory.state.data());
+  if (const RunOnCallStatus chosen = ChooseCurvatureCellsOnGpu(call, destination.data(), memory.state.data());
       chosen != RunOnCallStatus::kDone) {
     return std::unexpected(ToGpuFailure(chosen));
   }
   if (const std::expected<void, BufferError> grouped = BuildGroupsByDestination(
-          *destination,
+          destination,
           cell_count,
           kCurvatureDestinationCount,
-          *first_of_group,
-          *cell_in_range_of_record,
-          order_buffers
+          first_of_group,
+          cell_in_range_of_record,
+          *arrays.order_buffers
       );
       !grouped.has_value()) {
     return BuildBufferFailure(grouped.error(), asked_bytes);
   }
   // The curvature cells are destination 0, so the start of group 1 is their number.
-  const std::expected<std::uint32_t, PressureFailure> record_count = ReadGpuValue(*first_of_group, 1);
+  const std::expected<std::uint32_t, PressureFailure> record_count = ReadGpuValue(first_of_group, 1);
   if (!record_count.has_value()) {
     return std::unexpected(record_count.error());
   }
   if (*record_count > records.size()) {
     // No call gives this: the records hold one entry for each cell place of the grid. The cell is the first that
-    // finds no room, as on the CPU.
+    // finds no room. The failure is returned before the state's key is read, so if this could happen, a failed choice
+    // or point of an earlier cell, which the CPU reports first, would not be reported here.
     const std::expected<std::uint32_t, PressureFailure> cell_without_room =
-        ReadGpuValue(*cell_in_range_of_record, records.size());
+        ReadGpuValue(cell_in_range_of_record, records.size());
     if (!cell_without_room.has_value()) {
       return std::unexpected(cell_without_room.error());
     }
@@ -513,7 +513,7 @@ std::expected<std::size_t, PressureFailure> ApplyCurvaturePassOnGpu(
   }
   if (const RunOnCallStatus computed = ComputeCurvaturePointsOnGpu(
           call,
-          cell_in_range_of_record->data(),
+          cell_in_range_of_record.data(),
           *record_count,
           records.data(),
           memory.state.data()
@@ -527,12 +527,8 @@ std::expected<std::size_t, PressureFailure> ApplyCurvaturePassOnGpu(
 // For this file only: steps 6 to 8 on the GPU: the corner and centre passes, then the curvature cells, then the one
 // failure of the call, which is the smallest failure key offered by any pass, the CPU half's first failure. A failure
 // of pass 1 or 2 ends the call before pass 3, as it does on the CPU.
-std::expected<std::size_t, PressureFailure> ApplyPassesOnGpu(
-    const DistanceToSurfaceCall& call,
-    GpuCallMemory& memory,
-    Buffer<DistancesAtCurvaturePoints>& records,
-    OrderBuffers& order_buffers
-) {
+std::expected<std::size_t, PressureFailure>
+ApplyPassesOnGpu(const DistanceToSurfaceCall& call, GpuCallMemory& memory, PressureArrays& arrays) {
   const auto write_failure = [&](std::uint64_t failure_key) {
     return WriteDistanceFailureOnGpu(call, failure_key, memory.state.data());
   };
@@ -550,8 +546,7 @@ std::expected<std::size_t, PressureFailure> ApplyPassesOnGpu(
   if (call.curvature_rule == CurvatureRule::kNone) {
     return std::size_t{0};
   }
-  const std::expected<std::size_t, PressureFailure> written =
-      ApplyCurvaturePassOnGpu(call, memory, records, order_buffers);
+  const std::expected<std::size_t, PressureFailure> written = ApplyCurvaturePassOnGpu(call, memory, arrays);
   if (!written.has_value()) {
     return std::unexpected(written.error());
   }
@@ -620,7 +615,7 @@ std::expected<std::size_t, PressureFailure> ApplyPassesOnProcessor(
     if (!arrays.order_buffers.has_value()) {
       return BuildFailure(PressureError::kInternalFault);
     }
-    return ApplyPassesOnGpu(call, *gpu_memory, arrays.curvature_point_distances, *arrays.order_buffers);
+    return ApplyPassesOnGpu(call, *gpu_memory, arrays);
   }
   return ApplyPassesOnCpu(call, call.curvature_rule, arrays.curvature_point_distances);
 }

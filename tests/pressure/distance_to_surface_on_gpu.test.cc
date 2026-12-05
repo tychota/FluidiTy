@@ -22,12 +22,17 @@
 #include <utility>
 #include <vector>
 
+#include "fluidity/base/buffer.h"
+#include "fluidity/base/buffer_bytes.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/run_on_call.h"
 #include "fluidity/base/testing/base_support.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/particles/particle_fields.h"
+#include "fluidity/particles/particles_try.h"
 #include "fluidity/pressure/distance_to_surface_gpu.h"
 #include "fluidity/pressure/liquid_surface.h"
+#include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/testing/distance_to_surface_scenes.h"
@@ -117,10 +122,10 @@ TEST(ComputeDistanceToSurface, OnGpu_MatchesCpu) {
           std::count_if(cpu.fields->at_centers.begin(), cpu.fields->at_centers.end(), [](double distance) {
             return distance < 0;
           });
-      EXPECT_GT(negative_count, 8) << distance_case.name;
+      EXPECT_GE(negative_count, static_cast<std::ptrdiff_t>(distance_case.liquid_cells_at_least)) << distance_case.name;
     }
     if (has_liquid && distance_case.surface_tension_max > 0) {
-      EXPECT_GT(cpu.fields->around_surface_cells.size(), 8U) << distance_case.name;
+      EXPECT_GE(cpu.fields->around_surface_cells.size(), distance_case.liquid_cells_at_least) << distance_case.name;
     }
     const std::vector<double> distances = ToDistanceArray(*gpu.fields);
     WriteResultDigest("ComputeDistanceToSurface on the GPU, " + distance_case.name, std::span<const double>(distances));
@@ -182,6 +187,53 @@ TEST(ComputeDistanceToSurface, OnGpuEveryItemNotFinite_ReportsTheCpuFailure) {
     ASSERT_FALSE(gpu.fields.has_value());
     EXPECT_EQ(ToFieldWords(gpu.fields.error()), ToFieldWords(cpu.fields.error()));
   }
+}
+
+// Sets the size level of particle `particle` of material 0 of `scene` to `size_level_value`, in the memory of the try
+// (GPU memory in a GPU scene), which the read form only promises not to change: the test makes an input a call cannot
+// be given otherwise.
+void ApplySizeLevelToParticle(DistanceScene& scene, std::size_t particle, std::uint8_t size_level_value) {
+  const auto fields = particles::BuildFieldsToRead(scene.eighths->particles_try, 0, scene.grid->all_blocks());
+  ASSERT_TRUE(fields.has_value());
+  ASSERT_GT(fields->particle_count, particle);
+  const std::expected<void, BufferError> written = WriteBufferBytes(
+      &size_level_value,
+      sizeof(size_level_value),
+      scene.run_on,
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast): see above.
+      const_cast<particles::ParticleSizeLevel*>(fields->size_level) + particle
+  );
+  ASSERT_TRUE(written.has_value());
+}
+
+// The size levels 16 and 20 are above the biggest size level of any grid. The check of every read particle comes
+// before any pass, so the GPU reports the CPU's failure, the first bad particle in particle order, and leaves the
+// geometry mark as it was.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ComputeDistanceToSurface, OnGpuTwoBadSizeLevels_ReportsTheCpuFailure) {
+  const std::vector<DistanceCase> cases = BuildDistanceCases();
+  ASSERT_FALSE(cases.empty());
+  const std::unique_ptr<DistanceScene> cpu_scene = BuildScene(RunOn::kCpu, cases.front());
+  const std::unique_ptr<DistanceScene> gpu_scene = BuildScene(RunOn::kGpu, cases.front());
+  ASSERT_NE(cpu_scene, nullptr);
+  ASSERT_NE(gpu_scene, nullptr);
+  const auto fields = particles::BuildFieldsToRead(cpu_scene->eighths->particles_try, 0, cpu_scene->grid->all_blocks());
+  ASSERT_TRUE(fields.has_value());
+  const std::size_t particle_count = fields->particle_count;
+  ASSERT_GT(particle_count, 10U);
+  for (DistanceScene* scene : {cpu_scene.get(), gpu_scene.get()}) {
+    ApplySizeLevelToParticle(*scene, particle_count / 3, 16);
+    ApplySizeLevelToParticle(*scene, (2 * particle_count) / 3, 20);
+    ToPressureArrays(*scene->held.buffers).geometry_step_try = 7;
+  }
+  const CallResult cpu = ApplyToScene(*cpu_scene, cpu_scene->grid->all_blocks());
+  const CallResult gpu = ApplyToScene(*gpu_scene, gpu_scene->grid->all_blocks());
+  ASSERT_FALSE(cpu.fields.has_value());
+  ASSERT_FALSE(gpu.fields.has_value());
+  EXPECT_EQ(cpu.fields.error().error, PressureError::kBadInput);
+  EXPECT_EQ(ToFieldWords(gpu.fields.error()), ToFieldWords(cpu.fields.error()));
+  EXPECT_EQ(ToPressureArrays(*cpu_scene->held.buffers).geometry_step_try, 7U);
+  EXPECT_EQ(ToPressureArrays(*gpu_scene->held.buffers).geometry_step_try, 7U);
 }
 
 TEST(ComputeDistanceToSurface, StackOfTheGpuFunctions_IsWrittenToTheNotes) {

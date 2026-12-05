@@ -271,6 +271,15 @@ std::expected<void, PressureFailure> BuildArrays(
     return walk.TakeBuffer("pressure: distances at curvature points", arrays.curvature_point_distances);
   });
   then([&] {
+    return walk.TakeBuffer("pressure: curvature cell destinations", arrays.curvature_cell_destinations);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: curvature cell order", arrays.curvature_cell_order);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: curvature group starts", arrays.curvature_group_starts);
+  });
+  then([&] {
     return walk.TakeBuffer("pressure: face piece geometry", arrays.face_piece_geometry);
   });
 

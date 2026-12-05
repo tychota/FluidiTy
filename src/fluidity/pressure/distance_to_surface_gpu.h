@@ -61,7 +61,7 @@ struct DistanceGpuState {
   PressureFailure failure;
 };
 
-// Bytes. The state of a call: the 16-byte status record and the 32-byte failure. The .cu file checks it.
+// Bytes. The state of a call: the 16-byte status record and the 32-byte failure. Checked below.
 inline constexpr std::uint64_t kDistanceToSurfaceGpuStateBytes = 48;
 static_assert(sizeof(DistanceGpuState) == kDistanceToSurfaceGpuStateBytes, "the header states the state's size");
 

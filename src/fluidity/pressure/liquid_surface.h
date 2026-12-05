@@ -126,8 +126,8 @@ struct SurfaceDistanceInputs {
 //   `buffers`, and the failure is the one with the smallest failure key. Both give the same distances to the bit,
 //   unless a value is NaN, and the same failure, since the smallest key is the CPU's first failure. On the GPU the
 //   passes after a failing pass 1 or 2 do not run, and the field written so far has unspecified values; the call
-//   allocates GPU memory of its own (the arrays of the read materials, the state, the cell lists of the grouping) and
-//   frees it before it returns.
+//   allocates GPU memory of its own for the arrays of the read materials and the one-entry state, and
+//   frees it before it returns; the cell lists of the grouping are arrays of `buffers`.
 // Checks, in this order: the mask (length particles_try->material_count(), entries 0 or 1); the material index (a
 //   counted material, with at least one one-material buffer per counted material); the range (inside the grid and not
 //   empty while the grid has blocks), the radius and the surface tension; the block count of the buffers; the

@@ -192,7 +192,7 @@ ComputeDistanceToBlockBox(const grid::GridTables& tables, std::uint32_t block, V
 }
 
 // The most blocks waiting in the walk of one tree: 8 for each of the grid::kMaxSizeLevels size levels. The real bound
-// is lower (1 + 7 x 14 = 99): each block read adds at most 8, and the walk goes down at most 14 size levels.
+// is lower (1 + 7 x 15 = 106): each block read adds at most 8, and the walk goes down at most 15 size levels.
 inline constexpr int kMaxPendingBlocks = 8 * grid::kMaxSizeLevels;
 
 // Reads the particles of the tree of blocks under `root_block` into `*distance`: a block whose box is at least
