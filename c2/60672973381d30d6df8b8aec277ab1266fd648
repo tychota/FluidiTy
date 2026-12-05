@@ -1,0 +1,33 @@
+docs/glossary.md
+  s_692660330c23af::t_1dbbe5927a645a 241
+src/fluidity/pressure/air_pockets.h
+  s_692660330c23af::t_f08ad8c17a31bc 17-23,26-27,29,146-154,170,187,217-219
+src/fluidity/pressure/air_pockets.test.cc
+  s_692660330c23af::t_102d7b34d0e648 5,13-14,16,19,21,23,30,45-87,417-420,692-1165
+src/fluidity/pressure/air_pockets_cpu.cc
+  s_692660330c23af::t_5752f58198458e 270-272
+src/fluidity/pressure/air_pockets_internal.h
+  s_692660330c23af::t_b22955acd20056 7-11,36-37,41-42
+src/fluidity/pressure/air_pockets_steps.h
+  s_692660330c23af::t_b0384692df95d2 23,102,111-113,116-117,119
+src/fluidity/pressure/testing/air_pockets_scenes.cc
+  s_692660330c23af::t_c92f457911949a 132-137,143-147,154
+src/fluidity/pressure/testing/air_pockets_scenes.h
+  s_692660330c23af::t_5c2d0ba2d48805 23-27,115-119
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "c260672973381d30d6df8b8aec277ab1266fd648",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
