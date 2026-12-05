@@ -1,0 +1,27 @@
+docs/glossary.md
+  s_692660330c23af::t_8ac4efce897a4e 236
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_ac5ec7c785acbb 8,29-34
+src/fluidity/pressure/surface_tension.h
+  s_692660330c23af::t_87a1fcf25eb34c 1-185
+src/fluidity/pressure/surface_tension.shared.gpu_compile.test.cu
+  s_692660330c23af::t_0326bddbb29c5e 1-31
+src/fluidity/pressure/surface_tension.test.cc
+  s_692660330c23af::t_32bbf4e9d87e49 1-143
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "9f68516381829986f823f5e147ac77550931e91c",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
