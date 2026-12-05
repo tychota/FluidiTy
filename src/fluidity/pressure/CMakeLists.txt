@@ -2,9 +2,11 @@ fluidity_add_headers(
   air_pocket_math.h
   cell_equation_math.h
   failure_mapping.h
+  free_solid_guide_math.h
   geometry_clip_math.h
   geometry_snapshot.h
   geometry_types.h
+  pressure_equation_types.h
   pressure_error.h
   pressure_error_message.h
   pressure_law.h
@@ -51,5 +53,17 @@ fluidity_add_test(pressure_cell_equation_math_test SOURCES cell_equation_math.te
 fluidity_add_test(
   pressure_cell_equation_math_shared_gpu_compile_test
   SOURCES cell_equation_math.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(pressure_equation_types_test SOURCES pressure_equation_types.test.cc LABEL cpu)
+fluidity_add_test(
+  pressure_equation_types_shared_gpu_compile_test
+  SOURCES pressure_equation_types.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(pressure_free_solid_guide_math_test SOURCES free_solid_guide_math.test.cc LABEL cpu)
+fluidity_add_test(
+  pressure_free_solid_guide_math_shared_gpu_compile_test
+  SOURCES free_solid_guide_math.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
