@@ -88,8 +88,9 @@ struct PressureArrays {
   grid::FaceValues<FacePieceGeometry> face_piece_geometry;  // One per face place, bound as cell_geometry is.
 
   // Entry group 3: only with has_viscous_ingredient, else empty.
-  Buffer<CellEighthGeometry> cell_eighths;  // One per cell place.
-  Buffer<FacePieceCentre> face_piece_centres;  // One per face place.
+  // One per cell place and one per face place, grid values bound as cell_geometry is, so a snapshot can point at them.
+  grid::CellValues<CellEighthGeometry> cell_eighths;
+  grid::FaceValues<FacePieceCentre> face_piece_centres;
 
   // Entry group 4: the equations and their connections.
   Buffer<MaterialBoundary> material_boundaries;  // One per face place at most.

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <limits>
@@ -12,6 +13,7 @@
 #include <numbers>
 #include <span>
 #include <utility>
+#include <vector>
 
 #include "fluidity/base/axis.h"
 #include "fluidity/base/run_on.h"
@@ -29,6 +31,7 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
+#include "fluidity/pressure/viscosity_geometry.h"
 
 namespace fluidity::pressure {
 namespace {
@@ -94,7 +97,7 @@ double ComputeSolidNormalVelocity(Vec3 /*face_position*/, Axis axis, const void*
   return 0.0;
 }
 
-BufferSizes BuildSizesForBlocks(std::uint32_t block_count) {
+BufferSizes BuildSizesForBlocks(std::uint32_t block_count, bool has_viscous_ingredient = false) {
   return {
       .max_cells = block_count * 64,
       .max_face_pieces = block_count * 240,
@@ -102,6 +105,7 @@ BufferSizes BuildSizesForBlocks(std::uint32_t block_count) {
       .max_air_pockets = 8,
       .max_free_solids = 3,
       .max_boundary_materials = 2,
+      .has_viscous_ingredient = has_viscous_ingredient,
   };
 }
 
@@ -110,8 +114,11 @@ struct SceneFunctions {
   SurfaceDistanceFunction distance_to_surface = nullptr;
   const void* surface_context = nullptr;
   SurfaceDistanceFunction distance_to_solid = ComputeDistanceToNoSolid;
+  const void* solid_context = nullptr;
   SolidNormalVelocityFunction solid_normal_velocity = nullptr;
   double surface_tension_max = 0;  // N/m: above 0 writes the curvature cells and asks FindLiquidSurface for curvature.
+  bool has_viscous_ingredient = false;  // Builds the buffers with the cell eighths and asks for them.
+  bool has_viscous_buffers = false;  // Builds the buffers with the cell eighths, the call not asking for them.
 };
 
 // A grid, its distance and solid arrays written from functions, and buffers for the grid's blocks.
@@ -122,6 +129,7 @@ struct Scene {
   PressureBuffersHeld held;
   double surface_tension_max = 0;  // N/m.
   double step_duration = 0.01;  // s.
+  bool has_viscous_ingredient = false;  // What the call asks for.
 
   [[nodiscard]] LiquidSurfaceInputs inputs() const {
     return {
@@ -133,6 +141,7 @@ struct Scene {
         .step_duration = step_duration,
         .surface_tension_max = surface_tension_max,
         .lightest_density = surface_tension_max > 0 ? kLightestDensity : 0.0,
+        .has_viscous_ingredient = has_viscous_ingredient,
         .step_try = kStepTry,
     };
   }
@@ -146,10 +155,18 @@ std::unique_ptr<Scene> BuildSceneOnGrid(grid::TestGrid test_grid, const SceneFun
       functions.surface_tension_max
   );
   EXPECT_TRUE(surface.has_value());
-  auto solids =
-      BuildSolidFromFunction(test_grid.grid, functions.distance_to_solid, functions.solid_normal_velocity, nullptr);
+  auto solids = BuildSolidFromFunction(
+      test_grid.grid,
+      functions.distance_to_solid,
+      functions.solid_normal_velocity,
+      functions.solid_context
+  );
   EXPECT_TRUE(solids.has_value());
-  auto held = BuildHeldPressureBuffers(BuildSizesForBlocks(test_grid.grid.counts().cell_blocks), RunOn::kCpu);
+  const bool has_viscous_buffers = functions.has_viscous_ingredient || functions.has_viscous_buffers;
+  auto held = BuildHeldPressureBuffers(
+      BuildSizesForBlocks(test_grid.grid.counts().cell_blocks, has_viscous_buffers),
+      RunOn::kCpu
+  );
   EXPECT_TRUE(held.has_value());
   if (!surface.has_value() || !solids.has_value() || !held.has_value()) {
     return nullptr;
@@ -160,6 +177,7 @@ std::unique_ptr<Scene> BuildSceneOnGrid(grid::TestGrid test_grid, const SceneFun
       .solids = std::move(*solids),
       .held = std::move(*held),
       .surface_tension_max = functions.surface_tension_max,
+      .has_viscous_ingredient = functions.has_viscous_ingredient,
   });
 }
 
@@ -807,7 +825,7 @@ double ComputeDistanceToSolidCoveringOneCell(Vec3 position, const void* /*contex
 }
 
 TEST(FindLiquidSurface, SolidCoveringALiquidCellBesideAir_HasARecordButIsNotASurfaceCell) {
-  // Cell {1, 1, 1} has centre distance -0.0457 m and air above it, so ComputeDistanceToSurface writes its record, but
+  // Cell {1, 1, 1} has centre distance -0.0462 m and air above it, so ComputeDistanceToSurface writes its record, but
   // the solid makes it kSolid: it keeps surface_curvature 0, while the liquid cell {2, 2, 1} beside air has a value.
   const std::unique_ptr<Scene> scene = BuildBoxScene({
       .distance_to_surface = ComputeDistanceToLargeSphere,
@@ -850,6 +868,493 @@ TEST(FindLiquidSurface, FlatDistanceAtSurfaceCell_IsSurfaceDirectionUnclear) {
   EXPECT_EQ(snapshot.error().cell_index.value, ToCellPlace({.x = 0, .y = 0, .z = 0}));
   EXPECT_EQ(ToGeometryMark(*scene), 0U);
 }
+
+// ---- Cell eighths, liquid-covered centres and face piece centres (viscous scenes) ----
+
+constexpr double kRelativeTolerance = 1e-12;  // Of the cell's width, its area or its volume.
+
+// The solid below the plane z = plane_height + slope_x (x - x_anchor) + slope_y (y - y_anchor), in m, world.
+struct SlantedSolid {
+  double plane_height = 0;  // m, the plane's height at (x_anchor, y_anchor).
+  double slope_x = 0;  // m of height per m along x.
+  double slope_y = 0;  // m of height per m along y.
+  double x_anchor = 0;  // m
+  double y_anchor = 0;  // m
+
+  [[nodiscard]] double ComputeHeightAt(double x, double y) const {
+    return plane_height + (slope_x * (x - x_anchor)) + (slope_y * (y - y_anchor));
+  }
+};
+
+// The distance to the slanted solid: positive above the plane, negative below it.
+double ComputeDistanceToSlantedSolid(Vec3 position, const void* context) {
+  const auto& solid = *static_cast<const SlantedSolid*>(context);
+  const double height_above_plane = position.z - solid.ComputeHeightAt(position.x, position.y);
+  return height_above_plane / std::sqrt(1.0 + (solid.slope_x * solid.slope_x) + (solid.slope_y * solid.slope_y));
+}
+
+struct PlanePoint {
+  double x = 0;
+  double y = 0;
+};
+
+// The part of a convex polygon where `keep_value(point)` is at most 0 (Sutherland-Hodgman against one half plane).
+template <typename KeepValue>
+std::vector<PlanePoint> ComputeClippedPolygon(const std::vector<PlanePoint>& polygon, const KeepValue& keep_value) {
+  std::vector<PlanePoint> clipped;
+  for (std::size_t index = 0; index < polygon.size(); ++index) {
+    const PlanePoint current = polygon[index];
+    const PlanePoint next = polygon[(index + 1) % polygon.size()];
+    const double current_value = keep_value(current);
+    const double next_value = keep_value(next);
+    if (current_value <= 0.0) {
+      clipped.push_back(current);
+    }
+    if ((current_value < 0.0 && next_value > 0.0) || (current_value > 0.0 && next_value < 0.0)) {
+      const double along = current_value / (current_value - next_value);
+      clipped.push_back(
+          {.x = current.x + (along * (next.x - current.x)), .y = current.y + (along * (next.y - current.y))}
+      );
+    }
+  }
+  return clipped;
+}
+
+struct PolygonMoments {
+  double area = 0;  // m2
+  PlanePoint centre{};  // m
+};
+
+PolygonMoments ComputePolygonMoments(const std::vector<PlanePoint>& polygon) {
+  PolygonMoments moments;
+  if (polygon.size() < 3) {
+    return moments;
+  }
+  double centre_x_sum = 0.0;
+  double centre_y_sum = 0.0;
+  // Measured from the first point, so the products stay small when the polygon is far from the origin.
+  const PlanePoint origin = polygon[0];
+  for (std::size_t index = 0; index < polygon.size(); ++index) {
+    const PlanePoint current = {.x = polygon[index].x - origin.x, .y = polygon[index].y - origin.y};
+    const PlanePoint following = polygon[(index + 1) % polygon.size()];
+    const PlanePoint next = {.x = following.x - origin.x, .y = following.y - origin.y};
+    const double cross = (current.x * next.y) - (next.x * current.y);
+    moments.area += 0.5 * cross;
+    centre_x_sum += (current.x + next.x) * cross;
+    centre_y_sum += (current.y + next.y) * cross;
+  }
+  if (moments.area > 0.0) {
+    moments.centre = {
+        .x = origin.x + (centre_x_sum / (6.0 * moments.area)),
+        .y = origin.y + (centre_y_sum / (6.0 * moments.area)),
+    };
+  }
+  return moments;
+}
+
+// An axis-aligned box of space, in m, world.
+struct SpaceBox {
+  Vec3 low{};
+  Vec3 high{};
+};
+
+std::vector<PlanePoint> BuildRectangle(const SpaceBox& box) {
+  return {
+      {.x = box.low.x, .y = box.low.y},
+      {.x = box.high.x, .y = box.low.y},
+      {.x = box.high.x, .y = box.high.y},
+      {.x = box.low.x, .y = box.high.y},
+  };
+}
+
+// The area, in m2, of the box's footprint where the solid lies below height z: the footprint clipped by s(x, y) < z.
+double ComputeFootprintAreaAboveSolid(const SpaceBox& box, const SlantedSolid& solid, double height) {
+  const auto solid_below_height = [&](PlanePoint point) {
+    return solid.ComputeHeightAt(point.x, point.y) - height;
+  };
+  return ComputePolygonMoments(ComputeClippedPolygon(BuildRectangle(box), solid_below_height)).area;
+}
+
+// The exact liquid volume, in m3, of the box: the part below the liquid plane z = liquid_height and above the solid.
+// The footprint area is piecewise quadratic in the height, so Simpson's rule on each stretch between the heights of the
+// solid at the four corners is exact.
+double ComputeExactLiquidVolume(const SpaceBox& box, const SlantedSolid& solid, double liquid_height) {
+  const double top = std::min(box.high.z, liquid_height);
+  if (top <= box.low.z) {
+    return 0.0;
+  }
+  std::vector<double> heights = {box.low.z, top};
+  for (const double x : {box.low.x, box.high.x}) {
+    for (const double y : {box.low.y, box.high.y}) {
+      const double corner_height = solid.ComputeHeightAt(x, y);
+      if (corner_height > box.low.z && corner_height < top) {
+        heights.push_back(corner_height);
+      }
+    }
+  }
+  std::ranges::sort(heights);
+  double volume = 0.0;
+  for (std::size_t index = 0; index + 1 < heights.size(); ++index) {
+    const double low = heights[index];
+    const double high = heights[index + 1];
+    const double middle = 0.5 * (low + high);
+    volume += (high - low)
+        * (ComputeFootprintAreaAboveSolid(box, solid, low) + (4.0 * ComputeFootprintAreaAboveSolid(box, solid, middle))
+           + ComputeFootprintAreaAboveSolid(box, solid, high))
+        / 6.0;
+  }
+  return volume;
+}
+
+// The exact solid surface in the cell box that lies below the liquid plane: the footprint where the solid's height is
+// inside [box.low.z, top], tilted back into the plane. Area in m2, centre in m, world; area 0 when there is none.
+struct ExactCoveredSolid {
+  double area = 0;
+  Vec3 centre{};
+};
+
+ExactCoveredSolid ComputeExactCoveredSolid(const SpaceBox& box, const SlantedSolid& solid, double liquid_height) {
+  const double top = std::min(box.high.z, liquid_height);
+  const auto solid_below_floor = [&](PlanePoint point) {
+    return box.low.z - solid.ComputeHeightAt(point.x, point.y);
+  };
+  const auto solid_above_top = [&](PlanePoint point) {
+    return solid.ComputeHeightAt(point.x, point.y) - top;
+  };
+  const PolygonMoments footprint = ComputePolygonMoments(
+      ComputeClippedPolygon(ComputeClippedPolygon(BuildRectangle(box), solid_below_floor), solid_above_top)
+  );
+  ExactCoveredSolid covered;
+  const double tilt_factor = std::sqrt(1.0 + (solid.slope_x * solid.slope_x) + (solid.slope_y * solid.slope_y));
+  covered.area = footprint.area * tilt_factor;
+  covered.centre = {
+      .x = footprint.centre.x,
+      .y = footprint.centre.y,
+      .z = solid.ComputeHeightAt(footprint.centre.x, footprint.centre.y),
+  };
+  return covered;
+}
+
+// The box of the active cell at `cell_place`, in m, world, from the cell's centre and width.
+SpaceBox FindCellBox(const grid::GridTables& tables, std::uint32_t cell_place) {
+  const grid::CellPlaceIndex cell = {.value = cell_place};
+  const double cell_width =
+      grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
+  const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+  const double half = 0.5 * cell_width;
+  return {
+      .low = {.x = centre.x - half, .y = centre.y - half, .z = centre.z - half},
+      .high = {.x = centre.x + half, .y = centre.y + half, .z = centre.z + half},
+  };
+}
+
+// The eighth of `box` that bit 0 (high x), bit 1 (high y) and bit 2 (high z) of `eighth` name.
+SpaceBox FindEighthBox(const SpaceBox& box, unsigned eighth) {
+  const Vec3 middle = {
+      .x = 0.5 * (box.low.x + box.high.x),
+      .y = 0.5 * (box.low.y + box.high.y),
+      .z = 0.5 * (box.low.z + box.high.z),
+  };
+  const bool is_x_high = (eighth & 1U) != 0U;
+  const bool is_y_high = (eighth & 2U) != 0U;
+  const bool is_z_high = (eighth & 4U) != 0U;
+  return {
+      .low =
+          {
+              .x = is_x_high ? middle.x : box.low.x,
+              .y = is_y_high ? middle.y : box.low.y,
+              .z = is_z_high ? middle.z : box.low.z,
+          },
+      .high = {
+          .x = is_x_high ? box.high.x : middle.x,
+          .y = is_y_high ? box.high.y : middle.y,
+          .z = is_z_high ? box.high.z : middle.z,
+      },
+  };
+}
+
+// A box of 4 x 4 x 4 cells of 0.1 m whose low corner is not the world origin, or the two-size grid of the other tests.
+enum class ViscousGrid : std::uint8_t {
+  kBox,
+  kTwoSizes,
+};
+
+struct ViscousScene {
+  std::unique_ptr<Scene> scene;
+  SlantedSolid solid;
+  double liquid_height = 0;  // m, world: the liquid is below this plane.
+};
+
+// Builds a viscous scene: liquid below `liquid_height_in_floor` m above the floor of the small cells, and a solid
+// slanted through the cell {1, 2, 0} of the box (or the cell whose low corner is 0.1 m, 0.2 m from the grid's) at 0.4
+// of that height.
+ViscousScene BuildViscousScene(ViscousGrid kind, double liquid_height_in_floor) {
+  const Vec3 origin =
+      kind == ViscousGrid::kBox ? Vec3{.x = 0.37, .y = -0.21, .z = 0.12} : Vec3{.x = -0.4, .y = -0.4, .z = -0.4};
+  const double floor_height = kind == ViscousGrid::kBox ? origin.z : -0.2;
+  ViscousScene result;
+  result.liquid_height = floor_height + liquid_height_in_floor;
+  result.solid = {
+      .plane_height = floor_height + (0.4 * liquid_height_in_floor),
+      .slope_x = 0.3,
+      .slope_y = -0.2,
+      .x_anchor = origin.x + 0.15,
+      .y_anchor = origin.y + 0.25,
+  };
+  auto test_grid = kind == ViscousGrid::kBox
+      ? BuildBoxGrid(RunOn::kCpu, origin, kCellWidth, {.x = 4, .y = 4, .z = 4})
+      : BuildTwoLevelGrid(
+            RunOn::kCpu,
+            origin,
+            kCellWidth,
+            {.x = 4, .y = 4, .z = 4},
+            {.low_corner = {.x = -0.2, .y = -0.2, .z = -0.2}, .high_corner = {.x = 0.2, .y = 0.2, .z = 0.2}}
+        );
+  EXPECT_TRUE(test_grid.has_value());
+  if (!test_grid.has_value()) {
+    return result;
+  }
+  result.scene = BuildSceneOnGrid(
+      std::move(*test_grid),
+      {
+          .distance_to_surface = ComputeDistanceToHorizontalPlane,
+          .surface_context = &result.liquid_height,
+          .distance_to_solid = ComputeDistanceToSlantedSolid,
+          .solid_context = &result.solid,
+          .has_viscous_ingredient = true,
+      }
+  );
+  return result;
+}
+
+// Calls FindLiquidSurface on the scene. The caller keeps `scene` alive while it reads the snapshot.
+std::expected<GeometrySnapshot, PressureFailure> FindSurfaceOf(ViscousScene& viscous) {
+  return FindLiquidSurface(viscous.scene->inputs(), *viscous.scene->held.buffers);
+}
+
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch.
+TEST(FindLiquidSurface, CellEighths_SumToFilledVolume) {
+  // Liquid up to 0.013, 0.05 and 0.087 m above the floor of the small cells in a 0.1 m cell, over a solid slanted along
+  // x and y. Every active cell: the 8 eighths add to filled_volume and each equals the exact polyhedron, found by
+  // integrating the footprint area of the box over the height (Simpson, exact for the piecewise quadratic).
+  for (const ViscousGrid kind : {ViscousGrid::kBox, ViscousGrid::kTwoSizes}) {
+    for (const double height_in_floor : {0.013, 0.05, 0.087}) {
+      ViscousScene viscous = BuildViscousScene(kind, height_in_floor);
+      ASSERT_NE(viscous.scene, nullptr);
+      const std::expected<GeometrySnapshot, PressureFailure> snapshot = FindSurfaceOf(viscous);
+      ASSERT_TRUE(snapshot.has_value());
+      ASSERT_NE(snapshot->cell_eighths, nullptr);
+      const grid::GridTables tables = viscous.scene->test_grid.grid.tables(RunOn::kCpu);
+      const std::uint32_t cell_place_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+      int cell_with_liquid_count = 0;
+      for (std::uint32_t place = 0; place < cell_place_count; ++place) {
+        if (!grid::ComputeIsActiveCellPlace(tables, grid::CellPlaceIndex{place})) {
+          continue;
+        }
+        const SpaceBox box = FindCellBox(tables, place);
+        const double cell_width = box.high.x - box.low.x;
+        const double cell_volume = cell_width * cell_width * cell_width;
+        const CellEighthGeometry& eighths = snapshot->cell_eighths->data()[place];
+        double eighth_sum = 0.0;
+        for (unsigned eighth = 0; eighth < 8U; ++eighth) {
+          const SpaceBox part = FindEighthBox(box, eighth);
+          const double exact = ComputeExactLiquidVolume(part, viscous.solid, viscous.liquid_height);
+          EXPECT_NEAR(eighths.filled_volume_in_cell_eighth[eighth], exact, kRelativeTolerance * cell_volume)
+              << "cell place " << place << " eighth " << eighth << " liquid height " << height_in_floor;
+          eighth_sum += eighths.filled_volume_in_cell_eighth[eighth];
+        }
+        EXPECT_NEAR(eighth_sum, ReadCell(*snapshot, place).filled_volume, kRelativeTolerance * cell_volume);
+        cell_with_liquid_count += eighth_sum > 0.0 ? 1 : 0;
+      }
+      EXPECT_GT(cell_with_liquid_count, 4);
+    }
+  }
+}
+
+TEST(FindLiquidSurface, CoveredCentresAndArea_Exact) {
+  // The solid surface the liquid touches in each cell: area and centre against the exact polygon (the cell box cut by
+  // the slanted plane, below the liquid plane). The centre is a world position: the grid's low corner is not 0, so a
+  // centre in cell coordinates is off by more than a cell.
+  for (const ViscousGrid kind : {ViscousGrid::kBox, ViscousGrid::kTwoSizes}) {
+    for (const double height_in_floor : {0.013, 0.05, 0.087}) {
+      ViscousScene viscous = BuildViscousScene(kind, height_in_floor);
+      ASSERT_NE(viscous.scene, nullptr);
+      const std::expected<GeometrySnapshot, PressureFailure> snapshot = FindSurfaceOf(viscous);
+      ASSERT_TRUE(snapshot.has_value());
+      ASSERT_NE(snapshot->cell_eighths, nullptr);
+      const grid::GridTables tables = viscous.scene->test_grid.grid.tables(RunOn::kCpu);
+      const std::uint32_t cell_place_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+      int covered_cell_count = 0;
+      for (std::uint32_t place = 0; place < cell_place_count; ++place) {
+        if (!grid::ComputeIsActiveCellPlace(tables, grid::CellPlaceIndex{place})) {
+          continue;
+        }
+        const SpaceBox box = FindCellBox(tables, place);
+        const double cell_width = box.high.x - box.low.x;
+        const ExactCoveredSolid exact = ComputeExactCoveredSolid(box, viscous.solid, viscous.liquid_height);
+        const CellEighthGeometry& eighths = snapshot->cell_eighths->data()[place];
+        EXPECT_NEAR(eighths.liquid_covered_area, exact.area, kRelativeTolerance * cell_width * cell_width)
+            << "cell place " << place;
+        if (exact.area > 0.0) {
+          ++covered_cell_count;
+          EXPECT_NEAR(eighths.liquid_covered_solid_centre.x, exact.centre.x, kRelativeTolerance * cell_width);
+          EXPECT_NEAR(eighths.liquid_covered_solid_centre.y, exact.centre.y, kRelativeTolerance * cell_width);
+          EXPECT_NEAR(eighths.liquid_covered_solid_centre.z, exact.centre.z, kRelativeTolerance * cell_width);
+        }
+      }
+      EXPECT_GT(covered_cell_count, 0);
+    }
+  }
+}
+
+TEST(FindLiquidSurface, FacePieceCentres_AreWorldCentresOfTheWetOpenPart) {
+  // No solid, liquid below the plane z = 0.12 + 0.05 m in a box whose low corner is (0.37, -0.21, 0.12) m. A piece of
+  // axis x or y in the bottom layer is cut by the plane at half its height, so its wet part is the lower half, with
+  // centre z = 0.12 + 0.025 m. A piece of axis z at the floor lies wholly in the liquid and one a layer up wholly in
+  // air: both keep their own centre.
+  double height = 0.12 + 0.05;
+  auto test_grid = BuildBoxGrid(RunOn::kCpu, {.x = 0.37, .y = -0.21, .z = 0.12}, kCellWidth, {.x = 4, .y = 4, .z = 4});
+  ASSERT_TRUE(test_grid.has_value());
+  const std::unique_ptr<Scene> scene = BuildSceneOnGrid(
+      std::move(*test_grid),
+      {
+          .distance_to_surface = ComputeDistanceToHorizontalPlane,
+          .surface_context = &height,
+          .has_viscous_ingredient = true,
+      }
+  );
+  ASSERT_NE(scene, nullptr);
+  const std::expected<GeometrySnapshot, PressureFailure> snapshot =
+      FindLiquidSurface(scene->inputs(), *scene->held.buffers);
+  ASSERT_TRUE(snapshot.has_value());
+  ASSERT_NE(snapshot->face_piece_centres, nullptr);
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  const auto centre_of = [&](std::uint32_t place) {
+    return snapshot->face_piece_centres->data()[place].liquid_covered_open_centre;
+  };
+
+  // Axis x, the piece between the cells x = 1 and x = 2 at y = 2, in the bottom layer.
+  const Vec3 side_position = {.x = 0.37 + 0.2, .y = -0.21 + 0.25, .z = 0.12 + 0.05};
+  const std::uint32_t side_piece = FindPieceAt(tables, Axis::kX, side_position);
+  ASSERT_NE(side_piece, grid::kNoIndex);
+  EXPECT_NEAR(centre_of(side_piece).x, 0.37 + 0.2, 1e-12);
+  EXPECT_NEAR(centre_of(side_piece).y, -0.21 + 0.25, 1e-12);
+  EXPECT_NEAR(centre_of(side_piece).z, 0.12 + 0.025, 1e-12);
+  // Axis y, between the cells y = 2 and y = 3 at x = 1, in the bottom layer.
+  const std::uint32_t front_piece =
+      FindPieceAt(tables, Axis::kY, {.x = 0.37 + 0.15, .y = -0.21 + 0.3, .z = 0.12 + 0.05});
+  ASSERT_NE(front_piece, grid::kNoIndex);
+  EXPECT_NEAR(centre_of(front_piece).x, 0.37 + 0.15, 1e-12);
+  EXPECT_NEAR(centre_of(front_piece).y, -0.21 + 0.3, 1e-12);
+  EXPECT_NEAR(centre_of(front_piece).z, 0.12 + 0.025, 1e-12);
+  // Axis z at z = 0.32 m, above the plane: the wet part is empty, so the piece's own centre.
+  const Vec3 air_position = {.x = 0.37 + 0.25, .y = -0.21 + 0.15, .z = 0.12 + 0.2};
+  const std::uint32_t air_piece = FindPieceAt(tables, Axis::kZ, air_position);
+  ASSERT_NE(air_piece, grid::kNoIndex);
+  EXPECT_NEAR(centre_of(air_piece).x, air_position.x, 1e-12);
+  EXPECT_NEAR(centre_of(air_piece).y, air_position.y, 1e-12);
+  EXPECT_NEAR(centre_of(air_piece).z, air_position.z, 1e-12);
+  // Axis z at the floor, wholly wet: the piece's own centre again.
+  const Vec3 floor_position = {.x = 0.37 + 0.25, .y = -0.21 + 0.15, .z = 0.12};
+  const std::uint32_t floor_piece = FindPieceAt(tables, Axis::kZ, floor_position);
+  ASSERT_NE(floor_piece, grid::kNoIndex);
+  EXPECT_NEAR(centre_of(floor_piece).x, floor_position.x, 1e-12);
+  EXPECT_NEAR(centre_of(floor_piece).y, floor_position.y, 1e-12);
+  EXPECT_NEAR(centre_of(floor_piece).z, floor_position.z, 1e-12);
+}
+
+TEST(FindLiquidSurface, FacePieceCentres_TwoSizeGridAcrossAStep) {
+  // Box [-0.2, 0.2) m with cells of 0.1 m inside cells of 0.2 m, no solid, liquid below z = -0.2 + 0.03 m: the piece of
+  // axis x at x = 0 m, centre (y, z) = (-0.15, -0.15), is wet below z = -0.17 m: wet part centre z = -0.2 + 0.015 m.
+  double height = -0.2 + 0.03;
+  auto test_grid = BuildTwoLevelGrid(
+      RunOn::kCpu,
+      {.x = -0.4, .y = -0.4, .z = -0.4},
+      kCellWidth,
+      {.x = 4, .y = 4, .z = 4},
+      {.low_corner = {.x = -0.2, .y = -0.2, .z = -0.2}, .high_corner = {.x = 0.2, .y = 0.2, .z = 0.2}}
+  );
+  ASSERT_TRUE(test_grid.has_value());
+  const std::unique_ptr<Scene> scene = BuildSceneOnGrid(
+      std::move(*test_grid),
+      {
+          .distance_to_surface = ComputeDistanceToHorizontalPlane,
+          .surface_context = &height,
+          .has_viscous_ingredient = true,
+      }
+  );
+  ASSERT_NE(scene, nullptr);
+  const std::expected<GeometrySnapshot, PressureFailure> snapshot =
+      FindLiquidSurface(scene->inputs(), *scene->held.buffers);
+  ASSERT_TRUE(snapshot.has_value());
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  const std::uint32_t piece = FindPieceAt(tables, Axis::kX, {.x = 0.0, .y = -0.15, .z = -0.15});
+  ASSERT_NE(piece, grid::kNoIndex);
+  const Vec3 centre = snapshot->face_piece_centres->data()[piece].liquid_covered_open_centre;
+  EXPECT_NEAR(centre.x, 0.0, 1e-12);
+  EXPECT_NEAR(centre.y, -0.15, 1e-12);
+  EXPECT_NEAR(centre.z, -0.2 + 0.015, 1e-12);
+}
+
+TEST(FindLiquidSurface, WithoutViscosity_EighthsAndCentresNull) {
+  // The buffers hold the viscous arrays, the call does not ask for them: the snapshot points at none and the arrays
+  // keep their zeros.
+  double height = 0.2;
+  const std::unique_ptr<Scene> scene = BuildBoxScene({
+      .distance_to_surface = ComputeDistanceToHorizontalPlane,
+      .surface_context = &height,
+      .has_viscous_buffers = true,
+  });
+  ASSERT_NE(scene, nullptr);
+
+  const std::expected<GeometrySnapshot, PressureFailure> snapshot =
+      FindLiquidSurface(scene->inputs(), *scene->held.buffers);
+
+  ASSERT_TRUE(snapshot.has_value());
+  EXPECT_EQ(snapshot->cell_eighths, nullptr);
+  EXPECT_EQ(snapshot->face_piece_centres, nullptr);
+  const PressureArrays& arrays = ToPressureArrays(*scene->held.buffers);
+  for (std::uint32_t place = 0; place < 64; ++place) {
+    const CellEighthGeometry& eighths = arrays.cell_eighths.data()[place];
+    EXPECT_EQ(eighths.liquid_covered_area, 0.0);
+    for (const double volume : eighths.filled_volume_in_cell_eighth) {
+      EXPECT_EQ(volume, 0.0);
+    }
+  }
+  for (std::uint32_t place = 0; place < 240; ++place) {
+    EXPECT_EQ(arrays.face_piece_centres.data()[place].liquid_covered_open_centre.z, 0.0);
+  }
+}
+
+TEST(FindLiquidSurface, ViscosityAskedWithoutTheArrays_IsBadInput) {
+  // The call asks for the eighths but the buffers were built without the viscous arrays.
+  double height = 0.2;
+  const std::unique_ptr<Scene> scene = BuildBoxScene({
+      .distance_to_surface = ComputeDistanceToHorizontalPlane,
+      .surface_context = &height,
+  });
+  ASSERT_NE(scene, nullptr);
+  LiquidSurfaceInputs inputs = scene->inputs();
+  inputs.has_viscous_ingredient = true;
+  ToGeometryMark(*scene) = kMarkBefore;
+
+  const std::expected<GeometrySnapshot, PressureFailure> snapshot = FindLiquidSurface(inputs, *scene->held.buffers);
+
+  ASSERT_FALSE(snapshot.has_value());
+  EXPECT_EQ(snapshot.error().error, PressureError::kBadInput);
+  EXPECT_EQ(ToGeometryMark(*scene), kMarkBefore);
+}
+
+TEST(LiquidSurfacePasses, EighthsAndCentres_HaveTheDesignKeys) {
+  EXPECT_EQ(kPassCellEighths, 3U);
+  EXPECT_EQ(kPassFacePieceCentres, 4U);
+  const PressureFailure cell_failure = ToLiquidSurfaceItemFailure(PressureError::kNotFinite, kPassCellEighths, 17);
+  EXPECT_EQ(cell_failure.cell_index.value, 17U);
+  const PressureFailure face_failure = ToLiquidSurfaceItemFailure(PressureError::kNotFinite, kPassFacePieceCentres, 29);
+  EXPECT_EQ(face_failure.face_piece_index.value, 29U);
+}
+// NOLINTEND(readability-function-cognitive-complexity)
 
 }  // namespace
 }  // namespace fluidity::pressure

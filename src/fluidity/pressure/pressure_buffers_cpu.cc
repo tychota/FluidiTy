@@ -342,10 +342,10 @@ std::expected<void, PressureFailure> BuildArrays(
   // Entries 3: the viscous scenes' two arrays, in the estimate only with the ingredient.
   if (sizes.has_viscous_ingredient) {
     then([&] {
-      return walk.TakeBuffer("pressure: cell eighths", arrays.cell_eighths);
+      return walk.TakeCellValues("pressure: cell eighths", arrays.cell_eighths);
     });
     then([&] {
-      return walk.TakeBuffer("pressure: face piece centres", arrays.face_piece_centres);
+      return walk.TakeFaceValues("pressure: face piece centres", arrays.face_piece_centres);
     });
   }
 

@@ -13,9 +13,10 @@
 //   no solid: the cell below the plane has centre distance -0.05 m and filled_volume 0.001 m3, so it is kLiquid; the
 //   face piece above it has the other centre at +0.05 m, so it is kLiquidToAir with liquid_share 0.5 and
 //   pressure_distance 0.05 m. Passes follow each other: pass 1 gives every cell place of the range, pass 2 every
-//   face place of the blocks of the range, and pass 5 the curvature of each surface cell (a kLiquid cell that touches
-//   air or the grid edge) with the longest step surface tension allows there. A failing item is reported with its pass
-//   and place, and the first failure is the first in ascending place of the first failing pass.
+//   face place of the blocks of the range, passes 3 and 4 (only with a viscous ingredient) the eighths of each cell
+//   place and the open centre of each face place, and pass 5 the curvature of each surface cell (a kLiquid cell that
+//   touches air or the grid edge) with the longest step surface tension allows there. A failing item is reported with
+//   its pass and place, and the first failure is the first in ascending place of the first failing pass.
 //
 // Words:
 //   centre distance  the distance to the liquid surface at a cell's centre, m, negative inside the liquid
@@ -23,7 +24,8 @@
 // Owns:    kPassClipCells, kPassClipFacePieces, kPassCurvature, ComputeIsSurfaceCell, SurfaceCellResult,
 //          ComputeSurfaceCellAt, LiquidSurfaceCall, CellGeometryResult, FacePieceResult, ReadCellDistances,
 //          SplitRule, ComputeCellGeometryWithRule, ComputeCellContentAt, ComputeCellGeometryAt, FaceSide, ReadFaceSide,
-//          ApplyFacePieceEnds, ComputeFacePieceGeometryAt, ToLiquidSurfaceItemFailure
+//          ApplyFacePieceEnds, ComputeFacePieceGeometryAt, kPassCellEighths, kPassFacePieceCentres, CellEighthResult,
+//          ComputeCellEighthsAt, FacePieceCentreResult, ComputeFacePieceCentreAt, ToLiquidSurfaceItemFailure
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), GridTables,
 //          ComputeCellWidth, ToSizeLevel, ComputeIsActiveCellPlace, ComputeFaceArea, ComputeCellCenterDistance,
 //          FindCellLow, FindCellHigh (grid/grid_tables.h), FindFacePieces (grid/touching_cells.h), FindCornerPlaces
@@ -32,7 +34,9 @@
 //          CellGeometry, FacePieceGeometry (pressure/geometry_types.h), PressureError, PressureFailure
 //          (pressure/pressure_error.h), kFailureKeyPassLimit (pressure/pressure_status_record.h),
 //          DistancesAtCurvaturePoints, ComputeSurfaceCurvature, ComputeSurfaceTensionStepLimit
-//          (pressure/surface_tension.h)
+//          (pressure/surface_tension.h), CellEighthGeometry, FacePieceCentre (pressure/viscosity_geometry.h),
+//          ComputeCellEighthVolumes, ComputeLiquidCoveredSolid, ComputeLiquidCoveredOpenCentre, CoveredPart
+//          (pressure/geometry_clip_math.h), ComputeCornerPosition (grid/cell_corners.h)
 // Used by: the CPU half of FindLiquidSurface (pressure/liquid_surface_cpu.cc) and the tests of the steps
 // Read:    docs/method-paper/fluidity-method.typ <sec-liquid-surface>
 
@@ -51,6 +55,7 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_status_record.h"
 #include "fluidity/pressure/surface_tension.h"
+#include "fluidity/pressure/viscosity_geometry.h"
 
 namespace fluidity::pressure {
 
@@ -64,9 +69,17 @@ inline constexpr std::uint32_t kPassClipFacePieces = 2;
 static_assert(kPassClipCells < kFailureKeyPassLimit, "a pass number must fit the failure key");
 static_assert(kPassClipFacePieces < kFailureKeyPassLimit, "a pass number must fit the failure key");
 static_assert(kPassClipCells < kPassClipFacePieces, "the CPU half runs the cells first");
-// Step 6, the curvature of the surface cells (cell place). Numbers 3 and 4 belong to the passes that fill the cell
-// eighths and the face piece centres, which run before it.
+// Step 3b, only with a viscous ingredient: the cell eighths and liquid-covered solid centres (cell place), then the
+// liquid-covered open centres of the face pieces (face place). Both run after the clip passes and before the curvature.
+inline constexpr std::uint32_t kPassCellEighths = 3;
+inline constexpr std::uint32_t kPassFacePieceCentres = 4;
+// Step 6, the curvature of the surface cells (cell place).
 inline constexpr std::uint32_t kPassCurvature = 5;
+static_assert(kPassCellEighths < kFailureKeyPassLimit, "a pass number must fit the failure key");
+static_assert(kPassFacePieceCentres < kFailureKeyPassLimit, "a pass number must fit the failure key");
+static_assert(kPassClipFacePieces < kPassCellEighths, "the CPU half runs the eighths after the face pieces");
+static_assert(kPassCellEighths < kPassFacePieceCentres, "the CPU half runs the cell eighths first");
+static_assert(kPassFacePieceCentres < kPassCurvature, "the CPU half runs the curvature last");
 static_assert(kPassCurvature < kFailureKeyPassLimit, "a pass number must fit the failure key");
 static_assert(kPassClipFacePieces < kPassCurvature, "the CPU half runs the curvature after the face pieces");
 
@@ -81,6 +94,9 @@ struct LiquidSurfaceCall {
   const double* solid_normal_velocity = nullptr;  // m/s along +axis, by face place. Read.
   CellGeometry* cells = nullptr;  // By cell place. Written by pass 1 for the range.
   FacePieceGeometry* face_pieces = nullptr;  // By face place. Written by pass 2 for the blocks of the range.
+  CellEighthGeometry* cell_eighths =
+      nullptr;  // By cell place. Written by pass 3 for the range; null without viscosity.
+  FacePieceCentre* face_piece_centres = nullptr;  // By face place. Written by pass 4; null without viscosity.
 };
 
 // The geometry of one cell place, and whether it could be found.
@@ -332,6 +348,119 @@ ComputeFacePieceGeometryAt(const LiquidSurfaceCall& call, std::uint32_t face_pla
   return result;
 }
 
+// The liquid of one cell place split among its eighths, and the solid surface the liquid touches.
+struct CellEighthResult {
+  CellEighthGeometry geometry{};  // Meaningful when error is kNone.
+  // kNone; kNotFinite (a corner distance or the centre distance that is not finite); kInternalFault (a place of a block
+  // the grid does not have, or a corner of an active cell that has no place).
+  PressureError error = PressureError::kNone;
+};
+
+// Step 3b for the cell at `cell_place`: the 8 eighth volumes (m3), the area (m2) and the centre (m, world) of the solid
+// surface that liquid touches. A place that holds no active cell gets the default CellEighthGeometry. A cell with no
+// covered solid has area 0 and its own centre as liquid_covered_solid_centre. The centre is the world position of the
+// cell's low corner (corner 0, from the grid's corner position) plus the offset ComputeLiquidCoveredSolid gives from
+// it. Reads only the call's arrays, so any cell place of the grid can be asked for. Requires:
+// call.centre_distance_to_surface, corner_distance_to_surface and corner_distance_to_solid hold the places read.
+FLUIDITY_CPU_AND_GPU inline CellEighthResult
+ComputeCellEighthsAt(const LiquidSurfaceCall& call, std::uint32_t cell_place) noexcept {
+  CellEighthResult result;
+  const grid::CellPlaceIndex cell = {.value = cell_place};
+  const grid::CellBlockIndex block = grid::ToCellBlockIndex(cell);
+  if (block.value >= call.tables.block_count) {
+    result.error = PressureError::kInternalFault;
+    return result;
+  }
+  if (!grid::ComputeIsActiveCellPlace(call.tables, cell)) {
+    return result;
+  }
+  double distance_to_surface[8];
+  double distance_to_solid[8];
+  double centre_distance = 0;
+  result.error = ReadCellDistances(call, cell_place, distance_to_surface, distance_to_solid, centre_distance);
+  if (result.error != PressureError::kNone) {
+    return result;
+  }
+  const double cell_width = grid::ComputeCellWidth(call.tables.frame, grid::ToSizeLevel(call.tables, block));
+  ComputeCellEighthVolumes(
+      distance_to_surface,
+      distance_to_solid,
+      cell_width,
+      result.geometry.filled_volume_in_cell_eighth
+  );
+  const CoveredPart covered = ComputeLiquidCoveredSolid(distance_to_surface, distance_to_solid, cell_width);
+  const grid::CellCorners corner_places = grid::FindCornerPlaces(call.tables, cell);
+  const Vec3 low_corner = grid::ComputeCornerPosition(call.tables, corner_places.corners[0]);
+  result.geometry.liquid_covered_solid_centre = {
+      .x = low_corner.x + covered.centre_offset.x,
+      .y = low_corner.y + covered.centre_offset.y,
+      .z = low_corner.z + covered.centre_offset.z,
+  };
+  result.geometry.liquid_covered_area = covered.area;
+  return result;
+}
+
+// The liquid-covered open centre of one face place, and whether it could be found.
+struct FacePieceCentreResult {
+  FacePieceCentre centre{};  // Meaningful when error is kNone.
+  // kNone; kNotFinite (a corner distance that is not finite); kBadInput (a kOutsidePiece); kInternalFault (a place of a
+  // block the grid does not have, or a face piece without its four corners).
+  PressureError error = PressureError::kNone;
+};
+
+// Step 3b for the face piece at `face_place`: the centre (m, world) of the part of the piece that is open and in
+// liquid, the piece's own centre when that part is empty. The centre is the world position of the piece's low corner
+// (its corner 0) plus the offset ComputeLiquidCoveredOpenCentre gives from it. A place that holds no face piece gets
+// the default FacePieceCentre. Reads only the call's corner arrays. Requires: call.corner_distance_to_surface and
+// corner_distance_to_solid hold the places read.
+FLUIDITY_CPU_AND_GPU inline FacePieceCentreResult
+ComputeFacePieceCentreAt(const LiquidSurfaceCall& call, std::uint32_t face_place) noexcept {
+  FacePieceCentreResult result;
+  const grid::FacePlaceIndex face = {.value = face_place};
+  if (grid::ToCellBlockIndex(face).value >= call.tables.block_count) {
+    result.error = PressureError::kInternalFault;
+    return result;
+  }
+  const grid::FacePieceKind kind = call.tables.face_piece_kinds[face_place];
+  if (kind == grid::FacePieceKind::kNotAPiece) {
+    return result;
+  }
+  if (kind == grid::FacePieceKind::kOutsidePiece) {
+    result.error = PressureError::kBadInput;
+    return result;
+  }
+  const grid::FaceCorners corner_places = grid::FindCornerPlaces(call.tables, face);
+  double distance_to_surface[4];
+  double distance_to_solid[4];
+  for (int corner = 0; corner < 4; ++corner) {
+    const std::uint32_t corner_place = corner_places.corners[corner].value;
+    if (corner_place == grid::kNoIndex) {
+      result.error = PressureError::kInternalFault;
+      return result;
+    }
+    distance_to_surface[corner] = call.corner_distance_to_surface[corner_place];
+    distance_to_solid[corner] = call.corner_distance_to_solid[corner_place];
+    const bool are_finite = math::IsFinite(distance_to_surface[corner]) && math::IsFinite(distance_to_solid[corner]);
+    if (!are_finite) {
+      result.error = PressureError::kNotFinite;
+      return result;
+    }
+  }
+  const Vec3 offset = ComputeLiquidCoveredOpenCentre(
+      distance_to_surface,
+      distance_to_solid,
+      grid::ComputeFaceArea(call.tables, face),
+      grid::ToAxis(face)
+  );
+  const Vec3 low_corner = grid::ComputeCornerPosition(call.tables, corner_places.corners[0]);
+  result.centre.liquid_covered_open_centre = {
+      .x = low_corner.x + offset.x,
+      .y = low_corner.y + offset.y,
+      .z = low_corner.z + offset.z,
+  };
+  return result;
+}
+
 // Says whether the cell at `cell_place` is a surface cell: kLiquid in call.cells, with a side that touches air (a cell
 // across it whose centre distance is 0 or more) or the grid edge, across any part of the side. A cell beside a size
 // step has up to four face pieces on a side, so every cell across it is seen. This is the rule of
@@ -411,7 +540,7 @@ FLUIDITY_CPU_AND_GPU inline SurfaceCellResult ComputeSurfaceCellAt(
 FLUIDITY_CPU_AND_GPU inline PressureFailure
 ToLiquidSurfaceItemFailure(PressureError error, std::uint32_t pass, std::uint32_t place) noexcept {
   // NOLINTEND(bugprone-easily-swappable-parameters)
-  if (pass == kPassClipFacePieces) {
+  if (pass == kPassClipFacePieces || pass == kPassFacePieceCentres) {
     return {.error = error, .face_piece_index = {.value = place}};
   }
   return {.error = error, .cell_index = {.value = place}};

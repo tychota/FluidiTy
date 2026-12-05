@@ -118,6 +118,15 @@ CheckArraysHoldTheGrid(const LiquidSurfaceInputs& inputs, const PressureBuffers&
   if (!do_distances_hold_the_grid) {
     return BuildFailure(PressureError::kBadInput, block_count_value);
   }
+  if (inputs.has_viscous_ingredient) {
+    const PressureArrays& arrays = ToPressureArrays(buffers);
+    const bool do_viscous_arrays_hold_the_grid = arrays.cell_eighths.buffer().size() >= cell_place_count
+        && arrays.face_piece_centres.buffer().size()
+            >= std::size_t{block_count} * static_cast<std::size_t>(grid::kFacePlacesPerBlock);
+    if (!do_viscous_arrays_hold_the_grid) {
+      return BuildFailure(PressureError::kBadInput, block_count_value);
+    }
+  }
   const std::uint32_t buffer_block_count = buffers.max_cells() / static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
   if (block_count > buffer_block_count) {
     return BuildFailure(PressureError::kWrongGridVersion, block_count_value);
@@ -164,6 +173,21 @@ BindGeometryArrays(const grid::StaggeredGrid& staggered_grid, PressureArrays& ar
   return {};
 }
 
+// For this file only: binds the two viscous arrays to the grid.
+std::expected<void, PressureFailure>
+BindViscousArrays(const grid::StaggeredGrid& staggered_grid, PressureArrays& arrays) {
+  if (const std::expected<void, grid::GridFailure> bound = grid::ApplyGridVersion(arrays.cell_eighths, staggered_grid);
+      !bound.has_value()) {
+    return std::unexpected(ToPressureFailure(bound.error()));
+  }
+  if (const std::expected<void, grid::GridFailure> bound =
+          grid::ApplyGridVersion(arrays.face_piece_centres, staggered_grid);
+      !bound.has_value()) {
+    return std::unexpected(ToPressureFailure(bound.error()));
+  }
+  return {};
+}
+
 // For this file only: pass 1. Writes the geometry of every cell place of the range, in ascending cell place, and stops
 // at the first failure.
 std::expected<void, PressureFailure> ApplyCellPass(const LiquidSurfaceCall& call) {
@@ -196,6 +220,38 @@ std::expected<std::uint32_t, PressureFailure> ApplyFacePiecePass(const LiquidSur
     lengthened_distance_count += result.was_share_raised ? 1U : 0U;
   }
   return lengthened_distance_count;
+}
+
+// For this file only: pass 3 (step 3b). Writes the eighths and the liquid-covered solid of every cell place of the
+// range, in ascending cell place, and stops at the first failure.
+std::expected<void, PressureFailure> ApplyCellEighthPass(const LiquidSurfaceCall& call) {
+  const std::uint32_t first_place = call.blocks.first_block * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  const std::uint32_t end_place =
+      first_place + (call.blocks.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock));
+  for (std::uint32_t cell_place = first_place; cell_place < end_place; ++cell_place) {
+    const CellEighthResult result = ComputeCellEighthsAt(call, cell_place);
+    if (result.error != PressureError::kNone) {
+      return std::unexpected(ToLiquidSurfaceItemFailure(result.error, kPassCellEighths, cell_place));
+    }
+    call.cell_eighths[cell_place] = result.geometry;
+  }
+  return {};
+}
+
+// For this file only: pass 4 (step 3b). Writes the liquid-covered open centre of every face place of the blocks of the
+// range, in ascending face place, and stops at the first failure.
+std::expected<void, PressureFailure> ApplyFacePieceCentrePass(const LiquidSurfaceCall& call) {
+  const std::uint32_t first_place = call.blocks.first_block * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+  const std::uint32_t end_place =
+      first_place + (call.blocks.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock));
+  for (std::uint32_t face_place = first_place; face_place < end_place; ++face_place) {
+    const FacePieceCentreResult result = ComputeFacePieceCentreAt(call, face_place);
+    if (result.error != PressureError::kNone) {
+      return std::unexpected(ToLiquidSurfaceItemFailure(result.error, kPassFacePieceCentres, face_place));
+    }
+    call.face_piece_centres[face_place] = result.centre;
+  }
+  return {};
 }
 
 // For this file only: the record of the curvature points of the cell place `cell_place`, or null when `records` has
@@ -252,7 +308,8 @@ std::expected<GeometrySnapshot, PressureFailure>
 FindLiquidSurface(const LiquidSurfaceInputs& inputs, PressureBuffers& buffers) {
   // Steps: 1 check the numbers  2 check the arrays are given  3 check the range  4 check the arrays hold the grid
   //   5 check the processors  then the passes: pass 1 the cells (steps 2, 3 and 8 of the design), pass 2 the face
-  //   pieces (steps 4 and 5), pass 5 the curvature and the step limit (steps 6 and 7)
+  //   pieces (steps 4 and 5), pass 3 the cell eighths and pass 4 the face piece centres (step 3b, only with a viscous
+  //   ingredient), pass 5 the curvature and the step limit (steps 6 and 7)
   PressureArrays& arrays = ToPressureArrays(buffers);
   if (const std::expected<void, PressureFailure> checked = CheckNumbers(inputs); !checked.has_value()) {
     return std::unexpected(checked.error());
@@ -276,6 +333,12 @@ FindLiquidSurface(const LiquidSurfaceInputs& inputs, PressureBuffers& buffers) {
   if (const std::expected<void, PressureFailure> bound = BindGeometryArrays(*inputs.grid, arrays); !bound.has_value()) {
     return std::unexpected(bound.error());
   }
+  if (inputs.has_viscous_ingredient) {
+    if (const std::expected<void, PressureFailure> bound = BindViscousArrays(*inputs.grid, arrays);
+        !bound.has_value()) {
+      return std::unexpected(bound.error());
+    }
+  }
   const LiquidSurfaceCall call = {
       .tables = inputs.grid->tables(RunOn::kCpu),
       .blocks = inputs.blocks,
@@ -285,6 +348,8 @@ FindLiquidSurface(const LiquidSurfaceInputs& inputs, PressureBuffers& buffers) {
       .solid_normal_velocity = inputs.solids.solid_normal_velocity->data(),
       .cells = arrays.cell_geometry.data(),
       .face_pieces = arrays.face_piece_geometry.data(),
+      .cell_eighths = inputs.has_viscous_ingredient ? arrays.cell_eighths.data() : nullptr,
+      .face_piece_centres = inputs.has_viscous_ingredient ? arrays.face_piece_centres.data() : nullptr,
   };
   if (const std::expected<void, PressureFailure> passed = ApplyCellPass(call); !passed.has_value()) {
     return std::unexpected(passed.error());
@@ -292,6 +357,16 @@ FindLiquidSurface(const LiquidSurfaceInputs& inputs, PressureBuffers& buffers) {
   const std::expected<std::uint32_t, PressureFailure> lengthened_distance_count = ApplyFacePiecePass(call);
   if (!lengthened_distance_count.has_value()) {
     return std::unexpected(lengthened_distance_count.error());
+  }
+
+  // Step 3b: the cell eighths and the open centres, only with a viscous ingredient.
+  if (inputs.has_viscous_ingredient) {
+    if (const std::expected<void, PressureFailure> passed = ApplyCellEighthPass(call); !passed.has_value()) {
+      return std::unexpected(passed.error());
+    }
+    if (const std::expected<void, PressureFailure> passed = ApplyFacePieceCentrePass(call); !passed.has_value()) {
+      return std::unexpected(passed.error());
+    }
   }
 
   // Steps 6 and 7: curvature and the step limit, only with surface tension.
@@ -327,8 +402,8 @@ FindLiquidSurface(const LiquidSurfaceInputs& inputs, PressureBuffers& buffers) {
       .grid_version = inputs.grid->version(),
       .lengthened_distance_count = *lengthened_distance_count,
       .surface_tension_step_limit = surface_tension_step_limit,
-      .cell_eighths = nullptr,
-      .face_piece_centres = nullptr,
+      .cell_eighths = inputs.has_viscous_ingredient ? &arrays.cell_eighths : nullptr,
+      .face_piece_centres = inputs.has_viscous_ingredient ? &arrays.face_piece_centres : nullptr,
       .step_try = inputs.step_try,
       .arrays_step_try = &arrays.geometry_step_try,
   };

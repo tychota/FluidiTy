@@ -211,7 +211,10 @@ struct LiquidSurfaceInputs {
   // the curvature cells (has_curvature_points), so it was made with a surface tension above 0.
   double surface_tension_max = 0;
   double lightest_density = 0;  // kg/m3, finite and not negative; above 0 when surface_tension_max is above 0.
-  bool has_viscous_ingredient = false;  // Not read: the cell eighths and the face piece centres are not written.
+  // true: passes 3 and 4 write the cell eighths and the face piece centres, and the snapshot points at them; the
+  // buffers must have been built with has_viscous_ingredient. false: both arrays are left alone and the snapshot has
+  // null pointers.
+  bool has_viscous_ingredient = false;
   std::uint64_t step_try = 0;  // Which try of which step this is. Not 0: 0 means "no valid arrays".
 };
 
