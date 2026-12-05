@@ -1,0 +1,19 @@
+src/fluidity/pressure/surface_tension.test.cc
+  s_692660330c23af::t_70a8d02371fd2a 16,32-34,44-56,69-73,87-94,98,130,151
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3de8ada32c0fbf8ea9fc2a42f9b89c40a3175651",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
