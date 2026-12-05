@@ -1,0 +1,65 @@
+// The memory estimate of the pressure module: every array its builder takes from the run's memory.
+//
+// Purpose: let the step add up the memory of pressure and reserve it before any buffer exists.
+//
+// Idea: each buffer is one entry, listed in the order the builder takes its pieces, so ComputeRunMemoryBytes of the
+//   estimate equals the bytes the builder hands out. The figures are sizeof of each stored element, never the
+//   packed size of its fields. Entries that hold one value per cell, face piece or corner are counted per place;
+//   entries that depend on another limit state their own count. This version is the one-piece layout: the entries of
+//   blocking material faces and sealed gas blobs come with task 53, and the batched layout (max_loaded_blocks, the
+//   loaded piece and the CPU entries) with task 71.
+//
+// Words:
+//   memory estimate  the list of entries of a module or a run: every array it will allocate
+//   entry            one line of a memory estimate: one buffer, or a group of identical buffers, and its size
+// Owns:    BuildPressureMemoryEstimate
+// Uses:    CPU-only guard (base/cpu_only.h), MemoryEstimateEntry (base/memory_count.h), RunOn (base/run_on.h),
+//          BufferSizes (pressure/pressure_buffers.h)
+// Used by: ComputeBufferBytes and the builder of the pressure buffers, whose tests compare the two
+// Read:    docs/method-paper/fluidity-method.typ <sec-memory-estimate>
+
+#pragma once
+
+// The guard comes first, so GPU code that includes this file stops at the guard before any library header.
+#include "fluidity/base/cpu_only.h"
+
+#include <vector>
+
+#include "fluidity/base/memory_count.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/pressure/pressure_buffers.h"
+
+namespace fluidity::pressure {
+
+// Builds the entries of the pressure buffers, one per buffer, named "pressure: <what>", all MemoryWhere::kRunOn and
+// KeptFor::kOneStepTry.
+//
+// Method: entries, in this order (copies 1 unless stated; sizes are sizeof of the stored element):
+//   1 corner distances to liquid and to solid (corner places, 8 bytes); the corner and centre distances of one
+//     material (8 bytes, copies max_boundary_materials).
+//   2 cell geometry, centre distance, distances at curvature points (cell places); face piece geometry (face places).
+//   3 cell eighths (96 bytes per cell place) and face piece centres (24 bytes per face place), only with
+//     has_viscous_ingredient.
+//   4 material boundaries (one per face place at most), cell equations, equation of each cell, first equation of each
+//     cell block, connections (one per face place at most), connection offsets (max_cells + 1) and connection pairs
+//     (2 per connection, 8 bytes).
+//   5 the ladder: weights (8 bytes, copies 2), member lists and the big cell of each cell (4 bytes), each at
+//     8/7 of max_cells rounded up, since the rungs after the first add under 1/7 of it when cells merge by 8.
+//   6 direct-solve factors (max_direct_solve_values doubles, default 32 * max_cells), solve vectors (8 bytes per
+//     cell place, copies 7), blob labels, blobs, block partials, air pocket keys and order (8 bytes each per cell
+//     place: 16 per cell), guided inverse mass (288 bytes per free solid, filled with M^-1), force sums (48 bytes per
+//     free solid; the type comes with the free-solid task), the progress record (one item of 64 bytes; the type comes
+//     with the status record task).
+//   7 the sum buffers and the order buffers of `run_on`, one entry each: kGivenCount, bytes_each 1, given_count the
+//     bytes of ComputeSumBuffersSize at max_cells / 64 values and of ComputeOrderBuffersSize at max_face_pieces
+//     items. The GPU holds both, the CPU holds the order buffers' digit counts and a second sequence.
+// Units: bytes, through ComputeMemoryBytes and ComputeRunMemoryBytes.
+// Example: 10 cell blocks (640 cells, 2,400 face pieces): the cell eighths take 640 * 96 bytes and the face piece
+//   centres 2,400 * 24 bytes when has_viscous_ingredient is set, and nothing when it is not.
+// Requires: sizes as BufferSizes states. max_loaded_blocks, max_blocking_material_faces and max_sealed_gas_blobs are
+//   not read yet: this is the one-piece layout.
+// Fails: never.
+// Read: docs/method-paper/fluidity-method.typ <sec-memory-estimate>
+std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& sizes, RunOn run_on);
+
+}  // namespace fluidity::pressure
