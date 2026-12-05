@@ -1,0 +1,31 @@
+docs/glossary.md
+  s_692660330c23af::t_0c1b83af1f50c6 239
+src/fluidity/pressure/material_boundary.h
+  s_692660330c23af::t_e4241f37f4c6b6 57-61,81-94,99-101,118,122,124-125,129-133
+src/fluidity/pressure/material_boundary.test.cc
+  s_692660330c23af::t_894968099f49cd 185-192,241-244
+src/fluidity/pressure/material_boundary_steps.h
+  s_692660330c23af::t_4e1262856fd279 6-24,29-30,32-34,110-128,130-131,133-147,150,154-170,172-176,180,183,187-188,193,197-237,243-246,251-255,257,288-293,303-309,312-320,323-325
+src/fluidity/pressure/material_boundary_steps.shared.gpu_compile.test.cu
+  s_692660330c23af::t_902f50f7f282a8 4-8,39-49
+src/fluidity/pressure/testing/pressure_scenes.h
+  s_692660330c23af::t_be21084210016d 293-295
+tests/pressure/material_boundary_shapes.test.cc
+  s_692660330c23af::t_c5b9cbb400f8e4 9,31,147-155,157,159-169,173-174,177-179,182-202,212-224,401,441-523,531,536,550-554,572-574,586-587,589-596,619-830
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3b49f8d86ad117fa8ff772e30603f98e3e7b617a",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
