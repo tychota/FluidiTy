@@ -3,11 +3,13 @@ fluidity_add_headers(
   block_sums.h
   block_sums_steps.h
   cell_equation_math.h
+  distance_to_surface_steps.h
   failure_mapping.h
   free_solid_guide_math.h
   geometry_clip_math.h
   geometry_snapshot.h
   geometry_types.h
+  liquid_surface.h
   open_sea.h
   open_sea_math.h
   open_sea_relaxation_gpu.h
@@ -28,6 +30,7 @@ target_sources(
   fluidity
   PRIVATE
     block_sums_cpu.cc
+    distance_to_surface_cpu.cc
     open_sea_cpu.cc
     open_sea_relaxation_cpu.cc
     pressure_buffers_cpu.cc
@@ -116,6 +119,11 @@ fluidity_add_test(
   SOURCES open_sea_relaxation_steps.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
+fluidity_add_test(
+  pressure_distance_to_surface_steps_shared_gpu_compile_test
+  SOURCES distance_to_surface_steps.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
 fluidity_add_test(pressure_open_sea_math_test SOURCES open_sea_math.test.cc LABEL cpu)
 fluidity_add_test(
   pressure_open_sea_math_shared_gpu_compile_test
@@ -133,6 +141,12 @@ fluidity_add_test(
   pressure_open_sea_relaxation_no_gpu_test
   SOURCES open_sea.relaxation.no_gpu.test.cc
   LABEL no_gpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_liquid_surface_distance_test
+  SOURCES liquid_surface.distance.test.cc
+  LABEL cpu
   LINKS fluidity_pressure_test_support
 )
 fluidity_add_test(pressure_memory_estimate_test SOURCES pressure_memory_estimate.test.cc LABEL cpu)

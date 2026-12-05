@@ -1,0 +1,983 @@
+#include "fluidity/pressure/liquid_surface.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <limits>
+#include <memory>
+#include <span>
+#include <utility>
+#include <vector>
+
+#include "fluidity/base/run_on.h"
+#include "fluidity/base/vec3.h"
+#include "fluidity/grid/cell_corners.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/staggered_grid.h"
+#include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/particles/add_particles.h"
+#include "fluidity/particles/group_particles_by_block.h"
+#include "fluidity/particles/particle_fields.h"
+#include "fluidity/particles/particles.h"
+#include "fluidity/particles/particles_error.h"
+#include "fluidity/particles/particles_try.h"
+#include "fluidity/particles/testing/particles_support.h"
+#include "fluidity/pressure/distance_to_surface_steps.h"
+#include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_buffers_access.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_status_record.h"
+#include "fluidity/pressure/surface_tension.h"
+#include "fluidity/pressure/testing/pressure_scenes.h"
+
+namespace fluidity::pressure {
+namespace {
+
+constexpr double kTolerance = 1e-13;  // m. Distances here are a few operations on numbers of the size of 0.1 m.
+constexpr double kCellWidth = 0.05;  // m, the cells of the box scenes.
+constexpr double kDistanceCap = 0.1;  // m, 2 cell widths of the box scenes.
+constexpr double kQuarterWidthRadius = 0.25;  // Radius of the unit scenes, in cell widths.
+constexpr double kHalfWidthRadius = 0.5;  // The default radius, in cell widths.
+constexpr double kWaterSurfaceTension = 0.0728;  // N/m.
+constexpr std::uint32_t kBoxBlockCount = 8;  // 8 x 8 x 8 cells, 4 x 4 x 4 per block.
+constexpr std::uint64_t kMarkBefore = 7;  // A geometry mark that a call may leave or set to 0.
+
+// The limits of buffers for `block_count` cell blocks, with two one-material fields.
+BufferSizes BuildSizesForBlocks(std::uint32_t block_count) {
+  return {
+      .max_cells = block_count * 64,
+      .max_face_pieces = block_count * 240,
+      .max_corners = block_count * 125,
+      .max_air_pockets = 8,
+      .max_free_solids = 3,
+      .max_boundary_materials = 2,
+  };
+}
+
+std::vector<particles::MaterialParticlesSettings> BuildLiquids(std::size_t count) {
+  std::vector<particles::MaterialParticlesSettings> materials;
+  for (std::size_t material = 0; material < count; ++material) {
+    materials.push_back({
+        .material_id = material + 1,
+        .ingredient_count = 1,
+        .max_particle_count = particles::kTestMaxParticleCount,
+    });
+  }
+  return materials;
+}
+
+// A grid, its particles in one open try, and buffers. Move-only through its members.
+struct Scene {
+  grid::TestGrid test_grid;
+  std::unique_ptr<particles::TestParticles> owner;
+  particles::ParticlesTry particles_try;
+  PressureBuffersHeld held;
+};
+
+// How the particles of a scene stand in a cell.
+enum class Layout : std::uint8_t {
+  kOnePerCell,  // One particle at the cell's centre.
+  kEighths,  // Eight particles, each at the centre of one eighth of the cell.
+};
+
+// The particles of every active cell of `tables` whose centre is below `z_limit` (m), of the size level of the cell.
+// Mass and volume are those of a ball of water of the particle's share of the cell; no distance reads them.
+std::vector<particles::TestParticle> BuildParticleList(const grid::GridTables& tables, double z_limit, Layout layout) {
+  std::vector<particles::TestParticle> listed;
+  const std::uint32_t place_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  for (std::uint32_t place = 0; place < place_count; ++place) {
+    const grid::CellPlaceIndex cell = {.value = place};
+    if (!grid::ComputeIsActiveCellPlace(tables, cell)) {
+      continue;
+    }
+    const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+    if (centre.z >= z_limit) {
+      continue;
+    }
+    const grid::SizeLevel size_level = grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell));
+    const double width = grid::ComputeCellWidth(tables.frame, size_level);
+    const std::uint32_t count = layout == Layout::kEighths ? 8U : 1U;
+    for (std::uint32_t eighth = 0; eighth < count; ++eighth) {
+      const double quarter = layout == Layout::kEighths ? width / 4 : 0.0;
+      listed.push_back({
+          .position =
+              {
+                  .x = centre.x + (((eighth & 1U) != 0 ? 1.0 : -1.0) * quarter),
+                  .y = centre.y + (((eighth & 2U) != 0 ? 1.0 : -1.0) * quarter),
+                  .z = centre.z + (((eighth & 4U) != 0 ? 1.0 : -1.0) * quarter),
+              },
+          .size_level = particles::ToParticleSizeLevel(size_level),
+          .mass = 1.0,
+          .rest_volume = width * width * width / static_cast<double>(count),
+      });
+    }
+  }
+  return listed;
+}
+
+// The scene of `listed` particles, all of material 0, over `test_grid`, with `material_count` liquid materials and
+// buffers built for `sizes`; null when a build fails.
+std::unique_ptr<Scene> BuildSceneFromParticles(
+    grid::TestGrid test_grid,
+    std::span<const particles::TestParticle> listed,
+    std::size_t material_count,
+    const BufferSizes& sizes
+) {
+  const std::vector<particles::MaterialParticlesSettings> materials = BuildLiquids(material_count);
+  auto built = particles::BuildTestParticles(
+      materials,
+      std::max<std::size_t>(listed.size(), 1),
+      test_grid.grid.max_cell_blocks()
+  );
+  auto held = BuildHeldPressureBuffers(sizes, RunOn::kCpu);
+  EXPECT_TRUE(built.has_value() && held.has_value());
+  if (!built.has_value() || !held.has_value()) {
+    return nullptr;
+  }
+  auto owner = std::make_unique<particles::TestParticles>(std::move(*built));
+  auto particles_try = particles::BuildTry(owner->particles);
+  EXPECT_TRUE(particles_try.has_value());
+  if (!particles_try.has_value()) {
+    return nullptr;
+  }
+  const particles::NewParticlesArrays arrays = particles::BuildNewParticlesArrays(listed);
+  const auto added =
+      particles::AddParticles(*particles_try, 0, arrays.ToNewParticles(), particles::AddReason::kFromSource);
+  EXPECT_TRUE(added.has_value());
+  EXPECT_TRUE(particles::GroupParticlesByBlock(*particles_try, test_grid.grid).has_value());
+  return std::make_unique<Scene>(
+      Scene{std::move(test_grid), std::move(owner), std::move(*particles_try), std::move(*held)}
+  );
+}
+
+// The box of 8 x 8 x 8 cells of 0.05 m with one particle at the centre of each cell whose centre is below `z_limit`.
+std::unique_ptr<Scene> BuildBoxScene(double z_limit, std::size_t material_count) {
+  auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = 8, .y = 8, .z = 8});
+  EXPECT_TRUE(test_grid.has_value());
+  if (!test_grid.has_value()) {
+    return nullptr;
+  }
+  const std::vector<particles::TestParticle> listed =
+      BuildParticleList(test_grid->grid.tables(RunOn::kCpu), z_limit, Layout::kOnePerCell);
+  return BuildSceneFromParticles(std::move(*test_grid), listed, material_count, BuildSizesForBlocks(kBoxBlockCount));
+}
+
+SurfaceDistanceInputs BuildInputs(const Scene& scene, std::span<const std::uint8_t> mask, double radius_in_widths) {
+  return {
+      .grid = &scene.test_grid.grid,
+      .blocks = scene.test_grid.grid.all_blocks(),
+      .particles_try = &scene.particles_try,
+      .material_is_counted = mask,
+      .particle_radius_in_cell_widths = radius_in_widths,
+  };
+}
+
+std::uint64_t& ToGeometryMark(Scene& scene) {
+  return ToPressureArrays(*scene.held.buffers).geometry_step_try;
+}
+
+// Copies `count` values of `buffer`, so a later call can be compared with what the buffer held.
+std::vector<double> CopyValues(const Buffer<double>& buffer, std::size_t count) {
+  std::vector<double> values;
+  values.resize(count);
+  for (std::size_t index = 0; index < count; ++index) {
+    values[index] = buffer.data()[index];
+  }
+  return values;
+}
+
+// The distance to the surface at `point` by a scan of every particle of `fields`, in m, capped at `cap`: the
+// definition, written with std::sqrt and a radius from the width of each particle's own size level.
+double ComputeDistanceByScan(
+    const particles::ParticleFields& fields,
+    const grid::GridFrame& frame,
+    double radius_in_widths,
+    Vec3 point,
+    double cap
+) {
+  double distance = cap;
+  for (std::size_t particle = 0; particle < fields.particle_count; ++particle) {
+    const Vec3 offset = point - fields.position[particle];
+    const double width = grid::ComputeCellWidth(frame, particles::ToSizeLevel(fields.size_level[particle]));
+    const double length = std::sqrt((offset.x * offset.x) + (offset.y * offset.y) + (offset.z * offset.z));
+    distance = std::min(distance, length - (radius_in_widths * width));
+  }
+  return distance;
+}
+
+// The particle arrays of material 0 over every block of `grid_of_particles`, from the open try.
+particles::ParticleFields
+ReadMaterialZero(const particles::ParticlesTry& particles_try, const grid::StaggeredGrid& grid_of_particles) {
+  const auto fields = particles::BuildFieldsToRead(particles_try, 0, grid_of_particles.all_blocks());
+  EXPECT_TRUE(fields.has_value());
+  return fields.has_value() ? *fields : particles::ParticleFields{};
+}
+
+// Checks every corner place and every cell place of `distances` against the scan of the particles of `fields`, in a
+// grid of one size level.
+void CheckAgainstScan(
+    const grid::StaggeredGrid& staggered_grid,
+    const particles::ParticleFields& fields,
+    const SurfaceDistances& distances,
+    double radius_in_widths
+) {
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  const std::uint32_t corner_count = tables.block_count * static_cast<std::uint32_t>(grid::kCornerPlacesPerBlock);
+  const std::uint32_t cell_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  const double cap = 2.0 * tables.frame.biggest_cell_width;
+  for (std::uint32_t place = 0; place < corner_count; ++place) {
+    const Vec3 position = grid::ComputeCornerPosition(tables, {.value = place});
+    const double expected = ComputeDistanceByScan(fields, tables.frame, radius_in_widths, position, cap);
+    EXPECT_NEAR(distances.at_corners->data()[place], expected, kTolerance) << "corner place " << place;
+  }
+  for (std::uint32_t place = 0; place < cell_count; ++place) {
+    const Vec3 position = grid::ComputeCellCenter(tables, {.value = place});
+    const double expected = ComputeDistanceByScan(fields, tables.frame, radius_in_widths, position, cap);
+    EXPECT_NEAR(distances.at_centers->data()[place], expected, kTolerance) << "cell place " << place;
+  }
+}
+
+// The corner place whose position is within 1e-12 m of `point`; kNoIndex when none.
+std::uint32_t FindCornerPlaceAt(const grid::GridTables& tables, Vec3 point) {
+  const std::uint32_t corner_count = tables.block_count * static_cast<std::uint32_t>(grid::kCornerPlacesPerBlock);
+  for (std::uint32_t place = 0; place < corner_count; ++place) {
+    const Vec3 position = grid::ComputeCornerPosition(tables, {.value = place});
+    const bool is_there = std::abs(position.x - point.x) < 1e-12 && std::abs(position.y - point.y) < 1e-12
+        && std::abs(position.z - point.z) < 1e-12;
+    if (is_there) {
+      return place;
+    }
+  }
+  return grid::kNoIndex;
+}
+
+// The box with one particle of material 0 at `position`, of size level 0.
+std::unique_ptr<Scene> BuildOneParticleScene(Vec3 position) {
+  auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = 8, .y = 8, .z = 8});
+  EXPECT_TRUE(test_grid.has_value());
+  if (!test_grid.has_value()) {
+    return nullptr;
+  }
+  const std::array<particles::TestParticle, 1> listed = {{{
+      .position = position,
+      .size_level = particles::ParticleSizeLevel{0},
+      .mass = 1.0,
+      .rest_volume = 1e-3,
+  }}};
+  return BuildSceneFromParticles(std::move(*test_grid), listed, 1, BuildSizesForBlocks(kBoxBlockCount));
+}
+
+TEST(ComputeDistanceToSurface, OneParticle_IsDistanceMinusRadius) {
+  // One particle at the corner {0.2, 0.2, 0.2} m of the box, radius 0.25 widths = 0.0125 m.
+  const std::unique_ptr<Scene> scene = BuildOneParticleScene({.x = 0.2, .y = 0.2, .z = 0.2});
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 1> mask = {1};
+  const SurfaceDistanceInputs inputs = {
+      .grid = &scene->test_grid.grid,
+      .blocks = scene->test_grid.grid.all_blocks(),
+      .particles_try = &scene->particles_try,
+      .material_is_counted = mask,
+      .particle_radius_in_cell_widths = kQuarterWidthRadius,
+  };
+
+  const auto distances = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+
+  ASSERT_TRUE(distances.has_value());
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  // The corner 0.05 m away on x: 0.05 - 0.0125 = 0.0375 m. The particle's own corner: -0.0125 m. A corner 0.35 m away:
+  // the cap, 2 widths = 0.1 m.
+  const std::uint32_t near_place = FindCornerPlaceAt(tables, {.x = 0.25, .y = 0.2, .z = 0.2});
+  const std::uint32_t own_place = FindCornerPlaceAt(tables, {.x = 0.2, .y = 0.2, .z = 0.2});
+  const std::uint32_t far_place = FindCornerPlaceAt(tables, {.x = 0.4, .y = 0.0, .z = 0.0});
+  ASSERT_NE(near_place, grid::kNoIndex);
+  ASSERT_NE(own_place, grid::kNoIndex);
+  ASSERT_NE(far_place, grid::kNoIndex);
+  EXPECT_NEAR(distances->at_corners->data()[near_place], 0.0375, kTolerance);
+  EXPECT_NEAR(distances->at_corners->data()[own_place], -0.0125, kTolerance);
+  EXPECT_EQ(distances->at_corners->data()[far_place], kDistanceCap);
+  EXPECT_EQ(distances->grid_version.value, scene->test_grid.grid.version().value);
+  EXPECT_EQ(distances->block_count, kBoxBlockCount);
+  const particles::ParticleFields fields = ReadMaterialZero(scene->particles_try, scene->test_grid.grid);
+  CheckAgainstScan(scene->test_grid.grid, fields, *distances, kQuarterWidthRadius);
+}
+
+TEST(ComputeDistanceToSurface, FarFromParticles_IsCappedAtTwoWidths) {
+  const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 1);  // 8 particles in each of the 256 cells below 0.2 m.
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 1> mask = {1};
+
+  const auto distances = ComputeDistanceToSurface(BuildInputs(*scene, mask, kQuarterWidthRadius), *scene->held.buffers);
+
+  ASSERT_TRUE(distances.has_value());
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  // The top plane z = 0.4 m is 0.2125 m above the highest particle centre: 0.2 m from its ball, above the cap.
+  std::size_t top_count = 0;
+  for (std::uint32_t place = 0; place < kBoxBlockCount * 125U; ++place) {
+    if (std::abs(grid::ComputeCornerPosition(tables, {.value = place}).z - 0.4) < 1e-12) {
+      EXPECT_EQ(distances->at_corners->data()[place], kDistanceCap) << "corner place " << place;
+      ++top_count;
+    }
+  }
+  EXPECT_EQ(top_count, 4U * 25U);  // The top lattice plane of each of the 4 blocks at the top, 25 places each.
+  // A corner among the particles is inside the balls only when the radius allows: with 0.25 widths it is below the cap.
+  const std::uint32_t inside_place = FindCornerPlaceAt(tables, {.x = 0.1, .y = 0.1, .z = 0.1});
+  ASSERT_NE(inside_place, grid::kNoIndex);
+  EXPECT_LT(distances->at_corners->data()[inside_place], kDistanceCap);
+}
+
+TEST(ComputeDistanceToSurface, UncountedMaterial_IsNotRead) {
+  const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 2);  // The particles are material 0's.
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 2> only_material_one = {0, 1};
+  const std::array<std::uint8_t, 2> only_material_zero = {1, 0};
+
+  const auto without = ComputeDistanceToSurface(BuildInputs(*scene, only_material_one, 0.5), *scene->held.buffers);
+
+  ASSERT_TRUE(without.has_value());
+  const std::size_t corner_count = kBoxBlockCount * 125U;
+  for (std::size_t place = 0; place < corner_count; ++place) {
+    ASSERT_EQ(without->at_corners->data()[place], kDistanceCap) << "corner place " << place;
+  }
+  for (std::size_t place = 0; place < kBoxBlockCount * 64U; ++place) {
+    ASSERT_EQ(without->at_centers->data()[place], kDistanceCap) << "cell place " << place;
+  }
+  const auto with = ComputeDistanceToSurface(BuildInputs(*scene, only_material_zero, 0.5), *scene->held.buffers);
+  ASSERT_TRUE(with.has_value());
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  const std::uint32_t inside_place = FindCornerPlaceAt(tables, {.x = 0.1, .y = 0.1, .z = 0.1});
+  ASSERT_NE(inside_place, grid::kNoIndex);
+  EXPECT_LT(with->at_corners->data()[inside_place], kDistanceCap);
+}
+
+TEST(ComputeDistanceToSurface, OneMaterialField_LeavesAllLiquidsFieldUntouched) {
+  const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 2);
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 2> both = {1, 1};
+  const std::size_t corner_count = kBoxBlockCount * 125U;
+  const std::size_t cell_count = kBoxBlockCount * 64U;
+  const PressureArrays& arrays = ToPressureArrays(*scene->held.buffers);
+  const auto all_liquids = ComputeDistanceToSurface(BuildInputs(*scene, both, 0.5), *scene->held.buffers);
+  ASSERT_TRUE(all_liquids.has_value());
+  EXPECT_EQ(all_liquids->at_corners, &arrays.corner_distance_to_liquid);
+  EXPECT_EQ(all_liquids->at_centers, &arrays.centre_distance);
+  const std::vector<double> corners_before = CopyValues(arrays.corner_distance_to_liquid, corner_count);
+  const std::vector<double> centres_before = CopyValues(arrays.centre_distance, cell_count);
+  // Both one-material buffers hold nothing yet: the all-liquids call wrote none of them.
+  for (std::size_t place = 0; place < corner_count; ++place) {
+    ASSERT_EQ(arrays.one_material_corner_distances[1].data()[place], 0.0);
+  }
+
+  // Material 1 has no particle: its own field is the cap everywhere, in the buffers numbered 1 (its rank among the
+  // two).
+  SurfaceDistanceInputs one_material = BuildInputs(*scene, both, 0.5);
+  one_material.material_index = 1;
+  const auto only_one = ComputeDistanceToSurface(one_material, *scene->held.buffers);
+
+  ASSERT_TRUE(only_one.has_value());
+  EXPECT_EQ(only_one->at_corners, &arrays.one_material_corner_distances[1]);
+  EXPECT_EQ(only_one->at_centers, &arrays.one_material_centre_distances[1]);
+  for (std::size_t place = 0; place < corner_count; ++place) {
+    ASSERT_EQ(only_one->at_corners->data()[place], kDistanceCap) << "corner place " << place;
+    ASSERT_EQ(arrays.corner_distance_to_liquid.data()[place], corners_before[place]) << "corner place " << place;
+  }
+  for (std::size_t place = 0; place < cell_count; ++place) {
+    ASSERT_EQ(arrays.centre_distance.data()[place], centres_before[place]) << "cell place " << place;
+  }
+  // Material 0 holds the particles, so its field equals the all-liquids field, in the buffers numbered 0.
+  one_material.material_index = 0;
+  const auto first_only = ComputeDistanceToSurface(one_material, *scene->held.buffers);
+  ASSERT_TRUE(first_only.has_value());
+  EXPECT_EQ(first_only->at_corners, &arrays.one_material_corner_distances[0]);
+  for (std::size_t place = 0; place < corner_count; ++place) {
+    ASSERT_EQ(first_only->at_corners->data()[place], corners_before[place]) << "corner place " << place;
+  }
+}
+
+TEST(ComputeDistanceToSurface, MoreMaterialFieldsThanBuffers_IsBadInput) {
+  const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 3);
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 3> all_three = {1, 1, 1};
+  const std::array<std::uint8_t, 3> two = {1, 1, 0};
+  // The buffers hold 2 one-material fields (max_boundary_materials 2); 3 counted materials need 3.
+  SurfaceDistanceInputs inputs = BuildInputs(*scene, all_three, 0.5);
+  inputs.material_index = 0;
+
+  const auto too_many = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+
+  ASSERT_FALSE(too_many.has_value());
+  EXPECT_EQ(too_many.error().error, PressureError::kBadInput);
+  EXPECT_EQ(too_many.error().magnitude, 3.0);
+  inputs.material_is_counted = two;
+  EXPECT_TRUE(ComputeDistanceToSurface(inputs, *scene->held.buffers).has_value());
+  // The all-liquids field has no such limit.
+  inputs.material_is_counted = all_three;
+  inputs.material_index = kAllLiquidMaterials;
+  EXPECT_TRUE(ComputeDistanceToSurface(inputs, *scene->held.buffers).has_value());
+}
+
+TEST(ComputeDistanceToSurface, SurfaceTensionZero_HasNoCurvaturePoints) {
+  const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 1);
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 1> mask = {1};
+  SurfaceDistanceInputs inputs = BuildInputs(*scene, mask, kHalfWidthRadius);
+
+  const auto without_tension = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+
+  ASSERT_TRUE(without_tension.has_value());
+  EXPECT_TRUE(without_tension->around_surface_cells.empty());
+  inputs.surface_tension_max = kWaterSurfaceTension;
+  const auto with_tension = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+  ASSERT_TRUE(with_tension.has_value());
+  // The liquid is the 4 layers of cells below 0.2 m, 8 x 8 each: the cells of the bottom and top layers touch the grid
+  // edge or air, the cells of the two layers between them do so only at the 28 cells beside a side of the box.
+  // 64 + 64 + 28 + 28 = 184.
+  EXPECT_EQ(with_tension->around_surface_cells.size(), 184U);
+}
+
+TEST(ComputeDistanceToSurface, CurvatureCells_AreAscendingWithTheirPointDistances) {
+  const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 1);
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 1> mask = {1};
+  SurfaceDistanceInputs inputs = BuildInputs(*scene, mask, kHalfWidthRadius);
+  inputs.surface_tension_max = kWaterSurfaceTension;
+
+  const auto distances = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+
+  ASSERT_TRUE(distances.has_value());
+  const std::span<const DistancesAtCurvaturePoints> cells = distances->around_surface_cells;
+  ASSERT_EQ(cells.size(), 184U);
+  for (std::size_t index = 1; index < cells.size(); ++index) {
+    ASSERT_LT(cells[index - 1].cell_index.value, cells[index].cell_index.value);
+  }
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  const particles::ParticleFields fields = ReadMaterialZero(scene->particles_try, scene->test_grid.grid);
+  for (const std::size_t index : {std::size_t{0}, std::size_t{91}, std::size_t{183}}) {
+    const Vec3 centre = grid::ComputeCellCenter(tables, cells[index].cell_index);
+    for (int point = 0; point < kCurvaturePointCount; ++point) {
+      const grid::CellCoord offset = ToCurvaturePointOffset(point);
+      const Vec3 position = {
+          .x = centre.x + (offset.x * kCellWidth),
+          .y = centre.y + (offset.y * kCellWidth),
+          .z = centre.z + (offset.z * kCellWidth),
+      };
+      const double expected = ComputeDistanceByScan(fields, tables.frame, kHalfWidthRadius, position, kDistanceCap);
+      EXPECT_NEAR(cells[index].distance[point], expected, kTolerance) << "record " << index << " point " << point;
+    }
+  }
+}
+
+TEST(ComputeDistanceToSurface, RadiusInWidthsNotPositive_IsBadInput) {
+  const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 1);
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 1> mask = {1};
+  for (const double radius_in_widths :
+       {0.0, -0.5, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+    const auto distances = ComputeDistanceToSurface(BuildInputs(*scene, mask, radius_in_widths), *scene->held.buffers);
+
+    ASSERT_FALSE(distances.has_value()) << radius_in_widths;
+    EXPECT_EQ(distances.error().error, PressureError::kBadInput) << radius_in_widths;
+  }
+}
+
+TEST(ComputeDistanceToSurface, SurfaceTensionNegativeOrNotFinite_IsBadInput) {
+  const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 1);
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 1> mask = {1};
+  for (const double surface_tension : {-0.1, std::numeric_limits<double>::quiet_NaN()}) {
+    SurfaceDistanceInputs inputs = BuildInputs(*scene, mask, 0.5);
+    inputs.surface_tension_max = surface_tension;
+
+    const auto distances = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+
+    ASSERT_FALSE(distances.has_value());
+    EXPECT_EQ(distances.error().error, PressureError::kBadInput);
+  }
+}
+
+TEST(ComputeDistanceToSurface, ParticleMovedAfterGrouping_IsParticlesNotGrouped) {
+  const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 1);
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 1> mask = {1};
+  const auto fields = particles::BuildFieldsToChange(
+      scene->particles_try,
+      0,
+      scene->test_grid.grid.all_blocks(),
+      particles::ToFieldList({particles::Field::kPosition})
+  );
+  ASSERT_TRUE(fields.has_value());
+  for (std::size_t particle = 0; particle < fields->particle_count; ++particle) {
+    Vec3 position = fields->position.read[particle];
+    position.x += particle == 0 ? 1e-3 : 0.0;
+    fields->position.write[particle] = position;
+  }
+  ToGeometryMark(*scene) = kMarkBefore;
+
+  const auto distances = ComputeDistanceToSurface(BuildInputs(*scene, mask, 0.5), *scene->held.buffers);
+
+  ASSERT_FALSE(distances.has_value());
+  EXPECT_EQ(distances.error().error, PressureError::kParticlesNotGrouped);
+  // A check that fails changes nothing, the geometry mark included.
+  EXPECT_EQ(ToGeometryMark(*scene), kMarkBefore);
+}
+
+TEST(ComputeDistanceToSurface, ChecksThatFail_LeaveTheGeometryMark) {
+  const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 2);
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 2> both = {1, 1};
+  const std::array<std::uint8_t, 2> none = {0, 0};
+  const std::array<std::uint8_t, 1> wrong_length = {1};
+  const std::array<std::uint8_t, 2> not_a_flag = {1, 2};
+  ToGeometryMark(*scene) = kMarkBefore;
+  SurfaceDistanceInputs inputs = BuildInputs(*scene, wrong_length, 0.5);
+
+  // The mask's length is the material count.
+  auto failed = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(failed.error().error, PressureError::kBadInput);
+  EXPECT_EQ(failed.error().magnitude, 1.0);
+  // Each entry is 0 or 1: entry 1 is 2.
+  inputs.material_is_counted = not_a_flag;
+  failed = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(failed.error().error, PressureError::kBadInput);
+  EXPECT_EQ(failed.error().magnitude, 1.0);
+  // A material index below the material count that is counted.
+  inputs.material_is_counted = both;
+  inputs.material_index = 2;
+  failed = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(failed.error().error, PressureError::kBadInput);
+  // A one-material field of an all-zero mask has no material.
+  inputs.material_is_counted = none;
+  inputs.material_index = 0;
+  failed = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(failed.error().error, PressureError::kBadInput);
+  // A range that ends after the last block, and an empty one.
+  inputs.material_is_counted = both;
+  inputs.material_index = kAllLiquidMaterials;
+  inputs.blocks = {.first_block = 7, .block_count = 2};
+  failed = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(failed.error().error, PressureError::kBadInput);
+  EXPECT_EQ(failed.error().magnitude, 9.0);
+  inputs.blocks = {.first_block = 0, .block_count = 0};
+  failed = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(failed.error().error, PressureError::kBadInput);
+  EXPECT_EQ(ToGeometryMark(*scene), kMarkBefore);
+}
+
+TEST(ComputeDistanceToSurface, BuffersBuiltForFewerBlocks_IsWrongGridVersion) {
+  auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = 8, .y = 8, .z = 8});
+  ASSERT_TRUE(test_grid.has_value());
+  // Buffers for 4 blocks, a grid of 8.
+  const std::vector<particles::TestParticle> listed =
+      BuildParticleList(test_grid->grid.tables(RunOn::kCpu), 0.2, Layout::kOnePerCell);
+  const std::unique_ptr<Scene> scene =
+      BuildSceneFromParticles(std::move(*test_grid), listed, 1, BuildSizesForBlocks(4));
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 1> mask = {1};
+
+  const auto distances = ComputeDistanceToSurface(BuildInputs(*scene, mask, 0.5), *scene->held.buffers);
+
+  ASSERT_FALSE(distances.has_value());
+  EXPECT_EQ(distances.error().error, PressureError::kWrongGridVersion);
+  EXPECT_EQ(distances.error().magnitude, 8.0);
+}
+
+TEST(CheckCallIsOnCpu, AnyGpu_IsRunOnCallFailed) {
+  EXPECT_TRUE(CheckCallIsOnCpu(RunOn::kCpu, RunOn::kCpu, RunOn::kCpu).has_value());
+  const std::array<std::expected<void, PressureFailure>, 3> failures = {
+      CheckCallIsOnCpu(RunOn::kGpu, RunOn::kCpu, RunOn::kCpu),
+      CheckCallIsOnCpu(RunOn::kCpu, RunOn::kGpu, RunOn::kCpu),
+      CheckCallIsOnCpu(RunOn::kCpu, RunOn::kCpu, RunOn::kGpu),
+  };
+  for (const std::expected<void, PressureFailure>& failure : failures) {
+    ASSERT_FALSE(failure.has_value());
+    EXPECT_EQ(failure.error().error, PressureError::kRunOnCallFailed);
+  }
+}
+
+TEST(ComputeDistanceToSurface, AllZeroMask_IsNoLiquid) {
+  const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 2);
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 2> none = {0, 0};
+  SurfaceDistanceInputs inputs = BuildInputs(*scene, none, 0.5);
+  inputs.surface_tension_max = kWaterSurfaceTension;
+
+  const auto distances = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+
+  ASSERT_TRUE(distances.has_value());
+  for (std::size_t place = 0; place < kBoxBlockCount * 125U; ++place) {
+    ASSERT_EQ(distances->at_corners->data()[place], kDistanceCap);
+  }
+  for (std::size_t place = 0; place < kBoxBlockCount * 64U; ++place) {
+    ASSERT_EQ(distances->at_centers->data()[place], kDistanceCap);
+  }
+  EXPECT_TRUE(distances->around_surface_cells.empty());
+}
+
+TEST(ComputeDistanceToSurface, RangeOfOneBlock_FillsEveryCornerAndTheCentresOfThatBlock) {
+  const std::unique_ptr<Scene> scene = BuildOneParticleScene({.x = 0.2, .y = 0.2, .z = 0.2});
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 1> mask = {1};
+  const SurfaceDistanceInputs inputs = {
+      .grid = &scene->test_grid.grid,
+      .blocks = {.first_block = 3, .block_count = 1},
+      .particles_try = &scene->particles_try,
+      .material_is_counted = mask,
+      .particle_radius_in_cell_widths = kQuarterWidthRadius,
+  };
+
+  const auto distances = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+
+  ASSERT_TRUE(distances.has_value());
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  const particles::ParticleFields fields = ReadMaterialZero(scene->particles_try, scene->test_grid.grid);
+  // Every lattice place of the grid is a function of position, so every one of the 8 blocks is written.
+  for (std::uint32_t place = 0; place < kBoxBlockCount * 125U; ++place) {
+    const Vec3 position = grid::ComputeCornerPosition(tables, {.value = place});
+    const double expected = ComputeDistanceByScan(fields, tables.frame, kQuarterWidthRadius, position, kDistanceCap);
+    EXPECT_NEAR(distances->at_corners->data()[place], expected, kTolerance) << "corner place " << place;
+  }
+  // The centres are written for the places of block 3 only.
+  for (std::uint32_t place = 0; place < kBoxBlockCount * 64U; ++place) {
+    const bool is_in_range = place / 64U == 3;
+    if (is_in_range) {
+      const Vec3 position = grid::ComputeCellCenter(tables, {.value = place});
+      const double expected = ComputeDistanceByScan(fields, tables.frame, kQuarterWidthRadius, position, kDistanceCap);
+      EXPECT_NEAR(distances->at_centers->data()[place], expected, kTolerance) << "cell place " << place;
+    } else {
+      EXPECT_EQ(distances->at_centers->data()[place], 0.0) << "cell place " << place;
+    }
+  }
+}
+
+TEST(ComputeDistanceToSurface, RadiusOverflow_IsNotFinite) {
+  // Cells of 2 m: a radius of 1e308 widths is 2e308 m, which is infinity.
+  auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, 2.0, {.x = 4, .y = 4, .z = 4});
+  ASSERT_TRUE(test_grid.has_value());
+  const std::vector<particles::TestParticle> listed =
+      BuildParticleList(test_grid->grid.tables(RunOn::kCpu), 100.0, Layout::kOnePerCell);
+  const std::unique_ptr<Scene> scene =
+      BuildSceneFromParticles(std::move(*test_grid), listed, 1, BuildSizesForBlocks(1));
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 1> mask = {1};
+  ToGeometryMark(*scene) = kMarkBefore;
+
+  const auto distances = ComputeDistanceToSurface(BuildInputs(*scene, mask, 1e308), *scene->held.buffers);
+
+  ASSERT_FALSE(distances.has_value());
+  EXPECT_EQ(distances.error().error, PressureError::kNotFinite);
+  EXPECT_EQ(distances.error().magnitude, 0.0);  // Corner place 0.
+  // The failure came after the first write: the geometry mark is 0 now.
+  EXPECT_EQ(ToGeometryMark(*scene), 0U);
+}
+
+TEST(ComputeDistanceToSurface, GeometryMark_IsZeroAfterTheAllLiquidsFieldAndOneMaterialCurvatureCells) {
+  const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 2);
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 2> both = {1, 1};
+  SurfaceDistanceInputs inputs = BuildInputs(*scene, both, 0.5);
+  inputs.material_index = 1;
+  ToGeometryMark(*scene) = kMarkBefore;
+
+  // One material, no surface tension: only its own field is written, the geometry mark is as it was.
+  ASSERT_TRUE(ComputeDistanceToSurface(inputs, *scene->held.buffers).has_value());
+  EXPECT_EQ(ToGeometryMark(*scene), kMarkBefore);
+  // One material with surface tension also writes the curvature cells of the geometry arrays.
+  inputs.surface_tension_max = kWaterSurfaceTension;
+  ASSERT_TRUE(ComputeDistanceToSurface(inputs, *scene->held.buffers).has_value());
+  EXPECT_EQ(ToGeometryMark(*scene), 0U);
+  // The all-liquids field.
+  ToGeometryMark(*scene) = kMarkBefore;
+  inputs.material_index = kAllLiquidMaterials;
+  inputs.surface_tension_max = 0;
+  ASSERT_TRUE(ComputeDistanceToSurface(inputs, *scene->held.buffers).has_value());
+  EXPECT_EQ(ToGeometryMark(*scene), 0U);
+}
+
+TEST(ComputeDistanceToSurface, ParticlesSizedToTheirCell_NoAirInsideCoarseCells) {
+  // 3 x 3 x 3 coarse cells of 0.1 m, the centre one split into 8 cells of 0.05 m; 8 particles in each cell, of its
+  // size.
+  const contact::DomainBox split_box = {
+      .low_corner = {.x = 0.1, .y = 0.1, .z = 0.1},
+      .high_corner = {.x = 0.2, .y = 0.2, .z = 0.2},
+  };
+  auto test_grid = BuildTwoLevelGrid(RunOn::kCpu, {}, 0.05, {.x = 3, .y = 3, .z = 3}, split_box);
+  ASSERT_TRUE(test_grid.has_value());
+  const std::uint32_t block_count = test_grid->grid.counts().cell_blocks;
+  const std::vector<particles::TestParticle> listed =
+      BuildParticleList(test_grid->grid.tables(RunOn::kCpu), 10.0, Layout::kEighths);
+  const std::unique_ptr<Scene> scene =
+      BuildSceneFromParticles(std::move(*test_grid), listed, 1, BuildSizesForBlocks(block_count));
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 1> mask = {1};
+
+  const auto distances = ComputeDistanceToSurface(BuildInputs(*scene, mask, 0.5), *scene->held.buffers);
+
+  ASSERT_TRUE(distances.has_value());
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  // Every corner and centre of every active cell, coarse and fine, is inside its particles' balls: below 0.
+  std::size_t checked_cell_count = 0;
+  for (std::uint32_t place = 0; place < block_count * 64U; ++place) {
+    const grid::CellPlaceIndex cell = {.value = place};
+    if (!grid::ComputeIsActiveCellPlace(tables, cell)) {
+      continue;
+    }
+    ++checked_cell_count;
+    EXPECT_LT(distances->at_centers->data()[place], 0.0) << "cell place " << place;
+    const grid::CellCorners corners = grid::FindCornerPlaces(tables, cell);
+    for (const grid::CornerPlaceIndex corner : corners.corners) {
+      ASSERT_NE(corner.value, grid::kNoIndex);
+      EXPECT_LT(distances->at_corners->data()[corner.value], 0.0) << "cell place " << place;
+    }
+  }
+  EXPECT_EQ(checked_cell_count, 34U);  // 26 coarse and 8 fine cells.
+  // The coarse corner at the origin has one particle within reach, the cell's own at {0.025, 0.025, 0.025} m, with
+  // radius 0.5 x 0.1 m: sqrt(3) x 0.025 - 0.05 = -0.0066987298 m. One radius in metres, 0.5 x 0.05 m taken from the
+  // fine cells, would give sqrt(3) x 0.025 - 0.025 = +0.0183012702 m: air inside a coarse cell.
+  const std::uint32_t origin_place = FindCornerPlaceAt(tables, {.x = 0.0, .y = 0.0, .z = 0.0});
+  ASSERT_NE(origin_place, grid::kNoIndex);
+  constexpr double kWrongRadiusDistance = 0.0183012702;
+  EXPECT_NEAR(std::sqrt(3.0) * 0.025 - 0.025, kWrongRadiusDistance, 1e-10);
+  EXPECT_NEAR(distances->at_corners->data()[origin_place], (std::sqrt(3.0) * 0.025) - 0.05, kTolerance);
+  EXPECT_LT(distances->at_corners->data()[origin_place], -0.006);
+}
+
+TEST(ComputeDistanceToSurface, PointHeldByTwoBlocks_HoldsOneValueAtEveryPlace) {
+  // The two-level grid of the coarse-cell test, with one particle at {0.025, 0.025, 0.025} m. The point {0.1, 0.1, 0.2}
+  // m is a lattice point of the coarse block (0.1 m cells) and of the fine block (0.05 m cells), which stores it. It is
+  // sqrt(0.075^2 + 0.075^2 + 0.175^2) - 0.05 = 0.15 m from the ball of the particle, above the cap of the fine block,
+  // 0.1 m, and below the cap of the coarse block, 0.2 m: the coarse block's place must hold the fine block's value.
+  const contact::DomainBox split_box = {
+      .low_corner = {.x = 0.1, .y = 0.1, .z = 0.1},
+      .high_corner = {.x = 0.2, .y = 0.2, .z = 0.2},
+  };
+  auto test_grid = BuildTwoLevelGrid(RunOn::kCpu, {}, 0.05, {.x = 3, .y = 3, .z = 3}, split_box);
+  ASSERT_TRUE(test_grid.has_value());
+  const std::uint32_t block_count = test_grid->grid.counts().cell_blocks;
+  const std::array<particles::TestParticle, 1> listed = {{{
+      .position = {.x = 0.025, .y = 0.025, .z = 0.025},
+      .size_level = particles::ParticleSizeLevel{0},
+      .mass = 1.0,
+      .rest_volume = 1e-3,
+  }}};
+  const std::unique_ptr<Scene> scene =
+      BuildSceneFromParticles(std::move(*test_grid), listed, 1, BuildSizesForBlocks(block_count));
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 1> mask = {1};
+
+  const auto distances = ComputeDistanceToSurface(BuildInputs(*scene, mask, 0.5), *scene->held.buffers);
+
+  ASSERT_TRUE(distances.has_value());
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  ASSERT_EQ(tables.block_count, 2U);
+  std::size_t shared_point_count = 0;
+  for (std::uint32_t place = 0; place < block_count * 125U; ++place) {
+    const Vec3 position = grid::ComputeCornerPosition(tables, {.value = place});
+    for (std::uint32_t other = place + 1; other < block_count * 125U; ++other) {
+      const Vec3 other_position = grid::ComputeCornerPosition(tables, {.value = other});
+      const bool is_one_point =
+          position.x == other_position.x && position.y == other_position.y && position.z == other_position.z;
+      if (is_one_point) {
+        ++shared_point_count;
+        ASSERT_EQ(distances->at_corners->data()[place], distances->at_corners->data()[other])
+            << "places " << place << " and " << other;
+      }
+    }
+  }
+  // The coarse block's lattice holds 4 x 4 x 4 of its places inside the fine block's box [0, 0.2]^3: 3 x 3 x 3 points
+  // at multiples of 0.1 m on each axis, 27 in all.
+  EXPECT_EQ(shared_point_count, 27U);
+  const std::uint32_t coarse_place = FindCornerPlaceAt(tables, {.x = 0.1, .y = 0.1, .z = 0.2});
+  ASSERT_NE(coarse_place, grid::kNoIndex);
+  EXPECT_EQ(distances->at_corners->data()[coarse_place], 0.1);
+}
+
+// The active cell place whose centre is within 1e-12 m of `point`; kNoIndex when none.
+std::uint32_t FindCellPlaceAt(const grid::GridTables& tables, Vec3 point) {
+  const std::uint32_t place_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  for (std::uint32_t place = 0; place < place_count; ++place) {
+    const grid::CellPlaceIndex cell = {.value = place};
+    if (!grid::ComputeIsActiveCellPlace(tables, cell)) {
+      continue;
+    }
+    const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+    const bool is_there = std::abs(centre.x - point.x) < 1e-12 && std::abs(centre.y - point.y) < 1e-12
+        && std::abs(centre.z - point.z) < 1e-12;
+    if (is_there) {
+      return place;
+    }
+  }
+  return grid::kNoIndex;
+}
+
+// Says whether `block` is the block `around`, one of its 27 same-size-level blocks, its bigger block or one of its
+// smaller blocks: the neighbourhood of the design.
+bool ComputeIsInDesignNeighbourhood(const grid::GridTables& tables, std::uint32_t around, std::uint32_t block) {
+  bool is_in = tables.bigger_block[around] == block;
+  for (std::uint32_t entry = 0; entry < 27; ++entry) {
+    is_in = is_in || tables.same_size_level_blocks[(std::uint64_t{around} * 27) + entry] == block;
+  }
+  for (std::uint32_t eighth = 0; eighth < 8; ++eighth) {
+    is_in = is_in || tables.smaller_blocks[(std::uint64_t{around} * 8) + eighth] == block;
+  }
+  return is_in;
+}
+
+TEST(ComputeDistanceToSurface, ParticleBeyondTheDesignNeighbourhood_IsStillFound) {
+  // The design reads the particles of the 27 same-size-level blocks, the bigger block and the smaller blocks of the
+  // point's block. This grid is a counterexample: 8 x 4 x 4 coarse cells of 0.1 m make two coarse blocks side by side,
+  // x in [0, 0.4) m and [0.4, 0.8) m, and the coarse cell with centre {0.35, 0.05, 0.05} m is split into 8 cells of
+  // 0.05 m, which sit in a fine block. The only particles are the 8 of the coarse cell with centre {0.45, 0.05, 0.05}
+  // m, in the second coarse block, with radius 0.5 x 0.1 m. The fine cell with centre {0.375, 0.025, 0.025} m is 0.05 m
+  // from the particle at {0.425, 0.025, 0.025} m, so its distance is 0.05 - 0.05 = 0 m, while the design's blocks
+  // (the fine block, its bigger block, the first coarse block) hold no particle and would give the cap, 0.1 m.
+  const contact::DomainBox split_box = {
+      .low_corner = {.x = 0.3, .y = 0.0, .z = 0.0},
+      .high_corner = {.x = 0.4, .y = 0.1, .z = 0.1},
+  };
+  auto test_grid = BuildTwoLevelGrid(RunOn::kCpu, {}, 0.05, {.x = 8, .y = 4, .z = 4}, split_box);
+  ASSERT_TRUE(test_grid.has_value());
+  const std::uint32_t block_count = test_grid->grid.counts().cell_blocks;
+  std::vector<particles::TestParticle> listed;
+  for (std::uint32_t eighth = 0; eighth < 8; ++eighth) {
+    listed.push_back({
+        .position =
+            {
+                .x = 0.45 + (((eighth & 1U) != 0 ? 1.0 : -1.0) * 0.025),
+                .y = 0.05 + (((eighth & 2U) != 0 ? 1.0 : -1.0) * 0.025),
+                .z = 0.05 + (((eighth & 4U) != 0 ? 1.0 : -1.0) * 0.025),
+            },
+        .size_level = particles::ParticleSizeLevel{0},
+        .mass = 1.0,
+        .rest_volume = 0.1 * 0.1 * 0.1 / 8.0,
+    });
+  }
+  const std::unique_ptr<Scene> scene =
+      BuildSceneFromParticles(std::move(*test_grid), listed, 1, BuildSizesForBlocks(block_count));
+  ASSERT_NE(scene, nullptr);
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  const std::uint32_t fine_place = FindCellPlaceAt(tables, {.x = 0.375, .y = 0.025, .z = 0.025});
+  const std::uint32_t particle_place = FindCellPlaceAt(tables, {.x = 0.45, .y = 0.05, .z = 0.05});
+  ASSERT_NE(fine_place, grid::kNoIndex);
+  ASSERT_NE(particle_place, grid::kNoIndex);
+  const std::uint32_t fine_block = fine_place / 64U;
+  const std::uint32_t particle_block = particle_place / 64U;
+  ASSERT_NE(fine_block, particle_block);
+  EXPECT_FALSE(ComputeIsInDesignNeighbourhood(tables, fine_block, particle_block));
+  const std::array<std::uint8_t, 1> mask = {1};
+
+  const auto distances = ComputeDistanceToSurface(BuildInputs(*scene, mask, 0.5), *scene->held.buffers);
+
+  ASSERT_TRUE(distances.has_value());
+  EXPECT_NEAR(distances->at_centers->data()[fine_place], 0.0, kTolerance);
+}
+
+// A call over the box grid's tables and one hand-made particle in block 0, for the steps. The arrays live in the test.
+struct HandMadeCall {
+  std::array<Vec3, 1> position{};
+  std::array<particles::ParticleSizeLevel, 1> size_level{};
+  std::array<std::uint64_t, kBoxBlockCount + 1> group_begin{};
+  std::array<particles::ParticleFields, 1> fields{};
+  std::array<std::uint8_t, 1> is_read{{1}};
+  DistanceToSurfaceCall call{};
+};
+
+void BuildHandMadeCall(const grid::StaggeredGrid& staggered_grid, HandMadeCall& made) {
+  made.group_begin.fill(1);
+  made.group_begin[0] = 0;
+  made.fields[0].cell_blocks = staggered_grid.all_blocks();
+  made.fields[0].particle_count = 1;
+  made.fields[0].position = made.position.data();
+  made.fields[0].size_level = made.size_level.data();
+  made.fields[0].group_begin = made.group_begin.data();
+  made.call.tables = staggered_grid.tables(RunOn::kCpu);
+  made.call.blocks = staggered_grid.all_blocks();
+  made.call.fields = made.fields.data();
+  made.call.is_read = made.is_read.data();
+  made.call.material_count = 1;
+  made.call.particle_radius_in_cell_widths = kHalfWidthRadius;
+  made.call.largest_particle_radius = kHalfWidthRadius * kCellWidth;
+}
+
+TEST(DistanceToSurfaceSteps, PrivateForm_PositionOutsideGrid_IsInternalFault) {
+  const auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = 8, .y = 8, .z = 8});
+  ASSERT_TRUE(test_grid.has_value());
+  HandMadeCall made;
+  BuildHandMadeCall(test_grid->grid, made);
+
+  // The first place of a ninth block: a block the grid of 8 does not have.
+  EXPECT_EQ(ComputeCornerDistanceAt(made.call, kBoxBlockCount * 125U).error, PressureError::kInternalFault);
+  EXPECT_EQ(ComputeCentreDistanceAt(made.call, kBoxBlockCount * 64U).error, PressureError::kInternalFault);
+  EXPECT_EQ(ComputeCurvaturePointDistanceAt(made.call, kBoxBlockCount * 64U, 0).error, PressureError::kInternalFault);
+}
+
+TEST(DistanceToSurfaceSteps, ParticleSizeLevelPastTheLimit_IsBadInput) {
+  const auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = 8, .y = 8, .z = 8});
+  ASSERT_TRUE(test_grid.has_value());
+  HandMadeCall made;
+  made.size_level[0] = static_cast<particles::ParticleSizeLevel>(grid::kMaxSizeLevels);
+  BuildHandMadeCall(test_grid->grid, made);
+
+  const DistanceResult result = ComputeDistanceAtPoint(made.call, {.x = 0.0, .y = 0.0, .z = 0.0}, kDistanceCap);
+
+  EXPECT_EQ(result.error, PressureError::kBadInput);
+}
+
+TEST(DistanceToSurfaceSteps, ParticlePositionNotFinite_IsNotFinite) {
+  const auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = 8, .y = 8, .z = 8});
+  ASSERT_TRUE(test_grid.has_value());
+  HandMadeCall made;
+  made.position[0] = {.x = std::numeric_limits<double>::quiet_NaN(), .y = 0.0, .z = 0.0};
+  BuildHandMadeCall(test_grid->grid, made);
+
+  const DistanceResult result = ComputeDistanceAtPoint(made.call, {.x = 0.0, .y = 0.0, .z = 0.0}, kDistanceCap);
+
+  EXPECT_EQ(result.error, PressureError::kNotFinite);
+}
+
+TEST(DistanceToSurfaceSteps, ParticleAtTheOrigin_GivesDistanceMinusRadius) {
+  const auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = 8, .y = 8, .z = 8});
+  ASSERT_TRUE(test_grid.has_value());
+  HandMadeCall made;
+  BuildHandMadeCall(test_grid->grid, made);
+  made.call.particle_radius_in_cell_widths = kQuarterWidthRadius;
+  made.call.largest_particle_radius = kQuarterWidthRadius * kCellWidth;
+
+  // The particle is at {0, 0, 0} m, of size level 0: radius 0.25 x 0.05 m = 0.0125 m. A point 0.1 m away is 0.0875 m
+  // from the ball, below the cap of 0.1 m; a point 0.3 m away is above the cap.
+  const DistanceResult near_result = ComputeDistanceAtPoint(made.call, {.x = 0.1, .y = 0.0, .z = 0.0}, kDistanceCap);
+  const DistanceResult capped = ComputeDistanceAtPoint(made.call, {.x = 0.3, .y = 0.0, .z = 0.0}, kDistanceCap);
+
+  ASSERT_EQ(near_result.error, PressureError::kNone);
+  EXPECT_NEAR(near_result.distance, 0.0875, kTolerance);
+  ASSERT_EQ(capped.error, PressureError::kNone);
+  EXPECT_EQ(capped.distance, kDistanceCap);
+}
+
+TEST(DistanceToSurfaceSteps, FailureKeys_OrderByPassPlaceAndDetail) {
+  constexpr std::uint64_t kPassShift = 56;
+  EXPECT_EQ(ComputeDistanceFailureKey(kPassCorners, 7, 0), (std::uint64_t{1} << kPassShift) | 7U);
+  EXPECT_EQ(ComputeDistanceFailureKey(kPassCentres, 7, 0), (std::uint64_t{2} << kPassShift) | 7U);
+  // 18 details per place for the curvature points: item = 5 x 18 + 17.
+  EXPECT_EQ(ComputeDistanceFailureKey(kPassCurvaturePoints, 5, 17), (std::uint64_t{3} << kPassShift) | 107U);
+  EXPECT_LT(
+      ComputeDistanceFailureKey(kPassCurvaturePoints, 5, 17),
+      ComputeDistanceFailureKey(kPassCurvaturePoints, 6, 0)
+  );
+  // A detail past the 18 is no key.
+  EXPECT_EQ(ComputeDistanceFailureKey(kPassCurvaturePoints, 5, 18), kInternalFaultFailureKey);
+  EXPECT_EQ(ComputeDistanceFailureKey(kPassCorners, 5, 1), kInternalFaultFailureKey);
+}
+
+}  // namespace
+}  // namespace fluidity::pressure

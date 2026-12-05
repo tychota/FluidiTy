@@ -1,0 +1,434 @@
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <numeric>
+#include <optional>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "fluidity/base/run_on.h"
+#include "fluidity/base/vec3.h"
+#include "fluidity/contact/solid_shapes.h"
+#include "fluidity/grid/cell_block_range.h"
+#include "fluidity/grid/grid_error.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_piece.h"
+#include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/staggered_grid.h"
+#include "fluidity/grid/testing/grid_piece_support.h"
+#include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/particles/add_particles.h"
+#include "fluidity/particles/group_particles_by_block.h"
+#include "fluidity/particles/particle_fields.h"
+#include "fluidity/particles/particles.h"
+#include "fluidity/particles/particles_error.h"
+#include "fluidity/particles/particles_try.h"
+#include "fluidity/particles/testing/particles_support.h"
+#include "fluidity/pressure/liquid_surface.h"
+#include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/surface_tension.h"
+#include "fluidity/pressure/testing/corner_places_reference.h"
+#include "fluidity/pressure/testing/curvature_cells_reference.h"
+#include "fluidity/pressure/testing/pressure_scenes.h"
+
+namespace fluidity::pressure {
+namespace {
+
+constexpr std::size_t kGridCount = 10;  // The first 10 of the 200 random grids of 4 size levels in [0, 3)^3 m.
+constexpr std::uint32_t kMaxLatticeGridBlocks = 50;  // The lattice check scans every particle at every place.
+constexpr std::size_t kLatticeGridCount = 3;  // Grids of at most that many blocks the lattice check runs on.
+constexpr double kPlaneZLimit = 1.0;  // m: the cells with centre below it hold 8 particles each.
+constexpr double kEveryCellZLimit = 100.0;  // m: every cell holds particles.
+constexpr double kRadiusInWidths = 0.5;
+constexpr double kSurfaceTension = 0.0728;  // N/m.
+
+std::vector<particles::MaterialParticlesSettings> BuildTwoLiquids() {
+  return {
+      {.material_id = 1, .ingredient_count = 1, .max_particle_count = particles::kTestMaxParticleCount},
+      {.material_id = 2, .ingredient_count = 1, .max_particle_count = particles::kTestMaxParticleCount},
+  };
+}
+
+BufferSizes BuildSizesForBlocks(std::uint32_t block_count) {
+  return {
+      .max_cells = block_count * 64,
+      .max_face_pieces = block_count * 240,
+      .max_corners = block_count * 125,
+      .max_air_pockets = 8,
+      .max_free_solids = 3,
+      .max_boundary_materials = 2,
+  };
+}
+
+std::uint64_t ToBits(double value) {
+  return std::bit_cast<std::uint64_t>(value);
+}
+
+// The distance to the surface of the particles of `fields` at `point`, in m, not capped: the definition, scanning every
+// particle, with a radius from the width of the particle's own size level.
+double ComputeDistanceByScan(const particles::ParticleFields& fields, const grid::GridFrame& frame, Vec3 point) {
+  double distance = 1e30;
+  for (std::size_t particle = 0; particle < fields.particle_count; ++particle) {
+    const Vec3 offset = point - fields.position[particle];
+    const double width = grid::ComputeCellWidth(frame, particles::ToSizeLevel(fields.size_level[particle]));
+    const double length = std::sqrt((offset.x * offset.x) + (offset.y * offset.y) + (offset.z * offset.z));
+    distance = std::min(distance, length - (kRadiusInWidths * width));
+  }
+  return distance;
+}
+
+// The distance cap at `point`, in m: 2 widths of the smallest cells (the largest size level value) of the blocks whose
+// lattice holds the point, active cell places or not, which is the size level of the block that stores a corner at the
+// point. 0 when no block holds it.
+double ComputeCapAt(const grid::GridTables& tables, Vec3 point) {
+  constexpr double kTouchTolerance = 1e-9;  // m, far below the cell widths of the grids and far above rounding.
+  double smallest_width = 0;
+  const std::uint32_t place_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  for (std::uint32_t place = 0; place < place_count; ++place) {
+    const grid::CellPlaceIndex cell = {.value = place};
+    const double width = grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
+    const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+    const double reach = (width / 2) + kTouchTolerance;
+    const bool is_on_box = std::abs(point.x - centre.x) <= reach && std::abs(point.y - centre.y) <= reach
+        && std::abs(point.z - centre.z) <= reach;
+    if (is_on_box && (smallest_width == 0 || width < smallest_width)) {
+      smallest_width = width;
+    }
+  }
+  return 2.0 * smallest_width;
+}
+
+// One grid with its particles and buffers.
+struct GridScene {
+  const grid::StaggeredGrid* whole = nullptr;
+  grid::GridFrame frame{};
+  std::vector<grid::CellId> cells;
+  CellEighthParticles eighths;
+  PressureBuffersHeld held;
+};
+
+// Builds random grid `grid_index` with 8 particles of material 0 in each cell whose centre is below `z_limit`; null
+// when a build fails.
+std::unique_ptr<GridScene> BuildGridScene(std::size_t grid_index, double z_limit) {
+  const grid::RandomGridsWithCheckers& random_grids = grid::FindRandomGridsWithCheckers();
+  const grid::StaggeredGrid& whole = random_grids.grids.at(grid_index).grid;
+  const std::vector<particles::MaterialParticlesSettings> materials = BuildTwoLiquids();
+  auto eighths = BuildCellEighthParticles(RunOn::kCpu, whole, z_limit, materials);
+  auto held = BuildHeldPressureBuffers(BuildSizesForBlocks(whole.counts().cell_blocks), RunOn::kCpu);
+  EXPECT_TRUE(eighths.has_value() && held.has_value()) << "grid " << grid_index;
+  if (!eighths.has_value() || !held.has_value()) {
+    return nullptr;
+  }
+  return std::make_unique<GridScene>(GridScene{
+      .whole = &whole,
+      .frame = random_grids.frames.at(grid_index),
+      .cells = random_grids.cell_lists.at(grid_index),
+      .eighths = std::move(*eighths),
+      .held = std::move(*held),
+  });
+}
+
+SurfaceDistanceInputs BuildInputs(const GridScene& scene, std::span<const std::uint8_t> mask) {
+  return {
+      .grid = scene.whole,
+      .blocks = scene.whole->all_blocks(),
+      .particles_try = &scene.eighths.particles_try,
+      .material_is_counted = mask,
+      .particle_radius_in_cell_widths = kRadiusInWidths,
+      .surface_tension_max = kSurfaceTension,
+  };
+}
+
+particles::ParticleFields ReadMaterialZero(const GridScene& scene) {
+  const auto fields = particles::BuildFieldsToRead(scene.eighths.particles_try, 0, scene.whole->all_blocks());
+  EXPECT_TRUE(fields.has_value());
+  return fields.has_value() ? *fields : particles::ParticleFields{};
+}
+
+// A grid piece of every block of `whole`, with the memory it lives in.
+struct WholeGridPiece {
+  std::optional<grid::PieceBuffersRoom> room;
+  std::optional<grid::GridPiece> piece;
+};
+
+std::unique_ptr<WholeGridPiece> BuildPieceOfAllBlocks(const grid::StaggeredGrid& whole) {
+  auto held = std::make_unique<WholeGridPiece>();
+  const std::expected<grid::RangeWithBorder, grid::GridFailure> range_with_border =
+      grid::BuildRangeWithBorder(whole, whole.all_blocks());
+  EXPECT_TRUE(range_with_border.has_value());
+  std::optional<grid::PieceBuffersRoom> room = grid::BuildPieceBuffersRoom(whole.counts().cell_blocks);
+  EXPECT_TRUE(room.has_value());
+  if (!range_with_border.has_value() || !room.has_value()) {
+    return held;
+  }
+  held->room.emplace(std::move(*room));
+  auto built = grid::BuildGridPiece(whole, whole.all_blocks(), range_with_border->border_blocks, held->room->buffers);
+  EXPECT_TRUE(built.has_value());
+  if (built.has_value()) {
+    held->piece.emplace(std::move(*built));
+  }
+  return held;
+}
+
+std::vector<double> CopyValues(const Buffer<double>& buffer, std::size_t count) {
+  std::vector<double> values;
+  values.resize(count);
+  for (std::size_t index = 0; index < count; ++index) {
+    values[index] = buffer.data()[index];
+  }
+  return values;
+}
+
+std::vector<grid::CellId>
+ToCellIds(const grid::GridTables& tables, std::span<const DistancesAtCurvaturePoints> records) {
+  std::vector<grid::CellId> cells;
+  for (const DistancesAtCurvaturePoints& record : records) {
+    cells.push_back(grid::ToCellId(tables, record.cell_index));
+  }
+  return cells;
+}
+
+// What the grids showed, counted so the checks bite.
+struct Counts {
+  std::size_t curvature_cell_count = 0;
+  std::size_t near_surface_cell_count = 0;
+  int grid_with_air_across_size_step_count = 0;  // Grids where "same size level only" leaves a cell out.
+};
+
+// Checks the liquid-beside-air cells of the all-liquids field against Task 20's reference and the near-surface cells of
+// the field of material 0 alone.
+void CheckCurvatureCells(GridScene& scene, std::size_t grid_index, Counts& counts) {
+  const grid::GridTables tables = scene.whole->tables(RunOn::kCpu);
+  const particles::ParticleFields fields = ReadMaterialZero(scene);
+  const CornerFunction scan = [&fields, &tables](Vec3 position) {
+    return ComputeDistanceByScan(fields, tables.frame, position);
+  };
+  const std::array<std::uint8_t, 2> mask = {1, 0};
+  const auto all_liquids = ComputeDistanceToSurface(BuildInputs(scene, mask), *scene.held.buffers);
+  ASSERT_TRUE(all_liquids.has_value()) << "grid " << grid_index;
+  const std::vector<grid::CellId> actual = ToCellIds(tables, all_liquids->around_surface_cells);
+  const auto beside_air =
+      FindFirstCurvatureCellDifference(CurvatureCellRule::kLiquidBesideAir, scene.frame, scene.cells, scan, actual);
+  EXPECT_FALSE(beside_air.has_value()) << "grid " << grid_index << ": " << beside_air.value_or("");
+  const std::vector<grid::CellId> reference =
+      FindCurvatureCells(CurvatureCellRule::kLiquidBesideAir, scene.frame, scene.cells, scan);
+  const std::vector<grid::CellId> same_size_level_only =
+      FindCurvatureCellsSameSizeLevelOnly(scene.frame, scene.cells, scan);
+  counts.curvature_cell_count += reference.size();
+  if (same_size_level_only.size() < reference.size()) {
+    ++counts.grid_with_air_across_size_step_count;
+  }
+
+  SurfaceDistanceInputs one_material = BuildInputs(scene, mask);
+  one_material.material_index = 0;
+  const auto material_zero = ComputeDistanceToSurface(one_material, *scene.held.buffers);
+  ASSERT_TRUE(material_zero.has_value()) << "grid " << grid_index;
+  const std::vector<grid::CellId> actual_near = ToCellIds(tables, material_zero->around_surface_cells);
+  const auto near_surface =
+      FindFirstCurvatureCellDifference(CurvatureCellRule::kNearSurface, scene.frame, scene.cells, scan, actual_near);
+  EXPECT_FALSE(near_surface.has_value()) << "grid " << grid_index << ": " << near_surface.value_or("");
+  counts.near_surface_cell_count += actual_near.size();
+}
+
+// Checks that a call over a range gives, for the cells of the range, the same centre distances and curvature cells as a
+// call over every block.
+void CheckRangeAgainstWholeGrid(GridScene& scene, std::size_t grid_index) {
+  const std::array<std::uint8_t, 2> mask = {1, 0};
+  const std::uint32_t block_count = scene.whole->counts().cell_blocks;
+  const auto full = ComputeDistanceToSurface(BuildInputs(scene, mask), *scene.held.buffers);
+  ASSERT_TRUE(full.has_value());
+  const std::size_t cell_count = std::size_t{block_count} * 64;
+  const std::vector<double> full_centres = CopyValues(*full->at_centers, cell_count);
+  std::vector<DistancesAtCurvaturePoints> full_records;
+  full_records.resize(full->around_surface_cells.size());
+  for (std::size_t record = 0; record < full_records.size(); ++record) {
+    full_records[record] = full->around_surface_cells[record];
+  }
+  SurfaceDistanceInputs range_inputs = BuildInputs(scene, mask);
+  range_inputs.blocks = {.first_block = block_count / 3, .block_count = std::max<std::uint32_t>(block_count / 3, 1)};
+  const auto ranged = ComputeDistanceToSurface(range_inputs, *scene.held.buffers);
+  ASSERT_TRUE(ranged.has_value());
+  const std::uint32_t range_end = range_inputs.blocks.first_block + range_inputs.blocks.block_count;
+  for (std::uint32_t place = range_inputs.blocks.first_block * 64U; place < range_end * 64U; ++place) {
+    ASSERT_EQ(ToBits(ranged->at_centers->data()[place]), ToBits(full_centres[place]))
+        << "grid " << grid_index << " cell place " << place;
+  }
+  std::size_t next = 0;
+  for (const DistancesAtCurvaturePoints& record : full_records) {
+    const std::uint32_t block = record.cell_index.value / 64U;
+    if (block < range_inputs.blocks.first_block || block >= range_end) {
+      continue;
+    }
+    ASSERT_LT(next, ranged->around_surface_cells.size()) << "grid " << grid_index;
+    const DistancesAtCurvaturePoints& ranged_record = ranged->around_surface_cells[next];
+    ASSERT_EQ(ranged_record.cell_index.value, record.cell_index.value) << "grid " << grid_index;
+    for (int point = 0; point < kCurvaturePointCount; ++point) {
+      ASSERT_EQ(ToBits(ranged_record.distance[point]), ToBits(record.distance[point]))
+          << "grid " << grid_index << " cell place " << record.cell_index.value << " point " << point;
+    }
+    ++next;
+  }
+  EXPECT_EQ(next, ranged->around_surface_cells.size()) << "grid " << grid_index;
+}
+
+// Checks every lattice place against Task 19's check, on a grid where every cell holds particles, with the scan capped
+// at the cap of the smallest cells at the point, so no two places of one point differ.
+void CheckCorners(GridScene& scene, std::size_t grid_index) {
+  const grid::GridTables tables = scene.whole->tables(RunOn::kCpu);
+  const particles::ParticleFields fields = ReadMaterialZero(scene);
+  const std::array<std::uint8_t, 2> mask = {1, 0};
+  const auto distances = ComputeDistanceToSurface(BuildInputs(scene, mask), *scene.held.buffers);
+  ASSERT_TRUE(distances.has_value()) << "grid " << grid_index;
+  const CornerFunction scan = [&fields, &tables](Vec3 position) {
+    const double cap = ComputeCapAt(tables, position);
+    return std::min(ComputeDistanceByScan(fields, tables.frame, position), cap);
+  };
+  const std::vector<double> expected = BuildExpectedCornerValues(*scene.whole, scan);
+  const std::unique_ptr<WholeGridPiece> held_piece = BuildPieceOfAllBlocks(*scene.whole);
+  ASSERT_TRUE(held_piece->piece.has_value());
+  const std::vector<double> actual =
+      CopyValues(*distances->at_corners, std::size_t{scene.whole->counts().cell_blocks} * 125);
+  const std::optional<std::string> difference =
+      FindFirstCornerDifference(expected, actual, *held_piece->piece, *scene.whole);
+  EXPECT_FALSE(difference.has_value()) << "grid " << grid_index << ": " << difference.value_or("");
+}
+
+TEST(DistanceToSurfaceOnRandomGrids, CurvatureCellsFollowTask20AndRangesFollowTheWholeGrid) {
+  // 10 random grids of 4 size levels, 8 particles in each cell below z = 1 m, radius 0.5 widths: the liquid-beside-air
+  // cells of the call equal the reference's, the near-surface cells of material 0 alone equal the reference's, and a
+  // call over a third of the blocks agrees with the call over all of them on those blocks, to the bit.
+  Counts counts;
+  for (std::size_t grid_index = 0; grid_index < kGridCount; ++grid_index) {
+    const std::unique_ptr<GridScene> scene = BuildGridScene(grid_index, kPlaneZLimit);
+    ASSERT_NE(scene, nullptr);
+    CheckCurvatureCells(*scene, grid_index, counts);
+    CheckRangeAgainstWholeGrid(*scene, grid_index);
+  }
+  EXPECT_GT(counts.curvature_cell_count, 0U);
+  EXPECT_GT(counts.near_surface_cell_count, 0U);
+  EXPECT_GT(counts.grid_with_air_across_size_step_count, 0);
+}
+
+// Material 0 of `scene` as a list of particles, taken in the order of `order` (an index list over the particles).
+std::vector<particles::TestParticle>
+BuildParticleListInOrder(const GridScene& scene, std::span<const std::size_t> order) {
+  const particles::ParticleFields fields = ReadMaterialZero(scene);
+  std::vector<particles::TestParticle> listed;
+  for (const std::size_t particle : order) {
+    const double width = grid::ComputeCellWidth(scene.frame, particles::ToSizeLevel(fields.size_level[particle]));
+    listed.push_back({
+        .position = fields.position[particle],
+        .size_level = fields.size_level[particle],
+        .mass = 1.0,
+        .rest_volume = width * width * width / 8.0,
+    });
+  }
+  return listed;
+}
+
+TEST(DistanceToSurfaceOnRandomGrids, ParticleOrderPermuted_SameFields) {
+  // The particles of a random grid added in the order of the grouping, in the reverse order and in a stride order, are
+  // grouped into the same blocks with another order inside each block: the corners, the centres and the curvature
+  // records are the same to the bit, since the minimum over the particles does not depend on their order.
+  constexpr std::size_t kGridIndex = 13;
+  const std::unique_ptr<GridScene> scene = BuildGridScene(kGridIndex, kPlaneZLimit);
+  ASSERT_NE(scene, nullptr);
+  const std::size_t particle_count = ReadMaterialZero(*scene).particle_count;
+  std::vector<std::size_t> in_order(particle_count);
+  std::iota(in_order.begin(), in_order.end(), std::size_t{0});
+  std::vector<std::size_t> reversed(in_order);
+  std::reverse(reversed.begin(), reversed.end());
+  constexpr std::size_t kStride = 7919;  // A prime: it divides no particle count of the grid, so it permutes.
+  ASSERT_NE(particle_count % kStride, 0U);
+  std::vector<std::size_t> strided(particle_count);
+  for (std::size_t position_in_order = 0; position_in_order < particle_count; ++position_in_order) {
+    strided[position_in_order] = (position_in_order * kStride) % particle_count;
+  }
+  const std::vector<std::vector<std::size_t>*> orders = {&in_order, &reversed, &strided};
+  const grid::StaggeredGrid& whole = *scene->whole;
+  const std::size_t corner_count = std::size_t{whole.counts().cell_blocks} * 125;
+  const std::size_t cell_count = std::size_t{whole.counts().cell_blocks} * 64;
+  const std::array<std::uint8_t, 2> mask = {1, 0};
+  std::vector<double> first_corners;
+  std::vector<double> first_centres;
+  std::vector<DistancesAtCurvaturePoints> first_records;
+  for (std::size_t order_index = 0; order_index < orders.size(); ++order_index) {
+    const std::vector<particles::TestParticle> listed = BuildParticleListInOrder(*scene, *orders[order_index]);
+    const std::vector<particles::MaterialParticlesSettings> materials = BuildTwoLiquids();
+    auto built = particles::BuildTestParticles(materials, listed.size(), whole.max_cell_blocks());
+    ASSERT_TRUE(built.has_value());
+    auto owner = std::make_unique<particles::TestParticles>(std::move(*built));
+    auto particles_try = particles::BuildTry(owner->particles);
+    ASSERT_TRUE(particles_try.has_value());
+    const particles::NewParticlesArrays arrays = particles::BuildNewParticlesArrays(listed);
+    ASSERT_TRUE(
+        particles::AddParticles(*particles_try, 0, arrays.ToNewParticles(), particles::AddReason::kFromSource)
+            .has_value()
+    );
+    ASSERT_TRUE(particles::GroupParticlesByBlock(*particles_try, whole).has_value());
+    SurfaceDistanceInputs inputs = BuildInputs(*scene, mask);
+    inputs.particles_try = &*particles_try;
+    const auto distances = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+    ASSERT_TRUE(distances.has_value()) << "order " << order_index;
+    const std::vector<double> corners = CopyValues(*distances->at_corners, corner_count);
+    const std::vector<double> centres = CopyValues(*distances->at_centers, cell_count);
+    if (order_index == 0) {
+      first_corners = corners;
+      first_centres = centres;
+      first_records.resize(distances->around_surface_cells.size());
+      for (std::size_t record = 0; record < first_records.size(); ++record) {
+        first_records[record] = distances->around_surface_cells[record];
+      }
+      continue;
+    }
+    for (std::size_t place = 0; place < corner_count; ++place) {
+      ASSERT_EQ(ToBits(corners[place]), ToBits(first_corners[place])) << "order " << order_index << " corner " << place;
+    }
+    for (std::size_t place = 0; place < cell_count; ++place) {
+      ASSERT_EQ(ToBits(centres[place]), ToBits(first_centres[place])) << "order " << order_index << " cell " << place;
+    }
+    ASSERT_EQ(distances->around_surface_cells.size(), first_records.size()) << "order " << order_index;
+    for (std::size_t record = 0; record < first_records.size(); ++record) {
+      ASSERT_EQ(distances->around_surface_cells[record].cell_index.value, first_records[record].cell_index.value);
+      for (int point = 0; point < kCurvaturePointCount; ++point) {
+        ASSERT_EQ(
+            ToBits(distances->around_surface_cells[record].distance[point]),
+            ToBits(first_records[record].distance[point])
+        ) << "order "
+          << order_index << " record " << record << " point " << point;
+      }
+    }
+  }
+  EXPECT_GT(first_records.size(), 0U);
+}
+
+TEST(DistanceToSurfaceOnRandomGrids, EveryLatticePlace_FollowsTask19) {
+  // The first 3 random grids of at most 50 blocks, with particles in every cell: every place of every block, matched
+  // with the whole grid's by position, holds the distance at its position.
+  const grid::RandomGridsWithCheckers& random_grids = grid::FindRandomGridsWithCheckers();
+  std::size_t checked_grid_count = 0;
+  for (std::size_t grid_index = 0; grid_index < random_grids.grids.size() && checked_grid_count < kLatticeGridCount;
+       ++grid_index) {
+    if (random_grids.grids[grid_index].grid.counts().cell_blocks > kMaxLatticeGridBlocks) {
+      continue;
+    }
+    const std::unique_ptr<GridScene> scene = BuildGridScene(grid_index, kEveryCellZLimit);
+    ASSERT_NE(scene, nullptr);
+    CheckCorners(*scene, grid_index);
+    ++checked_grid_count;
+  }
+  EXPECT_EQ(checked_grid_count, kLatticeGridCount);
+}
+
+}  // namespace
+}  // namespace fluidity::pressure
