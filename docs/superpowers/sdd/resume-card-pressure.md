@@ -12,21 +12,24 @@ its last lines).
 - Design 05 as built (planning bbd2ddef). Plan rewritten whole (f1d61603): 84 tasks (0-83), 900 lines, heading =
   commit subject, one checkbox per task. Reviews (fresh Opus each): 1 0/8/9, 2 0/3/8, 3 0/1/3, 4 APPROVED 0/0/3; fix
   rounds 1-2 Opus, 3 Sonnet, review 4's three Minors fixed by the coordinator. Plan approved by review.
-- EXECUTING (owner's go, 2026-12-04; overnight autonomy 2026-12-05). Tasks 0-29 complete on rebuild,
-  617d8bb1..148a07ea (with fix commits), LOCAL, NOT PUSHED (push at the module end, Task 83, after a full gate).
-  Task 30 (4a32f451) reviewed CHANGES_NEEDED 0/4/8: fix brief task-30-fix1-brief.md written (Ruling 40), to dispatch
-  after Task 31 commits. Task 31 (GPU air pockets) implementer running at handover from BASE 4a32f451; if no commit
-  after 4a32f451 exists, re-dispatch it from task-31-brief.md (check `git log` and `git status` first). NEXT after
-  them: Task 30 fix 1, Task 31 review (Opus, device), then Task 32. Each task: Sonnet implementer, review (Opus for
-  numerics, device, definition, integration), fix rounds by fresh Sonnet, scoped re-review. Pipeline: while a task
-  is under review, the next implementer runs; one gate at a time (only one implementer or fixer at once). Briefs:
-  scratchpad mkbrief.sh/mkreview.sh pattern (header of task-05-brief.md, plan text verbatim, design copied,
-  "Consumes, checked", "Coordinator decisions", the common Notes tail); GPU briefs copy task-27-brief.md's GPU
-  sections. Rulings 30-40 in the ledger (36 SurfaceDistances records material and curvature points; 37 failure writer
-  per pass, stack reservation stated; 38 boundary curvature interpolated at the crossing; 39 crossed needs the two
-  liquids; 40 an air cell is air_volume > 0 without tracked gas). GPU code compiles in colima but never ran.
-  Planning notes parked for the module end: P14-plan, P21-plan, P23-plan, P25-plan, P27-plan, P28-plan, P30-plan,
-  P8-m2 (ledger). Finished agents may leave a background gate: TaskStop them after their hand-back.
+- EXECUTING (owner's go, 2026-12-04; overnight autonomy 2026-12-05). Tasks 0-30 complete on rebuild,
+  617d8bb1..c2606729 (with fix commits), LOCAL, NOT PUSHED (push at the module end, Task 83, after a full gate).
+  Task 31 (GPU air pockets, c785a419) reviewed CHANGES_NEEDED 0/3/9; its fix 1 (task-31-fix1-brief.md, BASE
+  c2606729, plus P30-n1 and P30-n2 sent by message) was running at handover. First: `git log --oneline -3` in
+  FluidiTy-rebuild. If a commit "Lower the GPU pocket labels with one atomic minimum" exists, package
+  c2606729..that commit and dispatch a scoped Opus re-review (task-31-review.md's findings, P30-n1, P30-n2); else
+  check `git status` and re-dispatch a fresh Sonnet fixer from task-31-fix1-brief.md (add P30-n1/n2 from the ledger).
+  NEXT: Task 32 (no brief yet). Each task: Sonnet implementer, review (Opus for numerics, device, definition,
+  integration), fix rounds by fresh Sonnet, scoped re-review. Pipeline: while a task is under review the next
+  implementer runs; one gate at a time (only one implementer or fixer at once). Briefs: scratchpad
+  mkbrief.sh/mkreview.sh pattern (header of task-05-brief.md, plan text verbatim, design copied, "Consumes,
+  checked", "Coordinator decisions", the common Notes tail); GPU briefs copy task-27-brief.md's GPU sections.
+  Rulings 30-41 in the ledger (36 SurfaceDistances records material and curvature points; 37 failure writer per
+  pass, stack reservation stated; 38 boundary curvature interpolated at the crossing; 39 crossed needs the two
+  liquids; 40 an air cell is air_volume > 0 without tracked gas, any content; 41 pocket overlap by the new
+  air_volume). Task 32 must read pocket_of_cell for liquid surface cells too (Ruling 40). GPU code compiles in
+  colima but never ran. Planning notes parked for the module end: P14-plan, P21-plan, P23-plan, P25-plan,
+  P27-plan, P28-plan, P30-plan, P8-m2 (ledger). Finished agents may leave a background gate: TaskStop them.
 - A subagent once stopped on an API access error (oauth_org_not_allowed, 403); a fresh agent finished from its tree.
 - Owner questions still open: colima at 8 CPUs (between gates; do not raise memory); skip the cuda step in the
   commit gate for paper-only changes (tooling commit).
