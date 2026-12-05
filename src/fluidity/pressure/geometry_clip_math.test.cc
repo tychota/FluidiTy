@@ -225,7 +225,7 @@ TEST(ComputeCellVolumes, WholeCellLiquidAndOpen_IsTheCellVolume) {
 }
 
 TEST(ComputeCellVolumes, OneWetCornerOnly_IsNotItsShareOfTheCell) {
-  // Corner 0 only is wet (distance -0.01 m, the others +0.1 m or more): the liquid is a small corner of the cell,
+  // Corner 0 only is wet (distance -0.01 m, the others +0.09 m or more): the liquid is a small corner of the cell,
   // not 1/8 of it.
   const std::array<double, 8> distance_to_surface = {-0.01, 0.09, 0.09, 0.19, 0.09, 0.19, 0.19, 0.29};
   const std::array<double, 8> distance_to_solid = {1, 1, 1, 1, 1, 1, 1, 1};
@@ -254,6 +254,14 @@ TEST(CheckCellSplitBySolid, TwoWetCornersJoinedThroughAnOpenAirCorner_IsNone) {
   // Corners 0 and 3 are wet; corner 1 is open air between them; the others are solid.
   const std::array<double, 8> distance_to_surface = {-1, 1, 1, -1, 1, 1, 1, 1};
   const std::array<double, 8> distance_to_solid = {1, 1, -1, 1, -1, -1, -1, -1};
+  EXPECT_EQ(CheckCellSplitBySolid(distance_to_surface.data(), distance_to_solid.data()), PressureError::kNone);
+}
+
+TEST(CheckCellSplitBySolid, WetCornerOnTheSurface_IsNotWetAndIsNone) {
+  // The surface lies on the top face (0 m at corners 4 to 7, -0.1 m at corners 0 to 3). Corners 0 and 7 are open and
+  // the other six are solid. Corner 7 is on the surface, so it holds no liquid and only one open part is wet.
+  const std::array<double, 8> distance_to_surface = {-0.1, -0.1, -0.1, -0.1, 0, 0, 0, 0};
+  const std::array<double, 8> distance_to_solid = {1, -1, -1, -1, -1, -1, -1, 1};
   EXPECT_EQ(CheckCellSplitBySolid(distance_to_surface.data(), distance_to_solid.data()), PressureError::kNone);
 }
 

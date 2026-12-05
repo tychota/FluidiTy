@@ -15,8 +15,8 @@
 //
 //   A cell is the same idea in 3D. Its eight corners are cut into six tetrahedra that share the diagonal from corner 0
 //   to corner 7, so two neighbouring cells cut their shared face along the same diagonal. Inside a tetrahedron the
-//   distances are linear. A tetrahedron cut by a plane where a distance is 0 leaves one, two or three smaller
-//   tetrahedra on the side kept, so the volumes are sums of exact tetrahedron volumes.
+//   distances are linear. A tetrahedron cut by a plane where a distance is 0 leaves one tetrahedron or a prism cut
+//   into three on the side kept, so the volumes are sums of exact tetrahedron volumes.
 //
 // Words:
 //   corner weight  inside one triangle, 1 at the corner and 0 at the other two, linear between
@@ -41,7 +41,7 @@ namespace fluidity::pressure {
 
 // The corner arrays are plain C arrays, as in the signatures of the design: the CUDA compiler does not index a
 // std::array, and this header is shared with GPU code.
-// NOLINTBEGIN(modernize-avoid-c-arrays, bugprone-easily-swappable-parameters)
+// NOLINTBEGIN(modernize-avoid-c-arrays)
 
 // The smallest liquid_share of a liquid-to-air piece.
 inline constexpr double kMinLiquidShare = 0.05;
@@ -423,8 +423,11 @@ FLUIDITY_CPU_AND_GPU constexpr int ToTetrahedronCorner(int tetrahedron, int vert
 // whose four solid distances are 0 holds nothing open.
 // distance_to_surface: m at the 8 corners, negative inside the liquid. distance_to_solid: m at the 8 corners, negative
 // inside a solid. Both in grid::FindCornerPlaces order. cell_width: m, the cell's edge.
+// clang-tidy: the adjacent pair follows the design's signature order; the swappable-parameters check flags it.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline CellVolumes
 ComputeCellVolumes(const double distance_to_surface[8], const double distance_to_solid[8], double cell_width) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
   double filled_cell_widths = 0.0;
   double air_cell_widths = 0.0;
   double open_cell_widths = 0.0;
@@ -465,9 +468,10 @@ FLUIDITY_CPU_AND_GPU inline void ComputeOpenGroups(const double distance_to_soli
   for (int corner = 0; corner < 8; ++corner) {
     group[corner] = distance_to_solid[corner] > 0.0 ? corner : -1;
   }
-  // The longest path along cell edges has 3 edges, and one pass over every edge carries the lowest number at least one
-  // edge on, so 3 passes spread it over a group.
-  for (int pass = 0; pass < 3; ++pass) {
+  // One pass over every edge carries the lowest number at least one edge on. The shortest path between two corners of a
+  // group, along open edges only, has at most 4 edges (open corners 0, 2, 3, 4, 5 need 4: 3-2-0-4-5), so 4 passes
+  // spread it over a group.
+  for (int pass = 0; pass < 4; ++pass) {
     for (int corner = 0; corner < 8; ++corner) {
       for (int axis = 0; axis < 3; ++axis) {
         const int neighbour = ComputeCornerAcrossEdge(corner, axis);
@@ -485,22 +489,28 @@ FLUIDITY_CPU_AND_GPU inline void ComputeOpenGroups(const double distance_to_soli
 }  // namespace clip_detail
 
 // Finds a thin solid that leaves liquid on two sides inside one cell. A corner is open when its solid distance is above
-// 0 and wet when its surface distance is at most 0. An edge of the cell is open when both of its corners are open: the
+// 0 and wet when its surface distance is below 0. An edge of the cell is open when both of its corners are open: the
 // solid distance is linear along the edge, so no solid crosses it. The open corners fall into groups joined along open
 // edges. Returns kCellSplitBySolid when two or more groups each hold a wet corner, kNone otherwise. Two wet corners
-// joined through an open corner that is not wet are one group. Open groups without a wet corner do not count. Corners
-// 0 and 7 wet and open with the other six solid are two groups: a split.
+// joined through an open corner that is not wet are one group. Open groups without a wet corner do not count. A corner
+// at surface distance exactly 0 is not wet: it holds no liquid, as in ComputeCellVolumes. Only the 12 cube edges join
+// corners. The diagonals of the six tetrahedra are deliberately not used: corners 0 and 7 wet and open with the other
+// six solid are two groups, a split, although the tetrahedra join them along the body diagonal. Do not change one
+// rule to match the other.
 // distance_to_surface: m at the 8 corners. distance_to_solid: m at the 8 corners. Both in grid::FindCornerPlaces order.
+// clang-tidy: the adjacent pair follows the design's signature order; the swappable-parameters check flags it.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline PressureError
 CheckCellSplitBySolid(const double distance_to_surface[8], const double distance_to_solid[8]) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
   int group[8];
   clip_detail::ComputeOpenGroups(distance_to_solid, group);
   // A group is counted at its lowest wet corner: a wet corner whose group has no lower wet corner.
   int wet_group_count = 0;
   for (int corner = 0; corner < 8; ++corner) {
-    bool is_first_wet_corner_of_group = group[corner] >= 0 && distance_to_surface[corner] <= 0.0;
+    bool is_first_wet_corner_of_group = group[corner] >= 0 && distance_to_surface[corner] < 0.0;
     for (int earlier = 0; earlier < corner; ++earlier) {
-      const bool is_wet_in_same_group = group[earlier] == group[corner] && distance_to_surface[earlier] <= 0.0;
+      const bool is_wet_in_same_group = group[earlier] == group[corner] && distance_to_surface[earlier] < 0.0;
       is_first_wet_corner_of_group = is_first_wet_corner_of_group && !is_wet_in_same_group;
     }
     wet_group_count += is_first_wet_corner_of_group ? 1 : 0;
@@ -577,8 +587,11 @@ FLUIDITY_CPU_AND_GPU inline CellPolygon ComputeSolidSurfacePolygon(const CellTet
 // Keeps the half of `tetrahedron` whose position along `axis` (0 = x, 1 = y, 2 = z) is above 0.5 (`high_bit` 1) or
 // below it (`high_bit` 0). A point on the mid-plane belongs to neither half, so the two halves add to the whole. The
 // distances of the result's points are overwritten by the plane distance (index 0), which is no longer needed.
+// clang-tidy: the adjacent pair follows the design's signature order; the swappable-parameters check flags it.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline CellTetrahedra
 ComputeHalfOfTetrahedron(const CellTetrahedron& tetrahedron, int axis, int high_bit) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
   CellTetrahedron input = tetrahedron;
   for (CellPoint& point : input.point) {
     point.distance[0] = point.position[axis] - 0.5;
@@ -614,8 +627,11 @@ FLUIDITY_CPU_AND_GPU inline void ApplyEighthVolumes(const CellTetrahedra& tetrah
 
 // Gives the tetrahedron whose four points are corners ToTetrahedronCorner(tetrahedron_number, 0 to 3) of the cell,
 // with the corner distances.
+// clang-tidy: the adjacent pair follows the design's signature order; the swappable-parameters check flags it.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline CellTetrahedron
 BuildCellTetrahedron(int tetrahedron_number, const double distance_to_surface[8], const double distance_to_solid[8]) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
   CellTetrahedron whole{};
   for (int vertex = 0; vertex < 4; ++vertex) {
     const int corner = ToTetrahedronCorner(tetrahedron_number, vertex);
@@ -794,6 +810,6 @@ FLUIDITY_CPU_AND_GPU inline Vec3 ComputeLiquidCoveredOpenCentre(
   return {.x = first_offset, .y = second_offset, .z = 0.0};
 }
 
-// NOLINTEND(modernize-avoid-c-arrays, bugprone-easily-swappable-parameters)
+// NOLINTEND(modernize-avoid-c-arrays)
 
 }  // namespace fluidity::pressure
