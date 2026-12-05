@@ -87,3 +87,18 @@ fluidity_add_test(
   SOURCES pressure_status_record.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
+
+# Test-only: the grids, particles, held buffers and field words that the tests of this module share. Never linked by the
+# library.
+fluidity_add_test_library(
+  fluidity_pressure_test_support
+  SOURCES
+  testing/pressure_scenes.cc
+  LINKS
+  fluidity_particles_test_support
+  fluidity_grid_testing
+  fluidity_base_testing
+)
+fluidity_add_test(
+  pressure_scenes_test SOURCES testing/pressure_scenes.test.cc LABEL cpu LINKS fluidity_pressure_test_support
+)
