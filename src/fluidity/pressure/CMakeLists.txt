@@ -1,5 +1,7 @@
 fluidity_add_headers(
   air_pocket_math.h
+  air_pockets.h
+  air_pockets_internal.h
   block_sums.h
   block_sums_steps.h
   cell_equation_math.h
@@ -10,6 +12,7 @@ fluidity_add_headers(
   geometry_clip_math.h
   geometry_snapshot.h
   geometry_types.h
+  label_propagation.h
   liquid_surface.h
   liquid_surface_gpu.h
   liquid_surface_steps.h
@@ -35,6 +38,7 @@ fluidity_add_headers(
 target_sources(
   fluidity
   PRIVATE
+    air_pockets_cpu.cc
     block_sums_cpu.cc
     distance_to_surface_cpu.cc
     geometry_snapshot.cc
@@ -110,6 +114,15 @@ fluidity_add_test(
   pressure_air_pocket_math_shared_gpu_compile_test
   SOURCES air_pocket_math.shared.gpu_compile.test.cu
   LABEL no_gpu
+)
+fluidity_add_test(pressure_label_propagation_test SOURCES label_propagation.test.cc LABEL cpu)
+fluidity_add_test(
+  pressure_label_propagation_shared_gpu_compile_test
+  SOURCES label_propagation.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(
+  pressure_air_pockets_test SOURCES air_pockets.test.cc LABEL cpu LINKS fluidity_pressure_test_support
 )
 fluidity_add_test(pressure_cell_equation_math_test SOURCES cell_equation_math.test.cc LABEL cpu)
 fluidity_add_test(
