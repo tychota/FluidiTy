@@ -1,9 +1,11 @@
 fluidity_add_headers(
+  air_pocket_math.h
   failure_mapping.h
   geometry_clip_math.h
   geometry_snapshot.h
   geometry_types.h
   pressure_error.h
+  pressure_law.h
   pressure_error_message.h
   surface_tension.h
   viscosity_geometry.h
@@ -30,5 +32,17 @@ fluidity_add_test(pressure_surface_tension_test SOURCES surface_tension.test.cc 
 fluidity_add_test(
   pressure_surface_tension_shared_gpu_compile_test
   SOURCES surface_tension.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(pressure_law_test SOURCES pressure_law.test.cc LABEL cpu)
+fluidity_add_test(
+  pressure_law_shared_gpu_compile_test
+  SOURCES pressure_law.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(pressure_air_pocket_math_test SOURCES air_pocket_math.test.cc LABEL cpu)
+fluidity_add_test(
+  pressure_air_pocket_math_shared_gpu_compile_test
+  SOURCES air_pocket_math.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
