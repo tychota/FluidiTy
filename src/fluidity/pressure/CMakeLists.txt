@@ -1,5 +1,7 @@
 fluidity_add_headers(
   air_pocket_math.h
+  block_sums.h
+  block_sums_steps.h
   cell_equation_math.h
   failure_mapping.h
   free_solid_guide_math.h
@@ -14,7 +16,7 @@ fluidity_add_headers(
   viscosity_geometry.h
 )
 
-target_sources(fluidity PRIVATE pressure_error_message.cc)
+target_sources(fluidity PRIVATE block_sums_cpu.cc pressure_error_message.cc)
 
 fluidity_add_test(pressure_failure_mapping_test SOURCES failure_mapping.test.cc LABEL cpu)
 fluidity_add_test(pressure_error_message_test SOURCES pressure_error_message.test.cc LABEL cpu)
@@ -65,5 +67,11 @@ fluidity_add_test(pressure_free_solid_guide_math_test SOURCES free_solid_guide_m
 fluidity_add_test(
   pressure_free_solid_guide_math_shared_gpu_compile_test
   SOURCES free_solid_guide_math.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(pressure_block_sums_test SOURCES block_sums.test.cc LABEL cpu LINKS fluidity_base_testing)
+fluidity_add_test(
+  pressure_block_sums_shared_gpu_compile_test
+  SOURCES block_sums.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
