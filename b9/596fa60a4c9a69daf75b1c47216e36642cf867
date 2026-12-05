@@ -1,0 +1,21 @@
+src/fluidity/pressure/testing/liquid_surface_scenes.cc
+  s_692660330c23af::t_bf1b733f663ae2 439,464
+tests/pressure/liquid_surface_steps_in_every_thread_order.test.cc
+  s_692660330c23af::t_6268b989411099 536-540
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b9596fa60a4c9a69daf75b1c47216e36642cf867",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
