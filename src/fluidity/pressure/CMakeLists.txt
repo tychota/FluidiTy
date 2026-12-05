@@ -111,6 +111,11 @@ fluidity_add_test(
   SOURCES block_sums.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
+fluidity_add_test(
+  pressure_open_sea_relaxation_steps_shared_gpu_compile_test
+  SOURCES open_sea_relaxation_steps.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
 fluidity_add_test(pressure_open_sea_math_test SOURCES open_sea_math.test.cc LABEL cpu)
 fluidity_add_test(
   pressure_open_sea_math_shared_gpu_compile_test

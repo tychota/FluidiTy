@@ -16,9 +16,9 @@
 //
 // Which wrong GPU half each test rejects: a thread that relaxes a face other than its own, or a face relaxed twice,
 // gives other words in one of the orders; a failure that is the first to finish instead of the smallest key gives
-// another failure in the reverse order; a key that does not order by face place gives another face; a launch that
-// reads the failure and relaxes again changes the velocities of the other faces; a write launch that matches the wrong
-// key gives no failure, another one, or two writers.
+// another failure in the reverse order; a key that does not order by face place gives another face; a write launch
+// that matches the wrong key gives no failure, another one, or two writers. A key that no item holds gives
+// kInternalFault with no writer (the private form of that fault, which the GPU half also gives).
 
 #include <gtest/gtest.h>
 
@@ -82,11 +82,16 @@ std::size_t ComputeItemCount(const OpenSeaRelaxationCall& call) {
   return std::size_t{call.blocks.block_count} * grid::kFacePlacesPerBlock;
 }
 
+// What the launch that reads the failure left in the record, and how many threads wrote to it.
+struct FailureRead {
+  PressureFailure failure_in_record;
+  std::size_t writer_count = 0;
+};
+
 // Reads the failure with the smallest key `first_key` as the GPU half does: one launch over the items, in which the
-// thread that holds the key writes its failure. Exactly one thread must write; a key that no thread holds leaves
-// kInternalFault, as the GPU half does.
-PressureFailure
-ReadFailureInReplay(const OpenSeaRelaxationCall& call, grid::ReplayLaunch launch, std::uint64_t first_key) {
+// thread that holds the key writes its failure. A key that is held gives one writer; a key that no thread holds gives
+// no writer and leaves kInternalFault, as the GPU half does.
+FailureRead ReadFailureInReplay(const OpenSeaRelaxationCall& call, grid::ReplayLaunch launch, std::uint64_t first_key) {
   PressureFailure failure_in_record = {.error = PressureError::kInternalFault};
   std::size_t writer_count = 0;
   grid::ApplyEveryThreadOfLaunch(ComputeItemCount(call), launch, [&](std::size_t item) {
@@ -97,8 +102,7 @@ ReadFailureInReplay(const OpenSeaRelaxationCall& call, grid::ReplayLaunch launch
     }
     return true;
   });
-  EXPECT_EQ(writer_count, 1U);
-  return failure_in_record;
+  return {.failure_in_record = failure_in_record, .writer_count = writer_count};
 }
 
 // Runs the relaxation launch over every thread of `launch`, as the GPU half does, then reads the outcome. The scene's
@@ -115,7 +119,9 @@ RelaxationResult ApplyInReplay(RelaxationScene& scene, const std::vector<double>
     return true;
   });
   if (first_key != kNoFailureKey) {
-    return {.failure = ReadFailureInReplay(call, launch, first_key), .words = {}};
+    const FailureRead read_failure = ReadFailureInReplay(call, launch, first_key);
+    EXPECT_EQ(read_failure.writer_count, 1U);
+    return {.failure = read_failure.failure_in_record, .words = {}};
   }
   const std::expected<std::vector<double>, PressureFailure> read = ReadFaceVelocity(scene);
   EXPECT_TRUE(read.has_value());
@@ -207,6 +213,26 @@ TEST(OpenSeaRelaxationSteps, TwoFacesNotFinite_ReportTheLowerPlaceInEveryThreadO
             {.order = order, .thread_count = thread_count}
         );
       }
+    }
+  }
+}
+
+// A key that no item holds is a state no input produces: the launch that reads the failure has no writer and the record
+// keeps kInternalFault, in every thread order.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(OpenSeaRelaxationSteps, KeyNoItemHolds_GivesInternalFaultWithNoWriter) {
+  const std::vector<RelaxationCase> cases = BuildRelaxationCases();
+  ASSERT_FALSE(cases.empty());
+  std::expected<RelaxationScene, PressureFailure> scene = BuildRelaxationScene(RunOn::kCpu, cases.front());
+  ASSERT_TRUE(scene.has_value());
+  const OpenSeaRelaxationCall call = BuildReplayCall(*scene);
+  const std::uint64_t key_past_the_last_item = ComputeRelaxationFailureKey(call, ComputeItemCount(call));
+  for (const grid::LaunchOrder order : grid::kLaunchOrders) {
+    for (const std::size_t thread_count : {std::size_t{0}, kSmallThreadCount}) {
+      const FailureRead read_failure =
+          ReadFailureInReplay(call, {.order = order, .thread_count = thread_count}, key_past_the_last_item);
+      EXPECT_EQ(read_failure.writer_count, 0U);
+      EXPECT_EQ(read_failure.failure_in_record.error, PressureError::kInternalFault);
     }
   }
 }

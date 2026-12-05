@@ -26,8 +26,7 @@
 // Uses:    RunOnCallStatus (base/run_on_call.h), OpenSeaRelaxationCall (pressure/open_sea_relaxation_steps.h),
 //          PressureFailure (pressure/pressure_error.h)
 // Used by: pressure/open_sea_relaxation_cpu.cc, the GPU test of the relaxation, and
-// pressure/open_sea_relaxation_gpu.cu,
-//          which defines them
+//          pressure/open_sea_relaxation_gpu.cu, which defines them
 // Read:    docs/method-paper/fluidity-method.typ <sec-open-sea>
 
 #pragma once
@@ -49,8 +48,8 @@ inline constexpr std::uint64_t kOpenSeaRelaxationGpuStateBytes = 48;
 //   ApplyRelaxationAt and offers a failure's key to the status record with an integer atomic minimum. 3 Wait for the
 //   GPU and read the state; when a face failed, one more launch lets the thread that holds the smallest key write its
 //   failure to the state, which is read again. A range with no block launches nothing.
-// Requires: call.tables, call.face_velocity and the pointers of call.wave are GPU memory of one grid; call.blocks lies
-//   inside the grid's blocks; call.step_duration is not negative and finite.
+// Requires: call.tables and call.face_velocity are GPU memory of one grid; call.blocks lies inside
+//   the grid's blocks; call.step_duration is not negative and finite.
 // Returns kDone when *failure holds the outcome (a failing face is an outcome, not a failed call; error kNone when
 // there is none), kOutOfMemory when the GPU state could not be allocated, kCallFailed when a launch or a copy failed.
 // *failure is unspecified unless the status is kDone.
@@ -63,8 +62,7 @@ inline constexpr std::uint64_t kOpenSeaRelaxationStackBytes = 40;
 // Raises *largest_bytes to the most local memory per thread that any GPU function of OpenSeaRelaxationOnGpu keeps, as
 // the compiler sized it (cudaFuncGetAttributes, localSizeBytes): the state reset, the relaxation pass and the failure
 // write. Requires: largest_bytes is not null. Fails: kCallFailed  a query failed; all three reads run before any error
-// is checked, so *largest_bytes is then raised
-//        by every read that succeeded, including those after the failing one
+// is checked, so *largest_bytes is then raised by every read that succeeded, including those after the failing one
 RunOnCallStatus ReadOpenSeaRelaxationStackOnGpu(std::uint64_t* largest_bytes);
 
 }  // namespace fluidity::pressure

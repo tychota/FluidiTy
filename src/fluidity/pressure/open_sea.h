@@ -133,6 +133,8 @@ OpenSeaWaveAtPoint ComputeOpenSeaWave(const ReadyOpenSea& open_sea, Vec3 positio
 //        kWrongGridVersion  `velocity` is bound to another grid version, or to another number of blocks than `grid`
 //        kNotFinite         the new velocity of a face is not finite: the wave at it is not (a huge end time), or its
 //                           own velocity is not. face_piece_index is the lowest such place, on either processor
+//        kInternalFault     the GPU half read a state that names no failing face, or a lower-level call failed in a way
+//                           no input causes
 //        kOutOfMemory       the GPU half could not allocate its 48-byte GPU state (magnitude 48)
 //        On failure `velocity` holds unspecified values in the faces of `blocks`.
 std::expected<void, PressureFailure> ApplyOpenSeaRelaxation(

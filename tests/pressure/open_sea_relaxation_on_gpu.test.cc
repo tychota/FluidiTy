@@ -1,12 +1,13 @@
 // Needs a CUDA GPU: label gpu. Built in the CUDA container, run only on the owner's machine with a GPU.
 //
 // Runs ApplyOpenSeaRelaxation on the GPU for the scenes of pressure/testing/open_sea_relaxation_scenes.h and compares
-// each result with the CPU's on the same scene, within 1e-12 + 1e-12 |value| (design 6: geometry and equations
-// 1e-12 scale). The GPU runs the same step as the CPU with contraction off, but its Cos, Sin, Exp and Tanh are its own,
-// so the zone that follows the wave may differ from the CPU's in the last bits: a difference that is not zero is
-// written to the notes file, so the hardware run shows it, and only a difference past the bound fails. The result is
-// also run twice, and in two ranges of cell blocks, and must come out as the same words. The velocity of every GPU run
-// goes to WriteResultDigest, so a repeat run shows that the GPU wrote the same bytes twice.
+// each result with the CPU's on the same scene, within 1e-12 scale + 1e-300, scale the largest |cpu velocity| of the
+// scene (design 6: geometry and equations 1e-12 scale). The GPU runs the same step as the CPU with contraction off,
+// but its Cos, Sin, Exp and Tanh are its own, so the zone that follows the wave may differ from the CPU's in the last
+// bits: a difference that is not zero is written to the notes file, so the hardware run shows it, and only a difference
+// past the bound fails. The result is also run twice, and in two ranges of cell blocks, and must come out as the same
+// words. The velocity of every GPU run goes to WriteResultDigest, so a repeat run shows that the GPU wrote the same
+// bytes twice.
 
 #include <gtest/gtest.h>
 
@@ -70,13 +71,17 @@ TEST(OpenSeaRelaxation, OnGpu_MatchesCpu) {
     const std::vector<double> cpu_velocity = ReadVelocity(*cpu_scene);
     const std::vector<double> gpu_velocity = ReadVelocity(*gpu_scene);
     ASSERT_EQ(cpu_velocity.size(), gpu_velocity.size()) << relaxation_case.name;
+    double scale = 0.0;
+    for (const double value : cpu_velocity) {
+      scale = std::max(scale, std::abs(value));
+    }
     double largest_difference = 0.0;
     std::size_t moved_count = 0;
     for (std::size_t place = 0; place < cpu_velocity.size(); ++place) {
       const ::testing::AssertionResult within = CheckWithinTolerance(
           cpu_velocity[place],
           gpu_velocity[place],
-          {.absolute_floor = 1e-12, .relative_term = 1e-12}
+          {.absolute_floor = (1e-12 * scale) + 1e-300, .relative_term = 0}
       );
       EXPECT_TRUE(within) << relaxation_case.name << ": place " << place << ": " << within.message();
       largest_difference = std::max(largest_difference, std::abs(cpu_velocity[place] - gpu_velocity[place]));

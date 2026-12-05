@@ -4893,7 +4893,7 @@ is $1 - e^(-"pull_rate" Delta t)$.
 sides, Y for the front and back, Z for the bottom and top. It comes from the coordinate of the face piece's centre on
 that axis, and every face piece of the range that lies in the zone is pulled, whatever its own axis. A place that holds
 no face piece, a face outside both zones and a face of a zone with rate 0 keep their velocity. A face in both zones,
-which zones that overlap give, follows the open-sea zone.
+which zones that overlap give, follows the open-sea zone when that zone is on.
 
 *The targets.* At the outlet the target is 0. At the open-sea side it is the velocity of the wave at the face's position
 at the end of the step, taken along the face's own axis. The wave is a second-order wave in water of finite depth: a

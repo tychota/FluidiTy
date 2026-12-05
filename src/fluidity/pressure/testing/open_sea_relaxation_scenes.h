@@ -86,8 +86,7 @@ struct RelaxationScene {
 // Builds the grid of `relaxation_case` on `run_on`, its face velocity filled with the starting pattern
 // 0.3 + 0.01 (place mod 17) - 0.05 (place mod 5) m/s for the face place `place`, and its open sea.
 // Fails: the failure of the grid build, of the buffers or of BuildOpenSea, mapped to a PressureFailure
-// (kRunOnCallFailed
-//   for a GPU without a GPU).
+// (kRunOnCallFailed for a GPU without a GPU).
 std::expected<RelaxationScene, PressureFailure>
 BuildRelaxationScene(RunOn run_on, const RelaxationCase& relaxation_case);
 

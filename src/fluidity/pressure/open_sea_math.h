@@ -71,9 +71,9 @@ struct StokesWave {
 //   the effect of the rounding of Tanh.
 // Example: wave_period 1.2 s, water_depth 0.5 m, gravity 9.81 m/s2 gives q = 1.397, x = 1.534, k = 3.07 1/m. Deep
 //   water would give k = omega^2 / g = 2.79 1/m instead, which is wrong at this depth.
-// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 // clang-tidy: the period, the depth and the gravity are three quantities of different units, and the names say which is
 // which.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline double ComputeWaveNumber(double wave_period, double water_depth, double gravity) {
   // NOLINTEND(bugprone-easily-swappable-parameters)
   assert(math::IsFinite(wave_period) && wave_period > 0);
@@ -100,9 +100,9 @@ FLUIDITY_CPU_AND_GPU inline double ComputeWaveNumber(double wave_period, double 
 // Requires: wave_number (1/m), water_depth (m) positive and finite, wave_height (m) finite and not negative.
 // Returns: no unit. BuildOpenSea fails a wave whose ratio is above kMaxSecondHarmonicRatio.
 // Example: wave_height 0 gives 0.
-// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 // clang-tidy: the wave number, the depth and the height are three quantities of different units, and the names say
 // which is which.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline double
 ComputeSecondHarmonicRatio(double wave_number, double water_depth, double wave_height) {
   // NOLINTEND(bugprone-easily-swappable-parameters)
@@ -122,9 +122,9 @@ ComputeSecondHarmonicRatio(double wave_number, double water_depth, double wave_h
 // Requires: zone_position in [0, 1] (no unit), pull_rate (1/s) and step_duration (s) finite and not negative.
 // Returns: the weight in [0, 1), no unit. 0 at the inner edge of the zone and when pull_rate is 0.
 // Example: zone_position 1, pull_rate 2 1/s, step_duration 0.01 s gives 1 - exp(-0.02) = 0.019801326693244747.
-// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 // clang-tidy: the zone position, the pull rate and the step duration are three quantities of different units, and the
 // names say which is which.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline double
 ComputeRelaxationWeight(double zone_position, double pull_rate, double step_duration) {
   // NOLINTEND(bugprone-easily-swappable-parameters)

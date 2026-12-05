@@ -11,10 +11,11 @@
 //   the part of the wave's velocity along the face's own axis, at the face centre and the end of the step, for the
 //   open-sea zone, and 0 for the outlet zone (ComputeRelaxationWeight). A face place that holds no face piece, and a
 //   face outside both zones, keeps its velocity. A face in both zones, which a scene with overlapping zones can have,
-//   follows the open-sea zone. Each item writes only its own face place, and only when its new velocity is finite, so
-//   the result does not depend on the order of the threads. The first failure is the smallest failure key: the pass in
-//   the top 8 bits and, in the low 56 bits, the face place index, which is the order in which the CPU loop meets them.
-//   Example: in a zone 0.2 m wide, a face centre 0.05 m inside its inner edge has zone position 0.25 and ramp 0.15625.
+//   follows the open-sea zone when that zone is on. Each item writes only its own face place, and only when its new
+//   velocity is finite, so the result does not depend on the order of the threads. The first failure is the smallest
+//   failure key: the pass in the top 8 bits and, in the low 56 bits, the face place index, which is the order in which
+//   the CPU loop meets them. Example: in a zone 0.2 m wide, a face centre 0.05 m inside its inner edge has zone
+//   position 0.25 and ramp 0.15625.
 //
 // Words:
 //   zone position   x, 0 at the inner edge of a zone and 1 at the domain side, along the axis of that side
@@ -102,8 +103,7 @@ FLUIDITY_CPU_AND_GPU inline double ComputeZonePosition(const OpenSeaZone& zone, 
 //   ComputeRelaxationWeight, so a face at zone position 1 and pull_rate r moves the share 1 - exp(-r step_duration) of
 //   the way. A face that lies in no zone keeps its velocity, finite or not.
 // Returns the velocity, with error kNotFinite when it is not finite: the wave at the face is not finite (a huge
-// position
-//   or time), or the face's own velocity is not.
+//   position or time), or the face's own velocity is not.
 FLUIDITY_CPU_AND_GPU inline RelaxedFace
 ComputeRelaxedFace(const OpenSeaRelaxationCall& call, std::uint64_t place) noexcept {
   const double own_velocity = call.face_velocity[place];
