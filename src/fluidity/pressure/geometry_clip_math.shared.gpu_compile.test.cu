@@ -24,8 +24,13 @@ ComputeWithEverySharedGeometryFunction(const CellGeometry* cells, const FacePiec
   ComputeBlockedCornerAreas(distance_to_solid, 1.0, corner_area);
   const FaceAreas areas = ComputeFaceAreas(distance_to_surface, distance_to_solid, 1.0);
   const LiquidShare liquid_share = ComputeLiquidShare(cells[0].distance_to_surface, -distance_to_surface[0]);
-  output[0] =
-      corner_area[0] + areas.open_area + areas.air_open_area + liquid_share.share + ComputeOpenFraction(pieces[0], 1.0);
+  const double cell_distance_to_surface[8] = {-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0};
+  const double cell_distance_to_solid[8] = {1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0};
+  const CellVolumes volumes = ComputeCellVolumes(cell_distance_to_surface, cell_distance_to_solid, 1.0);
+  const PressureError split_error = CheckCellSplitBySolid(cell_distance_to_surface, cell_distance_to_solid);
+  output[0] = corner_area[0] + areas.open_area + areas.air_open_area + liquid_share.share
+      + ComputeOpenFraction(pieces[0], 1.0) + volumes.filled_volume + volumes.air_volume + volumes.open_volume
+      + static_cast<double>(split_error);
 }
 
 TEST(ComputeWithEverySharedGeometryFunction, BuiltForTheGpu_HasAnAddress) {

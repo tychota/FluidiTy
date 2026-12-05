@@ -13,10 +13,16 @@
 //   the three corners of a triangle add to 1, so the corner areas add to the blocked area. A liquid share is the part
 //   of a line between two cell centres that lies in liquid, found from the two centre distances.
 //
+//   A cell is the same idea in 3D. Its eight corners are cut into six tetrahedra that share the diagonal from corner 0
+//   to corner 7, so two neighbouring cells cut their shared face along the same diagonal. Inside a tetrahedron the
+//   distances are linear. A tetrahedron cut by a plane where a distance is 0 leaves one, two or three smaller
+//   tetrahedra on the side kept, so the volumes are sums of exact tetrahedron volumes.
+//
 // Words:
 //   corner weight  inside one triangle, 1 at the corner and 0 at the other two, linear between
-// Owns:    ComputeBlockedCornerAreas, FaceAreas, ComputeFaceAreas, kMinLiquidShare, LiquidShare, ComputeLiquidShare
-// Uses:    nothing
+// Owns:    ComputeBlockedCornerAreas, FaceAreas, ComputeFaceAreas, kMinLiquidShare, LiquidShare, ComputeLiquidShare,
+//          ToTetrahedronCorner, CellVolumes, ComputeCellVolumes, CheckCellSplitBySolid
+// Uses:    PressureError (pressure/pressure_error.h)
 // Used by: FindLiquidSurface, and the solids module for the corner areas of its faces
 // Read:    docs/method-paper/fluidity-method.typ <sec-liquid-surface>
 
@@ -25,12 +31,13 @@
 #include <cstdint>
 
 #include "fluidity/base/cpu_and_gpu.h"
+#include "fluidity/pressure/pressure_error.h"
 
 namespace fluidity::pressure {
 
 // The corner arrays are plain C arrays, as in the signatures of the design: the CUDA compiler does not index a
 // std::array, and this header is shared with GPU code.
-// NOLINTBEGIN(modernize-avoid-c-arrays)
+// NOLINTBEGIN(modernize-avoid-c-arrays, bugprone-easily-swappable-parameters)
 
 // The smallest liquid_share of a liquid-to-air piece.
 inline constexpr double kMinLiquidShare = 0.05;
@@ -248,6 +255,255 @@ FLUIDITY_CPU_AND_GPU inline LiquidShare ComputeLiquidShare(double distance_liqui
   return {.share = share, .was_raised = false};
 }
 
-// NOLINTEND(modernize-avoid-c-arrays)
+// The volumes of one cell. All are m3.
+struct CellVolumes {
+  double filled_volume = 0;  // Where the surface distance is below 0 and the solid distance above 0: open liquid.
+  double air_volume = 0;  // Where the surface distance and the solid distance are both above 0: open air.
+  double open_volume = 0;  // Where the solid distance is above 0: open liquid and open air.
+};
+
+namespace clip_detail {
+
+// A point of a cell in units of the cell width, with the two linear distances at that point.
+struct CellPoint {
+  double position[3];  // Cell widths from corner 0, each from 0 to 1.
+  double distance[2];  // Index 0: m to the liquid surface. Index 1: m to the solid.
+};
+
+// Four points, the corners of one tetrahedron.
+struct CellTetrahedron {
+  CellPoint point[4];
+};
+
+// A tetrahedron cut into at most 3 tetrahedra.
+struct CellTetrahedra {
+  CellTetrahedron tetrahedron[3];
+  int tetrahedron_count;
+};
+
+// Gives bit `axis` (0 = x, 1 = y, 2 = z) of cell corner `corner`: 0 or 1. Unsigned arithmetic, as bit operations need.
+FLUIDITY_CPU_AND_GPU constexpr int ComputeCornerBit(int corner, int axis) {
+  return static_cast<int>((static_cast<unsigned>(corner) >> static_cast<unsigned>(axis)) & 1U);
+}
+
+// Gives the corner that shares the cell edge along `axis` with cell corner `corner`.
+FLUIDITY_CPU_AND_GPU constexpr int ComputeCornerAcrossEdge(int corner, int axis) {
+  return static_cast<int>(static_cast<unsigned>(corner) ^ (1U << static_cast<unsigned>(axis)));
+}
+
+// Gives the point on the edge from `kept` to `dropped` where distance `field` times `sign` is 0. Both distances are
+// linear on an edge, so they are cut the same way. `kept` has the value above 0 and `dropped` has it at most 0, so
+// the two values differ.
+FLUIDITY_CPU_AND_GPU inline CellPoint
+ComputeEdgeCut(const CellPoint& kept, const CellPoint& dropped, int field, double sign) {
+  const double kept_value = sign * kept.distance[field];
+  const double dropped_value = sign * dropped.distance[field];
+  const double cut_fraction = kept_value / (kept_value - dropped_value);
+  CellPoint cut{};
+  for (int axis = 0; axis < 3; ++axis) {
+    cut.position[axis] = kept.position[axis] + cut_fraction * (dropped.position[axis] - kept.position[axis]);
+  }
+  for (int index = 0; index < 2; ++index) {
+    cut.distance[index] = kept.distance[index] + cut_fraction * (dropped.distance[index] - kept.distance[index]);
+  }
+  return cut;
+}
+
+// Gives the three tetrahedra of a triangular prism whose triangles are (a, b, c) and (a_end, b_end, c_end), joined by
+// the edges a to a_end, b to b_end and c to c_end.
+FLUIDITY_CPU_AND_GPU inline CellTetrahedra BuildPrismTetrahedra(
+    const CellPoint& a,
+    const CellPoint& b,
+    const CellPoint& c,
+    const CellPoint& a_end,
+    const CellPoint& b_end,
+    const CellPoint& c_end
+) {
+  CellTetrahedra result{};
+  result.tetrahedron[0] = {{a, b, c, a_end}};
+  result.tetrahedron[1] = {{b, c, a_end, b_end}};
+  result.tetrahedron[2] = {{c, a_end, b_end, c_end}};
+  result.tetrahedron_count = 3;
+  return result;
+}
+
+// Keeps the part of `input` where distance `field` times `sign` is above 0. Points with the value 0 or below are
+// dropped. Gives 0 tetrahedra when all four are dropped, 1 when one or four are kept, and 3 when two or three are kept
+// (the kept part is a prism, cut into 3 tetrahedra).
+FLUIDITY_CPU_AND_GPU inline CellTetrahedra
+ComputeClippedTetrahedron(const CellTetrahedron& input, int field, double sign) {
+  CellPoint kept[4];
+  CellPoint dropped[4];
+  int kept_count = 0;
+  int dropped_count = 0;
+  for (const CellPoint& point : input.point) {
+    if (sign * point.distance[field] > 0.0) {
+      kept[kept_count++] = point;
+    } else {
+      dropped[dropped_count++] = point;
+    }
+  }
+  CellTetrahedra result{};
+  if (kept_count == 4) {
+    result.tetrahedron[0] = input;
+    result.tetrahedron_count = 1;
+  } else if (kept_count == 1) {
+    CellTetrahedron corner_piece{};
+    corner_piece.point[0] = kept[0];
+    corner_piece.point[1] = ComputeEdgeCut(kept[0], dropped[0], field, sign);
+    corner_piece.point[2] = ComputeEdgeCut(kept[0], dropped[1], field, sign);
+    corner_piece.point[3] = ComputeEdgeCut(kept[0], dropped[2], field, sign);
+    result.tetrahedron[0] = corner_piece;
+    result.tetrahedron_count = 1;
+  } else if (kept_count == 3) {
+    result = BuildPrismTetrahedra(
+        kept[0],
+        kept[1],
+        kept[2],
+        ComputeEdgeCut(kept[0], dropped[0], field, sign),
+        ComputeEdgeCut(kept[1], dropped[0], field, sign),
+        ComputeEdgeCut(kept[2], dropped[0], field, sign)
+    );
+  } else if (kept_count == 2) {
+    // The kept part has the points kept[0], the cuts on its two edges to dropped[0] and dropped[1], and the same for
+    // kept[1]: a prism between the two triangles at kept[0] and at kept[1].
+    result = BuildPrismTetrahedra(
+        kept[0],
+        ComputeEdgeCut(kept[0], dropped[0], field, sign),
+        ComputeEdgeCut(kept[0], dropped[1], field, sign),
+        kept[1],
+        ComputeEdgeCut(kept[1], dropped[0], field, sign),
+        ComputeEdgeCut(kept[1], dropped[1], field, sign)
+    );
+  }
+  return result;
+}
+
+// Gives the volume of a tetrahedron in cubic cell widths.
+FLUIDITY_CPU_AND_GPU inline double ComputeTetrahedronVolume(const CellTetrahedron& tetrahedron) {
+  double edge[3][3];
+  for (int vertex = 0; vertex < 3; ++vertex) {
+    for (int axis = 0; axis < 3; ++axis) {
+      edge[vertex][axis] = tetrahedron.point[vertex + 1].position[axis] - tetrahedron.point[0].position[axis];
+    }
+  }
+  const double determinant = edge[0][0] * (edge[1][1] * edge[2][2] - edge[1][2] * edge[2][1])
+      - edge[0][1] * (edge[1][0] * edge[2][2] - edge[1][2] * edge[2][0])
+      + edge[0][2] * (edge[1][0] * edge[2][1] - edge[1][1] * edge[2][0]);
+  return (determinant < 0.0 ? -determinant : determinant) / 6.0;
+}
+
+// Gives the sum of the volumes of the tetrahedra in cubic cell widths.
+FLUIDITY_CPU_AND_GPU inline double ComputeTotalVolume(const CellTetrahedra& tetrahedra) {
+  double volume = 0.0;
+  for (int index = 0; index < tetrahedra.tetrahedron_count; ++index) {
+    volume += ComputeTetrahedronVolume(tetrahedra.tetrahedron[index]);
+  }
+  return volume;
+}
+
+}  // namespace clip_detail
+
+// Gives the cell corner (0 to 7, bit 0 = x, 1 = y, 2 = z) of vertex 0 to 3 of tetrahedron 0 to 5. The tetrahedra are
+// {0,1,3,7} {0,1,5,7} {0,2,3,7} {0,2,6,7} {0,4,5,7} {0,4,6,7}: all share the diagonal from corner 0 to corner 7, so
+// neighbouring cells cut their common face along the same diagonal. A function, not a namespace-scope table: GPU code
+// cannot read one.
+FLUIDITY_CPU_AND_GPU constexpr int ToTetrahedronCorner(int tetrahedron, int vertex) {
+  constexpr int kCorners[6][4] = {{0, 1, 3, 7}, {0, 1, 5, 7}, {0, 2, 3, 7}, {0, 2, 6, 7}, {0, 4, 5, 7}, {0, 4, 6, 7}};
+  return kCorners[tetrahedron][vertex];
+}
+
+// Gives the liquid, air and open volumes of one cell, cut into the six tetrahedra of ToTetrahedronCorner. Inside a
+// tetrahedron both distances are linear in the corner values. A distance of exactly 0 counts as blocked for the solid
+// and as not liquid for the surface, so a tetrahedron whose four surface distances are 0 holds no liquid, and one
+// whose four solid distances are 0 holds nothing open.
+// distance_to_surface: m at the 8 corners, negative inside the liquid. distance_to_solid: m at the 8 corners, negative
+// inside a solid. Both in grid::FindCornerPlaces order. cell_width: m, the cell's edge.
+FLUIDITY_CPU_AND_GPU inline CellVolumes
+ComputeCellVolumes(const double distance_to_surface[8], const double distance_to_solid[8], double cell_width) {
+  double filled_cell_widths = 0.0;
+  double air_cell_widths = 0.0;
+  double open_cell_widths = 0.0;
+  for (int tetrahedron_number = 0; tetrahedron_number < 6; ++tetrahedron_number) {
+    clip_detail::CellTetrahedron whole{};
+    for (int vertex = 0; vertex < 4; ++vertex) {
+      const int corner = ToTetrahedronCorner(tetrahedron_number, vertex);
+      for (int axis = 0; axis < 3; ++axis) {
+        whole.point[vertex].position[axis] = static_cast<double>(clip_detail::ComputeCornerBit(corner, axis));
+      }
+      whole.point[vertex].distance[0] = distance_to_surface[corner];
+      whole.point[vertex].distance[1] = distance_to_solid[corner];
+    }
+    const clip_detail::CellTetrahedra open_part = clip_detail::ComputeClippedTetrahedron(whole, 1, 1.0);
+    open_cell_widths += clip_detail::ComputeTotalVolume(open_part);
+    for (int index = 0; index < open_part.tetrahedron_count; ++index) {
+      const clip_detail::CellTetrahedra filled_part =
+          clip_detail::ComputeClippedTetrahedron(open_part.tetrahedron[index], 0, -1.0);
+      filled_cell_widths += clip_detail::ComputeTotalVolume(filled_part);
+      const clip_detail::CellTetrahedra air_part =
+          clip_detail::ComputeClippedTetrahedron(open_part.tetrahedron[index], 0, 1.0);
+      air_cell_widths += clip_detail::ComputeTotalVolume(air_part);
+    }
+  }
+  const double cell_volume = cell_width * cell_width * cell_width;
+  return {
+      .filled_volume = cell_volume * filled_cell_widths,
+      .air_volume = cell_volume * air_cell_widths,
+      .open_volume = cell_volume * open_cell_widths,
+  };
+}
+
+namespace clip_detail {
+
+// Writes into `group` the lowest corner number reached from each corner along open cell edges, and -1 for a corner that
+// is not open. An edge is open when both of its corners have a solid distance above 0.
+FLUIDITY_CPU_AND_GPU inline void ComputeOpenGroups(const double distance_to_solid[8], int group[8]) {
+  for (int corner = 0; corner < 8; ++corner) {
+    group[corner] = distance_to_solid[corner] > 0.0 ? corner : -1;
+  }
+  // The longest path along cell edges has 3 edges, and one pass over every edge carries the lowest number at least one
+  // edge on, so 3 passes spread it over a group.
+  for (int pass = 0; pass < 3; ++pass) {
+    for (int corner = 0; corner < 8; ++corner) {
+      for (int axis = 0; axis < 3; ++axis) {
+        const int neighbour = ComputeCornerAcrossEdge(corner, axis);
+        const bool is_open_edge = group[corner] >= 0 && group[neighbour] >= 0;
+        if (is_open_edge) {
+          const int lowest = group[corner] < group[neighbour] ? group[corner] : group[neighbour];
+          group[corner] = lowest;
+          group[neighbour] = lowest;
+        }
+      }
+    }
+  }
+}
+
+}  // namespace clip_detail
+
+// Finds a thin solid that leaves liquid on two sides inside one cell. A corner is open when its solid distance is above
+// 0 and wet when its surface distance is at most 0. An edge of the cell is open when both of its corners are open: the
+// solid distance is linear along the edge, so no solid crosses it. The open corners fall into groups joined along open
+// edges. Returns kCellSplitBySolid when two or more groups each hold a wet corner, kNone otherwise. Two wet corners
+// joined through an open corner that is not wet are one group. Open groups without a wet corner do not count. Corners
+// 0 and 7 wet and open with the other six solid are two groups: a split.
+// distance_to_surface: m at the 8 corners. distance_to_solid: m at the 8 corners. Both in grid::FindCornerPlaces order.
+FLUIDITY_CPU_AND_GPU inline PressureError
+CheckCellSplitBySolid(const double distance_to_surface[8], const double distance_to_solid[8]) {
+  int group[8];
+  clip_detail::ComputeOpenGroups(distance_to_solid, group);
+  // A group is counted at its lowest wet corner: a wet corner whose group has no lower wet corner.
+  int wet_group_count = 0;
+  for (int corner = 0; corner < 8; ++corner) {
+    bool is_first_wet_corner_of_group = group[corner] >= 0 && distance_to_surface[corner] <= 0.0;
+    for (int earlier = 0; earlier < corner; ++earlier) {
+      const bool is_wet_in_same_group = group[earlier] == group[corner] && distance_to_surface[earlier] <= 0.0;
+      is_first_wet_corner_of_group = is_first_wet_corner_of_group && !is_wet_in_same_group;
+    }
+    wet_group_count += is_first_wet_corner_of_group ? 1 : 0;
+  }
+  return wet_group_count >= 2 ? PressureError::kCellSplitBySolid : PressureError::kNone;
+}
+
+// NOLINTEND(modernize-avoid-c-arrays, bugprone-easily-swappable-parameters)
 
 }  // namespace fluidity::pressure

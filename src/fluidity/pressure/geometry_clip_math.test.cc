@@ -8,6 +8,8 @@
 #include <numbers>
 #include <vector>
 
+#include "fluidity/pressure/pressure_error.h"
+
 namespace fluidity::pressure {
 namespace {
 
@@ -126,6 +128,137 @@ TEST(ComputeLiquidShare, OtherSideAlsoNegative_IsCappedAtOne) {
   const LiquidShare farther_in = ComputeLiquidShare(-0.1, -0.3);
   EXPECT_EQ(farther_in.share, 1.0);
   EXPECT_FALSE(farther_in.was_raised);
+}
+
+constexpr double kCellWidth = 0.1;  // m
+
+// Fills the 8 corner values of a field of the point (x, y, z) m, corner bit 0 = x, 1 = y, 2 = z.
+template <typename Field>
+std::array<double, 8> ComputeCornerValues(Field field) {
+  std::array<double, 8> values{};
+  const std::array<double, 2> coordinate = {0.0, kCellWidth};
+  for (int corner = 0; corner < 8; ++corner) {
+    values[corner] = field(coordinate[corner % 2], coordinate[(corner / 2) % 2], coordinate[corner / 4]);
+  }
+  return values;
+}
+
+TEST(ToTetrahedronCorner, EveryTetrahedron_ShareTheBodyDiagonal) {
+  const std::array<std::array<int, 4>, 6> expected = {
+      std::array<int, 4>{0, 1, 3, 7},
+      std::array<int, 4>{0, 1, 5, 7},
+      std::array<int, 4>{0, 2, 3, 7},
+      std::array<int, 4>{0, 2, 6, 7},
+      std::array<int, 4>{0, 4, 5, 7},
+      std::array<int, 4>{0, 4, 6, 7},
+  };
+  for (int tetrahedron = 0; tetrahedron < 6; ++tetrahedron) {
+    for (int vertex = 0; vertex < 4; ++vertex) {
+      EXPECT_EQ(ToTetrahedronCorner(tetrahedron, vertex), expected[tetrahedron][vertex]);
+    }
+  }
+}
+
+TEST(ComputeCellVolumes, FlatSurfaceNoSolid_IsExactLayer) {
+  const auto distance_to_surface = ComputeCornerValues([](double, double, double z) {
+    return z - 0.037;
+  });
+  const auto distance_to_solid = ComputeCornerValues([](double, double, double) {
+    return 1.0;
+  });
+  const CellVolumes volumes = ComputeCellVolumes(distance_to_surface.data(), distance_to_solid.data(), kCellWidth);
+  EXPECT_NEAR(volumes.filled_volume, 0.1 * 0.1 * 0.037, 1e-12);
+  EXPECT_NEAR(volumes.air_volume, 0.1 * 0.1 * 0.063, 1e-12);
+  EXPECT_NEAR(volumes.open_volume, 1e-3, 1e-12);
+}
+
+TEST(ComputeCellVolumes, FlatSurfaceAndSlantedSolid_MatchPrism) {
+  const double scale = 1.0 / std::numbers::sqrt2;
+  const auto distance_to_surface = ComputeCornerValues([](double, double, double z) {
+    return z - 0.037;
+  });
+  const auto distance_to_solid = ComputeCornerValues([scale](double x, double, double z) {
+    return (x + z - 0.12) * scale;
+  });
+  const CellVolumes volumes = ComputeCellVolumes(distance_to_surface.data(), distance_to_solid.data(), kCellWidth);
+  // The (x, z) section is a square; the prism is that section times the 0.1 m of y.
+  const std::vector<Point2> square = {
+      {.x = 0.0, .y = 0.0},
+      {.x = kCellWidth, .y = 0.0},
+      {.x = kCellWidth, .y = kCellWidth},
+      {.x = 0.0, .y = kCellWidth},
+  };
+  const std::vector<Point2> open_section = ComputeKeptPositivePart(square, {.x = scale, .y = scale}, -0.12 * scale);
+  const std::vector<Point2> filled_section = ComputeKeptPositivePart(open_section, {.x = 0.0, .y = -1.0}, 0.037);
+  const std::vector<Point2> air_section = ComputeKeptPositivePart(open_section, {.x = 0.0, .y = 1.0}, -0.037);
+  EXPECT_GT(ComputePolygonArea(filled_section), 0.0);
+  EXPECT_NEAR(volumes.filled_volume, ComputePolygonArea(filled_section) * kCellWidth, 1e-12);
+  EXPECT_NEAR(volumes.air_volume, ComputePolygonArea(air_section) * kCellWidth, 1e-12);
+  EXPECT_NEAR(volumes.open_volume, ComputePolygonArea(open_section) * kCellWidth, 1e-12);
+}
+
+TEST(ComputeCellVolumes, AllSurfaceDistancesZero_HoldsNoLiquid) {
+  const std::array<double, 8> distance_to_surface = {};
+  const std::array<double, 8> distance_to_solid = {1, 1, 1, 1, 1, 1, 1, 1};
+  const CellVolumes volumes = ComputeCellVolumes(distance_to_surface.data(), distance_to_solid.data(), kCellWidth);
+  EXPECT_EQ(volumes.filled_volume, 0.0);
+  EXPECT_EQ(volumes.air_volume, 0.0);
+  EXPECT_NEAR(volumes.open_volume, 1e-3, 1e-15);
+}
+
+TEST(ComputeCellVolumes, SolidDistancesAllZero_IsBlockedWhole) {
+  const std::array<double, 8> distance_to_surface = {-1, -1, -1, -1, -1, -1, -1, -1};
+  const std::array<double, 8> distance_to_solid = {};
+  const CellVolumes volumes = ComputeCellVolumes(distance_to_surface.data(), distance_to_solid.data(), kCellWidth);
+  EXPECT_EQ(volumes.filled_volume, 0.0);
+  EXPECT_EQ(volumes.open_volume, 0.0);
+}
+
+TEST(ComputeCellVolumes, WholeCellLiquidAndOpen_IsTheCellVolume) {
+  const std::array<double, 8> distance_to_surface = {-1, -1, -1, -1, -1, -1, -1, -1};
+  const std::array<double, 8> distance_to_solid = {1, 1, 1, 1, 1, 1, 1, 1};
+  const CellVolumes volumes = ComputeCellVolumes(distance_to_surface.data(), distance_to_solid.data(), kCellWidth);
+  EXPECT_NEAR(volumes.filled_volume, 1e-3, 1e-15);
+  EXPECT_EQ(volumes.air_volume, 0.0);
+}
+
+TEST(ComputeCellVolumes, OneWetCornerOnly_IsNotItsShareOfTheCell) {
+  // Corner 0 only is wet (distance -0.01 m, the others +0.1 m or more): the liquid is a small corner of the cell,
+  // not 1/8 of it.
+  const std::array<double, 8> distance_to_surface = {-0.01, 0.09, 0.09, 0.19, 0.09, 0.19, 0.19, 0.29};
+  const std::array<double, 8> distance_to_solid = {1, 1, 1, 1, 1, 1, 1, 1};
+  const CellVolumes volumes = ComputeCellVolumes(distance_to_surface.data(), distance_to_solid.data(), kCellWidth);
+  // The plane x + y + z = 0.01 cuts a tetrahedron of edge 0.01 m: 0.01^3 / 6.
+  EXPECT_NEAR(volumes.filled_volume, 1e-6 / 6.0, 1e-15);
+}
+
+TEST(CheckCellSplitBySolid, TwoWetCornersSeparatedBySolid_IsSplit) {
+  // Corners 0 and 7 are wet and open; the other six are solid.
+  const std::array<double, 8> distance_to_surface = {-1, -1, -1, -1, -1, -1, -1, -1};
+  const std::array<double, 8> distance_to_solid = {1, -1, -1, -1, -1, -1, -1, 1};
+  EXPECT_EQ(
+      CheckCellSplitBySolid(distance_to_surface.data(), distance_to_solid.data()),
+      PressureError::kCellSplitBySolid
+  );
+}
+
+TEST(CheckCellSplitBySolid, OneConnectedOpenPart_IsNone) {
+  const std::array<double, 8> distance_to_surface = {-1, -1, -1, -1, 1, 1, 1, 1};
+  const std::array<double, 8> distance_to_solid = {1, 1, 1, 1, 1, 1, 1, 1};
+  EXPECT_EQ(CheckCellSplitBySolid(distance_to_surface.data(), distance_to_solid.data()), PressureError::kNone);
+}
+
+TEST(CheckCellSplitBySolid, TwoWetCornersJoinedThroughAnOpenAirCorner_IsNone) {
+  // Corners 0 and 3 are wet; corner 1 is open air between them; the others are solid.
+  const std::array<double, 8> distance_to_surface = {-1, 1, 1, -1, 1, 1, 1, 1};
+  const std::array<double, 8> distance_to_solid = {1, 1, -1, 1, -1, -1, -1, -1};
+  EXPECT_EQ(CheckCellSplitBySolid(distance_to_surface.data(), distance_to_solid.data()), PressureError::kNone);
+}
+
+TEST(CheckCellSplitBySolid, SolidCornersOnly_IsNone) {
+  const std::array<double, 8> distance_to_surface = {-1, -1, -1, -1, -1, -1, -1, -1};
+  const std::array<double, 8> distance_to_solid = {-1, -1, -1, -1, -1, -1, -1, -1};
+  EXPECT_EQ(CheckCellSplitBySolid(distance_to_surface.data(), distance_to_solid.data()), PressureError::kNone);
 }
 
 }  // namespace
