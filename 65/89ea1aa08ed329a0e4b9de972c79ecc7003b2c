@@ -1,0 +1,49 @@
+src/fluidity/pressure/distance_to_surface_gpu.cu
+  s_692660330c23af::t_52d131380f0287 1-405
+tests/pressure/distance_to_surface_steps_in_every_thread_order.test.cc
+  s_692660330c23af::t_ba59f695079aad 1-509,515-517
+  s_692660330c23af::t_d22654db4e4e1c 510-514,518-555
+src/fluidity/pressure/distance_to_surface_gpu.h
+  s_692660330c23af::t_f61575a22392f2 1-131
+  s_692660330c23af::t_3552d48591f26a 132-139
+docs/method-paper/fluidity-method.typ
+  s_692660330c23af::t_a9b777d775f3f6 4288-4292
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_d93fb79a1ba1c0 6,41,43-44,47,155-160,177
+src/fluidity/pressure/distance_to_surface_cpu.cc
+  s_692660330c23af::t_6496a5675f76e6 6,12,30-36,45-46,51,145-146,165-168,194-196,202,302-643,647-649,652-654,686-691,702-707,718-719,721,723-724,727-731,737-740,742
+src/fluidity/pressure/distance_to_surface_steps.h
+  s_692660330c23af::t_741f504f51862a 1-2,33-41,49-50,52-53,82-86,120-122,140-144,239-242,251-252,254-257,509-740
+src/fluidity/pressure/distance_to_surface_steps.shared.gpu_compile.test.cu
+  s_692660330c23af::t_59f49e7f39e50d 4-10,22,29-32,40-52
+src/fluidity/pressure/liquid_surface.distance.no_gpu.test.cc
+  s_692660330c23af::t_a6980500a9ee7a 1-46
+src/fluidity/pressure/liquid_surface.distance.test.cc
+  s_692660330c23af::t_4450a1239f8bbb 619-627,782-825
+src/fluidity/pressure/liquid_surface.h
+  s_692660330c23af::t_eab886a512f966 22-25,31-32,38-39,121-130,135-137,148-150,152-154,165-168,170
+src/fluidity/pressure/testing/distance_to_surface_scenes.cc
+  s_692660330c23af::t_d5810942739f0c 1-322
+src/fluidity/pressure/testing/distance_to_surface_scenes.h
+  s_692660330c23af::t_899d611fecc2ae 1-145
+tests/pressure/CMakeLists.txt
+  s_692660330c23af::t_1b891e6c98abab 51-74
+tests/pressure/distance_to_surface_on_gpu.test.cc
+  s_692660330c23af::t_555aa02d5f7925 1-200
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "6589ea1aa08ed329a0e4b9de972c79ecc7003b2c",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
