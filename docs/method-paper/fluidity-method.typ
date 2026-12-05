@@ -4889,11 +4889,17 @@ relaxing at the rate $"ramp"(x) dot "pull_rate"$ while the target stays the same
 depend on how it is cut into steps: two steps of half the length pull as one step does. For a face at $x = 1$ the weight
 is $1 - e^(-"pull_rate" Delta t)$.
 
+*Where a face lies.* The position $x$ of a face is measured along the axis of the zone's side: X for the left and right
+sides, Y for the front and back, Z for the bottom and top. It comes from the coordinate of the face piece's centre on
+that axis, and every face piece of the range that lies in the zone is pulled, whatever its own axis. A place that holds
+no face piece, a face outside both zones and a face of a zone with rate 0 keep their velocity. A face in both zones,
+which zones that overlap give, follows the open-sea zone.
+
 *The targets.* At the outlet the target is 0. At the open-sea side it is the velocity of the wave at the face's position
-at the end of the step. The wave is a second-order wave in water of finite depth: a wave of the given `wave_height`,
-`wave_period` $T$, travel direction and phase, in water of the `water_depth` $D$ above a flat bed, whose surface and
-velocity have a first part and a smaller second part at twice the frequency. In finite depth the wave number $k$ that
-fits the period follows from the dispersion relation
+at the end of the step, taken along the face's own axis. The wave is a second-order wave in water of finite depth: a
+wave of the given `wave_height`, `wave_period` $T$, travel direction and phase, in water of the `water_depth` $D$ above
+a flat bed, whose surface and velocity have a first part and a smaller second part at twice the frequency. In finite
+depth the wave number $k$ that fits the period follows from the dispersion relation
 
 $ omega^2 = g k tanh(k D), quad omega = 2 pi \/ T. $ <eq:dispersion>
 

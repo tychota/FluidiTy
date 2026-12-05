@@ -10,6 +10,8 @@ fluidity_add_headers(
   geometry_types.h
   open_sea.h
   open_sea_math.h
+  open_sea_relaxation_gpu.h
+  open_sea_relaxation_steps.h
   pressure_buffers.h
   pressure_buffers_access.h
   pressure_equation_types.h
@@ -24,7 +26,22 @@ fluidity_add_headers(
 
 target_sources(
   fluidity
-  PRIVATE block_sums_cpu.cc open_sea_cpu.cc pressure_buffers_cpu.cc pressure_error_message.cc pressure_memory_estimate.cc
+  PRIVATE
+    block_sums_cpu.cc
+    open_sea_cpu.cc
+    open_sea_relaxation_cpu.cc
+    pressure_buffers_cpu.cc
+    pressure_error_message.cc
+    pressure_memory_estimate.cc
+)
+fluidity_add_gpu_sources(open_sea_relaxation_gpu.cu)
+# ptxas prints the stack frame and the spills of each GPU function for each architecture, so every compile of the file
+# with CUDA shows the stack the relaxation keeps against the driver's default (open_sea_relaxation_gpu.h).
+# Source properties are seen only in the folder that made the target, so the line names the library's folder.
+set_source_files_properties(
+  open_sea_relaxation_gpu.cu
+  TARGET_DIRECTORY fluidity
+  PROPERTIES COMPILE_OPTIONS "-Xptxas=-v"
 )
 
 fluidity_add_test(pressure_failure_mapping_test SOURCES failure_mapping.test.cc LABEL cpu)
@@ -101,6 +118,18 @@ fluidity_add_test(
   LABEL no_gpu
 )
 fluidity_add_test(pressure_open_sea_test SOURCES open_sea.test.cc LABEL cpu)
+fluidity_add_test(
+  pressure_open_sea_relaxation_test
+  SOURCES open_sea.relaxation.test.cc
+  LABEL cpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_open_sea_relaxation_no_gpu_test
+  SOURCES open_sea.relaxation.no_gpu.test.cc
+  LABEL no_gpu
+  LINKS fluidity_pressure_test_support
+)
 fluidity_add_test(pressure_memory_estimate_test SOURCES pressure_memory_estimate.test.cc LABEL cpu)
 fluidity_add_test(pressure_buffers_test SOURCES pressure_buffers.test.cc LABEL cpu)
 fluidity_add_test(pressure_status_record_test SOURCES pressure_status_record.test.cc LABEL cpu)
@@ -115,6 +144,7 @@ fluidity_add_test(
 fluidity_add_test_library(
   fluidity_pressure_test_support
   SOURCES
+  testing/open_sea_relaxation_scenes.cc
   testing/pressure_scenes.cc
   LINKS
   fluidity_particles_test_support
