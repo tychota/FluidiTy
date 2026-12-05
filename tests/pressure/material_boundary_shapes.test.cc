@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <iostream>
 #include <memory>
 #include <span>
 #include <utility>
@@ -27,6 +28,7 @@
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
@@ -142,36 +144,62 @@ std::unique_ptr<BoundaryScene> BuildLayeredScene(grid::TestGrid test_grid, doubl
   );
 }
 
-// The oil drop: water fills the box and oil the sphere of radius kDropRadius at kDropCentre. The fields are exact: the
-// water's distance is R - r and the oil's r - R, so the boundary distance is R - r, positive inside the drop.
-constexpr double kDropRadius = 0.1;  // m, 8 cell widths of 0.0125 m.
-constexpr Vec3 kDropCentre = {.x = 0.15, .y = 0.15, .z = 0.2};  // m.
+// A sphere of oil in water: water fills the box and oil the sphere. The fields are exact: the water's distance is
+// R - r and the oil's r - R, so the boundary distance is R - r, positive inside the sphere.
+struct Sphere {
+  Vec3 centre{};  // m.
+  double radius = 0;  // m.
+};
 
-double ComputeDropRadiusOf(Vec3 position) {
-  const double dx = position.x - kDropCentre.x;
-  const double dy = position.y - kDropCentre.y;
-  const double dz = position.z - kDropCentre.z;
+// The oil drop of the drop grids: R 8 cell widths of 0.0125 m.
+constexpr double kDropRadius = 0.1;  // m.
+constexpr Vec3 kDropCentre = {.x = 0.15, .y = 0.15, .z = 0.2};  // m.
+constexpr Sphere kDrop = {.centre = kDropCentre, .radius = kDropRadius};
+
+// The oil sphere of the size step: it crosses the size steps at z = 0.1 m and z = 0.4 m of the layered grid of two size
+// levels, at the bottom and the top of the sphere.
+constexpr Sphere kStepSphere = {.centre = {.x = 0.2, .y = 0.2, .z = 0.25}, .radius = 0.18};
+
+// The small oil sphere of the least-share test, on cells of 0.1 m.
+constexpr Sphere kSmallSphere = {.centre = {.x = 0.13, .y = 0.15, .z = 0.15}, .radius = 0.079};
+
+double ComputeRadiusAbout(const Sphere& sphere, Vec3 position) {
+  const double dx = position.x - sphere.centre.x;
+  const double dy = position.y - sphere.centre.y;
+  const double dz = position.z - sphere.centre.z;
   return std::sqrt((dx * dx) + (dy * dy) + (dz * dz));
 }
 
-double ComputeDistanceToWaterAroundDrop(Vec3 position, const void* /*context*/) {
-  return kDropRadius - ComputeDropRadiusOf(position);
+double ComputeDropRadiusOf(Vec3 position) {
+  return ComputeRadiusAbout(kDrop, position);
 }
 
-double ComputeDistanceToOilDrop(Vec3 position, const void* /*context*/) {
-  return ComputeDropRadiusOf(position) - kDropRadius;
+double ComputeDistanceToWaterAroundSphere(Vec3 position, const void* context) {
+  const Sphere& sphere = *static_cast<const Sphere*>(context);
+  return sphere.radius - ComputeRadiusAbout(sphere, position);
 }
 
-std::unique_ptr<BoundaryScene> BuildDropScene(grid::TestGrid test_grid) {
-  auto all_liquids = BuildSurfaceFromFunction(test_grid.grid, ComputeDistanceInsideLiquid, nullptr, 0.0);
-  auto water = BuildOneMaterialSurfaceFromFunction(
-      test_grid.grid,
-      0,
-      ComputeDistanceToWaterAroundDrop,
-      nullptr,
-      kSurfaceTension
-  );
-  auto oil = BuildOneMaterialSurfaceFromFunction(test_grid.grid, 1, ComputeDistanceToOilDrop, nullptr, kSurfaceTension);
+double ComputeDistanceToOilSphere(Vec3 position, const void* context) {
+  const Sphere& sphere = *static_cast<const Sphere*>(context);
+  return ComputeRadiusAbout(sphere, position) - sphere.radius;
+}
+
+// The three fields of a scene, each a function of position as BuildSurfaceFromFunction takes it.
+struct SceneFunctions {
+  SurfaceDistanceFunction distance_to_all_liquids = nullptr;
+  SurfaceDistanceFunction distance_to_water = nullptr;  // Material 0.
+  SurfaceDistanceFunction distance_to_oil = nullptr;  // Material 1.
+};
+
+// Builds the scene of `functions` on `test_grid`; `context` is passed to all three. The two material fields carry
+// curvature points.
+std::unique_ptr<BoundaryScene>
+BuildSceneFromFunctions(grid::TestGrid test_grid, const SceneFunctions& functions, const void* context) {
+  auto all_liquids = BuildSurfaceFromFunction(test_grid.grid, functions.distance_to_all_liquids, context, 0.0);
+  auto water =
+      BuildOneMaterialSurfaceFromFunction(test_grid.grid, 0, functions.distance_to_water, context, kSurfaceTension);
+  auto oil =
+      BuildOneMaterialSurfaceFromFunction(test_grid.grid, 1, functions.distance_to_oil, context, kSurfaceTension);
   EXPECT_TRUE(all_liquids.has_value());
   EXPECT_TRUE(water.has_value());
   EXPECT_TRUE(oil.has_value());
@@ -179,6 +207,19 @@ std::unique_ptr<BoundaryScene> BuildDropScene(grid::TestGrid test_grid) {
     return nullptr;
   }
   return BuildScene(std::move(test_grid), std::move(*all_liquids), std::move(*water), std::move(*oil));
+}
+
+std::unique_ptr<BoundaryScene> BuildSphereScene(grid::TestGrid test_grid, const Sphere& sphere) {
+  const SceneFunctions functions = {
+      .distance_to_all_liquids = ComputeDistanceInsideLiquid,
+      .distance_to_water = ComputeDistanceToWaterAroundSphere,
+      .distance_to_oil = ComputeDistanceToOilSphere,
+  };
+  return BuildSceneFromFunctions(std::move(test_grid), functions, &sphere);
+}
+
+std::unique_ptr<BoundaryScene> BuildDropScene(grid::TestGrid test_grid) {
+  return BuildSphereScene(std::move(test_grid), kDrop);
 }
 
 // The box of 0.4 x 0.4 x 0.8 m of cells of 0.05 m: 8 x 8 x 16 = 1,024 cells.
@@ -357,7 +398,7 @@ TEST(FindMaterialBoundaries, FlatBoundaryOnTwoSizeLevels_LowShareExact) {
   CheckFlatBoundary(*scene, *boundaries);
 }
 
-TEST(FindMaterialBoundaries, BoundaryAtASizeStep_CurvatureUsesTheLowCellsWidth) {
+TEST(FindMaterialBoundaries, PlaneAtASizeStep_ShareExactCurvatureZero) {
   // The boundary at z = 0.0625 m, between a big low cell (centre z = 0.05 m, width 0.1 m) and the small cells above it
   // (centre z = 0.125 m, width 0.05 m): the boundary distances are -0.0125 m and 0.0625 m, so the low share is
   // 0.0125 / 0.075 = 1/6. Each of the 16 big cells has 4 small pieces on its top: 64 pieces.
@@ -397,6 +438,89 @@ TEST(FindMaterialBoundaries, LowShareBelowTheLeastShare_IsRaised) {
   }
 }
 
+// The curvature of the exact boundary distance at the centre of `cell`, as ComputeSurfaceCurvature reads it at the
+// cell's own width, in 1/m, signed as the low cell's liquid sees it: positive when that liquid bulges out. `boundary`
+// is the exact boundary distance, and `is_low_cell_on_low_material_side` says which side the low cell's liquid is on.
+template <typename BoundaryDistance>
+double ComputeCurvatureOfCellFromFunction(
+    const grid::GridTables& tables,
+    grid::CellPlaceIndex cell,
+    bool is_low_cell_on_low_material_side,
+    BoundaryDistance boundary_distance
+) {
+  const double cell_width =
+      grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
+  const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+  std::array<double, kCurvaturePointCount> around{};
+  for (int point = 0; point < kCurvaturePointCount; ++point) {
+    const grid::CellCoord offset = ToCurvaturePointOffset(point);
+    around[static_cast<std::size_t>(point)] = boundary_distance({
+        .x = centre.x + (static_cast<double>(offset.x) * cell_width),
+        .y = centre.y + (static_cast<double>(offset.y) * cell_width),
+        .z = centre.z + (static_cast<double>(offset.z) * cell_width),
+    });
+  }
+  double curvature_of_zero_surface = 0;
+  EXPECT_EQ(
+      ComputeSurfaceCurvature(boundary_distance(centre), around.data(), cell_width, &curvature_of_zero_surface),
+      PressureError::kNone
+  );
+  return is_low_cell_on_low_material_side ? curvature_of_zero_surface : -curvature_of_zero_surface;
+}
+
+// What one entry must hold, from the exact boundary distance alone: the unraised share, the raised share,
+// and the curvature at the crossing point, the low cell's and the high cell's curvature weighted by that share.
+struct ExpectedEntry {
+  double unraised_share = 0;  // No unit: b_low_cell / (b_low_cell - b_high_cell), the weight of the curvatures.
+  double low_share = 0;  // No unit: the unraised share, raised to kMinLiquidShare.
+  double low_cell_curvature = 0;  // 1/m, at the low cell's centre, positive when the low cell's liquid bulges out.
+  double high_cell_curvature = 0;  // 1/m, at the high cell's centre, with the sign of the low cell's liquid.
+  double surface_curvature = 0;  // 1/m: (1 - unraised_share) x low cell's + unraised_share x high cell's.
+};
+
+template <typename BoundaryDistance>
+ExpectedEntry ComputeExpectedEntry(
+    const grid::GridTables& tables,
+    const MaterialBoundary& boundary,
+    BoundaryDistance boundary_distance
+) {
+  const grid::CellPlaceIndex low_cell = grid::FindCellLow(tables, boundary.face_piece_index);
+  const grid::CellPlaceIndex high_cell = grid::FindCellHigh(tables, boundary.face_piece_index);
+  const double low_distance = boundary_distance(grid::ComputeCellCenter(tables, low_cell));
+  const double high_distance = boundary_distance(grid::ComputeCellCenter(tables, high_cell));
+  const bool is_low_cell_on_low_material_side = low_distance <= 0.0;
+  ExpectedEntry expected;
+  expected.unraised_share = low_distance / (low_distance - high_distance);
+  expected.low_share = std::max(expected.unraised_share, kMinLiquidShare);
+  expected.low_cell_curvature =
+      ComputeCurvatureOfCellFromFunction(tables, low_cell, is_low_cell_on_low_material_side, boundary_distance);
+  expected.high_cell_curvature =
+      ComputeCurvatureOfCellFromFunction(tables, high_cell, is_low_cell_on_low_material_side, boundary_distance);
+  expected.surface_curvature = ((1.0 - expected.unraised_share) * expected.low_cell_curvature)
+      + (expected.unraised_share * expected.high_cell_curvature);
+  return expected;
+}
+
+// Expects every entry to hold its share and its curvature at the crossing point, from the exact boundary distance. The
+// curvature tolerance is a relative 1e-9: the expected value is computed from the same formula and the same points.
+template <typename BoundaryDistance>
+void CheckEntriesFromFunction(
+    const grid::StaggeredGrid& staggered_grid,
+    std::span<const MaterialBoundary> boundaries,
+    BoundaryDistance boundary_distance
+) {
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  for (const MaterialBoundary& boundary : boundaries) {
+    const ExpectedEntry expected = ComputeExpectedEntry(tables, boundary, boundary_distance);
+    EXPECT_NEAR(boundary.low_share, expected.low_share, kShareTolerance);
+    EXPECT_NEAR(
+        boundary.surface_curvature,
+        expected.surface_curvature,
+        1e-9 * std::max(1.0, std::abs(expected.surface_curvature))
+    );
+  }
+}
+
 // What the crossed pieces of a drop show, split by which material the low cell holds.
 struct DropStatistics {
   std::size_t oil_low_count = 0;  // Pieces whose low cell holds oil: inside the sphere, positive curvature.
@@ -404,10 +528,12 @@ struct DropStatistics {
   double oil_low_mean_curvature = 0;  // 1/m.
   double water_low_mean_curvature = 0;  // 1/m.
   std::size_t wrong_sign_count = 0;  // Pieces whose curvature has the sign the other material would give.
+  double largest_piece_error = 0;  // No unit: the largest |curvature - (+-2 / R)| / (2 / R) of one piece.
 };
 
 DropStatistics ComputeDropStatistics(const BoundaryScene& scene, std::span<const MaterialBoundary> boundaries) {
   const grid::GridTables tables = scene.test_grid.grid.tables(RunOn::kCpu);
+  const double expected_curvature = 2.0 / kDropRadius;
   DropStatistics statistics;
   for (const MaterialBoundary& boundary : boundaries) {
     const Vec3 low_centre = grid::ComputeCellCenter(tables, grid::FindCellLow(tables, boundary.face_piece_index));
@@ -421,6 +547,11 @@ DropStatistics ComputeDropStatistics(const BoundaryScene& scene, std::span<const
     }
     const bool is_positive = boundary.surface_curvature > 0.0;
     statistics.wrong_sign_count += is_positive == is_low_cell_oil ? 0 : 1;
+    const double exact_curvature = is_low_cell_oil ? expected_curvature : -expected_curvature;
+    statistics.largest_piece_error = std::max(
+        statistics.largest_piece_error,
+        std::abs(boundary.surface_curvature - exact_curvature) / expected_curvature
+    );
   }
   statistics.oil_low_mean_curvature /= static_cast<double>(std::max<std::size_t>(statistics.oil_low_count, 1));
   statistics.water_low_mean_curvature /= static_cast<double>(std::max<std::size_t>(statistics.water_low_count, 1));
@@ -438,24 +569,11 @@ void CheckDropBoundaries(const BoundaryScene& scene) {
       FindCrossedPiecesFromCentres(scene.test_grid.grid, 0.0125, ComputeDropBoundaryDistance)
   );
   CheckInFaceOrder(*boundaries);
-
-  const grid::GridTables tables = scene.test_grid.grid.tables(RunOn::kCpu);
+  // The share and the curvature of each piece: the low cell's and the high cell's curvature weighted by the unraised
+  // share.
+  CheckEntriesFromFunction(scene.test_grid.grid, *boundaries, ComputeDropBoundaryDistance);
   for (const MaterialBoundary& boundary : *boundaries) {
-    // The low share of the exact boundary distance R - r at the two centres.
-    const double low_distance = kDropRadius
-        - ComputeDropRadiusOf(grid::ComputeCellCenter(tables, grid::FindCellLow(tables, boundary.face_piece_index)));
-    const double high_distance = kDropRadius
-        - ComputeDropRadiusOf(grid::ComputeCellCenter(tables, grid::FindCellHigh(tables, boundary.face_piece_index)));
-    const double expected_share = std::max(low_distance / (low_distance - high_distance), kMinLiquidShare);
-    EXPECT_NEAR(boundary.low_share, expected_share, kShareTolerance);
     EXPECT_EQ(boundary.surface_tension, kSurfaceTension);
-    // The curvature is read at the low cell's centre, at radius r from the drop's centre: the exact value there is
-    // 2 / r, positive for a low cell of oil (inside the sphere) and negative for one of water. Centred differences at
-    // 8 cells to the radius come within 1 %.
-    const Vec3 low_centre = grid::ComputeCellCenter(tables, grid::FindCellLow(tables, boundary.face_piece_index));
-    const double low_radius = ComputeDropRadiusOf(low_centre);
-    const double exact_curvature = (low_radius < kDropRadius ? 2.0 : -2.0) / low_radius;
-    EXPECT_NEAR(boundary.surface_curvature, exact_curvature, 0.01 * std::abs(exact_curvature));
   }
 
   const DropStatistics statistics = ComputeDropStatistics(scene, *boundaries);
@@ -465,14 +583,17 @@ void CheckDropBoundaries(const BoundaryScene& scene) {
   EXPECT_GT(statistics.water_low_count, 0U);
   // A low cell of oil (the low cell's liquid bulges out) is positive, a low cell of water is negative: no flip for it.
   EXPECT_EQ(statistics.wrong_sign_count, 0U);
-  // The low cell's centre is up to a cell width from the boundary, so one piece is off 2 / R by up to 2 w / R = 25 %,
-  // and each material's mean is off by about 4 % the same way (2 / r is larger inside the sphere, smaller outside it).
-  // The mean magnitude over both is the curvature of the boundary, 2 / R, within 2 %.
+  // The curvature is read at the crossing point, where the boundary is: the mean of each material's low cells is 2 / R
+  // within 2 % (oil low cells positive, water low cells negative).
   const double expected_curvature = 2.0 / kDropRadius;
-  const double mean_magnitude = 0.5 * (statistics.oil_low_mean_curvature - statistics.water_low_mean_curvature);
-  EXPECT_NEAR(mean_magnitude, expected_curvature, 0.02 * expected_curvature);
-  EXPECT_GT(statistics.oil_low_mean_curvature, expected_curvature);
-  EXPECT_LT(statistics.water_low_mean_curvature, 0.0);
+  EXPECT_NEAR(statistics.oil_low_mean_curvature, expected_curvature, 0.02 * expected_curvature);
+  EXPECT_NEAR(statistics.water_low_mean_curvature, -expected_curvature, 0.02 * expected_curvature);
+  // The largest error of one piece, relative to 2 / R, is reported and held to the same 2 %: what remains is the
+  // centred difference at the cell's width and the linear blend of the two centres, not a bias between the two sides
+  // of the sphere (a curvature read at the low cell alone is off by up to w / R = 12.5 % on this grid).
+  EXPECT_LT(statistics.largest_piece_error, 0.02);
+  std::cout << "[ INFO ] largest single-piece curvature error: " << 100.0 * statistics.largest_piece_error << " %\n";
+  ::testing::Test::RecordProperty("largest_piece_error_percent", 100.0 * statistics.largest_piece_error);
 }
 
 TEST(FindMaterialBoundaries, OilDrop_CurvatureTwoOverRadius) {
@@ -493,6 +614,218 @@ TEST(FindMaterialBoundaries, OilDropOnTwoSizeLevels_CurvatureTwoOverRadius) {
   ASSERT_NE(scene, nullptr);
 
   CheckDropBoundaries(*scene);
+}
+
+double ComputeStepSphereBoundaryDistance(Vec3 position) {
+  return kStepSphere.radius - ComputeRadiusAbout(kStepSphere, position);
+}
+
+TEST(FindMaterialBoundaries, SphereAcrossASizeStep_CurvatureUsesEachCellsOwnWidth) {
+  // The oil sphere of radius 0.18 m at (0.2, 0.2, 0.25) m on the layered grid of two size levels: its bottom (z = 0.07
+  // m) lies under the size step at z = 0.1 m, where the low cells are big (0.1 m) and the high cells small (0.05 m);
+  // its top (z = 0.43 m) lies over the size step at z = 0.4 m, where the low cells are small and the high cells big.
+  // The curvature of each piece is the low cell's, at 0.1 m or 0.05 m, and the high cell's, at the other, weighted by
+  // the share: a width taken from the face's block, or from the high cell, gives other values.
+  auto test_grid = BuildLayeredTwoLevelGrid();
+  ASSERT_TRUE(test_grid.has_value());
+  const std::unique_ptr<BoundaryScene> scene = BuildSphereScene(std::move(*test_grid), kStepSphere);
+  ASSERT_NE(scene, nullptr);
+
+  const std::expected<std::span<const MaterialBoundary>, PressureFailure> boundaries =
+      FindMaterialBoundaries(scene->inputs(kSurfaceTension), *scene->held.buffers);
+
+  ASSERT_TRUE(boundaries.has_value());
+  ASSERT_FALSE(boundaries->empty());
+  CheckInFaceOrder(*boundaries);
+  CheckEntriesFromFunction(scene->test_grid.grid, *boundaries, ComputeStepSphereBoundaryDistance);
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  const auto width_of = [&](grid::CellPlaceIndex cell) {
+    return grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
+  };
+  std::size_t big_low_count = 0;
+  std::size_t small_low_count = 0;
+  for (const MaterialBoundary& boundary : *boundaries) {
+    const double low_width = width_of(grid::FindCellLow(tables, boundary.face_piece_index));
+    const double high_width = width_of(grid::FindCellHigh(tables, boundary.face_piece_index));
+    big_low_count += low_width > high_width ? 1 : 0;
+    small_low_count += low_width < high_width ? 1 : 0;
+  }
+  EXPECT_GT(big_low_count, 0U);
+  EXPECT_GT(small_low_count, 0U);
+}
+
+TEST(FindMaterialBoundaries, LowShareBelowTheLeastShare_WeighsTheCurvaturesByTheUnraisedShare) {
+  // Oil sphere of radius 0.079 m at (0.13, 0.15, 0.15) m on cells of 0.1 m. The piece along x between the cells with
+  // centre x = 0.05 m (water, r = 0.08 m, boundary distance -0.001 m) and x = 0.15 m (oil, r = 0.02 m, +0.059 m) has
+  // the unraised share 0.001 / 0.06 = 1/60, which is raised to 0.05 for the pressure distance; the curvatures are
+  // weighted by 1/60 (the low cell's is 2 / 0.08 = 25 1/m, the high cell's 2 / 0.02 = 100 1/m, so the weights differ
+  // by 2.5 1/m).
+  auto test_grid = BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, 0.1, {.x = 4, .y = 4, .z = 4});
+  ASSERT_TRUE(test_grid.has_value());
+  const std::unique_ptr<BoundaryScene> scene = BuildSphereScene(std::move(*test_grid), kSmallSphere);
+  ASSERT_NE(scene, nullptr);
+
+  const std::expected<std::span<const MaterialBoundary>, PressureFailure> boundaries =
+      FindMaterialBoundaries(scene->inputs(kSurfaceTension), *scene->held.buffers);
+
+  ASSERT_TRUE(boundaries.has_value());
+  const auto boundary_distance_of_small_sphere = [](Vec3 position) {
+    return kSmallSphere.radius - ComputeRadiusAbout(kSmallSphere, position);
+  };
+  CheckEntriesFromFunction(scene->test_grid.grid, *boundaries, boundary_distance_of_small_sphere);
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  std::size_t raised_count = 0;
+  for (const MaterialBoundary& boundary : *boundaries) {
+    const ExpectedEntry expected = ComputeExpectedEntry(tables, boundary, boundary_distance_of_small_sphere);
+    if (expected.unraised_share < kMinLiquidShare) {
+      ++raised_count;
+      EXPECT_EQ(boundary.low_share, kMinLiquidShare);
+      // The raised share as the weight would give a curvature that differs by far more than the tolerance.
+      const double curvature_at_raised_weight =
+          ((1.0 - kMinLiquidShare) * expected.low_cell_curvature) + (kMinLiquidShare * expected.high_cell_curvature);
+      EXPECT_GT(std::abs(curvature_at_raised_weight - boundary.surface_curvature), 1e-3);
+    }
+  }
+  EXPECT_GT(raised_count, 0U);
+}
+
+// ---- Fields that real particles give: a third liquid, unequal fields, air between the liquids ----
+
+constexpr double kSurfaceCap = 0.1;  // m, 2 cell widths of 0.05 m: where a field stops at its cap.
+constexpr double kInsideFloor = -0.025;  // m, half a cell width: where a field inside its own liquid stops.
+
+// The liquid everywhere up to z = 0.6 m: z - 0.6 m.
+double ComputeDistanceToTopAt0Point6(Vec3 position, const void* /*context*/) {
+  return position.z - 0.6;
+}
+
+// Water below z = 0 and a third liquid on [0, 0.5] m: the water's distance, z, floored inside the water and capped.
+double ComputeDistanceToWaterBelowZero(Vec3 position, const void* /*context*/) {
+  return std::clamp(position.z, kInsideFloor, kSurfaceCap);
+}
+
+// Oil above z = 0.5 m, with the third liquid under it: the oil's distance, 0.5 - z, floored inside the oil and capped.
+double ComputeDistanceToOilAbove0Point5(Vec3 position, const void* /*context*/) {
+  return std::clamp(0.5 - position.z, kInsideFloor, kSurfaceCap);
+}
+
+TEST(FindMaterialBoundaries, ThirdLiquidBetweenTheMaterials_IsNotCrossed) {
+  // Water below z = 0, a third liquid on [0, 0.5] m, oil above, cells of 0.05 m, from z = -0.2 m to 0.6 m. In the
+  // third liquid both fields sit at their cap of 0.1 m, so the boundary distance is 0, and it turns positive at the
+  // centre z = 0.425 m (the oil is 0.075 m away): the sign changes across the piece at z = 0.4 m, whose low cell holds
+  // neither water nor oil. No piece touches both liquids, so the list is empty, and no failure is reported for the
+  // missing curvature points of the third liquid.
+  auto test_grid = BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = -0.2}, 0.05, {.x = 8, .y = 8, .z = 16});
+  ASSERT_TRUE(test_grid.has_value());
+  const std::unique_ptr<BoundaryScene> scene = BuildSceneFromFunctions(
+      std::move(*test_grid),
+      {
+          .distance_to_all_liquids = ComputeDistanceToTopAt0Point6,
+          .distance_to_water = ComputeDistanceToWaterBelowZero,
+          .distance_to_oil = ComputeDistanceToOilAbove0Point5,
+      },
+      nullptr
+  );
+  ASSERT_NE(scene, nullptr);
+
+  const std::expected<std::span<const MaterialBoundary>, PressureFailure> boundaries =
+      FindMaterialBoundaries(scene->inputs(kSurfaceTension), *scene->held.buffers);
+
+  ASSERT_TRUE(boundaries.has_value());
+  EXPECT_TRUE(boundaries->empty());
+}
+
+// The water's field of the unequal scene: its surface at z = 0.2575 m, the bottom of the oil's overlap region.
+double ComputeDistanceToWaterTo0Point2575(Vec3 position, const void* /*context*/) {
+  return position.z - 0.2575;
+}
+
+// The oil's field of the unequal scene: its surface at z = 0.2175 m, 0.04 m under the water's, and its top at 0.6 m.
+double ComputeDistanceToOilFrom0Point2175(Vec3 position, const void* /*context*/) {
+  return std::max(0.2175 - position.z, position.z - 0.6);
+}
+
+// The boundary distance of the unequal scene, (water - oil) / 2 near the boundary: z - 0.2375.
+double ComputeUnequalBoundaryDistance(Vec3 position) {
+  return position.z - 0.2375;
+}
+
+TEST(FindMaterialBoundaries, UnequalFields_ShareFromTheHalfDifference) {
+  // The two fields overlap by 0.04 m (the water reaches z = 0.2575 m, the oil starts at z = 0.2175 m), so they are not
+  // mirrors of each other: water + oil is -0.04 m. At the centres z = 0.225 m and 0.275 m the water's distances are
+  // -0.0325 m and +0.0175 m and the oil's -0.0075 m and -0.0575 m, so the boundary distances are -0.0125 m and
+  // +0.0375 m and the low share is 0.25. The water's field alone would give 0.0325 / 0.05 = 0.65; the oil's alone
+  // crosses between the centres z = 0.175 m and 0.225 m.
+  auto test_grid = BuildLayeredBoxGrid();
+  ASSERT_TRUE(test_grid.has_value());
+  const std::unique_ptr<BoundaryScene> scene = BuildSceneFromFunctions(
+      std::move(*test_grid),
+      {
+          .distance_to_all_liquids = ComputeDistanceToTopAt0Point6,
+          .distance_to_water = ComputeDistanceToWaterTo0Point2575,
+          .distance_to_oil = ComputeDistanceToOilFrom0Point2175,
+      },
+      nullptr
+  );
+  ASSERT_NE(scene, nullptr);
+
+  const std::expected<std::span<const MaterialBoundary>, PressureFailure> boundaries =
+      FindMaterialBoundaries(scene->inputs(kSurfaceTension), *scene->held.buffers);
+
+  ASSERT_TRUE(boundaries.has_value());
+  ASSERT_EQ(boundaries->size(), kColumnsOfTheLayeredBox);
+  EXPECT_EQ(
+      ToPieceKeys(scene->test_grid.grid, *boundaries),
+      FindCrossedPiecesFromCentres(scene->test_grid.grid, 0.05, ComputeUnequalBoundaryDistance)
+  );
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  for (const MaterialBoundary& boundary : *boundaries) {
+    EXPECT_NEAR(boundary.low_share, 0.25, kShareTolerance);
+    EXPECT_NEAR(boundary.surface_curvature, 0.0, 1e-9);
+    EXPECT_NEAR(grid::ComputeFacePosition(tables, boundary.face_piece_index).z, 0.25, 1e-12);
+  }
+}
+
+// Water below z = 0.24 m, air, oil above z = 0.28 m: the water's field, z - 0.24 m.
+double ComputeDistanceToWaterBelow0Point24(Vec3 position, const void* /*context*/) {
+  return position.z - 0.24;
+}
+
+// The oil's field: negative above z = 0.28 m up to the top at 0.6 m.
+double ComputeDistanceToOilAbove0Point28(Vec3 position, const void* /*context*/) {
+  return std::max(0.28 - position.z, position.z - 0.6);
+}
+
+// Both liquids: the smaller of the two distances, negative in the water and in the oil, positive in the air between.
+double ComputeDistanceToWaterAndOilWithAir(Vec3 position, const void* context) {
+  return std::min(
+      ComputeDistanceToWaterBelow0Point24(position, context),
+      ComputeDistanceToOilAbove0Point28(position, context)
+  );
+}
+
+TEST(FindMaterialBoundaries, AirBetweenTheMaterials_IsEmpty) {
+  // Water below z = 0.24 m, one layer of air cells (centre z = 0.275 m), oil above z = 0.28 m. The boundary distance
+  // is -0.035 m at the water cell z = 0.225 m and +0.015 m at the air cell z = 0.275 m: it changes sign across a piece
+  // that lies between a liquid cell and an air cell, which is not a piece between two liquids, so nothing is crossed.
+  auto test_grid = BuildLayeredBoxGrid();
+  ASSERT_TRUE(test_grid.has_value());
+  const std::unique_ptr<BoundaryScene> scene = BuildSceneFromFunctions(
+      std::move(*test_grid),
+      {
+          .distance_to_all_liquids = ComputeDistanceToWaterAndOilWithAir,
+          .distance_to_water = ComputeDistanceToWaterBelow0Point24,
+          .distance_to_oil = ComputeDistanceToOilAbove0Point28,
+      },
+      nullptr
+  );
+  ASSERT_NE(scene, nullptr);
+
+  const std::expected<std::span<const MaterialBoundary>, PressureFailure> boundaries =
+      FindMaterialBoundaries(scene->inputs(kSurfaceTension), *scene->held.buffers);
+
+  ASSERT_TRUE(boundaries.has_value());
+  EXPECT_TRUE(boundaries->empty());
 }
 
 TEST(FindMaterialBoundaries, CrossedPieces_ReturnedInFaceOrder) {

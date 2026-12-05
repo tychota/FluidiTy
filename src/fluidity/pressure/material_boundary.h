@@ -54,8 +54,11 @@ namespace fluidity::pressure {
 struct MaterialBoundaryInputs {
   const grid::StaggeredGrid* grid = nullptr;
   // The range: its blocks' face places are searched, in ascending face place. The two fields must hold the centre
-  // distances of every cell across a face piece of the range and the curvature points of the low cell of every crossed
-  // piece (a range of the whole grid always does).
+  // distances of every cell across a face piece of the range and, for a surface tension above 0, the curvature points
+  // of both cells of every crossed piece. The curvature is read for the low cell and the high cell, and the low cell of
+  // a face on plane 0 of a block lies in the block below, so the range must hold the block of both cells of every
+  // crossed piece (a range of the whole grid always does). A piece whose low cell or high cell lies in a block outside
+  // the range fails kBadInput even when the fields cover the whole grid.
   grid::CellBlockRange blocks{};
   // The geometry of the try, from FindLiquidSurface. Its validity mark is checked.
   GeometrySnapshot geometry;
@@ -75,22 +78,27 @@ struct MaterialBoundaryInputs {
 //   (pressure/material_boundary_steps.h, pass kPassCrossedPieces). A face piece is looked at only when the snapshot
 //   says kLiquidToLiquid: both cells are kLiquid and the piece is open. Its two centre boundary distances b_low_cell
 //   and b_high_cell are (distance of the low material - distance of the high material) / 2 at the low and at the high
-//   cell's centre. A value of 0 or below counts as the low material's side; the piece is crossed when exactly one of
-//   the two values is, so b_low_cell - b_high_cell is never 0. Then
-//   low_share = b_low_cell / (b_low_cell - b_high_cell), raised to at least kMinLiquidShare (0.05), and
-//   surface_tension is the input's. With a surface tension above 0 the curvature is
-//   ComputeSurfaceCurvature of the boundary distance at the low cell's centre and at its 18 curvature points, which
-//   are the half difference of the two fields' values at each point, at the low cell's own width, also beside a size
-//   step. That value is the curvature of the surface where the boundary distance is 0, seen from its negative side, the
-//   low material's; it is negated when b_low_cell is above 0, which says the low cell lies on the high material's side,
-//   so that the result is positive when the liquid of the low cell bulges out. A piece that is not crossed gets no
-//   entry.
+//   cell's centre. A value of 0 or below counts as the low material's side. The piece is crossed when exactly one of
+//   the two values is, so b_low_cell - b_high_cell is never 0, and when the two cells hold one material each: one
+//   centre has a distance below 0 in the low material's field and the other a distance below 0 in the high material's
+//   field (either cell can hold either). A cell of a third liquid holds neither, so a third liquid between the two
+//   never makes a crossed piece. Then low_share = b_low_cell / (b_low_cell - b_high_cell), raised to at least
+//   kMinLiquidShare (0.05), and surface_tension is the input's. With a surface tension above 0 the curvature is read
+//   at the crossing point, where the line between the centres meets the zero of the boundary distance: the curvature at
+//   the low cell's centre and at the high cell's centre, each ComputeSurfaceCurvature of the boundary distance at that
+//   centre and at that cell's 18 curvature points (the half difference of the two fields' values at each point), at
+//   that cell's own width, also beside a size step, blended linearly: (1 - u) x the low cell's + u x the high cell's,
+//   with u the share before it is raised (the floor of 0.05 is for the pressure distance only). Each cell's value is
+//   the curvature of the surface where the boundary distance is 0, seen from its negative side, the low material's;
+//   both are negated when b_low_cell is above 0, which says the low cell lies on the high material's side, so that the
+//   result is positive when the liquid of the low cell bulges out. A piece that is not crossed gets no entry.
 // Example: 0.05 m cells, water (material 0) below z = 0.2375 m, oil (material 1) above, boundary distance z - 0.2375 m.
 //   The pieces between the cells with centre z = 0.225 m and z = 0.275 m have b_low_cell = -0.0125 m and
 //   b_high_cell = 0.0375 m: low_share 0.25, curvature 0 (a plane). An oil drop of radius R in water, a face piece
 //   at its high-coordinate side between an oil low cell and a water high cell: b_low_cell is above 0, the
-//   boundary distance (R - r) has curvature -2 / r for its gradient pointing inward, negated: +2 / r. At the drop's
-//   low-coordinate side the low cell is water, b_low_cell is below 0, nothing is negated: -2 / r.
+//   boundary distance (R - r) has curvature -2 / r for its gradient pointing inward, negated: +2 / r at each of the
+//   two centres, and between them 2 / R at the crossing point, to the accuracy of the centred differences. At the
+//   drop's low-coordinate side the low cell is water, b_low_cell is below 0, nothing is negated: -2 / r.
 // Units: m for distances, N/m for surface_tension, 1/m for the curvature, no unit for low_share.
 // Order: the list is sorted by face_piece_index, ascending. The failure reported is the first of that order.
 // Requires: `buffers` was built for at least as many blocks as the grid has; the grid, the buffers, the geometry's
@@ -107,20 +115,22 @@ struct MaterialBoundaryInputs {
 //                           them kAllLiquidMaterials; a surface tension above 0 with a field made without curvature
 //                           points; a range outside the grid or empty on a grid with blocks; a field or the
 //                           buffers' boundary list too small for the grid's places; a crossed piece whose low cell
-//                           lies in a block outside the range
+//                           or high cell lies in a block outside the range (with a surface tension above 0)
 //        kWrongStageOrder   the geometry's step_try is 0, or the mark kept beside its arrays is another try's
 //        kWrongGridVersion  the geometry or a field is bound to another grid version or block count, or the grid has
 //                           more blocks than the buffers were built for
-//        kNotFinite         a centre distance of a crossed candidate or a curvature point is not finite;
+//        kNotFinite         a centre distance of a candidate piece or a curvature point is not finite;
 //                           face_piece_index is the piece
-//        kSurfaceDirectionUnclear  the gradient of the boundary distance at the low cell is shorter than
-//                           kMinSurfaceGradient; face_piece_index is the piece
+//        kSurfaceDirectionUnclear  the gradient of the boundary distance at the low cell or at the high cell is shorter
+//                           than kMinSurfaceGradient; face_piece_index is the piece
 //        kRunOnCallFailed   the grid, the buffers and the arrays are not on one processor, that processor cannot run,
 //                           or it is the GPU (its half comes later)
 //        kInternalFault     a face piece of a block the grid does not have, a kLiquidToLiquid piece whose cell the
-//                           tables do not give, or a crossed piece whose low cell has no record of curvature points
-//                           in a field although the range holds the cell, which a field made with the curvature
-//                           rule of ComputeDistanceToSurface leaves only where a distance is at its cap
+//                           tables do not give, or a crossed piece whose low cell or high cell has no record of
+//                           curvature points in a field although the range holds the cell; a field made with the
+//                           curvature rule of ComputeDistanceToSurface leaves a cell without a record only where its
+//                           distance is at the cap, and a cell inside one of the two liquids is within two cell
+//                           widths of its boundary
 //        A check that fails changes nothing. Once the pass starts, a failure leaves the buffers' boundary list with
 //        unspecified entries. No span is returned on failure.
 // Read: docs/method-paper/fluidity-method.typ <sec-liquid-surface>

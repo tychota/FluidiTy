@@ -182,6 +182,14 @@ TEST(ComputeLowShare, BoundaryAtTheLowCentre_IsRaisedToTheLeastShare) {
   EXPECT_EQ(ComputeLowShare(0.0, 0.1), kMinLiquidShare);
 }
 
+TEST(ComputeLowShare, FloorOnTheLowPartOnly_MirroredPieceGivesAnotherShare) {
+  // The floor raises the low cell's part only, as the design says. The same line seen from the other side: 0.001 m of
+  // 0.1 m in the low cell is raised from 0.01 to 0.05, while 0.099 m of 0.1 m in the low cell (the mirrored piece, the
+  // other liquid's part 0.01) stays 0.99, so the two orientations give face densities that do not mirror.
+  EXPECT_EQ(ComputeLowShare(-0.001, 0.099), kMinLiquidShare);
+  EXPECT_NEAR(ComputeLowShare(0.099, -0.001), 0.99, kTolerance);
+}
+
 TEST(ComputeLowShare, BoundaryAtTheHighCentre_IsOne) {
   EXPECT_EQ(ComputeLowShare(0.1, 0.0), 1.0);
 }
@@ -230,7 +238,10 @@ double ComputeCurvatureAtRadius(DropOf drop, double centre_radius) {
   };
   const std::array<double, kCurvaturePointCount> around = ReadAroundCentre(field, centre, kWidth);
   double surface_curvature = 0;
-  EXPECT_EQ(ComputeBoundaryCurvature(field(centre), around.data(), kWidth, &surface_curvature), PressureError::kNone);
+  EXPECT_EQ(
+      ComputeBoundaryCurvature(field(centre), around.data(), kWidth, ToLowCellSide(field(centre)), &surface_curvature),
+      PressureError::kNone
+  );
   return surface_curvature;
 }
 

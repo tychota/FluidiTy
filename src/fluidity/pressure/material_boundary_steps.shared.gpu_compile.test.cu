@@ -1,10 +1,11 @@
 // Proves that the shared header pressure/material_boundary_steps.h compiles as GPU code: label no_gpu.
 //
 // The GPU function below is never launched. Compiling it in the CUDA container makes the CUDA compiler read
-// ComputeBoundaryDistance, ComputeIsOnLowMaterialSide, ComputeIsPieceCrossed, ComputeLowShare,
-// ComputeBoundaryCurvature, ComputeCrossedPieceAt, ComputeMaterialBoundaryFailureKey and ToMaterialBoundaryItemFailure,
-// and the functions they use, in GPU code. A shared header that includes a CPU-only header fails to compile in the CUDA
-// container. That compile is the proof; the test only takes the function's address, which needs no GPU.
+// ComputeBoundaryDistance, ComputeIsOnLowMaterialSide, ComputeIsPieceCrossed, ComputeHoldTheTwoMaterials,
+// ComputeUnraisedLowShare, ComputeLowShare, ToLowCellSide, ComputeBoundaryCurvature, ComputeCrossedPieceAt,
+// ComputeMaterialBoundaryFailureKey and ToMaterialBoundaryItemFailure, and the functions they use, in GPU code. A
+// shared header that includes a CPU-only header fails to compile in the CUDA container. That compile is the proof; the
+// test only takes the function's address, which needs no GPU.
 
 #include <gtest/gtest.h>
 
@@ -35,8 +36,17 @@ __global__ void WriteCrossedPieces(
   values[2] = ComputeIsOnLowMaterialSide(boundary_distance) ? 1.0 : 0.0;
   values[3] = ComputeIsPieceCrossed(values[0], values[1]) ? 1.0 : 0.0;
   values[4] = ComputeLowShare(values[0], values[1]);
-  values[5] =
-      ComputeBoundaryCurvature(values[0], values + 6, values[1], &values[24]) == PressureError::kNone ? 1.0 : 0.0;
+  values[5] = ComputeBoundaryCurvature(values[0], values + 6, values[1], ToLowCellSide(values[0]), &values[24])
+          == PressureError::kNone
+      ? 1.0
+      : 0.0;
+  values[25] = ComputeUnraisedLowShare(values[0], values[1]);
+  values[26] = ComputeHoldTheTwoMaterials(
+                   {.to_low_material = values[0], .to_high_material = values[1]},
+                   {.to_low_material = values[2], .to_high_material = values[3]}
+               )
+      ? 1.0
+      : 0.0;
 }
 
 TEST(WriteCrossedPieces, BuiltForTheGpu_HasAnAddress) {

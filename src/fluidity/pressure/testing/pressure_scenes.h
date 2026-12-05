@@ -290,7 +290,9 @@ struct TwoLiquidSurfaces {
 //   z - top_height, negative inside the oil layer; the all-liquids field is z - top_height, since the boundary of the
 //   two liquids is not a surface of the liquid. The two material fields are written as
 //   BuildOneMaterialSurfaceFromFunction with a surface tension above 0, so they carry curvature points; the all-liquids
-//   field has none. The boundary distance of the two, (water - oil) / 2, is z - boundary_height everywhere.
+//   field has none. The boundary distance of the two, (water - oil) / 2, is z - boundary_height up to the height
+//   (boundary_height + top_height) / 2, and (top_height - boundary_height) / 2 above it, where the oil's field is
+//   z - top_height; a test reads it below that height only.
 // Units: m, world.
 // Example: a box of 0.05 m cells, boundary_height 0.2375 m: the cells with centre z = 0.225 m and 0.275 m have boundary
 //   distances -0.0125 m and 0.0375 m, so a face piece between them has low_share 0.25.
