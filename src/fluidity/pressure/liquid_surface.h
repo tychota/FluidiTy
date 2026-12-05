@@ -211,7 +211,7 @@ struct LiquidSurfaceInputs {
 // Cuts every cell place of a range of blocks and every face place of those blocks by the liquid surface and by the
 // solids, and returns the snapshot of the result.
 //
-// Method: three checks, then two passes (pressure/liquid_surface_steps.h). Pass 1 writes the CellGeometry of each cell
+// Method: five checks, then the passes (pressure/liquid_surface_steps.h). Pass 1 writes the CellGeometry of each cell
 //   place of the range, in ascending cell place. A place that holds no active cell gets the default CellGeometry
 //   (kSolid, no volume). For an active cell: the cell is cut into six tetrahedra that share the diagonal from corner 0
 //   to corner 7 (ComputeCellVolumes), so filled_volume is the part with surface distance below 0 and solid distance
@@ -256,12 +256,12 @@ struct LiquidSurfaceInputs {
 //        kStepTooLongForSurfaceTension  step_duration is above the smallest step limit; magnitude is step_duration
 //                           (s) and limit the step limit (s); no cell is named
 //        kCellSplitBySolid  a cell as above; cell_index is the cell place
-//        kRunOnCallFailed   the grid, the buffers and the arrays are not on one processor, that processor cannot run,
-//        or
-//                           it is the GPU, which this call does not run on
-//        kInternalFault     an item of a block the grid does not have, a face piece without its four corners, or a
-//                           surface cell that has no record in distance_to_surface.around_surface_cells (distances
-//                           written without the same surface tension), which no call gives; cell_index is the cell
+//        kRunOnCallFailed   the grid, the buffers and the arrays are not on one processor, that processor cannot
+//                           run, or it is the GPU, which this call does not run on
+//        kInternalFault     an item of a block the grid does not have, a corner of an active cell that has no place, a
+//                           face piece without its four corners, or a surface cell that has no record in
+//                           distance_to_surface.around_surface_cells (distances written without the same surface
+//                           tension), which no call gives; cell_index is the cell place
 //        A check that fails changes nothing: the buffers and the geometry mark are as before. The geometry mark of the
 //        buffers is set to 0 just before the first write and to inputs.step_try on success, so after a failure that
 //        starts writing no snapshot of these buffers is valid. The arrays written so far have unspecified values.

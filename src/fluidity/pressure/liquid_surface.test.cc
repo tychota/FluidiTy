@@ -63,6 +63,20 @@ double ComputeDistanceToDiagonalSheet(Vec3 position, const void* /*context*/) {
   return (std::abs(position.x + position.y - 0.3) / std::numbers::sqrt2) - 0.01;
 }
 
+// A plate of thickness 0.002 m on the plane x = 0.2 m, which is a face of the box scenes: negative inside the plate.
+double ComputeDistanceToPlateOnFace(Vec3 position, const void* /*context*/) {
+  return std::abs(position.x - 0.2) - 0.001;
+}
+
+// Open only within 0.02 m of the point (-0.1, -0.1, 0.2) m, and solid everywhere else: that point is a corner of the
+// small cells of the scenes with two cell sizes and the middle of an edge of the big cell above, not a corner of it.
+double ComputeDistanceToOpenSpotAtHangingCorner(Vec3 position, const void* /*context*/) {
+  const double dx = position.x + 0.1;
+  const double dy = position.y + 0.1;
+  const double dz = position.z - 0.2;
+  return 0.02 - std::sqrt((dx * dx) + (dy * dy) + (dz * dz));
+}
+
 // 0.3 m/s along x, -0.2 m/s along y, 0.1 m/s along z.
 double ComputeSolidNormalVelocity(Vec3 /*face_position*/, Axis axis, const void* /*context*/) {
   switch (axis) {
@@ -402,8 +416,10 @@ TEST(FindLiquidSurface, ThinSolidWallInCell_IsCellSplitBySolid) {
 }
 
 TEST(FindLiquidSurface, ThinSolidWallWithoutLiquid_IsNotASplit) {
-  // The same sheet with the surface at z = 0 m, so that every cell centre is in air: no cell has liquid on two sides.
-  double height = 0.0;
+  // The same sheet with the surface at z = 0.03 m. Every cell centre is in air (the lowest is at z = 0.05 m), but the
+  // bottom corners of cell {2, 0, 0}, (0.2, 0) and (0.3, 0.1) at z = 0, are wet, open and not joined: the cell is
+  // split in its wet part only, and the call must not report it because its centre is dry.
+  double height = 0.03;
   const std::unique_ptr<Scene> scene = BuildBoxScene({
       .distance_to_surface = ComputeDistanceToHorizontalPlane,
       .surface_context = &height,
@@ -476,6 +492,72 @@ TEST(FindLiquidSurface, LiquidAgainstASolid_IsLiquidToSolidWithNoPressureDistanc
   const FacePieceGeometry& at_the_edge =
       ReadPiece(*snapshot, FindPieceAt(tables, Axis::kX, {.x = 0.0, .y = 0.15, .z = 0.15}));
   EXPECT_EQ(at_the_edge.ends, FacePieceEnds::kNoLiquid);
+}
+
+TEST(FindLiquidSurface, LiquidBesideAPlateOnAFace_IsLiquidToSolidWithOpenAreaZero) {
+  // The plate on the plane x = 0.2 m blocks the four corners of each piece there and no corner of any cell else. The
+  // cells {1, y, z} and {2, y, z} are both liquid, not solid, and each keeps its open corners in one group, so neither
+  // is split. The piece at x = 0.2 m has open area 0, so it ends at a solid: it does not join the two cells.
+  const std::unique_ptr<Scene> scene = BuildBoxScene({
+      .distance_to_surface = ComputeDistanceInsideLiquid,
+      .distance_to_solid = ComputeDistanceToPlateOnFace,
+  });
+  ASSERT_NE(scene, nullptr);
+
+  const std::expected<GeometrySnapshot, PressureFailure> snapshot =
+      FindLiquidSurface(scene->inputs(), *scene->held.buffers);
+
+  ASSERT_TRUE(snapshot.has_value());
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  EXPECT_EQ(ReadCell(*snapshot, ToCellPlace({.x = 1, .y = 1, .z = 1})).content, CellContent::kLiquid);
+  EXPECT_EQ(ReadCell(*snapshot, ToCellPlace({.x = 2, .y = 1, .z = 1})).content, CellContent::kLiquid);
+  const std::uint32_t plate_piece = FindPieceAt(tables, Axis::kX, {.x = 0.2, .y = 0.15, .z = 0.15});
+  ASSERT_NE(plate_piece, grid::kNoIndex);
+  const FacePieceGeometry& at_the_plate = ReadPiece(*snapshot, plate_piece);
+  EXPECT_EQ(at_the_plate.open_area, 0.0);
+  EXPECT_EQ(at_the_plate.ends, FacePieceEnds::kLiquidToSolid);
+  EXPECT_EQ(at_the_plate.liquid_share, 1.0);
+  EXPECT_EQ(at_the_plate.pressure_distance, 0.0);
+  const std::uint32_t open_piece = FindPieceAt(tables, Axis::kX, {.x = 0.3, .y = 0.15, .z = 0.15});
+  ASSERT_NE(open_piece, grid::kNoIndex);
+  EXPECT_EQ(ReadPiece(*snapshot, open_piece).ends, FacePieceEnds::kLiquidToLiquid);
+}
+
+TEST(FindLiquidSurface, SolidBigCellBesideAnOpenCorner_IsLiquidToSolid) {
+  // Cells of 0.1 m in the box [-0.2, 0.2) m on each axis, cells of 0.2 m around it. The solid fills everything but a
+  // ball of 0.02 m around (-0.1, -0.1, 0.2), a corner of four small cells and only the middle of an edge of the big
+  // cell above, whose 8 own corners are all inside the solid: that big cell is kSolid. The small cell {-0.15, -0.15,
+  // 0.15} below the piece at z = 0.2 m has the open corner, so the piece has open area above 0 and still ends at a
+  // solid, because the cell across it is kSolid.
+  auto test_grid = BuildTwoLevelGrid(
+      RunOn::kCpu,
+      {.x = -0.4, .y = -0.4, .z = -0.4},
+      kCellWidth,
+      {.x = 4, .y = 4, .z = 4},
+      {.low_corner = {.x = -0.2, .y = -0.2, .z = -0.2}, .high_corner = {.x = 0.2, .y = 0.2, .z = 0.2}}
+  );
+  ASSERT_TRUE(test_grid.has_value());
+  const std::unique_ptr<Scene> scene = BuildSceneOnGrid(
+      std::move(*test_grid),
+      {
+          .distance_to_surface = ComputeDistanceInsideLiquid,
+          .distance_to_solid = ComputeDistanceToOpenSpotAtHangingCorner,
+      }
+  );
+  ASSERT_NE(scene, nullptr);
+
+  const std::expected<GeometrySnapshot, PressureFailure> snapshot =
+      FindLiquidSurface(scene->inputs(), *scene->held.buffers);
+
+  ASSERT_TRUE(snapshot.has_value());
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  const std::uint32_t step_piece = FindPieceAt(tables, Axis::kZ, {.x = -0.15, .y = -0.15, .z = 0.2});
+  ASSERT_NE(step_piece, grid::kNoIndex);
+  const FacePieceGeometry& piece = ReadPiece(*snapshot, step_piece);
+  EXPECT_GT(piece.open_area, 0.0);
+  EXPECT_EQ(piece.ends, FacePieceEnds::kLiquidToSolid);
+  EXPECT_EQ(piece.liquid_share, 1.0);
+  EXPECT_EQ(piece.pressure_distance, 0.0);
 }
 
 TEST(FindLiquidSurface, LiquidAtTheGridEdge_IsLiquidToAirOverHalfAWidth) {

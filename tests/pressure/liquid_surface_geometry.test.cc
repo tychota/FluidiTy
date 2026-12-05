@@ -889,18 +889,9 @@ TEST(FindLiquidSurface, TwoRangesEqualOneRange_SameFields) {
 
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 // clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch.
-TEST(FindLiquidSurface, AllZeroMask_IsNoLiquid) {
-  // The case of particles that no counted material owns: the distance is the cap everywhere, so FindLiquidSurface finds
-  // every active cell open and in air, and no face piece with liquid. With a material index the distance call fails.
-  const std::vector<DistanceCase> cases = BuildDistanceCases();
-  const auto no_liquid_case = std::ranges::find_if(cases, [](const DistanceCase& distance_case) {
-    const bool is_none_counted = std::ranges::all_of(distance_case.material_is_counted, [](std::uint8_t counted) {
-      return counted == 0;
-    });
-    return is_none_counted && distance_case.material_index == kAllLiquidMaterials;
-  });
-  ASSERT_NE(no_liquid_case, cases.end());
-  auto built = BuildDistanceScene(RunOn::kCpu, *no_liquid_case);
+// The check of AllZeroMask_IsNoLiquid on the grid that `no_liquid_case` names.
+void CheckAllZeroMaskOnGrid(const DistanceCase& no_liquid_case) {
+  auto built = BuildDistanceScene(RunOn::kCpu, no_liquid_case);
   ASSERT_TRUE(built.has_value());
   DistanceScene& scene = **built;
   auto distances = ComputeDistanceToSurface(BuildDistanceInputs(scene), *scene.held.buffers);
@@ -942,6 +933,25 @@ TEST(FindLiquidSurface, AllZeroMask_IsNoLiquid) {
   const auto one_material = ComputeDistanceToSurface(by_material, *scene.held.buffers);
   ASSERT_FALSE(one_material.has_value());
   EXPECT_EQ(one_material.error().error, PressureError::kBadInput);
+}
+
+TEST(FindLiquidSurface, AllZeroMask_IsNoLiquid) {
+  // The case of particles that no counted material owns: the distance is the cap everywhere, so FindLiquidSurface finds
+  // every active cell open and in air, and no face piece with liquid. With a material index the distance call fails.
+  // The case runs on the box grid and on the grid of two size levels.
+  const std::vector<DistanceCase> cases = BuildDistanceCases();
+  const auto no_liquid_case = std::ranges::find_if(cases, [](const DistanceCase& distance_case) {
+    const bool is_none_counted = std::ranges::all_of(distance_case.material_is_counted, [](std::uint8_t counted) {
+      return counted == 0;
+    });
+    return is_none_counted && distance_case.material_index == kAllLiquidMaterials;
+  });
+  ASSERT_NE(no_liquid_case, cases.end());
+  for (const DistanceGridKind grid_kind : {DistanceGridKind::kBox, DistanceGridKind::kTwoSizeLevels}) {
+    DistanceCase on_this_grid = *no_liquid_case;
+    on_this_grid.grid_kind = grid_kind;
+    CheckAllZeroMaskOnGrid(on_this_grid);
+  }
 }
 // NOLINTEND(readability-function-cognitive-complexity)
 

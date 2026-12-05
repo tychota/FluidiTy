@@ -1,7 +1,7 @@
 // The per-item steps that clip cells and face pieces against the liquid surface and the solids.
 //
-// Purpose: give each cell place and each face place of FindLiquidSurface one function, so the CPU loops, a CPU test of
-//   every thread order and a later GPU half write the same geometry and find the same first failure.
+// Purpose: give each cell place and each face place of FindLiquidSurface one function, so the CPU loops and a later GPU
+//   half write the same geometry and find the same first failure.
 //
 // Idea: a cell place is cut into its liquid, air and open volumes from the distances at its 8 corners, and a face place
 //   into its open area from the distances at its 4 corners (pressure/geometry_clip_math.h); both are pure functions of
@@ -21,17 +21,16 @@
 //   centre distance  the distance to the liquid surface at a cell's centre, m, negative inside the liquid
 //   surface cell     a kLiquid cell with a side that touches air or the grid edge, across any part of the side
 // Owns:    kPassClipCells, kPassClipFacePieces, kPassCurvature, ComputeIsSurfaceCell, SurfaceCellResult,
-//          ComputeSurfaceCellAt, LiquidSurfaceCall, CellGeometryResult, FacePieceResult,
-// ReadCellDistances,
+//          ComputeSurfaceCellAt, LiquidSurfaceCall, CellGeometryResult, FacePieceResult, ReadCellDistances,
 //          SplitRule, ComputeCellGeometryWithRule, ComputeCellContentAt, ComputeCellGeometryAt, FaceSide, ReadFaceSide,
 //          ApplyFacePieceEnds, ComputeFacePieceGeometryAt, ToLiquidSurfaceItemFailure
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), GridTables,
-// ComputeCellWidth,
-//          ToSizeLevel, ComputeIsActiveCellPlace, ComputeFaceArea, ComputeCellCenterDistance, FindCellLow, FindCellHigh
-//          (grid/grid_tables.h), FindFacePieces (grid/touching_cells.h), FindCornerPlaces (grid/cell_corners.h), the id
-//          types (grid/grid_ids.h), ComputeFaceAreas, ComputeCellVolumes, CheckCellSplitBySolid, ComputeLiquidShare
-//          (pressure/geometry_clip_math.h), CellGeometry, FacePieceGeometry (pressure/geometry_types.h), PressureError,
-//          PressureFailure (pressure/pressure_error.h), kFailureKeyPassLimit (pressure/pressure_status_record.h),
+//          ComputeCellWidth, ToSizeLevel, ComputeIsActiveCellPlace, ComputeFaceArea, ComputeCellCenterDistance,
+//          FindCellLow, FindCellHigh (grid/grid_tables.h), FindFacePieces (grid/touching_cells.h), FindCornerPlaces
+//          (grid/cell_corners.h), the id types (grid/grid_ids.h), ComputeFaceAreas, ComputeCellVolumes,
+//          CheckCellSplitBySolid, ComputeLiquidShare (pressure/geometry_clip_math.h),
+//          CellGeometry, FacePieceGeometry (pressure/geometry_types.h), PressureError, PressureFailure
+//          (pressure/pressure_error.h), kFailureKeyPassLimit (pressure/pressure_status_record.h),
 //          DistancesAtCurvaturePoints, ComputeSurfaceCurvature, ComputeSurfaceTensionStepLimit
 //          (pressure/surface_tension.h)
 // Used by: the CPU half of FindLiquidSurface (pressure/liquid_surface_cpu.cc) and the tests of the steps
@@ -233,14 +232,14 @@ FLUIDITY_CPU_AND_GPU inline FaceSide ReadFaceSide(const LiquidSurfaceCall& call,
 }
 
 // Step 5 for one face piece whose open area is already in `result.geometry`: sets ends, liquid_share and
-// pressure_distance, and was_share_raised, from the two sides and the centre distance (m) between the two cell centres.
+// pressure_distance, and was_share_raised, from the two sides and the spacing (m) between the two cell centres.
 // kNoLiquid when neither side is liquid; kLiquidToSolid when the open area is 0 or the other side is solid;
 // kLiquidToLiquid when both are liquid; else kLiquidToAir, with the share from the two centre distances, 1 at a grid
 // edge.
 FLUIDITY_CPU_AND_GPU inline void ApplyFacePieceEnds(
     const FaceSide& low_side,
     const FaceSide& high_side,
-    double centre_distance,
+    double center_spacing,
     FacePieceResult& result
 ) noexcept {
   const bool is_low_liquid = low_side.has_cell && low_side.content == CellContent::kLiquid;
@@ -258,7 +257,7 @@ FLUIDITY_CPU_AND_GPU inline void ApplyFacePieceEnds(
   }
   if (is_low_liquid && is_high_liquid) {
     result.geometry.ends = FacePieceEnds::kLiquidToLiquid;
-    result.geometry.pressure_distance = centre_distance;
+    result.geometry.pressure_distance = center_spacing;
     return;
   }
   result.geometry.ends = FacePieceEnds::kLiquidToAir;
@@ -267,7 +266,7 @@ FLUIDITY_CPU_AND_GPU inline void ApplyFacePieceEnds(
     result.geometry.liquid_share = share.share;
     result.was_share_raised = share.was_raised;
   }
-  result.geometry.pressure_distance = result.geometry.liquid_share * centre_distance;
+  result.geometry.pressure_distance = result.geometry.liquid_share * center_spacing;
 }
 
 // Computes the geometry of the face place `face_place` (ends, areas, solid flow, pressure distance, liquid share): the
