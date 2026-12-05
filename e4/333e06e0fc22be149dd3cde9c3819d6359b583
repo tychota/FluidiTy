@@ -1,0 +1,25 @@
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_5edd93a4899315 3,50-55
+src/fluidity/pressure/cell_equation_math.h
+  s_692660330c23af::t_269ec4854883ad 1-127
+src/fluidity/pressure/cell_equation_math.shared.gpu_compile.test.cu
+  s_692660330c23af::t_a8f5856384d874 1-34
+src/fluidity/pressure/cell_equation_math.test.cc
+  s_692660330c23af::t_156f3a900dc5b1 1-71
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "e4333e06e0fc22be149dd3cde9c3819d6359b583",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
