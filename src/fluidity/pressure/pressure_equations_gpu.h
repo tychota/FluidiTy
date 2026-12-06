@@ -107,7 +107,7 @@ struct EquationGpuWork {
 };
 
 // Which launch group a failure belongs to: the passes of the build (kPassEquations to kPassBalanceSums, told apart by
-// the key's pass number), the two kinds of item of kPassBlobs, and the passes of the two other calls.
+// the key's pass number), the passes kPassBlobRightHandSides and kPassBlobs, and the passes of the two other calls.
 enum class EquationFailureStage : std::uint8_t {
   kBuildPasses,
   kBlobCells,

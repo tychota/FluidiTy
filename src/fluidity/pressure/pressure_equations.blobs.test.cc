@@ -23,6 +23,7 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/pressure/geometry_types.h"
@@ -48,6 +49,20 @@ constexpr double kBoxVolume = 64 * kBoxCellVolume;  // m3, the full box of 4 x 4
 
 std::uint64_t ReadBuildNumber(const PressureBuffers& buffers) {
   return ToPressureArrays(buffers).equations_build_number;
+}
+
+// The place of the face piece between two cells whose high cell is the cell at `high_cell_place`.
+std::uint32_t FindFacePlaceBelowCell(const BoxScene& scene, std::uint32_t high_cell_place) {
+  const grid::GridTables grid_tables = scene.tables();
+  for (std::uint32_t place = 0; place < scene.block_count * grid::kFacePlacesPerBlock; ++place) {
+    if (grid_tables.face_piece_kinds[place] != grid::FacePieceKind::kBetweenCells) {
+      continue;
+    }
+    if (grid::FindCellHigh(grid_tables, grid::FacePlaceIndex{place}).value == high_cell_place) {
+      return place;
+    }
+  }
+  return grid::kNoIndex;
 }
 
 // ---- Classes, totals, labels ----
@@ -421,6 +436,79 @@ TEST(BlobsSealedCheck, RateThatOverflows_IsNotFiniteAtTheBlob) {
   EXPECT_EQ(ReadBuildNumber(*scene->held.buffers), 0U);
 }
 
+TEST(BlobsSealedCheck, CellNotFiniteInALaterBlob_IsReportedBeforeAnEarlierBlobTotal) {
+  std::unique_ptr<BoxScene> scene = BuildBoxScene({.x = 4, .y = 4, .z = 4});
+  ASSERT_NE(scene, nullptr);
+  const double largest = std::numeric_limits<double>::max();
+  // Blob A, the lower one: every right-hand side is finite, and the total overflows.
+  const std::vector<grid::CellCoord> lower_chamber = {{.x = 0, .y = 0, .z = 0}, {.x = 1, .y = 0, .z = 0}};
+  // Blob B, the higher one: the right-hand side of its cell (3, 3, 3) is not finite: an added volume rate of the
+  // largest double on top of the same flow imbalance, which a solid volume rate of that size on the piece below brings.
+  const std::vector<grid::CellCoord> upper_chamber = {{.x = 3, .y = 3, .z = 3}, {.x = 2, .y = 3, .z = 3}};
+  for (const auto* chamber : {&lower_chamber, &upper_chamber}) {
+    for (const grid::CellCoord coord : *chamber) {
+      scene->MakeLiquid(coord);
+    }
+  }
+  scene->OpenPieces();
+  for (const grid::CellCoord coord : lower_chamber) {
+    scene->arrays.added_volume_rate.data()[scene->PlaceOf(coord)] = largest;
+  }
+  const std::uint32_t failing_place = scene->PlaceOf({.x = 3, .y = 3, .z = 3});
+  const std::uint32_t overflowing_first_place = FindLowestPlace(*scene, lower_chamber);
+  ASSERT_LT(overflowing_first_place, failing_place);
+  const std::uint32_t piece_place = FindFacePlaceBelowCell(*scene, failing_place);
+  ASSERT_NE(piece_place, grid::kNoIndex);
+  scene->snapshot.stored->face_pieces.data()[piece_place].solid_volume_rate = largest;
+  scene->arrays.added_volume_rate.data()[failing_place] = largest;
+  EquationInputs inputs = scene->inputs();
+  inputs.sealed_blob_check = SealedBlobCheck::kWhenRatesApplied;
+  const auto failed = BuildPressureEquations(inputs, *scene->held.buffers);
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(failed.error().error, PressureError::kNotFinite);
+  // The cell fails first, though the overflowing blob starts at a lower cell place: the cell's key is the smaller.
+  EXPECT_EQ(failed.error().cell_index.value, failing_place);
+  EXPECT_EQ(failed.error().face_piece_index.value, grid::kNoIndex);
+  EXPECT_LT(ComputeBlobRightHandSideFailureKey(failing_place), ComputeBlobFailureKey(overflowing_first_place));
+  EXPECT_EQ(ReadBuildNumber(*scene->held.buffers), 0U);
+  // Without the cell's added volume rate, the overflowing blob is the one reported, at its first cell.
+  scene->arrays.added_volume_rate.data()[failing_place] = 0.0;
+  const auto overflowing = BuildPressureEquations(inputs, *scene->held.buffers);
+  ASSERT_FALSE(overflowing.has_value());
+  EXPECT_EQ(overflowing.error().error, PressureError::kNotFinite);
+  EXPECT_EQ(overflowing.error().cell_index.value, overflowing_first_place);
+}
+
+TEST(ApplyAddedVolumeRate, RightHandSideThatIsNotFiniteAtOneCell_IsNotFiniteAtThatCell) {
+  std::unique_ptr<BoxScene> scene = BuildFullBox();
+  ASSERT_NE(scene, nullptr);
+  const double largest = std::numeric_limits<double>::max();
+  // A flow imbalance of the largest double at the cell (1, 1, 1), from a solid volume rate on the piece below it.
+  const std::uint32_t cell_place = scene->PlaceOf({.x = 1, .y = 1, .z = 1});
+  const std::uint32_t piece_place = FindFacePlaceBelowCell(*scene, cell_place);
+  ASSERT_NE(piece_place, grid::kNoIndex);
+  scene->snapshot.stored->face_pieces.data()[piece_place].solid_volume_rate = largest;
+  EquationInputs inputs = scene->inputs();
+  inputs.sealed_blob_check = SealedBlobCheck::kWhenRatesApplied;
+  auto built = BuildPressureEquations(inputs, *scene->held.buffers);
+  ASSERT_TRUE(built.has_value());
+  std::expected<RunMemory, BufferError> memory =
+      BuildRunMemory(RunOn::kCpu, ComputeRunMemoryPieceBytes(sizeof(double) * 64));
+  ASSERT_TRUE(memory.has_value());
+  auto rates = grid::BuildCellValues<double>(scene->test_grid.grid, *memory);
+  ASSERT_TRUE(rates.has_value());
+  for (std::size_t place = 0; place < 64; ++place) {
+    rates->data()[place] = 0.0;
+  }
+  rates->data()[cell_place] = largest;  // The largest double on top of the largest double: infinite.
+  const std::expected<void, PressureFailure> applied = ApplyAddedVolumeRate(*rates, *built, *scene->held.buffers);
+  ASSERT_FALSE(applied.has_value());
+  EXPECT_EQ(applied.error().error, PressureError::kNotFinite);
+  EXPECT_EQ(applied.error().cell_index.value, cell_place);
+  EXPECT_EQ(applied.error().face_piece_index.value, grid::kNoIndex);
+  EXPECT_EQ(ReadBuildNumber(*scene->held.buffers), 0U);
+}
+
 TEST(SealedBlobCheck, WhenRatesApplied_BuildsThenApplyAddedVolumeRateChecks) {
   std::unique_ptr<BoxScene> scene = BuildFullBox();
   ASSERT_NE(scene, nullptr);
@@ -669,10 +757,15 @@ TEST(BuildPressureEquations, BuffersTooSmallForTheBlobArrays_AreBadInput) {
 // ---- Keys and failures of the blob items ----
 
 TEST(PressureEquationsSteps, BlobKeyAndFailure_NameThePassAndTheFirstCell) {
-  EXPECT_EQ(kPassBlobs, 7U);
-  static_assert(kPassPushes < kPassBlobs, "the blobs come after the pushes");
+  EXPECT_EQ(kPassBlobRightHandSides, 7U);
+  EXPECT_EQ(kPassBlobs, 8U);
+  static_assert(kPassPushes < kPassBlobRightHandSides, "the blobs' right-hand sides come after the pushes");
+  static_assert(kPassBlobRightHandSides < kPassBlobs, "the blobs' totals come after their right-hand sides");
+  EXPECT_EQ(ComputeBlobRightHandSideFailureKey(40), ToPressureFailureKey(kPassBlobRightHandSides, 40, 0, 1));
   EXPECT_EQ(ComputeBlobFailureKey(11), ToPressureFailureKey(kPassBlobs, 11, 0, 1));
-  EXPECT_LT(ComputePushFailureKey(1000), ComputeBlobFailureKey(0));
+  EXPECT_LT(ComputePushFailureKey(1000), ComputeBlobRightHandSideFailureKey(0));
+  EXPECT_LT(ComputeBlobRightHandSideFailureKey(1000000), ComputeBlobFailureKey(0));
+  EXPECT_LT(ComputeBlobRightHandSideFailureKey(3), ComputeBlobRightHandSideFailureKey(4));
   EXPECT_LT(ComputeBlobFailureKey(3), ComputeBlobFailureKey(4));
   const PressureFailure failure = ToBlobItemFailure(PressureError::kSealedBlobVolumeMismatch, 0.016, 1.28e-6, 11);
   EXPECT_EQ(failure.error, PressureError::kSealedBlobVolumeMismatch);

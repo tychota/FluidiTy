@@ -1032,8 +1032,8 @@ std::expected<void, PressureFailure> ApplyGroupTotalsOnGpu(const GpuStages& stag
 }
 
 // For this file only: the right-hand side of each equation, the total of each blob and its rate and sealed check, on
-// the GPU: ApplyBlobRates. A right-hand side that is not finite in a kSealed blob fails first (the cells' kind of item
-// of kPassBlobs), then the blobs' totals (the blobs' kind).
+// the GPU: ApplyBlobRates. A right-hand side that is not finite in a kSealed blob fails first (pass
+// kPassBlobRightHandSides), then the blobs' totals (pass kPassBlobs).
 std::expected<void, PressureFailure> ApplyBlobRatesOnGpuStages(GpuStages& stages, OrderBuffers& order_buffers) {
   if (const std::expected<void, PressureFailure> summed = FinishStage(
           stages,

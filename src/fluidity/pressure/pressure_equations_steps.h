@@ -39,7 +39,8 @@
 //          ComputeFreeSolidPushSums, ReadSixEntry, ComputeFreeSolidTermOfRow, ComputeRowOfProduct,
 //          ComputeRightHandSideOfRow, ComputeBalanceFailureKey, ComputeBalanceSumFailureKey,
 //          ComputeFreeSolidFailureKey, ComputePushFailureKey,
-//          ToFreeSolidItemFailure, ToPushItemFailure, kPassBlobs, ComputeBlobFailureKey, ToBlobItemFailure,
+//          ToFreeSolidItemFailure, ToPushItemFailure, kPassBlobRightHandSides, kPassBlobs,
+//          ComputeBlobRightHandSideFailureKey, ComputeBlobFailureKey, ToBlobItemFailure,
 //          ComputeStrongerBlobClass, ComputeStartOfRightHandSide, ApplyConnectionToRightHandSides,
 //          ComputeSealedBlobError, kPassAddedRates, kPassBlobOfCells, ComputeFlowOfPiece,
 //          ComputeEquationCountOfBlockAt, ApplyEquationAt, ApplyConnectionChoiceAt, ComputeConnectionCountOfBlockAt,
@@ -99,9 +100,15 @@ static_assert(
     && kPassFreeSolids < kPassPushes
 );
 static_assert(kPassPushes < kFailureKeyPassLimit, "a pass number must fit the failure key");
-// The pass of the blobs (blob item: the blob's first cell place: the sealed check, after the pushes).
-inline constexpr std::uint32_t kPassBlobs = 7;
-static_assert(kPassPushes < kPassBlobs && kPassBlobs < kFailureKeyPassLimit, "a pass number must fit the failure key");
+// The two passes of the blobs, after the pushes. kPassBlobRightHandSides: the check of the right-hand side of each
+// equation of a kSealed blob (cell place). kPassBlobs: the sealed check of each blob's total (the blob's first cell
+// place), after every right-hand side is checked.
+inline constexpr std::uint32_t kPassBlobRightHandSides = 7;
+inline constexpr std::uint32_t kPassBlobs = 8;
+static_assert(
+    kPassPushes < kPassBlobRightHandSides && kPassBlobRightHandSides < kPassBlobs && kPassBlobs < kFailureKeyPassLimit,
+    "a pass number must fit the failure key"
+);
 
 // The pocket index of a cell that is in no air pocket: the value of kNoAirPocket (pressure/air_pockets.h), which
 // this shared header cannot include.
@@ -941,6 +948,12 @@ FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputePushFailureKey(std::uint64_t
   return ToPressureFailureKey(kPassPushes, push_index, 0, 1);
 }
 
+// The failure key of the right-hand side of the cell at `cell_place` (pass kPassBlobRightHandSides): after the key of
+// every push, before the key of every blob.
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeBlobRightHandSideFailureKey(std::uint64_t cell_place) noexcept {
+  return ToPressureFailureKey(kPassBlobRightHandSides, cell_place, 0, 1);
+}
+
 // The failure key of the blob whose first cell is the cell place `first_cell_place` (pass kPassBlobs): the lower blob
 // has the lower key, so the lower blob's failure is the one reported.
 FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeBlobFailureKey(std::uint64_t first_cell_place) noexcept {
@@ -1435,8 +1448,8 @@ FLUIDITY_CPU_AND_GPU inline double ComputeRightHandSideOfEquation(
 
 // The right-hand side step of the blob rates for `equation`: writes values[equation] = its right-hand side when its
 // blob is kSealed, else 0 (a blob of another class reports a rate of 0). A right-hand side that is not finite in a
-// kSealed blob is kept and returns the key of its cell (ComputeBlobFailureKey of the cell place: the first of the two
-// kinds of item of kPassBlobs, the cell's right-hand side; the second is the blob's total).
+// kSealed blob is kept and returns the key of its cell (ComputeBlobRightHandSideFailureKey of the cell place, pass
+// kPassBlobRightHandSides; the blob's total has its own pass, kPassBlobs).
 FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyRightHandSideAt(
     const EquationCall& call,
     const CellConnection* connections,
@@ -1452,7 +1465,7 @@ FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyRightHandSideAt(
   const bool is_sealed = blobs[equation.blob_index].blob_class == BlobClass::kSealed;
   if (is_sealed && !math::IsFinite(rhs)) {
     values[equation_index] = rhs;
-    return ComputeBlobFailureKey(equation.cell_index.value);
+    return ComputeBlobRightHandSideFailureKey(equation.cell_index.value);
   }
   values[equation_index] = is_sealed ? rhs : 0.0;
   return kNoFailureKey;
@@ -1467,7 +1480,8 @@ FLUIDITY_CPU_AND_GPU inline PressureFailure FindBlobCellFailureIfKeyMatches(
     std::uint64_t failure_key
 ) {
   const std::uint32_t equation = equation_of_cell[cell_place];
-  if (failure_key != ComputeBlobFailureKey(cell_place) || equation == kNoEquation || math::IsFinite(values[equation])) {
+  if (failure_key != ComputeBlobRightHandSideFailureKey(cell_place) || equation == kNoEquation
+      || math::IsFinite(values[equation])) {
     return {};
   }
   return ToEquationItemFailure(PressureError::kNotFinite, values[equation], cell_place);

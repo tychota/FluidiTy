@@ -1258,8 +1258,12 @@ TEST(BuildPressureEquations, CellSumThatOverflows_FailsAtItsCellAndAPieceFailure
   scene->PieceAt(not_finite) = {.open_area = 0.0, .solid_volume_rate = not_a_number, .pressure_distance = 0.0};
   failed = BuildPressureEquations(scene->inputs(), *scene->held.buffers);
   ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(failed.error().error, PressureError::kNotFinite);
   EXPECT_EQ(failed.error().face_piece_index.value, not_finite.value);
-  EXPECT_LT(ComputeBalanceFailureKey(not_finite.value), ComputeBalanceSumFailureKey(failed.error().cell_index.value));
+  EXPECT_LT(
+      ComputeBalanceFailureKey(not_finite.value),
+      ComputeBalanceSumFailureKey(scene->PlaceOf({.x = 1, .y = 1, .z = 1}))
+  );
   EXPECT_LT(ComputeBalanceFailureKey(1000000), ComputeBalanceSumFailureKey(0));
 }
 

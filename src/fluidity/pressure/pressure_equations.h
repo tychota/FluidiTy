@@ -168,8 +168,8 @@ struct PressureEquations {
 //   kPassBalanceSums then checks that the two sums of each cell are finite (kNotFinite, at the cell). Pass
 //   kPassFreeSolids writes G = inverse mass of each free solid. Pass kPassPushes checks the list of pushes. The
 //   product of the equations with a pressure vector and their right-hand side are ComputeRowOfProduct and
-//   ComputeRightHandSideOfRow in the steps header. The build computes neither,
-//   so it does not check them: the solve checks that each value they return is finite (kNotFinite, with the cell). Then
+//   ComputeRightHandSideOfRow in the steps header. The build computes neither, so it does not check them: the solve
+//   checks that each value they return is finite (kNotFinite, with the cell). Then
 //   step 16, the blobs (BuildBlobsOfEquations in the implementation): the equations are labelled with the smallest
 //   equation index of their blob, joined through the connections that have an equation at both ends and through the
 //   pushes of one free solid (consecutive pushes of one solid in the sorted list); the labels are numbered in ascending
@@ -194,9 +194,10 @@ struct PressureEquations {
 //                          whole grid; unsorted material boundaries, one outside the grid or at a piece that is not a
 //                          connection between two equation cells; a pocket index that names no pocket; a density,
 //                          carried pressure, velocity or added volume rate that is not finite, or a density below 0;
-//                          the buffers' arrays too small; a pressure distance that is not above 0 at a connection;
-//                          more free solids than the buffers hold; a free solid that ComputeGuidedInverseMass
-//                          rejects (a mass not above 0, a value not finite, an inertia not positive); a push whose
+//                          an open area below 0 at a piece with an equation end; the buffers' arrays too small; a
+//                          pressure distance that is not above 0 at a connection; more free solids than the buffers
+//                          hold; a free solid that ComputeGuidedInverseMass rejects (a mass not above 0, a value not
+//                          finite, an inertia not positive); a push whose
 //                          solid_index is not below free_solids.size() or whose equation_index is not below the
 //                          equation count; pushes not sorted; free_solid_motion_before_pressure of a size other than
 //                          0 or 6 per free solid; a null bulk_stiffness; the buffers' blob arrays smaller than the cell
