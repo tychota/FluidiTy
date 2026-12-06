@@ -1,0 +1,29 @@
+src/fluidity/pressure/pressure_equations.blobs.test.cc
+  s_692660330c23af::t_70a19f406e7d08 26,54-67,439-511,760-764,766-768
+src/fluidity/pressure/pressure_equations.h
+  s_692660330c23af::t_88a03cfaa429a4 171-172,197-200
+src/fluidity/pressure/pressure_equations.test.cc
+  s_692660330c23af::t_529a6aef3b03d1 1261,1263-1266
+src/fluidity/pressure/pressure_equations_cpu.cc
+  s_692660330c23af::t_5245c51eefb21e 1035-1036
+src/fluidity/pressure/pressure_equations_gpu.h
+  s_692660330c23af::t_2c757d0448b762 110
+src/fluidity/pressure/pressure_equations_steps.h
+  s_692660330c23af::t_afa225bc01e20d 42-43,103-111,951-956,1451-1452,1468,1483-1484
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "81f36681c8d308f1b1971cf2de9681f38c278d7b",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
