@@ -41,10 +41,9 @@
 //          (base/tree_sum.h), GridTables, ComputeCellWidth, ToSizeLevel, FindCellLow, FindCellHigh
 //          (grid/grid_tables.h), the id types (grid/grid_ids.h), CellGeometry, FacePieceGeometry
 //          (pressure/geometry_types.h), ApplySmallestLabel, PlainLabelLowering, ApplyPointerJump
-//          (pressure/label_propagation.h),
-//          ComputeAirPocketPressure, ComputeGasAmount, ComputeEquivalentRadius, ComputeAirPocketStepLimit
-//          (pressure/air_pocket_math.h), PressureError, PressureFailure (pressure/pressure_error.h),
-//          ToPressureFailureKey, kNoFailureKey (pressure/pressure_status_record.h)
+//          (pressure/label_propagation.h), ComputeAirPocketPressure, ComputeGasAmount, ComputeEquivalentRadius,
+//          ComputeAirPocketStepLimit (pressure/air_pocket_math.h), PressureError, PressureFailure
+//          (pressure/pressure_error.h), ToPressureFailureKey, kNoFailureKey (pressure/pressure_status_record.h)
 // Used by: the CPU half of FindAirPockets (pressure/air_pockets_cpu.cc), its GPU half (pressure/air_pockets_gpu.cu) and
 //          the tests of the steps
 // Read:    docs/method-paper/fluidity-method.typ <sec-air-pockets>

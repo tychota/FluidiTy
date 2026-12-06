@@ -687,10 +687,11 @@ TEST(AirPocketSteps, OutsidePieces_ReportTheSmallestFacePlaceInEveryThreadOrder)
   ASSERT_NE(scene, nullptr);
   WriteGeometry(*scene, {{.x_low = 2, .x_high = 4, .y_low = 2, .y_high = 4, .z_low = 2, .z_high = 4}});
   AirPocketCall call = BuildAirPocketCall(*scene);
-  std::vector<grid::FacePieceKind> kinds(
-      call.tables.face_piece_kinds,
-      call.tables.face_piece_kinds + call.face_place_count
-  );
+  std::vector<grid::FacePieceKind> kinds;
+  kinds.reserve(call.face_place_count);
+  for (std::uint32_t place = 0; place < call.face_place_count; ++place) {
+    kinds.push_back(call.tables.face_piece_kinds[place]);
+  }
   std::vector<std::uint32_t> broken_places;
   for (std::uint32_t place = 0; place < call.face_place_count && broken_places.size() < 2; ++place) {
     if (kinds[place] == grid::FacePieceKind::kBetweenCells && place > call.face_place_count / 2) {
