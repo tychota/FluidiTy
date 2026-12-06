@@ -3,8 +3,10 @@
 //
 // Purpose: let pressure/pressure_equations_cpu.cc run the three operations on the GPU without including a CUDA header.
 //
-// Idea: the CPU half has checked the call, copied what lives on the CPU (the material boundaries, the pocket pressures,
-//   G of each free solid, the joins of the free solids) to GPU arrays and chosen the order of the launches. The
+// Idea: the CPU half has checked the call, copied what lives on the CPU (the pocket pressures, G of each free solid,
+//   the joins of the free solids) to GPU arrays, and chosen the order of the launches. The material boundaries are GPU
+//   memory already (they are what FindMaterialBoundaries returns); a launch checks their order and range, and they are
+//   copied on the GPU unless they are the buffers' own. The
 //   functions here are those launches, thin loops over the per-item steps of pressure/pressure_equations_steps.h, one
 //   thread for each cell block, cell place, face place, connection, equation, join, blob or run. The equation index of
 //   a cell is an exclusive prefix sum over the equation counts of the cell blocks (the CPU half makes it with base's
@@ -41,6 +43,7 @@
 //   no GPU memory beyond its buffers and its state.
 //
 // Owns:    EquationGpuState, kEquationGpuStateBytes, EquationGpuWork, EquationFailureStage, ResetEquationStateOnGpu,
+//          CheckMaterialBoundariesOnGpu, CopyMaterialBoundariesOnGpu, ComputeEquationIndexesOnGpu,
 //          ComputeEquationBlockCountsOnGpu, ApplyEquationPassOnGpu,
 //          ApplyConnectionChoiceOnGpu, ComputeConnectionBlockCountsOnGpu, ApplyConnectionEntriesOnGpu,
 //          ApplyBalancesOnGpu, ApplyBalanceSumsOnGpu, ApplyStartLabelsOnGpu, ApplyBlobLabelPassOnGpu,
@@ -82,33 +85,49 @@ inline constexpr std::uint64_t kEquationGpuStateBytes = 56;
 static_assert(sizeof(EquationGpuState) == kEquationGpuStateBytes, "the header states the state's size");
 
 // The arrays the launches read and write, all GPU memory. A launch reads the members it needs; the CPU half fills each
-// one from the buffers before the stage that uses it.
+// one from the buffers before the stage that uses it. The members that reuse a buffer of another purpose, named below
+// as PressureArrays (pressure/pressure_buffers_access.h) names them, are read only while that purpose is idle: no
+// stage reads two uses of one buffer at once.
 struct EquationGpuWork {
-  CellEquation* cell_equations = nullptr;  // equation_count entries.
-  CellConnection* connections = nullptr;  // connection_count entries.
-  std::uint32_t* equation_of_cell = nullptr;  // One per cell place.
-  std::uint32_t* first_equation_of_block = nullptr;  // One per cell block.
+  CellEquation* cell_equations = nullptr;  // equation_count entries. PressureArrays::cell_equations.
+  CellConnection* connections = nullptr;  // connection_count entries. PressureArrays::connections.
+  std::uint32_t* equation_of_cell = nullptr;  // One per cell place. PressureArrays::equation_of_cell.
+  std::uint32_t* first_equation_of_block = nullptr;  // One per cell block. PressureArrays::first_equation_of_block.
   // The counts of the cell blocks, then (after base's exclusive prefix sum, in place) the index of the first equation
-  // or connection of each block, and the total in the entry after the last block: cell blocks + 1 entries.
+  // or connection of each block, and the total in the entry after the last block: cell blocks + 1 entries. It is
+  // PressureArrays::first_partial_of_group, which the blob totals fill (as first_of_group) only after the connections
+  // are written.
   std::uint32_t* block_sums = nullptr;
-  std::uint32_t* connection_flags = nullptr;  // One per face place: 1 for a connection.
-  std::uint32_t* labels = nullptr;  // One per equation; later the rank of each blob.
-  std::uint32_t* run_index = nullptr;  // equation_count + 1: the root flags, then the run flags, as prefix sums.
-  std::uint32_t* blob_destinations = nullptr;  // One per equation: its blob, the destination of the grouping.
-  std::uint32_t* blob_order = nullptr;  // One per equation: the equations listed by blob.
-  std::uint32_t* first_of_group = nullptr;  // blob_count + 1: the first position of each blob in blob_order.
-  const std::uint64_t* join_pairs = nullptr;  // join_count entries: ToJoinPair of two cells pushing one free solid.
+  std::uint32_t* connection_flags =
+      nullptr;  // One per face place: 1 for a connection. PressureArrays::connection_flags.
+  std::uint32_t* labels = nullptr;  // One per equation; later the rank of each blob. PressureArrays::blob_labels.
+  // equation_count + 1: the root flags, then the run flags, as prefix sums. PressureArrays::connection_offsets.
+  std::uint32_t* run_index = nullptr;
+  // One per equation: its blob, the destination of the grouping. PressureArrays::equation_blob_destinations.
+  std::uint32_t* blob_destinations = nullptr;
+  // One per equation: the equations listed by blob. PressureArrays::equation_blob_order.
+  std::uint32_t* blob_order = nullptr;
+  // blob_count + 1: the first position of each blob in blob_order. PressureArrays::first_partial_of_group, the same
+  // buffer as block_sums.
+  std::uint32_t* first_of_group = nullptr;
+  // join_count entries: ToJoinPair of two cells pushing one free solid. PressureArrays::connection_pairs, which holds 2
+  // x max_face_pieces: a call with more joins is kBadInput.
+  const std::uint64_t* join_pairs = nullptr;
   std::uint32_t join_count = 0;
-  PressureBlob* blobs = nullptr;  // blob_count entries.
-  double* values = nullptr;  // One per equation: the values being summed by blob.
-  double* run_partials = nullptr;  // One per run.
-  double* totals = nullptr;  // One per blob.
+  PressureBlob* blobs = nullptr;  // blob_count entries. PressureArrays::blobs.
+  double* values = nullptr;  // One per equation: the values summed by blob. PressureArrays::solve_vectors[0].
+  double* run_partials = nullptr;  // One per run. PressureArrays::block_partials.
+  // One per blob. PressureArrays::group_totals, which holds one value for each cell place. Before the blobs are summed,
+  // its first entries hold the pressures of the air pockets (EquationCall::pocket_pressure_above_atmosphere).
+  double* totals = nullptr;
   std::uint32_t* blob_of_cell = nullptr;  // One per cell place: the output of ComputeBlobOfCell.
 };
 
-// Which launch group a failure belongs to: the passes of the build (kPassEquations to kPassBalanceSums, told apart by
-// the key's pass number), the passes kPassBlobRightHandSides and kPassBlobs, and the passes of the two other calls.
+// Which launch group a failure belongs to: the check of the list of material boundaries (kPassBoundaryList), the
+// passes of the build (kPassEquations to kPassBalanceSums, told apart by the key's pass number), the passes
+// kPassBlobRightHandSides and kPassBlobs, and the passes of the two other calls.
 enum class EquationFailureStage : std::uint8_t {
+  kMaterialBoundaries,
   kBuildPasses,
   kBlobCells,
   kBlobs,
@@ -118,6 +137,30 @@ enum class EquationFailureStage : std::uint8_t {
 
 // Sets *state (GPU memory) to no failure, the fault failure and the flag 0. One thread. The status of the launch.
 RunOnCallStatus ResetEquationStateOnGpu(EquationGpuState* state);
+
+// The check of the list of material boundaries, in GPU memory: one thread for each entry of call.material_boundaries
+// (call.material_boundary_count entries) offers the key of a failing entry (ApplyBoundaryListCheckAt) to
+// state->status. The face places of the grid are those of call.cell_place_count. Nothing is written but the status.
+RunOnCallStatus CheckMaterialBoundariesOnGpu(const EquationCall& call, EquationGpuState* state);
+
+// Copies `count` entries of the list `from` to `to`, both GPU memory, one thread for each entry. Requires: the two
+// ranges do not overlap.
+RunOnCallStatus CopyMaterialBoundariesOnGpu(const MaterialBoundary* from, MaterialBoundary* to, std::uint32_t count);
+
+// ComputeEquationIndexes for a GPU geometry: writes to equation_of_cell (GPU memory, one entry for each of the
+// `block_count` x 64 cell places) the index of each equation cell and kNoEquation for the others, and gives the number
+// of equations in *equation_count. Three launches that use no memory but equation_of_cell: the count of each block at
+// its first cell place (WriteEquationCountOfBlockAt), one thread for the prefix sum of the counts and the total at
+// cell place 1 (ApplyEquationCountsToOffsets), the total read back to the CPU, then one thread for each block
+// numbers its cells (ApplyEquationIndexesOfBlockAt). Requires: `cells` holds the cell places of the blocks and
+// equation_of_cell does not alias it; equation_count is not null. Fails: kCallFailed  a launch or the read failed;
+// then equation_of_cell and *equation_count are unspecified.
+RunOnCallStatus ComputeEquationIndexesOnGpu(
+    const CellGeometry* cells,
+    std::uint32_t* equation_of_cell,
+    std::uint32_t block_count,
+    std::uint32_t* equation_count
+);
 
 // Step: one thread for each of `block_count` cell blocks writes work.block_sums[block] = the number of its cells that
 // hold liquid or gas (ComputeEquationCountOfBlockAt).
@@ -137,8 +180,10 @@ ApplyConnectionChoiceOnGpu(const EquationCall& call, const EquationGpuWork& work
 RunOnCallStatus ComputeConnectionBlockCountsOnGpu(const EquationGpuWork& work, std::uint32_t block_count);
 
 // The entries of the connection pass: one thread for each face place with a flag writes its connection at its place in
-// the list. Requires: work.block_sums holds the prefix sums of the block counts.
-RunOnCallStatus ApplyConnectionEntriesOnGpu(const EquationCall& call, const EquationGpuWork& work);
+// the list, and offers kInternalFaultFailureKey to state->status for a flag that is no connection (which the choice and
+// this step, computing one function, never give). Requires: work.block_sums holds the prefix sums of the block counts.
+RunOnCallStatus
+ApplyConnectionEntriesOnGpu(const EquationCall& call, const EquationGpuWork& work, EquationGpuState* state);
 
 // The balance pass: one thread for each equation sums the flow imbalance and own weight of its cell
 // (ApplyPiecesToBalanceOfEquation) and offers the key of a failing piece (ComputeBalanceFailureKey).

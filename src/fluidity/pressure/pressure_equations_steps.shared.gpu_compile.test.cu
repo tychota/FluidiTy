@@ -8,8 +8,9 @@
 // ToBlobItemFailure, ComputeStrongerBlobClass, ComputeStartOfRightHandSide, ApplyConnectionToRightHandSides and
 // ComputeSealedBlobError and the steps of the GPU half (ComputeFlowOfPiece, ApplyEquationAt, ApplyConnectionChoiceAt,
 // ApplyConnectionEntryAt, ApplyPiecesToBalanceOfEquation, the label joins, the numbering and classes of the blobs, the
-// run partials and totals, the right-hand side of an equation, the blob rates, ApplyAddedRateCheckAt and
-// ApplyBlobOfCellAt), and the functions they use, in GPU code. A shared header that includes a CPU-only header
+// run partials and totals, the right-hand side of an equation, the blob rates, ApplyAddedRateCheckAt,
+// ApplyBlobOfCellAt, ApplyBoundaryListCheckAt and the three steps of the equation indexes of a geometry alone), and
+// the functions they use, in GPU code. A shared header that includes a CPU-only header
 // fails to compile in the CUDA container. That compile is the proof; the test only takes the function's address, which
 // needs no GPU.
 
@@ -112,6 +113,12 @@ __global__ void ApplyEveryGpuHalfStep(
   failures[6] = FindAddedRateFailureIfKeyMatches(values, item, failure_keys[6]);
   failure_keys[7] = ApplyBlobOfCellAt(indexes, equations, 4, 4, item, indexes + 9);
   failures[7] = FindBlobOfCellFailureIfKeyMatches(indexes, equations, 4, item, failure_keys[7]);
+  // The list of material boundaries and the equation indexes of a geometry alone.
+  failure_keys[8] = ApplyBoundaryListCheckAt(call->material_boundaries, item, 240);
+  failures[8] = FindBoundaryListFailureIfKeyMatches(call->material_boundaries, item, failure_keys[8]);
+  WriteEquationCountOfBlockAt(call->cells, item, indexes);
+  indexes[10] = ApplyEquationCountsToOffsets(indexes, 1);
+  ApplyEquationIndexesOfBlockAt(call->cells, item, indexes);
 }
 
 TEST(ApplyEveryGpuHalfStep, BuiltForTheGpu_HasAnAddress) {

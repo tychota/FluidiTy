@@ -9,7 +9,10 @@
 // the order of the steps, so the two are the same bytes unless a value is NaN. A scene in which nothing is built would
 // match any GPU half that writes nothing, so every scene that builds must hold equations, connections and blobs. The
 // results of every GPU run go to WriteResultDigest, so a repeat run shows that the GPU wrote the same bytes twice. A
-// failing call must give the CPU's failure, whichever thread finds its item last.
+// failing call must give the CPU's failure, whichever thread finds its item last. One scene (the pocket scene) has
+// material boundaries, an air pocket and tracked gas, whose copies the GPU reads (the boundary list is GPU memory, as
+// FindMaterialBoundaries gives it; the pocket pressures go up with the call), and it also fails with an unsorted list,
+// a list beyond the grid and a boundary at a piece that is no connection. ComputeEquationIndexes runs on the GPU too.
 //
 // A scene on the GPU is its scene on the CPU copied: the same grid builder with the GPU as processor, and every array
 // of the inputs copied to GPU arrays. The scenes of the CPU tests are built on the CPU, so their arrays are copied, not
@@ -17,6 +20,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -42,6 +46,7 @@
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/pressure/air_pockets.h"
 #include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
@@ -84,6 +89,12 @@ struct GpuMirror {
   grid::CellValues<double> carried_pressure;
   grid::CellValues<double> added_volume_rate;
   grid::CellValues<std::uint32_t> blob_of_cell;
+  grid::CellValues<std::uint32_t> pocket_of_cell;
+  grid::CellValues<double> gas_pressure_above_atmosphere;
+  grid::CellValues<std::uint8_t> holds_tracked_gas;
+  std::vector<AirPocket> pockets;  // CPU memory: the list of pockets is read by the CPU.
+  AirPockets air_pockets;
+  Buffer<MaterialBoundary> boundary_list;  // The list of material boundaries, on the GPU.
   std::uint64_t arrays_step_try = 0;  // The kept mark, a CPU value.
   PressureBuffersHeld held;
   EquationInputs inputs;
@@ -101,9 +112,64 @@ std::expected<void, PressureFailure> CopyToGpu(const Values& on_cpu, Values& on_
   return {};
 }
 
+// Copies the pocket arrays of `cpu_inputs`, when it has pockets, to the mirror's GPU arrays, and keeps its list of
+// pockets. False when a copy failed.
+bool BuildMirrorOfPockets(GpuMirror& mirror, const EquationInputs& cpu_inputs, std::size_t cell_places) {
+  if (cpu_inputs.air_pockets == nullptr) {
+    return true;
+  }
+  for (const AirPocket& pocket : cpu_inputs.air_pockets->pockets) {
+    mirror.pockets.push_back(pocket);
+  }
+  mirror.air_pockets.pockets = std::span<const AirPocket>(mirror.pockets);
+  mirror.air_pockets.pocket_of_cell = &mirror.pocket_of_cell;
+  const bool is_copied =
+      CopyToGpu(*cpu_inputs.air_pockets->pocket_of_cell, mirror.pocket_of_cell, cell_places).has_value()
+      && CopyToGpu(*cpu_inputs.gas_pressure_above_atmosphere, mirror.gas_pressure_above_atmosphere, cell_places)
+             .has_value()
+      && CopyToGpu(*cpu_inputs.holds_tracked_gas, mirror.holds_tracked_gas, cell_places).has_value();
+  EXPECT_TRUE(is_copied);
+  return is_copied;
+}
+
+// Where the mirror keeps its list of material boundaries: a buffer of its own (the call copies it on the GPU), or the
+// list of the call's buffers (the call finds the span already there and copies nothing).
+enum class BoundaryList : std::uint8_t {
+  kOwnBuffer,  // A buffer of the mirror.
+  kBuffersOwnList,  // The list of the call's buffers.
+};
+
+// Copies the list `boundaries` to GPU memory and points the mirror's inputs at it. False when a copy failed.
+bool BuildMirrorOfBoundaries(GpuMirror& mirror, std::span<const MaterialBoundary> boundaries, BoundaryList where) {
+  if (boundaries.empty()) {
+    return true;
+  }
+  Buffer<MaterialBoundary>* target = &mirror.boundary_list;
+  if (where == BoundaryList::kBuffersOwnList) {
+    target = &ToPressureArrays(*mirror.held.buffers).material_boundaries;
+  } else {
+    std::expected<Buffer<MaterialBoundary>, BufferError> built =
+        BuildBuffer<MaterialBoundary>(RunOn::kGpu, boundaries.size());
+    EXPECT_TRUE(built.has_value());
+    if (!built.has_value()) {
+      return false;
+    }
+    mirror.boundary_list = std::move(*built);
+  }
+  const std::expected<void, BufferError> written = WriteBuffer<MaterialBoundary>(boundaries, *target, 0);
+  EXPECT_TRUE(written.has_value());
+  mirror.inputs.material_boundaries = std::span<const MaterialBoundary>(target->data(), boundaries.size());
+  return written.has_value();
+}
+
 // Copies the arrays of `cpu_inputs` (the scene's inputs on the CPU) to a mirror over `gpu_grid`, which the same grid
-// builder made with the GPU as processor, and builds the inputs of the mirror: the spans of the scene stay CPU memory.
-std::unique_ptr<GpuMirror> BuildMirror(grid::TestGrid gpu_grid, const EquationInputs& cpu_inputs) {
+// builder made with the GPU as processor, and builds the inputs of the mirror: the pockets' list, the free solids and
+// the pushes stay CPU memory, the arrays and the list of material boundaries are on the GPU.
+std::unique_ptr<GpuMirror> BuildMirror(
+    grid::TestGrid gpu_grid,
+    const EquationInputs& cpu_inputs,
+    BoundaryList boundary_list = BoundaryList::kOwnBuffer
+) {
   auto mirror = std::make_unique<GpuMirror>(std::move(gpu_grid));
   const grid::StaggeredGrid& staggered_grid = mirror->test_grid.grid;
   mirror->block_count = staggered_grid.counts().cell_blocks;
@@ -112,7 +178,10 @@ std::unique_ptr<GpuMirror> BuildMirror(grid::TestGrid gpu_grid, const EquationIn
   const std::size_t byte_count = ComputeRunMemoryPieceBytes(cell_places * sizeof(CellGeometry))
       + ComputeRunMemoryPieceBytes(face_places * sizeof(FacePieceGeometry))
       + ComputeRunMemoryPieceBytes(face_places * sizeof(double))
-      + (5 * ComputeRunMemoryPieceBytes(cell_places * sizeof(double)));
+      + (5 * ComputeRunMemoryPieceBytes(cell_places * sizeof(double)))
+      + ComputeRunMemoryPieceBytes(cell_places * sizeof(std::uint32_t))
+      + ComputeRunMemoryPieceBytes(cell_places * sizeof(double))
+      + ComputeRunMemoryPieceBytes(cell_places * sizeof(std::uint8_t));
   std::expected<RunMemory, BufferError> run_memory = BuildRunMemory(RunOn::kGpu, byte_count);
   EXPECT_TRUE(run_memory.has_value());
   if (!run_memory.has_value()) {
@@ -126,14 +195,19 @@ std::unique_ptr<GpuMirror> BuildMirror(grid::TestGrid gpu_grid, const EquationIn
   auto stiffness = grid::BuildCellValues<double>(staggered_grid, *mirror->run_memory);
   auto carried = grid::BuildCellValues<double>(staggered_grid, *mirror->run_memory);
   auto added = grid::BuildCellValues<double>(staggered_grid, *mirror->run_memory);
-  EXPECT_TRUE(
-      cells.has_value() && face_pieces.has_value() && velocity.has_value() && density.has_value()
-      && stiffness.has_value() && carried.has_value() && added.has_value()
-  );
-  if (!cells.has_value() || !face_pieces.has_value() || !velocity.has_value() || !density.has_value()
-      || !stiffness.has_value() || !carried.has_value() || !added.has_value()) {
+  auto pocket_of_cell = grid::BuildCellValues<std::uint32_t>(staggered_grid, *mirror->run_memory);
+  auto gas_pressure = grid::BuildCellValues<double>(staggered_grid, *mirror->run_memory);
+  auto holds_gas = grid::BuildCellValues<std::uint8_t>(staggered_grid, *mirror->run_memory);
+  const bool are_arrays_built = cells.has_value() && face_pieces.has_value() && velocity.has_value()
+      && density.has_value() && stiffness.has_value() && carried.has_value() && added.has_value()
+      && pocket_of_cell.has_value() && gas_pressure.has_value() && holds_gas.has_value();
+  EXPECT_TRUE(are_arrays_built);
+  if (!are_arrays_built) {
     return nullptr;
   }
+  mirror->pocket_of_cell = std::move(*pocket_of_cell);
+  mirror->gas_pressure_above_atmosphere = std::move(*gas_pressure);
+  mirror->holds_tracked_gas = std::move(*holds_gas);
   mirror->cells = std::move(*cells);
   mirror->face_pieces = std::move(*face_pieces);
   mirror->velocity_before_pressure = std::move(*velocity);
@@ -148,7 +222,7 @@ std::unique_ptr<GpuMirror> BuildMirror(grid::TestGrid gpu_grid, const EquationIn
       && CopyToGpu(*cpu_inputs.bulk_stiffness, mirror->bulk_stiffness, cell_places).has_value()
       && CopyToGpu(*cpu_inputs.carried_pressure, mirror->carried_pressure, cell_places).has_value();
   EXPECT_TRUE(is_copied);
-  if (!is_copied) {
+  if (!is_copied || !BuildMirrorOfPockets(*mirror, cpu_inputs, cell_places)) {
     return nullptr;
   }
   mirror->arrays_step_try = cpu_inputs.geometry.step_try;
@@ -171,6 +245,14 @@ std::unique_ptr<GpuMirror> BuildMirror(grid::TestGrid gpu_grid, const EquationIn
   mirror->inputs.bulk_stiffness = &mirror->bulk_stiffness;
   mirror->inputs.carried_pressure = &mirror->carried_pressure;
   mirror->inputs.added_volume_rate = nullptr;
+  if (cpu_inputs.air_pockets != nullptr) {
+    mirror->inputs.air_pockets = &mirror->air_pockets;
+    mirror->inputs.gas_pressure_above_atmosphere = &mirror->gas_pressure_above_atmosphere;
+    mirror->inputs.holds_tracked_gas = &mirror->holds_tracked_gas;
+  }
+  if (!BuildMirrorOfBoundaries(*mirror, cpu_inputs.material_boundaries, boundary_list)) {
+    return nullptr;
+  }
   return mirror;
 }
 
@@ -257,6 +339,7 @@ struct SceneOnBothProcessors {
 struct SceneSet {
   std::vector<std::unique_ptr<EquationScene>> equation_scenes;
   std::vector<std::unique_ptr<BoxScene>> box_scenes;
+  std::vector<std::unique_ptr<PocketScene>> pocket_scenes;
   std::vector<SceneOnBothProcessors> scenes;
 };
 
@@ -269,12 +352,13 @@ void ApplySceneToSet(
     const std::string& name,
     const EquationInputs& inputs,
     PressureBuffers* buffers,
-    std::expected<grid::TestGrid, grid::GridFailure> gpu_grid
+    std::expected<grid::TestGrid, grid::GridFailure> gpu_grid,
+    BoundaryList boundary_list = BoundaryList::kOwnBuffer
 ) {
   ASSERT_TRUE(gpu_grid.has_value()) << name;
   SceneOnBothProcessors scene = {.name = name, .cpu_inputs = inputs, .cpu_buffers = buffers};
   scene.block_count = inputs.grid->counts().cell_blocks;
-  scene.gpu = BuildMirror(std::move(*gpu_grid), inputs);
+  scene.gpu = BuildMirror(std::move(*gpu_grid), inputs, boundary_list);
   ASSERT_NE(scene.gpu, nullptr) << name;
   set.scenes.push_back(std::move(scene));
 }
@@ -322,6 +406,27 @@ void ApplyBoxSceneToSet(
   set.scenes.back().cpu_added_volume_rate = &scene.arrays.added_volume_rate;
 }
 
+// Builds the pocket scene on the CPU, copies it to the GPU and adds both to the set.
+void ApplyPocketSceneToSet(
+    SceneSet& set,
+    const std::string& name,
+    std::unique_ptr<PocketScene> pocket_scene,
+    BoundaryList boundary_list = BoundaryList::kOwnBuffer
+) {
+  ASSERT_NE(pocket_scene, nullptr) << name;
+  set.pocket_scenes.push_back(std::move(pocket_scene));
+  PocketScene& scene = *set.pocket_scenes.back();
+  ApplySceneToSet(
+      set,
+      name,
+      scene.inputs(),
+      scene.box->held.buffers.get(),
+      BuildGpuBoxGrid({.x = 8, .y = 8, .z = 8}, kBoxCellWidth),
+      boundary_list
+  );
+  set.scenes.back().cpu_added_volume_rate = &scene.box->arrays.added_volume_rate;
+}
+
 // The scenes that build on the CPU.
 SceneSet BuildScenes() {
   SceneSet set;
@@ -361,7 +466,18 @@ SceneSet BuildScenes() {
   ApplyBoxSceneToSet(set, "three bodies", std::move(bodies.scene), {.x = 4, .y = 4, .z = 4});
   ApplyBoxSceneToSet(set, "sealed box", BuildFullBox(), {.x = 4, .y = 4, .z = 4});
   ApplyBoxSceneToSet(set, "large bodies", BuildLargeBodies(), {.x = 8, .y = 8, .z = 8});
+  // Material boundaries (the list copied on the GPU), an enclosed pocket and tracked gas.
+  ApplyPocketSceneToSet(set, "pocket scene", BuildPocketScene());
   return set;
+}
+
+// The pocket scene with the list of material boundaries replaced by `list`, or null.
+std::unique_ptr<PocketScene> BuildPocketSceneWithList(const std::vector<MaterialBoundary>& list) {
+  std::unique_ptr<PocketScene> scene = BuildPocketScene();
+  if (scene != nullptr) {
+    scene->box->arrays.material_boundaries = list;
+  }
+  return scene;
 }
 
 // The scenes whose build fails on the CPU, each with its own failure.
@@ -383,6 +499,26 @@ SceneSet BuildFailingScenes() {
     overflowing->DriveLowSideOfX(std::numeric_limits<double>::max() / 8.0);
   }
   ApplyBoxSceneToSet(set, "sealed box with an overflowing rate", std::move(overflowing), {.x = 4, .y = 4, .z = 4});
+  // Failures of the material boundaries of the pocket scene: a list out of order, a list with an entry beyond the grid
+  // (the first failing entry is the first of the list, not the one with the smallest face place), and a boundary at a
+  // piece to a solid, which the connection stage finds over the copy of the list.
+  const std::unique_ptr<PocketScene> good = BuildPocketScene();
+  if (good != nullptr) {
+    const std::vector<MaterialBoundary> list = good->box->arrays.material_boundaries;
+    const MaterialBoundary beyond_the_grid = {.face_piece_index = {.value = 99999}, .low_share = 0.5};
+    ApplyPocketSceneToSet(set, "pocket scene, unsorted boundaries", BuildPocketSceneWithList({list[1], list[0]}));
+    ApplyPocketSceneToSet(
+        set,
+        "pocket scene, boundary beyond the grid",
+        BuildPocketSceneWithList({beyond_the_grid, list[0], list[1]})
+    );
+    std::vector<MaterialBoundary> misplaced = list;
+    misplaced.push_back({.face_piece_index = good->face_to_solid, .low_share = 0.5});
+    std::ranges::sort(misplaced, [](const MaterialBoundary& first, const MaterialBoundary& second) {
+      return first.face_piece_index.value < second.face_piece_index.value;
+    });
+    ApplyPocketSceneToSet(set, "pocket scene, boundary at a piece to a solid", BuildPocketSceneWithList(misplaced));
+  }
   return set;
 }
 
@@ -401,7 +537,7 @@ BuildResult BuildOnGpu(const SceneOnBothProcessors& scene) {
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(BuildPressureEquations, OnGpu_MatchesCpu) {
   const SceneSet set = BuildScenes();
-  ASSERT_EQ(set.scenes.size(), 5U);
+  ASSERT_EQ(set.scenes.size(), 6U);
   for (const SceneOnBothProcessors& scene : set.scenes) {
     const BuildResult cpu = BuildOnCpu(scene);
     const BuildResult gpu = BuildOnGpu(scene);
@@ -434,7 +570,7 @@ TEST(BuildPressureEquations, OnGpuTwice_SameFields) {
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(BuildPressureEquations, OnGpuFailure_ReportsTheCpuFailure) {
   const SceneSet set = BuildFailingScenes();
-  ASSERT_EQ(set.scenes.size(), 3U);
+  ASSERT_EQ(set.scenes.size(), 6U);
   for (const SceneOnBothProcessors& scene : set.scenes) {
     const BuildResult cpu = BuildOnCpu(scene);
     ASSERT_TRUE(cpu.failure.has_value()) << scene.name;
@@ -587,6 +723,61 @@ TEST(BuildPressureEquations, CpuArrayBesideGpuBuffers_IsRunOnCallFailed) {
       BuildPressureEquations(scene.gpu->inputs, *scene.cpu_buffers);
   ASSERT_FALSE(built_on_cpu.has_value());
   EXPECT_EQ(built_on_cpu.error().error, PressureError::kRunOnCallFailed);
+}
+
+// The list of material boundaries that lies in the call's own buffers, as FindMaterialBoundaries leaves it, is used
+// where it is: the call copies nothing, and the equations are the CPU's.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(BuildPressureEquations, OnGpu_BoundariesInTheBuffersOwnList_MatchCpu) {
+  SceneSet set;
+  ApplyPocketSceneToSet(set, "pocket scene, list in the buffers", BuildPocketScene(), BoundaryList::kBuffersOwnList);
+  ASSERT_EQ(set.scenes.size(), 1U);
+  const SceneOnBothProcessors& scene = set.scenes.front();
+  const BuildResult cpu = BuildOnCpu(scene);
+  const BuildResult gpu = BuildOnGpu(scene);
+  ASSERT_FALSE(cpu.failure.has_value());
+  ASSERT_FALSE(gpu.failure.has_value());
+  CheckSameResult(scene.name, cpu, gpu);
+  EXPECT_FALSE(cpu.connections.empty());
+  // Both calls on the same buffers: the second finds the list where the first left it.
+  const BuildResult again = BuildOnGpu(scene);
+  ASSERT_FALSE(again.failure.has_value());
+  CheckSameResult(scene.name + ", again", cpu, again);
+}
+
+// ComputeEquationIndexes on the GPU: the same indexes and the same count as on the CPU, on every scene, with no memory
+// but the output.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ComputeEquationIndexes, OnGpu_MatchesCpu) {
+  const SceneSet set = BuildScenes();
+  for (const SceneOnBothProcessors& scene : set.scenes) {
+    const std::size_t cell_places = std::size_t{scene.block_count} * kCellsPerBlock;
+    std::expected<RunMemory, BufferError> cpu_memory =
+        BuildRunMemory(RunOn::kCpu, ComputeRunMemoryPieceBytes(cell_places * sizeof(std::uint32_t)));
+    std::expected<RunMemory, BufferError> gpu_memory =
+        BuildRunMemory(RunOn::kGpu, ComputeRunMemoryPieceBytes(cell_places * sizeof(std::uint32_t)));
+    ASSERT_TRUE(cpu_memory.has_value() && gpu_memory.has_value()) << scene.name;
+    auto cpu_indexes = grid::BuildCellValues<std::uint32_t>(*scene.cpu_inputs.grid, *cpu_memory);
+    auto gpu_indexes = grid::BuildCellValues<std::uint32_t>(*scene.gpu->inputs.grid, *gpu_memory);
+    ASSERT_TRUE(cpu_indexes.has_value() && gpu_indexes.has_value()) << scene.name;
+    const auto cpu_count =
+        ComputeEquationIndexes(scene.cpu_inputs.geometry, scene.cpu_inputs.grid->all_blocks(), *cpu_indexes);
+    const auto gpu_count =
+        ComputeEquationIndexes(scene.gpu->inputs.geometry, scene.gpu->inputs.grid->all_blocks(), *gpu_indexes);
+    ASSERT_TRUE(cpu_count.has_value()) << scene.name;
+    ASSERT_TRUE(gpu_count.has_value()) << scene.name;
+    EXPECT_EQ(*gpu_count, *cpu_count) << scene.name;
+    EXPECT_GT(*cpu_count, 0U) << scene.name;
+    const std::vector<std::uint32_t> on_gpu = ReadValues(gpu_indexes->buffer(), cell_places);
+    for (std::size_t place = 0; place < cell_places; ++place) {
+      ASSERT_EQ(on_gpu[place], cpu_indexes->data()[place]) << scene.name << ": cell place " << place;
+    }
+    std::vector<std::uint64_t> words(cell_places, 0);
+    for (std::size_t place = 0; place < cell_places; ++place) {
+      words[place] = on_gpu[place];
+    }
+    WriteResultDigest("ComputeEquationIndexes on the GPU, " + scene.name, std::span<const std::uint64_t>(words));
+  }
 }
 
 TEST(BuildPressureEquations, StackOfTheGpuFunctions_IsWrittenToTheNotes) {

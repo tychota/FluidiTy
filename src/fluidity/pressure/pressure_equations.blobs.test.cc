@@ -795,6 +795,84 @@ TEST(PressureEquationsSteps, SealedBlobError_ComparesTheRateWithTheLimit) {
   EXPECT_EQ(ComputeStrongerBlobClass(BlobClass::kSealed, BlobClass::kSealed), BlobClass::kSealed);
 }
 
+TEST(BuildPressureEquations, PocketScene_HasTheBoundariesPocketAndGas) {
+  std::unique_ptr<PocketScene> scene = BuildPocketScene();
+  ASSERT_NE(scene, nullptr);
+  const auto built = BuildPressureEquations(scene->inputs(), *scene->box->held.buffers);
+  ASSERT_TRUE(built.has_value());
+  EXPECT_EQ(built->equation_count, 8U);
+  const PressureArrays& arrays = ToPressureArrays(*scene->box->held.buffers);
+  const auto& boundaries = scene->box->arrays.material_boundaries;
+  ASSERT_EQ(boundaries.size(), 2U);
+  std::uint32_t boundary_count = 0;
+  bool is_pocket_pressure_read = false;
+  bool is_gas_pressure_read = false;
+  for (std::uint32_t index = 0; index < built->connection_count; ++index) {
+    const CellConnection& connection = arrays.connections.data()[index];
+    for (const MaterialBoundary& boundary : boundaries) {
+      if (connection.face_piece_index.value == boundary.face_piece_index.value) {
+        // - sigma x curvature: -0.03 x 2 and -0.03 x -1.
+        EXPECT_EQ(connection.pressure_jump, -boundary.surface_tension * boundary.surface_curvature);
+        ++boundary_count;
+      }
+    }
+    // The pocket's 250 Pa and 0.5 N/m x 1.5 1/m; the gas's 400 Pa (the cell is also in a pocket of 123 Pa).
+    is_pocket_pressure_read = is_pocket_pressure_read || connection.reference_pressure == 250.75;
+    is_gas_pressure_read = is_gas_pressure_read || connection.reference_pressure == 400.0;
+  }
+  EXPECT_EQ(boundary_count, 2U);
+  EXPECT_TRUE(is_pocket_pressure_read);
+  EXPECT_TRUE(is_gas_pressure_read);
+}
+
+TEST(PressureEquationsSteps, MaterialBoundaryCheck_KeysTheEntryAndNamesItsFace) {
+  const std::array<MaterialBoundary, 4> list = {
+      MaterialBoundary{.face_piece_index = {.value = 5}},
+      MaterialBoundary{.face_piece_index = {.value = 9}},
+      MaterialBoundary{.face_piece_index = {.value = 9}},
+      MaterialBoundary{.face_piece_index = {.value = 4}},
+  };
+  EXPECT_EQ(ApplyBoundaryListCheckAt(list.data(), 0, 240), kNoFailureKey);
+  EXPECT_EQ(ApplyBoundaryListCheckAt(list.data(), 1, 240), kNoFailureKey);
+  // Entry 2 repeats entry 1 and entry 3 comes before entry 2: both fail, and the key orders them by entry.
+  const std::uint64_t repeated_key = ApplyBoundaryListCheckAt(list.data(), 2, 240);
+  const std::uint64_t unsorted_key = ApplyBoundaryListCheckAt(list.data(), 3, 240);
+  EXPECT_EQ(repeated_key, ComputeBoundaryListFailureKey(2));
+  EXPECT_EQ(unsorted_key, ComputeBoundaryListFailureKey(3));
+  EXPECT_LT(repeated_key, unsorted_key);
+  // An entry beyond the grid fails whatever its order.
+  EXPECT_EQ(ApplyBoundaryListCheckAt(list.data(), 1, 9), ComputeBoundaryListFailureKey(1));
+  // Only the entry whose key it is writes the failure: kBadInput at its face piece.
+  EXPECT_EQ(FindBoundaryListFailureIfKeyMatches(list.data(), 1, repeated_key).error, PressureError::kNone);
+  const PressureFailure failure = FindBoundaryListFailureIfKeyMatches(list.data(), 2, repeated_key);
+  EXPECT_EQ(failure.error, PressureError::kBadInput);
+  EXPECT_EQ(failure.face_piece_index.value, 9U);
+  EXPECT_EQ(failure.magnitude, 9.0);
+}
+
+TEST(PressureEquationsSteps, EquationIndexesOfBlocks_UseOnlyTheOutput) {
+  // Two blocks of 64 cells: the first full of liquid, the second with its first cell solid.
+  std::vector<CellGeometry> cells(128, CellGeometry{.content = CellContent::kLiquid});
+  cells[64].content = CellContent::kSolid;
+  std::vector<std::uint32_t> output(128, 0xDEADU);
+  WriteEquationCountOfBlockAt(cells.data(), 0, output.data());
+  WriteEquationCountOfBlockAt(cells.data(), 1, output.data());
+  EXPECT_EQ(output[0], 64U);
+  EXPECT_EQ(output[64], 63U);
+  EXPECT_EQ(ApplyEquationCountsToOffsets(output.data(), 2), 127U);
+  EXPECT_EQ(output[0], 0U);
+  EXPECT_EQ(output[64], 64U);
+  EXPECT_EQ(output[1], 127U);
+  ApplyEquationIndexesOfBlockAt(cells.data(), 0, output.data());
+  ApplyEquationIndexesOfBlockAt(cells.data(), 1, output.data());
+  for (std::uint32_t place = 0; place < 64; ++place) {
+    EXPECT_EQ(output[place], place);
+  }
+  EXPECT_EQ(output[64], kNoEquation);
+  EXPECT_EQ(output[65], 64U);
+  EXPECT_EQ(output[127], 126U);
+}
+
 // NOLINTEND(readability-function-cognitive-complexity)
 
 }  // namespace

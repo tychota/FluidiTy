@@ -1,14 +1,24 @@
 #include "fluidity/pressure/testing/box_scenes.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <memory>
+#include <span>
 #include <utility>
 #include <vector>
 
+#include "fluidity/base/buffer.h"
+#include "fluidity/base/memory_count.h"
+#include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_values.h"
+#include "fluidity/pressure/air_pockets.h"
+#include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
@@ -83,6 +93,100 @@ std::uint32_t FindLowestPlace(const BoxScene& scene, const std::vector<grid::Cel
     lowest = std::min(lowest, scene.PlaceOf(coord));
   }
   return lowest;
+}
+
+EquationInputs PocketScene::inputs() const {
+  EquationInputs built = box->inputs();
+  built.air_pockets = &air_pockets;
+  built.gas_pressure_above_atmosphere = &gas_pressure_above_atmosphere;
+  built.holds_tracked_gas = &holds_tracked_gas;
+  return built;
+}
+
+std::unique_ptr<PocketScene> BuildPocketScene() {
+  auto scene = std::make_unique<PocketScene>();
+  scene->box = BuildBoxScene({.x = 8, .y = 8, .z = 8});
+  if (scene->box == nullptr) {
+    return nullptr;
+  }
+  BoxScene& box = *scene->box;
+  const std::size_t cell_places = std::size_t{box.block_count} * 64;
+  const std::size_t byte_count = ComputeRunMemoryPieceBytes(cell_places * sizeof(std::uint32_t))
+      + ComputeRunMemoryPieceBytes(cell_places * sizeof(double))
+      + ComputeRunMemoryPieceBytes(cell_places * sizeof(std::uint8_t));
+  std::expected<RunMemory, BufferError> run_memory = BuildRunMemory(RunOn::kCpu, byte_count);
+  if (!run_memory.has_value()) {
+    return nullptr;
+  }
+  scene->run_memory = std::make_unique<RunMemory>(std::move(*run_memory));
+  auto pocket_of_cell = grid::BuildCellValues<std::uint32_t>(box.test_grid.grid, *scene->run_memory);
+  auto gas_pressure = grid::BuildCellValues<double>(box.test_grid.grid, *scene->run_memory);
+  auto holds_gas = grid::BuildCellValues<std::uint8_t>(box.test_grid.grid, *scene->run_memory);
+  if (!pocket_of_cell.has_value() || !gas_pressure.has_value() || !holds_gas.has_value()) {
+    return nullptr;
+  }
+  scene->pocket_of_cell = std::move(*pocket_of_cell);
+  scene->gas_pressure_above_atmosphere = std::move(*gas_pressure);
+  scene->holds_tracked_gas = std::move(*holds_gas);
+  for (std::size_t place = 0; place < cell_places; ++place) {
+    scene->pocket_of_cell.data()[place] = kNoAirPocket;
+    scene->gas_pressure_above_atmosphere.data()[place] = 0.0;
+    scene->holds_tracked_gas.data()[place] = 0;
+  }
+
+  // The cells.
+  const grid::CellCoord boundary_low_a = {.x = 0, .y = 0, .z = 0};
+  const grid::CellCoord boundary_high_a = {.x = 1, .y = 0, .z = 0};
+  const grid::CellCoord boundary_low_b = {.x = 6, .y = 6, .z = 5};
+  const grid::CellCoord boundary_high_b = {.x = 6, .y = 6, .z = 6};
+  for (const grid::CellCoord coord : {boundary_low_a, boundary_high_a, boundary_low_b, boundary_high_b}) {
+    box.MakeLiquid(coord);
+  }
+  const grid::CellCoord pocket_liquid_low = {.x = 6, .y = 1, .z = 0};
+  const grid::CellCoord pocket_liquid_high = {.x = 6, .y = 1, .z = 1};
+  const grid::CellCoord pocket_air_a = {.x = 6, .y = 1, .z = 2};
+  const grid::CellCoord pocket_air_b = {.x = 6, .y = 2, .z = 2};
+  box.MakeLiquid(pocket_liquid_low);
+  box.MakeLiquid(pocket_liquid_high);
+  box.MakeAir(pocket_air_a);
+  box.MakeAir(pocket_air_b);
+  box.CellAt(pocket_liquid_high).surface_curvature = 1.5;
+  const grid::CellCoord gas_liquid_low = {.x = 2, .y = 6, .z = 3};
+  const grid::CellCoord gas_liquid_high = {.x = 2, .y = 6, .z = 4};
+  const grid::CellCoord gas_air = {.x = 2, .y = 6, .z = 5};
+  box.MakeLiquid(gas_liquid_low);
+  box.MakeLiquid(gas_liquid_high);
+  box.MakeAir(gas_air);
+  box.OpenPieces();
+  box.arrays.surface_tension_with_air = 0.5;
+
+  // The pockets and the gas.
+  scene->pockets.resize(2);
+  scene->pockets[0].pocket_class = AirPocketClass::kEnclosed;
+  scene->pockets[0].pressure_above_atmosphere = 250.0;
+  scene->pockets[1].pocket_class = AirPocketClass::kEnclosed;
+  scene->pockets[1].pressure_above_atmosphere = 123.0;
+  scene->pocket_of_cell.data()[box.PlaceOf(pocket_air_a)] = 0;
+  scene->pocket_of_cell.data()[box.PlaceOf(pocket_air_b)] = 0;
+  scene->pocket_of_cell.data()[box.PlaceOf(gas_air)] = 1;
+  scene->gas_pressure_above_atmosphere.data()[box.PlaceOf(gas_air)] = 400.0;
+  scene->holds_tracked_gas.data()[box.PlaceOf(gas_air)] = 1;
+  scene->air_pockets.pockets = std::span<const AirPocket>(scene->pockets);
+  scene->air_pockets.pocket_of_cell = &scene->pocket_of_cell;
+
+  // The boundaries, in ascending face place.
+  const grid::FacePlaceIndex face_a = box.FindFaceBetween(boundary_low_a, boundary_high_a);
+  const grid::FacePlaceIndex face_b = box.FindFaceBetween(boundary_low_b, boundary_high_b);
+  scene->face_to_solid = box.FindFaceBetween(boundary_low_a, {.x = 0, .y = 1, .z = 0});
+  if (face_a.value == grid::kNoIndex || face_b.value == grid::kNoIndex || face_a.value >= face_b.value
+      || scene->face_to_solid.value == grid::kNoIndex) {
+    return nullptr;
+  }
+  box.arrays.material_boundaries = {
+      {.face_piece_index = face_a, .low_share = 0.3, .surface_tension = 0.03, .surface_curvature = 2.0},
+      {.face_piece_index = face_b, .low_share = 0.6, .surface_tension = 0.03, .surface_curvature = -1.0},
+  };
+  return scene;
 }
 
 }  // namespace fluidity::pressure

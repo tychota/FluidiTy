@@ -56,6 +56,48 @@ __global__ void ResetGpuStatus(EquationGpuState* state) {
   state->is_label_lowered = 0;
 }
 
+// One thread for each entry of the list of material boundaries: offers the key of an entry that is out of order or out
+// of the grid. Reads the list only.
+__global__ void CheckMaterialBoundaries(const EquationCall call, EquationGpuState* state) {
+  const GridStride stride = ComputeGridStride();
+  const std::uint32_t face_place_count = (call.cell_place_count / kEquationCellsPerBlock) * kEquationFacesPerBlock;
+  for (std::size_t item = stride.first_item; item < call.material_boundary_count; item += stride.item_step) {
+    const std::uint64_t failure_key =
+        ApplyBoundaryListCheckAt(call.material_boundaries, static_cast<std::uint32_t>(item), face_place_count);
+    if (failure_key != kNoFailureKey) {
+      OfferFailureKey(state, failure_key);
+    }
+  }
+}
+
+__global__ void CopyBoundaries(const MaterialBoundary* from, MaterialBoundary* to, std::uint32_t count) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < count; item += stride.item_step) {
+    to[item] = from[item];
+  }
+}
+
+__global__ void
+CountEquationCellsOfBlocks(const CellGeometry* cells, std::uint32_t* equation_of_cell, std::uint32_t block_count) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < block_count; item += stride.item_step) {
+    WriteEquationCountOfBlockAt(cells, static_cast<std::uint32_t>(item), equation_of_cell);
+  }
+}
+
+// One thread: the counts are few, one for each cell block, and the sum is the order of the blocks.
+__global__ void SumEquationCountsOfBlocks(std::uint32_t* equation_of_cell, std::uint32_t block_count) {
+  static_cast<void>(ApplyEquationCountsToOffsets(equation_of_cell, block_count));
+}
+
+__global__ void
+NumberCellsOfBlocks(const CellGeometry* cells, std::uint32_t* equation_of_cell, std::uint32_t block_count) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < block_count; item += stride.item_step) {
+    ApplyEquationIndexesOfBlockAt(cells, static_cast<std::uint32_t>(item), equation_of_cell);
+  }
+}
+
 __global__ void CountEquationsOfBlocks(const EquationCall call, const EquationGpuWork work, std::uint32_t block_count) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < block_count; item += stride.item_step) {
@@ -100,19 +142,23 @@ __global__ void CountConnectionsOfBlocks(const EquationGpuWork work, std::uint32
   }
 }
 
-__global__ void WriteConnections(const EquationCall call, const EquationGpuWork work) {
+__global__ void WriteConnections(const EquationCall call, const EquationGpuWork work, EquationGpuState* state) {
   const GridStride stride = ComputeGridStride();
   const std::size_t face_place_count =
       std::size_t{call.cell_place_count / kEquationCellsPerBlock} * kEquationFacesPerBlock;
   for (std::size_t item = stride.first_item; item < face_place_count; item += stride.item_step) {
-    // A flagged piece that is no connection cannot happen: the choice and this step compute one function.
-    ApplyConnectionEntryAt(
+    // A flagged piece that is no connection cannot happen: the choice and this step compute one function. The fault key
+    // is offered all the same, so a build that wrote no entry never succeeds.
+    const std::uint64_t failure_key = ApplyConnectionEntryAt(
         call,
         work.connection_flags,
         work.block_sums,
         static_cast<std::uint32_t>(item),
         work.connections
     );
+    if (failure_key != kNoFailureKey) {
+      OfferFailureKey(state, failure_key);
+    }
   }
 }
 
@@ -414,7 +460,9 @@ __global__ void WriteFailure(
   const auto pass = static_cast<std::uint32_t>(failure_key >> 56U);
   const auto item = static_cast<std::uint32_t>(failure_key & (kFailureKeyItemLimit - 1));
   PressureFailure failure;
-  if (stage == EquationFailureStage::kBuildPasses) {
+  if (stage == EquationFailureStage::kMaterialBoundaries) {
+    failure = FindBoundaryListFailureIfKeyMatches(call.material_boundaries, item, failure_key);
+  } else if (stage == EquationFailureStage::kBuildPasses) {
     if (pass == kPassEquations) {
       failure = FindEquationFailureIfKeyMatches(call, item, failure_key);
     } else if (pass == kPassConnections) {
@@ -458,6 +506,71 @@ RunOnCallStatus ResetEquationStateOnGpu(EquationGpuState* state) {
   return ApplyGpuFunctionAndWaitOnFailure(ResetGpuState, kOneThread, state);
 }
 
+RunOnCallStatus CheckMaterialBoundariesOnGpu(const EquationCall& call, EquationGpuState* state) {
+  if (call.material_boundary_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      CheckMaterialBoundaries,
+      ComputeLaunchSize(call.material_boundary_count),
+      call,
+      state
+  );
+}
+
+RunOnCallStatus CopyMaterialBoundariesOnGpu(const MaterialBoundary* from, MaterialBoundary* to, std::uint32_t count) {
+  if (count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(CopyBoundaries, ComputeLaunchSize(count), from, to, count);
+}
+
+RunOnCallStatus ComputeEquationIndexesOnGpu(
+    const CellGeometry* cells,
+    std::uint32_t* equation_of_cell,
+    std::uint32_t block_count,
+    std::uint32_t* equation_count
+) {
+  *equation_count = 0;
+  if (block_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  if (const RunOnCallStatus counted = ApplyGpuFunctionAndWaitOnFailure(
+          CountEquationCellsOfBlocks,
+          ComputeLaunchSize(block_count),
+          cells,
+          equation_of_cell,
+          block_count
+      );
+      counted != RunOnCallStatus::kDone) {
+    return counted;
+  }
+  if (const RunOnCallStatus summed =
+          ApplyGpuFunctionAndWaitOnFailure(SumEquationCountsOfBlocks, kOneThread, equation_of_cell, block_count);
+      summed != RunOnCallStatus::kDone) {
+    return summed;
+  }
+  // The copy waits for the launches before it. Cell place 1 holds the total until the numbering launch overwrites it.
+  std::uint32_t total = 0;
+  if (const RunOnCallStatus read =
+          ToRunOnCallStatus(cudaMemcpy(&total, equation_of_cell + 1, sizeof(total), cudaMemcpyDeviceToHost));
+      read != RunOnCallStatus::kDone) {
+    return read;
+  }
+  if (const RunOnCallStatus numbered = ApplyGpuFunctionAndWaitOnFailure(
+          NumberCellsOfBlocks,
+          ComputeLaunchSize(block_count),
+          cells,
+          equation_of_cell,
+          block_count
+      );
+      numbered != RunOnCallStatus::kDone) {
+    return numbered;
+  }
+  *equation_count = total;
+  return RunOnCallStatus::kDone;
+}
+
 RunOnCallStatus
 ComputeEquationBlockCountsOnGpu(const EquationCall& call, const EquationGpuWork& work, std::uint32_t block_count) {
   if (block_count == 0) {
@@ -496,13 +609,14 @@ RunOnCallStatus ComputeConnectionBlockCountsOnGpu(const EquationGpuWork& work, s
   return ApplyGpuFunctionAndWaitOnFailure(CountConnectionsOfBlocks, ComputeLaunchSize(block_count), work, block_count);
 }
 
-RunOnCallStatus ApplyConnectionEntriesOnGpu(const EquationCall& call, const EquationGpuWork& work) {
+RunOnCallStatus
+ApplyConnectionEntriesOnGpu(const EquationCall& call, const EquationGpuWork& work, EquationGpuState* state) {
   const std::size_t face_place_count =
       std::size_t{call.cell_place_count / kEquationCellsPerBlock} * kEquationFacesPerBlock;
   if (face_place_count == 0) {
     return RunOnCallStatus::kDone;
   }
-  return ApplyGpuFunctionAndWaitOnFailure(WriteConnections, ComputeLaunchSize(face_place_count), call, work);
+  return ApplyGpuFunctionAndWaitOnFailure(WriteConnections, ComputeLaunchSize(face_place_count), call, work, state);
 }
 
 RunOnCallStatus ApplyBalancesOnGpu(
@@ -795,9 +909,14 @@ RunOnCallStatus WriteEquationFailureOnGpu(
 }
 
 RunOnCallStatus ReadEquationStackOnGpu(std::uint64_t* largest_bytes) {
-  const std::array<cudaError_t, 32> errors = {
+  const std::array<cudaError_t, 37> errors = {
       ApplyLargerStack(ResetGpuState, largest_bytes),
       ApplyLargerStack(ResetGpuStatus, largest_bytes),
+      ApplyLargerStack(CheckMaterialBoundaries, largest_bytes),
+      ApplyLargerStack(CopyBoundaries, largest_bytes),
+      ApplyLargerStack(CountEquationCellsOfBlocks, largest_bytes),
+      ApplyLargerStack(SumEquationCountsOfBlocks, largest_bytes),
+      ApplyLargerStack(NumberCellsOfBlocks, largest_bytes),
       ApplyLargerStack(CountEquationsOfBlocks, largest_bytes),
       ApplyLargerStack(WriteEquations, largest_bytes),
       ApplyLargerStack(ChooseConnections, largest_bytes),

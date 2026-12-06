@@ -27,6 +27,7 @@
 #include "fluidity/pressure/pressure_error.h"
 
 #if defined(FLUIDITY_HAS_GPU)
+#include <functional>
 #include <utility>
 
 #include "fluidity/base/run_on_call.h"
@@ -121,8 +122,8 @@ std::expected<void, PressureFailure> CheckGeometryIsOfThisTry(const GeometrySnap
 
 // For this file only: step 5. Checks that every array is bound to the grid's version and block count, that the buffers
 // were built for at least as many blocks as the grid has, and that the buffers' arrays hold every place they are
-// written at, the blob arrays included. The material boundaries are sorted by face piece, each below the face places of
-// the grid.
+// written at, the blob arrays included. On a CPU grid the material boundaries are sorted by face piece, each below the
+// face places of the grid; on a GPU grid they are GPU memory, and a launch checks them (ApplyMaterialBoundariesOnGpu).
 std::expected<void, PressureFailure>
 CheckArraysHoldTheGrid(const EquationInputs& inputs, const PressureBuffers& buffers) {
   const grid::StaggeredGrid& staggered_grid = *inputs.grid;
@@ -168,6 +169,9 @@ CheckArraysHoldTheGrid(const EquationInputs& inputs, const PressureBuffers& buff
   if (!do_arrays_hold_the_grid || !do_blob_arrays_hold_the_grid) {
     return BuildFailure(PressureError::kBadInput, block_count_value);
   }
+  if (staggered_grid.run_on() != RunOn::kCpu) {
+    return {};
+  }
   std::uint64_t previous_face_place = 0;
   bool is_first = true;
   for (const MaterialBoundary& boundary : inputs.material_boundaries) {
@@ -185,8 +189,9 @@ CheckArraysHoldTheGrid(const EquationInputs& inputs, const PressureBuffers& buff
 }
 
 // For this file only: step 6. Checks that the grid, the buffers and every array are on one processor, and that this
-// processor can run: the CPU, or a GPU in a build with GPU code and a usable GPU. The material boundaries, the air
-// pockets' list, the free solids and their pushes are always CPU memory.
+// processor can run: the CPU, or a GPU in a build with GPU code and a usable GPU. The material boundaries are on the
+// processor of the grid (a span cannot be asked); the air pockets' list, the free solids and their pushes are always
+// CPU memory.
 std::expected<void, PressureFailure> CheckProcessors(const EquationInputs& inputs, const PressureBuffers& buffers) {
   const RunOn run_on = inputs.grid->run_on();
   bool are_arrays_on_one_processor = inputs.geometry.cells->run_on() == run_on
@@ -951,8 +956,11 @@ std::expected<void, PressureFailure> BuildEquationPassesOnGpu(GpuStages& stages,
     return std::unexpected(connection_count.error());
   }
   stages.connection_count = *connection_count;
-  if (const std::expected<void, PressureFailure> written =
-          CheckLaunch(ApplyConnectionEntriesOnGpu(stages.call, stages.work));
+  if (const std::expected<void, PressureFailure> written = FinishStage(
+          stages,
+          EquationFailureStage::kBuildPasses,
+          ApplyConnectionEntriesOnGpu(stages.call, stages.work, stages.state.data())
+      );
       !written.has_value()) {
     return written;
   }
@@ -1161,23 +1169,11 @@ BuildBlobsOnGpu(GpuStages& stages, std::span<const FreeSolidPush> pushes, OrderB
   return stages.blob_count;
 }
 
-// For this file only: copies the CPU memory a GPU call reads to GPU arrays of the buffers, and points `call` at them:
-// the material boundaries (to the buffers' material_boundaries) and the pressures of the air pockets (to group_totals,
-// which the blobs' sums use only after the connection pass is done).
-std::expected<void, PressureFailure> WriteCpuInputsToGpu(
-    const EquationInputs& inputs,
-    std::span<const double> pocket_pressures,
-    PressureArrays& arrays,
-    EquationCall& call
-) {
-  if (!inputs.material_boundaries.empty()) {
-    if (const std::expected<void, BufferError> written =
-            WriteBuffer<MaterialBoundary>(inputs.material_boundaries, arrays.material_boundaries);
-        !written.has_value()) {
-      return BuildBufferFailure(written.error(), inputs.material_boundaries.size_bytes());
-    }
-    call.material_boundaries = arrays.material_boundaries.data();
-  }
+// For this file only: copies the pressures of the air pockets, the one CPU memory a GPU call reads that is not a free
+// solid or a push, to group_totals (which the blobs' sums use only after the connection pass is done), and points
+// `call` at them.
+std::expected<void, PressureFailure>
+WriteCpuInputsToGpu(std::span<const double> pocket_pressures, PressureArrays& arrays, EquationCall& call) {
   if (!pocket_pressures.empty()) {
     if (pocket_pressures.size() > arrays.group_totals.size()) {
       return BuildFailure(PressureError::kBadInput, static_cast<double>(pocket_pressures.size()));
@@ -1191,6 +1187,48 @@ std::expected<void, PressureFailure> WriteCpuInputsToGpu(
   return {};
 }
 
+// For this file only: whether the first entry of `boundaries` lies in the buffer's own list. A list is either the
+// buffer's own, or another GPU array that does not overlap it.
+bool ComputeIsListInBuffer(std::span<const MaterialBoundary> boundaries, const Buffer<MaterialBoundary>& list) {
+  const std::less<> is_before;
+  const void* first = boundaries.data();
+  const void* buffer_first = list.data();
+  const void* buffer_end = list.data() + list.size();
+  return !is_before(first, buffer_first) && is_before(first, buffer_end);
+}
+
+// For this file only: the list of material boundaries of a GPU call, which is GPU memory: its order and range are
+// checked on the GPU (the CPU's walk, one thread for each entry: kBadInput at the first entry that fails), then, unless
+// the list is the buffers' own, it is copied on the GPU to the buffers' material_boundaries, and the call reads that
+// copy. Nothing goes through the CPU.
+std::expected<void, PressureFailure>
+ApplyMaterialBoundariesOnGpu(GpuStages& stages, std::span<const MaterialBoundary> boundaries, PressureArrays& arrays) {
+  if (const std::expected<void, PressureFailure> checked = FinishStage(
+          stages,
+          EquationFailureStage::kMaterialBoundaries,
+          CheckMaterialBoundariesOnGpu(stages.call, stages.state.data())
+      );
+      !checked.has_value()) {
+    return checked;
+  }
+  if (boundaries.empty() || ComputeIsListInBuffer(boundaries, arrays.material_boundaries)) {
+    return {};
+  }
+  if (boundaries.size() > arrays.material_boundaries.size()) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(boundaries.size()));
+  }
+  if (const std::expected<void, PressureFailure> copied = CheckLaunch(CopyMaterialBoundariesOnGpu(
+          boundaries.data(),
+          arrays.material_boundaries.data(),
+          static_cast<std::uint32_t>(boundaries.size())
+      ));
+      !copied.has_value()) {
+    return copied;
+  }
+  stages.call.material_boundaries = arrays.material_boundaries.data();
+  return {};
+}
+
 // For this file only: the whole build on the GPU, from the equations to the sealed check of the blobs.
 std::expected<EquationCounts, PressureFailure> BuildOnGpu(
     const EquationInputs& inputs,
@@ -1198,7 +1236,7 @@ std::expected<EquationCounts, PressureFailure> BuildOnGpu(
     PressureArrays& arrays,
     EquationCall& call
 ) {
-  if (const std::expected<void, PressureFailure> written = WriteCpuInputsToGpu(inputs, pocket_pressures, arrays, call);
+  if (const std::expected<void, PressureFailure> written = WriteCpuInputsToGpu(pocket_pressures, arrays, call);
       !written.has_value()) {
     return std::unexpected(written.error());
   }
@@ -1213,6 +1251,11 @@ std::expected<EquationCounts, PressureFailure> BuildOnGpu(
   stages->max_volume_error_rate = inputs.max_volume_error_rate;
   stages->mismatch_check =
       inputs.sealed_blob_check == SealedBlobCheck::kWhenBuilt ? MismatchCheck::kChecked : MismatchCheck::kNotChecked;
+  if (const std::expected<void, PressureFailure> listed =
+          ApplyMaterialBoundariesOnGpu(*stages, inputs.material_boundaries, arrays);
+      !listed.has_value()) {
+    return std::unexpected(listed.error());
+  }
   if (const std::expected<void, PressureFailure> passed = BuildEquationPassesOnGpu(*stages, order_buffers);
       !passed.has_value()) {
     return std::unexpected(passed.error());
@@ -1572,9 +1615,30 @@ std::expected<std::uint32_t, PressureFailure> ComputeEquationIndexes(
   if (!is_bound) {
     return BuildFailure(PressureError::kWrongGridVersion, static_cast<double>(block_count));
   }
-  if (geometry.cells->run_on() != RunOn::kCpu || equation_of_cell.run_on() != RunOn::kCpu) {
+  // The geometry and the output are on one processor, and that processor can run.
+  const RunOn run_on = geometry.cells->run_on();
+  if (equation_of_cell.run_on() != run_on) {
     return BuildFailure(PressureError::kRunOnCallFailed);
   }
+  if (const std::expected<void, PressureFailure> usable = CheckCallIsOnOneProcessor(run_on, run_on, run_on);
+      !usable.has_value()) {
+    return std::unexpected(usable.error());
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (run_on != RunOn::kCpu) {
+    std::uint32_t gpu_equation_count = 0;
+    if (const std::expected<void, PressureFailure> indexed = CheckLaunch(ComputeEquationIndexesOnGpu(
+            geometry.cells->data(),
+            equation_of_cell.data(),
+            block_count,
+            &gpu_equation_count
+        ));
+        !indexed.has_value()) {
+      return std::unexpected(indexed.error());
+    }
+    return gpu_equation_count;
+  }
+#endif
   const std::size_t cell_place_count = std::size_t{block_count} * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
   std::uint32_t equation_count = 0;
   for (std::size_t cell_place = 0; cell_place < cell_place_count; ++cell_place) {

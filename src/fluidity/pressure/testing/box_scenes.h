@@ -11,7 +11,7 @@
 //
 // Owns:    kBoxCellWidth, kBoxPieceArea, kBoxCellVolume, kBoxStepDuration, BuildSizesForBlocks, BoxScene,
 // BuildBoxScene,
-//          BuildFullBox, ThreeBodies, BuildThreeBodies, FindLowestPlace
+//          BuildFullBox, ThreeBodies, BuildThreeBodies, FindLowestPlace, PocketScene, BuildPocketScene
 // Uses:    TestGrid (grid/testing/grid_support.h), SnapshotArrays, EquationSceneArrays, PressureBuffersHeld
 //          (pressure/testing/pressure_scenes.h)
 // Used by: the tests of the pressure equations
@@ -26,10 +26,13 @@
 #include <utility>
 #include <vector>
 
+#include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/pressure/air_pockets.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equations.h"
@@ -71,6 +74,23 @@ struct BoxScene {
   }
   [[nodiscard]] CellGeometry& CellAtPlace(std::uint32_t place) const {
     return snapshot.stored->cells.data()[place];
+  }
+  // The face piece between two neighbouring cells, the first the low one; kNoIndex when they are not neighbours.
+  // clang-tidy: the two cells are a low and a high cell, in that order.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+  [[nodiscard]] grid::FacePlaceIndex FindFaceBetween(grid::CellCoord low_cell, grid::CellCoord high_cell) const {
+    const grid::GridTables grid_tables = tables();
+    const std::uint32_t low_place = PlaceOf(low_cell);
+    const std::uint32_t high_place = PlaceOf(high_cell);
+    for (std::uint32_t place = 0; place < block_count * grid::kFacePlacesPerBlock; ++place) {
+      const grid::FacePlaceIndex face{place};
+      if (grid_tables.face_piece_kinds[place] == grid::FacePieceKind::kBetweenCells
+          && grid::FindCellLow(grid_tables, face).value == low_place
+          && grid::FindCellHigh(grid_tables, face).value == high_place) {
+        return face;
+      }
+    }
+    return grid::FacePlaceIndex{grid::kNoIndex};
   }
   [[nodiscard]] std::uint32_t CellPlaceCount() const {
     return block_count * 64;
@@ -165,5 +185,33 @@ ThreeBodies BuildThreeBodies();
 
 // The lowest cell place of the cells at `body`, or kNoIndex for an empty body.
 std::uint32_t FindLowestPlace(const BoxScene& scene, const std::vector<grid::CellCoord>& body);
+
+// A box of 8 x 8 x 8 cells of 0.1 m (8 cell blocks) whose liquid has what the GPU's own copies of the inputs carry: two
+// material boundaries between liquid cells, an enclosed air pocket and tracked gas, and a surface tension with air.
+//   boundaries   liquid (0,0,0)-(1,0,0) along x and (6,6,5)-(6,6,6) along z; low_share 0.3 and 0.6, surface tension
+//                0.03 N/m, curvature 2 and -1 1/m, in ascending face place
+//   pocket 0     enclosed, 250 Pa above the atmosphere: air (6,1,2) and (6,2,2) over liquid (6,1,0), (6,1,1)
+//   gas          air (2,6,5) holds tracked gas at 400 Pa, over liquid (2,6,3), (2,6,4); the cell is also in pocket 1
+//                of 123 Pa, so the gas wins
+// surface_tension_with_air is 0.5 N/m and the liquid cell (6,1,1) has surface curvature 1.5 1/m. Built on the CPU; held
+// by a unique_ptr, so the pointers inside stay valid. A test may change `box->arrays.material_boundaries` before
+// inputs().
+struct PocketScene {
+  std::unique_ptr<RunMemory> run_memory;  // Declared first, so it is destroyed after the arrays that are pieces of it.
+  grid::CellValues<std::uint32_t> pocket_of_cell;  // Index into pockets, or kNoAirPocket.
+  grid::CellValues<double> gas_pressure_above_atmosphere;  // Pa.
+  grid::CellValues<std::uint8_t> holds_tracked_gas;  // 1 where the cell holds tracked gas.
+  std::vector<AirPocket> pockets;
+  AirPockets air_pockets;
+  std::unique_ptr<BoxScene> box;
+  // The face piece between the liquid cell (0,0,0) and the solid cell (0,1,0): no connection, so a boundary there is
+  // misplaced.
+  grid::FacePlaceIndex face_to_solid{grid::kNoIndex};
+
+  [[nodiscard]] EquationInputs inputs() const;
+};
+
+// Builds the scene above. Null when a builder failed.
+std::unique_ptr<PocketScene> BuildPocketScene();
 
 }  // namespace fluidity::pressure

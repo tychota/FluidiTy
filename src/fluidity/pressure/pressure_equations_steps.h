@@ -47,7 +47,9 @@
 //          ApplyConnectionEntryAt, FindConnectionAt, ApplyPiecesToBalanceOfEquation, CheckBalanceSumsOfEquation,
 //          ApplyJoinedPairAt, ApplyJoinedConnectionAt, ApplyBlobNumberAt, FindBlobOfAirEndAt, ComputeIsBlobRunStartAt,
 //          ComputeRunPartialOfBlobAt, ComputeTotalOfBlobAt, ComputeRightHandSideOfEquation, ApplyRightHandSideAt,
-//          ApplyBlobRateAt, ApplyAddedRateCheckAt, ApplyBlobOfCellAt and the Find...FailureIfKeyMatches of each pass
+//          ApplyBlobRateAt, ApplyAddedRateCheckAt, ApplyBlobOfCellAt, kPassBoundaryList,
+//          ComputeBoundaryListFailureKey, ApplyBoundaryListCheckAt, WriteEquationCountOfBlockAt,
+//          ApplyEquationCountsToOffsets, ApplyEquationIndexesOfBlockAt and the Find...FailureIfKeyMatches of each pass
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), GridTables, FacePieceKind,
 //          ComputeCellWidth, ToSizeLevel, FindCellLow, FindCellHigh (grid/grid_tables.h), FindFacePieces
 //          (grid/touching_cells.h), the id types (grid/grid_ids.h), ComputeFaceDensity, ComputeConnectionCoefficients
@@ -62,6 +64,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "fluidity/base/cpu_and_gpu.h"
@@ -1004,7 +1007,7 @@ ToConnectionItemFailure(PressureError error, double magnitude, std::uint32_t fac
 // for each cell, each equation or each run, in the same order, so every value is the CPU's bits.
 
 // The pass of ApplyAddedVolumeRate (cell place: the added volume rate must be finite). A call of its own, so its key
-// number does not meet kPassEquations. The blobs' keys (kPassBlobs) are those of the build.
+// number does not meet kPassEquations. The blobs' keys (kPassBlobRightHandSides and kPassBlobs) are those of the build.
 inline constexpr std::uint32_t kPassAddedRates = 1;
 // The pass of ComputeBlobOfCell (cell place: the blob of the cell's equation must be in the list).
 inline constexpr std::uint32_t kPassBlobOfCells = 1;
@@ -1632,5 +1635,96 @@ FLUIDITY_CPU_AND_GPU inline PressureFailure FindBlobOfCellFailureIfKeyMatches(
   return ToEquationItemFailure(PressureError::kInternalFault, static_cast<double>(blob), cell_place);
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
+
+// ---- The list of material boundaries on the GPU, and the equation indexes of a geometry alone ----
+
+// The pass of the check of the list of material boundaries (the index of the entry in the list). A stage of its own,
+// before every pass of the build, so its key number does not meet kPassEquations.
+inline constexpr std::uint32_t kPassBoundaryList = 1;
+static_assert(kPassBoundaryList < kFailureKeyPassLimit);
+
+// The failure key of the entry `entry_index` of the list of material boundaries (pass kPassBoundaryList). The
+// entry index orders the keys as the CPU's walk over the list does, which stops at the first entry that fails.
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeBoundaryListFailureKey(std::uint64_t entry_index) noexcept {
+  return ToPressureFailureKey(kPassBoundaryList, entry_index, 0, 1);
+}
+
+// Checks the entry `entry_index` of the list `boundaries`, which must be sorted by face_piece_index, strictly
+// ascending, each below `face_place_count`: the entry fails when its face place is not below the face places of the
+// grid, or is not above the face place of the entry before it. Returns its key
+// (ComputeBoundaryListFailureKey) or kNoFailureKey. An entry is compared with the entry before it as the list
+// holds it, so when an entry fails the first failing entry of the list is the one with the smallest key.
+// clang-tidy: the entry index and the number of face places are an index and a count, in that order.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyBoundaryListCheckAt(
+    const MaterialBoundary* boundaries,
+    std::uint32_t entry_index,
+    std::uint32_t face_place_count
+) noexcept {
+  const std::uint32_t face_place = boundaries[entry_index].face_piece_index.value;
+  const bool is_in_order = entry_index == 0 || face_place > boundaries[entry_index - 1].face_piece_index.value;
+  if (face_place >= face_place_count || !is_in_order) {
+    return ComputeBoundaryListFailureKey(entry_index);
+  }
+  return kNoFailureKey;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// The failure of the entry `entry_index` when `failure_key` is its key, else error kNone: kBadInput at the entry's face
+// piece, with the face place as magnitude, as the CPU's walk reports it.
+FLUIDITY_CPU_AND_GPU inline PressureFailure FindBoundaryListFailureIfKeyMatches(
+    const MaterialBoundary* boundaries,
+    std::uint32_t entry_index,
+    std::uint64_t failure_key
+) noexcept {
+  if (failure_key != ComputeBoundaryListFailureKey(entry_index)) {
+    return {};
+  }
+  const std::uint32_t face_place = boundaries[entry_index].face_piece_index.value;
+  return ToConnectionItemFailure(PressureError::kBadInput, static_cast<double>(face_place), face_place);
+}
+
+// ComputeEquationIndexes on the GPU keeps no scratch of its own: it uses the output `equation_of_cell`, in three
+// launches, and the three steps below are what they do. The first cell place of each cell block holds, in turn, the
+// block's count of equation cells, then (after the one-thread sum) the index of the block's first equation, and its
+// own thread alone reads and then overwrites it, so no two threads share an entry.
+
+// Writes the count of equation cells of cell block `block` at its first cell place, equation_of_cell[block x 64].
+FLUIDITY_CPU_AND_GPU inline void
+WriteEquationCountOfBlockAt(const CellGeometry* cells, std::uint32_t block, std::uint32_t* equation_of_cell) {
+  equation_of_cell[std::size_t{block} * kEquationCellsPerBlock] = ComputeEquationCountOfBlockAt(cells, block);
+}
+
+// One thread: turns the counts at the first cell places of the `block_count` blocks into their exclusive prefix sums,
+// in ascending block, and writes the total, the number of equations, at cell place 1 (the place of no count). Returns
+// the total.
+FLUIDITY_CPU_AND_GPU inline std::uint32_t
+ApplyEquationCountsToOffsets(std::uint32_t* equation_of_cell, std::uint32_t block_count) {
+  std::uint32_t equations_before = 0;
+  for (std::uint32_t block = 0; block < block_count; ++block) {
+    const std::size_t first_place = std::size_t{block} * kEquationCellsPerBlock;
+    const std::uint32_t count = equation_of_cell[first_place];
+    equation_of_cell[first_place] = equations_before;
+    equations_before += count;
+  }
+  equation_of_cell[1] = equations_before;
+  return equations_before;
+}
+
+// Numbers the cells of cell block `block`: reads the index of the block's first equation from its first cell place,
+// then writes, in ascending cell place, the index of each cell that has an equation and kNoEquation for the others.
+FLUIDITY_CPU_AND_GPU inline void
+ApplyEquationIndexesOfBlockAt(const CellGeometry* cells, std::uint32_t block, std::uint32_t* equation_of_cell) {
+  const std::size_t first_place = std::size_t{block} * kEquationCellsPerBlock;
+  std::uint32_t equation_index = equation_of_cell[first_place];
+  for (std::size_t place = first_place; place < first_place + kEquationCellsPerBlock; ++place) {
+    if (ComputeHasEquation(cells[place].content)) {
+      equation_of_cell[place] = equation_index;
+      ++equation_index;
+    } else {
+      equation_of_cell[place] = kNoEquation;
+    }
+  }
+}
 
 }  // namespace fluidity::pressure

@@ -35,6 +35,7 @@
 #include <string>
 #include <vector>
 
+#include "fluidity/base/axis.h"
 #include "fluidity/base/buffer.h"
 #include "fluidity/base/memory_count.h"
 #include "fluidity/base/run_memory.h"
@@ -46,6 +47,7 @@
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/thread_replay.h"
 #include "fluidity/grid/touching_cells.h"
+#include "fluidity/pressure/air_pockets.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/label_propagation.h"
 #include "fluidity/pressure/pressure_buffers.h"
@@ -68,6 +70,9 @@ constexpr std::uint32_t kFacesPerBlock = 240;
 
 struct CallResult {
   std::optional<PressureFailure> failure;
+  // The buffer of the blob totals, which holds the pressures of the air pockets until the totals overwrite them. Filled
+  // by the replay of a build only.
+  std::vector<double> group_totals;
   std::vector<CellEquation> cell_equations;
   std::vector<CellConnection> connections;
   std::vector<std::uint32_t> equation_of_cell;
@@ -110,12 +115,14 @@ std::vector<std::uint32_t> ComputePrefixSums(const std::vector<std::uint32_t>& c
 
 // The group sums of the blobs for `values` (one per equation), as the GPU half builds them: the equations listed by
 // blob (BuildGroupsByDestination: ascending blob, each in ascending equation), the starts of the runs (a blob and a
-// cell block), one partial for each run and a tree over the partials of each blob.
-std::vector<double> ApplyGroupTotalsInReplay(
+// cell block), one partial for each run and a tree over the partials of each blob. The totals go to the first
+// `blob_count` entries of `group_totals`, as the GPU half writes them over the buffer that held the pocket pressures.
+void ApplyGroupTotalsInReplay(
     const std::vector<CellEquation>& cell_equations,
     std::uint32_t blob_count,
     const std::vector<double>& values,
-    grid::ReplayLaunch launch
+    grid::ReplayLaunch launch,
+    std::vector<double>& group_totals
 ) {
   const auto equation_count = static_cast<std::uint32_t>(cell_equations.size());
   std::vector<std::uint32_t> order;
@@ -145,13 +152,12 @@ std::vector<double> ApplyGroupTotalsInReplay(
     }
     return true;
   });
-  std::vector<double> totals(blob_count, -1.0);
+  EXPECT_GE(group_totals.size(), blob_count);
   grid::ApplyEveryThreadOfLaunch(blob_count, launch, [&](std::size_t blob) {
-    totals[blob] =
+    group_totals[blob] =
         ComputeTotalOfBlobAt(run_partials.data(), run_index[first_of_group[blob]], run_index[first_of_group[blob + 1]]);
     return true;
   });
-  return totals;
 }
 
 // The rates and the sealed check of every blob (BuildBlobsOfEquations after the classes and the filled volumes, or
@@ -165,7 +171,8 @@ std::optional<PressureFailure> ApplyBlobRatesInReplay(
     const std::vector<std::uint32_t>& equation_of_cell,
     MismatchCheck mismatch_check,
     double max_volume_error_rate,
-    grid::ReplayLaunch launch
+    grid::ReplayLaunch launch,
+    std::vector<double>& group_totals
 ) {
   const auto equation_count = static_cast<std::uint32_t>(cell_equations.size());
   const auto connection_count = static_cast<std::uint32_t>(connections.size());
@@ -197,14 +204,14 @@ std::optional<PressureFailure> ApplyBlobRatesInReplay(
     );
   }
   const auto blob_count = static_cast<std::uint32_t>(blobs.size());
-  const std::vector<double> totals = ApplyGroupTotalsInReplay(cell_equations, blob_count, values, launch);
+  ApplyGroupTotalsInReplay(cell_equations, blob_count, values, launch, group_totals);
   grid::ApplyEveryThreadOfLaunch(blob_count, launch, [&](std::size_t blob) {
     first_key = std::min(
         first_key,
         ApplyBlobRateAt(
             blobs.data(),
             static_cast<std::uint32_t>(blob),
-            totals[blob],
+            group_totals[blob],
             max_volume_error_rate,
             mismatch_check
         )
@@ -232,9 +239,26 @@ std::optional<PressureFailure> ApplyBlobRatesInReplay(
   return std::nullopt;
 }
 
-// The call the CPU half builds, over the arrays of `inputs` and the arrays of the result.
-EquationCall BuildCall(const EquationInputs& inputs, const std::vector<std::uint32_t>& equation_of_cell) {
+// The pressure of each air pocket of `inputs`, in pocket order, as the CPU half hands them to the steps.
+std::vector<double> BuildPocketPressures(const EquationInputs& inputs) {
+  std::vector<double> pressures;
+  if (inputs.air_pockets != nullptr) {
+    for (const AirPocket& pocket : inputs.air_pockets->pockets) {
+      pressures.push_back(pocket.pressure_above_atmosphere);
+    }
+  }
+  return pressures;
+}
+
+// The call the CPU half builds, over the arrays of `inputs` and the arrays of the result. The pressures of the air
+// pockets are read from `pocket_pressures`, which the GPU half keeps in the buffer of the blob totals.
+EquationCall BuildCall(
+    const EquationInputs& inputs,
+    const std::vector<std::uint32_t>& equation_of_cell,
+    const double* pocket_pressures
+) {
   const grid::StaggeredGrid& staggered_grid = *inputs.grid;
+  const std::size_t pocket_count = inputs.air_pockets != nullptr ? inputs.air_pockets->pockets.size() : 0;
   return {
       .tables = staggered_grid.tables(RunOn::kCpu),
       .cell_place_count = staggered_grid.counts().cell_blocks * kCellsPerBlock,
@@ -247,11 +271,12 @@ EquationCall BuildCall(const EquationInputs& inputs, const std::vector<std::uint
       .added_volume_rate = inputs.added_volume_rate != nullptr ? inputs.added_volume_rate->data() : nullptr,
       .velocity_before_pressure = inputs.velocity_before_pressure->data(),
       .equation_of_cell = equation_of_cell.data(),
-      .pocket_of_cell = nullptr,
-      .pocket_pressure_above_atmosphere = nullptr,
-      .pocket_count = 0,
-      .gas_pressure_above_atmosphere = nullptr,
-      .holds_tracked_gas = nullptr,
+      .pocket_of_cell = inputs.air_pockets != nullptr ? inputs.air_pockets->pocket_of_cell->data() : nullptr,
+      .pocket_pressure_above_atmosphere = pocket_count > 0 ? pocket_pressures : nullptr,
+      .pocket_count = static_cast<std::uint32_t>(pocket_count),
+      .gas_pressure_above_atmosphere =
+          inputs.gas_pressure_above_atmosphere != nullptr ? inputs.gas_pressure_above_atmosphere->data() : nullptr,
+      .holds_tracked_gas = inputs.holds_tracked_gas != nullptr ? inputs.holds_tracked_gas->data() : nullptr,
       .material_boundaries = inputs.material_boundaries.data(),
       .material_boundary_count = static_cast<std::uint32_t>(inputs.material_boundaries.size()),
       .step_duration = inputs.geometry.step_duration,
@@ -268,7 +293,8 @@ std::optional<PressureFailure> ApplyBlobsInReplay(
     std::span<const FreeSolidPush> pushes,
     MismatchCheck mismatch_check,
     double max_volume_error_rate,
-    grid::ReplayLaunch launch
+    grid::ReplayLaunch launch,
+    std::vector<double>& group_totals
 ) {
   const auto equation_count = static_cast<std::uint32_t>(outcome.cell_equations.size());
   std::vector<std::uint32_t> labels(equation_count, 0);
@@ -346,10 +372,9 @@ std::optional<PressureFailure> ApplyBlobsInReplay(
   for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
     filled_volumes[equation] = outcome.cell_equations[equation].filled_volume;
   }
-  const std::vector<double> filled_totals =
-      ApplyGroupTotalsInReplay(outcome.cell_equations, blob_count, filled_volumes, launch);
+  ApplyGroupTotalsInReplay(outcome.cell_equations, blob_count, filled_volumes, launch, group_totals);
   for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
-    outcome.blobs[blob].filled_volume = filled_totals[blob];
+    outcome.blobs[blob].filled_volume = group_totals[blob];
   }
   return ApplyBlobRatesInReplay(
       call,
@@ -359,7 +384,8 @@ std::optional<PressureFailure> ApplyBlobsInReplay(
       outcome.equation_of_cell,
       mismatch_check,
       max_volume_error_rate,
-      launch
+      launch,
+      group_totals
   );
 }
 
@@ -371,7 +397,32 @@ CallResult ApplyBuildInReplay(const EquationInputs& inputs, grid::ReplayLaunch l
   const std::uint32_t face_place_count = block_count * kFacesPerBlock;
   outcome.equation_of_cell.assign(cell_place_count, 0xDEADU);
   outcome.first_equation_of_block.assign(block_count, 0xDEADU);
-  EquationCall call = BuildCall(inputs, outcome.equation_of_cell);
+  // The buffer of the blob totals holds the pocket pressures first, as on the GPU: the connection stages read them, and
+  // the totals of the blobs overwrite them afterwards.
+  outcome.group_totals.assign(cell_place_count, -1.0);
+  const std::vector<double> pocket_pressures = BuildPocketPressures(inputs);
+  for (std::size_t pocket = 0; pocket < pocket_pressures.size(); ++pocket) {
+    outcome.group_totals[pocket] = pocket_pressures[pocket];
+  }
+  EquationCall call = BuildCall(inputs, outcome.equation_of_cell, outcome.group_totals.data());
+
+  // The list of material boundaries: one thread for each entry offers the key of a failing entry.
+  const auto boundary_count = static_cast<std::uint32_t>(inputs.material_boundaries.size());
+  std::uint64_t first_key = kNoFailureKey;
+  grid::ApplyEveryThreadOfLaunch(boundary_count, launch, [&](std::size_t entry) {
+    first_key = std::min(
+        first_key,
+        ApplyBoundaryListCheckAt(inputs.material_boundaries.data(), static_cast<std::uint32_t>(entry), face_place_count)
+    );
+    return true;
+  });
+  if (first_key != kNoFailureKey) {
+    outcome.failure =
+        ReadFailureInReplay(boundary_count, launch, first_key, [&](std::uint32_t entry, std::uint64_t failure_key) {
+          return FindBoundaryListFailureIfKeyMatches(inputs.material_boundaries.data(), entry, failure_key);
+        });
+    return outcome;
+  }
 
   // The equations.
   std::vector<std::uint32_t> equation_counts(block_count, 0);
@@ -382,7 +433,6 @@ CallResult ApplyBuildInReplay(const EquationInputs& inputs, grid::ReplayLaunch l
   const std::vector<std::uint32_t> equation_prefix = ComputePrefixSums(equation_counts);
   call.equation_count = equation_prefix[block_count];
   outcome.cell_equations.assign(call.equation_count, CellEquation{.own_weight = -1.0});
-  std::uint64_t first_key = kNoFailureKey;
   grid::ApplyEveryThreadOfLaunch(cell_place_count, launch, [&](std::size_t cell_place) {
     first_key = std::min(
         first_key,
@@ -505,7 +555,8 @@ CallResult ApplyBuildInReplay(const EquationInputs& inputs, grid::ReplayLaunch l
       inputs.free_solid_pushes,
       inputs.sealed_blob_check == SealedBlobCheck::kWhenBuilt ? MismatchCheck::kChecked : MismatchCheck::kNotChecked,
       inputs.max_volume_error_rate,
-      launch
+      launch,
+      outcome.group_totals
   );
   return outcome;
 }
@@ -515,17 +566,26 @@ CallResult ReadOutcome(const EquationInputs& inputs, const PressureBuffers& buff
   CallResult outcome;
   const PressureArrays& arrays = ToPressureArrays(buffers);
   const std::uint32_t block_count = inputs.grid->counts().cell_blocks;
-  outcome.cell_equations.assign(arrays.cell_equations.data(), arrays.cell_equations.data() + built.equation_count);
-  outcome.connections.assign(arrays.connections.data(), arrays.connections.data() + built.connection_count);
-  outcome.equation_of_cell.assign(
-      arrays.equation_of_cell.data(),
-      arrays.equation_of_cell.data() + (std::size_t{block_count} * kCellsPerBlock)
-  );
-  outcome.first_equation_of_block.assign(
-      arrays.first_equation_of_block.data(),
-      arrays.first_equation_of_block.data() + block_count
-  );
-  outcome.blobs.assign(built.blobs.begin(), built.blobs.end());
+  outcome.cell_equations.resize(built.equation_count);
+  for (std::uint32_t equation = 0; equation < built.equation_count; ++equation) {
+    outcome.cell_equations[equation] = arrays.cell_equations.data()[equation];
+  }
+  outcome.connections.resize(built.connection_count);
+  for (std::uint32_t index = 0; index < built.connection_count; ++index) {
+    outcome.connections[index] = arrays.connections.data()[index];
+  }
+  outcome.equation_of_cell.resize(std::size_t{block_count} * kCellsPerBlock);
+  for (std::size_t place = 0; place < outcome.equation_of_cell.size(); ++place) {
+    outcome.equation_of_cell[place] = arrays.equation_of_cell.data()[place];
+  }
+  outcome.first_equation_of_block.resize(block_count);
+  for (std::uint32_t block = 0; block < block_count; ++block) {
+    outcome.first_equation_of_block[block] = arrays.first_equation_of_block.data()[block];
+  }
+  outcome.blobs.resize(built.blobs.size());
+  for (std::size_t blob = 0; blob < built.blobs.size(); ++blob) {
+    outcome.blobs[blob] = built.blobs[blob];
+  }
   return outcome;
 }
 
@@ -576,15 +636,23 @@ std::vector<grid::ReplayLaunch> BuildLaunches() {
 
 // Builds on the CPU, then replays in every launch and compares. `scene` is a function that builds a fresh scene and
 // gives its inputs and buffers; a failing case may change the inputs first.
-template <typename Scene>
-void CheckBuildInReplay(const std::string& name, Scene& scene, bool is_failure_expected) {
-  const EquationInputs inputs = scene.inputs();
-  const CallResult expected = BuildOnCpu(inputs, *scene.held.buffers);
+void CheckInputsBuildInReplay(
+    const std::string& name,
+    const EquationInputs& inputs,
+    PressureBuffers& buffers,
+    bool is_failure_expected
+) {
+  const CallResult expected = BuildOnCpu(inputs, buffers);
   ASSERT_EQ(expected.failure.has_value(), is_failure_expected) << name;
   for (const grid::ReplayLaunch launch : BuildLaunches()) {
     const CallResult replayed = ApplyBuildInReplay(inputs, launch);
     CheckSameOutcome(BuildLaunchName(name, launch), expected, replayed);
   }
+}
+
+template <typename Scene>
+void CheckBuildInReplay(const std::string& name, Scene& scene, bool is_failure_expected) {
+  CheckInputsBuildInReplay(name, scene.inputs(), *scene.held.buffers, is_failure_expected);
 }
 
 TEST(PressureEquationsStepsInEveryThreadOrder, HydrostaticColumn_EqualsTheCpu) {
@@ -687,8 +755,9 @@ std::optional<PressureFailure> ApplyRatesInReplay(
     grid::ReplayLaunch launch,
     CallResult& replayed
 ) {
-  const EquationCall call = BuildCall(inputs, replayed.equation_of_cell);
+  const EquationCall call = BuildCall(inputs, replayed.equation_of_cell, nullptr);
   const auto equation_count = static_cast<std::uint32_t>(replayed.cell_equations.size());
+  std::vector<double> group_totals(replayed.cell_equations.size() + 1, -1.0);
   std::uint64_t first_key = kNoFailureKey;
   grid::ApplyEveryThreadOfLaunch(equation_count, launch, [&](std::size_t equation) {
     first_key = std::min(
@@ -719,7 +788,8 @@ std::optional<PressureFailure> ApplyRatesInReplay(
       replayed.equation_of_cell,
       check == SealedBlobCheck::kWhenRatesApplied ? MismatchCheck::kChecked : MismatchCheck::kNotChecked,
       inputs.max_volume_error_rate,
-      launch
+      launch,
+      group_totals
   );
 }
 
@@ -840,6 +910,218 @@ TEST(PressureEquationsStepsInEveryThreadOrder, ComputeBlobOfCell_EqualsTheCpu) {
       }
     }
   }
+}
+
+// The pocket scene: two material boundaries, an air pocket and tracked gas, over 8 cell blocks. The connection stages
+// read the pocket pressures from the buffer that the blob totals overwrite later, in every launch order.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(PressureEquationsStepsInEveryThreadOrder, PocketScene_EqualsTheCpu_AndTheTotalsOverwriteThePockets) {
+  std::unique_ptr<PocketScene> scene = BuildPocketScene();
+  ASSERT_NE(scene, nullptr);
+  const EquationInputs inputs = scene->inputs();
+  CheckInputsBuildInReplay("pocket scene", inputs, *scene->box->held.buffers, false);
+  const std::vector<double> pocket_pressures = BuildPocketPressures(inputs);
+  ASSERT_EQ(pocket_pressures.size(), 2U);
+  for (const grid::ReplayLaunch launch : BuildLaunches()) {
+    const CallResult replayed = ApplyBuildInReplay(inputs, launch);
+    ASSERT_FALSE(replayed.failure.has_value()) << BuildLaunchName("pocket scene", launch);
+    ASSERT_GE(replayed.blobs.size(), 2U);
+    // The connections hold the pocket's 250 Pa and the gas's 400 Pa (and the surface tension): the stages read them
+    // before the totals ran. The totals then overwrote the first entries of the buffer.
+    bool is_pocket_pressure_in_a_connection = false;
+    bool is_gas_pressure_in_a_connection = false;
+    for (const CellConnection& connection : replayed.connections) {
+      // 250 Pa of the pocket + 0.5 N/m x 1.5 1/m of surface tension; 400 Pa of the gas + 0.5 N/m x 0 1/m.
+      is_pocket_pressure_in_a_connection =
+          is_pocket_pressure_in_a_connection || connection.reference_pressure == 250.75;
+      is_gas_pressure_in_a_connection = is_gas_pressure_in_a_connection || connection.reference_pressure == 400.0;
+    }
+    EXPECT_TRUE(is_pocket_pressure_in_a_connection) << BuildLaunchName("pocket scene", launch);
+    EXPECT_TRUE(is_gas_pressure_in_a_connection) << BuildLaunchName("pocket scene", launch);
+    EXPECT_NE(replayed.group_totals[0], pocket_pressures[0]) << BuildLaunchName("pocket scene", launch);
+    EXPECT_NE(replayed.group_totals[1], pocket_pressures[1]) << BuildLaunchName("pocket scene", launch);
+  }
+}
+
+// The boundary list of a GPU call is checked by one thread for each entry, and the failure is the CPU's walk's: the
+// first failing entry of the list, which is not the entry with the smallest face place.
+TEST(PressureEquationsStepsInEveryThreadOrder, BoundariesOutOfOrderOrRange_ReportTheFirstFailingEntry) {
+  std::unique_ptr<PocketScene> scene = BuildPocketScene();
+  ASSERT_NE(scene, nullptr);
+  const std::vector<MaterialBoundary> good = scene->box->arrays.material_boundaries;
+  ASSERT_EQ(good.size(), 2U);
+  const MaterialBoundary beyond_the_grid = {.face_piece_index = {.value = 99999}, .low_share = 0.5};
+
+  scene->box->arrays.material_boundaries = {good[1], good[0]};
+  CheckInputsBuildInReplay("boundaries unsorted", scene->inputs(), *scene->box->held.buffers, true);
+  EXPECT_EQ(
+      BuildPressureEquations(scene->inputs(), *scene->box->held.buffers).error().face_piece_index.value,
+      good[0].face_piece_index.value
+  );
+
+  scene->box->arrays.material_boundaries = {good[0], good[0]};
+  CheckInputsBuildInReplay("boundary repeated", scene->inputs(), *scene->box->held.buffers, true);
+
+  // Entry 0 is beyond the grid and entry 1 is then below it: the first failing entry is 0, whose face place is the
+  // largest of the list.
+  scene->box->arrays.material_boundaries = {beyond_the_grid, good[0], good[1]};
+  CheckInputsBuildInReplay("first boundary beyond the grid", scene->inputs(), *scene->box->held.buffers, true);
+  const auto beyond = BuildPressureEquations(scene->inputs(), *scene->box->held.buffers);
+  ASSERT_FALSE(beyond.has_value());
+  EXPECT_EQ(beyond.error().error, PressureError::kBadInput);
+  EXPECT_EQ(beyond.error().face_piece_index.value, 99999U);
+
+  scene->box->arrays.material_boundaries = {good[0], good[1], beyond_the_grid};
+  CheckInputsBuildInReplay("last boundary beyond the grid", scene->inputs(), *scene->box->held.buffers, true);
+}
+
+// A boundary on a piece that is no connection between two equation cells fails in the connection stage, with the key
+// of its piece, over the list the stage reads.
+TEST(PressureEquationsStepsInEveryThreadOrder, BoundaryAtAPieceToASolid_FailsAtThatPiece) {
+  std::unique_ptr<PocketScene> scene = BuildPocketScene();
+  ASSERT_NE(scene, nullptr);
+  std::vector<MaterialBoundary> list = scene->box->arrays.material_boundaries;
+  list.push_back({.face_piece_index = scene->face_to_solid, .low_share = 0.5});
+  std::ranges::sort(list, [](const MaterialBoundary& first, const MaterialBoundary& second) {
+    return first.face_piece_index.value < second.face_piece_index.value;
+  });
+  scene->box->arrays.material_boundaries = list;
+  CheckInputsBuildInReplay("boundary at a piece to a solid", scene->inputs(), *scene->box->held.buffers, true);
+  const auto failed = BuildPressureEquations(scene->inputs(), *scene->box->held.buffers);
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(failed.error().error, PressureError::kBadInput);
+  EXPECT_EQ(failed.error().face_piece_index.value, scene->face_to_solid.value);
+}
+
+// Two sealed bodies of liquid in a box of 4 x 4 x 4 cells: a pair (0,0,0), (1,0,0) whose added volume rates are each
+// 0.9 of the largest double, so each right-hand side is finite and the total of the blob overflows; and a single cell
+// (0,3,3) whose added volume rate and the solid volume rate of its edge piece add up past the largest double, so its
+// right-hand side is not finite. The pair's first cell has the lower cell place.
+struct OverflowingBlobs {
+  std::unique_ptr<BoxScene> scene;
+  std::uint32_t pair_place = 0;
+  std::uint32_t single_place = 0;
+};
+
+OverflowingBlobs BuildOverflowingBlobs(bool is_single_cell_overflowing) {
+  OverflowingBlobs built;
+  built.scene = BuildBoxScene({.x = 4, .y = 4, .z = 4});
+  if (built.scene == nullptr) {
+    return built;
+  }
+  BoxScene& scene = *built.scene;
+  const grid::CellCoord pair_first = {.x = 0, .y = 0, .z = 0};
+  const grid::CellCoord pair_second = {.x = 1, .y = 0, .z = 0};
+  const grid::CellCoord single = {.x = 0, .y = 3, .z = 3};
+  for (const grid::CellCoord coord : {pair_first, pair_second, single}) {
+    scene.MakeLiquid(coord);
+  }
+  scene.OpenPieces();
+  built.pair_place = scene.PlaceOf(pair_first);
+  built.single_place = scene.PlaceOf(single);
+  const double largest = std::numeric_limits<double>::max();
+  scene.arrays.added_volume_rate.data()[built.pair_place] = 0.9 * largest;
+  scene.arrays.added_volume_rate.data()[scene.PlaceOf(pair_second)] = 0.9 * largest;
+  if (is_single_cell_overflowing) {
+    scene.arrays.added_volume_rate.data()[built.single_place] = largest;
+    // The piece on the grid's low side of x of the single cell: its solid volume rate adds to the cell's imbalance.
+    const grid::GridTables tables = scene.tables();
+    for (std::uint32_t place = 0; place < scene.block_count * kFacesPerBlock; ++place) {
+      const grid::FacePlaceIndex face{place};
+      if (tables.face_piece_kinds[place] == grid::FacePieceKind::kGridEdgeLow && grid::ToAxis(face) == Axis::kX
+          && grid::FindCellHigh(tables, face).value == built.single_place) {
+        scene.snapshot.stored->face_pieces.data()[place].solid_volume_rate = largest / 2.0;
+      }
+    }
+  }
+  return built;
+}
+
+// A blob whose total overflows (pass kPassBlobs, at the blob's first cell, the lower cell place) and a sealed cell
+// whose right-hand side is not finite (pass kPassBlobRightHandSides, at a higher cell place) in one scene: the keys
+// order by pass first, so the right-hand side is the smallest key and the one every launch order reports, as the CPU
+// does. With the right-hand side repaired, the total of the blob is the failure.
+TEST(PressureEquationsStepsInEveryThreadOrder, OverflowingTotalAndNotFiniteRightHandSide_ReportTheSmallestKey) {
+  OverflowingBlobs both = BuildOverflowingBlobs(true);
+  ASSERT_NE(both.scene, nullptr);
+  ASSERT_LT(both.pair_place, both.single_place);
+  CheckBuildInReplay("overflowing total and a right-hand side", *both.scene, true);
+  const auto first = BuildPressureEquations(both.scene->inputs(), *both.scene->held.buffers);
+  ASSERT_FALSE(first.has_value());
+  EXPECT_EQ(first.error().error, PressureError::kNotFinite);
+  EXPECT_EQ(first.error().cell_index.value, both.single_place);
+
+  OverflowingBlobs total_only = BuildOverflowingBlobs(false);
+  ASSERT_NE(total_only.scene, nullptr);
+  CheckBuildInReplay("overflowing total only", *total_only.scene, true);
+  const auto second = BuildPressureEquations(total_only.scene->inputs(), *total_only.scene->held.buffers);
+  ASSERT_FALSE(second.has_value());
+  EXPECT_EQ(second.error().error, PressureError::kNotFinite);
+  EXPECT_EQ(second.error().cell_index.value, total_only.pair_place);
+}
+
+// The indexes of a geometry alone (ComputeEquationIndexes on the GPU): the count of each cell block at its first cell
+// place, the one-thread sum with the total at cell place 1, the numbering of each block that reads its offset before it
+// overwrites it. Only the output array is used, so the threads share no entry.
+std::vector<std::uint32_t> ApplyIndexesInReplay(
+    const CellGeometry* cells,
+    std::uint32_t block_count,
+    grid::ReplayLaunch launch,
+    std::uint32_t& equation_count
+) {
+  std::vector<std::uint32_t> equation_of_cell(std::size_t{block_count} * kCellsPerBlock, 0xDEADU);
+  grid::ApplyEveryThreadOfLaunch(block_count, launch, [&](std::size_t block) {
+    WriteEquationCountOfBlockAt(cells, static_cast<std::uint32_t>(block), equation_of_cell.data());
+    return true;
+  });
+  grid::ApplyEveryThreadOfLaunch(1, launch, [&](std::size_t) {
+    static_cast<void>(ApplyEquationCountsToOffsets(equation_of_cell.data(), block_count));
+    return true;
+  });
+  equation_count = equation_of_cell[1];
+  grid::ApplyEveryThreadOfLaunch(block_count, launch, [&](std::size_t block) {
+    ApplyEquationIndexesOfBlockAt(cells, static_cast<std::uint32_t>(block), equation_of_cell.data());
+    return true;
+  });
+  return equation_of_cell;
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+void CheckIndexesInReplay(const std::string& name, const BoxScene& scene) {
+  const std::size_t cell_places = std::size_t{scene.block_count} * kCellsPerBlock;
+  std::expected<RunMemory, BufferError> memory =
+      BuildRunMemory(RunOn::kCpu, ComputeRunMemoryPieceBytes(cell_places * sizeof(std::uint32_t)));
+  ASSERT_TRUE(memory.has_value());
+  auto equation_of_cell = grid::BuildCellValues<std::uint32_t>(scene.test_grid.grid, *memory);
+  ASSERT_TRUE(equation_of_cell.has_value());
+  const auto cpu_count =
+      ComputeEquationIndexes(scene.snapshot.snapshot(), scene.test_grid.grid.all_blocks(), *equation_of_cell);
+  ASSERT_TRUE(cpu_count.has_value()) << name;
+  for (const grid::ReplayLaunch launch : BuildLaunches()) {
+    const std::string where = BuildLaunchName(name, launch);
+    std::uint32_t replayed_count = 0xDEADU;
+    const std::vector<std::uint32_t> replayed =
+        ApplyIndexesInReplay(scene.snapshot.stored->cells.data(), scene.block_count, launch, replayed_count);
+    EXPECT_EQ(replayed_count, *cpu_count) << where;
+    for (std::size_t place = 0; place < cell_places; ++place) {
+      ASSERT_EQ(replayed[place], equation_of_cell->data()[place]) << where << ": cell place " << place;
+    }
+  }
+}
+
+TEST(PressureEquationsStepsInEveryThreadOrder, EquationIndexesOfAGeometry_EqualTheCpu) {
+  const ThreeBodies bodies = BuildThreeBodies();
+  ASSERT_NE(bodies.scene, nullptr);
+  CheckIndexesInReplay("three bodies", *bodies.scene);
+  std::unique_ptr<PocketScene> pockets = BuildPocketScene();
+  ASSERT_NE(pockets, nullptr);
+  CheckIndexesInReplay("pocket scene, 8 blocks", *pockets->box);
+  const std::unique_ptr<BoxScene> full = BuildFullBox();
+  ASSERT_NE(full, nullptr);
+  CheckIndexesInReplay("full box", *full);
+  const std::unique_ptr<BoxScene> solid = BuildBoxScene({.x = 8, .y = 8, .z = 8});
+  ASSERT_NE(solid, nullptr);
+  CheckIndexesInReplay("no equation at all", *solid);
 }
 
 }  // namespace

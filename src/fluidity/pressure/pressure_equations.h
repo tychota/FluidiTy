@@ -24,12 +24,12 @@
 //   blob of class kHasReferencePressure. The same two cells closed in on every other side, nothing squeezable, are a
 //   kSealed blob: the rates of its cells must add up to 0 (within max_volume_error_rate x its filled volume), since
 //   the liquid has nowhere to go.
-//   On a GPU grid the same operations run on the GPU (pressure/pressure_equations_gpu.h): every array of the call and
-//   the buffers are GPU memory, the equations and connections are the CPU's, byte for byte, and
-//   PressureEquations::blobs is a span over GPU memory of the right size; the material boundaries, the free solids and
-//   their pushes, and the air pockets' list stay CPU memory and are copied. Example (steps 14 and 15): a cell of 0.05 m
-//   with bulk stiffness 1e6 Pa in a step of 0.001 s has squeeze_allowance 1.25e-4 / (1e6 x 0.001) = 1.25e-7 m3/(Pa s);
-//   with a bulk stiffness of +infinity it is exactly 0.
+//   On a GPU grid the same operations run on the GPU (pressure/pressure_equations_gpu.h): every array of the call, the
+//   material boundaries (as FindMaterialBoundaries returns them) and the buffers are GPU memory, the equations and
+//   connections are the CPU's, byte for byte, and PressureEquations::blobs is a span over GPU memory of the right
+//   size; the free solids and their pushes and the air pockets' list stay CPU memory and are copied. Example (steps 14
+//   and 15): a cell of 0.05 m with bulk stiffness 1e6 Pa in a step of 0.001 s has squeeze_allowance 1.25e-4 / (1e6 x
+//   0.001) = 1.25e-7 m3/(Pa s); with a bulk stiffness of +infinity it is exactly 0.
 //
 // Words:
 //   equation cell      a cell of content kLiquid or kGas
@@ -74,7 +74,7 @@ namespace fluidity::pressure {
 struct EquationArrays;
 
 // What BuildPressureEquations reads. The arrays are bound to the grid's version and block count and are on the
-// processor of the grid and the buffers; the spans below are always CPU memory.
+// processor of the grid and the buffers; so are the material boundaries; the other spans below are always CPU memory.
 struct EquationInputs {
   const grid::StaggeredGrid* grid = nullptr;
   // The range of blocks. It must be the whole grid: the equations are numbered over every cell place.
@@ -102,7 +102,10 @@ struct EquationInputs {
   const grid::CellValues<double>* gas_pressure_above_atmosphere = nullptr;
   const grid::CellValues<std::uint8_t>* holds_tracked_gas = nullptr;
   double surface_tension_with_air = 0;  // N/m, finite and not negative.
-  // Sorted by face_piece_index, each on a connection between two equation cells.
+  // Sorted by face_piece_index, each on a connection between two equation cells. On the processor of the grid: CPU
+  // memory for a CPU grid; for a GPU grid GPU memory, as FindMaterialBoundaries gives it, and never read by the CPU. A
+  // GPU call checks the order and range on the GPU and copies the list on the GPU to the buffers' own, unless the span
+  // already lies there (the result of FindMaterialBoundaries on these buffers).
   std::span<const MaterialBoundary> material_boundaries;
   // Sorted by solid_index, then equation_index (equal pairs allowed, each push counts); every solid_index below
   // free_solids.size(), every equation_index below the equation count, every force and torque finite. Kept by the
@@ -169,9 +172,9 @@ struct PressureEquations {
 //   kPassFreeSolids writes G = inverse mass of each free solid. Pass kPassPushes checks the list of pushes. The
 //   product of the equations with a pressure vector and their right-hand side are ComputeRowOfProduct and
 //   ComputeRightHandSideOfRow in the steps header. The build computes neither, so it does not check them: the solve
-//   checks that each value they return is finite (kNotFinite, with the cell). Then
-//   step 16, the blobs (BuildBlobsOfEquations in the implementation): the equations are labelled with the smallest
-//   equation index of their blob, joined through the connections that have an equation at both ends and through the
+//   checks that each value they return is finite (kNotFinite, with the cell). Then step 16, the blobs
+//   (BuildBlobsOfEquations in the implementation): the equations are labelled with the smallest equation index of
+//   their blob, joined through the connections that have an equation at both ends and through the
 //   pushes of one free solid (consecutive pushes of one solid in the sorted list); the labels are numbered in ascending
 //   order into blob_index; a blob is kHasReferencePressure when one of its connections has an air end, else
 //   kCanBeSqueezed when one of its cells has squeeze_allowance above 0, else kSealed; filled_volume is the per-group
@@ -185,8 +188,10 @@ struct PressureEquations {
 //   block count.
 // Checks, in this order: the pointers and scalar inputs; the inputs of the gas group (kBadInput); the range; the
 //   geometry's validity mark; the grid version and block count of every array and of the buffers, and the sizes of the
-//   buffers' arrays; the processor; the number of free solids and the size of their motion before pressure. All of
-//   them run before the first write.
+//   buffers' arrays, and on a CPU grid the order and range of the material boundaries; the processor; the number of
+//   free solids and the size of their motion before pressure. All of them run before the first write. On a GPU grid
+//   the order and range of the material boundaries are checked on the GPU as the first launch, after the processor
+//   check and before pass kPassEquations; the failure is the same kBadInput at the first failing entry.
 // Fails: kBadInput         a null grid, array or geometry pointer; a step duration that is not finite and above 0; a
 //                          surface tension, max_volume_error_rate or lightest_density (when used) out of range; one of
 //                          the two gas arrays given; a non-empty blocking_material_faces or sealed_gas_blobs, a
@@ -197,12 +202,17 @@ struct PressureEquations {
 //                          an open area below 0 at a piece with an equation end; the buffers' arrays too small; a
 //                          pressure distance that is not above 0 at a connection; more free solids than the buffers
 //                          hold; a free solid that ComputeGuidedInverseMass rejects (a mass not above 0, a value not
-//                          finite, an inertia not positive); a push whose
-//                          solid_index is not below free_solids.size() or whose equation_index is not below the
-//                          equation count; pushes not sorted; free_solid_motion_before_pressure of a size other than
-//                          0 or 6 per free solid; a null bulk_stiffness; the buffers' blob arrays smaller than the cell
-//                          places. face_piece_index or cell_index is the first
-//                          failing piece or cell; for a free solid or a push the magnitude is its index
+//                          finite, an inertia not positive); a push whose solid_index is not below free_solids.size()
+//                          or whose equation_index is not below the equation count; pushes not sorted;
+//                          free_solid_motion_before_pressure of a size other than 0 or 6 per free solid; a null
+//                          bulk_stiffness; the buffers' blob arrays smaller than the cell places. face_piece_index or
+//                          cell_index is the first failing piece or cell; for a free solid or a push the magnitude is
+//                          its index. On a GPU call also (these limits do not exist on the CPU): more joins of free
+//                          solids than the buffers' connection_pairs hold, 2 x max_face_pieces (a join is a pair of
+//                          consecutive pushes of one solid, equal pairs allowed, so a long push list can exceed it);
+//                          more air pockets than group_totals holds, max_cells (a valid list of pockets cannot); more
+//                          material boundaries than the buffers' material_boundaries hold, one for each face place
+//                          (a sorted list in range cannot). The magnitude is the count
 //        kPressureLawOutOfRange  the bulk stiffness of a cell that holds liquid or gas is not above 0; cell_index
 //                          is the first such cell, the magnitude the value
 //        kWrongStageOrder  the geometry's step_try is 0, or the mark kept beside its arrays is another try's
@@ -267,8 +277,7 @@ std::expected<void, PressureFailure> ApplyAddedVolumeRate(
 // Fails: kWrongStageOrder   `equations` is not the build its buffers hold (rebuilt since, or after a failed build)
 //        kWrongGridVersion  `blob_of_cell` is bound to another grid version or block count than the equations
 //        kRunOnCallFailed   `blob_of_cell` is not on the processor of the equations' arrays, that processor cannot run,
-//        or a
-//                           GPU call failed
+//                           or a GPU call failed
 //        kInternalFault     an equation names a blob past the list, which no input causes
 //        On failure blob_of_cell holds unspecified values. The equations are not changed.
 std::expected<void, PressureFailure>
@@ -277,6 +286,11 @@ ComputeBlobOfCell(const PressureEquations& equations, grid::CellValues<std::uint
 // Gives the equation index that BuildPressureEquations gives each cell: the count of cells of content kLiquid or kGas
 // before it, kNoEquation for every other cell place. Returns the number of equations. Reads only the geometry.
 //
+// Processors: the geometry and `equation_of_cell` are on one processor. On a GPU the count of each cell block is
+//   written at the block's first cell place, one thread adds them up in ascending block (the exclusive sum) and the
+//   result goes back to the CPU, then one thread for each block numbers its cells in ascending cell place. It uses no
+//   memory but `equation_of_cell` and gives the CPU's values, which are integers.
+//
 // Requires: `blocks` is the whole of the geometry's arrays (first_block 0, block_count their block count);
 //   `equation_of_cell` is bound to the geometry's grid version and block count. The values written for a cell place
 //   outside the blocks' cell places are not defined: there is none, the range is the whole grid.
@@ -284,7 +298,9 @@ ComputeBlobOfCell(const PressureEquations& equations, grid::CellValues<std::uint
 //        kWrongStageOrder   the geometry's step_try is 0, or the mark kept beside its arrays is another try's
 //        kWrongGridVersion  the geometry's arrays or `equation_of_cell` are bound to another grid version or block
 //                           count than the geometry's
-//        kRunOnCallFailed   the arrays are not on the CPU
+//        kRunOnCallFailed   the geometry and `equation_of_cell` are not on one processor, that processor cannot run, or
+//        a
+//                           GPU call failed
 //        On failure equation_of_cell holds unspecified values.
 std::expected<std::uint32_t, PressureFailure> ComputeEquationIndexes(
     const GeometrySnapshot& geometry,

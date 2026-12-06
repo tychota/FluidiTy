@@ -66,7 +66,8 @@ fluidity_add_gpu_sources(
 )
 # ptxas prints the stack frame and the spills of each GPU function for each architecture, so every compile of the file
 # with CUDA shows the stack the GPU functions keep against the driver's default (air_pockets_gpu.h,
-# distance_to_surface_gpu.h, liquid_surface_gpu.h, material_boundary_gpu.h, open_sea_relaxation_gpu.h, pressure_equations_gpu.h).
+# distance_to_surface_gpu.h, liquid_surface_gpu.h, material_boundary_gpu.h, open_sea_relaxation_gpu.h,
+# pressure_equations_gpu.h).
 # Source properties are seen only in the folder that made the target, so the line names the library's folder.
 set_source_files_properties(
   air_pockets_gpu.cu
