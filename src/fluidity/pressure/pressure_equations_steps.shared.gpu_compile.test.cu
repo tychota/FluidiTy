@@ -3,9 +3,10 @@
 // The GPU function below is never launched. Compiling it in the CUDA container makes the CUDA compiler read
 // ComputeHasEquation, ComputeCellEquationAt, ComputeDensityOfCell, FindMaterialBoundaryAt, ComputeAirPressure,
 // ComputeEquationOfEnd, ComputeConnectionAt, ComputeEquationFailureKey, ComputeConnectionFailureKey,
-// ToEquationItemFailure and ToConnectionItemFailure, and the functions they use, in GPU code. A shared header that
-// includes a CPU-only header fails to compile in the CUDA container. That compile is the proof; the test only takes
-// the function's address, which needs no GPU.
+// ToEquationItemFailure, ToConnectionItemFailure, ApplyFacePieceToBalances, ComputeFreeSolidPushSums,
+// ReadSixEntry, ComputeFreeSolidTermOfRow, ComputeRowOfProduct and ComputeRightHandSideOfRow, and the functions they
+// use, in GPU code. A shared header that includes a CPU-only header fails to compile in the CUDA container. That
+// compile is the proof; the test only takes the function's address, which needs no GPU.
 
 #include <gtest/gtest.h>
 
@@ -24,7 +25,10 @@ __global__ void ApplyEveryEquationStep(
     CellConnection* connections,
     std::uint64_t* failure_keys,
     PressureFailure* failures,
-    double* values
+    double* values,
+    const EquationArrays* arrays,
+    const FreeSolidPush* pushes,
+    FreeSolidPushSum* push_sums
 ) {
   const std::uint32_t item = threadIdx.x;
   const CellEquationResult equation = ComputeCellEquationAt(*call, item);
@@ -40,6 +44,14 @@ __global__ void ApplyEveryEquationStep(
   values[3] = static_cast<double>(ComputeEquationOfEnd(*call, item).equation_index);
   values[4] =
       FindMaterialBoundaryAt(call->material_boundaries, call->material_boundary_count, item) != nullptr ? 1.0 : 0.0;
+  // The balance, free-solid, product and right-hand-side functions of the steps 14 and 15.
+  const PieceCheck balanced = ApplyFacePieceToBalances(*call, item, &connections[item], equations);
+  values[5] = balanced.magnitude;
+  ComputeFreeSolidPushSums(pushes, 1, 1, values, push_sums);
+  values[6] = ReadSixEntry(push_sums[0].force, push_sums[0].torque, static_cast<int>(item));
+  values[7] = ComputeFreeSolidTermOfRow(pushes, 1, arrays->guided_inverse_masses, push_sums, call->step_duration, item);
+  values[8] = ComputeRowOfProduct(*arrays, item, values, values[7]);
+  values[9] = ComputeRightHandSideOfRow(*arrays, item);
 }
 
 TEST(ApplyEveryEquationStep, BuiltForTheGpu_HasAnAddress) {

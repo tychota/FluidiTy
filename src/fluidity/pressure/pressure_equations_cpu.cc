@@ -246,17 +246,32 @@ CheckFreeSolidsFitTheBuffers(const EquationInputs& inputs, const PressureBuffers
   return {};
 }
 
-// For this file only: pass kPassBalances on the CPU. Adds each connection, in ascending face piece, to the balances of
-// its ends (flow imbalance and own weight), then checks that every balance is finite.
+// For this file only: pass kPassBalances on the CPU. Visits the face places in ascending order and adds each face piece
+// to the balances of its ends (ApplyFacePieceToBalances): the flow before pressure of every piece, a connection or
+// not, and the flow_per_pressure of each connection. A piece with an equation end whose values are not finite fails
+// with that piece. Then checks that every balance is finite. `connections` is the list of the connection pass, in
+// ascending face_piece_index, so the next unread connection is the one at the next face place that is a connection.
 std::expected<void, PressureFailure> ApplyBalancePass(
+    const EquationCall& call,
+    std::uint32_t face_place_count,
     const CellConnection* connections,
     std::uint32_t connection_count,
-    CellEquation* cell_equations,
-    std::uint32_t equation_count
+    CellEquation* cell_equations
 ) {
-  for (std::uint32_t index = 0; index < connection_count; ++index) {
-    ApplyConnectionToBalances(connections[index], cell_equations);
+  std::uint32_t next_connection = 0;
+  for (std::uint32_t face_place = 0; face_place < face_place_count; ++face_place) {
+    const bool is_connection =
+        next_connection < connection_count && connections[next_connection].face_piece_index.value == face_place;
+    const CellConnection* connection = is_connection ? &connections[next_connection] : nullptr;
+    const PieceCheck checked = ApplyFacePieceToBalances(call, face_place, connection, cell_equations);
+    if (checked.error != PressureError::kNone) {
+      return std::unexpected(ToConnectionItemFailure(checked.error, checked.magnitude, face_place));
+    }
+    if (is_connection) {
+      ++next_connection;
+    }
   }
+  const std::uint32_t equation_count = call.equation_count;
   for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
     const CellEquation& cell = cell_equations[equation];
     if (!math::IsFinite(cell.flow_imbalance_before_pressure)) {
@@ -338,7 +353,7 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
   //   inputs  3 check the range  4 check the geometry's mark  5 check the arrays hold the grid and the boundaries are
   //   sorted  6 check the processor and that the free solids fit  then pass kPassEquations: each cell place in
   //   ascending order (steps 13, 14), pass kPassConnections: each face place in ascending order (step 13), pass
-  //   kPassBalances: the connections added to the balances of their cells (step 14), pass kPassFreeSolids: G of each
+  //   kPassBalances: the face pieces added to the balances of their cells (step 14), pass kPassFreeSolids: G of each
   //   free solid (step 15) and pass kPassPushes: the sorted list of pushes
   PressureArrays& arrays = ToPressureArrays(buffers);
   // A build that fails leaves no equations: the number is 0 until the build has written them all.
@@ -410,8 +425,13 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
   if (!connection_count.has_value()) {
     return std::unexpected(connection_count.error());
   }
-  if (const std::expected<void, PressureFailure> balanced =
-          ApplyBalancePass(arrays.connections.data(), *connection_count, arrays.cell_equations.data(), *equation_count);
+  if (const std::expected<void, PressureFailure> balanced = ApplyBalancePass(
+          call,
+          face_place_count,
+          arrays.connections.data(),
+          *connection_count,
+          arrays.cell_equations.data()
+      );
       !balanced.has_value()) {
     return std::unexpected(balanced.error());
   }

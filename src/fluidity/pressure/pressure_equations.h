@@ -108,7 +108,8 @@ struct EquationInputs {
 };
 
 // The equations of one build. Lives in PressureBuffers; read-only once returned. Valid until the buffers build again or
-// a build fails.
+// a build fails: after either, the arrays it points at hold another build's equations or none, and every read through
+// it must stop.
 struct PressureEquations {
   std::span<const PressureBlob> blobs;  // Ordered by first_cell_index. Empty: this build forms no blob.
   std::uint32_t equation_count = 0;  // Cells that hold liquid or gas.
@@ -140,13 +141,17 @@ struct PressureEquations {
 //   curvature), at an air end the liquid cell's alone, and the reference pressure is p_air + sigma_with_air x
 //   curvature, p_air being, in this order, the tracked gas pressure of the air cell when it holds tracked gas, else the
 //   pressure of its air pocket, else 0 (atmosphere, also beyond the grid's edge). The liquid cell's own pocket is never
-//   read. Pass kPassBalances adds the connections in ascending face_piece_index to the cells at their ends:
-//   flow_imbalance_before_pressure =
-//   - sum of s (open_area velocity_before_pressure + solid_volume_rate) with s = +1 at the low cell and -1 at the
-//   high cell (a piece that is no connection, as one to a solid cell, adds nothing), and own_weight = squeeze_allowance
-//   + the flow_per_pressure of each connection, in that order. Pass kPassFreeSolids writes G = inverse mass of each
+//   read. Pass kPassBalances visits the face places in ascending order and adds every face piece to the cells at its
+//   ends: flow_imbalance_before_pressure = - sum of s (open_area velocity_before_pressure + solid_volume_rate) over
+//   every face piece of the cell, a connection or not, with s = +1 at the low cell and -1 at the high cell (a piece a
+//   solid covers brings its solid_volume_rate, and so does the piece to a solid cell), and own_weight =
+//   squeeze_allowance + the flow_per_pressure of each connection, in ascending face_piece_index. A piece with an
+//   equation end whose open area, solid volume rate or velocity before pressure is not finite fails with kNotFinite at
+//   that piece. Pass kPassFreeSolids writes G = inverse mass of each
 //   free solid. Pass kPassPushes checks the list of pushes. The product of the equations with a pressure vector and
-//   their right-hand side are ComputeRowOfProduct and ComputeRightHandSideOfRow in the steps header.
+//   their right-hand side are ComputeRowOfProduct and ComputeRightHandSideOfRow in the steps header. The build computes
+//   neither, so it cannot check them: the solve checks that each value they return is finite (kNotFinite, with the
+//   cell).
 // Units: as the fields of CellEquation and CellConnection say.
 // Order: equations by ascending cell place; connections by ascending face_piece_index.
 // Requires: `buffers` was built for at least as many blocks as the grid has; the grid, the buffers and every array are
@@ -175,8 +180,9 @@ struct PressureEquations {
 //        kWrongGridVersion an array is bound to another grid version or block count, or the grid has more blocks than
 //                          the buffers were built for
 //        kNotFinite        a filled volume, open area, pressure distance, solid volume rate or surface curvature of the
-//                          geometry is not finite, or a computed density, coefficient, squeeze allowance, flow
-//                          imbalance or own weight is not finite; a force or torque of a push is not finite
+//                          geometry (of a piece with an equation end) is not finite, or a computed density,
+//                          coefficient, squeeze allowance, flow imbalance or own weight is not finite; a force or
+//                          torque of a push is not finite
 //        kRunOnCallFailed  the grid, the buffers or an array is not on the CPU (the GPU half is not built)
 //        kInternalFault    a face piece or equation index the tables and the snapshot contradict, which no input causes
 //        On failure the buffers hold no valid equations: an earlier PressureEquations on them is stale, and

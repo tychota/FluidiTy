@@ -29,8 +29,9 @@ namespace {
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 
 constexpr double kSymmetryTolerance = 1e-12;  // Relative to the larger of |x.A y| and the sum of the |terms|.
-constexpr double kSqueezableStiffness =
-    1e6;  // Pa, of the cells of 0.05 m: their squeeze allowance is 1.25e-7 m3/(Pa s).
+// Pa, of the cells of 0.05 m: a full cell of 0.05 m has a squeeze allowance of 1.25e-7 m3/(Pa s); a cut or surface
+// cell has less, in proportion to its filled volume.
+constexpr double kSqueezableStiffness = 1e6;
 constexpr double kPressureRange = 1000.0;  // Pa, the random pressures lie in [-1000, 1000].
 constexpr std::size_t kPairCount = 20;
 constexpr std::uint64_t kSeed = 33;
