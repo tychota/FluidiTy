@@ -154,6 +154,9 @@ struct AirStepSpec {
   // Before the step, the committed pocket of the cell {2, 2, 2} is set to 1,000, an index that no committed pocket has,
   // so the history is corrupt and the step fails with kBadInput at that cell.
   bool has_corrupt_history = false;
+  // The air_volume of each air cell is kAirCellVolume x (1 - k x 2^-24), k from 0 to 1,020 by the cell's place, so no
+  // two neighbouring cells hold the same volume and a sum of them gives other bits when it adds in another order.
+  bool has_unequal_air_volumes = false;
 };
 
 struct AirGpuScene;
@@ -175,7 +178,8 @@ struct AirCase {
 
 // The cases whose calls succeed: the bubbles of the unit test (enclosed, vented, unknown frontier, two pockets, a
 // bubble that splits, two that merge, tracked gas that goes to a vent), a column of air through 16 layers of cell
-// blocks, a comb of air in 64 cell blocks, and a grid of 2,048 pockets of one cell each.
+// blocks, a comb of air that touches 16 of the 64 cell blocks of its grid, a grid of 2,048 pockets of one cell each,
+// and bubbles that split and merge with unequal cell volumes.
 std::vector<AirCase> BuildAirCases();
 
 // The cases whose call fails: tracked gas that reaches an unknown frontier, a step longer than a pocket's limit, more

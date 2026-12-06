@@ -86,11 +86,11 @@ AirStepSpec BuildStep(AirCells air_cells) {
 }
 
 // The cells of the comb of the comb case: a spine at x = 1, y = 1 from z = 1 to 14, and a tooth along x at every other
-// z from 2 to 14, at y = 1. `gap_z` is a z at which the spine has no cell (-1: none).
-AirCells BuildCombCells(int gap_z) {
+// z from 2 to 14, at y = 1. `missing_z` is a z at which the spine has no cell (-1: none).
+AirCells BuildCombCells(int missing_z) {
   AirCells cells;
   for (int z = 1; z <= 14; ++z) {
-    if (z != gap_z) {
+    if (z != missing_z) {
       cells.push_back({.x_low = 1, .x_high = 1, .y_low = 1, .y_high = 1, .z_low = z, .z_high = z});
     }
   }
@@ -121,6 +121,19 @@ const CellBox kBubbleOf150 = {.x_low = 1, .x_high = 6, .y_low = 1, .y_high = 5, 
 const CellBox kLeftBubbleOf75 = {.x_low = 1, .x_high = 3, .y_low = 1, .y_high = 5, .z_low = 1, .z_high = 5};
 const CellBox kRightBubbleOf50 = {.x_low = 5, .x_high = 6, .y_low = 1, .y_high = 5, .z_low = 1, .z_high = 5};
 const CellBox kLeftBubbleOf50 = {.x_low = 1, .x_high = 2, .y_low = 1, .y_high = 5, .z_low = 1, .z_high = 5};
+
+// Gives each air cell its own volume below kAirCellVolume: kAirCellVolume x (1 - k x 2^-24), k = place x 37 mod 1,021.
+void ApplyUnequalAirVolumes(AirScene& scene) {
+  const std::size_t cell_place_count =
+      std::size_t{scene.test_grid.grid.counts().cell_blocks} * grid::kCellPlacesPerBlock;
+  auto& cells = scene.snapshot_arrays.stored->cells;
+  for (std::size_t place = 0; place < cell_place_count; ++place) {
+    if (cells.data()[place].content == CellContent::kAir) {
+      const double volume_step = static_cast<double>((place * 37) % 1021) * 0x1p-24;
+      cells.data()[place].air_volume = kAirCellVolume * (1.0 - volume_step);
+    }
+  }
+}
 
 }  // namespace
 
@@ -339,7 +352,7 @@ std::vector<AirCase> BuildAirCases() {
   AirStepSpec gas_cell = BuildStep({{.x_low = 1, .x_high = 5, .y_low = 3, .y_high = 3, .z_low = 3, .z_high = 3}});
   gas_cell.tracked_gas_cells.push_back({.x = 3, .y = 3, .z = 3});
   cases.push_back({.name = "TrackedGasCells", .steps = {gas_cell}});
-  // A column of air 4 x 4 cells wide through 15 layers of cell blocks, then split by a layer of liquid.
+  // A column of air 4 x 4 cells wide through 16 layers of cell blocks, then split by a layer of liquid.
   cases.push_back({
       .name = "TallColumn",
       .cell_count = {.x = 8, .y = 8, .z = 64},
@@ -353,13 +366,21 @@ std::vector<AirCase> BuildAirCases() {
           },
       .has_pocket_in_several_thread_blocks = true,
   });
-  // A comb of air in the 64 cell blocks of a 16 x 16 x 16 grid, then a gap in its spine that splits it in two.
+  // A comb of air in a 16 x 16 x 16 grid of 64 cell blocks, touching 16 of them, then a break in its spine that splits
+  // it in two.
   cases.push_back({
       .name = "Comb",
       .cell_count = {.x = 16, .y = 16, .z = 16},
       .steps = {BuildStep(BuildCombCells(-1)), BuildStep(BuildCombCells(7))},
       .has_pocket_in_several_thread_blocks = true,
   });
+  // Bubbles that split and merge, every air cell with its own volume: the volumes of the pockets and the overlaps of
+  // the history add cells of unequal volume, so a sum in the order of the threads gives other bits.
+  AirStepSpec unequal_whole = BuildStep({kBubbleOf150});
+  AirStepSpec unequal_split = BuildStep({kLeftBubbleOf75, kRightBubbleOf50});
+  unequal_whole.has_unequal_air_volumes = true;
+  unequal_split.has_unequal_air_volumes = true;
+  cases.push_back({.name = "UnequalVolumes", .steps = {unequal_whole, unequal_split, unequal_whole}});
   cases.push_back({
       .name = "IsolatedCells",
       .cell_count = {.x = 16, .y = 16, .z = 16},
@@ -417,6 +438,9 @@ std::unique_ptr<AirScene> BuildAirCaseScene(const AirCase& air_case) {
 
 void ApplyStep(AirScene& scene, const AirStepSpec& step) {
   WriteGeometry(scene, step.air_cells);
+  if (step.has_unequal_air_volumes) {
+    ApplyUnequalAirVolumes(scene);
+  }
   for (std::size_t place = 0;
        place < std::size_t{scene.test_grid.grid.counts().cell_blocks} * grid::kFacePlacesPerBlock;
        ++place) {

@@ -21,18 +21,25 @@
 //
 // Which wrong GPU half each test rejects: a label step that reads a label as final when another thread may still lower
 // it gives other pockets in one order; an offer that overwrites the class of a pocket instead of keeping the largest
-// gives another class in the reverse order; a sum that follows the thread order and not the order of the steps gives
-// other volume bits; a failure that is the first to finish instead of the smallest key gives another failure in the
-// reverse order. The label passes of the chain case also need a different number of passes in the two orders: a test
-// requires it, so a half that visits the face pieces in an order that suits the labels would not show.
+// gives another class in the reverse order; a failure that is the first to finish instead of the smallest key gives
+// another failure in the reverse order. This replay runs the threads one after another, so it cannot see a sum that
+// follows the order in which threads arrive (an atomicAdd of cell volumes); what it and the GPU test can catch is a
+// sum that is not the steps' sum, because the cells of the case UnequalVolumes hold unequal volumes and another order
+// of the cells gives other bits (a test requires that of the scenes). A store of a label that is not an atomic
+// minimum shows only in a schedule where every thread reads the labels of the start of the launch, which a test
+// of the label passes replays on its own (LabelPassesOfEightItems). The label passes of the chain case also need a
+// different number of passes in the two orders: a test requires it, so a half that visits the face pieces in an order
+// that suits the labels would not show.
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -41,10 +48,13 @@
 #include <vector>
 
 #include "fluidity/base/run_on_call.h"
+#include "fluidity/base/tree_sum.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/testing/thread_replay.h"
 #include "fluidity/pressure/air_pockets.h"
 #include "fluidity/pressure/air_pockets_steps.h"
+#include "fluidity/pressure/label_propagation.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_status_record.h"
 #include "fluidity/pressure/testing/air_pockets_scenes.h"
@@ -185,7 +195,7 @@ ReplayResult ApplyStepInReplay(
     if (!is_lowered) {
       break;
     }
-    if (outcome.pass_count > cell_count + 2) {
+    if (outcome.pass_count >= cell_count + 2) {
       outcome.failure = PressureFailure{.error = PressureError::kInternalFault};
       return outcome;
     }
@@ -412,7 +422,10 @@ CpuResult ReadCpuResult(const AirScene& scene, const std::expected<AirPockets, P
   if (pockets.has_value()) {
     outcome.pocket_of_cell = *pockets;
   }
-  outcome.pockets.assign(result->pockets.begin(), result->pockets.end());
+  outcome.pockets.reserve(result->pockets.size());
+  for (const AirPocket& pocket : result->pockets) {
+    outcome.pockets.push_back(pocket);
+  }
   outcome.history = result->history;
   outcome.step_limit = result->step_limit;
   return outcome;
@@ -566,6 +579,250 @@ TEST(AirPocketSteps, ColumnOfAir_NeedsAnotherNumberOfPassesInReverse) {
     return;
   }
   FAIL() << "the case TallColumn is missing";
+}
+
+// A label pass in the worst schedule for the store of a label: every thread of the pair launch reads the labels of the
+// start of the launch and stores one value for each cell it lowers, and `store_of_cell` picks which stored value stays.
+// What `PairStore` does to the values stored to one cell in one launch:
+//   kMinimum   the smallest stays: the result of atomicMin, whatever the order of the threads
+//   kLargest   the largest lands last: what a plain store can leave, in a schedule where the larger value is the later
+enum class PairStore : std::uint8_t {
+  kMinimum,
+  kLargest,
+};
+
+// A lowering that records what a thread would store instead of storing it.
+struct RecordingLabelLowering {
+  std::vector<std::vector<std::uint32_t>>* stored_values;
+
+  bool operator()(std::uint32_t item, std::uint32_t label) const {
+    (*stored_values)[item].push_back(label);
+    return true;
+  }
+};
+
+// The passes that the pairs of `pairs` need to settle `item_count` items, the last (unchanged) pass included, with the
+// final labels in `labels`. A pass is the pair launch in `order`, then the jump launch (every thread reads the labels
+// of the start of that launch).
+std::size_t ComputePassCountOfPairs(
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>>& pairs,
+    std::uint32_t item_count,
+    PairStore pair_store,
+    grid::LaunchOrder order,
+    std::vector<std::uint32_t>* labels
+) {
+  labels->assign(item_count, 0);
+  std::ranges::iota(*labels, 0U);
+  std::size_t pass_count = 0;
+  for (;;) {
+    ++pass_count;
+    bool is_lowered = false;
+    const std::vector<std::uint32_t> start_labels = *labels;
+    std::vector<std::vector<std::uint32_t>> stored_values(item_count);
+    grid::ApplyEveryThreadOfLaunch(pairs.size(), {.order = order}, [&](std::size_t item) {
+      const auto [first_item, second_item] = pairs[item];
+      ApplySmallestLabel(start_labels.data(), first_item, &second_item, 1, RecordingLabelLowering{&stored_values});
+      ApplySmallestLabel(start_labels.data(), second_item, &first_item, 1, RecordingLabelLowering{&stored_values});
+      return true;
+    });
+    for (std::uint32_t item = 0; item < item_count; ++item) {
+      const std::vector<std::uint32_t>& values = stored_values[item];
+      if (values.empty()) {
+        continue;
+      }
+      const std::uint32_t kept =
+          pair_store == PairStore::kMinimum ? *std::ranges::min_element(values) : *std::ranges::max_element(values);
+      if (kept != (*labels)[item]) {
+        (*labels)[item] = kept;
+        is_lowered = true;
+      }
+    }
+    const std::vector<std::uint32_t> labels_before_jump = *labels;
+    for (std::uint32_t item = 0; item < item_count; ++item) {
+      const std::uint32_t jumped = labels_before_jump[labels_before_jump[item]];
+      if (jumped != labels_before_jump[item]) {
+        (*labels)[item] = jumped;
+        is_lowered = true;
+      }
+    }
+    if (!is_lowered) {
+      return pass_count;
+    }
+    if (pass_count > std::size_t{item_count} * 4) {
+      return pass_count;
+    }
+  }
+}
+
+// Eight items joined 0-6, 1-7, 2-5, 3-4, 3-7, 4-5, 5-6: one set, so every label ends 0. When two faces of one cell
+// store at once and the larger value lands last, a label rises and the passes take 11 (the limit is n + 2 = 10); with
+// an atomic minimum they take 7, in either order of the threads. This is the schedule that the replay of the steps,
+// which runs the threads one after another, cannot reach.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(AirPocketSteps, LabelPassesOfEightItems_SettleWithinTheLimitWithAnAtomicMinimum) {
+  const std::vector<std::pair<std::uint32_t, std::uint32_t>> pairs =
+      {{0, 6}, {1, 7}, {2, 5}, {3, 4}, {3, 7}, {4, 5}, {5, 6}};
+  constexpr std::uint32_t kItemCount = 8;
+  const std::vector<std::uint32_t> expected_labels(kItemCount, 0U);
+  for (const grid::LaunchOrder order : grid::kLaunchOrders) {
+    std::vector<std::uint32_t> labels;
+    const std::size_t passes = ComputePassCountOfPairs(pairs, kItemCount, PairStore::kMinimum, order, &labels);
+    EXPECT_LE(passes, std::size_t{kItemCount} + 2);
+    EXPECT_EQ(passes, 7U);
+    EXPECT_EQ(labels, expected_labels);
+  }
+  std::vector<std::uint32_t> labels;
+  const std::size_t passes_of_larger_last =
+      ComputePassCountOfPairs(pairs, kItemCount, PairStore::kLargest, grid::LaunchOrder::kForward, &labels);
+  EXPECT_GT(passes_of_larger_last, std::size_t{kItemCount} + 2);
+  EXPECT_EQ(labels, expected_labels);
+}
+
+// The openings that fail: two face pieces of kind kOutsidePiece (a grid piece, which the call does not take) in the
+// tables of a copy. In every thread order the smallest face place gives the key, FindOpeningFailureIfKeyMatches
+// rebuilds its failure (kBadInput at that piece) and the other piece's failure is not written; no label is lowered.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(AirPocketSteps, OutsidePieces_ReportTheSmallestFacePlaceInEveryThreadOrder) {
+  const std::unique_ptr<AirScene> scene = BuildAirScene();
+  ASSERT_NE(scene, nullptr);
+  WriteGeometry(*scene, {{.x_low = 2, .x_high = 4, .y_low = 2, .y_high = 4, .z_low = 2, .z_high = 4}});
+  AirPocketCall call = BuildAirPocketCall(*scene);
+  std::vector<grid::FacePieceKind> kinds(
+      call.tables.face_piece_kinds,
+      call.tables.face_piece_kinds + call.face_place_count
+  );
+  std::vector<std::uint32_t> broken_places;
+  for (std::uint32_t place = 0; place < call.face_place_count && broken_places.size() < 2; ++place) {
+    if (kinds[place] == grid::FacePieceKind::kBetweenCells && place > call.face_place_count / 2) {
+      broken_places.push_back(place);
+    }
+  }
+  ASSERT_EQ(broken_places.size(), 2U);
+  for (const std::uint32_t place : broken_places) {
+    kinds[place] = grid::FacePieceKind::kOutsidePiece;
+  }
+  call.tables.face_piece_kinds = kinds.data();
+  for (const grid::LaunchOrder order : grid::kLaunchOrders) {
+    for (const std::size_t thread_count : {std::size_t{0}, kSmallThreadCount}) {
+      std::vector<std::uint32_t> labels(call.cell_place_count, kUnwritten);
+      std::uint64_t first_key = kNoFailureKey;
+      bool is_lowered = false;
+      grid::ApplyEveryThreadOfLaunch(
+          call.face_place_count,
+          {.order = order, .thread_count = thread_count},
+          [&](std::size_t item) {
+            const auto face_place = static_cast<std::uint32_t>(item);
+            if (ApplyJoinedLabelsAt(call, face_place, labels.data(), &is_lowered) != PressureError::kNone) {
+              first_key = std::min(first_key, ComputeOpeningFailureKey(face_place));
+            }
+            return true;
+          }
+      );
+      EXPECT_FALSE(is_lowered);
+      EXPECT_EQ(first_key, ComputeOpeningFailureKey(broken_places[0]));
+      const PressureFailure failure = FindOpeningFailureIfKeyMatches(call, broken_places[0], first_key);
+      EXPECT_EQ(failure.error, PressureError::kBadInput);
+      EXPECT_EQ(failure.face_piece_index.value, broken_places[0]);
+      EXPECT_EQ(FindOpeningFailureIfKeyMatches(call, broken_places[1], first_key).error, PressureError::kNone);
+    }
+  }
+}
+
+// What a sum in another order gives: the cells of every pocket (and of every overlap of a pocket with the pocket of
+// the step before) added in descending place instead of the steps' ascending place. The pockets are summed by the
+// partials of their cell blocks in ascending block, as the steps do.
+struct OrderSensitivity {
+  bool has_pocket_volume =
+      false;  // Some pocket's volume has other bits when the cells of a block add in descending place.
+  bool has_overlap_entry = false;  // Some overlap entry has other bits when its cells add in descending place.
+};
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): two sums of each kind over the cells, one loop each.
+OrderSensitivity ComputeOrderSensitivity(const AirCase& air_case) {
+  OrderSensitivity sensitivity;
+  const std::unique_ptr<AirScene> scene = BuildAirCaseScene(air_case);
+  EXPECT_NE(scene, nullptr);
+  if (scene == nullptr) {
+    return sensitivity;
+  }
+  const std::size_t cell_place_count =
+      std::size_t{scene->test_grid.grid.counts().cell_blocks} * grid::kCellPlacesPerBlock;
+  std::optional<std::expected<AirPockets, PressureFailure>> committed;
+  std::vector<std::uint32_t> previous_pocket_of_cell;
+  for (std::size_t step = 0; step < air_case.steps.size(); ++step) {
+    ApplyStep(*scene, air_case.steps[step]);
+    const AirPockets* committed_pockets = committed.has_value() && committed->has_value() ? &**committed : nullptr;
+    const std::expected<AirPockets, PressureFailure> result =
+        FindInScene(*scene, ToCopiesOfStep(*scene, step), committed_pockets);
+    if (!result.has_value()) {
+      break;
+    }
+    const std::expected<std::vector<std::uint32_t>, PressureFailure> pocket_of_cell =
+        ReadPocketOfCells(*result->pocket_of_cell, cell_place_count);
+    EXPECT_TRUE(pocket_of_cell.has_value());
+    if (!pocket_of_cell.has_value()) {
+      break;
+    }
+    const auto* cells = scene->snapshot_arrays.stored->cells.data();
+    std::vector<std::map<std::uint32_t, double>> partials_of_pocket(result->pockets.size());
+    std::map<std::uint64_t, std::pair<double, double>> sums_of_overlap;  // Ascending and descending place.
+    for (std::size_t place = cell_place_count; place-- > 0;) {
+      const std::uint32_t pocket = (*pocket_of_cell)[place];
+      if (pocket != kNoAirLabel) {
+        partials_of_pocket[pocket][ToBlockOfCellPlace(static_cast<std::uint32_t>(place))] += cells[place].air_volume;
+      }
+    }
+    for (std::size_t pocket = 0; pocket < partials_of_pocket.size(); ++pocket) {
+      std::vector<double> partials;
+      for (const auto& [block, partial] : partials_of_pocket[pocket]) {
+        partials.push_back(partial);
+      }
+      const double other_order_volume = math::TreeSum(partials.data(), partials.size());
+      if (std::bit_cast<std::uint64_t>(other_order_volume)
+          != std::bit_cast<std::uint64_t>(result->pockets[pocket].air_volume)) {
+        sensitivity.has_pocket_volume = true;
+      }
+    }
+    if (step > 0) {
+      for (std::size_t place = 0; place < cell_place_count; ++place) {
+        const std::uint32_t old_pocket = previous_pocket_of_cell[place];
+        const std::uint32_t new_pocket = (*pocket_of_cell)[place];
+        if (old_pocket != kNoAirLabel && new_pocket != kNoAirLabel) {
+          sums_of_overlap[(std::uint64_t{old_pocket} << 32U) | new_pocket].first += cells[place].air_volume;
+        }
+      }
+      for (std::size_t place = cell_place_count; place-- > 0;) {
+        const std::uint32_t old_pocket = previous_pocket_of_cell[place];
+        const std::uint32_t new_pocket = (*pocket_of_cell)[place];
+        if (old_pocket != kNoAirLabel && new_pocket != kNoAirLabel) {
+          sums_of_overlap[(std::uint64_t{old_pocket} << 32U) | new_pocket].second += cells[place].air_volume;
+        }
+      }
+      for (const auto& [key, sums] : sums_of_overlap) {
+        if (std::bit_cast<std::uint64_t>(sums.first) != std::bit_cast<std::uint64_t>(sums.second)) {
+          sensitivity.has_overlap_entry = true;
+        }
+      }
+    }
+    previous_pocket_of_cell = *pocket_of_cell;
+    committed = result;
+  }
+  return sensitivity;
+}
+
+// The scenes can tell a sum in the order of the steps from a sum in another order: some case has a pocket volume and
+// some case an overlap entry whose bits change with the order of the cells. A GPU half that adds partials or entries
+// with atomicAdd (any arrival order) would then differ from the CPU in OnGpu_MatchesCpu.
+TEST(AirPocketSteps, UnequalVolumes_ChangeTheBitsWithTheOrderOfTheSum) {
+  bool has_pocket_volume = false;
+  bool has_overlap_entry = false;
+  for (const AirCase& air_case : BuildAirCases()) {
+    const OrderSensitivity sensitivity = ComputeOrderSensitivity(air_case);
+    has_pocket_volume = has_pocket_volume || sensitivity.has_pocket_volume;
+    has_overlap_entry = has_overlap_entry || sensitivity.has_overlap_entry;
+  }
+  EXPECT_TRUE(has_pocket_volume);
+  EXPECT_TRUE(has_overlap_entry);
 }
 
 }  // namespace

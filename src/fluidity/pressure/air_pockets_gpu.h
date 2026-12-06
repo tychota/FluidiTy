@@ -7,8 +7,11 @@
 //   pocket, position of a sorted list or entry. A label pass is two launches (the face pieces lower the labels of the
 //   air cells they join, then the cells jump) and a device flag, a field of the call's state, that any thread sets to
 //   1 when it lowered a label; the CPU half reads the flag after each pass and stops on the first pass that left it at
-//   0. Labels are only ever lowered, so a thread that reads a label another thread has just lowered costs one more pass
-//   and never a wrong label: the labels at the end are the smallest cell place of each pocket whatever the schedule.
+//   0. The pair launch stores a label with an atomic minimum, so a label only falls, even inside one launch, and a
+//   thread that reads a label another thread has just lowered costs one more pass and never a wrong label: after pass k
+//   every label is at most the smallest start label within k joined pairs, so a grid of n cell places settles in n
+//   passes and the pass that sees no change is the next. The labels at the end are the smallest cell place of each
+//   pocket whatever the schedule.
 //   The stable orders and the prefix sums between the launches belong to base (BuildStableOrder,
 //   ComputeExclusivePrefixSum); the CPU half calls them on the GPU arrays. Each thread writes only the entries of its
 //   own item, except the class rank and the smallest size level of a pocket, which many threads raise or lower with an

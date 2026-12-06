@@ -61,7 +61,10 @@ StepResult ReadStepResult(
   if (pockets.has_value()) {
     step_result.pocket_of_cell = *pockets;
   }
-  step_result.pockets.assign(result->pockets.begin(), result->pockets.end());
+  step_result.pockets.reserve(result->pockets.size());
+  for (const AirPocket& pocket : result->pockets) {
+    step_result.pockets.push_back(pocket);
+  }
   step_result.history = result->history;
   step_result.step_limit = result->step_limit;
   return step_result;
@@ -90,7 +93,11 @@ void CheckSameResults(const std::string& where, const StepResult& cpu, const Ste
 
 // The words of a result, for the digest: the cells, the pockets and the history.
 std::vector<std::uint64_t> ToResultWords(const StepResult& result) {
-  std::vector<std::uint64_t> words(result.pocket_of_cell.begin(), result.pocket_of_cell.end());
+  std::vector<std::uint64_t> words;
+  words.reserve(result.pocket_of_cell.size());
+  for (const std::uint32_t pocket_of_cell : result.pocket_of_cell) {
+    words.push_back(pocket_of_cell);
+  }
   for (const AirPocket& pocket : result.pockets) {
     for (const std::uint64_t word : ToFieldWords(pocket)) {
       words.push_back(word);

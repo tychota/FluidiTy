@@ -15,9 +15,9 @@
 //   runs it in one thread.
 //   A failing item returns its failure key (ToPressureFailureKey of the pass, the item's place, detail 0 of 1), so a
 //   GPU half can keep the smallest; the failure itself is built by the FindXFailureIfKeyMatches function of the pass.
-//   Example: three cells of one pocket at the places 7, 9 and 70 hold the volumes 1e16, 1 and -1e16 m3. Cells 7 and 9
-//   are in block 0 and cell 70 in block 1, so the partials are 1e16 and -1e16 and the total is 0.0; one running sum
-//   over the three values would give 1.0.
+//   Example: four cells of one pocket at the places 7, 9, 70 and 71 hold the volumes 1e16, 1, -1e16 and 1 m3. Cells 7
+//   and 9 are in block 0 and cells 70 and 71 in block 1, so the partials are 1e16 (1e16 + 1 rounds to 1e16) and -1e16
+//   and the total is 0.0; one running sum over the four values in ascending place gives 1.0.
 //
 // Words:
 //   air cell        an active cell with air_volume above 0, whatever holds its centre, that holds no tracked gas
@@ -39,8 +39,9 @@
 //          StepLimit, ApplyPressures, FindStepTooLongFailure
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite, math::Pow (base/scalar_math.h), math::TreeSum
 //          (base/tree_sum.h), GridTables, ComputeCellWidth, ToSizeLevel, FindCellLow, FindCellHigh
-//          (grid/grid_tables.h), the id types (grid/grid_ids.h), CellGeometry, FacePieceGeometry, CellContent
-//          (pressure/geometry_types.h), ApplySmallestLabel, ApplyPointerJump (pressure/label_propagation.h),
+//          (grid/grid_tables.h), the id types (grid/grid_ids.h), CellGeometry, FacePieceGeometry
+//          (pressure/geometry_types.h), ApplySmallestLabel, PlainLabelLowering, ApplyPointerJump
+//          (pressure/label_propagation.h),
 //          ComputeAirPocketPressure, ComputeGasAmount, ComputeEquivalentRadius, ComputeAirPocketStepLimit
 //          (pressure/air_pocket_math.h), PressureError, PressureFailure (pressure/pressure_error.h),
 //          ToPressureFailureKey, kNoFailureKey (pressure/pressure_status_record.h)
@@ -246,13 +247,20 @@ FLUIDITY_CPU_AND_GPU inline PressureFailure ToOpeningFailure(PressureError error
 }
 
 // Step 7, one face piece: when it joins two air cells, lowers the labels of both to the smaller of the two
-// (ApplySmallestLabel each way). Sets *has_lowered to true when a label changed and leaves it as it was otherwise.
-// Returns the error of the opening, kNone when it has none; then no label is touched.
-// Requires: labels, face_place and the cells of the piece are within the arrays. Another thread may lower a label at
-// the
-//   same moment: a label is only ever lowered, so a stale read costs a later pass, never a wrong label.
-FLUIDITY_CPU_AND_GPU inline PressureError
-ApplyJoinedLabelsAt(const AirPocketCall& call, std::uint32_t face_place, std::uint32_t* labels, bool* has_lowered) {
+// (ApplySmallestLabel each way) through `lower_label`, which stores a label (label_propagation.h). Sets *has_lowered to
+// true when a label changed and leaves it as it was otherwise. Returns the error of the opening, kNone when it has
+// none; then no label is touched.
+// Requires: labels, face_place and the cells of the piece are within the arrays. Threads that run at once pass a
+//   `lower_label` that is an atomic minimum on the same array, so that a label only falls, even when two faces of one
+//   cell store at the same time; then a stale read costs a later pass, never a wrong or a rising label.
+template <typename LowerLabel>
+FLUIDITY_CPU_AND_GPU inline PressureError ApplyJoinedLabelsAt(
+    const AirPocketCall& call,
+    std::uint32_t face_place,
+    const std::uint32_t* labels,
+    LowerLabel lower_label,
+    bool* has_lowered
+) {
   const AirOpening opening = ComputeAirOpeningOfFacePiece(call, face_place);
   if (opening.error != PressureError::kNone) {
     return opening.error;
@@ -261,12 +269,18 @@ ApplyJoinedLabelsAt(const AirPocketCall& call, std::uint32_t face_place, std::ui
     return PressureError::kNone;
   }
   // Both calls run whatever the first returns: `||` would skip the second when the first changed a label.
-  const bool is_first_lowered = ApplySmallestLabel(labels, opening.air_cell, &opening.other_air_cell, 1);
-  const bool is_second_lowered = ApplySmallestLabel(labels, opening.other_air_cell, &opening.air_cell, 1);
+  const bool is_first_lowered = ApplySmallestLabel(labels, opening.air_cell, &opening.other_air_cell, 1, lower_label);
+  const bool is_second_lowered = ApplySmallestLabel(labels, opening.other_air_cell, &opening.air_cell, 1, lower_label);
   if (is_first_lowered || is_second_lowered) {
     *has_lowered = true;
   }
   return PressureError::kNone;
+}
+
+// ApplyJoinedLabelsAt for one thread at a time (the CPU half): the store is PlainLabelLowering on `labels`.
+FLUIDITY_CPU_AND_GPU inline PressureError
+ApplyJoinedLabelsAt(const AirPocketCall& call, std::uint32_t face_place, std::uint32_t* labels, bool* has_lowered) {
+  return ApplyJoinedLabelsAt(call, face_place, labels, PlainLabelLowering{.labels = labels}, has_lowered);
 }
 
 // Step 7, one cell: pointer jumping for an air cell (ApplyPointerJump). Returns true when the label changed. A cell in

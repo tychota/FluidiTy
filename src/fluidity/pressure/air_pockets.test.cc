@@ -906,6 +906,52 @@ TEST(FindAirPockets, OverlapWithShrunkenCells_UsesTheNewAirVolumeOfSharedCells) 
   EXPECT_NEAR(first_part.pressure, expected_first_pressure, 1e-9 * expected_first_pressure);
 }
 
+TEST(FindAirPockets, LargestOverlapIntoUnresolvedPocket_LeavesTheBlobIdToTheResolvedReceiver) {
+  // min_radius_in_cells is 1 (a pocket of 3 cell volumes has the radius 0.9 widths: not resolved; one of 8 has 1.24).
+  // Last step: a tracked bubble of 8 cells, x 1..4, y 1..2, z = 1, blob_id 1. This step a layer at x = 3 and the cell
+  // (2, 2, 1) are liquid, so the bubble becomes
+  //   U: the cells (1, 1, 1), (1, 2, 1), (2, 1, 1): 3 cell volumes, not resolved, overlap 3 with the old bubble;
+  //   R: the cells (4, 1, 1), (4, 2, 1) of the old bubble, overlap 2, and 60 new cells (x 4..6, y 1..5, z 2..5):
+  //      62 cell volumes, resolved.
+  // U has the largest overlap but is not resolved, so it cannot take the blob_id: R, whose overlap is smaller and whose
+  // total volume is larger because it grew into new cells, keeps blob_id 1 (the next id stays 2). The gas of 8 cell
+  // volumes goes 3 / 5 to history.too_small and 2 / 5 to R: its rest volume is 3.2 cell volumes.
+  const std::unique_ptr<AirScene> scene = BuildAirScene();
+  ASSERT_NE(scene, nullptr);
+  scene->settings.min_radius_in_cells = 1.0;
+  WriteGeometry(*scene, {{.x_low = 1, .x_high = 4, .y_low = 1, .y_high = 2, .z_low = 1, .z_high = 1}});
+  const std::expected<AirPockets, PressureFailure> before = FindInScene(*scene, scene->first_copies);
+  ASSERT_TRUE(before.has_value());
+  ASSERT_EQ(before->pockets.size(), 1U);
+  ASSERT_EQ(before->pockets[0].blob_id, 1U);
+  WriteGeometry(
+      *scene,
+      {
+          {.x_low = 1, .x_high = 1, .y_low = 1, .y_high = 2, .z_low = 1, .z_high = 1},
+          {.x_low = 2, .x_high = 2, .y_low = 1, .y_high = 1, .z_low = 1, .z_high = 1},
+          {.x_low = 4, .x_high = 4, .y_low = 1, .y_high = 2, .z_low = 1, .z_high = 1},
+          {.x_low = 4, .x_high = 6, .y_low = 1, .y_high = 5, .z_low = 2, .z_high = 5},
+      }
+  );
+
+  const std::expected<AirPockets, PressureFailure> after = FindInScene(*scene, scene->second_copies, &*before);
+
+  ASSERT_TRUE(after.has_value());
+  ASSERT_EQ(after->pockets.size(), 2U);
+  const AirPocket& unresolved_part = after->pockets[0];
+  const AirPocket& resolved_part = after->pockets[1];
+  ASSERT_FALSE(unresolved_part.is_resolved);
+  ASSERT_TRUE(resolved_part.is_resolved);
+  EXPECT_NEAR(unresolved_part.air_volume, 3 * kAirCellVolume, kTolerance * 3 * kAirCellVolume);
+  EXPECT_NEAR(resolved_part.air_volume, 62 * kAirCellVolume, kTolerance * 62 * kAirCellVolume);
+  EXPECT_EQ(unresolved_part.blob_id, 0U);
+  EXPECT_EQ(resolved_part.blob_id, 1U);
+  EXPECT_EQ(after->history.next_blob_id, 2U);
+  EXPECT_NEAR(resolved_part.rest_volume, 3.2 * kAirCellVolume, 1e-9 * 3.2 * kAirCellVolume);
+  const double gas_amount = ComputeGasAmount(8 * kAirCellVolume, kAirAtmosphere, kAirHeatRatio);
+  EXPECT_NEAR(after->history.too_small, 0.6 * gas_amount, 1e-9 * gas_amount);
+}
+
 TEST(FindAirPockets, StepLimitOfCompressedPocket_UsesItsCurrentPressure) {
   // The split of 150 cells into 75 and 50 compresses each part to 1.2^1.4 atmospheres. The limit of the part of 50
   // cells, of radius cbrt(3 x 50 v / 4 pi), is 2.44e-3 s at that pressure and 2.77e-3 s at the atmosphere; a step

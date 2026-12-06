@@ -8,6 +8,11 @@
 //   item's own index. Taking the smallest label among the joined neighbours carries a small index one item at a time
 //   across a set; pointer jumping (an item takes the label of the item its label names) carries it across many items
 //   in one step. Both steps only lower a label, and a label is always the index of a member of the item's own set.
+//   Threads that run at once must store a label with an atomic minimum, so that a lower label is never overwritten by
+//   a higher one that another thread computed from an older read: a plain store can let the higher label land last,
+//   and then a label rises within a pass and the number of passes is no longer bounded by the number of items. The
+//   store is a parameter of ApplySmallestLabel for that reason (PlainLabelLowering for one thread at a time,
+//   atomicMin on the device).
 //   When a pass over every item changes nothing, no two joined items differ, so a set has one label, and that label
 //   is the index of a member that still holds its own index: the smallest member. The result does not depend on the
 //   order in which the items are visited, nor on whether threads see each other's writes early or late. Example: on
@@ -21,7 +26,7 @@
 //   label        the index of the member that stands for a set; the smallest index of the set once the passes end
 //   joined       two items that the caller decided belong to one set
 //   pointer jump an item takes the label of the item its label names
-// Owns:    ApplySmallestLabel, ApplyPointerJump
+// Owns:    ApplySmallestLabel, PlainLabelLowering, ApplyPointerJump
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h)
 // Used by: FindAirPockets (pressure/air_pockets_cpu.cc), its GPU half, and the blob search
 // Read:    docs/method-paper/fluidity-method.typ <sec-air-pockets>
@@ -35,21 +40,40 @@
 
 namespace fluidity::pressure {
 
-// Lowers the label of `item` to the smallest label among itself and the items joined to it. Returns true when the
+// The store of a label for one thread at a time: lowers labels[item] to `label` when `label` is smaller. Returns true
+// when it lowered. The device's twin is an atomic minimum (atomicMin returns the old label; lowered means old > label),
+// which is the store that threads running at once must use.
+struct PlainLabelLowering {
+  std::uint32_t* labels;
+
+  FLUIDITY_CPU_AND_GPU bool operator()(std::uint32_t item, std::uint32_t label) const {
+    if (label < labels[item]) {
+      labels[item] = label;
+      return true;
+    }
+    return false;
+  }
+};
+
+// Lowers the label of `item` to the smallest label among itself and the items joined to it, through `lower_label`
+// (called as lower_label(item, smallest_label), returns true when it lowered the stored label). Returns true when the
 // label changed.
 //
-// Method: reads labels[item] and labels[joined_items[i]] for i below joined_count, and writes labels[item] once, only
-//   when a joined label is smaller. A joined label that is larger or equal changes nothing.
+// Method: reads labels[item] and labels[joined_items[i]] for i below joined_count, and stores through `lower_label`
+//   once, only when a joined label is smaller than the label it read. A joined label that is larger or equal changes
+//   nothing.
 // Example: labels {0, 5, 2}, item 1 joined to {0, 2}: labels[1] becomes 0 and the call returns true. Item 0 joined to
 //   {1} leaves labels[0] at 0 and returns false.
 // Requires: labels, item and every joined item are indexes of one array; joined_items may be null when joined_count is
-//   0. Another thread may lower a label at the same moment: a label is only ever lowered, so a stale read costs a
-//   later pass, never a wrong label.
+//   0. Threads that run at once pass a `lower_label` that is an atomic minimum; with it a label only ever falls, so a
+//   stale read costs a later pass, never a wrong label and never a rising label.
+template <typename LowerLabel>
 FLUIDITY_CPU_AND_GPU inline bool ApplySmallestLabel(
-    std::uint32_t* labels,
+    const std::uint32_t* labels,
     std::uint32_t item,
     const std::uint32_t* joined_items,
-    std::uint32_t joined_count
+    std::uint32_t joined_count,
+    LowerLabel lower_label
 ) {
   assert(labels != nullptr);
   assert(joined_items != nullptr || joined_count == 0);
@@ -66,8 +90,17 @@ FLUIDITY_CPU_AND_GPU inline bool ApplySmallestLabel(
   if (smallest_label == own_label) {
     return false;
   }
-  labels[item] = smallest_label;
-  return true;
+  return lower_label(item, smallest_label);
+}
+
+// ApplySmallestLabel for one thread at a time: the store is PlainLabelLowering on `labels`.
+FLUIDITY_CPU_AND_GPU inline bool ApplySmallestLabel(
+    std::uint32_t* labels,
+    std::uint32_t item,
+    const std::uint32_t* joined_items,
+    std::uint32_t joined_count
+) {
+  return ApplySmallestLabel(labels, item, joined_items, joined_count, PlainLabelLowering{.labels = labels});
 }
 
 // Gives `item` the label of the item its label names: labels[item] = labels[labels[item]]. Returns true when the

@@ -565,7 +565,8 @@ std::expected<PassResult, PressureFailure> ApplyPassesOnCpu(
 #if defined(FLUIDITY_HAS_GPU)
 // For this file only: the failure of a GPU call that did not end as kDone.
 PressureFailure ToGpuFailure(RunOnCallStatus status) {
-  return ToPressureFailure(ToBufferError(status), kAirPocketGpuStateBytes);
+  // A launch asks for no memory, so no bytes are asked.
+  return ToPressureFailure(ToBufferError(status), 0);
 }
 
 // For this file only: the failure of a buffer call, with `bytes` the bytes asked.
@@ -622,8 +623,9 @@ ReportFailureOfState(const AirPocketCall& call, const AirPocketWork& work, Buffe
 }
 
 // For this file only: the label passes of step 7 on the GPU. One pass is two launches and the device flag; the CPU
-// reads the flag and the status after each pass and stops at the first pass that lowered no label. More than n + 2
-// passes contradicts the steps, as on the CPU.
+// reads the flag and the status after each pass and stops at the first pass that lowered no label. The pair launch
+// stores with an atomic minimum, so the bound is the CPU's: after pass k every label is at most the smallest start
+// label within k joined pairs, and more than n + 2 passes contradicts the steps, as on the CPU.
 std::expected<void, PressureFailure>
 ApplyLabelPassesOnGpu(const AirPocketCall& call, const AirPocketWork& work, Buffer<AirPocketGpuState>& state) {
   if (const RunOnCallStatus started = ApplyStartLabelsOnGpu(call, work); started != RunOnCallStatus::kDone) {
