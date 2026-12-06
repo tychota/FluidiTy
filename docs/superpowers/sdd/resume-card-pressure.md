@@ -14,11 +14,9 @@ its last lines).
   rounds 1-2 Opus, 3 Sonnet, review 4's three Minors fixed by the coordinator. Plan approved by review.
 - EXECUTING (owner's go, 2026-12-04; overnight autonomy 2026-12-05). Tasks 0-30 complete on rebuild,
   617d8bb1..c2606729 (with fix commits), LOCAL, NOT PUSHED (push at the module end, Task 83, after a full gate).
-  Task 31 (GPU air pockets, c785a419) reviewed CHANGES_NEEDED 0/3/9; its fix 1 (task-31-fix1-brief.md, BASE
-  c2606729, plus P30-n1 and P30-n2 sent by message) was running at handover. First: `git log --oneline -3` in
-  FluidiTy-rebuild. If a commit "Lower the GPU pocket labels with one atomic minimum" exists, package
-  c2606729..that commit and dispatch a scoped Opus re-review (task-31-review.md's findings, P30-n1, P30-n2); else
-  check `git status` and re-dispatch a fresh Sonnet fixer from task-31-fix1-brief.md (add P30-n1/n2 from the ledger).
+  Task 31 (GPU air pockets, c785a419) fix 1 is 1363f33d; its scoped Opus re-review (task-31-rereview-brief.md) was
+  running at handover. If task-31-rereview.md exists, act on its verdict (APPROVED: mark Task 31 complete in the
+  ledger; else a fresh Sonnet fix 2); if not, re-dispatch that re-review from its brief.
   NEXT: Task 32 (no brief yet). Each task: Sonnet implementer, review (Opus for numerics, device, definition,
   integration), fix rounds by fresh Sonnet, scoped re-review. Pipeline: while a task is under review the next
   implementer runs; one gate at a time (only one implementer or fixer at once). Briefs: scratchpad
