@@ -12,9 +12,11 @@
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/pressure/air_pockets.h"
+#include "fluidity/pressure/block_sums.h"
 #include "fluidity/pressure/free_solid_guide_math.h"
 #include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/geometry_types.h"
+#include "fluidity/pressure/label_propagation.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
@@ -107,7 +109,8 @@ std::expected<void, PressureFailure> CheckGeometryIsOfThisTry(const GeometrySnap
 
 // For this file only: step 5. Checks that every array is bound to the grid's version and block count, that the buffers
 // were built for at least as many blocks as the grid has, and that the buffers' arrays hold every place they are
-// written at. The material boundaries are sorted by face piece, each below the face places of the grid.
+// written at, the blob arrays included. The material boundaries are sorted by face piece, each below the face places of
+// the grid.
 std::expected<void, PressureFailure>
 CheckArraysHoldTheGrid(const EquationInputs& inputs, const PressureBuffers& buffers) {
   const grid::StaggeredGrid& staggered_grid = *inputs.grid;
@@ -143,7 +146,11 @@ CheckArraysHoldTheGrid(const EquationInputs& inputs, const PressureBuffers& buff
   const bool do_arrays_hold_the_grid = arrays.cell_equations.size() >= cell_place_count
       && arrays.equation_of_cell.size() >= cell_place_count && arrays.first_equation_of_block.size() >= block_count
       && arrays.connections.size() >= face_place_count;
-  if (!do_arrays_hold_the_grid) {
+  const bool do_blob_arrays_hold_the_grid = arrays.blob_labels.size() >= cell_place_count
+      && arrays.blobs.size() >= cell_place_count && arrays.block_partials.size() >= cell_place_count
+      && arrays.first_partial_of_group.size() >= cell_place_count + 1 && arrays.group_totals.size() >= cell_place_count
+      && !arrays.solve_vectors.empty() && arrays.solve_vectors[0].size() >= cell_place_count;
+  if (!do_arrays_hold_the_grid || !do_blob_arrays_hold_the_grid) {
     return BuildFailure(PressureError::kBadInput, block_count_value);
   }
   std::uint64_t previous_face_place = 0;
@@ -331,6 +338,310 @@ ApplyPushPass(std::span<const FreeSolidPush> pushes, std::size_t free_solid_coun
   return {};
 }
 
+// For this file only: the partial layout and totals of per-group sums (design step 20). The groups are the blobs; the
+// value of each equation (by equation index) is added to its blob's partial of its cell block. The equations run in
+// ascending cell place, so each (blob, cell block) pair meets its cells in ascending place and the pairs of a blob meet
+// in ascending block. Layout: a blob's partials sit side by side in block_partials, first_partial_of_group[blob] says
+// where. blob_labels[blob] holds the last block seen for the blob while the layout is built (its labels are no longer
+// needed), and first_partial_of_group the counts, then the next free entry of block_partials for each blob. The total
+// of each blob is left in group_totals[blob]: math::TreeSum over its partials, never one running sum over its cells.
+// clang-tidy: the number of equations and the number of blobs are two counts, in that order.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+std::expected<void, PressureFailure> ApplyGroupTotalsOfBlobs(
+    PressureArrays& arrays,
+    std::uint32_t equation_count,
+    std::uint32_t blob_count,
+    const double* values
+) {
+  const auto cells_per_block = static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  const CellEquation* cell_equations = arrays.cell_equations.data();
+  std::uint32_t* last_block = arrays.blob_labels.data();
+  std::uint32_t* first_partial = arrays.first_partial_of_group.data();
+  double* partials = arrays.block_partials.data();
+  for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
+    last_block[blob] = kNoEquation;
+    first_partial[blob] = 0;
+  }
+  first_partial[blob_count] = 0;
+  for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
+    const std::uint32_t blob = cell_equations[equation].blob_index;
+    const std::uint32_t block = cell_equations[equation].cell_index.value / cells_per_block;
+    if (last_block[blob] != block) {
+      last_block[blob] = block;
+      ++first_partial[blob];
+    }
+  }
+  std::uint32_t partial_count = 0;
+  for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
+    const std::uint32_t blob_partial_count = first_partial[blob];
+    first_partial[blob] = partial_count;
+    partial_count += blob_partial_count;
+    last_block[blob] = kNoEquation;
+  }
+  first_partial[blob_count] = partial_count;
+  for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
+    const std::uint32_t blob = cell_equations[equation].blob_index;
+    const std::uint32_t block = cell_equations[equation].cell_index.value / cells_per_block;
+    if (last_block[blob] != block) {
+      last_block[blob] = block;
+      partials[first_partial[blob]] = 0.0;
+      ++first_partial[blob];
+    }
+    partials[first_partial[blob] - 1] += values[equation];
+  }
+  // Each first_partial entry is now the end of its blob's partials, which is where the next blob's start was: shift
+  // back.
+  for (std::uint32_t blob = blob_count; blob >= 1; --blob) {
+    first_partial[blob] = first_partial[blob - 1];
+  }
+  first_partial[0] = 0;
+  return ComputeGroupTotals(arrays.block_partials, arrays.first_partial_of_group, blob_count, arrays.group_totals);
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// For this file only: the label passes of the blobs. labels[equation] starts as the equation index; each pass lowers a
+// label over the connections between two equation cells and over the consecutive pushes of one free solid (the cells
+// that push one solid are one set), then by pointer jumping, until a pass changes nothing: the label of each equation
+// is then the smallest equation index of its blob, which is the smallest cell place, since the equations ascend with
+// the cells. A set of n equations is settled after n passes and the next pass sees no change; more than n + 2 passes
+// contradicts the steps (kInternalFault). Cost: a pass visits every connection, so this reference half of the CPU is
+// O(equations x connections) in the worst case, as the air pocket search.
+std::expected<void, PressureFailure> ApplyBlobLabelPasses(
+    std::uint32_t* labels,
+    std::uint32_t equation_count,
+    const CellConnection* connections,
+    std::uint32_t connection_count,
+    std::span<const FreeSolidPush> pushes
+) {
+  for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
+    labels[equation] = equation;
+  }
+  const std::uint64_t pass_limit = std::uint64_t{equation_count} + 2;
+  for (std::uint64_t pass = 0; pass < pass_limit; ++pass) {
+    bool is_changed = false;
+    for (std::uint32_t index = 0; index < connection_count; ++index) {
+      const std::uint32_t low = connections[index].equation_low;
+      const std::uint32_t high = connections[index].equation_high;
+      if (low == kNoEquation || high == kNoEquation) {
+        continue;
+      }
+      const bool is_low_lowered = ApplySmallestLabel(labels, low, &high, 1);
+      const bool is_high_lowered = ApplySmallestLabel(labels, high, &low, 1);
+      is_changed = is_changed || is_low_lowered || is_high_lowered;
+    }
+    for (std::size_t push = 1; push < pushes.size(); ++push) {
+      if (pushes[push].solid_index != pushes[push - 1].solid_index) {
+        continue;
+      }
+      const std::uint32_t previous_equation = pushes[push - 1].equation_index;
+      const std::uint32_t equation = pushes[push].equation_index;
+      const bool is_equation_lowered = ApplySmallestLabel(labels, equation, &previous_equation, 1);
+      const bool is_previous_lowered = ApplySmallestLabel(labels, previous_equation, &equation, 1);
+      is_changed = is_changed || is_equation_lowered || is_previous_lowered;
+    }
+    for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
+      is_changed = ApplyPointerJump(labels, equation) || is_changed;
+    }
+    if (!is_changed) {
+      return {};
+    }
+  }
+  return BuildFailure(PressureError::kInternalFault, static_cast<double>(pass_limit));
+}
+
+// For this file only: numbers the blobs in ascending first cell and writes the blob_index of each equation. An equation
+// whose label is its own index starts a blob; every other equation takes the blob of its label, which is a lower
+// equation and so is numbered already. Starts each blob as a sealed blob with no volume, to be raised by the class and
+// total passes. Returns the number of blobs.
+std::expected<std::uint32_t, PressureFailure> ApplyBlobNumbering(PressureArrays& arrays, std::uint32_t equation_count) {
+  const std::uint32_t* labels = arrays.blob_labels.data();
+  CellEquation* cell_equations = arrays.cell_equations.data();
+  std::uint32_t blob_count = 0;
+  for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
+    const std::uint32_t label = labels[equation];
+    if (label > equation) {
+      return std::unexpected(ToEquationItemFailure(
+          PressureError::kInternalFault,
+          static_cast<double>(label),
+          cell_equations[equation].cell_index.value
+      ));
+    }
+    if (label == equation) {
+      arrays.blobs.data()[blob_count] = PressureBlob{.first_cell_index = cell_equations[equation].cell_index};
+      cell_equations[equation].blob_index = blob_count;
+      ++blob_count;
+    } else {
+      cell_equations[equation].blob_index = cell_equations[label].blob_index;
+    }
+  }
+  return blob_count;
+}
+
+// For this file only: the class of each blob. A blob takes the strongest class its parts offer: kHasReferencePressure
+// when one of its connections has an air end, kCanBeSqueezed when one of its cells has a squeeze allowance above 0,
+// else it stays kSealed.
+// clang-tidy: the number of equations and the number of connections are two counts, in that order.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+void ApplyBlobClasses(PressureArrays& arrays, std::uint32_t equation_count, std::uint32_t connection_count) {
+  const CellEquation* cell_equations = arrays.cell_equations.data();
+  PressureBlob* blobs = arrays.blobs.data();
+  for (std::uint32_t index = 0; index < connection_count; ++index) {
+    const CellConnection& connection = arrays.connections.data()[index];
+    const bool is_low_air = connection.equation_low == kNoEquation;
+    const bool is_high_air = connection.equation_high == kNoEquation;
+    if (!is_low_air && !is_high_air) {
+      continue;
+    }
+    const std::uint32_t equation = is_low_air ? connection.equation_high : connection.equation_low;
+    PressureBlob& blob = blobs[cell_equations[equation].blob_index];
+    blob.blob_class = ComputeStrongerBlobClass(blob.blob_class, BlobClass::kHasReferencePressure);
+  }
+  for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
+    if (cell_equations[equation].squeeze_allowance > 0.0) {
+      PressureBlob& blob = blobs[cell_equations[equation].blob_index];
+      blob.blob_class = ComputeStrongerBlobClass(blob.blob_class, BlobClass::kCanBeSqueezed);
+    }
+  }
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// For this file only: the filled volume of each blob, the per-group sum of its cells' filled volumes. The sums use the
+// first solve vector as the value of each equation.
+std::expected<void, PressureFailure>
+ApplyBlobFilledVolumes(PressureArrays& arrays, std::uint32_t equation_count, std::uint32_t blob_count) {
+  double* values = arrays.solve_vectors[0].data();
+  for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
+    values[equation] = arrays.cell_equations.data()[equation].filled_volume;
+  }
+  if (const std::expected<void, PressureFailure> summed =
+          ApplyGroupTotalsOfBlobs(arrays, equation_count, blob_count, values);
+      !summed.has_value()) {
+    return summed;
+  }
+  for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
+    arrays.blobs.data()[blob].filled_volume = arrays.group_totals.data()[blob];
+  }
+  return {};
+}
+
+// For this file only: the incompatible volume rate of each kSealed blob, and its check. The right-hand side of each
+// equation is built in one pass over the connections (ComputeStartOfRightHandSide, then each connection's terms in
+// ascending face_piece_index: the bits of ComputeRightHandSideOfRow); one that is not finite in a kSealed blob fails
+// kNotFinite at its cell (the lowest first). The rate of a kSealed blob is then the per-group sum of its cells'
+// right-hand sides, 0 for the other classes. Then each kSealed blob is checked in ascending first cell
+// (ComputeSealedBlobError): a rate that is not finite fails kNotFinite, a rate above the limit fails
+// kSealedBlobVolumeMismatch when `is_mismatch_checked`. Both failures name the blob (ToBlobItemFailure).
+// clang-tidy: the numbers of equations, connections and blobs are three counts, in that order.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+std::expected<void, PressureFailure> ApplyBlobRates(
+    PressureArrays& arrays,
+    std::uint32_t equation_count,
+    std::uint32_t connection_count,
+    std::uint32_t blob_count,
+    bool is_mismatch_checked,
+    double max_volume_error_rate
+) {
+  double* right_hand_sides = arrays.solve_vectors[0].data();
+  for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
+    right_hand_sides[equation] = ComputeStartOfRightHandSide(arrays.cell_equations.data()[equation]);
+  }
+  for (std::uint32_t index = 0; index < connection_count; ++index) {
+    ApplyConnectionToRightHandSides(arrays.connections.data()[index], right_hand_sides);
+  }
+  PressureBlob* blobs = arrays.blobs.data();
+  for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
+    const CellEquation& cell = arrays.cell_equations.data()[equation];
+    const bool is_sealed = blobs[cell.blob_index].blob_class == BlobClass::kSealed;
+    if (is_sealed && !math::IsFinite(right_hand_sides[equation])) {
+      return std::unexpected(
+          ToEquationItemFailure(PressureError::kNotFinite, right_hand_sides[equation], cell.cell_index.value)
+      );
+    }
+    if (!is_sealed) {
+      right_hand_sides[equation] = 0.0;
+    }
+  }
+  if (const std::expected<void, PressureFailure> summed =
+          ApplyGroupTotalsOfBlobs(arrays, equation_count, blob_count, right_hand_sides);
+      !summed.has_value()) {
+    return summed;
+  }
+  for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
+    const bool is_sealed = blobs[blob].blob_class == BlobClass::kSealed;
+    blobs[blob].incompatible_volume_rate = is_sealed ? arrays.group_totals.data()[blob] : 0.0;
+  }
+  for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
+    if (blobs[blob].blob_class != BlobClass::kSealed) {
+      continue;
+    }
+    const PressureError error = ComputeSealedBlobError(blobs[blob], max_volume_error_rate);
+    const bool is_failure = error == PressureError::kNotFinite
+        || (error == PressureError::kSealedBlobVolumeMismatch && is_mismatch_checked);
+    if (is_failure) {
+      return std::unexpected(ToBlobItemFailure(
+          error,
+          blobs[blob].incompatible_volume_rate,
+          max_volume_error_rate * blobs[blob].filled_volume,
+          blobs[blob].first_cell_index.value
+      ));
+    }
+  }
+  return {};
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// For this file only: step 16, the blobs of the build (labels, numbering, classes, filled volumes, rates and the sealed
+// check of the build). Returns the number of blobs.
+std::expected<std::uint32_t, PressureFailure> BuildBlobsOfEquations(
+    PressureArrays& arrays,
+    std::uint32_t equation_count,
+    std::uint32_t connection_count,
+    std::span<const FreeSolidPush> pushes,
+    SealedBlobCheck sealed_blob_check,
+    double max_volume_error_rate
+) {
+  if (const std::expected<void, PressureFailure> labelled = ApplyBlobLabelPasses(
+          arrays.blob_labels.data(),
+          equation_count,
+          arrays.connections.data(),
+          connection_count,
+          pushes
+      );
+      !labelled.has_value()) {
+    return std::unexpected(labelled.error());
+  }
+  const std::expected<std::uint32_t, PressureFailure> blob_count = ApplyBlobNumbering(arrays, equation_count);
+  if (!blob_count.has_value()) {
+    return blob_count;
+  }
+  ApplyBlobClasses(arrays, equation_count, connection_count);
+  if (const std::expected<void, PressureFailure> filled = ApplyBlobFilledVolumes(arrays, equation_count, *blob_count);
+      !filled.has_value()) {
+    return std::unexpected(filled.error());
+  }
+  const bool is_mismatch_checked = sealed_blob_check == SealedBlobCheck::kWhenBuilt;
+  if (const std::expected<void, PressureFailure> rated = ApplyBlobRates(
+          arrays,
+          equation_count,
+          connection_count,
+          *blob_count,
+          is_mismatch_checked,
+          max_volume_error_rate
+      );
+      !rated.has_value()) {
+    return std::unexpected(rated.error());
+  }
+  return *blob_count;
+}
+
+// For this file only: whether `equations` is the build its buffers hold now: a build number that is not 0 and that the
+// buffers' record still shows.
+bool ComputeAreEquationsCurrent(const PressureEquations& equations) {
+  const EquationArrays* record = equations.arrays;
+  return record != nullptr && record->build_number_in_buffers != nullptr && equations.build_number != 0
+      && *record->build_number_in_buffers == equations.build_number;
+}
+
 // For this file only: the pressure of each air pocket above the atmosphere, in pocket order, for the steps (which take
 // plain arrays). Empty without pockets.
 std::vector<double> ToPocketPressures(const AirPockets* air_pockets) {
@@ -456,10 +767,23 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
   record.guided_inverse_masses = arrays.guided_inverse_masses.data();
   record.free_solid_push_sums = arrays.free_solid_push_sums.data();
   record.free_solid_count = static_cast<std::uint32_t>(inputs.free_solids.size());
+  record.cell_block_count = staggered_grid.counts().cell_blocks;
+  record.build_number_in_buffers = &arrays.equations_build_number;
+  const std::expected<std::uint32_t, PressureFailure> blob_count = BuildBlobsOfEquations(
+      arrays,
+      *equation_count,
+      *connection_count,
+      inputs.free_solid_pushes,
+      inputs.sealed_blob_check,
+      inputs.max_volume_error_rate
+  );
+  if (!blob_count.has_value()) {
+    return std::unexpected(blob_count.error());
+  }
   ++record.builds_finished;
   arrays.equations_build_number = record.builds_finished;
   return PressureEquations{
-      .blobs = {},
+      .blobs = std::span<const PressureBlob>(arrays.blobs.data(), *blob_count),
       .equation_count = *equation_count,
       .connection_count = *connection_count,
       .step_duration = inputs.geometry.step_duration,
@@ -473,6 +797,102 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
       .blocking_material_face_count = 0,
       .sealed_gas_blob_count = 0,
   };
+}
+
+// clang-tidy: the design's signature takes the equations by non-const reference: the call refreshes the blobs they view
+// and invalidates them on failure, though the span itself is not reseated.
+std::expected<void, PressureFailure> ApplyAddedVolumeRate(
+    const grid::CellValues<double>& added_volume_rate,
+    // NOLINTNEXTLINE(misc-const-correctness)
+    PressureEquations& equations,
+    PressureBuffers& buffers
+) {
+  PressureArrays& arrays = ToPressureArrays(buffers);
+  // Equations that are not the buffers' current build fail without touching the current build's number.
+  if (equations.arrays != &arrays.equation_arrays || !ComputeAreEquationsCurrent(equations)) {
+    return BuildFailure(PressureError::kWrongStageOrder, static_cast<double>(equations.build_number));
+  }
+  // Every later failure leaves the equations unusable, as a failed build does.
+  const auto fail = [&arrays](const PressureFailure& failure) {
+    arrays.equations_build_number = 0;
+    return std::unexpected(failure);
+  };
+  const EquationArrays& record = arrays.equation_arrays;
+  const bool is_bound = added_volume_rate.grid_version().value == equations.grid_version.value
+      && added_volume_rate.block_count() == record.cell_block_count;
+  if (!is_bound) {
+    return fail(
+        PressureFailure{
+            .error = PressureError::kWrongGridVersion,
+            .magnitude = static_cast<double>(added_volume_rate.block_count()),
+        }
+    );
+  }
+  if (added_volume_rate.run_on() != RunOn::kCpu || buffers.run_on() != RunOn::kCpu) {
+    return fail(PressureFailure{.error = PressureError::kRunOnCallFailed});
+  }
+  const std::uint32_t equation_count = record.equation_count;
+  for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
+    const std::uint32_t cell_place = arrays.cell_equations.data()[equation].cell_index.value;
+    const double rate = added_volume_rate.data()[cell_place];
+    if (!math::IsFinite(rate)) {
+      return fail(ToEquationItemFailure(PressureError::kBadInput, rate, cell_place));
+    }
+  }
+  for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
+    CellEquation& cell = arrays.cell_equations.data()[equation];
+    cell.added_volume_rate = added_volume_rate.data()[cell.cell_index.value];
+  }
+  const bool is_mismatch_checked = equations.sealed_blob_check == SealedBlobCheck::kWhenRatesApplied;
+  const auto blob_count = static_cast<std::uint32_t>(equations.blobs.size());
+  if (const std::expected<void, PressureFailure> rated = ApplyBlobRates(
+          arrays,
+          equation_count,
+          record.connection_count,
+          blob_count,
+          is_mismatch_checked,
+          equations.max_volume_error_rate
+      );
+      !rated.has_value()) {
+    return fail(rated.error());
+  }
+  return {};
+}
+
+std::expected<void, PressureFailure>
+ComputeBlobOfCell(const PressureEquations& equations, grid::CellValues<std::uint32_t>& blob_of_cell) {
+  if (!ComputeAreEquationsCurrent(equations)) {
+    return BuildFailure(PressureError::kWrongStageOrder, static_cast<double>(equations.build_number));
+  }
+  const EquationArrays& record = *equations.arrays;
+  const bool is_bound = blob_of_cell.grid_version().value == equations.grid_version.value
+      && blob_of_cell.block_count() == record.cell_block_count;
+  if (!is_bound) {
+    return BuildFailure(PressureError::kWrongGridVersion, static_cast<double>(blob_of_cell.block_count()));
+  }
+  if (blob_of_cell.run_on() != RunOn::kCpu) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
+  const std::size_t cell_place_count =
+      std::size_t{record.cell_block_count} * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
+  for (std::size_t cell_place = 0; cell_place < cell_place_count; ++cell_place) {
+    const std::uint32_t equation = record.equation_of_cell[cell_place];
+    if (equation == kNoEquation) {
+      blob_of_cell.data()[cell_place] = kNoBlob;
+      continue;
+    }
+    const bool is_equation_known = equation < record.equation_count;
+    const std::uint32_t blob = is_equation_known ? record.cell_equations[equation].blob_index : kNoBlob;
+    if (blob >= equations.blobs.size()) {
+      return std::unexpected(ToEquationItemFailure(
+          PressureError::kInternalFault,
+          static_cast<double>(blob),
+          static_cast<std::uint32_t>(cell_place)
+      ));
+    }
+    blob_of_cell.data()[cell_place] = blob;
+  }
+  return {};
 }
 
 std::expected<std::uint32_t, PressureFailure> ComputeEquationIndexes(

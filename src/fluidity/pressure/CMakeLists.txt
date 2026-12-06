@@ -242,6 +242,12 @@ fluidity_add_test(
   pressure_equations_test SOURCES pressure_equations.test.cc LABEL cpu LINKS fluidity_pressure_test_support
 )
 fluidity_add_test(
+  pressure_equations_blobs_test
+  SOURCES pressure_equations.blobs.test.cc
+  LABEL cpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
   pressure_equations_no_gpu_test
   SOURCES pressure_equations.no_gpu.test.cc
   LABEL no_gpu

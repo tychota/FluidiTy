@@ -38,7 +38,9 @@
 //          kPassBalances, kPassFreeSolids, kPassPushes, FreeSolidPushSum, ApplyFacePieceToBalances,
 //          ComputeFreeSolidPushSums, ReadSixEntry, ComputeFreeSolidTermOfRow, ComputeRowOfProduct,
 //          ComputeRightHandSideOfRow, ComputeBalanceFailureKey, ComputeFreeSolidFailureKey, ComputePushFailureKey,
-//          ToFreeSolidItemFailure, ToPushItemFailure
+//          ToFreeSolidItemFailure, ToPushItemFailure, kPassBlobs, ComputeBlobFailureKey, ToBlobItemFailure,
+//          ComputeStrongerBlobClass, ComputeStartOfRightHandSide, ApplyConnectionToRightHandSides,
+//          ComputeSealedBlobError
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), GridTables, FacePieceKind,
 //          ComputeCellWidth, ToSizeLevel, FindCellLow, FindCellHigh (grid/grid_tables.h), FindFacePieces
 //          (grid/touching_cells.h), the id types (grid/grid_ids.h), ComputeFaceDensity, ComputeConnectionCoefficients
@@ -83,6 +85,9 @@ inline constexpr std::uint32_t kPassFreeSolids = 4;
 inline constexpr std::uint32_t kPassPushes = 5;
 static_assert(kPassConnections < kPassBalances && kPassBalances < kPassFreeSolids && kPassFreeSolids < kPassPushes);
 static_assert(kPassPushes < kFailureKeyPassLimit, "a pass number must fit the failure key");
+// The pass of the blobs (blob item: the blob's first cell place: the sealed check, after the pushes).
+inline constexpr std::uint32_t kPassBlobs = 6;
+static_assert(kPassPushes < kPassBlobs && kPassBlobs < kFailureKeyPassLimit, "a pass number must fit the failure key");
 
 // The pocket index of a cell that is in no air pocket: the value of kNoAirPocket (pressure/air_pockets.h), which
 // this shared header cannot include.
@@ -110,6 +115,10 @@ struct EquationArrays {
   // Room for the push sums of each free solid, written by ComputeFreeSolidPushSums for one pressure vector at a time.
   FreeSolidPushSum* free_solid_push_sums = nullptr;
   std::uint32_t free_solid_count = 0;
+  std::uint32_t cell_block_count = 0;  // The cell blocks of the grid: equation_of_cell has 64 of each.
+  // The buffers' own build number (PressureArrays::equations_build_number): the equations of a build are valid while it
+  // equals their build_number. Set by the build; null before the first build finished.
+  const std::uint64_t* build_number_in_buffers = nullptr;
   // Builds that finished on these buffers. A failed build leaves the build number 0 and does not count here, so only
   // a finished build hands out a number, and no two finished builds share one.
   std::uint64_t builds_finished = 0;
@@ -790,6 +799,63 @@ ComputeRightHandSideOfRow(const EquationArrays& arrays, std::uint32_t equation_i
   return rhs;
 }
 
+// Gives the class with more to say about a blob's pressure: kHasReferencePressure over kCanBeSqueezed over kSealed. A
+// blob takes the strongest class offered by its connections and cells.
+FLUIDITY_CPU_AND_GPU constexpr BlobClass ComputeStrongerBlobClass(BlobClass first, BlobClass second) noexcept {
+  return static_cast<std::uint8_t>(first) <= static_cast<std::uint8_t>(second) ? first : second;
+}
+
+// Starts the right-hand side of the equation of `equation` (m3/s): added_volume_rate + flow_imbalance_before_pressure +
+// squeeze_allowance carried_pressure, added in that order, as ComputeRightHandSideOfRow starts it.
+// The result is not checked for overflow: the caller checks it is finite.
+FLUIDITY_CPU_AND_GPU constexpr double ComputeStartOfRightHandSide(const CellEquation& equation) noexcept {
+  double rhs = equation.added_volume_rate + equation.flow_imbalance_before_pressure;
+  rhs = rhs + (equation.squeeze_allowance * equation.carried_pressure);
+  return rhs;
+}
+
+// Adds the terms of one connection to the right-hand sides (m3/s, by equation index) of its ends: at an equation end,
+// - s flow_per_pressure pressure_jump with s = +1 at the low end and -1 at the high end, and at an air end the
+// equation cell's + flow_per_pressure reference_pressure. A caller that visits the connections in ascending
+// face_piece_index adds the terms to each right-hand side in the order of ComputeRightHandSideOfRow, so the result is
+// the same bits, in one pass over the connections and not one pass for each equation.
+// Requires: rhs holds an entry for each equation end of the connection (the ends are equation indexes or kNoEquation).
+FLUIDITY_CPU_AND_GPU inline void
+ApplyConnectionToRightHandSides(const CellConnection& connection, double* rhs) noexcept {
+  if (connection.equation_low != kNoEquation) {
+    const double side = 1.0;
+    rhs[connection.equation_low] =
+        rhs[connection.equation_low] - (side * connection.flow_per_pressure * connection.pressure_jump);
+    if (connection.equation_high == kNoEquation) {
+      rhs[connection.equation_low] =
+          rhs[connection.equation_low] + (connection.flow_per_pressure * connection.reference_pressure);
+    }
+  }
+  if (connection.equation_high != kNoEquation) {
+    const double side = -1.0;
+    rhs[connection.equation_high] =
+        rhs[connection.equation_high] - (side * connection.flow_per_pressure * connection.pressure_jump);
+    if (connection.equation_low == kNoEquation) {
+      rhs[connection.equation_high] =
+          rhs[connection.equation_high] + (connection.flow_per_pressure * connection.reference_pressure);
+    }
+  }
+}
+
+// The sealed check of one blob (design step 16): kNotFinite when the blob's incompatible_volume_rate is not finite;
+// kSealedBlobVolumeMismatch when |incompatible_volume_rate| is above max_volume_error_rate filled_volume (the limit,
+// m3/s); else kNone. For a kSealed blob; the other classes report a rate of 0 and always pass.
+FLUIDITY_CPU_AND_GPU inline PressureError
+ComputeSealedBlobError(const PressureBlob& blob, double max_volume_error_rate) noexcept {
+  const double rate = blob.incompatible_volume_rate;
+  if (!math::IsFinite(rate)) {
+    return PressureError::kNotFinite;
+  }
+  const double limit = max_volume_error_rate * blob.filled_volume;
+  const double magnitude = rate < 0.0 ? -rate : rate;
+  return magnitude > limit ? PressureError::kSealedBlobVolumeMismatch : PressureError::kNone;
+}
+
 // The failure key of the equation of the cell at `cell_place` (pass kPassEquations).
 FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeEquationFailureKey(std::uint64_t cell_place) noexcept {
   return ToPressureFailureKey(kPassEquations, cell_place, 0, 1);
@@ -813,6 +879,20 @@ FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeFreeSolidFailureKey(std::uin
 // The failure key of the push `push_index` of the sorted list (pass kPassPushes).
 FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputePushFailureKey(std::uint64_t push_index) noexcept {
   return ToPressureFailureKey(kPassPushes, push_index, 0, 1);
+}
+
+// The failure key of the blob whose first cell is the cell place `first_cell_place` (pass kPassBlobs): the lower blob
+// has the lower key, so the lower blob's failure is the one reported.
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeBlobFailureKey(std::uint64_t first_cell_place) noexcept {
+  return ToPressureFailureKey(kPassBlobs, first_cell_place, 0, 1);
+}
+
+// The failure of the blob whose first cell is `first_cell_place` whose check returned `error`: cell_index is that
+// place, magnitude the blob's incompatible_volume_rate (m3/s, signed) and limit max_volume_error_rate x filled_volume
+// (m3/s). Requires: error is not kNone.
+FLUIDITY_CPU_AND_GPU constexpr PressureFailure
+ToBlobItemFailure(PressureError error, double magnitude, double limit, std::uint32_t first_cell_place) noexcept {
+  return {.error = error, .cell_index = {.value = first_cell_place}, .magnitude = magnitude, .limit = limit};
 }
 
 // The failure of the free solid `solid_index` whose step returned `error`. A PressureFailure has no field for a solid,

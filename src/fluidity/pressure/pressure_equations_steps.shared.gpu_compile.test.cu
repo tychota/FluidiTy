@@ -4,9 +4,11 @@
 // ComputeHasEquation, ComputeCellEquationAt, ComputeDensityOfCell, FindMaterialBoundaryAt, ComputeAirPressure,
 // ComputeEquationOfEnd, ComputeConnectionAt, ComputeEquationFailureKey, ComputeConnectionFailureKey,
 // ToEquationItemFailure, ToConnectionItemFailure, ApplyFacePieceToBalances, ComputeFreeSolidPushSums,
-// ReadSixEntry, ComputeFreeSolidTermOfRow, ComputeRowOfProduct and ComputeRightHandSideOfRow, and the functions they
-// use, in GPU code. A shared header that includes a CPU-only header fails to compile in the CUDA container. That
-// compile is the proof; the test only takes the function's address, which needs no GPU.
+// ReadSixEntry, ComputeFreeSolidTermOfRow, ComputeRowOfProduct, ComputeRightHandSideOfRow, ComputeBlobFailureKey,
+// ToBlobItemFailure, ComputeStrongerBlobClass, ComputeStartOfRightHandSide, ApplyConnectionToRightHandSides and
+// ComputeSealedBlobError, and the functions they use, in GPU code. A shared header that includes a CPU-only header
+// fails to compile in the CUDA container. That compile is the proof; the test only takes the function's address, which
+// needs no GPU.
 
 #include <gtest/gtest.h>
 
@@ -52,6 +54,15 @@ __global__ void ApplyEveryEquationStep(
   values[7] = ComputeFreeSolidTermOfRow(pushes, 1, arrays->guided_inverse_masses, push_sums, call->step_duration, item);
   values[8] = ComputeRowOfProduct(*arrays, item, values, values[7]);
   values[9] = ComputeRightHandSideOfRow(*arrays, item);
+  // The blob functions of step 16.
+  values[10] = ComputeStartOfRightHandSide(equations[item]);
+  ApplyConnectionToRightHandSides(connections[item], values);
+  PressureBlob blob;
+  blob.filled_volume = values[10];
+  blob.incompatible_volume_rate = values[9];
+  blob.blob_class = ComputeStrongerBlobClass(blob.blob_class, BlobClass::kCanBeSqueezed);
+  failure_keys[item] = failure_keys[item] + ComputeBlobFailureKey(item);
+  failures[item] = ToBlobItemFailure(ComputeSealedBlobError(blob, values[10]), values[9], values[10], item);
 }
 
 TEST(ApplyEveryEquationStep, BuiltForTheGpu_HasAnAddress) {

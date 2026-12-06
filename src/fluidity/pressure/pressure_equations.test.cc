@@ -201,7 +201,7 @@ TEST(BuildPressureEquations, TwoLiquidCellsAndAir_GiveTwoEquationsAndTwoConnecti
   EXPECT_EQ(built->step_try, 5U);
   EXPECT_EQ(built->build_number, ReadBuildNumber(*scene->held.buffers));
   EXPECT_NE(built->build_number, 0U);
-  EXPECT_TRUE(built->blobs.empty());
+  EXPECT_EQ(built->blobs.size(), 1U);  // The two liquid cells are one blob (with the air above it).
   EXPECT_EQ(built->blocking_material_face_count, 0U);
   EXPECT_EQ(built->sealed_gas_blob_count, 0U);
 
@@ -1114,7 +1114,7 @@ TEST(BuildPressureEquations, BalancesOfTwoCells_AreTheClosedForms) {
   EXPECT_NEAR(lower.own_weight, 1.25e-7 + 5e-8, 1.75e-7 * kTolerance);
   EXPECT_NEAR(upper.own_weight, 5e-8 + 1e-7, 1.5e-7 * kTolerance);
   EXPECT_EQ(lower.carried_pressure, 40.0);
-  EXPECT_EQ(built->blobs.size(), 0U);
+  EXPECT_EQ(built->blobs.size(), 1U);
 }
 
 // ---- Every face piece of a cell counts in its flow imbalance, a connection or not ----
@@ -1136,7 +1136,10 @@ TEST(BuildPressureEquations, LiquidCellBesideASolidCell_CountsThePieceFlowAtItsE
         .ends = FacePieceEnds::kLiquidToSolid,
     };
     scene->arrays.velocity_before_pressure.data()[face.value] = 0.2;
-    const auto built = BuildPressureEquations(scene->inputs(), *scene->held.buffers);
+    // A lone cell with a flow cannot absorb it: the sealed check is left to ApplyAddedVolumeRate.
+    EquationInputs inputs = scene->inputs();
+    inputs.sealed_blob_check = SealedBlobCheck::kWhenRatesApplied;
+    const auto built = BuildPressureEquations(inputs, *scene->held.buffers);
     ASSERT_TRUE(built.has_value());
     EXPECT_EQ(built->equation_count, 1U);
     EXPECT_EQ(built->connection_count, 0U);
@@ -1155,7 +1158,10 @@ TEST(BuildPressureEquations, PieceCoveredBetweenTwoLiquidCells_CountsItsSolidVol
   const grid::FacePlaceIndex face = scene->FindFaceBetween({.x = 1, .y = 1, .z = 1}, {.x = 1, .y = 1, .z = 2});
   // Fully covered by a solid that moves toward -z: no open area, a volume rate of -2e-6 m3/s along +z.
   scene->PieceAt(face) = {.open_area = 0.0, .solid_volume_rate = -2e-6, .pressure_distance = kCellWidth};
-  const auto built = BuildPressureEquations(scene->inputs(), *scene->held.buffers);
+  // A lone cell with a flow cannot absorb it: the sealed check is left to ApplyAddedVolumeRate.
+  EquationInputs inputs = scene->inputs();
+  inputs.sealed_blob_check = SealedBlobCheck::kWhenRatesApplied;
+  const auto built = BuildPressureEquations(inputs, *scene->held.buffers);
   ASSERT_TRUE(built.has_value());
   EXPECT_EQ(built->connection_count, 0U);
   const PressureArrays& arrays = ToPressureArrays(*scene->held.buffers);
@@ -1173,7 +1179,10 @@ TEST(BuildPressureEquations, ClosedPieceAtTheGridEdge_CountsItsSolidVolumeRate) 
   const grid::FacePlaceIndex edge = scene->FindGridEdgeAbove(top);
   ASSERT_NE(edge.value, grid::kNoIndex);
   scene->PieceAt(edge) = {.open_area = 0.0, .solid_volume_rate = 3e-6, .pressure_distance = kCellWidth / 2};
-  const auto built = BuildPressureEquations(scene->inputs(), *scene->held.buffers);
+  // A lone cell with a flow cannot absorb it: the sealed check is left to ApplyAddedVolumeRate.
+  EquationInputs inputs = scene->inputs();
+  inputs.sealed_blob_check = SealedBlobCheck::kWhenRatesApplied;
+  const auto built = BuildPressureEquations(inputs, *scene->held.buffers);
   ASSERT_TRUE(built.has_value());
   EXPECT_EQ(built->connection_count, 0U);
   // The liquid cell is the low end of the piece: the solid pushes 3e-6 m3/s out of it.

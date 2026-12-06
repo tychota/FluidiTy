@@ -16,6 +16,7 @@
 #include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_equations_steps.h"
@@ -199,6 +200,131 @@ TEST_F(EquationsSymmetricAndPositive, RandomPairs_GiveASymmetricPositiveForm) {
     EXPECT_NEAR(x_a_y, y_a_x, kSymmetryTolerance * scale) << "pair " << pair;
     EXPECT_GE(ComputeInnerProduct(x, ComputeProduct(x)), 0.0) << "pair " << pair;
     EXPECT_GE(ComputeInnerProduct(y, ComputeProduct(y)), 0.0) << "pair " << pair;
+  }
+}
+
+// A box of 4 x 4 x 4 cells of 0.05 m with a sealed chamber (the 4 cells x, y in {0, 1}, z = 0: nothing to squeeze, no
+// air) and a second body of 1 cell open to air ((3,3,2) liquid, (3,3,3) air), written by hand. The pieces between two
+// cells that are not solid are open, all over. The equations have no free solid.
+class SealedChamberScene : public testing::Test {
+ protected:
+  static constexpr double kWidth = 0.05;  // m.
+
+  void SetUp() override {
+    auto built_grid = BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, kWidth, {.x = 4, .y = 4, .z = 4});
+    ASSERT_TRUE(built_grid.has_value());
+    test_grid = std::make_unique<grid::TestGrid>(std::move(*built_grid));
+    auto built_snapshot = BuildEmptySnapshot(test_grid->grid, 1e-3, 3);
+    auto built_arrays = BuildEquationSceneArrays(test_grid->grid);
+    auto built_held = BuildHeldPressureBuffers(
+        {.max_cells = 64, .max_face_pieces = 240, .max_corners = 125, .max_air_pockets = 8, .max_free_solids = 3},
+        RunOn::kCpu
+    );
+    ASSERT_TRUE(built_snapshot.has_value() && built_arrays.has_value() && built_held.has_value());
+    snapshot = std::move(*built_snapshot);
+    arrays = std::move(*built_arrays);
+    held = std::move(*built_held);
+    const grid::GridTables tables = test_grid->grid.tables(RunOn::kCpu);
+    const auto place_of = [&tables](int x, int y, int z) {
+      return grid::FindCellPlace(tables, grid::ToCellId(grid::SizeLevel{0}, {.x = x, .y = y, .z = z})).value;
+    };
+    const double volume = kWidth * kWidth * kWidth;
+    const auto make = [&](std::uint32_t place, CellContent content) {
+      snapshot.stored->cells.data()[place] = {
+          .filled_volume = content == CellContent::kLiquid ? volume : 0.0,
+          .air_volume = content == CellContent::kAir ? volume : 0.0,
+          .open_volume = volume,
+          .content = content,
+      };
+    };
+    for (int y = 0; y < 2; ++y) {
+      for (int x = 0; x < 2; ++x) {
+        make(place_of(x, y, 0), CellContent::kLiquid);
+        chamber_places.push_back(place_of(x, y, 0));
+      }
+    }
+    make(place_of(3, 3, 2), CellContent::kLiquid);
+    make(place_of(3, 3, 3), CellContent::kAir);
+    for (std::uint32_t place = 0; place < 240; ++place) {
+      if (tables.face_piece_kinds[place] != grid::FacePieceKind::kBetweenCells) {
+        continue;
+      }
+      const grid::FacePlaceIndex face{place};
+      const CellContent low = snapshot.stored->cells.data()[grid::FindCellLow(tables, face).value].content;
+      const CellContent high = snapshot.stored->cells.data()[grid::FindCellHigh(tables, face).value].content;
+      const bool is_liquid_involved = low == CellContent::kLiquid || high == CellContent::kLiquid;
+      const bool is_solid_involved = low == CellContent::kSolid || high == CellContent::kSolid;
+      if (is_liquid_involved && !is_solid_involved) {
+        const bool is_between_liquids = low == CellContent::kLiquid && high == CellContent::kLiquid;
+        snapshot.stored->face_pieces.data()[place] = {
+            .open_area = kWidth * kWidth,
+            .pressure_distance = is_between_liquids ? kWidth : kWidth / 2,
+        };
+      }
+    }
+    built = BuildPressureEquations(arrays.inputs(test_grid->grid, snapshot.snapshot()), *held.buffers);
+    ASSERT_TRUE(built.has_value());
+  }
+
+  std::unique_ptr<grid::TestGrid> test_grid;
+  SnapshotArrays snapshot;
+  EquationSceneArrays arrays;
+  PressureBuffersHeld held;
+  std::vector<std::uint32_t> chamber_places;  // Cell places of the sealed chamber.
+  std::expected<PressureEquations, PressureFailure> built = std::unexpected(PressureFailure{});
+};
+
+// The product row of equation e of A x for a vector x by equation index (no free solid).
+double
+ComputeQuadraticForm(const EquationArrays& record, std::uint32_t equation_count, const std::vector<double>& pressures) {
+  double sum = 0.0;
+  for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
+    sum += pressures[equation] * ComputeRowOfProduct(record, equation, pressures.data(), 0.0);
+  }
+  return sum;
+}
+
+TEST_F(SealedChamberScene, ConstantOnTheSealedBlob_GivesZero) {
+  ASSERT_EQ(built->equation_count, 5U);
+  std::uint32_t sealed_count = 0;
+  for (const PressureBlob& blob : built->blobs) {
+    sealed_count += blob.blob_class == BlobClass::kSealed ? 1U : 0U;
+  }
+  ASSERT_EQ(sealed_count, 1U);
+  const EquationArrays& record = *built->arrays;
+  // x is 7 Pa on the cells of the chamber and 0 elsewhere.
+  std::vector<double> constant(built->equation_count, 0.0);
+  double flow_scale = 0.0;
+  for (std::uint32_t equation = 0; equation < built->equation_count; ++equation) {
+    const std::uint32_t place = record.cell_equations[equation].cell_index.value;
+    if (std::ranges::find(chamber_places, place) != chamber_places.end()) {
+      constant[equation] = 7.0;
+      flow_scale += record.cell_equations[equation].own_weight * 49.0;
+    }
+  }
+  ASSERT_GT(flow_scale, 0.0);
+  for (std::uint32_t equation = 0; equation < built->equation_count; ++equation) {
+    // Each row of the chamber is zero: every connection of it has the same pressure at both ends.
+    const std::uint32_t place = record.cell_equations[equation].cell_index.value;
+    if (constant[equation] != 0.0) {
+      EXPECT_NEAR(ComputeRowOfProduct(record, equation, constant.data(), 0.0), 0.0, kSymmetryTolerance * flow_scale)
+          << "cell place " << place;
+    }
+  }
+  EXPECT_NEAR(ComputeQuadraticForm(record, built->equation_count, constant), 0.0, kSymmetryTolerance * flow_scale);
+}
+
+TEST_F(SealedChamberScene, RandomVectors_GivePositive) {
+  ASSERT_EQ(built->equation_count, 5U);
+  const EquationArrays& record = *built->arrays;
+  std::mt19937_64 generator(kSeed);  // NOLINT(bugprone-random-generator-seed): the fixed seed is the point.
+  std::uniform_real_distribution<double> distribution(-kPressureRange, kPressureRange);
+  for (std::size_t draw = 0; draw < kPairCount; ++draw) {
+    std::vector<double> x(built->equation_count, 0.0);
+    for (double& value : x) {
+      value = distribution(generator);
+    }
+    EXPECT_GT(ComputeQuadraticForm(record, built->equation_count, x), 0.0) << "draw " << draw;
   }
 }
 

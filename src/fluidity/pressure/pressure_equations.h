@@ -14,10 +14,16 @@
 //   and flow_per_pressure 0.05^2 x 2e-5 = 5e-8 m3/(Pa s).
 //   This build fills what steps 13 to 15 of the design say: for each equation cell its cell_index, filled_volume,
 //   added_volume_rate, squeeze_allowance, carried_pressure, flow_imbalance_before_pressure and own_weight, for each
-//   connection every field, and G of each free solid (once per build, in the buffers). blob_index stays 0 and
-//   PressureEquations::blobs stays empty: the build forms no blob yet. It reads no material faces and no sealed gas
-//   blobs either: a non-empty blocking_material_faces or sealed_gas_blobs, or a non-null sealed_gas_blob_of_cell or
+//   connection every field, and G of each free solid (once per build, in the buffers). Then step 16: the blobs, the
+//   connected bodies of liquid: PressureEquations::blobs and the blob_index of each equation. A blob is joined
+//   through the connections between two equation cells and through the cells that push one free solid; its label is
+//   the smallest cell place of its cells, and the blobs are ordered by it. It reads no material faces and no sealed
+//   gas blobs: a non-empty blocking_material_faces or sealed_gas_blobs, or a non-null sealed_gas_blob_of_cell or
 //   gas_pressure_above_background, is kBadInput.
+//   Example (step 16): two liquid cells joined by one open piece, with a piece to air above the upper one, are one
+//   blob of class kHasReferencePressure. The same two cells closed in on every other side, nothing squeezable, are a
+//   kSealed blob: the rates of its cells must add up to 0 (within max_volume_error_rate x its filled volume), since
+//   the liquid has nowhere to go.
 //   Example (steps 14 and 15): a cell of 0.05 m with bulk stiffness 1e6 Pa in a step of 0.001 s has squeeze_allowance
 //   1.25e-4 / (1e6 x 0.001) = 1.25e-7 m3/(Pa s); with a bulk stiffness of +infinity it is exactly 0.
 //
@@ -26,14 +32,17 @@
 //   air end            the end of a connection that has no equation: an air cell, or the grid's edge
 //   reference pressure the pressure above the atmosphere at an air end, Pa, surface tension included
 //   equation order     ascending cell place among the equation cells
-// Owns:    EquationInputs, PressureEquations, BuildPressureEquations, ComputeEquationIndexes
+// Owns:    EquationInputs, PressureEquations, BuildPressureEquations, ApplyAddedVolumeRate, ComputeBlobOfCell,
+//          ComputeEquationIndexes
 // Uses:    CPU-only guard (base/cpu_only.h), StaggeredGrid, CellBlockRange, CellValues, FaceValues, GridVersion
 //          (grid/staggered_grid.h, grid/grid_values.h), GeometrySnapshot (pressure/geometry_snapshot.h), AirPockets
 //          (pressure/air_pockets.h), the element types of pressure/pressure_equation_types.h, PressureBuffers
 //          (pressure/pressure_buffers.h), PressureFailure (pressure/pressure_error.h)
 // Implementation uses: the steps of pressure/pressure_equations_steps.h, ToPressureArrays
-//          (pressure/pressure_buffers_access.h)
-// Used by: the solve and the correction of the pressure module, and the solids and gas modules (ComputeEquationIndexes)
+//          (pressure/pressure_buffers_access.h), ApplySmallestLabel (pressure/label_propagation.h), ComputeGroupTotals
+//          (pressure/block_sums.h)
+// Used by: the solve and the correction of the pressure module, and the solids and gas modules (ComputeEquationIndexes,
+//          ApplyAddedVolumeRate, ComputeBlobOfCell)
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure>
 
 #pragma once
@@ -111,7 +120,9 @@ struct EquationInputs {
 // a build fails: after either, the arrays it points at hold another build's equations or none, and every read through
 // it must stop.
 struct PressureEquations {
-  std::span<const PressureBlob> blobs;  // Ordered by first_cell_index. Empty: this build forms no blob.
+  // Ordered by first_cell_index; in the buffers, so ApplyAddedVolumeRate refreshes it. pressure_offset is 0 until the
+  // solve sets it.
+  std::span<const PressureBlob> blobs;
   std::uint32_t equation_count = 0;  // Cells that hold liquid or gas.
   std::uint32_t connection_count = 0;  // Face pieces that are connections.
   double step_duration = 0;  // s.
@@ -151,7 +162,14 @@ struct PressureEquations {
 //   free solid. Pass kPassPushes checks the list of pushes. The product of the equations with a pressure vector and
 //   their right-hand side are ComputeRowOfProduct and ComputeRightHandSideOfRow in the steps header. The build computes
 //   neither, so it cannot check them: the solve checks that each value they return is finite (kNotFinite, with the
-//   cell).
+//   cell). Then step 16, the blobs (BuildBlobsOfEquations in the implementation): the equations are labelled with the
+//   smallest equation index of their blob, joined through the connections that have an equation at both ends and
+//   through the pushes of one free solid (consecutive pushes of one solid in the sorted list); the labels are
+//   numbered in ascending order into blob_index; a blob is kHasReferencePressure when one of its connections has an air
+//   end, else kCanBeSqueezed when one of its cells has squeeze_allowance above 0, else kSealed; filled_volume is the
+//   per-group sum of the cells' filled volumes (step 20), and for a kSealed blob incompatible_volume_rate the
+//   per-group sum of the cells' right-hand sides (ComputeStartOfRightHandSide and the connections' terms); with
+//   sealed_blob_check kWhenBuilt each kSealed blob is then checked, the lowest first.
 // Units: as the fields of CellEquation and CellConnection say.
 // Order: equations by ascending cell place; connections by ascending face_piece_index.
 // Requires: `buffers` was built for at least as many blocks as the grid has; the grid, the buffers and every array are
@@ -172,7 +190,8 @@ struct PressureEquations {
 //                          rejects (a mass not above 0, a value not finite, an inertia not positive); a push whose
 //                          solid_index is not below free_solids.size() or whose equation_index is not below the
 //                          equation count; pushes not sorted; free_solid_motion_before_pressure of a size other than
-//                          0 or 6 per free solid; a null bulk_stiffness. face_piece_index or cell_index is the first
+//                          0 or 6 per free solid; a null bulk_stiffness; the buffers' blob arrays smaller than the cell
+//                          places. face_piece_index or cell_index is the first
 //                          failing piece or cell; for a free solid or a push the magnitude is its index
 //        kPressureLawOutOfRange  the bulk stiffness of a cell that holds liquid or gas is not above 0; cell_index
 //                          is the first such cell, the magnitude the value
@@ -182,13 +201,64 @@ struct PressureEquations {
 //        kNotFinite        a filled volume, open area, pressure distance, solid volume rate or surface curvature of the
 //                          geometry (of a piece with an equation end) is not finite, or a computed density,
 //                          coefficient, squeeze allowance, flow imbalance or own weight is not finite; a force or
-//                          torque of a push is not finite
+//                          torque of a push is not finite; the right-hand side of a cell of a kSealed blob, or the
+//                          blob's total rate, is not finite (cell_index: that cell, or the blob's first cell)
+//        kSealedBlobVolumeMismatch  (sealed_blob_check kWhenBuilt only) a kSealed blob's incompatible_volume_rate is
+//                          above max_volume_error_rate x its filled_volume in size; cell_index is the blob's first
+//                          cell place, magnitude the rate (m3/s, signed), limit the limit (m3/s); the lowest blob is
+//                          reported. With kWhenRatesApplied the build only records the rate
 //        kRunOnCallFailed  the grid, the buffers or an array is not on the CPU (the GPU half is not built)
 //        kInternalFault    a face piece or equation index the tables and the snapshot contradict, which no input causes
 //        On failure the buffers hold no valid equations: an earlier PressureEquations on them is stale, and
 //        ToPressureArrays(buffers).equations_build_number is 0.
 std::expected<PressureEquations, PressureFailure>
 BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers);
+
+// Replaces the added volume rate of every equation, then refreshes the right-hand sides and the blobs' totals; with
+// SealedBlobCheck::kWhenRatesApplied it then checks each kSealed blob. For a caller (gas) that needs the blob totals
+// first: it reads the blobs after a build with kWhenRatesApplied, finds the rates that match, and applies them here.
+//
+// Method: each equation takes added_volume_rate[its cell] (m3/s), the right-hand sides are rebuilt in one pass over the
+//   connections (ComputeRightHandSideOfRow gives the same bits), and the incompatible_volume_rate of each kSealed blob
+//   is the per-group sum of its cells' right-hand sides (one partial per cell block in ascending cell, then
+//   math::TreeSum over the blob's partials in ascending block). filled_volume and the classes do not change. The
+//   blobs' check is that of the build: |incompatible_volume_rate| above max_volume_error_rate x filled_volume. A
+//   blob of another class has a rate of 0.
+// Requires: `equations` is the last build on `buffers` (the PressureEquations returned by BuildPressureEquations);
+//   `added_volume_rate` is on the CPU, one per cell place, bound to the equations' grid version and block count.
+// Fails: kWrongStageOrder   `equations` is not the build the buffers hold: the buffers have been rebuilt since, the
+// last
+//                           build failed or `equations` is no build at all. Nothing changes.
+//        kWrongGridVersion  `added_volume_rate` is bound to another grid version or block count than the equations
+//        kRunOnCallFailed   `added_volume_rate` is not on the CPU
+//        kBadInput          a rate that is not finite; cell_index is the lowest such cell place
+//        kNotFinite         a right-hand side or a blob's total that is not finite; cell_index is the lowest cell place
+//        of
+//                           the first blob that holds one (a right-hand side) or the blob's first cell (its total)
+//        kSealedBlobVolumeMismatch  (kWhenRatesApplied only) a kSealed blob's rate is above its limit; cell_index is
+//        the
+//                           blob's first cell place, magnitude its rate (m3/s, signed) and limit the limit (m3/s); the
+//                           lowest such blob is reported
+//        kInternalFault     the arrays the equations point at contradict themselves, which no input causes
+//        On every failure but kWrongStageOrder the equations are no longer valid, as after a failed build: the buffers'
+//        build number is 0, and every read through `equations` must stop.
+std::expected<void, PressureFailure> ApplyAddedVolumeRate(
+    const grid::CellValues<double>& added_volume_rate,
+    PressureEquations& equations,
+    PressureBuffers& buffers
+);
+
+// Writes, for each cell place that has an equation, the index into equations.blobs of its blob, and kNoBlob for every
+// other cell place. The blob of a cell is the blob whose first_cell_index is the smallest cell place connected to it.
+//
+// Requires: `blob_of_cell` is on the CPU, bound to the equations' grid version and block count.
+// Fails: kWrongStageOrder   `equations` is not the build its buffers hold (rebuilt since, or after a failed build)
+//        kWrongGridVersion  `blob_of_cell` is bound to another grid version or block count than the equations
+//        kRunOnCallFailed   `blob_of_cell` is not on the CPU
+//        kInternalFault     an equation names a blob past the list, which no input causes
+//        On failure blob_of_cell holds unspecified values. The equations are not changed.
+std::expected<void, PressureFailure>
+ComputeBlobOfCell(const PressureEquations& equations, grid::CellValues<std::uint32_t>& blob_of_cell);
 
 // Gives the equation index that BuildPressureEquations gives each cell: the count of cells of content kLiquid or kGas
 // before it, kNoEquation for every other cell place. Returns the number of equations. Reads only the geometry.
