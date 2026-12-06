@@ -12,11 +12,9 @@ its last lines).
 - Design 05 as built (planning bbd2ddef). Plan rewritten whole (f1d61603): 84 tasks (0-83), 900 lines, heading =
   commit subject, one checkbox per task. Reviews (fresh Opus each): 1 0/8/9, 2 0/3/8, 3 0/1/3, 4 APPROVED 0/0/3; fix
   rounds 1-2 Opus, 3 Sonnet, review 4's three Minors fixed by the coordinator. Plan approved by review.
-- EXECUTING (owner's go, 2026-12-04; overnight autonomy 2026-12-05). Tasks 0-30 complete on rebuild,
-  617d8bb1..c2606729 (with fix commits), LOCAL, NOT PUSHED (push at the module end, Task 83, after a full gate).
-  Task 31 (GPU air pockets, c785a419) fix 1 is 1363f33d; its scoped Opus re-review (task-31-rereview-brief.md) was
-  running at handover. If task-31-rereview.md exists, act on its verdict (APPROVED: mark Task 31 complete in the
-  ledger; else a fresh Sonnet fix 2); if not, re-dispatch that re-review from its brief.
+- EXECUTING (owner's go, 2026-12-04; overnight autonomy 2026-12-05). Tasks 0-31 complete on rebuild,
+  617d8bb1..1363f33d (with fix commits), LOCAL, NOT PUSHED (push at the module end, Task 83, after a full gate).
+  Carry P31-n1 (MSVC range constructor in a test) and P31-n2 into Task 32's brief (ledger).
   NEXT: Task 32 (no brief yet). Each task: Sonnet implementer, review (Opus for numerics, device, definition,
   integration), fix rounds by fresh Sonnet, scoped re-review. Pipeline: while a task is under review the next
   implementer runs; one gate at a time (only one implementer or fixer at once). Briefs: scratchpad
