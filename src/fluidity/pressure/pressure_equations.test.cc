@@ -1210,7 +1210,8 @@ TEST(BuildPressureEquations, NotFiniteValueOfAPieceThatIsNoConnection_FailsAtTha
   scene->arrays.velocity_before_pressure.data()[beside_solid.value] = not_a_number;
   failed = BuildPressureEquations(scene->inputs(), *scene->held.buffers);
   ASSERT_FALSE(failed.has_value());
-  EXPECT_EQ(failed.error().error, PressureError::kNotFinite);
+  // The velocity is an input, so it is kBadInput here as it is on a connection.
+  EXPECT_EQ(failed.error().error, PressureError::kBadInput);
   EXPECT_EQ(failed.error().face_piece_index.value, beside_solid.value);
   // A piece between two solid cells has no equation end: its values are not read.
   scene->arrays.velocity_before_pressure.data()[beside_solid.value] = 0.0;
@@ -1218,6 +1219,48 @@ TEST(BuildPressureEquations, NotFiniteValueOfAPieceThatIsNoConnection_FailsAtTha
       scene->FindFaceBetween({.x = 2, .y = 2, .z = 2}, {.x = 2, .y = 2, .z = 3});
   scene->PieceAt(between_solids) = {.open_area = not_a_number, .pressure_distance = 0.0};
   EXPECT_TRUE(BuildPressureEquations(scene->inputs(), *scene->held.buffers).has_value());
+}
+
+TEST(BuildPressureEquations, NegativeOpenAreaOfAPieceThatIsNoConnection_IsBadInput) {
+  std::unique_ptr<HandScene> scene = BuildHandScene();
+  ASSERT_NE(scene, nullptr);
+  scene->MakeLiquid({.x = 1, .y = 1, .z = 1});
+  const grid::FacePlaceIndex beside_solid = scene->FindFaceBetween({.x = 1, .y = 1, .z = 1}, {.x = 1, .y = 1, .z = 2});
+  scene->PieceAt(beside_solid) = {.open_area = -0.001, .pressure_distance = 0.0};
+  const auto failed = BuildPressureEquations(scene->inputs(), *scene->held.buffers);
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(failed.error().error, PressureError::kBadInput);
+  EXPECT_EQ(failed.error().face_piece_index.value, beside_solid.value);
+  EXPECT_EQ(ReadBuildNumber(*scene->held.buffers), 0U);
+}
+
+TEST(BuildPressureEquations, CellSumThatOverflows_FailsAtItsCellAndAPieceFailureComesFirst) {
+  const double not_a_number = std::numeric_limits<double>::quiet_NaN();
+  std::unique_ptr<HandScene> scene = BuildHandScene();
+  ASSERT_NE(scene, nullptr);
+  scene->MakeLiquid({.x = 1, .y = 1, .z = 1});
+  scene->MakeLiquid({.x = 3, .y = 3, .z = 3});
+  const grid::FacePlaceIndex overflowing = scene->FindFaceBetween({.x = 1, .y = 1, .z = 1}, {.x = 1, .y = 1, .z = 2});
+  const grid::FacePlaceIndex not_finite = scene->FindFaceBetween({.x = 3, .y = 3, .z = 2}, {.x = 3, .y = 3, .z = 3});
+  ASSERT_NE(overflowing.value, grid::kNoIndex);
+  ASSERT_NE(not_finite.value, grid::kNoIndex);
+  // Finite values whose flow overflows: the sum of the cell is not finite, and the piece check cannot see it.
+  scene->PieceAt(overflowing) = {.open_area = 1e200, .pressure_distance = 0.0};
+  scene->arrays.velocity_before_pressure.data()[overflowing.value] = 1e200;
+  auto failed = BuildPressureEquations(scene->inputs(), *scene->held.buffers);
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(failed.error().error, PressureError::kNotFinite);
+  EXPECT_EQ(failed.error().cell_index.value, scene->PlaceOf({.x = 1, .y = 1, .z = 1}));
+  EXPECT_EQ(failed.error().face_piece_index.value, grid::kNoIndex);
+  EXPECT_EQ(ReadBuildNumber(*scene->held.buffers), 0U);
+  // A piece that is not finite fails the build at that piece, whatever the places: the sums are checked after every
+  // piece, and the keys say the same (every piece key is below every sum key).
+  scene->PieceAt(not_finite) = {.open_area = 0.0, .solid_volume_rate = not_a_number, .pressure_distance = 0.0};
+  failed = BuildPressureEquations(scene->inputs(), *scene->held.buffers);
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(failed.error().face_piece_index.value, not_finite.value);
+  EXPECT_LT(ComputeBalanceFailureKey(not_finite.value), ComputeBalanceSumFailureKey(failed.error().cell_index.value));
+  EXPECT_LT(ComputeBalanceFailureKey(1000000), ComputeBalanceSumFailureKey(0));
 }
 
 TEST(BuildPressureEquations, OwnWeight_AddsTheOwnTermThenTheConnectionsInOrder) {
@@ -1583,13 +1626,16 @@ TEST(BuildPressureEquations, MotionBeforePressure_OfSizeZeroOrSixPerSolid_IsAcce
 
 TEST(PressureEquationsSteps, FailureKeysOfTheLaterPasses_NameThePassAndTheItem) {
   EXPECT_EQ(kPassBalances, 3U);
-  EXPECT_EQ(kPassFreeSolids, 4U);
-  EXPECT_EQ(kPassPushes, 5U);
+  EXPECT_EQ(kPassBalanceSums, 4U);
+  EXPECT_EQ(kPassFreeSolids, 5U);
+  EXPECT_EQ(kPassPushes, 6U);
   EXPECT_EQ(ComputeBalanceFailureKey(7), ToPressureFailureKey(kPassBalances, 7, 0, 1));
+  EXPECT_EQ(ComputeBalanceSumFailureKey(7), ToPressureFailureKey(kPassBalanceSums, 7, 0, 1));
   EXPECT_EQ(ComputeFreeSolidFailureKey(1), ToPressureFailureKey(kPassFreeSolids, 1, 0, 1));
   EXPECT_EQ(ComputePushFailureKey(2), ToPressureFailureKey(kPassPushes, 2, 0, 1));
   EXPECT_LT(ComputeConnectionFailureKey(1000), ComputeBalanceFailureKey(0));
-  EXPECT_LT(ComputeBalanceFailureKey(1000), ComputeFreeSolidFailureKey(0));
+  EXPECT_LT(ComputeBalanceFailureKey(1000), ComputeBalanceSumFailureKey(0));
+  EXPECT_LT(ComputeBalanceSumFailureKey(1000), ComputeFreeSolidFailureKey(0));
   EXPECT_LT(ComputeFreeSolidFailureKey(1000), ComputePushFailureKey(0));
   EXPECT_EQ(ToFreeSolidItemFailure(PressureError::kBadInput, 3).magnitude, 3.0);
   EXPECT_EQ(ToPushItemFailure(PressureError::kNotFinite, 4).magnitude, 4.0);

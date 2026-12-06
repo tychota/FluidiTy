@@ -274,7 +274,8 @@ class SealedChamberScene : public testing::Test {
   std::expected<PressureEquations, PressureFailure> built = std::unexpected(PressureFailure{});
 };
 
-// The product row of equation e of A x for a vector x by equation index (no free solid).
+// The quadratic form x . A x of a vector x by equation index: the sum over the equations of x[e] times the product row
+// of equation e (no free solid).
 double
 ComputeQuadraticForm(const EquationArrays& record, std::uint32_t equation_count, const std::vector<double>& pressures) {
   double sum = 0.0;

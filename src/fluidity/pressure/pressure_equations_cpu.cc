@@ -253,11 +253,12 @@ CheckFreeSolidsFitTheBuffers(const EquationInputs& inputs, const PressureBuffers
   return {};
 }
 
-// For this file only: pass kPassBalances on the CPU. Visits the face places in ascending order and adds each face piece
-// to the balances of its ends (ApplyFacePieceToBalances): the flow before pressure of every piece, a connection or
-// not, and the flow_per_pressure of each connection. A piece with an equation end whose values are not finite fails
-// with that piece. Then checks that every balance is finite. `connections` is the list of the connection pass, in
-// ascending face_piece_index, so the next unread connection is the one at the next face place that is a connection.
+// For this file only: pass kPassBalances on the CPU. Visits the face places in ascending order and adds each face
+// piece to the balances of its ends (ApplyFacePieceToBalances): the flow before pressure of every piece, a connection
+// or not, and the flow_per_pressure of each connection. A piece with an equation end whose values are not finite
+// fails with that piece. (The check of each cell's sums is its own pass, ApplyBalanceSumPass.) `connections` is the
+// list of the connection pass, in ascending face_piece_index, so the next unread connection is the one at the next
+// face place that is a connection.
 std::expected<void, PressureFailure> ApplyBalancePass(
     const EquationCall& call,
     std::uint32_t face_place_count,
@@ -278,7 +279,14 @@ std::expected<void, PressureFailure> ApplyBalancePass(
       ++next_connection;
     }
   }
-  const std::uint32_t equation_count = call.equation_count;
+  return {};
+}
+
+// For this file only: pass kPassBalanceSums on the CPU. After every face piece is added, checks in ascending equation
+// order (the order of the cell places) that the flow imbalance and the own weight of each cell are finite: a sum of
+// finite pieces can still overflow. Fails kNotFinite at the lowest such cell.
+std::expected<void, PressureFailure>
+ApplyBalanceSumPass(const CellEquation* cell_equations, std::uint32_t equation_count) {
   for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
     const CellEquation& cell = cell_equations[equation];
     if (!math::IsFinite(cell.flow_imbalance_before_pressure)) {
@@ -660,12 +668,13 @@ std::vector<double> ToPocketPressures(const AirPockets* air_pockets) {
 
 std::expected<PressureEquations, PressureFailure>
 BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
-  // Steps: 0 stale the earlier equations  1 check the arrays are given and the numbers in range  2 check the gas group
-  //   inputs  3 check the range  4 check the geometry's mark  5 check the arrays hold the grid and the boundaries are
-  //   sorted  6 check the processor and that the free solids fit  then pass kPassEquations: each cell place in
-  //   ascending order (steps 13, 14), pass kPassConnections: each face place in ascending order (step 13), pass
-  //   kPassBalances: the face pieces added to the balances of their cells (step 14), pass kPassFreeSolids: G of each
-  //   free solid (step 15) and pass kPassPushes: the sorted list of pushes
+  // Steps: 0 stale the earlier equations  1 check the arrays are given and the numbers in range  2 check the gas
+  //   group inputs  3 check the range  4 check the geometry's mark  5 check the arrays hold the grid and the
+  //   boundaries are sorted  6 check the processor and that the free solids fit  then pass kPassEquations: each
+  //   cell place in ascending order (steps 13, 14), pass kPassConnections: each face place in ascending order (step
+  //   13), pass kPassBalances: the face pieces added to the balances of their cells (step 14), pass
+  //   kPassBalanceSums: the sums of each cell are finite, pass kPassFreeSolids: G of each free solid (step 15) and
+  //   pass kPassPushes: the sorted list of pushes
   PressureArrays& arrays = ToPressureArrays(buffers);
   // A build that fails leaves no equations: the number is 0 until the build has written them all.
   arrays.equations_build_number = 0;
@@ -745,6 +754,11 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
       );
       !balanced.has_value()) {
     return std::unexpected(balanced.error());
+  }
+  if (const std::expected<void, PressureFailure> summed =
+          ApplyBalanceSumPass(arrays.cell_equations.data(), call.equation_count);
+      !summed.has_value()) {
+    return std::unexpected(summed.error());
   }
   if (const std::expected<void, PressureFailure> built_masses =
           ApplyFreeSolidPass(inputs.free_solids, arrays.guided_inverse_masses.data());

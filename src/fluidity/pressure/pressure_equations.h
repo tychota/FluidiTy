@@ -142,7 +142,7 @@ struct PressureEquations {
 // Builds one equation for each cell that holds liquid or gas and one connection for each open face piece beside such a
 // cell, in the arrays of `buffers`.
 //
-// Method: six checks, then five passes (pressure/pressure_equations_steps.h). Pass kPassEquations visits the cell
+// Method: six checks, then six passes (pressure/pressure_equations_steps.h). Pass kPassEquations visits the cell
 //   places in ascending order: a cell of content kLiquid or kGas gets the next equation index; its CellEquation holds
 //   its place, its filled volume, its carried pressure, its added volume rate and its squeeze allowance
 //   filled_volume / (bulk_stiffness step_duration), which is also its own weight so far. Pass kPassConnections visits
@@ -157,19 +157,21 @@ struct PressureEquations {
 //   every face piece of the cell, a connection or not, with s = +1 at the low cell and -1 at the high cell (a piece a
 //   solid covers brings its solid_volume_rate, and so does the piece to a solid cell), and own_weight =
 //   squeeze_allowance + the flow_per_pressure of each connection, in ascending face_piece_index. A piece with an
-//   equation end whose open area, solid volume rate or velocity before pressure is not finite fails with kNotFinite at
-//   that piece. Pass kPassFreeSolids writes G = inverse mass of each
-//   free solid. Pass kPassPushes checks the list of pushes. The product of the equations with a pressure vector and
-//   their right-hand side are ComputeRowOfProduct and ComputeRightHandSideOfRow in the steps header. The build computes
-//   neither, so it cannot check them: the solve checks that each value they return is finite (kNotFinite, with the
-//   cell). Then step 16, the blobs (BuildBlobsOfEquations in the implementation): the equations are labelled with the
-//   smallest equation index of their blob, joined through the connections that have an equation at both ends and
-//   through the pushes of one free solid (consecutive pushes of one solid in the sorted list); the labels are
-//   numbered in ascending order into blob_index; a blob is kHasReferencePressure when one of its connections has an air
-//   end, else kCanBeSqueezed when one of its cells has squeeze_allowance above 0, else kSealed; filled_volume is the
-//   per-group sum of the cells' filled volumes (step 20), and for a kSealed blob incompatible_volume_rate the
-//   per-group sum of the cells' right-hand sides (ComputeStartOfRightHandSide and the connections' terms); with
-//   sealed_blob_check kWhenBuilt each kSealed blob is then checked, the lowest first.
+//   equation end whose open area or solid volume rate is not finite fails with kNotFinite at that piece, and one whose
+//   velocity before pressure is not finite, or whose open area is negative, fails with kBadInput at that piece. Pass
+//   kPassBalanceSums then checks that the two sums of each cell are finite (kNotFinite, at the cell). Pass
+//   kPassFreeSolids writes G = inverse mass of each free solid. Pass kPassPushes checks the list of pushes. The
+//   product of the equations with a pressure vector and their right-hand side are ComputeRowOfProduct and
+//   ComputeRightHandSideOfRow in the steps header. The build computes neither,
+//   so it does not check them: the solve checks that each value they return is finite (kNotFinite, with the cell). Then
+//   step 16, the blobs (BuildBlobsOfEquations in the implementation): the equations are labelled with the smallest
+//   equation index of their blob, joined through the connections that have an equation at both ends and through the
+//   pushes of one free solid (consecutive pushes of one solid in the sorted list); the labels are numbered in ascending
+//   order into blob_index; a blob is kHasReferencePressure when one of its connections has an air end, else
+//   kCanBeSqueezed when one of its cells has squeeze_allowance above 0, else kSealed; filled_volume is the per-group
+//   sum of the cells' filled volumes (step 20), and for a kSealed blob incompatible_volume_rate the per-group sum of
+//   the cells' right-hand sides (ComputeStartOfRightHandSide and the connections' terms); with sealed_blob_check
+//   kWhenBuilt each kSealed blob is then checked, the lowest first.
 // Units: as the fields of CellEquation and CellConnection say.
 // Order: equations by ascending cell place; connections by ascending face_piece_index.
 // Requires: `buffers` was built for at least as many blocks as the grid has; the grid, the buffers and every array are
@@ -227,18 +229,16 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers);
 // Requires: `equations` is the last build on `buffers` (the PressureEquations returned by BuildPressureEquations);
 //   `added_volume_rate` is on the CPU, one per cell place, bound to the equations' grid version and block count.
 // Fails: kWrongStageOrder   `equations` is not the build the buffers hold: the buffers have been rebuilt since, the
-// last
-//                           build failed or `equations` is no build at all. Nothing changes.
+//                           last build failed or `equations` is no build at all. Nothing changes.
 //        kWrongGridVersion  `added_volume_rate` is bound to another grid version or block count than the equations
 //        kRunOnCallFailed   `added_volume_rate` is not on the CPU
 //        kBadInput          a rate that is not finite; cell_index is the lowest such cell place
 //        kNotFinite         a right-hand side or a blob's total that is not finite; cell_index is the lowest cell place
-//        of
-//                           the first blob that holds one (a right-hand side) or the blob's first cell (its total)
+//                           of a kSealed blob whose right-hand side is not finite (over every kSealed blob), or the
+//                           blob's first cell (its total)
 //        kSealedBlobVolumeMismatch  (kWhenRatesApplied only) a kSealed blob's rate is above its limit; cell_index is
-//        the
-//                           blob's first cell place, magnitude its rate (m3/s, signed) and limit the limit (m3/s); the
-//                           lowest such blob is reported
+//                           the blob's first cell place, magnitude its rate (m3/s, signed) and limit the limit (m3/s);
+//                           the lowest such blob is reported
 //        kInternalFault     the arrays the equations point at contradict themselves, which no input causes
 //        On every failure but kWrongStageOrder the equations are no longer valid, as after a failed build: the buffers'
 //        build number is 0, and every read through `equations` must stop.

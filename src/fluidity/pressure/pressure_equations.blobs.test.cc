@@ -594,6 +594,16 @@ TEST(BlobsSealedCheck, RateThatOverflows_IsNotFiniteAtTheBlob) {
   const auto failed = BuildPressureEquations(inputs, *scene->held.buffers);
   ASSERT_FALSE(failed.has_value());
   EXPECT_EQ(failed.error().error, PressureError::kNotFinite);
+  // The blob's total overflows: the failure names the blob's first cell, the lowest cell place of the full box.
+  std::vector<grid::CellCoord> every_cell;
+  for (std::int32_t z = 0; z < 4; ++z) {
+    for (std::int32_t y = 0; y < 4; ++y) {
+      for (std::int32_t x = 0; x < 4; ++x) {
+        every_cell.push_back({.x = x, .y = y, .z = z});
+      }
+    }
+  }
+  EXPECT_EQ(failed.error().cell_index.value, FindLowestPlace(*scene, every_cell));
   EXPECT_EQ(ReadBuildNumber(*scene->held.buffers), 0U);
 }
 
@@ -813,7 +823,7 @@ TEST(BuildPressureEquations, TwoBadCells_LowerCellReported) {
   const auto failed = BuildPressureEquations(scene->inputs(), *scene->held.buffers);
   ASSERT_FALSE(failed.has_value());
   EXPECT_EQ(failed.error().cell_index.value, 5U);
-  EXPECT_NE(failed.error().error, PressureError::kNone);
+  EXPECT_EQ(failed.error().error, PressureError::kBadInput);
   EXPECT_EQ(ReadBuildNumber(*scene->held.buffers), 0U);
   // No output is readable: the earlier equations are stale.
   std::expected<RunMemory, BufferError> memory =
@@ -845,7 +855,7 @@ TEST(BuildPressureEquations, BuffersTooSmallForTheBlobArrays_AreBadInput) {
 // ---- Keys and failures of the blob items ----
 
 TEST(PressureEquationsSteps, BlobKeyAndFailure_NameThePassAndTheFirstCell) {
-  EXPECT_EQ(kPassBlobs, 6U);
+  EXPECT_EQ(kPassBlobs, 7U);
   static_assert(kPassPushes < kPassBlobs, "the blobs come after the pushes");
   EXPECT_EQ(ComputeBlobFailureKey(11), ToPressureFailureKey(kPassBlobs, 11, 0, 1));
   EXPECT_LT(ComputePushFailureKey(1000), ComputeBlobFailureKey(0));
