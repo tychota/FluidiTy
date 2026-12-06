@@ -38,6 +38,9 @@ fluidity_add_headers(
   pressure_status_record.h
   surface_tension.h
   viscosity_geometry.h
+  volume_correction.h
+  volume_correction_gpu.h
+  volume_correction_steps.h
 )
 
 target_sources(
@@ -55,6 +58,7 @@ target_sources(
     pressure_equations_cpu.cc
     pressure_error_message.cc
     pressure_memory_estimate.cc
+    volume_correction_cpu.cc
 )
 fluidity_add_gpu_sources(
   air_pockets_gpu.cu
@@ -63,11 +67,12 @@ fluidity_add_gpu_sources(
   material_boundary_gpu.cu
   open_sea_relaxation_gpu.cu
   pressure_equations_gpu.cu
+  volume_correction_gpu.cu
 )
 # ptxas prints the stack frame and the spills of each GPU function for each architecture, so every compile of the file
 # with CUDA shows the stack the GPU functions keep against the driver's default (air_pockets_gpu.h,
 # distance_to_surface_gpu.h, liquid_surface_gpu.h, material_boundary_gpu.h, open_sea_relaxation_gpu.h,
-# pressure_equations_gpu.h).
+# pressure_equations_gpu.h, volume_correction_gpu.h).
 # Source properties are seen only in the folder that made the target, so the line names the library's folder.
 set_source_files_properties(
   air_pockets_gpu.cu
@@ -76,6 +81,7 @@ set_source_files_properties(
   material_boundary_gpu.cu
   open_sea_relaxation_gpu.cu
   pressure_equations_gpu.cu
+  volume_correction_gpu.cu
   TARGET_DIRECTORY fluidity
   PROPERTIES COMPILE_OPTIONS "-Xptxas=-v"
 )
@@ -262,6 +268,23 @@ fluidity_add_test(
   SOURCES pressure_equations_steps.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
+fluidity_add_test(
+  pressure_volume_correction_test
+  SOURCES volume_correction.test.cc
+  LABEL cpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_volume_correction_no_gpu_test
+  SOURCES volume_correction.no_gpu.test.cc
+  LABEL no_gpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_volume_correction_steps_shared_gpu_compile_test
+  SOURCES volume_correction_steps.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
 fluidity_add_test(pressure_memory_estimate_test SOURCES pressure_memory_estimate.test.cc LABEL cpu)
 fluidity_add_test(pressure_buffers_test SOURCES pressure_buffers.test.cc LABEL cpu)
 fluidity_add_test(pressure_status_record_test SOURCES pressure_status_record.test.cc LABEL cpu)
@@ -285,6 +308,7 @@ fluidity_add_test_library(
   testing/material_boundary_scenes.cc
   testing/open_sea_relaxation_scenes.cc
   testing/pressure_scenes.cc
+  testing/volume_correction_scenes.cc
   LINKS
   fluidity_particles_test_support
   fluidity_grid_testing
