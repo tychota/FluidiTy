@@ -1,0 +1,42 @@
+src/fluidity/pressure/pressure_equations.test.cc
+  s_692660330c23af::t_0e8c6f0864d356 1-880
+  s_692660330c23af::t_cb053dea3d57b6 881-903
+src/fluidity/pressure/pressure_equations.h
+  s_692660330c23af::t_2d98d88c403548 1-176
+  s_692660330c23af::t_358a6c09c1ec6d 177-181
+src/fluidity/pressure/pressure_equations_cpu.cc
+  s_692660330c23af::t_c08a103eee2a41 1-404
+  s_692660330c23af::t_bcb403863dd34b 405-408
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_3acce17c5f5aa9 31-32,54,241-254
+src/fluidity/pressure/pressure_buffers_access.h
+  s_692660330c23af::t_2d44a4108ec5b7 16-17,47,143-145
+src/fluidity/pressure/pressure_equations.no_gpu.test.cc
+  s_692660330c23af::t_ef7d3989843201 1-41
+src/fluidity/pressure/pressure_equations_steps.h
+  s_692660330c23af::t_c7b2290413fbd6 1-546
+src/fluidity/pressure/pressure_equations_steps.shared.gpu_compile.test.cu
+  s_692660330c23af::t_a454fd696c48ca 1-51
+src/fluidity/pressure/testing/pressure_scenes.cc
+  s_692660330c23af::t_151c0ec7d66b60 4,13,19,50,905-1202
+src/fluidity/pressure/testing/pressure_scenes.h
+  s_692660330c23af::t_a1aec5aff00e8a 24-26,31-32,38-39,53,57,76,394-493
+src/fluidity/pressure/testing/pressure_scenes.test.cc
+  s_692660330c23af::t_4f164aa2eafd3d 12,42,832-986
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a38b7be7eb77cb7de99c293928f3c20d8ca31c09",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
