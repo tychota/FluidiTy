@@ -1,0 +1,41 @@
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_6ad9324c4ab465 64
+src/fluidity/pressure/air_pockets.test.cc
+  s_692660330c23af::t_0de90a8991885f 909-954
+src/fluidity/pressure/air_pockets_cpu.cc
+  s_692660330c23af::t_aeb92b35793d14 568-569,626-628
+src/fluidity/pressure/air_pockets_gpu.cu
+  s_692660330c23af::t_f288d5782eafa6 7-11,64-74,80-81,185-188
+src/fluidity/pressure/air_pockets_gpu.h
+  s_692660330c23af::t_9298c8e5bad521 10-14
+src/fluidity/pressure/air_pockets_steps.h
+  s_692660330c23af::t_60f5d26a916fd5 18-20,42-44,250-263,272-273,280-285
+src/fluidity/pressure/label_propagation.h
+  s_692660330c23af::t_6a4591ad2d58a8 11-15,29,43-59,62-64,68-70,72,75-76,93-103
+src/fluidity/pressure/pressure_memory_estimate.h
+  s_692660330c23af::t_d5c92d2fb1bc53 60-62
+src/fluidity/pressure/testing/air_pockets_scenes.cc
+  s_692660330c23af::t_ca585177a28139 89-90,93,125-137,355,369-370,377-383,441-443
+src/fluidity/pressure/testing/air_pockets_scenes.h
+  s_692660330c23af::t_f537ada7594397 157-159,181-182
+tests/pressure/air_pockets_on_gpu.test.cc
+  s_692660330c23af::t_f7e4bcc287e694 64-67,96-100
+tests/pressure/air_pockets_steps_in_every_thread_order.test.cc
+  s_692660330c23af::t_7aece3c08764cb 24-32,37,42,51,53,57,198,425-428,584-827
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "1363f33d2d561acfa81d4fdf94cc0af7a2ed7fbd",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
