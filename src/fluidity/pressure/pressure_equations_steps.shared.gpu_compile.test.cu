@@ -6,7 +6,10 @@
 // ToEquationItemFailure, ToConnectionItemFailure, ApplyFacePieceToBalances, ComputeFreeSolidPushSums,
 // ReadSixEntry, ComputeFreeSolidTermOfRow, ComputeRowOfProduct, ComputeRightHandSideOfRow, ComputeBlobFailureKey,
 // ToBlobItemFailure, ComputeStrongerBlobClass, ComputeStartOfRightHandSide, ApplyConnectionToRightHandSides and
-// ComputeSealedBlobError, and the functions they use, in GPU code. A shared header that includes a CPU-only header
+// ComputeSealedBlobError and the steps of the GPU half (ComputeFlowOfPiece, ApplyEquationAt, ApplyConnectionChoiceAt,
+// ApplyConnectionEntryAt, ApplyPiecesToBalanceOfEquation, the label joins, the numbering and classes of the blobs, the
+// run partials and totals, the right-hand side of an equation, the blob rates, ApplyAddedRateCheckAt and
+// ApplyBlobOfCellAt), and the functions they use, in GPU code. A shared header that includes a CPU-only header
 // fails to compile in the CUDA container. That compile is the proof; the test only takes the function's address, which
 // needs no GPU.
 
@@ -63,6 +66,57 @@ __global__ void ApplyEveryEquationStep(
   blob.blob_class = ComputeStrongerBlobClass(blob.blob_class, BlobClass::kCanBeSqueezed);
   failure_keys[item] = failure_keys[item] + ComputeBlobFailureKey(item);
   failures[item] = ToBlobItemFailure(ComputeSealedBlobError(blob, values[10]), values[9], values[10], item);
+}
+
+// One thread per item: the steps that only the GPU half runs.
+__global__ void ApplyEveryGpuHalfStep(
+    const EquationCall* call,
+    CellEquation* equations,
+    CellConnection* connections,
+    std::uint32_t* indexes,
+    std::uint64_t* failure_keys,
+    PressureFailure* failures,
+    double* values,
+    PressureBlob* blobs
+) {
+  const std::uint32_t item = threadIdx.x;
+  indexes[0] = ComputeEquationCountOfBlockAt(call->cells, item);
+  failure_keys[0] = ApplyEquationAt(*call, indexes, item, equations, indexes + 1, indexes + 2);
+  failure_keys[1] = ApplyConnectionChoiceAt(*call, item, indexes + 3);
+  indexes[4] = ComputeConnectionCountOfBlockAt(indexes + 3, item);
+  failure_keys[2] = ApplyConnectionEntryAt(*call, indexes + 3, indexes, item, connections);
+  const BalanceResult balanced = ApplyPiecesToBalanceOfEquation(*call, connections, 1, item, equations);
+  values[0] = balanced.magnitude + ComputeFlowOfPiece(*call, item).flow;
+  values[1] = CheckBalanceSumsOfEquation(equations[item]).magnitude;
+  failures[0] = FindEquationFailureIfKeyMatches(*call, item, failure_keys[0]);
+  failures[1] = FindConnectionFailureIfKeyMatches(*call, item, failure_keys[1]);
+  failures[2] = FindBalanceFailureIfKeyMatches(*call, item, failure_keys[2]);
+  failures[3] = FindBalanceSumFailureIfKeyMatches(equations, indexes, item, failure_keys[0]);
+  // The blobs.
+  const PlainLabelLowering lowering = {indexes};
+  bool is_lowered = ApplyJoinedConnectionAt(indexes, connections[item], lowering);
+  is_lowered = ApplyJoinedPairAt(indexes, ToJoinPair(item, item + 1), lowering) || is_lowered;
+  indexes[5] = (ComputeIsBlobRootAt(indexes, item) || is_lowered) ? 1U : 0U;
+  failure_keys[3] = ApplyBlobNumberAt(indexes, indexes + 6, item, equations, blobs);
+  indexes[7] = FindBlobOfAirEndAt(connections[item], equations) + ToBlobRank(ToBlobClass(item));
+  indexes[8] = ComputeIsBlobRunStartAt(equations, indexes, item) ? 1U : 0U;
+  values[2] = ComputeRunPartialOfBlobAt(equations, indexes, 4, values, item);
+  values[3] = ComputeTotalOfBlobAt(values, 0, item);
+  values[4] = ComputeRightHandSideOfEquation(*call, connections, 1, equations, item);
+  failure_keys[4] = ApplyRightHandSideAt(*call, connections, 1, equations, blobs, item, values);
+  failures[4] = FindBlobCellFailureIfKeyMatches(indexes, values, item, failure_keys[4]);
+  failure_keys[5] = ApplyBlobRateAt(blobs, item, values[3], values[4], MismatchCheck::kChecked);
+  failures[5] =
+      FindBlobFailureIfKeyMatches(blobs, equations, indexes, item, values[4], MismatchCheck::kChecked, failure_keys[5]);
+  failure_keys[6] = ApplyAddedRateCheckAt(equations, values, item);
+  failures[6] = FindAddedRateFailureIfKeyMatches(values, item, failure_keys[6]);
+  failure_keys[7] = ApplyBlobOfCellAt(indexes, equations, 4, 4, item, indexes + 9);
+  failures[7] = FindBlobOfCellFailureIfKeyMatches(indexes, equations, 4, item, failure_keys[7]);
+}
+
+TEST(ApplyEveryGpuHalfStep, BuiltForTheGpu_HasAnAddress) {
+  const auto function_address = &ApplyEveryGpuHalfStep;
+  EXPECT_NE(function_address, nullptr);
 }
 
 TEST(ApplyEveryEquationStep, BuiltForTheGpu_HasAnAddress) {

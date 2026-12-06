@@ -163,6 +163,11 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
       BuildCountedEntry("pressure: connections", kFace, kElementBytes<CellConnection>),
       BuildGivenEntry("pressure: connection offsets", cell_count + 1, kIndexBytes),
       BuildGivenEntry("pressure: connection pairs", 2 * face_piece_count, 2 * kIndexBytes),
+      // The GPU half of BuildPressureEquations, on either processor: the flag of each face place that is a connection,
+      // and the blob of each equation as the destination of the grouping by blob and the equations listed by blob.
+      BuildCountedEntry("pressure: connection flags", kFace, kIndexBytes),
+      BuildCountedEntry("pressure: equation blob destinations", kCell, kIndexBytes),
+      BuildCountedEntry("pressure: equation blob order", kCell, kIndexBytes),
       BuildGivenEntry("pressure: ladder own weights", ladder_cell_items, kDoubleBytes),
       BuildGivenEntry("pressure: ladder connection weights", ladder_connection_items, kDoubleBytes),
       BuildGivenEntry("pressure: ladder member lists", ladder_cell_items, kIndexBytes),

@@ -5,6 +5,7 @@
 #include <span>
 #include <vector>
 
+#include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/scalar_math.h"
 #include "fluidity/base/vec3.h"
@@ -17,12 +18,23 @@
 #include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/label_propagation.h"
+#include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_equations_steps.h"
 #include "fluidity/pressure/pressure_error.h"
+
+#if defined(FLUIDITY_HAS_GPU)
+#include <utility>
+
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/base/stable_order.h"
+#include "fluidity/pressure/failure_mapping.h"
+#include "fluidity/pressure/pressure_equations_gpu.h"
+#include "fluidity/pressure/pressure_status_record.h"
+#endif
 
 namespace fluidity::pressure {
 namespace {
@@ -149,7 +161,10 @@ CheckArraysHoldTheGrid(const EquationInputs& inputs, const PressureBuffers& buff
   const bool do_blob_arrays_hold_the_grid = arrays.blob_labels.size() >= cell_place_count
       && arrays.blobs.size() >= cell_place_count && arrays.block_partials.size() >= cell_place_count
       && arrays.first_partial_of_group.size() >= cell_place_count + 1 && arrays.group_totals.size() >= cell_place_count
-      && !arrays.solve_vectors.empty() && arrays.solve_vectors[0].size() >= cell_place_count;
+      && !arrays.solve_vectors.empty() && arrays.solve_vectors[0].size() >= cell_place_count
+      && arrays.connection_offsets.size() >= cell_place_count + 1 && arrays.connection_flags.size() >= face_place_count
+      && arrays.equation_blob_destinations.size() >= cell_place_count
+      && arrays.equation_blob_order.size() >= cell_place_count;
   if (!do_arrays_hold_the_grid || !do_blob_arrays_hold_the_grid) {
     return BuildFailure(PressureError::kBadInput, block_count_value);
   }
@@ -169,24 +184,29 @@ CheckArraysHoldTheGrid(const EquationInputs& inputs, const PressureBuffers& buff
   return {};
 }
 
-// For this file only: step 6. Checks that the grid, the buffers and every array are on the CPU: the GPU half of the
-// build is not written.
-std::expected<void, PressureFailure>
-CheckProcessorIsTheCpu(const EquationInputs& inputs, const PressureBuffers& buffers) {
-  const bool are_arrays_on_the_cpu = inputs.grid->run_on() == RunOn::kCpu && buffers.run_on() == RunOn::kCpu
-      && inputs.geometry.cells->run_on() == RunOn::kCpu && inputs.geometry.face_pieces->run_on() == RunOn::kCpu
-      && inputs.velocity_before_pressure->run_on() == RunOn::kCpu && inputs.mixture_density->run_on() == RunOn::kCpu
-      && inputs.bulk_stiffness->run_on() == RunOn::kCpu && inputs.carried_pressure->run_on() == RunOn::kCpu
-      && (inputs.added_volume_rate == nullptr || inputs.added_volume_rate->run_on() == RunOn::kCpu);
-  const bool is_gas_on_the_cpu = inputs.gas_pressure_above_atmosphere == nullptr
-      || (inputs.gas_pressure_above_atmosphere->run_on() == RunOn::kCpu
-          && inputs.holds_tracked_gas->run_on() == RunOn::kCpu);
-  const bool are_pockets_on_the_cpu =
-      inputs.air_pockets == nullptr || inputs.air_pockets->pocket_of_cell->run_on() == RunOn::kCpu;
-  if (!are_arrays_on_the_cpu || !is_gas_on_the_cpu || !are_pockets_on_the_cpu) {
+// For this file only: step 6. Checks that the grid, the buffers and every array are on one processor, and that this
+// processor can run: the CPU, or a GPU in a build with GPU code and a usable GPU. The material boundaries, the air
+// pockets' list, the free solids and their pushes are always CPU memory.
+std::expected<void, PressureFailure> CheckProcessors(const EquationInputs& inputs, const PressureBuffers& buffers) {
+  const RunOn run_on = inputs.grid->run_on();
+  bool are_arrays_on_one_processor = inputs.geometry.cells->run_on() == run_on
+      && inputs.geometry.face_pieces->run_on() == run_on && inputs.velocity_before_pressure->run_on() == run_on
+      && inputs.mixture_density->run_on() == run_on && inputs.bulk_stiffness->run_on() == run_on
+      && inputs.carried_pressure->run_on() == run_on;
+  if (inputs.added_volume_rate != nullptr) {
+    are_arrays_on_one_processor = are_arrays_on_one_processor && inputs.added_volume_rate->run_on() == run_on;
+  }
+  if (inputs.gas_pressure_above_atmosphere != nullptr) {
+    are_arrays_on_one_processor = are_arrays_on_one_processor
+        && inputs.gas_pressure_above_atmosphere->run_on() == run_on && inputs.holds_tracked_gas->run_on() == run_on;
+  }
+  if (inputs.air_pockets != nullptr) {
+    are_arrays_on_one_processor = are_arrays_on_one_processor && inputs.air_pockets->pocket_of_cell->run_on() == run_on;
+  }
+  if (!are_arrays_on_one_processor) {
     return BuildFailure(PressureError::kRunOnCallFailed);
   }
-  return {};
+  return CheckCallIsOnOneProcessor(run_on, buffers.run_on(), run_on);
 }
 
 // For this file only: pass kPassEquations on the CPU. Visits the cell places in ascending order, numbers the cells that
@@ -664,6 +684,628 @@ std::vector<double> ToPocketPressures(const AirPockets* air_pockets) {
   return pressures;
 }
 
+// For this file only: what the build found: the numbers of equations, connections and blobs.
+struct EquationCounts {
+  std::uint32_t equation_count = 0;
+  std::uint32_t connection_count = 0;
+  std::uint32_t blob_count = 0;
+};
+
+// For this file only: the passes of the build on the CPU, from the equations to the sealed check of the blobs.
+std::expected<EquationCounts, PressureFailure>
+BuildOnCpu(const EquationInputs& inputs, EquationCall& call, PressureArrays& arrays) {
+  const std::expected<std::uint32_t, PressureFailure> equation_count = ApplyEquationPass(call, arrays);
+  if (!equation_count.has_value()) {
+    return std::unexpected(equation_count.error());
+  }
+  call.equation_count = *equation_count;
+  const std::uint32_t face_place_count = (call.cell_place_count / static_cast<std::uint32_t>(grid::kCellPlacesPerBlock))
+      * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+  const std::expected<std::uint32_t, PressureFailure> connection_count =
+      ApplyConnectionPass(call, face_place_count, arrays.connections.data());
+  if (!connection_count.has_value()) {
+    return std::unexpected(connection_count.error());
+  }
+  if (const std::expected<void, PressureFailure> balanced = ApplyBalancePass(
+          call,
+          face_place_count,
+          arrays.connections.data(),
+          *connection_count,
+          arrays.cell_equations.data()
+      );
+      !balanced.has_value()) {
+    return std::unexpected(balanced.error());
+  }
+  if (const std::expected<void, PressureFailure> summed =
+          ApplyBalanceSumPass(arrays.cell_equations.data(), call.equation_count);
+      !summed.has_value()) {
+    return std::unexpected(summed.error());
+  }
+  if (const std::expected<void, PressureFailure> built_masses =
+          ApplyFreeSolidPass(inputs.free_solids, arrays.guided_inverse_masses.data());
+      !built_masses.has_value()) {
+    return std::unexpected(built_masses.error());
+  }
+  if (const std::expected<void, PressureFailure> checked_pushes =
+          ApplyPushPass(inputs.free_solid_pushes, inputs.free_solids.size(), *equation_count);
+      !checked_pushes.has_value()) {
+    return std::unexpected(checked_pushes.error());
+  }
+  const std::expected<std::uint32_t, PressureFailure> blob_count = BuildBlobsOfEquations(
+      arrays,
+      *equation_count,
+      *connection_count,
+      inputs.free_solid_pushes,
+      inputs.sealed_blob_check,
+      inputs.max_volume_error_rate
+  );
+  if (!blob_count.has_value()) {
+    return std::unexpected(blob_count.error());
+  }
+  return EquationCounts{
+      .equation_count = *equation_count,
+      .connection_count = *connection_count,
+      .blob_count = *blob_count,
+  };
+}
+
+#if defined(FLUIDITY_HAS_GPU)
+// For this file only: what the stages of one GPU call share: the call's arrays as plain GPU pointers, the state (the
+// status record and the failure), the counts found so far and the blob check of the rates.
+struct GpuStages {
+  EquationCall call{};
+  EquationGpuWork work{};
+  Buffer<EquationGpuState> state;
+  PressureArrays* arrays = nullptr;
+  std::uint32_t equation_count = 0;
+  std::uint32_t connection_count = 0;
+  std::uint32_t blob_count = 0;
+  const double* added_volume_rate = nullptr;  // GPU memory, one per cell place; only ApplyAddedVolumeRate sets it.
+  double max_volume_error_rate = 0;
+  MismatchCheck mismatch_check = MismatchCheck::kChecked;
+};
+
+// For this file only: the failure of a GPU call that did not end as kDone.
+PressureFailure ToGpuFailure(RunOnCallStatus status) {
+  // A launch asks for no memory, so no bytes are asked.
+  return ToPressureFailure(ToBufferError(status), 0);
+}
+
+// For this file only: the failure of a buffer call, with `bytes` the bytes asked.
+std::unexpected<PressureFailure> BuildBufferFailure(BufferError error, std::uint64_t bytes) {
+  return std::unexpected(ToPressureFailure(error, bytes));
+}
+
+// For this file only: the result of a launch as a result of the stage.
+std::expected<void, PressureFailure> CheckLaunch(RunOnCallStatus status) {
+  if (status != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(status));
+  }
+  return {};
+}
+
+// For this file only: reads the state of the call from the GPU. The copy waits for the GPU, so it also reports an error
+// of the work before it.
+std::expected<EquationGpuState, PressureFailure> ReadGpuState(const Buffer<EquationGpuState>& state) {
+  EquationGpuState on_cpu;
+  const std::expected<void, BufferError> read = ReadBuffer<EquationGpuState>(state, std::span(&on_cpu, 1));
+  if (!read.has_value()) {
+    return BuildBufferFailure(read.error(), kEquationGpuStateBytes);
+  }
+  return on_cpu;
+}
+
+// For this file only: reads item `index` of a GPU buffer of 32-bit values.
+std::expected<std::uint32_t, PressureFailure> ReadGpuValue(const Buffer<std::uint32_t>& values, std::size_t index) {
+  std::uint32_t on_cpu = 0;
+  const std::expected<void, BufferError> read = ReadBuffer<std::uint32_t>(values, index, std::span(&on_cpu, 1));
+  if (!read.has_value()) {
+    return BuildBufferFailure(read.error(), sizeof(std::uint32_t));
+  }
+  return on_cpu;
+}
+
+// For this file only: the failure the state holds after a stage whose items offer keys, or success when the status
+// record holds none. The smallest key is the CPU half's first failure, since the key orders by pass, then place. The
+// key kInternalFaultFailureKey is the fault; a key that no thread holds leaves the fault the state started with.
+std::expected<void, PressureFailure> ReportFailureOfStage(GpuStages& stages, EquationFailureStage stage) {
+  const std::expected<EquationGpuState, PressureFailure> found = ReadGpuState(stages.state);
+  if (!found.has_value()) {
+    return std::unexpected(found.error());
+  }
+  const std::uint64_t failure_key = found->status.failure_key;
+  if (failure_key == kNoFailureKey) {
+    return {};
+  }
+  if (failure_key == kInternalFaultFailureKey) {
+    return BuildFailure(PressureError::kInternalFault);
+  }
+  if (const std::expected<void, PressureFailure> started = CheckLaunch(WriteEquationFailureOnGpu(
+          stage,
+          stages.call,
+          stages.work,
+          stages.equation_count,
+          stages.added_volume_rate,
+          stages.max_volume_error_rate,
+          stages.mismatch_check,
+          failure_key,
+          stages.state.data()
+      ));
+      !started.has_value()) {
+    return started;
+  }
+  const std::expected<EquationGpuState, PressureFailure> written = ReadGpuState(stages.state);
+  if (!written.has_value()) {
+    return std::unexpected(written.error());
+  }
+  return std::unexpected(written->failure);
+}
+
+// For this file only: the end of a stage: the launch's own status, then the failure the items offered.
+std::expected<void, PressureFailure>
+FinishStage(GpuStages& stages, EquationFailureStage stage, RunOnCallStatus launched) {
+  if (const std::expected<void, PressureFailure> checked = CheckLaunch(launched); !checked.has_value()) {
+    return checked;
+  }
+  return ReportFailureOfStage(stages, stage);
+}
+
+// For this file only: the exclusive prefix sum of the first `count` entries of `values` in place, and the total, which
+// the sum leaves in the entry after them.
+std::expected<std::uint32_t, PressureFailure>
+ApplyPrefixSumOnGpu(Buffer<std::uint32_t>& values, std::size_t count, OrderBuffers& order_buffers) {
+  if (const std::expected<void, BufferError> summed = ComputeExclusivePrefixSum(values, count, values, order_buffers);
+      !summed.has_value()) {
+    return BuildBufferFailure(summed.error(), 0);
+  }
+  return ReadGpuValue(values, count);
+}
+
+// For this file only: the arrays of the call as the launches read them.
+EquationGpuWork BuildGpuWork(PressureArrays& arrays) {
+  return {
+      .cell_equations = arrays.cell_equations.data(),
+      .connections = arrays.connections.data(),
+      .equation_of_cell = arrays.equation_of_cell.data(),
+      .first_equation_of_block = arrays.first_equation_of_block.data(),
+      .block_sums = arrays.first_partial_of_group.data(),
+      .connection_flags = arrays.connection_flags.data(),
+      .labels = arrays.blob_labels.data(),
+      .run_index = arrays.connection_offsets.data(),
+      .blob_destinations = arrays.equation_blob_destinations.data(),
+      .blob_order = arrays.equation_blob_order.data(),
+      .first_of_group = arrays.first_partial_of_group.data(),
+      .join_pairs = arrays.connection_pairs.data(),
+      .join_count = 0,
+      .blobs = arrays.blobs.data(),
+      .values = arrays.solve_vectors[0].data(),
+      .run_partials = arrays.block_partials.data(),
+      .totals = arrays.group_totals.data(),
+      .blob_of_cell = nullptr,
+  };
+}
+
+// For this file only: the stages of a call on the GPU: the state (reset) and the arrays of `arrays`.
+std::expected<GpuStages, PressureFailure> BuildGpuStages(const EquationCall& call, PressureArrays& arrays) {
+  auto built = BuildBuffer<EquationGpuState>(RunOn::kGpu, 1);
+  if (!built.has_value()) {
+    return BuildBufferFailure(built.error(), kEquationGpuStateBytes);
+  }
+  GpuStages stages = {
+      .call = call,
+      .work = BuildGpuWork(arrays),
+      .state = std::move(*built),
+      .arrays = &arrays,
+  };
+  if (const std::expected<void, PressureFailure> reset = CheckLaunch(ResetEquationStateOnGpu(stages.state.data()));
+      !reset.has_value()) {
+    return std::unexpected(reset.error());
+  }
+  return stages;
+}
+
+// For this file only: pass kPassEquations and kPassConnections, then the balances and the check of the sums, on the
+// GPU. The equation index of a cell place is the exclusive prefix sum of the equation counts of the cell blocks plus
+// the cells of its block before it; the connections are placed by the prefix sum of the counts of their flags the same
+// way.
+std::expected<void, PressureFailure> BuildEquationPassesOnGpu(GpuStages& stages, OrderBuffers& order_buffers) {
+  PressureArrays& arrays = *stages.arrays;
+  const std::uint32_t block_count =
+      stages.call.cell_place_count / static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  if (const std::expected<void, PressureFailure> counted =
+          CheckLaunch(ComputeEquationBlockCountsOnGpu(stages.call, stages.work, block_count));
+      !counted.has_value()) {
+    return counted;
+  }
+  const std::expected<std::uint32_t, PressureFailure> equation_count =
+      ApplyPrefixSumOnGpu(arrays.first_partial_of_group, block_count, order_buffers);
+  if (!equation_count.has_value()) {
+    return std::unexpected(equation_count.error());
+  }
+  stages.equation_count = *equation_count;
+  stages.call.equation_count = *equation_count;
+  if (const std::expected<void, PressureFailure> numbered = FinishStage(
+          stages,
+          EquationFailureStage::kBuildPasses,
+          ApplyEquationPassOnGpu(stages.call, stages.work, stages.state.data())
+      );
+      !numbered.has_value()) {
+    return numbered;
+  }
+  if (const std::expected<void, PressureFailure> chosen = FinishStage(
+          stages,
+          EquationFailureStage::kBuildPasses,
+          ApplyConnectionChoiceOnGpu(stages.call, stages.work, stages.state.data())
+      );
+      !chosen.has_value()) {
+    return chosen;
+  }
+  if (const std::expected<void, PressureFailure> counted =
+          CheckLaunch(ComputeConnectionBlockCountsOnGpu(stages.work, block_count));
+      !counted.has_value()) {
+    return counted;
+  }
+  const std::expected<std::uint32_t, PressureFailure> connection_count =
+      ApplyPrefixSumOnGpu(arrays.first_partial_of_group, block_count, order_buffers);
+  if (!connection_count.has_value()) {
+    return std::unexpected(connection_count.error());
+  }
+  stages.connection_count = *connection_count;
+  if (const std::expected<void, PressureFailure> written =
+          CheckLaunch(ApplyConnectionEntriesOnGpu(stages.call, stages.work));
+      !written.has_value()) {
+    return written;
+  }
+  if (const std::expected<void, PressureFailure> balanced = FinishStage(
+          stages,
+          EquationFailureStage::kBuildPasses,
+          ApplyBalancesOnGpu(stages.call, stages.work, stages.connection_count, stages.state.data())
+      );
+      !balanced.has_value()) {
+    return balanced;
+  }
+  return FinishStage(
+      stages,
+      EquationFailureStage::kBuildPasses,
+      ApplyBalanceSumsOnGpu(stages.call, stages.work, stages.state.data())
+  );
+}
+
+// For this file only: pass kPassFreeSolids and kPassPushes for a GPU call. The free solids and their pushes are CPU
+// memory and a few values, so the two passes run on the CPU, in the CPU half's code, and G of each free solid is then
+// copied to the GPU.
+std::expected<void, PressureFailure>
+ApplyFreeSolidPassesOnGpu(const EquationInputs& inputs, std::uint32_t equation_count, PressureArrays& arrays) {
+  std::vector<GuidedInverseMass> inverse_masses(inputs.free_solids.size());
+  if (const std::expected<void, PressureFailure> built_masses =
+          ApplyFreeSolidPass(inputs.free_solids, inverse_masses.data());
+      !built_masses.has_value()) {
+    return built_masses;
+  }
+  if (!inverse_masses.empty()) {
+    if (const std::expected<void, BufferError> written = WriteBuffer<GuidedInverseMass>(
+            std::span<const GuidedInverseMass>(inverse_masses),
+            arrays.guided_inverse_masses
+        );
+        !written.has_value()) {
+      return BuildBufferFailure(written.error(), inverse_masses.size() * sizeof(GuidedInverseMass));
+    }
+  }
+  return ApplyPushPass(inputs.free_solid_pushes, inputs.free_solids.size(), equation_count);
+}
+
+// For this file only: the totals of the blobs of `stages.work.values` in work.totals, as ApplyGroupTotalsOfBlobs sums
+// them (design step 20): the equations listed by blob (BuildGroupsByDestination: ascending blob, each in ascending
+// equation), one partial for each run of one blob in one cell block, a tree over each blob's partials.
+std::expected<void, PressureFailure> ApplyGroupTotalsOnGpu(const GpuStages& stages, OrderBuffers& order_buffers) {
+  PressureArrays& arrays = *stages.arrays;
+  if (stages.equation_count == 0 || stages.blob_count == 0) {
+    return {};
+  }
+  if (const std::expected<void, PressureFailure> keyed =
+          CheckLaunch(WriteBlobDestinationsOnGpu(stages.work, stages.equation_count));
+      !keyed.has_value()) {
+    return keyed;
+  }
+  if (const std::expected<void, BufferError> grouped = BuildGroupsByDestination(
+          arrays.equation_blob_destinations,
+          stages.equation_count,
+          stages.blob_count,
+          arrays.first_partial_of_group,
+          arrays.equation_blob_order,
+          order_buffers
+      );
+      !grouped.has_value()) {
+    return BuildBufferFailure(grouped.error(), 0);
+  }
+  if (const std::expected<void, PressureFailure> marked =
+          CheckLaunch(MarkBlobRunsOnGpu(stages.work, stages.equation_count));
+      !marked.has_value()) {
+    return marked;
+  }
+  if (const std::expected<std::uint32_t, PressureFailure> run_count =
+          ApplyPrefixSumOnGpu(arrays.connection_offsets, stages.equation_count, order_buffers);
+      !run_count.has_value()) {
+    return std::unexpected(run_count.error());
+  }
+  return CheckLaunch(ApplyBlobTotalsOnGpu(stages.work, stages.equation_count, stages.blob_count));
+}
+
+// For this file only: the right-hand side of each equation, the total of each blob and its rate and sealed check, on
+// the GPU: ApplyBlobRates. A right-hand side that is not finite in a kSealed blob fails first (the cells' kind of item
+// of kPassBlobs), then the blobs' totals (the blobs' kind).
+std::expected<void, PressureFailure> ApplyBlobRatesOnGpuStages(GpuStages& stages, OrderBuffers& order_buffers) {
+  if (const std::expected<void, PressureFailure> summed = FinishStage(
+          stages,
+          EquationFailureStage::kBlobCells,
+          ApplyRightHandSidesOnGpu(
+              stages.call,
+              stages.work,
+              stages.equation_count,
+              stages.connection_count,
+              stages.state.data()
+          )
+      );
+      !summed.has_value()) {
+    return summed;
+  }
+  if (const std::expected<void, PressureFailure> totalled = ApplyGroupTotalsOnGpu(stages, order_buffers);
+      !totalled.has_value()) {
+    return totalled;
+  }
+  return FinishStage(
+      stages,
+      EquationFailureStage::kBlobs,
+      ApplyBlobRatesOnGpu(
+          stages.work,
+          stages.blob_count,
+          stages.max_volume_error_rate,
+          stages.mismatch_check,
+          stages.state.data()
+      )
+  );
+}
+
+// For this file only: step 16 on the GPU. The label passes (connections, the joins of the free solids, pointer jumps)
+// until a pass lowers nothing, the numbering of the blobs from the prefix sum of the roots, the classes, the filled
+// volumes, the rates and the sealed check. Returns the number of blobs.
+std::expected<std::uint32_t, PressureFailure>
+BuildBlobsOnGpu(GpuStages& stages, std::span<const FreeSolidPush> pushes, OrderBuffers& order_buffers) {
+  PressureArrays& arrays = *stages.arrays;
+  const std::uint32_t equation_count = stages.equation_count;
+  std::vector<std::uint64_t> joins;
+  for (std::size_t push = 1; push < pushes.size(); ++push) {
+    if (pushes[push].solid_index == pushes[push - 1].solid_index) {
+      joins.push_back(ToJoinPair(pushes[push - 1].equation_index, pushes[push].equation_index));
+    }
+  }
+  if (joins.size() > arrays.connection_pairs.size()) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(joins.size()));
+  }
+  if (!joins.empty()) {
+    if (const std::expected<void, BufferError> written =
+            WriteBuffer<std::uint64_t>(std::span<const std::uint64_t>(joins), arrays.connection_pairs);
+        !written.has_value()) {
+      return BuildBufferFailure(written.error(), joins.size() * sizeof(std::uint64_t));
+    }
+  }
+  stages.work.join_count = static_cast<std::uint32_t>(joins.size());
+  if (equation_count == 0) {
+    return 0U;
+  }
+  if (const std::expected<void, PressureFailure> started =
+          CheckLaunch(ApplyStartLabelsOnGpu(stages.work, equation_count));
+      !started.has_value()) {
+    return std::unexpected(started.error());
+  }
+  const std::uint64_t pass_limit = std::uint64_t{equation_count} + 2;
+  bool is_settled = false;
+  for (std::uint64_t pass = 0; pass < pass_limit && !is_settled; ++pass) {
+    if (const std::expected<void, PressureFailure> passed = CheckLaunch(
+            ApplyBlobLabelPassOnGpu(stages.work, equation_count, stages.connection_count, stages.state.data())
+        );
+        !passed.has_value()) {
+      return std::unexpected(passed.error());
+    }
+    const std::expected<EquationGpuState, PressureFailure> found = ReadGpuState(stages.state);
+    if (!found.has_value()) {
+      return std::unexpected(found.error());
+    }
+    is_settled = found->is_label_lowered == 0;
+  }
+  if (!is_settled) {
+    return BuildFailure(PressureError::kInternalFault, static_cast<double>(pass_limit));
+  }
+  if (const std::expected<void, PressureFailure> flagged =
+          CheckLaunch(WriteRootFlagsOnGpu(stages.work, equation_count));
+      !flagged.has_value()) {
+    return std::unexpected(flagged.error());
+  }
+  const std::expected<std::uint32_t, PressureFailure> blob_count =
+      ApplyPrefixSumOnGpu(arrays.connection_offsets, equation_count, order_buffers);
+  if (!blob_count.has_value()) {
+    return blob_count;
+  }
+  stages.blob_count = *blob_count;
+  if (const std::expected<void, PressureFailure> numbered = FinishStage(
+          stages,
+          EquationFailureStage::kBuildPasses,
+          ApplyBlobNumbersOnGpu(stages.work, equation_count, stages.state.data())
+      );
+      !numbered.has_value()) {
+    return std::unexpected(numbered.error());
+  }
+  if (const std::expected<void, PressureFailure> classed =
+          CheckLaunch(ApplyBlobClassesOnGpu(stages.work, equation_count, stages.connection_count, stages.blob_count));
+      !classed.has_value()) {
+    return std::unexpected(classed.error());
+  }
+  if (const std::expected<void, PressureFailure> valued =
+          CheckLaunch(WriteFilledVolumeValuesOnGpu(stages.work, equation_count));
+      !valued.has_value()) {
+    return std::unexpected(valued.error());
+  }
+  if (const std::expected<void, PressureFailure> totalled = ApplyGroupTotalsOnGpu(stages, order_buffers);
+      !totalled.has_value()) {
+    return std::unexpected(totalled.error());
+  }
+  if (const std::expected<void, PressureFailure> filled =
+          CheckLaunch(WriteBlobFilledVolumesOnGpu(stages.work, stages.blob_count));
+      !filled.has_value()) {
+    return std::unexpected(filled.error());
+  }
+  if (const std::expected<void, PressureFailure> rated = ApplyBlobRatesOnGpuStages(stages, order_buffers);
+      !rated.has_value()) {
+    return std::unexpected(rated.error());
+  }
+  return stages.blob_count;
+}
+
+// For this file only: copies the CPU memory a GPU call reads to GPU arrays of the buffers, and points `call` at them:
+// the material boundaries (to the buffers' material_boundaries) and the pressures of the air pockets (to group_totals,
+// which the blobs' sums use only after the connection pass is done).
+std::expected<void, PressureFailure> WriteCpuInputsToGpu(
+    const EquationInputs& inputs,
+    std::span<const double> pocket_pressures,
+    PressureArrays& arrays,
+    EquationCall& call
+) {
+  if (!inputs.material_boundaries.empty()) {
+    if (const std::expected<void, BufferError> written =
+            WriteBuffer<MaterialBoundary>(inputs.material_boundaries, arrays.material_boundaries);
+        !written.has_value()) {
+      return BuildBufferFailure(written.error(), inputs.material_boundaries.size_bytes());
+    }
+    call.material_boundaries = arrays.material_boundaries.data();
+  }
+  if (!pocket_pressures.empty()) {
+    if (pocket_pressures.size() > arrays.group_totals.size()) {
+      return BuildFailure(PressureError::kBadInput, static_cast<double>(pocket_pressures.size()));
+    }
+    if (const std::expected<void, BufferError> written = WriteBuffer<double>(pocket_pressures, arrays.group_totals);
+        !written.has_value()) {
+      return BuildBufferFailure(written.error(), pocket_pressures.size_bytes());
+    }
+    call.pocket_pressure_above_atmosphere = arrays.group_totals.data();
+  }
+  return {};
+}
+
+// For this file only: the whole build on the GPU, from the equations to the sealed check of the blobs.
+std::expected<EquationCounts, PressureFailure> BuildOnGpu(
+    const EquationInputs& inputs,
+    std::span<const double> pocket_pressures,
+    PressureArrays& arrays,
+    EquationCall& call
+) {
+  if (const std::expected<void, PressureFailure> written = WriteCpuInputsToGpu(inputs, pocket_pressures, arrays, call);
+      !written.has_value()) {
+    return std::unexpected(written.error());
+  }
+  if (!arrays.order_buffers.has_value()) {
+    return BuildFailure(PressureError::kInternalFault);
+  }
+  OrderBuffers& order_buffers = *arrays.order_buffers;
+  std::expected<GpuStages, PressureFailure> stages = BuildGpuStages(call, arrays);
+  if (!stages.has_value()) {
+    return std::unexpected(stages.error());
+  }
+  stages->max_volume_error_rate = inputs.max_volume_error_rate;
+  stages->mismatch_check =
+      inputs.sealed_blob_check == SealedBlobCheck::kWhenBuilt ? MismatchCheck::kChecked : MismatchCheck::kNotChecked;
+  if (const std::expected<void, PressureFailure> passed = BuildEquationPassesOnGpu(*stages, order_buffers);
+      !passed.has_value()) {
+    return std::unexpected(passed.error());
+  }
+  if (const std::expected<void, PressureFailure> solids =
+          ApplyFreeSolidPassesOnGpu(inputs, stages->equation_count, arrays);
+      !solids.has_value()) {
+    return std::unexpected(solids.error());
+  }
+  const std::expected<std::uint32_t, PressureFailure> blob_count =
+      BuildBlobsOnGpu(*stages, inputs.free_solid_pushes, order_buffers);
+  if (!blob_count.has_value()) {
+    return std::unexpected(blob_count.error());
+  }
+  return EquationCounts{
+      .equation_count = stages->equation_count,
+      .connection_count = stages->connection_count,
+      .blob_count = *blob_count,
+  };
+}
+
+// For this file only: ApplyAddedVolumeRate on the GPU: the check of the rates, the rates copied to the equations, then
+// the rates of the blobs and their check, as the CPU half does them.
+std::expected<void, PressureFailure> ApplyAddedVolumeRateOnGpu(
+    const grid::CellValues<double>& added_volume_rate,
+    const PressureEquations& equations,
+    PressureArrays& arrays
+) {
+  const EquationArrays& record = arrays.equation_arrays;
+  if (!arrays.order_buffers.has_value()) {
+    return BuildFailure(PressureError::kInternalFault);
+  }
+  EquationCall call;
+  call.tables = record.tables;
+  call.cell_place_count = record.cell_block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  call.equation_count = record.equation_count;
+  std::expected<GpuStages, PressureFailure> stages = BuildGpuStages(call, arrays);
+  if (!stages.has_value()) {
+    return std::unexpected(stages.error());
+  }
+  stages->equation_count = record.equation_count;
+  stages->connection_count = record.connection_count;
+  stages->blob_count = static_cast<std::uint32_t>(equations.blobs.size());
+  stages->added_volume_rate = added_volume_rate.data();
+  stages->max_volume_error_rate = equations.max_volume_error_rate;
+  stages->mismatch_check = equations.sealed_blob_check == SealedBlobCheck::kWhenRatesApplied
+      ? MismatchCheck::kChecked
+      : MismatchCheck::kNotChecked;
+  if (const std::expected<void, PressureFailure> checked = FinishStage(
+          *stages,
+          EquationFailureStage::kAddedRates,
+          CheckAddedRatesOnGpu(stages->work, stages->added_volume_rate, stages->equation_count, stages->state.data())
+      );
+      !checked.has_value()) {
+    return checked;
+  }
+  if (const std::expected<void, PressureFailure> written =
+          CheckLaunch(WriteAddedRatesOnGpu(stages->work, stages->added_volume_rate, stages->equation_count));
+      !written.has_value()) {
+    return written;
+  }
+  return ApplyBlobRatesOnGpuStages(*stages, *arrays.order_buffers);
+}
+
+// For this file only: ComputeBlobOfCell on the GPU, over the arrays the equations keep.
+std::expected<void, PressureFailure>
+ApplyBlobOfCellOnGpuStage(const PressureEquations& equations, grid::CellValues<std::uint32_t>& blob_of_cell) {
+  const EquationArrays& record = *equations.arrays;
+  auto built = BuildBuffer<EquationGpuState>(RunOn::kGpu, 1);
+  if (!built.has_value()) {
+    return BuildBufferFailure(built.error(), kEquationGpuStateBytes);
+  }
+  Buffer<EquationGpuState> state = std::move(*built);
+  if (const std::expected<void, PressureFailure> reset = CheckLaunch(ResetEquationStateOnGpu(state.data()));
+      !reset.has_value()) {
+    return reset;
+  }
+  GpuStages stages = {.state = std::move(state)};
+  stages.work.cell_equations = record.cell_equations;
+  stages.work.equation_of_cell = record.equation_of_cell;
+  stages.work.blob_of_cell = blob_of_cell.data();
+  stages.equation_count = record.equation_count;
+  stages.blob_count = static_cast<std::uint32_t>(equations.blobs.size());
+  const std::uint32_t cell_place_count =
+      record.cell_block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  return FinishStage(
+      stages,
+      EquationFailureStage::kBlobOfCells,
+      ApplyBlobOfCellOnGpu(stages.work, cell_place_count, stages.equation_count, stages.blob_count, stages.state.data())
+  );
+}
+#endif
+
 }  // namespace
 
 std::expected<PressureEquations, PressureFailure>
@@ -695,8 +1337,7 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
       !checked.has_value()) {
     return std::unexpected(checked.error());
   }
-  if (const std::expected<void, PressureFailure> checked = CheckProcessorIsTheCpu(inputs, buffers);
-      !checked.has_value()) {
+  if (const std::expected<void, PressureFailure> checked = CheckProcessors(inputs, buffers); !checked.has_value()) {
     return std::unexpected(checked.error());
   }
   if (const std::expected<void, PressureFailure> checked = CheckFreeSolidsFitTheBuffers(inputs, buffers);
@@ -705,12 +1346,13 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
   }
 
   const grid::StaggeredGrid& staggered_grid = *inputs.grid;
+  const RunOn run_on = staggered_grid.run_on();
   const std::vector<double> pocket_pressures = ToPocketPressures(inputs.air_pockets);
   if (pocket_pressures.size() > std::numeric_limits<std::uint32_t>::max()) {
     return BuildFailure(PressureError::kBadInput, static_cast<double>(pocket_pressures.size()));
   }
   EquationCall call = {
-      .tables = staggered_grid.tables(RunOn::kCpu),
+      .tables = staggered_grid.tables(run_on),
       .cell_place_count = staggered_grid.counts().cell_blocks * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock),
       .equation_count = 0,
       .cells = inputs.geometry.cells->data(),
@@ -733,73 +1375,46 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
       .surface_tension_with_air = inputs.surface_tension_with_air,
       .lightest_density = inputs.lightest_density,
   };
-  const std::expected<std::uint32_t, PressureFailure> equation_count = ApplyEquationPass(call, arrays);
-  if (!equation_count.has_value()) {
-    return std::unexpected(equation_count.error());
+  EquationCounts counts;
+#if defined(FLUIDITY_HAS_GPU)
+  if (run_on != RunOn::kCpu) {
+    const std::expected<EquationCounts, PressureFailure> built = BuildOnGpu(inputs, pocket_pressures, arrays, call);
+    if (!built.has_value()) {
+      return std::unexpected(built.error());
+    }
+    counts = *built;
   }
-  call.equation_count = *equation_count;
-  const std::uint32_t face_place_count =
-      staggered_grid.counts().cell_blocks * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
-  const std::expected<std::uint32_t, PressureFailure> connection_count =
-      ApplyConnectionPass(call, face_place_count, arrays.connections.data());
-  if (!connection_count.has_value()) {
-    return std::unexpected(connection_count.error());
+#endif
+  if (run_on == RunOn::kCpu) {
+    const std::expected<EquationCounts, PressureFailure> built = BuildOnCpu(inputs, call, arrays);
+    if (!built.has_value()) {
+      return std::unexpected(built.error());
+    }
+    counts = *built;
   }
-  if (const std::expected<void, PressureFailure> balanced = ApplyBalancePass(
-          call,
-          face_place_count,
-          arrays.connections.data(),
-          *connection_count,
-          arrays.cell_equations.data()
-      );
-      !balanced.has_value()) {
-    return std::unexpected(balanced.error());
-  }
-  if (const std::expected<void, PressureFailure> summed =
-          ApplyBalanceSumPass(arrays.cell_equations.data(), call.equation_count);
-      !summed.has_value()) {
-    return std::unexpected(summed.error());
-  }
-  if (const std::expected<void, PressureFailure> built_masses =
-          ApplyFreeSolidPass(inputs.free_solids, arrays.guided_inverse_masses.data());
-      !built_masses.has_value()) {
-    return std::unexpected(built_masses.error());
-  }
-  if (const std::expected<void, PressureFailure> checked_pushes =
-          ApplyPushPass(inputs.free_solid_pushes, inputs.free_solids.size(), *equation_count);
-      !checked_pushes.has_value()) {
-    return std::unexpected(checked_pushes.error());
-  }
-
+  const std::uint32_t equation_count = counts.equation_count;
+  const std::uint32_t connection_count = counts.connection_count;
+  const std::uint32_t blob_count = counts.blob_count;
   EquationArrays& record = arrays.equation_arrays;
   record.cell_equations = arrays.cell_equations.data();
   record.connections = arrays.connections.data();
   record.equation_of_cell = arrays.equation_of_cell.data();
   record.first_equation_of_block = arrays.first_equation_of_block.data();
-  record.equation_count = *equation_count;
-  record.connection_count = *connection_count;
+  record.equation_count = equation_count;
+  record.connection_count = connection_count;
   record.guided_inverse_masses = arrays.guided_inverse_masses.data();
   record.free_solid_push_sums = arrays.free_solid_push_sums.data();
   record.free_solid_count = static_cast<std::uint32_t>(inputs.free_solids.size());
   record.cell_block_count = staggered_grid.counts().cell_blocks;
+  record.tables = staggered_grid.tables(run_on);
+  record.run_on = run_on;
   record.build_number_in_buffers = &arrays.equations_build_number;
-  const std::expected<std::uint32_t, PressureFailure> blob_count = BuildBlobsOfEquations(
-      arrays,
-      *equation_count,
-      *connection_count,
-      inputs.free_solid_pushes,
-      inputs.sealed_blob_check,
-      inputs.max_volume_error_rate
-  );
-  if (!blob_count.has_value()) {
-    return std::unexpected(blob_count.error());
-  }
   ++record.builds_finished;
   arrays.equations_build_number = record.builds_finished;
   return PressureEquations{
-      .blobs = std::span<const PressureBlob>(arrays.blobs.data(), *blob_count),
-      .equation_count = *equation_count,
-      .connection_count = *connection_count,
+      .blobs = std::span<const PressureBlob>(arrays.blobs.data(), blob_count),
+      .equation_count = equation_count,
+      .connection_count = connection_count,
       .step_duration = inputs.geometry.step_duration,
       .grid_version = staggered_grid.version(),
       .velocity_before_pressure = inputs.velocity_before_pressure,
@@ -842,9 +1457,25 @@ std::expected<void, PressureFailure> ApplyAddedVolumeRate(
         }
     );
   }
-  if (added_volume_rate.run_on() != RunOn::kCpu || buffers.run_on() != RunOn::kCpu) {
+  // The rates and the buffers are on one processor, and that processor can run.
+  const RunOn run_on = buffers.run_on();
+  if (added_volume_rate.run_on() != run_on) {
     return fail(PressureFailure{.error = PressureError::kRunOnCallFailed});
   }
+  if (const std::expected<void, PressureFailure> usable = CheckCallIsOnOneProcessor(run_on, run_on, run_on);
+      !usable.has_value()) {
+    return fail(usable.error());
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (run_on != RunOn::kCpu) {
+    if (const std::expected<void, PressureFailure> applied =
+            ApplyAddedVolumeRateOnGpu(added_volume_rate, equations, arrays);
+        !applied.has_value()) {
+      return fail(applied.error());
+    }
+    return {};
+  }
+#endif
   const std::uint32_t equation_count = record.equation_count;
   for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
     const std::uint32_t cell_place = arrays.cell_equations.data()[equation].cell_index.value;
@@ -884,9 +1515,20 @@ ComputeBlobOfCell(const PressureEquations& equations, grid::CellValues<std::uint
   if (!is_bound) {
     return BuildFailure(PressureError::kWrongGridVersion, static_cast<double>(blob_of_cell.block_count()));
   }
-  if (blob_of_cell.run_on() != RunOn::kCpu) {
+  // The equations' arrays and the output are on one processor, and that processor can run.
+  const RunOn run_on = record.run_on;
+  if (blob_of_cell.run_on() != run_on) {
     return BuildFailure(PressureError::kRunOnCallFailed);
   }
+  if (const std::expected<void, PressureFailure> usable = CheckCallIsOnOneProcessor(run_on, run_on, run_on);
+      !usable.has_value()) {
+    return std::unexpected(usable.error());
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (run_on != RunOn::kCpu) {
+    return ApplyBlobOfCellOnGpuStage(equations, blob_of_cell);
+  }
+#endif
   const std::size_t cell_place_count =
       std::size_t{record.cell_block_count} * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
   for (std::size_t cell_place = 0; cell_place < cell_place_count; ++cell_place) {

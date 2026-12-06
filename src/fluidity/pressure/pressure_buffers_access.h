@@ -107,6 +107,12 @@ struct PressureArrays {
   Buffer<std::uint32_t> connection_offsets;  // max_cells + 1.
   // Two per connection, 8 bytes each. The type of the pair comes with the equations task.
   Buffer<std::uint64_t> connection_pairs;
+  // The GPU half of BuildPressureEquations (pressure_equations_gpu.h): the flag of each face place that is a
+  // connection, and, for the blobs' sums, the blob of each equation as the destination of the grouping and the
+  // equations listed by blob.
+  Buffer<std::uint32_t> connection_flags;  // One per face place.
+  Buffer<std::uint32_t> equation_blob_destinations;  // One per cell place.
+  Buffer<std::uint32_t> equation_blob_order;  // One per cell place.
 
   // Entry group 5: the ladder, rungs 1 and up, all rungs together.
   Buffer<double> ladder_own_weights;  // 2 * max_cells.

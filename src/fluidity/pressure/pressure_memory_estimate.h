@@ -46,7 +46,9 @@ namespace fluidity::pressure {
 //     FindMaterialBoundaries: destinations and order (4 bytes per face place each) and group starts (3 values of 4
 //     bytes), counted on both processors; cell equations, equation of each cell, first equation of each
 //     cell block, connections (one per face place at most), connection offsets (max_cells + 1) and connection pairs
-//     (2 per connection, 8 bytes).
+//     (2 per connection, 8 bytes); the lists of the GPU half of BuildPressureEquations: the flag of each face place
+//     that is a connection and, for each cell place, the blob of its equation and the equations listed by blob (4
+//     bytes each).
 //   5 the ladder, rungs 1 and up: own weights (8 bytes), member lists and the coarse cell of each cell (4 bytes),
 //     each 2 * max_cells items; connection weights (8 bytes), 2 * max_face_pieces items. A merge can leave a blob
 //     of more than 32 cells barely shrunk and small blobs pass one to one, so the count is a cap that

@@ -380,6 +380,15 @@ std::expected<void, PressureFailure> BuildArrays(
   then([&] {
     return walk.TakeBuffer("pressure: connection pairs", arrays.connection_pairs);
   });
+  then([&] {
+    return walk.TakeBuffer("pressure: connection flags", arrays.connection_flags);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: equation blob destinations", arrays.equation_blob_destinations);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: equation blob order", arrays.equation_blob_order);
+  });
 
   // Entries 5: the ladder.
   then([&] {

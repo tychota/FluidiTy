@@ -1,0 +1,274 @@
+// The GPU half of BuildPressureEquations, ApplyAddedVolumeRate and ComputeBlobOfCell, private to pressure/: the
+// declarations of what pressure/pressure_equations_gpu.cu defines.
+//
+// Purpose: let pressure/pressure_equations_cpu.cc run the three operations on the GPU without including a CUDA header.
+//
+// Idea: the CPU half has checked the call, copied what lives on the CPU (the material boundaries, the pocket pressures,
+//   G of each free solid, the joins of the free solids) to GPU arrays and chosen the order of the launches. The
+//   functions here are those launches, thin loops over the per-item steps of pressure/pressure_equations_steps.h, one
+//   thread for each cell block, cell place, face place, connection, equation, join, blob or run. The equation index of
+//   a cell is an exclusive prefix sum over the equation counts of the cell blocks (the CPU half makes it with base's
+//   ComputeExclusivePrefixSum), then the cells of a block are numbered in ascending cell place. The connections are
+//   placed the same way: a flag for each face place, the flags counted for each block, their prefix sum, and each
+//   flagged piece writes its connection at the prefix plus the flags before it in its block. So both lists are the
+//   CPU's lists, byte for byte, whatever the order of the threads. The face pieces add to a cell's balance in one
+//   thread for each equation (ascending face place, the CPU's order), and the right-hand side likewise, so no two
+//   threads write one value and no floating-point atomic is used. The blobs are labelled by propagation: each
+//   connection between two equations, and each pair of cells that push one free solid, lowers the labels of its two
+//   ends with an atomic minimum, then every equation jumps to the label its label names; a device flag says a label
+//   fell, and the CPU half repeats the pass until one leaves it at 0. The labels at the end are the smallest equation
+//   of each blob whatever the schedule (pressure/label_propagation.h). The blob of an equation is the count of roots
+//   below its label (an exclusive prefix sum of the root flags). The class of a blob is the smallest rank offered by an
+//   integer atomic minimum. A blob's totals are one partial for each run of equations of one blob in one cell block, in
+//   ascending order (the equations listed by blob with BuildGroupsByDestination, run starts marked, their prefix sum),
+//   and a math::TreeSum over the partials of the blob, the CPU's sums to the bit. A failing item offers its failure key
+//   to the status record of the state with an integer atomic minimum; a launch over one thread then writes the failure
+//   of the item named by the smallest key. The CPU half runs one stage at a time and reads the status after each, so
+//   the failure reported is the CPU half's first. This header is used only when GPU code is compiled in, so the CPU
+//   file names it only under
+//   `#if defined(FLUIDITY_HAS_GPU)`. It uses the C++20 subset and includes no CPU-only header.
+//
+// Same bits: the CPU half and the GPU half run one function for each item, and every sum adds in the order the steps
+//   fix, so every value is the same bits on both processors unless it is NaN, and the GPU functions are compiled
+//   without fused multiply-add.
+//
+// Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container, CUDA 13.4.1) gave the GPU functions of
+//   pressure/pressure_equations_gpu.cu these stack frames, in bytes for each thread, the same on sm_86, sm_89 and
+//   sm_120: WriteBlobTotals 512, the 64 pending sums of math::TreeSum at 8 bytes each; WriteFailure,
+//   WriteRightHandSides, AddBalances, WriteConnections and ChooseConnections 200, the face pieces of one cell and the
+//   records of a piece; every other function 0. No function spills. kEquationStackBytes is the largest, 512 bytes per
+//   thread, under the driver's default stack of 1,024 bytes, so no launch raises the stack limit and the call reserves
+//   no GPU memory beyond its buffers and its state.
+//
+// Owns:    EquationGpuState, kEquationGpuStateBytes, EquationGpuWork, EquationFailureStage, ResetEquationStateOnGpu,
+//          ComputeEquationBlockCountsOnGpu, ApplyEquationPassOnGpu,
+//          ApplyConnectionChoiceOnGpu, ComputeConnectionBlockCountsOnGpu, ApplyConnectionEntriesOnGpu,
+//          ApplyBalancesOnGpu, ApplyBalanceSumsOnGpu, ApplyStartLabelsOnGpu, ApplyBlobLabelPassOnGpu,
+//          WriteRootFlagsOnGpu, ApplyBlobNumbersOnGpu, ApplyBlobClassesOnGpu, WriteBlobDestinationsOnGpu,
+//          WriteFilledVolumeValuesOnGpu, ApplyBlobTotalsOnGpu, WriteBlobFilledVolumesOnGpu, ApplyRightHandSidesOnGpu,
+//          ApplyBlobRatesOnGpu, CheckAddedRatesOnGpu, WriteAddedRatesOnGpu, ApplyBlobOfCellOnGpu,
+//          WriteEquationFailureOnGpu, kEquationStackBytes, ReadEquationStackOnGpu
+// Uses:    RunOnCallStatus (base/run_on_call.h), EquationCall, MismatchCheck (pressure/pressure_equations_steps.h),
+//          CellEquation, CellConnection, PressureBlob (pressure/pressure_equation_types.h), PressureStatusRecord
+//          (pressure/pressure_status_record.h), PressureFailure (pressure/pressure_error.h)
+// Used by: pressure/pressure_equations_cpu.cc, the GPU test of the build, and pressure/pressure_equations_gpu.cu, which
+//          defines them
+// Read:    docs/method-paper/fluidity-method.typ <sec-pressure>
+
+#pragma once
+
+#include <cstdint>
+
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_equations_steps.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_status_record.h"
+
+namespace fluidity::pressure {
+
+// What a call keeps on the GPU: the status record (the smallest failure key offered; its count is not used), the
+// failure that the failure launch writes, and the device flag of a label pass. The failure starts as kInternalFault
+// (ResetEquationStateOnGpu), so a key that no thread holds, which no input gives, reports a fault.
+struct EquationGpuState {
+  PressureStatusRecord status;
+  PressureFailure failure;
+  std::uint32_t is_label_lowered = 0;  // The device flag: 1 once a thread lowered a label in the pass.
+  std::uint32_t reserved = 0;  // Keeps the size a multiple of 8.
+};
+
+// Bytes. The state of a call: the 16-byte status record, the 32-byte failure and two 4-byte words. Checked below.
+inline constexpr std::uint64_t kEquationGpuStateBytes = 56;
+static_assert(sizeof(EquationGpuState) == kEquationGpuStateBytes, "the header states the state's size");
+
+// The arrays the launches read and write, all GPU memory. A launch reads the members it needs; the CPU half fills each
+// one from the buffers before the stage that uses it.
+struct EquationGpuWork {
+  CellEquation* cell_equations = nullptr;  // equation_count entries.
+  CellConnection* connections = nullptr;  // connection_count entries.
+  std::uint32_t* equation_of_cell = nullptr;  // One per cell place.
+  std::uint32_t* first_equation_of_block = nullptr;  // One per cell block.
+  // The counts of the cell blocks, then (after base's exclusive prefix sum, in place) the index of the first equation
+  // or connection of each block, and the total in the entry after the last block: cell blocks + 1 entries.
+  std::uint32_t* block_sums = nullptr;
+  std::uint32_t* connection_flags = nullptr;  // One per face place: 1 for a connection.
+  std::uint32_t* labels = nullptr;  // One per equation; later the rank of each blob.
+  std::uint32_t* run_index = nullptr;  // equation_count + 1: the root flags, then the run flags, as prefix sums.
+  std::uint32_t* blob_destinations = nullptr;  // One per equation: its blob, the destination of the grouping.
+  std::uint32_t* blob_order = nullptr;  // One per equation: the equations listed by blob.
+  std::uint32_t* first_of_group = nullptr;  // blob_count + 1: the first position of each blob in blob_order.
+  const std::uint64_t* join_pairs = nullptr;  // join_count entries: ToJoinPair of two cells pushing one free solid.
+  std::uint32_t join_count = 0;
+  PressureBlob* blobs = nullptr;  // blob_count entries.
+  double* values = nullptr;  // One per equation: the values being summed by blob.
+  double* run_partials = nullptr;  // One per run.
+  double* totals = nullptr;  // One per blob.
+  std::uint32_t* blob_of_cell = nullptr;  // One per cell place: the output of ComputeBlobOfCell.
+};
+
+// Which launch group a failure belongs to: the passes of the build (kPassEquations to kPassBalanceSums, told apart by
+// the key's pass number), the two kinds of item of kPassBlobs, and the passes of the two other calls.
+enum class EquationFailureStage : std::uint8_t {
+  kBuildPasses,
+  kBlobCells,
+  kBlobs,
+  kAddedRates,
+  kBlobOfCells,
+};
+
+// Sets *state (GPU memory) to no failure, the fault failure and the flag 0. One thread. The status of the launch.
+RunOnCallStatus ResetEquationStateOnGpu(EquationGpuState* state);
+
+// Step: one thread for each of `block_count` cell blocks writes work.block_sums[block] = the number of its cells that
+// hold liquid or gas (ComputeEquationCountOfBlockAt).
+RunOnCallStatus
+ComputeEquationBlockCountsOnGpu(const EquationCall& call, const EquationGpuWork& work, std::uint32_t block_count);
+
+// The equation pass: one thread for each cell place writes its equation and equation_of_cell (ApplyEquationAt) and
+// offers the key of a failing cell to state->status. Requires: work.block_sums holds the prefix sums of the counts.
+RunOnCallStatus ApplyEquationPassOnGpu(const EquationCall& call, const EquationGpuWork& work, EquationGpuState* state);
+
+// The choice of the connection pass: one thread for each face place writes work.connection_flags and offers the key of
+// a failing piece. Requires: call.equation_count is set and call.equation_of_cell holds the equation pass's result.
+RunOnCallStatus
+ApplyConnectionChoiceOnGpu(const EquationCall& call, const EquationGpuWork& work, EquationGpuState* state);
+
+// One thread for each of `block_count` cell blocks writes work.block_sums[block] = its number of connections.
+RunOnCallStatus ComputeConnectionBlockCountsOnGpu(const EquationGpuWork& work, std::uint32_t block_count);
+
+// The entries of the connection pass: one thread for each face place with a flag writes its connection at its place in
+// the list. Requires: work.block_sums holds the prefix sums of the block counts.
+RunOnCallStatus ApplyConnectionEntriesOnGpu(const EquationCall& call, const EquationGpuWork& work);
+
+// The balance pass: one thread for each equation sums the flow imbalance and own weight of its cell
+// (ApplyPiecesToBalanceOfEquation) and offers the key of a failing piece (ComputeBalanceFailureKey).
+RunOnCallStatus ApplyBalancesOnGpu(
+    const EquationCall& call,
+    const EquationGpuWork& work,
+    std::uint32_t connection_count,
+    EquationGpuState* state
+);
+
+// The check of the sums: one thread for each equation offers the key of its cell when a sum is not finite.
+RunOnCallStatus ApplyBalanceSumsOnGpu(const EquationCall& call, const EquationGpuWork& work, EquationGpuState* state);
+
+// Writes the start label of every equation: its own index. One thread for each equation.
+RunOnCallStatus ApplyStartLabelsOnGpu(const EquationGpuWork& work, std::uint32_t equation_count);
+
+// One label pass: sets the flag to 0, lowers the labels over every connection between two equations and every join of a
+// free solid with an atomic minimum, then every equation jumps. Any thread that lowers a label sets
+// state->is_label_lowered to 1. The launches are in order on the default stream, so the jumps read what the lowering
+// wrote.
+RunOnCallStatus ApplyBlobLabelPassOnGpu(
+    const EquationGpuWork& work,
+    std::uint32_t equation_count,
+    std::uint32_t connection_count,
+    EquationGpuState* state
+);
+
+// Writes work.run_index[equation] = 1 for an equation that is the label of its own blob (a root) and 0 for another.
+RunOnCallStatus WriteRootFlagsOnGpu(const EquationGpuWork& work, std::uint32_t equation_count);
+
+// After the exclusive prefix sum of the root flags (work.run_index): writes the blob of every equation and a fresh
+// PressureBlob at every root (ApplyBlobNumberAt); offers kInternalFaultFailureKey for labels that did not settle.
+RunOnCallStatus
+ApplyBlobNumbersOnGpu(const EquationGpuWork& work, std::uint32_t equation_count, EquationGpuState* state);
+
+// The classes: every blob's rank starts at the weakest; each connection with an air end offers the strongest rank to
+// the blob of its equation, each equation with a squeeze allowance above 0 offers the middle rank, with an integer
+// atomic minimum; then each blob takes the class of its rank. Three launches in order. Uses work.labels as the ranks.
+RunOnCallStatus ApplyBlobClassesOnGpu(
+    const EquationGpuWork& work,
+    std::uint32_t equation_count,
+    std::uint32_t connection_count,
+    std::uint32_t blob_count
+);
+
+// Writes work.blob_destinations[equation] = the blob of the equation, the destinations of the grouping by blob.
+RunOnCallStatus WriteBlobDestinationsOnGpu(const EquationGpuWork& work, std::uint32_t equation_count);
+
+// Writes work.values[equation] = the filled volume of its cell, the values of the blobs' filled volumes.
+RunOnCallStatus WriteFilledVolumeValuesOnGpu(const EquationGpuWork& work, std::uint32_t equation_count);
+
+// The totals of the blobs of work.values: after work.blob_order and work.first_of_group list the equations by blob, one
+// launch marks the run starts in work.run_index; after their exclusive prefix sum, a launch writes the partial of each
+// run to work.run_partials; a last launch writes work.totals[blob], the math::TreeSum of the blob's partials. This is
+// the first and the third; the CPU half runs the prefix sum between them: MarkBlobRunsOnGpu, then ApplyBlobTotalsOnGpu.
+RunOnCallStatus MarkBlobRunsOnGpu(const EquationGpuWork& work, std::uint32_t equation_count);
+
+// The partials of the runs and the totals of the blobs, after the prefix sum of the run flags. Two launches.
+RunOnCallStatus
+ApplyBlobTotalsOnGpu(const EquationGpuWork& work, std::uint32_t equation_count, std::uint32_t blob_count);
+
+// Writes blobs[blob].filled_volume = work.totals[blob]. One thread for each blob.
+RunOnCallStatus WriteBlobFilledVolumesOnGpu(const EquationGpuWork& work, std::uint32_t blob_count);
+
+// The right-hand sides: one thread for each equation writes work.values[equation] (ApplyRightHandSideAt) and offers the
+// key of its cell when the value of a kSealed blob's cell is not finite.
+RunOnCallStatus ApplyRightHandSidesOnGpu(
+    const EquationCall& call,
+    const EquationGpuWork& work,
+    std::uint32_t equation_count,
+    std::uint32_t connection_count,
+    EquationGpuState* state
+);
+
+// The rates and the check of every blob from work.totals (ApplyBlobRateAt): one thread for each blob.
+RunOnCallStatus ApplyBlobRatesOnGpu(
+    const EquationGpuWork& work,
+    std::uint32_t blob_count,
+    double max_volume_error_rate,
+    MismatchCheck mismatch_check,
+    EquationGpuState* state
+);
+
+// The check of the added volume rates: one thread for each equation offers the key of its cell when its rate (GPU
+// memory, one per cell place) is not finite.
+RunOnCallStatus CheckAddedRatesOnGpu(
+    const EquationGpuWork& work,
+    const double* added_volume_rate,
+    std::uint32_t equation_count,
+    EquationGpuState* state
+);
+
+// Copies the added volume rates to the equations: cell_equations[equation].added_volume_rate = the rate of its cell.
+RunOnCallStatus
+WriteAddedRatesOnGpu(const EquationGpuWork& work, const double* added_volume_rate, std::uint32_t equation_count);
+
+// ComputeBlobOfCell: one thread for each cell place writes work.blob_of_cell (ApplyBlobOfCellAt) and offers the key of
+// a cell whose blob is past the list.
+RunOnCallStatus ApplyBlobOfCellOnGpu(
+    const EquationGpuWork& work,
+    std::uint32_t cell_place_count,
+    std::uint32_t equation_count,
+    std::uint32_t blob_count,
+    EquationGpuState* state
+);
+
+// Lets the item whose key is `failure_key` write its failure to state->failure: one thread decodes the pass and the
+// item from the key (item = place, 1 detail) and rebuilds that item's failure, for the launch group `stage`. Requires:
+// failure_key is the smallest key offered, below kInternalFaultFailureKey, of a stage of this call;
+// `max_volume_error_rate` and `mismatch_check` are those of the blob rates.
+RunOnCallStatus WriteEquationFailureOnGpu(
+    EquationFailureStage stage,
+    const EquationCall& call,
+    const EquationGpuWork& work,
+    std::uint32_t equation_count,
+    const double* added_volume_rate,
+    double max_volume_error_rate,
+    MismatchCheck mismatch_check,
+    std::uint64_t failure_key,
+    EquationGpuState* state
+);
+
+// The local bytes per thread that the stack paragraph of this file's header states, and that the GPU test pins: the
+// largest local memory any GPU function of this half may keep. Bytes.
+inline constexpr std::uint64_t kEquationStackBytes = 512;
+
+// Raises *largest_bytes to the most local memory per thread that any GPU function of this half keeps, as the compiler
+// sized it (cudaFuncGetAttributes, localSizeBytes), among all its GPU functions. Requires: largest_bytes is not null.
+// Fails: kCallFailed  a query failed; every read runs before any error is checked, so *largest_bytes is then raised by
+// every read that succeeded
+RunOnCallStatus ReadEquationStackOnGpu(std::uint64_t* largest_bytes);
+
+}  // namespace fluidity::pressure

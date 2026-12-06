@@ -41,7 +41,12 @@
 //          ComputeFreeSolidFailureKey, ComputePushFailureKey,
 //          ToFreeSolidItemFailure, ToPushItemFailure, kPassBlobs, ComputeBlobFailureKey, ToBlobItemFailure,
 //          ComputeStrongerBlobClass, ComputeStartOfRightHandSide, ApplyConnectionToRightHandSides,
-//          ComputeSealedBlobError
+//          ComputeSealedBlobError, kPassAddedRates, kPassBlobOfCells, ComputeFlowOfPiece,
+//          ComputeEquationCountOfBlockAt, ApplyEquationAt, ApplyConnectionChoiceAt, ComputeConnectionCountOfBlockAt,
+//          ApplyConnectionEntryAt, FindConnectionAt, ApplyPiecesToBalanceOfEquation, CheckBalanceSumsOfEquation,
+//          ApplyJoinedPairAt, ApplyJoinedConnectionAt, ApplyBlobNumberAt, FindBlobOfAirEndAt, ComputeIsBlobRunStartAt,
+//          ComputeRunPartialOfBlobAt, ComputeTotalOfBlobAt, ComputeRightHandSideOfEquation, ApplyRightHandSideAt,
+//          ApplyBlobRateAt, ApplyAddedRateCheckAt, ApplyBlobOfCellAt and the Find...FailureIfKeyMatches of each pass
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), GridTables, FacePieceKind,
 //          ComputeCellWidth, ToSizeLevel, FindCellLow, FindCellHigh (grid/grid_tables.h), FindFacePieces
 //          (grid/touching_cells.h), the id types (grid/grid_ids.h), ComputeFaceDensity, ComputeConnectionCoefficients
@@ -50,7 +55,8 @@
 //          (pressure/pressure_equation_types.h), GuidedInverseMass (pressure/free_solid_guide_math.h), Vec3
 //          (base/vec3.h), PressureError, PressureFailure (pressure/pressure_error.h), ToPressureFailureKey,
 //          kFailureKeyPassLimit (pressure/pressure_status_record.h)
-// Used by: the CPU half of BuildPressureEquations (pressure/pressure_equations_cpu.cc) and the tests of the steps
+// Used by: the CPU half of BuildPressureEquations (pressure/pressure_equations_cpu.cc), its GPU half
+//          (pressure/pressure_equations_gpu.cu) and the tests of the steps
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure>
 
 #pragma once
@@ -58,7 +64,9 @@
 #include <cstdint>
 
 #include "fluidity/base/cpu_and_gpu.h"
+#include "fluidity/base/run_on.h"
 #include "fluidity/base/scalar_math.h"
+#include "fluidity/base/tree_sum.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
@@ -66,6 +74,7 @@
 #include "fluidity/pressure/cell_equation_math.h"
 #include "fluidity/pressure/free_solid_guide_math.h"
 #include "fluidity/pressure/geometry_types.h"
+#include "fluidity/pressure/label_propagation.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_status_record.h"
@@ -121,6 +130,10 @@ struct EquationArrays {
   FreeSolidPushSum* free_solid_push_sums = nullptr;
   std::uint32_t free_solid_count = 0;
   std::uint32_t cell_block_count = 0;  // The cell blocks of the grid: equation_of_cell has 64 of each.
+  // The grid's tables on the processor of the build, kept for the GPU half of ApplyAddedVolumeRate, whose right-hand
+  // sides read the face pieces of each cell. Valid while the equations are.
+  grid::GridTables tables{};
+  RunOn run_on = RunOn::kCpu;  // The processor the arrays above are on.
   // The buffers' own build number (PressureArrays::equations_build_number): the equations of a build are valid while it
   // equals their build_number. Set by the build; null before the first build finished.
   const std::uint64_t* build_number_in_buffers = nullptr;
@@ -601,6 +614,49 @@ ComputeConnectionAt(const EquationCall& call, std::uint32_t face_place) noexcept
   return {.is_connection = true, .connection = connection};
 }
 
+// The flow of one face piece before pressure, or the error that stopped it.
+struct PieceFlow {
+  PressureError error = PressureError::kNone;
+  double magnitude = 0;  // The offending value when error is not kNone.
+  bool has_equation_end = false;  // false: neither end has an equation, `ends` and `flow` are not set.
+  PieceEnds ends{};
+  double flow = 0;  // m3/s along +axis: open_area x velocity_before_pressure + solid_volume_rate.
+};
+
+// Computes the flow before pressure through the face piece at `face_place` (m3/s along +axis) and finds its ends. A
+// piece with no equation end, or of kind kNotAPiece, has none of its values read. Fails: kNotFinite  open_area or
+// solid_volume_rate of a piece with an equation end is not finite (magnitude the value)
+//        kBadInput   the velocity before pressure of such a piece is not finite, or its open_area is negative
+//        kInternalFault  the failures of ComputePieceEnds
+FLUIDITY_CPU_AND_GPU inline PieceFlow ComputeFlowOfPiece(const EquationCall& call, std::uint32_t face_place) noexcept {
+  const PieceEnds ends = ComputePieceEnds(call, face_place);
+  if (ends.error != PressureError::kNone) {
+    return {.error = ends.error, .magnitude = ends.magnitude};
+  }
+  if (ends.equation_low == kNoEquation && ends.equation_high == kNoEquation) {
+    return {};
+  }
+  const FacePieceGeometry piece = call.face_pieces[face_place];
+  const double velocity_before_pressure = call.velocity_before_pressure[face_place];
+  if (!math::IsFinite(piece.open_area)) {
+    return {.error = PressureError::kNotFinite, .magnitude = piece.open_area};
+  }
+  if (!math::IsFinite(piece.solid_volume_rate)) {
+    return {.error = PressureError::kNotFinite, .magnitude = piece.solid_volume_rate};
+  }
+  if (!math::IsFinite(velocity_before_pressure)) {
+    return {.error = PressureError::kBadInput, .magnitude = velocity_before_pressure};
+  }
+  if (piece.open_area < 0.0) {
+    return {.error = PressureError::kBadInput, .magnitude = piece.open_area};
+  }
+  return {
+      .has_equation_end = true,
+      .ends = ends,
+      .flow = (piece.open_area * velocity_before_pressure) + piece.solid_volume_rate,
+  };
+}
+
 // Adds the face piece at `face_place` to the balances of the equations at its ends. Called for every face place in
 // ascending order, so each equation sums its pieces in that order:
 //   flow_imbalance_before_pressure = - sum of s (open_area velocity_before_pressure + solid_volume_rate)
@@ -621,38 +677,23 @@ FLUIDITY_CPU_AND_GPU inline PieceCheck ApplyFacePieceToBalances(
     const CellConnection* connection,
     CellEquation* equations
 ) noexcept {
-  const PieceEnds ends = ComputePieceEnds(call, face_place);
-  if (ends.error != PressureError::kNone) {
-    return {.error = ends.error, .magnitude = ends.magnitude};
+  const PieceFlow piece_flow = ComputeFlowOfPiece(call, face_place);
+  if (piece_flow.error != PressureError::kNone) {
+    return {.error = piece_flow.error, .magnitude = piece_flow.magnitude};
   }
-  const bool has_low_equation = ends.equation_low != kNoEquation;
-  const bool has_high_equation = ends.equation_high != kNoEquation;
-  if (!has_low_equation && !has_high_equation) {
+  if (!piece_flow.has_equation_end) {
     return {};
   }
-  const FacePieceGeometry piece = call.face_pieces[face_place];
-  const double velocity_before_pressure = call.velocity_before_pressure[face_place];
-  if (!math::IsFinite(piece.open_area)) {
-    return {.error = PressureError::kNotFinite, .magnitude = piece.open_area};
-  }
-  if (!math::IsFinite(piece.solid_volume_rate)) {
-    return {.error = PressureError::kNotFinite, .magnitude = piece.solid_volume_rate};
-  }
-  if (!math::IsFinite(velocity_before_pressure)) {
-    return {.error = PressureError::kBadInput, .magnitude = velocity_before_pressure};
-  }
-  if (piece.open_area < 0.0) {
-    return {.error = PressureError::kBadInput, .magnitude = piece.open_area};
-  }
-  const double flow = (piece.open_area * velocity_before_pressure) + piece.solid_volume_rate;
-  if (has_low_equation) {
+  const PieceEnds& ends = piece_flow.ends;
+  const double flow = piece_flow.flow;
+  if (ends.equation_low != kNoEquation) {
     CellEquation& low = equations[ends.equation_low];
     low.flow_imbalance_before_pressure = low.flow_imbalance_before_pressure - flow;
     if (connection != nullptr) {
       low.own_weight = low.own_weight + connection->flow_per_pressure;
     }
   }
-  if (has_high_equation) {
+  if (ends.equation_high != kNoEquation) {
     CellEquation& high = equations[ends.equation_high];
     high.flow_imbalance_before_pressure = high.flow_imbalance_before_pressure + flow;
     if (connection != nullptr) {
@@ -942,5 +983,640 @@ FLUIDITY_CPU_AND_GPU constexpr PressureFailure
 ToConnectionItemFailure(PressureError error, double magnitude, std::uint32_t face_place) noexcept {
   return {.error = error, .face_piece_index = {.value = face_place}, .magnitude = magnitude};
 }
+
+// ---- The steps of the GPU half ----
+//
+// The GPU half runs one launch for each parallel phase, one thread for each item of the phase. The steps below are what
+// a thread does. Each writes only the entries of its own item; the sums that the CPU half adds in one loop are summed
+// for each cell, each equation or each run, in the same order, so every value is the CPU's bits.
+
+// The pass of ApplyAddedVolumeRate (cell place: the added volume rate must be finite). A call of its own, so its key
+// number does not meet kPassEquations. The blobs' keys (kPassBlobs) are those of the build.
+inline constexpr std::uint32_t kPassAddedRates = 1;
+// The pass of ComputeBlobOfCell (cell place: the blob of the cell's equation must be in the list).
+inline constexpr std::uint32_t kPassBlobOfCells = 1;
+static_assert(kPassAddedRates < kFailureKeyPassLimit && kPassBlobOfCells < kFailureKeyPassLimit);
+
+// The cell places of a cell block and the face places of a cell block, as the arrays of the call index them.
+inline constexpr std::uint32_t kEquationCellsPerBlock = 64;
+inline constexpr std::uint32_t kEquationFacesPerBlock = 240;
+static_assert(
+    kEquationCellsPerBlock == grid::kCellPlacesPerBlock && kEquationFacesPerBlock == grid::kFacePlacesPerBlock
+);
+
+// Counts the cells of cell block `block` that have an equation (cells holding liquid or gas).
+FLUIDITY_CPU_AND_GPU inline std::uint32_t
+ComputeEquationCountOfBlockAt(const CellGeometry* cells, std::uint32_t block) {
+  const std::uint32_t first_place = block * kEquationCellsPerBlock;
+  std::uint32_t count = 0;
+  for (std::uint32_t place_in_block = 0; place_in_block < kEquationCellsPerBlock; ++place_in_block) {
+    count += ComputeHasEquation(cells[first_place + place_in_block].content) ? 1U : 0U;
+  }
+  return count;
+}
+
+// The equation pass for the cell at `cell_place`. `equation_index_of_block` holds, for each cell block, the exclusive
+// prefix sum of ComputeEquationCountOfBlockAt over the blocks: the equation index of the block's first equation cell. A
+// cell without an equation gets kNoEquation; a cell with one gets that index plus the count of equation cells before it
+// in its block, and its equation. The thread of a block's first cell also writes first_equation_of_block[block].
+// Returns the key of the cell's failure (ComputeEquationFailureKey) or kNoFailureKey; a failing cell writes no
+// equation. Requires: equation_index_of_block holds a value for every block of the call's cell places.
+// clang-tidy: adjacent parameters of one type name different arrays or counts, in the order of the call.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyEquationAt(
+    const EquationCall& call,
+    const std::uint32_t* equation_index_of_block,
+    std::uint32_t cell_place,
+    CellEquation* cell_equations,
+    std::uint32_t* equation_of_cell,
+    std::uint32_t* first_equation_of_block
+) {
+  const std::uint32_t block = cell_place / kEquationCellsPerBlock;
+  const std::uint32_t place_in_block = cell_place % kEquationCellsPerBlock;
+  const std::uint32_t first_equation = equation_index_of_block[block];
+  if (place_in_block == 0) {
+    first_equation_of_block[block] = first_equation;
+  }
+  if (!ComputeHasEquation(call.cells[cell_place].content)) {
+    equation_of_cell[cell_place] = kNoEquation;
+    return kNoFailureKey;
+  }
+  const CellEquationResult result = ComputeCellEquationAt(call, cell_place);
+  if (result.error != PressureError::kNone) {
+    return ComputeEquationFailureKey(cell_place);
+  }
+  std::uint32_t equations_before = 0;
+  const std::uint32_t first_place = block * kEquationCellsPerBlock;
+  for (std::uint32_t place = first_place; place < cell_place; ++place) {
+    equations_before += ComputeHasEquation(call.cells[place].content) ? 1U : 0U;
+  }
+  const std::uint32_t equation_index = first_equation + equations_before;
+  equation_of_cell[cell_place] = equation_index;
+  cell_equations[equation_index] = result.equation;
+  return kNoFailureKey;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// The failure of the equation at `cell_place` when `failure_key` is its key, else a failure with error kNone.
+FLUIDITY_CPU_AND_GPU inline PressureFailure
+FindEquationFailureIfKeyMatches(const EquationCall& call, std::uint32_t cell_place, std::uint64_t failure_key) {
+  if (failure_key != ComputeEquationFailureKey(cell_place)) {
+    return {};
+  }
+  const CellEquationResult result = ComputeCellEquationAt(call, cell_place);
+  if (result.error == PressureError::kNone) {
+    return {};
+  }
+  return ToEquationItemFailure(result.error, result.magnitude, cell_place);
+}
+
+// The choice of the connection pass for the face piece at `face_place`: writes flags[face_place], 1 for a piece that is
+// a connection and 0 for any other, and returns the key of the piece's failure (ComputeConnectionFailureKey) or
+// kNoFailureKey.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t
+ApplyConnectionChoiceAt(const EquationCall& call, std::uint32_t face_place, std::uint32_t* flags) {
+  const ConnectionResult result = ComputeConnectionAt(call, face_place);
+  if (result.error != PressureError::kNone) {
+    flags[face_place] = 0;
+    return ComputeConnectionFailureKey(face_place);
+  }
+  flags[face_place] = result.is_connection ? 1U : 0U;
+  return kNoFailureKey;
+}
+
+// Counts the connections among the face places of cell block `block`: the sum of its 240 flags.
+FLUIDITY_CPU_AND_GPU inline std::uint32_t
+ComputeConnectionCountOfBlockAt(const std::uint32_t* flags, std::uint32_t block) {
+  const std::uint32_t first_place = block * kEquationFacesPerBlock;
+  std::uint32_t count = 0;
+  for (std::uint32_t place_in_block = 0; place_in_block < kEquationFacesPerBlock; ++place_in_block) {
+    count += flags[first_place + place_in_block];
+  }
+  return count;
+}
+
+// Writes the connection of the face piece at `face_place` to its place in the list: the exclusive prefix sum of the
+// block counts (`connection_index_of_block`) plus the flags set before it in its block. A piece with flag 0 writes
+// nothing. Returns kInternalFaultFailureKey when the flag says connection and the piece is none (the choice and this
+// step compute one function), else kNoFailureKey.
+// clang-tidy: adjacent parameters of one type name different arrays or counts, in the order of the call.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyConnectionEntryAt(
+    const EquationCall& call,
+    const std::uint32_t* flags,
+    const std::uint32_t* connection_index_of_block,
+    std::uint32_t face_place,
+    CellConnection* connections
+) {
+  if (flags[face_place] == 0) {
+    return kNoFailureKey;
+  }
+  const std::uint32_t block = face_place / kEquationFacesPerBlock;
+  std::uint32_t connection_index = connection_index_of_block[block];
+  for (std::uint32_t place = block * kEquationFacesPerBlock; place < face_place; ++place) {
+    connection_index += flags[place];
+  }
+  const ConnectionResult result = ComputeConnectionAt(call, face_place);
+  if (result.error != PressureError::kNone || !result.is_connection) {
+    return kInternalFaultFailureKey;
+  }
+  connections[connection_index] = result.connection;
+  return kNoFailureKey;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// The failure of the connection of the face piece at `face_place` when `failure_key` is its key, else error kNone.
+FLUIDITY_CPU_AND_GPU inline PressureFailure
+FindConnectionFailureIfKeyMatches(const EquationCall& call, std::uint32_t face_place, std::uint64_t failure_key) {
+  if (failure_key != ComputeConnectionFailureKey(face_place)) {
+    return {};
+  }
+  const ConnectionResult result = ComputeConnectionAt(call, face_place);
+  if (result.error == PressureError::kNone) {
+    return {};
+  }
+  return ToConnectionItemFailure(result.error, result.magnitude, face_place);
+}
+
+// Finds the connection of the face piece at `face_place` in the connections sorted by face_piece_index (binary search),
+// or null when the piece is no connection.
+FLUIDITY_CPU_AND_GPU inline const CellConnection*
+FindConnectionAt(const CellConnection* connections, std::uint32_t connection_count, std::uint32_t face_place) noexcept {
+  std::uint32_t low = 0;
+  std::uint32_t high = connection_count;
+  while (low < high) {
+    const std::uint32_t middle = low + ((high - low) / 2);
+    if (connections[middle].face_piece_index.value < face_place) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  const bool is_found = low < connection_count && connections[low].face_piece_index.value == face_place;
+  return is_found ? &connections[low] : nullptr;
+}
+
+// What the balance of one equation found: the error and the face place of the first piece, in ascending face place,
+// that stopped it.
+struct BalanceResult {
+  PressureError error = PressureError::kNone;
+  double magnitude = 0;  // The offending value when error is not kNone.
+  std::uint32_t face_place = grid::kNoIndex;  // The failing piece.
+};
+
+// Sums the face pieces of the equation `equation_index` into its flow imbalance and own weight, in ascending face
+// place: the same additions, in the same order, that ApplyFacePieceToBalances does to this equation over every face
+// place. The equation's own_weight starts as its squeeze allowance and its flow_imbalance_before_pressure at 0.
+// `connections` is the connection list, sorted by face_piece_index, which says which pieces add their
+// flow_per_pressure. Writes only this equation, so no two threads write one value. Fails: the failures of
+// ComputeFlowOfPiece, at the first failing piece; kInternalFault at a piece of the cell that has
+//        no end at this equation (the tables contradict themselves)
+// clang-tidy: adjacent parameters of one type name different arrays or counts, in the order of the call.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline BalanceResult ApplyPiecesToBalanceOfEquation(
+    const EquationCall& call,
+    const CellConnection* connections,
+    std::uint32_t connection_count,
+    std::uint32_t equation_index,
+    CellEquation* cell_equations
+) {
+  CellEquation& equation = cell_equations[equation_index];
+  double flow_imbalance = 0.0;
+  double own_weight = equation.squeeze_allowance;
+  const grid::CellFacePieces pieces = grid::FindFacePieces(call.tables, equation.cell_index);
+  for (int piece = 0; piece < pieces.count; ++piece) {
+    const std::uint32_t face_place = pieces.faces[piece].value;
+    const PieceFlow piece_flow = ComputeFlowOfPiece(call, face_place);
+    if (piece_flow.error != PressureError::kNone) {
+      return {.error = piece_flow.error, .magnitude = piece_flow.magnitude, .face_place = face_place};
+    }
+    const bool is_low = piece_flow.ends.equation_low == equation_index;
+    const bool is_high = piece_flow.ends.equation_high == equation_index;
+    if (!piece_flow.has_equation_end || (!is_low && !is_high)) {
+      return {
+          .error = PressureError::kInternalFault,
+          .magnitude = static_cast<double>(face_place),
+          .face_place = face_place,
+      };
+    }
+    flow_imbalance = is_low ? flow_imbalance - piece_flow.flow : flow_imbalance + piece_flow.flow;
+    const CellConnection* connection = FindConnectionAt(connections, connection_count, face_place);
+    if (connection != nullptr) {
+      own_weight = own_weight + connection->flow_per_pressure;
+    }
+  }
+  equation.flow_imbalance_before_pressure = flow_imbalance;
+  equation.own_weight = own_weight;
+  return {};
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// The failure of the balances of the face piece at `face_place` when `failure_key` is its key
+// (ComputeBalanceFailureKey), else error kNone.
+FLUIDITY_CPU_AND_GPU inline PressureFailure
+FindBalanceFailureIfKeyMatches(const EquationCall& call, std::uint32_t face_place, std::uint64_t failure_key) {
+  if (failure_key != ComputeBalanceFailureKey(face_place)) {
+    return {};
+  }
+  const PieceFlow piece_flow = ComputeFlowOfPiece(call, face_place);
+  if (piece_flow.error == PressureError::kNone) {
+    return {};
+  }
+  return ToConnectionItemFailure(piece_flow.error, piece_flow.magnitude, face_place);
+}
+
+// Checks that the flow imbalance and the own weight of one equation are finite: a sum of finite pieces can overflow.
+// Fails: kNotFinite  one of the two is not finite (magnitude the value; the flow imbalance is checked first)
+FLUIDITY_CPU_AND_GPU inline PieceCheck CheckBalanceSumsOfEquation(const CellEquation& cell) noexcept {
+  if (!math::IsFinite(cell.flow_imbalance_before_pressure)) {
+    return {.error = PressureError::kNotFinite, .magnitude = cell.flow_imbalance_before_pressure};
+  }
+  if (!math::IsFinite(cell.own_weight)) {
+    return {.error = PressureError::kNotFinite, .magnitude = cell.own_weight};
+  }
+  return {};
+}
+
+// The failure of the sums of the cell at `cell_place` when `failure_key` is its key (ComputeBalanceSumFailureKey), else
+// error kNone.
+FLUIDITY_CPU_AND_GPU inline PressureFailure FindBalanceSumFailureIfKeyMatches(
+    const CellEquation* cell_equations,
+    const std::uint32_t* equation_of_cell,
+    std::uint32_t cell_place,
+    std::uint64_t failure_key
+) {
+  if (failure_key != ComputeBalanceSumFailureKey(cell_place) || equation_of_cell[cell_place] == kNoEquation) {
+    return {};
+  }
+  const PieceCheck checked = CheckBalanceSumsOfEquation(cell_equations[equation_of_cell[cell_place]]);
+  if (checked.error == PressureError::kNone) {
+    return {};
+  }
+  return ToEquationItemFailure(checked.error, checked.magnitude, cell_place);
+}
+
+// ---- The blobs ----
+
+// Packs the two equations of one join (two cells that push one free solid) into one 64-bit word: low in the low half.
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t
+ToJoinPair(std::uint32_t first_equation, std::uint32_t second_equation) noexcept {
+  return (std::uint64_t{second_equation} << 32U) | std::uint64_t{first_equation};
+}
+
+// Lowers the labels of the two equations of a join to the smaller of the two, through `lower_label` (an atomic minimum
+// on the device, PlainLabelLowering for one thread at a time). Returns true when a label was lowered.
+template <typename LowerLabel>
+FLUIDITY_CPU_AND_GPU inline bool
+ApplyJoinedPairAt(std::uint32_t* labels, std::uint64_t join_pair, LowerLabel lower_label) {
+  const auto first_equation = static_cast<std::uint32_t>(join_pair & 0xFFFFFFFFULL);
+  const auto second_equation = static_cast<std::uint32_t>(join_pair >> 32U);
+  const bool is_first_lowered = ApplySmallestLabel(labels, first_equation, &second_equation, 1, lower_label);
+  const bool is_second_lowered = ApplySmallestLabel(labels, second_equation, &first_equation, 1, lower_label);
+  return is_first_lowered || is_second_lowered;
+}
+
+// Lowers the labels of the two ends of `connection` when both are equations: the connections between two equation cells
+// join them, an air end joins nothing. Returns true when a label was lowered.
+template <typename LowerLabel>
+FLUIDITY_CPU_AND_GPU inline bool
+ApplyJoinedConnectionAt(std::uint32_t* labels, const CellConnection& connection, LowerLabel lower_label) {
+  if (connection.equation_low == kNoEquation || connection.equation_high == kNoEquation) {
+    return false;
+  }
+  return ApplyJoinedPairAt(labels, ToJoinPair(connection.equation_low, connection.equation_high), lower_label);
+}
+
+// Says whether the equation is the label of its own blob: its label is its own index.
+FLUIDITY_CPU_AND_GPU constexpr bool ComputeIsBlobRootAt(const std::uint32_t* labels, std::uint32_t equation) noexcept {
+  return labels[equation] == equation;
+}
+
+// Numbers the blob of `equation` after the label passes settled: the blob index is the count of roots below the label
+// (`root_index`, the exclusive prefix sum of the root flags), the same index the CPU's numbering gives, since the
+// roots ascend with the equations. A root also starts its PressureBlob: first cell, class kSealed, no volume. Returns
+// kInternalFaultFailureKey for a label above its equation or one that is no root, which settled labels never are.
+// clang-tidy: adjacent parameters of one type name different arrays or counts, in the order of the call.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyBlobNumberAt(
+    const std::uint32_t* labels,
+    const std::uint32_t* root_index,
+    std::uint32_t equation,
+    CellEquation* cell_equations,
+    PressureBlob* blobs
+) {
+  const std::uint32_t label = labels[equation];
+  if (label > equation || labels[label] != label) {
+    return kInternalFaultFailureKey;
+  }
+  const std::uint32_t blob = root_index[label];
+  cell_equations[equation].blob_index = blob;
+  if (label == equation) {
+    blobs[blob] = PressureBlob{.first_cell_index = cell_equations[equation].cell_index};
+  }
+  return kNoFailureKey;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// The rank of a class: 0 for the strongest. A blob takes the smallest rank its connections and cells offer, an integer
+// minimum, so the class does not depend on the order of the threads.
+FLUIDITY_CPU_AND_GPU constexpr std::uint32_t ToBlobRank(BlobClass blob_class) noexcept {
+  return static_cast<std::uint32_t>(blob_class);
+}
+
+// The class of a rank (a rank above the weakest is the weakest).
+FLUIDITY_CPU_AND_GPU constexpr BlobClass ToBlobClass(std::uint32_t blob_rank) noexcept {
+  if (blob_rank == ToBlobRank(BlobClass::kHasReferencePressure)) {
+    return BlobClass::kHasReferencePressure;
+  }
+  return blob_rank == ToBlobRank(BlobClass::kCanBeSqueezed) ? BlobClass::kCanBeSqueezed : BlobClass::kSealed;
+}
+
+// The blob of the equation at the one equation end of `connection` when its other end is an air end, else kNoBlob.
+FLUIDITY_CPU_AND_GPU inline std::uint32_t
+FindBlobOfAirEndAt(const CellConnection& connection, const CellEquation* cell_equations) noexcept {
+  const bool is_low_air = connection.equation_low == kNoEquation;
+  const bool is_high_air = connection.equation_high == kNoEquation;
+  if (is_low_air == is_high_air) {
+    return kNoBlob;
+  }
+  const std::uint32_t equation = is_low_air ? connection.equation_high : connection.equation_low;
+  return cell_equations[equation].blob_index;
+}
+
+// Says whether position `position` of the equations listed by blob (BuildGroupsByDestination: ascending blob, each in
+// ascending equation) starts a run: the first position of a blob, or of a cell block within the blob. A run is the
+// equations of one blob in one cell block, which is one partial of the blob's sum (design step 20).
+FLUIDITY_CPU_AND_GPU inline bool ComputeIsBlobRunStartAt(
+    const CellEquation* cell_equations,
+    const std::uint32_t* order_by_blob,
+    std::uint32_t position
+) noexcept {
+  if (position == 0) {
+    return true;
+  }
+  const CellEquation& current = cell_equations[order_by_blob[position]];
+  const CellEquation& previous = cell_equations[order_by_blob[position - 1]];
+  const bool is_other_blob = current.blob_index != previous.blob_index;
+  const bool is_other_block =
+      (current.cell_index.value / kEquationCellsPerBlock) != (previous.cell_index.value / kEquationCellsPerBlock);
+  return is_other_blob || is_other_block;
+}
+
+// The partial of the run that starts at `position`: the `values` of its equations in ascending equation, one running
+// sum that starts at +0.0, in the unit of the values. The run ends where the blob or the cell block changes or the list
+// ends. Requires: ComputeIsBlobRunStartAt is true at `position`. clang-tidy: the number of equations and the position
+// are two counts of the list, in that order. NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline double ComputeRunPartialOfBlobAt(
+    const CellEquation* cell_equations,
+    const std::uint32_t* order_by_blob,
+    std::uint32_t equation_count,
+    const double* values,
+    std::uint32_t position
+) noexcept {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  const CellEquation& first = cell_equations[order_by_blob[position]];
+  const std::uint32_t blob = first.blob_index;
+  const std::uint32_t block = first.cell_index.value / kEquationCellsPerBlock;
+  double run_partial = 0.0;
+  for (std::uint32_t entry = position; entry < equation_count; ++entry) {
+    const std::uint32_t equation = order_by_blob[entry];
+    const CellEquation& member = cell_equations[equation];
+    if (member.blob_index != blob || (member.cell_index.value / kEquationCellsPerBlock) != block) {
+      break;
+    }
+    run_partial += values[equation];
+  }
+  return run_partial;
+}
+
+// The total of one blob: math::TreeSum over its run partials, the entries [first_run, end_run) of `run_partials`, in
+// ascending cell block. A blob with no run has the total +0.0.
+FLUIDITY_CPU_AND_GPU inline double
+ComputeTotalOfBlobAt(const double* run_partials, std::uint32_t first_run, std::uint32_t end_run) noexcept {
+  return math::TreeSum(run_partials + first_run, end_run - first_run);
+}
+
+// Computes the right-hand side of the equation `equation_index` (m3/s) for the GPU half: the same terms, in the same
+// order, as ComputeRightHandSideOfRow, which ApplyConnectionToRightHandSides builds for every equation in one pass over
+// the connections. Here one thread visits the pieces of its own cell in ascending face place and adds the term of each
+// connection it has an end of: start, then for each connection - s flow_per_pressure pressure_jump and, at an air end,
+// + flow_per_pressure reference_pressure.
+FLUIDITY_CPU_AND_GPU inline double ComputeRightHandSideOfEquation(
+    const EquationCall& call,
+    const CellConnection* connections,
+    std::uint32_t connection_count,
+    const CellEquation* cell_equations,
+    std::uint32_t equation_index
+) {
+  const CellEquation& equation = cell_equations[equation_index];
+  double rhs = ComputeStartOfRightHandSide(equation);
+  const grid::CellFacePieces pieces = grid::FindFacePieces(call.tables, equation.cell_index);
+  for (int piece = 0; piece < pieces.count; ++piece) {
+    const CellConnection* connection = FindConnectionAt(connections, connection_count, pieces.faces[piece].value);
+    if (connection == nullptr) {
+      continue;
+    }
+    if (connection->equation_low == equation_index) {
+      const double side = 1.0;
+      rhs = rhs - (side * connection->flow_per_pressure * connection->pressure_jump);
+      if (connection->equation_high == kNoEquation) {
+        rhs = rhs + (connection->flow_per_pressure * connection->reference_pressure);
+      }
+    } else if (connection->equation_high == equation_index) {
+      const double side = -1.0;
+      rhs = rhs - (side * connection->flow_per_pressure * connection->pressure_jump);
+      if (connection->equation_low == kNoEquation) {
+        rhs = rhs + (connection->flow_per_pressure * connection->reference_pressure);
+      }
+    }
+  }
+  return rhs;
+}
+
+// The right-hand side step of the blob rates for `equation`: writes values[equation] = its right-hand side when its
+// blob is kSealed, else 0 (a blob of another class reports a rate of 0). A right-hand side that is not finite in a
+// kSealed blob is kept and returns the key of its cell (ComputeBlobFailureKey of the cell place: the first of the two
+// kinds of item of kPassBlobs, the cell's right-hand side; the second is the blob's total).
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyRightHandSideAt(
+    const EquationCall& call,
+    const CellConnection* connections,
+    std::uint32_t connection_count,
+    const CellEquation* cell_equations,
+    const PressureBlob* blobs,
+    std::uint32_t equation_index,
+    double* values
+) {
+  const CellEquation& equation = cell_equations[equation_index];
+  const double rhs =
+      ComputeRightHandSideOfEquation(call, connections, connection_count, cell_equations, equation_index);
+  const bool is_sealed = blobs[equation.blob_index].blob_class == BlobClass::kSealed;
+  if (is_sealed && !math::IsFinite(rhs)) {
+    values[equation_index] = rhs;
+    return ComputeBlobFailureKey(equation.cell_index.value);
+  }
+  values[equation_index] = is_sealed ? rhs : 0.0;
+  return kNoFailureKey;
+}
+
+// The failure of the right-hand side of the cell at `cell_place` when `failure_key` is its key and the value kept in
+// `values` is not finite, else error kNone: kNotFinite at the cell, the value as magnitude.
+FLUIDITY_CPU_AND_GPU inline PressureFailure FindBlobCellFailureIfKeyMatches(
+    const std::uint32_t* equation_of_cell,
+    const double* values,
+    std::uint32_t cell_place,
+    std::uint64_t failure_key
+) {
+  const std::uint32_t equation = equation_of_cell[cell_place];
+  if (failure_key != ComputeBlobFailureKey(cell_place) || equation == kNoEquation || math::IsFinite(values[equation])) {
+    return {};
+  }
+  return ToEquationItemFailure(PressureError::kNotFinite, values[equation], cell_place);
+}
+
+// Whether a blob's rate above its limit is a failure: kChecked when the build checks it (SealedBlobCheck::kWhenBuilt)
+// or ApplyAddedVolumeRate does (kWhenRatesApplied), else a rate above the limit is only recorded.
+enum class MismatchCheck : std::uint8_t {
+  kChecked,
+  kNotChecked,
+};
+
+// Says whether a blob's check is a failure: its rate is not finite, or above the limit while the mismatch is checked.
+FLUIDITY_CPU_AND_GPU constexpr bool
+ComputeIsBlobCheckFailure(PressureError error, MismatchCheck mismatch_check) noexcept {
+  return error == PressureError::kNotFinite
+      || (error == PressureError::kSealedBlobVolumeMismatch && mismatch_check == MismatchCheck::kChecked);
+}
+
+// The rate step of one blob: sets incompatible_volume_rate = `total` (the blob's sum of right-hand sides) for a kSealed
+// blob, else 0, and checks a kSealed blob (ComputeSealedBlobError). Returns the key of the blob's failure
+// (ComputeBlobFailureKey of its first cell place) or kNoFailureKey.
+// clang-tidy: adjacent parameters of one type name different arrays or counts, in the order of the call.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyBlobRateAt(
+    PressureBlob* blobs,
+    std::uint32_t blob,
+    double total,
+    double max_volume_error_rate,
+    MismatchCheck mismatch_check
+) {
+  const bool is_sealed = blobs[blob].blob_class == BlobClass::kSealed;
+  blobs[blob].incompatible_volume_rate = is_sealed ? total : 0.0;
+  if (!is_sealed) {
+    return kNoFailureKey;
+  }
+  const PressureError error = ComputeSealedBlobError(blobs[blob], max_volume_error_rate);
+  if (!ComputeIsBlobCheckFailure(error, mismatch_check)) {
+    return kNoFailureKey;
+  }
+  return ComputeBlobFailureKey(blobs[blob].first_cell_index.value);
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// The failure of the blob whose first cell is `first_cell_place` when `failure_key` is its key, else error kNone.
+// clang-tidy: the arrays, the limit and the key follow the order of ApplyBlobRateAt.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline PressureFailure FindBlobFailureIfKeyMatches(
+    const PressureBlob* blobs,
+    const CellEquation* cell_equations,
+    const std::uint32_t* equation_of_cell,
+    std::uint32_t first_cell_place,
+    double max_volume_error_rate,
+    MismatchCheck mismatch_check,
+    std::uint64_t failure_key
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  const std::uint32_t equation = equation_of_cell[first_cell_place];
+  if (failure_key != ComputeBlobFailureKey(first_cell_place) || equation == kNoEquation) {
+    return {};
+  }
+  const PressureBlob& blob = blobs[cell_equations[equation].blob_index];
+  if (blob.blob_class != BlobClass::kSealed || blob.first_cell_index.value != first_cell_place) {
+    return {};
+  }
+  const PressureError error = ComputeSealedBlobError(blob, max_volume_error_rate);
+  if (!ComputeIsBlobCheckFailure(error, mismatch_check)) {
+    return {};
+  }
+  return ToBlobItemFailure(
+      error,
+      blob.incompatible_volume_rate,
+      max_volume_error_rate * blob.filled_volume,
+      first_cell_place
+  );
+}
+
+// ---- ApplyAddedVolumeRate and ComputeBlobOfCell ----
+
+// The check of the added volume rate of `equation_index` (kPassAddedRates, cell place): it must be finite. Returns the
+// key of the cell or kNoFailureKey.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyAddedRateCheckAt(
+    const CellEquation* cell_equations,
+    const double* added_volume_rate,
+    std::uint32_t equation_index
+) {
+  const std::uint32_t cell_place = cell_equations[equation_index].cell_index.value;
+  if (math::IsFinite(added_volume_rate[cell_place])) {
+    return kNoFailureKey;
+  }
+  return ToPressureFailureKey(kPassAddedRates, cell_place, 0, 1);
+}
+
+// The failure of the added volume rate at `cell_place` when `failure_key` is its key, else error kNone: kBadInput at
+// the cell, the rate as magnitude.
+FLUIDITY_CPU_AND_GPU inline PressureFailure
+FindAddedRateFailureIfKeyMatches(const double* added_volume_rate, std::uint32_t cell_place, std::uint64_t failure_key) {
+  const bool is_this_item = failure_key == ToPressureFailureKey(kPassAddedRates, cell_place, 0, 1);
+  if (!is_this_item || math::IsFinite(added_volume_rate[cell_place])) {
+    return {};
+  }
+  return ToEquationItemFailure(PressureError::kBadInput, added_volume_rate[cell_place], cell_place);
+}
+
+// The blob of one cell place for ComputeBlobOfCell (kPassBlobOfCells, cell place): kNoBlob for a cell without an
+// equation, else the blob_index of its equation, which must be below `blob_count`. Writes blob_of_cell[cell_place] and
+// returns kNoFailureKey, or returns the cell's key for an equation past `equation_count` or a blob past the list.
+// clang-tidy: adjacent parameters of one type name different arrays or counts, in the order of the call.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyBlobOfCellAt(
+    const std::uint32_t* equation_of_cell,
+    const CellEquation* cell_equations,
+    std::uint32_t equation_count,
+    std::uint32_t blob_count,
+    std::uint32_t cell_place,
+    std::uint32_t* blob_of_cell
+) {
+  const std::uint32_t equation = equation_of_cell[cell_place];
+  if (equation == kNoEquation) {
+    blob_of_cell[cell_place] = kNoBlob;
+    return kNoFailureKey;
+  }
+  const std::uint32_t blob = equation < equation_count ? cell_equations[equation].blob_index : kNoBlob;
+  if (blob >= blob_count) {
+    return ToPressureFailureKey(kPassBlobOfCells, cell_place, 0, 1);
+  }
+  blob_of_cell[cell_place] = blob;
+  return kNoFailureKey;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// The failure of the cell at `cell_place` when `failure_key` is its key, else error kNone: kInternalFault with the blob
+// index as magnitude.
+// clang-tidy: adjacent parameters of one type name different arrays or counts, in the order of the call.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline PressureFailure FindBlobOfCellFailureIfKeyMatches(
+    const std::uint32_t* equation_of_cell,
+    const CellEquation* cell_equations,
+    std::uint32_t equation_count,
+    std::uint32_t cell_place,
+    std::uint64_t failure_key
+) {
+  const std::uint32_t equation = equation_of_cell[cell_place];
+  if (failure_key != ToPressureFailureKey(kPassBlobOfCells, cell_place, 0, 1) || equation == kNoEquation) {
+    return {};
+  }
+  const std::uint32_t blob = equation < equation_count ? cell_equations[equation].blob_index : kNoBlob;
+  return ToEquationItemFailure(PressureError::kInternalFault, static_cast<double>(blob), cell_place);
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
 }  // namespace fluidity::pressure

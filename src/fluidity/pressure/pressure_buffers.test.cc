@@ -85,6 +85,9 @@ std::vector<std::uint64_t> BuildArrayBytes(const PressureArrays& arrays, bool ha
   bytes.push_back(ComputeBufferByteCount(arrays.connections));
   bytes.push_back(ComputeBufferByteCount(arrays.connection_offsets));
   bytes.push_back(ComputeBufferByteCount(arrays.connection_pairs));
+  bytes.push_back(ComputeBufferByteCount(arrays.connection_flags));
+  bytes.push_back(ComputeBufferByteCount(arrays.equation_blob_destinations));
+  bytes.push_back(ComputeBufferByteCount(arrays.equation_blob_order));
   bytes.push_back(ComputeBufferByteCount(arrays.ladder_own_weights));
   bytes.push_back(ComputeBufferByteCount(arrays.ladder_connection_weights));
   bytes.push_back(ComputeBufferByteCount(arrays.ladder_member_lists));
@@ -178,6 +181,9 @@ void CheckGeometryAndEquationCounts(const PressureArrays& arrays, bool has_visco
       BuildCountCheck("first equation of block", arrays.first_equation_of_block.size(), 10),
       BuildCountCheck("connection offsets", arrays.connection_offsets.size(), 641),
       BuildCountCheck("connection pairs", arrays.connection_pairs.size(), 4800),
+      BuildCountCheck("connection flags", arrays.connection_flags.size(), 2400),
+      BuildCountCheck("equation blob destinations", arrays.equation_blob_destinations.size(), 640),
+      BuildCountCheck("equation blob order", arrays.equation_blob_order.size(), 640),
   });
 }
 

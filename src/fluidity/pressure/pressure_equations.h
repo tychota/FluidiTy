@@ -24,8 +24,12 @@
 //   blob of class kHasReferencePressure. The same two cells closed in on every other side, nothing squeezable, are a
 //   kSealed blob: the rates of its cells must add up to 0 (within max_volume_error_rate x its filled volume), since
 //   the liquid has nowhere to go.
-//   Example (steps 14 and 15): a cell of 0.05 m with bulk stiffness 1e6 Pa in a step of 0.001 s has squeeze_allowance
-//   1.25e-4 / (1e6 x 0.001) = 1.25e-7 m3/(Pa s); with a bulk stiffness of +infinity it is exactly 0.
+//   On a GPU grid the same operations run on the GPU (pressure/pressure_equations_gpu.h): every array of the call and
+//   the buffers are GPU memory, the equations and connections are the CPU's, byte for byte, and
+//   PressureEquations::blobs is a span over GPU memory of the right size; the material boundaries, the free solids and
+//   their pushes, and the air pockets' list stay CPU memory and are copied. Example (steps 14 and 15): a cell of 0.05 m
+//   with bulk stiffness 1e6 Pa in a step of 0.001 s has squeeze_allowance 1.25e-4 / (1e6 x 0.001) = 1.25e-7 m3/(Pa s);
+//   with a bulk stiffness of +infinity it is exactly 0.
 //
 // Words:
 //   equation cell      a cell of content kLiquid or kGas
@@ -40,7 +44,8 @@
 //          (pressure/pressure_buffers.h), PressureFailure (pressure/pressure_error.h)
 // Implementation uses: the steps of pressure/pressure_equations_steps.h, ToPressureArrays
 //          (pressure/pressure_buffers_access.h), ApplySmallestLabel (pressure/label_propagation.h), ComputeGroupTotals
-//          (pressure/block_sums.h)
+//          (pressure/block_sums.h); on a GPU grid the launches of pressure/pressure_equations_gpu.h and base's
+//          ComputeExclusivePrefixSum and BuildGroupsByDestination (base/stable_order.h)
 // Used by: the solve and the correction of the pressure module, and the solids and gas modules (ComputeEquationIndexes,
 //          ApplyAddedVolumeRate, ComputeBlobOfCell)
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure>
@@ -68,7 +73,8 @@ namespace fluidity::pressure {
 // The arrays of the equations inside the buffers. Its content is private to the module (pressure_equations_steps.h).
 struct EquationArrays;
 
-// What BuildPressureEquations reads. The arrays are bound to the grid's version and block count and are on the CPU.
+// What BuildPressureEquations reads. The arrays are bound to the grid's version and block count and are on the
+// processor of the grid and the buffers; the spans below are always CPU memory.
 struct EquationInputs {
   const grid::StaggeredGrid* grid = nullptr;
   // The range of blocks. It must be the whole grid: the equations are numbered over every cell place.
@@ -175,7 +181,8 @@ struct PressureEquations {
 // Units: as the fields of CellEquation and CellConnection say.
 // Order: equations by ascending cell place; connections by ascending face_piece_index.
 // Requires: `buffers` was built for at least as many blocks as the grid has; the grid, the buffers and every array are
-//   on the CPU and not changed during the call; the arrays are bound to the grid's version and block count.
+//   on one processor, which can run, and not changed during the call; the arrays are bound to the grid's version and
+//   block count.
 // Checks, in this order: the pointers and scalar inputs; the inputs of the gas group (kBadInput); the range; the
 //   geometry's validity mark; the grid version and block count of every array and of the buffers, and the sizes of the
 //   buffers' arrays; the processor; the number of free solids and the size of their motion before pressure. All of
@@ -209,7 +216,8 @@ struct PressureEquations {
 //                          above max_volume_error_rate x its filled_volume in size; cell_index is the blob's first
 //                          cell place, magnitude the rate (m3/s, signed), limit the limit (m3/s); the lowest blob is
 //                          reported. With kWhenRatesApplied the build only records the rate
-//        kRunOnCallFailed  the grid, the buffers or an array is not on the CPU (the GPU half is not built)
+//        kRunOnCallFailed  the grid, the buffers and the arrays are not on one processor, or that processor cannot run
+//                          (CheckCallIsOnOneProcessor), or a GPU call failed
 //        kInternalFault    a face piece or equation index the tables and the snapshot contradict, which no input causes
 //        On failure the buffers hold no valid equations: an earlier PressureEquations on them is stale, and
 //        ToPressureArrays(buffers).equations_build_number is 0.
@@ -227,11 +235,13 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers);
 //   blobs' check is that of the build: |incompatible_volume_rate| above max_volume_error_rate x filled_volume. A
 //   blob of another class has a rate of 0.
 // Requires: `equations` is the last build on `buffers` (the PressureEquations returned by BuildPressureEquations);
-//   `added_volume_rate` is on the CPU, one per cell place, bound to the equations' grid version and block count.
+//   `added_volume_rate` is on the processor of the buffers, one per cell place, bound to the equations' grid version
+//   and block count.
 // Fails: kWrongStageOrder   `equations` is not the build the buffers hold: the buffers have been rebuilt since, the
 //                           last build failed or `equations` is no build at all. Nothing changes.
 //        kWrongGridVersion  `added_volume_rate` is bound to another grid version or block count than the equations
-//        kRunOnCallFailed   `added_volume_rate` is not on the CPU
+//        kRunOnCallFailed   `added_volume_rate` is not on the processor of the buffers, that processor cannot run, or a
+//                           GPU call failed
 //        kBadInput          a rate that is not finite; cell_index is the lowest such cell place
 //        kNotFinite         a right-hand side or a blob's total that is not finite; cell_index is the lowest cell place
 //                           of a kSealed blob whose right-hand side is not finite (over every kSealed blob), or the
@@ -251,10 +261,13 @@ std::expected<void, PressureFailure> ApplyAddedVolumeRate(
 // Writes, for each cell place that has an equation, the index into equations.blobs of its blob, and kNoBlob for every
 // other cell place. The blob of a cell is the blob whose first_cell_index is the smallest cell place connected to it.
 //
-// Requires: `blob_of_cell` is on the CPU, bound to the equations' grid version and block count.
+// Requires: `blob_of_cell` is on the processor of the equations' arrays, bound to the equations' grid version and block
+//   count.
 // Fails: kWrongStageOrder   `equations` is not the build its buffers hold (rebuilt since, or after a failed build)
 //        kWrongGridVersion  `blob_of_cell` is bound to another grid version or block count than the equations
-//        kRunOnCallFailed   `blob_of_cell` is not on the CPU
+//        kRunOnCallFailed   `blob_of_cell` is not on the processor of the equations' arrays, that processor cannot run,
+//        or a
+//                           GPU call failed
 //        kInternalFault     an equation names a blob past the list, which no input causes
 //        On failure blob_of_cell holds unspecified values. The equations are not changed.
 std::expected<void, PressureFailure>
