@@ -12,6 +12,11 @@
 //   is the unknown of the other equation. The liquid on the path between two cell centres has one density, the two
 //   halves in series, so the path's mass per area is that of the liquid in it. A cell with no particle has density 0,
 //   and borrows the density of the lowest-numbered touching liquid cell that has mass.
+//   Each equation also has its squeeze allowance (how much the cell's volume answers a pressure), the flow
+//   imbalance of the velocities before pressure, and an own weight: the squeeze allowance plus the flow per pressure of
+//   its connections. A free solid adds a term to the equations of the cells that push on it, dt (K J) (J^T M J)^-1 (K
+//   J)^T: the pushes of a cell give the force and torque the solid feels per pascal, G turns them into a change of the
+//   solid's velocity, and the same pushes read it back as a flow.
 //   Air end, in order of precedence: the pressure of the tracked gas in the air cell when that cell holds tracked
 //   gas, else the pressure of the air pocket the air cell belongs to, else the atmosphere (0 Pa above it, also beyond
 //   the grid's edge). The surface tension adds sigma times the curvature of the liquid cell on the other end.
@@ -29,14 +34,19 @@
 //          ComputeCellEquationAt, DensityResult, ComputeDensityOfCell, FindMaterialBoundaryAt, AirPressureResult,
 //          ComputeAirPressure, ConnectionResult, EquationEndResult, ComputeEquationOfEnd, PieceEnds, ComputePieceEnds,
 //          PieceCheck, CheckPieceValues, ApplyAirEndTerms, ApplyBetweenCellTerms, ComputeConnectionAt,
-//          ComputeEquationFailureKey, ComputeConnectionFailureKey, ToEquationItemFailure, ToConnectionItemFailure
+//          ComputeEquationFailureKey, ComputeConnectionFailureKey, ToEquationItemFailure, ToConnectionItemFailure,
+//          kPassBalances, kPassFreeSolids, kPassPushes, FreeSolidPushSum, ApplyConnectionToBalances,
+//          ComputeFreeSolidPushSums, ReadSixEntry, ComputeFreeSolidTermOfRow, ComputeRowOfProduct,
+//          ComputeRightHandSideOfRow, ComputeBalanceFailureKey, ComputeFreeSolidFailureKey, ComputePushFailureKey,
+//          ToFreeSolidItemFailure, ToPushItemFailure
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), GridTables, FacePieceKind,
 //          ComputeCellWidth, ToSizeLevel, FindCellLow, FindCellHigh (grid/grid_tables.h), FindFacePieces
 //          (grid/touching_cells.h), the id types (grid/grid_ids.h), ComputeFaceDensity, ComputeConnectionCoefficients
 //          (pressure/cell_equation_math.h), CellGeometry, FacePieceGeometry, CellContent (pressure/geometry_types.h),
-//          CellEquation, CellConnection, MaterialBoundary, kNoEquation (pressure/pressure_equation_types.h),
-//          PressureError, PressureFailure (pressure/pressure_error.h), ToPressureFailureKey, kFailureKeyPassLimit
-//          (pressure/pressure_status_record.h)
+//          CellEquation, CellConnection, MaterialBoundary, FreeSolidPush, kNoEquation
+//          (pressure/pressure_equation_types.h), GuidedInverseMass (pressure/free_solid_guide_math.h), Vec3
+//          (base/vec3.h), PressureError, PressureFailure (pressure/pressure_error.h), ToPressureFailureKey,
+//          kFailureKeyPassLimit (pressure/pressure_status_record.h)
 // Used by: the CPU half of BuildPressureEquations (pressure/pressure_equations_cpu.cc) and the tests of the steps
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure>
 
@@ -46,10 +56,12 @@
 
 #include "fluidity/base/cpu_and_gpu.h"
 #include "fluidity/base/scalar_math.h"
+#include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/touching_cells.h"
 #include "fluidity/pressure/cell_equation_math.h"
+#include "fluidity/pressure/free_solid_guide_math.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_error.h"
@@ -63,10 +75,25 @@ inline constexpr std::uint32_t kPassEquations = 1;
 inline constexpr std::uint32_t kPassConnections = 2;
 static_assert(kPassEquations < kFailureKeyPassLimit, "a pass number must fit the failure key");
 static_assert(kPassConnections < kFailureKeyPassLimit, "a pass number must fit the failure key");
+// The passes that follow, in the order the CPU half runs them: the balances (cell place: flow imbalance and own weight,
+// from the connections), the free solids (solid index: G) and the pushes (push index: the sorted list).
+inline constexpr std::uint32_t kPassBalances = 3;
+inline constexpr std::uint32_t kPassFreeSolids = 4;
+inline constexpr std::uint32_t kPassPushes = 5;
+static_assert(kPassConnections < kPassBalances && kPassBalances < kPassFreeSolids && kPassFreeSolids < kPassPushes);
+static_assert(kPassPushes < kFailureKeyPassLimit, "a pass number must fit the failure key");
 
 // The pocket index of a cell that is in no air pocket: the value of kNoAirPocket (pressure/air_pockets.h), which
 // this shared header cannot include.
 inline constexpr std::uint32_t kNoPocketIndex = 0xFFFFFFFFU;
+
+// The push sums of one free solid for one pressure vector: the sum over its pushes, in their sorted order, of
+// force_per_pressure and torque_per_pressure times the pressure of the push's cell. 48 bytes.
+struct FreeSolidPushSum {
+  Vec3 force{};  // N.
+  Vec3 torque{};  // N m, about the solid's origin_at_start.
+};
+static_assert(sizeof(FreeSolidPushSum) == 48, "the CPU and the GPU read one layout of FreeSolidPushSum");
 
 // The arrays of the equations inside the buffers, as plain pointers, and the count of builds. Private to the module:
 // PressureEquations::arrays points at the one the buffers keep.
@@ -77,6 +104,11 @@ struct EquationArrays {
   std::uint32_t* first_equation_of_block = nullptr;  // By cell block: the equation index of its first equation cell.
   std::uint32_t equation_count = 0;
   std::uint32_t connection_count = 0;
+  // G of each free solid, in the order of EquationInputs::free_solids; free_solid_count entries, built once per build.
+  GuidedInverseMass* guided_inverse_masses = nullptr;
+  // Room for the push sums of each free solid, written by ComputeFreeSolidPushSums for one pressure vector at a time.
+  FreeSolidPushSum* free_solid_push_sums = nullptr;
+  std::uint32_t free_solid_count = 0;
   // Builds started on these buffers. A failed build leaves the build number 0 but not this count, so the number of
   // a later build is never the number of an earlier one.
   std::uint64_t builds_started = 0;
@@ -91,6 +123,8 @@ struct EquationCall {
   const FacePieceGeometry* face_pieces = nullptr;  // By face place.
   const double* mixture_density = nullptr;  // kg/m3, by cell place. 0: no particle in the cell.
   const double* carried_pressure = nullptr;  // Pa, by cell place.
+  const double* bulk_stiffness = nullptr;  // Pa, by cell place; +infinity: cannot be squeezed.
+  const double* added_volume_rate = nullptr;  // m3/s, by cell place; null: 0.
   const double* velocity_before_pressure = nullptr;  // m/s along +axis, by face place.
   // By cell place: the equation index of an equation cell, kNoEquation elsewhere. Written by the equation pass, read
   // by the connection pass.
@@ -119,16 +153,21 @@ FLUIDITY_CPU_AND_GPU constexpr bool ComputeHasEquation(CellContent content) noex
 struct CellEquationResult {
   PressureError error = PressureError::kNone;
   double magnitude = 0;  // The offending value when error is not kNone.
-  // cell_index, filled_volume and carried_pressure; every other field is 0 and blob_index is 0.
+  // cell_index, filled_volume, added_volume_rate, squeeze_allowance, carried_pressure and own_weight (the squeeze
+  // allowance alone for now); flow_imbalance_before_pressure is 0 and blob_index is 0.
   CellEquation equation{};
 };
 
-// Computes the equation of the cell at `cell_place`: its place, its filled volume (m3) and the pressure it carried in
-// (Pa), the other fields 0.
+// Computes the equation of the cell at `cell_place`: its place, its filled volume (m3), the pressure it carried in
+// (Pa), its added volume rate (m3/s; 0 without the array), its squeeze allowance filled_volume / (bulk_stiffness
+// step_duration) (m3/(Pa s); exactly 0 for a bulk stiffness of +infinity) and its own weight, which starts as the
+// squeeze allowance and grows by the connections (ApplyConnectionToBalances). The other fields are 0.
 // Fails: kInternalFault  the cell place is not below cell_place_count, or the cell has no equation
-//        kNotFinite      filled_volume or surface_curvature of the cell is not finite
+//        kNotFinite      filled_volume or surface_curvature of the cell is not finite; the squeeze allowance is not
+//                        finite
 //        kBadInput       filled_volume is negative; the mixture density is not finite or is below 0; the carried
-//                        pressure is not finite
+//                        pressure or the added volume rate is not finite
+//        kPressureLawOutOfRange  the bulk stiffness is not above 0 (NaN included)
 FLUIDITY_CPU_AND_GPU inline CellEquationResult
 ComputeCellEquationAt(const EquationCall& call, std::uint32_t cell_place) noexcept {
   if (cell_place >= call.cell_place_count || !ComputeHasEquation(call.cells[cell_place].content)) {
@@ -149,10 +188,25 @@ ComputeCellEquationAt(const EquationCall& call, std::uint32_t cell_place) noexce
   if (!math::IsFinite(carried_pressure)) {
     return {.error = PressureError::kBadInput, .magnitude = carried_pressure};
   }
+  const double bulk_stiffness = call.bulk_stiffness[cell_place];
+  if (!(bulk_stiffness > 0.0)) {
+    return {.error = PressureError::kPressureLawOutOfRange, .magnitude = bulk_stiffness};
+  }
+  const double added_volume_rate = call.added_volume_rate != nullptr ? call.added_volume_rate[cell_place] : 0.0;
+  if (!math::IsFinite(added_volume_rate)) {
+    return {.error = PressureError::kBadInput, .magnitude = added_volume_rate};
+  }
+  const double squeeze_allowance = ComputeSqueezeAllowance(filled_volume, bulk_stiffness, call.step_duration);
+  if (!math::IsFinite(squeeze_allowance)) {
+    return {.error = PressureError::kNotFinite, .magnitude = squeeze_allowance};
+  }
   CellEquation equation;
   equation.cell_index = {.value = cell_place};
   equation.filled_volume = filled_volume;
+  equation.added_volume_rate = added_volume_rate;
+  equation.squeeze_allowance = squeeze_allowance;
   equation.carried_pressure = carried_pressure;
+  equation.own_weight = squeeze_allowance;
   return {.equation = equation};
 }
 
@@ -518,6 +572,167 @@ ComputeConnectionAt(const EquationCall& call, std::uint32_t face_place) noexcept
   return {.is_connection = true, .connection = connection};
 }
 
+// Adds one connection to the balances of the equations at its ends: the flow before pressure leaves the low cell and
+// enters the high cell, and each end's own weight grows by flow_per_pressure. Called for the connections in ascending
+// face_piece_index, so each equation's own weight is its squeeze allowance plus the weights in that order.
+//   flow_imbalance_before_pressure = - sum of s (open_area velocity_before_pressure + solid_volume_rate)
+// with s = +1 at the low cell and -1 at the high cell: m3/s, inflow minus outflow. An end with no equation is skipped.
+FLUIDITY_CPU_AND_GPU inline void
+ApplyConnectionToBalances(const CellConnection& connection, CellEquation* equations) noexcept {
+  const double flow = (connection.open_area * connection.velocity_before_pressure) + connection.solid_volume_rate;
+  if (connection.equation_low != kNoEquation) {
+    CellEquation& low = equations[connection.equation_low];
+    low.flow_imbalance_before_pressure = low.flow_imbalance_before_pressure - flow;
+    low.own_weight = low.own_weight + connection.flow_per_pressure;
+  }
+  if (connection.equation_high != kNoEquation) {
+    CellEquation& high = equations[connection.equation_high];
+    high.flow_imbalance_before_pressure = high.flow_imbalance_before_pressure + flow;
+    high.own_weight = high.own_weight + connection.flow_per_pressure;
+  }
+}
+
+// Writes the push sums of every free solid for the pressure vector `pressures` (Pa, by equation index): for solid s,
+// force = sum over its pushes of force_per_pressure x p and torque likewise, the pushes taken in their sorted order, so
+// the sums are the same bits on every call. `pushes` is sorted by solid_index, then equation_index, every solid_index
+// is below free_solid_count and every equation_index below the length of `pressures`.
+// Units: N and N m (N/Pa times Pa).
+// clang-tidy: the number of pushes and the number of free solids are two counts, in that order.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline void ComputeFreeSolidPushSums(
+    const FreeSolidPush* pushes,
+    std::uint32_t push_count,
+    std::uint32_t free_solid_count,
+    const double* pressures,
+    FreeSolidPushSum* sums
+) noexcept {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  for (std::uint32_t solid = 0; solid < free_solid_count; ++solid) {
+    sums[solid] = FreeSolidPushSum{};
+  }
+  for (std::uint32_t push = 0; push < push_count; ++push) {
+    const double pressure = pressures[pushes[push].equation_index];
+    FreeSolidPushSum& sum = sums[pushes[push].solid_index];
+    sum.force = sum.force + (pushes[push].force_per_pressure * pressure);
+    sum.torque = sum.torque + (pushes[push].torque_per_pressure * pressure);
+  }
+}
+
+// Reads entry `index` (0..5) of a 6-vector given as its linear part (entries 0..2) and angular part (entries 3..5).
+FLUIDITY_CPU_AND_GPU constexpr double ReadSixEntry(Vec3 linear, Vec3 angular, int index) noexcept {
+  switch (index) {
+    case 0:
+      return linear.x;
+    case 1:
+      return linear.y;
+    case 2:
+      return linear.z;
+    case 3:
+      return angular.x;
+    case 4:
+      return angular.y;
+    default:
+      return angular.z;
+  }
+}
+
+// Computes the free-solid term of the row of the equation `equation_index` (m3/s): the sum over the pushes on that
+// equation, in their sorted order, of step_duration x (push^T G P), with push = (force_per_pressure,
+// torque_per_pressure) as 6 numbers (V then Omega), G the solid's inverse mass and P its push sums
+// (ComputeFreeSolidPushSums). G P is the change of the solid's velocity per second (m/s2 then rad/s2); its product with
+// a push is the flow that push's cell gains from it. Each 6-term sum runs in ascending index, with no contraction.
+// Without a push on the equation the term is 0.
+// clang-tidy: the step duration (s) and the equation index follow the order of the formula and of the calls.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline double ComputeFreeSolidTermOfRow(
+    const FreeSolidPush* pushes,
+    std::uint32_t push_count,
+    const GuidedInverseMass* inverse_masses,
+    const FreeSolidPushSum* sums,
+    double step_duration,
+    std::uint32_t equation_index
+) noexcept {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  double term = 0.0;
+  for (std::uint32_t push = 0; push < push_count; ++push) {
+    if (pushes[push].equation_index != equation_index) {
+      continue;
+    }
+    const GuidedInverseMass& inverse_mass = inverse_masses[pushes[push].solid_index];
+    const FreeSolidPushSum& sum = sums[pushes[push].solid_index];
+    double push_response = 0.0;
+    for (int row = 0; row < 6; ++row) {
+      double velocity_change_per_second = 0.0;
+      for (int column = 0; column < 6; ++column) {
+        const double sum_entry = ReadSixEntry(sum.force, sum.torque, column);
+        velocity_change_per_second = velocity_change_per_second + (inverse_mass.values[row][column] * sum_entry);
+      }
+      const double push_entry = ReadSixEntry(pushes[push].force_per_pressure, pushes[push].torque_per_pressure, row);
+      push_response = push_response + (push_entry * velocity_change_per_second);
+    }
+    term = term + (step_duration * push_response);
+  }
+  return term;
+}
+
+// Computes the left-hand side of the equation `equation_index` for the pressure vector `pressures` (Pa, by equation
+// index), without the free-solid term, which the caller gives as `free_solid_term` (m3/s, ComputeFreeSolidTermOfRow):
+//   squeeze_allowance p + sum over the cell's connections, by ascending face_piece_index, of flow_per_pressure (p -
+//   p_other) + free_solid_term, added in that order,
+// with p_other the pressure of the other equation, or 0 at an air end: the operator is linear, and the reference
+// pressure of an air end is in the right-hand side (ComputeRightHandSideOfRow). Reads every connection, so a loop over
+// the equations costs equation_count x connection_count: this is the reference form, not the one of the solve.
+// Units: m3/s.
+FLUIDITY_CPU_AND_GPU inline double ComputeRowOfProduct(
+    const EquationArrays& arrays,
+    std::uint32_t equation_index,
+    const double* pressures,
+    double free_solid_term
+) noexcept {
+  const double own_pressure = pressures[equation_index];
+  double row = arrays.cell_equations[equation_index].squeeze_allowance * own_pressure;
+  for (std::uint32_t index = 0; index < arrays.connection_count; ++index) {
+    const CellConnection& connection = arrays.connections[index];
+    const bool is_low = connection.equation_low == equation_index;
+    const bool is_high = connection.equation_high == equation_index;
+    if (!is_low && !is_high) {
+      continue;
+    }
+    const std::uint32_t other = is_low ? connection.equation_high : connection.equation_low;
+    const double other_pressure = other == kNoEquation ? 0.0 : pressures[other];
+    row = row + (connection.flow_per_pressure * (own_pressure - other_pressure));
+  }
+  return row + free_solid_term;
+}
+
+// Computes the right-hand side of the equation `equation_index` (m3/s), in the design's order:
+//   added_volume_rate + flow_imbalance_before_pressure + squeeze_allowance carried_pressure, then for each connection
+//   of the cell by ascending face_piece_index - s flow_per_pressure pressure_jump, and at an air end
+//   + flow_per_pressure reference_pressure.
+// s = +1 at the low cell of a piece and -1 at the high cell. The free-solid term is not here: its motion before
+// pressure is in solid_volume_rate (and the joint solve's own right-hand side).
+FLUIDITY_CPU_AND_GPU inline double
+ComputeRightHandSideOfRow(const EquationArrays& arrays, std::uint32_t equation_index) noexcept {
+  const CellEquation& equation = arrays.cell_equations[equation_index];
+  double rhs = equation.added_volume_rate + equation.flow_imbalance_before_pressure;
+  rhs = rhs + (equation.squeeze_allowance * equation.carried_pressure);
+  for (std::uint32_t index = 0; index < arrays.connection_count; ++index) {
+    const CellConnection& connection = arrays.connections[index];
+    const bool is_low = connection.equation_low == equation_index;
+    const bool is_high = connection.equation_high == equation_index;
+    if (!is_low && !is_high) {
+      continue;
+    }
+    const double side = is_low ? 1.0 : -1.0;
+    rhs = rhs - (side * connection.flow_per_pressure * connection.pressure_jump);
+    const std::uint32_t other = is_low ? connection.equation_high : connection.equation_low;
+    if (other == kNoEquation) {
+      rhs = rhs + (connection.flow_per_pressure * connection.reference_pressure);
+    }
+  }
+  return rhs;
+}
+
 // The failure key of the equation of the cell at `cell_place` (pass kPassEquations).
 FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeEquationFailureKey(std::uint64_t cell_place) noexcept {
   return ToPressureFailureKey(kPassEquations, cell_place, 0, 1);
@@ -526,6 +741,35 @@ FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeEquationFailureKey(std::uint
 // The failure key of the connection of the face piece at `face_place` (pass kPassConnections).
 FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeConnectionFailureKey(std::uint64_t face_place) noexcept {
   return ToPressureFailureKey(kPassConnections, face_place, 0, 1);
+}
+
+// The failure key of the balances of the cell at `cell_place` (pass kPassBalances).
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeBalanceFailureKey(std::uint64_t cell_place) noexcept {
+  return ToPressureFailureKey(kPassBalances, cell_place, 0, 1);
+}
+
+// The failure key of the free solid `solid_index` (pass kPassFreeSolids).
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeFreeSolidFailureKey(std::uint64_t solid_index) noexcept {
+  return ToPressureFailureKey(kPassFreeSolids, solid_index, 0, 1);
+}
+
+// The failure key of the push `push_index` of the sorted list (pass kPassPushes).
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputePushFailureKey(std::uint64_t push_index) noexcept {
+  return ToPressureFailureKey(kPassPushes, push_index, 0, 1);
+}
+
+// The failure of the free solid `solid_index` whose step returned `error`. A PressureFailure has no field for a solid,
+// so the index is the magnitude. Requires: error is not kNone.
+FLUIDITY_CPU_AND_GPU constexpr PressureFailure
+ToFreeSolidItemFailure(PressureError error, std::uint32_t solid_index) noexcept {
+  return {.error = error, .magnitude = static_cast<double>(solid_index)};
+}
+
+// The failure of the push `push_index` of the sorted list whose step returned `error`; the index is the magnitude, as
+// for a free solid. Requires: error is not kNone.
+FLUIDITY_CPU_AND_GPU constexpr PressureFailure
+ToPushItemFailure(PressureError error, std::uint32_t push_index) noexcept {
+  return {.error = error, .magnitude = static_cast<double>(push_index)};
 }
 
 // The failure of the equation at `cell_place` whose step returned `error`: cell_index is the place, magnitude the

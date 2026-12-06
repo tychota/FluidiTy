@@ -12,12 +12,14 @@
 //   equations and 3 connections between them and the air above (2 between cells, 1 to the grid's edge); each connection
 //   between two cells has face density 1000 kg/m3, velocity_per_pressure 0.001 / (1000 x 0.05) = 2e-5 (m/s)/Pa
 //   and flow_per_pressure 0.05^2 x 2e-5 = 5e-8 m3/(Pa s).
-//   This build fills what step 13 of the design says: for each equation cell its cell_index, filled_volume and
-//   carried_pressure, and for each connection every field. The other fields of CellEquation (blob_index,
-//   added_volume_rate, squeeze_allowance, flow_imbalance_before_pressure, own_weight) stay 0, and
-//   PressureEquations::blobs stays empty: the build does not read bulk_stiffness, added_volume_rate, the free solids or
-//   the blobs yet. It reads no material faces and no sealed gas blobs either: a non-empty blocking_material_faces or
-//   sealed_gas_blobs, or a non-null sealed_gas_blob_of_cell or gas_pressure_above_background, is kBadInput.
+//   This build fills what steps 13 to 15 of the design say: for each equation cell its cell_index, filled_volume,
+//   added_volume_rate, squeeze_allowance, carried_pressure, flow_imbalance_before_pressure and own_weight, for each
+//   connection every field, and G of each free solid (once per build, in the buffers). blob_index stays 0 and
+//   PressureEquations::blobs stays empty: the build forms no blob yet. It reads no material faces and no sealed gas
+//   blobs either: a non-empty blocking_material_faces or sealed_gas_blobs, or a non-null sealed_gas_blob_of_cell or
+//   gas_pressure_above_background, is kBadInput.
+//   Example (steps 14 and 15): a cell of 0.05 m with bulk stiffness 1e6 Pa in a step of 0.001 s has squeeze_allowance
+//   1.25e-4 / (1e6 x 0.001) = 1.25e-7 m3/(Pa s); with a bulk stiffness of +infinity it is exactly 0.
 //
 // Words:
 //   equation cell      a cell of content kLiquid or kGas
@@ -70,10 +72,12 @@ struct EquationInputs {
   // touching kLiquid cell with mass and the lowest cell place, through a face piece with open area above 0, else
   // lightest_density.
   const grid::CellValues<double>* mixture_density = nullptr;
-  const grid::CellValues<double>* bulk_stiffness =
-      nullptr;  // Pa; +infinity where the mixture cannot be squeezed. Not read yet.
+  // Pa, one per cell place; above 0 in every cell that holds liquid or gas, +infinity where the mixture cannot be
+  // squeezed (squeeze_allowance exactly 0). Not read in the other cells. Not above 0 (NaN included):
+  // kPressureLawOutOfRange.
+  const grid::CellValues<double>* bulk_stiffness = nullptr;
   const grid::CellValues<double>* carried_pressure = nullptr;  // Pa, one per cell place; finite.
-  const grid::CellValues<double>* added_volume_rate = nullptr;  // m3/s; null means zero. Not read yet.
+  const grid::CellValues<double>* added_volume_rate = nullptr;  // m3/s, finite; null means zero.
   // The air pockets of the try: the pressure of an air end whose air cell is in an enclosed resolved pocket. Null:
   // every air end is at atmosphere. The pocket index of a cell that is not below pockets.size(), other than
   // kNoAirPocket, is kBadInput.
@@ -85,8 +89,12 @@ struct EquationInputs {
   double surface_tension_with_air = 0;  // N/m, finite and not negative.
   std::span<const MaterialBoundary>
       material_boundaries;  // Sorted by face_piece_index, each between two equation cells.
-  std::span<const FreeSolidPush> free_solid_pushes;  // Sorted by solid_index, then equation_index. Not read yet.
-  std::span<const FreeSolidInertia> free_solids;  // One per free solid. Not read yet.
+  // Sorted by solid_index, then equation_index (equal pairs allowed, each push counts); every solid_index below
+  // free_solids.size(), every equation_index below the equation count, every force and torque finite. Kept by the
+  // caller: the product functions of pressure_equations_steps.h take the same span.
+  std::span<const FreeSolidPush> free_solid_pushes;
+  // One per free solid, at most the buffers' max_free_solids; each mass above 0 and each inertia positive.
+  std::span<const FreeSolidInertia> free_solids;
   SealedBlobCheck sealed_blob_check = SealedBlobCheck::kWhenBuilt;  // Copied to PressureEquations.
   double lightest_density = 0;  // kg/m3. The density of a cell with no particle and no neighbour with mass.
   double max_volume_error_rate = 2e-5;  // 1/s, finite and not negative. Copied to PressureEquations.
@@ -95,7 +103,8 @@ struct EquationInputs {
   std::span<const SealedGasBlob> sealed_gas_blobs;
   const grid::CellValues<std::uint32_t>* sealed_gas_blob_of_cell = nullptr;
   const grid::CellValues<double>* gas_pressure_above_background = nullptr;
-  std::span<const double> free_solid_motion_before_pressure;  // Not read yet.
+  // Size 0, or 6 for each free solid (kBadInput otherwise). Not read by the build: the solve reads it.
+  std::span<const double> free_solid_motion_before_pressure;
 };
 
 // The equations of one build. Lives in PressureBuffers; read-only once returned. Valid until the buffers build again or
@@ -121,16 +130,24 @@ struct PressureEquations {
 // Builds one equation for each cell that holds liquid or gas and one connection for each open face piece beside such a
 // cell, in the arrays of `buffers`.
 //
-// Method: five checks, then two passes (pressure/pressure_equations_steps.h). Pass kPassEquations visits the cell
+// Method: six checks, then five passes (pressure/pressure_equations_steps.h). Pass kPassEquations visits the cell
 // places
 //   in ascending order: a cell of content kLiquid or kGas gets the next equation index; its CellEquation holds its
-//   place, its filled volume and its carried pressure. Pass kPassConnections visits the face places in ascending order.
-//   A face piece with open area above 0 that touches an equation cell, and whose other end is not a solid cell, is
-//   a connection (ComputeConnectionAt): between two equation cells the face density is the two halves in series
-//   (half widths, or low_share at a material boundary, whose pressure_jump is - sigma x curvature), at an air end
-//   the liquid cell's alone, and the reference pressure is p_air + sigma_with_air x curvature, p_air being, in this
-//   order, the tracked gas pressure of the air cell when it holds tracked gas, else the pressure of its air pocket,
-//   else 0 (atmosphere, also beyond the grid's edge). The liquid cell's own pocket is never read.
+//   place, its filled volume, its carried pressure, its added volume rate and its squeeze allowance
+//   filled_volume / (bulk_stiffness step_duration), which is also its own weight so far. Pass kPassConnections visits
+//   the face places in ascending order. A face piece with open area above 0 that touches an equation cell, and whose
+//   other end is not a solid cell, is a connection (ComputeConnectionAt): between two equation cells the face density
+//   is the two halves in series (half widths, or low_share at a material boundary, whose pressure_jump is - sigma x
+//   curvature), at an air end the liquid cell's alone, and the reference pressure is p_air + sigma_with_air x
+//   curvature, p_air being, in this order, the tracked gas pressure of the air cell when it holds tracked gas, else the
+//   pressure of its air pocket, else 0 (atmosphere, also beyond the grid's edge). The liquid cell's own pocket is never
+//   read. Pass kPassBalances adds the connections in ascending face_piece_index to the cells at their ends:
+//   flow_imbalance_before_pressure =
+//   - sum of s (open_area velocity_before_pressure + solid_volume_rate) with s = +1 at the low cell and -1 at the
+//   high cell (a piece that is no connection, as one to a solid cell, adds nothing), and own_weight = squeeze_allowance
+//   + the flow_per_pressure of each connection, in that order. Pass kPassFreeSolids writes G = inverse mass of each
+//   free solid. Pass kPassPushes checks the list of pushes. The product of the equations with a pressure vector and
+//   their right-hand side are ComputeRowOfProduct and ComputeRightHandSideOfRow in the steps header.
 // Units: as the fields of CellEquation and CellConnection say.
 // Order: equations by ascending cell place; connections by ascending face_piece_index.
 // Requires: `buffers` was built for at least as many blocks as the grid has; the grid, the buffers and every array are
@@ -138,21 +155,30 @@ struct PressureEquations {
 //   the CPU and not changed during the call; the arrays are bound to the grid's version and block count.
 // Checks, in this order: the pointers and scalar inputs; the inputs of the gas group (kBadInput); the range; the
 //   geometry's validity mark; the grid version and block count of every array and of the buffers, and the sizes of the
-//   buffers' arrays; the processor. All of them run before the first write.
+//   buffers' arrays; the processor; the number of free solids and the size of their motion before pressure. All of
+//   them run before the first write.
 // Fails: kBadInput         a null grid, array or geometry pointer; a step duration that is not finite and above 0; a
 //                          surface tension, max_volume_error_rate or lightest_density (when used) out of range; one of
 //                          the two gas arrays given; a non-empty blocking_material_faces or sealed_gas_blobs, a
 //                          non-null sealed_gas_blob_of_cell or gas_pressure_above_background; a range that is not the
 //                          whole grid; unsorted material boundaries, one outside the grid or at a piece that is not a
 //                          connection between two equation cells; a pocket index that names no pocket; a density,
-//                          carried pressure or velocity that is not finite, or a density below 0; the buffers' arrays
-//                          too small; a pressure distance that is not above 0 at a connection; face_piece_index or
-//                          cell_index is the first failing piece or cell
+//                          carried pressure, velocity or added volume rate that is not finite, or a density below 0;
+//                          the buffers' arrays too small; a pressure distance that is not above 0 at a connection;
+//                          more free solids than the buffers hold; a free solid that ComputeGuidedInverseMass
+//                          rejects (a mass not above 0, a value not finite, an inertia not positive); a push whose
+//                          solid_index is not below free_solids.size() or whose equation_index is not below the
+//                          equation count; pushes not sorted; free_solid_motion_before_pressure of a size other than
+//                          0 or 6 per free solid; a null bulk_stiffness. face_piece_index or cell_index is the first
+//                          failing piece or cell; for a free solid or a push the magnitude is its index
+//        kPressureLawOutOfRange  the bulk stiffness of a cell that holds liquid or gas is not above 0; cell_index
+//                          is the first such cell, the magnitude the value
 //        kWrongStageOrder  the geometry's step_try is 0, or the mark kept beside its arrays is another try's
 //        kWrongGridVersion an array is bound to another grid version or block count, or the grid has more blocks than
 //                          the buffers were built for
 //        kNotFinite        a filled volume, open area, pressure distance, solid volume rate or surface curvature of the
-//                          geometry is not finite, or a computed density or coefficient is not finite
+//                          geometry is not finite, or a computed density, coefficient, squeeze allowance, flow
+//                          imbalance or own weight is not finite; a force or torque of a push is not finite
 //        kRunOnCallFailed  the grid, the buffers or an array is not on the CPU (the GPU half is not built)
 //        kInternalFault    a face piece or equation index the tables and the snapshot contradict, which no input causes
 //        On failure the buffers hold no valid equations: an earlier PressureEquations on them is stale, and

@@ -7,11 +7,13 @@
 
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/scalar_math.h"
+#include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/pressure/air_pockets.h"
+#include "fluidity/pressure/free_solid_guide_math.h"
 #include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
@@ -41,7 +43,7 @@ std::expected<void, PressureFailure> CheckInputsAreGiven(const EquationInputs& i
   const bool is_everything_given = inputs.grid != nullptr && inputs.geometry.cells != nullptr
       && inputs.geometry.face_pieces != nullptr && inputs.geometry.arrays_step_try != nullptr
       && inputs.velocity_before_pressure != nullptr && inputs.mixture_density != nullptr
-      && inputs.carried_pressure != nullptr;
+      && inputs.bulk_stiffness != nullptr && inputs.carried_pressure != nullptr;
   if (!is_everything_given) {
     return BuildFailure(PressureError::kBadInput);
   }
@@ -115,7 +117,11 @@ CheckArraysHoldTheGrid(const EquationInputs& inputs, const PressureBuffers& buff
       && ComputeIsBoundToGrid(*inputs.geometry.face_pieces, staggered_grid)
       && ComputeIsBoundToGrid(*inputs.velocity_before_pressure, staggered_grid)
       && ComputeIsBoundToGrid(*inputs.mixture_density, staggered_grid)
+      && ComputeIsBoundToGrid(*inputs.bulk_stiffness, staggered_grid)
       && ComputeIsBoundToGrid(*inputs.carried_pressure, staggered_grid);
+  if (inputs.added_volume_rate != nullptr) {
+    are_arrays_bound = are_arrays_bound && ComputeIsBoundToGrid(*inputs.added_volume_rate, staggered_grid);
+  }
   if (inputs.gas_pressure_above_atmosphere != nullptr) {
     are_arrays_bound = are_arrays_bound && ComputeIsBoundToGrid(*inputs.gas_pressure_above_atmosphere, staggered_grid)
         && ComputeIsBoundToGrid(*inputs.holds_tracked_gas, staggered_grid);
@@ -162,7 +168,8 @@ CheckProcessorIsTheCpu(const EquationInputs& inputs, const PressureBuffers& buff
   const bool are_arrays_on_the_cpu = inputs.grid->run_on() == RunOn::kCpu && buffers.run_on() == RunOn::kCpu
       && inputs.geometry.cells->run_on() == RunOn::kCpu && inputs.geometry.face_pieces->run_on() == RunOn::kCpu
       && inputs.velocity_before_pressure->run_on() == RunOn::kCpu && inputs.mixture_density->run_on() == RunOn::kCpu
-      && inputs.carried_pressure->run_on() == RunOn::kCpu;
+      && inputs.bulk_stiffness->run_on() == RunOn::kCpu && inputs.carried_pressure->run_on() == RunOn::kCpu
+      && (inputs.added_volume_rate == nullptr || inputs.added_volume_rate->run_on() == RunOn::kCpu);
   const bool is_gas_on_the_cpu = inputs.gas_pressure_above_atmosphere == nullptr
       || (inputs.gas_pressure_above_atmosphere->run_on() == RunOn::kCpu
           && inputs.holds_tracked_gas->run_on() == RunOn::kCpu);
@@ -247,6 +254,96 @@ std::expected<void, PressureFailure> CheckMaterialBoundariesAreConnections(
   return {};
 }
 
+// For this file only: step 6b. Checks that the free solids fit the buffers (one G and one push sum each) and that the
+// motion before pressure, when given, holds 6 numbers for each free solid. The magnitude is the offending count.
+std::expected<void, PressureFailure>
+CheckFreeSolidsFitTheBuffers(const EquationInputs& inputs, const PressureBuffers& buffers) {
+  const PressureArrays& arrays = ToPressureArrays(buffers);
+  const std::size_t free_solid_count = inputs.free_solids.size();
+  const bool do_solids_fit = free_solid_count <= arrays.guided_inverse_masses.size()
+      && free_solid_count <= arrays.free_solid_push_sums.size()
+      && free_solid_count <= std::numeric_limits<std::uint32_t>::max();
+  if (!do_solids_fit) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(free_solid_count));
+  }
+  const std::size_t motion_count = inputs.free_solid_motion_before_pressure.size();
+  const bool is_motion_sized = motion_count == 0 || motion_count == 6 * free_solid_count;
+  if (!is_motion_sized) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(motion_count));
+  }
+  return {};
+}
+
+// For this file only: pass kPassBalances on the CPU. Adds each connection, in ascending face piece, to the balances of
+// its ends (flow imbalance and own weight), then checks that every balance is finite.
+std::expected<void, PressureFailure> ApplyBalancePass(
+    const CellConnection* connections,
+    std::uint32_t connection_count,
+    CellEquation* cell_equations,
+    std::uint32_t equation_count
+) {
+  for (std::uint32_t index = 0; index < connection_count; ++index) {
+    ApplyConnectionToBalances(connections[index], cell_equations);
+  }
+  for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
+    const CellEquation& cell = cell_equations[equation];
+    if (!math::IsFinite(cell.flow_imbalance_before_pressure)) {
+      return std::unexpected(
+          ToEquationItemFailure(PressureError::kNotFinite, cell.flow_imbalance_before_pressure, cell.cell_index.value)
+      );
+    }
+    if (!math::IsFinite(cell.own_weight)) {
+      return std::unexpected(ToEquationItemFailure(PressureError::kNotFinite, cell.own_weight, cell.cell_index.value));
+    }
+  }
+  return {};
+}
+
+// For this file only: pass kPassFreeSolids on the CPU. Writes G of each free solid, once for the build. A solid that
+// ComputeGuidedInverseMass rejects (a mass that is not above 0, a value that is not finite, an inertia that is not
+// positive) fails with kBadInput and its index.
+std::expected<void, PressureFailure>
+ApplyFreeSolidPass(std::span<const FreeSolidInertia> free_solids, GuidedInverseMass* inverse_masses) {
+  for (std::size_t solid = 0; solid < free_solids.size(); ++solid) {
+    const PressureError error = ComputeGuidedInverseMass(free_solids[solid], inverse_masses[solid]);
+    if (error != PressureError::kNone) {
+      return std::unexpected(ToFreeSolidItemFailure(error, static_cast<std::uint32_t>(solid)));
+    }
+  }
+  return {};
+}
+
+// For this file only: pass kPassPushes on the CPU. Checks each push in list order: its solid is in the list and its
+// equation below the equation count (kBadInput), the list is sorted by (solid_index, equation_index) (kBadInput), and
+// its force and torque are finite (kNotFinite). The failure's magnitude is the push's index.
+// clang-tidy: the number of free solids and the number of equations are two counts, in that order.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+std::expected<void, PressureFailure>
+ApplyPushPass(std::span<const FreeSolidPush> pushes, std::size_t free_solid_count, std::uint32_t equation_count) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  for (std::size_t push = 0; push < pushes.size(); ++push) {
+    const FreeSolidPush& current = pushes[push];
+    const auto push_index = static_cast<std::uint32_t>(push);
+    const bool is_solid_listed = current.solid_index < free_solid_count;
+    const bool is_equation_counted = current.equation_index < equation_count;
+    if (!is_solid_listed || !is_equation_counted) {
+      return std::unexpected(ToPushItemFailure(PressureError::kBadInput, push_index));
+    }
+    if (push > 0) {
+      const FreeSolidPush& previous = pushes[push - 1];
+      const bool is_after_previous = previous.solid_index < current.solid_index
+          || (previous.solid_index == current.solid_index && previous.equation_index <= current.equation_index);
+      if (!is_after_previous) {
+        return std::unexpected(ToPushItemFailure(PressureError::kBadInput, push_index));
+      }
+    }
+    if (!math::IsFinite(current.force_per_pressure) || !math::IsFinite(current.torque_per_pressure)) {
+      return std::unexpected(ToPushItemFailure(PressureError::kNotFinite, push_index));
+    }
+  }
+  return {};
+}
+
 // For this file only: the pressure of each air pocket above the atmosphere, in pocket order, for the steps (which take
 // plain arrays). Empty without pockets.
 std::vector<double> ToPocketPressures(const AirPockets* air_pockets) {
@@ -267,8 +364,10 @@ std::expected<PressureEquations, PressureFailure>
 BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
   // Steps: 0 stale the earlier equations  1 check the arrays are given and the numbers in range  2 check the gas group
   //   inputs  3 check the range  4 check the geometry's mark  5 check the arrays hold the grid and the boundaries are
-  //   sorted  6 check the processor  then pass kPassEquations: each cell place in ascending order, and pass
-  //   kPassConnections: each face place in ascending order (step 13 of the design)
+  //   sorted  6 check the processor and that the free solids fit  then pass kPassEquations: each cell place in
+  //   ascending order (steps 13, 14), pass kPassConnections: each face place in ascending order (step 13), pass
+  //   kPassBalances: the connections added to the balances of their cells (step 14), pass kPassFreeSolids: G of each
+  //   free solid (step 15) and pass kPassPushes: the sorted list of pushes
   PressureArrays& arrays = ToPressureArrays(buffers);
   // A build that fails leaves no equations: the number is 0 until the build has written them all.
   arrays.equations_build_number = 0;
@@ -293,6 +392,10 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
       !checked.has_value()) {
     return std::unexpected(checked.error());
   }
+  if (const std::expected<void, PressureFailure> checked = CheckFreeSolidsFitTheBuffers(inputs, buffers);
+      !checked.has_value()) {
+    return std::unexpected(checked.error());
+  }
 
   const grid::StaggeredGrid& staggered_grid = *inputs.grid;
   const std::vector<double> pocket_pressures = ToPocketPressures(inputs.air_pockets);
@@ -307,6 +410,8 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
       .face_pieces = inputs.geometry.face_pieces->data(),
       .mixture_density = inputs.mixture_density->data(),
       .carried_pressure = inputs.carried_pressure->data(),
+      .bulk_stiffness = inputs.bulk_stiffness->data(),
+      .added_volume_rate = inputs.added_volume_rate != nullptr ? inputs.added_volume_rate->data() : nullptr,
       .velocity_before_pressure = inputs.velocity_before_pressure->data(),
       .equation_of_cell = arrays.equation_of_cell.data(),
       .pocket_of_cell = inputs.air_pockets != nullptr ? inputs.air_pockets->pocket_of_cell->data() : nullptr,
@@ -341,6 +446,21 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
       !checked.has_value()) {
     return std::unexpected(checked.error());
   }
+  if (const std::expected<void, PressureFailure> balanced =
+          ApplyBalancePass(arrays.connections.data(), *connection_count, arrays.cell_equations.data(), *equation_count);
+      !balanced.has_value()) {
+    return std::unexpected(balanced.error());
+  }
+  if (const std::expected<void, PressureFailure> built_masses =
+          ApplyFreeSolidPass(inputs.free_solids, arrays.guided_inverse_masses.data());
+      !built_masses.has_value()) {
+    return std::unexpected(built_masses.error());
+  }
+  if (const std::expected<void, PressureFailure> checked_pushes =
+          ApplyPushPass(inputs.free_solid_pushes, inputs.free_solids.size(), *equation_count);
+      !checked_pushes.has_value()) {
+    return std::unexpected(checked_pushes.error());
+  }
 
   EquationArrays& record = arrays.equation_arrays;
   record.cell_equations = arrays.cell_equations.data();
@@ -349,6 +469,9 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
   record.first_equation_of_block = arrays.first_equation_of_block.data();
   record.equation_count = *equation_count;
   record.connection_count = *connection_count;
+  record.guided_inverse_masses = arrays.guided_inverse_masses.data();
+  record.free_solid_push_sums = arrays.free_solid_push_sums.data();
+  record.free_solid_count = static_cast<std::uint32_t>(inputs.free_solids.size());
   ++record.builds_started;
   arrays.equations_build_number = record.builds_started;
   return PressureEquations{

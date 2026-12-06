@@ -3,8 +3,10 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <limits>
 #include <memory>
@@ -17,12 +19,14 @@
 #include "fluidity/base/memory_count.h"
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
+#include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/pressure/air_pockets.h"
+#include "fluidity/pressure/free_solid_guide_math.h"
 #include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
@@ -895,6 +899,418 @@ TEST(ComputeEquationIndexes, ChecksItsInputs) {
       ComputeEquationIndexes(scene->snapshot.snapshot(), no_blocks, *equation_of_cell).error().error,
       PressureError::kBadInput
   );
+}
+
+// ---- Steps 14 and 15: the balances of each cell, the free solids and the product ----
+
+// A hand scene of two liquid cells one above the other, with the piece between them open and the piece above the upper
+// one open to the air: the cell at z = 0 is equation 0 and the one at z = 1 is equation 1.
+struct TwoCellScene {
+  std::unique_ptr<HandScene> scene;
+  grid::FacePlaceIndex between_liquids{grid::kNoIndex};
+  grid::FacePlaceIndex to_air{grid::kNoIndex};
+  std::uint32_t lower_place = 0;
+  std::uint32_t upper_place = 0;
+};
+
+TwoCellScene BuildTwoCellScene() {
+  TwoCellScene result;
+  result.scene = BuildHandScene();
+  if (result.scene == nullptr) {
+    return result;
+  }
+  const HandScene& scene = *result.scene;
+  scene.MakeLiquid({.x = 0, .y = 0, .z = 0});
+  scene.MakeLiquid({.x = 0, .y = 0, .z = 1});
+  scene.MakeAir({.x = 0, .y = 0, .z = 2});
+  result.between_liquids = scene.FindFaceBetween({.x = 0, .y = 0, .z = 0}, {.x = 0, .y = 0, .z = 1});
+  result.to_air = scene.FindFaceBetween({.x = 0, .y = 0, .z = 1}, {.x = 0, .y = 0, .z = 2});
+  result.lower_place = scene.PlaceOf({.x = 0, .y = 0, .z = 0});
+  result.upper_place = scene.PlaceOf({.x = 0, .y = 0, .z = 1});
+  scene.OpenPiece(result.between_liquids);
+  scene.OpenPiece(result.to_air, kCellWidth / 2);
+  return result;
+}
+
+// One free solid of mass 2 kg and inertia 0.5 kg m2 on every axis, so G = diag(0.5, 0.5, 0.5, 2, 2, 2).
+FreeSolidInertia BuildPlainSolid() {
+  return {
+      .mass = 2.0,
+      .inertia_at_start = {.xx = 0.5, .xy = 0, .xz = 0, .yx = 0, .yy = 0.5, .yz = 0, .zx = 0, .zy = 0, .zz = 0.5},
+  };
+}
+
+TEST(BuildPressureEquations, BalancesOfTwoCells_AreTheClosedForms) {
+  TwoCellScene two = BuildTwoCellScene();
+  ASSERT_NE(two.scene, nullptr);
+  HandScene& scene = *two.scene;
+  scene.PieceAt(two.between_liquids).solid_volume_rate = 3e-6;
+  scene.arrays.velocity_before_pressure.data()[two.between_liquids.value] = -0.25;
+  scene.arrays.velocity_before_pressure.data()[two.to_air.value] = 0.5;
+  scene.arrays.bulk_stiffness.data()[two.lower_place] = 1e6;  // Pa; the upper cell cannot be squeezed.
+  scene.arrays.carried_pressure.data()[two.lower_place] = 40.0;
+  scene.arrays.added_volume_rate.data()[two.upper_place] = 2e-7;
+
+  const auto built = BuildPressureEquations(scene.inputs(), *scene.held.buffers);
+  ASSERT_TRUE(built.has_value());
+  const PressureArrays& arrays = ToPressureArrays(*scene.held.buffers);
+  const CellEquation& lower = arrays.cell_equations.data()[0];
+  const CellEquation& upper = arrays.cell_equations.data()[1];
+
+  // squeeze_allowance = V / (K dt) = 1.25e-4 / (1e6 x 1e-3) = 1.25e-7 m3/(Pa s); the upper cell has none.
+  EXPECT_NEAR(lower.squeeze_allowance, 1.25e-7, 1.25e-7 * kTolerance);
+  EXPECT_EQ(upper.squeeze_allowance, 0.0);
+  EXPECT_EQ(lower.added_volume_rate, 0.0);
+  EXPECT_EQ(upper.added_volume_rate, 2e-7);
+  // The piece between the cells: 0.0025 x (-0.25) + 3e-6 = -6.22e-4 m3/s along +z. The lower cell is its low end
+  // (s = +1), the upper cell its high end (s = -1) and the low end of the piece to the air: 0.0025 x 0.5 = 1.25e-3.
+  const double between_flow = -6.22e-4;
+  const double air_flow = 1.25e-3;
+  EXPECT_NEAR(lower.flow_imbalance_before_pressure, -between_flow, 6.22e-4 * kTolerance);
+  EXPECT_NEAR(upper.flow_imbalance_before_pressure, between_flow - air_flow, 1.872e-3 * kTolerance);
+  // own_weight = squeeze_allowance + flow_per_pressure of each connection: 5e-8 between the cells, 1e-7 to the air.
+  EXPECT_NEAR(lower.own_weight, 1.25e-7 + 5e-8, 1.75e-7 * kTolerance);
+  EXPECT_NEAR(upper.own_weight, 5e-8 + 1e-7, 1.5e-7 * kTolerance);
+  EXPECT_EQ(lower.carried_pressure, 40.0);
+  EXPECT_EQ(built->blobs.size(), 0U);
+}
+
+TEST(BuildPressureEquations, OwnWeight_AddsTheOwnTermThenTheConnectionsInOrder) {
+  auto scene = BuildMixedSizeScene(RunOn::kCpu, {.x = 4, .y = 4, .z = 4}, 0.0);
+  ASSERT_TRUE(scene.has_value());
+  EquationScene& held = **scene;
+  const grid::GridTables tables = held.test_grid.grid.tables(RunOn::kCpu);
+  const std::uint32_t cell_place_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  for (std::uint32_t place = 0; place < cell_place_count; ++place) {
+    held.arrays.bulk_stiffness.data()[place] = 1e6 + static_cast<double>(place);  // Pa: every cell can be squeezed.
+  }
+  const auto built = BuildPressureEquations(held.inputs(), *held.held.buffers);
+  ASSERT_TRUE(built.has_value());
+  const PressureArrays& arrays = ToPressureArrays(*held.held.buffers);
+  std::vector<double> expected_weight(built->equation_count, 0.0);
+  std::vector<double> expected_imbalance(built->equation_count, 0.0);
+  for (std::uint32_t equation = 0; equation < built->equation_count; ++equation) {
+    const CellEquation& cell = arrays.cell_equations.data()[equation];
+    expected_weight[equation] =
+        cell.filled_volume / (held.arrays.bulk_stiffness.data()[cell.cell_index.value] * kEquationStepDuration);
+    EXPECT_EQ(cell.squeeze_allowance, expected_weight[equation]);
+  }
+  for (std::uint32_t index = 0; index < built->connection_count; ++index) {
+    const CellConnection& connection = arrays.connections.data()[index];
+    const double flow = (connection.open_area * connection.velocity_before_pressure) + connection.solid_volume_rate;
+    if (connection.equation_low != kNoEquation) {
+      expected_weight[connection.equation_low] += connection.flow_per_pressure;
+      expected_imbalance[connection.equation_low] -= flow;
+    }
+    if (connection.equation_high != kNoEquation) {
+      expected_weight[connection.equation_high] += connection.flow_per_pressure;
+      expected_imbalance[connection.equation_high] += flow;
+    }
+  }
+  for (std::uint32_t equation = 0; equation < built->equation_count; ++equation) {
+    EXPECT_EQ(arrays.cell_equations.data()[equation].own_weight, expected_weight[equation]);
+    EXPECT_EQ(arrays.cell_equations.data()[equation].flow_imbalance_before_pressure, expected_imbalance[equation]);
+  }
+}
+
+TEST(BuildPressureEquations, InfiniteStiffness_SameFieldsAsCannotBeSqueezed) {
+  TwoCellScene two = BuildTwoCellScene();
+  ASSERT_NE(two.scene, nullptr);
+  HandScene& scene = *two.scene;
+  scene.arrays.bulk_stiffness.data()[two.lower_place] = std::numeric_limits<double>::infinity();
+  scene.arrays.bulk_stiffness.data()[two.upper_place] = std::numeric_limits<double>::infinity();
+  const auto first = BuildPressureEquations(scene.inputs(), *scene.held.buffers);
+  ASSERT_TRUE(first.has_value());
+  const PressureArrays& arrays = ToPressureArrays(*scene.held.buffers);
+  std::array<CellEquation, 2> first_equations = {arrays.cell_equations.data()[0], arrays.cell_equations.data()[1]};
+  EXPECT_EQ(first_equations[0].squeeze_allowance, 0.0);
+  EXPECT_EQ(first_equations[1].squeeze_allowance, 0.0);
+  // Without squeeze the own weight is exactly the connections' flow_per_pressure, added in order.
+  const CellConnection& inner = arrays.connections.data()[0];
+  const CellConnection& outer = arrays.connections.data()[1];
+  EXPECT_EQ(first_equations[0].own_weight, 0.0 + inner.flow_per_pressure);
+  EXPECT_EQ(first_equations[1].own_weight, (0.0 + inner.flow_per_pressure) + outer.flow_per_pressure);
+  // A huge finite stiffness is a different input: it gives a squeeze allowance above 0.
+  scene.arrays.bulk_stiffness.data()[two.lower_place] = 1e300;
+  const auto squeezed = BuildPressureEquations(scene.inputs(), *scene.held.buffers);
+  ASSERT_TRUE(squeezed.has_value());
+  EXPECT_GT(arrays.cell_equations.data()[0].squeeze_allowance, 0.0);
+  // Back to +infinity: the same bytes as the first build.
+  scene.arrays.bulk_stiffness.data()[two.lower_place] = std::numeric_limits<double>::infinity();
+  const auto again = BuildPressureEquations(scene.inputs(), *scene.held.buffers);
+  ASSERT_TRUE(again.has_value());
+  const std::array<CellEquation, 2> again_equations = {
+      arrays.cell_equations.data()[0],
+      arrays.cell_equations.data()[1],
+  };
+  EXPECT_EQ(ToFieldWords(first_equations[0]), ToFieldWords(again_equations[0]));
+  EXPECT_EQ(ToFieldWords(first_equations[1]), ToFieldWords(again_equations[1]));
+}
+
+TEST(BuildPressureEquations, BulkStiffnessNotPositive_IsPressureLawOutOfRange) {
+  for (const double bad_stiffness : {0.0, -1.0e6, std::numeric_limits<double>::quiet_NaN()}) {
+    TwoCellScene two = BuildTwoCellScene();
+    ASSERT_NE(two.scene, nullptr);
+    HandScene& scene = *two.scene;
+    // The air cell's value is never read.
+    scene.arrays.bulk_stiffness.data()[scene.PlaceOf({.x = 0, .y = 0, .z = 2})] = bad_stiffness;
+    ASSERT_TRUE(BuildPressureEquations(scene.inputs(), *scene.held.buffers).has_value());
+    scene.arrays.bulk_stiffness.data()[two.upper_place] = bad_stiffness;
+    const auto built = BuildPressureEquations(scene.inputs(), *scene.held.buffers);
+    ASSERT_FALSE(built.has_value());
+    EXPECT_EQ(built.error().error, PressureError::kPressureLawOutOfRange);
+    EXPECT_EQ(built.error().cell_index.value, two.upper_place);
+    if (bad_stiffness == bad_stiffness) {
+      EXPECT_EQ(built.error().magnitude, bad_stiffness);
+    }
+    EXPECT_EQ(ReadBuildNumber(*scene.held.buffers), 0U);
+  }
+  TwoCellScene gas = BuildTwoCellScene();
+  ASSERT_NE(gas.scene, nullptr);
+  gas.scene->CellAt({.x = 0, .y = 0, .z = 1}).content = CellContent::kGas;
+  gas.scene->arrays.bulk_stiffness.data()[gas.upper_place] = 0.0;
+  const auto built = BuildPressureEquations(gas.scene->inputs(), *gas.scene->held.buffers);
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, PressureError::kPressureLawOutOfRange);
+}
+
+TEST(BuildPressureEquations, NullBulkStiffness_IsBadInput) {
+  TwoCellScene two = BuildTwoCellScene();
+  ASSERT_NE(two.scene, nullptr);
+  EquationInputs inputs = two.scene->inputs();
+  inputs.bulk_stiffness = nullptr;
+  const auto built = BuildPressureEquations(inputs, *two.scene->held.buffers);
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, PressureError::kBadInput);
+}
+
+// A hand scene of two liquid cells with no connection between them, one free solid and two pushes.
+struct SolidScene {
+  std::unique_ptr<HandScene> scene;
+  std::vector<std::uint32_t> places;  // The cell place of equation 0 and 1.
+};
+
+SolidScene BuildSolidScene() {
+  SolidScene result;
+  result.scene = BuildHandScene();
+  if (result.scene == nullptr) {
+    return result;
+  }
+  HandScene& scene = *result.scene;
+  scene.MakeLiquid({.x = 0, .y = 0, .z = 0});
+  scene.MakeLiquid({.x = 3, .y = 3, .z = 3});
+  result.places = {scene.PlaceOf({.x = 0, .y = 0, .z = 0}), scene.PlaceOf({.x = 3, .y = 3, .z = 3})};
+  scene.arrays.free_solids = {BuildPlainSolid()};
+  const FreeSolidPush first_push = {
+      .solid_index = 0,
+      .equation_index = 0,
+      .force_per_pressure = {.x = 1.0, .y = 0.0, .z = 0.0},
+      .torque_per_pressure = {.x = 0.0, .y = 0.0, .z = 0.5},
+  };
+  const FreeSolidPush second_push = {
+      .solid_index = 0,
+      .equation_index = 1,
+      .force_per_pressure = {.x = 2.0, .y = 0.0, .z = 0.0},
+      .torque_per_pressure = {.x = 0.0, .y = 0.0, .z = 0.0},
+  };
+  scene.arrays.free_solid_pushes = {first_push, second_push};
+  return result;
+}
+
+TEST(BuildPressureEquations, FreeSolid_StoresGOnceAndGivesTheProductTheInertiaTerm) {
+  SolidScene solid = BuildSolidScene();
+  ASSERT_NE(solid.scene, nullptr);
+  HandScene& scene = *solid.scene;
+  const auto built = BuildPressureEquations(scene.inputs(), *scene.held.buffers);
+  ASSERT_TRUE(built.has_value());
+  ASSERT_EQ(built->equation_count, 2U);
+  const PressureArrays& arrays = ToPressureArrays(*scene.held.buffers);
+  GuidedInverseMass expected{};
+  ASSERT_EQ(ComputeGuidedInverseMass(scene.arrays.free_solids[0], expected), PressureError::kNone);
+  for (std::size_t row = 0; row < 6; ++row) {
+    for (std::size_t column = 0; column < 6; ++column) {
+      EXPECT_EQ(arrays.guided_inverse_masses.data()[0].values[row][column], expected.values[row][column]);
+    }
+  }
+  EXPECT_EQ(built->arrays->free_solid_count, 1U);
+  EXPECT_EQ(built->arrays->guided_inverse_masses, arrays.guided_inverse_masses.data());
+
+  // p = {10, 20} Pa: F = {1 x 10 + 2 x 20, 0, 0} = {50, 0, 0} N and T = {0, 0, 0.5 x 10} = {0, 0, 5} N m. G P gives the
+  // velocity per second {25, 0, 0} m/s2 and {0, 0, 10} rad/s2. Row 0: dt (1 x 25 + 0.5 x 10) = 0.03 m3/s; row 1:
+  // dt (2 x 25) = 0.05 m3/s.
+  const std::array<double, 2> pressures = {10.0, 20.0};
+  const auto pushes = std::span<const FreeSolidPush>(scene.arrays.free_solid_pushes);
+  FreeSolidPushSum sums[1] = {};  // NOLINT(modernize-avoid-c-arrays): the steps take a pointer.
+  ComputeFreeSolidPushSums(pushes.data(), 2, 1, pressures.data(), sums);
+  EXPECT_EQ(sums[0].force.x, 50.0);
+  EXPECT_EQ(sums[0].force.y, 0.0);
+  EXPECT_EQ(sums[0].torque.z, 5.0);
+  const double term_0 =
+      ComputeFreeSolidTermOfRow(pushes.data(), 2, arrays.guided_inverse_masses.data(), sums, built->step_duration, 0);
+  const double term_1 =
+      ComputeFreeSolidTermOfRow(pushes.data(), 2, arrays.guided_inverse_masses.data(), sums, built->step_duration, 1);
+  EXPECT_NEAR(term_0, 0.03, 0.03 * kTolerance);
+  EXPECT_NEAR(term_1, 0.05, 0.05 * kTolerance);
+  // The equations have no squeeze and no connection: the product is the solid's term alone.
+  EXPECT_EQ(ComputeRowOfProduct(*built->arrays, 0, pressures.data(), term_0), term_0);
+  EXPECT_EQ(ComputeRowOfProduct(*built->arrays, 1, pressures.data(), term_1), term_1);
+}
+
+TEST(BuildPressureEquations, ProductAndRightHandSide_FollowTheDesignTerms) {
+  TwoCellScene two = BuildTwoCellScene();
+  ASSERT_NE(two.scene, nullptr);
+  HandScene& scene = *two.scene;
+  // The piece between the cells is a boundary of two liquids (low_share 0.5): jump = - 0.03 x 2 = -0.06 Pa. The piece
+  // to the air has a reference pressure sigma_with_air x curvature of the upper cell = 0.03 x 2 = 0.06 Pa.
+  scene.CellAt({.x = 0, .y = 0, .z = 1}).surface_curvature = 2.0;
+  scene.arrays.surface_tension_with_air = 0.03;
+  const MaterialBoundary boundary = {
+      .face_piece_index = two.between_liquids,
+      .low_share = 0.5,
+      .surface_tension = 0.03,
+      .surface_curvature = 2.0,
+  };
+  scene.arrays.material_boundaries = {boundary};
+  scene.arrays.bulk_stiffness.data()[two.lower_place] = 1e6;
+  scene.arrays.carried_pressure.data()[two.lower_place] = 40.0;
+  scene.arrays.added_volume_rate.data()[two.upper_place] = 2e-7;
+  scene.arrays.velocity_before_pressure.data()[two.between_liquids.value] = -0.25;
+  const auto built = BuildPressureEquations(scene.inputs(), *scene.held.buffers);
+  ASSERT_TRUE(built.has_value());
+  const PressureArrays& arrays = ToPressureArrays(*scene.held.buffers);
+  const CellEquation& lower = arrays.cell_equations.data()[0];
+  const CellEquation& upper = arrays.cell_equations.data()[1];
+  const double between_weight = 5e-8;  // m3/(Pa s)
+  const double air_weight = 1e-7;  // m3/(Pa s)
+  const double jump = -0.06;  // Pa
+  const double reference = 0.06;  // Pa
+
+  // rhs = added + imbalance + squeeze carried - s weight jump + weight reference (air end).
+  const double lower_rhs = 0.0 + lower.flow_imbalance_before_pressure + (1.25e-7 * 40.0) - (between_weight * jump);
+  const double upper_rhs =
+      2e-7 + upper.flow_imbalance_before_pressure + 0.0 + (between_weight * jump) + (air_weight * reference);
+  EXPECT_NEAR(ComputeRightHandSideOfRow(*built->arrays, 0), lower_rhs, 1e-12 * std::abs(lower_rhs) + 1e-20);
+  EXPECT_NEAR(ComputeRightHandSideOfRow(*built->arrays, 1), upper_rhs, 1e-12 * std::abs(upper_rhs) + 1e-20);
+
+  // The product treats the air end as 0 Pa: its reference is in the right-hand side. p = {3, 5} Pa.
+  const std::array<double, 2> pressures = {3.0, 5.0};
+  const double lower_row = (1.25e-7 * 3.0) + (between_weight * (3.0 - 5.0));
+  const double upper_row = (0.0 * 5.0) + (between_weight * (5.0 - 3.0)) + (air_weight * 5.0);
+  EXPECT_NEAR(ComputeRowOfProduct(*built->arrays, 0, pressures.data(), 0.0), lower_row, 1e-12 * 1e-6);
+  EXPECT_NEAR(ComputeRowOfProduct(*built->arrays, 1, pressures.data(), 0.0), upper_row, 1e-12 * 1e-6);
+  // The free-solid term is added last.
+  EXPECT_NEAR(ComputeRowOfProduct(*built->arrays, 0, pressures.data(), 0.5), lower_row + 0.5, 1e-12);
+}
+
+TEST(BuildPressureEquations, FreeSolidsMismatch_IsBadInput) {
+  const auto expect_bad_input = [](auto change, PressureError expected_error, double expected_item) {
+    SolidScene solid = BuildSolidScene();
+    ASSERT_NE(solid.scene, nullptr);
+    HandScene& scene = *solid.scene;
+    EquationInputs inputs = scene.inputs();
+    change(scene.arrays, inputs);
+    inputs.free_solids = std::span<const FreeSolidInertia>(scene.arrays.free_solids);
+    inputs.free_solid_pushes = std::span<const FreeSolidPush>(scene.arrays.free_solid_pushes);
+    const auto built = BuildPressureEquations(inputs, *scene.held.buffers);
+    ASSERT_FALSE(built.has_value());
+    EXPECT_EQ(built.error().error, expected_error);
+    EXPECT_EQ(built.error().magnitude, expected_item);
+    EXPECT_EQ(ReadBuildNumber(*scene.held.buffers), 0U);
+    // The same inputs, repaired, build again.
+    SolidScene repaired = BuildSolidScene();
+    ASSERT_NE(repaired.scene, nullptr);
+    EXPECT_TRUE(BuildPressureEquations(repaired.scene->inputs(), *repaired.scene->held.buffers).has_value());
+  };
+  // An index past the list of free solids: the push 1.
+  expect_bad_input(
+      [](EquationSceneArrays& arrays, EquationInputs&) {
+        arrays.free_solid_pushes[1].solid_index = 1;
+      },
+      PressureError::kBadInput,
+      1.0
+  );
+  // An equation index past the equation count (2): the push 0.
+  expect_bad_input(
+      [](EquationSceneArrays& arrays, EquationInputs&) {
+        arrays.free_solid_pushes[0].equation_index = 2;
+      },
+      PressureError::kBadInput,
+      0.0
+  );
+  // Mass 0: the solid 0.
+  expect_bad_input(
+      [](EquationSceneArrays& arrays, EquationInputs&) {
+        arrays.free_solids[0].mass = 0.0;
+      },
+      PressureError::kBadInput,
+      0.0
+  );
+  // Pushes not sorted by equation index: the push 1.
+  expect_bad_input(
+      [](EquationSceneArrays& arrays, EquationInputs&) {
+        std::swap(arrays.free_solid_pushes[0], arrays.free_solid_pushes[1]);
+      },
+      PressureError::kBadInput,
+      1.0
+  );
+  // A force that is not finite: the push 1.
+  expect_bad_input(
+      [](EquationSceneArrays& arrays, EquationInputs&) {
+        arrays.free_solid_pushes[1].force_per_pressure.y = std::numeric_limits<double>::infinity();
+      },
+      PressureError::kNotFinite,
+      1.0
+  );
+  // A torque that is not finite: the push 0.
+  expect_bad_input(
+      [](EquationSceneArrays& arrays, EquationInputs&) {
+        arrays.free_solid_pushes[0].torque_per_pressure.z = std::numeric_limits<double>::quiet_NaN();
+      },
+      PressureError::kNotFinite,
+      0.0
+  );
+  // Motion before pressure of size 5, neither 0 nor 6 per solid.
+  const std::array<double, 5> five_values = {0.0, 0.0, 0.0, 0.0, 0.0};
+  expect_bad_input(
+      [&five_values](EquationSceneArrays&, EquationInputs& inputs) {
+        inputs.free_solid_motion_before_pressure = std::span<const double>(five_values);
+      },
+      PressureError::kBadInput,
+      5.0
+  );
+  // More free solids than the buffers hold (3).
+  expect_bad_input(
+      [](EquationSceneArrays& arrays, EquationInputs&) {
+        arrays.free_solids = {BuildPlainSolid(), BuildPlainSolid(), BuildPlainSolid(), BuildPlainSolid()};
+      },
+      PressureError::kBadInput,
+      4.0
+  );
+}
+
+TEST(BuildPressureEquations, MotionBeforePressure_OfSizeZeroOrSixPerSolid_IsAccepted) {
+  SolidScene solid = BuildSolidScene();
+  ASSERT_NE(solid.scene, nullptr);
+  const std::array<double, 6> motion = {0.1, 0.0, 0.0, 0.0, 0.0, 0.2};
+  EquationInputs inputs = solid.scene->inputs();
+  EXPECT_TRUE(BuildPressureEquations(inputs, *solid.scene->held.buffers).has_value());
+  inputs.free_solid_motion_before_pressure = std::span<const double>(motion);
+  EXPECT_TRUE(BuildPressureEquations(inputs, *solid.scene->held.buffers).has_value());
+}
+
+TEST(PressureEquationsSteps, FailureKeysOfTheLaterPasses_NameThePassAndTheItem) {
+  EXPECT_EQ(kPassBalances, 3U);
+  EXPECT_EQ(kPassFreeSolids, 4U);
+  EXPECT_EQ(kPassPushes, 5U);
+  EXPECT_EQ(ComputeBalanceFailureKey(7), ToPressureFailureKey(kPassBalances, 7, 0, 1));
+  EXPECT_EQ(ComputeFreeSolidFailureKey(1), ToPressureFailureKey(kPassFreeSolids, 1, 0, 1));
+  EXPECT_EQ(ComputePushFailureKey(2), ToPressureFailureKey(kPassPushes, 2, 0, 1));
+  EXPECT_LT(ComputeConnectionFailureKey(1000), ComputeBalanceFailureKey(0));
+  EXPECT_LT(ComputeBalanceFailureKey(1000), ComputeFreeSolidFailureKey(0));
+  EXPECT_LT(ComputeFreeSolidFailureKey(1000), ComputePushFailureKey(0));
+  EXPECT_EQ(ToFreeSolidItemFailure(PressureError::kBadInput, 3).magnitude, 3.0);
+  EXPECT_EQ(ToPushItemFailure(PressureError::kNotFinite, 4).magnitude, 4.0);
+  EXPECT_EQ(ToPushItemFailure(PressureError::kNotFinite, 4).error, PressureError::kNotFinite);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

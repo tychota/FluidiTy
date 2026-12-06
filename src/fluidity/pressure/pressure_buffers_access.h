@@ -51,14 +51,12 @@
 
 namespace fluidity::pressure {
 
-// Two buffers have no type yet, so their bytes are stated here, once, for the memory estimate and the builder: the
-// push sums of one free solid (built with the free-solid solve) and the progress record of the solve loop (built
-// with the status record).
+// The progress record has no type yet, so its bytes are stated here, once, for the memory estimate and the builder: the
+// progress record of the solve loop (built with the status record). The push sums of one free solid have their type,
+// FreeSolidPushSum (pressure_equations_steps.h), and their bytes are stated once more for the estimate.
 inline constexpr std::uint32_t kFreeSolidSumBytes = 48;
 inline constexpr std::uint32_t kProgressRecordBytes = 64;
-
-// The push sums of one free solid. Their type comes with the free-solid task; until then the bytes are reserved.
-using FreeSolidPushSum = std::array<std::byte, kFreeSolidSumBytes>;
+static_assert(sizeof(FreeSolidPushSum) == kFreeSolidSumBytes, "the estimate and the type of the push sums agree");
 
 // The progress record of the solve loop. Its type comes with the status record task of the solve.
 using ProgressRecord = std::array<std::byte, kProgressRecordBytes>;
