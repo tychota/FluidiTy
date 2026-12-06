@@ -1,6 +1,7 @@
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -9,11 +10,13 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numbers>
 #include <span>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "fluidity/base/axis.h"
 #include "fluidity/base/buffer.h"
 #include "fluidity/base/check_can_run_on.h"
 #include "fluidity/base/mat3.h"
@@ -44,6 +47,7 @@
 #include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_memory_estimate.h"
 #include "fluidity/pressure/surface_tension.h"
@@ -896,6 +900,304 @@ BuildEmptySnapshot(const grid::StaggeredGrid& staggered_grid, double step_durati
       .step_try = step_try,
       .grid_version = staggered_grid.version(),
   };
+}
+
+EquationInputs
+EquationSceneArrays::inputs(const grid::StaggeredGrid& staggered_grid, const GeometrySnapshot& geometry) const {
+  EquationInputs inputs;
+  inputs.grid = &staggered_grid;
+  inputs.blocks = staggered_grid.all_blocks();
+  inputs.geometry = geometry;
+  inputs.velocity_before_pressure = &velocity_before_pressure;
+  inputs.mixture_density = &mixture_density;
+  inputs.bulk_stiffness = &bulk_stiffness;
+  inputs.carried_pressure = &carried_pressure;
+  inputs.added_volume_rate = &added_volume_rate;
+  inputs.surface_tension_with_air = surface_tension_with_air;
+  inputs.material_boundaries = std::span<const MaterialBoundary>(material_boundaries);
+  inputs.free_solid_pushes = std::span<const FreeSolidPush>(free_solid_pushes);
+  inputs.free_solids = std::span<const FreeSolidInertia>(free_solids);
+  inputs.lightest_density = lightest_density;
+  return inputs;
+}
+
+std::expected<EquationSceneArrays, grid::GridFailure> BuildEquationSceneArrays(
+    const grid::StaggeredGrid& staggered_grid
+) {
+  if (const std::expected<void, grid::GridFailure> on_cpu = CheckGridIsOnCpu(staggered_grid); !on_cpu.has_value()) {
+    return std::unexpected(on_cpu.error());
+  }
+  const std::uint32_t room = ComputeRoomOfGrid(staggered_grid);
+  const std::size_t byte_count = ComputePieceBytes(room, grid::kFacePlacesPerBlock, sizeof(double))
+      + (4 * ComputePieceBytes(room, grid::kCellPlacesPerBlock, sizeof(double)));
+  std::expected<std::unique_ptr<RunMemory>, grid::GridFailure> run_memory = BuildCpuRunMemory(byte_count);
+  if (!run_memory.has_value()) {
+    return std::unexpected(run_memory.error());
+  }
+  EquationSceneArrays arrays;
+  arrays.run_memory = std::move(*run_memory);
+  std::expected<grid::FaceValues<double>, grid::GridFailure> velocity =
+      grid::BuildFaceValues<double>(staggered_grid, *arrays.run_memory);
+  if (!velocity.has_value()) {
+    return std::unexpected(velocity.error());
+  }
+  arrays.velocity_before_pressure = std::move(*velocity);
+  // One loop builds the four cell arrays, in the order of the members after the velocity.
+  const std::array<grid::CellValues<double>*, 4> cell_arrays = {
+      &arrays.mixture_density,
+      &arrays.bulk_stiffness,
+      &arrays.carried_pressure,
+      &arrays.added_volume_rate,
+  };
+  const std::array<double, 4> cell_values = {kEquationDensity, std::numeric_limits<double>::infinity(), 0.0, 0.0};
+  const std::size_t cell_place_count = std::size_t{staggered_grid.counts().cell_blocks} * grid::kCellPlacesPerBlock;
+  for (std::size_t array = 0; array < 4; ++array) {
+    std::expected<grid::CellValues<double>, grid::GridFailure> built =
+        grid::BuildCellValues<double>(staggered_grid, *arrays.run_memory);
+    if (!built.has_value()) {
+      return std::unexpected(built.error());
+    }
+    *cell_arrays[array] = std::move(*built);
+    for (std::size_t place = 0; place < cell_place_count; ++place) {
+      cell_arrays[array]->data()[place] = cell_values[array];
+    }
+  }
+  const std::size_t face_place_count = std::size_t{staggered_grid.counts().cell_blocks} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    arrays.velocity_before_pressure.data()[place] = 0.0;
+  }
+  return arrays;
+}
+
+FreeSolidInertia BuildTurnedBoxInertia() {
+  const double cosine = std::numbers::sqrt3 / 2.0;
+  const double sine = 0.5;
+  const Mat3 turn = {.xx = cosine, .xy = -sine, .xz = 0, .yx = sine, .yy = cosine, .yz = 0, .zx = 0, .zy = 0, .zz = 1};
+  const Mat3 principal = {
+      .xx = 8.3333e-4,
+      .xy = 0,
+      .xz = 0,
+      .yx = 0,
+      .yy = 1.0e-3,
+      .yz = 0,
+      .zx = 0,
+      .zy = 0,
+      .zz = 1.2e-3,
+  };
+  return {.mass = 0.5, .inertia_at_start = turn * principal * math::Transpose(turn)};
+}
+
+namespace {
+
+// The cell width of the hydrostatic column and the cells of its two horizontal axes.
+constexpr double kColumnCellWidth = 0.05;  // m.
+constexpr std::int32_t kColumnCellsPerSide = 4;
+
+// The distance to the surface of the liquid that fills the column, in m: z - H, with H (m) the double behind `context`.
+double ComputeDistanceBelowHeight(Vec3 position, const void* context) {
+  return position.z - *static_cast<const double*>(context);
+}
+
+// The height above the box floor at which the solid of the mixed-size scene lies beside the origin, in m: the distance
+// (x + z - 0.12 - h) / sqrt(2) to the plane x + z = 0.12 + h, h (m) the double behind `context`.
+double ComputeDistanceToSlantedSolid(Vec3 position, const void* context) {
+  const double height_offset = *static_cast<const double*>(context);
+  return (position.x + position.z - 0.12 - height_offset) / std::numbers::sqrt2;
+}
+
+// The distance to the surface of the mixed-size scene's liquid, in m: z - 0.33 - h, h (m) the double behind `context`.
+double ComputeDistanceBelowMixedSurface(Vec3 position, const void* context) {
+  return position.z - 0.33 - *static_cast<const double*>(context);
+}
+
+BufferSizes BuildSizesOfBlocks(std::uint32_t block_count) {
+  return {
+      .max_cells = block_count * 64,
+      .max_face_pieces = block_count * 240,
+      .max_corners = block_count * 125,
+      .max_air_pockets = 8,
+      .max_free_solids = 3,
+  };
+}
+
+std::unexpected<PressureFailure> BuildFailureOf(PressureError error) {
+  return std::unexpected(PressureFailure{.error = error});
+}
+
+// Builds the parts of a scene that follow its grid: the two distance fields, the buffers, the geometry of the try and
+// the input arrays.
+std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildEquationScene(
+    grid::TestGrid test_grid,
+    SurfaceDistanceFunction distance_to_surface,
+    const void* surface_context,
+    SurfaceDistanceFunction distance_to_solid,
+    const void* solid_context
+) {
+  auto scene = std::make_unique<EquationScene>(std::move(test_grid));
+  const grid::StaggeredGrid& staggered_grid = scene->test_grid.grid;
+  auto surface = BuildSurfaceFromFunction(staggered_grid, distance_to_surface, surface_context, 0.0);
+  if (!surface.has_value()) {
+    return std::unexpected(ToPressureFailure(surface.error()));
+  }
+  scene->surface = std::move(*surface);
+  auto solid = BuildSolidFromFunction(staggered_grid, distance_to_solid, nullptr, solid_context);
+  if (!solid.has_value()) {
+    return std::unexpected(ToPressureFailure(solid.error()));
+  }
+  scene->solid = std::move(*solid);
+  auto held = BuildHeldPressureBuffers(BuildSizesOfBlocks(staggered_grid.counts().cell_blocks), RunOn::kCpu);
+  if (!held.has_value()) {
+    return std::unexpected(held.error());
+  }
+  scene->held = std::move(*held);
+  const LiquidSurfaceInputs surface_inputs = {
+      .grid = &staggered_grid,
+      .blocks = staggered_grid.all_blocks(),
+      .distance_to_surface = scene->surface.distances(),
+      .solids = scene->solid.coverage(),
+      .step_start_time = 0.0,
+      .step_duration = kEquationStepDuration,
+      .step_try = kEquationStepTry,
+  };
+  const std::expected<GeometrySnapshot, PressureFailure> geometry =
+      FindLiquidSurface(surface_inputs, *scene->held.buffers);
+  if (!geometry.has_value()) {
+    return std::unexpected(geometry.error());
+  }
+  scene->geometry = *geometry;
+  auto arrays = BuildEquationSceneArrays(staggered_grid);
+  if (!arrays.has_value()) {
+    return std::unexpected(ToPressureFailure(arrays.error()));
+  }
+  scene->arrays = std::move(*arrays);
+  return scene;
+}
+
+}  // namespace
+
+std::expected<std::unique_ptr<EquationScene>, PressureFailure>
+BuildHydrostaticColumn(RunOn run_on, std::int32_t layer_count) {
+  if (layer_count < 1) {
+    return BuildFailureOf(PressureError::kBadInput);
+  }
+  auto built_grid = BuildBoxGrid(
+      run_on,
+      {.x = 0.0, .y = 0.0, .z = 0.0},
+      kColumnCellWidth,
+      {.x = kColumnCellsPerSide, .y = kColumnCellsPerSide, .z = layer_count}
+  );
+  if (!built_grid.has_value()) {
+    return std::unexpected(ToPressureFailure(built_grid.error()));
+  }
+  if (run_on != RunOn::kCpu) {
+    return BuildFailureOf(PressureError::kRunOnCallFailed);
+  }
+  // The planes of the grid: k widths from the origin, the same product the grid's corners use.
+  const double width_of_box = kColumnCellsPerSide * kColumnCellWidth;
+  const double height_of_box = static_cast<double>(layer_count) * kColumnCellWidth;
+  const contact::DomainBox box = {
+      .low_corner = {.x = 0.0, .y = 0.0, .z = 0.0},
+      .high_corner = {.x = width_of_box, .y = width_of_box, .z = height_of_box},
+  };
+  auto scene = BuildEquationScene(
+      std::move(*built_grid),
+      ComputeDistanceBelowHeight,
+      &height_of_box,
+      DistanceToOpenTopBox,
+      &box
+  );
+  if (!scene.has_value()) {
+    return scene;
+  }
+  const grid::StaggeredGrid& staggered_grid = (*scene)->test_grid.grid;
+  const std::size_t face_place_count = std::size_t{staggered_grid.counts().cell_blocks} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    const grid::FacePlaceIndex face{static_cast<std::uint32_t>(place)};
+    if (grid::ToAxis(face) == Axis::kZ) {
+      (*scene)->arrays.velocity_before_pressure.data()[place] = -kEquationGravity * kEquationStepDuration;
+    }
+  }
+  return scene;
+}
+
+std::expected<std::unique_ptr<EquationScene>, PressureFailure>
+BuildMixedSizeScene(RunOn run_on, grid::CellCoord big_cell_count, double height_offset) {
+  const bool is_count_valid = big_cell_count.x >= 1 && big_cell_count.y >= 1 && big_cell_count.z >= 1;
+  if (!is_count_valid || !std::isfinite(height_offset)) {
+    return BuildFailureOf(PressureError::kBadInput);
+  }
+  const contact::DomainBox split_box = {
+      .low_corner = {.x = 0.2, .y = 0.2, .z = 0.2},
+      .high_corner = {.x = 0.4, .y = 0.4, .z = 0.4 + height_offset},
+  };
+  auto built_grid = BuildTwoLevelGrid(run_on, {.x = 0.0, .y = 0.0, .z = 0.0}, 0.05, big_cell_count, split_box);
+  if (!built_grid.has_value()) {
+    return std::unexpected(ToPressureFailure(built_grid.error()));
+  }
+  if (run_on != RunOn::kCpu) {
+    return BuildFailureOf(PressureError::kRunOnCallFailed);
+  }
+  auto scene = BuildEquationScene(
+      std::move(*built_grid),
+      ComputeDistanceBelowMixedSurface,
+      &height_offset,
+      ComputeDistanceToSlantedSolid,
+      &height_offset
+  );
+  if (!scene.has_value()) {
+    return scene;
+  }
+  EquationScene& built = **scene;
+  built.arrays.free_solids.push_back(BuildTurnedBoxInertia());
+  // The 3 hand pushes: the equation index of a cell is the count of liquid cells before it. The cells the solid cuts
+  // come first; when fewer than 3 are cut, the first liquid cells fill the rest.
+  const grid::StaggeredGrid& staggered_grid = built.test_grid.grid;
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  const CellGeometry* cells = built.geometry.cells->data();
+  const std::size_t cell_place_count = std::size_t{tables.block_count} * grid::kCellPlacesPerBlock;
+  std::vector<std::uint32_t> cut_equations;
+  std::vector<std::uint32_t> other_equations;
+  std::uint32_t equation_index = 0;
+  for (std::size_t place = 0; place < cell_place_count; ++place) {
+    if (cells[place].content != CellContent::kLiquid) {
+      continue;
+    }
+    const grid::CellPlaceIndex cell{static_cast<std::uint32_t>(place)};
+    const double cell_width =
+        grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
+    const double cell_volume = cell_width * cell_width * cell_width;
+    // The volumes are sums over tetrahedra, so a cell the solid does not touch can differ from w^3 in the last bits.
+    const bool is_cut = cells[place].open_volume < cell_volume * (1.0 - 1e-9);
+    (is_cut ? cut_equations : other_equations).push_back(equation_index);
+    ++equation_index;
+  }
+  // At most 3 pushes: the cells the solid crosses first, then the other liquid cells, each list in ascending equation
+  // index.
+  constexpr std::size_t kPushCount = 3;
+  std::vector<std::uint32_t> pushed_equations;
+  pushed_equations.reserve(kPushCount);
+  for (const std::uint32_t equation : cut_equations) {
+    if (pushed_equations.size() < kPushCount) {
+      pushed_equations.push_back(equation);
+    }
+  }
+  for (const std::uint32_t equation : other_equations) {
+    if (pushed_equations.size() < kPushCount) {
+      pushed_equations.push_back(equation);
+    }
+  }
+  std::ranges::sort(pushed_equations);
+  const std::size_t push_count = pushed_equations.size();
+  for (std::size_t push = 0; push < push_count; ++push) {
+    const auto scale = static_cast<double>(push + 1);
+    built.arrays.free_solid_pushes.push_back({
+        .solid_index = 0,
+        .equation_index = pushed_equations[push],
+        .force_per_pressure = {.x = 0.01 * scale, .y = 0.0, .z = 0.02},
+        .torque_per_pressure = {.x = 0.0, .y = 0.001 * scale, .z = 0.0},
+    });
+  }
+  return scene;
 }
 
 }  // namespace fluidity::pressure

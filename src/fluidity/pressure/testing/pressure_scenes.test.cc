@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -38,6 +39,7 @@
 #include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/testing/corner_places_reference.h"
@@ -826,6 +828,161 @@ TEST(BuildEmptySnapshot, StepTryZero_FailsWithBadInput) {
   ASSERT_FALSE(arrays.has_value());
   EXPECT_EQ(arrays.error().error, grid::GridError::kBadInput);
 }
+
+// clang-tidy: a test expands one branch for each EXPECT_ macro, so a loop of checks counts as complex.
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+TEST(BuildMixedSizeScene, TheMixedSizeScene_HasTheMeasuredNumbers) {
+  const auto scene = BuildMixedSizeScene(RunOn::kCpu, {.x = 4, .y = 4, .z = 4}, 0.0);
+  ASSERT_TRUE(scene.has_value());
+  const grid::StaggeredGrid& staggered_grid = (*scene)->test_grid.grid;
+  EXPECT_EQ(staggered_grid.counts().cell_blocks, 2U);
+  EXPECT_EQ(staggered_grid.counts().active_cells_per_size_level[0], 56U);
+  EXPECT_EQ(staggered_grid.counts().active_cells_per_size_level[1], 64U);
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  const CellGeometry* cells = (*scene)->geometry.cells->data();
+  std::size_t liquid_count = 0;
+  std::size_t air_count = 0;
+  std::size_t solid_count = 0;
+  std::size_t solid_cut_count = 0;
+  std::size_t surface_count = 0;
+  for (std::uint32_t place = 0; place < tables.block_count * 64; ++place) {
+    if (tables.cell_states[place] != grid::CellState::kActive) {
+      continue;
+    }
+    const double cell_width = grid::ComputeCellWidth(
+        tables.frame,
+        grid::ToSizeLevel(tables, grid::ToCellBlockIndex(grid::CellPlaceIndex{place}))
+    );
+    const double cell_volume = cell_width * cell_width * cell_width;
+    if (cells[place].content == CellContent::kLiquid) {
+      ++liquid_count;
+      solid_cut_count += cells[place].open_volume < cell_volume * (1.0 - 1e-9) ? 1 : 0;
+      surface_count += cells[place].air_volume > 0.0 ? 1 : 0;
+    }
+    air_count += cells[place].content == CellContent::kAir ? 1 : 0;
+    solid_count += cells[place].content == CellContent::kSolid ? 1 : 0;
+  }
+  EXPECT_EQ(liquid_count, 92U);
+  EXPECT_EQ(air_count, 28U);
+  EXPECT_EQ(solid_count, 0U);
+  EXPECT_EQ(solid_cut_count, 12U);
+  EXPECT_EQ(surface_count, 16U);
+  EXPECT_EQ((*scene)->geometry.step_duration, kEquationStepDuration);
+  EXPECT_EQ((*scene)->geometry.step_try, kEquationStepTry);
+
+  // The free solid and its 3 hand pushes, on the first cells that the solid cuts.
+  ASSERT_EQ((*scene)->arrays.free_solids.size(), 1U);
+  EXPECT_EQ((*scene)->arrays.free_solids[0].mass, 0.5);
+  const std::vector<FreeSolidPush>& pushes = (*scene)->arrays.free_solid_pushes;
+  ASSERT_EQ(pushes.size(), 3U);
+  EXPECT_EQ(pushes[0].equation_index, 0U);
+  EXPECT_EQ(pushes[1].equation_index, 1U);
+  EXPECT_EQ(pushes[2].equation_index, 4U);
+  for (std::uint32_t index = 0; index < 3; ++index) {
+    EXPECT_EQ(pushes[index].solid_index, 0U);
+    EXPECT_EQ(pushes[index].force_per_pressure.x, 0.01 * (index + 1));
+    EXPECT_EQ(pushes[index].torque_per_pressure.y, 0.001 * (index + 1));
+  }
+}
+
+TEST(BuildMixedSizeScene, ATallerSceneWithAHeightOffset_SplitsMoreBigCells) {
+  // Big cells {4,4,6}, h = 0.1: the big cells with centres in [0.2, 0.4)^2 x [0.2, 0.5) split: 2 x 2 x 3 of the 96.
+  const auto scene = BuildMixedSizeScene(RunOn::kCpu, {.x = 4, .y = 4, .z = 6}, 0.1);
+  ASSERT_TRUE(scene.has_value());
+  const grid::StaggeredGrid& staggered_grid = (*scene)->test_grid.grid;
+  EXPECT_EQ(staggered_grid.counts().active_cells_per_size_level[0], 84U);
+  EXPECT_EQ(staggered_grid.counts().active_cells_per_size_level[1], 96U);
+}
+
+TEST(BuildMixedSizeScene, BadArguments_AreRejected) {
+  EXPECT_EQ(BuildMixedSizeScene(RunOn::kCpu, {.x = 0, .y = 4, .z = 4}, 0.0).error().error, PressureError::kBadInput);
+  EXPECT_EQ(
+      BuildMixedSizeScene(RunOn::kCpu, {.x = 4, .y = 4, .z = 4}, std::numeric_limits<double>::quiet_NaN())
+          .error()
+          .error,
+      PressureError::kBadInput
+  );
+  EXPECT_EQ(
+      BuildMixedSizeScene(RunOn::kGpu, {.x = 4, .y = 4, .z = 4}, 0.0).error().error,
+      PressureError::kRunOnCallFailed
+  );
+  EXPECT_EQ(BuildHydrostaticColumn(RunOn::kCpu, 0).error().error, PressureError::kBadInput);
+  EXPECT_EQ(BuildHydrostaticColumn(RunOn::kGpu, 4).error().error, PressureError::kRunOnCallFailed);
+}
+
+TEST(BuildHydrostaticColumn, FourLayers_AreOneBlockOfLiquidWithFallingVelocity) {
+  const auto scene = BuildHydrostaticColumn(RunOn::kCpu, 4);
+  ASSERT_TRUE(scene.has_value());
+  const grid::StaggeredGrid& staggered_grid = (*scene)->test_grid.grid;
+  EXPECT_EQ(staggered_grid.counts().cell_blocks, 1U);
+  EXPECT_EQ(staggered_grid.counts().active_cells, 64U);
+  const CellGeometry* cells = (*scene)->geometry.cells->data();
+  for (std::size_t place = 0; place < 64; ++place) {
+    EXPECT_EQ(cells[place].content, CellContent::kLiquid);
+  }
+  const auto& velocity = (*scene)->arrays.velocity_before_pressure;
+  for (std::uint32_t place = 0; place < grid::kFacePlacesPerBlock; ++place) {
+    const double expected =
+        grid::ToAxis(grid::FacePlaceIndex{place}) == Axis::kZ ? -kEquationGravity * kEquationStepDuration : 0.0;
+    EXPECT_EQ(velocity.data()[place], expected);
+  }
+  // A column of 3 layers has its own height: 0.15 m.
+  const auto three = BuildHydrostaticColumn(RunOn::kCpu, 3);
+  ASSERT_TRUE(three.has_value());
+  EXPECT_EQ((*three)->test_grid.grid.counts().active_cells, 48U);
+}
+
+TEST(BuildEquationSceneArrays, FreshArrays_HoldTheListedValuesAndWireTheInputs) {
+  const auto built_grid = BuildBoxGrid(RunOn::kCpu, {}, 0.1, {.x = 4, .y = 4, .z = 4});
+  ASSERT_TRUE(built_grid.has_value());
+  auto arrays = BuildEquationSceneArrays(built_grid->grid);
+  ASSERT_TRUE(arrays.has_value());
+  for (std::size_t place = 0; place < 64; ++place) {
+    EXPECT_EQ(arrays->mixture_density.data()[place], kEquationDensity);
+    EXPECT_EQ(arrays->bulk_stiffness.data()[place], std::numeric_limits<double>::infinity());
+    EXPECT_EQ(arrays->carried_pressure.data()[place], 0.0);
+    EXPECT_EQ(arrays->added_volume_rate.data()[place], 0.0);
+  }
+  for (std::size_t place = 0; place < 240; ++place) {
+    EXPECT_EQ(arrays->velocity_before_pressure.data()[place], 0.0);
+  }
+  EXPECT_EQ(arrays->velocity_before_pressure.grid_version().value, built_grid->grid.version().value);
+  EXPECT_EQ(arrays->mixture_density.block_count(), 1U);
+  arrays->material_boundaries.push_back({.face_piece_index = {.value = 5}, .low_share = 0.5});
+  arrays->lightest_density = 321.0;
+  arrays->surface_tension_with_air = 0.07;
+  const auto snapshot = BuildEmptySnapshot(built_grid->grid, 1e-3, 3);
+  ASSERT_TRUE(snapshot.has_value());
+  const EquationInputs inputs = arrays->inputs(built_grid->grid, snapshot->snapshot());
+  EXPECT_EQ(inputs.grid, &built_grid->grid);
+  EXPECT_EQ(inputs.blocks.block_count, 1U);
+  EXPECT_EQ(inputs.geometry.step_try, 3U);
+  EXPECT_EQ(inputs.velocity_before_pressure, &arrays->velocity_before_pressure);
+  EXPECT_EQ(inputs.mixture_density, &arrays->mixture_density);
+  EXPECT_EQ(inputs.bulk_stiffness, &arrays->bulk_stiffness);
+  EXPECT_EQ(inputs.carried_pressure, &arrays->carried_pressure);
+  EXPECT_EQ(inputs.added_volume_rate, &arrays->added_volume_rate);
+  EXPECT_EQ(inputs.material_boundaries.size(), 1U);
+  EXPECT_EQ(inputs.lightest_density, 321.0);
+  EXPECT_EQ(inputs.surface_tension_with_air, 0.07);
+  EXPECT_EQ(inputs.air_pockets, nullptr);
+  EXPECT_EQ(inputs.gas_pressure_above_atmosphere, nullptr);
+  EXPECT_TRUE(inputs.blocking_material_faces.empty());
+  EXPECT_TRUE(inputs.sealed_gas_blobs.empty());
+}
+
+TEST(BuildTurnedBoxInertia, IsTheBoxOfTheFreeSolidTests) {
+  const FreeSolidInertia box = BuildTurnedBoxInertia();
+  EXPECT_EQ(box.mass, 0.5);
+  EXPECT_EQ(box.inertia_at_start.xz, 0.0);
+  EXPECT_EQ(box.inertia_at_start.zz, 1.2e-3);
+  EXPECT_NEAR(box.inertia_at_start.xy, box.inertia_at_start.yx, 1e-18);
+  // The trace is turned by no rotation: 8.3333e-4 + 1.0e-3 + 1.2e-3.
+  const double trace = box.inertia_at_start.xx + box.inertia_at_start.yy + box.inertia_at_start.zz;
+  EXPECT_NEAR(trace, 8.3333e-4 + 1.0e-3 + 1.2e-3, 1e-15);
+}
+
+// NOLINTEND(readability-function-cognitive-complexity)
 
 }  // namespace
 }  // namespace fluidity::pressure

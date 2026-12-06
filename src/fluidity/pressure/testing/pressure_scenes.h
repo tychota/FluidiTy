@@ -21,18 +21,22 @@
 //          BuildCellEighthParticles, PressureBuffersHeld, BuildHeldPressureBuffers, ToFieldWords,
 //          SurfaceDistanceFunction, SolidNormalVelocityFunction, SurfaceArrays, BuildSurfaceFromFunction,
 //          BuildOneMaterialSurfaceFromFunction, TwoLiquidSurfaces, BuildTwoLiquidSurfaces, SolidArrays,
-//          BuildSolidFromFunction, DistanceToOpenTopBox, SnapshotArrays, BuildEmptySnapshot
+//          BuildSolidFromFunction, DistanceToOpenTopBox, SnapshotArrays, BuildEmptySnapshot, kEquationStepDuration,
+//          kEquationStepTry, kEquationDensity, kEquationGravity, EquationSceneArrays, BuildEquationSceneArrays,
+//          BuildTurnedBoxInertia, EquationScene, BuildHydrostaticColumn, BuildMixedSizeScene
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, RunOn, RunMemory, TestGrid, GridFailure, CellCoord,
 //          StaggeredGrid, DomainBox, MaterialParticlesSettings, TestParticles, ParticlesTry, ParticlesFailure,
 //          BufferSizes, PressureBuffers, PressureFailure, CellGeometry, FacePieceGeometry, CellEquation,
 //          CellConnection, PressureBlob, FreeSolidPush, FreeSolidInertia, MaterialBoundary, BlockingMaterialFace,
-//          SealedGasBlob, SurfaceDistances, SolidCoverage (pressure/liquid_surface.h), DistancesAtCurvaturePoints
+//          SealedGasBlob, EquationInputs (pressure/pressure_equations.h), SurfaceDistances, SolidCoverage
+//          (pressure/liquid_surface.h), DistancesAtCurvaturePoints
 //          (pressure/surface_tension.h), GeometrySnapshot (pressure/geometry_snapshot.h), CornerValues, CellValues,
 //          FaceValues (grid/grid_values.h), Axis
 // Implementation uses: BuildTestGrid (grid/testing/grid_support.h), BuildTestParticles, kTestMaxParticleCount
 //          (particles/testing/particles_support.h), BuildPressureBuffers, BuildPressureMemoryEstimate
 //          (pressure/pressure_memory_estimate.h), ComputeCornerPosition (grid/cell_corners.h), ComputeCellCenter,
-//          ComputeFacePosition (grid/grid_tables.h), ComputeIsCurvatureCell (pressure/distance_to_surface_steps.h)
+//          ComputeFacePosition (grid/grid_tables.h), ComputeIsCurvatureCell (pressure/distance_to_surface_steps.h),
+//          FindLiquidSurface (pressure/liquid_surface.h)
 // Used by: the tests of the pressure module (the library fluidity_pressure_test_support), never the library itself
 // Read:    docs/method-paper/fluidity-method.typ <sec-liquid-surface>
 
@@ -46,9 +50,11 @@
 #include <expected>
 #include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "fluidity/base/axis.h"
+#include "fluidity/base/mat3.h"
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
@@ -67,6 +73,7 @@
 #include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/surface_tension.h"
 
@@ -383,5 +390,105 @@ struct SnapshotArrays {
 //        (others)         the failure of building the arrays
 std::expected<SnapshotArrays, grid::GridFailure>
 BuildEmptySnapshot(const grid::StaggeredGrid& staggered_grid, double step_duration, std::uint64_t step_try);
+
+// The step of the equation scenes, in s, and the step_try of their geometry.
+inline constexpr double kEquationStepDuration = 1e-3;
+inline constexpr std::uint64_t kEquationStepTry = 9;
+inline constexpr double kEquationDensity = 1000.0;  // kg/m3: the mixture density of every cell of the equation scenes.
+inline constexpr double kEquationGravity = 9.81;  // m/s2: the pull of the hydrostatic column.
+
+// The arrays that EquationInputs points at, with the memory they live in, for a scene whose grid is on the CPU.
+// Move-only. A freshly built set holds: velocity_before_pressure 0 m/s on every face place, mixture_density
+// kEquationDensity on every cell place, bulk_stiffness +infinity, carried_pressure and added_volume_rate 0, no material
+// boundary, no free solid, surface_tension_with_air 0 and lightest_density kEquationDensity. A test changes the values
+// it needs before it calls inputs().
+struct EquationSceneArrays {
+  std::unique_ptr<RunMemory> run_memory;  // Declared first, so it is destroyed after the arrays that are pieces of it.
+  grid::FaceValues<double> velocity_before_pressure;  // m/s along +axis.
+  grid::CellValues<double> mixture_density;  // kg/m3.
+  grid::CellValues<double> bulk_stiffness;  // Pa.
+  grid::CellValues<double> carried_pressure;  // Pa.
+  grid::CellValues<double> added_volume_rate;  // m3/s.
+  std::vector<MaterialBoundary> material_boundaries;  // Sorted by face_piece_index.
+  std::vector<FreeSolidPush> free_solid_pushes;  // Sorted by solid_index, then equation_index.
+  std::vector<FreeSolidInertia> free_solids;
+  double surface_tension_with_air = 0;  // N/m.
+  double lightest_density = kEquationDensity;  // kg/m3.
+
+  // The inputs of a call over the whole of `staggered_grid` and `geometry`: the pointers and spans of the members, and
+  // for the rest the defaults of EquationInputs (no pockets, no gas, no gas group lists).
+  [[nodiscard]] EquationInputs
+  inputs(const grid::StaggeredGrid& staggered_grid, const GeometrySnapshot& geometry) const;
+};
+
+// Builds the arrays of EquationSceneArrays for `staggered_grid`, with the values it lists.
+// Requires: `staggered_grid` is on the CPU.
+// Fails: kBadInput when the grid is on the GPU; the failure of building the arrays: kOutOfMemory.
+std::expected<EquationSceneArrays, grid::GridFailure> BuildEquationSceneArrays(
+    const grid::StaggeredGrid& staggered_grid
+);
+
+// The free solid of the equation scenes: a box 0.1 m wide of 0.5 kg whose principal inertia 8.3333e-4, 1.0e-3 and
+// 1.2e-3 kg m2 is turned by 30 degrees about z (R diag(...) R^T). Mass in kg, inertia_at_start in kg m2, world axes.
+FreeSolidInertia BuildTurnedBoxInertia();
+
+// A scene of the pressure equations on a CPU grid: the grid, the distance fields, the buffers, the geometry of one try
+// (FindLiquidSurface, step_duration kEquationStepDuration, step_try kEquationStepTry, no surface tension) and the input
+// arrays. Built by BuildHydrostaticColumn and BuildMixedSizeScene; held by a unique_ptr, so the pointers inside stay
+// valid. A test may change the arrays before inputs().
+struct EquationScene {
+  explicit EquationScene(grid::TestGrid moved_test_grid) : test_grid(std::move(moved_test_grid)) {
+  }
+
+  grid::TestGrid test_grid;
+  SurfaceArrays surface;  // The distance to the liquid surface, from a function of position.
+  SolidArrays solid;  // The distance to the solids and their velocity, from functions of position.
+  PressureBuffersHeld held;  // Built for the grid's blocks.
+  GeometrySnapshot geometry;  // Of the buffers' arrays.
+  EquationSceneArrays arrays;
+
+  // The inputs of a call over the whole grid.
+  [[nodiscard]] EquationInputs inputs() const {
+    return arrays.inputs(test_grid.grid, geometry);
+  }
+};
+
+// Builds the hydrostatic column: a box open at the top, 4 x 4 cells wide and `layer_count` cells deep, cells of 0.05 m,
+// the low corner at {0, 0, 0}, liquid up to the top of the grid. The four side walls and the floor are solid (the
+// faces on the grid's sides are closed), the top faces are open to the grid's edge, which is air at atmosphere.
+// velocity_before_pressure is -kEquationGravity x kEquationStepDuration on every Z face place: the liquid has fallen
+// for one step. Every cell holds liquid; the top layer touches the air across the grid's edge.
+//
+// Units: m, m/s, s. The depth H of the column is layer_count x 0.05 m.
+// Example: layer_count 4: a box of 0.2 m x 0.2 m x 0.2 m, 64 liquid cells in 1 cell block, velocity -0.00981 m/s on the
+//   Z faces. At rest the pressure at a cell centre is rho g (H - z), 1000 x 9.81 x (0.2 - 0.025) Pa in the lowest
+//   layer.
+// Requires: layer_count is 1 or more.
+// Fails: kBadInput        layer_count below 1
+//        kRunOnCallFailed `run_on` is RunOn::kGpu: the GPU twin of a scene is not built
+//        (others)         the failure of a builder (mapped from the grid's or the buffers'), or of FindLiquidSurface
+std::expected<std::unique_ptr<EquationScene>, PressureFailure>
+BuildHydrostaticColumn(RunOn run_on, std::int32_t layer_count);
+
+// Builds the mixed-size scene with solids, the case of the equation tests. The grid is BuildTwoLevelGrid with big cells
+// of 0.1 m, `big_cell_count` of them from {0, 0, 0}, and the big cells whose centre lies in [0.2, 0.4)^2 x [0.2, 0.4 +
+// h) split into small cells of 0.05 m. The liquid is below the plane z = 0.33 + h (the distance z - 0.33 - h), the
+// solid is the half space (x + z - 0.12 - h) / sqrt(2) < 0 at rest, every cell has density kEquationDensity, and the
+// free solid of BuildTurnedBoxInertia has 3 hand pushes, on the first 3 liquid cells in ascending cell place that the
+// solid cuts (else the first liquid cells): force_per_pressure {0.01 (k + 1), 0, 0.02} N/Pa and torque_per_pressure {0,
+// 0.001 (k + 1), 0} N m/Pa for the k-th push, solid_index 0. "The mixed-size scene" of the tests is big_cell_count {4,
+// 4, 4} and height_offset 0.
+//
+// Numbers of the mixed-size scene {4, 4, 4}, h = 0 (measured; pressure_scenes.test.cc and pressure_equations.test.cc
+// check them):
+//   2 cell blocks and 120 cells: 56 of size level 0 (0.1 m) and 64 of size level 1 (0.05 m, the 8 big cells of
+//   [0.2, 0.4)^3 split). 92 cells hold liquid (kLiquid) and 28 hold air; none is solid at its centre. The solid cuts 12
+//   of the liquid cells, and 16 liquid cells (surface cells) hold some air. The equations of the scene: 92 equations
+//   and 340 connections. The 3 pushes are on the equations 0, 1 and 4, the first 3 cells that the solid cuts.
+// Units: m for lengths and `height_offset`.
+// Requires: each big_cell_count entry is 1 or more; height_offset is finite.
+// Fails: as BuildHydrostaticColumn, with kBadInput for a count below 1 or a height_offset that is not finite.
+std::expected<std::unique_ptr<EquationScene>, PressureFailure>
+BuildMixedSizeScene(RunOn run_on, grid::CellCoord big_cell_count, double height_offset);
 
 }  // namespace fluidity::pressure

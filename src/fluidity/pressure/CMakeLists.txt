@@ -28,6 +28,8 @@ fluidity_add_headers(
   pressure_buffers.h
   pressure_buffers_access.h
   pressure_equation_types.h
+  pressure_equations.h
+  pressure_equations_steps.h
   pressure_error.h
   pressure_error_message.h
   pressure_law.h
@@ -49,6 +51,7 @@ target_sources(
     open_sea_cpu.cc
     open_sea_relaxation_cpu.cc
     pressure_buffers_cpu.cc
+    pressure_equations_cpu.cc
     pressure_error_message.cc
     pressure_memory_estimate.cc
 )
@@ -233,6 +236,20 @@ fluidity_add_test(
 fluidity_add_test(
   pressure_material_boundary_steps_shared_gpu_compile_test
   SOURCES material_boundary_steps.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(
+  pressure_equations_test SOURCES pressure_equations.test.cc LABEL cpu LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_equations_no_gpu_test
+  SOURCES pressure_equations.no_gpu.test.cc
+  LABEL no_gpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_equations_steps_shared_gpu_compile_test
+  SOURCES pressure_equations_steps.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
 fluidity_add_test(pressure_memory_estimate_test SOURCES pressure_memory_estimate.test.cc LABEL cpu)

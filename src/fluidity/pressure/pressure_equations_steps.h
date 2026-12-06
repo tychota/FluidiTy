@@ -1,0 +1,546 @@
+// The per-item steps that build the equations of the pressure solve: one equation for each cell that holds liquid or
+// gas, and one connection for each open face piece beside such a cell.
+//
+// Purpose: give each cell place and each face place of BuildPressureEquations one function, so the CPU loop (and later
+//   the GPU half) write the same equations, the same connections and find the same first failure.
+//
+// Idea: a cell has an equation when its centre holds liquid or gas (ComputeHasEquation). The equations are numbered
+//   in ascending cell place, so the number of an equation is the count of the equation cells before it. A face piece
+//   joins two cells; when it is open (open_area above 0) and touches an equation cell, it is a connection. Its other
+//   end is another equation cell, or air: a cell of air, or the grid's edge, which holds no equation. At an air end the
+//   pressure is a number given beforehand, the reference pressure of that end, and at an end between two liquids it
+//   is the unknown of the other equation. The liquid on the path between two cell centres has one density, the two
+//   halves in series, so the path's mass per area is that of the liquid in it. A cell with no particle has density 0,
+//   and borrows the density of the lowest-numbered touching liquid cell that has mass.
+//   Air end, in order of precedence: the pressure of the tracked gas in the air cell when that cell holds tracked
+//   gas, else the pressure of the air pocket the air cell belongs to, else the atmosphere (0 Pa above it, also beyond
+//   the grid's edge). The surface tension adds sigma times the curvature of the liquid cell on the other end.
+//   Example: a liquid cell of density 1000 kg/m3 and width 0.05 m under an air cell in an enclosed pocket of
+//   200 Pa, with a surface curvature of 2 1/m and sigma 0.03 N/m: the connection is a face piece of pressure
+//   distance 0.025 m or more; its face density is 1000 kg/m3 and its reference pressure 200 + 0.03 x 2 = 200.06 Pa.
+//
+// Words:
+//   equation cell      a cell of content kLiquid or kGas
+//   air end            the end of a connection that has no equation: an air cell or the grid's edge
+//   reference pressure the pressure above the atmosphere at an air end, Pa, surface tension included
+//   connection         a face piece with open area above 0 that touches an equation cell and is not blocked by a
+//                      solid cell at its other end
+// Owns:    kPassEquations, kPassConnections, EquationArrays, EquationCall, ComputeHasEquation, CellEquationResult,
+//          ComputeCellEquationAt, DensityResult, ComputeDensityOfCell, FindMaterialBoundaryAt, AirPressureResult,
+//          ComputeAirPressure, ConnectionResult, EquationEndResult, ComputeEquationOfEnd, PieceEnds, ComputePieceEnds,
+//          PieceCheck, CheckPieceValues, ApplyAirEndTerms, ApplyBetweenCellTerms, ComputeConnectionAt,
+//          ComputeEquationFailureKey, ComputeConnectionFailureKey, ToEquationItemFailure, ToConnectionItemFailure
+// Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), GridTables, FacePieceKind,
+//          ComputeCellWidth, ToSizeLevel, FindCellLow, FindCellHigh (grid/grid_tables.h), FindFacePieces
+//          (grid/touching_cells.h), the id types (grid/grid_ids.h), ComputeFaceDensity, ComputeConnectionCoefficients
+//          (pressure/cell_equation_math.h), CellGeometry, FacePieceGeometry, CellContent (pressure/geometry_types.h),
+//          CellEquation, CellConnection, MaterialBoundary, kNoEquation (pressure/pressure_equation_types.h),
+//          PressureError, PressureFailure (pressure/pressure_error.h), ToPressureFailureKey, kFailureKeyPassLimit
+//          (pressure/pressure_status_record.h)
+// Used by: the CPU half of BuildPressureEquations (pressure/pressure_equations_cpu.cc) and the tests of the steps
+// Read:    docs/method-paper/fluidity-method.typ <sec-pressure>
+
+#pragma once
+
+#include <cstdint>
+
+#include "fluidity/base/cpu_and_gpu.h"
+#include "fluidity/base/scalar_math.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/touching_cells.h"
+#include "fluidity/pressure/cell_equation_math.h"
+#include "fluidity/pressure/geometry_types.h"
+#include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_status_record.h"
+
+namespace fluidity::pressure {
+
+// The passes of the items of BuildPressureEquations, as the failure key names them, in the order the CPU half runs
+// them: the equations (cell place), then the connections (face place).
+inline constexpr std::uint32_t kPassEquations = 1;
+inline constexpr std::uint32_t kPassConnections = 2;
+static_assert(kPassEquations < kFailureKeyPassLimit, "a pass number must fit the failure key");
+static_assert(kPassConnections < kFailureKeyPassLimit, "a pass number must fit the failure key");
+
+// The pocket index of a cell that is in no air pocket: the value of kNoAirPocket (pressure/air_pockets.h), which
+// this shared header cannot include.
+inline constexpr std::uint32_t kNoPocketIndex = 0xFFFFFFFFU;
+
+// The arrays of the equations inside the buffers, as plain pointers, and the count of builds. Private to the module:
+// PressureEquations::arrays points at the one the buffers keep.
+struct EquationArrays {
+  CellEquation* cell_equations = nullptr;  // equation_count entries, by equation index.
+  CellConnection* connections = nullptr;  // connection_count entries, by ascending face_piece_index.
+  std::uint32_t* equation_of_cell = nullptr;  // By cell place: the equation index, or kNoEquation.
+  std::uint32_t* first_equation_of_block = nullptr;  // By cell block: the equation index of its first equation cell.
+  std::uint32_t equation_count = 0;
+  std::uint32_t connection_count = 0;
+  // Builds started on these buffers. A failed build leaves the build number 0 but not this count, so the number of
+  // a later build is never the number of an earlier one.
+  std::uint64_t builds_started = 0;
+};
+
+// Everything the per-item functions read, valid on the processor they run on.
+struct EquationCall {
+  grid::GridTables tables{};
+  std::uint32_t cell_place_count = 0;  // The cell places of the grid: every cell index is below it.
+  std::uint32_t equation_count = 0;  // The equations of the call: every equation index is below it.
+  const CellGeometry* cells = nullptr;  // By cell place.
+  const FacePieceGeometry* face_pieces = nullptr;  // By face place.
+  const double* mixture_density = nullptr;  // kg/m3, by cell place. 0: no particle in the cell.
+  const double* carried_pressure = nullptr;  // Pa, by cell place.
+  const double* velocity_before_pressure = nullptr;  // m/s along +axis, by face place.
+  // By cell place: the equation index of an equation cell, kNoEquation elsewhere. Written by the equation pass, read
+  // by the connection pass.
+  const std::uint32_t* equation_of_cell = nullptr;
+  // By cell place: the index of the air pocket of an air cell or kNoPocketIndex; null: no pockets.
+  const std::uint32_t* pocket_of_cell = nullptr;
+  const double* pocket_pressure_above_atmosphere = nullptr;  // Pa, by pocket index.
+  std::uint32_t pocket_count = 0;
+  // By cell place: the pressure of the tracked gas above the atmosphere (Pa), and 1 for a cell that holds tracked gas.
+  // Both null: the scene has no gas.
+  const double* gas_pressure_above_atmosphere = nullptr;
+  const std::uint8_t* holds_tracked_gas = nullptr;
+  const MaterialBoundary* material_boundaries = nullptr;  // Sorted by face_piece_index.
+  std::uint32_t material_boundary_count = 0;
+  double step_duration = 0;  // s, finite and above 0.
+  double surface_tension_with_air = 0;  // N/m, finite and not negative.
+  double lightest_density = 0;  // kg/m3. The density of a cell that has no particle and no neighbour with mass.
+};
+
+// Says whether a cell of this content has an equation: a cell of liquid or gas.
+FLUIDITY_CPU_AND_GPU constexpr bool ComputeHasEquation(CellContent content) noexcept {
+  return content == CellContent::kLiquid || content == CellContent::kGas;
+}
+
+// The equation of one cell as the equation pass writes it, or the error that stopped it.
+struct CellEquationResult {
+  PressureError error = PressureError::kNone;
+  double magnitude = 0;  // The offending value when error is not kNone.
+  // cell_index, filled_volume and carried_pressure; every other field is 0 and blob_index is 0.
+  CellEquation equation{};
+};
+
+// Computes the equation of the cell at `cell_place`: its place, its filled volume (m3) and the pressure it carried in
+// (Pa), the other fields 0.
+// Fails: kInternalFault  the cell place is not below cell_place_count, or the cell has no equation
+//        kNotFinite      filled_volume or surface_curvature of the cell is not finite
+//        kBadInput       filled_volume is negative; the mixture density is not finite or is below 0; the carried
+//                        pressure is not finite
+FLUIDITY_CPU_AND_GPU inline CellEquationResult
+ComputeCellEquationAt(const EquationCall& call, std::uint32_t cell_place) noexcept {
+  if (cell_place >= call.cell_place_count || !ComputeHasEquation(call.cells[cell_place].content)) {
+    return {.error = PressureError::kInternalFault, .magnitude = static_cast<double>(cell_place)};
+  }
+  const double filled_volume = call.cells[cell_place].filled_volume;
+  if (!math::IsFinite(filled_volume)) {
+    return {.error = PressureError::kNotFinite, .magnitude = filled_volume};
+  }
+  if (filled_volume < 0.0) {
+    return {.error = PressureError::kBadInput, .magnitude = filled_volume};
+  }
+  const double mixture_density = call.mixture_density[cell_place];
+  if (!math::IsFinite(mixture_density) || mixture_density < 0.0) {
+    return {.error = PressureError::kBadInput, .magnitude = mixture_density};
+  }
+  const double carried_pressure = call.carried_pressure[cell_place];
+  if (!math::IsFinite(carried_pressure)) {
+    return {.error = PressureError::kBadInput, .magnitude = carried_pressure};
+  }
+  CellEquation equation;
+  equation.cell_index = {.value = cell_place};
+  equation.filled_volume = filled_volume;
+  equation.carried_pressure = carried_pressure;
+  return {.equation = equation};
+}
+
+// The density of one equation cell, or the error that stopped it.
+struct DensityResult {
+  PressureError error = PressureError::kNone;
+  double magnitude = 0;  // The offending value when error is not kNone.
+  double density = 0;  // kg/m3, above 0 when error is kNone.
+};
+
+// Computes the density that an equation cell contributes to the liquid on a path (kg/m3): its own mixture density
+// when that is above 0. A cell with no particle (density 0) takes the density of the touching kLiquid cell that has
+// mass (density above 0) and the lowest cell place, through any face piece with open area above 0; with none, the
+// lightest density.
+// Requires: the cell at `cell_place` is below cell_place_count and its mixture density is finite and not negative
+//   (ComputeCellEquationAt checks it), and so is that of every kLiquid cell.
+// Fails: kBadInput  the cell has no particle, no touching cell has mass, and lightest_density is not finite or not
+//                   above 0
+FLUIDITY_CPU_AND_GPU inline DensityResult
+ComputeDensityOfCell(const EquationCall& call, std::uint32_t cell_place) noexcept {
+  const double own_density = call.mixture_density[cell_place];
+  if (own_density > 0.0) {
+    return {.density = own_density};
+  }
+  const grid::CellFacePieces pieces = grid::FindFacePieces(call.tables, {.value = cell_place});
+  std::uint32_t lowest_neighbour = grid::kNoIndex;
+  for (int piece = 0; piece < pieces.count; ++piece) {
+    const grid::FacePlaceIndex face_place = pieces.faces[piece];
+    if (!(call.face_pieces[face_place.value].open_area > 0.0)) {
+      continue;
+    }
+    const std::uint32_t cell_low = grid::FindCellLow(call.tables, face_place).value;
+    const std::uint32_t cell_high = grid::FindCellHigh(call.tables, face_place).value;
+    const std::uint32_t neighbour = cell_low == cell_place ? cell_high : cell_low;
+    const bool is_cell_of_grid = neighbour != grid::kNoIndex && neighbour < call.cell_place_count;
+    if (!is_cell_of_grid || neighbour == cell_place) {
+      continue;
+    }
+    const bool has_mass =
+        call.cells[neighbour].content == CellContent::kLiquid && call.mixture_density[neighbour] > 0.0;
+    if (has_mass && neighbour < lowest_neighbour) {
+      lowest_neighbour = neighbour;
+    }
+  }
+  if (lowest_neighbour != grid::kNoIndex) {
+    return {.density = call.mixture_density[lowest_neighbour]};
+  }
+  const bool is_lightest_density_usable = math::IsFinite(call.lightest_density) && call.lightest_density > 0.0;
+  if (!is_lightest_density_usable) {
+    return {.error = PressureError::kBadInput, .magnitude = call.lightest_density};
+  }
+  return {.density = call.lightest_density};
+}
+
+// Finds the entry of the material boundary at `face_place` in the entries sorted by face_piece_index (binary search),
+// or null when the piece is no material boundary.
+FLUIDITY_CPU_AND_GPU inline const MaterialBoundary* FindMaterialBoundaryAt(
+    const MaterialBoundary* boundaries,
+    std::uint32_t boundary_count,
+    std::uint32_t face_place
+) noexcept {
+  std::uint32_t low = 0;
+  std::uint32_t high = boundary_count;
+  while (low < high) {
+    const std::uint32_t middle = low + ((high - low) / 2);
+    if (boundaries[middle].face_piece_index.value < face_place) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  const bool is_found = low < boundary_count && boundaries[low].face_piece_index.value == face_place;
+  return is_found ? &boundaries[low] : nullptr;
+}
+
+// The pressure at an air end, or the error that stopped it.
+struct AirPressureResult {
+  PressureError error = PressureError::kNone;
+  double magnitude = 0;  // The offending value when error is not kNone.
+  double pressure = 0;  // Pa above the atmosphere, surface tension not included.
+};
+
+// Computes the pressure above the atmosphere at an air end (Pa), without surface tension, in this order of precedence:
+// the pressure of the tracked gas in the air cell when that cell holds tracked gas; else the pressure of the air
+// pocket the air cell belongs to; else 0. `air_cell` is the cell place of the air end, or kNoIndex beyond the grid's
+// edge, which gives 0. The liquid cell's own pocket is never read: a liquid surface cell may carry a pocket index.
+// Fails: kBadInput  a pocket index that names no pocket (not below pocket_count), or a pressure that is not finite
+FLUIDITY_CPU_AND_GPU inline AirPressureResult
+ComputeAirPressure(const EquationCall& call, std::uint32_t air_cell) noexcept {
+  if (air_cell == grid::kNoIndex) {
+    return {};
+  }
+  double pressure = 0.0;
+  const bool does_cell_hold_gas = call.holds_tracked_gas != nullptr && call.holds_tracked_gas[air_cell] != 0;
+  if (does_cell_hold_gas) {
+    pressure = call.gas_pressure_above_atmosphere[air_cell];
+  } else if (call.pocket_of_cell != nullptr && call.pocket_of_cell[air_cell] != kNoPocketIndex) {
+    const std::uint32_t pocket = call.pocket_of_cell[air_cell];
+    if (pocket >= call.pocket_count) {
+      return {.error = PressureError::kBadInput, .magnitude = static_cast<double>(pocket)};
+    }
+    pressure = call.pocket_pressure_above_atmosphere[pocket];
+  }
+  if (!math::IsFinite(pressure)) {
+    return {.error = PressureError::kBadInput, .magnitude = pressure};
+  }
+  return {.pressure = pressure};
+}
+
+// The connection of one face piece as the connection pass writes it, or the error that stopped it.
+struct ConnectionResult {
+  PressureError error = PressureError::kNone;
+  double magnitude = 0;  // The offending value when error is not kNone.
+  bool is_connection = false;  // false: the piece is no connection, and `connection` is not set.
+  CellConnection connection{};
+};
+
+// The equation of one end of a face piece, or the error that stopped it.
+struct EquationEndResult {
+  PressureError error = PressureError::kNone;
+  std::uint32_t equation_index = kNoEquation;  // kNoEquation: the end is not an equation cell.
+};
+
+// Reads the equation of the cell at `cell_place` (kNoIndex: beyond the grid's edge, no equation). A cell that has an
+// equation by its content has an equation index below equation_count, and every other cell has kNoEquation.
+// Fails: kInternalFault  the equation index disagrees with the content, or is not below equation_count
+FLUIDITY_CPU_AND_GPU inline EquationEndResult
+ComputeEquationOfEnd(const EquationCall& call, std::uint32_t cell_place) noexcept {
+  if (cell_place == grid::kNoIndex) {
+    return {};
+  }
+  const std::uint32_t equation_index = call.equation_of_cell[cell_place];
+  const bool has_equation = ComputeHasEquation(call.cells[cell_place].content);
+  const bool is_numbered = equation_index != kNoEquation;
+  if (has_equation != is_numbered || (is_numbered && equation_index >= call.equation_count)) {
+    return {.error = PressureError::kInternalFault, .equation_index = equation_index};
+  }
+  return {.equation_index = equation_index};
+}
+
+// The two cells of a face piece and their equations, or the error that stopped it.
+struct PieceEnds {
+  PressureError error = PressureError::kNone;
+  double magnitude = 0;  // The offending value when error is not kNone.
+  std::uint32_t cell_low = grid::kNoIndex;  // kNoIndex: the grid's edge.
+  std::uint32_t cell_high = grid::kNoIndex;
+  std::uint32_t equation_low = kNoEquation;
+  std::uint32_t equation_high = kNoEquation;
+};
+
+// Finds the two cells of the face piece at `face_place` (a piece of kind kNotAPiece has none: both kNoIndex) and the
+// equation of each.
+// Fails: kInternalFault  a piece of kind kOutsidePiece, ends that disagree with the piece's kind, a cell place that is
+//                        not below cell_place_count, or an equation index that disagrees with the cell's content
+FLUIDITY_CPU_AND_GPU inline PieceEnds ComputePieceEnds(const EquationCall& call, std::uint32_t face_place) noexcept {
+  const grid::FacePieceKind kind = call.tables.face_piece_kinds[face_place];
+  if (kind == grid::FacePieceKind::kNotAPiece) {
+    return {};
+  }
+  const grid::FacePlaceIndex face = {.value = face_place};
+  PieceEnds ends;
+  ends.cell_low = grid::FindCellLow(call.tables, face).value;
+  ends.cell_high = grid::FindCellHigh(call.tables, face).value;
+  const bool has_low_cell = ends.cell_low != grid::kNoIndex;
+  const bool has_high_cell = ends.cell_high != grid::kNoIndex;
+  const bool are_ends_of_kind = (kind == grid::FacePieceKind::kBetweenCells && has_low_cell && has_high_cell)
+      || (kind == grid::FacePieceKind::kGridEdgeLow && !has_low_cell && has_high_cell)
+      || (kind == grid::FacePieceKind::kGridEdgeHigh && has_low_cell && !has_high_cell);
+  const bool is_low_in_grid = !has_low_cell || ends.cell_low < call.cell_place_count;
+  const bool is_high_in_grid = !has_high_cell || ends.cell_high < call.cell_place_count;
+  if (!are_ends_of_kind || !is_low_in_grid || !is_high_in_grid) {
+    return {.error = PressureError::kInternalFault, .magnitude = static_cast<double>(face_place)};
+  }
+  const EquationEndResult low_end = ComputeEquationOfEnd(call, ends.cell_low);
+  const EquationEndResult high_end = ComputeEquationOfEnd(call, ends.cell_high);
+  if (low_end.error != PressureError::kNone || high_end.error != PressureError::kNone) {
+    return {.error = PressureError::kInternalFault, .magnitude = static_cast<double>(face_place)};
+  }
+  ends.equation_low = low_end.equation_index;
+  ends.equation_high = high_end.equation_index;
+  return ends;
+}
+
+// The error of a check of one piece's values, or kNone.
+struct PieceCheck {
+  PressureError error = PressureError::kNone;
+  double magnitude = 0;
+};
+
+// Checks the values a connection copies from the piece at `face_place`: the open area (not negative), the pressure
+// distance (above 0), the solid volume rate and the velocity before pressure; each must be finite.
+// Fails: kNotFinite  open_area, pressure_distance or solid_volume_rate is not finite
+//        kBadInput   open_area is negative, pressure_distance is not above 0, or the velocity is not finite
+FLUIDITY_CPU_AND_GPU inline PieceCheck CheckPieceValues(const EquationCall& call, std::uint32_t face_place) noexcept {
+  const FacePieceGeometry piece = call.face_pieces[face_place];
+  if (!math::IsFinite(piece.open_area)) {
+    return {.error = PressureError::kNotFinite, .magnitude = piece.open_area};
+  }
+  if (!math::IsFinite(piece.pressure_distance)) {
+    return {.error = PressureError::kNotFinite, .magnitude = piece.pressure_distance};
+  }
+  if (!math::IsFinite(piece.solid_volume_rate)) {
+    return {.error = PressureError::kNotFinite, .magnitude = piece.solid_volume_rate};
+  }
+  if (piece.open_area < 0.0) {
+    return {.error = PressureError::kBadInput, .magnitude = piece.open_area};
+  }
+  if (!(piece.pressure_distance > 0.0)) {
+    return {.error = PressureError::kBadInput, .magnitude = piece.pressure_distance};
+  }
+  const double velocity_before_pressure = call.velocity_before_pressure[face_place];
+  if (!math::IsFinite(velocity_before_pressure)) {
+    return {.error = PressureError::kBadInput, .magnitude = velocity_before_pressure};
+  }
+  return {};
+}
+
+// Fills the face density and the reference pressure of a connection between an equation cell and an air end: the
+// liquid cell's density alone, no jump, and ComputeAirPressure plus sigma_with_air x the liquid cell's curvature.
+// clang-tidy: the liquid cell and the air end are two cell places, in that order.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline PieceCheck ApplyAirEndTerms(
+    const EquationCall& call,
+    std::uint32_t liquid_cell,
+    std::uint32_t air_cell,
+    CellConnection* connection
+) noexcept {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  const DensityResult liquid_density = ComputeDensityOfCell(call, liquid_cell);
+  if (liquid_density.error != PressureError::kNone) {
+    return {.error = liquid_density.error, .magnitude = liquid_density.magnitude};
+  }
+  const AirPressureResult air_pressure = ComputeAirPressure(call, air_cell);
+  if (air_pressure.error != PressureError::kNone) {
+    return {.error = air_pressure.error, .magnitude = air_pressure.magnitude};
+  }
+  const double surface_curvature = call.cells[liquid_cell].surface_curvature;
+  if (!math::IsFinite(surface_curvature)) {
+    return {.error = PressureError::kNotFinite, .magnitude = surface_curvature};
+  }
+  connection->face_density = liquid_density.density;
+  connection->reference_pressure = air_pressure.pressure + (call.surface_tension_with_air * surface_curvature);
+  return {};
+}
+
+// Fills the face density and the pressure jump of a connection between two equation cells: the two halves in series,
+// the half width of each cell as its part of the pressure distance, or, at a material boundary (`boundary` not null),
+// low_share and 1 - low_share of it with the jump - sigma x curvature.
+FLUIDITY_CPU_AND_GPU inline PieceCheck ApplyBetweenCellTerms(
+    const EquationCall& call,
+    const PieceEnds& ends,
+    const MaterialBoundary* boundary,
+    CellConnection* connection
+) noexcept {
+  const DensityResult low_density = ComputeDensityOfCell(call, ends.cell_low);
+  const DensityResult high_density = ComputeDensityOfCell(call, ends.cell_high);
+  if (low_density.error != PressureError::kNone || high_density.error != PressureError::kNone) {
+    const DensityResult& failed = low_density.error != PressureError::kNone ? low_density : high_density;
+    return {.error = failed.error, .magnitude = failed.magnitude};
+  }
+  const double pressure_distance = call.face_pieces[connection->face_piece_index.value].pressure_distance;
+  double distance_in_low_cell = 0.0;
+  double distance_in_high_cell = 0.0;
+  if (boundary != nullptr) {
+    const bool is_share_valid =
+        math::IsFinite(boundary->low_share) && boundary->low_share >= 0.0 && boundary->low_share <= 1.0;
+    const bool is_tension_valid = math::IsFinite(boundary->surface_tension) && boundary->surface_tension >= 0.0
+        && math::IsFinite(boundary->surface_curvature);
+    if (!is_share_valid || !is_tension_valid) {
+      return {.error = PressureError::kBadInput, .magnitude = boundary->low_share};
+    }
+    distance_in_low_cell = boundary->low_share * pressure_distance;
+    distance_in_high_cell = (1.0 - boundary->low_share) * pressure_distance;
+    connection->pressure_jump = 0.0 - (boundary->surface_tension * boundary->surface_curvature);
+  } else {
+    const grid::CellBlockIndex low_block = grid::ToCellBlockIndex(grid::CellPlaceIndex{.value = ends.cell_low});
+    const grid::CellBlockIndex high_block = grid::ToCellBlockIndex(grid::CellPlaceIndex{.value = ends.cell_high});
+    distance_in_low_cell = grid::ComputeCellWidth(call.tables.frame, grid::ToSizeLevel(call.tables, low_block)) / 2.0;
+    distance_in_high_cell = grid::ComputeCellWidth(call.tables.frame, grid::ToSizeLevel(call.tables, high_block)) / 2.0;
+  }
+  connection->face_density =
+      ComputeFaceDensity(low_density.density, distance_in_low_cell, high_density.density, distance_in_high_cell);
+  return {};
+}
+
+// Computes the connection of the face piece at `face_place`, if the piece is one.
+//
+// Method: the two cells of the piece (FindCellLow, FindCellHigh; none beyond the grid's edge) and their equations.
+//   The piece is no connection when it is no face piece, when neither end has an equation, when its open area is 0, or
+//   when the end without an equation is a solid cell (the flow there is the solid's: the equation reads it as
+//   solid_volume_rate). Between two equation cells the face density is that of the two halves in series, the half
+//   width of each cell as its part of the pressure distance, or, at a material boundary, low_share and 1 - low_share
+//   of the pressure distance, and the pressure jump is - sigma x curvature of the boundary. At an air end the face
+//   density is the liquid cell's alone, there is no jump, and the reference pressure is ComputeAirPressure plus
+//   sigma_with_air x the surface curvature of the liquid cell, so the surface tension is counted once.
+// Units: m2, kg/m3, (m/s)/Pa, m3/(Pa s), Pa, m3/s, m/s as the fields of CellConnection say.
+// Requires: `face_place` is below the face places of the grid; the arrays of `call` hold every place they are read at.
+// Fails: kInternalFault  a piece of kind kOutsidePiece, the ends of the piece disagree with its kind, a cell place that
+//                        is not below cell_place_count, or an equation index that disagrees with the cell's content
+//        kNotFinite      open_area, pressure_distance, solid_volume_rate or the surface curvature of a piece that is a
+//                        connection is not finite; the face density or a coefficient is not finite
+//        kBadInput       open_area is negative; pressure_distance is not above 0; the velocity before pressure is not
+//                        finite; a material boundary at a piece that is not between two equation cells, or one whose
+//                        low_share is not in 0..1, or whose surface tension is negative or any value is not finite;
+//                        the failures of ComputeDensityOfCell and ComputeAirPressure
+FLUIDITY_CPU_AND_GPU inline ConnectionResult
+ComputeConnectionAt(const EquationCall& call, std::uint32_t face_place) noexcept {
+  const PieceEnds ends = ComputePieceEnds(call, face_place);
+  if (ends.error != PressureError::kNone) {
+    return {.error = ends.error, .magnitude = ends.magnitude};
+  }
+  const bool has_low_equation = ends.equation_low != kNoEquation;
+  const bool has_high_equation = ends.equation_high != kNoEquation;
+  if (!has_low_equation && !has_high_equation) {
+    return {};
+  }
+  const bool is_between_equations = has_low_equation && has_high_equation;
+  // The liquid cell of an air end is the one with an equation; the air end is the other, a cell or the grid's edge.
+  const std::uint32_t liquid_cell = has_low_equation ? ends.cell_low : ends.cell_high;
+  const std::uint32_t air_cell = has_low_equation ? ends.cell_high : ends.cell_low;
+  const bool is_air_end_solid =
+      !is_between_equations && air_cell != grid::kNoIndex && call.cells[air_cell].content == CellContent::kSolid;
+  if (is_air_end_solid || call.face_pieces[face_place].open_area == 0.0) {
+    return {};
+  }
+  const PieceCheck checked = CheckPieceValues(call, face_place);
+  if (checked.error != PressureError::kNone) {
+    return {.error = checked.error, .magnitude = checked.magnitude};
+  }
+  const FacePieceGeometry piece = call.face_pieces[face_place];
+  const MaterialBoundary* boundary =
+      FindMaterialBoundaryAt(call.material_boundaries, call.material_boundary_count, face_place);
+  if (boundary != nullptr && !is_between_equations) {
+    return {.error = PressureError::kBadInput, .magnitude = static_cast<double>(face_place)};
+  }
+
+  CellConnection connection;
+  connection.face_piece_index = {.value = face_place};
+  connection.equation_low = ends.equation_low;
+  connection.equation_high = ends.equation_high;
+  connection.open_area = piece.open_area;
+  connection.solid_volume_rate = piece.solid_volume_rate;
+  connection.velocity_before_pressure = call.velocity_before_pressure[face_place];
+  const PieceCheck terms = is_between_equations ? ApplyBetweenCellTerms(call, ends, boundary, &connection)
+                                                : ApplyAirEndTerms(call, liquid_cell, air_cell, &connection);
+  if (terms.error != PressureError::kNone) {
+    return {.error = terms.error, .magnitude = terms.magnitude};
+  }
+  if (!math::IsFinite(connection.face_density) || !(connection.face_density > 0.0)) {
+    return {.error = PressureError::kNotFinite, .magnitude = connection.face_density};
+  }
+  const ConnectionCoefficients coefficients = ComputeConnectionCoefficients(
+      connection.open_area,
+      connection.face_density,
+      piece.pressure_distance,
+      call.step_duration
+  );
+  if (!math::IsFinite(coefficients.velocity_per_pressure) || !math::IsFinite(coefficients.flow_per_pressure)) {
+    return {.error = PressureError::kNotFinite, .magnitude = coefficients.flow_per_pressure};
+  }
+  connection.velocity_per_pressure = coefficients.velocity_per_pressure;
+  connection.flow_per_pressure = coefficients.flow_per_pressure;
+  return {.is_connection = true, .connection = connection};
+}
+
+// The failure key of the equation of the cell at `cell_place` (pass kPassEquations).
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeEquationFailureKey(std::uint64_t cell_place) noexcept {
+  return ToPressureFailureKey(kPassEquations, cell_place, 0, 1);
+}
+
+// The failure key of the connection of the face piece at `face_place` (pass kPassConnections).
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeConnectionFailureKey(std::uint64_t face_place) noexcept {
+  return ToPressureFailureKey(kPassConnections, face_place, 0, 1);
+}
+
+// The failure of the equation at `cell_place` whose step returned `error`: cell_index is the place, magnitude the
+// value. Requires: error is not kNone.
+FLUIDITY_CPU_AND_GPU constexpr PressureFailure
+ToEquationItemFailure(PressureError error, double magnitude, std::uint32_t cell_place) noexcept {
+  return {.error = error, .cell_index = {.value = cell_place}, .magnitude = magnitude};
+}
+
+// The failure of the connection at `face_place` whose step returned `error`: face_piece_index is the place, magnitude
+// the value.
+// Requires: error is not kNone.
+FLUIDITY_CPU_AND_GPU constexpr PressureFailure
+ToConnectionItemFailure(PressureError error, double magnitude, std::uint32_t face_place) noexcept {
+  return {.error = error, .face_piece_index = {.value = face_place}, .magnitude = magnitude};
+}
+
+}  // namespace fluidity::pressure

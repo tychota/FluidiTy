@@ -13,8 +13,8 @@
 // Owns:    PressureArrays, ToPressureArrays, BuildPressureBuffersFromEstimate
 // Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), SumBuffers (base/ordered_sums.h), OrderBuffers
 //          (base/stable_order.h), CellValues, FaceValues (grid/grid_values.h), the array types of
-//          pressure/geometry_types.h, pressure/pressure_equation_types.h, pressure/surface_tension.h,
-//          pressure/viscosity_geometry.h and pressure/free_solid_guide_math.h
+//          pressure/geometry_types.h, pressure/pressure_equation_types.h, pressure/pressure_equations_steps.h,
+//          pressure/surface_tension.h, pressure/viscosity_geometry.h and pressure/free_solid_guide_math.h
 // Used by: the stages of the pressure module and their tests; private to the module
 // Read:    docs/method-paper/fluidity-method.typ <sec-memory-estimate>
 
@@ -44,6 +44,7 @@
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_equations_steps.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/viscosity_geometry.h"
@@ -139,6 +140,9 @@ struct PressureArrays {
   // The validity marks, 0 until a stage writes them. A GeometrySnapshot points at geometry_step_try.
   std::uint64_t geometry_step_try = 0;  // The step_try of the call that wrote the geometry arrays.
   std::uint64_t equations_build_number = 0;  // The build that wrote the equations and the ladder.
+  // The record of the equation arrays that PressureEquations::arrays points at, and the count of builds started, which
+  // keeps a build number from being given twice.
+  EquationArrays equation_arrays;
 };
 
 // The arrays of `buffers`. The reference is valid as long as `buffers` lives.
