@@ -704,7 +704,10 @@ TEST(ComputeBlobOfCell, OnGpu_MatchesCpu) {
     ASSERT_FALSE(cpu.failure.has_value()) << scene.name;
     ASSERT_FALSE(gpu.failure.has_value()) << scene.name;
     EXPECT_EQ(gpu.blob_of_cell, cpu.blob_of_cell) << scene.name;
-    const std::vector<std::uint64_t> words(gpu.blob_of_cell.begin(), gpu.blob_of_cell.end());
+    std::vector<std::uint64_t> words(gpu.blob_of_cell.size(), 0);
+    for (std::size_t place = 0; place < words.size(); ++place) {
+      words[place] = gpu.blob_of_cell[place];
+    }
     WriteResultDigest("ComputeBlobOfCell on the GPU, " + scene.name, std::span<const std::uint64_t>(words));
   }
 }
