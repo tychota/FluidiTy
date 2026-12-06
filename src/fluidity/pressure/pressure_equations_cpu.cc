@@ -9,7 +9,6 @@
 #include "fluidity/base/scalar_math.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
-#include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/pressure/air_pockets.h"
@@ -25,6 +24,8 @@
 
 namespace fluidity::pressure {
 namespace {
+
+static_assert(kNoPocketIndex == kNoAirPocket, "the steps and the air pockets name the same pocket index for no pocket");
 
 // For this file only: a failure of a kind without a place, with the number that caused it as magnitude.
 std::unexpected<PressureFailure> BuildFailure(PressureError error, double magnitude = 0) {
@@ -195,11 +196,6 @@ std::expected<std::uint32_t, PressureFailure> ApplyEquationPass(const EquationCa
       arrays.equation_of_cell.data()[cell_place] = kNoEquation;
       continue;
     }
-    // A cell that holds liquid or gas lies in an active cell place; a snapshot that says otherwise is not a result of
-    // FindLiquidSurface.
-    if (!grid::ComputeIsActiveCellPlace(call.tables, {.value = cell_place})) {
-      return std::unexpected(ToEquationItemFailure(PressureError::kInternalFault, 0.0, cell_place));
-    }
     const CellEquationResult result = ComputeCellEquationAt(call, cell_place);
     if (result.error != PressureError::kNone) {
       return std::unexpected(ToEquationItemFailure(result.error, result.magnitude, cell_place));
@@ -228,30 +224,6 @@ ApplyConnectionPass(const EquationCall& call, std::uint32_t face_place_count, Ce
     }
   }
   return connection_count;
-}
-
-// For this file only: checks that every material boundary lies on a connection between two equation cells. The
-// connections and the boundaries are both in ascending face piece, so one walk finds each boundary's connection.
-std::expected<void, PressureFailure> CheckMaterialBoundariesAreConnections(
-    std::span<const MaterialBoundary> boundaries,
-    const CellConnection* connections,
-    std::uint32_t connection_count
-) {
-  std::uint32_t next_connection = 0;
-  for (const MaterialBoundary& boundary : boundaries) {
-    const std::uint32_t face_place = boundary.face_piece_index.value;
-    while (next_connection < connection_count && connections[next_connection].face_piece_index.value < face_place) {
-      ++next_connection;
-    }
-    const bool is_between_equations = next_connection < connection_count
-        && connections[next_connection].face_piece_index.value == face_place
-        && connections[next_connection].equation_low != kNoEquation
-        && connections[next_connection].equation_high != kNoEquation;
-    if (!is_between_equations) {
-      return std::unexpected(ToConnectionItemFailure(PressureError::kBadInput, boundary.low_share, face_place));
-    }
-  }
-  return {};
 }
 
 // For this file only: step 6b. Checks that the free solids fit the buffers (one G and one push sum each) and that the
@@ -438,14 +410,6 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
   if (!connection_count.has_value()) {
     return std::unexpected(connection_count.error());
   }
-  if (const std::expected<void, PressureFailure> checked = CheckMaterialBoundariesAreConnections(
-          inputs.material_boundaries,
-          arrays.connections.data(),
-          *connection_count
-      );
-      !checked.has_value()) {
-    return std::unexpected(checked.error());
-  }
   if (const std::expected<void, PressureFailure> balanced =
           ApplyBalancePass(arrays.connections.data(), *connection_count, arrays.cell_equations.data(), *equation_count);
       !balanced.has_value()) {
@@ -472,8 +436,8 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
   record.guided_inverse_masses = arrays.guided_inverse_masses.data();
   record.free_solid_push_sums = arrays.free_solid_push_sums.data();
   record.free_solid_count = static_cast<std::uint32_t>(inputs.free_solids.size());
-  ++record.builds_started;
-  arrays.equations_build_number = record.builds_started;
+  ++record.builds_finished;
+  arrays.equations_build_number = record.builds_finished;
   return PressureEquations{
       .blobs = {},
       .equation_count = *equation_count,
@@ -484,7 +448,7 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
       .sealed_blob_check = inputs.sealed_blob_check,
       .max_volume_error_rate = inputs.max_volume_error_rate,
       .arrays = &record,
-      .build_number = record.builds_started,
+      .build_number = record.builds_finished,
       .step_try = inputs.geometry.step_try,
       .blocking_material_face_count = 0,
       .sealed_gas_blob_count = 0,

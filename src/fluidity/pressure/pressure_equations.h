@@ -32,7 +32,7 @@
 //          (pressure/air_pockets.h), the element types of pressure/pressure_equation_types.h, PressureBuffers
 //          (pressure/pressure_buffers.h), PressureFailure (pressure/pressure_error.h)
 // Implementation uses: the steps of pressure/pressure_equations_steps.h, ToPressureArrays
-//          (pressure/pressure_buffers_access.h), CheckCallIsOnOneProcessor (pressure/liquid_surface.h)
+//          (pressure/pressure_buffers_access.h)
 // Used by: the solve and the correction of the pressure module, and the solids and gas modules (ComputeEquationIndexes)
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure>
 
@@ -87,8 +87,8 @@ struct EquationInputs {
   const grid::CellValues<double>* gas_pressure_above_atmosphere = nullptr;
   const grid::CellValues<std::uint8_t>* holds_tracked_gas = nullptr;
   double surface_tension_with_air = 0;  // N/m, finite and not negative.
-  std::span<const MaterialBoundary>
-      material_boundaries;  // Sorted by face_piece_index, each between two equation cells.
+  // Sorted by face_piece_index, each on a connection between two equation cells.
+  std::span<const MaterialBoundary> material_boundaries;
   // Sorted by solid_index, then equation_index (equal pairs allowed, each push counts); every solid_index below
   // free_solids.size(), every equation_index below the equation count, every force and torque finite. Kept by the
   // caller: the product functions of pressure_equations_steps.h take the same span.
@@ -131,9 +131,8 @@ struct PressureEquations {
 // cell, in the arrays of `buffers`.
 //
 // Method: six checks, then five passes (pressure/pressure_equations_steps.h). Pass kPassEquations visits the cell
-// places
-//   in ascending order: a cell of content kLiquid or kGas gets the next equation index; its CellEquation holds its
-//   place, its filled volume, its carried pressure, its added volume rate and its squeeze allowance
+//   places in ascending order: a cell of content kLiquid or kGas gets the next equation index; its CellEquation holds
+//   its place, its filled volume, its carried pressure, its added volume rate and its squeeze allowance
 //   filled_volume / (bulk_stiffness step_duration), which is also its own weight so far. Pass kPassConnections visits
 //   the face places in ascending order. A face piece with open area above 0 that touches an equation cell, and whose
 //   other end is not a solid cell, is a connection (ComputeConnectionAt): between two equation cells the face density
@@ -151,8 +150,7 @@ struct PressureEquations {
 // Units: as the fields of CellEquation and CellConnection say.
 // Order: equations by ascending cell place; connections by ascending face_piece_index.
 // Requires: `buffers` was built for at least as many blocks as the grid has; the grid, the buffers and every array are
-// on
-//   the CPU and not changed during the call; the arrays are bound to the grid's version and block count.
+//   on the CPU and not changed during the call; the arrays are bound to the grid's version and block count.
 // Checks, in this order: the pointers and scalar inputs; the inputs of the gas group (kBadInput); the range; the
 //   geometry's validity mark; the grid version and block count of every array and of the buffers, and the sizes of the
 //   buffers' arrays; the processor; the number of free solids and the size of their motion before pressure. All of

@@ -482,7 +482,7 @@ BuildHydrostaticColumn(RunOn run_on, std::int32_t layer_count);
 // Numbers of the mixed-size scene {4, 4, 4}, h = 0 (measured; pressure_scenes.test.cc and pressure_equations.test.cc
 // check them):
 //   2 cell blocks and 120 cells: 56 of size level 0 (0.1 m) and 64 of size level 1 (0.05 m, the 8 big cells of
-//   [0.2, 0.4)^3 split). 92 cells hold liquid (kLiquid) and 28 hold air; none is solid at its centre. The solid cuts 12
+//   [0.2, 0.4)^3 split). 92 cells hold liquid (kLiquid) and 28 hold air; none is kSolid. The solid cuts 12
 //   of the liquid cells, and 16 liquid cells (surface cells) hold some air. The equations of the scene: 92 equations
 //   and 340 connections. The 3 pushes are on the equations 0, 1 and 4, the first 3 cells that the solid cuts.
 // Units: m for lengths and `height_offset`.

@@ -21,8 +21,8 @@
 //   gas, else the pressure of the air pocket the air cell belongs to, else the atmosphere (0 Pa above it, also beyond
 //   the grid's edge). The surface tension adds sigma times the curvature of the liquid cell on the other end.
 //   Example: a liquid cell of density 1000 kg/m3 and width 0.05 m under an air cell in an enclosed pocket of
-//   200 Pa, with a surface curvature of 2 1/m and sigma 0.03 N/m: the connection is a face piece of pressure
-//   distance 0.025 m or more; its face density is 1000 kg/m3 and its reference pressure 200 + 0.03 x 2 = 200.06 Pa.
+//   200 Pa, with a surface curvature of 2 1/m and sigma 0.03 N/m: the connection is a face piece between them; its
+//   face density is 1000 kg/m3 and its reference pressure 200 + 0.03 x 2 = 200.06 Pa.
 //
 // Words:
 //   equation cell      a cell of content kLiquid or kGas
@@ -109,9 +109,9 @@ struct EquationArrays {
   // Room for the push sums of each free solid, written by ComputeFreeSolidPushSums for one pressure vector at a time.
   FreeSolidPushSum* free_solid_push_sums = nullptr;
   std::uint32_t free_solid_count = 0;
-  // Builds started on these buffers. A failed build leaves the build number 0 but not this count, so the number of
-  // a later build is never the number of an earlier one.
-  std::uint64_t builds_started = 0;
+  // Builds that finished on these buffers. A failed build leaves the build number 0 and does not count here, so only
+  // a finished build hands out a number, and no two finished builds share one.
+  std::uint64_t builds_finished = 0;
 };
 
 // Everything the per-item functions read, valid on the processor they run on.
@@ -162,15 +162,19 @@ struct CellEquationResult {
 // (Pa), its added volume rate (m3/s; 0 without the array), its squeeze allowance filled_volume / (bulk_stiffness
 // step_duration) (m3/(Pa s); exactly 0 for a bulk stiffness of +infinity) and its own weight, which starts as the
 // squeeze allowance and grows by the connections (ApplyConnectionToBalances). The other fields are 0.
-// Fails: kInternalFault  the cell place is not below cell_place_count, or the cell has no equation
-//        kNotFinite      filled_volume or surface_curvature of the cell is not finite; the squeeze allowance is not
-//                        finite
+// Fails: kInternalFault  the cell place is not below cell_place_count, the cell has no equation, or it is not an active
+//                        cell place of the tables (a snapshot that is not a result of FindLiquidSurface)
+//        kNotFinite      filled_volume of the cell is not finite; the squeeze allowance is not finite
 //        kBadInput       filled_volume is negative; the mixture density is not finite or is below 0; the carried
 //                        pressure or the added volume rate is not finite
 //        kPressureLawOutOfRange  the bulk stiffness is not above 0 (NaN included)
 FLUIDITY_CPU_AND_GPU inline CellEquationResult
 ComputeCellEquationAt(const EquationCall& call, std::uint32_t cell_place) noexcept {
   if (cell_place >= call.cell_place_count || !ComputeHasEquation(call.cells[cell_place].content)) {
+    return {.error = PressureError::kInternalFault, .magnitude = static_cast<double>(cell_place)};
+  }
+  // A cell that holds liquid or gas lies in an active cell place.
+  if (!grid::ComputeIsActiveCellPlace(call.tables, {.value = cell_place})) {
     return {.error = PressureError::kInternalFault, .magnitude = static_cast<double>(cell_place)};
   }
   const double filled_volume = call.cells[cell_place].filled_volume;
@@ -359,12 +363,16 @@ struct PieceEnds {
 
 // Finds the two cells of the face piece at `face_place` (a piece of kind kNotAPiece has none: both kNoIndex) and the
 // equation of each.
-// Fails: kInternalFault  a piece of kind kOutsidePiece, ends that disagree with the piece's kind, a cell place that is
-//                        not below cell_place_count, or an equation index that disagrees with the cell's content
+// Fails: kBadInput      a piece of kind kOutsidePiece (the grid is a grid piece, which this call does not take)
+//        kInternalFault  ends that disagree with the piece's kind, a cell place that is not below cell_place_count, or
+//                        an equation index that disagrees with the cell's content
 FLUIDITY_CPU_AND_GPU inline PieceEnds ComputePieceEnds(const EquationCall& call, std::uint32_t face_place) noexcept {
   const grid::FacePieceKind kind = call.tables.face_piece_kinds[face_place];
   if (kind == grid::FacePieceKind::kNotAPiece) {
     return {};
+  }
+  if (kind == grid::FacePieceKind::kOutsidePiece) {
+    return {.error = PressureError::kBadInput, .magnitude = static_cast<double>(face_place)};
   }
   const grid::FacePlaceIndex face = {.value = face_place};
   PieceEnds ends;
@@ -504,14 +512,15 @@ FLUIDITY_CPU_AND_GPU inline PieceCheck ApplyBetweenCellTerms(
 //   sigma_with_air x the surface curvature of the liquid cell, so the surface tension is counted once.
 // Units: m2, kg/m3, (m/s)/Pa, m3/(Pa s), Pa, m3/s, m/s as the fields of CellConnection say.
 // Requires: `face_place` is below the face places of the grid; the arrays of `call` hold every place they are read at.
-// Fails: kInternalFault  a piece of kind kOutsidePiece, the ends of the piece disagree with its kind, a cell place that
-//                        is not below cell_place_count, or an equation index that disagrees with the cell's content
+// Fails: kInternalFault  the ends of the piece disagree with its kind, a cell place that is not below cell_place_count,
+//                        or an equation index that disagrees with the cell's content
 //        kNotFinite      open_area, pressure_distance, solid_volume_rate or the surface curvature of a piece that is a
 //                        connection is not finite; the face density or a coefficient is not finite
-//        kBadInput       open_area is negative; pressure_distance is not above 0; the velocity before pressure is not
-//                        finite; a material boundary at a piece that is not between two equation cells, or one whose
-//                        low_share is not in 0..1, or whose surface tension is negative or any value is not finite;
-//                        the failures of ComputeDensityOfCell and ComputeAirPressure
+//        kBadInput       a piece of kind kOutsidePiece; open_area is negative; pressure_distance is not above 0; the
+//                        velocity before pressure is not finite; a material boundary at a piece that is not a
+//                        connection between two equation cells (checked first, before any piece that is no connection
+//                        returns), or one whose low_share is not in 0..1, or whose surface tension is negative or any
+//                        value is not finite; the failures of ComputeDensityOfCell and ComputeAirPressure
 FLUIDITY_CPU_AND_GPU inline ConnectionResult
 ComputeConnectionAt(const EquationCall& call, std::uint32_t face_place) noexcept {
   const PieceEnds ends = ComputePieceEnds(call, face_place);
@@ -520,10 +529,19 @@ ComputeConnectionAt(const EquationCall& call, std::uint32_t face_place) noexcept
   }
   const bool has_low_equation = ends.equation_low != kNoEquation;
   const bool has_high_equation = ends.equation_high != kNoEquation;
+  const bool is_between_equations = has_low_equation && has_high_equation;
+  // A material boundary belongs on a connection between two equation cells, so it is looked up before any piece that
+  // is no connection returns: a misplaced boundary fails at its own piece, with that piece's failure key.
+  const MaterialBoundary* boundary =
+      FindMaterialBoundaryAt(call.material_boundaries, call.material_boundary_count, face_place);
+  const bool is_boundary_misplaced =
+      boundary != nullptr && (!is_between_equations || call.face_pieces[face_place].open_area == 0.0);
+  if (is_boundary_misplaced) {
+    return {.error = PressureError::kBadInput, .magnitude = static_cast<double>(face_place)};
+  }
   if (!has_low_equation && !has_high_equation) {
     return {};
   }
-  const bool is_between_equations = has_low_equation && has_high_equation;
   // The liquid cell of an air end is the one with an equation; the air end is the other, a cell or the grid's edge.
   const std::uint32_t liquid_cell = has_low_equation ? ends.cell_low : ends.cell_high;
   const std::uint32_t air_cell = has_low_equation ? ends.cell_high : ends.cell_low;
@@ -537,11 +555,6 @@ ComputeConnectionAt(const EquationCall& call, std::uint32_t face_place) noexcept
     return {.error = checked.error, .magnitude = checked.magnitude};
   }
   const FacePieceGeometry piece = call.face_pieces[face_place];
-  const MaterialBoundary* boundary =
-      FindMaterialBoundaryAt(call.material_boundaries, call.material_boundary_count, face_place);
-  if (boundary != nullptr && !is_between_equations) {
-    return {.error = PressureError::kBadInput, .magnitude = static_cast<double>(face_place)};
-  }
 
   CellConnection connection;
   connection.face_piece_index = {.value = face_place};

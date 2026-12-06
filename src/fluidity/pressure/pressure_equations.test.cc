@@ -437,6 +437,35 @@ TEST(BuildPressureEquations, MaterialBoundaryOffAConnectionBetweenTwoCells_IsBad
   EXPECT_EQ(at_closed_piece.error().face_piece_index.value, closed.value);
 }
 
+TEST(BuildPressureEquations, MisplacedBoundaryAtAnEarlierPiece_WinsOverABadValueAtALaterPiece) {
+  std::unique_ptr<HandScene> scene = BuildHandScene();
+  ASSERT_NE(scene, nullptr);
+  for (int column = 0; column < 3; ++column) {
+    scene->MakeLiquid({.x = column, .y = 0, .z = 0});
+  }
+  const grid::FacePlaceIndex earlier_face = scene->FindFaceBetween({.x = 0, .y = 0, .z = 0}, {.x = 1, .y = 0, .z = 0});
+  const grid::FacePlaceIndex later_face = scene->FindFaceBetween({.x = 1, .y = 0, .z = 0}, {.x = 2, .y = 0, .z = 0});
+  ASSERT_LT(earlier_face.value, later_face.value);
+  // The earlier piece is closed, so a boundary on it is misplaced; the later piece is open with a pressure distance
+  // that is not finite.
+  scene->arrays.material_boundaries.push_back(
+      {.face_piece_index = earlier_face, .low_share = 0.5, .surface_tension = 0.03, .surface_curvature = 2.0}
+  );
+  scene->OpenPiece(later_face);
+  scene->PieceAt(later_face).pressure_distance = std::numeric_limits<double>::quiet_NaN();
+  const auto failed = BuildPressureEquations(scene->inputs(), *scene->held.buffers);
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(failed.error().error, PressureError::kBadInput);
+  EXPECT_EQ(failed.error().face_piece_index.value, earlier_face.value);
+  EXPECT_EQ(ReadBuildNumber(*scene->held.buffers), 0U);
+  // Without the boundary, the bad value is the failure.
+  scene->arrays.material_boundaries.clear();
+  const auto bad_value = BuildPressureEquations(scene->inputs(), *scene->held.buffers);
+  ASSERT_FALSE(bad_value.has_value());
+  EXPECT_EQ(bad_value.error().error, PressureError::kNotFinite);
+  EXPECT_EQ(bad_value.error().face_piece_index.value, later_face.value);
+}
+
 TEST(BuildPressureEquations, MaterialBoundariesNotSorted_AreBadInput) {
   std::unique_ptr<HandScene> scene = BuildHandScene();
   ASSERT_NE(scene, nullptr);
@@ -465,30 +494,35 @@ TEST(BuildPressureEquations, MaterialBoundariesNotSorted_AreBadInput) {
 TEST(BuildPressureEquations, CellWithoutParticles_TakesNeighbourDensity) {
   std::unique_ptr<HandScene> scene = BuildHandScene();
   ASSERT_NE(scene, nullptr);
-  // The cell without particles at {1,0,0} (place 1). Its neighbours: {0,0,0} (place 0, density 100) across a closed
-  // piece, {2,0,0} (place 2, density 900) and {1,1,0} (place 5, density 700) across open pieces. The closed piece
-  // does not count, so the lowest open neighbour is {2,0,0}: 900 kg/m3.
-  const grid::CellCoord empty_cell = {.x = 1, .y = 0, .z = 0};
-  const grid::CellCoord closed_neighbour = {.x = 0, .y = 0, .z = 0};
-  const grid::CellCoord lower_neighbour = {.x = 2, .y = 0, .z = 0};
-  const grid::CellCoord upper_neighbour = {.x = 1, .y = 1, .z = 0};
-  for (const grid::CellCoord coord : {empty_cell, closed_neighbour, lower_neighbour, upper_neighbour}) {
+  // The cell without particles at {1,1,0} (place 5). Its neighbours: {1,0,0} (place 1, density 700) across a piece on
+  // the y axis, {2,1,0} (place 6, density 900) across a piece on the x axis, which comes earlier in the face places,
+  // and {0,1,0} (place 4, density 100) across a closed piece. The lowest cell place among the open neighbours is
+  // {1,0,0}: 700 kg/m3. The first open piece found would give 900 and the densest neighbour 900.
+  const grid::CellCoord empty_cell = {.x = 1, .y = 1, .z = 0};
+  const grid::CellCoord lowest_neighbour = {.x = 1, .y = 0, .z = 0};
+  const grid::CellCoord earlier_piece_neighbour = {.x = 2, .y = 1, .z = 0};
+  const grid::CellCoord closed_neighbour = {.x = 0, .y = 1, .z = 0};
+  for (const grid::CellCoord coord : {empty_cell, lowest_neighbour, earlier_piece_neighbour, closed_neighbour}) {
     scene->MakeLiquid(coord);
   }
+  ASSERT_LT(scene->PlaceOf(closed_neighbour), scene->PlaceOf(empty_cell));
+  ASSERT_LT(scene->PlaceOf(lowest_neighbour), scene->PlaceOf(empty_cell));
+  ASSERT_LT(scene->PlaceOf(empty_cell), scene->PlaceOf(earlier_piece_neighbour));
   scene->SetDensity(empty_cell, 0.0);
+  scene->SetDensity(lowest_neighbour, 700.0);
+  scene->SetDensity(earlier_piece_neighbour, 900.0);
   scene->SetDensity(closed_neighbour, 100.0);
-  scene->SetDensity(lower_neighbour, 900.0);
-  scene->SetDensity(upper_neighbour, 700.0);
-  const grid::FacePlaceIndex to_lower = scene->FindFaceBetween(empty_cell, lower_neighbour);
-  const grid::FacePlaceIndex to_upper = scene->FindFaceBetween(empty_cell, upper_neighbour);
-  scene->OpenPiece(to_lower);
-  scene->OpenPiece(to_upper);
+  const grid::FacePlaceIndex to_lowest = scene->FindFaceBetween(lowest_neighbour, empty_cell);
+  const grid::FacePlaceIndex to_earlier = scene->FindFaceBetween(empty_cell, earlier_piece_neighbour);
+  ASSERT_LT(to_earlier.value, to_lowest.value);
+  scene->OpenPiece(to_lowest);
+  scene->OpenPiece(to_earlier);
   const auto built = BuildPressureEquations(scene->inputs(), *scene->held.buffers);
   ASSERT_TRUE(built.has_value());
   ASSERT_EQ(built->connection_count, 2U);
-  // Both ends of the first connection have 900 kg/m3; the second joins 900 and 700: 800.
-  EXPECT_NEAR(FindConnection(*scene->held.buffers, 2, to_lower)->face_density, 900.0, 900.0 * kTolerance);
-  EXPECT_NEAR(FindConnection(*scene->held.buffers, 2, to_upper)->face_density, 800.0, 800.0 * kTolerance);
+  // The first connection joins 700 and 700; the second joins 700 (the empty cell) and 900: 800.
+  EXPECT_NEAR(FindConnection(*scene->held.buffers, 2, to_lowest)->face_density, 700.0, 700.0 * kTolerance);
+  EXPECT_NEAR(FindConnection(*scene->held.buffers, 2, to_earlier)->face_density, 800.0, 800.0 * kTolerance);
 }
 
 TEST(BuildPressureEquations, CellWithoutParticlesAndWithoutNeighbours_TakesTheLightestDensity) {
@@ -812,6 +846,114 @@ TEST(PressureEquationsSteps, PrivateForm_ConnectionEndPastTheGrid_IsInternalFaul
   // An equation index past the equation count is a fault too.
   call = BuildCallOfScene(**scene, *(*scene)->held.buffers, 1);
   EXPECT_EQ(ComputeConnectionAt(call, last.face_piece_index.value).error, PressureError::kInternalFault);
+}
+
+TEST(PressureEquationsSteps, SeriesDensityAtASizeStep_WeighsEachCellByItsOwnHalfWidth) {
+  auto scene = BuildMixedSizeScene(RunOn::kCpu, {.x = 4, .y = 4, .z = 4}, 0.0);
+  ASSERT_TRUE(scene.has_value());
+  const auto first_build = BuildPressureEquations((*scene)->inputs(), *(*scene)->held.buffers);
+  ASSERT_TRUE(first_build.has_value());
+  const grid::GridTables tables = (*scene)->test_grid.grid.tables(RunOn::kCpu);
+  const auto size_level_of = [&tables](std::uint32_t cell_place) {
+    return grid::ToSizeLevel(tables, grid::ToCellBlockIndex(grid::CellPlaceIndex{.value = cell_place}));
+  };
+  // The first connection between two equation cells of different size levels.
+  const PressureArrays& arrays = ToPressureArrays(*(*scene)->held.buffers);
+  std::uint32_t big_cell = grid::kNoIndex;
+  std::uint32_t small_cell = grid::kNoIndex;
+  std::uint32_t face_place = grid::kNoIndex;
+  for (std::uint32_t index = 0; index < first_build->connection_count && face_place == grid::kNoIndex; ++index) {
+    const CellConnection& connection = arrays.connections.data()[index];
+    if (connection.equation_low == kNoEquation || connection.equation_high == kNoEquation) {
+      continue;
+    }
+    const std::uint32_t low_cell = arrays.cell_equations.data()[connection.equation_low].cell_index.value;
+    const std::uint32_t high_cell = arrays.cell_equations.data()[connection.equation_high].cell_index.value;
+    if (size_level_of(low_cell) != size_level_of(high_cell)) {
+      const bool is_low_big = size_level_of(low_cell) < size_level_of(high_cell);
+      big_cell = is_low_big ? low_cell : high_cell;
+      small_cell = is_low_big ? high_cell : low_cell;
+      face_place = connection.face_piece_index.value;
+    }
+  }
+  ASSERT_NE(face_place, grid::kNoIndex);
+  // The big cell is 0.1 m wide (half width 0.05 m) with 1000 kg/m3, the small one 0.05 m (half width 0.025 m) with
+  // 700 kg/m3: (1000 x 0.05 + 700 x 0.025) / 0.075 = 900 kg/m3. Equal halves would give 850 and half the pressure
+  // distance on each side too.
+  (*scene)->arrays.mixture_density.data()[big_cell] = 1000.0;
+  (*scene)->arrays.mixture_density.data()[small_cell] = 700.0;
+  const auto built = BuildPressureEquations((*scene)->inputs(), *(*scene)->held.buffers);
+  ASSERT_TRUE(built.has_value());
+  const CellConnection* connection = nullptr;
+  for (std::uint32_t index = 0; index < built->connection_count; ++index) {
+    if (arrays.connections.data()[index].face_piece_index.value == face_place) {
+      connection = &arrays.connections.data()[index];
+    }
+  }
+  ASSERT_NE(connection, nullptr);
+  EXPECT_NEAR(connection->face_density, 900.0, 900.0 * kTolerance);
+  const double pressure_distance = (*scene)->geometry.face_pieces->data()[face_place].pressure_distance;
+  EXPECT_NEAR(
+      connection->velocity_per_pressure,
+      kEquationStepDuration / (900.0 * pressure_distance),
+      connection->velocity_per_pressure * kTolerance
+  );
+}
+
+TEST(PressureEquationsSteps, PrivateForm_CellAtAnInactivePlace_IsInternalFault) {
+  auto scene = BuildMixedSizeScene(RunOn::kCpu, {.x = 4, .y = 4, .z = 4}, 0.0);
+  ASSERT_TRUE(scene.has_value());
+  const auto built = BuildPressureEquations((*scene)->inputs(), *(*scene)->held.buffers);
+  ASSERT_TRUE(built.has_value());
+  EquationCall call = BuildCallOfScene(**scene, *(*scene)->held.buffers, built->equation_count);
+  call.bulk_stiffness = (*scene)->arrays.bulk_stiffness.data();
+  // A place of the first cell block that is not active (the cell is split), and an equation cell that is.
+  std::uint32_t inactive_place = grid::kNoIndex;
+  std::uint32_t active_equation_place = grid::kNoIndex;
+  for (std::uint32_t place = 0; place < call.cell_place_count; ++place) {
+    const bool is_active = grid::ComputeIsActiveCellPlace(call.tables, {.value = place});
+    if (!is_active && inactive_place == grid::kNoIndex) {
+      inactive_place = place;
+    }
+    if (is_active && ComputeHasEquation(call.cells[place].content) && active_equation_place == grid::kNoIndex) {
+      active_equation_place = place;
+    }
+  }
+  ASSERT_NE(inactive_place, grid::kNoIndex);
+  ASSERT_NE(active_equation_place, grid::kNoIndex);
+  EXPECT_EQ(ComputeCellEquationAt(call, active_equation_place).error, PressureError::kNone);
+  // The snapshot says that the inactive place holds liquid, which no result of FindLiquidSurface does.
+  std::vector<CellGeometry> cells(call.cell_place_count);
+  for (std::uint32_t place = 0; place < call.cell_place_count; ++place) {
+    cells[place] = call.cells[place];
+  }
+  cells[inactive_place] = cells[active_equation_place];
+  call.cells = cells.data();
+  const CellEquationResult result = ComputeCellEquationAt(call, inactive_place);
+  EXPECT_EQ(result.error, PressureError::kInternalFault);
+  EXPECT_EQ(result.magnitude, static_cast<double>(inactive_place));
+}
+
+TEST(PressureEquationsSteps, PrivateForm_OutsidePiece_IsBadInput) {
+  auto scene = BuildMixedSizeScene(RunOn::kCpu, {.x = 4, .y = 4, .z = 4}, 0.0);
+  ASSERT_TRUE(scene.has_value());
+  const auto built = BuildPressureEquations((*scene)->inputs(), *(*scene)->held.buffers);
+  ASSERT_TRUE(built.has_value());
+  EquationCall call = BuildCallOfScene(**scene, *(*scene)->held.buffers, built->equation_count);
+  const std::uint32_t face_place =
+      ToPressureArrays(*(*scene)->held.buffers).connections.data()[0].face_piece_index.value;
+  const std::size_t face_place_count = std::size_t{call.tables.block_count} * grid::kFacePlacesPerBlock;
+  std::vector<grid::FacePieceKind> kinds(face_place_count);
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    kinds[place] = call.tables.face_piece_kinds[place];
+  }
+  kinds[face_place] = grid::FacePieceKind::kOutsidePiece;
+  call.tables.face_piece_kinds = kinds.data();
+  const PieceEnds ends = ComputePieceEnds(call, face_place);
+  EXPECT_EQ(ends.error, PressureError::kBadInput);
+  const ConnectionResult result = ComputeConnectionAt(call, face_place);
+  EXPECT_EQ(result.error, PressureError::kBadInput);
+  EXPECT_FALSE(result.is_connection);
 }
 
 TEST(PressureEquationsSteps, FailureKeys_NameThePassAndThePlace) {

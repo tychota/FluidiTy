@@ -998,8 +998,8 @@ double ComputeDistanceBelowHeight(Vec3 position, const void* context) {
   return position.z - *static_cast<const double*>(context);
 }
 
-// The height above the box floor at which the solid of the mixed-size scene lies beside the origin, in m: the distance
-// (x + z - 0.12 - h) / sqrt(2) to the plane x + z = 0.12 + h, h (m) the double behind `context`.
+// The distance, in m, from `position` to the plane x + z = 0.12 + h that bounds the solid of the mixed-size
+// scene: (x + z - 0.12 - h) / sqrt(2), negative inside the solid, h (m) the double behind `context`.
 double ComputeDistanceToSlantedSolid(Vec3 position, const void* context) {
   const double height_offset = *static_cast<const double*>(context);
   return (position.x + position.z - 0.12 - height_offset) / std::numbers::sqrt2;
