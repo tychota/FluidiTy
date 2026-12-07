@@ -8,18 +8,17 @@
 //   their processor) and chosen the order of the launches. The functions here are those launches, thin grid-stride
 //   loops over the per-item steps of pressure/solve_pieces_steps.h, one thread for each connection, equation cell, blob
 //   or cell block. A piece that writes a value of each connection (face inertia, push, the velocity after the pressure)
-//   runs one thread for each connection. A piece that sums over a cell's connections (flow imbalance, volume error,
-//   own weight, the squares of the right sides) runs one thread for each equation cell, which visits the face pieces of
-//   its cell in ascending face place and adds the terms of the connections it finds, the CPU's order, so no two threads
-//   write one value and no floating-point atomic is used. A connection joins two cells, so a thread for each
-//   connection would write both ends and race: that form is never launched. Every total goes through the blocks and
-//   the tree: one partial for each cell block (ComputeBlockPartial), then base's ComputeTreeSum through
-//   ComputeTotalOfBlocks; a blob's total is one partial for each run of the blob's equations in one cell block and a
-//   tree over them (the grouping launches of pressure/pressure_equations_gpu.h and the run partials of this half, which
-//   sum filled_volume x value straight from the input, so that no array holds the weighted values), the CPU's sums to
-//   the bit. A failing item
-//   offers its failure key to the status record of the state with an integer atomic minimum; the CPU half reads the
-//   record after each stage and, when a key is there, launches the same function again with that key in
+//   runs one thread for each connection. A piece that sums over a cell's connections (flow imbalance, volume error, own
+//   weight, the squares of the right sides) runs one thread for each equation cell, which visits the face pieces of its
+//   cell in ascending face place and adds the terms of the connections it finds, the CPU's order, so no two threads
+//   write one value and no floating-point atomic is used. A connection joins two cells, so a thread for each connection
+//   would write both ends and race: that form is never launched. Every total goes through the blocks and the tree: one
+//   partial for each cell block (ComputeBlockPartial), then base's ComputeTreeSum through ComputeTotalOfBlocks; a
+//   blob's total is one partial for each run of the blob's equations in one cell block and a tree over them (the
+//   grouping launches of pressure/pressure_equations_gpu.h and the run partials of this half, which sum filled_volume x
+//   value straight from the input, so that no array holds the weighted values), the CPU's sums to the bit. A failing
+//   item offers its failure key to the status record of the state with an integer atomic minimum; the CPU half reads
+//   the record after each stage and, when a key is there, launches the same function again with that key in
 //   SolveGpuCall::write_key, in which only the item whose key it is copies its failure to the state. The first failure
 //   is the smallest key: pass kPassSolveFacePieces (the connection's face place), then kPassSolveCells (the cell
 //   place), then kPassCheckCells, then kPassBlobMeans, the CPU half's order. This header is used only when GPU code is

@@ -8,8 +8,8 @@
 // integer atomics only: the minimum of the failure key in the status record and the minimum of the worst cell place;
 // plain stores of the flag that a cell is above its limit, which every storing thread sets to the same 1. No thread
 // reads an entry that another thread of the launch writes: a thread that replaces a value reads and writes its own
-// entry only. The default stream runs the launches in order, so every launch reads what the launches
-// before it wrote. Launches, the wait and statuses go through base/gpu_launch.cuh.
+// entry only. The default stream runs the launches in order, so every launch reads what the launches before it wrote.
+// Launches, the wait and statuses go through base/gpu_launch.cuh.
 //
 // Failures: every item loop calls ReportOffer with the item's outcome. With write_key = kNoFailureKey it offers the
 // item's key with an integer minimum; with a key set it copies the failure of the item whose key it is and that is its

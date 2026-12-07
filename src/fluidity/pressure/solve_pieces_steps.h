@@ -42,8 +42,8 @@
 //          ApplyOffsetOfBlobAt, ApplyOffsetAt, WriteOffsetOfBlobAt
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), CellEquation,
 //          CellConnection, PressureBlob, BlobClass, kNoEquation (pressure/pressure_equation_types.h),
-//          EquationArrays, FindConnectionAt, ComputeRightHandSideOfEquation, kEquationCellsPerBlock
-//          (pressure/pressure_equations_steps.h), grid::FindFacePieces (grid/touching_cells.h),
+//          EquationArrays, FindConnectionAt, ComputeRightHandSideOfEquation, kEquationCellsPerBlock,
+//          ToEquationItemFailure (pressure/pressure_equations_steps.h), grid::FindFacePieces (grid/touching_cells.h),
 //          ComputeVolumeErrorOfCell (pressure/cell_equation_math.h), PressureError (pressure/pressure_error.h),
 //          ToPressureFailureKey, kFailureKeyPassLimit (pressure/pressure_status_record.h)
 // Used by: the CPU half of the solve pieces (pressure/solve_pieces_cpu.cc), the GPU half
