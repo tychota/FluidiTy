@@ -23,7 +23,7 @@
 //          BuildOneMaterialSurfaceFromFunction, TwoLiquidSurfaces, BuildTwoLiquidSurfaces, SolidArrays,
 //          BuildSolidFromFunction, DistanceToOpenTopBox, SnapshotArrays, BuildEmptySnapshot, kEquationStepDuration,
 //          kEquationStepTry, kEquationDensity, kEquationGravity, EquationSceneArrays, BuildEquationSceneArrays,
-//          BuildTurnedBoxInertia, EquationScene, BuildHydrostaticColumn, BuildMixedSizeScene
+//          BuildTurnedBoxInertia, EquationScene, BuildHydrostaticColumn, BuildOneCellScene, BuildMixedSizeScene
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, RunOn, RunMemory, TestGrid, GridFailure, CellCoord,
 //          StaggeredGrid, DomainBox, MaterialParticlesSettings, TestParticles, ParticlesTry, ParticlesFailure,
 //          BufferSizes, PressureBuffers, PressureFailure, CellGeometry, FacePieceGeometry, CellEquation,
@@ -469,6 +469,14 @@ struct EquationScene {
 //        (others)         the failure of a builder (mapped from the grid's or the buffers'), or of FindLiquidSurface
 std::expected<std::unique_ptr<EquationScene>, PressureFailure>
 BuildHydrostaticColumn(RunOn run_on, std::int32_t layer_count);
+
+// Builds the one-cell scene: a grid of 1 x 1 x 1 cells of 1 m (cell {0, 0, 0}, low corner at {0, 0, 0}), full of
+// liquid, with no solid. All six face pieces of the cell are open over their whole area (1 m2) to the air beyond the
+// grid's edge, which is at atmosphere. Every velocity is 0 and every density is kEquationDensity.
+//
+// Example: 1 equation and 6 connections; the low x face piece joins the grid's edge (the low end) to the cell.
+// Fails: kRunOnCallFailed `run_on` is RunOn::kGpu; otherwise as BuildHydrostaticColumn.
+std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildOneCellScene(RunOn run_on);
 
 // Builds the mixed-size scene with solids, the case of the equation tests. The grid is BuildTwoLevelGrid with big cells
 // of 0.1 m, `big_cell_count` of them from {0, 0, 0}, and the big cells whose centre lies in [0.2, 0.4)^2 x [0.2, 0.4 +

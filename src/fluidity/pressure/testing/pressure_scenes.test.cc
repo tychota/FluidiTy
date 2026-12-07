@@ -829,6 +829,18 @@ TEST(BuildEmptySnapshot, StepTryZero_FailsWithBadInput) {
   EXPECT_EQ(arrays.error().error, grid::GridError::kBadInput);
 }
 
+TEST(BuildOneCellScene, TheOneCellScene_HasOneEquation) {
+  const auto scene = BuildOneCellScene(RunOn::kCpu);
+  ASSERT_TRUE(scene.has_value());
+  EXPECT_EQ((*scene)->test_grid.grid.counts().cell_blocks, 1U);
+  EXPECT_EQ((*scene)->test_grid.grid.counts().active_cells_per_size_level[0], 1U);
+  const auto equations = BuildPressureEquations((*scene)->inputs(), *(*scene)->held.buffers);
+  ASSERT_TRUE(equations.has_value());
+  EXPECT_EQ(equations->equation_count, 1U);
+  EXPECT_EQ(equations->connection_count, 6U);
+  EXPECT_EQ(BuildOneCellScene(RunOn::kGpu).error().error, PressureError::kRunOnCallFailed);
+}
+
 // clang-tidy: a test expands one branch for each EXPECT_ macro, so a loop of checks counts as complex.
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 TEST(BuildMixedSizeScene, TheMixedSizeScene_HasTheMeasuredNumbers) {

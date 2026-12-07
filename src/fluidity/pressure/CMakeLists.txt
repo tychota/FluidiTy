@@ -10,9 +10,11 @@ fluidity_add_headers(
   carried_pressure_gpu.h
   carried_pressure_steps.h
   cell_equation_math.h
+  coupled_solve_pieces.h
   distance_to_surface_gpu.h
   distance_to_surface_steps.h
   failure_mapping.h
+  flow_imbalance.h
   free_solid_guide_math.h
   geometry_clip_math.h
   geometry_snapshot.h
@@ -39,6 +41,7 @@ fluidity_add_headers(
   pressure_law.h
   pressure_memory_estimate.h
   pressure_status_record.h
+  solve_pieces_steps.h
   surface_tension.h
   viscosity_geometry.h
   volume_correction.h
@@ -62,6 +65,7 @@ target_sources(
     pressure_equations_cpu.cc
     pressure_error_message.cc
     pressure_memory_estimate.cc
+    solve_pieces_cpu.cc
     volume_correction_cpu.cc
 )
 fluidity_add_gpu_sources(
@@ -306,6 +310,20 @@ fluidity_add_test(
 fluidity_add_test(
   pressure_carried_pressure_steps_shared_gpu_compile_test
   SOURCES carried_pressure_steps.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(
+  pressure_flow_imbalance_test SOURCES flow_imbalance.test.cc LABEL cpu LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_coupled_solve_pieces_test
+  SOURCES coupled_solve_pieces.test.cc
+  LABEL cpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_solve_pieces_steps_shared_gpu_compile_test
+  SOURCES solve_pieces_steps.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
 fluidity_add_test(pressure_memory_estimate_test SOURCES pressure_memory_estimate.test.cc LABEL cpu)

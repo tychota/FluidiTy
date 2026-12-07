@@ -1120,6 +1120,34 @@ BuildHydrostaticColumn(RunOn run_on, std::int32_t layer_count) {
   return scene;
 }
 
+namespace {
+
+// The distance to the solids of the one-cell scene, in m: 1 everywhere, so no solid blocks any face piece.
+double ComputeDistanceToNoSolid(Vec3 /*position*/, const void* /*context*/) {
+  return 1.0;
+}
+
+}  // namespace
+
+std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildOneCellScene(RunOn run_on) {
+  auto built_grid = BuildBoxGrid(run_on, {.x = 0.0, .y = 0.0, .z = 0.0}, 1.0, {.x = 1, .y = 1, .z = 1});
+  if (!built_grid.has_value()) {
+    return std::unexpected(ToPressureFailure(built_grid.error()));
+  }
+  if (run_on != RunOn::kCpu) {
+    return BuildFailureOf(PressureError::kRunOnCallFailed);
+  }
+  // The liquid surface is the plane z = 2 m, above the cell: the cell is full of liquid.
+  const double surface_height = 2.0;
+  return BuildEquationScene(
+      std::move(*built_grid),
+      ComputeDistanceBelowHeight,
+      &surface_height,
+      ComputeDistanceToNoSolid,
+      nullptr
+  );
+}
+
 std::expected<std::unique_ptr<EquationScene>, PressureFailure>
 BuildMixedSizeScene(RunOn run_on, grid::CellCoord big_cell_count, double height_offset) {
   const bool is_count_valid = big_cell_count.x >= 1 && big_cell_count.y >= 1 && big_cell_count.z >= 1;

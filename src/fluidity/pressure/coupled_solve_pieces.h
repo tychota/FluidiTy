@@ -1,0 +1,151 @@
+// The pieces of the pressure solve that the joint solve of velocity and pressure reuses: given terms, volume error, own
+// weight, start pressure and the marks of what was solved.
+//
+// Purpose: expose the arithmetic of the pressure solve for a search direction as well as for the physical candidate, so
+//   the joint solve can run its own loop over the same equations.
+//
+// Idea: a solve looks at two kinds of vector. The physical candidate carries everything the scene gives: reference
+//   pressures at the air ends, jumps between liquids, the flow of moving solids, the volume added to a cell and the
+//   pressure a cell carried in. A search direction is a step of the solve; it carries only the part that is linear in
+//   the pressure and velocity of the step. GivenTerms::kIncluded and GivenTerms::kLeftOut choose between them.
+//   Example: a cell with 100 Pa, a connection to the air at a reference pressure of 20 Pa: the push of the candidate
+//   counts the 20 Pa difference, the push of a search direction counts 100 Pa.
+//
+// The rules of pressure/flow_imbalance.h hold here too: kWrongStageOrder on equations that are not current,
+// kWrongGridVersion on arrays of another grid version, unspecified outputs after a failure, CPU only for now. The forms
+// below have no blob buffer. They accept equations with no sealed gas blob only: given equations whose
+// sealed_gas_blob_count is above 0 they return kBadInput and write nothing, since the far-end pressure of a blob
+// connection is an input they lack. The terms of material faces (the flow of a material face in the volume error, its
+// weight in the own weight) come with the gas group, with the forms that carry a blob buffer.
+//
+// Words:
+//   given terms   see GivenTerms
+//   start pressure the first guess of a solve: the carried pressure in the cells that have an equation, 0 elsewhere
+// Owns:    GivenTerms (declared in pressure/solve_pieces_steps.h), ComputePressurePush (with given terms),
+//          ComputeVolumeError, ComputeOwnWeight, ComputeStartPressure, ComputeWasSolved
+// Uses:    CPU-only guard (base/cpu_only.h), GivenTerms (pressure/solve_pieces_steps.h), CellValues, FaceValues
+//          (grid/grid_values.h), PressureEquations (pressure/pressure_equations.h), PressureFailure
+//          (pressure/pressure_error.h)
+// Implementation uses: the steps of pressure/solve_pieces_steps.h, the arrays that PressureEquations::arrays points at
+// Used by: the joint solve of velocity and pressure (viscosity), the pressure solve and the tests
+// Read:    docs/method-paper/fluidity-method.typ <sec-pressure-solve>
+
+#pragma once
+
+// The guard comes first, so GPU code that includes this file stops at the guard before any library header.
+#include "fluidity/base/cpu_only.h"
+
+#include <cstdint>
+#include <expected>
+
+#include "fluidity/grid/grid_values.h"
+#include "fluidity/pressure/pressure_equations.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/solve_pieces_steps.h"
+
+namespace fluidity::pressure {
+
+// Writes the push of every face place (N s), as the form of pressure/flow_imbalance.h: step_duration x open_area x
+// (p_low - p_high + pressure_jump) at a face piece that holds a connection, 0 elsewhere. With
+// GivenTerms::kLeftOut the reference pressures and the jumps count as zero.
+//
+// Units: pressure in Pa, push in N s.
+// Example: step 0.001 s, open area 0.0025 m2, 100 Pa in the low cell, a reference pressure of 20 Pa at the high end:
+//   kIncluded 0.001 x 0.0025 x 80 = 2e-4 N s; kLeftOut 0.001 x 0.0025 x 100 = 2.5e-4 N s.
+// Requires: `pressure` and `push` are on the CPU, bound to the equations' grid version and block count; `pressure`
+//   holds a finite value in every equation cell.
+// Fails: as the form of pressure/flow_imbalance.h, with kBadInput for equations with sealed gas blobs.
+std::expected<void, PressureFailure> ComputePressurePush(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    GivenTerms given_terms,
+    grid::FaceValues<double>& push
+);
+
+// Writes the volume error of every cell place (m3/s, step 21): flow_imbalance + added_volume_rate - squeeze_allowance
+// (p - carried_pressure) in a cell that has an equation, 0 elsewhere.
+//
+// Method: with GivenTerms::kIncluded the flow imbalance is that of `velocity` through the connections plus what the
+//   build already counted: flow_imbalance_before_pressure of the cell plus, for each connection in ascending
+//   face_piece_index, open_area x (velocity - velocity_before_pressure) (the flow of a connection that changed). The
+//   solid volume rates and the face pieces that hold no connection keep their value before pressure. With
+//   GivenTerms::kLeftOut the volume error is the flow of `velocity` through the open areas only, minus
+//   squeeze_allowance x p: a search direction has no added volume rate, no carried pressure and no solid.
+// Units: pressure in Pa, velocity in m/s, volume error in m3/s.
+// Example: a cell with squeeze_allowance 2e-7 m3/(Pa s), 100 Pa, flow of `velocity` through open areas +1e-5 m3/s:
+//   kLeftOut 1e-5 - 2e-5 = -1e-5 m3/s.
+// Requires: `pressure`, `velocity` and `volume_error` are on the CPU, bound to the equations' grid version and block
+//   count; `volume_error` is not the array `pressure`; `pressure` holds a finite value in every equation cell and
+//   `velocity` at every connection.
+// Fails: kWrongStageOrder   `equations` is not the build its buffers hold
+//        kWrongGridVersion  an array is bound to another grid version or block count
+//        kRunOnCallFailed   the equations or an array are not on the CPU
+//        kBadInput          the equations hold sealed gas blobs (nothing is written); `volume_error` is the array
+//                           `pressure`; a velocity at a connection (face_piece_index) or a pressure in a cell
+//                           (cell_index) that is not finite
+//        kNotFinite         a flow or a volume error that is not finite (face_piece_index or cell_index)
+//        On failure `volume_error` holds unspecified values.
+std::expected<void, PressureFailure> ComputeVolumeError(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    const grid::FaceValues<double>& velocity,
+    GivenTerms given_terms,
+    grid::CellValues<double>& volume_error
+);
+
+// Writes the own weight of every cell place (m3/(Pa s)): squeeze_allowance plus the sum over the cell's connections of
+// flow_per_pressure x connection_scale, in ascending face_piece_index; 0 in a cell with no equation. A null scale
+// counts as 1 and gives CellEquation::own_weight, bit for bit.
+//
+// Units: connection_scale has no unit, 0 to 1 for each face piece (the joint solve passes face_inertia / velocity
+//   diagonal); it is read at the connections' face places only.
+// Example: squeeze_allowance 0, two connections of 5e-8 m3/(Pa s) with scales 1 and 0.5: 7.5e-8 m3/(Pa s).
+// Requires: `own_weight` and `connection_scale` (when given) are on the CPU, bound to the equations' grid version and
+//   block count; each scale at a connection is finite and not negative.
+// Fails: kWrongStageOrder   `equations` is not the build its buffers hold
+//        kWrongGridVersion  an array is bound to another grid version or block count
+//        kRunOnCallFailed   the equations or an array are not on the CPU
+//        kBadInput          the equations hold sealed gas blobs (nothing is written); a scale that is not finite or is
+//                           negative (face_piece_index the connection)
+//        kNotFinite         a term or an own weight that is not finite (face_piece_index or cell_index)
+//        On failure `own_weight` holds unspecified values.
+std::expected<void, PressureFailure> ComputeOwnWeight(
+    const PressureEquations& equations,
+    const grid::FaceValues<double>* connection_scale,
+    grid::CellValues<double>& own_weight
+);
+
+// Writes the starting guess of a solve (Pa): carried_pressure in every cell that has an equation, 0 elsewhere.
+//
+// Example: a cell that carried 120 Pa and a cell with no equation: 120 and 0.
+// Requires: `pressure` is on the CPU, bound to the equations' grid version and block count.
+// Fails: kWrongStageOrder   `equations` is not the build its buffers hold
+//        kWrongGridVersion  `pressure` is bound to another grid version or block count
+//        kRunOnCallFailed   the equations or `pressure` are not on the CPU
+//        kBadInput          the equations hold sealed gas blobs (nothing is written)
+//        On failure `pressure` holds unspecified values.
+std::expected<void, PressureFailure>
+ComputeStartPressure(const PressureEquations& equations, grid::CellValues<double>& pressure);
+
+// Writes what transfer reads after the solve. was_solved: 1 at each face place that holds a CellConnection (a face
+// piece with open_area > 0 touching an equation cell), else 0; cell_was_solved: 1 at each cell place that holds a
+// CellEquation, else 0; every place of every block of the equations' grid is written. The same on equations solved by
+// SolvePressure or by the joint viscous solve. Material faces and blob terms add no mark.
+//
+// Example: the one-cell grid with six open face pieces: was_solved is 1 at the 6 face places of the cell,
+// cell_was_solved
+//   1 at its cell place; every other place is 0.
+// Requires: both arrays are on the processor of the equations' grid and bound to its version (SaveGridAfterPressure and
+//   GridToParticles read them there); neither is an array of a transfer::GridSnapshot. The pieces run on the CPU for
+//   now.
+// Fails: kWrongStageOrder   `equations` is not the build its buffers hold
+//        kWrongGridVersion  an array is bound to another grid version or block count
+//        kRunOnCallFailed   the equations or an array are not on the CPU
+//        On failure both arrays hold unspecified values.
+std::expected<void, PressureFailure> ComputeWasSolved(
+    const PressureEquations& equations,
+    grid::FaceValues<std::uint8_t>& was_solved,
+    grid::CellValues<std::uint8_t>& cell_was_solved
+);
+
+}  // namespace fluidity::pressure
