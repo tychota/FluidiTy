@@ -18,6 +18,7 @@
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_ladder_steps.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/viscosity_geometry.h"
 
@@ -170,8 +171,11 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
       BuildCountedEntry("pressure: equation blob order", kCell, kIndexBytes),
       BuildGivenEntry("pressure: ladder own weights", ladder_cell_items, kDoubleBytes),
       BuildGivenEntry("pressure: ladder connection weights", ladder_connection_items, kDoubleBytes),
+      BuildGivenEntry("pressure: ladder connection ends", ladder_connection_items, kElementBytes<std::uint64_t>),
       BuildGivenEntry("pressure: ladder member lists", ladder_cell_items, kIndexBytes),
       BuildGivenEntry("pressure: ladder coarse cell of cell", ladder_cell_items, kIndexBytes),
+      BuildCountedEntry("pressure: ladder blob ends", kCell, kElementBytes<LadderBlobEnd>),
+      BuildCountedEntry("pressure: ladder terminal cells", kCell, kIndexBytes),
       BuildGivenEntry("pressure: direct-solve factors", direct_solve_values, kDoubleBytes),
       WithCopies(BuildCountedEntry("pressure: solve vectors", kCell, kDoubleBytes), kSolveVectorCount),
 

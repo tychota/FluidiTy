@@ -46,6 +46,8 @@
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations_steps.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_ladder.h"
+#include "fluidity/pressure/pressure_ladder_steps.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/viscosity_geometry.h"
 
@@ -114,11 +116,16 @@ struct PressureArrays {
   Buffer<std::uint32_t> equation_blob_destinations;  // One per cell place.
   Buffer<std::uint32_t> equation_blob_order;  // One per cell place.
 
-  // Entry group 5: the ladder, rungs 1 and up, all rungs together.
-  Buffer<double> ladder_own_weights;  // 2 * max_cells.
-  Buffer<double> ladder_connection_weights;  // 2 * max_face_pieces.
+  // Entry group 5: the ladder, rungs 1 and up, all rungs together (pressure/pressure_ladder.h, which says where each
+  // rung starts: BuiltLadder::rungs).
+  Buffer<double> ladder_own_weights;  // m3/(Pa s), 2 * max_cells: of each coarse cell, its squeeze and air-end weight.
+  Buffer<double> ladder_connection_weights;  // m3/(Pa s), 2 * max_face_pieces: of each coarse connection.
+  // 2 * max_face_pieces: the two coarse cells of each connection, packed by ToConnectionKey.
+  Buffer<std::uint64_t> ladder_connection_ends;
   Buffer<std::uint32_t> ladder_member_lists;  // 2 * max_cells.
   Buffer<std::uint32_t> ladder_coarse_cell_of_cell;  // 2 * max_cells.
+  Buffer<LadderBlobEnd> ladder_blob_ends;  // One per cell place at most: one per blob.
+  Buffer<std::uint32_t> ladder_terminal_cells;  // One per cell place at most: the cells of the blobs' terminal rungs.
 
   // Entry group 6: the solve, the blobs, the sums, the air pockets and the free solids.
   Buffer<double> direct_solve_factors;  // max_direct_solve_values, or 32 * max_cells.
@@ -147,6 +154,9 @@ struct PressureArrays {
   // The record of the equation arrays that PressureEquations::arrays points at, and the count of builds started, which
   // keeps a build number from being given twice.
   EquationArrays equation_arrays;
+  // What BuildPressureLadder left of the ladder beside its arrays: the rungs, the counts and the equations it was built
+  // for.
+  BuiltLadder built_ladder;
 };
 
 // The arrays of `buffers`. The reference is valid as long as `buffers` lives.

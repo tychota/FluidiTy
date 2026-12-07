@@ -398,10 +398,19 @@ std::expected<void, PressureFailure> BuildArrays(
     return walk.TakeBuffer("pressure: ladder connection weights", arrays.ladder_connection_weights);
   });
   then([&] {
+    return walk.TakeBuffer("pressure: ladder connection ends", arrays.ladder_connection_ends);
+  });
+  then([&] {
     return walk.TakeBuffer("pressure: ladder member lists", arrays.ladder_member_lists);
   });
   then([&] {
     return walk.TakeBuffer("pressure: ladder coarse cell of cell", arrays.ladder_coarse_cell_of_cell);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: ladder blob ends", arrays.ladder_blob_ends);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: ladder terminal cells", arrays.ladder_terminal_cells);
   });
 
   // Entries 6: the solve, the blobs, the sums, the air pockets, the free solids and the progress record.

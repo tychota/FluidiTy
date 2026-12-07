@@ -109,6 +109,18 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  ladder_on_random_grids_functional_test
+  SOURCES
+  ladder_on_random_grids.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+fluidity_add_test(
   liquid_surface_curvature_functional_test
   SOURCES
   liquid_surface_curvature.test.cc

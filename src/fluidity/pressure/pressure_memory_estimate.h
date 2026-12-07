@@ -50,9 +50,11 @@ namespace fluidity::pressure {
 //     that is a connection and, for each cell place, the blob of its equation and the equations listed by blob (4
 //     bytes each).
 //   5 the ladder, rungs 1 and up: own weights (8 bytes), member lists and the coarse cell of each cell (4 bytes),
-//     each 2 * max_cells items; connection weights (8 bytes), 2 * max_face_pieces items. A merge can leave a blob
-//     of more than 32 cells barely shrunk and small blobs pass one to one, so the count is a cap that
-//     BuildPressureLadder (a later task) checks, failing kOutOfMemory when the rungs exceed it.
+//     each 2 * max_cells items; connection weights and connection ends (8 bytes each, the ends being the two coarse
+//     cells of a connection packed in one number), 2 * max_face_pieces items each; the record of each blob (16 bytes)
+//     and the cells of the blobs' terminal rungs (4 bytes), one of each per cell place. A merge can leave a blob
+//     of more than 32 cells barely shrunk and small blobs pass one to one, so the counts are a cap that
+//     BuildPressureLadder checks, failing kOutOfMemory when the rungs exceed it.
 //   6 direct-solve factors (max_direct_solve_values doubles, default 32 * max_cells), solve vectors (8 bytes per
 //     cell place, copies 7: p, error, z, d, q, products and volume_error), blob labels, blobs, block partials
 //     (one double per cell place: it serves the grid-wide block partials and the per-group partials, one per
