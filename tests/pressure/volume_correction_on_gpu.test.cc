@@ -6,18 +6,19 @@
 // with an atomic maximum of an integer flag, and adds the run partials of the 64 bisections in the order the steps fix,
 // so the two are the same bytes unless a value is NaN or comes from the logarithm of a ratio: math::Log is the GPU's
 // own function there and may differ from the CPU's in the last bits (base/scalar_math.h). The comparison therefore
-// allows 1e-12 of the CPU's value, and 1e-18 m3/s where it is near 0; the bisections only move on the sign of a total,
+// allows 1e-12 of the array's largest magnitude, and 1e-300 m3/s more; the bisections only move on the sign of a total,
 // and a total within the rounding of 0 is the one case where a last-bit difference of a rate could change a step, which
-// moves the shift of a blob by about 1e-16 of the spread of its rates. A case in which nothing is added would match any
-// GPU half that writes nothing, so every case that succeeds must add something. The cases that say so hold a sealed
-// blob across eight cell blocks (eight runs of one blob), a blob whose cells lie in more than one thread block of the
-// launch over the cell places, and a sealed blob beside one that has an air end: a sum that did not follow the runs,
-// or a flag that was lost, gives other rates. The results of every GPU run go to WriteResultDigest, so a repeat run
-// shows that the GPU wrote the same bytes twice. A failing call must give the CPU's failure, whichever thread finds its
-// item last.
+// moves the shift of a blob by about ulp(lambda), a relative size of the shift, not of the spread of the rates. A case
+// in which nothing is added would match any GPU half that writes nothing, so every case that succeeds must add
+// something. The cases that say so hold a sealed blob across eight cell blocks (eight runs of one blob), a blob whose
+// cells lie in more than one thread block of the launch over the cell places, and a sealed blob beside one that has an
+// air end: a sum that did not follow the runs, or a flag that was lost, gives other rates. The results of every GPU run
+// go to WriteResultDigest, so a repeat run shows that the GPU wrote the same bytes twice. A failing call must give the
+// CPU's failure, whichever thread finds its item last.
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -89,11 +90,17 @@ void CheckSameResults(const std::string& where, const CallResult& cpu, const Cal
     return;
   }
   ASSERT_EQ(cpu.rates.size(), gpu.rates.size()) << where;
+  double scale = 0.0;
+  for (const double rate : cpu.rates) {
+    scale = std::max(scale, std::abs(rate));
+  }
   for (std::size_t place = 0; place < cpu.rates.size(); ++place) {
-    EXPECT_TRUE(
-        CheckWithinTolerance(cpu.rates[place], gpu.rates[place], {.absolute_floor = 1e-18, .relative_term = 1e-12})
-    ) << where
-      << ": cell place " << place;
+    EXPECT_TRUE(CheckWithinTolerance(
+        cpu.rates[place],
+        gpu.rates[place],
+        {.absolute_floor = (1e-12 * scale) + 1e-300, .relative_term = 0}
+    )) << where
+       << ": cell place " << place;
   }
 }
 

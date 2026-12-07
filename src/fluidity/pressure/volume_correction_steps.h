@@ -23,13 +23,19 @@
 //   Find...FailureIfKeyMatches function of the pass. Example: four cells of one sealed blob with raw rates 0, 0, 1 and
 //   1 (1/s), equal volumes and max_rate 10 have the shift 0.5: the rates become -0.5, -0.5, 0.5 and 0.5 and their
 //   volume-weighted sum is 0.
+//   Precision: after 64 halvings the shift is known to about max(ulp(lambda), (highest raw - lowest raw) / 2^64), so
+//   the blob balances to about that width x its filled volume, in m3/s, far below the volume error the pressure
+//   equations tolerate. Main's rebase at the volume-weighted median and its narrower bracket are not ported: the sums
+//   here are the per-group totals of design step 20, which no thread count changes, and the rebase needs a sorted
+//   weighted median that would break that order.
 //
 // Words:
 //   raw rate       the rate (ln target - ln sensed) / correction_duration of a cell, in 1/s, before the clamp
 //   sealed blob    a blob with no air end: it cannot change its volume (see Idea)
 //   air end        the end of an open face piece that has no equation and is no solid cell: an air cell, or the grid's
-//   edge run            the entries of the sorted list that hold cells of one blob in one cell block shift          the
-//   common rate (1/s) that a sealed blob takes off every raw rate of its cells
+//                  edge
+//   run            the entries of the sorted list that hold cells of one blob in one cell block
+//   shift          the common rate (1/s) that a sealed blob takes off every raw rate of its cells
 // Owns:    kPassVolumeCells, kPassVolumePieces, kPassVolumeContributions, kNoVolumeLabel, kNoSealedKey,
 //          kBisectionCount, VolumeCorrectionCall, VolumeCorrectionWork, RawRateResult, ComputeRawRateAt,
 //          ApplyRawRateAt, FindRawRateFailureIfKeyMatches, VolumePieceKind, VolumePieceLink, ComputeVolumePieceLink,
@@ -119,8 +125,8 @@ struct VolumeCorrectionWork {
   double* run_highest_rates = nullptr;  // By run: the highest raw rate of the run, 1/s.
   double* lower_shifts = nullptr;  // By label of a sealed blob: the lower end of the bracket, 1/s.
   double* upper_shifts = nullptr;  // By label of a sealed blob: the upper end of the bracket, 1/s.
-  double* middle_shifts =
-      nullptr;  // By label of a sealed blob: the middle of the bracket, 1/s; the blob's shift at the end.
+  // By label of a sealed blob: the middle of the bracket, 1/s; the blob's shift at the end.
+  double* middle_shifts = nullptr;
   double* added_volume_rate = nullptr;  // m3/s: the caller's array, which each cell adds its contribution to.
 };
 
@@ -134,8 +140,8 @@ struct RawRateResult {
 };
 
 // Computes the raw rate of the cell at `cell_place`: (ln target - ln sensed) / correction_duration, in 1/s, for a cell
-// of content kLiquid or kGas, and 0 for any other cell. Fails: kBadInput   a sensed or target ratio that is not finite
-// or not above 0, or a negative filled_volume (the
+// of content kLiquid or kGas, and 0 for any other cell.
+// Fails: kBadInput   a sensed or target ratio that is not finite or not above 0, or a negative filled_volume (the
 //                    value is the magnitude)
 //        kNotFinite  filled_volume that is not finite, or a raw rate that is not (a duration so short that the quotient
 //                    overflows)

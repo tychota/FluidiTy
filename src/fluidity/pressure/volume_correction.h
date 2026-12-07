@@ -7,16 +7,16 @@
 // Idea: a cell whose sensed volume ratio is above its target is too compressed and should lose volume, and the other
 //   way round. Each cell that holds liquid or gas gets the raw rate (ln target - ln sensed) / correction_duration, in
 //   1/s, and adds filled_volume x clamp(rate, +-max_rate) to its added volume rate, in m3/s. A sealed blob, a set of
-//   cells joined through open face pieces that touches no air cell and no edge of the grid, cannot change its volume
-//   as a whole, so its cells take one common shift lambda off their raw rates, found by 64 bisections so that the
-//   blob's rates add up to 0 (pressure/volume_correction_steps.h). The function reads the blobs from the geometry
-//   snapshot only. Free solids and squeeze are not in the snapshot, so a set of cells that a free solid pushes, or
-//   that can be squeezed, is balanced on its own like any other sealed set of cells; the pressure equations, which
-//   know them, keep what a blob can absorb out of the flow imbalance they report. The function runs on the processor
-//   of the grid and the buffers; its per-item steps are shared by both processors and its GPU half is private to the
-//   module.
-//   Example: one cell with 0.001 m3 of liquid, a sensed ratio of 1.01, a target of 1 and correction_duration 0.5 s,
-//   beside an air cell, has the raw rate -ln(1.01) / 0.5 = -0.0199 1/s and adds 0.001 x -0.0199 = -1.99e-5 m3/s.
+//   cells joined through open face pieces with no open face piece to an air cell or to the grid's edge, cannot change
+//   its volume as a whole, so its cells take one common shift lambda off their raw rates, found by 64 bisections so
+//   that the blob's rates add up to 0 (pressure/volume_correction_steps.h). The function reads the blobs from the
+//   geometry snapshot only. Free solids and squeeze are not in the snapshot, so a set of cells that a free solid
+//   pushes, or that can be squeezed, is balanced on its own like any other sealed set of cells; the pressure equations,
+//   which know them, keep what a blob can absorb out of the flow imbalance they report. The function runs on the
+//   processor of the grid and the buffers; its per-item steps are shared by both processors and its GPU half is private
+//   to the module. Example: one cell with 0.001 m3 of liquid, a sensed ratio of 1.01, a target of 1 and
+//   correction_duration 0.5 s, beside an air cell, has the raw rate -ln(1.01) / 0.5 = -0.0199 1/s and adds 0.001 x
+//   -0.0199 = -1.99e-5 m3/s.
 //
 // Words:
 //   raw rate        the rate (ln target - ln sensed) / correction_duration of a cell, before the clamp, in 1/s
@@ -71,7 +71,8 @@ struct VolumeCorrectionSettings {
 //     in ascending cell place, one running sum, then math::TreeSumOf over the blob's block partials in ascending
 //     block, so no value depends on a thread, a block or a device size. A sealed blob of one cell, or whose raw rates
 //     are all equal, shifts to a rate of 0. A cell that holds neither liquid nor gas keeps its added volume rate.
-// Units: s, 1/s, m3 for filled_volume and the ratios have no unit; m3/s for added_volume_rate.
+// Units: correction_duration in s; rates and max_rate in 1/s; filled_volume in m3; ratios have no unit;
+//   added_volume_rate in m3/s.
 // Order: both processors add each cell's term to its own entry once, so the entries do not depend on the order of the
 //   cells; the failure reported is the first of the passes in order (cell, face piece, cell again), at the lowest item.
 // Example: a box of 4 x 4 x 4 cells of 0.1 m, all liquid, every face piece open, the grid's edge pieces closed: one
