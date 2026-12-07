@@ -252,6 +252,12 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
       // equation) and of every cell of the rungs above, whose count follows the rule of the rung cells.
       BuildGivenEntry("pressure: ladder corrections", ladder_member_items, kDoubleBytes),
       BuildGivenEntry("pressure: ladder errors", ladder_member_items, kDoubleBytes),
+      // The GPU half of the ladder, on either processor: the connections of each rung listed by their high end, the
+      // start of each cell's list (one more entry than cells for each rung, at most kMaxLadderRungs rungs), and a
+      // scratch of one entry for each face place and one more, for the flags and prefix sums of the compactions.
+      BuildGivenEntry("pressure: ladder high end lists", ladder_connection_items, kIndexBytes),
+      BuildGivenEntry("pressure: ladder high end starts", ladder_cell_items + kMaxLadderRungs, kIndexBytes),
+      BuildGivenEntry("pressure: ladder scan", face_piece_count + 1, kIndexBytes),
       BuildGivenEntry("pressure: direct-solve factors", direct_solve_values, kDoubleBytes),
       WithCopies(BuildCountedEntry("pressure: solve vectors", kCell, kDoubleBytes), kSolveVectorCount),
 

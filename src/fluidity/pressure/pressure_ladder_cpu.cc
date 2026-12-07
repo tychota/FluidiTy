@@ -24,8 +24,30 @@
 #include "fluidity/pressure/pressure_ladder_steps.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
 
+#if defined(FLUIDITY_HAS_GPU)
+#include <span>
+
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/pressure/pressure_equations_gpu.h"
+#include "fluidity/pressure/pressure_ladder_gpu.h"
+#include "fluidity/pressure/pressure_status_record.h"
+#endif
+
 namespace fluidity::pressure {
 namespace {
+
+// For this file only: whether a processor can run in this build: the CPU always, the GPU only when GPU code is compiled
+// in. Buffers on the GPU exist only where the GPU could build them, so this is a guard, not a probe.
+constexpr bool kIsGpuCodeCompiled =
+#if defined(FLUIDITY_HAS_GPU)
+    true;
+#else
+    false;
+#endif
+
+constexpr bool ComputeCanRunOn(RunOn run_on) {
+  return run_on == RunOn::kCpu || kIsGpuCodeCompiled;
+}
 
 // For this file only: a failure of a kind without a place, with the number that caused it as magnitude.
 std::unexpected<PressureFailure> BuildFailure(PressureError error, double magnitude = 0) {
@@ -117,7 +139,8 @@ std::expected<void, PressureFailure> CheckInputs(
   if (equations.arrays != &arrays.equation_arrays || !ComputeAreEquationsCurrent(equations)) {
     return BuildFailure(PressureError::kWrongStageOrder, static_cast<double>(equations.build_number));
   }
-  if (buffers.run_on() != RunOn::kCpu) {
+  const RunOn run_on = buffers.run_on();
+  if (!ComputeCanRunOn(run_on)) {
     return BuildFailure(PressureError::kRunOnCallFailed);
   }
   const std::uint32_t block_count = arrays.equation_arrays.cell_block_count;
@@ -126,6 +149,9 @@ std::expected<void, PressureFailure> CheckInputs(
         && connection_scale->block_count() == block_count;
     if (!is_bound) {
       return BuildFailure(PressureError::kWrongGridVersion);
+    }
+    if (connection_scale->run_on() != run_on) {
+      return BuildFailure(PressureError::kRunOnCallFailed);
     }
   }
   const std::size_t cell_place_count = std::size_t{block_count} * grid::kCellPlacesPerBlock;
@@ -145,7 +171,12 @@ std::expected<void, PressureFailure> CheckInputs(
       && arrays.crossed_piece_order.size() >= face_place_count;
   const bool is_order_room_enough = arrays.order_buffers.has_value()
       && arrays.order_buffers->max_count() >= std::max(cell_place_count, face_place_count);
-  if (!is_cell_room_enough || !is_face_room_enough || !is_order_room_enough) {
+  // The GPU half also lists the connections of each rung by their high end and compacts with prefix sums in scratch.
+  const bool is_gpu_room_enough = run_on == RunOn::kCpu
+      || (arrays.connection_offsets.size() >= cell_place_count + 1 && arrays.ladder_scan.size() >= face_place_count + 1
+          && arrays.ladder_high_end_lists.size() >= arrays.ladder_connection_weights.size()
+          && arrays.ladder_high_end_starts.size() >= arrays.ladder_own_weights.size() + kMaxLadderRungs);
+  if (!is_cell_room_enough || !is_face_room_enough || !is_order_room_enough || !is_gpu_room_enough) {
     return BuildFailure(PressureError::kBadInput);
   }
   const std::size_t ladder_connection_room = arrays.ladder_connection_weights.size();
@@ -1173,16 +1204,21 @@ std::expected<void, PressureFailure> CheckInputsOfPass(
   if (!is_input_bound || !is_output_bound) {
     return BuildFailure(PressureError::kWrongGridVersion, static_cast<double>(block_count));
   }
-  const bool is_on_cpu = buffers.run_on() == RunOn::kCpu && volume_error.run_on() == RunOn::kCpu
-      && pressure_change.run_on() == RunOn::kCpu;
-  if (!is_on_cpu) {
+  const RunOn run_on = buffers.run_on();
+  const bool is_on_one_processor =
+      ComputeCanRunOn(run_on) && volume_error.run_on() == run_on && pressure_change.run_on() == run_on;
+  if (!is_on_one_processor) {
     return BuildFailure(PressureError::kRunOnCallFailed);
   }
   const std::size_t cell_place_count = std::size_t{block_count} * grid::kCellPlacesPerBlock;
   const bool is_scratch_enough = arrays.block_partials.size() >= cell_place_count
       && arrays.group_totals.size() >= cell_place_count && arrays.equation_blob_destinations.size() >= cell_place_count
       && arrays.blob_labels.size() >= cell_place_count && arrays.first_partial_of_group.size() >= cell_place_count + 1
-      && arrays.ladder_blob_ends.size() >= cell_place_count && arrays.ladder_terminal_cells.size() >= cell_place_count;
+      && arrays.ladder_blob_ends.size() >= cell_place_count && arrays.ladder_terminal_cells.size() >= cell_place_count
+      && (run_on == RunOn::kCpu
+          || (arrays.connection_offsets.size() >= cell_place_count + 1
+              && arrays.equation_blob_order.size() >= cell_place_count && arrays.order_buffers.has_value()
+              && arrays.order_buffers->max_count() >= cell_place_count));
   if (!is_scratch_enough) {
     return BuildFailure(PressureError::kBadInput);
   }
@@ -1198,6 +1234,1155 @@ std::expected<void, PressureFailure> CheckInputsOfPass(
   }
   return {};
 }
+
+#if defined(FLUIDITY_HAS_GPU)
+
+// ---- The GPU half: the launches of pressure/pressure_ladder_gpu.h in the order of the CPU half ----
+
+// For this file only: the failure of a GPU call that did not end as kDone. A launch asks for no memory.
+PressureFailure ToGpuFailure(RunOnCallStatus status) {
+  return ToPressureFailure(ToBufferError(status), 0);
+}
+
+// For this file only: the result of a launch as the result of a stage.
+std::expected<void, PressureFailure> CheckLaunch(RunOnCallStatus status) {
+  if (status != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(status));
+  }
+  return {};
+}
+
+// For this file only: the result of a buffer call of base (a sort, a grouping or a prefix sum) as the result of a
+// stage.
+std::expected<void, PressureFailure> CheckBufferCall(const std::expected<void, BufferError>& called) {
+  if (!called.has_value()) {
+    return BuildBufferFailure(called.error());
+  }
+  return {};
+}
+
+// For this file only: what one call on the GPU holds: the arguments of the launches and the state, the status record,
+// the failure and the counts, on the GPU, and the table of the rungs on the GPU.
+struct GpuRun {
+  LadderGpuCall call{};
+  Buffer<LadderGpuState> state;
+  Buffer<LadderRung> rung_table;
+};
+
+// For this file only: the arrays every launch reads, from the buffers and the equations.
+LadderStepArrays BuildGpuArrays(
+    const PressureEquations& equations,
+    PressureArrays& arrays,
+    const double* connection_scale,
+    const LadderRung* rungs
+) {
+  return {
+      .equations = *equations.arrays,
+      .blobs = arrays.blobs.data(),
+      .connection_scale = connection_scale,
+      .rungs = rungs,
+      .own_weights = arrays.ladder_own_weights.data(),
+      .connection_weights = arrays.ladder_connection_weights.data(),
+      .connection_ends = arrays.ladder_connection_ends.data(),
+      .member_lists = arrays.ladder_member_lists.data(),
+      .coarse_cell_of_cell = arrays.ladder_coarse_cell_of_cell.data(),
+      .blob_ends = arrays.ladder_blob_ends.data(),
+      .terminal_cells = arrays.ladder_terminal_cells.data(),
+      .high_end_lists = arrays.ladder_high_end_lists.data(),
+      .high_end_starts = arrays.ladder_high_end_starts.data(),
+      .direct_solve_factors = arrays.direct_solve_factors.data(),
+  };
+}
+
+// For this file only: the call, its state (reset) and the table of the rungs (zeros, until WriteRungTable).
+std::expected<GpuRun, PressureFailure>
+BuildGpuRun(const PressureEquations& equations, PressureArrays& arrays, const double* connection_scale) {
+  std::expected<Buffer<LadderGpuState>, BufferError> state = BuildBuffer<LadderGpuState>(RunOn::kGpu, 1);
+  if (!state.has_value()) {
+    return std::unexpected(ToPressureFailure(state.error(), kLadderGpuStateBytes));
+  }
+  std::expected<Buffer<LadderRung>, BufferError> rung_table = BuildBuffer<LadderRung>(RunOn::kGpu, kMaxLadderRungs);
+  if (!rung_table.has_value()) {
+    return std::unexpected(ToPressureFailure(rung_table.error(), kMaxLadderRungs * sizeof(LadderRung)));
+  }
+  GpuRun run = {.state = std::move(*state), .rung_table = std::move(*rung_table)};
+  run.call.arrays = BuildGpuArrays(equations, arrays, connection_scale, run.rung_table.data());
+  if (const std::expected<void, PressureFailure> started = CheckLaunch(ResetLadderStateOnGpu(run.state.data()));
+      !started.has_value()) {
+    return std::unexpected(started.error());
+  }
+  return run;
+}
+
+// For this file only: copies the rung table of the ladder to the GPU, for the launches that read it.
+std::expected<void, PressureFailure> WriteRungTable(GpuRun& run, const BuiltLadder& ladder) {
+  const std::expected<void, BufferError> written =
+      WriteBuffer<LadderRung>(std::span<const LadderRung>(ladder.rungs.data(), kMaxLadderRungs), run.rung_table);
+  if (!written.has_value()) {
+    return std::unexpected(ToPressureFailure(written.error(), kMaxLadderRungs * sizeof(LadderRung)));
+  }
+  return {};
+}
+
+// For this file only: reads the state of the call from the GPU. The copy waits for the GPU, so it also reports an error
+// of the work before it.
+std::expected<LadderGpuState, PressureFailure> ReadGpuState(const Buffer<LadderGpuState>& state) {
+  LadderGpuState on_cpu;
+  const std::expected<void, BufferError> read = ReadBuffer<LadderGpuState>(state, std::span(&on_cpu, 1));
+  if (!read.has_value()) {
+    return std::unexpected(ToPressureFailure(read.error(), kLadderGpuStateBytes));
+  }
+  return on_cpu;
+}
+
+// For this file only: reads entry `place` of a buffer of words on the GPU.
+std::expected<std::uint32_t, PressureFailure> ReadWord(const Buffer<std::uint32_t>& words, std::size_t place) {
+  std::uint32_t word = 0;
+  const std::expected<void, BufferError> read = ReadBuffer<std::uint32_t>(words, place, std::span(&word, 1));
+  if (!read.has_value()) {
+    return std::unexpected(ToPressureFailure(read.error(), sizeof(std::uint32_t)));
+  }
+  return word;
+}
+
+// For this file only: one stage whose items offer failure keys: `launch(call, state)` runs; when the status record
+// holds a key, the same launch runs again with that key in the call, and the item that holds it writes its failure to
+// the state, which is the failure of the stage. The smallest key is the CPU half's first failure of the stage.
+template <typename Launch>
+std::expected<void, PressureFailure> ApplyStageOnGpu(GpuRun& run, Launch launch) {
+  if (const std::expected<void, PressureFailure> started = CheckLaunch(ResetLadderStatusOnGpu(run.state.data()));
+      !started.has_value()) {
+    return started;
+  }
+  run.call.write_key = kNoFailureKey;
+  if (const std::expected<void, PressureFailure> offered = CheckLaunch(launch(run.call, run.state.data()));
+      !offered.has_value()) {
+    return offered;
+  }
+  const std::expected<LadderGpuState, PressureFailure> offers = ReadGpuState(run.state);
+  if (!offers.has_value()) {
+    return std::unexpected(offers.error());
+  }
+  const std::uint64_t failure_key = offers->status.failure_key;
+  if (failure_key == kNoFailureKey) {
+    return {};
+  }
+  if (failure_key == kInternalFaultFailureKey) {
+    return BuildFailure(PressureError::kInternalFault);
+  }
+  run.call.write_key = failure_key;
+  const std::expected<void, PressureFailure> written_launch = CheckLaunch(launch(run.call, run.state.data()));
+  run.call.write_key = kNoFailureKey;
+  if (!written_launch.has_value()) {
+    return written_launch;
+  }
+  const std::expected<LadderGpuState, PressureFailure> written = ReadGpuState(run.state);
+  if (!written.has_value()) {
+    return std::unexpected(written.error());
+  }
+  return std::unexpected(written->failure);
+}
+
+// For this file only: lists the equations by blob (a stable grouping by blob, as the equations' build does): the blob
+// of each equation in equation_blob_destinations, the equations listed by blob in equation_blob_order, and
+// first_partial_of_group[blob] the first position of each blob. Returns the work record the totals of the blobs use,
+// with `values` its values and block_partials its partials and group_totals its totals.
+std::expected<EquationGpuWork, PressureFailure> ListEquationsByBlobOnGpu(
+    const PressureEquations& equations,
+    PressureArrays& arrays,
+    OrderBuffers& order_buffers,
+    std::uint32_t blob_count
+) {
+  const EquationGpuWork work = {
+      .cell_equations = arrays.cell_equations.data(),
+      .run_index = arrays.connection_offsets.data(),
+      .blob_destinations = arrays.equation_blob_destinations.data(),
+      .blob_order = arrays.equation_blob_order.data(),
+      .first_of_group = arrays.first_partial_of_group.data(),
+      .blobs = arrays.blobs.data(),
+      .values = nullptr,
+      .run_partials = arrays.block_partials.data(),
+      .totals = arrays.group_totals.data(),
+  };
+  if (const std::expected<void, PressureFailure> keyed =
+          CheckLaunch(WriteBlobDestinationsOnGpu(work, equations.equation_count));
+      !keyed.has_value()) {
+    return std::unexpected(keyed.error());
+  }
+  if (const std::expected<void, PressureFailure> grouped = CheckBufferCall(BuildGroupsByDestination(
+          arrays.equation_blob_destinations,
+          equations.equation_count,
+          blob_count,
+          arrays.first_partial_of_group,
+          arrays.equation_blob_order,
+          order_buffers
+      ));
+      !grouped.has_value()) {
+    return std::unexpected(grouped.error());
+  }
+  return work;
+}
+
+// For this file only: everything one build on the GPU reads and writes, so the stages take one argument.
+struct GpuLadderBuild {
+  const PressureEquations* equations = nullptr;
+  PressureArrays* arrays = nullptr;
+  GpuRun* run = nullptr;
+  OrderBuffers* order_buffers = nullptr;  // The buffers' own, checked present by the caller.
+  const double* connection_scale = nullptr;  // By face place, on the GPU, or null for 1.
+  std::uint32_t equation_count = 0;
+  std::uint32_t connection_count = 0;
+  std::uint32_t blob_count = 0;
+  std::uint32_t block_count = 0;
+  // The weights of the connections of rung 0 in the tail of ladder_connection_weights (free while rung 1 is built), and
+  // the own weight of each equation in group_totals.
+  double* weights_zero = nullptr;
+  double* own_weights_zero = nullptr;
+  // The blob of each cell of the rung just built, and the room for the blob of each cell of the next one.
+  Buffer<std::uint32_t>* blob_of_cell = nullptr;
+  Buffer<std::uint32_t>* blob_of_next_cell = nullptr;
+  std::uint32_t next_first_cell = 0;
+  std::uint32_t next_first_connection = 0;
+  std::uint32_t next_first_member = 0;
+  std::uint32_t terminal_cell_count = 0;
+};
+
+// For this file only: the prefix sum of the first `count` words of ladder_scan, in place.
+std::expected<void, PressureFailure> ComputeScanOnGpu(const GpuLadderBuild& build, std::size_t count) {
+  PressureArrays& arrays = *build.arrays;
+  return CheckBufferCall(
+      ComputeExclusivePrefixSum(arrays.ladder_scan, count, arrays.ladder_scan, *build.order_buffers)
+  );
+}
+
+// For this file only: build stage 5 on the GPU. Numbers the coarse cells of rung 1 per cell block, as BuildRungOneCells
+// does: the merge size level, the counts of the blocks, their prefix sum, the numbering.
+std::expected<void, PressureFailure> BuildRungOneCellsOnGpu(GpuLadderBuild& build) {
+  PressureArrays& arrays = *build.arrays;
+  GpuRun& run = *build.run;
+  BuiltLadder& ladder = arrays.built_ladder;
+  if (const std::expected<void, PressureFailure> reset = CheckLaunch(ResetLadderStateOnGpu(run.state.data()));
+      !reset.has_value()) {
+    return reset;
+  }
+  LadderRungOneCall call = {
+      .tables = arrays.equation_arrays.tables,
+      .cell_equations = arrays.cell_equations.data(),
+      .first_equation_of_block = arrays.first_equation_of_block.data(),
+      .block_count = build.block_count,
+      .equation_count = build.equation_count,
+      .blob_cell_count = arrays.curvature_cell_order.data(),
+      .merge_size_level = kNoMergeSizeLevel,
+  };
+  if (const std::expected<void, PressureFailure> found = CheckLaunch(FindMergeSizeLevelOnGpu(call, run.state.data()));
+      !found.has_value()) {
+    return found;
+  }
+  const std::expected<LadderGpuState, PressureFailure> state = ReadGpuState(run.state);
+  if (!state.has_value()) {
+    return std::unexpected(state.error());
+  }
+  call.merge_size_level = state->merge_size_level;
+  if (const std::expected<void, PressureFailure> counted =
+          CheckLaunch(WriteCoarseCountsOfBlocksOnGpu(call, arrays.connection_flags.data()));
+      !counted.has_value()) {
+    return counted;
+  }
+  if (const std::expected<void, PressureFailure> summed = CheckBufferCall(ComputeExclusivePrefixSum(
+          arrays.connection_flags,
+          build.block_count,
+          arrays.crossed_piece_destinations,
+          *build.order_buffers
+      ));
+      !summed.has_value()) {
+    return summed;
+  }
+  const std::expected<std::uint32_t, PressureFailure> cell_count =
+      ReadWord(arrays.crossed_piece_destinations, build.block_count);
+  if (!cell_count.has_value()) {
+    return std::unexpected(cell_count.error());
+  }
+  if (*cell_count > arrays.ladder_own_weights.size()) {
+    return BuildNoRoomFailure(*cell_count, arrays.ladder_own_weights.size(), sizeof(double));
+  }
+  const LadderRungOneOutputs outputs = {
+      .coarse_cell_of_equation = arrays.ladder_coarse_cell_of_cell.data(),
+      .coarse_ids = arrays.air_pocket_order.data(),
+      .coarse_blobs = arrays.blob_labels.data(),
+  };
+  if (const std::expected<void, PressureFailure> numbered =
+          CheckLaunch(ApplyCoarseCellsOfBlocksOnGpu(call, arrays.crossed_piece_destinations.data(), outputs));
+      !numbered.has_value()) {
+    return numbered;
+  }
+  build.blob_of_cell = &arrays.blob_labels;
+  build.blob_of_next_cell = &arrays.equation_blob_destinations;
+  ladder.rungs[1] = {
+      .first_cell = 0,
+      .cell_count = *cell_count,
+      .first_connection = 0,
+      .connection_count = 0,
+      .first_member = 0,
+      .lower_cell_count = build.equation_count,
+      .member_count = build.equation_count,
+  };
+  build.next_first_member = build.equation_count;
+  return {};
+}
+
+// For this file only: build stage 9 on the GPU. Numbers the coarse cells of rung `rung` (2 and up) from the cells of
+// the rung below, as BuildNextRungCells does, with the sorts, the prefix sums and the launches. Returns false, and
+// writes nothing, when no cell continues.
+std::expected<bool, PressureFailure> BuildNextRungCellsOnGpu(GpuLadderBuild& build, std::uint32_t rung) {
+  PressureArrays& arrays = *build.arrays;
+  GpuRun& run = *build.run;
+  BuiltLadder& ladder = arrays.built_ladder;
+  const std::uint32_t lower_cell_count = ladder.rungs[rung - 1].cell_count;
+  const std::uint32_t* blob_of_lower = build.blob_of_cell->data();
+  if (const std::expected<void, PressureFailure> flagged =
+          CheckLaunch(WriteContinuingFlagsOnGpu(run.call, blob_of_lower, lower_cell_count, arrays.ladder_scan.data()));
+      !flagged.has_value()) {
+    return std::unexpected(flagged.error());
+  }
+  if (const std::expected<void, PressureFailure> summed = ComputeScanOnGpu(build, lower_cell_count);
+      !summed.has_value()) {
+    return std::unexpected(summed.error());
+  }
+  const std::expected<std::uint32_t, PressureFailure> member_count = ReadWord(arrays.ladder_scan, lower_cell_count);
+  if (!member_count.has_value()) {
+    return std::unexpected(member_count.error());
+  }
+  if (*member_count == 0) {
+    return false;
+  }
+  const std::uint32_t first_member = build.next_first_member;
+  if (std::uint64_t{first_member} + lower_cell_count > arrays.ladder_coarse_cell_of_cell.size()) {
+    return BuildNoRoomFailure(
+        std::uint64_t{first_member} + lower_cell_count,
+        arrays.ladder_coarse_cell_of_cell.size(),
+        sizeof(std::uint32_t)
+    );
+  }
+  std::uint32_t* continuing_cells = arrays.equation_blob_order.data();
+  if (const std::expected<void, PressureFailure> listed =
+          CheckLaunch(WriteContinuingCellsOnGpu(arrays.ladder_scan.data(), lower_cell_count, continuing_cells));
+      !listed.has_value()) {
+    return std::unexpected(listed.error());
+  }
+  const std::uint64_t* ids = arrays.air_pocket_order.data();
+  if (const std::expected<void, PressureFailure> set = CheckLaunch(SetMergeSizeLevelOnGpu(run.state.data(), 0));
+      !set.has_value()) {
+    return std::unexpected(set.error());
+  }
+  if (const std::expected<void, PressureFailure> found =
+          CheckLaunch(FindMergeSizeLevelOfRungOnGpu(ids, continuing_cells, *member_count, run.state.data()));
+      !found.has_value()) {
+    return std::unexpected(found.error());
+  }
+  const std::expected<LadderGpuState, PressureFailure> state = ReadGpuState(run.state);
+  if (!state.has_value()) {
+    return std::unexpected(state.error());
+  }
+  std::uint64_t* merged_ids = arrays.connection_pairs.data();
+  std::uint64_t* blob_keys = arrays.air_pocket_keys.data();
+  if (const std::expected<void, PressureFailure> keyed = CheckLaunch(WriteMergedKeysOnGpu(
+          ids,
+          continuing_cells,
+          blob_of_lower,
+          *member_count,
+          state->merge_size_level,
+          merged_ids,
+          blob_keys
+      ));
+      !keyed.has_value()) {
+    return std::unexpected(keyed.error());
+  }
+  if (const std::expected<void, PressureFailure> first_ordered = CheckBufferCall(BuildStableOrder(
+          arrays.connection_pairs,
+          *member_count,
+          nullptr,
+          arrays.curvature_cell_destinations,
+          *build.order_buffers
+      ));
+      !first_ordered.has_value()) {
+    return std::unexpected(first_ordered.error());
+  }
+  if (const std::expected<void, PressureFailure> second_ordered = CheckBufferCall(BuildStableOrder(
+          arrays.air_pocket_keys,
+          *member_count,
+          &arrays.curvature_cell_destinations,
+          arrays.curvature_cell_order,
+          *build.order_buffers
+      ));
+      !second_ordered.has_value()) {
+    return std::unexpected(second_ordered.error());
+  }
+  const std::uint32_t* sorted_members = arrays.curvature_cell_order.data();
+  if (const std::expected<void, PressureFailure> flagged = CheckLaunch(
+          WriteNewCellFlagsOnGpu(merged_ids, blob_keys, sorted_members, *member_count, arrays.ladder_scan.data())
+      );
+      !flagged.has_value()) {
+    return std::unexpected(flagged.error());
+  }
+  if (const std::expected<void, PressureFailure> summed = ComputeScanOnGpu(build, *member_count); !summed.has_value()) {
+    return std::unexpected(summed.error());
+  }
+  const std::expected<std::uint32_t, PressureFailure> cell_count = ReadWord(arrays.ladder_scan, *member_count);
+  if (!cell_count.has_value()) {
+    return std::unexpected(cell_count.error());
+  }
+  if (std::uint64_t{build.next_first_cell} + *cell_count > arrays.ladder_own_weights.size()) {
+    return BuildNoRoomFailure(
+        std::uint64_t{build.next_first_cell} + *cell_count,
+        arrays.ladder_own_weights.size(),
+        sizeof(double)
+    );
+  }
+  std::uint32_t* coarse_of_lower = arrays.ladder_coarse_cell_of_cell.data() + first_member;
+  if (const std::expected<void, PressureFailure> filled =
+          CheckLaunch(FillWordsOnGpu(coarse_of_lower, lower_cell_count, kNoCoarseCell));
+      !filled.has_value()) {
+    return std::unexpected(filled.error());
+  }
+  if (const std::expected<void, PressureFailure> numbered = CheckLaunch(ApplyNextRungCellsOnGpu(
+          merged_ids,
+          blob_keys,
+          sorted_members,
+          continuing_cells,
+          arrays.ladder_scan.data(),
+          *member_count,
+          coarse_of_lower,
+          arrays.air_pocket_order.data(),
+          build.blob_of_next_cell->data()
+      ));
+      !numbered.has_value()) {
+    return std::unexpected(numbered.error());
+  }
+  ladder.rungs[rung] = {
+      .first_cell = build.next_first_cell,
+      .cell_count = *cell_count,
+      .first_connection = build.next_first_connection,
+      .connection_count = 0,
+      .first_member = first_member,
+      .lower_cell_count = lower_cell_count,
+      .member_count = *member_count,
+  };
+  std::swap(build.blob_of_cell, build.blob_of_next_cell);
+  return true;
+}
+
+// For this file only: build stage 6 on the GPU. Lists the members of each coarse cell of rung `rung`, grouped by coarse
+// cell, and writes the own weight of each coarse cell as the sum of its members' (one thread for each coarse cell).
+std::expected<void, PressureFailure> ApplyMembersAndOwnWeightsOnGpu(GpuLadderBuild& build, std::uint32_t rung) {
+  PressureArrays& arrays = *build.arrays;
+  GpuRun& run = *build.run;
+  const BuiltLadder& ladder = arrays.built_ladder;
+  const LadderRung& this_rung = ladder.rungs[rung];
+  const std::uint32_t* coarse_of_lower = arrays.ladder_coarse_cell_of_cell.data() + this_rung.first_member;
+  const bool has_ended_cells = this_rung.member_count < this_rung.lower_cell_count;
+  const std::uint32_t group_count = this_rung.cell_count + (has_ended_cells ? 1U : 0U);
+  if (const std::expected<void, PressureFailure> keyed = CheckLaunch(WriteMemberDestinationsOnGpu(
+          coarse_of_lower,
+          this_rung.lower_cell_count,
+          this_rung.cell_count,
+          arrays.crossed_piece_destinations.data()
+      ));
+      !keyed.has_value()) {
+    return keyed;
+  }
+  if (const std::expected<void, PressureFailure> grouped = CheckBufferCall(BuildGroupsByDestination(
+          arrays.crossed_piece_destinations,
+          this_rung.lower_cell_count,
+          group_count,
+          arrays.first_partial_of_group,
+          arrays.crossed_piece_order,
+          *build.order_buffers
+      ));
+      !grouped.has_value()) {
+    return grouped;
+  }
+  std::uint32_t* member_list = arrays.ladder_member_lists.data() + this_rung.first_member;
+  if (const std::expected<void, PressureFailure> copied =
+          CheckLaunch(CopyWordsOnGpu(arrays.crossed_piece_order.data(), this_rung.member_count, member_list));
+      !copied.has_value()) {
+    return copied;
+  }
+  const double* own_weights_below =
+      rung == 1 ? build.own_weights_zero : arrays.ladder_own_weights.data() + ladder.rungs[rung - 1].first_cell;
+  return ApplyStageOnGpu(run, [&](const LadderGpuCall& call, LadderGpuState* state) {
+    return ApplyCoarseOwnWeightsOnGpu(
+        call,
+        member_list,
+        arrays.first_partial_of_group.data(),
+        own_weights_below,
+        build.blob_of_cell->data(),
+        this_rung.first_cell,
+        this_rung.cell_count,
+        state
+    );
+  });
+}
+
+// For this file only: build stage 7 on the GPU. Writes the connections of rung `rung`: the key of each lower
+// connection, a stable order by key, the groups of equal keys, and one thread for each group that sums its lower
+// connections in that order. Then lists the connections of the rung by their high end for the gathers of a cell.
+// NOLINTBEGIN(readability-function-cognitive-complexity): a chain of launches, each checked; one function for each
+// would pass the same dozen arrays.
+std::expected<void, PressureFailure> ApplyCoarseConnectionsOfRungOnGpu(GpuLadderBuild& build, std::uint32_t rung) {
+  PressureArrays& arrays = *build.arrays;
+  GpuRun& run = *build.run;
+  BuiltLadder& ladder = arrays.built_ladder;
+  LadderRung& this_rung = ladder.rungs[rung];
+  const bool is_lower_rung_zero = rung == 1;
+  const std::uint32_t lower_connection_count =
+      is_lower_rung_zero ? build.connection_count : ladder.rungs[rung - 1].connection_count;
+  const std::uint32_t lower_first_connection = is_lower_rung_zero ? 0 : ladder.rungs[rung - 1].first_connection;
+  const std::uint32_t* coarse_of_lower = arrays.ladder_coarse_cell_of_cell.data() + this_rung.first_member;
+  const std::uint64_t* lower_ends = arrays.ladder_connection_ends.data() + lower_first_connection;
+  const double* weights_below =
+      is_lower_rung_zero ? build.weights_zero : arrays.ladder_connection_weights.data() + lower_first_connection;
+  std::uint32_t group_count = 0;
+  std::uint32_t kept_count = 0;
+  if (lower_connection_count > 0) {
+    if (const std::expected<void, PressureFailure> keyed = CheckLaunch(WriteCoarseConnectionKeysOnGpu(
+            run.call,
+            is_lower_rung_zero ? LowerRung::kRungZero : LowerRung::kAboveRungZero,
+            lower_ends,
+            coarse_of_lower,
+            lower_connection_count,
+            arrays.connection_pairs.data()
+        ));
+        !keyed.has_value()) {
+      return keyed;
+    }
+    if (const std::expected<void, PressureFailure> ordered = CheckBufferCall(BuildStableOrder(
+            arrays.connection_pairs,
+            lower_connection_count,
+            nullptr,
+            arrays.crossed_piece_order,
+            *build.order_buffers
+        ));
+        !ordered.has_value()) {
+      return ordered;
+    }
+    if (const std::expected<void, PressureFailure> reset = CheckLaunch(ResetLadderStateOnGpu(run.state.data()));
+        !reset.has_value()) {
+      return reset;
+    }
+    if (const std::expected<void, PressureFailure> found = CheckLaunch(FindKeptCountOnGpu(
+            arrays.connection_pairs.data(),
+            arrays.crossed_piece_order.data(),
+            lower_connection_count,
+            run.state.data()
+        ));
+        !found.has_value()) {
+      return found;
+    }
+    const std::expected<LadderGpuState, PressureFailure> state = ReadGpuState(run.state);
+    if (!state.has_value()) {
+      return std::unexpected(state.error());
+    }
+    kept_count = state->kept_count;
+  }
+  if (kept_count > 0) {
+    if (const std::expected<void, PressureFailure> flagged = CheckLaunch(WriteGroupHeadFlagsOnGpu(
+            arrays.connection_pairs.data(),
+            arrays.crossed_piece_order.data(),
+            kept_count,
+            lower_connection_count,
+            arrays.ladder_scan.data()
+        ));
+        !flagged.has_value()) {
+      return flagged;
+    }
+    if (const std::expected<void, PressureFailure> summed = ComputeScanOnGpu(build, lower_connection_count);
+        !summed.has_value()) {
+      return summed;
+    }
+    const std::expected<std::uint32_t, PressureFailure> groups = ReadWord(arrays.ladder_scan, lower_connection_count);
+    if (!groups.has_value()) {
+      return std::unexpected(groups.error());
+    }
+    group_count = *groups;
+    const std::size_t room = arrays.ladder_connection_weights.size() - this_rung.first_connection;
+    if (group_count > room) {
+      return BuildNoRoomFailure(
+          arrays.ladder_connection_weights.size() + 1,
+          arrays.ladder_connection_weights.size(),
+          sizeof(double)
+      );
+    }
+    if (const std::expected<void, PressureFailure> started = CheckLaunch(WriteGroupStartsOnGpu(
+            arrays.ladder_scan.data(),
+            lower_connection_count,
+            arrays.crossed_piece_destinations.data()
+        ));
+        !started.has_value()) {
+      return started;
+    }
+    if (const std::expected<void, PressureFailure> summed = ApplyStageOnGpu(
+            run,
+            [&](const LadderGpuCall& call, LadderGpuState* state) {
+              return ApplyCoarseConnectionsOnGpu(
+                  call,
+                  weights_below,
+                  arrays.crossed_piece_order.data(),
+                  arrays.connection_pairs.data(),
+                  build.blob_of_cell->data(),
+                  arrays.crossed_piece_destinations.data(),
+                  group_count,
+                  kept_count,
+                  this_rung.first_connection,
+                  state
+              );
+            }
+        );
+        !summed.has_value()) {
+      return summed;
+    }
+  }
+  this_rung.connection_count = group_count;
+  build.next_first_connection = this_rung.first_connection + group_count;
+  // The connections of each cell where it is the high end, listed ascending, and where each cell's list starts.
+  std::uint32_t* starts = arrays.ladder_high_end_starts.data() + ToHighEndStartOffset(rung, this_rung.first_cell);
+  if (group_count == 0) {
+    return CheckLaunch(FillWordsOnGpu(starts, std::uint64_t{this_rung.cell_count} + 1, 0));
+  }
+  if (const std::expected<void, PressureFailure> keyed = CheckLaunch(WriteHighEndDestinationsOnGpu(
+          run.call,
+          this_rung.first_connection,
+          group_count,
+          arrays.crossed_piece_destinations.data()
+      ));
+      !keyed.has_value()) {
+    return keyed;
+  }
+  if (const std::expected<void, PressureFailure> grouped = CheckBufferCall(BuildGroupsByDestination(
+          arrays.crossed_piece_destinations,
+          group_count,
+          this_rung.cell_count,
+          arrays.first_partial_of_group,
+          arrays.crossed_piece_order,
+          *build.order_buffers
+      ));
+      !grouped.has_value()) {
+    return grouped;
+  }
+  if (const std::expected<void, PressureFailure> listed = CheckLaunch(CopyWordsOnGpu(
+          arrays.crossed_piece_order.data(),
+          group_count,
+          arrays.ladder_high_end_lists.data() + this_rung.first_connection
+      ));
+      !listed.has_value()) {
+    return listed;
+  }
+  return CheckLaunch(
+      CopyWordsOnGpu(arrays.first_partial_of_group.data(), std::uint64_t{this_rung.cell_count} + 1, starts)
+  );
+}
+// NOLINTEND(readability-function-cognitive-complexity)
+
+// For this file only: build stage 8 on the GPU. Finds the blobs that have at most kMaxDirectSolveCells cells on rung
+// `rung` and lists their cells: the cells of the rung grouped by blob (ascending cell in each blob), then one thread
+// for each blob that ends.
+std::expected<void, PressureFailure> ApplyTerminalBlobsOfRungOnGpu(GpuLadderBuild& build, std::uint32_t rung) {
+  PressureArrays& arrays = *build.arrays;
+  const GpuRun& run = *build.run;
+  const LadderRung& this_rung = arrays.built_ladder.rungs[rung];
+  if (const std::expected<void, PressureFailure> grouped = CheckBufferCall(BuildGroupsByDestination(
+          *build.blob_of_cell,
+          this_rung.cell_count,
+          build.blob_count,
+          arrays.first_partial_of_group,
+          arrays.crossed_piece_order,
+          *build.order_buffers
+      ));
+      !grouped.has_value()) {
+    return grouped;
+  }
+  if (const std::expected<void, PressureFailure> counted = CheckLaunch(
+          WriteTerminalCountsOnGpu(arrays.first_partial_of_group.data(), build.blob_count, arrays.ladder_scan.data())
+      );
+      !counted.has_value()) {
+    return counted;
+  }
+  if (const std::expected<void, PressureFailure> summed = ComputeScanOnGpu(build, build.blob_count);
+      !summed.has_value()) {
+    return summed;
+  }
+  const std::expected<std::uint32_t, PressureFailure> listed = ReadWord(arrays.ladder_scan, build.blob_count);
+  if (!listed.has_value()) {
+    return std::unexpected(listed.error());
+  }
+  const std::uint64_t listed_count = std::uint64_t{build.terminal_cell_count} + *listed;
+  if (listed_count > arrays.ladder_terminal_cells.size()) {
+    return BuildNoRoomFailure(listed_count, arrays.ladder_terminal_cells.size(), sizeof(std::uint32_t));
+  }
+  if (const std::expected<void, PressureFailure> ended = CheckLaunch(ApplyTerminalBlobsOnGpu(
+          run.call,
+          arrays.first_partial_of_group.data(),
+          arrays.crossed_piece_order.data(),
+          arrays.ladder_scan.data(),
+          build.blob_count,
+          rung,
+          build.terminal_cell_count
+      ));
+      !ended.has_value()) {
+    return ended;
+  }
+  build.terminal_cell_count = static_cast<std::uint32_t>(listed_count);
+  return {};
+}
+
+// For this file only: the stages that finish one rung once its cells are numbered, on the GPU.
+std::expected<void, PressureFailure> FinishRungOnGpu(GpuLadderBuild& build, std::uint32_t rung) {
+  PressureArrays& arrays = *build.arrays;
+  const LadderRung& this_rung = arrays.built_ladder.rungs[rung];
+  if (const std::expected<void, PressureFailure> done = ApplyMembersAndOwnWeightsOnGpu(build, rung);
+      !done.has_value()) {
+    return done;
+  }
+  build.next_first_cell = this_rung.first_cell + this_rung.cell_count;
+  build.next_first_member = this_rung.first_member + this_rung.lower_cell_count;
+  if (const std::expected<void, PressureFailure> done = ApplyCoarseConnectionsOfRungOnGpu(build, rung);
+      !done.has_value()) {
+    return done;
+  }
+  return ApplyTerminalBlobsOfRungOnGpu(build, rung);
+}
+
+// For this file only: build stage 10 on the GPU. Gives out the direct-solve room in ascending blob index, with prefix
+// sums of the values of each factor, then one thread for each blob builds and factors its matrix.
+std::expected<void, PressureFailure> BuildDirectSolvesOnGpu(const GpuLadderBuild& build) {
+  PressureArrays& arrays = *build.arrays;
+  GpuRun& run = *build.run;
+  BuiltLadder& ladder = arrays.built_ladder;
+  const auto room = static_cast<std::uint32_t>(std::min<std::size_t>(arrays.direct_solve_factors.size(), 0xFFFFFFFFU));
+  if (const std::expected<void, PressureFailure> counted =
+          CheckLaunch(WriteFactorValueCountsOnGpu(run.call, build.blob_count, arrays.ladder_scan.data()));
+      !counted.has_value()) {
+    return counted;
+  }
+  if (const std::expected<void, PressureFailure> summed = CheckBufferCall(ComputeExclusivePrefixSum(
+          arrays.ladder_scan,
+          build.blob_count,
+          arrays.connection_offsets,
+          *build.order_buffers
+      ));
+      !summed.has_value()) {
+    return summed;
+  }
+  if (const std::expected<void, PressureFailure> reset = CheckLaunch(ResetLadderStateOnGpu(run.state.data()));
+      !reset.has_value()) {
+    return reset;
+  }
+  if (const std::expected<void, PressureFailure> fitted = CheckLaunch(ApplyFactorRoomOnGpu(
+          run.call,
+          arrays.ladder_scan.data(),
+          arrays.connection_offsets.data(),
+          room,
+          build.blob_count,
+          arrays.first_partial_of_group.data(),
+          run.state.data()
+      ));
+      !fitted.has_value()) {
+    return fitted;
+  }
+  const std::expected<LadderGpuState, PressureFailure> state = ReadGpuState(run.state);
+  if (!state.has_value()) {
+    return std::unexpected(state.error());
+  }
+  if (const std::expected<void, PressureFailure> summed = CheckBufferCall(ComputeExclusivePrefixSum(
+          arrays.first_partial_of_group,
+          build.blob_count,
+          arrays.crossed_piece_destinations,
+          *build.order_buffers
+      ));
+      !summed.has_value()) {
+    return summed;
+  }
+  const std::expected<std::uint32_t, PressureFailure> used =
+      ReadWord(arrays.crossed_piece_destinations, build.blob_count);
+  if (!used.has_value()) {
+    return std::unexpected(used.error());
+  }
+  if (const std::expected<void, PressureFailure> placed = CheckLaunch(WriteFactorOffsetsOnGpu(
+          run.call,
+          arrays.ladder_scan.data(),
+          arrays.connection_offsets.data(),
+          arrays.crossed_piece_destinations.data(),
+          room,
+          build.blob_count
+      ));
+      !placed.has_value()) {
+    return placed;
+  }
+  const std::uint32_t blob_count = build.blob_count;
+  if (const std::expected<void, PressureFailure> factored = ApplyStageOnGpu(
+          run,
+          [blob_count](const LadderGpuCall& call, LadderGpuState* factor_state) {
+            return ApplyBlobFactorsOnGpu(call, blob_count, factor_state);
+          }
+      );
+      !factored.has_value()) {
+    return factored;
+  }
+  ladder.blobs_without_direct_solve = state->blobs_without_direct_solve;
+  ladder.direct_solve_values_used = *used;
+  return {};
+}
+
+// For this file only: the stages after the checks, on the GPU: rung 0, rung 1, the rungs above and the direct solves.
+// Returns the rung count, rung 0 included.
+std::expected<int, PressureFailure> BuildRungsOnGpu(GpuLadderBuild& build) {
+  PressureArrays& arrays = *build.arrays;
+  GpuRun& run = *build.run;
+  BuiltLadder& ladder = arrays.built_ladder;
+  ladder.rungs[0] = {.cell_count = build.equation_count, .connection_count = build.connection_count};
+  ladder.blob_count = build.blob_count;
+  ladder.connection_scale = nullptr;
+  if (build.equation_count == 0) {
+    ladder.rung_count = 1;
+    return 1;
+  }
+  if (const std::expected<void, PressureFailure> cleared =
+          CheckLaunch(WriteEmptyBlobEndsOnGpu(run.call, build.blob_count));
+      !cleared.has_value()) {
+    return std::unexpected(cleared.error());
+  }
+  if (build.connection_scale != nullptr) {
+    if (const std::expected<void, PressureFailure> checked = ApplyStageOnGpu(run, CheckScalesOnGpu);
+        !checked.has_value()) {
+      return std::unexpected(checked.error());
+    }
+  }
+  if (const std::expected<void, PressureFailure> weighed =
+          CheckLaunch(WriteRungZeroWeightsOnGpu(run.call, build.weights_zero, build.own_weights_zero));
+      !weighed.has_value()) {
+    return std::unexpected(weighed.error());
+  }
+  // The equations of each blob counted: the grouping by blob, its group sizes in curvature_cell_order.
+  const std::expected<EquationGpuWork, PressureFailure> listed =
+      ListEquationsByBlobOnGpu(*build.equations, arrays, *build.order_buffers, build.blob_count);
+  if (!listed.has_value()) {
+    return std::unexpected(listed.error());
+  }
+  if (const std::expected<void, PressureFailure> counted = CheckLaunch(WriteGroupCountsOnGpu(
+          arrays.first_partial_of_group.data(),
+          build.blob_count,
+          arrays.curvature_cell_order.data()
+      ));
+      !counted.has_value()) {
+    return std::unexpected(counted.error());
+  }
+  const std::uint32_t* counts_of_blobs = arrays.curvature_cell_order.data();
+  if (const std::expected<void, PressureFailure> checked = ApplyStageOnGpu(
+          run,
+          [counts_of_blobs](const LadderGpuCall& call, LadderGpuState* state) {
+            return CheckSmoothedDiagonalsOnGpu(call, counts_of_blobs, state);
+          }
+      );
+      !checked.has_value()) {
+    return std::unexpected(checked.error());
+  }
+  if (const std::expected<void, PressureFailure> built = BuildRungOneCellsOnGpu(build); !built.has_value()) {
+    return std::unexpected(built.error());
+  }
+  if (const std::expected<void, PressureFailure> done = FinishRungOnGpu(build, 1); !done.has_value()) {
+    return std::unexpected(done.error());
+  }
+  std::uint32_t last_rung = 1;
+  while (true) {
+    const std::uint32_t rung = last_rung + 1;
+    if (rung >= kMaxLadderRungs) {
+      return BuildFailure(PressureError::kInternalFault, static_cast<double>(rung));
+    }
+    const std::expected<bool, PressureFailure> is_built = BuildNextRungCellsOnGpu(build, rung);
+    if (!is_built.has_value()) {
+      return std::unexpected(is_built.error());
+    }
+    if (!*is_built) {
+      break;
+    }
+    if (const std::expected<void, PressureFailure> done = FinishRungOnGpu(build, rung); !done.has_value()) {
+      return std::unexpected(done.error());
+    }
+    last_rung = rung;
+  }
+  if (const std::expected<void, PressureFailure> written = WriteRungTable(run, ladder); !written.has_value()) {
+    return std::unexpected(written.error());
+  }
+  if (const std::expected<void, PressureFailure> solved = BuildDirectSolvesOnGpu(build); !solved.has_value()) {
+    return std::unexpected(solved.error());
+  }
+  ladder.rung_count = last_rung + 1;
+  return static_cast<int>(ladder.rung_count);
+}
+
+// For this file only: the whole build on the GPU after the checks of CheckInputs.
+std::expected<int, PressureFailure> BuildPressureLadderOnGpu(
+    const PressureEquations& equations,
+    const grid::FaceValues<double>* connection_scale,
+    PressureArrays& arrays
+) {
+  const double* scale = connection_scale != nullptr ? connection_scale->data() : nullptr;
+  std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations, arrays, scale);
+  if (!run.has_value()) {
+    return std::unexpected(run.error());
+  }
+  if (!arrays.order_buffers.has_value()) {
+    return BuildFailure(PressureError::kInternalFault);
+  }
+  GpuLadderBuild build;
+  build.equations = &equations;
+  build.arrays = &arrays;
+  build.run = &*run;
+  build.order_buffers = &*arrays.order_buffers;
+  build.connection_scale = scale;
+  build.equation_count = equations.equation_count;
+  build.connection_count = equations.connection_count;
+  build.blob_count = static_cast<std::uint32_t>(equations.blobs.size());
+  build.block_count = arrays.equation_arrays.cell_block_count;
+  build.weights_zero =
+      arrays.ladder_connection_weights.data() + (arrays.ladder_connection_weights.size() - equations.connection_count);
+  build.own_weights_zero = arrays.group_totals.data();
+  return BuildRungsOnGpu(build);
+}
+
+// For this file only: the stages of one pass on the GPU, after the checks of CheckInputsOfPass.
+// NOLINTBEGIN(readability-function-cognitive-complexity): a chain of launches, each checked; one function for each
+// would pass the same dozen arrays.
+std::expected<void, PressureFailure> ApplyPressureLadderOnGpu(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& volume_error,
+    grid::CellValues<double>& pressure_change,
+    PressureArrays& arrays
+) {
+  if (!arrays.order_buffers.has_value()) {
+    return BuildFailure(PressureError::kInternalFault);
+  }
+  OrderBuffers& order_buffers = *arrays.order_buffers;
+  const BuiltLadder& ladder = arrays.built_ladder;
+  const double* scale = ladder.connection_scale != nullptr ? ladder.connection_scale->data() : nullptr;
+  std::expected<GpuRun, PressureFailure> built_run = BuildGpuRun(equations, arrays, scale);
+  if (!built_run.has_value()) {
+    return std::unexpected(built_run.error());
+  }
+  GpuRun& run = *built_run;
+  if (const std::expected<void, PressureFailure> written = WriteRungTable(run, ladder); !written.has_value()) {
+    return written;
+  }
+  const std::uint32_t equation_count = equations.equation_count;
+  const std::uint32_t rung_count = ladder.rung_count;
+  const auto blob_count = static_cast<std::uint32_t>(equations.blobs.size());
+  const std::uint32_t cell_place_count = arrays.equation_arrays.cell_block_count * grid::kCellPlacesPerBlock;
+  double* corrections = arrays.ladder_corrections.data();
+  double* errors = arrays.ladder_errors.data();
+  double* diagonals = arrays.block_partials.data();
+  double* applied = arrays.group_totals.data();
+  if (equation_count == 0) {
+    return CheckLaunch(WriteResultsOnGpu(run.call, applied, cell_place_count, corrections, pressure_change.data()));
+  }
+  // Pass stage 1: the volume errors are finite, the total of each blob, the share of each sealed blob, the input
+  // errors.
+  const double* volume_errors = volume_error.data();
+  if (const std::expected<void, PressureFailure> checked = ApplyStageOnGpu(
+          run,
+          [volume_errors](const LadderGpuCall& call, LadderGpuState* state) {
+            return CheckInputErrorsOnGpu(call, volume_errors, state);
+          }
+      );
+      !checked.has_value()) {
+    return checked;
+  }
+  std::expected<EquationGpuWork, PressureFailure> work =
+      ListEquationsByBlobOnGpu(equations, arrays, order_buffers, blob_count);
+  if (!work.has_value()) {
+    return std::unexpected(work.error());
+  }
+  if (const std::expected<void, PressureFailure> marked = CheckLaunch(MarkBlobRunsOnGpu(*work, equation_count));
+      !marked.has_value()) {
+    return marked;
+  }
+  if (const std::expected<void, PressureFailure> summed = CheckBufferCall(
+          ComputeExclusivePrefixSum(arrays.connection_offsets, equation_count, arrays.connection_offsets, order_buffers)
+      );
+      !summed.has_value()) {
+    return summed;
+  }
+  work->values = corrections;
+  if (const std::expected<void, PressureFailure> valued =
+          CheckLaunch(WriteVolumeErrorValuesOnGpu(run.call, volume_errors, work->values));
+      !valued.has_value()) {
+    return valued;
+  }
+  if (const std::expected<void, PressureFailure> totalled =
+          CheckLaunch(ApplyBlobTotalsOnGpu(*work, equation_count, blob_count));
+      !totalled.has_value()) {
+    return totalled;
+  }
+  if (const std::expected<void, PressureFailure> shared = ApplyStageOnGpu(
+          run,
+          [blob_count, applied](const LadderGpuCall& call, LadderGpuState* state) {
+            return ApplyBlobMeansOnGpu(call, BlobMeanKind::kInputShare, blob_count, applied, state);
+          }
+      );
+      !shared.has_value()) {
+    return shared;
+  }
+  if (const std::expected<void, PressureFailure> input =
+          CheckLaunch(WriteInputErrorsOnGpu(run.call, volume_errors, applied, errors));
+      !input.has_value()) {
+    return input;
+  }
+  const std::uint32_t* first_of_equations_by_blob = arrays.first_partial_of_group.data();
+  const auto place_of_rung = [&](std::uint32_t rung) {
+    return rung == 0 ? std::uint32_t{0} : equation_count + ladder.rungs[rung].first_cell;
+  };
+  const auto cell_count_of_rung = [&](std::uint32_t rung) {
+    return rung == 0 ? equation_count : ladder.rungs[rung].cell_count;
+  };
+  // Pass stages 2 to 4: down, rung by rung.
+  for (std::uint32_t rung = 0; rung < rung_count; ++rung) {
+    const std::uint32_t cell_count = cell_count_of_rung(rung);
+    const std::uint32_t place = place_of_rung(rung);
+    if (const std::expected<void, PressureFailure> diagonal =
+            CheckLaunch(WriteDiagonalsOnGpu(run.call, rung, cell_count, diagonals));
+        !diagonal.has_value()) {
+      return diagonal;
+    }
+    if (const std::expected<void, PressureFailure> down = CheckLaunch(ApplyDownCorrectionsOnGpu(
+            run.call,
+            rung_count,
+            rung,
+            cell_count,
+            first_of_equations_by_blob,
+            errors + place,
+            diagonals,
+            corrections + place
+        ));
+        !down.has_value()) {
+      return down;
+    }
+    if (const std::expected<void, PressureFailure> ended = ApplyStageOnGpu(
+            run,
+            [&](const LadderGpuCall& call, LadderGpuState* state) {
+              return ApplyTerminalDownOnGpu(
+                  call,
+                  rung,
+                  blob_count,
+                  errors + place,
+                  diagonals,
+                  corrections + place,
+                  state
+              );
+            }
+        );
+        !ended.has_value()) {
+      return ended;
+    }
+    if (rung + 1 < rung_count) {
+      if (const std::expected<void, PressureFailure> applied_down =
+              CheckLaunch(WriteAppliedOnGpu(run.call, rung, cell_count, diagonals, corrections + place, applied));
+          !applied_down.has_value()) {
+        return applied_down;
+      }
+      if (const std::expected<void, PressureFailure> gathered = CheckLaunch(WriteCoarseErrorsOnGpu(
+              run.call,
+              rung + 1,
+              cell_count_of_rung(rung + 1),
+              errors + place,
+              applied,
+              errors + place_of_rung(rung + 1)
+          ));
+          !gathered.has_value()) {
+        return gathered;
+      }
+    }
+  }
+  // Pass stage 5: up, rung by rung.
+  for (std::uint32_t reverse_rung = rung_count; reverse_rung > 0; --reverse_rung) {
+    const std::uint32_t rung = reverse_rung - 1;
+    const std::uint32_t cell_count = cell_count_of_rung(rung);
+    const std::uint32_t place = place_of_rung(rung);
+    if (const std::expected<void, PressureFailure> diagonal =
+            CheckLaunch(WriteDiagonalsOnGpu(run.call, rung, cell_count, diagonals));
+        !diagonal.has_value()) {
+      return diagonal;
+    }
+    if (rung + 1 < rung_count) {
+      if (const std::expected<void, PressureFailure> spread = CheckLaunch(AddCoarseCorrectionsOnGpu(
+              run.call,
+              rung,
+              cell_count,
+              corrections + place_of_rung(rung + 1),
+              corrections + place
+          ));
+          !spread.has_value()) {
+        return spread;
+      }
+    }
+    if (const std::expected<void, PressureFailure> applied_up =
+            CheckLaunch(WriteAppliedOnGpu(run.call, rung, cell_count, diagonals, corrections + place, applied));
+        !applied_up.has_value()) {
+      return applied_up;
+    }
+    if (const std::expected<void, PressureFailure> smoothed = CheckLaunch(ApplyUpCorrectionsOnGpu(
+            run.call,
+            rung_count,
+            rung,
+            cell_count,
+            first_of_equations_by_blob,
+            errors + place,
+            diagonals,
+            applied,
+            corrections + place
+        ));
+        !smoothed.has_value()) {
+      return smoothed;
+    }
+    if (const std::expected<void, PressureFailure> ended = CheckLaunch(
+            ApplyTerminalUpOnGpu(run.call, rung, blob_count, errors + place, diagonals, applied, corrections + place)
+        );
+        !ended.has_value()) {
+      return ended;
+    }
+  }
+  // Pass stage 6: the corrections are finite, the mean of each sealed blob, then the results.
+  if (const std::expected<void, PressureFailure> checked = ApplyStageOnGpu(
+          run,
+          [corrections](const LadderGpuCall& call, LadderGpuState* state) {
+            return CheckResultsOnGpu(call, corrections, state);
+          }
+      );
+      !checked.has_value()) {
+    return checked;
+  }
+  work->values = errors;
+  if (const std::expected<void, PressureFailure> valued =
+          CheckLaunch(WriteWeightedCorrectionValuesOnGpu(run.call, corrections, work->values));
+      !valued.has_value()) {
+    return valued;
+  }
+  if (const std::expected<void, PressureFailure> totalled =
+          CheckLaunch(ApplyBlobTotalsOnGpu(*work, equation_count, blob_count));
+      !totalled.has_value()) {
+    return totalled;
+  }
+  if (const std::expected<void, PressureFailure> means = ApplyStageOnGpu(
+          run,
+          [blob_count, applied](const LadderGpuCall& call, LadderGpuState* state) {
+            return ApplyBlobMeansOnGpu(call, BlobMeanKind::kResultMean, blob_count, applied, state);
+          }
+      );
+      !means.has_value()) {
+    return means;
+  }
+  return CheckLaunch(WriteResultsOnGpu(run.call, applied, cell_place_count, corrections, pressure_change.data()));
+}
+// NOLINTEND(readability-function-cognitive-complexity)
+
+#endif  // defined(FLUIDITY_HAS_GPU)
 
 }  // namespace
 
@@ -1223,6 +2408,19 @@ std::expected<int, PressureFailure> BuildPressureLadder(
   if (!arrays.order_buffers.has_value()) {
     return BuildFailure(PressureError::kInternalFault);
   }
+#if defined(FLUIDITY_HAS_GPU)
+  if (buffers.run_on() == RunOn::kGpu) {
+    const std::expected<int, PressureFailure> gpu_rung_count =
+        BuildPressureLadderOnGpu(equations, connection_scale, arrays);
+    if (!gpu_rung_count.has_value()) {
+      arrays.built_ladder = BuiltLadder{};
+      return std::unexpected(gpu_rung_count.error());
+    }
+    arrays.built_ladder.equations_build_number = equations.build_number;
+    arrays.built_ladder.connection_scale = connection_scale;
+    return *gpu_rung_count;
+  }
+#endif
   LadderBuild build;
   build.equations = &equations;
   build.arrays = &arrays;
@@ -1265,6 +2463,11 @@ std::expected<void, PressureFailure> ApplyPressureLadder(
     return checked;
   }
   PressureArrays& arrays = ToPressureArrays(buffers);
+#if defined(FLUIDITY_HAS_GPU)
+  if (buffers.run_on() == RunOn::kGpu) {
+    return ApplyPressureLadderOnGpu(equations, volume_error, pressure_change, arrays);
+  }
+#endif
   const BuiltLadder& ladder = arrays.built_ladder;
   LadderPass pass;
   pass.equations = &equations;

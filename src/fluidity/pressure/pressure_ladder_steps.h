@@ -2,7 +2,7 @@
 // GPU.
 //
 // Purpose: give each coarse cell of a rung, each cell block of rung 1 and each blob that ends its ladder one function,
-//   so the CPU loop (and later the GPU half) build the same rungs with the same sums and the same factors.
+//   so the CPU loop and the GPU half build the same rungs with the same sums and the same factors.
 //
 // Idea: a rung merges the cells of the rung below into coarser cells. The merge follows the size levels: the smallest
 //   cells still present are merged first, the eight siblings of one big cell into that big cell, and the other cells
@@ -44,12 +44,28 @@
 //          ComputeMergedCellId, ComputeSizeLevelOfCell, LadderKey, ComputeIsKeyBefore,
 //          LadderRungOneCall, LadderRungOneOutputs, ComputeKeyOfEquation, ComputeCoarseCountOfBlockAt,
 //          ApplyCoarseCellsOfBlockAt, ComputeCoarseOwnWeightAt, ComputeCoarseConnectionWeightAt, ToConnectionKey,
-//          ToLowEnd, ToHighEnd, ComputeUnknownCountOfBlob, CholeskyResult, ComputeCholeskyFactorInPlace
+//          ToLowEnd, ToHighEnd, ComputeUnknownCountOfBlob, CholeskyResult, ComputeCholeskyFactorInPlace,
+//          LadderStepArrays, ToHighEndStartOffset, kNoConnectionKey, ComputeLadderConnectionWeight,
+//          CheckScaleOfConnectionAt, ApplyRungZeroConnectionWeightAt, ComputeRungZeroOwnWeightOfEquation,
+//          ComputeRungZeroDiagonalOfEquation, ComputeRungZeroEquationsOfEquation, CheckSmoothedDiagonalAt,
+//          ComputeMergingSizeLevelOfEquation, ComputeCoarseConnectionKeyOfRungZeroAt, ComputeCoarseConnectionKeyAt,
+//          ComputeCoarseConnectionWeightOfOrderedAt, ApplyCoarseConnectionAt, ApplyCoarseOwnWeightAt,
+//          ComputeTerminalCellCountOfBlobAt, ApplyTerminalBlobAt, ComputeFactorValueCountOfBlobAt,
+//          LadderCellConnections, FindConnectionsOfCell, ComputeDiagonalOfCell, ComputeEquationsOfCell,
+//          FindPlaceOfCellIn, ApplyBlobFactorAt, CheckInputErrorAt, ApplyVolumeErrorValueAt,
+//          ApplyWeightedCorrectionValueAt, ApplyShareOfBlobAt, ApplyInputErrorAt, FindCoarseCellOfRungCell,
+//          ComputeIsSmoothedAt, ApplyDiagonalAt, ApplyDownCorrectionAt, ApplyEquationsOfCorrectionsAt,
+//          FindMembersOfCoarseCell, ApplyCoarseErrorAt, ApplyCoarseCorrectionAt, ApplyUpCorrectionAt,
+//          ApplyTerminalBlobDownAt, ApplyTerminalBlobUpAt, CheckResultAt, ApplyResultMeanOfBlobAt, ApplyResultAt
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite, math::Sqrt (base/scalar_math.h), the id functions
 //          of grid/grid_ids.h, GridTables, ToCellId (grid/grid_tables.h), CellEquation, BlobClass
 //          (pressure/pressure_equation_types.h), PressureError (pressure/pressure_error.h), ToPressureFailureKey,
-//          kFailureKeyPassLimit (pressure/pressure_status_record.h)
-// Used by: the CPU half of BuildPressureLadder (pressure/pressure_ladder_cpu.cc) and its tests
+//          kFailureKeyPassLimit (pressure/pressure_status_record.h),
+//          EquationArrays, FindConnectionAt, ComputeIsBlobRunStartAt (pressure/pressure_equations_steps.h),
+//          OfferedFailure, PieceValue, ComputeMeanOfBlob (pressure/solve_pieces_steps.h), grid::FindFacePieces
+//          (grid/touching_cells.h)
+// Used by: the CPU half of BuildPressureLadder (pressure/pressure_ladder_cpu.cc), the GPU half
+//          (pressure/pressure_ladder_gpu.cu) and their tests
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure-solve>
 
 #pragma once
@@ -60,9 +76,12 @@
 #include "fluidity/base/scalar_math.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/touching_cells.h"
 #include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_equations_steps.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_status_record.h"
+#include "fluidity/pressure/solve_pieces_steps.h"
 
 namespace fluidity::pressure {
 
@@ -563,6 +582,888 @@ ApplyCholeskySolveInPlace(const double* factor, std::uint32_t unknown_count, dou
     }
     values[row] = remainder / factor[(row * unknown_count) + row];
   }
+}
+
+// ---- The steps of the GPU half ----
+//
+// Each GPU function of the ladder (pressure/pressure_ladder_gpu.h) is a grid-stride loop over one of the functions
+// below: one equation, one connection, one coarse cell, one coarse connection or one blob. A function reads only what
+// its item names and writes the item's own entries, so no two threads write one value and no floating-point atomic
+// is used. The CPU half sums into both ends of a connection in one loop over the connections. A cell on the GPU adds
+// the same terms in the same order instead: on rung 0 the connections of its cell in ascending face place, and on a
+// rung above, the connections where it is the high end (ascending low end: the order of the rung's connection list),
+// then those where it is the low end (ascending high end). Every connection that ends in a cell with the cell as its
+// high end has a lower low end than any connection that starts there, so in the list of connections ordered by (low,
+// high) the first ones come before the others, and the cell meets its terms in the CPU's order.
+//   Example: a cell that is the high end of connections (1, 5) and (3, 5) and the low end of (5, 7) adds the weights of
+//   (1, 5), (3, 5) and (5, 7), in that order, to its own weight, as the CPU's loop over the connections does.
+
+// The arrays the steps below read and write, all on the processor of the call. A step uses the members it names.
+struct LadderStepArrays {
+  EquationArrays equations{};  // The equations' arrays: cell_equations, connections, tables and the counts.
+  const PressureBlob* blobs = nullptr;  // By blob index.
+  const double* connection_scale = nullptr;  // No unit, by face place; null for 1.
+  const LadderRung* rungs = nullptr;  // The rung table of the built ladder, by rung.
+  double* own_weights = nullptr;  // m3/(Pa s), the cells of rungs 1 and up (LadderRung::first_cell).
+  double* connection_weights = nullptr;  // m3/(Pa s), the connections of rungs 1 and up.
+  std::uint64_t* connection_ends = nullptr;  // ToConnectionKey of each connection of rungs 1 and up.
+  std::uint32_t* member_lists = nullptr;
+  std::uint32_t* coarse_cell_of_cell = nullptr;
+  LadderBlobEnd* blob_ends = nullptr;  // By blob index.
+  std::uint32_t* terminal_cells = nullptr;
+  // The connections of a rung of which each cell is the high end, grouped by cell: the entries of cell c of rung r are
+  // high_end_lists[first_connection + i] for i from high_end_starts[ToHighEndStartOffset(r, first_cell) + c] up to the
+  // next start, each the place of a connection inside the rung, ascending.
+  std::uint32_t* high_end_lists = nullptr;
+  std::uint32_t* high_end_starts = nullptr;
+  double* direct_solve_factors = nullptr;
+};
+
+// The place of the first entry of rung `rung` (1 and up) in high_end_starts: each rung has cell_count + 1 entries, so
+// the rungs below it add one entry each beyond their cells.
+FLUIDITY_CPU_AND_GPU constexpr std::uint32_t
+ToHighEndStartOffset(std::uint32_t rung, std::uint32_t first_cell) noexcept {
+  return first_cell + (rung - 1);
+}
+
+// The value in the keys of the lower connections that no coarse connection comes from.
+inline constexpr std::uint64_t kNoConnectionKey = ~std::uint64_t{0};
+
+// The weight of one connection of rung 0: flow_per_pressure times its scale (null: 1), m3/(Pa s).
+FLUIDITY_CPU_AND_GPU constexpr double
+ComputeLadderConnectionWeight(const CellConnection& connection, const double* connection_scale) noexcept {
+  if (connection_scale == nullptr) {
+    return connection.flow_per_pressure;
+  }
+  return connection.flow_per_pressure * connection_scale[connection.face_piece_index.value];
+}
+
+// Offers the failure of the scale of connection `connection_index` when it is not in 0..1 (a value that is not finite
+// is not): the key is that of its face place, pass kPassLadderScales.
+FLUIDITY_CPU_AND_GPU inline OfferedFailure
+CheckScaleOfConnectionAt(const LadderStepArrays& arrays, std::uint32_t connection_index) noexcept {
+  const CellConnection& connection = arrays.equations.connections[connection_index];
+  const double scale = arrays.connection_scale[connection.face_piece_index.value];
+  if (scale >= 0.0 && scale <= 1.0) {
+    return {};
+  }
+  return {
+      .failure_key = ToLadderScaleFailureKey(connection.face_piece_index.value),
+      .failure = PressureFailure{
+          .error = PressureError::kBadInput,
+          .face_piece_index = connection.face_piece_index,
+          .magnitude = scale,
+      },
+  };
+}
+
+// Writes the weight of connection `connection_index` of rung 0 to weights_zero[connection_index].
+FLUIDITY_CPU_AND_GPU inline void ApplyRungZeroConnectionWeightAt(
+    const LadderStepArrays& arrays,
+    std::uint32_t connection_index,
+    double* weights_zero
+) noexcept {
+  weights_zero[connection_index] =
+      ComputeLadderConnectionWeight(arrays.equations.connections[connection_index], arrays.connection_scale);
+}
+
+// Computes the own weight of equation `equation_index` on rung 0: its squeeze allowance plus the weights of its
+// connections to air ends, added in ascending face place (the CPU adds them in ascending connection, the same order).
+FLUIDITY_CPU_AND_GPU inline double
+ComputeRungZeroOwnWeightOfEquation(const LadderStepArrays& arrays, std::uint32_t equation_index) noexcept {
+  const EquationArrays& equations = arrays.equations;
+  const CellEquation& equation = equations.cell_equations[equation_index];
+  double own_weight = equation.squeeze_allowance;
+  const grid::CellFacePieces pieces = grid::FindFacePieces(equations.tables, equation.cell_index);
+  for (int piece = 0; piece < pieces.count; ++piece) {
+    const CellConnection* connection =
+        FindConnectionAt(equations.connections, equations.connection_count, pieces.faces[piece].value);
+    if (connection == nullptr) {
+      continue;
+    }
+    const bool is_low_air = connection->equation_low == kNoEquation && connection->equation_high == equation_index;
+    const bool is_high_air = connection->equation_high == kNoEquation && connection->equation_low == equation_index;
+    if (is_low_air || is_high_air) {
+      own_weight += ComputeLadderConnectionWeight(*connection, arrays.connection_scale);
+    }
+  }
+  return own_weight;
+}
+
+// Computes the diagonal of equation `equation_index` on rung 0: its squeeze allowance plus the weight of every
+// connection at it, air ends included, added in ascending face place. m3/(Pa s).
+FLUIDITY_CPU_AND_GPU inline double
+ComputeRungZeroDiagonalOfEquation(const LadderStepArrays& arrays, std::uint32_t equation_index) noexcept {
+  const EquationArrays& equations = arrays.equations;
+  const CellEquation& equation = equations.cell_equations[equation_index];
+  double diagonal = equation.squeeze_allowance;
+  const grid::CellFacePieces pieces = grid::FindFacePieces(equations.tables, equation.cell_index);
+  for (int piece = 0; piece < pieces.count; ++piece) {
+    const CellConnection* connection =
+        FindConnectionAt(equations.connections, equations.connection_count, pieces.faces[piece].value);
+    if (connection != nullptr) {
+      diagonal += ComputeLadderConnectionWeight(*connection, arrays.connection_scale);
+    }
+  }
+  return diagonal;
+}
+
+// Computes the equations of rung 0 applied to `values` (one for each equation) at equation `equation_index`: the
+// diagonal times its value, less the weight of each connection between two equations times the value at the other end,
+// in ascending face place. m3/s for values in Pa.
+FLUIDITY_CPU_AND_GPU inline double ComputeRungZeroEquationsOfEquation(
+    const LadderStepArrays& arrays,
+    std::uint32_t equation_index,
+    double diagonal,
+    const double* values
+) noexcept {
+  const EquationArrays& equations = arrays.equations;
+  const CellEquation& equation = equations.cell_equations[equation_index];
+  double applied = diagonal * values[equation_index];
+  const grid::CellFacePieces pieces = grid::FindFacePieces(equations.tables, equation.cell_index);
+  for (int piece = 0; piece < pieces.count; ++piece) {
+    const CellConnection* connection =
+        FindConnectionAt(equations.connections, equations.connection_count, pieces.faces[piece].value);
+    if (connection == nullptr || connection->equation_low == kNoEquation || connection->equation_high == kNoEquation) {
+      continue;
+    }
+    const double weight = ComputeLadderConnectionWeight(*connection, arrays.connection_scale);
+    const std::uint32_t other =
+        connection->equation_low == equation_index ? connection->equation_high : connection->equation_low;
+    applied -= weight * values[other];
+  }
+  return applied;
+}
+
+// Offers the failure of the diagonal of equation `equation_index` when its blob has more than kMaxDirectSolveCells
+// equations (`blob_equation_counts`, by blob) and the diagonal on rung 0 is not above 0 (pass kPassLadderDiagonals).
+FLUIDITY_CPU_AND_GPU inline OfferedFailure CheckSmoothedDiagonalAt(
+    const LadderStepArrays& arrays,
+    const std::uint32_t* blob_equation_counts,
+    std::uint32_t equation_index
+) noexcept {
+  const CellEquation& equation = arrays.equations.cell_equations[equation_index];
+  if (blob_equation_counts[equation.blob_index] <= kMaxDirectSolveCells) {
+    return {};
+  }
+  const double diagonal = ComputeRungZeroDiagonalOfEquation(arrays, equation_index);
+  if (diagonal > 0.0) {
+    return {};
+  }
+  return {
+      .failure_key = ToLadderDiagonalFailureKey(equation.cell_index.value),
+      .failure = PressureFailure{
+          .error = PressureError::kBadInput,
+          .cell_index = equation.cell_index,
+          .magnitude = diagonal,
+      },
+  };
+}
+
+// The size level of the cell of equation `equation_index` when its blob has more than kMaxDirectSolveCells equations,
+// else kNoMergeSizeLevel: the merge size level of rung 1 is the largest of these.
+FLUIDITY_CPU_AND_GPU inline int
+ComputeMergingSizeLevelOfEquation(const LadderRungOneCall& call, std::uint32_t equation_index) noexcept {
+  const CellEquation& cell_equation = call.cell_equations[equation_index];
+  if (call.blob_cell_count[cell_equation.blob_index] <= kMaxDirectSolveCells) {
+    return kNoMergeSizeLevel;
+  }
+  return ComputeSizeLevelOfCell(grid::ToCellId(call.tables, cell_equation.cell_index));
+}
+
+// Computes the key of connection `lower_connection` of the rung below, for the coarse connections: the packed pair of
+// its two coarse cells, or kNoConnectionKey when it leaves no coarse connection (an air end, a cell whose blob ended,
+// or both ends in one coarse cell). `coarse_of_lower` is by cell of the rung below. On rung 0 the ends are the
+// connection's equations, and on a rung above they are the halves of `lower_ends[lower_connection]`.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ComputeCoarseConnectionKeyOfRungZeroAt(
+    const CellConnection* connections,
+    const std::uint32_t* coarse_of_lower,
+    std::uint32_t lower_connection
+) noexcept {
+  const CellConnection& connection = connections[lower_connection];
+  if (connection.equation_low == kNoEquation || connection.equation_high == kNoEquation) {
+    return kNoConnectionKey;
+  }
+  const std::uint32_t low_coarse = coarse_of_lower[connection.equation_low];
+  const std::uint32_t high_coarse = coarse_of_lower[connection.equation_high];
+  const bool is_kept = low_coarse != kNoCoarseCell && high_coarse != kNoCoarseCell && low_coarse != high_coarse;
+  if (!is_kept) {
+    return kNoConnectionKey;
+  }
+  return ToConnectionKey(
+      low_coarse < high_coarse ? low_coarse : high_coarse,
+      low_coarse < high_coarse ? high_coarse : low_coarse
+  );
+}
+
+// As ComputeCoarseConnectionKeyOfRungZeroAt, for a connection of a rung above rung 0, whose ends are `lower_ends`.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ComputeCoarseConnectionKeyAt(
+    const std::uint64_t* lower_ends,
+    const std::uint32_t* coarse_of_lower,
+    std::uint32_t lower_connection
+) noexcept {
+  const std::uint32_t low_coarse = coarse_of_lower[ToLowEnd(lower_ends[lower_connection])];
+  const std::uint32_t high_coarse = coarse_of_lower[ToHighEnd(lower_ends[lower_connection])];
+  const bool is_kept = low_coarse != kNoCoarseCell && high_coarse != kNoCoarseCell && low_coarse != high_coarse;
+  if (!is_kept) {
+    return kNoConnectionKey;
+  }
+  return ToConnectionKey(
+      low_coarse < high_coarse ? low_coarse : high_coarse,
+      low_coarse < high_coarse ? high_coarse : low_coarse
+  );
+}
+
+// Computes the weight of the coarse connection whose lower connections are entries [first_entry, end_entry) of
+// `ordered_places` (the places of the lower connections ordered by key, ties in ascending place): the sum of their
+// weights in that order, the CPU's sum.
+// clang-tidy: the two entry numbers bound one list, always written first then end.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline double ComputeCoarseConnectionWeightOfOrderedAt(
+    const double* weights_below,
+    const std::uint32_t* ordered_places,
+    std::uint32_t first_entry,
+    std::uint32_t end_entry
+) noexcept {
+  double weight = 0.0;
+  for (std::uint32_t entry = first_entry; entry < end_entry; ++entry) {
+    weight += weights_below[ordered_places[entry]];
+  }
+  return weight;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// Writes coarse connection `group` of a rung: its ends and its weight, the sum over entries [first_entry, end_entry) of
+// the ordered lower connections; offers the failure of a weight that is not finite (pass kPassLadderConnectionWeights,
+// at the ladder place first_connection + group, carrying the first cell of the blob of its lower end, whose blob is
+// `blob_of_cell` of the rung).
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyCoarseConnectionAt(
+    const LadderStepArrays& arrays,
+    const double* weights_below,
+    const std::uint32_t* ordered_places,
+    const std::uint64_t* lower_keys,
+    const std::uint32_t* blob_of_cell,
+    std::uint32_t first_connection,
+    std::uint32_t group,
+    std::uint32_t first_entry,
+    std::uint32_t end_entry
+) noexcept {
+  const std::uint64_t key = lower_keys[ordered_places[first_entry]];
+  const double weight = ComputeCoarseConnectionWeightOfOrderedAt(weights_below, ordered_places, first_entry, end_entry);
+  if (!math::IsFinite(weight)) {
+    return {
+        .failure_key = ToLadderConnectionFailureKey(std::uint64_t{first_connection} + group),
+        .failure = PressureFailure{
+            .error = PressureError::kNotFinite,
+            .cell_index = arrays.blobs[blob_of_cell[ToLowEnd(key)]].first_cell_index,
+            .magnitude = weight,
+        },
+    };
+  }
+  arrays.connection_ends[first_connection + group] = key;
+  arrays.connection_weights[first_connection + group] = weight;
+  return {};
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// Writes the own weight of coarse cell `cell` of the rung that starts at `first_cell`, the sum of the own weights below
+// of its members (entries [group_starts[cell], group_starts[cell + 1]) of `member_list`, in order); offers the failure
+// of a weight that is not finite (pass kPassLadderOwnWeights, carrying the first cell of the cell's blob).
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyCoarseOwnWeightAt(
+    const LadderStepArrays& arrays,
+    const std::uint32_t* member_list,
+    const std::uint32_t* group_starts,
+    const double* own_weights_below,
+    const std::uint32_t* blob_of_cell,
+    std::uint32_t first_cell,
+    std::uint32_t cell
+) noexcept {
+  const double own_weight =
+      ComputeCoarseOwnWeightAt(member_list, group_starts[cell], group_starts[cell + 1], own_weights_below);
+  if (!math::IsFinite(own_weight)) {
+    return {
+        .failure_key = ToLadderOwnWeightFailureKey(std::uint64_t{first_cell} + cell),
+        .failure = PressureFailure{
+            .error = PressureError::kNotFinite,
+            .cell_index = arrays.blobs[blob_of_cell[cell]].first_cell_index,
+            .magnitude = own_weight,
+        },
+    };
+  }
+  arrays.own_weights[first_cell + cell] = own_weight;
+  return {};
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// What the cells of one blob at a rung are: entries [first_cell_entry, end_cell_entry) of `cells_by_blob` (the cells of
+// the rung listed by blob, each blob's in ascending cell: BuildGroupsByDestination).
+// Marks blob `blob_index` as ending at rung `rung` when it has from 1 to kMaxDirectSolveCells cells: writes its entry
+// of blob_ends and lists its cells from `first_listed` on in terminal_cells. `listed_before` is the exclusive prefix
+// sum over the blobs of the cells that the ending blobs list. Returns the cells the blob lists (0 when it does not
+// end). NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline std::uint32_t
+ComputeTerminalCellCountOfBlobAt(const std::uint32_t* first_of_group, std::uint32_t blob_index) noexcept {
+  const std::uint32_t cell_count = first_of_group[blob_index + 1] - first_of_group[blob_index];
+  return cell_count > 0 && cell_count <= kMaxDirectSolveCells ? cell_count : 0;
+}
+
+FLUIDITY_CPU_AND_GPU inline void ApplyTerminalBlobAt(
+    const LadderStepArrays& arrays,
+    const std::uint32_t* first_of_group,
+    const std::uint32_t* cells_by_blob,
+    std::uint32_t blob_index,
+    std::uint32_t rung,
+    std::uint32_t first_listed
+) noexcept {
+  const std::uint32_t cell_count = ComputeTerminalCellCountOfBlobAt(first_of_group, blob_index);
+  if (cell_count == 0) {
+    return;
+  }
+  arrays.blob_ends[blob_index] = {
+      .terminal_rung = rung,
+      .first_terminal_cell = first_listed,
+      .cell_count = cell_count,
+      .factor_offset = grid::kNoIndex,
+  };
+  for (std::uint32_t entry = 0; entry < cell_count; ++entry) {
+    arrays.terminal_cells[first_listed + entry] = cells_by_blob[first_of_group[blob_index] + entry];
+  }
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// The unknowns of the direct solve of blob `blob_index`, and the values of its factor (m x m), or 0 for a blob that has
+// no terminal rung yet.
+FLUIDITY_CPU_AND_GPU inline std::uint32_t
+ComputeFactorValueCountOfBlobAt(const LadderStepArrays& arrays, std::uint32_t blob_index) noexcept {
+  const LadderBlobEnd& blob_end = arrays.blob_ends[blob_index];
+  const std::uint32_t unknown_count =
+      ComputeUnknownCountOfBlob(blob_end.cell_count, arrays.blobs[blob_index].blob_class);
+  return unknown_count * unknown_count;
+}
+
+// Computes the connections of cell `cell` of rung `rung` (1 and up) as the places of the entries to visit: the high-end
+// entries [high_first, high_end) of high_end_lists (add `rung`'s first_connection for the entry's place in the lists),
+// and the low-end connections [low_first, low_end) of the rung itself, which are consecutive.
+struct LadderCellConnections {
+  std::uint32_t high_first = 0;
+  std::uint32_t high_end = 0;
+  std::uint32_t low_first = 0;
+  std::uint32_t low_end = 0;
+};
+
+// clang-tidy: a rung and a cell of the rung; the names say which is which.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline LadderCellConnections
+FindConnectionsOfCell(const LadderStepArrays& arrays, std::uint32_t rung, std::uint32_t cell) noexcept {
+  const LadderRung& this_rung = arrays.rungs[rung];
+  const std::uint32_t* starts = arrays.high_end_starts + ToHighEndStartOffset(rung, this_rung.first_cell);
+  const std::uint64_t* ends = arrays.connection_ends + this_rung.first_connection;
+  const std::uint64_t first_key = ToConnectionKey(cell, 0);
+  std::uint32_t low = 0;
+  std::uint32_t high = this_rung.connection_count;
+  while (low < high) {
+    const std::uint32_t middle = low + ((high - low) / 2);
+    if (ends[middle] < first_key) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  std::uint32_t low_end = low;
+  while (low_end < this_rung.connection_count && ToLowEnd(ends[low_end]) == cell) {
+    ++low_end;
+  }
+  return {.high_first = starts[cell], .high_end = starts[cell + 1], .low_first = low, .low_end = low_end};
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// Computes the diagonal of cell `cell` of rung `rung` (1 and up): its own weight plus the weight of every connection at
+// it, in the order the steps' header states. m3/(Pa s).
+FLUIDITY_CPU_AND_GPU inline double
+ComputeDiagonalOfCell(const LadderStepArrays& arrays, std::uint32_t rung, std::uint32_t cell) noexcept {
+  const LadderRung& this_rung = arrays.rungs[rung];
+  const double* weights = arrays.connection_weights + this_rung.first_connection;
+  const std::uint32_t* high_list = arrays.high_end_lists + this_rung.first_connection;
+  const LadderCellConnections connections = FindConnectionsOfCell(arrays, rung, cell);
+  double diagonal = arrays.own_weights[this_rung.first_cell + cell];
+  for (std::uint32_t entry = connections.high_first; entry < connections.high_end; ++entry) {
+    diagonal += weights[high_list[entry]];
+  }
+  for (std::uint32_t connection = connections.low_first; connection < connections.low_end; ++connection) {
+    diagonal += weights[connection];
+  }
+  return diagonal;
+}
+
+// Computes the equations of rung `rung` (1 and up) applied to `values` (the cells of the rung) at cell `cell`: the
+// diagonal times its value, less the weight of each connection at it times the value at the other end, in the order the
+// steps' header states.
+FLUIDITY_CPU_AND_GPU inline double ComputeEquationsOfCell(
+    const LadderStepArrays& arrays,
+    std::uint32_t rung,
+    std::uint32_t cell,
+    double diagonal,
+    const double* values
+) noexcept {
+  const LadderRung& this_rung = arrays.rungs[rung];
+  const double* weights = arrays.connection_weights + this_rung.first_connection;
+  const std::uint64_t* ends = arrays.connection_ends + this_rung.first_connection;
+  const std::uint32_t* high_list = arrays.high_end_lists + this_rung.first_connection;
+  const LadderCellConnections connections = FindConnectionsOfCell(arrays, rung, cell);
+  double applied = diagonal * values[cell];
+  for (std::uint32_t entry = connections.high_first; entry < connections.high_end; ++entry) {
+    const std::uint32_t connection = high_list[entry];
+    applied -= weights[connection] * values[ToLowEnd(ends[connection])];
+  }
+  for (std::uint32_t connection = connections.low_first; connection < connections.low_end; ++connection) {
+    applied -= weights[connection] * values[ToHighEnd(ends[connection])];
+  }
+  return applied;
+}
+
+// Finds the place of `cell` in `cells` (ascending, `count` entries), or `count` when it is absent.
+FLUIDITY_CPU_AND_GPU inline std::uint32_t
+FindPlaceOfCellIn(const std::uint32_t* cells, std::uint32_t count, std::uint32_t cell) noexcept {
+  std::uint32_t low = 0;
+  std::uint32_t high = count;
+  while (low < high) {
+    const std::uint32_t middle = low + ((high - low) / 2);
+    if (cells[middle] < cell) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  return low < count && cells[low] == cell ? low : count;
+}
+
+// Builds the matrix of the direct solve of blob `blob_index` in its room of direct_solve_factors, as ApplyBlobMatrix
+// does on the CPU, and factors it in place with ComputeCholeskyFactorInPlace: for each unknown (a cell of the blob at
+// its terminal rung, less the grounded first cell of a kSealed blob) its own weight plus the weights of its
+// connections, added in the order the header states, and the negated weight of each connection between two unknowns, in
+// the lower triangle. A blob that has no room, or no unknown, writes nothing. The failure is at the blob's first cell,
+// in pass kPassLadderFactors at the blob index: a blob with no terminal rung or a connection to a cell outside the
+// blob's list (kInternalFault, magnitude the blob index), a pivot that is not above 0 (kEquationsNotPositive) or a
+// value that is not finite (kNotFinite), the pivot as magnitude.
+FLUIDITY_CPU_AND_GPU inline OfferedFailure
+ApplyBlobFactorAt(const LadderStepArrays& arrays, std::uint32_t blob_index) noexcept {
+  const LadderBlobEnd& blob_end = arrays.blob_ends[blob_index];
+  const std::uint64_t failure_key = ToLadderFactorFailureKey(blob_index);
+  const PressureBlob& blob = arrays.blobs[blob_index];
+  if (blob_end.terminal_rung == 0) {
+    return {
+        .failure_key = failure_key,
+        .failure =
+            PressureFailure{.error = PressureError::kInternalFault, .magnitude = static_cast<double>(blob_index)},
+    };
+  }
+  const std::uint32_t unknown_count = ComputeUnknownCountOfBlob(blob_end.cell_count, blob.blob_class);
+  if (blob_end.factor_offset == grid::kNoIndex || unknown_count == 0) {
+    return {};
+  }
+  const LadderRung& terminal_rung = arrays.rungs[blob_end.terminal_rung];
+  const std::uint32_t* cells = arrays.terminal_cells + blob_end.first_terminal_cell;
+  const std::uint32_t cell_count = blob_end.cell_count;
+  const std::uint32_t first_unknown_place = cell_count - unknown_count;
+  double* matrix = arrays.direct_solve_factors + blob_end.factor_offset;
+  for (std::uint32_t value = 0; value < unknown_count * unknown_count; ++value) {
+    matrix[value] = 0.0;
+  }
+  const std::uint64_t* ends = arrays.connection_ends + terminal_rung.first_connection;
+  const double* weights = arrays.connection_weights + terminal_rung.first_connection;
+  const std::uint32_t* high_list = arrays.high_end_lists + terminal_rung.first_connection;
+  for (std::uint32_t place = first_unknown_place; place < cell_count; ++place) {
+    const std::uint32_t unknown = place - first_unknown_place;
+    const std::uint32_t cell = cells[place];
+    const LadderCellConnections connections = FindConnectionsOfCell(arrays, blob_end.terminal_rung, cell);
+    double diagonal = arrays.own_weights[terminal_rung.first_cell + cell];
+    for (std::uint32_t entry = connections.high_first; entry < connections.high_end; ++entry) {
+      const std::uint32_t connection = high_list[entry];
+      const std::uint32_t low_place = FindPlaceOfCellIn(cells, cell_count, ToLowEnd(ends[connection]));
+      if (low_place == cell_count) {
+        return {
+            .failure_key = failure_key,
+            .failure =
+                PressureFailure{.error = PressureError::kInternalFault, .magnitude = static_cast<double>(blob_index)},
+        };
+      }
+      diagonal += weights[connection];
+      if (low_place >= first_unknown_place) {
+        matrix[(unknown * unknown_count) + (low_place - first_unknown_place)] = -weights[connection];
+      }
+    }
+    for (std::uint32_t connection = connections.low_first; connection < connections.low_end; ++connection) {
+      if (FindPlaceOfCellIn(cells, cell_count, ToHighEnd(ends[connection])) == cell_count) {
+        return {
+            .failure_key = failure_key,
+            .failure =
+                PressureFailure{.error = PressureError::kInternalFault, .magnitude = static_cast<double>(blob_index)},
+        };
+      }
+      diagonal += weights[connection];
+    }
+    matrix[(unknown * unknown_count) + unknown] = diagonal;
+  }
+  const CholeskyResult factored = ComputeCholeskyFactorInPlace(matrix, unknown_count);
+  if (factored.error != PressureError::kNone) {
+    return {
+        .failure_key = failure_key,
+        .failure = PressureFailure{
+            .error = factored.error,
+            .cell_index = blob.first_cell_index,
+            .magnitude = factored.pivot,
+        },
+    };
+  }
+  return {};
+}
+
+// ---- The steps of one pass down and up, on the GPU ----
+
+// Offers the failure of the volume error of equation `equation_index` when it is not finite (pass kPassLadderInputs).
+FLUIDITY_CPU_AND_GPU inline OfferedFailure
+CheckInputErrorAt(const EquationArrays& equations, const double* volume_error, std::uint32_t equation_index) noexcept {
+  const std::uint32_t cell_place = equations.cell_equations[equation_index].cell_index.value;
+  if (math::IsFinite(volume_error[cell_place])) {
+    return {};
+  }
+  return {
+      .failure_key = ToLadderInputFailureKey(cell_place),
+      .failure = ToEquationItemFailure(PressureError::kBadInput, volume_error[cell_place], cell_place),
+  };
+}
+
+// Writes values[equation_index]: the volume error of the equation's cell (read at its cell place), the value that the
+// blobs' input totals sum. The sum itself is the equations' run partials, ComputeRunPartialOfBlobAt.
+FLUIDITY_CPU_AND_GPU inline void ApplyVolumeErrorValueAt(
+    const EquationArrays& equations,
+    const double* volume_error,
+    std::uint32_t equation_index,
+    double* values
+) noexcept {
+  values[equation_index] = volume_error[equations.cell_equations[equation_index].cell_index.value];
+}
+
+// Writes values[equation_index] = filled_volume x correction, the value that the blobs' means sum.
+FLUIDITY_CPU_AND_GPU inline void ApplyWeightedCorrectionValueAt(
+    const EquationArrays& equations,
+    const double* corrections,
+    std::uint32_t equation_index,
+    double* values
+) noexcept {
+  values[equation_index] = equations.cell_equations[equation_index].filled_volume * corrections[equation_index];
+}
+
+// Replaces totals[blob] of a kSealed blob by its total per filled volume (the share, ComputeMeanOfBlob); another blob
+// keeps its entry. The failure is at the blob's first cell, in pass kPassLadderInputTotals at the blob index.
+FLUIDITY_CPU_AND_GPU inline OfferedFailure
+ApplyShareOfBlobAt(const PressureBlob* blobs, std::uint32_t blob_index, double* totals) noexcept {
+  const PressureBlob& blob = blobs[blob_index];
+  if (blob.blob_class != BlobClass::kSealed) {
+    return {};
+  }
+  const PieceValue share = ComputeMeanOfBlob(blob, totals[blob_index]);
+  if (share.error != PressureError::kNone) {
+    return {
+        .failure_key = ToLadderInputTotalFailureKey(blob_index),
+        .failure = ToEquationItemFailure(share.error, share.magnitude, blob.first_cell_index.value),
+    };
+  }
+  totals[blob_index] = share.value;
+  return {};
+}
+
+// Writes errors[equation_index]: the volume error of the equation's cell, less its share of the blob's input total when
+// the blob is kSealed (`totals_per_volume` by blob, from ApplyShareOfBlobAt).
+// clang-tidy: the volume errors by cell place and the shares by blob are two arrays of the call, named for what they
+// hold. NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline void ApplyInputErrorAt(
+    const LadderStepArrays& arrays,
+    const double* volume_error,
+    const double* totals_per_volume,
+    std::uint32_t equation_index,
+    double* errors
+) noexcept {
+  const CellEquation& equation = arrays.equations.cell_equations[equation_index];
+  const double volume_error_of_cell = volume_error[equation.cell_index.value];
+  const bool is_sealed = arrays.blobs[equation.blob_index].blob_class == BlobClass::kSealed;
+  errors[equation_index] = is_sealed
+      ? ComputeErrorLessTotalShare(volume_error_of_cell, equation.filled_volume, totals_per_volume[equation.blob_index])
+      : volume_error_of_cell;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// Finds the coarse cell, in rung `rung` + 1, of cell `cell` of rung `rung`, or kNoCoarseCell. Requires: rung + 1 is
+// below the rung count.
+FLUIDITY_CPU_AND_GPU inline std::uint32_t
+FindCoarseCellOfRungCell(const LadderStepArrays& arrays, std::uint32_t rung, std::uint32_t cell) noexcept {
+  return arrays.coarse_cell_of_cell[arrays.rungs[rung + 1].first_member + cell];
+}
+
+// Says whether the Jacobi passes smooth cell `cell` of rung `rung`: its blob goes on to the rung above and, on rung 0,
+// has more than kMaxDirectSolveCells equations (`first_of_equations_by_blob`, the first position of each blob in the
+// equations listed by blob).
+FLUIDITY_CPU_AND_GPU inline bool ComputeIsSmoothedAt(
+    const LadderStepArrays& arrays,
+    std::uint32_t rung_count,
+    std::uint32_t rung,
+    std::uint32_t cell,
+    const std::uint32_t* first_of_equations_by_blob
+) noexcept {
+  if (rung + 1 >= rung_count || FindCoarseCellOfRungCell(arrays, rung, cell) == kNoCoarseCell) {
+    return false;
+  }
+  if (rung > 0) {
+    return true;
+  }
+  const std::uint32_t blob_index = arrays.equations.cell_equations[cell].blob_index;
+  return first_of_equations_by_blob[blob_index + 1] - first_of_equations_by_blob[blob_index] > kMaxDirectSolveCells;
+}
+
+// Writes diagonals[cell] of cell `cell` of rung `rung`.
+FLUIDITY_CPU_AND_GPU inline void
+ApplyDiagonalAt(const LadderStepArrays& arrays, std::uint32_t rung, std::uint32_t cell, double* diagonals) noexcept {
+  diagonals[cell] =
+      rung == 0 ? ComputeRungZeroDiagonalOfEquation(arrays, cell) : ComputeDiagonalOfCell(arrays, rung, cell);
+}
+
+// Writes corrections[cell] of the pass down: the Jacobi correction when the cell is smoothed, else 0.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline void ApplyDownCorrectionAt(
+    const LadderStepArrays& arrays,
+    std::uint32_t rung_count,
+    std::uint32_t rung,
+    std::uint32_t cell,
+    const std::uint32_t* first_of_equations_by_blob,
+    const double* errors,
+    const double* diagonals,
+    double* corrections
+) noexcept {
+  const bool is_smoothed = ComputeIsSmoothedAt(arrays, rung_count, rung, cell, first_of_equations_by_blob);
+  corrections[cell] = is_smoothed ? ComputeJacobiDownCorrection(errors[cell], diagonals[cell]) : 0.0;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// Writes applied[cell]: the equations of rung `rung` applied to `corrections` at the cell.
+FLUIDITY_CPU_AND_GPU inline void ApplyEquationsOfCorrectionsAt(
+    const LadderStepArrays& arrays,
+    std::uint32_t rung,
+    std::uint32_t cell,
+    const double* diagonals,
+    const double* corrections,
+    double* applied
+) noexcept {
+  applied[cell] = rung == 0 ? ComputeRungZeroEquationsOfEquation(arrays, cell, diagonals[cell], corrections)
+                            : ComputeEquationsOfCell(arrays, rung, cell, diagonals[cell], corrections);
+}
+
+// Finds the entries of member_lists of coarse cell `coarse_cell` of rung `rung_above`: the members are grouped by
+// coarse cell, so the group is found by two searches. Writes the first entry to *first_entry and returns the end entry.
+// clang-tidy: a rung and a coarse cell of the rung; the names say which is which.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline std::uint32_t FindMembersOfCoarseCell(
+    const LadderStepArrays& arrays,
+    std::uint32_t rung_above,
+    std::uint32_t coarse_cell,
+    std::uint32_t* first_entry
+) noexcept {
+  const LadderRung& above = arrays.rungs[rung_above];
+  const std::uint32_t* members = arrays.member_lists + above.first_member;
+  const std::uint32_t* coarse_of_lower = arrays.coarse_cell_of_cell + above.first_member;
+  std::uint32_t low = 0;
+  std::uint32_t high = above.member_count;
+  while (low < high) {
+    const std::uint32_t middle = low + ((high - low) / 2);
+    if (coarse_of_lower[members[middle]] < coarse_cell) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  *first_entry = low;
+  std::uint32_t end = low;
+  while (end < above.member_count && coarse_of_lower[members[end]] == coarse_cell) {
+    ++end;
+  }
+  return end;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// Writes coarse_errors[coarse_cell] of the pass down: the remaining errors (error less the equations applied to the
+// correction) of the members of the coarse cell, added in ascending member to a sum that starts at +0.0.
+FLUIDITY_CPU_AND_GPU inline void ApplyCoarseErrorAt(
+    const LadderStepArrays& arrays,
+    std::uint32_t rung_above,
+    std::uint32_t coarse_cell,
+    const double* errors,
+    const double* applied,
+    double* coarse_errors
+) noexcept {
+  std::uint32_t first_entry = 0;
+  const std::uint32_t end_entry = FindMembersOfCoarseCell(arrays, rung_above, coarse_cell, &first_entry);
+  const std::uint32_t* members = arrays.member_lists + arrays.rungs[rung_above].first_member;
+  double coarse_error = 0.0;
+  for (std::uint32_t entry = first_entry; entry < end_entry; ++entry) {
+    coarse_error += ComputeRemainingError(errors[members[entry]], applied[members[entry]]);
+  }
+  coarse_errors[coarse_cell] = coarse_error;
+}
+
+// Adds the correction of the coarse cell to cell `cell` of rung `rung` when it has one (the pass up, piecewise
+// constant).
+FLUIDITY_CPU_AND_GPU inline void ApplyCoarseCorrectionAt(
+    const LadderStepArrays& arrays,
+    std::uint32_t rung,
+    std::uint32_t cell,
+    const double* coarse_corrections,
+    double* corrections
+) noexcept {
+  const std::uint32_t coarse_cell = FindCoarseCellOfRungCell(arrays, rung, cell);
+  if (coarse_cell != kNoCoarseCell) {
+    corrections[cell] += coarse_corrections[coarse_cell];
+  }
+}
+
+// Writes corrections[cell] of the Jacobi pass up on a cell that is smoothed (the remaining error is of the corrections
+// after the coarse correction, `applied`).
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline void ApplyUpCorrectionAt(
+    const LadderStepArrays& arrays,
+    std::uint32_t rung_count,
+    std::uint32_t rung,
+    std::uint32_t cell,
+    const std::uint32_t* first_of_equations_by_blob,
+    const double* errors,
+    const double* diagonals,
+    const double* applied,
+    double* corrections
+) noexcept {
+  if (ComputeIsSmoothedAt(arrays, rung_count, rung, cell, first_of_equations_by_blob)) {
+    corrections[cell] = ComputeJacobiUpCorrection(corrections[cell], errors[cell], applied[cell], diagonals[cell]);
+  }
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// The part of the pass down at blob `blob_index` when it ends at `rung`: a direct solve with its factor, or the Jacobi
+// pass down on each of its cells when it has no factor. The vectors are those of the rung. A blob of more than
+// kMaxDirectSolveCells unknowns with a factor is a fault of FluidiTy (kInternalFault, magnitude the blob index, pass
+// kPassLadderFactors at the blob index).
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyTerminalBlobDownAt(
+    const LadderStepArrays& arrays,
+    std::uint32_t rung,
+    std::uint32_t blob_index,
+    const double* errors,
+    const double* diagonals,
+    double* corrections
+) noexcept {
+  const LadderBlobEnd& blob_end = arrays.blob_ends[blob_index];
+  if (blob_end.terminal_rung != rung) {
+    return {};
+  }
+  const std::uint32_t* cells = arrays.terminal_cells + blob_end.first_terminal_cell;
+  if (blob_end.factor_offset == grid::kNoIndex) {
+    for (std::uint32_t place = 0; place < blob_end.cell_count; ++place) {
+      corrections[cells[place]] = ComputeJacobiDownCorrection(errors[cells[place]], diagonals[cells[place]]);
+    }
+    return {};
+  }
+  const std::uint32_t unknown_count =
+      ComputeUnknownCountOfBlob(blob_end.cell_count, arrays.blobs[blob_index].blob_class);
+  if (unknown_count > kMaxDirectSolveCells) {
+    return {
+        .failure_key = ToLadderFactorFailureKey(blob_index),
+        .failure =
+            PressureFailure{.error = PressureError::kInternalFault, .magnitude = static_cast<double>(blob_index)},
+    };
+  }
+  const std::uint32_t first_unknown_place = blob_end.cell_count - unknown_count;
+  for (std::uint32_t place = 0; place < first_unknown_place; ++place) {
+    corrections[cells[place]] = 0.0;
+  }
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays): a plain array, since GPU code cannot call std::array's member functions.
+  double unknown_values[kMaxDirectSolveCells];
+  for (std::uint32_t unknown = 0; unknown < unknown_count; ++unknown) {
+    unknown_values[unknown] = errors[cells[first_unknown_place + unknown]];
+  }
+  ApplyCholeskySolveInPlace(arrays.direct_solve_factors + blob_end.factor_offset, unknown_count, unknown_values);
+  for (std::uint32_t unknown = 0; unknown < unknown_count; ++unknown) {
+    corrections[cells[first_unknown_place + unknown]] = unknown_values[unknown];
+  }
+  return {};
+}
+
+// The part of the pass up at blob `blob_index` when it ends at `rung` with no factor: the Jacobi pass up on each of its
+// cells (`applied` is the equations applied to the corrections).
+FLUIDITY_CPU_AND_GPU inline void ApplyTerminalBlobUpAt(
+    const LadderStepArrays& arrays,
+    std::uint32_t rung,
+    std::uint32_t blob_index,
+    const double* errors,
+    const double* diagonals,
+    const double* applied,
+    double* corrections
+) noexcept {
+  const LadderBlobEnd& blob_end = arrays.blob_ends[blob_index];
+  if (blob_end.terminal_rung != rung || blob_end.factor_offset != grid::kNoIndex) {
+    return;
+  }
+  const std::uint32_t* cells = arrays.terminal_cells + blob_end.first_terminal_cell;
+  for (std::uint32_t place = 0; place < blob_end.cell_count; ++place) {
+    const std::uint32_t cell = cells[place];
+    corrections[cell] = ComputeJacobiUpCorrection(corrections[cell], errors[cell], applied[cell], diagonals[cell]);
+  }
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// Offers the failure of the correction of equation `equation_index` when it is not finite (pass kPassLadderResults).
+FLUIDITY_CPU_AND_GPU inline OfferedFailure
+CheckResultAt(const EquationArrays& equations, const double* corrections, std::uint32_t equation_index) noexcept {
+  if (math::IsFinite(corrections[equation_index])) {
+    return {};
+  }
+  const std::uint32_t cell_place = equations.cell_equations[equation_index].cell_index.value;
+  return {
+      .failure_key = ToLadderResultFailureKey(cell_place),
+      .failure = ToEquationItemFailure(PressureError::kNotFinite, corrections[equation_index], cell_place),
+  };
+}
+
+// Replaces totals[blob] of a kSealed blob by the volume-weighted mean of its corrections (ComputeMeanOfBlob); another
+// blob keeps its entry. The failure is at the blob's first cell, in pass kPassLadderResultMeans at the blob index.
+FLUIDITY_CPU_AND_GPU inline OfferedFailure
+ApplyResultMeanOfBlobAt(const PressureBlob* blobs, std::uint32_t blob_index, double* totals) noexcept {
+  const PressureBlob& blob = blobs[blob_index];
+  if (blob.blob_class != BlobClass::kSealed) {
+    return {};
+  }
+  const PieceValue mean = ComputeMeanOfBlob(blob, totals[blob_index]);
+  if (mean.error != PressureError::kNone) {
+    return {
+        .failure_key = ToLadderResultMeanFailureKey(blob_index),
+        .failure = ToEquationItemFailure(mean.error, mean.magnitude, blob.first_cell_index.value),
+    };
+  }
+  totals[blob_index] = mean.value;
+  return {};
+}
+
+// Subtracts the blob's mean from corrections[equation_index] when its blob is kSealed, then writes the result to
+// pressure_change[cell place].
+FLUIDITY_CPU_AND_GPU inline void ApplyResultAt(
+    const LadderStepArrays& arrays,
+    const double* means,
+    std::uint32_t equation_index,
+    double* corrections,
+    double* pressure_change
+) noexcept {
+  const CellEquation& equation = arrays.equations.cell_equations[equation_index];
+  if (arrays.blobs[equation.blob_index].blob_class == BlobClass::kSealed) {
+    corrections[equation_index] = ComputeResultLessMean(corrections[equation_index], means[equation.blob_index]);
+  }
+  pressure_change[equation.cell_index.value] = corrections[equation_index];
 }
 
 }  // namespace fluidity::pressure

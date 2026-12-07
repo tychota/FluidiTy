@@ -109,6 +109,30 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  ladder_steps_in_every_thread_order_functional_test
+  SOURCES
+  ladder_steps_in_every_thread_order.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+fluidity_add_test(
+  ladder_on_gpu_functional_test
+  SOURCES
+  ladder_on_gpu.test.cc
+  LABEL
+  gpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+fluidity_add_test(
   ladder_on_random_grids_functional_test
   SOURCES
   ladder_on_random_grids.test.cc

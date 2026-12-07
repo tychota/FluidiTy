@@ -31,6 +31,15 @@
 //   Jacobi pass runs up, and last each kSealed blob loses its volume-weighted mean. Example: a sealed blob of 3 cells
 //   of 1 m3 each with errors 3, 0 and 0 m3/s has the total 3: the cells get 2, -1 and -1 m3/s before the solve, and the
 //   corrections lose their mean after it.
+//   On the GPU (buffers and equations on the GPU, a build with GPU code) both functions run the same steps in the same
+//   order of sums, so the ladder and the result are the CPU's bits: one thread for each coarse cell over its fixed
+//   members, one thread for each coarse connection over its fixed lower connections, one thread for each cell of a rung
+//   over the connections at it (rung 0 in ascending face place; a rung above: the connections of which the cell is the
+//   high end, ascending, then those of which it is the low end, ascending: the order of the CPU's sums into both ends
+//   of a connection), and one thread for each terminal blob for its matrix, its Cholesky factor in direct_solve_factors
+//   and its two triangular solves. The sorts, the groupings and the prefix sums are base's, run on the GPU, and the
+//   build also writes, for the gathers, the connections of each rung listed by their high end
+//   (PressureArrays::ladder_high_end_lists and ladder_high_end_starts). pressure/pressure_ladder_gpu.h is its launches.
 //   Not yet in the ladder: the pair weights of material faces (the g_k terms of step 18) and sealed gas blobs. They
 //   come with the gas group; BuildPressureEquations rejects such inputs until then, so no ladder is built for them.
 //
@@ -108,20 +117,23 @@ struct BuiltLadder {
 //   equations: rung 1 merges the first by halved coordinates into 2 x 2 x 2 = 8 coarse cells and passes the second one
 //   to one (20 coarse cells); each has at most 32 coarse cells, so both end there. The ladder has rungs 0 and 1, and
 //   the call returns 2.
-// Requires: `equations` came from BuildPressureEquations on `buffers`; the buffers and the equations' arrays are on the
-//   CPU; `connection_scale`, when given, is bound to the equations' grid version and block count and lives as long as
-//   the ladder is used.
+// Requires: `equations` came from BuildPressureEquations on `buffers`; the buffers, the equations' arrays and
+//   `connection_scale`, when given, are on one processor, the CPU or the GPU; `connection_scale`, when given, is bound
+//   to the equations' grid version and block count and lives as long as the ladder is used.
 // Scratch: the build overwrites these arrays of the buffers, whatever they held: air_pocket_keys, air_pocket_order,
 //   blob_labels, equation_blob_destinations, equation_blob_order, curvature_cell_destinations, curvature_cell_order,
-//   first_partial_of_group, group_totals, connection_pairs, connection_flags, crossed_piece_destinations and
-//   crossed_piece_order. A later stage that keeps one of them across this call must copy it first. The equations'
-//   arrays (cell_equations, connections, equation_of_cell and the others of BuildPressureEquations) are only read.
+//   first_partial_of_group, group_totals, block_partials (CPU), connection_pairs, connection_flags,
+//   crossed_piece_destinations and crossed_piece_order, and on the GPU also connection_offsets, ladder_scan and the
+//   order buffers; the arrays ladder_high_end_lists and ladder_high_end_starts are the ladder's own. A later stage that
+//   keeps one of them across this call must copy it first. The equations' arrays (cell_equations, connections,
+//   equation_of_cell and the others of BuildPressureEquations) are only read.
 // Fails: each failure's cell_index, face_piece_index and magnitude are as stated; limit is the bytes held for
 //   kOutOfMemory and 0 otherwise.
 //        kWrongStageOrder   `equations` is not the build the buffers hold (rebuilt since, or the last build failed);
 //                           magnitude is its build number. Nothing changes.
 //        kWrongGridVersion  `connection_scale` is bound to another grid version or block count than the equations
-//        kRunOnCallFailed   the buffers are not on the CPU
+//        kRunOnCallFailed   the buffers are on the GPU in a build without GPU code, or `connection_scale` is on another
+//                           processor than the buffers
 //        kBadInput          a scale of a connection that is not in 0..1 or not finite (face_piece_index is the first
 //                           such connection, magnitude the value); a smoothed cell (an equation of a blob above 32
 //                           equations) whose diagonal on rung 0, its squeeze allowance plus the weights of all its
@@ -179,12 +191,14 @@ std::expected<int, PressureFailure> BuildPressureLadder(
 //   volume error in an equation cell is finite. The scale the ladder was built with (BuiltLadder::connection_scale)
 //   is still alive and unchanged.
 // Scratch: overwrites block_partials, group_totals, first_partial_of_group, blob_labels and
-//   equation_blob_destinations of the buffers, and ladder_corrections and ladder_errors (the vectors of the rungs); it
+//   equation_blob_destinations of the buffers, and ladder_corrections and ladder_errors (the vectors of the rungs); on
+//   the GPU also connection_offsets, equation_blob_order and the order buffers (the equations listed by blob); it
 //   changes no solve vector and no array of the equations or of the ladder.
 // Fails: kWrongStageOrder   `equations` is not the build the buffers hold, or the ladder was not built for it (no
 //                           ladder, or built for other equations); magnitude is the build number of `equations`
 //        kWrongGridVersion  an array is bound to another grid version or block count
-//        kRunOnCallFailed   the buffers or an array are not on the CPU
+//        kRunOnCallFailed   the buffers or an array are not on one processor, or are on the GPU in a build without GPU
+//                           code
 //        kBadInput          a volume error in an equation cell is not finite (cell_index the cell, magnitude the
 //                           value); a scratch array of the buffers is too short for the grid's cell places
 //        kOutOfMemory       the buffers' ladder vectors are too small for the rungs of the ladder

@@ -18,6 +18,7 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_ladder_steps.h"
 #include "fluidity/pressure/pressure_memory_estimate.h"
 
 namespace fluidity::pressure {
@@ -99,6 +100,9 @@ std::vector<std::uint64_t> BuildArrayBytes(const PressureArrays& arrays, bool ha
   bytes.push_back(ComputeBufferByteCount(arrays.ladder_terminal_cells));
   bytes.push_back(ComputeBufferByteCount(arrays.ladder_corrections));
   bytes.push_back(ComputeBufferByteCount(arrays.ladder_errors));
+  bytes.push_back(ComputeBufferByteCount(arrays.ladder_high_end_lists));
+  bytes.push_back(ComputeBufferByteCount(arrays.ladder_high_end_starts));
+  bytes.push_back(ComputeBufferByteCount(arrays.ladder_scan));
   bytes.push_back(ComputeBufferByteCount(arrays.direct_solve_factors));
   bytes.push_back(ComputeBufferByteCount(arrays.solve_vectors));
   bytes.push_back(ComputeBufferByteCount(arrays.blob_labels));
@@ -206,6 +210,9 @@ void CheckLadderAndSolveCounts(const PressureArrays& arrays) {
       BuildCountCheck("ladder terminal cells", arrays.ladder_terminal_cells.size(), 640),
       BuildCountCheck("ladder corrections", arrays.ladder_corrections.size(), 10490),
       BuildCountCheck("ladder errors", arrays.ladder_errors.size(), 10490),
+      BuildCountCheck("ladder high end lists", arrays.ladder_high_end_lists.size(), 39150),
+      BuildCountCheck("ladder high end starts", arrays.ladder_high_end_starts.size(), 9850 + kMaxLadderRungs),
+      BuildCountCheck("ladder scan", arrays.ladder_scan.size(), 2401),
       BuildCountCheck("direct-solve factors", arrays.direct_solve_factors.size(), 20480),
       BuildCountCheck("solve vector copies", arrays.solve_vectors.size(), kSolveVectorCount),
       BuildCountCheck("last solve vector", arrays.solve_vectors[kSolveVectorCount - 1].size(), 640),

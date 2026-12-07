@@ -15,6 +15,7 @@
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/ladder_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
@@ -25,12 +26,12 @@ bool ComputeIsAllLiquid(grid::CellId /*cell*/, Vec3 /*centre*/) {
   return true;
 }
 
-// BuildPressureLadder has no GPU half yet (Task 43), and a machine without a GPU holds no GPU array, so the ladder is
-// never handed GPU buffers: the grid and the buffers on the GPU fail to build with kRunOnCallFailed, before the call is
-// reached, and the same scene on the CPU builds its ladder in a build with GPU code. The processor check of the call
-// itself (kRunOnCallFailed for buffers that are not on the CPU) cannot be reached with GPU buffers here, so it is
-// compiled, not run.
-TEST(BuildPressureLadder, GpuWithoutAGpu_IsRunOnCallFailed) {
+// A machine without a GPU holds no GPU array, so neither function of the ladder is ever handed GPU buffers: the grid
+// and the buffers on the GPU fail to build with kRunOnCallFailed, before either call is reached, and the same scene on
+// the CPU builds its ladder and applies a pass in a build with GPU code (the GPU branch of both functions is compiled,
+// not run). The processor check of each call itself (kRunOnCallFailed for buffers or arrays that are not on one
+// processor) cannot be reached with GPU buffers here.
+TEST(PressureLadder, GpuWithoutAGpu_IsRunOnCallFailed) {
   const std::expected<grid::TestGrid, grid::GridFailure> gpu_grid =
       BuildBoxGrid(RunOn::kGpu, {}, 0.1, {.x = 4, .y = 4, .z = 4});
   ASSERT_FALSE(gpu_grid.has_value());
@@ -52,6 +53,13 @@ TEST(BuildPressureLadder, GpuWithoutAGpu_IsRunOnCallFailed) {
   const std::expected<int, PressureFailure> rung_count = BuildPressureLadder(*equations, nullptr, *scene->held.buffers);
   ASSERT_TRUE(rung_count.has_value());
   EXPECT_EQ(*rung_count, 2);
+
+  auto volume_error = BuildHeldCellValues<double>(cpu_grid->grid, 1e-6);
+  auto pressure_change = BuildHeldCellValues<double>(cpu_grid->grid, 0.0);
+  ASSERT_TRUE(volume_error.has_value() && pressure_change.has_value());
+  const std::expected<void, PressureFailure> applied =
+      ApplyPressureLadder(*equations, volume_error->values, pressure_change->values, *scene->held.buffers);
+  EXPECT_TRUE(applied.has_value());
 }
 
 }  // namespace

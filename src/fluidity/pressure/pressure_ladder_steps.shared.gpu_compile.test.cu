@@ -2,7 +2,9 @@
 //
 // The GPU functions below are never launched. Compiling them in the CUDA container makes the CUDA compiler read the
 // steps of the ladder (the merged cell, the per-block numbering of rung 1, the sums of a coarse cell, the Cholesky
-// factor of a blob and the steps of one pass down and up) in GPU code. A shared header that includes a CPU-only header
+// factor of a blob and the steps of one pass down and up, and the steps of the GPU half: the gathers of a cell, the
+// keys of the coarse connections, the terminal blobs, the factor of a blob's matrix and the launches of a pass) in GPU
+// code. A shared header that includes a CPU-only header
 // fails to compile in the CUDA container. That compile is the proof; the tests only take the functions' addresses,
 // which needs no GPU.
 
@@ -115,6 +117,75 @@ __global__ void WriteSolutionsOfBlobs(const double* factors, const std::uint32_t
       unknown_counts[blob],
       values + (blob * kMaxDirectSolveCells)
   );
+}
+
+// One thread per item of the build launches of the GPU half: the weights of rung 0, the checks, the keys of the coarse
+// connections, the terminal blobs and the factor of a blob's matrix.
+__global__ void WriteBuildSteps(
+    const LadderStepArrays* arrays,
+    const LadderRungOneCall* call,
+    const std::uint32_t* blob_equation_counts,
+    const std::uint32_t* coarse_of_lower,
+    const std::uint64_t* lower_ends,
+    const std::uint32_t* first_of_group,
+    const std::uint32_t* cells_by_blob,
+    double* weights_zero,
+    double* values,
+    std::uint64_t* keys,
+    std::uint32_t* words,
+    std::uint64_t* failure_keys
+) {
+  const std::uint32_t item = threadIdx.x;
+  ApplyRungZeroConnectionWeightAt(*arrays, item, weights_zero);
+  values[item] = ComputeRungZeroOwnWeightOfEquation(*arrays, item) + ComputeRungZeroDiagonalOfEquation(*arrays, item);
+  failure_keys[item] = CheckScaleOfConnectionAt(*arrays, item).failure_key
+      ^ CheckSmoothedDiagonalAt(*arrays, blob_equation_counts, item).failure_key
+      ^ ApplyBlobFactorAt(*arrays, item).failure_key;
+  words[item] = static_cast<std::uint32_t>(ComputeMergingSizeLevelOfEquation(*call, item))
+      + ComputeFactorValueCountOfBlobAt(*arrays, item) + ComputeTerminalCellCountOfBlobAt(first_of_group, item);
+  keys[item] = ComputeCoarseConnectionKeyOfRungZeroAt(arrays->equations.connections, coarse_of_lower, item)
+      ^ ComputeCoarseConnectionKeyAt(lower_ends, coarse_of_lower, item);
+  ApplyTerminalBlobAt(*arrays, first_of_group, cells_by_blob, item, 1, 0);
+  failure_keys[item] ^= ApplyCoarseConnectionAt(*arrays, values, words, keys, words, 0, item, 0, 1).failure_key
+      ^ ApplyCoarseOwnWeightAt(*arrays, words, words, values, words, 0, item).failure_key;
+}
+
+// One thread per item of the launches of one pass down and up on the GPU.
+__global__ void WritePassSteps(
+    const LadderStepArrays* arrays,
+    const double* volume_error,
+    const std::uint32_t* first_of_equations_by_blob,
+    double* values,
+    double* more_values,
+    std::uint64_t* failure_keys
+) {
+  const std::uint32_t item = threadIdx.x;
+  failure_keys[item] = CheckInputErrorAt(arrays->equations, volume_error, item).failure_key
+      ^ ApplyShareOfBlobAt(arrays->blobs, item, values).failure_key
+      ^ ApplyTerminalBlobDownAt(*arrays, 1, item, values, more_values, values).failure_key
+      ^ CheckResultAt(arrays->equations, values, item).failure_key
+      ^ ApplyResultMeanOfBlobAt(arrays->blobs, item, values).failure_key;
+  ApplyVolumeErrorValueAt(arrays->equations, volume_error, item, values);
+  ApplyWeightedCorrectionValueAt(arrays->equations, values, item, more_values);
+  ApplyInputErrorAt(*arrays, volume_error, values, item, more_values);
+  ApplyDiagonalAt(*arrays, 1, item, values);
+  ApplyDownCorrectionAt(*arrays, 3, 1, item, first_of_equations_by_blob, values, more_values, values);
+  ApplyEquationsOfCorrectionsAt(*arrays, 1, item, values, more_values, values);
+  ApplyCoarseErrorAt(*arrays, 1, item, values, more_values, values);
+  ApplyCoarseCorrectionAt(*arrays, 1, item, more_values, values);
+  ApplyUpCorrectionAt(*arrays, 3, 1, item, first_of_equations_by_blob, values, more_values, values, more_values);
+  ApplyTerminalBlobUpAt(*arrays, 1, item, values, more_values, values, more_values);
+  ApplyResultAt(*arrays, values, item, more_values, values);
+}
+
+TEST(WriteBuildSteps, BuiltForTheGpu_HasAnAddress) {
+  const auto function_address = &WriteBuildSteps;
+  EXPECT_NE(function_address, nullptr);
+}
+
+TEST(WritePassSteps, BuiltForTheGpu_HasAnAddress) {
+  const auto function_address = &WritePassSteps;
+  EXPECT_NE(function_address, nullptr);
 }
 
 TEST(WriteCoarseCellsOfBlocks, BuiltForTheGpu_HasAnAddress) {

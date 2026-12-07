@@ -13,6 +13,7 @@
 #include "fluidity/base/stable_order.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_ladder_steps.h"
 
 namespace fluidity::pressure {
 namespace {
@@ -294,6 +295,9 @@ TEST(BuildPressureMemoryEstimate, EntryList_IsTheHandCountedListInOrder) {
       BuildExpectedEntry("pressure: ladder terminal cells", 640U * 4U),
       BuildExpectedEntry("pressure: ladder corrections", 10490U * 8U),
       BuildExpectedEntry("pressure: ladder errors", 10490U * 8U),
+      BuildExpectedEntry("pressure: ladder high end lists", 39150U * 4U),
+      BuildExpectedEntry("pressure: ladder high end starts", (9850U + kMaxLadderRungs) * 4U),
+      BuildExpectedEntry("pressure: ladder scan", 2401U * 4U),
       BuildExpectedEntry("pressure: direct-solve factors", 32U * 640U * 8U),
       BuildExpectedEntry("pressure: solve vectors", 7U * 640U * 8U),
       BuildExpectedEntry("pressure: blob labels", 640U * 4U),
