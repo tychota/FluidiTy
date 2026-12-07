@@ -1,9 +1,10 @@
 // Proves that the shared header pressure/pressure_ladder_steps.h compiles as GPU code: label no_gpu.
 //
 // The GPU functions below are never launched. Compiling them in the CUDA container makes the CUDA compiler read the
-// steps of the ladder (the merged cell, the per-block numbering of rung 1, the sums of a coarse cell and the Cholesky
-// factor of a blob) in GPU code. A shared header that includes a CPU-only header fails to compile in the CUDA
-// container. That compile is the proof; the tests only take the functions' addresses, which needs no GPU.
+// steps of the ladder (the merged cell, the per-block numbering of rung 1, the sums of a coarse cell, the Cholesky
+// factor of a blob and the steps of one pass down and up) in GPU code. A shared header that includes a CPU-only header
+// fails to compile in the CUDA container. That compile is the proof; the tests only take the functions' addresses,
+// which needs no GPU.
 
 #include <gtest/gtest.h>
 
@@ -79,6 +80,43 @@ __global__ void WriteFactorsOfBlobs(
   error_unknowns[blob] = result.error == PressureError::kNone ? 0U : result.unknown + 1U;
 }
 
+// One thread per cell of a rung: the Jacobi correction down and up, with the remaining error between.
+__global__ void WriteJacobiCorrections(
+    const double* errors,
+    const double* diagonals,
+    const double* equations_of_correction,
+    double* corrections
+) {
+  const std::uint32_t cell = threadIdx.x;
+  const double down = ComputeJacobiDownCorrection(errors[cell], diagonals[cell]);
+  corrections[cell] = ComputeJacobiUpCorrection(down, errors[cell], equations_of_correction[cell], diagonals[cell]);
+}
+
+// One thread per equation cell: the error less the share of its blob's total, and the correction less the blob's mean.
+__global__ void WriteSealedBlobShares(
+    const double* errors,
+    const double* filled_volumes,
+    const double* totals_per_volume,
+    const double* means,
+    const std::uint32_t* blobs,
+    double* shared_errors,
+    double* centred_corrections
+) {
+  const std::uint32_t cell = threadIdx.x;
+  shared_errors[cell] = ComputeErrorLessTotalShare(errors[cell], filled_volumes[cell], totals_per_volume[blobs[cell]]);
+  centred_corrections[cell] = ComputeResultLessMean(errors[cell], means[blobs[cell]]);
+}
+
+// One thread per blob that is solved directly: the solve with its factor.
+__global__ void WriteSolutionsOfBlobs(const double* factors, const std::uint32_t* unknown_counts, double* values) {
+  const std::uint32_t blob = threadIdx.x;
+  ApplyCholeskySolveInPlace(
+      factors + (blob * kMaxDirectSolveCells * kMaxDirectSolveCells),
+      unknown_counts[blob],
+      values + (blob * kMaxDirectSolveCells)
+  );
+}
+
 TEST(WriteCoarseCellsOfBlocks, BuiltForTheGpu_HasAnAddress) {
   const auto function_address = &WriteCoarseCellsOfBlocks;
   EXPECT_NE(function_address, nullptr);
@@ -96,6 +134,21 @@ TEST(WriteCoarseConnections, BuiltForTheGpu_HasAnAddress) {
 
 TEST(WriteFactorsOfBlobs, BuiltForTheGpu_HasAnAddress) {
   const auto function_address = &WriteFactorsOfBlobs;
+  EXPECT_NE(function_address, nullptr);
+}
+
+TEST(WriteJacobiCorrections, BuiltForTheGpu_HasAnAddress) {
+  const auto function_address = &WriteJacobiCorrections;
+  EXPECT_NE(function_address, nullptr);
+}
+
+TEST(WriteSealedBlobShares, BuiltForTheGpu_HasAnAddress) {
+  const auto function_address = &WriteSealedBlobShares;
+  EXPECT_NE(function_address, nullptr);
+}
+
+TEST(WriteSolutionsOfBlobs, BuiltForTheGpu_HasAnAddress) {
+  const auto function_address = &WriteSolutionsOfBlobs;
   EXPECT_NE(function_address, nullptr);
 }
 

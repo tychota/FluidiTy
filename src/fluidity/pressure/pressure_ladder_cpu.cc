@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -11,6 +12,7 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
+#include "fluidity/pressure/blob_group_totals.h"
 #include "fluidity/pressure/failure_mapping.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
@@ -20,6 +22,7 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_ladder.h"
 #include "fluidity/pressure/pressure_ladder_steps.h"
+#include "fluidity/pressure/solve_pieces_steps.h"
 
 namespace fluidity::pressure {
 namespace {
@@ -726,6 +729,431 @@ std::expected<int, PressureFailure> BuildRungs(LadderBuild& build) {
   return static_cast<int>(ladder.rung_count);
 }
 
+// ---- One pass down and up ----
+
+// For this file only: everything one pass reads and writes, so the stages take one argument. The vectors of a rung are
+// the cells of the rung in one array: rung 0 (by equation) first, then each rung above after the equations, at its
+// first_cell.
+struct LadderPass {
+  const PressureEquations* equations = nullptr;
+  PressureArrays* arrays = nullptr;
+  const double* connection_scale = nullptr;  // By face place, or null for 1.
+  std::uint32_t equation_count = 0;
+  std::uint32_t rung_count = 0;
+  std::uint32_t blob_count = 0;
+  double* corrections = nullptr;  // Pa, the vectors of the rungs (ladder_corrections).
+  double* errors = nullptr;  // m3/s, the vectors of the rungs (ladder_errors).
+  double* diagonals = nullptr;  // m3/(Pa s), of the cells of one rung (block_partials).
+  double* equations_of_corrections = nullptr;  // m3/s, of the cells of one rung (group_totals).
+  const std::uint32_t* equation_counts_of_blobs = nullptr;  // By blob: its equations on rung 0.
+};
+
+// For this file only: the place of the first cell of `rung` in the vectors of the rungs.
+std::uint32_t ComputeFirstPlaceOfRung(const LadderPass& pass, std::uint32_t rung) {
+  return rung == 0 ? 0 : pass.equation_count + pass.arrays->built_ladder.rungs[rung].first_cell;
+}
+
+// For this file only: the cells of `rung`.
+std::uint32_t ComputeCellCountOfRung(const LadderPass& pass, std::uint32_t rung) {
+  return rung == 0 ? pass.equation_count : pass.arrays->built_ladder.rungs[rung].cell_count;
+}
+
+// For this file only: the coarse cell of `cell` of `rung` in the rung above, or kNoCoarseCell when its blob ended at
+// `rung`. Requires: rung + 1 is below the rung count.
+// clang-tidy: a rung and a cell of the rung; the names say which is which.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+std::uint32_t FindCoarseCellOfCell(const LadderPass& pass, std::uint32_t rung, std::uint32_t cell) {
+  const LadderRung& rung_above = pass.arrays->built_ladder.rungs[rung + 1];
+  return pass.arrays->ladder_coarse_cell_of_cell.data()[rung_above.first_member + cell];
+}
+
+// For this file only: whether the Jacobi passes smooth `cell` of `rung`: its blob goes on to the rung above and, on
+// rung 0, has more than kMaxDirectSolveCells equations (a smaller blob passes one to one into rung 1 and is not
+// smoothed).
+// clang-tidy: a rung and a cell of the rung; the names say which is which.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+bool ComputeIsSmoothed(const LadderPass& pass, std::uint32_t rung, std::uint32_t cell) {
+  if (rung + 1 >= pass.rung_count || FindCoarseCellOfCell(pass, rung, cell) == kNoCoarseCell) {
+    return false;
+  }
+  if (rung > 0) {
+    return true;
+  }
+  const std::uint32_t blob_index = pass.arrays->cell_equations.data()[cell].blob_index;
+  return pass.equation_counts_of_blobs[blob_index] > kMaxDirectSolveCells;
+}
+
+// For this file only: writes the diagonal of each cell of `rung`: its own weight plus the weight of every connection
+// between two cells at it, in m3/(Pa s). On rung 0 the own weight is the squeeze allowance, and the connections to air
+// ends count too (at the weight of the ladder's scale).
+void ApplyDiagonalsOfRung(const LadderPass& pass, std::uint32_t rung) {
+  const PressureArrays& arrays = *pass.arrays;
+  double* diagonals = pass.diagonals;
+  if (rung == 0) {
+    const CellEquation* cell_equations = arrays.cell_equations.data();
+    const CellConnection* connections = arrays.connections.data();
+    for (std::uint32_t equation_index = 0; equation_index < pass.equation_count; ++equation_index) {
+      diagonals[equation_index] = cell_equations[equation_index].squeeze_allowance;
+    }
+    for (std::uint32_t connection_index = 0; connection_index < arrays.equation_arrays.connection_count;
+         ++connection_index) {
+      const CellConnection& connection = connections[connection_index];
+      const double weight = ComputeConnectionWeight(connection, pass.connection_scale);
+      if (connection.equation_low != kNoEquation) {
+        diagonals[connection.equation_low] += weight;
+      }
+      if (connection.equation_high != kNoEquation) {
+        diagonals[connection.equation_high] += weight;
+      }
+    }
+    return;
+  }
+  const LadderRung& this_rung = arrays.built_ladder.rungs[rung];
+  const double* own_weights = arrays.ladder_own_weights.data() + this_rung.first_cell;
+  for (std::uint32_t cell = 0; cell < this_rung.cell_count; ++cell) {
+    diagonals[cell] = own_weights[cell];
+  }
+  const std::uint64_t* ends = arrays.ladder_connection_ends.data() + this_rung.first_connection;
+  const double* weights = arrays.ladder_connection_weights.data() + this_rung.first_connection;
+  for (std::uint32_t connection = 0; connection < this_rung.connection_count; ++connection) {
+    diagonals[ToLowEnd(ends[connection])] += weights[connection];
+    diagonals[ToHighEnd(ends[connection])] += weights[connection];
+  }
+}
+
+// For this file only: writes the equations of `rung` applied to `values` (the cells of the rung) into
+// equations_of_corrections: the diagonal times the value, less the weight of each connection between two cells times
+// the value at the other end. Requires: ApplyDiagonalsOfRung ran for `rung`.
+void ApplyEquationsOfRung(const LadderPass& pass, std::uint32_t rung, const double* values) {
+  const PressureArrays& arrays = *pass.arrays;
+  double* applied = pass.equations_of_corrections;
+  const std::uint32_t cell_count = ComputeCellCountOfRung(pass, rung);
+  for (std::uint32_t cell = 0; cell < cell_count; ++cell) {
+    applied[cell] = pass.diagonals[cell] * values[cell];
+  }
+  if (rung == 0) {
+    const CellConnection* connections = arrays.connections.data();
+    for (std::uint32_t connection_index = 0; connection_index < arrays.equation_arrays.connection_count;
+         ++connection_index) {
+      const CellConnection& connection = connections[connection_index];
+      if (connection.equation_low == kNoEquation || connection.equation_high == kNoEquation) {
+        continue;
+      }
+      const double weight = ComputeConnectionWeight(connection, pass.connection_scale);
+      applied[connection.equation_low] -= weight * values[connection.equation_high];
+      applied[connection.equation_high] -= weight * values[connection.equation_low];
+    }
+    return;
+  }
+  const LadderRung& this_rung = arrays.built_ladder.rungs[rung];
+  const std::uint64_t* ends = arrays.ladder_connection_ends.data() + this_rung.first_connection;
+  const double* weights = arrays.ladder_connection_weights.data() + this_rung.first_connection;
+  for (std::uint32_t connection = 0; connection < this_rung.connection_count; ++connection) {
+    const std::uint32_t low_cell = ToLowEnd(ends[connection]);
+    const std::uint32_t high_cell = ToHighEnd(ends[connection]);
+    applied[low_cell] -= weights[connection] * values[high_cell];
+    applied[high_cell] -= weights[connection] * values[low_cell];
+  }
+}
+
+// For this file only: the unknowns of the blob's direct solve are solved with its factor: the correction of each of the
+// blob's cells at its terminal rung, written to `corrections` (the cells of the rung); the grounded cell of a kSealed
+// blob gets 0. Requires: the blob has a factor; `errors` and `corrections` are the vectors of the blob's terminal rung.
+std::expected<void, PressureFailure>
+ApplyDirectSolveOfBlob(const LadderPass& pass, std::uint32_t blob_index, const double* errors, double* corrections) {
+  const PressureArrays& arrays = *pass.arrays;
+  const LadderBlobEnd& blob_end = arrays.ladder_blob_ends.data()[blob_index];
+  const std::uint32_t* cells = arrays.ladder_terminal_cells.data() + blob_end.first_terminal_cell;
+  const PressureBlob& blob = pass.equations->blobs[blob_index];
+  const std::uint32_t unknown_count = ComputeUnknownCountOfBlob(blob_end.cell_count, blob.blob_class);
+  if (unknown_count > kMaxDirectSolveCells) {
+    return BuildFailure(PressureError::kInternalFault, static_cast<double>(blob_index));
+  }
+  const std::uint32_t first_unknown_place = blob_end.cell_count - unknown_count;
+  for (std::uint32_t place = 0; place < first_unknown_place; ++place) {
+    corrections[cells[place]] = 0.0;
+  }
+  std::array<double, kMaxDirectSolveCells> unknown_values{};
+  for (std::uint32_t unknown = 0; unknown < unknown_count; ++unknown) {
+    unknown_values[unknown] = errors[cells[first_unknown_place + unknown]];
+  }
+  ApplyCholeskySolveInPlace(
+      arrays.direct_solve_factors.data() + blob_end.factor_offset,
+      unknown_count,
+      unknown_values.data()
+  );
+  for (std::uint32_t unknown = 0; unknown < unknown_count; ++unknown) {
+    corrections[cells[first_unknown_place + unknown]] = unknown_values[unknown];
+  }
+  return {};
+}
+
+// For this file only: the part of the pass down at the blobs that end at `rung`: a direct solve for each blob with a
+// factor, the weighted Jacobi pass down for each blob without one. Requires: ApplyDiagonalsOfRung ran for `rung`.
+std::expected<void, PressureFailure> ApplyTerminalBlobsDown(const LadderPass& pass, std::uint32_t rung) {
+  const PressureArrays& arrays = *pass.arrays;
+  const std::uint32_t first_place = ComputeFirstPlaceOfRung(pass, rung);
+  const double* errors = pass.errors + first_place;
+  double* corrections = pass.corrections + first_place;
+  for (std::uint32_t blob_index = 0; blob_index < pass.blob_count; ++blob_index) {
+    const LadderBlobEnd& blob_end = arrays.ladder_blob_ends.data()[blob_index];
+    if (blob_end.terminal_rung != rung) {
+      continue;
+    }
+    if (blob_end.factor_offset != grid::kNoIndex) {
+      if (const std::expected<void, PressureFailure> solved =
+              ApplyDirectSolveOfBlob(pass, blob_index, errors, corrections);
+          !solved.has_value()) {
+        return solved;
+      }
+      continue;
+    }
+    const std::uint32_t* cells = arrays.ladder_terminal_cells.data() + blob_end.first_terminal_cell;
+    for (std::uint32_t place = 0; place < blob_end.cell_count; ++place) {
+      corrections[cells[place]] = ComputeJacobiDownCorrection(errors[cells[place]], pass.diagonals[cells[place]]);
+    }
+  }
+  return {};
+}
+
+// For this file only: the part of the pass up at the blobs that end at `rung` without a factor: the weighted Jacobi
+// pass up. Requires: ApplyEquationsOfRung ran for `rung` on the corrections.
+void ApplyTerminalBlobsUp(const LadderPass& pass, std::uint32_t rung) {
+  const PressureArrays& arrays = *pass.arrays;
+  const std::uint32_t first_place = ComputeFirstPlaceOfRung(pass, rung);
+  const double* errors = pass.errors + first_place;
+  double* corrections = pass.corrections + first_place;
+  for (std::uint32_t blob_index = 0; blob_index < pass.blob_count; ++blob_index) {
+    const LadderBlobEnd& blob_end = arrays.ladder_blob_ends.data()[blob_index];
+    if (blob_end.terminal_rung != rung || blob_end.factor_offset != grid::kNoIndex) {
+      continue;
+    }
+    const std::uint32_t* cells = arrays.ladder_terminal_cells.data() + blob_end.first_terminal_cell;
+    for (std::uint32_t place = 0; place < blob_end.cell_count; ++place) {
+      const std::uint32_t cell = cells[place];
+      corrections[cell] = ComputeJacobiUpCorrection(
+          corrections[cell],
+          errors[cell],
+          pass.equations_of_corrections[cell],
+          pass.diagonals[cell]
+      );
+    }
+  }
+}
+
+// For this file only: the step of the pass down at `rung`: the zero guess, the Jacobi pass down on the cells that are
+// smoothed, the direct solves and the passes of the blobs that end here, and the remaining error of each cell that
+// goes on, added up into its coarse cell's error in ascending cell (the order of its members).
+std::expected<void, PressureFailure> ApplyPassDownAtRung(const LadderPass& pass, std::uint32_t rung) {
+  const std::uint32_t first_place = ComputeFirstPlaceOfRung(pass, rung);
+  const std::uint32_t cell_count = ComputeCellCountOfRung(pass, rung);
+  const double* errors = pass.errors + first_place;
+  double* corrections = pass.corrections + first_place;
+  ApplyDiagonalsOfRung(pass, rung);
+  for (std::uint32_t cell = 0; cell < cell_count; ++cell) {
+    corrections[cell] =
+        ComputeIsSmoothed(pass, rung, cell) ? ComputeJacobiDownCorrection(errors[cell], pass.diagonals[cell]) : 0.0;
+  }
+  if (const std::expected<void, PressureFailure> ended = ApplyTerminalBlobsDown(pass, rung); !ended.has_value()) {
+    return ended;
+  }
+  if (rung + 1 >= pass.rung_count) {
+    return {};
+  }
+  ApplyEquationsOfRung(pass, rung, corrections);
+  double* coarse_errors = pass.errors + ComputeFirstPlaceOfRung(pass, rung + 1);
+  const std::uint32_t coarse_count = ComputeCellCountOfRung(pass, rung + 1);
+  for (std::uint32_t coarse_cell = 0; coarse_cell < coarse_count; ++coarse_cell) {
+    coarse_errors[coarse_cell] = 0.0;
+  }
+  for (std::uint32_t cell = 0; cell < cell_count; ++cell) {
+    const std::uint32_t coarse_cell = FindCoarseCellOfCell(pass, rung, cell);
+    if (coarse_cell != kNoCoarseCell) {
+      coarse_errors[coarse_cell] += ComputeRemainingError(errors[cell], pass.equations_of_corrections[cell]);
+    }
+  }
+  return {};
+}
+
+// For this file only: the step of the pass up at `rung`: the correction of the coarse cell added to each member
+// (piecewise constant), then the Jacobi pass up on the cells that are smoothed and on the blobs that end here without a
+// factor.
+void ApplyPassUpAtRung(const LadderPass& pass, std::uint32_t rung) {
+  const std::uint32_t first_place = ComputeFirstPlaceOfRung(pass, rung);
+  const std::uint32_t cell_count = ComputeCellCountOfRung(pass, rung);
+  const double* errors = pass.errors + first_place;
+  double* corrections = pass.corrections + first_place;
+  ApplyDiagonalsOfRung(pass, rung);
+  if (rung + 1 < pass.rung_count) {
+    const double* coarse_corrections = pass.corrections + ComputeFirstPlaceOfRung(pass, rung + 1);
+    for (std::uint32_t cell = 0; cell < cell_count; ++cell) {
+      const std::uint32_t coarse_cell = FindCoarseCellOfCell(pass, rung, cell);
+      if (coarse_cell != kNoCoarseCell) {
+        corrections[cell] += coarse_corrections[coarse_cell];
+      }
+    }
+  }
+  ApplyEquationsOfRung(pass, rung, corrections);
+  for (std::uint32_t cell = 0; cell < cell_count; ++cell) {
+    if (ComputeIsSmoothed(pass, rung, cell)) {
+      corrections[cell] = ComputeJacobiUpCorrection(
+          corrections[cell],
+          errors[cell],
+          pass.equations_of_corrections[cell],
+          pass.diagonals[cell]
+      );
+    }
+  }
+  ApplyTerminalBlobsUp(pass, rung);
+}
+
+// For this file only: step 1 of the pass: the error of each equation cell, from `volume_error`, less the share of its
+// blob's input total when the blob is kSealed. Checks every volume error first. The total of each blob is the sum of
+// its volume errors, one partial for each (blob, cell block) pair in ascending cell place and the tree over the
+// partials (ApplyGroupTotalsOfBlobs); the share is by filled_volume.
+std::expected<void, PressureFailure> ApplyInputErrors(const LadderPass& pass, const double* volume_error) {
+  PressureArrays& arrays = *pass.arrays;
+  const CellEquation* cell_equations = arrays.cell_equations.data();
+  for (std::uint32_t equation_index = 0; equation_index < pass.equation_count; ++equation_index) {
+    const std::uint32_t cell_place = cell_equations[equation_index].cell_index.value;
+    if (!math::IsFinite(volume_error[cell_place])) {
+      return std::unexpected(ToEquationItemFailure(PressureError::kBadInput, volume_error[cell_place], cell_place));
+    }
+  }
+  if (const std::expected<void, PressureFailure> totals = ApplyGroupTotalsOfBlobs(
+          arrays,
+          pass.equation_count,
+          pass.blob_count,
+          [&](std::uint32_t equation_index) {
+            return volume_error[cell_equations[equation_index].cell_index.value];
+          }
+      );
+      !totals.has_value()) {
+    return totals;
+  }
+  double* totals_per_volume = arrays.group_totals.data();
+  for (std::uint32_t blob_index = 0; blob_index < pass.blob_count; ++blob_index) {
+    const PressureBlob& blob = pass.equations->blobs[blob_index];
+    if (blob.blob_class != BlobClass::kSealed) {
+      continue;
+    }
+    const PieceValue share = ComputeMeanOfBlob(blob, totals_per_volume[blob_index]);
+    if (share.error != PressureError::kNone) {
+      return std::unexpected(ToEquationItemFailure(share.error, share.magnitude, blob.first_cell_index.value));
+    }
+    totals_per_volume[blob_index] = share.value;
+  }
+  for (std::uint32_t equation_index = 0; equation_index < pass.equation_count; ++equation_index) {
+    const CellEquation& cell_equation = cell_equations[equation_index];
+    const double volume_error_of_cell = volume_error[cell_equation.cell_index.value];
+    const bool is_sealed = pass.equations->blobs[cell_equation.blob_index].blob_class == BlobClass::kSealed;
+    pass.errors[equation_index] = is_sealed ? ComputeErrorLessTotalShare(
+                                                  volume_error_of_cell,
+                                                  cell_equation.filled_volume,
+                                                  totals_per_volume[cell_equation.blob_index]
+                                              )
+                                            : volume_error_of_cell;
+  }
+  return {};
+}
+
+// For this file only: step 6 of the pass: checks that every correction of the cells of rung 0 is finite and removes
+// each kSealed blob's volume-weighted mean from it, in place in the vector of rung 0. The mean is the sum of
+// filled_volume x correction over the blob's filled volume, summed as ApplyZeroMeanToSealedBlobs sums it.
+std::expected<void, PressureFailure> ApplyMeanRemovalToCorrections(const LadderPass& pass) {
+  PressureArrays& arrays = *pass.arrays;
+  const CellEquation* cell_equations = arrays.cell_equations.data();
+  double* corrections = pass.corrections;
+  for (std::uint32_t equation_index = 0; equation_index < pass.equation_count; ++equation_index) {
+    if (!math::IsFinite(corrections[equation_index])) {
+      return std::unexpected(ToEquationItemFailure(
+          PressureError::kNotFinite,
+          corrections[equation_index],
+          cell_equations[equation_index].cell_index.value
+      ));
+    }
+  }
+  if (const std::expected<void, PressureFailure> totals = ApplyGroupTotalsOfBlobs(
+          arrays,
+          pass.equation_count,
+          pass.blob_count,
+          [&](std::uint32_t equation_index) {
+            return cell_equations[equation_index].filled_volume * corrections[equation_index];
+          }
+      );
+      !totals.has_value()) {
+    return totals;
+  }
+  double* means = arrays.group_totals.data();
+  for (std::uint32_t blob_index = 0; blob_index < pass.blob_count; ++blob_index) {
+    const PressureBlob& blob = pass.equations->blobs[blob_index];
+    if (blob.blob_class != BlobClass::kSealed) {
+      continue;
+    }
+    const PieceValue mean = ComputeMeanOfBlob(blob, means[blob_index]);
+    if (mean.error != PressureError::kNone) {
+      return std::unexpected(ToEquationItemFailure(mean.error, mean.magnitude, blob.first_cell_index.value));
+    }
+    means[blob_index] = mean.value;
+  }
+  for (std::uint32_t equation_index = 0; equation_index < pass.equation_count; ++equation_index) {
+    const std::uint32_t blob_index = cell_equations[equation_index].blob_index;
+    if (pass.equations->blobs[blob_index].blob_class == BlobClass::kSealed) {
+      corrections[equation_index] = ComputeResultLessMean(corrections[equation_index], means[blob_index]);
+    }
+  }
+  return {};
+}
+
+// For this file only: the checks of ApplyPressureLadder before anything is read: the equations are the buffers' current
+// build and the ladder was built for them, both arrays are bound to the equations' grid and on the CPU, and the arrays
+// of the buffers that the pass uses hold every cell of the grid and every rung.
+std::expected<void, PressureFailure> CheckInputsOfPass(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& volume_error,
+    const grid::CellValues<double>& pressure_change,
+    const PressureBuffers& buffers
+) {
+  const PressureArrays& arrays = ToPressureArrays(buffers);
+  const bool is_stage_right = equations.arrays == &arrays.equation_arrays && ComputeAreEquationsCurrent(equations)
+      && arrays.built_ladder.equations_build_number == equations.build_number;
+  if (!is_stage_right) {
+    return BuildFailure(PressureError::kWrongStageOrder, static_cast<double>(equations.build_number));
+  }
+  const std::uint32_t block_count = arrays.equation_arrays.cell_block_count;
+  const bool is_input_bound =
+      volume_error.grid_version().value == equations.grid_version.value && volume_error.block_count() == block_count;
+  const bool is_output_bound = pressure_change.grid_version().value == equations.grid_version.value
+      && pressure_change.block_count() == block_count;
+  if (!is_input_bound || !is_output_bound) {
+    return BuildFailure(PressureError::kWrongGridVersion, static_cast<double>(block_count));
+  }
+  const bool is_on_cpu = buffers.run_on() == RunOn::kCpu && volume_error.run_on() == RunOn::kCpu
+      && pressure_change.run_on() == RunOn::kCpu;
+  if (!is_on_cpu) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
+  const std::size_t cell_place_count = std::size_t{block_count} * grid::kCellPlacesPerBlock;
+  const bool is_scratch_enough = arrays.block_partials.size() >= cell_place_count
+      && arrays.group_totals.size() >= cell_place_count && arrays.equation_blob_destinations.size() >= cell_place_count
+      && arrays.blob_labels.size() >= cell_place_count && arrays.first_partial_of_group.size() >= cell_place_count + 1
+      && arrays.ladder_blob_ends.size() >= cell_place_count && arrays.ladder_terminal_cells.size() >= cell_place_count;
+  if (!is_scratch_enough) {
+    return BuildFailure(PressureError::kBadInput);
+  }
+  const BuiltLadder& ladder = arrays.built_ladder;
+  std::uint64_t vector_places_needed = equations.equation_count;
+  if (ladder.rung_count > 1) {
+    const LadderRung& top_rung = ladder.rungs[ladder.rung_count - 1];
+    vector_places_needed += std::uint64_t{top_rung.first_cell} + top_rung.cell_count;
+  }
+  const std::size_t vector_places_held = std::min(arrays.ladder_corrections.size(), arrays.ladder_errors.size());
+  if (vector_places_needed > vector_places_held) {
+    return BuildNoRoomFailure(vector_places_needed, vector_places_held, sizeof(double));
+  }
+  return {};
+}
+
 }  // namespace
 
 std::expected<int, PressureFailure> BuildPressureLadder(
@@ -772,6 +1200,68 @@ std::expected<int, PressureFailure> BuildPressureLadder(
   arrays.built_ladder.equations_build_number = equations.build_number;
   arrays.built_ladder.connection_scale = connection_scale;
   return *rung_count;
+}
+
+std::expected<void, PressureFailure> ApplyPressureLadder(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& volume_error,
+    grid::CellValues<double>& pressure_change,
+    PressureBuffers& buffers
+) {
+  // Steps: 1 check the call  2 the error of each cell, less the share of a sealed blob's input total  3 down, rung by
+  //   rung: the zero guess, Jacobi, the direct solves of the blobs that end, the remaining error gathered  4 up, rung
+  //   by rung: the coarse correction spread, Jacobi  5 check the corrections and remove each sealed blob's mean  6
+  //   write the corrections to the cells of the equations and 0 to every other cell place
+  if (const std::expected<void, PressureFailure> checked =
+          CheckInputsOfPass(equations, volume_error, pressure_change, buffers);
+      !checked.has_value()) {
+    return checked;
+  }
+  PressureArrays& arrays = ToPressureArrays(buffers);
+  const BuiltLadder& ladder = arrays.built_ladder;
+  LadderPass pass;
+  pass.equations = &equations;
+  pass.arrays = &arrays;
+  pass.connection_scale = ladder.connection_scale != nullptr ? ladder.connection_scale->data() : nullptr;
+  pass.equation_count = equations.equation_count;
+  pass.rung_count = ladder.rung_count;
+  pass.blob_count = static_cast<std::uint32_t>(equations.blobs.size());
+  pass.corrections = arrays.ladder_corrections.data();
+  pass.errors = arrays.ladder_errors.data();
+  pass.diagonals = arrays.block_partials.data();
+  pass.equations_of_corrections = arrays.group_totals.data();
+  std::uint32_t* equation_counts_of_blobs = arrays.equation_blob_destinations.data();
+  for (std::uint32_t blob_index = 0; blob_index < pass.blob_count; ++blob_index) {
+    equation_counts_of_blobs[blob_index] = 0;
+  }
+  for (std::uint32_t equation_index = 0; equation_index < pass.equation_count; ++equation_index) {
+    ++equation_counts_of_blobs[arrays.cell_equations.data()[equation_index].blob_index];
+  }
+  pass.equation_counts_of_blobs = equation_counts_of_blobs;
+  if (const std::expected<void, PressureFailure> prepared = ApplyInputErrors(pass, volume_error.data());
+      !prepared.has_value()) {
+    return prepared;
+  }
+  for (std::uint32_t rung = 0; rung < pass.rung_count && pass.equation_count > 0; ++rung) {
+    if (const std::expected<void, PressureFailure> down = ApplyPassDownAtRung(pass, rung); !down.has_value()) {
+      return down;
+    }
+  }
+  for (std::uint32_t rung = pass.equation_count > 0 ? pass.rung_count : 0; rung > 0; --rung) {
+    ApplyPassUpAtRung(pass, rung - 1);
+  }
+  if (const std::expected<void, PressureFailure> centred = ApplyMeanRemovalToCorrections(pass); !centred.has_value()) {
+    return centred;
+  }
+  const std::size_t cell_place_count = std::size_t{arrays.equation_arrays.cell_block_count} * grid::kCellPlacesPerBlock;
+  double* changes = pressure_change.data();
+  for (std::size_t cell_place = 0; cell_place < cell_place_count; ++cell_place) {
+    changes[cell_place] = 0.0;
+  }
+  for (std::uint32_t equation_index = 0; equation_index < pass.equation_count; ++equation_index) {
+    changes[arrays.cell_equations.data()[equation_index].cell_index.value] = pass.corrections[equation_index];
+  }
+  return {};
 }
 
 }  // namespace fluidity::pressure

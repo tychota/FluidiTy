@@ -412,6 +412,12 @@ std::expected<void, PressureFailure> BuildArrays(
   then([&] {
     return walk.TakeBuffer("pressure: ladder terminal cells", arrays.ladder_terminal_cells);
   });
+  then([&] {
+    return walk.TakeBuffer("pressure: ladder corrections", arrays.ladder_corrections);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: ladder errors", arrays.ladder_errors);
+  });
 
   // Entries 6: the solve, the blobs, the sums, the air pockets, the free solids and the progress record.
   then([&] {

@@ -18,6 +18,11 @@
 //   Sums: the own weight of a coarse cell is the weight of its squeeze allowance and of its connections to air ends,
 //   in m3/(Pa s); the number that multiplies its pressure in its equation is that plus the weights of its connections
 //   to other coarse cells.
+//   One pass down and up the ladder (pressure/pressure_ladder.h, ApplyPressureLadder) adds per-cell steps that read and
+//   write each cell of a rung on its own: a weighted Jacobi correction (weight 2/3) down and up, the error that remains
+//   after a correction, and the triangular solves of a blob's Cholesky factor.
+//   Example: a cell with error 3e-6 m3/s and diagonal 2e-8 m3/(Pa s) takes the correction 2/3 x 3e-6 / 2e-8 = 100 Pa
+//   on the way down; its remaining error is the error less its equation applied to the correction.
 //
 // Words:
 //   rung            one of the coarser equation sets of the ladder; rung 0 is the cell equations
@@ -25,10 +30,17 @@
 //   member          a cell of the rung below that is merged into a coarse cell
 //   merge size level the size level whose cells a rung merges into their big cell; 0 when the rung halves coordinates
 //   terminal rung   the rung where a blob has at most kMaxDirectSolveCells cells and is solved directly
+//   correction      Pa. What a pass adds to the pressure of a cell: the Jacobi corrections and the direct solve
+//   error           m3/s. The volume error of a cell that the pass still has to correct; the remaining error is what is
+//                   left after a correction
 // Owns:    kMaxDirectSolveCells, kMaxLadderRungs, kNoCoarseCell, kNoMergeSizeLevel, kBlockCellPlaces, LadderRung,
 //          LadderBlobEnd, kPassLadderScales, kPassLadderOwnWeights, kPassLadderConnectionWeights,
 //          kPassLadderFactors, ToLadderScaleFailureKey, ToLadderOwnWeightFailureKey, ToLadderConnectionFailureKey,
-//          ToLadderFactorFailureKey, ComputeMergedCellId, ComputeSizeLevelOfCell, LadderKey, ComputeIsKeyBefore,
+//          ToLadderFactorFailureKey, kPassLadderInputs, kPassLadderInputTotals, kPassLadderResults,
+//          kPassLadderResultMeans, ToLadderInputFailureKey, ToLadderInputTotalFailureKey, ToLadderResultFailureKey,
+//          ToLadderResultMeanFailureKey, kLadderJacobiWeight, ComputeJacobiDownCorrection, ComputeRemainingError,
+//          ComputeJacobiUpCorrection, ComputeErrorLessTotalShare, ComputeResultLessMean, ApplyCholeskySolveInPlace,
+//          ComputeMergedCellId, ComputeSizeLevelOfCell, LadderKey, ComputeIsKeyBefore,
 //          LadderRungOneCall, LadderRungOneOutputs, ComputeKeyOfEquation, ComputeCoarseCountOfBlockAt,
 //          ApplyCoarseCellsOfBlockAt, ComputeCoarseOwnWeightAt, ComputeCoarseConnectionWeightAt, ToConnectionKey,
 //          ToLowEnd, ToHighEnd, ComputeUnknownCountOfBlob, CholeskyResult, ComputeCholeskyFactorInPlace
@@ -81,6 +93,41 @@ static_assert(kPassLadderScales < kPassLadderOwnWeights, "the passes are in the 
 static_assert(kPassLadderOwnWeights < kPassLadderConnectionWeights, "the passes are in the CPU order");
 static_assert(kPassLadderConnectionWeights < kPassLadderFactors, "the passes are in the CPU order");
 static_assert(kPassLadderFactors < kFailureKeyPassLimit, "a pass number must fit the failure key");
+
+// The passes of the failure keys of ApplyPressureLadder, after those of the build, in the order the CPU half checks
+// them: the volume error of each equation cell (by cell place), the total of each blob, the correction of each
+// equation cell (by cell place) and last the mean of each blob.
+inline constexpr std::uint32_t kPassLadderInputs = 5;
+inline constexpr std::uint32_t kPassLadderInputTotals = 6;
+inline constexpr std::uint32_t kPassLadderResults = 7;
+inline constexpr std::uint32_t kPassLadderResultMeans = 8;
+static_assert(kPassLadderFactors < kPassLadderInputs, "the passes of the pass follow those of the build");
+static_assert(kPassLadderInputs < kPassLadderInputTotals, "the passes are in the order the CPU half checks them");
+static_assert(kPassLadderInputTotals < kPassLadderResults, "the passes are in the CPU order");
+static_assert(kPassLadderResults < kPassLadderResultMeans, "the passes are in the CPU order");
+static_assert(kPassLadderResultMeans < kFailureKeyPassLimit, "a pass number must fit the failure key");
+
+// The failure key of the volume error that is not finite at the equation cell at `cell_place`.
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ToLadderInputFailureKey(std::uint64_t cell_place) noexcept {
+  return ToPressureFailureKey(kPassLadderInputs, cell_place, 0, 1);
+}
+
+// The failure key of the total (or the share of it) of blob `blob_index` that is not finite, or of a blob whose filled
+// volume is not above 0 (the failure carries the blob's first cell).
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ToLadderInputTotalFailureKey(std::uint64_t blob_index) noexcept {
+  return ToPressureFailureKey(kPassLadderInputTotals, blob_index, 0, 1);
+}
+
+// The failure key of the correction that is not finite at the equation cell at `cell_place`.
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ToLadderResultFailureKey(std::uint64_t cell_place) noexcept {
+  return ToPressureFailureKey(kPassLadderResults, cell_place, 0, 1);
+}
+
+// The failure key of the mean of the corrections of blob `blob_index` that is not finite (the failure carries the
+// blob's first cell).
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ToLadderResultMeanFailureKey(std::uint64_t blob_index) noexcept {
+  return ToPressureFailureKey(kPassLadderResultMeans, blob_index, 0, 1);
+}
 
 // The failure key of the scale of the connection at face place `face_place` that is not finite or not in 0..1 (the
 // failure carries the face piece).
@@ -422,6 +469,90 @@ ComputeCholeskyFactorInPlace(double* matrix, std::uint32_t unknown_count) noexce
     }
   }
   return {};
+}
+
+// The weight of the Jacobi pass on a cell: 2/3 of the step to the value that would zero the error of the cell alone.
+// The same weight on the way down and up keeps the pass symmetric.
+inline constexpr double kLadderJacobiWeight = 2.0 / 3.0;
+
+// Computes the correction of the Jacobi pass down, from a zero guess: the weight times the error over the diagonal.
+//
+// Units: error m3/s, diagonal m3/(Pa s), correction Pa.
+// Example: error 3e-6 m3/s and diagonal 2e-8 m3/(Pa s): 2/3 x 150 = 100 Pa.
+// Requires: diagonal above 0 for a cell with a finite result.
+FLUIDITY_CPU_AND_GPU constexpr double ComputeJacobiDownCorrection(double error, double diagonal) noexcept {
+  return kLadderJacobiWeight * (error / diagonal);
+}
+
+// Computes the error that remains after a correction: the error less the equations applied to the correction.
+// Units: m3/s.
+// Example: error 3e-6 and equations(correction) 1e-6: 2e-6.
+// clang-tidy: the error and the equations applied to the correction are two values of one cell, in that order.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU constexpr double ComputeRemainingError(double error, double equations_of_correction) noexcept {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  return error - equations_of_correction;
+}
+
+// Computes the correction of the Jacobi pass up: the correction so far plus the weight times the remaining error over
+// the diagonal. The remaining error is that of the correction so far, after the coarse correction was added.
+//
+// Units: Pa; the error m3/s and the diagonal m3/(Pa s).
+// Example: correction 100 Pa, error 3e-6, equations(correction) 2.7e-6, diagonal 2e-8: 100 + 2/3 x 15 = 110 Pa.
+// clang-tidy: four values of one cell, in the order the sentence gives them.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU constexpr double
+ComputeJacobiUpCorrection(double correction, double error, double equations_of_correction, double diagonal) noexcept {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  return correction + (kLadderJacobiWeight * (ComputeRemainingError(error, equations_of_correction) / diagonal));
+}
+
+// Computes the volume error of an equation cell of a kSealed blob after the blob's input total is removed: the error
+// less the cell's filled_volume times the total per filled volume of the blob. The shares of a blob add to its total,
+// so the blob's errors then add to 0 (to rounding). This is the transpose of removing a mean.
+// Units: error m3/s, filled_volume m3, total_per_volume m3/s per m3.
+// Example: errors 1, 2 and 6 m3/s in cells of 1, 1 and 2 m3: the total is 9 and 9 / 4 = 2.25 per m3; they become -1.25,
+//   -0.25 and 1.5, which add to 0.
+// clang-tidy: three values of one cell, in the order the sentence gives them.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU constexpr double
+ComputeErrorLessTotalShare(double error, double filled_volume, double total_per_volume) noexcept {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  return error - (filled_volume * total_per_volume);
+}
+
+// Computes the correction of an equation cell of a kSealed blob after the blob's volume-weighted mean is removed.
+// Units: Pa.
+// Example: correction 120 Pa and mean 100 Pa: 20 Pa.
+FLUIDITY_CPU_AND_GPU constexpr double ComputeResultLessMean(double correction, double mean) noexcept {
+  return correction - mean;
+}
+
+// Solves L L^T x = b in place for the unknowns of one blob, with the Cholesky factor `factor` that
+// ComputeCholeskyFactorInPlace left (unknown_count x unknown_count, lower triangle, row-major): forward substitution
+// L y = b, then backward substitution L^T x = y, each with one running sum in ascending index of the other unknown.
+//
+// Units: values hold the errors (m3/s) on entry and the corrections (Pa) on return; the factor is in the square root
+//   of m3/(Pa s).
+// Example: the factor {{2, 0}, {1, 2}} of {{4, 2}, {2, 5}} and the values {4, 7}: y = {2, 2.5} and x = {0.375, 1.25}.
+// Requires: `values` holds unknown_count entries; every diagonal entry of the factor is above 0.
+FLUIDITY_CPU_AND_GPU inline void
+ApplyCholeskySolveInPlace(const double* factor, std::uint32_t unknown_count, double* values) noexcept {
+  for (std::uint32_t row = 0; row < unknown_count; ++row) {
+    double remainder = values[row];
+    for (std::uint32_t column = 0; column < row; ++column) {
+      remainder -= factor[(row * unknown_count) + column] * values[column];
+    }
+    values[row] = remainder / factor[(row * unknown_count) + row];
+  }
+  for (std::uint32_t reverse_row = unknown_count; reverse_row > 0; --reverse_row) {
+    const std::uint32_t row = reverse_row - 1;
+    double remainder = values[row];
+    for (std::uint32_t column = row + 1; column < unknown_count; ++column) {
+      remainder -= factor[(column * unknown_count) + row] * values[column];
+    }
+    values[row] = remainder / factor[(row * unknown_count) + row];
+  }
 }
 
 }  // namespace fluidity::pressure

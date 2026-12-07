@@ -95,6 +95,8 @@ std::vector<std::uint64_t> BuildArrayBytes(const PressureArrays& arrays, bool ha
   bytes.push_back(ComputeBufferByteCount(arrays.ladder_coarse_cell_of_cell));
   bytes.push_back(ComputeBufferByteCount(arrays.ladder_blob_ends));
   bytes.push_back(ComputeBufferByteCount(arrays.ladder_terminal_cells));
+  bytes.push_back(ComputeBufferByteCount(arrays.ladder_corrections));
+  bytes.push_back(ComputeBufferByteCount(arrays.ladder_errors));
   bytes.push_back(ComputeBufferByteCount(arrays.direct_solve_factors));
   bytes.push_back(ComputeBufferByteCount(arrays.solve_vectors));
   bytes.push_back(ComputeBufferByteCount(arrays.blob_labels));
@@ -200,6 +202,8 @@ void CheckLadderAndSolveCounts(const PressureArrays& arrays) {
       BuildCountCheck("ladder coarse cell of cell", arrays.ladder_coarse_cell_of_cell.size(), 10490),
       BuildCountCheck("ladder blob ends", arrays.ladder_blob_ends.size(), 640),
       BuildCountCheck("ladder terminal cells", arrays.ladder_terminal_cells.size(), 640),
+      BuildCountCheck("ladder corrections", arrays.ladder_corrections.size(), 10490),
+      BuildCountCheck("ladder errors", arrays.ladder_errors.size(), 10490),
       BuildCountCheck("direct-solve factors", arrays.direct_solve_factors.size(), 20480),
       BuildCountCheck("solve vector copies", arrays.solve_vectors.size(), kSolveVectorCount),
       BuildCountCheck("last solve vector", arrays.solve_vectors[kSolveVectorCount - 1].size(), 640),

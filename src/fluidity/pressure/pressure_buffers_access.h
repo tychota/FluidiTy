@@ -126,6 +126,10 @@ struct PressureArrays {
   Buffer<std::uint32_t> ladder_coarse_cell_of_cell;  // 2 * max_cells.
   Buffer<LadderBlobEnd> ladder_blob_ends;  // One per cell place at most: one per blob.
   Buffer<std::uint32_t> ladder_terminal_cells;  // One per cell place at most: the cells of the blobs' terminal rungs.
+  // Pa and m3/s: the vectors of one pass down and up the ladder (ApplyPressureLadder), max_cells + the cells of rungs 1
+  // and up: rung 0 by equation first, then each rung from rung 1 on at its first_cell after the equations.
+  Buffer<double> ladder_corrections;
+  Buffer<double> ladder_errors;
 
   // Entry group 6: the solve, the blobs, the sums, the air pockets and the free solids.
   Buffer<double> direct_solve_factors;  // max_direct_solve_values, or 32 * max_cells.

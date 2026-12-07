@@ -272,6 +272,8 @@ TEST(BuildPressureMemoryEstimate, EntryList_IsTheHandCountedListInOrder) {
       BuildExpectedEntry("pressure: ladder coarse cell of cell", 10490U * 4U),
       BuildExpectedEntry("pressure: ladder blob ends", 640U * 16U),
       BuildExpectedEntry("pressure: ladder terminal cells", 640U * 4U),
+      BuildExpectedEntry("pressure: ladder corrections", 10490U * 8U),
+      BuildExpectedEntry("pressure: ladder errors", 10490U * 8U),
       BuildExpectedEntry("pressure: direct-solve factors", 32U * 640U * 8U),
       BuildExpectedEntry("pressure: solve vectors", 7U * 640U * 8U),
       BuildExpectedEntry("pressure: blob labels", 640U * 4U),

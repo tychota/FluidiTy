@@ -55,9 +55,10 @@ namespace fluidity::pressure {
 //     connection ends (8 bytes each, the ends being the two coarse cells of a connection packed in one number):
 //     (max(size_level_count
 //     - 1, 1) + 1) * max_face_pieces + 75 * max_cells / 64 items each; the record of each blob (16 bytes) and the cells
-//     of the blobs' terminal rungs (4 bytes), one of each per cell place. The counts are the bound that makes a grid
-//     within its limits never fail kOutOfMemory in BuildPressureLadder; the proof sketch is in
-//     pressure/pressure_memory_estimate.cc, at ComputeLadderCellItems.
+//     of the blobs' terminal rungs (4 bytes), one of each per cell place; the corrections and the errors of one pass
+//     down and up the ladder (8 bytes each, max_cells more than the cells of the rungs: rung 0 by equation, then the
+//     rungs above). The counts are the bound that makes a grid within its limits never fail kOutOfMemory in
+//     BuildPressureLadder; the proof sketch is in pressure/pressure_memory_estimate.cc, at ComputeLadderCellItems.
 //   6 direct-solve factors (max_direct_solve_values doubles, default 32 * max_cells), solve vectors (8 bytes per
 //     cell place, copies 7: p, error, z, d, q, products and volume_error), blob labels, blobs, block partials
 //     (one double per cell place: it serves the grid-wide block partials and the per-group partials, one per

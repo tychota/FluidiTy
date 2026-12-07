@@ -238,6 +238,10 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
       BuildGivenEntry("pressure: ladder coarse cell of cell", ladder_member_items, kIndexBytes),
       BuildCountedEntry("pressure: ladder blob ends", kCell, kElementBytes<LadderBlobEnd>),
       BuildCountedEntry("pressure: ladder terminal cells", kCell, kIndexBytes),
+      // The vectors of one pass down and up the ladder: the correction and the error of every cell of rung 0 (by
+      // equation) and of every cell of the rungs above.
+      BuildGivenEntry("pressure: ladder corrections", ladder_member_items, kDoubleBytes),
+      BuildGivenEntry("pressure: ladder errors", ladder_member_items, kDoubleBytes),
       BuildGivenEntry("pressure: direct-solve factors", direct_solve_values, kDoubleBytes),
       WithCopies(BuildCountedEntry("pressure: solve vectors", kCell, kDoubleBytes), kSolveVectorCount),
 

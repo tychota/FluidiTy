@@ -1,7 +1,7 @@
 // The ladder of the pressure solve: the rungs of coarser equations that correct each iteration of the solve.
 //
 // Purpose: build, from the equations of one build, the coarser sets of equations (the rungs) and the direct solves that
-//   end them, once, so one pass down and up the ladder can correct every iteration of the pressure solve.
+//   end them, once, and apply one pass down and up the ladder, which corrects every iteration of the pressure solve.
 //
 // Idea: rung 0 is the cell equations, with every connection weighted by its flow_per_pressure (times a
 //   connection_scale when one is given) and the terms of free solids left out. Rung 1 merges the cells of rung 0 into
@@ -25,6 +25,12 @@
 //   BuiltLadder::blobs_without_direct_solve and keeps no factor. A blob with no unknown takes no room.
 //   Example: three drops of 10 liquid cells, each touching air, in a ladder with room for 250 values: each has 10
 //   unknowns and needs 100 values, so the first two get factors (100 + 100 <= 250 < 300) and the third is counted.
+//   One pass (ApplyPressureLadder): the volume error of each kSealed blob loses its total, a weighted Jacobi pass runs
+//   down each rung and the remaining error is added up into the coarse cells, each blob that ends is solved with its
+//   factor (or by Jacobi alone when it has no factor), the coarse corrections are spread to their members and a second
+//   Jacobi pass runs up, and last each kSealed blob loses its volume-weighted mean. Example: a sealed blob of 3 cells
+//   of 1 m3 each with errors 3, 0 and 0 m3/s has the total 3: the cells get 2, -1 and -1 m3/s before the solve, and the
+//   corrections lose their mean after it.
 //   Not yet in the ladder: the pair weights of material faces (the g_k terms of step 18) and sealed gas blobs. They
 //   come with the gas group; BuildPressureEquations rejects such inputs until then, so no ladder is built for them.
 //
@@ -33,12 +39,14 @@
 //   coarse cell      the cell of the next rung that a cell is merged into; its members are the cells merged into it
 //   own weight       of a coarse cell: the weight of its squeeze allowance and of its connections to air ends
 //   terminal rung    the rung where a blob has at most 32 cells and is solved directly
-// Owns:    BuiltLadder, BuildPressureLadder
+// Owns:    BuiltLadder, BuildPressureLadder, ApplyPressureLadder
 // Uses:    CPU-only guard (base/cpu_only.h), FaceValues (grid/grid_values.h), LadderRung
-//          (pressure/pressure_ladder_steps.h), PressureEquations (pressure/pressure_equations.h), PressureBuffers
-//          (pressure/pressure_buffers.h), PressureFailure (pressure/pressure_error.h)
+//          (pressure/pressure_ladder_steps.h), CellValues (grid/grid_values.h), PressureEquations
+//          (pressure/pressure_equations.h), PressureBuffers (pressure/pressure_buffers.h), PressureFailure
+//          (pressure/pressure_error.h)
 // Implementation uses: BuildStableOrder and ComputeExclusivePrefixSum (base/stable_order.h), the steps of
-//          pressure/pressure_ladder_steps.h, ToPressureArrays (pressure/pressure_buffers_access.h)
+//          pressure/pressure_ladder_steps.h, ApplyGroupTotalsOfBlobs (pressure/blob_group_totals.h), ComputeMeanOfBlob
+//          (pressure/solve_pieces_steps.h), ToPressureArrays (pressure/pressure_buffers_access.h)
 // Used by: the pressure solve
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure-solve>
 
@@ -129,6 +137,58 @@ struct BuiltLadder {
 std::expected<int, PressureFailure> BuildPressureLadder(
     const PressureEquations& equations,
     const grid::FaceValues<double>* connection_scale,
+    PressureBuffers& buffers
+);
+
+// Applies the ladder once, down and up (step 18): writes into `pressure_change` (Pa) the correction that one pass down
+// and up the ladder of `buffers` gives for the volume errors `volume_error` (m3/s). A search direction of the
+// conjugate gradient is made from it. It is linear, symmetric and positive on each blob (semidefinite on a kSealed
+// blob: the blob's volume vector gives 0).
+//
+// Method (the order matters): 1 each kSealed blob's input total (the sum of its volume errors, in the fixed order
+//   of design step 20) is removed first, shared out by filled_volume: error = volume_error - filled_volume x total /
+//   blob filled_volume. This is the transpose of the mean removal of step 6, so that the pass stays symmetric, and
+//   it makes the right side of a grounded direct solve consistent. 2 The guess is 0. 3 Down, rung by rung: a weighted
+//   Jacobi pass (weight 2/3: correction = 2/3 x error / diagonal), the remaining error error - equations(correction)
+//   gathered into the coarse cells as plain sums in ascending member. A blob of at most 32 equations at rung 0 passes
+//   one to one into rung 1 and is not smoothed at rung 0. 4 At the terminal rung of each blob, a direct solve with
+//   its Cholesky factor (a kSealed blob's first cell, the grounded one, gets 0); a blob with no factor (the room ran
+//   out: BuiltLadder::blobs_without_direct_solve) gets one weighted Jacobi pass down and one up at its terminal
+//   rung instead. 5 Up, rung by rung: the coarse correction is added to each of its members (piecewise constant), then
+//   a second weighted Jacobi pass on the remaining error. 6 Last, each kSealed blob's volume-weighted mean (the sum of
+//   filled_volume x value over the blob's filled_volume, ComputeMeanOfBlob) is removed from the result, so the
+//   blob's mean is 0. Every vector is a double.
+// Units: volume_error m3/s; pressure_change Pa; the diagonal and the weights m3/(Pa s).
+// Order: the sums of the gathers run in ascending member (ascending cell of the rung below); a blob's total and mean
+//   are one partial for each (blob, cell block) pair, in ascending cell place, then math::TreeSum over the blob's
+//   partials in ascending block (design step 20).
+// Example: a blob of 20 liquid cells, each touching air, ends at rung 1 with a direct solve; one call gives
+//   pressure_change with equations(pressure_change) = volume_error to 1e-12 relative (the blob is solved exactly).
+// Requires: `equations` is the build `buffers` holds and the ladder was built for it (BuildPressureLadder, after the
+//   last BuildPressureEquations); `volume_error` and `pressure_change` are CPU arrays bound to the equations' grid
+//   version and block count, and may be one array: volume_error is read in full before pressure_change is written. A
+//   volume error in an equation cell is finite. The scale the ladder was built with (BuiltLadder::connection_scale)
+//   is still alive and unchanged.
+// Scratch: overwrites block_partials, group_totals, first_partial_of_group, blob_labels and
+//   equation_blob_destinations of the buffers, and ladder_corrections and ladder_errors (the vectors of the rungs); it
+//   changes no solve vector and no array of the equations or of the ladder.
+// Fails: kWrongStageOrder   `equations` is not the build the buffers hold, or the ladder was not built for it (no
+//                           ladder, or built for other equations); magnitude is the build number of `equations`
+//        kWrongGridVersion  an array is bound to another grid version or block count
+//        kRunOnCallFailed   the buffers or an array are not on the CPU
+//        kBadInput          a volume error in an equation cell is not finite (cell_index the cell, magnitude the
+//                           value)
+//        kOutOfMemory       the buffers' ladder vectors are too small for the rungs of the ladder
+//        kNotFinite         a blob total, a mean or a result is not finite (cell_index the blob's first cell, or the
+//                           cell of the result)
+//        kInternalFault     a blob with no terminal rung, or a blob whose filled volume is not above 0
+//   On failure `pressure_change` is not written. Every cell place of the grid is written on success: the places with
+//   an equation hold the correction, the others 0.
+// Read: docs/method-paper/fluidity-method.typ <sec-pressure-solve>
+std::expected<void, PressureFailure> ApplyPressureLadder(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& volume_error,
+    grid::CellValues<double>& pressure_change,
     PressureBuffers& buffers
 );
 

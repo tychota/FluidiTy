@@ -121,6 +121,18 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  ladder_preconditioner_functional_test
+  SOURCES
+  ladder_preconditioner.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+fluidity_add_test(
   liquid_surface_curvature_functional_test
   SOURCES
   liquid_surface_curvature.test.cc
