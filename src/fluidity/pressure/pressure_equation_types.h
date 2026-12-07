@@ -80,7 +80,9 @@ struct PressureBlob {
   grid::CellPlaceIndex first_cell_index{.value = grid::kNoIndex};
   BlobClass blob_class = BlobClass::kSealed;
   double filled_volume = 0;  // m3.
-  double incompatible_volume_rate = 0;  // m3/s a kSealed blob cannot absorb. Reported, never subtracted.
+  // m3/s a kSealed blob cannot absorb. The solve takes each cell's share of it (by filled_volume) out of the error it
+  // keeps, so that error sums to 0 over a sealed blob; the check uses the true right side.
+  double incompatible_volume_rate = 0;
   double pressure_offset = 0;  // Pa added to a kSealed blob after the solve.
 };
 

@@ -364,6 +364,67 @@ std::expected<double, PressureFailure> ApplyOperatorToDirection(
   return ApplyOperator(BuildSolveCall(equations, buffers), direction, product);
 }
 
+std::expected<void, PressureFailure> ApplyFreeSolidOutflowRates(
+    const PressureEquations& equations,
+    const double* pressure,
+    double* outflow_rate,
+    PressureBuffers& buffers
+) {
+  if (!ComputeAreEquationsCurrent(equations)) {
+    return BuildFailure(PressureError::kWrongStageOrder, static_cast<double>(equations.build_number));
+  }
+  if (!ComputeIsOnCpu(buffers.run_on()) || !ComputeIsOnCpu(equations.arrays->run_on)) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
+  if (const std::expected<void, PressureFailure> held = CheckBuffersOfSolve(equations, buffers); !held.has_value()) {
+    return held;
+  }
+  const PressureArrays& arrays = ToPressureArrays(buffers);
+  const bool is_scratch = pressure == arrays.block_partials.data() || outflow_rate == arrays.block_partials.data();
+  if (pressure == nullptr || outflow_rate == nullptr || pressure == outflow_rate || is_scratch
+      || equations.blocking_material_face_count > 0 || equations.sealed_gas_blob_count > 0) {
+    return BuildFailure(PressureError::kBadInput);
+  }
+  if (const std::expected<void, PressureFailure> pushes_checked = CheckFreeSolidPushes(equations);
+      !pushes_checked.has_value()) {
+    return pushes_checked;
+  }
+  const SolveCall call = BuildSolveCall(equations, buffers);
+  const EquationArrays& record = *call.record;
+  for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
+    const std::uint32_t cell_place = record.cell_equations[equation_index].cell_index.value;
+    if (!math::IsFinite(pressure[cell_place])) {
+      return BuildCellFailure(PressureError::kBadInput, pressure[cell_place], cell_place);
+    }
+  }
+  if (const std::expected<void, PressureFailure> sums = ApplyFreeSolidPushSums(call, pressure); !sums.has_value()) {
+    return sums;
+  }
+  ApplyFillOfCells(call, outflow_rate, 0.0);
+  return ApplyFreeSolidResponses(call, outflow_rate);
+}
+
+namespace {
+
+// The callback of the tests (ApplyOnIterationDone) and its context; null in production.
+struct IterationCallback {
+  OnIterationDone on_done = nullptr;
+  void* context = nullptr;
+};
+
+IterationCallback& FindIterationCallback() {
+  static IterationCallback callback;
+  return callback;
+}
+
+}  // namespace
+
+void ApplyOnIterationDone(OnIterationDone callback, void* context) {
+  IterationCallback& stored = FindIterationCallback();
+  stored.on_done = callback;
+  stored.context = context;
+}
+
 namespace {
 
 // For this file only: the state of one solve beside the call: the vectors, the limits and what the stop rule needs.
@@ -424,10 +485,9 @@ std::expected<double, PressureFailure> ComputeNormOfRightSide(const SolveState& 
   return std::sqrt(*square_sum);
 }
 
-// For this file only: the true error of the pressure p (solve vector 0) into the error vector (m3/s): error = right
-// side
-// - A p, with the share of each kSealed blob's incompatible volume rate taken out, so the equations of a sealed blob
-// are compatible. Uses solve vectors 4 and 5. Every other cell place is 0.
+// For this file only: the true error of the pressure p (solve vector 0) into the error vector (m3/s):
+// error = right side - A p, with the share of each kSealed blob's incompatible volume rate taken out, so the error of a
+// sealed blob sums to 0 and its equations have a solution. Uses solve vectors 4 and 5. Every other cell place is 0.
 std::expected<void, PressureFailure> ApplyTrueError(const SolveState& state) {
   const EquationArrays& record = *state.call.record;
   const std::expected<double, PressureFailure> applied = ApplyOperator(state.call, state.pressure, state.product);
@@ -526,29 +586,6 @@ std::expected<void, PressureFailure> ApplyCorrection(const SolveState& state, co
     velocity_after[face_place] = corrected.value;
   }
   return {};
-}
-
-// For this file only: the check of the velocity after pressure and the pressure that ApplyCorrection wrote. The motion
-// of each free solid that p causes (the response of each push to p's push sums, in solve vector 1) counts as a flow
-// into the cells it pushes.
-std::expected<FlowImbalanceReport, PressureFailure> RunCheck(const SolveState& state, const SolvedArrays& outputs) {
-  if (const std::expected<void, PressureFailure> sums = ApplyFreeSolidPushSums(state.call, state.pressure);
-      !sums.has_value()) {
-    return std::unexpected(sums.error());
-  }
-  ApplyFillOfCells(state.call, state.error, 0.0);
-  if (const std::expected<void, PressureFailure> responses = ApplyFreeSolidResponses(state.call, state.error);
-      !responses.has_value()) {
-    return std::unexpected(responses.error());
-  }
-  return CheckFlowImbalanceWithFreeSolids(
-      *state.call.equations,
-      *outputs.pressure,
-      *outputs.velocity_after_pressure,
-      state.error,
-      *state.settings,
-      *state.buffers
-  );
 }
 
 // For this file only: the vectors of one iteration after the ladder has made z: rz, the direction, q and dq, the
@@ -692,7 +729,16 @@ ApplyCheckAndRestart(const SolveState& state, const SolvedArrays& outputs, Solve
   if (const std::expected<void, PressureFailure> corrected = ApplyCorrection(state, outputs); !corrected.has_value()) {
     return std::unexpected(corrected.error());
   }
-  const std::expected<FlowImbalanceReport, PressureFailure> report = RunCheck(state, outputs);
+  // The check reads only the velocity and the pressure that ApplyCorrection wrote, and counts the free solids' motion
+  // itself. It overwrites solve vectors 2 to 6, the search direction d (vector 3) among them. That is free here: an
+  // accepted check ends the loop, and a failed one restarts with d = z and no rz before.
+  const std::expected<FlowImbalanceReport, PressureFailure> report = CheckFlowImbalance(
+      *state.call.equations,
+      *outputs.pressure,
+      *outputs.velocity_after_pressure,
+      *state.settings,
+      *state.buffers
+  );
   if (report.has_value()) {
     result.report = *report;
     return true;
@@ -784,6 +830,10 @@ std::expected<SolveResult, PressureFailure> SolveChecked(
     }
     ++result.iteration_count;
     loop.must_iterate = false;
+    const IterationCallback& callback = FindIterationCallback();
+    if (callback.on_done != nullptr) {
+      callback.on_done(callback.context, result.iteration_count, state.error);
+    }
   }
   // Step 3: each kSealed blob's mean pressure goes back to its carried mean, and the blobs get their offset.
   if (const std::expected<void, PressureFailure> offset = ApplyPressureOffset(equations, *outputs.pressure, buffers);

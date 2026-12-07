@@ -6,16 +6,19 @@
 // Idea: one iteration of the conjugate gradient needs q = A d and the number d . q for a search direction d. A is the
 //   cell equations (own term and connections) plus, for each free solid, a rank-one term: the push sums P of d change
 //   the solid's velocity by dt G P, and each cell the solid pushes gains push . (dt G P). Both come from one call, so
-//   the number d . q is exactly the dot of the d and q the call returns. Example: two cells joined by one connection of
-//   5e-8 m3/(Pa s), no squeeze, no free solid, d = (3, 1) Pa: q =
-//   (+1e-7, -1e-7) m3/s and d . q = 3e-7 - 1e-7 = 2e-7 Pa m3/s.
+//   the number d . q is exactly the dot of the d and q the call returns.
+//   Example: two cells joined by one connection of 5e-8 m3/(Pa s), no squeeze, no free solid, d = (3, 1) Pa:
+//   q = (+1e-7, -1e-7) m3/s and d . q = 3e-7 - 1e-7 = 2e-7 Pa m3/s.
+//   The same file holds the two seams of the solve's tests: a callback that changes the error the iteration keeps, and
+//   the volume rate that the free solids take out of each cell for a pressure, which the check of the solve counts.
 //
-// Owns:    ApplyOperatorToDirection
+// Owns:    ApplyOperatorToDirection, ApplyFreeSolidOutflowRates, OnIterationDone, ApplyOnIterationDone
 // Uses:    CPU-only guard (base/cpu_only.h), PressureEquations (pressure/pressure_equations.h), PressureBuffers
 //          (pressure/pressure_buffers.h), PressureFailure (pressure/pressure_error.h)
 // Implementation uses: the steps of pressure/pressure_solve_steps.h, ComputeBlockPartials and ComputeTotalOfBlocks
 //          (pressure/block_sums.h)
-// Used by: pressure/pressure_solve_cpu.cc and the tests of SolvePressure
+// Used by: pressure/pressure_solve_cpu.cc, CheckFlowImbalance (pressure/solve_pieces_cpu.cc) and the tests of
+//          SolvePressure
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure-solve>
 
 #pragma once
@@ -60,5 +63,42 @@ std::expected<double, PressureFailure> ApplyOperatorToDirection(
     double* product,
     PressureBuffers& buffers
 );
+
+// Writes into `outflow_rate` (m3/s, one double for every cell place) the volume rate that the free solids take out of
+// each cell when the pressure is `pressure`: push . (dt G P) summed over the cell's push entries, with P the push sums
+// of `pressure` of each solid; 0 at a place with no push. This is the term of the check (design step 21, the A27 sign
+// -push . dt G P in the volume error).
+//
+// Method: the push sums of every solid (per cell block in ascending push order, then math::TreeSum over the solid's
+//   partials in ascending block, design step 20), then each push adds its response to its cell in the order of the
+//   sorted pushes, as ApplyOperatorToDirection does.
+// Units: pressure in Pa, outflow_rate in m3/s.
+// Requires: `equations` is the last build on `buffers`, on the CPU; `pressure` and `outflow_rate` hold one double for
+//   every cell place and are neither one array nor block_partials of `buffers`; `pressure` is finite in every equation
+//   cell; no blocking-material face and no sealed gas blob; the free solid pushes the equations view are
+//   alive and unchanged. The call overwrites block_partials and the free solid push sums of the build's record.
+// Fails: kWrongStageOrder   `equations` is not the build `buffers` hold
+//        kRunOnCallFailed   the buffers are not on the CPU
+//        kBadInput          `buffers` does not hold `equations`; the arrays are one array or block_partials; a
+//                           push out of range or out of order (magnitude the push); a pressure that is not finite
+//        kNotFinite         an outflow rate or a push sum that is not finite (cell_index the cell when a cell's failed)
+//        On failure `outflow_rate` holds unspecified values.
+std::expected<void, PressureFailure> ApplyFreeSolidOutflowRates(
+    const PressureEquations& equations,
+    const double* pressure,
+    double* outflow_rate,
+    PressureBuffers& buffers
+);
+
+// A test seam of SolvePressure, named after its event. After every iteration the solve calls the callback, when one is
+// set, with the number of iterations done so far and the error the iteration keeps (m3/s, one double for every cell
+// place, the equation cells only). The callback may change that error, as a solver whose kept error drifts from
+// b - A p would: the solve then tests the changed error. No cost when none is set: one test of a null pointer for each
+// iteration.
+using OnIterationDone = void (*)(void* context, int iteration_count, double* kept_error);
+
+// Sets the callback of the next solves, with the `context` it gets, or clears it when `callback` is null. For tests
+// only: call it from the thread that runs the solves, while no solve is running, and clear it before the test ends.
+void ApplyOnIterationDone(OnIterationDone callback, void* context);
 
 }  // namespace fluidity::pressure

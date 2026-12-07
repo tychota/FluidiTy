@@ -25,11 +25,12 @@
 //   push          N s, the change of momentum that the pressures give the liquid of one face piece in one step
 //   face inertia  kg, the mass of that liquid that one push accelerates
 // Owns:    ComputeFaceInertia, ComputePressurePush (without given terms), ApplyPressure, ComputeFlowImbalance,
-//          CheckFlowImbalance, CheckFlowImbalanceWithFreeSolids
+//          CheckFlowImbalance
 // Uses:    CPU-only guard (base/cpu_only.h), CellValues, FaceValues (grid/grid_values.h), PressureEquations
 //          (pressure/pressure_equations.h), PressureBuffers (pressure/pressure_buffers.h), PressureFailure
 //          (pressure/pressure_error.h), SolveSettings, FlowImbalanceReport (pressure/pressure_solve.h)
-// Implementation uses: the steps of pressure/solve_pieces_steps.h, the arrays that PressureEquations::arrays points at
+// Implementation uses: the steps of pressure/solve_pieces_steps.h, ApplyFreeSolidOutflowRates
+//          (pressure/pressure_solve_internal.h), the arrays that PressureEquations::arrays points at
 // Used by: the joint solve of velocity and pressure (viscosity), the pressure solve, the checks and the tests
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure-solve>
 
@@ -146,10 +147,17 @@ std::expected<void, PressureFailure> ComputeFlowImbalance(
 // Method: `velocity` is the velocity after pressure. The check never recomputes it from the pressure and never reads a
 //   vector of a solver: the flow through each connection comes from `velocity` alone (the same arithmetic as
 //   ComputeVolumeError with GivenTerms::kIncluded, so the solid volume rates and the added volume rate count as the
-//   build recorded them), and `pressure` enters only in the squeeze term. For each cell with an equation, in ascending
-//   cell place:
-//     volume_error = flow_imbalance + added_volume_rate - squeeze_allowance (p - carried_pressure)    (m3/s)
+//   build recorded them), and `pressure` enters in the squeeze term and in the free solids' term. For each cell with
+//   an equation, in ascending cell place:
+//     volume_error = flow_imbalance + added_volume_rate - squeeze_allowance (p - carried_pressure)
+//                    - free_solid_outflow_rate                                                     (m3/s)
 //     rate         = |volume_error| / filled_volume                                                   (1/s)
+//   free_solid_outflow_rate is 0 unless the equations hold free solids (EquationArrays::free_solid_count above 0).
+//   Then the check computes it from `pressure` and the pushes of `equations` (free_solid_pushes): the push sums P of
+//   each solid by design step 20's order, the velocity change dt G P of the solid, and for each push of a cell
+//   push . (dt G P), the A27 sign. A free solid that the pressure pushes takes that volume out of the cells it
+//   pushes, so A p = b gives a volume error of 0 with it and not without it. Equations with no free solid keep the
+//   bits of the check without the term.
 //   The sums run one partial for each cell block, in ascending cell place, then math::TreeSum over the partials in
 //   block order (design step 20), so the report does not depend on the order of any thread.
 //     max_volume_error_rate  the largest rate; worst_cell_index the cell of it, the lowest place among equal rates
@@ -169,17 +177,20 @@ std::expected<void, PressureFailure> ComputeFlowImbalance(
 //   volume errors are +0.025 and -0.0375 m3/s, the rates 0.025 and 0.3 1/s, worst_cell_index the cell of S.
 // Requires: `pressure` and `velocity` are on the equations' processor, bound to the equations' grid version and block
 //   count, and are none of the solve vectors 2 to 6 of `buffers`; `buffers` is the buffers that hold `equations`; the
-//   pressure is finite in every equation cell and the velocity at every connection. After a check a solver restarts
-//   from p: the check overwrites the solve vectors 2 to 6 (z, d, q, the products and volume_error), with
-//   block_partials, as scratch, and leaves vectors 0 and 1 alone.
+//   pressure is finite in every equation cell and the velocity at every connection; the free solid pushes the
+//   equations view are alive and unchanged. After a check a solver restarts from p: the check overwrites the solve
+//   vectors 2 to 6 (z, d, q, the products and volume_error), with block_partials and the free solid push sums of the
+//   build's record, as scratch, and leaves vectors 0 and 1 alone. With free solids, solve vector 3 holds the free
+//   solids' volume rates until the volume errors are formed.
 // Fails: kWrongStageOrder   `equations` is not the build its buffers hold
 //        kWrongGridVersion  `pressure` or `velocity` is bound to another grid version or block count
-//        kRunOnCallFailed   the equations and the arrays are not on one processor that can run
+//        kRunOnCallFailed   the equations and the arrays are not on one processor that can run; the equations hold
+//                           free solids and are on the GPU (until the GPU half of the solve is written)
 //        kBadInput          the equations hold sealed gas blobs; `buffers` does not hold `equations`; `pressure` or
 //                           `velocity` is a scratch vector of `buffers`; a setting that is not finite or is below 0;
 //                           a pressure or a velocity that is not finite where it is read (cell_index or
-//                           face_piece_index)
-//        kNotFinite         a flow, a volume error, a rate or a sum that is not finite
+//                           face_piece_index); a free solid push out of range or out of order
+//        kNotFinite         a flow, a push sum, a volume error, a rate or a sum that is not finite
 //        kNotConverged      a cell has |volume_error| above its limit, or the norm rule above fails. std::expected
 //                           carries no report on failure: cell_index is the report's worst_cell_index, magnitude the
 //                           largest rate (1/s) and limit settings.max_volume_error_rate for the cell rule, or the
@@ -190,30 +201,6 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
     const PressureEquations& equations,
     const grid::CellValues<double>& pressure,
     const grid::FaceValues<double>& velocity,
-    const SolveSettings& settings,
-    PressureBuffers& buffers
-);
-
-// The form of CheckFlowImbalance for equations with free solids, which SolvePressure runs: the same check, with the
-// volume that the motion of the free solids takes out of each cell taken from its volume error.
-//
-// Method: as CheckFlowImbalance, except that step 1's volume error of each cell is also reduced by
-//   `free_solid_outflow_rate` of the cell: volume_error = flow_imbalance + added_volume_rate - squeeze_allowance (p -
-//   carried_pressure) - free_solid_outflow_rate. A free solid that the pressure pushes changes its velocity by dt G P
-//   (P the push sums of the pressure, G the solid's inverse mass), and each cell it pushes loses push . (dt G P) per
-//   second; a null array has no such term, and the call is CheckFlowImbalance.
-// Units: free_solid_outflow_rate in m3/s, one double for every cell place, finite in every equation cell.
-// Requires: as CheckFlowImbalance; `free_solid_outflow_rate` is none of the solve vectors 2 to 6 of `buffers` (it may
-// be
-//   vector 0 or 1, which the check leaves alone), and is on the CPU: with equations on the GPU a non-null array fails
-//   with kRunOnCallFailed.
-// Fails: as CheckFlowImbalance; kBadInput also for an array that is a scratch vector, kNotFinite also for a volume
-//   error that is not finite after the term.
-std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceWithFreeSolids(
-    const PressureEquations& equations,
-    const grid::CellValues<double>& pressure,
-    const grid::FaceValues<double>& velocity,
-    const double* free_solid_outflow_rate,
     const SolveSettings& settings,
     PressureBuffers& buffers
 );

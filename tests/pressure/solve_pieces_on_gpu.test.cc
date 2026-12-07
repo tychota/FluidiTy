@@ -500,30 +500,34 @@ PieceFields ComputePiecesOnSide(Side& side, const Case& scene_case) {
   });
 
   // The stop rule: a limit no cell is above gives the report, the default limit gives the failure of the worst cell.
-  const SolveSettings loose = {.max_iterations = 256, .max_volume_error_rate = 1e30};
-  const std::expected<FlowImbalanceReport, PressureFailure> report =
-      CheckFlowImbalance(side.equations, pressure, velocity, loose, *side.buffers);
-  if (report.has_value()) {
-    ApplyWords(
-        results,
-        "report",
-        {
-            report->max_volume_error_rate,
-            static_cast<double>(report->worst_cell_index.value),
-            report->net_volume_change,
-            report->total_volume_change,
-            report->equation_error_norm,
-        }
+  // Equations with free solids are checked on the CPU only until the GPU half of the solve: the GPU gives
+  // kRunOnCallFailed (CheckWithFreeSolidsOnTheGpu_IsRunOnCallFailed), so there is nothing to compare.
+  if (side.equations.arrays->free_solid_count == 0) {
+    const SolveSettings loose = {.max_iterations = 256, .max_volume_error_rate = 1e30};
+    const std::expected<FlowImbalanceReport, PressureFailure> report =
+        CheckFlowImbalance(side.equations, pressure, velocity, loose, *side.buffers);
+    if (report.has_value()) {
+      ApplyWords(
+          results,
+          "report",
+          {
+              report->max_volume_error_rate,
+              static_cast<double>(report->worst_cell_index.value),
+              report->net_volume_change,
+              report->total_volume_change,
+              report->equation_error_norm,
+          }
+      );
+    } else {
+      results.fields.emplace_back("report failure", ToFieldWords(report.error()));
+    }
+    const std::expected<FlowImbalanceReport, PressureFailure> strict =
+        CheckFlowImbalance(side.equations, pressure, velocity, SolveSettings(), *side.buffers);
+    results.fields.emplace_back(
+        "strict check failure",
+        strict.has_value() ? std::vector<std::uint64_t>{} : ToFieldWords(strict.error())
     );
-  } else {
-    results.fields.emplace_back("report failure", ToFieldWords(report.error()));
   }
-  const std::expected<FlowImbalanceReport, PressureFailure> strict =
-      CheckFlowImbalance(side.equations, pressure, velocity, SolveSettings(), *side.buffers);
-  results.fields.emplace_back(
-      "strict check failure",
-      strict.has_value() ? std::vector<std::uint64_t>{} : ToFieldWords(strict.error())
-  );
 
   // The sealed blobs: the zero mean and the pressure offset of a different value in every cell.
   const std::vector<double> blob_values = BuildBlobValues(scene_case, cell_count);
@@ -747,6 +751,29 @@ TEST(SolvePieces, ArrayOnTheCpuBesideEquationsOnTheGpu_IsRunOnCallFailed) {
   const std::expected<void, PressureFailure> mixed = ComputeFaceInertia(gpu_side.equations, cpu_faces);
   ASSERT_FALSE(mixed.has_value());
   EXPECT_EQ(mixed.error().error, PressureError::kRunOnCallFailed);
+}
+
+TEST(SolvePieces, CheckWithFreeSolidsOnTheGpu_IsRunOnCallFailed) {
+  // The first case is the mixed-size scene, which holds a free solid. The check counts the solid's motion on the CPU;
+  // on the GPU it has no such term before the GPU half of the solve, so it fails and never reports a wrong error.
+  const CaseSet set = BuildCases();
+  ASSERT_EQ(set.cases.size(), kCaseCount);
+  const Case& scene_case = set.cases.front();
+  ASSERT_GT(scene_case.cpu_equations.arrays->free_solid_count, 0U);
+  Side cpu_side = BuildCpuSide(scene_case);
+  Side gpu_side = BuildGpuSide(scene_case);
+  const SolveSettings loose = {.max_iterations = 256, .max_volume_error_rate = 1e30};
+  const grid::CellValues<double>& cpu_pressure = cpu_side.MakeCells(scene_case.patterned_pressure);
+  const grid::FaceValues<double>& cpu_velocity = cpu_side.MakeFaces(scene_case.patterned_velocity);
+  const std::expected<FlowImbalanceReport, PressureFailure> cpu_report =
+      CheckFlowImbalance(cpu_side.equations, cpu_pressure, cpu_velocity, loose, *cpu_side.buffers);
+  EXPECT_TRUE(cpu_report.has_value());
+  const grid::CellValues<double>& gpu_pressure = gpu_side.MakeCells(scene_case.patterned_pressure);
+  const grid::FaceValues<double>& gpu_velocity = gpu_side.MakeFaces(scene_case.patterned_velocity);
+  const std::expected<FlowImbalanceReport, PressureFailure> gpu_report =
+      CheckFlowImbalance(gpu_side.equations, gpu_pressure, gpu_velocity, loose, *gpu_side.buffers);
+  ASSERT_FALSE(gpu_report.has_value());
+  EXPECT_EQ(gpu_report.error().error, PressureError::kRunOnCallFailed);
 }
 
 TEST(SolvePieces, StackOfTheGpuFunctions_IsWrittenToTheNotes) {

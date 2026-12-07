@@ -59,6 +59,7 @@
 #include "fluidity/pressure/pressure_equations_steps.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
+#include "fluidity/pressure/pressure_solve_internal.h"
 #include "fluidity/pressure/pressure_status_record.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
 #include "fluidity/pressure/testing/box_scenes.h"
@@ -585,6 +586,29 @@ double ComputeTotalOfValues(const SceneEquations& built, const std::vector<doubl
   return total.has_value() ? *total : 0.0;
 }
 
+// The volume rate that the free solids take out of each cell for the patterned pressure (m3/s by cell place), as the
+// check forms it: the push sums and the responses are per-block sums in a fixed order, not steps of a launch, so the
+// replay takes them from the same call and replays the steps around them.
+std::vector<double> BuildFreeSolidOutflow(const SceneEquations& built, const Patterns& patterns) {
+  std::vector<double> outflow(patterns.pressure.size(), 0.0);
+  const std::expected<void, PressureFailure> done =
+      ApplyFreeSolidOutflowRates(built.equations, patterns.pressure.data(), outflow.data(), *built.scene->held.buffers);
+  EXPECT_TRUE(done.has_value());
+  return outflow;
+}
+
+// Takes the free solids' volume rate out of the volume error of every equation cell, as the check does after step 1.
+void ApplyFreeSolidOutflow(
+    const EquationArrays& record,
+    const std::vector<double>& outflow,
+    std::vector<double>& volume_error
+) {
+  for (std::uint32_t equation = 0; equation < record.equation_count; ++equation) {
+    const std::uint32_t cell_place = record.cell_equations[equation].cell_index.value;
+    volume_error[cell_place] = volume_error[cell_place] - outflow[cell_place];
+  }
+}
+
 TEST(CheckFlowImbalance, ReplayedInEveryThreadOrder_GivesTheCpuReport) {
   const std::optional<SceneEquations> built = BuildMixedEquations();
   ASSERT_TRUE(built.has_value());
@@ -603,6 +627,7 @@ TEST(CheckFlowImbalance, ReplayedInEveryThreadOrder_GivesTheCpuReport) {
   ASSERT_TRUE(cpu.has_value());
   const std::size_t cell_count = ComputeCellPlaceCount(staggered_grid);
   const double step_duration = built->equations.step_duration;
+  const std::vector<double> outflow = BuildFreeSolidOutflow(*built, patterns);
   for (const grid::ReplayLaunch launch : BuildLaunches()) {
     std::vector<double> volume_error(cell_count, 0.0);
     std::vector<double> rates(cell_count, 0.0);
@@ -619,6 +644,7 @@ TEST(CheckFlowImbalance, ReplayedInEveryThreadOrder_GivesTheCpuReport) {
                        volume_error.data()
                    );
                  }).has_value());
+    ApplyFreeSolidOutflow(record, outflow, volume_error);
     EXPECT_FALSE(
         ComputeFailureOfLaunch(record.equation_count, launch, [&](std::uint32_t item) {
           return ApplyErrorTermsAt(
@@ -681,6 +707,7 @@ TEST(CheckFlowImbalance, CellsAboveTheLimit_ReplayFindsTheCpuWorstCell) {
   ASSERT_FALSE(cpu.has_value());
   ASSERT_EQ(cpu.error().error, PressureError::kNotConverged);
   const std::size_t cell_count = ComputeCellPlaceCount(staggered_grid);
+  const std::vector<double> outflow = BuildFreeSolidOutflow(*built, patterns);
   for (const grid::ReplayLaunch launch : BuildLaunches()) {
     std::vector<double> volume_error(cell_count, 0.0);
     std::vector<double> rates(cell_count, 0.0);
@@ -697,6 +724,7 @@ TEST(CheckFlowImbalance, CellsAboveTheLimit_ReplayFindsTheCpuWorstCell) {
                        volume_error.data()
                    );
                  }).has_value());
+    ApplyFreeSolidOutflow(record, outflow, volume_error);
     EXPECT_FALSE(
         ComputeFailureOfLaunch(record.equation_count, launch, [&](std::uint32_t item) {
           return ApplyErrorTermsAt(

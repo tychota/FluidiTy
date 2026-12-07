@@ -24,6 +24,7 @@
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/pressure/flow_imbalance.h"
 #include "fluidity/pressure/free_solid_guide_math.h"
 #include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/liquid_surface.h"
@@ -244,7 +245,10 @@ TEST(SolvePressure, SealedCubeWithLargeCarriedPressure_KeepsMean) {
   ASSERT_NE(solve, nullptr);
   ASSERT_TRUE(solve->result.has_value()) << static_cast<int>(solve->result.error().error);
   const std::size_t place_count = std::size_t{solve->scene->test_grid.grid.counts().cell_blocks} * 64U;
-  const std::vector<double> pressure(solve->pressure.values.data(), solve->pressure.values.data() + place_count);
+  std::vector<double> pressure(place_count);
+  for (std::size_t place = 0; place < place_count; ++place) {
+    pressure[place] = solve->pressure.values.data()[place];
+  }
   EXPECT_NEAR(ComputeMeanOverCells(*solve, pressure), kCarried, kPressureTolerance);
   EXPECT_LE(ComputeLargestErrorOfShape(*solve), kPressureTolerance);
   ASSERT_EQ(solve->result->blobs.size(), 1U);
@@ -253,30 +257,11 @@ TEST(SolvePressure, SealedCubeWithLargeCarriedPressure_KeepsMean) {
 
 // ---- The product of the equations with a free solid ----
 
-// The dense matrix of the equations of `built` over the equation indexes, row by row: the squeeze allowance and the
-// connections' weights, and for each free solid the rank-one block dt push_a^T G push_b over its pushes a and b.
-std::vector<double> BuildDenseMatrix(const PressureEquations& equations, const PressureArrays& arrays) {
+// The rank-one block of every free solid over the equation indexes, one equation after the other: dt push_a^T G push_b
+// for the pushes a and b of one solid (m3/(Pa s)); 0 for every other pair.
+std::vector<double> BuildDenseFreeSolidBlock(const PressureEquations& equations, const PressureArrays& arrays) {
   const std::uint32_t count = equations.equation_count;
   std::vector<double> matrix(std::size_t{count} * count, 0.0);
-  for (std::uint32_t equation = 0; equation < count; ++equation) {
-    matrix[(std::size_t{equation} * count) + equation] += arrays.cell_equations.data()[equation].squeeze_allowance;
-  }
-  for (std::uint32_t index = 0; index < equations.connection_count; ++index) {
-    const CellConnection& connection = arrays.connections.data()[index];
-    const std::uint32_t low = connection.equation_low;
-    const std::uint32_t high = connection.equation_high;
-    const double weight = connection.flow_per_pressure;
-    if (low != kNoEquation) {
-      matrix[(std::size_t{low} * count) + low] += weight;
-    }
-    if (high != kNoEquation) {
-      matrix[(std::size_t{high} * count) + high] += weight;
-    }
-    if (low != kNoEquation && high != kNoEquation) {
-      matrix[(std::size_t{low} * count) + high] -= weight;
-      matrix[(std::size_t{high} * count) + low] -= weight;
-    }
-  }
   for (const FreeSolidPush& first : equations.free_solid_pushes) {
     for (const FreeSolidPush& second : equations.free_solid_pushes) {
       if (first.solid_index != second.solid_index) {
@@ -307,6 +292,37 @@ std::vector<double> BuildDenseMatrix(const PressureEquations& equations, const P
       }
       matrix[(std::size_t{first.equation_index} * count) + second.equation_index] += equations.step_duration * bilinear;
     }
+  }
+  return matrix;
+}
+
+// The dense matrix of the equations of `built` over the equation indexes, one equation after the other: the squeeze
+// allowance and the connections' weights, and for each free solid the rank-one block of BuildDenseFreeSolidBlock.
+std::vector<double> BuildDenseMatrix(const PressureEquations& equations, const PressureArrays& arrays) {
+  const std::uint32_t count = equations.equation_count;
+  std::vector<double> matrix(std::size_t{count} * count, 0.0);
+  for (std::uint32_t equation = 0; equation < count; ++equation) {
+    matrix[(std::size_t{equation} * count) + equation] += arrays.cell_equations.data()[equation].squeeze_allowance;
+  }
+  for (std::uint32_t index = 0; index < equations.connection_count; ++index) {
+    const CellConnection& connection = arrays.connections.data()[index];
+    const std::uint32_t low = connection.equation_low;
+    const std::uint32_t high = connection.equation_high;
+    const double weight = connection.flow_per_pressure;
+    if (low != kNoEquation) {
+      matrix[(std::size_t{low} * count) + low] += weight;
+    }
+    if (high != kNoEquation) {
+      matrix[(std::size_t{high} * count) + high] += weight;
+    }
+    if (low != kNoEquation && high != kNoEquation) {
+      matrix[(std::size_t{low} * count) + high] -= weight;
+      matrix[(std::size_t{high} * count) + low] -= weight;
+    }
+  }
+  const std::vector<double> free_solid_block = BuildDenseFreeSolidBlock(equations, arrays);
+  for (std::size_t entry = 0; entry < matrix.size(); ++entry) {
+    matrix[entry] += free_solid_block[entry];
   }
   return matrix;
 }
@@ -359,24 +375,142 @@ TEST(SolvePressure, FreeSolidRankOne_DqEqualsDirectProduct) {
   }
 }
 
-TEST(SolvePressure, MixedSizeSceneWithFreeSolid_IsAccepted) {
-  // The check counts the flow that the free solid's motion causes, so the rank-one term of the iteration and of the
-  // check agree: the solve of the scene that has a free solid is accepted.
-  auto scene = BuildMixedSizeScene(RunOn::kCpu, {.x = 4, .y = 4, .z = 4}, 0.0);
-  ASSERT_TRUE(scene.has_value());
-  EquationScene& mixed = **scene;
+// The mixed-size scene with its free solid, its equations and the outputs of a solve of it.
+struct MixedSolve {
+  std::unique_ptr<EquationScene> scene;
+  PressureEquations equations;
+  HeldCellValues<double> pressure;
+  HeldFaceValues<double> velocity;
+  SolvedArrays outputs;
+};
+
+// Builds the equations of the mixed-size scene (3 pushes of one free solid) and its output arrays, with a velocity
+// before pressure of 0.05 cos(face place) m/s on every face place, so the solve has work to do (the scene at rest needs
+// no iteration). Null when a builder failed. The solve is not run.
+std::unique_ptr<MixedSolve> BuildMixedSolve() {
+  auto mixed = BuildMixedSizeScene(RunOn::kCpu, {.x = 4, .y = 4, .z = 4}, 0.0);
+  if (!mixed.has_value()) {
+    return nullptr;
+  }
+  auto solve = std::make_unique<MixedSolve>();
+  solve->scene = std::move(*mixed);
+  EquationScene& scene = *solve->scene;
+  const std::size_t face_place_count =
+      std::size_t{scene.test_grid.grid.counts().cell_blocks} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    scene.arrays.velocity_before_pressure.data()[place] = 0.05 * std::cos(static_cast<double>(place));
+  }
   const std::expected<PressureEquations, PressureFailure> equations =
-      BuildPressureEquations(mixed.inputs(), *mixed.held.buffers);
-  ASSERT_TRUE(equations.has_value());
-  auto pressure = BuildHeldCellValues<double>(mixed.test_grid.grid, 0.0);
-  auto velocity = BuildHeldFaceValues<double>(mixed.test_grid.grid, 0.0);
-  ASSERT_TRUE(pressure.has_value() && velocity.has_value());
-  SolvedArrays outputs = {.pressure = &pressure->values, .velocity_after_pressure = &velocity->values};
+      BuildPressureEquations(scene.inputs(), *scene.held.buffers);
+  auto pressure = BuildHeldCellValues<double>(scene.test_grid.grid, 0.0);
+  auto velocity = BuildHeldFaceValues<double>(scene.test_grid.grid, 0.0);
+  if (!equations.has_value() || !pressure.has_value() || !velocity.has_value()) {
+    return nullptr;
+  }
+  solve->equations = *equations;
+  solve->pressure = std::move(*pressure);
+  solve->velocity = std::move(*velocity);
+  solve->outputs = {.pressure = &solve->pressure.values, .velocity_after_pressure = &solve->velocity.values};
+  return solve;
+}
+
+TEST(SolvePressure, MixedSizeSceneWithFreeSolid_IsAcceptedAfterAtLeastOneIteration) {
+  // The check counts the flow that the free solid's motion causes, so the rank-one term of the iteration and of the
+  // check agree: the solve of the scene that has a free solid and has work to do is accepted.
+  std::unique_ptr<MixedSolve> solve = BuildMixedSolve();
+  ASSERT_NE(solve, nullptr);
   const std::expected<SolveResult, PressureFailure> result =
-      SolvePressure(*equations, kDefaultSettings, nullptr, outputs, *mixed.held.buffers);
+      SolvePressure(solve->equations, kDefaultSettings, nullptr, solve->outputs, *solve->scene->held.buffers);
   ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error().error) << " " << result.error().magnitude;
+  EXPECT_GE(result->iteration_count, 1);
   EXPECT_LE(result->report.max_volume_error_rate, kRateLimit);
-  EXPECT_EQ(outputs.step_try, equations->step_try);
+  EXPECT_EQ(solve->outputs.step_try, solve->equations.step_try);
+}
+
+TEST(CheckFlowImbalance, FreeSolidScene_CountsTheSolidsMotionFromThePressureItIsGiven) {
+  // The check is given a pressure that is not the solution (the solved one plus a different shift in every cell) and
+  // the solved velocity. Its report must equal the volume errors formed by hand: the flow imbalance of the velocity,
+  // the added volume rate, the squeeze term, and the free solid's term from the dense rank-one block applied to that
+  // pressure (m3/s). Without the term the report would be another one.
+  std::unique_ptr<MixedSolve> solve = BuildMixedSolve();
+  ASSERT_NE(solve, nullptr);
+  PressureBuffers& buffers = *solve->scene->held.buffers;
+  ASSERT_EQ(solve->equations.free_solid_pushes.size(), 3U);
+  ASSERT_TRUE(SolvePressure(solve->equations, kDefaultSettings, nullptr, solve->outputs, buffers).has_value());
+  const PressureArrays& arrays = ToPressureArrays(buffers);
+  const std::uint32_t count = solve->equations.equation_count;
+  auto shifted = BuildHeldCellValues<double>(solve->scene->test_grid.grid, 0.0);
+  auto flow_imbalance = BuildHeldCellValues<double>(solve->scene->test_grid.grid, 0.0);
+  ASSERT_TRUE(shifted.has_value() && flow_imbalance.has_value());
+  std::vector<double> shifted_by_equation(count);
+  for (std::uint32_t equation = 0; equation < count; ++equation) {
+    const std::uint32_t place = arrays.cell_equations.data()[equation].cell_index.value;
+    shifted_by_equation[equation] =
+        solve->pressure.values.data()[place] + 3.0 + std::sin(static_cast<double>(equation));
+    shifted->values.data()[place] = shifted_by_equation[equation];
+  }
+  ASSERT_TRUE(ComputeFlowImbalance(solve->equations, solve->velocity.values, flow_imbalance->values).has_value());
+  const std::vector<double> block = BuildDenseFreeSolidBlock(solve->equations, arrays);
+  double expected_largest_rate = 0.0;
+  double expected_square_sum = 0.0;
+  double largest_outflow = 0.0;
+  for (std::uint32_t target = 0; target < count; ++target) {
+    const CellEquation& cell = arrays.cell_equations.data()[target];
+    double outflow = 0.0;
+    for (std::uint32_t source = 0; source < count; ++source) {
+      outflow += block[(std::size_t{target} * count) + source] * shifted_by_equation[source];
+    }
+    largest_outflow = std::max(largest_outflow, std::abs(outflow));
+    const double volume_error = flow_imbalance->values.data()[cell.cell_index.value] + cell.added_volume_rate
+        - (cell.squeeze_allowance * (shifted_by_equation[target] - cell.carried_pressure)) - outflow;
+    expected_largest_rate = std::max(expected_largest_rate, std::abs(volume_error) / cell.filled_volume);
+    expected_square_sum += volume_error * volume_error;
+  }
+  ASSERT_GT(largest_outflow, 0.0);
+  const SolveSettings loose = {.max_volume_error_rate = 1e30};
+  const std::expected<FlowImbalanceReport, PressureFailure> report =
+      CheckFlowImbalance(solve->equations, shifted->values, solve->velocity.values, loose, buffers);
+  ASSERT_TRUE(report.has_value());
+  EXPECT_NEAR(report->max_volume_error_rate, expected_largest_rate, 1e-9 * expected_largest_rate);
+  EXPECT_NEAR(report->equation_error_norm, std::sqrt(expected_square_sum), 1e-9 * std::sqrt(expected_square_sum));
+}
+
+TEST(CheckFlowImbalance, FreeSolidSceneAfterTheSolve_IsAcceptedWithTheSolvedArrays) {
+  // The plain check, called alone on the arrays a solve wrote, accepts them and gives the report the solve gave.
+  std::unique_ptr<MixedSolve> solve = BuildMixedSolve();
+  ASSERT_NE(solve, nullptr);
+  PressureBuffers& buffers = *solve->scene->held.buffers;
+  const std::expected<SolveResult, PressureFailure> solved =
+      SolvePressure(solve->equations, kDefaultSettings, nullptr, solve->outputs, buffers);
+  ASSERT_TRUE(solved.has_value());
+  const std::expected<FlowImbalanceReport, PressureFailure> report =
+      CheckFlowImbalance(solve->equations, solve->pressure.values, solve->velocity.values, kDefaultSettings, buffers);
+  ASSERT_TRUE(report.has_value()) << static_cast<int>(report.error().error) << " " << report.error().magnitude;
+  EXPECT_EQ(report->max_volume_error_rate, solved->report.max_volume_error_rate);
+  EXPECT_EQ(report->equation_error_norm, solved->report.equation_error_norm);
+}
+
+TEST(SolvePressure, FreeSolidWithNegativeInverseMass_IsEquationsNotPositive) {
+  // The ladder leaves the free solid's term out, so a negative inverse mass in the build's record does not stop the
+  // build of the ladder or the first rz (above 0). It makes d . A d negative in the first iteration through the
+  // rank-one term dt P^T G P, so the solve fails with kEquationsNotPositive at dq. (An rz at or below 0 needs a ladder
+  // that is not positive, which the direct solve of a blob rejects first, so only the dq half is tested.)
+  std::unique_ptr<MixedSolve> solve = BuildMixedSolve();
+  ASSERT_NE(solve, nullptr);
+  PressureBuffers& buffers = *solve->scene->held.buffers;
+  PressureArrays& arrays = ToPressureArrays(buffers);
+  ASSERT_GT(solve->equations.arrays->free_solid_count, 0U);
+  for (std::uint32_t solid = 0; solid < solve->equations.arrays->free_solid_count; ++solid) {
+    for (std::size_t axis = 0; axis < 6; ++axis) {
+      arrays.guided_inverse_masses.data()[solid].values[axis][axis] = -1e12;
+    }
+  }
+  const std::expected<SolveResult, PressureFailure> result =
+      SolvePressure(solve->equations, kDefaultSettings, nullptr, solve->outputs, buffers);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, PressureError::kEquationsNotPositive);
+  EXPECT_LE(result.error().magnitude, 0.0);
+  EXPECT_EQ(solve->outputs.step_try, 0U);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

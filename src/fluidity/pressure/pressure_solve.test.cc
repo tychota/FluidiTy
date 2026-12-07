@@ -21,6 +21,7 @@
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_solve_internal.h"
 #include "fluidity/pressure/testing/box_scenes.h"
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
@@ -139,7 +140,7 @@ TEST(SolvePressure, TwoCellsReferencePressureAndSolidFlow) {
   CheckNearRelative(velocity.data()[solve->fixture.large_small_face.value], 0.5, kRelativeTolerance);
   CheckNearRelative(velocity.data()[solve->fixture.outlet_face.value], -1.5, kRelativeTolerance);
   EXPECT_EQ(solve->outputs->arrays.step_try, solve->equations.step_try);
-  EXPECT_GE(result->iteration_count, 1);
+  EXPECT_EQ(result->iteration_count, 1);
   EXPECT_GE(result->ladder_rung_count, 1);
   EXPECT_EQ(result->blobs.size(), 1U);
   EXPECT_EQ(result->blobs_without_direct_solve, 0U);
@@ -223,16 +224,49 @@ TEST(SolvePressure, CancelNotSetOrNull_GivesTheSameResult) {
   EXPECT_EQ(solve->outputs->arrays.step_try, solve->equations.step_try);
 }
 
-TEST(SolvePressure, CancelSetAfterTheFirstRead_StopsAtTheNextRead) {
-  // With one iteration between reads the flag is read before every iteration; set from the start it stops at the first.
+// Clears the iteration callback when a test ends, whatever the test did.
+class ScopedIterationCallback {
+ public:
+  ScopedIterationCallback(OnIterationDone callback, void* context) {
+    ApplyOnIterationDone(callback, context);
+  }
+  ScopedIterationCallback(const ScopedIterationCallback&) = delete;
+  ScopedIterationCallback& operator=(const ScopedIterationCallback&) = delete;
+  ~ScopedIterationCallback() {
+    ApplyOnIterationDone(nullptr, nullptr);
+  }
+};
+
+// What the cancel test's callback does: counts the iterations it sees and sets the flag after the second.
+struct CancelAfterSecondIteration {
+  std::atomic<bool>* cancel_requested = nullptr;
+  int call_count = 0;
+};
+
+void ApplyCancelAfterSecondIteration(void* context, int iteration_count, double* /*kept_error*/) {
+  auto* state = static_cast<CancelAfterSecondIteration*>(context);
+  ++state->call_count;
+  if (iteration_count == 2) {
+    state->cancel_requested->store(true);
+  }
+}
+
+TEST(SolvePressure, CancelSetBetweenReads_StopsAtThePeriodicRead) {
+  // A limit no cell reaches keeps the solve iterating. With a read every 3 iterations the reads come at 0, 3, 6, ...
+  // iterations. The flag is set after iteration 2 (the read at 0 saw it clear), so the read at 3 iterations stops the
+  // solve: exactly 3 iterations ran, and the callback, called after each, was called 3 times.
   std::optional<ColumnSolve> solve = BuildColumnSolve();
   ASSERT_TRUE(solve.has_value());
-  const std::atomic<bool> cancel_requested{true};
-  const SolveSettings settings = {.iterations_per_progress_read = 1};
+  std::atomic<bool> cancel_requested{false};
+  CancelAfterSecondIteration state = {.cancel_requested = &cancel_requested};
+  const ScopedIterationCallback scoped(ApplyCancelAfterSecondIteration, &state);
+  const SolveSettings settings = {.max_volume_error_rate = 1e-300, .iterations_per_progress_read = 3};
   const auto cancelled =
       SolvePressure(solve->equations, settings, &cancel_requested, solve->outputs->arrays, *solve->scene->held.buffers);
   ASSERT_FALSE(cancelled.has_value());
   EXPECT_EQ(cancelled.error().error, PressureError::kCancelled);
+  EXPECT_EQ(state.call_count, 3);
+  EXPECT_EQ(solve->outputs->arrays.step_try, 0U);
 }
 
 TEST(SolvePressure, ZeroIterationsAllowed_IsNotConverged) {
@@ -337,10 +371,54 @@ TEST(SolvePressure, SuccessAfterAFailure_SetsTheMarkAgain) {
   EXPECT_NE(solve->equations.step_try, 0U);
 }
 
-// A sealed box that cannot absorb 95 percent of the rate the build accepts: the kept error has its share taken out, so
-// the first cells the iteration brings within the limit are not within it once the share is back, and the check fails.
-// The solve then restarts from the true error and goes on until the check passes.
-TEST(SolvePressure, CheckFailsOnceBecauseTheKeptErrorDrifted_RestartsFromTheTrueError) {
+// What the restart test's callback does: after the iteration `after_iteration`, once, it scales the error the iteration
+// keeps by `factor`, so that error no longer equals b - A p.
+struct ScaleKeptErrorOnce {
+  int after_iteration = 0;
+  double factor = 1.0;
+  std::size_t place_count = 0;
+  int scale_count = 0;
+};
+
+void ApplyScaleKeptErrorOnce(void* context, int iteration_count, double* kept_error) {
+  auto* state = static_cast<ScaleKeptErrorOnce*>(context);
+  if (iteration_count != state->after_iteration) {
+    return;
+  }
+  ++state->scale_count;
+  for (std::size_t place = 0; place < state->place_count; ++place) {
+    kept_error[place] = state->factor * kept_error[place];
+  }
+}
+
+// After iteration 1 the kept error is cut to a billionth of itself, so it passes the stop rule while the pressure is
+// still far from the solution: the first check fails. The solve must then rebuild the error from p (b - A p) and go on
+// to an accepted result. A solver that keeps iterating on the kept error, with its old rz, never sees the true error
+// again: it fails the check again and again until max_iterations, so it returns kNotConverged.
+TEST(SolvePressure, KeptErrorFarBelowTheTrueError_IsRebuiltFromThePressure) {
+  std::optional<ColumnSolve> solve = BuildColumnSolve();
+  ASSERT_TRUE(solve.has_value());
+  const std::size_t place_count = std::size_t{solve->scene->test_grid.grid.counts().cell_blocks} * 64U;
+  // Without the callback the column needs more than one iteration, so the cut comes before the end.
+  const auto plain =
+      SolvePressure(solve->equations, kDefaultSettings, nullptr, solve->outputs->arrays, *solve->scene->held.buffers);
+  ASSERT_TRUE(plain.has_value());
+  ASSERT_GT(plain->iteration_count, 1);
+  ScaleKeptErrorOnce state = {.after_iteration = 1, .factor = 1e-9, .place_count = place_count};
+  const ScopedIterationCallback scoped(ApplyScaleKeptErrorOnce, &state);
+  const auto result =
+      SolvePressure(solve->equations, kDefaultSettings, nullptr, solve->outputs->arrays, *solve->scene->held.buffers);
+  ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error().error) << " " << result.error().magnitude;
+  EXPECT_EQ(state.scale_count, 1);
+  EXPECT_GT(result->iteration_count, 1);
+  EXPECT_LE(result->report.max_volume_error_rate, kDefaultSettings.max_volume_error_rate);
+  EXPECT_EQ(solve->outputs->arrays.step_try, solve->equations.step_try);
+}
+
+// A sealed box that cannot absorb 95 percent of the rate the build accepts: the kept error has its share taken out and
+// the check counts it back, so the cells near the limit decide whether the share is counted right. This shows what the
+// test above does not, a sealed blob's share at the edge of the limit; it does not show the restart.
+TEST(SolvePressure, SealedBoxWhoseShareIsNearTheLimit_IsAcceptedWithTheShareCounted) {
   std::unique_ptr<BoxScene> box = BuildFullBox();
   ASSERT_NE(box, nullptr);
   const double accepted_rate = 2e-5 * 64.0 * kBoxCellVolume;  // The limit of the whole box of 64 cells, m3/s.

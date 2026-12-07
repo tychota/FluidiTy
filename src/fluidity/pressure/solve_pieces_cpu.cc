@@ -19,6 +19,7 @@
 #include "fluidity/pressure/pressure_equations_steps.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
+#include "fluidity/pressure/pressure_solve_internal.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
 
 #if defined(FLUIDITY_HAS_GPU)
@@ -230,6 +231,9 @@ constexpr std::size_t kRightSideSquareVector = 3;  // The square of the right si
 constexpr std::size_t kSquaredErrorVector = 4;  // The square of the volume error, by cell place.
 constexpr std::size_t kAbsoluteErrorVector = 5;  // The absolute volume error, by cell place.
 constexpr std::size_t kVolumeErrorVector = 6;  // The volume error, by cell place; the shift of each blob, by blob.
+// The volume rate the free solids take out of each cell for the pressure passed, by cell place. Step 1 reads it and
+// nothing else needs vector 3 before then (the squares of the right side are written in step 4).
+constexpr std::size_t kFreeSolidOutflowVector = kRightSideSquareVector;
 static_assert(kVolumeErrorVector < kSolveVectorCount);
 
 // For this file only: whether `buffers` is the buffers that hold `equations`, and each scratch array is long enough for
@@ -243,6 +247,7 @@ CheckBuffersHoldEquations(const PressureEquations& equations, PressureBuffers& b
   const std::size_t cell_place_count = ComputeCellPlaceCount(equations);
   const bool is_every_scratch_long_enough = arrays.solve_vectors[kVolumeErrorVector].size() >= cell_place_count
       && arrays.solve_vectors[kRightSideByEquationVector].size() >= cell_place_count
+      && arrays.solve_vectors[kFreeSolidOutflowVector].size() >= cell_place_count
       && arrays.block_partials.size() >= cell_place_count && arrays.group_totals.size() >= cell_place_count
       && arrays.blobs.size() >= cell_place_count && arrays.sum_buffers.has_value();
   if (!is_every_scratch_long_enough) {
@@ -888,7 +893,7 @@ std::expected<CellRates, PressureFailure> ComputeRatesOfCellsOnCpu(
 ) {
   const EquationArrays& record = *equations.arrays;
   // Step 1: the volume error of every cell, from `velocity` and `pressure` only, less the volume the free solids'
-  // motion takes out of the cell (m3/s) when the caller gives it.
+  // motion takes out of the cell (m3/s) when the caller gives it (null: the equations hold no free solid).
   if (const std::expected<void, PressureFailure> applied =
           ApplyVolumeErrors(equations, pressure, velocity, GivenTerms::kIncluded, scratch.volume_error);
       !applied.has_value()) {
@@ -1271,7 +1276,6 @@ std::expected<void, PressureFailure> CheckInputsOfFlowImbalance(
     const PressureEquations& equations,
     const grid::CellValues<double>& pressure,
     const grid::FaceValues<double>& velocity,
-    const double* free_solid_outflow_rate,
     const SolveSettings& settings,
     PressureBuffers& buffers
 ) {
@@ -1288,9 +1292,7 @@ std::expected<void, PressureFailure> CheckInputsOfFlowImbalance(
   }
   const PressureArrays& arrays = ToPressureArrays(buffers);
   const bool is_scratch_given = ComputeIsScratchVector(arrays, kRightSideByEquationVector, pressure.data())
-      || ComputeIsScratchVector(arrays, kRightSideByEquationVector, velocity.data())
-      || (free_solid_outflow_rate != nullptr
-          && ComputeIsScratchVector(arrays, kRightSideByEquationVector, free_solid_outflow_rate));
+      || ComputeIsScratchVector(arrays, kRightSideByEquationVector, velocity.data());
   const bool is_max_rate_valid =
       math::IsFinite(settings.max_volume_error_rate) && settings.max_volume_error_rate >= 0.0;
   const bool is_jump_fraction_valid =
@@ -1310,19 +1312,8 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
     const SolveSettings& settings,
     PressureBuffers& buffers
 ) {
-  return CheckFlowImbalanceWithFreeSolids(equations, pressure, velocity, nullptr, settings, buffers);
-}
-
-std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceWithFreeSolids(
-    const PressureEquations& equations,
-    const grid::CellValues<double>& pressure,
-    const grid::FaceValues<double>& velocity,
-    const double* free_solid_outflow_rate,
-    const SolveSettings& settings,
-    PressureBuffers& buffers
-) {
   if (const std::expected<void, PressureFailure> checked =
-          CheckInputsOfFlowImbalance(equations, pressure, velocity, free_solid_outflow_rate, settings, buffers);
+          CheckInputsOfFlowImbalance(equations, pressure, velocity, settings, buffers);
       !checked.has_value()) {
     return std::unexpected(checked.error());
   }
@@ -1334,10 +1325,26 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceWithFreeSo
   };
   // Steps 1 and 2: the volume error of every cell, from `velocity` and `pressure` only, then the rate of each cell, the
   // worst cell and whether a cell is above its limit.
+  // The free solids that the pressure pushes take a volume out of the cells they push, push . (dt G P) for each push
+  // (the A27 sign): the term is computed here from `pressure`, and is not given by the caller. The GPU check has no
+  // such term before the GPU half of the solve (not yet written), so equations with free solids on the GPU are
+  // kRunOnCallFailed.
+  const bool has_free_solids = equations.arrays->free_solid_count > 0;
+  double* free_solid_outflow_rate = nullptr;
 #if defined(FLUIDITY_HAS_GPU)
-  if (ComputeIsOnGpu(equations) && free_solid_outflow_rate != nullptr) {
+  if (ComputeIsOnGpu(equations) && has_free_solids) {
     return BuildFailure(PressureError::kRunOnCallFailed);
   }
+#endif
+  if (has_free_solids) {
+    free_solid_outflow_rate = arrays.solve_vectors[kFreeSolidOutflowVector].data();
+    if (const std::expected<void, PressureFailure> outflow =
+            ApplyFreeSolidOutflowRates(equations, pressure.data(), free_solid_outflow_rate, buffers);
+        !outflow.has_value()) {
+      return std::unexpected(outflow.error());
+    }
+  }
+#if defined(FLUIDITY_HAS_GPU)
   const std::expected<CellRates, PressureFailure> rates = ComputeIsOnGpu(equations)
       ? ComputeRatesOfCellsOnGpu(equations, pressure.data(), velocity.data(), settings, arrays, scratch)
       : ComputeRatesOfCellsOnCpu(

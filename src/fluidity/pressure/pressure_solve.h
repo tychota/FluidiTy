@@ -121,14 +121,13 @@ struct SolveResult {
 //   only that velocity and the pressure. If the check fails, the solve restarts from the true error (error = b - A p, d
 //   = z) and goes on; a restart costs no iteration and is followed by at least one. The sealed blobs' pressures then
 //   get their offset (ApplyPressureOffset). Every sum is in the order of design step 20. The check counts the motion of
-//   each free solid that the pressure causes (its velocity change dt G P) as a flow into the cells it pushes;
-//   CheckFlowImbalance alone does not, as it has no free solid.
+//   each free solid that the pressure causes (its velocity change dt G P) as a flow out of the cells it pushes, from
+//   the pressure it is given and the pushes of the equations.
 // Cancel: `cancel_requested` may be null. It is read before the first iteration and then after every
 //   settings.iterations_per_progress_read iterations; set, the solve stops with kCancelled.
 // Units: pressure in Pa, velocity in m/s, volume errors in m3/s.
-// Example: the two-cell fixture 1 of the tests solves to 1.75 and 1.375 Pa in one iteration (the ladder solves a blob
-// of
-//   at most 32 cells directly), with velocities +0.5 m/s and -1.5 m/s.
+// Example: the two-cell fixture 1 of the tests solves to 1.75 and 1.375 Pa in one iteration (the ladder solves a
+//   blob of at most 32 cells directly), with velocities +0.5 m/s and -1.5 m/s.
 // Requires: `equations` is the last build on `buffers` and the buffers and the arrays are on the CPU; the arrays of
 //   `outputs` are bound to the equations' grid version and block count and are none of the solve vectors of
 //   `buffers`; velocity_after_pressure is not the equations' velocity_before_pressure; the free solid pushes the
@@ -144,14 +143,17 @@ struct SolveResult {
 //        kEquationsNotPositive  rz or dq is not above 0, or a blob's direct solve is not positive (the ladder's
 //                            failure); cell_index is the first cell of the blob when the ladder found it, magnitude
 //                            the value
-//        kNotConverged       max_iterations reached with the last check above the limits (cell_index its worst cell,
-//                            magnitude its largest rate in 1/s and limit settings.max_volume_error_rate), or
-//                            max_iterations is 0
+//        kNotConverged       max_iterations reached. When a check ran, the failure is the last check's (cell_index
+//                            its worst cell, magnitude its largest rate in 1/s and limit
+//                            settings.max_volume_error_rate). When no check ran (max_iterations is 0, or the kept
+//                            error never passed the stop rule) it is the kept error's worst cell, with its rate in
+//                            1/s and the same limit
 //        kNotFinite          a product, a sum or a velocity that is not finite
 //        kCancelled          cancel_requested was set
 //        kInternalFault, kOutOfMemory  as the ladder's build and pass
-//   On every failure outputs.step_try is 0 and the arrays of `outputs` hold no valid value: they are try copies the
-//   step discards. Outputs are written whole, and step_try is set to equations.step_try last.
+//   The arrays of `outputs` are written during the solve, at each candidate the check reads, and are valid only when
+//   outputs.step_try equals equations.step_try, which the call sets last, after the check accepted. On every failure
+//   outputs.step_try is 0 and the arrays hold no valid value: they are try copies the step discards.
 std::expected<SolveResult, PressureFailure> SolvePressure(
     const PressureEquations& equations,
     const SolveSettings& settings,
