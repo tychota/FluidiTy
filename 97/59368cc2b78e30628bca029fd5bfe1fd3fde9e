@@ -1,0 +1,43 @@
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_8b176517565a0b 352-354
+src/fluidity/pressure/pressure_buffers.h
+  s_692660330c23af::t_aff4c6ea5bde4b 58-60,84-87
+src/fluidity/pressure/pressure_buffers.test.cc
+  s_692660330c23af::t_81a5351093b929 196-200,232
+src/fluidity/pressure/pressure_buffers_access.h
+  s_692660330c23af::t_87ceac934678b4 153
+src/fluidity/pressure/pressure_ladder.h
+  s_692660330c23af::t_00ba01af0e26db 21-25,28-29,86-93,104-111,119-122,125-126
+src/fluidity/pressure/pressure_ladder.no_gpu.test.cc
+  s_692660330c23af::t_a0ae7ad5c5d2cf 1-31
+src/fluidity/pressure/pressure_ladder.test.cc
+  s_692660330c23af::t_45a39496f6e2aa 14,28,41,93-114,706-855
+src/fluidity/pressure/pressure_ladder_cpu.cc
+  s_692660330c23af::t_f070ff3521f2ed 91-104,421,500
+src/fluidity/pressure/pressure_ladder_steps.h
+  s_692660330c23af::t_7b8f24c169a2b4 15-17,29-31,37-38,52,71-108,132,365-368
+src/fluidity/pressure/pressure_memory_estimate.cc
+  s_692660330c23af::t_92ba9d459729ba 3,70-121,124-139,176-178,237-238
+src/fluidity/pressure/pressure_memory_estimate.h
+  s_692660330c23af::t_2eb04aac3a075f 52-60
+src/fluidity/pressure/pressure_memory_estimate.test.cc
+  s_692660330c23af::t_51893f5797f72b 178-198,267-272
+tests/pressure/ladder_on_random_grids.test.cc
+  s_692660330c23af::t_a6fbf06aab90dc 13,117-119,130,133
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "9759368cc2b78e30628bca029fd5bfe1fd3fde9e",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
