@@ -86,7 +86,7 @@ std::expected<void, PressureFailure> ComputePressurePush(
 //
 // Note: push / face_inertia is not bit equal to step 21's closed form velocity_per_pressure x (p_low - p_high + j)
 //   (four roundings against one); a solve that wants the closed form's bits must not use this function.
-
+//
 // Units: pressure in Pa, velocity in m/s.
 // Example: push 1.5e-4 N s, face inertia 0.125 kg: +1.2e-3 m/s.
 // Requires: `pressure` and `velocity` are on the CPU, bound to the equations' grid version and block count;
@@ -115,7 +115,8 @@ std::expected<void, PressureFailure> ApplyPressure(
 //   solid_volume_rate over its face pieces in ascending face place; then, for each connection in ascending
 //   face_piece_index, open_area x (velocity - velocity_before_pressure) leaves the low cell and enters the high cell.
 //   At velocity_before_pressure the result is flow_imbalance_before_pressure, bit for bit. The viscosity module's
-//   invariant (open_volume x the stretch values, with rate_from_solids, equals this) holds for the same reason.
+//   invariant (open_volume x the stretch values, with rate_from_solids, equals minus this: this function counts
+//   inflow minus outflow, a stretch value outflow minus inflow) holds for the same reason.
 // Units: velocity in m/s, flow imbalance in m3/s.
 // Example: the one-cell grid above with 1 m/s on the low x face piece and 0 before pressure: +1 m3/s.
 // Requires: `velocity` and `flow_imbalance` are on the CPU, bound to the equations' grid version and block count;

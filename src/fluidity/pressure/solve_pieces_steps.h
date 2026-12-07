@@ -30,8 +30,8 @@
 //          ComputeVolumeErrorOfEquation, ComputeCheckedSum, kPassCheckCells, ComputeCheckCellFailureKey,
 //          ComputeVolumeErrorRate, ComputeIsAboveVolumeErrorLimit
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), CellEquation,
-//          CellConnection, kNoEquation (pressure/pressure_equation_types.h), EquationArrays
-//          (pressure/pressure_equations_steps.h),
+//          CellConnection, kNoEquation (pressure/pressure_equation_types.h),
+//          EquationArrays (pressure/pressure_equations_steps.h),
 //          ComputeVolumeErrorOfCell (pressure/cell_equation_math.h), PressureError (pressure/pressure_error.h),
 //          ToPressureFailureKey, kFailureKeyPassLimit (pressure/pressure_status_record.h)
 // Used by: the CPU half of the solve pieces (pressure/solve_pieces_cpu.cc) and its tests

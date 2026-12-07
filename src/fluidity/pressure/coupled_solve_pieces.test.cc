@@ -404,6 +404,28 @@ TEST(ComputeVolumeError, GivenTerms_MatchADirectSumFromTheGeometry) {
       open_flow_scale[place] += std::abs(term);
     }
   }
+  // The solid volume rate of each cell place, from the geometry: the part of the flow that no velocity makes.
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  std::vector<double> solid_rate_of_cell(cell_place_count, 0.0);
+  bool is_solid_piece_present = false;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    const double solid_rate = built->scene->geometry.face_pieces->data()[place].solid_volume_rate;
+    if (solid_rate == 0.0 || tables.face_piece_kinds[place] == grid::FacePieceKind::kNotAPiece) {
+      continue;
+    }
+    is_solid_piece_present = true;
+    const std::uint32_t cell_low =
+        grid::FindCellLow(tables, grid::FacePlaceIndex{static_cast<std::uint32_t>(place)}).value;
+    const std::uint32_t cell_high =
+        grid::FindCellHigh(tables, grid::FacePlaceIndex{static_cast<std::uint32_t>(place)}).value;
+    if (cell_low != grid::kNoIndex) {
+      solid_rate_of_cell[cell_low] -= solid_rate;
+    }
+    if (cell_high != grid::kNoIndex) {
+      solid_rate_of_cell[cell_high] += solid_rate;
+    }
+  }
+  ASSERT_TRUE(is_solid_piece_present);
   bool is_any_solid_rate_counted = false;
   for (const CellEquation& equation : ReadCellEquations(*built)) {
     const std::uint32_t place = equation.cell_index.value;
@@ -422,7 +444,7 @@ TEST(ComputeVolumeError, GivenTerms_MatchADirectSumFromTheGeometry) {
     const double change = included->values.data()[place] - included_before->values.data()[place];
     EXPECT_NEAR(change, left_out_change->values.data()[place], 1e-14 * (included_scale + flow_scale[place]))
         << "cell place " << place;
-    is_any_solid_rate_counted = is_any_solid_rate_counted || equation.flow_imbalance_before_pressure != 0.0;
+    is_any_solid_rate_counted = is_any_solid_rate_counted || solid_rate_of_cell[place] != 0.0;
   }
   EXPECT_TRUE(is_any_solid_rate_counted);
 }
