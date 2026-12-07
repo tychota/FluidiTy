@@ -350,6 +350,9 @@ fluidity_add_test(
   pressure_ladder_test SOURCES pressure_ladder.test.cc LABEL cpu LINKS fluidity_pressure_test_support
 )
 fluidity_add_test(
+  pressure_ladder_no_gpu_test SOURCES pressure_ladder.no_gpu.test.cc LABEL no_gpu LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
   pressure_ladder_steps_shared_gpu_compile_test
   SOURCES pressure_ladder_steps.shared.gpu_compile.test.cu
   LABEL no_gpu

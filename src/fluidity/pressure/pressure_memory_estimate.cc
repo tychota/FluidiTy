@@ -1,5 +1,6 @@
 #include "fluidity/pressure/pressure_memory_estimate.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <string_view>
@@ -66,16 +67,76 @@ MemoryEstimateEntry WithCopies(MemoryEstimateEntry entry, std::uint32_t copies) 
   return entry;
 }
 
-// Items of each cell array of the ladder's rungs 1 and up, all rungs together: twice max_cells. A merge can leave a
-// blob of more than 32 cells barely shrunk and small blobs pass one to one, so this is a cap, not a proof; the
-// ladder builder checks it and fails kOutOfMemory when the rungs exceed it.
-std::uint64_t ComputeLadderCellItems(std::uint64_t cell_count) {
-  return 2 * cell_count;
+// The size levels a run's ladder is sized for: sizes.size_level_count, or every size level when it is 0.
+std::uint64_t ComputeSizeLevelCount(const BufferSizes& sizes) {
+  const std::uint64_t most_size_levels = grid::kMaxSizeLevels;
+  if (sizes.size_level_count == 0) {
+    return most_size_levels;
+  }
+  return std::min<std::uint64_t>(sizes.size_level_count, most_size_levels);
 }
 
-// Items of the ladder's connection weights, all rungs together: twice max_face_pieces, a cap of the same kind.
-std::uint64_t ComputeLadderConnectionItems(std::uint64_t face_piece_count) {
-  return 2 * face_piece_count;
+// The rungs of the ladder that merge cells by size level, rung 1 included: at most one for each size level but the
+// biggest (size_level_count - 1), and at least 1, the rung of a ladder whose blobs all pass one to one.
+std::uint64_t ComputeMergingRungCount(std::uint64_t size_level_count) {
+  return std::max<std::uint64_t>(size_level_count - 1, 1);
+}
+
+// The most cells, over all halving rungs of a ladder (the rungs that merge cells of size level 0 by halved
+// coordinates), for max_cells = 64 * block_count: 8 * block_count for the first halving rung and block_count for each
+// of the 17 after it.
+std::uint64_t ComputeHalvingRungCells(std::uint64_t block_count) {
+  constexpr std::uint64_t kCellsPerBlockOnFirstHalving = 8;
+  constexpr std::uint64_t kLaterHalvingRungs = 17;
+  return (kCellsPerBlockOnFirstHalving + kLaterHalvingRungs) * block_count;
+}
+
+// Items of each cell array of the ladder's rungs 1 and up, all rungs together, and the bound that makes a grid within
+// its limits never fail kOutOfMemory in BuildPressureLadder.
+//
+// Bound: (max(size_level_count - 1, 1)) * max_cells + 25 * block_count, with max_cells = 64 * block_count.
+// Proof sketch, from BuildPressureLadder as built. Let N be max_cells, B the cell blocks, S the size level count.
+//   1 Every rung has at most as many cells as the cells of the rung below that continue, and rung 1 at most as many
+//     as there are equations, so each rung has at most N cells.
+//   2 The size level a rung merges is the largest size level among its continuing cells, and a rung that merges size
+//     level L >= 1 turns every cell of size level L into one of size level L - 1 and keeps the others. So the largest
+//     size level falls at each such rung, and there are at most S - 1 of them, rung 1 included. A ladder whose blobs
+//     all have at most 32 cells has one rung, rung 1, which copies every cell: at most N cells, the 1 of the maximum.
+//     A rung that halves coordinates comes after all of them (every continuing cell is then of size level 0) and
+//     takes no size level; a ladder that starts with it has no rung that merges a size level.
+//   3 A halving rung has one cell for each halved coordinate triple of its cells. The cells of size level 0, merged
+//     ones included, lie in at most B aligned blocks of 4 x 4 x 4 cells of size level 0 (a block of any size level
+//     lies inside one of them), and a block holds 8 halved triples, so the first halving rung has at most 8 * B cells.
+//     The next one halves again, and its cells are at most the aligned blocks, B. Every later rung has at most as
+//     many cells as the one before, so at most B each. Coordinates are in -(2^18 - 1)..2^18 - 1, so after 18 halvings
+//     every cell has coordinate -1 or 0 on each axis: at most 8 cells for a blob, which has ended. That is at most 18
+//     halving rungs: 8 * B + 17 * B = 25 * B cells.
+//   4 Adding 2 and 3 gives the bound, N for each merging rung and 25 * B for the halving rungs.
+//   The arrays of members and of the coarse cell of each cell hold, for each rung, one item for each cell of the rung
+//   below: N for rung 0 and then the cells of every rung but the last, so N more than the cells.
+//   Cost if wrong: more memory than needed for the ladder.
+std::uint64_t ComputeLadderCellItems(const BufferSizes& sizes) {
+  const std::uint64_t cell_count = sizes.max_cells;
+  const std::uint64_t block_count = cell_count / kCellPlacesInBlock;
+  return (ComputeMergingRungCount(ComputeSizeLevelCount(sizes)) * cell_count) + ComputeHalvingRungCells(block_count);
+}
+
+// Items of the member lists and of the coarse cell of each cell: the cells of the rungs plus the equations of rung 0.
+std::uint64_t ComputeLadderMemberItems(const BufferSizes& sizes) {
+  return sizes.max_cells + ComputeLadderCellItems(sizes);
+}
+
+// Items of the ladder's connection weights and ends, all rungs together: max_face_pieces for each merging rung (a
+// rung has at most the connections of the rung below), 3 for each cell of a halving rung (its neighbours are the
+// cells of a lattice of one size, so it has at most 3 connections to a higher cell), and max_face_pieces more for the
+// weights of rung 0, which BuildPressureLadder keeps in the tail while it writes rung 1.
+std::uint64_t ComputeLadderConnectionItems(const BufferSizes& sizes) {
+  const std::uint64_t face_piece_count = sizes.max_face_pieces;
+  const std::uint64_t block_count = sizes.max_cells / kCellPlacesInBlock;
+  constexpr std::uint64_t kConnectionsPerHalvingCell = 3;
+  const std::uint64_t merging_rung_count = ComputeMergingRungCount(ComputeSizeLevelCount(sizes));
+  return ((merging_rung_count + 1) * face_piece_count)
+      + (kConnectionsPerHalvingCell * ComputeHalvingRungCells(block_count));
 }
 
 // Bytes of the sum buffers of `run_on` for `max_count` values, or of the order buffers for `max_count` items.
@@ -112,8 +173,9 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
   const std::uint64_t cell_count = sizes.max_cells;
   const std::uint64_t block_count = cell_count / kCellPlacesInBlock;
   const std::uint64_t face_piece_count = sizes.max_face_pieces;
-  const std::uint64_t ladder_cell_items = ComputeLadderCellItems(cell_count);
-  const std::uint64_t ladder_connection_items = ComputeLadderConnectionItems(face_piece_count);
+  const std::uint64_t ladder_cell_items = ComputeLadderCellItems(sizes);
+  const std::uint64_t ladder_member_items = ComputeLadderMemberItems(sizes);
+  const std::uint64_t ladder_connection_items = ComputeLadderConnectionItems(sizes);
   const std::uint64_t direct_solve_values = sizes.max_direct_solve_values != 0
       ? std::uint64_t{sizes.max_direct_solve_values}
       : kDefaultDirectSolveValuesPerCell * cell_count;
@@ -172,8 +234,8 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
       BuildGivenEntry("pressure: ladder own weights", ladder_cell_items, kDoubleBytes),
       BuildGivenEntry("pressure: ladder connection weights", ladder_connection_items, kDoubleBytes),
       BuildGivenEntry("pressure: ladder connection ends", ladder_connection_items, kElementBytes<std::uint64_t>),
-      BuildGivenEntry("pressure: ladder member lists", ladder_cell_items, kIndexBytes),
-      BuildGivenEntry("pressure: ladder coarse cell of cell", ladder_cell_items, kIndexBytes),
+      BuildGivenEntry("pressure: ladder member lists", ladder_member_items, kIndexBytes),
+      BuildGivenEntry("pressure: ladder coarse cell of cell", ladder_member_items, kIndexBytes),
       BuildCountedEntry("pressure: ladder blob ends", kCell, kElementBytes<LadderBlobEnd>),
       BuildCountedEntry("pressure: ladder terminal cells", kCell, kIndexBytes),
       BuildGivenEntry("pressure: direct-solve factors", direct_solve_values, kDoubleBytes),

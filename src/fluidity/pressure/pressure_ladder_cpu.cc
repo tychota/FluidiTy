@@ -88,6 +88,20 @@ struct LadderBuild {
   std::uint32_t terminal_cell_count = 0;
 };
 
+// For this file only: the kNotFinite failure of a coarse cell or connection, placed at the first cell of its blob, the
+// place that its failure key (ToLadderOwnWeightFailureKey, ToLadderConnectionFailureKey) stands for. `value` is the
+// sum that is not finite.
+std::unexpected<PressureFailure>
+BuildNotFiniteFailure(const LadderBuild& build, std::uint32_t blob_index, double value) {
+  return std::unexpected(
+      PressureFailure{
+          .error = PressureError::kNotFinite,
+          .cell_index = build.equations->blobs[blob_index].first_cell_index,
+          .magnitude = value,
+      }
+  );
+}
+
 // For this file only: step 1. Checks that the equations are the buffers' current build, that the buffers are on the
 // CPU, that the scale fits the grid and that the buffers' arrays hold every cell and face place of the grid.
 std::expected<void, PressureFailure> CheckInputs(
@@ -404,7 +418,7 @@ std::expected<void, PressureFailure> ApplyMembersAndOwnWeights(LadderBuild& buil
     const double own_weight =
         ComputeCoarseOwnWeightAt(member_list, group_starts[cell], group_starts[cell + 1], own_weights_below);
     if (!math::IsFinite(own_weight)) {
-      return BuildFailure(PressureError::kNotFinite, own_weight);
+      return BuildNotFiniteFailure(build, build.blob_of_cell->data()[cell], own_weight);
     }
     own_weights[cell] = own_weight;
   }
@@ -483,7 +497,7 @@ std::expected<void, PressureFailure> ApplyCoarseConnections(LadderBuild& build, 
     const double weight =
         ComputeCoarseConnectionWeightAt(weights_below, kept_places, sorted_connections, group_start, group_end);
     if (!math::IsFinite(weight)) {
-      return BuildFailure(PressureError::kNotFinite, weight);
+      return BuildNotFiniteFailure(build, build.blob_of_cell->data()[ToLowEnd(key)], weight);
     }
     ends[connection_count] = key;
     weights[connection_count] = weight;

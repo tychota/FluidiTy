@@ -150,7 +150,7 @@ struct PressureArrays {
 
   // The validity marks, 0 until a stage writes them. A GeometrySnapshot points at geometry_step_try.
   std::uint64_t geometry_step_try = 0;  // The step_try of the call that wrote the geometry arrays.
-  std::uint64_t equations_build_number = 0;  // The build that wrote the equations and the ladder.
+  std::uint64_t equations_build_number = 0;  // The build that wrote the equations (not the ladder: see built_ladder).
   // The record of the equation arrays that PressureEquations::arrays points at, and the count of builds started, which
   // keeps a build number from being given twice.
   EquationArrays equation_arrays;

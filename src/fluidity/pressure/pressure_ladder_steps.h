@@ -12,8 +12,9 @@
 //   their own weights, and the weight of the connection between two coarse cells is the sum of the weights of the
 //   connections between their members.
 //   Example: the cells of size level 2 at (-3, 0, 0) and (-4, 0, 0) have the same big cell, the cell of size level 1 at
-//   (-2, 0, 0). On size level 0 alone, the cells at -3 and -2 merge into -2 and -1: floor(-3 / 2) = -2 and floor(-2 /
-//   2) = -1 differ, while a divide that truncates toward 0 would give -1 for both and join cells of two cell blocks.
+//   (-2, 0, 0). On size level 0 alone, halving with a floor pairs -4 with -3 (into -2), -2 with -1 (into -1) and 0 with
+//   1 (into 0): every pair lies in one cell block, blocks being [-4, -1] and [0, 3]. A divide that truncates toward 0
+//   would pair -3 with -2, the wrong neighbours, and join -1, 0 and 1 into 0, a group with members in two cell blocks.
 //   Sums: the own weight of a coarse cell is the weight of its squeeze allowance and of its connections to air ends,
 //   in m3/(Pa s); the number that multiplies its pressure in its equation is that plus the weights of its connections
 //   to other coarse cells.
@@ -25,13 +26,16 @@
 //   merge size level the size level whose cells a rung merges into their big cell; 0 when the rung halves coordinates
 //   terminal rung   the rung where a blob has at most kMaxDirectSolveCells cells and is solved directly
 // Owns:    kMaxDirectSolveCells, kMaxLadderRungs, kNoCoarseCell, kNoMergeSizeLevel, kBlockCellPlaces, LadderRung,
-//          LadderBlobEnd, ComputeMergedCellId, ComputeSizeLevelOfCell, LadderKey, ComputeIsKeyBefore,
+//          LadderBlobEnd, kPassLadderScales, kPassLadderOwnWeights, kPassLadderConnectionWeights,
+//          kPassLadderFactors, ToLadderScaleFailureKey, ToLadderOwnWeightFailureKey, ToLadderConnectionFailureKey,
+//          ToLadderFactorFailureKey, ComputeMergedCellId, ComputeSizeLevelOfCell, LadderKey, ComputeIsKeyBefore,
 //          LadderRungOneCall, LadderRungOneOutputs, ComputeKeyOfEquation, ComputeCoarseCountOfBlockAt,
 //          ApplyCoarseCellsOfBlockAt, ComputeCoarseOwnWeightAt, ComputeCoarseConnectionWeightAt, ToConnectionKey,
 //          ToLowEnd, ToHighEnd, ComputeUnknownCountOfBlob, CholeskyResult, ComputeCholeskyFactorInPlace
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite, math::Sqrt (base/scalar_math.h), the id functions
 //          of grid/grid_ids.h, GridTables, ToCellId (grid/grid_tables.h), CellEquation, BlobClass
-//          (pressure/pressure_equation_types.h), PressureError (pressure/pressure_error.h)
+//          (pressure/pressure_equation_types.h), PressureError (pressure/pressure_error.h), ToPressureFailureKey,
+//          kFailureKeyPassLimit (pressure/pressure_status_record.h)
 // Used by: the CPU half of BuildPressureLadder (pressure/pressure_ladder_cpu.cc) and its tests
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure-solve>
 
@@ -45,6 +49,7 @@
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_status_record.h"
 
 namespace fluidity::pressure {
 
@@ -62,6 +67,44 @@ inline constexpr int kNoMergeSizeLevel = -1;
 // number for the local arrays of this header.
 inline constexpr std::uint32_t kBlockCellPlaces = 64;
 static_assert(kBlockCellPlaces == static_cast<std::uint32_t>(grid::kCellPlacesPerBlock), "a block holds 64 cells");
+
+// The passes of the failure keys of BuildPressureLadder, one for each kind of item that can fail, in the order the CPU
+// half checks them: the scale of each connection by face place, then, rung by rung, the own weight of each coarse cell
+// and the weight of each coarse connection (ascending in the ladder's arrays), and last the factor of each blob. The
+// smallest key is the first failure of the CPU half within a rung, so a GPU half that offers keys reports the same
+// failure.
+inline constexpr std::uint32_t kPassLadderScales = 1;
+inline constexpr std::uint32_t kPassLadderOwnWeights = 2;
+inline constexpr std::uint32_t kPassLadderConnectionWeights = 3;
+inline constexpr std::uint32_t kPassLadderFactors = 4;
+static_assert(kPassLadderScales < kPassLadderOwnWeights, "the passes are in the order the CPU half checks them");
+static_assert(kPassLadderOwnWeights < kPassLadderConnectionWeights, "the passes are in the CPU order");
+static_assert(kPassLadderConnectionWeights < kPassLadderFactors, "the passes are in the CPU order");
+static_assert(kPassLadderFactors < kFailureKeyPassLimit, "a pass number must fit the failure key");
+
+// The failure key of the scale of the connection at face place `face_place` that is not finite or not in 0..1 (the
+// failure carries the face piece).
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ToLadderScaleFailureKey(std::uint64_t face_place) noexcept {
+  return ToPressureFailureKey(kPassLadderScales, face_place, 0, 1);
+}
+
+// The failure key of the own weight that is not finite of the coarse cell at place `ladder_cell` of ladder_own_weights
+// (the failure carries the first cell of the cell's blob).
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ToLadderOwnWeightFailureKey(std::uint64_t ladder_cell) noexcept {
+  return ToPressureFailureKey(kPassLadderOwnWeights, ladder_cell, 0, 1);
+}
+
+// The failure key of the weight that is not finite of the coarse connection at place `ladder_connection` of
+// ladder_connection_weights (the failure carries the first cell of the blob of its lower coarse cell).
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ToLadderConnectionFailureKey(std::uint64_t ladder_connection) noexcept {
+  return ToPressureFailureKey(kPassLadderConnectionWeights, ladder_connection, 0, 1);
+}
+
+// The failure key of the factor of blob `blob_index` that is not finite or not positive (the failure carries the
+// blob's first cell). Blobs are ordered by their first cell, so the keys order the failures by first cell.
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ToLadderFactorFailureKey(std::uint64_t blob_index) noexcept {
+  return ToPressureFailureKey(kPassLadderFactors, blob_index, 0, 1);
+}
 
 // Where one rung of the ladder (rung 1 and up) keeps its arrays inside the buffers' ladder arrays. The rung's cells are
 // ladder_own_weights[first_cell, first_cell + cell_count); its connections are ladder_connection_weights and
@@ -86,6 +129,7 @@ struct LadderBlobEnd {
   // merging.
   std::uint32_t terminal_rung = 0;
   // Where the blob's cells of its terminal rung are listed in ladder_terminal_cells, in ascending cell of that rung.
+  // The first one listed is the grounded cell of a kSealed blob: it has no unknown and no row in the direct solve.
   std::uint32_t first_terminal_cell = 0;
   std::uint32_t cell_count = 0;  // Cells of the blob at its terminal rung.
   // Where the blob's Cholesky factor starts in direct_solve_factors, or grid::kNoIndex when the room is used up and the
@@ -318,7 +362,10 @@ FLUIDITY_CPU_AND_GPU constexpr std::uint32_t ToHighEnd(std::uint64_t connection_
 }
 
 // Computes the unknowns of a blob's direct solve: its cells at the terminal rung, less the one grounded cell of a
-// kSealed blob, whose pressure is known only up to a constant.
+// kSealed blob, whose pressure is known only up to a constant. The grounded cell is the first one listed for the blob
+// in ladder_terminal_cells (its first coarse cell at the terminal rung, the lowest); the unknowns are the cells listed
+// after it, in that order, so the matrix of the direct solve, its factor and the triangular solves all ground the same
+// cell.
 // Example: a kSealed blob of 10 cells has 9 unknowns; a kHasReferencePressure blob of 10 cells has 10.
 FLUIDITY_CPU_AND_GPU constexpr std::uint32_t
 ComputeUnknownCountOfBlob(std::uint32_t cell_count, BlobClass blob_class) noexcept {

@@ -193,11 +193,11 @@ void CheckGeometryAndEquationCounts(const PressureArrays& arrays, bool has_visco
 // The same hand counts for the ladder, the solve, the sums and the free solids.
 void CheckLadderAndSolveCounts(const PressureArrays& arrays) {
   CheckCounts({
-      BuildCountCheck("ladder own weights", arrays.ladder_own_weights.size(), 1280),
-      BuildCountCheck("ladder connection weights", arrays.ladder_connection_weights.size(), 4800),
-      BuildCountCheck("ladder connection ends", arrays.ladder_connection_ends.size(), 4800),
-      BuildCountCheck("ladder member lists", arrays.ladder_member_lists.size(), 1280),
-      BuildCountCheck("ladder coarse cell of cell", arrays.ladder_coarse_cell_of_cell.size(), 1280),
+      BuildCountCheck("ladder own weights", arrays.ladder_own_weights.size(), 9850),
+      BuildCountCheck("ladder connection weights", arrays.ladder_connection_weights.size(), 39150),
+      BuildCountCheck("ladder connection ends", arrays.ladder_connection_ends.size(), 39150),
+      BuildCountCheck("ladder member lists", arrays.ladder_member_lists.size(), 10490),
+      BuildCountCheck("ladder coarse cell of cell", arrays.ladder_coarse_cell_of_cell.size(), 10490),
       BuildCountCheck("ladder blob ends", arrays.ladder_blob_ends.size(), 640),
       BuildCountCheck("ladder terminal cells", arrays.ladder_terminal_cells.size(), 640),
       BuildCountCheck("direct-solve factors", arrays.direct_solve_factors.size(), 20480),
@@ -229,7 +229,7 @@ void CheckMarksAndZeroedPieces(const PressureArrays& arrays) {
   EXPECT_EQ(arrays.geometry_step_try, 0U);
   EXPECT_EQ(arrays.equations_build_number, 0U);
   EXPECT_EQ(arrays.first_partial_of_group.data()[640], 0U);
-  EXPECT_EQ(arrays.ladder_connection_weights.data()[4799], 0.0);
+  EXPECT_EQ(arrays.ladder_connection_weights.data()[39149], 0.0);
   EXPECT_EQ(arrays.group_totals.data()[639], 0.0);
 }
 

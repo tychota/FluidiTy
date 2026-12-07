@@ -10,6 +10,7 @@
 #include <memory>
 #include <set>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "fluidity/base/run_on.h"
@@ -113,6 +114,9 @@ TEST(BuildPressureLadder, FirstRungMembersShareOneBlock) {
       members[coarse].push_back(equation);
     }
     std::set<Key> keys_seen;
+    // Each (blob, merged cell id) must be in exactly one coarse cell: a group that fell in two cell blocks would give
+    // two coarse cells with the same (blob, merged cell id) and one entry here.
+    std::set<std::pair<std::uint32_t, std::uint64_t>> blob_and_merged_cells;
     for (std::uint32_t coarse = 0; coarse < rung_one.cell_count; ++coarse) {
       ASSERT_FALSE(members[coarse].empty()) << "grid " << grid_index << " coarse cell " << coarse;
       const Key first_key = keys[members[coarse].front()];
@@ -123,8 +127,10 @@ TEST(BuildPressureLadder, FirstRungMembersShareOneBlock) {
         EXPECT_LT(*keys_seen.rbegin(), first_key) << "grid " << grid_index << " coarse cell " << coarse;
       }
       keys_seen.insert(first_key);
+      blob_and_merged_cells.insert({std::get<1>(first_key), std::get<2>(first_key)});
     }
     EXPECT_EQ(keys_seen.size(), rung_one.cell_count) << "grid " << grid_index;
+    EXPECT_EQ(blob_and_merged_cells.size(), rung_one.cell_count) << "grid " << grid_index;
     merged_grid_count += rung_one.cell_count < equations->equation_count ? 1U : 0U;
     mixed_grid_count += arrays.built_ladder.rung_count > 2 ? 1U : 0U;
   }

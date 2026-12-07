@@ -175,6 +175,27 @@ TEST(BuildPressureMemoryEstimate, DirectSolveFactors_DefaultTo32PerCell) {
   EXPECT_EQ(ComputeEntryBytes(with_given, "pressure: direct-solve factors"), 1000U * 8U);
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(BuildPressureMemoryEstimate, LadderRungs_FollowTheSizeLevelCount) {
+  // 10 cell blocks: 640 cells, 2,400 face pieces. The rungs that merge a size level are at most size_level_count - 1,
+  // and at least 1; the halving rungs add 25 * 10 cells and 3 times as many connections.
+  const auto count_items = [](std::uint32_t size_level_count, const char* name, std::uint32_t bytes_each) {
+    BufferSizes sizes = BuildTenBlockSizes(false);
+    sizes.size_level_count = size_level_count;
+    const std::vector<MemoryEstimateEntry> estimate = BuildPressureMemoryEstimate(sizes, RunOn::kCpu);
+    return ComputeEntryBytes(estimate, name) / bytes_each;
+  };
+  EXPECT_EQ(count_items(4, "pressure: ladder own weights", 8U), (3U * 640U) + 250U);
+  EXPECT_EQ(count_items(4, "pressure: ladder member lists", 4U), (4U * 640U) + 250U);
+  EXPECT_EQ(count_items(4, "pressure: ladder connection weights", 8U), (4U * 2400U) + 750U);
+  // One size level: one rung that merges nothing or halves, so the bound is at least max_cells.
+  EXPECT_EQ(count_items(1, "pressure: ladder own weights", 8U), 640U + 250U);
+  EXPECT_EQ(count_items(1, "pressure: ladder connection weights", 8U), (2U * 2400U) + 750U);
+  // 0 and more than the most mean every size level.
+  EXPECT_EQ(count_items(0, "pressure: ladder own weights", 8U), (15U * 640U) + 250U);
+  EXPECT_EQ(count_items(40, "pressure: ladder own weights", 8U), (15U * 640U) + 250U);
+}
+
 TEST(BuildPressureMemoryEstimate, ViscousFlag_AddsEighthsAndCentres) {
   const MemoryCounts counts = BuildTenBlockCounts();
   const std::vector<MemoryEstimateEntry> off = BuildPressureMemoryEstimate(BuildTenBlockSizes(false), RunOn::kCpu);
@@ -243,11 +264,12 @@ TEST(BuildPressureMemoryEstimate, EntryList_IsTheHandCountedListInOrder) {
       BuildExpectedEntry("pressure: connection flags", 2400U * 4U),
       BuildExpectedEntry("pressure: equation blob destinations", 640U * 4U),
       BuildExpectedEntry("pressure: equation blob order", 640U * 4U),
-      BuildExpectedEntry("pressure: ladder own weights", 2U * 640U * 8U),
-      BuildExpectedEntry("pressure: ladder connection weights", 2U * 2400U * 8U),
-      BuildExpectedEntry("pressure: ladder connection ends", 2U * 2400U * 8U),
-      BuildExpectedEntry("pressure: ladder member lists", 2U * 640U * 4U),
-      BuildExpectedEntry("pressure: ladder coarse cell of cell", 2U * 640U * 4U),
+      // 16 size levels: (15 * 640) + (25 * 10) cells, 640 more for the members, 16 * 2400 + 75 * 10 connections.
+      BuildExpectedEntry("pressure: ladder own weights", 9850U * 8U),
+      BuildExpectedEntry("pressure: ladder connection weights", 39150U * 8U),
+      BuildExpectedEntry("pressure: ladder connection ends", 39150U * 8U),
+      BuildExpectedEntry("pressure: ladder member lists", 10490U * 4U),
+      BuildExpectedEntry("pressure: ladder coarse cell of cell", 10490U * 4U),
       BuildExpectedEntry("pressure: ladder blob ends", 640U * 16U),
       BuildExpectedEntry("pressure: ladder terminal cells", 640U * 4U),
       BuildExpectedEntry("pressure: direct-solve factors", 32U * 640U * 8U),

@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <memory>
 #include <random>
 #include <set>
@@ -24,6 +25,7 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
+#include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
@@ -36,6 +38,7 @@
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_ladder_steps.h"
+#include "fluidity/pressure/pressure_status_record.h"
 #include "fluidity/pressure/testing/ladder_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
@@ -73,6 +76,28 @@ bool BuildPrepared(
     Prepared& prepared
 ) {
   const BufferSizes sizes = BuildLadderBufferSizes(staggered_grid.counts().cell_blocks, max_direct_solve_values);
+  prepared.scene = BuildLadderScene(staggered_grid, sizes, rule);
+  EXPECT_NE(prepared.scene, nullptr);
+  if (prepared.scene == nullptr) {
+    return false;
+  }
+  auto equations = BuildPressureEquations(prepared.scene->inputs(), *prepared.scene->held.buffers);
+  EXPECT_TRUE(equations.has_value());
+  if (!equations.has_value()) {
+    return false;
+  }
+  prepared.equations = *equations;
+  return true;
+}
+
+// Builds the scene of `rule` on `staggered_grid` with buffers of `sizes`, and its equations. False, with a failed
+// expectation, when either fails.
+bool BuildPreparedWithSizes(
+    const grid::StaggeredGrid& staggered_grid,
+    const BufferSizes& sizes,
+    const LiquidRule& rule,
+    Prepared& prepared
+) {
   prepared.scene = BuildLadderScene(staggered_grid, sizes, rule);
   EXPECT_NE(prepared.scene, nullptr);
   if (prepared.scene == nullptr) {
@@ -676,6 +701,156 @@ TEST(BuildPressureLadder, MemberListsAreGroupedByCoarseCell) {
     }
     EXPECT_EQ(entry, this_rung.member_count);
   }
+}
+
+// ---- Rung storage: the memory estimate bounds the rungs of a grid within its limits ----
+
+// The cells of a grid of 4 size levels: 16 x 8 x 4 cells of size level 0 (8 cell blocks), the one at (0, 0, 0) split
+// into 8 of size level 1, the one of those at (0, 0, 0) split into 8 of size level 2, and its (0, 0, 0) cell into 8 of
+// size level 3.
+// The three split blocks make 11 cell blocks, 704 cell places, of which 511 hold cells of size level 0.
+std::vector<grid::CellId> BuildCellsOfFourSizeLevels() {
+  std::vector<grid::CellId> cells;
+  for (std::int32_t z = 0; z < 4; ++z) {
+    for (std::int32_t y = 0; y < 8; ++y) {
+      for (std::int32_t x = 0; x < 16; ++x) {
+        if (x != 0 || y != 0 || z != 0) {
+          cells.push_back(grid::ToCellId(grid::SizeLevel{0}, {.x = x, .y = y, .z = z}));
+        }
+      }
+    }
+  }
+  grid::CellId split = grid::ToCellId(grid::SizeLevel{0}, {.x = 0, .y = 0, .z = 0});
+  for (int size_level = 1; size_level <= 2; ++size_level) {
+    for (int eighth = 1; eighth < 8; ++eighth) {
+      cells.push_back(grid::ComputeSmallCell(split, eighth));
+    }
+    split = grid::ComputeSmallCell(split, 0);
+  }
+  for (int eighth = 0; eighth < 8; ++eighth) {
+    cells.push_back(grid::ComputeSmallCell(split, eighth));
+  }
+  return cells;
+}
+
+std::expected<grid::TestGrid, grid::GridFailure> BuildFourSizeLevelGrid() {
+  const std::vector<grid::CellId> cells = BuildCellsOfFourSizeLevels();
+  const grid::GridInputs inputs = {
+      .frame = {.origin = {.x = 0.0, .y = 0.0, .z = 0.0}, .biggest_cell_width = 0.4, .size_level_count = 4},
+      .active_cells = cells,
+      .version = {.value = 1},
+  };
+  return grid::BuildTestGrid(inputs);
+}
+
+TEST(BuildPressureLadder, FourSizeLevelsWithMostCellsOnLevelZero_BuildWithinTheEstimate) {
+  // One blob. Rung 1 merges size level 3, rung 2 size level 2, rung 3 size level 1, and each of them copies the 511
+  // cells of size level 0, so the rungs together hold more than 2 x 704 cells: a cap of twice max_cells would fail
+  // kOutOfMemory here. The estimate for 4 size levels holds them.
+  auto test_grid = BuildFourSizeLevelGrid();
+  ASSERT_TRUE(test_grid.has_value());
+  BufferSizes sizes = BuildLadderBufferSizes(test_grid->grid.counts().cell_blocks, 0);
+  sizes.size_level_count = 4;
+  ASSERT_EQ(sizes.max_cells, 704U);
+  Prepared prepared;
+  ASSERT_TRUE(BuildPreparedWithSizes(test_grid->grid, sizes, ComputeIsAllLiquid, prepared));
+  ASSERT_EQ(prepared.equations.blobs.size(), 1U);
+  std::uint32_t equations_of_size_level_zero = 0;
+  const grid::GridTables tables = test_grid->grid.tables(RunOn::kCpu);
+  for (std::uint32_t equation = 0; equation < prepared.equations.equation_count; ++equation) {
+    const std::uint32_t place = prepared.arrays().cell_equations.data()[equation].cell_index.value;
+    const grid::CellId cell = grid::ToCellId(tables, grid::CellPlaceIndex{place});
+    equations_of_size_level_zero += grid::ToSizeLevel(cell) == grid::SizeLevel{0} ? 1U : 0U;
+  }
+  ASSERT_GT(equations_of_size_level_zero * 3U, sizes.max_cells * 2U);
+  const auto built = BuildPressureLadder(prepared.equations, nullptr, prepared.buffers());
+  ASSERT_TRUE(built.has_value()) << static_cast<int>(built.error().error);
+  EXPECT_GE(*built, 5);
+  std::uint32_t rung_cells = 0;
+  for (std::uint32_t rung = 1; rung < prepared.ladder().rung_count; ++rung) {
+    rung_cells += prepared.ladder().rungs[rung].cell_count;
+  }
+  EXPECT_GT(rung_cells, 2U * sizes.max_cells);
+  EXPECT_LE(rung_cells, prepared.arrays().ladder_own_weights.size());
+}
+
+TEST(BuildPressureLadder, RungsBeyondTheBuffers_AreOutOfMemory) {
+  // The same grid with buffers of one size level only: the estimate holds about 1.4 x max_cells rung cells, fewer than
+  // the ladder needs, so the build stops with kOutOfMemory, reports the bytes it needed and the bytes it had, and
+  // leaves no ladder.
+  auto test_grid = BuildFourSizeLevelGrid();
+  ASSERT_TRUE(test_grid.has_value());
+  BufferSizes sizes = BuildLadderBufferSizes(test_grid->grid.counts().cell_blocks, 0);
+  sizes.size_level_count = 1;
+  Prepared prepared;
+  ASSERT_TRUE(BuildPreparedWithSizes(test_grid->grid, sizes, ComputeIsAllLiquid, prepared));
+  const auto built = BuildPressureLadder(prepared.equations, nullptr, prepared.buffers());
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, PressureError::kOutOfMemory);
+  EXPECT_GT(built.error().limit, 0.0);
+  EXPECT_GT(built.error().magnitude, built.error().limit);
+  EXPECT_EQ(prepared.ladder().equations_build_number, 0U);
+  EXPECT_EQ(prepared.ladder().rung_count, 0U);
+}
+
+// ---- Failures that carry a place ----
+
+TEST(BuildPressureLadder, OwnWeightNotFinite_IsNotFiniteAtTheBlobFirstCell) {
+  auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = 4, .y = 4, .z = 4});
+  ASSERT_TRUE(test_grid.has_value());
+  Prepared prepared;
+  ASSERT_TRUE(BuildPrepared(test_grid->grid, 0, ComputeIsAllLiquid, prepared));
+  ToPressureArrays(prepared.buffers()).cell_equations.data()[0].squeeze_allowance =
+      std::numeric_limits<double>::infinity();
+  const auto built = BuildPressureLadder(prepared.equations, nullptr, prepared.buffers());
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, PressureError::kNotFinite);
+  EXPECT_EQ(built.error().cell_index.value, prepared.equations.blobs[0].first_cell_index.value);
+  EXPECT_FALSE(std::isfinite(built.error().magnitude));
+  EXPECT_EQ(prepared.ladder().equations_build_number, 0U);
+}
+
+TEST(BuildPressureLadder, ConnectionWeightNotFinite_IsNotFiniteAtTheBlobFirstCell) {
+  // Every connection between two equations weighs the largest double, so the sum of the four connections between two
+  // coarse cells of rung 1 overflows; the own weights stay finite.
+  auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = 4, .y = 4, .z = 4});
+  ASSERT_TRUE(test_grid.has_value());
+  Prepared prepared;
+  ASSERT_TRUE(BuildPrepared(test_grid->grid, 0, ComputeIsAllLiquid, prepared));
+  PressureArrays& arrays = ToPressureArrays(prepared.buffers());
+  for (std::uint32_t index = 0; index < arrays.equation_arrays.connection_count; ++index) {
+    CellConnection& connection = arrays.connections.data()[index];
+    if (connection.equation_low != kNoEquation && connection.equation_high != kNoEquation) {
+      connection.flow_per_pressure = std::numeric_limits<double>::max();
+    }
+  }
+  const auto built = BuildPressureLadder(prepared.equations, nullptr, prepared.buffers());
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, PressureError::kNotFinite);
+  EXPECT_EQ(built.error().cell_index.value, prepared.equations.blobs[0].first_cell_index.value);
+  EXPECT_FALSE(std::isfinite(built.error().magnitude));
+  EXPECT_EQ(prepared.ladder().equations_build_number, 0U);
+}
+
+// ---- Failure keys ----
+
+TEST(LadderFailureKeys, PassesFollowTheCpuOrderAndKeepTheirPlace) {
+  // The smallest key is the first failure of the CPU half: every key of a pass is below every key of the next pass,
+  // and inside a pass the keys ascend with the place.
+  constexpr std::uint64_t kLastPlace = (std::uint64_t{1} << 56U) - 1;
+  EXPECT_LT(ToLadderScaleFailureKey(kLastPlace), ToLadderOwnWeightFailureKey(0));
+  EXPECT_LT(ToLadderOwnWeightFailureKey(kLastPlace), ToLadderConnectionFailureKey(0));
+  EXPECT_LT(ToLadderConnectionFailureKey(kLastPlace), ToLadderFactorFailureKey(0));
+  EXPECT_LT(ToLadderFactorFailureKey(kLastPlace), kInternalFaultFailureKey);
+  EXPECT_LT(ToLadderOwnWeightFailureKey(6), ToLadderOwnWeightFailureKey(7));
+  EXPECT_EQ(ToLadderScaleFailureKey(41), ToPressureFailureKey(kPassLadderScales, 41, 0, 1));
+  EXPECT_EQ(ToLadderOwnWeightFailureKey(42), ToPressureFailureKey(kPassLadderOwnWeights, 42, 0, 1));
+  EXPECT_EQ(ToLadderConnectionFailureKey(43), ToPressureFailureKey(kPassLadderConnectionWeights, 43, 0, 1));
+  EXPECT_EQ(ToLadderFactorFailureKey(44), ToPressureFailureKey(kPassLadderFactors, 44, 0, 1));
+  EXPECT_EQ(ToLadderFactorFailureKey(44) >> 56U, kPassLadderFactors);
+  EXPECT_EQ(ToLadderFactorFailureKey(44) & (kFailureKeyItemLimit - 1), 44U);
+  // A place that does not fit the key is the internal fault key, never a small key.
+  EXPECT_EQ(ToLadderOwnWeightFailureKey(kFailureKeyItemLimit), kInternalFaultFailureKey);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

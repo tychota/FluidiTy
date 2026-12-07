@@ -55,6 +55,9 @@ struct BufferSizes {
   bool has_viscous_ingredient = false;
   // Doubles of direct-solve factor room. 0 means the default of the one-piece layout: 32 * max_cells.
   std::uint32_t max_direct_solve_values = 0;
+  // The grid's size levels (GridFrame::size_level_count), 1..grid::kMaxSizeLevels. The ladder's rung storage grows with
+  // it (see BuildPressureMemoryEstimate). 0 means the most, grid::kMaxSizeLevels, which holds for every grid.
+  std::uint32_t size_level_count = 0;
   // Limits whose entries come later: the material faces and sealed gas blobs with task 53, the loaded piece of the
   // batched layout with task 71. Until then the memory estimate counts the one-piece entries only, whatever they hold.
   std::uint32_t max_blocking_material_faces = 0;
@@ -78,10 +81,10 @@ struct PressureArrays;
 
 // The working buffers of the pressure module on one processor. Owns every array of the memory estimate and the two
 // validity marks beside them, both 0 until a stage writes them: the geometry mark (the step_try of the call that wrote
-// the geometry arrays) and the equations build number (the build that wrote the equations and the ladder). The
-// committed pressure, the pocket of each cell and the air pocket list are not here: the step owns them. Not copyable
-// and not movable: it is handed out as a unique_ptr, so the marks keep one address. No allocation after it is built.
-// The arrays are reached through pressure/pressure_buffers_access.h only.
+// the geometry arrays) and the equations build number (the build that wrote the equations; the ladder keeps the number
+// it was built for). The committed pressure, the pocket of each cell and the air pocket list are not here: the step
+// owns them. Not copyable and not movable: it is handed out as a unique_ptr, so the marks keep one address. No
+// allocation after it is built. The arrays are reached through pressure/pressure_buffers_access.h only.
 class PressureBuffers {
  public:
   PressureBuffers(const PressureBuffers&) = delete;

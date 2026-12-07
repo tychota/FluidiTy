@@ -18,11 +18,15 @@
 //   ComputeExclusivePrefixSum. Rungs 2 and up are built from the rung below with two stable orders: first by merged
 //   cell id, then by blob, so they are numbered by (blob, merged cell id).
 //   Direct-solve room: the factors of the blobs' direct solves take m x m values each, m the blob's unknowns (its cells
-//   at its terminal rung, less one grounded cell when the blob is kSealed), in ascending blob index (the blobs are
-//   ordered by their first cell). A blob whose factor does not fit in the room of the buffers' direct_solve_factors is
-//   counted in BuiltLadder::blobs_without_direct_solve and keeps no factor.
+//   at its terminal rung, less one grounded cell when the blob is kSealed: the first coarse cell of the blob at that
+//   rung), in ascending blob index (the blobs are ordered by their first cell). The room goes out as a prefix: from the
+//   first blob whose factor does not fit in the room of the buffers' direct_solve_factors, every later blob with at
+//   least one unknown gets none, even a smaller one that would fit. Each is counted in
+//   BuiltLadder::blobs_without_direct_solve and keeps no factor. A blob with no unknown takes no room.
 //   Example: three drops of 10 liquid cells, each touching air, in a ladder with room for 250 values: each has 10
 //   unknowns and needs 100 values, so the first two get factors (100 + 100 <= 250 < 300) and the third is counted.
+//   Not yet in the ladder: the pair weights of material faces (the g_k terms of step 18) and sealed gas blobs. They
+//   come with the gas group; BuildPressureEquations rejects such inputs until then, so no ladder is built for them.
 //
 // Words:
 //   rung             one of the coarser equation sets of the ladder; rung 0 is the cell equations
@@ -79,14 +83,14 @@ struct BuiltLadder {
 //
 // Method: 1 weights: the weight of a connection is flow_per_pressure times its scale; the own weight of an equation is
 //   its squeeze allowance plus the weights of its connections to air ends. 2 Rung 1: per cell block, the merged cell
-//   id of each equation (the size level whose cells merge is the smallest size level of the blobs above 32
-//   equations; those blobs only are merged), the coarse cells numbered by (block, blob, merged id), the members and the
-//   own weights as sums in ascending member, and the connection between two coarse cells as the sum of the connections
-//   between their members, listed ascending by (lower, higher) coarse cell; internal connections vanish. 3 Rungs 2 and
-//   up: the same from the rung below, the cells that continue (the blobs above 32 cells) merged and numbered by (blob,
-//   merged cell id) with two BuildStableOrder passes. 4 A blob with 32 cells or fewer at a rung ends there: its cells
-//   are listed. 5 The direct-solve room is given out in ascending blob index and the Cholesky factor of each blob
-//   that fits is built in direct_solve_factors.
+//   id of each equation (the size level whose cells merge is the smallest cells' size level: the largest size level
+//   number among the blobs above 32 equations; those blobs only are merged), the coarse cells numbered by (block, blob,
+//   merged id), the members and the own weights as sums in ascending member, and the connection between two coarse
+//   cells as the sum of the connections between their members, listed ascending by (lower, higher) coarse cell;
+//   internal connections vanish. 3 Rungs 2 and up: the same from the rung below, the cells that continue (the blobs
+//   above 32 cells) merged and numbered by (blob, merged cell id) with two BuildStableOrder passes. 4 A blob with 32
+//   cells or fewer at a rung ends there: its cells are listed. 5 The direct-solve room is given out in ascending blob
+//   index and the Cholesky factor of each blob that fits is built in direct_solve_factors.
 // Units: m3/(Pa s) for the own weights and the connection weights; the factors are in the square root of that.
 // Order: rung 1 by (cell block, blob, merged cell id), the rungs above by (blob, merged cell id); each rung's
 //   connections ascending by (lower, higher) coarse cell; sums in ascending member.
@@ -97,7 +101,14 @@ struct BuiltLadder {
 // Requires: `equations` came from BuildPressureEquations on `buffers`; the buffers and the equations' arrays are on the
 //   CPU; `connection_scale`, when given, is bound to the equations' grid version and block count and lives as long as
 //   the ladder is used.
-// Fails: kWrongStageOrder   `equations` is not the build the buffers hold (rebuilt since, or the last build failed);
+// Scratch: the build overwrites these arrays of the buffers, whatever they held: air_pocket_keys, air_pocket_order,
+//   blob_labels, equation_blob_destinations, equation_blob_order, curvature_cell_destinations, curvature_cell_order,
+//   first_partial_of_group, group_totals, connection_pairs, connection_flags, crossed_piece_destinations and
+//   crossed_piece_order. A later stage that keeps one of them across this call must copy it first. The equations'
+//   arrays (cell_equations, connections, equation_of_cell and the others of BuildPressureEquations) are only read.
+// Fails: each failure's cell_index, face_piece_index and magnitude are as stated; limit is the bytes held for
+//   kOutOfMemory and 0 otherwise.
+//        kWrongStageOrder   `equations` is not the build the buffers hold (rebuilt since, or the last build failed);
 //                           magnitude is its build number. Nothing changes.
 //        kWrongGridVersion  `connection_scale` is bound to another grid version or block count than the equations
 //        kRunOnCallFailed   the buffers are not on the CPU
@@ -105,12 +116,14 @@ struct BuiltLadder {
 //                           such connection, magnitude the value); the buffers' arrays are too small for the grid
 //        kEquationsNotPositive  the equations of a blob that is solved directly are not positive after grounding:
 //                           cell_index is the blob's first cell, magnitude the pivot that failed (m3/(Pa s))
-//        kNotFinite         a weight, a sum or a factor is not finite (cell_index is the blob's first cell for a
-//        factor) kOutOfMemory       the rungs need more cells, members, connections or terminal cells than the ladder
-//        arrays
+//        kNotFinite         a weight, a sum or a factor is not finite: cell_index is the first cell of the blob of
+//                           the coarse cell, of the lower coarse cell of the connection, or of the factor; magnitude
+//                           the value
+//        kOutOfMemory       the rungs need more cells, members, connections or terminal cells than the ladder arrays
 //                           of the buffers hold; magnitude is the bytes needed by the first array that is too small
 //        kInternalFault     a state no input produces, such as a blob with no terminal rung after kMaxLadderRungs rungs
-//        On failure the buffers hold no ladder: the built ladder's equations_build_number is 0.
+//   On failure the buffers hold no ladder: the built ladder's equations_build_number is 0. The failure keys of the
+//   items (pressure/pressure_ladder_steps.h) order the failures as the CPU finds them.
 // Returns: the number of rungs, rung 0 included: the equations alone, with no equation, count 1.
 // Read: docs/method-paper/fluidity-method.typ <sec-pressure-solve>
 std::expected<int, PressureFailure> BuildPressureLadder(
