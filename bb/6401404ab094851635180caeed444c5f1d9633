@@ -1,0 +1,49 @@
+docs/glossary.md
+  s_692660330c23af::t_50e6d319b17a4e 223
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_7ff11009ac184c 43,319-324
+src/fluidity/pressure/coupled_solve_pieces.h
+  s_692660330c23af::t_ff82ac93206efc 25-26,28-29,43,153-191
+src/fluidity/pressure/coupled_solve_pieces.test.cc
+  s_692660330c23af::t_8775773f21a483 460-588
+src/fluidity/pressure/flow_imbalance.check.test.cc
+  s_ac83df20b226c8::t_bec0c539f17573 1-323
+src/fluidity/pressure/flow_imbalance.h
+  s_692660330c23af::t_5fb3345739f9d7 23-24,26-27,40,43,128-179
+src/fluidity/pressure/pressure_solve.h
+  s_692660330c23af::t_46cc1e26fe4dd6 1-59
+src/fluidity/pressure/solve_pieces_cpu.cc
+  s_692660330c23af::t_b09fc209b35714 1,6,11,14-15,20,123-335,464,548-864
+src/fluidity/pressure/solve_pieces_steps.h
+  s_692660330c23af::t_759eb98604a94f 31-32,79-87,292-322
+src/fluidity/pressure/solve_pieces_steps.shared.gpu_compile.test.cu
+  s_692660330c23af::t_18f57de288978d 6-7,49-50,54-55
+src/fluidity/pressure/testing/pressure_scenes.cc
+  s_692660330c23af::t_f518d5eaa27b0f 35,50,1233-1381
+src/fluidity/pressure/testing/pressure_scenes.h
+  s_692660330c23af::t_0d77f50189f7fc 26-27,503-533
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "bb6401404ab094851635180caeed444c5f1d9633",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    },
+    "s_ac83df20b226c8": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2513f-7596-7423-b0d8-73eb8c6652f3",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
