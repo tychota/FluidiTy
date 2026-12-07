@@ -4,7 +4,9 @@
 // ComputePressureAtEnd, ComputeFaceInertiaOfConnection, ComputePushOfConnection, ComputeVelocityChangeOfConnection,
 // ComputeOpenFlowOfConnection, ComputeFlowChangeOfConnection, ApplyFlowToEnds, ComputeOwnWeightTermOfConnection,
 // ApplyTermToEnds, ComputeVolumeErrorOfEquation, ComputeCheckedSum, ComputeVolumeErrorRate,
-// ComputeIsAboveVolumeErrorLimit and the three failure keys in GPU code. A shared
+// ComputeIsAboveVolumeErrorLimit, the three failure keys, the gathers over the cells of a thread for each equation
+// (ComputeFlowOfEquation and its callers), the stop rule's terms, the blob means and every per-thread step (the
+// functions named ...At) in GPU code. A shared
 // header that includes a CPU-only header fails to compile in the CUDA container. That compile is the proof; the test
 // only takes the function's address, which needs no GPU.
 
@@ -57,6 +59,58 @@ __global__ void ApplyEverySolvePieceStep(
 
 TEST(ApplyEverySolvePieceStep, BuiltForTheGpu_HasAnAddress) {
   const auto function_address = &ApplyEverySolvePieceStep;
+  EXPECT_NE(function_address, nullptr);
+}
+
+// One thread per equation: calls every per-thread step of the gathers, the stop rule and the blob means, so the CUDA
+// compiler reads them in GPU code.
+__global__ void ApplyEveryEquationStep(
+    const EquationArrays* arrays,
+    const PressureBlob* blobs,
+    const double* pressure,
+    const double* velocity,
+    const double* connection_scale,
+    double step_duration,
+    double* cell_values,
+    double* blob_values,
+    std::uint8_t* marks,
+    std::uint32_t* flags,
+    std::uint64_t* failure_keys
+) {
+  const std::uint32_t item = threadIdx.x;
+  std::uint64_t key = ApplyFaceInertiaAt(*arrays, step_duration, item, cell_values).failure_key;
+  key += ApplyPushAt(*arrays, pressure, GivenTerms::kIncluded, step_duration, item, cell_values).failure_key;
+  key += ApplyPressureAt(*arrays, pressure, step_duration, item, cell_values).failure_key;
+  key += ApplyFlowImbalanceAt(*arrays, velocity, item, cell_values).failure_key;
+  key += ApplyVolumeErrorAt(*arrays, pressure, velocity, GivenTerms::kLeftOut, item, cell_values).failure_key;
+  key += ApplyOwnWeightAt(*arrays, connection_scale, item, cell_values).failure_key;
+  ApplyStartPressureAt(*arrays, item, cell_values);
+  ApplyWasSolvedOfConnectionAt(*arrays, item, marks);
+  ApplyWasSolvedOfEquationAt(*arrays, item, marks);
+  key += ApplyErrorTermsAt(
+             *arrays,
+             cell_values,
+             1e-5,
+             item,
+             {.rate = cell_values, .absolute_error = cell_values, .squared_error = cell_values},
+             flags
+  )
+             .failure_key;
+  key += ApplyRightSideSquareAt(*arrays, item, cell_values).failure_key;
+  key += ComputeWorstCandidateAt(*arrays, cell_values, 1.0, item);
+  key +=
+      ApplyWeightedValueAt(*arrays, blobs, cell_values, ValueSource::kCarriedPressure, item, blob_values).failure_key;
+  key += ApplyMeanOfBlobAt(blobs, item, blob_values).failure_key;
+  ApplyMeanRemovalAt(*arrays, blobs, blob_values, item, cell_values);
+  key += ApplyOffsetOfBlobAt(blobs, item, blob_values, cell_values).failure_key;
+  ApplyOffsetAt(*arrays, blobs, blob_values, item, cell_values);
+  cell_values[item] += ComputeLargestOfBlock(cell_values, 64, 0) + ComputeOffsetOfBlob(1.0, 2.0).value
+      + ComputeMeanOfBlob(blobs[0], 1.0).value + ComputeBlobMeanFailureKey(item);
+  failure_keys[item] = key;
+}
+
+TEST(ApplyEveryEquationStep, BuiltForTheGpu_HasAnAddress) {
+  const auto function_address = &ApplyEveryEquationStep;
   EXPECT_NE(function_address, nullptr);
 }
 

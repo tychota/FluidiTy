@@ -47,7 +47,7 @@ std::expected<void, PressureFailure> ComputeBlockPartials(
 
 std::expected<double, PressureFailure>
 ComputeTotalOfBlocks(const Buffer<double>& block_partials, std::uint32_t block_count, SumBuffers& sum_buffers) {
-  assert(block_partials.run_on() == RunOn::kCpu);
+  assert(block_partials.run_on() == sum_buffers.run_on());
   if (block_count > block_partials.size() || block_count > sum_buffers.max_count()) {
     return BadInput();
   }

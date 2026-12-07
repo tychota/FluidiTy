@@ -59,7 +59,8 @@ std::expected<void, PressureFailure> ComputeBlockPartials(
 //
 // Example: block_partials {1e16, -1e16}, block_count 2: 0.0. A left-to-right sum of {1e16, 1, -1e16, 1} gives 1.0;
 // the tree gives 0.0.
-// Requires: block_partials is a CPU buffer, checked by assert in debug builds.
+// Requires: block_partials and sum_buffers are on one processor, the CPU or the GPU (the partials of the GPU half are
+//   written there and summed there, one layer of the tree for each GPU call), checked by assert in debug builds.
 // Fails: kBadInput        block_count is above block_partials.size() or sum_buffers.max_count()
 //        kRunOnCallFailed a processor call failed
 //        On failure no total is returned.

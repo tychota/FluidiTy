@@ -14,8 +14,10 @@
 // current and kWrongGridVersion on arrays of another grid version, and a failed piece leaves its output arrays with
 // unspecified values; it changes nothing else. Material faces and sealed gas blobs come with the gas group: no build
 // gives them yet, so no piece of this task reads their terms. 0 on a face piece with no connection: its velocity is
-// given, not solved. The pieces run on the CPU for now (the GPU half comes later): equations or arrays on the GPU are
-// kRunOnCallFailed.
+// given, not solved. The pieces run on the processor of the equations (the CPU, or the GPU in a build with GPU code,
+// pressure/solve_pieces_gpu.h): every array must be on it, else kRunOnCallFailed. A check (CheckFlowImbalance)
+// overwrites solve vectors 2 to 6 of the buffers, and the means of the sealed blobs overwrite one of the vectors 2 to
+// 5 and vector 6, on either processor, so a solver restarts from the pressure p after one.
 //
 // Words:
 //   push          N s, the change of momentum that the pressures give the liquid of one face piece in one step
@@ -50,10 +52,10 @@ namespace fluidity::pressure {
 // Method: step_duration x open_area / velocity_per_pressure of the connection, which equals the product up to
 //   rounding, since a connection keeps velocity_per_pressure = step_duration / (face_density x pressure_distance).
 // Example: open area 0.0025 m2, pressure distance 0.05 m, face density 1,000 kg/m3: 0.125 kg.
-// Requires: `face_inertia` is on the CPU, bound to the equations' grid version and block count.
+// Requires: `face_inertia` is on the processor of the equations, bound to the equations' grid version and block count.
 // Fails: kWrongStageOrder   `equations` is not the build its buffers hold (rebuilt since, or after a failed build)
 //        kWrongGridVersion  `face_inertia` is bound to another grid version or block count than the equations
-//        kRunOnCallFailed   the equations or `face_inertia` are not on the CPU
+//        kRunOnCallFailed   the equations and `face_inertia` are not on one processor that can run
 //        kNotFinite         an inertia that is not finite; face_piece_index is the lowest such face place
 //        On failure `face_inertia` holds unspecified values.
 std::expected<void, PressureFailure>
@@ -65,11 +67,11 @@ ComputeFaceInertia(const PressureEquations& equations, grid::FaceValues<double>&
 //
 // Units: pressure in Pa, push in N s.
 // Example: step 0.001 s, open area 0.0025 m2, 100 Pa in the low cell, 40 Pa in the high cell, no jump: 1.5e-4 N s.
-// Requires: `pressure` and `push` are on the CPU, bound to the equations' grid version and block count; `pressure`
-//   holds a finite value in every equation cell.
+// Requires: `pressure` and `push` are on the equations' processor, bound to the equations' grid version and block
+//   count; `pressure` holds a finite value in every equation cell.
 // Fails: kWrongStageOrder   `equations` is not the build its buffers hold
 //        kWrongGridVersion  `pressure` or `push` is bound to another grid version or block count
-//        kRunOnCallFailed   the equations or an array are not on the CPU
+//        kRunOnCallFailed   the equations and the arrays are not on one processor that can run
 //        kBadInput          the equations hold sealed gas blobs (their far-end pressure is an input these forms
 //                           lack; nothing is written), or a pressure that is not finite in an equation cell
 //                           read by a connection (face_piece_index the connection)
@@ -89,12 +91,12 @@ std::expected<void, PressureFailure> ComputePressurePush(
 //
 // Units: pressure in Pa, velocity in m/s.
 // Example: push 1.5e-4 N s, face inertia 0.125 kg: +1.2e-3 m/s.
-// Requires: `pressure` and `velocity` are on the CPU, bound to the equations' grid version and block count;
-//   `velocity` is not the array the equations keep as velocity_before_pressure (they hold it as a view: it must not
-//   change); `velocity` holds a finite value at every connection.
+// Requires: `pressure` and `velocity` are on the equations' processor, bound to the equations' grid version and block
+//   count; `velocity` is not the array the equations keep as velocity_before_pressure (they hold it as a view: it must
+//   not change); `velocity` holds a finite value at every connection.
 // Fails: kWrongStageOrder   `equations` is not the build its buffers hold
 //        kWrongGridVersion  `pressure` or `velocity` is bound to another grid version or block count
-//        kRunOnCallFailed   the equations or an array are not on the CPU
+//        kRunOnCallFailed   the equations and the arrays are not on one processor that can run
 //        kBadInput          `velocity` is the array of velocity_before_pressure; a pressure or a velocity that is not
 //                           finite where a connection reads it (face_piece_index the connection)
 //        kNotFinite         a velocity that is not finite after the change; face_piece_index is the lowest
@@ -119,13 +121,13 @@ std::expected<void, PressureFailure> ApplyPressure(
 //   inflow minus outflow, a stretch value outflow minus inflow) holds for the same reason.
 // Units: velocity in m/s, flow imbalance in m3/s.
 // Example: the one-cell grid above with 1 m/s on the low x face piece and 0 before pressure: +1 m3/s.
-// Requires: `velocity` and `flow_imbalance` are on the CPU, bound to the equations' grid version and block count;
-//   `velocity` holds a finite value at every connection; at a face piece that is no connection `velocity` must hold
-//   velocity_before_pressure, as SolvePressure writes it (those pieces are never read: their flow stays as the build
-//   counted it).
+// Requires: `velocity` and `flow_imbalance` are on the equations' processor, bound to the equations' grid version and
+//   block count; `velocity` holds a finite value at every connection; at a face piece that is no connection `velocity`
+//   must hold velocity_before_pressure, as SolvePressure writes it (those pieces are never read: their flow stays as
+//   the build counted it).
 // Fails: kWrongStageOrder   `equations` is not the build its buffers hold
 //        kWrongGridVersion  `velocity` or `flow_imbalance` is bound to another grid version or block count
-//        kRunOnCallFailed   the equations or an array are not on the CPU
+//        kRunOnCallFailed   the equations and the arrays are not on one processor that can run
 //        kBadInput          a velocity that is not finite at a connection (face_piece_index the connection)
 //        kNotFinite         a flow or an imbalance that is not finite (face_piece_index the connection, or
 //                           cell_index the cell, the lowest of the connections' failures first)
@@ -163,14 +165,14 @@ std::expected<void, PressureFailure> ComputeFlowImbalance(
 // Example: the two-cell fixture 1 of the tests (L of 1 m3 and S of 0.125 m3) with the exact pressures 1.75 and 1.375
 //   Pa and the velocity they give: every volume error is 0 and the report is all zeros; with 1.7 and 1.4 Pa the
 //   volume errors are +0.025 and -0.0375 m3/s, the rates 0.025 and 0.3 1/s, worst_cell_index the cell of S.
-// Requires: `pressure` and `velocity` are on the CPU, bound to the equations' grid version and block count, and are
-//   none of the solve vectors 2 to 6 of `buffers`; `buffers` is the buffers that hold `equations`; the pressure is
-//   finite in every equation cell and the velocity at every connection. After a check a solver restarts from p: the
-//   check overwrites the solve vectors 2 to 6 (z, d, q, the products and volume_error), with block_partials, as
-//   scratch, and leaves vectors 0 and 1 alone.
+// Requires: `pressure` and `velocity` are on the equations' processor, bound to the equations' grid version and block
+//   count, and are none of the solve vectors 2 to 6 of `buffers`; `buffers` is the buffers that hold `equations`; the
+//   pressure is finite in every equation cell and the velocity at every connection. After a check a solver restarts
+//   from p: the check overwrites the solve vectors 2 to 6 (z, d, q, the products and volume_error), with
+//   block_partials, as scratch, and leaves vectors 0 and 1 alone.
 // Fails: kWrongStageOrder   `equations` is not the build its buffers hold
 //        kWrongGridVersion  `pressure` or `velocity` is bound to another grid version or block count
-//        kRunOnCallFailed   the equations or an array are not on the CPU
+//        kRunOnCallFailed   the equations and the arrays are not on one processor that can run
 //        kBadInput          the equations hold sealed gas blobs; `buffers` does not hold `equations`; `pressure` or
 //                           `velocity` is a scratch vector of `buffers`; a setting that is not finite or is below 0;
 //                           a pressure or a velocity that is not finite where it is read (cell_index or

@@ -13,7 +13,7 @@
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/pressure/air_pockets.h"
-#include "fluidity/pressure/block_sums.h"
+#include "fluidity/pressure/blob_group_totals.h"
 #include "fluidity/pressure/free_solid_guide_math.h"
 #include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/geometry_types.h"
@@ -371,67 +371,6 @@ ApplyPushPass(std::span<const FreeSolidPush> pushes, std::size_t free_solid_coun
   return {};
 }
 
-// For this file only: the partial layout and totals of per-group sums (design step 20). The groups are the blobs; the
-// value of each equation (by equation index) is added to its blob's partial of its cell block. The equations run in
-// ascending cell place, so each (blob, cell block) pair meets its cells in ascending place and the pairs of a blob meet
-// in ascending block. Layout: a blob's partials sit side by side in block_partials, first_partial_of_group[blob] says
-// where. blob_labels[blob] holds the last block seen for the blob while the layout is built (its labels are no longer
-// needed), and first_partial_of_group the counts, then the next free entry of block_partials for each blob. The total
-// of each blob is left in group_totals[blob]: math::TreeSum over its partials, never one running sum over its cells.
-// clang-tidy: the number of equations and the number of blobs are two counts, in that order.
-// NOLINTBEGIN(bugprone-easily-swappable-parameters)
-std::expected<void, PressureFailure> ApplyGroupTotalsOfBlobs(
-    PressureArrays& arrays,
-    std::uint32_t equation_count,
-    std::uint32_t blob_count,
-    const double* values
-) {
-  const auto cells_per_block = static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
-  const CellEquation* cell_equations = arrays.cell_equations.data();
-  std::uint32_t* last_block = arrays.blob_labels.data();
-  std::uint32_t* first_partial = arrays.first_partial_of_group.data();
-  double* partials = arrays.block_partials.data();
-  for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
-    last_block[blob] = kNoEquation;
-    first_partial[blob] = 0;
-  }
-  first_partial[blob_count] = 0;
-  for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
-    const std::uint32_t blob = cell_equations[equation].blob_index;
-    const std::uint32_t block = cell_equations[equation].cell_index.value / cells_per_block;
-    if (last_block[blob] != block) {
-      last_block[blob] = block;
-      ++first_partial[blob];
-    }
-  }
-  std::uint32_t partial_count = 0;
-  for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
-    const std::uint32_t blob_partial_count = first_partial[blob];
-    first_partial[blob] = partial_count;
-    partial_count += blob_partial_count;
-    last_block[blob] = kNoEquation;
-  }
-  first_partial[blob_count] = partial_count;
-  for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
-    const std::uint32_t blob = cell_equations[equation].blob_index;
-    const std::uint32_t block = cell_equations[equation].cell_index.value / cells_per_block;
-    if (last_block[blob] != block) {
-      last_block[blob] = block;
-      partials[first_partial[blob]] = 0.0;
-      ++first_partial[blob];
-    }
-    partials[first_partial[blob] - 1] += values[equation];
-  }
-  // Each first_partial entry is now the end of its blob's partials, which is where the next blob's start was: shift
-  // back.
-  for (std::uint32_t blob = blob_count; blob >= 1; --blob) {
-    first_partial[blob] = first_partial[blob - 1];
-  }
-  first_partial[0] = 0;
-  return ComputeGroupTotals(arrays.block_partials, arrays.first_partial_of_group, blob_count, arrays.group_totals);
-}
-// NOLINTEND(bugprone-easily-swappable-parameters)
-
 // For this file only: the label passes of the blobs. labels[equation] starts as the equation index; each pass lowers a
 // label over the connections between two equation cells and over the consecutive pushes of one free solid (the cells
 // that push one solid are one set), then by pointer jumping, until a pass changes nothing: the label of each equation
@@ -546,8 +485,14 @@ ApplyBlobFilledVolumes(PressureArrays& arrays, std::uint32_t equation_count, std
   for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
     values[equation] = arrays.cell_equations.data()[equation].filled_volume;
   }
-  if (const std::expected<void, PressureFailure> summed =
-          ApplyGroupTotalsOfBlobs(arrays, equation_count, blob_count, values);
+  if (const std::expected<void, PressureFailure> summed = ApplyGroupTotalsOfBlobs(
+          arrays,
+          equation_count,
+          blob_count,
+          [values](std::uint32_t equation) {
+            return values[equation];
+          }
+      );
       !summed.has_value()) {
     return summed;
   }
@@ -594,8 +539,14 @@ std::expected<void, PressureFailure> ApplyBlobRates(
       right_hand_sides[equation] = 0.0;
     }
   }
-  if (const std::expected<void, PressureFailure> summed =
-          ApplyGroupTotalsOfBlobs(arrays, equation_count, blob_count, right_hand_sides);
+  if (const std::expected<void, PressureFailure> summed = ApplyGroupTotalsOfBlobs(
+          arrays,
+          equation_count,
+          blob_count,
+          [right_hand_sides](std::uint32_t equation) {
+            return right_hand_sides[equation];
+          }
+      );
       !summed.has_value()) {
     return summed;
   }

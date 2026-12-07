@@ -4,6 +4,7 @@ fluidity_add_headers(
   air_pockets_gpu.h
   air_pockets_internal.h
   air_pockets_steps.h
+  blob_group_totals.h
   block_sums.h
   block_sums_steps.h
   carried_pressure.h
@@ -42,6 +43,7 @@ fluidity_add_headers(
   pressure_memory_estimate.h
   pressure_solve.h
   pressure_status_record.h
+  solve_pieces_gpu.h
   solve_pieces_steps.h
   surface_tension.h
   viscosity_geometry.h
@@ -77,12 +79,13 @@ fluidity_add_gpu_sources(
   material_boundary_gpu.cu
   open_sea_relaxation_gpu.cu
   pressure_equations_gpu.cu
+  solve_pieces_gpu.cu
   volume_correction_gpu.cu
 )
 # ptxas prints the stack frame and the spills of each GPU function for each architecture, so every compile of the file
 # with CUDA shows the stack the GPU functions keep against the driver's default (air_pockets_gpu.h,
 # carried_pressure_gpu.h, distance_to_surface_gpu.h, liquid_surface_gpu.h, material_boundary_gpu.h,
-# open_sea_relaxation_gpu.h, pressure_equations_gpu.h, volume_correction_gpu.h).
+# open_sea_relaxation_gpu.h, pressure_equations_gpu.h, solve_pieces_gpu.h, volume_correction_gpu.h).
 # Source properties are seen only in the folder that made the target, so the line names the library's folder.
 set_source_files_properties(
   air_pockets_gpu.cu
@@ -92,6 +95,7 @@ set_source_files_properties(
   material_boundary_gpu.cu
   open_sea_relaxation_gpu.cu
   pressure_equations_gpu.cu
+  solve_pieces_gpu.cu
   volume_correction_gpu.cu
   TARGET_DIRECTORY fluidity
   PROPERTIES COMPILE_OPTIONS "-Xptxas=-v"
@@ -329,6 +333,12 @@ fluidity_add_test(
   LINKS fluidity_pressure_test_support
 )
 fluidity_add_test(
+  pressure_coupled_solve_pieces_no_gpu_test
+  SOURCES coupled_solve_pieces.no_gpu.test.cc
+  LABEL no_gpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
   pressure_solve_pieces_steps_shared_gpu_compile_test
   SOURCES solve_pieces_steps.shared.gpu_compile.test.cu
   LABEL no_gpu
@@ -353,6 +363,7 @@ fluidity_add_test_library(
   testing/corner_places_reference.cc
   testing/curvature_cells_reference.cc
   testing/distance_to_surface_scenes.cc
+  testing/gpu_equation_mirror.cc
   testing/liquid_surface_scenes.cc
   testing/material_boundary_scenes.cc
   testing/open_sea_relaxation_scenes.cc

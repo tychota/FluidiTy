@@ -1,0 +1,116 @@
+// A scene of the pressure equations copied to the GPU, for the tests that run a piece of the pressure solve on both
+// processors.
+//
+// Purpose: give the GPU tests of the solve pieces the equations of a CPU scene on a GPU grid, and plain helpers that
+//   copy values to and from GPU arrays of that grid, so each piece can be run on the CPU and on the GPU and compared.
+//
+// Idea: a scene is built on the CPU (the hydrostatic column, the mixed-size scene, the box scenes). Its twin on the GPU
+//   is the same grid built with the GPU as processor and every input array copied to a GPU array, so the build of the
+//   equations on the GPU reads the same numbers. The scene must have no air pocket, no tracked gas and no material
+//   boundary: their copies are the business of the test of the equations' build. The free solids and their pushes stay
+//   CPU memory, as the build reads them there.
+//   Example: BuildGpuEquationMirror(BuildGpuBoxGrid(...), scene.inputs()) gives a mirror whose inputs build the same
+//   equations on the GPU as scene.inputs() builds on the CPU.
+//
+// Owns:    GpuEquationMirror, BuildGpuEquationMirror, BuildGpuCellValues, BuildGpuFaceValues, ReadGpuValues
+// Uses:    CPU-only guard (base/cpu_only.h), TestGrid (grid/testing/grid_support.h), EquationInputs
+//          (pressure/pressure_equations.h), PressureBuffersHeld (pressure/testing/pressure_scenes.h), RunMemory
+//          (base/run_memory.h), CellValues, FaceValues (grid/grid_values.h), WriteBuffer, ReadBuffer (base/buffer.h)
+// Used by: the GPU tests of the solve pieces, never the library itself
+// Read:    docs/method-paper/fluidity-method.typ <sec-pressure>
+
+#pragma once
+
+// The guard comes first, so GPU code that includes this file stops at the guard before any library header.
+#include "fluidity/base/cpu_only.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
+
+#include "fluidity/base/buffer.h"
+#include "fluidity/base/run_memory.h"
+#include "fluidity/grid/grid_values.h"
+#include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/pressure/geometry_types.h"
+#include "fluidity/pressure/pressure_equations.h"
+#include "fluidity/pressure/testing/pressure_scenes.h"
+
+namespace fluidity::pressure {
+
+// The arrays that a test of a piece makes on the GPU grid: enough room for this many arrays of one value for each face
+// place (a cell array takes the same room).
+inline constexpr std::size_t kGpuMirrorWorkArrayCount = 48;
+
+// A scene copied to the GPU: the grid, the arrays of the inputs and the buffers, on the GPU.
+struct GpuEquationMirror {
+  explicit GpuEquationMirror(grid::TestGrid moved_test_grid) : test_grid(std::move(moved_test_grid)) {
+  }
+
+  grid::TestGrid test_grid;
+  std::unique_ptr<RunMemory> run_memory;  // Declared before the arrays that are pieces of it.
+  grid::CellValues<CellGeometry> cells;
+  grid::FaceValues<FacePieceGeometry> face_pieces;
+  grid::FaceValues<double> velocity_before_pressure;
+  grid::CellValues<double> mixture_density;
+  grid::CellValues<double> bulk_stiffness;
+  grid::CellValues<double> carried_pressure;
+  grid::CellValues<double> added_volume_rate;
+  std::unique_ptr<RunMemory> work_memory;  // The arrays of a test: BuildGpuCellValues and BuildGpuFaceValues take them.
+  PressureBuffersHeld held;  // The buffers of the GPU, built for the grid's blocks.
+  std::uint64_t arrays_step_try = 0;  // The kept mark, a CPU value.
+  EquationInputs inputs;  // Over the GPU arrays above.
+  std::uint32_t block_count = 0;
+};
+
+// Copies the inputs `cpu_inputs` of a scene on the CPU to a mirror over `gpu_grid`, which the same grid builder made
+// with the GPU as processor. Null when a copy failed or the scene has an air pocket, tracked gas or a material boundary
+// (a gtest failure is recorded, as the caller's expectations cannot see the reason).
+std::unique_ptr<GpuEquationMirror> BuildGpuEquationMirror(grid::TestGrid gpu_grid, const EquationInputs& cpu_inputs);
+
+// Builds a GPU array over the mirror's grid with the values `values` (one for each cell place), or none when the room
+// or a copy failed.
+template <typename Value>
+std::optional<grid::CellValues<Value>> BuildGpuCellValues(GpuEquationMirror& mirror, const std::vector<Value>& values) {
+  std::expected<grid::CellValues<Value>, grid::GridFailure> built =
+      grid::BuildCellValues<Value>(mirror.test_grid.grid, *mirror.work_memory);
+  if (!built.has_value()) {
+    return std::nullopt;
+  }
+  if (!WriteBuffer<Value>(std::span<const Value>(values), built->buffer()).has_value()) {
+    return std::nullopt;
+  }
+  return std::move(*built);
+}
+
+// Builds a GPU array over the mirror's grid with the values `values` (one for each face place), or none.
+template <typename Value>
+std::optional<grid::FaceValues<Value>> BuildGpuFaceValues(GpuEquationMirror& mirror, const std::vector<Value>& values) {
+  std::expected<grid::FaceValues<Value>, grid::GridFailure> built =
+      grid::BuildFaceValues<Value>(mirror.test_grid.grid, *mirror.work_memory);
+  if (!built.has_value()) {
+    return std::nullopt;
+  }
+  if (!WriteBuffer<Value>(std::span<const Value>(values), built->buffer()).has_value()) {
+    return std::nullopt;
+  }
+  return std::move(*built);
+}
+
+// Reads `count` values of a GPU array of the grid (cell or face values) to the CPU. Empty when the read failed.
+template <typename Values>
+auto ReadGpuValues(const Values& values, std::size_t count) {
+  using Value = std::remove_cvref_t<decltype(*values.data())>;
+  std::vector<Value> on_cpu(count);
+  if (count > 0 && !ReadBuffer<Value>(values.buffer(), std::span<Value>(on_cpu)).has_value()) {
+    on_cpu.clear();
+  }
+  return on_cpu;
+}
+
+}  // namespace fluidity::pressure
