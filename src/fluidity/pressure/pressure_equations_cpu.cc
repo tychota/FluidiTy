@@ -749,10 +749,17 @@ BuildOnCpu(const EquationInputs& inputs, EquationCall& call, PressureArrays& arr
     return std::unexpected(blob_count.error());
   }
   std::uint32_t surface_tension_term_count = 0;
-  for (std::uint32_t index = 0; index < *connection_count; ++index) {
-    if (ComputeHasSurfaceTensionTerm(call, arrays.cell_equations.data(), arrays.connections.data()[index])) {
-      ++surface_tension_term_count;
-    }
+  // The same chunk step the GPU half runs: chunks of kEquationFacesPerBlock connections, the last one cut at
+  // connection_count. An integer count, so the order of the chunks cannot change it.
+  const std::uint32_t chunk_count = (*connection_count + kEquationFacesPerBlock - 1) / kEquationFacesPerBlock;
+  for (std::uint32_t chunk = 0; chunk < chunk_count; ++chunk) {
+    surface_tension_term_count += ComputeSurfaceTensionTermCountOfChunkAt(
+        call,
+        arrays.cell_equations.data(),
+        arrays.connections.data(),
+        *connection_count,
+        chunk
+    );
   }
   return EquationCounts{
       .equation_count = *equation_count,

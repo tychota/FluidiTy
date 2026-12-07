@@ -33,7 +33,7 @@ struct SolveSettings {
   // 1/s. The largest |volume error| of a cell per second, over its filled_volume.
   double max_volume_error_rate = 2e-5;
   // No unit. An extra limit on the norm of the equation error, as a fraction of the norm of the right side, when a
-  // jump is present.
+  // jump or a surface tension term is present.
   double jump_error_fraction = 1e-3;
   // The CPU reads one small progress record this often.
   int iterations_per_progress_read = 8;

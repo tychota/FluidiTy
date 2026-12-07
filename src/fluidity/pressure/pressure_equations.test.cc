@@ -1629,8 +1629,8 @@ TEST(BuildPressureEquations, MotionBeforePressure_OfSizeZeroOrSixPerSolid_IsAcce
 }
 
 TEST(BuildPressureEquations, SurfaceTensionTerms_CountTheConnectionsWithANonZeroTerm) {
-  // Four liquid cells over air at sigma 0.5 N/m. A curved surface (curvature 1 1/m) gives each air end a term of
-  // 0.5 Pa; a flat surface (curvature 0) gives none, though sigma is above 0.
+  // One liquid cell over one air cell at sigma 0.5 N/m. A curved surface (curvature 1 1/m) gives the air end of the
+  // one connection a term of 0.5 Pa; a flat surface (curvature 0) gives none, though sigma is above 0.
   const grid::CellCoord liquid_cell = {.x = 1, .y = 1, .z = 1};
   const grid::CellCoord air_cell = {.x = 1, .y = 1, .z = 0};
   for (const double curvature : {0.0, 1.0}) {
