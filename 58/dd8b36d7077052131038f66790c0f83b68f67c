@@ -1,0 +1,43 @@
+docs/glossary.md
+  s_692660330c23af::t_1a9950c61d5dee 256
+src/fluidity/pressure/coupled_solve_pieces.h
+  s_da76f80727a862::t_79765a2a6c4e5a 70-76,82-83,139-140
+src/fluidity/pressure/coupled_solve_pieces.test.cc
+  s_692660330c23af::t_ae9a7cee12c85e 261-480,676-826
+src/fluidity/pressure/flow_imbalance.h
+  s_da76f80727a862::t_65c329d36d68ad 50-51,87-89,108-112,114-118,120,122-124
+src/fluidity/pressure/flow_imbalance.test.cc
+  s_da76f80727a862::t_d027ac3922ad35 46-52,58,69,73,81-85,109-208,277-347,487-590
+src/fluidity/pressure/pressure_equations.h
+  s_692660330c23af::t_e3ace717925d0d 250-252
+src/fluidity/pressure/solve_pieces_cpu.cc
+  s_da76f80727a862::t_118335cd26ae7e 123-146,159-164,166-174,448-452
+src/fluidity/pressure/solve_pieces_steps.h
+  s_da76f80727a862::t_f8d7c351eaed51 21-22,33-34,116-118,217-218,250
+src/fluidity/pressure/testing/held_values.h
+  s_692660330c23af::t_5bcfbda22e29a1 7
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "58dd8b36d7077052131038f66790c0f83b68f67c",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    },
+    "s_da76f80727a862": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25147-6b78-76a1-9103-0310e2e18ff2",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
