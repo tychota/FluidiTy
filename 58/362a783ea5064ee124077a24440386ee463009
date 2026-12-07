@@ -1,0 +1,37 @@
+src/fluidity/pressure/coupled_solve_pieces.h
+  s_692660330c23af::t_2b003a5fec4fc8 163-169,192-195
+src/fluidity/pressure/coupled_solve_pieces.test.cc
+  s_692660330c23af::t_79c3a03990b613 6,1087-1102
+src/fluidity/pressure/flow_imbalance.h
+  s_692660330c23af::t_a25402ae0488af 19-22
+src/fluidity/pressure/solve_pieces_cpu.cc
+  s_692660330c23af::t_8d654daf1bd2e7 227-228,1095-1101,1107,1111,1120,1132,1166,1189,1211,1220
+src/fluidity/pressure/solve_pieces_gpu.cu
+  s_692660330c23af::t_b8f1a3d5a62e92 9-11,15-18,38,49,56,258-260,266-302,518,523,530-551,588-614
+src/fluidity/pressure/solve_pieces_gpu.h
+  s_692660330c23af::t_c40a8019f8b53a 18-20,33-46,50-54,60-64,77,111,191-208,233
+src/fluidity/pressure/solve_pieces_steps.h
+  s_692660330c23af::t_d3f18bf2ed3ba8 5-6,26-28,31-42,44-46,49-51,308-313,323,340,555,665-668,681-683,685-687,691-699,765,783,799,896-901,906,918-950
+src/fluidity/pressure/solve_pieces_steps.shared.gpu_compile.test.cu
+  s_692660330c23af::t_7c328069013ce5 78,102-113
+tests/pressure/solve_pieces_on_gpu.test.cc
+  s_692660330c23af::t_04dc13eb99b15b 5-20,24,167-172,218-236,253-273,434-443,529,599-600,602-603,617-618,623-624,632-695,713-715
+tests/pressure/solve_pieces_steps_in_every_thread_order.test.cc
+  s_692660330c23af::t_0ff47052f3d200 15-21,27-28,163-164,166-171,177-179,187,189-191,791-795,806,811-826,828-853,884-885,926-927,929-930,981-982,987-1105
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "58362a783ea5064ee124077a24440386ee463009",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
