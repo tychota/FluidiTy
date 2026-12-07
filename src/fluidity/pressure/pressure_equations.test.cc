@@ -1628,6 +1628,54 @@ TEST(BuildPressureEquations, MotionBeforePressure_OfSizeZeroOrSixPerSolid_IsAcce
   EXPECT_TRUE(BuildPressureEquations(inputs, *solid.scene->held.buffers).has_value());
 }
 
+TEST(BuildPressureEquations, SurfaceTensionTerms_CountTheConnectionsWithANonZeroTerm) {
+  // Four liquid cells over air at sigma 0.5 N/m. A curved surface (curvature 1 1/m) gives each air end a term of
+  // 0.5 Pa; a flat surface (curvature 0) gives none, though sigma is above 0.
+  const grid::CellCoord liquid_cell = {.x = 1, .y = 1, .z = 1};
+  const grid::CellCoord air_cell = {.x = 1, .y = 1, .z = 0};
+  for (const double curvature : {0.0, 1.0}) {
+    std::unique_ptr<HandScene> scene = BuildHandScene();
+    ASSERT_NE(scene, nullptr);
+    scene->MakeLiquid(liquid_cell, curvature);
+    scene->MakeAir(air_cell);
+    const grid::FacePlaceIndex face = scene->FindFaceBetween(air_cell, liquid_cell);
+    ASSERT_NE(face.value, grid::kNoIndex);
+    scene->OpenPiece(face, kCellWidth / 2);
+    scene->arrays.surface_tension_with_air = 0.5;
+    const auto built = BuildPressureEquations(scene->inputs(), *scene->held.buffers);
+    ASSERT_TRUE(built.has_value());
+    ASSERT_EQ(built->connection_count, 1U);
+    EXPECT_EQ(built->arrays->surface_tension_term_count, curvature > 0.0 ? 1U : 0U) << curvature;
+  }
+}
+
+TEST(BuildPressureEquations, MaterialBoundaryJump_CountsAsASurfaceTensionTerm) {
+  std::unique_ptr<HandScene> scene = BuildHandScene();
+  ASSERT_NE(scene, nullptr);
+  const grid::CellCoord low_cell = {.x = 1, .y = 1, .z = 1};
+  const grid::CellCoord high_cell = {.x = 1, .y = 1, .z = 2};
+  scene->MakeLiquid(low_cell);
+  scene->MakeLiquid(high_cell);
+  const grid::FacePlaceIndex face = scene->FindFaceBetween(low_cell, high_cell);
+  scene->OpenPiece(face);
+  const auto without_boundary = BuildPressureEquations(scene->inputs(), *scene->held.buffers);
+  ASSERT_TRUE(without_boundary.has_value());
+  EXPECT_EQ(without_boundary->arrays->surface_tension_term_count, 0U);
+
+  scene->arrays.material_boundaries.push_back(
+      {.face_piece_index = face, .low_share = 0.3, .surface_tension = 0.03, .surface_curvature = 2.0}
+  );
+  const auto with_boundary = BuildPressureEquations(scene->inputs(), *scene->held.buffers);
+  ASSERT_TRUE(with_boundary.has_value());
+  EXPECT_EQ(with_boundary->arrays->surface_tension_term_count, 1U);
+
+  // A boundary of curvature 0 has a jump of 0: no term.
+  scene->arrays.material_boundaries.back().surface_curvature = 0.0;
+  const auto flat_boundary = BuildPressureEquations(scene->inputs(), *scene->held.buffers);
+  ASSERT_TRUE(flat_boundary.has_value());
+  EXPECT_EQ(flat_boundary->arrays->surface_tension_term_count, 0U);
+}
+
 TEST(PressureEquationsSteps, FailureKeysOfTheLaterPasses_NameThePassAndTheItem) {
   EXPECT_EQ(kPassBalances, 3U);
   EXPECT_EQ(kPassBalanceSums, 4U);

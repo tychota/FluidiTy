@@ -9,7 +9,8 @@
 // ComputeSealedBlobError and the steps of the GPU half (ComputeFlowOfPiece, ApplyEquationAt, ApplyConnectionChoiceAt,
 // ApplyConnectionEntryAt, ApplyPiecesToBalanceOfEquation, the label joins, the numbering and classes of the blobs, the
 // run partials and totals, the right-hand side of an equation, the blob rates, ApplyAddedRateCheckAt,
-// ApplyBlobOfCellAt, ApplyBoundaryListCheckAt and the three steps of the equation indexes of a geometry alone), and
+// ApplyBlobOfCellAt, ApplyBoundaryListCheckAt, ComputeHasSurfaceTensionTerm,
+// ComputeSurfaceTensionTermCountOfChunkAt and the three steps of the equation indexes of a geometry alone), and
 // the functions they use, in GPU code. A shared header that includes a CPU-only header
 // fails to compile in the CUDA container. That compile is the proof; the test only takes the function's address, which
 // needs no GPU.
@@ -119,6 +120,9 @@ __global__ void ApplyEveryGpuHalfStep(
   WriteEquationCountOfBlockAt(call->cells, item, indexes);
   indexes[10] = ApplyEquationCountsToOffsets(indexes, 1);
   ApplyEquationIndexesOfBlockAt(call->cells, item, indexes);
+  // The count of the surface tension terms.
+  indexes[11] = ComputeSurfaceTensionTermCountOfChunkAt(*call, equations, connections, 1, item)
+      + (ComputeHasSurfaceTensionTerm(*call, equations, connections[item]) ? 1U : 0U);
 }
 
 TEST(ApplyEveryGpuHalfStep, BuiltForTheGpu_HasAnAddress) {

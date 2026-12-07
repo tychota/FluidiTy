@@ -179,6 +179,16 @@ ApplyConnectionChoiceOnGpu(const EquationCall& call, const EquationGpuWork& work
 // One thread for each of `block_count` cell blocks writes work.block_sums[block] = its number of connections.
 RunOnCallStatus ComputeConnectionBlockCountsOnGpu(const EquationGpuWork& work, std::uint32_t block_count);
 
+// One thread for each of `block_count` chunks of 240 connections writes work.block_sums[chunk] = the number of its
+// connections with a surface tension term (ComputeSurfaceTensionTermCountOfChunkAt); a chunk past the last connection
+// writes 0. Requires: work.connections holds the `connection_count` connections (the entries are written).
+RunOnCallStatus ComputeSurfaceTensionTermCountsOnGpu(
+    const EquationCall& call,
+    const EquationGpuWork& work,
+    std::uint32_t connection_count,
+    std::uint32_t block_count
+);
+
 // The entries of the connection pass: one thread for each face place with a flag writes its connection at its place in
 // the list, and offers kInternalFaultFailureKey to state->status for a flag that is no connection (which the choice and
 // this step, computing one function, never give). Requires: work.block_sums holds the prefix sums of the block counts.

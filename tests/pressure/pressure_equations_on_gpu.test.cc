@@ -54,6 +54,7 @@
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_equations_gpu.h"
+#include "fluidity/pressure/pressure_equations_steps.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/testing/box_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
@@ -72,6 +73,7 @@ struct BuildResult {
   std::vector<std::uint32_t> equation_of_cell;
   std::vector<std::uint32_t> first_equation_of_block;
   std::vector<PressureBlob> blobs;
+  std::uint32_t surface_tension_term_count = 0;  // The build's own count, kept in its private arrays.
 };
 
 // A scene copied to the GPU: the grid, the arrays of the inputs and the buffers, on the GPU.
@@ -284,6 +286,7 @@ BuildResult ReadBuildResult(
   result.equation_of_cell = ReadValues(arrays.equation_of_cell, std::size_t{block_count} * kCellsPerBlock);
   result.first_equation_of_block = ReadValues(arrays.first_equation_of_block, block_count);
   result.blobs = ReadValues(arrays.blobs, built->blobs.size());
+  result.surface_tension_term_count = built->arrays->surface_tension_term_count;
   return result;
 }
 
@@ -294,6 +297,7 @@ void CheckSameResult(const std::string& where, const BuildResult& cpu, const Bui
     EXPECT_EQ(ToFieldWords(*gpu.failure), ToFieldWords(*cpu.failure)) << where;
     return;
   }
+  EXPECT_EQ(gpu.surface_tension_term_count, cpu.surface_tension_term_count) << where;
   EXPECT_EQ(gpu.equation_of_cell, cpu.equation_of_cell) << where;
   EXPECT_EQ(gpu.first_equation_of_block, cpu.first_equation_of_block) << where;
   ASSERT_EQ(gpu.cell_equations.size(), cpu.cell_equations.size()) << where;
@@ -538,12 +542,14 @@ BuildResult BuildOnGpu(const SceneOnBothProcessors& scene) {
 TEST(BuildPressureEquations, OnGpu_MatchesCpu) {
   const SceneSet set = BuildScenes();
   ASSERT_EQ(set.scenes.size(), 6U);
+  std::uint32_t surface_tension_terms_in_all_scenes = 0;
   for (const SceneOnBothProcessors& scene : set.scenes) {
     const BuildResult cpu = BuildOnCpu(scene);
     const BuildResult gpu = BuildOnGpu(scene);
     ASSERT_FALSE(cpu.failure.has_value()) << scene.name;
     ASSERT_FALSE(gpu.failure.has_value()) << scene.name;
     CheckSameResult(scene.name, cpu, gpu);
+    surface_tension_terms_in_all_scenes += cpu.surface_tension_term_count;
     // A scene in which nothing is built would match any GPU half that writes nothing.
     EXPECT_FALSE(cpu.cell_equations.empty()) << scene.name;
     EXPECT_FALSE(cpu.connections.empty()) << scene.name;
@@ -551,6 +557,8 @@ TEST(BuildPressureEquations, OnGpu_MatchesCpu) {
     const std::vector<std::uint64_t> words = ToResultWords(gpu);
     WriteResultDigest("BuildPressureEquations on the GPU, " + scene.name, std::span<const std::uint64_t>(words));
   }
+  // The count must not be 0 everywhere: the pocket scene has material boundaries and a surface tension with air.
+  EXPECT_GT(surface_tension_terms_in_all_scenes, 0U);
 }
 
 TEST(BuildPressureEquations, OnGpuTwice_SameFields) {

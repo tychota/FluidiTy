@@ -693,6 +693,7 @@ std::vector<double> ToPocketPressures(const AirPockets* air_pockets) {
 struct EquationCounts {
   std::uint32_t equation_count = 0;
   std::uint32_t connection_count = 0;
+  std::uint32_t surface_tension_term_count = 0;  // The connections with a surface tension term.
   std::uint32_t blob_count = 0;
 };
 
@@ -747,9 +748,16 @@ BuildOnCpu(const EquationInputs& inputs, EquationCall& call, PressureArrays& arr
   if (!blob_count.has_value()) {
     return std::unexpected(blob_count.error());
   }
+  std::uint32_t surface_tension_term_count = 0;
+  for (std::uint32_t index = 0; index < *connection_count; ++index) {
+    if (ComputeHasSurfaceTensionTerm(call, arrays.cell_equations.data(), arrays.connections.data()[index])) {
+      ++surface_tension_term_count;
+    }
+  }
   return EquationCounts{
       .equation_count = *equation_count,
       .connection_count = *connection_count,
+      .surface_tension_term_count = surface_tension_term_count,
       .blob_count = *blob_count,
   };
 }
@@ -764,6 +772,7 @@ struct GpuStages {
   PressureArrays* arrays = nullptr;
   std::uint32_t equation_count = 0;
   std::uint32_t connection_count = 0;
+  std::uint32_t surface_tension_term_count = 0;  // Set after the connections are written.
   std::uint32_t blob_count = 0;
   const double* added_volume_rate = nullptr;  // GPU memory, one per cell place; only ApplyAddedVolumeRate sets it.
   double max_volume_error_rate = 0;
@@ -964,6 +973,20 @@ std::expected<void, PressureFailure> BuildEquationPassesOnGpu(GpuStages& stages,
       !written.has_value()) {
     return written;
   }
+  // The connections with a surface tension term: one count for each chunk of 240 connections in work.block_sums (the
+  // prefix sums of the connection counts are not read after the entries are written), then one sum.
+  if (const std::expected<void, PressureFailure> counted = CheckLaunch(
+          ComputeSurfaceTensionTermCountsOnGpu(stages.call, stages.work, stages.connection_count, block_count)
+      );
+      !counted.has_value()) {
+    return counted;
+  }
+  const std::expected<std::uint32_t, PressureFailure> term_count =
+      ApplyPrefixSumOnGpu(arrays.first_partial_of_group, block_count, order_buffers);
+  if (!term_count.has_value()) {
+    return std::unexpected(term_count.error());
+  }
+  stages.surface_tension_term_count = *term_count;
   if (const std::expected<void, PressureFailure> balanced = FinishStage(
           stages,
           EquationFailureStage::kBuildPasses,
@@ -1273,6 +1296,7 @@ std::expected<EquationCounts, PressureFailure> BuildOnGpu(
   return EquationCounts{
       .equation_count = stages->equation_count,
       .connection_count = stages->connection_count,
+      .surface_tension_term_count = stages->surface_tension_term_count,
       .blob_count = *blob_count,
   };
 }
@@ -1445,6 +1469,7 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
   record.first_equation_of_block = arrays.first_equation_of_block.data();
   record.equation_count = equation_count;
   record.connection_count = connection_count;
+  record.surface_tension_term_count = counts.surface_tension_term_count;
   record.guided_inverse_masses = arrays.guided_inverse_masses.data();
   record.free_solid_push_sums = arrays.free_solid_push_sums.data();
   record.free_solid_count = static_cast<std::uint32_t>(inputs.free_solids.size());

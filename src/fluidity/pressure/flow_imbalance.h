@@ -151,20 +151,22 @@ std::expected<void, PressureFailure> ComputeFlowImbalance(
 //     net_volume_change      step_duration x sum of volume_error;  total_volume_change step_duration x sum of
 //                            |volume_error|
 //     equation_error_norm    the 2-norm of the volume errors, m3/s
-//   Accepted when every cell has |volume_error| <= settings.max_volume_error_rate x filled_volume and, when some
-//   connection has a pressure_jump other than 0, norm2(volume_error) <= settings.jump_error_fraction x norm2(right
-//   side), the right side of a cell being that of ComputeRightHandSideOfRow. A surface tension term at an air end is
-//   folded into the connection's reference_pressure and cannot be told from the pressure of the air there, so only a
-//   jump counts. max_sealed_gas_volume_error_rate stays 0: equations with sealed gas blobs are kBadInput until the
-//   gas group.
+//   Accepted when every cell has |volume_error| <= settings.max_volume_error_rate x filled_volume and, when the
+//   build counted a surface tension term (EquationArrays::surface_tension_term_count above 0: a connection with a
+//   pressure_jump other than 0, or an air end with a surface tension times curvature other than 0, which
+//   reference_pressure holds together with the air pressure), norm2(volume_error) <= settings.jump_error_fraction x
+//   norm2(right side), the right side of a cell being that of ComputeRightHandSideOfRow. A flat surface has curvature
+//   0 and adds no term. max_sealed_gas_volume_error_rate stays 0: equations with sealed gas blobs are kBadInput until
+//   the gas group.
 // Units: pressure in Pa, velocity in m/s, volume errors in m3/s, rates in 1/s, volume changes in m3.
 // Example: the two-cell fixture 1 of the tests (L of 1 m3 and S of 0.125 m3) with the exact pressures 1.75 and 1.375
 //   Pa and the velocity they give: every volume error is 0 and the report is all zeros; with 1.7 and 1.4 Pa the
 //   volume errors are +0.025 and -0.0375 m3/s, the rates 0.025 and 0.3 1/s, worst_cell_index the cell of S.
 // Requires: `pressure` and `velocity` are on the CPU, bound to the equations' grid version and block count, and are
-//   none of the solve vectors 2 to 6 of `buffers`; `buffers` is the buffers that hold `equations`; no solver is
-//   between two uses of the solve vectors 2 to 6 (the check overwrites them, with block_partials, as scratch); the
-//   pressure is finite in every equation cell and the velocity at every connection.
+//   none of the solve vectors 2 to 6 of `buffers`; `buffers` is the buffers that hold `equations`; the pressure is
+//   finite in every equation cell and the velocity at every connection. After a check a solver restarts from p: the
+//   check overwrites the solve vectors 2 to 6 (z, d, q, the products and volume_error), with block_partials, as
+//   scratch, and leaves vectors 0 and 1 alone.
 // Fails: kWrongStageOrder   `equations` is not the build its buffers hold
 //        kWrongGridVersion  `pressure` or `velocity` is bound to another grid version or block count
 //        kRunOnCallFailed   the equations or an array are not on the CPU

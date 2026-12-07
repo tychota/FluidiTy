@@ -142,6 +142,24 @@ __global__ void CountConnectionsOfBlocks(const EquationGpuWork work, std::uint32
   }
 }
 
+__global__ void CountSurfaceTensionTermsOfChunks(
+    const EquationCall call,
+    const EquationGpuWork work,
+    std::uint32_t connection_count,
+    std::uint32_t block_count
+) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < block_count; item += stride.item_step) {
+    work.block_sums[item] = ComputeSurfaceTensionTermCountOfChunkAt(
+        call,
+        work.cell_equations,
+        work.connections,
+        connection_count,
+        static_cast<std::uint32_t>(item)
+    );
+  }
+}
+
 __global__ void WriteConnections(const EquationCall call, const EquationGpuWork work, EquationGpuState* state) {
   const GridStride stride = ComputeGridStride();
   const std::size_t face_place_count =
@@ -607,6 +625,25 @@ RunOnCallStatus ComputeConnectionBlockCountsOnGpu(const EquationGpuWork& work, s
     return RunOnCallStatus::kDone;
   }
   return ApplyGpuFunctionAndWaitOnFailure(CountConnectionsOfBlocks, ComputeLaunchSize(block_count), work, block_count);
+}
+
+RunOnCallStatus ComputeSurfaceTensionTermCountsOnGpu(
+    const EquationCall& call,
+    const EquationGpuWork& work,
+    std::uint32_t connection_count,
+    std::uint32_t block_count
+) {
+  if (block_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      CountSurfaceTensionTermsOfChunks,
+      ComputeLaunchSize(block_count),
+      call,
+      work,
+      connection_count,
+      block_count
+  );
 }
 
 RunOnCallStatus

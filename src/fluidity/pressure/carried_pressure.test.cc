@@ -419,7 +419,7 @@ TEST(ComputeCarriedPressure, BackPointNoCellIdCanName_KeepsOwnOrFallback) {
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(ComputeCarriedPressure, BadValueOfANeighbour_ReportsTheReadingCellNotTheValue) {
+TEST(ComputeCarriedPressure, BadValueOfANeighbour_ReportsTheValuesCellNotTheReadingCell) {
   std::unique_ptr<CarriedScene> scene = BuildNamedScene("UniformFlowLinearPressure");
   ASSERT_NE(scene, nullptr);
   // A flow of -0.2 m/s along X for 0.5 s is one cell towards +X, so a cell reads itself and its +X neighbour.

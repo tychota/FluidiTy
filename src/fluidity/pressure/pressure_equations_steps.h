@@ -45,6 +45,7 @@
 //          ComputeSealedBlobError, kPassAddedRates, kPassBlobOfCells, ComputeFlowOfPiece,
 //          ComputeEquationCountOfBlockAt, ApplyEquationAt, ApplyConnectionChoiceAt, ComputeConnectionCountOfBlockAt,
 //          ApplyConnectionEntryAt, FindConnectionAt, ApplyPiecesToBalanceOfEquation, CheckBalanceSumsOfEquation,
+//          ComputeHasSurfaceTensionTerm, ComputeSurfaceTensionTermCountOfChunkAt,
 //          ApplyJoinedPairAt, ApplyJoinedConnectionAt, ApplyBlobNumberAt, FindBlobOfAirEndAt, ComputeIsBlobRunStartAt,
 //          ComputeRunPartialOfBlobAt, ComputeTotalOfBlobAt, ComputeRightHandSideOfEquation, ApplyRightHandSideAt,
 //          ApplyBlobRateAt, ApplyAddedRateCheckAt, ApplyBlobOfCellAt, kPassBoundaryList,
@@ -134,6 +135,10 @@ struct EquationArrays {
   std::uint32_t* first_equation_of_block = nullptr;  // By cell block: the equation index of its first equation cell.
   std::uint32_t equation_count = 0;
   std::uint32_t connection_count = 0;
+  // The connections that carry a surface tension term: a non-zero pressure_jump, or at an air end a non-zero surface
+  // tension with air times the curvature of the liquid cell (the term reference_pressure holds with the air pressure).
+  // A flat surface has curvature 0 and adds none. Set by the build; the stop rule reads it (CheckFlowImbalance).
+  std::uint32_t surface_tension_term_count = 0;
   // G of each free solid, in the order of EquationInputs::free_solids; free_solid_count entries, built once per build.
   GuidedInverseMass* guided_inverse_masses = nullptr;
   // Room for the push sums of each free solid, written by ComputeFreeSolidPushSums for one pressure vector at a time.
@@ -1110,6 +1115,59 @@ ComputeConnectionCountOfBlockAt(const std::uint32_t* flags, std::uint32_t block)
   }
   return count;
 }
+
+// Says whether `connection` carries a surface tension term: a pressure_jump other than 0, or, at an air end (an end
+// with no equation), a surface tension with air times the curvature of the liquid cell that is not 0. The second term
+// is part of reference_pressure, so it is recomputed here from the same two factors ApplyAirEndTerms multiplies. A
+// flat surface has curvature 0 and no term, however large the surface tension is. `cell_equations` are the equations
+// of the call, by equation index.
+FLUIDITY_CPU_AND_GPU inline bool ComputeHasSurfaceTensionTerm(
+    const EquationCall& call,
+    const CellEquation* cell_equations,
+    const CellConnection& connection
+) noexcept {
+  if (connection.pressure_jump != 0.0) {
+    return true;
+  }
+  const bool has_low_equation = connection.equation_low != kNoEquation;
+  const bool has_high_equation = connection.equation_high != kNoEquation;
+  const bool is_air_end = has_low_equation != has_high_equation;
+  if (!is_air_end) {
+    return false;
+  }
+  const std::uint32_t liquid_equation = has_low_equation ? connection.equation_low : connection.equation_high;
+  const std::uint32_t liquid_cell = cell_equations[liquid_equation].cell_index.value;
+  const double surface_tension_term = call.surface_tension_with_air * call.cells[liquid_cell].surface_curvature;
+  return surface_tension_term != 0.0;
+}
+
+// Counts the connections with a surface tension term (ComputeHasSurfaceTensionTerm) among those of chunk `chunk`: the
+// connections at index chunk x kEquationFacesPerBlock up to the next chunk or `connection_count`, whichever is first.
+// A chunk past the last connection counts 0. There are as many chunks as cell blocks, since a block has at most
+// kEquationFacesPerBlock connections.
+// clang-tidy: the number of connections and the chunk are two counts, in that order.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline std::uint32_t ComputeSurfaceTensionTermCountOfChunkAt(
+    const EquationCall& call,
+    const CellEquation* cell_equations,
+    const CellConnection* connections,
+    std::uint32_t connection_count,
+    std::uint32_t chunk
+) noexcept {
+  const std::uint32_t first_connection = chunk * kEquationFacesPerBlock;
+  std::uint32_t count = 0;
+  for (std::uint32_t place_in_chunk = 0; place_in_chunk < kEquationFacesPerBlock; ++place_in_chunk) {
+    const std::uint32_t connection_index = first_connection + place_in_chunk;
+    if (connection_index >= connection_count) {
+      break;
+    }
+    if (ComputeHasSurfaceTensionTerm(call, cell_equations, connections[connection_index])) {
+      ++count;
+    }
+  }
+  return count;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
 // Writes the connection of the face piece at `face_place` to its place in the list: the exclusive prefix sum of the
 // block counts (`connection_index_of_block`) plus the flags set before it in its block. A piece with flag 0 writes

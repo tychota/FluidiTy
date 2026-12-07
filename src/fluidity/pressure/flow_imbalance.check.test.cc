@@ -16,6 +16,7 @@
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
+#include "fluidity/pressure/pressure_equations_steps.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/testing/held_values.h"
@@ -133,7 +134,8 @@ TEST(CheckFlowImbalance, RateBelowTheLimitInEveryCell_IsAccepted) {
   // The limit is on the rate of each cell: 0.025 1/s in L and 0.3 1/s in S, so 0.3 passes (not above).
   std::optional<CheckedFixture> checked = BuildCheckedFixture(1, {.in_large_cell = 1.7, .in_small_cell = 1.4});
   ASSERT_TRUE(checked.has_value());
-  const SolveSettings settings = {.max_volume_error_rate = 0.3000001};
+  // Fixture 1 has a surface tension term, so the norm rule applies too; a fraction of 1 lets it pass.
+  const SolveSettings settings = {.max_volume_error_rate = 0.3000001, .jump_error_fraction = 1.0};
   EXPECT_TRUE(CheckFlowImbalance(
                   checked->equations,
                   checked->pressure.values,
@@ -205,9 +207,67 @@ TEST(CheckFlowImbalance, ExactPressuresOfFixture2_ReportNoError) {
   });
 }
 
+TEST(CheckFlowImbalance, SurfaceTensionTermAtTheOutlet_IsCountedByTheBuild) {
+  // Fixture 1: the outlet reference pressure of 1 Pa is sigma 0.5 N/m x curvature 2 1/m, and no connection has a jump.
+  std::optional<CheckedFixture> checked = BuildCheckedFixture(1, {.in_large_cell = 1.7, .in_small_cell = 1.4});
+  ASSERT_TRUE(checked.has_value());
+  ASSERT_NE(checked->equations.arrays, nullptr);
+  EXPECT_EQ(checked->equations.arrays->surface_tension_term_count, 1U);
+  PressureArrays& arrays = ToPressureArrays(*checked->fixture.scene->held.buffers);
+  for (std::uint32_t index = 0; index < checked->equations.connection_count; ++index) {
+    EXPECT_EQ(arrays.connections.data()[index].pressure_jump, 0.0) << index;
+  }
+}
+
+TEST(CheckFlowImbalance, SurfaceTensionTermWithNoJump_AddsNormLimit) {
+  // Volume errors +0.025 and -0.0375 m3/s (norm 0.0450694 m3/s), every cell rate below the loose limit. With no jump
+  // the right sides are those of J = 0: 0.125 m3/s for L and 0.5625 m3/s for S (the 1 Pa of the outlet is in S's).
+  std::optional<CheckedFixture> checked = BuildCheckedFixture(1, {.in_large_cell = 1.7, .in_small_cell = 1.4});
+  ASSERT_TRUE(checked.has_value());
+  PressureBuffers& buffers = *checked->fixture.scene->held.buffers;
+  const SolveSettings tiny_fraction = {
+      .max_volume_error_rate = 1.0,
+      .jump_error_fraction = 1e-6,
+  };
+  const double right_side_norm = std::sqrt((0.125 * 0.125) + (0.5625 * 0.5625));
+  const std::expected<FlowImbalanceReport, PressureFailure> failed = CheckFlowImbalance(
+      checked->equations,
+      checked->pressure.values,
+      checked->velocity.values,
+      tiny_fraction,
+      buffers
+  );
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(failed.error().error, PressureError::kNotConverged);
+  EXPECT_EQ(failed.error().cell_index.value, checked->fixture.small_cell.value);
+  EXPECT_NEAR(failed.error().magnitude, std::sqrt(0.00203125), 1e-12);
+  EXPECT_NEAR(failed.error().limit, 1e-6 * right_side_norm, 1e-12 * 1e-6 * right_side_norm);
+
+  // A fraction of 0.1 allows 0.0577 m3/s, above the norm 0.045 m3/s.
+  const SolveSettings loose_fraction = {
+      .max_volume_error_rate = 1.0,
+      .jump_error_fraction = 0.1,
+  };
+  EXPECT_TRUE(CheckFlowImbalance(
+                  checked->equations,
+                  checked->pressure.values,
+                  checked->velocity.values,
+                  loose_fraction,
+                  buffers
+  )
+                  .has_value());
+
+  // With no term counted, the norm rule does not apply, so the tiny fraction changes nothing.
+  ToPressureArrays(buffers).equation_arrays.surface_tension_term_count = 0;
+  EXPECT_TRUE(
+      CheckFlowImbalance(checked->equations, checked->pressure.values, checked->velocity.values, tiny_fraction, buffers)
+          .has_value()
+  );
+}
+
 TEST(CheckFlowImbalance, JumpPresent_AddsNormLimit) {
-  // Volume errors +0.025 and -0.0375 m3/s (norm 0.0450694 m3/s), every cell rate below the loose limit. The right side
-  // of L is 0.125 - J/3 and that of S 0.5625 + J/3 m3/s, J the jump on the L-S connection (flow per pressure 1/3).
+  // The right side of L is 0.125 - J/3 and that of S 0.5625 + J/3 m3/s, J the jump on the L-S connection (flow per
+  // pressure 1/3).
   std::optional<CheckedFixture> checked = BuildCheckedFixture(1, {.in_large_cell = 1.7, .in_small_cell = 1.4});
   ASSERT_TRUE(checked.has_value());
   PressureBuffers& buffers = *checked->fixture.scene->held.buffers;
@@ -215,12 +275,6 @@ TEST(CheckFlowImbalance, JumpPresent_AddsNormLimit) {
       .max_volume_error_rate = 1.0,
       .jump_error_fraction = 1e-6,
   };
-  // No jump: the norm rule does not apply, so the tiny fraction changes nothing.
-  EXPECT_TRUE(
-      CheckFlowImbalance(checked->equations, checked->pressure.values, checked->velocity.values, strict_norm, buffers)
-          .has_value()
-  );
-
   PressureArrays& arrays = ToPressureArrays(buffers);
   constexpr double kJump = 0.5;  // Pa
   bool is_jump_set = false;
@@ -252,6 +306,74 @@ TEST(CheckFlowImbalance, JumpPresent_AddsNormLimit) {
       CheckFlowImbalance(checked->equations, checked->pressure.values, checked->velocity.values, loose_norm, buffers)
           .has_value()
   );
+}
+
+TEST(CheckFlowImbalance, TwoCellsWithTheSameRate_ReportTheLowerPlace) {
+  // The exact velocities of fixture 1 (+0.5 and -1.5 m/s, all sums of powers of two) give every volume error exactly 0,
+  // so both rates are 0 and the worst cell is the first equation: L, which has the lower place.
+  std::optional<CheckedFixture> checked = BuildCheckedFixture(1, {.in_large_cell = 1.75, .in_small_cell = 1.375});
+  ASSERT_TRUE(checked.has_value());
+  ASSERT_LT(checked->fixture.large_cell.value, checked->fixture.small_cell.value);
+  checked->velocity.values.data()[checked->fixture.large_small_face.value] = 0.5;
+  checked->velocity.values.data()[checked->fixture.outlet_face.value] = -1.5;
+  const std::expected<FlowImbalanceReport, PressureFailure> report = CheckFlowImbalance(
+      checked->equations,
+      checked->pressure.values,
+      checked->velocity.values,
+      kLooseSettings,
+      *checked->fixture.scene->held.buffers
+  );
+  ASSERT_TRUE(report.has_value());
+  EXPECT_EQ(report->max_volume_error_rate, 0.0);
+  EXPECT_EQ(report->worst_cell_index.value, checked->fixture.large_cell.value);
+}
+
+TEST(CheckFlowImbalance, SolveVectorsHoldingOtherValues_DoNotChangeTheReport) {
+  // The Reject: a report taken from a solver's running error. Every solve vector holds a sentinel before the check;
+  // the report is the one of WrongPressure_ReportsHandComputedError, and the check leaves vectors 0 and 1 alone.
+  constexpr double kSentinel = 7777.0;
+  std::optional<CheckedFixture> checked = BuildCheckedFixture(1, {.in_large_cell = 1.7, .in_small_cell = 1.4});
+  ASSERT_TRUE(checked.has_value());
+  PressureBuffers& buffers = *checked->fixture.scene->held.buffers;
+  PressureArrays& arrays = ToPressureArrays(buffers);
+  ASSERT_GE(arrays.solve_vectors.size(), 7U);
+  for (std::size_t vector_index = 0; vector_index < 7; ++vector_index) {
+    for (std::size_t place = 0; place < arrays.solve_vectors[vector_index].size(); ++place) {
+      arrays.solve_vectors[vector_index].data()[place] = kSentinel;
+    }
+  }
+  const std::expected<FlowImbalanceReport, PressureFailure> report = CheckFlowImbalance(
+      checked->equations,
+      checked->pressure.values,
+      checked->velocity.values,
+      kLooseSettings,
+      buffers
+  );
+  ASSERT_TRUE(report.has_value());
+  EXPECT_NEAR(report->max_volume_error_rate, 0.3, 1e-12 * 0.3);
+  EXPECT_EQ(report->worst_cell_index.value, checked->fixture.small_cell.value);
+  EXPECT_NEAR(report->equation_error_norm, std::sqrt(0.00203125), 1e-12 * std::sqrt(0.00203125));
+  for (std::size_t vector_index = 0; vector_index < 2; ++vector_index) {
+    for (std::size_t place = 0; place < arrays.solve_vectors[vector_index].size(); ++place) {
+      ASSERT_EQ(arrays.solve_vectors[vector_index].data()[place], kSentinel) << vector_index << " " << place;
+    }
+  }
+}
+
+TEST(CheckFlowImbalance, ArraysOfAnotherGridVersion_AreWrongGridVersion) {
+  std::optional<CheckedFixture> checked = BuildCheckedFixture(1, {.in_large_cell = 1.75, .in_small_cell = 1.375});
+  ASSERT_TRUE(checked.has_value());
+  // The arrays are bound to the grid's version; the equations claim the next version.
+  ++checked->equations.grid_version.value;
+  const std::expected<FlowImbalanceReport, PressureFailure> report = CheckFlowImbalance(
+      checked->equations,
+      checked->pressure.values,
+      checked->velocity.values,
+      kLooseSettings,
+      *checked->fixture.scene->held.buffers
+  );
+  ASSERT_FALSE(report.has_value());
+  EXPECT_EQ(report.error().error, PressureError::kWrongGridVersion);
 }
 
 TEST(CheckFlowImbalance, ReadsTheVelocityGiven_NotThePressure) {

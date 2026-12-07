@@ -250,6 +250,7 @@ ComputeTotalOfCellValues(PressureArrays& arrays, const Buffer<double>& values, s
 // running in ascending cell place, then math::TreeSum over a blob's partials in ascending block (ComputeGroupTotals).
 // Layout: a blob's partials sit side by side in block_partials, first_partial_of_group[blob] says where; blob_labels
 // holds the last block seen for each blob while the layout is built.
+// Twin: the per-blob partial layout of pressure_equations_cpu.cc; keep the two in step until they share a header.
 // clang-tidy: the number of equations and the number of blobs are two counts, in that order.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 template <typename WeightedValue>
@@ -644,16 +645,6 @@ ApplySumsToReport(const PressureEquations& equations, PressureArrays& arrays, Fl
   return {};
 }
 
-// For this file only: whether some connection has a pressure jump other than 0.
-bool ComputeIsJumpPresent(const EquationArrays& record) {
-  for (std::uint32_t index = 0; index < record.connection_count; ++index) {
-    if (record.connections[index].pressure_jump != 0.0) {
-      return true;
-    }
-  }
-  return false;
-}
-
 // For this file only: the 2-norm of the right sides of the equations (m3/s), as ComputeRightHandSideOfRow gives them,
 // built in one pass over the connections.
 std::expected<double, PressureFailure>
@@ -765,9 +756,9 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
         }
     );
   }
-  // Step 4: with a jump on some connection, the norm of the volume errors is also limited by a fraction of the norm of
-  // the right side.
-  if (!ComputeIsJumpPresent(*equations.arrays)) {
+  // Step 4: with a surface tension term on some connection (counted by the build), the norm of the volume errors is
+  // also limited by a fraction of the norm of the right side.
+  if (equations.arrays->surface_tension_term_count == 0) {
     return report;
   }
   const std::expected<double, PressureFailure> right_side_norm = ComputeNormOfRightSides(equations, arrays);

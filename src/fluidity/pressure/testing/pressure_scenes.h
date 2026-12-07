@@ -527,6 +527,8 @@ struct TwoCellFixture {
 //   closed with no rate), and L has an added volume rate of 0.09375 m3/s. Pressures 1.28125 Pa in L and 1.09375 Pa in
 //   S; velocity +0.25 m/s on the L-S piece and -0.375 m/s on the low Y piece of S.
 // The reference pressure of 1 Pa is a surface tension term: sigma_with_air 0.5 N/m times the curvature 2 1/m of S.
+// Main's fixture holds a plain pressure of 1 Pa outside the outlet; here an air end beyond the grid's edge has no
+// other source of pressure, so both fixtures carry a surface tension term (the equations count it).
 // Requires: `fixture` is 1 or 2.
 // Fails: kBadInput for another fixture number; otherwise as BuildHydrostaticColumn.
 std::expected<TwoCellFixture, PressureFailure> BuildTwoCellFixture(int fixture);

@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -27,6 +28,7 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_status_record.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
+#include "fluidity/pressure/testing/box_scenes.h"
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
@@ -957,6 +959,106 @@ TEST(ApplyPressureOffset, StaleEquations_IsWrongStageOrder) {
       ApplyZeroMeanToSealedBlobs(sealed->equations, pressure->values, *scene.held.buffers);
   ASSERT_FALSE(zero_mean.has_value());
   EXPECT_EQ(zero_mean.error().error, PressureError::kWrongStageOrder);
+}
+
+TEST(ApplyZeroMeanToSealedBlobs, OpenAndSealedBlobsTogether_ChangeOnlyTheSealedOne) {
+  ThreeBodies bodies = BuildThreeBodies();
+  ASSERT_NE(bodies.scene, nullptr);
+  BoxScene& scene = *bodies.scene;
+  const auto built = BuildPressureEquations(scene.inputs(), *scene.held.buffers);
+  ASSERT_TRUE(built.has_value());
+  ASSERT_EQ(built->blobs.size(), 3U);
+  auto values = BuildHeldCellValues<double>(scene.test_grid.grid, kSentinel);
+  ASSERT_TRUE(values.has_value());
+  for (const grid::CellCoord coord : bodies.open) {
+    values->values.data()[scene.PlaceOf(coord)] = 5.0;
+  }
+  for (const grid::CellCoord coord : bodies.squeezable) {
+    values->values.data()[scene.PlaceOf(coord)] = 6.0;
+  }
+  const std::array<double, 3> sealed_values = {10.0, 20.0, 30.0};
+  for (std::size_t index = 0; index < 3; ++index) {
+    values->values.data()[scene.PlaceOf(bodies.sealed[index])] = sealed_values[index];
+  }
+  ASSERT_TRUE(ApplyZeroMeanToSealedBlobs(*built, values->values, *scene.held.buffers).has_value());
+  // The three sealed cells have one volume each, so their mean 20 Pa is taken off.
+  for (std::size_t index = 0; index < 3; ++index) {
+    EXPECT_NEAR(values->values.data()[scene.PlaceOf(bodies.sealed[index])], sealed_values[index] - 20.0, 1e-12);
+  }
+  for (const grid::CellCoord coord : bodies.open) {
+    EXPECT_EQ(values->values.data()[scene.PlaceOf(coord)], 5.0);
+  }
+  for (const grid::CellCoord coord : bodies.squeezable) {
+    EXPECT_EQ(values->values.data()[scene.PlaceOf(coord)], 6.0);
+  }
+}
+
+TEST(ApplyPressureOffset, OpenAndSealedBlobsTogether_ChangeOnlyTheSealedOne) {
+  ThreeBodies bodies = BuildThreeBodies();
+  ASSERT_NE(bodies.scene, nullptr);
+  BoxScene& scene = *bodies.scene;
+  for (const grid::CellCoord coord : bodies.sealed) {
+    scene.arrays.carried_pressure.data()[scene.PlaceOf(coord)] = 100.0;
+  }
+  const auto built = BuildPressureEquations(scene.inputs(), *scene.held.buffers);
+  ASSERT_TRUE(built.has_value());
+  ASSERT_EQ(built->blobs.size(), 3U);
+  auto pressure = BuildHeldCellValues<double>(scene.test_grid.grid, kSentinel);
+  ASSERT_TRUE(pressure.has_value());
+  for (const grid::CellCoord coord : bodies.open) {
+    pressure->values.data()[scene.PlaceOf(coord)] = 5.0;
+  }
+  for (const grid::CellCoord coord : bodies.squeezable) {
+    pressure->values.data()[scene.PlaceOf(coord)] = 6.0;
+  }
+  const std::array<double, 3> sealed_values = {10.0, 20.0, 30.0};
+  for (std::size_t index = 0; index < 3; ++index) {
+    pressure->values.data()[scene.PlaceOf(bodies.sealed[index])] = sealed_values[index];
+  }
+  ASSERT_TRUE(ApplyPressureOffset(*built, pressure->values, *scene.held.buffers).has_value());
+  // The sealed mean 20 Pa moves to the carried mean 100 Pa: a shift of 80 Pa.
+  for (std::size_t index = 0; index < 3; ++index) {
+    EXPECT_NEAR(
+        pressure->values.data()[scene.PlaceOf(bodies.sealed[index])],
+        sealed_values[index] + 80.0,
+        1e-12 * 100.0
+    );
+  }
+  for (const grid::CellCoord coord : bodies.open) {
+    EXPECT_EQ(pressure->values.data()[scene.PlaceOf(coord)], 5.0);
+  }
+  for (const grid::CellCoord coord : bodies.squeezable) {
+    EXPECT_EQ(pressure->values.data()[scene.PlaceOf(coord)], 6.0);
+  }
+  const PressureArrays& arrays = ToPressureArrays(*scene.held.buffers);
+  std::size_t sealed_count = 0;
+  for (std::size_t blob = 0; blob < built->blobs.size(); ++blob) {
+    const double offset = arrays.blobs.data()[blob].pressure_offset;
+    if (arrays.blobs.data()[blob].blob_class == BlobClass::kSealed) {
+      EXPECT_NEAR(offset, 80.0, 1e-12 * 100.0);
+      ++sealed_count;
+    } else {
+      EXPECT_EQ(offset, 0.0);
+    }
+  }
+  EXPECT_EQ(sealed_count, 1U);
+}
+
+TEST(ApplyPressureOffset, ArraysOfAnotherVersion_AreWrongGridVersion) {
+  const std::optional<SceneEquations> built = BuildEquationsOfScene(BuildOneCellScene(RunOn::kCpu), ApplyNothing);
+  ASSERT_TRUE(built.has_value());
+  PressureEquations next_version = built->equations;
+  ++next_version.grid_version.value;
+  auto pressure = BuildHeldCellValues<double>(built->scene->test_grid.grid, 1.0);
+  ASSERT_TRUE(pressure.has_value());
+  const std::expected<void, PressureFailure> offset =
+      ApplyPressureOffset(next_version, pressure->values, *built->scene->held.buffers);
+  ASSERT_FALSE(offset.has_value());
+  EXPECT_EQ(offset.error().error, PressureError::kWrongGridVersion);
+  const std::expected<void, PressureFailure> zero_mean =
+      ApplyZeroMeanToSealedBlobs(next_version, pressure->values, *built->scene->held.buffers);
+  ASSERT_FALSE(zero_mean.has_value());
+  EXPECT_EQ(zero_mean.error().error, PressureError::kWrongGridVersion);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

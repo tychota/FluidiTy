@@ -45,8 +45,8 @@ struct FlowImbalanceReport {
   double max_volume_error_rate = 0;  // 1/s.
   // The cell of the largest rate; the lowest cell place among equal rates. kNoIndex when no cell has an equation.
   grid::CellPlaceIndex worst_cell_index{.value = grid::kNoIndex};
-  // m3 this step: the step duration times the signed sum of the volume errors of the cells. Sealed gas blob rows are
-  // not counted.
+  // m3 this step: the step duration times the signed sum of the volume errors of the cells. Sealed gas blob equations
+  // are not counted.
   double net_volume_change = 0;
   // m3 this step: the step duration times the sum of the absolute volume errors of the cells.
   double total_volume_change = 0;
