@@ -150,6 +150,7 @@ CarriedResult ApplyInShuffledOrder(CarriedScene& scene) {
   }
   if (first_key != kNoFailureKey) {
     const FailureRead read_failure = ReadFailureInReplay(call, {.order = grid::LaunchOrder::kForward}, first_key);
+    EXPECT_EQ(read_failure.writer_count, 1U);
     return {.failure = read_failure.failure_in_record, .words = {}};
   }
   return {.failure = std::nullopt, .words = ReadWords(scene)};

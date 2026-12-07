@@ -60,9 +60,17 @@ namespace fluidity::pressure {
 //   4 With no weight, or a back point that no cell id can name, the cell keeps its own committed pressure when it has
 //     one, else `fallback_pressure`.
 // Units: committed_pressure, carried_pressure and fallback_pressure in Pa; committed_velocity in m/s; step_duration in
-// s. Order: each cell is carried from the committed arrays only, so the result does not depend on the order of the
-// cells;
-//   the failure reported is the one of the lowest cell place.
+// s.
+// Order: each cell is carried from the committed arrays only, so the result does not depend on the order of the
+//   cells; the failure reported is the one of the lowest cell place.
+// Where the value is not linear in the back point: the weights of the corners that do not count are dropped and the
+//   rest renormalised, so the value is nearer the surviving corners. This happens at the edge of the grid, beside
+//   cells without a committed pressure and across a size step, where a same-size corner is split or inside a bigger
+//   cell: a small cell whose back point reaches into a bigger cell reads only its small neighbours, or keeps its own
+//   pressure.
+// Where it differs from main: a travel (step_duration x velocity) that is not finite, or an offset beyond what a
+//   cell id can name (2^20 cells on an axis here, the int32 range of a coordinate in main), falls back to the own
+//   committed pressure (else `fallback_pressure`), where main fails with OutOfRange on a non-finite travel.
 // Example: a box of cells 0.1 m wide with committed pressure 3 x + 2 z, velocity 0.1 m/s on every x face and 0 on the
 //   others, step_duration 0.5 s: a cell not in the first layer along x at x carries 3 (x - 0.05) + 2 z Pa to within
 //   1e-12, and a cell of the first layer, whose lower corner does not exist, keeps its own pressure, since only its

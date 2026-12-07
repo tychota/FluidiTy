@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -270,7 +271,7 @@ TEST(ComputeCarriedPressure, UniformExactFlowOnTwoSizeLevels_KeepsUniformPressur
 TEST(ComputeCarriedPressure, BadSettings_AreBadInputAndChangeNothing) {
   std::unique_ptr<CarriedScene> scene = BuildNamedScene("UniformFlowLinearPressure");
   ASSERT_NE(scene, nullptr);
-  const double bad_steps[] = {kNaN, -0.5, std::numeric_limits<double>::infinity()};  // NOLINT(modernize-avoid-c-arrays)
+  const std::array<double, 3> bad_steps = {kNaN, -0.5, std::numeric_limits<double>::infinity()};
   for (const double step_duration : bad_steps) {
     scene->step_duration = step_duration;
     const std::expected<void, PressureFailure> carried = ComputeCarriedInScene(*scene, scene->blocks);
@@ -378,6 +379,66 @@ TEST(ComputeCarriedPressure, PressureNotFiniteWhereMarked_IsBadInputAndUnmarkedI
   EXPECT_EQ(carried.error().error, PressureError::kBadInput);
   // The cell itself reads it first, and no cell of a lower place reads it.
   EXPECT_EQ(carried.error().cell_index.value, bad_place);
+  EXPECT_TRUE(std::isnan(carried.error().magnitude));
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ComputeAxisBackPoint, OffsetBeyondWhatACellIdNames_IsNotNameable) {
+  // 0.1 m cells: the offset in cells is -travel / 0.1. 2^20 cells back is the last one that can be named.
+  const AxisBackPoint at_limit = ComputeAxisBackPoint(5, 1048576.0 * 0.1, 0.1);
+  EXPECT_TRUE(at_limit.is_nameable);
+  const AxisBackPoint beyond_limit = ComputeAxisBackPoint(5, 1048577.0 * 0.1, 0.1);
+  EXPECT_FALSE(beyond_limit.is_nameable);
+  const AxisBackPoint beyond_limit_forward = ComputeAxisBackPoint(5, -1048577.0 * 0.1, 0.1);
+  EXPECT_FALSE(beyond_limit_forward.is_nameable);
+  const AxisBackPoint infinite_travel = ComputeAxisBackPoint(5, std::numeric_limits<double>::infinity(), 0.1);
+  EXPECT_FALSE(infinite_travel.is_nameable);
+  const AxisBackPoint not_a_number_travel = ComputeAxisBackPoint(5, kNaN, 0.1);
+  EXPECT_FALSE(not_a_number_travel.is_nameable);
+  // The unnameable fields mean 0, as the header of the step says.
+  EXPECT_EQ(infinite_travel.lower_corner_coord, 0);
+  EXPECT_EQ(infinite_travel.fraction, 0.0);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ComputeCarriedPressure, BackPointNoCellIdCanName_KeepsOwnOrFallback) {
+  std::unique_ptr<CarriedScene> scene = BuildNamedScene("UniformFlowLinearPressure");
+  ASSERT_NE(scene, nullptr);
+  const std::uint32_t marked_place = FindBoxPlace(*scene, 3, 2, 2);
+  const std::uint32_t unmarked_place = FindBoxPlace(*scene, 3, 1, 1);
+  scene->has_committed_pressure_values[unmarked_place] = 0;
+  ASSERT_TRUE(WriteCarriedFields(*scene).has_value());
+  // 0.1 m/s along X for 1e30 s is far beyond the cells a cell id can name, so no corner can be read. An infinite
+  // step_duration is a bad setting and never gets here.
+  scene->step_duration = 1e30;
+  const std::vector<double> committed_values = scene->committed_pressure_values;
+  const std::vector<double> carried = ComputeAllCarriedPressures(*scene);
+  ASSERT_FALSE(carried.empty());
+  EXPECT_EQ(carried[marked_place], committed_values[marked_place]);
+  EXPECT_EQ(carried[unmarked_place], kCarriedFallbackPressure);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ComputeCarriedPressure, BadValueOfANeighbour_ReportsTheReadingCellNotTheValue) {
+  std::unique_ptr<CarriedScene> scene = BuildNamedScene("UniformFlowLinearPressure");
+  ASSERT_NE(scene, nullptr);
+  // A flow of -0.2 m/s along X for 0.5 s is one cell towards +X, so a cell reads itself and its +X neighbour.
+  for (std::size_t place = 0; place < scene->committed_velocity_values.size(); ++place) {
+    const bool is_x_face = grid::ToAxis({.value = static_cast<std::uint32_t>(place)}) == Axis::kX;
+    scene->committed_velocity_values[place] = is_x_face ? -0.2 : 0.0;
+  }
+  const std::uint32_t bad_place = FindBoxPlace(*scene, 3, 2, 2);
+  const std::uint32_t reading_neighbour_place = FindBoxPlace(*scene, 2, 2, 2);
+  ASSERT_LT(reading_neighbour_place, bad_place);
+  scene->committed_pressure_values[bad_place] = kNaN;
+  ASSERT_TRUE(WriteCarriedFields(*scene).has_value());
+  const std::expected<void, PressureFailure> carried = ComputeCarriedInScene(*scene, scene->blocks);
+  ASSERT_FALSE(carried.has_value());
+  EXPECT_EQ(carried.error().error, PressureError::kBadInput);
+  // The failure names the cell the bad value belongs to; the lowest reading cell decides which failure is reported,
+  // and here it is the neighbour that reads the value as a corner.
+  EXPECT_EQ(carried.error().cell_index.value, bad_place);
+  EXPECT_NE(carried.error().cell_index.value, reading_neighbour_place);
   EXPECT_TRUE(std::isnan(carried.error().magnitude));
 }
 

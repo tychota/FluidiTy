@@ -64,7 +64,10 @@ TEST(ComputeCarriedPressure, OnGpu_MatchesCpu) {
     ASSERT_EQ(cpu_pressure.size(), gpu_pressure.size()) << carried_case.name;
     double scale = 0.0;
     for (const double value : cpu_pressure) {
-      scale = std::max(scale, std::abs(value));
+      // The starting pressure is a placeholder in the places nothing is written to, not a pressure.
+      if (value != kCarriedStartingPressure) {
+        scale = std::max(scale, std::abs(value));
+      }
     }
     double largest_difference = 0.0;
     std::size_t carried_count = 0;

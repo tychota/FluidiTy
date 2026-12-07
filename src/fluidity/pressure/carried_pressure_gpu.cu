@@ -90,7 +90,7 @@ RunOnCallStatus CopyGpuStateToCpu(CarriedPressureGpuState* cpu_state, const Carr
 }
 
 // Reads the failure of `failure_key` to *failure: one launch lets the thread that holds the key write it to the
-// state, which are read again.
+// state, which is read again.
 RunOnCallStatus ReadFailureOfKey(
     const CarriedPressureCall& call,
     std::uint64_t failure_key,

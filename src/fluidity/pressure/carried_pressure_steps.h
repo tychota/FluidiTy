@@ -99,8 +99,7 @@ struct AxisVelocity {
 // Example: the big cell of the two-size grid, whose +X side is beside 4 small cells, with 0.25 m/s on every face piece
 //   has 0.25 m/s on the X axis.
 // Requires: `cell_place` is an active cell place of call.tables; `pieces` is FindFacePieces of it;
-// call.committed_velocity
-//   has a value for every face place of the blocks that hold the cell's face pieces.
+//   call.committed_velocity has a value for every face place of the blocks that hold the cell's face pieces.
 // Fails: kBadInput  a face piece's value that is not finite (cell_index the cell, face_piece_index the lowest such
 //                   face piece of the axis, magnitude the value)
 FLUIDITY_CPU_AND_GPU inline AxisVelocity ComputeAxisVelocity(

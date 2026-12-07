@@ -14,9 +14,9 @@
 //   pushes, or that can be squeezed, is balanced on its own like any other sealed set of cells; the pressure equations,
 //   which know them, keep what a blob can absorb out of the flow imbalance they report. The function runs on the
 //   processor of the grid and the buffers; its per-item steps are shared by both processors and its GPU half is private
-//   to the module. Example: one cell with 0.001 m3 of liquid, a sensed ratio of 1.01, a target of 1 and
-//   correction_duration 0.5 s, beside an air cell, has the raw rate -ln(1.01) / 0.5 = -0.0199 1/s and adds 0.001 x
-//   -0.0199 = -1.99e-5 m3/s.
+//   to the module.
+//   Example: one cell with 0.001 m3 of liquid, a sensed ratio of 1.01, a target of 1 and correction_duration 0.5 s,
+//   beside an air cell, has the raw rate -ln(1.01) / 0.5 = -0.0199 1/s and adds 0.001 x -0.0199 = -1.99e-5 m3/s.
 //
 // Words:
 //   raw rate        the rate (ln target - ln sensed) / correction_duration of a cell, before the clamp, in 1/s
