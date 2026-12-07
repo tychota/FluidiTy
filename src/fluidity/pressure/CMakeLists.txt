@@ -6,6 +6,9 @@ fluidity_add_headers(
   air_pockets_steps.h
   block_sums.h
   block_sums_steps.h
+  carried_pressure.h
+  carried_pressure_gpu.h
+  carried_pressure_steps.h
   cell_equation_math.h
   distance_to_surface_gpu.h
   distance_to_surface_steps.h
@@ -48,6 +51,7 @@ target_sources(
   PRIVATE
     air_pockets_cpu.cc
     block_sums_cpu.cc
+    carried_pressure_cpu.cc
     distance_to_surface_cpu.cc
     geometry_snapshot.cc
     liquid_surface_cpu.cc
@@ -62,6 +66,7 @@ target_sources(
 )
 fluidity_add_gpu_sources(
   air_pockets_gpu.cu
+  carried_pressure_gpu.cu
   distance_to_surface_gpu.cu
   liquid_surface_gpu.cu
   material_boundary_gpu.cu
@@ -71,11 +76,12 @@ fluidity_add_gpu_sources(
 )
 # ptxas prints the stack frame and the spills of each GPU function for each architecture, so every compile of the file
 # with CUDA shows the stack the GPU functions keep against the driver's default (air_pockets_gpu.h,
-# distance_to_surface_gpu.h, liquid_surface_gpu.h, material_boundary_gpu.h, open_sea_relaxation_gpu.h,
+# carried_pressure_gpu.h, distance_to_surface_gpu.h, liquid_surface_gpu.h, material_boundary_gpu.h, open_sea_relaxation_gpu.h,
 # pressure_equations_gpu.h, volume_correction_gpu.h).
 # Source properties are seen only in the folder that made the target, so the line names the library's folder.
 set_source_files_properties(
   air_pockets_gpu.cu
+  carried_pressure_gpu.cu
   distance_to_surface_gpu.cu
   liquid_surface_gpu.cu
   material_boundary_gpu.cu
@@ -285,6 +291,23 @@ fluidity_add_test(
   SOURCES volume_correction_steps.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
+fluidity_add_test(
+  pressure_carried_pressure_test
+  SOURCES carried_pressure.test.cc
+  LABEL cpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_carried_pressure_no_gpu_test
+  SOURCES carried_pressure.no_gpu.test.cc
+  LABEL no_gpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_carried_pressure_steps_shared_gpu_compile_test
+  SOURCES carried_pressure_steps.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
 fluidity_add_test(pressure_memory_estimate_test SOURCES pressure_memory_estimate.test.cc LABEL cpu)
 fluidity_add_test(pressure_buffers_test SOURCES pressure_buffers.test.cc LABEL cpu)
 fluidity_add_test(pressure_status_record_test SOURCES pressure_status_record.test.cc LABEL cpu)
@@ -301,6 +324,7 @@ fluidity_add_test_library(
   SOURCES
   testing/air_pockets_scenes.cc
   testing/box_scenes.cc
+  testing/carried_pressure_scenes.cc
   testing/corner_places_reference.cc
   testing/curvature_cells_reference.cc
   testing/distance_to_surface_scenes.cc
