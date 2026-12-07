@@ -326,7 +326,14 @@ TEST(ComputeCarriedPressure, BuffersOfFewerBlocks_AreWrongGridVersion) {
   ASSERT_EQ(scene->blocks.block_count, 2U);
   // The grid has 2 cell blocks; these buffers were built for 1.
   std::expected<PressureBuffersHeld, PressureFailure> held = BuildHeldPressureBuffers(
-      {.max_cells = 64, .max_face_pieces = 240, .max_corners = 125, .max_air_pockets = 8, .max_free_solids = 1},
+      {
+          .max_cells = 64,
+          .max_face_pieces = 240,
+          .max_corners = 125,
+          .max_air_pockets = 8,
+          .max_free_solids = 1,
+          .size_level_count = 1,
+      },
       RunOn::kCpu
   );
   ASSERT_TRUE(held.has_value());

@@ -49,16 +49,18 @@ namespace fluidity::pressure {
 //     (2 per connection, 8 bytes); the lists of the GPU half of BuildPressureEquations: the flag of each face place
 //     that is a connection and, for each cell place, the blob of its equation and the equations listed by blob (4
 //     bytes each).
-//   5 the ladder, rungs 1 and up: own weights (8 bytes) and the cells of all rungs: (max(size_level_count - 1, 1) *
-//     max_cells + 25 * max_cells / 64) items, size_level_count being BufferSizes::size_level_count (0: every size
-//     level); member lists and the coarse cell of each cell (4 bytes): max_cells more items; connection weights and
-//     connection ends (8 bytes each, the ends being the two coarse cells of a connection packed in one number):
-//     (max(size_level_count
-//     - 1, 1) + 1) * max_face_pieces + 75 * max_cells / 64 items each; the record of each blob (16 bytes) and the cells
-//     of the blobs' terminal rungs (4 bytes), one of each per cell place; the corrections and the errors of one pass
-//     down and up the ladder (8 bytes each, max_cells more than the cells of the rungs: rung 0 by equation, then the
-//     rungs above). The counts are the bound that makes a grid within its limits never fail kOutOfMemory in
-//     BuildPressureLadder; the proof sketch is in pressure/pressure_memory_estimate.cc, at ComputeLadderCellItems.
+//   5 the ladder, rungs 1 and up. Let S be BufferSizes::size_level_count (1..grid::kMaxSizeLevels), N max_cells and F
+//     max_face_pieces. The cells of all rungs are max(2 * N, max(S - 1, 1) * N + 25 * N / 64) items: own weights (8
+//     bytes). Member lists and the coarse cell of each cell (4 bytes): N more items. Connection weights and connection
+//     ends (8 bytes each, the ends being the two coarse cells of a connection packed in one number): max(2 * F,
+//     (max(S - 1, 1) + 1) * F + 75 * N / 64) items each. The record of each blob (16 bytes) and the cells of the
+//     blobs' terminal rungs (4 bytes): one of each per cell place. The corrections and the errors of one pass down and
+//     up the ladder (8 bytes each): N more items than the cells of the rungs, that is, rung 0 by equation, then the
+//     rungs above rung 0 sized by the same max as the rung cells. The 2 * N and 2 * F are what the first layout
+//     reserved, so a count is never below it. Assumption: at most one continuing blob lies in each halving group of
+//     2 x 2 x 2 coordinates on the halving rungs. A grid with several blobs split by closed faces in one group can
+//     need more; BuildPressureLadder then fails kOutOfMemory, the guarded failure, and never overruns an array. The
+//     sketch is in pressure/pressure_memory_estimate.cc, at ComputeLadderCellItems.
 //   6 direct-solve factors (max_direct_solve_values doubles, default 32 * max_cells), solve vectors (8 bytes per
 //     cell place, copies 7: p, error, z, d, q, products and volume_error), blob labels, blobs, block partials
 //     (one double per cell place: it serves the grid-wide block partials and the per-group partials, one per
@@ -76,7 +78,8 @@ namespace fluidity::pressure {
 //   centres 2,400 * 24 bytes when has_viscous_ingredient is set, and nothing when it is not.
 // Requires: sizes as BufferSizes states. max_loaded_blocks, max_blocking_material_faces and max_sealed_gas_blobs are
 //   not read yet: this is the one-piece layout.
-// Fails: never.
+// Fails: never raises; a size_level_count outside 1..grid::kMaxSizeLevels gives the empty list, so no buffer is built
+//   from it (BuildPressureBuffers rejects it with kBadInput first).
 // Read: docs/method-paper/fluidity-method.typ <sec-memory-estimate>
 std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& sizes, RunOn run_on);
 

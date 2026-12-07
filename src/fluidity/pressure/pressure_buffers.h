@@ -34,6 +34,7 @@
 #include "fluidity/base/memory_count.h"
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
+#include "fluidity/grid/grid_ids.h"
 #include "fluidity/pressure/pressure_error.h"
 
 namespace fluidity::pressure {
@@ -55,8 +56,10 @@ struct BufferSizes {
   bool has_viscous_ingredient = false;
   // Doubles of direct-solve factor room. 0 means the default of the one-piece layout: 32 * max_cells.
   std::uint32_t max_direct_solve_values = 0;
-  // The grid's size levels (GridFrame::size_level_count), 1..grid::kMaxSizeLevels. The ladder's rung storage grows with
-  // it (see BuildPressureMemoryEstimate). 0 means the most, grid::kMaxSizeLevels, which holds for every grid.
+  // The grid's size levels, 1..grid::kMaxSizeLevels: the step sets it from GridFrame::size_level_count. The ladder's
+  // rung storage grows with it, about max_cells for each size level, up to 15 * max_cells at 16 size levels (see
+  // BuildPressureMemoryEstimate). 0 is not a size level count: BuildPressureBuffers and the estimate reject it, so a
+  // limit that was never set cannot silently reserve the most.
   std::uint32_t size_level_count = 0;
   // Limits whose entries come later: the material faces and sealed gas blobs with task 53, the loaded piece of the
   // batched layout with task 71. Until then the memory estimate counts the one-piece entries only, whatever they hold.
@@ -65,13 +68,25 @@ struct BufferSizes {
   std::uint32_t max_loaded_blocks = 0;
 };
 
+// Checks that sizes.size_level_count is 1..grid::kMaxSizeLevels, the counts a grid can have.
+//
+// Fails: kBadInput, with no place and magnitude 0, for 0 and for more than grid::kMaxSizeLevels.
+[[nodiscard]] inline std::expected<void, PressureFailure> CheckSizeLevelCount(const BufferSizes& sizes) {
+  const bool is_in_range = sizes.size_level_count >= 1 && sizes.size_level_count <= grid::kMaxSizeLevels;
+  if (!is_in_range) {
+    return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
+  }
+  return {};
+}
+
 // Computes the bytes the pressure buffers take on `run_on`: every piece of the memory estimate, each rounded up to a
 // multiple of 256 bytes, in the memory of the run and in CPU memory together.
 //
 // Method: the sum of ComputeRunMemoryBytes of BuildPressureMemoryEstimate(sizes, run_on) for MemoryWhere::kRunOn and
 //   for MemoryWhere::kCpu, with the counts of max_cells / 64 cell blocks. The one-piece layout has no kCpu entry.
 // Units: bytes. Any overflow gives the largest 64-bit number.
-// Requires: the limits of BufferSizes hold; they are not checked here.
+// Requires: the limits of BufferSizes hold; they are not checked here. A size_level_count outside
+//   1..grid::kMaxSizeLevels has no estimate, so the bytes are 0.
 // Fails: never.
 std::uint64_t ComputeBufferBytes(const BufferSizes& sizes, RunOn run_on);
 
@@ -133,8 +148,9 @@ class PressureBuffers {
 //   when they differ.
 // Requires: run_on == run_memory.run_on() and cpu_run_memory.run_on() == RunOn::kCpu (assert in debug builds).
 // Fails: kRunOnCallFailed  CheckCanRunOn(run_on) failed; nothing is taken
-//        kBadInput         max_cells is not a multiple of 64, max_face_pieces is not max_cells / 64 * 240, or
-//                          max_corners is not max_cells / 64 * 125; nothing is taken
+//        kBadInput         max_cells is not a multiple of 64, max_face_pieces is not max_cells / 64 * 240,
+//                          max_corners is not max_cells / 64 * 125, or size_level_count is not 1..grid::kMaxSizeLevels;
+//                          nothing is taken
 //        kOutOfMemory      a piece does not fit; magnitude = the bytes asked for that piece
 //        kInternalFault    a buffer error no input causes, or the pieces taken differ from the estimate
 //        On failure nothing is returned. The blocks may have handed out pieces, which stay counted in

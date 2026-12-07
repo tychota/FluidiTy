@@ -11,6 +11,7 @@
 #include "fluidity/base/ordered_sums.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
+#include "fluidity/grid/grid_ids.h"
 #include "fluidity/pressure/pressure_buffers.h"
 
 namespace fluidity::pressure {
@@ -26,6 +27,7 @@ BufferSizes BuildTenBlockSizes(bool has_viscous_ingredient) {
       .max_free_solids = 3,
       .max_boundary_materials = 2,
       .has_viscous_ingredient = has_viscous_ingredient,
+      .size_level_count = grid::kMaxSizeLevels,
   };
 }
 
@@ -177,8 +179,9 @@ TEST(BuildPressureMemoryEstimate, DirectSolveFactors_DefaultTo32PerCell) {
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(BuildPressureMemoryEstimate, LadderRungs_FollowTheSizeLevelCount) {
-  // 10 cell blocks: 640 cells, 2,400 face pieces. The rungs that merge a size level are at most size_level_count - 1,
-  // and at least 1; the halving rungs add 25 * 10 cells and 3 times as many connections.
+  // 10 cell blocks: 640 cells, 2,400 face pieces. The rung cells are the larger of 2 * max_cells and the bound of
+  // max(size_level_count - 1, 1) merging rungs of max_cells plus the halving rungs, 25 * 10 cells; the connections
+  // the larger of 2 * max_face_pieces and (merging rungs + 1) * max_face_pieces plus 3 per halving cell.
   const auto count_items = [](std::uint32_t size_level_count, const char* name, std::uint32_t bytes_each) {
     BufferSizes sizes = BuildTenBlockSizes(false);
     sizes.size_level_count = size_level_count;
@@ -188,12 +191,29 @@ TEST(BuildPressureMemoryEstimate, LadderRungs_FollowTheSizeLevelCount) {
   EXPECT_EQ(count_items(4, "pressure: ladder own weights", 8U), (3U * 640U) + 250U);
   EXPECT_EQ(count_items(4, "pressure: ladder member lists", 4U), (4U * 640U) + 250U);
   EXPECT_EQ(count_items(4, "pressure: ladder connection weights", 8U), (4U * 2400U) + 750U);
-  // One size level: one rung that merges nothing or halves, so the bound is at least max_cells.
-  EXPECT_EQ(count_items(1, "pressure: ladder own weights", 8U), 640U + 250U);
-  EXPECT_EQ(count_items(1, "pressure: ladder connection weights", 8U), (2U * 2400U) + 750U);
-  // 0 and more than the most mean every size level.
-  EXPECT_EQ(count_items(0, "pressure: ladder own weights", 8U), (15U * 640U) + 250U);
-  EXPECT_EQ(count_items(40, "pressure: ladder own weights", 8U), (15U * 640U) + 250U);
+  // One or two size levels: the bound of 640 + 250 cells is under what 0c2aae6e reserved, so 2 * max_cells holds. The
+  // member lists and the corrections hold max_cells more than the cells; the connections keep their bound, which is
+  // above 2 * max_face_pieces.
+  for (const std::uint32_t size_level_count : {1U, 2U}) {
+    EXPECT_EQ(count_items(size_level_count, "pressure: ladder own weights", 8U), 2U * 640U);
+    EXPECT_EQ(count_items(size_level_count, "pressure: ladder member lists", 4U), 3U * 640U);
+    EXPECT_EQ(count_items(size_level_count, "pressure: ladder corrections", 8U), 3U * 640U);
+    EXPECT_EQ(count_items(size_level_count, "pressure: ladder errors", 8U), 3U * 640U);
+    EXPECT_EQ(count_items(size_level_count, "pressure: ladder connection weights", 8U), (2U * 2400U) + 750U);
+  }
+  // Three size levels: 2 * 640 + 250 = 1,530 is above 2 * 640.
+  EXPECT_EQ(count_items(3, "pressure: ladder own weights", 8U), (2U * 640U) + 250U);
+  EXPECT_EQ(count_items(16, "pressure: ladder own weights", 8U), (15U * 640U) + 250U);
+}
+
+TEST(BuildPressureMemoryEstimate, SizeLevelCountOutsideOneToTheMost_HasNoEntries) {
+  BufferSizes none = BuildTenBlockSizes(false);
+  none.size_level_count = 0;
+  EXPECT_TRUE(BuildPressureMemoryEstimate(none, RunOn::kCpu).empty());
+  EXPECT_EQ(ComputeBufferBytes(none, RunOn::kCpu), 0U);
+  BufferSizes too_many = BuildTenBlockSizes(false);
+  too_many.size_level_count = static_cast<std::uint32_t>(grid::kMaxSizeLevels) + 1U;
+  EXPECT_TRUE(BuildPressureMemoryEstimate(too_many, RunOn::kCpu).empty());
 }
 
 TEST(BuildPressureMemoryEstimate, ViscousFlag_AddsEighthsAndCentres) {

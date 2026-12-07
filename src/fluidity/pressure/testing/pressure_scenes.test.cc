@@ -187,6 +187,7 @@ BufferSizes BuildTenBlockSizes() {
       .max_air_pockets = 8,
       .max_free_solids = 3,
       .max_boundary_materials = 2,
+      .size_level_count = 1,
   };
 }
 

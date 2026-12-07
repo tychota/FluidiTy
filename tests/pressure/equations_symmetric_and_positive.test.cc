@@ -217,7 +217,14 @@ class SealedChamberScene : public testing::Test {
     auto built_snapshot = BuildEmptySnapshot(test_grid->grid, 1e-3, 3);
     auto built_arrays = BuildEquationSceneArrays(test_grid->grid);
     auto built_held = BuildHeldPressureBuffers(
-        {.max_cells = 64, .max_face_pieces = 240, .max_corners = 125, .max_air_pockets = 8, .max_free_solids = 3},
+        {
+            .max_cells = 64,
+            .max_face_pieces = 240,
+            .max_corners = 125,
+            .max_air_pockets = 8,
+            .max_free_solids = 3,
+            .size_level_count = 1,
+        },
         RunOn::kCpu
     );
     ASSERT_TRUE(built_snapshot.has_value() && built_arrays.has_value() && built_held.has_value());

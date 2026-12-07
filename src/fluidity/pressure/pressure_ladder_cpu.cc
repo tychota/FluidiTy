@@ -91,9 +91,10 @@ struct LadderBuild {
   std::uint32_t terminal_cell_count = 0;
 };
 
-// For this file only: the kNotFinite failure of a coarse cell or connection, placed at the first cell of its blob, the
-// place that its failure key (ToLadderOwnWeightFailureKey, ToLadderConnectionFailureKey) stands for. `value` is the
-// sum that is not finite.
+// For this file only: the kNotFinite failure of a coarse cell or connection, placed at the first cell of its blob. The
+// place of its failure key (ToLadderOwnWeightFailureKey, ToLadderConnectionFailureKey) is the ladder index of the cell
+// or of the connection; the first cell of the blob is derived from that index, so a failure keyed lower names the blob
+// that comes first. `value` is the sum that is not finite.
 std::unexpected<PressureFailure>
 BuildNotFiniteFailure(const LadderBuild& build, std::uint32_t blob_index, double value) {
   return std::unexpected(

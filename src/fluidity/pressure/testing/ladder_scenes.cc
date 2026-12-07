@@ -37,6 +37,7 @@ BufferSizes BuildLadderBufferSizes(std::uint32_t block_count, std::uint32_t max_
       .max_air_pockets = 8,
       .max_free_solids = 3,
       .max_direct_solve_values = max_direct_solve_values,
+      .size_level_count = grid::kMaxSizeLevels,
   };
 }
 

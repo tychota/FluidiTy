@@ -15,6 +15,7 @@
 #include "fluidity/base/memory_count.h"
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
+#include "fluidity/grid/grid_ids.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_memory_estimate.h"
@@ -32,6 +33,7 @@ BufferSizes BuildTenBlockSizes(bool has_viscous_ingredient) {
       .max_free_solids = 3,
       .max_boundary_materials = 2,
       .has_viscous_ingredient = has_viscous_ingredient,
+      .size_level_count = grid::kMaxSizeLevels,
   };
 }
 
@@ -269,7 +271,7 @@ TEST(BuildPressureBuffers, OnCpu_WorkingBuffersMatchEntries) {
   CheckBuffersOnCpu(true);
 }
 
-TEST(BuildPressureBuffers, CellsNotAMultipleOf64_IsBadInput) {
+TEST(BuildPressureBuffers, BadLimits_AreBadInput) {
   const std::vector<BufferSizes> bad_sizes = [] {
     BufferSizes cells_off = BuildTenBlockSizes(false);
     cells_off.max_cells = 641;
@@ -280,7 +282,19 @@ TEST(BuildPressureBuffers, CellsNotAMultipleOf64_IsBadInput) {
     // 9 blocks of cells with the face pieces and corners of 10.
     BufferSizes blocks_differ = BuildTenBlockSizes(false);
     blocks_differ.max_cells = 576;
-    return std::vector<BufferSizes>{cells_off, face_pieces_off, corners_off, blocks_differ};
+    // The ladder is sized for the grid's size levels: 0 and more than the most are not size level counts.
+    BufferSizes no_size_levels = BuildTenBlockSizes(false);
+    no_size_levels.size_level_count = 0;
+    BufferSizes too_many_size_levels = BuildTenBlockSizes(false);
+    too_many_size_levels.size_level_count = static_cast<std::uint32_t>(grid::kMaxSizeLevels) + 1U;
+    return std::vector<BufferSizes>{
+        cells_off,
+        face_pieces_off,
+        corners_off,
+        blocks_differ,
+        no_size_levels,
+        too_many_size_levels,
+    };
   }();
   for (const BufferSizes& sizes : bad_sizes) {
     std::expected<RunMemory, BufferError> block = BuildCpuBlock(1U << 20U);

@@ -775,9 +775,9 @@ TEST(BuildPressureLadder, FourSizeLevelsWithMostCellsOnLevelZero_BuildWithinTheE
 }
 
 TEST(BuildPressureLadder, RungsBeyondTheBuffers_AreOutOfMemory) {
-  // The same grid with buffers of one size level only: the estimate holds about 1.4 x max_cells rung cells, fewer than
-  // the ladder needs, so the build stops with kOutOfMemory, reports the bytes it needed and the bytes it had, and
-  // leaves no ladder.
+  // The same grid with buffers of one size level only: the estimate holds 2 x max_cells rung cells, fewer than
+  // the ladder needs (about 2,070), so the build stops with kOutOfMemory, reports the bytes it needed and the bytes it
+  // had, and leaves no ladder.
   auto test_grid = BuildFourSizeLevelGrid();
   ASSERT_TRUE(test_grid.has_value());
   BufferSizes sizes = BuildLadderBufferSizes(test_grid->grid.counts().cell_blocks, 0);
@@ -791,6 +791,87 @@ TEST(BuildPressureLadder, RungsBeyondTheBuffers_AreOutOfMemory) {
   EXPECT_GT(built.error().magnitude, built.error().limit);
   EXPECT_EQ(prepared.ladder().equations_build_number, 0U);
   EXPECT_EQ(prepared.ladder().rung_count, 0U);
+}
+
+// The cells of a bar of 64 cell blocks along x: 256 x 4 x 4 cells of size level 0, the one at (100, 1, 2) split into 8
+// of size level 1. That is 65 cell blocks, 4,160 cell places, 4,103 cells.
+std::vector<grid::CellId> BuildCellsOfSplitBar() {
+  std::vector<grid::CellId> cells;
+  for (std::int32_t z = 0; z < 4; ++z) {
+    for (std::int32_t y = 0; y < 4; ++y) {
+      for (std::int32_t x = 0; x < 256; ++x) {
+        if (x != 100 || y != 1 || z != 2) {
+          cells.push_back(grid::ToCellId(grid::SizeLevel{0}, {.x = x, .y = y, .z = z}));
+        }
+      }
+    }
+  }
+  const grid::CellId split = grid::ToCellId(grid::SizeLevel{0}, {.x = 100, .y = 1, .z = 2});
+  for (int eighth = 0; eighth < 8; ++eighth) {
+    cells.push_back(grid::ComputeSmallCell(split, eighth));
+  }
+  return cells;
+}
+
+// The index of the line of 4 x 4 cells along x that the cell at `place` lies in: its coordinates y and z of size level
+// 0. `width` is the width of the cells of size level 0.
+std::uint32_t FindBarLine(const grid::GridTables& tables, grid::CellPlaceIndex place, double width) {
+  const Vec3 centre = grid::ComputeCellCenter(tables, place);
+  const auto line_y = static_cast<std::uint32_t>(std::floor(centre.y / width));
+  const auto line_z = static_cast<std::uint32_t>(std::floor(centre.z / width));
+  return (4U * line_z) + line_y;
+}
+
+TEST(BuildPressureLadder, BlobsSplitByClosedFacesInOneHalvingGroup_BuildWithinTwoSizeLevelsOfEstimate) {
+  // The bar's 16 lines along x are 16 blobs of 256 cells, split from each other by pieces of open area 0 (the split
+  // cell's children carry their parent's line). Size level count 2, so the ladder has one rung that merges size level
+  // 1 (4,096 cells) and then halving rungs: 16 * 128, 16 * 64 and 16 * 32 cells, 7,680 cells in all. Several blobs
+  // share each halving group, which the estimate's own bound (max_cells + 25 cell blocks, 5,785) does not cover; the
+  // cap of 2 * max_cells (8,320) does, and the estimate keeps at least that.
+  constexpr double kBiggestWidth = 0.4;
+  const std::vector<grid::CellId> cells = BuildCellsOfSplitBar();
+  const grid::GridInputs inputs = {
+      .frame = {.origin = {.x = 0.0, .y = 0.0, .z = 0.0}, .biggest_cell_width = kBiggestWidth, .size_level_count = 2},
+      .active_cells = cells,
+      .version = {.value = 1},
+  };
+  auto test_grid = grid::BuildTestGrid(inputs);
+  ASSERT_TRUE(test_grid.has_value());
+  BufferSizes sizes = BuildLadderBufferSizes(test_grid->grid.counts().cell_blocks, 0);
+  sizes.size_level_count = 2;
+  ASSERT_EQ(sizes.max_cells, 4160U);
+
+  Prepared prepared;
+  prepared.scene = BuildLadderScene(test_grid->grid, sizes, ComputeIsAllLiquid);
+  ASSERT_NE(prepared.scene, nullptr);
+  const grid::GridTables tables = test_grid->grid.tables(RunOn::kCpu);
+  FacePieceGeometry* face_pieces = prepared.scene->snapshot.stored->face_pieces.data();
+  const std::uint32_t face_place_count = sizes.max_cells / 64U * 240U;
+  for (std::uint32_t place = 0; place < face_place_count; ++place) {
+    if (tables.face_piece_kinds[place] != grid::FacePieceKind::kBetweenCells) {
+      continue;
+    }
+    const std::uint32_t low_line =
+        FindBarLine(tables, grid::FindCellLow(tables, grid::FacePlaceIndex{place}), kBiggestWidth);
+    const std::uint32_t high_line =
+        FindBarLine(tables, grid::FindCellHigh(tables, grid::FacePlaceIndex{place}), kBiggestWidth);
+    if (low_line != high_line) {
+      face_pieces[place].open_area = 0.0;
+    }
+  }
+  auto equations = BuildPressureEquations(prepared.scene->inputs(), *prepared.scene->held.buffers);
+  ASSERT_TRUE(equations.has_value());
+  prepared.equations = *equations;
+  ASSERT_EQ(prepared.equations.blobs.size(), 16U);
+
+  const auto built = BuildPressureLadder(prepared.equations, nullptr, prepared.buffers());
+  ASSERT_TRUE(built.has_value()) << static_cast<int>(built.error().error);
+  std::uint32_t rung_cells = 0;
+  for (std::uint32_t rung = 1; rung < prepared.ladder().rung_count; ++rung) {
+    rung_cells += prepared.ladder().rungs[rung].cell_count;
+  }
+  EXPECT_EQ(rung_cells, 7680U);
+  EXPECT_LE(rung_cells, prepared.arrays().ladder_own_weights.size());
 }
 
 // ---- Failures that carry a place ----
@@ -808,6 +889,37 @@ TEST(BuildPressureLadder, OwnWeightNotFinite_IsNotFiniteAtTheBlobFirstCell) {
   EXPECT_EQ(built.error().cell_index.value, prepared.equations.blobs[0].first_cell_index.value);
   EXPECT_FALSE(std::isfinite(built.error().magnitude));
   EXPECT_EQ(prepared.ladder().equations_build_number, 0U);
+}
+
+TEST(BuildPressureLadder, TwoOwnWeightsNotFinite_ReportTheSmallerKey) {
+  // Two blobs of 48 cells (x below 0.3 m and above 0.5 m in a box of 8 x 4 x 4 cells), each with one equation whose
+  // own weight is infinite. Both fail in the same pass; the CPU reports the one with the smaller key, that of the
+  // first blob, whose first cell is the cell of the answer.
+  auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = 8, .y = 4, .z = 4});
+  ASSERT_TRUE(test_grid.has_value());
+  Prepared prepared;
+  const auto is_in_a_blob = [](grid::CellId /*cell*/, Vec3 centre) {
+    return centre.x < 0.3 || centre.x > 0.5;
+  };
+  ASSERT_TRUE(BuildPrepared(test_grid->grid, 0, is_in_a_blob, prepared));
+  ASSERT_EQ(prepared.equations.blobs.size(), 2U);
+  const grid::GridTables tables = test_grid->grid.tables(RunOn::kCpu);
+  CellEquation* cell_equations = ToPressureArrays(prepared.buffers()).cell_equations.data();
+  bool has_poisoned_first_blob = false;
+  bool has_poisoned_second_blob = false;
+  for (std::uint32_t equation = prepared.equations.equation_count; equation > 0; --equation) {
+    const std::uint32_t place = cell_equations[equation - 1].cell_index.value;
+    const bool is_second_blob = grid::ComputeCellCenter(tables, grid::CellPlaceIndex{place}).x > 0.5;
+    bool& has_poisoned = is_second_blob ? has_poisoned_second_blob : has_poisoned_first_blob;
+    if (!has_poisoned) {
+      cell_equations[equation - 1].squeeze_allowance = std::numeric_limits<double>::infinity();
+      has_poisoned = true;
+    }
+  }
+  const auto built = BuildPressureLadder(prepared.equations, nullptr, prepared.buffers());
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, PressureError::kNotFinite);
+  EXPECT_EQ(built.error().cell_index.value, prepared.equations.blobs[0].first_cell_index.value);
 }
 
 TEST(BuildPressureLadder, ConnectionWeightNotFinite_IsNotFiniteAtTheBlobFirstCell) {

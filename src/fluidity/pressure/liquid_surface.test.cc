@@ -108,6 +108,7 @@ BufferSizes BuildSizesForBlocks(std::uint32_t block_count, bool has_viscous_ingr
       .max_free_solids = 3,
       .max_boundary_materials = 2,
       .has_viscous_ingredient = has_viscous_ingredient,
+      .size_level_count = 1,
   };
 }
 

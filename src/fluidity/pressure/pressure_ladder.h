@@ -131,7 +131,9 @@ struct BuiltLadder {
 //                           of the buffers hold; magnitude is the bytes needed by the first array that is too small
 //        kInternalFault     a state no input produces, such as a blob with no terminal rung after kMaxLadderRungs rungs
 //   On failure the buffers hold no ladder: the built ladder's equations_build_number is 0. The failure keys of the
-//   items (pressure/pressure_ladder_steps.h) order the failures as the CPU finds them.
+//   items (pressure/pressure_ladder_steps.h) order the failures of one rung as the CPU finds them. Their passes run
+//   across all rungs (every own weight sorts before every connection weight), whereas the CPU checks the connections
+//   of rung 1 before the own weights of rung 2, so a GPU half checks the status of each rung before it builds the next.
 // Returns: the number of rungs, rung 0 included: the equations alone, with no equation, count 1.
 // Read: docs/method-paper/fluidity-method.typ <sec-pressure-solve>
 std::expected<int, PressureFailure> BuildPressureLadder(
