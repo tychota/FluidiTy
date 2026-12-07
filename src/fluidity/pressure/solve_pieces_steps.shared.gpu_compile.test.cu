@@ -75,6 +75,7 @@ __global__ void ApplyEveryEquationStep(
     double* blob_values,
     std::uint8_t* marks,
     std::uint32_t* flags,
+    const std::uint32_t* order_by_blob,
     std::uint64_t* failure_keys
 ) {
   const std::uint32_t item = threadIdx.x;
@@ -98,8 +99,18 @@ __global__ void ApplyEveryEquationStep(
              .failure_key;
   key += ApplyRightSideSquareAt(*arrays, item, cell_values).failure_key;
   key += ComputeWorstCandidateAt(*arrays, cell_values, 1.0, item);
-  key +=
-      ApplyWeightedValueAt(*arrays, blobs, cell_values, ValueSource::kCarriedPressure, item, blob_values).failure_key;
+  key += CheckWeightedValueAt(*arrays, blobs, cell_values, ValueSource::kCarriedPressure, item).failure_key;
+  blob_values[item] = ComputeWeightedRunPartialOfBlobAt(
+      *arrays,
+      blobs,
+      cell_values,
+      ValueSource::kGivenValues,
+      order_by_blob,
+      arrays->equation_count,
+      item
+  );
+  key += ToEquationOffer(*arrays, {.face_place = item}, item).is_failure_writer ? 1U : 0U;
+  key += ComputeAbsoluteVolumeError(cell_values[item]) > 0.0 ? 1U : 0U;
   key += ApplyMeanOfBlobAt(blobs, item, blob_values).failure_key;
   ApplyMeanRemovalAt(*arrays, blobs, blob_values, item, cell_values);
   key += ApplyOffsetOfBlobAt(blobs, item, blob_values, cell_values).failure_key;

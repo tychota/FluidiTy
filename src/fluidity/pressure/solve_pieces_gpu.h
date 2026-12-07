@@ -15,7 +15,9 @@
 //   connection would write both ends and race: that form is never launched. Every total goes through the blocks and
 //   the tree: one partial for each cell block (ComputeBlockPartial), then base's ComputeTreeSum through
 //   ComputeTotalOfBlocks; a blob's total is one partial for each run of the blob's equations in one cell block and a
-//   tree over them (the launches of pressure/pressure_equations_gpu.h), the CPU's sums to the bit. A failing item
+//   tree over them (the grouping launches of pressure/pressure_equations_gpu.h and the run partials of this half, which
+//   sum filled_volume x value straight from the input, so that no array holds the weighted values), the CPU's sums to
+//   the bit. A failing item
 //   offers its failure key to the status record of the state with an integer atomic minimum; the CPU half reads the
 //   record after each stage and, when a key is there, launches the same function again with that key in
 //   SolveGpuCall::write_key, in which only the item whose key it is copies its failure to the state. The first failure
@@ -28,26 +30,38 @@
 //   fix, so every value is the same bits on both processors unless it is NaN, and the GPU functions are compiled
 //   without fused multiply-add.
 //
-// Scratch: a check (CheckFlowImbalance) overwrites solve vectors 2 to 6 and block_partials, and the means of the
-//   sealed blobs (ApplyZeroMeanToSealedBlobs, ApplyPressureOffset) overwrite one of the solve vectors 2 to 5, solve
-//   vector 6, block_partials, group_totals and the grouping arrays; a solver restarts from the pressure p (solve vector
-//   0) after any of them and never holds a search direction in vectors 2 to 6 across one.
+// Scratch: a check (CheckFlowImbalance) overwrites solve vectors 2 to 6 and block_partials, so a solver restarts from
+//   the pressure p (solve vector 0) after one. The means of the sealed blobs borrow no solve vector and no new buffer:
+//   ApplyZeroMeanToSealedBlobs overwrites its own `values` and, as scratch, block_partials, group_totals and the arrays
+//   of the grouping of the equations by blob (equation_blob_destinations, equation_blob_order,
+//   first_partial_of_group, connection_offsets and the order buffers); ApplyPressureOffset overwrites its own
+//   `pressure`, the pressure_offset of the blobs, solve vector 6 (the shift of each blob, as on the CPU) and the same
+//   scratch. A solver keeps its search direction in solve vectors 2 to 5 across both. connection_offsets is the array
+//   that design 6 calls the connection list per equation: a solver that keeps that list there must rebuild it after a
+//   blob mean.
+//
+// State: each call builds its SolveGpuState (56 bytes of GPU memory, a synchronizing allocation and a read of the
+//   state after each stage). That is only fit for calls outside the iterations: the solver keeps one state in
+//   PressureBuffers (one entry of the memory estimate, as the progress record) and calls an internal form that reuses
+//   it, so that nothing is allocated during an iteration.
 //
 // Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container, CUDA 13.4.1) gave the GPU functions of
 //   pressure/solve_pieces_gpu.cu these stack frames, in bytes for each thread, the same on sm_86, sm_89 and sm_120:
-//   WriteFlowImbalances, WriteVolumeErrors, WriteOwnWeights and WriteRightSideSquares 200, the face pieces of one cell
-//   and the records of a piece; every other function 0. No function spills. kSolveStackBytes is the largest, 200 bytes
-//   per thread, under the driver's default stack of 1,024 bytes, so no launch raises the stack limit and a call
-//   reserves no GPU memory beyond its state.
+//   WriteWeightedBlobTotals 512, the 64 pending sums of math::TreeSum at 8 bytes each (as WriteBlobTotals of
+//   pressure/pressure_equations_gpu.h); WriteFlowImbalances, WriteVolumeErrors, WriteOwnWeights and
+//   WriteRightSideSquares 200, the face pieces of one cell and the records of a piece; every other function 0. No
+//   function spills. kSolveStackBytes is the largest, 512 bytes per thread, under the driver's default stack of 1,024
+//   bytes, so no launch raises the stack limit and a call reserves no GPU memory beyond its state.
 //
 // Owns:    SolveGpuState, kSolveGpuStateBytes, SolveGpuCall, ResetSolveStateOnGpu, ResetSolveStatusOnGpu,
 //          FillDoublesOnGpu, FillBytesOnGpu, ApplyFaceInertiaOnGpu, ApplyPushOnGpu, ApplyPressureOnGpu,
 //          ApplyFlowImbalanceOnGpu, ApplyVolumeErrorOnGpu, ApplyOwnWeightOnGpu, WriteStartPressureOnGpu,
 //          WriteWasSolvedOnGpu, ApplyErrorTermsOnGpu, WriteBlockPartialsOnGpu, WriteBlockLargestOnGpu,
-//          ApplyWorstCellOnGpu, ApplyRightSideSquaresOnGpu, ApplyWeightedValuesOnGpu, ApplyMeansOfBlobsOnGpu,
-//          ApplyMeanRemovalOnGpu, ApplyOffsetsOfBlobsOnGpu, ApplyOffsetOnGpu, WriteBlobOffsetsOnGpu, kSolveStackBytes,
-//          ReadSolveStackOnGpu
-// Uses:    RunOnCallStatus (base/run_on_call.h), EquationArrays (pressure/pressure_equations_steps.h), GivenTerms,
+//          ApplyWorstCellOnGpu, ApplyRightSideSquaresOnGpu, CheckWeightedValuesOnGpu,
+//          ApplyWeightedBlobTotalsOnGpu, ApplyMeansOfBlobsOnGpu, ApplyMeanRemovalOnGpu, ApplyOffsetsOfBlobsOnGpu,
+//          ApplyOffsetOnGpu, WriteBlobOffsetsOnGpu, kSolveStackBytes, ReadSolveStackOnGpu
+// Uses:    RunOnCallStatus (base/run_on_call.h), EquationArrays (pressure/pressure_equations_steps.h),
+//          EquationGpuWork (pressure/pressure_equations_gpu.h), GivenTerms,
 //          ErrorTermArrays (pressure/solve_pieces_steps.h), PressureBlob (pressure/pressure_equation_types.h),
 //          PressureStatusRecord (pressure/pressure_status_record.h), PressureFailure (pressure/pressure_error.h)
 // Used by: pressure/solve_pieces_cpu.cc, the GPU test of the pieces, and pressure/solve_pieces_gpu.cu, which defines
@@ -60,6 +74,7 @@
 
 #include "fluidity/base/run_on_call.h"
 #include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_equations_gpu.h"
 #include "fluidity/pressure/pressure_equations_steps.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_status_record.h"
@@ -93,7 +108,7 @@ struct SolveGpuCall {
   double step_duration = 0;  // s.
   GivenTerms given_terms = GivenTerms::kIncluded;
   double max_volume_error_rate = 0;  // 1/s.
-  ValueSource value_source = ValueSource::kGivenValues;  // Which value the weighted values read.
+  ValueSource value_source = ValueSource::kGivenValues;  // Which value the weighted run partials read.
   const double* pressure = nullptr;  // Pa, by cell place, read.
   const double* velocity = nullptr;  // m/s along +axis, by face place, read.
   const double* connection_scale = nullptr;  // No unit, by face place, read; null for 1.
@@ -101,7 +116,6 @@ struct SolveGpuCall {
   const double* blob_values = nullptr;  // By blob, read.
   double* face_output = nullptr;  // By face place, written (a push, a face inertia) or replaced (a velocity).
   double* cell_output = nullptr;  // By cell place, written or replaced.
-  double* equation_output = nullptr;  // By equation index, written.
   double* blob_output = nullptr;  // By blob, written or replaced.
   ErrorTermArrays terms{};  // By cell place, written by ApplyErrorTermsOnGpu.
   std::uint8_t* face_marks = nullptr;  // By face place, written.
@@ -174,10 +188,24 @@ RunOnCallStatus ApplyWorstCellOnGpu(const SolveGpuCall& call, double largest_rat
 // (ApplyRightSideSquareAt); the failure is pass kPassCheckCells.
 RunOnCallStatus ApplyRightSideSquaresOnGpu(const SolveGpuCall& call, SolveGpuState* state);
 
-// One thread for each equation writes call.equation_output[equation] = filled_volume x value (ApplyWeightedValueAt),
-// the value being the carried pressure (call.value_source) or call.values at the cell place; the failure is
-// the value of a kSealed blob that is not finite, pass kPassSolveCells.
-RunOnCallStatus ApplyWeightedValuesOnGpu(const SolveGpuCall& call, SolveGpuState* state);
+// One thread for each equation offers the failure of its weighted value (CheckWeightedValueAt): the value, the
+// carried pressure (call.value_source) or call.values at the cell place, that is not finite in a kSealed blob, pass
+// kPassSolveCells. It writes no value.
+RunOnCallStatus CheckWeightedValuesOnGpu(const SolveGpuCall& call, SolveGpuState* state);
+
+// The totals of the blobs of the weighted values, in work.totals[blob] for each of `blob_count` blobs. Requires: the
+// equations listed by blob (work.blob_order, work.first_of_group) and the run flags turned into ranks
+// (work.run_index), as the launches of pressure/pressure_equations_gpu.h leave them. Two launches. One thread for each
+// of `equation_count` positions writes the partial of the run it starts: filled_volume x value summed in ascending
+// equation (ComputeWeightedRunPartialOfBlobAt), the value being call.values at the cell place or the carried pressure
+// (call.value_source), into work.run_partials at the run's rank; then one thread for each blob writes the tree sum of
+// its run partials (ComputeTotalOfBlobAt). The weighting is done here, so no array holds the weighted values.
+RunOnCallStatus ApplyWeightedBlobTotalsOnGpu(
+    const SolveGpuCall& call,
+    const EquationGpuWork& work,
+    std::uint32_t equation_count,
+    std::uint32_t blob_count
+);
 
 // One thread for each of `blob_count` blobs replaces call.blob_output[blob], the weighted total, by the mean of a
 // kSealed blob (ApplyMeanOfBlobAt); the failure is pass kPassBlobMeans.
@@ -202,7 +230,7 @@ RunOnCallStatus WriteBlobOffsetsOnGpu(const SolveGpuCall& call, std::uint32_t bl
 
 // The local bytes per thread that the stack paragraph of this file's header states, and that the GPU test pins: the
 // largest local memory any GPU function of this half may keep. Bytes.
-inline constexpr std::uint64_t kSolveStackBytes = 200;
+inline constexpr std::uint64_t kSolveStackBytes = 512;
 
 // Raises *largest_bytes to the most local memory per thread that any GPU function of this half keeps, as the compiler
 // sized it (cudaFuncGetAttributes, localSizeBytes), among all its GPU functions. Requires: largest_bytes is not null.

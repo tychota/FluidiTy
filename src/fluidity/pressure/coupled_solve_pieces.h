@@ -160,9 +160,13 @@ std::expected<void, PressureFailure> ComputeWasSolved(
 // Example: a sealed blob of two cells with filled volumes 1 and 3 m3 and values 4 and 8: the mean is 7 and the values
 //   become -3 and 1.
 // Requires: `values` is on the equations' processor, bound to the equations' grid version and block count, finite in
-//   every cell of a kSealed blob; `buffers` is the buffers that hold `equations`; the call uses blob_labels,
-//   first_partial_of_group, block_partials and group_totals of `buffers` as scratch, and on the GPU also the grouping
-//   arrays and one of the solve vectors 2 to 5 that is not `values`.
+//   every cell of a kSealed blob; `buffers` is the buffers that hold `equations`. The call changes no solve vector: a
+//   solver may call it on its search direction z (solve vector 2) and keep d (vector 3) and the others. As scratch it
+//   overwrites block_partials, group_totals, first_partial_of_group and, on the CPU, blob_labels; on the GPU it
+//   overwrites instead of blob_labels the arrays of the grouping of the equations by blob (equation_blob_destinations,
+//   equation_blob_order, connection_offsets and the order buffers), and holds no array of weighted values: each run
+//   partial sums filled_volume x value from `values` itself. connection_offsets is the connection list per equation
+//   of the GPU solve, so a solver that keeps that list there rebuilds it after a call.
 // Fails: kWrongStageOrder   `equations` is not the build its buffers hold
 //        kWrongGridVersion  `values` is bound to another grid version or block count
 //        kRunOnCallFailed   the equations and `values` are not on one processor that can run
@@ -185,8 +189,10 @@ std::expected<void, PressureFailure> ApplyZeroMeanToSealedBlobs(
 //   shift is mean of carried_pressure minus mean of `pressure`, added to every cell of the blob.
 // Example: a sealed blob of two cells with filled volumes 1 and 3 m3, pressures 10 and 20 Pa (mean 17.5) and carried
 //   pressures 100 and 100 Pa: the shift is +82.5 Pa and the pressures become 92.5 and 102.5 Pa.
-// Requires: as ApplyZeroMeanToSealedBlobs, for `pressure`, which is not the solve vector 6 of `buffers` (the call
-//   keeps the shift of each blob there); carried_pressure of the equations is finite (the build checks it).
+// Requires: as ApplyZeroMeanToSealedBlobs, for `pressure`, which is not the solve vector 6 of `buffers`; the call
+//   overwrites solve vector 6 with the shift of each blob (by blob) on either processor, changes no other solve
+//   vector, and overwrites the scratch of ApplyZeroMeanToSealedBlobs; carried_pressure of the equations is finite (the
+//   build checks it).
 // Fails: as ApplyZeroMeanToSealedBlobs, with `pressure` for `values`. On failure no pressure_offset is recorded.
 std::expected<void, PressureFailure>
 ApplyPressureOffset(const PressureEquations& equations, grid::CellValues<double>& pressure, PressureBuffers& buffers);

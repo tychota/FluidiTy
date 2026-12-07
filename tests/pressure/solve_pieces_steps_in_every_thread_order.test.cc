@@ -12,17 +12,20 @@
 //
 // The replay builds its own arrays and calls the shared steps that the CPU functions do not call for the gathers (the
 // CPU adds each connection to its two ends in one loop over the connections), so a gather that visits the pieces of a
-// cell in another order, drops a connection, or adds one twice gives other bits here. The totals over the blocks and
-// over the blobs between the launches are the CPU's own (ComputeBlockPartial, ComputeTotalOfBlocks and
-// ApplyGroupTotalsOfBlobs through the public pieces), so the replay checks the steps, and the GPU test checks the
-// launches. A GPU half that drops or wrongly indexes its own copy of a pointer does not show here; only the GPU test
-// checks that.
+// cell in another order, drops a connection, or adds one twice gives other bits here. The means of the sealed blobs are
+// replayed whole: the run partial of each blob in each cell block sums filled_volume x value straight from the input
+// (ComputeWeightedRunPartialOfBlobAt, no array of weighted values and no solve vector), and a tree sums a blob's
+// partials (ComputeTotalOfBlobAt), compared to the CPU's own layout (ApplyGroupTotalsOfBlobs through the public
+// pieces). The totals over the cell blocks between the launches are the CPU's own (ComputeBlockPartial and
+// ComputeTotalOfBlocks), so the replay checks the steps, and the GPU test checks the launches. A GPU half that drops or
+// wrongly indexes its own copy of a pointer does not show here; only the GPU test checks that.
 //
 // Which wrong GPU half each test rejects: a gather that adds the connections of a cell in descending face place gives
 // other bits in the cells with three or more connections of unequal terms; a thread that writes the other end of its
 // connection gives other bits in the reverse order; a failure that is the first to finish instead of the smallest key
 // gives another failure in the reverse order; a key that does not order by pass, then place, gives the failure of a
-// cell before that of a connection.
+// cell before that of a connection; a connection that fails in a gather and is written by both of its end cells has two
+// writers for one key.
 
 #include <gtest/gtest.h>
 
@@ -45,7 +48,6 @@
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/thread_replay.h"
-#include "fluidity/pressure/blob_group_totals.h"
 #include "fluidity/pressure/block_sums.h"
 #include "fluidity/pressure/block_sums_steps.h"
 #include "fluidity/pressure/coupled_solve_pieces.h"
@@ -158,14 +160,23 @@ using LaunchFailure = std::optional<PressureFailure>;
 
 // Runs the launch of `item_count` items whose items are `body(item)`, each giving an OfferedFailure, as the GPU half
 // does: every thread offers its item's key with a minimum, then a second run lets the item whose key is the smallest
-// write the failure. Returns the failure, or nothing when no item failed.
+// and that is the writer of its failure write it. Returns the failure, or nothing when no item failed. When
+// `writer_count` is not null it receives how many items wrote the failure: the GPU half has one writer for each key.
 template <typename Body>
-LaunchFailure ComputeFailureOfLaunch(std::size_t item_count, grid::ReplayLaunch launch, Body body) {
+LaunchFailure ComputeFailureOfLaunch(
+    std::size_t item_count,
+    grid::ReplayLaunch launch,
+    Body body,
+    std::size_t* writer_count = nullptr
+) {
   std::uint64_t first_key = kNoFailureKey;
   grid::ApplyEveryThreadOfLaunch(item_count, launch, [&](std::size_t item) {
     first_key = std::min(first_key, body(static_cast<std::uint32_t>(item)).failure_key);
     return true;
   });
+  if (writer_count != nullptr) {
+    *writer_count = 0;
+  }
   if (first_key == kNoFailureKey) {
     return std::nullopt;
   }
@@ -173,8 +184,11 @@ LaunchFailure ComputeFailureOfLaunch(std::size_t item_count, grid::ReplayLaunch 
   if (first_key != kInternalFaultFailureKey) {
     grid::ApplyEveryThreadOfLaunch(item_count, launch, [&](std::size_t item) {
       const OfferedFailure outcome = body(static_cast<std::uint32_t>(item));
-      if (outcome.failure_key == first_key) {
+      if (outcome.failure_key == first_key && outcome.is_failure_writer) {
         failure = outcome.failure;
+        if (writer_count != nullptr) {
+          ++*writer_count;
+        }
       }
       return true;
     });
@@ -774,35 +788,69 @@ struct ReplayedMeans {
   LaunchFailure failure;
 };
 
-// The weighted values of the equations through the replay, the totals of the blobs through the CPU's own layout
-// (ApplyGroupTotalsOfBlobs), and the means through the replay.
+// The means of the blobs through the replay: the failures of the values through CheckWeightedValueAt, one
+// partial for each run of a blob's equations in one cell block through ComputeWeightedRunPartialOfBlobAt (the
+// filled_volume x value of each equation read from the input, no array of weighted values), a tree over each blob's
+// runs through ComputeTotalOfBlobAt, and the means through ApplyMeanOfBlobAt. The equations are listed by blob with a
+// stable sort, as the grouping of the GPU half lists them.
 ReplayedMeans ComputeMeansOfSealedBlobsInReplay(
-    PressureBuffers& buffers,
     const EquationArrays& record,
     std::span<const PressureBlob> blobs,
     const std::vector<double>& values,
     ValueSource value_source,
     grid::ReplayLaunch launch
 ) {
-  PressureArrays& arrays = ToPressureArrays(buffers);
   const auto blob_count = static_cast<std::uint32_t>(blobs.size());
   ReplayedMeans result;
-  std::vector<double> weighted(record.equation_count, 0.0);
   result.failure = ComputeFailureOfLaunch(record.equation_count, launch, [&](std::uint32_t item) {
-    return ApplyWeightedValueAt(record, blobs.data(), values.data(), value_source, item, weighted.data());
+    return CheckWeightedValueAt(record, blobs.data(), values.data(), value_source, item);
   });
   if (result.failure.has_value()) {
     return result;
   }
-  const std::expected<void, PressureFailure> totals =
-      ApplyGroupTotalsOfBlobs(arrays, record.equation_count, blob_count, [&weighted](std::uint32_t equation) {
-        return weighted[equation];
-      });
-  EXPECT_TRUE(totals.has_value());
-  result.means = std::vector<double>(blob_count, 0.0);
-  for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
-    result.means[blob] = arrays.group_totals.data()[blob];
+  std::vector<std::uint32_t> order_by_blob(record.equation_count, 0);
+  for (std::uint32_t equation = 0; equation < record.equation_count; ++equation) {
+    order_by_blob[equation] = equation;
   }
+  std::ranges::stable_sort(order_by_blob, [&](std::uint32_t first, std::uint32_t second) {
+    return record.cell_equations[first].blob_index < record.cell_equations[second].blob_index;
+  });
+  // The rank of each run (the runs before its start position) and the first position of each blob.
+  std::vector<std::uint32_t> run_rank(record.equation_count + 1, 0);
+  std::vector<std::uint32_t> first_position_of_blob(blob_count + 1, record.equation_count);
+  for (std::uint32_t position = 0; position < record.equation_count; ++position) {
+    const bool is_run_start = ComputeIsBlobRunStartAt(record.cell_equations, order_by_blob.data(), position);
+    run_rank[position + 1] = run_rank[position] + (is_run_start ? 1U : 0U);
+  }
+  for (std::uint32_t position = record.equation_count; position > 0; --position) {
+    first_position_of_blob[record.cell_equations[order_by_blob[position - 1]].blob_index] = position - 1;
+  }
+  std::vector<double> run_partials(run_rank[record.equation_count], 0.0);
+  grid::ApplyEveryThreadOfLaunch(record.equation_count, launch, [&](std::size_t item) {
+    const auto position = static_cast<std::uint32_t>(item);
+    if (ComputeIsBlobRunStartAt(record.cell_equations, order_by_blob.data(), position)) {
+      run_partials[run_rank[position]] = ComputeWeightedRunPartialOfBlobAt(
+          record,
+          blobs.data(),
+          values.data(),
+          value_source,
+          order_by_blob.data(),
+          record.equation_count,
+          position
+      );
+    }
+    return true;
+  });
+  result.means = std::vector<double>(blob_count, 0.0);
+  grid::ApplyEveryThreadOfLaunch(blob_count, launch, [&](std::size_t item) {
+    const auto blob = static_cast<std::uint32_t>(item);
+    result.means[blob] = ComputeTotalOfBlobAt(
+        run_partials.data(),
+        run_rank[first_position_of_blob[blob]],
+        run_rank[first_position_of_blob[blob + 1]]
+    );
+    return true;
+  });
   result.failure = ComputeFailureOfLaunch(blob_count, launch, [&](std::uint32_t item) {
     return ApplyMeanOfBlobAt(blobs.data(), item, result.means.data());
   });
@@ -833,14 +881,8 @@ TEST(ApplyZeroMeanToSealedBlobs, ReplayedInEveryThreadOrder_GivesTheCpuBits) {
   CopyToCells(values, cpu->values);
   ASSERT_TRUE(ApplyZeroMeanToSealedBlobs(*built, cpu->values, *scene.held.buffers).has_value());
   for (const grid::ReplayLaunch launch : BuildLaunches()) {
-    const ReplayedMeans means = ComputeMeansOfSealedBlobsInReplay(
-        *scene.held.buffers,
-        record,
-        built->blobs,
-        values,
-        ValueSource::kGivenValues,
-        launch
-    );
+    const ReplayedMeans means =
+        ComputeMeansOfSealedBlobsInReplay(record, built->blobs, values, ValueSource::kGivenValues, launch);
     ASSERT_FALSE(means.failure.has_value()) << ToLaunchName(launch);
     std::vector<double> replay = values;
     grid::ApplyEveryThreadOfLaunch(record.equation_count, launch, [&](std::size_t item) {
@@ -881,23 +923,11 @@ TEST(ApplyPressureOffset, ReplayedInEveryThreadOrder_GivesTheCpuBits) {
     cpu_offsets.push_back(ToPressureArrays(*scene.held.buffers).blobs.data()[blob].pressure_offset);
   }
   for (const grid::ReplayLaunch launch : BuildLaunches()) {
-    const ReplayedMeans pressure_means = ComputeMeansOfSealedBlobsInReplay(
-        *scene.held.buffers,
-        record,
-        built->blobs,
-        values,
-        ValueSource::kGivenValues,
-        launch
-    );
+    const ReplayedMeans pressure_means =
+        ComputeMeansOfSealedBlobsInReplay(record, built->blobs, values, ValueSource::kGivenValues, launch);
     ASSERT_FALSE(pressure_means.failure.has_value()) << ToLaunchName(launch);
-    const ReplayedMeans carried_means = ComputeMeansOfSealedBlobsInReplay(
-        *scene.held.buffers,
-        record,
-        built->blobs,
-        values,
-        ValueSource::kCarriedPressure,
-        launch
-    );
+    const ReplayedMeans carried_means =
+        ComputeMeansOfSealedBlobsInReplay(record, built->blobs, values, ValueSource::kCarriedPressure, launch);
     ASSERT_FALSE(carried_means.failure.has_value()) << ToLaunchName(launch);
     std::vector<double> shifts = pressure_means.means;
     const LaunchFailure failure = ComputeFailureOfLaunch(blob_count, launch, [&](std::uint32_t item) {
@@ -948,15 +978,128 @@ TEST(ApplyZeroMeanToSealedBlobs, ASealedValueNotFinite_ReportsTheLowestCellInEve
   EXPECT_EQ(called.error().error, PressureError::kBadInput);
   EXPECT_EQ(called.error().cell_index.value, std::min(early_place, late_place));
   for (const grid::ReplayLaunch launch : BuildLaunches()) {
-    const ReplayedMeans means = ComputeMeansOfSealedBlobsInReplay(
-        *scene.held.buffers,
-        record,
-        built->blobs,
-        values,
-        ValueSource::kGivenValues,
-        launch
-    );
+    const ReplayedMeans means =
+        ComputeMeansOfSealedBlobsInReplay(record, built->blobs, values, ValueSource::kGivenValues, launch);
     CheckSameFailure(ToLaunchName(launch), called.error(), means.failure);
+  }
+}
+
+TEST(ApplyZeroMeanToSealedBlobs, ABlobOfTwoCellBlocks_ReplayedInEveryThreadOrder_GivesTheCpuBits) {
+  // A closed box of 8 x 4 x 4 cells of liquid is one sealed blob across two cell blocks, so its total is a tree over
+  // two run partials: a replay that adds the runs in another order, or drops one, gives other bits.
+  std::unique_ptr<BoxScene> box = BuildBoxScene({.x = 8, .y = 4, .z = 4});
+  ASSERT_NE(box, nullptr);
+  box->MakeAllLiquid();
+  box->OpenPieces();
+  const std::expected<PressureEquations, PressureFailure> built =
+      BuildPressureEquations(box->inputs(), *box->held.buffers);
+  ASSERT_TRUE(built.has_value());
+  ASSERT_EQ(box->block_count, 2U);
+  ASSERT_EQ(built->blobs.size(), 1U);
+  ASSERT_EQ(built->blobs[0].blob_class, BlobClass::kSealed);
+  const EquationArrays& record = *built->arrays;
+  const std::size_t cell_count = std::size_t{box->block_count} * grid::kCellPlacesPerBlock;
+  std::vector<double> values(cell_count, kSentinel);
+  for (std::uint32_t index = 0; index < record.equation_count; ++index) {
+    values[record.cell_equations[index].cell_index.value] = 1.0 / (3.0 + static_cast<double>(index % 11));
+  }
+  auto cpu = BuildHeldCellValues<double>(box->test_grid.grid, 0.0);
+  ASSERT_TRUE(cpu.has_value());
+  CopyToCells(values, cpu->values);
+  ASSERT_TRUE(ApplyZeroMeanToSealedBlobs(*built, cpu->values, *box->held.buffers).has_value());
+  for (const grid::ReplayLaunch launch : BuildLaunches()) {
+    const ReplayedMeans means =
+        ComputeMeansOfSealedBlobsInReplay(record, built->blobs, values, ValueSource::kGivenValues, launch);
+    ASSERT_FALSE(means.failure.has_value()) << ToLaunchName(launch);
+    std::vector<double> replay = values;
+    grid::ApplyEveryThreadOfLaunch(record.equation_count, launch, [&](std::size_t item) {
+      ApplyMeanRemovalAt(
+          record,
+          built->blobs.data(),
+          means.means.data(),
+          static_cast<std::uint32_t>(item),
+          replay.data()
+      );
+      return true;
+    });
+    EXPECT_EQ(ToWords(replay.data(), cell_count), ToWords(cpu->values.data(), cell_count)) << ToLaunchName(launch);
+  }
+}
+
+// The face place of the first connection that joins two equation cells, or kNoIndex.
+std::uint32_t FindFacePlaceOfInnerConnection(const EquationArrays& record) {
+  for (std::uint32_t index = 0; index < record.connection_count; ++index) {
+    const CellConnection& connection = record.connections[index];
+    if (connection.equation_low != kNoEquation && connection.equation_high != kNoEquation) {
+      return connection.face_piece_index.value;
+    }
+  }
+  return grid::kNoIndex;
+}
+
+TEST(SolvePieces, AConnectionFailingInAGather_IsWrittenByOneEndInEveryThreadOrder) {
+  // A velocity that is not finite at a connection between two equation cells fails the gather of both of its cells,
+  // which both hold its key. Only the low end's thread writes the failure, so each key has one writer, whichever order
+  // the threads run in.
+  const std::optional<SceneEquations> built = BuildMixedEquations();
+  ASSERT_TRUE(built.has_value());
+  const EquationArrays& record = *built->equations.arrays;
+  Patterns patterns = BuildPatterns(*built);
+  const std::uint32_t bad_place = FindFacePlaceOfInnerConnection(record);
+  ASSERT_NE(bad_place, grid::kNoIndex);
+  patterns.velocity[bad_place] = std::numeric_limits<double>::quiet_NaN();
+  const std::size_t cell_count = ComputeCellPlaceCount(built->scene->test_grid.grid);
+  for (const grid::ReplayLaunch launch : BuildLaunches()) {
+    std::vector<double> replay(cell_count, 0.0);
+    std::size_t flow_writers = 0;
+    const LaunchFailure flow_failure = ComputeFailureOfLaunch(
+        record.equation_count,
+        launch,
+        [&](std::uint32_t item) {
+          return ApplyFlowImbalanceAt(record, patterns.velocity.data(), item, replay.data());
+        },
+        &flow_writers
+    );
+    ASSERT_TRUE(flow_failure.has_value()) << ToLaunchName(launch);
+    EXPECT_EQ(flow_failure->face_piece_index.value, bad_place) << ToLaunchName(launch);
+    EXPECT_EQ(flow_writers, 1U) << ToLaunchName(launch);
+    std::size_t error_writers = 0;
+    const LaunchFailure error_failure = ComputeFailureOfLaunch(
+        record.equation_count,
+        launch,
+        [&](std::uint32_t item) {
+          return ApplyVolumeErrorAt(
+              record,
+              patterns.pressure.data(),
+              patterns.velocity.data(),
+              GivenTerms::kIncluded,
+              item,
+              replay.data()
+          );
+        },
+        &error_writers
+    );
+    ASSERT_TRUE(error_failure.has_value()) << ToLaunchName(launch);
+    EXPECT_EQ(error_failure->face_piece_index.value, bad_place) << ToLaunchName(launch);
+    EXPECT_EQ(error_writers, 1U) << ToLaunchName(launch);
+  }
+  // The same for a scale that is not finite, which fails the own weight of both cells.
+  Patterns scaled = BuildPatterns(*built);
+  scaled.scale[bad_place] = std::numeric_limits<double>::quiet_NaN();
+  for (const grid::ReplayLaunch launch : BuildLaunches()) {
+    std::vector<double> replay(cell_count, 0.0);
+    std::size_t weight_writers = 0;
+    const LaunchFailure weight_failure = ComputeFailureOfLaunch(
+        record.equation_count,
+        launch,
+        [&](std::uint32_t item) {
+          return ApplyOwnWeightAt(record, scaled.scale.data(), item, replay.data());
+        },
+        &weight_writers
+    );
+    ASSERT_TRUE(weight_failure.has_value()) << ToLaunchName(launch);
+    EXPECT_EQ(weight_failure->face_piece_index.value, bad_place) << ToLaunchName(launch);
+    EXPECT_EQ(weight_writers, 1U) << ToLaunchName(launch);
   }
 }
 

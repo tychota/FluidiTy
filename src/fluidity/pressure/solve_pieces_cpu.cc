@@ -224,7 +224,8 @@ std::expected<void, PressureFailure> ApplyVolumeErrors(
 
 // For this file only: the solve vectors that CheckFlowImbalance and the blob means use as scratch (the names of the
 // design: p 0, error 1, z 2, d 3, q 4, products 5, volume_error 6). Each holds one double per cell place.
-constexpr std::size_t kRightSideByEquationVector = 2;  // The right side of each equation, by equation index.
+// The right side of each equation, by equation index, on the CPU; on the GPU the rate of each cell, by cell place.
+constexpr std::size_t kRightSideByEquationVector = 2;
 constexpr std::size_t kRightSideSquareVector = 3;  // The square of the right side, by cell place.
 constexpr std::size_t kSquaredErrorVector = 4;  // The square of the volume error, by cell place.
 constexpr std::size_t kAbsoluteErrorVector = 5;  // The absolute volume error, by cell place.
@@ -1090,36 +1091,24 @@ ComputeNormOfRightSides(const PressureEquations& equations, PressureArrays& arra
 }
 
 #if defined(FLUIDITY_HAS_GPU)
-// For this file only: a solve vector among the scratch vectors 2 to 5 that is none of the two arrays given, which the
-// weighted values of the blob means use as room, one double for each equation.
-double* FindScratchVectorApartFrom(PressureArrays& arrays, const double* first_array, const double* second_array) {
-  for (std::size_t vector = kRightSideByEquationVector; vector < kVolumeErrorVector; ++vector) {
-    double* candidate = arrays.solve_vectors[vector].data();
-    if (candidate != first_array && candidate != second_array) {
-      return candidate;
-    }
-  }
-  return nullptr;
-}
-
 // For this file only: the means of the kSealed blobs on the GPU, left in `totals[blob]` (the other blobs' entries are
-// unspecified): the weighted value of each equation in `weighted` (ApplyWeightedValueAt), the equations listed by blob
-// with the launches of the equations' build (a stable grouping by blob, one partial for each run of a blob in one cell
-// block, a tree over a blob's partials, the layout of ApplyGroupTotalsOfBlobs), then the mean of each kSealed blob
-// (ApplyMeanOfBlobAt).
-// clang-tidy: the two arrays of doubles are the totals and the room for the weighted values, named for what they hold.
-// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// unspecified): the failures of the values first (CheckWeightedValueAt), then the equations listed by blob with
+// the launches of the equations' build (a stable grouping by blob, the run flags and their prefix sum), one partial for
+// each run of a blob in one cell block that sums filled_volume x value straight from `values_by_cell_place` or the
+// carried pressure, a tree over a blob's partials (the layout of ApplyGroupTotalsOfBlobs), then the mean of each
+// kSealed blob (ApplyMeanOfBlobAt). It writes no solve vector and holds no array of weighted values; it overwrites
+// connection_offsets, equation_blob_destinations, equation_blob_order, first_partial_of_group, block_partials and
+// the order buffers.
 std::expected<void, PressureFailure> ApplyMeansOfSealedBlobsOnGpu(
     const PressureEquations& equations,
     const double* values_by_cell_place,
     ValueSource value_source,
     PressureArrays& arrays,
-    double* totals,
-    double* weighted
+    double* totals
 ) {
   const EquationArrays& record = *equations.arrays;
   const auto blob_count = static_cast<std::uint32_t>(equations.blobs.size());
-  if (!arrays.order_buffers.has_value() || weighted == nullptr) {
+  if (!arrays.order_buffers.has_value()) {
     return BuildFailure(PressureError::kBadInput);
   }
   std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations);
@@ -1128,8 +1117,7 @@ std::expected<void, PressureFailure> ApplyMeansOfSealedBlobsOnGpu(
   }
   run->call.values = values_by_cell_place;
   run->call.value_source = value_source;
-  run->call.equation_output = weighted;
-  if (const std::expected<void, PressureFailure> weighed = ApplyStageOnGpu(*run, ApplyWeightedValuesOnGpu);
+  if (const std::expected<void, PressureFailure> weighed = ApplyStageOnGpu(*run, CheckWeightedValuesOnGpu);
       !weighed.has_value()) {
     return weighed;
   }
@@ -1141,7 +1129,7 @@ std::expected<void, PressureFailure> ApplyMeansOfSealedBlobsOnGpu(
         .blob_order = arrays.equation_blob_order.data(),
         .first_of_group = arrays.first_partial_of_group.data(),
         .blobs = arrays.blobs.data(),
-        .values = weighted,
+        .values = nullptr,
         .run_partials = arrays.block_partials.data(),
         .totals = totals,
     };
@@ -1175,7 +1163,7 @@ std::expected<void, PressureFailure> ApplyMeansOfSealedBlobsOnGpu(
       return BuildBufferFailure(summed.error(), 0);
     }
     if (const std::expected<void, PressureFailure> totalled =
-            CheckLaunch(ApplyBlobTotalsOnGpu(work, record.equation_count, blob_count));
+            CheckLaunch(ApplyWeightedBlobTotalsOnGpu(run->call, work, record.equation_count, blob_count));
         !totalled.has_value()) {
       return totalled;
     }
@@ -1185,7 +1173,6 @@ std::expected<void, PressureFailure> ApplyMeansOfSealedBlobsOnGpu(
     return ApplyMeansOfBlobsOnGpu(call, blob_count, state);
   });
 }
-// NOLINTEND(bugprone-easily-swappable-parameters)
 
 // For this file only: ApplyZeroMeanToSealedBlobs on the GPU: the means of the kSealed blobs in group_totals, then each
 // kSealed equation's value less its blob's mean.
@@ -1194,14 +1181,12 @@ std::expected<void, PressureFailure> ApplyZeroMeanToSealedBlobsOnGpuArrays(
     grid::CellValues<double>& values,
     PressureArrays& arrays
 ) {
-  double* weighted = FindScratchVectorApartFrom(arrays, values.data(), nullptr);
   if (const std::expected<void, PressureFailure> means = ApplyMeansOfSealedBlobsOnGpu(
           equations,
           values.data(),
           ValueSource::kGivenValues,
           arrays,
-          arrays.group_totals.data(),
-          weighted
+          arrays.group_totals.data()
       );
       !means.has_value()) {
     return means;
@@ -1221,10 +1206,9 @@ std::expected<void, PressureFailure> ApplyPressureOffsetOnGpuArrays(
     PressureArrays& arrays
 ) {
   double* shifts = arrays.solve_vectors[kVolumeErrorVector].data();
-  double* weighted = FindScratchVectorApartFrom(arrays, pressure.data(), nullptr);
   const auto blob_count = static_cast<std::uint32_t>(equations.blobs.size());
   if (const std::expected<void, PressureFailure> pressure_means =
-          ApplyMeansOfSealedBlobsOnGpu(equations, pressure.data(), ValueSource::kGivenValues, arrays, shifts, weighted);
+          ApplyMeansOfSealedBlobsOnGpu(equations, pressure.data(), ValueSource::kGivenValues, arrays, shifts);
       !pressure_means.has_value()) {
     return pressure_means;
   }
@@ -1233,8 +1217,7 @@ std::expected<void, PressureFailure> ApplyPressureOffsetOnGpuArrays(
           pressure.data(),
           ValueSource::kCarriedPressure,
           arrays,
-          arrays.group_totals.data(),
-          weighted
+          arrays.group_totals.data()
       );
       !carried_means.has_value()) {
     return carried_means;

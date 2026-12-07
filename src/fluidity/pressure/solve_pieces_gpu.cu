@@ -6,14 +6,16 @@
 // of its connection, equation cell, blob or cell block. A thread for each equation cell gathers the terms of its
 // connections in ascending face place, so no thread writes the other end of a connection. Between threads there are
 // integer atomics only: the minimum of the failure key in the status record and the minimum of the worst cell place;
-// plain stores of the flag that a cell is above its limit, which every storing thread sets to the same 1. A launch
-// never reads what it writes. The default stream runs the launches in order, so every launch reads what the launches
+// plain stores of the flag that a cell is above its limit, which every storing thread sets to the same 1. No thread
+// reads an entry that another thread of the launch writes: a thread that replaces a value reads and writes its own
+// entry only. The default stream runs the launches in order, so every launch reads what the launches
 // before it wrote. Launches, the wait and statuses go through base/gpu_launch.cuh.
 //
 // Failures: every item loop calls ReportOffer with the item's outcome. With write_key = kNoFailureKey it offers the
-// item's key with an integer minimum; with a key set it copies the failure of the item whose key it is. Several items
-// can hold one key (the two cells of a connection that fails offer the key of the connection), and each of them
-// computes the same failure, so the copies agree.
+// item's key with an integer minimum; with a key set it copies the failure of the item whose key it is and that is its
+// writer (OfferedFailure::is_failure_writer). Two items can hold one key (the two end cells of a connection that fails
+// in a gather both offer the key of the connection), and only the cell of the low end writes, so each key has one
+// writer.
 //
 // Rounding: every value is summed in the order of the steps, the CPU's code compiled for the GPU with --fmad=false (no
 // fused multiply-add), as the CPU builds forbid contraction, so the values are the CPU's to the bit unless a value is
@@ -33,6 +35,7 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/pressure/block_sums_steps.h"
 #include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_equations_gpu.h"
 #include "fluidity/pressure/pressure_equations_steps.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_status_record.h"
@@ -43,14 +46,14 @@ namespace fluidity::pressure {
 namespace {
 
 // Reports the outcome of one item: nothing for a success; for a failure, offers its key with an integer atomic minimum
-// (write_key is kNoFailureKey), or copies its failure when its key is the one to write.
+// (write_key is kNoFailureKey), or copies its failure when its key is the one to write and it is the writer of its key.
 __device__ void ReportOffer(SolveGpuState* state, std::uint64_t write_key, const OfferedFailure& outcome) {
   if (outcome.failure_key == kNoFailureKey) {
     return;
   }
   if (write_key == kNoFailureKey) {
     atomicMin(ToAtomicUint64(&state->status.failure_key), outcome.failure_key);
-  } else if (outcome.failure_key == write_key) {
+  } else if (outcome.failure_key == write_key && outcome.is_failure_writer) {
     state->failure = outcome.failure;
   }
 }
@@ -252,20 +255,51 @@ __global__ void WriteRightSideSquares(const SolveGpuCall call, SolveGpuState* st
   }
 }
 
-__global__ void WriteWeightedValues(const SolveGpuCall call, SolveGpuState* state) {
+// One thread for each equation offers the failure of its weighted value (a value that is not finite in a kSealed blob).
+// It writes no value: the weighted values are summed straight from the input by WriteWeightedRunPartials.
+__global__ void CheckWeightedValues(const SolveGpuCall call, SolveGpuState* state) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < call.arrays.equation_count; item += stride.item_step) {
     ReportOffer(
         state,
         call.write_key,
-        ApplyWeightedValueAt(
-            call.arrays,
-            call.blobs,
-            call.values,
-            call.value_source,
-            static_cast<std::uint32_t>(item),
-            call.equation_output
-        )
+        CheckWeightedValueAt(call.arrays, call.blobs, call.values, call.value_source, static_cast<std::uint32_t>(item))
+    );
+  }
+}
+
+// One thread for each position of the equations listed by blob (work.blob_order). The thread of the first position of
+// a run writes the run's partial of filled_volume x value, read from call.values or the carried pressure, at the run's
+// rank (work.run_index, the prefix sum of the run flags). The flags were turned into prefix sums, so the start test
+// is made again, as pressure_equations_gpu.cu does for the filled volumes.
+__global__ void
+WriteWeightedRunPartials(const SolveGpuCall call, const EquationGpuWork work, std::uint32_t equation_count) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < equation_count; item += stride.item_step) {
+    const auto position = static_cast<std::uint32_t>(item);
+    if (ComputeIsBlobRunStartAt(call.arrays.cell_equations, work.blob_order, position)) {
+      work.run_partials[work.run_index[position]] = ComputeWeightedRunPartialOfBlobAt(
+          call.arrays,
+          call.blobs,
+          call.values,
+          call.value_source,
+          work.blob_order,
+          equation_count,
+          position
+      );
+    }
+  }
+}
+
+// One thread for each blob writes its total, math::TreeSum over its run partials in ascending cell block, to
+// work.totals[blob]. The same tree as the equations' build (ComputeTotalOfBlobAt).
+__global__ void WriteWeightedBlobTotals(const EquationGpuWork work, std::uint32_t blob_count) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < blob_count; item += stride.item_step) {
+    work.totals[item] = ComputeTotalOfBlobAt(
+        work.run_partials,
+        work.run_index[work.first_of_group[item]],
+        work.run_index[work.first_of_group[item + 1]]
     );
   }
 }
@@ -481,16 +515,38 @@ RunOnCallStatus ApplyRightSideSquaresOnGpu(const SolveGpuCall& call, SolveGpuSta
   );
 }
 
-RunOnCallStatus ApplyWeightedValuesOnGpu(const SolveGpuCall& call, SolveGpuState* state) {
+RunOnCallStatus CheckWeightedValuesOnGpu(const SolveGpuCall& call, SolveGpuState* state) {
   if (call.arrays.equation_count == 0) {
     return RunOnCallStatus::kDone;
   }
   return ApplyGpuFunctionAndWaitOnFailure(
-      WriteWeightedValues,
+      CheckWeightedValues,
       ComputeLaunchSize(call.arrays.equation_count),
       call,
       state
   );
+}
+
+RunOnCallStatus ApplyWeightedBlobTotalsOnGpu(
+    const SolveGpuCall& call,
+    const EquationGpuWork& work,
+    std::uint32_t equation_count,
+    std::uint32_t blob_count
+) {
+  if (equation_count == 0 || blob_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  if (const RunOnCallStatus partials = ApplyGpuFunctionAndWaitOnFailure(
+          WriteWeightedRunPartials,
+          ComputeLaunchSize(equation_count),
+          call,
+          work,
+          equation_count
+      );
+      partials != RunOnCallStatus::kDone) {
+    return partials;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(WriteWeightedBlobTotals, ComputeLaunchSize(blob_count), work, blob_count);
 }
 
 RunOnCallStatus ApplyMeansOfBlobsOnGpu(const SolveGpuCall& call, std::uint32_t blob_count, SolveGpuState* state) {
@@ -529,19 +585,33 @@ RunOnCallStatus WriteBlobOffsetsOnGpu(const SolveGpuCall& call, std::uint32_t bl
 }
 
 RunOnCallStatus ReadSolveStackOnGpu(std::uint64_t* largest_bytes) {
-  const std::array<cudaError_t, 24> errors = {
-      ApplyLargerStack(ResetGpuState, largest_bytes),       ApplyLargerStack(ResetGpuStatus, largest_bytes),
-      ApplyLargerStack(FillDoubles, largest_bytes),         ApplyLargerStack(FillBytes, largest_bytes),
-      ApplyLargerStack(WriteFaceInertias, largest_bytes),   ApplyLargerStack(WritePushes, largest_bytes),
-      ApplyLargerStack(ChangeVelocities, largest_bytes),    ApplyLargerStack(WriteFlowImbalances, largest_bytes),
-      ApplyLargerStack(WriteVolumeErrors, largest_bytes),   ApplyLargerStack(WriteOwnWeights, largest_bytes),
-      ApplyLargerStack(WriteStartPressures, largest_bytes), ApplyLargerStack(MarkSolvedConnections, largest_bytes),
-      ApplyLargerStack(MarkSolvedEquations, largest_bytes), ApplyLargerStack(WriteErrorTerms, largest_bytes),
-      ApplyLargerStack(WriteBlockPartials, largest_bytes),  ApplyLargerStack(WriteBlockLargests, largest_bytes),
-      ApplyLargerStack(LowerWorstCell, largest_bytes),      ApplyLargerStack(WriteRightSideSquares, largest_bytes),
-      ApplyLargerStack(WriteWeightedValues, largest_bytes), ApplyLargerStack(WriteMeansOfBlobs, largest_bytes),
-      ApplyLargerStack(RemoveMeans, largest_bytes),         ApplyLargerStack(WriteOffsetsOfBlobs, largest_bytes),
-      ApplyLargerStack(AddOffsets, largest_bytes),          ApplyLargerStack(WriteBlobOffsets, largest_bytes),
+  const std::array<cudaError_t, 26> errors = {
+      ApplyLargerStack(ResetGpuState, largest_bytes),
+      ApplyLargerStack(ResetGpuStatus, largest_bytes),
+      ApplyLargerStack(FillDoubles, largest_bytes),
+      ApplyLargerStack(FillBytes, largest_bytes),
+      ApplyLargerStack(WriteFaceInertias, largest_bytes),
+      ApplyLargerStack(WritePushes, largest_bytes),
+      ApplyLargerStack(ChangeVelocities, largest_bytes),
+      ApplyLargerStack(WriteFlowImbalances, largest_bytes),
+      ApplyLargerStack(WriteVolumeErrors, largest_bytes),
+      ApplyLargerStack(WriteOwnWeights, largest_bytes),
+      ApplyLargerStack(WriteStartPressures, largest_bytes),
+      ApplyLargerStack(MarkSolvedConnections, largest_bytes),
+      ApplyLargerStack(MarkSolvedEquations, largest_bytes),
+      ApplyLargerStack(WriteErrorTerms, largest_bytes),
+      ApplyLargerStack(WriteBlockPartials, largest_bytes),
+      ApplyLargerStack(WriteBlockLargests, largest_bytes),
+      ApplyLargerStack(LowerWorstCell, largest_bytes),
+      ApplyLargerStack(WriteRightSideSquares, largest_bytes),
+      ApplyLargerStack(CheckWeightedValues, largest_bytes),
+      ApplyLargerStack(WriteWeightedRunPartials, largest_bytes),
+      ApplyLargerStack(WriteWeightedBlobTotals, largest_bytes),
+      ApplyLargerStack(WriteMeansOfBlobs, largest_bytes),
+      ApplyLargerStack(RemoveMeans, largest_bytes),
+      ApplyLargerStack(WriteOffsetsOfBlobs, largest_bytes),
+      ApplyLargerStack(AddOffsets, largest_bytes),
+      ApplyLargerStack(WriteBlobOffsets, largest_bytes),
   };
   for (const cudaError_t error : errors) {
     if (error != cudaSuccess) {

@@ -2,21 +2,26 @@
 //
 // Runs every piece of the pressure solve of Tasks 38 and 39 (face inertia, pressure push, the velocity after the
 // pressure, flow imbalance, volume error, own weight, start pressure, was-solved marks, the stop rule, the zero mean of
-// the sealed blobs and the pressure offset) on the GPU for the mixed-size scene, the sealed two-cell fixture and the
-// three bodies of the blob scenes, and compares each call with the CPU's on the same scene. The scenes are built on
-// the CPU and copied to a GPU grid (pressure/testing/gpu_equation_mirror.h); the equations are built on each
-// processor, and every piece gets the same pattern of pressures, velocities and scales. The GPU runs the same steps as
-// the CPU with contraction off, each cell gathers its connections in ascending face place, and every total goes through
-// the blocks and the tree, so the two are the same bytes unless a value is NaN or comes from a transcendental
-// function: no piece here calls one except the square root of the report's norm, which IEEE 754 rounds exactly, so
-// every comparison is bit for bit. A scene in which nothing is built or every result is 0 would match any GPU half that
-// writes nothing, so every scene must hold equations and connections and a push, a volume error and a blob offset that
-// are not 0. The results of every GPU run go to WriteResultDigest, so a repeat run shows that the GPU wrote the same
-// bytes twice. A failing piece must give the CPU's failure, whichever thread finds its item last, and an array on the
-// CPU beside equations on the GPU is kRunOnCallFailed.
+// the sealed blobs and the pressure offset) on the GPU for the mixed-size scene, the two-cell fixtures (fixture 1 as
+// built, whose outlet carries a surface tension term, and fixture 2 closed at its outlet so that it is a sealed blob),
+// the three bodies of the blob scenes and a closed box of two cell blocks whose one sealed blob has two run partials,
+// and compares each call with the CPU's on the same scene. The scenes are built on the CPU and copied to a GPU grid
+// (pressure/testing/gpu_equation_mirror.h); the equations are built on each processor, and every piece gets the same
+// pattern of pressures, velocities and scales. The GPU runs the same steps as the CPU with contraction off, each cell
+// gathers its connections in ascending face place, and every total goes through the blocks and the tree, so the two are
+// the same bytes unless a value is NaN or comes from a transcendental function: no piece here calls one except the
+// square root of the report's norm, which IEEE 754 rounds exactly, so every comparison is bit for bit. A scene in which
+// nothing is built or every result is 0 would match any GPU half that writes nothing, so every scene must hold
+// equations and connections and a push, a volume error and a blob offset that are not 0, and some scene must count a
+// surface tension term, or the right-side norm of the stop rule never runs. The results of every GPU run go to
+// WriteResultDigest, so a repeat run shows that the GPU wrote the same bytes twice. A failing piece must give the CPU's
+// failure, whichever thread finds its item last, and an array on the CPU beside equations on the GPU is
+// kRunOnCallFailed. The means of the sealed blobs must leave every solve vector of the buffers as it was, so that a
+// solver keeps its search direction across them.
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -159,7 +164,12 @@ void ApplyPatternsToScene(EquationScene& scene) {
   }
 }
 
-// The cases that build on the CPU: the mixed-size scene, the sealed two-cell fixture, and the three bodies.
+constexpr std::size_t kCaseCount = 5;
+constexpr std::array<std::size_t, 3> kSealedCaseIndexes = {1, 3, 4};
+
+// The cases that build on the CPU, in this order: the mixed-size scene, the sealed two-cell fixture, the open two-cell
+// fixture, the three bodies and the closed box of two cell blocks (kCaseCount of them; the sealed blobs are in the
+// cases of kSealedCaseIndexes).
 CaseSet BuildCases() {
   CaseSet set;
   auto mixed = BuildMixedSizeScene(RunOn::kCpu, {.x = 4, .y = 4, .z = 4}, 0.0);
@@ -205,6 +215,25 @@ CaseSet BuildCases() {
         BuildTwoLevelGrid(RunOn::kGpu, {.x = 0.0, .y = 0.0, .z = 0.0}, 0.5, {.x = 2, .y = 1, .z = 1}, split_box)
     );
   }
+  std::expected<TwoCellFixture, PressureFailure> open_fixture = BuildTwoCellFixture(1);
+  EXPECT_TRUE(open_fixture.has_value());
+  if (open_fixture.has_value()) {
+    // As built: the outlet is open to the air and carries the surface tension term of 1 Pa, so the stop rule's
+    // right-side norm runs.
+    set.fixtures.push_back(std::move(*open_fixture));
+    const EquationScene& scene = *set.fixtures.back().scene;
+    const contact::DomainBox split_box = {
+        .low_corner = {.x = 1.0, .y = 0.0, .z = 0.0},
+        .high_corner = {.x = 2.0, .y = 1.0, .z = 1.0},
+    };
+    ApplyCaseToSet(
+        set,
+        "open two-cell fixture",
+        scene.inputs(),
+        scene.held.buffers.get(),
+        BuildTwoLevelGrid(RunOn::kGpu, {.x = 0.0, .y = 0.0, .z = 0.0}, 0.5, {.x = 2, .y = 1, .z = 1}, split_box)
+    );
+  }
   ThreeBodies bodies = BuildThreeBodies();
   EXPECT_NE(bodies.scene, nullptr);
   if (bodies.scene != nullptr) {
@@ -219,6 +248,27 @@ CaseSet BuildCases() {
         scene.inputs(),
         scene.held.buffers.get(),
         BuildBoxGrid(RunOn::kGpu, {.x = 0.0, .y = 0.0, .z = 0.0}, kBoxCellWidth, {.x = 4, .y = 4, .z = 4})
+    );
+  }
+  // A closed box of 8 x 4 x 4 cells of liquid: one sealed blob across two cell blocks, so each blob total is a tree
+  // over two run partials, one for each block.
+  std::unique_ptr<BoxScene> long_box = BuildBoxScene({.x = 8, .y = 4, .z = 4});
+  EXPECT_NE(long_box, nullptr);
+  if (long_box != nullptr) {
+    long_box->MakeAllLiquid();
+    long_box->OpenPieces();
+    for (std::uint32_t place = 0; place < long_box->CellPlaceCount(); ++place) {
+      long_box->arrays.carried_pressure.data()[place] = 50.0 + (0.25 * static_cast<double>(place % 13));
+    }
+    set.box_scenes.push_back(std::move(long_box));
+    const BoxScene& scene = *set.box_scenes.back();
+    EXPECT_EQ(scene.block_count, 2U);
+    ApplyCaseToSet(
+        set,
+        "closed box of two cell blocks",
+        scene.inputs(),
+        scene.held.buffers.get(),
+        BuildBoxGrid(RunOn::kGpu, {.x = 0.0, .y = 0.0, .z = 0.0}, kBoxCellWidth, {.x = 8, .y = 4, .z = 4})
     );
   }
   return set;
@@ -381,6 +431,16 @@ void ApplyPiece(
   read();
 }
 
+// The values of the blob pieces: a different value in every equation cell, kSentinel elsewhere.
+std::vector<double> BuildBlobValues(const Case& scene_case, std::size_t cell_count) {
+  std::vector<double> blob_values(cell_count, kSentinel);
+  const EquationArrays& record = *scene_case.cpu_equations.arrays;
+  for (std::uint32_t index = 0; index < record.equation_count; ++index) {
+    blob_values[record.cell_equations[index].cell_index.value] = 10.0 + (3.0 * static_cast<double>(index % 5));
+  }
+  return blob_values;
+}
+
 // Runs every piece on `side` for the case's patterns: the results of the pieces that succeed, and the failures of the
 // pieces given a bad value.
 PieceFields ComputePiecesOnSide(Side& side, const Case& scene_case) {
@@ -466,11 +526,7 @@ PieceFields ComputePiecesOnSide(Side& side, const Case& scene_case) {
   );
 
   // The sealed blobs: the zero mean and the pressure offset of a different value in every cell.
-  std::vector<double> blob_values(cell_count, kSentinel);
-  const EquationArrays& record = *scene_case.cpu_equations.arrays;
-  for (std::uint32_t index = 0; index < record.equation_count; ++index) {
-    blob_values[record.cell_equations[index].cell_index.value] = 10.0 + (3.0 * static_cast<double>(index % 5));
-  }
+  const std::vector<double> blob_values = BuildBlobValues(scene_case, cell_count);
   grid::CellValues<double>& zero_mean = side.MakeCells(blob_values);
   ApplyPiece(results, "zero mean", ApplyZeroMeanToSealedBlobs(side.equations, zero_mean, *side.buffers), [&] {
     ApplyWords(results, "zero mean", side.Read(zero_mean, cell_count));
@@ -540,8 +596,11 @@ bool ComputeIsAnyNonZero(const PieceFields& results, const std::string& name) {
 
 TEST(SolvePieces, OnGpu_MatchesCpu) {
   const CaseSet set = BuildCases();
-  ASSERT_EQ(set.cases.size(), 3U);
+  ASSERT_EQ(set.cases.size(), kCaseCount);
+  bool is_any_surface_tension_term = false;
   for (const Case& scene_case : set.cases) {
+    is_any_surface_tension_term =
+        is_any_surface_tension_term || scene_case.cpu_equations.arrays->surface_tension_term_count > 0;
     ASSERT_GT(scene_case.cpu_equations.equation_count, 0U) << scene_case.name;
     ASSERT_GT(scene_case.cpu_equations.connection_count, 0U) << scene_case.name;
     Side cpu_side = BuildCpuSide(scene_case);
@@ -555,16 +614,82 @@ TEST(SolvePieces, OnGpu_MatchesCpu) {
     const std::vector<std::uint64_t> words = ToDigestWords(gpu);
     WriteResultDigest("The solve pieces on the GPU, " + scene_case.name, std::span<const std::uint64_t>(words));
   }
+  // Without a term, the right-side norm of the stop rule (its launch and pointers) is never run on the GPU.
+  EXPECT_TRUE(is_any_surface_tension_term);
 }
 
 TEST(SolvePieces, SealedBlobs_GiveANonZeroOffsetOnTheGpu) {
   CaseSet set = BuildCases();
-  ASSERT_EQ(set.cases.size(), 3U);
-  for (const std::size_t index : {std::size_t{1}, std::size_t{2}}) {
+  ASSERT_EQ(set.cases.size(), kCaseCount);
+  for (const std::size_t index : kSealedCaseIndexes) {
     const Case& scene_case = set.cases[index];
     Side gpu_side = BuildGpuSide(scene_case);
     const PieceFields gpu = ComputePiecesOnSide(gpu_side, scene_case);
     EXPECT_TRUE(ComputeIsAnyNonZero(gpu, "blob offsets")) << scene_case.name;
+  }
+}
+
+// One pattern for each solve vector of the buffers, different in every vector and every place.
+// clang-tidy: the vector number and the count of places are two sizes, named for what they are.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+std::vector<double> BuildSolveVectorPattern(std::size_t vector, std::size_t count) {
+  std::vector<double> pattern(count, 0.0);
+  for (std::size_t place = 0; place < count; ++place) {
+    pattern[place] = (1000.0 * static_cast<double>(vector + 1)) + (0.5 * static_cast<double>(place));
+  }
+  return pattern;
+}
+
+void ApplySolveVectorPatterns(const Side& side, std::size_t cell_count) {
+  PressureArrays& arrays = ToPressureArrays(*side.buffers);
+  for (std::size_t vector = 0; vector < kSolveVectorCount; ++vector) {
+    const std::vector<double> pattern = BuildSolveVectorPattern(vector, cell_count);
+    EXPECT_TRUE(WriteBuffer<double>(std::span<const double>(pattern), arrays.solve_vectors[vector]).has_value());
+  }
+}
+
+// Whether solve vector `vector` of the side still holds its pattern, bit for bit, in its first `cell_count` places.
+bool ComputeIsSolveVectorPattern(const Side& side, std::size_t vector, std::size_t cell_count) {
+  const PressureArrays& arrays = ToPressureArrays(*side.buffers);
+  std::vector<double> held(cell_count, 0.0);
+  EXPECT_TRUE(ReadBuffer<double>(arrays.solve_vectors[vector], 0, std::span<double>(held)).has_value());
+  const std::vector<double> pattern = BuildSolveVectorPattern(vector, cell_count);
+  for (std::size_t place = 0; place < cell_count; ++place) {
+    if (std::bit_cast<std::uint64_t>(held[place]) != std::bit_cast<std::uint64_t>(pattern[place])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+TEST(SolvePieces, MeansOfSealedBlobs_LeaveTheSolveVectorsAlone) {
+  // The zero mean is applied to a search direction while the other solve vectors hold the solver's state (design step
+  // 19: z is vector 2 and d, vector 3, must survive), so on either processor the zero mean touches no solve vector and
+  // the offset only vector 6, which holds its shifts. A GPU half that borrows a solve vector as room for the weighted
+  // values of the means changes one of vectors 2 to 5.
+  CaseSet set = BuildCases();
+  ASSERT_EQ(set.cases.size(), kCaseCount);
+  for (const std::size_t index : kSealedCaseIndexes) {
+    const Case& scene_case = set.cases[index];
+    Side cpu_side = BuildCpuSide(scene_case);
+    Side gpu_side = BuildGpuSide(scene_case);
+    for (Side* side : {&cpu_side, &gpu_side}) {
+      const std::string where = scene_case.name + (side->mirror == nullptr ? " on the CPU" : " on the GPU");
+      const std::size_t cell_count = ComputeCellPlaceCount(*side->staggered_grid);
+      const std::vector<double> blob_values = BuildBlobValues(scene_case, cell_count);
+      ApplySolveVectorPatterns(*side, cell_count);
+      grid::CellValues<double>& zero_mean = side->MakeCells(blob_values);
+      ASSERT_TRUE(ApplyZeroMeanToSealedBlobs(side->equations, zero_mean, *side->buffers).has_value()) << where;
+      for (std::size_t vector = 0; vector < kSolveVectorCount; ++vector) {
+        EXPECT_TRUE(ComputeIsSolveVectorPattern(*side, vector, cell_count))
+            << where << ": zero mean, vector " << vector;
+      }
+      grid::CellValues<double>& offset_pressure = side->MakeCells(blob_values);
+      ASSERT_TRUE(ApplyPressureOffset(side->equations, offset_pressure, *side->buffers).has_value()) << where;
+      for (std::size_t vector = 0; vector + 1 < kSolveVectorCount; ++vector) {
+        EXPECT_TRUE(ComputeIsSolveVectorPattern(*side, vector, cell_count)) << where << ": offset, vector " << vector;
+      }
+    }
   }
 }
 
@@ -585,9 +710,9 @@ TEST(SolvePieces, OnGpuFailure_ReportsTheCpuFailure) {
   ASSERT_FALSE(set.cases.empty());
   for (Case& scene_case : set.cases) {
     const EquationArrays& record = *scene_case.cpu_equations.arrays;
-    ASSERT_GT(record.connection_count, 2U) << scene_case.name;
-    // Two velocities that are not finite at connections: the lowest face place fails first, whichever thread finds its
-    // item last.
+    ASSERT_GT(record.connection_count, 0U) << scene_case.name;
+    // Two velocities that are not finite at connections (one connection takes the infinity alone, as in the sealed
+    // fixture): the lowest face place fails first, whichever thread finds its item last.
     const std::size_t early_place = record.connections[0].face_piece_index.value;
     const std::size_t late_place = record.connections[record.connection_count - 1].face_piece_index.value;
     scene_case.patterned_velocity[late_place] = std::numeric_limits<double>::quiet_NaN();

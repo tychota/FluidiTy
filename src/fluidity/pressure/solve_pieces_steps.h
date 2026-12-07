@@ -2,8 +2,8 @@
 // volume error of one connection or one cell.
 //
 // Purpose: give each connection and each equation cell of the solve pieces (pressure/flow_imbalance.h and
-//   pressure/coupled_solve_pieces.h) one function, so the CPU loops and the later GPU half write the same numbers and
-//   find the same first failure.
+//   pressure/coupled_solve_pieces.h) one function, so the CPU loops and the GPU half (pressure/solve_pieces_gpu.cu)
+//   write the same numbers and find the same first failure.
 //
 // Idea: the equations hold, for each connection, how much its velocity and flow change per pascal. A piece asks one
 //   question of every connection: what push do these pressures give the liquid of the face piece (a push is a change
@@ -23,18 +23,32 @@
 //   given terms    the part of an input that does not depend on the unknown pressure and velocity: the reference
 //                  pressures, the pressure jumps, the solid volume rates, the added volume rate and the carried
 //                  pressure. GivenTerms::kLeftOut drops them, for a search direction.
-// Owns:    GivenTerms, kPassSolveFacePieces, kPassSolveCells, ComputeSolveFacePieceFailureKey,
-//          ComputeSolveCellFailureKey, PieceValue, ComputePressureAtEnd, ComputeFaceInertiaOfConnection,
+// Owns:    GivenTerms, kPassSolveFacePieces, kPassSolveCells, kPassCheckCells, kPassBlobMeans,
+//          ComputeSolveFacePieceFailureKey, ComputeSolveCellFailureKey, ComputeCheckCellFailureKey,
+//          ComputeBlobMeanFailureKey, PieceValue, ComputePressureAtEnd, ComputeFaceInertiaOfConnection,
 //          ComputePushOfConnection, ComputeVelocityChangeOfConnection, ComputeOpenFlowOfConnection,
 //          ComputeFlowChangeOfConnection, ApplyFlowToEnds, ComputeOwnWeightTermOfConnection, ApplyTermToEnds,
-//          ComputeVolumeErrorOfEquation, ComputeCheckedSum, kPassCheckCells, ComputeCheckCellFailureKey,
-//          ComputeVolumeErrorRate, ComputeIsAboveVolumeErrorLimit
+//          ComputeVolumeErrorOfEquation, ComputeAbsoluteVolumeError, ComputeVolumeErrorRate,
+//          ComputeIsAboveVolumeErrorLimit, ComputeCheckedSum, ValueSource, EquationValue,
+//          ComputeEquationValueFailureKey, ToEquationValueFailure, ComputeFlowOfEquation,
+//          ComputeCheckedFlowImbalanceOfEquation, ComputeVolumeErrorOfEquationAt, ComputeOwnWeightOfEquation,
+//          ComputeVelocityAfterPressureOfConnection, CellErrorTerms, ComputeErrorTermsOfEquation,
+//          ComputeRightSideSquareOfEquation, ComputeLargestOfBlock, ComputeWeightedValueOfEquation,
+//          ComputeMeanOfBlob, ComputeOffsetOfBlob, OfferedFailure, ToConnectionOffer, ToEquationOffer,
+//          ApplyFaceInertiaAt, ApplyPushAt, ApplyPressureAt, ApplyFlowImbalanceAt, ApplyVolumeErrorAt,
+//          ApplyOwnWeightAt, ApplyStartPressureAt, ApplyWasSolvedOfConnectionAt, ApplyWasSolvedOfEquationAt,
+//          ErrorTermArrays, ApplyErrorTermsAt, ApplyRightSideSquareAt, ComputeWorstCandidateAt,
+//          CheckWeightedValueAt, ComputeWeightedRunPartialOfBlobAt, ApplyMeanOfBlobAt, ApplyMeanRemovalAt,
+//          ApplyOffsetOfBlobAt, ApplyOffsetAt, WriteOffsetOfBlobAt
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), CellEquation,
-//          CellConnection, kNoEquation (pressure/pressure_equation_types.h),
-//          EquationArrays (pressure/pressure_equations_steps.h),
+//          CellConnection, PressureBlob, BlobClass, kNoEquation (pressure/pressure_equation_types.h),
+//          EquationArrays, FindConnectionAt, ComputeRightHandSideOfEquation, kEquationCellsPerBlock
+//          (pressure/pressure_equations_steps.h), grid::FindFacePieces (grid/touching_cells.h),
 //          ComputeVolumeErrorOfCell (pressure/cell_equation_math.h), PressureError (pressure/pressure_error.h),
 //          ToPressureFailureKey, kFailureKeyPassLimit (pressure/pressure_status_record.h)
-// Used by: the CPU half of the solve pieces (pressure/solve_pieces_cpu.cc) and its tests
+// Used by: the CPU half of the solve pieces (pressure/solve_pieces_cpu.cc), the GPU half
+//          (pressure/solve_pieces_gpu.cu), their tests, and the replay of every launch on the CPU
+//          (tests/pressure/solve_pieces_steps_in_every_thread_order.test.cc)
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure-solve>
 
 #pragma once
@@ -291,6 +305,12 @@ FLUIDITY_CPU_AND_GPU inline PieceValue ComputeVolumeErrorOfEquation(
   return {.value = volume_error};
 }
 
+// The absolute value of a volume error (m3/s), +0.0 for both zeros: x + 0.0 turns -0.0 into +0.0 and changes no other
+// value. The worst rate is reported by both halves, and the GPU's largest rate starts at +0.0, so no rate may be -0.0.
+FLUIDITY_CPU_AND_GPU constexpr double ComputeAbsoluteVolumeError(double volume_error) noexcept {
+  return volume_error < 0.0 ? -volume_error : volume_error + 0.0;
+}
+
 // Computes the volume error rate of the equation `equation` for its volume error `volume_error` (m3/s): |volume_error|
 // divided by filled_volume (1/s). A cell with an equation holds liquid or gas, so its filled volume is above 0.
 // Fails: kInternalFault  filled_volume is not above 0 (magnitude the value)
@@ -300,7 +320,7 @@ ComputeVolumeErrorRate(const CellEquation& equation, double volume_error) noexce
   if (!(equation.filled_volume > 0.0)) {
     return {.error = PressureError::kInternalFault, .magnitude = equation.filled_volume};
   }
-  const double absolute_volume_error = volume_error < 0.0 ? -volume_error : volume_error;
+  const double absolute_volume_error = ComputeAbsoluteVolumeError(volume_error);
   const double rate = absolute_volume_error / equation.filled_volume;
   if (!math::IsFinite(rate)) {
     return {.error = PressureError::kNotFinite, .magnitude = rate};
@@ -317,7 +337,7 @@ FLUIDITY_CPU_AND_GPU constexpr bool ComputeIsAboveVolumeErrorLimit(
     double volume_error,
     double max_volume_error_rate
 ) noexcept {
-  const double absolute_volume_error = volume_error < 0.0 ? -volume_error : volume_error;
+  const double absolute_volume_error = ComputeAbsoluteVolumeError(volume_error);
   return absolute_volume_error > max_volume_error_rate * equation.filled_volume;
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
@@ -532,7 +552,7 @@ ComputeErrorTermsOfEquation(const CellEquation& equation, double volume_error, d
   }
   return {
       .rate = rate.value,
-      .absolute_error = volume_error < 0.0 ? -volume_error : volume_error,
+      .absolute_error = ComputeAbsoluteVolumeError(volume_error),
       .squared_error = squared.value,
       .is_above_limit = ComputeIsAboveVolumeErrorLimit(equation, volume_error, max_volume_error_rate),
   };
@@ -642,6 +662,10 @@ ComputeOffsetOfBlob(double mean_carried_pressure, double mean_pressure) noexcept
 struct OfferedFailure {
   std::uint64_t failure_key = kNoFailureKey;  // kNoFailureKey when the item succeeded.
   PressureFailure failure{};
+  // Whether this item writes the failure when its key is the smallest. Every item is the writer of its own key, except
+  // the cells of a connection that fails in a gather: both end cells offer the connection's key, and only the cell of
+  // its low end (of its high end when it has no low equation) writes, so each key has one writer.
+  bool is_failure_writer = true;
 };
 
 // The outcome of a connection whose step returned `failed`: its key and failure, at its face place.
@@ -654,14 +678,25 @@ ToConnectionOffer(const PieceValue& failed, const CellConnection& connection) no
   };
 }
 
-// The outcome of an equation whose gather returned `failed`: the key and failure of its connection or of its cell.
+// The outcome of the equation `equation_index` whose gather returned `failed`: the key and failure of its connection or
+// of its cell. A connection's failure is written by one end only: the equation of its low end, else that of its high
+// end (is_failure_writer); both ends still offer the key.
 FLUIDITY_CPU_AND_GPU inline OfferedFailure
-ToEquationOffer(const EquationValue& failed, const CellEquation& equation) noexcept {
-  const std::uint32_t cell_place = equation.cell_index.value;
-  return {
+ToEquationOffer(const EquationArrays& arrays, const EquationValue& failed, std::uint32_t equation_index) noexcept {
+  const std::uint32_t cell_place = arrays.cell_equations[equation_index].cell_index.value;
+  OfferedFailure offered = {
       .failure_key = ComputeEquationValueFailureKey(failed, cell_place),
       .failure = ToEquationValueFailure(failed, cell_place),
   };
+  if (failed.face_place != grid::kNoIndex) {
+    const CellConnection* connection = FindConnectionAt(arrays.connections, arrays.connection_count, failed.face_place);
+    if (connection != nullptr) {
+      const std::uint32_t writer_equation =
+          connection->equation_low != kNoEquation ? connection->equation_low : connection->equation_high;
+      offered.is_failure_writer = writer_equation == equation_index;
+    }
+  }
+  return offered;
 }
 
 // Writes the face inertia (kg) of the connection `connection_index` to face_inertia[its face place].
@@ -727,7 +762,7 @@ FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyFlowImbalanceAt(
   const CellEquation& equation = arrays.cell_equations[equation_index];
   const EquationValue value = ComputeCheckedFlowImbalanceOfEquation(arrays, velocity, equation_index);
   if (value.error != PressureError::kNone) {
-    return ToEquationOffer(value, equation);
+    return ToEquationOffer(arrays, value, equation_index);
   }
   flow_imbalance[equation.cell_index.value] = value.value;
   return {};
@@ -745,7 +780,7 @@ FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyVolumeErrorAt(
   const CellEquation& equation = arrays.cell_equations[equation_index];
   const EquationValue value = ComputeVolumeErrorOfEquationAt(arrays, pressure, velocity, equation_index, given_terms);
   if (value.error != PressureError::kNone) {
-    return ToEquationOffer(value, equation);
+    return ToEquationOffer(arrays, value, equation_index);
   }
   volume_error[equation.cell_index.value] = value.value;
   return {};
@@ -761,7 +796,7 @@ FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyOwnWeightAt(
   const CellEquation& equation = arrays.cell_equations[equation_index];
   const EquationValue value = ComputeOwnWeightOfEquation(arrays, connection_scale, equation_index);
   if (value.error != PressureError::kNone) {
-    return ToEquationOffer(value, equation);
+    return ToEquationOffer(arrays, value, equation_index);
   }
   own_weight[equation.cell_index.value] = value.value;
   return {};
@@ -858,18 +893,17 @@ FLUIDITY_CPU_AND_GPU inline std::uint32_t ComputeWorstCandidateAt(
   return rates[cell_place] == largest_rate ? cell_place : grid::kNoIndex;
 }
 
-// Writes filled_volume x value (the unit of the values times m3) of the equation `equation_index` to
-// weighted[equation_index], with value the equation's carried pressure (ValueSource::kCarriedPressure) or `values` at
-// its cell place. The failure of a value that is not finite in a kSealed blob is at the cell, in pass kPassSolveCells.
-// clang-tidy: the flag says which value is read, and the index is the item.
-// NOLINTBEGIN(bugprone-easily-swappable-parameters)
-FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyWeightedValueAt(
+// Offers the failure of the weighted value of the equation `equation_index` (a value that is not finite in a kSealed
+// blob, at the cell, in pass kPassSolveCells) and writes nothing: the weighted values are never stored. The run
+// partials of the blob means sum filled_volume x value (ComputeWeightedRunPartialOfBlobAt) straight from the input, so
+// no array holds them and no solve vector is borrowed. The value is the equation's carried pressure
+// (ValueSource::kCarriedPressure) or `values` at its cell place.
+FLUIDITY_CPU_AND_GPU inline OfferedFailure CheckWeightedValueAt(
     const EquationArrays& arrays,
     const PressureBlob* blobs,
     const double* values,
     ValueSource value_source,
-    std::uint32_t equation_index,
-    double* weighted
+    std::uint32_t equation_index
 ) noexcept {
   const PieceValue value = ComputeWeightedValueOfEquation(arrays, blobs, values, equation_index, value_source);
   if (value.error != PressureError::kNone) {
@@ -879,8 +913,40 @@ FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyWeightedValueAt(
         .failure = ToEquationItemFailure(value.error, value.magnitude, cell_place),
     };
   }
-  weighted[equation_index] = value.value;
   return {};
+}
+
+// The partial of the run that starts at `position` of the equations listed by blob (order_by_blob), for the weighted
+// values: filled_volume x value of each equation of the run, added in ascending equation index to one running sum that
+// starts at +0.0 (the unit of the values times m3). A run is the equations of one blob in one cell block, as
+// ComputeRunPartialOfBlobAt takes it, and the weighted value of each equation is the one
+// ComputeWeightedValueOfEquation gives, read from `values` or the carried pressure here, so the CPU's partials
+// (ApplyGroupTotalsOfBlobs) and these are the same bits. Requires: ComputeIsBlobRunStartAt is true at `position`; no
+// value is a failure (CheckWeightedValueAt offered none).
+// clang-tidy: the number of equations and the position are two counts of the list, in that order.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline double ComputeWeightedRunPartialOfBlobAt(
+    const EquationArrays& arrays,
+    const PressureBlob* blobs,
+    const double* values,
+    ValueSource value_source,
+    const std::uint32_t* order_by_blob,
+    std::uint32_t equation_count,
+    std::uint32_t position
+) noexcept {
+  const CellEquation& first = arrays.cell_equations[order_by_blob[position]];
+  const std::uint32_t blob = first.blob_index;
+  const std::uint32_t block = first.cell_index.value / kEquationCellsPerBlock;
+  double run_partial = 0.0;
+  for (std::uint32_t entry = position; entry < equation_count; ++entry) {
+    const std::uint32_t equation_index = order_by_blob[entry];
+    const CellEquation& member = arrays.cell_equations[equation_index];
+    if (member.blob_index != blob || (member.cell_index.value / kEquationCellsPerBlock) != block) {
+      break;
+    }
+    run_partial += ComputeWeightedValueOfEquation(arrays, blobs, values, equation_index, value_source).value;
+  }
+  return run_partial;
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 

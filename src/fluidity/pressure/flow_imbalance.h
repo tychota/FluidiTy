@@ -16,8 +16,10 @@
 // gives them yet, so no piece of this task reads their terms. 0 on a face piece with no connection: its velocity is
 // given, not solved. The pieces run on the processor of the equations (the CPU, or the GPU in a build with GPU code,
 // pressure/solve_pieces_gpu.h): every array must be on it, else kRunOnCallFailed. A check (CheckFlowImbalance)
-// overwrites solve vectors 2 to 6 of the buffers, and the means of the sealed blobs overwrite one of the vectors 2 to
-// 5 and vector 6, on either processor, so a solver restarts from the pressure p after one.
+// overwrites solve vectors 2 to 6 of the buffers and block_partials, on either processor, so a solver restarts from the
+// pressure p after one. The means of the sealed blobs (ApplyZeroMeanToSealedBlobs, ApplyPressureOffset) overwrite no
+// solve vector except that ApplyPressureOffset overwrites vector 6 with its shifts, on either processor, so a solver
+// keeps its search direction across them; their other scratch is named in pressure/coupled_solve_pieces.h.
 //
 // Words:
 //   push          N s, the change of momentum that the pressures give the liquid of one face piece in one step

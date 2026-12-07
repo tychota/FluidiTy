@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1081,6 +1082,22 @@ TEST(ApplyPressureOffset, ArraysOfAnotherVersion_AreWrongGridVersion) {
       ApplyZeroMeanToSealedBlobs(next_version, pressure->values, *built->scene->held.buffers);
   ASSERT_FALSE(zero_mean.has_value());
   EXPECT_EQ(zero_mean.error().error, PressureError::kWrongGridVersion);
+}
+
+TEST(ComputeVolumeErrorRate, MinusZeroVolumeError_GivesPlusZero) {
+  // Both halves report the worst rate, and the GPU's largest rate starts at +0.0, so the shared step must not hand on
+  // the sign of a negative zero: |-0.0| is +0.0.
+  const CellEquation equation = {.filled_volume = 2.0};
+  const PieceValue rate = ComputeVolumeErrorRate(equation, -0.0);
+  ASSERT_EQ(rate.error, PressureError::kNone);
+  EXPECT_EQ(std::bit_cast<std::uint64_t>(rate.value), std::bit_cast<std::uint64_t>(0.0));
+  const CellErrorTerms terms = ComputeErrorTermsOfEquation(equation, -0.0, 1e-5);
+  ASSERT_EQ(terms.error, PressureError::kNone);
+  EXPECT_EQ(std::bit_cast<std::uint64_t>(terms.rate), std::bit_cast<std::uint64_t>(0.0));
+  EXPECT_EQ(std::bit_cast<std::uint64_t>(terms.absolute_error), std::bit_cast<std::uint64_t>(0.0));
+  const PieceValue negative = ComputeVolumeErrorRate(equation, -3.0);
+  ASSERT_EQ(negative.error, PressureError::kNone);
+  EXPECT_EQ(negative.value, 1.5);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)
