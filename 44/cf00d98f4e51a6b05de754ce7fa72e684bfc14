@@ -1,0 +1,58 @@
+src/fluidity/pressure/solve_pieces_gpu.cu
+  s_692660330c23af::t_f82cd505f31389 1-554
+tests/pressure/solve_pieces_steps_in_every_thread_order.test.cc
+  s_692660330c23af::t_4aa3e26126c9a5 1-810
+  s_692660330c23af::t_1b987bd24cfec6 811-966
+src/fluidity/pressure/solve_pieces_gpu.h
+  s_692660330c23af::t_66a3682176b258 1-209
+  s_692660330c23af::t_4d3e1bd1e4fe20 210-213
+tests/pressure/solve_pieces_on_gpu.test.cc
+  s_692660330c23af::t_ced97d2b844abf 1-558
+  s_692660330c23af::t_aa183abbc92ee8 559-642
+docs/glossary.md
+  s_692660330c23af::t_d1526683494780 258
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_9025308a2dc0b8 7,46,82,88,98,335-340,366
+src/fluidity/pressure/blob_group_totals.h
+  s_692660330c23af::t_7ab1fc9ce91579 1-107
+src/fluidity/pressure/block_sums.h
+  s_692660330c23af::t_54bea27f02d517 62-63
+src/fluidity/pressure/block_sums_cpu.cc
+  s_692660330c23af::t_1e4ac9bbf64597 50
+src/fluidity/pressure/coupled_solve_pieces.h
+  s_692660330c23af::t_bce0dcf13c158c 15-20,58-59,81-84,87,108-109,112,126,129,143,146,162-165,168
+src/fluidity/pressure/coupled_solve_pieces.no_gpu.test.cc
+  s_692660330c23af::t_9387b35e0cb5fc 1-99
+src/fluidity/pressure/flow_imbalance.h
+  s_692660330c23af::t_f327ecef8d69ed 17-20,55,58,70-71,74,94-96,99,124-127,130,168-172,175
+src/fluidity/pressure/pressure_equations_cpu.cc
+  s_692660330c23af::t_d6e4b6f65c5399 16,488-495,542-549
+src/fluidity/pressure/solve_pieces_cpu.cc
+  s_692660330c23af::t_43558c7dcf1f89 11,24-36,60-79,81,92-94,263-301,306-310,333,339-347,352-359,369-371,373,380-615,622-626,661-665,683-687,691-697,715-719,755-759,777-781,818-822,842-846,874-884,886-892,900-903,905-908,911,918-993,1025-1056,1061-1065,1092-1267,1322-1331,1391-1395,1398,1427-1431,1438,1446
+src/fluidity/pressure/solve_pieces_steps.h
+  s_692660330c23af::t_b9ddf86be47765 334-967
+src/fluidity/pressure/solve_pieces_steps.shared.gpu_compile.test.cu
+  s_692660330c23af::t_c248ca30d41e68 7-9,65-116
+src/fluidity/pressure/testing/gpu_equation_mirror.cc
+  s_692660330c23af::t_5620de170d9a49 1-124
+src/fluidity/pressure/testing/gpu_equation_mirror.h
+  s_692660330c23af::t_042bf197ec06e6 1-116
+tests/pressure/CMakeLists.txt
+  s_692660330c23af::t_c39178dc8a43fe 290-313
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "44cf00d98f4e51a6b05de754ce7fa72e684bfc14",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
