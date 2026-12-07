@@ -1,0 +1,23 @@
+src/fluidity/pressure/volume_correction.h
+  s_692660330c23af::t_85c23b4c32941e 10-19,74-75
+src/fluidity/pressure/volume_correction_steps.h
+  s_692660330c23af::t_8cf358743a6c06 26-30,36-38,128-129,143-144
+tests/pressure/volume_correction_on_gpu.test.cc
+  s_692660330c23af::t_b661ae971bbf04 9,11-17,21,93-96,98-103
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "c8bba62d95ceaf4baf700b1e2d4ced086828a84c",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
