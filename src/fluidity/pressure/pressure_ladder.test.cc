@@ -991,6 +991,20 @@ TEST(LadderFailureKeys, PassesFollowTheCpuOrderAndKeepTheirPlace) {
   EXPECT_EQ(ToLadderOwnWeightFailureKey(kFailureKeyItemLimit), kInternalFaultFailureKey);
 }
 
+TEST(LadderFailureKeys, PassKindsOfOnePassFollowTheCpuOrderEachWithItsOwnKey) {
+  // The kinds of a pass in the order the CPU half checks them: inputs, input totals, direct solves, results and means.
+  // The fault of a direct solve has its own pass, so it shares no key with the factor of the build.
+  constexpr std::uint64_t kLastPlace = (std::uint64_t{1} << 56U) - 1;
+  EXPECT_LT(ToLadderFactorFailureKey(kLastPlace), ToLadderInputFailureKey(0));
+  EXPECT_LT(ToLadderInputFailureKey(kLastPlace), ToLadderInputTotalFailureKey(0));
+  EXPECT_LT(ToLadderInputTotalFailureKey(kLastPlace), ToLadderTerminalSolveFailureKey(0));
+  EXPECT_LT(ToLadderTerminalSolveFailureKey(kLastPlace), ToLadderResultFailureKey(0));
+  EXPECT_LT(ToLadderResultFailureKey(kLastPlace), ToLadderResultMeanFailureKey(0));
+  EXPECT_EQ(ToLadderTerminalSolveFailureKey(45), ToPressureFailureKey(kPassLadderTerminalSolves, 45, 0, 1));
+  EXPECT_EQ(ToLadderTerminalSolveFailureKey(45) >> 56U, kPassLadderTerminalSolves);
+  EXPECT_NE(ToLadderTerminalSolveFailureKey(45), ToLadderFactorFailureKey(45));
+}
+
 // NOLINTEND(readability-function-cognitive-complexity)
 
 }  // namespace

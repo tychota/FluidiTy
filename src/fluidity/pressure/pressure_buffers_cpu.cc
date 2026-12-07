@@ -418,15 +418,24 @@ std::expected<void, PressureFailure> BuildArrays(
   then([&] {
     return walk.TakeBuffer("pressure: ladder errors", arrays.ladder_errors);
   });
-  then([&] {
-    return walk.TakeBuffer("pressure: ladder high end lists", arrays.ladder_high_end_lists);
-  });
-  then([&] {
-    return walk.TakeBuffer("pressure: ladder high end starts", arrays.ladder_high_end_starts);
-  });
-  then([&] {
-    return walk.TakeBuffer("pressure: ladder scan", arrays.ladder_scan);
-  });
+  // The ladder's GPU half: in the estimate only on the GPU.
+  if (run_on == RunOn::kGpu) {
+    then([&] {
+      return walk.TakeBuffer("pressure: ladder high end lists", arrays.ladder_high_end_lists);
+    });
+    then([&] {
+      return walk.TakeBuffer("pressure: ladder high end starts", arrays.ladder_high_end_starts);
+    });
+    then([&] {
+      return walk.TakeBuffer("pressure: ladder scan", arrays.ladder_scan);
+    });
+    then([&] {
+      return walk.TakeBuffer("pressure: ladder rung table", arrays.ladder_rung_table);
+    });
+    then([&] {
+      return walk.TakeBuffer("pressure: ladder launch state", arrays.ladder_launch_state);
+    });
+  }
 
   // Entries 6: the solve, the blobs, the sums, the air pockets, the free solids and the progress record.
   then([&] {

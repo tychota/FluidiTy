@@ -18,7 +18,6 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_error.h"
-#include "fluidity/pressure/pressure_ladder_steps.h"
 #include "fluidity/pressure/pressure_memory_estimate.h"
 
 namespace fluidity::pressure {
@@ -59,8 +58,9 @@ std::uint64_t ComputeBufferByteCount(const std::vector<Buffer<Value>>& buffers) 
 }
 
 // The bytes of every array of `arrays`, one per entry of the memory estimate and in its order, the two viscous arrays
-// only when `has_viscous_ingredient`. The sum and order buffers are their held bytes.
-std::vector<std::uint64_t> BuildArrayBytes(const PressureArrays& arrays, bool has_viscous_ingredient) {
+// only when `has_viscous_ingredient` and the five GPU-only ladder arrays only when `run_on` is the GPU. The sum and
+// order buffers are their held bytes.
+std::vector<std::uint64_t> BuildArrayBytes(const PressureArrays& arrays, bool has_viscous_ingredient, RunOn run_on) {
   std::vector<std::uint64_t> bytes = {
       ComputeBufferByteCount(arrays.corner_distance_to_liquid),
       ComputeBufferByteCount(arrays.corner_distance_to_solid),
@@ -100,9 +100,13 @@ std::vector<std::uint64_t> BuildArrayBytes(const PressureArrays& arrays, bool ha
   bytes.push_back(ComputeBufferByteCount(arrays.ladder_terminal_cells));
   bytes.push_back(ComputeBufferByteCount(arrays.ladder_corrections));
   bytes.push_back(ComputeBufferByteCount(arrays.ladder_errors));
-  bytes.push_back(ComputeBufferByteCount(arrays.ladder_high_end_lists));
-  bytes.push_back(ComputeBufferByteCount(arrays.ladder_high_end_starts));
-  bytes.push_back(ComputeBufferByteCount(arrays.ladder_scan));
+  if (run_on == RunOn::kGpu) {
+    bytes.push_back(ComputeBufferByteCount(arrays.ladder_high_end_lists));
+    bytes.push_back(ComputeBufferByteCount(arrays.ladder_high_end_starts));
+    bytes.push_back(ComputeBufferByteCount(arrays.ladder_scan));
+    bytes.push_back(ComputeBufferByteCount(arrays.ladder_rung_table));
+    bytes.push_back(ComputeBufferByteCount(arrays.ladder_launch_state));
+  }
   bytes.push_back(ComputeBufferByteCount(arrays.direct_solve_factors));
   bytes.push_back(ComputeBufferByteCount(arrays.solve_vectors));
   bytes.push_back(ComputeBufferByteCount(arrays.blob_labels));
@@ -142,7 +146,7 @@ std::expected<RunMemory, BufferError> BuildCpuBlock(std::uint64_t byte_count) {
 void CheckEveryEntryHasItsBuffer(const PressureArrays& arrays, const BufferSizes& sizes) {
   const std::vector<MemoryEstimateEntry> estimate = BuildPressureMemoryEstimate(sizes, RunOn::kCpu);
   const std::vector<std::uint64_t> entry_bytes = BuildEntryBytes(estimate);
-  const std::vector<std::uint64_t> array_bytes = BuildArrayBytes(arrays, sizes.has_viscous_ingredient);
+  const std::vector<std::uint64_t> array_bytes = BuildArrayBytes(arrays, sizes.has_viscous_ingredient, RunOn::kCpu);
   ASSERT_EQ(array_bytes.size(), estimate.size());
   for (std::size_t entry_index = 0; entry_index < estimate.size(); ++entry_index) {
     EXPECT_EQ(array_bytes[entry_index], entry_bytes[entry_index]) << estimate[entry_index].name;
@@ -210,9 +214,12 @@ void CheckLadderAndSolveCounts(const PressureArrays& arrays) {
       BuildCountCheck("ladder terminal cells", arrays.ladder_terminal_cells.size(), 640),
       BuildCountCheck("ladder corrections", arrays.ladder_corrections.size(), 10490),
       BuildCountCheck("ladder errors", arrays.ladder_errors.size(), 10490),
-      BuildCountCheck("ladder high end lists", arrays.ladder_high_end_lists.size(), 39150),
-      BuildCountCheck("ladder high end starts", arrays.ladder_high_end_starts.size(), 9850 + kMaxLadderRungs),
-      BuildCountCheck("ladder scan", arrays.ladder_scan.size(), 2401),
+      // The GPU half's arrays are not built on the CPU.
+      BuildCountCheck("ladder high end lists", arrays.ladder_high_end_lists.size(), 0),
+      BuildCountCheck("ladder high end starts", arrays.ladder_high_end_starts.size(), 0),
+      BuildCountCheck("ladder scan", arrays.ladder_scan.size(), 0),
+      BuildCountCheck("ladder rung table", arrays.ladder_rung_table.size(), 0),
+      BuildCountCheck("ladder launch state", arrays.ladder_launch_state.size(), 0),
       BuildCountCheck("direct-solve factors", arrays.direct_solve_factors.size(), 20480),
       BuildCountCheck("solve vector copies", arrays.solve_vectors.size(), kSolveVectorCount),
       BuildCountCheck("last solve vector", arrays.solve_vectors[kSolveVectorCount - 1].size(), 640),
@@ -266,7 +273,7 @@ void CheckBuffersOnCpu(bool has_viscous_ingredient) {
   // One live piece for each array that holds bytes, and one more for each copy past the first of the three entries
   // with copies: 2 one-material corner distances, 2 one-material centre distances and the 7 solve vectors.
   std::size_t piece_count = 0;
-  for (const std::uint64_t bytes : BuildArrayBytes(arrays, has_viscous_ingredient)) {
+  for (const std::uint64_t bytes : BuildArrayBytes(arrays, has_viscous_ingredient, RunOn::kCpu)) {
     piece_count += bytes > 0 ? 1 : 0;
   }
   constexpr std::size_t kExtraCopies = (2 - 1) + (2 - 1) + (kSolveVectorCount - 1);

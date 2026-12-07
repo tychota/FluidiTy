@@ -130,14 +130,19 @@ struct PressureArrays {
   // and up: rung 0 by equation first, then each rung from rung 1 on at its first_cell after the equations.
   Buffer<double> ladder_corrections;
   Buffer<double> ladder_errors;
-  // The GPU half of the ladder (pressure/pressure_ladder_gpu.h). The connections of each rung of which each cell is the
-  // high end, grouped by cell: the places of the connections inside the rung, at the rung's first_connection, so
+  // The GPU half of the ladder (pressure/pressure_ladder_gpu.h), in the estimate and in the buffers only when they are
+  // on the GPU; on the CPU these arrays are empty. The connections of each rung of which each cell is the high end,
+  // grouped by cell: the places of the connections inside the rung, at the rung's first_connection, so
   // ladder_connection_items in all. The start of each cell's group, cell_count + 1 entries for each rung from rung 1
   // on, the rungs side by side (ToHighEndStartOffset): ladder_own_weights.size() + kMaxLadderRungs entries. A scratch
-  // for the flags and the prefix sums that the compactions of a rung need: face places + 1 entries.
+  // for the flags and the prefix sums that the compactions of a rung need: face places + 1 entries. The table of the
+  // rungs that the launches read (kMaxLadderRungs entries) and the state of the ladder's launches (one entry), which
+  // every build and every pass reuses, so that nothing allocates in an iteration.
   Buffer<std::uint32_t> ladder_high_end_lists;
   Buffer<std::uint32_t> ladder_high_end_starts;
   Buffer<std::uint32_t> ladder_scan;
+  Buffer<LadderRung> ladder_rung_table;
+  Buffer<LadderLaunchState> ladder_launch_state;
 
   // Entry group 6: the solve, the blobs, the sums, the air pockets and the free solids.
   Buffer<double> direct_solve_factors;  // max_direct_solve_values, or 32 * max_cells.

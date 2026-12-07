@@ -449,6 +449,28 @@ void CheckWeights(const LadderReplay& replay, grid::ReplayLaunch launch, const s
       }
     }
     ASSERT_EQ(starts.size(), this_rung.connection_count) << name << " rung " << rung;
+    // The same numbering as the GPU half does it: the kept count from the one entry that ends the kept run, the head
+    // flags, their exclusive prefix sum, and each head writing its start.
+    std::uint32_t replayed_kept_count = 0;
+    ApplyLaunch(lower_count, launch, [&](std::uint32_t item) {
+      if (ComputeIsLastKeptEntryAt(keys.data(), order.data(), lower_count, item)) {
+        replayed_kept_count = item + 1;
+      }
+    });
+    EXPECT_EQ(replayed_kept_count, kept_count) << name << " rung " << rung;
+    std::vector<std::uint32_t> head_flags(lower_count);
+    ApplyLaunch(lower_count, launch, [&](std::uint32_t item) {
+      head_flags[item] = ComputeGroupHeadFlagAt(keys.data(), order.data(), replayed_kept_count, item);
+    });
+    std::vector<std::uint32_t> head_sums(lower_count + 1, 0);
+    for (std::uint32_t entry = 0; entry < lower_count; ++entry) {
+      head_sums[entry + 1] = head_sums[entry] + head_flags[entry];
+    }
+    std::vector<std::uint32_t> replayed_starts(head_sums[lower_count], 0);
+    ApplyLaunch(lower_count, launch, [&](std::uint32_t item) {
+      ApplyGroupStartAt(head_sums.data(), item, replayed_starts.data());
+    });
+    EXPECT_EQ(replayed_starts, starts) << name << " rung " << rung;
     std::vector<double> weights(arrays.ladder_connection_weights.size(), 0.0);
     std::vector<std::uint64_t> ends(arrays.ladder_connection_ends.size(), 0);
     steps.connection_weights = weights.data();
@@ -953,6 +975,231 @@ TEST(LadderStepsInEveryThreadOrder, VolumeErrorsNotFinite_OfferTheFirstCellWhate
     EXPECT_EQ(offers.failure.error, cpu.error().error);
     EXPECT_EQ(offers.failure.cell_index.value, cpu.error().cell_index.value);
     EXPECT_EQ(offers.failure.cell_index.value, first_place);
+  }
+}
+
+// The ids of the cells of every rung of a ladder, from the cells of the equations: rung 1 merges the size level of the
+// largest cell of the blobs above kMaxDirectSolveCells, each rung above the largest size level of its continuing cells.
+std::vector<std::vector<std::uint64_t>> BuildCellIdsOfRungs(const LadderReplay& replay) {
+  const PressureArrays& arrays = *replay.arrays;
+  const EquationArrays& equations = *replay.equations->arrays;
+  std::vector<std::uint32_t> equations_of_blobs(replay.blob_count, 0);
+  for (std::uint32_t equation = 0; equation < replay.equation_count; ++equation) {
+    ++equations_of_blobs[equations.cell_equations[equation].blob_index];
+  }
+  std::vector<std::vector<std::uint64_t>> ids(replay.ladder->rung_count);
+  int merge_size_level = kNoMergeSizeLevel;
+  for (std::uint32_t equation = 0; equation < replay.equation_count; ++equation) {
+    ids[0].push_back(grid::ToCellId(equations.tables, equations.cell_equations[equation].cell_index).value);
+    if (equations_of_blobs[equations.cell_equations[equation].blob_index] > kMaxDirectSolveCells) {
+      merge_size_level = std::max(merge_size_level, ComputeSizeLevelOfCell(grid::CellId{.value = ids[0].back()}));
+    }
+  }
+  for (std::uint32_t rung = 1; rung < replay.ladder->rung_count; ++rung) {
+    const LadderRung& this_rung = replay.ladder->rungs[rung];
+    ids[rung].assign(this_rung.cell_count, 0);
+    int level = rung == 1 ? merge_size_level : 0;
+    if (rung > 1) {
+      for (std::uint32_t lower = 0; lower < this_rung.lower_cell_count; ++lower) {
+        if (arrays.ladder_coarse_cell_of_cell.data()[this_rung.first_member + lower] != kNoCoarseCell) {
+          level = std::max(level, ComputeSizeLevelOfCell(grid::CellId{.value = ids[rung - 1][lower]}));
+        }
+      }
+    }
+    for (std::uint32_t lower = 0; lower < this_rung.lower_cell_count; ++lower) {
+      const std::uint32_t coarse = arrays.ladder_coarse_cell_of_cell.data()[this_rung.first_member + lower];
+      if (coarse != kNoCoarseCell) {
+        ids[rung][coarse] = ComputeMergedCellId(grid::CellId{.value = ids[rung - 1][lower]}, level).value;
+      }
+    }
+  }
+  return ids;
+}
+
+TEST(LadderStepsInEveryThreadOrder, NumberingOfRungsAboveOne_IsTheCpuNumbering) {
+  // The integer stages of the GPU half that number rungs 2 and up: the flags of the continuing cells and their list,
+  // the largest size level, the merged id and blob of each member, the flags of the new cells and the coarse cell of
+  // each member. The sorts and prefix sums are the test's references. Compared with the numbering of the CPU's ladder.
+  bool is_any_rung_above_one = false;
+  for (const std::unique_ptr<ReplayScene>& scene : BuildScenes()) {
+    LadderReplay replay;
+    ASSERT_TRUE(BuildLadderReplay(*scene, replay)) << scene->name;
+    const PressureArrays& arrays = *replay.arrays;
+    const std::vector<std::vector<std::uint64_t>> ids = BuildCellIdsOfRungs(replay);
+    for (std::uint32_t rung = 2; rung < replay.ladder->rung_count; ++rung) {
+      is_any_rung_above_one = true;
+      const LadderRung& this_rung = replay.ladder->rungs[rung];
+      const std::uint32_t lower_count = this_rung.lower_cell_count;
+      const std::vector<std::uint32_t>& blob_of_lower = replay.blob_of_cell[rung - 1];
+      // The ends as the build has them when it numbers this rung: a blob that ended on a rung below has its terminal
+      // rung, every other blob has 0.
+      std::vector<LadderBlobEnd> blob_ends_so_far(replay.blob_count);
+      for (std::uint32_t blob = 0; blob < replay.blob_count; ++blob) {
+        blob_ends_so_far[blob] = arrays.ladder_blob_ends.data()[blob];
+        if (blob_ends_so_far[blob].terminal_rung >= rung) {
+          blob_ends_so_far[blob].terminal_rung = 0;
+        }
+      }
+      for (const grid::ReplayLaunch launch : BuildLaunches()) {
+        SCOPED_TRACE(scene->name + " rung " + std::to_string(rung) + ": " + ToLaunchName(launch));
+        std::vector<std::uint32_t> flags(lower_count);
+        ApplyLaunch(lower_count, launch, [&](std::uint32_t item) {
+          flags[item] = ComputeContinuingFlagOfCellAt(blob_ends_so_far.data(), blob_of_lower.data(), item);
+        });
+        std::vector<std::uint32_t> continuing_sums(lower_count + 1, 0);
+        for (std::uint32_t cell = 0; cell < lower_count; ++cell) {
+          continuing_sums[cell + 1] = continuing_sums[cell] + flags[cell];
+        }
+        const std::uint32_t member_count = continuing_sums[lower_count];
+        EXPECT_EQ(member_count, this_rung.member_count);
+        std::vector<std::uint32_t> continuing(member_count, 0);
+        ApplyLaunch(lower_count, launch, [&](std::uint32_t item) {
+          ApplyContinuingCellAt(continuing_sums.data(), item, continuing.data());
+        });
+        std::vector<int> levels(member_count, 0);
+        ApplyLaunch(member_count, launch, [&](std::uint32_t item) {
+          levels[item] = ComputeSizeLevelOfContinuingMemberAt(ids[rung - 1].data(), continuing.data(), item);
+        });
+        const int merge_size_level = *std::ranges::max_element(levels);
+        std::vector<std::uint64_t> merged_ids(member_count, 0);
+        std::vector<std::uint64_t> blob_keys(member_count, 0);
+        ApplyLaunch(member_count, launch, [&](std::uint32_t item) {
+          ApplyMergedKeysAt(
+              ids[rung - 1].data(),
+              continuing.data(),
+              blob_of_lower.data(),
+              merge_size_level,
+              item,
+              merged_ids.data(),
+              blob_keys.data()
+          );
+        });
+        std::vector<std::uint32_t> sorted_members(member_count);
+        std::ranges::iota(sorted_members, 0U);
+        std::ranges::stable_sort(sorted_members, [&](std::uint32_t first, std::uint32_t second) {
+          return std::pair(blob_keys[first], merged_ids[first]) < std::pair(blob_keys[second], merged_ids[second]);
+        });
+        std::vector<std::uint32_t> new_cell_flags(member_count);
+        ApplyLaunch(member_count, launch, [&](std::uint32_t item) {
+          new_cell_flags[item] = ComputeNewCellFlagAt(merged_ids.data(), blob_keys.data(), sorted_members.data(), item);
+        });
+        std::vector<std::uint32_t> cell_sums(member_count + 1, 0);
+        for (std::uint32_t position = 0; position < member_count; ++position) {
+          cell_sums[position + 1] = cell_sums[position] + new_cell_flags[position];
+        }
+        ASSERT_EQ(cell_sums[member_count], this_rung.cell_count);
+        std::vector<std::uint32_t> coarse_of_lower(lower_count, kNoCoarseCell);
+        std::vector<std::uint64_t> new_ids(this_rung.cell_count, 0);
+        std::vector<std::uint32_t> blob_of_next(this_rung.cell_count, 0);
+        ApplyLaunch(member_count, launch, [&](std::uint32_t item) {
+          ApplyNextRungCellAt(
+              merged_ids.data(),
+              blob_keys.data(),
+              sorted_members.data(),
+              continuing.data(),
+              cell_sums.data(),
+              item,
+              coarse_of_lower.data(),
+              new_ids.data(),
+              blob_of_next.data()
+          );
+        });
+        for (std::uint32_t cell = 0; cell < lower_count; ++cell) {
+          ASSERT_EQ(coarse_of_lower[cell], arrays.ladder_coarse_cell_of_cell.data()[this_rung.first_member + cell])
+              << "lower cell " << cell;
+        }
+        EXPECT_EQ(new_ids, ids[rung]);
+        EXPECT_EQ(blob_of_next, replay.blob_of_cell[rung]);
+      }
+    }
+  }
+  EXPECT_TRUE(is_any_rung_above_one) << "no scene has a rung above 1";
+}
+
+// The room of the direct solves as a plain loop of the rule: the factors are given out in ascending blob, and from the
+// first blob that does not fit, no later blob with an unknown gets one.
+struct ExpectedRoom {
+  std::vector<std::uint32_t> factor_offsets;
+  std::uint32_t blobs_without_direct_solve = 0;
+};
+
+ExpectedRoom BuildExpectedRoom(const std::vector<std::uint32_t>& values, std::uint32_t room) {
+  ExpectedRoom expected;
+  std::uint32_t used = 0;
+  bool is_used_up = false;
+  for (const std::uint32_t value : values) {
+    if (value == 0) {
+      expected.factor_offsets.push_back(used);
+    } else if (!is_used_up && std::uint64_t{used} + value <= room) {
+      expected.factor_offsets.push_back(used);
+      used += value;
+    } else {
+      is_used_up = true;
+      expected.factor_offsets.push_back(grid::kNoIndex);
+      ++expected.blobs_without_direct_solve;
+    }
+  }
+  return expected;
+}
+
+TEST(LadderStepsInEveryThreadOrder, DirectSolveRoom_IsTheRuleOfTheCpuInEveryRoom) {
+  for (const std::unique_ptr<ReplayScene>& scene : BuildScenes()) {
+    LadderReplay replay;
+    ASSERT_TRUE(BuildLadderReplay(*scene, replay)) << scene->name;
+    const PressureArrays& arrays = *replay.arrays;
+    const std::uint32_t blob_count = replay.blob_count;
+    // The values of each blob's factor, as the GPU half counts them.
+    std::vector<std::uint32_t> values(blob_count, 0);
+    for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
+      values[blob] = ComputeFactorValueCountOfBlobAt(replay.steps_arrays, blob);
+    }
+    const std::uint32_t total = std::accumulate(values.begin(), values.end(), 0U);
+    ASSERT_GT(total, 0U) << scene->name;
+    // The room of the CPU's ladder, the exact fit, one value short, the first blob only and no room.
+    const std::vector<std::uint32_t> rooms = {
+        static_cast<std::uint32_t>(arrays.direct_solve_factors.size()),
+        total,
+        total - 1,
+        values[0],
+        0,
+    };
+    for (const std::uint32_t room : rooms) {
+      const ExpectedRoom expected = BuildExpectedRoom(values, room);
+      for (const grid::ReplayLaunch launch : BuildLaunches()) {
+        SCOPED_TRACE(scene->name + " room " + std::to_string(room) + ": " + ToLaunchName(launch));
+        std::vector<std::uint32_t> value_sums(blob_count + 1, 0);
+        for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
+          value_sums[blob + 1] = value_sums[blob] + values[blob];
+        }
+        std::vector<std::uint32_t> fit_values(blob_count, 0);
+        std::uint32_t without_direct_solve = 0;
+        ApplyLaunch(blob_count, launch, [&](std::uint32_t item) {
+          if (!ApplyFactorRoomAt(values.data(), value_sums.data(), room, item, fit_values.data())) {
+            ++without_direct_solve;
+          }
+        });
+        EXPECT_EQ(without_direct_solve, expected.blobs_without_direct_solve);
+        std::vector<std::uint32_t> fit_sums(blob_count + 1, 0);
+        for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
+          fit_sums[blob + 1] = fit_sums[blob] + fit_values[blob];
+        }
+        std::vector<std::uint32_t> factor_offsets(blob_count, 0);
+        ApplyLaunch(blob_count, launch, [&](std::uint32_t item) {
+          factor_offsets[item] = ComputeFactorOffsetAt(values.data(), value_sums.data(), fit_sums.data(), room, item);
+        });
+        // A blob with no unknown has no factor to place: its offset is where the next one starts.
+        EXPECT_EQ(factor_offsets, expected.factor_offsets);
+      }
+    }
+    // The CPU's own ladder gave out the room the same way.
+    const ExpectedRoom cpu_room =
+        BuildExpectedRoom(values, static_cast<std::uint32_t>(arrays.direct_solve_factors.size()));
+    for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
+      if (values[blob] != 0) {
+        EXPECT_EQ(arrays.ladder_blob_ends.data()[blob].factor_offset, cpu_room.factor_offsets[blob]) << scene->name;
+      }
+    }
+    EXPECT_EQ(replay.ladder->blobs_without_direct_solve, cpu_room.blobs_without_direct_solve) << scene->name;
   }
 }
 

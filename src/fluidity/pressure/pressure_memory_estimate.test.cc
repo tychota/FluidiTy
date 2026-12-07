@@ -295,9 +295,6 @@ TEST(BuildPressureMemoryEstimate, EntryList_IsTheHandCountedListInOrder) {
       BuildExpectedEntry("pressure: ladder terminal cells", 640U * 4U),
       BuildExpectedEntry("pressure: ladder corrections", 10490U * 8U),
       BuildExpectedEntry("pressure: ladder errors", 10490U * 8U),
-      BuildExpectedEntry("pressure: ladder high end lists", 39150U * 4U),
-      BuildExpectedEntry("pressure: ladder high end starts", (9850U + kMaxLadderRungs) * 4U),
-      BuildExpectedEntry("pressure: ladder scan", 2401U * 4U),
       BuildExpectedEntry("pressure: direct-solve factors", 32U * 640U * 8U),
       BuildExpectedEntry("pressure: solve vectors", 7U * 640U * 8U),
       BuildExpectedEntry("pressure: blob labels", 640U * 4U),
@@ -334,7 +331,8 @@ TEST(BuildPressureMemoryEstimate, OnGpuEntries_CountedWithoutAGpu) {
   // The estimate reads constants only, so it holds the GPU's working buffers on a machine with no GPU.
   const std::vector<MemoryEstimateEntry> on_gpu = BuildPressureMemoryEstimate(BuildTenBlockSizes(false), RunOn::kGpu);
   const std::vector<MemoryEstimateEntry> on_cpu = BuildPressureMemoryEstimate(BuildTenBlockSizes(false), RunOn::kCpu);
-  ASSERT_EQ(on_gpu.size(), on_cpu.size());
+  // The GPU half of the ladder has five entries that a CPU run does not.
+  ASSERT_EQ(on_gpu.size(), on_cpu.size() + 5U);
   EXPECT_GT(FindEntry(on_gpu, "pressure: sum buffers").given_count, 0U);
   EXPECT_EQ(FindEntry(on_cpu, "pressure: sum buffers").given_count, 0U);
   EXPECT_NE(
@@ -342,6 +340,32 @@ TEST(BuildPressureMemoryEstimate, OnGpuEntries_CountedWithoutAGpu) {
       FindEntry(on_cpu, "pressure: order buffers").given_count
   );
   EXPECT_GT(ComputeBufferBytes(BuildTenBlockSizes(false), RunOn::kGpu), 0U);
+}
+
+// Checks that the entry `name` is in the estimate of the GPU once and in that of the CPU not at all.
+void CheckEntryIsOnlyOnGpu(
+    const std::vector<MemoryEstimateEntry>& on_gpu,
+    const std::vector<MemoryEstimateEntry>& on_cpu,
+    std::string_view name
+) {
+  EXPECT_EQ(FindEntryCount(on_gpu, name), 1U) << name;
+  EXPECT_EQ(FindEntryCount(on_cpu, name), 0U) << name;
+}
+
+TEST(BuildPressureMemoryEstimate, LadderGpuEntries_AreInTheGpuEstimateOnly) {
+  // At ten blocks and 16 size levels: 39,150 connection items, 9,850 cell items, 2,400 face pieces.
+  const std::vector<MemoryEstimateEntry> on_gpu = BuildPressureMemoryEstimate(BuildTenBlockSizes(false), RunOn::kGpu);
+  const std::vector<MemoryEstimateEntry> on_cpu = BuildPressureMemoryEstimate(BuildTenBlockSizes(false), RunOn::kCpu);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: ladder high end lists"), 39150U * 4U);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: ladder high end starts"), (9850U + kMaxLadderRungs) * 4U);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: ladder scan"), 2401U * 4U);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: ladder rung table"), kMaxLadderRungs * 28U);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: ladder launch state"), 64U);
+  CheckEntryIsOnlyOnGpu(on_gpu, on_cpu, "pressure: ladder high end lists");
+  CheckEntryIsOnlyOnGpu(on_gpu, on_cpu, "pressure: ladder high end starts");
+  CheckEntryIsOnlyOnGpu(on_gpu, on_cpu, "pressure: ladder scan");
+  CheckEntryIsOnlyOnGpu(on_gpu, on_cpu, "pressure: ladder rung table");
+  CheckEntryIsOnlyOnGpu(on_gpu, on_cpu, "pressure: ladder launch state");
 }
 
 TEST(BuildPressureMemoryEstimate, LaterLimits_CountTheOnePieceEntriesOnly) {

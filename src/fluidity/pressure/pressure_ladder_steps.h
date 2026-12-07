@@ -34,9 +34,9 @@
 //   error           m3/s. The volume error of a cell that the pass still has to correct; the remaining error is what is
 //                   left after a correction
 // Owns:    kMaxDirectSolveCells, kMaxLadderRungs, kNoCoarseCell, kNoMergeSizeLevel, kBlockCellPlaces, LadderRung,
-//          LadderBlobEnd, kPassLadderScales, kPassLadderDiagonals, kPassLadderOwnWeights,
-//          kPassLadderConnectionWeights, kPassLadderFactors, ToLadderDiagonalFailureKey, ToLadderScaleFailureKey,
-//          ToLadderOwnWeightFailureKey, ToLadderConnectionFailureKey,
+//          LadderBlobEnd, LadderLaunchState, kLadderLaunchStateBytes, kPassLadderScales, kPassLadderDiagonals,
+//          kPassLadderOwnWeights, kPassLadderConnectionWeights, kPassLadderFactors, ToLadderDiagonalFailureKey,
+//          ToLadderScaleFailureKey, ToLadderOwnWeightFailureKey, ToLadderConnectionFailureKey,
 //          ToLadderFactorFailureKey, kPassLadderInputs, kPassLadderInputTotals, kPassLadderResults,
 //          kPassLadderResultMeans, ToLadderInputFailureKey, ToLadderInputTotalFailureKey, ToLadderResultFailureKey,
 //          ToLadderResultMeanFailureKey, kLadderJacobiWeight, ComputeJacobiDownCorrection, ComputeRemainingError,
@@ -51,6 +51,10 @@
 //          ComputeMergingSizeLevelOfEquation, ComputeCoarseConnectionKeyOfRungZeroAt, ComputeCoarseConnectionKeyAt,
 //          ComputeCoarseConnectionWeightOfOrderedAt, ApplyCoarseConnectionAt, ApplyCoarseOwnWeightAt,
 //          ComputeTerminalCellCountOfBlobAt, ApplyTerminalBlobAt, ComputeFactorValueCountOfBlobAt,
+//          ComputeIsLastKeptEntryAt, ComputeGroupHeadFlagAt, ApplyGroupStartAt, ComputeContinuingFlagOfCellAt,
+//          ApplyContinuingCellAt, ComputeSizeLevelOfContinuingMemberAt, ApplyMergedKeysAt, ComputeNewCellFlagAt,
+//          ApplyNextRungCellAt, ComputeFits, ApplyFactorRoomAt, ComputeFactorOffsetAt,
+//          kPassLadderTerminalSolves, ToLadderTerminalSolveFailureKey,
 //          LadderCellConnections, FindConnectionsOfCell, ComputeDiagonalOfCell, ComputeEquationsOfCell,
 //          FindPlaceOfCellIn, ApplyBlobFactorAt, CheckInputErrorAt, ApplyVolumeErrorValueAt,
 //          ApplyWeightedCorrectionValueAt, ApplyShareOfBlobAt, ApplyInputErrorAt, FindCoarseCellOfRungCell,
@@ -118,15 +122,18 @@ static_assert(kPassLadderConnectionWeights < kPassLadderFactors, "the passes are
 static_assert(kPassLadderFactors < kFailureKeyPassLimit, "a pass number must fit the failure key");
 
 // The passes of the failure keys of ApplyPressureLadder, after those of the build, in the order the CPU half checks
-// them: the volume error of each equation cell (by cell place), the total of each blob, the correction of each
-// equation cell (by cell place) and last the mean of each blob.
+// them: the volume error of each equation cell (by cell place), the total of each blob, the direct solve of each blob
+// that ends (a fault of FluidiTy: more unknowns than a factor holds), the correction of each equation cell (by cell
+// place) and last the mean of each blob.
 inline constexpr std::uint32_t kPassLadderInputs = 6;
 inline constexpr std::uint32_t kPassLadderInputTotals = 7;
-inline constexpr std::uint32_t kPassLadderResults = 8;
-inline constexpr std::uint32_t kPassLadderResultMeans = 9;
+inline constexpr std::uint32_t kPassLadderTerminalSolves = 8;
+inline constexpr std::uint32_t kPassLadderResults = 9;
+inline constexpr std::uint32_t kPassLadderResultMeans = 10;
 static_assert(kPassLadderFactors < kPassLadderInputs, "the passes of the pass follow those of the build");
 static_assert(kPassLadderInputs < kPassLadderInputTotals, "the passes are in the order the CPU half checks them");
-static_assert(kPassLadderInputTotals < kPassLadderResults, "the passes are in the CPU order");
+static_assert(kPassLadderInputTotals < kPassLadderTerminalSolves, "the passes are in the CPU order");
+static_assert(kPassLadderTerminalSolves < kPassLadderResults, "the passes are in the CPU order");
 static_assert(kPassLadderResults < kPassLadderResultMeans, "the passes are in the CPU order");
 static_assert(kPassLadderResultMeans < kFailureKeyPassLimit, "a pass number must fit the failure key");
 
@@ -182,6 +189,12 @@ FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ToLadderFactorFailureKey(std::uint6
   return ToPressureFailureKey(kPassLadderFactors, blob_index, 0, 1);
 }
 
+// The failure key of the direct solve of blob `blob_index` in a pass, when the blob has a factor and more unknowns than
+// kMaxDirectSolveCells (a fault of FluidiTy; the failure is kInternalFault with the blob index as magnitude).
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ToLadderTerminalSolveFailureKey(std::uint64_t blob_index) noexcept {
+  return ToPressureFailureKey(kPassLadderTerminalSolves, blob_index, 0, 1);
+}
+
 // Where one rung of the ladder (rung 1 and up) keeps its arrays inside the buffers' ladder arrays. The rung's cells are
 // ladder_own_weights[first_cell, first_cell + cell_count); its connections are ladder_connection_weights and
 // ladder_connection_ends[first_connection, first_connection + connection_count), ascending by end pair. The step from
@@ -198,6 +211,22 @@ struct LadderRung {
   std::uint32_t lower_cell_count = 0;
   std::uint32_t member_count = 0;
 };
+
+// What the launches of the ladder keep in one record between launches (on the GPU, in the buffers): the status record
+// (the smallest failure key offered), the failure that the launch with write_key set writes (the fault until then), the
+// largest size level found, and the counts a launch hands the CPU half. 64 bytes.
+struct LadderLaunchState {
+  PressureStatusRecord status;
+  PressureFailure failure;
+  std::int32_t merge_size_level = kNoMergeSizeLevel;  // The largest size level among the cells that merge.
+  std::uint32_t kept_count = 0;  // The lower connections that leave a coarse connection.
+  std::uint32_t blobs_without_direct_solve = 0;  // The blobs whose factor found no room.
+  std::uint32_t reserved = 0;  // Keeps the size a multiple of 8.
+};
+
+// Bytes. The 16-byte status record, the 32-byte failure and four 4-byte words. Checked below.
+inline constexpr std::uint64_t kLadderLaunchStateBytes = 64;
+static_assert(sizeof(LadderLaunchState) == kLadderLaunchStateBytes, "the header states the state's size");
 
 // What the ladder keeps for one blob, by blob index. 16 bytes.
 struct LadderBlobEnd {
@@ -897,18 +926,22 @@ FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyCoarseOwnWeightAt(
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
-// What the cells of one blob at a rung are: entries [first_cell_entry, end_cell_entry) of `cells_by_blob` (the cells of
-// the rung listed by blob, each blob's in ascending cell: BuildGroupsByDestination).
-// Marks blob `blob_index` as ending at rung `rung` when it has from 1 to kMaxDirectSolveCells cells: writes its entry
-// of blob_ends and lists its cells from `first_listed` on in terminal_cells. `listed_before` is the exclusive prefix
-// sum over the blobs of the cells that the ending blobs list. Returns the cells the blob lists (0 when it does not
-// end). NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// The cells that blob `blob_index` lists when it ends at the rung whose cells are grouped by blob: the number of its
+// cells (entries first_of_group[blob_index] up to first_of_group[blob_index + 1] of the cells listed by blob), when
+// that is from 1 to kMaxDirectSolveCells, else 0 for a blob that does not end there.
 FLUIDITY_CPU_AND_GPU inline std::uint32_t
 ComputeTerminalCellCountOfBlobAt(const std::uint32_t* first_of_group, std::uint32_t blob_index) noexcept {
   const std::uint32_t cell_count = first_of_group[blob_index + 1] - first_of_group[blob_index];
   return cell_count > 0 && cell_count <= kMaxDirectSolveCells ? cell_count : 0;
 }
 
+// Marks blob `blob_index` as ending at rung `rung` when it has from 1 to kMaxDirectSolveCells cells: writes its entry
+// of blob_ends and lists its cells from `first_listed` on in terminal_cells, each blob's cells in ascending cell from
+// `cells_by_blob` (the cells of the rung listed by blob, BuildGroupsByDestination). `first_listed` is the number of
+// cells that the blobs before it and the earlier rungs list: the caller adds the exclusive prefix sum of
+// ComputeTerminalCellCountOfBlobAt to the cells listed on the rungs below.
+// clang-tidy: three lists and two counts of one width; the names say which is which.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline void ApplyTerminalBlobAt(
     const LadderStepArrays& arrays,
     const std::uint32_t* first_of_group,
@@ -942,6 +975,174 @@ ComputeFactorValueCountOfBlobAt(const LadderStepArrays& arrays, std::uint32_t bl
       ComputeUnknownCountOfBlob(blob_end.cell_count, arrays.blobs[blob_index].blob_class);
   return unknown_count * unknown_count;
 }
+
+// The integer steps that number the cells and connections of a rung from the sorted keys and the prefix sums that
+// base computes. Each one reads the entries it names and writes at most its own, so a launch of them has no race.
+// Entries here are positions in an order (a stable sort of indexes by key), and "kept" means the key is not
+// kNoConnectionKey.
+
+// Whether the entry at `position` of `order` is the last kept entry: its key is kept and the next entry's key is not,
+// or it is the last entry. Exactly one position is, when any entry is kept.
+FLUIDITY_CPU_AND_GPU constexpr bool ComputeIsLastKeptEntryAt(
+    const std::uint64_t* keys,
+    const std::uint32_t* order,
+    std::uint32_t entry_count,
+    std::uint32_t position
+) noexcept {
+  const bool is_kept = keys[order[position]] != kNoConnectionKey;
+  const bool is_last = position + 1 == entry_count || keys[order[position + 1]] == kNoConnectionKey;
+  return is_kept && is_last;
+}
+
+// The flag (1 or 0) of the entry at `position`: whether it starts a group of equal keys among the first `kept_count`
+// entries of `order`. An entry at or after kept_count has 0.
+FLUIDITY_CPU_AND_GPU constexpr std::uint32_t ComputeGroupHeadFlagAt(
+    const std::uint64_t* keys,
+    const std::uint32_t* order,
+    std::uint32_t kept_count,
+    std::uint32_t position
+) noexcept {
+  const bool is_kept = position < kept_count;
+  const bool is_head = position == 0 || keys[order[position]] != keys[order[position - 1]];
+  return is_kept && is_head ? 1U : 0U;
+}
+
+// Writes group_starts[head_sums[position]] = position when the entry at `position` starts a group, that is when the
+// inclusive prefix sum `head_sums` of the head flags (entry_count + 1 entries, exclusive scan layout) rises there.
+FLUIDITY_CPU_AND_GPU constexpr void
+ApplyGroupStartAt(const std::uint32_t* head_sums, std::uint32_t position, std::uint32_t* group_starts) noexcept {
+  if (head_sums[position + 1] != head_sums[position]) {
+    group_starts[head_sums[position]] = position;
+  }
+}
+
+// The flag (1 or 0) of cell `cell` of a rung: whether its blob has no terminal rung yet, so the cell continues to the
+// next rung.
+FLUIDITY_CPU_AND_GPU constexpr std::uint32_t ComputeContinuingFlagOfCellAt(
+    const LadderBlobEnd* blob_ends,
+    const std::uint32_t* blob_of_cell,
+    std::uint32_t cell
+) noexcept {
+  return blob_ends[blob_of_cell[cell]].terminal_rung == 0 ? 1U : 0U;
+}
+
+// Writes continuing[continuing_sums[cell]] = cell when the exclusive prefix sum `continuing_sums` of the continuing
+// flags rises at `cell`: the continuing cells listed in ascending cell.
+FLUIDITY_CPU_AND_GPU constexpr void
+ApplyContinuingCellAt(const std::uint32_t* continuing_sums, std::uint32_t cell, std::uint32_t* continuing) noexcept {
+  if (continuing_sums[cell + 1] != continuing_sums[cell]) {
+    continuing[continuing_sums[cell]] = cell;
+  }
+}
+
+// The size level of the cell that is entry `member` of the list of continuing cells. The rung merges the largest of
+// these (the caller takes the maximum over the members).
+FLUIDITY_CPU_AND_GPU inline int ComputeSizeLevelOfContinuingMemberAt(
+    const std::uint64_t* cell_ids,
+    const std::uint32_t* continuing,
+    std::uint32_t member
+) noexcept {
+  return ComputeSizeLevelOfCell(grid::CellId{.value = cell_ids[continuing[member]]});
+}
+
+// Writes the merged cell id and the blob of continuing entry `member`, the two keys the rung is sorted by.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: two id arrays and two output arrays of one width; the names say which is which.
+FLUIDITY_CPU_AND_GPU inline void ApplyMergedKeysAt(
+    const std::uint64_t* cell_ids,
+    const std::uint32_t* continuing,
+    const std::uint32_t* blob_of_cell,
+    std::int32_t merge_size_level,
+    std::uint32_t member,
+    std::uint64_t* merged_ids,
+    std::uint64_t* blob_keys
+) noexcept {
+  const grid::CellId cell = {.value = cell_ids[continuing[member]]};
+  merged_ids[member] = ComputeMergedCellId(cell, merge_size_level).value;
+  blob_keys[member] = blob_of_cell[continuing[member]];
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// The flag (1 or 0) of position `position` in the list of members sorted by (merged id, blob): whether it starts a new
+// coarse cell, that is differs from the position before in merged id or blob.
+FLUIDITY_CPU_AND_GPU constexpr std::uint32_t ComputeNewCellFlagAt(
+    const std::uint64_t* merged_ids,
+    const std::uint64_t* blob_keys,
+    const std::uint32_t* sorted_members,
+    std::uint32_t position
+) noexcept {
+  const std::uint32_t member = sorted_members[position];
+  const bool is_first = position == 0 || merged_ids[member] != merged_ids[sorted_members[position - 1]]
+      || blob_keys[member] != blob_keys[sorted_members[position - 1]];
+  return is_first ? 1U : 0U;
+}
+
+// Numbers the coarse cell of the member at sorted position `position`: coarse_of_lower of the member's lower cell is
+// the inclusive count of new cells up to it, less one; the position that starts a coarse cell also writes its merged
+// id and blob. `cell_sums` is the exclusive prefix sum of the new cell flags (member_count + 1 entries).
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: three id arrays and three output arrays; the names say which is which.
+FLUIDITY_CPU_AND_GPU inline void ApplyNextRungCellAt(
+    const std::uint64_t* merged_ids,
+    const std::uint64_t* blob_keys,
+    const std::uint32_t* sorted_members,
+    const std::uint32_t* continuing,
+    const std::uint32_t* cell_sums,
+    std::uint32_t position,
+    std::uint32_t* coarse_of_lower,
+    std::uint64_t* new_ids,
+    std::uint32_t* blob_of_next
+) noexcept {
+  const std::uint32_t member = sorted_members[position];
+  coarse_of_lower[continuing[member]] = cell_sums[position + 1] - 1;
+  if (cell_sums[position + 1] != cell_sums[position]) {
+    new_ids[cell_sums[position]] = merged_ids[member];
+    blob_of_next[cell_sums[position]] = static_cast<std::uint32_t>(blob_keys[member]);
+  }
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// Whether the factor of a blob finds room: the blob has no unknown (`value` 0), or its values end at or below `room`
+// after the `value_sum` values of the blobs before it. A blob that does not fit takes no room, and neither does any
+// later blob with an unknown, because `value_sum` counts the values of every blob before it, fitting or not.
+// clang-tidy: three counts of values; the names say which is which.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU constexpr bool
+ComputeFits(std::uint32_t value, std::uint32_t value_sum, std::uint32_t room) noexcept {
+  return value == 0 || std::uint64_t{value_sum} + value <= room;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// Writes fit_values[blob_index], the values of the blob's factor when it fits and 0 when it does not, and returns
+// whether it fits; the caller counts the blobs that do not.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU constexpr bool ApplyFactorRoomAt(
+    const std::uint32_t* values,
+    const std::uint32_t* value_sums,
+    std::uint32_t room,
+    std::uint32_t blob_index,
+    std::uint32_t* fit_values
+) noexcept {
+  const bool is_fitting = ComputeFits(values[blob_index], value_sums[blob_index], room);
+  fit_values[blob_index] = is_fitting ? values[blob_index] : 0U;
+  return is_fitting;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// The offset of blob `blob_index`'s factor in direct_solve_factors: its place in the prefix sum of the fitting values,
+// or grid::kNoIndex when it does not fit.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU constexpr std::uint32_t ComputeFactorOffsetAt(
+    const std::uint32_t* values,
+    const std::uint32_t* value_sums,
+    const std::uint32_t* fit_sums,
+    std::uint32_t room,
+    std::uint32_t blob_index
+) noexcept {
+  const bool is_fitting = ComputeFits(values[blob_index], value_sums[blob_index], room);
+  return is_fitting ? fit_sums[blob_index] : grid::kNoIndex;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
 // Computes the connections of cell `cell` of rung `rung` (1 and up) as the places of the entries to visit: the high-end
 // entries [high_first, high_end) of high_end_lists (add `rung`'s first_connection for the entry's place in the lists),
@@ -1178,7 +1379,8 @@ ApplyShareOfBlobAt(const PressureBlob* blobs, std::uint32_t blob_index, double* 
 // Writes errors[equation_index]: the volume error of the equation's cell, less its share of the blob's input total when
 // the blob is kSealed (`totals_per_volume` by blob, from ApplyShareOfBlobAt).
 // clang-tidy: the volume errors by cell place and the shares by blob are two arrays of the call, named for what they
-// hold. NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// hold.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline void ApplyInputErrorAt(
     const LadderStepArrays& arrays,
     const double* volume_error,
@@ -1349,7 +1551,7 @@ FLUIDITY_CPU_AND_GPU inline void ApplyUpCorrectionAt(
 // The part of the pass down at blob `blob_index` when it ends at `rung`: a direct solve with its factor, or the Jacobi
 // pass down on each of its cells when it has no factor. The vectors are those of the rung. A blob of more than
 // kMaxDirectSolveCells unknowns with a factor is a fault of FluidiTy (kInternalFault, magnitude the blob index, pass
-// kPassLadderFactors at the blob index).
+// kPassLadderTerminalSolves at the blob index).
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyTerminalBlobDownAt(
     const LadderStepArrays& arrays,
@@ -1374,7 +1576,7 @@ FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyTerminalBlobDownAt(
       ComputeUnknownCountOfBlob(blob_end.cell_count, arrays.blobs[blob_index].blob_class);
   if (unknown_count > kMaxDirectSolveCells) {
     return {
-        .failure_key = ToLadderFactorFailureKey(blob_index),
+        .failure_key = ToLadderTerminalSolveFailureKey(blob_index),
         .failure =
             PressureFailure{.error = PressureError::kInternalFault, .magnitude = static_cast<double>(blob_index)},
     };

@@ -393,8 +393,9 @@ void ApplyScaleKeptErrorOnce(void* context, int iteration_count, double* kept_er
 
 // After iteration 1 the kept error is cut to a billionth of itself, so it passes the stop rule while the pressure is
 // still far from the solution: the first check fails. The solve must then rebuild the error from p (b - A p) and go on
-// to an accepted result. A solver that keeps iterating on the kept error, with its old rz, never sees the true error
-// again: it fails the check again and again until max_iterations, so it returns kNotConverged.
+// to an accepted result. A solver that keeps iterating on the kept error, with its old rz, never moves p enough to pass
+// the check, which reads the true error: it fails with kNotConverged, or with kEquationsNotPositive once the kept error
+// reaches exactly 0 and rz with it.
 TEST(SolvePressure, KeptErrorFarBelowTheTrueError_IsRebuiltFromThePressure) {
   std::optional<ColumnSolve> solve = BuildColumnSolve();
   ASSERT_TRUE(solve.has_value());

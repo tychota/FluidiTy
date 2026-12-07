@@ -109,7 +109,8 @@ bool BuildCase(
     const LiquidRule& rule,
     bool close_plane,
     bool is_scaled,
-    Case& scene_case
+    Case& scene_case,
+    std::uint32_t direct_solve_room = 0
 ) {
   EXPECT_TRUE(cpu_grid.has_value() && gpu_grid.has_value()) << name;
   if (!cpu_grid.has_value() || !gpu_grid.has_value()) {
@@ -118,7 +119,7 @@ bool BuildCase(
   scene_case.name = name;
   scene_case.cpu_grid = std::make_unique<grid::TestGrid>(std::move(*cpu_grid));
   const grid::StaggeredGrid& staggered_grid = scene_case.cpu_grid->grid;
-  const BufferSizes sizes = BuildLadderBufferSizes(staggered_grid.counts().cell_blocks, 0);
+  const BufferSizes sizes = BuildLadderBufferSizes(staggered_grid.counts().cell_blocks, direct_solve_room);
   scene_case.cpu_scene = BuildLadderScene(staggered_grid, sizes, rule);
   EXPECT_NE(scene_case.cpu_scene, nullptr) << name;
   if (scene_case.cpu_scene == nullptr) {
@@ -196,6 +197,29 @@ std::vector<std::unique_ptr<Case>> BuildCases() {
     cases.push_back(std::move(mixed));
   }
   return cases;
+}
+
+// The mixed-size scene (a sealed blob and an open blob of 76 cells each, two sizes of cell) with `direct_solve_room`
+// doubles of direct-solve room (0: the default of 32 per cell place). False, with a failed expectation, when a build
+// failed.
+bool BuildMixedSizeCase(bool is_scaled, std::uint32_t direct_solve_room, Case& scene_case) {
+  const contact::DomainBox split_box = {
+      .low_corner = {.x = 0.2, .y = 0.1, .z = 0.1},
+      .high_corner = {.x = 0.6, .y = 0.3, .z = 0.3},
+  };
+  const auto is_in_a_blob = [](grid::CellId /*cell*/, Vec3 centre) {
+    return centre.x < 0.3 || centre.x > 0.5;
+  };
+  return BuildCase(
+      is_scaled ? "mixed-size, scaled" : "mixed-size",
+      BuildTwoLevelGrid(RunOn::kCpu, {}, 0.05, {.x = 8, .y = 4, .z = 4}, split_box),
+      BuildTwoLevelGrid(RunOn::kGpu, {}, 0.05, {.x = 8, .y = 4, .z = 4}, split_box),
+      is_in_a_blob,
+      true,
+      is_scaled,
+      scene_case,
+      direct_solve_room
+  );
 }
 
 // Reads the whole of a buffer on either processor to the CPU.
@@ -284,7 +308,10 @@ SideResult BuildSideResult(Case& scene_case, bool is_gpu) {
   if (is_gpu) {
     side.result = ReadWhole(output->buffer());
   } else {
-    side.result.assign(output->data(), output->data() + scene_case.volume_error.size());
+    side.result.resize(scene_case.volume_error.size());
+    for (std::size_t place = 0; place < side.result.size(); ++place) {
+      side.result[place] = output->data()[place];
+    }
   }
   return side;
 }
@@ -470,6 +497,83 @@ TEST(PressureLadder, VolumeErrorNotFinite_OnGpuReportsTheCpuFailure) {
   EXPECT_EQ(gpu.error().error, cpu.error().error);
   EXPECT_EQ(gpu.error().cell_index.value, cpu.error().cell_index.value);
   EXPECT_EQ(gpu.error().cell_index.value, first_place);
+}
+
+// Sets the squeeze allowance of the last equation of each blob to infinity, in the equations of `arrays` on either
+// processor. False, with a failed expectation, when a copy failed.
+bool ApplyInfiniteSqueezeToLastEquationOfEachBlob(PressureArrays& arrays, const PressureEquations& equations) {
+  std::vector<CellEquation> cell_equations = ReadWhole(arrays.cell_equations);
+  std::vector<bool> is_poisoned(equations.blobs.size(), false);
+  for (std::uint32_t equation = equations.equation_count; equation > 0; --equation) {
+    const std::uint32_t blob = cell_equations[equation - 1].blob_index;
+    if (!is_poisoned[blob]) {
+      is_poisoned[blob] = true;
+      cell_equations[equation - 1].squeeze_allowance = std::numeric_limits<double>::infinity();
+    }
+  }
+  const std::expected<void, BufferError> written =
+      WriteBuffer<CellEquation>(std::span<const CellEquation>(cell_equations), arrays.cell_equations);
+  EXPECT_TRUE(written.has_value());
+  return written.has_value();
+}
+
+TEST(PressureLadder, OwnWeightsNotFinite_OnGpuReportsTheCpuFailure) {
+  // A build stage that offers keys: two coarse cells of rung 1 have an own weight that is not finite, one in each blob.
+  // The GPU reports the failure the CPU does (the first blob's cell), through the status read and the second launch of
+  // its stage.
+  Case scene_case;
+  ASSERT_TRUE(BuildMixedSizeCase(false, 0, scene_case));
+  ASSERT_TRUE(ApplyInfiniteSqueezeToLastEquationOfEachBlob(
+      ToPressureArrays(*scene_case.cpu_scene->held.buffers),
+      scene_case.cpu_equations
+  ));
+  ASSERT_TRUE(ApplyInfiniteSqueezeToLastEquationOfEachBlob(
+      ToPressureArrays(*scene_case.mirror->held.buffers),
+      scene_case.gpu_equations
+  ));
+  const auto cpu = BuildPressureLadder(scene_case.cpu_equations, nullptr, *scene_case.cpu_scene->held.buffers);
+  const auto gpu = BuildPressureLadder(scene_case.gpu_equations, nullptr, *scene_case.mirror->held.buffers);
+  ASSERT_FALSE(cpu.has_value());
+  ASSERT_FALSE(gpu.has_value());
+  EXPECT_EQ(cpu.error().error, PressureError::kNotFinite);
+  EXPECT_EQ(gpu.error().error, cpu.error().error);
+  EXPECT_EQ(gpu.error().cell_index.value, cpu.error().cell_index.value);
+  EXPECT_EQ(gpu.error().cell_index.value, scene_case.cpu_equations.blobs[0].first_cell_index.value);
+  // The failed build leaves no ladder on either side.
+  EXPECT_EQ(ToPressureArrays(*scene_case.mirror->held.buffers).built_ladder.equations_build_number, 0U);
+}
+
+TEST(PressureLadder, DirectSolveRoomRunningOut_OnGpuMatchesCpu) {
+  // The room holds the factor of the first blob and no more, so the second blob has no factor and gets one weighted
+  // Jacobi pass down and one up at its terminal rung. The room's prefix rule and the pass of such a blob are the CPU's.
+  Case sizing_case;
+  ASSERT_TRUE(BuildMixedSizeCase(false, 0, sizing_case));
+  const SideResult sizing = BuildSideResult(sizing_case, false);
+  ASSERT_GE(sizing.rung_count, 2);
+  const PressureArrays& sizing_arrays = ToPressureArrays(*sizing_case.cpu_scene->held.buffers);
+  ASSERT_EQ(sizing_case.cpu_equations.blobs.size(), 2U);
+  std::vector<std::uint32_t> values;
+  for (std::uint32_t blob = 0; blob < 2; ++blob) {
+    const std::uint32_t unknown_count = ComputeUnknownCountOfBlob(
+        sizing_arrays.ladder_blob_ends.data()[blob].cell_count,
+        sizing_case.cpu_equations.blobs[blob].blob_class
+    );
+    values.push_back(unknown_count * unknown_count);
+  }
+  ASSERT_GT(values[0], 0U);
+  ASSERT_GT(values[1], 0U);
+  Case scene_case;
+  ASSERT_TRUE(BuildMixedSizeCase(false, values[0], scene_case));
+  const SideResult cpu = BuildSideResult(scene_case, false);
+  const SideResult gpu = BuildSideResult(scene_case, true);
+  ASSERT_GE(cpu.rung_count, 2);
+  ASSERT_EQ(cpu.rung_count, gpu.rung_count);
+  const PressureArrays& cpu_arrays = ToPressureArrays(*scene_case.cpu_scene->held.buffers);
+  EXPECT_EQ(cpu_arrays.built_ladder.blobs_without_direct_solve, 1U);
+  EXPECT_EQ(cpu_arrays.built_ladder.direct_solve_values_used, values[0]);
+  CheckSameLadder(cpu_arrays, ToPressureArrays(*scene_case.mirror->held.buffers), scene_case.name + ", room out");
+  ASSERT_EQ(cpu.result.size(), gpu.result.size());
+  CheckSameDoubles(cpu.result, gpu.result, cpu.result.size(), "pass result, room out");
 }
 
 TEST(PressureLadder, ArrayOnTheCpuBesideBuffersOnTheGpu_IsRunOnCallFailed) {

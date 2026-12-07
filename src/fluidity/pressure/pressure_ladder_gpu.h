@@ -5,10 +5,9 @@
 //   without including a CUDA header.
 //
 // Idea: the CPU half has checked the call (the equations are current, every array is on the GPU) and chooses the order
-// of
-//   the launches, one stage at a time. The functions here are those launches: thin grid-stride loops over the per-item
-//   steps of pressure/pressure_ladder_steps.h, which a CPU test runs over every thread of a launch in launch order and
-//   in reverse. The sorts, the groupings and the prefix sums between launches are base's (BuildStableOrder,
+//   of the launches, one stage at a time. The functions here are those launches: thin grid-stride loops over the
+//   per-item steps of pressure/pressure_ladder_steps.h, which a CPU test runs over every thread of a launch in launch
+//   order and in reverse. The sorts, the groupings and the prefix sums between launches are base's (BuildStableOrder,
 //   BuildGroupsByDestination, ComputeExclusivePrefixSum), which run on the GPU and give the CPU's bytes. Each coarse
 //   cell is one thread over its fixed list of members, each coarse connection one thread over its fixed list of lower
 //   connections, each cell of a rung one thread over the connections at it (the steps' header gives the order that
@@ -24,14 +23,12 @@
 //   root of the Cholesky factor is IEEE 754's exact rounding on both.
 //
 // Stack: ptxas (-Xptxas=-v) sizes the frame of each function; kLadderStackBytes states the largest and the GPU test
-// pins it. The
-//   factor of a direct solve is built in place in the buffers' direct_solve_factors (up to 32 x 32 doubles, 8 KB, never
-//   on the stack); the stack holds at most the 32 values of one triangular solve (256 bytes) and the 64 sorted keys of
-//   one cell block of rung 1 (1,024 bytes).
+//   pins it. The factor of a direct solve is built in place in the buffers' direct_solve_factors (up to 32 x 32
+//   doubles, 8 KB, never on the stack); the stack holds at most the 32 values of one triangular solve (256 bytes) and
+//   the 64 sorted keys of one cell block of rung 1 (1,024 bytes).
 //
 // Owns:    LadderGpuState, kLadderGpuStateBytes, LadderGpuCall, kLadderStackBytes, ReadLadderStackOnGpu and the
-// launches
-//          declared below
+//          launches declared below
 // Uses:    RunOnCallStatus (base/run_on_call.h), LadderStepArrays, LadderRungOneCall, LadderRungOneOutputs
 //          (pressure/pressure_ladder_steps.h), PressureStatusRecord (pressure/pressure_status_record.h),
 //          PressureFailure (pressure/pressure_error.h), EquationGpuWork (pressure/pressure_equations_gpu.h)
@@ -51,21 +48,12 @@
 
 namespace fluidity::pressure {
 
-// What a call keeps on the GPU: the status record (the smallest failure key offered), the failure that the launch with
-// write_key set writes (the fault until then), the largest size level found, and the counts a launch hands the CPU
-// half.
-struct LadderGpuState {
-  PressureStatusRecord status;
-  PressureFailure failure;
-  std::int32_t merge_size_level = kNoMergeSizeLevel;  // The largest size level among the cells that merge.
-  std::uint32_t kept_count = 0;  // The lower connections that leave a coarse connection.
-  std::uint32_t blobs_without_direct_solve = 0;  // The blobs whose factor found no room.
-  std::uint32_t reserved = 0;  // Keeps the size a multiple of 8.
-};
+// What the ladder keeps on the GPU between launches, in the buffers (pressure/pressure_buffers_access.h): the record of
+// LadderLaunchState (pressure/pressure_ladder_steps.h).
+using LadderGpuState = LadderLaunchState;
 
-// Bytes. The 16-byte status record, the 32-byte failure and four 4-byte words. Checked below.
-inline constexpr std::uint64_t kLadderGpuStateBytes = 64;
-static_assert(sizeof(LadderGpuState) == kLadderGpuStateBytes, "the header states the state's size");
+// Bytes. As kLadderLaunchStateBytes.
+inline constexpr std::uint64_t kLadderGpuStateBytes = kLadderLaunchStateBytes;
 
 // The arguments every launch reads: the arrays, and `write_key`, which is kNoFailureKey for a launch that offers keys
 // and the smallest key found for the launch that writes the failure (it computes every item again and writes the

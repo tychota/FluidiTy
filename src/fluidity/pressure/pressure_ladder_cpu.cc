@@ -175,7 +175,8 @@ std::expected<void, PressureFailure> CheckInputs(
   const bool is_gpu_room_enough = run_on == RunOn::kCpu
       || (arrays.connection_offsets.size() >= cell_place_count + 1 && arrays.ladder_scan.size() >= face_place_count + 1
           && arrays.ladder_high_end_lists.size() >= arrays.ladder_connection_weights.size()
-          && arrays.ladder_high_end_starts.size() >= arrays.ladder_own_weights.size() + kMaxLadderRungs);
+          && arrays.ladder_high_end_starts.size() >= arrays.ladder_own_weights.size() + kMaxLadderRungs
+          && arrays.ladder_rung_table.size() >= kMaxLadderRungs && arrays.ladder_launch_state.size() >= 1);
   if (!is_cell_room_enough || !is_face_room_enough || !is_order_room_enough || !is_gpu_room_enough) {
     return BuildFailure(PressureError::kBadInput);
   }
@@ -1282,12 +1283,13 @@ std::expected<void, PressureFailure> CheckBufferCall(const std::expected<void, B
   return {};
 }
 
-// For this file only: what one call on the GPU holds: the arguments of the launches and the state, the status record,
-// the failure and the counts, on the GPU, and the table of the rungs on the GPU.
+// For this file only: what one call on the GPU uses: the arguments of the launches, and the buffers' state (the status
+// record, the failure and the counts) and table of the rungs, both on the GPU and kept in the buffers, so that no call
+// allocates.
 struct GpuRun {
   LadderGpuCall call{};
-  Buffer<LadderGpuState> state;
-  Buffer<LadderRung> rung_table;
+  Buffer<LadderGpuState>* state = nullptr;
+  Buffer<LadderRung>* rung_table = nullptr;
 };
 
 // For this file only: the arrays every launch reads, from the buffers and the equations.
@@ -1315,20 +1317,16 @@ LadderStepArrays BuildGpuArrays(
   };
 }
 
-// For this file only: the call, its state (reset) and the table of the rungs (zeros, until WriteRungTable).
+// For this file only: the call, the buffers' state (reset) and the buffers' table of the rungs, which the build writes
+// (WriteRungTable) before its direct solves and every pass reads as the build left it.
 std::expected<GpuRun, PressureFailure>
 BuildGpuRun(const PressureEquations& equations, PressureArrays& arrays, const double* connection_scale) {
-  std::expected<Buffer<LadderGpuState>, BufferError> state = BuildBuffer<LadderGpuState>(RunOn::kGpu, 1);
-  if (!state.has_value()) {
-    return std::unexpected(ToPressureFailure(state.error(), kLadderGpuStateBytes));
+  if (arrays.ladder_launch_state.size() < 1 || arrays.ladder_rung_table.size() < kMaxLadderRungs) {
+    return BuildFailure(PressureError::kBadInput);
   }
-  std::expected<Buffer<LadderRung>, BufferError> rung_table = BuildBuffer<LadderRung>(RunOn::kGpu, kMaxLadderRungs);
-  if (!rung_table.has_value()) {
-    return std::unexpected(ToPressureFailure(rung_table.error(), kMaxLadderRungs * sizeof(LadderRung)));
-  }
-  GpuRun run = {.state = std::move(*state), .rung_table = std::move(*rung_table)};
-  run.call.arrays = BuildGpuArrays(equations, arrays, connection_scale, run.rung_table.data());
-  if (const std::expected<void, PressureFailure> started = CheckLaunch(ResetLadderStateOnGpu(run.state.data()));
+  GpuRun run = {.state = &arrays.ladder_launch_state, .rung_table = &arrays.ladder_rung_table};
+  run.call.arrays = BuildGpuArrays(equations, arrays, connection_scale, run.rung_table->data());
+  if (const std::expected<void, PressureFailure> started = CheckLaunch(ResetLadderStateOnGpu(run.state->data()));
       !started.has_value()) {
     return std::unexpected(started.error());
   }
@@ -1336,9 +1334,9 @@ BuildGpuRun(const PressureEquations& equations, PressureArrays& arrays, const do
 }
 
 // For this file only: copies the rung table of the ladder to the GPU, for the launches that read it.
-std::expected<void, PressureFailure> WriteRungTable(GpuRun& run, const BuiltLadder& ladder) {
+std::expected<void, PressureFailure> WriteRungTable(const GpuRun& run, const BuiltLadder& ladder) {
   const std::expected<void, BufferError> written =
-      WriteBuffer<LadderRung>(std::span<const LadderRung>(ladder.rungs.data(), kMaxLadderRungs), run.rung_table);
+      WriteBuffer<LadderRung>(std::span<const LadderRung>(ladder.rungs.data(), kMaxLadderRungs), *run.rung_table);
   if (!written.has_value()) {
     return std::unexpected(ToPressureFailure(written.error(), kMaxLadderRungs * sizeof(LadderRung)));
   }
@@ -1371,16 +1369,16 @@ std::expected<std::uint32_t, PressureFailure> ReadWord(const Buffer<std::uint32_
 // the state, which is the failure of the stage. The smallest key is the CPU half's first failure of the stage.
 template <typename Launch>
 std::expected<void, PressureFailure> ApplyStageOnGpu(GpuRun& run, Launch launch) {
-  if (const std::expected<void, PressureFailure> started = CheckLaunch(ResetLadderStatusOnGpu(run.state.data()));
+  if (const std::expected<void, PressureFailure> started = CheckLaunch(ResetLadderStatusOnGpu(run.state->data()));
       !started.has_value()) {
     return started;
   }
   run.call.write_key = kNoFailureKey;
-  if (const std::expected<void, PressureFailure> offered = CheckLaunch(launch(run.call, run.state.data()));
+  if (const std::expected<void, PressureFailure> offered = CheckLaunch(launch(run.call, run.state->data()));
       !offered.has_value()) {
     return offered;
   }
-  const std::expected<LadderGpuState, PressureFailure> offers = ReadGpuState(run.state);
+  const std::expected<LadderGpuState, PressureFailure> offers = ReadGpuState(*run.state);
   if (!offers.has_value()) {
     return std::unexpected(offers.error());
   }
@@ -1392,12 +1390,12 @@ std::expected<void, PressureFailure> ApplyStageOnGpu(GpuRun& run, Launch launch)
     return BuildFailure(PressureError::kInternalFault);
   }
   run.call.write_key = failure_key;
-  const std::expected<void, PressureFailure> written_launch = CheckLaunch(launch(run.call, run.state.data()));
+  const std::expected<void, PressureFailure> written_launch = CheckLaunch(launch(run.call, run.state->data()));
   run.call.write_key = kNoFailureKey;
   if (!written_launch.has_value()) {
     return written_launch;
   }
-  const std::expected<LadderGpuState, PressureFailure> written = ReadGpuState(run.state);
+  const std::expected<LadderGpuState, PressureFailure> written = ReadGpuState(*run.state);
   if (!written.has_value()) {
     return std::unexpected(written.error());
   }
@@ -1480,9 +1478,9 @@ std::expected<void, PressureFailure> ComputeScanOnGpu(const GpuLadderBuild& buil
 // does: the merge size level, the counts of the blocks, their prefix sum, the numbering.
 std::expected<void, PressureFailure> BuildRungOneCellsOnGpu(GpuLadderBuild& build) {
   PressureArrays& arrays = *build.arrays;
-  GpuRun& run = *build.run;
+  const GpuRun& run = *build.run;
   BuiltLadder& ladder = arrays.built_ladder;
-  if (const std::expected<void, PressureFailure> reset = CheckLaunch(ResetLadderStateOnGpu(run.state.data()));
+  if (const std::expected<void, PressureFailure> reset = CheckLaunch(ResetLadderStateOnGpu(run.state->data()));
       !reset.has_value()) {
     return reset;
   }
@@ -1495,11 +1493,11 @@ std::expected<void, PressureFailure> BuildRungOneCellsOnGpu(GpuLadderBuild& buil
       .blob_cell_count = arrays.curvature_cell_order.data(),
       .merge_size_level = kNoMergeSizeLevel,
   };
-  if (const std::expected<void, PressureFailure> found = CheckLaunch(FindMergeSizeLevelOnGpu(call, run.state.data()));
+  if (const std::expected<void, PressureFailure> found = CheckLaunch(FindMergeSizeLevelOnGpu(call, run.state->data()));
       !found.has_value()) {
     return found;
   }
-  const std::expected<LadderGpuState, PressureFailure> state = ReadGpuState(run.state);
+  const std::expected<LadderGpuState, PressureFailure> state = ReadGpuState(*run.state);
   if (!state.has_value()) {
     return std::unexpected(state.error());
   }
@@ -1556,7 +1554,7 @@ std::expected<void, PressureFailure> BuildRungOneCellsOnGpu(GpuLadderBuild& buil
 // writes nothing, when no cell continues.
 std::expected<bool, PressureFailure> BuildNextRungCellsOnGpu(GpuLadderBuild& build, std::uint32_t rung) {
   PressureArrays& arrays = *build.arrays;
-  GpuRun& run = *build.run;
+  const GpuRun& run = *build.run;
   BuiltLadder& ladder = arrays.built_ladder;
   const std::uint32_t lower_cell_count = ladder.rungs[rung - 1].cell_count;
   const std::uint32_t* blob_of_lower = build.blob_of_cell->data();
@@ -1591,16 +1589,16 @@ std::expected<bool, PressureFailure> BuildNextRungCellsOnGpu(GpuLadderBuild& bui
     return std::unexpected(listed.error());
   }
   const std::uint64_t* ids = arrays.air_pocket_order.data();
-  if (const std::expected<void, PressureFailure> set = CheckLaunch(SetMergeSizeLevelOnGpu(run.state.data(), 0));
+  if (const std::expected<void, PressureFailure> set = CheckLaunch(SetMergeSizeLevelOnGpu(run.state->data(), 0));
       !set.has_value()) {
     return std::unexpected(set.error());
   }
   if (const std::expected<void, PressureFailure> found =
-          CheckLaunch(FindMergeSizeLevelOfRungOnGpu(ids, continuing_cells, *member_count, run.state.data()));
+          CheckLaunch(FindMergeSizeLevelOfRungOnGpu(ids, continuing_cells, *member_count, run.state->data()));
       !found.has_value()) {
     return std::unexpected(found.error());
   }
-  const std::expected<LadderGpuState, PressureFailure> state = ReadGpuState(run.state);
+  const std::expected<LadderGpuState, PressureFailure> state = ReadGpuState(*run.state);
   if (!state.has_value()) {
     return std::unexpected(state.error());
   }
@@ -1786,7 +1784,7 @@ std::expected<void, PressureFailure> ApplyCoarseConnectionsOfRungOnGpu(GpuLadder
         !ordered.has_value()) {
       return ordered;
     }
-    if (const std::expected<void, PressureFailure> reset = CheckLaunch(ResetLadderStateOnGpu(run.state.data()));
+    if (const std::expected<void, PressureFailure> reset = CheckLaunch(ResetLadderStateOnGpu(run.state->data()));
         !reset.has_value()) {
       return reset;
     }
@@ -1794,12 +1792,12 @@ std::expected<void, PressureFailure> ApplyCoarseConnectionsOfRungOnGpu(GpuLadder
             arrays.connection_pairs.data(),
             arrays.crossed_piece_order.data(),
             lower_connection_count,
-            run.state.data()
+            run.state->data()
         ));
         !found.has_value()) {
       return found;
     }
-    const std::expected<LadderGpuState, PressureFailure> state = ReadGpuState(run.state);
+    const std::expected<LadderGpuState, PressureFailure> state = ReadGpuState(*run.state);
     if (!state.has_value()) {
       return std::unexpected(state.error());
     }
@@ -1993,7 +1991,7 @@ std::expected<void, PressureFailure> BuildDirectSolvesOnGpu(const GpuLadderBuild
       !summed.has_value()) {
     return summed;
   }
-  if (const std::expected<void, PressureFailure> reset = CheckLaunch(ResetLadderStateOnGpu(run.state.data()));
+  if (const std::expected<void, PressureFailure> reset = CheckLaunch(ResetLadderStateOnGpu(run.state->data()));
       !reset.has_value()) {
     return reset;
   }
@@ -2004,12 +2002,12 @@ std::expected<void, PressureFailure> BuildDirectSolvesOnGpu(const GpuLadderBuild
           room,
           build.blob_count,
           arrays.first_partial_of_group.data(),
-          run.state.data()
+          run.state->data()
       ));
       !fitted.has_value()) {
     return fitted;
   }
-  const std::expected<LadderGpuState, PressureFailure> state = ReadGpuState(run.state);
+  const std::expected<LadderGpuState, PressureFailure> state = ReadGpuState(*run.state);
   if (!state.has_value()) {
     return std::unexpected(state.error());
   }
@@ -2190,9 +2188,6 @@ std::expected<void, PressureFailure> ApplyPressureLadderOnGpu(
     return std::unexpected(built_run.error());
   }
   GpuRun& run = *built_run;
-  if (const std::expected<void, PressureFailure> written = WriteRungTable(run, ladder); !written.has_value()) {
-    return written;
-  }
   const std::uint32_t equation_count = equations.equation_count;
   const std::uint32_t rung_count = ladder.rung_count;
   const auto blob_count = static_cast<std::uint32_t>(equations.blobs.size());

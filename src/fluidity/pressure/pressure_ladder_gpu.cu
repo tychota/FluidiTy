@@ -226,10 +226,9 @@ __global__ void FindKeptCount(
 ) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < lower_connection_count; item += stride.item_step) {
-    const bool is_kept = keys[order[item]] != kNoConnectionKey;
-    const bool is_last = item + 1 == lower_connection_count || keys[order[item + 1]] == kNoConnectionKey;
-    if (is_kept && is_last) {
-      state->kept_count = static_cast<std::uint32_t>(item) + 1;
+    const auto position = static_cast<std::uint32_t>(item);
+    if (ComputeIsLastKeptEntryAt(keys, order, lower_connection_count, position)) {
+      state->kept_count = position + 1;
     }
   }
 }
@@ -243,8 +242,7 @@ __global__ void WriteGroupHeadFlags(
 ) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < entry_count; item += stride.item_step) {
-    const bool is_kept = item < kept_count;
-    flags[item] = is_kept && (item == 0 || keys[order[item]] != keys[order[item - 1]]) ? 1U : 0U;
+    flags[item] = ComputeGroupHeadFlagAt(keys, order, kept_count, static_cast<std::uint32_t>(item));
   }
 }
 
@@ -252,9 +250,7 @@ __global__ void
 WriteGroupStarts(const std::uint32_t* head_sums, std::uint32_t entry_count, std::uint32_t* group_starts) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < entry_count; item += stride.item_step) {
-    if (head_sums[item + 1] != head_sums[item]) {
-      group_starts[head_sums[item]] = static_cast<std::uint32_t>(item);
-    }
+    ApplyGroupStartAt(head_sums, static_cast<std::uint32_t>(item), group_starts);
   }
 }
 
@@ -349,7 +345,7 @@ __global__ void WriteContinuingFlags(
 ) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < cell_count; item += stride.item_step) {
-    flags[item] = call.arrays.blob_ends[blob_of_cell[item]].terminal_rung == 0 ? 1U : 0U;
+    flags[item] = ComputeContinuingFlagOfCellAt(call.arrays.blob_ends, blob_of_cell, static_cast<std::uint32_t>(item));
   }
 }
 
@@ -357,9 +353,7 @@ __global__ void
 WriteContinuingCells(const std::uint32_t* continuing_sums, std::uint32_t cell_count, std::uint32_t* continuing) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < cell_count; item += stride.item_step) {
-    if (continuing_sums[item + 1] != continuing_sums[item]) {
-      continuing[continuing_sums[item]] = static_cast<std::uint32_t>(item);
-    }
+    ApplyContinuingCellAt(continuing_sums, static_cast<std::uint32_t>(item), continuing);
   }
 }
 
@@ -371,7 +365,7 @@ __global__ void FindMergeSizeLevelOfRung(
 ) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < member_count; item += stride.item_step) {
-    const int level = ComputeSizeLevelOfCell(grid::CellId{.value = cell_ids[continuing[item]]});
+    const int level = ComputeSizeLevelOfContinuingMemberAt(cell_ids, continuing, static_cast<std::uint32_t>(item));
     atomicMax(&state->merge_size_level, level);
   }
 }
@@ -387,9 +381,15 @@ __global__ void WriteMergedKeys(
 ) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < member_count; item += stride.item_step) {
-    const grid::CellId cell = {.value = cell_ids[continuing[item]]};
-    merged_ids[item] = ComputeMergedCellId(cell, merge_size_level).value;
-    blob_keys[item] = blob_of_cell[continuing[item]];
+    ApplyMergedKeysAt(
+        cell_ids,
+        continuing,
+        blob_of_cell,
+        merge_size_level,
+        static_cast<std::uint32_t>(item),
+        merged_ids,
+        blob_keys
+    );
   }
 }
 
@@ -402,10 +402,7 @@ __global__ void WriteNewCellFlags(
 ) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < member_count; item += stride.item_step) {
-    const std::uint32_t member = sorted_members[item];
-    const bool is_first = item == 0 || merged_ids[member] != merged_ids[sorted_members[item - 1]]
-        || blob_keys[member] != blob_keys[sorted_members[item - 1]];
-    flags[item] = is_first ? 1U : 0U;
+    flags[item] = ComputeNewCellFlagAt(merged_ids, blob_keys, sorted_members, static_cast<std::uint32_t>(item));
   }
 }
 
@@ -422,12 +419,17 @@ __global__ void ApplyNextRungCells(
 ) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < member_count; item += stride.item_step) {
-    const std::uint32_t member = sorted_members[item];
-    coarse_of_lower[continuing[member]] = cell_sums[item + 1] - 1;
-    if (cell_sums[item + 1] != cell_sums[item]) {
-      new_ids[cell_sums[item]] = merged_ids[member];
-      blob_of_next[cell_sums[item]] = static_cast<std::uint32_t>(blob_keys[member]);
-    }
+    ApplyNextRungCellAt(
+        merged_ids,
+        blob_keys,
+        sorted_members,
+        continuing,
+        cell_sums,
+        static_cast<std::uint32_t>(item),
+        coarse_of_lower,
+        new_ids,
+        blob_of_next
+    );
   }
 }
 
@@ -436,11 +438,6 @@ __global__ void WriteFactorValueCounts(const LadderGpuCall call, std::uint32_t b
   for (std::size_t item = stride.first_item; item < blob_count; item += stride.item_step) {
     values[item] = ComputeFactorValueCountOfBlobAt(call.arrays, static_cast<std::uint32_t>(item));
   }
-}
-
-// Says whether blob `blob` has room: no unknown, or its values end at or below `room` after the values before it.
-__device__ bool ComputeFits(std::uint32_t value, std::uint32_t value_sum, std::uint32_t room) {
-  return value == 0 || std::uint64_t{value_sum} + value <= room;
 }
 
 __global__ void ApplyFactorRoom(
@@ -454,9 +451,7 @@ __global__ void ApplyFactorRoom(
 ) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < blob_count; item += stride.item_step) {
-    const bool is_fitting = ComputeFits(values[item], value_sums[item], room);
-    fit_values[item] = is_fitting ? values[item] : 0U;
-    if (!is_fitting) {
+    if (!ApplyFactorRoomAt(values, value_sums, room, static_cast<std::uint32_t>(item), fit_values)) {
       atomicAdd(&state->blobs_without_direct_solve, 1U);
     }
   }
@@ -472,8 +467,8 @@ __global__ void WriteFactorOffsets(
 ) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < blob_count; item += stride.item_step) {
-    const bool is_fitting = ComputeFits(values[item], value_sums[item], room);
-    call.arrays.blob_ends[item].factor_offset = is_fitting ? fit_sums[item] : grid::kNoIndex;
+    call.arrays.blob_ends[item].factor_offset =
+        ComputeFactorOffsetAt(values, value_sums, fit_sums, room, static_cast<std::uint32_t>(item));
   }
 }
 

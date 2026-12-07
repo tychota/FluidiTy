@@ -133,7 +133,9 @@ struct BuiltLadder {
 //                           magnitude is its build number. Nothing changes.
 //        kWrongGridVersion  `connection_scale` is bound to another grid version or block count than the equations
 //        kRunOnCallFailed   the buffers are on the GPU in a build without GPU code, or `connection_scale` is on another
-//                           processor than the buffers
+//                           processor than the buffers; on the GPU also a launch, a wait or a copy that failed, and a
+//                           sort, a grouping or a prefix sum of base that failed (no input of the module's own sizes
+//                           causes one)
 //        kBadInput          a scale of a connection that is not in 0..1 or not finite (face_piece_index is the first
 //                           such connection, magnitude the value); a smoothed cell (an equation of a blob above 32
 //                           equations) whose diagonal on rung 0, its squeeze allowance plus the weights of all its
@@ -146,7 +148,8 @@ struct BuiltLadder {
 //                           the coarse cell, of the lower coarse cell of the connection, or of the factor; magnitude
 //                           the value
 //        kOutOfMemory       the rungs need more cells, members, connections or terminal cells than the ladder arrays
-//                           of the buffers hold; magnitude is the bytes needed by the first array that is too small
+//                           of the buffers hold; magnitude is the bytes needed by the first array that is too small.
+//                           The GPU half allocates nothing: its state and the table of its rungs are in the buffers
 //        kInternalFault     a state no input produces, such as a blob with no terminal rung after kMaxLadderRungs rungs
 //   On failure the buffers hold no ladder: the built ladder's equations_build_number is 0. The failure keys of the
 //   items (pressure/pressure_ladder_steps.h) order the failures of one rung as the CPU finds them. Their passes run
@@ -168,17 +171,16 @@ std::expected<int, PressureFailure> BuildPressureLadder(
 // Method (the order matters): 1 each kSealed blob's input total (the sum of its volume errors, in the fixed order
 //   of design step 20) is removed first, shared out by filled_volume: error = volume_error - filled_volume x total /
 //   blob filled_volume. This is the transpose of the mean removal of item 6 below, so that the pass stays symmetric,
-//   and
-//   it makes the right side of a grounded direct solve consistent. 2 The guess is 0. 3 Down, rung by rung: a weighted
-//   Jacobi pass (weight 2/3: correction = 2/3 x error / diagonal), the remaining error error - equations(correction)
-//   gathered into the coarse cells as plain sums in ascending member. A blob of at most 32 equations at rung 0 passes
-//   one to one into rung 1 and is not smoothed at rung 0. 4 At the terminal rung of each blob, a direct solve with
-//   its Cholesky factor (a kSealed blob's first cell, the grounded one, gets 0); a blob with no factor (the room ran
-//   out: BuiltLadder::blobs_without_direct_solve) gets one weighted Jacobi pass down and one up at its terminal
-//   rung instead. 5 Up, rung by rung: the coarse correction is added to each of its members (piecewise constant), then
-//   a second weighted Jacobi pass on the remaining error. 6 Last, each kSealed blob's volume-weighted mean (the sum of
-//   filled_volume x value over the blob's filled_volume, ComputeMeanOfBlob) is removed from the result, so the
-//   blob's mean is 0. Every vector is a double.
+//   and it makes the right side of a grounded direct solve consistent. 2 The guess is 0. 3 Down, rung by rung: a
+//   weighted Jacobi pass (weight 2/3: correction = 2/3 x error / diagonal), the remaining error error -
+//   equations(correction) gathered into the coarse cells as plain sums in ascending member. A blob of at most 32
+//   equations at rung 0 passes one to one into rung 1 and is not smoothed at rung 0. 4 At the terminal rung of each
+//   blob, a direct solve with its Cholesky factor (a kSealed blob's first cell, the grounded one, gets 0); a blob with
+//   no factor (the room ran out: BuiltLadder::blobs_without_direct_solve) gets one weighted Jacobi pass down and one up
+//   at its terminal rung instead. 5 Up, rung by rung: the coarse correction is added to each of its members (piecewise
+//   constant), then a second weighted Jacobi pass on the remaining error. 6 Last, each kSealed blob's volume-weighted
+//   mean (the sum of filled_volume x value over the blob's filled_volume, ComputeMeanOfBlob) is removed from the
+//   result, so the blob's mean is 0. Every vector is a double.
 // Units: volume_error m3/s; pressure_change Pa; the diagonal and the weights m3/(Pa s).
 // Order: the sums of the gathers run in ascending member (ascending cell of the rung below); a blob's total and mean
 //   are one partial for each (blob, cell block) pair, in ascending cell place, then math::TreeSum over the blob's
@@ -198,10 +200,12 @@ std::expected<int, PressureFailure> BuildPressureLadder(
 //                           ladder, or built for other equations); magnitude is the build number of `equations`
 //        kWrongGridVersion  an array is bound to another grid version or block count
 //        kRunOnCallFailed   the buffers or an array are not on one processor, or are on the GPU in a build without GPU
-//                           code
+//                           code; on the GPU also a launch, a wait or a copy that failed, and a sort, a grouping or a
+//                           prefix sum of base that failed
 //        kBadInput          a volume error in an equation cell is not finite (cell_index the cell, magnitude the
 //                           value); a scratch array of the buffers is too short for the grid's cell places
-//        kOutOfMemory       the buffers' ladder vectors are too small for the rungs of the ladder
+//        kOutOfMemory       the buffers' ladder vectors are too small for the rungs of the ladder. The GPU half
+//                           allocates nothing: its state and the table of its rungs are in the buffers
 //        kNotFinite         a blob total, a mean or a result is not finite (cell_index the blob's first cell, or the
 //                           cell of the result)
 //        kInternalFault     a blob whose filled volume is not above 0, or a terminal blob with a factor and more than

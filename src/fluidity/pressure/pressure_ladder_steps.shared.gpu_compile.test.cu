@@ -178,6 +178,39 @@ __global__ void WritePassSteps(
   ApplyResultAt(*arrays, values, item, more_values, values);
 }
 
+// One thread per item of the numbering launches of the GPU half: the groups of the coarse connections, the continuing
+// cells and the coarse cells of a rung above 1, and the room of the direct solves.
+__global__ void WriteNumberingSteps(
+    const std::uint64_t* keys,
+    const std::uint64_t* cell_ids,
+    const std::uint32_t* order,
+    const std::uint32_t* blob_of_cell,
+    const std::uint32_t* sums,
+    const LadderBlobEnd* blob_ends,
+    std::uint64_t* more_ids,
+    std::uint64_t* blob_keys,
+    std::uint32_t* words,
+    std::uint32_t* flags
+) {
+  const std::uint32_t item = threadIdx.x;
+  flags[item] = ComputeGroupHeadFlagAt(keys, order, 4, item)
+      + ComputeContinuingFlagOfCellAt(blob_ends, blob_of_cell, item)
+      + ComputeNewCellFlagAt(more_ids, blob_keys, order, item);
+  words[item] = ComputeIsLastKeptEntryAt(keys, order, 8, item) ? 1U : 0U;
+  ApplyGroupStartAt(sums, item, words);
+  ApplyContinuingCellAt(sums, item, words);
+  words[item] += static_cast<std::uint32_t>(ComputeSizeLevelOfContinuingMemberAt(cell_ids, order, item));
+  ApplyMergedKeysAt(cell_ids, order, blob_of_cell, 1, item, more_ids, blob_keys);
+  ApplyNextRungCellAt(more_ids, blob_keys, order, order, sums, item, words, more_ids, flags);
+  words[item] += ApplyFactorRoomAt(sums, sums, 100, item, flags) ? 1U : 0U;
+  words[item] += ComputeFactorOffsetAt(sums, sums, sums, 100, item) + (ComputeFits(1, 2, 3) ? 1U : 0U);
+}
+
+TEST(WriteNumberingSteps, BuiltForTheGpu_HasAnAddress) {
+  const auto function_address = &WriteNumberingSteps;
+  EXPECT_NE(function_address, nullptr);
+}
+
 TEST(WriteBuildSteps, BuiltForTheGpu_HasAnAddress) {
   const auto function_address = &WriteBuildSteps;
   EXPECT_NE(function_address, nullptr);

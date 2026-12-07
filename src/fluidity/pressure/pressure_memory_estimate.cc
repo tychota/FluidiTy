@@ -221,9 +221,8 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
     estimate.push_back(BuildCountedEntry("pressure: face piece centres", kFace, kElementBytes<FacePieceCentre>));
   }
 
-  // Equations, connections, the ladder, blobs, block sums, air pockets, free solids, the progress record and the
-  // working buffers.
-  const std::vector<MemoryEstimateEntry> later_entries = {
+  // Equations, connections and the ladder's arrays that every run has.
+  const std::vector<MemoryEstimateEntry> ladder_entries = {
       BuildCountedEntry("pressure: material boundaries", kFace, kElementBytes<MaterialBoundary>),
       // The crossed pieces of the GPU half of FindMaterialBoundaries, on either processor: the destination of each face
       // place, the face places listed by destination, and the start of each destination group.
@@ -252,12 +251,28 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
       // equation) and of every cell of the rungs above, whose count follows the rule of the rung cells.
       BuildGivenEntry("pressure: ladder corrections", ladder_member_items, kDoubleBytes),
       BuildGivenEntry("pressure: ladder errors", ladder_member_items, kDoubleBytes),
-      // The GPU half of the ladder, on either processor: the connections of each rung listed by their high end, the
-      // start of each cell's list (one more entry than cells for each rung, at most kMaxLadderRungs rungs), and a
-      // scratch of one entry for each face place and one more, for the flags and prefix sums of the compactions.
-      BuildGivenEntry("pressure: ladder high end lists", ladder_connection_items, kIndexBytes),
-      BuildGivenEntry("pressure: ladder high end starts", ladder_cell_items + kMaxLadderRungs, kIndexBytes),
-      BuildGivenEntry("pressure: ladder scan", face_piece_count + 1, kIndexBytes),
+  };
+  for (const MemoryEstimateEntry& entry : ladder_entries) {
+    estimate.push_back(entry);
+  }
+
+  // The GPU half of the ladder, in the estimate only on the GPU: the connections of each rung listed by their high
+  // end, the start of each cell's list (one more entry than cells for each rung, at most kMaxLadderRungs rungs), a
+  // scratch of one entry for each face place and one more, for the flags and prefix sums of the compactions, the table
+  // of the rungs that the launches read and the one state of the ladder's launches, which every build and every pass
+  // reuses.
+  if (run_on == RunOn::kGpu) {
+    estimate.push_back(BuildGivenEntry("pressure: ladder high end lists", ladder_connection_items, kIndexBytes));
+    estimate.push_back(
+        BuildGivenEntry("pressure: ladder high end starts", ladder_cell_items + kMaxLadderRungs, kIndexBytes)
+    );
+    estimate.push_back(BuildGivenEntry("pressure: ladder scan", face_piece_count + 1, kIndexBytes));
+    estimate.push_back(BuildGivenEntry("pressure: ladder rung table", kMaxLadderRungs, kElementBytes<LadderRung>));
+    estimate.push_back(BuildGivenEntry("pressure: ladder launch state", 1, kLadderLaunchStateBytes));
+  }
+
+  // The direct solves, the blobs, block sums, air pockets, free solids, the progress record and the working buffers.
+  const std::vector<MemoryEstimateEntry> later_entries = {
       BuildGivenEntry("pressure: direct-solve factors", direct_solve_values, kDoubleBytes),
       WithCopies(BuildCountedEntry("pressure: solve vectors", kCell, kDoubleBytes), kSolveVectorCount),
 
