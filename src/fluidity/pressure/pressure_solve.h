@@ -1,20 +1,33 @@
-// The limits of a pressure solve and the report of its stop rule.
+// The limits of a pressure solve, the report of its stop rule and the solve of scenes without viscosity.
 //
 // Purpose: give every solve that ends in a pressure (the pressure solve, the joint solve of velocity and pressure,
-//   gas) one acceptance limit, and one record of how far the pressure found is from satisfying every cell's equation.
+//   gas) one acceptance limit, and one record of how far the pressure found is from satisfying every cell's equation;
+//   and solve the equations of a scene that has no viscous ingredient.
 //
 // Idea: a solve is accepted when the velocity it gives balances every cell's volume: the volume error of each cell,
 //   in m3/s, is at most max_volume_error_rate times the volume of liquid the cell holds. The check reads the velocity
 //   after pressure and the pressure, never the vectors a solver keeps while it runs, so a solver that drifts from the
 //   equations cannot report itself as accepted. FlowImbalanceReport is what that check measured.
+//   SolvePressure is conjugate gradient on the equations of one build. Each iteration corrects the search direction
+//   with one pass down and up the pressure ladder (coarser sets of the same equations), so a large grid needs few
+//   iterations. When the error the iteration keeps passes the limit, the solve corrects the velocity and runs the
+//   check; only a velocity that passes the check is returned.
 //   Example: a cell of 0.001 m3 of liquid with a volume error of 1e-8 m3/s has a rate of 1e-5 1/s, below the limit of
 //   2e-5 1/s; the same error in a cell of 0.0001 m3 has 1e-4 1/s and is not accepted.
 //
 // Words:
 //   volume error rate  1/s, the size of a cell's volume error divided by its filled volume
 //   equation error     m3/s, the volume errors of all cells taken together (their 2-norm in the report)
-// Owns:    SolveSettings, FlowImbalanceReport
-// Uses:    CPU-only guard (base/cpu_only.h), CellPlaceIndex, kNoIndex (grid/grid_ids.h)
+//   try copy           an array the step writes during one try and throws away when the try fails
+// Owns:    SolveSettings, FlowImbalanceReport, SolvedArrays, SolveResult, SolvePressure
+// Uses:    CPU-only guard (base/cpu_only.h), CellPlaceIndex, kNoIndex (grid/grid_ids.h), CellValues, FaceValues
+//          (grid/grid_values.h), PressureEquations (pressure/pressure_equations.h), PressureBlob
+//          (pressure/pressure_equation_types.h), PressureBuffers (pressure/pressure_buffers.h), PressureFailure
+//          (pressure/pressure_error.h)
+// Implementation uses: BuildPressureLadder, ApplyPressureLadderToArrays (pressure/pressure_ladder.h),
+//          CheckFlowImbalance (pressure/flow_imbalance.h), ApplyPressureOffset (pressure/coupled_solve_pieces.h), the
+//          steps of pressure/pressure_solve_steps.h, ComputeBlockPartials and ComputeTotalOfBlocks
+//          (pressure/block_sums.h)
 // Used by: CheckFlowImbalance (pressure/flow_imbalance.h), the pressure solve and the joint solve of viscosity
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure-solve>
 
@@ -23,7 +36,17 @@
 // The guard comes first, so GPU code that includes this file stops at the guard before any library header.
 #include "fluidity/base/cpu_only.h"
 
+#include <atomic>
+#include <cstdint>
+#include <expected>
+#include <span>
+
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_values.h"
+#include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_equations.h"
+#include "fluidity/pressure/pressure_error.h"
 
 namespace fluidity::pressure {
 
@@ -55,5 +78,86 @@ struct FlowImbalanceReport {
   // group.
   double max_sealed_gas_volume_error_rate = 0;
 };
+
+// The arrays SolvePressure writes: the try copies of the step, bound to the equations' grid version.
+//
+// Blocking-material velocities and sealed gas pressures come with the gas group: a scene that has material faces or
+// sealed gas blobs is not solved here yet (its equations do not build).
+struct SolvedArrays {
+  grid::CellValues<double>* pressure = nullptr;  // Pa, 0 in a cell without an equation.
+  // m/s along +axis, every face piece: the velocity after pressure at a connection, the velocity before pressure at any
+  // other piece.
+  grid::FaceValues<double>* velocity_after_pressure = nullptr;
+  // The validity mark: the equations' step_try (PressureEquations::step_try) once SolvePressure
+  // has written every array above and its check passed; 0 from the start of the call and after any failure. A reader
+  // fails with kWrongStageOrder on 0 or on another try.
+  std::uint64_t step_try = 0;
+};
+
+// What a solve that was accepted measured and built.
+struct SolveResult {
+  FlowImbalanceReport report;  // The report of the check that accepted the velocity.
+  // The blobs of the equations, with pressure_offset set (Pa, 0 unless the blob is kSealed). They lie in the buffers
+  // and stay valid until the buffers build again.
+  std::span<const PressureBlob> blobs;
+  int iteration_count = 0;  // Iterations of the conjugate gradient; a restart is not one.
+  int ladder_rung_count = 0;  // Rungs of the ladder, rung 0 included.
+  // Blobs beyond the direct-solve room of the buffers: each got one weighted-Jacobi pass down and up instead of a
+  // direct solve.
+  std::uint32_t blobs_without_direct_solve = 0;
+};
+
+// Solves for the pressure of the equations of one build, corrects the velocity and checks the result. For scenes with
+// no viscous ingredient and with no blocking-material face and no sealed gas blob (the equations of such a scene do not
+// build yet); a scene with a viscous ingredient is solved by the joint solve of velocity and pressure.
+//
+// Method: conjugate gradient on A p = b from the carried pressure. Per iteration (design step 19) error = b - A p;
+//   z = one pass down and up the ladder (scale 1) of error, with each kSealed blob's mean removed; rz = error . z;
+//   d = z + (rz / rz_before) d; q = A d with the rank-one term of each free solid; dq = d . q; p += (rz / dq) d;
+//   error -= (rz / dq) q. The error the iteration keeps has each kSealed blob's total removed, shared out by
+//   filled_volume, so the equations of a sealed blob are compatible; the check uses the true right side. When the
+//   kept error is within the limits of the stop rule in every cell (and, with a surface tension term, within the norm
+//   limit) the solve corrects the velocity (design step 21) and runs CheckFlowImbalance, which reads
+//   only that velocity and the pressure. If the check fails, the solve restarts from the true error (error = b - A p, d
+//   = z) and goes on; a restart costs no iteration and is followed by at least one. The sealed blobs' pressures then
+//   get their offset (ApplyPressureOffset). Every sum is in the order of design step 20. The check counts the motion of
+//   each free solid that the pressure causes (its velocity change dt G P) as a flow into the cells it pushes;
+//   CheckFlowImbalance alone does not, as it has no free solid.
+// Cancel: `cancel_requested` may be null. It is read before the first iteration and then after every
+//   settings.iterations_per_progress_read iterations; set, the solve stops with kCancelled.
+// Units: pressure in Pa, velocity in m/s, volume errors in m3/s.
+// Example: the two-cell fixture 1 of the tests solves to 1.75 and 1.375 Pa in one iteration (the ladder solves a blob
+// of
+//   at most 32 cells directly), with velocities +0.5 m/s and -1.5 m/s.
+// Requires: `equations` is the last build on `buffers` and the buffers and the arrays are on the CPU; the arrays of
+//   `outputs` are bound to the equations' grid version and block count and are none of the solve vectors of
+//   `buffers`; velocity_after_pressure is not the equations' velocity_before_pressure; the free solid pushes the
+//   equations view (PressureEquations::free_solid_pushes) are alive and unchanged. The solve overwrites the solve
+//   vectors, the scratch of the ladder and of the check, and the blobs' pressure_offset; it builds the ladder.
+// Fails: kBadInput           an array of `outputs` null or one of the solve vectors; velocity_after_pressure is the
+//                            equations' velocity before pressure; equations with a blocking-material face or a sealed
+//                            gas blob; a setting that is not finite, below 0, or iterations_per_progress_read below 1;
+//                            `buffers` does not hold `equations`
+//        kWrongGridVersion   an array of `outputs` is bound to another grid version or block count
+//        kWrongStageOrder    `equations` is not the build `buffers` hold (rebuilt since, or the last build failed)
+//        kRunOnCallFailed    the buffers or an array are not on the CPU
+//        kEquationsNotPositive  rz or dq is not above 0, or a blob's direct solve is not positive (the ladder's
+//                            failure); cell_index is the first cell of the blob when the ladder found it, magnitude
+//                            the value
+//        kNotConverged       max_iterations reached with the last check above the limits (cell_index its worst cell,
+//                            magnitude its largest rate in 1/s and limit settings.max_volume_error_rate), or
+//                            max_iterations is 0
+//        kNotFinite          a product, a sum or a velocity that is not finite
+//        kCancelled          cancel_requested was set
+//        kInternalFault, kOutOfMemory  as the ladder's build and pass
+//   On every failure outputs.step_try is 0 and the arrays of `outputs` hold no valid value: they are try copies the
+//   step discards. Outputs are written whole, and step_try is set to equations.step_try last.
+std::expected<SolveResult, PressureFailure> SolvePressure(
+    const PressureEquations& equations,
+    const SolveSettings& settings,
+    const std::atomic<bool>* cancel_requested,
+    SolvedArrays& outputs,
+    PressureBuffers& buffers
+);
 
 }  // namespace fluidity::pressure

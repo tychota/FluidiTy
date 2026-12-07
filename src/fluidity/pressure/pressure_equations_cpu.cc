@@ -1451,6 +1451,7 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
       .step_try = inputs.geometry.step_try,
       .blocking_material_face_count = 0,
       .sealed_gas_blob_count = 0,
+      .free_solid_pushes = inputs.free_solid_pushes,
   };
 }
 

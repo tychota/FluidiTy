@@ -876,19 +876,34 @@ struct CellRates {
 // among equal rates, since the cells ascend and only a larger rate replaces it) and whether any cell is above its
 // limit. Fills the volume error, the absolute and the squared volume error of every cell place (0 where there is no
 // equation).
+// clang-tidy: the velocity and the free solid outflow are two arrays of the call, named for what they hold.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 std::expected<CellRates, PressureFailure> ComputeRatesOfCellsOnCpu(
     const PressureEquations& equations,
     const double* pressure,
     const double* velocity,
+    const double* free_solid_outflow_rate,
     const SolveSettings& settings,
     const ErrorScratch& scratch
 ) {
   const EquationArrays& record = *equations.arrays;
-  // Step 1: the volume error of every cell, from `velocity` and `pressure` only.
+  // Step 1: the volume error of every cell, from `velocity` and `pressure` only, less the volume the free solids'
+  // motion takes out of the cell (m3/s) when the caller gives it.
   if (const std::expected<void, PressureFailure> applied =
           ApplyVolumeErrors(equations, pressure, velocity, GivenTerms::kIncluded, scratch.volume_error);
       !applied.has_value()) {
     return std::unexpected(applied.error());
+  }
+  if (free_solid_outflow_rate != nullptr) {
+    for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
+      const std::uint32_t cell_place = record.cell_equations[equation_index].cell_index.value;
+      scratch.volume_error[cell_place] = scratch.volume_error[cell_place] - free_solid_outflow_rate[cell_place];
+      if (!math::IsFinite(scratch.volume_error[cell_place])) {
+        return std::unexpected(
+            ToEquationItemFailure(PressureError::kNotFinite, scratch.volume_error[cell_place], cell_place)
+        );
+      }
+    }
   }
   // Step 2: the terms of each cell, the worst cell and whether a cell is above its limit.
   const std::size_t cell_place_count = ComputeCellPlaceCount(equations);
@@ -915,6 +930,7 @@ std::expected<CellRates, PressureFailure> ComputeRatesOfCellsOnCpu(
   }
   return rates;
 }
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
 #if defined(FLUIDITY_HAS_GPU)
 // clang-tidy: the pressure and the velocity are two arrays of the call, named for what they hold.
@@ -1255,6 +1271,7 @@ std::expected<void, PressureFailure> CheckInputsOfFlowImbalance(
     const PressureEquations& equations,
     const grid::CellValues<double>& pressure,
     const grid::FaceValues<double>& velocity,
+    const double* free_solid_outflow_rate,
     const SolveSettings& settings,
     PressureBuffers& buffers
 ) {
@@ -1271,7 +1288,9 @@ std::expected<void, PressureFailure> CheckInputsOfFlowImbalance(
   }
   const PressureArrays& arrays = ToPressureArrays(buffers);
   const bool is_scratch_given = ComputeIsScratchVector(arrays, kRightSideByEquationVector, pressure.data())
-      || ComputeIsScratchVector(arrays, kRightSideByEquationVector, velocity.data());
+      || ComputeIsScratchVector(arrays, kRightSideByEquationVector, velocity.data())
+      || (free_solid_outflow_rate != nullptr
+          && ComputeIsScratchVector(arrays, kRightSideByEquationVector, free_solid_outflow_rate));
   const bool is_max_rate_valid =
       math::IsFinite(settings.max_volume_error_rate) && settings.max_volume_error_rate >= 0.0;
   const bool is_jump_fraction_valid =
@@ -1291,8 +1310,19 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
     const SolveSettings& settings,
     PressureBuffers& buffers
 ) {
+  return CheckFlowImbalanceWithFreeSolids(equations, pressure, velocity, nullptr, settings, buffers);
+}
+
+std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceWithFreeSolids(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    const grid::FaceValues<double>& velocity,
+    const double* free_solid_outflow_rate,
+    const SolveSettings& settings,
+    PressureBuffers& buffers
+) {
   if (const std::expected<void, PressureFailure> checked =
-          CheckInputsOfFlowImbalance(equations, pressure, velocity, settings, buffers);
+          CheckInputsOfFlowImbalance(equations, pressure, velocity, free_solid_outflow_rate, settings, buffers);
       !checked.has_value()) {
     return std::unexpected(checked.error());
   }
@@ -1305,12 +1335,22 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
   // Steps 1 and 2: the volume error of every cell, from `velocity` and `pressure` only, then the rate of each cell, the
   // worst cell and whether a cell is above its limit.
 #if defined(FLUIDITY_HAS_GPU)
+  if (ComputeIsOnGpu(equations) && free_solid_outflow_rate != nullptr) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
   const std::expected<CellRates, PressureFailure> rates = ComputeIsOnGpu(equations)
       ? ComputeRatesOfCellsOnGpu(equations, pressure.data(), velocity.data(), settings, arrays, scratch)
-      : ComputeRatesOfCellsOnCpu(equations, pressure.data(), velocity.data(), settings, scratch);
+      : ComputeRatesOfCellsOnCpu(
+            equations,
+            pressure.data(),
+            velocity.data(),
+            free_solid_outflow_rate,
+            settings,
+            scratch
+        );
 #else
   const std::expected<CellRates, PressureFailure> rates =
-      ComputeRatesOfCellsOnCpu(equations, pressure.data(), velocity.data(), settings, scratch);
+      ComputeRatesOfCellsOnCpu(equations, pressure.data(), velocity.data(), free_solid_outflow_rate, settings, scratch);
 #endif
   if (!rates.has_value()) {
     return std::unexpected(rates.error());

@@ -146,6 +146,10 @@ struct PressureEquations {
   std::uint64_t step_try = 0;  // The geometry's step_try.
   std::uint32_t blocking_material_face_count = 0;  // 0 until material faces are supported.
   std::uint32_t sealed_gas_blob_count = 0;  // 0 until sealed gas blobs are supported.
+  // The input's view of the free solid pushes (sorted by solid_index, then equation_index): the solve needs them for
+  // the rank-one term of each free solid. The caller keeps the array alive and unchanged as long as the equations are
+  // used.
+  std::span<const FreeSolidPush> free_solid_pushes;
 };
 
 // Builds one equation for each cell that holds liquid or gas and one connection for each open face piece beside such a

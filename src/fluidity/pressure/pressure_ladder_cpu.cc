@@ -1181,35 +1181,26 @@ std::expected<void, PressureFailure> ApplyMeanRemovalToCorrections(const LadderP
   return {};
 }
 
-// For this file only: the checks of ApplyPressureLadder before anything is read: the equations are the buffers' current
-// build and the ladder was built for them, both arrays are bound to the equations' grid and on the CPU, and the arrays
-// of the buffers that the pass uses hold every cell of the grid and every rung.
-std::expected<void, PressureFailure> CheckInputsOfPass(
-    const PressureEquations& equations,
-    const grid::CellValues<double>& volume_error,
-    const grid::CellValues<double>& pressure_change,
-    const PressureBuffers& buffers
-) {
+// For this file only: the first check of every pass: the equations are the buffers' current build and the ladder was
+// built for them.
+std::expected<void, PressureFailure>
+CheckStageOfPass(const PressureEquations& equations, const PressureBuffers& buffers) {
   const PressureArrays& arrays = ToPressureArrays(buffers);
   const bool is_stage_right = equations.arrays == &arrays.equation_arrays && ComputeAreEquationsCurrent(equations)
       && arrays.built_ladder.equations_build_number == equations.build_number;
   if (!is_stage_right) {
     return BuildFailure(PressureError::kWrongStageOrder, static_cast<double>(equations.build_number));
   }
+  return {};
+}
+
+// For this file only: the last check of every pass: the arrays of the buffers that the pass uses hold every cell of the
+// grid and every rung.
+std::expected<void, PressureFailure>
+CheckScratchOfPass(const PressureEquations& equations, const PressureBuffers& buffers) {
+  const PressureArrays& arrays = ToPressureArrays(buffers);
   const std::uint32_t block_count = arrays.equation_arrays.cell_block_count;
-  const bool is_input_bound =
-      volume_error.grid_version().value == equations.grid_version.value && volume_error.block_count() == block_count;
-  const bool is_output_bound = pressure_change.grid_version().value == equations.grid_version.value
-      && pressure_change.block_count() == block_count;
-  if (!is_input_bound || !is_output_bound) {
-    return BuildFailure(PressureError::kWrongGridVersion, static_cast<double>(block_count));
-  }
   const RunOn run_on = buffers.run_on();
-  const bool is_on_one_processor =
-      ComputeCanRunOn(run_on) && volume_error.run_on() == run_on && pressure_change.run_on() == run_on;
-  if (!is_on_one_processor) {
-    return BuildFailure(PressureError::kRunOnCallFailed);
-  }
   const std::size_t cell_place_count = std::size_t{block_count} * grid::kCellPlacesPerBlock;
   const bool is_scratch_enough = arrays.block_partials.size() >= cell_place_count
       && arrays.group_totals.size() >= cell_place_count && arrays.equation_blob_destinations.size() >= cell_place_count
@@ -1233,6 +1224,36 @@ std::expected<void, PressureFailure> CheckInputsOfPass(
     return BuildNoRoomFailure(vector_places_needed, vector_places_held, sizeof(double));
   }
   return {};
+}
+
+// For this file only: the checks of ApplyPressureLadder before anything is read: the equations are the buffers' current
+// build and the ladder was built for them, both arrays are bound to the equations' grid and on the CPU, and the arrays
+// of the buffers that the pass uses hold every cell of the grid and every rung.
+std::expected<void, PressureFailure> CheckInputsOfPass(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& volume_error,
+    const grid::CellValues<double>& pressure_change,
+    const PressureBuffers& buffers
+) {
+  if (const std::expected<void, PressureFailure> staged = CheckStageOfPass(equations, buffers); !staged.has_value()) {
+    return staged;
+  }
+  const PressureArrays& arrays = ToPressureArrays(buffers);
+  const std::uint32_t block_count = arrays.equation_arrays.cell_block_count;
+  const bool is_input_bound =
+      volume_error.grid_version().value == equations.grid_version.value && volume_error.block_count() == block_count;
+  const bool is_output_bound = pressure_change.grid_version().value == equations.grid_version.value
+      && pressure_change.block_count() == block_count;
+  if (!is_input_bound || !is_output_bound) {
+    return BuildFailure(PressureError::kWrongGridVersion, static_cast<double>(block_count));
+  }
+  const RunOn run_on = buffers.run_on();
+  const bool is_on_one_processor =
+      ComputeCanRunOn(run_on) && volume_error.run_on() == run_on && pressure_change.run_on() == run_on;
+  if (!is_on_one_processor) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
+  return CheckScratchOfPass(equations, buffers);
 }
 
 #if defined(FLUIDITY_HAS_GPU)
@@ -2446,6 +2467,63 @@ std::expected<int, PressureFailure> BuildPressureLadder(
   return *rung_count;
 }
 
+namespace {
+
+// For this file only: one pass down and up the ladder on the CPU, once the checks are done: reads `volume_error` and
+// writes `pressure_change`, one double per cell place each, which may be one array.
+std::expected<void, PressureFailure> ApplyPassOnCpu(
+    const PressureEquations& equations,
+    PressureArrays& arrays,
+    const double* volume_error,
+    double* pressure_change
+) {
+  const BuiltLadder& ladder = arrays.built_ladder;
+  LadderPass pass;
+  pass.equations = &equations;
+  pass.arrays = &arrays;
+  pass.connection_scale = ladder.connection_scale != nullptr ? ladder.connection_scale->data() : nullptr;
+  pass.equation_count = equations.equation_count;
+  pass.rung_count = ladder.rung_count;
+  pass.blob_count = static_cast<std::uint32_t>(equations.blobs.size());
+  pass.corrections = arrays.ladder_corrections.data();
+  pass.errors = arrays.ladder_errors.data();
+  pass.diagonals = arrays.block_partials.data();
+  pass.equations_of_corrections = arrays.group_totals.data();
+  std::uint32_t* equation_counts_of_blobs = arrays.equation_blob_destinations.data();
+  for (std::uint32_t blob_index = 0; blob_index < pass.blob_count; ++blob_index) {
+    equation_counts_of_blobs[blob_index] = 0;
+  }
+  for (std::uint32_t equation_index = 0; equation_index < pass.equation_count; ++equation_index) {
+    ++equation_counts_of_blobs[arrays.cell_equations.data()[equation_index].blob_index];
+  }
+  pass.equation_counts_of_blobs = equation_counts_of_blobs;
+  if (const std::expected<void, PressureFailure> prepared = ApplyInputErrors(pass, volume_error);
+      !prepared.has_value()) {
+    return prepared;
+  }
+  for (std::uint32_t rung = 0; rung < pass.rung_count && pass.equation_count > 0; ++rung) {
+    if (const std::expected<void, PressureFailure> down = ApplyPassDownAtRung(pass, rung); !down.has_value()) {
+      return down;
+    }
+  }
+  for (std::uint32_t rung = pass.equation_count > 0 ? pass.rung_count : 0; rung > 0; --rung) {
+    ApplyPassUpAtRung(pass, rung - 1);
+  }
+  if (const std::expected<void, PressureFailure> centred = ApplyMeanRemovalToCorrections(pass); !centred.has_value()) {
+    return centred;
+  }
+  const std::size_t cell_place_count = std::size_t{arrays.equation_arrays.cell_block_count} * grid::kCellPlacesPerBlock;
+  for (std::size_t cell_place = 0; cell_place < cell_place_count; ++cell_place) {
+    pressure_change[cell_place] = 0.0;
+  }
+  for (std::uint32_t equation_index = 0; equation_index < pass.equation_count; ++equation_index) {
+    pressure_change[arrays.cell_equations.data()[equation_index].cell_index.value] = pass.corrections[equation_index];
+  }
+  return {};
+}
+
+}  // namespace
+
 std::expected<void, PressureFailure> ApplyPressureLadder(
     const PressureEquations& equations,
     const grid::CellValues<double>& volume_error,
@@ -2468,50 +2546,26 @@ std::expected<void, PressureFailure> ApplyPressureLadder(
     return ApplyPressureLadderOnGpu(equations, volume_error, pressure_change, arrays);
   }
 #endif
-  const BuiltLadder& ladder = arrays.built_ladder;
-  LadderPass pass;
-  pass.equations = &equations;
-  pass.arrays = &arrays;
-  pass.connection_scale = ladder.connection_scale != nullptr ? ladder.connection_scale->data() : nullptr;
-  pass.equation_count = equations.equation_count;
-  pass.rung_count = ladder.rung_count;
-  pass.blob_count = static_cast<std::uint32_t>(equations.blobs.size());
-  pass.corrections = arrays.ladder_corrections.data();
-  pass.errors = arrays.ladder_errors.data();
-  pass.diagonals = arrays.block_partials.data();
-  pass.equations_of_corrections = arrays.group_totals.data();
-  std::uint32_t* equation_counts_of_blobs = arrays.equation_blob_destinations.data();
-  for (std::uint32_t blob_index = 0; blob_index < pass.blob_count; ++blob_index) {
-    equation_counts_of_blobs[blob_index] = 0;
+  return ApplyPassOnCpu(equations, arrays, volume_error.data(), pressure_change.data());
+}
+
+std::expected<void, PressureFailure> ApplyPressureLadderToArrays(
+    const PressureEquations& equations,
+    const double* volume_error,
+    double* pressure_change,
+    PressureBuffers& buffers
+) {
+  if (const std::expected<void, PressureFailure> staged = CheckStageOfPass(equations, buffers); !staged.has_value()) {
+    return staged;
   }
-  for (std::uint32_t equation_index = 0; equation_index < pass.equation_count; ++equation_index) {
-    ++equation_counts_of_blobs[arrays.cell_equations.data()[equation_index].blob_index];
+  if (buffers.run_on() != RunOn::kCpu) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
   }
-  pass.equation_counts_of_blobs = equation_counts_of_blobs;
-  if (const std::expected<void, PressureFailure> prepared = ApplyInputErrors(pass, volume_error.data());
-      !prepared.has_value()) {
-    return prepared;
+  if (const std::expected<void, PressureFailure> scratch = CheckScratchOfPass(equations, buffers);
+      !scratch.has_value()) {
+    return scratch;
   }
-  for (std::uint32_t rung = 0; rung < pass.rung_count && pass.equation_count > 0; ++rung) {
-    if (const std::expected<void, PressureFailure> down = ApplyPassDownAtRung(pass, rung); !down.has_value()) {
-      return down;
-    }
-  }
-  for (std::uint32_t rung = pass.equation_count > 0 ? pass.rung_count : 0; rung > 0; --rung) {
-    ApplyPassUpAtRung(pass, rung - 1);
-  }
-  if (const std::expected<void, PressureFailure> centred = ApplyMeanRemovalToCorrections(pass); !centred.has_value()) {
-    return centred;
-  }
-  const std::size_t cell_place_count = std::size_t{arrays.equation_arrays.cell_block_count} * grid::kCellPlacesPerBlock;
-  double* changes = pressure_change.data();
-  for (std::size_t cell_place = 0; cell_place < cell_place_count; ++cell_place) {
-    changes[cell_place] = 0.0;
-  }
-  for (std::uint32_t equation_index = 0; equation_index < pass.equation_count; ++equation_index) {
-    changes[arrays.cell_equations.data()[equation_index].cell_index.value] = pass.corrections[equation_index];
-  }
-  return {};
+  return ApplyPassOnCpu(equations, ToPressureArrays(buffers), volume_error, pressure_change);
 }
 
 }  // namespace fluidity::pressure

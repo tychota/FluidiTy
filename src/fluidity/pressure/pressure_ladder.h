@@ -48,7 +48,7 @@
 //   coarse cell      the cell of the next rung that a cell is merged into; its members are the cells merged into it
 //   own weight       of a coarse cell: the weight of its squeeze allowance and of its connections to air ends
 //   terminal rung    the rung where a blob has at most 32 cells and is solved directly
-// Owns:    BuiltLadder, BuildPressureLadder, ApplyPressureLadder
+// Owns:    BuiltLadder, BuildPressureLadder, ApplyPressureLadder, ApplyPressureLadderToArrays
 // Uses:    CPU-only guard (base/cpu_only.h), FaceValues (grid/grid_values.h), LadderRung
 //          (pressure/pressure_ladder_steps.h), CellValues (grid/grid_values.h), PressureEquations
 //          (pressure/pressure_equations.h), PressureBuffers (pressure/pressure_buffers.h), PressureFailure
@@ -213,6 +213,22 @@ std::expected<void, PressureFailure> ApplyPressureLadder(
     const PressureEquations& equations,
     const grid::CellValues<double>& volume_error,
     grid::CellValues<double>& pressure_change,
+    PressureBuffers& buffers
+);
+
+// The form of ApplyPressureLadder that the pressure solve calls: the same pass on plain CPU arrays of one double per
+// cell place, which the solve keeps in the buffers as solve vectors and cannot bind to a grid as CellValues.
+//
+// Method, order, units, scratch and outputs: as ApplyPressureLadder. `volume_error` (m3/s) and `pressure_change` (Pa)
+// may be one array; the places of `pressure_change` with no equation get 0.
+// Requires: as ApplyPressureLadder, with the arrays holding one double for every cell place of the equations' grid;
+//   neither array is one of the scratch arrays that ApplyPressureLadder lists (the solve vectors are not).
+// Fails: as ApplyPressureLadder, except that the arrays have no grid version to check, so there is no
+//   kWrongGridVersion; kRunOnCallFailed also when the buffers are on the GPU, since a plain pointer is a CPU address.
+std::expected<void, PressureFailure> ApplyPressureLadderToArrays(
+    const PressureEquations& equations,
+    const double* volume_error,
+    double* pressure_change,
     PressureBuffers& buffers
 );
 

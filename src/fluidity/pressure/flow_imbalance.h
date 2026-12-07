@@ -25,7 +25,7 @@
 //   push          N s, the change of momentum that the pressures give the liquid of one face piece in one step
 //   face inertia  kg, the mass of that liquid that one push accelerates
 // Owns:    ComputeFaceInertia, ComputePressurePush (without given terms), ApplyPressure, ComputeFlowImbalance,
-//          CheckFlowImbalance
+//          CheckFlowImbalance, CheckFlowImbalanceWithFreeSolids
 // Uses:    CPU-only guard (base/cpu_only.h), CellValues, FaceValues (grid/grid_values.h), PressureEquations
 //          (pressure/pressure_equations.h), PressureBuffers (pressure/pressure_buffers.h), PressureFailure
 //          (pressure/pressure_error.h), SolveSettings, FlowImbalanceReport (pressure/pressure_solve.h)
@@ -190,6 +190,30 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
     const PressureEquations& equations,
     const grid::CellValues<double>& pressure,
     const grid::FaceValues<double>& velocity,
+    const SolveSettings& settings,
+    PressureBuffers& buffers
+);
+
+// The form of CheckFlowImbalance for equations with free solids, which SolvePressure runs: the same check, with the
+// volume that the motion of the free solids takes out of each cell taken from its volume error.
+//
+// Method: as CheckFlowImbalance, except that step 1's volume error of each cell is also reduced by
+//   `free_solid_outflow_rate` of the cell: volume_error = flow_imbalance + added_volume_rate - squeeze_allowance (p -
+//   carried_pressure) - free_solid_outflow_rate. A free solid that the pressure pushes changes its velocity by dt G P
+//   (P the push sums of the pressure, G the solid's inverse mass), and each cell it pushes loses push . (dt G P) per
+//   second; a null array has no such term, and the call is CheckFlowImbalance.
+// Units: free_solid_outflow_rate in m3/s, one double for every cell place, finite in every equation cell.
+// Requires: as CheckFlowImbalance; `free_solid_outflow_rate` is none of the solve vectors 2 to 6 of `buffers` (it may
+// be
+//   vector 0 or 1, which the check leaves alone), and is on the CPU: with equations on the GPU a non-null array fails
+//   with kRunOnCallFailed.
+// Fails: as CheckFlowImbalance; kBadInput also for an array that is a scratch vector, kNotFinite also for a volume
+//   error that is not finite after the term.
+std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceWithFreeSolids(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    const grid::FaceValues<double>& velocity,
+    const double* free_solid_outflow_rate,
     const SolveSettings& settings,
     PressureBuffers& buffers
 );

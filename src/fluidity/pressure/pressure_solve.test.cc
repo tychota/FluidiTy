@@ -1,0 +1,364 @@
+#include "fluidity/pressure/pressure_solve.h"
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "fluidity/base/run_on.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_values.h"
+#include "fluidity/grid/staggered_grid.h"
+#include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_equations.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/testing/box_scenes.h"
+#include "fluidity/pressure/testing/held_values.h"
+#include "fluidity/pressure/testing/pressure_scenes.h"
+
+namespace fluidity::pressure {
+namespace {
+
+// clang-tidy: a test expands one branch for each EXPECT_ macro, so a loop of checks counts as complex.
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+
+constexpr double kSentinel = 7777.0;  // Written before a call, so a place the call forgets to write shows.
+constexpr std::uint64_t kStaleMark = 77;  // A step_try that a failed call must reset to 0.
+constexpr double kRelativeTolerance = 1e-9;
+const SolveSettings kDefaultSettings;
+
+// The try copies of one solve, bound to a grid, with the memory they live in. Held by a unique_ptr, so the pointers in
+// `arrays` stay valid.
+struct SolvedOutputs {
+  HeldCellValues<double> pressure;
+  HeldFaceValues<double> velocity;
+  SolvedArrays arrays;
+};
+
+std::unique_ptr<SolvedOutputs> BuildOutputs(const grid::StaggeredGrid& staggered_grid) {
+  auto pressure = BuildHeldCellValues<double>(staggered_grid, kSentinel);
+  auto velocity = BuildHeldFaceValues<double>(staggered_grid, kSentinel);
+  if (!pressure.has_value() || !velocity.has_value()) {
+    return nullptr;
+  }
+  auto outputs = std::make_unique<SolvedOutputs>();
+  outputs->pressure = std::move(*pressure);
+  outputs->velocity = std::move(*velocity);
+  outputs->arrays = {
+      .pressure = &outputs->pressure.values,
+      .velocity_after_pressure = &outputs->velocity.values,
+      .step_try = kStaleMark,
+  };
+  return outputs;
+}
+
+// A two-cell fixture, its equations and the outputs of a solve.
+struct FixtureSolve {
+  TwoCellFixture fixture;
+  PressureEquations equations;
+  std::unique_ptr<SolvedOutputs> outputs;
+
+  [[nodiscard]] PressureBuffers& buffers() const {
+    return *fixture.scene->held.buffers;
+  }
+};
+
+std::optional<FixtureSolve> BuildFixtureSolve(int fixture_number) {
+  std::expected<TwoCellFixture, PressureFailure> built = BuildTwoCellFixture(fixture_number);
+  if (!built.has_value()) {
+    return std::nullopt;
+  }
+  FixtureSolve solve;
+  solve.fixture = std::move(*built);
+  EquationScene& scene = *solve.fixture.scene;
+  const std::expected<PressureEquations, PressureFailure> equations =
+      BuildPressureEquations(scene.inputs(), *scene.held.buffers);
+  if (!equations.has_value()) {
+    return std::nullopt;
+  }
+  solve.equations = *equations;
+  solve.outputs = BuildOutputs(scene.test_grid.grid);
+  if (solve.outputs == nullptr) {
+    return std::nullopt;
+  }
+  return solve;
+}
+
+// The equations of the hydrostatic column of 4 layers (64 liquid cells open to the air at the top) and the outputs.
+struct ColumnSolve {
+  std::unique_ptr<EquationScene> scene;
+  PressureEquations equations;
+  std::unique_ptr<SolvedOutputs> outputs;
+};
+
+std::optional<ColumnSolve> BuildColumnSolve() {
+  auto scene = BuildHydrostaticColumn(RunOn::kCpu, 4);
+  if (!scene.has_value()) {
+    return std::nullopt;
+  }
+  ColumnSolve solve;
+  solve.scene = std::move(*scene);
+  const std::expected<PressureEquations, PressureFailure> equations =
+      BuildPressureEquations(solve.scene->inputs(), *solve.scene->held.buffers);
+  if (!equations.has_value()) {
+    return std::nullopt;
+  }
+  solve.equations = *equations;
+  solve.outputs = BuildOutputs(solve.scene->test_grid.grid);
+  if (solve.outputs == nullptr) {
+    return std::nullopt;
+  }
+  return solve;
+}
+
+void CheckNearRelative(double actual, double expected, double relative_tolerance) {
+  EXPECT_NEAR(actual, expected, relative_tolerance * std::abs(expected));
+}
+
+TEST(SolvePressure, TwoCellsReferencePressureAndSolidFlow) {
+  // Fixture 1: the exact pressures 1.75 Pa in L and 1.375 Pa in S, +0.5 m/s on the L-S piece and -1.5 m/s on the outlet
+  // piece of S.
+  std::optional<FixtureSolve> solve = BuildFixtureSolve(1);
+  ASSERT_TRUE(solve.has_value());
+  const std::expected<SolveResult, PressureFailure> result =
+      SolvePressure(solve->equations, kDefaultSettings, nullptr, solve->outputs->arrays, solve->buffers());
+  ASSERT_TRUE(result.has_value());
+  const grid::CellValues<double>& pressure = solve->outputs->pressure.values;
+  const grid::FaceValues<double>& velocity = solve->outputs->velocity.values;
+  CheckNearRelative(pressure.data()[solve->fixture.large_cell.value], 1.75, kRelativeTolerance);
+  CheckNearRelative(pressure.data()[solve->fixture.small_cell.value], 1.375, kRelativeTolerance);
+  CheckNearRelative(velocity.data()[solve->fixture.large_small_face.value], 0.5, kRelativeTolerance);
+  CheckNearRelative(velocity.data()[solve->fixture.outlet_face.value], -1.5, kRelativeTolerance);
+  EXPECT_EQ(solve->outputs->arrays.step_try, solve->equations.step_try);
+  EXPECT_GE(result->iteration_count, 1);
+  EXPECT_GE(result->ladder_rung_count, 1);
+  EXPECT_EQ(result->blobs.size(), 1U);
+  EXPECT_EQ(result->blobs_without_direct_solve, 0U);
+}
+
+TEST(SolvePressure, TwoCellsAddedRateAndBlockedInteriorPiece) {
+  // Fixture 2: the added volume rate and the half-open L-S piece give 1.28125 Pa in L and 1.09375 Pa in S, +0.25 m/s on
+  // the L-S piece and -0.375 m/s on the outlet piece.
+  std::optional<FixtureSolve> solve = BuildFixtureSolve(2);
+  ASSERT_TRUE(solve.has_value());
+  const std::expected<SolveResult, PressureFailure> result =
+      SolvePressure(solve->equations, kDefaultSettings, nullptr, solve->outputs->arrays, solve->buffers());
+  ASSERT_TRUE(result.has_value());
+  const grid::CellValues<double>& pressure = solve->outputs->pressure.values;
+  const grid::FaceValues<double>& velocity = solve->outputs->velocity.values;
+  CheckNearRelative(pressure.data()[solve->fixture.large_cell.value], 1.28125, kRelativeTolerance);
+  CheckNearRelative(pressure.data()[solve->fixture.small_cell.value], 1.09375, kRelativeTolerance);
+  CheckNearRelative(velocity.data()[solve->fixture.large_small_face.value], 0.25, kRelativeTolerance);
+  CheckNearRelative(velocity.data()[solve->fixture.outlet_face.value], -0.375, kRelativeTolerance);
+}
+
+TEST(SolvePressure, PieceWithNoConnection_KeepsVelocityBeforePressure) {
+  // The low X piece of L in fixture 1 is closed (no connection): its velocity after pressure is its velocity before
+  // pressure, which is 0 there, whatever the sentinel held.
+  std::optional<FixtureSolve> solve = BuildFixtureSolve(1);
+  ASSERT_TRUE(solve.has_value());
+  ASSERT_TRUE(
+      SolvePressure(solve->equations, kDefaultSettings, nullptr, solve->outputs->arrays, solve->buffers()).has_value()
+  );
+  const grid::FaceValues<double>& velocity = solve->outputs->velocity.values;
+  const grid::FaceValues<double>& before = *solve->equations.velocity_before_pressure;
+  const std::size_t face_place_count =
+      std::size_t{solve->fixture.scene->test_grid.grid.counts().cell_blocks} * grid::kFacePlacesPerBlock;
+  ASSERT_EQ(solve->equations.connection_count, 2U);
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    const bool is_connection =
+        place == solve->fixture.large_small_face.value || place == solve->fixture.outlet_face.value;
+    if (!is_connection) {
+      EXPECT_EQ(velocity.data()[place], before.data()[place]) << "face place " << place;
+    }
+  }
+}
+
+TEST(SolvePressure, CancelSet_ReturnsCancelled) {
+  std::optional<ColumnSolve> solve = BuildColumnSolve();
+  ASSERT_TRUE(solve.has_value());
+  const std::atomic<bool> cancel_requested{true};
+  const std::expected<SolveResult, PressureFailure> cancelled = SolvePressure(
+      solve->equations,
+      kDefaultSettings,
+      &cancel_requested,
+      solve->outputs->arrays,
+      *solve->scene->held.buffers
+  );
+  ASSERT_FALSE(cancelled.has_value());
+  EXPECT_EQ(cancelled.error().error, PressureError::kCancelled);
+  EXPECT_EQ(solve->outputs->arrays.step_try, 0U);
+}
+
+TEST(SolvePressure, CancelNotSetOrNull_GivesTheSameResult) {
+  std::optional<ColumnSolve> solve = BuildColumnSolve();
+  ASSERT_TRUE(solve.has_value());
+  PressureBuffers& buffers = *solve->scene->held.buffers;
+  const std::atomic<bool> cancel_requested{false};
+  const auto with_flag =
+      SolvePressure(solve->equations, kDefaultSettings, &cancel_requested, solve->outputs->arrays, buffers);
+  ASSERT_TRUE(with_flag.has_value());
+  const std::size_t place_count = std::size_t{solve->scene->test_grid.grid.counts().cell_blocks} * 64U;
+  std::vector<std::uint64_t> flagged_bits(place_count);
+  for (std::size_t place = 0; place < place_count; ++place) {
+    flagged_bits[place] = std::bit_cast<std::uint64_t>(solve->outputs->pressure.values.data()[place]);
+  }
+  solve->outputs->arrays.step_try = kStaleMark;
+  const auto with_null = SolvePressure(solve->equations, kDefaultSettings, nullptr, solve->outputs->arrays, buffers);
+  ASSERT_TRUE(with_null.has_value());
+  EXPECT_EQ(with_null->iteration_count, with_flag->iteration_count);
+  for (std::size_t place = 0; place < place_count; ++place) {
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(solve->outputs->pressure.values.data()[place]), flagged_bits[place])
+        << "cell place " << place;
+  }
+  EXPECT_EQ(solve->outputs->arrays.step_try, solve->equations.step_try);
+}
+
+TEST(SolvePressure, CancelSetAfterTheFirstRead_StopsAtTheNextRead) {
+  // With one iteration between reads the flag is read before every iteration; set from the start it stops at the first.
+  std::optional<ColumnSolve> solve = BuildColumnSolve();
+  ASSERT_TRUE(solve.has_value());
+  const std::atomic<bool> cancel_requested{true};
+  const SolveSettings settings = {.iterations_per_progress_read = 1};
+  const auto cancelled =
+      SolvePressure(solve->equations, settings, &cancel_requested, solve->outputs->arrays, *solve->scene->held.buffers);
+  ASSERT_FALSE(cancelled.has_value());
+  EXPECT_EQ(cancelled.error().error, PressureError::kCancelled);
+}
+
+TEST(SolvePressure, ZeroIterationsAllowed_IsNotConverged) {
+  std::optional<ColumnSolve> solve = BuildColumnSolve();
+  ASSERT_TRUE(solve.has_value());
+  const SolveSettings settings = {.max_iterations = 0};
+  const auto result =
+      SolvePressure(solve->equations, settings, nullptr, solve->outputs->arrays, *solve->scene->held.buffers);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, PressureError::kNotConverged);
+  EXPECT_NE(result.error().cell_index.value, grid::kNoIndex);
+  EXPECT_GT(result.error().magnitude, settings.max_volume_error_rate);
+  EXPECT_EQ(result.error().limit, settings.max_volume_error_rate);
+  EXPECT_EQ(solve->outputs->arrays.step_try, 0U);
+}
+
+TEST(SolvePressure, OneIterationOnAColumn_IsNotConvergedWithTheLastReport) {
+  std::optional<ColumnSolve> solve = BuildColumnSolve();
+  ASSERT_TRUE(solve.has_value());
+  const SolveSettings settings = {.max_iterations = 1, .max_volume_error_rate = 1e-300};
+  const auto result =
+      SolvePressure(solve->equations, settings, nullptr, solve->outputs->arrays, *solve->scene->held.buffers);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, PressureError::kNotConverged);
+  EXPECT_NE(result.error().cell_index.value, grid::kNoIndex);
+  EXPECT_EQ(result.error().limit, settings.max_volume_error_rate);
+  EXPECT_EQ(solve->outputs->arrays.step_try, 0U);
+}
+
+TEST(SolvePressure, OutputsOfOtherGridVersion_IsWrongGridVersion) {
+  std::optional<FixtureSolve> solve = BuildFixtureSolve(1);
+  ASSERT_TRUE(solve.has_value());
+  // The one-cell grid has 1 cell block, the two-cell fixture's grid more.
+  auto one_cell = BuildOneCellScene(RunOn::kCpu);
+  ASSERT_TRUE(one_cell.has_value());
+  const grid::StaggeredGrid& other_grid = (*one_cell)->test_grid.grid;
+  ASSERT_NE(other_grid.counts().cell_blocks, solve->fixture.scene->test_grid.grid.counts().cell_blocks);
+  std::unique_ptr<SolvedOutputs> other_outputs = BuildOutputs(other_grid);
+  ASSERT_NE(other_outputs, nullptr);
+  const auto result =
+      SolvePressure(solve->equations, kDefaultSettings, nullptr, other_outputs->arrays, solve->buffers());
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, PressureError::kWrongGridVersion);
+  EXPECT_EQ(other_outputs->arrays.step_try, 0U);
+}
+
+TEST(SolvePressure, EquationsRebuiltSince_AreWrongStageOrder) {
+  std::optional<FixtureSolve> solve = BuildFixtureSolve(1);
+  ASSERT_TRUE(solve.has_value());
+  EquationScene& scene = *solve->fixture.scene;
+  ASSERT_TRUE(BuildPressureEquations(scene.inputs(), *scene.held.buffers).has_value());
+  const auto result =
+      SolvePressure(solve->equations, kDefaultSettings, nullptr, solve->outputs->arrays, solve->buffers());
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, PressureError::kWrongStageOrder);
+  EXPECT_EQ(solve->outputs->arrays.step_try, 0U);
+}
+
+TEST(SolvePressure, VelocityOutputIsVelocityBeforePressure_IsBadInput) {
+  std::optional<FixtureSolve> solve = BuildFixtureSolve(1);
+  ASSERT_TRUE(solve.has_value());
+  ASSERT_EQ(solve->equations.velocity_before_pressure, &solve->fixture.scene->arrays.velocity_before_pressure);
+  // The equations keep the input as a view, so an output that is the same array is turned down before anything is
+  // written.
+  SolvedArrays aliased = solve->outputs->arrays;
+  aliased.velocity_after_pressure = &solve->fixture.scene->arrays.velocity_before_pressure;
+  const auto result = SolvePressure(solve->equations, kDefaultSettings, nullptr, aliased, solve->buffers());
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, PressureError::kBadInput);
+}
+
+TEST(SolvePressure, SettingsOutOfRange_AreBadInput) {
+  std::optional<FixtureSolve> solve = BuildFixtureSolve(1);
+  ASSERT_TRUE(solve.has_value());
+  const SolveSettings negative_count = {.max_iterations = -1};
+  const SolveSettings no_progress_read = {.iterations_per_progress_read = 0};
+  const SolveSettings negative_rate = {.max_volume_error_rate = -1.0};
+  for (const SolveSettings& settings : {negative_count, no_progress_read, negative_rate}) {
+    const auto result = SolvePressure(solve->equations, settings, nullptr, solve->outputs->arrays, solve->buffers());
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().error, PressureError::kBadInput);
+    EXPECT_EQ(solve->outputs->arrays.step_try, 0U);
+  }
+}
+
+TEST(SolvePressure, SuccessAfterAFailure_SetsTheMarkAgain) {
+  std::optional<FixtureSolve> solve = BuildFixtureSolve(1);
+  ASSERT_TRUE(solve.has_value());
+  ASSERT_FALSE(SolvePressure(
+                   solve->equations,
+                   SolveSettings{.max_iterations = 0},
+                   nullptr,
+                   solve->outputs->arrays,
+                   solve->buffers()
+  )
+                   .has_value());
+  EXPECT_EQ(solve->outputs->arrays.step_try, 0U);
+  ASSERT_TRUE(
+      SolvePressure(solve->equations, kDefaultSettings, nullptr, solve->outputs->arrays, solve->buffers()).has_value()
+  );
+  EXPECT_EQ(solve->outputs->arrays.step_try, solve->equations.step_try);
+  EXPECT_NE(solve->equations.step_try, 0U);
+}
+
+// A sealed box that cannot absorb 95 percent of the rate the build accepts: the kept error has its share taken out, so
+// the first cells the iteration brings within the limit are not within it once the share is back, and the check fails.
+// The solve then restarts from the true error and goes on until the check passes.
+TEST(SolvePressure, CheckFailsOnceBecauseTheKeptErrorDrifted_RestartsFromTheTrueError) {
+  std::unique_ptr<BoxScene> box = BuildFullBox();
+  ASSERT_NE(box, nullptr);
+  const double accepted_rate = 2e-5 * 64.0 * kBoxCellVolume;  // The limit of the whole box of 64 cells, m3/s.
+  box->DriveLowSideOfX(0.95 * accepted_rate / 16.0);
+  const std::expected<PressureEquations, PressureFailure> equations =
+      BuildPressureEquations(box->inputs(), *box->held.buffers);
+  ASSERT_TRUE(equations.has_value());
+  ASSERT_EQ(equations->blobs.size(), 1U);
+  ASSERT_EQ(equations->blobs[0].blob_class, BlobClass::kSealed);
+  std::unique_ptr<SolvedOutputs> outputs = BuildOutputs(box->test_grid.grid);
+  ASSERT_NE(outputs, nullptr);
+  const auto result = SolvePressure(*equations, kDefaultSettings, nullptr, outputs->arrays, *box->held.buffers);
+  ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error().error) << " " << result.error().magnitude;
+  EXPECT_LE(result->report.max_volume_error_rate, SolveSettings{}.max_volume_error_rate);
+  EXPECT_EQ(outputs->arrays.step_try, equations->step_try);
+}
+
+// NOLINTEND(readability-function-cognitive-complexity)
+
+}  // namespace
+}  // namespace fluidity::pressure

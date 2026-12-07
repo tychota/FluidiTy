@@ -45,6 +45,8 @@ fluidity_add_headers(
   pressure_law.h
   pressure_memory_estimate.h
   pressure_solve.h
+  pressure_solve_internal.h
+  pressure_solve_steps.h
   pressure_status_record.h
   solve_pieces_gpu.h
   solve_pieces_steps.h
@@ -72,6 +74,7 @@ target_sources(
     pressure_error_message.cc
     pressure_ladder_cpu.cc
     pressure_memory_estimate.cc
+    pressure_solve_cpu.cc
     solve_pieces_cpu.cc
     volume_correction_cpu.cc
 )
@@ -344,6 +347,14 @@ fluidity_add_test(
   SOURCES coupled_solve_pieces.no_gpu.test.cc
   LABEL no_gpu
   LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_solve_test SOURCES pressure_solve.test.cc LABEL cpu LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_solve_steps_shared_gpu_compile_test
+  SOURCES pressure_solve_steps.shared.gpu_compile.test.cu
+  LABEL no_gpu
 )
 fluidity_add_test(
   pressure_solve_pieces_steps_shared_gpu_compile_test
