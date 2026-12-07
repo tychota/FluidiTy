@@ -83,7 +83,7 @@ std::uint64_t ComputeHalvingRungCells(std::uint64_t block_count) {
 }
 
 // Items of each cell array of the ladder's rungs 1 and up, all rungs together: the larger of 2 * max_cells, which
-// 0c2aae6e reserved, and the bound below.
+// the first layout reserved, and the bound below.
 //
 // Assumption: at most one continuing blob lies in each halving group of 2 x 2 x 2 coordinates on the halving rungs.
 //   A grid with several blobs split by closed faces in one halving group can need more cells than the bound; then
@@ -123,17 +123,17 @@ std::uint64_t ComputeLadderCellItems(const BufferSizes& sizes) {
 }
 
 // Items of the member lists and of the coarse cell of each cell: the cells of the rungs plus the equations of rung 0.
-// The cells of the rungs are ComputeLadderCellItems, so these are never below what 0c2aae6e reserved. The corrections
-// and the errors of one pass hold the same count: max_cells for rung 0, which has one cell for each equation, and the
-// cells of the rungs above rung 0, sized by the same rule as the rung cells.
+// The cells of the rungs are ComputeLadderCellItems, so these are never below what the first layout reserved. The
+// corrections and the errors of one pass hold the same count: max_cells for rung 0, which has one cell for each
+// equation, and the cells of the rungs above rung 0, sized by the same rule as the rung cells.
 std::uint64_t ComputeLadderMemberItems(const BufferSizes& sizes) {
   return sizes.max_cells + ComputeLadderCellItems(sizes);
 }
 
 // Items of the ladder's connection weights and ends, all rungs together: the larger of 2 * max_face_pieces, which
-// 0c2aae6e reserved, and the bound of max_face_pieces for each merging rung (a rung has at most the connections of
-// the rung below), 3 for each cell of a halving rung (its neighbours are the cells of a lattice of one size, so it has
-// at most 3 connections to a higher cell, under the assumption of ComputeLadderCellItems), and max_face_pieces more
+// the first layout reserved, and the bound of max_face_pieces for each merging rung (a rung has at most the connections
+// of the rung below), 3 for each cell of a halving rung (its neighbours are the cells of a lattice of one size, so it
+// has at most 3 connections to a higher cell, under the assumption of ComputeLadderCellItems), and max_face_pieces more
 // for the weights of rung 0, which BuildPressureLadder keeps in the tail while it writes rung 1.
 std::uint64_t ComputeLadderConnectionItems(const BufferSizes& sizes) {
   constexpr std::uint64_t kReservedConnectionsPerFacePiece = 2;

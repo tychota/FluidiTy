@@ -191,9 +191,9 @@ TEST(BuildPressureMemoryEstimate, LadderRungs_FollowTheSizeLevelCount) {
   EXPECT_EQ(count_items(4, "pressure: ladder own weights", 8U), (3U * 640U) + 250U);
   EXPECT_EQ(count_items(4, "pressure: ladder member lists", 4U), (4U * 640U) + 250U);
   EXPECT_EQ(count_items(4, "pressure: ladder connection weights", 8U), (4U * 2400U) + 750U);
-  // One or two size levels: the bound of 640 + 250 cells is under what 0c2aae6e reserved, so 2 * max_cells holds. The
-  // member lists and the corrections hold max_cells more than the cells; the connections keep their bound, which is
-  // above 2 * max_face_pieces.
+  // One or two size levels: the bound of 640 + 250 cells is under what the first layout reserved, so 2 * max_cells
+  // holds. The member lists and the corrections hold max_cells more than the cells; the connections keep their bound,
+  // which is above 2 * max_face_pieces.
   for (const std::uint32_t size_level_count : {1U, 2U}) {
     EXPECT_EQ(count_items(size_level_count, "pressure: ladder own weights", 8U), 2U * 640U);
     EXPECT_EQ(count_items(size_level_count, "pressure: ladder member lists", 4U), 3U * 640U);

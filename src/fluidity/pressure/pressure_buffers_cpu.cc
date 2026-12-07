@@ -548,7 +548,12 @@ BuildPressureBuffers(const BufferSizes& sizes, RunOn run_on, RunMemory& run_memo
   const bool cells_fill_blocks = std::uint64_t{sizes.max_cells} % kCellPlacesInBlock == 0;
   const bool face_pieces_fit_blocks = std::uint64_t{sizes.max_face_pieces} == block_count * kFacePiecesInBlock;
   const bool corners_fit_blocks = std::uint64_t{sizes.max_corners} == block_count * kCornersInBlock;
-  if (!cells_fill_blocks || !face_pieces_fit_blocks || !corners_fit_blocks || !CheckSizeLevelCount(sizes).has_value()) {
+  const bool is_block_shape_right = cells_fill_blocks && face_pieces_fit_blocks && corners_fit_blocks;
+  if (!is_block_shape_right) {
+    return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
+  }
+  const bool is_size_level_count_right = CheckSizeLevelCount(sizes).has_value();
+  if (!is_size_level_count_right) {
     return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
   }
 

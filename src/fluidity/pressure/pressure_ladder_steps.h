@@ -34,8 +34,9 @@
 //   error           m3/s. The volume error of a cell that the pass still has to correct; the remaining error is what is
 //                   left after a correction
 // Owns:    kMaxDirectSolveCells, kMaxLadderRungs, kNoCoarseCell, kNoMergeSizeLevel, kBlockCellPlaces, LadderRung,
-//          LadderBlobEnd, kPassLadderScales, kPassLadderOwnWeights, kPassLadderConnectionWeights,
-//          kPassLadderFactors, ToLadderScaleFailureKey, ToLadderOwnWeightFailureKey, ToLadderConnectionFailureKey,
+//          LadderBlobEnd, kPassLadderScales, kPassLadderDiagonals, kPassLadderOwnWeights,
+//          kPassLadderConnectionWeights, kPassLadderFactors, ToLadderDiagonalFailureKey, ToLadderScaleFailureKey,
+//          ToLadderOwnWeightFailureKey, ToLadderConnectionFailureKey,
 //          ToLadderFactorFailureKey, kPassLadderInputs, kPassLadderInputTotals, kPassLadderResults,
 //          kPassLadderResultMeans, ToLadderInputFailureKey, ToLadderInputTotalFailureKey, ToLadderResultFailureKey,
 //          ToLadderResultMeanFailureKey, kLadderJacobiWeight, ComputeJacobiDownCorrection, ComputeRemainingError,
@@ -81,15 +82,18 @@ inline constexpr std::uint32_t kBlockCellPlaces = 64;
 static_assert(kBlockCellPlaces == static_cast<std::uint32_t>(grid::kCellPlacesPerBlock), "a block holds 64 cells");
 
 // The passes of the failure keys of BuildPressureLadder, one for each kind of item that can fail, in the order the CPU
-// half checks them: the scale of each connection by face place, then, rung by rung, the own weight of each coarse cell
-// and the weight of each coarse connection (ascending in the ladder's arrays), and last the factor of each blob. The
+// half checks them: the scale of each connection by face place, the diagonal of each smoothed cell of rung 0 (by cell
+// place), then, rung by rung, the own weight of each coarse cell and the weight of each coarse connection (ascending in
+// the ladder's arrays), and last the factor of each blob. The
 // smallest key is the first failure of the CPU half within a rung, so a GPU half that offers keys reports the same
 // failure.
 inline constexpr std::uint32_t kPassLadderScales = 1;
-inline constexpr std::uint32_t kPassLadderOwnWeights = 2;
-inline constexpr std::uint32_t kPassLadderConnectionWeights = 3;
-inline constexpr std::uint32_t kPassLadderFactors = 4;
-static_assert(kPassLadderScales < kPassLadderOwnWeights, "the passes are in the order the CPU half checks them");
+inline constexpr std::uint32_t kPassLadderDiagonals = 2;
+inline constexpr std::uint32_t kPassLadderOwnWeights = 3;
+inline constexpr std::uint32_t kPassLadderConnectionWeights = 4;
+inline constexpr std::uint32_t kPassLadderFactors = 5;
+static_assert(kPassLadderScales < kPassLadderDiagonals, "the passes are in the order the CPU half checks them");
+static_assert(kPassLadderDiagonals < kPassLadderOwnWeights, "the passes are in the CPU order");
 static_assert(kPassLadderOwnWeights < kPassLadderConnectionWeights, "the passes are in the CPU order");
 static_assert(kPassLadderConnectionWeights < kPassLadderFactors, "the passes are in the CPU order");
 static_assert(kPassLadderFactors < kFailureKeyPassLimit, "a pass number must fit the failure key");
@@ -97,10 +101,10 @@ static_assert(kPassLadderFactors < kFailureKeyPassLimit, "a pass number must fit
 // The passes of the failure keys of ApplyPressureLadder, after those of the build, in the order the CPU half checks
 // them: the volume error of each equation cell (by cell place), the total of each blob, the correction of each
 // equation cell (by cell place) and last the mean of each blob.
-inline constexpr std::uint32_t kPassLadderInputs = 5;
-inline constexpr std::uint32_t kPassLadderInputTotals = 6;
-inline constexpr std::uint32_t kPassLadderResults = 7;
-inline constexpr std::uint32_t kPassLadderResultMeans = 8;
+inline constexpr std::uint32_t kPassLadderInputs = 6;
+inline constexpr std::uint32_t kPassLadderInputTotals = 7;
+inline constexpr std::uint32_t kPassLadderResults = 8;
+inline constexpr std::uint32_t kPassLadderResultMeans = 9;
 static_assert(kPassLadderFactors < kPassLadderInputs, "the passes of the pass follow those of the build");
 static_assert(kPassLadderInputs < kPassLadderInputTotals, "the passes are in the order the CPU half checks them");
 static_assert(kPassLadderInputTotals < kPassLadderResults, "the passes are in the CPU order");
@@ -133,6 +137,12 @@ FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ToLadderResultMeanFailureKey(std::u
 // failure carries the face piece).
 FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ToLadderScaleFailureKey(std::uint64_t face_place) noexcept {
   return ToPressureFailureKey(kPassLadderScales, face_place, 0, 1);
+}
+
+// The failure key of the diagonal of rung 0 that is not above 0 at the smoothed equation cell at `cell_place` (the
+// failure carries the cell).
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ToLadderDiagonalFailureKey(std::uint64_t cell_place) noexcept {
+  return ToPressureFailureKey(kPassLadderDiagonals, cell_place, 0, 1);
 }
 
 // The failure key of the own weight that is not finite of the coarse cell at place `ladder_cell` of ladder_own_weights

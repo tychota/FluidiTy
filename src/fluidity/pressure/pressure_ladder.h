@@ -43,7 +43,8 @@
 // Uses:    CPU-only guard (base/cpu_only.h), FaceValues (grid/grid_values.h), LadderRung
 //          (pressure/pressure_ladder_steps.h), CellValues (grid/grid_values.h), PressureEquations
 //          (pressure/pressure_equations.h), PressureBuffers (pressure/pressure_buffers.h), PressureFailure
-//          (pressure/pressure_error.h)
+//          (pressure/pressure_error.h), ToEquationItemFailure (pressure/pressure_equations_steps.h), math::IsFinite
+//          (base/scalar_math.h)
 // Implementation uses: BuildStableOrder and ComputeExclusivePrefixSum (base/stable_order.h), the steps of
 //          pressure/pressure_ladder_steps.h, ApplyGroupTotalsOfBlobs (pressure/blob_group_totals.h), ComputeMeanOfBlob
 //          (pressure/solve_pieces_steps.h), ToPressureArrays (pressure/pressure_buffers_access.h)
@@ -90,7 +91,8 @@ struct BuiltLadder {
 // solids are left out.
 //
 // Method: 1 weights: the weight of a connection is flow_per_pressure times its scale; the own weight of an equation is
-//   its squeeze allowance plus the weights of its connections to air ends. 2 Rung 1: per cell block, the merged cell
+//   its squeeze allowance plus the weights of its connections to air ends; a smoothed cell must have a diagonal above 0
+//   on rung 0 (kBadInput otherwise). 2 Rung 1: per cell block, the merged cell
 //   id of each equation (the size level whose cells merge is the smallest cells' size level: the largest size level
 //   number among the blobs above 32 equations; those blobs only are merged), the coarse cells numbered by (block, blob,
 //   merged id), the members and the own weights as sums in ascending member, and the connection between two coarse
@@ -121,7 +123,11 @@ struct BuiltLadder {
 //        kWrongGridVersion  `connection_scale` is bound to another grid version or block count than the equations
 //        kRunOnCallFailed   the buffers are not on the CPU
 //        kBadInput          a scale of a connection that is not in 0..1 or not finite (face_piece_index is the first
-//                           such connection, magnitude the value); the buffers' arrays are too small for the grid
+//                           such connection, magnitude the value); a smoothed cell (an equation of a blob above 32
+//                           equations) whose diagonal on rung 0, its squeeze allowance plus the weights of all its
+//                           connections, is not above 0, which a scale of 0 on all its connections gives
+//                           (cell_index is the first such cell by equation, magnitude the diagonal); the buffers'
+//                           arrays are too small for the grid
 //        kEquationsNotPositive  the equations of a blob that is solved directly are not positive after grounding:
 //                           cell_index is the blob's first cell, magnitude the pivot that failed (m3/(Pa s))
 //        kNotFinite         a weight, a sum or a factor is not finite: cell_index is the first cell of the blob of
@@ -149,7 +155,8 @@ std::expected<int, PressureFailure> BuildPressureLadder(
 //
 // Method (the order matters): 1 each kSealed blob's input total (the sum of its volume errors, in the fixed order
 //   of design step 20) is removed first, shared out by filled_volume: error = volume_error - filled_volume x total /
-//   blob filled_volume. This is the transpose of the mean removal of step 6, so that the pass stays symmetric, and
+//   blob filled_volume. This is the transpose of the mean removal of item 6 below, so that the pass stays symmetric,
+//   and
 //   it makes the right side of a grounded direct solve consistent. 2 The guess is 0. 3 Down, rung by rung: a weighted
 //   Jacobi pass (weight 2/3: correction = 2/3 x error / diagonal), the remaining error error - equations(correction)
 //   gathered into the coarse cells as plain sums in ascending member. A blob of at most 32 equations at rung 0 passes
@@ -179,11 +186,12 @@ std::expected<int, PressureFailure> BuildPressureLadder(
 //        kWrongGridVersion  an array is bound to another grid version or block count
 //        kRunOnCallFailed   the buffers or an array are not on the CPU
 //        kBadInput          a volume error in an equation cell is not finite (cell_index the cell, magnitude the
-//                           value)
+//                           value); a scratch array of the buffers is too short for the grid's cell places
 //        kOutOfMemory       the buffers' ladder vectors are too small for the rungs of the ladder
 //        kNotFinite         a blob total, a mean or a result is not finite (cell_index the blob's first cell, or the
 //                           cell of the result)
-//        kInternalFault     a blob with no terminal rung, or a blob whose filled volume is not above 0
+//        kInternalFault     a blob whose filled volume is not above 0, or a terminal blob with a factor and more than
+//                           32 unknowns (magnitude the blob index)
 //   On failure `pressure_change` is not written. Every cell place of the grid is written on success: the places with
 //   an equation hold the correction, the others 0.
 // Read: docs/method-paper/fluidity-method.typ <sec-pressure-solve>

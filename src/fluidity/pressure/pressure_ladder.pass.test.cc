@@ -197,6 +197,10 @@ double ComputeDot(const std::vector<double>& left, const std::vector<double>& ri
   return sum;
 }
 
+double ComputeNorm(const std::vector<double>& values) {
+  return std::sqrt(ComputeDot(values, values));
+}
+
 double FindLargestMagnitude(const std::vector<double>& values) {
   double largest = 0.0;
   for (const double value : values) {
@@ -511,7 +515,7 @@ TEST(ApplyPressureLadder, MixedSizeScene_IsSymmetric) {
     const std::vector<double> second = BuildRandomVector(count, Seed{17});
     const std::vector<double> of_first = pass.Apply(first);
     const std::vector<double> of_second = pass.Apply(second);
-    const double largest = FindLargestMagnitude(first) * FindLargestMagnitude(of_second) * static_cast<double>(count);
+    const double largest = ComputeNorm(first) * ComputeNorm(of_second);
     EXPECT_NEAR(ComputeDot(first, of_second), ComputeDot(second, of_first), kTolerance * largest);
   });
 }
@@ -590,7 +594,7 @@ TEST(ApplyPressureLadder, DirectSolveRoomFull_IsSymmetric) {
   const std::vector<double> of_first = pass.Apply(first);
   const std::vector<double> of_second = pass.Apply(second);
   ASSERT_EQ(of_first.size(), count);
-  const double largest = FindLargestMagnitude(first) * FindLargestMagnitude(of_second) * static_cast<double>(count);
+  const double largest = ComputeNorm(first) * ComputeNorm(of_second);
   EXPECT_NEAR(ComputeDot(first, of_second), ComputeDot(second, of_first), kTolerance * largest);
 }
 

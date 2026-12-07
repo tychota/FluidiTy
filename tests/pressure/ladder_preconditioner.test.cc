@@ -210,17 +210,13 @@ TEST(ApplyPressureLadder, RandomScale_IsSymmetric) {
 }
 
 TEST(ApplyPressureLadder, RandomScale_IsPositiveOnEachBlob) {
-  std::size_t sealed_blob_count = 0;
-  CheckEachGridWithRandomScale(4243, [&sealed_blob_count](GridCase& grid_case, std::mt19937_64& generator) {
+  CheckEachGridWithRandomScale(4243, [](GridCase& grid_case, std::mt19937_64& generator) {
     const std::vector<double> error = BuildRandomVector(grid_case.equations.equation_count, generator);
     for (std::uint32_t blob = 0; blob < grid_case.equations.blobs.size(); ++blob) {
-      sealed_blob_count += grid_case.equations.blobs[blob].blob_class == BlobClass::kSealed ? 1U : 0U;
       const std::vector<double> only = BuildVectorOfBlob(grid_case.arrays(), error, blob);
       EXPECT_GT(ComputeDot(only, grid_case.Apply(only)), 0.0) << "grid " << grid_case.grid_index << " blob " << blob;
     }
   });
-  // The check is not empty: the volumes of liquid include sealed blobs on some grids.
-  static_cast<void>(sealed_blob_count);
 }
 
 TEST(ApplyPressureLadder, ScaleOne_EqualsNoScaleToTheBit) {

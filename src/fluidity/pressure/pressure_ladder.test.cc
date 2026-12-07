@@ -632,8 +632,29 @@ TEST(BuildPressureLadder, ScaleAboveOne_IsBadInputAtTheFirstConnection) {
   EXPECT_EQ(prepared.ladder().equations_build_number, 0U);
 }
 
-TEST(BuildPressureLadder, ScaleZero_IsEquationsNotPositive) {
-  // Every connection weighs 0 and the cells cannot be squeezed: the one blob of 48 cells has a matrix of zeros.
+TEST(BuildPressureLadder, ScaleZeroOnASolvedDirectlyBlob_IsEquationsNotPositive) {
+  // Every connection weighs 0 and the cells cannot be squeezed: the one blob of 32 cells is solved directly and has a
+  // matrix of zeros. It is not smoothed, so the diagonal check of the smoothed cells does not see it.
+  auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = 4, .y = 4, .z = 4});
+  ASSERT_TRUE(test_grid.has_value());
+  Prepared prepared;
+  const auto is_liquid = [](grid::CellId cell, Vec3 /*centre*/) {
+    return grid::ToCellCoord(cell).z <= 1;
+  };
+  ASSERT_TRUE(BuildPrepared(test_grid->grid, 0, is_liquid, prepared));
+  ASSERT_EQ(prepared.equations.equation_count, 32U);
+  ScaleHolder scale;
+  ASSERT_TRUE(BuildScale(test_grid->grid, 0.0, scale));
+  const auto built = BuildPressureLadder(prepared.equations, &scale.values, prepared.buffers());
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, PressureError::kEquationsNotPositive);
+  EXPECT_EQ(built.error().cell_index.value, prepared.equations.blobs[0].first_cell_index.value);
+  EXPECT_EQ(prepared.ladder().equations_build_number, 0U);
+}
+
+TEST(BuildPressureLadder, ScaleZeroOnASmoothedCell_IsBadInputAtTheCell) {
+  // The one blob of 48 cells is above 32, so its cells are smoothed; with every connection scaled to 0 and no squeeze
+  // the Jacobi pass would divide by a diagonal of 0. The build fails at the first such cell, in ascending equation.
   auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = 4, .y = 4, .z = 4});
   ASSERT_TRUE(test_grid.has_value());
   Prepared prepared;
@@ -641,12 +662,14 @@ TEST(BuildPressureLadder, ScaleZero_IsEquationsNotPositive) {
     return grid::ToCellCoord(cell).z <= 2;
   };
   ASSERT_TRUE(BuildPrepared(test_grid->grid, 0, is_liquid, prepared));
+  ASSERT_EQ(prepared.equations.equation_count, 48U);
   ScaleHolder scale;
   ASSERT_TRUE(BuildScale(test_grid->grid, 0.0, scale));
   const auto built = BuildPressureLadder(prepared.equations, &scale.values, prepared.buffers());
   ASSERT_FALSE(built.has_value());
-  EXPECT_EQ(built.error().error, PressureError::kEquationsNotPositive);
-  EXPECT_EQ(built.error().cell_index.value, prepared.equations.blobs[0].first_cell_index.value);
+  EXPECT_EQ(built.error().error, PressureError::kBadInput);
+  EXPECT_EQ(built.error().cell_index.value, prepared.arrays().cell_equations.data()[0].cell_index.value);
+  EXPECT_EQ(built.error().magnitude, 0.0);
   EXPECT_EQ(prepared.ladder().equations_build_number, 0U);
 }
 
@@ -916,6 +939,7 @@ TEST(BuildPressureLadder, TwoOwnWeightsNotFinite_ReportTheSmallerKey) {
       has_poisoned = true;
     }
   }
+  ASSERT_TRUE(has_poisoned_first_blob && has_poisoned_second_blob);
   const auto built = BuildPressureLadder(prepared.equations, nullptr, prepared.buffers());
   ASSERT_FALSE(built.has_value());
   EXPECT_EQ(built.error().error, PressureError::kNotFinite);
@@ -950,12 +974,14 @@ TEST(LadderFailureKeys, PassesFollowTheCpuOrderAndKeepTheirPlace) {
   // The smallest key is the first failure of the CPU half: every key of a pass is below every key of the next pass,
   // and inside a pass the keys ascend with the place.
   constexpr std::uint64_t kLastPlace = (std::uint64_t{1} << 56U) - 1;
-  EXPECT_LT(ToLadderScaleFailureKey(kLastPlace), ToLadderOwnWeightFailureKey(0));
+  EXPECT_LT(ToLadderScaleFailureKey(kLastPlace), ToLadderDiagonalFailureKey(0));
+  EXPECT_LT(ToLadderDiagonalFailureKey(kLastPlace), ToLadderOwnWeightFailureKey(0));
   EXPECT_LT(ToLadderOwnWeightFailureKey(kLastPlace), ToLadderConnectionFailureKey(0));
   EXPECT_LT(ToLadderConnectionFailureKey(kLastPlace), ToLadderFactorFailureKey(0));
   EXPECT_LT(ToLadderFactorFailureKey(kLastPlace), kInternalFaultFailureKey);
   EXPECT_LT(ToLadderOwnWeightFailureKey(6), ToLadderOwnWeightFailureKey(7));
   EXPECT_EQ(ToLadderScaleFailureKey(41), ToPressureFailureKey(kPassLadderScales, 41, 0, 1));
+  EXPECT_EQ(ToLadderDiagonalFailureKey(40), ToPressureFailureKey(kPassLadderDiagonals, 40, 0, 1));
   EXPECT_EQ(ToLadderOwnWeightFailureKey(42), ToPressureFailureKey(kPassLadderOwnWeights, 42, 0, 1));
   EXPECT_EQ(ToLadderConnectionFailureKey(43), ToPressureFailureKey(kPassLadderConnectionWeights, 43, 0, 1));
   EXPECT_EQ(ToLadderFactorFailureKey(44), ToPressureFailureKey(kPassLadderFactors, 44, 0, 1));
