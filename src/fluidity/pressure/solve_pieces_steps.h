@@ -18,9 +18,8 @@
 // Words:
 //   push           N s. What the pressures change in the momentum of the liquid in one face piece in one step: step
 //                  duration x open area x (p_low - p_high + pressure_jump).
-//   face inertia   kg. The mass of the liquid of a connection that one push accelerates: open area x pressure distance
-//   x
-//                  face density.
+//   face inertia   kg. The mass of the liquid of a connection that one push accelerates: open area x pressure
+//                  distance x face density.
 //   given terms    the part of an input that does not depend on the unknown pressure and velocity: the reference
 //                  pressures, the pressure jumps, the solid volume rates, the added volume rate and the carried
 //                  pressure. GivenTerms::kLeftOut drops them, for a search direction.
@@ -31,8 +30,8 @@
 //          ComputeVolumeErrorOfEquation, ComputeCheckedSum, kPassCheckCells, ComputeCheckCellFailureKey,
 //          ComputeVolumeErrorRate, ComputeIsAboveVolumeErrorLimit
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), CellEquation,
-// CellConnection,
-//          kNoEquation (pressure/pressure_equation_types.h), EquationArrays (pressure/pressure_equations_steps.h),
+//          CellConnection, kNoEquation (pressure/pressure_equation_types.h), EquationArrays
+//          (pressure/pressure_equations_steps.h),
 //          ComputeVolumeErrorOfCell (pressure/cell_equation_math.h), PressureError (pressure/pressure_error.h),
 //          ToPressureFailureKey, kFailureKeyPassLimit (pressure/pressure_status_record.h)
 // Used by: the CPU half of the solve pieces (pressure/solve_pieces_cpu.cc) and its tests
@@ -114,9 +113,9 @@ FLUIDITY_CPU_AND_GPU inline double ComputePressureAtEnd(
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
-// Computes the face inertia of a connection (kg): step_duration x open_area / velocity_per_pressure, which is open_area
-// x pressure_distance x face_density, since velocity_per_pressure = step_duration / (face_density x
-// pressure_distance); a connection does not keep its pressure distance.
+// Computes the face inertia of a connection (kg): step_duration x open_area / velocity_per_pressure, which equals
+// open_area x pressure_distance x face_density up to rounding, since velocity_per_pressure = step_duration /
+// (face_density x pressure_distance); a connection does not keep its pressure distance.
 // Fails: kNotFinite  the result is not finite (magnitude the result)
 FLUIDITY_CPU_AND_GPU inline PieceValue
 ComputeFaceInertiaOfConnection(const CellConnection& connection, double step_duration) noexcept {
@@ -215,6 +214,8 @@ ComputeFlowChangeOfConnection(const CellConnection& connection, double velocity)
 // Adds `flow` (m3/s along +axis through a connection) to the flow imbalances of its ends, by cell place: the low end
 // loses it (the flow leaves the low cell), the high end gains it. A caller that visits the connections in ascending
 // face_piece_index adds the flows of each cell in that order.
+// Not for one thread per connection: it writes both ends, so two connections of a cell would race. The GPU half
+// sums per cell, adding the cell's connections in ascending face place.
 FLUIDITY_CPU_AND_GPU inline void
 ApplyFlowToEnds(const EquationArrays& arrays, const CellConnection& connection, double flow, double* sums) noexcept {
   if (connection.equation_low != kNoEquation) {
@@ -246,6 +247,7 @@ ComputeOwnWeightTermOfConnection(const CellConnection& connection, const double*
 
 // Adds `term` to the sums of both equation ends of a connection, by cell place (an end that is no equation cell has
 // none). A caller that visits the connections in ascending face_piece_index adds the terms of each cell in that order.
+// Not for one thread per connection: it writes both ends (see ApplyFlowToEnds); the GPU half sums per cell.
 FLUIDITY_CPU_AND_GPU inline void
 ApplyTermToEnds(const EquationArrays& arrays, const CellConnection& connection, double term, double* sums) noexcept {
   if (connection.equation_low != kNoEquation) {

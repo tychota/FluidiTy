@@ -120,6 +120,30 @@ std::expected<void, PressureFailure> ApplyPushes(
   return {};
 }
 
+// For this file only: the flow imbalance of `velocity` in every equation cell of `sums` (m3/s; 0 at every other cell
+// place): the build's flow_imbalance_before_pressure of the cell, the sum over every face piece of open_area x velocity
+// before pressure + solid_volume_rate, plus open_area x (velocity - velocity_before_pressure) of each
+// connection in ascending face_piece_index. A piece that is no connection keeps its velocity before pressure.
+std::expected<void, PressureFailure>
+ApplyFlowImbalances(const PressureEquations& equations, const double* velocity, double* sums) {
+  const EquationArrays& record = *equations.arrays;
+  ApplyFill(sums, ComputeCellPlaceCount(equations), 0.0);
+  for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
+    const CellEquation& equation = record.cell_equations[equation_index];
+    sums[equation.cell_index.value] = equation.flow_imbalance_before_pressure;
+  }
+  for (std::uint32_t index = 0; index < record.connection_count; ++index) {
+    const CellConnection& connection = record.connections[index];
+    const PieceValue flow_change =
+        ComputeFlowChangeOfConnection(connection, velocity[connection.face_piece_index.value]);
+    if (flow_change.error != PressureError::kNone) {
+      return ToConnectionFailure(flow_change, connection);
+    }
+    ApplyFlowToEnds(record, connection, flow_change.value, sums);
+  }
+  return {};
+}
+
 // For this file only: the volume error of every equation cell (m3/s) in `volume_error` (0 at every other cell place),
 // as ComputeVolumeError defines it. The flow imbalance of a cell is kept in `volume_error` until the last step.
 // clang-tidy: the pressure and the velocity are two arrays of the call, named for what they hold.
@@ -132,25 +156,23 @@ std::expected<void, PressureFailure> ApplyVolumeErrors(
     double* volume_error
 ) {
   const EquationArrays& record = *equations.arrays;
-  const bool is_included = given_terms == GivenTerms::kIncluded;
-  // Steps: 1 start each cell's flow imbalance  2 add each connection's flow to its two cells  3 turn each cell's flow
-  // imbalance into its volume error.
-  ApplyFill(volume_error, ComputeCellPlaceCount(equations), 0.0);
-  if (is_included) {
-    for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
-      const CellEquation& equation = record.cell_equations[equation_index];
-      volume_error[equation.cell_index.value] = equation.flow_imbalance_before_pressure;
+  // Steps: 1 each cell's flow imbalance (kIncluded: ApplyFlowImbalances; kLeftOut: the flow of the velocity through the
+  // open areas of the connections only)  2 turn each cell's flow imbalance into its volume error.
+  if (given_terms == GivenTerms::kIncluded) {
+    if (const std::expected<void, PressureFailure> imbalances = ApplyFlowImbalances(equations, velocity, volume_error);
+        !imbalances.has_value()) {
+      return imbalances;
     }
-  }
-  for (std::uint32_t index = 0; index < record.connection_count; ++index) {
-    const CellConnection& connection = record.connections[index];
-    const double velocity_at_face = velocity[connection.face_piece_index.value];
-    const PieceValue flow = is_included ? ComputeFlowChangeOfConnection(connection, velocity_at_face)
-                                        : ComputeOpenFlowOfConnection(connection, velocity_at_face);
-    if (flow.error != PressureError::kNone) {
-      return ToConnectionFailure(flow, connection);
+  } else {
+    ApplyFill(volume_error, ComputeCellPlaceCount(equations), 0.0);
+    for (std::uint32_t index = 0; index < record.connection_count; ++index) {
+      const CellConnection& connection = record.connections[index];
+      const PieceValue flow = ComputeOpenFlowOfConnection(connection, velocity[connection.face_piece_index.value]);
+      if (flow.error != PressureError::kNone) {
+        return ToConnectionFailure(flow, connection);
+      }
+      ApplyFlowToEnds(record, connection, flow.value, volume_error);
     }
-    ApplyFlowToEnds(record, connection, flow.value, volume_error);
   }
   for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
     const CellEquation& equation = record.cell_equations[equation_index];
@@ -423,15 +445,11 @@ std::expected<void, PressureFailure> ComputeFlowImbalance(
     return checked;
   }
   const EquationArrays& record = *equations.arrays;
-  // Steps: 1 clear every cell  2 add each connection's flow to its two cells  3 check each cell's sum
-  ApplyFill(flow_imbalance.data(), ComputeCellPlaceCount(equations), 0.0);
-  for (std::uint32_t index = 0; index < record.connection_count; ++index) {
-    const CellConnection& connection = record.connections[index];
-    const PieceValue flow = ComputeOpenFlowOfConnection(connection, velocity.data()[connection.face_piece_index.value]);
-    if (flow.error != PressureError::kNone) {
-      return ToConnectionFailure(flow, connection);
-    }
-    ApplyFlowToEnds(record, connection, flow.value, flow_imbalance.data());
+  // Steps: 1 the flow imbalance of every cell (ApplyFlowImbalances)  2 check each cell's sum
+  if (const std::expected<void, PressureFailure> imbalances =
+          ApplyFlowImbalances(equations, velocity.data(), flow_imbalance.data());
+      !imbalances.has_value()) {
+    return imbalances;
   }
   for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
     const CellEquation& equation = record.cell_equations[equation_index];

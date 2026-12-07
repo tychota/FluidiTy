@@ -4,8 +4,7 @@
 //   memory set-up.
 //
 // Idea: grid values are pieces of a block of run memory, so a test has to keep the block beside them. HeldCellValues
-// and
-//   HeldFaceValues do that: the block is declared first, so it is destroyed after the values. Example:
+//   and HeldFaceValues do that: the block is declared first, so it is destroyed after the values. Example:
 //   BuildHeldCellValues<double>(grid, 7.0) holds one 7.0 for every cell place of the grid.
 //
 // Owns:    HeldCellValues, HeldFaceValues, BuildHeldCellValues, BuildHeldFaceValues

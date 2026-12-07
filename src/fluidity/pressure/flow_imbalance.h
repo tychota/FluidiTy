@@ -47,8 +47,8 @@ namespace fluidity::pressure {
 // Writes the face inertia of every face place (kg): open_area x pressure_distance x face_density at a face piece that
 // holds a connection, 0 at every other face place.
 //
-// Method: step_duration x open_area / velocity_per_pressure of the connection, which is the same number, since a
-//   connection keeps velocity_per_pressure = step_duration / (face_density x pressure_distance).
+// Method: step_duration x open_area / velocity_per_pressure of the connection, which equals the product up to
+//   rounding, since a connection keeps velocity_per_pressure = step_duration / (face_density x pressure_distance).
 // Example: open area 0.0025 m2, pressure distance 0.05 m, face density 1,000 kg/m3: 0.125 kg.
 // Requires: `face_inertia` is on the CPU, bound to the equations' grid version and block count.
 // Fails: kWrongStageOrder   `equations` is not the build its buffers hold (rebuilt since, or after a failed build)
@@ -84,6 +84,9 @@ std::expected<void, PressureFailure> ComputePressurePush(
 // Adds the change that `pressure` causes to the velocity of every connection's face piece (m/s along +axis):
 // velocity += push / face_inertia. A face piece with no connection keeps its velocity.
 //
+// Note: push / face_inertia is not bit equal to step 21's closed form velocity_per_pressure x (p_low - p_high + j)
+//   (four roundings against one); a solve that wants the closed form's bits must not use this function.
+
 // Units: pressure in Pa, velocity in m/s.
 // Example: push 1.5e-4 N s, face inertia 0.125 kg: +1.2e-3 m/s.
 // Requires: `pressure` and `velocity` are on the CPU, bound to the equations' grid version and block count;
@@ -102,16 +105,23 @@ std::expected<void, PressureFailure> ApplyPressure(
     grid::FaceValues<double>& velocity
 );
 
-// Writes the flow imbalance of every cell place (m3/s): the flow of `velocity` through the open area of the
-// connections of the cell, inflow minus outflow, 0 in a cell that has no equation. This is the flow of the velocity
-// only: the solid volume rate of a face piece is not in it.
+// Writes the flow imbalance of every cell place (m3/s): inflow minus outflow of the flow of `velocity` through the
+// face pieces of the cell, 0 in a cell that has no equation. It is the flow of the velocity only: no added volume rate
+// and no squeeze term. It counts the same face pieces, with the same sign and order, as step 14's
+// flow_imbalance_before_pressure: every face piece with an equation end, open_area x velocity +
+// solid_volume_rate, so the solid volume rates and the open pieces that are no connection (to a solid cell) are in it.
 //
-// Method: for each connection in ascending face_piece_index, open_area x velocity leaves the low cell and enters
-//   the high cell, so a cell adds its connections in that order, starting from 0.
+// Method: a cell starts from its flow_imbalance_before_pressure, the sum of open_area x velocity_before_pressure +
+//   solid_volume_rate over its face pieces in ascending face place; then, for each connection in ascending
+//   face_piece_index, open_area x (velocity - velocity_before_pressure) leaves the low cell and enters the high cell.
+//   At velocity_before_pressure the result is flow_imbalance_before_pressure, bit for bit. The viscosity module's
+//   invariant (open_volume x the stretch values, with rate_from_solids, equals this) holds for the same reason.
 // Units: velocity in m/s, flow imbalance in m3/s.
-// Example: the one-cell grid above with 1 m/s on the low x face piece: +1 m3/s.
+// Example: the one-cell grid above with 1 m/s on the low x face piece and 0 before pressure: +1 m3/s.
 // Requires: `velocity` and `flow_imbalance` are on the CPU, bound to the equations' grid version and block count;
-//   `velocity` holds a finite value at every connection.
+//   `velocity` holds a finite value at every connection; at a face piece that is no connection `velocity` must hold
+//   velocity_before_pressure, as SolvePressure writes it (those pieces are never read: their flow stays as the build
+//   counted it).
 // Fails: kWrongStageOrder   `equations` is not the build its buffers hold
 //        kWrongGridVersion  `velocity` or `flow_imbalance` is bound to another grid version or block count
 //        kRunOnCallFailed   the equations or an array are not on the CPU

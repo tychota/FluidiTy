@@ -258,6 +258,226 @@ TEST(ComputeVolumeError, IncludedWithOneFaceInflow_CountsTheChangedFlow) {
   EXPECT_NEAR(volume_error->values.data()[ReadCellEquations(*built)[0].cell_index.value], sign, 1e-15);
 }
 
+// Sets the mixed-size scene's inputs for the tests of the given terms: a bulk stiffness, a carried pressure, a velocity
+// before pressure and an added volume rate at every place, a cell made solid beside liquid, and a solid volume rate of
+// 0.02 m3/s on the piece between them (an open piece that holds no connection).
+void ApplyEveryGivenTerm(EquationScene& scene) {
+  ApplyStiffness(scene);
+  ApplyCarriedPattern(scene);
+  for (std::size_t place = 0; place < ComputeFacePlaceCount(scene.test_grid.grid); ++place) {
+    scene.arrays.velocity_before_pressure.data()[place] = 0.05 * std::cos(static_cast<double>(place) + 2.0);
+  }
+  for (std::size_t place = 0; place < ComputeCellPlaceCount(scene.test_grid.grid); ++place) {
+    scene.arrays.added_volume_rate.data()[place] = 1e-4 * static_cast<double>(1 + (place % 3));
+  }
+  const grid::GridTables tables = scene.test_grid.grid.tables(RunOn::kCpu);
+  PressureArrays& arrays = ToPressureArrays(*scene.held.buffers);
+  for (std::uint32_t place = 0; place < ComputeFacePlaceCount(scene.test_grid.grid); ++place) {
+    if (tables.face_piece_kinds[place] != grid::FacePieceKind::kBetweenCells) {
+      continue;
+    }
+    const std::uint32_t cell_low = grid::FindCellLow(tables, grid::FacePlaceIndex{place}).value;
+    const std::uint32_t cell_high = grid::FindCellHigh(tables, grid::FacePlaceIndex{place}).value;
+    if (arrays.cell_geometry.data()[cell_low].content == CellContent::kLiquid
+        && arrays.cell_geometry.data()[cell_high].content == CellContent::kLiquid) {
+      arrays.cell_geometry.data()[cell_high].content = CellContent::kSolid;
+      arrays.face_piece_geometry.data()[place].solid_volume_rate = 0.02;
+      return;
+    }
+  }
+}
+
+// The flow imbalance of every cell place from the geometry alone (m3/s, as ComputeFlowImbalance defines it): every face
+// piece with an equation end adds open_area x velocity + solid_volume_rate, with `velocity` at a connection and the
+// velocity before pressure at every other piece; the low cell loses it, the high cell gains it. `scale` gets the sum
+// of the absolute values of the terms of each cell.
+std::vector<double> ComputeFlowImbalanceFromGeometry(
+    const SceneEquations& built,
+    const grid::FaceValues<double>& velocity,
+    std::vector<double>& scale
+) {
+  const grid::StaggeredGrid& staggered_grid = built.scene->test_grid.grid;
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  const CellGeometry* cells = built.scene->geometry.cells->data();
+  const FacePieceGeometry* pieces = built.scene->geometry.face_pieces->data();
+  std::vector<bool> is_connection(ComputeFacePlaceCount(staggered_grid), false);
+  for (const CellConnection& connection : ReadConnections(built)) {
+    is_connection[connection.face_piece_index.value] = true;
+  }
+  std::vector<double> expected(ComputeCellPlaceCount(staggered_grid), 0.0);
+  scale.assign(expected.size(), 0.0);
+  for (std::uint32_t place = 0; place < ComputeFacePlaceCount(staggered_grid); ++place) {
+    if (tables.face_piece_kinds[place] == grid::FacePieceKind::kNotAPiece) {
+      continue;
+    }
+    const std::uint32_t cell_low = grid::FindCellLow(tables, grid::FacePlaceIndex{place}).value;
+    const std::uint32_t cell_high = grid::FindCellHigh(tables, grid::FacePlaceIndex{place}).value;
+    const double velocity_of_piece =
+        is_connection[place] ? velocity.data()[place] : built.scene->arrays.velocity_before_pressure.data()[place];
+    const double flow = (pieces[place].open_area * velocity_of_piece) + pieces[place].solid_volume_rate;
+    if (cell_low != grid::kNoIndex && ComputeHasEquation(cells[cell_low].content)) {
+      expected[cell_low] -= flow;
+      scale[cell_low] += std::abs(flow);
+    }
+    if (cell_high != grid::kNoIndex && ComputeHasEquation(cells[cell_high].content)) {
+      expected[cell_high] += flow;
+      scale[cell_high] += std::abs(flow);
+    }
+  }
+  return expected;
+}
+
+TEST(ComputeVolumeError, GivenTerms_MatchADirectSumFromTheGeometry) {
+  const std::optional<SceneEquations> built =
+      BuildEquationsOfScene(BuildMixedSizeScene(RunOn::kCpu, {.x = 4, .y = 4, .z = 4}, 0.0), ApplyEveryGivenTerm);
+  ASSERT_TRUE(built.has_value());
+  const grid::StaggeredGrid& staggered_grid = built->scene->test_grid.grid;
+  const std::size_t cell_place_count = ComputeCellPlaceCount(staggered_grid);
+  const std::size_t face_place_count = ComputeFacePlaceCount(staggered_grid);
+  auto pressure = BuildHeldCellValues<double>(staggered_grid, 0.0);
+  auto velocity = BuildHeldFaceValues<double>(staggered_grid, 0.0);
+  auto velocity_change = BuildHeldFaceValues<double>(staggered_grid, 0.0);
+  auto pressure_change = BuildHeldCellValues<double>(staggered_grid, 0.0);
+  auto included = BuildHeldCellValues<double>(staggered_grid, kSentinel);
+  auto included_before = BuildHeldCellValues<double>(staggered_grid, kSentinel);
+  auto left_out = BuildHeldCellValues<double>(staggered_grid, kSentinel);
+  auto left_out_change = BuildHeldCellValues<double>(staggered_grid, kSentinel);
+  ASSERT_TRUE(pressure.has_value() && velocity.has_value() && velocity_change.has_value());
+  ASSERT_TRUE(pressure_change.has_value() && included.has_value() && included_before.has_value());
+  ASSERT_TRUE(left_out.has_value() && left_out_change.has_value());
+  const grid::FaceValues<double>& velocity_before = built->scene->arrays.velocity_before_pressure;
+  const grid::CellValues<double>& carried = built->scene->arrays.carried_pressure;
+  // The velocity is the one before pressure with a change at the connections only: SolvePressure leaves the other
+  // face places as they are.
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    velocity->values.data()[place] = velocity_before.data()[place];
+  }
+  for (const CellConnection& connection : ReadConnections(*built)) {
+    const std::size_t place = connection.face_piece_index.value;
+    velocity->values.data()[place] = velocity_before.data()[place] + ToPatternVelocity(place);
+  }
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    velocity_change->values.data()[place] = velocity->values.data()[place] - velocity_before.data()[place];
+  }
+  for (std::size_t place = 0; place < cell_place_count; ++place) {
+    pressure->values.data()[place] = ToPatternPressure(place);
+    pressure_change->values.data()[place] = pressure->values.data()[place] - carried.data()[place];
+  }
+  ASSERT_TRUE(
+      ComputeVolumeError(built->equations, pressure->values, velocity->values, GivenTerms::kIncluded, included->values)
+          .has_value()
+  );
+  ASSERT_TRUE(
+      ComputeVolumeError(built->equations, carried, velocity_before, GivenTerms::kIncluded, included_before->values)
+          .has_value()
+  );
+  ASSERT_TRUE(
+      ComputeVolumeError(built->equations, pressure->values, velocity->values, GivenTerms::kLeftOut, left_out->values)
+          .has_value()
+  );
+  ASSERT_TRUE(ComputeVolumeError(
+                  built->equations,
+                  pressure_change->values,
+                  velocity_change->values,
+                  GivenTerms::kLeftOut,
+                  left_out_change->values
+  )
+                  .has_value());
+
+  // The direct sums: the flow of the geometry, and the flow of the connections' open areas alone.
+  std::vector<double> flow_scale;
+  const std::vector<double> flow = ComputeFlowImbalanceFromGeometry(*built, velocity->values, flow_scale);
+  std::vector<double> open_flow(cell_place_count, 0.0);
+  std::vector<double> open_flow_scale(cell_place_count, 0.0);
+  for (const CellConnection& connection : ReadConnections(*built)) {
+    const double term = connection.open_area * velocity->values.data()[connection.face_piece_index.value];
+    if (connection.equation_low != kNoEquation) {
+      const std::uint32_t place = ReadCellEquations(*built)[connection.equation_low].cell_index.value;
+      open_flow[place] -= term;
+      open_flow_scale[place] += std::abs(term);
+    }
+    if (connection.equation_high != kNoEquation) {
+      const std::uint32_t place = ReadCellEquations(*built)[connection.equation_high].cell_index.value;
+      open_flow[place] += term;
+      open_flow_scale[place] += std::abs(term);
+    }
+  }
+  bool is_any_solid_rate_counted = false;
+  for (const CellEquation& equation : ReadCellEquations(*built)) {
+    const std::uint32_t place = equation.cell_index.value;
+    const double added = built->scene->arrays.added_volume_rate.data()[place];
+    const double squeeze = equation.squeeze_allowance * pressure->values.data()[place];
+    const double squeeze_carried = equation.squeeze_allowance * carried.data()[place];
+    const double included_expected = flow[place] + added - (squeeze - squeeze_carried);
+    const double included_scale = flow_scale[place] + std::abs(added) + squeeze + squeeze_carried;
+    EXPECT_GT(added, 0.0);
+    EXPECT_NEAR(included->values.data()[place], included_expected, 1e-14 * included_scale) << "cell place " << place;
+    const double left_out_expected = open_flow[place] - squeeze;
+    EXPECT_NEAR(left_out->values.data()[place], left_out_expected, 1e-14 * (open_flow_scale[place] + squeeze))
+        << "cell place " << place;
+    // The form is linear: the change of kIncluded from (velocity before pressure, carried pressure) to
+    // (velocity, pressure) is kLeftOut of the changes.
+    const double change = included->values.data()[place] - included_before->values.data()[place];
+    EXPECT_NEAR(change, left_out_change->values.data()[place], 1e-14 * (included_scale + flow_scale[place]))
+        << "cell place " << place;
+    is_any_solid_rate_counted = is_any_solid_rate_counted || equation.flow_imbalance_before_pressure != 0.0;
+  }
+  EXPECT_TRUE(is_any_solid_rate_counted);
+}
+
+TEST(ComputeVolumeError, LeftOut_IsTheSameWhateverTheGivenTermsAre) {
+  // Two scenes with the same geometry and different carried pressure, added volume rate and velocity before pressure
+  // give the same kLeftOut volume error for the same pressure and velocity.
+  const std::optional<SceneEquations> plain =
+      BuildEquationsOfScene(BuildMixedSizeScene(RunOn::kCpu, {.x = 4, .y = 4, .z = 4}, 0.0), ApplyStiffness);
+  const std::optional<SceneEquations> given =
+      BuildEquationsOfScene(BuildMixedSizeScene(RunOn::kCpu, {.x = 4, .y = 4, .z = 4}, 0.0), [](EquationScene& scene) {
+        ApplyStiffness(scene);
+        ApplyCarriedPattern(scene);
+        for (std::size_t place = 0; place < ComputeFacePlaceCount(scene.test_grid.grid); ++place) {
+          scene.arrays.velocity_before_pressure.data()[place] = 0.05 * std::cos(static_cast<double>(place) + 2.0);
+        }
+        for (std::size_t place = 0; place < ComputeCellPlaceCount(scene.test_grid.grid); ++place) {
+          scene.arrays.added_volume_rate.data()[place] = 1e-4;
+        }
+      });
+  ASSERT_TRUE(plain.has_value() && given.has_value());
+  const grid::StaggeredGrid& plain_grid = plain->scene->test_grid.grid;
+  const grid::StaggeredGrid& given_grid = given->scene->test_grid.grid;
+  auto pressure = BuildHeldCellValues<double>(given_grid, 0.0);
+  auto velocity = BuildHeldFaceValues<double>(given_grid, 0.0);
+  auto plain_error = BuildHeldCellValues<double>(plain_grid, kSentinel);
+  auto given_error = BuildHeldCellValues<double>(given_grid, kSentinel);
+  ASSERT_TRUE(pressure.has_value() && velocity.has_value() && plain_error.has_value() && given_error.has_value());
+  for (std::size_t place = 0; place < ComputeCellPlaceCount(given_grid); ++place) {
+    pressure->values.data()[place] = ToPatternPressure(place);
+  }
+  for (std::size_t place = 0; place < ComputeFacePlaceCount(given_grid); ++place) {
+    velocity->values.data()[place] = ToPatternVelocity(place);
+  }
+  // The grids of the two scenes are the same grid built twice, with the same version, so the arrays bind to both.
+  ASSERT_TRUE(ComputeVolumeError(
+                  plain->equations,
+                  pressure->values,
+                  velocity->values,
+                  GivenTerms::kLeftOut,
+                  plain_error->values
+  )
+                  .has_value());
+  ASSERT_TRUE(ComputeVolumeError(
+                  given->equations,
+                  pressure->values,
+                  velocity->values,
+                  GivenTerms::kLeftOut,
+                  given_error->values
+  )
+                  .has_value());
+  for (const CellEquation& equation : ReadCellEquations(*given)) {
+    const std::uint32_t place = equation.cell_index.value;
+    EXPECT_EQ(plain_error->values.data()[place], given_error->values.data()[place]) << "cell place " << place;
+  }
+}
+
 TEST(ComputeVolumeError, OutputIsThePressureArray_IsBadInput) {
   const std::optional<SceneEquations> built = BuildEquationsOfScene(BuildOneCellScene(RunOn::kCpu), ApplyNothing);
   ASSERT_TRUE(built.has_value());
@@ -451,6 +671,157 @@ TEST(CoupledSolvePieces, SealedGasBlobsInTheEquations_AreBadInput) {
   EXPECT_EQ(ComputeOwnWeight(with_blob, nullptr, cells->values).error().error, PressureError::kBadInput);
   EXPECT_EQ(ComputeStartPressure(with_blob, other_cells->values).error().error, PressureError::kBadInput);
   expect_nothing_written();
+}
+
+TEST(CoupledSolvePieces, ArraysOfAnotherBlockCount_AreWrongGridVersion) {
+  const std::optional<SceneEquations> built =
+      BuildEquationsOfScene(BuildMixedSizeScene(RunOn::kCpu, {.x = 4, .y = 4, .z = 4}, 0.0), ApplyNothing);
+  const std::optional<SceneEquations> other = BuildEquationsOfScene(BuildOneCellScene(RunOn::kCpu), ApplyNothing);
+  ASSERT_TRUE(built.has_value() && other.has_value());
+  // The one-cell grid has 1 block, the mixed-size grid 2.
+  const grid::StaggeredGrid& other_grid = other->scene->test_grid.grid;
+  auto cells = BuildHeldCellValues<double>(other_grid, 0.0);
+  auto other_cells = BuildHeldCellValues<double>(other_grid, 0.0);
+  auto faces = BuildHeldFaceValues<double>(other_grid, 0.0);
+  auto cell_marks = BuildHeldCellValues<std::uint8_t>(other_grid, std::uint8_t{0});
+  auto face_marks = BuildHeldFaceValues<std::uint8_t>(other_grid, std::uint8_t{0});
+  ASSERT_TRUE(cells.has_value() && other_cells.has_value() && faces.has_value());
+  ASSERT_TRUE(cell_marks.has_value() && face_marks.has_value());
+  EXPECT_EQ(
+      ComputePressurePush(built->equations, cells->values, GivenTerms::kLeftOut, faces->values).error().error,
+      PressureError::kWrongGridVersion
+  );
+  EXPECT_EQ(
+      ComputeVolumeError(built->equations, cells->values, faces->values, GivenTerms::kIncluded, other_cells->values)
+          .error()
+          .error,
+      PressureError::kWrongGridVersion
+  );
+  EXPECT_EQ(ComputeOwnWeight(built->equations, nullptr, cells->values).error().error, PressureError::kWrongGridVersion);
+  EXPECT_EQ(ComputeStartPressure(built->equations, cells->values).error().error, PressureError::kWrongGridVersion);
+  EXPECT_EQ(
+      ComputeWasSolved(built->equations, face_marks->values, cell_marks->values).error().error,
+      PressureError::kWrongGridVersion
+  );
+}
+
+TEST(CoupledSolvePieces, ArraysOfAnotherVersionWithTheSameBlockCount_AreWrongGridVersion) {
+  const std::optional<SceneEquations> built = BuildEquationsOfScene(BuildOneCellScene(RunOn::kCpu), ApplyNothing);
+  ASSERT_TRUE(built.has_value());
+  // The arrays are bound to the grid's version; the equations claim the next version, with the same block count.
+  PressureEquations next_version = built->equations;
+  ++next_version.grid_version.value;
+  const grid::StaggeredGrid& staggered_grid = built->scene->test_grid.grid;
+  auto cells = BuildHeldCellValues<double>(staggered_grid, 0.0);
+  auto other_cells = BuildHeldCellValues<double>(staggered_grid, 0.0);
+  auto faces = BuildHeldFaceValues<double>(staggered_grid, 0.0);
+  auto cell_marks = BuildHeldCellValues<std::uint8_t>(staggered_grid, std::uint8_t{0});
+  auto face_marks = BuildHeldFaceValues<std::uint8_t>(staggered_grid, std::uint8_t{0});
+  ASSERT_TRUE(cells.has_value() && other_cells.has_value() && faces.has_value());
+  ASSERT_TRUE(cell_marks.has_value() && face_marks.has_value());
+  EXPECT_EQ(
+      ComputePressurePush(next_version, cells->values, GivenTerms::kLeftOut, faces->values).error().error,
+      PressureError::kWrongGridVersion
+  );
+  EXPECT_EQ(
+      ComputeVolumeError(next_version, cells->values, faces->values, GivenTerms::kIncluded, other_cells->values)
+          .error()
+          .error,
+      PressureError::kWrongGridVersion
+  );
+  EXPECT_EQ(ComputeOwnWeight(next_version, nullptr, cells->values).error().error, PressureError::kWrongGridVersion);
+  EXPECT_EQ(ComputeStartPressure(next_version, cells->values).error().error, PressureError::kWrongGridVersion);
+  EXPECT_EQ(
+      ComputeWasSolved(next_version, face_marks->values, cell_marks->values).error().error,
+      PressureError::kWrongGridVersion
+  );
+}
+
+TEST(ComputePressurePush, PressureNotFinite_IsBadInputAtTheFirstConnection) {
+  const std::optional<SceneEquations> built = BuildEquationsOfScene(BuildOneCellScene(RunOn::kCpu), ApplyNothing);
+  ASSERT_TRUE(built.has_value());
+  const grid::StaggeredGrid& staggered_grid = built->scene->test_grid.grid;
+  auto pressure = BuildHeldCellValues<double>(staggered_grid, std::numeric_limits<double>::quiet_NaN());
+  auto push = BuildHeldFaceValues<double>(staggered_grid, kSentinel);
+  ASSERT_TRUE(pressure.has_value() && push.has_value());
+  for (const GivenTerms given_terms : {GivenTerms::kIncluded, GivenTerms::kLeftOut}) {
+    const std::expected<void, PressureFailure> done =
+        ComputePressurePush(built->equations, pressure->values, given_terms, push->values);
+    ASSERT_FALSE(done.has_value());
+    EXPECT_EQ(done.error().error, PressureError::kBadInput);
+    EXPECT_EQ(done.error().face_piece_index.value, ReadConnections(*built)[0].face_piece_index.value);
+  }
+}
+
+TEST(ComputePressurePush, PushThatOverflows_IsNotFiniteAtTheFacePiece) {
+  const std::optional<SceneEquations> built = BuildEquationsOfScene(BuildOneCellScene(RunOn::kCpu), ApplyNothing);
+  ASSERT_TRUE(built.has_value());
+  const grid::StaggeredGrid& staggered_grid = built->scene->test_grid.grid;
+  auto pressure = BuildHeldCellValues<double>(staggered_grid, 1e10);
+  auto push = BuildHeldFaceValues<double>(staggered_grid, kSentinel);
+  ASSERT_TRUE(pressure.has_value() && push.has_value());
+  ReadConnectionsToEdit(*built)[0].open_area = 1e308;
+  const std::expected<void, PressureFailure> done =
+      ComputePressurePush(built->equations, pressure->values, GivenTerms::kLeftOut, push->values);
+  ASSERT_FALSE(done.has_value());
+  EXPECT_EQ(done.error().error, PressureError::kNotFinite);
+  EXPECT_EQ(done.error().face_piece_index.value, ReadConnections(*built)[0].face_piece_index.value);
+}
+
+TEST(ComputeVolumeError, PressureNotFinite_IsBadInputAtTheCell) {
+  const std::optional<SceneEquations> built = BuildEquationsOfScene(BuildOneCellScene(RunOn::kCpu), ApplyNothing);
+  ASSERT_TRUE(built.has_value());
+  const grid::StaggeredGrid& staggered_grid = built->scene->test_grid.grid;
+  auto pressure = BuildHeldCellValues<double>(staggered_grid, 0.0);
+  auto velocity = BuildHeldFaceValues<double>(staggered_grid, 0.0);
+  auto volume_error = BuildHeldCellValues<double>(staggered_grid, kSentinel);
+  ASSERT_TRUE(pressure.has_value() && velocity.has_value() && volume_error.has_value());
+  const std::uint32_t cell = ReadCellEquations(*built)[0].cell_index.value;
+  pressure->values.data()[cell] = std::numeric_limits<double>::infinity();
+  for (const GivenTerms given_terms : {GivenTerms::kIncluded, GivenTerms::kLeftOut}) {
+    const std::expected<void, PressureFailure> done =
+        ComputeVolumeError(built->equations, pressure->values, velocity->values, given_terms, volume_error->values);
+    ASSERT_FALSE(done.has_value());
+    EXPECT_EQ(done.error().error, PressureError::kBadInput);
+    EXPECT_EQ(done.error().cell_index.value, cell);
+  }
+}
+
+TEST(ComputeVolumeError, ErrorThatOverflows_IsNotFiniteAtTheCell) {
+  const std::optional<SceneEquations> built = BuildEquationsOfScene(BuildOneCellScene(RunOn::kCpu), ApplyNothing);
+  ASSERT_TRUE(built.has_value());
+  const grid::StaggeredGrid& staggered_grid = built->scene->test_grid.grid;
+  auto pressure = BuildHeldCellValues<double>(staggered_grid, 1e10);
+  auto velocity = BuildHeldFaceValues<double>(staggered_grid, 0.0);
+  auto volume_error = BuildHeldCellValues<double>(staggered_grid, kSentinel);
+  ASSERT_TRUE(pressure.has_value() && velocity.has_value() && volume_error.has_value());
+  // A squeeze allowance of 1e308 m3/(Pa s) times 1e10 Pa does not fit a double.
+  PressureArrays& arrays = ToPressureArrays(*built->scene->held.buffers);
+  arrays.cell_equations.data()[0].squeeze_allowance = 1e308;
+  const std::expected<void, PressureFailure> done = ComputeVolumeError(
+      built->equations,
+      pressure->values,
+      velocity->values,
+      GivenTerms::kIncluded,
+      volume_error->values
+  );
+  ASSERT_FALSE(done.has_value());
+  EXPECT_EQ(done.error().error, PressureError::kNotFinite);
+  EXPECT_EQ(done.error().cell_index.value, ReadCellEquations(*built)[0].cell_index.value);
+}
+
+TEST(ComputeWasSolved, SealedGasBlobsInTheEquations_AreAccepted) {
+  const std::optional<SceneEquations> built = BuildEquationsOfScene(BuildOneCellScene(RunOn::kCpu), ApplyNothing);
+  ASSERT_TRUE(built.has_value());
+  PressureEquations with_blob = built->equations;
+  with_blob.sealed_gas_blob_count = 1;  // Set by hand: no build gives one yet.
+  const grid::StaggeredGrid& staggered_grid = built->scene->test_grid.grid;
+  auto cell_marks = BuildHeldCellValues<std::uint8_t>(staggered_grid, std::uint8_t{9});
+  auto face_marks = BuildHeldFaceValues<std::uint8_t>(staggered_grid, std::uint8_t{9});
+  ASSERT_TRUE(cell_marks.has_value() && face_marks.has_value());
+  ASSERT_TRUE(ComputeWasSolved(with_blob, face_marks->values, cell_marks->values).has_value());
+  EXPECT_EQ(cell_marks->values.data()[ReadCellEquations(*built)[0].cell_index.value], 1);
+  EXPECT_EQ(face_marks->values.data()[ReadConnections(*built)[0].face_piece_index.value], 1);
 }
 
 TEST(CoupledSolvePieces, FailureKeys_OrderFacePiecesBeforeCells) {

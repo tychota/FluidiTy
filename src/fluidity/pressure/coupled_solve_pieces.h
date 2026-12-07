@@ -67,18 +67,20 @@ std::expected<void, PressureFailure> ComputePressurePush(
 // Writes the volume error of every cell place (m3/s, step 21): flow_imbalance + added_volume_rate - squeeze_allowance
 // (p - carried_pressure) in a cell that has an equation, 0 elsewhere.
 //
-// Method: with GivenTerms::kIncluded the flow imbalance is that of `velocity` through the connections plus what the
-//   build already counted: flow_imbalance_before_pressure of the cell plus, for each connection in ascending
-//   face_piece_index, open_area x (velocity - velocity_before_pressure) (the flow of a connection that changed). The
-//   solid volume rates and the face pieces that hold no connection keep their value before pressure. With
-//   GivenTerms::kLeftOut the volume error is the flow of `velocity` through the open areas only, minus
-//   squeeze_allowance x p: a search direction has no added volume rate, no carried pressure and no solid.
+// Method: with GivenTerms::kIncluded the volume error is ComputeFlowImbalance(velocity) + added_volume_rate -
+//   squeeze_allowance x (p - carried_pressure), step 21's form. The flow imbalance counts every face piece of the cell
+//   (flow_imbalance_before_pressure of the build plus open_area x (velocity - velocity_before_pressure) of each
+//   connection, in ascending face_piece_index), so the solid volume rates count as the build recorded them. With
+//   GivenTerms::kLeftOut the volume error is the flow of `velocity` through the open areas of the connections only,
+//   open_area x velocity, minus squeeze_allowance x p: a search direction has no added volume rate, no carried
+//   pressure, no solid and no flow before pressure.
 // Units: pressure in Pa, velocity in m/s, volume error in m3/s.
 // Example: a cell with squeeze_allowance 2e-7 m3/(Pa s), 100 Pa, flow of `velocity` through open areas +1e-5 m3/s:
 //   kLeftOut 1e-5 - 2e-5 = -1e-5 m3/s.
 // Requires: `pressure`, `velocity` and `volume_error` are on the CPU, bound to the equations' grid version and block
 //   count; `volume_error` is not the array `pressure`; `pressure` holds a finite value in every equation cell and
-//   `velocity` at every connection.
+//   `velocity` at every connection. With kIncluded, `velocity` at a face piece that is no connection must hold
+//   velocity_before_pressure, as SolvePressure writes it: those pieces are never read.
 // Fails: kWrongStageOrder   `equations` is not the build its buffers hold
 //        kWrongGridVersion  an array is bound to another grid version or block count
 //        kRunOnCallFailed   the equations or an array are not on the CPU
@@ -134,9 +136,8 @@ ComputeStartPressure(const PressureEquations& equations, grid::CellValues<double
 // CellEquation, else 0; every place of every block of the equations' grid is written. The same on equations solved by
 // SolvePressure or by the joint viscous solve. Material faces and blob terms add no mark.
 //
-// Example: the one-cell grid with six open face pieces: was_solved is 1 at the 6 face places of the cell,
-// cell_was_solved
-//   1 at its cell place; every other place is 0.
+// Example: the one-cell grid with six open face pieces: was_solved is 1 at the 6 face places of the cell and
+//   cell_was_solved 1 at its cell place; every other place is 0.
 // Requires: both arrays are on the processor of the equations' grid and bound to its version (SaveGridAfterPressure and
 //   GridToParticles read them there); neither is an array of a transfer::GridSnapshot. The pieces run on the CPU for
 //   now.

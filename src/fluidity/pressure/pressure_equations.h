@@ -247,9 +247,9 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers);
 //   blob of another class has a rate of 0.
 // Requires: `equations` is the last build on `buffers` (the PressureEquations returned by BuildPressureEquations);
 //   `added_volume_rate` is on the processor of the buffers, one per cell place, bound to the equations' grid version
-//   and block count; no solve is between its start and its last read of solve vector 0 (solve_vectors[0] of the
-//   buffers): the call uses solve_vectors[0], blob_labels, block_partials, first_partial_of_group and group_totals
-//   as scratch, so calling it between a solve and the solve's use of solve vector 0 destroys that vector.
+//   and block count; no solve still needs solve_vectors[0] of the buffers: the call uses solve_vectors[0],
+//   blob_labels, block_partials, first_partial_of_group and group_totals as scratch, so calling it between a solve
+//   and the solve's use of solve vector 0 destroys that vector.
 // Fails: kWrongStageOrder   `equations` is not the build the buffers hold: the buffers have been rebuilt since, the
 //                           last build failed or `equations` is no build at all. Nothing changes.
 //        kWrongGridVersion  `added_volume_rate` is bound to another grid version or block count than the equations
