@@ -457,6 +457,135 @@ TEST(CoupledSolvePieces, FailureKeys_OrderFacePiecesBeforeCells) {
   EXPECT_EQ(ComputeSolveFacePieceFailureKey(5), ToPressureFailureKey(kPassSolveFacePieces, 5, 0, 1));
   EXPECT_EQ(ComputeSolveCellFailureKey(5), ToPressureFailureKey(kPassSolveCells, 5, 0, 1));
   EXPECT_LT(ComputeSolveFacePieceFailureKey(1000000), ComputeSolveCellFailureKey(0));
+  EXPECT_EQ(ComputeCheckCellFailureKey(5), ToPressureFailureKey(kPassCheckCells, 5, 0, 1));
+  EXPECT_LT(ComputeSolveCellFailureKey(1000000), ComputeCheckCellFailureKey(0));
+}
+
+// A two-cell fixture, closed at its outlet and with no added volume rate, so L and S are one kSealed blob of 1.125 m3
+// whose rates add up to 0 (the L-S piece carries +0.0625 m3/s out of L into S). L carries 100 Pa and S 102 Pa.
+struct SealedFixture {
+  TwoCellFixture fixture;
+  PressureEquations equations;
+};
+
+std::optional<SealedFixture> BuildSealedFixture() {
+  std::expected<TwoCellFixture, PressureFailure> built = BuildTwoCellFixture(2);
+  if (!built.has_value()) {
+    return std::nullopt;
+  }
+  SealedFixture sealed;
+  sealed.fixture = std::move(*built);
+  EquationScene& scene = *sealed.fixture.scene;
+  PressureArrays& arrays = ToPressureArrays(*scene.held.buffers);
+  arrays.face_piece_geometry.data()[sealed.fixture.outlet_face.value].open_area = 0.0;
+  scene.arrays.added_volume_rate.data()[sealed.fixture.large_cell.value] = 0.0;
+  scene.arrays.carried_pressure.data()[sealed.fixture.large_cell.value] = 100.0;
+  scene.arrays.carried_pressure.data()[sealed.fixture.small_cell.value] = 102.0;
+  const std::expected<PressureEquations, PressureFailure> equations =
+      BuildPressureEquations(scene.inputs(), *scene.held.buffers);
+  if (!equations.has_value()) {
+    return std::nullopt;
+  }
+  sealed.equations = *equations;
+  return sealed;
+}
+
+TEST(ApplyZeroMeanToSealedBlobs, VolumeWeightedMeanIsZero) {
+  const std::optional<SealedFixture> sealed = BuildSealedFixture();
+  ASSERT_TRUE(sealed.has_value());
+  ASSERT_EQ(sealed->equations.blobs.size(), 1U);
+  ASSERT_EQ(sealed->equations.blobs[0].blob_class, BlobClass::kSealed);
+  const EquationScene& scene = *sealed->fixture.scene;
+  auto values = BuildHeldCellValues<double>(scene.test_grid.grid, kSentinel);
+  ASSERT_TRUE(values.has_value());
+  const std::uint32_t large = sealed->fixture.large_cell.value;
+  const std::uint32_t small = sealed->fixture.small_cell.value;
+  values->values.data()[large] = 10.0;
+  values->values.data()[small] = 20.0;
+  ASSERT_TRUE(ApplyZeroMeanToSealedBlobs(sealed->equations, values->values, *scene.held.buffers).has_value());
+  // The mean is (1 x 10 + 0.125 x 20) / 1.125 = 100 / 9 Pa: L has 10 - 100/9 = -10/9 and S 20 - 100/9 = 80/9.
+  EXPECT_NEAR(values->values.data()[large], -10.0 / 9.0, 1e-12);
+  EXPECT_NEAR(values->values.data()[small], 80.0 / 9.0, 1e-12);
+  const double weighted_sum = (1.0 * values->values.data()[large]) + (0.125 * values->values.data()[small]);
+  EXPECT_NEAR(weighted_sum, 0.0, 1e-12);
+  // A place with no equation keeps its value.
+  for (std::size_t place = 0; place < ComputeCellPlaceCount(scene.test_grid.grid); ++place) {
+    if (place != large && place != small) {
+      EXPECT_EQ(values->values.data()[place], kSentinel) << place;
+    }
+  }
+}
+
+TEST(ApplyZeroMeanToSealedBlobs, BlobThatIsNotSealed_KeepsItsValues) {
+  const std::optional<SceneEquations> built = BuildEquationsOfScene(BuildOneCellScene(RunOn::kCpu), ApplyNothing);
+  ASSERT_TRUE(built.has_value());
+  ASSERT_EQ(built->equations.blobs.size(), 1U);
+  ASSERT_EQ(built->equations.blobs[0].blob_class, BlobClass::kHasReferencePressure);
+  auto values = BuildHeldCellValues<double>(built->scene->test_grid.grid, 5.0);
+  ASSERT_TRUE(values.has_value());
+  ASSERT_TRUE(ApplyZeroMeanToSealedBlobs(built->equations, values->values, *built->scene->held.buffers).has_value());
+  for (std::size_t place = 0; place < ComputeCellPlaceCount(built->scene->test_grid.grid); ++place) {
+    EXPECT_EQ(values->values.data()[place], 5.0) << place;
+  }
+}
+
+TEST(ApplyPressureOffset, SealedMeanEqualsCarriedMean) {
+  const std::optional<SealedFixture> sealed = BuildSealedFixture();
+  ASSERT_TRUE(sealed.has_value());
+  const EquationScene& scene = *sealed->fixture.scene;
+  auto pressure = BuildHeldCellValues<double>(scene.test_grid.grid, kSentinel);
+  ASSERT_TRUE(pressure.has_value());
+  const std::uint32_t large = sealed->fixture.large_cell.value;
+  const std::uint32_t small = sealed->fixture.small_cell.value;
+  pressure->values.data()[large] = 10.0;
+  pressure->values.data()[small] = 20.0;
+  ASSERT_TRUE(ApplyPressureOffset(sealed->equations, pressure->values, *scene.held.buffers).has_value());
+  // The mean of the pressure is 100/9 Pa and of the carried pressure (100 + 0.125 x 102) / 1.125 = 100.2222 Pa, so
+  // the shift is 100.2222 - 11.1111 = 89.1111 Pa = 802 / 9.
+  const double expected_shift = ((100.0 + (0.125 * 102.0)) / 1.125) - (100.0 / 9.0);
+  EXPECT_NEAR(pressure->values.data()[large], 10.0 + expected_shift, 1e-12 * 100.0);
+  EXPECT_NEAR(pressure->values.data()[small], 20.0 + expected_shift, 1e-12 * 100.0);
+  const double carried_mean = (100.0 + (0.125 * 102.0)) / 1.125;
+  const double mean = ((1.0 * pressure->values.data()[large]) + (0.125 * pressure->values.data()[small])) / 1.125;
+  EXPECT_NEAR(mean, carried_mean, 1e-12 * carried_mean);
+  // The difference between the cells is not changed, and the shift is the blob's pressure_offset.
+  EXPECT_NEAR(pressure->values.data()[small] - pressure->values.data()[large], 10.0, 1e-12 * 100.0);
+  const PressureArrays& arrays = ToPressureArrays(*scene.held.buffers);
+  EXPECT_NEAR(arrays.blobs.data()[0].pressure_offset, expected_shift, 1e-12 * 100.0);
+  for (std::size_t place = 0; place < ComputeCellPlaceCount(scene.test_grid.grid); ++place) {
+    if (place != large && place != small) {
+      EXPECT_EQ(pressure->values.data()[place], kSentinel) << place;
+    }
+  }
+}
+
+TEST(ApplyPressureOffset, BlobThatIsNotSealed_KeepsItsPressures) {
+  const std::optional<SceneEquations> built = BuildEquationsOfScene(BuildOneCellScene(RunOn::kCpu), ApplyNothing);
+  ASSERT_TRUE(built.has_value());
+  auto pressure = BuildHeldCellValues<double>(built->scene->test_grid.grid, 5.0);
+  ASSERT_TRUE(pressure.has_value());
+  ASSERT_TRUE(ApplyPressureOffset(built->equations, pressure->values, *built->scene->held.buffers).has_value());
+  for (std::size_t place = 0; place < ComputeCellPlaceCount(built->scene->test_grid.grid); ++place) {
+    EXPECT_EQ(pressure->values.data()[place], 5.0) << place;
+  }
+  EXPECT_EQ(ToPressureArrays(*built->scene->held.buffers).blobs.data()[0].pressure_offset, 0.0);
+}
+
+TEST(ApplyPressureOffset, StaleEquations_IsWrongStageOrder) {
+  std::optional<SealedFixture> sealed = BuildSealedFixture();
+  ASSERT_TRUE(sealed.has_value());
+  const EquationScene& scene = *sealed->fixture.scene;
+  auto pressure = BuildHeldCellValues<double>(scene.test_grid.grid, 1.0);
+  ASSERT_TRUE(pressure.has_value());
+  sealed->equations.build_number += 1;
+  const std::expected<void, PressureFailure> done =
+      ApplyPressureOffset(sealed->equations, pressure->values, *scene.held.buffers);
+  ASSERT_FALSE(done.has_value());
+  EXPECT_EQ(done.error().error, PressureError::kWrongStageOrder);
+  const std::expected<void, PressureFailure> zero_mean =
+      ApplyZeroMeanToSealedBlobs(sealed->equations, pressure->values, *scene.held.buffers);
+  ASSERT_FALSE(zero_mean.has_value());
+  EXPECT_EQ(zero_mean.error().error, PressureError::kWrongStageOrder);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

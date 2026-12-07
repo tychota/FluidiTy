@@ -22,10 +22,11 @@
 //   given terms   see GivenTerms
 //   start pressure the first guess of a solve: the carried pressure in the cells that have an equation, 0 elsewhere
 // Owns:    GivenTerms (declared in pressure/solve_pieces_steps.h), ComputePressurePush (with given terms),
-//          ComputeVolumeError, ComputeOwnWeight, ComputeStartPressure, ComputeWasSolved
+//          ComputeVolumeError, ComputeOwnWeight, ComputeStartPressure, ComputeWasSolved,
+//          ApplyZeroMeanToSealedBlobs, ApplyPressureOffset
 // Uses:    CPU-only guard (base/cpu_only.h), GivenTerms (pressure/solve_pieces_steps.h), CellValues, FaceValues
-//          (grid/grid_values.h), PressureEquations (pressure/pressure_equations.h), PressureFailure
-//          (pressure/pressure_error.h)
+//          (grid/grid_values.h), PressureEquations (pressure/pressure_equations.h), PressureBuffers
+//          (pressure/pressure_buffers.h), PressureFailure (pressure/pressure_error.h)
 // Implementation uses: the steps of pressure/solve_pieces_steps.h, the arrays that PressureEquations::arrays points at
 // Used by: the joint solve of velocity and pressure (viscosity), the pressure solve and the tests
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure-solve>
@@ -39,6 +40,7 @@
 #include <expected>
 
 #include "fluidity/grid/grid_values.h"
+#include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
@@ -147,5 +149,44 @@ std::expected<void, PressureFailure> ComputeWasSolved(
     grid::FaceValues<std::uint8_t>& was_solved,
     grid::CellValues<std::uint8_t>& cell_was_solved
 );
+
+// Subtracts from each kSealed blob its volume-weighted mean, in `values` (the unit of the values), so that the blob's
+// mean is 0. For a search direction. The other blobs and the places with no equation are not changed.
+//
+// Method: the mean of a blob is the sum over its equation cells of filled_volume x value, divided by the blob's
+//   filled_volume. The sum is one partial for each (blob, cell block) pair, in ascending cell place, then math::TreeSum
+//   over the blob's partials in ascending block (design step 20), the order of the blob's own filled_volume.
+// Example: a sealed blob of two cells with filled volumes 1 and 3 m3 and values 4 and 8: the mean is 7 and the values
+//   become -3 and 1.
+// Requires: `values` is on the CPU, bound to the equations' grid version and block count, finite in every cell of a
+//   kSealed blob; `buffers` is the buffers that hold `equations`; the call uses blob_labels, first_partial_of_group,
+//   block_partials and group_totals of `buffers` as scratch.
+// Fails: kWrongStageOrder   `equations` is not the build its buffers hold
+//        kWrongGridVersion  `values` is bound to another grid version or block count
+//        kRunOnCallFailed   the equations or `values` are not on the CPU
+//        kBadInput          `buffers` does not hold `equations`; a value that is not finite in a kSealed blob
+//                           (cell_index the cell)
+//        kNotFinite         a sum or a mean that is not finite (cell_index the blob's first cell)
+//        kInternalFault     a blob whose filled volume is not above 0, which no build gives
+//        On failure `values` holds unspecified values in the kSealed blobs; no other place changes.
+std::expected<void, PressureFailure> ApplyZeroMeanToSealedBlobs(
+    const PressureEquations& equations,
+    grid::CellValues<double>& values,
+    PressureBuffers& buffers
+);
+
+// Step 16: shifts each kSealed blob of `pressure` (Pa) so that its volume-weighted mean equals the volume-weighted
+// mean of the carried pressure of its cells, and records the shift (Pa) as the blob's pressure_offset in `buffers`.
+// The other blobs and the places with no equation are not changed.
+//
+// Method: as ApplyZeroMeanToSealedBlobs, for `pressure` and for the carried_pressure of the cells' equations; the
+//   shift is mean of carried_pressure minus mean of `pressure`, added to every cell of the blob.
+// Example: a sealed blob of two cells with filled volumes 1 and 3 m3, pressures 10 and 20 Pa (mean 17.5) and carried
+//   pressures 100 and 100 Pa: the shift is +82.5 Pa and the pressures become 92.5 and 102.5 Pa.
+// Requires: as ApplyZeroMeanToSealedBlobs, for `pressure`, which is not the solve vector 6 of `buffers` (the call
+//   keeps the shift of each blob there); carried_pressure of the equations is finite (the build checks it).
+// Fails: as ApplyZeroMeanToSealedBlobs, with `pressure` for `values`. On failure no pressure_offset is recorded.
+std::expected<void, PressureFailure>
+ApplyPressureOffset(const PressureEquations& equations, grid::CellValues<double>& pressure, PressureBuffers& buffers);
 
 }  // namespace fluidity::pressure

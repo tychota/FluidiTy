@@ -28,7 +28,8 @@
 //          ComputeSolveCellFailureKey, PieceValue, ComputePressureAtEnd, ComputeFaceInertiaOfConnection,
 //          ComputePushOfConnection, ComputeVelocityChangeOfConnection, ComputeOpenFlowOfConnection,
 //          ComputeFlowChangeOfConnection, ApplyFlowToEnds, ComputeOwnWeightTermOfConnection, ApplyTermToEnds,
-//          ComputeVolumeErrorOfEquation, ComputeCheckedSum
+//          ComputeVolumeErrorOfEquation, ComputeCheckedSum, kPassCheckCells, ComputeCheckCellFailureKey,
+//          ComputeVolumeErrorRate, ComputeIsAboveVolumeErrorLimit
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), CellEquation,
 // CellConnection,
 //          kNoEquation (pressure/pressure_equation_types.h), EquationArrays (pressure/pressure_equations_steps.h),
@@ -73,6 +74,15 @@ FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeSolveFacePieceFailureKey(std
 // The failure key of the cell at `cell_place` (pass kPassSolveCells): after the key of every connection.
 FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeSolveCellFailureKey(std::uint64_t cell_place) noexcept {
   return ToPressureFailureKey(kPassSolveCells, cell_place, 0, 1);
+}
+
+// The pass of the check of the volume errors (CheckFlowImbalance), after the passes above: the cells (cell place).
+inline constexpr std::uint32_t kPassCheckCells = 3;
+static_assert(kPassSolveCells < kPassCheckCells && kPassCheckCells < kFailureKeyPassLimit);
+
+// The failure key of the cell at `cell_place` in the check of the volume errors (pass kPassCheckCells).
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeCheckCellFailureKey(std::uint64_t cell_place) noexcept {
+  return ToPressureFailureKey(kPassCheckCells, cell_place, 0, 1);
 }
 
 // One number of an item, or the error that stopped it.
@@ -278,6 +288,37 @@ FLUIDITY_CPU_AND_GPU inline PieceValue ComputeVolumeErrorOfEquation(
   }
   return {.value = volume_error};
 }
+
+// Computes the volume error rate of the equation `equation` for its volume error `volume_error` (m3/s): |volume_error|
+// divided by filled_volume (1/s). A cell with an equation holds liquid or gas, so its filled volume is above 0.
+// Fails: kInternalFault  filled_volume is not above 0 (magnitude the value)
+//        kNotFinite      the rate is not finite (magnitude the rate)
+FLUIDITY_CPU_AND_GPU inline PieceValue
+ComputeVolumeErrorRate(const CellEquation& equation, double volume_error) noexcept {
+  if (!(equation.filled_volume > 0.0)) {
+    return {.error = PressureError::kInternalFault, .magnitude = equation.filled_volume};
+  }
+  const double absolute_volume_error = volume_error < 0.0 ? -volume_error : volume_error;
+  const double rate = absolute_volume_error / equation.filled_volume;
+  if (!math::IsFinite(rate)) {
+    return {.error = PressureError::kNotFinite, .magnitude = rate};
+  }
+  return {.value = rate};
+}
+
+// Whether the volume error `volume_error` (m3/s) of the equation `equation` is above the limit of the cell:
+// |volume_error| > max_volume_error_rate (1/s) x filled_volume (m3), the form of step 21 (no division).
+// clang-tidy: the volume error (m3/s) and the rate (1/s) are two numbers whose names say which is which.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU constexpr bool ComputeIsAboveVolumeErrorLimit(
+    const CellEquation& equation,
+    double volume_error,
+    double max_volume_error_rate
+) noexcept {
+  const double absolute_volume_error = volume_error < 0.0 ? -volume_error : volume_error;
+  return absolute_volume_error > max_volume_error_rate * equation.filled_volume;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
 // Checks that the sum of a cell is finite, for a result that is a plain sum of the terms of its connections.
 // Fails: kNotFinite  the sum is not finite (magnitude the sum)

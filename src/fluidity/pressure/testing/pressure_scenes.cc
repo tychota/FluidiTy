@@ -32,6 +32,7 @@
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/grid/touching_cells.h"
 #include "fluidity/particles/add_particles.h"
 #include "fluidity/particles/group_particles_by_block.h"
 #include "fluidity/particles/particle_fields.h"
@@ -46,6 +47,7 @@
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
@@ -1226,6 +1228,155 @@ BuildMixedSizeScene(RunOn run_on, grid::CellCoord big_cell_count, double height_
     });
   }
   return scene;
+}
+
+namespace {
+
+// For this file only: the face piece of the cell at `cell_place` on `axis` whose high cell is `high_cell` (kNoIndex
+// when the piece reaches the grid's edge on the low side, and so has no low cell). kNoIndex when the cell has none.
+grid::FacePlaceIndex FindPieceOfCellByHighCell(
+    const grid::GridTables& tables,
+    grid::CellPlaceIndex cell_place,
+    Axis axis,
+    grid::CellPlaceIndex high_cell
+) {
+  const grid::CellFacePieces pieces = grid::FindFacePieces(tables, cell_place);
+  for (int piece = 0; piece < pieces.count; ++piece) {
+    const grid::FacePlaceIndex face = pieces.faces[piece];
+    if (grid::ToAxis(face) == axis && grid::FindCellHigh(tables, face).value == high_cell.value) {
+      return face;
+    }
+  }
+  return grid::FacePlaceIndex{grid::kNoIndex};
+}
+
+// The values of the hand-written face pieces of the two-cell fixtures (see BuildTwoCellFixture).
+constexpr double kTwoCellInterfaceDistance = 0.75;  // m: half of L (0.5) plus half of S (0.25).
+constexpr double kTwoCellOutletDistance = 0.25;  // m: half of S.
+constexpr double kTwoCellSurfaceTension = 0.5;  // N/m.
+constexpr double kTwoCellOutletCurvature = 2.0;  // 1/m: sigma x curvature = 1 Pa, the reference pressure of the outlet.
+
+}  // namespace
+
+std::expected<TwoCellFixture, PressureFailure> BuildTwoCellFixture(int fixture) {
+  if (fixture != 1 && fixture != 2) {
+    return BuildFailureOf(PressureError::kBadInput);
+  }
+  const contact::DomainBox split_box = {
+      .low_corner = {.x = 1.0, .y = 0.0, .z = 0.0},
+      .high_corner = {.x = 2.0, .y = 1.0, .z = 1.0},
+  };
+  auto built_grid =
+      BuildTwoLevelGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, 0.5, {.x = 2, .y = 1, .z = 1}, split_box);
+  if (!built_grid.has_value()) {
+    return std::unexpected(ToPressureFailure(built_grid.error()));
+  }
+  const double surface_height = 2.0;
+  auto scene = BuildEquationScene(
+      std::move(*built_grid),
+      ComputeDistanceBelowHeight,
+      &surface_height,
+      ComputeDistanceToNoSolid,
+      nullptr
+  );
+  if (!scene.has_value()) {
+    return std::unexpected(scene.error());
+  }
+  EquationScene& built = **scene;
+  const grid::GridTables tables = built.test_grid.grid.tables(RunOn::kCpu);
+  TwoCellFixture result;
+  result.large_cell = grid::FindCellPlace(tables, grid::ToCellId(grid::SizeLevel{0}, {.x = 0, .y = 0, .z = 0}));
+  result.small_cell = grid::FindCellPlace(tables, grid::ToCellId(grid::SizeLevel{1}, {.x = 2, .y = 0, .z = 0}));
+  if (result.large_cell.value == grid::kNoIndex || result.small_cell.value == grid::kNoIndex) {
+    return BuildFailureOf(PressureError::kInternalFault);
+  }
+  PressureArrays& arrays = ToPressureArrays(*built.held.buffers);
+  // Every active cell is air with no open face piece; L and S are written below.
+  const std::size_t cell_place_count = std::size_t{tables.block_count} * grid::kCellPlacesPerBlock;
+  for (std::size_t place = 0; place < cell_place_count; ++place) {
+    if (tables.cell_states[place] != grid::CellState::kActive) {
+      continue;
+    }
+    const grid::CellPlaceIndex cell{static_cast<std::uint32_t>(place)};
+    const double width = grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
+    const double volume = width * width * width;
+    arrays.cell_geometry.data()[place] = CellGeometry{
+        .distance_to_surface = 1.0,
+        .filled_volume = 0.0,
+        .air_volume = volume,
+        .open_volume = volume,
+        .surface_curvature = 0.0,
+        .content = CellContent::kAir,
+    };
+  }
+  arrays.cell_geometry.data()[result.large_cell.value] = CellGeometry{
+      .distance_to_surface = -0.5,
+      .filled_volume = 1.0,
+      .air_volume = 0.0,
+      .open_volume = 1.0,
+      .surface_curvature = 0.0,
+      .content = CellContent::kLiquid,
+  };
+  arrays.cell_geometry.data()[result.small_cell.value] = CellGeometry{
+      .distance_to_surface = -0.25,
+      .filled_volume = 0.125,
+      .air_volume = 0.0,
+      .open_volume = 0.125,
+      .surface_curvature = kTwoCellOutletCurvature,
+      .content = CellContent::kLiquid,
+  };
+  const std::size_t face_place_count = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    arrays.face_piece_geometry.data()[place] = FacePieceGeometry{};
+  }
+  const bool is_first = fixture == 1;
+  result.large_small_face = FindPieceOfCellByHighCell(tables, result.large_cell, Axis::kX, result.small_cell);
+  result.outlet_face = FindPieceOfCellByHighCell(tables, result.small_cell, Axis::kY, result.small_cell);
+  if (result.large_small_face.value == grid::kNoIndex || result.outlet_face.value == grid::kNoIndex) {
+    return BuildFailureOf(PressureError::kInternalFault);
+  }
+  arrays.face_piece_geometry.data()[result.large_small_face.value] = FacePieceGeometry{
+      .open_area = is_first ? 0.25 : 0.125,
+      .air_open_area = 0.0,
+      .solid_volume_rate = is_first ? 0.0 : 0.0625,
+      .pressure_distance = kTwoCellInterfaceDistance,
+      .liquid_share = 1.0,
+      .ends = FacePieceEnds::kLiquidToLiquid,
+  };
+  arrays.face_piece_geometry.data()[result.outlet_face.value] = FacePieceGeometry{
+      .open_area = is_first ? 0.125 : 0.25,
+      .air_open_area = is_first ? 0.125 : 0.25,
+      .solid_volume_rate = is_first ? 0.0625 : 0.0,
+      .pressure_distance = kTwoCellOutletDistance,
+      .liquid_share = 1.0,
+      .ends = FacePieceEnds::kLiquidToAir,
+  };
+  if (is_first) {
+    // The low X piece of L reaches the grid's edge: its high cell is L.
+    result.closed_low_x_face = FindPieceOfCellByHighCell(tables, result.large_cell, Axis::kX, result.large_cell);
+    if (result.closed_low_x_face.value == grid::kNoIndex) {
+      return BuildFailureOf(PressureError::kInternalFault);
+    }
+    arrays.face_piece_geometry.data()[result.closed_low_x_face.value] = FacePieceGeometry{
+        .open_area = 0.0,
+        .air_open_area = 0.0,
+        .solid_volume_rate = 0.125,
+        .pressure_distance = 0.5,
+        .liquid_share = 1.0,
+        .ends = FacePieceEnds::kLiquidToSolid,
+    };
+  } else {
+    built.arrays.added_volume_rate.data()[result.large_cell.value] = 0.09375;
+  }
+  built.geometry.step_duration = 1.0;
+  built.arrays.surface_tension_with_air = kTwoCellSurfaceTension;
+  built.arrays.lightest_density = 1.0;
+  const std::size_t density_place_count = cell_place_count;
+  for (std::size_t place = 0; place < density_place_count; ++place) {
+    built.arrays.mixture_density.data()[place] = 1.0;
+  }
+  result.scene = std::move(*scene);
+  return result;
 }
 
 }  // namespace fluidity::pressure

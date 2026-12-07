@@ -220,7 +220,7 @@ listed; they arrive with the module that settles them (`docs/design/programme.md
 | `squeeze_allowance` | m3/(Pa s). How much a cell may be squeezed: V / (K dt). | compliance |
 | `pressure_offset` | The free constant in the pressure. | gauge, pin (for the free constant; noted only beside: pressure, offset, blob, constant) |
 | `volume_error` | m3/s. What is left of a cell's balance after the pressure has corrected the velocity: flow imbalance plus added volume rate minus the squeeze. 0 where the cell's equation holds exactly. | residual (for what is left of a cell's balance; noted only beside: cell, cells, volume, flow, balance, pressure, equation, equations) |
-| `equation_error` | The right side of a cell's equation minus its left side, for the pressure found so far. | true_residuals |
+| `equation_error` | m3/s. The volume errors of all cells taken together; the report gives their 2-norm. Found from the velocity after pressure, never from the vectors a solver keeps while it runs. | true_residuals |
 | `carried_pressure` | Pa. The pressure a cell had at the end of the last step, to which a squeezed cell returns. | previous_pressure |
 | `velocity_before_pressure`, `velocity_after_pressure` | m/s. The velocity of a face piece just before and just after the pressure solve (`<eq:correct>`). | predicted_normal_velocity, corrected_face_velocities |
 | `filled_volume` | m3. The part of a cell that holds liquid. | fluid_volume |

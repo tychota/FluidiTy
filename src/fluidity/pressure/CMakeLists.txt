@@ -40,6 +40,7 @@ fluidity_add_headers(
   pressure_error_message.h
   pressure_law.h
   pressure_memory_estimate.h
+  pressure_solve.h
   pressure_status_record.h
   solve_pieces_steps.h
   surface_tension.h
@@ -314,6 +315,12 @@ fluidity_add_test(
 )
 fluidity_add_test(
   pressure_flow_imbalance_test SOURCES flow_imbalance.test.cc LABEL cpu LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_flow_imbalance_check_test
+  SOURCES flow_imbalance.check.test.cc
+  LABEL cpu
+  LINKS fluidity_pressure_test_support
 )
 fluidity_add_test(
   pressure_coupled_solve_pieces_test

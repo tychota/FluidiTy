@@ -23,7 +23,8 @@
 //          BuildOneMaterialSurfaceFromFunction, TwoLiquidSurfaces, BuildTwoLiquidSurfaces, SolidArrays,
 //          BuildSolidFromFunction, DistanceToOpenTopBox, SnapshotArrays, BuildEmptySnapshot, kEquationStepDuration,
 //          kEquationStepTry, kEquationDensity, kEquationGravity, EquationSceneArrays, BuildEquationSceneArrays,
-//          BuildTurnedBoxInertia, EquationScene, BuildHydrostaticColumn, BuildOneCellScene, BuildMixedSizeScene
+//          BuildTurnedBoxInertia, EquationScene, BuildHydrostaticColumn, BuildOneCellScene, BuildMixedSizeScene,
+//          TwoCellFixture, BuildTwoCellFixture
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, RunOn, RunMemory, TestGrid, GridFailure, CellCoord,
 //          StaggeredGrid, DomainBox, MaterialParticlesSettings, TestParticles, ParticlesTry, ParticlesFailure,
 //          BufferSizes, PressureBuffers, PressureFailure, CellGeometry, FacePieceGeometry, CellEquation,
@@ -498,5 +499,36 @@ std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildOneCellScene
 // Fails: as BuildHydrostaticColumn, with kBadInput for a count below 1 or a height_offset that is not finite.
 std::expected<std::unique_ptr<EquationScene>, PressureFailure>
 BuildMixedSizeScene(RunOn run_on, grid::CellCoord big_cell_count, double height_offset);
+
+// The two-cell fixtures with a hand-written geometry: the places of what a test reads or changes, and the scene.
+struct TwoCellFixture {
+  std::unique_ptr<EquationScene> scene;  // Not built into equations yet: a test calls BuildPressureEquations.
+  grid::CellPlaceIndex large_cell{.value = grid::kNoIndex};  // L, size level 0, 1 m wide, volume 1 m3.
+  grid::CellPlaceIndex small_cell{.value = grid::kNoIndex};  // S, size level 1, 0.5 m wide, volume 0.125 m3.
+  grid::FacePlaceIndex large_small_face{.value = grid::kNoIndex};  // The face piece between L (low) and S (high).
+  grid::FacePlaceIndex outlet_face{.value = grid::kNoIndex};  // The low Y face piece of S, to the grid's edge.
+  // The low X face piece of L, closed, with a solid volume rate; fixture 1 only.
+  grid::FacePlaceIndex closed_low_x_face{.value = grid::kNoIndex};
+};
+
+// Builds the two-cell fixture 1 or 2 of the analytic tests (`main:docs/adaptivity/native-pressure-boundaries.md` and
+// `main:docs/adaptivity/adaptive-pressure-graph-inputs.md`). The grid is BuildTwoLevelGrid of 2 x 1 x 1 big cells of 1
+// m from {0, 0, 0}, the second split into small cells of 0.5 m; L is the big cell at {0, 0, 0}, S the small cell at {2,
+// 0, 0}. Only L and S hold liquid (every other active cell is air with no open face piece, so it touches no
+// connection); density 1 kg/m3, step duration 1 s, no bulk stiffness limit (no squeeze), velocity before pressure 0 on
+// every face place.
+//
+// Fixture 1: the face piece L-S has open area 0.25 m2 (all of it) and pressure distance 0.75 m; the low Y face piece of
+//   S has full area 0.25 m2, open area 0.125 m2, pressure distance 0.25 m, solid volume rate +0.0625 m3/s and reference
+//   pressure 1 Pa; the low X face piece of L is closed (open area 0) with solid volume rate +0.125 m3/s. Pressures
+//   1.75 Pa in L and 1.375 Pa in S; velocity +0.5 m/s on the L-S piece and -1.5 m/s on the low Y piece of S.
+// Fixture 2: as 1, but the L-S piece has open area 0.125 m2 and solid volume rate +0.0625 m3/s (towards S), the low Y
+//   piece of S is open over 0.25 m2 with no solid volume rate, L has no solid volume rate there (its low X piece is
+//   closed with no rate), and L has an added volume rate of 0.09375 m3/s. Pressures 1.28125 Pa in L and 1.09375 Pa in
+//   S; velocity +0.25 m/s on the L-S piece and -0.375 m/s on the low Y piece of S.
+// The reference pressure of 1 Pa is a surface tension term: sigma_with_air 0.5 N/m times the curvature 2 1/m of S.
+// Requires: `fixture` is 1 or 2.
+// Fails: kBadInput for another fixture number; otherwise as BuildHydrostaticColumn.
+std::expected<TwoCellFixture, PressureFailure> BuildTwoCellFixture(int fixture);
 
 }  // namespace fluidity::pressure

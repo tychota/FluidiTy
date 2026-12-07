@@ -20,9 +20,11 @@
 // Words:
 //   push          N s, the change of momentum that the pressures give the liquid of one face piece in one step
 //   face inertia  kg, the mass of that liquid that one push accelerates
-// Owns:    ComputeFaceInertia, ComputePressurePush (without given terms), ApplyPressure, ComputeFlowImbalance
+// Owns:    ComputeFaceInertia, ComputePressurePush (without given terms), ApplyPressure, ComputeFlowImbalance,
+//          CheckFlowImbalance
 // Uses:    CPU-only guard (base/cpu_only.h), CellValues, FaceValues (grid/grid_values.h), PressureEquations
-//          (pressure/pressure_equations.h), PressureFailure (pressure/pressure_error.h)
+//          (pressure/pressure_equations.h), PressureBuffers (pressure/pressure_buffers.h), PressureFailure
+//          (pressure/pressure_error.h), SolveSettings, FlowImbalanceReport (pressure/pressure_solve.h)
 // Implementation uses: the steps of pressure/solve_pieces_steps.h, the arrays that PressureEquations::arrays points at
 // Used by: the joint solve of velocity and pressure (viscosity), the pressure solve, the checks and the tests
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure-solve>
@@ -35,8 +37,10 @@
 #include <expected>
 
 #include "fluidity/grid/grid_values.h"
+#include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_solve.h"
 
 namespace fluidity::pressure {
 
@@ -119,6 +123,58 @@ std::expected<void, PressureFailure> ComputeFlowImbalance(
     const PressureEquations& equations,
     const grid::FaceValues<double>& velocity,
     grid::CellValues<double>& flow_imbalance
+);
+
+// The one stop rule of every pressure solve (design step 21): measures how far `pressure` and `velocity` are from
+// satisfying every cell's equation, and fails with kNotConverged when a cell is above the limit.
+//
+// Method: `velocity` is the velocity after pressure. The check never recomputes it from the pressure and never reads a
+//   vector of a solver: the flow through each connection comes from `velocity` alone (the same arithmetic as
+//   ComputeVolumeError with GivenTerms::kIncluded, so the solid volume rates and the added volume rate count as the
+//   build recorded them), and `pressure` enters only in the squeeze term. For each cell with an equation, in ascending
+//   cell place:
+//     volume_error = flow_imbalance + added_volume_rate - squeeze_allowance (p - carried_pressure)    (m3/s)
+//     rate         = |volume_error| / filled_volume                                                   (1/s)
+//   The sums run one partial for each cell block, in ascending cell place, then math::TreeSum over the partials in
+//   block order (design step 20), so the report does not depend on the order of any thread.
+//     max_volume_error_rate  the largest rate; worst_cell_index the cell of it, the lowest place among equal rates
+//     net_volume_change      step_duration x sum of volume_error;  total_volume_change step_duration x sum of
+//                            |volume_error|
+//     equation_error_norm    the 2-norm of the volume errors, m3/s
+//   Accepted when every cell has |volume_error| <= settings.max_volume_error_rate x filled_volume and, when some
+//   connection has a pressure_jump other than 0, norm2(volume_error) <= settings.jump_error_fraction x norm2(right
+//   side), the right side of a cell being that of ComputeRightHandSideOfRow. A surface tension term at an air end is
+//   folded into the connection's reference_pressure and cannot be told from the pressure of the air there, so only a
+//   jump counts. max_sealed_gas_volume_error_rate stays 0: equations with sealed gas blobs are kBadInput until the
+//   gas group.
+// Units: pressure in Pa, velocity in m/s, volume errors in m3/s, rates in 1/s, volume changes in m3.
+// Example: the two-cell fixture 1 of the tests (L of 1 m3 and S of 0.125 m3) with the exact pressures 1.75 and 1.375
+//   Pa and the velocity they give: every volume error is 0 and the report is all zeros; with 1.7 and 1.4 Pa the
+//   volume errors are +0.025 and -0.0375 m3/s, the rates 0.025 and 0.3 1/s, worst_cell_index the cell of S.
+// Requires: `pressure` and `velocity` are on the CPU, bound to the equations' grid version and block count, and are
+//   none of the solve vectors 2 to 6 of `buffers`; `buffers` is the buffers that hold `equations`; no solver is
+//   between two uses of the solve vectors 2 to 6 (the check overwrites them, with block_partials, as scratch); the
+//   pressure is finite in every equation cell and the velocity at every connection.
+// Fails: kWrongStageOrder   `equations` is not the build its buffers hold
+//        kWrongGridVersion  `pressure` or `velocity` is bound to another grid version or block count
+//        kRunOnCallFailed   the equations or an array are not on the CPU
+//        kBadInput          the equations hold sealed gas blobs; `buffers` does not hold `equations`; `pressure` or
+//                           `velocity` is a scratch vector of `buffers`; a setting that is not finite or is below 0;
+//                           a pressure or a velocity that is not finite where it is read (cell_index or
+//                           face_piece_index)
+//        kNotFinite         a flow, a volume error, a rate or a sum that is not finite
+//        kNotConverged      a cell has |volume_error| above its limit, or the norm rule above fails. std::expected
+//                           carries no report on failure: cell_index is the report's worst_cell_index, magnitude the
+//                           largest rate (1/s) and limit settings.max_volume_error_rate for the cell rule, or the
+//                           norm of the volume errors and the limit jump_error_fraction x norm of the right side
+//                           (m3/s) for the norm rule
+//        On failure the scratch holds unspecified values; nothing else changes.
+std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    const grid::FaceValues<double>& velocity,
+    const SolveSettings& settings,
+    PressureBuffers& buffers
 );
 
 }  // namespace fluidity::pressure
