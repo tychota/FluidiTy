@@ -1,0 +1,25 @@
+docs/glossary.md
+  s_692660330c23af::t_70a6a70241e04a 256
+src/fluidity/pressure/coupled_solve_pieces.test.cc
+  s_692660330c23af::t_4643a989664687 407-428,447
+src/fluidity/pressure/flow_imbalance.h
+  s_692660330c23af::t_9bc6d5b7336941 89,118-119
+src/fluidity/pressure/solve_pieces_steps.h
+  s_692660330c23af::t_c94b79eb7e3110 33-34
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "0f433fcae50c2a485a251d1e6213f87f9002a610",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
