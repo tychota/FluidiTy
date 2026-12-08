@@ -444,6 +444,18 @@ fluidity_add_test(
   fluidity_pressure_test_support
 )
 
+fluidity_add_test(
+  two_liquids_over_steps_functional_test
+  SOURCES
+  two_liquids_over_steps.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
 # Known-open physics (docs/known-open-physics.md): the disabled test runs as an entry of its own and must fail.
 if(BUILD_TESTING)
   add_test(
