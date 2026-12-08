@@ -1,0 +1,25 @@
+docs/method-paper/fluidity-method.typ
+  s_692660330c23af::t_1237b5ac36f06b 4341-4347,4449-4452
+src/fluidity/pressure/geometry_clip_math.h
+  s_692660330c23af::t_259c7715125d0a 567-569,739-743,747-752,765,767-772,774,973-997,1003-1006,1009-1015,1019-1032,1036,1046
+src/fluidity/pressure/geometry_clip_math.test.cc
+  s_692660330c23af::t_1d71732a651f1d 805-872,899,1032
+src/fluidity/pressure/surface_tension.h
+  s_692660330c23af::t_408cab9feda852 51-53
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "09e477d5d7f00a3f5921cb06142ea9f06b1a44bc",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
