@@ -50,10 +50,12 @@
 #include <string>
 #include <vector>
 
+#include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/particles/particle_fields.h"
@@ -106,11 +108,15 @@ struct DistanceCase {
   // When given, the particles at or above its height go to material 1 (with its density) and the others stay material
   // 0's: z_limit still decides which cells hold particles.
   std::optional<MaterialSplit> material_split = std::nullopt;
+  // true: the solid of the scene is the walls of an open-top box on the sides and the floor of a kBox grid, sheets on
+  // the grid edge (DistanceToOpenTopBox), the top edge open. false: no solid, every face open.
+  bool has_closed_box = false;
 };
 
 // The cases of the tests: a box with every liquid counted and with one material, a box with no counted material, two
 // size levels with and without surface tension, two random grids of four size levels, one for each field, a
-// split cell beside the particles of another root block, and a box of jittered particles (the last case).
+// split cell beside the particles of another root block, a box in the walls of an open-top box (has_closed_box), and a
+// box of jittered particles (the last case).
 std::vector<DistanceCase> BuildDistanceCases();
 
 // The cases of the drops of the curvature at the crossing: a drop of 8 cell widths radius in 20 x 20 x 20 cells of 1 mm
@@ -131,6 +137,11 @@ struct DistanceScene {
   std::unique_ptr<CellEighthParticles> eighths;
   PressureBuffersHeld held;
   RunOn run_on = RunOn::kCpu;
+  // The solid the call is given: the corner distances of the case's solid, built on the CPU, and their copy in the
+  // memory of the run when it is a GPU one. Only the corner distances are read by the distance call.
+  SolidArrays solid_on_cpu;
+  std::unique_ptr<RunMemory> gpu_solid_memory;  // Declared before the values that are pieces of it.
+  grid::CornerValues<double> gpu_solid_distances;
 };
 
 // Builds the grid of `distance_case` on `run_on`, 8 particles of material 0 in each cell below the height, two liquid
@@ -167,6 +178,7 @@ struct ReplayCall {
   std::vector<double> corner_distance;  // Start at 0.
   std::vector<double> centre_distance;  // Start at 0.
   std::vector<CellLiquidMoments> cell_liquid_moments;  // One for each cell place of the grid, start at 0.
+  std::vector<double> corner_distance_to_solid;  // One for each corner place of the grid: the scene's solid.
   std::vector<DistancesAtCurvaturePoints> records;  // One for each cell place of the grid, start at 0.
   DistanceToSurfaceCall call;  // Points into the arrays above and into the scene.
 };

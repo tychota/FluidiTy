@@ -15,7 +15,7 @@
 //   pressure_distance 0.05 m. Passes follow each other: pass 1 gives every cell place of the range, pass 2 every
 //   face place of the blocks of the range, passes 3 and 4 (only with a viscous ingredient) the eighths of each cell
 //   place and the open centre of each face place, and pass 5 the curvature of each surface cell (a kLiquid cell that
-//   touches air or the grid edge) with the longest step surface tension allows there, and the curvature of each air
+//   touches air or an open grid edge) with the longest step surface tension allows there, and the curvature of each air
 //   cell that has curvature points (the crossing curvature of the pressure stage reads both ends). A failing item is
 //   reported with its pass and place, and the first failure is the first in ascending place of the first failing pass.
 //   Both halves run the same Apply...At step for each item: it writes the item's entries and returns the item's failure
@@ -25,7 +25,7 @@
 //
 // Words:
 //   centre distance  the distance to the liquid surface at a cell's centre, m, negative inside the liquid
-//   surface cell     a kLiquid cell with a side that touches air or the grid edge, across any part of the side
+//   surface cell     a kLiquid cell with a side that touches air or an open grid edge, across any part of the side
 // Owns:    kPassClipCells, kPassClipFacePieces, kPassCurvature, ComputeIsSurfaceCell, SurfaceCellResult,
 //          ComputeSurfaceCellAt, LiquidSurfaceCall, CellGeometryResult, FacePieceResult, ReadCellDistances,
 //          ComputeSmoothedCentreShift, SplitRule, ComputeCellGeometryWithRule, ComputeCellContentAt,
@@ -47,7 +47,8 @@
 //          DistancesAtCurvaturePoints, ComputeSurfaceCurvature, ComputeSurfaceTensionStepLimit
 //          (pressure/surface_tension.h), CellEighthGeometry, FacePieceCentre (pressure/viscosity_geometry.h),
 //          ComputeCellEighthVolumes, ComputeLiquidCoveredSolid, ComputeLiquidCoveredOpenCentre, CoveredPart
-//          (pressure/geometry_clip_math.h), ComputeCornerPosition (grid/cell_corners.h)
+//          (pressure/geometry_clip_math.h), ComputeCornerPosition (grid/cell_corners.h), ComputeIsClosedFacePiece
+//          (pressure/distance_to_surface_steps.h)
 // Used by: the CPU half of FindLiquidSurface (pressure/liquid_surface_cpu.cc), its GPU half
 //          (pressure/liquid_surface_gpu.cu) and the tests of the steps
 // Read:    docs/method-paper/fluidity-method.typ <sec-liquid-surface>
@@ -62,6 +63,7 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/touching_cells.h"
+#include "fluidity/pressure/distance_to_surface_steps.h"
 #include "fluidity/pressure/geometry_clip_math.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_error.h"
@@ -522,7 +524,8 @@ ComputeFacePieceCentreAt(const LiquidSurfaceCall& call, std::uint32_t face_place
 }
 
 // Says whether the cell at `cell_place` is a surface cell: kLiquid in call.cells, with a side that touches air (a cell
-// across it whose centre distance is 0 or more) or the grid edge, across any part of the side. A cell beside a size
+// across it whose centre distance is 0 or more) or an open grid edge, across any part of the side. A closed grid edge,
+// a face piece whose open area is 0, is a wall and does not count. A cell beside a size
 // step has up to four face pieces on a side, so every cell across it is seen. This is the rule of
 // CurvatureRule::kLiquidBesideAir (pressure/distance_to_surface_steps.h), which chose the cells that have curvature
 // points, with liquid meaning kLiquid in call.cells rather than a centre distance below 0 alone.
@@ -541,7 +544,12 @@ ComputeIsSurfaceCell(const LiquidSurfaceCall& call, std::uint32_t cell_place) no
     const grid::CellPlaceIndex high_cell = grid::FindCellHigh(call.tables, face);
     const grid::CellPlaceIndex other_cell = low_cell.value == cell_place ? high_cell : low_cell;
     if (other_cell.value == grid::kNoIndex) {
-      return true;
+      // An open grid edge is air; a closed one is a wall, as a solid face is (ComputeTouchesOtherKind's rule).
+      const ClosedFacePieceResult edge = ComputeIsClosedFacePiece(call.tables, face, call.corner_distance_to_solid);
+      if (!edge.is_closed) {
+        return true;
+      }
+      continue;
     }
     if (call.centre_distance_to_surface[other_cell.value] >= 0.0) {
       return true;

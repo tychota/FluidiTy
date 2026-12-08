@@ -41,6 +41,7 @@
 #include "fluidity/pressure/testing/corner_places_reference.h"
 #include "fluidity/pressure/testing/curvature_cells_reference.h"
 #include "fluidity/pressure/testing/distance_to_surface_scenes.h"
+#include "fluidity/pressure/testing/drop_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
@@ -120,6 +121,7 @@ struct GridScene {
   std::vector<grid::CellId> cells;
   CellEighthParticles eighths;
   PressureBuffersHeld held;
+  SolidArrays solid;  // No solid: every face is open.
 };
 
 // Builds random grid `grid_index` with 8 particles of material 0 in each cell whose centre is below `z_limit`; null
@@ -133,8 +135,9 @@ std::unique_ptr<GridScene> BuildGridScene(std::size_t grid_index, double z_limit
   const std::vector<particles::MaterialParticlesSettings> materials = BuildTwoLiquids();
   auto eighths = BuildCellEighthParticles(RunOn::kCpu, whole, z_limit, materials);
   auto held = BuildHeldPressureBuffers(BuildSizesForBlocks(whole.counts().cell_blocks), RunOn::kCpu);
-  EXPECT_TRUE(eighths.has_value() && held.has_value()) << "grid " << grid_index;
-  if (!eighths.has_value() || !held.has_value()) {
+  auto solid = BuildSolidFromFunction(whole, ComputeDistanceToAbsentSolid, nullptr, nullptr);
+  EXPECT_TRUE(eighths.has_value() && held.has_value() && solid.has_value()) << "grid " << grid_index;
+  if (!eighths.has_value() || !held.has_value() || !solid.has_value()) {
     return nullptr;
   }
   return std::make_unique<GridScene>(GridScene{
@@ -143,6 +146,7 @@ std::unique_ptr<GridScene> BuildGridScene(std::size_t grid_index, double z_limit
       .cells = random_grids.cell_lists.at(grid_index),
       .eighths = std::move(*eighths),
       .held = std::move(*held),
+      .solid = std::move(*solid),
   });
 }
 
@@ -154,6 +158,7 @@ SurfaceDistanceInputs BuildInputs(const GridScene& scene, std::span<const std::u
       .material_is_counted = mask,
       .particle_radius_in_cell_widths = kRadiusInWidths,
       .surface_tension_max = kSurfaceTension,
+      .solids = scene.solid.coverage(),
   };
 }
 

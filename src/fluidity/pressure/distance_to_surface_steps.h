@@ -37,14 +37,18 @@
 // Words:
 //   read material   a material whose particles are read: a liquid, never a gas marker or a blocking material
 //   curvature cell  a cell that gets a record of the distances at its centre and its curvature points: a liquid cell
-//                   that touches air or the grid edge, an air cell that touches liquid, or, for one material with
+//                   that touches air or an open grid edge, an air cell that touches liquid, or, for one material with
 //                   surface tension, a cell within two touching steps of a cell of the other sign
 //   distance cap    +2 widths of the size level of the block that stores the value, for corners and centres
 // Owns:    kPassCorners, kPassCentres, kPassCurvaturePoints, kPassParticleSizeLevels, kPassCellMoments, CurvatureRule,
 //          CellKind, DistanceToSurfaceCall, DistanceResult, CurvatureCellResult, ComputeDistanceCap, RootBlockSpan,
 //          ComputeRootBlockSpan, ApplyToRootBlocksInReach, ComputeDistanceAtPoint, ComputeClosedDistanceAtPoint,
 //          ComputeCornerDistanceAt, FindStoringBlock, ComputeCentreDistanceAt, CellMomentsResult, ComputeCellMomentsAt,
-//          SmoothingSums, ApplyBlockMoments, ApplyBlockTreeMoments, ComputeSmoothedDistanceAt,
+//          SmoothingSums, ApplyBlockMoments, ApplyBlockTreeMoments, ComputeSmoothedDistanceAt, ClosedFacePieceResult,
+//          ComputeIsClosedFacePiece, SolidDistanceResult, ComputeSolidDistanceInCell, ReadAxisOfVec3,
+//          ComputeVec3WithAxisReplaced, ComputeFractionInCell, ComputeIsEdgeFaceClosedAtLine, kMirrorSearchFaces,
+//          MirrorPlaneResult, FindMirrorPlaneAlongAxis, AxisMirrorPlanesResult, FindMirrorPlanesOnAxis,
+//          MirrorBoxResult, FindMirrorBox,
 //          ReadCentreDistanceOfCell, ComputeIsCurvatureCell, ComputeIsNearSurface, ComputeCurvatureValueAt,
 //          ComputeDistanceFailureKey, ComputeLargestParticleRadius, ToDistanceItemFailure, kCurvatureCellDestination,
 //          kOtherCellDestination, kCurvatureDestinationCount, ApplyCellMomentsPassAt, ApplyCornerPassAt,
@@ -58,7 +62,9 @@
 //          (grid/cell_corners.h), FindFacePieces (grid/touching_cells.h), the id types, ComputePackedId, kIdCellMark,
 //          kMaxCoord (grid/grid_ids.h), ParticleFields, ToSizeLevel (particles/particle_fields.h),
 //          ToCurvaturePointOffset, kCurvaturePointCount, kCurvatureValueCount (pressure/surface_tension.h),
-//          CellLiquidMoments, kSmoothingRadiusInWidths, ComputeSmoothingWeight, ComputeSmoothedDistanceFromSums
+//          CellLiquidMoments, kSmoothingRadiusInWidths, ComputeSmoothingWeight, ComputeSmoothedDistanceFromSums,
+//          MirrorBox, AxisMirrorPlanes, ComputeFoldedPoint, ComputeIsInsideMirrorBox, ApplyAxisMirrorImages
+//          (pressure/smoothed_distance_math.h), ComputeFaceAreas, FaceAreas (pressure/geometry_clip_math.h)
 //          (pressure/smoothed_distance_math.h), PressureError (pressure/pressure_error.h), PressureFailure,
 //          DistancesAtCurvaturePoints (pressure/surface_tension.h), ToPressureFailureKey, kFailureKeyPassLimit,
 //          kNoFailureKey, kInternalFaultFailureKey (pressure/pressure_status_record.h)
@@ -75,10 +81,12 @@
 #include "fluidity/base/scalar_math.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/grid/cell_corners.h"
+#include "fluidity/grid/find_cell_at.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/touching_cells.h"
 #include "fluidity/particles/particle_fields.h"
+#include "fluidity/pressure/geometry_clip_math.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_status_record.h"
 #include "fluidity/pressure/smoothed_distance_math.h"
@@ -107,7 +115,8 @@ static_assert(kPassCellMoments < kFailureKeyPassLimit, "a pass number must fit t
 enum class CurvatureRule : std::uint8_t {
   kNone,  // No cell: no ingredient has surface tension.
   kLiquidBesideAir,  // Every liquid cell (centre distance below 0) that touches air (centre distance at or above 0) or
-                     // the grid edge, and every air cell that touches liquid, across any part of a side.
+                     // an open grid edge (a closed one is a wall), and every air cell that touches liquid, across any
+                     // part of a side.
   kNearSurface,  // Every cell within two touching steps of a cell of the other sign: see ComputeIsNearSurface.
 };
 
@@ -133,6 +142,10 @@ struct DistanceToSurfaceCall {
   // By cell place index of the whole grid. Written by the moments pass (kPassCellMoments), read by the curvature
   // values. Null when the call has no curvature cells (CurvatureRule::kNone), which neither writes nor reads it.
   CellLiquidMoments* cell_liquid_moments = nullptr;
+  // m, by corner place index of the whole grid, positive outside every solid. Read by the choice of the curvature cells
+  // (a liquid cell at a closed grid edge is no surface cell) and by FindMirrorBox. Null when the call has no
+  // curvature cells (CurvatureRule::kNone), which neither reads it.
+  const double* corner_distance_to_solid = nullptr;
 };
 
 // A distance, and whether it can be kept.
@@ -588,15 +601,20 @@ struct SmoothingSums {
 };
 
 // Adds the active cell places of block `block` to `*sums`, in ascending place: a place with liquid whose liquid
-// centroid (the cell centre plus liquid_moment / liquid_volume) lies within `smoothing_radius` of `point` adds its
-// liquid volume times ComputeSmoothingWeight of the squared offset of the centroid from the point, and that times the
-// centroid. For this header's own functions. Requires: call.cell_liquid_moments holds the places of every block of the
-// grid.
+// centroid (the cell centre plus liquid_moment / liquid_volume) lies in `box` adds, for each mirror image of the
+// centroid across the planes of `box` (ApplyAxisMirrorImages, x outermost, z innermost) that lies within
+// `smoothing_radius` of `point`, its liquid volume times ComputeSmoothingWeight of the squared offset of the image
+// from the point, and that times the image. A centroid outside the box is left out: its liquid is beyond a wall. With
+// no plane in the box the one image is the centroid, which is the sum of the smoothing before the mirror, bit for bit.
+// For this header's own functions. Requires: call.cell_liquid_moments holds the places of every block of the grid;
+// `point` lies in the box (ComputeFoldedPoint), so that no image is nearer to it than its cell (the lemma of the
+// paper).
 FLUIDITY_CPU_AND_GPU inline void ApplyBlockMoments(
     const DistanceToSurfaceCall& call,
     std::uint32_t block,
     Vec3 point,
     double smoothing_radius,
+    const MirrorBox& box,
     SmoothingSums* sums
 ) noexcept {
   const double squared_radius = smoothing_radius * smoothing_radius;
@@ -617,27 +635,41 @@ FLUIDITY_CPU_AND_GPU inline void ApplyBlockMoments(
         .y = cell_centre.y + (moments.liquid_moment.y / moments.liquid_volume),
         .z = cell_centre.z + (moments.liquid_moment.z / moments.liquid_volume),
     };
-    const double squared_offset = math::Dot(point - liquid_centroid, point - liquid_centroid);
-    const double weighted_volume = moments.liquid_volume * ComputeSmoothingWeight(squared_offset, squared_radius);
-    if (!(weighted_volume > 0.0)) {
+    if (!ComputeIsInsideMirrorBox(liquid_centroid, box)) {
       continue;
     }
-    sums->weight_sum += weighted_volume;
-    sums->weighted_position_sum.x += weighted_volume * liquid_centroid.x;
-    sums->weighted_position_sum.y += weighted_volume * liquid_centroid.y;
-    sums->weighted_position_sum.z += weighted_volume * liquid_centroid.z;
+    const auto apply_image = [&](Vec3 image_centroid) {
+      const double squared_offset = math::Dot(point - image_centroid, point - image_centroid);
+      const double weighted_volume = moments.liquid_volume * ComputeSmoothingWeight(squared_offset, squared_radius);
+      if (!(weighted_volume > 0.0)) {
+        return;
+      }
+      sums->weight_sum += weighted_volume;
+      sums->weighted_position_sum.x += weighted_volume * image_centroid.x;
+      sums->weighted_position_sum.y += weighted_volume * image_centroid.y;
+      sums->weighted_position_sum.z += weighted_volume * image_centroid.z;
+    };
+    ApplyAxisMirrorImages(liquid_centroid.x, box.x, smoothing_radius, [&](double image_x) {
+      ApplyAxisMirrorImages(liquid_centroid.y, box.y, smoothing_radius, [&](double image_y) {
+        ApplyAxisMirrorImages(liquid_centroid.z, box.z, smoothing_radius, [&](double image_z) {
+          apply_image({.x = image_x, .y = image_y, .z = image_z});
+        });
+      });
+    });
   }
 }
 
 // Adds the cells of the tree of blocks under `root_block` to `*sums`: a block whose box is at least `smoothing_radius`
 // from `point` is left out with all its smaller blocks, since no centroid in it lies within the radius. Returns kNone,
 // or kInternalFault when the walk would hold more than kMaxPendingBlocks blocks, which no grid does. For this header's
-// own functions.
+// own functions. `point` lies in `box` (ApplyBlockMoments): a block whose box is at least `smoothing_radius` from it
+// holds no cell whose image is within the radius, since no image is nearer to a point of the box than its cell.
 FLUIDITY_CPU_AND_GPU inline PressureError ApplyBlockTreeMoments(
     const DistanceToSurfaceCall& call,
     std::uint32_t root_block,
     Vec3 point,
     double smoothing_radius,
+    const MirrorBox& box,
     SmoothingSums* sums
 ) noexcept {
   // NOLINTNEXTLINE(modernize-avoid-c-arrays): a plain array, since GPU code cannot call std::array's member functions.
@@ -649,7 +681,7 @@ FLUIDITY_CPU_AND_GPU inline PressureError ApplyBlockTreeMoments(
     if (ComputeDistanceToBlockBox(call.tables, block, point) >= smoothing_radius) {
       continue;
     }
-    ApplyBlockMoments(call, block, point, smoothing_radius, sums);
+    ApplyBlockMoments(call, block, point, smoothing_radius, box, sums);
     for (std::uint32_t eighth = 0; eighth < 8; ++eighth) {
       const std::uint32_t smaller_block = call.tables.smaller_blocks[(std::uint64_t{block} * 8) + eighth];
       if (smaller_block == grid::kNoIndex) {
@@ -665,34 +697,359 @@ FLUIDITY_CPU_AND_GPU inline PressureError ApplyBlockTreeMoments(
 }
 
 // Computes the smoothed particle distance at `point` (m, world) with the smoothing radius `smoothing_radius` (m): the
-// distance to the liquid surface read from the liquid of the cells within that radius of the point
-// (ComputeSmoothedDistanceFromSums), in [-smoothing_radius, smoothing_radius], negative in liquid, the radius when no
-// liquid is in reach.
+// distance to the liquid surface read from the liquid of the cells within that radius of the point, and of its mirror
+// images across the closed walls of `box` (ComputeSmoothedDistanceFromSums), in [-smoothing_radius, smoothing_radius],
+// negative in liquid, the radius when no liquid is in reach.
 //
-// Method: the blocks of size level 0 that the ball of the radius touches are walked in block coordinate order, z then y
-//   then x (ApplyToRootBlocksInReach), each with its smaller blocks (ApplyBlockTreeMoments), the sums added in that
-//   order, so the sums are the same bits on both processors and in any thread order. A block of a coarser size level
-//   than the point's cell gives a cruder quadrature (its cells hold more liquid at one centroid each).
+// Method: Step 1: the point is folded into the box (ComputeFoldedPoint), so a point past a wall reads the value of its
+//   mirror point. Step 2: the blocks of size level 0 that the ball of the radius touches are walked in block coordinate
+//   order, z then y then x (ApplyToRootBlocksInReach), each with its smaller blocks (ApplyBlockTreeMoments), the sums
+//   added in that order, so the sums are the same bits on both processors and in any thread order. A block of a coarser
+//   size level than the point's cell gives a cruder quadrature (its cells hold more liquid at one centroid each). Step
+//   3: the inversion of the flat profile at the folded point. A box with no plane is the smoothing before the mirror,
+//   bit for bit.
 // Units: m. Example: a half-space of whole cells of liquid whose top face is at z = 0 and a point at z = 0 read 0.04
 //   widths (the cells' centroids are not a continuous liquid): the value the flat-surface error of design 55a gives.
+//   With a wall at x = 0 beside that half-space, a point at x = 0.5 w reads the same value.
 // Returns kNotFinite for a sum or a distance that is not finite, kInternalFault for a walk that holds too many blocks.
 // Requires: call.cell_liquid_moments holds the moments of every cell place of the grid (the moments pass has run);
 //   smoothing_radius > 0 and finite; point finite.
-FLUIDITY_CPU_AND_GPU inline DistanceResult
-ComputeSmoothedDistanceAt(const DistanceToSurfaceCall& call, Vec3 point, double smoothing_radius) noexcept {
+FLUIDITY_CPU_AND_GPU inline DistanceResult ComputeSmoothedDistanceAt(
+    const DistanceToSurfaceCall& call,
+    Vec3 point,
+    double smoothing_radius,
+    const MirrorBox& box
+) noexcept {
+  // Step 1.
+  const Vec3 folded_point = ComputeFoldedPoint(point, box);
+  // Step 2.
   SmoothingSums sums;
-  const PressureError error = ApplyToRootBlocksInReach(call, point, smoothing_radius, [&](std::uint32_t root_block) {
-    return ApplyBlockTreeMoments(call, root_block, point, smoothing_radius, &sums);
-  });
+  const PressureError error =
+      ApplyToRootBlocksInReach(call, folded_point, smoothing_radius, [&](std::uint32_t root_block) {
+        return ApplyBlockTreeMoments(call, root_block, folded_point, smoothing_radius, box, &sums);
+      });
   if (error != PressureError::kNone) {
     return {.error = error};
   }
+  // Step 3.
   const double distance =
-      ComputeSmoothedDistanceFromSums(point, sums.weight_sum, sums.weighted_position_sum, smoothing_radius);
+      ComputeSmoothedDistanceFromSums(folded_point, sums.weight_sum, sums.weighted_position_sum, smoothing_radius);
   if (!math::IsFinite(distance)) {
     return {.error = PressureError::kNotFinite};
   }
   return {.distance = distance};
+}
+
+// Says whether the face piece at `face` is closed by a solid: its open area is 0, computed from its four corner solid
+// distances (`corner_distance_to_solid`, m, by corner place) with the rule of Task 49a (ComputeFaceAreas), whether it
+// lies on the grid edge or between two cells. The open area does not read the liquid surface, so this is the very
+// double that FindLiquidSurface writes as the piece's open area. error is kInternalFault for a face piece with a
+// corner that has no place, and kNotFinite for a corner distance that is not finite; is_closed is then false. For this
+// header's own functions and the surface-cell rule of pressure/liquid_surface_steps.h. A null
+// `corner_distance_to_solid` means no solid: no face piece is closed (the curvature cells of a formula field, which
+// the test scenes build without a solid, keep the rule they had).
+struct ClosedFacePieceResult {
+  bool is_closed = false;
+  PressureError error = PressureError::kNone;
+};
+
+FLUIDITY_CPU_AND_GPU inline ClosedFacePieceResult ComputeIsClosedFacePiece(
+    const grid::GridTables& tables,
+    grid::FacePlaceIndex face,
+    const double* corner_distance_to_solid
+) noexcept {
+  if (corner_distance_to_solid == nullptr) {
+    return {};
+  }
+  const grid::FaceCorners corner_places = grid::FindCornerPlaces(tables, face);
+  // NOLINTBEGIN(modernize-avoid-c-arrays): plain arrays, since GPU code cannot call std::array's member functions.
+  double solid_distance[4];
+  const double no_surface_distance[4] = {0.0, 0.0, 0.0, 0.0};
+  // NOLINTEND(modernize-avoid-c-arrays)
+  for (int corner = 0; corner < 4; ++corner) {
+    const std::uint32_t corner_place = corner_places.corners[corner].value;
+    if (corner_place == grid::kNoIndex) {
+      return {.error = PressureError::kInternalFault};
+    }
+    solid_distance[corner] = corner_distance_to_solid[corner_place];
+    if (!math::IsFinite(solid_distance[corner])) {
+      return {.error = PressureError::kNotFinite};
+    }
+  }
+  const FaceAreas areas = ComputeFaceAreas(no_surface_distance, solid_distance, grid::ComputeFaceArea(tables, face));
+  return {.is_closed = areas.open_area == 0.0};
+}
+
+// The solid distance at a position of a cell, and whether it could be read.
+struct SolidDistanceResult {
+  double distance = 0;  // m. Meaningful when error is kNone.
+  PressureError error = PressureError::kNone;  // kNone, kInternalFault (a corner with no place), kNotFinite.
+};
+
+// Interpolates the solid distance (m) trilinearly in the eight corner values of the cell at `cell`, at the position
+// that has the fractions `fraction` of the cell's width from its low corner on each axis, each in [0, 1] (0 and 1 give
+// the corner values on that side exactly). The corners are in grid::FindCornerPlaces order. For this header's own
+// functions.
+FLUIDITY_CPU_AND_GPU inline SolidDistanceResult
+ComputeSolidDistanceInCell(const DistanceToSurfaceCall& call, grid::CellPlaceIndex cell, Vec3 fraction) noexcept {
+  const grid::CellCorners corner_places = grid::FindCornerPlaces(call.tables, cell);
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays): a plain array, since GPU code cannot call std::array's member functions.
+  double corner_solid_distance[8];
+  for (int corner = 0; corner < 8; ++corner) {
+    const std::uint32_t corner_place = corner_places.corners[corner].value;
+    if (corner_place == grid::kNoIndex) {
+      return {.error = PressureError::kInternalFault};
+    }
+    corner_solid_distance[corner] = call.corner_distance_to_solid[corner_place];
+    if (!math::IsFinite(corner_solid_distance[corner])) {
+      return {.error = PressureError::kNotFinite};
+    }
+  }
+  // NOLINTBEGIN(modernize-avoid-c-arrays): plain arrays, since GPU code cannot call std::array's member functions.
+  double along_x[4];
+  double along_y[2];
+  // NOLINTEND(modernize-avoid-c-arrays)
+  for (std::size_t row = 0; row < 4; ++row) {
+    along_x[row] =
+        (corner_solid_distance[row * 2] * (1.0 - fraction.x)) + (corner_solid_distance[(row * 2) + 1] * fraction.x);
+  }
+  for (std::size_t layer = 0; layer < 2; ++layer) {
+    along_y[layer] = (along_x[layer * 2] * (1.0 - fraction.y)) + (along_x[(layer * 2) + 1] * fraction.y);
+  }
+  return {.distance = (along_y[0] * (1.0 - fraction.z)) + (along_y[1] * fraction.z)};
+}
+
+// The coordinate of `vector` on axis `axis` (0 x, 1 y, 2 z). For this header's own functions.
+FLUIDITY_CPU_AND_GPU constexpr double ReadAxisOfVec3(Vec3 vector, int axis) noexcept {
+  if (axis == 0) {
+    return vector.x;
+  }
+  if (axis == 1) {
+    return vector.y;
+  }
+  return vector.z;
+}
+
+// `vector` with its coordinate on axis `axis` (0 x, 1 y, 2 z) replaced by `value`. For this header's own functions.
+FLUIDITY_CPU_AND_GPU constexpr Vec3 ComputeVec3WithAxisReplaced(Vec3 vector, int axis, double value) noexcept {
+  return {
+      .x = axis == 0 ? value : vector.x,
+      .y = axis == 1 ? value : vector.y,
+      .z = axis == 2 ? value : vector.z,
+  };
+}
+
+// The fractions of the width of the cell at `cell`, from its low corner on each axis, of `position` (m, world), each
+// held to [0, 1]. For this header's own functions.
+FLUIDITY_CPU_AND_GPU inline Vec3
+ComputeFractionInCell(const grid::GridTables& tables, grid::CellPlaceIndex cell, Vec3 position) noexcept {
+  const Vec3 cell_centre = grid::ComputeCellCenter(tables, cell);
+  const double cell_width =
+      grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
+  return {
+      .x = math::Max(math::Min(((position.x - cell_centre.x) / cell_width) + 0.5, 1.0), 0.0),
+      .y = math::Max(math::Min(((position.y - cell_centre.y) / cell_width) + 0.5, 1.0), 0.0),
+      .z = math::Max(math::Min(((position.z - cell_centre.z) / cell_width) + 0.5, 1.0), 0.0),
+  };
+}
+
+// Says whether the face piece of the cell at `cell` on side `side` (+1 high, -1 low) of axis `axis`, the one that the
+// line through `line_point` along the axis crosses, is closed by a solid (ComputeIsClosedFacePiece). A cell beside a
+// size step has up to four face pieces on a side: the one whose square holds the other two coordinates of the point,
+// low sides included, is read. A side with no such piece is not closed. For this header's own functions.
+FLUIDITY_CPU_AND_GPU inline ClosedFacePieceResult ComputeIsEdgeFaceClosedAtLine(
+    const DistanceToSurfaceCall& call,
+    grid::CellPlaceIndex cell,
+    int axis,
+    double side,
+    Vec3 line_point
+) noexcept {
+  const Vec3 cell_centre = grid::ComputeCellCenter(call.tables, cell);
+  const grid::CellFacePieces face_pieces = grid::FindFacePieces(call.tables, cell);
+  for (int piece = 0; piece < face_pieces.count; ++piece) {
+    const grid::FacePlaceIndex face = face_pieces.faces[piece];
+    if (static_cast<int>(grid::ToAxis(face)) != axis) {
+      continue;
+    }
+    const Vec3 face_centre = grid::ComputeFacePosition(call.tables, face);
+    const double side_offset = side * (ReadAxisOfVec3(face_centre, axis) - ReadAxisOfVec3(cell_centre, axis));
+    if (!(side_offset > 0.0)) {
+      continue;
+    }
+    const double face_width =
+        grid::ComputeCellWidth(call.tables.frame, grid::ToSizeLevel(call.tables, grid::ToCellBlockIndex(face)));
+    bool does_square_hold_line = true;
+    for (int across_axis = 0; across_axis < 3; ++across_axis) {
+      if (across_axis == axis) {
+        continue;
+      }
+      const double offset_in_square =
+          ReadAxisOfVec3(line_point, across_axis) - ReadAxisOfVec3(face_centre, across_axis);
+      does_square_hold_line =
+          does_square_hold_line && offset_in_square >= -0.5 * face_width && offset_in_square < 0.5 * face_width;
+    }
+    if (does_square_hold_line) {
+      return ComputeIsClosedFacePiece(call.tables, face, call.corner_distance_to_solid);
+    }
+  }
+  return {};
+}
+
+// How many cell widths along an axis, from a record's cell centre, the search for a wall reaches: the faces at 0.5,
+// 1.5, 2.5, 3.5 and 4.5 widths. A point of a record lies at most 1 width from the centre along an axis, so a wall past
+// 4.5 widths has no image within the radius of 4 widths of any of the 19 points.
+inline constexpr int kMirrorSearchFaces = 5;
+
+// One wall found along a line, and whether the search could be made.
+struct MirrorPlaneResult {
+  bool has_plane = false;
+  double plane = 0;  // m, world coordinate on the axis. Meaningful when has_plane.
+  PressureError error = PressureError::kNone;
+};
+
+// Searches from the centre of the cell at `cell` along axis `axis` toward side `side` (+1 or -1) for the first wall,
+// the faces of the cells crossed in turn (kMirrorSearchFaces of them), and returns it as a world coordinate.
+//
+// Method: `centre` is the cell's centre and `centre_solid_distance` the solid distance there. Each face is probed on
+// the
+//   line: the solid distance at the face (ComputeFractionInCell on the cell the line is in, the fraction on the axis
+//   exactly 0 or 1) and the cell across it (FindCellAt a quarter of the smallest cell width beyond the face).
+//   Step 1: no cell across the face is the grid edge: the wall is the face when the face piece the line crosses is
+//   closed by a solid (ComputeIsEdgeFaceClosedAtLine), else there is no wall, an open edge: the sky or the frontier
+//   of a sparse grid. The search stops. Step 2: a solid distance at the face at or below 0 is a wall. It is the face
+//   when the distance is exactly 0 (a solid on a grid plane), else the linear zero between the last two probes (the
+//   centre, then the faces), exact for a plane. The search stops. Step 3: else go on in the cell across.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a solid distance and a side, both doubles, and an axis; the names say which is which.
+FLUIDITY_CPU_AND_GPU inline MirrorPlaneResult FindMirrorPlaneAlongAxis(
+    const DistanceToSurfaceCall& call,
+    grid::CellPlaceIndex cell,
+    Vec3 centre,
+    double centre_solid_distance,
+    int axis,
+    double side
+) noexcept {
+  const grid::GridFrame& frame = call.tables.frame;
+  const double probe_step =
+      0.25 * grid::ComputeCellWidth(frame, static_cast<grid::SizeLevel>(frame.size_level_count - 1));
+  const double centre_coordinate = ReadAxisOfVec3(centre, axis);
+  grid::CellPlaceIndex line_cell = cell;
+  double previous_offset = 0.0;
+  double previous_solid_distance = centre_solid_distance;
+  for (int face_number = 0; face_number < kMirrorSearchFaces; ++face_number) {
+    const Vec3 line_cell_centre = grid::ComputeCellCenter(call.tables, line_cell);
+    const double line_cell_width =
+        grid::ComputeCellWidth(frame, grid::ToSizeLevel(call.tables, grid::ToCellBlockIndex(line_cell)));
+    const double face_coordinate = ReadAxisOfVec3(line_cell_centre, axis) + (side * 0.5 * line_cell_width);
+    const double face_offset = side * (face_coordinate - centre_coordinate);
+    const grid::CellPlaceIndex across_cell =
+        grid::FindCellAt(call.tables, ComputeVec3WithAxisReplaced(centre, axis, face_coordinate + (side * probe_step)));
+    // The solid distance at the face, on the line.
+    const Vec3 fraction_on_face = ComputeVec3WithAxisReplaced(
+        ComputeFractionInCell(call.tables, line_cell, centre),
+        axis,
+        side > 0.0 ? 1.0 : 0.0
+    );
+    const SolidDistanceResult face_solid = ComputeSolidDistanceInCell(call, line_cell, fraction_on_face);
+    if (face_solid.error != PressureError::kNone) {
+      return {.error = face_solid.error};
+    }
+    // Step 1.
+    if (across_cell.value == grid::kNoIndex) {
+      const ClosedFacePieceResult edge = ComputeIsEdgeFaceClosedAtLine(call, line_cell, axis, side, centre);
+      if (edge.error != PressureError::kNone) {
+        return {.error = edge.error};
+      }
+      return {.has_plane = edge.is_closed, .plane = face_coordinate};
+    }
+    // Step 2.
+    if (face_solid.distance <= 0.0) {
+      if (face_solid.distance == 0.0) {
+        return {.has_plane = true, .plane = face_coordinate};
+      }
+      const double zero_fraction = previous_solid_distance / (previous_solid_distance - face_solid.distance);
+      const double zero_offset = previous_offset + ((face_offset - previous_offset) * zero_fraction);
+      return {.has_plane = true, .plane = centre_coordinate + (side * zero_offset)};
+    }
+    // Step 3.
+    previous_offset = face_offset;
+    previous_solid_distance = face_solid.distance;
+    line_cell = across_cell;
+  }
+  return {};
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// The walls along one axis, and whether the search could be made.
+struct AxisMirrorPlanesResult {
+  AxisMirrorPlanes planes;
+  PressureError error = PressureError::kNone;
+};
+
+// Searches both sides of axis `axis` (FindMirrorPlaneAlongAxis, low then high). For this header's own functions.
+FLUIDITY_CPU_AND_GPU inline AxisMirrorPlanesResult FindMirrorPlanesOnAxis(
+    const DistanceToSurfaceCall& call,
+    grid::CellPlaceIndex cell,
+    Vec3 centre,
+    double centre_solid_distance,
+    int axis
+) noexcept {
+  AxisMirrorPlanesResult result;
+  const MirrorPlaneResult low = FindMirrorPlaneAlongAxis(call, cell, centre, centre_solid_distance, axis, -1.0);
+  if (low.error != PressureError::kNone) {
+    result.error = low.error;
+    return result;
+  }
+  const MirrorPlaneResult high = FindMirrorPlaneAlongAxis(call, cell, centre, centre_solid_distance, axis, 1.0);
+  if (high.error != PressureError::kNone) {
+    result.error = high.error;
+    return result;
+  }
+  result.planes = {.has_low = low.has_plane, .has_high = high.has_plane, .low = low.plane, .high = high.plane};
+  return result;
+}
+
+// The mirror box of a record, and whether it could be found.
+struct MirrorBoxResult {
+  MirrorBox box;
+  // kNone; kNotFinite (a solid distance that is not finite); kInternalFault (a corner with no place).
+  PressureError error = PressureError::kNone;
+};
+
+// Finds the mirror box of the curvature record of the cell at `cell`: per axis the closed walls within 4.5 widths of
+// the cell's centre along the line through it (FindMirrorPlaneAlongAxis), at most two on an axis. All 19 values of the
+// record read this one box. A cell whose centre is in a solid (solid distance at or below 0) has no plane, and is read
+// as it was before the mirror. An open grid edge is no wall.
+// Requires: call.corner_distance_to_solid holds every corner place of the grid; cell is an active cell place.
+FLUIDITY_CPU_AND_GPU inline MirrorBoxResult
+FindMirrorBox(const DistanceToSurfaceCall& call, grid::CellPlaceIndex cell) noexcept {
+  MirrorBoxResult result;
+  const Vec3 centre = grid::ComputeCellCenter(call.tables, cell);
+  const SolidDistanceResult centre_solid = ComputeSolidDistanceInCell(call, cell, {.x = 0.5, .y = 0.5, .z = 0.5});
+  if (centre_solid.error != PressureError::kNone) {
+    result.error = centre_solid.error;
+    return result;
+  }
+  if (!(centre_solid.distance > 0.0)) {
+    return result;
+  }
+  const AxisMirrorPlanesResult on_x = FindMirrorPlanesOnAxis(call, cell, centre, centre_solid.distance, 0);
+  const AxisMirrorPlanesResult on_y = FindMirrorPlanesOnAxis(call, cell, centre, centre_solid.distance, 1);
+  const AxisMirrorPlanesResult on_z = FindMirrorPlanesOnAxis(call, cell, centre, centre_solid.distance, 2);
+  if (on_x.error != PressureError::kNone) {
+    result.error = on_x.error;
+    return result;
+  }
+  if (on_y.error != PressureError::kNone) {
+    result.error = on_y.error;
+    return result;
+  }
+  if (on_z.error != PressureError::kNone) {
+    result.error = on_z.error;
+    return result;
+  }
+  result.box = {.x = on_x.planes, .y = on_y.planes, .z = on_z.planes};
+  return result;
 }
 
 // The kind of a cell for the choice of curvature cells: liquid when its centre distance is below 0, else air.
@@ -714,8 +1071,10 @@ ReadCentreDistanceOfCell(const DistanceToSurfaceCall& call, grid::CellPlaceIndex
 }
 
 // Says whether any side of the active cell at `cell` touches the other kind of cell across any part of the side. For a
-// liquid cell (`cell_kind`), the other kind is air (a cell with centre distance at or above 0) or the grid edge.
-// For an air cell, it is liquid (a cell with centre distance below 0) and the grid edge does not count. For this
+// liquid cell (`cell_kind`), the other kind is air (a cell with centre distance at or above 0) or an open grid edge: a
+// grid edge face piece with open area above 0, the sky or the frontier of a sparse grid; a closed one is a wall, as a
+// solid face is, and does not count. For an air cell, it is liquid (a cell with centre distance below 0) and the grid
+// edge does not count. For this
 // header's own functions.
 //
 // Method: each face piece of the cell (grid::FindFacePieces) has the cell on one side; the cell on the other side is
@@ -733,7 +1092,15 @@ ComputeTouchesOtherKind(const DistanceToSurfaceCall& call, grid::CellPlaceIndex 
     const grid::CellPlaceIndex high_cell = grid::FindCellHigh(call.tables, face);
     const grid::CellPlaceIndex other_cell = low_cell.value == cell.value ? high_cell : low_cell;
     if (other_cell.value == grid::kNoIndex) {
-      if (is_cell_liquid) {
+      if (!is_cell_liquid) {
+        continue;
+      }
+      // A liquid cell at an open grid edge touches the sky or the frontier; at a closed edge it touches a wall.
+      const ClosedFacePieceResult edge = ComputeIsClosedFacePiece(call.tables, face, call.corner_distance_to_solid);
+      if (edge.error != PressureError::kNone) {
+        return {.error = edge.error};
+      }
+      if (!edge.is_closed) {
         return {.is_curvature_cell = true};
       }
       continue;
@@ -833,8 +1200,8 @@ ComputeIsNearSurface(const DistanceToSurfaceCall& call, grid::CellPlaceIndex cel
 // call.centre_distance (pass 2 has filled the range).
 //
 // Method: a place that is not an active cell is not one. kNone: no cell. kNearSurface: ComputeIsNearSurface.
-//   kLiquidBesideAir: a liquid cell (centre distance below 0) with a side that touches air or the grid edge, and an air
-//   cell (centre distance at or above 0) with a side that touches liquid. The air cells take the curvature at the
+//   kLiquidBesideAir: a liquid cell (centre distance below 0) with a side that touches air or an open grid edge, and an
+//   air cell (centre distance at or above 0) with a side that touches liquid. The air cells take the curvature at the
 //   crossing of each connection from the air side (the surface tension jump of the pressure step), so both ends of a
 //   liquid-to-air piece have points.
 // Requires: cell_place is in the range of the call.
@@ -881,7 +1248,11 @@ ComputeCurvatureValueAt(const DistanceToSurfaceCall& call, std::uint64_t cell_pl
   if (!math::IsFinite(position)) {
     return {.error = PressureError::kNotFinite};
   }
-  return ComputeSmoothedDistanceAt(call, position, kSmoothingRadiusInWidths * cell_width);
+  const MirrorBoxResult mirror = FindMirrorBox(call, cell);
+  if (mirror.error != PressureError::kNone) {
+    return {.error = mirror.error};
+  }
+  return ComputeSmoothedDistanceAt(call, position, kSmoothingRadiusInWidths * cell_width, mirror.box);
 }
 
 // The failure key of detail `detail` of place `place` in pass `pass`: ToPressureFailureKey with 19 details per place

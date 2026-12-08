@@ -25,12 +25,12 @@
 //
 // Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container, CUDA 13.4.1) gave the GPU functions of
 //   pressure/liquid_surface_gpu.cu these stack frames, in bytes for each thread. sm_86 and sm_89 alike: ClipCells
-//   1,920; ClipFacePieces 1,968; CellEighths 2,960; FacePieceCentres 592; Curvature 216; the failure writers of passes
-//   1 to 5 (WriteFailureOfPass) 1,920, 1,968, 2,960, 592 and 216; the two reduction checks and ResetGpuState 0. sm_120:
-//   ClipCells 448; ClipFacePieces 832; CellEighths 1,232; FacePieceCentres 464; Curvature 224; the writers 448, 704,
-//   976, 464 and 224; the others 0. No function spills on sm_86 and sm_89. On sm_120 two functions spill, at 255
-//   registers: CellEighths (1,452 bytes of spill stores, 1,164 of spill loads) and the writer of pass 3 (1,508 and
-//   1,168).
+//   1,920; ClipFacePieces 1,984; CellEighths 2,960; FacePieceCentres 592; Curvature 488; the failure writers of passes
+//   1 to 5 (WriteFailureOfPass) 1,920, 1,984, 2,960, 592 and 488; the two reduction checks and ResetGpuState 0. sm_120:
+//   ClipCells 448; ClipFacePieces 848; CellEighths 1,232; FacePieceCentres 464; Curvature 360; the writers 448, 704,
+//   976, 464 and 360; the others 0. No function spills on sm_86 and sm_89. On sm_120 three functions spill:
+//   ClipFacePieces (12 bytes of spill stores, 12 of spill loads), and, at 255 registers, CellEighths (1,452 and 1,164)
+//   and the writer of pass 3 (1,508 and 1,168).
 //   kLiquidSurfaceStackBytes is the largest, 2,960 bytes per thread, above the driver's default stack of 1,024
 //   bytes. The functions have no recursion and no indirect call. The raised stack is reserved for every thread that
 //   can be resident at once, so it is memory of the GPU that no buffer of the module holds: 2,960 bytes x 1,536

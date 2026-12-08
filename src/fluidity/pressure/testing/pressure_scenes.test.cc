@@ -345,6 +345,7 @@ CellGeometry BuildCellGeometryWithPadding(unsigned char fill) {
   value.surface_curvature = 2.0;
   value.content = CellContent::kAir;
   value.has_surface_curvature = true;
+  value.smoothed_centre_shift = 0.25;
   return value;
 }
 
@@ -364,7 +365,7 @@ TEST(ToFieldWords, PaddingDiffers_FieldsEqual) {
   const CellGeometry full_padding = BuildCellGeometryWithPadding(0xFF);
   ASSERT_NE(ToBytes(zero_padding), ToBytes(full_padding));
   EXPECT_EQ(ToFieldWords(zero_padding), ToFieldWords(full_padding));
-  EXPECT_EQ(ToFieldWords(zero_padding).size(), 7U);
+  EXPECT_EQ(ToFieldWords(zero_padding).size(), 8U);
 
   const FacePieceGeometry zero_piece = BuildFacePieceGeometryWithPadding(0x00);
   const FacePieceGeometry full_piece = BuildFacePieceGeometryWithPadding(0xFF);
@@ -384,6 +385,9 @@ TEST(ToFieldWords, OneFieldDiffers_WordsDiffer) {
   second = first;
   second.has_surface_curvature = !first.has_surface_curvature;
   EXPECT_NE(ToFieldWords(first), ToFieldWords(second));
+  second = first;
+  second.smoothed_centre_shift = first.smoothed_centre_shift + 1e-9;
+  EXPECT_NE(ToFieldWords(first), ToFieldWords(second)) << "only the smoothed centre shift differs";
 }
 
 TEST(ToFieldWords, EquationTypes_GiveTheirWordCount) {

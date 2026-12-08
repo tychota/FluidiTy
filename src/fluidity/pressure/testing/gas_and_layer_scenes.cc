@@ -282,6 +282,7 @@ std::unique_ptr<EquationScene> BuildTwoLiquidParticleScene(
         .material_index = material_index,
         .particle_radius_in_cell_widths = 0.5,
         .surface_tension_max = kBoundarySurfaceTension,
+        .solids = scene->solid.coverage(),
     };
     return ComputeDistanceToSurface(inputs, *scene->held.buffers);
   };
@@ -383,14 +384,16 @@ std::unique_ptr<EquationScene> BuildLayeredTwoSizeLevelScene() {
 
 // The layers that the liquid of the particles of the scenes below fills: the boundary at kParticleSplitHeight, where
 // the water's particles end and the oil's begin, with low_share 0.5 (the two cell centres 0.025 m below and above it
-// are equally far from it), and the top surface at kLayeredTopHeight, the top face of the highest cell of particles.
-// These are the surfaces of the continuous liquid that the particles stand for; the distance read from the particles
-// puts the free surface of the box's walls-bounded columns elsewhere (docs/known-open-physics.md, "A free surface read
-// from the particle field beside a wall").
-Layers BuildParticleLayers() {
+// are equally far from it), and the top surface at the height where the smoothed distance of the field crosses 0 above
+// the centre of the highest cell of particles: that centre, kLayeredTopHeight - w / 2, plus `top_share` widths, the
+// share of the connection between that cell and the air cell above it. top_share 0.5 puts the top surface at the face
+// of the highest cell, kLayeredTopHeight, the surface of the continuous liquid the particles stand for. A free surface
+// that is flat to the walls reads the same share in every column (the mirror of the smoothing across closed walls), and
+// the pressure of the box at rest is the hydrostatic pressure under that height.
+Layers BuildParticleLayers(double top_cell_width, double top_share) {
   return {
       .boundary_height = kParticleSplitHeight,
-      .top_height = kLayeredTopHeight,
+      .top_height = (kLayeredTopHeight - (0.5 * top_cell_width)) + (top_share * top_cell_width),
       .low_share = 0.5,
   };
 }

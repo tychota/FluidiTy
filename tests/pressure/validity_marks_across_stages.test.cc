@@ -656,6 +656,7 @@ TEST(ValidityMarksAcrossStages, FailedLiquidFieldDistance_OldSnapshotIsWrongStag
       .material_index = kAllLiquidMaterials,
       .particle_radius_in_cell_widths = kHugeRadiusInWidths,
       .surface_tension_max = 0.0,
+      .solids = SolidCoverage{.distance_to_solid = nullptr, .solid_normal_velocity = nullptr},
   };
 
   // The radius times the width overflows, so the call fails after its first write and the geometry mark is 0.

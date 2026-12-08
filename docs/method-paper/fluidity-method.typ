@@ -4365,6 +4365,36 @@ widths and 3.5 % at 16 widths for the cells 3 widths or more inside the surface,
 and its worst cell, at the surface, is off by 34 % and 50 %: the roughness of particles half a cell apart is a floor
 that a smoother particle surface, not a better distance, would lower.
 
+*Beside a wall.* The particles end at the walls of a box, so the ball of $s = 4 h$ around a point within $s$ of a wall
+holds no liquid beyond it, and the weighted centre of what is left lies on the wrong side: the flat free surface of
+oil over water in a box read its height from 0.06 to 0.46 of a cell in the columns from the corner to the middle, and
+the curvature at the wall column was $0.73 \/ h$, $1.08 \/ h$ in the corner. The smoothing therefore mirrors the
+liquid across the closed walls. For each curvature record, the code searches from the record's cell along each of the
+three axes, up to 4.5 widths each way, for a *wall*: a face piece that a solid closes whole (open area 0 by the rule
+of @sec-liquid-surface, on the grid edge or inside the grid), or the zero of the solid distance between two probes,
+which are the cell's centre and the faces of the cells the line crosses (linear, so exact for a plane off the grid
+planes). An open grid edge, the sky or the frontier of a sparse grid, is not a wall: a drop with an open edge two
+widths away would see a phantom drop four widths away, and the interior pressure error of a drop of 8 widths would go
+up from 1.30 % to 2.11 %. The planes found, at most two on an axis, make the *mirror box* of the record, and all 19
+values of the record read it, so their second differences stay one field. A point past a plane is first folded back
+into the box (a triangle wave when both planes are present), so the field is even across the wall. Then the sums run
+over the liquid of the box and its mirror images: a cell whose liquid centroid is outside the box is left out (its
+liquid is another fluid's), and every other cell adds its liquid once for each image of its centroid across the planes
+(per axis, the centroid $m$ and $2 P - m$ for one plane $P$; $m + 2 k L$ and $2 "low" - m + 2 k L$ for two planes a
+width $L$ apart) that lies within $s$ of the folded point. For a point $bold(x)$ in the box, $|bold(x) - g(bold(m))|
+>= |bold(x) - bold(m)|$ for every image $g$, so an image within $s$ comes from a cell within $s$: the walk reads no
+new cell, and its pruning of blocks stays exact. A record with no plane takes the same sums in the same order as
+before, bit for bit. A flat surface of lattice liquid then stays flat to the wall, to round-off: every column of the
+box reads the same top share, 0.456628 (spread $1.4 dot 10^(-14)$) on one size level and 0.454890 on two, the
+curvature at the wall, one in, two in and in the corner is below $4 dot 10^(-14) \/ h$, and the box at rest keeps the
+hydrostatic pressure to $7 dot 10^(-12)$ Pa and the velocity to $10^(-15)$ m\/s, where it was off by 170 Pa and 2.8
+cm\/s. The mirror is exact for a free surface perpendicular to a wall that is an axis plane; it imposes a contact
+angle of 90 degrees, and a tilted surface that meets a wall reads a curvature of $-0.05 \/ h$ at slope 0.1 and $-0.13
+\/ h$ at slope 0.25 in the wall column; a slanted or curved solid is read as the planes where the axes cross it; a
+layer shallower than two widths reads $+0.18 h$ at one width (docs/known-open-physics.md). A liquid cell at a closed
+grid edge is no surface cell, neither in the choice of the curvature cells nor in @proc-find-liquid-surface: it
+touches a wall, not air, and the mirror gives it a full ball whose direction is round-off.
+
 *Two liquids that do not mix.* For each liquid material that touches another, the same distance is computed from that
 material's particles only, in a field of its own. Between two materials $a < b$ the distance to their boundary is
 $(d_a - d_b) \/ 2$, at corners and at centres: negative on the side of $a$. A face piece between two liquid cells

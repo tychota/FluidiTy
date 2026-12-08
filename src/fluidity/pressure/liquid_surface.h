@@ -38,7 +38,8 @@
 //   all-liquids field   the distances computed from the particles of every counted liquid material together
 //   one-material field  the distances computed from the particles of one liquid material only, in its own buffers
 //   curvature cell      a cell that gets the distances at its curvature points (pressure/distance_to_surface_steps.h)
-//   surface cell        a kLiquid cell with a side that touches air or the grid edge, across any part of the side
+//   surface cell        a kLiquid cell with a side that touches air or an open grid edge, across any part of the side
+//   closed grid edge    a grid edge face piece whose open area is 0 (a solid closes it): a wall, not air
 // Owns:    kAllLiquidMaterials, SurfaceDistances, SurfaceDistanceInputs, ComputeDistanceToSurface,
 //          CheckCallIsOnOneProcessor, SolidCoverage, LiquidSurfaceInputs, FindLiquidSurface
 // Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), RunOn (base/run_on.h), StaggeredGrid,
@@ -106,6 +107,13 @@ struct SurfaceDistances {
   bool has_curvature_points = false;
 };
 
+// What the solids module gives the pressure stages for one try. The only source of solid geometry.
+struct SolidCoverage {
+  // Over every active cell, also where there is no liquid (gas reads it).
+  const grid::CornerValues<double>* distance_to_solid = nullptr;  // m, positive outside every solid.
+  const grid::FaceValues<double>* solid_normal_velocity = nullptr;  // m/s along +axis, mean over the blocked part.
+};
+
 // What ComputeDistanceToSurface reads. The arrays of buffers are written, so none of them is an input.
 struct SurfaceDistanceInputs {
   const grid::StaggeredGrid* grid = nullptr;
@@ -128,6 +136,11 @@ struct SurfaceDistanceInputs {
   double particle_radius_in_cell_widths = 0.5;
   // N/m, the largest surface tension over the ingredients, finite and not negative. 0 skips around_surface_cells.
   double surface_tension_max = 0;
+  // The solids of the try, bound to the grid's version. Only distance_to_solid is read, and only when
+  // surface_tension_max is above 0: the smoothed distance of a curvature record is mirrored across the closed walls (a
+  // face piece closed by a solid, or the zero of the solid distance) and the choice of curvature cells does not count a
+  // closed grid edge. Required then (kBadInput when null); ignored at surface_tension_max 0.
+  SolidCoverage solids;
 };
 
 // Computes the distance to the liquid surface at every corner place and cell centre, and the distances at the curvature
@@ -180,13 +193,17 @@ struct SurfaceDistanceInputs {
 //                           material index that is not counted, which includes any material index with an all-zero
 //                           mask; more counted materials than one-material buffers (max_boundary_materials), for a
 //                           material index; a range outside the grid or empty on a grid with blocks; a radius that is
-//                           not finite and above 0; a surface tension that is not finite or is negative; a read
+//                           not finite and above 0; a surface tension that is not finite or is negative; a surface
+//                           tension above 0 with no solid distance (solids.distance_to_solid null); a read
 //                           particle whose size level is not below grid::kMaxSizeLevels
-//        kWrongGridVersion  the grid has more blocks than the buffers were built for
+//        kWrongGridVersion  the grid has more blocks than the buffers were built for, or the solid distance of a call
+//                           with surface tension is bound to another grid version or block count
 //        kParticlesNotGrouped  a particle moved since the grouping, or the grouping is not of this grid (CheckGrouping)
 //        kNotFinite         a distance or a position is not finite; cell_index is the cell place of a pass 2 or pass 3
 //                           failure, and magnitude is the corner place of a pass 1 failure
-//        kRunOnCallFailed   the grid, the buffers and a read material's arrays are not on one processor, that
+//        kRunOnCallFailed   the grid, the buffers, a read material's arrays and, with surface tension, the solid
+//        distance
+//                           are not on one processor, that
 //                           processor cannot run (CheckCallIsOnOneProcessor), or a GPU call failed
 //        kOutOfMemory       the GPU could not provide the call's own memory (magnitude: the bytes asked)
 //        kInternalFault     an item of a block the grid does not have, which no call gives (magnitude as for
@@ -211,13 +228,6 @@ ComputeDistanceToSurface(const SurfaceDistanceInputs& inputs, PressureBuffers& b
 //                          GPU, or in a build without GPU code)
 std::expected<void, PressureFailure>
 CheckCallIsOnOneProcessor(RunOn grid_run_on, RunOn buffers_run_on, RunOn particle_arrays_run_on);
-
-// What the solids module gives the pressure stages for one try. The only source of solid geometry.
-struct SolidCoverage {
-  // Over every active cell, also where there is no liquid (gas reads it).
-  const grid::CornerValues<double>* distance_to_solid = nullptr;  // m, positive outside every solid.
-  const grid::FaceValues<double>* solid_normal_velocity = nullptr;  // m/s along +axis, mean over the blocked part.
-};
 
 // What FindLiquidSurface reads.
 struct LiquidSurfaceInputs {

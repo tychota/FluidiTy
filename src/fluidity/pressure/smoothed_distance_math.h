@@ -20,14 +20,18 @@
 //   is 0 to within the 60 bisection steps.
 //
 // Owns:    kSmoothingRadiusInWidths, CellLiquidMoments, ComputeFlatLiquidCentreOffset, ComputeScaledDepthOfFlatLiquid,
-//          ComputeSmoothingWeight, ComputeSmoothedDistanceFromSums
-// Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), Vec3, math::Length (base/vec3.h)
+//          ComputeSmoothingWeight, ComputeSmoothedDistanceFromSums, AxisMirrorPlanes, MirrorBox, ComputeHasMirrorPlane,
+//          ComputeFoldedCoordinate, ComputeFoldedPoint, ComputeIsInsideMirrorBox, kMaxMirrorPeriods,
+//          ApplyAxisMirrorImages
+// Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), Vec3, math::Length (base/vec3.h), math::Floor, math::Min
+//          (base/scalar_math.h)
 // Used by: the steps of the distance to the liquid surface (pressure/distance_to_surface_steps.h)
 // Read:    docs/method-paper/fluidity-method.typ <sec-liquid-surface>
 
 #pragma once
 
 #include "fluidity/base/cpu_and_gpu.h"
+#include "fluidity/base/scalar_math.h"
 #include "fluidity/base/vec3.h"
 
 namespace fluidity::pressure {
@@ -124,6 +128,124 @@ FLUIDITY_CPU_AND_GPU inline double ComputeSmoothedDistanceFromSums(
   const double centre_offset = math::Length(point - weighted_centre);
   const double scaled_depth = ComputeScaledDepthOfFlatLiquid(centre_offset / smoothing_radius);
   return -scaled_depth * smoothing_radius;
+}
+
+// The walls that bound the smoothing of one record on one axis: a low plane and a high plane, each present or absent.
+// The planes are world coordinates in m. Meaningful: `low` when has_low, `high` when has_high; with both, low < high.
+struct AxisMirrorPlanes {
+  bool has_low = false;
+  bool has_high = false;
+  double low = 0;  // m.
+  double high = 0;  // m.
+};
+
+// The mirror box of one record: the walls found along the three axes through the record's cell. Every one of the
+// record's 19 values reads the liquid of this box and its mirror images, so their second differences stay consistent.
+struct MirrorBox {
+  AxisMirrorPlanes x;
+  AxisMirrorPlanes y;
+  AxisMirrorPlanes z;
+};
+
+// Says whether any axis of `box` has a plane. A box with none leaves every sum of the smoothing as it was before the
+// mirror: the identity image only.
+FLUIDITY_CPU_AND_GPU constexpr bool ComputeHasMirrorPlane(const MirrorBox& box) noexcept {
+  return box.x.has_low || box.x.has_high || box.y.has_low || box.y.has_high || box.z.has_low || box.z.has_high;
+}
+
+// Folds one coordinate (m) back into the planes of one axis: a coordinate inside them is returned as it is, bit for
+// bit; past one plane it is reflected across it; with both planes it is the triangle wave of period 2 (high - low), so
+// a point far outside reads the point it is the mirror image of. Example: planes 0 and 1, coordinate -0.25 gives 0.25,
+// 1.25 gives 0.75, 2.25 gives 0.25.
+FLUIDITY_CPU_AND_GPU inline double ComputeFoldedCoordinate(double coordinate, const AxisMirrorPlanes& planes) noexcept {
+  const bool is_below_low = planes.has_low && coordinate < planes.low;
+  const bool is_above_high = planes.has_high && coordinate > planes.high;
+  if (!is_below_low && !is_above_high) {
+    return coordinate;
+  }
+  if (planes.has_low && planes.has_high) {
+    // One reflection puts a point at most one box width past a plane back in the box: that is the exact reflection, so
+    // a point past a wall and its mirror point are the same double. A point farther out takes the triangle wave.
+    if (is_below_low && (2.0 * planes.low) - coordinate <= planes.high) {
+      return (2.0 * planes.low) - coordinate;
+    }
+    if (is_above_high && (2.0 * planes.high) - coordinate >= planes.low) {
+      return (2.0 * planes.high) - coordinate;
+    }
+    const double box_width = planes.high - planes.low;
+    const double period = 2.0 * box_width;
+    const double offset = coordinate - planes.low;
+    const double wrapped_offset = offset - (period * math::Floor(offset / period));
+    return planes.low + (wrapped_offset <= box_width ? wrapped_offset : period - wrapped_offset);
+  }
+  if (is_below_low) {
+    return (2.0 * planes.low) - coordinate;
+  }
+  return (2.0 * planes.high) - coordinate;
+}
+
+// Folds `point` (m, world) into `box`, axis by axis (ComputeFoldedCoordinate). A point inside the box is returned bit
+// for bit.
+FLUIDITY_CPU_AND_GPU inline Vec3 ComputeFoldedPoint(Vec3 point, const MirrorBox& box) noexcept {
+  return {
+      .x = ComputeFoldedCoordinate(point.x, box.x),
+      .y = ComputeFoldedCoordinate(point.y, box.y),
+      .z = ComputeFoldedCoordinate(point.z, box.z),
+  };
+}
+
+// Says whether `coordinate` (m) lies in the planes of one axis, the planes included.
+FLUIDITY_CPU_AND_GPU constexpr bool
+ComputeIsInsideAxisPlanes(double coordinate, const AxisMirrorPlanes& planes) noexcept {
+  const bool is_below_low = planes.has_low && coordinate < planes.low;
+  const bool is_above_high = planes.has_high && coordinate > planes.high;
+  return !is_below_low && !is_above_high;
+}
+
+// Says whether `position` (m, world) lies in `box`, the planes included.
+FLUIDITY_CPU_AND_GPU constexpr bool ComputeIsInsideMirrorBox(Vec3 position, const MirrorBox& box) noexcept {
+  return ComputeIsInsideAxisPlanes(position.x, box.x) && ComputeIsInsideAxisPlanes(position.y, box.y)
+      && ComputeIsInsideAxisPlanes(position.z, box.z);
+}
+
+// The most periods on each side of the box that the images of an axis with two planes are taken over. A box one cell
+// width wide, with the radius of 4 widths, needs 4; a box narrower than a 29th of the radius needs more than this, and
+// reads only the 16 nearest periods (docs/known-open-physics.md).
+inline constexpr int kMaxMirrorPeriods = 16;
+
+// Calls apply_image(image) with each mirror image (m) of the coordinate `centroid_coordinate` across the planes of one
+// axis, in a fixed order, so the sums are the same bits on both processors and in any thread order:
+//   no plane: the coordinate itself, once;
+//   one plane P: the coordinate, then 2 P - coordinate;
+//   both planes, width L = high - low: for each integer k from -n to n, ascending, the coordinate + 2 k L, then
+//   2 low - coordinate + 2 k L; n = ceil((L + radius) / (2 L)) + 1, at most kMaxMirrorPeriods. That reaches every image
+//   within `smoothing_radius` (m) of a point inside the box.
+// The caller keeps only the images within the radius of the point. Requires: finite arguments; low < high with both.
+template <typename ApplyImage>
+FLUIDITY_CPU_AND_GPU inline void ApplyAxisMirrorImages(
+    double centroid_coordinate,
+    const AxisMirrorPlanes& planes,
+    double smoothing_radius,
+    ApplyImage apply_image
+) noexcept {
+  if (planes.has_low && planes.has_high) {
+    const double box_width = planes.high - planes.low;
+    const double period = 2.0 * box_width;
+    const double needed_periods = math::Floor((box_width + smoothing_radius) / period) + 2.0;
+    const int period_count = static_cast<int>(math::Min(needed_periods, static_cast<double>(kMaxMirrorPeriods)));
+    for (int period_number = -period_count; period_number <= period_count; ++period_number) {
+      const double shift = static_cast<double>(period_number) * period;
+      apply_image(centroid_coordinate + shift);
+      apply_image(((2.0 * planes.low) - centroid_coordinate) + shift);
+    }
+    return;
+  }
+  apply_image(centroid_coordinate);
+  if (planes.has_low) {
+    apply_image((2.0 * planes.low) - centroid_coordinate);
+  } else if (planes.has_high) {
+    apply_image((2.0 * planes.high) - centroid_coordinate);
+  }
 }
 
 }  // namespace fluidity::pressure

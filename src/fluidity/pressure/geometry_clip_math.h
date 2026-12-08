@@ -414,6 +414,8 @@ struct ShareCentreDistances {
 // clang-tidy: four distances in m; the names say which is which.
 FLUIDITY_CPU_AND_GPU inline ShareCentreDistances
 ComputeShareCentreDistances(double liquid_present, double liquid_shift, double other_present, double other_shift) {
+  // The smoothed centre is rebuilt as present + shift, which can differ from the record's value by one rounding step,
+  // and a shift of exactly 0 is read as "no smoothed centre".
   const double smoothed_liquid = liquid_present + liquid_shift;
   const double smoothed_other = other_present + other_shift;
   const bool has_both_smoothed = liquid_shift != 0.0 && other_shift != 0.0;

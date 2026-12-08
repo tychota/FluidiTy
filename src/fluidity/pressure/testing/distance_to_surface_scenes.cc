@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "fluidity/base/buffer.h"
+#include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
@@ -18,6 +19,7 @@
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/particles/particle_fields.h"
@@ -239,6 +241,19 @@ std::vector<DistanceCase> BuildDistanceCases() {
   );
   split_beside_particles.liquid_cells_at_least = 4;
   cases.push_back(std::move(split_beside_particles));
+  // The walls of an open-top box on the sides and the floor, 4 layers of liquid: the records are mirrored across the
+  // walls (a box of 8 cells has the walls of both sides of each axis within reach), and a liquid cell at a closed edge
+  // is no curvature cell.
+  DistanceCase closed_box = BuildSmallCase(
+      "BoxAllLiquidsInClosedBoxWithTension",
+      DistanceGridKind::kBox,
+      0.2,
+      {1, 1},
+      kAllLiquidMaterials,
+      kWaterSurfaceTension
+  );
+  closed_box.has_closed_box = true;
+  cases.push_back(std::move(closed_box));
   // Particles moved by up to 0.2 widths per axis: some points inside the liquid read air from the plain distance and
   // are closed by ComputeClosedDistanceAtPoint. The box is large enough that the seed gives several such points.
   DistanceCase jittered_box = BuildSmallCase(
@@ -287,6 +302,58 @@ std::vector<DistanceCase> BuildDropDistanceCases() {
   return cases;
 }
 
+// For this file only: the solid of the scene on the CPU, and its corner distances on the GPU for a GPU scene.
+std::expected<void, PressureFailure> BuildSceneSolid(DistanceScene& scene) {
+  const DistanceCase& distance_case = scene.distance_case;
+  const grid::GridTables tables = scene.grid_on_cpu->tables(RunOn::kCpu);
+  contact::DomainBox box = {};
+  box.low_corner = tables.frame.origin;
+  box.high_corner = {
+      .x =
+          tables.frame.origin.x + (static_cast<double>(distance_case.box_cell_counts.x) * distance_case.box_cell_width),
+      .y =
+          tables.frame.origin.y + (static_cast<double>(distance_case.box_cell_counts.y) * distance_case.box_cell_width),
+      .z =
+          tables.frame.origin.z + (static_cast<double>(distance_case.box_cell_counts.z) * distance_case.box_cell_width),
+  };
+  const bool has_box = distance_case.has_closed_box && distance_case.grid_kind == DistanceGridKind::kBox;
+  std::expected<SolidArrays, grid::GridFailure> solid = BuildSolidFromFunction(
+      *scene.grid_on_cpu,
+      has_box ? DistanceToOpenTopBox : ComputeDistanceToAbsentSolid,
+      nullptr,
+      has_box ? static_cast<const void*>(&box) : nullptr
+  );
+  if (!solid.has_value()) {
+    return std::unexpected(ToPressureFailure(solid.error()));
+  }
+  scene.solid_on_cpu = std::move(*solid);
+  if (scene.run_on == RunOn::kCpu) {
+    return {};
+  }
+  const std::size_t corner_count = std::size_t{tables.block_count} * grid::kCornerPlacesPerBlock;
+  constexpr std::size_t kBytesOfPieceSlack = 8192;  // Bytes: the 256-byte rounding of the pieces of a memory.
+  const std::size_t byte_count = (corner_count * sizeof(double)) + kBytesOfPieceSlack;
+  std::expected<RunMemory, BufferError> memory = BuildRunMemory(RunOn::kGpu, byte_count);
+  if (!memory.has_value()) {
+    return std::unexpected(ToPressureFailure(memory.error(), byte_count));
+  }
+  scene.gpu_solid_memory = std::make_unique<RunMemory>(std::move(*memory));
+  std::expected<grid::CornerValues<double>, grid::GridFailure> on_gpu =
+      grid::BuildCornerValues<double>(*scene.grid, *scene.gpu_solid_memory);
+  if (!on_gpu.has_value()) {
+    return std::unexpected(ToPressureFailure(on_gpu.error()));
+  }
+  scene.gpu_solid_distances = std::move(*on_gpu);
+  const std::expected<void, grid::GridFailure> written = grid::WriteValues<double>(
+      std::span<const double>(scene.solid_on_cpu.stored->distance_to_solid.data(), corner_count),
+      &scene.gpu_solid_distances
+  );
+  if (!written.has_value()) {
+    return std::unexpected(ToPressureFailure(written.error()));
+  }
+  return {};
+}
+
 std::expected<std::unique_ptr<DistanceScene>, PressureFailure>
 BuildDistanceScene(RunOn run_on, const DistanceCase& distance_case) {
   if (distance_case.material_is_counted.size() != kMaterialCount) {
@@ -297,6 +364,9 @@ BuildDistanceScene(RunOn run_on, const DistanceCase& distance_case) {
   scene->run_on = run_on;
   if (const std::expected<void, PressureFailure> grids = BuildSceneGrids(*scene); !grids.has_value()) {
     return std::unexpected(grids.error());
+  }
+  if (const std::expected<void, PressureFailure> solid = BuildSceneSolid(*scene); !solid.has_value()) {
+    return std::unexpected(solid.error());
   }
   const std::vector<particles::MaterialParticlesSettings> materials = BuildLiquids();
   auto eighths = BuildCellEighthParticles(
@@ -322,6 +392,9 @@ BuildDistanceScene(RunOn run_on, const DistanceCase& distance_case) {
 }
 
 SurfaceDistanceInputs BuildDistanceInputs(const DistanceScene& scene) {
+  const SolidCoverage solids = scene.run_on == RunOn::kCpu
+      ? scene.solid_on_cpu.coverage()
+      : SolidCoverage{.distance_to_solid = &scene.gpu_solid_distances, .solid_normal_velocity = nullptr};
   return {
       .grid = scene.grid,
       .blocks = scene.grid->all_blocks(),
@@ -330,6 +403,7 @@ SurfaceDistanceInputs BuildDistanceInputs(const DistanceScene& scene) {
       .material_index = scene.distance_case.material_index,
       .particle_radius_in_cell_widths = scene.distance_case.particle_radius_in_cell_widths,
       .surface_tension_max = scene.distance_case.surface_tension_max,
+      .solids = solids,
   };
 }
 
@@ -410,6 +484,11 @@ std::expected<std::unique_ptr<ReplayCall>, PressureFailure> BuildReplayCall(cons
   replay->centre_distance.assign(std::size_t{tables.block_count} * grid::kCellPlacesPerBlock, 0.0);
   replay->cell_liquid_moments.resize(std::size_t{tables.block_count} * grid::kCellPlacesPerBlock);
   replay->records.resize(std::size_t{tables.block_count} * grid::kCellPlacesPerBlock);
+  const std::size_t corner_count = std::size_t{tables.block_count} * grid::kCornerPlacesPerBlock;
+  replay->corner_distance_to_solid.resize(corner_count);
+  for (std::size_t place = 0; place < corner_count; ++place) {
+    replay->corner_distance_to_solid[place] = scene.solid_on_cpu.stored->distance_to_solid.data()[place];
+  }
   replay->call = {
       .tables = tables,
       .blocks = scene.grid->all_blocks(),
@@ -423,6 +502,7 @@ std::expected<std::unique_ptr<ReplayCall>, PressureFailure> BuildReplayCall(cons
       .corner_distance = replay->corner_distance.data(),
       .centre_distance = replay->centre_distance.data(),
       .cell_liquid_moments = replay->cell_liquid_moments.data(),
+      .corner_distance_to_solid = replay->corner_distance_to_solid.data(),
   };
   return replay;
 }

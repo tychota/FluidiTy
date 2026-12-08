@@ -88,7 +88,12 @@ struct Scene {
   std::unique_ptr<particles::TestParticles> owner;
   particles::ParticlesTry particles_try;
   PressureBuffersHeld held;
+  SolidArrays solid;  // No solid: every corner distance is 1 m, so every face is open and no wall is found.
 };
+
+double ComputeDistanceToNoSolid(Vec3 /*position*/, const void* /*context*/) {
+  return 1.0;
+}
 
 // How the particles of a scene stand in a cell.
 enum class Layout : std::uint8_t {
@@ -146,8 +151,9 @@ std::unique_ptr<Scene> BuildSceneFromParticles(
       test_grid.grid.max_cell_blocks()
   );
   auto held = BuildHeldPressureBuffers(sizes, RunOn::kCpu);
-  EXPECT_TRUE(built.has_value() && held.has_value());
-  if (!built.has_value() || !held.has_value()) {
+  auto solid = BuildSolidFromFunction(test_grid.grid, ComputeDistanceToNoSolid, nullptr, nullptr);
+  EXPECT_TRUE(built.has_value() && held.has_value() && solid.has_value());
+  if (!built.has_value() || !held.has_value() || !solid.has_value()) {
     return nullptr;
   }
   auto owner = std::make_unique<particles::TestParticles>(std::move(*built));
@@ -166,6 +172,7 @@ std::unique_ptr<Scene> BuildSceneFromParticles(
       .owner = std::move(owner),
       .particles_try = std::move(*particles_try),
       .held = std::move(*held),
+      .solid = std::move(*solid),
   });
 }
 
@@ -204,6 +211,7 @@ SurfaceDistanceInputs BuildInputs(const Scene& scene, std::span<const std::uint8
       .particles_try = &scene.particles_try,
       .material_is_counted = mask,
       .particle_radius_in_cell_widths = radius_in_widths,
+      .solids = scene.solid.coverage(),
   };
 }
 
@@ -315,6 +323,7 @@ TEST(ComputeDistanceToSurface, OneParticle_IsDistanceMinusRadius) {
       .particles_try = &scene->particles_try,
       .material_is_counted = mask,
       .particle_radius_in_cell_widths = kQuarterWidthRadius,
+      .solids = scene->solid.coverage(),
   };
 
   const auto distances = ComputeDistanceToSurface(inputs, *scene->held.buffers);
@@ -713,6 +722,7 @@ TEST(ComputeDistanceToSurface, RangeOfOneBlock_FillsEveryCornerAndTheCentresOfTh
       .particles_try = &scene->particles_try,
       .material_is_counted = mask,
       .particle_radius_in_cell_widths = kQuarterWidthRadius,
+      .solids = scene->solid.coverage(),
   };
 
   const auto distances = ComputeDistanceToSurface(inputs, *scene->held.buffers);
@@ -985,10 +995,6 @@ TEST(ComputeDistanceToSurface, CurvatureRecordsOfEachField_SurviveTheCallsOfTheO
   EXPECT_TRUE(CheckRecordsHeld(*second_material, second_material_records));
 }
 // NOLINTEND(readability-function-cognitive-complexity)
-
-double ComputeDistanceToNoSolid(Vec3 /*position*/, const void* /*context*/) {
-  return 1.0;
-}
 
 // The order the callers keep: all liquids, then each material, then FindLiquidSurface, then FindMaterialBoundaries.
 // A material call after FindLiquidSurface zeroes the geometry mark, so FindMaterialBoundaries fails. The particle

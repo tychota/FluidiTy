@@ -493,13 +493,35 @@ TEST(PressureScenesGasAndTwoLiquids, TwoLiquidsAtRest_TwoSizeLevels_PressureJump
   CheckTwoLiquidsAtRest(BuildLayeredTwoSizeLevelScene(), 0.1, kFormulaLayers);
 }
 
+// The liquid share of the pieces between the highest cell of liquid and the air above it, the same in every column of a
+// flat free surface (the mirror of the smoothing across the closed walls). Checks that there are `piece_count` of them
+// (the columns under the top), that every one has the share of the first to 1e-12, and returns that share.
+double ReadTopShare(const EquationScene& scene, std::size_t piece_count) {
+  const std::size_t face_place_count =
+      std::size_t{scene.test_grid.grid.counts().cell_blocks} * grid::kFacePlacesPerBlock;
+  std::vector<double> shares;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    const FacePieceGeometry& piece = scene.geometry.face_pieces->data()[place];
+    const grid::FacePlaceIndex face = {.value = static_cast<std::uint32_t>(place)};
+    const bool is_top_piece = piece.ends == FacePieceEnds::kLiquidToAir && grid::ToAxis(face) == Axis::kZ;
+    if (is_top_piece) {
+      shares.push_back(piece.liquid_share);
+    }
+  }
+  EXPECT_EQ(shares.size(), piece_count);
+  if (shares.empty()) {
+    return 0.0;
+  }
+  for (const double share : shares) {
+    EXPECT_NEAR(share, shares[0], 1e-12);
+  }
+  return shares[0];
+}
+
 // The two-liquid test on the public path of the stages, from particles, with the layers of the liquid the particles
 // fill (BuildParticleLayers): the boundary entries have low_share 0.5, the connections of the boundary the face density
 // of the two shares and the jump of a plane, which is sigma x its curvature: measured below 1e-15 1/m of curvature, so
-// below sigma x 1e-9 Pa here too. The pressure and the velocity after are not checked here: the particles end at the
-// walls of the box, so the smoothed distance of the columns beside a wall reads the free surface at another height in
-// each column (the liquid share of the top pieces runs from 0.06 at the corner to 0.46 in the middle, where the plane
-// gives one value); the known-open tests below check them.
+// below sigma x 1e-9 Pa here too. The pressure and the velocity after are checked by the at-rest tests below.
 TEST(PressureScenesGasAndTwoLiquids, TwoLiquidsFromParticles_OneSizeLevel_BoundaryShareIsHalf_JumpIsZero) {
   CheckTwoLiquids(BuildTwoLiquidParticleScene(BuildLayeredBoxGrid(RunOn::kCpu), 1), 0.05, BuildParticleLayers(), false);
 }
@@ -513,20 +535,32 @@ TEST(PressureScenesGasAndTwoLiquids, TwoLiquidsFromParticles_TwoSizeLevels_Bound
   );
 }
 
-// KNOWN OPEN (docs/known-open-physics.md, "A free surface read from the particle field beside a wall"): oil over water
-// at rest in the box of particles, the pressure of the layers and the velocity after of the formula fields' test. They
-// fail by 170 Pa at most on the one size level (110 Pa at the boundary: the free surface lies about 0.3 cells lower
-// than the top face of the liquid), and the liquids move at 2.8 cm/s.
-TEST(PressureScenesGasAndTwoLiquids, DISABLED_TwoLiquidsFromParticles_OneSizeLevel_AtRest_KnownOpen) {
-  CheckTwoLiquidsAtRest(BuildTwoLiquidParticleScene(BuildLayeredBoxGrid(RunOn::kCpu), 1), 0.05, BuildParticleLayers());
+// Oil over water at rest in the box of particles, the test of the formula fields on the public path: the pressure of
+// every cell and the velocity after, at the bounds of the formula fields (0.06 Pa and 1e-6 m/s on one size level, 0.12
+// Pa and 2e-6 m/s on two).
+//
+// The layers' top height is the field's flat height, not the top face of the highest cell: the smoothed distance of a
+// flat free surface crosses 0 not at the face but at the centre of the highest cell of liquid plus `share` widths (the
+// flat-surface error of design 55a: the liquid of the cells is a lattice, not a continuous liquid). That is a property
+// of the field, the same in every column once the smoothing is mirrored across the closed walls, so the test reads it
+// from the top pieces (every one has it to 1e-12) and checks it against the model's value (the model of the box of Task
+// 55b: 0.456628 on one size level, 0.454890 on two with the coarse top cells) to 1e-6. Against 0.6 m the pressure of
+// the layers would be off by 17 Pa on one size level, the flat error of the method (0.043 widths x 800 kg/m3 x g x w).
+// Model, one size level: 7.3e-12 Pa and 1.1e-15 m/s.
+TEST(PressureScenesGasAndTwoLiquids, TwoLiquidsFromParticles_OneSizeLevel_AtRest) {
+  std::unique_ptr<EquationScene> scene = BuildTwoLiquidParticleScene(BuildLayeredBoxGrid(RunOn::kCpu), 1);
+  ASSERT_NE(scene, nullptr);
+  const double top_share = ReadTopShare(*scene, 64);
+  EXPECT_NEAR(top_share, 0.456628, 1e-6);
+  CheckTwoLiquidsAtRest(std::move(scene), 0.05, BuildParticleLayers(0.05, top_share));
 }
 
-TEST(PressureScenesGasAndTwoLiquids, DISABLED_TwoLiquidsFromParticles_TwoSizeLevels_AtRest_KnownOpen) {
-  CheckTwoLiquidsAtRest(
-      BuildTwoLiquidParticleScene(BuildLayeredTwoSizeLevelGrid(RunOn::kCpu), 2),
-      0.1,
-      BuildParticleLayers()
-  );
+TEST(PressureScenesGasAndTwoLiquids, TwoLiquidsFromParticles_TwoSizeLevels_AtRest) {
+  std::unique_ptr<EquationScene> scene = BuildTwoLiquidParticleScene(BuildLayeredTwoSizeLevelGrid(RunOn::kCpu), 2);
+  ASSERT_NE(scene, nullptr);
+  const double top_share = ReadTopShare(*scene, 16);
+  EXPECT_NEAR(top_share, 0.454890, 1e-6);
+  CheckTwoLiquidsAtRest(std::move(scene), 0.1, BuildParticleLayers(0.1, top_share));
 }
 
 // ---- A cell content of gas beside a cell content of liquid ----

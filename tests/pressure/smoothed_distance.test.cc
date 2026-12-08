@@ -28,6 +28,8 @@
 
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
+#include "fluidity/grid/cell_corners.h"
+#include "fluidity/grid/find_cell_at.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/particles/particle_fields.h"
@@ -38,6 +40,7 @@
 #include "fluidity/pressure/smoothed_distance_math.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/testing/distance_to_surface_scenes.h"
+#include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
 namespace {
@@ -221,7 +224,8 @@ TEST(ComputeSmoothedDistance, FlatLiquid_IsTheDistanceWithTheFlatSurfaceError) {
         .y = kMiddle + (value.shift_y_in_widths * kCellWidth),
         .z = kSurfaceHeight + (value.height_in_widths * kCellWidth),
     };
-    const DistanceResult result = ComputeSmoothedDistanceAt(call, point, kSmoothingRadiusInWidths * kCellWidth);
+    const DistanceResult result =
+        ComputeSmoothedDistanceAt(call, point, kSmoothingRadiusInWidths * kCellWidth, MirrorBox{});
     ASSERT_EQ(result.error, PressureError::kNone);
     EXPECT_NEAR(result.distance, value.smoothed_distance, kValueTolerance) << value.height_in_widths;
     const double error_in_widths = (result.distance / kCellWidth) - value.height_in_widths;
@@ -237,7 +241,7 @@ TEST(ComputeSmoothedDistance, NoLiquidWithinRadius_IsPlusRadius) {
   // radius.
   const Vec3 point = {.x = 0.4, .y = 0.4, .z = 0.4 + (5.0 * kCellWidth)};
   const DistanceResult result =
-      ComputeSmoothedDistanceAt(built.replay->call, point, kSmoothingRadiusInWidths * kCellWidth);
+      ComputeSmoothedDistanceAt(built.replay->call, point, kSmoothingRadiusInWidths * kCellWidth, MirrorBox{});
   ASSERT_EQ(result.error, PressureError::kNone);
   EXPECT_EQ(result.distance, kSmoothingRadiusInWidths * kCellWidth);
 }
@@ -361,6 +365,361 @@ TEST(ComputeDistanceToSurface, ParticleNotFinite_FailsWithTheKeyOfTheMomentsPass
   ASSERT_FALSE(distances.has_value());
   EXPECT_EQ(distances.error().error, PressureError::kNotFinite);
   EXPECT_EQ(distances.error().cell_index.value, first_failing_place);
+}
+
+// ---- The smoothing beside the walls of a closed box (Task 55b): the mirror across a wall ----
+
+constexpr double kWallValueTolerance = 1e-12;  // m: a reflection across a grid plane maps the lattice onto itself.
+constexpr double kBoxSide = 0.8;  // m, the 16 cells of the flat liquid case.
+
+// The 19 distances of the record of the cell that holds `position`, in the order of a record: the centre, then the 18
+// curvature points, from ComputeCurvatureValueAt (which finds the mirror box of the cell itself).
+std::array<double, kCurvatureValueCount> ReadRecordValues(const DistanceToSurfaceCall& call, Vec3 position) {
+  std::array<double, kCurvatureValueCount> values{};
+  const grid::CellPlaceIndex cell = grid::FindCellAt(call.tables, position);
+  EXPECT_NE(cell.value, grid::kNoIndex);
+  if (cell.value == grid::kNoIndex) {
+    return values;
+  }
+  for (int value = 0; value < kCurvatureValueCount; ++value) {
+    const DistanceResult result = ComputeCurvatureValueAt(call, cell.value, value);
+    EXPECT_EQ(result.error, PressureError::kNone) << "value " << value;
+    values[static_cast<std::size_t>(value)] = result.distance;
+  }
+  return values;
+}
+
+// Writes the solid distance of the scene's call (m, at every corner place of the grid) from a function of the corner's
+// position, replacing the absent solid the scene was built with.
+template <typename SolidFunction>
+void WriteSolidDistance(MomentsScene& built, SolidFunction distance_to_solid) {
+  const grid::GridTables& tables = built.replay->call.tables;
+  for (std::size_t place = 0; place < built.replay->corner_distance_to_solid.size(); ++place) {
+    const Vec3 position = grid::ComputeCornerPosition(tables, {.value = static_cast<std::uint32_t>(place)});
+    built.replay->corner_distance_to_solid[place] = distance_to_solid(position);
+  }
+}
+
+// The flat liquid case in a box of `cell_counts` cells with a surface at `z_limit` m, with the walls of an open-top box
+// on the four sides and the floor as the solid (sheets on the grid edge, the top edge open).
+DistanceCase BuildFlatLiquidInClosedBox(const grid::CellCoord& cell_counts, double z_limit) {
+  DistanceCase distance_case = BuildFlatLiquidCase();
+  distance_case.name = "FlatLiquidInClosedBox";
+  distance_case.box_cell_counts = cell_counts;
+  distance_case.z_limit = z_limit;
+  distance_case.has_closed_box = true;
+  return distance_case;
+}
+
+// The largest |a - b| over the 19 values of two records, in m.
+double ComputeLargestRecordDifference(
+    const std::array<double, kCurvatureValueCount>& first,
+    const std::array<double, kCurvatureValueCount>& second
+) {
+  double largest = 0.0;
+  for (std::size_t value = 0; value < first.size(); ++value) {
+    largest = std::max(largest, std::abs(first[value] - second[value]));
+  }
+  return largest;
+}
+
+// The curvature of a record in 1/m, from its 19 values, at cell width kCellWidth.
+double ComputeCurvatureOfRecord(const std::array<double, kCurvatureValueCount>& values) {
+  double curvature = 0.0;
+  const PressureError error = ComputeSurfaceCurvature(values[0], values.data() + 1, kCellWidth, &curvature);
+  EXPECT_EQ(error, PressureError::kNone);
+  return curvature;
+}
+
+// The record of the top liquid cell of column (`column_x`, `column_y`) of cells of the box of 0.05 m cells whose
+// liquid surface is at `z_limit`, and the air cell above it.
+struct TopRecords {
+  std::array<double, kCurvatureValueCount> liquid;
+  std::array<double, kCurvatureValueCount> air;
+};
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: two column numbers and a height; the names say which is which.
+TopRecords ReadTopRecords(const DistanceToSurfaceCall& call, int column_x, int column_y, double z_limit) {
+  const double x = (static_cast<double>(column_x) + 0.5) * kCellWidth;
+  const double y = (static_cast<double>(column_y) + 0.5) * kCellWidth;
+  return {
+      .liquid = ReadRecordValues(call, {.x = x, .y = y, .z = z_limit - (0.5 * kCellWidth)}),
+      .air = ReadRecordValues(call, {.x = x, .y = y, .z = z_limit + (0.5 * kCellWidth)}),
+  };
+}
+
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// A flat surface of whole cells at a closed wall reads as it does 8 widths from every wall, to round-off: the
+// half-space of liquid under the surface beside each of the four side walls, in an edge (two walls) and at two columns
+// in, and its curvature is 0. Without the mirror the wall column reads the free surface 0.4 widths lower and a
+// curvature of 0.73 / w. The records are those of the liquid cell under the surface and of the air cell above it, 19
+// values each.
+TEST(ComputeSmoothedDistance, FlatLiquidBesideAClosedWall_ReadsAsFarFromIt) {
+  const MomentsScene built = BuildMomentsScene(BuildFlatLiquidInClosedBox({.x = 16, .y = 16, .z = 16}, 0.4));
+  ASSERT_NE(built.replay, nullptr);
+  const DistanceToSurfaceCall& call = built.replay->call;
+  const TopRecords reference = ReadTopRecords(call, 8, 8, 0.4);
+  const std::array<std::array<int, 2>, 7> columns = {{{0, 8}, {15, 8}, {8, 0}, {8, 15}, {0, 0}, {15, 15}, {2, 8}}};
+  for (const std::array<int, 2>& column : columns) {
+    const TopRecords at_wall = ReadTopRecords(call, column[0], column[1], 0.4);
+    EXPECT_LE(ComputeLargestRecordDifference(at_wall.liquid, reference.liquid), kWallValueTolerance)
+        << column[0] << ", " << column[1];
+    EXPECT_LE(ComputeLargestRecordDifference(at_wall.air, reference.air), kWallValueTolerance)
+        << column[0] << ", " << column[1];
+    EXPECT_LE(std::abs(ComputeCurvatureOfRecord(at_wall.liquid)), 1e-9 / kCellWidth);
+    EXPECT_LE(std::abs(ComputeCurvatureOfRecord(at_wall.air)), 1e-9 / kCellWidth);
+  }
+}
+
+// A layer 4 widths deep on a floor, in the corner of two walls: three walls, the floor 3.5 widths under the centre of
+// the top cell. It reads the infinite layer: the values of the record of the 8-deep layer far from every wall.
+TEST(ComputeSmoothedDistance, FlatLiquidInABoxCorner_ReadsTheInfiniteLayer) {
+  const MomentsScene reference_scene = BuildMomentsScene(BuildFlatLiquidInClosedBox({.x = 16, .y = 16, .z = 16}, 0.4));
+  ASSERT_NE(reference_scene.replay, nullptr);
+  const TopRecords reference = ReadTopRecords(reference_scene.replay->call, 8, 8, 0.4);
+  const MomentsScene corner_scene = BuildMomentsScene(BuildFlatLiquidInClosedBox({.x = 16, .y = 16, .z = 8}, 0.2));
+  ASSERT_NE(corner_scene.replay, nullptr);
+  const std::array<std::array<int, 2>, 3> columns = {{{0, 0}, {15, 0}, {15, 15}}};
+  for (const std::array<int, 2>& column : columns) {
+    const TopRecords in_corner = ReadTopRecords(corner_scene.replay->call, column[0], column[1], 0.2);
+    EXPECT_LE(ComputeLargestRecordDifference(in_corner.liquid, reference.liquid), kWallValueTolerance);
+    EXPECT_LE(ComputeLargestRecordDifference(in_corner.air, reference.air), kWallValueTolerance);
+    EXPECT_LE(std::abs(ComputeCurvatureOfRecord(in_corner.liquid)), 1e-9 / kCellWidth);
+  }
+}
+
+// A box 4 widths wide on x and y, with walls on both sides of each axis (the images of the liquid repeat at twice the
+// width): every column reads the infinite layer, to 1e-12 m.
+TEST(ComputeSmoothedDistance, NarrowBox_ReadsTheInfiniteLayer) {
+  const MomentsScene reference_scene = BuildMomentsScene(BuildFlatLiquidInClosedBox({.x = 16, .y = 16, .z = 16}, 0.4));
+  ASSERT_NE(reference_scene.replay, nullptr);
+  const TopRecords reference = ReadTopRecords(reference_scene.replay->call, 8, 8, 0.4);
+  const MomentsScene narrow_scene = BuildMomentsScene(BuildFlatLiquidInClosedBox({.x = 4, .y = 4, .z = 16}, 0.4));
+  ASSERT_NE(narrow_scene.replay, nullptr);
+  for (int column_x = 0; column_x < 4; ++column_x) {
+    for (int column_y = 0; column_y < 4; ++column_y) {
+      const TopRecords in_box = ReadTopRecords(narrow_scene.replay->call, column_x, column_y, 0.4);
+      EXPECT_LE(ComputeLargestRecordDifference(in_box.liquid, reference.liquid), kWallValueTolerance)
+          << column_x << ", " << column_y;
+      EXPECT_LE(ComputeLargestRecordDifference(in_box.air, reference.air), kWallValueTolerance)
+          << column_x << ", " << column_y;
+    }
+  }
+}
+
+// A point past a wall reads the value of its mirror point, to the bit: the field is even across the wall.
+TEST(ComputeSmoothedDistance, PointPastTheWall_ReadsItsMirrorPoint) {
+  const MomentsScene built = BuildMomentsScene(BuildFlatLiquidCase());
+  ASSERT_NE(built.replay, nullptr);
+  MirrorBox box;
+  box.x = {.has_low = true, .has_high = true, .low = 0.0, .high = kBoxSide};
+  box.y = {.has_low = true, .has_high = false, .low = 0.0, .high = 0.0};
+  constexpr double kRadius = kSmoothingRadiusInWidths * kCellWidth;
+  const Vec3 inside = {.x = 0.0125, .y = 0.0375, .z = 0.4125};
+  const Vec3 past_low_x = {.x = -0.0125, .y = 0.0375, .z = 0.4125};
+  const Vec3 past_low_y = {.x = 0.0125, .y = -0.0375, .z = 0.4125};
+  const Vec3 past_high_x = {.x = kBoxSide + 0.0125, .y = 0.0375, .z = 0.4125};
+  const Vec3 mirror_of_high_x = {.x = kBoxSide - 0.0125, .y = 0.0375, .z = 0.4125};
+  const DistanceToSurfaceCall& call = built.replay->call;
+  const DistanceResult at_inside = ComputeSmoothedDistanceAt(call, inside, kRadius, box);
+  ASSERT_EQ(at_inside.error, PressureError::kNone);
+  EXPECT_EQ(ComputeSmoothedDistanceAt(call, past_low_x, kRadius, box).distance, at_inside.distance);
+  EXPECT_EQ(ComputeSmoothedDistanceAt(call, past_low_y, kRadius, box).distance, at_inside.distance);
+  EXPECT_EQ(
+      ComputeSmoothedDistanceAt(call, past_high_x, kRadius, box).distance,
+      ComputeSmoothedDistanceAt(call, mirror_of_high_x, kRadius, box).distance
+  );
+}
+
+// An open grid edge, the sky or the frontier of a sparse grid, is not a wall: no plane is found at it and the values
+// are the smoothing without a mirror, to the bit; a closed edge gives the plane at the edge. The top edge of the box is
+// open whichever the walls are.
+TEST(FindMirrorBox, OpenGridEdge_IsNotMirrored_ClosedGridEdge_IsAPlane) {
+  const MomentsScene open_scene = BuildMomentsScene(BuildFlatLiquidCase());
+  ASSERT_NE(open_scene.replay, nullptr);
+  const grid::CellPlaceIndex open_cell =
+      grid::FindCellAt(open_scene.replay->call.tables, {.x = 0.025, .y = 0.425, .z = 0.375});
+  ASSERT_NE(open_cell.value, grid::kNoIndex);
+  const MirrorBoxResult open_box = FindMirrorBox(open_scene.replay->call, open_cell);
+  EXPECT_EQ(open_box.error, PressureError::kNone);
+  EXPECT_FALSE(ComputeHasMirrorPlane(open_box.box));
+  const std::array<double, kCurvatureValueCount> values =
+      ReadRecordValues(open_scene.replay->call, {.x = 0.025, .y = 0.425, .z = 0.375});
+  const grid::CellPlaceIndex cell = open_cell;
+  EXPECT_EQ(
+      values[0],
+      ComputeSmoothedDistanceAt(
+          open_scene.replay->call,
+          grid::ComputeCellCenter(open_scene.replay->call.tables, cell),
+          kSmoothingRadiusInWidths * kCellWidth,
+          MirrorBox{}
+      )
+          .distance
+  );
+
+  // A closed box under a surface 2 widths from the open top: the walls of the sides are planes at the edge, the floor
+  // and the open top are not within reach (the floor is 13.5 widths away, the top edge open).
+  const MomentsScene closed_scene = BuildMomentsScene(BuildFlatLiquidInClosedBox({.x = 16, .y = 16, .z = 16}, 0.7));
+  ASSERT_NE(closed_scene.replay, nullptr);
+  const grid::CellPlaceIndex wall_cell =
+      grid::FindCellAt(closed_scene.replay->call.tables, {.x = 0.025, .y = 0.425, .z = 0.675});
+  ASSERT_NE(wall_cell.value, grid::kNoIndex);
+  const MirrorBoxResult closed_box = FindMirrorBox(closed_scene.replay->call, wall_cell);
+  EXPECT_EQ(closed_box.error, PressureError::kNone);
+  EXPECT_TRUE(closed_box.box.x.has_low);
+  EXPECT_FALSE(closed_box.box.x.has_high);
+  EXPECT_NEAR(closed_box.box.x.low, 0.0, kWallValueTolerance);
+  EXPECT_FALSE(closed_box.box.y.has_low);
+  EXPECT_FALSE(closed_box.box.y.has_high);
+  EXPECT_FALSE(closed_box.box.z.has_low);
+  EXPECT_FALSE(closed_box.box.z.has_high) << "the top edge is open";
+}
+
+// A sheet on a grid plane at x = 0.4 m with liquid on both sides, 0.2 m deep on the low side and 0.4 m on the high
+// side: the values of a cell beside the sheet do not depend on the liquid beyond it, to the bit.
+TEST(ComputeSmoothedDistance, LiquidBeyondAThinWall_IsNotRead) {
+  MomentsScene built = BuildMomentsScene(BuildFlatLiquidCase());
+  ASSERT_NE(built.replay, nullptr);
+  WriteSolidDistance(built, [](Vec3 position) {
+    return std::abs(position.x - 0.4);
+  });
+  const Vec3 beside_sheet = {.x = 0.375, .y = 0.425, .z = 0.375};
+  const MirrorBoxResult found =
+      FindMirrorBox(built.replay->call, grid::FindCellAt(built.replay->call.tables, beside_sheet));
+  EXPECT_TRUE(found.box.x.has_high);
+  EXPECT_NEAR(found.box.x.high, 0.4, kWallValueTolerance);
+  const std::array<double, kCurvatureValueCount> with_liquid_beyond =
+      ReadRecordValues(built.replay->call, beside_sheet);
+  // The high side holds liquid only up to 0.2 m now: every cell beyond the sheet and above that loses its liquid.
+  const grid::GridTables& tables = built.replay->call.tables;
+  const std::uint64_t place_count = std::uint64_t{tables.block_count} * grid::kCellPlacesPerBlock;
+  for (std::uint64_t place = 0; place < place_count; ++place) {
+    const Vec3 centre = grid::ComputeCellCenter(tables, {.value = static_cast<std::uint32_t>(place)});
+    if (centre.x > 0.4 && centre.z > 0.2) {
+      built.replay->call.cell_liquid_moments[place] = {};
+    }
+  }
+  EXPECT_EQ(ReadRecordValues(built.replay->call, beside_sheet), with_liquid_beyond);
+}
+
+// A planar wall off the grid planes, at x = 0.38 m (0.6 widths past the face at 0.35 m... the plane is 0.1 m inside the
+// cell of column 7): the plane is the linear zero of the solid distance between the probes, to 1e-12 m, from a cell
+// whose own face is not the wall, and from the cell beside it.
+TEST(FindMirrorBox, WallOffTheGridPlanes_PlaneAtTheSolidZero) {
+  MomentsScene built = BuildMomentsScene(BuildFlatLiquidCase());
+  ASSERT_NE(built.replay, nullptr);
+  constexpr double kWallX = 0.38;  // m: inside the cell of column 7, [0.35, 0.4).
+  WriteSolidDistance(built, [](Vec3 position) {
+    return kWallX - position.x;
+  });
+  for (const int column : {7, 5}) {
+    const Vec3 centre = {.x = (static_cast<double>(column) + 0.5) * kCellWidth, .y = 0.425, .z = 0.375};
+    const MirrorBoxResult found =
+        FindMirrorBox(built.replay->call, grid::FindCellAt(built.replay->call.tables, centre));
+    EXPECT_EQ(found.error, PressureError::kNone) << column;
+    EXPECT_TRUE(found.box.x.has_high) << column;
+    EXPECT_NEAR(found.box.x.high, kWallX, kWallValueTolerance) << column;
+    EXPECT_FALSE(found.box.x.has_low) << column;
+  }
+}
+
+// The centre of a record's cell inside a solid (solid distance at or below 0): no planes, the record is read as before
+// the mirror.
+TEST(FindMirrorBox, RecordCentreInASolid_HasNoPlanes) {
+  MomentsScene built = BuildMomentsScene(BuildFlatLiquidInClosedBox({.x = 16, .y = 16, .z = 16}, 0.4));
+  ASSERT_NE(built.replay, nullptr);
+  WriteSolidDistance(built, [](Vec3 /*position*/) {
+    return -1.0;
+  });
+  const grid::CellPlaceIndex cell = grid::FindCellAt(built.replay->call.tables, {.x = 0.025, .y = 0.425, .z = 0.375});
+  const MirrorBoxResult found = FindMirrorBox(built.replay->call, cell);
+  EXPECT_EQ(found.error, PressureError::kNone);
+  EXPECT_FALSE(ComputeHasMirrorPlane(found.box));
+}
+
+// A solid distance that is not finite at a corner of the record's cell fails every value of the record with kNotFinite,
+// and the failure is keyed to the value (pass 3, the cell, the detail).
+TEST(ComputeCurvatureValueAt, NanSolidDistance_FailsWithTheValueKey) {
+  MomentsScene built = BuildMomentsScene(BuildFlatLiquidInClosedBox({.x = 16, .y = 16, .z = 16}, 0.4));
+  ASSERT_NE(built.replay, nullptr);
+  const grid::GridTables& tables = built.replay->call.tables;
+  const grid::CellPlaceIndex cell = grid::FindCellAt(tables, {.x = 0.025, .y = 0.425, .z = 0.375});
+  const grid::CellCorners corners = grid::FindCornerPlaces(tables, cell);
+  built.replay->corner_distance_to_solid[corners.corners[3].value] = std::numeric_limits<double>::quiet_NaN();
+  for (int value = 0; value < kCurvatureValueCount; ++value) {
+    EXPECT_EQ(ComputeCurvatureValueAt(built.replay->call, cell.value, value).error, PressureError::kNotFinite) << value;
+  }
+  const std::array<std::uint32_t, 1> cell_in_range_of_record = {cell.value};
+  std::array<DistancesAtCurvaturePoints, 1> records{};
+  for (int value = 0; value < kCurvatureValueCount; ++value) {
+    EXPECT_EQ(
+        ApplyCurvatureValueAt(built.replay->call, cell_in_range_of_record.data(), records.data(), value),
+        ComputeDistanceFailureKey(kPassCurvaturePoints, cell.value, static_cast<std::uint32_t>(value))
+    ) << value;
+  }
+}
+
+// A scene with no solid finds no wall, so every record is the smoothing as it was before the mirror, to the bit: the
+// drops (8 and 16 widths, lattice and moved) and the other scenes of the distance have no solid. Checked here on every
+// record of the cases of the distance that have surface tension, including the jittered box and two size levels.
+TEST(ComputeDistanceToSurface, SceneWithNoSolid_RecordsAreTheSmoothingWithoutAMirror_ToTheBit) {
+  std::size_t checked_record_count = 0;
+  for (const DistanceCase& distance_case : BuildDistanceCases()) {
+    if (!(distance_case.surface_tension_max > 0) || distance_case.has_closed_box) {
+      continue;
+    }
+    const MomentsScene built = BuildMomentsScene(distance_case);
+    ASSERT_NE(built.replay, nullptr) << distance_case.name;
+    const DistanceToSurfaceCall& call = built.replay->call;
+    const std::expected<SurfaceDistances, PressureFailure> distances =
+        ComputeDistanceToSurface(BuildDistanceInputs(*built.scene), *built.scene->held.buffers);
+    ASSERT_TRUE(distances.has_value()) << distance_case.name;
+    for (const DistancesAtCurvaturePoints& record : distances->around_surface_cells) {
+      const grid::CellBlockIndex block = grid::ToCellBlockIndex(record.cell_index);
+      const double cell_width = grid::ComputeCellWidth(call.tables.frame, grid::ToSizeLevel(call.tables, block));
+      const Vec3 centre = grid::ComputeCellCenter(call.tables, record.cell_index);
+      const MirrorBoxResult found = FindMirrorBox(call, record.cell_index);
+      EXPECT_FALSE(ComputeHasMirrorPlane(found.box)) << distance_case.name << " cell " << record.cell_index.value;
+      EXPECT_EQ(
+          record.centre_distance,
+          ComputeSmoothedDistanceAt(call, centre, kSmoothingRadiusInWidths * cell_width, MirrorBox{}).distance
+      ) << distance_case.name
+        << " cell " << record.cell_index.value;
+      ++checked_record_count;
+    }
+  }
+  EXPECT_GT(checked_record_count, std::size_t{100});
+}
+
+// A liquid cell at a closed edge is not a curvature cell (a wall, not air); at an open edge it is. The box of 16 x 16 x
+// 16 cells with its surface at 0.4 m: with the walls of the box, the cell 4 widths under the surface at the low x side
+// has no record and the top cell of that column does (it touches the air above); with no solid the deep cell at the
+// side has one too.
+TEST(ComputeDistanceToSurface, LiquidCellAtAClosedEdge_IsNoCurvatureCell) {
+  const std::array<bool, 2> has_closed_box = {true, false};
+  for (const bool is_closed : has_closed_box) {
+    DistanceCase distance_case = BuildFlatLiquidInClosedBox({.x = 16, .y = 16, .z = 16}, 0.4);
+    distance_case.has_closed_box = is_closed;
+    std::expected<std::unique_ptr<DistanceScene>, PressureFailure> scene =
+        BuildDistanceScene(RunOn::kCpu, distance_case);
+    ASSERT_TRUE(scene.has_value());
+    const std::expected<SurfaceDistances, PressureFailure> distances =
+        ComputeDistanceToSurface(BuildDistanceInputs(**scene), *(*scene)->held.buffers);
+    ASSERT_TRUE(distances.has_value());
+    const grid::GridTables tables = (*scene)->grid->tables(RunOn::kCpu);
+    const auto has_record = [&](Vec3 position) {
+      const grid::CellPlaceIndex cell = grid::FindCellAt(tables, position);
+      return std::ranges::any_of(distances->around_surface_cells, [&](const DistancesAtCurvaturePoints& record) {
+        return record.cell_index.value == cell.value;
+      });
+    };
+    EXPECT_EQ(has_record({.x = 0.025, .y = 0.425, .z = 0.175}), !is_closed) << "deep cell at the wall";
+    EXPECT_TRUE(has_record({.x = 0.025, .y = 0.425, .z = 0.375})) << "the top cell touches the air above";
+    EXPECT_TRUE(has_record({.x = 0.025, .y = 0.425, .z = 0.425})) << "the air cell above it";
+    EXPECT_FALSE(has_record({.x = 0.425, .y = 0.425, .z = 0.175})) << "a deep cell far from the walls";
+  }
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

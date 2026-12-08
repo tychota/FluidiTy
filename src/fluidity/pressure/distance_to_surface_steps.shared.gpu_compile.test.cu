@@ -2,14 +2,14 @@
 //
 // The GPU function below is never launched. Compiling it in the CUDA container makes the CUDA compiler read
 // ComputeCellMomentsAt, ComputeSmoothedDistanceAt, ComputeCornerDistanceAt, ComputeCentreDistanceAt,
-// ComputeIsCurvatureCell, ComputeIsNearSurface, ComputeCurvatureValueAt, ComputeDistanceFailureKey,
-// ComputeLargestParticleRadius, ToDistanceItemFailure, the per-item steps of the GPU passes (ApplyCellMomentsPassAt,
-// ApplyCornerPassAt, ApplyCentrePassAt, ApplyCurvatureChoiceAt, ApplyCurvatureValueAt), the steps that read a failure
-// (FindCellMomentsFailureIfKeyMatches, FindCornerFailureIfKeyMatches, FindCentreFailureIfKeyMatches,
-// FindCurvatureFailureIfKeyMatches) and the steps of the
-// check of size levels (ApplyParticleSizeLevelCheckAt, FindParticleSizeLevelFailureIfKeyMatches), and the functions
-// they use, in GPU code. A shared header that includes a CPU-only header fails to compile in the CUDA container. That
-// compile is the proof; the test only takes the function's address, which needs no GPU.
+// ComputeIsCurvatureCell, ComputeIsNearSurface, ComputeCurvatureValueAt, FindMirrorBox, ComputeIsClosedFacePiece,
+// ComputeDistanceFailureKey, ComputeLargestParticleRadius, ToDistanceItemFailure, the per-item steps of the GPU passes
+// (ApplyCellMomentsPassAt, ApplyCornerPassAt, ApplyCentrePassAt, ApplyCurvatureChoiceAt, ApplyCurvatureValueAt), the
+// steps that read a failure (FindCellMomentsFailureIfKeyMatches, FindCornerFailureIfKeyMatches,
+// FindCentreFailureIfKeyMatches, FindCurvatureFailureIfKeyMatches) and the steps of the check of size levels
+// (ApplyParticleSizeLevelCheckAt, FindParticleSizeLevelFailureIfKeyMatches), and the functions they use, in GPU code. A
+// shared header that includes a CPU-only header fails to compile in the CUDA container. That compile is the proof; the
+// test only takes the function's address, which needs no GPU.
 
 #include <gtest/gtest.h>
 
@@ -39,7 +39,16 @@ __global__ void WriteDistancesAndKey(
   is_curvature_cell[item] = ComputeIsCurvatureCell(*call, item).is_curvature_cell;
   point_distances[item] = ComputeCurvatureValueAt(*call, item, 0).distance;
   point_distances[item] += ComputeCellMomentsAt(*call, item).moments.liquid_volume;
-  point_distances[item] += ComputeSmoothedDistanceAt(*call, {.x = 0.0, .y = 0.0, .z = 0.0}, 1.0).distance;
+  point_distances[item] += ComputeSmoothedDistanceAt(*call, {.x = 0.0, .y = 0.0, .z = 0.0}, 1.0, MirrorBox{}).distance;
+  point_distances[item] += FindMirrorBox(*call, {.value = static_cast<std::uint32_t>(item)}).box.x.low;
+  point_distances[item] += ComputeIsClosedFacePiece(
+                               call->tables,
+                               {.value = static_cast<std::uint32_t>(item)},
+                               call->corner_distance_to_solid
+                           )
+                               .is_closed
+      ? 1.0
+      : 0.0;
   is_curvature_cell[item] =
       ComputeIsNearSurface(*call, {.value = static_cast<std::uint32_t>(item)}, CellKind::kLiquid).is_curvature_cell;
   failure_keys[item] = ComputeDistanceFailureKey(kPassCurvaturePoints, item, 0);

@@ -14,6 +14,7 @@
 #include "fluidity/base/scalar_math.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/particles/group_particles_by_block.h"
 #include "fluidity/particles/particle_fields.h"
@@ -125,6 +126,28 @@ CheckBuffersHoldTheGrid(const grid::StaggeredGrid& staggered_grid, const Pressur
   const std::uint32_t buffer_block_count = buffers.max_cells() / static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
   if (staggered_grid.counts().cell_blocks > buffer_block_count) {
     return BuildFailure(PressureError::kWrongGridVersion, static_cast<double>(staggered_grid.counts().cell_blocks));
+  }
+  return {};
+}
+
+// For this file only: step 4b. With a surface tension, checks that the solid distance is given, bound to the grid's
+// version and block count, and on the processor of the grid. Without one the solids are not read.
+std::expected<void, PressureFailure> CheckSolids(const SurfaceDistanceInputs& inputs) {
+  if (!(inputs.surface_tension_max > 0)) {
+    return {};
+  }
+  const grid::CornerValues<double>* solid_distances = inputs.solids.distance_to_solid;
+  if (solid_distances == nullptr) {
+    return BuildFailure(PressureError::kBadInput, inputs.surface_tension_max);
+  }
+  const std::uint32_t block_count = inputs.grid->counts().cell_blocks;
+  const bool is_bound_to_grid = solid_distances->grid_version().value == inputs.grid->version().value
+      && solid_distances->block_count() == block_count;
+  if (!is_bound_to_grid) {
+    return BuildFailure(PressureError::kWrongGridVersion, static_cast<double>(block_count));
+  }
+  if (solid_distances->run_on() != inputs.grid->run_on()) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
   }
   return {};
 }
@@ -742,12 +765,15 @@ ComputeDistanceToSurface(const SurfaceDistanceInputs& inputs, PressureBuffers& b
       !checked.has_value()) {
     return std::unexpected(checked.error());
   }
-  // Step 5: the processor, the arrays of each read material, then the grouping and the size levels.
+  // Step 5: the processor, the solids, the arrays of each read material, then the grouping and the size levels.
   const RunOn run_on = inputs.grid->run_on();
   if (const std::expected<void, PressureFailure> on_one_processor =
           CheckCallIsOnOneProcessor(run_on, buffers.run_on(), run_on);
       !on_one_processor.has_value()) {
     return std::unexpected(on_one_processor.error());
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckSolids(inputs); !checked.has_value()) {
+    return std::unexpected(checked.error());
   }
   const std::expected<ReadParticles, PressureFailure> read = ReadMaterialArrays(inputs, buffers, BuildReadMask(inputs));
   if (!read.has_value()) {
@@ -794,6 +820,8 @@ ComputeDistanceToSurface(const SurfaceDistanceInputs& inputs, PressureBuffers& b
       .corner_distance = outputs.corner_distance,
       .centre_distance = outputs.centre_distance,
       .cell_liquid_moments = curvature_rule == CurvatureRule::kNone ? nullptr : outputs.cell_liquid_moments,
+      .corner_distance_to_solid =
+          curvature_rule == CurvatureRule::kNone ? nullptr : inputs.solids.distance_to_solid->data(),
   };
 
   // Steps 6 to 9.

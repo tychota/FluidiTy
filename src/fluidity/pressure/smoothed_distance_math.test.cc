@@ -3,7 +3,9 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
 
 #include "fluidity/base/vec3.h"
 
@@ -66,6 +68,85 @@ TEST(ComputeSmoothedDistanceFromSums, CentreAtTheProfilesValue_GivesThatHeight) 
   const Vec3 point = {.x = 1.0, .y = 2.0, .z = 3.0};
   const Vec3 position_sum = {.x = 2.0 * 1.0, .y = 2.0 * 2.0, .z = 2.0 * (3.0 - (0.3 * kRadius))};
   EXPECT_NEAR(ComputeSmoothedDistanceFromSums(point, 2.0, position_sum, kRadius), -depth * kRadius, 1e-15);
+}
+
+TEST(ComputeFoldedCoordinate, InsideIsKeptBitForBit_PastAPlaneIsReflected) {
+  const AxisMirrorPlanes both = {.has_low = true, .has_high = true, .low = 0.0, .high = 1.0};
+  EXPECT_EQ(ComputeFoldedCoordinate(0.3, both), 0.3);
+  EXPECT_EQ(ComputeFoldedCoordinate(-0.25, both), 0.25);
+  EXPECT_EQ(ComputeFoldedCoordinate(1.25, both), 0.75);
+  EXPECT_EQ(ComputeFoldedCoordinate(2.25, both), 0.25);
+  EXPECT_EQ(ComputeFoldedCoordinate(-1.25, both), 0.75);
+  const AxisMirrorPlanes low_only = {.has_low = true, .has_high = false, .low = 2.0, .high = 0.0};
+  EXPECT_EQ(ComputeFoldedCoordinate(1.5, low_only), 2.5);
+  EXPECT_EQ(ComputeFoldedCoordinate(100.0, low_only), 100.0);
+  const AxisMirrorPlanes none = {};
+  EXPECT_EQ(ComputeFoldedCoordinate(-7.0, none), -7.0);
+}
+
+// The images an axis gives, in the order of the calls, kept in a fixed array so that the callback cannot throw.
+struct ImageList {
+  std::array<double, 64> values{};
+  std::size_t count = 0;
+};
+
+ImageList BuildImageList(double coordinate, const AxisMirrorPlanes& planes, double radius) {
+  ImageList list;
+  ApplyAxisMirrorImages(coordinate, planes, radius, [&list](double image) noexcept {
+    if (list.count < list.values.size()) {
+      list.values[list.count] = image;
+      ++list.count;
+    }
+  });
+  return list;
+}
+
+bool ComputeListHolds(const ImageList& list, double image) {
+  return std::ranges::find(list.values.begin(), list.values.begin() + static_cast<std::ptrdiff_t>(list.count), image)
+      != list.values.begin() + static_cast<std::ptrdiff_t>(list.count);
+}
+
+TEST(ApplyAxisMirrorImages, NoPlane_GivesTheCoordinateOnly) {
+  const AxisMirrorPlanes no_planes = {};
+  const ImageList list = BuildImageList(0.25, no_planes, 4.0);
+  ASSERT_EQ(list.count, std::size_t{1});
+  EXPECT_EQ(list.values[0], 0.25);
+}
+
+TEST(ApplyAxisMirrorImages, OnePlane_GivesTheCoordinateThenItsReflection) {
+  const ImageList low = BuildImageList(0.25, {.has_low = true, .has_high = false, .low = 0.0, .high = 0.0}, 4.0);
+  ASSERT_EQ(low.count, std::size_t{2});
+  EXPECT_EQ(low.values[0], 0.25);
+  EXPECT_EQ(low.values[1], -0.25);
+  const ImageList high = BuildImageList(0.25, {.has_low = false, .has_high = true, .low = 0.0, .high = 1.0}, 4.0);
+  ASSERT_EQ(high.count, std::size_t{2});
+  EXPECT_EQ(high.values[0], 0.25);
+  EXPECT_EQ(high.values[1], 1.75);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ApplyAxisMirrorImages, BothPlanes_GiveEveryImageInAscendingPeriods) {
+  // Width 1, period 2: the images are 0.25 + 2 k and -0.25 + 2 k, the coordinate before its reflection for each k.
+  const ImageList list = BuildImageList(0.25, {.has_low = true, .has_high = true, .low = 0.0, .high = 1.0}, 0.5);
+  ASSERT_GE(list.count, std::size_t{6});
+  EXPECT_EQ(list.count % 2, std::size_t{0});
+  for (std::size_t pair = 0; pair + 1 < list.count; pair += 2) {
+    EXPECT_EQ(list.values[pair + 1], list.values[pair] - 0.5);
+  }
+  EXPECT_TRUE(ComputeListHolds(list, 0.25));
+  EXPECT_TRUE(ComputeListHolds(list, -0.25));
+  EXPECT_TRUE(ComputeListHolds(list, 2.25));
+  EXPECT_TRUE(ComputeListHolds(list, 1.75));
+}
+
+TEST(ComputeIsInsideMirrorBox, PlanesAreIncluded_AnAxisWithoutPlanesIsFree) {
+  MirrorBox box;
+  box.x = {.has_low = true, .has_high = true, .low = 0.0, .high = 1.0};
+  EXPECT_TRUE(ComputeIsInsideMirrorBox({.x = 0.0, .y = 100.0, .z = -100.0}, box));
+  EXPECT_TRUE(ComputeIsInsideMirrorBox({.x = 1.0, .y = 0.0, .z = 0.0}, box));
+  EXPECT_FALSE(ComputeIsInsideMirrorBox({.x = 1.0001, .y = 0.0, .z = 0.0}, box));
+  EXPECT_TRUE(ComputeHasMirrorPlane(box));
+  EXPECT_FALSE(ComputeHasMirrorPlane(MirrorBox{}));
 }
 
 }  // namespace
