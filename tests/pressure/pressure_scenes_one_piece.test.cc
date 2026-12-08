@@ -697,12 +697,15 @@ void ToDropMeasurementText(
 // The static drop of R = 8 w and of 16 w whose distance field comes from particles, the way a scene's particle path
 // builds it (8 particles in each cell inside the drop, radius 0.5 w): on the lattice of 2 x 2 x 2 per cell and with
 // each coordinate moved by up to 0.2 w from a fixed seed. Every other drop test builds the field from the formula |x| -
-// R. The bounds are the owner's row for a field that particles give, which the smoothed particle distance
-// reaches (docs/known-open-physics.md, "A curvature read from a smoothed particle distance"): the pressure of the cells
-// 3 w or more inside the surface within 2.5 % of 2 sigma / R at 8 w and 3.5 % at 16 w, the mean pressure over all the
-// equation cells within 2 %, and every air cell beside the surface passing the 0.9 guard. The worst cell, which lies
-// at the surface where the crossing curvature scatters by 30 to 60 % with the roughness of the particles, is printed
-// and not bounded. The model of the design gives, at 8 w and 16 w on the lattice: interior 1.3 % and 2.0 %, mean 1.3 %.
+// R. The bounds are the owner's for a field that particles give, which the smoothed particle distance reaches
+// (docs/known-open-physics.md, "The limit of a smoothed particle distance"): the pressure of the cells 3 w or more
+// inside the surface within 2.5 % of 2 sigma / R at 8 w and 3.5 % at 16 w, the mean pressure over all the liquid cells
+// (every cell that has an equation, as the design says, not only the surface cells) within 2 %, and every air cell
+// beside the surface passing the 0.9 guard. The mean over the surface cells alone is not bounded: it reads 2 to 5 %
+// high at 8 w, and the printed "curvature over 2/R mean" is the mean curvature of the surface cells (1.05 at 8 w). The
+// worst cell, which lies at the surface where the crossing curvature scatters by 30 to 60 % with the roughness of the
+// particles, is printed and not bounded. The model of the design gives, at 8 w and 16 w on the lattice: interior 1.3 %
+// and 2.0 %, mean 1.3 %.
 TEST(PressureScenesOnePiece, DropFromParticles_InsidePressureIsTwoSigmaOverRadius) {
   struct Layout {
     const char* name = "";

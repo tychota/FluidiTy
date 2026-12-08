@@ -7,8 +7,8 @@
 //
 // Idea: a drop is a sphere, its distance field |x - centre| - radius, negative inside. A scene is a box of cells of
 //   kDropCellWidth with surface tension and no solid, whose geometry FindLiquidSurface wrote from the field on the CPU
-//   (BuildLiquidScene). The curvature points of the scene are capped as the particle search caps them, so a scene sees
-//   the cut that production sees. A drop sits in vented air, so its air cells hold no pocket and the reference pressure
+//   (BuildLiquidScene). The curvature points of the scene are capped at 3 widths by the formula builder, so a scene
+//   sees a cut like production's. A drop sits in vented air, so its air cells hold no pocket and the reference pressure
 //   of a liquid-to-air connection is sigma times the curvature at the crossing.
 //   Example: BuildDropScene(8) is a drop of 8 mm radius in 20 x 20 x 20 cells of 1 mm, 125 cell blocks, its centre at
 //   the centre of the box; its liquid-to-air connections have a reference pressure of about 2 sigma / R = 18.2 Pa.

@@ -64,9 +64,9 @@
 //          ComputeCellWidth, ToSizeLevel, FindCellLow, FindCellHigh (grid/grid_tables.h), FindFacePieces
 //          (grid/touching_cells.h), the id types (grid/grid_ids.h), ComputeFaceDensity, ComputeConnectionCoefficients,
 //          ComputeMaterialFaceCoefficients, ComputeGasSqueezeAllowance (pressure/cell_equation_math.h), CellGeometry,
-//          FacePieceGeometry, CellContent (pressure/geometry_types.h), ComputeUnraisedLiquidShare
-//          (pressure/geometry_clip_math.h), CellEquation, CellConnection, MaterialBoundary, FreeSolidPush,
-//          SealedGasBlob, kNoEquation, kNoBlob (pressure/pressure_equation_types.h), math::TreeSumOf
+//          FacePieceGeometry, CellContent (pressure/geometry_types.h), ComputeUnraisedLiquidShare,
+//          ComputeShareCentreDistances (pressure/geometry_clip_math.h), CellEquation, CellConnection, MaterialBoundary,
+//          FreeSolidPush, SealedGasBlob, kNoEquation, kNoBlob (pressure/pressure_equation_types.h), math::TreeSumOf
 //          (base/tree_sum.h), GuidedInverseMass (pressure/free_solid_guide_math.h), Vec3 (base/vec3.h),
 //          PressureError, PressureFailure (pressure/pressure_error.h), ToPressureFailureKey, kFailureKeyPassLimit
 //          (pressure/pressure_status_record.h)
@@ -586,9 +586,10 @@ ReadAirEndCurvature(const EquationCall& call, std::uint32_t air_cell) noexcept {
 // The curvature of the surface at the crossing of the connection between the equation cell `liquid_cell` and the air
 // end `air_cell` (kNoIndex at the grid's edge, which has no curvature), in 1/m: ComputeCurvatureAtCrossing of the two
 // cells' curvatures, weighted by the share of the line between the centres that lies in liquid before it is raised
-// (ComputeUnraisedLiquidShare of the two cells' distance_to_surface), not by the piece's liquid_share, which is raised
-// to kMinLiquidShare for the pressure distance only; the raised share would put the crossing off its place by up to
-// 0.05 of the distance, a first order error. Reads the cells' values as they are: ApplyAirEndTerms checks that they are
+// (ComputeUnraisedLiquidShare of the centres ComputeShareCentreDistances takes from the two cells, the same ones that
+// FindLiquidSurface took the piece's share from), not by the piece's liquid_share, which is raised to kMinLiquidShare
+// for the pressure distance only; the raised share would put the crossing off its place by up to 0.05 of the distance,
+// a first order error. Reads the cells' values as they are: ApplyAirEndTerms checks that they are
 // finite, and the count of surface tension terms asks again for a connection already built.
 // clang-tidy: the liquid cell and the air end are two cell places, in that order.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
@@ -599,8 +600,15 @@ ComputeCurvatureOfAirEnd(const EquationCall& call, std::uint32_t liquid_cell, st
   if (!air_end.has_curvature) {
     return call.cells[liquid_cell].surface_curvature;
   }
-  const double unraised_liquid_share =
-      ComputeUnraisedLiquidShare(call.cells[liquid_cell].distance_to_surface, call.cells[air_cell].distance_to_surface);
+  const CellGeometry& liquid_geometry = call.cells[liquid_cell];
+  const CellGeometry& air_geometry = call.cells[air_cell];
+  const ShareCentreDistances centres = ComputeShareCentreDistances(
+      liquid_geometry.distance_to_surface,
+      liquid_geometry.smoothed_centre_shift,
+      air_geometry.distance_to_surface,
+      air_geometry.smoothed_centre_shift
+  );
+  const double unraised_liquid_share = ComputeUnraisedLiquidShare(centres.liquid, centres.other);
   return ComputeCurvatureAtCrossing(call.cells[liquid_cell].surface_curvature, air_end, unraised_liquid_share);
 }
 

@@ -28,13 +28,13 @@
 //   surface cell     a kLiquid cell with a side that touches air or the grid edge, across any part of the side
 // Owns:    kPassClipCells, kPassClipFacePieces, kPassCurvature, ComputeIsSurfaceCell, SurfaceCellResult,
 //          ComputeSurfaceCellAt, LiquidSurfaceCall, CellGeometryResult, FacePieceResult, ReadCellDistances,
-//          SplitRule, ComputeCellGeometryWithRule, ComputeCellContentAt, ComputeCellGeometryAt, FaceSide, ReadFaceSide,
-//          ApplyFacePieceEnds, ComputeFacePieceGeometryAt, kPassCellEighths, kPassFacePieceCentres, CellEighthResult,
-//          ComputeCellEighthsAt, FacePieceCentreResult, ComputeFacePieceCentreAt, ToLiquidSurfaceItemFailure,
-//          CurvatureCall, FindRecordOfCell, CurvatureItemResult, ComputeAirCellCurvatureAt, ComputeCurvatureAt,
-//          ComputeLiquidSurfaceFailureKey, ApplyClipCellAt, ApplyClipFacePieceAt, ApplyCellEighthAt,
-//          ApplyFacePieceCentreAt, ApplyCurvatureAt, FindFailureOfPassIfKeyMatches,
-//          FindLiquidSurfaceFailureIfKeyMatches
+//          ComputeSmoothedCentreShift, SplitRule, ComputeCellGeometryWithRule, ComputeCellContentAt,
+//          ComputeCellGeometryAt, FaceSide, ReadFaceSide, ApplyFacePieceEnds, ComputeFacePieceGeometryAt,
+//          kPassCellEighths, kPassFacePieceCentres, CellEighthResult, ComputeCellEighthsAt, FacePieceCentreResult,
+//          ComputeFacePieceCentreAt, ToLiquidSurfaceItemFailure, CurvatureCall, FindRecordOfCell, CurvatureItemResult,
+//          ComputeAirCellCurvatureAt, ComputeCurvatureAt, ComputeLiquidSurfaceFailureKey, ApplyClipCellAt,
+//          ApplyClipFacePieceAt, ApplyCellEighthAt, ApplyFacePieceCentreAt, ApplyCurvatureAt,
+//          FindFailureOfPassIfKeyMatches, FindLiquidSurfaceFailureIfKeyMatches
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite, math::kPositiveInfinity (base/scalar_math.h),
 //          GridTables,
 //          ComputeCellWidth, ToSizeLevel, ComputeIsActiveCellPlace, ComputeFaceArea, ComputeCellCenterDistance,
@@ -110,7 +110,7 @@ struct LiquidSurfaceCall {
       nullptr;  // By cell place. Written by pass 3 for the range; null without viscosity.
   FacePieceCentre* face_piece_centres = nullptr;  // By face place. Written by pass 4; null without viscosity.
   // The curvature records of the range in ascending cell_index, the ones of CurvatureCall, which the centre of a cell
-  // reads (ComputeReportedCentreDistance). Null and 0 without surface tension.
+  // reads (ComputeSmoothedCentreShift). Null and 0 without surface tension.
   const DistancesAtCurvaturePoints* curvature_records = nullptr;
   std::uint64_t curvature_record_count = 0;  // The records `curvature_records` holds.
 };
@@ -133,30 +133,20 @@ FindRecordIn(const DistancesAtCurvaturePoints* records, std::uint64_t record_cou
   return is_found ? &records[first] : nullptr;
 }
 
-// The centre distance a cell's geometry reports and the pieces' shares are made from, in m: the smoothed centre of the
-// cell's curvature record when the cell has one and its sign is the sign of the present centre `centre_distance`
-// (below 0 or not), else the present centre. The record's centre and the second differences of the curvature are one
-// field, so the liquid share that weights the curvatures at a crossing comes from the same field; a smoothed centre on
-// the other side of 0 than the cell's classification (a feature thinner than the smoothing radius) would put the
-// crossing outside the segment between the two centres, so it is not used. The content (liquid or air) stays that of
-// the present centre. Example: present -0.01 m, smoothed -0.003 m: -0.003 m. Present -0.01 m, smoothed 0.002 m: -0.01
-// m.
+// The smoothed centre of the cell place `cell_place` minus its present centre `centre_distance`, in m: the shift a
+// cell's geometry carries so that a liquid-to-air connection can take both smoothed centres or both present ones
+// (ComputeShareCentreDistances). 0 when the cell has no curvature record or its smoothed centre is not finite. Example:
+// present -0.01 m, smoothed -0.003 m: 0.007 m.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 // clang-tidy: a cell place and a distance in m; the names say which is which.
-FLUIDITY_CPU_AND_GPU inline double ComputeReportedCentreDistance(
-    const LiquidSurfaceCall& call,
-    std::uint32_t cell_place,
-    double centre_distance
-) noexcept {
+FLUIDITY_CPU_AND_GPU inline double
+ComputeSmoothedCentreShift(const LiquidSurfaceCall& call, std::uint32_t cell_place, double centre_distance) noexcept {
   const DistancesAtCurvaturePoints* record =
       FindRecordIn(call.curvature_records, call.curvature_record_count, cell_place);
-  if (record == nullptr) {
-    return centre_distance;
+  if (record == nullptr || !math::IsFinite(record->centre_distance)) {
+    return 0.0;
   }
-  const double smoothed_centre_distance = record->centre_distance;
-  const bool is_sign_kept =
-      math::IsFinite(smoothed_centre_distance) && (smoothed_centre_distance < 0.0) == (centre_distance < 0.0);
-  return is_sign_kept ? smoothed_centre_distance : centre_distance;
+  return record->centre_distance - centre_distance;
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
@@ -249,7 +239,8 @@ ComputeCellGeometryWithRule(const LiquidSurfaceCall& call, std::uint32_t cell_pl
   // Step 3: the volumes, from the six tetrahedra.
   const double cell_width = grid::ComputeCellWidth(call.tables.frame, grid::ToSizeLevel(call.tables, block));
   const CellVolumes volumes = ComputeCellVolumes(distance_to_surface, distance_to_solid, cell_width);
-  result.geometry.distance_to_surface = ComputeReportedCentreDistance(call, cell_place, centre_distance);
+  result.geometry.distance_to_surface = centre_distance;
+  result.geometry.smoothed_centre_shift = ComputeSmoothedCentreShift(call, cell_place, centre_distance);
   result.geometry.filled_volume = volumes.filled_volume;
   result.geometry.air_volume = volumes.air_volume;
   result.geometry.open_volume = volumes.open_volume;
@@ -288,6 +279,7 @@ struct FaceSide {
   bool has_cell = false;
   CellContent content = CellContent::kAir;  // Meaningful when has_cell.
   double centre_distance = 0;  // m. Meaningful when has_cell.
+  double centre_shift = 0;  // m, smoothed minus present centre, 0 for none. Meaningful when has_cell.
   PressureError error = PressureError::kNone;
 };
 
@@ -305,6 +297,7 @@ FLUIDITY_CPU_AND_GPU inline FaceSide ReadFaceSide(const LiquidSurfaceCall& call,
   side.has_cell = true;
   side.content = found.geometry.content;
   side.centre_distance = found.geometry.distance_to_surface;
+  side.centre_shift = found.geometry.smoothed_centre_shift;
   return side;
 }
 
@@ -339,7 +332,13 @@ FLUIDITY_CPU_AND_GPU inline void ApplyFacePieceEnds(
   }
   result.geometry.ends = FacePieceEnds::kLiquidToAir;
   if (other_side.has_cell) {
-    const LiquidShare share = ComputeLiquidShare(liquid_side.centre_distance, other_side.centre_distance);
+    const ShareCentreDistances centres = ComputeShareCentreDistances(
+        liquid_side.centre_distance,
+        liquid_side.centre_shift,
+        other_side.centre_distance,
+        other_side.centre_shift
+    );
+    const LiquidShare share = ComputeLiquidShare(centres.liquid, centres.other);
     result.geometry.liquid_share = share.share;
     result.was_share_raised = share.was_raised;
   }

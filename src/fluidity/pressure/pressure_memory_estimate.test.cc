@@ -134,10 +134,10 @@ TEST(BuildPressureMemoryEstimate, WorkingBufferEntries_MatchBaseSizes) {
 TEST(BuildPressureMemoryEstimate, StoredSizes_AreSizeofNotPackedSizes) {
   const std::vector<MemoryEstimateEntry> estimate = BuildPressureMemoryEstimate(BuildTenBlockSizes(true), RunOn::kCpu);
   // Hand counts at 640 cells, 2,400 face pieces, 1,250 corners. The cell geometry (a one-byte content after five
-  // doubles: 48 bytes stored), face piece geometry, blobs, material boundaries, connections and distances at
-  // curvature points hold padding, so their stored size is above the sum of their fields. The cell equations
-  // (56 = 4 + 4 + 6 x 8) and the guided inverse mass (288 = 36 x 8) hold none.
-  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: cell geometry"), 640U * 48U);
+  // doubles, then the smoothed centre shift: 56 bytes stored), face piece geometry, blobs, material boundaries,
+  // connections and distances at curvature points hold padding, so their stored size is above the sum of their fields.
+  // The cell equations (56 = 4 + 4 + 6 x 8) and the guided inverse mass (288 = 36 x 8) hold none.
+  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: cell geometry"), 640U * 56U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: face piece geometry"), 2400U * 48U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: cell equations"), 640U * 56U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: blobs"), 640U * 32U);
@@ -271,7 +271,7 @@ TEST(BuildPressureMemoryEstimate, EntryList_IsTheHandCountedListInOrder) {
       BuildExpectedEntry("pressure: one-material centre distance", 2U * 640U * 8U),
       BuildExpectedEntry("pressure: one-material distances at curvature points", 2U * 640U * 160U),
       BuildExpectedEntry("pressure: one-material cell liquid moments", 2U * 640U * 32U),
-      BuildExpectedEntry("pressure: cell geometry", 640U * 48U),
+      BuildExpectedEntry("pressure: cell geometry", 640U * 56U),
       BuildExpectedEntry("pressure: centre distance", 640U * 8U),
       BuildExpectedEntry("pressure: distances at curvature points", 640U * 160U),
       BuildExpectedEntry("pressure: cell liquid moments", 640U * 32U),
@@ -471,9 +471,10 @@ TEST(ComputeBufferBytes, CouplingEntries) {
 // The bytes of the ten-block estimate before the coupling entries existed, pinned as literals, so that a change in the
 // shared lines fails here. They were 2,119,936 and 2,336,256 when the entries were added, and grew by 76,800 bytes at
 // each processor when the curvature records took their centre value (160 bytes, 8 more for each of 3 x 640 record
-// places) and the cell liquid moments (32 bytes for each of 3 x 640 cell places) came in.
-constexpr std::uint64_t kBaseCpuBufferBytes = 2196736;
-constexpr std::uint64_t kBaseGpuBufferBytes = 2413056;
+// places) and the cell liquid moments (32 bytes for each of 3 x 640 cell places) came in, and by 5,120 bytes more when
+// the cell geometry took its smoothed centre shift (8 bytes for each of 640 cell places).
+constexpr std::uint64_t kBaseCpuBufferBytes = 2201856;
+constexpr std::uint64_t kBaseGpuBufferBytes = 2418176;
 
 // Checks that sizes with both coupling limits 0 give the base estimate: the same entries, none of the coupling
 // entries, and the bytes the estimate had before they existed.

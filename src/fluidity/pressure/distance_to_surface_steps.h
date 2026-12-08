@@ -2,9 +2,8 @@
 // threads.
 //
 // Purpose: give each item of ComputeDistanceToSurface (a cell place of the moments pass, a corner place, a cell place,
-// a
-//   value of a curvature record) one function, so the CPU half, a CPU test of every thread order and the GPU half write
-//   the same distances to the bit and find the same first failure.
+//   a value of a curvature record) one function, so the CPU half, a CPU test of every thread order and the GPU half
+//   write the same distances to the bit and find the same first failure.
 //
 // Idea: two kinds of distance. The corner and centre distances (passes 1 and 2) are the plain distance to the
 // particles:
@@ -913,7 +912,7 @@ FLUIDITY_CPU_AND_GPU inline double ComputeLargestParticleRadius(
 }
 
 // The failure of the item of pass `pass` at place `place` whose step returned `error`: the corner place of pass 1 is
-// the magnitude, since a PressureFailure has no corner field; the cell place of passes 2 and 3 is cell_index.
+// the magnitude, since a PressureFailure has no corner field; the cell place of passes 2, 3 and 5 is cell_index.
 // Requires: error is not kNone.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 // clang-tidy: a pass number and a place index; the names say which is which, and both are integers by design.
@@ -962,7 +961,7 @@ ApplyCentrePassAt(const DistanceToSurfaceCall& call, std::uint64_t cell_place) n
 // Pass 3 for the GPU, the choice, one cell place of the range: writes *destination_of_cell, kCurvatureCellDestination
 // for a curvature cell and kOtherCellDestination for any other cell, and returns the key of a failed choice. Returns
 // kNoFailureKey on success, else ComputeDistanceFailureKey(kPassCurvaturePoints, cell_place, 0), detail 0 being the
-// first of the cell's 18 items; a cell whose choice failed is destination kOtherCellDestination, so none of its points
+// first of the cell's 19 items; a cell whose choice failed is destination kOtherCellDestination, so none of its points
 // is computed, as in the CPU half, which stops at the choice. Requires: call.centre_distance holds the range.
 FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyCurvatureChoiceAt(
     const DistanceToSurfaceCall& call,

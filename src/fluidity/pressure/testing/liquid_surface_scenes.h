@@ -201,10 +201,10 @@ std::vector<SurfaceCase> BuildSurfaceCases();
 
 // The cases of the curvature at the crossing, which the GPU test of the surface runs beside those above: a drop of 8
 // cell widths radius (the static drop of the pressure scenes) and two such drops whose surfaces are 1 cell width apart,
-// in boxes of cells of 1 mm with surface tension and no solid. Their curvature points are capped at 3 cell widths, as
-// the particle search caps them, and air cells beside the liquid hold a curvature. The case of two drops also holds
-// air cells between them whose distance field is not clean, which have curvature points and no curvature. They are
-// large (125 and 250 cell blocks), so only the GPU test runs them.
+// in boxes of cells of 1 mm with surface tension and no solid. Their curvature points are capped at 3 cell widths by
+// the formula builder (kFormulaPointCapInWidths), and air cells beside the liquid hold a curvature. The case of two
+// drops also holds air cells between them whose distance field is not clean, which have curvature points and no
+// curvature. They are large (125 and 250 cell blocks), so only the GPU test runs them.
 std::vector<SurfaceCase> BuildCrossingSurfaceCases();
 
 // The cases whose call fails, each in another pass (the names say which).

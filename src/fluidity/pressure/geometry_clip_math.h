@@ -39,6 +39,7 @@
 // Words:
 //   corner weight  inside one triangle, 1 at the corner and 0 at the other two, linear between
 // Owns:    ComputeBlockedCornerAreas, FaceAreas, ComputeFaceAreas, kMinLiquidShare, LiquidShare, ComputeLiquidShare,
+//          ShareCentreDistances, ComputeShareCentreDistances,
 //          ToTetrahedronCorner, CellVolumes, ComputeCellVolumes, CheckCellSplitBySolid, ComputeCellEighthVolumes,
 //          CoveredPart, ComputeLiquidCoveredSolid, ComputeLiquidCoveredOpenCentre
 // Uses:    PressureError (pressure/pressure_error.h), Vec3 (base/vec3.h), Axis (base/axis.h)
@@ -394,6 +395,35 @@ FLUIDITY_CPU_AND_GPU inline LiquidShare ComputeLiquidShare(double distance_liqui
   }
   return {.share = share, .was_raised = false};
 }
+
+// The two centre distances that the share of a liquid-to-air connection is made from, in m.
+struct ShareCentreDistances {
+  double liquid;  // At the liquid cell's centre.
+  double other;  // At the air end's centre.
+};
+
+// Chooses the two centre distances of a liquid-to-air connection: the smoothed ones of both cells when both stay on the
+// sides of the present classification (the liquid one below 0, the other at or above 0), else the present ones of
+// both, so the two always belong to one field. A smoothed value across 0 (a feature thinner than the smoothing radius)
+// would put the crossing outside the line between the centres. A cell with no smoothed centre has shift 0, and a pair
+// with one such cell takes the present distances, as a pair with a NaN does.
+// liquid_present, other_present: m, the present centre distances. liquid_shift, other_shift: m, smoothed minus present
+// (0: none). Example: present -0.067 and 0.329 with shifts +0.127 and +0.643 (smoothed +0.060 and +0.972) give
+// -0.067 and 0.329; shifts -0.01 and +0.02 give -0.077 and 0.349.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: four distances in m; the names say which is which.
+FLUIDITY_CPU_AND_GPU inline ShareCentreDistances
+ComputeShareCentreDistances(double liquid_present, double liquid_shift, double other_present, double other_shift) {
+  const double smoothed_liquid = liquid_present + liquid_shift;
+  const double smoothed_other = other_present + other_shift;
+  const bool has_both_smoothed = liquid_shift != 0.0 && other_shift != 0.0;
+  const bool is_smoothed_pair_kept = has_both_smoothed && smoothed_liquid < 0.0 && smoothed_other >= 0.0;
+  if (is_smoothed_pair_kept) {
+    return {.liquid = smoothed_liquid, .other = smoothed_other};
+  }
+  return {.liquid = liquid_present, .other = other_present};
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
 // The volumes of one cell. All are m3.
 struct CellVolumes {

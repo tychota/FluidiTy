@@ -4355,14 +4355,15 @@ widths in: smooth, so the gradient of the 18 points stays 0.95 to 1.06 long, and
 guard of @sec-tension. Roughness shorter than $s$ is smoothed away; a radius of 3 widths left a pressure error inside a
 drop of 7 % and 20 % at 8 and 16 widths, and a radius of 5 widths shrank a small drop. The value of a record is read
 from about 268 cell places, so a curvature cell costs about 5,100 reads. The centre of the record, and not the centre
-distance of the cell, is the middle of the second differences and the weight of the curvatures at the crossing of a
-liquid-to-air connection, so a pressure stage never mixes two fields. What the smoothing cannot do is to see a feature
-smaller than about 4 widths, or within about 4 widths of another surface: a drop of 4 widths reads 8 % too small, and
-the field between two drops one width apart belongs to neither (docs/known-open-physics.md). A drop from particles
-reaches the pressure of 2 $sigma \/ R$ inside within 2.5 % at 8 widths and 3.5 % at 16 widths for the cells 3 widths or
-more inside the surface, within 2 % on average over all cells, and its worst cell, at the surface, is off by 34 % and 50
-%: the roughness of particles half a cell apart is a floor that a smoother particle surface, not a better distance,
-would lower.
+distance of the cell, is the middle of the second differences. The weight of the curvatures at the crossing of a
+liquid-to-air connection comes from the smoothed centres of both cells when the liquid one is below 0 and the air one
+is not, and from the present centres of both otherwise, so a share never mixes two fields. What the smoothing cannot do
+is to see a feature smaller than about 4 widths, or within about 4 widths of another surface: a drop of 4 widths reads
+6 % too small inside and 5 % on average, and the field between two drops one width apart belongs to neither
+(docs/known-open-physics.md). A drop from particles reaches the pressure of 2 $sigma \/ R$ inside within 2.5 % at 8
+widths and 3.5 % at 16 widths for the cells 3 widths or more inside the surface, within 2 % on average over all cells,
+and its worst cell, at the surface, is off by 34 % and 50 %: the roughness of particles half a cell apart is a floor
+that a smoother particle surface, not a better distance, would lower.
 
 *Two liquids that do not mix.* For each liquid material that touches another, the same distance is computed from that
 material's particles only, in a field of its own. Between two materials $a < b$ the distance to their boundary is

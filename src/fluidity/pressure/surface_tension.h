@@ -65,8 +65,10 @@ inline constexpr double kMinAirGradientLength = 0.9;
 // NOLINTBEGIN(modernize-avoid-c-arrays)
 struct DistancesAtCurvaturePoints {
   grid::CellPlaceIndex cell_index;  // The surface cell, valid for one grid version only.
-  // m, the distance at the cell centre. It is the second difference's own centre, and the weight of the curvatures at
-  // the crossing of a connection comes from it, so a pressure stage never mixes it with another field's centre.
+  // m, the distance at the cell centre. It is the second difference's own centre. The weight of the curvatures at the
+  // crossing of a liquid-to-air connection comes from the centres of both cells' records when both stay on the sides
+  // of the present classification, else from both present centres (ComputeShareCentreDistances), so a share never
+  // mixes two fields; a cell's own second differences always use its record's centre.
   double centre_distance;
   // m, distance_to_surface at each curvature point, in the order of ToCurvaturePointOffset.
   double distance[kCurvaturePointCount];

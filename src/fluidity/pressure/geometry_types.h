@@ -47,10 +47,13 @@ struct CellGeometry {
   // for every other cell, whose surface_curvature is 0 and means "none": the connections of an air cell without a
   // curvature take the liquid cell's (the curvature at the crossing, pressure/pressure_equations_steps.h).
   bool has_surface_curvature = false;
+  // m, the smoothed centre distance of the cell's curvature record minus distance_to_surface; 0 for a cell with no
+  // record. ComputeShareCentreDistances reads it for the share of a liquid-to-air connection.
+  double smoothed_centre_shift = 0;
 };
-// Five doubles, the content and the flag: the flag sits in the padding after the content, so adding it left the size
-// and the layout of the earlier fields as they were (the GPU half writes this record and the CPU reads it back).
-static_assert(sizeof(CellGeometry) == 48, "the CPU and the GPU read one layout");
+// Five doubles, the content and the flag (in the padding after the content), then the shift: the earlier fields keep
+// their layout (the GPU half writes this record and the CPU reads it back).
+static_assert(sizeof(CellGeometry) == 56, "the CPU and the GPU read one layout");
 
 // What lies at the two ends of a face piece's pressure connection.
 enum class FacePieceEnds : std::uint8_t {

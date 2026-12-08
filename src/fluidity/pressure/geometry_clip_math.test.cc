@@ -148,6 +148,29 @@ TEST(ComputeLiquidShare, OtherSideAlsoNegative_IsCappedAtOne) {
   EXPECT_FALSE(farther_in.was_raised);
 }
 
+TEST(ComputeShareCentreDistances, BothSmoothedOnTheirSides_AreTaken) {
+  const ShareCentreDistances centres = ComputeShareCentreDistances(-0.067, -0.01, 0.329, 0.02);
+  EXPECT_NEAR(centres.liquid, -0.077, 1e-15);
+  EXPECT_NEAR(centres.other, 0.349, 1e-15);
+}
+
+TEST(ComputeShareCentreDistances, OneSmoothedAcrossZero_TakesBothPresent) {
+  // Smoothed liquid +0.060, smoothed air +0.972: the liquid one crossed, so neither smoothed value is used.
+  const ShareCentreDistances liquid_crossed = ComputeShareCentreDistances(-0.067, 0.127, 0.329, 0.643);
+  EXPECT_EQ(liquid_crossed.liquid, -0.067);
+  EXPECT_EQ(liquid_crossed.other, 0.329);
+  // The air one crossed: smoothed liquid -0.1, smoothed air -0.01.
+  const ShareCentreDistances air_crossed = ComputeShareCentreDistances(-0.067, -0.033, 0.329, -0.339);
+  EXPECT_EQ(air_crossed.liquid, -0.067);
+  EXPECT_EQ(air_crossed.other, 0.329);
+}
+
+TEST(ComputeShareCentreDistances, ACellWithNoShift_TakesBothPresent) {
+  const ShareCentreDistances centres = ComputeShareCentreDistances(-0.067, -0.01, 0.329, 0.0);
+  EXPECT_EQ(centres.liquid, -0.067);
+  EXPECT_EQ(centres.other, 0.329);
+}
+
 TEST(ComputeUnraisedLiquidShare, NearZero_IsNotRaised) {
   // 0.001 / (0.001 + 0.1) = 0.0099: ComputeLiquidShare raises it to 0.05, the unraised share keeps it.
   const double unraised = ComputeUnraisedLiquidShare(-0.001, 0.1);

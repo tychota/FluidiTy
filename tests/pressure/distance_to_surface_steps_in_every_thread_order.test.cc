@@ -513,8 +513,8 @@ TEST(DistanceToSurfaceSteps, JitteredCase_ClosesPointsOfTwoPasses) {
 // The jittered box of 32 x 32 x 16 cells (0.2 widths, kParticleJitterSeed) records how many centres of that layer still
 // read air, and that no centre away from the edge of the grid and the top does. The top layer holds the dents of the
 // free surface and is not counted.
-// Measured at kParticleJitterSeed: 4 of the 2,760 cells of the layer, against 0 to 2 in the five seeds of the Python
-// model; the mean over seeds is 1.7 (6.0e-4 per cell).
+// Measured at kParticleJitterSeed: 4 of the 2,760 cells of the layer. The expected count is 1.7 (2,760 cells x 6.0e-4);
+// the model's five seeds gave 2, 0, 2, 2, 0.
 constexpr std::size_t kOpenWallHoleCount = 4;
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
