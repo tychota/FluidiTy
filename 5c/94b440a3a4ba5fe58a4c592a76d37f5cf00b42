@@ -1,0 +1,53 @@
+src/fluidity/pressure/geometry_clip_math.h
+  s_692660330c23af::t_efa00a18c10491 246-249,251-253,255,258-270
+src/fluidity/pressure/geometry_clip_math.shared.gpu_compile.test.cu
+  s_692660330c23af::t_74fd1f76de0b60 34-35
+src/fluidity/pressure/geometry_clip_math.test.cc
+  s_692660330c23af::t_dde45d4ccdfd49 8,148-173
+src/fluidity/pressure/geometry_types.h
+  s_692660330c23af::t_6b3a5ebe7b38b4 42,45-49,51-53
+src/fluidity/pressure/geometry_types.test.cc
+  s_692660330c23af::t_0cf75ff2d1d435 5,32-39
+src/fluidity/pressure/liquid_surface.h
+  s_692660330c23af::t_d51eb7afc6e6a6 262-269,303-304
+src/fluidity/pressure/liquid_surface_gpu.h
+  s_692660330c23af::t_7ca12d1ab09c1a 103-104
+src/fluidity/pressure/liquid_surface_steps.h
+  s_692660330c23af::t_a74a2f3364af71 592-593,597-602,609-614,631-636,759
+src/fluidity/pressure/pressure_equations.h
+  s_692660330c23af::t_c6b29d11956717 169-173
+src/fluidity/pressure/pressure_equations.test.cc
+  s_692660330c23af::t_f9f6cebe2e7ca6 1682-1685,1690-1691,1706-1708,1729-1734,1748-1764,1766-1767,1769-1782,1786-1800
+src/fluidity/pressure/pressure_equations_gpu.h
+  s_692660330c23af::t_27ee6cd1a8df13 6-7
+src/fluidity/pressure/pressure_equations_steps.h
+  s_692660330c23af::t_ed3a9adfc31dba 36-37,58,82,481-488,490-496,499-500,503-515,520-524,527-528,530-536,541-542,571-573,575,1201,1223
+src/fluidity/pressure/surface_tension.h
+  s_692660330c23af::t_e2ab7010092320 16-18,42-52,93-120
+src/fluidity/pressure/surface_tension.shared.gpu_compile.test.cu
+  s_692660330c23af::t_e6e3132b875b88 22-23
+src/fluidity/pressure/testing/pressure_scenes.cc
+  s_692660330c23af::t_2b14aec8164230 420
+src/fluidity/pressure/testing/pressure_scenes.test.cc
+  s_692660330c23af::t_7b959366beaf2b 241,261,278-280
+tests/pressure/liquid_surface_curvature.test.cc
+  s_692660330c23af::t_c32c9ca815dc6d 188-189,194,200,207,215,259-263,276,283
+tests/pressure/pressure_scenes_one_piece.test.cc
+  s_692660330c23af::t_168e65d76ffba8 11,17,142-144,196,200-204,503-524,526-527,540,548-598,646-668,694-741
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "5c94b440a3a4ba5fe58a4c592a76d37f5cf00b42",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
