@@ -407,6 +407,7 @@ fluidity_add_test_library(
   testing/corner_places_reference.cc
   testing/curvature_cells_reference.cc
   testing/distance_to_surface_scenes.cc
+  testing/drop_scenes.cc
   testing/gpu_equation_mirror.cc
   testing/ladder_scenes.cc
   testing/liquid_surface_scenes.cc

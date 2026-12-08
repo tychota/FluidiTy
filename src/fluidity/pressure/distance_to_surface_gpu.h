@@ -4,9 +4,11 @@
 // Purpose: let pressure/distance_to_surface_cpu.cc run ComputeDistanceToSurface on the GPU without including a CUDA
 //   header.
 //
-// The curvature points of the air cells that touch liquid run on the GPU through the shared choice of curvature cell
-// and the shared point step that these launches call (the points of a cell are capped at 3 widths); Task 48b checks
-// them on a GPU.
+// The GPU form chooses the curvature cells the CPU form chooses (ComputeIsCurvatureCell: the liquid cells that touch
+// air or the grid edge and the air cells that touch liquid) and caps the distance at each curvature point at 3 widths
+// of the cell's own size level, where the other points are capped at 2 (ComputeCurvaturePointDistanceCap). Both come
+// from the shared steps these launches call, so the records are the CPU's to the bit; the GPU test compares them on
+// drops of particles.
 //
 // Idea: the CPU half has checked the call, built the arrays of the read materials on the GPU and chosen the
 //   launches. The functions here are those launches, thin loops over the per-item functions of

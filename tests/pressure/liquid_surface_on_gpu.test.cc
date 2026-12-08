@@ -11,7 +11,8 @@
 // some blocks, and a failing call must give the CPU's failure, whichever thread finds its item last.
 //
 // The scenes are those of Tasks 24 to 26 (the box of cells of 0.05 m, the creases of a big face, the sphere of 125 cell
-// blocks) and scenes that need the two block reductions: a plane whose liquid shares are raised, so that the count of
+// blocks), the drops of the curvature at the crossing (see OnGpuCrossingScenes_MatchesCpu) and scenes that need the two
+// block reductions: a plane whose liquid shares are raised, so that the count of
 // lengthened distances is above 0 and spans several warps and thread blocks (OnGpu_MatchesCpu requires it), and a
 // scene whose smallest step limit lies beyond warp 0. BlockReductions_AreExactOverAllThreads runs the two
 // reductions on known values: 256 thread indices sum to 32,640 in every thread block, and one small value of the last
@@ -45,6 +46,7 @@
 #include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/liquid_surface_gpu.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/testing/liquid_surface_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
@@ -147,6 +149,48 @@ TEST(FindLiquidSurface, OnGpu_MatchesCpu) {
     if (surface_case.has_raised_shares) {
       EXPECT_GT(cpu.lengthened_distance_count, 0U) << surface_case.name;
       EXPECT_GT(gpu.lengthened_distance_count, 0U) << surface_case.name;
+    }
+    const std::vector<std::uint64_t> words = ToFieldWords(gpu.fields);
+    WriteResultDigest("FindLiquidSurface on the GPU, " + surface_case.name, std::span<const std::uint64_t>(words));
+  }
+}
+
+// The curvature at the crossing of a liquid-to-air connection is built from the curvature of the air cells beside the
+// liquid, the flag that says an air cell holds one, and the guard on the gradient of its distance field. The scenes are
+// the static drop of 8 cell widths radius and two such drops 1 cell width apart: the cells of the GPU, with their
+// curvature and flag, are the CPU's to the bit (the same bits, since the GPU runs the steps of the CPU with contraction
+// off, and the curvature of a cell is a few operations on the 19 distances of its record, copied to the GPU as they
+// are). A scene that writes no air curvature would match a GPU half that skips the air cells, so the CPU's cells must
+// hold air cells with a curvature, and the scene of two drops air cells that have curvature points and no curvature
+// (the guard), which a GPU half that took the curvature of every air cell would give another number.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(FindLiquidSurface, OnGpuCrossingScenes_MatchesCpu) {
+  for (const SurfaceCase& surface_case : BuildCrossingSurfaceCases()) {
+    const std::unique_ptr<SurfaceScene> cpu_scene = BuildScene(RunOn::kCpu, surface_case);
+    const std::unique_ptr<SurfaceScene> gpu_scene = BuildScene(RunOn::kGpu, surface_case);
+    ASSERT_NE(cpu_scene, nullptr) << surface_case.name;
+    ASSERT_NE(gpu_scene, nullptr) << surface_case.name;
+    const CallResult cpu = ApplyToScene(*cpu_scene, cpu_scene->grid->all_blocks());
+    const CallResult gpu = ApplyToScene(*gpu_scene, gpu_scene->grid->all_blocks());
+    ASSERT_FALSE(cpu.failure.has_value()) << surface_case.name;
+    ASSERT_FALSE(gpu.failure.has_value()) << surface_case.name;
+    CheckSamePhases(surface_case.name, cpu, gpu);
+    const std::vector<CellGeometry>& cells = cpu.fields.cells;
+    const auto count_with_curvature = [&cells](CellContent content) {
+      return std::ranges::count_if(cells, [content](const CellGeometry& cell) {
+        return cell.content == content && cell.has_surface_curvature;
+      });
+    };
+    EXPECT_GT(count_with_curvature(CellContent::kLiquid), 0) << surface_case.name;
+    EXPECT_GT(count_with_curvature(CellContent::kAir), 0) << surface_case.name;
+    const auto has_unclean_air_cell = [&](const DistancesAtCurvaturePoints& record) {
+      const CellGeometry& cell = cells[record.cell_index.value];
+      return cell.content == CellContent::kAir && !cell.has_surface_curvature;
+    };
+    const std::vector<DistancesAtCurvaturePoints>& records = cpu_scene->surface_on_cpu.stored->around_surface_cells;
+    const std::ptrdiff_t unclean_air_cell_count = std::ranges::count_if(records, has_unclean_air_cell);
+    if (surface_case.surface_shape == SurfaceShape::kTwoSpheres) {
+      EXPECT_GT(unclean_air_cell_count, 0) << surface_case.name;
     }
     const std::vector<std::uint64_t> words = ToFieldWords(gpu.fields);
     WriteResultDigest("FindLiquidSurface on the GPU, " + surface_case.name, std::span<const std::uint64_t>(words));

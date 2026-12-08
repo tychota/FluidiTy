@@ -18,7 +18,7 @@
 //   distance to the liquid surface and the solid geometry of the whole grid from a function, and BuildEmptySnapshot
 //   gives a snapshot whose every cell is solid.
 // Owns:    BuildBoxGrid, BuildTwoLevelGrid, BuildTallBoxGrid, CountBlocksInLargestLayer, CellEighthParticles,
-//          BuildCellEighthParticles, PressureBuffersHeld, BuildHeldPressureBuffers, ToFieldWords,
+//          DropShape, BuildCellEighthParticles, PressureBuffersHeld, BuildHeldPressureBuffers, ToFieldWords,
 //          SurfaceDistanceFunction, SolidNormalVelocityFunction, SurfaceArrays, BuildSurfaceFromFunction,
 //          BuildOneMaterialSurfaceFromFunction, TwoLiquidSurfaces, BuildTwoLiquidSurfaces, SolidArrays,
 //          BuildSolidFromFunction, DistanceToOpenTopBox, SnapshotArrays, BuildEmptySnapshot, kEquationStepDuration,
@@ -125,6 +125,13 @@ BuildTallBoxGrid(RunOn run_on, double cell_width, grid::CellCoord cell_count);
 // Requires: `staggered_grid` is on the CPU.
 std::uint32_t CountBlocksInLargestLayer(const grid::StaggeredGrid& staggered_grid);
 
+// A sphere: its centre, m, and radius, m. A drop of liquid in air, or the cells that hold particles in
+// BuildCellEighthParticles.
+struct DropShape {
+  Vec3 centre{};
+  double radius = 0;  // m.
+};
+
 // Particles with the memory they live in and one open try that holds them grouped. `owner` is declared first, so the
 // try is destroyed first, as the try requires. Move-only.
 struct CellEighthParticles {
@@ -133,8 +140,9 @@ struct CellEighthParticles {
   std::size_t particle_count = 0;  // 8 for each cell that holds particles.
 };
 
-// Builds 8 particles in every active cell whose centre is below `z_limit` and adds them to material 0 of `materials`,
-// then groups them. The try is left open: no CommitTry.
+// Builds 8 particles in every active cell whose centre is below `z_limit`, or, when `drops` is not empty, in every
+// active cell whose centre is inside a drop (distance to the drop's centre below its radius; `z_limit` is then not
+// read), and adds them to material 0 of `materials`, then groups them. The try is left open: no CommitTry.
 //
 // Method: cells in the order of the grid's cell places, so the 8 particles of a cell have consecutive ids. Particle e
 //   of a cell, e = 0..7, sits at the cell centre plus (w/4) (sx, sy, sz), with sx = -1 or +1 for bit 0 of e being 0 or
@@ -157,7 +165,8 @@ std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthP
     const grid::StaggeredGrid& staggered_grid,
     double z_limit,
     std::span<const particles::MaterialParticlesSettings> materials,
-    const grid::StaggeredGrid* grid_on_cpu = nullptr
+    const grid::StaggeredGrid* grid_on_cpu = nullptr,
+    std::span<const DropShape> drops = {}
 );
 
 // Pressure buffers with the memory they live in. The members are in the order of their lives: the memory comes first,

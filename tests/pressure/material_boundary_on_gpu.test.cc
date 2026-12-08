@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -106,6 +107,15 @@ TEST(FindMaterialBoundaries, OnGpu_MatchesCpu) {
     CheckSameEntries(boundary_case.name, cpu, gpu);
     // A scene in which nothing is crossed would match any GPU half that writes nothing.
     EXPECT_EQ(cpu.entries.empty(), boundary_case.has_no_crossed_piece) << boundary_case.name;
+    // The jump of a crossed piece is - sigma x the curvature of the boundary: a curved boundary with a surface tension
+    // (the drops and the sphere at a size step) must hold a curvature that is not 0, or the entries would match a GPU
+    // half that wrote 0 for it.
+    const bool is_boundary_curved = boundary_case.shape == BoundaryShape::kSphere && boundary_case.surface_tension > 0;
+    if (is_boundary_curved && !boundary_case.has_no_crossed_piece) {
+      EXPECT_TRUE(std::ranges::any_of(cpu.entries, [](const MaterialBoundary& entry) {
+        return entry.surface_curvature != 0.0;
+      })) << boundary_case.name;
+    }
     if (boundary_case.has_crossed_pieces_in_several_thread_blocks) {
       EXPECT_GT(ComputeThreadBlockCountOfCrossedPieces(*cpu_scene, cpu.entries), 1U) << boundary_case.name;
     }

@@ -14,12 +14,16 @@
 //   ComputeDistanceToSurface, so a replay checks that function's own set-up too.
 //   Example: the case "BoxAllLiquidsWithTension" is a box of 8 x 8 x 8 cells of 0.05 m with particles in every cell
 //   whose centre is below 0.2 m: 4 layers of 64 cells, so 256 cells and 2,048 particles; its curvature cells are the
-//   liquid cells that touch air or the edge of the grid and the air cells that touch liquid.
+//   liquid cells that touch air or the edge of the grid and the air cells that touch liquid. The cases of
+//   BuildDropDistanceCases put the particles in drops instead of below a height, in boxes of cells of 1 mm, so that
+//   the points of an air cell beside a drop lie beyond 2 cell widths of the surface, where the cap of the curvature
+//   points (3 cell widths) and the cap of the other points (2 cell widths) differ.
 //
 // Words:
 //   case   the choices that make a scene: the grid, the liquid, the counted materials and the field
 //   scene  the grid, the particles and the buffers of one case on one processor
-// Owns:    DistanceGridKind, DistanceCase, BuildDistanceCases, DistanceScene, BuildDistanceScene,
+// Owns:    DistanceGridKind, DistanceCase, BuildDistanceCases, BuildDropDistanceCases, DistanceScene,
+// BuildDistanceScene,
 //          BuildDistanceInputs, DistanceFieldsOnCpu, ReadDistanceFields, ReplayCall, BuildReplayCall
 // Uses:    CPU-only guard (base/cpu_only.h), RunOn, TestGrid, CellEighthParticles, PressureBuffersHeld
 //          (pressure/testing/pressure_scenes.h), SurfaceDistanceInputs, SurfaceDistances (pressure/liquid_surface.h),
@@ -46,6 +50,7 @@
 #include <vector>
 
 #include "fluidity/base/run_on.h"
+#include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/particles/particle_fields.h"
@@ -60,7 +65,8 @@ namespace fluidity::pressure {
 
 // Which grid a case is built on.
 enum class DistanceGridKind : std::uint8_t {
-  // BuildBoxGrid: 8 x 8 x 8 cells of DistanceCase::box_cell_width from the origin, 8 cell blocks of one size level.
+  // BuildBoxGrid: DistanceCase::box_cell_counts cells (8 x 8 x 8 unless the case says otherwise) of
+  // DistanceCase::box_cell_width from the origin, of one size level.
   kBox,
   // BuildTwoLevelGrid: big cells of 0.2 m, 4 x 4 x 4 of them from {-0.4, -0.4, -0.4} m, the 8 with centres at -0.1 and
   // 0.1 m on each axis split into cells of 0.1 m.
@@ -79,6 +85,7 @@ struct DistanceCase {
   DistanceGridKind grid_kind = DistanceGridKind::kBox;
   std::size_t random_grid_index = 0;  // Which random grid, for kRandom.
   double box_cell_width = 0.05;  // m. The width of the cells of a kBox grid.
+  grid::CellCoord box_cell_counts = {.x = 8, .y = 8, .z = 8};  // The cells of a kBox grid on each axis; multiples of 4.
   double z_limit = 0;  // m. Every active cell whose centre is below this holds 8 particles of material 0.
   std::vector<std::uint8_t> material_is_counted;  // One entry for each of the scene's materials.
   std::uint32_t material_index = kAllLiquidMaterials;  // The field asked for.
@@ -87,12 +94,21 @@ struct DistanceCase {
   // The fewest cells with a negative centre distance, and the fewest curvature records with surface tension, that a
   // test of the case expects: a scene in which nothing is written would match a GPU half that writes nothing.
   std::size_t liquid_cells_at_least = 9;
+  // When not empty, z_limit is not read: every active cell whose centre is inside one of these drops holds the 8
+  // particles.
+  std::vector<DropShape> drops;
 };
 
 // The cases of the tests: a box with every liquid counted and with one material, a box with no counted material, two
 // size levels with and without surface tension, two random grids of four size levels, one for each field, and a
 // split cell beside the particles of another root block.
 std::vector<DistanceCase> BuildDistanceCases();
+
+// The cases of the drops of the curvature at the crossing: a drop of 8 cell widths radius in 20 x 20 x 20 cells of 1 mm
+// with every liquid counted, the same drop with one material (the cells near the surface), and two such drops whose
+// surfaces are 1 cell width apart in 40 x 20 x 20 cells. All have surface tension. They are large (125 and 250 cell
+// blocks), so only the GPU test of the distance runs them.
+std::vector<DistanceCase> BuildDropDistanceCases();
 
 // A case built on one processor. Held through a pointer, since the grid, the particles and the buffers point into each
 // other and must not move.

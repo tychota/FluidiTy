@@ -192,8 +192,19 @@ void ApplyEighthsOfCellToArrays(const grid::GridTables& tables, grid::CellPlaceI
   }
 }
 
-// Collects the particles of every active cell whose centre is below `z_limit`, in the order of the cell places.
-EighthArrays BuildEighthArrays(const grid::GridTables& tables, double z_limit) {
+// Says whether the point `centre` lies inside one of `drops`: closer to a drop's centre than its radius.
+bool ComputeIsInsideADrop(Vec3 centre, std::span<const DropShape> drops) {
+  return std::ranges::any_of(drops, [&centre](const DropShape& drop) {
+    const double dx = centre.x - drop.centre.x;
+    const double dy = centre.y - drop.centre.y;
+    const double dz = centre.z - drop.centre.z;
+    return std::sqrt((dx * dx) + (dy * dy) + (dz * dz)) < drop.radius;
+  });
+}
+
+// Collects the particles of every active cell whose centre is below `z_limit`, or inside a drop when there is one, in
+// the order of the cell places.
+EighthArrays BuildEighthArrays(const grid::GridTables& tables, double z_limit, std::span<const DropShape> drops) {
   EighthArrays arrays;
   const std::uint32_t place_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
   for (std::uint32_t place = 0; place < place_count; ++place) {
@@ -201,7 +212,9 @@ EighthArrays BuildEighthArrays(const grid::GridTables& tables, double z_limit) {
     if (!grid::ComputeIsActiveCellPlace(tables, cell)) {
       continue;
     }
-    if (grid::ComputeCellCenter(tables, cell).z < z_limit) {
+    const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+    const bool holds_particles = drops.empty() ? centre.z < z_limit : ComputeIsInsideADrop(centre, drops);
+    if (holds_particles) {
       ApplyEighthsOfCellToArrays(tables, cell, arrays);
     }
   }
@@ -297,7 +310,8 @@ std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthP
     const grid::StaggeredGrid& staggered_grid,
     double z_limit,
     std::span<const particles::MaterialParticlesSettings> materials,
-    const grid::StaggeredGrid* grid_on_cpu
+    const grid::StaggeredGrid* grid_on_cpu,
+    std::span<const DropShape> drops
 ) {
   // Steps: 1 check the request  2 collect the particles  3 build the particles and a try  4 add  5 group
   // Step 1: a GPU grid has no CPU tables, so the cells must come from a CPU grid.
@@ -311,7 +325,7 @@ std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthP
 
   // Step 2.
   const grid::GridTables tables = (grid_on_cpu != nullptr ? *grid_on_cpu : staggered_grid).tables(RunOn::kCpu);
-  const EighthArrays arrays = BuildEighthArrays(tables, z_limit);
+  const EighthArrays arrays = BuildEighthArrays(tables, z_limit, drops);
   const std::size_t particle_count = arrays.position.size();
 
   // Step 3: material 0 holds up to kTestMaxParticleCount particles, or all of these when there are more.

@@ -24,7 +24,6 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
-#include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
@@ -33,13 +32,13 @@
 #include "fluidity/pressure/air_pockets.h"
 #include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/geometry_types.h"
-#include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
+#include "fluidity/pressure/testing/drop_scenes.h"
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
@@ -55,74 +54,6 @@ constexpr double kVelocitySentinel = 3.0e7;  // m/s, in every face place of the 
 const SolveSettings kDefaultSettings;
 
 // ---- Scenes ----
-
-// The functions and numbers that describe one scene, as the builders of pressure_scenes.h take them.
-struct SceneSpec {
-  SurfaceDistanceFunction distance_to_surface = nullptr;
-  const void* surface_context = nullptr;
-  double surface_tension_max = 0;  // N/m; above 0 gives the surface its curvature points.
-  SurfaceDistanceFunction distance_to_solid = nullptr;
-  SolidNormalVelocityFunction solid_normal_velocity = nullptr;
-  const void* solid_context = nullptr;
-  double step_duration = 0;  // s.
-  std::uint32_t size_level_count = 1;
-};
-
-// Builds the grid's scene: both distance fields, the buffers, the liquid geometry of the try (FindLiquidSurface, the
-// first stage of the chain) and the input arrays, all at their defaults. Null when a builder or the stage failed.
-std::unique_ptr<EquationScene>
-BuildLiquidScene(std::expected<grid::TestGrid, grid::GridFailure> built_grid, const SceneSpec& spec) {
-  if (!built_grid.has_value()) {
-    return nullptr;
-  }
-  auto scene = std::make_unique<EquationScene>(std::move(*built_grid));
-  const grid::StaggeredGrid& staggered_grid = scene->test_grid.grid;
-  auto surface = BuildSurfaceFromFunction(
-      staggered_grid,
-      spec.distance_to_surface,
-      spec.surface_context,
-      spec.surface_tension_max
-  );
-  auto solid =
-      BuildSolidFromFunction(staggered_grid, spec.distance_to_solid, spec.solid_normal_velocity, spec.solid_context);
-  const std::uint32_t block_count = staggered_grid.counts().cell_blocks;
-  const BufferSizes sizes = {
-      .max_cells = block_count * 64,
-      .max_face_pieces = block_count * 240,
-      .max_corners = block_count * 125,
-      .max_air_pockets = 8,
-      .max_free_solids = 1,
-      .max_free_solid_pushes = 64,
-      .size_level_count = spec.size_level_count,
-  };
-  auto held = BuildHeldPressureBuffers(sizes, RunOn::kCpu);
-  auto arrays = BuildEquationSceneArrays(staggered_grid);
-  if (!surface.has_value() || !solid.has_value() || !held.has_value() || !arrays.has_value()) {
-    return nullptr;
-  }
-  scene->surface = std::move(*surface);
-  scene->solid = std::move(*solid);
-  scene->held = std::move(*held);
-  scene->arrays = std::move(*arrays);
-  const LiquidSurfaceInputs surface_inputs = {
-      .grid = &staggered_grid,
-      .blocks = staggered_grid.all_blocks(),
-      .distance_to_surface = scene->surface.distances(),
-      .solids = scene->solid.coverage(),
-      .step_start_time = 0.0,
-      .step_duration = spec.step_duration,
-      .surface_tension_max = spec.surface_tension_max,
-      .lightest_density = kEquationDensity,
-      .step_try = kEquationStepTry,
-  };
-  const std::expected<GeometrySnapshot, PressureFailure> geometry =
-      FindLiquidSurface(surface_inputs, *scene->held.buffers);
-  if (!geometry.has_value()) {
-    return nullptr;
-  }
-  scene->geometry = *geometry;
-  return scene;
-}
 
 // The scene and everything the chain wrote after FindLiquidSurface: the air pockets, the equations and the solve.
 struct SolvedScene {
@@ -471,24 +402,7 @@ TEST(PressureScenesOnePiece, DISABLED_DrivenSolidReceivingVolume_KnownOpen) {
 
 // ---- Static drop ----
 
-constexpr double kDropCellWidth = 1e-3;  // m.
-constexpr double kDropSurfaceTension = 0.0728;  // N/m.
-constexpr double kDropStepDuration = 5e-4;  // s.
 constexpr double kDropDensity = kEquationDensity;  // kg/m3.
-
-// A sphere: its centre, m, and radius, m.
-struct DropShape {
-  Vec3 centre{};
-  double radius = 0;  // m.
-};
-
-double ComputeDistanceToDropSurface(Vec3 position, const void* context) {
-  const DropShape& drop = *static_cast<const DropShape*>(context);
-  const double dx = position.x - drop.centre.x;
-  const double dy = position.y - drop.centre.y;
-  const double dz = position.z - drop.centre.z;
-  return std::sqrt((dx * dx) + (dy * dy) + (dz * dz)) - drop.radius;
-}
 
 // A drop to solve and the relative bound its check allows (1).
 struct DropCase {
@@ -496,74 +410,11 @@ struct DropCase {
   double relative_tolerance = 0;
 };
 
-double ComputeDistanceToNoSolid(Vec3 /*position*/, const void* /*context*/) {
-  return 1.0;
-}
-
-// The two drops of TwoDropShapes: a sphere each, and the distance is the smaller of the two distances.
-struct TwoDropShapes {
-  DropShape first;
-  DropShape second;
-};
-
-double ComputeDistanceToTwoDropSurfaces(Vec3 position, const void* context) {
-  const TwoDropShapes& drops = *static_cast<const TwoDropShapes*>(context);
-  return std::min(
-      ComputeDistanceToDropSurface(position, &drops.first),
-      ComputeDistanceToDropSurface(position, &drops.second)
-  );
-}
-
-// The solve, with `settings`, of the scene of a distance field `distance_to_surface` over a box of `cell_counts` cells
-// of kDropCellWidth, with surface tension and no gravity. Null when a builder or a stage but the solve failed.
-std::unique_ptr<SolvedScene> SolveDropsWith(
-    SurfaceDistanceFunction distance_to_surface,
-    const void* surface_context,
-    const grid::CellCoord& cell_counts,
-    const SolveSettings& settings
-) {
-  const SceneSpec spec = {
-      .distance_to_surface = distance_to_surface,
-      .surface_context = surface_context,
-      .surface_tension_max = kDropSurfaceTension,
-      .distance_to_solid = ComputeDistanceToNoSolid,
-      .solid_normal_velocity = nullptr,
-      .solid_context = nullptr,
-      .step_duration = kDropStepDuration,
-      .size_level_count = 1,
-  };
-  std::unique_ptr<EquationScene> scene = BuildLiquidScene(
-      BuildBoxGrid(
-          RunOn::kCpu,
-          {.x = 0.0, .y = 0.0, .z = 0.0},
-          kDropCellWidth,
-          {.x = cell_counts.x, .y = cell_counts.y, .z = cell_counts.z}
-      ),
-      spec
-  );
-  if (scene == nullptr) {
-    return nullptr;
-  }
-  scene->arrays.surface_tension_with_air = kDropSurfaceTension;
-  return SolveSceneWith(std::move(scene), settings);
-}
-
 // The solve of a drop of `radius_in_cells` cell widths in air, with surface tension and no gravity, in a cube of cells
 // that leaves 2 cells of air on each side of the drop, with `settings`. Null when a builder or a stage but the solve
 // failed.
 std::unique_ptr<SolvedScene> SolveDropWith(std::int32_t radius_in_cells, const SolveSettings& settings) {
-  const std::int32_t cell_count = (2 * radius_in_cells) + 4;
-  const double half_extent = 0.5 * cell_count * kDropCellWidth;
-  const DropShape drop = {
-      .centre = {.x = half_extent, .y = half_extent, .z = half_extent},
-      .radius = radius_in_cells * kDropCellWidth,
-  };
-  return SolveDropsWith(
-      ComputeDistanceToDropSurface,
-      &drop,
-      {.x = cell_count, .y = cell_count, .z = cell_count},
-      settings
-  );
+  return SolveSceneWith(BuildDropScene(radius_in_cells), settings);
 }
 
 // SolveDropWith the default settings.
@@ -571,31 +422,11 @@ std::unique_ptr<SolvedScene> SolveDrop(std::int32_t radius_in_cells) {
   return SolveDropWith(radius_in_cells, kDefaultSettings);
 }
 
-// Two drops of the same radius side by side on x.
-struct TwoDropCase {
-  std::int32_t radius_in_cells = 0;  // Cell widths.
-  std::int32_t separation_in_cells = 0;  // Cell widths between the two surfaces, on x.
-};
-
 // The solve of two drops of `drop_case.radius_in_cells` cell widths whose surfaces are
 // `drop_case.separation_in_cells` cell widths apart on x, in a box of 40 cells on x (a multiple of 4) and 2 R + 4 on y
 // and z. The first drop's surface is 2 cells from the low x edge. Null when a builder or a stage but the solve failed.
 std::unique_ptr<SolvedScene> SolveTwoDrops(const TwoDropCase& drop_case) {
-  const std::int32_t cell_count_yz = (2 * drop_case.radius_in_cells) + 4;
-  const double centre_yz = 0.5 * cell_count_yz * kDropCellWidth;
-  const double radius = drop_case.radius_in_cells * kDropCellWidth;
-  const double first_centre_x = (2 * kDropCellWidth) + radius;
-  const double second_centre_x = first_centre_x + (2 * radius) + (drop_case.separation_in_cells * kDropCellWidth);
-  const TwoDropShapes drops = {
-      .first = {.centre = {.x = first_centre_x, .y = centre_yz, .z = centre_yz}, .radius = radius},
-      .second = {.centre = {.x = second_centre_x, .y = centre_yz, .z = centre_yz}, .radius = radius},
-  };
-  return SolveDropsWith(
-      ComputeDistanceToTwoDropSurfaces,
-      &drops,
-      {.x = 40, .y = cell_count_yz, .z = cell_count_yz},
-      kDefaultSettings
-  );
+  return SolveSceneWith(BuildTwoDropScene(drop_case), kDefaultSettings);
 }
 
 // The largest relative difference between the curvature at the crossing of a liquid-to-air connection, the one its

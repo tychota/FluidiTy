@@ -34,6 +34,7 @@
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/surface_tension.h"
+#include "fluidity/pressure/testing/drop_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 #include "fluidity/pressure/viscosity_geometry.h"
 
@@ -134,6 +135,13 @@ double ComputeDistanceToLiquid(Vec3 position, const void* context) {
       return position.z - surface_case.plane_height;
     case SurfaceShape::kSphere:
       return math::Length(position - surface_case.sphere_centre) - surface_case.sphere_radius;
+    case SurfaceShape::kTwoSpheres: {
+      const TwoDropShapes drops = {
+          .first = {.centre = surface_case.sphere_centre, .radius = surface_case.sphere_radius},
+          .second = {.centre = surface_case.second_sphere_centre, .radius = surface_case.sphere_radius},
+      };
+      return ComputeDistanceToTwoDropSurfaces(position, &drops);
+    }
     case SurfaceShape::kEverywhereLiquid:
       return -1.0;
     case SurfaceShape::kCrease: {
@@ -210,7 +218,8 @@ BufferSizes BuildSizesForBlocks(std::uint32_t block_count, bool has_viscous_ingr
 std::expected<grid::TestGrid, grid::GridFailure> BuildGridOfCase(RunOn run_on, const SurfaceCase& surface_case) {
   if (surface_case.grid_kind == SurfaceGridKind::kBox) {
     const std::int32_t cells = surface_case.cells_per_axis;
-    return BuildBoxGrid(run_on, {}, surface_case.cell_width, {.x = cells, .y = cells, .z = cells});
+    const std::int32_t cells_on_x = surface_case.cells_along_x == 0 ? cells : surface_case.cells_along_x;
+    return BuildBoxGrid(run_on, {}, surface_case.cell_width, {.x = cells_on_x, .y = cells, .z = cells});
   }
   const contact::DomainBox split_box = {
       .low_corner = {.x = -0.2, .y = -0.2, .z = -0.2},
@@ -476,6 +485,38 @@ std::vector<SurfaceCase> BuildSurfaceCases() {
   raised_shares.plane_height = 0.053;
   raised_shares.has_raised_shares = true;
   cases.push_back(std::move(raised_shares));
+  return cases;
+}
+
+std::vector<SurfaceCase> BuildCrossingSurfaceCases() {
+  constexpr std::int32_t kRadiusInCells = 8;
+  const TwoDropCase two_drops = {.radius_in_cells = kRadiusInCells, .separation_in_cells = 1};
+  const TwoDropShapes two_drop_shapes = BuildTwoDropShapes(two_drops);
+  const DropShape one_drop = BuildDropShape(kRadiusInCells);
+  SurfaceCase static_drop = BuildCase(
+      "StaticDropEightWidths",
+      SurfaceGridKind::kBox,
+      SurfaceShape::kSphere,
+      SolidShape::kNone,
+      SolidVelocity::kNone,
+      false,
+      kWaterSurfaceTension
+  );
+  static_drop.cell_width = kDropCellWidth;
+  static_drop.cells_per_axis = ComputeDropCellCount(kRadiusInCells);
+  static_drop.sphere_centre = one_drop.centre;
+  static_drop.sphere_radius = one_drop.radius;
+  static_drop.step_duration = kDropStepDuration;
+  SurfaceCase two_drops_apart = static_drop;
+  two_drops_apart.name = "TwoDropsOneWidthApart";
+  two_drops_apart.surface_shape = SurfaceShape::kTwoSpheres;
+  two_drops_apart.cells_along_x = ComputeTwoDropCellCounts(two_drops).x;
+  two_drops_apart.sphere_centre = two_drop_shapes.first.centre;
+  two_drops_apart.second_sphere_centre = two_drop_shapes.second.centre;
+  two_drops_apart.sphere_radius = two_drop_shapes.first.radius;
+  std::vector<SurfaceCase> cases;
+  cases.push_back(std::move(static_drop));
+  cases.push_back(std::move(two_drops_apart));
   return cases;
 }
 

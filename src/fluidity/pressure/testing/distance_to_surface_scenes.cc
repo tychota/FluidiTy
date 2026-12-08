@@ -29,6 +29,7 @@
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/surface_tension.h"
+#include "fluidity/pressure/testing/drop_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
@@ -59,6 +60,7 @@ DistanceCase BuildSmallCase(
       .material_is_counted = std::move(material_is_counted),
       .material_index = material_index,
       .surface_tension_max = surface_tension_max,
+      .drops = {},
   };
 }
 
@@ -71,6 +73,7 @@ DistanceCase BuildRandomCase(std::string name, std::size_t random_grid_index, st
       .material_is_counted = {1, 1},
       .material_index = material_index,
       .surface_tension_max = kWaterSurfaceTension,
+      .drops = {},
   };
 }
 
@@ -103,7 +106,7 @@ BufferSizes BuildSizesForBlocks(std::uint32_t block_count) {
 // The grid of a box case or a case of two size levels on `run_on`.
 std::expected<grid::TestGrid, grid::GridFailure> BuildSmallGrid(RunOn run_on, const DistanceCase& distance_case) {
   if (distance_case.grid_kind == DistanceGridKind::kBox) {
-    return BuildBoxGrid(run_on, {}, distance_case.box_cell_width, {.x = 8, .y = 8, .z = 8});
+    return BuildBoxGrid(run_on, {}, distance_case.box_cell_width, distance_case.box_cell_counts);
   }
   if (distance_case.grid_kind == DistanceGridKind::kSplitBesideParticles) {
     const contact::DomainBox split_cell = {
@@ -235,6 +238,38 @@ std::vector<DistanceCase> BuildDistanceCases() {
   return cases;
 }
 
+std::vector<DistanceCase> BuildDropDistanceCases() {
+  constexpr std::int32_t kRadiusInCells = 8;
+  const std::int32_t cell_count = ComputeDropCellCount(kRadiusInCells);
+  const grid::CellCoord one_drop_cells = {.x = cell_count, .y = cell_count, .z = cell_count};
+  const TwoDropCase two_drops = {.radius_in_cells = kRadiusInCells, .separation_in_cells = 1};
+  const TwoDropShapes two_drop_shapes = BuildTwoDropShapes(two_drops);
+  std::vector<DistanceCase> cases;
+  for (const bool is_one_material : {false, true}) {
+    cases.push_back({
+        .name = is_one_material ? "DropEightWidthsOneMaterial" : "DropEightWidthsAllLiquids",
+        .grid_kind = DistanceGridKind::kBox,
+        .box_cell_width = kDropCellWidth,
+        .box_cell_counts = one_drop_cells,
+        .material_is_counted = {1, 1},
+        .material_index = is_one_material ? 0U : kAllLiquidMaterials,
+        .surface_tension_max = kWaterSurfaceTension,
+        .drops = {BuildDropShape(kRadiusInCells)},
+    });
+  }
+  cases.push_back({
+      .name = "TwoDropsOneWidthApartAllLiquids",
+      .grid_kind = DistanceGridKind::kBox,
+      .box_cell_width = kDropCellWidth,
+      .box_cell_counts = ComputeTwoDropCellCounts(two_drops),
+      .material_is_counted = {1, 1},
+      .material_index = kAllLiquidMaterials,
+      .surface_tension_max = kWaterSurfaceTension,
+      .drops = {two_drop_shapes.first, two_drop_shapes.second},
+  });
+  return cases;
+}
+
 std::expected<std::unique_ptr<DistanceScene>, PressureFailure>
 BuildDistanceScene(RunOn run_on, const DistanceCase& distance_case) {
   if (distance_case.material_is_counted.size() != kMaterialCount) {
@@ -247,7 +282,14 @@ BuildDistanceScene(RunOn run_on, const DistanceCase& distance_case) {
     return std::unexpected(grids.error());
   }
   const std::vector<particles::MaterialParticlesSettings> materials = BuildLiquids();
-  auto eighths = BuildCellEighthParticles(run_on, *scene->grid, distance_case.z_limit, materials, scene->grid_on_cpu);
+  auto eighths = BuildCellEighthParticles(
+      run_on,
+      *scene->grid,
+      distance_case.z_limit,
+      materials,
+      scene->grid_on_cpu,
+      distance_case.drops
+  );
   if (!eighths.has_value()) {
     return std::unexpected(ToPressureFailure(eighths.error()));
   }

@@ -31,15 +31,16 @@
 //          ComputeDistanceToCreaseSolid, ComputeDistanceToCreaseSurface, BuildFlatSolidNormal, ComputeFlatSolidOffset,
 //          kCurvatureCellWidth, kCurvatureCellsPerAxis, kCurvatureSphereRadius, BuildCurvatureSphereCentre,
 //          SurfaceGridKind, SurfaceShape, SolidShape, SolidVelocity, SurfaceCase, BuildSurfaceCases,
-//          BuildFailingSurfaceCases, SurfaceScene, BuildSurfaceScene, BuildSurfaceInputs, SurfaceFieldsOnCpu,
-//          ViscousArrays, ReadSurfaceFields, SurfaceReplay, BuildSurfaceReplay
+//          BuildFailingSurfaceCases, BuildCrossingSurfaceCases, SurfaceScene, BuildSurfaceScene, BuildSurfaceInputs,
+//          SurfaceFieldsOnCpu, ViscousArrays, ReadSurfaceFields, SurfaceReplay, BuildSurfaceReplay
 // Uses:    CPU-only guard (base/cpu_only.h), RunOn, TestGrid, SurfaceArrays, SolidArrays, PressureBuffersHeld
 //          (pressure/testing/pressure_scenes.h), LiquidSurfaceInputs (pressure/liquid_surface.h), LiquidSurfaceCall
 //          (pressure/liquid_surface_steps.h), CellGeometry, FacePieceGeometry (pressure/geometry_types.h),
 //          CellEighthGeometry, FacePieceCentre (pressure/viscosity_geometry.h), DistancesAtCurvaturePoints
 //          (pressure/surface_tension.h), PressureFailure, PressureBuffers
 // Implementation uses: BuildBoxGrid, BuildTwoLevelGrid, BuildSurfaceFromFunction, BuildSolidFromFunction,
-//          BuildHeldPressureBuffers (pressure/testing/pressure_scenes.h), BuildRunMemory (base/run_memory.h)
+//          BuildHeldPressureBuffers (pressure/testing/pressure_scenes.h), BuildRunMemory (base/run_memory.h),
+//          ComputeDistanceToTwoDropSurfaces, BuildDropShape, BuildTwoDropShapes (pressure/testing/drop_scenes.h)
 // Used by: the tests of FindLiquidSurface (the library fluidity_pressure_test_support), never the library itself
 // Read:    docs/method-paper/fluidity-method.typ <sec-liquid-surface>
 
@@ -141,6 +142,9 @@ enum class SurfaceGridKind : std::uint8_t {
 enum class SurfaceShape : std::uint8_t {
   kPlane,  // Liquid below the plane z = SurfaceCase::plane_height.
   kSphere,  // Liquid inside the sphere of SurfaceCase::sphere_radius around SurfaceCase::sphere_centre.
+  // Liquid inside either of two spheres of SurfaceCase::sphere_radius, around SurfaceCase::sphere_centre and
+  // SurfaceCase::second_sphere_centre (ComputeDistanceToTwoDropSurfaces).
+  kTwoSpheres,
   kEverywhereLiquid,  // The distance is -1 m at every point: no air anywhere, the grid edge is the surface.
   kCrease,  // The surface field of BuildCreaseFields(SurfaceCase::crease_axis).
 };
@@ -177,9 +181,12 @@ struct SurfaceCase {
   double step_duration = 0.01;  // s.
   double plane_height = 0.137;  // m, world, for kPlane, and the scale of the solid of kSlanted.
   Vec3 sphere_centre = {.x = 0.3, .y = 0.25, .z = 0.2};  // m, world, for kSphere.
-  double sphere_radius = 0.28;  // m, for kSphere.
+  double sphere_radius = 0.28;  // m, for kSphere and kTwoSpheres.
+  Vec3 second_sphere_centre = {};  // m, world, for kTwoSpheres.
   double cell_width = 0.1;  // m, of the cells of a kBox grid.
   std::int32_t cells_per_axis = 8;  // Cells of a kBox grid along each axis; a multiple of 4.
+  // Cells of a kBox grid along x; 0 means cells_per_axis. A multiple of 4.
+  std::int32_t cells_along_x = 0;
   Axis crease_axis = Axis::kX;  // For kCrease.
   // The case has liquid shares that the call raises to the smallest share: the count of lengthened distances is above
   // 0, and a test requires it.
@@ -191,6 +198,14 @@ struct SurfaceCase {
 
 // The cases whose call succeeds: planes and spheres on both grids, with and without solid, tension and viscosity.
 std::vector<SurfaceCase> BuildSurfaceCases();
+
+// The cases of the curvature at the crossing, which the GPU test of the surface runs beside those above: a drop of 8
+// cell widths radius (the static drop of the pressure scenes) and two such drops whose surfaces are 1 cell width apart,
+// in boxes of cells of 1 mm with surface tension and no solid. Their curvature points are capped at 3 cell widths, as
+// the particle search caps them, and air cells beside the liquid hold a curvature. The case of two drops also holds
+// air cells between them whose distance field is not clean, which have curvature points and no curvature. They are
+// large (125 and 250 cell blocks), so only the GPU test runs them.
+std::vector<SurfaceCase> BuildCrossingSurfaceCases();
 
 // The cases whose call fails, each in another pass (the names say which).
 std::vector<SurfaceCase> BuildFailingSurfaceCases();

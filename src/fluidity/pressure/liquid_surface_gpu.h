@@ -100,15 +100,15 @@ RunOnCallStatus ApplyCellEighthsOnGpu(const LiquidSurfaceCall& call, LiquidSurfa
 // ApplyClipFacePiecesOnGpu, with face_piece_centres not null.
 RunOnCallStatus ApplyFacePieceCentresOnGpu(const LiquidSurfaceCall& call, LiquidSurfaceGpuState* state);
 
-// The curvature at the crossing of a liquid-to-air connection runs on the GPU through the per-item steps that this
-// pass and the distance and equation passes call, which are shared; Task 48b checks it on a GPU.
-//
-// Runs pass 5 over every cell place of call.blocks, writing surface_curvature of call.cells for the surface cells and
-// the air cells with curvature points,
-// offering the key of each failing item, and lowering state->smallest_step_limit_bits to the smallest step limit (a
-// block minimum of the bits, then one atomic minimum for the block). Requires: as ApplyClipCellsOnGpu, after pass 1
-// (the cells' content), with curvature.records in GPU memory holding curvature.record_count entries in ascending cell
-// place.
+// Runs pass 5 over every cell place of call.blocks, writing surface_curvature of call.cells and setting
+// has_surface_curvature for the surface cells and for the air cells with curvature points, through the shared step
+// ApplyCurvatureAt, as the CPU form does. An air cell whose distance field has no clean direction (a gradient shorter
+// than kMinAirGradientLength) keeps curvature 0 and no flag, and its connections take the liquid cell's curvature. It
+// offers the key of each failing item, and lowers state->smallest_step_limit_bits to the smallest step limit (a block
+// minimum of the bits, then one atomic minimum for the block). The GPU test compares the cells, flag included, to the
+// bit on a drop and on two drops a cell width apart.
+// Requires: as ApplyClipCellsOnGpu, after pass 1 (the cells' content), with curvature.records in GPU memory holding
+// curvature.record_count entries in ascending cell place.
 RunOnCallStatus
 ApplyCurvatureOnGpu(const LiquidSurfaceCall& call, const CurvatureCall& curvature, LiquidSurfaceGpuState* state);
 
