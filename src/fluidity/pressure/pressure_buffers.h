@@ -49,6 +49,10 @@ struct BufferSizes {
   std::uint32_t max_corners = 0;  // Corner places: 125 per cell block.
   std::uint32_t max_air_pockets = 0;  // Air pockets the step may track.
   std::uint32_t max_free_solids = 0;  // Free solids that take part in the pressure solve.
+  // Pushes (FreeSolidPush, one per cell and free solid) that the equations of one build may list, all solids together.
+  // 0 rejects every push: BuildPressureEquations fails with kBadInput for a list longer than this. On the GPU the
+  // solve's arrays of the pushes are built for this limit.
+  std::uint32_t max_free_solid_pushes = 0;
   // Liquid materials that touch another liquid material: 0, or 2 and up. Each one gets its own corner and centre
   // distances.
   std::uint32_t max_boundary_materials = 0;

@@ -10,6 +10,7 @@
 #include <expected>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -435,6 +436,57 @@ TEST(SolvePressure, SealedBoxWhoseShareIsNearTheLimit_IsAcceptedWithTheShareCoun
   ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error().error) << " " << result.error().magnitude;
   EXPECT_LE(result->report.max_volume_error_rate, SolveSettings{}.max_volume_error_rate);
   EXPECT_EQ(outputs->arrays.step_try, equations->step_try);
+}
+
+// A push of `solid` on `equation`, with the entries that the lists never read left at 0.
+FreeSolidPush BuildPush(std::uint32_t solid, std::uint32_t equation) {
+  return {.solid_index = solid, .equation_index = equation};
+}
+
+// Solid 0 pushes equations 3 and 70 and solid 1 pushes equation 3, with two cell blocks that start at equations 0 and
+// 64: three groups (a solid's run in one block), solid 0 has the first two and solid 1 the third, and equation 3 lists
+// pushes 0 then 2.
+TEST(BuildFreeSolidLists, TwoSolidsAndTwoBlocks_GroupByBlockAndListByEquation) {
+  const std::vector<FreeSolidPush> pushes = {BuildPush(0, 3), BuildPush(0, 70), BuildPush(1, 3)};
+  const std::vector<std::uint32_t> first_of_block = {0, 64};
+  const FreeSolidLists lists = BuildFreeSolidLists(pushes, 2, 100, first_of_block);
+  EXPECT_EQ(lists.group_first_push, (std::vector<std::uint32_t>{0, 1, 2, 3}));
+  EXPECT_EQ(lists.solid_first_group, (std::vector<std::uint32_t>{0, 2, 3}));
+  EXPECT_EQ(lists.push_order, (std::vector<std::uint32_t>{0, 2, 1}));
+  ASSERT_EQ(lists.push_starts.size(), 101U);
+  EXPECT_EQ(lists.push_starts[3], 0U);
+  EXPECT_EQ(lists.push_starts[4], 2U);
+  EXPECT_EQ(lists.push_starts[70], 2U);
+  EXPECT_EQ(lists.push_starts[71], 3U);
+  EXPECT_EQ(lists.push_starts[100], 3U);
+}
+
+// Several pushes of one solid in one block are one group, in push order; a solid with no push has an empty run of
+// groups; and a block with no equation (its first equation equals the next block's) never owns an equation.
+TEST(BuildFreeSolidLists, SeveralPushesInOneBlockAndASolidWithNoPush_AreOneGroupAndAnEmptyRun) {
+  const std::vector<FreeSolidPush> pushes = {
+      BuildPush(0, 1),
+      BuildPush(0, 1),
+      BuildPush(0, 2),
+      BuildPush(2, 5),
+  };
+  const std::vector<std::uint32_t> first_of_block = {0, 0, 4};
+  const FreeSolidLists lists = BuildFreeSolidLists(pushes, 3, 8, first_of_block);
+  // Equations 1 and 2 lie in block 1 (the empty block 0 has the same first equation), equation 5 in block 2.
+  EXPECT_EQ(lists.group_first_push, (std::vector<std::uint32_t>{0, 3, 4}));
+  EXPECT_EQ(lists.solid_first_group, (std::vector<std::uint32_t>{0, 1, 1, 2}));
+  EXPECT_EQ(lists.push_order, (std::vector<std::uint32_t>{0, 1, 2, 3}));
+  EXPECT_EQ(lists.push_starts[1], 0U);
+  EXPECT_EQ(lists.push_starts[2], 2U);
+  EXPECT_EQ(lists.push_starts[3], 3U);
+}
+
+TEST(BuildFreeSolidLists, NoPush_GivesEmptyRuns) {
+  const FreeSolidLists lists = BuildFreeSolidLists({}, 2, 4, {});
+  EXPECT_EQ(lists.group_first_push, (std::vector<std::uint32_t>{0}));
+  EXPECT_EQ(lists.solid_first_group, (std::vector<std::uint32_t>{0, 0, 0}));
+  EXPECT_TRUE(lists.push_order.empty());
+  EXPECT_EQ(lists.push_starts, (std::vector<std::uint32_t>{0, 0, 0, 0, 0}));
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

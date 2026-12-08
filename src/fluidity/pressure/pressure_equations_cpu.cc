@@ -28,12 +28,14 @@
 
 #if defined(FLUIDITY_HAS_GPU)
 #include <functional>
+#include <initializer_list>
 #include <utility>
 
 #include "fluidity/base/run_on_call.h"
 #include "fluidity/base/stable_order.h"
 #include "fluidity/pressure/failure_mapping.h"
 #include "fluidity/pressure/pressure_equations_gpu.h"
+#include "fluidity/pressure/pressure_solve_internal.h"
 #include "fluidity/pressure/pressure_status_record.h"
 #endif
 
@@ -258,8 +260,9 @@ ApplyConnectionPass(const EquationCall& call, std::uint32_t face_place_count, Ce
   return connection_count;
 }
 
-// For this file only: step 6b. Checks that the free solids fit the buffers (one G and one push sum each) and that the
-// motion before pressure, when given, holds 6 numbers for each free solid. The magnitude is the offending count.
+// For this file only: step 6b. Checks that the free solids fit the buffers (one G and one push sum each), that the
+// pushes are no more than the buffers' limit (max_free_solid_pushes) and that the motion before pressure, when given,
+// holds 6 numbers for each free solid. The magnitude is the offending count.
 std::expected<void, PressureFailure>
 CheckFreeSolidsFitTheBuffers(const EquationInputs& inputs, const PressureBuffers& buffers) {
   const PressureArrays& arrays = ToPressureArrays(buffers);
@@ -269,6 +272,10 @@ CheckFreeSolidsFitTheBuffers(const EquationInputs& inputs, const PressureBuffers
       && free_solid_count <= std::numeric_limits<std::uint32_t>::max();
   if (!do_solids_fit) {
     return BuildFailure(PressureError::kBadInput, static_cast<double>(free_solid_count));
+  }
+  const std::size_t push_count = inputs.free_solid_pushes.size();
+  if (push_count > arrays.max_free_solid_pushes) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(push_count));
   }
   const std::size_t motion_count = inputs.free_solid_motion_before_pressure.size();
   const bool is_motion_sized = motion_count == 0 || motion_count == 6 * free_solid_count;
@@ -983,6 +990,75 @@ ApplyFreeSolidPassesOnGpu(const EquationInputs& inputs, std::uint32_t equation_c
   return ApplyPushPass(inputs.free_solid_pushes, inputs.free_solids.size(), equation_count);
 }
 
+// For this file only: writes `values` to the first entries of `buffer` on the GPU; nothing for an empty list.
+template <BufferValue Value>
+std::expected<void, PressureFailure> WriteListToGpu(const std::vector<Value>& values, Buffer<Value>& buffer) {
+  if (values.empty()) {
+    return {};
+  }
+  if (const std::expected<void, BufferError> written = WriteBuffer<Value>(std::span<const Value>(values), buffer);
+      !written.has_value()) {
+    return BuildBufferFailure(written.error(), values.size() * sizeof(Value));
+  }
+  return {};
+}
+
+// For this file only: fills the buffers' free solid arrays for this build, once, on the GPU: the pushes, the lists the
+// solve gathers them by (BuildFreeSolidLists) and the record of where they end. The block of each push's equation
+// comes from the first equation of each cell block, the one array read back, and only when there is a push. A build
+// without free solids leaves the record empty. The pushes are checked and fit the buffers (ApplyFreeSolidPassesOnGpu,
+// CheckFreeSolidsFitTheBuffers).
+std::expected<void, PressureFailure>
+ApplyFreeSolidArraysOnGpu(const EquationInputs& inputs, std::uint32_t equation_count, PressureArrays& arrays) {
+  arrays.free_solids = FreeSolidArrays{};
+  const auto solid_count = static_cast<std::uint32_t>(inputs.free_solids.size());
+  if (solid_count == 0) {
+    return {};
+  }
+  const std::span<const FreeSolidPush> pushes = inputs.free_solid_pushes;
+  std::vector<std::uint32_t> first_equation_of_block;
+  if (!pushes.empty()) {
+    first_equation_of_block.assign(arrays.equation_arrays.cell_block_count, 0);
+    if (const std::expected<void, BufferError> read = ReadBuffer<std::uint32_t>(
+            arrays.first_equation_of_block,
+            0,
+            std::span<std::uint32_t>(first_equation_of_block)
+        );
+        !read.has_value()) {
+      return BuildBufferFailure(read.error(), first_equation_of_block.size() * sizeof(std::uint32_t));
+    }
+  }
+  const FreeSolidLists lists = BuildFreeSolidLists(pushes, solid_count, equation_count, first_equation_of_block);
+  std::vector<FreeSolidPush> push_values;
+  push_values.reserve(pushes.size());
+  for (const FreeSolidPush& push : pushes) {
+    push_values.push_back(push);
+  }
+  for (const std::expected<void, PressureFailure>& written : {
+           WriteListToGpu(push_values, arrays.free_solid_pushes),
+           WriteListToGpu(lists.push_starts, arrays.free_solid_push_starts),
+           WriteListToGpu(lists.push_order, arrays.free_solid_push_order),
+           WriteListToGpu(lists.group_first_push, arrays.free_solid_group_first_push),
+           WriteListToGpu(lists.solid_first_group, arrays.free_solid_first_group),
+       }) {
+    if (!written.has_value()) {
+      return written;
+    }
+  }
+  arrays.free_solids = {
+      .pushes = arrays.free_solid_pushes.data(),
+      .push_starts = arrays.free_solid_push_starts.data(),
+      .push_order = arrays.free_solid_push_order.data(),
+      .group_first_push = arrays.free_solid_group_first_push.data(),
+      .solid_first_group = arrays.free_solid_first_group.data(),
+      .group_partials = arrays.free_solid_group_partials.data(),
+      .velocity_changes = arrays.free_solid_velocity_changes.data(),
+      .push_count = static_cast<std::uint32_t>(pushes.size()),
+      .group_count = static_cast<std::uint32_t>(lists.group_first_push.size() - 1),
+  };
+  return {};
+}
+
 // For this file only: the totals of the blobs of `stages.work.values` in work.totals, as ApplyGroupTotalsOfBlobs sums
 // them (design step 20): the equations listed by blob (BuildGroupsByDestination: ascending blob, each in ascending
 // equation), one partial for each run of one blob in one cell block, a tree over each blob's partials.
@@ -1245,6 +1321,11 @@ std::expected<EquationCounts, PressureFailure> BuildOnGpu(
           ApplyFreeSolidPassesOnGpu(inputs, stages->equation_count, arrays);
       !solids.has_value()) {
     return std::unexpected(solids.error());
+  }
+  if (const std::expected<void, PressureFailure> filled =
+          ApplyFreeSolidArraysOnGpu(inputs, stages->equation_count, arrays);
+      !filled.has_value()) {
+    return std::unexpected(filled.error());
   }
   const std::expected<std::uint32_t, PressureFailure> blob_count =
       BuildBlobsOnGpu(*stages, inputs.free_solid_pushes, order_buffers);

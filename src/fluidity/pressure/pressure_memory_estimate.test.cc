@@ -26,6 +26,7 @@ BufferSizes BuildTenBlockSizes(bool has_viscous_ingredient) {
       .max_corners = 1250,
       .max_air_pockets = 8,
       .max_free_solids = 3,
+      .max_free_solid_pushes = 20,
       .max_boundary_materials = 2,
       .has_viscous_ingredient = has_viscous_ingredient,
       .size_level_count = grid::kMaxSizeLevels,
@@ -331,8 +332,8 @@ TEST(BuildPressureMemoryEstimate, OnGpuEntries_CountedWithoutAGpu) {
   // The estimate reads constants only, so it holds the GPU's working buffers on a machine with no GPU.
   const std::vector<MemoryEstimateEntry> on_gpu = BuildPressureMemoryEstimate(BuildTenBlockSizes(false), RunOn::kGpu);
   const std::vector<MemoryEstimateEntry> on_cpu = BuildPressureMemoryEstimate(BuildTenBlockSizes(false), RunOn::kCpu);
-  // The GPU half of the ladder has five entries and the solve two that a CPU run does not.
-  ASSERT_EQ(on_gpu.size(), on_cpu.size() + 7U);
+  // The GPU half of the ladder has five entries, the solve two and the free solids eight that a CPU run does not.
+  ASSERT_EQ(on_gpu.size(), on_cpu.size() + 15U);
   EXPECT_GT(FindEntry(on_gpu, "pressure: sum buffers").given_count, 0U);
   EXPECT_EQ(FindEntry(on_cpu, "pressure: sum buffers").given_count, 0U);
   EXPECT_NE(
@@ -370,6 +371,45 @@ TEST(BuildPressureMemoryEstimate, LadderGpuEntries_AreInTheGpuEstimateOnly) {
   EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: solve launch state"), 56U);
   CheckEntryIsOnlyOnGpu(on_gpu, on_cpu, "pressure: solve scalars");
   CheckEntryIsOnlyOnGpu(on_gpu, on_cpu, "pressure: solve launch state");
+}
+
+TEST(BuildPressureMemoryEstimate, FreeSolidEntries_FollowTheSolidAndPushLimits) {
+  // At ten blocks, 3 free solids and 20 pushes: a push is 56 bytes, a push sum 48, the record 64.
+  const std::vector<MemoryEstimateEntry> on_gpu = BuildPressureMemoryEstimate(BuildTenBlockSizes(false), RunOn::kGpu);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: pushes"), 20U * 56U);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: push starts"), 641U * 4U);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: push order"), 20U * 4U);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: group first push"), 21U * 4U);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: first group"), 4U * 4U);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: group partials"), 6U * 20U * 8U);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: velocity changes"), 3U * 48U);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: term record"), 64U);
+}
+
+TEST(BuildPressureMemoryEstimate, FreeSolidEntries_AreInTheGpuEstimateOnly) {
+  const std::vector<MemoryEstimateEntry> on_gpu = BuildPressureMemoryEstimate(BuildTenBlockSizes(false), RunOn::kGpu);
+  const std::vector<MemoryEstimateEntry> on_cpu = BuildPressureMemoryEstimate(BuildTenBlockSizes(false), RunOn::kCpu);
+  for (const std::string_view name : {
+           "pressure: free solids: pushes",
+           "pressure: free solids: push starts",
+           "pressure: free solids: push order",
+           "pressure: free solids: group first push",
+           "pressure: free solids: first group",
+           "pressure: free solids: group partials",
+           "pressure: free solids: velocity changes",
+           "pressure: free solids: term record",
+       }) {
+    CheckEntryIsOnlyOnGpu(on_gpu, on_cpu, name);
+  }
+}
+
+TEST(BuildPressureMemoryEstimate, LargerPushLimit_GrowsThePushArraysAndNothingElseOfTheSolids) {
+  BufferSizes more_pushes = BuildTenBlockSizes(false);
+  more_pushes.max_free_solid_pushes = 30;
+  const std::vector<MemoryEstimateEntry> on_gpu = BuildPressureMemoryEstimate(more_pushes, RunOn::kGpu);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: pushes"), 30U * 56U);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: group partials"), 6U * 30U * 8U);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: velocity changes"), 3U * 48U);
 }
 
 TEST(BuildPressureMemoryEstimate, LaterLimits_CountTheOnePieceEntriesOnly) {

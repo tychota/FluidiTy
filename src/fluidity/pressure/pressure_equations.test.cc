@@ -56,6 +56,7 @@ BufferSizes BuildSizesForBlocks(std::uint32_t block_count) {
       .max_corners = block_count * 125,
       .max_air_pockets = 8,
       .max_free_solids = 3,
+      .max_free_solid_pushes = 64,
       .size_level_count = 1,
   };
 }
@@ -1446,6 +1447,26 @@ SolidScene BuildSolidScene() {
   };
   scene.arrays.free_solid_pushes = {first_push, second_push};
   return result;
+}
+
+// The buffers' push limit (BufferSizes::max_free_solid_pushes) is the longest list of pushes a build takes, and 0 takes
+// none. The scene lists two pushes; its buffers were built for 64, so the test lowers the limit the buffers keep.
+TEST(BuildPressureEquations, MorePushesThanTheLimit_IsBadInputWithTheCount) {
+  for (const std::uint32_t limit : {0U, 1U}) {
+    SolidScene solid = BuildSolidScene();
+    ASSERT_NE(solid.scene, nullptr);
+    HandScene& scene = *solid.scene;
+    ToPressureArrays(*scene.held.buffers).max_free_solid_pushes = limit;
+    const auto built = BuildPressureEquations(scene.inputs(), *scene.held.buffers);
+    ASSERT_FALSE(built.has_value()) << limit;
+    EXPECT_EQ(built.error().error, PressureError::kBadInput) << limit;
+    EXPECT_EQ(built.error().magnitude, 2.0) << limit;
+    EXPECT_EQ(ReadBuildNumber(*scene.held.buffers), 0U) << limit;
+  }
+  SolidScene fits = BuildSolidScene();
+  ASSERT_NE(fits.scene, nullptr);
+  ToPressureArrays(*fits.scene->held.buffers).max_free_solid_pushes = 2;
+  EXPECT_TRUE(BuildPressureEquations(fits.scene->inputs(), *fits.scene->held.buffers).has_value());
 }
 
 TEST(BuildPressureEquations, FreeSolid_StoresGOnceAndGivesTheProductTheInertiaTerm) {

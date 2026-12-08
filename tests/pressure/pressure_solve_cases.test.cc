@@ -95,6 +95,7 @@ std::unique_ptr<EquationScene> BuildSealedCube(CubeLayout layout, double carried
       .max_corners = block_count * 125,
       .max_air_pockets = 1,
       .max_free_solids = 1,
+      .max_free_solid_pushes = 64,
       .size_level_count = layout == CubeLayout::kUniform ? 1U : 2U,
   };
   auto held = BuildHeldPressureBuffers(sizes, RunOn::kCpu);

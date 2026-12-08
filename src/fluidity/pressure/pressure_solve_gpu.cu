@@ -92,6 +92,10 @@ __global__ void ResetProgress(ProgressRecord* progress, SolveScalars* scalars) {
   *scalars = SolveScalars{};
 }
 
+__global__ void ResetRecord(ProgressRecord* progress) {
+  *progress = ProgressRecord{};
+}
+
 __global__ void FillValues(const PressureSolveGpuCall call, double* values, std::uint32_t count, double fill) {
   if (IsStopped(call)) {
     return;
@@ -423,6 +427,10 @@ RunOnCallStatus ResetProgressOnGpu(ProgressRecord* progress, SolveScalars* scala
   return LaunchOne(ResetProgress, progress, scalars);
 }
 
+RunOnCallStatus ResetRecordOnGpu(ProgressRecord* progress) {
+  return LaunchOne(ResetRecord, progress);
+}
+
 RunOnCallStatus FillValuesOnGpu(const PressureSolveGpuCall& call, double* values, std::uint32_t count, double fill) {
   return LaunchOver(count, FillValues, call, values, count, fill);
 }
@@ -580,8 +588,9 @@ RunOnCallStatus ApplyCorrectionsOnGpu(const PressureSolveGpuCall& call) {
 }
 
 RunOnCallStatus ReadPressureSolveStackOnGpu(std::uint64_t* largest_bytes) {
-  const std::array<cudaError_t, 28> errors = {
+  const std::array<cudaError_t, 29> errors = {
       ApplyLargerStack(ResetProgress, largest_bytes),
+      ApplyLargerStack(ResetRecord, largest_bytes),
       ApplyLargerStack(FillValues, largest_bytes),
       ApplyLargerStack(CopyValues, largest_bytes),
       ApplyLargerStack(WriteStartPressures, largest_bytes),

@@ -31,8 +31,8 @@
 //   spills. kPressureSolveStackBytes is the largest, 512 bytes per thread, under the driver's default stack of 1,024
 //   bytes, so no launch raises the stack limit.
 //
-// Owns:    PressureSolveGpuCall, ResetProgressOnGpu, CheckInputPressuresOnGpu, FillValuesOnGpu, CopyValuesOnGpu,
-// ApplyStartPressureOnGpu,
+// Owns:    PressureSolveGpuCall, ResetProgressOnGpu, ResetRecordOnGpu, CheckInputPressuresOnGpu, FillValuesOnGpu,
+// CopyValuesOnGpu, ApplyStartPressureOnGpu,
 //          ApplyOperatorOnGpu, ApplyDotProductOnGpu, ApplyTrueErrorOnGpu, ApplyRightSidesOnGpu,
 //          CheckRunningErrorOnGpu, ApplyVerdictOnGpu, ApplyRzOnGpu, ApplyDirectionOnGpu, ApplyDqOnGpu,
 //          ApplyOperatorDotOnGpu, ApplyStepOnGpu, FinishIterationOnGpu, ApplyNormOnGpu, ApplyCorrectionsOnGpu,
@@ -94,6 +94,10 @@ struct PressureSolveGpuCall {
 // Sets *progress and *scalars (GPU memory) to the start of a solve: iteration 0, running, no failure, every number 0.
 // One thread.
 RunOnCallStatus ResetProgressOnGpu(ProgressRecord* progress, SolveScalars* scalars);
+
+// Sets *progress alone (GPU memory) to the start of a call: iteration 0, running, no failure. One thread. The check's
+// free solid term uses it on its own record, so the solve loop's record and scalars stay as the loop left them.
+RunOnCallStatus ResetRecordOnGpu(ProgressRecord* progress);
 
 // Writes `fill` to the first `count` entries of `values`, one thread for each entry; returns at once when the solve has
 // ended.

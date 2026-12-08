@@ -31,6 +31,7 @@ BufferSizes BuildTenBlockSizes(bool has_viscous_ingredient) {
       .max_corners = 1250,
       .max_air_pockets = 8,
       .max_free_solids = 3,
+      .max_free_solid_pushes = 20,
       .max_boundary_materials = 2,
       .has_viscous_ingredient = has_viscous_ingredient,
       .size_level_count = grid::kMaxSizeLevels,
@@ -393,6 +394,25 @@ void CheckEmptyEntriesTakeNoPiece() {
   const PressureArrays& arrays = ToPressureArrays(**built);
   EXPECT_TRUE(arrays.one_material_corner_distances.empty());
   EXPECT_EQ(arrays.guided_inverse_masses.size(), 0U);
+}
+
+TEST(BuildPressureBuffers, PushLimit_IsKeptWithTheArraysAndCostsNothingOnTheCpu) {
+  BufferSizes sizes = BuildTenBlockSizes(false);
+  sizes.max_free_solid_pushes = 17;
+  const std::uint64_t bytes = ComputeBufferBytes(sizes, RunOn::kCpu);
+  std::expected<RunMemory, BufferError> block = BuildCpuBlock(bytes);
+  ASSERT_TRUE(block.has_value());
+  const std::expected<std::unique_ptr<PressureBuffers>, PressureFailure> built =
+      BuildPressureBuffers(sizes, RunOn::kCpu, *block, *block);
+  ASSERT_TRUE(built.has_value());
+  const PressureArrays& arrays = ToPressureArrays(**built);
+  EXPECT_EQ(arrays.max_free_solid_pushes, 17U);
+  // The free solids' arrays of the solve are in the GPU estimate only.
+  EXPECT_EQ(arrays.free_solid_pushes.size(), 0U);
+  EXPECT_EQ(arrays.free_solid_term_record.size(), 0U);
+  BufferSizes more = sizes;
+  more.max_free_solid_pushes = 1000;
+  EXPECT_EQ(ComputeBufferBytes(more, RunOn::kCpu), bytes);
 }
 
 TEST(BuildPressureBuffers, IntoRunMemory_HandsOutExactlyTheEstimate) {

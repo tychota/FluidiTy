@@ -27,7 +27,9 @@
 //   On a GPU grid the same operations run on the GPU (pressure/pressure_equations_gpu.h): every array of the call, the
 //   material boundaries (as FindMaterialBoundaries returns them) and the buffers are GPU memory, the equations and
 //   connections are the CPU's, byte for byte, and PressureEquations::blobs is a span over GPU memory of the right
-//   size; the free solids and their pushes and the air pockets' list stay CPU memory and are copied. Example (steps 14
+//   size; the free solids and their pushes and the air pockets' list stay CPU memory and are copied. The pushes are
+//   copied once for each build, with the lists that the solve gathers them by, into the buffers (at most
+//   max_free_solid_pushes of them), so a solve or a check copies nothing. Example (steps 14
 //   and 15): a cell of 0.05 m with bulk stiffness 1e6 Pa in a step of 0.001 s has squeeze_allowance 1.25e-4 / (1e6 x
 //   0.001) = 1.25e-7 m3/(Pa s); with a bulk stiffness of +infinity it is exactly 0.
 //
@@ -109,7 +111,8 @@ struct EquationInputs {
   std::span<const MaterialBoundary> material_boundaries;
   // Sorted by solid_index, then equation_index (equal pairs allowed, each push counts); every solid_index below
   // free_solids.size(), every equation_index below the equation count, every force and torque finite. Kept by the
-  // caller: the product functions of pressure_equations_steps.h take the same span.
+  // caller: the product functions of pressure_equations_steps.h take the same span. At most the buffers'
+  // max_free_solid_pushes (kBadInput above it).
   std::span<const FreeSolidPush> free_solid_pushes;
   // One per free solid, at most the buffers' max_free_solids; each mass above 0 and each inertia positive.
   std::span<const FreeSolidInertia> free_solids;
@@ -205,18 +208,19 @@ struct PressureEquations {
 //                          carried pressure, velocity or added volume rate that is not finite, or a density below 0;
 //                          an open area below 0 at a piece with an equation end; the buffers' arrays too small; a
 //                          pressure distance that is not above 0 at a connection; more free solids than the buffers
-//                          hold; a free solid that ComputeGuidedInverseMass rejects (a mass not above 0, a value not
-//                          finite, an inertia not positive); a push whose solid_index is not below free_solids.size()
-//                          or whose equation_index is not below the equation count; pushes not sorted;
-//                          free_solid_motion_before_pressure of a size other than 0 or 6 per free solid; a null
-//                          bulk_stiffness; the buffers' blob arrays smaller than the cell places. face_piece_index or
-//                          cell_index is the first failing piece or cell; for a free solid or a push the magnitude is
-//                          its index. On a GPU call also (these limits do not exist on the CPU): more joins of free
-//                          solids than the buffers' connection_pairs hold, 2 x max_face_pieces (a join is a pair of
-//                          consecutive pushes of one solid, equal pairs allowed, so a long push list can exceed it);
-//                          more air pockets than group_totals holds, max_cells (a valid list of pockets cannot); more
-//                          material boundaries than the buffers' material_boundaries hold, one for each face place
-//                          (a sorted list in range cannot). The magnitude is the count
+//                          hold; more pushes than the buffers' max_free_solid_pushes; a free solid that
+//                          ComputeGuidedInverseMass rejects (a mass not above 0, a value not finite, an inertia not
+//                          positive); a push whose solid_index is not below free_solids.size() or whose equation_index
+//                          is not below the equation count; pushes not sorted; free_solid_motion_before_pressure of a
+//                          size other than 0 or 6 per free solid; a null bulk_stiffness; the buffers' blob arrays
+//                          smaller than the cell places. face_piece_index or cell_index is the first failing piece or
+//                          cell; for a free solid or a push the magnitude is its index. On a GPU call also (these
+//                          limits do not exist on the CPU): more joins of free solids than the buffers'
+//                          connection_pairs hold, 2 x max_face_pieces (a join is a pair of consecutive pushes of one
+//                          solid, equal pairs allowed, so a long push list can exceed it); more air pockets than
+//                          group_totals holds, max_cells (a valid list of pockets cannot); more material boundaries
+//                          than the buffers' material_boundaries hold, one for each face place (a sorted list in range
+//                          cannot). The magnitude is the count
 //        kPressureLawOutOfRange  the bulk stiffness of a cell that holds liquid or gas is not above 0; cell_index
 //                          is the first such cell, the magnitude the value
 //        kWrongStageOrder  the geometry's step_try is 0, or the mark kept beside its arrays is another try's

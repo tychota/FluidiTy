@@ -404,6 +404,24 @@ TEST(PressureSolve, OnGpuCancel_ReturnsCancelled) {
   }
 }
 
+TEST(PressureSolve, OnGpuPushesOverTheLimit_AreBadInputAtTheBuild) {
+  // The mixed-size scene lists pushes of its free solid. The GPU buffers keep arrays for the limit they were built
+  // for, so a list over it is turned down before anything is written, and the equations build again under the limit.
+  const CaseSet set = BuildCases();
+  ASSERT_FALSE(set.cases.empty());
+  Case& scene_case = *set.cases.front();
+  ASSERT_GT(scene_case.mirror->inputs.free_solid_pushes.size(), 0U);
+  PressureArrays& arrays = ToPressureArrays(*scene_case.mirror->held.buffers);
+  const std::uint32_t built_limit = arrays.max_free_solid_pushes;
+  arrays.max_free_solid_pushes = 0;
+  const std::expected<PressureEquations, PressureFailure> over_limit =
+      BuildPressureEquations(scene_case.mirror->inputs, *scene_case.mirror->held.buffers);
+  ASSERT_FALSE(over_limit.has_value());
+  EXPECT_EQ(over_limit.error().error, PressureError::kBadInput);
+  arrays.max_free_solid_pushes = built_limit;
+  EXPECT_TRUE(BuildPressureEquations(scene_case.mirror->inputs, *scene_case.mirror->held.buffers).has_value());
+}
+
 TEST(PressureSolve, ArrayOnTheCpuBesideBuffersOnTheGpu_IsRunOnCallFailed) {
   const CaseSet set = BuildCases();
   ASSERT_FALSE(set.cases.empty());

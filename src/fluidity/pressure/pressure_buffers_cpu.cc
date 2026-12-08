@@ -488,6 +488,30 @@ std::expected<void, PressureFailure> BuildArrays(
     then([&] {
       return walk.TakeBuffer("pressure: solve launch state", arrays.solve_launch_state);
     });
+    then([&] {
+      return walk.TakeBuffer("pressure: free solids: pushes", arrays.free_solid_pushes);
+    });
+    then([&] {
+      return walk.TakeBuffer("pressure: free solids: push starts", arrays.free_solid_push_starts);
+    });
+    then([&] {
+      return walk.TakeBuffer("pressure: free solids: push order", arrays.free_solid_push_order);
+    });
+    then([&] {
+      return walk.TakeBuffer("pressure: free solids: group first push", arrays.free_solid_group_first_push);
+    });
+    then([&] {
+      return walk.TakeBuffer("pressure: free solids: first group", arrays.free_solid_first_group);
+    });
+    then([&] {
+      return walk.TakeBuffer("pressure: free solids: group partials", arrays.free_solid_group_partials);
+    });
+    then([&] {
+      return walk.TakeBuffer("pressure: free solids: velocity changes", arrays.free_solid_velocity_changes);
+    });
+    then([&] {
+      return walk.TakeBuffer("pressure: free solids: term record", arrays.free_solid_term_record);
+    });
   }
 
   // Entries 7: the working buffers of base, for one value per cell block and one item per face piece.
@@ -541,6 +565,7 @@ std::expected<std::unique_ptr<PressureBuffers>, PressureFailure> BuildPressureBu
   if (!built.has_value()) {
     return std::unexpected(built.error());
   }
+  buffers->arrays_->max_free_solid_pushes = sizes.max_free_solid_pushes;
 
   // Step 2: every entry was used, and each block handed out what the estimate says for its `where`. The two sums are
   // added when one block serves both, as in a CPU run.

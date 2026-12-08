@@ -12,9 +12,14 @@
 //   The same file holds the two seams of the solve's tests: a callback that changes the error the iteration keeps, and
 //   the volume rate that the free solids take out of each cell for a pressure, which the check of the solve counts.
 //
-// Owns:    ApplyOperatorToDirection, ApplyFreeSolidOutflowRates, OnIterationDone, ApplyOnIterationDone
+//   The lists that the GPU half gathers the pushes by are built here once, on the CPU, from the sorted pushes and the
+//   first equation of each cell block, so the build of the equations and the tests build the same lists.
+//
+// Owns:    ApplyOperatorToDirection, ApplyFreeSolidOutflowRates, OnIterationDone, ApplyOnIterationDone,
+//          FreeSolidLists, BuildFreeSolidLists
 // Uses:    CPU-only guard (base/cpu_only.h), PressureEquations (pressure/pressure_equations.h), PressureBuffers
-//          (pressure/pressure_buffers.h), PressureFailure (pressure/pressure_error.h)
+//          (pressure/pressure_buffers.h), PressureFailure (pressure/pressure_error.h), FreeSolidPush
+//          (pressure/pressure_equation_types.h)
 // Implementation uses: the steps of pressure/pressure_solve_steps.h, ComputeBlockPartials and ComputeTotalOfBlocks
 //          (pressure/block_sums.h)
 // Used by: pressure/pressure_solve_cpu.cc, CheckFlowImbalance (pressure/solve_pieces_cpu.cc) and the tests of
@@ -26,13 +31,82 @@
 // The guard comes first, so GPU code that includes this file stops at the guard before any library header.
 #include "fluidity/base/cpu_only.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <expected>
+#include <span>
+#include <vector>
 
+#include "fluidity/grid/grid_ids.h"
 #include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
 
 namespace fluidity::pressure {
+
+// The lists the GPU half gathers the free solids' pushes by (see FreeSolidArrays in pressure/pressure_solve_steps.h).
+struct FreeSolidLists {
+  // equation_count + 1 entries: the pushes of equation e are push_order[push_starts[e], push_starts[e + 1]).
+  std::vector<std::uint32_t> push_starts;
+  std::vector<std::uint32_t> push_order;  // One push index for each push, by equation, ascending in each equation.
+  // One entry for each group and one more: group g holds the pushes [group_first_push[g], group_first_push[g + 1]).
+  // A group is the run of one solid's pushes in one cell block.
+  std::vector<std::uint32_t> group_first_push;
+  std::vector<std::uint32_t> solid_first_group;  // free solid count + 1 entries: the first group of each solid.
+};
+
+// Builds the lists of `pushes` (sorted by solid, then equation; every solid below `solid_count`, every equation below
+// `equation_count`, as the build of the equations checks). `first_equation_of_block` holds, for each cell block, the
+// index of its first equation (PressureArrays::first_equation_of_block); the block of an equation is the last block
+// whose first equation is at or below it. A solid with no push gets an empty run of groups.
+// Example: pushes (solid 0, equation 3), (solid 0, equation 70), (solid 1, equation 3), with blocks starting at
+//   equations 0 and 64: groups {push 0}, {push 1}, {push 2}, solid 0 has groups 0 and 1 and solid 1 has group 2.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: the number of free solids and the number of equations are two counts, in that order.
+inline FreeSolidLists BuildFreeSolidLists(
+    std::span<const FreeSolidPush> pushes,
+    std::uint32_t solid_count,
+    std::uint32_t equation_count,
+    std::span<const std::uint32_t> first_equation_of_block
+) {
+  FreeSolidLists lists;
+  lists.push_starts.assign(std::size_t{equation_count} + 1, 0);
+  for (const FreeSolidPush& push : pushes) {
+    ++lists.push_starts[std::size_t{push.equation_index} + 1];
+  }
+  for (std::size_t equation = 0; equation < equation_count; ++equation) {
+    lists.push_starts[equation + 1] += lists.push_starts[equation];
+  }
+  std::vector<std::uint32_t> cursors(equation_count, 0);
+  for (std::size_t equation = 0; equation < equation_count; ++equation) {
+    cursors[equation] = lists.push_starts[equation];
+  }
+  lists.push_order.assign(pushes.size(), 0);
+  for (std::uint32_t push_index = 0; push_index < pushes.size(); ++push_index) {
+    lists.push_order[cursors[pushes[push_index].equation_index]++] = push_index;
+  }
+  lists.solid_first_group.assign(std::size_t{solid_count} + 1, 0);
+  std::uint32_t next_push = 0;
+  for (std::uint32_t solid = 0; solid < solid_count; ++solid) {
+    lists.solid_first_group[solid] = static_cast<std::uint32_t>(lists.group_first_push.size());
+    std::uint32_t last_block = grid::kNoIndex;
+    while (next_push < pushes.size() && pushes[next_push].solid_index == solid) {
+      const auto block_after = std::ranges::upper_bound(first_equation_of_block, pushes[next_push].equation_index);
+      const auto block = static_cast<std::uint32_t>((block_after - first_equation_of_block.begin()) - 1);
+      if (block != last_block) {
+        lists.group_first_push.push_back(next_push);
+        last_block = block;
+      }
+      ++next_push;
+    }
+  }
+  lists.solid_first_group[solid_count] = static_cast<std::uint32_t>(lists.group_first_push.size());
+  lists.group_first_push.push_back(static_cast<std::uint32_t>(pushes.size()));
+  return lists;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
 // Writes q = A d into `product` (m3/s, one double for every cell place; 0 at a place with no equation) and returns the
 // number d . q (Pa m3/s).
@@ -73,8 +147,9 @@ std::expected<double, PressureFailure> ApplyOperatorToDirection(
 //   partials in ascending block, design step 20), then each push adds its response to its cell in the order of the
 //   sorted pushes, as ApplyOperatorToDirection does.
 // Units: pressure in Pa, outflow_rate in m3/s.
-//   On the GPU (buffers and arrays on the GPU) the same sums run as launches, the pushes (CPU memory) are copied to the
-//   GPU for the call, and the first failure is the CPU's.
+//   On the GPU (buffers and arrays on the GPU) the same sums run as launches over the pushes that the build of the
+//   equations copied to the buffers, on a record of their own (not the solve loop's), and the first failure is the
+//   CPU's.
 // Requires: `equations` is the last build on `buffers`, the buffers, the equations and both arrays on one processor,
 //   the CPU or the GPU; `pressure` and `outflow_rate` hold one double for
 //   every cell place and are neither one array nor block_partials of `buffers`; `pressure` is finite in every equation

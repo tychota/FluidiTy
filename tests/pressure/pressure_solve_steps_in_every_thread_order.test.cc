@@ -52,6 +52,7 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_ladder.h"
 #include "fluidity/pressure/pressure_solve.h"
+#include "fluidity/pressure/pressure_solve_internal.h"
 #include "fluidity/pressure/pressure_solve_steps.h"
 #include "fluidity/pressure/pressure_status_record.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
@@ -289,44 +290,23 @@ class ReplayedSolve {
   std::vector<FreeSolidPushSum> velocity_changes_;
 };
 
-// The free solids' arrays as the GPU half builds them from the sorted pushes: the pushes of each equation, the groups
-// (a solid's run of pushes in one cell block) and each solid's groups.
+// The free solids' arrays as the build of the equations fills them on the GPU from the sorted pushes
+// (BuildFreeSolidLists): the pushes of each equation, the groups (a solid's run of pushes in one cell block) and each
+// solid's groups.
 void ReplayedSolve::BuildFreeSolids() {
   const std::span<const FreeSolidPush> pushes = scene_.equations.free_solid_pushes;
   const std::uint32_t solid_count = record_.free_solid_count;
-  push_starts_.assign(std::size_t{record_.equation_count} + 1, 0);
-  for (const FreeSolidPush& push : pushes) {
-    ++push_starts_[std::size_t{push.equation_index} + 1];
-  }
-  for (std::uint32_t equation = 0; equation < record_.equation_count; ++equation) {
-    push_starts_[equation + 1] += push_starts_[equation];
-  }
-  std::vector<std::uint32_t> cursors(push_starts_.size(), 0);
-  for (std::size_t equation = 0; equation < cursors.size(); ++equation) {
-    cursors[equation] = push_starts_[equation];
-  }
-  push_order_.assign(pushes.size(), 0);
-  for (std::uint32_t push_index = 0; push_index < pushes.size(); ++push_index) {
-    push_order_[cursors[pushes[push_index].equation_index]++] = push_index;
-  }
-  solid_first_group_.assign(std::size_t{solid_count} + 1, 0);
-  std::uint32_t next_push = 0;
-  for (std::uint32_t solid = 0; solid < solid_count; ++solid) {
-    solid_first_group_[solid] = static_cast<std::uint32_t>(group_first_push_.size());
-    std::uint32_t last_block = grid::kNoIndex;
-    while (next_push < pushes.size() && pushes[next_push].solid_index == solid) {
-      const std::uint32_t block =
-          record_.cell_equations[pushes[next_push].equation_index].cell_index.value / kCellsPerBlock;
-      if (block != last_block) {
-        group_first_push_.push_back(next_push);
-        last_block = block;
-      }
-      ++next_push;
-    }
-  }
-  const auto group_count = static_cast<std::uint32_t>(group_first_push_.size());
-  solid_first_group_[solid_count] = group_count;
-  group_first_push_.push_back(static_cast<std::uint32_t>(pushes.size()));
+  const FreeSolidLists lists = BuildFreeSolidLists(
+      pushes,
+      solid_count,
+      record_.equation_count,
+      std::span<const std::uint32_t>(record_.first_equation_of_block, record_.cell_block_count)
+  );
+  push_starts_ = lists.push_starts;
+  push_order_ = lists.push_order;
+  group_first_push_ = lists.group_first_push;
+  solid_first_group_ = lists.solid_first_group;
+  const auto group_count = static_cast<std::uint32_t>(group_first_push_.size() - 1);
   group_partials_.assign(std::size_t{6} * group_count, 0.0);
   velocity_changes_.assign(solid_count, FreeSolidPushSum{});
   solids_ = {

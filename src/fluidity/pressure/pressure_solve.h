@@ -130,8 +130,8 @@ struct SolveResult {
 //   iteration and every iterations_per_progress_read iterations: at a read it sees a failure, the iteration limit or
 //   the stop rule met, and corrects, checks and restarts as the CPU does. The ladder's pass reads the status of its own
 //   stages, and a pass launched after the solve ended is wasted and its failure dropped, so up to
-//   iterations_per_progress_read - 1 passes run after the end. Free solids work on the GPU: their pushes (CPU memory)
-//   are copied to the GPU once for the call, which allocates there.
+//   iterations_per_progress_read - 1 passes run after the end. Free solids work on the GPU: the build of the equations
+//   copied their pushes to the buffers once, so the solve and its check allocate nothing and copy nothing.
 // Cancel: `cancel_requested` may be null. It is read before the first iteration and then after every
 //   settings.iterations_per_progress_read iterations; set, the solve stops with kCancelled.
 // Units: pressure in Pa, velocity in m/s, volume errors in m3/s.
@@ -162,7 +162,7 @@ struct SolveResult {
 //        kNotFinite          a product, a sum or a velocity that is not finite
 //        kCancelled          cancel_requested was set
 //        kInternalFault      as the ladder's build and pass
-//        kOutOfMemory        as the ladder's build and pass; on the GPU also the copy of the free solids' pushes
+//        kOutOfMemory        as the ladder's build and pass
 //   The arrays of `outputs` are written during the solve, at each candidate the check reads, and are valid only when
 //   outputs.step_try equals equations.step_try, which the call sets last, after the check accepted. On every failure
 //   outputs.step_try is 0 and the arrays hold no valid value: they are try copies the step discards.

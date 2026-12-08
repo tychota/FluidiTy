@@ -162,10 +162,33 @@ struct PressureArrays {
   // them, so that nothing allocates in an iteration.
   Buffer<SolveScalars> solve_scalars;
   Buffer<SolveLaunchState> solve_launch_state;
+  // The free solids' arrays of the GPU half of the solve and of the check, in the estimate and in the buffers only when
+  // they are on the GPU. The build of the equations fills them once from the sorted pushes (free_solids says where each
+  // array ends), so no solve and no check allocates or copies the pushes. The pushes of the build
+  // (max_free_solid_pushes at most), for each equation the indexes of its pushes in ascending push index (the start of
+  // each equation's run, max_cells + 1, and the indexes), the groups of the push sums (the first push of each group,
+  // one more entry than groups; one group is the run of one solid's pushes in one cell block), the first group of each
+  // solid (one more entry than solids), the partial of each group and entry of a push, and the velocity change of each
+  // solid.
+  Buffer<FreeSolidPush> free_solid_pushes;
+  Buffer<std::uint32_t> free_solid_push_starts;
+  Buffer<std::uint32_t> free_solid_push_order;
+  Buffer<std::uint32_t> free_solid_group_first_push;
+  Buffer<std::uint32_t> free_solid_first_group;
+  Buffer<double> free_solid_group_partials;
+  Buffer<FreeSolidPushSum> free_solid_velocity_changes;
+  // The record of the check's free solid term (ApplyFreeSolidOutflowRates), apart from progress_record: the check runs
+  // inside a solve and must not touch the loop's record.
+  Buffer<ProgressRecord> free_solid_term_record;
 
   // Entry group 7: the working buffers of base, for max_cells / 64 values and max_face_pieces items.
   std::optional<SumBuffers> sum_buffers;
   std::optional<OrderBuffers> order_buffers;
+
+  // The free solids' arrays as the last finished build of the equations filled them (GPU only: empty on the CPU), and
+  // the limit of pushes the buffers were built for (BufferSizes::max_free_solid_pushes, on either processor).
+  FreeSolidArrays free_solids;
+  std::uint32_t max_free_solid_pushes = 0;
 
   // The validity marks, 0 until a stage writes them. A GeometrySnapshot points at geometry_step_try.
   std::uint64_t geometry_step_try = 0;  // The step_try of the call that wrote the geometry arrays.

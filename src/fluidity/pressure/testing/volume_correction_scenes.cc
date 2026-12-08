@@ -55,6 +55,7 @@ BufferSizes BuildSizesForBlocks(std::uint32_t block_count) {
       .max_corners = block_count * 125,
       .max_air_pockets = 8,
       .max_free_solids = 1,
+      .max_free_solid_pushes = 64,
       .size_level_count = 1,
   };
 }

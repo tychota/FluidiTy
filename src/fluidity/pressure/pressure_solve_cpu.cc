@@ -29,9 +29,7 @@
 #include "fluidity/pressure/solve_pieces_steps.h"
 
 #if defined(FLUIDITY_HAS_GPU)
-#include <algorithm>
 #include <initializer_list>
-#include <utility>
 #include <vector>
 
 #include "fluidity/base/run_on_call.h"
@@ -408,25 +406,6 @@ CheckBufferCall(const std::expected<void, BufferError>& called, std::uint64_t by
   return {};
 }
 
-// For this file only: a GPU buffer of at least one entry that holds `values` (an empty list leaves one entry of zeros).
-template <typename Value>
-std::expected<Buffer<Value>, PressureFailure> BuildGpuValues(const std::vector<Value>& values) {
-  const std::size_t count = std::max<std::size_t>(values.size(), 1);
-  std::expected<Buffer<Value>, BufferError> built = BuildBuffer<Value>(RunOn::kGpu, count);
-  if (!built.has_value()) {
-    return std::unexpected(ToPressureFailure(built.error(), count * sizeof(Value)));
-  }
-  if (!values.empty()) {
-    const std::expected<void, BufferError> written =
-        WriteBuffer<Value>(std::span<const Value>(values.data(), values.size()), *built);
-    if (const std::expected<void, PressureFailure> checked = CheckBufferCall(written, values.size() * sizeof(Value));
-        !checked.has_value()) {
-      return std::unexpected(checked.error());
-    }
-  }
-  return std::move(*built);
-}
-
 // For this file only: the equations of the buffers copied to the CPU, in equation order, for the structures that group
 // the pushes and for the checks that read a value of each equation cell.
 std::expected<std::vector<CellEquation>, PressureFailure>
@@ -445,128 +424,13 @@ ReadEquationsOfCalls(const PressureEquations& equations, const PressureArrays& a
   return host_equations;
 }
 
-// For this file only: the GPU buffers of the free solids of one call, and the pointers the launches read.
-struct FreeSolidBuffers {
-  Buffer<FreeSolidPush> pushes;
-  Buffer<std::uint32_t> push_starts;
-  Buffer<std::uint32_t> push_order;
-  Buffer<std::uint32_t> group_first_push;
-  Buffer<std::uint32_t> solid_first_group;
-  Buffer<double> group_partials;
-  Buffer<FreeSolidPushSum> velocity_changes;
-  FreeSolidArrays arrays;
-};
-
-// For this file only: copies the pushes of the equations (CPU memory, sorted by solid, then equation) to the GPU and
-// builds what the launches gather with, once for a call: for each equation the indexes of its pushes in ascending push
-// index; the groups of the push sums (the run of one solid's pushes in one cell block, as the CPU's partials split
-// them) and each solid's groups. Allocates on the GPU, once for the call. Without a free solid nothing is built.
-std::expected<FreeSolidBuffers, PressureFailure>
-BuildFreeSolidBuffers(const PressureEquations& equations, const std::vector<CellEquation>& host_equations) {
-  FreeSolidBuffers built;
-  const std::uint32_t solid_count = equations.arrays->free_solid_count;
-  if (solid_count == 0) {
-    return built;
-  }
-  const std::span<const FreeSolidPush> pushes = equations.free_solid_pushes;
-  const std::size_t equation_count = host_equations.size();
-  std::vector<std::uint32_t> push_starts(equation_count + 1, 0);
-  for (const FreeSolidPush& push : pushes) {
-    ++push_starts[std::size_t{push.equation_index} + 1];
-  }
-  for (std::size_t equation = 0; equation < equation_count; ++equation) {
-    push_starts[equation + 1] += push_starts[equation];
-  }
-  std::vector<std::uint32_t> cursors(equation_count, 0);
-  for (std::size_t equation = 0; equation < equation_count; ++equation) {
-    cursors[equation] = push_starts[equation];
-  }
-  std::vector<std::uint32_t> push_order(pushes.size(), 0);
-  for (std::uint32_t push_index = 0; push_index < pushes.size(); ++push_index) {
-    push_order[cursors[pushes[push_index].equation_index]++] = push_index;
-  }
-  std::vector<std::uint32_t> group_first_push;
-  std::vector<std::uint32_t> solid_first_group(std::size_t{solid_count} + 1, 0);
-  std::uint32_t next_push = 0;
-  for (std::uint32_t solid = 0; solid < solid_count; ++solid) {
-    solid_first_group[solid] = static_cast<std::uint32_t>(group_first_push.size());
-    std::uint32_t last_block = grid::kNoIndex;
-    while (next_push < pushes.size() && pushes[next_push].solid_index == solid) {
-      const std::uint32_t block = host_equations[pushes[next_push].equation_index].cell_index.value
-          / static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
-      if (block != last_block) {
-        group_first_push.push_back(next_push);
-        last_block = block;
-      }
-      ++next_push;
-    }
-  }
-  const auto group_count = static_cast<std::uint32_t>(group_first_push.size());
-  solid_first_group[solid_count] = group_count;
-  group_first_push.push_back(static_cast<std::uint32_t>(pushes.size()));
-  std::vector<FreeSolidPush> push_values(pushes.size());
-  for (std::size_t push_index = 0; push_index < pushes.size(); ++push_index) {
-    push_values[push_index] = pushes[push_index];
-  }
-  std::expected<Buffer<FreeSolidPush>, PressureFailure> pushes_on_gpu = BuildGpuValues(push_values);
-  if (!pushes_on_gpu.has_value()) {
-    return std::unexpected(pushes_on_gpu.error());
-  }
-  std::expected<Buffer<std::uint32_t>, PressureFailure> starts_on_gpu = BuildGpuValues(push_starts);
-  if (!starts_on_gpu.has_value()) {
-    return std::unexpected(starts_on_gpu.error());
-  }
-  std::expected<Buffer<std::uint32_t>, PressureFailure> order_on_gpu = BuildGpuValues(push_order);
-  if (!order_on_gpu.has_value()) {
-    return std::unexpected(order_on_gpu.error());
-  }
-  std::expected<Buffer<std::uint32_t>, PressureFailure> groups_on_gpu = BuildGpuValues(group_first_push);
-  if (!groups_on_gpu.has_value()) {
-    return std::unexpected(groups_on_gpu.error());
-  }
-  std::expected<Buffer<std::uint32_t>, PressureFailure> solids_on_gpu = BuildGpuValues(solid_first_group);
-  if (!solids_on_gpu.has_value()) {
-    return std::unexpected(solids_on_gpu.error());
-  }
-  std::expected<Buffer<double>, PressureFailure> partials_on_gpu =
-      BuildGpuValues(std::vector<double>(std::size_t{6} * group_count, 0.0));
-  if (!partials_on_gpu.has_value()) {
-    return std::unexpected(partials_on_gpu.error());
-  }
-  std::expected<Buffer<FreeSolidPushSum>, PressureFailure> changes_on_gpu =
-      BuildGpuValues(std::vector<FreeSolidPushSum>(solid_count));
-  if (!changes_on_gpu.has_value()) {
-    return std::unexpected(changes_on_gpu.error());
-  }
-  built.pushes = std::move(*pushes_on_gpu);
-  built.push_starts = std::move(*starts_on_gpu);
-  built.push_order = std::move(*order_on_gpu);
-  built.group_first_push = std::move(*groups_on_gpu);
-  built.solid_first_group = std::move(*solids_on_gpu);
-  built.group_partials = std::move(*partials_on_gpu);
-  built.velocity_changes = std::move(*changes_on_gpu);
-  built.arrays = {
-      .pushes = built.pushes.data(),
-      .push_starts = built.push_starts.data(),
-      .push_order = built.push_order.data(),
-      .group_first_push = built.group_first_push.data(),
-      .solid_first_group = built.solid_first_group.data(),
-      .group_partials = built.group_partials.data(),
-      .velocity_changes = built.velocity_changes.data(),
-      .push_count = static_cast<std::uint32_t>(pushes.size()),
-      .group_count = group_count,
-  };
-  return built;
-}
-
-// For this file only: what every launch of a call reads, from the equations and the buffers: the arrays, the solve
-// vectors and the scratch of the dot products. The settings and the correction's arrays are filled by the caller that
-// needs them.
-PressureSolveGpuCall
-BuildSolveGpuCall(const PressureEquations& equations, PressureArrays& arrays, const FreeSolidBuffers& solids) {
+// For this file only: what every launch of a call reads, from the equations and the buffers: the arrays, the free
+// solids' arrays the build of the equations filled, the solve vectors and the scratch of the dot products. The settings
+// and the correction's arrays are filled by the caller that needs them.
+PressureSolveGpuCall BuildSolveGpuCall(const PressureEquations& equations, PressureArrays& arrays) {
   PressureSolveGpuCall call;
   call.arrays = *equations.arrays;
-  call.solids = solids.arrays;
+  call.solids = arrays.free_solids;
   call.blobs = arrays.blobs.data();
   call.progress = arrays.progress_record.data();
   call.scalars = arrays.solve_scalars.data();
@@ -587,17 +451,22 @@ BuildSolveGpuCall(const PressureEquations& equations, PressureArrays& arrays, co
   return call;
 }
 
-// For this file only: reads the progress record from the GPU. The copy waits for the GPU, so it also reports an error
-// of the work before it.
-std::expected<ProgressRecord, PressureFailure> ReadProgress(const PressureArrays& arrays) {
+// For this file only: reads the progress record `record_buffer` (the loop's, or the check's free solid term's) from the
+// GPU. The copy waits for the GPU, so it also reports an error of the work before it.
+std::expected<ProgressRecord, PressureFailure> ReadRecord(const Buffer<ProgressRecord>& record_buffer) {
   ProgressRecord record;
   const std::expected<void, BufferError> read =
-      ReadBuffer<ProgressRecord>(arrays.progress_record, std::span<ProgressRecord>(&record, 1));
+      ReadBuffer<ProgressRecord>(record_buffer, std::span<ProgressRecord>(&record, 1));
   if (const std::expected<void, PressureFailure> checked = CheckBufferCall(read, kProgressRecordBytes);
       !checked.has_value()) {
     return std::unexpected(checked.error());
   }
   return record;
+}
+
+// For this file only: reads the solve loop's progress record from the GPU.
+std::expected<ProgressRecord, PressureFailure> ReadProgress(const PressureArrays& arrays) {
+  return ReadRecord(arrays.progress_record);
 }
 
 // For this file only: writes the progress record to the GPU.
@@ -614,7 +483,7 @@ std::expected<void, PressureFailure> WriteProgress(PressureArrays& arrays, const
 // items. `launch_again(call, pass)` runs the stage of `pass` and returns its launch status.
 template <typename LaunchAgain>
 std::unexpected<PressureFailure> ResolveFailure(
-    PressureArrays& arrays,
+    const Buffer<ProgressRecord>& record_buffer,
     PressureSolveGpuCall& call,
     const ProgressRecord& record,
     LaunchAgain launch_again
@@ -631,7 +500,7 @@ std::unexpected<PressureFailure> ResolveFailure(
   if (launched != RunOnCallStatus::kDone) {
     return std::unexpected(ToGpuFailure(launched));
   }
-  const std::expected<ProgressRecord, PressureFailure> written = ReadProgress(arrays);
+  const std::expected<ProgressRecord, PressureFailure> written = ReadRecord(record_buffer);
   if (!written.has_value()) {
     return std::unexpected(written.error());
   }
@@ -648,20 +517,15 @@ std::expected<void, PressureFailure> ApplyFreeSolidOutflowRatesOnGpu(
     PressureBuffers& buffers
 ) {
   PressureArrays& arrays = ToPressureArrays(buffers);
-  const std::expected<std::vector<CellEquation>, PressureFailure> host_equations =
-      ReadEquationsOfCalls(equations, arrays);
-  if (!host_equations.has_value()) {
-    return std::unexpected(host_equations.error());
-  }
-  const std::expected<FreeSolidBuffers, PressureFailure> solids = BuildFreeSolidBuffers(equations, *host_equations);
-  if (!solids.has_value()) {
-    return std::unexpected(solids.error());
-  }
-  PressureSolveGpuCall call = BuildSolveGpuCall(equations, arrays, *solids);
-  // Steps: 1 the record starts a call  2 the pressure of every equation cell is finite  3 the outflow starts at 0  4
-  // the
-  //   push sums  5 the responses  6 settle.
-  if (const std::expected<void, PressureFailure> started = CheckLaunch(ResetProgressOnGpu(call.progress, call.scalars));
+  PressureSolveGpuCall call = BuildSolveGpuCall(equations, arrays);
+  // The term has its own record, never the solve loop's: the check runs inside a solve, and the loop's progress and
+  // scalars (the iteration count, the norm of the right side) must come out of it as they went in. The launches of the
+  // term read neither the scalars nor the loop's record.
+  call.progress = arrays.free_solid_term_record.data();
+  call.scalars = nullptr;
+  // Steps: 1 the term's record starts a call  2 the pressure of every equation cell is finite  3 the outflow starts
+  //   at 0  4 the push sums  5 the responses  6 settle.
+  if (const std::expected<void, PressureFailure> started = CheckLaunch(ResetRecordOnGpu(call.progress));
       !started.has_value()) {
     return started;
   }
@@ -683,16 +547,21 @@ std::expected<void, PressureFailure> ApplyFreeSolidOutflowRatesOnGpu(
   if (const std::expected<void, PressureFailure> launched = CheckLaunch(launch_stages(call)); !launched.has_value()) {
     return launched;
   }
-  const std::expected<ProgressRecord, PressureFailure> record = ReadProgress(arrays);
+  const std::expected<ProgressRecord, PressureFailure> record = ReadRecord(arrays.free_solid_term_record);
   if (!record.has_value()) {
     return std::unexpected(record.error());
   }
   if (record->end != SolveEnd::kFailed) {
     return {};
   }
-  return ResolveFailure(arrays, call, *record, [&launch_stages](const PressureSolveGpuCall& again, std::uint32_t) {
-    return launch_stages(again);
-  });
+  return ResolveFailure(
+      arrays.free_solid_term_record,
+      call,
+      *record,
+      [&launch_stages](const PressureSolveGpuCall& again, std::uint32_t) {
+        return launch_stages(again);
+      }
+  );
 }
 
 }  // namespace
@@ -1176,7 +1045,7 @@ RunOnCallStatus LaunchStageOfPass(const PressureSolveGpuCall& again, std::uint32
 // For this file only: the start of the solve on the GPU: the record, the start pressure (the carried pressure in every
 // equation cell, 0 elsewhere), the true error and, with a surface tension term, the norm of the right side. The first
 // failure, if any, is read at once.
-std::expected<void, PressureFailure> ApplyStartOnGpu(PressureSolveGpuCall& call, PressureArrays& arrays) {
+std::expected<void, PressureFailure> ApplyStartOnGpu(PressureSolveGpuCall& call, const PressureArrays& arrays) {
   if (const std::expected<void, PressureFailure> started = CheckLaunch(ResetProgressOnGpu(call.progress, call.scalars));
       !started.has_value()) {
     return started;
@@ -1209,9 +1078,14 @@ std::expected<void, PressureFailure> ApplyStartOnGpu(PressureSolveGpuCall& call,
     return std::unexpected(record.error());
   }
   if (record->end == SolveEnd::kFailed) {
-    return ResolveFailure(arrays, call, *record, [](const PressureSolveGpuCall& again, std::uint32_t pass) {
-      return LaunchStageOfPass(again, pass, true);
-    });
+    return ResolveFailure(
+        arrays.progress_record,
+        call,
+        *record,
+        [](const PressureSolveGpuCall& again, std::uint32_t pass) {
+          return LaunchStageOfPass(again, pass, true);
+        }
+    );
   }
   return {};
 }
@@ -1343,9 +1217,14 @@ std::expected<bool, PressureFailure> ApplyCheckAndRestartOnGpu(
     return std::unexpected(after.error());
   }
   if (after->end == SolveEnd::kFailed) {
-    return ResolveFailure(arrays, call, *after, [](const PressureSolveGpuCall& again, std::uint32_t pass) {
-      return LaunchStageOfPass(again, pass, true);
-    });
+    return ResolveFailure(
+        arrays.progress_record,
+        call,
+        *after,
+        [](const PressureSolveGpuCall& again, std::uint32_t pass) {
+          return LaunchStageOfPass(again, pass, true);
+        }
+    );
   }
   // The check overwrites solve vectors 2 to 6, the search direction among them: free here, since an accepted check ends
   // the loop and a failed one restarts with no rz before.
@@ -1382,9 +1261,14 @@ std::expected<bool, PressureFailure> ApplyCheckAndRestartOnGpu(
     return std::unexpected(restarted_record.error());
   }
   if (restarted_record->end == SolveEnd::kFailed) {
-    return ResolveFailure(arrays, call, *restarted_record, [](const PressureSolveGpuCall& again, std::uint32_t pass) {
-      return LaunchStageOfPass(again, pass, true);
-    });
+    return ResolveFailure(
+        arrays.progress_record,
+        call,
+        *restarted_record,
+        [](const PressureSolveGpuCall& again, std::uint32_t pass) {
+          return LaunchStageOfPass(again, pass, true);
+        }
+    );
   }
   return false;
 }
@@ -1396,7 +1280,7 @@ std::uint32_t ComputePassesUntilRead(std::uint32_t iteration, std::uint32_t iter
 }
 
 // For this file only: the solve after its inputs are checked, on the GPU: the loop of design steps 19 and 21 with the
-// scalars on the GPU. Steps: 1 the free solids' arrays, the ladder, the start  2 the loop: the passes up to the next
+// scalars on the GPU. Steps: 1 the ladder, the start  2 the loop: the passes up to the next
 // progress read, then the record: cancel, or the end of the solve: failure, iteration limit, or the stop rule met,
 // where the velocity is corrected and checked and the solve restarts from the true error when the check fails  3 the
 // blobs' offsets.
@@ -1410,16 +1294,7 @@ std::expected<SolveResult, PressureFailure> SolveCheckedOnGpu(
     PressureBuffers& buffers
 ) {
   PressureArrays& arrays = ToPressureArrays(buffers);
-  const std::expected<std::vector<CellEquation>, PressureFailure> host_equations =
-      ReadEquationsOfCalls(equations, arrays);
-  if (!host_equations.has_value()) {
-    return std::unexpected(host_equations.error());
-  }
-  const std::expected<FreeSolidBuffers, PressureFailure> solids = BuildFreeSolidBuffers(equations, *host_equations);
-  if (!solids.has_value()) {
-    return std::unexpected(solids.error());
-  }
-  PressureSolveGpuCall call = BuildSolveGpuCall(equations, arrays, *solids);
+  PressureSolveGpuCall call = BuildSolveGpuCall(equations, arrays);
   call.max_volume_error_rate = settings.max_volume_error_rate;
   call.jump_error_fraction = settings.jump_error_fraction;
   call.max_iterations = static_cast<std::uint32_t>(settings.max_iterations);
@@ -1456,9 +1331,14 @@ std::expected<SolveResult, PressureFailure> SolveCheckedOnGpu(
     }
     result.iteration_count = static_cast<int>(record->iteration);
     if (record->end == SolveEnd::kFailed) {
-      return ResolveFailure(arrays, call, *record, [](const PressureSolveGpuCall& again, std::uint32_t pass) {
-        return LaunchStageOfPass(again, pass, false);
-      });
+      return ResolveFailure(
+          arrays.progress_record,
+          call,
+          *record,
+          [](const PressureSolveGpuCall& again, std::uint32_t pass) {
+            return LaunchStageOfPass(again, pass, false);
+          }
+      );
     }
     if (record->end == SolveEnd::kWithinLimits || record->end == SolveEnd::kIterationLimit) {
       if (record->end == SolveEnd::kIterationLimit) {

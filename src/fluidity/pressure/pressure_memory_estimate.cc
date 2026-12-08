@@ -36,6 +36,9 @@ constexpr std::uint32_t kCornerPlacesInBlock = grid::kCornerPlacesPerBlock;
 // Direct-solve factor room per cell place when sizes.max_direct_solve_values is 0: 32 doubles.
 constexpr std::uint64_t kDefaultDirectSolveValuesPerCell = 32;
 
+// The entries of a push (three of force, three of torque): the partial of a group has one double for each.
+constexpr std::uint64_t kEntriesOfPush = 6;
+
 // The bytes of one stored element, as the entry's bytes_each.
 template <typename Element>
 constexpr std::uint32_t kElementBytes = static_cast<std::uint32_t>(sizeof(Element));
@@ -302,10 +305,26 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
     estimate.push_back(entry);
   }
 
-  // The scalars of the solve loop and the state of the solve pieces' launches, in the estimate only on the GPU.
+  // The scalars of the solve loop and the state of the solve pieces' launches, then the free solids' arrays and the
+  // record of the check's free solid term, in the estimate only on the GPU. The arrays follow
+  // BufferSizes::max_free_solids and max_free_solid_pushes: the pushes and the indexes of the pushes by equation, the
+  // groups of the push sums (at most one for each push), the partials of the groups (six entries each) and the velocity
+  // changes of the solids.
   if (run_on == RunOn::kGpu) {
+    const std::uint64_t push_limit = sizes.max_free_solid_pushes;
+    const std::uint64_t solid_limit = sizes.max_free_solids;
     estimate.push_back(BuildGivenEntry("pressure: solve scalars", 1, kSolveScalarsBytes));
     estimate.push_back(BuildGivenEntry("pressure: solve launch state", 1, kSolveLaunchStateBytes));
+    estimate.push_back(BuildGivenEntry("pressure: free solids: pushes", push_limit, kElementBytes<FreeSolidPush>));
+    estimate.push_back(BuildGivenEntry("pressure: free solids: push starts", cell_count + 1, kIndexBytes));
+    estimate.push_back(BuildGivenEntry("pressure: free solids: push order", push_limit, kIndexBytes));
+    estimate.push_back(BuildGivenEntry("pressure: free solids: group first push", push_limit + 1, kIndexBytes));
+    estimate.push_back(BuildGivenEntry("pressure: free solids: first group", solid_limit + 1, kIndexBytes));
+    estimate.push_back(
+        BuildGivenEntry("pressure: free solids: group partials", kEntriesOfPush * push_limit, kDoubleBytes)
+    );
+    estimate.push_back(BuildGivenEntry("pressure: free solids: velocity changes", solid_limit, kFreeSolidSumBytes));
+    estimate.push_back(BuildGivenEntry("pressure: free solids: term record", 1, kProgressRecordBytes));
   }
 
   // One entry each for the two sets of working buffers, as base writes them: bytes_each 1, the whole size as the item

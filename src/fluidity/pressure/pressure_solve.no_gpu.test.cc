@@ -28,6 +28,7 @@ TEST(PressureSolve, GpuWithoutAGpu_IsRunOnCallFailed) {
       .max_corners = 125,
       .max_air_pockets = 1,
       .max_free_solids = 1,
+      .max_free_solid_pushes = 64,
   };
   const std::expected<PressureBuffersHeld, PressureFailure> gpu_buffers = BuildHeldPressureBuffers(sizes, RunOn::kGpu);
   ASSERT_FALSE(gpu_buffers.has_value());
