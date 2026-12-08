@@ -395,3 +395,15 @@ fluidity_add_test(
   LINKS
   fluidity_pressure_test_support
 )
+
+fluidity_add_test(
+  validity_marks_across_stages_functional_test
+  SOURCES
+  validity_marks_across_stages.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
