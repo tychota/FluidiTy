@@ -1,0 +1,21 @@
+tests/pressure/CMakeLists.txt
+  s_692660330c23af::t_ef72626b79bd5d 411-422
+tests/pressure/pressure_scenes_blobs.test.cc
+  s_692660330c23af::t_9f71072ee5f8c2 1-551
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "df7970553ddfd41e5d228396af7e0b7c051d5262",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
