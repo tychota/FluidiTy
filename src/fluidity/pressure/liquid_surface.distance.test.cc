@@ -43,6 +43,7 @@ namespace {
 constexpr double kTolerance = 1e-13;  // m. Distances here are a few operations on numbers of the size of 0.1 m.
 constexpr double kCellWidth = 0.05;  // m, the cells of the box scenes.
 constexpr double kDistanceCap = 0.1;  // m, 2 cell widths of the box scenes.
+constexpr double kCurvaturePointCap = 0.15;  // m, 3 cell widths of the box scenes: the cap of a curvature point.
 constexpr double kQuarterWidthRadius = 0.25;  // Radius of the unit scenes, in cell widths.
 constexpr double kHalfWidthRadius = 0.5;  // The default radius, in cell widths.
 constexpr double kWaterSurfaceTension = 0.0728;  // N/m.
@@ -165,19 +166,32 @@ std::unique_ptr<Scene> BuildSceneFromParticles(
   });
 }
 
-// The box of 8 x 8 x 8 cells of 0.05 m with one particle at the centre of each cell whose centre is below `z_limit`.
+// The box of `cells_per_side` cells (a multiple of 4) on each axis, of 0.05 m, with one particle at the centre of each
+// cell whose centre is below `z_limit`.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
-// clang-tidy: a height in m and a material count; the names say which is which and the types convert only by value.
-std::unique_ptr<Scene> BuildBoxScene(double z_limit, std::size_t material_count) {
+// clang-tidy: a cell count, a height in m and a material count; the names say which is which.
+std::unique_ptr<Scene> BuildBoxSceneOfCells(std::int32_t cells_per_side, double z_limit, std::size_t material_count) {
   // NOLINTEND(bugprone-easily-swappable-parameters)
-  auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = 8, .y = 8, .z = 8});
+  auto test_grid =
+      BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = cells_per_side, .y = cells_per_side, .z = cells_per_side});
   EXPECT_TRUE(test_grid.has_value());
   if (!test_grid.has_value()) {
     return nullptr;
   }
   const std::vector<particles::TestParticle> listed =
       BuildParticleList(test_grid->grid.tables(RunOn::kCpu), z_limit, Layout::kOnePerCell);
-  return BuildSceneFromParticles(std::move(*test_grid), listed, material_count, BuildSizesForBlocks(kBoxBlockCount));
+  const auto blocks_per_side = static_cast<std::uint32_t>(cells_per_side / 4);
+  return BuildSceneFromParticles(
+      std::move(*test_grid),
+      listed,
+      material_count,
+      BuildSizesForBlocks(blocks_per_side * blocks_per_side * blocks_per_side)
+  );
+}
+
+// The box of 8 x 8 x 8 cells of 0.05 m with one particle at the centre of each cell whose centre is below `z_limit`.
+std::unique_ptr<Scene> BuildBoxScene(double z_limit, std::size_t material_count) {
+  return BuildBoxSceneOfCells(8, z_limit, material_count);
 }
 
 SurfaceDistanceInputs BuildInputs(const Scene& scene, std::span<const std::uint8_t> mask, double radius_in_widths) {
@@ -445,7 +459,7 @@ TEST(ComputeDistanceToSurface, MoreMaterialFieldsThanBuffers_IsBadInput) {
 }
 
 TEST(ComputeDistanceToSurface, SurfaceTensionZero_HasNoCurvaturePoints) {
-  const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 1);
+  const std::unique_ptr<Scene> scene = BuildBoxSceneOfCells(4, 0.1, 1);
   ASSERT_NE(scene, nullptr);
   const std::array<std::uint8_t, 1> mask = {1};
   SurfaceDistanceInputs inputs = BuildInputs(*scene, mask, kHalfWidthRadius);
@@ -467,17 +481,16 @@ TEST(ComputeDistanceToSurface, SurfaceTensionZero_HasNoCurvaturePoints) {
   EXPECT_TRUE(one_material->has_curvature_points);
   inputs.material_index = kAllLiquidMaterials;
   ASSERT_TRUE(ComputeDistanceToSurface(inputs, *scene->held.buffers).has_value());
-  // The liquid is the 4 layers of cells below 0.2 m, 8 x 8 each: the cells of the bottom and top layers touch the grid
-  // edge or air, the cells of the two layers between them do so only at the 28 cells beside a side of the box.
-  // 64 + 64 + 28 + 28 = 184. The 64 air cells of the layer above the liquid each touch liquid, so they have points
-  // too: 184 + 64 = 248.
-  EXPECT_EQ(with_tension->around_surface_cells.size(), 248U);
+  // A box of 4 x 4 x 4 cells with liquid in the 2 layers below 0.1 m, 4 x 4 each: the bottom layer touches the grid
+  // edge and the top layer touches air, so all 32 cells have points. The 16 air cells of the layer above the liquid
+  // each touch liquid, so they have points too: 32 + 16 = 48. The air cells of the top layer touch only air.
+  EXPECT_EQ(with_tension->around_surface_cells.size(), 48U);
 }
 
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 // clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this test checks many places in loops.
 TEST(ComputeDistanceToSurface, CurvatureCells_AreAscendingWithTheirPointDistances) {
-  const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 1);
+  const std::unique_ptr<Scene> scene = BuildBoxSceneOfCells(4, 0.1, 1);
   ASSERT_NE(scene, nullptr);
   const std::array<std::uint8_t, 1> mask = {1};
   SurfaceDistanceInputs inputs = BuildInputs(*scene, mask, kHalfWidthRadius);
@@ -487,18 +500,18 @@ TEST(ComputeDistanceToSurface, CurvatureCells_AreAscendingWithTheirPointDistance
 
   ASSERT_TRUE(distances.has_value());
   const std::span<const DistancesAtCurvaturePoints> cells = distances->around_surface_cells;
-  ASSERT_EQ(cells.size(), 248U);
+  ASSERT_EQ(cells.size(), 48U);
   for (std::size_t index = 1; index < cells.size(); ++index) {
     ASSERT_LT(cells[index - 1].cell_index.value, cells[index].cell_index.value);
   }
   const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
-  // The 64 cells of the layer just above the liquid (centre height 0.2 m + half a width) are air cells with points.
+  // The 16 cells of the layer just above the liquid (centre height 0.1 m + half a width) are air cells with points.
   const auto is_above_liquid = [&tables](const DistancesAtCurvaturePoints& record) {
-    return grid::ComputeCellCenter(tables, record.cell_index).z > 0.2;
+    return grid::ComputeCellCenter(tables, record.cell_index).z > 0.1;
   };
-  EXPECT_EQ(std::ranges::count_if(cells, is_above_liquid), 64);
+  EXPECT_EQ(std::ranges::count_if(cells, is_above_liquid), 16);
   const particles::ParticleFields fields = ReadMaterialZero(scene->particles_try, scene->test_grid.grid);
-  for (const std::size_t index : {std::size_t{0}, std::size_t{123}, std::size_t{247}}) {
+  for (const std::size_t index : {std::size_t{0}, std::size_t{23}, std::size_t{47}}) {
     const Vec3 centre = grid::ComputeCellCenter(tables, cells[index].cell_index);
     for (int point = 0; point < kCurvaturePointCount; ++point) {
       const grid::CellCoord offset = ToCurvaturePointOffset(point);
@@ -507,7 +520,8 @@ TEST(ComputeDistanceToSurface, CurvatureCells_AreAscendingWithTheirPointDistance
           .y = centre.y + (offset.y * kCellWidth),
           .z = centre.z + (offset.z * kCellWidth),
       };
-      const double expected = ComputeDistanceByScan(fields, tables.frame, kHalfWidthRadius, position, kDistanceCap);
+      const double expected =
+          ComputeDistanceByScan(fields, tables.frame, kHalfWidthRadius, position, kCurvaturePointCap);
       EXPECT_NEAR(cells[index].distance[point], expected, kTolerance) << "record " << index << " point " << point;
     }
   }
@@ -987,6 +1001,50 @@ std::uint32_t FindCellPlaceAt(const grid::GridTables& tables, Vec3 point) {
   }
   return grid::kNoIndex;
 }
+
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this test checks 18 points in a loop.
+// One particle of radius 0.1 widths at the centre of a cell: the air cell beside it on +x has its centre 0.9 widths
+// from the ball, and its edge point {+1, 0, +1} widths lies sqrt(5) - 0.1 = 2.136 widths from the ball, above the cap
+// of 2 widths that the other points have. The curvature points are capped at 3 widths (0.15 m), so that value is kept;
+// at 2 widths it would read 0.1 m.
+TEST(ComputeDistanceToSurface, CurvaturePointOfAnAirCell_IsCappedAtThreeWidthsNotTwo) {
+  constexpr double kRadiusInWidths = 0.1;
+  const std::unique_ptr<Scene> scene = BuildOneParticleScene({.x = 0.175, .y = 0.175, .z = 0.175});
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 1> mask = {1};
+  SurfaceDistanceInputs inputs = BuildInputs(*scene, mask, kRadiusInWidths);
+  inputs.surface_tension_max = kWaterSurfaceTension;
+
+  const auto distances = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+
+  ASSERT_TRUE(distances.has_value());
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  const std::uint32_t air_place = FindCellPlaceAt(tables, {.x = 0.225, .y = 0.175, .z = 0.175});
+  ASSERT_NE(air_place, grid::kNoIndex);
+  const auto record = std::ranges::find_if(distances->around_surface_cells, [air_place](const auto& entry) {
+    return entry.cell_index.value == air_place;
+  });
+  ASSERT_NE(record, distances->around_surface_cells.end());
+  const particles::ParticleFields fields = ReadMaterialZero(scene->particles_try, scene->test_grid.grid);
+  const Vec3 centre = grid::ComputeCellCenter(tables, record->cell_index);
+  double largest_point_distance = 0.0;
+  for (int point = 0; point < kCurvaturePointCount; ++point) {
+    const grid::CellCoord offset = ToCurvaturePointOffset(point);
+    const Vec3 position = {
+        .x = centre.x + (offset.x * kCellWidth),
+        .y = centre.y + (offset.y * kCellWidth),
+        .z = centre.z + (offset.z * kCellWidth),
+    };
+    const double expected = ComputeDistanceByScan(fields, tables.frame, kRadiusInWidths, position, kCurvaturePointCap);
+    EXPECT_NEAR(record->distance[point], expected, kTolerance) << "point " << point;
+    largest_point_distance = std::max(largest_point_distance, record->distance[point]);
+  }
+  // sqrt(0.1^2 + 0.05^2) - 0.005 = 0.10680 m: above 2 widths = 0.1 m, below 3 widths = 0.15 m.
+  EXPECT_NEAR(largest_point_distance, std::sqrt(0.0125) - (kRadiusInWidths * kCellWidth), kTolerance);
+  EXPECT_GT(largest_point_distance, kDistanceCap);
+}
+// NOLINTEND(readability-function-cognitive-complexity)
 
 // Says whether `block` is the block `around`, one of its 27 same-size-level blocks, its bigger block or one of its
 // smaller blocks: the neighbourhood of the design.

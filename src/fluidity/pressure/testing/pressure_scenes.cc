@@ -661,6 +661,7 @@ std::expected<SurfaceArrays, grid::GridFailure> BuildSurfaceArrays(
     const Vec3 centre = grid::ComputeCellCenter(tables, cell);
     const double cell_width =
         grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
+    const double point_cap = ComputeCurvaturePointDistanceCap(tables, grid::ToCellBlockIndex(cell).value);
     DistancesAtCurvaturePoints entry{.cell_index = cell, .distance = {}};
     for (int point = 0; point < kCurvaturePointCount; ++point) {
       const grid::CellCoord offset = ToCurvaturePointOffset(point);
@@ -669,7 +670,7 @@ std::expected<SurfaceArrays, grid::GridFailure> BuildSurfaceArrays(
           .y = centre.y + (static_cast<double>(offset.y) * cell_width),
           .z = centre.z + (static_cast<double>(offset.z) * cell_width),
       };
-      entry.distance[point] = distance_to_surface(point_position, context);
+      entry.distance[point] = std::min(distance_to_surface(point_position, context), point_cap);
     }
     arrays.stored->around_surface_cells.push_back(entry);
   }

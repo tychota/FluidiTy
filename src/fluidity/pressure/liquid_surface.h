@@ -7,7 +7,8 @@
 //   volume or an open area.
 //
 // Idea: the distance to the surface at a point is the smallest of |point - particle position| - radius over the nearby
-//   particles of the liquid materials, capped at +2 widths of the size level of the block that stores the point (the
+//   particles of the liquid materials, capped at +2 widths of the size level of the block that stores the point (+3
+//   widths at a curvature point, so that the 18 points of an air cell are not cut) (the
 //   steps are in pressure/distance_to_surface_steps.h). Every liquid cell holds particles, so the distance comes from
 //   particles everywhere. A particle counts as a ball of radius particle_radius_in_cell_widths times the width of its
 //   own size level: particles are sized to their cell (8 per cell, rest volume (w/2)^3), so one radius in metres would

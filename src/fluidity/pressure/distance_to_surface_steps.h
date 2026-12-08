@@ -6,7 +6,8 @@
 //   the same first failure.
 //
 // Idea: the distance to the surface at a point is the smallest of |point - particle position| - radius over the
-//   particles of the read materials, capped at +2 widths of the size level of the block that stores the point. A
+//   particles of the read materials, capped at +2 widths of the size level of the block that stores the point (+3
+//   widths at a curvature point, kCurvaturePointCapInWidths). A
 //   particle is a ball whose radius is particle_radius_in_cell_widths times the width of the particle's own size level,
 //   one product: particles are sized to their cell (eight per cell), so a radius in metres would leave the corners of
 //   big cells uncovered. Only the particles that can lower the distance are read. They are found by walking the tree
@@ -30,9 +31,10 @@
 //   curvature cell  a cell that gets the distances at its curvature points: a liquid cell that touches air or the grid
 //                   edge, an air cell that touches liquid, or, for one material with surface tension, a cell with
 //                   |centre distance| < 2 cell widths
-//   distance cap    +2 widths of the size level of the block that stores the value
+//   distance cap    +2 widths of the size level of the block that stores the value; +3 widths at a curvature point
 // Owns:    kPassCorners, kPassCentres, kPassCurvaturePoints, kPassParticleSizeLevels, CurvatureRule, CellKind,
-//          DistanceToSurfaceCall, DistanceResult, CurvatureCellResult, ComputeDistanceCap, RootBlockSpan,
+//          DistanceToSurfaceCall, DistanceResult, CurvatureCellResult, ComputeDistanceCap,
+//          kCurvaturePointCapInWidths, ComputeCurvaturePointDistanceCap, RootBlockSpan,
 //          ComputeRootBlockSpan, ComputeDistanceAtPoint, ComputeCornerDistanceAt, FindStoringBlock,
 //          ComputeCentreDistanceAt, ComputeIsCurvatureCell, ComputeCurvaturePointDistanceAt, ComputeDistanceFailureKey,
 //          ComputeLargestParticleRadius, ToDistanceItemFailure, kCurvatureCellDestination, kOtherCellDestination,
@@ -134,6 +136,26 @@ struct CurvatureCellResult {
 // Requires: block < tables.block_count.
 FLUIDITY_CPU_AND_GPU inline double ComputeDistanceCap(const grid::GridTables& tables, std::uint32_t block) noexcept {
   return 2.0 * grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::CellBlockIndex{block}));
+}
+
+// The distance cap of the curvature points of a cell, in widths of the cell's own size level. A point lies up to
+// sqrt(2) widths from the cell centre, and an air cell's centre is up to 1.5 widths outside the surface, so a point can
+// lie 2.92 widths out: the cap of the other points (2 widths) would cut it, and the cut enters the second differences
+// of the curvature (a sphere of 16 widths radius then has 2.1 % error at the crossing instead of 0.1 %).
+//
+// Cost: the walk of ComputeDistanceAtPoint starts at the cap and looks at the blocks within cap + the largest particle
+// radius of the point, so a point far from every particle reads more blocks: on a grid of one size level with
+// particles of radius 0.5 widths, 2 widths read 9.5 root blocks on average and 3 widths 16.3 (1.7 times). A point near
+// a particle lowers the distance at the first block read and prunes the rest, and only the 18 points of each curvature
+// cell are affected. No array depends on the cap, so the memory estimate does not change.
+inline constexpr double kCurvaturePointCapInWidths = 3.0;
+
+// Computes the distance cap of the curvature points of a cell in block `block`: kCurvaturePointCapInWidths widths of
+// the block's size level, in m. Requires: block < tables.block_count.
+FLUIDITY_CPU_AND_GPU inline double
+ComputeCurvaturePointDistanceCap(const grid::GridTables& tables, std::uint32_t block) noexcept {
+  return kCurvaturePointCapInWidths
+      * grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::CellBlockIndex{block}));
 }
 
 // Reads the particles of one block into `*distance`: lowers it to the smallest |point - position| - radius found.
@@ -506,7 +528,7 @@ ComputeCurvaturePointDistanceAt(const DistanceToSurfaceCall& call, std::uint64_t
   if (!math::IsFinite(position)) {
     return {.error = PressureError::kNotFinite};
   }
-  return ComputeDistanceAtPoint(call, position, ComputeDistanceCap(call.tables, block.value));
+  return ComputeDistanceAtPoint(call, position, ComputeCurvaturePointDistanceCap(call.tables, block.value));
 }
 
 // The failure key of detail `detail` of place `place` in pass `pass`: ToPressureFailureKey with 18 details per place

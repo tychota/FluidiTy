@@ -251,7 +251,10 @@ struct SurfaceArrays {
 //   liquid cell (centre distance below 0) that touches air (centre distance at or above 0) or the grid edge across any
 //   part of a side, or an air cell that touches liquid, at the cell's centre plus the offset of
 //   ToCurvaturePointOffset times the cell's width. The
-//   function's value is stored as given: it is not capped at 2 cell widths as the particle search caps it.
+//   function's value is stored as given at the corners and centres (it is not capped at 2 cell widths as the particle
+//   search caps it), and capped at the curvature points as the particle search caps them
+//   (ComputeCurvaturePointDistanceCap, 3 widths of the cell's own size level), so a test sees the cut that production
+//   sees.
 // Units: m, world, for positions and distances; N/m for `surface_tension_max`.
 // Order: ascending corner place, ascending cell place; the curvature cells by ascending cell place.
 // Requires: `staggered_grid` is on the CPU. `distance_to_surface` is a function that gives a finite value at every
