@@ -565,8 +565,15 @@ section 9 lists as open for a module, work on that name stops and the owner is a
   - `commit`, the default: every step below, with the parallel tests and the tidy cache. Run it before each commit.
     The debug preset runs the unit tests only and prints `NOT RUN functional tests in debug (commit speed; run by
     --speed full)`; the release preset runs the unit and the functional tests.
+    The cuda step is left out, with `NOT RUN cuda (commit speed: no C++, CUDA, CMake or build file changed; run by
+    --speed full)` and a passing gate, when no file of the commit is one the step reads: a `.cc`, `.h`, `.cu`,
+    `.cuh`, `.cpp` or `.cmake` file, any `CMakeLists.txt`, `.clang-tidy` or `.clang-format`, a top-level build file,
+    anything under `src/`, `tests/` or `cmake/`, and `tools/check_commit.py`, `tools/run_tidy.py`,
+    `tools/gpu_tidy_known_findings.txt` and `tools/cuda-container/` (the container runs or is built from them; the
+    other `tools/*.py` files do not count). The commit is the staged and untracked changes, or `HEAD` on a clean tree;
+    when git cannot list them, or there are none, the step runs.
   - `full`: `commit` with `--no-cache`, so tidy checks every file, and with every test (unit and functional) in
-    both presets. It must pass before a push; CI uses it.
+    both presets, and the cuda step always. It must pass before a push; CI uses it.
   `--only <step>` works at every speed, and `--only cpu` runs the tests of the speed. At `quick` it runs the named step in full (every module's tests, both
   presets), and the exit code is still 3.
   - `FAIL tree: unstaged or untracked: <paths>`: printed first, only when a file is untracked or has unstaged
@@ -666,7 +673,8 @@ section 9 lists as open for a module, work on that name stops and the owner is a
     `docker volume rm <name>`.
   - `FAIL <check>: <reason>`: that check failed. The reason names the command; the full output of the step's
     commands is in `out/check-commit/<step>.log`. `FAIL cuda: Docker is not running (start it with: colima start)`
-    means exactly that: the cuda step is never skipped and never passes without running.
+    means exactly that: the cuda step never passes without running. It is left out only at `commit` speed, for a
+    commit with no file it reads (printed as `NOT RUN cuda (...)`); `full` and `--only cuda` always run it.
   - `NOT RUN <check>`: an earlier check failed, so this one did not run.
 
   Exit codes (`tools/check_commit.py --help` lists them): 0 means that no check failed at `commit` or `full` speed

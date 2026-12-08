@@ -1916,3 +1916,111 @@ def test_theorem_without_sorry_passes_the_proof_step_on_a_real_project(repo):
     write_tiny_lean_project(repo, "rfl")
     outcome = check_commit.Gate(repo).check_proof()
     assert outcome.passed, outcome.reason
+
+
+CUDA_SKIPPED_LINE = f"NOT RUN cuda ({check_commit.CUDA_SKIPPED_REASON})"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/fluidity/a.cc",
+        "src/fluidity/a.h",
+        "src/fluidity/a_gpu.cu",
+        "src/fluidity/a.cuh",
+        "src/fluidity/a.cpp",
+        "src/fluidity/pressure/data/table.txt",
+        "tests/pressure/CMakeLists.txt",
+        "CMakeLists.txt",
+        "CMakePresets.json",
+        "cmake/fluidity_targets.cmake",
+        "cmake/other.txt",
+        "conanfile.py",
+        "conan.lock",
+        "pyproject.toml",
+        "uv.lock",
+        ".clang-tidy",
+        "src/fluidity/.clang-tidy",
+        "tools/check_commit.py",
+        "tools/run_tidy.py",
+        "tools/gpu_tidy_known_findings.txt",
+        "tools/cuda-container/Dockerfile",
+    ],
+)
+def test_files_the_cuda_step_reads_are_cuda_inputs(path):
+    assert check_commit.is_cuda_input(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "AGENTS.md",
+        "README.md",
+        "docs/glossary.md",
+        "docs/method-paper/fluidity-method.typ",
+        "docs/superpowers/plans/plan.md",
+        "proofs/Fluidity/Merge.lean",
+        ".github/workflows/checks.yml",
+        "tools/check_rules.py",
+        "tools/check_commit_test.py",
+        "tools/add_session_note.py",
+        "reference/transfer/least_squares.py",
+    ],
+)
+def test_files_the_cuda_step_does_not_read_are_not_cuda_inputs(path):
+    assert not check_commit.is_cuda_input(path)
+
+
+def test_an_unknown_or_empty_commit_changes_cuda_inputs():
+    assert check_commit.changes_cuda_inputs(None)
+    assert check_commit.changes_cuda_inputs([])
+    assert check_commit.changes_cuda_inputs(["docs/glossary.md", "src/fluidity/a.h"])
+    assert not check_commit.changes_cuda_inputs(["docs/glossary.md", "AGENTS.md"])
+
+
+def test_commit_speed_skips_cuda_for_a_commit_of_documents_and_still_passes(monkeypatch, capsys, repo):
+    fake = FakeRun(changed=["docs/glossary.md", "AGENTS.md"])
+    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake)
+    assert exit_code == 0
+    assert lines[-1] == CUDA_SKIPPED_LINE
+    assert not any(command[0] == "docker" for command in fake.commands)
+
+
+def test_commit_speed_runs_cuda_when_one_changed_file_is_code(monkeypatch, capsys, repo):
+    fake = FakeRun(changed=["docs/glossary.md", "src/fluidity/a.h"])
+    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake)
+    assert exit_code == 0
+    assert lines[-1] == "PASS cuda"
+    assert any(command[:2] == ["docker", "run"] for command in fake.commands)
+
+
+def test_commit_speed_counts_an_untracked_code_file(monkeypatch, capsys, repo):
+    fake = FakeRun(changed=["docs/glossary.md"], untracked=["src/fluidity/new.cuh"])
+    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake, "--allow-dirty")
+    assert exit_code == 0
+    assert lines[-1] == "PASS cuda"
+
+
+def test_full_speed_never_skips_cuda(monkeypatch, capsys, repo):
+    fake = FakeRun(changed=["docs/glossary.md"])
+    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake, "--speed", "full")
+    assert exit_code == 0
+    assert lines[-1] == "PASS cuda"
+    assert CUDA_SKIPPED_LINE not in lines
+
+
+def test_only_cuda_runs_for_a_commit_of_documents(monkeypatch, capsys, repo):
+    fake = FakeRun(changed=["docs/glossary.md"])
+    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake, "--only", "cuda")
+    assert exit_code == 0
+    assert lines == ["PASS cuda"]
+
+
+def test_a_failure_before_cuda_still_exits_one_when_cuda_is_skipped(monkeypatch, capsys, repo):
+    fake = FakeRun(
+        changed=["docs/glossary.md"],
+        failing=lambda command: command[0] == "clang-format",
+    )
+    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake)
+    assert exit_code == 1
+    assert lines[-1] == "NOT RUN cuda"

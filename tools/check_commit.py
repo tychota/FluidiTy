@@ -42,7 +42,15 @@ The speed (--speed, default commit):
           `NOT RUN <step> (quick)`, so a quick pass is never read as a full one. An untracked file is a changed file,
           but the gate stops at `FAIL tree` for one unless --allow-dirty is given, so it selects modules only then.
           With --only, quick runs the named step in full (every module's unit and functional tests, both presets).
-  commit  before each commit: every step below, with the parallel tests and the tidy cache.
+  commit  before each commit: every step below, with the parallel tests and the tidy cache. The cuda step is the one
+          exception: it prints `NOT RUN cuda (commit speed: no C++, CUDA, CMake or build file changed; run by --speed
+          full)` and the gate still passes when no file of the commit is one the cuda step reads (changes_cuda_inputs:
+          a .cc, .h, .cu, .cuh, .cpp or .cmake file, any CMakeLists.txt, .clang-tidy or .clang-format, a top-level build
+          file, anything under src/, tests/ or cmake/, and tools/check_commit.py, tools/run_tidy.py,
+          tools/gpu_tidy_known_findings.txt and tools/cuda-container/, which the container runs or builds from). The
+          commit is the staged and untracked changes, or HEAD itself on a clean tree; when git cannot list its files,
+          or it has none, the step runs. The other tools/*.py files do not count. --speed full and --only cuda
+          always run the step.
 The `message` step checks the messages of the commits a push would send (tools/check_message.py): every commit of
 `@{upstream}..HEAD`, or HEAD alone when the branch has no upstream or nothing is unpushed. It runs when the working
 tree has no change, that is, when the gate checks commits already made; otherwise it prints
@@ -252,6 +260,23 @@ def notes_since_arguments(base: str) -> str:
     return f"--notes-since {base} --json {NOTES_JSON.as_posix()}"
 
 
+# The files the cuda step reads, besides what is under CUDA_INPUT_FOLDERS: a commit that changes none of them cannot
+# change the result of the step, so the commit speed skips it (see changes_cuda_inputs). The suffixes are the C++,
+# CUDA and CMake sources; the names hold at any depth (a nested CMakeLists.txt, a .clang-tidy beside the files it
+# checks); the paths are the top-level build files and the tools that the container runs (the container script is in
+# tools/check_commit.py; it runs tools/run_tidy.py with tools/gpu_tidy_known_findings.txt) or builds from
+# (tools/cuda-container/). The other tools/*.py files, the docs and the paper are not read by the step.
+CUDA_INPUT_SUFFIXES = (".cc", ".h", ".cu", ".cuh", ".cpp", ".cmake")
+CUDA_INPUT_NAMES = frozenset(
+    {"CMakeLists.txt", "CMakePresets.json", "CMakeUserPresets.json", ".clang-tidy", ".clang-format"}
+)
+CUDA_INPUT_PATHS = TOP_LEVEL_BUILD_FILES | frozenset(
+    {"tools/check_commit.py", "tools/run_tidy.py", "tools/gpu_tidy_known_findings.txt"}
+)
+# Anything under these folders counts, whatever its suffix, because a test can read a data file.
+CUDA_INPUT_FOLDERS = ("src/", "tests/", "cmake/", "tools/cuda-container/")
+CUDA_SKIPPED_REASON = "commit speed: no C++, CUDA, CMake or build file changed; run by --speed full"
+
 CPP_PATTERNS = ("*.cc", "*.h", "*.cu", "*.cuh")
 # The sources a build compiles; every tracked one must be in the CUDA build.
 COMPILED_PATTERNS = tuple(f"{folder}/*{suffix}" for folder in SOURCE_FOLDERS for suffix in (".cc", ".cu", ".h", ".cuh"))
@@ -340,6 +365,8 @@ class Check:
     in_quick: bool = True
     # Answers why the line cannot run now, as `NOT RUN <title> (<reason>)`, or None when it can.
     unavailable_reason: Callable[[], str | None] = lambda: None
+    # Answers why the line is left out without failing, as `NOT RUN <title> (<reason>)` and a passing gate, or None.
+    skip_reason: Callable[[], str | None] = lambda: None
 
 
 # A line of the failed compile that names one block outside the text area: `page 31: equation (4) is 381 pt wide, and
@@ -402,6 +429,24 @@ def sources_not_compiled(tracked: Sequence[str], compiled_output: str) -> list[s
             include_path = str(Path(path[len(CONTAINER_HEADER_CHECK_ROOT) :]).with_suffix(""))
             compiled.add("src/" + include_path)
     return [path for path in tracked if path not in compiled and not is_test_header(path)]
+
+
+def is_cuda_input(path: str) -> bool:
+    """True when the cuda step reads the file at `path` (a repository path with `/` separators); see CUDA_INPUT_*."""
+    return (
+        path.endswith(CUDA_INPUT_SUFFIXES)
+        or path.rsplit("/", 1)[-1] in CUDA_INPUT_NAMES
+        or path in CUDA_INPUT_PATHS
+        or path.startswith(CUDA_INPUT_FOLDERS)
+    )
+
+
+def changes_cuda_inputs(commit_paths: Sequence[str] | None) -> bool:
+    """False only when `commit_paths` lists at least one file and none of them is read by the cuda step. None (git
+    could not list the files) and an empty list answer True, so an unknown commit still runs the step."""
+    if not commit_paths:
+        return True
+    return any(is_cuda_input(path) for path in commit_paths)
 
 
 def affects_tools_tests(path: str) -> bool:
@@ -854,6 +899,34 @@ class Gate:
         if self.changed_cache is False:
             self.changed_cache = self.read_changed_paths()
         return self.changed_cache  # type: ignore[return-value]
+
+    def commit_paths(self) -> list[str] | None:
+        """The files of the commit being checked: the files that differ from HEAD (staged, unstaged or untracked) or,
+        on a clean tree, the files that HEAD changed from HEAD~1. None when git cannot list them or there is no
+        parent commit."""
+        changed = self.changed_paths()
+        if changed is None or changed:
+            return changed
+        if not self.parent_commit_exists():
+            return None
+        try:
+            completed = subprocess.run(
+                ["git", "diff", "--name-only", "-z", "--no-renames", LAST_COMMIT_NOTES_BASE, "HEAD"],
+                cwd=self.repo_root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                check=False,
+            )
+        except FileNotFoundError:
+            return None
+        if completed.returncode != 0:
+            return None
+        return [path for path in (completed.stdout or "").split("\0") if path]
+
+    def cuda_skip_reason(self) -> str | None:
+        """Why the commit speed leaves out the cuda step, or None when the commit changes a file the step reads."""
+        return None if changes_cuda_inputs(self.commit_paths()) else CUDA_SKIPPED_REASON
 
     def read_changed_paths(self) -> list[str] | None:
         listed: list[str] = []
@@ -1402,7 +1475,13 @@ class Gate:
             Check("tidy", "tidy", self.check_tidy),
             Check("paper", "paper", self.check_paper, in_quick=False),
             Check("proof", "proof", self.check_proof, in_quick=False),
-            Check("cuda", "cuda", self.check_cuda, in_quick=False),
+            Check(
+                "cuda",
+                "cuda",
+                self.check_cuda,
+                in_quick=False,
+                skip_reason=self.cuda_skip_reason if speed == "commit" and only is None else lambda: None,
+            ),
         ]
 
 
@@ -1484,6 +1563,10 @@ def main(argv: Sequence[str] | None = None, repo_root: Path = REPO_ROOT) -> int:
             print(f"NOT RUN {check.title} ({reason})", flush=True)
             # A step that was asked for by name and could not run checked nothing, so it is not a pass.
             failed = failed or arguments.only == check.step
+            continue
+        skipped = check.skip_reason()
+        if skipped:
+            print(f"NOT RUN {check.title} ({skipped})", flush=True)
             continue
         try:
             outcome = check.run()
