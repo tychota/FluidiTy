@@ -11,14 +11,16 @@
 //   one-thread launch that stores the total; the scalar steps that follow read the totals there and write the step
 //   sizes. Everything lives in the progress record (iteration, the finished flag, the failure, rz, dq) and the scalars
 //   of the buffers. Every launch of the loop reads the finished flag of the progress record first and returns at once
-//   when the solve has ended (the stop rule met, max_iterations reached, or a failure), so the CPU half reads the
-//   record only every iterations_per_progress_read iterations and before the first. A failing item offers its key to
-//   the record with an integer minimum; one launch after each stage that can fail settles the stage (a key makes the
-//   finished flag kFailed); the CPU half, at its next read, launches the failing stage again with the key in
-//   write_key, in which the finished flag is not read and the item whose key it is writes the failure. The first
-//   failure is the one of the smallest key: the CPU half's order of stages, then the smallest cell, push or face place.
-//   The sums of every dot product follow design step 20, and no floating-point atomic is used, so the result is the
-//   CPU's bits unless a value is NaN; the functions are compiled without fused multiply-add.
+//   when the solve has ended (the stop rule met, max_iterations reached, or a failure), so the CPU half starts passes
+//   without a read and reads the record only every iterations_per_progress_read iterations and before the first; the
+//   ladder's pass (pressure/pressure_ladder.h, ApplyPressureLadderInSolve) stops on the same flag and settles its own
+//   failure into the record (pass kPassLadder). The reads of one solve are listed in pressure/pressure_solve.h. A
+//   failing item offers its key to the record with an integer minimum; one launch after each stage that can fail
+//   settles the stage (a key makes the finished flag kFailed); the CPU half, at its next read, launches the failing
+//   stage again with the key in write_key, in which the finished flag is not read and the item whose key it is writes
+//   the failure. The first failure is the one of the smallest key: the CPU half's order of stages, then the smallest
+//   cell, push or face place. The sums of every dot product follow design step 20, and no floating-point atomic is
+//   used, so the result is the CPU's bits unless a value is NaN; the functions are compiled without fused multiply-add.
 //
 // Scratch: a dot product uses solve vector 5 (the products), block_partials and group_totals (the layers of the tree,
 //   as the ladder's pass does, so no dot product runs while a pass does). The vector 6 is the scratch of the right
@@ -31,13 +33,12 @@
 //   spills. kPressureSolveStackBytes is the largest, 512 bytes per thread, under the driver's default stack of 1,024
 //   bytes, so no launch raises the stack limit.
 //
-// Owns:    PressureSolveGpuCall, ResetProgressOnGpu, ResetRecordOnGpu, CheckInputPressuresOnGpu, FillValuesOnGpu,
-// CopyValuesOnGpu, ApplyStartPressureOnGpu,
-//          ApplyOperatorOnGpu, ApplyDotProductOnGpu, ApplyTrueErrorOnGpu, ApplyRightSidesOnGpu,
-//          CheckRunningErrorOnGpu, ApplyVerdictOnGpu, ApplyRzOnGpu, ApplyDirectionOnGpu, ApplyDqOnGpu,
-//          ApplyOperatorDotOnGpu, ApplyStepOnGpu, FinishIterationOnGpu, ApplyNormOnGpu, ApplyCorrectionsOnGpu,
-//          SettleOnGpu, ApplyFreeSolidPushSumsOnGpu, ApplyFreeSolidResponsesOnGpu, kPressureSolveStackBytes,
-//          ReadPressureSolveStackOnGpu
+// Owns:    PressureSolveGpuCall, ResetProgressOnGpu, ResetRecordOnGpu, ClearRzBeforeOnGpu, CheckInputPressuresOnGpu,
+//          FillValuesOnGpu, CopyValuesOnGpu, ApplyStartPressureOnGpu, ApplyOperatorOnGpu, ApplyDotProductOnGpu,
+//          ApplyTrueErrorOnGpu, ApplyRightSidesOnGpu, CheckRunningErrorOnGpu, ApplyVerdictOnGpu, ApplyRzOnGpu,
+//          ApplyDirectionOnGpu, ApplyDqOnGpu, ApplyOperatorDotOnGpu, ApplyStepOnGpu, FinishIterationOnGpu,
+//          ApplyNormOnGpu, ApplyCorrectionsOnGpu, SettleOnGpu, ApplyFreeSolidPushSumsOnGpu,
+//          ApplyFreeSolidResponsesOnGpu, kPressureSolveStackBytes, ReadPressureSolveStackOnGpu
 // Uses:    RunOnCallStatus (base/run_on_call.h), the records and steps of pressure/pressure_solve_steps.h,
 //          EquationArrays (pressure/pressure_equations_steps.h), PressureBlob (pressure/pressure_equation_types.h)
 // Used by: pressure/pressure_solve_cpu.cc, the GPU test of the solve, and pressure/pressure_solve_gpu.cu, which
@@ -98,6 +99,9 @@ RunOnCallStatus ResetProgressOnGpu(ProgressRecord* progress, SolveScalars* scala
 // Sets *progress alone (GPU memory) to the start of a call: iteration 0, running, no failure. One thread. The check's
 // free solid term uses it on its own record, so the solve loop's record and scalars stay as the loop left them.
 RunOnCallStatus ResetRecordOnGpu(ProgressRecord* progress);
+
+// One thread: scalars->has_rz_before becomes 0, so the next iteration has no rz before. After a restart.
+RunOnCallStatus ClearRzBeforeOnGpu(const PressureSolveGpuCall& call);
 
 // Writes `fill` to the first `count` entries of `values`, one thread for each entry; returns at once when the solve has
 // ended.

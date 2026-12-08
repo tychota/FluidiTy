@@ -1283,6 +1283,16 @@ std::expected<void, PressureFailure> CheckBufferCall(const std::expected<void, B
   return {};
 }
 
+// For this file only: how the stages of a pass on the GPU learn of a failure. kStandalone: the CPU half reads the
+// status after each stage (the build and a pass that runs on its own). kInSolve: a pass inside a solve, which makes no
+// read: a launch after each stage settles the stage's key into the solve's progress record. kFailureKey: the pass is
+// launched again with the key of a failure, and every stage runs once with the key in the call.
+enum class LadderPassMode : std::uint8_t {
+  kStandalone,
+  kInSolve,
+  kFailureKey,
+};
+
 // For this file only: what one call on the GPU uses: the arguments of the launches, and the buffers' state (the status
 // record, the failure and the counts) and table of the rungs, both on the GPU and kept in the buffers, so that no call
 // allocates.
@@ -1290,6 +1300,7 @@ struct GpuRun {
   LadderGpuCall call{};
   Buffer<LadderGpuState>* state = nullptr;
   Buffer<LadderRung>* rung_table = nullptr;
+  LadderPassMode mode = LadderPassMode::kStandalone;
 };
 
 // For this file only: the arrays every launch reads, from the buffers and the equations.
@@ -1319,13 +1330,21 @@ LadderStepArrays BuildGpuArrays(
 
 // For this file only: the call, the buffers' state (reset) and the buffers' table of the rungs, which the build writes
 // (WriteRungTable) before its direct solves and every pass reads as the build left it.
-std::expected<GpuRun, PressureFailure>
-BuildGpuRun(const PressureEquations& equations, PressureArrays& arrays, const double* connection_scale) {
+std::expected<GpuRun, PressureFailure> BuildGpuRun(
+    const PressureEquations& equations,
+    PressureArrays& arrays,
+    const double* connection_scale,
+    LadderPassMode mode = LadderPassMode::kStandalone,
+    ProgressRecord* progress = nullptr,
+    std::uint64_t write_key = kNoFailureKey
+) {
   if (arrays.ladder_launch_state.size() < 1 || arrays.ladder_rung_table.size() < kMaxLadderRungs) {
     return BuildFailure(PressureError::kBadInput);
   }
-  GpuRun run = {.state = &arrays.ladder_launch_state, .rung_table = &arrays.ladder_rung_table};
+  GpuRun run = {.state = &arrays.ladder_launch_state, .rung_table = &arrays.ladder_rung_table, .mode = mode};
   run.call.arrays = BuildGpuArrays(equations, arrays, connection_scale, run.rung_table->data());
+  run.call.progress = progress;
+  run.call.write_key = write_key;
   if (const std::expected<void, PressureFailure> started = CheckLaunch(ResetLadderStateOnGpu(run.state->data()));
       !started.has_value()) {
     return std::unexpected(started.error());
@@ -1366,9 +1385,26 @@ std::expected<std::uint32_t, PressureFailure> ReadWord(const Buffer<std::uint32_
 
 // For this file only: one stage whose items offer failure keys: `launch(call, state)` runs; when the status record
 // holds a key, the same launch runs again with that key in the call, and the item that holds it writes its failure to
-// the state, which is the failure of the stage. The smallest key is the CPU half's first failure of the stage.
+// the state, which is the failure of the stage. The smallest key is the CPU half's first failure of the stage. In the
+// modes of a pass inside a solve (LadderPassMode) the stage makes no read.
 template <typename Launch>
 std::expected<void, PressureFailure> ApplyStageOnGpu(GpuRun& run, Launch launch) {
+  if (run.mode == LadderPassMode::kInSolve) {
+    // Inside a solve: no read. The stage offers its key, and one launch settles it into the solve's record.
+    if (const std::expected<void, PressureFailure> started = CheckLaunch(ResetLadderStatusOnGpu(run.state->data()));
+        !started.has_value()) {
+      return started;
+    }
+    if (const std::expected<void, PressureFailure> offered = CheckLaunch(launch(run.call, run.state->data()));
+        !offered.has_value()) {
+      return offered;
+    }
+    return CheckLaunch(SettleLadderStageOnGpu(run.call, run.state->data()));
+  }
+  if (run.mode == LadderPassMode::kFailureKey) {
+    // The pass again with a key: the item of the key writes its failure to the state, which no stage resets.
+    return CheckLaunch(launch(run.call, run.state->data()));
+  }
   if (const std::expected<void, PressureFailure> started = CheckLaunch(ResetLadderStatusOnGpu(run.state->data()));
       !started.has_value()) {
     return started;
@@ -1404,15 +1440,10 @@ std::expected<void, PressureFailure> ApplyStageOnGpu(GpuRun& run, Launch launch)
 
 // For this file only: lists the equations by blob (a stable grouping by blob, as the equations' build does): the blob
 // of each equation in equation_blob_destinations, the equations listed by blob in equation_blob_order, and
-// first_partial_of_group[blob] the first position of each blob. Returns the work record the totals of the blobs use,
-// with `values` its values and block_partials its partials and group_totals its totals.
-std::expected<EquationGpuWork, PressureFailure> ListEquationsByBlobOnGpu(
-    const PressureEquations& equations,
-    PressureArrays& arrays,
-    OrderBuffers& order_buffers,
-    std::uint32_t blob_count
-) {
-  const EquationGpuWork work = {
+// first_partial_of_group[blob] the first position of each blob. Returns the work record the totals of the blobs use
+// (BuildBlobWork), with `values` its values and block_partials its partials and group_totals its totals.
+EquationGpuWork BuildBlobWork(PressureArrays& arrays) {
+  return {
       .cell_equations = arrays.cell_equations.data(),
       .run_index = arrays.connection_offsets.data(),
       .blob_destinations = arrays.equation_blob_destinations.data(),
@@ -1423,6 +1454,15 @@ std::expected<EquationGpuWork, PressureFailure> ListEquationsByBlobOnGpu(
       .run_partials = arrays.block_partials.data(),
       .totals = arrays.group_totals.data(),
   };
+}
+
+std::expected<EquationGpuWork, PressureFailure> ListEquationsByBlobOnGpu(
+    const PressureEquations& equations,
+    PressureArrays& arrays,
+    OrderBuffers& order_buffers,
+    std::uint32_t blob_count
+) {
+  const EquationGpuWork work = BuildBlobWork(arrays);
   if (const std::expected<void, PressureFailure> keyed =
           CheckLaunch(WriteBlobDestinationsOnGpu(work, equations.equation_count));
       !keyed.has_value()) {
@@ -2168,26 +2208,47 @@ std::expected<int, PressureFailure> BuildPressureLadderOnGpu(
   return BuildRungsOnGpu(build);
 }
 
-// For this file only: the stages of one pass on the GPU, after the checks of CheckInputsOfPass.
+// For this file only: lists the equations by blob for the passes on the GPU: the blob of each equation, the equations
+// by blob, the start of each blob's run and the run index of the blob totals (the sort, the grouping and the prefix sum
+// of base, which wait for the GPU).
+std::expected<void, PressureFailure> ApplyBlobListsOnGpu(
+    const PressureEquations& equations,
+    PressureArrays& arrays,
+    OrderBuffers& order_buffers,
+    std::uint32_t blob_count
+) {
+  const std::uint32_t equation_count = equations.equation_count;
+  std::expected<EquationGpuWork, PressureFailure> work =
+      ListEquationsByBlobOnGpu(equations, arrays, order_buffers, blob_count);
+  if (!work.has_value()) {
+    return std::unexpected(work.error());
+  }
+  if (const std::expected<void, PressureFailure> marked = CheckLaunch(MarkBlobRunsOnGpu(*work, equation_count));
+      !marked.has_value()) {
+    return marked;
+  }
+  return CheckBufferCall(
+      ComputeExclusivePrefixSum(arrays.connection_offsets, equation_count, arrays.connection_offsets, order_buffers)
+  );
+}
+
+// For this file only: the stages of one pass on the GPU in the mode of `run`, after the checks of CheckInputsOfPass. In
+// the mode kStandalone the pass lists the equations by blob itself; in the other two the lists are the ones
+// BuildBlobListsOfLadderPasses made.
 // NOLINTBEGIN(readability-function-cognitive-complexity): a chain of launches, each checked; one function for each
 // would pass the same dozen arrays.
-std::expected<void, PressureFailure> ApplyPressureLadderOnGpu(
+std::expected<void, PressureFailure> ApplyPassStagesOnGpu(
     const PressureEquations& equations,
     const double* volume_errors,
     double* pressure_change,
-    PressureArrays& arrays
+    PressureArrays& arrays,
+    GpuRun& run
 ) {
   if (!arrays.order_buffers.has_value()) {
     return BuildFailure(PressureError::kInternalFault);
   }
   OrderBuffers& order_buffers = *arrays.order_buffers;
   const BuiltLadder& ladder = arrays.built_ladder;
-  const double* scale = ladder.connection_scale != nullptr ? ladder.connection_scale->data() : nullptr;
-  std::expected<GpuRun, PressureFailure> built_run = BuildGpuRun(equations, arrays, scale);
-  if (!built_run.has_value()) {
-    return std::unexpected(built_run.error());
-  }
-  GpuRun& run = *built_run;
   const std::uint32_t equation_count = equations.equation_count;
   const std::uint32_t rung_count = ladder.rung_count;
   const auto blob_count = static_cast<std::uint32_t>(equations.blobs.size());
@@ -2210,29 +2271,22 @@ std::expected<void, PressureFailure> ApplyPressureLadderOnGpu(
       !checked.has_value()) {
     return checked;
   }
-  std::expected<EquationGpuWork, PressureFailure> work =
-      ListEquationsByBlobOnGpu(equations, arrays, order_buffers, blob_count);
-  if (!work.has_value()) {
-    return std::unexpected(work.error());
+  EquationGpuWork work = BuildBlobWork(arrays);
+  if (run.mode == LadderPassMode::kStandalone) {
+    if (const std::expected<void, PressureFailure> listed =
+            ApplyBlobListsOnGpu(equations, arrays, order_buffers, blob_count);
+        !listed.has_value()) {
+      return listed;
+    }
   }
-  if (const std::expected<void, PressureFailure> marked = CheckLaunch(MarkBlobRunsOnGpu(*work, equation_count));
-      !marked.has_value()) {
-    return marked;
-  }
-  if (const std::expected<void, PressureFailure> summed = CheckBufferCall(
-          ComputeExclusivePrefixSum(arrays.connection_offsets, equation_count, arrays.connection_offsets, order_buffers)
-      );
-      !summed.has_value()) {
-    return summed;
-  }
-  work->values = corrections;
+  work.values = corrections;
   if (const std::expected<void, PressureFailure> valued =
-          CheckLaunch(WriteVolumeErrorValuesOnGpu(run.call, volume_errors, work->values));
+          CheckLaunch(WriteVolumeErrorValuesOnGpu(run.call, volume_errors, work.values));
       !valued.has_value()) {
     return valued;
   }
   if (const std::expected<void, PressureFailure> totalled =
-          CheckLaunch(ApplyBlobTotalsOnGpu(*work, equation_count, blob_count));
+          CheckLaunch(ApplyBlobTotalsOnGpu(work, equation_count, blob_count));
       !totalled.has_value()) {
     return totalled;
   }
@@ -2373,14 +2427,14 @@ std::expected<void, PressureFailure> ApplyPressureLadderOnGpu(
       !checked.has_value()) {
     return checked;
   }
-  work->values = errors;
+  work.values = errors;
   if (const std::expected<void, PressureFailure> valued =
-          CheckLaunch(WriteWeightedCorrectionValuesOnGpu(run.call, corrections, work->values));
+          CheckLaunch(WriteWeightedCorrectionValuesOnGpu(run.call, corrections, work.values));
       !valued.has_value()) {
     return valued;
   }
   if (const std::expected<void, PressureFailure> totalled =
-          CheckLaunch(ApplyBlobTotalsOnGpu(*work, equation_count, blob_count));
+          CheckLaunch(ApplyBlobTotalsOnGpu(work, equation_count, blob_count));
       !totalled.has_value()) {
     return totalled;
   }
@@ -2396,6 +2450,65 @@ std::expected<void, PressureFailure> ApplyPressureLadderOnGpu(
   return CheckLaunch(WriteResultsOnGpu(run.call, applied, cell_place_count, corrections, pressure_change));
 }
 // NOLINTEND(readability-function-cognitive-complexity)
+// For this file only: the stages of one pass on the GPU that runs on its own, after the checks of CheckInputsOfPass.
+std::expected<void, PressureFailure> ApplyPressureLadderOnGpu(
+    const PressureEquations& equations,
+    const double* volume_errors,
+    double* pressure_change,
+    PressureArrays& arrays
+) {
+  const BuiltLadder& ladder = arrays.built_ladder;
+  const double* scale = ladder.connection_scale != nullptr ? ladder.connection_scale->data() : nullptr;
+  std::expected<GpuRun, PressureFailure> built_run = BuildGpuRun(equations, arrays, scale);
+  if (!built_run.has_value()) {
+    return std::unexpected(built_run.error());
+  }
+  return ApplyPassStagesOnGpu(equations, volume_errors, pressure_change, arrays, *built_run);
+}
+
+// For this file only: lists the equations by blob for the passes inside a solve.
+std::expected<void, PressureFailure> BuildBlobListsOnGpu(const PressureEquations& equations, PressureArrays& arrays) {
+  if (!arrays.order_buffers.has_value()) {
+    return BuildFailure(PressureError::kInternalFault);
+  }
+  if (equations.equation_count == 0) {
+    return {};
+  }
+  return ApplyBlobListsOnGpu(
+      equations,
+      arrays,
+      *arrays.order_buffers,
+      static_cast<std::uint32_t>(equations.blobs.size())
+  );
+}
+
+// For this file only: a pass inside a solve (mode kInSolve, `failure_key` kNoFailureKey) or the pass launched again
+// with the ladder's key of a failure (mode kFailureKey).
+std::expected<void, PressureFailure> ApplyPassInSolveOnGpu(
+    const PressureEquations& equations,
+    const double* volume_errors,
+    double* pressure_change,
+    ProgressRecord* progress,
+    std::uint64_t failure_key,
+    PressureArrays& arrays
+) {
+  const BuiltLadder& ladder = arrays.built_ladder;
+  const double* scale = ladder.connection_scale != nullptr ? ladder.connection_scale->data() : nullptr;
+  const LadderPassMode mode = failure_key == kNoFailureKey ? LadderPassMode::kInSolve : LadderPassMode::kFailureKey;
+  std::expected<GpuRun, PressureFailure> built_run = BuildGpuRun(equations, arrays, scale, mode, progress, failure_key);
+  if (!built_run.has_value()) {
+    return std::unexpected(built_run.error());
+  }
+  if (const std::expected<void, PressureFailure> staged =
+          ApplyPassStagesOnGpu(equations, volume_errors, pressure_change, arrays, *built_run);
+      !staged.has_value()) {
+    return staged;
+  }
+  if (mode == LadderPassMode::kFailureKey) {
+    return CheckLaunch(CopyLadderFailureOnGpu(built_run->call, built_run->state->data()));
+  }
+  return {};
+}
 
 #endif  // defined(FLUIDITY_HAS_GPU)
 
@@ -2566,5 +2679,95 @@ std::expected<void, PressureFailure> ApplyPressureLadderToArrays(
   }
   return ApplyPassOnCpu(equations, ToPressureArrays(buffers), volume_error, pressure_change);
 }
+
+// clang-tidy: the GPU branch of the three functions below writes through the buffers, the record and the output array;
+// a build without GPU code only checks them.
+// NOLINTBEGIN(misc-const-correctness)
+std::expected<void, PressureFailure>
+BuildBlobListsOfLadderPasses(const PressureEquations& equations, PressureBuffers& buffers) {
+  if (const std::expected<void, PressureFailure> staged = CheckStageOfPass(equations, buffers); !staged.has_value()) {
+    return staged;
+  }
+  if (const std::expected<void, PressureFailure> scratch = CheckScratchOfPass(equations, buffers);
+      !scratch.has_value()) {
+    return scratch;
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (buffers.run_on() == RunOn::kGpu) {
+    return BuildBlobListsOnGpu(equations, ToPressureArrays(buffers));
+  }
+#endif
+  return BuildFailure(PressureError::kRunOnCallFailed);
+}
+
+std::expected<void, PressureFailure> ApplyPressureLadderInSolve(
+    const PressureEquations& equations,
+    [[maybe_unused]] const double* volume_error,
+    [[maybe_unused]] double* pressure_change,
+    ProgressRecord* progress,
+    PressureBuffers& buffers
+) {
+  if (const std::expected<void, PressureFailure> staged = CheckStageOfPass(equations, buffers); !staged.has_value()) {
+    return staged;
+  }
+  if (const std::expected<void, PressureFailure> scratch = CheckScratchOfPass(equations, buffers);
+      !scratch.has_value()) {
+    return scratch;
+  }
+  if (progress == nullptr) {
+    return BuildFailure(PressureError::kBadInput);
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (buffers.run_on() == RunOn::kGpu) {
+    return ApplyPassInSolveOnGpu(
+        equations,
+        volume_error,
+        pressure_change,
+        progress,
+        kNoFailureKey,
+        ToPressureArrays(buffers)
+    );
+  }
+#endif
+  return BuildFailure(PressureError::kRunOnCallFailed);
+}
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: the two arrays and the key are named for what they hold, as ApplyPressureLadderInSolve's.
+std::expected<void, PressureFailure> ApplyPressureLadderOnFailureKey(
+    const PressureEquations& equations,
+    [[maybe_unused]] const double* volume_error,
+    [[maybe_unused]] double* pressure_change,
+    ProgressRecord* progress,
+    std::uint64_t failure_key,
+    PressureBuffers& buffers
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  if (const std::expected<void, PressureFailure> staged = CheckStageOfPass(equations, buffers); !staged.has_value()) {
+    return staged;
+  }
+  if (const std::expected<void, PressureFailure> scratch = CheckScratchOfPass(equations, buffers);
+      !scratch.has_value()) {
+    return scratch;
+  }
+  if (progress == nullptr || failure_key == kNoFailureKey) {
+    return BuildFailure(PressureError::kBadInput);
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (buffers.run_on() == RunOn::kGpu) {
+    return ApplyPassInSolveOnGpu(
+        equations,
+        volume_error,
+        pressure_change,
+        progress,
+        failure_key,
+        ToPressureArrays(buffers)
+    );
+  }
+#endif
+  return BuildFailure(PressureError::kRunOnCallFailed);
+}
+
+// NOLINTEND(misc-const-correctness)
 
 }  // namespace fluidity::pressure

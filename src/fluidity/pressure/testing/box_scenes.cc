@@ -1,6 +1,7 @@
 #include "fluidity/pressure/testing/box_scenes.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -18,6 +19,7 @@
 #include "fluidity/pressure/air_pockets.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
@@ -87,6 +89,72 @@ ThreeBodies BuildThreeBodies() {
   }
   scene.OpenPieces();
   return bodies;
+}
+
+namespace {
+
+// A free solid of 2 kg and an inertia of 0.5 kg m2 about each axis.
+FreeSolidInertia BuildSolidOfTwoKilograms() {
+  return {
+      .mass = 2.0,
+      .inertia_at_start = {.xx = 0.5, .xy = 0, .xz = 0, .yx = 0, .yy = 0.5, .yz = 0, .zx = 0, .zy = 0, .zz = 0.5},
+  };
+}
+
+// A push of `solid` on `equation_index` with a force and a torque that grow with `scale`.
+FreeSolidPush BuildPushOn(std::uint32_t solid, std::uint32_t equation_index, double scale) {
+  return {
+      .solid_index = solid,
+      .equation_index = equation_index,
+      .force_per_pressure = {.x = 0.01 * scale, .y = 0.0, .z = 0.02},
+      .torque_per_pressure = {.x = 0.0, .y = 0.001 * scale, .z = 0.0},
+  };
+}
+
+}  // namespace
+
+std::unique_ptr<BoxScene> BuildBoxWithTwoFreeSolids() {
+  std::unique_ptr<BoxScene> box = BuildBoxScene({.x = 8, .y = 4, .z = 4});
+  if (box == nullptr) {
+    return nullptr;
+  }
+  box->MakeAllLiquid();
+  box->MakeAir({.x = 0, .y = 0, .z = 0});
+  box->OpenPieces();
+  const std::size_t face_place_count = std::size_t{box->block_count} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    box->arrays.velocity_before_pressure.data()[place] = 0.05 * std::cos(static_cast<double>(place));
+  }
+  const auto equation_of = [&box](grid::CellCoord coord) {
+    return box->EquationIndexOf(box->PlaceOf(coord));
+  };
+  box->arrays.free_solids = {BuildSolidOfTwoKilograms(), BuildSolidOfTwoKilograms()};
+  const std::uint32_t shared_cell = equation_of({.x = 1, .y = 1, .z = 1});
+  std::vector<FreeSolidPush> first_solid_pushes = {
+      BuildPushOn(0, shared_cell, 1.0),
+      BuildPushOn(0, shared_cell, 2.0),
+      BuildPushOn(0, equation_of({.x = 2, .y = 0, .z = 3}), 3.0),
+      BuildPushOn(0, equation_of({.x = 5, .y = 2, .z = 1}), 4.0),
+      BuildPushOn(0, equation_of({.x = 6, .y = 3, .z = 3}), 5.0),
+  };
+  std::vector<FreeSolidPush> second_solid_pushes = {
+      BuildPushOn(1, shared_cell, 6.0),
+      BuildPushOn(1, equation_of({.x = 5, .y = 2, .z = 1}), 7.0),
+      BuildPushOn(1, equation_of({.x = 4, .y = 0, .z = 0}), 8.0),
+  };
+  const auto is_before = [](const FreeSolidPush& left, const FreeSolidPush& right) {
+    return left.equation_index < right.equation_index;
+  };
+  std::ranges::stable_sort(first_solid_pushes, is_before);
+  std::ranges::stable_sort(second_solid_pushes, is_before);
+  box->arrays.free_solid_pushes.clear();
+  for (const FreeSolidPush& push : first_solid_pushes) {
+    box->arrays.free_solid_pushes.push_back(push);
+  }
+  for (const FreeSolidPush& push : second_solid_pushes) {
+    box->arrays.free_solid_pushes.push_back(push);
+  }
+  return box;
 }
 
 std::uint32_t FindLowestPlace(const BoxScene& scene, const std::vector<grid::CellCoord>& body) {

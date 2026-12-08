@@ -2,16 +2,30 @@
 //
 // Runs SolvePressure on the GPU (equations, buffers and the arrays of the solve on the GPU) for the mixed-size scene
 // with its free solid and a velocity before pressure that gives the solve work to do, the sealed and the open two-cell
-// fixtures (the open one has a surface tension term, so the norm of the right side is part of the stop rule) and a
-// closed box of two cell blocks, and compares each call with the CPU's on the same scene: the pressure and the velocity
-// after the pressure at every place, the number of iterations, the report, the offset of every blob, or the failure.
-// The scenes are built on the CPU and copied to a GPU grid (pressure/testing/gpu_equation_mirror.h); the equations and
-// the ladder are built on each processor. The GPU runs the same steps as the CPU with contraction off, every sum is one
-// partial for each cell block and the tree, each cell gathers its pushes in the order of the sorted pushes, and the
-// scalars of the loop stay on the GPU, so the two are the same bytes unless a value is NaN: every comparison is bit for
-// bit. The results of every GPU run go to WriteResultDigest, so a repeat run shows that the GPU wrote the same bytes
-// twice. A solve with a limit of one iteration must give the CPU's kNotConverged, and a stop requested by the caller is
-// kCancelled on both. Some scene must be accepted, or every comparison would hold for a GPU half that fails at once.
+// fixtures (the open one has a surface tension term, so the norm of the right side is part of the stop rule), a closed
+// box of two cell blocks and a box of two cell blocks with two free solids (several pushes in one cell, two solids on
+// one cell, a solid across two cell blocks), and compares each call with the CPU's on the same scene: the pressure and
+// the velocity after the pressure at every place, the number of iterations and of restarts, the report, the offset of
+// every blob, or the failure. The scenes are built on the CPU and copied to a GPU grid
+// (pressure/testing/gpu_equation_mirror.h); the equations and the ladder are built on each processor. The GPU runs the
+// same steps as the CPU with contraction off, every sum is one partial for each cell block and the tree, each cell
+// gathers its pushes in the order of the sorted pushes, and the scalars of the loop stay on the GPU, so the two are the
+// same bytes unless a value is NaN: every comparison is bit for bit. The results of every GPU run go to
+// WriteResultDigest, so a repeat run shows that the GPU wrote the same bytes twice. A solve with a limit of one
+// iteration must give the CPU's kNotConverged, and a stop requested by the caller is kCancelled on both. A restart is
+// compared on the scenes with a free solid at the first limit, halved from the default, at which the CPU solve needs
+// one: the first check fails, the loop restarts from the true error, and the check's free solid term runs again on its
+// record of its own. Some scene must be accepted, or every comparison would hold for a GPU half that fails at once.
+//
+// What no row here covers. The sealed cube of the CPU cases (pressure_solve_cases.test.cc) cannot be built on the
+// mirror, so it has no GPU row. A stop requested in the middle of a solve has none either: no deterministic moment
+// exists to set the flag from outside the launches, so only a flag set before the call is compared (the schedule of the
+// reads of the flag, which the CPU solve and the GPU half share, is tested on the CPU:
+// pressure_solve_steps_in_every_thread_order.test.cc). A failure of the ladder's pass in the middle of a solve (settled
+// on the GPU, the whole pass launched again with the key) has none: no scene gives one, since the build of the ladder
+// and the test of the running error turn the inputs that could cause it down first; the packing of its key is tested on
+// the CPU, and the pass inside a solve has rows of its own in ladder_on_gpu.test.cc: a failure of its first stage is
+// settled into the record and written with the key.
 
 #include <gtest/gtest.h>
 
@@ -111,7 +125,8 @@ void ApplyCaseToSet(
 }
 
 // The cases that build on the CPU: the mixed-size scene with a velocity before pressure that differs from face to face,
-// the sealed two-cell fixture, the open two-cell fixture and a closed box of two cell blocks.
+// the sealed two-cell fixture, the open two-cell fixture, a closed box of two cell blocks and a box of two cell blocks
+// with two free solids.
 CaseSet BuildCases() {
   CaseSet set;
   auto mixed = BuildMixedSizeScene(RunOn::kCpu, {.x = 4, .y = 4, .z = 4}, 0.0);
@@ -187,6 +202,19 @@ CaseSet BuildCases() {
     ApplyCaseToSet(
         set,
         "closed box of two cell blocks",
+        scene.inputs(),
+        scene.held.buffers.get(),
+        BuildBoxGrid(RunOn::kGpu, {.x = 0.0, .y = 0.0, .z = 0.0}, kBoxCellWidth, {.x = 8, .y = 4, .z = 4})
+    );
+  }
+  std::unique_ptr<BoxScene> solids_box = BuildBoxWithTwoFreeSolids();
+  EXPECT_NE(solids_box, nullptr);
+  if (solids_box != nullptr) {
+    set.box_scenes.push_back(std::move(solids_box));
+    const BoxScene& scene = *set.box_scenes.back();
+    ApplyCaseToSet(
+        set,
+        "box of two blocks with two free solids",
         scene.inputs(),
         scene.held.buffers.get(),
         BuildBoxGrid(RunOn::kGpu, {.x = 0.0, .y = 0.0, .z = 0.0}, kBoxCellWidth, {.x = 8, .y = 4, .z = 4})
@@ -305,6 +333,7 @@ void CheckSameOutcome(const SolvedOnProcessor& cpu, const SolvedOnProcessor& gpu
   const SolveResult cpu_result = cpu.result.value_or(SolveResult{});
   const SolveResult gpu_result = gpu.result.value_or(SolveResult{});
   EXPECT_EQ(gpu_result.iteration_count, cpu_result.iteration_count) << name;
+  EXPECT_EQ(gpu_result.restart_count, cpu_result.restart_count) << name;
   EXPECT_EQ(gpu_result.ladder_rung_count, cpu_result.ladder_rung_count) << name;
   EXPECT_EQ(gpu_result.blobs_without_direct_solve, cpu_result.blobs_without_direct_solve) << name;
   const FlowImbalanceReport& cpu_report = cpu_result.report;
@@ -348,7 +377,7 @@ std::vector<std::uint64_t> ToDigestWords(const SolvedOnProcessor& outcome) {
 
 TEST(PressureSolve, OnGpu_MatchesCpu) {
   const CaseSet set = BuildCases();
-  ASSERT_EQ(set.cases.size(), 4U);
+  ASSERT_EQ(set.cases.size(), 5U);
   bool is_any_accepted = false;
   for (const std::unique_ptr<Case>& scene_case : set.cases) {
     const SolvedOnProcessor cpu = ApplySolve(*scene_case, false, kDefaultSettings, nullptr);
@@ -369,6 +398,42 @@ TEST(PressureSolve, OnGpuTwice_SameFields) {
     const SolvedOnProcessor second = ApplySolve(*scene_case, true, kDefaultSettings, nullptr);
     EXPECT_EQ(ToDigestWords(first), ToDigestWords(second)) << scene_case->name;
   }
+}
+
+TEST(PressureSolve, OnGpuRestart_MatchesCpu) {
+  // A limit so small that the kept error meets it and the true error, in the last bits, does not: the first check
+  // fails, the solve restarts from the true error and goes on. The scenes with a free solid are tried at the default
+  // limit halved up to 40 times until the CPU solve restarts and is accepted; the GPU must then give the same
+  // iterations, the same restarts and the same bits. The check's free solid term runs once more for each restart.
+  const CaseSet set = BuildCases();
+  ASSERT_FALSE(set.cases.empty());
+  int restarted_scene_count = 0;
+  for (const std::unique_ptr<Case>& scene_case : set.cases) {
+    if (scene_case->cpu_inputs.free_solid_pushes.empty()) {
+      continue;
+    }
+    SolveSettings settings;
+    SolvedOnProcessor cpu;
+    for (int halving = 0; halving < 40; ++halving) {
+      cpu = ApplySolve(*scene_case, false, settings, nullptr);
+      if (cpu.result.has_value() && cpu.result.value_or(SolveResult{}).restart_count >= 1) {
+        break;
+      }
+      settings.max_volume_error_rate = 0.5 * settings.max_volume_error_rate;
+    }
+    ASSERT_TRUE(cpu.result.has_value()) << scene_case->name;
+    ASSERT_GE(cpu.result.value_or(SolveResult{}).restart_count, 1) << scene_case->name;
+    const SolvedOnProcessor gpu = ApplySolve(*scene_case, true, settings, nullptr);
+    CheckSameOutcome(cpu, gpu, scene_case->name + ", restart");
+    ASSERT_TRUE(gpu.result.has_value()) << scene_case->name;
+    ++restarted_scene_count;
+    const std::vector<std::uint64_t> words = ToDigestWords(gpu);
+    WriteResultDigest(
+        "The pressure solve on the GPU after a restart, " + scene_case->name,
+        std::span<const std::uint64_t>(words)
+    );
+  }
+  EXPECT_GE(restarted_scene_count, 1);
 }
 
 TEST(PressureSolve, OnGpuIterationLimit_ReportsTheCpuFailure) {

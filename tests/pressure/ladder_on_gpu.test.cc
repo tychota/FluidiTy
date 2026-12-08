@@ -14,6 +14,11 @@
 // match a GPU half that writes nothing, so every scene must give a result that is not 0. The results of every GPU run
 // go to WriteResultDigest, so a repeat run shows that the GPU wrote the same bytes twice. A volume error that is not
 // finite must give the CPU's failure, and an array on the CPU beside buffers on the GPU is kRunOnCallFailed.
+//
+// The pass of a solve's iteration (ApplyPressureLadderInSolve) makes no read of the GPU and works on the solve's
+// progress record: on a running record it gives the result of the pass on its own to the bit; on a record that shows
+// the solve ended it writes nothing; a failure of its first stage ends the record with the failure key under pass
+// kPassLadder, and the pass launched again with the key (ApplyPressureLadderOnFailureKey) writes the CPU's failure.
 
 #include <gtest/gtest.h>
 
@@ -52,6 +57,8 @@
 #include "fluidity/pressure/pressure_ladder.h"
 #include "fluidity/pressure/pressure_ladder_gpu.h"
 #include "fluidity/pressure/pressure_ladder_steps.h"
+#include "fluidity/pressure/pressure_solve_steps.h"
+#include "fluidity/pressure/pressure_status_record.h"
 #include "fluidity/pressure/testing/gpu_equation_mirror.h"
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/ladder_scenes.h"
@@ -497,6 +504,137 @@ TEST(PressureLadder, VolumeErrorNotFinite_OnGpuReportsTheCpuFailure) {
   EXPECT_EQ(gpu.error().error, cpu.error().error);
   EXPECT_EQ(gpu.error().cell_index.value, cpu.error().cell_index.value);
   EXPECT_EQ(gpu.error().cell_index.value, first_place);
+}
+
+// The solve's progress record on the GPU, started as a running solve or as one in `end`, for the tests of the pass
+// inside a solve.
+std::optional<Buffer<ProgressRecord>> BuildProgressOnGpu(SolveEnd end) {
+  std::expected<Buffer<ProgressRecord>, BufferError> built = BuildBuffer<ProgressRecord>(RunOn::kGpu, 1);
+  EXPECT_TRUE(built.has_value());
+  if (!built.has_value()) {
+    return std::nullopt;
+  }
+  ProgressRecord record;
+  record.iteration = 5;
+  record.end = end;
+  EXPECT_TRUE(WriteBuffer<ProgressRecord>(std::span<const ProgressRecord>(&record, 1), *built).has_value());
+  return std::move(*built);
+}
+
+ProgressRecord ReadProgressOnGpu(const Buffer<ProgressRecord>& progress) {
+  ProgressRecord record;
+  EXPECT_TRUE(ReadBuffer<ProgressRecord>(progress, std::span<ProgressRecord>(&record, 1)).has_value());
+  return record;
+}
+
+TEST(PressureLadder, InSolveOnARunningRecord_GivesThePassOnItsOwnToTheBit) {
+  std::vector<std::unique_ptr<Case>> cases = BuildCases();
+  ASSERT_EQ(cases.size(), 3U);
+  Case& scene_case = *cases[1];
+  ASSERT_TRUE(scene_case.scale.empty());
+  const SideResult on_its_own = BuildSideResult(scene_case, true);
+  ASSERT_GE(on_its_own.rung_count, 2);
+  PressureBuffers& buffers = *scene_case.mirror->held.buffers;
+  ASSERT_TRUE(BuildBlobListsOfLadderPasses(scene_case.gpu_equations, buffers).has_value());
+  std::optional<Buffer<ProgressRecord>> progress = BuildProgressOnGpu(SolveEnd::kRunning);
+  ASSERT_TRUE(progress.has_value());
+  auto input = BuildGpuCellValues<double>(*scene_case.mirror, scene_case.volume_error);
+  auto output =
+      BuildGpuCellValues<double>(*scene_case.mirror, std::vector<double>(scene_case.volume_error.size(), 7777.0));
+  ASSERT_TRUE(input.has_value() && output.has_value());
+  ASSERT_TRUE(
+      ApplyPressureLadderInSolve(scene_case.gpu_equations, input->data(), output->data(), progress->data(), buffers)
+          .has_value()
+  );
+  CheckSameDoubles(on_its_own.result, ReadWhole(output->buffer()), on_its_own.result.size(), "pressure change");
+  const ProgressRecord record = ReadProgressOnGpu(*progress);
+  EXPECT_EQ(record.end, SolveEnd::kRunning);
+  EXPECT_EQ(record.failure_key, kNoFailureKey);
+  EXPECT_EQ(record.iteration, 5U);
+}
+
+TEST(PressureLadder, InSolveOnAnEndedRecord_WritesNothing) {
+  std::vector<std::unique_ptr<Case>> cases = BuildCases();
+  Case& scene_case = *cases[1];
+  const SideResult on_its_own = BuildSideResult(scene_case, true);
+  ASSERT_GE(on_its_own.rung_count, 2);
+  PressureBuffers& buffers = *scene_case.mirror->held.buffers;
+  ASSERT_TRUE(BuildBlobListsOfLadderPasses(scene_case.gpu_equations, buffers).has_value());
+  for (const SolveEnd end : {SolveEnd::kWithinLimits, SolveEnd::kIterationLimit, SolveEnd::kFailed}) {
+    std::optional<Buffer<ProgressRecord>> progress = BuildProgressOnGpu(end);
+    ASSERT_TRUE(progress.has_value());
+    // A volume error that is not finite would be a failure of the first stage, if the stage ran.
+    std::vector<double> bad = scene_case.volume_error;
+    bad[scene_case.cpu_equations.arrays->cell_equations[3].cell_index.value] = std::numeric_limits<double>::quiet_NaN();
+    auto input = BuildGpuCellValues<double>(*scene_case.mirror, bad);
+    const std::vector<double> sentinels(bad.size(), 7777.0);
+    auto output = BuildGpuCellValues<double>(*scene_case.mirror, sentinels);
+    ASSERT_TRUE(input.has_value() && output.has_value());
+    ASSERT_TRUE(
+        ApplyPressureLadderInSolve(scene_case.gpu_equations, input->data(), output->data(), progress->data(), buffers)
+            .has_value()
+    );
+    CheckSameDoubles(sentinels, ReadWhole(output->buffer()), sentinels.size(), "pressure change after the end");
+    const ProgressRecord record = ReadProgressOnGpu(*progress);
+    EXPECT_EQ(record.end, end);
+    EXPECT_EQ(record.failure_key, kNoFailureKey);
+  }
+}
+
+TEST(PressureLadder, InSolveFailure_IsSettledIntoTheRecordAndWrittenWithTheKey) {
+  std::vector<std::unique_ptr<Case>> cases = BuildCases();
+  Case& scene_case = *cases[1];
+  const SideResult on_its_own = BuildSideResult(scene_case, true);
+  ASSERT_GE(on_its_own.rung_count, 2);
+  PressureBuffers& buffers = *scene_case.mirror->held.buffers;
+  ASSERT_TRUE(BuildBlobListsOfLadderPasses(scene_case.gpu_equations, buffers).has_value());
+  const EquationArrays& cpu_record = *scene_case.cpu_equations.arrays;
+  const std::uint32_t first_place = cpu_record.cell_equations[3].cell_index.value;
+  const std::uint32_t second_place = cpu_record.cell_equations[90].cell_index.value;
+  std::vector<double> bad = scene_case.volume_error;
+  bad[first_place] = std::numeric_limits<double>::quiet_NaN();
+  bad[second_place] = std::numeric_limits<double>::infinity();
+  std::optional<Buffer<ProgressRecord>> progress = BuildProgressOnGpu(SolveEnd::kRunning);
+  ASSERT_TRUE(progress.has_value());
+  auto input = BuildGpuCellValues<double>(*scene_case.mirror, bad);
+  auto output = BuildGpuCellValues<double>(*scene_case.mirror, std::vector<double>(bad.size(), 7777.0));
+  ASSERT_TRUE(input.has_value() && output.has_value());
+  // The pass makes no read and reports no failure: the record holds it.
+  ASSERT_TRUE(
+      ApplyPressureLadderInSolve(scene_case.gpu_equations, input->data(), output->data(), progress->data(), buffers)
+          .has_value()
+  );
+  const ProgressRecord settled = ReadProgressOnGpu(*progress);
+  ASSERT_EQ(settled.end, SolveEnd::kFailed);
+  EXPECT_EQ(settled.failure_key, ToSettledLadderFailureKey(ToLadderInputFailureKey(first_place)));
+  // The pass again with the key: the item of the smallest key writes the failure of the CPU.
+  ASSERT_TRUE(ApplyPressureLadderOnFailureKey(
+                  scene_case.gpu_equations,
+                  input->data(),
+                  output->data(),
+                  progress->data(),
+                  ToLadderFailureKeyOfSettled(settled.failure_key),
+                  buffers
+  )
+                  .has_value());
+  const ProgressRecord written = ReadProgressOnGpu(*progress);
+  auto cpu_input = BuildHeldCellValues<double>(scene_case.cpu_grid->grid, 0.0);
+  auto cpu_output = BuildHeldCellValues<double>(scene_case.cpu_grid->grid, 0.0);
+  ASSERT_TRUE(cpu_input.has_value() && cpu_output.has_value());
+  for (std::size_t place = 0; place < bad.size(); ++place) {
+    cpu_input->values.data()[place] = bad[place];
+  }
+  ASSERT_TRUE(BuildPressureLadder(scene_case.cpu_equations, nullptr, *scene_case.cpu_scene->held.buffers).has_value());
+  const auto cpu = ApplyPressureLadder(
+      scene_case.cpu_equations,
+      cpu_input->values,
+      cpu_output->values,
+      *scene_case.cpu_scene->held.buffers
+  );
+  ASSERT_FALSE(cpu.has_value());
+  EXPECT_EQ(written.failure.error, cpu.error().error);
+  EXPECT_EQ(written.failure.cell_index.value, cpu.error().cell_index.value);
+  EXPECT_EQ(written.failure.cell_index.value, first_place);
 }
 
 // Sets the squeeze allowance of the last equation of each blob to infinity, in the equations of `arrays` on either

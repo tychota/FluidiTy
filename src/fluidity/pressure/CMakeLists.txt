@@ -47,6 +47,7 @@ fluidity_add_headers(
   pressure_solve.h
   pressure_solve_gpu.h
   pressure_solve_internal.h
+  pressure_solve_loop.h
   pressure_solve_steps.h
   pressure_status_record.h
   solve_pieces_gpu.h

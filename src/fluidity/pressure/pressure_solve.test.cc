@@ -23,6 +23,9 @@
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve_internal.h"
+#include "fluidity/pressure/pressure_solve_loop.h"
+#include "fluidity/pressure/pressure_solve_steps.h"
+#include "fluidity/pressure/pressure_status_record.h"
 #include "fluidity/pressure/testing/box_scenes.h"
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
@@ -487,6 +490,76 @@ TEST(BuildFreeSolidLists, NoPush_GivesEmptyRuns) {
   EXPECT_EQ(lists.solid_first_group, (std::vector<std::uint32_t>{0, 0, 0}));
   EXPECT_TRUE(lists.push_order.empty());
   EXPECT_EQ(lists.push_starts, (std::vector<std::uint32_t>{0, 0, 0, 0, 0}));
+}
+
+// The passes the loop starts before its next read of the progress record.
+TEST(ComputePassCountToStart, UpToTheNextMultipleOfThePeriod) {
+  EXPECT_EQ(ComputePassCountToStart(0, 8, 100), 8U);
+  EXPECT_EQ(ComputePassCountToStart(5, 8, 100), 3U);
+  EXPECT_EQ(ComputePassCountToStart(7, 8, 100), 1U);
+  EXPECT_EQ(ComputePassCountToStart(8, 8, 100), 8U);
+  EXPECT_EQ(ComputePassCountToStart(13, 1, 100), 1U);
+}
+
+// No more passes than the limit lets the solve use: max_iterations - iteration iterations, then one test that ends the
+// solve. At the limit, and with no iteration allowed, the one test.
+TEST(ComputePassCountToStart, CappedByTheIterationLimit) {
+  EXPECT_EQ(ComputePassCountToStart(0, 8, 3), 4U);
+  EXPECT_EQ(ComputePassCountToStart(2, 8, 3), 2U);
+  EXPECT_EQ(ComputePassCountToStart(3, 8, 3), 1U);
+  EXPECT_EQ(ComputePassCountToStart(0, 8, 0), 1U);
+  EXPECT_EQ(ComputePassCountToStart(98, 8, 100), 3U);
+  EXPECT_EQ(ComputePassCountToStart(0, 1000, 5), 6U);
+}
+
+// The CPU solve reads the cancel flag at a count that is a multiple of the period and was not the count of the last
+// read; a restart spends no iteration, so the count never repeats, but the rule says it.
+TEST(ComputeIsProgressReadDue, MultipleOfThePeriodNotYetRead) {
+  EXPECT_TRUE(ComputeIsProgressReadDue(0, -1, 8));
+  EXPECT_FALSE(ComputeIsProgressReadDue(0, 0, 8));
+  EXPECT_FALSE(ComputeIsProgressReadDue(7, 0, 8));
+  EXPECT_TRUE(ComputeIsProgressReadDue(8, 0, 8));
+  EXPECT_FALSE(ComputeIsProgressReadDue(8, 8, 8));
+  EXPECT_TRUE(ComputeIsProgressReadDue(5, 4, 1));
+  EXPECT_FALSE(ComputeIsProgressReadDue(6, 3, 4));
+}
+
+// The ladder's own key (its pass number, then the item) is packed under pass kPassLadder and comes back whole.
+TEST(ToSettledLadderFailureKey, LadderKey_RoundTripsUnderThePassOfTheLadder) {
+  const std::uint64_t ladder_key = ToPressureFailureKey(9, 123456, 0, 1);
+  const std::uint64_t settled = ToSettledLadderFailureKey(ladder_key);
+  EXPECT_EQ(settled >> 56U, std::uint64_t{kPassLadder});
+  EXPECT_EQ(ToLadderFailureKeyOfSettled(settled), ladder_key);
+  for (const std::uint32_t ladder_pass : {1U, 6U, 8U, 10U, 254U}) {
+    for (const std::uint64_t item :
+         {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{70001}, (std::uint64_t{1} << 40U)}) {
+      const std::uint64_t key = ToPressureFailureKey(ladder_pass, item, 0, 1);
+      EXPECT_EQ(ToLadderFailureKeyOfSettled(ToSettledLadderFailureKey(key)), key) << ladder_pass << " " << item;
+    }
+  }
+}
+
+// The keys of the ladder's items order as the keys of the settled form, so the smallest ladder key is the smallest
+// settled one: no other stage's key is in the record when a ladder key is.
+TEST(ToSettledLadderFailureKey, SmallerLadderKey_GivesSmallerSettledKey) {
+  const std::uint64_t first = ToSettledLadderFailureKey(ToPressureFailureKey(6, 900, 0, 1));
+  const std::uint64_t same_pass_later = ToSettledLadderFailureKey(ToPressureFailureKey(6, 901, 0, 1));
+  const std::uint64_t later_pass = ToSettledLadderFailureKey(ToPressureFailureKey(7, 3, 0, 1));
+  EXPECT_LT(first, same_pass_later);
+  EXPECT_LT(same_pass_later, later_pass);
+}
+
+// An item that does not fit under the pass number, and the ladder's internal fault key, give the internal fault key.
+TEST(ToSettledLadderFailureKey, ItemTooLargeOrInternalFault_GiveTheInternalFaultKey) {
+  EXPECT_EQ(ToSettledLadderFailureKey(kInternalFaultFailureKey), kInternalFaultFailureKey);
+  EXPECT_EQ(
+      ToSettledLadderFailureKey(ToPressureFailureKey(6, std::uint64_t{1} << 48U, 0, 1)),
+      kInternalFaultFailureKey
+  );
+  EXPECT_EQ(
+      ToSettledLadderFailureKey(ToPressureFailureKey(6, (std::uint64_t{1} << 48U) - 1, 0, 1)) >> 56U,
+      kPassLadder
+  );
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

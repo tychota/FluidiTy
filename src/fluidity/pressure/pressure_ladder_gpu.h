@@ -18,6 +18,14 @@
 //   launch with the key set lets the item whose key is the smallest write the failure, as pressure/solve_pieces_gpu.h
 //   says. The CPU half reads the status after each stage, so the failure is the CPU's first of its stage.
 //
+// Inside a solve: a pass that runs inside the pressure solve's loop makes no read. LadderGpuCall::progress then points
+//   at the solve's progress record: every launch of the pass but the blob totals' (the equations' own launch, over its
+//   own scratch) returns at once when the record shows that the solve has ended, and one launch after each stage
+//   (SettleLadderStageOnGpu) copies a key that the stage offered into the record under pass kPassLadder, which ends the
+//   solve. The CPU half reads the record only at the solve's progress reads, then launches the whole pass again with
+//   the key in the call (the launch that writes the failure) and CopyLadderFailureOnGpu copies the failure to the
+//   record.
+//
 // Same bits: the CPU half and the GPU half run the same step for each item and add in the same order, and the GPU
 //   functions are compiled without fused multiply-add, so every value is the CPU's bits unless it is NaN. The square
 //   root of the Cholesky factor is IEEE 754's exact rounding on both.
@@ -27,10 +35,11 @@
 //   doubles, 8 KB, never on the stack); the stack holds at most the 32 values of one triangular solve (256 bytes) and
 //   the 64 sorted keys of one cell block of rung 1 (1,024 bytes).
 //
-// Owns:    LadderGpuState, kLadderGpuStateBytes, LadderGpuCall, kLadderStackBytes, ReadLadderStackOnGpu and the
-//          launches declared below
+// Owns:    LadderGpuState, kLadderGpuStateBytes, LadderGpuCall, SettleLadderStageOnGpu, CopyLadderFailureOnGpu,
+//          kLadderStackBytes, ReadLadderStackOnGpu and the launches declared below
 // Uses:    RunOnCallStatus (base/run_on_call.h), LadderStepArrays, LadderRungOneCall, LadderRungOneOutputs
-//          (pressure/pressure_ladder_steps.h), PressureStatusRecord (pressure/pressure_status_record.h),
+//          (pressure/pressure_ladder_steps.h), ProgressRecord (pressure/pressure_solve_steps.h), PressureStatusRecord
+//          (pressure/pressure_status_record.h),
 //          PressureFailure (pressure/pressure_error.h), EquationGpuWork (pressure/pressure_equations_gpu.h)
 // Used by: pressure/pressure_ladder_cpu.cc, the GPU test of the ladder, and pressure/pressure_ladder_gpu.cu, which
 //          defines them
@@ -44,6 +53,7 @@
 #include "fluidity/pressure/pressure_equations_gpu.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_ladder_steps.h"
+#include "fluidity/pressure/pressure_solve_steps.h"
 #include "fluidity/pressure/pressure_status_record.h"
 
 namespace fluidity::pressure {
@@ -58,8 +68,13 @@ inline constexpr std::uint64_t kLadderGpuStateBytes = kLadderLaunchStateBytes;
 // The arguments every launch reads: the arrays, and `write_key`, which is kNoFailureKey for a launch that offers keys
 // and the smallest key found for the launch that writes the failure (it computes every item again and writes the
 // failure only).
+//
+// `progress` is null for the build and for a pass that runs on its own; the pass of a solve's iteration sets it to the
+// solve's progress record (see "Inside a solve" above): the launches of the pass then return at once when the record
+// shows that the solve has ended, unless write_key is set.
 struct LadderGpuCall {
   LadderStepArrays arrays{};
+  ProgressRecord* progress = nullptr;
   std::uint64_t write_key = kNoFailureKey;
 };
 
@@ -382,6 +397,13 @@ RunOnCallStatus ApplyTerminalUpOnGpu(
     const double* applied,
     double* corrections
 );
+// One thread, after a stage of a pass inside a solve (call.progress set, write_key not): when the solve runs and the
+// stage offered a key to state->status, stores the key under pass kPassLadder in call.progress->failure_key
+// (ToSettledLadderFailureKey) and ends the solve with kFailed. Nothing otherwise.
+RunOnCallStatus SettleLadderStageOnGpu(const LadderGpuCall& call, const LadderGpuState* state);
+// One thread, after the pass launched again with a key: copies state->failure, the failure that the item of the key
+// wrote (the fault failure when none did), to call.progress->failure.
+RunOnCallStatus CopyLadderFailureOnGpu(const LadderGpuCall& call, const LadderGpuState* state);
 // One thread for each equation offers the key of a correction that is not finite (CheckResultAt).
 RunOnCallStatus CheckResultsOnGpu(const LadderGpuCall& call, const double* corrections, LadderGpuState* state);
 // Writes pressure_change: zero at every one of `cell_place_count` cell places, then one thread for each equation

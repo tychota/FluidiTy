@@ -11,7 +11,8 @@
 //
 // Owns:    kBoxCellWidth, kBoxPieceArea, kBoxCellVolume, kBoxStepDuration, BuildSizesForBlocks, BoxScene,
 // BuildBoxScene,
-//          BuildFullBox, ThreeBodies, BuildThreeBodies, FindLowestPlace, PocketScene, BuildPocketScene
+//          BuildFullBox, ThreeBodies, BuildThreeBodies, BuildBoxWithTwoFreeSolids, FindLowestPlace, PocketScene,
+//          BuildPocketScene
 // Uses:    TestGrid (grid/testing/grid_support.h), SnapshotArrays, EquationSceneArrays, PressureBuffersHeld
 //          (pressure/testing/pressure_scenes.h)
 // Used by: the tests of the pressure equations
@@ -182,6 +183,13 @@ struct ThreeBodies {
 };
 
 ThreeBodies BuildThreeBodies();
+
+// A box of 8 x 4 x 4 cells of 0.1 m (two cell blocks) whose cells all hold liquid but the air cell (0,0,0), with a
+// velocity before pressure of 0.05 cos(face place) m/s and two free solids of 2 kg, so that the order of the sums of
+// the pushes shows. Solid 0 pushes the cell (1,1,1) twice (two pushes on one equation), (2,0,3) and, in the second
+// block, (5,2,1) and (6,3,3); solid 1 pushes (1,1,1) too (two solids on one cell) and (5,2,1) and (4,0,0). The pushes
+// are sorted by solid, then equation. Built on the CPU; null when a builder failed.
+std::unique_ptr<BoxScene> BuildBoxWithTwoFreeSolids();
 
 // The lowest cell place of the cells at `body`, or kNoIndex for an empty body.
 std::uint32_t FindLowestPlace(const BoxScene& scene, const std::vector<grid::CellCoord>& body);

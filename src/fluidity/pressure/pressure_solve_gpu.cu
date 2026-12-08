@@ -96,6 +96,10 @@ __global__ void ResetRecord(ProgressRecord* progress) {
   *progress = ProgressRecord{};
 }
 
+__global__ void ClearRzBefore(const PressureSolveGpuCall call) {
+  call.scalars->has_rz_before = 0;
+}
+
 __global__ void FillValues(const PressureSolveGpuCall call, double* values, std::uint32_t count, double fill) {
   if (IsStopped(call)) {
     return;
@@ -431,6 +435,10 @@ RunOnCallStatus ResetRecordOnGpu(ProgressRecord* progress) {
   return LaunchOne(ResetRecord, progress);
 }
 
+RunOnCallStatus ClearRzBeforeOnGpu(const PressureSolveGpuCall& call) {
+  return LaunchOne(ClearRzBefore, call);
+}
+
 RunOnCallStatus FillValuesOnGpu(const PressureSolveGpuCall& call, double* values, std::uint32_t count, double fill) {
   return LaunchOver(count, FillValues, call, values, count, fill);
 }
@@ -506,9 +514,8 @@ ApplyDotProductOnGpu(const PressureSolveGpuCall& call, const double* left, const
 
 RunOnCallStatus ApplyOperatorOnGpu(const PressureSolveGpuCall& call) {
   // Steps: 1 the product starts at 0  2 the push sums of the free solids  3 the product of each cell without the
-  // solids'
-  //   term  4 settle  5 d . q_local  6 the response of the pushes added to each cell  7 settle  8 the solids' part of
-  //   d . A d.
+  //   solids' term  4 settle  5 d . q_local  6 the response of the pushes added to each cell  7 settle  8 the solids'
+  //   part of d . A d.
   if (const RunOnCallStatus status = FillValuesOnGpu(call, call.product, call.cell_place_count, 0.0);
       status != RunOnCallStatus::kDone) {
     return status;
@@ -588,9 +595,10 @@ RunOnCallStatus ApplyCorrectionsOnGpu(const PressureSolveGpuCall& call) {
 }
 
 RunOnCallStatus ReadPressureSolveStackOnGpu(std::uint64_t* largest_bytes) {
-  const std::array<cudaError_t, 29> errors = {
+  const std::array<cudaError_t, 30> errors = {
       ApplyLargerStack(ResetProgress, largest_bytes),
       ApplyLargerStack(ResetRecord, largest_bytes),
+      ApplyLargerStack(ClearRzBefore, largest_bytes),
       ApplyLargerStack(FillValues, largest_bytes),
       ApplyLargerStack(CopyValues, largest_bytes),
       ApplyLargerStack(WriteStartPressures, largest_bytes),

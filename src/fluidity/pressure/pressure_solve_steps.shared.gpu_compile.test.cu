@@ -6,7 +6,7 @@
 // ComputeIsWithinVolumeErrorLimit (and the functions they use) in GPU code. A shared header that includes a CPU-only
 // header fails to compile in the CUDA container. That compile is the proof; the test only takes the function's
 // address, which needs no GPU. A second function reads the steps of the GPU half of the solve (the failing items, the
-// push sums, the direction, the step and the scalar steps).
+// push sums, the direction, the step, the scalar steps and the packing of the ladder's failure key).
 
 #include <gtest/gtest.h>
 
@@ -64,7 +64,8 @@ __global__ void ApplyEveryLaunchStep(
       ^ ApplyRightSideAt(*arrays, item, values).failure_key
       ^ ApplyTrueErrorAt(*arrays, blobs, direction, item, values).failure_key
       ^ CheckRunningErrorAt(*arrays, direction, 1e-5, item, flags).failure_key
-      ^ ApplyCorrectionAt(*arrays, direction, velocity, item, values).failure_key;
+      ^ ApplyCorrectionAt(*arrays, direction, velocity, item, values).failure_key
+      ^ ToLadderFailureKeyOfSettled(ToSettledLadderFailureKey(failure_keys[item]));
   ApplyPushGroupPartialAt(*arrays, *solids, direction, item);
   ApplyPushSumOfSolidAt(*arrays, *solids, item);
   ApplySolidChangeAt(*arrays, *solids, 1e-3, item);

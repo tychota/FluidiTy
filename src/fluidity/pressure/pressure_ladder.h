@@ -40,6 +40,8 @@
 //   and its two triangular solves. The sorts, the groupings and the prefix sums are base's, run on the GPU, and the
 //   build also writes, for the gathers, the connections of each rung listed by their high end
 //   (PressureArrays::ladder_high_end_lists and ladder_high_end_starts). pressure/pressure_ladder_gpu.h is its launches.
+//   Inside a solve (the GPU solve's loop): the pass runs without a read, on the solve's progress record; see
+//   ApplyPressureLadderInSolve.
 //   Not yet in the ladder: the pair weights of material faces (the g_k terms of step 18) and sealed gas blobs. They
 //   come with the gas group; BuildPressureEquations rejects such inputs until then, so no ladder is built for them.
 //
@@ -48,7 +50,8 @@
 //   coarse cell      the cell of the next rung that a cell is merged into; its members are the cells merged into it
 //   own weight       of a coarse cell: the weight of its squeeze allowance and of its connections to air ends
 //   terminal rung    the rung where a blob has at most 32 cells and is solved directly
-// Owns:    BuiltLadder, BuildPressureLadder, ApplyPressureLadder, ApplyPressureLadderToArrays
+// Owns:    BuiltLadder, BuildPressureLadder, ApplyPressureLadder, ApplyPressureLadderToArrays,
+//          BuildBlobListsOfLadderPasses, ApplyPressureLadderInSolve, ApplyPressureLadderOnFailureKey
 // Uses:    CPU-only guard (base/cpu_only.h), FaceValues (grid/grid_values.h), LadderRung
 //          (pressure/pressure_ladder_steps.h), CellValues (grid/grid_values.h), PressureEquations
 //          (pressure/pressure_equations.h), PressureBuffers (pressure/pressure_buffers.h), PressureFailure
@@ -76,6 +79,9 @@
 #include "fluidity/pressure/pressure_ladder_steps.h"
 
 namespace fluidity::pressure {
+
+// The progress record of the pressure solve's loop (pressure/pressure_solve_steps.h), named only by pointer here.
+struct ProgressRecord;
 
 // What the buffers keep of a ladder, beside its arrays. Private to the module: it lives in PressureArrays.
 struct BuiltLadder {
@@ -234,6 +240,57 @@ std::expected<void, PressureFailure> ApplyPressureLadderToArrays(
     const PressureEquations& equations,
     const double* volume_error,
     double* pressure_change,
+    PressureBuffers& buffers
+);
+
+// Lists the equations by blob, once, for the passes that run inside a solve (ApplyPressureLadderInSolve and
+// ApplyPressureLadderOnFailureKey): the blob of each equation, the equations by blob, the start of each blob's run and
+// the run index of the blob totals. Those four lists depend on the equations only, so the solve makes them once after
+// BuildPressureLadder, and again after any call that may have overwritten the arrays below, instead of each pass making
+// them with the sort, the grouping and the prefix sum of base, each of which waits for the GPU.
+// Overwrites equation_blob_destinations, equation_blob_order, first_partial_of_group and connection_offsets, and the
+// order buffers.
+// Requires: as ApplyPressureLadderToArrays; the ladder was built for `equations`.
+// Fails: as ApplyPressureLadderToArrays; kRunOnCallFailed also when the buffers are not on the GPU or the build has no
+//   GPU code.
+std::expected<void, PressureFailure>
+BuildBlobListsOfLadderPasses(const PressureEquations& equations, PressureBuffers& buffers);
+
+// The pass of one iteration of the GPU solve, inside the solve: as ApplyPressureLadderToArrays on the GPU, with these
+// differences. It makes no read of the GPU: the stages do not wait for their failures, and the lists by blob are the
+// ones BuildBlobListsOfLadderPasses made. Every launch of the pass but the totals of the blobs (the equations' own
+// launch, over scratch of its own) returns at once when `progress` shows that the solve has ended, so a pass started
+// after the end changes nothing. A stage that finds a failure while the solve runs offers its key; one launch after the
+// stage stores the key in `progress` under pass kPassLadder and ends the solve with kFailed
+// (pressure/pressure_solve_steps.h, ToSettledLadderFailureKey). The failure itself is written by
+// ApplyPressureLadderOnFailureKey, which the solve calls when its read of `progress` shows the key.
+// Requires: as ApplyPressureLadderToArrays; the buffers, the equations and both arrays on the GPU; `progress` is the
+//   solve's progress record in GPU memory; BuildBlobListsOfLadderPasses ran since the last call that overwrote its
+//   arrays.
+// Fails: as ApplyPressureLadderToArrays for the checks of the call (kWrongStageOrder, kBadInput, kRunOnCallFailed), and
+//   kRunOnCallFailed for a launch that did not start. A failure of the pass itself is not returned: the solve reads it.
+std::expected<void, PressureFailure> ApplyPressureLadderInSolve(
+    const PressureEquations& equations,
+    const double* volume_error,
+    double* pressure_change,
+    ProgressRecord* progress,
+    PressureBuffers& buffers
+);
+
+// Runs the pass again, with `failure_key` (the ladder's own key, from ToLadderFailureKeyOfSettled of the key in the
+// record) in the call, over the inputs that the pass that failed read: every item whose key is `failure_key` writes
+// its failure, and the launch after the pass copies it to progress->failure. The launches of this pass do not stop on
+// the finished flag. The solve calls it when its read of the record shows a failure of pass kPassLadder, and then reads
+// the record's failure.
+// Requires: as ApplyPressureLadderInSolve; `volume_error` is as the pass that failed read it (the solve vector of
+//   the kept error, which no launch changed after that pass).
+// Fails: as ApplyPressureLadderInSolve.
+std::expected<void, PressureFailure> ApplyPressureLadderOnFailureKey(
+    const PressureEquations& equations,
+    const double* volume_error,
+    double* pressure_change,
+    ProgressRecord* progress,
+    std::uint64_t failure_key,
     PressureBuffers& buffers
 );
 

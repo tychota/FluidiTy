@@ -51,6 +51,12 @@ __device__ void ReportOffer(LadderGpuState* state, std::uint64_t write_key, cons
   }
 }
 
+// Whether the solve that this pass runs in has ended, so that the launch returns at once. A pass that runs on its own
+// (no progress record), and a launch that writes a failure (write_key set), never stop.
+__device__ bool IsStopped(const LadderGpuCall& call) {
+  return call.write_key == kNoFailureKey && call.progress != nullptr && call.progress->end != SolveEnd::kRunning;
+}
+
 // Starts `function` over `count` items and waits when the start failed; no launch for no item.
 template <typename... Parameters>
 RunOnCallStatus
@@ -484,6 +490,9 @@ __global__ void ApplyBlobFactors(const LadderGpuCall call, std::uint32_t blob_co
 }
 
 __global__ void CheckInputErrors(const LadderGpuCall call, const double* volume_error, LadderGpuState* state) {
+  if (IsStopped(call)) {
+    return;
+  }
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < call.arrays.equations.equation_count; item += stride.item_step) {
     ReportOffer(
@@ -495,6 +504,9 @@ __global__ void CheckInputErrors(const LadderGpuCall call, const double* volume_
 }
 
 __global__ void WriteVolumeErrorValues(const LadderGpuCall call, const double* volume_error, double* values) {
+  if (IsStopped(call)) {
+    return;
+  }
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < call.arrays.equations.equation_count; item += stride.item_step) {
     ApplyVolumeErrorValueAt(call.arrays.equations, volume_error, static_cast<std::uint32_t>(item), values);
@@ -502,6 +514,9 @@ __global__ void WriteVolumeErrorValues(const LadderGpuCall call, const double* v
 }
 
 __global__ void WriteWeightedCorrectionValues(const LadderGpuCall call, const double* corrections, double* values) {
+  if (IsStopped(call)) {
+    return;
+  }
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < call.arrays.equations.equation_count; item += stride.item_step) {
     ApplyWeightedCorrectionValueAt(call.arrays.equations, corrections, static_cast<std::uint32_t>(item), values);
@@ -515,6 +530,9 @@ __global__ void ApplyBlobMeans(
     double* totals,
     LadderGpuState* state
 ) {
+  if (IsStopped(call)) {
+    return;
+  }
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < blob_count; item += stride.item_step) {
     const auto blob_index = static_cast<std::uint32_t>(item);
@@ -533,6 +551,9 @@ __global__ void WriteInputErrors(
     const double* totals_per_volume,
     double* errors
 ) {
+  if (IsStopped(call)) {
+    return;
+  }
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < call.arrays.equations.equation_count; item += stride.item_step) {
     ApplyInputErrorAt(call.arrays, volume_error, totals_per_volume, static_cast<std::uint32_t>(item), errors);
@@ -541,6 +562,9 @@ __global__ void WriteInputErrors(
 
 __global__ void
 WriteDiagonals(const LadderGpuCall call, std::uint32_t rung, std::uint32_t cell_count, double* diagonals) {
+  if (IsStopped(call)) {
+    return;
+  }
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < cell_count; item += stride.item_step) {
     ApplyDiagonalAt(call.arrays, rung, static_cast<std::uint32_t>(item), diagonals);
@@ -557,6 +581,9 @@ __global__ void ApplyDownCorrections(
     const double* diagonals,
     double* corrections
 ) {
+  if (IsStopped(call)) {
+    return;
+  }
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < cell_count; item += stride.item_step) {
     ApplyDownCorrectionAt(
@@ -581,6 +608,9 @@ __global__ void ApplyTerminalDown(
     double* corrections,
     LadderGpuState* state
 ) {
+  if (IsStopped(call)) {
+    return;
+  }
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < blob_count; item += stride.item_step) {
     ReportOffer(
@@ -599,6 +629,9 @@ __global__ void WriteApplied(
     const double* corrections,
     double* applied
 ) {
+  if (IsStopped(call)) {
+    return;
+  }
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < cell_count; item += stride.item_step) {
     ApplyEquationsOfCorrectionsAt(call.arrays, rung, static_cast<std::uint32_t>(item), diagonals, corrections, applied);
@@ -613,6 +646,9 @@ __global__ void WriteCoarseErrors(
     const double* applied,
     double* coarse_errors
 ) {
+  if (IsStopped(call)) {
+    return;
+  }
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < coarse_count; item += stride.item_step) {
     ApplyCoarseErrorAt(call.arrays, rung_above, static_cast<std::uint32_t>(item), errors, applied, coarse_errors);
@@ -626,6 +662,9 @@ __global__ void AddCoarseCorrections(
     const double* coarse_corrections,
     double* corrections
 ) {
+  if (IsStopped(call)) {
+    return;
+  }
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < cell_count; item += stride.item_step) {
     ApplyCoarseCorrectionAt(call.arrays, rung, static_cast<std::uint32_t>(item), coarse_corrections, corrections);
@@ -643,6 +682,9 @@ __global__ void ApplyUpCorrections(
     const double* applied,
     double* corrections
 ) {
+  if (IsStopped(call)) {
+    return;
+  }
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < cell_count; item += stride.item_step) {
     ApplyUpCorrectionAt(
@@ -668,6 +710,9 @@ __global__ void ApplyTerminalUp(
     const double* applied,
     double* corrections
 ) {
+  if (IsStopped(call)) {
+    return;
+  }
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < blob_count; item += stride.item_step) {
     ApplyTerminalBlobUpAt(call.arrays, rung, static_cast<std::uint32_t>(item), errors, diagonals, applied, corrections);
@@ -675,6 +720,9 @@ __global__ void ApplyTerminalUp(
 }
 
 __global__ void CheckResults(const LadderGpuCall call, const double* corrections, LadderGpuState* state) {
+  if (IsStopped(call)) {
+    return;
+  }
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < call.arrays.equations.equation_count; item += stride.item_step) {
     ReportOffer(
@@ -685,7 +733,10 @@ __global__ void CheckResults(const LadderGpuCall call, const double* corrections
   }
 }
 
-__global__ void FillChanges(std::uint32_t cell_place_count, double* pressure_change) {
+__global__ void FillChanges(const LadderGpuCall call, std::uint32_t cell_place_count, double* pressure_change) {
+  if (IsStopped(call)) {
+    return;
+  }
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < cell_place_count; item += stride.item_step) {
     pressure_change[item] = 0.0;
@@ -694,10 +745,31 @@ __global__ void FillChanges(std::uint32_t cell_place_count, double* pressure_cha
 
 __global__ void
 WriteResults(const LadderGpuCall call, const double* means, double* corrections, double* pressure_change) {
+  if (IsStopped(call)) {
+    return;
+  }
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < call.arrays.equations.equation_count; item += stride.item_step) {
     ApplyResultAt(call.arrays, means, static_cast<std::uint32_t>(item), corrections, pressure_change);
   }
+}
+
+// One thread: ends the solve with the key that the last stage offered, under pass kPassLadder.
+__global__ void SettleStage(const LadderGpuCall call, const LadderGpuState* state) {
+  if (IsStopped(call) || call.progress == nullptr) {
+    return;
+  }
+  const std::uint64_t ladder_key = state->status.failure_key;
+  if (ladder_key == kNoFailureKey) {
+    return;
+  }
+  call.progress->failure_key = ToSettledLadderFailureKey(ladder_key);
+  call.progress->end = SolveEnd::kFailed;
+}
+
+// One thread: the failure of the pass launched again with a key goes to the solve's record.
+__global__ void CopyFailure(const LadderGpuCall call, const LadderGpuState* state) {
+  call.progress->failure = state->failure;
 }
 
 }  // namespace
@@ -1190,15 +1262,23 @@ RunOnCallStatus WriteResultsOnGpu(
     double* corrections,
     double* pressure_change
 ) {
-  if (const RunOnCallStatus filled = LaunchOver(cell_place_count, FillChanges, cell_place_count, pressure_change);
+  if (const RunOnCallStatus filled = LaunchOver(cell_place_count, FillChanges, call, cell_place_count, pressure_change);
       filled != RunOnCallStatus::kDone) {
     return filled;
   }
   return LaunchOver(call.arrays.equations.equation_count, WriteResults, call, means, corrections, pressure_change);
 }
 
+RunOnCallStatus SettleLadderStageOnGpu(const LadderGpuCall& call, const LadderGpuState* state) {
+  return ApplyGpuFunctionAndWaitOnFailure(SettleStage, kOneThread, call, state);
+}
+
+RunOnCallStatus CopyLadderFailureOnGpu(const LadderGpuCall& call, const LadderGpuState* state) {
+  return ApplyGpuFunctionAndWaitOnFailure(CopyFailure, kOneThread, call, state);
+}
+
 RunOnCallStatus ReadLadderStackOnGpu(std::uint64_t* largest_bytes) {
-  const std::array<cudaError_t, 50> errors = {
+  const std::array<cudaError_t, 52> errors = {
       ApplyLargerStack(ResetState, largest_bytes),
       ApplyLargerStack(ResetStatus, largest_bytes),
       ApplyLargerStack(SetMergeSizeLevel, largest_bytes),
@@ -1249,6 +1329,8 @@ RunOnCallStatus ReadLadderStackOnGpu(std::uint64_t* largest_bytes) {
       ApplyLargerStack(CheckResults, largest_bytes),
       ApplyLargerStack(FillChanges, largest_bytes),
       ApplyLargerStack(WriteResults, largest_bytes),
+      ApplyLargerStack(SettleStage, largest_bytes),
+      ApplyLargerStack(CopyFailure, largest_bytes),
   };
   for (const cudaError_t error : errors) {
     if (error != cudaSuccess) {

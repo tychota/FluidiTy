@@ -23,7 +23,8 @@
 //          ComputeErrorLessSealedShare, ComputeSolidVelocityChange, ComputeResponseOfPush, ComputeDotOfSolid,
 //          ComputeIsWithinVolumeErrorLimit, SolveEnd, ProgressRecord, kProgressRecordBytes, SolveScalars,
 //          kSolveScalarsBytes, FreeSolidArrays, kPassInputPressures, kPassOperatorCells, kPassPushResponses,
-//          kPassTrueError, kPassRightSides, kPassRunningError, kPassCorrections, ToSolveFailureKey,
+//          kPassTrueError, kPassRightSides, kPassRunningError, kPassLadder, kPassCorrections, ToSolveFailureKey,
+//          ToSettledLadderFailureKey, ToLadderFailureKeyOfSettled,
 //          CheckInputPressureAt, ApplyLocalProductAt, ApplyPushGroupPartialAt, ApplyPushSumOfSolidAt,
 //          ApplySolidChangeAt, ApplyPushResponsesAt, ComputeDotOfFreeSolids, ApplyRightSideAt, ApplyTrueErrorAt,
 //          CheckRunningErrorAt, ApplyCorrectionAt, ApplyDirectionAt, ApplyStepAt, ScalarStep, ComputeCarryRatioOfRz,
@@ -256,7 +257,8 @@ struct ProgressRecord {
   std::uint64_t failure_key = kNoFailureKey;  // The smallest key an item of a failing stage offered.
 };
 
-// Bytes. The 4-byte count and the 4-byte flag, the 32-byte failure, two doubles and the 8-byte key. Checked below.
+// Bytes. The 4-byte count, the 1-byte flag and 3 bytes of padding, the 32-byte failure, two doubles and the 8-byte
+// key. Checked below.
 inline constexpr std::uint32_t kProgressRecordBytes = 64;
 static_assert(sizeof(ProgressRecord) == kProgressRecordBytes, "the estimate and the type of the record agree");
 
@@ -296,25 +298,58 @@ struct FreeSolidArrays {
 
 // The passes of the failure keys of the solve, one for each kind of item that can fail, in the order the CPU half
 // checks them: the pressure given to the free solids' term of each cell, the operator of each cell, the response of the
-// pushes to each cell, the true error of each cell, the right side of each cell, the running error of each cell and the
-// corrected velocity of each connection.
+// pushes to each cell, the true error of each cell, the right side of each cell, the running error of each cell, the
+// pass of the ladder (its failure, settled into the record: see ToSettledLadderFailureKey) and the corrected velocity
+// of each connection. The ladder's pass follows the running error and comes before the operator of the iteration.
 inline constexpr std::uint32_t kPassInputPressures = 1;
 inline constexpr std::uint32_t kPassOperatorCells = 2;
 inline constexpr std::uint32_t kPassPushResponses = 3;
 inline constexpr std::uint32_t kPassTrueError = 4;
 inline constexpr std::uint32_t kPassRightSides = 5;
 inline constexpr std::uint32_t kPassRunningError = 6;
-inline constexpr std::uint32_t kPassCorrections = 7;
+inline constexpr std::uint32_t kPassLadder = 7;
+inline constexpr std::uint32_t kPassCorrections = 8;
 static_assert(kPassInputPressures < kPassOperatorCells, "the passes are in the order the CPU half checks them");
+static_assert(kPassOperatorCells < kPassPushResponses, "the passes are in the CPU order");
 static_assert(kPassPushResponses < kPassTrueError, "the passes are in the CPU order");
 static_assert(kPassTrueError < kPassRightSides, "the passes are in the CPU order");
 static_assert(kPassRightSides < kPassRunningError, "the passes are in the CPU order");
-static_assert(kPassRunningError < kPassCorrections, "the passes are in the CPU order");
+static_assert(kPassRunningError < kPassLadder, "the passes are in the CPU order");
+static_assert(kPassLadder < kPassCorrections, "the passes are in the CPU order");
 static_assert(kPassCorrections < kFailureKeyPassLimit, "a pass number must fit the failure key");
 
 // The failure key of item `item` (a cell place, a push index or a face place, as the pass says) of pass `pass`.
 FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ToSolveFailureKey(std::uint32_t pass, std::uint64_t item) noexcept {
   return ToPressureFailureKey(pass, item, 0, 1);
+}
+
+// The bits of a settled ladder key that hold the item of the ladder's own key: the ladder's pass number sits above
+// them.
+inline constexpr std::uint32_t kSettledLadderItemBits = 48;
+
+// Gives the key under which the record holds a failure of the ladder's pass: the ladder's own key (its pass number from
+// pressure/pressure_ladder_steps.h in bits 56 and up, an item below) packed into the item of pass kPassLadder, the
+// ladder's pass number above the low 48 bits of its item. The launch that writes the failure needs the ladder's key
+// back (ToLadderFailureKeyOfSettled). A key that cannot be packed, and the ladder's internal fault key, give the
+// internal fault key.
+// Example: the ladder's pass 9 and item 5 (the correction of the cell place 5) give pass kPassLadder with the item
+//   9 x 2^48 + 5.
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ToSettledLadderFailureKey(std::uint64_t ladder_key) noexcept {
+  constexpr std::uint64_t kItemMask = (std::uint64_t{1} << kSettledLadderItemBits) - 1;
+  const std::uint64_t ladder_pass = ladder_key >> 56U;
+  const std::uint64_t ladder_item = ladder_key & ((std::uint64_t{1} << 56U) - 1);
+  const bool is_packable = ladder_key < kInternalFaultFailureKey && ladder_item <= kItemMask;
+  if (!is_packable) {
+    return kInternalFaultFailureKey;
+  }
+  return ToSolveFailureKey(kPassLadder, (ladder_pass << kSettledLadderItemBits) | ladder_item);
+}
+
+// Gives the ladder's own key back from the key ToSettledLadderFailureKey made, of pass kPassLadder.
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ToLadderFailureKeyOfSettled(std::uint64_t settled_key) noexcept {
+  constexpr std::uint64_t kItemMask = (std::uint64_t{1} << kSettledLadderItemBits) - 1;
+  const std::uint64_t packed_item = settled_key & ((std::uint64_t{1} << 56U) - 1);
+  return ((packed_item >> kSettledLadderItemBits) << 56U) | (packed_item & kItemMask);
 }
 
 // Offers the failure of a pressure that is not finite in the cell of the equation `equation_index` (kBadInput, pass
@@ -644,8 +679,9 @@ FLUIDITY_CPU_AND_GPU inline ScalarStep ComputeStepLengthOfDq(double local_dot, d
 // cell is above its limit (is_any_above_limit is 0; 1 otherwise) and, with a surface tension term
 // (has_surface_tension_term is 1), the 2-norm of the error (the square root of error_square_sum, (m3/s)^2) is within
 // jump_error_fraction of right_side_norm (m3/s); else kIterationLimit when `iteration` has reached max_iterations; else
-// kRunning. NOLINTBEGIN(bugprone-easily-swappable-parameters) clang-tidy: counts and limits of the stop rule, each
-// named for what it is.
+// kRunning.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: counts and limits of the stop rule, each named for what it is.
 FLUIDITY_CPU_AND_GPU inline SolveEnd ComputeEndOfRunningError(
     std::uint32_t iteration,
     std::uint32_t max_iterations,
