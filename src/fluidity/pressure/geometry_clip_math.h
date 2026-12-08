@@ -8,15 +8,22 @@
 //   liquid surface. The square is cut along the diagonal from corner 0 to corner 3 into the triangles {0,1,3} and
 //   {0,2,3}. Inside each triangle a distance is linear, so the part with distance > 0 is a polygon found by clipping
 //   the triangle at the line where the distance is 0. The open part has solid distance > 0. The blocked part is the
-//   rest, solid distance <= 0, so the two parts add to the whole area, and a piece with every distance 0 is
-//   closed. A corner's share of the blocked part is the integral of its linear weight over that part; the weights of
-//   the three corners of a triangle add to 1, so the corner areas add to the blocked area. A liquid share is the part
-//   of a line between two cell centres that lies in liquid, found from the two centre distances.
+//   rest, solid distance <= 0, so the two parts add to the whole area. A corner's share of the blocked part is the
+//   integral of its linear weight over that part; the weights of the three corners of a triangle add to 1, so the
+//   corner areas add to the blocked area. A liquid share is the part of a line between two cell centres that lies in
+//   liquid, found from the two centre distances.
 //
 //   A cell is the same idea in 3D. Its eight corners are cut into six tetrahedra that share the diagonal from corner 0
 //   to corner 7, so two neighbouring cells cut their shared face along the same diagonal. Inside a tetrahedron the
 //   distances are linear. A tetrahedron cut by a plane where a distance is 0 leaves one tetrahedron or a prism cut
 //   into three on the side kept, so the volumes are sums of exact tetrahedron volumes.
+//
+//   A solid or a liquid surface that lies on grid planes has distance exactly 0 at the corners on a plane, and the cut
+//   triangle or tetrahedron may then have every vertex on a plane although the open space fills it. The rule for such
+//   a piece does not depend on the diagonal: a triangle or tetrahedron whose solid distances are all exactly 0 is open
+//   when any corner of its whole face piece or cell has a solid distance above 0, and blocked otherwise; one whose
+//   surface distances are all exactly 0 holds liquid when any corner of its whole face piece or cell has a surface
+//   distance below 0, and none otherwise. Every other piece is clipped at the zero of its linear distance.
 //
 // Words:
 //   corner weight  inside one triangle, 1 at the corner and 0 at the other two, linear between
@@ -180,26 +187,99 @@ FLUIDITY_CPU_AND_GPU inline void ApplyCornerWeightIntegrals(const TrianglePolygo
   }
 }
 
+// Gives true when all three values are exactly 0.
+FLUIDITY_CPU_AND_GPU inline bool ComputeAreAllZero(const double values[3]) {
+  return values[0] == 0.0 && values[1] == 0.0 && values[2] == 0.0;
+}
+
+// Whether any corner of a whole face piece or cell has a solid distance above 0.
+enum class CornerOpenness : std::uint8_t {
+  kSomeCornerOpen,
+  kNoCornerOpen,
+};
+
+// Whether any corner of a whole face piece or cell has a surface distance below 0.
+enum class CornerWetness : std::uint8_t {
+  kSomeCornerWet,
+  kNoCornerWet,
+};
+
+// Gives whether any of the `count` solid distances is above 0.
+FLUIDITY_CPU_AND_GPU inline CornerOpenness ComputeCornerOpenness(const double distance_to_solid[], int count) {
+  CornerOpenness openness = CornerOpenness::kNoCornerOpen;
+  for (int corner = 0; corner < count; ++corner) {
+    openness = distance_to_solid[corner] > 0.0 ? CornerOpenness::kSomeCornerOpen : openness;
+  }
+  return openness;
+}
+
+// Gives whether any of the `count` surface distances is below 0.
+FLUIDITY_CPU_AND_GPU inline CornerWetness ComputeCornerWetness(const double distance_to_surface[], int count) {
+  CornerWetness wetness = CornerWetness::kNoCornerWet;
+  for (int corner = 0; corner < count; ++corner) {
+    wetness = distance_to_surface[corner] < 0.0 ? CornerWetness::kSomeCornerWet : wetness;
+  }
+  return wetness;
+}
+
+// Gives the open part of a triangle: where its solid distance is above 0. A triangle whose three solid distances are
+// all exactly 0 is open whole when `piece_openness` is kSomeCornerOpen (any corner of the whole face piece has a solid
+// distance above 0) and blocked otherwise, so the part does not depend on the diagonal of the piece.
+FLUIDITY_CPU_AND_GPU inline TrianglePolygon
+ComputeOpenPartOfTriangle(const TriangleValues& triangle_solid_distance, CornerOpenness piece_openness) {
+  if (ComputeAreAllZero(triangle_solid_distance.value)) {
+    return piece_openness == CornerOpenness::kSomeCornerOpen ? BuildWholeTriangle() : TrianglePolygon{};
+  }
+  return ComputeClippedPolygon(BuildWholeTriangle(), triangle_solid_distance.value, ClipSide::kAboveZero);
+}
+
+// Gives the part of `open_part` that lies in liquid (`kZeroOrBelow`) or in air (`kAboveZero`): the part with surface
+// distance at most 0, or above 0. A triangle whose three surface distances are all exactly 0 holds liquid whole when
+// `piece_wetness` is kSomeCornerWet (any corner of the whole face piece has a surface distance below 0) and none
+// otherwise, so the liquid part does not depend on the diagonal of the piece. Its air part is none, as for any distance
+// of 0.
+FLUIDITY_CPU_AND_GPU inline TrianglePolygon ComputeSurfaceSideOfTriangle(
+    const TrianglePolygon& open_part,
+    const TriangleValues& triangle_surface_distance,
+    CornerWetness piece_wetness,
+    ClipSide side
+) {
+  if (side == ClipSide::kZeroOrBelow && ComputeAreAllZero(triangle_surface_distance.value)) {
+    return piece_wetness == CornerWetness::kSomeCornerWet ? open_part : TrianglePolygon{};
+  }
+  return ComputeClippedPolygon(open_part, triangle_surface_distance.value, side);
+}
+
 }  // namespace clip_detail
 
 // Shares the blocked part of a face piece out to its four corners: corner_area[c] is the integral over the blocked
 // part of corner c's linear weight, taken in the two triangles {0,1,3} and {0,2,3} that give open_area. The corner
-// areas are >= 0 and add to area - open_area within round-off. The blocked part has distance_to_solid <= 0, so a
-// piece with all four distances 0 is blocked whole.
+// areas are >= 0 and add to area - open_area within round-off. The blocked part has distance_to_solid <= 0, except
+// that a triangle whose three distances are all exactly 0 is blocked whole only when all four distances of the piece
+// are 0 (a piece lying in a solid plane), and open whole otherwise: the rule of ComputeFaceAreas.
 // distance_to_solid: m at the piece's 4 corners, in grid::FindCornerPlaces order; finite distances, the caller checks
 // (a NaN distance gives areas that no longer add up). area: m2, the piece's whole area.
 // corner_area: m2, written for the 4 corners; must not alias distance_to_solid.
 FLUIDITY_CPU_AND_GPU inline void
 ComputeBlockedCornerAreas(const double distance_to_solid[4], double area, double corner_area[4]) {
   double corner_fraction[4] = {0.0, 0.0, 0.0, 0.0};
+  const clip_detail::CornerOpenness piece_openness = clip_detail::ComputeCornerOpenness(distance_to_solid, 4);
+  const bool piece_has_open_corner = piece_openness == clip_detail::CornerOpenness::kSomeCornerOpen;
   for (int triangle_number = 0; triangle_number < 2; ++triangle_number) {
     const clip_detail::TriangleValues triangle_distance =
         clip_detail::ComputeTriangleValues(distance_to_solid, triangle_number);
-    const clip_detail::TrianglePolygon blocked_part = clip_detail::ComputeClippedPolygon(
-        clip_detail::BuildWholeTriangle(),
-        triangle_distance.value,
-        clip_detail::ClipSide::kZeroOrBelow
-    );
+    const bool is_blocked_whole = clip_detail::ComputeAreAllZero(triangle_distance.value) && !piece_has_open_corner;
+    const bool is_open_whole = clip_detail::ComputeAreAllZero(triangle_distance.value) && piece_has_open_corner;
+    clip_detail::TrianglePolygon blocked_part{};
+    if (is_blocked_whole) {
+      blocked_part = clip_detail::BuildWholeTriangle();
+    } else if (!is_open_whole) {
+      blocked_part = clip_detail::ComputeClippedPolygon(
+          clip_detail::BuildWholeTriangle(),
+          triangle_distance.value,
+          clip_detail::ClipSide::kZeroOrBelow
+      );
+    }
     double triangle_corner_fraction[3] = {0.0, 0.0, 0.0};
     clip_detail::ApplyCornerWeightIntegrals(blocked_part, triangle_corner_fraction);
     for (int corner = 0; corner < 3; ++corner) {
@@ -213,7 +293,12 @@ ComputeBlockedCornerAreas(const double distance_to_solid[4], double area, double
 }
 
 // Gives the open area and the air open area of one face piece, over the triangles {0,1,3} and {0,2,3} as
-// ComputeBlockedCornerAreas does. A corner distance of exactly 0 counts as blocked and as inside liquid.
+// ComputeBlockedCornerAreas does. A corner distance of exactly 0 counts as blocked and as inside liquid, except for a
+// triangle whose three distances are all exactly 0 (the rule that makes the areas of a surface on grid planes the same
+// whichever way the piece is cut): a triangle whose solid distances are all 0 is open whole when any of the piece's
+// four solid distances is above 0 and blocked otherwise; one whose surface distances are all 0 is liquid whole when any
+// of the piece's four surface distances is below 0 and none otherwise. So a piece lying in a solid plane (all four
+// solid distances 0) is closed, and a piece with two adjacent edges on solid planes is open whole.
 // distance_to_surface: m at the 4 corners, negative inside the liquid. distance_to_solid: m at the 4 corners, negative
 // inside a solid. Both in grid::FindCornerPlaces order; finite distances, the caller checks (a NaN distance gives a
 // finite open area with no sign of it). area: m2, the piece's whole area.
@@ -221,19 +306,19 @@ FLUIDITY_CPU_AND_GPU inline FaceAreas
 ComputeFaceAreas(const double distance_to_surface[4], const double distance_to_solid[4], double area) {
   double open_fraction = 0.0;
   double air_open_fraction = 0.0;
+  const clip_detail::CornerOpenness piece_openness = clip_detail::ComputeCornerOpenness(distance_to_solid, 4);
+  const clip_detail::CornerWetness piece_wetness = clip_detail::ComputeCornerWetness(distance_to_surface, 4);
   for (int triangle_number = 0; triangle_number < 2; ++triangle_number) {
     const clip_detail::TriangleValues triangle_solid_distance =
         clip_detail::ComputeTriangleValues(distance_to_solid, triangle_number);
     const clip_detail::TriangleValues triangle_surface_distance =
         clip_detail::ComputeTriangleValues(distance_to_surface, triangle_number);
-    const clip_detail::TrianglePolygon open_part = clip_detail::ComputeClippedPolygon(
-        clip_detail::BuildWholeTriangle(),
-        triangle_solid_distance.value,
-        clip_detail::ClipSide::kAboveZero
-    );
-    const clip_detail::TrianglePolygon air_open_part = clip_detail::ComputeClippedPolygon(
+    const clip_detail::TrianglePolygon open_part =
+        clip_detail::ComputeOpenPartOfTriangle(triangle_solid_distance, piece_openness);
+    const clip_detail::TrianglePolygon air_open_part = clip_detail::ComputeSurfaceSideOfTriangle(
         open_part,
-        triangle_surface_distance.value,
+        triangle_surface_distance,
+        piece_wetness,
         clip_detail::ClipSide::kAboveZero
     );
     open_fraction += clip_detail::ComputeAreaFraction(open_part);
@@ -424,6 +509,57 @@ FLUIDITY_CPU_AND_GPU inline double ComputeTotalVolume(const CellTetrahedra& tetr
   return volume;
 }
 
+// Gives true when all four points of `tetrahedron` have distance `field` exactly 0.
+FLUIDITY_CPU_AND_GPU inline bool ComputeAreAllZero(const CellTetrahedron& tetrahedron, int field) {
+  bool are_all_zero = true;
+  for (const CellPoint& point : tetrahedron.point) {
+    are_all_zero = are_all_zero && point.distance[field] == 0.0;
+  }
+  return are_all_zero;
+}
+
+// Gives the open part of `whole`, a tetrahedron of a cell: where its solid distance (index 1) is above 0. A tetrahedron
+// whose four solid distances are all exactly 0 is open whole when `cell_openness` is kSomeCornerOpen (any of the cell's
+// eight corners has a solid distance above 0) and blocked otherwise, so the part does not depend on the diagonal of the
+// cell.
+FLUIDITY_CPU_AND_GPU inline CellTetrahedra
+ComputeOpenPartOfTetrahedron(const CellTetrahedron& whole, CornerOpenness cell_openness) {
+  if (ComputeAreAllZero(whole, 1)) {
+    CellTetrahedra open_whole{};
+    if (cell_openness == CornerOpenness::kSomeCornerOpen) {
+      open_whole.tetrahedron[0] = whole;
+      open_whole.tetrahedron_count = 1;
+    }
+    return open_whole;
+  }
+  return ComputeClippedTetrahedron(whole, 1, 1.0);
+}
+
+// Gives the part of `open_piece`, a piece of the open part of `whole`, that lies in liquid (`sign` -1: surface distance
+// below 0) or in air (`sign` 1: above 0). A tetrahedron `whole` of the cell whose four surface distances are all
+// exactly 0 holds liquid whole when `cell_wetness` is kSomeCornerWet (any of the cell's eight corners has a surface
+// distance below 0) and none otherwise; its air part is none, as for any distance of 0. The surface distance of `whole`
+// is read from `whole`, because a piece cut from it carries cut points whose distances are not the corner values.
+// clang-tidy: `whole` and `open_piece` are two tetrahedra of different meaning; the swappable-parameters check flags
+// them. NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline CellTetrahedra ComputeSurfaceSideOfPiece(
+    const CellTetrahedron& whole,
+    const CellTetrahedron& open_piece,
+    CornerWetness cell_wetness,
+    double sign
+) {
+  if (sign < 0.0 && ComputeAreAllZero(whole, 0)) {
+    CellTetrahedra kept_whole{};
+    if (cell_wetness == CornerWetness::kSomeCornerWet) {
+      kept_whole.tetrahedron[0] = open_piece;
+      kept_whole.tetrahedron_count = 1;
+    }
+    return kept_whole;
+  }
+  return ComputeClippedTetrahedron(open_piece, 0, sign);
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
 }  // namespace clip_detail
 
 // Gives the cell corner (0 to 7, bit 0 = x, 1 = y, 2 = z) of vertex 0 to 3 of tetrahedron 0 to 5. The tetrahedra are
@@ -437,8 +573,12 @@ FLUIDITY_CPU_AND_GPU constexpr int ToTetrahedronCorner(int tetrahedron, int vert
 
 // Gives the liquid, air and open volumes of one cell, cut into the six tetrahedra of ToTetrahedronCorner. Inside a
 // tetrahedron both distances are linear in the corner values. A distance of exactly 0 counts as blocked for the solid
-// and as not liquid for the surface, so a tetrahedron whose four surface distances are 0 holds no liquid, and one
-// whose four solid distances are 0 holds nothing open.
+// and as not liquid for the surface, except for a tetrahedron whose four distances are all exactly 0 (the rule that
+// makes the volumes of a surface on grid planes the same whichever way the cell is cut): one whose four solid
+// distances are 0 is open whole when any of the cell's eight solid distances is above 0 and blocked otherwise, and one
+// whose four surface distances are 0 holds liquid whole when any of the cell's eight surface distances is below 0 and
+// none otherwise. So a cell with all eight solid distances 0 is blocked, and a cell between two solid planes
+// keeps its whole volume.
 // distance_to_surface: m at the 8 corners, negative inside the liquid. distance_to_solid: m at the 8 corners, negative
 // inside a solid. Both in grid::FindCornerPlaces order. cell_width: m, the cell's edge.
 // clang-tidy: the adjacent pair follows the design's signature order; the swappable-parameters check flags it.
@@ -449,6 +589,8 @@ ComputeCellVolumes(const double distance_to_surface[8], const double distance_to
   double filled_cell_widths = 0.0;
   double air_cell_widths = 0.0;
   double open_cell_widths = 0.0;
+  const clip_detail::CornerOpenness cell_openness = clip_detail::ComputeCornerOpenness(distance_to_solid, 8);
+  const clip_detail::CornerWetness cell_wetness = clip_detail::ComputeCornerWetness(distance_to_surface, 8);
   for (int tetrahedron_number = 0; tetrahedron_number < 6; ++tetrahedron_number) {
     clip_detail::CellTetrahedron whole{};
     for (int vertex = 0; vertex < 4; ++vertex) {
@@ -459,14 +601,14 @@ ComputeCellVolumes(const double distance_to_surface[8], const double distance_to
       whole.point[vertex].distance[0] = distance_to_surface[corner];
       whole.point[vertex].distance[1] = distance_to_solid[corner];
     }
-    const clip_detail::CellTetrahedra open_part = clip_detail::ComputeClippedTetrahedron(whole, 1, 1.0);
+    const clip_detail::CellTetrahedra open_part = clip_detail::ComputeOpenPartOfTetrahedron(whole, cell_openness);
     open_cell_widths += clip_detail::ComputeTotalVolume(open_part);
     for (int index = 0; index < open_part.tetrahedron_count; ++index) {
       const clip_detail::CellTetrahedra filled_part =
-          clip_detail::ComputeClippedTetrahedron(open_part.tetrahedron[index], 0, -1.0);
+          clip_detail::ComputeSurfaceSideOfPiece(whole, open_part.tetrahedron[index], cell_wetness, -1.0);
       filled_cell_widths += clip_detail::ComputeTotalVolume(filled_part);
       const clip_detail::CellTetrahedra air_part =
-          clip_detail::ComputeClippedTetrahedron(open_part.tetrahedron[index], 0, 1.0);
+          clip_detail::ComputeSurfaceSideOfPiece(whole, open_part.tetrahedron[index], cell_wetness, 1.0);
       air_cell_widths += clip_detail::ComputeTotalVolume(air_part);
     }
   }
@@ -666,7 +808,7 @@ BuildCellTetrahedron(int tetrahedron_number, const double distance_to_surface[8]
 }  // namespace clip_detail
 
 // Gives the liquid volume of each of the 8 eighths of a cell: the open liquid of ComputeCellVolumes (surface distance
-// below 0, solid distance above 0, same six tetrahedra and same zero rule), with each clipped piece cut by the cell's
+// below 0, solid distance above 0, same six tetrahedra and same zero rules), with each clipped piece cut by the cell's
 // three mid-planes and its volume added to the eighth it lies in. The 8 values are >= 0 and add to
 // ComputeCellVolumes(...).filled_volume within round-off.
 // distance_to_surface: m at the 8 corners, negative inside the liquid. distance_to_solid: m at the 8 corners, negative
@@ -680,13 +822,15 @@ FLUIDITY_CPU_AND_GPU inline void ComputeCellEighthVolumes(
     double filled_volume_in_cell_eighth[8]
 ) {
   double eighth_cell_widths[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  const clip_detail::CornerOpenness cell_openness = clip_detail::ComputeCornerOpenness(distance_to_solid, 8);
+  const clip_detail::CornerWetness cell_wetness = clip_detail::ComputeCornerWetness(distance_to_surface, 8);
   for (int tetrahedron_number = 0; tetrahedron_number < 6; ++tetrahedron_number) {
     const clip_detail::CellTetrahedron whole =
         clip_detail::BuildCellTetrahedron(tetrahedron_number, distance_to_surface, distance_to_solid);
-    const clip_detail::CellTetrahedra open_part = clip_detail::ComputeClippedTetrahedron(whole, 1, 1.0);
+    const clip_detail::CellTetrahedra open_part = clip_detail::ComputeOpenPartOfTetrahedron(whole, cell_openness);
     for (int index = 0; index < open_part.tetrahedron_count; ++index) {
       const clip_detail::CellTetrahedra filled_part =
-          clip_detail::ComputeClippedTetrahedron(open_part.tetrahedron[index], 0, -1.0);
+          clip_detail::ComputeSurfaceSideOfPiece(whole, open_part.tetrahedron[index], cell_wetness, -1.0);
       clip_detail::ApplyEighthVolumes(filled_part, eighth_cell_widths);
     }
   }
@@ -757,7 +901,8 @@ ComputeLiquidCoveredSolid(const double distance_to_surface[8], const double dist
 }
 
 // Gives the centre of the open part of a face piece that lies in liquid: the part of the triangles {0,1,3} and {0,2,3}
-// where the solid distance is above 0 and the surface distance is at most 0 (as ComputeFaceAreas counts liquid). When
+// where the solid distance is above 0 and the surface distance is at most 0, with the all-zero rule of ComputeFaceAreas
+// for a triangle whose three distances are all exactly 0 (as ComputeFaceAreas counts liquid). When
 // that part is empty the centre is the piece's centre. The piece is a square, so its side is sqrt(area).
 // distance_to_surface: m at the piece's 4 corners, negative inside the liquid. distance_to_solid: m at the 4 corners,
 // negative inside a solid. Both in grid::FindCornerPlaces order. area: m2, the piece's whole area. axis: the axis the
@@ -771,19 +916,19 @@ FLUIDITY_CPU_AND_GPU inline Vec3 ComputeLiquidCoveredOpenCentre(
 ) {
   double fraction_sum = 0.0;
   double fraction_times_centre[2] = {0.0, 0.0};
+  const clip_detail::CornerOpenness piece_openness = clip_detail::ComputeCornerOpenness(distance_to_solid, 4);
+  const clip_detail::CornerWetness piece_wetness = clip_detail::ComputeCornerWetness(distance_to_surface, 4);
   for (int triangle_number = 0; triangle_number < 2; ++triangle_number) {
     const clip_detail::TriangleValues triangle_solid_distance =
         clip_detail::ComputeTriangleValues(distance_to_solid, triangle_number);
     const clip_detail::TriangleValues triangle_surface_distance =
         clip_detail::ComputeTriangleValues(distance_to_surface, triangle_number);
-    const clip_detail::TrianglePolygon open_part = clip_detail::ComputeClippedPolygon(
-        clip_detail::BuildWholeTriangle(),
-        triangle_solid_distance.value,
-        clip_detail::ClipSide::kAboveZero
-    );
-    const clip_detail::TrianglePolygon wet_open_part = clip_detail::ComputeClippedPolygon(
+    const clip_detail::TrianglePolygon open_part =
+        clip_detail::ComputeOpenPartOfTriangle(triangle_solid_distance, piece_openness);
+    const clip_detail::TrianglePolygon wet_open_part = clip_detail::ComputeSurfaceSideOfTriangle(
         open_part,
-        triangle_surface_distance.value,
+        triangle_surface_distance,
+        piece_wetness,
         clip_detail::ClipSide::kZeroOrBelow
     );
     // Position of each point in units of the piece's side, from its corner weights.

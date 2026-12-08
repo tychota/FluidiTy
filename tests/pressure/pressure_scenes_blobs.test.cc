@@ -226,8 +226,8 @@ double ComputeDistanceInsideLiquid(Vec3 /*position*/, const void* /*context*/) {
 
 // ---- Sealed container moved as one ----
 
-constexpr double kBoxCellCount = 4;  // Cells on each axis of the sealed container.
-constexpr double kBoxSide = kBoxCellCount * kCellWidth;  // m, the container's extent on each axis.
+constexpr std::int32_t kBoxCellCount = 4;  // Cells on each axis of the sealed container.
+constexpr double kBoxSide = static_cast<double>(kBoxCellCount) * kCellWidth;  // m, the container's extent on each axis.
 constexpr double kBoxSpeed = 0.1;  // m/s along +x, the velocity of all six sides.
 
 // The distance, m, to the six sides of the closed box [0, kBoxSide]^3: the smallest distance to its six rectangles.
@@ -260,7 +260,12 @@ std::unique_ptr<EquationScene> BuildSealedBoxScene() {
       .solid_context = nullptr,
   };
   std::unique_ptr<EquationScene> scene = BuildLiquidScene(
-      BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, kCellWidth, {.x = 4, .y = 4, .z = 4}),
+      BuildBoxGrid(
+          RunOn::kCpu,
+          {.x = 0.0, .y = 0.0, .z = 0.0},
+          kCellWidth,
+          {.x = kBoxCellCount, .y = kBoxCellCount, .z = kBoxCellCount}
+      ),
       spec
   );
   if (scene == nullptr) {
@@ -289,8 +294,9 @@ TEST(PressureScenesBlobs, SealedContainerMovedAsOne_IncompatibleRateIsZero_Veloc
           std::abs(solved->scene->geometry.face_pieces->data()[place].solid_volume_rate);
     }
   }
-  // Two sides of 0.4 m x 0.4 m move at 0.1 m/s along x, about 0.035 m3/s of terms (measured) that cancel.
-  EXPECT_GT(sum_of_absolute_solid_volume_rates, 0.03);
+  // The two x sides, each 0.4 m x 0.4 m, move at 0.1 m/s along x: 2 x 0.16 m2 x 0.1 m/s = 0.032 m3/s of terms that
+  // cancel. The y and z sides move along their own planes and add nothing.
+  EXPECT_NEAR(sum_of_absolute_solid_volume_rates, 2.0 * kBoxSide * kBoxSide * kBoxSpeed, 1e-12);
 
   ASSERT_EQ(solved->result->blobs.size(), std::size_t{1});
   const PressureBlob& blob = solved->result->blobs[0];
@@ -317,8 +323,10 @@ TEST(PressureScenesBlobs, SealedContainerMovedAsOne_IncompatibleRateIsZero_Veloc
 constexpr double kWaterHeight = 0.3;  // m, the open water's surface height.
 constexpr double kWallX = 0.4;  // m, the solid wall between the water and the chamber.
 constexpr double kChamberPressure = 500.0;  // Pa, the carried pressure of every cell of the chamber.
-constexpr double kSceneLength = 0.8;  // m, the grid's extent along x; y and z are 0.4 m.
-constexpr double kSceneHeight = 0.4;  // m, the grid's extent along y and z.
+constexpr std::int32_t kSceneCellCountAlongX = 8;  // Cells along x; y and z have kSceneCellCountAcross.
+constexpr std::int32_t kSceneCellCountAcross = 4;  // Cells along y and along z.
+constexpr double kSceneLength = static_cast<double>(kSceneCellCountAlongX) * kCellWidth;  // m, extent along x.
+constexpr double kSceneHeight = static_cast<double>(kSceneCellCountAcross) * kCellWidth;  // m, extent along y and z.
 
 // Which side of the wall holds the chamber.
 enum class ChamberSide : std::uint8_t {
@@ -377,7 +385,12 @@ std::unique_ptr<EquationScene> BuildTwoBlobScene(ChamberSide chamber_side) {
       .solid_context = &chamber_side,
   };
   std::unique_ptr<EquationScene> scene = BuildLiquidScene(
-      BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, kCellWidth, {.x = 8, .y = 4, .z = 4}),
+      BuildBoxGrid(
+          RunOn::kCpu,
+          {.x = 0.0, .y = 0.0, .z = 0.0},
+          kCellWidth,
+          {.x = kSceneCellCountAlongX, .y = kSceneCellCountAcross, .z = kSceneCellCountAcross}
+      ),
       spec
   );
   if (scene == nullptr) {
@@ -406,6 +419,8 @@ struct CellPressure {
   std::uint32_t blob_index = 0;
 };
 
+// Gives one entry per pressure equation of `solved`, in equation order: the cell's centre, its filled volume, its
+// carried pressure and blob, and the pressure that the solve wrote to the caller's array at the cell.
 std::vector<CellPressure> ReadCellPressures(const SolvedScene& solved) {
   const grid::GridTables tables = solved.scene->test_grid.grid.tables(RunOn::kCpu);
   const PressureArrays& arrays = ToPressureArrays(*solved.scene->held.buffers);
@@ -484,9 +499,9 @@ void CheckTwoBlobScene(ChamberSide chamber_side) {
       ++water_count;
     }
   }
-  // The chamber is 0.4 x 0.4 x 0.4 m, 0.064 m3, but a cell whose high side is a wall or the grid's edge keeps only part
-  // of its volume outside the solid (measured: 0.054 m3 in all).
-  ASSERT_GT(chamber_volume, 0.0);
+  // The chamber is 0.4 x 0.4 x 0.4 m, 0.064 m3, and every cell of it keeps its whole volume, also where two solid
+  // planes meet on opposite sides of the cell: the solid has no thickness, so the open part fills the cell.
+  EXPECT_NEAR(chamber_volume, 0.4 * 0.4 * 0.4, 1e-12);
   const double mean_pressure = pressure_volume / chamber_volume;
   const double mean_carried_pressure = carried_volume / chamber_volume;
   EXPECT_NEAR(mean_carried_pressure, kChamberPressure, 1e-9 * kChamberPressure);
@@ -503,15 +518,43 @@ TEST(PressureScenesBlobs, TwoBlobsOneSealed_ChamberOnLowX_OpenWaterToAir_Chamber
   CheckTwoBlobScene(ChamberSide::kLowX);
 }
 
+// The largest |pressure difference|, Pa, between each equation cell of `high_cells` and the cell of `low_cells` at the
+// mirror position x -> kSceneLength - x, and the number of cells of `high_cells` that have such a partner.
+struct MirroredDifference {
+  double largest_difference = 0;  // Pa.
+  std::size_t matched_count = 0;
+};
+
+// clang-tidy: the two vectors are the two scenes' cells, named by their side; the swappable-parameters check flags
+// them. NOLINTBEGIN(bugprone-easily-swappable-parameters)
+MirroredDifference
+ComputeMirroredDifference(const std::vector<CellPressure>& high_cells, const std::vector<CellPressure>& low_cells) {
+  MirroredDifference result;
+  for (const CellPressure& cell : high_cells) {
+    for (const CellPressure& mirror_cell : low_cells) {
+      const bool is_mirror_position = std::abs(mirror_cell.centre.x - (kSceneLength - cell.centre.x)) < 1e-9
+          && std::abs(mirror_cell.centre.y - cell.centre.y) < 1e-9
+          && std::abs(mirror_cell.centre.z - cell.centre.z) < 1e-9;
+      if (is_mirror_position) {
+        result.largest_difference = std::max(result.largest_difference, std::abs(cell.pressure - mirror_cell.pressure));
+        ++result.matched_count;
+        break;
+      }
+    }
+  }
+  return result;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
 // The scene mirrored in x gives the same pressure at each position: for every equation cell of the chamber-on-high-x
-// scene, the cell at the mirror position x -> kSceneLength - x of the other scene has the same pressure to 1e-9 of the
-// largest pressure of the scenes (Pa), and the two scenes have the same cells. The solve stops by the rule of its
-// settings, so the two solves agree to 1e-9 only when the stop rule is tighter than that: with the default rule
-// (2e-5 1/s) the two differ by 1.4e-3 Pa, 5.8e-7 of the largest pressure, 2452.5 Pa.
+// scene, the cell at the mirror position x -> kSceneLength - x of the other scene has the same pressure, and the two
+// scenes have the same cells. With a stop rule tighter than 1e-9 of the largest pressure (2452.5 Pa, a water cell:
+// rho g x 0.25 m) the two solves agree to 1e-9 of it. With the default rule (2e-5 1/s) the two differ by the path of
+// the solve, 1.4e-3 Pa in this scene, which is far inside the pressure that the rule leaves open
+// (water_pressure_bound, 0.06 Pa).
 TEST(PressureScenesBlobs, TwoBlobsOneSealed_MirroredInX_GivesTheSamePressureByPosition) {
   SolveSettings tight_settings;
   tight_settings.max_volume_error_rate = 1e-13;
-  tight_settings.jump_error_fraction = 1e-12;
   tight_settings.max_iterations = 5000;
   const std::unique_ptr<SolvedScene> high = SolveSceneWith(BuildTwoBlobScene(ChamberSide::kHighX), tight_settings);
   const std::unique_ptr<SolvedScene> low = SolveSceneWith(BuildTwoBlobScene(ChamberSide::kLowX), tight_settings);
@@ -527,22 +570,22 @@ TEST(PressureScenesBlobs, TwoBlobsOneSealed_MirroredInX_GivesTheSamePressureByPo
     largest_pressure = std::max(largest_pressure, std::abs(cell.pressure));
   }
   ASSERT_GT(largest_pressure, 0.0);
-  double largest_difference = 0.0;
-  std::size_t matched_count = 0;
-  for (const CellPressure& cell : high_cells) {
-    for (const CellPressure& mirror_cell : low_cells) {
-      const bool is_mirror_position = std::abs(mirror_cell.centre.x - (kSceneLength - cell.centre.x)) < 1e-9
-          && std::abs(mirror_cell.centre.y - cell.centre.y) < 1e-9
-          && std::abs(mirror_cell.centre.z - cell.centre.z) < 1e-9;
-      if (is_mirror_position) {
-        largest_difference = std::max(largest_difference, std::abs(cell.pressure - mirror_cell.pressure));
-        ++matched_count;
-        break;
-      }
-    }
-  }
-  EXPECT_EQ(matched_count, high_cells.size());
-  EXPECT_LE(largest_difference, 1e-9 * largest_pressure) << "largest pressure " << largest_pressure << " Pa";
+  const MirroredDifference tight = ComputeMirroredDifference(high_cells, low_cells);
+  EXPECT_EQ(tight.matched_count, high_cells.size());
+  EXPECT_LE(tight.largest_difference, 1e-9 * largest_pressure) << "largest pressure " << largest_pressure << " Pa";
+
+  const std::unique_ptr<SolvedScene> default_high = SolveScene(BuildTwoBlobScene(ChamberSide::kHighX));
+  const std::unique_ptr<SolvedScene> default_low = SolveScene(BuildTwoBlobScene(ChamberSide::kLowX));
+  ASSERT_NE(default_high, nullptr);
+  ASSERT_NE(default_low, nullptr);
+  ASSERT_TRUE(default_high->result.has_value());
+  ASSERT_TRUE(default_low->result.has_value());
+  const MirroredDifference by_default =
+      ComputeMirroredDifference(ReadCellPressures(*default_high), ReadCellPressures(*default_low));
+  const double velocity_bound = kDefaultSettings.max_volume_error_rate * kCellWidth;
+  const double water_pressure_bound = velocity_bound * kEquationDensity * kWaterHeight / kStepDuration;
+  EXPECT_EQ(by_default.matched_count, high_cells.size());
+  EXPECT_LE(by_default.largest_difference, water_pressure_bound);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)
