@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <expected>
 #include <limits>
 #include <string_view>
 #include <vector>
 
+#include "fluidity/base/check_can_run_on.h"
 #include "fluidity/base/memory_count.h"
 #include "fluidity/base/ordered_sums.h"
 #include "fluidity/base/run_on.h"
@@ -19,11 +21,17 @@
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_ladder_steps.h"
 #include "fluidity/pressure/pressure_solve_steps.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/viscosity_geometry.h"
+
+#if defined(FLUIDITY_HAS_GPU)
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/pressure/pressure_stack_gpu.h"
+#endif
 
 namespace fluidity::pressure {
 namespace {
@@ -343,6 +351,36 @@ std::uint64_t ComputeBufferBytes(const BufferSizes& sizes, RunOn run_on) {
     return std::numeric_limits<std::uint64_t>::max();
   }
   return run_on_bytes + cpu_bytes;
+}
+
+std::expected<MemoryEstimateEntry, PressureFailure> BuildPressureStackEstimate(RunOn run_on) {
+  MemoryEstimateEntry entry = {
+      .name = "pressure: GPU stack of the pressure functions",
+      .counted_per = CountedPer::kGivenCount,
+      .given_count = 0,
+      .bytes_each = 0,
+      .copies = 1,
+      .kept_for = KeptFor::kWholeRun,
+      .where = MemoryWhere::kDriverStack,
+  };
+  if (run_on == RunOn::kCpu) {
+    return entry;
+  }
+  if (!CheckCanRunOn(run_on).has_value()) {
+    return std::unexpected(PressureFailure{.error = PressureError::kRunOnCallFailed});
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  std::uint64_t resident_threads = 0;
+  if (ComputePressureResidentThreadsOnGpu(&resident_threads) != RunOnCallStatus::kDone) {
+    return std::unexpected(PressureFailure{.error = PressureError::kRunOnCallFailed});
+  }
+  entry.given_count = resident_threads;
+  entry.bytes_each = static_cast<std::uint32_t>(kPressureStackBytes);
+  return entry;
+#else
+  // Without GPU code CheckCanRunOn never accepts the GPU, so no caller reaches this.
+  return std::unexpected(PressureFailure{.error = PressureError::kRunOnCallFailed});
+#endif
 }
 
 }  // namespace fluidity::pressure

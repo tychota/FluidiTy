@@ -12,7 +12,7 @@
 // Words:
 //   memory estimate  the list of entries of a module or a run: every array it will allocate
 //   entry            one line of a memory estimate: one buffer, or a group of identical buffers, and its size
-// Owns:    BuildPressureMemoryEstimate
+// Owns:    BuildPressureMemoryEstimate, BuildPressureStackEstimate
 // Uses:    CPU-only guard (base/cpu_only.h), MemoryEstimateEntry (base/memory_count.h), RunOn (base/run_on.h),
 //          BufferSizes (pressure/pressure_buffers.h)
 // Used by: ComputeBufferBytes and the builder of the pressure buffers, whose tests compare the two
@@ -23,11 +23,13 @@
 // The guard comes first, so GPU code that includes this file stops at the guard before any library header.
 #include "fluidity/base/cpu_only.h"
 
+#include <expected>
 #include <vector>
 
 #include "fluidity/base/memory_count.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_error.h"
 
 namespace fluidity::pressure {
 
@@ -93,5 +95,18 @@ namespace fluidity::pressure {
 //   from it (BuildPressureBuffers rejects it with kBadInput first).
 // Read: docs/method-paper/fluidity-method.typ <sec-memory-estimate>
 std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& sizes, RunOn run_on);
+
+// Builds the one estimate entry of the stack the pressure GPU functions need, which BuildPressureBuffers takes on the
+// GPU outside the run's memory: "pressure: GPU stack of the pressure functions", kGivenCount, kWholeRun,
+// MemoryWhere::kDriverStack, bytes_each = kPressureStackBytes (pressure/pressure_stack_gpu.h: the largest local bytes
+// per thread of the module's compiled functions) and given_count = the threads the GPU holds at once (threads per
+// multiprocessor x multiprocessors). For RunOn::kCpu the entry counts nothing: given_count and bytes_each are 0. The
+// driver keeps one stack, so a run's total takes the largest driver-stack entry of its modules, not their sum
+// (base/memory_count.h).
+// Example: 55,296 resident threads of a 36-multiprocessor sm_120 card, each kPressureStackBytes (2,960 at the time of
+//   writing, the liquid surface's frame). RunOn::kCpu: 0.
+// Fails: kRunOnCallFailed  RunOn::kGpu cannot run (CheckCanRunOn), or a query of the GPU failed.
+// Read: docs/method-paper/fluidity-method.typ <sec-memory-estimate>
+std::expected<MemoryEstimateEntry, PressureFailure> BuildPressureStackEstimate(RunOn run_on);
 
 }  // namespace fluidity::pressure

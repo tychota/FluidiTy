@@ -25,6 +25,11 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_memory_estimate.h"
 
+#if defined(FLUIDITY_HAS_GPU)
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/pressure/pressure_stack_gpu.h"
+#endif
+
 namespace fluidity::pressure {
 namespace {
 
@@ -537,6 +542,28 @@ std::uint64_t ComputeBytesHandedOut(const RunMemory& block, std::size_t bytes_be
   return block.handed_out_bytes() - bytes_before;
 }
 
+#if defined(FLUIDITY_HAS_GPU)
+// Reserves the per-thread stack that the pressure GPU functions need (BuildPressureStackEstimate), taken from the
+// driver now so that a GPU too full for it fails at setup. kOutOfMemory reports the bytes the driver would hold: the
+// stack of every thread the GPU can run at once.
+std::expected<void, PressureFailure> ReserveGpuStack() {
+  const std::expected<MemoryEstimateEntry, PressureFailure> stack_entry = BuildPressureStackEstimate(RunOn::kGpu);
+  if (!stack_entry.has_value()) {
+    return std::unexpected(stack_entry.error());
+  }
+  const RunOnCallStatus reserved = ReservePressureStackOnGpu(stack_entry->bytes_each);
+  if (reserved == RunOnCallStatus::kOutOfMemory) {
+    const double stack_bytes =
+        static_cast<double>(stack_entry->bytes_each) * static_cast<double>(stack_entry->given_count);
+    return std::unexpected(PressureFailure{.error = PressureError::kOutOfMemory, .magnitude = stack_bytes});
+  }
+  if (reserved != RunOnCallStatus::kDone) {
+    return std::unexpected(PressureFailure{.error = PressureError::kRunOnCallFailed});
+  }
+  return {};
+}
+#endif
+
 }  // namespace
 
 PressureBuffers::PressureBuffers(RunOn run_on, std::uint32_t max_cells)
@@ -609,7 +636,17 @@ BuildPressureBuffers(const BufferSizes& sizes, RunOn run_on, RunMemory& run_memo
     return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
   }
 
-  // Step 2: the estimate of these limits, then the walk.
+  // Step 2: on the GPU, the stack of the pressure functions, before any piece is taken.
+#if defined(FLUIDITY_HAS_GPU)
+  if (run_on == RunOn::kGpu) {
+    const std::expected<void, PressureFailure> stack_reserved = ReserveGpuStack();
+    if (!stack_reserved.has_value()) {
+      return std::unexpected(stack_reserved.error());
+    }
+  }
+#endif
+
+  // Step 3: the estimate of these limits, then the walk.
   const std::vector<MemoryEstimateEntry> estimate = BuildPressureMemoryEstimate(sizes, run_on);
   return BuildPressureBuffersFromEstimate(sizes, run_on, run_memory, cpu_run_memory, estimate);
 }

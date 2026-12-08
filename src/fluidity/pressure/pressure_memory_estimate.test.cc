@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <string_view>
 #include <vector>
 
@@ -13,6 +14,7 @@
 #include "fluidity/base/stable_order.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_ladder_steps.h"
 
 namespace fluidity::pressure {
@@ -423,6 +425,18 @@ TEST(BuildPressureMemoryEstimate, LaterLimits_CountTheOnePieceEntriesOnly) {
       BuildPressureMemoryEstimate(plain, RunOn::kCpu).size()
   );
   EXPECT_EQ(ComputeBufferBytes(later, RunOn::kCpu), ComputeBufferBytes(plain, RunOn::kCpu));
+}
+
+TEST(BuildPressureStackEstimate, OnCpu_CountsNothing) {
+  const std::expected<MemoryEstimateEntry, PressureFailure> entry = BuildPressureStackEstimate(RunOn::kCpu);
+  ASSERT_TRUE(entry.has_value());
+  EXPECT_EQ(entry->name, "pressure: GPU stack of the pressure functions");
+  EXPECT_EQ(entry->counted_per, CountedPer::kGivenCount);
+  EXPECT_EQ(entry->where, MemoryWhere::kDriverStack);
+  EXPECT_EQ(entry->kept_for, KeptFor::kWholeRun);
+  EXPECT_EQ(entry->given_count, 0U);
+  EXPECT_EQ(entry->bytes_each, 0U);
+  EXPECT_EQ(ComputeMemoryBytes(std::vector<MemoryEstimateEntry>{*entry}, BuildTenBlockCounts()), 0U);
 }
 
 }  // namespace

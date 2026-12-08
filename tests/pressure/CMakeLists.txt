@@ -385,6 +385,18 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  pressure_stack_on_gpu_functional_test
+  SOURCES
+  pressure_stack_on_gpu.test.cc
+  LABEL
+  gpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+fluidity_add_test(
   pressure_solve_cases_functional_test
   SOURCES
   pressure_solve_cases.test.cc

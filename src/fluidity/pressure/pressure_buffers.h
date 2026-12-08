@@ -150,12 +150,17 @@ class PressureBuffers {
 // Units: bytes. Each estimate entry stands for `copies` buffers of count x bytes_each bytes, so the bytes taken from
 //   each block equal ComputeRunMemoryBytes(estimate, counts, where): the build checks it and fails with kInternalFault
 //   when they differ.
+// On the GPU the builder first reserves the per-thread stack that the pressure GPU functions need
+// (BuildPressureStackEstimate), outside the run's memory, so a GPU too full for it fails before any piece is taken.
 // Requires: run_on == run_memory.run_on() and cpu_run_memory.run_on() == RunOn::kCpu (assert in debug builds).
-// Fails: kRunOnCallFailed  CheckCanRunOn(run_on) failed; nothing is taken
+// Fails: kRunOnCallFailed  CheckCanRunOn(run_on) failed, or a query or the setting of the GPU stack failed; nothing is
+//                          taken
 //        kBadInput         max_cells is not a multiple of 64, max_face_pieces is not max_cells / 64 * 240,
 //                          max_corners is not max_cells / 64 * 125, or size_level_count is not 1..grid::kMaxSizeLevels;
 //                          nothing is taken
-//        kOutOfMemory      a piece does not fit; magnitude = the bytes asked for that piece
+//        kOutOfMemory      the GPU could not provide the stack, nothing is taken, magnitude = the stack bytes of every
+//                          thread the GPU can run at once; or a piece does not fit, magnitude = the bytes asked for
+//                          that piece
 //        kInternalFault    a buffer error no input causes, or the pieces taken differ from the estimate
 //        On failure nothing is returned. The blocks may have handed out pieces, which stay counted in
 //        handed_out_bytes(); the caller discards the blocks.
