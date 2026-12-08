@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <type_traits>
 
 namespace fluidity::pressure {
@@ -26,6 +27,14 @@ TEST(GeometryTypes, ElementTypes_AreCopiedByBytes) {
   EXPECT_TRUE(std::is_trivially_copyable_v<CellGeometry>);
   EXPECT_TRUE(std::is_trivially_copyable_v<FacePieceGeometry>);
   EXPECT_TRUE(std::is_trivially_copyable_v<GeometrySnapshotOnProcessor>);
+}
+
+TEST(CellGeometry, CurvatureFlag_SitsInThePaddingAfterTheContent) {
+  // Five doubles (40 bytes), the content (1 byte at 40), the flag (1 byte at 41), 6 bytes of padding: 48 bytes.
+  EXPECT_EQ(sizeof(CellGeometry), std::size_t{48});
+  EXPECT_EQ(offsetof(CellGeometry, content), std::size_t{40});
+  EXPECT_EQ(offsetof(CellGeometry, has_surface_curvature), std::size_t{41});
+  EXPECT_FALSE(CellGeometry{}.has_surface_curvature);
 }
 
 }  // namespace

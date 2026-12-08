@@ -3,9 +3,8 @@
 //
 // Purpose: let pressure/pressure_equations_cpu.cc run the three operations on the GPU without including a CUDA header.
 //
-// Task 48b brings the curvature at the crossing of a liquid-to-air connection to the GPU: the connection step that
-// these launches run is the shared one (it now reads the air cell's curvature and the piece's liquid share); 48b
-// checks it.
+// The curvature at the crossing of a liquid-to-air connection runs on the GPU through the shared connection step that
+// these launches call (it reads the air cell's curvature and the two cells' distances); Task 48b checks it on a GPU.
 //
 // Idea: the CPU half has checked the call, copied what lives on the CPU (the pocket pressures, G of each free solid,
 //   the joins of the free solids) to GPU arrays, and chosen the order of the launches. The material boundaries are GPU

@@ -417,6 +417,7 @@ std::vector<std::uint64_t> ToFieldWords(const CellGeometry& value) {
       ToWord(value.open_volume),
       ToWord(value.surface_curvature),
       ToWord(value.content),
+      ToWord(value.has_surface_curvature),
   };
 }
 

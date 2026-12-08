@@ -100,8 +100,8 @@ RunOnCallStatus ApplyCellEighthsOnGpu(const LiquidSurfaceCall& call, LiquidSurfa
 // ApplyClipFacePiecesOnGpu, with face_piece_centres not null.
 RunOnCallStatus ApplyFacePieceCentresOnGpu(const LiquidSurfaceCall& call, LiquidSurfaceGpuState* state);
 
-// Task 48b brings the curvature at the crossing of a liquid-to-air connection to the GPU: the per-item steps that this
-// pass and the distance and equation passes call are shared, so they carry it already; 48b checks it on the GPU.
+// The curvature at the crossing of a liquid-to-air connection runs on the GPU through the per-item steps that this
+// pass and the distance and equation passes call, which are shared; Task 48b checks it on a GPU.
 //
 // Runs pass 5 over every cell place of call.blocks, writing surface_curvature of call.cells for the surface cells and
 // the air cells with curvature points,

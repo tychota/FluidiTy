@@ -166,9 +166,11 @@ struct PressureEquations {
 //   other end is not a solid cell, is a connection (ComputeConnectionAt): between two equation cells the face density
 //   is the two halves in series (half widths, or low_share at a material boundary, whose pressure_jump is - sigma x
 //   curvature), at an air end the liquid cell's alone, and the reference pressure is p_air + sigma_with_air x
-//   kappa_x, kappa_x the curvature at the crossing of the connection, (1 - liquid_share) x the liquid cell's curvature
-//   + liquid_share x the air cell's, with liquid_share that of the face piece (an air cell curvature of 0, "none", or
-//   no air cell at the grid's edge, gives the liquid cell's curvature), p_air being, in this order, the tracked gas
+//   kappa_x, kappa_x the curvature at the crossing of the connection, (1 - s) x the liquid cell's curvature
+//   + s x the air cell's, with s the share of the line between the two centres that lies in liquid before it is raised
+//   (ComputeUnraisedLiquidShare of the two centre distances, not the piece's raised liquid_share; an air cell without
+//   curvature, has_surface_curvature false, or no air cell at the grid's edge, gives the liquid cell's curvature),
+//   p_air being, in this order, the tracked gas
 //   pressure of the air cell when it holds tracked gas, else the pressure of its air pocket, else 0 (atmosphere, also
 //   beyond the grid's edge). The liquid cell's own pocket is never read. Pass kPassBalances visits the face places in
 //   ascending order and adds every face piece to the cells at its ends: flow_imbalance_before_pressure = - sum of s

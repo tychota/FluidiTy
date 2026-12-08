@@ -589,24 +589,29 @@ FindRecordOfCell(const CurvatureCall& curvature, std::uint32_t cell_place) noexc
 // The curvature item of one cell place: whether it is a surface cell, and its curvature and step limit.
 struct CurvatureItemResult {
   bool is_surface_cell = false;
-  // True when the cell takes a curvature: a surface cell, or an air cell with curvature points whose gradient has a
-  // direction. False for every other cell, which keeps surface_curvature 0.
+  // True when the cell takes a curvature: a surface cell, or an air cell with curvature points whose gradient is at
+  // least kMinAirGradientLength long. False for every other cell, which keeps surface_curvature 0.
   bool has_curvature = false;
   double surface_curvature = 0;  // 1/m. Meaningful when error is kNone and has_curvature.
   double step_limit = math::kPositiveInfinity;  // s. +infinity for a cell that is not a surface cell.
-  // kNone; kNotFinite or kSurfaceDirectionUnclear (ComputeSurfaceCurvature; for a surface cell only); kInternalFault (a
-  // surface cell without a record of curvature points: no input reaches it, since the all-liquids field made with a
-  // surface tension holds a record for every liquid cell that touches air or the grid edge, which includes every
-  // surface cell).
+  // kNone; kNotFinite (ComputeSurfaceCurvature, for a surface cell or an air cell); kSurfaceDirectionUnclear (the same,
+  // for a surface cell only: an air cell with no direction, or with a gradient shorter than kMinAirGradientLength,
+  // has no curvature and no error); kInternalFault (a surface cell without a record of curvature points: no input
+  // reaches it, since the all-liquids field made with a surface tension holds a record for every liquid cell that
+  // touches air or the grid edge, which includes every surface cell; or a cell place of a block the grid does not
+  // have).
   PressureError error = PressureError::kNone;
 };
 
 // Step 6 for an air cell (`kAir` in call.cells): the curvature of the surface at the cell's centre, from its record of
 // curvature points, which the all-liquids field made with a surface tension holds for every air cell that touches
 // liquid. The step limit is not taken here: it is over the surface cells only. An air cell with no record, or whose
-// gradient has no direction (an air layer of one cell between two liquids has none at its middle), has no curvature:
-// the result has has_curvature false and the cell keeps 0, which the pressure equations read as "none" (the liquid
-// cell's curvature stands in). Requires: as ComputeCurvatureAt, for an air cell.
+// curvature points do not lie in a clean distance field, has no curvature: the result has has_curvature false and the
+// cell keeps surface_curvature 0 and has_surface_curvature false, which the pressure equations read as "none" (the
+// liquid cell's curvature stands in). The distance field around the points is not clean when the gradient of the
+// distance field, from the 6 face points, is shorter than kMinAirGradientLength: a layer of air one cell thick between
+// two liquids has none at its middle, and where the points straddle two surfaces the length is far below 1 and the
+// curvature belongs to neither. Requires: as ComputeCurvatureAt, for an air cell.
 FLUIDITY_CPU_AND_GPU inline CurvatureItemResult ComputeAirCellCurvatureAt(
     const LiquidSurfaceCall& call,
     const CurvatureCall& curvature,
@@ -623,6 +628,12 @@ FLUIDITY_CPU_AND_GPU inline CurvatureItemResult ComputeAirCellCurvatureAt(
     return result;
   }
   const double cell_width = grid::ComputeCellWidth(call.tables.frame, grid::ToSizeLevel(call.tables, block));
+  // A NaN length is not below the bound, so ComputeSurfaceCurvature reports it as kNotFinite.
+  const bool is_distance_field_unclean =
+      ComputeCurvaturePointGradientLength(record->distance, cell_width) < kMinAirGradientLength;
+  if (is_distance_field_unclean) {
+    return result;
+  }
   double surface_curvature = 0;
   const PressureError error = ComputeSurfaceCurvature(
       call.centre_distance_to_surface[cell_place],
@@ -630,9 +641,6 @@ FLUIDITY_CPU_AND_GPU inline CurvatureItemResult ComputeAirCellCurvatureAt(
       cell_width,
       &surface_curvature
   );
-  if (error == PressureError::kSurfaceDirectionUnclear) {
-    return result;
-  }
   result.error = error;
   if (error == PressureError::kNone) {
     result.has_curvature = true;
@@ -748,6 +756,7 @@ FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyCurvatureAt(
   }
   if (result.has_curvature) {
     call.cells[cell_place].surface_curvature = result.surface_curvature;
+    call.cells[cell_place].has_surface_curvature = true;
   }
   if (result.is_surface_cell) {
     step_limit = result.step_limit;

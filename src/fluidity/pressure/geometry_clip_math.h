@@ -243,16 +243,31 @@ ComputeFaceAreas(const double distance_to_surface[4], const double distance_to_s
 }
 
 // Gives the part of the line between two cell centres that lies in liquid, from the two centre distances to the
-// liquid surface: distance_liquid / (distance_liquid - distance_other), where the line crosses the surface. The share
-// is raised to at least kMinLiquidShare (was_raised then), and it is 1 when the other centre is not farther out than
-// the liquid one: the line does not leave the liquid.
+// liquid surface, before it is raised: distance_liquid / (distance_liquid - distance_other), where the line crosses the
+// surface. It is the weight of the curvatures at the crossing of the connection; ComputeLiquidShare raises it for the
+// pressure distance. No unit, from 0 to 1: 1 when the other centre is not farther out than the liquid one (the line
+// does not leave the liquid) and when a distance is NaN, 0 for a liquid centre at or above the surface.
+// distance_liquid: m, at the centre of the liquid cell, normally negative. distance_other: m, at the other centre.
+// Example: -0.0125 m and 0.0375 m give 0.0125 / 0.05 = 0.25; -0.001 m and 0.1 m give 0.0099 (ComputeLiquidShare
+//   gives 0.05).
+FLUIDITY_CPU_AND_GPU inline double ComputeUnraisedLiquidShare(double distance_liquid, double distance_other) {
+  if (!(distance_other > distance_liquid)) {
+    return 1.0;
+  }
+  const double share = distance_liquid / (distance_liquid - distance_other);
+  if (share >= 1.0) {
+    return 1.0;
+  }
+  return share < 0.0 ? 0.0 : share;
+}
+
+// Gives the part of the line between two cell centres that lies in liquid, from the two centre distances to the
+// liquid surface: ComputeUnraisedLiquidShare, raised to at least kMinLiquidShare (was_raised then), for the pressure
+// distance.
 // distance_liquid: m, at the centre of the liquid cell, normally negative. distance_other: m, at the other centre.
 // Both are finite distances, the caller checks (a NaN distance gives 1, not raised).
 FLUIDITY_CPU_AND_GPU inline LiquidShare ComputeLiquidShare(double distance_liquid, double distance_other) {
-  if (!(distance_other > distance_liquid)) {
-    return {.share = 1.0, .was_raised = false};
-  }
-  const double share = distance_liquid / (distance_liquid - distance_other);
+  const double share = ComputeUnraisedLiquidShare(distance_liquid, distance_other);
   if (share >= 1.0) {
     return {.share = 1.0, .was_raised = false};
   }

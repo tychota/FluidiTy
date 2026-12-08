@@ -13,8 +13,9 @@
 //   plane. Surface tension also limits the step: a capillary wave of wavelength 2 w would otherwise grow without
 //   bound.
 //
-// Owns:    DistancesAtCurvaturePoints, kMinSurfaceGradient, kCurvaturePointCount, ToCurvaturePointOffset,
-//          ComputeSurfaceCurvature, ComputeSurfaceTensionStepLimit
+// Owns:    DistancesAtCurvaturePoints, kMinSurfaceGradient, kMinAirGradientLength, kCurvaturePointCount,
+//          ToCurvaturePointOffset, ComputeCurvaturePointGradientLength, ComputeSurfaceCurvature,
+//          ComputeSurfaceTensionStepLimit
 // Uses:    CellPlaceIndex, CellCoord (grid/grid_ids.h), PressureError (pressure/pressure_error.h), math::Sqrt,
 //          math::IsFinite (base/scalar_math.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h)
 // Used by: FindLiquidSurface, which stores the curvature of each surface cell, and the step limit check
@@ -37,6 +38,17 @@ inline constexpr int kCurvaturePointCount = 18;
 
 // No unit. A gradient shorter than this has no direction: ComputeSurfaceCurvature gives kSurfaceDirectionUnclear.
 inline constexpr double kMinSurfaceGradient = 1e-8;
+
+// No unit. An air cell takes a curvature only when the gradient of its distance field, from its 6 face points, is at
+// least this long. The gradient of a distance field has length 1, and the curvature points' own error on a curved
+// surface is small (on a sphere of 8 widths radius the length is at least 0.993). The curvature points of an air cell
+// reach one cell farther from the surface than those of a liquid cell, so near a second surface they span the kink of
+// the field, where the length falls: for two drops of 8 widths radius it is 0.08 at the worst air cell when the drops
+// are 1 width apart, 0.37 at 1.5 widths, 0.5 at 2 and 0.75 at 2.5, and the curvature there is not the curvature of
+// either surface
+// (-22,800 1/m where 2 / R is 250 1/m). 0.9 keeps every cell of a clean field with room to spare and drops those
+// cells.
+inline constexpr double kMinAirGradientLength = 0.9;
 
 // The distances around one surface cell. The CUDA compiler does not index a std::array, so the 18 values are a plain
 // C array.
@@ -77,6 +89,34 @@ FLUIDITY_CPU_AND_GPU constexpr grid::CellCoord ToCurvaturePointOffset(int point)
   }
   return {.x = 0, .y = 0, .z = 0};
 }
+
+// Computes the length of the gradient of the distance field at a cell, in no unit: g = (d(+a) - d(-a)) / (2 w) on each
+// axis a from the 6 face points, as ComputeSurfaceCurvature takes it, and |g|.
+// Requires: distance holds the 18 values at the curvature points in the order of ToCurvaturePointOffset (m);
+//   cell_width > 0 (m).
+// Returns: |g|, NaN when a face point is NaN.
+// Example: the distances x - 0.5 m of a plane normal to x, at 8 widths of 0.05 m: 1.
+// NOLINTBEGIN(modernize-avoid-c-arrays)
+FLUIDITY_CPU_AND_GPU inline double
+ComputeCurvaturePointGradientLength(const double distance[kCurvaturePointCount], double cell_width) {
+  assert(cell_width > 0);
+  double gradient[3] = {0, 0, 0};
+  for (int point = 0; point < kCurvaturePointCount; ++point) {
+    const grid::CellCoord offset = ToCurvaturePointOffset(point);
+    const int step[3] = {offset.x, offset.y, offset.z};
+    const int nonzero_count = (step[0] != 0 ? 1 : 0) + (step[1] != 0 ? 1 : 0) + (step[2] != 0 ? 1 : 0);
+    if (nonzero_count != 1) {
+      continue;
+    }
+    for (int axis = 0; axis < 3; ++axis) {
+      if (step[axis] != 0) {
+        gradient[axis] += step[axis] * distance[point] / (2 * cell_width);
+      }
+    }
+  }
+  return math::Sqrt(gradient[0] * gradient[0] + gradient[1] * gradient[1] + gradient[2] * gradient[2]);
+}
+// NOLINTEND(modernize-avoid-c-arrays)
 
 // The curvature of the liquid surface at a cell, in 1/m, by centred differences at the cell's own width.
 // Computes gradient g = (d(+a) - d(-a)) / (2 w) on each axis a, second derivatives H_aa = (d(+a) + d(-a) - 2 c) / w^2

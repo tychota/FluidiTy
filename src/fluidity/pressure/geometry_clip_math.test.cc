@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <numbers>
 #include <vector>
 
@@ -142,6 +143,32 @@ TEST(ComputeLiquidShare, OtherSideAlsoNegative_IsCappedAtOne) {
   const LiquidShare farther_in = ComputeLiquidShare(-0.1, -0.3);
   EXPECT_EQ(farther_in.share, 1.0);
   EXPECT_FALSE(farther_in.was_raised);
+}
+
+TEST(ComputeUnraisedLiquidShare, NearZero_IsNotRaised) {
+  // 0.001 / (0.001 + 0.1) = 0.0099: ComputeLiquidShare raises it to 0.05, the unraised share keeps it.
+  const double unraised = ComputeUnraisedLiquidShare(-0.001, 0.1);
+  EXPECT_NEAR(unraised, 0.001 / 0.101, 1e-15);
+  EXPECT_LT(unraised, kMinLiquidShare);
+  const LiquidShare raised = ComputeLiquidShare(-0.001, 0.1);
+  EXPECT_EQ(raised.share, kMinLiquidShare);
+  EXPECT_TRUE(raised.was_raised);
+}
+
+TEST(ComputeUnraisedLiquidShare, ThroughTheSurface_IsTheCrossingFraction) {
+  EXPECT_NEAR(ComputeUnraisedLiquidShare(-0.03, 0.07), 0.3, 1e-15);
+  EXPECT_NEAR(ComputeUnraisedLiquidShare(-0.0125, 0.0375), 0.25, 1e-15);
+}
+
+TEST(ComputeUnraisedLiquidShare, OtherCentreNotFartherOut_OrNotFinite_IsOne) {
+  EXPECT_EQ(ComputeUnraisedLiquidShare(-0.3, -0.1), 1.0);
+  EXPECT_EQ(ComputeUnraisedLiquidShare(-0.1, -0.3), 1.0);
+  EXPECT_EQ(ComputeUnraisedLiquidShare(-0.1, std::numeric_limits<double>::quiet_NaN()), 1.0);
+}
+
+TEST(ComputeUnraisedLiquidShare, LiquidCentreAtOrAboveTheSurface_IsZero) {
+  EXPECT_EQ(ComputeUnraisedLiquidShare(0.0, 0.1), 0.0);
+  EXPECT_EQ(ComputeUnraisedLiquidShare(0.02, 0.1), 0.0);
 }
 
 constexpr double kCellWidth = 0.1;  // m

@@ -39,11 +39,18 @@ struct CellGeometry {
   double air_volume = 0;  // m3 of the cell that is outside liquid and outside every solid.
   double open_volume = 0;  // m3 of the cell that is outside every solid. Viscosity reads it.
   // 1/m, positive where liquid bulges out (a drop), at the cell's centre: a surface cell's, and an air cell's that has
-  // curvature points with a direction. 0 for every other cell, which also means "none" in an air cell: its connections
-  // then take the liquid cell's curvature (the curvature at the crossing, pressure/pressure_equations_steps.h).
+  // curvature points and a clean distance field around them (has_surface_curvature). 0 for every other cell.
   double surface_curvature = 0;
   CellContent content = CellContent::kSolid;
+  // True when surface_curvature was computed for the cell: a surface cell, or an air cell with curvature points whose
+  // gradient length is at least kMinAirGradientLength. Then 0 is a curvature like any other (a flat surface). False
+  // for every other cell, whose surface_curvature is 0 and means "none": the connections of an air cell without a
+  // curvature take the liquid cell's (the curvature at the crossing, pressure/pressure_equations_steps.h).
+  bool has_surface_curvature = false;
 };
+// Five doubles, the content and the flag: the flag sits in the padding after the content, so adding it left the size
+// and the layout of the earlier fields as they were (the GPU half writes this record and the CPU reads it back).
+static_assert(sizeof(CellGeometry) == 48, "the CPU and the GPU read one layout");
 
 // What lies at the two ends of a face piece's pressure connection.
 enum class FacePieceEnds : std::uint8_t {

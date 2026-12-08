@@ -238,6 +238,7 @@ CellGeometry BuildCellGeometryWithPadding(unsigned char fill) {
   value.open_volume = 0.75;
   value.surface_curvature = 2.0;
   value.content = CellContent::kAir;
+  value.has_surface_curvature = true;
   return value;
 }
 
@@ -257,7 +258,7 @@ TEST(ToFieldWords, PaddingDiffers_FieldsEqual) {
   const CellGeometry full_padding = BuildCellGeometryWithPadding(0xFF);
   ASSERT_NE(ToBytes(zero_padding), ToBytes(full_padding));
   EXPECT_EQ(ToFieldWords(zero_padding), ToFieldWords(full_padding));
-  EXPECT_EQ(ToFieldWords(zero_padding).size(), 6U);
+  EXPECT_EQ(ToFieldWords(zero_padding).size(), 7U);
 
   const FacePieceGeometry zero_piece = BuildFacePieceGeometryWithPadding(0x00);
   const FacePieceGeometry full_piece = BuildFacePieceGeometryWithPadding(0xFF);
@@ -274,6 +275,9 @@ TEST(ToFieldWords, OneFieldDiffers_WordsDiffer) {
   second.surface_curvature = -0.0;
   first.surface_curvature = 0.0;
   EXPECT_NE(ToFieldWords(first), ToFieldWords(second)) << "a double is compared to the bit, so -0 differs from 0";
+  second = first;
+  second.has_surface_curvature = !first.has_surface_curvature;
+  EXPECT_NE(ToFieldWords(first), ToFieldWords(second));
 }
 
 TEST(ToFieldWords, EquationTypes_GiveTheirWordCount) {

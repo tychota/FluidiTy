@@ -8,11 +8,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <memory>
 #include <span>
 #include <utility>
@@ -137,9 +139,9 @@ struct SolvedScene {
 };
 
 // Runs FindAirPockets, BuildPressureEquations and SolvePressure on `scene`, with caller arrays that start at
-// kPressureSentinel and kVelocitySentinel. Null when a builder or a stage but the solve failed; a failed solve is
-// left in `result`.
-std::unique_ptr<SolvedScene> SolveScene(std::unique_ptr<EquationScene> scene) {
+// kPressureSentinel and kVelocitySentinel, solving with `settings`. Null when a builder or a stage but the solve
+// failed; a failed solve is left in `result`.
+std::unique_ptr<SolvedScene> SolveSceneWith(std::unique_ptr<EquationScene> scene, const SolveSettings& settings) {
   if (scene == nullptr) {
     return nullptr;
   }
@@ -191,8 +193,13 @@ std::unique_ptr<SolvedScene> SolveScene(std::unique_ptr<EquationScene> scene) {
   }
   solved->equations = *equations;
   solved->outputs = {.pressure = &solved->pressure.values, .velocity_after_pressure = &solved->velocity_after.values};
-  solved->result = SolvePressure(solved->equations, kDefaultSettings, nullptr, solved->outputs, *built.held.buffers);
+  solved->result = SolvePressure(solved->equations, settings, nullptr, solved->outputs, *built.held.buffers);
   return solved;
+}
+
+// SolveSceneWith the default settings.
+std::unique_ptr<SolvedScene> SolveScene(std::unique_ptr<EquationScene> scene) {
+  return SolveSceneWith(std::move(scene), kDefaultSettings);
 }
 
 // Writes `velocity` m/s on every face place of the axis `axis` of the scene's grid.
@@ -493,18 +500,31 @@ double ComputeDistanceToNoSolid(Vec3 /*position*/, const void* /*context*/) {
   return 1.0;
 }
 
-// The solve of a drop of `radius_in_cells` cell widths in air, with surface tension and no gravity, in a cube of cells
-// that leaves 2 cells of air on each side of the drop. Null when a builder or a stage but the solve failed.
-std::unique_ptr<SolvedScene> SolveDrop(std::int32_t radius_in_cells) {
-  const std::int32_t cell_count = (2 * radius_in_cells) + 4;
-  const double half_extent = 0.5 * cell_count * kDropCellWidth;
-  const DropShape drop = {
-      .centre = {.x = half_extent, .y = half_extent, .z = half_extent},
-      .radius = radius_in_cells * kDropCellWidth,
-  };
+// The two drops of TwoDropShapes: a sphere each, and the distance is the smaller of the two distances.
+struct TwoDropShapes {
+  DropShape first;
+  DropShape second;
+};
+
+double ComputeDistanceToTwoDropSurfaces(Vec3 position, const void* context) {
+  const TwoDropShapes& drops = *static_cast<const TwoDropShapes*>(context);
+  return std::min(
+      ComputeDistanceToDropSurface(position, &drops.first),
+      ComputeDistanceToDropSurface(position, &drops.second)
+  );
+}
+
+// The solve, with `settings`, of the scene of a distance field `distance_to_surface` over a box of `cell_counts` cells
+// of kDropCellWidth, with surface tension and no gravity. Null when a builder or a stage but the solve failed.
+std::unique_ptr<SolvedScene> SolveDropsWith(
+    SurfaceDistanceFunction distance_to_surface,
+    const void* surface_context,
+    const grid::CellCoord& cell_counts,
+    const SolveSettings& settings
+) {
   const SceneSpec spec = {
-      .distance_to_surface = ComputeDistanceToDropSurface,
-      .surface_context = &drop,
+      .distance_to_surface = distance_to_surface,
+      .surface_context = surface_context,
       .surface_tension_max = kDropSurfaceTension,
       .distance_to_solid = ComputeDistanceToNoSolid,
       .solid_normal_velocity = nullptr,
@@ -517,7 +537,7 @@ std::unique_ptr<SolvedScene> SolveDrop(std::int32_t radius_in_cells) {
           RunOn::kCpu,
           {.x = 0.0, .y = 0.0, .z = 0.0},
           kDropCellWidth,
-          {.x = cell_count, .y = cell_count, .z = cell_count}
+          {.x = cell_counts.x, .y = cell_counts.y, .z = cell_counts.z}
       ),
       spec
   );
@@ -525,7 +545,57 @@ std::unique_ptr<SolvedScene> SolveDrop(std::int32_t radius_in_cells) {
     return nullptr;
   }
   scene->arrays.surface_tension_with_air = kDropSurfaceTension;
-  return SolveScene(std::move(scene));
+  return SolveSceneWith(std::move(scene), settings);
+}
+
+// The solve of a drop of `radius_in_cells` cell widths in air, with surface tension and no gravity, in a cube of cells
+// that leaves 2 cells of air on each side of the drop, with `settings`. Null when a builder or a stage but the solve
+// failed.
+std::unique_ptr<SolvedScene> SolveDropWith(std::int32_t radius_in_cells, const SolveSettings& settings) {
+  const std::int32_t cell_count = (2 * radius_in_cells) + 4;
+  const double half_extent = 0.5 * cell_count * kDropCellWidth;
+  const DropShape drop = {
+      .centre = {.x = half_extent, .y = half_extent, .z = half_extent},
+      .radius = radius_in_cells * kDropCellWidth,
+  };
+  return SolveDropsWith(
+      ComputeDistanceToDropSurface,
+      &drop,
+      {.x = cell_count, .y = cell_count, .z = cell_count},
+      settings
+  );
+}
+
+// SolveDropWith the default settings.
+std::unique_ptr<SolvedScene> SolveDrop(std::int32_t radius_in_cells) {
+  return SolveDropWith(radius_in_cells, kDefaultSettings);
+}
+
+// Two drops of the same radius side by side on x.
+struct TwoDropCase {
+  std::int32_t radius_in_cells = 0;  // Cell widths.
+  std::int32_t separation_in_cells = 0;  // Cell widths between the two surfaces, on x.
+};
+
+// The solve of two drops of `drop_case.radius_in_cells` cell widths whose surfaces are
+// `drop_case.separation_in_cells` cell widths apart on x, in a box of 40 cells on x (a multiple of 4) and 2 R + 4 on y
+// and z. The first drop's surface is 2 cells from the low x edge. Null when a builder or a stage but the solve failed.
+std::unique_ptr<SolvedScene> SolveTwoDrops(const TwoDropCase& drop_case) {
+  const std::int32_t cell_count_yz = (2 * drop_case.radius_in_cells) + 4;
+  const double centre_yz = 0.5 * cell_count_yz * kDropCellWidth;
+  const double radius = drop_case.radius_in_cells * kDropCellWidth;
+  const double first_centre_x = (2 * kDropCellWidth) + radius;
+  const double second_centre_x = first_centre_x + (2 * radius) + (drop_case.separation_in_cells * kDropCellWidth);
+  const TwoDropShapes drops = {
+      .first = {.centre = {.x = first_centre_x, .y = centre_yz, .z = centre_yz}, .radius = radius},
+      .second = {.centre = {.x = second_centre_x, .y = centre_yz, .z = centre_yz}, .radius = radius},
+  };
+  return SolveDropsWith(
+      ComputeDistanceToTwoDropSurfaces,
+      &drops,
+      {.x = 40, .y = cell_count_yz, .z = cell_count_yz},
+      kDefaultSettings
+  );
 }
 
 // The largest relative difference between the curvature at the crossing of a liquid-to-air connection, the one its
@@ -573,23 +643,29 @@ TEST(PressureScenesOnePiece, StaticDrop_SixteenWidthsRadius_CrossingCurvatureIsT
 }
 
 // The velocity after pressure of a drop at rest is a parasitic current of the discrete surface: it must stay near zero,
-// at most the design row's bound of the capillary speed sqrt(sigma / (rho R)) m/s (2 % at R = 8 w, 0.5 % at R = 16 w).
-// The design also says it shrinks with w. With the curvature at the crossing the currents are 1.9e-5 m/s at both sizes
-// (0.02 % and 0.03 % of the capillary speed), where the first-order curvature gave 5.7e-4 and 1.3e-4 m/s, so they no
-// longer fall as the drop gets more cells and only the bound is checked.
-TEST(PressureScenesOnePiece, StaticDrop_VelocityAfter_IsNearZero) {
-  const std::unique_ptr<SolvedScene> eight_width_drop = SolveDrop(8);
-  ASSERT_NE(eight_width_drop, nullptr);
-  ASSERT_TRUE(eight_width_drop->result.has_value()) << static_cast<int>(eight_width_drop->result.error().error);
-  const std::unique_ptr<SolvedScene> sixteen_width_drop = SolveDrop(16);
-  ASSERT_NE(sixteen_width_drop, nullptr);
-  ASSERT_TRUE(sixteen_width_drop->result.has_value()) << static_cast<int>(sixteen_width_drop->result.error().error);
-  const double eight_width_speed = ComputeLargestConnectionSpeed(*eight_width_drop);
-  const double sixteen_width_speed = ComputeLargestConnectionSpeed(*sixteen_width_drop);
-  const double eight_width_limit = 0.02 * std::sqrt(kDropSurfaceTension / (kDropDensity * 8.0 * kDropCellWidth));
-  const double sixteen_width_limit = 0.005 * std::sqrt(kDropSurfaceTension / (kDropDensity * 16.0 * kDropCellWidth));
-  EXPECT_LE(eight_width_speed, eight_width_limit);
-  EXPECT_LE(sixteen_width_speed, sixteen_width_limit);
+// at most the design row's bound of the capillary speed sqrt(sigma / (rho R)) m/s (2 % at R = 8 w, 0.5 % at R = 16 w),
+// and shrink as the drop gets more cells. Measured: 1.9e-5 m/s at 8 w (0.020 % of the capillary speed) and 3.0e-6 m/s
+// at 16 w (0.0044 %), the same with jump_error_fraction 1e-6 as with the default 1e-3, so the solver's stopping rule is
+// not the floor. The crossing that weighs the curvatures by the raised share left a current of 1.9e-5 m/s at both
+// sizes, and curvature points cut at 2 widths one of 6.7e-4 m/s at 16 w.
+TEST(PressureScenesOnePiece, StaticDrop_VelocityAfter_IsNearZero_ShrinksWithCellCount) {
+  SolveSettings tight_settings;
+  tight_settings.jump_error_fraction = 1e-6;
+  for (const SolveSettings& settings : {kDefaultSettings, tight_settings}) {
+    const std::unique_ptr<SolvedScene> eight_width_drop = SolveDropWith(8, settings);
+    ASSERT_NE(eight_width_drop, nullptr);
+    ASSERT_TRUE(eight_width_drop->result.has_value()) << static_cast<int>(eight_width_drop->result.error().error);
+    const std::unique_ptr<SolvedScene> sixteen_width_drop = SolveDropWith(16, settings);
+    ASSERT_NE(sixteen_width_drop, nullptr);
+    ASSERT_TRUE(sixteen_width_drop->result.has_value()) << static_cast<int>(sixteen_width_drop->result.error().error);
+    const double eight_width_speed = ComputeLargestConnectionSpeed(*eight_width_drop);
+    const double sixteen_width_speed = ComputeLargestConnectionSpeed(*sixteen_width_drop);
+    const double eight_width_limit = 0.02 * std::sqrt(kDropSurfaceTension / (kDropDensity * 8.0 * kDropCellWidth));
+    const double sixteen_width_limit = 0.005 * std::sqrt(kDropSurfaceTension / (kDropDensity * 16.0 * kDropCellWidth));
+    EXPECT_LE(eight_width_speed, eight_width_limit) << settings.jump_error_fraction;
+    EXPECT_LE(sixteen_width_speed, sixteen_width_limit) << settings.jump_error_fraction;
+    EXPECT_LT(sixteen_width_speed, eight_width_speed) << settings.jump_error_fraction;
+  }
 }
 
 // The design row: the inside pressure is 2 sigma / R within 2 % at R = 8 w and 0.5 % at R = 16 w.
@@ -613,6 +689,54 @@ TEST(PressureScenesOnePiece, StaticDrop_EightWidthsRadius_InsidePressureIsTwoSig
 
 TEST(PressureScenesOnePiece, StaticDrop_SixteenWidthsRadius_InsidePressureIsTwoSigmaOverRadius) {
   CheckDropInsidePressure({.radius_in_cells = 16, .relative_tolerance = 0.005});
+}
+
+// The crossing curvature of the drop falls at second order: the worst relative error against 2 / R at 8, 16 and 32 cell
+// widths radius, the 32 w drop in a box of 68 x 68 x 68 cells. The curvature points are capped as the particle search
+// caps them (3 widths), and the crossing is weighted by the share before it is raised, so the error is the curvature
+// points' own, which falls by 4 when the radius doubles; the raised share gave a first order floor (0.109 % at 32 w).
+TEST(PressureScenesOnePiece, StaticDrop_CrossingCurvatureError_FallsAtSecondOrder) {
+  std::array<double, 3> worst_errors{};
+  const std::array<std::int32_t, 3> radii_in_cells = {8, 16, 32};
+  for (std::size_t index = 0; index < radii_in_cells.size(); ++index) {
+    const std::unique_ptr<SolvedScene> solved = SolveDrop(radii_in_cells[index]);
+    ASSERT_NE(solved, nullptr);
+    ASSERT_TRUE(solved->result.has_value()) << static_cast<int>(solved->result.error().error);
+    std::size_t air_end_count = 0;
+    worst_errors[index] =
+        ComputeLargestCrossingCurvatureError(*solved, radii_in_cells[index] * kDropCellWidth, air_end_count);
+    EXPECT_GT(air_end_count, std::size_t{0});
+  }
+  EXPECT_LE(worst_errors[1], worst_errors[0] / 2.5) << "16 w against 8 w";
+  EXPECT_LE(worst_errors[2], worst_errors[1] / 3.0) << "32 w against 16 w";
+}
+
+// Two drops of R = 8 w with their surfaces 1 w apart: an air cell between them has curvature points that straddle both
+// surfaces (the gradient of its distance field is 0.08 long at the worst one), and without the check of the gradient
+// its curvature was -22,800 1/m and the reference pressure there -767 Pa, where 2 sigma / R = 18.2 Pa is right. Every
+// reference pressure stays within the error of the curvature at the liquid centre that the crossing replaced, 12.1 % at
+// R = 8 w, and none is negative.
+TEST(PressureScenesOnePiece, TwoDropsOneWidthApart_ReferencePressuresStayNearTwoSigmaOverRadius) {
+  constexpr double kOldCentreCurvatureError = 0.121;  // Relative, the worst of one drop of R = 8 w before the crossing.
+  const std::unique_ptr<SolvedScene> solved = SolveTwoDrops({.radius_in_cells = 8, .separation_in_cells = 1});
+  ASSERT_NE(solved, nullptr);
+  ASSERT_TRUE(solved->result.has_value()) << static_cast<int>(solved->result.error().error);
+  const PressureArrays& arrays = ToPressureArrays(*solved->scene->held.buffers);
+  double smallest_reference_pressure = std::numeric_limits<double>::infinity();
+  std::size_t air_end_count = 0;
+  for (std::uint32_t index = 0; index < solved->equations.connection_count; ++index) {
+    const CellConnection& connection = arrays.connections.data()[index];
+    const FacePieceGeometry& piece = solved->scene->geometry.face_pieces->data()[connection.face_piece_index.value];
+    if (piece.ends == FacePieceEnds::kLiquidToAir) {
+      ++air_end_count;
+      smallest_reference_pressure = std::min(smallest_reference_pressure, connection.reference_pressure);
+    }
+  }
+  EXPECT_GT(air_end_count, std::size_t{0});
+  EXPECT_GT(smallest_reference_pressure, 0.0);
+  std::size_t checked_count = 0;
+  EXPECT_LE(ComputeLargestCrossingCurvatureError(*solved, 8 * kDropCellWidth, checked_count), kOldCentreCurvatureError);
+  EXPECT_EQ(checked_count, air_end_count);
 }
 
 // ---- The caller's arrays ----

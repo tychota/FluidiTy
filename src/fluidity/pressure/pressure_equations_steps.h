@@ -33,7 +33,8 @@
 // Owns:    kPassEquations, kPassConnections, EquationArrays, EquationCall, ComputeHasEquation, CellEquationResult,
 //          ComputeCellEquationAt, DensityResult, ComputeDensityOfCell, FindMaterialBoundaryAt, AirPressureResult,
 //          ComputeAirPressure, ConnectionResult, EquationEndResult, ComputeEquationOfEnd, PieceEnds, ComputePieceEnds,
-//          PieceCheck, CheckPieceValues, ComputeCurvatureAtCrossing, ComputeCurvatureOfAirEnd, ApplyAirEndTerms,
+//          PieceCheck, CheckPieceValues, AirEndCurvature, ComputeCurvatureAtCrossing, ReadAirEndCurvature,
+//          ComputeCurvatureOfAirEnd, ApplyAirEndTerms,
 //          ApplyBetweenCellTerms, ComputeConnectionAt, ComputeEquationFailureKey, ComputeConnectionFailureKey,
 //          ToEquationItemFailure, ToConnectionItemFailure, kPassBalances, kPassBalanceSums, kPassFreeSolids,
 //          kPassPushes, FreeSolidPushSum, ApplyFacePieceToBalances, ComputeFreeSolidPushSums, ReadSixEntry,
@@ -54,6 +55,7 @@
 //          ComputeCellWidth, ToSizeLevel, FindCellLow, FindCellHigh (grid/grid_tables.h), FindFacePieces
 //          (grid/touching_cells.h), the id types (grid/grid_ids.h), ComputeFaceDensity, ComputeConnectionCoefficients
 //          (pressure/cell_equation_math.h), CellGeometry, FacePieceGeometry, CellContent (pressure/geometry_types.h),
+//          ComputeUnraisedLiquidShare (pressure/geometry_clip_math.h),
 //          CellEquation, CellConnection, MaterialBoundary, FreeSolidPush, kNoEquation
 //          (pressure/pressure_equation_types.h), GuidedInverseMass (pressure/free_solid_guide_math.h), Vec3
 //          (base/vec3.h), PressureError, PressureFailure (pressure/pressure_error.h), ToPressureFailureKey,
@@ -77,6 +79,7 @@
 #include "fluidity/grid/touching_cells.h"
 #include "fluidity/pressure/cell_equation_math.h"
 #include "fluidity/pressure/free_solid_guide_math.h"
+#include "fluidity/pressure/geometry_clip_math.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/label_propagation.h"
 #include "fluidity/pressure/pressure_equation_types.h"
@@ -475,43 +478,68 @@ FLUIDITY_CPU_AND_GPU inline PieceCheck CheckPieceValues(const EquationCall& call
   return {};
 }
 
+// The curvature of the cell at an air end of a connection, when it has one.
+struct AirEndCurvature {
+  // True when the air cell holds a curvature (CellGeometry::has_surface_curvature). False for an air cell with no
+  // curvature points or no clean distance field around them, and at the grid edge, which has no cell.
+  bool has_curvature = false;
+  double surface_curvature = 0;  // 1/m. Meaningful when has_curvature.
+};
+
 // The curvature of the surface at the crossing of a connection between a liquid cell and an air end, in 1/m:
-// (1 - liquid_share) x liquid_cell_curvature + liquid_share x air_cell_curvature, the two centre curvatures weighted by
-// where the crossing lies on the line between the centres (liquid_share of the connection's face piece, from the liquid
-// centre). An air cell curvature of 0 is "none" (a cell with no curvature points, or none with a direction, holds 0,
-// and so does the air beyond the grid edge, which has no cell), and then the crossing takes the liquid cell's
-// curvature.
-// Example: 2 1/m in the liquid, 4 1/m in the air and a share of 0.25 give 0.75 x 2 + 0.25 x 4 = 2.5 1/m; an air
-// curvature of 0 gives 2 1/m.
+// (1 - liquid_share) x liquid_cell_curvature + liquid_share x air_end.surface_curvature, the two centre curvatures
+// weighted by where the crossing lies on the line between the centres (liquid_share from the liquid centre). An air end
+// with no curvature (a cell without curvature points or with no clean distance field, or the grid edge) takes the
+// liquid cell's curvature. An air curvature of exactly 0 is a curvature like any other (a flat surface there) and is
+// interpolated.
+// Example: 2 1/m in the liquid, 4 1/m in the air and a share of 0.25 give 0.75 x 2 + 0.25 x 4 = 2.5 1/m; an air end
+// with no curvature gives 2 1/m; an air curvature of 0 gives 0.75 x 2 = 1.5 1/m.
 // Units: both curvatures 1/m, liquid_share no unit, in 0 to 1; the result 1/m.
 FLUIDITY_CPU_AND_GPU constexpr double
-ComputeCurvatureAtCrossing(double liquid_cell_curvature, double air_cell_curvature, double liquid_share) noexcept {
-  if (air_cell_curvature == 0.0) {
+ComputeCurvatureAtCrossing(double liquid_cell_curvature, const AirEndCurvature& air_end, double liquid_share) noexcept {
+  if (!air_end.has_curvature) {
     return liquid_cell_curvature;
   }
-  return ((1.0 - liquid_share) * liquid_cell_curvature) + (liquid_share * air_cell_curvature);
+  return ((1.0 - liquid_share) * liquid_cell_curvature) + (liquid_share * air_end.surface_curvature);
+}
+
+// Reads the curvature of the air end `air_cell` (kNoIndex at the grid's edge, which has none).
+FLUIDITY_CPU_AND_GPU inline AirEndCurvature
+ReadAirEndCurvature(const EquationCall& call, std::uint32_t air_cell) noexcept {
+  if (air_cell == grid::kNoIndex) {
+    return {};
+  }
+  return {
+      .has_curvature = call.cells[air_cell].has_surface_curvature,
+      .surface_curvature = call.cells[air_cell].surface_curvature,
+  };
 }
 
 // The curvature of the surface at the crossing of the connection between the equation cell `liquid_cell` and the air
 // end `air_cell` (kNoIndex at the grid's edge, which has no curvature), in 1/m: ComputeCurvatureAtCrossing of the two
-// cells' surface_curvature and the piece's liquid_share. Reads the cells' values as they are: ApplyAirEndTerms checks
-// that they are finite, and the count of surface tension terms asks again for a connection already built.
+// cells' curvatures, weighted by the share of the line between the centres that lies in liquid before it is raised
+// (ComputeUnraisedLiquidShare of the two cells' distance_to_surface), not by the piece's liquid_share, which is raised
+// to kMinLiquidShare for the pressure distance only; the raised share would put the crossing off its place by up to
+// 0.05 of the distance, a first order error. Reads the cells' values as they are: ApplyAirEndTerms checks that they are
+// finite, and the count of surface tension terms asks again for a connection already built.
 // clang-tidy: the liquid cell and the air end are two cell places, in that order.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
-FLUIDITY_CPU_AND_GPU inline double ComputeCurvatureOfAirEnd(
-    const EquationCall& call,
-    std::uint32_t liquid_cell,
-    std::uint32_t air_cell,
-    double liquid_share
-) noexcept {
+FLUIDITY_CPU_AND_GPU inline double
+ComputeCurvatureOfAirEnd(const EquationCall& call, std::uint32_t liquid_cell, std::uint32_t air_cell) noexcept {
   // NOLINTEND(bugprone-easily-swappable-parameters)
-  const double air_cell_curvature = air_cell == grid::kNoIndex ? 0.0 : call.cells[air_cell].surface_curvature;
-  return ComputeCurvatureAtCrossing(call.cells[liquid_cell].surface_curvature, air_cell_curvature, liquid_share);
+  const AirEndCurvature air_end = ReadAirEndCurvature(call, air_cell);
+  if (!air_end.has_curvature) {
+    return call.cells[liquid_cell].surface_curvature;
+  }
+  const double unraised_liquid_share =
+      ComputeUnraisedLiquidShare(call.cells[liquid_cell].distance_to_surface, call.cells[air_cell].distance_to_surface);
+  return ComputeCurvatureAtCrossing(call.cells[liquid_cell].surface_curvature, air_end, unraised_liquid_share);
 }
 
 // Fills the face density and the reference pressure of a connection between an equation cell and an air end: the
 // liquid cell's density alone, no jump, and ComputeAirPressure plus sigma_with_air x the curvature at the crossing
-// (ComputeCurvatureOfAirEnd) for a piece of liquid share `liquid_share`.
+// (ComputeCurvatureOfAirEnd) for the piece. `liquid_share`, the piece's raised liquid share, is only checked: the
+// crossing is weighted by the unraised share of the two cells' distances.
 // Fails: the failures of ComputeDensityOfCell and ComputeAirPressure; kBadInput (magnitude liquid_share) when the share
 // is not in 0 to 1; kNotFinite (magnitude the value) when the liquid cell's or the air cell's curvature is not finite.
 // clang-tidy: the liquid cell and the air end are two cell places, in that order.
@@ -540,12 +568,11 @@ FLUIDITY_CPU_AND_GPU inline PieceCheck ApplyAirEndTerms(
   if (!math::IsFinite(liquid_cell_curvature)) {
     return {.error = PressureError::kNotFinite, .magnitude = liquid_cell_curvature};
   }
-  const double air_cell_curvature = air_cell == grid::kNoIndex ? 0.0 : call.cells[air_cell].surface_curvature;
-  if (!math::IsFinite(air_cell_curvature)) {
-    return {.error = PressureError::kNotFinite, .magnitude = air_cell_curvature};
+  const AirEndCurvature air_end = ReadAirEndCurvature(call, air_cell);
+  if (!math::IsFinite(air_end.surface_curvature)) {
+    return {.error = PressureError::kNotFinite, .magnitude = air_end.surface_curvature};
   }
-  const double curvature_at_crossing =
-      ComputeCurvatureAtCrossing(liquid_cell_curvature, air_cell_curvature, liquid_share);
+  const double curvature_at_crossing = ComputeCurvatureOfAirEnd(call, liquid_cell, air_cell);
   connection->face_density = liquid_density.density;
   connection->reference_pressure = air_pressure.pressure + (call.surface_tension_with_air * curvature_at_crossing);
   return {};
@@ -1171,7 +1198,7 @@ ComputeConnectionCountOfBlockAt(const std::uint32_t* flags, std::uint32_t block)
 // Says whether `connection` carries a surface tension term: a pressure_jump other than 0, or, at an air end (an end
 // with no equation), a surface tension with air times the curvature at the crossing that is not 0. The second term is
 // part of reference_pressure, so it is recomputed here from the same two factors ApplyAirEndTerms multiplies
-// (ComputeCurvatureOfAirEnd, with the liquid share of the connection's face piece). A flat surface has curvature 0 and
+// (ComputeCurvatureOfAirEnd). A flat surface has curvature 0 and
 // no term, however large the surface tension is. `cell_equations` are the equations of the call, by equation index.
 FLUIDITY_CPU_AND_GPU inline bool ComputeHasSurfaceTensionTerm(
     const EquationCall& call,
@@ -1193,8 +1220,7 @@ FLUIDITY_CPU_AND_GPU inline bool ComputeHasSurfaceTensionTerm(
   const std::uint32_t cell_low = grid::FindCellLow(call.tables, face).value;
   const std::uint32_t cell_high = grid::FindCellHigh(call.tables, face).value;
   const std::uint32_t air_cell = has_low_equation ? cell_high : cell_low;
-  const double curvature_at_crossing =
-      ComputeCurvatureOfAirEnd(call, liquid_cell, air_cell, call.face_pieces[face.value].liquid_share);
+  const double curvature_at_crossing = ComputeCurvatureOfAirEnd(call, liquid_cell, air_cell);
   const double surface_tension_term = call.surface_tension_with_air * curvature_at_crossing;
   return surface_tension_term != 0.0;
 }

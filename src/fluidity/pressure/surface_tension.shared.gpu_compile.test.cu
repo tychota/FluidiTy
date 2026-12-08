@@ -19,7 +19,8 @@ ComputeWithEverySharedSurfaceTensionFunction(const DistancesAtCurvaturePoints* r
   double surface_curvature = 0;
   const PressureError error = ComputeSurfaceCurvature(0.0, records[0].distance, 1.0, &surface_curvature);
   output[0] = surface_curvature + static_cast<double>(error) + ComputeSurfaceTensionStepLimit(0, 1000, 1.0, 0.0728)
-      + static_cast<double>(ToCurvaturePointOffset(0).x);
+      + static_cast<double>(ToCurvaturePointOffset(0).x)
+      + ComputeCurvaturePointGradientLength(records[0].distance, 1.0);
 }
 
 TEST(ComputeWithEverySharedSurfaceTensionFunction, BuiltForTheGpu_HasAnAddress) {

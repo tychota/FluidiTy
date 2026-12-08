@@ -185,21 +185,26 @@ enum class SphereCellKind : std::uint8_t {
 // surface (a point at 1 w is outside), so that is up to 14 % above 2 / R = 250 1/m (13.3 % in this scene), which stays
 // a lower bound; an air centre lies up to 1 w outside (a point at 1 w is inside), so it is below 2 / R; for any other
 // cell, 0. Returns the kind of the cell.
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each EXPECT_ macro expands to a branch, and this function checks four things of a cell.
 SphereCellKind
 CheckCurvatureOfCell(const grid::GridTables& tables, const GeometrySnapshot& snapshot, std::uint32_t place) {
   const grid::CellPlaceIndex cell = {.value = place};
   const double surface_curvature = snapshot.cells->data()[place].surface_curvature;
+  const bool has_surface_curvature = snapshot.cells->data()[place].has_surface_curvature;
   const Vec3 centre = grid::ComputeCellCenter(tables, cell);
   const bool is_surface_cell = ComputeIsSurfaceCellOfSphere(centre);
   const bool is_air_beside_liquid = ComputeIsAirCellBesideLiquidOfSphere(centre);
   if (!is_surface_cell && !is_air_beside_liquid) {
     EXPECT_EQ(surface_curvature, 0.0) << "other cell at place " << place;
+    EXPECT_FALSE(has_surface_curvature) << "other cell at place " << place;
     return SphereCellKind::kOther;
   }
   const double centre_distance = ComputeDistanceToSphere(centre, nullptr);
   const double expected_curvature = 2.0 / (kSphereRadius + centre_distance);
   EXPECT_NEAR(surface_curvature, expected_curvature, kCurvatureTolerance * expected_curvature)
       << "cell beside the surface at place " << place;
+  EXPECT_TRUE(has_surface_curvature) << "cell beside the surface at place " << place;
   if (is_surface_cell) {
     EXPECT_GT(surface_curvature, (1.0 - kCurvatureTolerance) * 2.0 / kSphereRadius) << "place " << place;
     return SphereCellKind::kSurfaceCell;
@@ -207,6 +212,7 @@ CheckCurvatureOfCell(const grid::GridTables& tables, const GeometrySnapshot& sna
   EXPECT_LT(surface_curvature, (1.0 + kCurvatureTolerance) * 2.0 / kSphereRadius) << "place " << place;
   return SphereCellKind::kAirBesideLiquid;
 }
+// NOLINTEND(readability-function-cognitive-complexity)
 
 // How many cells of each kind of the sphere grid a run has.
 struct SphereCellCounts {
@@ -250,8 +256,11 @@ double ComputeDistanceOutsideAirLayerOfOneCell(Vec3 position, const void* /*cont
   return std::min(position.z - (9.0 * kCellWidth), (10.0 * kCellWidth) - position.z);
 }
 
-// Checks every active cell of the run of the air layer: an air cell holds 0 exactly, a liquid cell next to it is on a
-// flat surface and holds 0 within 1e-6 1/m. Returns how many air cells it saw.
+// Checks every active cell of the run of the air layer: an air cell holds 0 exactly and has no curvature
+// (has_surface_curvature false), a liquid cell next to it is on a flat surface and holds 0 within 1e-6 1/m. Returns how
+// many air cells it saw.
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each EXPECT_ macro expands to a branch, and this function checks each cell of a loop.
 std::size_t CheckCurvatureOfAirLayerCells(const SurfaceRun& run) {
   const grid::GridTables tables = run.test_grid.grid.tables(RunOn::kCpu);
   const std::uint32_t cell_place_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
@@ -264,12 +273,14 @@ std::size_t CheckCurvatureOfAirLayerCells(const SurfaceRun& run) {
     if (cell.content == CellContent::kAir) {
       ++air_cell_count;
       EXPECT_EQ(cell.surface_curvature, 0.0) << "place " << place;
+      EXPECT_FALSE(cell.has_surface_curvature) << "place " << place;
     } else {
       EXPECT_NEAR(cell.surface_curvature, 0.0, 1e-6) << "place " << place;
     }
   }
   return air_cell_count;
 }
+// NOLINTEND(readability-function-cognitive-complexity)
 
 TEST(FindLiquidSurface, AirCellWithNoSurfaceDirection_HoldsZeroAndTheStepSucceeds) {
   // At the middle of an air layer of one cell the two planes are equally near, so the centred difference along z is 0
