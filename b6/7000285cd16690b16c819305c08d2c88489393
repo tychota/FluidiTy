@@ -1,0 +1,39 @@
+src/fluidity/pressure/coupled_solve_pieces.test.cc
+  s_692660330c23af::t_9c5970fc9988e9 31,1302-1408
+src/fluidity/pressure/flow_imbalance.h
+  s_692660330c23af::t_0e7c51d0730c64 18-21
+src/fluidity/pressure/pressure_equations.h
+  s_692660330c23af::t_3be4a2d1e6d1a0 214-217
+src/fluidity/pressure/pressure_equations.material_faces.test.cc
+  s_692660330c23af::t_e87da85c9be09b 19,225-307
+src/fluidity/pressure/pressure_equations_cpu.cc
+  s_692660330c23af::t_55436e5bbf9dbf 368-369,564-566
+src/fluidity/pressure/pressure_ladder.material_faces.test.cc
+  s_692660330c23af::t_1ee0e78ee1a815 177-180,344-392
+src/fluidity/pressure/pressure_ladder_cpu.cc
+  s_692660330c23af::t_9ae885c27a4fab 318-320,951-953
+src/fluidity/pressure/pressure_ladder_steps.h
+  s_692660330c23af::t_6ab76dd79da14d 204-205
+src/fluidity/pressure/pressure_solve.h
+  s_692660330c23af::t_8f74e1d1fac7ff 85-86
+src/fluidity/pressure/pressure_solve_cpu.cc
+  s_692660330c23af::t_44306aa86ba231 590,593
+src/fluidity/pressure/pressure_solve_internal.h
+  s_692660330c23af::t_89795bb9258a12 156-158,161-164
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b67000285cd16690b16c819305c08d2c88489393",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
