@@ -1,0 +1,25 @@
+src/fluidity/pressure/pressure_ladder_gpu.h
+  s_692660330c23af::t_044d1b02c81782 42-43
+src/fluidity/pressure/pressure_memory_estimate.h
+  s_692660330c23af::t_69dc4ce93c83d7 77-83
+src/fluidity/pressure/pressure_solve.h
+  s_692660330c23af::t_96bcc8c05026f3 136-149
+src/fluidity/pressure/pressure_solve_loop.h
+  s_692660330c23af::t_2d3980f107e7d9 186-187
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "98f48018628a159b49aa6ec39e08b3d0f51b07b2",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
