@@ -802,6 +802,74 @@ TEST(ComputeLiquidCoveredSolid, FloorOnGridPlaneUnderSurfaceAcrossIt_CoversOnlyT
   EXPECT_NEAR(covered.centre_offset.z, 0.0, 1e-15);
 }
 
+// A solid plane through the cell's diagonal on grid corners keeps its surface, whichever side is open and whichever way
+// it runs: the planes x = y and x + y = 1, and the ramp z = x, each with either side open, cover the same area
+// sqrt(2) * kCellWidth^2 m2 (0.01414 m2) with the centre at the cell's centre. `plane_sum_of_corner_bits` is the signed
+// sum of corner bits whose zero is the plane: x - y, x + y - 1 or z - x.
+TEST(ComputeLiquidCoveredSolid, DiagonalPlanesOnGridCorners_CoverTheSameAreaOnEitherSide) {
+  const std::array<double, 8> distance_to_surface = {-1, -1, -1, -1, -1, -1, -1, -1};
+  const double expected_area = std::numbers::sqrt2 * kCellWidth * kCellWidth;
+  for (int plane = 0; plane < 4; ++plane) {
+    for (const double open_side : {1.0, -1.0}) {
+      std::array<double, 8> distance_to_solid{};
+      for (int corner = 0; corner < 8; ++corner) {
+        const int x_bit = ToBit(corner, 0);
+        const int y_bit = ToBit(corner, 1);
+        const int z_bit = ToBit(corner, 2);
+        const std::array<int, 4> signed_sum_of_plane = {
+            x_bit - y_bit,
+            x_bit + y_bit - 1,
+            z_bit - x_bit,
+            z_bit + x_bit - 1,
+        };
+        const int signed_sum = signed_sum_of_plane[static_cast<std::size_t>(plane)];
+        distance_to_solid[static_cast<std::size_t>(corner)] = open_side * signed_sum * kCellWidth;
+      }
+      const CoveredPart covered =
+          ComputeLiquidCoveredSolid(distance_to_surface.data(), distance_to_solid.data(), kCellWidth);
+      EXPECT_NEAR(covered.area, expected_area, 1e-15) << "plane " << plane << " open side " << open_side;
+      EXPECT_NEAR(covered.centre_offset.x, 0.05, 1e-15) << "plane " << plane << " open side " << open_side;
+      EXPECT_NEAR(covered.centre_offset.y, 0.05, 1e-15) << "plane " << plane << " open side " << open_side;
+      EXPECT_NEAR(covered.centre_offset.z, 0.05, 1e-15) << "plane " << plane << " open side " << open_side;
+    }
+  }
+}
+
+// A floor on the grid plane z = 0 under liquid whose surface also lies on grid planes. The whole floor face is wet
+// (0.01 m2) when the cell has a corner below the surface: whether the surface distances of the floor's corners are
+// (0, 0, 0, -1 cell width) as at the foot of a liquid column's vertical edge, or all 0 as under a liquid box whose low
+// face is the floor. With no corner below the surface the face is dry. The expected area is the exact 0.01 m2, not
+// the mirror image of another cell.
+TEST(ComputeLiquidCoveredSolid, FloorOnGridPlaneUnderSurfaceOnGridPlanes_CoversTheWholeFace) {
+  const std::array<BoundaryPlane, 1> floor = {BoundaryPlane{.axis = 2, .side = 0}};
+  const std::array<double, 8> distance_to_solid = ComputeCellCornerDistances(floor, 1.0);
+  for (int low_corner_of_face = 0; low_corner_of_face < 4; ++low_corner_of_face) {
+    // Floor corners 0 except corner `low_corner_of_face`, which is below the surface; the top corners are as below.
+    std::array<double, 8> distance_to_surface = {};
+    for (int corner = 0; corner < 8; ++corner) {
+      distance_to_surface[static_cast<std::size_t>(corner)] = corner % 4 == low_corner_of_face ? -kCellWidth : 0.0;
+    }
+    const CoveredPart covered =
+        ComputeLiquidCoveredSolid(distance_to_surface.data(), distance_to_solid.data(), kCellWidth);
+    EXPECT_NEAR(covered.area, 0.01, 1e-15) << "corner " << low_corner_of_face;
+    EXPECT_NEAR(covered.centre_offset.x, 0.05, 1e-15) << "corner " << low_corner_of_face;
+    EXPECT_NEAR(covered.centre_offset.y, 0.05, 1e-15) << "corner " << low_corner_of_face;
+  }
+  const std::array<double, 8> floor_on_surface_liquid_above =
+      {0, 0, 0, 0, -kCellWidth, -kCellWidth, -kCellWidth, -kCellWidth};
+  const CoveredPart under_liquid_box =
+      ComputeLiquidCoveredSolid(floor_on_surface_liquid_above.data(), distance_to_solid.data(), kCellWidth);
+  EXPECT_NEAR(under_liquid_box.area, 0.01, 1e-15);
+  const std::array<double, 8> floor_on_surface_air_above = {0, 0, 0, 0, kCellWidth, kCellWidth, kCellWidth, kCellWidth};
+  const CoveredPart under_air =
+      ComputeLiquidCoveredSolid(floor_on_surface_air_above.data(), distance_to_solid.data(), kCellWidth);
+  EXPECT_EQ(under_air.area, 0.0);
+  const std::array<double, 8> every_corner_on_surface = {};
+  const CoveredPart on_surface =
+      ComputeLiquidCoveredSolid(every_corner_on_surface.data(), distance_to_solid.data(), kCellWidth);
+  EXPECT_EQ(on_surface.area, 0.0);
+}
+
 // ---- Mirror invariance ----
 
 constexpr int kMirrorCellCount = 6;  // Cells on each axis of the mirror scene.
@@ -828,7 +896,7 @@ double ComputeBoxDistance(const IntegerPosition& position, const IntegerBox& box
 
 // The scene on integer corner positions: the solid is the shell of the domain box and the shell of a solid box (no
 // thickness, so its distance is 0 on the shell), and the liquid fills a box that touches the domain's low x, low y and
-// high y sides, less an air box inside it that touches its high x side. All the planes are grid planes.
+// high y sides, less an air box inside it that touches its high x and low z sides. All the planes are grid planes.
 double ComputeMirrorSceneDistanceToSolid(const IntegerPosition& position) {
   const IntegerBox domain = {
       .low = {0, 0, 0},
@@ -961,7 +1029,7 @@ TEST(ComputeFaceAreas, SceneMirroredInEachAxis_GivesTheSameAreasToTheBit) {
 // The same for the solid surface that liquid touches: the cell at the mirrored place covers the same area, bit for bit,
 // and its centre is the mirror image of the other's, along the mirrored axes (within 1e-15 m, the rounding of
 // kCellWidth minus a coordinate).
-TEST(ComputeLiquidCoveredSolid, SceneMirroredInEachAxis_GivesTheSameAreaToTheBit) {
+TEST(ComputeLiquidCoveredSolid, SceneMirroredInEachAxis_GivesTheSameAreaWithMirroredCentre) {
   int covered_cell_count = 0;
   for (int mirrored_axes = 1; mirrored_axes < 8; ++mirrored_axes) {
     for (int cell = 0; cell < kMirrorCellCount * kMirrorCellCount * kMirrorCellCount; ++cell) {

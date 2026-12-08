@@ -4338,9 +4338,13 @@ mid-planes of the cell, and the volume of each piece goes to the cell eighth it 
 `filled_volume` within rounding. The same clipping gives the centre and area of the solid's surface that liquid
 touches inside the cell (`liquid_covered_solid_centre`, `liquid_covered_area`), and for a face piece the centre of its
 open part under liquid (`liquid_covered_open_centre`). A solid on grid planes would put some of that surface on interior
-diagonal planes of the cell, so a surface polygon whose points are all cell corners at solid distance 0 is dropped. In
-its place, each cell face whose four corners are all at solid distance 0 counts as solid surface, whole, when the cell
-has a corner at solid distance above 0; it is then cut by the liquid distance as any other surface. The viscosity solve
+diagonal planes of the cell, so a surface polygon whose points are all cell corners at solid distance 0 is dropped when
+each of its points lies on a cell face whose four corners are all at solid distance 0. In its place, each such cell face
+counts as solid surface, whole, when the cell has a corner at solid distance above 0. A plane through the cell's
+diagonal, such as x = y or a ramp on grid corners, has no such face and keeps its surface. A face is cut by the liquid
+distance triangle by triangle, as a face piece is: a triangle whose three liquid distances are all 0 is wet when any
+corner of the cell has a liquid distance below 0, and dry otherwise, so a floor under liquid whose surface lies on grid
+planes is wet whole. The viscosity solve
 reads these; the pressure does not.
 
 #figure(
@@ -4442,8 +4446,10 @@ the surface-tension steps need, and the step limit that goes with it, are in @se
   ("3b", [Cell eighths and liquid-covered centres], [Only with a viscous ingredient. Cut the liquid part of each
     tetrahedron by the three mid-planes of the cell, and give each piece's volume to its cell eighth. Take the centre
     and area of the solid's surface inside the tetrahedra where the liquid distance is below 0, leaving out a polygon
-    whose points are all cell corners at solid distance 0; add each cell face whose four corners are at solid distance
-    0, whole, when the cell has a corner above 0, cut by the liquid distance. Take also the centre of the open part of
+    whose points are all cell corners at solid distance 0 on cell faces whose four corners are all at solid
+    distance 0 (a plane through the diagonal keeps its surface); add each such cell face, whole, when the cell has a
+    corner above 0, cut by the liquid distance triangle by triangle (a triangle with three liquid distances 0 is wet
+    when any corner of the cell is below 0, else dry). Take also the centre of the open part of
     each face piece under liquid. The clipping formulas are those of steps 3 and 4.]),
   ("4", [Areas], [Cut each face piece into two triangles along the diagonal that the tetrahedra give it, from its
     own four corners. `open_area` is the part with solid distance above 0, `air_open_area` the part of it with liquid

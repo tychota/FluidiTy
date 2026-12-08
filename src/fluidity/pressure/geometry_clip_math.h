@@ -564,10 +564,9 @@ ComputeOpenPartOfTetrahedron(const CellTetrahedron& whole, CornerOpenness cell_o
 // below 0) or in air (`sign` 1: above 0). A tetrahedron `whole` of the cell whose four surface distances are all
 // exactly 0 is liquid whole when `cell_wetness` is kSomeCornerWet (any of the cell's eight corners has a surface
 // distance below 0), air whole when it is kOnlyAirAndSurfaceCorners (no corner below 0, some above 0), and neither when
-// every corner is 0. The surface distance of `whole`
-// is read from `whole`, because a piece cut from it carries cut points whose distances are not the corner values.
-// clang-tidy: `whole` and `open_piece` are two tetrahedra of different meaning; the swappable-parameters check flags
-// them. NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// every corner is 0. The surface distance of `whole` is read from `whole`, because a piece cut from it carries cut
+// points whose distances are not the corner values. clang-tidy: `whole` and `open_piece` are two tetrahedra of
+// different meaning; the swappable-parameters check flags them. NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline CellTetrahedra ComputeSurfaceSideOfPiece(
     const CellTetrahedron& whole,
     const CellTetrahedron& open_piece,
@@ -737,13 +736,20 @@ FLUIDITY_CPU_AND_GPU inline CellPolygon ComputeClippedCellPolygon(const CellPoly
   return clipped;
 }
 
+// Which corners of a cell lie on a cell face whose four corners all have solid distance 0.
+struct SolidFaceCorners {
+  bool is_on_solid_face[8];
+};
+
 // Gives the polygon where the solid distance (index 1) of `tetrahedron` is 0: a triangle when one point is open or one
 // is blocked, a quadrilateral when two are each, and no points when all four are on one side. A point is open when its
 // solid distance is above 0, as everywhere in this header. The polygon's points carry the surface distance too. A
-// polygon whose points are all cell corners with solid distance 0 is dropped (the polygon has no points): its corners
-// lie on solid planes, and whether it is a cell face or an interior diagonal plane depends on the diagonal of the cell.
-// ComputeLiquidCoveredSolid counts the cell faces on solid planes whole instead.
-FLUIDITY_CPU_AND_GPU inline CellPolygon ComputeSolidSurfacePolygon(const CellTetrahedron& tetrahedron) {
+// polygon whose points are all cell corners with solid distance 0 is dropped (the polygon has no points) when each of
+// its points lies on a cell face whose four corners all have solid distance 0 (`solid_face_corners`, per cell
+// corner): that polygon is made of cell-face pieces, which ComputeLiquidCoveredSolid counts whole instead. A polygon of
+// zero corners that lies on no such face (a plane through the cell's diagonal, a ramp on grid corners) is kept.
+FLUIDITY_CPU_AND_GPU inline CellPolygon
+ComputeSolidSurfacePolygon(const CellTetrahedron& tetrahedron, const SolidFaceCorners& solid_face_corners) {
   CellPoint open[4];
   CellPoint blocked[4];
   int open_count = 0;
@@ -756,11 +762,16 @@ FLUIDITY_CPU_AND_GPU inline CellPolygon ComputeSolidSurfacePolygon(const CellTet
     }
   }
   CellPolygon polygon{};
-  bool are_blocked_points_all_zero = true;
+  bool are_blocked_points_all_on_solid_faces = true;
   for (int blocked_number = 0; blocked_number < blocked_count; ++blocked_number) {
-    are_blocked_points_all_zero = are_blocked_points_all_zero && blocked[blocked_number].distance[1] == 0.0;
+    const CellPoint& blocked_point = blocked[blocked_number];
+    const int blocked_corner = static_cast<int>(blocked_point.position[0])
+        + 2 * static_cast<int>(blocked_point.position[1]) + 4 * static_cast<int>(blocked_point.position[2]);
+    const bool is_on_solid_face =
+        blocked_point.distance[1] == 0.0 && solid_face_corners.is_on_solid_face[blocked_corner];
+    are_blocked_points_all_on_solid_faces = are_blocked_points_all_on_solid_faces && is_on_solid_face;
   }
-  if (are_blocked_points_all_zero) {
+  if (are_blocked_points_all_on_solid_faces) {
     return polygon;
   }
   if (open_count == 1) {
@@ -959,27 +970,70 @@ FLUIDITY_CPU_AND_GPU inline bool ComputeIsFaceOnSolidPlane(const CellPolygon& fa
   return is_on_solid_plane;
 }
 
+// Adds to `sums` the wet part of `face`, a quadrilateral of the cell's corners in order round the square: each of the
+// triangles (point 0, 1, 2) and (point 0, 2, 3), which are the face piece's triangles {0,1,3} and {0,2,3}, is cut to
+// where the surface distance is below 0, except that a triangle whose three surface distances are all exactly 0 is wet
+// whole when `cell_wetness` is kSomeCornerWet (any corner of the whole cell has a surface distance below 0) and dry
+// otherwise.
+FLUIDITY_CPU_AND_GPU inline void
+ApplyWetPartOfFace(const CellPolygon& face, CornerWetness cell_wetness, CoveredSums& sums) {
+  for (int second_point = 1; second_point <= 2; ++second_point) {
+    CellPolygon triangle{};
+    triangle.point[0] = face.point[0];
+    triangle.point[1] = face.point[second_point];
+    triangle.point[2] = face.point[second_point + 1];
+    triangle.point_count = 3;
+    const bool are_surface_distances_all_zero = triangle.point[0].distance[0] == 0.0
+        && triangle.point[1].distance[0] == 0.0 && triangle.point[2].distance[0] == 0.0;
+    if (are_surface_distances_all_zero) {
+      if (cell_wetness == CornerWetness::kSomeCornerWet) {
+        ApplyCoveredPolygon(triangle, sums);
+      }
+    } else {
+      ApplyCoveredPolygon(ComputeClippedCellPolygon(triangle, 0, -1.0), sums);
+    }
+  }
+}
+
 }  // namespace clip_detail
 
 // Gives the solid surface that liquid touches in one cell, kept where the surface distance is below 0. It has two
 // kinds of part. First, the zero set of the solid distance inside the six tetrahedra of ToTetrahedronCorner: a
 // tetrahedron with all four solid distances on one side of 0 (open is above 0, as everywhere in this header) holds
-// none of it, and a polygon whose points are all cell corners with solid distance 0 is dropped, because it may be an
-// interior diagonal plane, not a cell face. Second, each cell face whose four corners all have solid distance 0, whole
+// none of it, and a polygon whose points are all cell corners with solid distance 0 is dropped only when each of its
+// points lies on a cell face whose four corners all have solid distance 0, because that polygon is made of cell-face
+// pieces; a plane through the cell's diagonal (x = y, a ramp z = x on grid corners) keeps its surface, whichever side
+// is open. Second, each cell face whose four corners all have solid distance 0, whole
 // (area cell_width^2, centre at the face's centre before the surface cut), when the cell has a corner with solid
 // distance above 0; a cell with all eight solid distances 0 counts no face. Both kinds are cut by the surface distance
-// below 0. Its area is the sum of the part areas and its centre is their area-weighted centroid. So for solid planes on
-// grid planes the surface does not depend on the diagonal; a solid face with open cells on both sides is counted by
-// both, once from each side.
-// distance_to_surface: m at the 8 corners, negative inside the liquid. distance_to_solid: m at the 8 corners, negative
-// inside a solid. Both in grid::FindCornerPlaces order. cell_width: m, the cell's edge.
+// below 0, each triangle of a face (corners 0, 1, 3 and 0, 2, 3 of the face piece) by itself: a triangle whose three
+// surface distances are all exactly 0 is liquid whole when any corner of the cell has surface distance below 0, and dry
+// otherwise, as in ComputeFaceAreas. Its area is the sum of the part areas and its centre is their area-weighted
+// centroid. So for solid and surface planes on grid planes the result does not depend on the diagonal; a solid face
+// with open cells on both sides is counted by both, once from each side. distance_to_surface: m at the 8 corners,
+// negative inside the liquid. distance_to_solid: m at the 8 corners, negative inside a solid. Both in
+// grid::FindCornerPlaces order. cell_width: m, the cell's edge.
 FLUIDITY_CPU_AND_GPU inline CoveredPart
 ComputeLiquidCoveredSolid(const double distance_to_surface[8], const double distance_to_solid[8], double cell_width) {
   clip_detail::CoveredSums sums = {};
+  clip_detail::SolidFaceCorners solid_face_corners = {};
+  for (int face_number = 0; face_number < 6; ++face_number) {
+    const clip_detail::CellPolygon face =
+        clip_detail::BuildCellFacePolygon(face_number % 3, face_number / 3, distance_to_surface, distance_to_solid);
+    if (clip_detail::ComputeIsFaceOnSolidPlane(face)) {
+      for (int point_number = 0; point_number < 4; ++point_number) {
+        const clip_detail::CellPoint& face_point = face.point[point_number];
+        const int face_corner = static_cast<int>(face_point.position[0]) + 2 * static_cast<int>(face_point.position[1])
+            + 4 * static_cast<int>(face_point.position[2]);
+        solid_face_corners.is_on_solid_face[face_corner] = true;
+      }
+    }
+  }
+  const clip_detail::CornerWetness cell_wetness = clip_detail::ComputeCornerWetness(distance_to_surface, 8);
   for (int tetrahedron_number = 0; tetrahedron_number < 6; ++tetrahedron_number) {
     const clip_detail::CellTetrahedron whole =
         clip_detail::BuildCellTetrahedron(tetrahedron_number, distance_to_surface, distance_to_solid);
-    const clip_detail::CellPolygon surface_polygon = clip_detail::ComputeSolidSurfacePolygon(whole);
+    const clip_detail::CellPolygon surface_polygon = clip_detail::ComputeSolidSurfacePolygon(whole, solid_face_corners);
     clip_detail::ApplyCoveredPolygon(clip_detail::ComputeClippedCellPolygon(surface_polygon, 0, -1.0), sums);
   }
   const bool cell_has_open_corner =
@@ -989,7 +1043,7 @@ ComputeLiquidCoveredSolid(const double distance_to_surface[8], const double dist
     const clip_detail::CellPolygon face =
         clip_detail::BuildCellFacePolygon(face_number % 3, face_number / 3, distance_to_surface, distance_to_solid);
     if (clip_detail::ComputeIsFaceOnSolidPlane(face)) {
-      clip_detail::ApplyCoveredPolygon(clip_detail::ComputeClippedCellPolygon(face, 0, -1.0), sums);
+      clip_detail::ApplyWetPartOfFace(face, cell_wetness, sums);
     }
   }
   CoveredPart covered{};
