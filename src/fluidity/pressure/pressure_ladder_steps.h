@@ -201,7 +201,8 @@ FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ToLadderTerminalSolveFailureKey(std
 // the rung below has lower_cell_count entries of ladder_coarse_cell_of_cell from first_member on, one per cell of the
 // rung below, and member_count entries of ladder_member_lists from first_member on: the cells of the rung below that
 // have a coarse cell, grouped by coarse cell in ascending coarse cell, each group in ascending cell. Rung 0 has its
-// cell_count and connection_count and no other field.
+// cell_count and connection_count and no other field; its connection_count counts the connections of the equations
+// only, not the pairs that only blocking-material faces make (their count is the build's material_pair_count).
 struct LadderRung {
   std::uint32_t first_cell = 0;
   std::uint32_t cell_count = 0;

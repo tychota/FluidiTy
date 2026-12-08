@@ -211,7 +211,10 @@ struct PressureEquations {
 // Checks, in this order: the pointers and scalar inputs; the inputs of the gas group (kBadInput); the range; the
 //   geometry's validity mark; the grid version and block count of every array and of the buffers, and the sizes of the
 //   buffers' arrays, and on a CPU grid the order and range of the material boundaries; the processor; the number of
-//   free solids and the size of their motion before pressure. All of them run before the first write. On a GPU grid
+//   free solids and the size of their motion before pressure. All of them run before the first write, except the value
+//   checks of each blocking-material face (area, mass, finite values, a solved end), which run in its pass after the
+//   balances are written (a failed build leaves the outputs unspecified). The face list's own checks (fit, range,
+//   order) run with the array sizes. On a GPU grid
 //   the order and range of the material boundaries are checked on the GPU as the first launch, after the processor
 //   check and before pass kPassEquations; the failure is the same kBadInput at the first failing entry.
 // Fails: kBadInput         a null grid, array or geometry pointer; a step duration that is not finite and above 0; a

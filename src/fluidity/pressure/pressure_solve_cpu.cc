@@ -587,9 +587,10 @@ std::expected<void, PressureFailure> ApplyFreeSolidOutflowRates(
   const PressureArrays& arrays = ToPressureArrays(buffers);
   const bool is_scratch = pressure == arrays.block_partials.data() || outflow_rate == arrays.block_partials.data();
   if (pressure == nullptr || outflow_rate == nullptr || pressure == outflow_rate || is_scratch
-      || equations.blocking_material_face_count > 0 || equations.sealed_gas_blob_count > 0) {
+      || equations.sealed_gas_blob_count > 0) {
     return BuildFailure(PressureError::kBadInput);
   }
+  // Blocking-material faces are accepted: the free solids' outflow term reads the pushes and the pressure only.
   if (const std::expected<void, PressureFailure> pushes_checked = CheckFreeSolidPushes(equations);
       !pushes_checked.has_value()) {
     return pushes_checked;

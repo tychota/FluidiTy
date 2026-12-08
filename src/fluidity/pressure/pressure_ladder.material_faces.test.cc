@@ -174,7 +174,10 @@ bool BuildTwoCells(std::uint32_t pair_sets, TwoCells& two) {
   }
   faces.push_back(BuildFace(lid));
   std::ranges::sort(faces, [](const BlockingMaterialFace& first, const BlockingMaterialFace& second) {
-    return first.face_piece_index.value < second.face_piece_index.value;
+    if (first.face_piece_index.value != second.face_piece_index.value) {
+      return first.face_piece_index.value < second.face_piece_index.value;
+    }
+    return first.material_set < second.material_set;
   });
   two.ladder.faces = std::move(faces);
   two.lid_cell = scene.EquationIndexOf(scene.PlaceOf({.x = 1, .y = 1, .z = 1}));
@@ -336,6 +339,55 @@ TEST(MaterialFacesInRungZero, FaceWeights_AreNotScaledByTheConnectionScale) {
   const std::vector<double> change = ladder.Apply(error);
   EXPECT_NEAR(change[two.lid_cell], 0.5, 1e-12);
   EXPECT_NEAR(change[two.other_cell], 0.5, 1e-12);
+}
+
+// A box of 4 x 4 x 4 cells of liquid with every piece closed, so that the equations hold no connection, and a
+// blocking-material face on every piece that touches liquid (a pair between two cells, or one solved end at the edge):
+// the material faces alone join the 64 cells into one blob above kMaxDirectSolveCells, whose cells rung 0 smooths.
+bool BuildClosedBoxOfFaces(LadderCase& ladder) {
+  ladder.scene = BuildBoxScene({.x = 4, .y = 4, .z = 4}, BoxBuffers::kBuild, kMaxFaces);
+  EXPECT_NE(ladder.scene, nullptr);
+  if (ladder.scene == nullptr) {
+    return false;
+  }
+  const BoxScene& scene = *ladder.scene;
+  scene.MakeAllLiquid();
+  const grid::GridTables tables = scene.tables();
+  for (std::uint32_t place = 0; place < scene.block_count * grid::kFacePlacesPerBlock; ++place) {
+    const grid::FacePieceKind kind = tables.face_piece_kinds[place];
+    if (kind == grid::FacePieceKind::kNotAPiece || kind == grid::FacePieceKind::kOutsidePiece) {
+      continue;
+    }
+    ladder.faces.push_back(BuildFace(grid::FacePlaceIndex{place}));
+  }
+  return ladder.Build();
+}
+
+TEST(MaterialFacesInRungZero, FaceWeightsInThePassOnABlobThatIsSmoothed_AreNotScaledByTheConnectionScale) {
+  // No connection exists, so a connection scale can change nothing but a material term that is multiplied by it, at
+  // the diagonals and the operator that rung 0's smoothing applies. The pass must give the same output with no scale
+  // and with a scale of 0.25 on every piece.
+  LadderCase ladder;
+  ASSERT_TRUE(BuildClosedBoxOfFaces(ladder));
+  ASSERT_EQ(ladder.equations.equation_count, 64U);
+  ASSERT_EQ(ladder.equations.connection_count, 0U);
+  ASSERT_GT(ladder.equations.blocking_material_face_count, 100U);
+  const std::vector<double> error = BuildRandomVector(64, Seed{51});
+  const std::vector<double> without_scale = ladder.Apply(error);
+
+  auto scale = BuildHeldFaceValues<double>(ladder.scene->test_grid.grid, 0.25);
+  ASSERT_TRUE(scale.has_value());
+  const auto rungs = BuildPressureLadder(ladder.equations, &scale->values, ladder.buffers());
+  ASSERT_TRUE(rungs.has_value());
+  const std::vector<double> with_scale = ladder.Apply(error);
+  double largest = 0.0;
+  for (const double value : without_scale) {
+    largest = std::max(largest, std::abs(value));
+  }
+  ASSERT_GT(largest, 0.0);
+  for (std::size_t equation = 0; equation < 64; ++equation) {
+    EXPECT_NEAR(with_scale[equation], without_scale[equation], kTolerance * largest) << "equation " << equation;
+  }
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

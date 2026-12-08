@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/pressure/cell_equation_math.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
@@ -219,6 +220,89 @@ TEST(MaterialFaces, MaterialFaceAtCoverageVelocity_SameFlowAsWithout) {
   const std::vector<double> flows_faster = ReadFlowImbalances(*scene->held.buffers, *faster_built);
   EXPECT_NEAR(flows_faster[low] - flows_without[low], -0.001, 1e-15);
   EXPECT_NEAR(flows_faster[high] - flows_without[high], 0.001, 1e-15);
+}
+
+// The one liquid cell (1,1,1) with every piece closed and one blocking-material face on `piece`, which joins it to a
+// solid cell: its own weight and flow imbalance before pressure after the build, and the face velocity after the
+// pressure that makes the cell's volume error 0.
+struct OneEndedFace {
+  double own_weight = 0;  // m3/(Pa s).
+  double flow_imbalance_before_pressure = 0;  // m3/s.
+  double velocity_after_pressure = 0;  // m/s along +axis.
+};
+
+struct OneEndedFaceSettings {
+  double velocity_before_pressure = 0;  // m/s along +axis.
+  double coverage_volume_rate = 0;  // m3/s along +axis.
+  grid::CellCoord low_cell{};
+  grid::CellCoord high_cell{};
+  bool is_low_end_solved = false;
+};
+
+OneEndedFace BuildOneEndedFace(const OneEndedFaceSettings& input) {
+  std::unique_ptr<BoxScene> scene = BuildBoxScene({.x = 4, .y = 4, .z = 4}, BoxBuffers::kBuild, kMaxFaces);
+  EXPECT_NE(scene, nullptr);
+  if (scene == nullptr) {
+    return {};
+  }
+  scene->MakeLiquid({.x = 1, .y = 1, .z = 1});
+  const grid::FacePlaceIndex piece = scene->FindFaceBetween(input.low_cell, input.high_cell);
+  EXPECT_NE(piece.value, grid::kNoIndex);
+  BlockingMaterialFace face = BuildFace(piece);
+  face.velocity_before_pressure = input.velocity_before_pressure;
+  face.coverage_volume_rate = input.coverage_volume_rate;
+  const std::vector<BlockingMaterialFace> faces = {face};
+  const auto built = BuildPressureEquations(BuildInputs(*scene, faces), *scene->held.buffers);
+  EXPECT_TRUE(built.has_value());
+  if (!built.has_value() || built->equation_count != 1) {
+    return {};
+  }
+  const CellEquation& cell_equation = ToPressureArrays(*scene->held.buffers).cell_equations.data()[0];
+  // The equation is own_weight p = flow_imbalance_before_pressure for the cell alone (a closed piece takes no other
+  // flow).
+  const double cell_pressure = cell_equation.flow_imbalance_before_pressure / cell_equation.own_weight;
+  const double velocity_per_pressure = 2e-4;  // (m/s)/Pa = dt A / m = 0.01 x 0.01 / 0.5.
+  return {
+      .own_weight = cell_equation.own_weight,
+      .flow_imbalance_before_pressure = cell_equation.flow_imbalance_before_pressure,
+      .velocity_after_pressure = ComputeMaterialVelocityAfterPressure(
+          input.velocity_before_pressure,
+          velocity_per_pressure,
+          input.is_low_end_solved ? cell_pressure : 0.0,
+          input.is_low_end_solved ? 0.0 : cell_pressure
+      ),
+  };
+}
+
+TEST(MaterialFaces, MaterialFaceOneSolvedEnd_FollowsOwnWeightToRightSide) {
+  // Lid above the cell: the solved end is the low end (s = +1). u = 0.2 m/s, coverage 0.0005 m3/s, A = 0.01 m2:
+  // A u - coverage = 0.002 - 0.0005 = 1.5e-3 m3/s leaves the cell upward, so flow_imbalance_before_pressure = -s x
+  // 1.5e-3 = -1.5e-3. The own weight is g = 2e-6. The equation g p = -1.5e-3 gives p = -750 Pa and the face velocity
+  // u + 2e-4 (p - 0) = 0.2 - 0.15 = 0.05 m/s = coverage / A: the face then carries exactly the coverage.
+  const OneEndedFace lid_face = BuildOneEndedFace({
+      .velocity_before_pressure = 0.2,
+      .coverage_volume_rate = 0.0005,
+      .low_cell = {.x = 1, .y = 1, .z = 1},
+      .high_cell = {.x = 1, .y = 1, .z = 2},
+      .is_low_end_solved = true,
+  });
+  EXPECT_NEAR(lid_face.own_weight, 2e-6, 1e-15);
+  EXPECT_NEAR(lid_face.flow_imbalance_before_pressure, -1.5e-3, 1e-15);
+  EXPECT_NEAR(lid_face.velocity_after_pressure, 0.05, 1e-12);
+
+  // Floor below the cell: the solved end is the high end (s = -1). u = 0.2 m/s, coverage 0: the flow imbalance is
+  // -s x 2e-3 = +2e-3 m3/s, p = 2e-3 / 2e-6 = +1000 Pa and the face velocity is u + 2e-4 (0 - 1000) = 0: the floor
+  // stops, as a sealed cell of incompressible liquid needs.
+  const OneEndedFace floor_face = BuildOneEndedFace({
+      .velocity_before_pressure = 0.2,
+      .coverage_volume_rate = 0.0,
+      .low_cell = {.x = 1, .y = 1, .z = 0},
+      .high_cell = {.x = 1, .y = 1, .z = 1},
+      .is_low_end_solved = false,
+  });
+  EXPECT_NEAR(floor_face.own_weight, 2e-6, 1e-15);
+  EXPECT_NEAR(floor_face.flow_imbalance_before_pressure, 2e-3, 1e-15);
+  EXPECT_NEAR(floor_face.velocity_after_pressure, 0.0, 1e-12);
 }
 
 TEST(MaterialFaces, MaterialFaceErrors_AreBadInput) {

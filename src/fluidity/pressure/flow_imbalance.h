@@ -15,9 +15,10 @@
 // unspecified values; it changes nothing else. Blocking-material faces are accepted (CPU equations only, until the GPU
 // half): ComputeFaceInertia, ComputePressurePush, ApplyPressure and ComputeFlowImbalance leave them out (the flow of
 // the liquid's velocity only; a material face's velocity before pressure is already in the build's flow imbalance), and
-// CheckFlowImbalance counts each face's flow after the pressure, recovered from `pressure`. Sealed gas blobs come with
-// the gas group: no build gives them yet. 0 on a face piece with no connection: its velocity is
-// given, not solved. The pieces run on the processor of the equations (the CPU, or the GPU in a build with GPU code,
+// CheckFlowImbalance counts each face's flow after the pressure, recovered from `pressure`, also when the equations
+// hold free solids (the free solids' outflow term reads the pushes and the pressure, not the faces). Sealed gas blobs
+// come with the gas group: no build gives them yet. 0 on a face piece with no connection: its velocity is given, not
+// solved. The pieces run on the processor of the equations (the CPU, or the GPU in a build with GPU code,
 // pressure/solve_pieces_gpu.h): every array must be on it, else kRunOnCallFailed. A check (CheckFlowImbalance)
 // overwrites solve vectors 2 to 6 of the buffers and block_partials, on either processor, so a solver restarts from the
 // pressure p after one. The means of the sealed blobs (ApplyZeroMeanToSealedBlobs, ApplyPressureOffset) overwrite no

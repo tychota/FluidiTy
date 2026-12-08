@@ -28,6 +28,7 @@
 #include "fluidity/pressure/pressure_equations_steps.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
+#include "fluidity/pressure/pressure_solve_internal.h"
 #include "fluidity/pressure/pressure_status_record.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
 #include "fluidity/pressure/testing/box_scenes.h"
@@ -1296,6 +1297,113 @@ TEST(MaterialFacesAccepted, CheckFlowImbalance_CountsTheFaceFlowFromThePressure)
       CheckFlowImbalance(cells.equations, pressure->values, velocity->values, settings, *cells.scene->held.buffers);
   ASSERT_FALSE(failed.has_value());
   EXPECT_EQ(failed.error().error, PressureError::kNotConverged);
+}
+
+// The two cells of the hand case with one free solid that pushes on the low cell, and, when `has_face`, the blocking-
+// material face between the cells.
+struct FaceAndFreeSolid {
+  std::unique_ptr<BoxScene> scene;
+  std::vector<BlockingMaterialFace> faces;
+  PressureEquations equations;
+  std::uint32_t low_place = 0;
+  std::uint32_t high_place = 0;
+};
+
+bool BuildFaceAndFreeSolid(bool has_face, FaceAndFreeSolid& built) {
+  built.scene = BuildBoxScene({.x = 4, .y = 4, .z = 4}, BoxBuffers::kBuild, 4);
+  EXPECT_NE(built.scene, nullptr);
+  if (built.scene == nullptr) {
+    return false;
+  }
+  BoxScene& scene = *built.scene;
+  scene.MakeLiquid({.x = 1, .y = 1, .z = 1});
+  scene.MakeLiquid({.x = 2, .y = 1, .z = 1});
+  built.low_place = scene.PlaceOf({.x = 1, .y = 1, .z = 1});
+  built.high_place = scene.PlaceOf({.x = 2, .y = 1, .z = 1});
+  const grid::FacePlaceIndex piece = scene.FindFaceBetween({.x = 1, .y = 1, .z = 1}, {.x = 2, .y = 1, .z = 1});
+  EXPECT_NE(piece.value, grid::kNoIndex);
+  if (has_face) {
+    built.faces.push_back({
+        .face_piece_index = piece,
+        .material_set = 0,
+        .blocked_area = 0.01,
+        .face_mass = 0.5,
+        .velocity_before_pressure = 0.2,
+        .coverage_volume_rate = 0.0,
+    });
+  }
+  const FreeSolidInertia solid = {
+      .mass = 2.0,
+      .inertia_at_start = {.xx = 0.5, .xy = 0, .xz = 0, .yx = 0, .yy = 0.5, .yz = 0, .zx = 0, .zy = 0, .zz = 0.5},
+  };
+  const FreeSolidPush push = {
+      .solid_index = 0,
+      .equation_index = scene.EquationIndexOf(built.low_place),
+      .force_per_pressure = {.x = 0.01, .y = 0.0, .z = 0.02},
+      .torque_per_pressure = {.x = 0.0, .y = 0.001, .z = 0.0},
+  };
+  scene.arrays.free_solids = {solid};
+  scene.arrays.free_solid_pushes = {push};
+  EquationInputs inputs = scene.inputs();
+  inputs.geometry.step_duration = 0.01;
+  inputs.blocking_material_faces = std::span<const BlockingMaterialFace>(built.faces);
+  const auto equations = BuildPressureEquations(inputs, *scene.held.buffers);
+  EXPECT_TRUE(equations.has_value());
+  if (!equations.has_value()) {
+    return false;
+  }
+  built.equations = *equations;
+  return true;
+}
+
+TEST(MaterialFacesAccepted, FreeSolidOutflowRates_AreTheSameWhetherOrNotTheFaceIsThere) {
+  // The free-solid term reads the pushes and the pressure only, so a material face changes nothing in it: the outflow
+  // rate of the equations with the face is the one of the equations without it, and is not 0 for a pressure in the
+  // pushed cell.
+  FaceAndFreeSolid with_face;
+  FaceAndFreeSolid without_face;
+  ASSERT_TRUE(BuildFaceAndFreeSolid(true, with_face));
+  ASSERT_TRUE(BuildFaceAndFreeSolid(false, without_face));
+  const std::size_t place_count = 64;  // One block of cell places.
+  std::vector<double> outflow_with(place_count, 0.0);
+  std::vector<double> outflow_without(place_count, 0.0);
+  std::vector<double> pressure(place_count, 0.0);
+  pressure[with_face.low_place] = 10.0;
+  ASSERT_TRUE(ApplyFreeSolidOutflowRates(
+                  with_face.equations,
+                  pressure.data(),
+                  outflow_with.data(),
+                  *with_face.scene->held.buffers
+  )
+                  .has_value());
+  ASSERT_TRUE(ApplyFreeSolidOutflowRates(
+                  without_face.equations,
+                  pressure.data(),
+                  outflow_without.data(),
+                  *without_face.scene->held.buffers
+  )
+                  .has_value());
+  EXPECT_NE(outflow_with[with_face.low_place], 0.0);
+  EXPECT_EQ(outflow_with[with_face.low_place], outflow_without[without_face.low_place]);
+  EXPECT_EQ(outflow_with[with_face.high_place], outflow_without[without_face.high_place]);
+}
+
+TEST(MaterialFacesAccepted, CheckFlowImbalance_WithFaceBesideFreeSolid_CountsTheFaceFlow) {
+  // The face of the hand case (u = 0.2 m/s) holds -2e-3 and +2e-3 m3/s before any pressure. The free solid pushes on
+  // the low cell, whose pressure is 0, so it takes no volume (its push sum is 0); a pressure of +1000 Pa in the high
+  // cell makes the face carry -2e-6 x 1000 = -2e-3 m3/s back (p_low - p_high = -1000), and both cells balance.
+  FaceAndFreeSolid built;
+  ASSERT_TRUE(BuildFaceAndFreeSolid(true, built));
+  const grid::StaggeredGrid& staggered_grid = built.scene->test_grid.grid;
+  auto pressure = BuildHeldCellValues<double>(staggered_grid, 0.0);
+  auto velocity = BuildHeldFaceValues<double>(staggered_grid, 0.0);
+  ASSERT_TRUE(pressure.has_value() && velocity.has_value());
+  pressure->values.data()[built.high_place] = 1000.0;
+  const SolveSettings settings = {.max_volume_error_rate = 1e-9};
+  const auto report =
+      CheckFlowImbalance(built.equations, pressure->values, velocity->values, settings, *built.scene->held.buffers);
+  ASSERT_TRUE(report.has_value());
+  EXPECT_NEAR(report->max_volume_error_rate, 0.0, 1e-9);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

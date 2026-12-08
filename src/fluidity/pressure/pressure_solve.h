@@ -82,7 +82,8 @@ struct FlowImbalanceReport {
 // The arrays SolvePressure writes: the try copies of the step, bound to the equations' grid version.
 //
 // Blocking-material velocities and sealed gas pressures come with the gas group: a scene that has material faces or
-// sealed gas blobs is not solved here yet (its equations do not build).
+// sealed gas blobs is not solved here yet (SolvePressure fails kBadInput; the material faces' equations build on the
+// CPU).
 struct SolvedArrays {
   grid::CellValues<double>* pressure = nullptr;  // Pa, 0 in a cell without an equation.
   // m/s along +axis, every face piece: the velocity after pressure at a connection, the velocity before pressure at any

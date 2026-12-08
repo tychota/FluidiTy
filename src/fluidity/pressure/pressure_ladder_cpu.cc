@@ -315,8 +315,9 @@ void ApplyRungZeroWeights(const LadderBuild& build) {
 
 // For this file only: build stage 4. Checks that each equation of a blob above kMaxDirectSolveCells equations, whose
 // cells the Jacobi passes smooth, has a diagonal above 0 on rung 0: its squeeze allowance plus the weights of all its
-// connections, added in ascending connection as ApplyDiagonalsOfRung adds them. A scale that zeroes every weight of
-// such a cell would make the pass divide by 0. The first failure by equation is the one with the smallest key.
+// connections, added in ascending connection as ApplyDiagonalsOfRung adds them, and g of its blocking-material faces
+// (ApplyMaterialFaceDiagonals). A scale that zeroes every weight of such a
+// cell would make the pass divide by 0. The first failure by equation is the one with the smallest key.
 // block_partials holds the diagonals meanwhile. `counts_of_blobs` holds the equations of each blob.
 std::expected<void, PressureFailure>
 CheckSmoothedDiagonals(const LadderBuild& build, const std::uint32_t* counts_of_blobs) {
@@ -947,7 +948,9 @@ bool ComputeIsSmoothed(const LadderPass& pass, std::uint32_t rung, std::uint32_t
 
 // For this file only: writes the diagonal of each cell of `rung`: its own weight plus the weight of every connection
 // between two cells at it, in m3/(Pa s). On rung 0 the own weight is the squeeze allowance, and the connections to air
-// ends count too (at the weight of the ladder's scale).
+// ends count too (at the weight of the ladder's scale), and so does g of every blocking-material face with a solved
+// end at the cell (unscaled). Rung 0 adds a face's g and its piece's connection weight as two terms here; the build
+// merged them into one pair weight for the rungs above: they are equal up to rounding.
 void ApplyDiagonalsOfRung(const LadderPass& pass, std::uint32_t rung) {
   const PressureArrays& arrays = *pass.arrays;
   double* diagonals = pass.diagonals;

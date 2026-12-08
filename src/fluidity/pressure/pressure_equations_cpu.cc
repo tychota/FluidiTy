@@ -365,7 +365,8 @@ std::expected<void, PressureFailure> ApplyBalancePass(
 // the flow at the low end, plus it at the high end), then adds it to the balances of its solved ends
 // (ApplyMaterialFaceToBalances). A face that ComputeMaterialFaceAt rejects fails with its piece. Reads and writes the
 // buffers' blocking_material_faces, blocking_material_face_coefficients, blocking_material_list_end_equations (both)
-// and blocking_material_list_end_flows (both); the ladder pairs are the ladder's, and the velocities after pressure
+// and blocking_material_list_end_flows (both; the flow lists are read by the solve's operator, which will scan each
+// equation's material list instead of every face); the ladder pairs are the ladder's, and the velocities after pressure
 // are the step's SolvedArrays span: both stay untouched.
 std::expected<void, PressureFailure>
 ApplyMaterialFacePass(const EquationInputs& inputs, const EquationCall& call, PressureArrays& arrays) {
@@ -560,8 +561,9 @@ std::expected<std::uint32_t, PressureFailure> ApplyBlobNumbering(PressureArrays&
 
 // For this file only: the class of each blob. A blob takes the strongest class its parts offer: kHasReferencePressure
 // when one of its connections has an air end or one of its blocking-material faces has one solved end, kCanBeSqueezed
-// when one of its cells has a squeeze allowance above 0, else it stays kSealed. clang-tidy: the number of equations and
-// the number of connections are two counts, in that order. NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// when one of its cells has a squeeze allowance above 0, else it stays kSealed.
+// clang-tidy: the number of equations and the number of connections are two counts, in that order.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 void ApplyBlobClasses(
     PressureArrays& arrays,
     std::uint32_t equation_count,
