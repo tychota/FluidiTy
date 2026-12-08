@@ -136,7 +136,7 @@ struct DropShape {
 // particle moves by a value drawn uniformly from [-amplitude_in_cell_widths, +amplitude_in_cell_widths] widths of the
 // cell, from a generator that only the seed and the order of the cells decide (the same bits on every platform).
 struct EighthJitter {
-  // Widths of the cell; 0 is the lattice. At most 0.25, so a particle stays inside its cell.
+  // Widths of the cell; 0 is the lattice. At most 0.25, so a particle stays inside its cell or on its boundary.
   double amplitude_in_cell_widths = 0;
   std::uint64_t seed = 0;
 };

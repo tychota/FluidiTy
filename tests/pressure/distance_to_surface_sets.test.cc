@@ -206,18 +206,19 @@ struct Counts {
   std::size_t curvature_cell_count = 0;
   std::size_t near_surface_cell_count = 0;
   int grid_with_air_across_size_step_count = 0;  // Grids where "same size level only" leaves a cell out.
-  // Curvature points whose scanned distance is above 2 widths of their cell: the points that the cap of 3 widths keeps
-  // and a cap of 2 widths would cut.
-  std::size_t point_between_two_and_three_widths_count = 0;
+  // Curvature points whose scanned distance is above 2 widths of their cell, including those above 3 widths that the
+  // cap cuts: the points that a cap of 2 widths would cut and the cap of 3 widths keeps (up to 3 widths).
+  std::size_t point_beyond_two_widths_count = 0;
 };
 
 // Checks, to the bit, the centre distance of every cell place and the distance at every curvature point of every
 // record of `distances` against a scan of every particle. The centres are capped at 2 widths of the cell's own block
 // (ComputeDistanceCap) and the curvature points at kCurvaturePointCapInWidths widths
 // (ComputeCurvaturePointDistanceCap). These are the points where the pruned walk explores the most: on a half-filled
-// grid the air above the liquid reaches the cap. `counts` gets the number of points the scan puts between 2 and 3
-// widths out. NOLINTBEGIN(readability-function-cognitive-complexity) clang-tidy: each ASSERT_ macro expands to a
-// branch, and this check compares every place of a grid in loops.
+// grid the air above the liquid reaches the cap. `counts` gets the number of points the scan puts more than 2
+// widths out.
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ macro expands to a branch, and this check compares every place of a grid in loops.
 void CheckCentresAndCurvaturePointsAgainstScan(
     const grid::GridTables& tables,
     const particles::ParticleFields& fields,
@@ -256,7 +257,7 @@ void CheckCentresAndCurvaturePointsAgainstScan(
       const double scanned = ComputeDistanceByScan(fields, tables.frame, position);
       const double expected = std::min(scanned, point_cap_of_cell(cell));
       if (scanned > centre_cap_of_cell(cell)) {
-        ++counts.point_between_two_and_three_widths_count;
+        ++counts.point_beyond_two_widths_count;
       }
       ASSERT_EQ(ToBits(record.distance[point]), ToBits(expected))
           << "grid " << grid_index << " cell place " << cell.value << " point " << point;
@@ -386,7 +387,7 @@ TEST(DistanceToSurfaceOnRandomGrids, CurvatureCellsFollowTask20AndRangesFollowTh
   EXPECT_GT(counts.curvature_cell_count, 0U);
   EXPECT_GT(counts.near_surface_cell_count, 0U);
   EXPECT_GT(counts.grid_with_air_across_size_step_count, 0);
-  EXPECT_GT(counts.point_between_two_and_three_widths_count, 0U);
+  EXPECT_GT(counts.point_beyond_two_widths_count, 0U);
 }
 
 // Material 0 of `scene` as a list of particles, taken in the order of `order` (an index list over the particles).

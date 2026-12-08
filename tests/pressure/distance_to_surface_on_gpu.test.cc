@@ -168,7 +168,8 @@ CurvaturePointExtremes FindCurvaturePointExtremes(const DistanceFieldsOnCpu& fie
 // cells of one drop and the 1,464 of two); the general bound of the cap, 2.96 widths, is not reached by these scenes.
 // Those two tests build their records on the CPU (BuildSurfaceFromFunction, capped with the same
 // ComputeCurvaturePointDistanceCap) and copy them, so they show how the GPU uses points between 2 and 2.14 widths, not
-// the GPU's cap. The only test that runs the cap of 3 widths on the GPU is the one-material particle drop of this test.
+// the GPU's cap. Points between 2 and 3 widths also occur in the one-material box of OnGpu_MatchesCpu; the
+// one-material particle drop of this test is the only scene that requires a point cut at 3 widths.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(ComputeDistanceToSurface, OnGpuDrops_MatchesCpu) {
   for (const DistanceCase& distance_case : BuildDropDistanceCases()) {

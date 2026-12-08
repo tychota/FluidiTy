@@ -60,9 +60,10 @@ struct SceneSpec {
   std::uint32_t size_level_count = 1;
   // When not null, the distance field that ComputeDistanceToSurface wrote from particles (read back with
   // ReadDistanceFields): its corner values, centre values and curvature records replace those that distance_to_surface
-  // gave, for a scene whose field comes from particles. distance_to_surface is still called, for the grid places the
-  // field does not hold, so it must be non-null. The field must be of the grid the scene is built on (the same box
-  // cell counts and width), else the builder returns null.
+  // gave, for a scene whose field comes from particles. Every corner, every centre and every record is replaced.
+  // distance_to_surface is still called, because the builder makes the arrays from it, so it must be non-null. The
+  // field must be of the grid the scene is built on: the builder checks only the array sizes (the same block count),
+  // not the cell width, so the caller keeps the width the same. A size mismatch makes the builder return null.
   const DistanceFieldsOnCpu* measured_distances = nullptr;
 };
 

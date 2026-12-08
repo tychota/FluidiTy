@@ -819,8 +819,8 @@ DropFieldMeasurement ComputeDropFieldMeasurement(const SolvedScene& solved, doub
 // |x| - R. The design row is the same as there: the inside pressure is 2 sigma / R within 2 %. KNOWN OPEN
 // (docs/known-open-physics.md, "A curvature read from the particle field"): inside the liquid the distance to the
 // nearest particle's surface stays between -0.5 w and -0.07 w, so it is not a distance field there, and the gradient
-// the curvature divides by is about 0.33 long at the liquid surface cells. This test therefore fails; the CMake entry
-// expects the failure. It prints the measured numbers.
+// the curvature divides by is about 0.27 long (0.28 jittered) at the liquid surface cells. This test therefore fails;
+// the CMake entry expects the failure. It prints the measured numbers.
 TEST(PressureScenesOnePiece, DISABLED_DropFromParticles_InsidePressureIsTwoSigmaOverRadius_KnownOpen) {
   constexpr std::int32_t kRadiusInCells = 8;
   constexpr double kInsidePressureTolerance = 0.02;  // Relative: the design row at R = 8 w.
