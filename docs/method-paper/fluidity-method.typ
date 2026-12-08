@@ -4322,10 +4322,14 @@ are above 0. A solid or a liquid surface that lies on grid planes has distance e
 a tetrahedron can have all four of its distances equal to 0 while the open space fills it. Such a tetrahedron is not
 read from its own corners alone, because then the result would depend on which diagonal cuts the cell. A tetrahedron
 whose four solid distances are all 0 is open when any of the eight corners of its whole cell has a solid distance above
-0, and blocked otherwise: a cell between a low and a high plane keeps its whole volume, and a cell whose eight corners
-are all 0 is blocked. A tetrahedron whose four liquid distances are all 0 holds liquid when any of the eight corners
-of its whole cell has a liquid distance below 0, and holds none otherwise. Every other tetrahedron is clipped where its
-linear distance is 0. The solid may have any shape, because only its distance at the corners is read.
+0, and blocked otherwise: a cell with one plane low and one high on adjacent axes keeps its whole volume. A cell whose
+eight corners are all 0 is blocked, so a channel one cell wide between two solids on grid planes is closed: corner
+values cannot tell it from a solid one cell thick, so solids that keep such a channel open must be thick or off the
+grid planes. A tetrahedron whose four liquid distances are all 0 holds liquid when any of the eight corners of its whole
+cell has a liquid distance below 0. When none has, it holds air if any of the eight corners has a liquid distance above
+0, so an air pocket with its faces on grid planes keeps its whole volume; with all eight at 0 it holds neither. Every
+other tetrahedron is clipped where its linear distance is 0. The solid may have any shape, because only its distance at
+the corners is read.
 
 A cell that a solid or the surface crosses is a `partly_filled_cell` (@fig-partly-filled-cell). When a scene has a
 viscous ingredient, the
@@ -4333,7 +4337,11 @@ liquid part of each tetrahedron (it is convex, since both distances are linear i
 mid-planes of the cell, and the volume of each piece goes to the cell eighth it lies in. The eight values add up to
 `filled_volume` within rounding. The same clipping gives the centre and area of the solid's surface that liquid
 touches inside the cell (`liquid_covered_solid_centre`, `liquid_covered_area`), and for a face piece the centre of its
-open part under liquid (`liquid_covered_open_centre`). The viscosity solve reads these; the pressure does not.
+open part under liquid (`liquid_covered_open_centre`). A solid on grid planes would put some of that surface on interior
+diagonal planes of the cell, so a surface polygon whose points are all cell corners at solid distance 0 is dropped. In
+its place, each cell face whose four corners are all at solid distance 0 counts as solid surface, whole, when the cell
+has a corner at solid distance above 0; it is then cut by the liquid distance as any other surface. The viscosity solve
+reads these; the pressure does not.
 
 #figure(
   partly-filled-cell-figure(),
@@ -4348,8 +4356,10 @@ open part under liquid (`liquid_covered_open_centre`). The viscosity solve reads
 whose liquid distance is above 0. A triangle whose three solid distances are all 0 follows the same rule as a
 tetrahedron: it is open when any of the four corners of its whole face piece has a solid distance above 0, and blocked
 otherwise, so a face lying in a solid plane (all four corners 0) is closed and a piece with two adjacent edges on solid
-planes is open whole. A triangle whose three liquid distances are all 0 holds liquid when any corner of its piece has a
-liquid distance below 0, and none otherwise. The flow that a moving solid carries through the blocked part of the
+planes is open whole. A piece between two solid planes, perpendicular to both, has all four corners at 0 and is closed.
+A triangle whose three liquid distances are all 0 holds liquid when any corner of its piece has a liquid distance
+below 0; when none has, it holds air if any corner has a liquid distance above 0, and with all four at 0 it holds
+neither. The flow that a moving solid carries through the blocked part of the
 face piece is
 
 $ "solid_volume_rate" = \
@@ -4425,18 +4435,23 @@ the surface-tension steps need, and the step limit that goes with it, are in @se
   ("3", [Volumes], [Cut each cell into the six tetrahedra on the diagonal from corner 0 to corner 7. In each, clip the
     part with liquid distance below 0 and solid distance above 0, and add up its volume to `filled_volume`; add up the
     part with both distances above 0 to `air_volume`. A tetrahedron whose four solid distances are 0 is open when
-    any corner of its cell has a solid distance above 0, and blocked otherwise; one whose four liquid distances are 0
-    holds liquid when any corner of its cell has a liquid distance below 0, and none otherwise.]),
+    any corner of its cell has a solid distance above 0, and blocked otherwise (a cell with all eight at 0 is blocked,
+    so a one-cell channel between two walls on grid planes is closed); one whose four liquid distances are 0 holds
+    liquid when any corner of its cell has a liquid distance below 0, else air when any corner has a liquid distance
+    above 0, else neither.]),
   ("3b", [Cell eighths and liquid-covered centres], [Only with a viscous ingredient. Cut the liquid part of each
     tetrahedron by the three mid-planes of the cell, and give each piece's volume to its cell eighth. Take the centre
-    and area of the solid's surface inside the tetrahedra where the liquid distance is below 0, and the centre of the
-    open part of each face piece under liquid. The clipping formulas are those of steps 3 and 4.]),
+    and area of the solid's surface inside the tetrahedra where the liquid distance is below 0, leaving out a polygon
+    whose points are all cell corners at solid distance 0; add each cell face whose four corners are at solid distance
+    0, whole, when the cell has a corner above 0, cut by the liquid distance. Take also the centre of the open part of
+    each face piece under liquid. The clipping formulas are those of steps 3 and 4.]),
   ("4", [Areas], [Cut each face piece into two triangles along the diagonal that the tetrahedra give it, from its
     own four corners. `open_area` is the part with solid distance above 0, `air_open_area` the part of it with liquid
     distance above 0, and `solid_volume_rate` is the blocked area times the solid's velocity along the face normal.
     A triangle with three solid distances equal to 0 is open when any corner of its face piece has a solid distance
-    above 0, and blocked otherwise; with three liquid distances equal to 0 it holds liquid when any corner of its
-    piece has a liquid distance below 0.]),
+    above 0, and blocked otherwise, so a piece lying in a plane or between two solid planes is closed; with three
+    liquid distances equal to 0 it holds liquid when any corner of its piece has a liquid distance below 0, else air
+    when any corner has a liquid distance above 0, else neither.]),
   ("5", [Pressure distance], [For a face piece between two liquid cells, `pressure_distance` is `center_distance`.
     For one between a liquid cell and an air cell, take the `liquid_share` of @eq:liquid-share, raise it to the
     floor of 0.05 (counting each raise in `lengthened_distance_count`) and multiply it by `center_distance`.]),

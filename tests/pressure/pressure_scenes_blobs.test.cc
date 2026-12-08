@@ -550,8 +550,8 @@ ComputeMirroredDifference(const std::vector<CellPressure>& high_cells, const std
 // scene, the cell at the mirror position x -> kSceneLength - x of the other scene has the same pressure, and the two
 // scenes have the same cells. With a stop rule tighter than 1e-9 of the largest pressure (2452.5 Pa, a water cell:
 // rho g x 0.25 m) the two solves agree to 1e-9 of it. With the default rule (2e-5 1/s) the two differ by the path of
-// the solve, 1.4e-3 Pa in this scene, which is far inside the pressure that the rule leaves open
-// (water_pressure_bound, 0.06 Pa).
+// the solve, under 1e-12 Pa in this scene (measured 4.5e-13 Pa), which is far inside the pressure that the rule leaves
+// open (water_pressure_bound, 0.06 Pa).
 TEST(PressureScenesBlobs, TwoBlobsOneSealed_MirroredInX_GivesTheSamePressureByPosition) {
   SolveSettings tight_settings;
   tight_settings.max_volume_error_rate = 1e-13;

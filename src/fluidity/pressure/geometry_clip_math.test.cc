@@ -9,6 +9,7 @@
 #include <limits>
 #include <numbers>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "fluidity/base/axis.h"
@@ -642,6 +643,165 @@ TEST(ComputeLiquidCoveredOpenCentre, SolidPlanesOnTwoAdjacentEdges_IsPieceCentre
   EXPECT_NEAR(centre.y, 0.05, 1e-12);
 }
 
+// The air twin of a cell: an air box whose planes lie on two faces of the cell, or on three, holds the whole open cell
+// as air, and no liquid.
+TEST(ComputeCellVolumes, AirBoxPlanesOnFacesOfTheCell_HoldWholeAir) {
+  const std::array<double, 8> distance_to_solid = {1, 1, 1, 1, 1, 1, 1, 1};
+  for (int first_axis = 0; first_axis < 3; ++first_axis) {
+    for (int second_axis = first_axis + 1; second_axis < 3; ++second_axis) {
+      for (int sides = 0; sides < 4; ++sides) {
+        const std::array<BoundaryPlane, 2> planes = {
+            BoundaryPlane{.axis = first_axis, .side = ToBit(sides, 0)},
+            BoundaryPlane{.axis = second_axis, .side = ToBit(sides, 1)},
+        };
+        const std::array<double, 8> distance_to_surface = ComputeCellCornerDistances(planes, 1.0);
+        const CellVolumes volumes =
+            ComputeCellVolumes(distance_to_surface.data(), distance_to_solid.data(), kCellWidth);
+        EXPECT_NEAR(volumes.air_volume, kWholeCellVolume, 1e-15)
+            << "axes " << first_axis << " " << second_axis << " sides " << sides;
+        EXPECT_EQ(volumes.filled_volume, 0.0);
+        EXPECT_NEAR(volumes.open_volume, kWholeCellVolume, 1e-15);
+      }
+    }
+  }
+  for (int sides = 0; sides < 8; ++sides) {
+    const std::array<BoundaryPlane, 3> planes = {
+        BoundaryPlane{.axis = 0, .side = ToBit(sides, 0)},
+        BoundaryPlane{.axis = 1, .side = ToBit(sides, 1)},
+        BoundaryPlane{.axis = 2, .side = ToBit(sides, 2)},
+    };
+    const std::array<double, 8> distance_to_surface = ComputeCellCornerDistances(planes, 1.0);
+    const CellVolumes volumes = ComputeCellVolumes(distance_to_surface.data(), distance_to_solid.data(), kCellWidth);
+    EXPECT_NEAR(volumes.air_volume, kWholeCellVolume, 1e-15) << "sides " << sides;
+    EXPECT_EQ(volumes.filled_volume, 0.0) << "sides " << sides;
+  }
+}
+
+// Surface distances of 0 at seven corners and above 0 at one: no corner is wet, so the cell is air whole, whichever
+// tetrahedra have all four surface distances 0.
+TEST(ComputeCellVolumes, SevenCornersOnTheSurface_OneAirCornerGivesAirWhole) {
+  const std::array<double, 8> distance_to_solid = {1, 1, 1, 1, 1, 1, 1, 1};
+  for (int air_corner = 0; air_corner < 8; ++air_corner) {
+    std::array<double, 8> distance_to_surface = {};
+    distance_to_surface[static_cast<std::size_t>(air_corner)] = kCellWidth;
+    const CellVolumes volumes = ComputeCellVolumes(distance_to_surface.data(), distance_to_solid.data(), kCellWidth);
+    EXPECT_NEAR(volumes.air_volume, kWholeCellVolume, 1e-15) << "air corner " << air_corner;
+    EXPECT_EQ(volumes.filled_volume, 0.0) << "air corner " << air_corner;
+  }
+}
+
+// The air twin of a face piece: an air box with two adjacent edges on its planes gives the whole piece as air open
+// area. A piece whose four surface distances are all 0 (it lies in the surface) has no air open area.
+TEST(ComputeFaceAreas, AirPlanesOnTwoAdjacentEdges_HoldWholeAir) {
+  const std::array<double, 4> distance_to_solid = {1, 1, 1, 1};
+  for (int sides = 0; sides < 4; ++sides) {
+    const std::array<BoundaryPlane, 2> planes = {
+        BoundaryPlane{.axis = 0, .side = ToBit(sides, 0)},
+        BoundaryPlane{.axis = 1, .side = ToBit(sides, 1)},
+    };
+    const std::array<double, 4> distance_to_surface = ComputePieceCornerDistances(planes, 1.0);
+    const FaceAreas areas = ComputeFaceAreas(distance_to_surface.data(), distance_to_solid.data(), kPieceArea);
+    EXPECT_NEAR(areas.open_area, kPieceArea, 1e-15) << "sides " << sides;
+    EXPECT_NEAR(areas.air_open_area, kPieceArea, 1e-15) << "sides " << sides;
+  }
+  const std::array<double, 4> distance_to_surface = {};
+  const FaceAreas areas = ComputeFaceAreas(distance_to_surface.data(), distance_to_solid.data(), kPieceArea);
+  EXPECT_NEAR(areas.open_area, kPieceArea, 1e-15);
+  EXPECT_EQ(areas.air_open_area, 0.0);
+}
+
+// The solid surface of a cell whose faces on solid planes are covered whole: its area and its centre, the mean of the
+// centres of the faces on `planes`. The centre of a face on a plane is 0 or kCellWidth along the plane's axis and half
+// of kCellWidth along the other two.
+struct CoveredFaces {
+  double area;  // m2
+  Vec3 centre;  // m from the cell's low corner
+};
+
+CoveredFaces ComputeExpectedCoveredFaces(std::span<const BoundaryPlane> planes) {
+  std::array<double, 3> centre_sum = {0.0, 0.0, 0.0};
+  for (const BoundaryPlane& plane : planes) {
+    for (int axis = 0; axis < 3; ++axis) {
+      centre_sum[static_cast<std::size_t>(axis)] += axis == plane.axis ? plane.side * kCellWidth : 0.5 * kCellWidth;
+    }
+  }
+  const auto plane_count = static_cast<double>(planes.size());
+  return {
+      .area = plane_count * kCellWidth * kCellWidth,
+      .centre = {
+          .x = centre_sum[0] / plane_count,
+          .y = centre_sum[1] / plane_count,
+          .z = centre_sum[2] / plane_count,
+      },
+  };
+}
+
+void CheckCoveredFaces(std::span<const BoundaryPlane> planes, const std::string& label) {
+  const std::array<double, 8> distance_to_surface = {-1, -1, -1, -1, -1, -1, -1, -1};
+  const std::array<double, 8> distance_to_solid = ComputeCellCornerDistances(planes, 1.0);
+  const CoveredPart covered =
+      ComputeLiquidCoveredSolid(distance_to_surface.data(), distance_to_solid.data(), kCellWidth);
+  const CoveredFaces expected = ComputeExpectedCoveredFaces(planes);
+  EXPECT_NEAR(covered.area, expected.area, 1e-15) << label;
+  EXPECT_NEAR(covered.centre_offset.x, expected.centre.x, 1e-15) << label;
+  EXPECT_NEAR(covered.centre_offset.y, expected.centre.y, 1e-15) << label;
+  EXPECT_NEAR(covered.centre_offset.z, expected.centre.z, 1e-15) << label;
+}
+
+// Solid planes on two faces of the cell (the 12 pairs of two axes) or three (the 8 corners): the faces on the planes
+// are the covered solid surface, whole, wherever the 0-7 diagonal falls. The interior triangles that join corners on
+// the planes are not surface.
+TEST(ComputeLiquidCoveredSolid, SolidPlanesOnFacesOfTheCell_CoverWholeFaces) {
+  for (int first_axis = 0; first_axis < 3; ++first_axis) {
+    for (int second_axis = first_axis + 1; second_axis < 3; ++second_axis) {
+      for (int sides = 0; sides < 4; ++sides) {
+        const std::array<BoundaryPlane, 2> planes = {
+            BoundaryPlane{.axis = first_axis, .side = ToBit(sides, 0)},
+            BoundaryPlane{.axis = second_axis, .side = ToBit(sides, 1)},
+        };
+        CheckCoveredFaces(
+            planes,
+            "axes " + std::to_string(first_axis) + " " + std::to_string(second_axis) + " sides " + std::to_string(sides)
+        );
+      }
+    }
+  }
+  for (int sides = 0; sides < 8; ++sides) {
+    const std::array<BoundaryPlane, 3> planes = {
+        BoundaryPlane{.axis = 0, .side = ToBit(sides, 0)},
+        BoundaryPlane{.axis = 1, .side = ToBit(sides, 1)},
+        BoundaryPlane{.axis = 2, .side = ToBit(sides, 2)},
+    };
+    CheckCoveredFaces(planes, "sides " + std::to_string(sides));
+  }
+}
+
+// A cell whose eight solid distances are all 0 has no open corner: it counts no face, so it covers nothing.
+TEST(ComputeLiquidCoveredSolid, AllSolidDistancesZero_CoversNothing) {
+  const std::array<double, 8> distance_to_surface = {-1, -1, -1, -1, -1, -1, -1, -1};
+  const std::array<double, 8> distance_to_solid = {};
+  const CoveredPart covered =
+      ComputeLiquidCoveredSolid(distance_to_surface.data(), distance_to_solid.data(), kCellWidth);
+  EXPECT_EQ(covered.area, 0.0);
+}
+
+// A floor on the grid plane z = 0 and the liquid surface across it at x = 0.04 m: the face on the floor is clipped by
+// the surface, so only its wet 0.04 by 0.1 m part is covered.
+TEST(ComputeLiquidCoveredSolid, FloorOnGridPlaneUnderSurfaceAcrossIt_CoversOnlyTheWetPart) {
+  std::array<double, 8> distance_to_surface{};
+  for (int corner = 0; corner < 8; ++corner) {
+    distance_to_surface[static_cast<std::size_t>(corner)] = ToBit(corner, 0) * kCellWidth - 0.04;
+  }
+  const std::array<BoundaryPlane, 1> floor = {BoundaryPlane{.axis = 2, .side = 0}};
+  const std::array<double, 8> distance_to_solid = ComputeCellCornerDistances(floor, 1.0);
+  const CoveredPart covered =
+      ComputeLiquidCoveredSolid(distance_to_surface.data(), distance_to_solid.data(), kCellWidth);
+  EXPECT_NEAR(covered.area, 0.004, 1e-15);
+  EXPECT_NEAR(covered.centre_offset.x, 0.02, 1e-15);
+  EXPECT_NEAR(covered.centre_offset.y, 0.05, 1e-15);
+  EXPECT_NEAR(covered.centre_offset.z, 0.0, 1e-15);
+}
+
 // ---- Mirror invariance ----
 
 constexpr int kMirrorCellCount = 6;  // Cells on each axis of the mirror scene.
@@ -668,7 +828,7 @@ double ComputeBoxDistance(const IntegerPosition& position, const IntegerBox& box
 
 // The scene on integer corner positions: the solid is the shell of the domain box and the shell of a solid box (no
 // thickness, so its distance is 0 on the shell), and the liquid fills a box that touches the domain's low x, low y and
-// high y sides. All the planes are grid planes.
+// high y sides, less an air box inside it that touches its high x side. All the planes are grid planes.
 double ComputeMirrorSceneDistanceToSolid(const IntegerPosition& position) {
   const IntegerBox domain = {
       .low = {0, 0, 0},
@@ -680,8 +840,10 @@ double ComputeMirrorSceneDistanceToSolid(const IntegerPosition& position) {
 }
 
 double ComputeMirrorSceneDistanceToSurface(const IntegerPosition& position) {
-  const IntegerBox liquid_box = {.low = {0, 0, 1}, .high = {4, kMirrorCellCount, 3}};
-  return kCellWidth * ComputeBoxDistance(position, liquid_box);
+  const IntegerBox liquid_box = {.low = {0, 0, 1}, .high = {4, kMirrorCellCount, 4}};
+  const IntegerBox air_box = {.low = {2, 1, 1}, .high = {4, 3, 3}};
+  // The liquid is the liquid box without the air box: concave, with edges and corners of air on grid planes.
+  return kCellWidth * std::max(ComputeBoxDistance(position, liquid_box), -ComputeBoxDistance(position, air_box));
 }
 
 // Gives `position` mirrored along the axes whose bit is set in `mirrored_axes`. A corner position p goes to
@@ -794,6 +956,49 @@ TEST(ComputeFaceAreas, SceneMirroredInEachAxis_GivesTheSameAreasToTheBit) {
       }
     }
   }
+}
+
+// The same for the solid surface that liquid touches: the cell at the mirrored place covers the same area, bit for bit,
+// and its centre is the mirror image of the other's, along the mirrored axes (within 1e-15 m, the rounding of
+// kCellWidth minus a coordinate).
+TEST(ComputeLiquidCoveredSolid, SceneMirroredInEachAxis_GivesTheSameAreaToTheBit) {
+  int covered_cell_count = 0;
+  for (int mirrored_axes = 1; mirrored_axes < 8; ++mirrored_axes) {
+    for (int cell = 0; cell < kMirrorCellCount * kMirrorCellCount * kMirrorCellCount; ++cell) {
+      const IntegerPosition cell_index = {
+          cell % kMirrorCellCount,
+          (cell / kMirrorCellCount) % kMirrorCellCount,
+          cell / (kMirrorCellCount * kMirrorCellCount),
+      };
+      const IntegerPosition mirror_cell_index = ApplyMirror(mirrored_axes, cell_index, 1);
+      const auto plain = ReadPieceDistances<8>(0, mirror_cell_index, ToCellCornerOffset);
+      const auto mirror = ReadPieceDistances<8>(mirrored_axes, cell_index, ToCellCornerOffset);
+      const CoveredPart plain_covered =
+          ComputeLiquidCoveredSolid(plain.distance_to_surface.data(), plain.distance_to_solid.data(), kCellWidth);
+      const CoveredPart mirror_covered =
+          ComputeLiquidCoveredSolid(mirror.distance_to_surface.data(), mirror.distance_to_solid.data(), kCellWidth);
+      covered_cell_count += plain_covered.area > 0.0 ? 1 : 0;
+      EXPECT_EQ(plain_covered.area, mirror_covered.area) << "mirror " << mirrored_axes << " cell " << cell;
+      const std::array<double, 3> plain_centre = {
+          plain_covered.centre_offset.x,
+          plain_covered.centre_offset.y,
+          plain_covered.centre_offset.z,
+      };
+      const std::array<double, 3> mirror_centre = {
+          mirror_covered.centre_offset.x,
+          mirror_covered.centre_offset.y,
+          mirror_covered.centre_offset.z,
+      };
+      for (int axis = 0; axis < 3; ++axis) {
+        const auto axis_index = static_cast<std::size_t>(axis);
+        const double mirrored_coordinate =
+            ToBit(mirrored_axes, axis) != 0 ? kCellWidth - plain_centre[axis_index] : plain_centre[axis_index];
+        EXPECT_NEAR(mirror_centre[axis_index], mirrored_coordinate, 1e-15)
+            << "mirror " << mirrored_axes << " cell " << cell << " axis " << axis;
+      }
+    }
+  }
+  EXPECT_GT(covered_cell_count, 0);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)
