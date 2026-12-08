@@ -205,11 +205,11 @@ struct SealedGasColumn {
 
   // The inputs of the column with its gas group.
   [[nodiscard]] EquationInputs inputs() const {
-    EquationInputs inputs = scene->inputs();
-    inputs.sealed_gas_blobs = std::span<const SealedGasBlob>(blobs);
-    inputs.sealed_gas_blob_of_cell = &blob_of_cell->values;
-    inputs.gas_pressure_above_background = &gas_background->values;
-    return inputs;
+    EquationInputs built = scene->inputs();
+    built.sealed_gas_blobs = std::span<const SealedGasBlob>(blobs);
+    built.sealed_gas_blob_of_cell = &blob_of_cell->values;
+    built.gas_pressure_above_background = &gas_background->values;
+    return built;
   }
 };
 

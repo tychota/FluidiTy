@@ -274,17 +274,25 @@ std::expected<void, PressureFailure> CheckSealedGasBlobValues(const SealedGasBlo
   );
 }
 
-// For this file only: step 5c. Checks the gas group of the sealed blobs before the first write: it is on a CPU grid
-// (the GPU half comes later: kRunOnCallFailed), the list fits the buffers and the cell places (kBadInput, the count as
-// magnitude), each blob's values are valid (CheckSealedGasBlobValues), and every blob index of the cell array is
-// kNoBlob or below the list's size (kBadInput at the first such cell place, the index as magnitude).
+// For this file only: step 5c. Checks the gas group of the sealed blobs before the first write, in this order:
+//   - the grid and both gas arrays are on the CPU (kRunOnCallFailed before any host read of an array);
+//   - the list fits the buffers and the cell places (kBadInput, the count as magnitude);
+//   - each blob's values are valid (CheckSealedGasBlobValues);
+//   - every blob index of the cell array is kNoBlob or below the list's size (kBadInput at the first such cell place,
+//     the index as magnitude);
+//   - the first_cell_index of each blob is a cell place that the cell array gives to that blob (kBadInput, with that
+//     place as cell_index and as magnitude).
 std::expected<void, PressureFailure>
 CheckSealedGasBlobsAreListed(const EquationInputs& inputs, const PressureBuffers& buffers) {
   const std::span<const SealedGasBlob> blobs = inputs.sealed_gas_blobs;
   if (inputs.sealed_gas_blob_of_cell == nullptr) {
     return {};
   }
-  if (inputs.grid->run_on() != RunOn::kCpu) {
+  // The host reads both arrays below, so each must be on the CPU before any read (CheckProcessors comes later).
+  const bool are_gas_arrays_on_cpu = inputs.sealed_gas_blob_of_cell->run_on() == RunOn::kCpu
+      && (inputs.gas_pressure_above_background == nullptr
+          || inputs.gas_pressure_above_background->run_on() == RunOn::kCpu);
+  if (inputs.grid->run_on() != RunOn::kCpu || !are_gas_arrays_on_cpu) {
     return BuildFailure(PressureError::kRunOnCallFailed, static_cast<double>(blobs.size()));
   }
   const std::size_t cell_place_count =
@@ -315,6 +323,15 @@ CheckSealedGasBlobsAreListed(const EquationInputs& inputs, const PressureBuffers
           static_cast<double>(blob),
           static_cast<std::uint32_t>(cell_place)
       ));
+    }
+  }
+  for (std::size_t blob_index = 0; blob_index < blobs.size(); ++blob_index) {
+    const std::uint32_t first_cell_place = blobs[blob_index].first_cell_index.value;
+    const bool is_first_cell_a_cell_place = first_cell_place < cell_place_count;
+    if (!is_first_cell_a_cell_place || blob_of_cell[first_cell_place] != blob_index) {
+      return std::unexpected(
+          ToEquationItemFailure(PressureError::kBadInput, static_cast<double>(first_cell_place), first_cell_place)
+      );
     }
   }
   return {};

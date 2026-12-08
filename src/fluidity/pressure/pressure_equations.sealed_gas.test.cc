@@ -56,11 +56,11 @@ struct GasScene {
   std::vector<SealedGasBlob> blobs;
 
   [[nodiscard]] EquationInputs inputs() const {
-    EquationInputs inputs = scene->inputs();
-    inputs.sealed_gas_blobs = std::span<const SealedGasBlob>(blobs);
-    inputs.sealed_gas_blob_of_cell = &blob_of_cell->values;
-    inputs.gas_pressure_above_background = &gas_background->values;
-    return inputs;
+    EquationInputs built = scene->inputs();
+    built.sealed_gas_blobs = std::span<const SealedGasBlob>(blobs);
+    built.sealed_gas_blob_of_cell = &blob_of_cell->values;
+    built.gas_pressure_above_background = &gas_background->values;
+    return built;
   }
 
   // Puts the air cell at `coord` in blob `blob`, with `background` Pa above the background pressure.
@@ -223,23 +223,33 @@ TEST(BuildPressureEquations, AirEndPrecedence_SealedBlobFirst) {
 
 // ---- The elimination of one blob, with numbers worked by hand ----
 
-TEST(BuildPressureEquations, SealedBlobElimination_OneCellHandNumbers) {
+// Which side of the liquid the gas of CheckOneCellHandNumbers lies on.
+enum class GasSide : std::uint8_t {
+  kAbove,  // The gas cell is the high end of the piece.
+  kBelow,  // The gas cell is the low end of the piece.
+};
+
+// Traces the elimination of one blob into one cell, with the numbers worked by hand, for gas above or below the liquid.
+void CheckOneCellHandNumbers(GasSide gas_side) {
+  const bool is_gas_above = gas_side == GasSide::kAbove;
   std::unique_ptr<GasScene> gas = BuildGasScene({.x = 4, .y = 4, .z = 4});
   ASSERT_NE(gas, nullptr);
   BoxScene& scene = *gas->scene;
   // One liquid cell with one open piece, to the air cell above it, which is the whole of sealed gas blob 0: V = 0.001
   // m3 at 101325 Pa with ratio 1.4, so S = 0.001 / (1.4 x 101325 x 0.001) = 7.0494e-6 m3/(Pa s). The piece has area
   // 0.01 m2, density 1000 kg/m3 and distance 0.05 m, so g = 0.01 x 0.001 / (1000 x 0.05) = 2e-7 m3/(Pa s), D = S + g.
-  const grid::CellCoord liquid = {.x = 1, .y = 1, .z = 1};
-  const grid::CellCoord air = {.x = 1, .y = 1, .z = 2};
+  const grid::CellCoord liquid = {.x = 1, .y = 1, .z = is_gas_above ? 1 : 2};
+  const grid::CellCoord air = {.x = 1, .y = 1, .z = is_gas_above ? 2 : 1};
   scene.MakeLiquid(liquid);
   scene.CellAt(liquid).surface_curvature = 2.0;
   scene.MakeAir(air);
   scene.OpenPieces();
   scene.arrays.surface_tension_with_air = 0.5;
-  const grid::FacePlaceIndex piece = scene.FindFaceBetween(liquid, air);
+  const grid::FacePlaceIndex piece =
+      is_gas_above ? scene.FindFaceBetween(liquid, air) : scene.FindFaceBetween(air, liquid);
   ASSERT_NE(piece.value, grid::kNoIndex);
-  // The flow along +z is 0.01 x 0.5 + 1e-3 = 6e-3 m3/s out of the liquid (the low end) into the gas.
+  // The flow along +z is 0.01 x 0.5 + 1e-3 = 6e-3 m3/s from the low end to the high end: out of the liquid into the gas
+  // when the gas is above, out of the gas into the liquid when it is below.
   scene.arrays.velocity_before_pressure.data()[piece.value] = 0.5;
   scene.snapshot.stored->face_pieces.data()[piece.value].solid_volume_rate = 1e-3;
   SealedGasBlob blob = BuildBlob(air, scene);
@@ -259,7 +269,7 @@ TEST(BuildPressureEquations, SealedBlobElimination_OneCellHandNumbers) {
   EXPECT_NEAR(allowance, 7.0494e-6, 1e-9);
   const double divisor = allowance + weight;
   const double reference = (0.5 * 2.0) + 7.0;  // sigma x curvature, plus the gas pressure above the background.
-  const double inflow = 6e-3;
+  const double inflow = is_gas_above ? 6e-3 : -6e-3;  // m3/s into the gas: the sign is -s of the piece.
   const double right_side = inflow + 2e-6 + 3e-6 + (allowance * 20.0) - (weight * reference);
 
   const PressureArrays& arrays = ToPressureArrays(*scene.held.buffers);
@@ -275,7 +285,8 @@ TEST(BuildPressureEquations, SealedBlobElimination_OneCellHandNumbers) {
   // The cell keeps g in its own weight once (no squeeze, no other piece).
   EXPECT_NEAR(arrays.cell_equations.data()[0].own_weight, weight, 1e-20);
   // The operator is g p - (g / D) (g p) = g S / D p. A blob's g counted twice in the own weight would give
-  // 2 g p - (g / D) (g p) instead. The right side is the cell's flow before pressure, -6e-3, plus g ref, plus g r / D.
+  // 2 g p - (g / D) (g p) instead. The right side is the cell's flow before pressure, -inflow, plus g ref, plus
+  // g r / D.
   const std::vector<double> pressures = {100.0};
   const double row = ComputeRowOfProduct(*built->arrays, 0, pressures.data(), 0.0)
       + ComputeSealedGasTermOfRow(*built->arrays, 0, pressures.data());
@@ -287,6 +298,74 @@ TEST(BuildPressureEquations, SealedBlobElimination_OneCellHandNumbers) {
   ASSERT_EQ(built->blobs.size(), 1U);
   EXPECT_EQ(built->blobs[0].blob_class, BlobClass::kCanBeSqueezed);
   EXPECT_EQ(built->blobs[0].incompatible_volume_rate, 0.0);
+}
+
+TEST(BuildPressureEquations, SealedBlobElimination_OneCellHandNumbers) {
+  CheckOneCellHandNumbers(GasSide::kAbove);
+}
+
+TEST(BuildPressureEquations, SealedBlobElimination_GasBelowTheLiquid_HandNumbers) {
+  CheckOneCellHandNumbers(GasSide::kBelow);
+}
+
+// One blob whose three connections lie in three different cell blocks: D and r are sums over the blocks' partial sums.
+TEST(BuildPressureEquations, SealedBlobElimination_SumsOverSeveralBlocks) {
+  std::unique_ptr<GasScene> gas = BuildGasScene({.x = 12, .y = 4, .z = 4});
+  ASSERT_NE(gas, nullptr);
+  BoxScene& scene = *gas->scene;
+  ASSERT_GE(scene.block_count, 3U);
+  // In each of three blocks, one liquid cell with the gas cell above it. The piece of block k has velocity 0.1 (k + 1)
+  // m/s before pressure and area 0.01 m2, so 0.001 (k + 1) m3/s flows into the gas. All three air cells are blob 0,
+  // with 5 Pa above the background; the liquid has no curvature and sigma is 0, so the reference is 5 Pa.
+  std::vector<grid::CellCoord> air_cells;
+  std::vector<double> inflows;  // m3/s into the gas, by piece.
+  for (std::int32_t block_x = 0; block_x < 3; ++block_x) {
+    const grid::CellCoord liquid = {.x = (4 * block_x) + 1, .y = 1, .z = 1};
+    const grid::CellCoord air = {.x = (4 * block_x) + 1, .y = 1, .z = 2};
+    scene.MakeLiquid(liquid);
+    scene.MakeAir(air);
+    air_cells.push_back(air);
+  }
+  scene.OpenPieces();
+  scene.arrays.surface_tension_with_air = 0.0;
+  for (std::size_t index = 0; index < air_cells.size(); ++index) {
+    const grid::CellCoord air = air_cells[index];
+    const grid::FacePlaceIndex piece = scene.FindFaceBetween({.x = air.x, .y = air.y, .z = air.z - 1}, air);
+    ASSERT_NE(piece.value, grid::kNoIndex);
+    const double velocity = 0.1 * static_cast<double>(index + 1);
+    scene.arrays.velocity_before_pressure.data()[piece.value] = velocity;
+    inflows.push_back(kBoxPieceArea * velocity);
+  }
+  const auto block_of = [&](grid::CellCoord coord) {
+    return scene.PlaceOf(coord) / grid::kCellPlacesPerBlock;
+  };
+  ASSERT_NE(block_of(air_cells[0]), block_of(air_cells[1]));
+  ASSERT_NE(block_of(air_cells[1]), block_of(air_cells[2]));
+  ASSERT_NE(block_of(air_cells[0]), block_of(air_cells[2]));
+  SealedGasBlob blob = BuildBlob(air_cells[0], scene);
+  blob.pressure_above_atmosphere = 10.0;
+  for (const grid::CellCoord air : air_cells) {
+    gas->PutAirCellInBlob(air, 0, 5.0);
+    blob.first_cell_index.value = std::min(blob.first_cell_index.value, scene.PlaceOf(air));
+  }
+  gas->blobs.push_back(blob);
+
+  const auto built = BuildPressureEquations(gas->inputs(), *scene.held.buffers);
+  ASSERT_TRUE(built.has_value());
+  const double weight = ComputeWeightOfAirPiece(kBoxCellWidth);
+  const double allowance = ComputeAllowanceOfBlob(kGasVolume);
+  const double expected_divisor = allowance + (3 * weight);
+  const double inflow_sum = inflows[0] + inflows[1] + inflows[2];
+  const double expected_right_side = inflow_sum + (allowance * 10.0) - (3 * weight * 5.0);
+  EXPECT_NEAR(built->arrays->sealed_gas_divisors[0], expected_divisor, 1e-15 * expected_divisor);
+  EXPECT_NEAR(built->arrays->sealed_gas_right_sides[0], expected_right_side, 1e-15 * std::abs(expected_right_side));
+  // Each liquid cell gets g r / D on its right side, with its own g ref and its own flow before pressure.
+  for (std::uint32_t equation = 0; equation < built->equation_count; ++equation) {
+    const CellEquation& cell = built->arrays->cell_equations[equation];
+    const double expected =
+        cell.flow_imbalance_before_pressure + (weight * 5.0) + (weight * expected_right_side / expected_divisor);
+    EXPECT_NEAR(ComputeRightHandSideOfRow(*built->arrays, equation), expected, 1e-15 * std::abs(expected)) << equation;
+  }
 }
 
 // ---- The classes of the liquid blobs ----
@@ -440,6 +519,12 @@ TEST(BuildPressureEquations, SealedBlobErrors_AreBadInput) {
   gas->gas_background->values.data()[scene.PlaceOf(air)] = std::numeric_limits<double>::infinity();
   expect_bad_input(gas->inputs(), "gas pressure not finite");
   gas->gas_background->values.data()[scene.PlaceOf(air)] = 3.0;
+  // The first cell of a blob is a cell place of that blob.
+  gas->blobs[0].first_cell_index = {.value = scene.PlaceOf(liquid)};
+  expect_bad_input(gas->inputs(), "first_cell_index of a cell that is in no blob");
+  gas->blobs[0].first_cell_index = {.value = scene.CellPlaceCount()};
+  expect_bad_input(gas->inputs(), "first_cell_index past the cell places");
+  gas->blobs[0] = good;
   // The two arrays come together; a list needs them.
   EquationInputs without_background = gas->inputs();
   without_background.gas_pressure_above_background = nullptr;

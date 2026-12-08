@@ -1267,6 +1267,10 @@ FLUIDITY_CPU_AND_GPU inline double ComputeRowOfProduct(
 //   g r_j / D_j for each connection to blob j.
 // s = +1 at the low cell of a piece and -1 at the high cell. The free-solid term is not here: its motion before
 // pressure is in solid_volume_rate (and the joint solve's own right-hand side).
+// Pairing: this value includes the sealed gas blob term g r_j / D_j, so it belongs with an operator that includes the
+// blob's rank-one term. ComputeRowOfProduct does not: a residual b - A y for a cell with a blob connection needs
+// ComputeRowOfProduct plus ComputeSealedGasTermOfRow, and the ladder, which leaves the rank-one term out, must not be
+// paired with this right-hand side.
 // The build does not compute this value, so it does not check it: a product that overflows (squeeze_allowance times
 // carried_pressure, flow_per_pressure times reference_pressure or pressure_jump) gives a right-hand side that is not
 // finite, and the solve that calls this must check it is finite (kNotFinite, with the cell of the equation).

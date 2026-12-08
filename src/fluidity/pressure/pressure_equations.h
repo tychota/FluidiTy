@@ -139,7 +139,9 @@ struct EquationInputs {
   // supported on a GPU grid yet: a non-empty list there is kRunOnCallFailed.
   std::span<const BlockingMaterialFace> blocking_material_faces;
   // The sealed gas blobs (C2 (b)), solved with the liquid: at most the buffers' max_sealed_gas_blobs and the cell
-  // places, each with gas_volume, background_pressure and heat_ratio finite and above 0 and the rest finite. By cell
+  // places, each with gas_volume, background_pressure and heat_ratio finite and above 0 and the rest finite, and with
+  // a first_cell_index that is a cell place whose entry in sealed_gas_blob_of_cell is the blob's own index (kBadInput
+  // otherwise, with that place). By cell
   // place, the blob of each air cell (an index into the list, kNoBlob elsewhere; an index past the list is kBadInput)
   // and the gas pressure above the background (Pa, finite where read). The two arrays come together (exactly one is
   // kBadInput), a non-empty list needs them, and an empty list needs none. CPU grid only: on a GPU grid they are
@@ -235,7 +237,8 @@ struct PressureEquations {
 //                          gas_pressure_above_background, or a sealed_gas_blobs list without them; more blobs than the
 //                          buffers hold or the grid has cells; a blob with a gas_volume, background_pressure or
 //                          heat_ratio not above 0 or a value not finite; a blob index past the list (cell_index the
-//                          cell); a gas pressure above the background that an air end reads and that is not finite; a
+//                          cell); a blob whose first_cell_index is not a cell place of that blob; a gas pressure
+//                          above the background that an air end reads and that is not finite; a
 //                          blocking-material face list longer than the buffers'
 //                          max_blocking_material_faces, out of order or range, or a face with no solved end, a
 //                          blocked_area or face_mass not above 0 or not finite, or a velocity or coverage volume rate
