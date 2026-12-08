@@ -1,0 +1,108 @@
+src/fluidity/pressure/liquid_surface_steps.h
+  s_692660330c23af::t_1b19b429767b2b 136-137
+  s_692660330c23af::t_3e533186d6832e 112-115,118-135,138-162,252,563-566,581-582,615,618,670-671
+docs/glossary.md
+  s_692660330c23af::t_7d7498763ced0e 237-241
+docs/known-open-physics.md
+  s_692660330c23af::t_69a4534dfb76dc 4,6-13,15-19
+docs/method-paper/fluidity-method.typ
+  s_692660330c23af::t_cedd799f501df3 4286-4293,4319-4363,4371-4373,4495-4499,4535-4543
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_e128e4cab26393 54,158-163
+src/fluidity/pressure/distance_to_surface_cpu.cc
+  s_692660330c23af::t_343406d94e4d1f 28,87-89,227,230-231,237,243,257-271,303,324-325,329-333,340,346-352,356,360,574-577,590-599,670,692,720-721,796,799
+src/fluidity/pressure/distance_to_surface_gpu.cu
+  s_692660330c23af::t_2a14d2b36972f2 6-11,80-92,139-141,150,157-172,207,239-243,302-315,374,379,392-405,447,451,455-456
+src/fluidity/pressure/distance_to_surface_gpu.h
+  s_692660330c23af::t_55805250d986ad 8-12,16-26,34-35,37-40,44-45,102-107,126-130,140-142,148
+src/fluidity/pressure/distance_to_surface_steps.h
+  s_692660330c23af::t_0d7cf2688d4e7b 4-7,9-12,17-36,40-54,61-65,85,102-105,112,134-136,283-291,307,309,312,328,330,335-366,513-696,703-714,740-742,744,752-830,834-838,846,848,850,853-858,860,862,871-879,883,886-889,892,979-989,996-997,1001,1003,1005,1007-1009,1014-1027,1061-1064,1075,1092,1099-1115
+src/fluidity/pressure/distance_to_surface_steps.shared.gpu_compile.test.cu
+  s_692660330c23af::t_2cd0a6e6b0c4c7 4-9,23-24,40-44,50-51,54
+src/fluidity/pressure/liquid_surface.distance.test.cc
+  s_692660330c23af::t_977c3a9e7cd5ee 39,41,517-519,522-527,535-540,918-920,1492-1493,1543-1544,1546,1549-1553
+src/fluidity/pressure/liquid_surface_cpu.cc
+  s_692660330c23af::t_e195c1f2afe524 543-544
+src/fluidity/pressure/liquid_surface_gpu.h
+  s_692660330c23af::t_3a1cae17936e1c 30-33
+src/fluidity/pressure/liquid_surface_steps.shared.gpu_compile.test.cu
+  s_692660330c23af::t_9ac8881ff36ce1 6-7,61-62
+src/fluidity/pressure/material_boundary_steps.h
+  s_692660330c23af::t_958e6e367a9e78 206-241,243-246,250,255,260-261,265,338-364,369,374,378
+src/fluidity/pressure/pressure_buffers.test.cc
+  s_692660330c23af::t_3bfd1f4abda303 71,75,212-214,308,310,315,412,427
+src/fluidity/pressure/pressure_buffers_access.h
+  s_692660330c23af::t_75deb6cd0ae2b3 53,82-84,91
+src/fluidity/pressure/pressure_buffers_cpu.cc
+  s_692660330c23af::t_6678eb685cf9a2 329-331,343-345
+src/fluidity/pressure/pressure_memory_estimate.cc
+  s_692660330c23af::t_1a5565061440bb 28,236-240,248-249
+src/fluidity/pressure/pressure_memory_estimate.h
+  s_692660330c23af::t_0b0cd1aa03eb36 46-49
+src/fluidity/pressure/pressure_memory_estimate.test.cc
+  s_692660330c23af::t_96359b1a45b2d1 146-147,161-163,179,272-273,276-277,471-476
+src/fluidity/pressure/smoothed_distance_math.h
+  s_692660330c23af::t_3503e945aa9a53 1-129
+src/fluidity/pressure/smoothed_distance_math.shared.gpu_compile.test.cu
+  s_692660330c23af::t_16cc1f5e78b824 1-31
+src/fluidity/pressure/smoothed_distance_math.test.cc
+  s_692660330c23af::t_a7d4c331ba678d 1-72
+src/fluidity/pressure/surface_tension.h
+  s_692660330c23af::t_90efcafb983288 27,40-42,54-58,61-64,68-70,75-78
+src/fluidity/pressure/surface_tension.test.cc
+  s_692660330c23af::t_5323b96c48a9c8 7,160-166
+src/fluidity/pressure/testing/curvature_cells_reference.cc
+  s_692660330c23af::t_4bf5f070b27940 182-244,278
+src/fluidity/pressure/testing/curvature_cells_reference.h
+  s_692660330c23af::t_469ffd5d935b4a 12-14,55,66-67
+src/fluidity/pressure/testing/curvature_cells_reference.test.cc
+  s_692660330c23af::t_4eb3f6a102b3cc 377-380,385,392,396-398,400-409,412-418,423,427-428,437
+src/fluidity/pressure/testing/distance_to_surface_scenes.cc
+  s_692660330c23af::t_0f97a0af99d043 15,17,33,411,425,430-490
+src/fluidity/pressure/testing/distance_to_surface_scenes.h
+  s_692660330c23af::t_fa98633cd767ce 27,49,54,56,64,169,182-203
+src/fluidity/pressure/testing/gas_and_layer_scenes.cc
+  s_692660330c23af::t_51d9aee6b2fd5e 384-390,393
+src/fluidity/pressure/testing/gas_and_layer_scenes.h
+  s_692660330c23af::t_0a782731c081d3 123-126
+src/fluidity/pressure/testing/liquid_surface_scenes.cc
+  s_692660330c23af::t_97c81a2be69daa 733-734
+src/fluidity/pressure/testing/one_piece_scenes.cc
+  s_692660330c23af::t_d4c34e70ae7e17 9,117-129,138,158-159,177-202
+src/fluidity/pressure/testing/one_piece_scenes.h
+  s_692660330c23af::t_87ade3625f5288 20-22,36,75-79
+src/fluidity/pressure/testing/pressure_scenes.cc
+  s_692660330c23af::t_083698ddf9ecd8 807-816
+tests/pressure/CMakeLists.txt
+  s_692660330c23af::t_0dc60bcba38e58 500,502-510,514-515,523-534
+tests/pressure/curvature_cells_on_random_grids.test.cc
+  s_692660330c23af::t_fe53a09536e692 74,194-198,202,207-211,213,216,220
+tests/pressure/distance_to_surface_on_gpu.test.cc
+  s_692660330c23af::t_9d176316841a12 38,77,85-89,107,144-146,148,151-152,155-156,160-163,169-177,191-195
+tests/pressure/distance_to_surface_sets.test.cc
+  s_692660330c23af::t_ffc4fe32386a8a 28,38-39,43,56,214-216,219-238,241,245,254,259-269,274,276-282,290-295,301-302,312-319,337-345,388,435,459-461,525-530,532-535
+tests/pressure/distance_to_surface_steps_in_every_thread_order.test.cc
+  s_692660330c23af::t_904f17f0e5fd12 77,80,166-170,184-188,280-295,330,335,372-376,579-580,616
+tests/pressure/pressure_scenes_gas_and_two_liquids.test.cc
+  s_692660330c23af::t_f50ec5fd8482d0 401-410,430-438,440-442,475-479,484-487,496-512,516-524,528
+tests/pressure/pressure_scenes_one_piece.test.cc
+  s_692660330c23af::t_418df6f5c0c32f 581,590-593,606,609-610,613-615,618-619,633-634,660,663,665-671,679-706,711-715,723-783,785-794
+tests/pressure/smoothed_distance.test.cc
+  s_692660330c23af::t_fcda770006c066 1-369
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "1c48f0b2fef54061877f5d0d6190d623996dd0a1",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
