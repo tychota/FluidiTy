@@ -169,9 +169,14 @@ enum class BoxBuffers : std::uint8_t {
   kLeaveOut,  // No buffers: `held` stays empty. For a box too big for them, whose arrays only a GPU mirror reads.
 };
 
-// Builds the box scene of `cell_count` cells of 0.1 m, every cell solid, every piece closed. Null when a builder
-// failed.
-std::unique_ptr<BoxScene> BuildBoxScene(grid::CellCoord cell_count, BoxBuffers buffers = BoxBuffers::kBuild);
+// Builds the box scene of `cell_count` cells of 0.1 m, every cell solid, every piece closed. The buffers hold
+// `max_blocking_material_faces` blocking-material faces (BufferSizes::max_blocking_material_faces; 0 holds none). Null
+// when a builder failed.
+std::unique_ptr<BoxScene> BuildBoxScene(
+    grid::CellCoord cell_count,
+    BoxBuffers buffers = BoxBuffers::kBuild,
+    std::uint32_t max_blocking_material_faces = 0
+);
 
 // The full box of 4 x 4 x 4 cells of 0.1 m: every cell holds liquid, every inner piece is open, the sides are closed
 // and nothing can be squeezed (bulk stiffness +infinity), so the whole box is one sealed blob of 0.064 m3.

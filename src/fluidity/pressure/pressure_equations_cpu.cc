@@ -83,11 +83,11 @@ std::expected<void, PressureFailure> CheckInputsAreGiven(const EquationInputs& i
   return {};
 }
 
-// For this file only: step 2. Checks the inputs of the gas group: this build reads no material face and no sealed gas
-// blob, and the two arrays of the tracked gas come together or not at all.
+// For this file only: step 2. Checks the inputs of the gas group: this build reads no sealed gas blob, and the two
+// arrays of the tracked gas come together or not at all.
 std::expected<void, PressureFailure> CheckGasGroupIsNotGiven(const EquationInputs& inputs) {
-  const bool is_gas_group_given = !inputs.blocking_material_faces.empty() || !inputs.sealed_gas_blobs.empty()
-      || inputs.sealed_gas_blob_of_cell != nullptr || inputs.gas_pressure_above_background != nullptr;
+  const bool is_gas_group_given = !inputs.sealed_gas_blobs.empty() || inputs.sealed_gas_blob_of_cell != nullptr
+      || inputs.gas_pressure_above_background != nullptr;
   if (is_gas_group_given) {
     return BuildFailure(PressureError::kBadInput);
   }
@@ -186,6 +186,49 @@ CheckArraysHoldTheGrid(const EquationInputs& inputs, const PressureBuffers& buff
     }
     previous_face_place = face_place;
     is_first = false;
+  }
+  return {};
+}
+
+// For this file only: step 5b. Checks the list of blocking-material faces before the first write: it fits the buffers
+// (at most max_blocking_material_faces), it is on a CPU grid (the GPU half comes later: kRunOnCallFailed), every face
+// piece is below the face places of the grid, and the faces ascend by (face_piece_index, material_set), each pair once.
+// kBadInput at the first failing face's piece, or with the count as magnitude when the list is too long.
+std::expected<void, PressureFailure>
+CheckMaterialFacesAreListed(const EquationInputs& inputs, const PressureBuffers& buffers) {
+  const std::span<const BlockingMaterialFace> faces = inputs.blocking_material_faces;
+  if (faces.empty()) {
+    return {};
+  }
+  if (inputs.grid->run_on() != RunOn::kCpu) {
+    return BuildFailure(PressureError::kRunOnCallFailed, static_cast<double>(faces.size()));
+  }
+  const PressureArrays& arrays = ToPressureArrays(buffers);
+  const bool do_faces_fit = faces.size() <= arrays.blocking_material_faces.size()
+      && faces.size() <= arrays.blocking_material_face_coefficients.size()
+      && arrays.blocking_material_face_end_equations.size() == 2
+      && faces.size() <= arrays.blocking_material_face_end_equations[0].size()
+      && faces.size() <= arrays.blocking_material_face_end_equations[1].size()
+      && faces.size() <= arrays.blocking_material_face_flows_before_pressure.size();
+  if (!do_faces_fit) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(faces.size()));
+  }
+  const std::size_t face_place_count =
+      std::size_t{inputs.grid->counts().cell_blocks} * static_cast<std::size_t>(grid::kFacePlacesPerBlock);
+  for (std::size_t index = 0; index < faces.size(); ++index) {
+    const std::uint32_t face_place = faces[index].face_piece_index.value;
+    const bool is_in_range = face_place < face_place_count;
+    bool is_in_order = true;
+    if (index > 0) {
+      const BlockingMaterialFace& previous = faces[index - 1];
+      is_in_order = previous.face_piece_index.value < face_place
+          || (previous.face_piece_index.value == face_place && previous.material_set < faces[index].material_set);
+    }
+    if (!is_in_range || !is_in_order) {
+      return std::unexpected(
+          ToConnectionItemFailure(PressureError::kBadInput, static_cast<double>(face_place), face_place)
+      );
+    }
   }
   return {};
 }
@@ -314,6 +357,33 @@ std::expected<void, PressureFailure> ApplyBalancePass(
   return {};
 }
 
+// For this file only: the pass of the blocking-material faces on the CPU (after kPassBalances, before the sums are
+// checked). Copies the faces to the buffers, and for each in input order writes its coefficients, the equation of each
+// end and its flow before pressure (A u - coverage_volume_rate, m3/s), then adds it to the balances of its solved ends
+// (ApplyMaterialFaceToBalances). A face that ComputeMaterialFaceAt rejects fails with its piece. Reads and writes the
+// buffers' blocking_material_faces, blocking_material_face_coefficients, blocking_material_face_end_equations (both)
+// and blocking_material_face_flows_before_pressure; the end pressures and the velocities after pressure are the
+// solve's and stay untouched.
+std::expected<void, PressureFailure>
+ApplyMaterialFacePass(const EquationInputs& inputs, const EquationCall& call, PressureArrays& arrays) {
+  const std::span<const BlockingMaterialFace> faces = inputs.blocking_material_faces;
+  for (std::size_t index = 0; index < faces.size(); ++index) {
+    const MaterialFaceResult result = ComputeMaterialFaceAt(call, faces[index]);
+    if (result.error != PressureError::kNone) {
+      return std::unexpected(
+          ToConnectionItemFailure(result.error, result.magnitude, faces[index].face_piece_index.value)
+      );
+    }
+    arrays.blocking_material_faces.data()[index] = faces[index];
+    arrays.blocking_material_face_coefficients.data()[index] = result.coefficients;
+    arrays.blocking_material_face_end_equations[0].data()[index] = result.equation_low;
+    arrays.blocking_material_face_end_equations[1].data()[index] = result.equation_high;
+    arrays.blocking_material_face_flows_before_pressure.data()[index] = result.flow_before_pressure;
+    ApplyMaterialFaceToBalances(result, arrays.cell_equations.data());
+  }
+  return {};
+}
+
 // For this file only: pass kPassBalanceSums on the CPU. After every face piece is added, checks in ascending equation
 // order (the order of the cell places) that the flow imbalance and the own weight of each cell are finite: a sum of
 // finite pieces can still overflow. Fails kNotFinite at the lowest such cell.
@@ -378,19 +448,46 @@ ApplyPushPass(std::span<const FreeSolidPush> pushes, std::size_t free_solid_coun
   return {};
 }
 
+// For this file only: the equations at the two ends of each blocking-material face (the buffers' end arrays),
+// kNoEquation for an unsolved end. `count` entries each.
+struct MaterialFaceEnds {
+  const std::uint32_t* low = nullptr;
+  const std::uint32_t* high = nullptr;
+  std::uint32_t count = 0;
+};
+
+// For this file only: one label pass over the blocking-material faces with two solved ends, which join their two
+// equations as a connection does. Returns whether a label was lowered.
+bool ApplyMaterialFaceJoins(std::uint32_t* labels, const MaterialFaceEnds& material_ends) {
+  bool is_changed = false;
+  for (std::uint32_t face = 0; face < material_ends.count; ++face) {
+    const std::uint32_t low = material_ends.low[face];
+    const std::uint32_t high = material_ends.high[face];
+    if (low == kNoEquation || high == kNoEquation) {
+      continue;
+    }
+    const bool is_low_lowered = ApplySmallestLabel(labels, low, &high, 1);
+    const bool is_high_lowered = ApplySmallestLabel(labels, high, &low, 1);
+    is_changed = is_changed || is_low_lowered || is_high_lowered;
+  }
+  return is_changed;
+}
+
 // For this file only: the label passes of the blobs. labels[equation] starts as the equation index; each pass lowers a
 // label over the connections between two equation cells and over the consecutive pushes of one free solid (the cells
-// that push one solid are one set), then by pointer jumping, until a pass changes nothing: the label of each equation
-// is then the smallest equation index of its blob, which is the smallest cell place, since the equations ascend with
-// the cells. A set of n equations is settled after n passes and the next pass sees no change; more than n + 2 passes
-// contradicts the steps (kInternalFault). Cost: a pass visits every connection, so this reference half of the CPU is
-// O(equations x connections) in the worst case, as the air pocket search.
+// that push one solid are one set), over the blocking-material faces with two solved ends, then by pointer jumping,
+// until a pass changes nothing: the label of each equation is then the smallest equation index of its blob, which is
+// the smallest cell place, since the equations ascend with the cells. A set of n equations is settled after n passes
+// and the next pass sees no change; more than n + 2 passes contradicts the steps (kInternalFault). Cost: a pass visits
+// every connection, so this reference half of the CPU is O(equations x connections) in the worst case, as the air
+// pocket search.
 std::expected<void, PressureFailure> ApplyBlobLabelPasses(
     std::uint32_t* labels,
     std::uint32_t equation_count,
     const CellConnection* connections,
     std::uint32_t connection_count,
-    std::span<const FreeSolidPush> pushes
+    std::span<const FreeSolidPush> pushes,
+    const MaterialFaceEnds& material_ends
 ) {
   for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
     labels[equation] = equation;
@@ -408,6 +505,7 @@ std::expected<void, PressureFailure> ApplyBlobLabelPasses(
       const bool is_high_lowered = ApplySmallestLabel(labels, high, &low, 1);
       is_changed = is_changed || is_low_lowered || is_high_lowered;
     }
+    is_changed = ApplyMaterialFaceJoins(labels, material_ends) || is_changed;
     for (std::size_t push = 1; push < pushes.size(); ++push) {
       if (pushes[push].solid_index != pushes[push - 1].solid_index) {
         continue;
@@ -457,11 +555,15 @@ std::expected<std::uint32_t, PressureFailure> ApplyBlobNumbering(PressureArrays&
 }
 
 // For this file only: the class of each blob. A blob takes the strongest class its parts offer: kHasReferencePressure
-// when one of its connections has an air end, kCanBeSqueezed when one of its cells has a squeeze allowance above 0,
-// else it stays kSealed.
-// clang-tidy: the number of equations and the number of connections are two counts, in that order.
-// NOLINTBEGIN(bugprone-easily-swappable-parameters)
-void ApplyBlobClasses(PressureArrays& arrays, std::uint32_t equation_count, std::uint32_t connection_count) {
+// when one of its connections has an air end or one of its blocking-material faces has one solved end, kCanBeSqueezed
+// when one of its cells has a squeeze allowance above 0, else it stays kSealed. clang-tidy: the number of equations and
+// the number of connections are two counts, in that order. NOLINTBEGIN(bugprone-easily-swappable-parameters)
+void ApplyBlobClasses(
+    PressureArrays& arrays,
+    std::uint32_t equation_count,
+    std::uint32_t connection_count,
+    const MaterialFaceEnds& material_ends
+) {
   const CellEquation* cell_equations = arrays.cell_equations.data();
   PressureBlob* blobs = arrays.blobs.data();
   for (std::uint32_t index = 0; index < connection_count; ++index) {
@@ -472,6 +574,17 @@ void ApplyBlobClasses(PressureArrays& arrays, std::uint32_t equation_count, std:
       continue;
     }
     const std::uint32_t equation = is_low_air ? connection.equation_high : connection.equation_low;
+    PressureBlob& blob = blobs[cell_equations[equation].blob_index];
+    blob.blob_class = ComputeStrongerBlobClass(blob.blob_class, BlobClass::kHasReferencePressure);
+  }
+  // A blocking-material face with one solved end is a reference end (C2 (a)): its g holds the blob's pressure.
+  for (std::uint32_t face = 0; face < material_ends.count; ++face) {
+    const std::uint32_t low = material_ends.low[face];
+    const std::uint32_t high = material_ends.high[face];
+    if ((low == kNoEquation) == (high == kNoEquation)) {
+      continue;
+    }
+    const std::uint32_t equation = low == kNoEquation ? high : low;
     PressureBlob& blob = blobs[cell_equations[equation].blob_index];
     blob.blob_class = ComputeStrongerBlobClass(blob.blob_class, BlobClass::kHasReferencePressure);
   }
@@ -588,6 +701,7 @@ std::expected<std::uint32_t, PressureFailure> BuildBlobsOfEquations(
     std::uint32_t equation_count,
     std::uint32_t connection_count,
     std::span<const FreeSolidPush> pushes,
+    const MaterialFaceEnds& material_ends,
     SealedBlobCheck sealed_blob_check,
     double max_volume_error_rate
 ) {
@@ -596,7 +710,8 @@ std::expected<std::uint32_t, PressureFailure> BuildBlobsOfEquations(
           equation_count,
           arrays.connections.data(),
           connection_count,
-          pushes
+          pushes,
+          material_ends
       );
       !labelled.has_value()) {
     return std::unexpected(labelled.error());
@@ -605,7 +720,7 @@ std::expected<std::uint32_t, PressureFailure> BuildBlobsOfEquations(
   if (!blob_count.has_value()) {
     return blob_count;
   }
-  ApplyBlobClasses(arrays, equation_count, connection_count);
+  ApplyBlobClasses(arrays, equation_count, connection_count, material_ends);
   if (const std::expected<void, PressureFailure> filled = ApplyBlobFilledVolumes(arrays, equation_count, *blob_count);
       !filled.has_value()) {
     return std::unexpected(filled.error());
@@ -680,6 +795,10 @@ BuildOnCpu(const EquationInputs& inputs, EquationCall& call, PressureArrays& arr
       !balanced.has_value()) {
     return std::unexpected(balanced.error());
   }
+  if (const std::expected<void, PressureFailure> material_faces_applied = ApplyMaterialFacePass(inputs, call, arrays);
+      !material_faces_applied.has_value()) {
+    return std::unexpected(material_faces_applied.error());
+  }
   if (const std::expected<void, PressureFailure> summed =
           ApplyBalanceSumPass(arrays.cell_equations.data(), call.equation_count);
       !summed.has_value()) {
@@ -695,11 +814,18 @@ BuildOnCpu(const EquationInputs& inputs, EquationCall& call, PressureArrays& arr
       !checked_pushes.has_value()) {
     return std::unexpected(checked_pushes.error());
   }
+  const auto material_face_count = static_cast<std::uint32_t>(inputs.blocking_material_faces.size());
+  const MaterialFaceEnds material_ends = {
+      .low = material_face_count > 0 ? arrays.blocking_material_face_end_equations[0].data() : nullptr,
+      .high = material_face_count > 0 ? arrays.blocking_material_face_end_equations[1].data() : nullptr,
+      .count = material_face_count,
+  };
   const std::expected<std::uint32_t, PressureFailure> blob_count = BuildBlobsOfEquations(
       arrays,
       *equation_count,
       *connection_count,
       inputs.free_solid_pushes,
+      material_ends,
       inputs.sealed_blob_check,
       inputs.max_volume_error_rate
   );
@@ -1443,6 +1569,10 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
       !checked.has_value()) {
     return std::unexpected(checked.error());
   }
+  if (const std::expected<void, PressureFailure> checked = CheckMaterialFacesAreListed(inputs, buffers);
+      !checked.has_value()) {
+    return std::unexpected(checked.error());
+  }
   if (const std::expected<void, PressureFailure> checked = CheckProcessors(inputs, buffers); !checked.has_value()) {
     return std::unexpected(checked.error());
   }
@@ -1480,6 +1610,8 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
       .step_duration = inputs.geometry.step_duration,
       .surface_tension_with_air = inputs.surface_tension_with_air,
       .lightest_density = inputs.lightest_density,
+      .blocking_material_faces = inputs.blocking_material_faces.data(),
+      .blocking_material_face_count = static_cast<std::uint32_t>(inputs.blocking_material_faces.size()),
   };
   EquationCounts counts;
 #if defined(FLUIDITY_HAS_GPU)
@@ -1512,6 +1644,15 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
   record.guided_inverse_masses = arrays.guided_inverse_masses.data();
   record.free_solid_push_sums = arrays.free_solid_push_sums.data();
   record.free_solid_count = static_cast<std::uint32_t>(inputs.free_solids.size());
+  const auto material_face_count = static_cast<std::uint32_t>(inputs.blocking_material_faces.size());
+  record.material_face_count = material_face_count;
+  record.material_faces = material_face_count > 0 ? arrays.blocking_material_faces.data() : nullptr;
+  record.material_face_coefficients =
+      material_face_count > 0 ? arrays.blocking_material_face_coefficients.data() : nullptr;
+  record.material_face_end_low =
+      material_face_count > 0 ? arrays.blocking_material_face_end_equations[0].data() : nullptr;
+  record.material_face_end_high =
+      material_face_count > 0 ? arrays.blocking_material_face_end_equations[1].data() : nullptr;
   record.cell_block_count = staggered_grid.counts().cell_blocks;
   record.tables = staggered_grid.tables(run_on);
   record.run_on = run_on;
@@ -1530,7 +1671,7 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
       .arrays = &record,
       .build_number = record.builds_finished,
       .step_try = inputs.geometry.step_try,
-      .blocking_material_face_count = 0,
+      .blocking_material_face_count = material_face_count,
       .sealed_gas_blob_count = 0,
       .free_solid_pushes = inputs.free_solid_pushes,
   };

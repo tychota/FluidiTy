@@ -17,9 +17,15 @@
 //   connection every field, and G of each free solid (once per build, in the buffers). Then step 16: the blobs, the
 //   connected bodies of liquid: PressureEquations::blobs and the blob_index of each equation. A blob is joined
 //   through the connections between two equation cells and through the cells that push one free solid; its label is
-//   the smallest cell place of its cells, and the blobs are ordered by it. It reads no material faces and no sealed
-//   gas blobs: a non-empty blocking_material_faces or sealed_gas_blobs, or a non-null sealed_gas_blob_of_cell or
-//   gas_pressure_above_background, is kBadInput.
+//   the smallest cell place of its cells, and the blobs are ordered by it. It reads blocking-material faces (C2 (a)):
+//   each solved end of a face gets g = step_duration blocked_area^2 / face_mass in its own weight, and the face's flow
+//   A velocity_before_pressure - coverage_volume_rate replaces the coverage part in its flow imbalance. A face between
+//   two equation cells joins their blobs; a face with one solved end is a reference end. It reads no sealed gas blobs:
+//   a non-empty sealed_gas_blobs, or a non-null sealed_gas_blob_of_cell or gas_pressure_above_background, is
+//   kBadInput.
+//   Example (material face): two liquid cells of 0.1 m with the piece between them blocked by a material of A 0.01 m2
+//   and m 0.5 kg, in a step of 0.01 s: g = 0.01 x 0.01^2 / 0.5 = 2e-6 m3/(Pa s) in the own weight of each cell, one
+//   blob, and no connection between them.
 //   Example (step 16): two liquid cells joined by one open piece, with a piece to air above the upper one, are one
 //   blob of class kHasReferencePressure. The same two cells closed in on every other side, nothing squeezable, are a
 //   kSealed blob: the rates of its cells must add up to 0 (within max_volume_error_rate x its filled volume), since
@@ -119,8 +125,13 @@ struct EquationInputs {
   SealedBlobCheck sealed_blob_check = SealedBlobCheck::kWhenBuilt;  // Copied to PressureEquations.
   double lightest_density = 0;  // kg/m3. The density of a cell with no particle and no neighbour with mass.
   double max_volume_error_rate = 2e-5;  // 1/s, finite and not negative. Copied to PressureEquations.
-  // Not supported yet: a non-empty list, or a non-null pointer below, is kBadInput.
+  // CPU memory, sorted by (face_piece_index, material_set), each pair once, at most the buffers'
+  // max_blocking_material_faces, each face piece below the face places and with at least one end that is an equation
+  // cell (kBadInput otherwise, with the face piece), blocked_area and face_mass finite and above 0, the velocity and
+  // the coverage volume rate finite. A face may lie on a piece that is also a connection. Copied to the buffers. Not
+  // supported on a GPU grid yet: a non-empty list there is kRunOnCallFailed.
   std::span<const BlockingMaterialFace> blocking_material_faces;
+  // Not supported yet: a non-empty list, or a non-null pointer below, is kBadInput.
   std::span<const SealedGasBlob> sealed_gas_blobs;
   const grid::CellValues<std::uint32_t>* sealed_gas_blob_of_cell = nullptr;
   const grid::CellValues<double>* gas_pressure_above_background = nullptr;
@@ -147,7 +158,7 @@ struct PressureEquations {
   // valid.
   std::uint64_t build_number = 0;
   std::uint64_t step_try = 0;  // The geometry's step_try.
-  std::uint32_t blocking_material_face_count = 0;  // 0 until material faces are supported.
+  std::uint32_t blocking_material_face_count = 0;  // The faces of EquationInputs::blocking_material_faces.
   std::uint32_t sealed_gas_blob_count = 0;  // 0 until sealed gas blobs are supported.
   // The input's view of the free solid pushes (sorted by solid_index, then equation_index): the solve needs them for
   // the rank-one term of each free solid. The caller keeps the array alive and unchanged as long as the equations are
@@ -205,8 +216,11 @@ struct PressureEquations {
 //   check and before pass kPassEquations; the failure is the same kBadInput at the first failing entry.
 // Fails: kBadInput         a null grid, array or geometry pointer; a step duration that is not finite and above 0; a
 //                          surface tension, max_volume_error_rate or lightest_density (when used) out of range; one of
-//                          the two gas arrays given; a non-empty blocking_material_faces or sealed_gas_blobs, a
-//                          non-null sealed_gas_blob_of_cell or gas_pressure_above_background; a range that is not the
+//                          the two gas arrays given; a non-empty sealed_gas_blobs, a non-null sealed_gas_blob_of_cell
+//                          or gas_pressure_above_background; a blocking-material face list longer than the buffers'
+//                          max_blocking_material_faces, out of order or range, or a face with no solved end, a
+//                          blocked_area or face_mass not above 0 or not finite, or a velocity or coverage volume rate
+//                          not finite (face_piece_index the face's piece); a range that is not the
 //                          whole grid; unsorted material boundaries, one outside the grid or at a piece that is not a
 //                          connection between two equation cells; a pocket index that names no pocket; a density,
 //                          carried pressure, velocity or added volume rate that is not finite, or a density below 0;
@@ -241,7 +255,8 @@ struct PressureEquations {
 //                          cell place, magnitude the rate (m3/s, signed), limit the limit (m3/s); the lowest blob is
 //                          reported. With kWhenRatesApplied the build only records the rate
 //        kRunOnCallFailed  the grid, the buffers and the arrays are not on one processor, or that processor cannot run
-//                          (CheckCallIsOnOneProcessor), or a GPU call failed
+//                          (CheckCallIsOnOneProcessor), or a GPU call failed, or a blocking-material face is given on a
+//                          GPU grid (until the GPU half is written)
 //        kInternalFault    a face piece or equation index the tables and the snapshot contradict, which no input causes
 //        On failure the buffers hold no valid equations: an earlier PressureEquations on them is stale, and
 //        ToPressureArrays(buffers).equations_build_number is 0.

@@ -12,8 +12,11 @@
 //
 // Every piece (this header and pressure/coupled_solve_pieces.h) fails kWrongStageOrder on equations that are not
 // current and kWrongGridVersion on arrays of another grid version, and a failed piece leaves its output arrays with
-// unspecified values; it changes nothing else. Material faces and sealed gas blobs come with the gas group: no build
-// gives them yet, so no piece of this task reads their terms. 0 on a face piece with no connection: its velocity is
+// unspecified values; it changes nothing else. Blocking-material faces are accepted (CPU equations only, until the GPU
+// half): ComputeFaceInertia, ComputePressurePush, ApplyPressure and ComputeFlowImbalance leave them out (the flow of
+// the liquid's velocity only; a material face's velocity before pressure is already in the build's flow imbalance), and
+// CheckFlowImbalance counts each face's flow after the pressure, recovered from `pressure`. Sealed gas blobs come with
+// the gas group: no build gives them yet. 0 on a face piece with no connection: its velocity is
 // given, not solved. The pieces run on the processor of the equations (the CPU, or the GPU in a build with GPU code,
 // pressure/solve_pieces_gpu.h): every array must be on it, else kRunOnCallFailed. A check (CheckFlowImbalance)
 // overwrites solve vectors 2 to 6 of the buffers and block_partials, on either processor, so a solver restarts from the
@@ -149,8 +152,11 @@ std::expected<void, PressureFailure> ComputeFlowImbalance(
 //   ComputeVolumeError with GivenTerms::kIncluded, so the solid volume rates and the added volume rate count as the
 //   build recorded them), and `pressure` enters in the squeeze term and in the free solids' term. For each cell with
 //   an equation, in ascending cell place:
-//     volume_error = flow_imbalance + added_volume_rate - squeeze_allowance (p - carried_pressure)
-//                    - free_solid_outflow_rate                                                     (m3/s)
+//     volume_error = flow_imbalance + material_flow_change + added_volume_rate
+//                    - squeeze_allowance (p - carried_pressure) - free_solid_outflow_rate         (m3/s)
+//   material_flow_change is 0 unless the equations hold blocking-material faces: each face carries A (u_k - u) =
+//   g (p_low - p_high) (an unsolved end at pressure 0) from its low end to its high end, so the low end loses and
+//   the high end gains it; u_k is the face's velocity after the pressure, recovered from `pressure`, never read.
 //     rate         = |volume_error| / filled_volume                                                   (1/s)
 //   free_solid_outflow_rate is 0 unless the equations hold free solids (EquationArrays::free_solid_count above 0).
 //   Then the check computes it from `pressure` and the pushes of `equations` (free_solid_pushes): the push sums P of

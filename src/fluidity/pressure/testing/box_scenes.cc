@@ -37,7 +37,8 @@ BufferSizes BuildSizesForBlocks(std::uint32_t block_count) {
   };
 }
 
-std::unique_ptr<BoxScene> BuildBoxScene(grid::CellCoord cell_count, BoxBuffers buffers) {
+std::unique_ptr<BoxScene>
+BuildBoxScene(grid::CellCoord cell_count, BoxBuffers buffers, std::uint32_t max_blocking_material_faces) {
   auto built_grid = BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, kBoxCellWidth, cell_count);
   if (!built_grid.has_value()) {
     return nullptr;
@@ -52,7 +53,9 @@ std::unique_ptr<BoxScene> BuildBoxScene(grid::CellCoord cell_count, BoxBuffers b
   scene->snapshot = std::move(*snapshot);
   scene->arrays = std::move(*arrays);
   if (buffers == BoxBuffers::kBuild) {
-    auto held = BuildHeldPressureBuffers(BuildSizesForBlocks(scene->block_count), RunOn::kCpu);
+    BufferSizes sizes = BuildSizesForBlocks(scene->block_count);
+    sizes.max_blocking_material_faces = max_blocking_material_faces;
+    auto held = BuildHeldPressureBuffers(sizes, RunOn::kCpu);
     if (!held.has_value()) {
       return nullptr;
     }

@@ -47,7 +47,9 @@ struct CellEquation {
   double squeeze_allowance = 0;  // m3/(Pa s) = filled_volume / (bulk_stiffness step_duration). 0: none.
   double carried_pressure = 0;  // Pa. Pressure brought into this step; also the starting guess.
   double flow_imbalance_before_pressure = 0;  // m3/s, inflow minus outflow, liquid and solid parts.
-  double own_weight = 0;  // m3/(Pa s): squeeze_allowance plus flow_per_pressure of every connection.
+  // m3/(Pa s): squeeze_allowance plus flow_per_pressure of every connection, then g of every blocking-material face
+  // that has this cell's equation at an end.
+  double own_weight = 0;
 };
 
 // The term that couples two cells: one per face piece with open_area > 0 that touches an equation cell. 80 bytes.

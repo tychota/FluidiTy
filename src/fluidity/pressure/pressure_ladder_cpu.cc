@@ -88,6 +88,31 @@ double ComputeConnectionWeight(const CellConnection& connection, const double* c
   return connection.flow_per_pressure * connection_scale[connection.face_piece_index.value];
 }
 
+// For this file only: whether the blocking-material face `face` has both ends solved, so it adds a pair weight to rung
+// 0; a face with one solved end adds to the own weight of that end instead.
+bool ComputeIsMaterialFacePair(const EquationArrays& record, std::uint32_t face) {
+  return record.material_face_end_low[face] != kNoEquation && record.material_face_end_high[face] != kNoEquation;
+}
+
+// For this file only: how many pairs the blocking-material faces add to rung 0 beyond the connections: one for each
+// piece that has a face with two solved ends and no connection (the faces of one piece are adjacent in the list, so
+// they share the pair). A face on a piece that is a connection adds to that connection's weight and makes no pair.
+std::uint32_t CountMaterialOnlyPairs(const EquationArrays& record) {
+  std::uint32_t pair_count = 0;
+  std::uint32_t last_piece = grid::kNoIndex;
+  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+    const std::uint32_t piece = record.material_faces[face].face_piece_index.value;
+    if (!ComputeIsMaterialFacePair(record, face) || piece == last_piece) {
+      continue;
+    }
+    if (FindConnectionAt(record.connections, record.connection_count, piece) == nullptr) {
+      ++pair_count;
+      last_piece = piece;
+    }
+  }
+  return pair_count;
+}
+
 // For this file only: everything one build reads and writes, so the stages take one argument.
 struct LadderBuild {
   const PressureEquations* equations = nullptr;
@@ -96,11 +121,18 @@ struct LadderBuild {
   const double* connection_scale = nullptr;  // By face place, or null for 1.
   std::uint32_t equation_count = 0;
   std::uint32_t connection_count = 0;
+  // The pairs of rung 0 that blocking-material faces with two solved ends add beyond the connections, on pieces that
+  // are no connection (CountMaterialOnlyPairs). Rung 0 lists connection_count connections, then these.
+  std::uint32_t material_pair_count = 0;
   std::uint32_t blob_count = 0;
   std::uint32_t block_count = 0;
-  // The weights of the connections of rung 0, in the tail of ladder_connection_weights: the tail is free while rung 1
-  // is built, since rung 1 has at most one connection for each connection of rung 0.
+  // The weights of the pairs of rung 0 (the connections, then the material-only pairs), in the tail of
+  // ladder_connection_weights: the tail is free while rung 1 is built, since rung 1 has at most one connection for each
+  // pair of rung 0. A connection's weight includes g of the faces on its piece (C2 (e)).
   double* weights_zero = nullptr;
+  // The ends of the material-only pairs of rung 0 as ToConnectionKey(equation, equation), in the tail of
+  // ladder_connection_ends (free while rung 1 is built, as the weights are): entry j is pair connection_count + j.
+  std::uint64_t* material_pair_ends_zero = nullptr;
   // The own weight of each equation on rung 0 (squeeze allowance and the air ends' weights), in group_totals.
   double* anchors_zero = nullptr;
   // The blob of each cell of the rung just built, and the room for the blob of each cell of the next one. Swapped after
@@ -181,9 +213,10 @@ std::expected<void, PressureFailure> CheckInputs(
     return BuildFailure(PressureError::kBadInput);
   }
   const std::size_t ladder_connection_room = arrays.ladder_connection_weights.size();
-  if (ladder_connection_room < 2 * std::size_t{equations.connection_count}
-      || arrays.ladder_connection_ends.size() < ladder_connection_room) {
-    return BuildNoRoomFailure(2 * std::uint64_t{equations.connection_count}, ladder_connection_room, sizeof(double));
+  const std::uint64_t pair_count =
+      std::uint64_t{equations.connection_count} + CountMaterialOnlyPairs(arrays.equation_arrays);
+  if (ladder_connection_room < 2 * pair_count || arrays.ladder_connection_ends.size() < ladder_connection_room) {
+    return BuildNoRoomFailure(2 * pair_count, ladder_connection_room, sizeof(double));
   }
   return {};
 }
@@ -212,8 +245,54 @@ std::expected<void, PressureFailure> CheckScales(const LadderBuild& build) {
   return {};
 }
 
-// For this file only: build stage 3. Writes the weights of the connections of rung 0 and the own weight of each
-// equation (its squeeze allowance and the weights of its connections to air ends, in ascending face piece).
+// For this file only: adds g of every blocking-material face to the diagonal (by equation index) of each solved end, in
+// input order. Rung 0's diagonal holds the material's weight whether the face has one solved end or two.
+void ApplyMaterialFaceDiagonals(const EquationArrays& record, double* diagonals) {
+  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+    const double weight = record.material_face_coefficients[face].flow_per_pressure;
+    if (record.material_face_end_low[face] != kNoEquation) {
+      diagonals[record.material_face_end_low[face]] += weight;
+    }
+    if (record.material_face_end_high[face] != kNoEquation) {
+      diagonals[record.material_face_end_high[face]] += weight;
+    }
+  }
+}
+
+// For this file only: build stage 3b. Adds the blocking-material faces to rung 0 (C2 (e)), unscaled: g of a face with
+// one solved end goes to that end's own weight; g of a face with two solved ends goes to the pair weight of its piece,
+// the connection's weight when the piece is a connection, else a pair after the connections (the faces of one piece are
+// adjacent and share it).
+void ApplyMaterialFacesToRungZero(const LadderBuild& build) {
+  const EquationArrays& record = build.arrays->equation_arrays;
+  std::uint32_t pair_count = 0;
+  std::uint32_t last_pair_piece = grid::kNoIndex;
+  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+    const std::uint32_t low = record.material_face_end_low[face];
+    const std::uint32_t high = record.material_face_end_high[face];
+    const double weight = record.material_face_coefficients[face].flow_per_pressure;
+    if (!ComputeIsMaterialFacePair(record, face)) {
+      build.anchors_zero[low == kNoEquation ? high : low] += weight;
+      continue;
+    }
+    const std::uint32_t piece = record.material_faces[face].face_piece_index.value;
+    const CellConnection* connection = FindConnectionAt(record.connections, record.connection_count, piece);
+    if (connection != nullptr) {
+      build.weights_zero[connection - record.connections] += weight;
+    } else if (piece == last_pair_piece) {
+      build.weights_zero[build.connection_count + pair_count - 1] += weight;
+    } else {
+      build.weights_zero[build.connection_count + pair_count] = weight;
+      build.material_pair_ends_zero[pair_count] = ToConnectionKey(std::min(low, high), std::max(low, high));
+      last_pair_piece = piece;
+      ++pair_count;
+    }
+  }
+}
+
+// For this file only: build stage 3. Writes the weights of the pairs of rung 0 (the connections' weights) and the own
+// weight of each equation (its squeeze allowance and the weights of its connections to air ends, in ascending face
+// piece), then adds the blocking-material faces.
 void ApplyRungZeroWeights(const LadderBuild& build) {
   const PressureArrays& arrays = *build.arrays;
   const CellEquation* cell_equations = arrays.cell_equations.data();
@@ -231,6 +310,7 @@ void ApplyRungZeroWeights(const LadderBuild& build) {
       build.anchors_zero[connection.equation_low] += weight;
     }
   }
+  ApplyMaterialFacesToRungZero(build);
 }
 
 // For this file only: build stage 4. Checks that each equation of a blob above kMaxDirectSolveCells equations, whose
@@ -257,6 +337,7 @@ CheckSmoothedDiagonals(const LadderBuild& build, const std::uint32_t* counts_of_
       diagonals[connection.equation_high] += weight;
     }
   }
+  ApplyMaterialFaceDiagonals(build.arrays->equation_arrays, diagonals);
   for (std::uint32_t equation_index = 0; equation_index < build.equation_count; ++equation_index) {
     const bool is_smoothed = counts_of_blobs[cell_equations[equation_index].blob_index] > kMaxDirectSolveCells;
     if (is_smoothed && !(diagonals[equation_index] > 0.0)) {
@@ -514,7 +595,7 @@ std::expected<void, PressureFailure> ApplyCoarseConnections(LadderBuild& build, 
   const std::uint32_t* coarse_of_lower = arrays.ladder_coarse_cell_of_cell.data() + this_rung.first_member;
   const bool is_lower_rung_zero = rung == 1;
   const std::uint32_t lower_connection_count =
-      is_lower_rung_zero ? build.connection_count : ladder.rungs[rung - 1].connection_count;
+      is_lower_rung_zero ? build.connection_count + build.material_pair_count : ladder.rungs[rung - 1].connection_count;
   const std::uint32_t lower_first_connection = is_lower_rung_zero ? 0 : ladder.rungs[rung - 1].first_connection;
   const CellConnection* connections = arrays.connections.data();
   const std::uint64_t* lower_ends = arrays.ladder_connection_ends.data() + lower_first_connection;
@@ -526,12 +607,16 @@ std::expected<void, PressureFailure> ApplyCoarseConnections(LadderBuild& build, 
   for (std::uint32_t place = 0; place < lower_connection_count; ++place) {
     std::uint32_t low_cell = 0;
     std::uint32_t high_cell = 0;
-    if (is_lower_rung_zero) {
+    if (is_lower_rung_zero && place < build.connection_count) {
       low_cell = connections[place].equation_low;
       high_cell = connections[place].equation_high;
       if (low_cell == kNoEquation || high_cell == kNoEquation) {
         continue;
       }
+    } else if (is_lower_rung_zero) {
+      const std::uint64_t pair_key = build.material_pair_ends_zero[place - build.connection_count];
+      low_cell = ToLowEnd(pair_key);
+      high_cell = ToHighEnd(pair_key);
     } else {
       low_cell = ToLowEnd(lower_ends[place]);
       high_cell = ToHighEnd(lower_ends[place]);
@@ -883,6 +968,7 @@ void ApplyDiagonalsOfRung(const LadderPass& pass, std::uint32_t rung) {
         diagonals[connection.equation_high] += weight;
       }
     }
+    ApplyMaterialFaceDiagonals(arrays.equation_arrays, diagonals);
     return;
   }
   const LadderRung& this_rung = arrays.built_ladder.rungs[rung];
@@ -919,6 +1005,17 @@ void ApplyEquationsOfRung(const LadderPass& pass, std::uint32_t rung, const doub
       const double weight = ComputeConnectionWeight(connection, pass.connection_scale);
       applied[connection.equation_low] -= weight * values[connection.equation_high];
       applied[connection.equation_high] -= weight * values[connection.equation_low];
+    }
+    const EquationArrays& record = arrays.equation_arrays;
+    for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+      const std::uint32_t low = record.material_face_end_low[face];
+      const std::uint32_t high = record.material_face_end_high[face];
+      if (low == kNoEquation || high == kNoEquation) {
+        continue;
+      }
+      const double weight = record.material_face_coefficients[face].flow_per_pressure;
+      applied[low] -= weight * values[high];
+      applied[high] -= weight * values[low];
     }
     return;
   }
@@ -2556,10 +2653,13 @@ std::expected<int, PressureFailure> BuildPressureLadder(
   build.connection_scale = connection_scale != nullptr ? connection_scale->data() : nullptr;
   build.equation_count = equations.equation_count;
   build.connection_count = equations.connection_count;
+  build.material_pair_count = CountMaterialOnlyPairs(arrays.equation_arrays);
   build.blob_count = static_cast<std::uint32_t>(equations.blobs.size());
   build.block_count = arrays.equation_arrays.cell_block_count;
-  build.weights_zero =
-      arrays.ladder_connection_weights.data() + (arrays.ladder_connection_weights.size() - equations.connection_count);
+  const std::size_t pair_count = std::size_t{build.connection_count} + build.material_pair_count;
+  build.weights_zero = arrays.ladder_connection_weights.data() + (arrays.ladder_connection_weights.size() - pair_count);
+  build.material_pair_ends_zero =
+      arrays.ladder_connection_ends.data() + (arrays.ladder_connection_ends.size() - build.material_pair_count);
   build.anchors_zero = arrays.group_totals.data();
   if (const std::expected<void, PressureFailure> checked = CheckScales(build); !checked.has_value()) {
     return std::unexpected(checked.error());

@@ -42,8 +42,11 @@
 //   (PressureArrays::ladder_high_end_lists and ladder_high_end_starts). pressure/pressure_ladder_gpu.h is its launches.
 //   Inside a solve (the GPU solve's loop): the pass runs without a read, on the solve's progress record; see
 //   ApplyPressureLadderInSolve.
-//   Not yet in the ladder: the pair weights of material faces (the g_k terms of step 18) and sealed gas blobs. They
-//   come with the gas group; BuildPressureEquations rejects such inputs until then, so no ladder is built for them.
+//   Blocking-material faces are in rung 0 (C2 (e)), with g = step_duration blocked_area^2 / face_mass, never multiplied
+//   by connection_scale: a face with two solved ends adds g to the pair weight of its piece (the connection's weight,
+//   or a pair of its own when the piece has no connection), a face with one solved end adds g to the own weight of that
+//   end, so its blob holds a reference. Sealed gas blobs are not in the ladder yet: they come with the gas group, and
+//   BuildPressureEquations rejects such inputs until then.
 //
 // Words:
 //   rung             one of the coarser equation sets of the ladder; rung 0 is the cell equations

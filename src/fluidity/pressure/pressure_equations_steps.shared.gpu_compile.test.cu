@@ -3,7 +3,8 @@
 // The GPU function below is never launched. Compiling it in the CUDA container makes the CUDA compiler read
 // ComputeHasEquation, ComputeCellEquationAt, ComputeDensityOfCell, FindMaterialBoundaryAt, ComputeAirPressure,
 // ComputeEquationOfEnd, ComputeConnectionAt, ComputeEquationFailureKey, ComputeConnectionFailureKey,
-// ToEquationItemFailure, ToConnectionItemFailure, ApplyFacePieceToBalances, ComputeFreeSolidPushSums,
+// ToEquationItemFailure, ToConnectionItemFailure, ApplyFacePieceToBalances, ComputeMaterialFaceAt,
+// ApplyMaterialFaceToBalances, ComputeMaterialFaceTermOfRow, ComputeFreeSolidPushSums,
 // ReadSixEntry, ComputeFreeSolidTermOfRow, ComputeRowOfProduct, ComputeRightHandSideOfRow, ComputeBlobFailureKey,
 // ToBlobItemFailure, ComputeStrongerBlobClass, ComputeStartOfRightHandSide, ApplyConnectionToRightHandSides and
 // ComputeSealedBlobError and the steps of the GPU half (ComputeFlowOfPiece, ApplyEquationAt, ApplyConnectionChoiceAt,
@@ -59,6 +60,11 @@ __global__ void ApplyEveryEquationStep(
   values[7] = ComputeFreeSolidTermOfRow(pushes, 1, arrays->guided_inverse_masses, push_sums, call->step_duration, item);
   values[8] = ComputeRowOfProduct(*arrays, item, values, values[7]);
   values[9] = ComputeRightHandSideOfRow(*arrays, item);
+  // The blocking-material face of C2 (a): its coefficients and flow, its balances and its term of a row.
+  const MaterialFaceResult material_face = ComputeMaterialFaceAt(*call, call->blocking_material_faces[item]);
+  ApplyMaterialFaceToBalances(material_face, equations);
+  values[9] =
+      values[9] + material_face.coefficients.flow_per_pressure + ComputeMaterialFaceTermOfRow(*arrays, item, values);
   // The blob functions of step 16.
   values[10] = ComputeStartOfRightHandSide(equations[item]);
   ApplyConnectionToRightHandSides(connections[item], values);

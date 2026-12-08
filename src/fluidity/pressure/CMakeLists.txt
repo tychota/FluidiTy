@@ -292,6 +292,12 @@ fluidity_add_test(
   LINKS fluidity_pressure_test_support
 )
 fluidity_add_test(
+  pressure_equations_material_faces_test
+  SOURCES pressure_equations.material_faces.test.cc
+  LABEL cpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
   pressure_equations_no_gpu_test
   SOURCES pressure_equations.no_gpu.test.cc
   LABEL no_gpu
@@ -378,6 +384,12 @@ fluidity_add_test(
 )
 fluidity_add_test(
   pressure_ladder_pass_test SOURCES pressure_ladder.pass.test.cc LABEL cpu LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_ladder_material_faces_test
+  SOURCES pressure_ladder.material_faces.test.cc
+  LABEL cpu
+  LINKS fluidity_pressure_test_support
 )
 fluidity_add_test(
   pressure_ladder_no_gpu_test SOURCES pressure_ladder.no_gpu.test.cc LABEL no_gpu LINKS fluidity_pressure_test_support

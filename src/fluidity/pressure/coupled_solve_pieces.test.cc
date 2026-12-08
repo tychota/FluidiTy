@@ -27,6 +27,7 @@
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_equations_steps.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/pressure_status_record.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
 #include "fluidity/pressure/testing/box_scenes.h"
@@ -1098,6 +1099,203 @@ TEST(ComputeVolumeErrorRate, MinusZeroVolumeError_GivesPlusZero) {
   const PieceValue negative = ComputeVolumeErrorRate(equation, -3.0);
   ASSERT_EQ(negative.error, PressureError::kNone);
   EXPECT_EQ(negative.value, 1.5);
+}
+
+// ---- Blocking-material faces ----
+
+// Two liquid cells of 0.1 m side by side, (1,1,1) and (2,1,1), with the piece between them blocked by a material of A
+// 0.01 m2 and m 0.5 kg in a step of 0.01 s: g = dt A^2 / m = 2e-6 m3/(Pa s). The cells have no connection and no
+// squeeze allowance, so every value of the pieces is the face's.
+struct MaterialCells {
+  std::unique_ptr<BoxScene> scene;
+  std::vector<BlockingMaterialFace> faces;
+  PressureEquations equations;
+  std::uint32_t low_equation = 0;
+  std::uint32_t high_equation = 0;
+  std::uint32_t low_place = 0;
+  std::uint32_t high_place = 0;
+};
+
+bool BuildMaterialCells(double velocity_before_pressure, MaterialCells& cells) {
+  cells.scene = BuildBoxScene({.x = 4, .y = 4, .z = 4}, BoxBuffers::kBuild, 4);
+  EXPECT_NE(cells.scene, nullptr);
+  if (cells.scene == nullptr) {
+    return false;
+  }
+  BoxScene& scene = *cells.scene;
+  scene.MakeLiquid({.x = 1, .y = 1, .z = 1});
+  scene.MakeLiquid({.x = 2, .y = 1, .z = 1});
+  const grid::FacePlaceIndex piece = scene.FindFaceBetween({.x = 1, .y = 1, .z = 1}, {.x = 2, .y = 1, .z = 1});
+  EXPECT_NE(piece.value, grid::kNoIndex);
+  cells.faces.push_back({
+      .face_piece_index = piece,
+      .material_set = 0,
+      .blocked_area = 0.01,
+      .face_mass = 0.5,
+      .velocity_before_pressure = velocity_before_pressure,
+      .coverage_volume_rate = 0.0,
+  });
+  EquationInputs inputs = scene.inputs();
+  inputs.geometry.step_duration = 0.01;
+  inputs.blocking_material_faces = std::span<const BlockingMaterialFace>(cells.faces);
+  const auto built = BuildPressureEquations(inputs, *scene.held.buffers);
+  EXPECT_TRUE(built.has_value());
+  if (!built.has_value()) {
+    return false;
+  }
+  cells.equations = *built;
+  cells.low_place = scene.PlaceOf({.x = 1, .y = 1, .z = 1});
+  cells.high_place = scene.PlaceOf({.x = 2, .y = 1, .z = 1});
+  cells.low_equation = scene.EquationIndexOf(cells.low_place);
+  cells.high_equation = scene.EquationIndexOf(cells.high_place);
+  return true;
+}
+
+TEST(MaterialFacesAccepted, MatchHandValues_OwnWeightIsNotScaled) {
+  MaterialCells cells;
+  ASSERT_TRUE(BuildMaterialCells(0.0, cells));
+  const grid::StaggeredGrid& staggered_grid = cells.scene->test_grid.grid;
+  auto own_weight = BuildHeldCellValues<double>(staggered_grid, kSentinel);
+  auto scale = BuildHeldFaceValues<double>(staggered_grid, 0.25);
+  ASSERT_TRUE(own_weight.has_value() && scale.has_value());
+  // +2e-6 in each cell whatever the scale: g is never multiplied by a connection scale.
+  ASSERT_TRUE(ComputeOwnWeight(cells.equations, nullptr, own_weight->values).has_value());
+  EXPECT_NEAR(own_weight->values.data()[cells.low_place], 2e-6, 1e-15);
+  EXPECT_NEAR(own_weight->values.data()[cells.high_place], 2e-6, 1e-15);
+  for (const double factor : {0.0, 0.25, 1.0}) {
+    for (std::size_t place = 0; place < ComputeFacePlaceCount(staggered_grid); ++place) {
+      scale->values.data()[place] = factor;
+    }
+    ASSERT_TRUE(ComputeOwnWeight(cells.equations, &scale->values, own_weight->values).has_value());
+    EXPECT_NEAR(own_weight->values.data()[cells.low_place], 2e-6, 1e-15) << "scale " << factor;
+    EXPECT_NEAR(own_weight->values.data()[cells.high_place], 2e-6, 1e-15) << "scale " << factor;
+  }
+  // The cell equations hold the same weight.
+  const PressureArrays& arrays = ToPressureArrays(*cells.scene->held.buffers);
+  EXPECT_EQ(own_weight->values.data()[cells.low_place], arrays.cell_equations.data()[cells.low_equation].own_weight);
+}
+
+TEST(MaterialFacesAccepted, MatchHandValues_LeftOutVolumeErrorCarriesTheFaceFlow) {
+  MaterialCells cells;
+  ASSERT_TRUE(BuildMaterialCells(0.0, cells));
+  const grid::StaggeredGrid& staggered_grid = cells.scene->test_grid.grid;
+  auto pressure = BuildHeldCellValues<double>(staggered_grid, 0.0);
+  auto velocity = BuildHeldFaceValues<double>(staggered_grid, 0.0);
+  auto volume_error = BuildHeldCellValues<double>(staggered_grid, kSentinel);
+  ASSERT_TRUE(pressure.has_value() && velocity.has_value() && volume_error.has_value());
+  pressure->values.data()[cells.low_place] = 1.0;
+  pressure->values.data()[cells.high_place] = 0.0;
+  ASSERT_TRUE(ComputeVolumeError(
+                  cells.equations,
+                  pressure->values,
+                  velocity->values,
+                  GivenTerms::kLeftOut,
+                  volume_error->values
+  )
+                  .has_value());
+  // The face moves A dt A / m (p_low - p_high) = 2e-6 m3/s from the low cell to the high cell.
+  EXPECT_NEAR(volume_error->values.data()[cells.low_place], -2e-6, 1e-15);
+  EXPECT_NEAR(volume_error->values.data()[cells.high_place], 2e-6, 1e-15);
+  // The pressures swapped, the flow reverses.
+  pressure->values.data()[cells.low_place] = 0.0;
+  pressure->values.data()[cells.high_place] = 1.0;
+  ASSERT_TRUE(ComputeVolumeError(
+                  cells.equations,
+                  pressure->values,
+                  velocity->values,
+                  GivenTerms::kLeftOut,
+                  volume_error->values
+  )
+                  .has_value());
+  EXPECT_NEAR(volume_error->values.data()[cells.low_place], 2e-6, 1e-15);
+  EXPECT_NEAR(volume_error->values.data()[cells.high_place], -2e-6, 1e-15);
+}
+
+TEST(MaterialFacesAccepted, MatchHandValues_IncludedVolumeErrorAddsTheFlowBeforePressure) {
+  MaterialCells cells;
+  ASSERT_TRUE(BuildMaterialCells(0.2, cells));  // A u = 0.01 x 0.2 = 2e-3 m3/s from the low to the high cell.
+  const grid::StaggeredGrid& staggered_grid = cells.scene->test_grid.grid;
+  auto pressure = BuildHeldCellValues<double>(staggered_grid, 0.0);
+  auto velocity = BuildHeldFaceValues<double>(staggered_grid, 0.0);
+  auto volume_error = BuildHeldCellValues<double>(staggered_grid, kSentinel);
+  ASSERT_TRUE(pressure.has_value() && velocity.has_value() && volume_error.has_value());
+  ASSERT_TRUE(ComputeVolumeError(
+                  cells.equations,
+                  pressure->values,
+                  velocity->values,
+                  GivenTerms::kIncluded,
+                  volume_error->values
+  )
+                  .has_value());
+  EXPECT_NEAR(volume_error->values.data()[cells.low_place], -2e-3, 1e-15);
+  EXPECT_NEAR(volume_error->values.data()[cells.high_place], 2e-3, 1e-15);
+  pressure->values.data()[cells.low_place] = 1.0;
+  ASSERT_TRUE(ComputeVolumeError(
+                  cells.equations,
+                  pressure->values,
+                  velocity->values,
+                  GivenTerms::kIncluded,
+                  volume_error->values
+  )
+                  .has_value());
+  EXPECT_NEAR(volume_error->values.data()[cells.low_place], -2e-3 - 2e-6, 1e-15);
+  EXPECT_NEAR(volume_error->values.data()[cells.high_place], 2e-3 + 2e-6, 1e-15);
+}
+
+TEST(MaterialFacesAccepted, MatchHandValues_FaceWithOneSolvedEndPushesOnlyItsCell) {
+  // A lid: the face of the piece between the liquid cell (1,1,1) and the solid cell above it. Its pressure at the solid
+  // end is 0, so the face carries g p from the cell for a pressure p, and the cell loses 2e-6 m3/s per Pa.
+  std::unique_ptr<BoxScene> scene = BuildBoxScene({.x = 4, .y = 4, .z = 4}, BoxBuffers::kBuild, 4);
+  ASSERT_NE(scene, nullptr);
+  scene->MakeLiquid({.x = 1, .y = 1, .z = 1});
+  const grid::FacePlaceIndex piece = scene->FindFaceBetween({.x = 1, .y = 1, .z = 1}, {.x = 1, .y = 1, .z = 2});
+  ASSERT_NE(piece.value, grid::kNoIndex);
+  const std::vector<BlockingMaterialFace> faces = {
+      {.face_piece_index = piece, .material_set = 0, .blocked_area = 0.01, .face_mass = 0.5},
+  };
+  EquationInputs inputs = scene->inputs();
+  inputs.geometry.step_duration = 0.01;
+  inputs.blocking_material_faces = std::span<const BlockingMaterialFace>(faces);
+  const auto equations = BuildPressureEquations(inputs, *scene->held.buffers);
+  ASSERT_TRUE(equations.has_value());
+  const grid::StaggeredGrid& staggered_grid = scene->test_grid.grid;
+  auto pressure = BuildHeldCellValues<double>(staggered_grid, 0.0);
+  auto velocity = BuildHeldFaceValues<double>(staggered_grid, 0.0);
+  auto volume_error = BuildHeldCellValues<double>(staggered_grid, kSentinel);
+  auto own_weight = BuildHeldCellValues<double>(staggered_grid, kSentinel);
+  ASSERT_TRUE(pressure.has_value() && velocity.has_value() && volume_error.has_value() && own_weight.has_value());
+  const std::uint32_t place = scene->PlaceOf({.x = 1, .y = 1, .z = 1});
+  pressure->values.data()[place] = 3.0;
+  ASSERT_TRUE(
+      ComputeVolumeError(*equations, pressure->values, velocity->values, GivenTerms::kLeftOut, volume_error->values)
+          .has_value()
+  );
+  EXPECT_NEAR(volume_error->values.data()[place], -6e-6, 1e-15);
+  ASSERT_TRUE(ComputeOwnWeight(*equations, nullptr, own_weight->values).has_value());
+  EXPECT_NEAR(own_weight->values.data()[place], 2e-6, 1e-15);
+}
+
+TEST(MaterialFacesAccepted, CheckFlowImbalance_CountsTheFaceFlowFromThePressure) {
+  // The two cells of the hand case with a velocity before pressure of 0.2 m/s hold -2e-3 and +2e-3 m3/s before any
+  // pressure. The face moves g (p_low - p_high) from the low cell to the high cell, so a pressure difference of -1000
+  // Pa (2e-6 x -1000 = -2e-3, so the face carries 2e-3 back) cancels both; the opposite difference doubles them.
+  MaterialCells cells;
+  ASSERT_TRUE(BuildMaterialCells(0.2, cells));
+  const grid::StaggeredGrid& staggered_grid = cells.scene->test_grid.grid;
+  auto pressure = BuildHeldCellValues<double>(staggered_grid, 0.0);
+  auto velocity = BuildHeldFaceValues<double>(staggered_grid, 0.0);
+  ASSERT_TRUE(pressure.has_value() && velocity.has_value());
+  const SolveSettings settings = {.max_volume_error_rate = 1e-9};
+  pressure->values.data()[cells.high_place] = 1000.0;
+  const auto report =
+      CheckFlowImbalance(cells.equations, pressure->values, velocity->values, settings, *cells.scene->held.buffers);
+  ASSERT_TRUE(report.has_value());
+  EXPECT_NEAR(report->max_volume_error_rate, 0.0, 1e-9);
+  pressure->values.data()[cells.high_place] = -1000.0;
+  const auto failed =
+      CheckFlowImbalance(cells.equations, pressure->values, velocity->values, settings, *cells.scene->held.buffers);
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(failed.error().error, PressureError::kNotConverged);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

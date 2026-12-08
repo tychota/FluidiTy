@@ -15,9 +15,11 @@
 // kWrongGridVersion on arrays of another grid version, unspecified outputs after a failure, every array on the
 // processor of the equations (the CPU or the GPU). The forms below have no blob buffer. They accept equations with no
 // sealed gas blob only: given equations whose sealed_gas_blob_count is above 0 they return kBadInput and write nothing,
-// since the far-end pressure of a blob connection is an input they lack. The terms of material faces (the flow of a
-// material face in the volume error, its weight in the own weight) come with the gas group, with the forms that carry a
-// blob buffer.
+// since the far-end pressure of a blob connection is an input they lack. Blocking-material faces are accepted: the
+// volume error adds each face's flow after the pressure, g (p_low - p_high) from its low end to its high end (an
+// unsolved end at pressure 0; kLeftOut counts the same pressure part and no velocity before pressure), and the own
+// weight adds g = step_duration blocked_area^2 / face_mass for each solved end of each face, not multiplied by any
+// connection_scale, after the connections in ascending face_piece_index.
 //
 // Words:
 //   given terms   see GivenTerms
@@ -65,8 +67,9 @@ std::expected<void, PressureFailure> ComputePressurePush(
     grid::FaceValues<double>& push
 );
 
-// Writes the volume error of every cell place (m3/s, step 21): flow_imbalance + added_volume_rate - squeeze_allowance
-// (p - carried_pressure) in a cell that has an equation, 0 elsewhere.
+// Writes the volume error of every cell place (m3/s, step 21): flow_imbalance + material flow + added_volume_rate -
+// squeeze_allowance (p - carried_pressure) in a cell that has an equation, 0 elsewhere. The material flow is that of
+// the blocking-material faces: g (p_low - p_high) leaves the low end and enters the high end of each.
 //
 // Method: with GivenTerms::kIncluded the volume error is ComputeFlowImbalance(velocity) + added_volume_rate -
 //   squeeze_allowance x (p - carried_pressure), step 21's form. The flow imbalance counts every face piece of the cell
@@ -99,8 +102,9 @@ std::expected<void, PressureFailure> ComputeVolumeError(
 );
 
 // Writes the own weight of every cell place (m3/(Pa s)): squeeze_allowance plus the sum over the cell's connections of
-// flow_per_pressure x connection_scale, in ascending face_piece_index; 0 in a cell with no equation. A null scale
-// counts as 1 and gives CellEquation::own_weight, bit for bit.
+// flow_per_pressure x connection_scale, in ascending face_piece_index, plus g of each blocking-material face that has
+// the cell at a solved end (unscaled), in input order; 0 in a cell with no equation. A null scale counts as 1 and gives
+// CellEquation::own_weight, bit for bit.
 //
 // Units: connection_scale has no unit, 0 to 1 for each face piece (the joint solve passes face_inertia / velocity
 //   diagonal); it is read at the connections' face places only.

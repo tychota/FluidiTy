@@ -30,7 +30,8 @@
 //   reference pressure the pressure above the atmosphere at an air end, Pa, surface tension included
 //   connection         a face piece with open area above 0 that touches an equation cell and is not blocked by a
 //                      solid cell at its other end
-// Owns:    kPassEquations, kPassConnections, EquationArrays, EquationCall, ComputeHasEquation, CellEquationResult,
+// Owns:    MaterialFaceResult, ComputeMaterialFaceAt, ApplyMaterialFaceToBalances, ComputeMaterialFaceTermOfRow,
+//          kPassEquations, kPassConnections, EquationArrays, EquationCall, ComputeHasEquation, CellEquationResult,
 //          ComputeCellEquationAt, DensityResult, ComputeDensityOfCell, FindMaterialBoundaryAt, AirPressureResult,
 //          ComputeAirPressure, ConnectionResult, EquationEndResult, ComputeEquationOfEnd, PieceEnds, ComputePieceEnds,
 //          PieceCheck, CheckPieceValues, AirEndCurvature, ComputeCurvatureAtCrossing, ReadAirEndCurvature,
@@ -53,9 +54,9 @@
 //          ApplyEquationCountsToOffsets, ApplyEquationIndexesOfBlockAt and the Find...FailureIfKeyMatches of each pass
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), GridTables, FacePieceKind,
 //          ComputeCellWidth, ToSizeLevel, FindCellLow, FindCellHigh (grid/grid_tables.h), FindFacePieces
-//          (grid/touching_cells.h), the id types (grid/grid_ids.h), ComputeFaceDensity, ComputeConnectionCoefficients
-//          (pressure/cell_equation_math.h), CellGeometry, FacePieceGeometry, CellContent (pressure/geometry_types.h),
-//          ComputeUnraisedLiquidShare (pressure/geometry_clip_math.h),
+//          (grid/touching_cells.h), the id types (grid/grid_ids.h), ComputeFaceDensity, ComputeConnectionCoefficients,
+//          ComputeMaterialFaceCoefficients (pressure/cell_equation_math.h), CellGeometry, FacePieceGeometry,
+//          CellContent (pressure/geometry_types.h), ComputeUnraisedLiquidShare (pressure/geometry_clip_math.h),
 //          CellEquation, CellConnection, MaterialBoundary, FreeSolidPush, kNoEquation
 //          (pressure/pressure_equation_types.h), GuidedInverseMass (pressure/free_solid_guide_math.h), Vec3
 //          (base/vec3.h), PressureError, PressureFailure (pressure/pressure_error.h), ToPressureFailureKey,
@@ -146,6 +147,14 @@ struct EquationArrays {
   // Room for the push sums of each free solid, written by ComputeFreeSolidPushSums for one pressure vector at a time.
   FreeSolidPushSum* free_solid_push_sums = nullptr;
   std::uint32_t free_solid_count = 0;
+  // The blocking-material faces of the build, in input order, which is ascending (face_piece_index, material_set):
+  // material_face_count entries in each array, 0 without faces. The coefficients are dt A / m and dt A^2 / m of each
+  // face; the end arrays hold the equation of its low and high end, kNoEquation for an end that is no equation cell.
+  const BlockingMaterialFace* material_faces = nullptr;
+  const ConnectionCoefficients* material_face_coefficients = nullptr;
+  const std::uint32_t* material_face_end_low = nullptr;
+  const std::uint32_t* material_face_end_high = nullptr;
+  std::uint32_t material_face_count = 0;
   std::uint32_t cell_block_count = 0;  // The cell blocks of the grid: equation_of_cell has 64 of each.
   // The grid's tables on the processor of the build, kept for the GPU half of ApplyAddedVolumeRate, whose right-hand
   // sides read the face pieces of each cell. Valid while the equations are.
@@ -187,6 +196,9 @@ struct EquationCall {
   double step_duration = 0;  // s, finite and above 0.
   double surface_tension_with_air = 0;  // N/m, finite and not negative.
   double lightest_density = 0;  // kg/m3. The density of a cell that has no particle and no neighbour with mass.
+  // The blocking-material faces of the call, by input order; null with a count of 0 for none.
+  const BlockingMaterialFace* blocking_material_faces = nullptr;
+  std::uint32_t blocking_material_face_count = 0;
 };
 
 // Says whether a cell of this content has an equation: a cell of liquid or gas.
@@ -797,6 +809,108 @@ FLUIDITY_CPU_AND_GPU inline PieceCheck ApplyFacePieceToBalances(
   return {};
 }
 
+// One blocking-material face as the material pass reads it, or the error that stopped it.
+struct MaterialFaceResult {
+  PressureError error = PressureError::kNone;
+  double magnitude = 0;  // The offending value when error is not kNone.
+  std::uint32_t equation_low = kNoEquation;  // kNoEquation: the low end is not an equation cell.
+  std::uint32_t equation_high = kNoEquation;
+  ConnectionCoefficients coefficients{};  // dt A / m in (m/s)/Pa and dt A^2 / m in m3/(Pa s).
+  double flow_before_pressure = 0;  // m3/s along +axis: A velocity_before_pressure - coverage_volume_rate.
+};
+
+// Reads the blocking-material face `face` (C2 (a)): finds the equations of the two ends of its piece, checks its
+// values and computes its coefficients and its flow before pressure. An end is solved when its cell has an equation.
+// Requires: face.face_piece_index is below the face places of the grid.
+// Fails: kBadInput   blocked_area or face_mass is not finite and above 0, the velocity before pressure or the coverage
+//                    volume rate is not finite, or neither end is solved (magnitude the offending value, or the face
+//                    place for no solved end); a piece of kind kOutsidePiece
+//        kNotFinite  a coefficient or the flow is not finite
+//        kInternalFault  the failures of ComputePieceEnds
+FLUIDITY_CPU_AND_GPU inline MaterialFaceResult
+ComputeMaterialFaceAt(const EquationCall& call, const BlockingMaterialFace& face) noexcept {
+  const std::uint32_t face_place = face.face_piece_index.value;
+  const PieceEnds ends = ComputePieceEnds(call, face_place);
+  if (ends.error != PressureError::kNone) {
+    return {.error = ends.error, .magnitude = ends.magnitude};
+  }
+  const bool is_area_valid = math::IsFinite(face.blocked_area) && face.blocked_area > 0.0;
+  if (!is_area_valid) {
+    return {.error = PressureError::kBadInput, .magnitude = face.blocked_area};
+  }
+  const bool is_mass_valid = math::IsFinite(face.face_mass) && face.face_mass > 0.0;
+  if (!is_mass_valid) {
+    return {.error = PressureError::kBadInput, .magnitude = face.face_mass};
+  }
+  if (!math::IsFinite(face.velocity_before_pressure)) {
+    return {.error = PressureError::kBadInput, .magnitude = face.velocity_before_pressure};
+  }
+  if (!math::IsFinite(face.coverage_volume_rate)) {
+    return {.error = PressureError::kBadInput, .magnitude = face.coverage_volume_rate};
+  }
+  if (ends.equation_low == kNoEquation && ends.equation_high == kNoEquation) {
+    return {.error = PressureError::kBadInput, .magnitude = static_cast<double>(face_place)};
+  }
+  const ConnectionCoefficients coefficients =
+      ComputeMaterialFaceCoefficients(face.blocked_area, face.face_mass, call.step_duration);
+  if (!math::IsFinite(coefficients.velocity_per_pressure) || !math::IsFinite(coefficients.flow_per_pressure)) {
+    return {.error = PressureError::kNotFinite, .magnitude = coefficients.flow_per_pressure};
+  }
+  const double flow_before_pressure = (face.blocked_area * face.velocity_before_pressure) - face.coverage_volume_rate;
+  if (!math::IsFinite(flow_before_pressure)) {
+    return {.error = PressureError::kNotFinite, .magnitude = flow_before_pressure};
+  }
+  return {
+      .equation_low = ends.equation_low,
+      .equation_high = ends.equation_high,
+      .coefficients = coefficients,
+      .flow_before_pressure = flow_before_pressure,
+  };
+}
+
+// Adds one blocking-material face to the balances of its solved ends (C2 (a)): each solved end gets
+// own_weight += g and flow_imbalance_before_pressure += -s (A u - coverage_volume_rate), s = +1 at the low end and -1
+// at the high end. Called for the faces in input order, after every piece is added, so each own weight sums its terms
+// in step 15's row order (own term, connections, material faces).
+FLUIDITY_CPU_AND_GPU inline void
+ApplyMaterialFaceToBalances(const MaterialFaceResult& face, CellEquation* equations) noexcept {
+  if (face.equation_low != kNoEquation) {
+    CellEquation& low = equations[face.equation_low];
+    low.flow_imbalance_before_pressure = low.flow_imbalance_before_pressure - face.flow_before_pressure;
+    low.own_weight = low.own_weight + face.coefficients.flow_per_pressure;
+  }
+  if (face.equation_high != kNoEquation) {
+    CellEquation& high = equations[face.equation_high];
+    high.flow_imbalance_before_pressure = high.flow_imbalance_before_pressure + face.flow_before_pressure;
+    high.own_weight = high.own_weight + face.coefficients.flow_per_pressure;
+  }
+}
+
+// Computes the term of the blocking-material faces in the row of the equation `equation_index` (m3/s): the sum over
+// the faces with that equation at an end, in input order, of g (p_own - p_other), with p_other the pressure of the
+// other solved end or 0 for an unsolved end (`pressures` is Pa by equation index). 0 without such a face.
+FLUIDITY_CPU_AND_GPU inline double ComputeMaterialFaceTermOfRow(
+    const EquationArrays& arrays,
+    std::uint32_t equation_index,
+    const double* pressures
+) noexcept {
+  const double own_pressure = pressures[equation_index];
+  double term = 0.0;
+  for (std::uint32_t face = 0; face < arrays.material_face_count; ++face) {
+    const std::uint32_t low = arrays.material_face_end_low[face];
+    const std::uint32_t high = arrays.material_face_end_high[face];
+    const bool is_low = low == equation_index;
+    const bool is_high = high == equation_index;
+    if (!is_low && !is_high) {
+      continue;
+    }
+    const std::uint32_t other = is_low ? high : low;
+    const double other_pressure = other == kNoEquation ? 0.0 : pressures[other];
+    term = term + (arrays.material_face_coefficients[face].flow_per_pressure * (own_pressure - other_pressure));
+  }
+  return term;
+}
+
 // Writes the push sums of every free solid for the pressure vector `pressures` (Pa, by equation index): for solid s,
 // force = sum over its pushes of force_per_pressure x p and torque likewise, the pushes taken in their sorted order, so
 // the sums are the same bits on every call. `pushes` is sorted by solid_index, then equation_index, every solid_index
@@ -885,7 +999,8 @@ FLUIDITY_CPU_AND_GPU inline double ComputeFreeSolidTermOfRow(
 // Computes the left-hand side of the equation `equation_index` for the pressure vector `pressures` (Pa, by equation
 // index), without the free-solid term, which the caller gives as `free_solid_term` (m3/s, ComputeFreeSolidTermOfRow):
 //   squeeze_allowance p + sum over the cell's connections, by ascending face_piece_index, of flow_per_pressure (p -
-//   p_other) + free_solid_term, added in that order,
+//   p_other) + the term of its blocking-material faces (ComputeMaterialFaceTermOfRow) + free_solid_term, added in that
+//   order,
 // with p_other the pressure of the other equation, or 0 at an air end: the operator is linear, and the reference
 // pressure of an air end is in the right-hand side (ComputeRightHandSideOfRow). Reads every connection, so a loop over
 // the equations costs equation_count x connection_count: this is the reference form, not the one of the solve.
@@ -909,6 +1024,7 @@ FLUIDITY_CPU_AND_GPU inline double ComputeRowOfProduct(
     const double other_pressure = other == kNoEquation ? 0.0 : pressures[other];
     row = row + (connection.flow_per_pressure * (own_pressure - other_pressure));
   }
+  row = row + ComputeMaterialFaceTermOfRow(arrays, equation_index, pressures);
   return row + free_solid_term;
 }
 

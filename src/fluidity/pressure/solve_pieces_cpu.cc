@@ -10,6 +10,7 @@
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/pressure/blob_group_totals.h"
 #include "fluidity/pressure/block_sums.h"
+#include "fluidity/pressure/cell_equation_math.h"
 #include "fluidity/pressure/coupled_solve_pieces.h"
 #include "fluidity/pressure/flow_imbalance.h"
 #include "fluidity/pressure/pressure_buffers.h"
@@ -179,6 +180,53 @@ ApplyFlowImbalances(const PressureEquations& equations, const double* velocity, 
   return {};
 }
 
+// For this file only: adds to `sums` (by cell place) the flow change that `pressure` (Pa, by cell place) gives each
+// blocking-material face (C2 (a), velocity after the solve): u_k - u = ComputeMaterialVelocityAfterPressure(0,
+// dt A / m, p_low, p_high), an unsolved end at 0, so the face carries A (u_k - u) = g (p_low - p_high) m3/s from its
+// low end to its high end: minus at the low end, plus at the high end, faces in input order. The build's
+// flow_imbalance_before_pressure holds the part before pressure, A u - coverage_volume_rate.
+void ApplyMaterialFaceFlowChanges(const EquationArrays& record, const double* pressure, double* sums) {
+  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+    const std::uint32_t low = record.material_face_end_low[face];
+    const std::uint32_t high = record.material_face_end_high[face];
+    const double pressure_low = low == kNoEquation ? 0.0 : pressure[record.cell_equations[low].cell_index.value];
+    const double pressure_high = high == kNoEquation ? 0.0 : pressure[record.cell_equations[high].cell_index.value];
+    const double velocity_change = ComputeMaterialVelocityAfterPressure(
+        0.0,
+        record.material_face_coefficients[face].velocity_per_pressure,
+        pressure_low,
+        pressure_high
+    );
+    const double flow_change = record.material_faces[face].blocked_area * velocity_change;
+    if (low != kNoEquation) {
+      const std::uint32_t cell_place = record.cell_equations[low].cell_index.value;
+      sums[cell_place] = sums[cell_place] - flow_change;
+    }
+    if (high != kNoEquation) {
+      const std::uint32_t cell_place = record.cell_equations[high].cell_index.value;
+      sums[cell_place] = sums[cell_place] + flow_change;
+    }
+  }
+}
+
+// For this file only: adds g of every blocking-material face to the own weight (by cell place) of each solved end, in
+// input order, not multiplied by any connection scale: the material's inertia is not a liquid face's.
+void ApplyMaterialFaceWeights(const EquationArrays& record, double* own_weight) {
+  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+    const double weight = record.material_face_coefficients[face].flow_per_pressure;
+    const std::uint32_t low = record.material_face_end_low[face];
+    const std::uint32_t high = record.material_face_end_high[face];
+    if (low != kNoEquation) {
+      const std::uint32_t cell_place = record.cell_equations[low].cell_index.value;
+      own_weight[cell_place] = own_weight[cell_place] + weight;
+    }
+    if (high != kNoEquation) {
+      const std::uint32_t cell_place = record.cell_equations[high].cell_index.value;
+      own_weight[cell_place] = own_weight[cell_place] + weight;
+    }
+  }
+}
+
 // For this file only: the volume error of every equation cell (m3/s) in `volume_error` (0 at every other cell place),
 // as ComputeVolumeError defines it. The flow imbalance of a cell is kept in `volume_error` until the last step.
 // clang-tidy: the pressure and the velocity are two arrays of the call, named for what they hold.
@@ -209,6 +257,7 @@ std::expected<void, PressureFailure> ApplyVolumeErrors(
       ApplyFlowToEnds(record, connection, flow.value, volume_error);
     }
   }
+  ApplyMaterialFaceFlowChanges(record, pressure, volume_error);
   for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
     const CellEquation& equation = record.cell_equations[equation_index];
     const std::uint32_t cell_place = equation.cell_index.value;
@@ -808,7 +857,7 @@ std::expected<void, PressureFailure> ComputeOwnWeight(
   const EquationArrays& record = *equations.arrays;
   const double* scale_values = connection_scale == nullptr ? nullptr : connection_scale->data();
   // Steps: 1 start each cell with its squeeze allowance  2 add each connection's term to its two cells, in ascending
-  // face_piece_index  3 check each cell's own weight
+  // face_piece_index  3 add g of each blocking-material face to its solved ends  4 check each cell's own weight
   ApplyFill(own_weight.data(), ComputeCellPlaceCount(equations), 0.0);
   for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
     const CellEquation& equation = record.cell_equations[equation_index];
@@ -822,6 +871,7 @@ std::expected<void, PressureFailure> ComputeOwnWeight(
     }
     ApplyTermToEnds(record, connection, term.value, own_weight.data());
   }
+  ApplyMaterialFaceWeights(record, own_weight.data());
   for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
     const CellEquation& equation = record.cell_equations[equation_index];
     const PieceValue sum = ComputeCheckedSum(own_weight.data()[equation.cell_index.value]);
