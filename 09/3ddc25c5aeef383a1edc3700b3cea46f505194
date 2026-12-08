@@ -1,0 +1,25 @@
+docs/method-paper/fluidity-method.typ
+  s_692660330c23af::t_988b2826dbedee 4321-4328,4348-4353,4427-4429,4436-4439
+src/fluidity/pressure/geometry_clip_math.h
+  s_692660330c23af::t_ae3605176eca49 11-14,21-27,190-252,257-259,266-267,271-282,296-301,309-310,316-318,320-321,512-562,576-581,592-593,604,608,611,811,825-826,830,833,904-905,919-920,926-928,930-931
+src/fluidity/pressure/geometry_clip_math.test.cc
+  s_692660330c23af::t_1b04d68b803964 5,11,436-800
+tests/pressure/pressure_scenes_blobs.test.cc
+  s_692660330c23af::t_67076a562db34f 229-230,263-268,297-299,326-329,388-393,422-423,502-504,521-548,550-554,573-588
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "093ddc25c5aeef383a1edc3700b3cea46f505194",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
