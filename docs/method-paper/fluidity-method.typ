@@ -4423,9 +4423,11 @@ the surface-tension steps need, and the step limit that goes with it, are in @se
   ("5", [Pressure distance], [For a face piece between two liquid cells, `pressure_distance` is `center_distance`.
     For one between a liquid cell and an air cell, take the `liquid_share` of @eq:liquid-share, raise it to the
     floor of 0.05 (counting each raise in `lengthened_distance_count`) and multiply it by `center_distance`.]),
-  ("6", [Curvature], [For every liquid cell that touches air, from its centre distance and its 18 curvature points
-    at the cell's own width, take the gradient and the second derivatives by centred differences and form the curvature
-    of @eq:curvature. A gradient shorter than `1e-8` is `kSurfaceDirectionUnclear`.]),
+  ("6", [Curvature], [For every liquid cell that touches air, and for every `kAir` cell that touches liquid, from its
+    centre distance and its 18 curvature points at the cell's own width, take the gradient and the second derivatives
+    by centred differences and form the curvature of @eq:curvature. A gradient of a liquid cell shorter than `1e-8` is
+    `kSurfaceDirectionUnclear`; an air cell with such a gradient has no curvature and keeps 0, as does every other
+    cell.]),
   ("7", [Step limit], [Over the surface cells, take $sqrt((rho_"low" + rho_"high") h^3 \/ (4 pi sigma))$, a quarter
     of the period of the shortest surface wave a cell can hold, and keep the smallest. A `step_duration` above it is
     `kStepTooLongForSurfaceTension`.]),
@@ -4462,21 +4464,22 @@ if none touches it, the `lightest_density`.
 *The two kinds of end.* At a connection between two liquid cells the other end is that cell's own pressure. At an end
 that is air, the other end is the `reference_pressure`, a pressure that does not move with the solve:
 
-$ "reference_pressure" = p_"air" + sigma kappa, \
+$ "reference_pressure" = p_"air" + sigma kappa_"x", \
   "pressure_jump" = 0, $
 
-where $sigma kappa$ is the surface tension times the curvature (@sec-tension), so surface tension is counted once. The
+where $sigma kappa_"x"$ is the surface tension times the curvature at the crossing of the connection (@sec-tension), so
+surface tension is counted once. The
 air pressure $p_"air"$ is taken from the first of these that applies, in this order. If the air cell belongs to a
 sealed gas blob, the connection is a connection to the blob and its other end is the pressure of the blob plus $sigma
-kappa$ plus the `gas_pressure_above_background`, the amount by which the blob's gas is above the background pressure
+kappa_"x"$ plus the `gas_pressure_above_background`, the amount by which the blob's gas is above the background pressure
 of the gas around it. Otherwise, if the air cell holds tracked gas (`holds_tracked_gas`), it is the
 `gas_pressure_above_atmosphere` of that cell, which is the pressure committed at the end of the last step because the
 gas solve runs after the liquid's: one step late. Otherwise, if the cell is in an enclosed and resolved air pocket, it
 is the pocket's `pressure_above_atmosphere` (@sec-air-pockets). Otherwise it is 0, the atmosphere; this includes the
 air beyond the edge of the grid, and a face piece at the edge of the grid with open area has air at atmosphere on its
 other end. At a boundary between two liquids there is no reference pressure, and the surface tension is a jump
-instead: $"pressure_jump" = -sigma kappa$, with no viscous term, because the joint solve of a viscous scene carries
-the viscous stress itself.
+instead: $"pressure_jump" = -sigma kappa_"x"$ with the curvature of the boundary at its crossing, and no viscous term,
+because the joint solve of a viscous scene carries the viscous stress itself.
 
 *What a cell receives.* With $s = +1$ for the low cell of a face piece and $s = -1$ for the high cell, the flow through
 the piece counts as outflow of the low cell and inflow of the high cell. The flow in the velocity before the pressure
@@ -4575,14 +4578,16 @@ per cell block its members in ascending order, then `math::TreeSum` over the blo
 The surface of a liquid pulls itself tight, with the force $sigma$ per metre of its length, the `surface_tension` in
 N/m.
 A curved surface therefore presses its liquid: the pressure just inside is higher than the pressure just outside by
-$sigma kappa$, where $kappa$ is the `surface_curvature`, in 1/m, positive when the liquid bulges out (a drop). The
+$sigma kappa$, where $kappa$ is the curvature of the surface, in 1/m, positive when the liquid bulges out (a drop). The
 equations of @sec-pressure carry this once. At an end that is air it enters the `reference_pressure` and the
-`pressure_jump` is 0; between two liquids it is the `pressure_jump` $-sigma kappa$ of the boundary, and no other term
-for the curvature exists. This is the only curvature the solver uses.
+`pressure_jump` is 0; between two liquids it is the `pressure_jump` $-sigma kappa_"x"$ of the boundary, and no other
+term for the curvature exists. The jump belongs at the surface, so the curvature is the value there, $kappa_"x"$ at the
+crossing of the connection, not the value at the centre of a cell.
 
-*Curvature from 18 points.* For each liquid cell that touches air, the curvature is found from the distance at the
-centre of the cell and at 18 curvature points: the points at one cell width $h$ from the centre along an axis (6 points)
-or along two axes (12 points), listed by z, then y, then x, without the centre and without the 8 corners. They lie
+*Curvature from 18 points.* For each liquid cell that touches air, and each air cell that touches liquid, the
+`surface_curvature` is found from the distance at the centre of the cell and at 18 curvature points: the points at one
+cell width $h$ from the centre along an axis (6 points) or along two axes (12 points), listed by z, then y, then x,
+without the centre and without the 8 corners. They lie
 at the cell's own width also beside a change of cell size, and they are points, not neighbouring cells. With them,
 centred differences give the gradient $bold(g)$ and the matrix of second derivatives $H$ of the distance field: along
 an axis $g_a = (d_(+a) - d_(-a)) \/ (2 h)$ and $H_(a a) = (d_(+a) - 2 d_0 + d_(-a)) \/ h^2$, and between two axes
@@ -4593,7 +4598,26 @@ $ kappa = sum_a (H_(a a) - n_a (H bold(n))_a) / (|bold(g)|). $ <eq:curvature>
 This is how fast the unit normal $bold(n)$ of the surface spreads out: for a ball of radius $R$ it is $2 \/ R$ at the
 surface. The distance field is flat at a surface cell when $|bold(g)| < 10^(-8)$, and the direction of the surface is
 then unclear:
-`kSurfaceDirectionUnclear`.
+`kSurfaceDirectionUnclear`. An air cell is not a failure when its gradient is that short, as in a layer of air one cell
+thick between two liquids, where the two surfaces are equally near at its middle: it has no curvature, holds 0, and
+its connections take the curvature of their liquid cell. A cell that is neither of the two kinds holds 0 too.
+
+*Curvature at the crossing.* The distance field has the curvature of the surface through the cell's centre, and a
+centre lies up to one cell width $h$ from the surface: for a ball of radius $R$ the curvature at a centre at the signed
+distance $d$ from the surface (negative inside) is $2 \/ (R + d)$, which differs from $2 \/ R$ by $d \/ R$ to first
+order. A pressure jump taken from the liquid cell alone would therefore be wrong by about $h \/ R$. The liquid-to-air
+connection joins the liquid centre to the air centre, and the surface crosses that line at the `liquid_share` $s$ of
+the way from the liquid centre (step 5 of @sec-liquid-surface), so the curvature there follows from the two centres by
+linear interpolation:
+
+$ kappa_"x" = (1 - s) kappa_"liquid" + s kappa_"air". $ <eq:curvature-at-crossing>
+
+The error of the interpolation is of second order in $h \/ R$, so it falls by a factor of four when the radius
+doubles. The two curvatures are those of the two cells of the piece, each at its own width, so a size step in between
+needs nothing more. An air cell that holds no curvature, a 0 (no curvature points, or none with a direction), and the
+air beyond the edge of the grid, which is no cell, give $kappa_"x" = kappa_"liquid"$. At a boundary between two liquids
+the same interpolation weights the curvatures of the two cells by the share of the line before it is raised
+(@sec-liquid-surface). This is Kang, Fedkiw and Liu's [24] way of reading the curvature where the jump is applied.
 
 *A step that is too long.* Surface tension is applied at the start of a step, so a step longer than a quarter of
 the period of the shortest surface wave that a cell can hold (wavelength $2 h$) lets the surface oscillate with
@@ -4824,11 +4848,12 @@ for it.
   ("13", [Per connection], [For each face piece between two cells, take the `face_density` of @eq:face-density from
     the two parts of the `pressure_distance` (half widths, or the shares of a boundary between two liquids, or the
     liquid cell alone at an air end), then `velocity_per_pressure` and `flow_per_pressure`. At an air end set
-    `reference_pressure` to the air pressure plus $sigma kappa$ and `pressure_jump` to 0, with the air pressure taken in
+    `reference_pressure` to the air pressure plus $sigma kappa_"x"$, with $kappa_"x"$ the curvature at the crossing
+    (@sec-tension), and `pressure_jump` to 0, with the air pressure taken in
     this order: a sealed gas blob (the connection becomes a connection to the blob), the gas pressure of the last step
     for a cell with tracked gas, the pocket's pressure for an enclosed resolved pocket, else 0. At a boundary between
-    two liquids set `pressure_jump` to $-sigma kappa$. A `kLiquid` cell with `mixture_density` 0 takes the density of
-    the touching `kLiquid` cell with mass that has the lowest cell place, else the `lightest_density`.]),
+    two liquids set `pressure_jump` to $-sigma kappa_"x"$. A `kLiquid` cell with `mixture_density` 0 takes the density
+    of the touching `kLiquid` cell with mass that has the lowest cell place, else the `lightest_density`.]),
   ("14", [Per cell], [Set `squeeze_allowance` to $V \/ (K Delta t)$, where for a mixture $1 \/ K$ is the sum over the
     ingredients of volume share over stiffness at the `carried_pressure`. Set `flow_imbalance_before_pressure` to
     minus the sum over the cell's face pieces of $s$ times the flow of @eq:flow-imbalance.]),
@@ -4970,8 +4995,8 @@ the papers' term times $Delta t$, with $gamma$ in place of the isothermal law: $
 t^2) dot Delta t = "gas_volume" \/ (gamma p thin Delta t)$ (Aanjaneya et al. [41] and Patkar et al. [42] couple
 bubbles to the liquid in one solve for stability). The sum is over the connections $i$ whose air end is a
 cell of the blob, with $g_i$ the `flow_per_pressure` of $i$, $p_i$ the pressure of its liquid cell, and the other end
-of $i$ at $p_"gas" + o_i$, where $o_i = sigma kappa + "gas_pressure_above_background"$ is the offset of the air cell.
-The right side is
+of $i$ at $p_"gas" + o_i$, where $o_i = sigma kappa_"x" + "gas_pressure_above_background"$ is the offset of the air
+cell. The right side is
 
 $ "gas_right_side" = "inflow_gas" + "heat_volume_rate" + \
   "boundary_volume_rate" + \
