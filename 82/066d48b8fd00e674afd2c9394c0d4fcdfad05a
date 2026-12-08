@@ -1,0 +1,27 @@
+docs/known-open-physics.md
+  s_692660330c23af::t_21239f8b87f99b 20
+docs/method-paper/fluidity-method.typ
+  s_692660330c23af::t_608d95655a540b 4316-4320
+src/fluidity/pressure/distance_to_surface_steps.h
+  s_692660330c23af::t_73c28856c0f28a 376-380
+src/fluidity/pressure/liquid_surface.distance.test.cc
+  s_692660330c23af::t_aa68681c706a6a 1454-1510
+tests/pressure/distance_to_surface_steps_in_every_thread_order.test.cc
+  s_692660330c23af::t_96599c42a9d45c 29,59,510-576
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "82066d48b8fd00e674afd2c9394c0d4fcdfad05a",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
