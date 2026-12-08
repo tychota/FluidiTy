@@ -1,0 +1,51 @@
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_fc69d4f86e9646 410
+src/fluidity/pressure/distance_to_surface_gpu.h
+  s_692660330c23af::t_54277b0433ecf1 7-11
+src/fluidity/pressure/liquid_surface_gpu.h
+  s_692660330c23af::t_c385242cc9fa11 103-111
+src/fluidity/pressure/pressure_equations_gpu.h
+  s_692660330c23af::t_a47dcce2281b10 6-9
+src/fluidity/pressure/testing/distance_to_surface_scenes.cc
+  s_692660330c23af::t_eee10c2395eb15 32,63,76,109,241-272,285-292
+src/fluidity/pressure/testing/distance_to_surface_scenes.h
+  s_692660330c23af::t_8ffaf2c6ff7907 17-20,25-26,53,68-69,88,97-99,107-112
+src/fluidity/pressure/testing/drop_scenes.cc
+  s_692660330c23af::t_a9d8f93ba18fa5 1-180
+src/fluidity/pressure/testing/drop_scenes.h
+  s_692660330c23af::t_eb888e9d88a019 1-117
+src/fluidity/pressure/testing/liquid_surface_scenes.cc
+  s_692660330c23af::t_cd402e7927e053 37,138-144,221-222,491-522
+src/fluidity/pressure/testing/liquid_surface_scenes.h
+  s_692660330c23af::t_0470205665db4f 34-35,42-43,145-147,184-185,188-189,202-209
+src/fluidity/pressure/testing/pressure_scenes.cc
+  s_692660330c23af::t_da9654346e78bc 195-207,215-217,313-314,328
+src/fluidity/pressure/testing/pressure_scenes.h
+  s_692660330c23af::t_2f21a9e1f66164 21,128-134,143-145,168-169
+tests/pressure/distance_to_surface_on_gpu.test.cc
+  s_692660330c23af::t_3069fe86556f8b 34,136-194
+tests/pressure/liquid_surface_on_gpu.test.cc
+  s_692660330c23af::t_9dacbc42bfac7d 14-15,49,158-199
+tests/pressure/material_boundary_on_gpu.test.cc
+  s_692660330c23af::t_ea416921b1901b 19,110-118
+tests/pressure/pressure_equations_on_gpu.test.cc
+  s_692660330c23af::t_a82e5fadbd0d57 17-22,52,67,537-573,591,599-601,611-667
+tests/pressure/pressure_scenes_one_piece.test.cc
+  s_692660330c23af::t_4661d49d79aa5c 41,417,429
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "ac7d9377844958904e9a83f8f6888cf35eb3ace4",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
