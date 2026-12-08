@@ -1,0 +1,19 @@
+tests/pressure/pressure_scenes_gas_and_two_liquids.test.cc
+  s_692660330c23af::t_ededa8658e8bc8 75-77,355-358,415,442,449-450,464-466,552-556,615-618,622-625,672-673,767-770
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "bb4621c20406c78cd7c528892455744fa258cd98",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
