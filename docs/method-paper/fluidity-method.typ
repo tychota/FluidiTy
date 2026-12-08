@@ -4283,7 +4283,9 @@ $ d_"surf" (bold(x)) = min_p (|bold(x) - bold(x)_p| - r_p), $ <eq:distance-to-su
 
 where the minimum runs over the particles near $bold(x)$ and $r_p$ is the particle's radius: the number
 `particle_radius_in_cell_widths` times the width $h_l$ of the particle's size level $l$. The value is capped at two cell
-widths, so a point far from the liquid reads the cap and not the true distance. Only particles of counted materials
+widths, so a point far from the liquid reads the cap and not the true distance; at a curvature point (@sec-tension) the
+cap is three cell widths, since a point of an air cell can lie 2.9 widths from the surface and a cap of two would cut
+it, and the cut would enter the second differences of the curvature. Only particles of counted materials
 are read: liquids, never gas markers or blocking materials, which reach this module as `SolidCoverage`. The particles
 near a point are found by walking the tree of cell blocks, from the biggest blocks that the ball of the cap plus the
 largest particle radius touches into their smaller blocks, and leaving out a block that is farther than the distance
@@ -4399,7 +4401,7 @@ the surface-tension steps need, and the step limit that goes with it, are in @se
     fails with `kWrongStageOrder`.],
   ("1", [Distance to the surface], [At every corner, centre and curvature point that a later step reads, take the
     minimum of @eq:distance-to-surface over the particles of the counted materials in the 27 blocks around the
-    point's block, capped at two cell widths.]),
+    point's block, capped at two cell widths, and at three at a curvature point.]),
   ("1b", [Boundary between two liquids], [For each liquid material that touches another, repeat step 1 with that
     material's particles only. Between materials $a < b$ the boundary distance is $(d_a - d_b) \/ 2$, at corners and
     centres. A face piece between two `kLiquid` cells whose centre values differ in sign is crossed: its `low_share` is
@@ -4426,8 +4428,9 @@ the surface-tension steps need, and the step limit that goes with it, are in @se
   ("6", [Curvature], [For every liquid cell that touches air, and for every `kAir` cell that touches liquid, from its
     centre distance and its 18 curvature points at the cell's own width, take the gradient and the second derivatives
     by centred differences and form the curvature of @eq:curvature. A gradient of a liquid cell shorter than `1e-8` is
-    `kSurfaceDirectionUnclear`; an air cell with such a gradient has no curvature and keeps 0, as does every other
-    cell.]),
+    `kSurfaceDirectionUnclear`. An air cell takes the curvature only when the length of its gradient, from the six face
+    points, is at least 0.9; otherwise it has no curvature, and no failure. A cell that has a curvature has
+    `has_surface_curvature` true; every other cell holds 0 and false.]),
   ("7", [Step limit], [Over the surface cells, take $sqrt((rho_"low" + rho_"high") h^3 \/ (4 pi sigma))$, a quarter
     of the period of the shortest surface wave a cell can hold, and keep the smallest. A `step_duration` above it is
     `kStepTooLongForSurfaceTension`.]),
@@ -4598,9 +4601,16 @@ $ kappa = sum_a (H_(a a) - n_a (H bold(n))_a) / (|bold(g)|). $ <eq:curvature>
 This is how fast the unit normal $bold(n)$ of the surface spreads out: for a ball of radius $R$ it is $2 \/ R$ at the
 surface. The distance field is flat at a surface cell when $|bold(g)| < 10^(-8)$, and the direction of the surface is
 then unclear:
-`kSurfaceDirectionUnclear`. An air cell is not a failure when its gradient is that short, as in a layer of air one cell
-thick between two liquids, where the two surfaces are equally near at its middle: it has no curvature, holds 0, and
-its connections take the curvature of their liquid cell. A cell that is neither of the two kinds holds 0 too.
+`kSurfaceDirectionUnclear`. An air cell is stricter: a distance field has a gradient of length 1, a clean one
+around a ball of eight cell widths keeps it above 0.99, and the 18 points of an air cell reach one cell farther from the
+surface than those of a liquid cell, so near a second surface they span the kink between the two distance fields,
+where the length falls far below 1 (0.08 at the worst air cell of two drops of 8 widths radius whose surfaces are one
+width apart, with a curvature of $-22 thin 800$ 1/m where $2 \/ R$ is 250 1/m). An air cell takes a curvature only when
+$|bold(g)| >= 0.9$, taken from the six face points. A shorter gradient, down to none (a layer of air one cell thick
+between two liquids, where the two surfaces are equally near at its middle), is no failure: the cell has no curvature,
+holds 0 with `has_surface_curvature` false, and its connections take the curvature of their liquid cell. A cell that
+is neither of the two kinds holds 0 and false too. A 0 with the flag true is a flat surface, and is used as a
+curvature.
 
 *Curvature at the crossing.* The distance field has the curvature of the surface through the cell's centre, and a
 centre lies up to one cell width $h$ from the surface: for a ball of radius $R$ the curvature at a centre at the signed
@@ -4612,12 +4622,17 @@ linear interpolation:
 
 $ kappa_"x" = (1 - s) kappa_"liquid" + s kappa_"air". $ <eq:curvature-at-crossing>
 
-The error of the interpolation is of second order in $h \/ R$, so it falls by a factor of four when the radius
-doubles. The two curvatures are those of the two cells of the piece, each at its own width, so a size step in between
-needs nothing more. An air cell that holds no curvature, a 0 (no curvature points, or none with a direction), and the
-air beyond the edge of the grid, which is no cell, give $kappa_"x" = kappa_"liquid"$. At a boundary between two liquids
-the same interpolation weights the curvatures of the two cells by the share of the line before it is raised
-(@sec-liquid-surface). This is Kang, Fedkiw and Liu's [24] way of reading the curvature where the jump is applied.
+The $s$ here is the share before the floor of 0.05 is applied, $d_"liquid" \/ (d_"liquid" - d_"air")$ from the two
+centre distances: the floor lengthens the pressure distance for the flow, and where it applies it would put the
+crossing off its place by up to 0.05 of the distance, a first order error. With the share before it is raised the
+error of the interpolation is of second order in $h \/ R$, so it falls by a factor of four when the radius doubles: on
+a ball of 8, 16 and 32 cell widths the worst relative error of $kappa_"x"$ is 0.31 %, 0.089 % and 0.021 %, where the
+raised share left 0.109 % at 32 widths. The two curvatures are those of the two cells of the piece, each at its own
+width, so a size step in between needs nothing more. An air cell that has no curvature (`has_surface_curvature`
+false: no curvature points, or a gradient shorter than 0.9) and the air beyond the edge of the grid, which is no cell,
+give $kappa_"x" = kappa_"liquid"$. At a boundary between two liquids the same interpolation weights the curvatures of
+the two cells by the share of the line before it is raised (@sec-liquid-surface). This is Kang, Fedkiw and Liu's [24]
+way of reading the curvature where the jump is applied.
 
 *A step that is too long.* Surface tension is applied at the start of a step, so a step longer than a quarter of
 the period of the shortest surface wave that a cell can hold (wavelength $2 h$) lets the surface oscillate with
