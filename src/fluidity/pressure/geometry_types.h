@@ -38,7 +38,10 @@ struct CellGeometry {
   double filled_volume = 0;  // m3 of the cell that is liquid and outside every solid.
   double air_volume = 0;  // m3 of the cell that is outside liquid and outside every solid.
   double open_volume = 0;  // m3 of the cell that is outside every solid. Viscosity reads it.
-  double surface_curvature = 0;  // 1/m, positive where liquid bulges out (a drop). 0 away from air.
+  // 1/m, positive where liquid bulges out (a drop), at the cell's centre: a surface cell's, and an air cell's that has
+  // curvature points with a direction. 0 for every other cell, which also means "none" in an air cell: its connections
+  // then take the liquid cell's curvature (the curvature at the crossing, pressure/pressure_equations_steps.h).
+  double surface_curvature = 0;
   CellContent content = CellContent::kSolid;
 };
 

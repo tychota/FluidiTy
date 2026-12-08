@@ -166,21 +166,23 @@ struct PressureEquations {
 //   other end is not a solid cell, is a connection (ComputeConnectionAt): between two equation cells the face density
 //   is the two halves in series (half widths, or low_share at a material boundary, whose pressure_jump is - sigma x
 //   curvature), at an air end the liquid cell's alone, and the reference pressure is p_air + sigma_with_air x
-//   curvature, p_air being, in this order, the tracked gas pressure of the air cell when it holds tracked gas, else the
-//   pressure of its air pocket, else 0 (atmosphere, also beyond the grid's edge). The liquid cell's own pocket is never
-//   read. Pass kPassBalances visits the face places in ascending order and adds every face piece to the cells at its
-//   ends: flow_imbalance_before_pressure = - sum of s (open_area velocity_before_pressure + solid_volume_rate) over
-//   every face piece of the cell, a connection or not, with s = +1 at the low cell and -1 at the high cell (a piece a
-//   solid covers brings its solid_volume_rate, and so does the piece to a solid cell), and own_weight =
-//   squeeze_allowance + the flow_per_pressure of each connection, in ascending face_piece_index. A piece with an
-//   equation end whose open area or solid volume rate is not finite fails with kNotFinite at that piece, and one whose
-//   velocity before pressure is not finite, or whose open area is negative, fails with kBadInput at that piece. Pass
-//   kPassBalanceSums then checks that the two sums of each cell are finite (kNotFinite, at the cell). Pass
-//   kPassFreeSolids writes G = inverse mass of each free solid. Pass kPassPushes checks the list of pushes. The
-//   product of the equations with a pressure vector and their right-hand side are ComputeRowOfProduct and
-//   ComputeRightHandSideOfRow in the steps header. The build computes neither, so it does not check them: the solve
-//   checks that each value they return is finite (kNotFinite, with the cell). Then step 16, the blobs
-//   (BuildBlobsOfEquations in the implementation): the equations are labelled with the smallest equation index of
+//   kappa_x, kappa_x the curvature at the crossing of the connection, (1 - liquid_share) x the liquid cell's curvature
+//   + liquid_share x the air cell's, with liquid_share that of the face piece (an air cell curvature of 0, "none", or
+//   no air cell at the grid's edge, gives the liquid cell's curvature), p_air being, in this order, the tracked gas
+//   pressure of the air cell when it holds tracked gas, else the pressure of its air pocket, else 0 (atmosphere, also
+//   beyond the grid's edge). The liquid cell's own pocket is never read. Pass kPassBalances visits the face places in
+//   ascending order and adds every face piece to the cells at its ends: flow_imbalance_before_pressure = - sum of s
+//   (open_area velocity_before_pressure + solid_volume_rate) over every face piece of the cell, a connection or not,
+//   with s = +1 at the low cell and -1 at the high cell (a piece a solid covers brings its solid_volume_rate, and so
+//   does the piece to a solid cell), and own_weight = squeeze_allowance + the flow_per_pressure of each connection, in
+//   ascending face_piece_index. A piece with an equation end whose open area or solid volume rate is not finite fails
+//   with kNotFinite at that piece, and one whose velocity before pressure is not finite, or whose open area is
+//   negative, fails with kBadInput at that piece. Pass kPassBalanceSums then checks that the two sums of each cell are
+//   finite (kNotFinite, at the cell). Pass kPassFreeSolids writes G = inverse mass of each free solid. Pass kPassPushes
+//   checks the list of pushes. The product of the equations with a pressure vector and their right-hand side are
+//   ComputeRowOfProduct and ComputeRightHandSideOfRow in the steps header. The build computes neither, so it does not
+//   check them: the solve checks that each value they return is finite (kNotFinite, with the cell). Then step 16, the
+//   blobs (BuildBlobsOfEquations in the implementation): the equations are labelled with the smallest equation index of
 //   their blob, joined through the connections that have an equation at both ends and through the
 //   pushes of one free solid (consecutive pushes of one solid in the sorted list); the labels are numbered in ascending
 //   order into blob_index; a blob is kHasReferencePressure when one of its connections has an air end, else
@@ -227,10 +229,11 @@ struct PressureEquations {
 //        kWrongGridVersion an array is bound to another grid version or block count, or the grid has more blocks than
 //                          the buffers were built for
 //        kNotFinite        a filled volume, open area, pressure distance, solid volume rate or surface curvature of the
-//                          geometry (of a piece with an equation end) is not finite, or a computed density,
-//                          coefficient, squeeze allowance, flow imbalance or own weight is not finite; a force or
-//                          torque of a push is not finite; the right-hand side of a cell of a kSealed blob, or the
-//                          blob's total rate, is not finite (cell_index: that cell, or the blob's first cell)
+//                          geometry (of a piece with an equation end, and the air cell's at an air end) is not finite,
+//                          or a computed density, coefficient, squeeze allowance, flow imbalance or own weight is not
+//                          finite; a force or torque of a push is not finite; the right-hand side of a cell of a
+//                          kSealed blob, or the blob's total rate, is not finite (cell_index: that cell, or the blob's
+//                          first cell)
 //        kSealedBlobVolumeMismatch  (sealed_blob_check kWhenBuilt only) a kSealed blob's incompatible_volume_rate is
 //                          above max_volume_error_rate x its filled_volume in size; cell_index is the blob's first
 //                          cell place, magnitude the rate (m3/s, signed), limit the limit (m3/s); the lowest blob is

@@ -25,8 +25,8 @@
 //
 // Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container, CUDA 13.4.1) gave the GPU functions of
 //   pressure/liquid_surface_gpu.cu these stack frames, in bytes for each thread. sm_86 and sm_89 alike: ClipCells
-//   1,920; ClipFacePieces 1,968; CellEighths 2,960; FacePieceCentres 592; Curvature 224; the failure writers of passes
-//   1 to 5 (WriteFailureOfPass) 1,920, 1,968, 2,960, 592 and 224; the two reduction checks and ResetGpuState 0. sm_120:
+//   1,920; ClipFacePieces 1,968; CellEighths 2,960; FacePieceCentres 592; Curvature 216; the failure writers of passes
+//   1 to 5 (WriteFailureOfPass) 1,920, 1,968, 2,960, 592 and 216; the two reduction checks and ResetGpuState 0. sm_120:
 //   ClipCells 448; ClipFacePieces 832; CellEighths 1,168; FacePieceCentres 464; Curvature 224; the writers 448, 704,
 //   944, 464 and 224; the others 0. No function spills on sm_86 and sm_89. On sm_120 two functions spill, at 255
 //   registers: CellEighths (1,288 bytes of spill stores, 948 of spill loads) and the writer of pass 3 (1,248 and
@@ -100,7 +100,11 @@ RunOnCallStatus ApplyCellEighthsOnGpu(const LiquidSurfaceCall& call, LiquidSurfa
 // ApplyClipFacePiecesOnGpu, with face_piece_centres not null.
 RunOnCallStatus ApplyFacePieceCentresOnGpu(const LiquidSurfaceCall& call, LiquidSurfaceGpuState* state);
 
-// Runs pass 5 over every cell place of call.blocks, writing surface_curvature of call.cells for the surface cells,
+// Task 48b brings the curvature at the crossing of a liquid-to-air connection to the GPU: the per-item steps that this
+// pass and the distance and equation passes call are shared, so they carry it already; 48b checks it on the GPU.
+//
+// Runs pass 5 over every cell place of call.blocks, writing surface_curvature of call.cells for the surface cells and
+// the air cells with curvature points,
 // offering the key of each failing item, and lowering state->smallest_step_limit_bits to the smallest step limit (a
 // block minimum of the bits, then one atomic minimum for the block). Requires: as ApplyClipCellsOnGpu, after pass 1
 // (the cells' content), with curvature.records in GPU memory holding curvature.record_count entries in ascending cell

@@ -287,12 +287,14 @@ ApplyFacePieceCentrePass(const LiquidSurfaceCall& call, const CurvatureCall& cur
   return {};
 }
 
-// For this file only: pass 5 (step 6, and step 7 over the same cells). Writes the surface_curvature of every surface
-// cell of the range, in ascending cell place, stops at the first failure, and returns the smallest step limit over the
-// surface cells (+infinity when there is none). A surface cell without a record of curvature points is
-// kInternalFault: no input reaches it, since the checks of step 2 pass only the all-liquids field made with a surface
-// tension above 0, and for that field ComputeDistanceToSurface writes a record for every liquid cell that touches air
-// or the grid edge across any part of a side (the rule for the all-liquids field), which includes every surface cell.
+// For this file only: pass 5 (step 6, and step 7 over the surface cells). Writes the surface_curvature of every surface
+// cell and of every air cell with curvature points of the range, in ascending cell place, stops at the first failure,
+// and returns the smallest step limit over the surface cells, the air cells not counted (+infinity when there is none).
+// A surface cell without a record of curvature points is kInternalFault: no input reaches it, since the checks of
+// step 2 pass only the all-liquids field made with a surface tension above 0, and for that field
+// ComputeDistanceToSurface writes a record for every liquid cell that touches air or the grid edge across any part of a
+// side (the rule for the all-liquids field, which gives every air cell that touches liquid a record too), which
+// includes every surface cell.
 std::expected<double, PressureFailure>
 ApplyCurvaturePass(const LiquidSurfaceCall& call, const CurvatureCall& curvature) {
   double smallest_step_limit = std::numeric_limits<double>::infinity();

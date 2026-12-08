@@ -33,19 +33,18 @@
 // Owns:    kPassEquations, kPassConnections, EquationArrays, EquationCall, ComputeHasEquation, CellEquationResult,
 //          ComputeCellEquationAt, DensityResult, ComputeDensityOfCell, FindMaterialBoundaryAt, AirPressureResult,
 //          ComputeAirPressure, ConnectionResult, EquationEndResult, ComputeEquationOfEnd, PieceEnds, ComputePieceEnds,
-//          PieceCheck, CheckPieceValues, ApplyAirEndTerms, ApplyBetweenCellTerms, ComputeConnectionAt,
-//          ComputeEquationFailureKey, ComputeConnectionFailureKey, ToEquationItemFailure, ToConnectionItemFailure,
-//          kPassBalances, kPassBalanceSums, kPassFreeSolids, kPassPushes, FreeSolidPushSum, ApplyFacePieceToBalances,
-//          ComputeFreeSolidPushSums, ReadSixEntry, ComputeFreeSolidTermOfRow, ComputeRowOfProduct,
-//          ComputeRightHandSideOfRow, ComputeBalanceFailureKey, ComputeBalanceSumFailureKey,
-//          ComputeFreeSolidFailureKey, ComputePushFailureKey,
-//          ToFreeSolidItemFailure, ToPushItemFailure, kPassBlobRightHandSides, kPassBlobs,
-//          ComputeBlobRightHandSideFailureKey, ComputeBlobFailureKey, ToBlobItemFailure,
-//          ComputeStrongerBlobClass, ComputeStartOfRightHandSide, ApplyConnectionToRightHandSides,
-//          ComputeSealedBlobError, kPassAddedRates, kPassBlobOfCells, ComputeFlowOfPiece,
-//          ComputeEquationCountOfBlockAt, ApplyEquationAt, ApplyConnectionChoiceAt, ComputeConnectionCountOfBlockAt,
-//          ApplyConnectionEntryAt, FindConnectionAt, ApplyPiecesToBalanceOfEquation, CheckBalanceSumsOfEquation,
-//          ComputeHasSurfaceTensionTerm, ComputeSurfaceTensionTermCountOfChunkAt,
+//          PieceCheck, CheckPieceValues, ComputeCurvatureAtCrossing, ComputeCurvatureOfAirEnd, ApplyAirEndTerms,
+//          ApplyBetweenCellTerms, ComputeConnectionAt, ComputeEquationFailureKey, ComputeConnectionFailureKey,
+//          ToEquationItemFailure, ToConnectionItemFailure, kPassBalances, kPassBalanceSums, kPassFreeSolids,
+//          kPassPushes, FreeSolidPushSum, ApplyFacePieceToBalances, ComputeFreeSolidPushSums, ReadSixEntry,
+//          ComputeFreeSolidTermOfRow, ComputeRowOfProduct, ComputeRightHandSideOfRow, ComputeBalanceFailureKey,
+//          ComputeBalanceSumFailureKey, ComputeFreeSolidFailureKey, ComputePushFailureKey, ToFreeSolidItemFailure,
+//          ToPushItemFailure, kPassBlobRightHandSides, kPassBlobs, ComputeBlobRightHandSideFailureKey,
+//          ComputeBlobFailureKey, ToBlobItemFailure, ComputeStrongerBlobClass, ComputeStartOfRightHandSide,
+//          ApplyConnectionToRightHandSides, ComputeSealedBlobError, kPassAddedRates, kPassBlobOfCells,
+//          ComputeFlowOfPiece, ComputeEquationCountOfBlockAt, ApplyEquationAt, ApplyConnectionChoiceAt,
+//          ComputeConnectionCountOfBlockAt, ApplyConnectionEntryAt, FindConnectionAt, ApplyPiecesToBalanceOfEquation,
+//          CheckBalanceSumsOfEquation, ComputeHasSurfaceTensionTerm, ComputeSurfaceTensionTermCountOfChunkAt,
 //          ApplyJoinedPairAt, ApplyJoinedConnectionAt, ApplyBlobNumberAt, FindBlobOfAirEndAt, ComputeIsBlobRunStartAt,
 //          ComputeRunPartialOfBlobAt, ComputeTotalOfBlobAt, ComputeRightHandSideOfEquation, ApplyRightHandSideAt,
 //          ApplyBlobRateAt, ApplyAddedRateCheckAt, ApplyBlobOfCellAt, kPassBoundaryList,
@@ -476,14 +475,52 @@ FLUIDITY_CPU_AND_GPU inline PieceCheck CheckPieceValues(const EquationCall& call
   return {};
 }
 
+// The curvature of the surface at the crossing of a connection between a liquid cell and an air end, in 1/m:
+// (1 - liquid_share) x liquid_cell_curvature + liquid_share x air_cell_curvature, the two centre curvatures weighted by
+// where the crossing lies on the line between the centres (liquid_share of the connection's face piece, from the liquid
+// centre). An air cell curvature of 0 is "none" (a cell with no curvature points, or none with a direction, holds 0,
+// and so does the air beyond the grid edge, which has no cell), and then the crossing takes the liquid cell's
+// curvature.
+// Example: 2 1/m in the liquid, 4 1/m in the air and a share of 0.25 give 0.75 x 2 + 0.25 x 4 = 2.5 1/m; an air
+// curvature of 0 gives 2 1/m.
+// Units: both curvatures 1/m, liquid_share no unit, in 0 to 1; the result 1/m.
+FLUIDITY_CPU_AND_GPU constexpr double
+ComputeCurvatureAtCrossing(double liquid_cell_curvature, double air_cell_curvature, double liquid_share) noexcept {
+  if (air_cell_curvature == 0.0) {
+    return liquid_cell_curvature;
+  }
+  return ((1.0 - liquid_share) * liquid_cell_curvature) + (liquid_share * air_cell_curvature);
+}
+
+// The curvature of the surface at the crossing of the connection between the equation cell `liquid_cell` and the air
+// end `air_cell` (kNoIndex at the grid's edge, which has no curvature), in 1/m: ComputeCurvatureAtCrossing of the two
+// cells' surface_curvature and the piece's liquid_share. Reads the cells' values as they are: ApplyAirEndTerms checks
+// that they are finite, and the count of surface tension terms asks again for a connection already built.
+// clang-tidy: the liquid cell and the air end are two cell places, in that order.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline double ComputeCurvatureOfAirEnd(
+    const EquationCall& call,
+    std::uint32_t liquid_cell,
+    std::uint32_t air_cell,
+    double liquid_share
+) noexcept {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  const double air_cell_curvature = air_cell == grid::kNoIndex ? 0.0 : call.cells[air_cell].surface_curvature;
+  return ComputeCurvatureAtCrossing(call.cells[liquid_cell].surface_curvature, air_cell_curvature, liquid_share);
+}
+
 // Fills the face density and the reference pressure of a connection between an equation cell and an air end: the
-// liquid cell's density alone, no jump, and ComputeAirPressure plus sigma_with_air x the liquid cell's curvature.
+// liquid cell's density alone, no jump, and ComputeAirPressure plus sigma_with_air x the curvature at the crossing
+// (ComputeCurvatureOfAirEnd) for a piece of liquid share `liquid_share`.
+// Fails: the failures of ComputeDensityOfCell and ComputeAirPressure; kBadInput (magnitude liquid_share) when the share
+// is not in 0 to 1; kNotFinite (magnitude the value) when the liquid cell's or the air cell's curvature is not finite.
 // clang-tidy: the liquid cell and the air end are two cell places, in that order.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline PieceCheck ApplyAirEndTerms(
     const EquationCall& call,
     std::uint32_t liquid_cell,
     std::uint32_t air_cell,
+    double liquid_share,
     CellConnection* connection
 ) noexcept {
   // NOLINTEND(bugprone-easily-swappable-parameters)
@@ -495,18 +532,29 @@ FLUIDITY_CPU_AND_GPU inline PieceCheck ApplyAirEndTerms(
   if (air_pressure.error != PressureError::kNone) {
     return {.error = air_pressure.error, .magnitude = air_pressure.magnitude};
   }
-  const double surface_curvature = call.cells[liquid_cell].surface_curvature;
-  if (!math::IsFinite(surface_curvature)) {
-    return {.error = PressureError::kNotFinite, .magnitude = surface_curvature};
+  const bool is_share_valid = liquid_share >= 0.0 && liquid_share <= 1.0;
+  if (!is_share_valid) {
+    return {.error = PressureError::kBadInput, .magnitude = liquid_share};
   }
+  const double liquid_cell_curvature = call.cells[liquid_cell].surface_curvature;
+  if (!math::IsFinite(liquid_cell_curvature)) {
+    return {.error = PressureError::kNotFinite, .magnitude = liquid_cell_curvature};
+  }
+  const double air_cell_curvature = air_cell == grid::kNoIndex ? 0.0 : call.cells[air_cell].surface_curvature;
+  if (!math::IsFinite(air_cell_curvature)) {
+    return {.error = PressureError::kNotFinite, .magnitude = air_cell_curvature};
+  }
+  const double curvature_at_crossing =
+      ComputeCurvatureAtCrossing(liquid_cell_curvature, air_cell_curvature, liquid_share);
   connection->face_density = liquid_density.density;
-  connection->reference_pressure = air_pressure.pressure + (call.surface_tension_with_air * surface_curvature);
+  connection->reference_pressure = air_pressure.pressure + (call.surface_tension_with_air * curvature_at_crossing);
   return {};
 }
 
 // Fills the face density and the pressure jump of a connection between two equation cells: the two halves in series,
 // the half width of each cell as its part of the pressure distance, or, at a material boundary (`boundary` not null),
-// low_share and 1 - low_share of it with the jump - sigma x curvature.
+// low_share and 1 - low_share of it with the jump - sigma x curvature, the boundary's curvature at its crossing
+// (FindMaterialBoundaries weights the two cells' curvatures by the unraised share).
 FLUIDITY_CPU_AND_GPU inline PieceCheck ApplyBetweenCellTerms(
     const EquationCall& call,
     const PieceEnds& ends,
@@ -553,14 +601,17 @@ FLUIDITY_CPU_AND_GPU inline PieceCheck ApplyBetweenCellTerms(
 //   width of each cell as its part of the pressure distance, or, at a material boundary, low_share and 1 - low_share
 //   of the pressure distance, and the pressure jump is - sigma x curvature of the boundary. At an air end the face
 //   density is the liquid cell's alone, there is no jump, and the reference pressure is ComputeAirPressure plus
-//   sigma_with_air x the surface curvature of the liquid cell, so the surface tension is counted once.
+//   sigma_with_air x the curvature at the crossing of the piece (ComputeCurvatureAtCrossing, with the piece's
+//   liquid_share), so the surface tension is counted once, at the surface and not at the centre of the liquid cell.
 // Units: m2, kg/m3, (m/s)/Pa, m3/(Pa s), Pa, m3/s, m/s as the fields of CellConnection say.
 // Requires: `face_place` is below the face places of the grid; the arrays of `call` hold every place they are read at.
 // Fails: kInternalFault  the ends of the piece disagree with its kind, a cell place that is not below cell_place_count,
 //                        or an equation index that disagrees with the cell's content
 //        kNotFinite      open_area, pressure_distance, solid_volume_rate or the surface curvature of a piece that is a
-//                        connection is not finite; the face density or a coefficient is not finite
-//        kBadInput       a piece of kind kOutsidePiece; open_area is negative; pressure_distance is not above 0; the
+//                        connection (of the liquid cell, and of the air cell at an air end) is not finite; the face
+//                        density or a coefficient is not finite
+//        kBadInput       a piece of kind kOutsidePiece; the liquid_share of an air end's piece is not in 0 to 1;
+//                        open_area is negative; pressure_distance is not above 0; the
 //                        velocity before pressure is not finite; a material boundary at a piece that is not a
 //                        connection between two equation cells (checked first, before any piece that is no connection
 //                        returns), or one whose low_share is not in 0..1, or whose surface tension is negative or any
@@ -607,8 +658,9 @@ ComputeConnectionAt(const EquationCall& call, std::uint32_t face_place) noexcept
   connection.open_area = piece.open_area;
   connection.solid_volume_rate = piece.solid_volume_rate;
   connection.velocity_before_pressure = call.velocity_before_pressure[face_place];
-  const PieceCheck terms = is_between_equations ? ApplyBetweenCellTerms(call, ends, boundary, &connection)
-                                                : ApplyAirEndTerms(call, liquid_cell, air_cell, &connection);
+  const PieceCheck terms = is_between_equations
+      ? ApplyBetweenCellTerms(call, ends, boundary, &connection)
+      : ApplyAirEndTerms(call, liquid_cell, air_cell, piece.liquid_share, &connection);
   if (terms.error != PressureError::kNone) {
     return {.error = terms.error, .magnitude = terms.magnitude};
   }
@@ -1117,10 +1169,10 @@ ComputeConnectionCountOfBlockAt(const std::uint32_t* flags, std::uint32_t block)
 }
 
 // Says whether `connection` carries a surface tension term: a pressure_jump other than 0, or, at an air end (an end
-// with no equation), a surface tension with air times the curvature of the liquid cell that is not 0. The second term
-// is part of reference_pressure, so it is recomputed here from the same two factors ApplyAirEndTerms multiplies. A
-// flat surface has curvature 0 and no term, however large the surface tension is. `cell_equations` are the equations
-// of the call, by equation index.
+// with no equation), a surface tension with air times the curvature at the crossing that is not 0. The second term is
+// part of reference_pressure, so it is recomputed here from the same two factors ApplyAirEndTerms multiplies
+// (ComputeCurvatureOfAirEnd, with the liquid share of the connection's face piece). A flat surface has curvature 0 and
+// no term, however large the surface tension is. `cell_equations` are the equations of the call, by equation index.
 FLUIDITY_CPU_AND_GPU inline bool ComputeHasSurfaceTensionTerm(
     const EquationCall& call,
     const CellEquation* cell_equations,
@@ -1137,7 +1189,13 @@ FLUIDITY_CPU_AND_GPU inline bool ComputeHasSurfaceTensionTerm(
   }
   const std::uint32_t liquid_equation = has_low_equation ? connection.equation_low : connection.equation_high;
   const std::uint32_t liquid_cell = cell_equations[liquid_equation].cell_index.value;
-  const double surface_tension_term = call.surface_tension_with_air * call.cells[liquid_cell].surface_curvature;
+  const grid::FacePlaceIndex face = connection.face_piece_index;
+  const std::uint32_t cell_low = grid::FindCellLow(call.tables, face).value;
+  const std::uint32_t cell_high = grid::FindCellHigh(call.tables, face).value;
+  const std::uint32_t air_cell = has_low_equation ? cell_high : cell_low;
+  const double curvature_at_crossing =
+      ComputeCurvatureOfAirEnd(call, liquid_cell, air_cell, call.face_pieces[face.value].liquid_share);
+  const double surface_tension_term = call.surface_tension_with_air * curvature_at_crossing;
   return surface_tension_term != 0.0;
 }
 

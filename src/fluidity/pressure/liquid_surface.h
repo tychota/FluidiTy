@@ -256,9 +256,12 @@ struct LiquidSurfaceInputs {
 //   ComputeSurfaceCurvature of its centre distance and the 18 distances of its curvature points at the cell's own width
 //   (distance_to_surface.around_surface_cells), positive where the liquid bulges out; the step limit of the cell is
 //   ComputeSurfaceTensionStepLimit(0, lightest_density, w, surface_tension_max), and the snapshot's
-//   surface_tension_step_limit is the smallest over the surface cells, not over all cells. Every other cell has
-//   surface_curvature 0. With surface_tension_max 0 no curvature is computed, every surface_curvature is 0 and the
-//   limit is +infinity; a call with no surface cell has the limit +infinity too.
+//   surface_tension_step_limit is the smallest over the surface cells, not over all cells. A kAir cell that has a
+//   record of curvature points (every air cell that touches liquid) gets its surface_curvature the same way, so that
+//   the pressure stage reads the curvature at the crossing of a liquid-to-air connection from both ends; it has no
+//   step limit, and a gradient with no direction is no failure for it: the cell keeps 0, "none". Every other cell has
+//   surface_curvature 0, and so does an air cell with no record. With surface_tension_max 0 no curvature is computed,
+//   every surface_curvature is 0 and the limit is +infinity; a call with no surface cell has the limit +infinity too.
 // Units: m, m2, m3, s, N/m, as the fields of CellGeometry and FacePieceGeometry say.
 // Order: pass 1 (ascending cell place), pass 2 (ascending face place), pass 3 (ascending cell place), pass 4
 //   (ascending face place), then pass 5 (ascending cell place). The failure reported is the first of that order.

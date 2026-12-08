@@ -15,10 +15,11 @@
 //   pressure_distance 0.05 m. Passes follow each other: pass 1 gives every cell place of the range, pass 2 every
 //   face place of the blocks of the range, passes 3 and 4 (only with a viscous ingredient) the eighths of each cell
 //   place and the open centre of each face place, and pass 5 the curvature of each surface cell (a kLiquid cell that
-//   touches air or the grid edge) with the longest step surface tension allows there. A failing item is reported with
-//   its pass and place, and the first failure is the first in ascending place of the first failing pass. Both halves
-//   run the same Apply...At step for each item: it writes the item's entries and returns the item's failure key
-//   (ToPressureFailureKey of the pass, the place, detail 0 of 1), or kNoFailureKey. The GPU keeps the smallest key
+//   touches air or the grid edge) with the longest step surface tension allows there, and the curvature of each air
+//   cell that has curvature points (the crossing curvature of the pressure stage reads both ends). A failing item is
+//   reported with its pass and place, and the first failure is the first in ascending place of the first failing pass.
+//   Both halves run the same Apply...At step for each item: it writes the item's entries and returns the item's failure
+//   key (ToPressureFailureKey of the pass, the place, detail 0 of 1), or kNoFailureKey. The GPU keeps the smallest key
 //   offered by an integer atomic minimum; the item that holds it writes its failure in a second launch
 //   (FindLiquidSurfaceFailureIfKeyMatches), and the CPU half builds its failure from its own first key in the same way.
 //
@@ -30,9 +31,10 @@
 //          SplitRule, ComputeCellGeometryWithRule, ComputeCellContentAt, ComputeCellGeometryAt, FaceSide, ReadFaceSide,
 //          ApplyFacePieceEnds, ComputeFacePieceGeometryAt, kPassCellEighths, kPassFacePieceCentres, CellEighthResult,
 //          ComputeCellEighthsAt, FacePieceCentreResult, ComputeFacePieceCentreAt, ToLiquidSurfaceItemFailure,
-//          CurvatureCall, FindRecordOfCell, CurvatureItemResult, ComputeCurvatureAt, ComputeLiquidSurfaceFailureKey,
-//          ApplyClipCellAt, ApplyClipFacePieceAt, ApplyCellEighthAt, ApplyFacePieceCentreAt, ApplyCurvatureAt,
-//          FindFailureOfPassIfKeyMatches, FindLiquidSurfaceFailureIfKeyMatches
+//          CurvatureCall, FindRecordOfCell, CurvatureItemResult, ComputeAirCellCurvatureAt, ComputeCurvatureAt,
+//          ComputeLiquidSurfaceFailureKey, ApplyClipCellAt, ApplyClipFacePieceAt, ApplyCellEighthAt,
+//          ApplyFacePieceCentreAt, ApplyCurvatureAt, FindFailureOfPassIfKeyMatches,
+//          FindLiquidSurfaceFailureIfKeyMatches
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite, math::kPositiveInfinity (base/scalar_math.h),
 //          GridTables,
 //          ComputeCellWidth, ToSizeLevel, ComputeIsActiveCellPlace, ComputeFaceArea, ComputeCellCenterDistance,
@@ -587,19 +589,67 @@ FindRecordOfCell(const CurvatureCall& curvature, std::uint32_t cell_place) noexc
 // The curvature item of one cell place: whether it is a surface cell, and its curvature and step limit.
 struct CurvatureItemResult {
   bool is_surface_cell = false;
-  double surface_curvature = 0;  // 1/m. Meaningful when error is kNone and is_surface_cell.
+  // True when the cell takes a curvature: a surface cell, or an air cell with curvature points whose gradient has a
+  // direction. False for every other cell, which keeps surface_curvature 0.
+  bool has_curvature = false;
+  double surface_curvature = 0;  // 1/m. Meaningful when error is kNone and has_curvature.
   double step_limit = math::kPositiveInfinity;  // s. +infinity for a cell that is not a surface cell.
-  // kNone; kNotFinite or kSurfaceDirectionUnclear (ComputeSurfaceCurvature); kInternalFault (a surface cell without a
-  // record of curvature points: no input reaches it, since the all-liquids field made with a surface tension holds a
-  // record for every liquid cell that touches air or the grid edge, which includes every surface cell).
+  // kNone; kNotFinite or kSurfaceDirectionUnclear (ComputeSurfaceCurvature; for a surface cell only); kInternalFault (a
+  // surface cell without a record of curvature points: no input reaches it, since the all-liquids field made with a
+  // surface tension holds a record for every liquid cell that touches air or the grid edge, which includes every
+  // surface cell).
   PressureError error = PressureError::kNone;
 };
 
-// Step 6 and step 7 for the cell place `cell_place`: nothing for a cell that is not a surface cell (step limit
-// +infinity), else its curvature and step limit from its record. Requires: pass 1 has written call.cells for the cell
-// place, and the places of the range, and `cell_place` is in the range.
+// Step 6 for an air cell (`kAir` in call.cells): the curvature of the surface at the cell's centre, from its record of
+// curvature points, which the all-liquids field made with a surface tension holds for every air cell that touches
+// liquid. The step limit is not taken here: it is over the surface cells only. An air cell with no record, or whose
+// gradient has no direction (an air layer of one cell between two liquids has none at its middle), has no curvature:
+// the result has has_curvature false and the cell keeps 0, which the pressure equations read as "none" (the liquid
+// cell's curvature stands in). Requires: as ComputeCurvatureAt, for an air cell.
+FLUIDITY_CPU_AND_GPU inline CurvatureItemResult ComputeAirCellCurvatureAt(
+    const LiquidSurfaceCall& call,
+    const CurvatureCall& curvature,
+    std::uint32_t cell_place
+) noexcept {
+  CurvatureItemResult result;
+  const DistancesAtCurvaturePoints* record = FindRecordOfCell(curvature, cell_place);
+  if (record == nullptr) {
+    return result;
+  }
+  const grid::CellBlockIndex block = grid::ToCellBlockIndex(grid::CellPlaceIndex{cell_place});
+  if (block.value >= call.tables.block_count) {
+    result.error = PressureError::kInternalFault;
+    return result;
+  }
+  const double cell_width = grid::ComputeCellWidth(call.tables.frame, grid::ToSizeLevel(call.tables, block));
+  double surface_curvature = 0;
+  const PressureError error = ComputeSurfaceCurvature(
+      call.centre_distance_to_surface[cell_place],
+      record->distance,
+      cell_width,
+      &surface_curvature
+  );
+  if (error == PressureError::kSurfaceDirectionUnclear) {
+    return result;
+  }
+  result.error = error;
+  if (error == PressureError::kNone) {
+    result.has_curvature = true;
+    result.surface_curvature = surface_curvature;
+  }
+  return result;
+}
+
+// Step 6 and step 7 for the cell place `cell_place`: for a surface cell its curvature and step limit from its record;
+// for an air cell its curvature (ComputeAirCellCurvatureAt) and step limit +infinity; nothing for any other cell (step
+// limit +infinity). Requires: pass 1 has written call.cells for the cell place, and the places of the range, and
+// `cell_place` is in the range.
 FLUIDITY_CPU_AND_GPU inline CurvatureItemResult
 ComputeCurvatureAt(const LiquidSurfaceCall& call, const CurvatureCall& curvature, std::uint32_t cell_place) noexcept {
+  if (call.cells[cell_place].content == CellContent::kAir) {
+    return ComputeAirCellCurvatureAt(call, curvature, cell_place);
+  }
   CurvatureItemResult result;
   if (!ComputeIsSurfaceCell(call, cell_place)) {
     return result;
@@ -614,6 +664,7 @@ ComputeCurvatureAt(const LiquidSurfaceCall& call, const CurvatureCall& curvature
       ComputeSurfaceCellAt(call, cell_place, *record, curvature.surface_tension, curvature.lightest_density);
   result.error = found.error;
   if (found.error == PressureError::kNone) {
+    result.has_curvature = true;
     result.surface_curvature = found.surface_curvature;
     result.step_limit = found.step_limit;
   }
@@ -680,9 +731,10 @@ ApplyFacePieceCentreAt(const LiquidSurfaceCall& call, std::uint32_t face_place) 
 }
 
 // Pass 5 for the cell place `cell_place`: writes call.cells[cell_place].surface_curvature when the cell is a surface
-// cell and returns kNoFailureKey, or writes nothing and returns the item's failure key. `step_limit` is set to the
-// cell's step limit (s), +infinity for a cell that is not a surface cell and for a failure: the caller keeps the
-// smallest, an exact minimum in any order. Requires: as ComputeCurvatureAt.
+// cell or an air cell with a curvature, and returns kNoFailureKey, or writes nothing and returns the item's failure
+// key. `step_limit` is set to the cell's step limit (s), +infinity for a cell that is not a surface cell (an air cell
+// among them) and for a failure: the caller keeps the smallest, an exact minimum in any order. Requires: as
+// ComputeCurvatureAt.
 FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyCurvatureAt(
     const LiquidSurfaceCall& call,
     const CurvatureCall& curvature,
@@ -694,8 +746,10 @@ FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyCurvatureAt(
   if (result.error != PressureError::kNone) {
     return ComputeLiquidSurfaceFailureKey(kPassCurvature, cell_place);
   }
-  if (result.is_surface_cell) {
+  if (result.has_curvature) {
     call.cells[cell_place].surface_curvature = result.surface_curvature;
+  }
+  if (result.is_surface_cell) {
     step_limit = result.step_limit;
   }
   return kNoFailureKey;

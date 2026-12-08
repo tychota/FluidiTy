@@ -1671,6 +1671,134 @@ TEST(BuildPressureEquations, SurfaceTensionTerms_CountTheConnectionsWithANonZero
   }
 }
 
+// One liquid cell {1, 1, 1} of curvature `liquid_curvature` under one air cell {1, 1, 2} of curvature `air_curvature`,
+// one open piece between them of liquid share `liquid_share`, sigma_with_air 0.03 N/m. The built connection's reference
+// pressure, Pa, or the failure.
+struct CrossingScene {
+  std::unique_ptr<HandScene> scene;
+  grid::FacePlaceIndex face{grid::kNoIndex};
+};
+
+// The curvatures (1/m) of the two cells of a CrossingScene and the liquid share (no unit) of its piece.
+struct CrossingValues {
+  double liquid_curvature = 0;
+  double air_curvature = 0;
+  double liquid_share = 0;
+};
+
+CrossingScene BuildCrossingScene(const CrossingValues& values) {
+  CrossingScene crossing;
+  crossing.scene = BuildHandScene();
+  EXPECT_NE(crossing.scene, nullptr);
+  if (crossing.scene == nullptr) {
+    return crossing;
+  }
+  const grid::CellCoord liquid_cell = {.x = 1, .y = 1, .z = 1};
+  const grid::CellCoord air_cell = {.x = 1, .y = 1, .z = 2};
+  crossing.scene->MakeLiquid(liquid_cell, values.liquid_curvature);
+  crossing.scene->MakeAir(air_cell);
+  crossing.scene->CellAt(air_cell).surface_curvature = values.air_curvature;
+  crossing.face = crossing.scene->FindFaceBetween(liquid_cell, air_cell);
+  crossing.scene->OpenPiece(crossing.face, kCellWidth / 2);
+  crossing.scene->PieceAt(crossing.face).liquid_share = values.liquid_share;
+  crossing.scene->arrays.surface_tension_with_air = 0.03;
+  return crossing;
+}
+
+TEST(BuildPressureEquations, AirEnd_ReferencePressureTakesTheCurvatureAtTheCrossing) {
+  // The liquid cell's curvature is 2 1/m and the air cell's 4 1/m. At liquid share 0.25 the crossing lies a quarter of
+  // the way from the liquid centre to the air centre: (1 - 0.25) x 2 + 0.25 x 4 = 2.5 1/m, so 0.03 x 2.5 = 0.075 Pa.
+  struct Case {
+    double liquid_share;
+    double expected_curvature;
+  };
+  for (const Case& shares : {
+           Case{.liquid_share = 0.25, .expected_curvature = 2.5},
+           Case{.liquid_share = 0.05, .expected_curvature = 2.1},  // The floor of the share: 0.95 x 2 + 0.05 x 4.
+           Case{.liquid_share = 1.0, .expected_curvature = 4.0},  // The crossing at the air centre.
+           Case{.liquid_share = 0.0, .expected_curvature = 2.0},  // The crossing at the liquid centre.
+       }) {
+    CrossingScene crossing =
+        BuildCrossingScene({.liquid_curvature = 2.0, .air_curvature = 4.0, .liquid_share = shares.liquid_share});
+    ASSERT_NE(crossing.scene, nullptr);
+    const auto built = BuildPressureEquations(crossing.scene->inputs(), *crossing.scene->held.buffers);
+    ASSERT_TRUE(built.has_value()) << shares.liquid_share;
+    ASSERT_EQ(built->connection_count, 1U);
+    EXPECT_NEAR(
+        ToPressureArrays(*crossing.scene->held.buffers).connections.data()[0].reference_pressure,
+        0.03 * shares.expected_curvature,
+        1e-15
+    ) << shares.liquid_share;
+    EXPECT_EQ(ToPressureArrays(*crossing.scene->held.buffers).connections.data()[0].pressure_jump, 0.0);
+  }
+}
+
+TEST(BuildPressureEquations, AirEndWithNoCurvature_TakesTheLiquidCellsCurvature) {
+  // An air cell with no curvature points holds 0: the crossing takes the liquid cell's 2 1/m at any share, 0.03 x 2 Pa.
+  for (const double liquid_share : {0.05, 0.5, 1.0}) {
+    CrossingScene crossing =
+        BuildCrossingScene({.liquid_curvature = 2.0, .air_curvature = 0.0, .liquid_share = liquid_share});
+    ASSERT_NE(crossing.scene, nullptr);
+    const auto built = BuildPressureEquations(crossing.scene->inputs(), *crossing.scene->held.buffers);
+    ASSERT_TRUE(built.has_value()) << liquid_share;
+    EXPECT_NEAR(ToPressureArrays(*crossing.scene->held.buffers).connections.data()[0].reference_pressure, 0.06, 1e-15)
+        << liquid_share;
+  }
+}
+
+TEST(BuildPressureEquations, AirEndAtTheGridEdge_TakesTheLiquidCellsCurvature) {
+  // The air beyond the grid's edge has no cell, so no curvature: the liquid cell's 2 1/m, whatever the liquid share.
+  std::unique_ptr<HandScene> scene = BuildHandScene();
+  ASSERT_NE(scene, nullptr);
+  const grid::CellCoord liquid_cell = {.x = 2, .y = 2, .z = 3};
+  scene->MakeLiquid(liquid_cell, 2.0);
+  const grid::FacePlaceIndex face = scene->FindGridEdgeAbove(liquid_cell);
+  ASSERT_NE(face.value, grid::kNoIndex);
+  scene->OpenPiece(face, kCellWidth / 2);
+  scene->PieceAt(face).liquid_share = 0.25;
+  scene->arrays.surface_tension_with_air = 0.03;
+  const auto built = BuildPressureEquations(scene->inputs(), *scene->held.buffers);
+  ASSERT_TRUE(built.has_value());
+  ASSERT_EQ(built->connection_count, 1U);
+  EXPECT_NEAR(ToPressureArrays(*scene->held.buffers).connections.data()[0].reference_pressure, 0.06, 1e-15);
+}
+
+TEST(BuildPressureEquations, AirEndCurvatureNotFiniteOrShareOutOfRange_Fails) {
+  CrossingScene not_finite = BuildCrossingScene(
+      {.liquid_curvature = 2.0, .air_curvature = std::numeric_limits<double>::quiet_NaN(), .liquid_share = 0.5}
+  );
+  ASSERT_NE(not_finite.scene, nullptr);
+  const auto not_finite_built = BuildPressureEquations(not_finite.scene->inputs(), *not_finite.scene->held.buffers);
+  ASSERT_FALSE(not_finite_built.has_value());
+  EXPECT_EQ(not_finite_built.error().error, PressureError::kNotFinite);
+  EXPECT_EQ(not_finite_built.error().face_piece_index.value, not_finite.face.value);
+
+  for (const double liquid_share : {-0.1, 1.5, std::numeric_limits<double>::quiet_NaN()}) {
+    CrossingScene out_of_range =
+        BuildCrossingScene({.liquid_curvature = 2.0, .air_curvature = 4.0, .liquid_share = liquid_share});
+    ASSERT_NE(out_of_range.scene, nullptr);
+    const auto built = BuildPressureEquations(out_of_range.scene->inputs(), *out_of_range.scene->held.buffers);
+    ASSERT_FALSE(built.has_value());
+    EXPECT_EQ(built.error().error, PressureError::kBadInput);
+    EXPECT_EQ(built.error().face_piece_index.value, out_of_range.face.value);
+  }
+}
+
+TEST(BuildPressureEquations, AirEndWithFlatLiquidAndCurvedAir_CountsAsASurfaceTensionTerm) {
+  // The liquid cell's curvature is 0 and the air cell's 4 1/m: at liquid share 0.5 the crossing has 2 1/m, a term of
+  // 0.06 Pa. With a flat air cell too there is none.
+  CrossingScene curved_air = BuildCrossingScene({.liquid_curvature = 0.0, .air_curvature = 4.0, .liquid_share = 0.5});
+  ASSERT_NE(curved_air.scene, nullptr);
+  const auto curved_built = BuildPressureEquations(curved_air.scene->inputs(), *curved_air.scene->held.buffers);
+  ASSERT_TRUE(curved_built.has_value());
+  EXPECT_EQ(curved_built->arrays->surface_tension_term_count, 1U);
+  CrossingScene flat = BuildCrossingScene({.liquid_curvature = 0.0, .air_curvature = 0.0, .liquid_share = 0.5});
+  ASSERT_NE(flat.scene, nullptr);
+  const auto flat_built = BuildPressureEquations(flat.scene->inputs(), *flat.scene->held.buffers);
+  ASSERT_TRUE(flat_built.has_value());
+  EXPECT_EQ(flat_built->arrays->surface_tension_term_count, 0U);
+}
+
 TEST(BuildPressureEquations, MaterialBoundaryJump_CountsAsASurfaceTensionTerm) {
   std::unique_ptr<HandScene> scene = BuildHandScene();
   ASSERT_NE(scene, nullptr);

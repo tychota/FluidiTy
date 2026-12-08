@@ -54,6 +54,12 @@ double ComputeDistanceToBox(Vec3 position, const void* /*context*/) {
   return std::max({std::abs(position.x), std::abs(position.y), std::abs(position.z)}) - 0.2;
 }
 
+// Air fills the box [-0.2, 0.2]^3 m exactly and the liquid is outside it: the distance is 0.2 m minus the largest
+// absolute coordinate.
+double ComputeDistanceToBoxOfAir(Vec3 position, const void* /*context*/) {
+  return 0.2 - std::max({std::abs(position.x), std::abs(position.y), std::abs(position.z)});
+}
+
 // Liquid below the plane z = 10 m, far above the grid: every cell is liquid, and only the cells at the grid edge touch
 // air or the edge.
 double ComputeDistanceToFarPlane(Vec3 position, const void* /*context*/) {
@@ -148,44 +154,135 @@ bool ComputeIsSurfaceCellOfSphere(Vec3 centre) {
   });
 }
 
-// Checks the curvature of the cell at `place`: for a surface cell of the reference, near that of the sphere through its
-// centre, 2 / (R + centre distance): the centre lies up to 1 w inside the surface (a point at 1 w is outside), so that
-// is up to 14 % above 2 / R = 250 1/m (13.3 % in this scene), which stays a lower bound; for any other cell, 0. Returns
-// whether the cell is a surface cell.
-bool CheckCurvatureOfCell(const grid::GridTables& tables, const GeometrySnapshot& snapshot, std::uint32_t place) {
+// The reference for the air cells beside liquid of the sphere grid: a cell whose centre is outside the sphere or on it
+// and that has one of the six points one cell width from its centre inside it.
+bool ComputeIsAirCellBesideLiquidOfSphere(Vec3 centre) {
+  if (ComputeDistanceToSphere(centre, nullptr) < 0) {
+    return false;
+  }
+  const std::array<Vec3, 6> neighbours = {
+      Vec3{.x = centre.x - kCellWidth, .y = centre.y, .z = centre.z},
+      Vec3{.x = centre.x + kCellWidth, .y = centre.y, .z = centre.z},
+      Vec3{.x = centre.x, .y = centre.y - kCellWidth, .z = centre.z},
+      Vec3{.x = centre.x, .y = centre.y + kCellWidth, .z = centre.z},
+      Vec3{.x = centre.x, .y = centre.y, .z = centre.z - kCellWidth},
+      Vec3{.x = centre.x, .y = centre.y, .z = centre.z + kCellWidth},
+  };
+  return std::ranges::any_of(neighbours, [](const Vec3& neighbour) {
+    return ComputeDistanceToSphere(neighbour, nullptr) < 0;
+  });
+}
+
+// What a cell of the sphere grid is for the curvature.
+enum class SphereCellKind : std::uint8_t {
+  kSurfaceCell,  // Liquid beside air.
+  kAirBesideLiquid,
+  kOther,
+};
+
+// Checks the curvature of the cell at `place`: for a surface cell of the reference and for an air cell beside liquid,
+// near that of the sphere through its centre, 2 / (R + centre distance): a liquid centre lies up to 1 w inside the
+// surface (a point at 1 w is outside), so that is up to 14 % above 2 / R = 250 1/m (13.3 % in this scene), which stays
+// a lower bound; an air centre lies up to 1 w outside (a point at 1 w is inside), so it is below 2 / R; for any other
+// cell, 0. Returns the kind of the cell.
+SphereCellKind
+CheckCurvatureOfCell(const grid::GridTables& tables, const GeometrySnapshot& snapshot, std::uint32_t place) {
   const grid::CellPlaceIndex cell = {.value = place};
   const double surface_curvature = snapshot.cells->data()[place].surface_curvature;
   const Vec3 centre = grid::ComputeCellCenter(tables, cell);
-  if (!ComputeIsSurfaceCellOfSphere(centre)) {
+  const bool is_surface_cell = ComputeIsSurfaceCellOfSphere(centre);
+  const bool is_air_beside_liquid = ComputeIsAirCellBesideLiquidOfSphere(centre);
+  if (!is_surface_cell && !is_air_beside_liquid) {
     EXPECT_EQ(surface_curvature, 0.0) << "other cell at place " << place;
-    return false;
+    return SphereCellKind::kOther;
   }
   const double centre_distance = ComputeDistanceToSphere(centre, nullptr);
   const double expected_curvature = 2.0 / (kSphereRadius + centre_distance);
   EXPECT_NEAR(surface_curvature, expected_curvature, kCurvatureTolerance * expected_curvature)
-      << "surface cell at place " << place;
-  EXPECT_GT(surface_curvature, (1.0 - kCurvatureTolerance) * 2.0 / kSphereRadius) << "place " << place;
-  return true;
+      << "cell beside the surface at place " << place;
+  if (is_surface_cell) {
+    EXPECT_GT(surface_curvature, (1.0 - kCurvatureTolerance) * 2.0 / kSphereRadius) << "place " << place;
+    return SphereCellKind::kSurfaceCell;
+  }
+  EXPECT_LT(surface_curvature, (1.0 + kCurvatureTolerance) * 2.0 / kSphereRadius) << "place " << place;
+  return SphereCellKind::kAirBesideLiquid;
+}
+
+// How many cells of each kind of the sphere grid a run has.
+struct SphereCellCounts {
+  std::size_t surface_cell_count = 0;
+  std::size_t air_cell_count = 0;
+};
+
+// Checks the curvature of every active cell of the sphere run and counts the surface cells and the air cells beside
+// liquid.
+SphereCellCounts CheckCurvatureOfSphereCells(const SurfaceRun& run) {
+  const grid::GridTables tables = run.test_grid.grid.tables(RunOn::kCpu);
+  const std::uint32_t cell_place_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  SphereCellCounts counts;
+  for (std::uint32_t place = 0; place < cell_place_count; ++place) {
+    if (!grid::ComputeIsActiveCellPlace(tables, {.value = place})) {
+      continue;
+    }
+    const SphereCellKind kind = CheckCurvatureOfCell(tables, *run.snapshot, place);
+    counts.surface_cell_count += kind == SphereCellKind::kSurfaceCell ? 1U : 0U;
+    counts.air_cell_count += kind == SphereCellKind::kAirBesideLiquid ? 1U : 0U;
+  }
+  return counts;
 }
 
 TEST(FindLiquidSurface, SphereSurfaceCells_CurvatureNearTwoOverRadius) {
   const std::unique_ptr<SurfaceRun> run = BuildSphereRun(kSurfaceTension);
   ASSERT_NE(run, nullptr);
   ASSERT_TRUE(run->snapshot.has_value());
-  const grid::GridTables tables = run->test_grid.grid.tables(RunOn::kCpu);
+  const SphereCellCounts counts = CheckCurvatureOfSphereCells(*run);
+  // 4 pi R^2 / w^2 = 804 cells of area w^2 would cover the sphere; the cells that touch air by a face are fewer, and
+  // the air cells that touch liquid by a face are about as many.
+  EXPECT_GT(counts.surface_cell_count, 500U);
+  EXPECT_LT(counts.surface_cell_count, 1000U);
+  EXPECT_GT(counts.air_cell_count, 500U);
+  EXPECT_LT(counts.air_cell_count, 1000U);
+}
+
+// Liquid below the plane z = 9 w and above the plane z = 10 w, w the cell width: an air layer of one cell, the layer of
+// cells at z 9 w to 10 w. The distance is the smaller of the two distances to the planes, negative in the liquid.
+double ComputeDistanceOutsideAirLayerOfOneCell(Vec3 position, const void* /*context*/) {
+  return std::min(position.z - (9.0 * kCellWidth), (10.0 * kCellWidth) - position.z);
+}
+
+// Checks every active cell of the run of the air layer: an air cell holds 0 exactly, a liquid cell next to it is on a
+// flat surface and holds 0 within 1e-6 1/m. Returns how many air cells it saw.
+std::size_t CheckCurvatureOfAirLayerCells(const SurfaceRun& run) {
+  const grid::GridTables tables = run.test_grid.grid.tables(RunOn::kCpu);
   const std::uint32_t cell_place_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
-  std::size_t surface_cell_count = 0;
+  std::size_t air_cell_count = 0;
   for (std::uint32_t place = 0; place < cell_place_count; ++place) {
     if (!grid::ComputeIsActiveCellPlace(tables, {.value = place})) {
       continue;
     }
-    if (CheckCurvatureOfCell(tables, *run->snapshot, place)) {
-      ++surface_cell_count;
+    const CellGeometry& cell = run.snapshot->cells->data()[place];
+    if (cell.content == CellContent::kAir) {
+      ++air_cell_count;
+      EXPECT_EQ(cell.surface_curvature, 0.0) << "place " << place;
+    } else {
+      EXPECT_NEAR(cell.surface_curvature, 0.0, 1e-6) << "place " << place;
     }
   }
-  // 4 pi R^2 / w^2 = 804 cells of area w^2 would cover the sphere; the cells that touch air by a face are fewer.
-  EXPECT_GT(surface_cell_count, 500U);
-  EXPECT_LT(surface_cell_count, 1000U);
+  return air_cell_count;
+}
+
+TEST(FindLiquidSurface, AirCellWithNoSurfaceDirection_HoldsZeroAndTheStepSucceeds) {
+  // At the middle of an air layer of one cell the two planes are equally near, so the centred difference along z is 0
+  // and the gradient has no direction: the air cell has no curvature and holds 0, and the step does not fail for it.
+  // The liquid cells above and below, whose gradient has a direction, are surface cells of a flat surface.
+  auto test_grid =
+      BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = kCellsPerAxis, .y = kCellsPerAxis, .z = kCellsPerAxis});
+  ASSERT_TRUE(test_grid.has_value());
+  const std::unique_ptr<SurfaceRun> run =
+      BuildSurfaceRun(std::move(*test_grid), ComputeDistanceOutsideAirLayerOfOneCell, kSurfaceTension);
+  ASSERT_NE(run, nullptr);
+  ASSERT_TRUE(run->snapshot.has_value()) << static_cast<int>(run->snapshot.error().error);
+  EXPECT_EQ(CheckCurvatureOfAirLayerCells(*run), std::size_t{kCellsPerAxis} * kCellsPerAxis);
 }
 
 TEST(FindLiquidSurface, SphereAtZeroSurfaceTension_EveryCurvatureIsZero) {
@@ -230,6 +327,26 @@ TEST(FindLiquidSurface, StepLimit_IsSmallestOverSurfaceCells) {
       BuildSurfaceRun(std::move(*test_grid), ComputeDistanceToFarPlane, kSurfaceTension);
   ASSERT_NE(run, nullptr);
   ASSERT_TRUE(run->snapshot.has_value());
+  const double big_cell_limit = 1.0455 * std::pow(2.0, 1.5);
+  EXPECT_NEAR(run->snapshot->surface_tension_step_limit, big_cell_limit, kLimitTolerance * big_cell_limit);
+}
+
+TEST(FindLiquidSurface, AirCellsOfTheSmallSizeLevel_DoNotLowerTheStepLimit) {
+  // The air fills the split box [-0.2, 0.2]^3 m exactly and the liquid is the big cells around it. The 56 outer small
+  // air cells touch liquid and have a curvature, but the step limit is over the liquid surface cells, which are big: it
+  // is that of 0.2 m, 2.957 s. A limit over the small air cells would be 1.0455 s.
+  auto test_grid = BuildTwoLevelGrid(
+      RunOn::kCpu,
+      {.x = -0.4, .y = -0.4, .z = -0.4},
+      0.1,
+      {.x = 4, .y = 4, .z = 4},
+      {.low_corner = {.x = -0.2, .y = -0.2, .z = -0.2}, .high_corner = {.x = 0.2, .y = 0.2, .z = 0.2}}
+  );
+  ASSERT_TRUE(test_grid.has_value());
+  const std::unique_ptr<SurfaceRun> run =
+      BuildSurfaceRun(std::move(*test_grid), ComputeDistanceToBoxOfAir, kSurfaceTension);
+  ASSERT_NE(run, nullptr);
+  ASSERT_TRUE(run->snapshot.has_value()) << static_cast<int>(run->snapshot.error().error);
   const double big_cell_limit = 1.0455 * std::pow(2.0, 1.5);
   EXPECT_NEAR(run->snapshot->surface_tension_step_limit, big_cell_limit, kLimitTolerance * big_cell_limit);
 }

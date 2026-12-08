@@ -219,6 +219,8 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
       // The clipped geometry of cells and face pieces.
       BuildCountedEntry("pressure: cell geometry", kCell, kElementBytes<CellGeometry>),
       BuildCountedEntry("pressure: centre distance", kCell, kDoubleBytes),
+      // One record for each cell place, the most any rule gives, so the records of the air cells beside liquid are in
+      // it.
       BuildCountedEntry("pressure: distances at curvature points", kCell, kElementBytes<DistancesAtCurvaturePoints>),
       // The curvature cells of the distance to the surface, on either processor: the destination of each cell place,
       // the cell places listed by destination, and the start of each destination group.
