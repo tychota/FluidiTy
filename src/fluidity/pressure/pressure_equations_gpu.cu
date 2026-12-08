@@ -983,7 +983,7 @@ RunOnCallStatus ReadEquationStackOnGpu(std::uint64_t* largest_bytes) {
       ApplyLargerStack(WriteAddedRates, largest_bytes),
       ApplyLargerStack(WriteBlobOfCells, largest_bytes),
       ApplyLargerStack(WriteFailure, largest_bytes),
-      cudaSuccess,
+      ApplyLargerStack(CountSurfaceTensionTermsOfChunks, largest_bytes),
   };
   for (const cudaError_t error : errors) {
     if (error != cudaSuccess) {

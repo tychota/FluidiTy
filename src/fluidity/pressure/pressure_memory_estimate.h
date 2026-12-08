@@ -14,7 +14,8 @@
 //   entry            one line of a memory estimate: one buffer, or a group of identical buffers, and its size
 // Owns:    BuildPressureMemoryEstimate, BuildPressureStackEstimate
 // Uses:    CPU-only guard (base/cpu_only.h), MemoryEstimateEntry (base/memory_count.h), RunOn (base/run_on.h),
-//          BufferSizes (pressure/pressure_buffers.h)
+//          BufferSizes (pressure/pressure_buffers.h), PressureFailure (pressure/pressure_error.h), the stack size
+//          of the pressure GPU functions (pressure/pressure_stack_gpu.h)
 // Used by: ComputeBufferBytes and the builder of the pressure buffers, whose tests compare the two
 // Read:    docs/method-paper/fluidity-method.typ <sec-memory-estimate>
 

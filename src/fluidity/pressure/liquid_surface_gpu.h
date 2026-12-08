@@ -32,15 +32,12 @@
 //   registers: CellEighths (1,288 bytes of spill stores, 948 of spill loads) and the writer of pass 3 (1,248 and
 //   888).
 //   kLiquidSurfaceStackBytes is the largest, 2,960 bytes per thread, above the driver's default stack of 1,024
-//   bytes. No launch sets the stack limit: the functions have no recursion and no indirect call, and the driver raises
-//   the per-thread stack by itself for each launch as the GPU function needs (CUDA programming guide,
-//   cudaLimitStackSize), and keeps it raised, as the documentation says, for every later launch of the context. The
-//   raised stack is reserved for every thread that can be resident at once, so it is memory of the GPU that no buffer
-//   of the module holds and that the memory estimate of the pressure buffers does not count: 2,960 bytes x 1,536
-//   resident threads for each of the 128 multiprocessors of a GeForce RTX 4090 (sm_89) is about 0.58 GB, and about 0.31
-//   GB on the 68 multiprocessors of an RTX 3080 (sm_86), reserved until the context ends. A launch whose frame needs a
-//   raise can therefore fail on a GPU that the buffers nearly fill; each pass has its own failure writer, so the launch
-//   that writes a failure raises the stack no higher than the passes did.
+//   bytes. The functions have no recursion and no indirect call. The raised stack is reserved for every thread that
+//   can be resident at once, so it is memory of the GPU that no buffer of the module holds: 2,960 bytes x 1,536
+//   resident threads for each of the 128 multiprocessors of a GeForce RTX 4090 (sm_89) is about 0.58 GB, and about
+//   0.31 GB on the 68 multiprocessors of an RTX 3080 (sm_86), reserved until the context ends. The pressure buffers
+//   reserve it at setup, at the size of the largest frame of every pressure GPU function (pressure_stack_gpu.h), and
+//   the memory estimate counts it (BuildPressureStackEstimate), so a launch needs no raise and cannot fail on it.
 //
 // Owns:    LiquidSurfaceGpuState, kLiquidSurfaceGpuStateBytes, ResetLiquidSurfaceStateOnGpu, ApplyClipCellsOnGpu,
 //          ApplyClipFacePiecesOnGpu, ApplyCellEighthsOnGpu, ApplyFacePieceCentresOnGpu, ApplyCurvatureOnGpu,

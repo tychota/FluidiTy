@@ -446,7 +446,7 @@ RunOnCallStatus ApplyBlockMinimumOfLoneValueOnGpu(
 }
 
 RunOnCallStatus ReadLiquidSurfaceStackOnGpu(std::uint64_t* largest_bytes) {
-  const std::array<cudaError_t, 11> errors = {
+  const std::array<cudaError_t, 13> errors = {
       ApplyLargerStack(ResetGpuState, largest_bytes),
       ApplyLargerStack(ClipCells, largest_bytes),
       ApplyLargerStack(ClipFacePieces, largest_bytes),
@@ -458,6 +458,8 @@ RunOnCallStatus ReadLiquidSurfaceStackOnGpu(std::uint64_t* largest_bytes) {
       ApplyLargerStack(WriteFailureOfPass<kPassCellEighths>, largest_bytes),
       ApplyLargerStack(WriteFailureOfPass<kPassFacePieceCentres>, largest_bytes),
       ApplyLargerStack(WriteFailureOfPass<kPassCurvature>, largest_bytes),
+      ApplyLargerStack(SumThreadIndices, largest_bytes),
+      ApplyLargerStack(TakeLoneValueMinimum, largest_bytes),
   };
   for (const cudaError_t error : errors) {
     if (error != cudaSuccess) {
