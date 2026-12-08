@@ -751,8 +751,8 @@ TEST(ValidityMarksAcrossStages, StaleEquations_EveryPieceIsWrongStageOrder) {
   EXPECT_TRUE(CheckHoldsSentinel(arrays.pressure_change.values, cell_place_count, kValueSentinel));
 
   // Equations with build number 0 (mark 0) are not valid either. No ladder carries build number 0, so for the two
-  // ladder passes this case alone does not isolate the mark; the unit test LadderNotBuilt_IsWrongStageOrder and the
-  // stale-equations case above do.
+  // ladder passes this case alone does not isolate the mark; the unit test
+  // LadderBuiltForEarlierEquations_IsWrongStageOrder and the stale-equations case above do.
   PressureEquations unmarked_equations = *second_equations;
   unmarked_equations.build_number = 0;
   CheckEveryReaderReports(
