@@ -1,0 +1,22 @@
+tests/pressure/validity_marks_across_stages.test.cc
+  s_692660330c23af::t_b13b786471c371 1-814
+  s_692660330c23af::t_943946e6ddfcd6 815-852
+tests/pressure/CMakeLists.txt
+  s_692660330c23af::t_22a4bdfd42bbd0 398-409
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "23c5aad66cf73bd3af59e89a0fc28e9f279553dc",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
