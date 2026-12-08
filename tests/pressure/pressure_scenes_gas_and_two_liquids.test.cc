@@ -1,0 +1,796 @@
+// The pressure module on scenes with gas beside the liquid and with two liquids at rest, on the CPU: FindLiquidSurface,
+// then (for two liquids) FindMaterialBoundaries, then FindAirPockets, then BuildPressureEquations, then SolvePressure,
+// each scene one piece (not batched).
+//
+// The scenes are a closed box of water whose air cells hold gas with a committed pressure, the same box solved on three
+// steps with a rising gas pressure, a cell content of gas against a cell content of liquid, and oil over water in an
+// open-top box on a grid of one size level and on a grid of two size levels.
+//
+// Fields: every test builds its distance fields from exact functions of position (BuildSurfaceFromFunction and
+// BuildTwoLiquidSurfaces), never from particles. The boundary of the two liquids is a plane, so its curvature, and the
+// jump that curvature gives, is 0 up to round-off. The fields that ComputeDistanceToSurface makes from particles are
+// known open for curvature (docs/known-open-physics.md), and the scene builders of the module put particles of material
+// 0 only, so a particle field of two liquids is not built here.
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
+
+#include "fluidity/base/axis.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/base/vec3.h"
+#include "fluidity/contact/solid_shapes.h"
+#include "fluidity/grid/grid_error.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/grid_values.h"
+#include "fluidity/grid/staggered_grid.h"
+#include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/pressure/air_pockets.h"
+#include "fluidity/pressure/geometry_snapshot.h"
+#include "fluidity/pressure/geometry_types.h"
+#include "fluidity/pressure/liquid_surface.h"
+#include "fluidity/pressure/material_boundary.h"
+#include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_buffers_access.h"
+#include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_equations.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_solve.h"
+#include "fluidity/pressure/testing/held_values.h"
+#include "fluidity/pressure/testing/material_boundary_scenes.h"
+#include "fluidity/pressure/testing/pressure_scenes.h"
+
+namespace fluidity::pressure {
+namespace {
+
+// clang-tidy: a test expands one branch for each EXPECT_ macro, so a loop of checks counts as complex.
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+
+constexpr double kStepDuration = 0.01;  // s.
+constexpr double kPressureSentinel = 7.0e7;  // Pa, in every cell of the caller's pressure array before the solve.
+constexpr double kVelocitySentinel = 3.0e7;  // m/s, in every face place of the caller's velocity array before it.
+const SolveSettings kDefaultSettings;
+
+// ---- Scenes and the chain ----
+
+// The distance fields and the geometry of one scene, built with a function of position for the solid.
+struct SolidSpec {
+  SurfaceDistanceFunction distance_to_solid = nullptr;
+  const void* solid_context = nullptr;
+};
+
+// Builds the scene of `built_grid`: the all-liquids field `surface` (moved in), the solid of `solid_spec`, the buffers,
+// the arrays at their defaults and the liquid geometry of the try (FindLiquidSurface, the first stage of the chain), with
+// kStepDuration as the step. `size_level_count` is the grid's number of size levels. Null when a builder or the stage
+// failed.
+std::unique_ptr<EquationScene> BuildLiquidScene(
+    std::expected<grid::TestGrid, grid::GridFailure> built_grid,
+    std::expected<SurfaceArrays, grid::GridFailure> surface,
+    const SolidSpec& solid_spec,
+    std::uint32_t size_level_count
+) {
+  if (!built_grid.has_value() || !surface.has_value()) {
+    return nullptr;
+  }
+  auto scene = std::make_unique<EquationScene>(std::move(*built_grid));
+  const grid::StaggeredGrid& staggered_grid = scene->test_grid.grid;
+  auto solid = BuildSolidFromFunction(staggered_grid, solid_spec.distance_to_solid, nullptr, solid_spec.solid_context);
+  const std::uint32_t block_count = staggered_grid.counts().cell_blocks;
+  const BufferSizes sizes = {
+      .max_cells = block_count * 64,
+      .max_face_pieces = block_count * 240,
+      .max_corners = block_count * 125,
+      .max_air_pockets = 8,
+      .max_free_solids = 1,
+      .max_free_solid_pushes = 64,
+      .max_boundary_materials = 2,
+      .size_level_count = size_level_count,
+  };
+  auto held = BuildHeldPressureBuffers(sizes, RunOn::kCpu);
+  auto arrays = BuildEquationSceneArrays(staggered_grid);
+  if (!solid.has_value() || !held.has_value() || !arrays.has_value()) {
+    return nullptr;
+  }
+  scene->surface = std::move(*surface);
+  scene->solid = std::move(*solid);
+  scene->held = std::move(*held);
+  scene->arrays = std::move(*arrays);
+  const LiquidSurfaceInputs surface_inputs = {
+      .grid = &staggered_grid,
+      .blocks = staggered_grid.all_blocks(),
+      .distance_to_surface = scene->surface.distances(),
+      .solids = scene->solid.coverage(),
+      .step_start_time = 0.0,
+      .step_duration = kStepDuration,
+      .surface_tension_max = 0.0,
+      .lightest_density = kEquationDensity,
+      .step_try = kEquationStepTry,
+  };
+  const std::expected<GeometrySnapshot, PressureFailure> geometry =
+      FindLiquidSurface(surface_inputs, *scene->held.buffers);
+  if (!geometry.has_value()) {
+    return nullptr;
+  }
+  scene->geometry = *geometry;
+  return scene;
+}
+
+// The gas the caller hands to the pressure stages, one entry per cell place of the grid.
+struct GasArrays {
+  HeldCellValues<double> pressure_above_atmosphere;  // Pa; read only where holds_tracked_gas is 1.
+  HeldCellValues<std::uint8_t> holds_tracked_gas;  // 1 in a cell that holds tracked gas.
+};
+
+// The caller's arrays and what the chain after FindLiquidSurface wrote: the air pockets, the equations and the solve.
+struct ChainRun {
+  HeldFaceValues<std::uint8_t> edge_is_open_to_sky;  // 1 on every face place: the grid's edges open to the sky.
+  HeldCellValues<std::uint32_t> pocket_of_cell;  // The caller's array of FindAirPockets.
+  std::vector<AirPocket> pocket_storage;  // The caller's list of FindAirPockets.
+  AirPockets pockets;
+  PressureEquations equations;
+  HeldCellValues<double> pressure;  // The caller's array of SolvePressure, Pa.
+  HeldFaceValues<double> velocity_after;  // The caller's array of SolvePressure, m/s along +axis.
+  SolvedArrays outputs;
+  std::expected<SolveResult, PressureFailure> result = std::unexpected(PressureFailure{});
+};
+
+// Runs FindAirPockets, BuildPressureEquations and SolvePressure on `scene` with the default settings, with caller
+// arrays that start at kPressureSentinel and kVelocitySentinel. `gas`, when not null, goes to both the pockets and the
+// equations. Null when a builder or a stage but the solve failed; a failed solve is left in `result`. The equations and
+// the result live in the buffers of `scene` until the next run on it.
+std::unique_ptr<ChainRun> SolveChain(EquationScene& scene, const GasArrays* gas) {
+  auto run = std::make_unique<ChainRun>();
+  const grid::StaggeredGrid& staggered_grid = scene.test_grid.grid;
+  auto edge = BuildHeldFaceValues<std::uint8_t>(staggered_grid, std::uint8_t{1});
+  auto pocket_of_cell = BuildHeldCellValues<std::uint32_t>(staggered_grid, kNoAirPocket);
+  auto pressure = BuildHeldCellValues<double>(staggered_grid, kPressureSentinel);
+  auto velocity_after = BuildHeldFaceValues<double>(staggered_grid, kVelocitySentinel);
+  if (!edge.has_value() || !pocket_of_cell.has_value() || !pressure.has_value() || !velocity_after.has_value()) {
+    return nullptr;
+  }
+  run->edge_is_open_to_sky = std::move(*edge);
+  run->pocket_of_cell = std::move(*pocket_of_cell);
+  run->pressure = std::move(*pressure);
+  run->velocity_after = std::move(*velocity_after);
+  run->pocket_storage.resize(8);
+
+  const AirPocketSettings pocket_settings;
+  const AirPocketInputs pocket_inputs = {
+      .grid = &staggered_grid,
+      .blocks = staggered_grid.all_blocks(),
+      .geometry = scene.geometry,
+      .committed = nullptr,
+      .grid_edge_is_open_to_sky = &run->edge_is_open_to_sky.values,
+      .holds_tracked_gas = gas != nullptr ? &gas->holds_tracked_gas.values : nullptr,
+      .settings = pocket_settings,
+      .lightest_density = kEquationDensity,
+  };
+  const AirPocketArrays pocket_outputs = {
+      .pocket_of_cell = &run->pocket_of_cell.values,
+      .pocket_storage = std::span<AirPocket>(run->pocket_storage),
+  };
+  const std::expected<AirPockets, PressureFailure> pockets =
+      FindAirPockets(pocket_inputs, pocket_outputs, *scene.held.buffers);
+  if (!pockets.has_value()) {
+    return nullptr;
+  }
+  run->pockets = *pockets;
+
+  EquationInputs equation_inputs = scene.inputs();
+  equation_inputs.air_pockets = &run->pockets;
+  if (gas != nullptr) {
+    equation_inputs.gas_pressure_above_atmosphere = &gas->pressure_above_atmosphere.values;
+    equation_inputs.holds_tracked_gas = &gas->holds_tracked_gas.values;
+  }
+  const std::expected<PressureEquations, PressureFailure> equations =
+      BuildPressureEquations(equation_inputs, *scene.held.buffers);
+  if (!equations.has_value()) {
+    return nullptr;
+  }
+  run->equations = *equations;
+  run->outputs = {.pressure = &run->pressure.values, .velocity_after_pressure = &run->velocity_after.values};
+  run->result = SolvePressure(run->equations, kDefaultSettings, nullptr, run->outputs, *scene.held.buffers);
+  return run;
+}
+
+// Writes `velocity` m/s on every face place of the axis `axis` of the scene's grid.
+void WriteVelocityBeforePressure(EquationScene& scene, Axis axis, double velocity) {
+  const std::size_t face_place_count =
+      std::size_t{scene.test_grid.grid.counts().cell_blocks} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    if (grid::ToAxis(grid::FacePlaceIndex{static_cast<std::uint32_t>(place)}) == axis) {
+      scene.arrays.velocity_before_pressure.data()[place] = velocity;
+    }
+  }
+}
+
+// The number of cell places of the scene's grid.
+std::size_t ComputeCellPlaceCount(const EquationScene& scene) {
+  return std::size_t{scene.test_grid.grid.counts().cell_blocks} * grid::kCellPlacesPerBlock;
+}
+
+// The pressure at the centre of an equation cell that the solve wrote, Pa, and the cell's centre height, m.
+struct CellPressure {
+  grid::CellPlaceIndex cell_index{.value = grid::kNoIndex};
+  double centre_height = 0;  // m.
+  double pressure = 0;  // Pa.
+};
+
+// Gives one entry per pressure equation of `run`, in equation order.
+std::vector<CellPressure> ReadCellPressures(const EquationScene& scene, const ChainRun& run) {
+  const grid::GridTables tables = scene.test_grid.grid.tables(RunOn::kCpu);
+  const PressureArrays& arrays = ToPressureArrays(*scene.held.buffers);
+  std::vector<CellPressure> cells;
+  for (std::uint32_t equation = 0; equation < run.equations.equation_count; ++equation) {
+    const grid::CellPlaceIndex cell_index = arrays.cell_equations.data()[equation].cell_index;
+    cells.push_back({
+        .cell_index = cell_index,
+        .centre_height = grid::ComputeCellCenter(tables, cell_index).z,
+        .pressure = run.pressure.values.data()[cell_index.value],
+    });
+  }
+  return cells;
+}
+
+// The largest |velocity after pressure| over the connections of the equations, m/s.
+double ComputeLargestConnectionSpeed(const EquationScene& scene, const ChainRun& run) {
+  const PressureArrays& arrays = ToPressureArrays(*scene.held.buffers);
+  double largest = 0.0;
+  for (std::uint32_t index = 0; index < run.equations.connection_count; ++index) {
+    const CellConnection& connection = arrays.connections.data()[index];
+    largest = std::max(largest, std::abs(run.velocity_after.values.data()[connection.face_piece_index.value]));
+  }
+  return largest;
+}
+
+// ---- The closed box of water under gas ----
+
+constexpr double kGasCellWidth = 0.1;  // m, every cell of the gas box.
+constexpr double kGasBoxSide = 0.4;  // m, the box's extent along x and y.
+constexpr double kGasBoxHeight = 0.6;  // m, the box's extent along z; the water fills it only up to the surface.
+constexpr double kGasWaterSurfaceHeight = 0.43;  // m, the water's surface: inside the cell of centre z 0.45 m.
+constexpr double kGasTopLiquidCentreHeight = 0.35;  // m, the centre of the water cells that touch the gas.
+
+// The distance, m, from `position` to the rectangle with corners `low_corner` and `high_corner`, which has no
+// thickness: one of its extents is 0.
+double ComputeDistanceToRectangle(Vec3 position, Vec3 low_corner, Vec3 high_corner) {
+  const double excess_x = std::max({low_corner.x - position.x, position.x - high_corner.x, 0.0});
+  const double excess_y = std::max({low_corner.y - position.y, position.y - high_corner.y, 0.0});
+  const double excess_z = std::max({low_corner.z - position.z, position.z - high_corner.z, 0.0});
+  return std::sqrt((excess_x * excess_x) + (excess_y * excess_y) + (excess_z * excess_z));
+}
+
+// The distance, m, to the six sides of the box `context` (a `const contact::DomainBox*`): the smallest distance to its
+// six rectangles.
+double ComputeDistanceToClosedBox(Vec3 position, const void* context) {
+  const contact::DomainBox& box = *static_cast<const contact::DomainBox*>(context);
+  const Vec3 low = box.low_corner;
+  const Vec3 high = box.high_corner;
+  return std::min({
+      ComputeDistanceToRectangle(position, low, {.x = low.x, .y = high.y, .z = high.z}),
+      ComputeDistanceToRectangle(position, {.x = high.x, .y = low.y, .z = low.z}, high),
+      ComputeDistanceToRectangle(position, low, {.x = high.x, .y = low.y, .z = high.z}),
+      ComputeDistanceToRectangle(position, {.x = low.x, .y = high.y, .z = low.z}, high),
+      ComputeDistanceToRectangle(position, low, {.x = high.x, .y = high.y, .z = low.z}),
+      ComputeDistanceToRectangle(position, {.x = low.x, .y = low.y, .z = high.z}, high),
+  });
+}
+
+// The distance to the water's surface, m: z minus the height `context` points at (a `const double*`).
+double ComputeDistanceBelowHeight(Vec3 position, const void* context) {
+  return position.z - *static_cast<const double*>(context);
+}
+
+// The scene of the closed box 0.4 x 0.4 x 0.6 m of cells of 0.1 m with water to kGasWaterSurfaceHeight, at rest but for
+// gravity: every z face place has -g dt m/s before pressure. The cells above the water are air cells. Null when a
+// builder failed.
+std::unique_ptr<EquationScene> BuildGasBoxScene() {
+  const contact::DomainBox box = {
+      .low_corner = {.x = 0.0, .y = 0.0, .z = 0.0},
+      .high_corner = {.x = kGasBoxSide, .y = kGasBoxSide, .z = kGasBoxHeight},
+  };
+  auto built_grid = BuildBoxGrid(RunOn::kCpu, box.low_corner, kGasCellWidth, {.x = 4, .y = 4, .z = 6});
+  if (!built_grid.has_value()) {
+    return nullptr;
+  }
+  double surface_height = kGasWaterSurfaceHeight;
+  auto surface = BuildSurfaceFromFunction(built_grid->grid, ComputeDistanceBelowHeight, &surface_height, 0.0);
+  const SolidSpec solid_spec = {.distance_to_solid = ComputeDistanceToClosedBox, .solid_context = &box};
+  std::unique_ptr<EquationScene> scene = BuildLiquidScene(std::move(built_grid), std::move(surface), solid_spec, 1);
+  if (scene == nullptr) {
+    return nullptr;
+  }
+  WriteVelocityBeforePressure(*scene, Axis::kZ, -kEquationGravity * kStepDuration);
+  return scene;
+}
+
+// Builds the gas arrays of the gas box: holds_tracked_gas is 1 in every active cell that holds air (air_volume above 0
+// in the snapshot), and 0 in every other cell place. pressure_above_atmosphere is `pressure` Pa in those cells and
+// kPressureSentinel in every other, which the pressure stages must not read. Empty when a builder failed.
+std::optional<GasArrays> BuildGasArrays(const EquationScene& scene, double pressure) {
+  const grid::StaggeredGrid& staggered_grid = scene.test_grid.grid;
+  auto gas_pressure = BuildHeldCellValues<double>(staggered_grid, kPressureSentinel);
+  auto holds_gas = BuildHeldCellValues<std::uint8_t>(staggered_grid, std::uint8_t{0});
+  if (!gas_pressure.has_value() || !holds_gas.has_value()) {
+    return std::nullopt;
+  }
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  for (std::size_t place = 0; place < ComputeCellPlaceCount(scene); ++place) {
+    const bool is_active = tables.cell_states[place] == grid::CellState::kActive;
+    if (is_active && scene.geometry.cells->data()[place].air_volume > 0.0) {
+      gas_pressure->values.data()[place] = pressure;
+      holds_gas->values.data()[place] = 1;
+    }
+  }
+  return GasArrays{.pressure_above_atmosphere = std::move(*gas_pressure), .holds_tracked_gas = std::move(*holds_gas)};
+}
+
+// Counts the cell places that hold tracked gas in `gas`.
+std::size_t ComputeGasCellCount(const EquationScene& scene, const GasArrays& gas) {
+  std::size_t count = 0;
+  for (std::size_t place = 0; place < ComputeCellPlaceCount(scene); ++place) {
+    count += gas.holds_tracked_gas.values.data()[place] != 0 ? 1U : 0U;
+  }
+  return count;
+}
+
+// The pressure of the water cell at `centre_height` m under a surface at kGasWaterSurfaceHeight with `gas_pressure` Pa
+// above it: gas_pressure + rho g (surface - z), Pa.
+double ComputeWaterPressure(double gas_pressure, double centre_height) {
+  return gas_pressure + (kEquationDensity * kEquationGravity * (kGasWaterSurfaceHeight - centre_height));
+}
+
+// The bound, Pa, on the difference between a solved pressure of the gas box and ComputeWaterPressure. The solve leaves a
+// velocity of at most max_volume_error_rate times the cell width (m/s) on each piece; over a depth of the surface height
+// that is the pressure, summed over the pieces from the surface down to a cell centre: the velocity bound times the
+// density times the depth over the step.
+double ComputeGasBoxPressureBound() {
+  const double velocity_bound = kDefaultSettings.max_volume_error_rate * kGasCellWidth;
+  return velocity_bound * kEquationDensity * kGasWaterSurfaceHeight / kStepDuration;
+}
+
+// The largest |pressure - ComputeWaterPressure(gas_pressure, z)| over the equation cells of `run`, Pa.
+double ComputeLargestWaterPressureError(const EquationScene& scene, const ChainRun& run, double gas_pressure) {
+  double largest = 0.0;
+  for (const CellPressure& cell : ReadCellPressures(scene, run)) {
+    largest = std::max(largest, std::abs(cell.pressure - ComputeWaterPressure(gas_pressure, cell.centre_height)));
+  }
+  return largest;
+}
+
+// Counts the connections of `run` whose one end is air, and checks that each has exactly `gas_pressure` Pa as its
+// reference pressure (the gas array's value, with no surface tension with air). Gives the number of air ends.
+std::size_t CheckAirEndsReadGasPressure(const EquationScene& scene, const ChainRun& run, double gas_pressure) {
+  const PressureArrays& arrays = ToPressureArrays(*scene.held.buffers);
+  std::size_t air_end_count = 0;
+  for (std::uint32_t index = 0; index < run.equations.connection_count; ++index) {
+    const CellConnection& connection = arrays.connections.data()[index];
+    const FacePieceGeometry& piece = scene.geometry.face_pieces->data()[connection.face_piece_index.value];
+    if (piece.ends == FacePieceEnds::kLiquidToAir) {
+      ++air_end_count;
+      EXPECT_EQ(connection.reference_pressure, gas_pressure) << "face place " << connection.face_piece_index.value;
+    }
+  }
+  return air_end_count;
+}
+
+// The design row "Gas pressure at the liquid surface": water under a sealed box of gas whose committed pressure is 200
+// Pa gives p = P + rho g (H - z) in every water cell, within the solve's limit; the water is one blob referenced to the
+// gas (kHasReferencePressure), and the gas cells are in no air pocket.
+TEST(PressureScenesGasAndTwoLiquids, GasPressureAtLiquidSurface_PressureIsGasPlusHydrostatic_GasCellsInNoPocket) {
+  constexpr double kGasPressure = 200.0;  // Pa above the atmosphere.
+  const std::unique_ptr<EquationScene> scene = BuildGasBoxScene();
+  ASSERT_NE(scene, nullptr);
+  const std::optional<GasArrays> gas = BuildGasArrays(*scene, kGasPressure);
+  ASSERT_TRUE(gas.has_value());
+  EXPECT_GT(ComputeGasCellCount(*scene, *gas), std::size_t{0});
+
+  const std::unique_ptr<ChainRun> run = SolveChain(*scene, &*gas);
+  ASSERT_NE(run, nullptr);
+  ASSERT_TRUE(run->result.has_value()) << static_cast<int>(run->result.error().error);
+
+  // The gas cells belong to no air pocket, and so no pocket is listed: every air cell of the box holds gas.
+  EXPECT_EQ(run->pockets.pockets.size(), std::size_t{0});
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  std::size_t gas_cell_count = 0;
+  for (std::size_t place = 0; place < ComputeCellPlaceCount(*scene); ++place) {
+    EXPECT_EQ(run->pocket_of_cell.values.data()[place], kNoAirPocket) << "cell place " << place;
+    gas_cell_count += gas->holds_tracked_gas.values.data()[place] != 0 ? 1U : 0U;
+    if (gas->holds_tracked_gas.values.data()[place] != 0) {
+      EXPECT_TRUE(tables.cell_states[place] == grid::CellState::kActive) << "cell place " << place;
+    }
+  }
+  EXPECT_EQ(gas_cell_count, std::size_t{4 * 4 * 2});
+
+  // The water is one blob and the gas gives it its pressure.
+  ASSERT_EQ(run->result->blobs.size(), std::size_t{1});
+  EXPECT_EQ(run->result->blobs[0].blob_class, BlobClass::kHasReferencePressure);
+  EXPECT_EQ(run->equations.equation_count, std::uint32_t{4 * 4 * 4});
+
+  // 16 water columns each end in one air end, which reads the gas array and nothing else.
+  EXPECT_EQ(CheckAirEndsReadGasPressure(*scene, *run, kGasPressure), std::size_t{16});
+  EXPECT_LE(ComputeLargestWaterPressureError(*scene, *run, kGasPressure), ComputeGasBoxPressureBound());
+  EXPECT_LE(ComputeLargestConnectionSpeed(*scene, *run), kDefaultSettings.max_volume_error_rate * kGasCellWidth);
+}
+
+// The pressure of the first water cell of each column (the cells under the gas) of `run`, Pa, in equation order.
+std::vector<double> ReadSurfaceCellPressures(const EquationScene& scene, const ChainRun& run) {
+  std::vector<double> surface_cell_pressures;
+  for (const CellPressure& cell : ReadCellPressures(scene, run)) {
+    if (std::abs(cell.centre_height - kGasTopLiquidCentreHeight) < 1e-9) {
+      surface_cell_pressures.push_back(cell.pressure);
+    }
+  }
+  return surface_cell_pressures;
+}
+
+// The bits of `count` doubles from `values`, for an exact comparison of two arrays.
+std::vector<std::uint64_t> ToBits(const double* values, std::size_t count) {
+  std::vector<std::uint64_t> bits;
+  for (std::size_t index = 0; index < count; ++index) {
+    bits.push_back(std::bit_cast<std::uint64_t>(values[index]));
+  }
+  return bits;
+}
+
+// Writes to every cell that holds tracked gas the values that no gas array carries: a carried pressure, a density, a bulk
+// stiffness and an added volume rate that have no meaning in a gas cell. None of them may change a solve.
+void WriteOtherInputsOfGasCells(EquationScene& scene, const GasArrays& gas) {
+  for (std::size_t place = 0; place < ComputeCellPlaceCount(scene); ++place) {
+    if (gas.holds_tracked_gas.values.data()[place] != 0) {
+      scene.arrays.carried_pressure.data()[place] = 9.0e5;  // Pa.
+      scene.arrays.mixture_density.data()[place] = 123.0;  // kg/m3.
+      scene.arrays.bulk_stiffness.data()[place] = 5.0;  // Pa.
+      scene.arrays.added_volume_rate.data()[place] = 1.0e3;  // m3/s.
+    }
+  }
+}
+
+// The design row "Rising gas pressure followed each solve": the hydrostatic box with no sealed gas blob given, solved
+// three times with the committed gas pressure array at 100, 150 and 225 Pa. The pressure of each water cell under the
+// gas in solve k follows the k-th array (the gas pressure of the step before is the caller's to hand in: the stages read
+// the array they are given and keep no copy of it). A fourth solve that repeats 150 Pa with every other input of the gas
+// cells changed gives the bits of the second: the gas path reads the committed array only.
+TEST(PressureScenesGasAndTwoLiquids, RisingGasPressure_FollowedEachSolve_OnlyTheCommittedArrayIsRead) {
+  const std::array<double, 3> gas_pressures = {100.0, 150.0, 225.0};  // Pa above the atmosphere, one per solve.
+  const std::unique_ptr<EquationScene> scene = BuildGasBoxScene();
+  ASSERT_NE(scene, nullptr);
+  const std::size_t cell_place_count = ComputeCellPlaceCount(*scene);
+  const std::size_t face_place_count =
+      std::size_t{scene->test_grid.grid.counts().cell_blocks} * grid::kFacePlacesPerBlock;
+
+  std::vector<std::uint64_t> second_pressure_bits;
+  std::vector<std::uint64_t> second_velocity_bits;
+  std::vector<double> previous_surface_pressures;
+  for (std::size_t solve = 0; solve < gas_pressures.size(); ++solve) {
+    const double gas_pressure = gas_pressures[solve];
+    const std::optional<GasArrays> gas = BuildGasArrays(*scene, gas_pressure);
+    ASSERT_TRUE(gas.has_value());
+    const std::unique_ptr<ChainRun> run = SolveChain(*scene, &*gas);
+    ASSERT_NE(run, nullptr) << "solve " << solve;
+    ASSERT_TRUE(run->result.has_value()) << "solve " << solve << ": " << static_cast<int>(run->result.error().error);
+    ASSERT_EQ(run->result->blobs.size(), std::size_t{1});
+    EXPECT_EQ(run->result->blobs[0].blob_class, BlobClass::kHasReferencePressure);
+    EXPECT_EQ(CheckAirEndsReadGasPressure(*scene, *run, gas_pressure), std::size_t{16}) << "solve " << solve;
+
+    // Each water cell under the gas follows this solve's array: P_k + rho g (H - z), and the cells below it too.
+    const std::vector<double> surface_pressures = ReadSurfaceCellPressures(*scene, *run);
+    ASSERT_EQ(surface_pressures.size(), std::size_t{16});
+    const double expected_surface_pressure = ComputeWaterPressure(gas_pressure, kGasTopLiquidCentreHeight);
+    for (const double surface_pressure : surface_pressures) {
+      EXPECT_NEAR(surface_pressure, expected_surface_pressure, ComputeGasBoxPressureBound()) << "solve " << solve;
+    }
+    EXPECT_LE(ComputeLargestWaterPressureError(*scene, *run, gas_pressure), ComputeGasBoxPressureBound());
+    if (!previous_surface_pressures.empty()) {
+      const double expected_rise = gas_pressure - gas_pressures[solve - 1];
+      EXPECT_NEAR(
+          surface_pressures[0] - previous_surface_pressures[0],
+          expected_rise,
+          2.0 * ComputeGasBoxPressureBound()
+      ) << "solve "
+        << solve;
+    }
+    previous_surface_pressures = surface_pressures;
+    if (solve == 1) {
+      second_pressure_bits = ToBits(run->pressure.values.data(), cell_place_count);
+      second_velocity_bits = ToBits(run->velocity_after.values.data(), face_place_count);
+    }
+  }
+
+  // The repeat of 150 Pa with the other inputs of the gas cells changed.
+  const std::optional<GasArrays> repeated_gas = BuildGasArrays(*scene, gas_pressures[1]);
+  ASSERT_TRUE(repeated_gas.has_value());
+  WriteOtherInputsOfGasCells(*scene, *repeated_gas);
+  const std::unique_ptr<ChainRun> repeated_run = SolveChain(*scene, &*repeated_gas);
+  ASSERT_NE(repeated_run, nullptr);
+  ASSERT_TRUE(repeated_run->result.has_value());
+  EXPECT_EQ(ToBits(repeated_run->pressure.values.data(), cell_place_count), second_pressure_bits);
+  EXPECT_EQ(ToBits(repeated_run->velocity_after.values.data(), face_place_count), second_velocity_bits);
+}
+
+// ---- Two liquids at rest ----
+
+constexpr double kLayeredBoundaryHeight = 0.2375;  // m, the plane between the water below and the oil above.
+constexpr double kLayeredTopHeight = 0.6;  // m, the oil's surface under the air.
+constexpr double kLayeredBoxHeight = 0.8;  // m, the open-top box's height.
+constexpr double kLayeredBoxSide = 0.4;  // m, the box's extent along x and y.
+constexpr double kWaterDensity = 1000.0;  // kg/m3, the low material (material 0).
+constexpr double kOilDensity = 800.0;  // kg/m3, the high material (material 1), lighter, above the water.
+constexpr double kLayeredShareTolerance = 1e-12;  // No unit: low_share is a quotient of exact binary fractions.
+// The boundary's jump is - sigma x curvature; the curvature of a plane is 0 up to 1e-9 1/m (the bound of the boundary
+// tests), so the jump is below sigma x 1e-9 Pa.
+constexpr double kLayeredJumpBound = kBoundarySurfaceTension * 1e-9;  // Pa.
+constexpr std::size_t kLayeredBoundaryPieceCount = 64;  // One for each of the 8 x 8 cell columns, 4 x 4 big columns.
+
+// The density of the liquid at `centre_height`, kg/m3: water below the boundary plane, oil above it.
+double ComputeLayeredDensity(double centre_height) {
+  return centre_height < kLayeredBoundaryHeight ? kWaterDensity : kOilDensity;
+}
+
+// The pressure of the layered liquids at rest at `height` m, Pa: g times the oil above the height plus the water above
+// it, from the top surface at kLayeredTopHeight (no air pressure).
+double ComputeLayeredPressure(double height) {
+  const double oil_depth = kLayeredTopHeight - std::max(height, kLayeredBoundaryHeight);
+  const double water_depth = std::max(kLayeredBoundaryHeight - height, 0.0);
+  return kEquationGravity * ((kOilDensity * oil_depth) + (kWaterDensity * water_depth));
+}
+
+// Builds the scene of oil over water in an open-top box 0.4 x 0.4 x 0.8 m on `built_grid`: the three fields of
+// BuildTwoLiquidSurfaces (the plane at kLayeredBoundaryHeight, the oil to kLayeredTopHeight), FindLiquidSurface from the
+// all-liquids field, then FindMaterialBoundaries from the two material fields with kBoundarySurfaceTension. The list it
+// found is copied to the arrays' material_boundaries (ascending face place); every cell has the density of its liquid by
+// the height of its centre; every z face place has -g dt m/s before pressure. Null when a builder or a stage failed.
+std::unique_ptr<EquationScene>
+BuildTwoLiquidScene(std::expected<grid::TestGrid, grid::GridFailure> built_grid, std::uint32_t size_level_count) {
+  if (!built_grid.has_value()) {
+    return nullptr;
+  }
+  auto fields = BuildTwoLiquidSurfaces(built_grid->grid, kLayeredBoundaryHeight, kLayeredTopHeight);
+  if (!fields.has_value()) {
+    return nullptr;
+  }
+  const contact::DomainBox box = {
+      .low_corner = {.x = 0.0, .y = 0.0, .z = 0.0},
+      .high_corner = {.x = kLayeredBoxSide, .y = kLayeredBoxSide, .z = kLayeredBoxHeight},
+  };
+  const SolidSpec solid_spec = {.distance_to_solid = DistanceToOpenTopBox, .solid_context = &box};
+  std::unique_ptr<EquationScene> scene = BuildLiquidScene(
+      std::move(built_grid),
+      std::expected<SurfaceArrays, grid::GridFailure>(std::move(fields->all_liquids)),
+      solid_spec,
+      size_level_count
+  );
+  if (scene == nullptr) {
+    return nullptr;
+  }
+  const grid::StaggeredGrid& staggered_grid = scene->test_grid.grid;
+  const MaterialBoundaryInputs boundary_inputs = {
+      .grid = &staggered_grid,
+      .blocks = staggered_grid.all_blocks(),
+      .geometry = scene->geometry,
+      .low_material = fields->low_material.distances(),
+      .high_material = fields->high_material.distances(),
+      .surface_tension = kBoundarySurfaceTension,
+  };
+  const std::expected<std::span<const MaterialBoundary>, PressureFailure> boundaries =
+      FindMaterialBoundaries(boundary_inputs, *scene->held.buffers);
+  if (!boundaries.has_value()) {
+    return nullptr;
+  }
+  for (const MaterialBoundary& boundary : *boundaries) {
+    scene->arrays.material_boundaries.push_back(boundary);
+  }
+  WriteVelocityBeforePressure(*scene, Axis::kZ, -kEquationGravity * kStepDuration);
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  for (std::size_t place = 0; place < ComputeCellPlaceCount(*scene); ++place) {
+    const double centre_height =
+        grid::ComputeCellCenter(tables, grid::CellPlaceIndex{static_cast<std::uint32_t>(place)}).z;
+    scene->arrays.mixture_density.data()[place] = ComputeLayeredDensity(centre_height);
+  }
+  return scene;
+}
+
+std::unique_ptr<EquationScene> BuildLayeredBoxScene() {
+  return BuildTwoLiquidScene(BuildLayeredBoxGrid(RunOn::kCpu), 1);
+}
+
+std::unique_ptr<EquationScene> BuildLayeredTwoSizeLevelScene() {
+  return BuildTwoLiquidScene(BuildLayeredTwoSizeLevelGrid(RunOn::kCpu), 2);
+}
+
+// The pressure of each equation cell of two liquids at rest, the jump of the boundary and the velocity after. All checks
+// are against the solve's limit (the velocity bound is max_volume_error_rate times `largest_cell_width`, m/s; the
+// pressure bound that velocity times the density of the water times the depth of the oil's surface over the step, Pa).
+//
+// The boundary: FindMaterialBoundaries lists the 64 pieces of the plane, each with low_share 0.25 to 1e-12 (the plane
+// lies 0.0125 m above the water cell's centre of a cell pair 0.05 m apart) and a jump of -sigma x curvature that is 0
+// up to the curvature bound. Each of them is a connection whose face density is 0.25 x 1000 + 0.75 x 800 = 850 kg/m3. The
+// water pressure at the boundary (the cell below it less rho_water g times its distance) and the oil pressure at it (the
+// cell above it plus rho_oil g times its distance) are both rho_oil g h, h the depth of the oil, 0.3625 m: the pressure
+// does not jump at the plane, and the oil's weight is what the water carries.
+void CheckTwoLiquidsAtRest(std::unique_ptr<EquationScene> scene, double largest_cell_width) {
+  ASSERT_NE(scene, nullptr);
+  const std::vector<MaterialBoundary>& boundaries = scene->arrays.material_boundaries;
+  ASSERT_EQ(boundaries.size(), kLayeredBoundaryPieceCount);
+  for (const MaterialBoundary& boundary : boundaries) {
+    EXPECT_NEAR(boundary.low_share, 0.25, kLayeredShareTolerance);
+    EXPECT_EQ(boundary.surface_tension, kBoundarySurfaceTension);
+    EXPECT_EQ(grid::ToAxis(boundary.face_piece_index), Axis::kZ);
+  }
+
+  const std::unique_ptr<ChainRun> run = SolveChain(*scene, nullptr);
+  ASSERT_NE(run, nullptr);
+  ASSERT_TRUE(run->result.has_value()) << static_cast<int>(run->result.error().error);
+  ASSERT_EQ(run->result->blobs.size(), std::size_t{1});
+  EXPECT_EQ(run->result->blobs[0].blob_class, BlobClass::kHasReferencePressure);
+
+  const double velocity_bound = kDefaultSettings.max_volume_error_rate * largest_cell_width;
+  const double pressure_bound = velocity_bound * kWaterDensity * kLayeredTopHeight / kStepDuration;
+
+  // The pressure of every cell: oil's weight above the boundary, and the water's weight under it.
+  double largest_pressure_error = 0.0;
+  for (const CellPressure& cell : ReadCellPressures(*scene, *run)) {
+    largest_pressure_error =
+        std::max(largest_pressure_error, std::abs(cell.pressure - ComputeLayeredPressure(cell.centre_height)));
+  }
+  EXPECT_LE(largest_pressure_error, pressure_bound);
+
+  // The liquids stay at rest: no connection has more than the solve's limit of velocity after pressure.
+  EXPECT_LE(ComputeLargestConnectionSpeed(*scene, *run), velocity_bound);
+
+  // The boundary connections: the face density of the two shares, and the jump.
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  const PressureArrays& arrays = ToPressureArrays(*scene->held.buffers);
+  const double oil_depth = kLayeredTopHeight - kLayeredBoundaryHeight;  // m.
+  const double expected_boundary_pressure = kOilDensity * kEquationGravity * oil_depth;  // Pa.
+  std::size_t boundary_connection_count = 0;
+  for (std::uint32_t index = 0; index < run->equations.connection_count; ++index) {
+    const CellConnection& connection = arrays.connections.data()[index];
+    const bool is_boundary_piece = std::ranges::any_of(boundaries, [&connection](const MaterialBoundary& boundary) {
+      return boundary.face_piece_index.value == connection.face_piece_index.value;
+    });
+    if (!is_boundary_piece) {
+      continue;
+    }
+    ++boundary_connection_count;
+    EXPECT_NEAR(connection.face_density, (0.25 * kWaterDensity) + (0.75 * kOilDensity), 1e-9);
+    EXPECT_LE(std::abs(connection.pressure_jump), kLayeredJumpBound) << "face place " << connection.face_piece_index.value;
+
+    const grid::CellPlaceIndex water_cell = grid::FindCellLow(tables, connection.face_piece_index);
+    const grid::CellPlaceIndex oil_cell = grid::FindCellHigh(tables, connection.face_piece_index);
+    const double water_height = grid::ComputeCellCenter(tables, water_cell).z;
+    const double oil_height = grid::ComputeCellCenter(tables, oil_cell).z;
+    const double water_side_pressure = run->pressure.values.data()[water_cell.value]
+        - (kWaterDensity * kEquationGravity * (kLayeredBoundaryHeight - water_height));
+    const double oil_side_pressure = run->pressure.values.data()[oil_cell.value]
+        + (kOilDensity * kEquationGravity * (oil_height - kLayeredBoundaryHeight));
+    EXPECT_NEAR(water_side_pressure, expected_boundary_pressure, pressure_bound);
+    EXPECT_NEAR(oil_side_pressure, expected_boundary_pressure, pressure_bound);
+    EXPECT_NEAR(water_side_pressure - oil_side_pressure, -connection.pressure_jump, 2.0 * pressure_bound);
+  }
+  EXPECT_EQ(boundary_connection_count, kLayeredBoundaryPieceCount);
+}
+
+TEST(PressureScenesGasAndTwoLiquids, TwoLiquidsAtRest_OneSizeLevel_PressureJumpsByOilWeightAcrossLayers) {
+  CheckTwoLiquidsAtRest(BuildLayeredBoxScene(), 0.05);
+}
+
+TEST(PressureScenesGasAndTwoLiquids, TwoLiquidsAtRest_TwoSizeLevels_PressureJumpsByOilWeightAcrossLayers) {
+  CheckTwoLiquidsAtRest(BuildLayeredTwoSizeLevelScene(), 0.1);
+}
+
+// ---- A cell content of gas beside a cell content of liquid ----
+
+// The words that a run of the chain leaves: the equations, the connections, the blobs, the report of the check and the
+// two arrays the solve writes, each as the bits of its fields (padding skipped), and the counts of the solve.
+struct ChainWords {
+  std::vector<std::uint64_t> cell_equations;
+  std::vector<std::uint64_t> connections;
+  std::vector<std::uint64_t> blobs;
+  std::vector<std::uint64_t> report;
+  std::vector<std::uint64_t> pressure;
+  std::vector<std::uint64_t> velocity_after;
+  std::vector<std::uint64_t> counts;
+  std::uint32_t equation_count = 0;
+  std::size_t changed_cell_count = 0;  // Cells whose content was changed from kLiquid to kGas before the run.
+};
+
+// The bits of the report's fields, in declaration order.
+std::vector<std::uint64_t> ToReportWords(const FlowImbalanceReport& report) {
+  return {
+      std::bit_cast<std::uint64_t>(report.max_volume_error_rate),
+      std::uint64_t{report.worst_cell_index.value},
+      std::bit_cast<std::uint64_t>(report.net_volume_change),
+      std::bit_cast<std::uint64_t>(report.total_volume_change),
+      std::bit_cast<std::uint64_t>(report.equation_error_norm),
+      std::bit_cast<std::uint64_t>(report.max_sealed_gas_volume_error_rate),
+  };
+}
+
+// Runs the chain on `scene` after giving every cell of content kLiquid the content `content` in the snapshot, and gives
+// the words of what it left. Empty when `scene` is null or a stage failed.
+std::optional<ChainWords> SolveWithContentOfLiquidCells(std::unique_ptr<EquationScene> scene, CellContent content) {
+  if (scene == nullptr) {
+    return std::nullopt;
+  }
+  PressureArrays& arrays = ToPressureArrays(*scene->held.buffers);
+  ChainWords words;
+  for (std::size_t place = 0; place < ComputeCellPlaceCount(*scene); ++place) {
+    CellGeometry& cell = arrays.cell_geometry.data()[place];
+    if (cell.content == CellContent::kLiquid && content != CellContent::kLiquid) {
+      cell.content = content;
+      ++words.changed_cell_count;
+    }
+  }
+  const std::unique_ptr<ChainRun> run = SolveChain(*scene, nullptr);
+  if (run == nullptr || !run->result.has_value()) {
+    return std::nullopt;
+  }
+  const std::uint32_t connection_count = run->equations.connection_count;
+  words.equation_count = run->equations.equation_count;
+  words.cell_equations =
+      ToFieldWords(std::span<const CellEquation>(arrays.cell_equations.data(), run->equations.equation_count));
+  words.connections = ToFieldWords(std::span<const CellConnection>(arrays.connections.data(), connection_count));
+  words.blobs = ToFieldWords(std::span<const PressureBlob>(run->result->blobs));
+  words.report = ToReportWords(run->result->report);
+  words.pressure = ToBits(run->pressure.values.data(), ComputeCellPlaceCount(*scene));
+  words.velocity_after = ToBits(
+      run->velocity_after.values.data(),
+      std::size_t{scene->test_grid.grid.counts().cell_blocks} * grid::kFacePlacesPerBlock
+  );
+  words.counts = {
+      static_cast<std::uint64_t>(run->result->iteration_count),
+      static_cast<std::uint64_t>(run->result->restart_count),
+      static_cast<std::uint64_t>(run->result->ladder_rung_count),
+      run->result->blobs_without_direct_solve,
+      connection_count,
+  };
+  return words;
+}
+
+// Solves the scene that `build` makes twice, once with its liquid cells as they are and once with each of them given the
+// content kGas in the snapshot, and expects the equations, the blobs, the report, the pressure and the velocity after to
+// be the same to the bit. The same scene is rebuilt for the second run, so the two snapshots differ in that one field
+// only.
+void CheckGasContentIsLiquidContent(std::unique_ptr<EquationScene> (*build)()) {
+  const std::optional<ChainWords> as_liquid = SolveWithContentOfLiquidCells(build(), CellContent::kLiquid);
+  const std::optional<ChainWords> as_gas = SolveWithContentOfLiquidCells(build(), CellContent::kGas);
+  ASSERT_TRUE(as_liquid.has_value());
+  ASSERT_TRUE(as_gas.has_value());
+  EXPECT_EQ(as_liquid->changed_cell_count, std::size_t{0});
+  EXPECT_GT(as_gas->changed_cell_count, std::size_t{0});
+  EXPECT_GT(as_liquid->equation_count, std::uint32_t{0});
+  EXPECT_EQ(as_gas->equation_count, as_liquid->equation_count);
+  EXPECT_EQ(as_gas->cell_equations, as_liquid->cell_equations);
+  EXPECT_EQ(as_gas->connections, as_liquid->connections);
+  EXPECT_EQ(as_gas->blobs, as_liquid->blobs);
+  EXPECT_EQ(as_gas->report, as_liquid->report);
+  EXPECT_EQ(as_gas->counts, as_liquid->counts);
+  EXPECT_EQ(as_gas->pressure, as_liquid->pressure);
+  EXPECT_EQ(as_gas->velocity_after, as_liquid->velocity_after);
+}
+
+TEST(PressureScenesGasAndTwoLiquids, CellContentGas_SameAsLiquid_WaterColumn) {
+  CheckGasContentIsLiquidContent(BuildGasBoxScene);
+}
+
+TEST(PressureScenesGasAndTwoLiquids, CellContentGas_SameAsLiquid_TwoLiquidsOnTwoSizeLevels) {
+  CheckGasContentIsLiquidContent(BuildLayeredTwoSizeLevelScene);
+}
+
+// NOLINTEND(readability-function-cognitive-complexity)
+
+}  // namespace
+}  // namespace fluidity::pressure
