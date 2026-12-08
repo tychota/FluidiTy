@@ -1,0 +1,37 @@
+src/fluidity/pressure/cell_equation_math.h
+  s_692660330c23af::t_537cb82987927c 14-15,131-183
+src/fluidity/pressure/cell_equation_math.shared.gpu_compile.test.cu
+  s_692660330c23af::t_4a3403bd4c9750 24-31,33-34
+src/fluidity/pressure/cell_equation_math.test.cc
+  s_692660330c23af::t_459fb23176b548 71-111
+src/fluidity/pressure/pressure_buffers.h
+  s_692660330c23af::t_4887b38acc819f 68-70,73-74
+src/fluidity/pressure/pressure_buffers.test.cc
+  s_692660330c23af::t_c1eab7d3acd6e3 427-443
+src/fluidity/pressure/pressure_buffers_access.h
+  s_692660330c23af::t_6a2df7ed4ff396 43,165-182
+src/fluidity/pressure/pressure_buffers_cpu.cc
+  s_692660330c23af::t_adf9f979b69450 494-548,588,590-591
+src/fluidity/pressure/pressure_memory_estimate.cc
+  s_692660330c23af::t_02b3e6208188b4 17,51-53,191-194,335-377,403-405
+src/fluidity/pressure/pressure_memory_estimate.h
+  s_692660330c23af::t_4bcd5262165c64 9,26,91-99,101-103,107-109,115-117
+src/fluidity/pressure/pressure_memory_estimate.test.cc
+  s_692660330c23af::t_3ca9bd00bd42b8 421,432-494
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "e821e1b92aaa24b58dd9b78c6da87a02caa10486",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
