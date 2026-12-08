@@ -1,0 +1,25 @@
+src/fluidity/pressure/testing/pressure_scenes.cc
+  s_692660330c23af::t_f9ccbdae98cdc8 14,172-197,374-378,385-386,397-402,413-414,421-423,436-456,458,477-512
+src/fluidity/pressure/testing/pressure_scenes.h
+  s_692660330c23af::t_cca19cc821500a 21-27,53,153-159,191-207
+src/fluidity/pressure/testing/pressure_scenes.test.cc
+  s_692660330c23af::t_e17e4fd981bdbd 173-212
+tests/pressure/pressure_scenes_gas_and_two_liquids.test.cc
+  s_692660330c23af::t_9b497769fbdf0e 9-13,25,41,53,77-80,85,110-116,120-121,129,131-155,182-186,207,482-495,497-499,501-507,522-524,565,573-578,582,593-594,598-614,617-618,622-625,629-630,681,694-812,818-824,829,841,847,857,869-873,882,884,893,897-917
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b1447a6c8403eb9a4cb73391e2e2ef76fa71c70f",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
