@@ -1,0 +1,39 @@
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_5ed97bff751c4a 52,94,388-390
+src/fluidity/pressure/pressure_buffers.h
+  s_692660330c23af::t_108e2ab0ff9378 153-154,156-157,161-163
+src/fluidity/pressure/pressure_buffers_cpu.cc
+  s_692660330c23af::t_acc4ab0cfc161d 28-32,545-566,639-649
+src/fluidity/pressure/pressure_memory_estimate.cc
+  s_692660330c23af::t_43ada6da209f92 5,10,24,31-35,356-385
+src/fluidity/pressure/pressure_memory_estimate.h
+  s_692660330c23af::t_657a5c6d4de32d 15,26,32,99-111
+src/fluidity/pressure/pressure_memory_estimate.no_gpu.test.cc
+  s_692660330c23af::t_9e29f06780c4da 1-25
+src/fluidity/pressure/pressure_memory_estimate.test.cc
+  s_692660330c23af::t_e4f51502ea0968 7,17,430-441
+src/fluidity/pressure/pressure_stack_gpu.cu
+  s_692660330c23af::t_0670d7486e19c6 1-68
+src/fluidity/pressure/pressure_stack_gpu.h
+  s_692660330c23af::t_46466b8671f239 1-69
+tests/pressure/CMakeLists.txt
+  s_692660330c23af::t_92486b7fc2dd51 387-398
+tests/pressure/pressure_stack_on_gpu.test.cc
+  s_692660330c23af::t_278ae68b677f9e 1-97
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "c4911c47b5eaede26b48884dd3aae6b4d74b13bb",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
