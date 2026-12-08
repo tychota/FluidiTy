@@ -2,9 +2,9 @@
 // module gives the pressure stages, and the liquid cells and face pieces cut from them.
 //
 // Purpose: give the stages that find the liquid surface one array of the distance to the surface at every corner
-//   place and cell centre, and the distances at the curvature points of the cells that touch air; then cut every cell
-//   and every face piece of a range of blocks by that surface and by the solids, so no other stage computes a volume
-//   or an open area.
+//   place and cell centre, and the distances at the curvature points of the cells beside the surface; then cut every
+//   cell and every face piece of a range of blocks by that surface and by the solids, so no other stage computes a
+//   volume or an open area.
 //
 // Idea: the distance to the surface at a point is the smallest of |point - particle position| - radius over the nearby
 //   particles of the liquid materials, capped at +2 widths of the size level of the block that stores the point (the
@@ -123,13 +123,15 @@ struct SurfaceDistanceInputs {
 };
 
 // Computes the distance to the liquid surface at every corner place and cell centre, and the distances at the curvature
-// points of the cells that touch air, from the particles of the counted materials.
+// points of the cells beside the surface (liquid cells that touch air, air cells that touch liquid), from the particles
+// of the counted materials.
 //
 // Method: the checks in transfer's order, then three passes (pressure/distance_to_surface_steps.h). Pass 1 writes the
 //   corner places, pass 2 the cell places of the range, pass 3 the curvature cells in ascending cell place, each with
 //   its 18 curvature points in the order of ToCurvaturePointOffset. kAllLiquidMaterials writes
 //   corner_distance_to_liquid, centre_distance and, when surface_tension_max is above 0, the curvature cells of every
-//   liquid cell that touches air or the grid edge across any part of a side. A material index writes the buffers of
+//   liquid cell that touches air or the grid edge and of every air cell that touches liquid, across any part of a side.
+//   A material index writes the buffers of
 //   that material only (the one_material_corner_distances and one_material_centre_distances entry numbered by the
 //   material's rank among the counted materials) and, when surface_tension_max is above 0, the curvature cells of every
 //   cell whose centre distance is below 2 cell widths in size.
@@ -301,7 +303,8 @@ struct LiquidSurfaceInputs {
 //                           face piece without its four corners, or a surface cell that has no record in
 //                           distance_to_surface.around_surface_cells although the distances hold curvature points
 //                           of the all-liquids field, which no call gives (ComputeDistanceToSurface writes a record
-//                           for every liquid cell that touches air or the grid edge across any part of a side), or
+//                           for every liquid cell that touches air or the grid edge across any part of a side, and for
+//                           every air cell that touches liquid), or
 //                           a failure key that no item holds, which no call gives; cell_index is the cell place
 //        A check that fails changes nothing: the buffers and the geometry mark are as before. The geometry mark of the
 //        buffers is set to 0 just before the first write and to inputs.step_try on success, so after a failure that

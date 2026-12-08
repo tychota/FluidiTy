@@ -28,9 +28,10 @@
 // Words:
 //   read material   a material whose particles are read: a liquid, never a gas marker or a blocking material
 //   curvature cell  a cell that gets the distances at its curvature points: a liquid cell that touches air or the grid
-//                   edge, or, for one material with surface tension, a cell with |centre distance| < 2 cell widths
+//                   edge, an air cell that touches liquid, or, for one material with surface tension, a cell with
+//                   |centre distance| < 2 cell widths
 //   distance cap    +2 widths of the size level of the block that stores the value
-// Owns:    kPassCorners, kPassCentres, kPassCurvaturePoints, kPassParticleSizeLevels, CurvatureRule,
+// Owns:    kPassCorners, kPassCentres, kPassCurvaturePoints, kPassParticleSizeLevels, CurvatureRule, CellKind,
 //          DistanceToSurfaceCall, DistanceResult, CurvatureCellResult, ComputeDistanceCap, RootBlockSpan,
 //          ComputeRootBlockSpan, ComputeDistanceAtPoint, ComputeCornerDistanceAt, FindStoringBlock,
 //          ComputeCentreDistanceAt, ComputeIsCurvatureCell, ComputeCurvaturePointDistanceAt, ComputeDistanceFailureKey,
@@ -89,7 +90,7 @@ static_assert(kPassParticleSizeLevels < kFailureKeyPassLimit, "a pass number mus
 enum class CurvatureRule : std::uint8_t {
   kNone,  // No cell: no ingredient has surface tension.
   kLiquidBesideAir,  // Every liquid cell (centre distance below 0) that touches air (centre distance at or above 0) or
-                     // the grid edge, across any part of a side.
+                     // the grid edge, and every air cell that touches liquid, across any part of a side.
   kNearSurface,  // Every cell with |centre distance| < 2 widths of its own, liquid or air.
 };
 
@@ -405,8 +406,16 @@ ComputeCentreDistanceAt(const DistanceToSurfaceCall& call, std::uint64_t cell_pl
   return ComputeDistanceAtPoint(call, position, ComputeDistanceCap(call.tables, static_cast<std::uint32_t>(block)));
 }
 
-// Says whether any side of the active cell at `cell_place` touches air (a cell with centre distance at or above 0) or
-// the grid edge, across any part of the side. For this header's own functions.
+// The kind of a cell for the choice of curvature cells: liquid when its centre distance is below 0, else air.
+enum class CellKind : std::uint8_t {
+  kLiquid,
+  kAir,
+};
+
+// Says whether any side of the active cell at `cell` touches the other kind of cell across any part of the side. For a
+// liquid cell (`cell_kind`), the other kind is air (a cell with centre distance at or above 0) or the grid edge.
+// For an air cell, it is liquid (a cell with centre distance below 0) and the grid edge does not count. For this
+// header's own functions.
 //
 // Method: each face piece of the cell (grid::FindFacePieces) has the cell on one side; the cell on the other side is
 //   FindCellLow or FindCellHigh, whichever is not this cell, and none there is the grid edge (a face piece of a grid
@@ -414,7 +423,8 @@ ComputeCentreDistanceAt(const DistanceToSurfaceCall& call, std::uint64_t cell_pl
 //   pieces, so every cell across it is seen. The other cell's centre distance is read from call.centre_distance when
 //   its block is in the range, else computed at its centre.
 FLUIDITY_CPU_AND_GPU inline CurvatureCellResult
-ComputeTouchesAirOrEdge(const DistanceToSurfaceCall& call, grid::CellPlaceIndex cell) noexcept {
+ComputeTouchesOtherKind(const DistanceToSurfaceCall& call, grid::CellPlaceIndex cell, CellKind cell_kind) noexcept {
+  const bool is_cell_liquid = cell_kind == CellKind::kLiquid;
   const grid::CellFacePieces face_pieces = grid::FindFacePieces(call.tables, cell);
   const std::uint64_t range_end = std::uint64_t{call.blocks.first_block} + call.blocks.block_count;
   for (int piece = 0; piece < face_pieces.count; ++piece) {
@@ -423,7 +433,10 @@ ComputeTouchesAirOrEdge(const DistanceToSurfaceCall& call, grid::CellPlaceIndex 
     const grid::CellPlaceIndex high_cell = grid::FindCellHigh(call.tables, face);
     const grid::CellPlaceIndex other_cell = low_cell.value == cell.value ? high_cell : low_cell;
     if (other_cell.value == grid::kNoIndex) {
-      return {.is_curvature_cell = true};
+      if (is_cell_liquid) {
+        return {.is_curvature_cell = true};
+      }
+      continue;
     }
     const std::uint32_t other_block = grid::ToCellBlockIndex(other_cell).value;
     double other_distance = 0;
@@ -436,7 +449,8 @@ ComputeTouchesAirOrEdge(const DistanceToSurfaceCall& call, grid::CellPlaceIndex 
       }
       other_distance = computed.distance;
     }
-    if (other_distance >= 0) {
+    const bool is_other_liquid = other_distance < 0;
+    if (is_other_liquid != is_cell_liquid) {
       return {.is_curvature_cell = true};
     }
   }
@@ -447,8 +461,10 @@ ComputeTouchesAirOrEdge(const DistanceToSurfaceCall& call, grid::CellPlaceIndex 
 // call.centre_distance (pass 2 has filled the range).
 //
 // Method: a place that is not an active cell is not one. kNone: no cell. kNearSurface: |centre distance| < 2 widths of
-//   the cell, a strict inequality. kLiquidBesideAir: centre distance below 0 and a side that touches air or the grid
-//   edge.
+//   the cell, a strict inequality. kLiquidBesideAir: a liquid cell (centre distance below 0) with a side that touches
+//   air or the grid edge, and an air cell (centre distance at or above 0) with a side that touches liquid. The air
+//   cells take the curvature at the crossing of each connection from the air side (the surface tension jump of the
+//   pressure step), so both ends of a liquid-to-air piece have points.
 // Requires: cell_place is in the range of the call.
 FLUIDITY_CPU_AND_GPU inline CurvatureCellResult
 ComputeIsCurvatureCell(const DistanceToSurfaceCall& call, std::uint64_t cell_place) noexcept {
@@ -462,11 +478,7 @@ ComputeIsCurvatureCell(const DistanceToSurfaceCall& call, std::uint64_t cell_pla
         grid::ComputeCellWidth(call.tables.frame, grid::ToSizeLevel(call.tables, grid::ToCellBlockIndex(cell)));
     return {.is_curvature_cell = math::Abs(centre_distance) < 2.0 * width};
   }
-  const bool is_liquid = centre_distance < 0;
-  if (is_liquid) {
-    return ComputeTouchesAirOrEdge(call, cell);
-  }
-  return {};
+  return ComputeTouchesOtherKind(call, cell, centre_distance < 0 ? CellKind::kLiquid : CellKind::kAir);
 }
 
 // Pass 3 for one curvature point: computes the distance to the surface at curvature point `point` of the cell at

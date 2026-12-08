@@ -141,6 +141,34 @@ void CheckWrongRules(const GridField& field, Counts& counts) {
   }
 }
 
+// Checks one air cell of the plane z = 0.37 h against facts found with no neighbour: it is in the list only when a
+// liquid cell shares a side with it, and the centre of a liquid cell is below the plane, so its box starts below the
+// plane and a cell that touches it starts below the plane plus half the widest cell. An air cell above a side that is
+// not the box's bottom, and whose bottom is at or below the plane, has the cell across its bottom side below that
+// bottom, so below the plane: it is liquid, and the air cell is in the list.
+void CheckAirCellOfPlane(std::size_t grid_index, const CellBox& box, bool is_in_list) {
+  const double plane_height = kPlaneHeightInWidths * kBiggestCellWidth;
+  EXPECT_TRUE(!is_in_list || box.low_corner.z < plane_height + (0.5 * kBiggestCellWidth))
+      << "grid " << grid_index << ": an air cell far above the plane is in the list";
+  const bool has_liquid_below = box.low_corner.z > 0.0 && box.low_corner.z <= plane_height;
+  EXPECT_TRUE(!has_liquid_below || is_in_list)
+      << "grid " << grid_index << ": an air cell with liquid across its bottom side is not in the list";
+}
+
+// Checks one liquid cell of the plane z = 0.37 h: one at a box side or whose top reaches the plane is in the list.
+void CheckLiquidCellOfPlane(std::size_t grid_index, const CellBox& box, bool is_in_list) {
+  const double plane_height = kPlaneHeightInWidths * kBiggestCellWidth;
+  // A side on the box of the grid is a grid edge: the grid fills [0, 3)^3 m.
+  const bool is_at_box_side = box.low_corner.x == 0.0 || box.low_corner.y == 0.0 || box.low_corner.z == 0.0
+      || box.high_corner.x == kBoxWidth || box.high_corner.y == kBoxWidth || box.high_corner.z == kBoxWidth;
+  // A liquid cell whose top reaches the plane has only air above it: the cells across its top side have centres at
+  // least at its top.
+  const bool has_top_in_air = box.high_corner.z >= plane_height;
+  EXPECT_TRUE(!(is_at_box_side || has_top_in_air) || is_in_list)
+      << "grid " << grid_index << ": the liquid cell with low corner {" << box.low_corner.x << ", " << box.low_corner.y
+      << ", " << box.low_corner.z << "} m is at a box side or reaches the plane, and is not in the list";
+}
+
 // Checks the plane z = 0.37 h on one grid against facts found with no neighbour at all, then the wrong rules.
 void CheckPlaneOnOneGrid(std::size_t grid_index, Counts& counts) {
   const std::vector<grid::CellId>& cells = grid::BuildShuffledRandomGrids().at(grid_index);
@@ -152,22 +180,12 @@ void CheckPlaneOnOneGrid(std::size_t grid_index, Counts& counts) {
   for (const grid::CellId cell : cells) {
     const CellBox box = ToCellBox(cell);
     const double centre_z = 0.5 * (box.low_corner.z + box.high_corner.z);
-    const bool is_liquid = centre_z < plane_height;
     const bool is_in_list = reference_values.contains(cell.value);
-    if (!is_liquid) {
-      EXPECT_FALSE(is_in_list) << "grid " << grid_index << ": a cell with centre above the plane is in the list";
-      continue;
+    if (centre_z < plane_height) {
+      CheckLiquidCellOfPlane(grid_index, box, is_in_list);
+    } else {
+      CheckAirCellOfPlane(grid_index, box, is_in_list);
     }
-    // A side on the box of the grid is a grid edge: the grid fills [0, 3)^3 m.
-    const bool is_at_box_side = box.low_corner.x == 0.0 || box.low_corner.y == 0.0 || box.low_corner.z == 0.0
-        || box.high_corner.x == kBoxWidth || box.high_corner.y == kBoxWidth || box.high_corner.z == kBoxWidth;
-    // A liquid cell whose top reaches the plane has only air above it: the cells across its top side have centres at
-    // least at its top.
-    const bool has_top_in_air = box.high_corner.z >= plane_height;
-    EXPECT_TRUE(!(is_at_box_side || has_top_in_air) || is_in_list)
-        << "grid " << grid_index << ": the liquid cell with low corner {" << box.low_corner.x << ", "
-        << box.low_corner.y << ", " << box.low_corner.z << "} m is at a box side or reaches the plane, and is not in "
-        << "the list";
   }
   const CornerFunction plane_distance = ComputeDistanceToPlane;
   CheckWrongRules({.grid_index = grid_index, .cells = cells, .distance_to_surface = plane_distance}, counts);
@@ -197,11 +215,12 @@ void CheckCounts(const Counts& plane_counts, const Counts& sloped_counts) {
 
 TEST(CurvatureCellsOnRandomGrids, FirstHundredGrids_ReferenceFollowsTheDefinition) {
   // 100 random grids of 4 size levels in [0, 3)^3 m, liquid below the plane z = 0.37 m. For each: every liquid cell at
-  // a box side or whose top reaches the plane is in the list, no cell with centre above the plane is, the lists of the
-  // two wrong rules are part of the reference's, the checker names them, and the near-surface rule matches the
-  // centres. Counted: the grids where each wrong rule leaves a cell out. A plane across z never leaves a cell out of
-  // the list of "six neighbours by coordinate": a liquid cell has air above it, or a bigger air cell beside it that
-  // covers its whole side. So the same grids are run once more with a sloped plane, where it does.
+  // a box side or whose top reaches the plane is in the list, every air cell with liquid across its bottom side is, no
+  // air cell far above the plane is, the lists of the two wrong rules are part of the reference's, the checker names
+  // them, and the near-surface rule matches the centres. Counted: the grids where each wrong rule leaves a cell out. A
+  // plane across z never leaves a cell out of the list of "six neighbours by coordinate": a liquid cell has air above
+  // it, or a bigger air cell beside it that covers its whole side. So the same grids are run once more with a sloped
+  // plane, where it does.
   Counts plane_counts;
   Counts sloped_counts;
   ASSERT_GE(grid::BuildShuffledRandomGrids().size(), kGridCount);

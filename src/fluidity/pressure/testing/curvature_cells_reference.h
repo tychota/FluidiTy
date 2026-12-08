@@ -6,8 +6,9 @@
 // Idea: a cell is a box in whole units (the width of the smallest cells). Two cells touch when their boxes share a face
 //   of positive area; a side of a box that no other box meets is a grid edge. Two rules choose the cells:
 //   kLiquidBesideAir  every cell whose centre distance is below 0 (liquid) and that touches a cell whose centre
-//                     distance is at least 0 (air), or the grid edge. A big cell beside four small ones touches all
-//                     four, and a small cell beside a big one touches it, so the size step is in the rule.
+//                     distance is at least 0 (air), or the grid edge; and every air cell that touches a liquid cell
+//                     (the grid edge gives an air cell nothing to touch). A big cell beside four small ones touches
+//                     all four, and a small cell beside a big one touches it, so the size step is in the rule.
 //   kNearSurface      every cell with |centre distance| < 2 widths of that cell, liquid or air, as for the one material
 //                     whose surface_tension_max is above 0.
 //   The reference looks at every unit across every side of every box, so it needs no neighbour table, face piece or
@@ -16,7 +17,8 @@
 //   side, the one at the side's low corner, as a lookup by coordinate would. FindFirstCurvatureCellDifference tells
 //   when a list equals one of them.
 //   Example: 5 x 5 x 5 cells of 1 m, liquid below z = 3 m: the liquid layers z = 0, 1 and 2 hold 75 cells; the 9
-//   cells of layer 1 away from the sides touch only liquid, so 75 - 9 = 66 cells get points.
+//   cells of layer 1 away from the sides touch only liquid, so 75 - 9 = 66 liquid cells get points; the 25 air cells of
+//   layer 3 each touch the liquid below, so 66 + 25 = 91 cells get points; the air cells of layer 4 touch none.
 //
 // Words:
 //   curvature cell   a cell that gets the distances at its curvature points (DistancesAtCurvaturePoints)
@@ -48,7 +50,7 @@ namespace fluidity::pressure {
 
 // Which cells a rule picks.
 enum class CurvatureCellRule : std::uint8_t {
-  kLiquidBesideAir,  // Liquid cells that touch air or the grid edge (every liquid, step 6 of the surface stage).
+  kLiquidBesideAir,  // Liquid cells that touch air or the grid edge, and air cells that touch liquid (every liquid).
   kNearSurface,  // Cells with |centre distance| < 2 widths, on both sides of the zero (one material with tension).
 };
 
@@ -56,14 +58,17 @@ enum class CurvatureCellRule : std::uint8_t {
 //
 // Method: each cell's box in whole units and its centre distance, which is `distance_to_surface` at the centre
 //   origin + (c + 1/2) h_l on each axis, h_l the cell's width, biggest_cell_width / 2^l. For kLiquidBesideAir, for each
-//   cell with centre distance below 0 and each of its 6 sides, every unit just across the side (width x width of them)
-//   is looked up in a table of the units of all boxes made here; no unit there is the grid edge, a cell with centre
-//   distance at or above 0 is air, and either gives the cell points. For kNearSurface, |centre distance| < 2 h_l
+//   cell and each of its 6 sides, every unit just across the side (width x width of them) is looked up in a table of
+//   the units of all boxes made here. For a cell with centre distance below 0 (liquid), no unit there is the grid edge,
+//   a cell with centre distance at or above 0 is air, and either gives the cell points. For a cell with centre distance
+//   at or above 0 (air), a cell with centre distance below 0 gives it points and the grid edge gives it none. For
+//   kNearSurface, |centre distance| < 2 h_l
 //   decides alone, with a strict inequality.
 // Order: ascending CellId::value.
 // Units: m, world, for the position and the distance.
 // Example: a cell of 2 m beside four cells of 1 m, three of them liquid and one air, is a curvature cell when it is
-//   liquid, from kLiquidBesideAir, because it touches that one air cell by a quarter of its side.
+//   liquid, from kLiquidBesideAir, because it touches that one air cell by a quarter of its side; when it is air it is
+//   one too, because it touches three liquid cells.
 // Requires: `active_cells` is a valid list as GeometricGrid requires (siblings together, no repeated and no
 //   overlapping cell, size step rule kept, every size level below frame.size_level_count) and its boxes lie within a
 //   box of at most 2^26 units, the cells of the smallest size level; a side that cells cover in part is a grid edge
@@ -76,7 +81,8 @@ std::vector<grid::CellId> FindCurvatureCells(
 );
 
 // A wrong rule, for a test to show that the reference differs from it: kLiquidBesideAir that sees only the
-// neighbours whose width equals the cell's own, so it leaves out a liquid cell whose only air lies across a size step.
+// neighbours whose width equals the cell's own, so it leaves out a cell whose only cell of the other kind lies across
+// a size step.
 // The grid edge counts as in the reference. Same arguments, order and requirements as FindCurvatureCells.
 std::vector<grid::CellId> FindCurvatureCellsSameSizeLevelOnly(
     const grid::GridFrame& frame,
@@ -86,9 +92,9 @@ std::vector<grid::CellId> FindCurvatureCellsSameSizeLevelOnly(
 
 // A wrong rule: kLiquidBesideAir that looks at the six neighbours by coordinate, one cell across each side, the one
 // that holds the unit across the side's low corner (the cell at the coordinate one beyond, at the cell's own size
-// level, or the bigger cell that covers it). It leaves out the other three cells across a split side, so a liquid
-// big cell whose air lies only across the other three is missed. An empty unit is the grid edge, as in the reference.
-// Same arguments, order and requirements as FindCurvatureCells.
+// level, or the bigger cell that covers it). It leaves out the other three cells across a split side, so a big cell
+// whose cell of the other kind lies only across the other three is missed. An empty unit is the grid edge, as in the
+// reference. Same arguments, order and requirements as FindCurvatureCells.
 std::vector<grid::CellId> FindCurvatureCellsBySixCoordinateNeighbours(
     const grid::GridFrame& frame,
     std::span<const grid::CellId> active_cells,

@@ -469,8 +469,9 @@ TEST(ComputeDistanceToSurface, SurfaceTensionZero_HasNoCurvaturePoints) {
   ASSERT_TRUE(ComputeDistanceToSurface(inputs, *scene->held.buffers).has_value());
   // The liquid is the 4 layers of cells below 0.2 m, 8 x 8 each: the cells of the bottom and top layers touch the grid
   // edge or air, the cells of the two layers between them do so only at the 28 cells beside a side of the box.
-  // 64 + 64 + 28 + 28 = 184.
-  EXPECT_EQ(with_tension->around_surface_cells.size(), 184U);
+  // 64 + 64 + 28 + 28 = 184. The 64 air cells of the layer above the liquid each touch liquid, so they have points
+  // too: 184 + 64 = 248.
+  EXPECT_EQ(with_tension->around_surface_cells.size(), 248U);
 }
 
 // NOLINTBEGIN(readability-function-cognitive-complexity)
@@ -486,13 +487,18 @@ TEST(ComputeDistanceToSurface, CurvatureCells_AreAscendingWithTheirPointDistance
 
   ASSERT_TRUE(distances.has_value());
   const std::span<const DistancesAtCurvaturePoints> cells = distances->around_surface_cells;
-  ASSERT_EQ(cells.size(), 184U);
+  ASSERT_EQ(cells.size(), 248U);
   for (std::size_t index = 1; index < cells.size(); ++index) {
     ASSERT_LT(cells[index - 1].cell_index.value, cells[index].cell_index.value);
   }
   const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  // The 64 cells of the layer just above the liquid (centre height 0.2 m + half a width) are air cells with points.
+  const auto is_above_liquid = [&tables](const DistancesAtCurvaturePoints& record) {
+    return grid::ComputeCellCenter(tables, record.cell_index).z > 0.2;
+  };
+  EXPECT_EQ(std::ranges::count_if(cells, is_above_liquid), 64);
   const particles::ParticleFields fields = ReadMaterialZero(scene->particles_try, scene->test_grid.grid);
-  for (const std::size_t index : {std::size_t{0}, std::size_t{91}, std::size_t{183}}) {
+  for (const std::size_t index : {std::size_t{0}, std::size_t{123}, std::size_t{247}}) {
     const Vec3 centre = grid::ComputeCellCenter(tables, cells[index].cell_index);
     for (int point = 0; point < kCurvaturePointCount; ++point) {
       const grid::CellCoord offset = ToCurvaturePointOffset(point);

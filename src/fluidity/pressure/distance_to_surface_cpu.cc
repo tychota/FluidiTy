@@ -203,7 +203,8 @@ std::uint64_t ComputeReadParticleCount(const ReadParticles& read) {
 }
 
 // For this file only: the rule that chooses the curvature cells: none without surface tension, else the liquid cells
-// that touch air for the all-liquids field and the cells near the zero of the field for one material.
+// that touch air and the air cells that touch liquid for the all-liquids field, and the cells near the zero of the
+// field for one material.
 CurvatureRule ChooseCurvatureRule(const SurfaceDistanceInputs& inputs) {
   if (inputs.surface_tension_max <= 0) {
     return CurvatureRule::kNone;

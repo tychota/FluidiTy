@@ -430,8 +430,9 @@ TEST(BuildSurfaceFromFunction, EveryLatticePlaceWritten) {
   EXPECT_FALSE(difference.has_value()) << difference.value_or("");
 }
 
-// The number of entries that are out of order with the one before, below the plane in no cell, or that hold a distance
-// other than the plane's at its curvature point, for cells `cell_width` wide.
+// The number of entries that are out of order with the one before, whose cell is neither liquid (centre below the
+// plane) nor air within a cell width above the plane (the air that touches liquid), or that hold a distance other than
+// the plane's at its curvature point, for cells `cell_width` wide.
 std::size_t ComputeCountOfWrongCurvatureEntries(
     std::span<const DistancesAtCurvaturePoints> entries,
     const grid::GridTables& tables,
@@ -448,13 +449,13 @@ std::size_t ComputeCountOfWrongCurvatureEntries(
       const double expected_distance = (centre.z + (static_cast<double>(offset.z) * cell_width)) - kPlaneHeight;
       is_every_point_right = is_every_point_right && ComputeIsSameBits(entry.distance[point], expected_distance);
     }
-    const bool is_liquid = centre.z < kPlaneHeight;
-    wrong_count += is_in_order && is_liquid && is_every_point_right ? 0U : 1U;
+    const bool is_beside_the_surface = centre.z < kPlaneHeight + cell_width;
+    wrong_count += is_in_order && is_beside_the_surface && is_every_point_right ? 0U : 1U;
   }
   return wrong_count;
 }
 
-TEST(BuildSurfaceFromFunction, SurfaceTension_GivesPointsToLiquidCellsBesideAir) {
+TEST(BuildSurfaceFromFunction, SurfaceTension_GivesPointsToLiquidCellsBesideAirAndAirCellsBesideLiquid) {
   // 8 x 8 x 8 cells of 0.25 m with the low corner at z = -0.97 m, so the cell centres are at z = -0.845 + 0.25 k m.
   const std::expected<grid::TestGrid, grid::GridFailure> built =
       BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = -0.97}, 0.25, {.x = 8, .y = 8, .z = 8});
@@ -465,7 +466,9 @@ TEST(BuildSurfaceFromFunction, SurfaceTension_GivesPointsToLiquidCellsBesideAir)
   const SurfaceDistances distances = surface->distances();
   // The centres of layers k = 0..4 are below the plane (0.155 m for k = 4), those of k = 5..7 above it. Layers 0 and 4
   // hold 64 curvature cells each (the grid's bottom edge, air above); layers 1..3 hold the 28 cells of the sides.
-  EXPECT_EQ(distances.around_surface_cells.size(), 64U + 64U + (3U * 28U));
+  // Layer 5 is the air just above the liquid: its 64 cells touch liquid, so they have points too. Layers 6 and 7 touch
+  // none.
+  EXPECT_EQ(distances.around_surface_cells.size(), 64U + 64U + (3U * 28U) + 64U);
   const grid::GridTables tables = built->grid.tables(RunOn::kCpu);
   EXPECT_EQ(ComputeCountOfWrongCurvatureEntries(distances.around_surface_cells, tables, 0.25), 0U);
 }

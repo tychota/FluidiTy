@@ -249,7 +249,8 @@ struct SurfaceArrays {
 //   border blocks; every cell place of every block at grid::ComputeCellCenter; and, when `surface_tension_max` is above
 //   0, the 18 curvature points of each curvature cell of the rule kLiquidBesideAir of distance_to_surface_steps.h, a
 //   liquid cell (centre distance below 0) that touches air (centre distance at or above 0) or the grid edge across any
-//   part of a side, at the cell's centre plus the offset of ToCurvaturePointOffset times the cell's width. The
+//   part of a side, or an air cell that touches liquid, at the cell's centre plus the offset of
+//   ToCurvaturePointOffset times the cell's width. The
 //   function's value is stored as given: it is not capped at 2 cell widths as the particle search caps it.
 // Units: m, world, for positions and distances; N/m for `surface_tension_max`.
 // Order: ascending corner place, ascending cell place; the curvature cells by ascending cell place.

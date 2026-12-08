@@ -14,7 +14,7 @@
 //   ComputeDistanceToSurface, so a replay checks that function's own set-up too.
 //   Example: the case "BoxAllLiquidsWithTension" is a box of 8 x 8 x 8 cells of 0.05 m with particles in every cell
 //   whose centre is below 0.2 m: 4 layers of 64 cells, so 256 cells and 2,048 particles; its curvature cells are the
-//   liquid cells that touch air or the edge of the grid.
+//   liquid cells that touch air or the edge of the grid and the air cells that touch liquid.
 //
 // Words:
 //   case   the choices that make a scene: the grid, the liquid, the counted materials and the field
@@ -145,8 +145,8 @@ struct ReplayCall {
 
 // Builds the call of the steps for a CPU scene, over every block of its grid: the arrays of the counted materials, the
 // mask of the materials the field reads, the largest radius from the width of size level 0, and the curvature rule of
-// the case: none without surface tension, the liquid cells beside air for the all-liquids field, else the cells near
-// the surface.
+// the case: none without surface tension, the liquid cells beside air and the air cells beside liquid for the
+// all-liquids field, else the cells near the surface.
 // Requires: the scene is on the CPU.
 // Fails: the failure of BuildFieldsToRead, mapped to a PressureFailure.
 std::expected<std::unique_ptr<ReplayCall>, PressureFailure> BuildReplayCall(const DistanceScene& scene);

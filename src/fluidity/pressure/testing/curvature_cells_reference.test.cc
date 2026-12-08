@@ -152,7 +152,8 @@ CornerFunction BuildDistanceZMinus(double height) {
 }
 
 // The expected list of the fixture with air in two cells, the opposite corners of the split cell: every cell on the
-// box sides, the 6 big cells across the sides of the split cell and its 6 cells of 0.5 m that touch air.
+// box sides, the 6 big cells across the sides of the split cell, its 6 liquid cells of 0.5 m that touch air and its 2
+// air cells of 0.5 m, each of which touches liquid.
 std::vector<CellId> BuildExpectedForTwoAirCorners() {
   std::vector<CellId> expected;
   for (int cell_z = 0; cell_z < kBigCellsPerAxis; ++cell_z) {
@@ -174,7 +175,7 @@ std::vector<CellId> BuildExpectedForTwoAirCorners() {
        }) {
     expected.push_back(across);
   }
-  for (int eighth = 1; eighth <= 6; ++eighth) {
+  for (int eighth = 0; eighth <= 7; ++eighth) {
     expected.push_back(ToSmallCell(eighth));
   }
   return ToSorted(expected);
@@ -189,9 +190,10 @@ CornerFunction BuildTwoAirCorners() {
   });
 }
 
-TEST(FindCurvatureCells, OneSizeLevelPlane_TakesLiquidBesideAirOrAtTheBoxSides) {
+TEST(FindCurvatureCells, OneSizeLevelPlane_TakesLiquidBesideAirOrAtTheBoxSidesAndAirBesideLiquid) {
   // 5 x 5 x 5 cells of 1 m, liquid below z = 3 m: layers z = 0, 1, 2 (centres 0.5, 1.5, 2.5 m). Layer 2 touches the air
   // above. Layer 0 is on the bottom side of the box. Layer 1 only has the cells on the four other sides of the box.
+  // Layer 3 is air that touches the liquid below it, all 25 cells, also at the box sides; layer 4 touches only air.
   const std::vector<CellId> cells = BuildBigCellBox();
   const std::vector<CellId> found =
       FindCurvatureCells(CurvatureCellRule::kLiquidBesideAir, kOneSizeLevelFrame, cells, BuildDistanceZMinus(3.0));
@@ -206,7 +208,12 @@ TEST(FindCurvatureCells, OneSizeLevelPlane_TakesLiquidBesideAirOrAtTheBoxSides) 
       }
     }
   }
-  EXPECT_EQ(expected.size(), 66U);  // 25 + (25 - 9) + 25.
+  for (int cell_y = 0; cell_y < kBigCellsPerAxis; ++cell_y) {
+    for (int cell_x = 0; cell_x < kBigCellsPerAxis; ++cell_x) {
+      expected.push_back(ToBigCell(cell_x, cell_y, 3));
+    }
+  }
+  EXPECT_EQ(expected.size(), 91U);  // 25 + (25 - 9) + 25 liquid cells, 25 air cells.
   EXPECT_TRUE(ComputeIsSame(found, ToSorted(expected)));
 }
 
@@ -247,7 +254,7 @@ TEST(FindCurvatureCells, BigLiquidBesideSmallAir_TakesBigAndSmallCells) {
   const std::vector<CellId> found =
       FindCurvatureCells(CurvatureCellRule::kLiquidBesideAir, kTwoSizeLevelFrame, cells, BuildTwoAirCorners());
   const std::vector<CellId> expected = BuildExpectedForTwoAirCorners();
-  EXPECT_EQ(expected.size(), 110U);  // 98 on the box sides, 6 across, 6 inside.
+  EXPECT_EQ(expected.size(), 112U);  // 98 on the box sides, 6 across, 8 inside (6 liquid, 2 air).
   EXPECT_TRUE(ComputeIsSame(found, expected));
 }
 
@@ -283,8 +290,8 @@ TEST(FindCurvatureCellsSameSizeLevelOnly, SmallLiquidBesideBigAir_MissesTheFourS
   const std::vector<CellId> reference =
       FindCurvatureCells(CurvatureCellRule::kLiquidBesideAir, kTwoSizeLevelFrame, cells, distance);
   const std::vector<CellId> wrong = FindCurvatureCellsSameSizeLevelOnly(kTwoSizeLevelFrame, cells, distance);
-  // The reference: 98 cells on the box sides, the 4 cells of 1 m beside the air cell in y and z, and those 4 small
-  // ones.
+  // The reference: 98 cells on the box sides, the 4 cells of 1 m beside the air cell in y and z, those 4 small
+  // ones, and the air cell itself, which touches liquid.
   std::vector<CellId> expected;
   for (int cell_z = 0; cell_z < kBigCellsPerAxis; ++cell_z) {
     for (int cell_y = 0; cell_y < kBigCellsPerAxis; ++cell_y) {
@@ -295,7 +302,8 @@ TEST(FindCurvatureCellsSameSizeLevelOnly, SmallLiquidBesideBigAir_MissesTheFourS
       }
     }
   }
-  for (const CellId beside : {ToBigCell(3, 1, 2), ToBigCell(3, 3, 2), ToBigCell(3, 2, 1), ToBigCell(3, 2, 3)}) {
+  for (const CellId beside :
+       {ToBigCell(3, 1, 2), ToBigCell(3, 3, 2), ToBigCell(3, 2, 1), ToBigCell(3, 2, 3), ToBigCell(3, 2, 2)}) {
     expected.push_back(beside);
   }
   for (const int eighth : {1, 3, 5, 7}) {
@@ -304,6 +312,40 @@ TEST(FindCurvatureCellsSameSizeLevelOnly, SmallLiquidBesideBigAir_MissesTheFourS
   EXPECT_TRUE(ComputeIsSame(reference, ToSorted(expected)));
   const std::vector<CellId> missed = ToSorted(ToCellsMissingFrom(reference, wrong));
   EXPECT_TRUE(ComputeIsSame(missed, ToSorted({ToSmallCell(1), ToSmallCell(3), ToSmallCell(5), ToSmallCell(7)})));
+}
+
+TEST(FindCurvatureCells, BigAirBesideSmallLiquid_TakesTheBigAirCellsAndTheSmallCells) {
+  // Liquid in the 4 cells of 0.5 m with x in [2.5, 3) of the split cell, eighths 1, 3, 5 and 7; air elsewhere. Each of
+  // the 8 small cells touches a cell of the other kind. The 5 big cells across the other sides of those four, {3,2,2},
+  // {2,1,2}, {2,3,2}, {2,2,1} and {2,2,3}, are air that touches liquid only across a size step. {1,2,2} touches only
+  // the small cells with x in [2, 2.5), which are air.
+  const std::vector<CellId> cells = BuildSplitCentreCells();
+  const CornerFunction distance = BuildAirInBoxes({
+      {.low_corner = {.x = 0.0, .y = 0.0, .z = 0.0}, .high_corner = {.x = 2.5, .y = 5.0, .z = 5.0}},
+      {.low_corner = {.x = 3.0, .y = 0.0, .z = 0.0}, .high_corner = {.x = 5.0, .y = 5.0, .z = 5.0}},
+      {.low_corner = {.x = 2.5, .y = 0.0, .z = 0.0}, .high_corner = {.x = 3.0, .y = 2.0, .z = 5.0}},
+      {.low_corner = {.x = 2.5, .y = 3.0, .z = 0.0}, .high_corner = {.x = 3.0, .y = 5.0, .z = 5.0}},
+      {.low_corner = {.x = 2.5, .y = 2.0, .z = 0.0}, .high_corner = {.x = 3.0, .y = 3.0, .z = 2.0}},
+      {.low_corner = {.x = 2.5, .y = 2.0, .z = 3.0}, .high_corner = {.x = 3.0, .y = 3.0, .z = 5.0}},
+  });
+  const std::vector<CellId> reference =
+      FindCurvatureCells(CurvatureCellRule::kLiquidBesideAir, kTwoSizeLevelFrame, cells, distance);
+  std::vector<CellId> expected = {
+      ToBigCell(3, 2, 2),
+      ToBigCell(2, 1, 2),
+      ToBigCell(2, 3, 2),
+      ToBigCell(2, 2, 1),
+      ToBigCell(2, 2, 3),
+  };
+  for (int eighth = 0; eighth < 8; ++eighth) {
+    expected.push_back(ToSmallCell(eighth));
+  }
+  EXPECT_TRUE(ComputeIsSame(reference, ToSorted(expected)));
+  // A cell of 1 m that looks only at cells of its own width finds no liquid: the 5 big air cells are missed.
+  const std::vector<CellId> same_size_level_only =
+      FindCurvatureCellsSameSizeLevelOnly(kTwoSizeLevelFrame, cells, distance);
+  EXPECT_EQ(ToCellsMissingFrom(reference, same_size_level_only).size(), 5U);
+  EXPECT_TRUE(ToCellsMissingFrom(same_size_level_only, reference).empty());
 }
 
 TEST(FindCurvatureCellsBySixCoordinateNeighbours, BigLiquidBesideSmallAir_MissesWhereTheCornerCellIsLiquid) {
@@ -441,9 +483,9 @@ TEST(FindFirstCurvatureCellDifference, ACellLeftOut_NamesTheCell) {
 TEST(FindFirstCurvatureCellDifference, ACellAddedOrRepeated_NamesIt) {
   const std::vector<CellId> cells = BuildSplitCentreCells();
   const std::vector<CellId> reference = BuildExpectedForTwoAirCorners();
-  // The cell {2,2,2}'s eighth 0 is air: a liquid-only list does not hold it.
+  // The cell {1,1,1} touches the air cells only at a corner, not across a side: the reference does not hold it.
   std::vector<CellId> with_air_cell = reference;
-  with_air_cell.push_back(ToSmallCell(0));
+  with_air_cell.push_back(ToBigCell(1, 1, 1));
   const auto added = FindFirstCurvatureCellDifference(
       CurvatureCellRule::kLiquidBesideAir,
       kTwoSizeLevelFrame,
@@ -452,7 +494,7 @@ TEST(FindFirstCurvatureCellDifference, ACellAddedOrRepeated_NamesIt) {
       with_air_cell
   );
   ASSERT_TRUE(added.has_value());
-  EXPECT_NE(added->find("size level 1 {4,4,4}"), std::string::npos) << *added;
+  EXPECT_NE(added->find("size level 0 {1,1,1}"), std::string::npos) << *added;
   EXPECT_NE(added->find("in the list but not in the reference"), std::string::npos) << *added;
 
   std::vector<CellId> with_repeat = reference;
@@ -518,20 +560,32 @@ double ComputeDistanceToDrop(Vec3 position) {
   return std::sqrt((dx * dx) + (dy * dy) + (dz * dz)) - kDropRadius;
 }
 
-// Checks that every cell of `cells` is liquid and close to the air: the centres of two cells that touch by a side are
-// at most 0.05 m apart (two cells of 0.05 m), and the distance to the surface changes by at most the length it moves.
-void CheckCellsAreLiquidNearTheAir(const grid::GridFrame& frame, const std::vector<CellId>& cells) {
+// The centre of a cell of the drop grid, in m: its size level 0 cells are 0.05 m wide, its size level 1 cells half
+// that.
+Vec3 ComputeCentreOfDropGridCell(const grid::GridFrame& frame, CellId cell) {
+  const grid::CellCoord coord = grid::ToCellCoord(cell);
+  const double width = grid::ToSizeLevel(cell) == grid::SizeLevel{0} ? kBigCellWidth : 0.5 * kBigCellWidth;
+  return {
+      .x = frame.origin.x + ((coord.x + 0.5) * width),
+      .y = frame.origin.y + ((coord.y + 0.5) * width),
+      .z = frame.origin.z + ((coord.z + 0.5) * width),
+  };
+}
+
+// Counts the cells of `cells` whose centre is inside the drop (distance below 0), the liquid cells.
+std::ptrdiff_t ComputeLiquidCellCountOfDropGrid(const grid::GridFrame& frame, const std::vector<CellId>& cells) {
+  return std::ranges::count_if(cells, [&frame](CellId cell) {
+    return ComputeDistanceToDrop(ComputeCentreOfDropGridCell(frame, cell)) < 0.0;
+  });
+}
+
+// Checks that every cell of `cells` is close to the surface, on the liquid side or the air side: the centres of two
+// cells that touch by a side are at most 0.05 m apart (two cells of 0.05 m), and the distance to the surface changes by
+// at most the length it moves, so a cell beside the surface has |centre distance| of at most 0.05 m.
+void CheckCellsAreNearTheSurface(const grid::GridFrame& frame, const std::vector<CellId>& cells) {
   for (const CellId cell : cells) {
-    const grid::CellCoord coord = grid::ToCellCoord(cell);
-    const double width = grid::ToSizeLevel(cell) == grid::SizeLevel{0} ? kBigCellWidth : 0.5 * kBigCellWidth;
-    const Vec3 cell_centre = {
-        .x = frame.origin.x + ((coord.x + 0.5) * width),
-        .y = frame.origin.y + ((coord.y + 0.5) * width),
-        .z = frame.origin.z + ((coord.z + 0.5) * width),
-    };
-    const double centre_distance = ComputeDistanceToDrop(cell_centre);
-    EXPECT_LT(centre_distance, 0.0);
-    EXPECT_GE(centre_distance, -kBigCellWidth - 1e-12);
+    const double centre_distance = ComputeDistanceToDrop(ComputeCentreOfDropGridCell(frame, cell));
+    EXPECT_LE(std::abs(centre_distance), kBigCellWidth + 1e-12);
   }
 }
 
@@ -558,14 +612,17 @@ TEST(FindCurvatureCells, DropOnASizeStep_FindsTheCellsSameSizeLevelOnlyMisses) {
   const std::vector<CellId> by_coordinate =
       FindCurvatureCellsBySixCoordinateNeighbours(tables.frame, cells, ComputeDistanceToDrop);
 
-  // 208 liquid cells touch air, counted once by a separate pass over the units of the boxes. 8 of them touch air only
-  // across a size step. A wrong rule sees fewer neighbours, so its list is a subset of the reference.
-  EXPECT_EQ(reference.size(), 208U);
-  EXPECT_EQ(same_size_level_only.size(), 200U);
+  // 208 liquid cells touch air and 244 air cells touch liquid, counted once by a separate pass over the units of the
+  // boxes. 8 liquid and 8 air cells touch the other kind only across a size step. A wrong rule sees fewer neighbours,
+  // so its list is a subset of the reference.
+  EXPECT_EQ(reference.size(), 452U);
+  EXPECT_EQ(ComputeLiquidCellCountOfDropGrid(tables.frame, reference), 208);
+  EXPECT_EQ(same_size_level_only.size(), 436U);  // 200 liquid, 236 air.
+  EXPECT_EQ(ComputeLiquidCellCountOfDropGrid(tables.frame, same_size_level_only), 200);
   EXPECT_TRUE(ToCellsMissingFrom(same_size_level_only, reference).empty());
-  EXPECT_EQ(ToCellsMissingFrom(reference, same_size_level_only).size(), 8U);
+  EXPECT_EQ(ToCellsMissingFrom(reference, same_size_level_only).size(), 16U);
   EXPECT_TRUE(ToCellsMissingFrom(by_coordinate, reference).empty());
-  CheckCellsAreLiquidNearTheAir(tables.frame, reference);
+  CheckCellsAreNearTheSurface(tables.frame, reference);
 }
 
 }  // namespace
