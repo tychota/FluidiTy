@@ -2173,8 +2173,8 @@ std::expected<int, PressureFailure> BuildPressureLadderOnGpu(
 // would pass the same dozen arrays.
 std::expected<void, PressureFailure> ApplyPressureLadderOnGpu(
     const PressureEquations& equations,
-    const grid::CellValues<double>& volume_error,
-    grid::CellValues<double>& pressure_change,
+    const double* volume_errors,
+    double* pressure_change,
     PressureArrays& arrays
 ) {
   if (!arrays.order_buffers.has_value()) {
@@ -2197,11 +2197,10 @@ std::expected<void, PressureFailure> ApplyPressureLadderOnGpu(
   double* diagonals = arrays.block_partials.data();
   double* applied = arrays.group_totals.data();
   if (equation_count == 0) {
-    return CheckLaunch(WriteResultsOnGpu(run.call, applied, cell_place_count, corrections, pressure_change.data()));
+    return CheckLaunch(WriteResultsOnGpu(run.call, applied, cell_place_count, corrections, pressure_change));
   }
   // Pass stage 1: the volume errors are finite, the total of each blob, the share of each sealed blob, the input
   // errors.
-  const double* volume_errors = volume_error.data();
   if (const std::expected<void, PressureFailure> checked = ApplyStageOnGpu(
           run,
           [volume_errors](const LadderGpuCall& call, LadderGpuState* state) {
@@ -2394,7 +2393,7 @@ std::expected<void, PressureFailure> ApplyPressureLadderOnGpu(
       !means.has_value()) {
     return means;
   }
-  return CheckLaunch(WriteResultsOnGpu(run.call, applied, cell_place_count, corrections, pressure_change.data()));
+  return CheckLaunch(WriteResultsOnGpu(run.call, applied, cell_place_count, corrections, pressure_change));
 }
 // NOLINTEND(readability-function-cognitive-complexity)
 
@@ -2538,7 +2537,7 @@ std::expected<void, PressureFailure> ApplyPressureLadder(
   PressureArrays& arrays = ToPressureArrays(buffers);
 #if defined(FLUIDITY_HAS_GPU)
   if (buffers.run_on() == RunOn::kGpu) {
-    return ApplyPressureLadderOnGpu(equations, volume_error, pressure_change, arrays);
+    return ApplyPressureLadderOnGpu(equations, volume_error.data(), pressure_change.data(), arrays);
   }
 #endif
   return ApplyPassOnCpu(equations, arrays, volume_error.data(), pressure_change.data());
@@ -2553,12 +2552,17 @@ std::expected<void, PressureFailure> ApplyPressureLadderToArrays(
   if (const std::expected<void, PressureFailure> staged = CheckStageOfPass(equations, buffers); !staged.has_value()) {
     return staged;
   }
-  if (buffers.run_on() != RunOn::kCpu) {
-    return BuildFailure(PressureError::kRunOnCallFailed);
-  }
   if (const std::expected<void, PressureFailure> scratch = CheckScratchOfPass(equations, buffers);
       !scratch.has_value()) {
     return scratch;
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (buffers.run_on() == RunOn::kGpu) {
+    return ApplyPressureLadderOnGpu(equations, volume_error, pressure_change, ToPressureArrays(buffers));
+  }
+#endif
+  if (buffers.run_on() != RunOn::kCpu) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
   }
   return ApplyPassOnCpu(equations, ToPressureArrays(buffers), volume_error, pressure_change);
 }

@@ -20,6 +20,8 @@
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_ladder_steps.h"
+#include "fluidity/pressure/pressure_solve_steps.h"
+#include "fluidity/pressure/solve_pieces_steps.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/viscosity_geometry.h"
 
@@ -295,15 +297,21 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
       ),
       BuildGivenEntry("pressure: free solids: push sums", sizes.max_free_solids, kFreeSolidSumBytes),
       BuildGivenEntry("pressure: progress record", 1, kProgressRecordBytes),
-
-      // One entry each for the two sets of working buffers, as base writes them: bytes_each 1, the whole size as the
-      // item count, so the two round once each.
-      BuildGivenEntry("pressure: sum buffers", ComputeSumBytes(run_on, block_count), 1),
-      BuildGivenEntry("pressure: order buffers", ComputeOrderBytes(run_on, face_piece_count), 1),
   };
   for (const MemoryEstimateEntry& entry : later_entries) {
     estimate.push_back(entry);
   }
+
+  // The scalars of the solve loop and the state of the solve pieces' launches, in the estimate only on the GPU.
+  if (run_on == RunOn::kGpu) {
+    estimate.push_back(BuildGivenEntry("pressure: solve scalars", 1, kSolveScalarsBytes));
+    estimate.push_back(BuildGivenEntry("pressure: solve launch state", 1, kSolveLaunchStateBytes));
+  }
+
+  // One entry each for the two sets of working buffers, as base writes them: bytes_each 1, the whole size as the item
+  // count, so the two round once each.
+  estimate.push_back(BuildGivenEntry("pressure: sum buffers", ComputeSumBytes(run_on, block_count), 1));
+  estimate.push_back(BuildGivenEntry("pressure: order buffers", ComputeOrderBytes(run_on, face_piece_count), 1));
   return estimate;
 }
 

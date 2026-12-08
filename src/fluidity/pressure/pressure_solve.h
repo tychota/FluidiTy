@@ -123,12 +123,22 @@ struct SolveResult {
 //   get their offset (ApplyPressureOffset). Every sum is in the order of design step 20. The check counts the motion of
 //   each free solid that the pressure causes (its velocity change dt G P) as a flow out of the cells it pushes, from
 //   the pressure it is given and the pushes of the equations.
+// On the GPU (buffers, equations and arrays on the GPU, a build with GPU code): the same loop with the same sums in the
+//   same order, so every result is the CPU's bits. The numbers of the loop (rz, dq and the step sizes) stay on the GPU,
+//   in a progress record (iteration, finished flag, failure, rz, dq) and a record of scalars in the buffers; every
+//   launch of the loop returns at once when the solve has ended, and the CPU reads the progress record before the first
+//   iteration and every iterations_per_progress_read iterations: at a read it sees a failure, the iteration limit or
+//   the stop rule met, and corrects, checks and restarts as the CPU does. The ladder's pass reads the status of its own
+//   stages, and a pass launched after the solve ended is wasted and its failure dropped, so up to
+//   iterations_per_progress_read - 1 passes run after the end. Free solids work on the GPU: their pushes (CPU memory)
+//   are copied to the GPU once for the call, which allocates there.
 // Cancel: `cancel_requested` may be null. It is read before the first iteration and then after every
 //   settings.iterations_per_progress_read iterations; set, the solve stops with kCancelled.
 // Units: pressure in Pa, velocity in m/s, volume errors in m3/s.
 // Example: the two-cell fixture 1 of the tests solves to 1.75 and 1.375 Pa in one iteration (the ladder solves a
 //   blob of at most 32 cells directly), with velocities +0.5 m/s and -1.5 m/s.
-// Requires: `equations` is the last build on `buffers` and the buffers and the arrays are on the CPU; the arrays of
+// Requires: `equations` is the last build on `buffers` and the buffers, the equations and the arrays are on one
+//   processor, the CPU or the GPU; the arrays of
 //   `outputs` are bound to the equations' grid version and block count and are none of the solve vectors of
 //   `buffers`; velocity_after_pressure is not the equations' velocity_before_pressure; the free solid pushes the
 //   equations view (PressureEquations::free_solid_pushes) are alive and unchanged. The solve overwrites the solve
@@ -139,7 +149,8 @@ struct SolveResult {
 //                            `buffers` does not hold `equations`
 //        kWrongGridVersion   an array of `outputs` is bound to another grid version or block count
 //        kWrongStageOrder    `equations` is not the build `buffers` hold (rebuilt since, or the last build failed)
-//        kRunOnCallFailed    the buffers or an array are not on the CPU
+//        kRunOnCallFailed    the buffers, the equations or an array are not on one processor, or are on the GPU in a
+//                            build without GPU code; on the GPU also a launch, a wait or a copy that failed
 //        kEquationsNotPositive  rz or dq is not above 0, or a blob's direct solve is not positive (the ladder's
 //                            failure); cell_index is the first cell of the blob when the ladder found it, magnitude
 //                            the value
@@ -150,7 +161,8 @@ struct SolveResult {
 //                            1/s and the same limit
 //        kNotFinite          a product, a sum or a velocity that is not finite
 //        kCancelled          cancel_requested was set
-//        kInternalFault, kOutOfMemory  as the ladder's build and pass
+//        kInternalFault      as the ladder's build and pass
+//        kOutOfMemory        as the ladder's build and pass; on the GPU also the copy of the free solids' pushes
 //   The arrays of `outputs` are written during the solve, at each candidate the check reads, and are valid only when
 //   outputs.step_try equals equations.step_try, which the call sets last, after the check accepted. On every failure
 //   outputs.step_try is 0 and the arrays hold no valid value: they are try copies the step discards.

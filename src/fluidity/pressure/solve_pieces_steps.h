@@ -23,7 +23,8 @@
 //   given terms    the part of an input that does not depend on the unknown pressure and velocity: the reference
 //                  pressures, the pressure jumps, the solid volume rates, the added volume rate and the carried
 //                  pressure. GivenTerms::kLeftOut drops them, for a search direction.
-// Owns:    GivenTerms, kPassSolveFacePieces, kPassSolveCells, kPassCheckCells, kPassBlobMeans,
+// Owns:    SolveLaunchState, kSolveLaunchStateBytes, ApplyOutflowToVolumeErrorAt, GivenTerms, kPassSolveFacePieces,
+// kPassSolveCells, kPassCheckCells, kPassBlobMeans,
 //          ComputeSolveFacePieceFailureKey, ComputeSolveCellFailureKey, ComputeCheckCellFailureKey,
 //          ComputeBlobMeanFailureKey, PieceValue, ComputePressureAtEnd, ComputeFaceInertiaOfConnection,
 //          ComputePushOfConnection, ComputeVelocityChangeOfConnection, ComputeOpenFlowOfConnection,
@@ -64,6 +65,21 @@
 #include "fluidity/pressure/pressure_status_record.h"
 
 namespace fluidity::pressure {
+
+// What the launches of one piece keep in one record between launches (on the GPU, in the buffers): the status record
+// (the smallest failure key offered; its count is not used), the failure that the launch with write_key set writes,
+// the flag of the stop rule and the lowest cell place of the worst rate. The failure starts as kInternalFault, so a key
+// that no thread holds, which no input gives, reports a fault. 56 bytes.
+struct SolveLaunchState {
+  PressureStatusRecord status;
+  PressureFailure failure;
+  std::uint32_t is_any_above_limit = 0;  // 1 once a cell is above its limit.
+  std::uint32_t worst_cell_place = 0xFFFFFFFFU;  // The lowest cell place among the cells that hold the largest rate.
+};
+
+// Bytes. The 16-byte status record, the 32-byte failure and two 4-byte words. Checked below.
+inline constexpr std::uint64_t kSolveLaunchStateBytes = 56;
+static_assert(sizeof(SolveLaunchState) == kSolveLaunchStateBytes, "the header states the state's size");
 
 // Which part of the input a piece counts.
 enum class GivenTerms : std::uint8_t {
@@ -1030,5 +1046,26 @@ WriteOffsetOfBlobAt(PressureBlob* blobs, const double* shifts, std::uint32_t blo
 }
 
 // NOLINTEND(bugprone-easily-swappable-parameters)
+
+// Takes from volume_error[cell place] of the equation `equation_index` the volume rate that the free solids' motion
+// takes out of its cell, outflow_rate[cell place] (m3/s, both by cell place). Offers the failure of a result that is
+// not finite (kNotFinite at the cell, pass kPassSolveCells); the entry is then not written.
+FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyOutflowToVolumeErrorAt(
+    const EquationArrays& arrays,
+    const double* outflow_rate,
+    std::uint32_t equation_index,
+    double* volume_error
+) noexcept {
+  const std::uint32_t cell_place = arrays.cell_equations[equation_index].cell_index.value;
+  const double reduced = volume_error[cell_place] - outflow_rate[cell_place];
+  if (!math::IsFinite(reduced)) {
+    return {
+        .failure_key = ComputeSolveCellFailureKey(cell_place),
+        .failure = ToEquationItemFailure(PressureError::kNotFinite, reduced, cell_place),
+    };
+  }
+  volume_error[cell_place] = reduced;
+  return {};
+}
 
 }  // namespace fluidity::pressure

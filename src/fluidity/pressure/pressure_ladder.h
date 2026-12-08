@@ -220,15 +220,16 @@ std::expected<void, PressureFailure> ApplyPressureLadder(
     PressureBuffers& buffers
 );
 
-// The form of ApplyPressureLadder that the pressure solve calls: the same pass on plain CPU arrays of one double per
-// cell place, which the solve keeps in the buffers as solve vectors and cannot bind to a grid as CellValues.
+// The form of ApplyPressureLadder that the pressure solve calls: the same pass on plain arrays of one double per cell
+// place, which the solve keeps in the buffers as solve vectors and cannot bind to a grid as CellValues.
 //
 // Method, order, units, scratch and outputs: as ApplyPressureLadder. `volume_error` (m3/s) and `pressure_change` (Pa)
 // may be one array; the places of `pressure_change` with no equation get 0.
 // Requires: as ApplyPressureLadder, with the arrays holding one double for every cell place of the equations' grid;
 //   neither array is one of the scratch arrays that ApplyPressureLadder lists (the solve vectors are not).
 // Fails: as ApplyPressureLadder, except that the arrays have no grid version to check, so there is no
-//   kWrongGridVersion; kRunOnCallFailed also when the buffers are on the GPU, since a plain pointer is a CPU address.
+//   kWrongGridVersion. The arrays are on the processor of `buffers`: GPU memory when the buffers are on the GPU (the
+//   solve of the GPU half keeps its vectors there), where the pass runs on the GPU as ApplyPressureLadder does.
 std::expected<void, PressureFailure> ApplyPressureLadderToArrays(
     const PressureEquations& equations,
     const double* volume_error,

@@ -58,8 +58,8 @@ std::uint64_t ComputeBufferByteCount(const std::vector<Buffer<Value>>& buffers) 
 }
 
 // The bytes of every array of `arrays`, one per entry of the memory estimate and in its order, the two viscous arrays
-// only when `has_viscous_ingredient` and the five GPU-only ladder arrays only when `run_on` is the GPU. The sum and
-// order buffers are their held bytes.
+// only when `has_viscous_ingredient` and the five GPU-only ladder arrays and the two GPU-only solve records only when
+// `run_on` is the GPU. The sum and order buffers are their held bytes.
 std::vector<std::uint64_t> BuildArrayBytes(const PressureArrays& arrays, bool has_viscous_ingredient, RunOn run_on) {
   std::vector<std::uint64_t> bytes = {
       ComputeBufferByteCount(arrays.corner_distance_to_liquid),
@@ -121,6 +121,10 @@ std::vector<std::uint64_t> BuildArrayBytes(const PressureArrays& arrays, bool ha
   bytes.push_back(ComputeBufferByteCount(arrays.guided_inverse_masses));
   bytes.push_back(ComputeBufferByteCount(arrays.free_solid_push_sums));
   bytes.push_back(ComputeBufferByteCount(arrays.progress_record));
+  if (run_on == RunOn::kGpu) {
+    bytes.push_back(ComputeBufferByteCount(arrays.solve_scalars));
+    bytes.push_back(ComputeBufferByteCount(arrays.solve_launch_state));
+  }
   bytes.push_back(arrays.sum_buffers.has_value() ? arrays.sum_buffers->byte_count() : 0);
   bytes.push_back(arrays.order_buffers.has_value() ? arrays.order_buffers->byte_count() : 0);
   return bytes;
@@ -231,6 +235,8 @@ void CheckLadderAndSolveCounts(const PressureArrays& arrays) {
       BuildCountCheck("guided inverse masses", arrays.guided_inverse_masses.size(), 3),
       BuildCountCheck("free solid push sums", arrays.free_solid_push_sums.size(), 3),
       BuildCountCheck("progress record", arrays.progress_record.size(), 1),
+      BuildCountCheck("solve scalars", arrays.solve_scalars.size(), 0),
+      BuildCountCheck("solve launch state", arrays.solve_launch_state.size(), 0),
   });
 }
 

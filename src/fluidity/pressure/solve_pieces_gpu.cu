@@ -161,6 +161,17 @@ __global__ void WriteVolumeErrors(const SolveGpuCall call, SolveGpuState* state)
   }
 }
 
+__global__ void ReduceVolumeErrors(const SolveGpuCall call, SolveGpuState* state) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.arrays.equation_count; item += stride.item_step) {
+    ReportOffer(
+        state,
+        call.write_key,
+        ApplyOutflowToVolumeErrorAt(call.arrays, call.values, static_cast<std::uint32_t>(item), call.cell_output)
+    );
+  }
+}
+
 __global__ void WriteOwnWeights(const SolveGpuCall call, SolveGpuState* state) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < call.arrays.equation_count; item += stride.item_step) {
@@ -426,6 +437,18 @@ RunOnCallStatus ApplyVolumeErrorOnGpu(const SolveGpuCall& call, SolveGpuState* s
   );
 }
 
+RunOnCallStatus ApplyOutflowToVolumeErrorOnGpu(const SolveGpuCall& call, SolveGpuState* state) {
+  if (call.arrays.equation_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      ReduceVolumeErrors,
+      ComputeLaunchSize(call.arrays.equation_count),
+      call,
+      state
+  );
+}
+
 RunOnCallStatus ApplyOwnWeightOnGpu(const SolveGpuCall& call, SolveGpuState* state) {
   if (call.arrays.equation_count == 0) {
     return RunOnCallStatus::kDone;
@@ -585,7 +608,7 @@ RunOnCallStatus WriteBlobOffsetsOnGpu(const SolveGpuCall& call, std::uint32_t bl
 }
 
 RunOnCallStatus ReadSolveStackOnGpu(std::uint64_t* largest_bytes) {
-  const std::array<cudaError_t, 26> errors = {
+  const std::array<cudaError_t, 27> errors = {
       ApplyLargerStack(ResetGpuState, largest_bytes),
       ApplyLargerStack(ResetGpuStatus, largest_bytes),
       ApplyLargerStack(FillDoubles, largest_bytes),
@@ -595,6 +618,7 @@ RunOnCallStatus ReadSolveStackOnGpu(std::uint64_t* largest_bytes) {
       ApplyLargerStack(ChangeVelocities, largest_bytes),
       ApplyLargerStack(WriteFlowImbalances, largest_bytes),
       ApplyLargerStack(WriteVolumeErrors, largest_bytes),
+      ApplyLargerStack(ReduceVolumeErrors, largest_bytes),
       ApplyLargerStack(WriteOwnWeights, largest_bytes),
       ApplyLargerStack(WriteStartPressures, largest_bytes),
       ApplyLargerStack(MarkSolvedConnections, largest_bytes),

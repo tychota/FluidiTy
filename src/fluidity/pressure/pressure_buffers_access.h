@@ -48,20 +48,17 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_ladder.h"
 #include "fluidity/pressure/pressure_ladder_steps.h"
+#include "fluidity/pressure/pressure_solve_steps.h"
+#include "fluidity/pressure/solve_pieces_steps.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/viscosity_geometry.h"
 
 namespace fluidity::pressure {
 
-// The progress record has no type yet, so its bytes are stated here, once, for the memory estimate and the builder: the
-// progress record of the solve loop (built with the status record). The push sums of one free solid have their type,
-// FreeSolidPushSum (pressure_equations_steps.h), and their bytes are stated once more for the estimate.
+// The push sums of one free solid have their type, FreeSolidPushSum (pressure_equations_steps.h), and their bytes are
+// stated once more for the estimate.
 inline constexpr std::uint32_t kFreeSolidSumBytes = 48;
-inline constexpr std::uint32_t kProgressRecordBytes = 64;
 static_assert(sizeof(FreeSolidPushSum) == kFreeSolidSumBytes, "the estimate and the type of the push sums agree");
-
-// The progress record of the solve loop. Its type comes with the status record task of the solve.
-using ProgressRecord = std::array<std::byte, kProgressRecordBytes>;
 
 // Copies of the solve vectors: seven buffers of one double per cell place. They are p, the error, z, d, q, the
 // products and volume_error, one buffer each.
@@ -159,7 +156,12 @@ struct PressureArrays {
   Buffer<AirPocketFields> air_pocket_old_fields;
   Buffer<GuidedInverseMass> guided_inverse_masses;  // max_free_solids.
   Buffer<FreeSolidPushSum> free_solid_push_sums;  // max_free_solids.
-  Buffer<ProgressRecord> progress_record;  // One.
+  Buffer<ProgressRecord> progress_record;  // One: the record of the solve loop (pressure/pressure_solve_steps.h).
+  // The scalars of the solve loop and the state of the solve pieces' launches, one record each, in the estimate and in
+  // the buffers only when they are on the GPU; on the CPU these arrays are empty. Every solve and every piece reuses
+  // them, so that nothing allocates in an iteration.
+  Buffer<SolveScalars> solve_scalars;
+  Buffer<SolveLaunchState> solve_launch_state;
 
   // Entry group 7: the working buffers of base, for max_cells / 64 values and max_face_pieces items.
   std::optional<SumBuffers> sum_buffers;

@@ -480,6 +480,15 @@ std::expected<void, PressureFailure> BuildArrays(
   then([&] {
     return walk.TakeBuffer("pressure: progress record", arrays.progress_record);
   });
+  // The scalars of the solve loop and the state of the pieces' launches: in the estimate only on the GPU.
+  if (run_on == RunOn::kGpu) {
+    then([&] {
+      return walk.TakeBuffer("pressure: solve scalars", arrays.solve_scalars);
+    });
+    then([&] {
+      return walk.TakeBuffer("pressure: solve launch state", arrays.solve_launch_state);
+    });
+  }
 
   // Entries 7: the working buffers of base, for one value per cell block and one item per face piece.
   const WorkingBufferLimit sum_limit = {

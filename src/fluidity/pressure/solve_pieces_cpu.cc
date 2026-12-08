@@ -387,11 +387,23 @@ std::expected<void, PressureFailure> ApplyMeansOfSealedBlobs(
 namespace {
 
 // For this file only: the stages of one piece on the GPU: the arguments of the launches (one call) and the state, the
-// status record and the failure, on the GPU.
+// status record and the failure, on the GPU: the buffers' own (`held_state`) when the call has buffers, so that nothing
+// allocates in an iteration, else one of the call's own (`owned_state`).
 struct GpuRun {
   SolveGpuCall call{};
-  Buffer<SolveGpuState> state;
+  Buffer<SolveGpuState> owned_state;
+  Buffer<SolveGpuState>* held_state = nullptr;
 };
+
+// For this file only: the state of `run`, held or owned.
+Buffer<SolveGpuState>& StateOf(GpuRun& run) {
+  return run.held_state != nullptr ? *run.held_state : run.owned_state;
+}
+
+// For this file only: the buffers' state of the solve pieces' launches, or null when the buffers have none.
+Buffer<SolveGpuState>* FindHeldState(PressureArrays& arrays) {
+  return arrays.solve_launch_state.size() >= 1 ? &arrays.solve_launch_state : nullptr;
+}
 
 // For this file only: the arguments every launch reads from the equations.
 SolveGpuCall BuildGpuCall(const PressureEquations& equations) {
@@ -402,14 +414,22 @@ SolveGpuCall BuildGpuCall(const PressureEquations& equations) {
   return call;
 }
 
-// For this file only: the call and a state that starts a piece at no failure.
-std::expected<GpuRun, PressureFailure> BuildGpuRun(const PressureEquations& equations) {
-  std::expected<Buffer<SolveGpuState>, BufferError> built = BuildBuffer<SolveGpuState>(RunOn::kGpu, 1);
-  if (!built.has_value()) {
-    return BuildBufferFailure(built.error(), kSolveGpuStateBytes);
+// For this file only: the call and a state that starts a piece at no failure: the held state when the call has buffers,
+// else a one-entry buffer of its own (a synchronizing allocation, which a solver that calls the pieces in every
+// iteration avoids by calling the forms with buffers).
+std::expected<GpuRun, PressureFailure>
+BuildGpuRun(const PressureEquations& equations, Buffer<SolveGpuState>* held_state = nullptr) {
+  GpuRun run;
+  run.call = BuildGpuCall(equations);
+  run.held_state = held_state;
+  if (held_state == nullptr) {
+    std::expected<Buffer<SolveGpuState>, BufferError> built = BuildBuffer<SolveGpuState>(RunOn::kGpu, 1);
+    if (!built.has_value()) {
+      return BuildBufferFailure(built.error(), kSolveGpuStateBytes);
+    }
+    run.owned_state = std::move(*built);
   }
-  GpuRun run = {.call = BuildGpuCall(equations), .state = std::move(*built)};
-  if (const std::expected<void, PressureFailure> started = CheckLaunch(ResetSolveStateOnGpu(run.state.data()));
+  if (const std::expected<void, PressureFailure> started = CheckLaunch(ResetSolveStateOnGpu(StateOf(run).data()));
       !started.has_value()) {
     return std::unexpected(started.error());
   }
@@ -434,16 +454,16 @@ std::expected<SolveGpuState, PressureFailure> ReadGpuState(const Buffer<SolveGpu
 // twice changes no value that a successful stage keeps.
 template <typename Launch>
 std::expected<void, PressureFailure> ApplyStageOnGpu(GpuRun& run, Launch launch) {
-  if (const std::expected<void, PressureFailure> started = CheckLaunch(ResetSolveStatusOnGpu(run.state.data()));
+  if (const std::expected<void, PressureFailure> started = CheckLaunch(ResetSolveStatusOnGpu(StateOf(run).data()));
       !started.has_value()) {
     return started;
   }
   run.call.write_key = kNoFailureKey;
-  if (const std::expected<void, PressureFailure> offered = CheckLaunch(launch(run.call, run.state.data()));
+  if (const std::expected<void, PressureFailure> offered = CheckLaunch(launch(run.call, StateOf(run).data()));
       !offered.has_value()) {
     return offered;
   }
-  const std::expected<SolveGpuState, PressureFailure> offers = ReadGpuState(run.state);
+  const std::expected<SolveGpuState, PressureFailure> offers = ReadGpuState(StateOf(run));
   if (!offers.has_value()) {
     return std::unexpected(offers.error());
   }
@@ -455,12 +475,12 @@ std::expected<void, PressureFailure> ApplyStageOnGpu(GpuRun& run, Launch launch)
     return BuildFailure(PressureError::kInternalFault);
   }
   run.call.write_key = failure_key;
-  const std::expected<void, PressureFailure> written_launch = CheckLaunch(launch(run.call, run.state.data()));
+  const std::expected<void, PressureFailure> written_launch = CheckLaunch(launch(run.call, StateOf(run).data()));
   run.call.write_key = kNoFailureKey;
   if (!written_launch.has_value()) {
     return written_launch;
   }
-  const std::expected<SolveGpuState, PressureFailure> written = ReadGpuState(run.state);
+  const std::expected<SolveGpuState, PressureFailure> written = ReadGpuState(StateOf(run));
   if (!written.has_value()) {
     return std::unexpected(written.error());
   }
@@ -947,6 +967,7 @@ std::expected<CellRates, PressureFailure> ComputeRatesOfCellsOnGpu(
     const PressureEquations& equations,
     const double* pressure,
     const double* velocity,
+    const double* free_solid_outflow_rate,
     const SolveSettings& settings,
     PressureArrays& arrays,
     const ErrorScratch& scratch
@@ -954,7 +975,7 @@ std::expected<CellRates, PressureFailure> ComputeRatesOfCellsOnGpu(
   const std::size_t cell_place_count = ComputeCellPlaceCount(equations);
   const std::uint32_t block_count = equations.arrays->cell_block_count;
   double* rate = arrays.solve_vectors[kRightSideByEquationVector].data();
-  std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations);
+  std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations, FindHeldState(arrays));
   if (!run.has_value()) {
     return std::unexpected(run.error());
   }
@@ -973,6 +994,14 @@ std::expected<CellRates, PressureFailure> ComputeRatesOfCellsOnGpu(
   if (const std::expected<void, PressureFailure> applied = ApplyStageOnGpu(*run, ApplyVolumeErrorOnGpu);
       !applied.has_value()) {
     return std::unexpected(applied.error());
+  }
+  // The volume the free solids' motion takes out of each cell, when the equations hold a free solid.
+  if (free_solid_outflow_rate != nullptr) {
+    run->call.values = free_solid_outflow_rate;
+    if (const std::expected<void, PressureFailure> reduced = ApplyStageOnGpu(*run, ApplyOutflowToVolumeErrorOnGpu);
+        !reduced.has_value()) {
+      return std::unexpected(reduced.error());
+    }
   }
   // Step 2: the terms of each cell and whether a cell is above its limit.
   run->call.values = scratch.volume_error;
@@ -996,11 +1025,11 @@ std::expected<CellRates, PressureFailure> ComputeRatesOfCellsOnGpu(
   }
   run->call.values = rate;
   if (const std::expected<void, PressureFailure> worst =
-          CheckLaunch(ApplyWorstCellOnGpu(run->call, *largest, run->state.data()));
+          CheckLaunch(ApplyWorstCellOnGpu(run->call, *largest, StateOf(*run).data()));
       !worst.has_value()) {
     return std::unexpected(worst.error());
   }
-  const std::expected<SolveGpuState, PressureFailure> found = ReadGpuState(run->state);
+  const std::expected<SolveGpuState, PressureFailure> found = ReadGpuState(StateOf(*run));
   if (!found.has_value()) {
     return std::unexpected(found.error());
   }
@@ -1049,7 +1078,7 @@ ApplySumsToReport(const PressureEquations& equations, PressureArrays& arrays, Fl
 // its connections (ApplyRightSideSquareAt), summed through the cell blocks and the tree.
 std::expected<double, PressureFailure>
 ComputeNormOfRightSidesOnGpu(const PressureEquations& equations, PressureArrays& arrays) {
-  std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations);
+  std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations, FindHeldState(arrays));
   if (!run.has_value()) {
     return std::unexpected(run.error());
   }
@@ -1132,7 +1161,7 @@ std::expected<void, PressureFailure> ApplyMeansOfSealedBlobsOnGpu(
   if (!arrays.order_buffers.has_value()) {
     return BuildFailure(PressureError::kBadInput);
   }
-  std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations);
+  std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations, FindHeldState(arrays));
   if (!run.has_value()) {
     return std::unexpected(run.error());
   }
@@ -1243,7 +1272,7 @@ std::expected<void, PressureFailure> ApplyPressureOffsetOnGpuArrays(
       !carried_means.has_value()) {
     return carried_means;
   }
-  std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations);
+  std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations, FindHeldState(arrays));
   if (!run.has_value()) {
     return std::unexpected(run.error());
   }
@@ -1326,16 +1355,9 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
   // Steps 1 and 2: the volume error of every cell, from `velocity` and `pressure` only, then the rate of each cell, the
   // worst cell and whether a cell is above its limit.
   // The free solids that the pressure pushes take a volume out of the cells they push, push . (dt G P) for each push
-  // (the A27 sign): the term is computed here from `pressure`, and is not given by the caller. The GPU check has no
-  // such term before the GPU half of the solve (not yet written), so equations with free solids on the GPU are
-  // kRunOnCallFailed.
+  // (the A27 sign): the term is computed here from `pressure`, and is not given by the caller, on either processor.
   const bool has_free_solids = equations.arrays->free_solid_count > 0;
   double* free_solid_outflow_rate = nullptr;
-#if defined(FLUIDITY_HAS_GPU)
-  if (ComputeIsOnGpu(equations) && has_free_solids) {
-    return BuildFailure(PressureError::kRunOnCallFailed);
-  }
-#endif
   if (has_free_solids) {
     free_solid_outflow_rate = arrays.solve_vectors[kFreeSolidOutflowVector].data();
     if (const std::expected<void, PressureFailure> outflow =
@@ -1345,16 +1367,23 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
     }
   }
 #if defined(FLUIDITY_HAS_GPU)
-  const std::expected<CellRates, PressureFailure> rates = ComputeIsOnGpu(equations)
-      ? ComputeRatesOfCellsOnGpu(equations, pressure.data(), velocity.data(), settings, arrays, scratch)
-      : ComputeRatesOfCellsOnCpu(
-            equations,
-            pressure.data(),
-            velocity.data(),
-            free_solid_outflow_rate,
-            settings,
-            scratch
-        );
+  const std::expected<CellRates, PressureFailure> rates = ComputeIsOnGpu(equations) ? ComputeRatesOfCellsOnGpu(
+                                                                                          equations,
+                                                                                          pressure.data(),
+                                                                                          velocity.data(),
+                                                                                          free_solid_outflow_rate,
+                                                                                          settings,
+                                                                                          arrays,
+                                                                                          scratch
+                                                                                      )
+                                                                                    : ComputeRatesOfCellsOnCpu(
+                                                                                          equations,
+                                                                                          pressure.data(),
+                                                                                          velocity.data(),
+                                                                                          free_solid_outflow_rate,
+                                                                                          settings,
+                                                                                          scratch
+                                                                                      );
 #else
   const std::expected<CellRates, PressureFailure> rates =
       ComputeRatesOfCellsOnCpu(equations, pressure.data(), velocity.data(), free_solid_outflow_rate, settings, scratch);

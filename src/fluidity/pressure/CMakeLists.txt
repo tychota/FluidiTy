@@ -45,6 +45,7 @@ fluidity_add_headers(
   pressure_law.h
   pressure_memory_estimate.h
   pressure_solve.h
+  pressure_solve_gpu.h
   pressure_solve_internal.h
   pressure_solve_steps.h
   pressure_status_record.h
@@ -87,13 +88,14 @@ fluidity_add_gpu_sources(
   open_sea_relaxation_gpu.cu
   pressure_equations_gpu.cu
   pressure_ladder_gpu.cu
+  pressure_solve_gpu.cu
   solve_pieces_gpu.cu
   volume_correction_gpu.cu
 )
 # ptxas prints the stack frame and the spills of each GPU function for each architecture, so every compile of the file
 # with CUDA shows the stack the GPU functions keep against the driver's default (air_pockets_gpu.h,
 # carried_pressure_gpu.h, distance_to_surface_gpu.h, liquid_surface_gpu.h, material_boundary_gpu.h,
-# open_sea_relaxation_gpu.h, pressure_equations_gpu.h, pressure_ladder_gpu.h, solve_pieces_gpu.h,
+# open_sea_relaxation_gpu.h, pressure_equations_gpu.h, pressure_ladder_gpu.h, pressure_solve_gpu.h, solve_pieces_gpu.h,
 # volume_correction_gpu.h).
 # Source properties are seen only in the folder that made the target, so the line names the library's folder.
 set_source_files_properties(
@@ -105,6 +107,7 @@ set_source_files_properties(
   open_sea_relaxation_gpu.cu
   pressure_equations_gpu.cu
   pressure_ladder_gpu.cu
+  pressure_solve_gpu.cu
   solve_pieces_gpu.cu
   volume_correction_gpu.cu
   TARGET_DIRECTORY fluidity
@@ -350,6 +353,9 @@ fluidity_add_test(
 )
 fluidity_add_test(
   pressure_solve_test SOURCES pressure_solve.test.cc LABEL cpu LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_solve_no_gpu_test SOURCES pressure_solve.no_gpu.test.cc LABEL no_gpu LINKS fluidity_pressure_test_support
 )
 fluidity_add_test(
   pressure_solve_steps_shared_gpu_compile_test

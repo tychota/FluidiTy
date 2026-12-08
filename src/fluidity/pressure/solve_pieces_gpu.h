@@ -54,9 +54,9 @@
 //
 // Owns:    SolveGpuState, kSolveGpuStateBytes, SolveGpuCall, ResetSolveStateOnGpu, ResetSolveStatusOnGpu,
 //          FillDoublesOnGpu, FillBytesOnGpu, ApplyFaceInertiaOnGpu, ApplyPushOnGpu, ApplyPressureOnGpu,
-//          ApplyFlowImbalanceOnGpu, ApplyVolumeErrorOnGpu, ApplyOwnWeightOnGpu, WriteStartPressureOnGpu,
-//          WriteWasSolvedOnGpu, ApplyErrorTermsOnGpu, WriteBlockPartialsOnGpu, WriteBlockLargestOnGpu,
-//          ApplyWorstCellOnGpu, ApplyRightSideSquaresOnGpu, CheckWeightedValuesOnGpu,
+//          ApplyFlowImbalanceOnGpu, ApplyVolumeErrorOnGpu, ApplyOutflowToVolumeErrorOnGpu, ApplyOwnWeightOnGpu,
+//          WriteStartPressureOnGpu, WriteWasSolvedOnGpu, ApplyErrorTermsOnGpu, WriteBlockPartialsOnGpu,
+//          WriteBlockLargestOnGpu, ApplyWorstCellOnGpu, ApplyRightSideSquaresOnGpu, CheckWeightedValuesOnGpu,
 //          ApplyWeightedBlobTotalsOnGpu, ApplyMeansOfBlobsOnGpu, ApplyMeanRemovalOnGpu, ApplyOffsetsOfBlobsOnGpu,
 //          ApplyOffsetOnGpu, WriteBlobOffsetsOnGpu, kSolveStackBytes, ReadSolveStackOnGpu
 // Uses:    RunOnCallStatus (base/run_on_call.h), EquationArrays (pressure/pressure_equations_steps.h),
@@ -81,20 +81,12 @@
 
 namespace fluidity::pressure {
 
-// What a call keeps on the GPU: the status record (the smallest failure key offered; its count is not used), the
-// failure that the launch with write_key set writes, the flag of the stop rule and the lowest cell place of the worst
-// rate. The failure starts as kInternalFault (ResetSolveStateOnGpu), so a key that no thread holds, which no input
-// gives, reports a fault.
-struct SolveGpuState {
-  PressureStatusRecord status;
-  PressureFailure failure;
-  std::uint32_t is_any_above_limit = 0;  // 1 once a cell is above its limit (ApplyErrorTermsOnGpu).
-  std::uint32_t worst_cell_place = 0xFFFFFFFFU;  // The lowest cell place among the cells that hold the largest rate.
-};
+// What a call keeps on the GPU, in the buffers when the call has them: the record of SolveLaunchState
+// (pressure/solve_pieces_steps.h).
+using SolveGpuState = SolveLaunchState;
 
-// Bytes. The state of a call: the 16-byte status record, the 32-byte failure and two 4-byte words. Checked below.
-inline constexpr std::uint64_t kSolveGpuStateBytes = 56;
-static_assert(sizeof(SolveGpuState) == kSolveGpuStateBytes, "the header states the state's size");
+// Bytes. As kSolveLaunchStateBytes.
+inline constexpr std::uint64_t kSolveGpuStateBytes = kSolveLaunchStateBytes;
 
 // The arguments of every launch, all GPU memory. A launch reads the members it names; the CPU half fills each one
 // before the stage that uses it. `write_key` is kNoFailureKey for the launch that offers keys, and the smallest key
@@ -154,6 +146,11 @@ RunOnCallStatus ApplyFlowImbalanceOnGpu(const SolveGpuCall& call, SolveGpuState*
 // One thread for each equation writes call.cell_output[cell place] = the volume error (ApplyVolumeErrorAt) of
 // call.pressure and call.velocity with call.given_terms.
 RunOnCallStatus ApplyVolumeErrorOnGpu(const SolveGpuCall& call, SolveGpuState* state);
+
+// One thread for each equation takes call.values[cell place] (the volume rate that free solids take out of the cell,
+// m3/s) from call.cell_output[cell place], a volume error (ApplyOutflowToVolumeErrorAt); the failure is pass
+// kPassSolveCells.
+RunOnCallStatus ApplyOutflowToVolumeErrorOnGpu(const SolveGpuCall& call, SolveGpuState* state);
 
 // One thread for each equation writes call.cell_output[cell place] = the own weight (ApplyOwnWeightAt) with
 // call.connection_scale.

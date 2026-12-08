@@ -500,9 +500,8 @@ PieceFields ComputePiecesOnSide(Side& side, const Case& scene_case) {
   });
 
   // The stop rule: a limit no cell is above gives the report, the default limit gives the failure of the worst cell.
-  // Equations with free solids are checked on the CPU only until the GPU half of the solve: the GPU gives
-  // kRunOnCallFailed (CheckWithFreeSolidsOnTheGpu_IsRunOnCallFailed), so there is nothing to compare.
-  if (side.equations.arrays->free_solid_count == 0) {
+  // The equations that hold a free solid count its motion on either processor.
+  {
     const SolveSettings loose = {.max_iterations = 256, .max_volume_error_rate = 1e30};
     const std::expected<FlowImbalanceReport, PressureFailure> report =
         CheckFlowImbalance(side.equations, pressure, velocity, loose, *side.buffers);
@@ -753,9 +752,10 @@ TEST(SolvePieces, ArrayOnTheCpuBesideEquationsOnTheGpu_IsRunOnCallFailed) {
   EXPECT_EQ(mixed.error().error, PressureError::kRunOnCallFailed);
 }
 
-TEST(SolvePieces, CheckWithFreeSolidsOnTheGpu_IsRunOnCallFailed) {
-  // The first case is the mixed-size scene, which holds a free solid. The check counts the solid's motion on the CPU;
-  // on the GPU it has no such term before the GPU half of the solve, so it fails and never reports a wrong error.
+TEST(SolvePieces, CheckWithFreeSolids_OnGpuMatchesCpu) {
+  // The first case is the mixed-size scene, which holds a free solid. The check counts the solid's motion from the
+  // pressure it is given, on either processor: the report is the CPU's to the bit, and a pressure that is not finite in
+  // an equation cell is the CPU's kBadInput before the velocity is read.
   const CaseSet set = BuildCases();
   ASSERT_EQ(set.cases.size(), kCaseCount);
   const Case& scene_case = set.cases.front();
@@ -767,13 +767,39 @@ TEST(SolvePieces, CheckWithFreeSolidsOnTheGpu_IsRunOnCallFailed) {
   const grid::FaceValues<double>& cpu_velocity = cpu_side.MakeFaces(scene_case.patterned_velocity);
   const std::expected<FlowImbalanceReport, PressureFailure> cpu_report =
       CheckFlowImbalance(cpu_side.equations, cpu_pressure, cpu_velocity, loose, *cpu_side.buffers);
-  EXPECT_TRUE(cpu_report.has_value());
+  ASSERT_TRUE(cpu_report.has_value());
   const grid::CellValues<double>& gpu_pressure = gpu_side.MakeCells(scene_case.patterned_pressure);
   const grid::FaceValues<double>& gpu_velocity = gpu_side.MakeFaces(scene_case.patterned_velocity);
   const std::expected<FlowImbalanceReport, PressureFailure> gpu_report =
       CheckFlowImbalance(gpu_side.equations, gpu_pressure, gpu_velocity, loose, *gpu_side.buffers);
-  ASSERT_FALSE(gpu_report.has_value());
-  EXPECT_EQ(gpu_report.error().error, PressureError::kRunOnCallFailed);
+  ASSERT_TRUE(gpu_report.has_value());
+  EXPECT_EQ(
+      std::bit_cast<std::uint64_t>(gpu_report->max_volume_error_rate),
+      std::bit_cast<std::uint64_t>(cpu_report->max_volume_error_rate)
+  );
+  EXPECT_EQ(
+      std::bit_cast<std::uint64_t>(gpu_report->equation_error_norm),
+      std::bit_cast<std::uint64_t>(cpu_report->equation_error_norm)
+  );
+  EXPECT_EQ(
+      std::bit_cast<std::uint64_t>(gpu_report->net_volume_change),
+      std::bit_cast<std::uint64_t>(cpu_report->net_volume_change)
+  );
+  EXPECT_EQ(gpu_report->worst_cell_index.value, cpu_report->worst_cell_index.value);
+  // A pressure that is not finite in the cell of the first equation: kBadInput there, on both.
+  std::vector<double> bad_pressure = scene_case.patterned_pressure;
+  const std::uint32_t first_place = cpu_side.equations.arrays->cell_equations[0].cell_index.value;
+  bad_pressure[first_place] = std::numeric_limits<double>::quiet_NaN();
+  const grid::CellValues<double>& cpu_bad = cpu_side.MakeCells(bad_pressure);
+  const grid::CellValues<double>& gpu_bad = gpu_side.MakeCells(bad_pressure);
+  const std::expected<FlowImbalanceReport, PressureFailure> cpu_failed =
+      CheckFlowImbalance(cpu_side.equations, cpu_bad, cpu_velocity, loose, *cpu_side.buffers);
+  const std::expected<FlowImbalanceReport, PressureFailure> gpu_failed =
+      CheckFlowImbalance(gpu_side.equations, gpu_bad, gpu_velocity, loose, *gpu_side.buffers);
+  ASSERT_FALSE(cpu_failed.has_value());
+  ASSERT_FALSE(gpu_failed.has_value());
+  EXPECT_EQ(gpu_failed.error().error, cpu_failed.error().error);
+  EXPECT_EQ(gpu_failed.error().cell_index.value, cpu_failed.error().cell_index.value);
 }
 
 TEST(SolvePieces, StackOfTheGpuFunctions_IsWrittenToTheNotes) {

@@ -73,12 +73,15 @@ std::expected<double, PressureFailure> ApplyOperatorToDirection(
 //   partials in ascending block, design step 20), then each push adds its response to its cell in the order of the
 //   sorted pushes, as ApplyOperatorToDirection does.
 // Units: pressure in Pa, outflow_rate in m3/s.
-// Requires: `equations` is the last build on `buffers`, on the CPU; `pressure` and `outflow_rate` hold one double for
+//   On the GPU (buffers and arrays on the GPU) the same sums run as launches, the pushes (CPU memory) are copied to the
+//   GPU for the call, and the first failure is the CPU's.
+// Requires: `equations` is the last build on `buffers`, the buffers, the equations and both arrays on one processor,
+//   the CPU or the GPU; `pressure` and `outflow_rate` hold one double for
 //   every cell place and are neither one array nor block_partials of `buffers`; `pressure` is finite in every equation
 //   cell; no blocking-material face and no sealed gas blob; the free solid pushes the equations view are
 //   alive and unchanged. The call overwrites block_partials and the free solid push sums of the build's record.
 // Fails: kWrongStageOrder   `equations` is not the build `buffers` hold
-//        kRunOnCallFailed   the buffers are not on the CPU
+//        kRunOnCallFailed   the buffers are not on one processor that can run, or a launch or copy failed
 //        kBadInput          `buffers` does not hold `equations`; the arrays are one array or block_partials; a
 //                           push out of range or out of order (magnitude the push); a pressure that is not finite
 //        kNotFinite         an outflow rate or a push sum that is not finite (cell_index the cell when a cell's failed)
@@ -90,11 +93,11 @@ std::expected<void, PressureFailure> ApplyFreeSolidOutflowRates(
     PressureBuffers& buffers
 );
 
-// A test seam of SolvePressure, named after its event. After every iteration the solve calls the callback, when one is
-// set, with the number of iterations done so far and the error the iteration keeps (m3/s, one double for every cell
-// place, the equation cells only). The callback may change that error, as a solver whose kept error drifts from
-// b - A p would: the solve then tests the changed error. No cost when none is set: one test of a null pointer for each
-// iteration.
+// A test seam of SolvePressure, named after its event. It is for the CPU solve only: the GPU solve keeps the error on
+// the GPU and never calls it. After every iteration the solve calls the callback, when one is set, with the number of
+// iterations done so far and the error the iteration keeps (m3/s, one double for every cell place, the equation cells
+// only). The callback may change that error, as a solver whose kept error drifts from b - A p would: the solve then
+// tests the changed error. No cost when none is set: one test of a null pointer for each iteration.
 using OnIterationDone = void (*)(void* context, int iteration_count, double* kept_error);
 
 // Sets the callback of the next solves, with the `context` it gets, or clears it when `callback` is null. For tests

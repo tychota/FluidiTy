@@ -331,8 +331,8 @@ TEST(BuildPressureMemoryEstimate, OnGpuEntries_CountedWithoutAGpu) {
   // The estimate reads constants only, so it holds the GPU's working buffers on a machine with no GPU.
   const std::vector<MemoryEstimateEntry> on_gpu = BuildPressureMemoryEstimate(BuildTenBlockSizes(false), RunOn::kGpu);
   const std::vector<MemoryEstimateEntry> on_cpu = BuildPressureMemoryEstimate(BuildTenBlockSizes(false), RunOn::kCpu);
-  // The GPU half of the ladder has five entries that a CPU run does not.
-  ASSERT_EQ(on_gpu.size(), on_cpu.size() + 5U);
+  // The GPU half of the ladder has five entries and the solve two that a CPU run does not.
+  ASSERT_EQ(on_gpu.size(), on_cpu.size() + 7U);
   EXPECT_GT(FindEntry(on_gpu, "pressure: sum buffers").given_count, 0U);
   EXPECT_EQ(FindEntry(on_cpu, "pressure: sum buffers").given_count, 0U);
   EXPECT_NE(
@@ -366,6 +366,10 @@ TEST(BuildPressureMemoryEstimate, LadderGpuEntries_AreInTheGpuEstimateOnly) {
   CheckEntryIsOnlyOnGpu(on_gpu, on_cpu, "pressure: ladder scan");
   CheckEntryIsOnlyOnGpu(on_gpu, on_cpu, "pressure: ladder rung table");
   CheckEntryIsOnlyOnGpu(on_gpu, on_cpu, "pressure: ladder launch state");
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: solve scalars"), 64U);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: solve launch state"), 56U);
+  CheckEntryIsOnlyOnGpu(on_gpu, on_cpu, "pressure: solve scalars");
+  CheckEntryIsOnlyOnGpu(on_gpu, on_cpu, "pressure: solve launch state");
 }
 
 TEST(BuildPressureMemoryEstimate, LaterLimits_CountTheOnePieceEntriesOnly) {
