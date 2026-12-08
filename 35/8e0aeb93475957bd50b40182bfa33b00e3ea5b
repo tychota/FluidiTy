@@ -1,0 +1,27 @@
+src/fluidity/pressure/testing/drop_scenes.h
+  s_692660330c23af::t_d363cd7f8bf557 63-66
+src/fluidity/pressure/testing/pressure_scenes.h
+  s_692660330c23af::t_c78039c8755539 139
+tests/pressure/distance_to_surface_on_gpu.test.cc
+  s_692660330c23af::t_0b09c08162d92b 171-172
+tests/pressure/distance_to_surface_sets.test.cc
+  s_692660330c23af::t_0816b018039b6a 209-211,218-221,260,390
+tests/pressure/pressure_scenes_one_piece.test.cc
+  s_692660330c23af::t_938ad70870220d 822-823
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "358e0aeb93475957bd50b40182bfa33b00e3ea5b",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
