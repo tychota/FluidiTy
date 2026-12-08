@@ -409,6 +409,18 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  pressure_scenes_blobs_functional_test
+  SOURCES
+  pressure_scenes_blobs.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+fluidity_add_test(
   pressure_scenes_one_piece_functional_test
   SOURCES
   pressure_scenes_one_piece.test.cc
