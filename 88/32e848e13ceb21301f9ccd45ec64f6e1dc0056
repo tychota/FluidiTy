@@ -1,0 +1,39 @@
+src/fluidity/pressure/testing/distance_to_surface_scenes.cc
+  s_692660330c23af::t_40b0fce06b4177 292-293
+src/fluidity/pressure/testing/distance_to_surface_scenes.h
+  s_692660330c23af::t_2718efa7d697c4 102-104
+src/fluidity/pressure/testing/gpu_equation_mirror.cc
+  s_692660330c23af::t_e2f622e9f28466 52-59,114-122
+src/fluidity/pressure/testing/gpu_equation_mirror.h
+  s_692660330c23af::t_de2b41c7b1137e 9-17,71-72,86-91
+src/fluidity/pressure/testing/pressure_scenes.cc
+  s_692660330c23af::t_e73b57b7d8827d 486-487,489
+src/fluidity/pressure/testing/pressure_scenes.h
+  s_692660330c23af::t_7d60a7cbe67335 171-172,180-182,191-192
+src/fluidity/pressure/testing/scene_runs.cc
+  s_692660330c23af::t_e1ef163a01a8ef 24,26,101-131,314-323
+src/fluidity/pressure/testing/scene_runs.h
+  s_692660330c23af::t_c151c59a1f64ff 5,58,60-61,73-74,110-111
+tests/pressure/distance_to_surface_on_gpu.test.cc
+  s_692660330c23af::t_1b15bb325a3145 258-262,282,284-288,295-298
+tests/pressure/pressure_scenes_on_gpu.test.cc
+  s_692660330c23af::t_22a2f2e3570960 5-20,27-34,162-163,170-173,176-177,179,181,183-185,192-224
+tests/pressure/pressure_scenes_repeat.test.cc
+  s_692660330c23af::t_9a6536e98418c3 1,7-13
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "8832e848e13ceb21301f9ccd45ec64f6e1dc0056",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
