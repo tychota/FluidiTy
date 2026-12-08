@@ -99,6 +99,9 @@ struct DistanceCase {
   std::vector<DropShape> drops;
   // The jitter of the particles' places (BuildCellEighthParticles); amplitude 0 is the lattice of 2 x 2 x 2 per cell.
   EighthJitter particle_jitter = {};
+  // When given, the particles at or above its height go to material 1 (with its density) and the others stay material
+  // 0's: z_limit still decides which cells hold particles.
+  std::optional<MaterialSplit> material_split = std::nullopt;
 };
 
 // The cases of the tests: a box with every liquid counted and with one material, a box with no counted material, two

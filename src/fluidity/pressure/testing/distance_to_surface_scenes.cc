@@ -289,7 +289,8 @@ BuildDistanceScene(RunOn run_on, const DistanceCase& distance_case) {
       materials,
       scene->grid_on_cpu,
       distance_case.drops,
-      distance_case.particle_jitter
+      distance_case.particle_jitter,
+      distance_case.material_split
   );
   if (!eighths.has_value()) {
     return std::unexpected(ToPressureFailure(eighths.error()));

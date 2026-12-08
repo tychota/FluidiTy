@@ -49,6 +49,14 @@ BuildGpuEquationMirror(grid::TestGrid gpu_grid, const EquationInputs& cpu_inputs
   mirror->block_count = staggered_grid.counts().cell_blocks;
   const std::size_t cell_places = std::size_t{mirror->block_count} * kCellPlacesPerBlock;
   const std::size_t face_places = std::size_t{mirror->block_count} * kFacePlacesPerBlock;
+  // The inputs that the mirror does not copy are the ones of sealed gas and blocking material faces (see the header);
+  // the build rejects them (kBadInput), so a scene that gives them cannot be mirrored.
+  const bool has_uncopied_inputs = !cpu_inputs.blocking_material_faces.empty() || !cpu_inputs.sealed_gas_blobs.empty()
+      || cpu_inputs.sealed_gas_blob_of_cell != nullptr || cpu_inputs.gas_pressure_above_background != nullptr;
+  EXPECT_FALSE(has_uncopied_inputs);
+  if (has_uncopied_inputs) {
+    return nullptr;
+  }
   const std::size_t input_bytes = ComputeRunMemoryPieceBytes(cell_places * sizeof(CellGeometry))
       + ComputeRunMemoryPieceBytes(face_places * sizeof(FacePieceGeometry))
       + ComputeRunMemoryPieceBytes(face_places * sizeof(double))
@@ -103,11 +111,15 @@ BuildGpuEquationMirror(grid::TestGrid gpu_grid, const EquationInputs& cpu_inputs
   const bool has_pockets = cpu_inputs.air_pockets != nullptr;
   if (has_pockets) {
     is_copied = is_copied && CopyToGpu(*cpu_inputs.air_pockets->pocket_of_cell, mirror->pocket_of_cell, cell_places);
-    if (cpu_inputs.gas_pressure_above_atmosphere != nullptr && cpu_inputs.holds_tracked_gas != nullptr) {
-      is_copied = is_copied
-          && CopyToGpu(*cpu_inputs.gas_pressure_above_atmosphere, mirror->gas_pressure_above_atmosphere, cell_places)
-          && CopyToGpu(*cpu_inputs.holds_tracked_gas, mirror->holds_tracked_gas, cell_places);
-    }
+  }
+  // The gas arrays are copied whenever they are given, with or without pockets, so the inputs never point at a GPU
+  // array that nothing filled.
+  if (cpu_inputs.gas_pressure_above_atmosphere != nullptr) {
+    is_copied = is_copied
+        && CopyToGpu(*cpu_inputs.gas_pressure_above_atmosphere, mirror->gas_pressure_above_atmosphere, cell_places);
+  }
+  if (cpu_inputs.holds_tracked_gas != nullptr) {
+    is_copied = is_copied && CopyToGpu(*cpu_inputs.holds_tracked_gas, mirror->holds_tracked_gas, cell_places);
   }
   EXPECT_TRUE(is_copied);
   if (!is_copied) {

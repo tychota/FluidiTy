@@ -2,8 +2,7 @@
 // BuildPressureEquations and solved on the CPU, for the tests that run every scene twice or on the GPU.
 //
 // Purpose: give the repeat test (the CPU twice) and the GPU test (the GPU against the CPU) one list of the scenes of
-// the
-//   tests of the pressure chain, so a scene added to the list is repeated and run on the GPU with no other change.
+//   the tests of the pressure chain, so a scene added to the list is repeated and run on the GPU with no change.
 //
 // Idea: a run is one scene of the CPU scene tests: the hydrostatic columns, the driven solid, the static drops (from a
 //   formula and from particles), the sealed box and the two blobs, the gas box, the layers of two liquids at rest, the
@@ -56,11 +55,10 @@
 namespace fluidity::pressure {
 
 inline constexpr double kUnwrittenPressure = 7.0e7;  // Pa, in every cell place of the solve's pressure array before it.
-inline constexpr double kUnwrittenVelocity =
-    3.0e7;  // m/s, in every face place of the solve's velocity array before it.
+inline constexpr double kUnwrittenVelocity = 3.0e7;  // m/s, in every face place of the velocity array before it.
 
-// One scene of the list: its name, how to build it on the CPU, how to build its grid on any processor, and whether it
-// is a known-open case.
+// One scene of the list: its name (a scene whose physics is known open, docs/known-open-physics.md, says so in its
+// name), how to build it on the CPU, and how to build its grid on any processor.
 struct SceneRunSpec {
   std::string name;
   std::function<std::unique_ptr<EquationScene>()> build_scene;  // Null when a builder or a stage failed.
@@ -70,13 +68,10 @@ struct SceneRunSpec {
   // Pa above the atmosphere: the committed gas pressure of every cell that holds air (BuildGasArrays). Empty: the scene
   // has no tracked gas.
   std::optional<double> gas_pressure;
-  // True for a scene whose physics is known open (docs/known-open-physics.md): the list runs it, a test of physics
-  // does not assert on it.
-  bool is_known_open = false;
 };
 
-// Lists every scene of the CPU scene tests of Tasks 48 to 51, in a fixed order, each name distinct. The first
-// size-level scene of each kind comes first.
+// Lists the 28 scenes of the CPU scene tests of Tasks 48 to 51, the two of Task 50 whose liquid cells have the content
+// gas included, in a fixed order, each name distinct. The first size-level scene of each kind comes first.
 std::vector<SceneRunSpec> BuildSceneRunSpecs();
 
 // A scene with the stages before the equations done. Not copyable or movable: `pockets` and `inputs` point into it.
@@ -112,7 +107,8 @@ struct SolvedFields {
 };
 
 // Runs BuildPressureEquations and SolvePressure with the default settings on the CPU for `run`, into arrays that start
-// at 7e7, and reads what they wrote. The equations live in the buffers of run.scene until the next call on them.
+// at kUnwrittenPressure and kUnwrittenVelocity, and reads what they wrote. The equations live in the buffers of
+// run.scene until the next call on them.
 SolvedFields SolveSceneRunOnCpu(SceneRun& run);
 
 // The words of the solved fields, to the bit: for a failure the words of the failure, for a success the equation count,

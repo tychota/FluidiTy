@@ -483,10 +483,10 @@ std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthP
     std::span<const particles::MaterialParticlesSettings> materials,
     const grid::StaggeredGrid* grid_on_cpu,
     std::span<const DropShape> drops,
-    const EighthJitter& jitter
+    const EighthJitter& jitter,
+    const std::optional<MaterialSplit>& material_split
 ) {
-  const std::optional<MaterialSplit> no_split;
-  return BuildEighthParticles(run_on, staggered_grid, z_limit, materials, grid_on_cpu, drops, jitter, no_split);
+  return BuildEighthParticles(run_on, staggered_grid, z_limit, materials, grid_on_cpu, drops, jitter, material_split);
 }
 
 std::expected<CellEighthParticles, particles::ParticlesFailure> BuildLayeredCellEighthParticles(

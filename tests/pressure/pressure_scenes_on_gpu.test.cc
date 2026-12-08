@@ -2,31 +2,36 @@
 //
 // Runs BuildPressureEquations and SolvePressure on the GPU for every scene of pressure/testing/scene_runs.h (the whole
 // liquid scenes of Tasks 48 to 51: the hydrostatic columns, the driven solid, the drops, the sealed box and the blobs,
-// the gas box, the layers of two liquids from formulas and from particles, and the oil drops) and compares each run
-// with the CPU's on the same scene: the number of iterations and of restarts, the report, the pressure and the velocity
-// after the pressure at every place, and the offset of every blob, all to the bit. The scenes are built on the CPU up
-// to FindLiquidSurface, FindAirPockets and, for two liquids, FindMaterialBoundaries, then copied to a GPU grid with
-// their air pockets, their gas and their list of material boundaries (pressure/testing/gpu_equation_mirror.h), so the
-// equations and the solve are what runs on the GPU; the stages before them have GPU tests of their own. The GPU runs
-// the same steps as the CPU with contraction off and every sum in the same order, so the two are the same bytes unless
-// a value is NaN. The results of every GPU run go to WriteResultDigest, one line for each scene of the list, so a
-// repeat run shows that the GPU wrote the same bytes twice. A scene that failed to build, or whose solve was not
-// accepted, would match any GPU half that fails at once, so every scene must be accepted on the CPU, with equations to
-// solve.
+// the gas box, the layers of two liquids from formulas and from particles, the same gas box and two-level layers with
+// the content gas in their liquid cells, and the oil drops) and compares each run with the CPU's on the same scene: the
+// number of iterations and of restarts, the report, the pressure and the velocity after the pressure at every place,
+// and the offset of every blob, all to the bit. The scenes are built on the CPU up to FindLiquidSurface, FindAirPockets
+// and, for two liquids, FindMaterialBoundaries, then copied to a GPU grid with their air pockets, their gas and their
+// list of material boundaries (pressure/testing/gpu_equation_mirror.h), so the equations and the solve are what runs on
+// the GPU; the stages before them have GPU tests of their own. The GPU runs the same steps as the CPU with contraction
+// off and every sum in the same order, so the two are the same bytes unless a value is NaN: that is stricter than the
+// tolerance of design 6 for a solve, and it is what pressure_solve_on_gpu asks too. The stages before the equations are
+// tested on the GPU for these scenes by liquid_surface_on_gpu, distance_to_surface_on_gpu (the all-liquids, material 0
+// and material 1 calls in the step's order), material_boundary_on_gpu and air_pockets_on_gpu, which do not run every
+// scene of this list (the particle drops and the two-liquid particle scenes are among the ones they do not);
+// pressure_equations_on_gpu tests the equations. The results of every GPU run go to WriteResultDigest, one line for
+// each scene of the list, so a repeat run shows that the GPU wrote the same bytes twice. A scene that failed to build,
+// or whose solve was not accepted, would match any GPU half that fails at once, so every scene must be accepted on the
+// CPU, with equations to solve.
 //
 // OnGpuRepeatRun_SameFields runs each scene on the GPU twice, once more on the same mirror and once on a mirror built
 // again, and expects the same words.
 //
 // TwoMillionEquations_Converges solves a sealed box of 128 x 128 x 128 cells of 0.1 m, 2,097,152 equations, on the GPU:
 // the plane x = 0 is driven into the box at 0.1 m/s and a sink of the same volume rate leaves through the cells of the
-// plane x = 12.7 m, so the blob is sealed and has nothing left over. The solve must be accepted within the default 256
-// iterations. It prints the iterations and the milliseconds for each iteration to the notes file. Memory: the pressure
-// buffers of the box take 3,647,941,632 bytes on the GPU (BuildPressureMemoryEstimate for 32,768 cell blocks, the
-// one-piece layout of a grid with one size level), the copied inputs 635,000,000 bytes (2,097,152 cells of 48 bytes,
-// 7,864,320 face pieces of 48 bytes, and the arrays of velocity, density, stiffness, carried pressure, added volume
-// rate and pockets), and the two arrays of the solve 126,000,000 bytes: 4.4 GB, and the grid's own tables, so a card of
-// 8 GB is enough. The box is built without CPU buffers (BoxBuffers::kLeaveOut), whose 3.5 GB the CPU's solve of it
-// would need.
+// last layer in x (12.7 m to 12.8 m), so the blob is sealed and has nothing left over. The solve must be accepted
+// within the default 256 iterations. It prints the iterations and the milliseconds for each iteration to the notes
+// file. Memory: the pressure buffers of the box take 3,647,941,632 bytes on the GPU (BuildPressureMemoryEstimate for
+// 32,768 cell blocks, the one-piece layout of a grid with one size level), the copied inputs 635,000,000 bytes
+// (2,097,152 cells of 48 bytes, 7,864,320 face pieces of 48 bytes, and the arrays of velocity, density, stiffness,
+// carried pressure, added volume rate, pockets and the two gas arrays), and the two arrays of the solve 126,000,000
+// bytes: 4.4 GB, and the grid's own tables, so a card of 8 GB is enough. The box is built without CPU buffers
+// (BoxBuffers::kLeaveOut), whose 3.5 GB the CPU's solve of it would need.
 
 #include <gtest/gtest.h>
 
@@ -154,27 +159,67 @@ void CheckSameWords(
   }
 }
 
+// A failure of one scene does not stop the later scenes: the GPU's words of every scene reach the digest, the words of
+// a failure included, before the scene is compared.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(PressureScenes, OnGpu_MatchesCpu) {
   const std::vector<SceneRunSpec> specs = BuildSceneRunSpecs();
   ASSERT_FALSE(specs.empty());
   for (const SceneRunSpec& spec : specs) {
     SceneOnBothProcessors both = BuildSceneOnBothProcessors(spec);
-    ASSERT_NE(both.run, nullptr) << spec.name;
-    ASSERT_NE(both.mirror, nullptr) << spec.name;
+    if (both.run == nullptr || both.mirror == nullptr) {
+      ADD_FAILURE() << spec.name << ": the scene or its mirror was not built";
+      continue;
+    }
     const SolvedFields cpu = SolveSceneRunOnCpu(*both.run);
     const SolvedFields gpu = SolveMirrorOnGpu(*both.mirror);
+    const std::vector<std::uint64_t> gpu_words = ToSolveWords(gpu);
+    WriteResultDigest("A whole liquid scene on the GPU, " + spec.name, std::span<const std::uint64_t>(gpu_words));
     // A scene that is not accepted on the CPU, or without equations, would match a GPU half that fails at once.
-    ASSERT_TRUE(cpu.result.has_value()) << spec.name;
+    EXPECT_TRUE(cpu.result.has_value()) << spec.name;
     EXPECT_GT(cpu.equation_count, std::uint32_t{0}) << spec.name;
-    ASSERT_TRUE(gpu.result.has_value()) << spec.name << ": the GPU gave failure "
+    EXPECT_TRUE(gpu.result.has_value()) << spec.name << ": the GPU gave failure "
                                         << static_cast<int>(gpu.failure.value_or(PressureFailure{}).error);
+    if (!cpu.result.has_value() || !gpu.result.has_value()) {
+      continue;
+    }
     EXPECT_EQ(gpu.result->iteration_count, cpu.result->iteration_count) << spec.name;
     EXPECT_EQ(gpu.result->restart_count, cpu.result->restart_count) << spec.name;
-    const std::vector<std::uint64_t> gpu_words = ToSolveWords(gpu);
     CheckSameWords(spec.name, ToSolveWords(cpu), gpu_words);
-    WriteResultDigest("A whole liquid scene on the GPU, " + spec.name, std::span<const std::uint64_t>(gpu_words));
   }
+}
+
+// The gas box of committed gas pressure 150 Pa, with no list of air pockets in the inputs: the mirror must copy the
+// gas arrays whenever they are given, so the GPU solve reads the gas pressure and gives the CPU's words. A mirror that
+// copied them only with pockets would leave the arrays unfilled and the GPU's pressure would differ.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(PressureScenes, OnGpuGasWithoutAirPockets_MatchesCpu) {
+  const std::vector<SceneRunSpec> specs = BuildSceneRunSpecs();
+  const std::string gas_box_name = "gas box, committed gas pressure 150 Pa";
+  const auto found = std::ranges::find_if(specs, [&gas_box_name](const SceneRunSpec& spec) {
+    return spec.name == gas_box_name;
+  });
+  ASSERT_NE(found, specs.end());
+  const std::unique_ptr<SceneRun> run = BuildSceneRun(*found);
+  ASSERT_NE(run, nullptr);
+  run->inputs.air_pockets = nullptr;
+  ASSERT_NE(run->inputs.gas_pressure_above_atmosphere, nullptr);
+  ASSERT_NE(run->inputs.holds_tracked_gas, nullptr);
+  std::expected<grid::TestGrid, grid::GridFailure> gpu_grid = found->build_grid(RunOn::kGpu);
+  ASSERT_TRUE(gpu_grid.has_value());
+  const std::unique_ptr<GpuEquationMirror> mirror = BuildGpuEquationMirror(std::move(*gpu_grid), run->inputs);
+  ASSERT_NE(mirror, nullptr);
+  EXPECT_EQ(mirror->inputs.air_pockets, nullptr);
+  EXPECT_EQ(mirror->inputs.gas_pressure_above_atmosphere, &mirror->gas_pressure_above_atmosphere);
+  EXPECT_EQ(mirror->inputs.holds_tracked_gas, &mirror->holds_tracked_gas);
+  const SolvedFields cpu = SolveSceneRunOnCpu(*run);
+  const SolvedFields gpu = SolveMirrorOnGpu(*mirror);
+  ASSERT_TRUE(cpu.result.has_value());
+  ASSERT_TRUE(gpu.result.has_value()) << static_cast<int>(gpu.failure.value_or(PressureFailure{}).error);
+  EXPECT_GT(cpu.equation_count, std::uint32_t{0});
+  const std::vector<std::uint64_t> gpu_words = ToSolveWords(gpu);
+  CheckSameWords(gas_box_name + ", no air pockets", ToSolveWords(cpu), gpu_words);
+  WriteResultDigest("The gas box without air pockets on the GPU", std::span<const std::uint64_t>(gpu_words));
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.

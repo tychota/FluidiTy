@@ -6,9 +6,15 @@
 //
 // Idea: a scene is built on the CPU (the hydrostatic column, the mixed-size scene, the box scenes). Its twin on the GPU
 //   is the same grid built with the GPU as processor and every input array copied to a GPU array, so the build of the
-//   equations on the GPU reads the same numbers. The scene must have no air pocket, no tracked gas and no material
-//   boundary: their copies are the business of the test of the equations' build. The free solids and their pushes stay
-//   CPU memory, as the build reads them there.
+//   equations on the GPU reads the same numbers. It copies the geometry, the velocity before pressure, the density, the
+//   stiffness, the carried pressure, the added volume rate, the array of the air pockets of each cell (the list of
+//   pockets stays CPU memory, as the build reads it there), the two gas arrays whenever they are given, with or
+//   without pockets, and the list of material boundaries. It does not copy, and a later task (the sealed gas of
+//   Tasks 59 and 60, the blocking material faces, the free solids in motion) must extend it for them: the blocking
+//   material faces, the sealed gas blobs and their array of the blob of each cell, the gas pressure above the
+//   background, and the free solid motion before pressure. The first four must be empty or null (the mirror records a
+//   failure otherwise, as the build would give kBadInput); the free solids, their pushes and their motion pass
+//   through from the CPU inputs as CPU arrays, as the build reads them there.
 //   Example: BuildGpuEquationMirror(BuildGpuBoxGrid(...), scene.inputs()) gives a mirror whose inputs build the same
 //   equations on the GPU as scene.inputs() builds on the CPU.
 //
@@ -62,7 +68,8 @@ struct GpuEquationMirror {
   grid::CellValues<double> bulk_stiffness;
   grid::CellValues<double> carried_pressure;
   grid::CellValues<double> added_volume_rate;
-  grid::CellValues<std::uint32_t> pocket_of_cell;  // Copies of the scene's air pocket arrays; empty without pockets.
+  grid::CellValues<std::uint32_t> pocket_of_cell;  // Copy of the scene's pocket array; unfilled without pockets.
+  // Copies of the scene's gas arrays; unfilled when the scene gives none (the inputs then stay null).
   grid::CellValues<double> gas_pressure_above_atmosphere;
   grid::CellValues<std::uint8_t> holds_tracked_gas;
   std::vector<AirPocket> pockets;  // CPU memory: the build reads the list of pockets on the CPU.
@@ -76,11 +83,12 @@ struct GpuEquationMirror {
 };
 
 // Copies the inputs `cpu_inputs` of a scene on the CPU to a mirror over `gpu_grid`, which the same grid builder made
-// with the GPU as processor: the geometry, the arrays of the inputs, the air pockets and their gas arrays when
-// `cpu_inputs.air_pockets` is not null, and the list of material boundaries when it is not empty. Null when a copy
-// failed (a gtest failure is recorded, as the caller's expectations cannot see the reason). `work_array_count` is the
-// number of arrays of a test (BuildGpuCellValues and BuildGpuFaceValues) that the mirror has room for, each as big as
-// one array of a value for each face place; a scene too big for kGpuMirrorWorkArrayCount of them asks for fewer.
+// with the GPU as processor: the geometry, the arrays of the inputs, the air pockets when
+// `cpu_inputs.air_pockets` is not null, the gas arrays when they are given, and the list of material boundaries when it
+// is not empty. Null when a copy failed (a gtest failure is recorded, as the caller's expectations cannot see the
+// reason). `work_array_count` is the number of arrays of a test (BuildGpuCellValues and BuildGpuFaceValues) that the
+// mirror has room for, each as big as one array of a value for each face place; a scene too big for
+// kGpuMirrorWorkArrayCount of them asks for fewer.
 std::unique_ptr<GpuEquationMirror> BuildGpuEquationMirror(
     grid::TestGrid gpu_grid,
     const EquationInputs& cpu_inputs,

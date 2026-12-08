@@ -1,14 +1,16 @@
-// The pressure module on every whole liquid scene of Tasks 48 to 51, run twice, on the CPU: FindLiquidSurface, then
+// The pressure module on the 28 whole liquid scenes of Tasks 48 to 51, run twice, on the CPU: FindLiquidSurface, then
 // FindAirPockets, then BuildPressureEquations, then SolvePressure, with the scenes of pressure/testing/scene_runs.h
 // (the same list that the GPU test runs).
 //
 // The design test is "Repeat run": any case twice gives identical bytes. A run is read two ways. A scene built
 // again from nothing and solved gives the words of the first scene's solve, and the first scene solved a second time
-// into arrays of its own, over the equations the first solve left in its buffers, gives them too. Words are the fields
-// of the values (ToFieldWords, no padding) and the bits of every double, so "identical" is every field and every double
-// to the bit. The geometry that FindLiquidSurface wrote is compared too, so the first stage of the chain is repeated as
-// well as the last. Two scenes of the list are known open (docs/known-open-physics.md): the drop from particles. Their
-// physics is not asserted here, but a repeat of them is.
+// into arrays of its own, with the equations rebuilt in the buffers the first solve used, gives them too. Words are the
+// fields of the values (ToFieldWords, no padding) and the bits of every double, so "identical" is every field and every
+// double to the bit. The geometry that FindLiquidSurface wrote is compared too, so the first stage of the chain is
+// repeated as well as the last. The list is of single solves: the 100-step runs of Task 51 move the boundary and
+// rebuild the fields in the test between solves, and call the same library functions as the first step, so the first
+// step of each is the case repeated here. Two scenes of the list are known open (docs/known-open-physics.md): the drop
+// from particles. Their physics is not asserted here, but a repeat of them is.
 
 #include <gtest/gtest.h>
 

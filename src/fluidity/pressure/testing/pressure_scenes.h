@@ -168,7 +168,8 @@ struct MaterialSplit {
 //   adding. With a `jitter` above 0 each coordinate of each particle is moved as EighthJitter says (the draws go in the
 //   order of the cells, then e, then x, y, z). On the GPU the particles are built as the GPU tests of the particles
 //   build them, and `staggered_grid` is a GPU grid while `grid_on_cpu` is the same grid built on the CPU, which gives
-//   the cells; a null `grid_on_cpu` means `staggered_grid`, which must then be on the CPU.
+//   the cells; a null `grid_on_cpu` means `staggered_grid`, which must then be on the CPU. With a `material_split`
+//   the particles at or above its height go to material 1, as BuildLayeredCellEighthParticles says.
 // Units: m, world, for z_limit.
 // Example: the box grid of 4 x 4 x 4 cells of 0.5 m and z_limit 1.0 m hold the cells with centre z 0.25 and 0.75 m:
 //   2 layers of 16 cells, so 32 cells and 256 particles.
@@ -176,7 +177,9 @@ struct MaterialSplit {
 //   (springy deformation, permanent volume change, plate side).
 // Fails: kRunOnCallFailed  `run_on` is RunOn::kGpu and no GPU can run
 //        kBadInput         `materials` is empty, material 0 does not fit the Requires, `staggered_grid` is a GPU
-//                          grid and `grid_on_cpu` is null, or the jitter amplitude is not in [0, 0.25]
+//                          grid and `grid_on_cpu` is null, the jitter amplitude is not in [0, 0.25], or a
+//                          `material_split` is given and material 1 does not fit the Requires or its density is not
+//                          above 0
 //        (others)          the failure of BuildTestParticles, BuildTry, AddParticles or GroupParticlesByBlock
 std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthParticles(
     RunOn run_on,
@@ -185,7 +188,8 @@ std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthP
     std::span<const particles::MaterialParticlesSettings> materials,
     const grid::StaggeredGrid* grid_on_cpu = nullptr,
     std::span<const DropShape> drops = {},
-    const EighthJitter& jitter = {}
+    const EighthJitter& jitter = EighthJitter(),
+    const std::optional<MaterialSplit>& material_split = std::nullopt
 );
 
 // Builds 8 particles in every active cell of the CPU grid `staggered_grid` whose centre is below `z_limit`, as

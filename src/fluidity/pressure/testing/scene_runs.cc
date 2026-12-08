@@ -21,7 +21,9 @@
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/pressure/air_pockets.h"
+#include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
@@ -78,7 +80,6 @@ SceneRunSpec BuildColumnSpec(const std::string& name, ColumnLayout layout, doubl
       .build_grid = layout == ColumnLayout::kUniform ? BuildBoxGridBuilder(kColumnCellWidth, {.x = 4, .y = 4, .z = 6})
                                                      : BuildTwoSizeLevelColumnGridBuilder(),
       .gas_pressure = std::nullopt,
-      .is_known_open = false,
   };
 }
 
@@ -97,7 +98,37 @@ SceneRunSpec BuildStepsBoxSpec(const std::string& name, const BoundaryPlace& pla
           },
       .build_grid = BuildLayeredBoxGrid,
       .gas_pressure = std::nullopt,
-      .is_known_open = false,
+  };
+}
+
+// The spec of a scene that `build_scene` makes with the content of every liquid cell changed to gas in the snapshot
+// (Task 50: gas content is solved as liquid content, so the equations are the same as for the unchanged scene).
+SceneRunSpec BuildGasContentSpec(
+    const std::string& name,
+    std::unique_ptr<EquationScene> (*build_liquid_scene)(),
+    const GridBuilder& build_grid
+) {
+  return {
+      .name = name,
+      .build_scene =
+          [build_liquid_scene] {
+            std::unique_ptr<EquationScene> scene = build_liquid_scene();
+            if (scene == nullptr) {
+              return std::unique_ptr<EquationScene>();
+            }
+            PressureArrays& arrays = ToPressureArrays(*scene->held.buffers);
+            const std::size_t cell_place_count =
+                std::size_t{scene->test_grid.grid.counts().cell_blocks} * grid::kCellPlacesPerBlock;
+            for (std::size_t place = 0; place < cell_place_count; ++place) {
+              CellGeometry& cell = arrays.cell_geometry.data()[place];
+              if (cell.content == CellContent::kLiquid) {
+                cell.content = CellContent::kGas;
+              }
+            }
+            return scene;
+          },
+      .build_grid = build_grid,
+      .gas_pressure = std::nullopt,
   };
 }
 
@@ -133,7 +164,6 @@ std::vector<SceneRunSpec> BuildSceneRunSpecs() {
       .build_scene = BuildDrivenSolidScene,
       .build_grid = BuildBoxGridBuilder(kColumnCellWidth, {.x = 8, .y = 4, .z = 4}),
       .gas_pressure = std::nullopt,
-      .is_known_open = false,
   });
   runs.push_back({
       .name = "static drop, 8 widths radius",
@@ -143,7 +173,6 @@ std::vector<SceneRunSpec> BuildSceneRunSpecs() {
           },
       .build_grid = BuildDropGridBuilder(8),
       .gas_pressure = std::nullopt,
-      .is_known_open = false,
   });
   runs.push_back({
       .name = "static drop, 16 widths radius",
@@ -153,7 +182,6 @@ std::vector<SceneRunSpec> BuildSceneRunSpecs() {
           },
       .build_grid = BuildDropGridBuilder(16),
       .gas_pressure = std::nullopt,
-      .is_known_open = false,
   });
   runs.push_back({
       .name = "two drops one width apart",
@@ -166,7 +194,6 @@ std::vector<SceneRunSpec> BuildSceneRunSpecs() {
           ComputeTwoDropCellCounts({.radius_in_cells = 8, .separation_in_cells = 1})
       ),
       .gas_pressure = std::nullopt,
-      .is_known_open = false,
   });
   runs.push_back({
       .name = "static drop from particles on the lattice, known open",
@@ -176,7 +203,6 @@ std::vector<SceneRunSpec> BuildSceneRunSpecs() {
           },
       .build_grid = BuildDropGridBuilder(8),
       .gas_pressure = std::nullopt,
-      .is_known_open = true,
   });
   runs.push_back({
       .name = "static drop from jittered particles, known open",
@@ -189,14 +215,12 @@ std::vector<SceneRunSpec> BuildSceneRunSpecs() {
           },
       .build_grid = BuildDropGridBuilder(8),
       .gas_pressure = std::nullopt,
-      .is_known_open = true,
   });
   runs.push_back({
       .name = "sealed container moved as one",
       .build_scene = BuildSealedBoxScene,
       .build_grid = BuildBoxGridBuilder(kBlobCellWidth, {.x = 4, .y = 4, .z = 4}),
       .gas_pressure = std::nullopt,
-      .is_known_open = false,
   });
   runs.push_back({
       .name = "two blobs, chamber on high x",
@@ -206,7 +230,6 @@ std::vector<SceneRunSpec> BuildSceneRunSpecs() {
           },
       .build_grid = BuildBoxGridBuilder(kBlobCellWidth, {.x = 8, .y = 4, .z = 4}),
       .gas_pressure = std::nullopt,
-      .is_known_open = false,
   });
   runs.push_back({
       .name = "two blobs, chamber on low x",
@@ -216,7 +239,6 @@ std::vector<SceneRunSpec> BuildSceneRunSpecs() {
           },
       .build_grid = BuildBoxGridBuilder(kBlobCellWidth, {.x = 8, .y = 4, .z = 4}),
       .gas_pressure = std::nullopt,
-      .is_known_open = false,
   });
   for (const double gas_pressure : {100.0, 150.0, 200.0, 225.0}) {
     runs.push_back({
@@ -224,7 +246,6 @@ std::vector<SceneRunSpec> BuildSceneRunSpecs() {
         .build_scene = BuildGasBoxScene,
         .build_grid = BuildBoxGridBuilder(kGasCellWidth, {.x = 4, .y = 4, .z = 6}),
         .gas_pressure = gas_pressure,
-        .is_known_open = false,
     });
   }
   runs.push_back({
@@ -232,14 +253,12 @@ std::vector<SceneRunSpec> BuildSceneRunSpecs() {
       .build_scene = BuildLayeredBoxScene,
       .build_grid = BuildLayeredBoxGrid,
       .gas_pressure = std::nullopt,
-      .is_known_open = false,
   });
   runs.push_back({
       .name = "two liquids at rest, two size levels",
       .build_scene = BuildLayeredTwoSizeLevelScene,
       .build_grid = BuildLayeredTwoSizeLevelGrid,
       .gas_pressure = std::nullopt,
-      .is_known_open = false,
   });
   runs.push_back({
       .name = "two liquids from particles, one size level",
@@ -249,7 +268,6 @@ std::vector<SceneRunSpec> BuildSceneRunSpecs() {
           },
       .build_grid = BuildLayeredBoxGrid,
       .gas_pressure = std::nullopt,
-      .is_known_open = false,
   });
   runs.push_back({
       .name = "two liquids from particles, two size levels",
@@ -259,7 +277,6 @@ std::vector<SceneRunSpec> BuildSceneRunSpecs() {
           },
       .build_grid = BuildLayeredTwoSizeLevelGrid,
       .gas_pressure = std::nullopt,
-      .is_known_open = false,
   });
   runs.push_back(BuildStepsBoxSpec(
       "flat layers, first step",
@@ -284,7 +301,6 @@ std::vector<SceneRunSpec> BuildSceneRunSpecs() {
           },
       .build_grid = BuildDropBoxGrid,
       .gas_pressure = std::nullopt,
-      .is_known_open = false,
   });
   runs.push_back({
       .name = "oil drop in water, jump reversed",
@@ -294,8 +310,17 @@ std::vector<SceneRunSpec> BuildSceneRunSpecs() {
           },
       .build_grid = BuildDropBoxGrid,
       .gas_pressure = std::nullopt,
-      .is_known_open = false,
   });
+  runs.push_back(BuildGasContentSpec(
+      "gas box, cells of content gas",
+      BuildGasBoxScene,
+      BuildBoxGridBuilder(kGasCellWidth, {.x = 4, .y = 4, .z = 6})
+  ));
+  runs.push_back(BuildGasContentSpec(
+      "two liquids at rest, two size levels, cells of content gas",
+      BuildLayeredTwoSizeLevelScene,
+      BuildLayeredTwoSizeLevelGrid
+  ));
   return runs;
 }
 

@@ -255,7 +255,11 @@ ThreeFieldsResult ApplyThreeFieldsToScene(DistanceScene& scene) {
 TEST(ComputeDistanceToSurface, OnGpuSeveralFieldsKept_MatchesCpu) {
   const std::vector<DistanceCase> cases = BuildDistanceCases();
   ASSERT_FALSE(cases.empty());
-  const DistanceCase& distance_case = cases.front();
+  // The box of 8 cells of 0.05 m on each axis with particles in its 4 lower layers (z_limit 0.2 m), the two lower
+  // layers of material 0 and the two upper of material 1 (their particles lie at z 0.1125 m and above), so each of the
+  // three fields has records of its own.
+  DistanceCase distance_case = cases.front();
+  distance_case.material_split = MaterialSplit{.upper_from_height = 0.1, .upper_density = 800.0};
   ASSERT_GT(distance_case.surface_tension_max, 0.0);
   const std::unique_ptr<DistanceScene> cpu_scene = BuildScene(RunOn::kCpu, distance_case);
   const std::unique_ptr<DistanceScene> gpu_scene = BuildScene(RunOn::kGpu, distance_case);
@@ -275,15 +279,23 @@ TEST(ComputeDistanceToSurface, OnGpuSeveralFieldsKept_MatchesCpu) {
   // A scene that wrote no record, or the same records in both fields, would match a shared buffer.
   EXPECT_FALSE(cpu.all_liquids->around_surface_cells.empty());
   EXPECT_FALSE(cpu.first_material->around_surface_cells.empty());
+  EXPECT_FALSE(cpu.second_material->around_surface_cells.empty());
   EXPECT_NE(cpu.all_liquids->around_surface_cells.size(), cpu.first_material->around_surface_cells.size());
+  // The records of material 1 differ from those of material 0 and of all liquids: a mix-up of the per-material buffers
+  // on the GPU would hand one field another's records.
+  EXPECT_NE(ToDistanceArray(*cpu.second_material), ToDistanceArray(*cpu.first_material));
+  EXPECT_NE(ToDistanceArray(*cpu.second_material), ToDistanceArray(*cpu.all_liquids));
+  EXPECT_NE(ToDistanceArray(*cpu.first_material), ToDistanceArray(*cpu.all_liquids));
   // The kept all-liquids field is the one a call alone gives.
   const std::unique_ptr<DistanceScene> alone_scene = BuildScene(RunOn::kGpu, distance_case);
   ASSERT_NE(alone_scene, nullptr);
   const CallResult alone = ApplyToScene(*alone_scene, alone_scene->grid->all_blocks());
   ASSERT_TRUE(alone.fields.has_value());
   CheckSameFields("all liquids, alone", *alone.fields, *gpu.all_liquids);
-  const std::vector<double> distances = ToDistanceArray(*gpu.first_material);
-  WriteResultDigest("ComputeDistanceToSurface on the GPU, material 0 kept", std::span<const double>(distances));
+  const std::vector<double> first_distances = ToDistanceArray(*gpu.first_material);
+  const std::vector<double> second_distances = ToDistanceArray(*gpu.second_material);
+  WriteResultDigest("ComputeDistanceToSurface on the GPU, material 0 kept", std::span<const double>(first_distances));
+  WriteResultDigest("ComputeDistanceToSurface on the GPU, material 1 kept", std::span<const double>(second_distances));
 }
 
 // A range of some blocks: the cells of the range and the curvature records are the CPU's, the corners are those of the
