@@ -66,6 +66,12 @@ constexpr double kPieceVelocity = 0.1875;  // m/s along +x on every interior x p
 constexpr std::uint64_t kFirstTry = 9;  // The step_try of the first geometry of the scene.
 constexpr std::uint64_t kSecondTry = 10;
 constexpr std::uint64_t kThirdTry = 11;
+constexpr double kParticleTopZ = 4.0;  // m, the z limit of the cell-eighth particles: the lower half of the box.
+constexpr double kCorrectionDuration = 1.0;  // s, VolumeCorrectionSettings::correction_duration.
+constexpr double kMaxCorrectionRate = 1e-3;  // 1/s, VolumeCorrectionSettings::max_rate.
+constexpr std::uint32_t kPocketSentinel = 0xDEADBEEFU;  // A pocket index that no reader writes.
+constexpr double kRateSentinel = -7.0;  // 1/s, a rate that no reader writes.
+constexpr double kValueSentinel = -3.0;  // A value of any array that no reader writes.
 constexpr double kHugeRadiusInWidths = 1e308;  // The radius times the cell width overflows to +infinity.
 const SolveSettings kDefaultSettings;
 const AirPocketSettings kPocketSettings;
@@ -102,8 +108,8 @@ PressureError ToError(const std::expected<Value, PressureFailure>& result) {
   return result.has_value() ? PressureError::kNone : result.error().error;
 }
 
-// Adds the report of one reader to `results`.
-void ApplyReaderError(ReaderErrorList& results, std::string_view reader, PressureError error) {
+// Records the result of one reader in `results`.
+void WriteReaderResult(ReaderErrorList& results, std::string_view reader, PressureError error) {
   results.push_back({.reader = reader, .error = error});
 }
 
@@ -112,6 +118,25 @@ void CheckEveryReaderReports(const ReaderErrorList& results, PressureError expec
   for (const ReaderResult& result : results) {
     EXPECT_EQ(result.error, expected) << result.reader << ": " << situation;
   }
+}
+
+// Writes `sentinel` at every one of the first `place_count` places of `values`.
+template <typename Values, typename Value>
+void WriteSentinel(Values& values, std::size_t place_count, Value sentinel) {
+  for (std::size_t place = 0; place < place_count; ++place) {
+    values.data()[place] = sentinel;
+  }
+}
+
+// True when each of the first `place_count` places of `values` still holds `sentinel`.
+template <typename Values, typename Value>
+bool CheckHoldsSentinel(const Values& values, std::size_t place_count, Value sentinel) {
+  for (std::size_t place = 0; place < place_count; ++place) {
+    if (values.data()[place] != sentinel) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Reader arrays of one grid, all held in CPU memory: the outputs and inputs of the readers of the geometry and of the
@@ -331,12 +356,12 @@ ReaderErrorList ReadGeometryWithEveryReader(
       .pocket_of_cell = &arrays.pocket_of_cell.values,
       .pocket_storage = std::span<AirPocket>(arrays.pocket_list),
   };
-  ApplyReaderError(results, "FindAirPockets", ToError(FindAirPockets(pocket_inputs, pocket_outputs, buffers)));
+  WriteReaderResult(results, "FindAirPockets", ToError(FindAirPockets(pocket_inputs, pocket_outputs, buffers)));
 
   const EquationInputs equation_inputs = equation_arrays.inputs(staggered_grid, geometry);
-  ApplyReaderError(results, "BuildPressureEquations", ToError(BuildPressureEquations(equation_inputs, buffers)));
+  WriteReaderResult(results, "BuildPressureEquations", ToError(BuildPressureEquations(equation_inputs, buffers)));
 
-  ApplyReaderError(
+  WriteReaderResult(
       results,
       "ComputeEquationIndexes",
       ToError(ComputeEquationIndexes(geometry, staggered_grid.all_blocks(), arrays.equation_of_cell.values))
@@ -365,10 +390,13 @@ ReaderErrorList ReadGeometryWithEveryReader(
           },
       .surface_tension = 0.0,
   };
-  ApplyReaderError(results, "FindMaterialBoundaries", ToError(FindMaterialBoundaries(boundary_inputs, buffers)));
+  WriteReaderResult(results, "FindMaterialBoundaries", ToError(FindMaterialBoundaries(boundary_inputs, buffers)));
 
-  const VolumeCorrectionSettings correction_settings = {.correction_duration = 1.0, .max_rate = 1e-3};
-  ApplyReaderError(
+  const VolumeCorrectionSettings correction_settings = {
+      .correction_duration = kCorrectionDuration,
+      .max_rate = kMaxCorrectionRate,
+  };
+  WriteReaderResult(
       results,
       "ComputeVolumeCorrectionRate",
       ToError(ComputeVolumeCorrectionRate(
@@ -390,33 +418,33 @@ ReaderErrorList ReadGeometryWithEveryReader(
 ReaderErrorList ReadEquationsWithEveryPiece(const Scene& scene, const PressureEquations& equations, Arrays& arrays) {
   PressureBuffers& buffers = scene.buffers();
   ReaderErrorList results;
-  ApplyReaderError(results, "ComputeFaceInertia", ToError(ComputeFaceInertia(equations, arrays.inertia.values)));
-  ApplyReaderError(
+  WriteReaderResult(results, "ComputeFaceInertia", ToError(ComputeFaceInertia(equations, arrays.inertia.values)));
+  WriteReaderResult(
       results,
       "flow_imbalance ComputePressurePush",
       ToError(ComputePressurePush(equations, arrays.pressure.values, arrays.push.values))
   );
-  ApplyReaderError(
+  WriteReaderResult(
       results,
       "ApplyPressure",
       ToError(ApplyPressure(equations, arrays.pressure.values, arrays.velocity.values))
   );
-  ApplyReaderError(
+  WriteReaderResult(
       results,
       "ComputeFlowImbalance",
       ToError(ComputeFlowImbalance(equations, arrays.velocity.values, arrays.volume_error.values))
   );
-  ApplyReaderError(
+  WriteReaderResult(
       results,
       "CheckFlowImbalance",
       ToError(CheckFlowImbalance(equations, arrays.pressure.values, arrays.velocity.values, kDefaultSettings, buffers))
   );
-  ApplyReaderError(
+  WriteReaderResult(
       results,
       "coupled ComputePressurePush",
       ToError(ComputePressurePush(equations, arrays.pressure.values, GivenTerms::kLeftOut, arrays.push.values))
   );
-  ApplyReaderError(
+  WriteReaderResult(
       results,
       "ComputeVolumeError",
       ToError(ComputeVolumeError(
@@ -427,34 +455,34 @@ ReaderErrorList ReadEquationsWithEveryPiece(const Scene& scene, const PressureEq
           arrays.volume_error.values
       ))
   );
-  ApplyReaderError(
+  WriteReaderResult(
       results,
       "ComputeOwnWeight",
       ToError(ComputeOwnWeight(equations, nullptr, arrays.pressure_change.values))
   );
-  ApplyReaderError(results, "ComputeStartPressure", ToError(ComputeStartPressure(equations, arrays.pressure.values)));
-  ApplyReaderError(
+  WriteReaderResult(results, "ComputeStartPressure", ToError(ComputeStartPressure(equations, arrays.pressure.values)));
+  WriteReaderResult(
       results,
       "ComputeWasSolved",
       ToError(ComputeWasSolved(equations, arrays.face_was_solved.values, arrays.cell_was_solved.values))
   );
-  ApplyReaderError(
+  WriteReaderResult(
       results,
       "ApplyZeroMeanToSealedBlobs",
       ToError(ApplyZeroMeanToSealedBlobs(equations, arrays.pressure_change.values, buffers))
   );
-  ApplyReaderError(
+  WriteReaderResult(
       results,
       "ApplyPressureOffset",
       ToError(ApplyPressureOffset(equations, arrays.pressure.values, buffers))
   );
-  ApplyReaderError(results, "ComputeBlobOfCell", ToError(ComputeBlobOfCell(equations, arrays.blob_of_cell.values)));
-  ApplyReaderError(
+  WriteReaderResult(results, "ComputeBlobOfCell", ToError(ComputeBlobOfCell(equations, arrays.blob_of_cell.values)));
+  WriteReaderResult(
       results,
       "ApplyPressureLadder",
       ToError(ApplyPressureLadder(equations, arrays.volume_error.values, arrays.pressure_change.values, buffers))
   );
-  ApplyReaderError(
+  WriteReaderResult(
       results,
       "SolvePressure",
       ToError(SolvePressure(equations, kDefaultSettings, nullptr, arrays.solved, buffers))
@@ -462,7 +490,7 @@ ReaderErrorList ReadEquationsWithEveryPiece(const Scene& scene, const PressureEq
   // Last: a call of ApplyAddedVolumeRate that fails after its mark check leaves the equations unusable (mark 0), as a
   // failed build does, so the pieces after it would report kWrongStageOrder.
   PressureEquations equations_copy = equations;
-  ApplyReaderError(
+  WriteReaderResult(
       results,
       "ApplyAddedVolumeRate",
       ToError(ApplyAddedVolumeRate(arrays.added_volume_rate.values, equations_copy, buffers))
@@ -476,8 +504,8 @@ ReaderErrorList
 ReadEquationsWithEquationsOnlyPieces(const Scene& scene, const PressureEquations& equations, Arrays& arrays) {
   PressureBuffers& buffers = scene.buffers();
   ReaderErrorList results;
-  ApplyReaderError(results, "BuildPressureLadder", ToError(BuildPressureLadder(equations, nullptr, buffers)));
-  ApplyReaderError(
+  WriteReaderResult(results, "BuildPressureLadder", ToError(BuildPressureLadder(equations, nullptr, buffers)));
+  WriteReaderResult(
       results,
       "ApplyPressureLadderToArrays",
       ToError(ApplyPressureLadderToArrays(
@@ -491,7 +519,7 @@ ReadEquationsWithEquationsOnlyPieces(const Scene& scene, const PressureEquations
 }
 
 // One test fixture of the equations: the scene, the reader arrays of its grid and the first equations of the geometry
-// of try kFirstTry.
+// of try kFirstTry, with the ladder built for them.
 struct Fixture {
   std::unique_ptr<Scene> scene;
   std::unique_ptr<Arrays> arrays;
@@ -515,12 +543,20 @@ std::unique_ptr<Fixture> BuildFixture() {
     return nullptr;
   }
   fixture->first_equations = *equations;
+  // The ladder is built for the first equations, so a later pass over them fails only for the equations' mark.
+  if (!BuildPressureLadder(*equations, nullptr, scene.buffers()).has_value()) {
+    return nullptr;
+  }
   return fixture;
 }
 
 // ---- The geometry mark ----
 
-TEST(ValidityMarksAcrossStages, FailedFindLiquidSurface_LaterReadersAreWrongStageOrder) {
+// A failed call of FindLiquidSurface, then each reader of the geometry with the old snapshot and with a snapshot of
+// try 0. The case of a failed liquid-field ComputeDistanceToSurface follows as
+// FailedLiquidFieldDistance_OldSnapshotIsWrongStageOrder.
+
+TEST(FindLiquidSurface, FailedCall_LaterReadersAreWrongStageOrder) {
   const std::unique_ptr<Fixture> fixture = BuildFixture();
   ASSERT_NE(fixture, nullptr);
   const Scene& scene = *fixture->scene;
@@ -535,11 +571,20 @@ TEST(ValidityMarksAcrossStages, FailedFindLiquidSurface_LaterReadersAreWrongStag
   EXPECT_EQ(failed.error().error, PressureError::kCellSplitBySolid);
   EXPECT_EQ(scene.geometry_mark(), 0U);
 
+  // Nothing is written to the outputs that the readers of the geometry promise to leave alone when a check fails:
+  // FindAirPockets (pocket_of_cell) and ComputeVolumeCorrectionRate (added_volume_rate). ComputeEquationIndexes
+  // leaves equation_of_cell unspecified on failure, and BuildPressureEquations sets the build number to 0 by design,
+  // so neither is held to it.
+  const std::size_t cell_place_count = std::size_t{scene.box_grid().counts().cell_blocks} * grid::kCellPlacesPerBlock;
+  WriteSentinel(arrays.pocket_of_cell.values, cell_place_count, kPocketSentinel);
+  WriteSentinel(arrays.added_volume_rate.values, cell_place_count, kRateSentinel);
   CheckEveryReaderReports(
       ReadGeometryWithEveryReader(scene, old_snapshot, arrays, scene.equation_arrays()),
       PressureError::kWrongStageOrder,
       "the old snapshot after a failed FindLiquidSurface"
   );
+  EXPECT_TRUE(CheckHoldsSentinel(arrays.pocket_of_cell.values, cell_place_count, kPocketSentinel));
+  EXPECT_TRUE(CheckHoldsSentinel(arrays.added_volume_rate.values, cell_place_count, kRateSentinel));
 
   // A snapshot of try 0 is not valid either, whatever the mark.
   GeometrySnapshot snapshot_of_try_zero = old_snapshot;
@@ -558,12 +603,13 @@ TEST(ValidityMarksAcrossStages, FindLiquidSurfaceOfAnotherTry_OldSnapshotIsWrong
   Arrays& arrays = *fixture->arrays;
   const GeometrySnapshot old_snapshot = scene.first_geometry();
 
-  // A control: the current snapshot is accepted by the readers that the box scene feeds fully.
-  const ReaderErrorList control = ReadGeometryWithEveryReader(scene, old_snapshot, arrays, scene.equation_arrays());
-  for (const ReaderResult& result : control) {
-    EXPECT_NE(result.error, PressureError::kWrongStageOrder) << result.reader << ": the current snapshot";
-    EXPECT_NE(result.error, PressureError::kWrongGridVersion) << result.reader << ": the current snapshot";
-  }
+  // A control: every reader of the geometry accepts the current snapshot on the box scene, with no error at all. An
+  // exact result shows a later change in the order of a reader's checks.
+  CheckEveryReaderReports(
+      ReadGeometryWithEveryReader(scene, old_snapshot, arrays, scene.equation_arrays()),
+      PressureError::kNone,
+      "the current snapshot"
+  );
 
   // The same grid, written again with another try: the mark is now kSecondTry.
   const std::expected<GeometrySnapshot, PressureFailure> second = FindLiquidSurfaceThatSucceeds(scene, kSecondTry);
@@ -582,10 +628,11 @@ TEST(ValidityMarksAcrossStages, FindLiquidSurfaceOfAnotherTry_OldSnapshotIsWrong
       PressureError::kWrongStageOrder,
       "a snapshot of try 0 over a valid mark"
   );
-  const ReaderErrorList current = ReadGeometryWithEveryReader(scene, *second, arrays, scene.equation_arrays());
-  for (const ReaderResult& result : current) {
-    EXPECT_NE(result.error, PressureError::kWrongStageOrder) << result.reader << ": the snapshot of the later try";
-  }
+  CheckEveryReaderReports(
+      ReadGeometryWithEveryReader(scene, *second, arrays, scene.equation_arrays()),
+      PressureError::kNone,
+      "the snapshot of the later try"
+  );
 }
 
 TEST(ValidityMarksAcrossStages, FailedLiquidFieldDistance_OldSnapshotIsWrongStageOrder) {
@@ -598,7 +645,7 @@ TEST(ValidityMarksAcrossStages, FailedLiquidFieldDistance_OldSnapshotIsWrongStag
   const std::vector<particles::MaterialParticlesSettings> materials = {
       {.material_id = 1, .ingredient_count = 1, .max_particle_count = particles::kTestMaxParticleCount},
   };
-  auto eighths = BuildCellEighthParticles(RunOn::kCpu, scene.box_grid(), 4.0, materials);
+  auto eighths = BuildCellEighthParticles(RunOn::kCpu, scene.box_grid(), kParticleTopZ, materials);
   ASSERT_TRUE(eighths.has_value());
   const std::array<std::uint8_t, 1> material_is_counted = {1};
   const SurfaceDistanceInputs distance_inputs = {
@@ -627,10 +674,11 @@ TEST(ValidityMarksAcrossStages, FailedLiquidFieldDistance_OldSnapshotIsWrongStag
   // Writing the geometry again gives a valid mark: a later reader accepts the new snapshot.
   const std::expected<GeometrySnapshot, PressureFailure> third = FindLiquidSurfaceThatSucceeds(scene, kThirdTry);
   ASSERT_TRUE(third.has_value());
-  const ReaderErrorList current = ReadGeometryWithEveryReader(scene, *third, arrays, scene.equation_arrays());
-  for (const ReaderResult& result : current) {
-    EXPECT_NE(result.error, PressureError::kWrongStageOrder) << result.reader << ": the snapshot after the rewrite";
-  }
+  CheckEveryReaderReports(
+      ReadGeometryWithEveryReader(scene, *third, arrays, scene.equation_arrays()),
+      PressureError::kNone,
+      "the snapshot after the rewrite"
+  );
 }
 
 TEST(ValidityMarksAcrossStages, FailedCall_IsWrongStageOrderNeverWrongGridVersion) {
@@ -672,18 +720,39 @@ TEST(ValidityMarksAcrossStages, StaleEquations_EveryPieceIsWrongStageOrder) {
   ASSERT_TRUE(second_equations.has_value());
   ASSERT_NE(second_equations->build_number, first_equations.build_number);
 
+  // The pieces write nothing: every output of the solve holds its sentinel afterwards (the geometry, equations and
+  // solve readers; SolvePressure writes pressure and velocity).
+  const std::size_t cell_place_count = std::size_t{scene.box_grid().counts().cell_blocks} * grid::kCellPlacesPerBlock;
+  const std::size_t face_place_count = std::size_t{scene.box_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
+  WriteSentinel(arrays.pressure.values, cell_place_count, kValueSentinel);
+  WriteSentinel(arrays.volume_error.values, cell_place_count, kValueSentinel);
+  WriteSentinel(arrays.pressure_change.values, cell_place_count, kValueSentinel);
+  WriteSentinel(arrays.velocity.values, face_place_count, kValueSentinel);
+  WriteSentinel(arrays.push.values, face_place_count, kValueSentinel);
+  WriteSentinel(arrays.inertia.values, face_place_count, kValueSentinel);
   CheckEveryReaderReports(
       ReadEquationsWithEveryPiece(scene, first_equations, arrays),
       PressureError::kWrongStageOrder,
       "equations of an earlier build"
   );
+  EXPECT_TRUE(CheckHoldsSentinel(arrays.pressure.values, cell_place_count, kValueSentinel));
+  EXPECT_TRUE(CheckHoldsSentinel(arrays.volume_error.values, cell_place_count, kValueSentinel));
+  EXPECT_TRUE(CheckHoldsSentinel(arrays.pressure_change.values, cell_place_count, kValueSentinel));
+  EXPECT_TRUE(CheckHoldsSentinel(arrays.velocity.values, face_place_count, kValueSentinel));
+  EXPECT_TRUE(CheckHoldsSentinel(arrays.push.values, face_place_count, kValueSentinel));
+  EXPECT_TRUE(CheckHoldsSentinel(arrays.inertia.values, face_place_count, kValueSentinel));
+  // The ladder was built for the first equations, so these two fail for the stale equations alone.
   CheckEveryReaderReports(
       ReadEquationsWithEquationsOnlyPieces(scene, first_equations, arrays),
       PressureError::kWrongStageOrder,
       "equations of an earlier build"
   );
+  EXPECT_TRUE(CheckHoldsSentinel(arrays.volume_error.values, cell_place_count, kValueSentinel));
+  EXPECT_TRUE(CheckHoldsSentinel(arrays.pressure_change.values, cell_place_count, kValueSentinel));
 
-  // Equations with build number 0 (mark 0) are not valid either.
+  // Equations with build number 0 (mark 0) are not valid either. No ladder carries build number 0, so for the two
+  // ladder passes this case alone does not isolate the mark; the unit test LadderNotBuilt_IsWrongStageOrder and the
+  // stale-equations case above do.
   PressureEquations unmarked_equations = *second_equations;
   unmarked_equations.build_number = 0;
   CheckEveryReaderReports(
@@ -697,12 +766,15 @@ TEST(ValidityMarksAcrossStages, StaleEquations_EveryPieceIsWrongStageOrder) {
       "equations with build number 0"
   );
 
-  // The current build is accepted by every piece that takes an array of the grid: none of them reports a wrong mark.
-  // ApplyPressureLadder reads the ladder built for the current equations, so the ladder is built first.
+  // A control: the current build is accepted by every piece that takes an array of the grid. Each reports no error but
+  // CheckFlowImbalance: the interior x pieces carry kPieceVelocity, which no pressure has removed, so its imbalance is
+  // above the limit and it reports kNotConverged. ApplyPressureLadder reads the ladder built for the current
+  // equations, so the ladder is built first.
   ASSERT_TRUE(BuildPressureLadder(*second_equations, nullptr, scene.buffers()).has_value());
   for (const ReaderResult& result : ReadEquationsWithEveryPiece(scene, *second_equations, arrays)) {
-    EXPECT_NE(result.error, PressureError::kWrongStageOrder) << result.reader << ": the current build";
-    EXPECT_NE(result.error, PressureError::kWrongGridVersion) << result.reader << ": the current build";
+    const PressureError expected =
+        result.reader == "CheckFlowImbalance" ? PressureError::kNotConverged : PressureError::kNone;
+    EXPECT_EQ(result.error, expected) << result.reader << ": the current build";
   }
 }
 
@@ -751,7 +823,7 @@ TEST(ValidityMarksAcrossStages, EquationsAfterAFailedBuild_AreWrongStageOrderNev
 
 // ---- The mark of the solve ----
 
-TEST(ValidityMarksAcrossStages, FailedSolve_MarkIsZero) {
+TEST(SolvePressure, FailedSolve_MarkIsZero) {
   const std::unique_ptr<Fixture> fixture = BuildFixture();
   ASSERT_NE(fixture, nullptr);
   const Scene& scene = *fixture->scene;
@@ -793,10 +865,9 @@ TEST(ValidityMarksAcrossStages, OtherGridVersion_IsWrongGridVersion) {
   ASSERT_NE(other_arrays, nullptr);
   ASSERT_NE(other_test_grid->grid.counts().cell_blocks, scene.box_grid().counts().cell_blocks);
 
-  // Valid equations (and the ladder built for them) with the arrays of another grid: every piece that takes an array
-  // reports kWrongGridVersion.
+  // Valid equations (the fixture built the ladder for them) with the arrays of another grid: every piece that takes
+  // an array reports kWrongGridVersion.
   const PressureEquations& equations = fixture->first_equations;
-  ASSERT_TRUE(BuildPressureLadder(equations, nullptr, scene.buffers()).has_value());
   CheckEveryReaderReports(
       ReadEquationsWithEveryPiece(scene, equations, *other_arrays),
       PressureError::kWrongGridVersion,
@@ -805,9 +876,13 @@ TEST(ValidityMarksAcrossStages, OtherGridVersion_IsWrongGridVersion) {
   EXPECT_EQ(ToPressureArrays(scene.buffers()).equations_build_number, 0U);  // ApplyAddedVolumeRate left it 0.
 
   // A valid snapshot with the arrays of another grid: every reader that takes an array reports kWrongGridVersion, and
-  // the geometry mark stays. BuildPressureEquations first sets the build number of the equations to 0 in every call
-  // (a build that fails leaves no equations), so the equations above are stale after it.
+  // the geometry mark stays. The equations are built again first, so their build number is not 0 when the readers
+  // run; BuildPressureEquations sets it to 0 in every call (a build that fails leaves no equations).
   const GeometrySnapshot& snapshot = scene.first_geometry();
+  const std::expected<PressureEquations, PressureFailure> rebuilt =
+      BuildPressureEquations(scene.equation_inputs(snapshot), scene.buffers());
+  ASSERT_TRUE(rebuilt.has_value());
+  ASSERT_NE(ToPressureArrays(scene.buffers()).equations_build_number, 0U);
   const ReaderErrorList geometry_errors =
       ReadGeometryWithEveryReader(scene, snapshot, *other_arrays, other_arrays->equation_inputs);
   for (const ReaderResult& result : geometry_errors) {
@@ -817,6 +892,8 @@ TEST(ValidityMarksAcrossStages, OtherGridVersion_IsWrongGridVersion) {
     EXPECT_EQ(result.error, PressureError::kWrongGridVersion) << result.reader << ": arrays of another grid";
   }
   EXPECT_EQ(scene.geometry_mark(), kFirstTry);
+  // The build with the arrays of another grid failed with kWrongGridVersion and left the build number 0. The unit test
+  // BuildPressureEquations.BadInputsAndStaleArrays_FailBeforeTheFirstWrite (pressure_equations.test.cc) pins the same.
   EXPECT_EQ(ToPressureArrays(scene.buffers()).equations_build_number, 0U);
 
   // FindMaterialBoundaries reads two fields of the grid's version and block count: one of another grid is wrong.

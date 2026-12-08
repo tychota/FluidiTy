@@ -308,9 +308,8 @@ ComputeBlobOfCell(const PressureEquations& equations, grid::CellValues<std::uint
 //        kWrongStageOrder   the geometry's step_try is 0, or the mark kept beside its arrays is another try's
 //        kWrongGridVersion  the geometry's arrays or `equation_of_cell` are bound to another grid version or block
 //                           count than the geometry's
-//        kRunOnCallFailed   the geometry and `equation_of_cell` are not on one processor, that processor cannot run, or
-//        a
-//                           GPU call failed
+//        kRunOnCallFailed   the geometry and `equation_of_cell` are not on one processor, that processor cannot run,
+//                           or a GPU call failed
 //        On failure equation_of_cell holds unspecified values.
 std::expected<std::uint32_t, PressureFailure> ComputeEquationIndexes(
     const GeometrySnapshot& geometry,
