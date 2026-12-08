@@ -505,26 +505,23 @@ std::expected<void, PressureFailure> BuildArrays(
     });
     then([&] {
       return walk.TakeBuffers(
-          "pressure: blocking material face end equations",
-          arrays.blocking_material_face_end_equations
+          "pressure: blocking material list end equations",
+          arrays.blocking_material_list_end_equations
       );
+    });
+    then([&] {
+      return walk.TakeBuffers("pressure: blocking material list end flows", arrays.blocking_material_list_end_flows);
     });
     then([&] {
       return walk.TakeBuffers(
-          "pressure: blocking material face end pressures",
-          arrays.blocking_material_face_end_pressures
+          "pressure: blocking material ladder pair ends",
+          arrays.blocking_material_ladder_pair_ends
       );
     });
     then([&] {
       return walk.TakeBuffer(
-          "pressure: blocking material face velocities after pressure",
-          arrays.blocking_material_face_velocities_after_pressure
-      );
-    });
-    then([&] {
-      return walk.TakeBuffer(
-          "pressure: blocking material face flows before pressure",
-          arrays.blocking_material_face_flows_before_pressure
+          "pressure: blocking material ladder pair weights",
+          arrays.blocking_material_ladder_pair_weights
       );
     });
   }
@@ -534,13 +531,13 @@ std::expected<void, PressureFailure> BuildArrays(
       return walk.TakeBuffer("pressure: sealed gas blobs", arrays.sealed_gas_blobs);
     });
     then([&] {
-      return walk.TakeBuffer("pressure: sealed gas squeeze allowances", arrays.sealed_gas_squeeze_allowances);
+      return walk.TakeBuffer("pressure: sealed gas divisors", arrays.sealed_gas_divisors);
     });
     then([&] {
       return walk.TakeBuffer("pressure: sealed gas right sides", arrays.sealed_gas_right_sides);
     });
     then([&] {
-      return walk.TakeBuffer("pressure: sealed gas pressures", arrays.sealed_gas_pressures);
+      return walk.TakeBuffer("pressure: sealed gas blob sums", arrays.sealed_gas_blob_sums);
     });
     then([&] {
       return walk.TakeBuffer("pressure: blob of connection", arrays.blob_of_connection);

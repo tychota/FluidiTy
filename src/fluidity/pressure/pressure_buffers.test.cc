@@ -123,6 +123,22 @@ std::vector<std::uint64_t> BuildArrayBytes(const PressureArrays& arrays, bool ha
   bytes.push_back(ComputeBufferByteCount(arrays.guided_inverse_masses));
   bytes.push_back(ComputeBufferByteCount(arrays.free_solid_push_sums));
   bytes.push_back(ComputeBufferByteCount(arrays.progress_record));
+  // The coupling arrays: in the estimate only for a limit that is not 0, so an array that has items stands for it.
+  if (arrays.blocking_material_faces.size() != 0) {
+    bytes.push_back(ComputeBufferByteCount(arrays.blocking_material_faces));
+    bytes.push_back(ComputeBufferByteCount(arrays.blocking_material_face_coefficients));
+    bytes.push_back(ComputeBufferByteCount(arrays.blocking_material_list_end_equations));
+    bytes.push_back(ComputeBufferByteCount(arrays.blocking_material_list_end_flows));
+    bytes.push_back(ComputeBufferByteCount(arrays.blocking_material_ladder_pair_ends));
+    bytes.push_back(ComputeBufferByteCount(arrays.blocking_material_ladder_pair_weights));
+  }
+  if (arrays.sealed_gas_blobs.size() != 0) {
+    bytes.push_back(ComputeBufferByteCount(arrays.sealed_gas_blobs));
+    bytes.push_back(ComputeBufferByteCount(arrays.sealed_gas_divisors));
+    bytes.push_back(ComputeBufferByteCount(arrays.sealed_gas_right_sides));
+    bytes.push_back(ComputeBufferByteCount(arrays.sealed_gas_blob_sums));
+    bytes.push_back(ComputeBufferByteCount(arrays.blob_of_connection));
+  }
   if (run_on == RunOn::kGpu) {
     bytes.push_back(ComputeBufferByteCount(arrays.solve_scalars));
     bytes.push_back(ComputeBufferByteCount(arrays.solve_launch_state));
@@ -435,10 +451,16 @@ TEST(BuildPressureBuffers, CouplingLimits_BuildTheirArrays_HandOutTheEstimate) {
   ASSERT_TRUE(built.has_value());
   const PressureArrays& arrays = ToPressureArrays(**built);
   EXPECT_EQ(arrays.blocking_material_faces.size(), 100U);
-  EXPECT_EQ(arrays.blocking_material_face_end_equations.size(), 2U);
-  EXPECT_EQ(arrays.blocking_material_face_end_pressures.size(), 2U);
+  EXPECT_EQ(arrays.blocking_material_list_end_equations.size(), 2U);
+  EXPECT_EQ(arrays.blocking_material_list_end_flows.size(), 2U);
+  EXPECT_EQ(arrays.blocking_material_ladder_pair_ends.size(), 2U);
+  EXPECT_EQ(arrays.blocking_material_ladder_pair_weights.size(), 100U);
+  EXPECT_EQ(arrays.sealed_gas_divisors.size(), 4U);
   EXPECT_EQ(arrays.sealed_gas_blobs.size(), 4U);
   EXPECT_EQ(arrays.blob_of_connection.size(), 2400U);
+  CheckEveryEntryHasItsBuffer(arrays, sizes);
+  EXPECT_EQ(block->handed_out_bytes(), ComputeBufferBytes(sizes, RunOn::kCpu));
+  EXPECT_EQ(block->unused_bytes(), 0U);
 }
 
 TEST(BuildPressureBuffers, IntoRunMemory_HandsOutExactlyTheEstimate) {

@@ -88,15 +88,16 @@ namespace fluidity::pressure {
 //     group (push limit + 1 indexes), the first group of each free solid (max_free_solids + 1 indexes), the partials
 //     of the groups (6 x push limit doubles), the velocity changes (max_free_solids items of 48 bytes) and the record
 //     of the check's free solid term (one item of 64 bytes, ProgressRecord).
-//   6b only when max_blocking_material_faces M is not 0, after the progress record's entry group of 6 (before the GPU
-//     tail of 6): per face, in this order, the input face (sizeof(BlockingMaterialFace)), its coefficients
-//     (sizeof(ConnectionCoefficients) = 16: velocity and flow per pressure), the equation index of each end (4 bytes,
-//     copies 2) and the pressure at each end (8 bytes, copies 2), together 2 x 12, the velocity after the pressure
-//     (8) and the flow before the pressure (8): M items of each. sizeof(BlockingMaterialFace) + 16 + 2 x 12 + 16
-//     bytes in all for each face. Only when max_sealed_gas_blobs B is not 0, then: the input blob
-//     (sizeof(SealedGasBlob)) and three doubles for each (squeeze allowance, right side of the equation, pressure above
-//     atmosphere), sizeof(SealedGasBlob) + 24 bytes in all for each blob, B items of each; then the blob of each
-//     connection, 4 bytes per face place.
+//   6b only when max_blocking_material_faces M is not 0, after the progress record and before its
+//     GPU-only entries: per face, in this order, the input face (sizeof(BlockingMaterialFace)), its coefficients
+//     (sizeof(ConnectionCoefficients) = 16: velocity and flow per pressure), the per-equation material lists (for
+//     each end the equation index, 4 bytes, and the flow imbalance the face adds before the pressure, 8 bytes; copies
+//     2 each, together 2 x 12) and the ladder pairs (the two ends of the pair, 4 bytes, copies 2, and its weight, 8
+//     bytes: 16): M items of each. sizeof(BlockingMaterialFace) + 16 + 2 x 12 + 16 bytes in all for each face. Only
+//     when max_sealed_gas_blobs B is not 0, then: the input blob (sizeof(SealedGasBlob)) and three doubles for each
+//     (D, the divisor of the elimination; r, the right side of the blob equation; the blob sum), sizeof(SealedGasBlob)
+//     + 24 bytes in all for each blob, B items of each; then the blob of each connection, 4 bytes per face place.
+//     The velocity after the pressure of a face and the sealed gas pressure are the step's SolvedArrays spans.
 //   7 the sum buffers and the order buffers of `run_on`, one entry each: kGivenCount, bytes_each 1, given_count the
 //     bytes of ComputeSumBuffersSize at max_cells / 64 values and of ComputeOrderBuffersSize at the larger of
 //     max_face_pieces and max_blocking_material_faces items. The GPU holds both, the CPU holds the order buffers' digit

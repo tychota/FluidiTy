@@ -113,8 +113,8 @@ TEST(MaterialFaces, MaterialFaceBetweenTwoCells_WeighsLikeAConnection) {
   EXPECT_NEAR(arrays.blocking_material_face_coefficients.data()[0].velocity_per_pressure, 2e-4, 1e-15);
   const std::uint32_t low = scene->EquationIndexOf(scene->PlaceOf({.x = 1, .y = 1, .z = 1}));
   const std::uint32_t high = scene->EquationIndexOf(scene->PlaceOf({.x = 2, .y = 1, .z = 1}));
-  EXPECT_EQ(arrays.blocking_material_face_end_equations[0].data()[0], low);
-  EXPECT_EQ(arrays.blocking_material_face_end_equations[1].data()[0], high);
+  EXPECT_EQ(arrays.blocking_material_list_end_equations[0].data()[0], low);
+  EXPECT_EQ(arrays.blocking_material_list_end_equations[1].data()[0], high);
 
   // The product of the pressures (1, 0) is the row of a connection of weight g: +g and -g.
   const EquationArrays& record = *built->arrays;

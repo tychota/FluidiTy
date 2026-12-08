@@ -86,25 +86,27 @@ TEST(ComputeMaterialFaceCoefficients, FlowCarriesTheAreaTwice) {
   // Rejects flow_per_pressure = dt A / m, which equals the velocity coefficient: the ratio of the two is the area.
   const ConnectionCoefficients coefficients = ComputeMaterialFaceCoefficients(0.0025, 0.0375, 0.01);
   EXPECT_NEAR(coefficients.flow_per_pressure / coefficients.velocity_per_pressure, 0.0025, 1e-15 * 0.0025);
-  EXPECT_NE(coefficients.flow_per_pressure, coefficients.velocity_per_pressure);
 }
 
 TEST(ComputeGasSqueezeAllowance, MatchesDefinition) {
   // gas_volume 3.75e-4 m3, background_pressure 101325 Pa, heat_ratio 1.4, step_duration 1e-3 s:
-  // 3.75e-4 / (1.4 * 101325 * 1e-3) = 3.75e-4 / 141.855 = 2.6436e-6 m3/(Pa s).
+  // 3.75e-4 / (1.4 * 101325 * 1e-3) = 3.75e-4 / 141.855 = 1 / 378280 = 2.6435445e-6 m3/(Pa s).
   const double allowance = ComputeGasSqueezeAllowance(3.75e-4, 101325, 1.4, 1e-3);
-  constexpr double kExpectedAllowance = 3.75e-4 / 141.855;
+  constexpr double kExpectedAllowance = 3.75e-4 / (1.4 * 101325 * 1e-3);
   EXPECT_NEAR(allowance, kExpectedAllowance, 1e-15 * kExpectedAllowance);
-  // The closed form to 5 digits.
-  EXPECT_NEAR(allowance, 2.6436e-6, 1e-4 * 2.6436e-6);
+  // The value to 8 digits, so within 2e-8 relative (the design row's 2.6436e-6 rounds the last digit the wrong way).
+  EXPECT_NEAR(allowance, 2.6435445e-6, 2e-8 * 2.6435445e-6);
 }
 
 TEST(ComputeMaterialVelocityAfterPressure, PushesFromHighToLow) {
-  // velocity_before_pressure 0, velocity_per_pressure 2e-4 (m/s)/Pa, pressure_low 3333.33 Pa, pressure_high 0 Pa
-  // (an unsolved end): 2e-4 * 3333.33 = 0.666666 m/s, 0.666667 to 6 digits. The mirror case pushes the other way.
-  EXPECT_NEAR(ComputeMaterialVelocityAfterPressure(0, 2e-4, 3333.33, 0), 0.666666, 1e-15 * 0.666666);
-  EXPECT_NEAR(ComputeMaterialVelocityAfterPressure(0, 2e-4, 3333.33, 0), 0.666667, 2e-6);
-  EXPECT_NEAR(ComputeMaterialVelocityAfterPressure(0, 2e-4, 0, 3333.33), -0.666666, 1e-15 * 0.666666);
+  // velocity_before_pressure 0, velocity_per_pressure 2e-4 (m/s)/Pa, pressure_low 10000 / 3 Pa (printed as 3333.33),
+  // pressure_high 0 Pa (an unsolved end): 2e-4 * 10000 / 3 = 2 / 3 = 0.666667 m/s. With 3333.33 itself the product is
+  // 0.666666 m/s. The mirror case pushes the other way.
+  constexpr double kPressureLow = 10000.0 / 3.0;
+  constexpr double kExpectedVelocity = 2.0 / 3.0;
+  EXPECT_NEAR(ComputeMaterialVelocityAfterPressure(0, 2e-4, kPressureLow, 0), kExpectedVelocity, 1e-15);
+  EXPECT_NEAR(ComputeMaterialVelocityAfterPressure(0, 2e-4, kPressureLow, 0), 0.666667, 1e-6 * 0.666667);
+  EXPECT_NEAR(ComputeMaterialVelocityAfterPressure(0, 2e-4, 0, kPressureLow), -kExpectedVelocity, 1e-15);
   // The velocity before the pressure adds: 0.25 + 2e-4 * (3000 - 1000) = 0.25 + 0.4 = 0.65 m/s.
   EXPECT_NEAR(ComputeMaterialVelocityAfterPressure(0.25, 2e-4, 3000, 1000), 0.65, 1e-15);
 }

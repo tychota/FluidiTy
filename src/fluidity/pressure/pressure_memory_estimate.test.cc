@@ -430,25 +430,25 @@ TEST(BuildPressureMemoryEstimate, LoadedBlockLimit_IsNotReadYet) {
 }
 
 TEST(ComputeBufferBytes, CouplingEntries) {
-  // 10 blocks (2,400 face places), 100 blocking-material faces and 4 sealed gas blobs. Hand counts, unrounded:
-  // each face holds sizeof(BlockingMaterialFace) 40 + 16 (coefficients) + 2 x 12 (equation index 4 and pressure 8
-  // for each end) + 16 (velocity after pressure and flow before pressure) = 96 bytes.
-  // Each blob holds sizeof(SealedGasBlob) 56 + 24 (squeeze allowance, right side, pressure) = 80 bytes.
-  // The blob of each connection is 4 bytes per face place.
+  // 10 blocks (2,400 face places), 100 blocking-material faces and 4 sealed gas blobs. Hand counts, unrounded, as
+  // design 05's memory table names the parts: each face holds sizeof(BlockingMaterialFace) 40 + 16 (g and velocity per
+  // pressure) + 2 x 12 (per-equation material lists: equation index 4 and flow 8 for each end) + 16 (ladder pairs: two
+  // ends of 4 and a weight of 8) = 96 bytes. Each blob holds sizeof(SealedGasBlob) 56 + 24 (D, r, blob sum) = 80
+  // bytes. The blob of each connection is 4 bytes per face place.
   BufferSizes sizes = BuildTenBlockSizes(false);
   sizes.max_blocking_material_faces = 100;
   sizes.max_sealed_gas_blobs = 4;
   const std::vector<MemoryEstimateEntry> estimate = BuildPressureMemoryEstimate(sizes, RunOn::kCpu);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: blocking material faces"), 100U * 40U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: blocking material face coefficients"), 100U * 16U);
-  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: blocking material face end equations"), 2U * 100U * 4U);
-  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: blocking material face end pressures"), 2U * 100U * 8U);
-  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: blocking material face velocities after pressure"), 100U * 8U);
-  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: blocking material face flows before pressure"), 100U * 8U);
+  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: blocking material list end equations"), 2U * 100U * 4U);
+  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: blocking material list end flows"), 2U * 100U * 8U);
+  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: blocking material ladder pair ends"), 2U * 100U * 4U);
+  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: blocking material ladder pair weights"), 100U * 8U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: sealed gas blobs"), 4U * 56U);
-  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: sealed gas squeeze allowances"), 4U * 8U);
+  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: sealed gas divisors"), 4U * 8U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: sealed gas right sides"), 4U * 8U);
-  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: sealed gas pressures"), 4U * 8U);
+  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: sealed gas blob sums"), 4U * 8U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: blob of connection"), 2400U * 4U);
 
   // Together the new entries add 100 * 96 + 4 * 80 + 2,400 * 4 = 9,600 + 320 + 9,600 bytes unrounded.
@@ -462,24 +462,27 @@ TEST(ComputeBufferBytes, CouplingEntries) {
   EXPECT_GT(ComputeBufferBytes(sizes, RunOn::kCpu), ComputeBufferBytes(BuildTenBlockSizes(false), RunOn::kCpu));
 }
 
-// Checks that sizes with both coupling limits 0 give the estimate of sizes that never set them, entry for entry.
-void CheckZeroCouplingIsTheBaseEstimate(RunOn run_on) {
-  const BufferSizes base = BuildTenBlockSizes(false);
-  BufferSizes zero = base;
+// The bytes of the ten-block estimate before the coupling entries existed, pinned as literals (taken at the commit
+// before the entries were added), so that a change in the shared lines fails here.
+constexpr std::uint64_t kBaseCpuBufferBytes = 2119936;
+constexpr std::uint64_t kBaseGpuBufferBytes = 2336256;
+
+// Checks that sizes with both coupling limits 0 give the base estimate: the same entries, none of the coupling
+// entries, and the bytes the estimate had before they existed.
+void CheckZeroCouplingIsTheBaseEstimate(RunOn run_on, std::uint64_t base_bytes) {
+  BufferSizes zero = BuildTenBlockSizes(false);
   zero.max_blocking_material_faces = 0;
   zero.max_sealed_gas_blobs = 0;
-  const std::vector<MemoryEstimateEntry> base_estimate = BuildPressureMemoryEstimate(base, run_on);
   const std::vector<MemoryEstimateEntry> zero_estimate = BuildPressureMemoryEstimate(zero, run_on);
-  ASSERT_EQ(zero_estimate.size(), base_estimate.size());
   EXPECT_EQ(FindEntryCount(zero_estimate, "pressure: blocking material faces"), 0U);
   EXPECT_EQ(FindEntryCount(zero_estimate, "pressure: sealed gas blobs"), 0U);
   EXPECT_EQ(FindEntryCount(zero_estimate, "pressure: blob of connection"), 0U);
-  EXPECT_EQ(ComputeBufferBytes(zero, run_on), ComputeBufferBytes(base, run_on));
+  EXPECT_EQ(ComputeBufferBytes(zero, run_on), base_bytes);
 }
 
 TEST(ComputeBufferBytes, CouplingSizesZero_SameBytes) {
-  CheckZeroCouplingIsTheBaseEstimate(RunOn::kCpu);
-  CheckZeroCouplingIsTheBaseEstimate(RunOn::kGpu);
+  CheckZeroCouplingIsTheBaseEstimate(RunOn::kCpu, kBaseCpuBufferBytes);
+  CheckZeroCouplingIsTheBaseEstimate(RunOn::kGpu, kBaseGpuBufferBytes);
 }
 
 TEST(BuildPressureMemoryEstimate, OrderBuffers_CountTheLargerOfTwoLimits) {

@@ -332,9 +332,12 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
     estimate.push_back(entry);
   }
 
-  // The blocking-material faces: per face, the input face, the coefficients of the face, the equation index and
-  // the pressure of each of its two ends (2 x (4 + 8) bytes), the velocity after the pressure and the flow before
-  // the pressure. In all sizeof(BlockingMaterialFace) + 16 + 2 x 12 + 16 bytes for each face.
+  // The blocking-material faces, as design 05's memory table names the parts. Per face: the input face
+  // (sizeof(BlockingMaterialFace)); "g and velocity per pressure", the coefficients of the face (16 bytes); the
+  // "per-equation material lists", for each of the two ends the equation index (4 bytes) and the flow imbalance the
+  // face adds to that end before the pressure (8 bytes), 2 x 12 bytes; the "ladder pairs", the two ends of the pair
+  // (2 x 4 bytes) and its weight (8 bytes), 16 bytes. In all sizeof(BlockingMaterialFace) + 16 + 2 x 12 + 16 bytes.
+  // The velocity after the pressure is not here: it is the step's SolvedArrays span.
   const bool has_material_faces = sizes.max_blocking_material_faces != 0;
   if (has_material_faces) {
     const std::uint64_t material_face_count = sizes.max_blocking_material_faces;
@@ -347,31 +350,33 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
         kElementBytes<ConnectionCoefficients>
     ));
     estimate.push_back(WithCopies(
-        BuildGivenEntry("pressure: blocking material face end equations", material_face_count, kIndexBytes),
+        BuildGivenEntry("pressure: blocking material list end equations", material_face_count, kIndexBytes),
         kEndsOfMaterialFace
     ));
     estimate.push_back(WithCopies(
-        BuildGivenEntry("pressure: blocking material face end pressures", material_face_count, kDoubleBytes),
+        BuildGivenEntry("pressure: blocking material list end flows", material_face_count, kDoubleBytes),
+        kEndsOfMaterialFace
+    ));
+    estimate.push_back(WithCopies(
+        BuildGivenEntry("pressure: blocking material ladder pair ends", material_face_count, kIndexBytes),
         kEndsOfMaterialFace
     ));
     estimate.push_back(
-        BuildGivenEntry("pressure: blocking material face velocities after pressure", material_face_count, kDoubleBytes)
-    );
-    estimate.push_back(
-        BuildGivenEntry("pressure: blocking material face flows before pressure", material_face_count, kDoubleBytes)
+        BuildGivenEntry("pressure: blocking material ladder pair weights", material_face_count, kDoubleBytes)
     );
   }
 
-  // The sealed gas blobs: per blob, the input blob and three doubles (the squeeze allowance, the right side of the
-  // blob equation, the pressure above atmosphere): sizeof(SealedGasBlob) + 24 bytes for each blob. Then the blob of
-  // each connection, one index per face place.
+  // The sealed gas blobs: per blob, the input blob and "D, r, blob sum" (three doubles: the divisor of the
+  // elimination, the right side of the blob equation, the blob's sum of connection weight times pressure):
+  // sizeof(SealedGasBlob) + 24 bytes for each blob. Then the blob of each connection, one index per face place. The
+  // sealed gas pressure is not here: it is the step's SolvedArrays span.
   const bool has_sealed_gas = sizes.max_sealed_gas_blobs != 0;
   if (has_sealed_gas) {
     const std::uint64_t gas_blob_count = sizes.max_sealed_gas_blobs;
     estimate.push_back(BuildGivenEntry("pressure: sealed gas blobs", gas_blob_count, kElementBytes<SealedGasBlob>));
-    estimate.push_back(BuildGivenEntry("pressure: sealed gas squeeze allowances", gas_blob_count, kDoubleBytes));
+    estimate.push_back(BuildGivenEntry("pressure: sealed gas divisors", gas_blob_count, kDoubleBytes));
     estimate.push_back(BuildGivenEntry("pressure: sealed gas right sides", gas_blob_count, kDoubleBytes));
-    estimate.push_back(BuildGivenEntry("pressure: sealed gas pressures", gas_blob_count, kDoubleBytes));
+    estimate.push_back(BuildGivenEntry("pressure: sealed gas blob sums", gas_blob_count, kDoubleBytes));
     estimate.push_back(BuildCountedEntry("pressure: blob of connection", kFace, kIndexBytes));
   }
 
