@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <memory>
 #include <span>
@@ -17,7 +18,9 @@
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/pressure/air_pockets.h"
 #include "fluidity/pressure/geometry_types.h"
+#include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/testing/box_scenes.h"
@@ -38,15 +41,9 @@ bool CopyToGpu(const Values& on_cpu, Values& on_gpu, std::size_t place_count) {
 
 }  // namespace
 
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-std::unique_ptr<GpuEquationMirror> BuildGpuEquationMirror(grid::TestGrid gpu_grid, const EquationInputs& cpu_inputs) {
-  const bool is_scene_supported = cpu_inputs.air_pockets == nullptr
-      && cpu_inputs.gas_pressure_above_atmosphere == nullptr && cpu_inputs.holds_tracked_gas == nullptr
-      && cpu_inputs.material_boundaries.empty();
-  EXPECT_TRUE(is_scene_supported);
-  if (!is_scene_supported) {
-    return nullptr;
-  }
+// NOLINTBEGIN(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+std::unique_ptr<GpuEquationMirror>
+BuildGpuEquationMirror(grid::TestGrid gpu_grid, const EquationInputs& cpu_inputs, std::size_t work_array_count) {
   auto mirror = std::make_unique<GpuEquationMirror>(std::move(gpu_grid));
   const grid::StaggeredGrid& staggered_grid = mirror->test_grid.grid;
   mirror->block_count = staggered_grid.counts().cell_blocks;
@@ -55,10 +52,12 @@ std::unique_ptr<GpuEquationMirror> BuildGpuEquationMirror(grid::TestGrid gpu_gri
   const std::size_t input_bytes = ComputeRunMemoryPieceBytes(cell_places * sizeof(CellGeometry))
       + ComputeRunMemoryPieceBytes(face_places * sizeof(FacePieceGeometry))
       + ComputeRunMemoryPieceBytes(face_places * sizeof(double))
-      + (4 * ComputeRunMemoryPieceBytes(cell_places * sizeof(double)));
+      + (5 * ComputeRunMemoryPieceBytes(cell_places * sizeof(double)))
+      + ComputeRunMemoryPieceBytes(cell_places * sizeof(std::uint32_t))
+      + ComputeRunMemoryPieceBytes(cell_places * sizeof(std::uint8_t));
   std::expected<RunMemory, BufferError> run_memory = BuildRunMemory(RunOn::kGpu, input_bytes);
   std::expected<RunMemory, BufferError> work_memory =
-      BuildRunMemory(RunOn::kGpu, kGpuMirrorWorkArrayCount * ComputeRunMemoryPieceBytes(face_places * sizeof(double)));
+      BuildRunMemory(RunOn::kGpu, work_array_count * ComputeRunMemoryPieceBytes(face_places * sizeof(double)));
   EXPECT_TRUE(run_memory.has_value() && work_memory.has_value());
   if (!run_memory.has_value() || !work_memory.has_value()) {
     return nullptr;
@@ -72,8 +71,12 @@ std::unique_ptr<GpuEquationMirror> BuildGpuEquationMirror(grid::TestGrid gpu_gri
   auto stiffness = grid::BuildCellValues<double>(staggered_grid, *mirror->run_memory);
   auto carried = grid::BuildCellValues<double>(staggered_grid, *mirror->run_memory);
   auto added = grid::BuildCellValues<double>(staggered_grid, *mirror->run_memory);
+  auto pocket_of_cell = grid::BuildCellValues<std::uint32_t>(staggered_grid, *mirror->run_memory);
+  auto gas_pressure = grid::BuildCellValues<double>(staggered_grid, *mirror->run_memory);
+  auto holds_gas = grid::BuildCellValues<std::uint8_t>(staggered_grid, *mirror->run_memory);
   const bool are_arrays_built = cells.has_value() && face_pieces.has_value() && velocity.has_value()
-      && density.has_value() && stiffness.has_value() && carried.has_value() && added.has_value();
+      && density.has_value() && stiffness.has_value() && carried.has_value() && added.has_value()
+      && pocket_of_cell.has_value() && gas_pressure.has_value() && holds_gas.has_value();
   EXPECT_TRUE(are_arrays_built);
   if (!are_arrays_built) {
     return nullptr;
@@ -85,6 +88,9 @@ std::unique_ptr<GpuEquationMirror> BuildGpuEquationMirror(grid::TestGrid gpu_gri
   mirror->bulk_stiffness = std::move(*stiffness);
   mirror->carried_pressure = std::move(*carried);
   mirror->added_volume_rate = std::move(*added);
+  mirror->pocket_of_cell = std::move(*pocket_of_cell);
+  mirror->gas_pressure_above_atmosphere = std::move(*gas_pressure);
+  mirror->holds_tracked_gas = std::move(*holds_gas);
   bool is_copied = CopyToGpu(*cpu_inputs.geometry.cells, mirror->cells, cell_places)
       && CopyToGpu(*cpu_inputs.geometry.face_pieces, mirror->face_pieces, face_places)
       && CopyToGpu(*cpu_inputs.velocity_before_pressure, mirror->velocity_before_pressure, face_places)
@@ -94,9 +100,27 @@ std::unique_ptr<GpuEquationMirror> BuildGpuEquationMirror(grid::TestGrid gpu_gri
   if (cpu_inputs.added_volume_rate != nullptr) {
     is_copied = is_copied && CopyToGpu(*cpu_inputs.added_volume_rate, mirror->added_volume_rate, cell_places);
   }
+  const bool has_pockets = cpu_inputs.air_pockets != nullptr;
+  if (has_pockets) {
+    is_copied = is_copied && CopyToGpu(*cpu_inputs.air_pockets->pocket_of_cell, mirror->pocket_of_cell, cell_places);
+    if (cpu_inputs.gas_pressure_above_atmosphere != nullptr && cpu_inputs.holds_tracked_gas != nullptr) {
+      is_copied = is_copied
+          && CopyToGpu(*cpu_inputs.gas_pressure_above_atmosphere, mirror->gas_pressure_above_atmosphere, cell_places)
+          && CopyToGpu(*cpu_inputs.holds_tracked_gas, mirror->holds_tracked_gas, cell_places);
+    }
+  }
   EXPECT_TRUE(is_copied);
   if (!is_copied) {
     return nullptr;
+  }
+  if (has_pockets) {
+    mirror->pockets.resize(cpu_inputs.air_pockets->pockets.size());
+    for (std::size_t pocket = 0; pocket < mirror->pockets.size(); ++pocket) {
+      mirror->pockets[pocket] = cpu_inputs.air_pockets->pockets[pocket];
+    }
+    mirror->air_pockets = *cpu_inputs.air_pockets;
+    mirror->air_pockets.pockets = std::span<const AirPocket>(mirror->pockets);
+    mirror->air_pockets.pocket_of_cell = &mirror->pocket_of_cell;
   }
   mirror->arrays_step_try = cpu_inputs.geometry.step_try;
   std::expected<PressureBuffersHeld, PressureFailure> held =
@@ -118,7 +142,36 @@ std::unique_ptr<GpuEquationMirror> BuildGpuEquationMirror(grid::TestGrid gpu_gri
   mirror->inputs.bulk_stiffness = &mirror->bulk_stiffness;
   mirror->inputs.carried_pressure = &mirror->carried_pressure;
   mirror->inputs.added_volume_rate = cpu_inputs.added_volume_rate == nullptr ? nullptr : &mirror->added_volume_rate;
+  if (has_pockets) {
+    mirror->inputs.air_pockets = &mirror->air_pockets;
+  }
+  if (cpu_inputs.gas_pressure_above_atmosphere != nullptr) {
+    mirror->inputs.gas_pressure_above_atmosphere = &mirror->gas_pressure_above_atmosphere;
+  }
+  if (cpu_inputs.holds_tracked_gas != nullptr) {
+    mirror->inputs.holds_tracked_gas = &mirror->holds_tracked_gas;
+  }
+  const std::span<const MaterialBoundary> boundaries = cpu_inputs.material_boundaries;
+  mirror->inputs.material_boundaries = {};
+  if (!boundaries.empty()) {
+    std::expected<Buffer<MaterialBoundary>, BufferError> built_list =
+        BuildBuffer<MaterialBoundary>(RunOn::kGpu, boundaries.size());
+    EXPECT_TRUE(built_list.has_value());
+    if (!built_list.has_value()) {
+      return nullptr;
+    }
+    mirror->boundary_list = std::move(*built_list);
+    const bool is_list_written = WriteBuffer<MaterialBoundary>(boundaries, mirror->boundary_list, 0).has_value();
+    EXPECT_TRUE(is_list_written);
+    if (!is_list_written) {
+      return nullptr;
+    }
+    mirror->inputs.material_boundaries =
+        std::span<const MaterialBoundary>(mirror->boundary_list.data(), boundaries.size());
+  }
   return mirror;
 }
+
+// NOLINTEND(readability-function-cognitive-complexity)
 
 }  // namespace fluidity::pressure

@@ -35,7 +35,6 @@
 #include <expected>
 #include <iostream>
 #include <memory>
-#include <numbers>
 #include <optional>
 #include <span>
 #include <utility>
@@ -44,7 +43,6 @@
 #include "fluidity/base/axis.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
-#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
@@ -53,15 +51,15 @@
 #include "fluidity/pressure/air_pockets.h"
 #include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/geometry_types.h"
-#include "fluidity/pressure/liquid_surface.h"
-#include "fluidity/pressure/material_boundary.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
+#include "fluidity/pressure/testing/gas_and_layer_scenes.h"
 #include "fluidity/pressure/testing/held_values.h"
+#include "fluidity/pressure/testing/layered_step_scenes.h"
 #include "fluidity/pressure/testing/material_boundary_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
@@ -71,107 +69,13 @@ namespace {
 // clang-tidy: a test expands one branch for each EXPECT_ macro, so a loop of checks counts as complex.
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 
-constexpr double kStepDuration = 0.005;  // s.
+constexpr double kStepDuration = kStepsStepDuration;  // s.
 constexpr double kPressureSentinel = 7.0e7;  // Pa, in every cell of the caller's pressure array before the solve.
 constexpr double kVelocitySentinel = 3.0e7;  // m/s, in every face place of the caller's velocity array before it.
 const SolveSettings kDefaultSettings;
 
-constexpr double kCellWidth = 0.05;  // m, every cell of the layered box.
-constexpr double kBoxSide = 0.4;  // m, the box's extent along x and y.
-constexpr double kBoxHeight = 0.8;  // m, the box's extent along z.
-constexpr double kTopHeight = 0.6;  // m, the surface of the upper liquid under the air.
-constexpr double kRestHeight = 0.2375;  // m, the flat boundary: 0.0125 m above the centre of the cells below it.
-constexpr std::size_t kColumnCount = 8;  // Columns of cells along x (and along y) in the box.
-constexpr std::size_t kBoundaryPieceCount = kColumnCount * kColumnCount;  // One crossed piece per column of cells.
-constexpr double kWaterDensity = 1000.0;  // kg/m3.
-constexpr double kOilDensity = 800.0;  // kg/m3, lighter than water.
 // A share is (boundary height - low centre) / 0.05 m, exact up to round-off.
 constexpr double kShareTolerance = 1e-9;
-
-// ---- The boundary between the liquids, as a formula ----
-
-// Where the boundary is: its height in each column of cells along x. It does not depend on y.
-struct BoundaryPlace {
-  // m, world: the boundary's z in the column whose cell centres are at x = (k + 1/2) kCellWidth.
-  std::array<double, kColumnCount> column_height{};
-};
-
-// The x of the cell centres of column `column`, m.
-double ComputeColumnCentreX(std::size_t column) {
-  return (static_cast<double>(column) + 0.5) * kCellWidth;
-}
-
-// The boundary's height at `position_x` m: linear between the column centres, the end columns' height beyond them. At a
-// column centre it is that column's height.
-double ComputeBoundaryHeight(const BoundaryPlace& place, double position_x) {
-  const double position_in_columns = (position_x / kCellWidth) - 0.5;
-  if (position_in_columns <= 0.0) {
-    return place.column_height.front();
-  }
-  if (position_in_columns >= static_cast<double>(kColumnCount - 1)) {
-    return place.column_height.back();
-  }
-  const auto low_column = static_cast<std::size_t>(std::floor(position_in_columns));
-  const double fraction = position_in_columns - static_cast<double>(low_column);
-  return place.column_height[low_column] * (1.0 - fraction) + place.column_height[low_column + 1] * fraction;
-}
-
-// A flat boundary at `height` m.
-BoundaryPlace BuildFlatBoundary(double height) {
-  BoundaryPlace place;
-  place.column_height.fill(height);
-  return place;
-}
-
-// The bump of the bump tests: kRestHeight + amplitude cos(2 pi x / 0.4) at each column centre, amplitude in m.
-BoundaryPlace BuildBumpBoundary(double amplitude) {
-  BoundaryPlace place;
-  for (std::size_t column = 0; column < kColumnCount; ++column) {
-    place.column_height[column] =
-        kRestHeight + amplitude * std::cos(2.0 * std::numbers::pi * ComputeColumnCentreX(column) / kBoxSide);
-  }
-  return place;
-}
-
-// The mean height of the boundary over the columns, m.
-double ComputeMeanHeight(const BoundaryPlace& place) {
-  double sum = 0.0;
-  for (const double height : place.column_height) {
-    sum += height;
-  }
-  return sum / static_cast<double>(kColumnCount);
-}
-
-// The amplitude of the boundary's cos(2 pi x / 0.4) part, m: the cosine component of its height above the mean on the
-// cosine at the column centres (the squares of the 8 cosines sum to 4). It is the amplitude that BuildBumpBoundary was
-// given.
-double ComputeBumpAmplitude(const BoundaryPlace& place) {
-  const double mean_height = ComputeMeanHeight(place);
-  double cosine_sum = 0.0;
-  for (std::size_t column = 0; column < kColumnCount; ++column) {
-    cosine_sum += (place.column_height[column] - mean_height)
-        * std::cos(2.0 * std::numbers::pi * ComputeColumnCentreX(column) / kBoxSide);
-  }
-  return cosine_sum / 4.0;
-}
-
-// The distance to the lower liquid, m: z minus the boundary's height at x, negative below it. `context` is a `const
-// BoundaryPlace*`.
-double ComputeDistanceToLowLiquid(Vec3 position, const void* context) {
-  return position.z - ComputeBoundaryHeight(*static_cast<const BoundaryPlace*>(context), position.x);
-}
-
-// The distance to the upper liquid, m, negative between the boundary and the top. `context` is a `const
-// BoundaryPlace*`.
-double ComputeDistanceToHighLiquid(Vec3 position, const void* context) {
-  const double boundary_height = ComputeBoundaryHeight(*static_cast<const BoundaryPlace*>(context), position.x);
-  return std::max(boundary_height - position.z, position.z - kTopHeight);
-}
-
-// The distance to the surface of both liquids together, m: z minus kTopHeight. `context` is not read.
-double ComputeDistanceToAllLiquids(Vec3 position, const void* /*context*/) {
-  return position.z - kTopHeight;
-}
 
 // ---- The scene and the chain ----
 
@@ -198,75 +102,10 @@ struct LayeredWorld {
   std::uint32_t step_count = 0;  // Steps taken.
 };
 
-// Builds the scene of the box without a boundary: the all-liquids field of the surface at kTopHeight, the open-top box
-// of solid, the buffers, the arrays at their defaults and the liquid geometry (FindLiquidSurface with kStepDuration as
-// the step). Null when a builder or the stage failed.
-std::unique_ptr<EquationScene> BuildBoxScene() {
-  auto built_grid = BuildLayeredBoxGrid(RunOn::kCpu);
-  if (!built_grid.has_value()) {
-    return nullptr;
-  }
-  auto surface = BuildSurfaceFromFunction(built_grid->grid, ComputeDistanceToAllLiquids, nullptr, 0.0);
-  if (!surface.has_value()) {
-    return nullptr;
-  }
-  auto scene = std::make_unique<EquationScene>(std::move(*built_grid));
-  const grid::StaggeredGrid& staggered_grid = scene->test_grid.grid;
-  const contact::DomainBox box = {
-      .low_corner = {.x = 0.0, .y = 0.0, .z = 0.0},
-      .high_corner = {.x = kBoxSide, .y = kBoxSide, .z = kBoxHeight},
-  };
-  auto solid = BuildSolidFromFunction(staggered_grid, DistanceToOpenTopBox, nullptr, &box);
-  const std::uint32_t block_count = staggered_grid.counts().cell_blocks;
-  const BufferSizes sizes = {
-      .max_cells = block_count * 64,
-      .max_face_pieces = block_count * 240,
-      .max_corners = block_count * 125,
-      .max_air_pockets = 8,
-      .max_free_solids = 1,
-      .max_free_solid_pushes = 64,
-      .max_boundary_materials = 2,
-      .size_level_count = 1,
-  };
-  auto held = BuildHeldPressureBuffers(sizes, RunOn::kCpu);
-  auto arrays = BuildEquationSceneArrays(staggered_grid);
-  if (!solid.has_value() || !held.has_value() || !arrays.has_value()) {
-    return nullptr;
-  }
-  scene->surface = std::move(*surface);
-  scene->solid = std::move(*solid);
-  scene->held = std::move(*held);
-  scene->arrays = std::move(*arrays);
-  const LiquidSurfaceInputs surface_inputs = {
-      .grid = &staggered_grid,
-      .blocks = staggered_grid.all_blocks(),
-      .distance_to_surface = scene->surface.distances(),
-      .solids = scene->solid.coverage(),
-      .step_start_time = 0.0,
-      .step_duration = kStepDuration,
-      .surface_tension_max = 0.0,
-      .lightest_density = kEquationDensity,
-      .step_try = kEquationStepTry,
-  };
-  const std::expected<GeometrySnapshot, PressureFailure> geometry =
-      FindLiquidSurface(surface_inputs, *scene->held.buffers);
-  if (!geometry.has_value()) {
-    return nullptr;
-  }
-  scene->geometry = *geometry;
-  return scene;
-}
-
-// The densities of the two liquids, kg/m3.
-struct LiquidDensities {
-  double low = 0;  // The material below the boundary (material 0).
-  double high = 0;  // The material above it (material 1).
-};
-
 // Builds the world of the box with `boundary` as its first boundary. Null when a builder failed.
 std::unique_ptr<LayeredWorld> BuildWorld(const BoundaryPlace& boundary, const LiquidDensities& densities) {
   auto world = std::make_unique<LayeredWorld>();
-  world->scene = BuildBoxScene();
+  world->scene = BuildLayeredStepsBoxScene();
   if (world->scene == nullptr) {
     return nullptr;
   }
@@ -302,66 +141,22 @@ void WriteVelocityBeforePressure(EquationScene& scene, const ChainRun* previous_
       velocity_before[place] = previous_run->velocity_after.values.data()[place];
     }
   }
-  for (std::size_t place = 0; place < face_place_count; ++place) {
-    if (grid::ToAxis(grid::FacePlaceIndex{static_cast<std::uint32_t>(place)}) == Axis::kZ) {
-      velocity_before[place] -= kEquationGravity * kStepDuration;
-    }
-  }
+  ApplyGravityToLayeredStepsVelocity(scene);
 }
 
 // The column along x (0 to 7) that the cell `cell_index` is in.
 std::size_t FindColumnOfCell(const grid::GridTables& tables, grid::CellPlaceIndex cell_index) {
-  return static_cast<std::size_t>(std::floor(grid::ComputeCellCenter(tables, cell_index).x / kCellWidth));
+  return static_cast<std::size_t>(std::floor(grid::ComputeCellCenter(tables, cell_index).x / kStepsCellWidth));
 }
 
-// Builds the two material fields from the world's boundary, runs FindMaterialBoundaries on them, copies the list it
-// found to the scene's arrays (ascending face place, replacing the list of the step before) and gives every cell the
-// density of the liquid its centre is in: the low density at or below the boundary's height at the cell's x, the high
-// density above. False when a builder or the stage failed.
+// Builds the world's two material fields and boundary list from its boundary (BuildBoundaryFieldsAndList), with the
+// world's densities. False when a builder or the stage failed.
 bool BuildFieldsAndList(LayeredWorld& world) {
-  EquationScene& scene = *world.scene;
-  const grid::StaggeredGrid& staggered_grid = scene.test_grid.grid;
-  const auto low_field = BuildOneMaterialSurfaceFromFunction(
-      staggered_grid,
-      0,
-      ComputeDistanceToLowLiquid,
-      &world.boundary,
-      kBoundarySurfaceTension
+  return BuildBoundaryFieldsAndList(
+      *world.scene,
+      world.boundary,
+      {.low = world.low_density, .high = world.high_density}
   );
-  const auto high_field = BuildOneMaterialSurfaceFromFunction(
-      staggered_grid,
-      1,
-      ComputeDistanceToHighLiquid,
-      &world.boundary,
-      kBoundarySurfaceTension
-  );
-  if (!low_field.has_value() || !high_field.has_value()) {
-    return false;
-  }
-  const MaterialBoundaryInputs boundary_inputs = {
-      .grid = &staggered_grid,
-      .blocks = staggered_grid.all_blocks(),
-      .geometry = scene.geometry,
-      .low_material = low_field->distances(),
-      .high_material = high_field->distances(),
-      .surface_tension = kBoundarySurfaceTension,
-  };
-  const std::expected<std::span<const MaterialBoundary>, PressureFailure> boundaries =
-      FindMaterialBoundaries(boundary_inputs, *scene.held.buffers);
-  if (!boundaries.has_value()) {
-    return false;
-  }
-  scene.arrays.material_boundaries.clear();
-  for (const MaterialBoundary& boundary : *boundaries) {
-    scene.arrays.material_boundaries.push_back(boundary);
-  }
-  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
-  for (std::size_t place = 0; place < ComputeCellPlaceCount(scene); ++place) {
-    const Vec3 centre = grid::ComputeCellCenter(tables, grid::CellPlaceIndex{static_cast<std::uint32_t>(place)});
-    const bool is_low_liquid = centre.z <= ComputeBoundaryHeight(world.boundary, centre.x);
-    scene.arrays.mixture_density.data()[place] = is_low_liquid ? world.low_density : world.high_density;
-  }
-  return true;
 }
 
 // Expects the list of the scene's arrays to be the 64 crossed pieces of the boundary the world holds now: on each,
@@ -373,7 +168,7 @@ void CheckListMatchesBoundary(const LayeredWorld& world) {
   const EquationScene& scene = *world.scene;
   const grid::GridTables tables = scene.test_grid.grid.tables(RunOn::kCpu);
   const std::vector<MaterialBoundary>& boundaries = scene.arrays.material_boundaries;
-  ASSERT_EQ(boundaries.size(), kBoundaryPieceCount);
+  ASSERT_EQ(boundaries.size(), kStepsBoundaryPieceCount);
   for (const MaterialBoundary& boundary : boundaries) {
     EXPECT_EQ(grid::ToAxis(boundary.face_piece_index), Axis::kZ);
     EXPECT_EQ(boundary.surface_tension, kBoundarySurfaceTension);
@@ -457,14 +252,14 @@ double ComputeLargestConnectionSpeed(const EquationScene& scene, const ChainRun&
 // column. False when a column has no crossed piece.
 bool ApplyBoundaryMove(LayeredWorld& world, const ChainRun& run) {
   const grid::GridTables tables = world.scene->test_grid.grid.tables(RunOn::kCpu);
-  std::array<double, kColumnCount> velocity_sum{};
-  std::array<std::size_t, kColumnCount> piece_count{};
+  std::array<double, kStepsColumnCount> velocity_sum{};
+  std::array<std::size_t, kStepsColumnCount> piece_count{};
   for (const MaterialBoundary& boundary : world.scene->arrays.material_boundaries) {
     const std::size_t column = FindColumnOfCell(tables, grid::FindCellLow(tables, boundary.face_piece_index));
     velocity_sum[column] += run.velocity_after.values.data()[boundary.face_piece_index.value];
     ++piece_count[column];
   }
-  for (std::size_t column = 0; column < kColumnCount; ++column) {
+  for (std::size_t column = 0; column < kStepsColumnCount; ++column) {
     if (piece_count[column] == 0) {
       return false;
     }
@@ -499,7 +294,7 @@ bool ApplyStep(LayeredWorld& world) {
 // every x piece and y piece on the side walls, is closed with a solid at one end and open area 0.
 void CheckCellsBesideWalls(const EquationScene& scene) {
   const grid::GridTables tables = scene.test_grid.grid.tables(RunOn::kCpu);
-  const double full_volume = kCellWidth * kCellWidth * kCellWidth;
+  const double full_volume = kStepsCellWidth * kStepsCellWidth * kStepsCellWidth;
   std::size_t wall_cell_count = 0;
   for (std::size_t place = 0; place < ComputeCellPlaceCount(scene); ++place) {
     const grid::CellPlaceIndex cell_index{static_cast<std::uint32_t>(place)};
@@ -507,10 +302,10 @@ void CheckCellsBesideWalls(const EquationScene& scene) {
       continue;
     }
     const Vec3 centre = grid::ComputeCellCenter(tables, cell_index);
-    const bool is_beside_floor = centre.z < kCellWidth;
-    const bool is_beside_side_wall = centre.x < kCellWidth || centre.x > kBoxSide - kCellWidth || centre.y < kCellWidth
-        || centre.y > kBoxSide - kCellWidth;
-    const bool is_liquid_layer = centre.z < kTopHeight - kCellWidth;
+    const bool is_beside_floor = centre.z < kStepsCellWidth;
+    const bool is_beside_side_wall = centre.x < kStepsCellWidth || centre.x > kStepsBoxSide - kStepsCellWidth
+        || centre.y < kStepsCellWidth || centre.y > kStepsBoxSide - kStepsCellWidth;
+    const bool is_liquid_layer = centre.z < kStepsTopHeight - kStepsCellWidth;
     if (!is_liquid_layer || !(is_beside_floor || is_beside_side_wall)) {
       continue;
     }
@@ -527,12 +322,12 @@ void CheckCellsBesideWalls(const EquationScene& scene) {
     const grid::FacePlaceIndex face{static_cast<std::uint32_t>(place)};
     const Vec3 position = grid::ComputeFacePosition(tables, face);
     const Axis axis = grid::ToAxis(face);
-    const bool is_on_wall = (axis == Axis::kX && (position.x == 0.0 || position.x == kBoxSide))
-        || (axis == Axis::kY && (position.y == 0.0 || position.y == kBoxSide))
+    const bool is_on_wall = (axis == Axis::kX && (position.x == 0.0 || position.x == kStepsBoxSide))
+        || (axis == Axis::kY && (position.y == 0.0 || position.y == kStepsBoxSide))
         || (axis == Axis::kZ && position.z == 0.0);
-    const bool is_in_liquid_layer = position.z < kTopHeight - kCellWidth;
-    if (!is_on_wall || !is_in_liquid_layer || position.x < 0.0 || position.x > kBoxSide || position.y < 0.0
-        || position.y > kBoxSide) {
+    const bool is_in_liquid_layer = position.z < kStepsTopHeight - kStepsCellWidth;
+    if (!is_on_wall || !is_in_liquid_layer || position.x < 0.0 || position.x > kStepsBoxSide || position.y < 0.0
+        || position.y > kStepsBoxSide) {
       continue;
     }
     const FacePieceGeometry& piece = scene.geometry.face_pieces->data()[place];
@@ -567,7 +362,7 @@ void CheckHydrostaticJumps(const LayeredWorld& world, const BoundaryPlace& used_
   const EquationScene& scene = *world.scene;
   const grid::GridTables tables = scene.test_grid.grid.tables(RunOn::kCpu);
   const PressureArrays& arrays = ToPressureArrays(*scene.held.buffers);
-  const double velocity_bound = kDefaultSettings.max_volume_error_rate * kCellWidth;  // m/s.
+  const double velocity_bound = kDefaultSettings.max_volume_error_rate * kStepsCellWidth;  // m/s.
   EXPECT_LE(ComputeLargestConnectionSpeed(scene, run), velocity_bound);
   std::size_t boundary_connection_count = 0;
   for (std::uint32_t index = 0; index < run.equations.connection_count; ++index) {
@@ -583,17 +378,17 @@ void CheckHydrostaticJumps(const LayeredWorld& world, const BoundaryPlace& used_
     const grid::CellPlaceIndex high_cell = grid::FindCellHigh(tables, connection.face_piece_index);
     const double low_distance = used_boundary.column_height[FindColumnOfCell(tables, low_cell)]
         - grid::ComputeCellCenter(tables, low_cell).z;  // m, the low cell below the boundary.
-    const double high_distance = kCellWidth - low_distance;  // m, the high cell above it.
+    const double high_distance = kStepsCellWidth - low_distance;  // m, the high cell above it.
     const double expected_difference =
         ComputeHydrostaticDifference(world.low_density, world.high_density, low_distance, high_distance);
     const double solved_difference =
         run.pressure.values.data()[low_cell.value] - run.pressure.values.data()[high_cell.value];
     const double difference_bound =
-        velocity_bound * connection.face_density * kCellWidth / kStepDuration + kBoundarySurfaceTension * 1e-9;
+        velocity_bound * connection.face_density * kStepsCellWidth / kStepDuration + kBoundarySurfaceTension * 1e-9;
     EXPECT_NEAR(solved_difference, expected_difference, difference_bound)
         << "face place " << connection.face_piece_index.value;
   }
-  EXPECT_EQ(boundary_connection_count, kBoundaryPieceCount);
+  EXPECT_EQ(boundary_connection_count, kStepsBoundaryPieceCount);
 }
 
 // Water (1000 kg/m3) below the flat boundary at 0.2375 m, oil (800 kg/m3) above it to 0.6 m, one step of 0.005 s: the
@@ -602,7 +397,7 @@ void CheckHydrostaticJumps(const LayeredWorld& world, const BoundaryPlace& used_
 // check fails: its difference would be g (800 x 0.0125 + 1000 x 0.0375) = 466.0 Pa.
 TEST(TwoLiquidsOverSteps, FlatLayersAtRest_HydrostaticWithJump) {
   const std::unique_ptr<LayeredWorld> world =
-      BuildWorld(BuildFlatBoundary(kRestHeight), {.low = kWaterDensity, .high = kOilDensity});
+      BuildWorld(BuildFlatBoundary(kStepsRestHeight), {.low = kLayeredWaterDensity, .high = kLayeredOilDensity});
   ASSERT_NE(world, nullptr);
   CheckCellsBesideWalls(*world->scene);
   const BoundaryPlace used_boundary = world->boundary;
@@ -610,14 +405,16 @@ TEST(TwoLiquidsOverSteps, FlatLayersAtRest_HydrostaticWithJump) {
   ASSERT_TRUE(world->last_run->result.has_value());
   CheckHydrostaticJumps(*world, used_boundary, *world->last_run);
 
-  const double expected_difference = kEquationGravity * ((kWaterDensity * 0.0125) + (kOilDensity * 0.0375));
-  const double reversed_difference = kEquationGravity * ((kOilDensity * 0.0125) + (kWaterDensity * 0.0375));
+  const double expected_difference =
+      kEquationGravity * ((kLayeredWaterDensity * 0.0125) + (kLayeredOilDensity * 0.0375));
+  const double reversed_difference =
+      kEquationGravity * ((kLayeredOilDensity * 0.0125) + (kLayeredWaterDensity * 0.0375));
   EXPECT_NEAR(expected_difference, 416.925, 1e-9);
   EXPECT_NEAR(reversed_difference, 466.0, 0.1);
   // The solve's limit on one connection of face density 850 kg/m3 (share 0.25) over 0.05 m, as CheckHydrostaticJumps
   // derives it, Pa.
   const double difference_bound =
-      kDefaultSettings.max_volume_error_rate * kCellWidth * 850.0 * kCellWidth / kStepDuration;
+      kDefaultSettings.max_volume_error_rate * kStepsCellWidth * 850.0 * kStepsCellWidth / kStepDuration;
   const EquationScene& scene = *world->scene;
   const grid::GridTables tables = scene.test_grid.grid.tables(RunOn::kCpu);
   for (const MaterialBoundary& boundary : scene.arrays.material_boundaries) {
@@ -651,14 +448,14 @@ double ApplySteps(LayeredWorld& world, std::uint32_t step_count) {
 // 5e-7 m, so the first bound is not the one that holds the boundary; both are asserted.
 TEST(TwoLiquidsOverSteps, LighterLayerStaysFlatForHundredSteps) {
   const std::unique_ptr<LayeredWorld> world =
-      BuildWorld(BuildFlatBoundary(kRestHeight), {.low = kWaterDensity, .high = kOilDensity});
+      BuildWorld(BuildFlatBoundary(kStepsRestHeight), {.low = kLayeredWaterDensity, .high = kLayeredOilDensity});
   ASSERT_NE(world, nullptr);
   const double largest_speed = ApplySteps(*world, 100);
   ASSERT_GE(largest_speed, 0.0);
   EXPECT_EQ(world->step_count, 100U);
-  EXPECT_LE(largest_speed, kDefaultSettings.max_volume_error_rate * kCellWidth);
+  EXPECT_LE(largest_speed, kDefaultSettings.max_volume_error_rate * kStepsCellWidth);
   for (const double height : world->boundary.column_height) {
-    EXPECT_NEAR(height, kRestHeight, 1e-3 * kCellWidth);
+    EXPECT_NEAR(height, kStepsRestHeight, 1e-3 * kStepsCellWidth);
   }
 }
 
@@ -670,7 +467,7 @@ struct BumpAmplitudes {
 };
 
 BumpAmplitudes ApplyBumpSteps(LayeredWorld& world, std::uint32_t step_count) {
-  const double first_amplitude = 0.1 * kCellWidth;  // m.
+  const double first_amplitude = 0.1 * kStepsCellWidth;  // m.
   EXPECT_NEAR(ComputeBumpAmplitude(world.boundary), first_amplitude, 1e-12);
   const double largest_speed = ApplySteps(world, step_count);
   EXPECT_GE(largest_speed, 0.0);
@@ -689,7 +486,7 @@ BumpAmplitudes ApplyBumpSteps(LayeredWorld& world, std::uint32_t step_count) {
 // top is stable, so the bump does not grow: at most 1.05 of its first amplitude 0.1 w = 0.005 m.
 TEST(TwoLiquidsOverSteps, BumpUnderLighterLayer_DoesNotGrow) {
   const std::unique_ptr<LayeredWorld> world =
-      BuildWorld(BuildBumpBoundary(0.1 * kCellWidth), {.low = kWaterDensity, .high = kOilDensity});
+      BuildWorld(BuildBumpBoundary(0.1 * kStepsCellWidth), {.low = kLayeredWaterDensity, .high = kLayeredOilDensity});
   ASSERT_NE(world, nullptr);
   const BumpAmplitudes outcome = ApplyBumpSteps(*world, 100);
   std::cout << "[ INFO ] bump under lighter layer: amplitude " << outcome.amplitude << " of 0.1 w, largest deviation "
@@ -705,7 +502,7 @@ TEST(TwoLiquidsOverSteps, BumpUnderLighterLayer_DoesNotGrow) {
 // After 40 steps it is still inside them, and every step checks its list against the moved boundary.
 TEST(TwoLiquidsOverSteps, BumpUnderHeavierLayer_Grows) {
   const std::unique_ptr<LayeredWorld> world =
-      BuildWorld(BuildBumpBoundary(0.1 * kCellWidth), {.low = kOilDensity, .high = kWaterDensity});
+      BuildWorld(BuildBumpBoundary(0.1 * kStepsCellWidth), {.low = kLayeredOilDensity, .high = kLayeredWaterDensity});
   ASSERT_NE(world, nullptr);
   const BumpAmplitudes outcome = ApplyBumpSteps(*world, 40);
   std::cout << "[ INFO ] bump under heavier layer: amplitude " << outcome.amplitude << " of 0.1 w, largest deviation "
@@ -715,111 +512,19 @@ TEST(TwoLiquidsOverSteps, BumpUnderHeavierLayer_Grows) {
 
 // ---- An oil drop without gravity ----
 
-// The scene of the drop kDrop of oil (material 1, 800 kg/m3) in water (material 0, 1000 kg/m3) in the open-top box 0.3
-// x 0.3 x 0.4 m of the drop grid (24 x 24 x 32 cells of 0.0125 m, 18,432 cells): the liquid fills the box up to the
-// open top, which is air at atmosphere. No gravity: the velocity before pressure is 0 on every face place.
-// FindMaterialBoundaries gives the pieces of the sphere with the curvature of the formula fields. Null when a builder
-// or a stage failed.
+// The scene of the oil drop kDrop (BuildOilDropScene) and its solve.
 struct DropWorld {
   std::unique_ptr<EquationScene> scene;
   std::unique_ptr<ChainRun> run;
 };
 
 std::unique_ptr<DropWorld> BuildDropWorld(double curvature_sign) {
-  auto built_grid = BuildDropBoxGrid(RunOn::kCpu);
-  if (!built_grid.has_value()) {
-    return nullptr;
-  }
-  Sphere drop = kDrop;
-  auto all_liquids = BuildSurfaceFromFunction(built_grid->grid, ComputeDistanceInsideLiquid, &drop, 0.0);
-  auto water = BuildOneMaterialSurfaceFromFunction(
-      built_grid->grid,
-      0,
-      ComputeDistanceToWaterAroundSphere,
-      &drop,
-      kBoundarySurfaceTension
-  );
-  auto oil = BuildOneMaterialSurfaceFromFunction(
-      built_grid->grid,
-      1,
-      ComputeDistanceToOilSphere,
-      &drop,
-      kBoundarySurfaceTension
-  );
-  if (!all_liquids.has_value() || !water.has_value() || !oil.has_value()) {
-    return nullptr;
-  }
   auto drop_world = std::make_unique<DropWorld>();
-  drop_world->scene = std::make_unique<EquationScene>(std::move(*built_grid));
-  EquationScene& scene = *drop_world->scene;
-  const grid::StaggeredGrid& staggered_grid = scene.test_grid.grid;
-  const contact::DomainBox box = {
-      .low_corner = {.x = 0.0, .y = 0.0, .z = 0.0},
-      .high_corner = {.x = 0.3, .y = 0.3, .z = 0.4},
-  };
-  auto solid = BuildSolidFromFunction(staggered_grid, DistanceToOpenTopBox, nullptr, &box);
-  const std::uint32_t block_count = staggered_grid.counts().cell_blocks;
-  const BufferSizes sizes = {
-      .max_cells = block_count * 64,
-      .max_face_pieces = block_count * 240,
-      .max_corners = block_count * 125,
-      .max_air_pockets = 8,
-      .max_free_solids = 1,
-      .max_free_solid_pushes = 64,
-      .max_boundary_materials = 2,
-      .size_level_count = 1,
-  };
-  auto held = BuildHeldPressureBuffers(sizes, RunOn::kCpu);
-  auto arrays = BuildEquationSceneArrays(staggered_grid);
-  if (!solid.has_value() || !held.has_value() || !arrays.has_value()) {
+  drop_world->scene = BuildOilDropScene(curvature_sign);
+  if (drop_world->scene == nullptr) {
     return nullptr;
   }
-  scene.surface = std::move(*all_liquids);
-  scene.solid = std::move(*solid);
-  scene.held = std::move(*held);
-  scene.arrays = std::move(*arrays);
-  const LiquidSurfaceInputs surface_inputs = {
-      .grid = &staggered_grid,
-      .blocks = staggered_grid.all_blocks(),
-      .distance_to_surface = scene.surface.distances(),
-      .solids = scene.solid.coverage(),
-      .step_start_time = 0.0,
-      .step_duration = kStepDuration,
-      .surface_tension_max = 0.0,
-      .lightest_density = kEquationDensity,
-      .step_try = kEquationStepTry,
-  };
-  const std::expected<GeometrySnapshot, PressureFailure> geometry =
-      FindLiquidSurface(surface_inputs, *scene.held.buffers);
-  if (!geometry.has_value()) {
-    return nullptr;
-  }
-  scene.geometry = *geometry;
-  const MaterialBoundaryInputs boundary_inputs = {
-      .grid = &staggered_grid,
-      .blocks = staggered_grid.all_blocks(),
-      .geometry = scene.geometry,
-      .low_material = water->distances(),
-      .high_material = oil->distances(),
-      .surface_tension = kBoundarySurfaceTension,
-  };
-  const std::expected<std::span<const MaterialBoundary>, PressureFailure> boundaries =
-      FindMaterialBoundaries(boundary_inputs, *scene.held.buffers);
-  if (!boundaries.has_value()) {
-    return nullptr;
-  }
-  for (const MaterialBoundary& boundary : *boundaries) {
-    MaterialBoundary entry = boundary;
-    entry.surface_curvature *= curvature_sign;
-    scene.arrays.material_boundaries.push_back(entry);
-  }
-  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
-  for (std::size_t place = 0; place < ComputeCellPlaceCount(scene); ++place) {
-    const Vec3 centre = grid::ComputeCellCenter(tables, grid::CellPlaceIndex{static_cast<std::uint32_t>(place)});
-    scene.arrays.mixture_density.data()[place] =
-        ComputeRadiusAbout(drop, centre) < kDropRadius ? kOilDensity : kWaterDensity;
-  }
-  drop_world->run = SolveChain(scene);
+  drop_world->run = SolveChain(*drop_world->scene);
   return drop_world;
 }
 

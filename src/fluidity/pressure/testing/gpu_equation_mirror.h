@@ -37,6 +37,7 @@
 #include "fluidity/base/run_memory.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/pressure/air_pockets.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
@@ -61,6 +62,12 @@ struct GpuEquationMirror {
   grid::CellValues<double> bulk_stiffness;
   grid::CellValues<double> carried_pressure;
   grid::CellValues<double> added_volume_rate;
+  grid::CellValues<std::uint32_t> pocket_of_cell;  // Copies of the scene's air pocket arrays; empty without pockets.
+  grid::CellValues<double> gas_pressure_above_atmosphere;
+  grid::CellValues<std::uint8_t> holds_tracked_gas;
+  std::vector<AirPocket> pockets;  // CPU memory: the build reads the list of pockets on the CPU.
+  AirPockets air_pockets;  // Views of `pockets` and `pocket_of_cell`.
+  Buffer<MaterialBoundary> boundary_list;  // The scene's material boundaries on the GPU; empty without boundaries.
   std::unique_ptr<RunMemory> work_memory;  // The arrays of a test: BuildGpuCellValues and BuildGpuFaceValues take them.
   PressureBuffersHeld held;  // The buffers of the GPU, built for the grid's blocks.
   std::uint64_t arrays_step_try = 0;  // The kept mark, a CPU value.
@@ -69,9 +76,16 @@ struct GpuEquationMirror {
 };
 
 // Copies the inputs `cpu_inputs` of a scene on the CPU to a mirror over `gpu_grid`, which the same grid builder made
-// with the GPU as processor. Null when a copy failed or the scene has an air pocket, tracked gas or a material boundary
-// (a gtest failure is recorded, as the caller's expectations cannot see the reason).
-std::unique_ptr<GpuEquationMirror> BuildGpuEquationMirror(grid::TestGrid gpu_grid, const EquationInputs& cpu_inputs);
+// with the GPU as processor: the geometry, the arrays of the inputs, the air pockets and their gas arrays when
+// `cpu_inputs.air_pockets` is not null, and the list of material boundaries when it is not empty. Null when a copy
+// failed (a gtest failure is recorded, as the caller's expectations cannot see the reason). `work_array_count` is the
+// number of arrays of a test (BuildGpuCellValues and BuildGpuFaceValues) that the mirror has room for, each as big as
+// one array of a value for each face place; a scene too big for kGpuMirrorWorkArrayCount of them asks for fewer.
+std::unique_ptr<GpuEquationMirror> BuildGpuEquationMirror(
+    grid::TestGrid gpu_grid,
+    const EquationInputs& cpu_inputs,
+    std::size_t work_array_count = kGpuMirrorWorkArrayCount
+);
 
 // Builds a GPU array over the mirror's grid with the values `values` (one for each cell place), or none when the room
 // or a copy failed.

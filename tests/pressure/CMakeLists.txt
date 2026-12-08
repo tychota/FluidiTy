@@ -433,9 +433,33 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  pressure_scenes_on_gpu_functional_test
+  SOURCES
+  pressure_scenes_on_gpu.test.cc
+  LABEL
+  gpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+fluidity_add_test(
   pressure_scenes_one_piece_functional_test
   SOURCES
   pressure_scenes_one_piece.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+fluidity_add_test(
+  pressure_scenes_repeat_functional_test
+  SOURCES
+  pressure_scenes_repeat.test.cc
   LABEL
   cpu
   TIER

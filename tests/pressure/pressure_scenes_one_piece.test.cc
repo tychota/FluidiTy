@@ -21,10 +21,8 @@
 #include <utility>
 #include <vector>
 
-#include "fluidity/base/axis.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
-#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
@@ -33,7 +31,6 @@
 #include "fluidity/pressure/air_pockets.h"
 #include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/geometry_types.h"
-#include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
@@ -41,9 +38,9 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/surface_tension.h"
-#include "fluidity/pressure/testing/distance_to_surface_scenes.h"
 #include "fluidity/pressure/testing/drop_scenes.h"
 #include "fluidity/pressure/testing/held_values.h"
+#include "fluidity/pressure/testing/one_piece_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
@@ -52,7 +49,7 @@ namespace {
 // clang-tidy: a test expands one branch for each EXPECT_ macro, so a loop of checks counts as complex.
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 
-constexpr double kStepDuration = 0.01;  // s, the step of the column and the driven solid.
+constexpr double kStepDuration = kOnePieceStepDuration;  // s, the step of the column and the driven solid.
 constexpr double kPressureSentinel = 7.0e7;  // Pa, in every cell of the caller's pressure array before the solve.
 constexpr double kVelocitySentinel = 3.0e7;  // m/s, in every face place of the caller's velocity array before it.
 const SolveSettings kDefaultSettings;
@@ -135,17 +132,6 @@ std::unique_ptr<SolvedScene> SolveSceneWith(std::unique_ptr<EquationScene> scene
 // SolveSceneWith the default settings.
 std::unique_ptr<SolvedScene> SolveScene(std::unique_ptr<EquationScene> scene) {
   return SolveSceneWith(std::move(scene), kDefaultSettings);
-}
-
-// Writes `velocity` m/s on every face place of the axis `axis` of the scene's grid.
-void WriteVelocityBeforePressure(EquationScene& scene, Axis axis, double velocity) {
-  const std::size_t face_place_count =
-      std::size_t{scene.test_grid.grid.counts().cell_blocks} * grid::kFacePlacesPerBlock;
-  for (std::size_t place = 0; place < face_place_count; ++place) {
-    if (grid::ToAxis(grid::FacePlaceIndex{static_cast<std::uint32_t>(place)}) == axis) {
-      scene.arrays.velocity_before_pressure.data()[place] = velocity;
-    }
-  }
 }
 
 // ---- Readers of a solved scene ----
@@ -250,53 +236,6 @@ double ComputeSolidInflow(const SolvedScene& solved) {
 
 // ---- Hydrostatic column ----
 
-constexpr double kColumnCellWidth =
-    0.1;  // m, the cells of the uniform column and the small cells of the two-level one.
-constexpr double kColumnSide = 0.4;  // m, the box's two horizontal extents.
-constexpr double kColumnHeight = 0.6;  // m, the box's height; the liquid fills it only up to the surface height.
-
-enum class ColumnLayout : std::uint8_t {
-  kUniform,  // 4 x 4 x 6 cells of 0.1 m.
-  kTwoLevel,  // Cells of 0.2 m below z 0.4 m, cells of 0.1 m from there to the top.
-};
-
-double ComputeDistanceBelowHeight(Vec3 position, const void* context) {
-  return position.z - *static_cast<const double*>(context);
-}
-
-// The scene of the open-top box 0.4 x 0.4 x 0.6 m with liquid up to `surface_height` m, at rest but for gravity: every
-// Z face place has -g dt m/s before pressure. Null when a builder failed.
-std::unique_ptr<EquationScene> BuildColumnScene(ColumnLayout layout, double surface_height) {
-  const contact::DomainBox box = {
-      .low_corner = {.x = 0.0, .y = 0.0, .z = 0.0},
-      .high_corner = {.x = kColumnSide, .y = kColumnSide, .z = kColumnHeight},
-  };
-  const contact::DomainBox small_cells = {
-      .low_corner = {.x = 0.0, .y = 0.0, .z = 0.4},
-      .high_corner = {.x = kColumnSide, .y = kColumnSide, .z = kColumnHeight},
-  };
-  const Vec3 origin = {.x = 0.0, .y = 0.0, .z = 0.0};
-  auto built_grid = layout == ColumnLayout::kUniform
-      ? BuildBoxGrid(RunOn::kCpu, origin, kColumnCellWidth, {.x = 4, .y = 4, .z = 6})
-      : BuildTwoLevelGrid(RunOn::kCpu, origin, kColumnCellWidth, {.x = 2, .y = 2, .z = 3}, small_cells);
-  const SceneSpec spec = {
-      .distance_to_surface = ComputeDistanceBelowHeight,
-      .surface_context = &surface_height,
-      .surface_tension_max = 0.0,
-      .distance_to_solid = DistanceToOpenTopBox,
-      .solid_normal_velocity = nullptr,
-      .solid_context = &box,
-      .step_duration = kStepDuration,
-      .size_level_count = layout == ColumnLayout::kUniform ? 1U : 2U,
-  };
-  std::unique_ptr<EquationScene> scene = BuildLiquidScene(std::move(built_grid), spec);
-  if (scene == nullptr) {
-    return nullptr;
-  }
-  WriteVelocityBeforePressure(*scene, Axis::kZ, -kEquationGravity * kStepDuration);
-  return scene;
-}
-
 void CheckHydrostaticColumn(ColumnLayout layout, double surface_height) {
   const std::unique_ptr<SolvedScene> solved = SolveScene(BuildColumnScene(layout, surface_height));
   ASSERT_NE(solved, nullptr);
@@ -334,49 +273,6 @@ TEST(PressureScenesOnePiece, HydrostaticColumn_TwoSizeLevels_SurfaceInNextCell) 
 }
 
 // ---- Driven solid, swept volume ----
-
-constexpr double kBathLength = 0.8;  // m, the bath's extent along x.
-constexpr double kBathWidth = 0.4;  // m, the bath's extent along y.
-constexpr double kBathBoxHeight = 0.4;  // m, the box's height; the liquid fills it only up to kBathDepth.
-constexpr double kBathDepth = 0.27;  // m, the liquid's height.
-constexpr double kPlaneX = 0.05;  // m, the driven plane's position; the solid lies below it in x.
-constexpr double kPlaneSpeed = 0.1;  // m/s along +x.
-
-// The distance to the solid of the bath, m: the open-top box's sides and the driven plane x = kPlaneX, the solid below
-// it.
-double ComputeDistanceToBathSolid(Vec3 position, const void* context) {
-  return std::min(DistanceToOpenTopBox(position, context), position.x - kPlaneX);
-}
-
-// The normal velocity of the bath's solid, m/s along +axis: the plane's on an x face place at or below the plane (the
-// plane stands in for the domain's side_left), 0 on every other face place.
-double ComputeBathSolidVelocity(Vec3 face_position, Axis axis, const void* /*context*/) {
-  return axis == Axis::kX && face_position.x <= kPlaneX ? kPlaneSpeed : 0.0;
-}
-
-// The scene of the bath 0.8 x 0.4 x 0.4 m (open top) with liquid to kBathDepth, at rest and with no gravity, and the
-// plane pushing at kPlaneSpeed. Null when a builder failed.
-std::unique_ptr<EquationScene> BuildDrivenSolidScene() {
-  const contact::DomainBox box = {
-      .low_corner = {.x = 0.0, .y = 0.0, .z = 0.0},
-      .high_corner = {.x = kBathLength, .y = kBathWidth, .z = kBathBoxHeight},
-  };
-  const double surface_height = kBathDepth;
-  const SceneSpec spec = {
-      .distance_to_surface = ComputeDistanceBelowHeight,
-      .surface_context = &surface_height,
-      .surface_tension_max = 0.0,
-      .distance_to_solid = ComputeDistanceToBathSolid,
-      .solid_normal_velocity = ComputeBathSolidVelocity,
-      .solid_context = &box,
-      .step_duration = kStepDuration,
-      .size_level_count = 1,
-  };
-  return BuildLiquidScene(
-      BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, kColumnCellWidth, {.x = 8, .y = 4, .z = 4}),
-      spec
-  );
-}
 
 TEST(PressureScenesOnePiece, DrivenSolid_SweptVolume_LeavesThroughTheAirEnds) {
   const std::unique_ptr<SolvedScene> solved = SolveScene(BuildDrivenSolidScene());
@@ -684,63 +580,11 @@ TEST(SolvePressure, WritesStepArrays_TwoSizeLevels) {
 
 // ---- Static drop from particles (known open) ----
 
-constexpr double kParticleJitterInCellWidths = 0.2;  // Each coordinate of a jittered particle moves by up to this.
-constexpr std::uint64_t kParticleJitterSeed = 20261208;  // Fixes the jittered cloud.
-
-// The solve of the drop of `radius_in_cells` cell widths whose distance field comes from particles, as the scenes'
-// particle path builds a field: 8 particles in each cell whose centre is inside the drop (BuildCellEighthParticles,
-// lattice 2 x 2 x 2 or moved by `jitter`), radius 0.5 cell widths, ComputeDistanceToSurface on the CPU for the
-// all-liquids field with surface tension, then the stages of the chain as every other drop. Null when a builder or a
-// stage but the solve failed.
+// The solve of the drop of `radius_in_cells` cell widths whose distance field comes from particles
+// (BuildDropFromParticlesScene), then the stages of the chain as every other drop. Null when a builder or a stage but
+// the solve failed.
 std::unique_ptr<SolvedScene> SolveDropFromParticles(std::int32_t radius_in_cells, const EighthJitter& jitter) {
-  const DropShape drop = BuildDropShape(radius_in_cells);
-  const std::int32_t cell_count = ComputeDropCellCount(radius_in_cells);
-  const grid::CellCoord cell_counts = {.x = cell_count, .y = cell_count, .z = cell_count};
-  const DistanceCase distance_case = {
-      .name = "DropFromParticles",
-      .grid_kind = DistanceGridKind::kBox,
-      .box_cell_width = kDropCellWidth,
-      .box_cell_counts = cell_counts,
-      .material_is_counted = {1, 1},
-      .material_index = kAllLiquidMaterials,
-      .surface_tension_max = kDropSurfaceTension,
-      .drops = {drop},
-      .particle_jitter = jitter,
-  };
-  const std::expected<std::unique_ptr<DistanceScene>, PressureFailure> particles_scene =
-      BuildDistanceScene(RunOn::kCpu, distance_case);
-  if (!particles_scene.has_value()) {
-    return nullptr;
-  }
-  const DistanceScene& built_particles = **particles_scene;
-  const std::expected<SurfaceDistances, PressureFailure> distances =
-      ComputeDistanceToSurface(BuildDistanceInputs(built_particles), *built_particles.held.buffers);
-  if (!distances.has_value()) {
-    return nullptr;
-  }
-  const std::expected<DistanceFieldsOnCpu, PressureFailure> measured =
-      ReadDistanceFields(*distances, *built_particles.held.buffers);
-  if (!measured.has_value()) {
-    return nullptr;
-  }
-  const SceneSpec spec = {
-      .distance_to_surface = ComputeDistanceToDropSurface,
-      .surface_context = &drop,
-      .surface_tension_max = kDropSurfaceTension,
-      .distance_to_solid = ComputeDistanceToAbsentSolid,
-      .solid_normal_velocity = nullptr,
-      .solid_context = nullptr,
-      .step_duration = kDropStepDuration,
-      .size_level_count = 1,
-      .measured_distances = &*measured,
-  };
-  std::unique_ptr<EquationScene> scene =
-      BuildLiquidScene(BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, kDropCellWidth, cell_counts), spec);
-  if (scene == nullptr) {
-    return nullptr;
-  }
-  scene->arrays.surface_tension_with_air = kDropSurfaceTension;
-  return SolveScene(std::move(scene));
+  return SolveScene(BuildDropFromParticlesScene(radius_in_cells, jitter));
 }
 
 // What a drop's field gives at its surface, against the exact drop of the same radius R. Curvature ratios are the

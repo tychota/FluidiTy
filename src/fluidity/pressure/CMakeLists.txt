@@ -405,18 +405,23 @@ fluidity_add_test_library(
   fluidity_pressure_test_support
   SOURCES
   testing/air_pockets_scenes.cc
+  testing/blob_scenes.cc
   testing/box_scenes.cc
   testing/carried_pressure_scenes.cc
   testing/corner_places_reference.cc
   testing/curvature_cells_reference.cc
   testing/distance_to_surface_scenes.cc
   testing/drop_scenes.cc
+  testing/gas_and_layer_scenes.cc
   testing/gpu_equation_mirror.cc
   testing/ladder_scenes.cc
+  testing/layered_step_scenes.cc
   testing/liquid_surface_scenes.cc
   testing/material_boundary_scenes.cc
+  testing/one_piece_scenes.cc
   testing/open_sea_relaxation_scenes.cc
   testing/pressure_scenes.cc
+  testing/scene_runs.cc
   testing/volume_correction_scenes.cc
   LINKS
   fluidity_particles_test_support

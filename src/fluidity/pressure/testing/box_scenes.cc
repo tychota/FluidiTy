@@ -37,7 +37,7 @@ BufferSizes BuildSizesForBlocks(std::uint32_t block_count) {
   };
 }
 
-std::unique_ptr<BoxScene> BuildBoxScene(grid::CellCoord cell_count) {
+std::unique_ptr<BoxScene> BuildBoxScene(grid::CellCoord cell_count, BoxBuffers buffers) {
   auto built_grid = BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, kBoxCellWidth, cell_count);
   if (!built_grid.has_value()) {
     return nullptr;
@@ -46,13 +46,18 @@ std::unique_ptr<BoxScene> BuildBoxScene(grid::CellCoord cell_count) {
   scene->block_count = scene->test_grid.grid.counts().cell_blocks;
   auto snapshot = BuildEmptySnapshot(scene->test_grid.grid, kBoxStepDuration, 7);
   auto arrays = BuildEquationSceneArrays(scene->test_grid.grid);
-  auto held = BuildHeldPressureBuffers(BuildSizesForBlocks(scene->block_count), RunOn::kCpu);
-  if (!snapshot.has_value() || !arrays.has_value() || !held.has_value()) {
+  if (!snapshot.has_value() || !arrays.has_value()) {
     return nullptr;
   }
   scene->snapshot = std::move(*snapshot);
   scene->arrays = std::move(*arrays);
-  scene->held = std::move(*held);
+  if (buffers == BoxBuffers::kBuild) {
+    auto held = BuildHeldPressureBuffers(BuildSizesForBlocks(scene->block_count), RunOn::kCpu);
+    if (!held.has_value()) {
+      return nullptr;
+    }
+    scene->held = std::move(*held);
+  }
   return scene;
 }
 

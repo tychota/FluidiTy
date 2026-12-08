@@ -163,9 +163,15 @@ struct BoxScene {
   }
 };
 
+// What BuildBoxScene gives the scene besides its grid and arrays.
+enum class BoxBuffers : std::uint8_t {
+  kBuild,  // The pressure buffers of the scene's blocks on the CPU (`held`).
+  kLeaveOut,  // No buffers: `held` stays empty. For a box too big for them, whose arrays only a GPU mirror reads.
+};
+
 // Builds the box scene of `cell_count` cells of 0.1 m, every cell solid, every piece closed. Null when a builder
 // failed.
-std::unique_ptr<BoxScene> BuildBoxScene(grid::CellCoord cell_count);
+std::unique_ptr<BoxScene> BuildBoxScene(grid::CellCoord cell_count, BoxBuffers buffers = BoxBuffers::kBuild);
 
 // The full box of 4 x 4 x 4 cells of 0.1 m: every cell holds liquid, every inner piece is open, the sides are closed
 // and nothing can be squeezed (bulk stiffness +infinity), so the whole box is one sealed blob of 0.064 m3.
