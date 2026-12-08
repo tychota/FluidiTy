@@ -1,0 +1,47 @@
+docs/known-open-physics.md
+  s_692660330c23af::t_0dea75a21da41c 4-17
+src/fluidity/pressure/distance_to_surface_steps.h
+  s_692660330c23af::t_daf0860d9c4ef9 142-148
+src/fluidity/pressure/surface_tension.h
+  s_692660330c23af::t_675780522d03bb 49-52
+src/fluidity/pressure/testing/distance_to_surface_scenes.cc
+  s_692660330c23af::t_384b313ed433a7 291-292
+src/fluidity/pressure/testing/distance_to_surface_scenes.h
+  s_692660330c23af::t_e91e5816c0e108 19-20,26-27,100-101
+src/fluidity/pressure/testing/drop_scenes.cc
+  s_692660330c23af::t_63b76ab4907edc 5,21,30-43,62-65
+src/fluidity/pressure/testing/drop_scenes.h
+  s_692660330c23af::t_c42d797c29f358 24-25,49-50,61-66
+src/fluidity/pressure/testing/pressure_scenes.cc
+  s_692660330c23af::t_c3b9f4f1ecda55 171-200,210-212,214-216,238-243,245,255-257,353-354,365-368,372
+src/fluidity/pressure/testing/pressure_scenes.h
+  s_692660330c23af::t_31d957774b98b5 135-143,160-163,170-171,179-180
+src/fluidity/pressure/testing/pressure_scenes.test.cc
+  s_692660330c23af::t_8b5d470920955c 173-238
+tests/pressure/CMakeLists.txt
+  s_692660330c23af::t_ea36b17cd1da33 451-464
+tests/pressure/distance_to_surface_on_gpu.test.cc
+  s_692660330c23af::t_c81708de69e03f 166-171
+tests/pressure/distance_to_surface_sets.test.cc
+  s_692660330c23af::t_ff0f80d98d1f82 34,209-211,215-220,225-226,228-232,237-240,256-260,279,297-300,389
+tests/pressure/pressure_equations_on_gpu.test.cc
+  s_692660330c23af::t_3427cd008e47a4 17-22,58,358-361,558-594,606-618,698-728,732-741,743,745-747,759-761
+tests/pressure/pressure_scenes_one_piece.test.cc
+  s_692660330c23af::t_79f2f4ce92e232 17,36,43-44,551-557,559,685-858
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "340cc1504362d7be3e52afc17bf15d8ebb61cc76",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
