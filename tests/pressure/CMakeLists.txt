@@ -409,6 +409,36 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  pressure_scenes_one_piece_functional_test
+  SOURCES
+  pressure_scenes_one_piece.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+# Known-open physics (docs/known-open-physics.md): the disabled test runs as an entry of its own and must fail.
+if(BUILD_TESTING)
+  add_test(
+    NAME PressureScenesOnePiece.DrivenSolidReceivingVolume_KnownOpen
+    COMMAND
+      pressure_scenes_one_piece_functional_test
+      --gtest_filter=PressureScenesOnePiece.DISABLED_DrivenSolidReceivingVolume_KnownOpen
+      --gtest_also_run_disabled_tests
+  )
+  set_tests_properties(
+    PressureScenesOnePiece.DrivenSolidReceivingVolume_KnownOpen
+    PROPERTIES
+      WILL_FAIL TRUE
+      LABELS "cpu;pressure;functional;known_open"
+      TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
+  )
+endif()
+
+fluidity_add_test(
   validity_marks_across_stages_functional_test
   SOURCES
   validity_marks_across_stages.test.cc
