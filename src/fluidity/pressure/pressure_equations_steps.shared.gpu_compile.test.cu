@@ -11,10 +11,12 @@
 // ApplyConnectionEntryAt, ApplyPiecesToBalanceOfEquation, the label joins, the numbering and classes of the blobs, the
 // run partials and totals, the right-hand side of an equation, the blob rates, ApplyAddedRateCheckAt,
 // ApplyBlobOfCellAt, ApplyBoundaryListCheckAt, ComputeHasSurfaceTensionTerm,
-// ComputeSurfaceTensionTermCountOfChunkAt and the three steps of the equation indexes of a geometry alone), and
-// the functions they use, in GPU code. A shared header that includes a CPU-only header
-// fails to compile in the CUDA container. That compile is the proof; the test only takes the function's address, which
-// needs no GPU.
+// ComputeSurfaceTensionTermCountOfChunkAt, the sealed gas functions (ComputeSealedGasBlobOfCell,
+// ComputeSumOverBlobConnections, ComputeSealedGasBlobAt, ComputeSealedGasTermOfRow, ComputeSealedGasRightSideOfRow,
+// ComputeLiquidEquationOfConnection, ComputeSealedGasBlobFailureKey) and the three steps of the equation indexes of a
+// geometry alone), and the functions they use, in GPU code. A shared header that includes a CPU-only header fails to
+// compile in the CUDA container. That compile is the proof; the test only takes the function's address, which needs no
+// GPU.
 
 #include <gtest/gtest.h>
 
@@ -65,6 +67,14 @@ __global__ void ApplyEveryEquationStep(
   ApplyMaterialFaceToBalances(material_face, equations);
   values[9] =
       values[9] + material_face.coefficients.flow_per_pressure + ComputeMaterialFaceTermOfRow(*arrays, item, values);
+  // The sealed gas blob of C2 (b): its blob, divisor and right side, its terms of a row and its failure key.
+  values[9] = values[9] + static_cast<double>(ComputeSealedGasBlobOfCell(*call, item));
+  const SealedGasBlobResult sealed_gas =
+      ComputeSealedGasBlobAt(*arrays, arrays->sealed_gas_blobs[0], 0, call->step_duration);
+  values[9] = values[9] + sealed_gas.divisor + sealed_gas.right_side + ComputeSealedGasTermOfRow(*arrays, item, values)
+      + ComputeSealedGasRightSideOfRow(*arrays, item)
+      + static_cast<double>(ComputeLiquidEquationOfConnection(connections[item]));
+  failure_keys[item] = failure_keys[item] + ComputeSealedGasBlobFailureKey(item);
   // The blob functions of step 16.
   values[10] = ComputeStartOfRightHandSide(equations[item]);
   ApplyConnectionToRightHandSides(connections[item], values);

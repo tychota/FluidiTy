@@ -637,7 +637,7 @@ TEST(BuildPressureEquations, ABadGeometryValueAtAConnection_IsReportedAtItsPiece
   EXPECT_TRUE(BuildPressureEquations(scene->inputs(), *scene->held.buffers).has_value());
 }
 
-TEST(BuildPressureEquations, UnsupportedGasGroupInputs_AreBadInput) {
+TEST(BuildPressureEquations, GasGroupAndFaceInputsBeyondTheBuffers_AreBadInput) {
   std::unique_ptr<HandScene> scene = BuildHandScene();
   ASSERT_NE(scene, nullptr);
   scene->MakeLiquid({.x = 1, .y = 1, .z = 1});

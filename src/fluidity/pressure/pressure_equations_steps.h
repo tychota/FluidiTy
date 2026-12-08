@@ -17,12 +17,17 @@
 //   its connections. A free solid adds a term to the equations of the cells that push on it, dt (K J) (J^T M J)^-1 (K
 //   J)^T: the pushes of a cell give the force and torque the solid feels per pascal, G turns them into a change of the
 //   solid's velocity, and the same pushes read it back as a flow.
-//   Air end, in order of precedence: the pressure of the tracked gas in the air cell when that cell holds tracked
-//   gas, else the pressure of the air pocket the air cell belongs to, else the atmosphere (0 Pa above it, also beyond
-//   the grid's edge). The surface tension adds sigma times the curvature of the liquid cell on the other end.
-//   Example: a liquid cell of density 1000 kg/m3 and width 0.05 m under an air cell in an enclosed pocket of
-//   200 Pa, with a surface curvature of 2 1/m and sigma 0.03 N/m: the connection is a face piece between them; its
-//   face density is 1000 kg/m3 and its reference pressure 200 + 0.03 x 2 = 200.06 Pa.
+//   Air end, in order of precedence: the sealed gas blob the air cell belongs to (its gas pressure above the
+//   background; the blob's own pressure is one more unknown, which the solve eliminates), else the pressure of the
+//   tracked gas in the air cell when that cell holds tracked gas, else the pressure of the air pocket the air cell
+//   belongs to, else the atmosphere (0 Pa above it, also beyond the grid's edge). The surface tension adds sigma times
+//   the curvature of the liquid cell on the other end. A sealed gas blob j has a squeeze allowance S_j, a divisor D_j =
+//   S_j + the sum of g over its connections and a right side r_j. Eliminating its pressure leaves each cell row that
+//   touches it the right-side term g r_j / D_j and, in the operator, the rank-one term - (g / D_j) (the sum of g p over
+//   the blob's connections); the cell keeps each g in its own weight once, as for any air end. Example: a liquid cell
+//   of density 1000 kg/m3 and width 0.05 m under an air cell in an enclosed pocket of 200 Pa, with a surface curvature
+//   of 2 1/m and sigma 0.03 N/m: the connection is a face piece between them; its face density is 1000 kg/m3 and its
+//   reference pressure 200 + 0.03 x 2 = 200.06 Pa.
 //
 // Words:
 //   equation cell      a cell of content kLiquid or kGas
@@ -51,22 +56,27 @@
 //          ComputeRunPartialOfBlobAt, ComputeTotalOfBlobAt, ComputeRightHandSideOfEquation, ApplyRightHandSideAt,
 //          ApplyBlobRateAt, ApplyAddedRateCheckAt, ApplyBlobOfCellAt, kPassBoundaryList,
 //          ComputeBoundaryListFailureKey, ApplyBoundaryListCheckAt, WriteEquationCountOfBlockAt,
-//          ApplyEquationCountsToOffsets, ApplyEquationIndexesOfBlockAt and the Find...FailureIfKeyMatches of each pass
+//          ApplyEquationCountsToOffsets, ApplyEquationIndexesOfBlockAt, ComputeSealedGasBlobOfCell,
+//          ComputeSumOverBlobConnections, SealedGasBlobResult, ComputeSealedGasBlobAt, ComputeSealedGasTermOfRow,
+//          ComputeSealedGasRightSideOfRow, ComputeLiquidEquationOfConnection, kPassSealedGasBlobs,
+//          ComputeSealedGasBlobFailureKey and the Find...FailureIfKeyMatches of each pass
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), GridTables, FacePieceKind,
 //          ComputeCellWidth, ToSizeLevel, FindCellLow, FindCellHigh (grid/grid_tables.h), FindFacePieces
 //          (grid/touching_cells.h), the id types (grid/grid_ids.h), ComputeFaceDensity, ComputeConnectionCoefficients,
-//          ComputeMaterialFaceCoefficients (pressure/cell_equation_math.h), CellGeometry, FacePieceGeometry,
-//          CellContent (pressure/geometry_types.h), ComputeUnraisedLiquidShare (pressure/geometry_clip_math.h),
-//          CellEquation, CellConnection, MaterialBoundary, FreeSolidPush, kNoEquation
-//          (pressure/pressure_equation_types.h), GuidedInverseMass (pressure/free_solid_guide_math.h), Vec3
-//          (base/vec3.h), PressureError, PressureFailure (pressure/pressure_error.h), ToPressureFailureKey,
-//          kFailureKeyPassLimit (pressure/pressure_status_record.h)
+//          ComputeMaterialFaceCoefficients, ComputeGasSqueezeAllowance (pressure/cell_equation_math.h), CellGeometry,
+//          FacePieceGeometry, CellContent (pressure/geometry_types.h), ComputeUnraisedLiquidShare
+//          (pressure/geometry_clip_math.h), CellEquation, CellConnection, MaterialBoundary, FreeSolidPush,
+//          SealedGasBlob, kNoEquation, kNoBlob (pressure/pressure_equation_types.h), math::TreeSumOf
+//          (base/tree_sum.h), GuidedInverseMass (pressure/free_solid_guide_math.h), Vec3 (base/vec3.h),
+//          PressureError, PressureFailure (pressure/pressure_error.h), ToPressureFailureKey, kFailureKeyPassLimit
+//          (pressure/pressure_status_record.h)
 // Used by: the CPU half of BuildPressureEquations (pressure/pressure_equations_cpu.cc), its GPU half
 //          (pressure/pressure_equations_gpu.cu) and the tests of the steps
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure>
 
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 
@@ -116,6 +126,10 @@ static_assert(
     kPassPushes < kPassBlobRightHandSides && kPassBlobRightHandSides < kPassBlobs && kPassBlobs < kFailureKeyPassLimit,
     "a pass number must fit the failure key"
 );
+// The pass of the sealed gas blobs, after the blobs' own pass: the divisor and the right side of each sealed gas blob
+// (the blob index), whose sums need every connection and every class of the build.
+inline constexpr std::uint32_t kPassSealedGasBlobs = 9;
+static_assert(kPassBlobs < kPassSealedGasBlobs && kPassSealedGasBlobs < kFailureKeyPassLimit, "a pass number must fit");
 
 // The pocket index of a cell that is in no air pocket: the value of kNoAirPocket (pressure/air_pockets.h), which
 // this shared header cannot include.
@@ -155,6 +169,15 @@ struct EquationArrays {
   const std::uint32_t* material_face_end_low = nullptr;
   const std::uint32_t* material_face_end_high = nullptr;
   std::uint32_t material_face_count = 0;
+  // The sealed gas blobs of the build (C2 (b)): sealed_gas_blob_count entries in each of the first three arrays, 0 and
+  // null pointers without blobs. The input blobs; the divisor D = S + the sum of g over the blob's connections, in
+  // m3/(Pa s); the right side r, in m3/s. blob_of_connection has one entry for each face place: the blob that the
+  // connection at that face place leads to, kNoBlob for every other face place.
+  const SealedGasBlob* sealed_gas_blobs = nullptr;
+  const double* sealed_gas_divisors = nullptr;
+  const double* sealed_gas_right_sides = nullptr;
+  const std::uint32_t* blob_of_connection = nullptr;
+  std::uint32_t sealed_gas_blob_count = 0;
   std::uint32_t cell_block_count = 0;  // The cell blocks of the grid: equation_of_cell has 64 of each.
   // The grid's tables on the processor of the build, kept for the GPU half of ApplyAddedVolumeRate, whose right-hand
   // sides read the face pieces of each cell. Valid while the equations are.
@@ -199,6 +222,12 @@ struct EquationCall {
   // The blocking-material faces of the call, by input order; null with a count of 0 for none.
   const BlockingMaterialFace* blocking_material_faces = nullptr;
   std::uint32_t blocking_material_face_count = 0;
+  // The sealed gas blobs of the call (C2 (b)): by cell place, the index of the blob an air cell belongs to, kNoBlob
+  // elsewhere, and the gas pressure above the background of each cell (Pa). Both null: no blobs. Every index is below
+  // sealed_gas_blob_count.
+  const std::uint32_t* sealed_gas_blob_of_cell = nullptr;
+  const double* gas_pressure_above_background = nullptr;
+  std::uint32_t sealed_gas_blob_count = 0;
 };
 
 // Says whether a cell of this content has an equation: a cell of liquid or gas.
@@ -351,15 +380,40 @@ struct AirPressureResult {
   double pressure = 0;  // Pa above the atmosphere, surface tension not included.
 };
 
+// Gives the sealed gas blob that the cell at `cell_place` belongs to, or kNoBlob: for a cell beyond the grid's edge
+// (kNoIndex), for a call with no sealed gas blobs, and for a cell that belongs to none. Reads no value of the blob.
+FLUIDITY_CPU_AND_GPU constexpr std::uint32_t
+ComputeSealedGasBlobOfCell(const EquationCall& call, std::uint32_t cell_place) noexcept {
+  const bool has_blobs = call.sealed_gas_blob_of_cell != nullptr && call.gas_pressure_above_background != nullptr;
+  if (!has_blobs || cell_place == grid::kNoIndex) {
+    return kNoBlob;
+  }
+  return call.sealed_gas_blob_of_cell[cell_place];
+}
+
 // Computes the pressure above the atmosphere at an air end (Pa), without surface tension, in this order of precedence:
+// the gas pressure above the background of the air cell when the cell belongs to a sealed gas blob (the blob's own
+// pressure is not in it: the connection is a blob connection, whose other end is that pressure plus this one); else
 // the pressure of the tracked gas in the air cell when that cell holds tracked gas; else the pressure of the air
 // pocket the air cell belongs to; else 0. `air_cell` is the cell place of the air end, or kNoIndex beyond the grid's
 // edge, which gives 0. The liquid cell's own pocket is never read: a liquid surface cell may carry a pocket index.
-// Fails: kBadInput  a pocket index that names no pocket (not below pocket_count), or a pressure that is not finite
+// Fails: kBadInput  a blob index or a pocket index that names no blob or pocket (not below the count), or a pressure
+//                   that is not finite
 FLUIDITY_CPU_AND_GPU inline AirPressureResult
 ComputeAirPressure(const EquationCall& call, std::uint32_t air_cell) noexcept {
   if (air_cell == grid::kNoIndex) {
     return {};
+  }
+  const std::uint32_t sealed_gas_blob = ComputeSealedGasBlobOfCell(call, air_cell);
+  if (sealed_gas_blob != kNoBlob) {
+    if (sealed_gas_blob >= call.sealed_gas_blob_count) {
+      return {.error = PressureError::kBadInput, .magnitude = static_cast<double>(sealed_gas_blob)};
+    }
+    const double gas_pressure = call.gas_pressure_above_background[air_cell];
+    if (!math::IsFinite(gas_pressure)) {
+      return {.error = PressureError::kBadInput, .magnitude = gas_pressure};
+    }
+    return {.pressure = gas_pressure};
   }
   double pressure = 0.0;
   const bool does_cell_hold_gas = call.holds_tracked_gas != nullptr && call.holds_tracked_gas[air_cell] != 0;
@@ -384,6 +438,8 @@ struct ConnectionResult {
   double magnitude = 0;  // The offending value when error is not kNone.
   bool is_connection = false;  // false: the piece is no connection, and `connection` is not set.
   CellConnection connection{};
+  // The sealed gas blob whose air cell is the connection's air end, kNoBlob for any other connection.
+  std::uint32_t sealed_gas_blob = kNoBlob;
 };
 
 // The equation of one end of a face piece, or the error that stopped it.
@@ -642,6 +698,8 @@ FLUIDITY_CPU_AND_GPU inline PieceCheck ApplyBetweenCellTerms(
 //   density is the liquid cell's alone, there is no jump, and the reference pressure is ComputeAirPressure plus
 //   sigma_with_air x the curvature at the crossing of the piece (ComputeCurvatureAtCrossing, with the piece's
 //   liquid_share), so the surface tension is counted once, at the surface and not at the centre of the liquid cell.
+//   An air end whose air cell belongs to a sealed gas blob makes a blob connection: `sealed_gas_blob` of the result
+//   is that blob, and the reference pressure holds the blob's gas pressure above the background, not its own pressure.
 // Units: m2, kg/m3, (m/s)/Pa, m3/(Pa s), Pa, m3/s, m/s as the fields of CellConnection say.
 // Requires: `face_place` is below the face places of the grid; the arrays of `call` hold every place they are read at.
 // Fails: kInternalFault  the ends of the piece disagree with its kind, a cell place that is not below cell_place_count,
@@ -717,7 +775,11 @@ ComputeConnectionAt(const EquationCall& call, std::uint32_t face_place) noexcept
   }
   connection.velocity_per_pressure = coefficients.velocity_per_pressure;
   connection.flow_per_pressure = coefficients.flow_per_pressure;
-  return {.is_connection = true, .connection = connection};
+  return {
+      .is_connection = true,
+      .connection = connection,
+      .sealed_gas_blob = is_between_equations ? kNoBlob : ComputeSealedGasBlobOfCell(call, air_cell),
+  };
 }
 
 // The flow of one face piece before pressure, or the error that stopped it.
@@ -996,14 +1058,184 @@ FLUIDITY_CPU_AND_GPU inline double ComputeFreeSolidTermOfRow(
   return term;
 }
 
+// Gives the equation of the liquid end of a connection that has an air end: the low equation when the low end is an
+// equation cell, else the high one.
+FLUIDITY_CPU_AND_GPU constexpr std::uint32_t ComputeLiquidEquationOfConnection(
+    const CellConnection& connection
+) noexcept {
+  return connection.equation_low != kNoEquation ? connection.equation_low : connection.equation_high;
+}
+
+// Adds term_of(connection) over the connections of the sealed gas blob `blob` in the fixed order of the per-group rule
+// (design step 20): one partial for each cell block that holds a face place of one of the blob's connections, the
+// block's connections in ascending face place, then math::TreeSumOf over the partials in ascending cell block. The
+// block of a connection is the cell block of its face place (ToCellBlockIndex). A blob with no connection gives +0.0.
+// Method: step 1 counts the partials (a run of connections of one block is one partial) and step 2 hands them to the
+//   tree one at a time, in order, each partial being the sum of the next run. No array of partials is kept.
+// Units: those of term_of, which is called once for each connection of the blob, in ascending face place.
+// Requires: arrays.blob_of_connection holds an entry for every face place of the connections, and arrays.connections
+//   ascend by face place (the build's order).
+// clang-tidy: the blob index and the term function are two different arguments.
+template <typename TermOf>
+  requires std::invocable<TermOf&, const CellConnection&>
+FLUIDITY_CPU_AND_GPU double
+ComputeSumOverBlobConnections(const EquationArrays& arrays, std::uint32_t blob, TermOf term_of) noexcept {
+  // Step 1: the number of runs of one cell block among the blob's connections.
+  std::uint32_t partial_count = 0;
+  std::uint32_t last_block = grid::kNoIndex;
+  for (std::uint32_t index = 0; index < arrays.connection_count; ++index) {
+    const grid::FacePlaceIndex face = arrays.connections[index].face_piece_index;
+    if (arrays.blob_of_connection[face.value] != blob) {
+      continue;
+    }
+    const std::uint32_t block = grid::ToCellBlockIndex(face).value;
+    if (block != last_block) {
+      ++partial_count;
+      last_block = block;
+    }
+  }
+  // Step 2: the tree reads the partials in index order, so one cursor over the connections serves every call.
+  std::uint32_t next_connection = 0;
+  return math::TreeSumOf(partial_count, [&arrays, blob, &term_of, &next_connection](std::size_t /*partial*/) {
+    double partial_sum = 0.0;
+    std::uint32_t block_of_run = grid::kNoIndex;
+    while (next_connection < arrays.connection_count) {
+      const CellConnection& connection = arrays.connections[next_connection];
+      if (arrays.blob_of_connection[connection.face_piece_index.value] != blob) {
+        ++next_connection;
+        continue;
+      }
+      const std::uint32_t block = grid::ToCellBlockIndex(connection.face_piece_index).value;
+      if (block_of_run != grid::kNoIndex && block != block_of_run) {
+        break;
+      }
+      block_of_run = block;
+      partial_sum = partial_sum + term_of(connection);
+      ++next_connection;
+    }
+    return partial_sum;
+  });
+}
+
+// The divisor and the right side of one sealed gas blob, or the error that stopped it.
+struct SealedGasBlobResult {
+  PressureError error = PressureError::kNone;
+  double magnitude = 0;  // The offending value when error is not kNone.
+  double divisor = 0;  // m3/(Pa s): D = S + the sum of g over the blob's connections, above 0.
+  double right_side = 0;  // m3/s: r = inflow + heat + boundary + S c - the sum of g ref.
+};
+
+// Computes the divisor D and the right side r of the sealed gas blob number `blob_index` (C2 (b)), from the
+// connections of `arrays` that lead to it (arrays.blob_of_connection): with S = ComputeGasSqueezeAllowance of the blob,
+// c = its pressure_above_atmosphere and, for each connection c, g = flow_per_pressure and ref = reference_pressure,
+//   D = S + sum of g,
+//   r = inflow + heat_volume_rate + boundary_volume_rate + S c - sum of g ref, added in this order,
+//   inflow = sum of - s (open_area velocity_before_pressure + solid_volume_rate), s = +1 when the air end of the
+//   connection is its low end (the flow along +axis then leaves the gas), else -1.
+// Each sum is ComputeSumOverBlobConnections. The build checks the values of the blob before this runs: gas_volume,
+// background_pressure and heat_ratio finite and above 0, the pressure and the two rates finite.
+// Units: m3/(Pa s) for D, m3/s for r; step_duration in s.
+// Fails: kNotFinite  S, D or r is not finite, or D is not above 0 (magnitude the value)
+// clang-tidy: the blob's index and the step duration are two different quantities, in that order.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline SealedGasBlobResult ComputeSealedGasBlobAt(
+    const EquationArrays& arrays,
+    const SealedGasBlob& blob,
+    std::uint32_t blob_index,
+    double step_duration
+) noexcept {
+  const double squeeze_allowance =
+      ComputeGasSqueezeAllowance(blob.gas_volume, blob.background_pressure, blob.heat_ratio, step_duration);
+  if (!math::IsFinite(squeeze_allowance)) {
+    return {.error = PressureError::kNotFinite, .magnitude = squeeze_allowance};
+  }
+  const double weight_sum = ComputeSumOverBlobConnections(arrays, blob_index, [](const CellConnection& connection) {
+    return connection.flow_per_pressure;
+  });
+  const double divisor = squeeze_allowance + weight_sum;
+  if (!math::IsFinite(divisor) || !(divisor > 0.0)) {
+    return {.error = PressureError::kNotFinite, .magnitude = divisor};
+  }
+  const double inflow = ComputeSumOverBlobConnections(arrays, blob_index, [](const CellConnection& connection) {
+    const double flow = (connection.open_area * connection.velocity_before_pressure) + connection.solid_volume_rate;
+    return connection.equation_low == kNoEquation ? 0.0 - flow : flow;
+  });
+  const double reference_sum = ComputeSumOverBlobConnections(arrays, blob_index, [](const CellConnection& connection) {
+    return connection.flow_per_pressure * connection.reference_pressure;
+  });
+  double right_side = inflow + blob.heat_volume_rate;
+  right_side = right_side + blob.boundary_volume_rate;
+  right_side = right_side + (squeeze_allowance * blob.pressure_above_atmosphere);
+  right_side = right_side - reference_sum;
+  if (!math::IsFinite(right_side)) {
+    return {.error = PressureError::kNotFinite, .magnitude = right_side};
+  }
+  return {.divisor = divisor, .right_side = right_side};
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// Computes the rank-one term of the sealed gas blobs in the row of the equation `equation_index` (m3/s): for each
+// connection of the cell that leads to a blob j, by ascending face_piece_index, - (g / D_j) (the sum over the blob's
+// connections of g p), the sum being ComputeSumOverBlobConnections of g times the pressure of each connection's liquid
+// cell (`pressures` is Pa by equation index). 0 for a cell with no blob connection. The own weight of the cell holds
+// each g already, once, so this term only takes away the part that the blob's pressure carries. The full row of the
+// operator is ComputeRowOfProduct plus this term; the ladder leaves it out.
+// Units: m3/s. Reads every connection, so a loop over the equations is the reference form, not the one of the solve.
+FLUIDITY_CPU_AND_GPU inline double ComputeSealedGasTermOfRow(
+    const EquationArrays& arrays,
+    std::uint32_t equation_index,
+    const double* pressures
+) noexcept {
+  double term = 0.0;
+  if (arrays.sealed_gas_blob_count == 0) {
+    return term;
+  }
+  for (std::uint32_t index = 0; index < arrays.connection_count; ++index) {
+    const CellConnection& connection = arrays.connections[index];
+    const std::uint32_t blob = arrays.blob_of_connection[connection.face_piece_index.value];
+    if (blob == kNoBlob || ComputeLiquidEquationOfConnection(connection) != equation_index) {
+      continue;
+    }
+    const double blob_sum = ComputeSumOverBlobConnections(arrays, blob, [pressures](const CellConnection& other) {
+      return other.flow_per_pressure * pressures[ComputeLiquidEquationOfConnection(other)];
+    });
+    term = term - ((connection.flow_per_pressure / arrays.sealed_gas_divisors[blob]) * blob_sum);
+  }
+  return term;
+}
+
+// Computes the right-side term of the sealed gas blobs in the row of the equation `equation_index` (m3/s): for each
+// connection of the cell that leads to a blob j, by ascending face_piece_index, + g r_j / D_j, with r_j and D_j the
+// blob's right side and divisor. 0 for a cell with no blob connection. The term g ref of the connection is not here: it
+// is the air-end term of the row, as for any air end.
+FLUIDITY_CPU_AND_GPU inline double
+ComputeSealedGasRightSideOfRow(const EquationArrays& arrays, std::uint32_t equation_index) noexcept {
+  double term = 0.0;
+  if (arrays.sealed_gas_blob_count == 0) {
+    return term;
+  }
+  for (std::uint32_t index = 0; index < arrays.connection_count; ++index) {
+    const CellConnection& connection = arrays.connections[index];
+    const std::uint32_t blob = arrays.blob_of_connection[connection.face_piece_index.value];
+    if (blob == kNoBlob || ComputeLiquidEquationOfConnection(connection) != equation_index) {
+      continue;
+    }
+    term = term
+        + ((connection.flow_per_pressure * arrays.sealed_gas_right_sides[blob]) / arrays.sealed_gas_divisors[blob]);
+  }
+  return term;
+}
+
 // Computes the left-hand side of the equation `equation_index` for the pressure vector `pressures` (Pa, by equation
 // index), without the free-solid term, which the caller gives as `free_solid_term` (m3/s, ComputeFreeSolidTermOfRow):
 //   squeeze_allowance p + sum over the cell's connections, by ascending face_piece_index, of flow_per_pressure (p -
 //   p_other) + the term of its blocking-material faces (ComputeMaterialFaceTermOfRow) + free_solid_term, added in that
 //   order,
 // with p_other the pressure of the other equation, or 0 at an air end: the operator is linear, and the reference
-// pressure of an air end is in the right-hand side (ComputeRightHandSideOfRow). Reads every connection, so a loop over
-// the equations costs equation_count x connection_count: this is the reference form, not the one of the solve.
+// pressure of an air end is in the right-hand side (ComputeRightHandSideOfRow). A connection to a sealed gas blob is
+// an air end here, so its g is in the product once; the blob's rank-one term is not: the caller adds
+// ComputeSealedGasTermOfRow, or leaves it out, as the ladder does. Reads every connection, so a loop over the
+// equations costs equation_count x connection_count: this is the reference form, not the one of the solve.
 // Units: m3/s. The result is not checked for overflow: the solve must check it is finite (kNotFinite, with the cell).
 FLUIDITY_CPU_AND_GPU inline double ComputeRowOfProduct(
     const EquationArrays& arrays,
@@ -1031,7 +1263,8 @@ FLUIDITY_CPU_AND_GPU inline double ComputeRowOfProduct(
 // Computes the right-hand side of the equation `equation_index` (m3/s), in the design's order:
 //   added_volume_rate + flow_imbalance_before_pressure + squeeze_allowance carried_pressure, then for each connection
 //   of the cell by ascending face_piece_index - s flow_per_pressure pressure_jump, and at an air end
-//   + flow_per_pressure reference_pressure.
+//   + flow_per_pressure reference_pressure, then the terms of its sealed gas blobs (ComputeSealedGasRightSideOfRow),
+//   g r_j / D_j for each connection to blob j.
 // s = +1 at the low cell of a piece and -1 at the high cell. The free-solid term is not here: its motion before
 // pressure is in solid_volume_rate (and the joint solve's own right-hand side).
 // The build does not compute this value, so it does not check it: a product that overflows (squeeze_allowance times
@@ -1056,7 +1289,7 @@ ComputeRightHandSideOfRow(const EquationArrays& arrays, std::uint32_t equation_i
       rhs = rhs + (connection.flow_per_pressure * connection.reference_pressure);
     }
   }
-  return rhs;
+  return rhs + ComputeSealedGasRightSideOfRow(arrays, equation_index);
 }
 
 // The order of BlobClass is the order of strength: the smaller value is the stronger class.
@@ -1161,6 +1394,12 @@ FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeBlobRightHandSideFailureKey(
 // has the lower key, so the lower blob's failure is the one reported.
 FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeBlobFailureKey(std::uint64_t first_cell_place) noexcept {
   return ToPressureFailureKey(kPassBlobs, first_cell_place, 0, 1);
+}
+
+// The failure key of the sealed gas blob number `blob_index` (pass kPassSealedGasBlobs): the lower blob has the lower
+// key, so the lower blob's failure is the one reported.
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeSealedGasBlobFailureKey(std::uint64_t blob_index) noexcept {
+  return ToPressureFailureKey(kPassSealedGasBlobs, blob_index, 0, 1);
 }
 
 // The failure of the blob whose first cell is `first_cell_place` whose check returned `error`: cell_index is that

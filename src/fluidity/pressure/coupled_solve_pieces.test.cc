@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -665,12 +666,14 @@ TEST(CoupledSolvePieces, StaleEquations_IsWrongStageOrder) {
   );
 }
 
-TEST(CoupledSolvePieces, SealedGasBlobsInTheEquations_AreBadInput) {
-  const std::optional<SceneEquations> built = BuildEquationsOfScene(BuildOneCellScene(RunOn::kCpu), ApplyNothing);
-  ASSERT_TRUE(built.has_value());
-  PressureEquations with_blob = built->equations;
-  with_blob.sealed_gas_blob_count = 1;  // Set by hand: no build gives one yet.
-  const grid::StaggeredGrid& staggered_grid = built->scene->test_grid.grid;
+TEST(CoupledSolvePieces, BlobFormsWithoutBlobBuffer_IsBadInput) {
+  // The column of the sealed gas tests: one sealed gas blob over twenty liquid cells.
+  std::unique_ptr<SealedGasColumn> column = BuildSealedGasColumn(4);
+  ASSERT_NE(column, nullptr);
+  const auto with_blob = BuildPressureEquations(column->inputs(), *column->scene->held.buffers);
+  ASSERT_TRUE(with_blob.has_value());
+  ASSERT_EQ(with_blob->sealed_gas_blob_count, 1U);
+  const grid::StaggeredGrid& staggered_grid = column->scene->test_grid.grid;
   auto cells = BuildHeldCellValues<double>(staggered_grid, kSentinel);
   auto other_cells = BuildHeldCellValues<double>(staggered_grid, kSentinel);
   auto faces = BuildHeldFaceValues<double>(staggered_grid, kSentinel);
@@ -684,20 +687,52 @@ TEST(CoupledSolvePieces, SealedGasBlobsInTheEquations_AreBadInput) {
       EXPECT_EQ(faces->values.data()[place], kSentinel);
     }
   };
-  EXPECT_EQ(ComputePressurePush(with_blob, cells->values, faces->values).error().error, PressureError::kBadInput);
+  EXPECT_EQ(ComputePressurePush(*with_blob, cells->values, faces->values).error().error, PressureError::kBadInput);
   EXPECT_EQ(
-      ComputePressurePush(with_blob, cells->values, GivenTerms::kLeftOut, faces->values).error().error,
+      ComputePressurePush(*with_blob, cells->values, GivenTerms::kLeftOut, faces->values).error().error,
       PressureError::kBadInput
   );
   EXPECT_EQ(
-      ComputeVolumeError(with_blob, cells->values, faces->values, GivenTerms::kIncluded, other_cells->values)
+      ComputeVolumeError(*with_blob, cells->values, faces->values, GivenTerms::kIncluded, other_cells->values)
           .error()
           .error,
       PressureError::kBadInput
   );
-  EXPECT_EQ(ComputeOwnWeight(with_blob, nullptr, cells->values).error().error, PressureError::kBadInput);
-  EXPECT_EQ(ComputeStartPressure(with_blob, other_cells->values).error().error, PressureError::kBadInput);
+  EXPECT_EQ(ComputeOwnWeight(*with_blob, nullptr, cells->values).error().error, PressureError::kBadInput);
+  EXPECT_EQ(ComputeStartPressure(*with_blob, other_cells->values).error().error, PressureError::kBadInput);
   expect_nothing_written();
+
+  // The same column with material faces only (two lids on the top layer's pieces to the gas) and no blob: every form
+  // succeeds.
+  BoxScene& scene = *column->scene;
+  std::vector<BlockingMaterialFace> lids;
+  for (const std::int32_t x : {0, 1}) {
+    const grid::FacePlaceIndex piece = scene.FindFaceBetween({.x = x, .y = 0, .z = 4}, {.x = x, .y = 0, .z = 5});
+    ASSERT_NE(piece.value, grid::kNoIndex);
+    lids.push_back({
+        .face_piece_index = piece,
+        .material_set = 0,
+        .blocked_area = 1e-3,
+        .face_mass = 0.5,
+        .velocity_before_pressure = 0.0,
+        .coverage_volume_rate = 0.0,
+    });
+  }
+  std::ranges::sort(lids, [](const BlockingMaterialFace& first, const BlockingMaterialFace& second) {
+    return first.face_piece_index.value < second.face_piece_index.value;
+  });
+  EquationInputs face_inputs = scene.inputs();
+  face_inputs.blocking_material_faces = std::span<const BlockingMaterialFace>(lids);
+  const auto with_faces = BuildPressureEquations(face_inputs, *scene.held.buffers);
+  ASSERT_TRUE(with_faces.has_value());
+  ASSERT_EQ(with_faces->sealed_gas_blob_count, 0U);
+  ASSERT_EQ(with_faces->blocking_material_face_count, 2U);
+  EXPECT_TRUE(ComputePressurePush(*with_faces, cells->values, faces->values).has_value());
+  EXPECT_TRUE(ComputePressurePush(*with_faces, cells->values, GivenTerms::kLeftOut, faces->values).has_value());
+  EXPECT_TRUE(ComputeVolumeError(*with_faces, cells->values, faces->values, GivenTerms::kIncluded, other_cells->values)
+                  .has_value());
+  EXPECT_TRUE(ComputeOwnWeight(*with_faces, nullptr, cells->values).has_value());
+  EXPECT_TRUE(ComputeStartPressure(*with_faces, other_cells->values).has_value());
 }
 
 TEST(CoupledSolvePieces, ArraysOfAnotherBlockCount_AreWrongGridVersion) {
@@ -841,7 +876,7 @@ TEST(ComputeWasSolved, SealedGasBlobsInTheEquations_AreAccepted) {
   const std::optional<SceneEquations> built = BuildEquationsOfScene(BuildOneCellScene(RunOn::kCpu), ApplyNothing);
   ASSERT_TRUE(built.has_value());
   PressureEquations with_blob = built->equations;
-  with_blob.sealed_gas_blob_count = 1;  // Set by hand: no build gives one yet.
+  with_blob.sealed_gas_blob_count = 1;  // Set by hand: the test needs only the count, not a built blob.
   const grid::StaggeredGrid& staggered_grid = built->scene->test_grid.grid;
   auto cell_marks = BuildHeldCellValues<std::uint8_t>(staggered_grid, std::uint8_t{9});
   auto face_marks = BuildHeldFaceValues<std::uint8_t>(staggered_grid, std::uint8_t{9});

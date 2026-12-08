@@ -1156,7 +1156,7 @@ double ComputeDistanceBelowMixedSurface(Vec3 position, const void* context) {
   return position.z - 0.33 - *static_cast<const double*>(context);
 }
 
-BufferSizes BuildSizesOfBlocks(std::uint32_t block_count) {
+BufferSizes BuildSizesOfBlocks(std::uint32_t block_count, CouplingRoom room) {
   return {
       .max_cells = block_count * 64,
       .max_face_pieces = block_count * 240,
@@ -1165,6 +1165,8 @@ BufferSizes BuildSizesOfBlocks(std::uint32_t block_count) {
       .max_free_solids = 3,
       .max_free_solid_pushes = 64,
       .size_level_count = 1,
+      .max_blocking_material_faces = room.max_blocking_material_faces,
+      .max_sealed_gas_blobs = room.max_sealed_gas_blobs,
   };
 }
 
@@ -1179,7 +1181,8 @@ std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildEquationScen
     SurfaceDistanceFunction distance_to_surface,
     const void* surface_context,
     SurfaceDistanceFunction distance_to_solid,
-    const void* solid_context
+    const void* solid_context,
+    CouplingRoom room = {}
 ) {
   auto scene = std::make_unique<EquationScene>(std::move(test_grid));
   const grid::StaggeredGrid& staggered_grid = scene->test_grid.grid;
@@ -1193,7 +1196,7 @@ std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildEquationScen
     return std::unexpected(ToPressureFailure(solid.error()));
   }
   scene->solid = std::move(*solid);
-  auto held = BuildHeldPressureBuffers(BuildSizesOfBlocks(staggered_grid.counts().cell_blocks), RunOn::kCpu);
+  auto held = BuildHeldPressureBuffers(BuildSizesOfBlocks(staggered_grid.counts().cell_blocks, room), RunOn::kCpu);
   if (!held.has_value()) {
     return std::unexpected(held.error());
   }
@@ -1297,7 +1300,7 @@ std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildOneCellScene
 }
 
 std::expected<std::unique_ptr<EquationScene>, PressureFailure>
-BuildMixedSizeScene(RunOn run_on, grid::CellCoord big_cell_count, double height_offset) {
+BuildMixedSizeScene(RunOn run_on, grid::CellCoord big_cell_count, double height_offset, CouplingRoom room) {
   const bool is_count_valid = big_cell_count.x >= 1 && big_cell_count.y >= 1 && big_cell_count.z >= 1;
   if (!is_count_valid || !std::isfinite(height_offset)) {
     return BuildFailureOf(PressureError::kBadInput);
@@ -1318,7 +1321,8 @@ BuildMixedSizeScene(RunOn run_on, grid::CellCoord big_cell_count, double height_
       ComputeDistanceBelowMixedSurface,
       &height_offset,
       ComputeDistanceToSlantedSolid,
-      &height_offset
+      &height_offset,
+      room
   );
   if (!scene.has_value()) {
     return scene;

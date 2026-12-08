@@ -21,6 +21,7 @@
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
+#include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
@@ -37,13 +38,21 @@ BufferSizes BuildSizesForBlocks(std::uint32_t block_count) {
   };
 }
 
-std::unique_ptr<BoxScene>
-BuildBoxScene(grid::CellCoord cell_count, BoxBuffers buffers, std::uint32_t max_blocking_material_faces) {
-  auto built_grid = BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, kBoxCellWidth, cell_count);
+// clang-tidy: the two counts of blocking-material faces and sealed gas blobs, in that order.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+std::unique_ptr<BoxScene> BuildBoxScene(
+    grid::CellCoord cell_count,
+    BoxBuffers buffers,
+    std::uint32_t max_blocking_material_faces,
+    std::uint32_t max_sealed_gas_blobs,
+    double cell_width
+) {
+  auto built_grid = BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, cell_width, cell_count);
   if (!built_grid.has_value()) {
     return nullptr;
   }
   auto scene = std::make_unique<BoxScene>(std::move(*built_grid));
+  scene->cell_width = cell_width;
   scene->block_count = scene->test_grid.grid.counts().cell_blocks;
   auto snapshot = BuildEmptySnapshot(scene->test_grid.grid, kBoxStepDuration, 7);
   auto arrays = BuildEquationSceneArrays(scene->test_grid.grid);
@@ -55,6 +64,7 @@ BuildBoxScene(grid::CellCoord cell_count, BoxBuffers buffers, std::uint32_t max_
   if (buffers == BoxBuffers::kBuild) {
     BufferSizes sizes = BuildSizesForBlocks(scene->block_count);
     sizes.max_blocking_material_faces = max_blocking_material_faces;
+    sizes.max_sealed_gas_blobs = max_sealed_gas_blobs;
     auto held = BuildHeldPressureBuffers(sizes, RunOn::kCpu);
     if (!held.has_value()) {
       return nullptr;
@@ -62,6 +72,55 @@ BuildBoxScene(grid::CellCoord cell_count, BoxBuffers buffers, std::uint32_t max_
     scene->held = std::move(*held);
   }
   return scene;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+std::unique_ptr<SealedGasColumn> BuildSealedGasColumn(std::uint32_t max_blocking_material_faces) {
+  auto column = std::make_unique<SealedGasColumn>();
+  column->scene = BuildBoxScene({.x = 2, .y = 2, .z = 6}, BoxBuffers::kBuild, max_blocking_material_faces, 4, 0.05);
+  if (column->scene == nullptr) {
+    return nullptr;
+  }
+  BoxScene& scene = *column->scene;
+  column->blob_of_cell = BuildHeldCellValuesOnHeap<std::uint32_t>(scene.test_grid.grid, kNoBlob);
+  column->gas_background = BuildHeldCellValuesOnHeap<double>(scene.test_grid.grid, 0.0);
+  if (column->blob_of_cell == nullptr || column->gas_background == nullptr) {
+    return nullptr;
+  }
+  for (std::int32_t y = 0; y < 2; ++y) {
+    for (std::int32_t x = 0; x < 2; ++x) {
+      for (std::int32_t z = 0; z < 5; ++z) {
+        scene.MakeLiquid({.x = x, .y = y, .z = z});
+        scene.CellAt({.x = x, .y = y, .z = z}).surface_curvature = 1.5;
+      }
+      scene.MakeAir({.x = x, .y = y, .z = 5});
+      const std::uint32_t air_place = scene.PlaceOf({.x = x, .y = y, .z = 5});
+      column->blob_of_cell->values.data()[air_place] = 0;
+      column->gas_background->values.data()[air_place] = 12.0;
+    }
+  }
+  scene.OpenPieces();
+  scene.arrays.surface_tension_with_air = 0.3;
+  for (std::int32_t y = 0; y < 2; ++y) {
+    for (std::int32_t x = 0; x < 2; ++x) {
+      const grid::FacePlaceIndex piece = scene.FindFaceBetween({.x = x, .y = y, .z = 4}, {.x = x, .y = y, .z = 5});
+      if (piece.value == grid::kNoIndex) {
+        return nullptr;
+      }
+      scene.arrays.velocity_before_pressure.data()[piece.value] = 0.02;
+      scene.snapshot.stored->face_pieces.data()[piece.value].solid_volume_rate = 1e-6;
+    }
+  }
+  column->blobs.push_back({
+      .first_cell_index = {.value = scene.PlaceOf({.x = 0, .y = 0, .z = 5})},
+      .gas_volume = 4 * scene.CellVolume(),
+      .background_pressure = 101325.0,
+      .heat_ratio = 1.4,
+      .pressure_above_atmosphere = 15.0,
+      .heat_volume_rate = 1e-7,
+      .boundary_volume_rate = 2e-7,
+  });
+  return column;
 }
 
 // The full box of 4 x 4 x 4 cells of 0.1 m: every cell holds liquid, every inner piece is open, the sides are closed

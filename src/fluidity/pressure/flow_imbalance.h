@@ -16,8 +16,10 @@
 // half): ComputeFaceInertia, ComputePressurePush, ApplyPressure and ComputeFlowImbalance leave them out (the flow of
 // the liquid's velocity only; a material face's velocity before pressure is already in the build's flow imbalance), and
 // CheckFlowImbalance counts each face's flow after the pressure, recovered from `pressure`, also when the equations
-// hold free solids (the free solids' outflow term reads the pushes and the pressure, not the faces). Sealed gas blobs
-// come with the gas group: no build gives them yet. 0 on a face piece with no connection: its velocity is given, not
+// hold free solids (the free solids' outflow term reads the pushes and the pressure, not the faces). Equations that
+// hold sealed gas blobs (C2 (b)) are kBadInput in the forms without a blob buffer that need a blob's far-end pressure
+// (the pushes, the volume error, the own weight, the start pressure, the check): the forms with a blob buffer come
+// with the pieces of the joint solve. 0 on a face piece with no connection: its velocity is given, not
 // solved. The pieces run on the processor of the equations (the CPU, or the GPU in a build with GPU code,
 // pressure/solve_pieces_gpu.h): every array must be on it, else kRunOnCallFailed. A check (CheckFlowImbalance)
 // overwrites solve vectors 2 to 6 of the buffers and block_partials, on either processor, so a solver restarts from the
@@ -177,7 +179,7 @@ std::expected<void, PressureFailure> ComputeFlowImbalance(
 //   reference_pressure holds together with the air pressure), norm2(volume_error) <= settings.jump_error_fraction x
 //   norm2(right side), the right side of a cell being that of ComputeRightHandSideOfRow. A flat surface has curvature
 //   0 and adds no term. max_sealed_gas_volume_error_rate stays 0: equations with sealed gas blobs are kBadInput until
-//   the gas group.
+//   the check recovers the blob pressures.
 // Units: pressure in Pa, velocity in m/s, volume errors in m3/s, rates in 1/s, volume changes in m3.
 // Example: the two-cell fixture 1 of the tests (L of 1 m3 and S of 0.125 m3) with the exact pressures 1.75 and 1.375
 //   Pa and the velocity they give: every volume error is 0 and the report is all zeros; with 1.7 and 1.4 Pa the

@@ -45,8 +45,9 @@
 //   Blocking-material faces are in rung 0 (C2 (e)), with g = step_duration blocked_area^2 / face_mass, never multiplied
 //   by connection_scale: a face with two solved ends adds g to the pair weight of its piece (the connection's weight,
 //   or a pair of its own when the piece has no connection), a face with one solved end adds g to the own weight of that
-//   end, so its blob holds a reference. Sealed gas blobs are not in the ladder yet: they come with the gas group, and
-//   BuildPressureEquations rejects such inputs until then.
+//   end, so its blob holds a reference. The connections of a sealed gas blob stay reference ends (C2 (e)): each weighs
+//   flow_per_pressure in the own weight of its liquid cell, as an air end does, and the rank-one term of the blob is
+//   left out, as that of a free solid; the liquid joined to a blob is kCanBeSqueezed, so no mean is removed from it.
 //
 // Words:
 //   rung             one of the coarser equation sets of the ladder; rung 0 is the cell equations

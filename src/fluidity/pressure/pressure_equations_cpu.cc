@@ -83,13 +83,16 @@ std::expected<void, PressureFailure> CheckInputsAreGiven(const EquationInputs& i
   return {};
 }
 
-// For this file only: step 2. Checks the inputs of the gas group: this build reads no sealed gas blob, and the two
-// arrays of the tracked gas come together or not at all.
-std::expected<void, PressureFailure> CheckGasGroupIsNotGiven(const EquationInputs& inputs) {
-  const bool is_gas_group_given = !inputs.sealed_gas_blobs.empty() || inputs.sealed_gas_blob_of_cell != nullptr
-      || inputs.gas_pressure_above_background != nullptr;
-  if (is_gas_group_given) {
+// For this file only: step 2. Checks the inputs of the gas group: the two arrays of the sealed gas blobs come together
+// or not at all, a list of blobs needs them, and the two arrays of the tracked gas come together or not at all.
+std::expected<void, PressureFailure> CheckGasGroupIsPaired(const EquationInputs& inputs) {
+  const bool is_blob_of_cell_given = inputs.sealed_gas_blob_of_cell != nullptr;
+  const bool is_background_given = inputs.gas_pressure_above_background != nullptr;
+  if (is_blob_of_cell_given != is_background_given) {
     return BuildFailure(PressureError::kBadInput);
+  }
+  if (!inputs.sealed_gas_blobs.empty() && !is_blob_of_cell_given) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(inputs.sealed_gas_blobs.size()));
   }
   const bool is_gas_given = inputs.gas_pressure_above_atmosphere != nullptr;
   const bool is_gas_mask_given = inputs.holds_tracked_gas != nullptr;
@@ -147,6 +150,10 @@ CheckArraysHoldTheGrid(const EquationInputs& inputs, const PressureBuffers& buff
   }
   if (inputs.air_pockets != nullptr) {
     are_arrays_bound = are_arrays_bound && ComputeIsBoundToGrid(*inputs.air_pockets->pocket_of_cell, staggered_grid);
+  }
+  if (inputs.sealed_gas_blob_of_cell != nullptr) {
+    are_arrays_bound = are_arrays_bound && ComputeIsBoundToGrid(*inputs.sealed_gas_blob_of_cell, staggered_grid)
+        && ComputeIsBoundToGrid(*inputs.gas_pressure_above_background, staggered_grid);
   }
   if (!are_arrays_bound) {
     return BuildFailure(PressureError::kWrongGridVersion, block_count_value);
@@ -235,6 +242,84 @@ CheckMaterialFacesAreListed(const EquationInputs& inputs, const PressureBuffers&
   return {};
 }
 
+// For this file only: the check of one sealed gas blob's own values: gas_volume, background_pressure and heat_ratio
+// finite and above 0, pressure_above_atmosphere and the two rates finite. The failure names the blob's first cell and
+// the offending value.
+std::expected<void, PressureFailure> CheckSealedGasBlobValues(const SealedGasBlob& blob) {
+  const bool is_volume_valid = math::IsFinite(blob.gas_volume) && blob.gas_volume > 0.0;
+  const bool is_pressure_valid = math::IsFinite(blob.background_pressure) && blob.background_pressure > 0.0;
+  const bool is_ratio_valid = math::IsFinite(blob.heat_ratio) && blob.heat_ratio > 0.0;
+  double offending_value = 0.0;
+  if (!is_volume_valid) {
+    offending_value = blob.gas_volume;
+  } else if (!is_pressure_valid) {
+    offending_value = blob.background_pressure;
+  } else if (!is_ratio_valid) {
+    offending_value = blob.heat_ratio;
+  } else if (!math::IsFinite(blob.pressure_above_atmosphere)) {
+    offending_value = blob.pressure_above_atmosphere;
+  } else if (!math::IsFinite(blob.heat_volume_rate)) {
+    offending_value = blob.heat_volume_rate;
+  } else if (!math::IsFinite(blob.boundary_volume_rate)) {
+    offending_value = blob.boundary_volume_rate;
+  } else {
+    return {};
+  }
+  return std::unexpected(
+      PressureFailure{
+          .error = PressureError::kBadInput,
+          .cell_index = blob.first_cell_index,
+          .magnitude = offending_value,
+      }
+  );
+}
+
+// For this file only: step 5c. Checks the gas group of the sealed blobs before the first write: it is on a CPU grid
+// (the GPU half comes later: kRunOnCallFailed), the list fits the buffers and the cell places (kBadInput, the count as
+// magnitude), each blob's values are valid (CheckSealedGasBlobValues), and every blob index of the cell array is
+// kNoBlob or below the list's size (kBadInput at the first such cell place, the index as magnitude).
+std::expected<void, PressureFailure>
+CheckSealedGasBlobsAreListed(const EquationInputs& inputs, const PressureBuffers& buffers) {
+  const std::span<const SealedGasBlob> blobs = inputs.sealed_gas_blobs;
+  if (inputs.sealed_gas_blob_of_cell == nullptr) {
+    return {};
+  }
+  if (inputs.grid->run_on() != RunOn::kCpu) {
+    return BuildFailure(PressureError::kRunOnCallFailed, static_cast<double>(blobs.size()));
+  }
+  const std::size_t cell_place_count =
+      std::size_t{inputs.grid->counts().cell_blocks} * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
+  const std::size_t face_place_count =
+      std::size_t{inputs.grid->counts().cell_blocks} * static_cast<std::size_t>(grid::kFacePlacesPerBlock);
+  const PressureArrays& arrays = ToPressureArrays(buffers);
+  if (!blobs.empty()) {
+    const bool do_blobs_fit = blobs.size() <= arrays.sealed_gas_blobs.size()
+        && blobs.size() <= arrays.sealed_gas_divisors.size() && blobs.size() <= arrays.sealed_gas_right_sides.size()
+        && blobs.size() <= arrays.sealed_gas_blob_sums.size() && blobs.size() <= cell_place_count
+        && arrays.blob_of_connection.size() >= face_place_count;
+    if (!do_blobs_fit) {
+      return BuildFailure(PressureError::kBadInput, static_cast<double>(blobs.size()));
+    }
+  }
+  for (const SealedGasBlob& blob : blobs) {
+    if (const std::expected<void, PressureFailure> valid = CheckSealedGasBlobValues(blob); !valid.has_value()) {
+      return valid;
+    }
+  }
+  const std::uint32_t* blob_of_cell = inputs.sealed_gas_blob_of_cell->data();
+  for (std::size_t cell_place = 0; cell_place < cell_place_count; ++cell_place) {
+    const std::uint32_t blob = blob_of_cell[cell_place];
+    if (blob != kNoBlob && blob >= blobs.size()) {
+      return std::unexpected(ToEquationItemFailure(
+          PressureError::kBadInput,
+          static_cast<double>(blob),
+          static_cast<std::uint32_t>(cell_place)
+      ));
+    }
+  }
+  return {};
+}
+
 // For this file only: step 6. Checks that the grid, the buffers and every array are on one processor, and that this
 // processor can run: the CPU, or a GPU in a build with GPU code and a usable GPU. The material boundaries are on the
 // processor of the grid (a span cannot be asked); the air pockets' list, the free solids and their pushes are always
@@ -254,6 +339,10 @@ std::expected<void, PressureFailure> CheckProcessors(const EquationInputs& input
   }
   if (inputs.air_pockets != nullptr) {
     are_arrays_on_one_processor = are_arrays_on_one_processor && inputs.air_pockets->pocket_of_cell->run_on() == run_on;
+  }
+  if (inputs.sealed_gas_blob_of_cell != nullptr) {
+    are_arrays_on_one_processor = are_arrays_on_one_processor && inputs.sealed_gas_blob_of_cell->run_on() == run_on
+        && inputs.gas_pressure_above_background->run_on() == run_on;
   }
   if (!are_arrays_on_one_processor) {
     return BuildFailure(PressureError::kRunOnCallFailed);
@@ -288,14 +377,22 @@ std::expected<std::uint32_t, PressureFailure> ApplyEquationPass(const EquationCa
 
 // For this file only: pass kPassConnections on the CPU. Visits the face places in ascending order and writes the
 // connection of each piece that is one, in that order. `connections` holds a place for every face place of the grid, so
-// the list cannot overflow. Returns the connection count.
-std::expected<std::uint32_t, PressureFailure>
-ApplyConnectionPass(const EquationCall& call, std::uint32_t face_place_count, CellConnection* connections) {
+// the list cannot overflow. When `blob_of_connection` is not null (sealed gas blobs are listed) it gets an entry for
+// every face place: the blob of a blob connection, kNoBlob for every other place. Returns the connection count.
+std::expected<std::uint32_t, PressureFailure> ApplyConnectionPass(
+    const EquationCall& call,
+    std::uint32_t face_place_count,
+    CellConnection* connections,
+    std::uint32_t* blob_of_connection
+) {
   std::uint32_t connection_count = 0;
   for (std::uint32_t face_place = 0; face_place < face_place_count; ++face_place) {
     const ConnectionResult result = ComputeConnectionAt(call, face_place);
     if (result.error != PressureError::kNone) {
       return std::unexpected(ToConnectionItemFailure(result.error, result.magnitude, face_place));
+    }
+    if (blob_of_connection != nullptr) {
+      blob_of_connection[face_place] = result.is_connection ? result.sealed_gas_blob : kNoBlob;
     }
     if (result.is_connection) {
       connections[connection_count] = result.connection;
@@ -478,9 +575,59 @@ bool ApplyMaterialFaceJoins(std::uint32_t* labels, const MaterialFaceEnds& mater
   return is_changed;
 }
 
+// For this file only: the sealed gas blobs as the label passes see them: the blob of each face place's connection (null
+// without blobs), the number of blobs, and a scratch array of that many entries for the hub of each blob.
+struct SealedGasJoins {
+  const std::uint32_t* blob_of_connection = nullptr;
+  std::uint32_t* hubs = nullptr;
+  std::uint32_t blob_count = 0;
+};
+
+// For this file only: starts the hub of each sealed gas blob: the liquid equation of its first connection, kNoEquation
+// for a blob with none. The cells joined to one blob are one liquid blob, so each joins its blob's hub.
+void ApplySealedGasHubs(
+    const SealedGasJoins& joins,
+    const CellConnection* connections,
+    std::uint32_t connection_count
+) {
+  for (std::uint32_t blob = 0; blob < joins.blob_count; ++blob) {
+    joins.hubs[blob] = kNoEquation;
+  }
+  for (std::uint32_t index = 0; index < connection_count; ++index) {
+    const std::uint32_t blob = joins.blob_of_connection[connections[index].face_piece_index.value];
+    if (blob != kNoBlob && joins.hubs[blob] == kNoEquation) {
+      joins.hubs[blob] = ComputeLiquidEquationOfConnection(connections[index]);
+    }
+  }
+}
+
+// For this file only: one label pass over the blob connections: the liquid cell of each joins the hub of its blob.
+// Returns whether a label was lowered.
+bool ApplySealedGasJoins(
+    std::uint32_t* labels,
+    const SealedGasJoins& joins,
+    const CellConnection* connections,
+    std::uint32_t connection_count
+) {
+  bool is_changed = false;
+  for (std::uint32_t index = 0; index < connection_count; ++index) {
+    const std::uint32_t blob = joins.blob_of_connection[connections[index].face_piece_index.value];
+    if (blob == kNoBlob) {
+      continue;
+    }
+    const std::uint32_t equation = ComputeLiquidEquationOfConnection(connections[index]);
+    const std::uint32_t hub = joins.hubs[blob];
+    const bool is_equation_lowered = ApplySmallestLabel(labels, equation, &hub, 1);
+    const bool is_hub_lowered = ApplySmallestLabel(labels, hub, &equation, 1);
+    is_changed = is_changed || is_equation_lowered || is_hub_lowered;
+  }
+  return is_changed;
+}
+
 // For this file only: the label passes of the blobs. labels[equation] starts as the equation index; each pass lowers a
 // label over the connections between two equation cells and over the consecutive pushes of one free solid (the cells
-// that push one solid are one set), over the blocking-material faces with two solved ends, then by pointer jumping,
+// that push one solid are one set), over the blocking-material faces with two solved ends, over the connections to one
+// sealed gas blob (ApplySealedGasJoins), then by pointer jumping,
 // until a pass changes nothing: the label of each equation is then the smallest equation index of its blob, which is
 // the smallest cell place, since the equations ascend with the cells. A set of n equations is settled after n passes
 // and the next pass sees no change; more than n + 2 passes contradicts the steps (kInternalFault). Cost: a pass visits
@@ -492,10 +639,14 @@ std::expected<void, PressureFailure> ApplyBlobLabelPasses(
     const CellConnection* connections,
     std::uint32_t connection_count,
     std::span<const FreeSolidPush> pushes,
-    const MaterialFaceEnds& material_ends
+    const MaterialFaceEnds& material_ends,
+    const SealedGasJoins& sealed_gas_joins
 ) {
   for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
     labels[equation] = equation;
+  }
+  if (sealed_gas_joins.blob_count > 0) {
+    ApplySealedGasHubs(sealed_gas_joins, connections, connection_count);
   }
   const std::uint64_t pass_limit = std::uint64_t{equation_count} + 2;
   for (std::uint64_t pass = 0; pass < pass_limit; ++pass) {
@@ -511,6 +662,9 @@ std::expected<void, PressureFailure> ApplyBlobLabelPasses(
       is_changed = is_changed || is_low_lowered || is_high_lowered;
     }
     is_changed = ApplyMaterialFaceJoins(labels, material_ends) || is_changed;
+    if (sealed_gas_joins.blob_count > 0) {
+      is_changed = ApplySealedGasJoins(labels, sealed_gas_joins, connections, connection_count) || is_changed;
+    }
     for (std::size_t push = 1; push < pushes.size(); ++push) {
       if (pushes[push].solid_index != pushes[push - 1].solid_index) {
         continue;
@@ -560,15 +714,17 @@ std::expected<std::uint32_t, PressureFailure> ApplyBlobNumbering(PressureArrays&
 }
 
 // For this file only: the class of each blob. A blob takes the strongest class its parts offer: kHasReferencePressure
-// when one of its connections has an air end or one of its blocking-material faces has one solved end, kCanBeSqueezed
-// when one of its cells has a squeeze allowance above 0, else it stays kSealed.
+// when one of its connections has an air end (other than a connection to a sealed gas blob) or one of its
+// blocking-material faces has one solved end, kCanBeSqueezed when one of its cells has a squeeze allowance above 0 or
+// a connection to a sealed gas blob (the blob's squeeze allowance makes the equations definite), else it stays kSealed.
 // clang-tidy: the number of equations and the number of connections are two counts, in that order.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 void ApplyBlobClasses(
     PressureArrays& arrays,
     std::uint32_t equation_count,
     std::uint32_t connection_count,
-    const MaterialFaceEnds& material_ends
+    const MaterialFaceEnds& material_ends,
+    const std::uint32_t* blob_of_connection
 ) {
   const CellEquation* cell_equations = arrays.cell_equations.data();
   PressureBlob* blobs = arrays.blobs.data();
@@ -581,7 +737,12 @@ void ApplyBlobClasses(
     }
     const std::uint32_t equation = is_low_air ? connection.equation_high : connection.equation_low;
     PressureBlob& blob = blobs[cell_equations[equation].blob_index];
-    blob.blob_class = ComputeStrongerBlobClass(blob.blob_class, BlobClass::kHasReferencePressure);
+    const bool is_blob_connection =
+        blob_of_connection != nullptr && blob_of_connection[connection.face_piece_index.value] != kNoBlob;
+    blob.blob_class = ComputeStrongerBlobClass(
+        blob.blob_class,
+        is_blob_connection ? BlobClass::kCanBeSqueezed : BlobClass::kHasReferencePressure
+    );
   }
   // A blocking-material face with one solved end is a reference end (C2 (a)): its g holds the blob's pressure.
   for (std::uint32_t face = 0; face < material_ends.count; ++face) {
@@ -708,6 +869,7 @@ std::expected<std::uint32_t, PressureFailure> BuildBlobsOfEquations(
     std::uint32_t connection_count,
     std::span<const FreeSolidPush> pushes,
     const MaterialFaceEnds& material_ends,
+    const SealedGasJoins& sealed_gas_joins,
     SealedBlobCheck sealed_blob_check,
     double max_volume_error_rate
 ) {
@@ -717,7 +879,8 @@ std::expected<std::uint32_t, PressureFailure> BuildBlobsOfEquations(
           arrays.connections.data(),
           connection_count,
           pushes,
-          material_ends
+          material_ends,
+          sealed_gas_joins
       );
       !labelled.has_value()) {
     return std::unexpected(labelled.error());
@@ -726,7 +889,7 @@ std::expected<std::uint32_t, PressureFailure> BuildBlobsOfEquations(
   if (!blob_count.has_value()) {
     return blob_count;
   }
-  ApplyBlobClasses(arrays, equation_count, connection_count, material_ends);
+  ApplyBlobClasses(arrays, equation_count, connection_count, material_ends, sealed_gas_joins.blob_of_connection);
   if (const std::expected<void, PressureFailure> filled = ApplyBlobFilledVolumes(arrays, equation_count, *blob_count);
       !filled.has_value()) {
     return std::unexpected(filled.error());
@@ -744,6 +907,31 @@ std::expected<std::uint32_t, PressureFailure> BuildBlobsOfEquations(
     return std::unexpected(rated.error());
   }
   return *blob_count;
+}
+
+// For this file only: the pass of the sealed gas blobs on the CPU (kPassSealedGasBlobs, after the blobs). Copies the
+// listed blobs to the buffers and writes the divisor D and the right side r of each, in list order, from the
+// connections that lead to it (ComputeSealedGasBlobAt). A blob whose sums are not finite fails kNotFinite and names its
+// first cell (ToBlobItemFailure, the value as magnitude).
+std::expected<void, PressureFailure> ApplySealedGasBlobPass(
+    std::span<const SealedGasBlob> blobs,
+    double step_duration,
+    const EquationArrays& partial_record,
+    PressureArrays& arrays
+) {
+  for (std::size_t index = 0; index < blobs.size(); ++index) {
+    const auto blob_index = static_cast<std::uint32_t>(index);
+    const SealedGasBlobResult result = ComputeSealedGasBlobAt(partial_record, blobs[index], blob_index, step_duration);
+    if (result.error != PressureError::kNone) {
+      return std::unexpected(
+          ToBlobItemFailure(result.error, result.magnitude, 0.0, blobs[index].first_cell_index.value)
+      );
+    }
+    arrays.sealed_gas_blobs.data()[index] = blobs[index];
+    arrays.sealed_gas_divisors.data()[index] = result.divisor;
+    arrays.sealed_gas_right_sides.data()[index] = result.right_side;
+  }
+  return {};
 }
 
 // For this file only: whether `equations` is the build its buffers hold now: a build number that is not 0 and that the
@@ -768,6 +956,42 @@ std::vector<double> ToPocketPressures(const AirPockets* air_pockets) {
   return pressures;
 }
 
+// For this file only: steps 1 to 6 of BuildPressureEquations, in this order, each returning the first failure: the
+// inputs given and in range, the gas group paired, the range, the geometry's mark, the arrays holding the grid, the
+// material faces listed, the sealed gas blobs listed, the processors, the free solids fitting the buffers.
+std::expected<void, PressureFailure>
+CheckBeforeTheFirstWrite(const EquationInputs& inputs, const PressureBuffers& buffers) {
+  if (const std::expected<void, PressureFailure> checked = CheckInputsAreGiven(inputs); !checked.has_value()) {
+    return checked;
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckGasGroupIsPaired(inputs); !checked.has_value()) {
+    return checked;
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckRangeIsTheWholeGrid(inputs); !checked.has_value()) {
+    return checked;
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckGeometryIsOfThisTry(inputs.geometry);
+      !checked.has_value()) {
+    return checked;
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckArraysHoldTheGrid(inputs, buffers);
+      !checked.has_value()) {
+    return checked;
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckMaterialFacesAreListed(inputs, buffers);
+      !checked.has_value()) {
+    return checked;
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckSealedGasBlobsAreListed(inputs, buffers);
+      !checked.has_value()) {
+    return checked;
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckProcessors(inputs, buffers); !checked.has_value()) {
+    return checked;
+  }
+  return CheckFreeSolidsFitTheBuffers(inputs, buffers);
+}
+
 // For this file only: what the build found: the numbers of equations, connections and blobs.
 struct EquationCounts {
   std::uint32_t equation_count = 0;
@@ -786,8 +1010,10 @@ BuildOnCpu(const EquationInputs& inputs, EquationCall& call, PressureArrays& arr
   call.equation_count = *equation_count;
   const std::uint32_t face_place_count = (call.cell_place_count / static_cast<std::uint32_t>(grid::kCellPlacesPerBlock))
       * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+  const bool has_sealed_gas = !inputs.sealed_gas_blobs.empty();
+  std::uint32_t* blob_of_connection = has_sealed_gas ? arrays.blob_of_connection.data() : nullptr;
   const std::expected<std::uint32_t, PressureFailure> connection_count =
-      ApplyConnectionPass(call, face_place_count, arrays.connections.data());
+      ApplyConnectionPass(call, face_place_count, arrays.connections.data(), blob_of_connection);
   if (!connection_count.has_value()) {
     return std::unexpected(connection_count.error());
   }
@@ -826,17 +1052,37 @@ BuildOnCpu(const EquationInputs& inputs, EquationCall& call, PressureArrays& arr
       .high = material_face_count > 0 ? arrays.blocking_material_list_end_equations[1].data() : nullptr,
       .count = material_face_count,
   };
+  const auto sealed_gas_blob_count = static_cast<std::uint32_t>(inputs.sealed_gas_blobs.size());
+  const SealedGasJoins sealed_gas_joins = {
+      .blob_of_connection = has_sealed_gas ? blob_of_connection : nullptr,
+      .hubs = arrays.equation_blob_destinations.data(),
+      .blob_count = sealed_gas_blob_count,
+  };
   const std::expected<std::uint32_t, PressureFailure> blob_count = BuildBlobsOfEquations(
       arrays,
       *equation_count,
       *connection_count,
       inputs.free_solid_pushes,
       material_ends,
+      sealed_gas_joins,
       inputs.sealed_blob_check,
       inputs.max_volume_error_rate
   );
   if (!blob_count.has_value()) {
     return std::unexpected(blob_count.error());
+  }
+  if (has_sealed_gas) {
+    const EquationArrays partial_record = {
+        .connections = arrays.connections.data(),
+        .connection_count = *connection_count,
+        .blob_of_connection = blob_of_connection,
+        .sealed_gas_blob_count = sealed_gas_blob_count,
+    };
+    if (const std::expected<void, PressureFailure> eliminated =
+            ApplySealedGasBlobPass(inputs.sealed_gas_blobs, call.step_duration, partial_record, arrays);
+        !eliminated.has_value()) {
+      return std::unexpected(eliminated.error());
+    }
   }
   std::uint32_t surface_tension_term_count = 0;
   // The same chunk step the GPU half runs: chunks of kEquationFacesPerBlock connections, the last one cut at
@@ -1558,31 +1804,7 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
   PressureArrays& arrays = ToPressureArrays(buffers);
   // A build that fails leaves no equations: the number is 0 until the build has written them all.
   arrays.equations_build_number = 0;
-  if (const std::expected<void, PressureFailure> checked = CheckInputsAreGiven(inputs); !checked.has_value()) {
-    return std::unexpected(checked.error());
-  }
-  if (const std::expected<void, PressureFailure> checked = CheckGasGroupIsNotGiven(inputs); !checked.has_value()) {
-    return std::unexpected(checked.error());
-  }
-  if (const std::expected<void, PressureFailure> checked = CheckRangeIsTheWholeGrid(inputs); !checked.has_value()) {
-    return std::unexpected(checked.error());
-  }
-  if (const std::expected<void, PressureFailure> checked = CheckGeometryIsOfThisTry(inputs.geometry);
-      !checked.has_value()) {
-    return std::unexpected(checked.error());
-  }
-  if (const std::expected<void, PressureFailure> checked = CheckArraysHoldTheGrid(inputs, buffers);
-      !checked.has_value()) {
-    return std::unexpected(checked.error());
-  }
-  if (const std::expected<void, PressureFailure> checked = CheckMaterialFacesAreListed(inputs, buffers);
-      !checked.has_value()) {
-    return std::unexpected(checked.error());
-  }
-  if (const std::expected<void, PressureFailure> checked = CheckProcessors(inputs, buffers); !checked.has_value()) {
-    return std::unexpected(checked.error());
-  }
-  if (const std::expected<void, PressureFailure> checked = CheckFreeSolidsFitTheBuffers(inputs, buffers);
+  if (const std::expected<void, PressureFailure> checked = CheckBeforeTheFirstWrite(inputs, buffers);
       !checked.has_value()) {
     return std::unexpected(checked.error());
   }
@@ -1618,6 +1840,11 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
       .lightest_density = inputs.lightest_density,
       .blocking_material_faces = inputs.blocking_material_faces.data(),
       .blocking_material_face_count = static_cast<std::uint32_t>(inputs.blocking_material_faces.size()),
+      .sealed_gas_blob_of_cell =
+          inputs.sealed_gas_blob_of_cell != nullptr ? inputs.sealed_gas_blob_of_cell->data() : nullptr,
+      .gas_pressure_above_background =
+          inputs.gas_pressure_above_background != nullptr ? inputs.gas_pressure_above_background->data() : nullptr,
+      .sealed_gas_blob_count = static_cast<std::uint32_t>(inputs.sealed_gas_blobs.size()),
   };
   EquationCounts counts;
 #if defined(FLUIDITY_HAS_GPU)
@@ -1659,6 +1886,12 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
       material_face_count > 0 ? arrays.blocking_material_list_end_equations[0].data() : nullptr;
   record.material_face_end_high =
       material_face_count > 0 ? arrays.blocking_material_list_end_equations[1].data() : nullptr;
+  const auto sealed_gas_blob_count = static_cast<std::uint32_t>(inputs.sealed_gas_blobs.size());
+  record.sealed_gas_blob_count = sealed_gas_blob_count;
+  record.sealed_gas_blobs = sealed_gas_blob_count > 0 ? arrays.sealed_gas_blobs.data() : nullptr;
+  record.sealed_gas_divisors = sealed_gas_blob_count > 0 ? arrays.sealed_gas_divisors.data() : nullptr;
+  record.sealed_gas_right_sides = sealed_gas_blob_count > 0 ? arrays.sealed_gas_right_sides.data() : nullptr;
+  record.blob_of_connection = sealed_gas_blob_count > 0 ? arrays.blob_of_connection.data() : nullptr;
   record.cell_block_count = staggered_grid.counts().cell_blocks;
   record.tables = staggered_grid.tables(run_on);
   record.run_on = run_on;
@@ -1678,7 +1911,7 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
       .build_number = record.builds_finished,
       .step_try = inputs.geometry.step_try,
       .blocking_material_face_count = material_face_count,
-      .sealed_gas_blob_count = 0,
+      .sealed_gas_blob_count = sealed_gas_blob_count,
       .free_solid_pushes = inputs.free_solid_pushes,
   };
 }

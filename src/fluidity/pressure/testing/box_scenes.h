@@ -9,8 +9,8 @@
 //   and OpenPieces opens each face piece between two cells that are not solid. The scenes are built on the CPU.
 //   Example: BuildFullBox is the box of 4 x 4 x 4 cells of liquid with closed sides: one sealed blob of 0.064 m3.
 //
-// Owns:    kBoxCellWidth, kBoxPieceArea, kBoxCellVolume, kBoxStepDuration, BuildSizesForBlocks, BoxScene,
-// BuildBoxScene,
+// Owns:    SealedGasColumn, BuildSealedGasColumn, kBoxCellWidth, kBoxPieceArea, kBoxCellVolume, kBoxStepDuration,
+// BuildSizesForBlocks, BoxScene, BuildBoxScene,
 //          BuildFullBox, ThreeBodies, BuildThreeBodies, BuildBoxWithTwoFreeSolids, FindLowestPlace, PocketScene,
 //          BuildPocketScene
 // Uses:    TestGrid (grid/testing/grid_support.h), SnapshotArrays, EquationSceneArrays, PressureBuffersHeld
@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -37,6 +38,7 @@
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equations.h"
+#include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
@@ -60,7 +62,14 @@ struct BoxScene {
   EquationSceneArrays arrays;
   PressureBuffersHeld held;
   std::uint32_t block_count = 0;
+  double cell_width = kBoxCellWidth;  // m. Set by BuildBoxScene; the cells, their volumes and their pieces follow it.
 
+  [[nodiscard]] double CellVolume() const {
+    return cell_width * cell_width * cell_width;
+  }
+  [[nodiscard]] double PieceArea() const {
+    return cell_width * cell_width;
+  }
   [[nodiscard]] EquationInputs inputs() const {
     return arrays.inputs(test_grid.grid, snapshot.snapshot());
   }
@@ -98,19 +107,19 @@ struct BoxScene {
   }
   void MakeLiquid(grid::CellCoord coord) const {
     CellAt(coord) = {
-        .filled_volume = kBoxCellVolume,
-        .open_volume = kBoxCellVolume,
+        .filled_volume = CellVolume(),
+        .open_volume = CellVolume(),
         .content = CellContent::kLiquid,
     };
   }
   void MakeAir(grid::CellCoord coord) const {
-    CellAt(coord) = {.air_volume = kBoxCellVolume, .open_volume = kBoxCellVolume, .content = CellContent::kAir};
+    CellAt(coord) = {.air_volume = CellVolume(), .open_volume = CellVolume(), .content = CellContent::kAir};
   }
   void MakeAllLiquid() const {
     for (std::uint32_t place = 0; place < CellPlaceCount(); ++place) {
       CellAtPlace(place) = {
-          .filled_volume = kBoxCellVolume,
-          .open_volume = kBoxCellVolume,
+          .filled_volume = CellVolume(),
+          .open_volume = CellVolume(),
           .content = CellContent::kLiquid,
       };
     }
@@ -132,11 +141,11 @@ struct BoxScene {
       const bool is_low_air = low == CellContent::kAir;
       const bool is_high_air = high == CellContent::kAir;
       if (is_low_liquid && is_high_liquid) {
-        snapshot.stored->face_pieces.data()[place] = {.open_area = kBoxPieceArea, .pressure_distance = kBoxCellWidth};
+        snapshot.stored->face_pieces.data()[place] = {.open_area = PieceArea(), .pressure_distance = cell_width};
       } else if ((is_low_liquid && is_high_air) || (is_low_air && is_high_liquid)) {
         snapshot.stored->face_pieces.data()[place] = {
-            .open_area = kBoxPieceArea,
-            .pressure_distance = kBoxCellWidth / 2,
+            .open_area = PieceArea(),
+            .pressure_distance = cell_width / 2,
         };
       }
     }
@@ -169,14 +178,43 @@ enum class BoxBuffers : std::uint8_t {
   kLeaveOut,  // No buffers: `held` stays empty. For a box too big for them, whose arrays only a GPU mirror reads.
 };
 
-// Builds the box scene of `cell_count` cells of 0.1 m, every cell solid, every piece closed. The buffers hold
-// `max_blocking_material_faces` blocking-material faces (BufferSizes::max_blocking_material_faces; 0 holds none). Null
-// when a builder failed.
+// Builds the box scene of `cell_count` cells of `cell_width` m (0.1 m unless given), every cell solid, every piece
+// closed. The buffers hold `max_blocking_material_faces` blocking-material faces and `max_sealed_gas_blobs` sealed gas
+// blobs (BufferSizes of the same names; 0 holds none). Null when a builder failed.
+// clang-tidy: the two counts of blocking-material faces and sealed gas blobs, in that order.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 std::unique_ptr<BoxScene> BuildBoxScene(
     grid::CellCoord cell_count,
     BoxBuffers buffers = BoxBuffers::kBuild,
-    std::uint32_t max_blocking_material_faces = 0
+    std::uint32_t max_blocking_material_faces = 0,
+    std::uint32_t max_sealed_gas_blobs = 0,
+    double cell_width = kBoxCellWidth
 );
+
+// The column of the sealed gas tests: 2 x 2 x 6 cells of 0.05 m, liquid in the layers z = 0 to 4 (20 cells), the four
+// air cells of the layer z = 5 as the whole of sealed gas blob 0 (gas_volume 5e-4 m3, 101325 Pa, ratio 1.4, carried 15
+// Pa, heat 1e-7 m3/s, boundary 2e-7 m3/s, 12 Pa above the background in each air cell), every side closed. The surface
+// curvature of the liquid is 1.5 1/m and sigma 0.3 N/m; each piece to the gas has velocity 0.02 m/s before pressure and
+// the top layer's pieces to the gas carry a solid volume rate of 1e-6 m3/s. The buffers hold
+// `max_blocking_material_faces` faces and 4 blobs.
+struct SealedGasColumn {
+  std::unique_ptr<BoxScene> scene;
+  std::unique_ptr<HeldCellValues<std::uint32_t>> blob_of_cell;
+  std::unique_ptr<HeldCellValues<double>> gas_background;
+  std::vector<SealedGasBlob> blobs;
+
+  // The inputs of the column with its gas group.
+  [[nodiscard]] EquationInputs inputs() const {
+    EquationInputs inputs = scene->inputs();
+    inputs.sealed_gas_blobs = std::span<const SealedGasBlob>(blobs);
+    inputs.sealed_gas_blob_of_cell = &blob_of_cell->values;
+    inputs.gas_pressure_above_background = &gas_background->values;
+    return inputs;
+  }
+};
+
+// Builds the column; null when a builder failed.
+std::unique_ptr<SealedGasColumn> BuildSealedGasColumn(std::uint32_t max_blocking_material_faces = 0);
 
 // The full box of 4 x 4 x 4 cells of 0.1 m: every cell holds liquid, every inner piece is open, the sides are closed
 // and nothing can be squeezed (bulk stiffness +infinity), so the whole box is one sealed blob of 0.064 m3.

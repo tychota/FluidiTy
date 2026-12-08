@@ -7,7 +7,7 @@
 //   and HeldFaceValues do that: the block is declared first, so it is destroyed after the values. Example:
 //   BuildHeldCellValues<double>(grid, 7.0) holds one 7.0 for every cell place of the grid.
 //
-// Owns:    HeldCellValues, HeldFaceValues, BuildHeldCellValues, BuildHeldFaceValues
+// Owns:    HeldCellValues, HeldFaceValues, BuildHeldCellValues, BuildHeldCellValuesOnHeap, BuildHeldFaceValues
 // Uses:    CPU-only guard (base/cpu_only.h), RunMemory (base/run_memory.h), CellValues, FaceValues
 //          (grid/grid_values.h), StaggeredGrid (grid/staggered_grid.h)
 // Used by: the tests of the solve pieces (pressure/flow_imbalance.test.cc, pressure/coupled_solve_pieces.test.cc)
@@ -73,6 +73,18 @@ std::optional<HeldCellValues<Value>> BuildHeldCellValues(const grid::StaggeredGr
     held.values.data()[place] = fill;
   }
   return held;
+}
+
+// Builds a cell array as BuildHeldCellValues does and keeps it on the heap; null when it fails. For a struct that holds
+// the array beside a scene and reads it through the pointer.
+template <typename Value>
+std::unique_ptr<HeldCellValues<Value>>
+BuildHeldCellValuesOnHeap(const grid::StaggeredGrid& staggered_grid, Value fill) {
+  std::optional<HeldCellValues<Value>> held = BuildHeldCellValues<Value>(staggered_grid, fill);
+  if (!held.has_value()) {
+    return nullptr;
+  }
+  return std::make_unique<HeldCellValues<Value>>(std::move(*held));
 }
 
 // Builds a face array on the CPU, bound to `staggered_grid`, with `fill` at every face place. Empty when memory or

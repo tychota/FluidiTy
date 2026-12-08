@@ -550,8 +550,15 @@ std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildOneCellScene
 // Units: m for lengths and `height_offset`.
 // Requires: each big_cell_count entry is 1 or more; height_offset is finite.
 // Fails: as BuildHydrostaticColumn, with kBadInput for a count below 1 or a height_offset that is not finite.
+// The room that the buffers of a scene keep for blocking-material faces and sealed gas blobs: BufferSizes of the same
+// names. 0 (the default) gives no room.
+struct CouplingRoom {
+  std::uint32_t max_blocking_material_faces = 0;
+  std::uint32_t max_sealed_gas_blobs = 0;
+};
+
 std::expected<std::unique_ptr<EquationScene>, PressureFailure>
-BuildMixedSizeScene(RunOn run_on, grid::CellCoord big_cell_count, double height_offset);
+BuildMixedSizeScene(RunOn run_on, grid::CellCoord big_cell_count, double height_offset, CouplingRoom room = {});
 
 // The two-cell fixtures with a hand-written geometry: the places of what a test reads or changes, and the scene.
 struct TwoCellFixture {
