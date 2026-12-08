@@ -1,0 +1,63 @@
+src/fluidity/pressure/testing/one_piece_scenes.cc
+  s_692660330c23af::t_b46c5633a3db24 1-166
+  s_692660330c23af::t_2d78b516021bf8 167
+src/fluidity/pressure/testing/one_piece_scenes.h
+  s_692660330c23af::t_4f1aaad85146e9 1-71
+  s_692660330c23af::t_c6ec8c54e19c54 72-73
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_77f001ce17859f 408,415,418,421,424
+src/fluidity/pressure/testing/blob_scenes.cc
+  s_692660330c23af::t_c82098f39cea04 1-177
+src/fluidity/pressure/testing/blob_scenes.h
+  s_692660330c23af::t_1af210dacdf22e 1-61
+src/fluidity/pressure/testing/box_scenes.cc
+  s_692660330c23af::t_049c9160bddf31 40,49,54-60
+src/fluidity/pressure/testing/box_scenes.h
+  s_692660330c23af::t_ab286840954629 166-171,174
+src/fluidity/pressure/testing/gas_and_layer_scenes.cc
+  s_692660330c23af::t_7ee35651bc3654 1-407
+src/fluidity/pressure/testing/gas_and_layer_scenes.h
+  s_692660330c23af::t_2de4896577290e 1-141
+src/fluidity/pressure/testing/gpu_equation_mirror.cc
+  s_692660330c23af::t_ca13be145e6baa 6,21,23,44-46,55-57,60,74-76,78-79,91-93,103-111,116-124,145-171,175-176
+src/fluidity/pressure/testing/gpu_equation_mirror.h
+  s_692660330c23af::t_176b2ba3534e9c 40,65-70,79-88
+src/fluidity/pressure/testing/layered_step_scenes.cc
+  s_692660330c23af::t_70d8f0fa930227 1-332
+src/fluidity/pressure/testing/layered_step_scenes.h
+  s_692660330c23af::t_0423fbdaa1b34a 1-112
+src/fluidity/pressure/testing/scene_runs.cc
+  s_692660330c23af::t_e1cb8cfafa99de 1-426
+src/fluidity/pressure/testing/scene_runs.h
+  s_692660330c23af::t_f3d08343cb5b78 1-123
+tests/pressure/CMakeLists.txt
+  s_692660330c23af::t_0cbddfa9fe5d83 435-446,459-470
+tests/pressure/pressure_scenes_blobs.test.cc
+  s_692660330c23af::t_abe7e083fca3f8 37,142,161,168,177,243,255-256,266-269,279-280,294,307,322-323,357-358
+tests/pressure/pressure_scenes_gas_and_two_liquids.test.cc
+  s_692660330c23af::t_855d3e69429d3e 47,58,418,435,448,459,461
+tests/pressure/pressure_scenes_on_gpu.test.cc
+  s_692660330c23af::t_d036aa9ce184db 1-275
+tests/pressure/pressure_scenes_one_piece.test.cc
+  s_692660330c23af::t_e9b77024e53b5b 43,52,583-585,587
+tests/pressure/pressure_scenes_repeat.test.cc
+  s_692660330c23af::t_486b9a5ea6d7a7 1-90
+tests/pressure/two_liquids_over_steps.test.cc
+  s_692660330c23af::t_c603c5cf95c292 60,62,72,108,144,149,152-153,155-158,171,255-256,262,297,305-308,325-326,328-330,365,381,387,391,400,408-411,417,451,456,458,470,489,505,515,523-524,527
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "bd24e44bd37b4f75f1ee238e53c8c6a0d4c0d961",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
