@@ -12,20 +12,20 @@ its last lines).
 - Design 05 as built (planning bbd2ddef). Plan rewritten whole (f1d61603): 84 tasks (0-83), 900 lines, heading =
   commit subject, one checkbox per task. Reviews (fresh Opus each): 1 0/8/9, 2 0/3/8, 3 0/1/3, 4 APPROVED 0/0/3; fix
   rounds 1-2 Opus, 3 Sonnet, review 4's three Minors fixed by the coordinator. Plan approved by review.
-- EXECUTING (owner's go, 2026-12-04; overnight autonomy 2026-12-05). Tasks 0-48 complete on rebuild,
-  617d8bb1..3b22d643 (with fix commits), LOCAL, NOT PUSHED (push at the module end, Task 83, after a full gate).
-  Ruling 59 (coordinator, owner may reverse): the static drop showed the surface tension jump first order (centre
-  curvature); inserted Task 48a (CPU: crossing curvature per liquid-to-air connection, air cells beside surface cells
-  get curvature points, material jump with low_share, paper and glossary, drop tests re-enabled) and Task 48b (GPU)
-  before Task 49. Task 48a implementer running at handover (BASE 3b22d643; brief task-48a-brief.md). If it finished,
-  package its commits and dispatch an Opus numerics review; then write Task 48b (GPU half, device brief), then 49.
-  Check the ledger's last lines and `git log` first.
+- EXECUTING (owner's go, 2026-12-04; overnight autonomy 2026-12-05). Tasks 0-51 complete on rebuild,
+  617d8bb1..c81685b2 (with inserted Tasks 48a, 48b, 48c, 49a and fix commits), LOCAL, NOT PUSHED (push at the module
+  end, Task 83, after a full gate). Inserted by coordinator rulings: 48a crossing curvature (Ruling 59-62), 48b GPU
+  check of it, 48c particle-drop measurement (Ruling 63: curvature from a particle field is ~3.5-4x 2/R, known-open,
+  OWNER QUESTION open: fix the field in this module or later), 49a clip at exact zeros (Rulings 64, 66-68, 70; 69
+  replaced; rule proven by exhaustive model, fix round 3/5 by Opus), 51a (Ruling 74: one curvature-record buffer per
+  material, CPU+GPU) running at handover (BASE c81685b2, brief task-51a-brief.md). If it finished, package and
+  dispatch an Opus device review; then Task 52 (mkbrief.sh 52). Check the ledger's last lines and `git log` first.
   Each task: Sonnet implementer, review (Opus for numerics, device, definition, integration), fix rounds by fresh
   Sonnet, scoped re-review. Pipeline: while a task is under review the next implementer runs; one gate at a time
   (only one implementer or fixer at once); reviewers read the code with `git show <commit>:<path>`. Briefs:
   scratchpad mkbrief.sh/mkreview.sh pattern (header of task-05-brief.md, plan text verbatim, design copied,
   "Consumes, checked", "Coordinator decisions", the common Notes tail); GPU briefs copy task-36-brief.md lines 50-149.
-  Rulings 30-59 in the ledger (52 rz = dot(error, z) one piece; 53 no per-rung ending-blob list; 54 the check
+  Rulings 30-74 in the ledger (52 rz = dot(error, z) one piece; 53 no per-rung ending-blob list; 54 the check
   computes the free-solid term; 55 test seam OnIterationDone; 56-58 GPU solve record, no reads between progress reads,
   free-solid arrays in buffers with max_free_solid_pushes; 59 crossing curvature). Earlier: (47 ComputeFlowImbalance over every face piece; 48 surface-tension-or-jump count in
   EquationArrays; 49 GPU blob means borrow no solve vector; 50/51 ladder rung storage max(2 x max_cells, bound),
