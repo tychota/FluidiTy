@@ -1,0 +1,21 @@
+src/fluidity/pressure/pressure_equations.h
+  s_692660330c23af::t_1fc639ad58454a 311-312
+tests/pressure/validity_marks_across_stages.test.cc
+  s_692660330c23af::t_4caf2e54d189ad 69-74,111-112,123-141,359,362,364,393,395-399,421-422,427,432,437,442,447,458,463-464,469,474,479-480,485,493,507-508,522,546-549,555-559,574-580,586-587,606-612,631-635,648,677-681,723-732,738-744,750-751,753-755,769-772,775-777,826,868-869,879-880,882-885,895-896
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b44ad4c672fcdbbec26b1e4379bc65e17882fdf6",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
