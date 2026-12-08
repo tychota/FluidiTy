@@ -1,0 +1,25 @@
+src/fluidity/pressure/liquid_surface_gpu.cu
+  s_692660330c23af::t_b23196fb1b459c 449,461-462
+src/fluidity/pressure/liquid_surface_gpu.h
+  s_692660330c23af::t_dcd214b0d81d65 35-40
+src/fluidity/pressure/pressure_equations_gpu.cu
+  s_692660330c23af::t_46155017c76810 986
+src/fluidity/pressure/pressure_memory_estimate.h
+  s_692660330c23af::t_5838e3eac6ae20 17-18
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3b22d643d36ba6710eafcf65e152923491d7f1f2",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
