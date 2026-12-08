@@ -14,6 +14,7 @@
 #include "fluidity/base/stable_order.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/pressure/air_pockets_steps.h"
+#include "fluidity/pressure/cell_equation_math.h"
 #include "fluidity/pressure/distance_to_surface_steps.h"
 #include "fluidity/pressure/free_solid_guide_math.h"
 #include "fluidity/pressure/geometry_types.h"
@@ -46,6 +47,9 @@ constexpr std::uint64_t kDefaultDirectSolveValuesPerCell = 32;
 
 // The entries of a push (three of force, three of torque): the partial of a group has one double for each.
 constexpr std::uint64_t kEntriesOfPush = 6;
+
+// The two ends of a blocking-material face, low and high: the entries of an end are kept once for each.
+constexpr std::uint32_t kEndsOfMaterialFace = 2;
 
 // The bytes of one stored element, as the entry's bytes_each.
 template <typename Element>
@@ -183,6 +187,10 @@ MemoryCounts BuildCounts(const BufferSizes& sizes) {
 }
 
 }  // namespace
+
+std::uint64_t ComputeOrderItemCount(const BufferSizes& sizes) {
+  return std::max(sizes.max_face_pieces, sizes.max_blocking_material_faces);
+}
 
 std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& sizes, RunOn run_on) {
   if (!CheckSizeLevelCount(sizes).has_value()) {
@@ -324,6 +332,49 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
     estimate.push_back(entry);
   }
 
+  // The blocking-material faces: per face, the input face, the coefficients of the face, the equation index and
+  // the pressure of each of its two ends (2 x (4 + 8) bytes), the velocity after the pressure and the flow before
+  // the pressure. In all sizeof(BlockingMaterialFace) + 16 + 2 x 12 + 16 bytes for each face.
+  const bool has_material_faces = sizes.max_blocking_material_faces != 0;
+  if (has_material_faces) {
+    const std::uint64_t material_face_count = sizes.max_blocking_material_faces;
+    estimate.push_back(
+        BuildGivenEntry("pressure: blocking material faces", material_face_count, kElementBytes<BlockingMaterialFace>)
+    );
+    estimate.push_back(BuildGivenEntry(
+        "pressure: blocking material face coefficients",
+        material_face_count,
+        kElementBytes<ConnectionCoefficients>
+    ));
+    estimate.push_back(WithCopies(
+        BuildGivenEntry("pressure: blocking material face end equations", material_face_count, kIndexBytes),
+        kEndsOfMaterialFace
+    ));
+    estimate.push_back(WithCopies(
+        BuildGivenEntry("pressure: blocking material face end pressures", material_face_count, kDoubleBytes),
+        kEndsOfMaterialFace
+    ));
+    estimate.push_back(
+        BuildGivenEntry("pressure: blocking material face velocities after pressure", material_face_count, kDoubleBytes)
+    );
+    estimate.push_back(
+        BuildGivenEntry("pressure: blocking material face flows before pressure", material_face_count, kDoubleBytes)
+    );
+  }
+
+  // The sealed gas blobs: per blob, the input blob and three doubles (the squeeze allowance, the right side of the
+  // blob equation, the pressure above atmosphere): sizeof(SealedGasBlob) + 24 bytes for each blob. Then the blob of
+  // each connection, one index per face place.
+  const bool has_sealed_gas = sizes.max_sealed_gas_blobs != 0;
+  if (has_sealed_gas) {
+    const std::uint64_t gas_blob_count = sizes.max_sealed_gas_blobs;
+    estimate.push_back(BuildGivenEntry("pressure: sealed gas blobs", gas_blob_count, kElementBytes<SealedGasBlob>));
+    estimate.push_back(BuildGivenEntry("pressure: sealed gas squeeze allowances", gas_blob_count, kDoubleBytes));
+    estimate.push_back(BuildGivenEntry("pressure: sealed gas right sides", gas_blob_count, kDoubleBytes));
+    estimate.push_back(BuildGivenEntry("pressure: sealed gas pressures", gas_blob_count, kDoubleBytes));
+    estimate.push_back(BuildCountedEntry("pressure: blob of connection", kFace, kIndexBytes));
+  }
+
   // The scalars of the solve loop and the state of the solve pieces' launches, then the free solids' arrays and the
   // record of the check's free solid term, in the estimate only on the GPU. The arrays follow
   // BufferSizes::max_free_solids and max_free_solid_pushes: the pushes and the indexes of the pushes by equation, the
@@ -349,7 +400,9 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
   // One entry each for the two sets of working buffers, as base writes them: bytes_each 1, the whole size as the item
   // count, so the two round once each.
   estimate.push_back(BuildGivenEntry("pressure: sum buffers", ComputeSumBytes(run_on, block_count), 1));
-  estimate.push_back(BuildGivenEntry("pressure: order buffers", ComputeOrderBytes(run_on, face_piece_count), 1));
+  estimate.push_back(
+      BuildGivenEntry("pressure: order buffers", ComputeOrderBytes(run_on, ComputeOrderItemCount(sizes)), 1)
+  );
   return estimate;
 }
 

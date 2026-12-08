@@ -424,6 +424,23 @@ TEST(BuildPressureBuffers, PushLimit_IsKeptWithTheArraysAndCostsNothingOnTheCpu)
   EXPECT_EQ(ComputeBufferBytes(more, RunOn::kCpu), bytes);
 }
 
+TEST(BuildPressureBuffers, CouplingLimits_BuildTheirArrays_HandOutTheEstimate) {
+  BufferSizes sizes = BuildTenBlockSizes(false);
+  sizes.max_blocking_material_faces = 100;
+  sizes.max_sealed_gas_blobs = 4;
+  std::expected<RunMemory, BufferError> block = BuildCpuBlock(ComputeBufferBytes(sizes, RunOn::kCpu));
+  ASSERT_TRUE(block.has_value());
+  const std::expected<std::unique_ptr<PressureBuffers>, PressureFailure> built =
+      BuildPressureBuffers(sizes, RunOn::kCpu, *block, *block);
+  ASSERT_TRUE(built.has_value());
+  const PressureArrays& arrays = ToPressureArrays(**built);
+  EXPECT_EQ(arrays.blocking_material_faces.size(), 100U);
+  EXPECT_EQ(arrays.blocking_material_face_end_equations.size(), 2U);
+  EXPECT_EQ(arrays.blocking_material_face_end_pressures.size(), 2U);
+  EXPECT_EQ(arrays.sealed_gas_blobs.size(), 4U);
+  EXPECT_EQ(arrays.blob_of_connection.size(), 2400U);
+}
+
 TEST(BuildPressureBuffers, IntoRunMemory_HandsOutExactlyTheEstimate) {
   CheckHandedOutBytesAreTheEstimate(false);
   CheckHandedOutBytesAreTheEstimate(true);

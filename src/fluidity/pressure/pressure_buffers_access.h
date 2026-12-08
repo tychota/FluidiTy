@@ -40,6 +40,7 @@
 #include "fluidity/base/stable_order.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/pressure/air_pockets_steps.h"
+#include "fluidity/pressure/cell_equation_math.h"
 #include "fluidity/pressure/free_solid_guide_math.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
@@ -161,6 +162,24 @@ struct PressureArrays {
   Buffer<GuidedInverseMass> guided_inverse_masses;  // max_free_solids.
   Buffer<FreeSolidPushSum> free_solid_push_sums;  // max_free_solids.
   Buffer<ProgressRecord> progress_record;  // One: the record of the solve loop (pressure/pressure_solve_steps.h).
+  // The blocking-material faces and the sealed gas blobs, in the estimate only when
+  // BufferSizes::max_blocking_material_faces or max_sealed_gas_blobs is not 0 (empty otherwise). Faces: the input
+  // faces, the coefficients of each (dt A / m and dt A^2 / m), the equation index of each end (low end first, copy 0
+  // and 1) and the pressure at each end in Pa, the velocity after the pressure in m/s, and the flow before the
+  // pressure, A u - coverage_volume_rate, in m3/s.
+  Buffer<BlockingMaterialFace> blocking_material_faces;
+  Buffer<ConnectionCoefficients> blocking_material_face_coefficients;
+  std::vector<Buffer<std::uint32_t>> blocking_material_face_end_equations;
+  std::vector<Buffer<double>> blocking_material_face_end_pressures;
+  Buffer<double> blocking_material_face_velocities_after_pressure;
+  Buffer<double> blocking_material_face_flows_before_pressure;
+  // Sealed gas blobs: the input blobs, the squeeze allowance of each in m3/(Pa s), the right side of its equation in
+  // m3/s, its pressure above atmosphere in Pa, and the blob of each face place (one index per face place).
+  Buffer<SealedGasBlob> sealed_gas_blobs;
+  Buffer<double> sealed_gas_squeeze_allowances;
+  Buffer<double> sealed_gas_right_sides;
+  Buffer<double> sealed_gas_pressures;
+  Buffer<std::uint32_t> blob_of_connection;
   // The scalars of the solve loop and the state of the solve pieces' launches, one record each, in the estimate and in
   // the buffers only when they are on the GPU; on the CPU these arrays are empty. Every solve and every piece reuses
   // them, so that nothing allocates in an iteration.

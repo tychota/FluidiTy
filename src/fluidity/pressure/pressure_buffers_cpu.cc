@@ -491,6 +491,61 @@ std::expected<void, PressureFailure> BuildArrays(
   then([&] {
     return walk.TakeBuffer("pressure: progress record", arrays.progress_record);
   });
+  // The blocking-material faces and the sealed gas blobs: in the estimate only with a limit that is not 0.
+  const bool has_material_faces = sizes.max_blocking_material_faces != 0;
+  if (has_material_faces) {
+    then([&] {
+      return walk.TakeBuffer("pressure: blocking material faces", arrays.blocking_material_faces);
+    });
+    then([&] {
+      return walk.TakeBuffer(
+          "pressure: blocking material face coefficients",
+          arrays.blocking_material_face_coefficients
+      );
+    });
+    then([&] {
+      return walk.TakeBuffers(
+          "pressure: blocking material face end equations",
+          arrays.blocking_material_face_end_equations
+      );
+    });
+    then([&] {
+      return walk.TakeBuffers(
+          "pressure: blocking material face end pressures",
+          arrays.blocking_material_face_end_pressures
+      );
+    });
+    then([&] {
+      return walk.TakeBuffer(
+          "pressure: blocking material face velocities after pressure",
+          arrays.blocking_material_face_velocities_after_pressure
+      );
+    });
+    then([&] {
+      return walk.TakeBuffer(
+          "pressure: blocking material face flows before pressure",
+          arrays.blocking_material_face_flows_before_pressure
+      );
+    });
+  }
+  const bool has_sealed_gas = sizes.max_sealed_gas_blobs != 0;
+  if (has_sealed_gas) {
+    then([&] {
+      return walk.TakeBuffer("pressure: sealed gas blobs", arrays.sealed_gas_blobs);
+    });
+    then([&] {
+      return walk.TakeBuffer("pressure: sealed gas squeeze allowances", arrays.sealed_gas_squeeze_allowances);
+    });
+    then([&] {
+      return walk.TakeBuffer("pressure: sealed gas right sides", arrays.sealed_gas_right_sides);
+    });
+    then([&] {
+      return walk.TakeBuffer("pressure: sealed gas pressures", arrays.sealed_gas_pressures);
+    });
+    then([&] {
+      return walk.TakeBuffer("pressure: blob of connection", arrays.blob_of_connection);
+    });
+  }
   // The scalars of the solve loop and the state of the pieces' launches: in the estimate only on the GPU.
   if (run_on == RunOn::kGpu) {
     then([&] {
@@ -530,9 +585,10 @@ std::expected<void, PressureFailure> BuildArrays(
       .max_count = counts.cell_blocks,
       .byte_count = ComputeSumBufferBytes(run_on, counts.cell_blocks),
   };
+  const std::uint64_t order_item_count = ComputeOrderItemCount(sizes);
   const WorkingBufferLimit order_limit = {
-      .max_count = sizes.max_face_pieces,
-      .byte_count = ComputeOrderBufferBytes(run_on, sizes.max_face_pieces),
+      .max_count = order_item_count,
+      .byte_count = ComputeOrderBufferBytes(run_on, order_item_count),
   };
   then([&] {
     return walk.TakeSumBuffers("pressure: sum buffers", sum_limit, arrays.sum_buffers);

@@ -21,8 +21,17 @@ __global__ void ComputeWithEverySharedCellEquationFunction(double* output) {
   const double squeeze_allowance = ComputeSqueezeAllowance(output[0], output[1], output[2]);
   const double velocity =
       ComputeVelocityAfterPressure(output[0], coefficients.velocity_per_pressure, output[1], output[2], output[3]);
+  const ConnectionCoefficients material_coefficients = ComputeMaterialFaceCoefficients(output[4], output[0], output[3]);
+  const double gas_squeeze_allowance = ComputeGasSqueezeAllowance(output[0], output[1], output[2], output[3]);
+  const double material_velocity = ComputeMaterialVelocityAfterPressure(
+      output[0],
+      material_coefficients.velocity_per_pressure,
+      output[1],
+      output[2]
+  );
   output[0] = coefficients.flow_per_pressure + velocity
-      + ComputeVolumeErrorOfCell(output[0], output[1], squeeze_allowance, output[2], output[3]);
+      + ComputeVolumeErrorOfCell(output[0], output[1], squeeze_allowance, output[2], output[3])
+      + material_coefficients.flow_per_pressure + gas_squeeze_allowance + material_velocity;
 }
 
 TEST(ComputeWithEverySharedCellEquationFunction, BuiltForTheGpu_HasAnAddress) {

@@ -11,7 +11,8 @@
 //   Precision: the plain formulas are used, with no check that a product is representable.
 //
 // Owns:    ConnectionCoefficients, ComputeFaceDensity, ComputeConnectionCoefficients, ComputeSqueezeAllowance,
-//          ComputeVelocityAfterPressure, ComputeVolumeErrorOfCell
+//          ComputeVelocityAfterPressure, ComputeVolumeErrorOfCell, ComputeMaterialFaceCoefficients,
+//          ComputeGasSqueezeAllowance, ComputeMaterialVelocityAfterPressure
 // Uses:    math::kPositiveInfinity (base/scalar_math.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h)
 // Used by: the pressure equations, which build each cell's equation and check the corrected velocities
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure>
@@ -125,6 +126,59 @@ FLUIDITY_CPU_AND_GPU inline double ComputeVolumeErrorOfCell(
   // NOLINTEND(bugprone-easily-swappable-parameters)
   const double squeeze_flow = squeeze_allowance * (pressure - carried_pressure);
   return flow_imbalance + added_volume_rate - squeeze_flow;
+}
+
+// Computes the coefficients of one blocking-material face, whose blocked_area and face_mass replace the open area
+// and the liquid mass of a connection: velocity_per_pressure = step_duration blocked_area / face_mass in (m/s)/Pa,
+// and flow_per_pressure = step_duration blocked_area^2 / face_mass in m3/(Pa s). The flow carries the area twice:
+// the pressure pushes the material through the area, and the moved material passes that area again as flow.
+//
+// Requires: blocked_area (m2), face_mass (kg) and step_duration (s) are positive and finite.
+//
+// clang-tidy: the area, the mass and the duration are distinct quantities in the order of the formula; the
+// swappable-parameters check flags the three doubles.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline ConnectionCoefficients
+ComputeMaterialFaceCoefficients(double blocked_area, double face_mass, double step_duration) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  assert(blocked_area > 0 && face_mass > 0 && step_duration > 0);
+  const double velocity_per_pressure = step_duration * blocked_area / face_mass;
+  return {.velocity_per_pressure = velocity_per_pressure, .flow_per_pressure = blocked_area * velocity_per_pressure};
+}
+
+// Computes how much a sealed gas blob may be squeezed, gas_volume / (heat_ratio background_pressure step_duration),
+// in m3/(Pa s).
+//
+// Requires: gas_volume (m3) is non-negative; background_pressure (Pa absolute), heat_ratio (no unit) and
+//   step_duration (s) are positive and finite.
+//
+// clang-tidy: the volume, the pressure, the ratio and the duration follow the formula; the swappable-parameters
+// check flags the four doubles.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline double
+ComputeGasSqueezeAllowance(double gas_volume, double background_pressure, double heat_ratio, double step_duration) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  assert(gas_volume >= 0 && background_pressure > 0 && heat_ratio > 0 && step_duration > 0);
+  return gas_volume / (heat_ratio * background_pressure * step_duration);
+}
+
+// Computes the velocity of a blocking-material face after the pressure has pushed it (m/s):
+// velocity_before_pressure + velocity_per_pressure (pressure_low - pressure_high). A higher pressure at the low end
+// pushes the material along low to high. An unsolved end passes pressure 0.
+//
+// Requires: velocity_per_pressure is in (m/s)/Pa; the pressures are in Pa, all finite.
+//
+// clang-tidy: the velocity, its coefficient and the two pressures follow the formula; the swappable-parameters
+// check flags the adjacent doubles.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline double ComputeMaterialVelocityAfterPressure(
+    double velocity_before_pressure,
+    double velocity_per_pressure,
+    double pressure_low,
+    double pressure_high
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  return velocity_before_pressure + velocity_per_pressure * (pressure_low - pressure_high);
 }
 
 }  // namespace fluidity::pressure

@@ -65,10 +65,13 @@ struct BufferSizes {
   // BuildPressureMemoryEstimate). 0 is not a size level count: BuildPressureBuffers and the estimate reject it, so a
   // limit that was never set cannot silently reserve the most.
   std::uint32_t size_level_count = 0;
-  // Limits whose entries come later: the material faces and sealed gas blobs with task 53, the loaded piece of the
-  // batched layout with task 71. Until then the memory estimate counts the one-piece entries only, whatever they hold.
+  // Blocking-material faces and sealed gas blobs that the step's pressure solve may list. 0 gives no entry for them
+  // (and the order buffers keep max_face_pieces items); otherwise each limit adds its arrays to the estimate, and the
+  // order buffers count the larger of max_face_pieces and max_blocking_material_faces.
   std::uint32_t max_blocking_material_faces = 0;
   std::uint32_t max_sealed_gas_blobs = 0;
+  // Limit whose entries come later: the loaded piece of the batched layout. Until then the memory
+  // estimate counts the one-piece entries only, whatever it holds.
   std::uint32_t max_loaded_blocks = 0;
 };
 

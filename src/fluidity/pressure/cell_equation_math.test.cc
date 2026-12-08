@@ -68,5 +68,46 @@ TEST(ComputeVolumeErrorOfCell, SqueezeOpposesAPressureAboveTheCarriedOne) {
   EXPECT_DOUBLE_EQ(ComputeVolumeErrorOfCell(1, 0.5, 2, 3, 1), -2.5);
 }
 
+TEST(ComputeMaterialFaceCoefficients, MatchDefinition) {
+  // blocked_area 0.0025 m2, face_mass 0.0375 kg, step_duration 0.01 s.
+  // velocity_per_pressure = 0.01 * 0.0025 / 0.0375 = 2.5e-5 / 0.0375 = 6.6666667e-4 (m/s)/Pa.
+  // flow_per_pressure = 0.01 * 0.0025^2 / 0.0375 = 6.25e-8 / 0.0375 = 1.6666667e-6 m3/(Pa s).
+  const ConnectionCoefficients coefficients = ComputeMaterialFaceCoefficients(0.0025, 0.0375, 0.01);
+  constexpr double kExpectedVelocityPerPressure = 2.0 / 3000.0;
+  constexpr double kExpectedFlowPerPressure = 5.0 / 3000000.0;
+  EXPECT_NEAR(coefficients.velocity_per_pressure, kExpectedVelocityPerPressure, 1e-15 * kExpectedVelocityPerPressure);
+  EXPECT_NEAR(coefficients.flow_per_pressure, kExpectedFlowPerPressure, 1e-15 * kExpectedFlowPerPressure);
+  // The printed values are these numbers to 8 digits.
+  EXPECT_NEAR(coefficients.velocity_per_pressure, 6.6666667e-4, 1e-7 * 6.6666667e-4);
+  EXPECT_NEAR(coefficients.flow_per_pressure, 1.6666667e-6, 1e-7 * 1.6666667e-6);
+}
+
+TEST(ComputeMaterialFaceCoefficients, FlowCarriesTheAreaTwice) {
+  // Rejects flow_per_pressure = dt A / m, which equals the velocity coefficient: the ratio of the two is the area.
+  const ConnectionCoefficients coefficients = ComputeMaterialFaceCoefficients(0.0025, 0.0375, 0.01);
+  EXPECT_NEAR(coefficients.flow_per_pressure / coefficients.velocity_per_pressure, 0.0025, 1e-15 * 0.0025);
+  EXPECT_NE(coefficients.flow_per_pressure, coefficients.velocity_per_pressure);
+}
+
+TEST(ComputeGasSqueezeAllowance, MatchesDefinition) {
+  // gas_volume 3.75e-4 m3, background_pressure 101325 Pa, heat_ratio 1.4, step_duration 1e-3 s:
+  // 3.75e-4 / (1.4 * 101325 * 1e-3) = 3.75e-4 / 141.855 = 2.6436e-6 m3/(Pa s).
+  const double allowance = ComputeGasSqueezeAllowance(3.75e-4, 101325, 1.4, 1e-3);
+  constexpr double kExpectedAllowance = 3.75e-4 / 141.855;
+  EXPECT_NEAR(allowance, kExpectedAllowance, 1e-15 * kExpectedAllowance);
+  // The closed form to 5 digits.
+  EXPECT_NEAR(allowance, 2.6436e-6, 1e-4 * 2.6436e-6);
+}
+
+TEST(ComputeMaterialVelocityAfterPressure, PushesFromHighToLow) {
+  // velocity_before_pressure 0, velocity_per_pressure 2e-4 (m/s)/Pa, pressure_low 3333.33 Pa, pressure_high 0 Pa
+  // (an unsolved end): 2e-4 * 3333.33 = 0.666666 m/s, 0.666667 to 6 digits. The mirror case pushes the other way.
+  EXPECT_NEAR(ComputeMaterialVelocityAfterPressure(0, 2e-4, 3333.33, 0), 0.666666, 1e-15 * 0.666666);
+  EXPECT_NEAR(ComputeMaterialVelocityAfterPressure(0, 2e-4, 3333.33, 0), 0.666667, 2e-6);
+  EXPECT_NEAR(ComputeMaterialVelocityAfterPressure(0, 2e-4, 0, 3333.33), -0.666666, 1e-15 * 0.666666);
+  // The velocity before the pressure adds: 0.25 + 2e-4 * (3000 - 1000) = 0.25 + 0.4 = 0.65 m/s.
+  EXPECT_NEAR(ComputeMaterialVelocityAfterPressure(0.25, 2e-4, 3000, 1000), 0.65, 1e-15);
+}
+
 }  // namespace
 }  // namespace fluidity::pressure
