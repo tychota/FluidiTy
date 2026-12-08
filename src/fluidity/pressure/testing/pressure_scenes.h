@@ -18,13 +18,13 @@
 //   distance to the liquid surface and the solid geometry of the whole grid from a function, and BuildEmptySnapshot
 //   gives a snapshot whose every cell is solid.
 // Owns:    BuildBoxGrid, BuildTwoLevelGrid, BuildTallBoxGrid, CountBlocksInLargestLayer, CellEighthParticles,
-//          DropShape, BuildCellEighthParticles, PressureBuffersHeld, BuildHeldPressureBuffers, ToFieldWords,
-//          SurfaceDistanceFunction, SolidNormalVelocityFunction, SurfaceArrays, BuildSurfaceFromFunction,
-//          BuildOneMaterialSurfaceFromFunction, TwoLiquidSurfaces, BuildTwoLiquidSurfaces, SolidArrays,
-//          BuildSolidFromFunction, DistanceToOpenTopBox, SnapshotArrays, BuildEmptySnapshot, kEquationStepDuration,
-//          kEquationStepTry, kEquationDensity, kEquationGravity, EquationSceneArrays, BuildEquationSceneArrays,
-//          BuildTurnedBoxInertia, EquationScene, BuildHydrostaticColumn, BuildOneCellScene, BuildMixedSizeScene,
-//          TwoCellFixture, BuildTwoCellFixture
+//          DropShape, MaterialSplit, BuildCellEighthParticles, BuildLayeredCellEighthParticles, PressureBuffersHeld,
+//          BuildHeldPressureBuffers, ToFieldWords, SurfaceDistanceFunction, SolidNormalVelocityFunction, SurfaceArrays,
+//          BuildSurfaceFromFunction, BuildOneMaterialSurfaceFromFunction, TwoLiquidSurfaces, BuildTwoLiquidSurfaces,
+//          SolidArrays, BuildSolidFromFunction, DistanceToOpenTopBox, SnapshotArrays, BuildEmptySnapshot,
+//          kEquationStepDuration, kEquationStepTry, kEquationDensity, kEquationGravity, EquationSceneArrays,
+//          BuildEquationSceneArrays, BuildTurnedBoxInertia, EquationScene, BuildHydrostaticColumn, BuildOneCellScene,
+//          BuildMixedSizeScene, TwoCellFixture, BuildTwoCellFixture
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, RunOn, RunMemory, TestGrid, GridFailure, CellCoord,
 //          StaggeredGrid, DomainBox, MaterialParticlesSettings, TestParticles, ParticlesTry, ParticlesFailure,
 //          BufferSizes, PressureBuffers, PressureFailure, CellGeometry, FacePieceGeometry, CellEquation,
@@ -50,6 +50,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -149,6 +150,13 @@ struct CellEighthParticles {
   std::size_t particle_count = 0;  // 8 for each cell that holds particles.
 };
 
+// Two liquids in layers: the particles of BuildCellEighthParticles whose z is at or above `upper_from_height` go to
+// material 1 instead of material 0, with the mass per volume `upper_density`.
+struct MaterialSplit {
+  double upper_from_height = 0;  // m, world z. A particle's own z decides, not its cell's.
+  double upper_density = 0;  // kg/m3, the mass of a particle of material 1 per its volume.
+};
+
 // Builds 8 particles in every active cell whose centre is below `z_limit`, or, when `drops` is not empty, in every
 // active cell whose centre is inside a drop (distance to the drop's centre below its radius; `z_limit` is then not
 // read), and adds them to material 0 of `materials`, then groups them. The try is left open: no CommitTry.
@@ -178,6 +186,23 @@ std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthP
     const grid::StaggeredGrid* grid_on_cpu = nullptr,
     std::span<const DropShape> drops = {},
     const EighthJitter& jitter = {}
+);
+
+// Builds 8 particles in every active cell of the CPU grid `staggered_grid` whose centre is below `z_limit`, as
+// BuildCellEighthParticles does (no drops, no jitter), with the particles at or above `split.upper_from_height` in
+// material 1 and the others in material 0. All of material 0 is added before material 1, so the ids of material 0 come
+// first. A particle's own z decides its material, not its cell's.
+// Example: cells of 0.05 m up to z_limit 0.6 m and a split at 0.25 m: the particles at z 0.2375 m and below are water
+//   (material 0), those at 0.2625 m and above oil (material 1).
+// Requires: as BuildCellEighthParticles, and material 1 of `materials` also has one ingredient and no array beyond the
+//   common ones; `split.upper_density` is above 0.
+// Fails: kBadInput  `materials` has fewer than 2 entries, a material does not fit the Requires, the split density is
+//                   not above 0, or `staggered_grid` is a GPU grid; otherwise as BuildCellEighthParticles.
+std::expected<CellEighthParticles, particles::ParticlesFailure> BuildLayeredCellEighthParticles(
+    const grid::StaggeredGrid& staggered_grid,
+    double z_limit,
+    std::span<const particles::MaterialParticlesSettings> materials,
+    const MaterialSplit& split
 );
 
 // Pressure buffers with the memory they live in. The members are in the order of their lives: the memory comes first,

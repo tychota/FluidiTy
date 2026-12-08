@@ -171,6 +171,46 @@ TEST(BuildCellEighthParticles, TwoSizeLevels_ParticlesTakeTheSizeLevelOfTheirCel
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(BuildLayeredCellEighthParticles, Split_ParticlesBelowTheHeightAreMaterial0TheRestMaterial1) {
+  const auto built_grid = BuildBoxGrid(RunOn::kCpu, {}, 0.5, {.x = 4, .y = 4, .z = 4});
+  ASSERT_TRUE(built_grid.has_value());
+  const std::vector<particles::MaterialParticlesSettings> materials = {
+      {.material_id = 1, .ingredient_count = 1},
+      {.material_id = 2, .ingredient_count = 1},
+  };
+  // The cells with centre z 0.25 and 0.75 m hold 256 particles at z 0.125, 0.375, 0.625 and 0.875 m. The split at 0.5 m
+  // puts those of the lower cell layer (128) in material 0 and the other 128 in material 1.
+  const MaterialSplit split = {.upper_from_height = 0.5, .upper_density = 800.0};
+  const auto eighths = BuildLayeredCellEighthParticles(built_grid->grid, 1.0, materials, split);
+  ASSERT_TRUE(eighths.has_value());
+  EXPECT_EQ(eighths->particle_count, 256U);
+  const auto lower = particles::BuildFieldsToRead(eighths->particles_try, 0, built_grid->grid.all_blocks());
+  const auto upper = particles::BuildFieldsToRead(eighths->particles_try, 1, built_grid->grid.all_blocks());
+  ASSERT_TRUE(lower.has_value());
+  ASSERT_TRUE(upper.has_value());
+  EXPECT_EQ(lower->particle_count, 128U);
+  EXPECT_EQ(upper->particle_count, 128U);
+  for (std::size_t index = 0; index < lower->particle_count; ++index) {
+    EXPECT_LT(lower->position[index].z, 0.5);
+    EXPECT_NEAR(lower->mass[index], 1000.0 * lower->rest_volume[index], kExactTolerance);
+  }
+  for (std::size_t index = 0; index < upper->particle_count; ++index) {
+    EXPECT_GE(upper->position[index].z, 0.5);
+    EXPECT_NEAR(upper->mass[index], 800.0 * upper->rest_volume[index], kExactTolerance);
+  }
+}
+
+TEST(BuildLayeredCellEighthParticles, SplitWithOneMaterial_FailsWithBadInput) {
+  const auto built_grid = BuildBoxGrid(RunOn::kCpu, {}, 0.5, {.x = 4, .y = 4, .z = 4});
+  ASSERT_TRUE(built_grid.has_value());
+  const auto materials = BuildOneLiquid();
+  const MaterialSplit split = {.upper_from_height = 0.5, .upper_density = 800.0};
+  const auto eighths = BuildLayeredCellEighthParticles(built_grid->grid, 1.0, materials, split);
+  ASSERT_FALSE(eighths.has_value());
+  EXPECT_EQ(eighths.error().error, particles::ParticlesError::kBadInput);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(BuildCellEighthParticles, Jitter_StaysWithinTheAmplitude_SameSeedSameCloud) {
   const auto built_grid = BuildBoxGrid(RunOn::kCpu, {}, 0.5, {.x = 4, .y = 4, .z = 4});
   ASSERT_TRUE(built_grid.has_value());

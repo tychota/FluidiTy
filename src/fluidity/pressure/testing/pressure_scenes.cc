@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <numbers>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -167,6 +168,32 @@ struct EighthArrays {
   std::vector<double> volume_ratio;
   std::vector<particles::ParticleSizeLevel> size_level;
 };
+
+// Copies the particle `index` of `source` to the end of `target`.
+void CopyEighthParticle(const EighthArrays& source, std::size_t index, EighthArrays& target) {
+  target.position.push_back(source.position[index]);
+  target.velocity.push_back(source.velocity[index]);
+  target.mass.push_back(source.mass[index]);
+  target.rest_volume.push_back(source.rest_volume[index]);
+  target.volume_ratio.push_back(source.volume_ratio[index]);
+  target.size_level.push_back(source.size_level[index]);
+}
+
+// Divides the particles of `all` into material 0 (z below the split height) and material 1 (the rest), each in the
+// order of `all`. Without a split, material 0 gets every particle unchanged.
+std::array<EighthArrays, 2>
+BuildEighthArraysByMaterial(const EighthArrays& all, const std::optional<MaterialSplit>& split) {
+  std::array<EighthArrays, 2> by_material;
+  for (std::size_t index = 0; index < all.position.size(); ++index) {
+    const bool is_upper = split.has_value() && all.position[index].z >= split->upper_from_height;
+    EighthArrays& target = by_material[is_upper ? 1 : 0];
+    CopyEighthParticle(all, index, target);
+    if (is_upper) {
+      target.mass.back() = split->upper_density * all.rest_volume[index];
+    }
+  }
+  return by_material;
+}
 
 // The generator of the jitter: SplitMix64, whose output is the same on every platform. Draws a value in [-1, 1).
 class JitterDraws {
@@ -344,14 +371,19 @@ std::uint32_t CountBlocksInLargestLayer(const grid::StaggeredGrid& staggered_gri
   return largest_layer;
 }
 
-std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthParticles(
+namespace {
+
+// The body of BuildCellEighthParticles and BuildLayeredCellEighthParticles: `split` empty puts every particle in
+// material 0; otherwise the particles at or above its height go to material 1.
+std::expected<CellEighthParticles, particles::ParticlesFailure> BuildEighthParticles(
     RunOn run_on,
     const grid::StaggeredGrid& staggered_grid,
     double z_limit,
     std::span<const particles::MaterialParticlesSettings> materials,
     const grid::StaggeredGrid* grid_on_cpu,
     std::span<const DropShape> drops,
-    const EighthJitter& jitter
+    const EighthJitter& jitter,
+    const std::optional<MaterialSplit>& split
 ) {
   // Steps: 1 check the request  2 collect the particles  3 build the particles and a try  4 add  5 group
   // Step 1: a GPU grid has no CPU tables, so the cells must come from a CPU grid.
@@ -361,6 +393,12 @@ std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthP
   }
   if (materials.empty() || !ComputeCarriesOnlyCommonArrays(materials[0])) {
     return std::unexpected(BuildBadInputParticlesFailure());
+  }
+  if (split.has_value()) {
+    const bool has_upper_material = materials.size() >= 2 && ComputeCarriesOnlyCommonArrays(materials[1]);
+    if (!has_upper_material || !(split->upper_density > 0.0)) {
+      return std::unexpected(BuildBadInputParticlesFailure());
+    }
   }
   const bool is_jitter_valid = jitter.amplitude_in_cell_widths >= 0.0 && jitter.amplitude_in_cell_widths <= 0.25;
   if (!is_jitter_valid) {
@@ -372,13 +410,17 @@ std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthP
   const EighthArrays arrays = BuildEighthArrays(tables, z_limit, drops, jitter);
   const std::size_t particle_count = arrays.position.size();
 
-  // Step 3: material 0 holds up to kTestMaxParticleCount particles, or all of these when there are more.
+  // Step 3: material 0 (and material 1 with a split) holds up to kTestMaxParticleCount particles, or all of these
+  // when there are more.
   std::vector<particles::MaterialParticlesSettings> limited;
   limited.resize(materials.size());
   for (std::size_t material_index = 0; material_index < materials.size(); ++material_index) {
     limited[material_index] = materials[material_index];
   }
   limited[0].max_particle_count = std::max(particles::kTestMaxParticleCount, particle_count);
+  if (split.has_value()) {
+    limited[1].max_particle_count = std::max(particles::kTestMaxParticleCount, particle_count);
+  }
   auto built =
       BuildParticlesOn(run_on, limited, std::max<std::size_t>(particle_count, 1), staggered_grid.max_cell_blocks());
   if (!built.has_value()) {
@@ -391,23 +433,29 @@ std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthP
     return std::unexpected(particles_try.error());
   }
 
-  // Step 4: one AddParticles, so the ids are 1, 2, 3, ... in the order of the arrays.
-  const particles::NewParticles new_particles = {
-      .position = arrays.position,
-      .velocity = arrays.velocity,
-      .fitted_velocity_change = {},
-      .mass = arrays.mass,
-      .rest_volume = arrays.rest_volume,
-      .volume_ratio = arrays.volume_ratio,
-      .size_level = arrays.size_level,
-      .ingredient_fractions = {},
-      .springy_deformation = {},
-      .permanent_volume_change = {},
-      .plate_side = {},
-  };
-  if (particle_count > 0) {
+  // Step 4: one AddParticles for each material that has particles, material 0 first, so the ids are 1, 2, 3, ... in
+  // the order of the particles of material 0, then those of material 1.
+  const std::array<EighthArrays, 2> by_material = BuildEighthArraysByMaterial(arrays, split);
+  for (std::uint32_t material_index = 0; material_index < 2; ++material_index) {
+    const EighthArrays& material_arrays = by_material[material_index];
+    if (material_arrays.position.empty()) {
+      continue;
+    }
+    const particles::NewParticles new_particles = {
+        .position = material_arrays.position,
+        .velocity = material_arrays.velocity,
+        .fitted_velocity_change = {},
+        .mass = material_arrays.mass,
+        .rest_volume = material_arrays.rest_volume,
+        .volume_ratio = material_arrays.volume_ratio,
+        .size_level = material_arrays.size_level,
+        .ingredient_fractions = {},
+        .springy_deformation = {},
+        .permanent_volume_change = {},
+        .plate_side = {},
+    };
     const std::expected<particles::AddParticlesResult, particles::ParticlesFailure> added =
-        particles::AddParticles(*particles_try, 0, new_particles, particles::AddReason::kFromSource);
+        particles::AddParticles(*particles_try, material_index, new_particles, particles::AddReason::kFromSource);
     if (!added.has_value()) {
       return std::unexpected(added.error());
     }
@@ -424,6 +472,42 @@ std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthP
       .particles_try = std::move(*particles_try),
       .particle_count = particle_count,
   };
+}
+
+}  // namespace
+
+std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthParticles(
+    RunOn run_on,
+    const grid::StaggeredGrid& staggered_grid,
+    double z_limit,
+    std::span<const particles::MaterialParticlesSettings> materials,
+    const grid::StaggeredGrid* grid_on_cpu,
+    std::span<const DropShape> drops,
+    const EighthJitter& jitter
+) {
+  const std::optional<MaterialSplit> no_split;
+  return BuildEighthParticles(run_on, staggered_grid, z_limit, materials, grid_on_cpu, drops, jitter, no_split);
+}
+
+std::expected<CellEighthParticles, particles::ParticlesFailure> BuildLayeredCellEighthParticles(
+    const grid::StaggeredGrid& staggered_grid,
+    double z_limit,
+    std::span<const particles::MaterialParticlesSettings> materials,
+    const MaterialSplit& split
+) {
+  const std::span<const DropShape> no_drops;
+  const EighthJitter no_jitter;
+  const std::optional<MaterialSplit> layered_split = split;
+  return BuildEighthParticles(
+      RunOn::kCpu,
+      staggered_grid,
+      z_limit,
+      materials,
+      nullptr,
+      no_drops,
+      no_jitter,
+      layered_split
+  );
 }
 
 std::expected<PressureBuffersHeld, PressureFailure> BuildHeldPressureBuffers(const BufferSizes& sizes, RunOn run_on) {
