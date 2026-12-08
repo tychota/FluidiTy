@@ -73,6 +73,10 @@ struct PressureArrays {
   Buffer<double> corner_distance_to_solid;  // m, one per corner place.
   std::vector<Buffer<double>> one_material_corner_distances;  // m, one per corner place in each copy.
   std::vector<Buffer<double>> one_material_centre_distances;  // m, one per cell place in each copy.
+  // One per cell place in each copy: the curvature records of the call for the counted material of that rank, kept
+  // apart from curvature_point_distances (the all-liquids records) and from every other material's, so that no later
+  // call of ComputeDistanceToSurface writes them.
+  std::vector<Buffer<DistancesAtCurvaturePoints>> one_material_curvature_point_distances;
 
   // Entry group 2: the clipped geometry and the curvature cell lists.
   // One per cell place. Grid values, so a GeometrySnapshot can point at them; FindLiquidSurface binds them to the grid.

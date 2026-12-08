@@ -36,7 +36,7 @@
 //
 // Words:
 //   all-liquids field   the distances computed from the particles of every counted liquid material together
-//   one-material field  the distances computed from the particles of one liquid material only, in its own buffer
+//   one-material field  the distances computed from the particles of one liquid material only, in its own buffers
 //   curvature cell      a cell that gets the distances at its curvature points (pressure/distance_to_surface_steps.h)
 //   surface cell        a kLiquid cell with a side that touches air or the grid edge, across any part of the side
 // Owns:    kAllLiquidMaterials, SurfaceDistances, SurfaceDistanceInputs, ComputeDistanceToSurface,
@@ -81,7 +81,10 @@ namespace fluidity::pressure {
 inline constexpr std::uint32_t kAllLiquidMaterials = 0xFFFFFFFFU;
 
 // The distances ComputeDistanceToSurface wrote, and the grid they were written for. The arrays are buffers of
-// PressureBuffers and stay valid as long as those buffers are not written again.
+// PressureBuffers and stay valid as long as those buffers are not written again. The all-liquids field and the field
+// of each counted material have each their own buffers, curvature records included, so a call for one field never
+// replaces the arrays an earlier call for another field returned: the all-liquids call, then the call of each
+// material, may all stay live together, in any order, until a call for the same field is made again.
 struct SurfaceDistances {
   // m, distance_to_surface at every lattice place (125 per block) of every block of the grid the call was given, from
   // grid::ComputeCornerPosition: every place of one point holds the same value. Indexed by corner place index.
@@ -89,7 +92,9 @@ struct SurfaceDistances {
   // m, distance_to_surface at the centre of every cell place (64 per block) of the range, active or not. Indexed by
   // cell place index of the whole grid.
   const Buffer<double>* at_centers = nullptr;
-  // One entry per curvature cell, sorted by cell_index. Empty when surface_tension_max is 0.
+  // One entry per curvature cell, sorted by cell_index. Empty when surface_tension_max is 0. They are in the record
+  // buffer of this call's field: curvature_point_distances for kAllLiquidMaterials, else the
+  // one_material_curvature_point_distances entry numbered by the material's rank among the counted materials.
   std::span<const DistancesAtCurvaturePoints> around_surface_cells;
   grid::GridVersion grid_version{};  // The version of the grid the arrays were written for.
   // The block count of that grid: the places [0, block_count x places per block) hold values.
@@ -113,7 +118,9 @@ struct SurfaceDistanceInputs {
   // stages still require at least one counted material.
   std::span<const std::uint8_t> material_is_counted;
   // kAllLiquidMaterials: the field of every liquid, the one FindLiquidSurface reads. A material index: the field of
-  // that liquid only, in its own buffer, kept for FindMaterialBoundaries.
+  // that liquid only, in its own buffers (corner distances, centre distances and curvature records, all numbered by
+  // the material's rank among the counted materials), kept for FindMaterialBoundaries until a call for the same
+  // material is made again. A call for another field does not write them.
   std::uint32_t material_index = kAllLiquidMaterials;
   // No unit, above 0 and finite. A particle counts as a ball of radius particle_radius_in_cell_widths x the width of
   // the particle's own size level, one product, so both processors get the same bits. The step passes
@@ -133,9 +140,16 @@ struct SurfaceDistanceInputs {
 //   corner_distance_to_liquid, centre_distance and, when surface_tension_max is above 0, the curvature cells of every
 //   liquid cell that touches air or the grid edge and of every air cell that touches liquid, across any part of a side.
 //   A material index writes the buffers of
-//   that material only (the one_material_corner_distances and one_material_centre_distances entry numbered by the
-//   material's rank among the counted materials) and, when surface_tension_max is above 0, the curvature cells of every
-//   cell whose centre distance is below 2 cell widths in size.
+//   that material only (the one_material_corner_distances, one_material_centre_distances and
+//   one_material_curvature_point_distances entry numbered by the material's rank among the counted materials) and,
+//   when surface_tension_max is above 0, the curvature cells of every cell whose centre distance is below 2 cell
+//   widths in size.
+// Lifetime: each field writes only its own buffers, curvature records included: kAllLiquidMaterials the buffers of
+//   corner_distance_to_liquid, centre_distance and curvature_point_distances, a material index the three entries of
+//   its rank. So the SurfaceDistances of one field stay valid across calls for the other fields, and are replaced
+//   only by the next call for the same field (or by anything else that writes `buffers`, as the SurfaceDistances
+//   comment says). A caller keeps one SurfaceDistances per field: the all-liquids call, then one call per liquid
+//   material, then FindMaterialBoundaries and FindLiquidSurface in either order.
 // Records: the returned SurfaceDistances holds the material_index of the call and whether curvature points were
 //   written (surface_tension_max above 0), which FindLiquidSurface checks.
 // Units: m for every distance, N/m for surface_tension_max.
@@ -152,12 +166,13 @@ struct SurfaceDistanceInputs {
 //   allocates GPU memory of its own for the arrays of the read materials and the one-entry state, and
 //   frees it before it returns; the cell lists of the grouping are arrays of `buffers`.
 // Checks, in this order: the mask (length particles_try->material_count(), entries 0 or 1); the material index (a
-//   counted material, with at least one one-material buffer per counted material); the range (inside the grid and not
-//   empty while the grid has blocks), the radius and the surface tension; the block count of the buffers; the
-//   processors; BuildFieldsToRead of each counted material; particles::CheckGrouping(*particles_try, *grid,
-//   particles::GroupingSettings{}); then the size level of every read particle, before any pass (on the GPU the
-//   first bad particle in material order, then particle order, is found by an atomic minimum of its key, so the
-//   failure and its magnitude are the CPU's). A ParticlesFailure is mapped in failure_mapping.h.
+//   counted material, with at least one one-material buffer, and one buffer of curvature records, per counted
+//   material); the range (inside the grid and not empty while the grid has blocks), the radius and the surface
+//   tension; the block count of the buffers; the processors; BuildFieldsToRead of each counted material;
+//   particles::CheckGrouping(*particles_try, *grid, particles::GroupingSettings{}); then the size level of every read
+//   particle, before any pass (on the GPU the first bad particle in material order, then particle order, is found by
+//   an atomic minimum of its key, so the failure and its magnitude are the CPU's). A ParticlesFailure is mapped in
+//   failure_mapping.h.
 // Fails: kBadInput          a mask whose length is not the material count or that holds a value other than 0 and 1; a
 //                           material index that is not counted, which includes any material index with an all-zero
 //                           mask; more counted materials than one-material buffers (max_boundary_materials), for a
@@ -177,10 +192,12 @@ struct SurfaceDistanceInputs {
 //                           or order buffers missing or too small for the cells of the range on the GPU
 //        A check that fails changes nothing: the buffers and the geometry mark are as before. Once the passes start, a
 //        failure leaves the field written so far with unspecified values: the field named by material_index (the
-//        all-liquids field for kAllLiquidMaterials) and, when the curvature cells are written, the buffer of
-//        curvature_point_distances. The geometry mark of the buffers is set to 0 just before the first write of the
-//        all-liquids field or of the curvature cells, so a snapshot of those buffers is not valid after a failure; a
-//        one-material call that writes no curvature cell leaves the mark as it was. Nothing is returned on failure.
+//        all-liquids field for kAllLiquidMaterials) and, when the curvature cells are written, the record buffer
+//        of that field (curvature_point_distances, or the one_material_curvature_point_distances entry of the rank).
+//        The buffers of the other fields are not written. The geometry mark of the buffers is set to 0 just before the
+//        first write of the all-liquids field or of the curvature cells, so a snapshot of those buffers is not valid
+//        after a failure; a one-material call that writes no curvature cell leaves the mark as it was. Nothing is
+//        returned on failure.
 // Read: docs/method-paper/fluidity-method.typ <sec-liquid-surface>
 std::expected<SurfaceDistances, PressureFailure>
 ComputeDistanceToSurface(const SurfaceDistanceInputs& inputs, PressureBuffers& buffers);

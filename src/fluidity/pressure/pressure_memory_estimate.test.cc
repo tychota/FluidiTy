@@ -156,6 +156,8 @@ TEST(BuildPressureMemoryEstimate, CornerAndCentreEntries_FollowCopiesAndCounts) 
   EXPECT_EQ(FindEntry(estimate, "pressure: one-material corner distance").copies, 2U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: one-material corner distance"), 2U * 1250U * 8U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: one-material centre distance"), 2U * 640U * 8U);
+  EXPECT_EQ(FindEntry(estimate, "pressure: one-material distances at curvature points").copies, 2U);
+  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: one-material distances at curvature points"), 2U * 640U * 152U);
   EXPECT_EQ(FindEntry(estimate, "pressure: solve vectors").copies, 7U);
   EXPECT_EQ(FindEntry(estimate, "pressure: ladder own weights").copies, 1U);
   EXPECT_EQ(
@@ -170,6 +172,7 @@ TEST(BuildPressureMemoryEstimate, CornerAndCentreEntries_FollowCopiesAndCounts) 
   const std::vector<MemoryEstimateEntry> without = BuildPressureMemoryEstimate(none, RunOn::kCpu);
   EXPECT_EQ(ComputeEntryBytes(without, "pressure: one-material corner distance"), 0U);
   EXPECT_EQ(ComputeEntryBytes(without, "pressure: one-material centre distance"), 0U);
+  EXPECT_EQ(ComputeEntryBytes(without, "pressure: one-material distances at curvature points"), 0U);
 }
 
 TEST(BuildPressureMemoryEstimate, DirectSolveFactors_DefaultTo32PerCell) {
@@ -262,6 +265,7 @@ TEST(BuildPressureMemoryEstimate, EntryList_IsTheHandCountedListInOrder) {
       BuildExpectedEntry("pressure: corner distance to solid", 1250U * 8U),
       BuildExpectedEntry("pressure: one-material corner distance", 2U * 1250U * 8U),
       BuildExpectedEntry("pressure: one-material centre distance", 2U * 640U * 8U),
+      BuildExpectedEntry("pressure: one-material distances at curvature points", 2U * 640U * 152U),
       BuildExpectedEntry("pressure: cell geometry", 640U * 48U),
       BuildExpectedEntry("pressure: centre distance", 640U * 8U),
       BuildExpectedEntry("pressure: distances at curvature points", 640U * 152U),

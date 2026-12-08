@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -207,6 +208,81 @@ TEST(ComputeDistanceToSurface, OnGpuTwice_SameFields) {
   ASSERT_TRUE(first.fields.has_value());
   ASSERT_TRUE(second.fields.has_value());
   EXPECT_EQ(ToBits(ToDistanceArray(*first.fields)), ToBits(ToDistanceArray(*second.fields)));
+}
+
+// The calls of one scene for the all-liquids field, then material 0, then material 1, all kept: each call's arrays are
+// read only after the last call, so a record buffer that a later call wrote again would show.
+struct ThreeFieldsResult {
+  std::expected<DistanceFieldsOnCpu, PressureFailure> all_liquids;
+  std::expected<DistanceFieldsOnCpu, PressureFailure> first_material;
+  std::expected<DistanceFieldsOnCpu, PressureFailure> second_material;
+};
+
+ThreeFieldsResult ApplyThreeFieldsToScene(DistanceScene& scene) {
+  SurfaceDistanceInputs inputs = BuildDistanceInputs(scene);
+  inputs.material_index = kAllLiquidMaterials;
+  const std::expected<SurfaceDistances, PressureFailure> all_liquids =
+      ComputeDistanceToSurface(inputs, *scene.held.buffers);
+  inputs.material_index = 0;
+  const std::expected<SurfaceDistances, PressureFailure> first_material =
+      ComputeDistanceToSurface(inputs, *scene.held.buffers);
+  inputs.material_index = 1;
+  const std::expected<SurfaceDistances, PressureFailure> second_material =
+      ComputeDistanceToSurface(inputs, *scene.held.buffers);
+  const std::array<const std::expected<SurfaceDistances, PressureFailure>*, 3> calls = {
+      &all_liquids,
+      &first_material,
+      &second_material,
+  };
+  for (const std::expected<SurfaceDistances, PressureFailure>* call : calls) {
+    if (!call->has_value()) {
+      const std::expected<DistanceFieldsOnCpu, PressureFailure> failed = std::unexpected(call->error());
+      return {.all_liquids = failed, .first_material = failed, .second_material = failed};
+    }
+  }
+  return {
+      .all_liquids = ReadDistanceFields(*all_liquids, *scene.held.buffers),
+      .first_material = ReadDistanceFields(*first_material, *scene.held.buffers),
+      .second_material = ReadDistanceFields(*second_material, *scene.held.buffers),
+  };
+}
+
+// The all-liquids call, then each material's, as the step makes them, with the curvature records of every call still
+// live at the end: on the GPU they are the CPU's, to the bit, and the CPU's own records of the first two calls differ
+// from each other, so a buffer shared by the calls would show on either processor.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ComputeDistanceToSurface, OnGpuSeveralFieldsKept_MatchesCpu) {
+  const std::vector<DistanceCase> cases = BuildDistanceCases();
+  ASSERT_FALSE(cases.empty());
+  const DistanceCase& distance_case = cases.front();
+  ASSERT_GT(distance_case.surface_tension_max, 0.0);
+  const std::unique_ptr<DistanceScene> cpu_scene = BuildScene(RunOn::kCpu, distance_case);
+  const std::unique_ptr<DistanceScene> gpu_scene = BuildScene(RunOn::kGpu, distance_case);
+  ASSERT_NE(cpu_scene, nullptr);
+  ASSERT_NE(gpu_scene, nullptr);
+  const ThreeFieldsResult cpu = ApplyThreeFieldsToScene(*cpu_scene);
+  const ThreeFieldsResult gpu = ApplyThreeFieldsToScene(*gpu_scene);
+  ASSERT_TRUE(cpu.all_liquids.has_value());
+  ASSERT_TRUE(cpu.first_material.has_value());
+  ASSERT_TRUE(cpu.second_material.has_value());
+  ASSERT_TRUE(gpu.all_liquids.has_value());
+  ASSERT_TRUE(gpu.first_material.has_value());
+  ASSERT_TRUE(gpu.second_material.has_value());
+  CheckSameFields("all liquids, kept", *cpu.all_liquids, *gpu.all_liquids);
+  CheckSameFields("material 0, kept", *cpu.first_material, *gpu.first_material);
+  CheckSameFields("material 1, kept", *cpu.second_material, *gpu.second_material);
+  // A scene that wrote no record, or the same records in both fields, would match a shared buffer.
+  EXPECT_FALSE(cpu.all_liquids->around_surface_cells.empty());
+  EXPECT_FALSE(cpu.first_material->around_surface_cells.empty());
+  EXPECT_NE(cpu.all_liquids->around_surface_cells.size(), cpu.first_material->around_surface_cells.size());
+  // The kept all-liquids field is the one a call alone gives.
+  const std::unique_ptr<DistanceScene> alone_scene = BuildScene(RunOn::kGpu, distance_case);
+  ASSERT_NE(alone_scene, nullptr);
+  const CallResult alone = ApplyToScene(*alone_scene, alone_scene->grid->all_blocks());
+  ASSERT_TRUE(alone.fields.has_value());
+  CheckSameFields("all liquids, alone", *alone.fields, *gpu.all_liquids);
+  const std::vector<double> distances = ToDistanceArray(*gpu.first_material);
+  WriteResultDigest("ComputeDistanceToSurface on the GPU, material 0 kept", std::span<const double>(distances));
 }
 
 // A range of some blocks: the cells of the range and the curvature records are the CPU's, the corners are those of the

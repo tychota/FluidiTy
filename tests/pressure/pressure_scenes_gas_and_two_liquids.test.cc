@@ -50,7 +50,6 @@
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
-#include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/material_boundary_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
@@ -727,10 +726,9 @@ Layers BuildParticleLayers(double top_cell_width) {
 // it; every cell has the density of its liquid by the height of its centre; every z face place has -g dt m/s before
 // pressure.
 //
-// The curvature records of every call are the one buffer curvature_point_distances, which the next call writes again
-// (SurfaceDistances says its arrays stay valid until the buffers are written again). So the scene keeps the water's
-// records in a copy of its own right after the water's call and hands that copy to FindMaterialBoundaries with the
-// oil's field, whose records are the buffer's when the call is made. Null when a builder or a stage failed.
+// The calls are made in the step's order, all liquids, water, oil, and nothing is copied: each field keeps its own
+// buffers, curvature records included, so all three SurfaceDistances are live when FindLiquidSurface reads the
+// all-liquids one and FindMaterialBoundaries the other two. Null when a builder or a stage failed.
 std::unique_ptr<EquationScene> BuildTwoLiquidParticleScene(
     std::expected<grid::TestGrid, grid::GridFailure> built_grid,
     std::uint32_t size_level_count
@@ -768,19 +766,11 @@ std::unique_ptr<EquationScene> BuildTwoLiquidParticleScene(
     return ComputeDistanceToSurface(inputs, *scene->held.buffers);
   };
   const std::expected<SurfaceDistances, PressureFailure> all_liquids = compute_field(kAllLiquidMaterials);
-  std::expected<SurfaceDistances, PressureFailure> water = compute_field(0);
-  if (!all_liquids.has_value() || !water.has_value()) {
-    return nullptr;
-  }
-  std::vector<DistancesAtCurvaturePoints> saved_water_points;
-  for (const DistancesAtCurvaturePoints& points : water->around_surface_cells) {
-    saved_water_points.push_back(points);
-  }
+  const std::expected<SurfaceDistances, PressureFailure> water = compute_field(0);
   const std::expected<SurfaceDistances, PressureFailure> oil = compute_field(1);
-  if (!oil.has_value()) {
+  if (!all_liquids.has_value() || !water.has_value() || !oil.has_value()) {
     return nullptr;
   }
-  water->around_surface_cells = std::span<const DistancesAtCurvaturePoints>(saved_water_points);
   if (!FindSceneGeometry(*scene, *all_liquids)) {
     return nullptr;
   }

@@ -68,8 +68,9 @@ CheckMask(std::span<const std::uint8_t> material_is_counted, std::size_t materia
 }
 
 // For this file only: step 2. Checks the material index. For a material index it must be a counted material, and the
-// buffers must hold one one-material field for each counted material. Returns the rank of the material among the
-// counted ones, which numbers its one-material buffers; 0 for kAllLiquidMaterials, which has none.
+// buffers must hold one one-material field and one buffer of curvature records for each counted material. Returns the
+// rank of the material among the counted ones, which numbers its one-material buffers; 0 for kAllLiquidMaterials,
+// which has none.
 std::expected<std::uint32_t, PressureFailure>
 CheckMaterialIndex(const SurfaceDistanceInputs& inputs, std::uint32_t counted_count, const PressureArrays& arrays) {
   if (inputs.material_index == kAllLiquidMaterials) {
@@ -80,8 +81,10 @@ CheckMaterialIndex(const SurfaceDistanceInputs& inputs, std::uint32_t counted_co
   if (!is_counted) {
     return BuildFailure(PressureError::kBadInput, static_cast<double>(inputs.material_index));
   }
-  const std::size_t one_material_field_count =
+  const std::size_t distance_field_count =
       std::min(arrays.one_material_corner_distances.size(), arrays.one_material_centre_distances.size());
+  const std::size_t one_material_field_count =
+      std::min(distance_field_count, arrays.one_material_curvature_point_distances.size());
   if (counted_count > one_material_field_count) {
     return BuildFailure(PressureError::kBadInput, static_cast<double>(counted_count));
   }
@@ -234,6 +237,16 @@ OutputArrays FindOutputArrays(const SurfaceDistanceInputs& inputs, PressureArray
       .corner_distance = arrays.one_material_corner_distances[rank].data(),
       .centre_distance = arrays.one_material_centre_distances[rank].data(),
   };
+}
+
+// For this file only: the buffer of the curvature records of the call: the all-liquids buffer, or the buffer of the
+// counted material of rank `rank`. No other field's call writes it, so the records outlive later calls.
+Buffer<DistancesAtCurvaturePoints>&
+FindCurvatureRecordBuffer(const SurfaceDistanceInputs& inputs, PressureArrays& arrays, std::uint32_t rank) {
+  if (inputs.material_index == kAllLiquidMaterials) {
+    return arrays.curvature_point_distances;
+  }
+  return arrays.one_material_curvature_point_distances[rank];
 }
 
 // For this file only: pass 1. Writes every lattice place of every block of the grid and stops at the first failure.
@@ -457,9 +470,12 @@ std::expected<std::uint32_t, PressureFailure> ReadGpuValue(const Buffer<std::uin
 // a curvature cell here, so its points are not computed, as on the CPU, which stops at the choice; its key is in the
 // status record, and so is the key of any failing point. The lists of the grouping and the order buffers are
 // arrays' own; kInternalFault when they are too small or missing.
-std::expected<std::size_t, PressureFailure>
-ApplyCurvaturePassOnGpu(const DistanceToSurfaceCall& call, GpuCallMemory& memory, PressureArrays& arrays) {
-  Buffer<DistancesAtCurvaturePoints>& records = arrays.curvature_point_distances;
+std::expected<std::size_t, PressureFailure> ApplyCurvaturePassOnGpu(
+    const DistanceToSurfaceCall& call,
+    GpuCallMemory& memory,
+    PressureArrays& arrays,
+    Buffer<DistancesAtCurvaturePoints>& records
+) {
   const std::size_t cell_count =
       std::size_t{call.blocks.block_count} * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
   if (cell_count == 0) {
@@ -528,8 +544,12 @@ ApplyCurvaturePassOnGpu(const DistanceToSurfaceCall& call, GpuCallMemory& memory
 // For this file only: steps 6 to 8 on the GPU: the corner and centre passes, then the curvature cells, then the one
 // failure of the call, which is the smallest failure key offered by any pass, the CPU half's first failure. A failure
 // of pass 1 or 2 ends the call before pass 3, as it does on the CPU.
-std::expected<std::size_t, PressureFailure>
-ApplyPassesOnGpu(const DistanceToSurfaceCall& call, GpuCallMemory& memory, PressureArrays& arrays) {
+std::expected<std::size_t, PressureFailure> ApplyPassesOnGpu(
+    const DistanceToSurfaceCall& call,
+    GpuCallMemory& memory,
+    PressureArrays& arrays,
+    Buffer<DistancesAtCurvaturePoints>& records
+) {
   const auto write_failure = [&](std::uint64_t failure_key) {
     return WriteDistanceFailureOnGpu(call, failure_key, memory.state.data());
   };
@@ -547,7 +567,7 @@ ApplyPassesOnGpu(const DistanceToSurfaceCall& call, GpuCallMemory& memory, Press
   if (call.curvature_rule == CurvatureRule::kNone) {
     return std::size_t{0};
   }
-  const std::expected<std::size_t, PressureFailure> written = ApplyCurvaturePassOnGpu(call, memory, arrays);
+  const std::expected<std::size_t, PressureFailure> written = ApplyCurvaturePassOnGpu(call, memory, arrays, records);
   if (!written.has_value()) {
     return std::unexpected(written.error());
   }
@@ -610,15 +630,16 @@ CheckSizeLevelsOnProcessor(const ReadParticles& read, std::optional<GpuCallMemor
 std::expected<std::size_t, PressureFailure> ApplyPassesOnProcessor(
     const DistanceToSurfaceCall& call,
     std::optional<GpuCallMemory>& gpu_memory,
-    PressureArrays& arrays
+    PressureArrays& arrays,
+    Buffer<DistancesAtCurvaturePoints>& records
 ) {
   if (gpu_memory.has_value()) {
     if (!arrays.order_buffers.has_value()) {
       return BuildFailure(PressureError::kInternalFault);
     }
-    return ApplyPassesOnGpu(call, *gpu_memory, arrays);
+    return ApplyPassesOnGpu(call, *gpu_memory, arrays, records);
   }
-  return ApplyPassesOnCpu(call, call.curvature_rule, arrays.curvature_point_distances);
+  return ApplyPassesOnCpu(call, call.curvature_rule, records);
 }
 #else
 // For this file only: step 5, the last check. Without GPU code every call is on the CPU.
@@ -631,9 +652,10 @@ CheckSizeLevelsOnProcessor(const ReadParticles& read, const std::optional<GpuCal
 std::expected<std::size_t, PressureFailure> ApplyPassesOnProcessor(
     const DistanceToSurfaceCall& call,
     const std::optional<GpuCallMemory>& /*gpu_memory*/,
-    PressureArrays& arrays
+    PressureArrays& /*arrays*/,
+    Buffer<DistancesAtCurvaturePoints>& records
 ) {
-  return ApplyPassesOnCpu(call, call.curvature_rule, arrays.curvature_point_distances);
+  return ApplyPassesOnCpu(call, call.curvature_rule, records);
 }
 #endif
 
@@ -731,7 +753,9 @@ ComputeDistanceToSurface(const SurfaceDistanceInputs& inputs, PressureBuffers& b
   };
 
   // Steps 6 to 8.
-  const std::expected<std::size_t, PressureFailure> written = ApplyPassesOnProcessor(call, *gpu_memory, arrays);
+  Buffer<DistancesAtCurvaturePoints>& records = FindCurvatureRecordBuffer(inputs, arrays, *rank);
+  const std::expected<std::size_t, PressureFailure> written =
+      ApplyPassesOnProcessor(call, *gpu_memory, arrays, records);
   if (!written.has_value()) {
     return std::unexpected(written.error());
   }
@@ -746,8 +770,7 @@ ComputeDistanceToSurface(const SurfaceDistanceInputs& inputs, PressureBuffers& b
   return SurfaceDistances{
       .at_corners = &corner_buffer,
       .at_centers = &centre_buffer,
-      .around_surface_cells =
-          std::span<const DistancesAtCurvaturePoints>(arrays.curvature_point_distances.data(), record_count),
+      .around_surface_cells = std::span<const DistancesAtCurvaturePoints>(records.data(), record_count),
       .grid_version = inputs.grid->version(),
       .block_count = inputs.grid->counts().cell_blocks,
       .material_index = inputs.material_index,

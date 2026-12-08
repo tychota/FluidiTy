@@ -315,6 +315,24 @@ SurfaceDistanceInputs BuildDistanceInputs(const DistanceScene& scene) {
   };
 }
 
+// For this file only: the buffer of curvature records that `records` points into, the all-liquids one or a material's,
+// or null when `records` is empty or points into none of them.
+const Buffer<DistancesAtCurvaturePoints>*
+FindRecordBuffer(std::span<const DistancesAtCurvaturePoints> records, const PressureArrays& arrays) {
+  if (records.empty()) {
+    return nullptr;
+  }
+  if (arrays.curvature_point_distances.data() == records.data()) {
+    return &arrays.curvature_point_distances;
+  }
+  for (const Buffer<DistancesAtCurvaturePoints>& buffer : arrays.one_material_curvature_point_distances) {
+    if (buffer.data() == records.data()) {
+      return &buffer;
+    }
+  }
+  return nullptr;
+}
+
 std::expected<DistanceFieldsOnCpu, PressureFailure>
 ReadDistanceFields(const SurfaceDistances& distances, const PressureBuffers& buffers) {
   const std::size_t corner_count = std::size_t{distances.block_count} * grid::kCornerPlacesPerBlock;
@@ -333,8 +351,16 @@ ReadDistanceFields(const SurfaceDistances& distances, const PressureBuffers& buf
   if (!centres_read.has_value()) {
     return std::unexpected(ToPressureFailure(centres_read.error(), centre_count * sizeof(double)));
   }
+  if (fields.around_surface_cells.empty()) {
+    return fields;
+  }
+  const Buffer<DistancesAtCurvaturePoints>* record_buffer =
+      FindRecordBuffer(distances.around_surface_cells, ToPressureArrays(buffers));
+  if (record_buffer == nullptr) {
+    return std::unexpected(PressureFailure{.error = PressureError::kInternalFault});
+  }
   const std::expected<void, BufferError> records_read = ReadBuffer<DistancesAtCurvaturePoints>(
-      ToPressureArrays(buffers).curvature_point_distances,
+      *record_buffer,
       0,
       std::span<DistancesAtCurvaturePoints>(fields.around_surface_cells)
   );

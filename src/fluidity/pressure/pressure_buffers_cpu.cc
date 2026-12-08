@@ -320,6 +320,12 @@ std::expected<void, PressureFailure> BuildArrays(
   then([&] {
     return walk.TakeBuffers("pressure: one-material centre distance", arrays.one_material_centre_distances);
   });
+  then([&] {
+    return walk.TakeBuffers(
+        "pressure: one-material distances at curvature points",
+        arrays.one_material_curvature_point_distances
+    );
+  });
 
   // Entries 2: the clipped geometry.
   then([&] {

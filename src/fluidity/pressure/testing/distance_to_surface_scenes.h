@@ -145,9 +145,11 @@ struct DistanceFieldsOnCpu {
   std::vector<DistancesAtCurvaturePoints> around_surface_cells;  // As SurfaceDistances::around_surface_cells.
 };
 
-// Copies the arrays of `distances` to the CPU, from the processor of `buffers`. The records are read from the buffers'
-// curvature_point_distances, whose first around_surface_cells.size() entries they are.
-// Fails: the failure of a read, mapped to a PressureFailure.
+// Copies the arrays of `distances` to the CPU, from the processor of `buffers`. The records are read from the record
+// buffer of the call's field (curvature_point_distances, or the entry of one_material_curvature_point_distances that
+// around_surface_cells points into), whose first around_surface_cells.size() entries they are.
+// Fails: the failure of a read, mapped to a PressureFailure; kInternalFault when the records point into no buffer of
+//   `buffers`.
 std::expected<DistanceFieldsOnCpu, PressureFailure>
 ReadDistanceFields(const SurfaceDistances& distances, const PressureBuffers& buffers);
 

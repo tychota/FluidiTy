@@ -64,7 +64,9 @@ struct MaterialBoundaryInputs {
   grid::CellBlockRange blocks{};
   // The geometry of the try, from FindLiquidSurface. Its validity mark is checked.
   GeometrySnapshot geometry;
-  // Each from ComputeDistanceToSurface with material_index set to that liquid, for the same grid version.
+  // Each from ComputeDistanceToSurface with material_index set to that liquid, for the same grid version. The two
+  // calls, and the all-liquids call that FindLiquidSurface reads, may all be made before this one: each field has
+  // its own buffers, curvature records included, so neither call replaces the other's arrays.
   // low_material has the smaller material_index, high_material the larger; neither is kAllLiquidMaterials.
   SurfaceDistances low_material;
   SurfaceDistances high_material;

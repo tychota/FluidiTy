@@ -204,7 +204,8 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
       : kDefaultDirectSolveValuesPerCell * cell_count;
 
   std::vector<MemoryEstimateEntry> estimate = {
-      // The distance fields at the corners, then the one-material copies of corner and centre distances.
+      // The distance fields at the corners, then the one-material copies of corner distances, centre distances and
+      // curvature records.
       BuildCountedEntry("pressure: corner distance to liquid", kCorner, kDoubleBytes),
       BuildCountedEntry("pressure: corner distance to solid", kCorner, kDoubleBytes),
       WithCopies(
@@ -213,6 +214,14 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
       ),
       WithCopies(
           BuildCountedEntry("pressure: one-material centre distance", kCell, kDoubleBytes),
+          sizes.max_boundary_materials
+      ),
+      WithCopies(
+          BuildCountedEntry(
+              "pressure: one-material distances at curvature points",
+              kCell,
+              kElementBytes<DistancesAtCurvaturePoints>
+          ),
           sizes.max_boundary_materials
       ),
 

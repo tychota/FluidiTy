@@ -878,6 +878,72 @@ TEST(ComputeDistanceToSurface, GeometryMark_IsZeroAfterTheAllLiquidsFieldAndOneM
   EXPECT_EQ(ToGeometryMark(*scene), 0U);
 }
 
+// Copies the records of `distances`, so a later call can be compared with what they held.
+std::vector<DistancesAtCurvaturePoints> CopyRecords(const SurfaceDistances& distances) {
+  std::vector<DistancesAtCurvaturePoints> copied;
+  for (const DistancesAtCurvaturePoints& record : distances.around_surface_cells) {
+    copied.push_back(record);
+  }
+  return copied;
+}
+
+// Checks that the records of `distances` still hold the cell and the 18 distances of each record of `expected`, to the
+// bit.
+::testing::AssertionResult
+CheckRecordsHeld(const SurfaceDistances& distances, const std::vector<DistancesAtCurvaturePoints>& expected) {
+  if (distances.around_surface_cells.size() != expected.size()) {
+    return ::testing::AssertionFailure() << "record count " << distances.around_surface_cells.size() << " is not "
+                                         << expected.size();
+  }
+  for (std::size_t record = 0; record < expected.size(); ++record) {
+    const DistancesAtCurvaturePoints& held = distances.around_surface_cells[record];
+    if (held.cell_index.value != expected[record].cell_index.value) {
+      return ::testing::AssertionFailure() << "record " << record << " is of another cell";
+    }
+    for (int point = 0; point < kCurvaturePointCount; ++point) {
+      if (held.distance[point] != expected[record].distance[point]) {
+        return ::testing::AssertionFailure() << "record " << record << " point " << point << " changed";
+      }
+    }
+  }
+  return ::testing::AssertionSuccess();
+}
+
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch.
+TEST(ComputeDistanceToSurface, CurvatureRecordsOfEachField_SurviveTheCallsOfTheOthers) {
+  const std::unique_ptr<Scene> scene = BuildBoxSceneOfCells(4, 0.1, 2);
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 2> both = {1, 1};
+  const PressureArrays& arrays = ToPressureArrays(*scene->held.buffers);
+  SurfaceDistanceInputs inputs = BuildInputs(*scene, both, 0.5);
+  inputs.surface_tension_max = kWaterSurfaceTension;
+
+  // The all-liquids field, then material 0 (which holds every particle), then material 1 (which holds none).
+  const auto all_liquids = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+  ASSERT_TRUE(all_liquids.has_value());
+  const std::vector<DistancesAtCurvaturePoints> all_liquids_records = CopyRecords(*all_liquids);
+  inputs.material_index = 0;
+  const auto first_material = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+  ASSERT_TRUE(first_material.has_value());
+  const std::vector<DistancesAtCurvaturePoints> first_material_records = CopyRecords(*first_material);
+  inputs.material_index = 1;
+  const auto second_material = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+  ASSERT_TRUE(second_material.has_value());
+
+  // Each field's records are in its own buffer, and the scene writes records that differ between the two fields.
+  ASSERT_FALSE(all_liquids_records.empty());
+  ASSERT_FALSE(first_material_records.empty());
+  EXPECT_EQ(all_liquids->around_surface_cells.data(), arrays.curvature_point_distances.data());
+  EXPECT_EQ(first_material->around_surface_cells.data(), arrays.one_material_curvature_point_distances[0].data());
+  EXPECT_TRUE(second_material->around_surface_cells.empty());
+  EXPECT_NE(all_liquids_records.size(), first_material_records.size());
+  // The earlier calls' records are what they were when each call returned.
+  EXPECT_TRUE(CheckRecordsHeld(*all_liquids, all_liquids_records));
+  EXPECT_TRUE(CheckRecordsHeld(*first_material, first_material_records));
+}
+// NOLINTEND(readability-function-cognitive-complexity)
+
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 // clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this test checks many places in loops.
 TEST(ComputeDistanceToSurface, ParticlesSizedToTheirCell_NoAirInsideCoarseCells) {
