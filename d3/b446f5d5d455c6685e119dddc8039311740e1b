@@ -1,0 +1,97 @@
+docs/glossary.md
+  s_692660330c23af::t_d4ba934d3ce22d 266
+src/fluidity/pressure/carried_pressure.test.cc
+  s_692660330c23af::t_5d6cf1d1acff0c 335
+src/fluidity/pressure/liquid_surface.distance.test.cc
+  s_692660330c23af::t_dd8f582a1ade9a 62
+src/fluidity/pressure/liquid_surface.test.cc
+  s_692660330c23af::t_8d1e563f20a35f 109
+src/fluidity/pressure/material_boundary.test.cc
+  s_692660330c23af::t_d84a9693e357bc 57
+src/fluidity/pressure/pressure_buffers.h
+  s_692660330c23af::t_ac68b401acccdf 52-55
+src/fluidity/pressure/pressure_buffers.test.cc
+  s_692660330c23af::t_d22e6741df6470 34,399-417
+src/fluidity/pressure/pressure_buffers_access.h
+  s_692660330c23af::t_c6b9d2c12cded2 165-182,188-192
+src/fluidity/pressure/pressure_buffers_cpu.cc
+  s_692660330c23af::t_43661974f3f056 491-514,568
+src/fluidity/pressure/pressure_equations.h
+  s_692660330c23af::t_b79aaa7a960db5 30-32,114-115,211-223
+src/fluidity/pressure/pressure_equations.test.cc
+  s_692660330c23af::t_57c3f01e8fc01a 59,1452-1471
+src/fluidity/pressure/pressure_equations_cpu.cc
+  s_692660330c23af::t_d7f5b49280c9d0 31,38,263-265,276-279,993-1061,1325-1329
+src/fluidity/pressure/pressure_memory_estimate.cc
+  s_692660330c23af::t_22140e4bee7d9d 39-41,308-312,314-315,318-327
+src/fluidity/pressure/pressure_memory_estimate.test.cc
+  s_692660330c23af::t_3d9310b1124263 29,335-336,376-414
+src/fluidity/pressure/pressure_solve.h
+  s_692660330c23af::t_f071b4b7109d7d 133-134,165
+src/fluidity/pressure/pressure_solve.no_gpu.test.cc
+  s_692660330c23af::t_af4ae00f241461 31
+src/fluidity/pressure/pressure_solve.test.cc
+  s_692660330c23af::t_d0b827bb166127 13,441-491
+src/fluidity/pressure/pressure_solve_cpu.cc
+  s_692660330c23af::t_b93eeb3174c046 427-430,433,454-456,459,467-471,486,503,520-528,550,557-564,1048,1081-1088,1220-1227,1264-1271,1283,1297,1334-1341
+src/fluidity/pressure/pressure_solve_gpu.cu
+  s_692660330c23af::t_b9ec721e4ee510 95-98,430-433,591,593
+src/fluidity/pressure/pressure_solve_gpu.h
+  s_692660330c23af::t_b3cae40db8e81d 34-35,98-101
+src/fluidity/pressure/pressure_solve_internal.h
+  s_692660330c23af::t_6b1545d80b046a 15-19,21-22,34-36,38-39,41,43,49-110,150-152
+src/fluidity/pressure/testing/air_pockets_scenes.cc
+  s_692660330c23af::t_81db34c66d6cb9 55
+src/fluidity/pressure/testing/box_scenes.cc
+  s_692660330c23af::t_d5450e1578c070 33
+src/fluidity/pressure/testing/carried_pressure_scenes.cc
+  s_692660330c23af::t_d67ffce1cb7d8b 113
+src/fluidity/pressure/testing/distance_to_surface_scenes.cc
+  s_692660330c23af::t_7ff9a4a19cc839 97
+src/fluidity/pressure/testing/ladder_scenes.cc
+  s_692660330c23af::t_d1784259d49142 39
+src/fluidity/pressure/testing/liquid_surface_scenes.cc
+  s_692660330c23af::t_cc2dd8e913ddb7 203
+src/fluidity/pressure/testing/material_boundary_scenes.cc
+  s_692660330c23af::t_a1c89b5a717542 52
+src/fluidity/pressure/testing/pressure_scenes.cc
+  s_692660330c23af::t_acef8a783b7ae6 1022
+src/fluidity/pressure/testing/pressure_scenes.test.cc
+  s_692660330c23af::t_cae168a66eea04 189
+src/fluidity/pressure/testing/volume_correction_scenes.cc
+  s_692660330c23af::t_5fa965d109f85a 58
+src/fluidity/pressure/volume_correction.test.cc
+  s_692660330c23af::t_b0e525fd57b8ec 371
+tests/pressure/distance_to_surface_sets.test.cc
+  s_692660330c23af::t_e5f64df4538627 66
+tests/pressure/equations_symmetric_and_positive.test.cc
+  s_692660330c23af::t_31b569a08b3003 226
+tests/pressure/liquid_surface_curvature.test.cc
+  s_692660330c23af::t_3c7ac1e8d1c1fc 74
+tests/pressure/liquid_surface_geometry.test.cc
+  s_692660330c23af::t_9eaff62345e4e0 260
+tests/pressure/pressure_solve_cases.test.cc
+  s_692660330c23af::t_04b1769575285d 98
+tests/pressure/pressure_solve_on_gpu.test.cc
+  s_692660330c23af::t_ea680417a8241b 407-424
+tests/pressure/pressure_solve_steps_in_every_thread_order.test.cc
+  s_692660330c23af::t_7091f11b1baf5f 55,293-295,299-309
+tests/pressure/validity_marks_across_stages.test.cc
+  s_692660330c23af::t_dbe28a60799bde 228
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "d3b446f5d5d455c6685e119dddc8039311740e1b",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
