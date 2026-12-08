@@ -41,6 +41,7 @@ namespace fluidity::pressure {
 //   1 corner distances to liquid and to solid (corner places, 8 bytes); the corner and centre distances of one
 //     material (8 bytes, copies max_boundary_materials); the curvature records of one material (cell places, the
 //     stored size of DistancesAtCurvaturePoints, copies max_boundary_materials). So the records of one material cost
+//     cell places * sizeof(DistancesAtCurvaturePoints) bytes, and the entry, all materials, costs
 //     max_boundary_materials * cell places * sizeof(DistancesAtCurvaturePoints) bytes more than the all-liquids
 //     records of entry 2, which keep their own buffer.
 //   2 cell geometry, centre distance, distances at curvature points (cell places); the curvature cell lists of the

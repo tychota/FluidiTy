@@ -249,7 +249,8 @@ ThreeFieldsResult ApplyThreeFieldsToScene(DistanceScene& scene) {
 
 // The all-liquids call, then each material's, as the step makes them, with the curvature records of every call still
 // live at the end: on the GPU they are the CPU's, to the bit, and the CPU's own records of the first two calls differ
-// from each other, so a buffer shared by the calls would show on either processor.
+// from each other. A buffer shared by the calls would make the "all liquids, alone" check below fail on the GPU; the
+// CPU-against-GPU comparison alone cannot see a sharing both halves have.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(ComputeDistanceToSurface, OnGpuSeveralFieldsKept_MatchesCpu) {
   const std::vector<DistanceCase> cases = BuildDistanceCases();

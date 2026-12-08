@@ -62,7 +62,10 @@ struct MaterialBoundaryInputs {
   // crossed piece (a range of the whole grid always does). A piece whose low cell or high cell lies in a block outside
   // the range fails kBadInput even when the fields cover the whole grid.
   grid::CellBlockRange blocks{};
-  // The geometry of the try, from FindLiquidSurface. Its validity mark is checked.
+  // The geometry of the try, from FindLiquidSurface. Its validity mark is checked. The order of the calls is: the
+  // all-liquids call, each material's call, FindLiquidSurface, then FindMaterialBoundaries. The all-liquids call and a
+  // one-material call with surface tension above 0 set the mark to 0, so a material call after FindLiquidSurface
+  // spoils this geometry and the stage fails with kWrongStageOrder.
   GeometrySnapshot geometry;
   // Each from ComputeDistanceToSurface with material_index set to that liquid, for the same grid version. The two
   // calls, and the all-liquids call that FindLiquidSurface reads, may all be made before this one: each field has

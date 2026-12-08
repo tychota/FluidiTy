@@ -727,7 +727,9 @@ ComputeDistanceToSurface(const SurfaceDistanceInputs& inputs, PressureBuffers& b
   }
 
   // The geometry mark goes to 0 before the first write of the all-liquids field and of the curvature cells, which a
-  // snapshot of these buffers also holds.
+  // snapshot of these buffers also holds. A one-material call with curvature keeps zeroing it as before, although its
+  // records are in a buffer no snapshot holds: the rule is conservative, and the callers run the material calls before
+  // FindLiquidSurface.
   const CurvatureRule curvature_rule = ChooseCurvatureRule(inputs);
   if (inputs.material_index == kAllLiquidMaterials || curvature_rule != CurvatureRule::kNone) {
     arrays.geometry_step_try = 0;

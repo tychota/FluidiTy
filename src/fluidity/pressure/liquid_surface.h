@@ -148,8 +148,11 @@ struct SurfaceDistanceInputs {
 //   corner_distance_to_liquid, centre_distance and curvature_point_distances, a material index the three entries of
 //   its rank. So the SurfaceDistances of one field stay valid across calls for the other fields, and are replaced
 //   only by the next call for the same field (or by anything else that writes `buffers`, as the SurfaceDistances
-//   comment says). A caller keeps one SurfaceDistances per field: the all-liquids call, then one call per liquid
-//   material, then FindMaterialBoundaries and FindLiquidSurface in either order.
+//   comment says). A caller keeps one SurfaceDistances per field. The order is: the all-liquids call, then one call per
+//   liquid material, then FindLiquidSurface, then FindMaterialBoundaries. The geometry mark is why: the all-liquids
+//   call, and a one-material call with surface_tension_max above 0, set it to 0, and FindMaterialBoundaries needs the
+//   geometry that FindLiquidSurface wrote with the mark of its try. A material call made after FindLiquidSurface
+//   therefore spoils that geometry: FindMaterialBoundaries then fails with kWrongStageOrder.
 // Records: the returned SurfaceDistances holds the material_index of the call and whether curvature points were
 //   written (surface_tension_max above 0), which FindLiquidSurface checks.
 // Units: m for every distance, N/m for surface_tension_max.

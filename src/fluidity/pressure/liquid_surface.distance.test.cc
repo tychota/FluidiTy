@@ -30,6 +30,8 @@
 #include "fluidity/particles/particles_try.h"
 #include "fluidity/particles/testing/particles_support.h"
 #include "fluidity/pressure/distance_to_surface_steps.h"
+#include "fluidity/pressure/geometry_snapshot.h"
+#include "fluidity/pressure/material_boundary.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_error.h"
@@ -909,17 +911,37 @@ CheckRecordsHeld(const SurfaceDistances& distances, const std::vector<DistancesA
   return ::testing::AssertionSuccess();
 }
 
+// Adds to material 1 one particle at the centre of each cell whose centre is above `z_floor` (m), then groups the
+// particles by block again. False when a step fails.
+bool ApplyParticlesOfMaterialOneAbove(Scene& scene, double z_floor) {
+  const grid::GridTables tables = scene.test_grid.grid.tables(RunOn::kCpu);
+  const std::vector<particles::TestParticle> every_cell =
+      BuildParticleList(tables, std::numeric_limits<double>::max(), Layout::kOnePerCell);
+  std::vector<particles::TestParticle> listed;
+  for (const particles::TestParticle& candidate : every_cell) {
+    if (candidate.position.z > z_floor) {
+      listed.push_back(candidate);
+    }
+  }
+  const particles::NewParticlesArrays arrays = particles::BuildNewParticlesArrays(listed);
+  const auto added =
+      particles::AddParticles(scene.particles_try, 1, arrays.ToNewParticles(), particles::AddReason::kFromSource);
+  return added.has_value() && particles::GroupParticlesByBlock(scene.particles_try, scene.test_grid.grid).has_value();
+}
+
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 // clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch.
 TEST(ComputeDistanceToSurface, CurvatureRecordsOfEachField_SurviveTheCallsOfTheOthers) {
   const std::unique_ptr<Scene> scene = BuildBoxSceneOfCells(4, 0.1, 2);
   ASSERT_NE(scene, nullptr);
+  // Material 1 holds the top layer of cells, so both materials write records.
+  ASSERT_TRUE(ApplyParticlesOfMaterialOneAbove(*scene, 0.15));
   const std::array<std::uint8_t, 2> both = {1, 1};
   const PressureArrays& arrays = ToPressureArrays(*scene->held.buffers);
   SurfaceDistanceInputs inputs = BuildInputs(*scene, both, 0.5);
   inputs.surface_tension_max = kWaterSurfaceTension;
 
-  // The all-liquids field, then material 0 (which holds every particle), then material 1 (which holds none).
+  // The all-liquids field, then material 0 (the two lower layers), then material 1 (the top layer).
   const auto all_liquids = ComputeDistanceToSurface(inputs, *scene->held.buffers);
   ASSERT_TRUE(all_liquids.has_value());
   const std::vector<DistancesAtCurvaturePoints> all_liquids_records = CopyRecords(*all_liquids);
@@ -930,19 +952,80 @@ TEST(ComputeDistanceToSurface, CurvatureRecordsOfEachField_SurviveTheCallsOfTheO
   inputs.material_index = 1;
   const auto second_material = ComputeDistanceToSurface(inputs, *scene->held.buffers);
   ASSERT_TRUE(second_material.has_value());
+  const std::vector<DistancesAtCurvaturePoints> second_material_records = CopyRecords(*second_material);
 
   // Each field's records are in its own buffer, and the scene writes records that differ between the two fields.
   ASSERT_FALSE(all_liquids_records.empty());
   ASSERT_FALSE(first_material_records.empty());
   EXPECT_EQ(all_liquids->around_surface_cells.data(), arrays.curvature_point_distances.data());
   EXPECT_EQ(first_material->around_surface_cells.data(), arrays.one_material_curvature_point_distances[0].data());
-  EXPECT_TRUE(second_material->around_surface_cells.empty());
-  EXPECT_NE(all_liquids_records.size(), first_material_records.size());
+  ASSERT_FALSE(second_material_records.empty());
+  EXPECT_EQ(second_material->around_surface_cells.data(), arrays.one_material_curvature_point_distances[1].data());
+  EXPECT_FALSE(CheckRecordsHeld(*all_liquids, first_material_records));
+  EXPECT_FALSE(CheckRecordsHeld(*first_material, second_material_records));
   // The earlier calls' records are what they were when each call returned.
   EXPECT_TRUE(CheckRecordsHeld(*all_liquids, all_liquids_records));
   EXPECT_TRUE(CheckRecordsHeld(*first_material, first_material_records));
+  EXPECT_TRUE(CheckRecordsHeld(*second_material, second_material_records));
 }
 // NOLINTEND(readability-function-cognitive-complexity)
+
+double ComputeDistanceToNoSolid(Vec3 /*position*/, const void* /*context*/) {
+  return 1.0;
+}
+
+// The order the callers keep: all liquids, then each material, then FindLiquidSurface, then FindMaterialBoundaries.
+// A material call after FindLiquidSurface zeroes the geometry mark, so FindMaterialBoundaries fails. The particle
+// scenes (tests/pressure/pressure_scenes_gas_and_two_liquids.test.cc, FromParticles) run the whole order on two
+// liquids and check the boundaries it finds.
+TEST(ComputeDistanceToSurface, MaterialCallAfterFindLiquidSurface_SpoilsGeometryForFindMaterialBoundaries) {
+  const std::unique_ptr<Scene> scene = BuildBoxSceneOfCells(4, 0.1, 2);
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 2> both = {1, 1};
+  auto solids = BuildSolidFromFunction(scene->test_grid.grid, ComputeDistanceToNoSolid, nullptr, nullptr);
+  ASSERT_TRUE(solids.has_value());
+  SurfaceDistanceInputs inputs = BuildInputs(*scene, both, 0.5);
+  inputs.surface_tension_max = kWaterSurfaceTension;
+  const auto all_liquids = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+  ASSERT_TRUE(all_liquids.has_value());
+  inputs.material_index = 0;
+  const auto low_material = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+  ASSERT_TRUE(low_material.has_value());
+  inputs.material_index = 1;
+  const auto high_material = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+  ASSERT_TRUE(high_material.has_value());
+  const LiquidSurfaceInputs surface_inputs = {
+      .grid = &scene->test_grid.grid,
+      .blocks = scene->test_grid.grid.all_blocks(),
+      .distance_to_surface = *all_liquids,
+      .solids = solids->coverage(),
+      .step_start_time = 0.0,
+      .step_duration = 0.01,
+      .step_try = 3,
+  };
+  const std::expected<GeometrySnapshot, PressureFailure> geometry =
+      FindLiquidSurface(surface_inputs, *scene->held.buffers);
+  ASSERT_TRUE(geometry.has_value());
+  const MaterialBoundaryInputs boundary_inputs = {
+      .grid = &scene->test_grid.grid,
+      .blocks = scene->test_grid.grid.all_blocks(),
+      .geometry = *geometry,
+      .low_material = *low_material,
+      .high_material = *high_material,
+      .surface_tension = 0.0,
+  };
+
+  // The stated order passes.
+  const auto in_order = FindMaterialBoundaries(boundary_inputs, *scene->held.buffers);
+  EXPECT_TRUE(in_order.has_value());
+
+  // A material call with curvature after FindLiquidSurface sets the mark to 0, though the geometry itself is intact.
+  inputs.material_index = 0;
+  ASSERT_TRUE(ComputeDistanceToSurface(inputs, *scene->held.buffers).has_value());
+  const auto spoiled = FindMaterialBoundaries(boundary_inputs, *scene->held.buffers);
+  ASSERT_FALSE(spoiled.has_value());
+  EXPECT_EQ(spoiled.error().error, PressureError::kWrongStageOrder);
+}
 
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 // clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this test checks many places in loops.
