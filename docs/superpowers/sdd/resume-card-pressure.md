@@ -12,22 +12,25 @@ its last lines).
 - Design 05 as built (planning bbd2ddef). Plan rewritten whole (f1d61603): 84 tasks (0-83), 900 lines, heading =
   commit subject, one checkbox per task. Reviews (fresh Opus each): 1 0/8/9, 2 0/3/8, 3 0/1/3, 4 APPROVED 0/0/3; fix
   rounds 1-2 Opus, 3 Sonnet, review 4's three Minors fixed by the coordinator. Plan approved by review.
-- EXECUTING (owner's go, 2026-12-04; overnight autonomy 2026-12-05). Tasks 0-42 complete on rebuild,
-  617d8bb1..10c264af (with fix commits), LOCAL, NOT PUSHED (push at the module end, Task 83, after a full gate).
-  Task 43 (ladder on the GPU) implementer running at handover (BASE 10c264af; brief task-43-brief.md; the three
-  Task 41 re-review-2 Minors sent to it by message). If it finished, package its commits, Opus device review
-  (scope: plan questions in the brief, Review M5 per-cell gather lists bit-equal to the CPU, direct-solve frame and
-  stack). Then Task 44 (solve; carry P33-m3 per-equation lists, P40-f1 zero-mean form over a solve-vector slot,
-  P40-m6 GPU state in PressureBuffers). Check the ledger's last lines and `git log` first.
+- EXECUTING (owner's go, 2026-12-04; overnight autonomy 2026-12-05). Tasks 0-48 complete on rebuild,
+  617d8bb1..3b22d643 (with fix commits), LOCAL, NOT PUSHED (push at the module end, Task 83, after a full gate).
+  Ruling 59 (coordinator, owner may reverse): the static drop showed the surface tension jump first order (centre
+  curvature); inserted Task 48a (CPU: crossing curvature per liquid-to-air connection, air cells beside surface cells
+  get curvature points, material jump with low_share, paper and glossary, drop tests re-enabled) and Task 48b (GPU)
+  before Task 49. Task 48a implementer running at handover (BASE 3b22d643; brief task-48a-brief.md). If it finished,
+  package its commits and dispatch an Opus numerics review; then write Task 48b (GPU half, device brief), then 49.
+  Check the ledger's last lines and `git log` first.
   Each task: Sonnet implementer, review (Opus for numerics, device, definition, integration), fix rounds by fresh
   Sonnet, scoped re-review. Pipeline: while a task is under review the next implementer runs; one gate at a time
   (only one implementer or fixer at once); reviewers read the code with `git show <commit>:<path>`. Briefs:
   scratchpad mkbrief.sh/mkreview.sh pattern (header of task-05-brief.md, plan text verbatim, design copied,
   "Consumes, checked", "Coordinator decisions", the common Notes tail); GPU briefs copy task-36-brief.md lines 50-149.
-  Rulings 30-51 in the ledger (47 ComputeFlowImbalance over every face piece; 48 surface-tension-or-jump count in
+  Rulings 30-59 in the ledger (52 rz = dot(error, z) one piece; 53 no per-rung ending-blob list; 54 the check
+  computes the free-solid term; 55 test seam OnIterationDone; 56-58 GPU solve record, no reads between progress reads,
+  free-solid arrays in buffers with max_free_solid_pushes; 59 crossing curvature). Earlier: (47 ComputeFlowImbalance over every face piece; 48 surface-tension-or-jump count in
   EquationArrays; 49 GPU blob means borrow no solve vector; 50/51 ladder rung storage max(2 x max_cells, bound),
   assumption stated, size_level_count set from the frame, 0 rejected). GPU code compiles in colima but never ran.
-  Planning notes parked for the module end: P14-, P21-, P23-, P25-, P27-, P28-, P30-, P32-, P34-, P36-, P38-, P41-plan,
+  Planning notes parked for the module end: P14-, P21-, P23-, P25-, P27-, P28-, P30-, P32-, P34-, P36-, P38-, P41-, P44-, P45-, P48-plan, P43-m2,
   P8-m2 (ledger). Finished agents may leave a background gate or sleep loop: TaskStop them.
 - A subagent once stopped on an API access error (oauth_org_not_allowed, 403); a fresh agent finished from its tree.
 - Owner questions still open: colima at 8 CPUs (between gates; do not raise memory); skip the cuda step in the
