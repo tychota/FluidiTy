@@ -25,6 +25,7 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_ladder_steps.h"
 #include "fluidity/pressure/pressure_solve_steps.h"
+#include "fluidity/pressure/smoothed_distance_math.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/viscosity_geometry.h"
@@ -232,6 +233,11 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
           ),
           sizes.max_boundary_materials
       ),
+      // The cell liquid moments that the curvature records of one material read (32 bytes per cell place).
+      WithCopies(
+          BuildCountedEntry("pressure: one-material cell liquid moments", kCell, kElementBytes<CellLiquidMoments>),
+          sizes.max_boundary_materials
+      ),
 
       // The clipped geometry of cells and face pieces.
       BuildCountedEntry("pressure: cell geometry", kCell, kElementBytes<CellGeometry>),
@@ -239,6 +245,8 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
       // One record for each cell place, the most any rule gives, so the records of the air cells beside liquid are in
       // it.
       BuildCountedEntry("pressure: distances at curvature points", kCell, kElementBytes<DistancesAtCurvaturePoints>),
+      // The liquid of every read particle in each cell place, 32 bytes: the smoothed distance of the records reads it.
+      BuildCountedEntry("pressure: cell liquid moments", kCell, kElementBytes<CellLiquidMoments>),
       // The curvature cells of the distance to the surface, on either processor: the destination of each cell place,
       // the cell places listed by destination, and the start of each destination group.
       BuildCountedEntry("pressure: curvature cell destinations", kCell, kIndexBytes),

@@ -51,6 +51,7 @@ fluidity_add_headers(
   pressure_solve_steps.h
   pressure_stack_gpu.h
   pressure_status_record.h
+  smoothed_distance_math.h
   solve_pieces_gpu.h
   solve_pieces_steps.h
   surface_tension.h
@@ -152,6 +153,12 @@ fluidity_add_test(pressure_surface_tension_test SOURCES surface_tension.test.cc 
 fluidity_add_test(
   pressure_surface_tension_shared_gpu_compile_test
   SOURCES surface_tension.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(pressure_smoothed_distance_math_test SOURCES smoothed_distance_math.test.cc LABEL cpu)
+fluidity_add_test(
+  pressure_smoothed_distance_math_shared_gpu_compile_test
+  SOURCES smoothed_distance_math.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
 fluidity_add_test(pressure_law_test SOURCES pressure_law.test.cc LABEL cpu)

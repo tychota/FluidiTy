@@ -32,10 +32,10 @@
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles_try.h"
 #include "fluidity/pressure/distance_to_surface_gpu.h"
-#include "fluidity/pressure/distance_to_surface_steps.h"
 #include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/smoothed_distance_math.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/testing/distance_to_surface_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
@@ -74,6 +74,7 @@ void CheckSameDoubles(const std::string& where, const std::vector<double>& cpu, 
   }
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 void CheckSameFields(const std::string& where, const DistanceFieldsOnCpu& cpu, const DistanceFieldsOnCpu& gpu) {
   CheckSameDoubles(where + " corners", cpu.at_corners, gpu.at_corners);
   CheckSameDoubles(where + " centres", cpu.at_centers, gpu.at_centers);
@@ -81,6 +82,11 @@ void CheckSameFields(const std::string& where, const DistanceFieldsOnCpu& cpu, c
   for (std::size_t record = 0; record < cpu.around_surface_cells.size(); ++record) {
     EXPECT_EQ(cpu.around_surface_cells[record].cell_index.value, gpu.around_surface_cells[record].cell_index.value)
         << where << ": record " << record;
+    const ::testing::AssertionResult same_centre = CheckSameBitsOrBothNaN(
+        cpu.around_surface_cells[record].centre_distance,
+        gpu.around_surface_cells[record].centre_distance
+    );
+    EXPECT_TRUE(same_centre) << where << ": record " << record << " centre: " << same_centre.message();
     for (int point = 0; point < kCurvaturePointCount; ++point) {
       const ::testing::AssertionResult same = CheckSameBitsOrBothNaN(
           cpu.around_surface_cells[record].distance[point],
@@ -98,6 +104,7 @@ std::vector<double> ToDistanceArray(const DistanceFieldsOnCpu& fields) {
     distances.push_back(distance);
   }
   for (const DistancesAtCurvaturePoints& record : fields.around_surface_cells) {
+    distances.push_back(record.centre_distance);
     for (const double distance : record.distance) {
       distances.push_back(distance);
     }
@@ -134,44 +141,40 @@ TEST(ComputeDistanceToSurface, OnGpu_MatchesCpu) {
   }
 }
 
-// The largest distance, m, among the points of the curvature records whose cell has a centre distance of 0 or more (an
-// air cell), and whether any point of any record equals `cap` exactly (a point the cap cut).
-struct CurvaturePointExtremes {
+// The largest distance, m, among the centre and the points of the curvature records whose cell has a centre distance of
+// 0 or more (an air cell), and the smallest among all the records.
+struct CurvatureValueExtremes {
   double largest_air_cell_distance = 0;
-  bool has_point_at_cap = false;
+  double smallest_distance = 0;
 };
 
-CurvaturePointExtremes FindCurvaturePointExtremes(const DistanceFieldsOnCpu& fields, double cap) {
-  CurvaturePointExtremes extremes;
+CurvatureValueExtremes FindCurvatureValueExtremes(const DistanceFieldsOnCpu& fields) {
+  CurvatureValueExtremes extremes;
   for (const DistancesAtCurvaturePoints& record : fields.around_surface_cells) {
     const bool is_air_cell = fields.at_centers[record.cell_index.value] >= 0;
-    for (const double distance : record.distance) {
-      extremes.has_point_at_cap = extremes.has_point_at_cap || distance == cap;
+    const auto take = [&extremes, is_air_cell](double distance) {
+      extremes.smallest_distance = std::min(extremes.smallest_distance, distance);
       if (is_air_cell) {
         extremes.largest_air_cell_distance = std::max(extremes.largest_air_cell_distance, distance);
       }
+    };
+    take(record.centre_distance);
+    for (const double distance : record.distance) {
+      take(distance);
     }
   }
   return extremes;
 }
 
-// The curvature points of the cells beside drops, and the cap that cuts them. The scenes are drops of particles in
-// boxes of cells of 1 mm (BuildDropDistanceCases), compared with the CPU's to the bit as in OnGpu_MatchesCpu. The
-// all-liquids drops make the curvature cells of the crossing: the liquid cells that touch air and the air cells that
-// touch liquid (744 air cells beside one drop on the CPU). The one-material drop takes the cells within 2 cell widths
-// of the surface, whose points lie up to 3.4 cell widths out, and the cap of 3 cuts the last 0.4: both halves cut at
-// the same place, since both read ComputeCurvaturePointDistanceAt with the cap of ComputeCurvaturePointDistanceCap. The
-// CPU's scene must hold a point between 2 and 3 cell widths (a GPU half with the cap of 2 for the points would differ
-// there) and a point cut at 3, which the test requires of the one-material drop. The points of an air cell of the
-// all-liquids drops lie within 1.5 cell widths of the particles (the surface of particles is within half a cell of the
-// liquid cells that hold them), so the cut does not reach them. The surface test and the equation test run the
-// analytic drops, whose air cells that touch liquid have points up to 2.14 widths out (the largest over the 744 air
-// cells of one drop and the 1,464 of two); the general bound of the cap, 2.96 widths, is not reached by these scenes.
-// Those two tests build their records on the CPU (BuildSurfaceFromFunction, capped with the same
-// ComputeCurvaturePointDistanceCap) and copy them, so they show how the GPU uses points between 2 and 2.14 widths, not
-// the GPU's cap. Points between 2 and 3 widths also occur in the one-material box of OnGpu_MatchesCpu; the
-// one-material particle drop of this test is the only scene that requires a point cut at 3 widths.
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+// The records of the cells beside drops. The scenes are drops of particles in boxes of cells of 1 mm
+// (BuildDropDistanceCases), compared with the CPU's to the bit as in OnGpu_MatchesCpu: the moments of the cells, the
+// centre of each record and its 18 points, each a sum over the cells within 4 widths of the point in the order of the
+// walk of the block tree. The all-liquids drops make the curvature cells of the crossing: the liquid cells that touch
+// air and the air cells that touch liquid (744 air cells beside one drop on the CPU). The one-material drop takes the
+// cells within two touching steps of the surface. Every value lies in [-4, 4] widths (the smoothing radius); the air
+// cells of the one-material drop have values beyond 2 widths, where the walk reads the most blocks. The surface test
+// and the equation test run the analytic drops, whose records are built on the CPU (BuildSurfaceFromFunction) and
+// copied. NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(ComputeDistanceToSurface, OnGpuDrops_MatchesCpu) {
   for (const DistanceCase& distance_case : BuildDropDistanceCases()) {
     const std::unique_ptr<DistanceScene> cpu_scene = BuildScene(RunOn::kCpu, distance_case);
@@ -185,14 +188,11 @@ TEST(ComputeDistanceToSurface, OnGpuDrops_MatchesCpu) {
     CheckSameFields(distance_case.name, *cpu.fields, *gpu.fields);
     // A scene in which nothing is written would match any GPU half that writes nothing.
     EXPECT_GE(cpu.fields->around_surface_cells.size(), distance_case.liquid_cells_at_least) << distance_case.name;
-    const double cap = kCurvaturePointCapInWidths * distance_case.box_cell_width;
-    const double old_cap = 2.0 * distance_case.box_cell_width;
-    const CurvaturePointExtremes extremes = FindCurvaturePointExtremes(*cpu.fields, cap);
-    EXPECT_LE(extremes.largest_air_cell_distance, cap) << distance_case.name;
-    if (distance_case.material_index != kAllLiquidMaterials) {
-      EXPECT_GT(extremes.largest_air_cell_distance, old_cap) << distance_case.name;
-      EXPECT_TRUE(extremes.has_point_at_cap) << distance_case.name;
-    }
+    const double smoothing_radius = kSmoothingRadiusInWidths * distance_case.box_cell_width;
+    const CurvatureValueExtremes extremes = FindCurvatureValueExtremes(*cpu.fields);
+    EXPECT_LE(extremes.largest_air_cell_distance, smoothing_radius) << distance_case.name;
+    EXPECT_GE(extremes.smallest_distance, -smoothing_radius) << distance_case.name;
+    EXPECT_GT(extremes.largest_air_cell_distance, 2.0 * distance_case.box_cell_width) << distance_case.name;
     const std::vector<double> distances = ToDistanceArray(*gpu.fields);
     WriteResultDigest("ComputeDistanceToSurface on the GPU, " + distance_case.name, std::span<const double>(distances));
   }

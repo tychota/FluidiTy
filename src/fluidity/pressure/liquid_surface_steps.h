@@ -109,7 +109,56 @@ struct LiquidSurfaceCall {
   CellEighthGeometry* cell_eighths =
       nullptr;  // By cell place. Written by pass 3 for the range; null without viscosity.
   FacePieceCentre* face_piece_centres = nullptr;  // By face place. Written by pass 4; null without viscosity.
+  // The curvature records of the range in ascending cell_index, the ones of CurvatureCall, which the centre of a cell
+  // reads (ComputeReportedCentreDistance). Null and 0 without surface tension.
+  const DistancesAtCurvaturePoints* curvature_records = nullptr;
+  std::uint64_t curvature_record_count = 0;  // The records `curvature_records` holds.
 };
+
+// Finds the record of the cell place `cell_place` by a binary search over the ascending cell_index of `records`, which
+// holds `record_count` entries, or null when there is none.
+FLUIDITY_CPU_AND_GPU inline const DistancesAtCurvaturePoints*
+FindRecordIn(const DistancesAtCurvaturePoints* records, std::uint64_t record_count, std::uint32_t cell_place) noexcept {
+  std::uint64_t first = 0;
+  std::uint64_t end = record_count;
+  while (first < end) {
+    const std::uint64_t middle = first + ((end - first) / 2);
+    if (records[middle].cell_index.value < cell_place) {
+      first = middle + 1;
+    } else {
+      end = middle;
+    }
+  }
+  const bool is_found = first < record_count && records[first].cell_index.value == cell_place;
+  return is_found ? &records[first] : nullptr;
+}
+
+// The centre distance a cell's geometry reports and the pieces' shares are made from, in m: the smoothed centre of the
+// cell's curvature record when the cell has one and its sign is the sign of the present centre `centre_distance`
+// (below 0 or not), else the present centre. The record's centre and the second differences of the curvature are one
+// field, so the liquid share that weights the curvatures at a crossing comes from the same field; a smoothed centre on
+// the other side of 0 than the cell's classification (a feature thinner than the smoothing radius) would put the
+// crossing outside the segment between the two centres, so it is not used. The content (liquid or air) stays that of
+// the present centre. Example: present -0.01 m, smoothed -0.003 m: -0.003 m. Present -0.01 m, smoothed 0.002 m: -0.01
+// m.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a cell place and a distance in m; the names say which is which.
+FLUIDITY_CPU_AND_GPU inline double ComputeReportedCentreDistance(
+    const LiquidSurfaceCall& call,
+    std::uint32_t cell_place,
+    double centre_distance
+) noexcept {
+  const DistancesAtCurvaturePoints* record =
+      FindRecordIn(call.curvature_records, call.curvature_record_count, cell_place);
+  if (record == nullptr) {
+    return centre_distance;
+  }
+  const double smoothed_centre_distance = record->centre_distance;
+  const bool is_sign_kept =
+      math::IsFinite(smoothed_centre_distance) && (smoothed_centre_distance < 0.0) == (centre_distance < 0.0);
+  return is_sign_kept ? smoothed_centre_distance : centre_distance;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
 // The geometry of one cell place, and whether it could be found.
 struct CellGeometryResult {
@@ -200,7 +249,7 @@ ComputeCellGeometryWithRule(const LiquidSurfaceCall& call, std::uint32_t cell_pl
   // Step 3: the volumes, from the six tetrahedra.
   const double cell_width = grid::ComputeCellWidth(call.tables.frame, grid::ToSizeLevel(call.tables, block));
   const CellVolumes volumes = ComputeCellVolumes(distance_to_surface, distance_to_solid, cell_width);
-  result.geometry.distance_to_surface = centre_distance;
+  result.geometry.distance_to_surface = ComputeReportedCentreDistance(call, cell_place, centre_distance);
   result.geometry.filled_volume = volumes.filled_volume;
   result.geometry.air_volume = volumes.air_volume;
   result.geometry.open_volume = volumes.open_volume;
@@ -511,11 +560,10 @@ struct SurfaceCellResult {
   PressureError error = PressureError::kNone;
 };
 
-// Step 6 and step 7 for one surface cell: computes its curvature from the centre distance and the distances at its 18
-// curvature points (`around`, at the cell's own width), and the step limit sqrt((0 + lightest_density) w^3 / (4 pi
-// surface_tension)) with w the cell's width (0 for the density of the air side).
-// Requires: `around` holds the points of the cell at `cell_place`; surface_tension and lightest_density are above 0
-// and finite; call.centre_distance_to_surface holds the cell's centre.
+// Step 6 and step 7 for one surface cell: computes its curvature from the record's centre distance and the distances at
+// its 18 curvature points (`around`, at the cell's own width), and the step limit sqrt((0 + lightest_density) w^3 / (4
+// pi surface_tension)) with w the cell's width (0 for the density of the air side). Requires: `around` holds the centre
+// and the points of the cell at `cell_place`; surface_tension and lightest_density are above 0 and finite.
 FLUIDITY_CPU_AND_GPU inline SurfaceCellResult ComputeSurfaceCellAt(
     const LiquidSurfaceCall& call,
     std::uint32_t cell_place,
@@ -530,12 +578,8 @@ FLUIDITY_CPU_AND_GPU inline SurfaceCellResult ComputeSurfaceCellAt(
     return result;
   }
   const double cell_width = grid::ComputeCellWidth(call.tables.frame, grid::ToSizeLevel(call.tables, block));
-  result.error = ComputeSurfaceCurvature(
-      call.centre_distance_to_surface[cell_place],
-      around.distance,
-      cell_width,
-      &result.surface_curvature
-  );
+  result.error =
+      ComputeSurfaceCurvature(around.centre_distance, around.distance, cell_width, &result.surface_curvature);
   if (result.error != PressureError::kNone) {
     return result;
   }
@@ -568,22 +612,10 @@ struct CurvatureCall {
   double lightest_density = 0;  // kg/m3, finite and above 0.
 };
 
-// Finds the record of the cell place `cell_place` by a binary search over the ascending cell_index of the records, or
-// null when there is none.
+// Finds the record of the cell place `cell_place` in the records of `curvature`, or null when there is none.
 FLUIDITY_CPU_AND_GPU inline const DistancesAtCurvaturePoints*
 FindRecordOfCell(const CurvatureCall& curvature, std::uint32_t cell_place) noexcept {
-  std::uint64_t first = 0;
-  std::uint64_t end = curvature.record_count;
-  while (first < end) {
-    const std::uint64_t middle = first + ((end - first) / 2);
-    if (curvature.records[middle].cell_index.value < cell_place) {
-      first = middle + 1;
-    } else {
-      end = middle;
-    }
-  }
-  const bool is_found = first < curvature.record_count && curvature.records[first].cell_index.value == cell_place;
-  return is_found ? &curvature.records[first] : nullptr;
+  return FindRecordIn(curvature.records, curvature.record_count, cell_place);
 }
 
 // The curvature item of one cell place: whether it is a surface cell, and its curvature and step limit.
@@ -635,12 +667,8 @@ FLUIDITY_CPU_AND_GPU inline CurvatureItemResult ComputeAirCellCurvatureAt(
     return result;
   }
   double surface_curvature = 0;
-  const PressureError error = ComputeSurfaceCurvature(
-      call.centre_distance_to_surface[cell_place],
-      record->distance,
-      cell_width,
-      &surface_curvature
-  );
+  const PressureError error =
+      ComputeSurfaceCurvature(record->centre_distance, record->distance, cell_width, &surface_curvature);
   result.error = error;
   if (error == PressureError::kNone) {
     result.has_curvature = true;

@@ -374,56 +374,58 @@ TEST(FindCurvatureCellsBySixCoordinateNeighbours, SmallLiquidBesideBigAir_KeepsT
   EXPECT_TRUE(ComputeIsSame(wrong, reference));
 }
 
-TEST(FindCurvatureCells, NearSurface_TakesBothSidesOfTheZero) {
-  // Cells of 1 m, f = z - 2.5 m: the centres 0.5, 1.5, 2.5, 3.5 and 4.5 m give -2, -1, 0, 1 and 2 m. |f| < 2 m, strict,
-  // takes layers z = 1, 2 and 3 on both sides of the zero and leaves out the two layers at exactly 2 widths.
+TEST(FindCurvatureCells, NearSurface_TakesTwoStepsOnBothSidesOfTheZero) {
+  // Cells of 1 m, f = z - 2.5 m: the centres 0.5, 1.5, 2.5, 3.5 and 4.5 m give -2, -1, 0, 1 and 2 m, so layers z = 0
+  // and 1 are liquid and layers 2, 3 and 4 air. Layers 1 and 2 touch the other sign (step 1); layers 0 and 3 touch a
+  // layer that does (step 2); layer 4 is three steps from the liquid.
   const std::vector<CellId> cells = BuildBigCellBox();
   const std::vector<CellId> found =
       FindCurvatureCells(CurvatureCellRule::kNearSurface, kOneSizeLevelFrame, cells, BuildDistanceZMinus(2.5));
   std::vector<CellId> expected;
-  for (int cell_z = 1; cell_z <= 3; ++cell_z) {
+  for (int cell_z = 0; cell_z <= 3; ++cell_z) {
     for (int cell_y = 0; cell_y < kBigCellsPerAxis; ++cell_y) {
       for (int cell_x = 0; cell_x < kBigCellsPerAxis; ++cell_x) {
         expected.push_back(ToBigCell(cell_x, cell_y, cell_z));
       }
     }
   }
-  EXPECT_EQ(expected.size(), 75U);
+  EXPECT_EQ(expected.size(), 100U);
   EXPECT_TRUE(ComputeIsSame(found, ToSorted(expected)));
 }
 
-TEST(FindCurvatureCells, NearSurface_TheWidthIsTheCellsOwn) {
-  // The split fixture, f = z - 0.4 m. Cells of 1 m at z = 0.5 and 1.5 m give 0.1 and 1.1 m, under 2 m: 2 layers of 25.
-  // Their layer at 2.5 m gives 2.1 m: out. The cells of 0.5 m at 2.25 m give 1.85 m, which is under 2 m but not under
-  // 2 x 0.5 = 1 m, so none of them is taken.
+TEST(FindCurvatureCells, NearSurface_NoSurface_TakesNothing) {
+  // All air (f = z - 0.4 m is above 0 at every centre) and all liquid (f = z - 100 m is below 0): no cell has a cell of
+  // the other sign near, and the grid edge is no surface here, unlike for the liquid cells of kLiquidBesideAir.
   const std::vector<CellId> cells = BuildSplitCentreCells();
-  const std::vector<CellId> found =
-      FindCurvatureCells(CurvatureCellRule::kNearSurface, kTwoSizeLevelFrame, cells, BuildDistanceZMinus(0.4));
-  std::vector<CellId> expected;
-  for (int cell_z = 0; cell_z < 2; ++cell_z) {
-    for (int cell_y = 0; cell_y < kBigCellsPerAxis; ++cell_y) {
-      for (int cell_x = 0; cell_x < kBigCellsPerAxis; ++cell_x) {
-        expected.push_back(ToBigCell(cell_x, cell_y, cell_z));
-      }
-    }
-  }
-  EXPECT_EQ(expected.size(), 50U);
-  EXPECT_TRUE(ComputeIsSame(found, ToSorted(expected)));
+  EXPECT_TRUE(
+      FindCurvatureCells(CurvatureCellRule::kNearSurface, kTwoSizeLevelFrame, cells, BuildDistanceZMinus(0.4)).empty()
+  );
+  EXPECT_TRUE(
+      FindCurvatureCells(CurvatureCellRule::kNearSurface, kTwoSizeLevelFrame, cells, BuildDistanceZMinus(100.0)).empty()
+  );
+  EXPECT_FALSE(
+      FindCurvatureCells(CurvatureCellRule::kLiquidBesideAir, kTwoSizeLevelFrame, cells, BuildDistanceZMinus(100.0))
+          .empty()
+  );
 }
 
-TEST(FindCurvatureCells, NearSurface_SmallCellsNearTheZeroAreTaken) {
-  // f = z - 2.5 m on the split fixture: the layers of 1 m at z = 1.5, 2.5 and 3.5 m (-1, 0, 1 m) are taken, less the
-  // split cell; its 8 cells at 2.25 and 2.75 m (-0.25 and 0.25 m, under 1 m) are taken. Layers 0.5 and 4.5 m give
-  // exactly -2 and 2 m, out.
+TEST(FindCurvatureCells, NearSurface_StepsGoAcrossASizeStep) {
+  // The split fixture, f = z - 2.5 m: layers of 1 m at z = 0.5 and 1.5 m are liquid, the layer at 2.5 m is air, and the
+  // centre cell of that layer is split into 8 cells of 0.5 m, the 4 at z = 2.25 m liquid (-0.25 m) and the 4 at 2.75 m
+  // air. Step 1: the 24 cells of layer 1 not under the split one (the cell under it touches only the liquid small
+  // cells), the 24 big cells of layer 2, and the 8 small cells. Step 2: the 24 cells of layer 0 under those, the cell
+  // under the split one (it touches a step 1 cell of its layer), and the 25 cells of layer 3. Layer 4 and the cell of
+  // layer 0 under the split one are three steps out: 24 + 25 + 24 + 25 + 8 = 106.
   const std::vector<CellId> cells = BuildSplitCentreCells();
   const std::vector<CellId> found =
       FindCurvatureCells(CurvatureCellRule::kNearSurface, kTwoSizeLevelFrame, cells, BuildDistanceZMinus(2.5));
   std::vector<CellId> expected;
-  for (int cell_z = 1; cell_z <= 3; ++cell_z) {
+  for (int cell_z = 0; cell_z <= 3; ++cell_z) {
     for (int cell_y = 0; cell_y < kBigCellsPerAxis; ++cell_y) {
       for (int cell_x = 0; cell_x < kBigCellsPerAxis; ++cell_x) {
         const bool is_split = cell_x == 2 && cell_y == 2 && cell_z == 2;
-        if (!is_split) {
+        const bool is_under_split_in_layer_0 = cell_x == 2 && cell_y == 2 && cell_z == 0;
+        if (!is_split && !is_under_split_in_layer_0) {
           expected.push_back(ToBigCell(cell_x, cell_y, cell_z));
         }
       }
@@ -432,7 +434,7 @@ TEST(FindCurvatureCells, NearSurface_SmallCellsNearTheZeroAreTaken) {
   for (int eighth = 0; eighth < 8; ++eighth) {
     expected.push_back(ToSmallCell(eighth));
   }
-  EXPECT_EQ(expected.size(), 82U);  // 75 - 1 + 8.
+  EXPECT_EQ(expected.size(), 106U);
   EXPECT_TRUE(ComputeIsSame(found, ToSorted(expected)));
 }
 

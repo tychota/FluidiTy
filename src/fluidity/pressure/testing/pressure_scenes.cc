@@ -804,8 +804,16 @@ std::expected<SurfaceArrays, grid::GridFailure> BuildSurfaceArrays(
     const Vec3 centre = grid::ComputeCellCenter(tables, cell);
     const double cell_width =
         grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
-    const double point_cap = ComputeCurvaturePointDistanceCap(tables, grid::ToCellBlockIndex(cell).value);
-    DistancesAtCurvaturePoints entry{.cell_index = cell, .distance = {}};
+    // A formula field is capped at 3 widths at the curvature points, as the particle path capped them before it
+    // read the smoothed distance, so every curvature test of a formula field keeps its numbers; the centre value is the
+    // very double of at_centers, which the crossing's liquid share and the second differences of the curvature read.
+    constexpr double kFormulaPointCapInWidths = 3.0;
+    const double point_cap = kFormulaPointCapInWidths * cell_width;
+    DistancesAtCurvaturePoints entry{
+        .cell_index = cell,
+        .centre_distance = arrays.stored->at_centers.data()[place],
+        .distance = {},
+    };
     for (int point = 0; point < kCurvaturePointCount; ++point) {
       const grid::CellCoord offset = ToCurvaturePointOffset(point);
       const Vec3 point_position = {

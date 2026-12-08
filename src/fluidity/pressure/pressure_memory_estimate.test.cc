@@ -143,7 +143,8 @@ TEST(BuildPressureMemoryEstimate, StoredSizes_AreSizeofNotPackedSizes) {
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: blobs"), 640U * 32U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: material boundaries"), 2400U * 32U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: connections"), 2400U * 80U);
-  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: distances at curvature points"), 640U * 152U);
+  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: distances at curvature points"), 640U * 160U);
+  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: cell liquid moments"), 640U * 32U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: free solids: guided inverse mass"), 3U * 288U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: free solids: push sums"), 3U * 48U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: progress record"), 64U);
@@ -157,7 +158,9 @@ TEST(BuildPressureMemoryEstimate, CornerAndCentreEntries_FollowCopiesAndCounts) 
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: one-material corner distance"), 2U * 1250U * 8U);
   EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: one-material centre distance"), 2U * 640U * 8U);
   EXPECT_EQ(FindEntry(estimate, "pressure: one-material distances at curvature points").copies, 2U);
-  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: one-material distances at curvature points"), 2U * 640U * 152U);
+  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: one-material distances at curvature points"), 2U * 640U * 160U);
+  EXPECT_EQ(FindEntry(estimate, "pressure: one-material cell liquid moments").copies, 2U);
+  EXPECT_EQ(ComputeEntryBytes(estimate, "pressure: one-material cell liquid moments"), 2U * 640U * 32U);
   EXPECT_EQ(FindEntry(estimate, "pressure: solve vectors").copies, 7U);
   EXPECT_EQ(FindEntry(estimate, "pressure: ladder own weights").copies, 1U);
   EXPECT_EQ(
@@ -173,6 +176,7 @@ TEST(BuildPressureMemoryEstimate, CornerAndCentreEntries_FollowCopiesAndCounts) 
   EXPECT_EQ(ComputeEntryBytes(without, "pressure: one-material corner distance"), 0U);
   EXPECT_EQ(ComputeEntryBytes(without, "pressure: one-material centre distance"), 0U);
   EXPECT_EQ(ComputeEntryBytes(without, "pressure: one-material distances at curvature points"), 0U);
+  EXPECT_EQ(ComputeEntryBytes(without, "pressure: one-material cell liquid moments"), 0U);
 }
 
 TEST(BuildPressureMemoryEstimate, DirectSolveFactors_DefaultTo32PerCell) {
@@ -265,10 +269,12 @@ TEST(BuildPressureMemoryEstimate, EntryList_IsTheHandCountedListInOrder) {
       BuildExpectedEntry("pressure: corner distance to solid", 1250U * 8U),
       BuildExpectedEntry("pressure: one-material corner distance", 2U * 1250U * 8U),
       BuildExpectedEntry("pressure: one-material centre distance", 2U * 640U * 8U),
-      BuildExpectedEntry("pressure: one-material distances at curvature points", 2U * 640U * 152U),
+      BuildExpectedEntry("pressure: one-material distances at curvature points", 2U * 640U * 160U),
+      BuildExpectedEntry("pressure: one-material cell liquid moments", 2U * 640U * 32U),
       BuildExpectedEntry("pressure: cell geometry", 640U * 48U),
       BuildExpectedEntry("pressure: centre distance", 640U * 8U),
-      BuildExpectedEntry("pressure: distances at curvature points", 640U * 152U),
+      BuildExpectedEntry("pressure: distances at curvature points", 640U * 160U),
+      BuildExpectedEntry("pressure: cell liquid moments", 640U * 32U),
       BuildExpectedEntry("pressure: curvature cell destinations", 640U * 4U),
       BuildExpectedEntry("pressure: curvature cell order", 640U * 4U),
       BuildExpectedEntry("pressure: curvature group starts", 3U * 4U),
@@ -462,10 +468,12 @@ TEST(ComputeBufferBytes, CouplingEntries) {
   EXPECT_GT(ComputeBufferBytes(sizes, RunOn::kCpu), ComputeBufferBytes(BuildTenBlockSizes(false), RunOn::kCpu));
 }
 
-// The bytes of the ten-block estimate before the coupling entries existed, pinned as literals (taken at the commit
-// before the entries were added), so that a change in the shared lines fails here.
-constexpr std::uint64_t kBaseCpuBufferBytes = 2119936;
-constexpr std::uint64_t kBaseGpuBufferBytes = 2336256;
+// The bytes of the ten-block estimate before the coupling entries existed, pinned as literals, so that a change in the
+// shared lines fails here. They were 2,119,936 and 2,336,256 when the entries were added, and grew by 76,800 bytes at
+// each processor when the curvature records took their centre value (160 bytes, 8 more for each of 3 x 640 record
+// places) and the cell liquid moments (32 bytes for each of 3 x 640 cell places) came in.
+constexpr std::uint64_t kBaseCpuBufferBytes = 2196736;
+constexpr std::uint64_t kBaseGpuBufferBytes = 2413056;
 
 // Checks that sizes with both coupling limits 0 give the base estimate: the same entries, none of the coupling
 // entries, and the bytes the estimate had before they existed.

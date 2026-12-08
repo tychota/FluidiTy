@@ -71,6 +71,7 @@ struct Counts {
   int grid_with_far_corner_air_count = 0;  // Grids where "six neighbours by coordinate" leaves a cell out.
   std::size_t cell_count = 0;
   std::size_t curvature_cell_count = 0;
+  std::size_t near_surface_cell_count = 0;
 };
 
 // One grid and one field: the cells of the grid and the distance to the surface at a position.
@@ -190,23 +191,33 @@ void CheckPlaneOnOneGrid(std::size_t grid_index, Counts& counts) {
   const CornerFunction plane_distance = ComputeDistanceToPlane;
   CheckWrongRules({.grid_index = grid_index, .cells = cells, .distance_to_surface = plane_distance}, counts);
 
-  // One material with tension: every cell within 2 of its own widths of the zero, on both sides, from the centres
-  // alone.
+  // One material with tension: the cells within two touching steps of a cell of the other sign. Facts found from the
+  // centres alone: every cell of the beside-air list is in it, except a liquid cell that is in that list only because
+  // it lies at a side of the grid, which is no surface here; and a cell is near the plane only if one of its steps
+  // reaches across it. A step goes from the centre of a cell to the centre of a cell at most twice as wide, so two
+  // steps from a cell of width w reach at most w / 2 + 2 w + 2 w = 4.5 w from its centre.
   const std::vector<grid::CellId> near_surface =
       FindCurvatureCells(CurvatureCellRule::kNearSurface, frame, cells, ComputeDistanceToPlane);
   const std::set<std::uint64_t> near_values = ToValues(near_surface);
+  constexpr double kFarthestStepInWidths = 4.5;
   for (const grid::CellId cell : cells) {
     const CellBox box = ToCellBox(cell);
     const double width = box.high_corner.z - box.low_corner.z;
     const double centre_z = 0.5 * (box.low_corner.z + box.high_corner.z);
-    const bool is_near = std::abs(centre_z - plane_height) < 2.0 * width;
-    EXPECT_EQ(near_values.contains(cell.value), is_near) << "grid " << grid_index;
+    const bool is_beside_the_surface =
+        centre_z >= plane_height ? reference_values.contains(cell.value) : box.high_corner.z >= plane_height;
+    EXPECT_TRUE(!is_beside_the_surface || near_values.contains(cell.value)) << "grid " << grid_index;
+    EXPECT_TRUE(!near_values.contains(cell.value) || std::abs(centre_z - plane_height) < kFarthestStepInWidths * width)
+        << "grid " << grid_index;
   }
+  counts.near_surface_cell_count += near_values.size();
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each EXPECT_ macro expands to a branch.
 void CheckCounts(const Counts& plane_counts, const Counts& sloped_counts) {
   EXPECT_GT(plane_counts.cell_count, 0U);
   EXPECT_GT(plane_counts.curvature_cell_count, 0U);
+  EXPECT_GT(plane_counts.near_surface_cell_count, plane_counts.curvature_cell_count);
   EXPECT_GT(plane_counts.grid_with_air_across_size_step_count, 0);
   EXPECT_EQ(plane_counts.grid_with_far_corner_air_count, 0);
   EXPECT_GT(sloped_counts.grid_with_air_across_size_step_count, 0);

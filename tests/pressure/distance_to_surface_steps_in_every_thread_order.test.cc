@@ -74,9 +74,10 @@ struct DistanceCallResult {
   std::size_t record_count = 0;
 };
 
-// The words of a record: the cell place, then the bits of its 18 distances.
+// The words of a record: the cell place, then the bits of its centre distance and of its 18 distances.
 void ApplyRecordToWords(const DistancesAtCurvaturePoints& record, std::vector<std::uint64_t>& words) {
   words.push_back(record.cell_index.value);
+  words.push_back(ToBits(record.centre_distance));
   for (const double distance : record.distance) {
     words.push_back(ToBits(distance));
   }
@@ -162,6 +163,11 @@ std::size_t ComputeCornerItemCount(const DistanceToSurfaceCall& call) {
   return std::size_t{call.tables.block_count} * grid::kCornerPlacesPerBlock;
 }
 
+// The cell places of the whole grid, which the moments pass fills.
+std::size_t ComputeMomentsItemCount(const DistanceToSurfaceCall& call) {
+  return std::size_t{call.tables.block_count} * grid::kCellPlacesPerBlock;
+}
+
 // Reads the failure of the passes with the smallest key `first_key`, as the GPU half does: the one launch of the key's
 // pass, in which the thread that holds the key writes its failure. A key of another pass runs no launch.
 FailureRead
@@ -175,7 +181,11 @@ ReadDistanceFailureInReplay(const DistanceToSurfaceCall& call, grid::ReplayLaunc
     return true;
   };
   const std::uint64_t pass = first_key >> 56U;
-  if (pass == kPassCorners) {
+  if (pass == kPassCellMoments) {
+    grid::ApplyEveryThreadOfLaunch(ComputeMomentsItemCount(call), launch, [&](std::size_t cell_place) {
+      return write_if_failed(FindCellMomentsFailureIfKeyMatches(call, cell_place, first_key));
+    });
+  } else if (pass == kPassCorners) {
     grid::ApplyEveryThreadOfLaunch(ComputeCornerItemCount(call), launch, [&](std::size_t corner_place) {
       return write_if_failed(FindCornerFailureIfKeyMatches(call, corner_place, first_key));
     });
@@ -267,6 +277,22 @@ std::optional<DistanceCallResult> FindSizeLevelFailureInReplay(const ReplayCall&
   return DistanceCallResult{.failure = read.failure_in_state, .words = {}, .record_count = 0};
 }
 
+// The moments pass of the replay: the failure it finds, read by the second launch, or nothing.
+std::optional<DistanceCallResult> FindMomentsFailureInReplay(const ReplayCall& replay, grid::ReplayLaunch launch) {
+  const DistanceToSurfaceCall& call = replay.call;
+  std::uint64_t first_key = kNoFailureKey;
+  grid::ApplyEveryThreadOfLaunch(ComputeMomentsItemCount(call), launch, [&](std::size_t cell_place) {
+    first_key = std::min(first_key, ApplyCellMomentsPassAt(call, cell_place));
+    return true;
+  });
+  if (first_key == kNoFailureKey) {
+    return std::nullopt;
+  }
+  const FailureRead read = ReadDistanceFailureInReplay(call, launch, first_key);
+  EXPECT_EQ(read.writer_count, 1U);
+  return DistanceCallResult{.failure = read.failure_in_state, .words = {}, .record_count = 0};
+}
+
 // Passes 1 and 2 of the replay: the failure they find, read by the second launch, or nothing.
 std::optional<DistanceCallResult>
 FindCornerOrCentreFailureInReplay(const ReplayCall& replay, grid::ReplayLaunch launch) {
@@ -301,12 +327,12 @@ std::optional<DistanceCallResult> FindCurvatureFailureInReplay(
   std::uint64_t first_key = grouping.first_key;
   *record_count = grouping.record_count;
   grid::ApplyEveryThreadOfLaunch(
-      grouping.record_count * static_cast<std::size_t>(kCurvaturePointCount),
+      grouping.record_count * static_cast<std::size_t>(kCurvatureValueCount),
       launch,
       [&](std::size_t item) {
         first_key = std::min(
             first_key,
-            ApplyCurvaturePointAt(call, grouping.cell_in_range_of_record.data(), replay.records.data(), item)
+            ApplyCurvatureValueAt(call, grouping.cell_in_range_of_record.data(), replay.records.data(), item)
         );
         return true;
       }
@@ -342,6 +368,11 @@ DistanceCallResult ApplyInReplay(DistanceScene& scene, grid::CellBlockRange bloc
   replay.call.blocks = blocks;
   if (const std::optional<DistanceCallResult> failed = FindSizeLevelFailureInReplay(replay, launch); failed) {
     return *failed;
+  }
+  if (replay.call.curvature_rule != CurvatureRule::kNone) {
+    if (const std::optional<DistanceCallResult> failed = FindMomentsFailureInReplay(replay, launch); failed) {
+      return *failed;
+    }
   }
   if (const std::optional<DistanceCallResult> failed = FindCornerOrCentreFailureInReplay(replay, launch); failed) {
     return *failed;
@@ -545,7 +576,8 @@ TEST(DistanceToSurfaceSteps, TwoBadSizeLevels_ReportTheFirstParticleInEveryThrea
 }
 
 // Two particles that are not finite (NaN, which the grouping check does not take for a move): the call reports the
-// CPU's failure, the one of the lowest corner place that reads one of them.
+// CPU's failure, the one of the lowest cell place of the moments pass that holds one of them when the case has
+// curvature cells, else of the lowest corner place that reads one of them.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(DistanceToSurfaceSteps, TwoParticlesNotFinite_ReportTheCpuFailureInEveryThreadOrder) {
   const std::vector<DistanceCase> cases = BuildDistanceCases();
@@ -581,6 +613,7 @@ TEST(DistanceToSurfaceSteps, KeyNoItemHolds_GivesInternalFaultWithNoWriter) {
   const std::uint64_t corner_count = ComputeCornerItemCount(replay.call);
   const std::uint64_t cell_count = ComputeCellItemCount(replay.call);
   const std::vector<std::uint64_t> keys_past_the_last_item = {
+      ComputeDistanceFailureKey(kPassCellMoments, ComputeMomentsItemCount(replay.call), 0),
       ComputeDistanceFailureKey(kPassCorners, corner_count, 0),
       ComputeDistanceFailureKey(kPassCentres, cell_count, 0),
       ComputeDistanceFailureKey(kPassCurvaturePoints, cell_count, 0),

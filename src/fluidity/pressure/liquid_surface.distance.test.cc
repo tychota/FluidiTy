@@ -36,7 +36,9 @@
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_status_record.h"
+#include "fluidity/pressure/smoothed_distance_math.h"
 #include "fluidity/pressure/surface_tension.h"
+#include "fluidity/pressure/testing/distance_to_surface_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
@@ -45,7 +47,6 @@ namespace {
 constexpr double kTolerance = 1e-13;  // m. Distances here are a few operations on numbers of the size of 0.1 m.
 constexpr double kCellWidth = 0.05;  // m, the cells of the box scenes.
 constexpr double kDistanceCap = 0.1;  // m, 2 cell widths of the box scenes.
-constexpr double kCurvaturePointCap = 0.15;  // m, 3 cell widths of the box scenes: the cap of a curvature point.
 constexpr double kQuarterWidthRadius = 0.25;  // Radius of the unit scenes, in cell widths.
 constexpr double kHalfWidthRadius = 0.5;  // The default radius, in cell widths.
 constexpr double kWaterSurfaceTension = 0.0728;  // N/m.
@@ -513,8 +514,17 @@ TEST(ComputeDistanceToSurface, CurvatureCells_AreAscendingWithTheirPointDistance
   };
   EXPECT_EQ(std::ranges::count_if(cells, is_above_liquid), 16);
   const particles::ParticleFields fields = ReadMaterialZero(scene->particles_try, scene->test_grid.grid);
+  const std::array<particles::ParticleFields, 1> field_list = {fields};
+  const std::vector<CellLiquidMoments> moments = BuildMomentsByScan(field_list, mask, tables);
+  const double smoothing_radius = kSmoothingRadiusInWidths * kCellWidth;
   for (const std::size_t index : {std::size_t{0}, std::size_t{23}, std::size_t{47}}) {
     const Vec3 centre = grid::ComputeCellCenter(tables, cells[index].cell_index);
+    EXPECT_NEAR(
+        cells[index].centre_distance,
+        ComputeSmoothedDistanceByScan(moments, tables, centre, smoothing_radius),
+        kTolerance
+    ) << "record "
+      << index << " centre";
     for (int point = 0; point < kCurvaturePointCount; ++point) {
       const grid::CellCoord offset = ToCurvaturePointOffset(point);
       const Vec3 position = {
@@ -522,9 +532,12 @@ TEST(ComputeDistanceToSurface, CurvatureCells_AreAscendingWithTheirPointDistance
           .y = centre.y + (offset.y * kCellWidth),
           .z = centre.z + (offset.z * kCellWidth),
       };
-      const double expected =
-          ComputeDistanceByScan(fields, tables.frame, kHalfWidthRadius, position, kCurvaturePointCap);
-      EXPECT_NEAR(cells[index].distance[point], expected, kTolerance) << "record " << index << " point " << point;
+      EXPECT_NEAR(
+          cells[index].distance[point],
+          ComputeSmoothedDistanceByScan(moments, tables, position, smoothing_radius),
+          kTolerance
+      ) << "record "
+        << index << " point " << point;
     }
   }
 }
@@ -902,6 +915,9 @@ CheckRecordsHeld(const SurfaceDistances& distances, const std::vector<DistancesA
     if (held.cell_index.value != expected[record].cell_index.value) {
       return ::testing::AssertionFailure() << "record " << record << " is of another cell";
     }
+    if (held.centre_distance != expected[record].centre_distance) {
+      return ::testing::AssertionFailure() << "record " << record << " centre changed";
+    }
     for (int point = 0; point < kCurvaturePointCount; ++point) {
       if (held.distance[point] != expected[record].distance[point]) {
         return ::testing::AssertionFailure() << "record " << record << " point " << point << " changed";
@@ -1150,50 +1166,6 @@ std::uint32_t FindCellPlaceAt(const grid::GridTables& tables, Vec3 point) {
   }
   return grid::kNoIndex;
 }
-
-// NOLINTBEGIN(readability-function-cognitive-complexity)
-// clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this test checks 18 points in a loop.
-// One particle of radius 0.1 widths at the centre of a cell: the air cell beside it on +x has its centre 0.9 widths
-// from the ball, and its edge point {+1, 0, +1} widths lies sqrt(5) - 0.1 = 2.136 widths from the ball, above the cap
-// of 2 widths that the other points have. The curvature points are capped at 3 widths (0.15 m), so that value is kept;
-// at 2 widths it would read 0.1 m.
-TEST(ComputeDistanceToSurface, CurvaturePointOfAnAirCell_IsCappedAtThreeWidthsNotTwo) {
-  constexpr double kRadiusInWidths = 0.1;
-  const std::unique_ptr<Scene> scene = BuildOneParticleScene({.x = 0.175, .y = 0.175, .z = 0.175});
-  ASSERT_NE(scene, nullptr);
-  const std::array<std::uint8_t, 1> mask = {1};
-  SurfaceDistanceInputs inputs = BuildInputs(*scene, mask, kRadiusInWidths);
-  inputs.surface_tension_max = kWaterSurfaceTension;
-
-  const auto distances = ComputeDistanceToSurface(inputs, *scene->held.buffers);
-
-  ASSERT_TRUE(distances.has_value());
-  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
-  const std::uint32_t air_place = FindCellPlaceAt(tables, {.x = 0.225, .y = 0.175, .z = 0.175});
-  ASSERT_NE(air_place, grid::kNoIndex);
-  const auto record = std::ranges::find_if(distances->around_surface_cells, [air_place](const auto& entry) {
-    return entry.cell_index.value == air_place;
-  });
-  ASSERT_NE(record, distances->around_surface_cells.end());
-  const particles::ParticleFields fields = ReadMaterialZero(scene->particles_try, scene->test_grid.grid);
-  const Vec3 centre = grid::ComputeCellCenter(tables, record->cell_index);
-  double largest_point_distance = 0.0;
-  for (int point = 0; point < kCurvaturePointCount; ++point) {
-    const grid::CellCoord offset = ToCurvaturePointOffset(point);
-    const Vec3 position = {
-        .x = centre.x + (offset.x * kCellWidth),
-        .y = centre.y + (offset.y * kCellWidth),
-        .z = centre.z + (offset.z * kCellWidth),
-    };
-    const double expected = ComputeDistanceByScan(fields, tables.frame, kRadiusInWidths, position, kCurvaturePointCap);
-    EXPECT_NEAR(record->distance[point], expected, kTolerance) << "point " << point;
-    largest_point_distance = std::max(largest_point_distance, record->distance[point]);
-  }
-  // sqrt(0.1^2 + 0.05^2) - 0.005 = 0.10680 m: above 2 widths = 0.1 m, below 3 widths = 0.15 m.
-  EXPECT_NEAR(largest_point_distance, std::sqrt(0.0125) - (kRadiusInWidths * kCellWidth), kTolerance);
-  EXPECT_GT(largest_point_distance, kDistanceCap);
-}
-// NOLINTEND(readability-function-cognitive-complexity)
 
 // Says whether `block` is the block `around`, one of its 27 same-size-level blocks, its bigger block or one of its
 // smaller blocks: the neighbourhood of the design.
@@ -1517,7 +1489,8 @@ TEST(DistanceToSurfaceSteps, PrivateForm_PositionOutsideGrid_IsInternalFault) {
   // The first place of a ninth block: a block the grid of 8 does not have.
   EXPECT_EQ(ComputeCornerDistanceAt(made.call, kBoxCornerPlaceCount).error, PressureError::kInternalFault);
   EXPECT_EQ(ComputeCentreDistanceAt(made.call, kBoxCellPlaceCount).error, PressureError::kInternalFault);
-  EXPECT_EQ(ComputeCurvaturePointDistanceAt(made.call, kBoxCellPlaceCount, 0).error, PressureError::kInternalFault);
+  EXPECT_EQ(ComputeCellMomentsAt(made.call, kBoxCellPlaceCount).error, PressureError::kInternalFault);
+  EXPECT_EQ(ComputeCurvatureValueAt(made.call, kBoxCellPlaceCount, 0).error, PressureError::kInternalFault);
 }
 
 TEST(DistanceToSurfaceSteps, ParticleSizeLevelPastTheLimit_IsBadInput) {
@@ -1567,14 +1540,17 @@ TEST(DistanceToSurfaceSteps, FailureKeys_OrderByPassPlaceAndDetail) {
   constexpr std::uint64_t kPassShift = 56;
   EXPECT_EQ(ComputeDistanceFailureKey(kPassCorners, 7, 0), (std::uint64_t{1} << kPassShift) | 7U);
   EXPECT_EQ(ComputeDistanceFailureKey(kPassCentres, 7, 0), (std::uint64_t{2} << kPassShift) | 7U);
-  // 18 details per place for the curvature points: item = 5 x 18 + 17.
-  EXPECT_EQ(ComputeDistanceFailureKey(kPassCurvaturePoints, 5, 17), (std::uint64_t{3} << kPassShift) | 107U);
+  // 19 details per place for the values of a record (the centre, then the 18 points): item = 5 x 19 + 18.
+  EXPECT_EQ(ComputeDistanceFailureKey(kPassCurvaturePoints, 5, 18), (std::uint64_t{3} << kPassShift) | 113U);
   EXPECT_LT(
-      ComputeDistanceFailureKey(kPassCurvaturePoints, 5, 17),
+      ComputeDistanceFailureKey(kPassCurvaturePoints, 5, 18),
       ComputeDistanceFailureKey(kPassCurvaturePoints, 6, 0)
   );
-  // A detail past the 18 is no key.
-  EXPECT_EQ(ComputeDistanceFailureKey(kPassCurvaturePoints, 5, 18), kInternalFaultFailureKey);
+  // A detail past the 19 is no key.
+  EXPECT_EQ(ComputeDistanceFailureKey(kPassCurvaturePoints, 5, 19), kInternalFaultFailureKey);
+  // The moments pass, one detail for each cell place, comes after the size level check and orders by place.
+  EXPECT_EQ(ComputeDistanceFailureKey(kPassCellMoments, 7, 0), (std::uint64_t{5} << kPassShift) | 7U);
+  EXPECT_EQ(ComputeDistanceFailureKey(kPassCellMoments, 7, 1), kInternalFaultFailureKey);
   EXPECT_EQ(ComputeDistanceFailureKey(kPassCorners, 5, 1), kInternalFaultFailureKey);
 }
 

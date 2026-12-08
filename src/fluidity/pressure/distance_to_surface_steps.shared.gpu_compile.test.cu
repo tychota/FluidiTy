@@ -1,10 +1,12 @@
 // Proves that the shared header pressure/distance_to_surface_steps.h compiles as GPU code: label no_gpu.
 //
 // The GPU function below is never launched. Compiling it in the CUDA container makes the CUDA compiler read
-// ComputeCornerDistanceAt, ComputeCentreDistanceAt, ComputeIsCurvatureCell, ComputeCurvaturePointDistanceAt,
-// ComputeDistanceFailureKey, ComputeLargestParticleRadius, ToDistanceItemFailure, the per-item steps of the GPU passes
-// (ApplyCornerPassAt, ApplyCentrePassAt, ApplyCurvatureChoiceAt, ApplyCurvaturePointAt), the steps that read a failure
-// (FindCornerFailureIfKeyMatches, FindCentreFailureIfKeyMatches, FindCurvatureFailureIfKeyMatches) and the steps of the
+// ComputeCellMomentsAt, ComputeSmoothedDistanceAt, ComputeCornerDistanceAt, ComputeCentreDistanceAt,
+// ComputeIsCurvatureCell, ComputeIsNearSurface, ComputeCurvatureValueAt, ComputeDistanceFailureKey,
+// ComputeLargestParticleRadius, ToDistanceItemFailure, the per-item steps of the GPU passes (ApplyCellMomentsPassAt,
+// ApplyCornerPassAt, ApplyCentrePassAt, ApplyCurvatureChoiceAt, ApplyCurvatureValueAt), the steps that read a failure
+// (FindCellMomentsFailureIfKeyMatches, FindCornerFailureIfKeyMatches, FindCentreFailureIfKeyMatches,
+// FindCurvatureFailureIfKeyMatches) and the steps of the
 // check of size levels (ApplyParticleSizeLevelCheckAt, FindParticleSizeLevelFailureIfKeyMatches), and the functions
 // they use, in GPU code. A shared header that includes a CPU-only header fails to compile in the CUDA container. That
 // compile is the proof; the test only takes the function's address, which needs no GPU.
@@ -18,8 +20,8 @@
 namespace fluidity::pressure {
 namespace {
 
-// One thread per item: writes the corner distance, the centre distance, the choice of curvature cell, the first
-// curvature point's distance and the failure key of the item, then runs the steps of the GPU passes.
+// One thread per item: writes the corner distance, the centre distance, the choice of curvature cell, the moments and
+// the smoothed distance of the item's cell and the failure key of the item, then runs the steps of the GPU passes.
 __global__ void WriteDistancesAndKey(
     const DistanceToSurfaceCall* call,
     double* corner_distances,
@@ -35,15 +37,21 @@ __global__ void WriteDistancesAndKey(
   corner_distances[item] = ComputeCornerDistanceAt(*call, item).distance;
   centre_distances[item] = ComputeCentreDistanceAt(*call, item).distance;
   is_curvature_cell[item] = ComputeIsCurvatureCell(*call, item).is_curvature_cell;
-  point_distances[item] = ComputeCurvaturePointDistanceAt(*call, item, 0).distance;
+  point_distances[item] = ComputeCurvatureValueAt(*call, item, 0).distance;
+  point_distances[item] += ComputeCellMomentsAt(*call, item).moments.liquid_volume;
+  point_distances[item] += ComputeSmoothedDistanceAt(*call, {.x = 0.0, .y = 0.0, .z = 0.0}, 1.0).distance;
+  is_curvature_cell[item] =
+      ComputeIsNearSurface(*call, {.value = static_cast<std::uint32_t>(item)}, CellKind::kLiquid).is_curvature_cell;
   failure_keys[item] = ComputeDistanceFailureKey(kPassCurvaturePoints, item, 0);
   // The steps of the GPU passes, which write their own entries and return the key of a failed item.
   failure_keys[item] = ApplyCornerPassAt(*call, item);
   failure_keys[item] = ApplyCentrePassAt(*call, item);
   failure_keys[item] = ApplyCurvatureChoiceAt(*call, item, &destinations[item]);
-  failure_keys[item] = ApplyCurvaturePointAt(*call, destinations, records, item);
+  failure_keys[item] = ApplyCellMomentsPassAt(*call, item);
+  failure_keys[item] = ApplyCurvatureValueAt(*call, destinations, records, item);
   failure_keys[item] = ApplyParticleSizeLevelCheckAt(call->fields, 0, item);
   // The steps that read a failure.
+  failures[item] = FindCellMomentsFailureIfKeyMatches(*call, item, failure_keys[item]);
   failures[item] = FindCornerFailureIfKeyMatches(*call, item, failure_keys[item]);
   failures[item] = FindCentreFailureIfKeyMatches(*call, item, failure_keys[item]);
   failures[item] = FindCurvatureFailureIfKeyMatches(*call, item, failure_keys[item]);

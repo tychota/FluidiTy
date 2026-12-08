@@ -24,7 +24,7 @@
 //   scene  the grid, the particles and the buffers of one case on one processor
 // Owns:    DistanceGridKind, DistanceCase, BuildDistanceCases, BuildDropDistanceCases, DistanceScene,
 //          BuildDistanceScene, BuildDistanceInputs, DistanceFieldsOnCpu, ReadDistanceFields, ReplayCall,
-//          BuildReplayCall
+//          BuildReplayCall, BuildMomentsByScan, ComputeSmoothedDistanceByScan
 // Uses:    CPU-only guard (base/cpu_only.h), RunOn, TestGrid, CellEighthParticles, PressureBuffersHeld
 //          (pressure/testing/pressure_scenes.h), SurfaceDistanceInputs, SurfaceDistances (pressure/liquid_surface.h),
 //          DistanceToSurfaceCall (pressure/distance_to_surface_steps.h), DistancesAtCurvaturePoints
@@ -46,11 +46,14 @@
 #include <expected>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "fluidity/base/run_on.h"
+#include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/particles/particle_fields.h"
@@ -58,6 +61,7 @@
 #include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/smoothed_distance_math.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
@@ -162,6 +166,7 @@ struct ReplayCall {
   std::vector<std::uint8_t> is_read;
   std::vector<double> corner_distance;  // Start at 0.
   std::vector<double> centre_distance;  // Start at 0.
+  std::vector<CellLiquidMoments> cell_liquid_moments;  // One for each cell place of the grid, start at 0.
   std::vector<DistancesAtCurvaturePoints> records;  // One for each cell place of the grid, start at 0.
   DistanceToSurfaceCall call;  // Points into the arrays above and into the scene.
 };
@@ -173,5 +178,27 @@ struct ReplayCall {
 // Requires: the scene is on the CPU.
 // Fails: the failure of BuildFieldsToRead, mapped to a PressureFailure.
 std::expected<std::unique_ptr<ReplayCall>, PressureFailure> BuildReplayCall(const DistanceScene& scene);
+
+// The liquid of the read particles in every cell place of the grid, from the definition: each particle of each read
+// material goes to the cell place grid::FindCellAt gives at its exact position, with the volume (w_p / 2)^3 of its own
+// size level and the moment volume x (position - cell centre). The particles are taken in array order, which is the
+// order of the run of a cell place in the grouping, so each sum is the very double that the moments pass writes.
+// `fields` holds one entry for each material and `is_read` one byte for each material, as DistanceToSurfaceCall; the
+// result holds one entry for each cell place of the tables' blocks.
+std::vector<CellLiquidMoments> BuildMomentsByScan(
+    std::span<const particles::ParticleFields> fields,
+    std::span<const std::uint8_t> is_read,
+    const grid::GridTables& tables
+);
+
+// The smoothed particle distance at `point` (m, world) from the definition: every active cell place of the tables in
+// ascending place, against `moments` as BuildMomentsByScan gives them, with the radius `smoothing_radius` (m). The sums
+// are taken in place order, not in the order of the walk of ComputeSmoothedDistanceAt, so the two agree to rounding.
+double ComputeSmoothedDistanceByScan(
+    std::span<const CellLiquidMoments> moments,
+    const grid::GridTables& tables,
+    Vec3 point,
+    double smoothing_radius
+);
 
 }  // namespace fluidity::pressure

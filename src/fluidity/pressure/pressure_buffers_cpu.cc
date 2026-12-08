@@ -326,6 +326,9 @@ std::expected<void, PressureFailure> BuildArrays(
         arrays.one_material_curvature_point_distances
     );
   });
+  then([&] {
+    return walk.TakeBuffers("pressure: one-material cell liquid moments", arrays.one_material_cell_liquid_moments);
+  });
 
   // Entries 2: the clipped geometry.
   then([&] {
@@ -336,6 +339,9 @@ std::expected<void, PressureFailure> BuildArrays(
   });
   then([&] {
     return walk.TakeBuffer("pressure: distances at curvature points", arrays.curvature_point_distances);
+  });
+  then([&] {
+    return walk.TakeBuffer("pressure: cell liquid moments", arrays.cell_liquid_moments);
   });
   then([&] {
     return walk.TakeBuffer("pressure: curvature cell destinations", arrays.curvature_cell_destinations);

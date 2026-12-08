@@ -497,20 +497,40 @@ if(BUILD_TESTING)
       TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
   )
   add_test(
-    NAME PressureScenesOnePiece.DropFromParticles_InsidePressureIsTwoSigmaOverRadius_KnownOpen
+    NAME PressureScenesGasAndTwoLiquids.TwoLiquidsFromParticles_OneSizeLevel_AtRest_KnownOpen
     COMMAND
-      pressure_scenes_one_piece_functional_test
-      --gtest_filter=PressureScenesOnePiece.DISABLED_DropFromParticles_InsidePressureIsTwoSigmaOverRadius_KnownOpen
+      pressure_scenes_gas_and_two_liquids_functional_test
+      --gtest_filter=PressureScenesGasAndTwoLiquids.DISABLED_TwoLiquidsFromParticles_OneSizeLevel_AtRest_KnownOpen
+      --gtest_also_run_disabled_tests
+  )
+  add_test(
+    NAME PressureScenesGasAndTwoLiquids.TwoLiquidsFromParticles_TwoSizeLevels_AtRest_KnownOpen
+    COMMAND
+      pressure_scenes_gas_and_two_liquids_functional_test
+      --gtest_filter=PressureScenesGasAndTwoLiquids.DISABLED_TwoLiquidsFromParticles_TwoSizeLevels_AtRest_KnownOpen
       --gtest_also_run_disabled_tests
   )
   set_tests_properties(
-    PressureScenesOnePiece.DropFromParticles_InsidePressureIsTwoSigmaOverRadius_KnownOpen
+    PressureScenesGasAndTwoLiquids.TwoLiquidsFromParticles_OneSizeLevel_AtRest_KnownOpen
+    PressureScenesGasAndTwoLiquids.TwoLiquidsFromParticles_TwoSizeLevels_AtRest_KnownOpen
     PROPERTIES
       WILL_FAIL TRUE
       LABELS "cpu;pressure;functional;known_open"
       TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
   )
 endif()
+
+fluidity_add_test(
+  smoothed_distance_functional_test
+  SOURCES
+  smoothed_distance.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
 
 fluidity_add_test(
   validity_marks_across_stages_functional_test

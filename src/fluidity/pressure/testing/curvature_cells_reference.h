@@ -9,8 +9,9 @@
 //                     distance is at least 0 (air), or the grid edge; and every air cell that touches a liquid cell
 //                     (the grid edge gives an air cell nothing to touch). A big cell beside four small ones touches
 //                     all four, and a small cell beside a big one touches it, so the size step is in the rule.
-//   kNearSurface      every cell with |centre distance| < 2 widths of that cell, liquid or air, as for the one material
-//                     whose surface_tension_max is above 0.
+//   kNearSurface      every cell within two touching steps of a cell of the other sign of the centre distance, liquid
+//                     or air, as for the one material whose surface_tension_max is above 0. The grid edge is no
+//                     surface here.
 //   The reference looks at every unit across every side of every box, so it needs no neighbour table, face piece or
 //   cell lookup of the grid. Two wrong rules are kept to name a mistake: FindCurvatureCellsSameSizeLevelOnly sees only
 //   neighbours of the cell's own width, and FindCurvatureCellsBySixCoordinateNeighbours sees one cell across each
@@ -51,7 +52,7 @@ namespace fluidity::pressure {
 // Which cells a rule picks.
 enum class CurvatureCellRule : std::uint8_t {
   kLiquidBesideAir,  // Liquid cells that touch air or the grid edge, and air cells that touch liquid (every liquid).
-  kNearSurface,  // Cells with |centre distance| < 2 widths, on both sides of the zero (one material with tension).
+  kNearSurface,  // Cells within two touching steps of a cell of the other sign (one material with tension).
 };
 
 // Finds the curvature cells of `rule`, from the geometry of the boxes of `active_cells` alone.
@@ -62,8 +63,8 @@ enum class CurvatureCellRule : std::uint8_t {
 //   the units of all boxes made here. For a cell with centre distance below 0 (liquid), no unit there is the grid edge,
 //   a cell with centre distance at or above 0 is air, and either gives the cell points. For a cell with centre distance
 //   at or above 0 (air), a cell with centre distance below 0 gives it points and the grid edge gives it none. For
-//   kNearSurface, |centre distance| < 2 h_l
-//   decides alone, with a strict inequality.
+//   kNearSurface, the same table gives, for each cell, the cells across any part of its sides; a cell is at step 1
+//   when one of them has the other sign, and the rule takes the cells at step 1 and those touching a cell at step 1.
 // Order: ascending CellId::value.
 // Units: m, world, for the position and the distance.
 // Example: a cell of 2 m beside four cells of 1 m, three of them liquid and one air, is a curvature cell when it is

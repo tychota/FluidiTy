@@ -203,40 +203,66 @@ FLUIDITY_CPU_AND_GPU inline PressureError ComputeBoundaryCurvature(
   return PressureError::kNone;
 }
 
-// The curvature of the boundary at one cell of a piece, read from that cell's records in the two fields at the cell's
-// own width (ComputeBoundaryCurvature of them). Returns kBadInput when the cell's block is outside the range (its
-// records are not in the fields), kInternalFault when the block is in the range and a field has no record for the cell,
-// else the result of ComputeBoundaryCurvature. surface_curvature is written on kNone only.
-FLUIDITY_CPU_AND_GPU inline PressureError ComputeCellBoundaryCurvature(
-    const MaterialBoundaryCall& call,
-    grid::CellPlaceIndex cell,
-    double boundary_distance_at_cell,
-    LowCellSide low_cell_side,
-    double* surface_curvature
-) noexcept {
+// The records of one cell in the two fields, and whether they could be found.
+struct CellBoundaryRecords {
+  const DistancesAtCurvaturePoints* low_material = nullptr;  // Meaningful when error is kNone.
+  const DistancesAtCurvaturePoints* high_material = nullptr;  // Meaningful when error is kNone.
+  // kNone; kBadInput (the cell's block is outside the range, so its records are not in the fields); kInternalFault (the
+  // block is in the range and a field has no record for the cell).
+  PressureError error = PressureError::kNone;
+};
+
+// Finds the records of the cell `cell` in the low material's field and in the high material's field.
+FLUIDITY_CPU_AND_GPU inline CellBoundaryRecords
+FindBoundaryRecordsOfCell(const MaterialBoundaryCall& call, grid::CellPlaceIndex cell) noexcept {
+  CellBoundaryRecords found;
   const grid::CellBlockIndex block = grid::ToCellBlockIndex(cell);
   const bool is_cell_in_range =
       block.value >= call.blocks.first_block && block.value - call.blocks.first_block < call.blocks.block_count;
   if (!is_cell_in_range) {
-    return PressureError::kBadInput;
+    found.error = PressureError::kBadInput;
+    return found;
   }
-  const DistancesAtCurvaturePoints* low_material_points_of_cell =
-      FindRecordOfCell(call.low_material_points, cell.value);
-  const DistancesAtCurvaturePoints* high_material_points_of_cell =
-      FindRecordOfCell(call.high_material_points, cell.value);
-  if (low_material_points_of_cell == nullptr || high_material_points_of_cell == nullptr) {
+  found.low_material = FindRecordOfCell(call.low_material_points, cell.value);
+  found.high_material = FindRecordOfCell(call.high_material_points, cell.value);
+  if (found.low_material == nullptr || found.high_material == nullptr) {
+    found.error = PressureError::kInternalFault;
+  }
+  return found;
+}
+
+// The boundary distance at the centre of the cell whose records are `records`, in m: ComputeBoundaryDistance of the two
+// fields' smoothed centre distances. Requires: records.error is kNone.
+FLUIDITY_CPU_AND_GPU constexpr double ComputeSmoothedBoundaryDistanceAtCentre(
+    const CellBoundaryRecords& records
+) noexcept {
+  return ComputeBoundaryDistance(records.low_material->centre_distance, records.high_material->centre_distance);
+}
+
+// The curvature of the boundary at one cell of a piece, read from that cell's records in the two fields at the cell's
+// own width (ComputeBoundaryCurvature of them), with the smoothed boundary distance at the centre as the centre of the
+// second differences, so they difference one field. Returns kInternalFault for a cell block the grid does not have,
+// else the result of ComputeBoundaryCurvature. surface_curvature is written on kNone only. Requires: records.error is
+// kNone, the records of `cell`.
+FLUIDITY_CPU_AND_GPU inline PressureError ComputeCellBoundaryCurvature(
+    const MaterialBoundaryCall& call,
+    grid::CellPlaceIndex cell,
+    const CellBoundaryRecords& records,
+    LowCellSide low_cell_side,
+    double* surface_curvature
+) noexcept {
+  const grid::CellBlockIndex block = grid::ToCellBlockIndex(cell);
+  if (block.value >= call.tables.block_count) {
     return PressureError::kInternalFault;
   }
   double boundary_distance_around[kCurvaturePointCount];
   for (int point = 0; point < kCurvaturePointCount; ++point) {
-    boundary_distance_around[point] = ComputeBoundaryDistance(
-        low_material_points_of_cell->distance[point],
-        high_material_points_of_cell->distance[point]
-    );
+    boundary_distance_around[point] =
+        ComputeBoundaryDistance(records.low_material->distance[point], records.high_material->distance[point]);
   }
   const double cell_width = grid::ComputeCellWidth(call.tables.frame, grid::ToSizeLevel(call.tables, block));
   return ComputeBoundaryCurvature(
-      boundary_distance_at_cell,
+      ComputeSmoothedBoundaryDistanceAtCentre(records),
       boundary_distance_around,
       cell_width,
       low_cell_side,
@@ -309,27 +335,47 @@ ComputeCrossedPieceAt(const MaterialBoundaryCall& call, std::uint32_t face_place
   if (!(call.surface_tension > 0.0)) {
     return result;
   }
+  // The records of the two cells, the low cell's first.
+  const CellBoundaryRecords low_cell_records = FindBoundaryRecordsOfCell(call, low_cell);
+  if (low_cell_records.error != PressureError::kNone) {
+    result.error = low_cell_records.error;
+    return result;
+  }
+  const CellBoundaryRecords high_cell_records = FindBoundaryRecordsOfCell(call, high_cell);
+  if (high_cell_records.error != PressureError::kNone) {
+    result.error = high_cell_records.error;
+    return result;
+  }
+  // The shares come from the smoothed boundary distances at the two centres when both stay on the sides of the present
+  // ones (a smoothed value across 0 would put the crossing outside the line between the centres), else from the present
+  // ones; the second differences of each cell below always have their own smoothed centre.
+  const double smoothed_distance_at_low_cell = ComputeSmoothedBoundaryDistanceAtCentre(low_cell_records);
+  const double smoothed_distance_at_high_cell = ComputeSmoothedBoundaryDistanceAtCentre(high_cell_records);
+  const bool are_smoothed_finite =
+      math::IsFinite(smoothed_distance_at_low_cell) && math::IsFinite(smoothed_distance_at_high_cell);
+  const bool is_smoothed_crossing_kept = are_smoothed_finite
+      && ComputeIsPieceCrossed(smoothed_distance_at_low_cell, smoothed_distance_at_high_cell)
+      && ComputeIsOnLowMaterialSide(smoothed_distance_at_low_cell)
+          == ComputeIsOnLowMaterialSide(boundary_distance_at_low_cell);
+  const double share_distance_at_low_cell =
+      is_smoothed_crossing_kept ? smoothed_distance_at_low_cell : boundary_distance_at_low_cell;
+  const double share_distance_at_high_cell =
+      is_smoothed_crossing_kept ? smoothed_distance_at_high_cell : boundary_distance_at_high_cell;
+  result.boundary.low_share = ComputeLowShare(share_distance_at_low_cell, share_distance_at_high_cell);
   // The curvature at the crossing point: the low cell's and the high cell's, each at its own width, weighted by the
   // unraised share. The sign is the low cell's liquid's for both.
   const LowCellSide low_cell_side = ToLowCellSide(boundary_distance_at_low_cell);
   double low_cell_curvature = 0;
-  result.error =
-      ComputeCellBoundaryCurvature(call, low_cell, boundary_distance_at_low_cell, low_cell_side, &low_cell_curvature);
+  result.error = ComputeCellBoundaryCurvature(call, low_cell, low_cell_records, low_cell_side, &low_cell_curvature);
   if (result.error != PressureError::kNone) {
     return result;
   }
   double high_cell_curvature = 0;
-  result.error = ComputeCellBoundaryCurvature(
-      call,
-      high_cell,
-      boundary_distance_at_high_cell,
-      low_cell_side,
-      &high_cell_curvature
-  );
+  result.error = ComputeCellBoundaryCurvature(call, high_cell, high_cell_records, low_cell_side, &high_cell_curvature);
   if (result.error != PressureError::kNone) {
     return result;
   }
-  const double unraised_share = ComputeUnraisedLowShare(boundary_distance_at_low_cell, boundary_distance_at_high_cell);
+  const double unraised_share = ComputeUnraisedLowShare(share_distance_at_low_cell, share_distance_at_high_cell);
   result.boundary.surface_curvature =
       ((1.0 - unraised_share) * low_cell_curvature) + (unraised_share * high_cell_curvature);
   return result;

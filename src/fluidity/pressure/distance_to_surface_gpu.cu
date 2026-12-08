@@ -3,12 +3,12 @@
 //
 // Thin grid-stride loops over the per-item functions of pressure/distance_to_surface_steps.h, which a CPU test runs
 // over every thread of a launch in launch order and in reverse. Each thread reads and writes only the entries its item
-// names: a corner place, a cell place or a curvature point. The one operation between threads is the integer atomic
-// minimum of the failure key in the status record, so the values do not depend on the order of the threads. No
-// floating-point value is summed between threads. After the first failure, one more launch lets the thread that holds
-// the smallest key write its failure to the state, which the CPU reads. A launch never reads what it writes: pass 2 and
-// the choice read distances that earlier launches wrote, and the default stream runs the launches in order. Launches,
-// the wait and statuses go through base/gpu_launch.cuh.
+// names: a cell place of the moments pass, a corner place, a cell place or a value of a curvature record. The one
+// operation between threads is the integer atomic minimum of the failure key in the status record, so the values do not
+// depend on the order of the threads. No floating-point value is summed between threads. After the first failure, one
+// more launch lets the thread that holds the smallest key write its failure to the state, which the CPU reads. A launch
+// never reads what it writes: pass 2 and the choice read distances that earlier launches wrote, and the default stream
+// runs the launches in order. Launches, the wait and statuses go through base/gpu_launch.cuh.
 //
 // Rounding: the distance is the CPU's code compiled for the GPU with --fmad=false (no fused multiply-add), as the CPU
 // builds forbid contraction. It uses only exact differences, products, sums, square roots and minima, so the values are
@@ -77,6 +77,19 @@ __global__ void WriteBadSizeLevelFailure(
   }
 }
 
+// The moments pass: one thread for each cell place of the grid writes the place's cell liquid moments and offers a
+// failure's key. The thread scans its block's particles in particle order, so the sums are the CPU's.
+__global__ void
+ApplyCellMomentsPass(const DistanceToSurfaceCall call, std::uint64_t item_count, DistanceGpuState* state) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t cell_place = stride.first_item; cell_place < item_count; cell_place += stride.item_step) {
+    const std::uint64_t failure_key = ApplyCellMomentsPassAt(call, cell_place);
+    if (failure_key != kNoFailureKey) {
+      atomicMin(ToAtomicUint64(&state->status.failure_key), failure_key);
+    }
+  }
+}
+
 // Pass 1: one thread for each corner place of the grid writes the distance and offers a failure's key.
 __global__ void ApplyCornerPass(const DistanceToSurfaceCall call, std::uint64_t item_count, DistanceGpuState* state) {
   const GridStride stride = ComputeGridStride();
@@ -123,9 +136,9 @@ __global__ void ApplyCurvatureChoicePass(
   }
 }
 
-// The points of pass 3: one thread for each curvature point of each curvature cell writes the distance and offers a
-// failure's key. Item i is point i % 18 of record i / 18.
-__global__ void ApplyCurvaturePointPass(
+// The values of pass 3: one thread for each value (the centre, then the 18 curvature points) of each curvature cell
+// writes the smoothed distance and offers a failure's key. Item i is value i % 19 of record i / 19.
+__global__ void ApplyCurvatureValuePass(
     const DistanceToSurfaceCall call,
     const std::uint32_t* cell_in_range_of_record,
     std::uint64_t item_count,
@@ -134,9 +147,25 @@ __global__ void ApplyCurvaturePointPass(
 ) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < item_count; item += stride.item_step) {
-    const std::uint64_t failure_key = ApplyCurvaturePointAt(call, cell_in_range_of_record, records, item);
+    const std::uint64_t failure_key = ApplyCurvatureValueAt(call, cell_in_range_of_record, records, item);
     if (failure_key != kNoFailureKey) {
       atomicMin(ToAtomicUint64(&state->status.failure_key), failure_key);
+    }
+  }
+}
+
+// The failure of the cell place of the moments pass whose key is `failure_key`: its thread writes it to state->failure.
+__global__ void WriteCellMomentsFailure(
+    const DistanceToSurfaceCall call,
+    std::uint64_t item_count,
+    std::uint64_t failure_key,
+    DistanceGpuState* state
+) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t cell_place = stride.first_item; cell_place < item_count; cell_place += stride.item_step) {
+    const PressureFailure failure = FindCellMomentsFailureIfKeyMatches(call, cell_place, failure_key);
+    if (failure.error != PressureError::kNone) {
+      state->failure = failure;
     }
   }
 }
@@ -175,7 +204,7 @@ __global__ void WriteCentreFailure(
   }
 }
 
-// The same for the cell place of pass 3, whose thread checks the choice and the 18 points of its cell.
+// The same for the cell place of pass 3, whose thread checks the choice and the 19 values of its cell.
 __global__ void WriteCurvatureFailure(
     const DistanceToSurfaceCall call,
     std::uint64_t first_place,
@@ -205,6 +234,11 @@ std::uint64_t ComputeFirstCellPlace(const DistanceToSurfaceCall& call) {
 // The number of cell places of the range: 64 for each block.
 std::uint64_t ComputeCellItemCount(const DistanceToSurfaceCall& call) {
   return std::uint64_t{call.blocks.block_count} * static_cast<std::uint64_t>(grid::kCellPlacesPerBlock);
+}
+
+// The cell places of the grid: 64 for each block, which the moments pass fills.
+std::uint64_t ComputeMomentsItemCount(const DistanceToSurfaceCall& call) {
+  return std::uint64_t{call.tables.block_count} * static_cast<std::uint64_t>(grid::kCellPlacesPerBlock);
 }
 
 }  // namespace
@@ -265,6 +299,20 @@ RunOnCallStatus WriteBadParticleSizeLevelFailureOnGpu(
   return RunOnCallStatus::kDone;
 }
 
+RunOnCallStatus ApplyCellMomentsPassOnGpu(const DistanceToSurfaceCall& call, DistanceGpuState* state) {
+  const std::uint64_t place_count = ComputeMomentsItemCount(call);
+  if (place_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      ApplyCellMomentsPass,
+      ComputeLaunchSize(place_count),
+      call,
+      place_count,
+      state
+  );
+}
+
 RunOnCallStatus ApplyCornerAndCentrePassesOnGpu(const DistanceToSurfaceCall& call, DistanceGpuState* state) {
   const std::uint64_t corner_count = ComputeCornerItemCount(call);
   if (corner_count != 0) {
@@ -323,12 +371,12 @@ RunOnCallStatus ComputeCurvaturePointsOnGpu(
     DistancesAtCurvaturePoints* records,
     DistanceGpuState* state
 ) {
-  const std::uint64_t item_count = record_count * static_cast<std::uint64_t>(kCurvaturePointCount);
+  const std::uint64_t item_count = record_count * static_cast<std::uint64_t>(kCurvatureValueCount);
   if (item_count == 0) {
     return RunOnCallStatus::kDone;
   }
   return ApplyGpuFunctionAndWaitOnFailure(
-      ApplyCurvaturePointPass,
+      ApplyCurvatureValuePass,
       ComputeLaunchSize(item_count),
       call,
       cell_in_range_of_record,
@@ -341,6 +389,20 @@ RunOnCallStatus ComputeCurvaturePointsOnGpu(
 RunOnCallStatus
 WriteDistanceFailureOnGpu(const DistanceToSurfaceCall& call, std::uint64_t failure_key, DistanceGpuState* state) {
   const std::uint64_t pass = failure_key >> 56U;
+  if (pass == kPassCellMoments) {
+    const std::uint64_t place_count = ComputeMomentsItemCount(call);
+    if (place_count == 0) {
+      return RunOnCallStatus::kDone;
+    }
+    return ApplyGpuFunctionAndWaitOnFailure(
+        WriteCellMomentsFailure,
+        ComputeLaunchSize(place_count),
+        call,
+        place_count,
+        failure_key,
+        state
+    );
+  }
   if (pass == kPassCorners) {
     const std::uint64_t corner_count = ComputeCornerItemCount(call);
     if (corner_count == 0) {
@@ -382,14 +444,16 @@ WriteDistanceFailureOnGpu(const DistanceToSurfaceCall& call, std::uint64_t failu
 }
 
 RunOnCallStatus ReadDistanceToSurfaceStackOnGpu(std::uint64_t* largest_bytes) {
-  const std::array<cudaError_t, 10> errors = {
+  const std::array<cudaError_t, 12> errors = {
       ApplyLargerStack(ResetGpuState, largest_bytes),
       ApplyLargerStack(OfferBadSizeLevels, largest_bytes),
       ApplyLargerStack(WriteBadSizeLevelFailure, largest_bytes),
+      ApplyLargerStack(ApplyCellMomentsPass, largest_bytes),
       ApplyLargerStack(ApplyCornerPass, largest_bytes),
       ApplyLargerStack(ApplyCentrePass, largest_bytes),
       ApplyLargerStack(ApplyCurvatureChoicePass, largest_bytes),
-      ApplyLargerStack(ApplyCurvaturePointPass, largest_bytes),
+      ApplyLargerStack(ApplyCurvatureValuePass, largest_bytes),
+      ApplyLargerStack(WriteCellMomentsFailure, largest_bytes),
       ApplyLargerStack(WriteCornerFailure, largest_bytes),
       ApplyLargerStack(WriteCentreFailure, largest_bytes),
       ApplyLargerStack(WriteCurvatureFailure, largest_bytes),

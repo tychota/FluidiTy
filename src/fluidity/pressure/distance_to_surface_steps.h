@@ -1,60 +1,68 @@
 // The per-item steps of the distance to the liquid surface: the same functions run in the CPU loops and in the GPU
 // threads.
 //
-// Purpose: give each item of ComputeDistanceToSurface (a corner place, a cell place, a curvature point) one function,
-//   so the CPU half, a CPU test of every thread order and the GPU half write the same distances to the bit and find
-//   the same first failure.
+// Purpose: give each item of ComputeDistanceToSurface (a cell place of the moments pass, a corner place, a cell place,
+// a
+//   value of a curvature record) one function, so the CPU half, a CPU test of every thread order and the GPU half write
+//   the same distances to the bit and find the same first failure.
 //
-// Idea: the distance to the surface at a point is the smallest of |point - particle position| - radius over the
-//   particles of the read materials, capped at +2 widths of the size level of the block that stores the point (+3
-//   widths at a curvature point, kCurvaturePointCapInWidths). A particle is a ball whose radius is
+// Idea: two kinds of distance. The corner and centre distances (passes 1 and 2) are the plain distance to the
+// particles:
+//   the smallest of |point - particle position| - radius over the particles of the read materials, capped at +2 widths
+//   of the size level of the block that stores the point. A particle is a ball whose radius is
 //   particle_radius_in_cell_widths times the width of the particle's own size level, one product: particles are sized
 //   to their cell (eight per cell), so a radius in metres would leave the corners of big cells uncovered. A point
 //   whose plain distance reads air just barely (below one radius) but whose six neighbours one width away along the
 //   axes all read liquid is a hole between jittered balls and takes the largest of those six distances
-//   (ComputeClosedDistanceAtPoint); every corner, centre and curvature point goes through that rule. Only the
-//   particles that can lower the distance are read. They are found by walking the tree of cell blocks from the blocks
-//   of size level 0 that the ball of reach cap + largest particle radius touches, into the smaller blocks of each
-//   block read, and skipping a block whose box is farther than the distance found so far plus the largest particle
-//   radius. The 27 blocks of the point's own size level with the bigger block and the smaller blocks are not enough:
-//   a particle of a bigger cell has a ball as wide as its cell and can sit in a block of the same size level as the
-//   point's bigger block, beside it (a point in a block of size level 1 inside the first block of size level 0 and a
-//   particle in the second block of size level 0: see ParticleBeyondTheDesignNeighbourhood_IsStillFound). The minimum
-//   is exact in any order and a skipped block holds no particle that could lower it, so the result is the minimum
-//   over all the particles, to rounding. Three passes follow each other: pass 1 gives every corner place, pass 2
-//   every cell place of the range, pass 3 the 18 curvature points of each curvature cell. A failing item is reported
-//   with its failure key (pass, place, detail), so the first failure is the same on every processor. A corner value
-//   is written at every lattice place of every block and is computed from the block that stores the point, so all the
-//   places of one point hold one value. Example: a particle of size level 0 in a grid with 0.05 m cells, radius 0.25
-//   widths: its radius is 0.0125 m, and a point 0.1 m from its centre has the distance 0.0875 m.
+//   (ComputeClosedDistanceAtPoint); every corner and centre goes through that rule. Only the particles that can lower
+//   the distance are read. They are found by walking the tree of cell blocks from the blocks of size level 0 that the
+//   ball of reach cap + largest particle radius touches, into the smaller blocks of each block read, and skipping a
+//   block whose box is farther than the distance found so far plus the largest particle radius. The 27 blocks of the
+//   point's own size level with the bigger block and the smaller blocks are not enough: a particle of a bigger cell has
+//   a ball as wide as its cell and can sit in a block of the same size level as the point's bigger block, beside it (a
+//   point in a block of size level 1 inside the first block of size level 0 and a particle in the second block of size
+//   level 0: see ParticleBeyondTheDesignNeighbourhood_IsStillFound). The minimum is exact in any order and a skipped
+//   block holds no particle that could lower it, so the result is the minimum over all the particles, to rounding.
+//   The curvature records hold the smoothed particle distance instead (pressure/smoothed_distance_math.h): the moments
+//   pass first sums, for each cell place, the rest volume and the first moment of the liquid of the particles in it
+//   (CellLiquidMoments); each value of a record, the cell's centre and its 18 curvature points, then sums those moments
+//   over the cells within 4 widths of the cell (kSmoothingRadiusInWidths) in the order of the same block walk, and
+//   turns the weighted centroid of that liquid into a distance. Five passes follow each other: the moments of every
+//   cell place of the grid, pass 1 every corner place, pass 2 every cell place of the range, and pass 3 the centre and
+//   the 18 curvature points of each curvature cell. A failing item is reported with its failure key (pass, place,
+//   detail), so the first failure is the same on every processor. A corner value is written at every lattice place of
+//   every block and is computed from the block that stores the point, so all the places of one point hold one value.
+//   Example: a particle of size level 0 in a grid with 0.05 m cells, radius 0.25 widths: its radius is 0.0125 m, and a
+//   point 0.1 m from its centre has the plain distance 0.0875 m.
 //
 // Words:
 //   read material   a material whose particles are read: a liquid, never a gas marker or a blocking material
-//   curvature cell  a cell that gets the distances at its curvature points: a liquid cell that touches air or the grid
-//                   edge, an air cell that touches liquid, or, for one material with surface tension, a cell with
-//                   |centre distance| < 2 cell widths
-//   distance cap    +2 widths of the size level of the block that stores the value; +3 widths at a curvature point
-// Owns:    kPassCorners, kPassCentres, kPassCurvaturePoints, kPassParticleSizeLevels, CurvatureRule, CellKind,
-//          DistanceToSurfaceCall, DistanceResult, CurvatureCellResult, ComputeDistanceCap,
-//          kCurvaturePointCapInWidths, ComputeCurvaturePointDistanceCap, RootBlockSpan,
-//          ComputeRootBlockSpan, ComputeDistanceAtPoint, ComputeClosedDistanceAtPoint,
-//          ComputeCornerDistanceAt, FindStoringBlock,
-//          ComputeCentreDistanceAt, ComputeIsCurvatureCell, ComputeCurvaturePointDistanceAt, ComputeDistanceFailureKey,
-//          ComputeLargestParticleRadius, ToDistanceItemFailure, kCurvatureCellDestination, kOtherCellDestination,
-//          kCurvatureDestinationCount, ApplyCornerPassAt, ApplyCentrePassAt, ApplyCurvatureChoiceAt,
-//          ApplyCurvaturePointAt, FindCornerFailureIfKeyMatches, FindCentreFailureIfKeyMatches,
-//          FindCurvatureFailureIfKeyMatches, ComputeParticleSizeLevelKey, ApplyParticleSizeLevelCheckAt,
-//          FindParticleSizeLevelFailureIfKeyMatches
+//   curvature cell  a cell that gets a record of the distances at its centre and its curvature points: a liquid cell
+//                   that touches air or the grid edge, an air cell that touches liquid, or, for one material with
+//                   surface tension, a cell within two touching steps of a cell of the other sign
+//   distance cap    +2 widths of the size level of the block that stores the value, for corners and centres
+// Owns:    kPassCorners, kPassCentres, kPassCurvaturePoints, kPassParticleSizeLevels, kPassCellMoments, CurvatureRule,
+//          CellKind, DistanceToSurfaceCall, DistanceResult, CurvatureCellResult, ComputeDistanceCap, RootBlockSpan,
+//          ComputeRootBlockSpan, ApplyToRootBlocksInReach, ComputeDistanceAtPoint, ComputeClosedDistanceAtPoint,
+//          ComputeCornerDistanceAt, FindStoringBlock, ComputeCentreDistanceAt, CellMomentsResult, ComputeCellMomentsAt,
+//          SmoothingSums, ApplyBlockMoments, ApplyBlockTreeMoments, ComputeSmoothedDistanceAt,
+//          ReadCentreDistanceOfCell, ComputeIsCurvatureCell, ComputeIsNearSurface, ComputeCurvatureValueAt,
+//          ComputeDistanceFailureKey, ComputeLargestParticleRadius, ToDistanceItemFailure, kCurvatureCellDestination,
+//          kOtherCellDestination, kCurvatureDestinationCount, ApplyCellMomentsPassAt, ApplyCornerPassAt,
+//          ApplyCentrePassAt, ApplyCurvatureChoiceAt, ApplyCurvatureValueAt, FindCellMomentsFailureIfKeyMatches,
+//          FindCornerFailureIfKeyMatches, FindCentreFailureIfKeyMatches, FindCurvatureFailureIfKeyMatches,
+//          ComputeParticleSizeLevelKey, ApplyParticleSizeLevelCheckAt, FindParticleSizeLevelFailureIfKeyMatches
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::Min, math::IsFinite (base/scalar_math.h), Vec3,
 //          math::Length (base/vec3.h), GridTables, ComputeCellWidth, ToSizeLevel, ComputeCellCenter,
 //          ComputeIsActiveCellPlace, ComputeLocalPlaceCoord, FindCellLow, FindCellHigh, FindCellBlock
 //          (grid/grid_tables.h), ComputeCornerPosition, FindCornerPlaceInSizeLevel, LatticePoint
 //          (grid/cell_corners.h), FindFacePieces (grid/touching_cells.h), the id types, ComputePackedId, kIdCellMark,
 //          kMaxCoord (grid/grid_ids.h), ParticleFields, ToSizeLevel (particles/particle_fields.h),
-//          ToCurvaturePointOffset, kCurvaturePointCount (pressure/surface_tension.h), PressureError
-//          (pressure/pressure_error.h), PressureFailure, DistancesAtCurvaturePoints (pressure/surface_tension.h),
-//          ToPressureFailureKey, kFailureKeyPassLimit, kNoFailureKey, kInternalFaultFailureKey
-//          (pressure/pressure_status_record.h)
+//          ToCurvaturePointOffset, kCurvaturePointCount, kCurvatureValueCount (pressure/surface_tension.h),
+//          CellLiquidMoments, kSmoothingRadiusInWidths, ComputeSmoothingWeight, ComputeSmoothedDistanceFromSums
+//          (pressure/smoothed_distance_math.h), PressureError (pressure/pressure_error.h), PressureFailure,
+//          DistancesAtCurvaturePoints (pressure/surface_tension.h), ToPressureFailureKey, kFailureKeyPassLimit,
+//          kNoFailureKey, kInternalFaultFailureKey (pressure/pressure_status_record.h)
 // Used by: the CPU half of ComputeDistanceToSurface (pressure/distance_to_surface_cpu.cc), its GPU half
 //          (pressure/distance_to_surface_gpu.cu) and the tests of the steps
 // Read:    docs/method-paper/fluidity-method.typ <sec-liquid-surface>
@@ -74,6 +82,7 @@
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_status_record.h"
+#include "fluidity/pressure/smoothed_distance_math.h"
 #include "fluidity/pressure/surface_tension.h"
 
 namespace fluidity::pressure {
@@ -90,13 +99,17 @@ static_assert(kPassCurvaturePoints < kFailureKeyPassLimit, "a pass number must f
 // one call apart.
 inline constexpr std::uint32_t kPassParticleSizeLevels = 4;
 static_assert(kPassParticleSizeLevels < kFailureKeyPassLimit, "a pass number must fit the failure key");
+// The cell liquid moments, which both halves run after that check and before pass 1. On the GPU it is a launch of its
+// own with a record of its own, so its key is never compared with the keys of the passes either.
+inline constexpr std::uint32_t kPassCellMoments = 5;
+static_assert(kPassCellMoments < kFailureKeyPassLimit, "a pass number must fit the failure key");
 
 // Which cells get the distances at their curvature points.
 enum class CurvatureRule : std::uint8_t {
   kNone,  // No cell: no ingredient has surface tension.
   kLiquidBesideAir,  // Every liquid cell (centre distance below 0) that touches air (centre distance at or above 0) or
                      // the grid edge, and every air cell that touches liquid, across any part of a side.
-  kNearSurface,  // Every cell with |centre distance| < 2 widths of its own, liquid or air.
+  kNearSurface,  // Every cell within two touching steps of a cell of the other sign: see ComputeIsNearSurface.
 };
 
 // Everything the per-item functions read and write, valid on the processor the functions run on.
@@ -118,6 +131,9 @@ struct DistanceToSurfaceCall {
   CurvatureRule curvature_rule = CurvatureRule::kNone;
   double* corner_distance = nullptr;  // m, by corner place index of the whole grid. Written by pass 1, read for none.
   double* centre_distance = nullptr;  // m, by cell place index of the whole grid. Written by pass 2, read by pass 3.
+  // By cell place index of the whole grid. Written by the moments pass (kPassCellMoments), read by the curvature
+  // values. Null when the call has no curvature cells (CurvatureRule::kNone), which neither writes nor reads it.
+  CellLiquidMoments* cell_liquid_moments = nullptr;
 };
 
 // A distance, and whether it can be kept.
@@ -139,30 +155,6 @@ struct CurvatureCellResult {
 // Requires: block < tables.block_count.
 FLUIDITY_CPU_AND_GPU inline double ComputeDistanceCap(const grid::GridTables& tables, std::uint32_t block) noexcept {
   return 2.0 * grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::CellBlockIndex{block}));
-}
-
-// The distance cap of the curvature points of a cell, in widths of the cell's own size level. A point lies up to
-// sqrt(2) widths from the cell centre. The touching liquid centre L has a negative distance and the distance changes at
-// most 1 per metre, so a point p has distance below |p - L|. On a grid of one size level that is at most
-// |(2, 1, 0)| = 2.24 widths. Across a size step an air cell beside a larger liquid cell has its centre up to
-// |(1.5, 0.5, 0.5)| = 1.66 widths of its own out, and its farthest point lies less than sqrt(8.75) = 2.96 widths out,
-// 0.04 widths short of the cap. The cap of the other points (2 widths) would cut such a point, and the cut enters the
-// second differences of the curvature (a sphere of 16 widths radius then has 2.1 % error at the crossing instead of
-// 0.1 %).
-//
-// Cost: the walk of ComputeDistanceAtPoint starts at the cap and looks at the blocks within cap + the largest particle
-// radius of the point, so a point far from every particle reads more blocks: on a grid of one size level with
-// particles of radius 0.5 widths, 2 widths read 9.5 root blocks on average and 3 widths 16.3 (1.7 times). A point near
-// a particle lowers the distance at the first block read and prunes the rest, and only the 18 points of each curvature
-// cell are affected. No array depends on the cap, so the memory estimate does not change.
-inline constexpr double kCurvaturePointCapInWidths = 3.0;
-
-// Computes the distance cap of the curvature points of a cell in block `block`: kCurvaturePointCapInWidths widths of
-// the block's size level, in m. Requires: block < tables.block_count.
-FLUIDITY_CPU_AND_GPU inline double
-ComputeCurvaturePointDistanceCap(const grid::GridTables& tables, std::uint32_t block) noexcept {
-  return kCurvaturePointCapInWidths
-      * grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::CellBlockIndex{block}));
 }
 
 // Reads the particles of one block into `*distance`: lowers it to the smallest |point - position| - radius found.
@@ -288,31 +280,15 @@ ComputeRootBlockSpan(double origin, double block_width, double coordinate, doubl
   };
 }
 
-// Computes the distance to the liquid surface at `point` (m, world), not above `cap` (m).
-//
-// Method: the distance starts at `cap`. Each block of size level 0 that the ball of reach cap +
-//   call.largest_particle_radius around the point touches is found by its block coordinate (its id is packed from
-//   the block coordinate, so the block at -2^16 is found too) and walked with ApplyBlockTree. Each particle lowers
-//   the distance to |point - position| - radius, radius being call.particle_radius_in_cell_widths times the width of
-//   the particle's own size level. Differences of exact doubles, a product, a sum of squares and a square root: the
-//   same bits on the CPU and the GPU, unless a value is NaN.
-// Units: m.
-// Example: one particle of size level 0 at the origin, 0.05 m cells, radius 0.25 widths, point {0.1, 0, 0}, cap 0.1:
-//   0.0875 m. With no particle read, the cap. The value is the plain minimum over the particles; the items of the
-//   three passes call ComputeClosedDistanceAtPoint, which can replace it for a hole. A reach that is not finite is
-//   kNotFinite; a reach that touches more block positions than the grid has blocks walks the grid's blocks of
-//   size level 0 instead of counting positions.
-// Requires: the fields of every read material cover every block with a valid grouping, with no particle moved since
-//   (grid grouped with max_move_since_grouped 0), so every particle lies in the box of its block; a looser grouping
-//   must widen the skip test of ApplyBlockTree by the move, or a particle outside its block's box could be skipped.
-//   call.largest_particle_radius is not below any read particle's radius; cap is finite.
-FLUIDITY_CPU_AND_GPU inline DistanceResult
-ComputeDistanceAtPoint(const DistanceToSurfaceCall& call, Vec3 point, double cap) noexcept {
-  double distance = cap;
-  const double reach = cap + call.largest_particle_radius;
-  if (!math::IsFinite(reach)) {
-    return {.error = PressureError::kNotFinite};
-  }
+// Calls apply_root(root_block) for every block of size level 0 that the ball of `reach` (m) around `point` touches, in
+// the order z, then y, then x of the block coordinate, and stops at the first error it returns. A root is found by its
+// block coordinate (its id is packed from the block coordinate, so the block at -2^16 is found too); a position with no
+// block is left out. A reach that touches more block positions than the grid has blocks walks the grid's blocks of size
+// level 0 in ascending index instead of counting positions. `apply_root` takes the index of the block and returns a
+// PressureError. Requires: reach is finite. For this header's own functions.
+template <typename ApplyRoot>
+FLUIDITY_CPU_AND_GPU inline PressureError
+ApplyToRootBlocksInReach(const DistanceToSurfaceCall& call, Vec3 point, double reach, ApplyRoot apply_root) noexcept {
   const double root_width = 4.0 * call.tables.frame.biggest_cell_width;
   const grid::GridFrame& frame = call.tables.frame;
   const RootBlockSpan span_x = ComputeRootBlockSpan(frame.origin.x, root_width, point.x, reach);
@@ -328,12 +304,12 @@ ComputeDistanceAtPoint(const DistanceToSurfaceCall& call, Vec3 point, double cap
       if (call.tables.bigger_block[root] != grid::kNoIndex) {
         continue;
       }
-      const PressureError error = ApplyBlockTree(call, root, point, &distance);
+      const PressureError error = apply_root(root);
       if (error != PressureError::kNone) {
-        return {.error = error};
+        return error;
       }
     }
-    return {.distance = distance};
+    return PressureError::kNone;
   }
   for (std::int32_t block_z = span_z.first_block_coord; block_z <= span_z.last_block_coord; ++block_z) {
     for (std::int32_t block_y = span_y.first_block_coord; block_y <= span_y.last_block_coord; ++block_y) {
@@ -349,12 +325,44 @@ ComputeDistanceAtPoint(const DistanceToSurfaceCall& call, Vec3 point, double cap
         if (root.value == grid::kNoIndex) {
           continue;
         }
-        const PressureError error = ApplyBlockTree(call, root.value, point, &distance);
+        const PressureError error = apply_root(root.value);
         if (error != PressureError::kNone) {
-          return {.error = error};
+          return error;
         }
       }
     }
+  }
+  return PressureError::kNone;
+}
+
+// Computes the distance to the liquid surface at `point` (m, world), not above `cap` (m).
+//
+// Method: the distance starts at `cap`. Each block of size level 0 that the ball of reach cap +
+//   call.largest_particle_radius around the point touches is walked with ApplyBlockTree (ApplyToRootBlocksInReach).
+//   Each particle lowers the distance to |point - position| - radius, radius being call.particle_radius_in_cell_widths
+//   times the width of the particle's own size level. Differences of exact doubles, a product, a sum of squares and a
+//   square root: the same bits on the CPU and the GPU, unless a value is NaN.
+// Units: m.
+// Example: one particle of size level 0 at the origin, 0.05 m cells, radius 0.25 widths, point {0.1, 0, 0}, cap 0.1:
+//   0.0875 m. With no particle read, the cap. The value is the plain minimum over the particles; the items of the
+//   three passes call ComputeClosedDistanceAtPoint, which can replace it for a hole. A reach that is not finite is
+//   kNotFinite.
+// Requires: the fields of every read material cover every block with a valid grouping, with no particle moved since
+//   (grid grouped with max_move_since_grouped 0), so every particle lies in the box of its block; a looser grouping
+//   must widen the skip test of ApplyBlockTree by the move, or a particle outside its block's box could be skipped.
+//   call.largest_particle_radius is not below any read particle's radius; cap is finite.
+FLUIDITY_CPU_AND_GPU inline DistanceResult
+ComputeDistanceAtPoint(const DistanceToSurfaceCall& call, Vec3 point, double cap) noexcept {
+  double distance = cap;
+  const double reach = cap + call.largest_particle_radius;
+  if (!math::IsFinite(reach)) {
+    return {.error = PressureError::kNotFinite};
+  }
+  const PressureError error = ApplyToRootBlocksInReach(call, point, reach, [&](std::uint32_t root_block) {
+    return ApplyBlockTree(call, root_block, point, &distance);
+  });
+  if (error != PressureError::kNone) {
+    return {.error = error};
   }
   return {.distance = distance};
 }
@@ -502,11 +510,207 @@ ComputeCentreDistanceAt(const DistanceToSurfaceCall& call, std::uint64_t cell_pl
   return ComputeClosedDistanceAtPoint(call, position, ComputeDistanceCap(call.tables, cell_block), cell_width);
 }
 
+// The moments of one cell place, and whether they could be found.
+struct CellMomentsResult {
+  CellLiquidMoments moments{};  // Meaningful when error is kNone.
+  // kNone; kNotFinite (a position, or a sum, that is not finite); kInternalFault (a place of a block the grid does not
+  // have); kBadInput (a read particle whose size level is not below grid::kMaxSizeLevels, which the check before the
+  // passes makes unreachable in a call).
+  PressureError error = PressureError::kNone;
+};
+
+// The moments pass for one cell place: the liquid of the read particles whose position lies in the cell, for any of the
+// 64 places of a block, active or not (an inactive place holds no particle). The particles of a place are its run in
+// the grouping (particles::ParticleFields::cell_begin), the cell that FindCellAt gives at the particle's exact
+// position. liquid_volume is the sum of V_p = (w_p / 2)^3, w_p the width of the particle's own size level (the rest
+// volume of a particle of a cell of that width, eight to a cell), and liquid_moment the sum of V_p (position - cell
+// centre), both over the run in particle order, the read materials in index order: the same bits on both processors and
+// in any thread order, since each sum belongs to one item. The moments are taken from the centre so that they stay
+// small: a cell of width w holds a moment below w / 2 times its volume. Example: the eight particles of a lattice cell,
+// at +-w / 4 on each axis, have the volume 8 (w / 2)^3 = w^3 and the moment 0. Returns kNotFinite for a particle of the
+// place whose position is not finite or a sum that is not. Requires: the fields of every read material hold the
+// grouping (cell_begin), as ComputeDistanceAtPoint requires.
+FLUIDITY_CPU_AND_GPU inline CellMomentsResult
+ComputeCellMomentsAt(const DistanceToSurfaceCall& call, std::uint64_t cell_place) noexcept {
+  CellMomentsResult result;
+  const std::uint64_t block_of_place = cell_place / static_cast<std::uint64_t>(grid::kCellPlacesPerBlock);
+  if (block_of_place >= call.tables.block_count) {
+    result.error = PressureError::kInternalFault;
+    return result;
+  }
+  const auto block = static_cast<std::uint32_t>(block_of_place);
+  const auto place_in_block = static_cast<int>(cell_place % static_cast<std::uint64_t>(grid::kCellPlacesPerBlock));
+  const Vec3 cell_centre = grid::ComputeCellCenter(call.tables, {.value = static_cast<std::uint32_t>(cell_place)});
+  double liquid_volume = 0;
+  Vec3 liquid_moment = {.x = 0, .y = 0, .z = 0};
+  for (std::uint32_t material = 0; material < call.material_count; ++material) {
+    if (call.is_read[material] == 0) {
+      continue;
+    }
+    const particles::ParticleFields& fields = call.fields[material];
+    const std::uint64_t first_particle = fields.group_begin[block] + fields.cell_begin[cell_place];
+    const bool is_last_place = place_in_block == grid::kCellPlacesPerBlock - 1;
+    const std::uint64_t end_particle =
+        is_last_place ? fields.group_begin[block + 1] : fields.group_begin[block] + fields.cell_begin[cell_place + 1];
+    for (std::uint64_t particle = first_particle; particle < end_particle; ++particle) {
+      const auto particle_size_level = static_cast<int>(static_cast<std::uint8_t>(fields.size_level[particle]));
+      if (particle_size_level >= grid::kMaxSizeLevels) {
+        result.error = PressureError::kBadInput;
+        return result;
+      }
+      const Vec3 position = fields.position[particle];
+      if (!math::IsFinite(position)) {
+        result.error = PressureError::kNotFinite;
+        return result;
+      }
+      const double half_particle_width =
+          0.5 * grid::ComputeCellWidth(call.tables.frame, particles::ToSizeLevel(fields.size_level[particle]));
+      const double particle_volume = half_particle_width * half_particle_width * half_particle_width;
+      liquid_volume += particle_volume;
+      liquid_moment.x += particle_volume * (position.x - cell_centre.x);
+      liquid_moment.y += particle_volume * (position.y - cell_centre.y);
+      liquid_moment.z += particle_volume * (position.z - cell_centre.z);
+    }
+  }
+  if (!math::IsFinite(liquid_volume) || !math::IsFinite(liquid_moment)) {
+    result.error = PressureError::kNotFinite;
+    return result;
+  }
+  result.moments = {.liquid_volume = liquid_volume, .liquid_moment = liquid_moment};
+  return result;
+}
+
+// The sums of the smoothing at one point, over the liquid of the cells in reach.
+struct SmoothingSums {
+  double weight_sum = 0;  // m3, sum of liquid volume times weight.
+  Vec3 weighted_position_sum = {.x = 0, .y = 0, .z = 0};  // m3 m, sum of liquid volume times weight times centroid.
+};
+
+// Adds the active cell places of block `block` to `*sums`, in ascending place: a place with liquid whose liquid
+// centroid (the cell centre plus liquid_moment / liquid_volume) lies within `smoothing_radius` of `point` adds its
+// liquid volume times ComputeSmoothingWeight of the squared offset of the centroid from the point, and that times the
+// centroid. For this header's own functions. Requires: call.cell_liquid_moments holds the places of every block of the
+// grid.
+FLUIDITY_CPU_AND_GPU inline void ApplyBlockMoments(
+    const DistanceToSurfaceCall& call,
+    std::uint32_t block,
+    Vec3 point,
+    double smoothing_radius,
+    SmoothingSums* sums
+) noexcept {
+  const double squared_radius = smoothing_radius * smoothing_radius;
+  const std::uint64_t first_place = std::uint64_t{block} * static_cast<std::uint64_t>(grid::kCellPlacesPerBlock);
+  for (std::uint64_t place = first_place; place < first_place + static_cast<std::uint64_t>(grid::kCellPlacesPerBlock);
+       ++place) {
+    const grid::CellPlaceIndex cell = {.value = static_cast<std::uint32_t>(place)};
+    if (!grid::ComputeIsActiveCellPlace(call.tables, cell)) {
+      continue;
+    }
+    const CellLiquidMoments moments = call.cell_liquid_moments[place];
+    if (!(moments.liquid_volume > 0.0)) {
+      continue;
+    }
+    const Vec3 cell_centre = grid::ComputeCellCenter(call.tables, cell);
+    const Vec3 liquid_centroid = {
+        .x = cell_centre.x + (moments.liquid_moment.x / moments.liquid_volume),
+        .y = cell_centre.y + (moments.liquid_moment.y / moments.liquid_volume),
+        .z = cell_centre.z + (moments.liquid_moment.z / moments.liquid_volume),
+    };
+    const double squared_offset = math::Dot(point - liquid_centroid, point - liquid_centroid);
+    const double weighted_volume = moments.liquid_volume * ComputeSmoothingWeight(squared_offset, squared_radius);
+    if (!(weighted_volume > 0.0)) {
+      continue;
+    }
+    sums->weight_sum += weighted_volume;
+    sums->weighted_position_sum.x += weighted_volume * liquid_centroid.x;
+    sums->weighted_position_sum.y += weighted_volume * liquid_centroid.y;
+    sums->weighted_position_sum.z += weighted_volume * liquid_centroid.z;
+  }
+}
+
+// Adds the cells of the tree of blocks under `root_block` to `*sums`: a block whose box is at least `smoothing_radius`
+// from `point` is left out with all its smaller blocks, since no centroid in it lies within the radius. Returns kNone,
+// or kInternalFault when the walk would hold more than kMaxPendingBlocks blocks, which no grid does. For this header's
+// own functions.
+FLUIDITY_CPU_AND_GPU inline PressureError ApplyBlockTreeMoments(
+    const DistanceToSurfaceCall& call,
+    std::uint32_t root_block,
+    Vec3 point,
+    double smoothing_radius,
+    SmoothingSums* sums
+) noexcept {
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays): a plain array, since GPU code cannot call std::array's member functions.
+  std::uint32_t pending[kMaxPendingBlocks];
+  int pending_count = 0;
+  pending[pending_count++] = root_block;
+  while (pending_count > 0) {
+    const std::uint32_t block = pending[--pending_count];
+    if (ComputeDistanceToBlockBox(call.tables, block, point) >= smoothing_radius) {
+      continue;
+    }
+    ApplyBlockMoments(call, block, point, smoothing_radius, sums);
+    for (std::uint32_t eighth = 0; eighth < 8; ++eighth) {
+      const std::uint32_t smaller_block = call.tables.smaller_blocks[(std::uint64_t{block} * 8) + eighth];
+      if (smaller_block == grid::kNoIndex) {
+        continue;
+      }
+      if (pending_count >= kMaxPendingBlocks) {
+        return PressureError::kInternalFault;
+      }
+      pending[pending_count++] = smaller_block;
+    }
+  }
+  return PressureError::kNone;
+}
+
+// Computes the smoothed particle distance at `point` (m, world) with the smoothing radius `smoothing_radius` (m): the
+// distance to the liquid surface read from the liquid of the cells within that radius of the point
+// (ComputeSmoothedDistanceFromSums), in [-smoothing_radius, smoothing_radius], negative in liquid, the radius when no
+// liquid is in reach.
+//
+// Method: the blocks of size level 0 that the ball of the radius touches are walked in block coordinate order, z then y
+//   then x (ApplyToRootBlocksInReach), each with its smaller blocks (ApplyBlockTreeMoments), the sums added in that
+//   order, so the sums are the same bits on both processors and in any thread order. A block of a coarser size level
+//   than the point's cell gives a cruder quadrature (its cells hold more liquid at one centroid each).
+// Units: m. Example: a half-space of whole cells of liquid whose top face is at z = 0 and a point at z = 0 read 0.04
+//   widths (the cells' centroids are not a continuous liquid): the value the flat-surface error of design 55a gives.
+// Returns kNotFinite for a sum or a distance that is not finite, kInternalFault for a walk that holds too many blocks.
+// Requires: call.cell_liquid_moments holds the moments of every cell place of the grid (the moments pass has run);
+//   smoothing_radius > 0 and finite; point finite.
+FLUIDITY_CPU_AND_GPU inline DistanceResult
+ComputeSmoothedDistanceAt(const DistanceToSurfaceCall& call, Vec3 point, double smoothing_radius) noexcept {
+  SmoothingSums sums;
+  const PressureError error = ApplyToRootBlocksInReach(call, point, smoothing_radius, [&](std::uint32_t root_block) {
+    return ApplyBlockTreeMoments(call, root_block, point, smoothing_radius, &sums);
+  });
+  if (error != PressureError::kNone) {
+    return {.error = error};
+  }
+  const double distance =
+      ComputeSmoothedDistanceFromSums(point, sums.weight_sum, sums.weighted_position_sum, smoothing_radius);
+  if (!math::IsFinite(distance)) {
+    return {.error = PressureError::kNotFinite};
+  }
+  return {.distance = distance};
+}
+
 // The kind of a cell for the choice of curvature cells: liquid when its centre distance is below 0, else air.
 enum class CellKind : std::uint8_t {
   kLiquid,
   kAir,
 };
+
+// Reads the centre distance of the active cell place `cell` from call.centre_distance when its block is in the range,
+// else computes it at the centre (ComputeCentreDistanceAt). For this header's own functions.
+FLUIDITY_CPU_AND_GPU inline DistanceResult
+ReadCentreDistanceOfCell(const DistanceToSurfaceCall& call, grid::CellPlaceIndex cell) noexcept {
+  const std::uint64_t range_end = std::uint64_t{call.blocks.first_block} + call.blocks.block_count;
+  const std::uint32_t block = grid::ToCellBlockIndex(cell).value;
+  if (block >= call.blocks.first_block && block < range_end) {
+    return {.distance = call.centre_distance[cell.value]};
+  }
+  return ComputeCentreDistanceAt(call, cell.value);
+}
 
 // Says whether any side of the active cell at `cell` touches the other kind of cell across any part of the side. For a
 // liquid cell (`cell_kind`), the other kind is air (a cell with centre distance at or above 0) or the grid edge.
@@ -522,7 +726,6 @@ FLUIDITY_CPU_AND_GPU inline CurvatureCellResult
 ComputeTouchesOtherKind(const DistanceToSurfaceCall& call, grid::CellPlaceIndex cell, CellKind cell_kind) noexcept {
   const bool is_cell_liquid = cell_kind == CellKind::kLiquid;
   const grid::CellFacePieces face_pieces = grid::FindFacePieces(call.tables, cell);
-  const std::uint64_t range_end = std::uint64_t{call.blocks.first_block} + call.blocks.block_count;
   for (int piece = 0; piece < face_pieces.count; ++piece) {
     const grid::FacePlaceIndex face = face_pieces.faces[piece];
     const grid::CellPlaceIndex low_cell = grid::FindCellLow(call.tables, face);
@@ -534,20 +737,92 @@ ComputeTouchesOtherKind(const DistanceToSurfaceCall& call, grid::CellPlaceIndex 
       }
       continue;
     }
-    const std::uint32_t other_block = grid::ToCellBlockIndex(other_cell).value;
-    double other_distance = 0;
-    if (other_block >= call.blocks.first_block && other_block < range_end) {
-      other_distance = call.centre_distance[other_cell.value];
-    } else {
-      const DistanceResult computed = ComputeCentreDistanceAt(call, other_cell.value);
-      if (computed.error != PressureError::kNone) {
-        return {.error = computed.error};
-      }
-      other_distance = computed.distance;
+    const DistanceResult other_result = ReadCentreDistanceOfCell(call, other_cell);
+    if (other_result.error != PressureError::kNone) {
+      return {.error = other_result.error};
     }
-    const bool is_other_liquid = other_distance < 0;
+    const bool is_other_liquid = other_result.distance < 0;
     if (is_other_liquid != is_cell_liquid) {
       return {.is_curvature_cell = true};
+    }
+  }
+  return {};
+}
+
+// The cell across face piece `face` of `cell`, or kNoIndex at the grid edge. For this header's own functions.
+FLUIDITY_CPU_AND_GPU inline grid::CellPlaceIndex
+FindCellAcrossFace(const grid::GridTables& tables, grid::CellPlaceIndex cell, grid::FacePlaceIndex face) noexcept {
+  const grid::CellPlaceIndex low_cell = grid::FindCellLow(tables, face);
+  const grid::CellPlaceIndex high_cell = grid::FindCellHigh(tables, face);
+  return low_cell.value == cell.value ? high_cell : low_cell;
+}
+
+// Says whether the centre distance of `other` has the other sign than a cell of kind `cell_kind` (the cell
+// `cell` is never `other`). is_curvature_cell is the answer; error as ReadCentreDistanceOfCell. For this header's own
+// functions.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: two cell places and a flag; the names say which is which.
+FLUIDITY_CPU_AND_GPU inline CurvatureCellResult ComputeHasOtherSign(
+    const DistanceToSurfaceCall& call,
+    grid::CellPlaceIndex other,
+    grid::CellPlaceIndex cell,
+    CellKind cell_kind
+) noexcept {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  if (other.value == cell.value) {
+    return {};
+  }
+  const DistanceResult other_result = ReadCentreDistanceOfCell(call, other);
+  if (other_result.error != PressureError::kNone) {
+    return {.error = other_result.error};
+  }
+  return {.is_curvature_cell = (other_result.distance < 0) != (cell_kind == CellKind::kLiquid)};
+}
+
+// Says whether the active cell at `cell` lies within two touching steps of a cell of the other sign of the centre
+// distance (liquid below 0, air at or above 0), the rule of CurvatureRule::kNearSurface. For this header's own
+// functions.
+//
+// Method: a step goes across a face piece, so a cell beside a size step has up to four cells across a side and all are
+//   seen. Step 1: a cell across one of the cell's face pieces has the other sign. Step 2: no cell across a face piece
+//   has, but a cell across a face piece of one of those does. The grid edge has no cell and is no surface here, unlike
+//   for kLiquidBesideAir, whose liquid cells at the edge are surface cells: the liquid of a material that fills the
+//   grid to its edge has no surface there to read a curvature from. The centre distance of a cell outside the range is
+//   computed at its centre.
+// Why two steps: the curvature points of a cell lie one width out, and the smoothed distance reads liquid up to four
+//   widths out, so a cell at the surface needs its neighbours' records too; the all-liquids field has them through
+//   kLiquidBesideAir, and two steps give the one-material fields the 2-wide set the |centre| < 2 w rule meant, without
+//   a record for every cell deep inside a material (which would cost 19 smoothed distances each).
+FLUIDITY_CPU_AND_GPU inline CurvatureCellResult
+ComputeIsNearSurface(const DistanceToSurfaceCall& call, grid::CellPlaceIndex cell, CellKind cell_kind) noexcept {
+  const grid::CellFacePieces pieces = grid::FindFacePieces(call.tables, cell);
+  // Step 1: a cell across a face piece has the other sign.
+  for (int piece = 0; piece < pieces.count; ++piece) {
+    const grid::CellPlaceIndex neighbour = FindCellAcrossFace(call.tables, cell, pieces.faces[piece]);
+    if (neighbour.value == grid::kNoIndex) {
+      continue;
+    }
+    const CurvatureCellResult has_other_sign = ComputeHasOtherSign(call, neighbour, cell, cell_kind);
+    if (has_other_sign.error != PressureError::kNone || has_other_sign.is_curvature_cell) {
+      return has_other_sign;
+    }
+  }
+  // Step 2: a cell across a face piece of a neighbour has the other sign.
+  for (int piece = 0; piece < pieces.count; ++piece) {
+    const grid::CellPlaceIndex neighbour = FindCellAcrossFace(call.tables, cell, pieces.faces[piece]);
+    if (neighbour.value == grid::kNoIndex) {
+      continue;
+    }
+    const grid::CellFacePieces far_pieces = grid::FindFacePieces(call.tables, neighbour);
+    for (int far_piece = 0; far_piece < far_pieces.count; ++far_piece) {
+      const grid::CellPlaceIndex far_cell = FindCellAcrossFace(call.tables, neighbour, far_pieces.faces[far_piece]);
+      if (far_cell.value == grid::kNoIndex || far_cell.value == cell.value) {
+        continue;
+      }
+      const CurvatureCellResult has_other_sign = ComputeHasOtherSign(call, far_cell, cell, cell_kind);
+      if (has_other_sign.error != PressureError::kNone || has_other_sign.is_curvature_cell) {
+        return has_other_sign;
+      }
     }
   }
   return {};
@@ -556,11 +831,11 @@ ComputeTouchesOtherKind(const DistanceToSurfaceCall& call, grid::CellPlaceIndex 
 // Pass 3, the choice: says whether the cell place `cell_place` is a curvature cell under call.curvature_rule, from
 // call.centre_distance (pass 2 has filled the range).
 //
-// Method: a place that is not an active cell is not one. kNone: no cell. kNearSurface: |centre distance| < 2 widths of
-//   the cell, a strict inequality. kLiquidBesideAir: a liquid cell (centre distance below 0) with a side that touches
-//   air or the grid edge, and an air cell (centre distance at or above 0) with a side that touches liquid. The air
-//   cells take the curvature at the crossing of each connection from the air side (the surface tension jump of the
-//   pressure step), so both ends of a liquid-to-air piece have points.
+// Method: a place that is not an active cell is not one. kNone: no cell. kNearSurface: ComputeIsNearSurface.
+//   kLiquidBesideAir: a liquid cell (centre distance below 0) with a side that touches air or the grid edge, and an air
+//   cell (centre distance at or above 0) with a side that touches liquid. The air cells take the curvature at the
+//   crossing of each connection from the air side (the surface tension jump of the pressure step), so both ends of a
+//   liquid-to-air piece have points.
 // Requires: cell_place is in the range of the call.
 FLUIDITY_CPU_AND_GPU inline CurvatureCellResult
 ComputeIsCurvatureCell(const DistanceToSurfaceCall& call, std::uint64_t cell_place) noexcept {
@@ -568,23 +843,23 @@ ComputeIsCurvatureCell(const DistanceToSurfaceCall& call, std::uint64_t cell_pla
   if (call.curvature_rule == CurvatureRule::kNone || !grid::ComputeIsActiveCellPlace(call.tables, cell)) {
     return {};
   }
-  const double centre_distance = call.centre_distance[cell_place];
+  const CellKind cell_kind = call.centre_distance[cell_place] < 0 ? CellKind::kLiquid : CellKind::kAir;
   if (call.curvature_rule == CurvatureRule::kNearSurface) {
-    const double width =
-        grid::ComputeCellWidth(call.tables.frame, grid::ToSizeLevel(call.tables, grid::ToCellBlockIndex(cell)));
-    return {.is_curvature_cell = math::Abs(centre_distance) < 2.0 * width};
+    return ComputeIsNearSurface(call, cell, cell_kind);
   }
-  return ComputeTouchesOtherKind(call, cell, centre_distance < 0 ? CellKind::kLiquid : CellKind::kAir);
+  return ComputeTouchesOtherKind(call, cell, cell_kind);
 }
 
-// Pass 3 for one curvature point: computes the distance to the surface at curvature point `point` of the cell at
-// `cell_place`: the cell's centre plus the offset of grid::ToCurvaturePointOffset times the cell's width, on each axis
-// one product and one sum, in m. The distance cap is that of the cell's own block, and the particles are those around
-// it. Requires: cell_place is a place of a block of the grid; 0 <= point < kCurvaturePointCount.
+// Pass 3 for one value of a record: computes the smoothed particle distance (ComputeSmoothedDistanceAt, with the radius
+// kSmoothingRadiusInWidths widths of the cell's own size level, so the 19 values of a record share one radius) at the
+// cell's centre for value 0, and at curvature point `value` - 1 for value 1 to 18: the cell's centre plus the offset of
+// grid::ToCurvaturePointOffset times the cell's width, on each axis one product and one sum, in m.
+// Requires: cell_place is a place of a block of the grid; 0 <= value < kCurvatureValueCount; call.cell_liquid_moments
+// is filled for the whole grid.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
-// clang-tidy: a cell place and a curvature point number are both integers, and each name says which one it is.
+// clang-tidy: a cell place and a value number are both integers, and each name says which one it is.
 FLUIDITY_CPU_AND_GPU inline DistanceResult
-ComputeCurvaturePointDistanceAt(const DistanceToSurfaceCall& call, std::uint64_t cell_place, int point) noexcept {
+ComputeCurvatureValueAt(const DistanceToSurfaceCall& call, std::uint64_t cell_place, int value) noexcept {
   // NOLINTEND(bugprone-easily-swappable-parameters)
   const grid::CellPlaceIndex cell = {.value = static_cast<std::uint32_t>(cell_place)};
   const grid::CellBlockIndex block = grid::ToCellBlockIndex(cell);
@@ -593,29 +868,28 @@ ComputeCurvaturePointDistanceAt(const DistanceToSurfaceCall& call, std::uint64_t
   }
   const double cell_width = grid::ComputeCellWidth(call.tables.frame, grid::ToSizeLevel(call.tables, block));
   const Vec3 centre = grid::ComputeCellCenter(call.tables, cell);
-  const grid::CellCoord offset = ToCurvaturePointOffset(point);
-  const Vec3 position = {
-      .x = centre.x + (static_cast<double>(offset.x) * cell_width),
-      .y = centre.y + (static_cast<double>(offset.y) * cell_width),
-      .z = centre.z + (static_cast<double>(offset.z) * cell_width),
-  };
+  Vec3 position = centre;
+  if (value > 0) {
+    const grid::CellCoord offset = ToCurvaturePointOffset(value - 1);
+    position = {
+        .x = centre.x + (static_cast<double>(offset.x) * cell_width),
+        .y = centre.y + (static_cast<double>(offset.y) * cell_width),
+        .z = centre.z + (static_cast<double>(offset.z) * cell_width),
+    };
+  }
   if (!math::IsFinite(position)) {
     return {.error = PressureError::kNotFinite};
   }
-  return ComputeClosedDistanceAtPoint(
-      call,
-      position,
-      ComputeCurvaturePointDistanceCap(call.tables, block.value),
-      cell_width
-  );
+  return ComputeSmoothedDistanceAt(call, position, kSmoothingRadiusInWidths * cell_width);
 }
 
-// The failure key of detail `detail` of place `place` in pass `pass`: ToPressureFailureKey with 18 details per place
-// for kPassCurvaturePoints (the curvature points of a cell) and 1 for the other passes. `place` is the corner place
-// (pass 1) or the cell place (passes 2 and 3) of the whole grid, so the keys of two ranges of one grid order alike.
+// The failure key of detail `detail` of place `place` in pass `pass`: ToPressureFailureKey with 19 details per place
+// for kPassCurvaturePoints (the values of a record: detail 0 the centre, detail d the curvature point d - 1) and 1 for
+// the other passes. `place` is the corner place (pass 1) or the cell place (passes 2, 3 and 5) of the whole grid, so
+// the keys of two ranges of one grid order alike.
 FLUIDITY_CPU_AND_GPU constexpr std::uint64_t
 ComputeDistanceFailureKey(std::uint32_t pass, std::uint64_t place, std::uint32_t detail) noexcept {
-  const auto details_per_place = pass == kPassCurvaturePoints ? static_cast<std::uint32_t>(kCurvaturePointCount) : 1U;
+  const auto details_per_place = pass == kPassCurvaturePoints ? static_cast<std::uint32_t>(kCurvatureValueCount) : 1U;
   return ToPressureFailureKey(pass, place, detail, details_per_place);
 }
 
@@ -702,34 +976,52 @@ FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyCurvatureChoiceAt(
   return kNoFailureKey;
 }
 
-// Pass 3 for the GPU, one curvature point: item `item` of the curvature cells' 18 points is point item % 18 of record
-// item / 18. The record's cell is the range's first cell place plus cell_in_range_of_record[record], an entry of the
-// grouping that BuildGroupsByDestination made of the choices, which lists the curvature cells in ascending place.
-// Writes records[record].distance[point], and the record's cell_index when the point is 0, or returns the failure key
-// of the item. Returns kNoFailureKey on success, else ComputeDistanceFailureKey(kPassCurvaturePoints, cell place,
-// point); a failing item writes no distance. Reads and writes only its own entries. Requires: record < the number of
-// curvature cells; records holds that many entries. NOLINTBEGIN(bugprone-easily-swappable-parameters) clang-tidy: the
-// arrays are different types except the two integers, and the names say which is which.
-FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyCurvaturePointAt(
+// Pass 3 for the GPU, one value of a record: item `item` of the curvature cells' 19 values is value item % 19 of record
+// item / 19 (value 0 the centre, value v the curvature point v - 1). The record's cell is the range's first cell place
+// plus cell_in_range_of_record[record], an entry of the grouping that BuildGroupsByDestination made of the choices,
+// which lists the curvature cells in ascending place. Writes records[record].centre_distance for value 0, else
+// records[record].distance[value - 1], and the record's cell_index for value 0, or returns the failure key of the item.
+// Returns kNoFailureKey on success, else ComputeDistanceFailureKey(kPassCurvaturePoints, cell place, value); a failing
+// item writes no distance. Reads and writes only its own entries. Requires: record < the number of curvature cells;
+// records holds that many entries.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: the arrays are different types except the two integers, and the names say which is which.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyCurvatureValueAt(
     const DistanceToSurfaceCall& call,
     const std::uint32_t* cell_in_range_of_record,
     DistancesAtCurvaturePoints* records,
     std::uint64_t item
 ) noexcept {
   // NOLINTEND(bugprone-easily-swappable-parameters)
-  const std::uint64_t record = item / static_cast<std::uint64_t>(kCurvaturePointCount);
-  const auto point = static_cast<int>(item % static_cast<std::uint64_t>(kCurvaturePointCount));
+  const std::uint64_t record = item / static_cast<std::uint64_t>(kCurvatureValueCount);
+  const auto value = static_cast<int>(item % static_cast<std::uint64_t>(kCurvatureValueCount));
   const std::uint64_t first_place =
       std::uint64_t{call.blocks.first_block} * static_cast<std::uint64_t>(grid::kCellPlacesPerBlock);
   const std::uint64_t cell_place = first_place + cell_in_range_of_record[record];
-  const DistanceResult result = ComputeCurvaturePointDistanceAt(call, cell_place, point);
+  const DistanceResult result = ComputeCurvatureValueAt(call, cell_place, value);
   if (result.error != PressureError::kNone) {
-    return ComputeDistanceFailureKey(kPassCurvaturePoints, cell_place, static_cast<std::uint32_t>(point));
+    return ComputeDistanceFailureKey(kPassCurvaturePoints, cell_place, static_cast<std::uint32_t>(value));
   }
-  records[record].distance[point] = result.distance;
-  if (point == 0) {
+  if (value == 0) {
     records[record].cell_index = {.value = static_cast<std::uint32_t>(cell_place)};
+    records[record].centre_distance = result.distance;
+  } else {
+    records[record].distance[value - 1] = result.distance;
   }
+  return kNoFailureKey;
+}
+
+// The moments pass for the GPU, one cell place of the whole grid: computes the moments of the place and writes
+// call.cell_liquid_moments[cell_place], or returns the failure key of the item. Returns kNoFailureKey on success, else
+// ComputeDistanceFailureKey(kPassCellMoments, cell_place, 0); a failing item writes nothing. Reads and writes only its
+// own place. Requires: call.cell_liquid_moments holds every cell place of the grid.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t
+ApplyCellMomentsPassAt(const DistanceToSurfaceCall& call, std::uint64_t cell_place) noexcept {
+  const CellMomentsResult result = ComputeCellMomentsAt(call, cell_place);
+  if (result.error != PressureError::kNone) {
+    return ComputeDistanceFailureKey(kPassCellMoments, cell_place, 0);
+  }
+  call.cell_liquid_moments[cell_place] = result.moments;
   return kNoFailureKey;
 }
 
@@ -766,9 +1058,10 @@ FLUIDITY_CPU_AND_GPU inline PressureFailure FindCentreFailureIfKeyMatches(
   return ToDistanceItemFailure(result.error, kPassCentres, cell_place);
 }
 
-// The failure of cell place `cell_place` in pass 3 when `failure_key` is the key of one of its 18 items, else an empty
-// failure. Detail 0 is the choice or, when the cell is a curvature cell, point 0; detail d of 1..17 is point d. The
-// thread of a cell checks all 18 keys, so exactly one thread matches a key and writes the failure.
+// The failure of cell place `cell_place` in pass 3 when `failure_key` is the key of one of its 19 items, else an empty
+// failure. Detail 0 is the choice or, when the cell is a curvature cell, value 0 (the centre); detail d of 1..18 is
+// value d (curvature point d - 1). The thread of a cell checks all 19 keys, so exactly one thread matches a key and
+// writes the failure.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 // clang-tidy: a cell place and a failure key are both 64-bit integers, and each name says which one it is.
 FLUIDITY_CPU_AND_GPU inline PressureFailure FindCurvatureFailureIfKeyMatches(
@@ -779,7 +1072,7 @@ FLUIDITY_CPU_AND_GPU inline PressureFailure FindCurvatureFailureIfKeyMatches(
   // NOLINTEND(bugprone-easily-swappable-parameters)
   const std::uint64_t first_key = ComputeDistanceFailureKey(kPassCurvaturePoints, cell_place, 0);
   const std::uint64_t last_key =
-      ComputeDistanceFailureKey(kPassCurvaturePoints, cell_place, static_cast<std::uint32_t>(kCurvaturePointCount - 1));
+      ComputeDistanceFailureKey(kPassCurvaturePoints, cell_place, static_cast<std::uint32_t>(kCurvatureValueCount - 1));
   const bool is_key_of_cell =
       first_key != kInternalFaultFailureKey && failure_key >= first_key && failure_key <= last_key;
   if (!is_key_of_cell) {
@@ -796,11 +1089,28 @@ FLUIDITY_CPU_AND_GPU inline PressureFailure FindCurvatureFailureIfKeyMatches(
   if (!chosen.is_curvature_cell) {
     return {};
   }
-  const DistanceResult result = ComputeCurvaturePointDistanceAt(call, cell_place, detail);
+  const DistanceResult result = ComputeCurvatureValueAt(call, cell_place, detail);
   if (result.error == PressureError::kNone) {
     return {};
   }
   return ToDistanceItemFailure(result.error, kPassCurvaturePoints, cell_place);
+}
+
+// The failure of cell place `cell_place` in the moments pass when `failure_key` is the key of its item, else an empty
+// failure. It writes nothing.
+FLUIDITY_CPU_AND_GPU inline PressureFailure FindCellMomentsFailureIfKeyMatches(
+    const DistanceToSurfaceCall& call,
+    std::uint64_t cell_place,
+    std::uint64_t failure_key
+) noexcept {
+  if (ComputeDistanceFailureKey(kPassCellMoments, cell_place, 0) != failure_key) {
+    return {};
+  }
+  const CellMomentsResult result = ComputeCellMomentsAt(call, cell_place);
+  if (result.error == PressureError::kNone) {
+    return {};
+  }
+  return ToDistanceItemFailure(result.error, kPassCellMoments, cell_place);
 }
 
 // The key of the read particle `particle` of material `material` in the check of size levels: the keys order by

@@ -730,6 +730,8 @@ std::unique_ptr<SurfaceReplay> BuildSurfaceReplay(const SurfaceScene& scene) {
       .face_pieces = replay->face_pieces.data(),
       .cell_eighths = replay->cell_eighths.data(),
       .face_piece_centres = replay->face_piece_centres.data(),
+      .curvature_records = surface.around_surface_cells.data(),
+      .curvature_record_count = surface.around_surface_cells.size(),
   };
   const double surface_tension_max = scene.surface_case.surface_tension_max;
   replay->curvature = {

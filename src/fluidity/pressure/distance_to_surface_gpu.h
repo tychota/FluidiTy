@@ -5,23 +5,25 @@
 //   header.
 //
 // The GPU form chooses the curvature cells the CPU form chooses (ComputeIsCurvatureCell: the liquid cells that touch
-// air or the grid edge and the air cells that touch liquid) and caps the distance at each curvature point at 3 widths
-// of the cell's own size level, where the other points are capped at 2 (ComputeCurvaturePointDistanceCap). Both come
-// from the shared steps these launches call, so the records are the CPU's to the bit; the GPU test compares them on
-// drops of particles.
+// air or the grid edge and the air cells that touch liquid; for one material the cells within two touching steps of the
+// surface) and fills each record with the smoothed particle distance at the cell's centre and its 18 curvature points
+// (ComputeCurvatureValueAt, radius 4 widths of the cell's own size level), from the cell liquid moments that a launch
+// of the moments pass wrote first. Both come from the shared steps these launches call, so the records are the CPU's to
+// the bit; the GPU test compares them on drops of particles.
 //
 // Idea: the CPU half has checked the call, built the arrays of the read materials on the GPU and chosen the
 //   launches. The functions here are those launches, thin loops over the per-item functions of
-//   pressure/distance_to_surface_steps.h: one thread for each read particle (the check of size levels), corner place,
-//   cell place (the centre, then the choice of curvature cell) and curvature point. Each thread writes only the
-//   entries of its own item, so no value depends on the order of the threads. A failing item offers its failure key to
-//   a status record with an integer atomic minimum, so the failure reported is the CPU half's first, whatever the
-//   order of the threads; no floating-point atomic is used. The status record and the failure live in a
-//   DistanceGpuState, one GPU buffer that the CPU half builds for the call. A second launch lets the thread that
-//   holds the smallest key write its failure to the state. The curvature cells are compacted in cell order by the CPU
-//   half between two launches, with BuildGroupsByDestination, so the thread of a curvature point finds its cell in
-//   the list of curvature cells. This header is used only when GPU code is compiled in, so the CPU file names it only
-//   under `#if defined(FLUIDITY_HAS_GPU)`. It uses the C++20 subset and includes no CPU-only header.
+//   pressure/distance_to_surface_steps.h: one thread for each read particle (the check of size levels), cell place of
+//   the grid (the moments), corner place, cell place of the range (the centre, then the choice of curvature cell) and
+//   value of a record (the centre and the curvature points). Each thread writes only the entries of its own item, so no
+//   value depends on the order of the threads. A failing item offers its failure key to a status record with an integer
+//   atomic minimum, so the failure reported is the CPU half's first, whatever the order of the threads; no
+//   floating-point atomic is used. The status record and the failure live in a DistanceGpuState, one GPU buffer that
+//   the CPU half builds for the call. A second launch lets the thread that holds the smallest key write its failure to
+//   the state. The curvature cells are compacted in cell order by the CPU half between two launches, with
+//   BuildGroupsByDestination, so the thread of a curvature point finds its cell in the list of curvature cells. This
+//   header is used only when GPU code is compiled in, so the CPU file names it only under `#if
+//   defined(FLUIDITY_HAS_GPU)`. It uses the C++20 subset and includes no CPU-only header.
 //
 // Same bits: the CPU half and the GPU half run one function for each item, so every distance is the same bits on both
 //   processors unless it is NaN: it is a minimum of exact differences, one product for each radius and
@@ -29,15 +31,18 @@
 //   written: a candidate that is not finite fails its item.
 //
 // Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container, CUDA 13.4.1) gave the GPU functions of
-//   pressure/distance_to_surface_gpu.cu these stack frames, in bytes for each thread (sm_86, sm_89 and sm_120 alike):
-//   ApplyCurvatureChoicePass and WriteCurvatureFailure 624; ApplyCornerPass, ApplyCentrePass, ApplyCurvaturePointPass,
+//   pressure/distance_to_surface_gpu.cu these stack frames, in bytes for each thread: sm_86 and sm_89:
+//   ApplyCurvatureChoicePass and WriteCurvatureFailure 736; ApplyCornerPass, ApplyCentrePass, ApplyCurvatureValuePass,
 //   WriteCornerFailure and WriteCentreFailure 512, the 128 pending blocks of the walk at 4 bytes each; ResetGpuState,
-//   OfferBadSizeLevels and WriteBadSizeLevelFailure 0. kDistanceToSurfaceStackBytes is the largest, 624 bytes per
-//   thread, less than the driver's default stack of 1,024 bytes, so no launch asks the driver for a larger stack.
+//   OfferBadSizeLevels, WriteBadSizeLevelFailure, ApplyCellMomentsPass and WriteCellMomentsFailure 0. sm_120 is the
+//   same but for the two 736 frames, 720. kDistanceToSurfaceStackBytes is the largest, 736 bytes per thread, less than
+//   the driver's default stack of 1,024 bytes, so no launch asks the driver for a larger stack. The frames were read
+//   from the "bytes stack frame" lines of the container's build log (out/check-commit/cuda.log) after the change.
 //
 // Owns:    DistanceGpuState, kDistanceToSurfaceGpuStateBytes, ResetDistanceStateOnGpu,
 //          OfferBadParticleSizeLevelsOnGpu, WriteBadParticleSizeLevelFailureOnGpu, ApplyCornerAndCentrePassesOnGpu,
-//          ChooseCurvatureCellsOnGpu, ComputeCurvaturePointsOnGpu, WriteDistanceFailureOnGpu,
+//          ChooseCurvatureCellsOnGpu, ComputeCurvaturePointsOnGpu, ApplyCellMomentsPassOnGpu,
+//          WriteDistanceFailureOnGpu,
 //          kDistanceToSurfaceStackBytes, ReadDistanceToSurfaceStackOnGpu
 // Uses:    RunOnCallStatus (base/run_on_call.h), DistanceToSurfaceCall (pressure/distance_to_surface_steps.h),
 //          ParticleFields (particles/particle_fields.h), PressureStatusRecord (pressure/pressure_status_record.h),
@@ -94,6 +99,12 @@ RunOnCallStatus WriteBadParticleSizeLevelFailureOnGpu(
     DistanceGpuState* state
 );
 
+// Runs the moments pass over every cell place of the grid (64 for each block of call.tables): writes
+// call.cell_liquid_moments and offers the key of each failing item to state->status. A grid with no block launches
+// nothing. Requires: call holds GPU pointers (tables, fields, is_read, cell_liquid_moments); state is GPU memory that
+// ResetDistanceStateOnGpu set; call.curvature_rule is not kNone.
+RunOnCallStatus ApplyCellMomentsPassOnGpu(const DistanceToSurfaceCall& call, DistanceGpuState* state);
+
 // Runs pass 1 over every corner place of the grid and pass 2 over every cell place of call.blocks, writing
 // call.corner_distance and call.centre_distance and offering the key of each failing item to state->status. A grid or a
 // range with no block launches nothing for its pass.
@@ -112,11 +123,11 @@ RunOnCallStatus ChooseCurvatureCellsOnGpu(
     DistanceGpuState* state
 );
 
-// Runs the points of pass 3 over the curvature cells: for record `record` below record_count, with the cell place
-// first place + cell_in_range_of_record[record], writes records[record] (the cell and its 18 distances) and offers the
-// key of each failing point to state->status. Requires: as ChooseCurvatureCellsOnGpu, after it, and
-// cell_in_range_of_record lists the curvature cells in ascending place (the item order of the grouping by destination);
-// records holds record_count entries in GPU memory.
+// Runs the values of pass 3 over the curvature cells: for record `record` below record_count, with the cell place
+// first place + cell_in_range_of_record[record], writes records[record] (the cell, its centre distance and its 18
+// distances) and offers the key of each failing value to state->status. Requires: as ChooseCurvatureCellsOnGpu, after
+// it, and cell_in_range_of_record lists the curvature cells in ascending place (the item order of the grouping by
+// destination); records holds record_count entries in GPU memory.
 RunOnCallStatus ComputeCurvaturePointsOnGpu(
     const DistanceToSurfaceCall& call,
     const std::uint32_t* cell_in_range_of_record,
@@ -126,15 +137,15 @@ RunOnCallStatus ComputeCurvaturePointsOnGpu(
 );
 
 // Lets the thread whose item has the key `failure_key` write its failure to state->failure: the launch that matches
-// the pass of the key (corner places, cell places of pass 2, or cell places of pass 3). A key of another pass launches
-// nothing and leaves the fault. Requires: call as for the passes; failure_key is the smallest key offered by the passes
-// and is not kInternalFaultFailureKey.
+// the pass of the key (cell places of the moments pass, corner places, cell places of pass 2, or cell places of pass
+// 3). A key of another pass launches nothing and leaves the fault. Requires: call as for the passes; failure_key is the
+// smallest key offered by the passes and is not kInternalFaultFailureKey.
 RunOnCallStatus
 WriteDistanceFailureOnGpu(const DistanceToSurfaceCall& call, std::uint64_t failure_key, DistanceGpuState* state);
 
 // The local bytes per thread that the stack paragraph of this file's header states, and that the GPU test pins: the
 // largest local memory any GPU function of the distance may keep. Bytes.
-inline constexpr std::uint64_t kDistanceToSurfaceStackBytes = 624;
+inline constexpr std::uint64_t kDistanceToSurfaceStackBytes = 736;
 
 // Raises *largest_bytes to the most local memory per thread that any GPU function of this half keeps, as the compiler
 // sized it (cudaFuncGetAttributes, localSizeBytes), among all its GPU functions. Requires: largest_bytes is not null.

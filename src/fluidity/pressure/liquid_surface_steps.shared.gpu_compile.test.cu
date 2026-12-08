@@ -3,7 +3,8 @@
 // The GPU function below is never launched. Compiling it in the CUDA container makes the CUDA compiler read
 // ReadCellDistances, ComputeCellGeometryWithRule, ComputeCellContentAt, ComputeCellGeometryAt, ReadFaceSide,
 // ComputeFacePieceGeometryAt, ComputeCellEighthsAt, ComputeFacePieceCentreAt, ComputeIsSurfaceCell,
-// ComputeSurfaceCellAt, ToLiquidSurfaceItemFailure, FindRecordOfCell, ComputeCurvatureAt,
+// ComputeSurfaceCellAt, ToLiquidSurfaceItemFailure, FindRecordIn, FindRecordOfCell, ComputeReportedCentreDistance,
+// ComputeCurvatureAt,
 // ComputeLiquidSurfaceFailureKey, ApplyClipCellAt, ApplyClipFacePieceAt, ApplyCellEighthAt, ApplyFacePieceCentreAt,
 // ApplyCurvatureAt and FindLiquidSurfaceFailureIfKeyMatches, and the functions they use, in GPU code. A shared header
 // that includes a CPU-only header fails to compile in the CUDA container. That compile is the proof; the test only
@@ -57,6 +58,8 @@ __global__ void WriteGeometryOfItem(
   failure_key &= ApplyCurvatureAt(*call, curvature_call, item, step_limit);
   failures[item] = FindLiquidSurfaceFailureIfKeyMatches(*call, curvature_call, kPassCurvature, item, failure_key);
   cells[item].surface_curvature += FindRecordOfCell(curvature_call, item) == nullptr ? step_limit : 0.0;
+  cells[item].surface_curvature +=
+      FindRecordIn(around, 1, item) == nullptr ? 0.0 : ComputeReportedCentreDistance(*call, item, 0.0);
   if (ComputeCurvatureAt(*call, curvature_call, item).is_surface_cell) {
     cells[item].distance_to_surface = static_cast<double>(ComputeLiquidSurfaceFailureKey(kPassCurvature, item));
   }

@@ -68,9 +68,11 @@ std::vector<std::uint64_t> BuildArrayBytes(const PressureArrays& arrays, bool ha
       ComputeBufferByteCount(arrays.one_material_corner_distances),
       ComputeBufferByteCount(arrays.one_material_centre_distances),
       ComputeBufferByteCount(arrays.one_material_curvature_point_distances),
+      ComputeBufferByteCount(arrays.one_material_cell_liquid_moments),
       ComputeBufferByteCount(arrays.cell_geometry.buffer()),
       ComputeBufferByteCount(arrays.centre_distance),
       ComputeBufferByteCount(arrays.curvature_point_distances),
+      ComputeBufferByteCount(arrays.cell_liquid_moments),
       ComputeBufferByteCount(arrays.curvature_cell_destinations),
       ComputeBufferByteCount(arrays.curvature_cell_order),
       ComputeBufferByteCount(arrays.curvature_group_starts),
@@ -207,6 +209,9 @@ void CheckGeometryAndEquationCounts(const PressureArrays& arrays, bool has_visco
           arrays.one_material_curvature_point_distances[1].size(),
           640
       ),
+      BuildCountCheck("one-material cell liquid moment copies", arrays.one_material_cell_liquid_moments.size(), 2),
+      BuildCountCheck("last one-material cell liquid moments", arrays.one_material_cell_liquid_moments[1].size(), 640),
+      BuildCountCheck("cell liquid moments", arrays.cell_liquid_moments.size(), 640),
       BuildCountCheck("cell geometry", arrays.cell_geometry.buffer().size(), 640),
       BuildCountCheck("curvature cell destinations", arrays.curvature_cell_destinations.size(), 640),
       BuildCountCheck("curvature cell order", arrays.curvature_cell_order.size(), 640),
@@ -300,14 +305,14 @@ void CheckBuffersOnCpu(bool has_viscous_ingredient) {
   CheckWorkingBuffers(arrays);
   CheckMarksAndZeroedPieces(arrays);
 
-  // One live piece for each array that holds bytes, and one more for each copy past the first of the four entries
+  // One live piece for each array that holds bytes, and one more for each copy past the first of the five entries
   // with copies: 2 one-material corner distances, 2 one-material centre distances, 2 one-material curvature record
-  // buffers and the 7 solve vectors.
+  // buffers, 2 one-material cell liquid moment buffers and the 7 solve vectors.
   std::size_t piece_count = 0;
   for (const std::uint64_t bytes : BuildArrayBytes(arrays, has_viscous_ingredient, RunOn::kCpu)) {
     piece_count += bytes > 0 ? 1 : 0;
   }
-  constexpr std::size_t kExtraCopies = (2 - 1) + (2 - 1) + (2 - 1) + (kSolveVectorCount - 1);
+  constexpr std::size_t kExtraCopies = (2 - 1) + (2 - 1) + (2 - 1) + (2 - 1) + (kSolveVectorCount - 1);
   EXPECT_EQ(block->live_piece_count(), piece_count + kExtraCopies);
 }
 
@@ -404,6 +409,7 @@ void CheckHandedOutBytesAreTheEstimate(bool has_viscous_ingredient) {
 
 // With no boundary materials and no free solids, five entries (the three one-material entries have no copy, the two
 // free-solid entries no item) take no piece.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each EXPECT_ macro expands to a branch.
 void CheckEmptyEntriesTakeNoPiece() {
   BufferSizes sizes = BuildTenBlockSizes(false);
   sizes.max_boundary_materials = 0;
@@ -418,6 +424,7 @@ void CheckEmptyEntriesTakeNoPiece() {
   const PressureArrays& arrays = ToPressureArrays(**built);
   EXPECT_TRUE(arrays.one_material_corner_distances.empty());
   EXPECT_TRUE(arrays.one_material_curvature_point_distances.empty());
+  EXPECT_TRUE(arrays.one_material_cell_liquid_moments.empty());
   EXPECT_EQ(arrays.guided_inverse_masses.size(), 0U);
 }
 

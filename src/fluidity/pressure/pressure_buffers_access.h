@@ -50,6 +50,7 @@
 #include "fluidity/pressure/pressure_ladder.h"
 #include "fluidity/pressure/pressure_ladder_steps.h"
 #include "fluidity/pressure/pressure_solve_steps.h"
+#include "fluidity/pressure/smoothed_distance_math.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/viscosity_geometry.h"
@@ -78,12 +79,16 @@ struct PressureArrays {
   // apart from curvature_point_distances (the all-liquids records) and from every other material's, so that no later
   // call of ComputeDistanceToSurface writes them.
   std::vector<Buffer<DistancesAtCurvaturePoints>> one_material_curvature_point_distances;
+  // One per cell place in each copy: the cell liquid moments of the read particles of the counted material of that
+  // rank, which the curvature records of that material read (the all-liquids moments are cell_liquid_moments).
+  std::vector<Buffer<CellLiquidMoments>> one_material_cell_liquid_moments;
 
   // Entry group 2: the clipped geometry and the curvature cell lists.
   // One per cell place. Grid values, so a GeometrySnapshot can point at them; FindLiquidSurface binds them to the grid.
   grid::CellValues<CellGeometry> cell_geometry;
   Buffer<double> centre_distance;  // m, one per cell place.
   Buffer<DistancesAtCurvaturePoints> curvature_point_distances;  // One per cell place.
+  Buffer<CellLiquidMoments> cell_liquid_moments;  // One per cell place: the liquid of all read particles.
   // The curvature cells of the distance to the surface (distance_to_surface_steps.h): the destination of each cell
   // place, the cell places listed by destination, and the start of each destination group.
   Buffer<std::uint32_t> curvature_cell_destinations;  // One per cell place.

@@ -120,11 +120,10 @@ std::unique_ptr<EquationScene> BuildLayeredTwoSizeLevelScene();
 // it.
 inline constexpr double kParticleSplitHeight = 0.25;
 
-// The layers that the particle field of BuildTwoLiquidParticleScene gives, from the field, not from the split height:
-// the boundary at kParticleSplitHeight with low_share 0.5, and the top surface where the all-liquids field crosses 0
-// above the highest cell of particles. `top_cell_width` is that cell's width, m: 0.05 m on the grid of one size level,
-// 0.1 m on the grid of two (the oil's top cells are big).
-Layers BuildParticleLayers(double top_cell_width);
+// The layers that the liquid of the particles of BuildTwoLiquidParticleScene fills: the boundary at
+// kParticleSplitHeight with low_share 0.5, and the top surface at kLayeredTopHeight, the face of the highest cell of
+// particles.
+Layers BuildParticleLayers();
 
 // Builds the scene of oil over water from particles in the open-top box on `built_grid`, through the public path:
 // BuildLayeredCellEighthParticles with a split at kParticleSplitHeight (water below it, oil from there up, cells to

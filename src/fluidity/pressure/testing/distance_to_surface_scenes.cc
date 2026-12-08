@@ -12,7 +12,9 @@
 
 #include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
+#include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
+#include "fluidity/grid/find_cell_at.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
@@ -28,6 +30,7 @@
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/smoothed_distance_math.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/testing/drop_scenes.h"
 #include "fluidity/pressure/testing/one_piece_scenes.h"
@@ -405,6 +408,7 @@ std::expected<std::unique_ptr<ReplayCall>, PressureFailure> BuildReplayCall(cons
   const grid::GridTables tables = scene.grid->tables(RunOn::kCpu);
   replay->corner_distance.assign(std::size_t{tables.block_count} * grid::kCornerPlacesPerBlock, 0.0);
   replay->centre_distance.assign(std::size_t{tables.block_count} * grid::kCellPlacesPerBlock, 0.0);
+  replay->cell_liquid_moments.resize(std::size_t{tables.block_count} * grid::kCellPlacesPerBlock);
   replay->records.resize(std::size_t{tables.block_count} * grid::kCellPlacesPerBlock);
   replay->call = {
       .tables = tables,
@@ -418,8 +422,70 @@ std::expected<std::unique_ptr<ReplayCall>, PressureFailure> BuildReplayCall(cons
       .curvature_rule = ComputeCurvatureRuleOfCase(distance_case),
       .corner_distance = replay->corner_distance.data(),
       .centre_distance = replay->centre_distance.data(),
+      .cell_liquid_moments = replay->cell_liquid_moments.data(),
   };
   return replay;
+}
+
+std::vector<CellLiquidMoments> BuildMomentsByScan(
+    std::span<const particles::ParticleFields> fields,
+    std::span<const std::uint8_t> is_read,
+    const grid::GridTables& tables
+) {
+  std::vector<CellLiquidMoments> moments(std::size_t{tables.block_count} * grid::kCellPlacesPerBlock);
+  for (std::size_t material = 0; material < fields.size(); ++material) {
+    if (is_read[material] == 0) {
+      continue;
+    }
+    for (std::size_t particle = 0; particle < fields[material].particle_count; ++particle) {
+      const Vec3 position = fields[material].position[particle];
+      const grid::CellPlaceIndex cell = grid::FindCellAt(tables, position);
+      if (cell.value == grid::kNoIndex) {
+        continue;
+      }
+      const double half_width =
+          0.5 * grid::ComputeCellWidth(tables.frame, particles::ToSizeLevel(fields[material].size_level[particle]));
+      const double volume = half_width * half_width * half_width;
+      const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+      CellLiquidMoments& cell_moments = moments[cell.value];
+      cell_moments.liquid_volume += volume;
+      cell_moments.liquid_moment.x += volume * (position.x - centre.x);
+      cell_moments.liquid_moment.y += volume * (position.y - centre.y);
+      cell_moments.liquid_moment.z += volume * (position.z - centre.z);
+    }
+  }
+  return moments;
+}
+
+double ComputeSmoothedDistanceByScan(
+    std::span<const CellLiquidMoments> moments,
+    const grid::GridTables& tables,
+    Vec3 point,
+    double smoothing_radius
+) {
+  double weight_sum = 0.0;
+  Vec3 weighted_position_sum = {.x = 0.0, .y = 0.0, .z = 0.0};
+  for (std::size_t place = 0; place < moments.size(); ++place) {
+    const grid::CellPlaceIndex cell = {.value = static_cast<std::uint32_t>(place)};
+    if (!grid::ComputeIsActiveCellPlace(tables, cell) || !(moments[place].liquid_volume > 0.0)) {
+      continue;
+    }
+    const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+    const Vec3 centroid = {
+        .x = centre.x + (moments[place].liquid_moment.x / moments[place].liquid_volume),
+        .y = centre.y + (moments[place].liquid_moment.y / moments[place].liquid_volume),
+        .z = centre.z + (moments[place].liquid_moment.z / moments[place].liquid_volume),
+    };
+    const Vec3 offset = point - centroid;
+    const double weighted_volume = moments[place].liquid_volume
+        * ComputeSmoothingWeight((offset.x * offset.x) + (offset.y * offset.y) + (offset.z * offset.z),
+                                 smoothing_radius * smoothing_radius);
+    weight_sum += weighted_volume;
+    weighted_position_sum.x += weighted_volume * centroid.x;
+    weighted_position_sum.y += weighted_volume * centroid.y;
+    weighted_position_sum.z += weighted_volume * centroid.z;
+  }
+  return ComputeSmoothedDistanceFromSums(point, weight_sum, weighted_position_sum, smoothing_radius);
 }
 
 }  // namespace fluidity::pressure

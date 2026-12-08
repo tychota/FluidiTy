@@ -4283,15 +4283,14 @@ $ d_"surf" (bold(x)) = min_p (|bold(x) - bold(x)_p| - r_p), $ <eq:distance-to-su
 
 where the minimum runs over the particles near $bold(x)$ and $r_p$ is the particle's radius: the number
 `particle_radius_in_cell_widths` times the width $h_l$ of the particle's size level $l$. The value is capped at two cell
-widths, so a point far from the liquid reads the cap and not the true distance; at a curvature point (@sec-tension) the
-cap is three cell widths, since a point of an air cell can lie 2.9 widths from the surface and a cap of two would cut
-it, and the cut would enter the second differences of the curvature. Only particles of counted materials
-are read: liquids, never gas markers or blocking materials, which reach this module as `SolidCoverage`. The particles
-near a point are found by walking the tree of cell blocks, from the biggest blocks that the ball of the cap plus the
-largest particle radius touches into their smaller blocks, and leaving out a block that is farther than the distance
-found so far plus that radius, not by looking at every particle. A minimum is exact in any order, so no ordering rule
-is needed, and the GPU, which runs one thread for each corner, centre and curvature point, gives the CPU's bits unless
-a value is NaN, which fails its item.
+widths, so a point far from the liquid reads the cap and not the true distance. This is the distance of the corners and
+of the cell centres; the curvature reads another field at its own points, described below. Only particles of counted
+materials are read: liquids, never gas markers or blocking materials, which reach this module as `SolidCoverage`.
+The particles near a point are found by walking the tree of cell blocks, from the biggest blocks that the ball of the
+cap plus the largest particle radius touches into their smaller blocks, and leaving out a block that is farther than the
+distance found so far plus that radius, not by looking at every particle. A minimum is exact in any order, so no
+ordering rule is needed, and the GPU, which runs one thread for each corner and centre, gives the CPU's bits unless a
+value is NaN, which fails its item.
 
 The radius is chosen so that no point inside a liquid cell reads as air. Every liquid cell holds about eight particles
 of its own size (@sec-adjust-count), each standing for one eighth of the cell. A corner of a cell is
@@ -4317,6 +4316,51 @@ widths on every axis: a layer or a tube of air one cell wide stays open, and a b
 below what the cell classification resolves. What stays open is a dent of the surface, a point whose outward
 neighbour is air: 0 to 3 cells in a drop of 16 cells.
 
+*A distance for the curvature.* The curvature of the surface (@sec-tension) is read from second differences of a
+distance field, at the centre of a cell and at 18 points around it, and the field of @eq:distance-to-surface is too
+rough for that. Its zero level is the surface of a union of balls half a cell wide, with the terraces of the particle
+lattice and the staircase of the cells, and the second differences turn a roughness of height $a$ and wavelength $L$
+into a curvature error of about $a (2 pi \/ L)^2$, which does not shrink with the radius $R$ of a drop, so the relative
+error grows like $R$. Redistancing cannot help, since every redistancing keeps the zero level it starts from: even the
+exact distance to the union of balls gives a drop of 8 cell widths a pressure inside that is off by 430 % at its worst
+cell, and a drop of 16 widths by 990 %. So the curvature records hold a smoothed particle distance. Each cell place
+keeps the liquid of the particles inside it, $V_c = sum_p V_p$ and $bold(M)_c = sum_p V_p (bold(x)_p - bold(c))$ with
+$V_p = (h_p \/ 2)^3$ the rest volume of a particle of size level width $h_p$ and $bold(c)$ the cell centre
+(`CellLiquidMoments`, 32 bytes), so the liquid centroid of the cell is $bold(m)_c = bold(c) + bold(M)_c \/ V_c$. At a
+point $bold(x)$, with the smoothing radius $s = 4 h$ and $h$ the width of the cell whose record is being filled, the
+cells whose centroid lies within $s$ of $bold(x)$ give
+
+$ W = sum_c V_c k_c, quad bold(S) = sum_c V_c k_c bold(m)_c, $
+
+with the weight $k_c = (1 - |bold(x) - bold(m)_c|^2 \/ s^2)^3$,
+
+and $rho = |bold(x) - bold(S) \/ W|$ is the distance from $bold(x)$ to the weighted centre of the liquid around it. For
+a half-space of continuous liquid seen from the height $D$ above its surface (negative inside), $rho \/ s = G(b)$ with
+$b = -D \/ s$ and
+
+$ G(b) = (1 - b^2)^5 / (10 (Q(b) + 128 \/ 315)), $
+
+$ Q(t) = t - 4 t^3 \/ 3 + 6 t^5 \/ 5 - 4 t^7 \/ 7 + t^9 \/ 9, $
+
+which falls from 1 at $b = -1$ to $0$ at $b = 1$ and is $315 \/ 1280 = 0.246$ at $b = 0$. The distance is $d_s = -b s$,
+with $b$ found from $G(b) = rho \/ s$ by 60 bisection steps (a fixed count, no table, the same bits on the CPU and the
+GPU), and $d_s = s$ when no liquid is in reach. It is the distance exactly for a plane of continuous liquid; for a
+sphere the level sets are spheres by symmetry, so the second differences read $2 \/ r$ as they do for $|bold(x)| - R$,
+and the crossing interpolation does the rest. With the liquid of each cell taken at its centroid, the error against the
+true height is $+0.04 h$ at the surface, $+0.13 h$ at 1.5 widths out, $+0.28 h$ at 2.5 widths out and $-0.08 h$ at 2.5
+widths in: smooth, so the gradient of the 18 points stays 0.95 to 1.06 long, and every air cell beside a drop passes the
+guard of @sec-tension. Roughness shorter than $s$ is smoothed away; a radius of 3 widths left a pressure error inside a
+drop of 7 % and 20 % at 8 and 16 widths, and a radius of 5 widths shrank a small drop. The value of a record is read
+from about 268 cell places, so a curvature cell costs about 5,100 reads. The centre of the record, and not the centre
+distance of the cell, is the middle of the second differences and the weight of the curvatures at the crossing of a
+liquid-to-air connection, so a pressure stage never mixes two fields. What the smoothing cannot do is to see a feature
+smaller than about 4 widths, or within about 4 widths of another surface: a drop of 4 widths reads 8 % too small, and
+the field between two drops one width apart belongs to neither (docs/known-open-physics.md). A drop from particles
+reaches the pressure of 2 $sigma \/ R$ inside within 2.5 % at 8 widths and 3.5 % at 16 widths for the cells 3 widths or
+more inside the surface, within 2 % on average over all cells, and its worst cell, at the surface, is off by 34 % and 50
+%: the roughness of particles half a cell apart is a floor that a smoother particle surface, not a better distance,
+would lower.
+
 *Two liquids that do not mix.* For each liquid material that touches another, the same distance is computed from that
 material's particles only, in a field of its own. Between two materials $a < b$ the distance to their boundary is
 $(d_a - d_b) \/ 2$, at corners and at centres: negative on the side of $a$. A face piece between two liquid cells
@@ -4324,9 +4368,9 @@ whose two centre values differ in sign is crossed by the boundary, and the bound
 \/ (b_"low" - b_"high")$ of the way from the low centre to the high centre, where $b_"low"$ and $b_"high"$ are the
 boundary distances at the two centres. The `low_share` is raised to at least 0.05 like the liquid share below. The
 curvature of the boundary is read as in @sec-tension from the boundary distance, in the low cell, signed so that it is
-positive when the low liquid bulges out. A cell within two cell widths of the boundary, on either side, therefore also
-gets its distances at the curvature points. The density in series and the jump across such a boundary follow Kang,
-Fedkiw and Liu [24] (@sec-pressure).
+positive when the low liquid bulges out. A cell within two touching steps of a cell of the other sign of the one
+material's distance, on either side, therefore also gets its smoothed distances at the curvature points. The density in
+series and the jump across such a boundary follow Kang, Fedkiw and Liu [24] (@sec-pressure).
 
 *Liquid cells and their volumes.* A cell is `kLiquid` when the distance at its centre is negative and its
 `filled_volume` is positive. To find that volume, the cell is cut into six tetrahedra that share the diagonal from
@@ -4448,9 +4492,11 @@ the surface-tension steps need, and the step limit that goes with it, are in @se
     fails (`kInternalFault`). When several fail, the one reported is the first in the fixed order
     of @sec-conventions. On failure the mark stays 0, so no snapshot of these buffers is valid and every later reader
     fails with `kWrongStageOrder`.],
-  ("1", [Distance to the surface], [At every corner, centre and curvature point that a later step reads, take the
-    minimum of @eq:distance-to-surface over the particles of the counted materials in the 27 blocks around the
-    point's block, capped at two cell widths, and at three at a curvature point.]),
+  ("1", [Distance to the surface], [At every corner and centre that a later step reads, take the minimum of
+    @eq:distance-to-surface over the particles of the counted materials in the 27 blocks around the point's block,
+    capped at two cell widths. At the centre and the 18 curvature points of each curvature cell, take the smoothed
+    particle distance $d_s$ of the cell liquid moments within four cell widths of the cell, which a first pass over
+    every cell place of the grid has summed.]),
   ("1b", [Boundary between two liquids], [For each liquid material that touches another, repeat step 1 with that
     material's particles only. Between materials $a < b$ the boundary distance is $(d_a - d_b) \/ 2$, at corners and
     centres. A face piece between two `kLiquid` cells whose centre values differ in sign is crossed: its `low_share` is
@@ -4486,13 +4532,15 @@ the surface-tension steps need, and the step limit that goes with it, are in @se
     when any corner has a liquid distance above 0, else neither.]),
   ("5", [Pressure distance], [For a face piece between two liquid cells, `pressure_distance` is `center_distance`.
     For one between a liquid cell and an air cell, take the `liquid_share` of @eq:liquid-share, raise it to the
-    floor of 0.05 (counting each raise in `lengthened_distance_count`) and multiply it by `center_distance`.]),
-  ("6", [Curvature], [For every liquid cell that touches air, and for every `kAir` cell that touches liquid, from its
-    centre distance and its 18 curvature points at the cell's own width, take the gradient and the second derivatives
-    by centred differences and form the curvature of @eq:curvature. A gradient of a liquid cell shorter than `1e-8` is
-    `kSurfaceDirectionUnclear`. An air cell takes the curvature only when the length of its gradient, from the six face
-    points, is at least 0.9; otherwise it has no curvature, and no failure. A cell that has a curvature has
-    `has_surface_curvature` true; every other cell holds 0 and false.]),
+    floor of 0.05 (counting each raise in `lengthened_distance_count`) and multiply it by `center_distance`. The two
+    centre values of @eq:liquid-share are the smoothed centres of the two cells' curvature records when a cell has one
+    and its sign is the sign of the centre distance, else the centre distances.]),
+  ("6", [Curvature], [For every liquid cell that touches air, and for every `kAir` cell that touches liquid, from the
+    centre and the 18 curvature points of its record (smoothed distances) at the cell's own width, take the gradient
+    and the second derivatives by centred differences and form the curvature of @eq:curvature. A gradient of a liquid
+    cell shorter than `1e-8` is `kSurfaceDirectionUnclear`. An air cell takes the curvature only when the length of its
+    gradient, from the six face points, is at least 0.9; otherwise it has no curvature, and no failure. A cell that has
+    a curvature has `has_surface_curvature` true; every other cell holds 0 and false.]),
   ("7", [Step limit], [Over the surface cells, take $sqrt((rho_"low" + rho_"high") h^3 \/ (4 pi sigma))$, a quarter
     of the period of the shortest surface wave a cell can hold, and keep the smallest. A `step_duration` above it is
     `kStepTooLongForSurfaceTension`.]),

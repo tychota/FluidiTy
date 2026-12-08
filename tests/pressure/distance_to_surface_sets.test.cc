@@ -25,6 +25,7 @@
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_piece_support.h"
 #include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/grid/touching_cells.h"
 #include "fluidity/particles/add_particles.h"
 #include "fluidity/particles/group_particles_by_block.h"
 #include "fluidity/particles/particle_fields.h"
@@ -34,9 +35,12 @@
 #include "fluidity/pressure/distance_to_surface_steps.h"
 #include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_buffers_access.h"
+#include "fluidity/pressure/smoothed_distance_math.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/testing/corner_places_reference.h"
 #include "fluidity/pressure/testing/curvature_cells_reference.h"
+#include "fluidity/pressure/testing/distance_to_surface_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
@@ -49,6 +53,7 @@ constexpr double kPlaneZLimit = 1.0;  // m: the cells with centre below it hold 
 constexpr double kEveryCellZLimit = 100.0;  // m: every cell holds particles.
 constexpr double kRadiusInWidths = 0.5;
 constexpr double kSurfaceTension = 0.0728;  // N/m.
+constexpr double kSmoothedDistanceTolerance = 1e-12;  // m: the sums of the walk and of the scan differ in order only.
 
 std::vector<particles::MaterialParticlesSettings> BuildTwoLiquids() {
   return {
@@ -206,47 +211,75 @@ struct Counts {
   std::size_t curvature_cell_count = 0;
   std::size_t near_surface_cell_count = 0;
   int grid_with_air_across_size_step_count = 0;  // Grids where "same size level only" leaves a cell out.
-  // Curvature points whose scanned distance is above 2 widths of their cell, including those above 3 widths that the
-  // cap cuts: the points that a cap of 2 widths would cut and the cap of 3 widths keeps (up to 3 widths).
-  std::size_t point_beyond_two_widths_count = 0;
+  // Curvature records whose cell lies across a size step from a cell of another size level: the smoothed distance
+  // reads coarse and fine cells together there.
+  std::size_t record_across_size_step_count = 0;
 };
 
-// Checks, to the bit, the centre distance of every cell place and the distance at every curvature point of every
-// record of `distances` against a scan of every particle. The centres are capped at 2 widths of the cell's own block
-// (ComputeDistanceCap) and the curvature points at kCurvaturePointCapInWidths widths
-// (ComputeCurvaturePointDistanceCap). These are the points where the pruned walk explores the most: on a half-filled
-// grid the air above the liquid reaches the cap. `counts` gets the number of points the scan puts more than 2
-// widths out.
+// Says whether the cell of `record` has a face piece whose other cell is of another size level.
+bool ComputeIsAcrossSizeStep(const grid::GridTables& tables, const DistancesAtCurvaturePoints& record) {
+  const grid::CellFacePieces pieces = grid::FindFacePieces(tables, record.cell_index);
+  const grid::SizeLevel own_level = grid::ToSizeLevel(tables, grid::ToCellBlockIndex(record.cell_index));
+  for (int piece = 0; piece < pieces.count; ++piece) {
+    const grid::CellPlaceIndex low = grid::FindCellLow(tables, pieces.faces[piece]);
+    const grid::CellPlaceIndex high = grid::FindCellHigh(tables, pieces.faces[piece]);
+    const grid::CellPlaceIndex other = low.value == record.cell_index.value ? high : low;
+    if (other.value != grid::kNoIndex && grid::ToSizeLevel(tables, grid::ToCellBlockIndex(other)) != own_level) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Checks, to the bit, the centre distance of every cell place against a scan of every particle, capped at 2 widths of
+// the cell's own block (ComputeDistanceCap), and the cell liquid moments of every cell place against the moments of a
+// scan of every particle; then the centre and the 18 curvature points of every record of `distances` against the
+// smoothed distance of the scan's moments (ComputeSmoothedDistanceByScan, radius 4 widths of the record's cell), within
+// kSmoothedDistanceTolerance: the walk sums the cells in the order of the block tree and the scan in place order.
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 // clang-tidy: each ASSERT_ macro expands to a branch, and this check compares every place of a grid in loops.
-void CheckCentresAndCurvaturePointsAgainstScan(
+void CheckCentresAndRecordsAgainstScan(
     const grid::GridTables& tables,
     const particles::ParticleFields& fields,
     const SurfaceDistances& distances,
+    const Buffer<CellLiquidMoments>& cell_liquid_moments,
     std::size_t grid_index,
     Counts& counts
 ) {
-  const auto centre_cap_of_cell = [&tables](grid::CellPlaceIndex cell) {
-    return ComputeDistanceCap(tables, grid::ToCellBlockIndex(cell).value);
-  };
-  const auto point_cap_of_cell = [&tables](grid::CellPlaceIndex cell) {
-    return ComputeCurvaturePointDistanceCap(tables, grid::ToCellBlockIndex(cell).value);
-  };
   const std::uint32_t cell_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
   for (std::uint32_t place = 0; place < cell_count; ++place) {
     const grid::CellPlaceIndex cell = {.value = place};
     const double expected = std::min(
         ComputeDistanceByScan(fields, tables.frame, grid::ComputeCellCenter(tables, cell)),
-        centre_cap_of_cell(cell)
+        ComputeDistanceCap(tables, grid::ToCellBlockIndex(cell).value)
     );
     ASSERT_EQ(ToBits(distances.at_centers->data()[place]), ToBits(expected))
         << "grid " << grid_index << " cell place " << place;
+  }
+  const std::array<particles::ParticleFields, 1> field_list = {fields};
+  const std::array<std::uint8_t, 1> is_read = {1};
+  const std::vector<CellLiquidMoments> moments = BuildMomentsByScan(field_list, is_read, tables);
+  for (std::uint32_t place = 0; place < cell_count; ++place) {
+    const CellLiquidMoments& held = cell_liquid_moments.data()[place];
+    ASSERT_EQ(ToBits(held.liquid_volume), ToBits(moments[place].liquid_volume))
+        << "grid " << grid_index << " cell place " << place;
+    ASSERT_EQ(ToBits(held.liquid_moment.x), ToBits(moments[place].liquid_moment.x)) << "grid " << grid_index;
+    ASSERT_EQ(ToBits(held.liquid_moment.y), ToBits(moments[place].liquid_moment.y)) << "grid " << grid_index;
+    ASSERT_EQ(ToBits(held.liquid_moment.z), ToBits(moments[place].liquid_moment.z)) << "grid " << grid_index;
   }
   for (const DistancesAtCurvaturePoints& record : distances.around_surface_cells) {
     const grid::CellPlaceIndex cell = record.cell_index;
     const double cell_width =
         grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
+    const double smoothing_radius = kSmoothingRadiusInWidths * cell_width;
     const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+    ASSERT_NEAR(
+        record.centre_distance,
+        ComputeSmoothedDistanceByScan(moments, tables, centre, smoothing_radius),
+        kSmoothedDistanceTolerance
+    ) << "grid "
+      << grid_index << " cell place " << cell.value << " centre";
+    counts.record_across_size_step_count += ComputeIsAcrossSizeStep(tables, record) ? 1U : 0U;
     for (int point = 0; point < kCurvaturePointCount; ++point) {
       const grid::CellCoord offset = ToCurvaturePointOffset(point);
       const Vec3 position = {
@@ -254,20 +287,19 @@ void CheckCentresAndCurvaturePointsAgainstScan(
           .y = centre.y + (static_cast<double>(offset.y) * cell_width),
           .z = centre.z + (static_cast<double>(offset.z) * cell_width),
       };
-      const double scanned = ComputeDistanceByScan(fields, tables.frame, position);
-      const double expected = std::min(scanned, point_cap_of_cell(cell));
-      if (scanned > centre_cap_of_cell(cell)) {
-        ++counts.point_beyond_two_widths_count;
-      }
-      ASSERT_EQ(ToBits(record.distance[point]), ToBits(expected))
-          << "grid " << grid_index << " cell place " << cell.value << " point " << point;
+      ASSERT_NEAR(
+          record.distance[point],
+          ComputeSmoothedDistanceByScan(moments, tables, position, smoothing_radius),
+          kSmoothedDistanceTolerance
+      ) << "grid "
+        << grid_index << " cell place " << cell.value << " point " << point;
     }
   }
 }
 // NOLINTEND(readability-function-cognitive-complexity)
 
-// Checks the liquid-beside-air cells of the all-liquids field against Task 20's reference and the near-surface cells of
-// the field of material 0 alone.
+// Checks the liquid-beside-air cells of the all-liquids field against Task 20's reference and the cells within two
+// steps of the surface of the field of material 0 alone.
 void CheckCurvatureCells(GridScene& scene, std::size_t grid_index, Counts& counts) {
   const grid::GridTables tables = scene.whole->tables(RunOn::kCpu);
   const particles::ParticleFields fields = ReadMaterialZero(scene);
@@ -277,7 +309,14 @@ void CheckCurvatureCells(GridScene& scene, std::size_t grid_index, Counts& count
   const std::array<std::uint8_t, 2> mask = {1, 0};
   const auto all_liquids = ComputeDistanceToSurface(BuildInputs(scene, mask), *scene.held.buffers);
   ASSERT_TRUE(all_liquids.has_value()) << "grid " << grid_index;
-  CheckCentresAndCurvaturePointsAgainstScan(tables, fields, *all_liquids, grid_index, counts);
+  CheckCentresAndRecordsAgainstScan(
+      tables,
+      fields,
+      *all_liquids,
+      ToPressureArrays(*scene.held.buffers).cell_liquid_moments,
+      grid_index,
+      counts
+  );
   const std::vector<grid::CellId> actual = ToCellIds(tables, all_liquids->around_surface_cells);
   const auto beside_air =
       FindFirstCurvatureCellDifference(CurvatureCellRule::kLiquidBesideAir, scene.frame, scene.cells, scan, actual);
@@ -295,10 +334,15 @@ void CheckCurvatureCells(GridScene& scene, std::size_t grid_index, Counts& count
   one_material.material_index = 0;
   const auto material_zero = ComputeDistanceToSurface(one_material, *scene.held.buffers);
   ASSERT_TRUE(material_zero.has_value()) << "grid " << grid_index;
-  // The near-surface cells reach air cells up to 2 widths from the surface, whose points lie 2 to 3 widths out: the
-  // points that the cap of 3 widths keeps and a cap of 2 would cut. Only material 0 holds particles, so the scan of
-  // the all-liquids field is the reference of this field too.
-  CheckCentresAndCurvaturePointsAgainstScan(tables, fields, *material_zero, grid_index, counts);
+  // Only material 0 holds particles, so the scan of the all-liquids field is the reference of this field too.
+  CheckCentresAndRecordsAgainstScan(
+      tables,
+      fields,
+      *material_zero,
+      ToPressureArrays(*scene.held.buffers).one_material_cell_liquid_moments[0],
+      grid_index,
+      counts
+  );
   const std::vector<grid::CellId> actual_near = ToCellIds(tables, material_zero->around_surface_cells);
   const auto near_surface =
       FindFirstCurvatureCellDifference(CurvatureCellRule::kNearSurface, scene.frame, scene.cells, scan, actual_near);
@@ -341,6 +385,7 @@ void CheckRangeAgainstWholeGrid(GridScene& scene, std::size_t grid_index) {
     ASSERT_LT(next, ranged->around_surface_cells.size()) << "grid " << grid_index;
     const DistancesAtCurvaturePoints& ranged_record = ranged->around_surface_cells[next];
     ASSERT_EQ(ranged_record.cell_index.value, record.cell_index.value) << "grid " << grid_index;
+    ASSERT_EQ(ToBits(ranged_record.centre_distance), ToBits(record.centre_distance)) << "grid " << grid_index;
     for (int point = 0; point < kCurvaturePointCount; ++point) {
       ASSERT_EQ(ToBits(ranged_record.distance[point]), ToBits(record.distance[point]))
           << "grid " << grid_index << " cell place " << record.cell_index.value << " point " << point;
@@ -387,7 +432,7 @@ TEST(DistanceToSurfaceOnRandomGrids, CurvatureCellsFollowTask20AndRangesFollowTh
   EXPECT_GT(counts.curvature_cell_count, 0U);
   EXPECT_GT(counts.near_surface_cell_count, 0U);
   EXPECT_GT(counts.grid_with_air_across_size_step_count, 0);
-  EXPECT_GT(counts.point_beyond_two_widths_count, 0U);
+  EXPECT_GT(counts.record_across_size_step_count, 0U);
 }
 
 // Material 0 of `scene` as a list of particles, taken in the order of `order` (an index list over the particles).
@@ -411,8 +456,9 @@ BuildParticleListInOrder(const GridScene& scene, std::span<const std::size_t> or
 // clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this test compares every place of three fills.
 TEST(DistanceToSurfaceOnRandomGrids, ParticleOrderPermuted_SameFields) {
   // The particles of a random grid added in the order of the grouping, in the reverse order and in a stride order, are
-  // grouped into the same blocks with another order inside each block: the corners, the centres and the curvature
-  // records are the same to the bit, since the minimum over the particles does not depend on their order.
+  // grouped into the same blocks with another order inside each block: the corners and the centres are the same to the
+  // bit, since the minimum over the particles does not depend on their order; the curvature records agree to
+  // kSmoothedDistanceTolerance, since each cell's moments are sums over its particles, taken in the order of the run.
   constexpr std::size_t kGridIndex = 13;
   const std::unique_ptr<GridScene> scene = BuildGridScene(kGridIndex, kPlaneZLimit);
   ASSERT_NE(scene, nullptr);
@@ -476,10 +522,17 @@ TEST(DistanceToSurfaceOnRandomGrids, ParticleOrderPermuted_SameFields) {
     ASSERT_EQ(distances->around_surface_cells.size(), first_records.size()) << "order " << order_index;
     for (std::size_t record = 0; record < first_records.size(); ++record) {
       ASSERT_EQ(distances->around_surface_cells[record].cell_index.value, first_records[record].cell_index.value);
+      ASSERT_NEAR(
+          distances->around_surface_cells[record].centre_distance,
+          first_records[record].centre_distance,
+          kSmoothedDistanceTolerance
+      ) << "order "
+        << order_index << " record " << record;
       for (int point = 0; point < kCurvaturePointCount; ++point) {
-        ASSERT_EQ(
-            ToBits(distances->around_surface_cells[record].distance[point]),
-            ToBits(first_records[record].distance[point])
+        ASSERT_NEAR(
+            distances->around_surface_cells[record].distance[point],
+            first_records[record].distance[point],
+            kSmoothedDistanceTolerance
         ) << "order "
           << order_index << " record " << record << " point " << point;
       }

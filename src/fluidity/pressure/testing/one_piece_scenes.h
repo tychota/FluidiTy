@@ -17,8 +17,9 @@
 //   bath     an open-top box of liquid with one driven plane
 // Owns:    kOnePieceStepDuration, ColumnLayout, kColumnCellWidth, BuildColumnScene, kBathWidth, kBathDepth,
 //          kPlaneSpeed, BuildDrivenSolidScene, kParticleJitterInCellWidths, kParticleJitterSeed,
-//          BuildDropFromParticlesScene
-// Uses:    CPU-only guard (base/cpu_only.h), EquationScene, EighthJitter (pressure/testing/pressure_scenes.h)
+//          BuildDropFromParticlesScene, BuildTwoDropsFromParticlesScene
+// Uses:    CPU-only guard (base/cpu_only.h), EquationScene, EighthJitter (pressure/testing/pressure_scenes.h),
+//          TwoDropCase (pressure/testing/drop_scenes.h)
 // Implementation uses: BuildLiquidScene, kDropCellWidth (pressure/testing/drop_scenes.h), BuildDistanceScene,
 //          ComputeDistanceToSurface (pressure/testing/distance_to_surface_scenes.h)
 // Used by: the tests of the pressure module (the library fluidity_pressure_test_support), never the library itself
@@ -32,6 +33,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "fluidity/pressure/testing/drop_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
@@ -69,5 +71,10 @@ inline constexpr std::uint64_t kParticleJitterSeed = 20261208;  // Fixes the jit
 // on the CPU for the all-liquids field with surface tension, then FindLiquidSurface as every other drop. Null when a
 // builder or a stage failed.
 std::unique_ptr<EquationScene> BuildDropFromParticlesScene(std::int32_t radius_in_cells, const EighthJitter& jitter);
+
+// Builds the scene of two drops of `drop_case` from particles, as BuildDropFromParticlesScene builds one, in the box of
+// ComputeTwoDropCellCounts cells. Null when a builder or a stage failed.
+std::unique_ptr<EquationScene>
+BuildTwoDropsFromParticlesScene(const TwoDropCase& drop_case, const EighthJitter& jitter);
 
 }  // namespace fluidity::pressure

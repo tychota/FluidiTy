@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
-#include <numbers>
 #include <optional>
 #include <span>
 #include <utility>
@@ -382,24 +381,16 @@ std::unique_ptr<EquationScene> BuildLayeredTwoSizeLevelScene() {
   return BuildTwoLiquidScene(BuildLayeredTwoSizeLevelGrid(RunOn::kCpu), 2);
 }
 
-// The layers that the particle field of the scenes below gives, from the field, not from the split height. Particles
-// sit at a quarter width from the centre of their cell, with radius half a width, so the distance field at a cell
-// centre is (distance to the nearest particle) - radius. Of the water's field and the oil's field, which mirror each
-// other about z = kParticleSplitHeight, the boundary distance (water - oil) / 2 is 0 at the split, and the two cell
-// centres 0.025 m below and above it have it equal and opposite: low_share 0.5. The top surface lies where the
-// all-liquids field crosses 0 between the centre of the highest cell of particles (its value -(1/2 - sqrt(3)/4) w for
-// a cell width w, the nearest particle being sqrt(3) w / 4 away) and the centre of the air cell above it (its value
-// sqrt((3/4)^2 + 2 (1/4)^2) w - w/2, the nearest particle being 3/4 w up and 1/4 w to the side in x and y), one width
-// apart: linear between the two, which is 0.169 of a width above the centre of the highest cell. `top_cell_width` is
-// that cell's width, m: 0.05 m on the grid of one size level, 0.1 m on the grid of two (the oil's top cells are big).
-Layers BuildParticleLayers(double top_cell_width) {
-  const double value_in_cell = (0.5 - (std::numbers::sqrt3 / 4.0));  // In widths, the field's value is minus this.
-  const double value_in_air_cell = std::sqrt((0.75 * 0.75) + (2.0 * 0.25 * 0.25)) - 0.5;  // In widths.
-  const double crossing_in_widths = value_in_cell / (value_in_cell + value_in_air_cell);
-  const double top_cell_centre = kLayeredTopHeight - (top_cell_width / 2.0);  // m.
+// The layers that the liquid of the particles of the scenes below fills: the boundary at kParticleSplitHeight, where
+// the water's particles end and the oil's begin, with low_share 0.5 (the two cell centres 0.025 m below and above it
+// are equally far from it), and the top surface at kLayeredTopHeight, the top face of the highest cell of particles.
+// These are the surfaces of the continuous liquid that the particles stand for; the distance read from the particles
+// puts the free surface of the box's walls-bounded columns elsewhere (docs/known-open-physics.md, "A free surface read
+// from the particle field beside a wall").
+Layers BuildParticleLayers() {
   return {
       .boundary_height = kParticleSplitHeight,
-      .top_height = top_cell_centre + (crossing_in_widths * top_cell_width),
+      .top_height = kLayeredTopHeight,
       .low_share = 0.5,
   };
 }

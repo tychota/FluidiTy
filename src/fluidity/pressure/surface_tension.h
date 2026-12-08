@@ -24,6 +24,7 @@
 #pragma once
 
 #include <cassert>
+#include <cstddef>
 #include <numbers>
 
 #include "fluidity/base/cpu_and_gpu.h"
@@ -36,6 +37,9 @@ namespace fluidity::pressure {
 // The number of curvature points of a cell: 18.
 inline constexpr int kCurvaturePointCount = 18;
 
+// The number of distances a curvature record holds: the cell's centre and its 18 curvature points.
+inline constexpr int kCurvatureValueCount = kCurvaturePointCount + 1;
+
 // No unit. A gradient shorter than this has no direction: ComputeSurfaceCurvature gives kSurfaceDirectionUnclear.
 inline constexpr double kMinSurfaceGradient = 1e-8;
 
@@ -47,23 +51,31 @@ inline constexpr double kMinSurfaceGradient = 1e-8;
 // are 1 width apart, 0.37 at 1.5 widths, 0.5 at 2 and 0.75 at 2.5, and the curvature there is not the curvature of
 // either surface
 // (-22,800 1/m where 2 / R is 250 1/m). Of an exact distance field (|x| - R), 0.9 keeps every cell of a clean field
-// with room to spare and drops those cells. The field that particles give is not exact inside the liquid, and there
-// the guard drops every air cell beside the surface at R = 8 widths (0 of 744 pass; the largest gradient length is
-// 0.70, 0.88 with jittered particles): see the entry "A curvature read from the particle field" in
-// docs/known-open-physics.md.
+// with room to spare and drops those cells. The smoothed particle distance that particles give (pressure/
+// smoothed_distance_math.h) is a distance to within a few hundredths of a width near the surface: on a drop of 8 and of
+// 16 widths radius from particles every air cell beside the surface has a gradient length of 0.94 to 1.06 and passes.
+// Where the smoothing reads two surfaces within 4 widths of each other the length falls and the guard drops the cell:
+// see the entry "The limit of a smoothed particle distance" in docs/known-open-physics.md.
 inline constexpr double kMinAirGradientLength = 0.9;
 
-// The distances around one surface cell. The CUDA compiler does not index a std::array, so the 18 values are a plain
-// C array.
+// The distances around one surface cell: the smoothed particle distance (pressure/smoothed_distance_math.h) at the
+// cell's centre and at its 18 curvature points, all read from the liquid in a ball of 4 widths of the cell around the
+// point, so the second differences of ComputeSurfaceCurvature read one field. The CUDA compiler does not index a
+// std::array, so the 18 values are a plain C array.
 // NOLINTBEGIN(modernize-avoid-c-arrays)
 struct DistancesAtCurvaturePoints {
   grid::CellPlaceIndex cell_index;  // The surface cell, valid for one grid version only.
+  // m, the distance at the cell centre. It is the second difference's own centre, and the weight of the curvatures at
+  // the crossing of a connection comes from it, so a pressure stage never mixes it with another field's centre.
+  double centre_distance;
   // m, distance_to_surface at each curvature point, in the order of ToCurvaturePointOffset.
   double distance[kCurvaturePointCount];
 };
 // NOLINTEND(modernize-avoid-c-arrays)
-// A GPU half writes this record and the CPU reads it back: cell_index at 0, distance at 8.
-static_assert(sizeof(DistancesAtCurvaturePoints) == 152, "the CPU and the GPU read one layout");
+// A GPU half writes this record and the CPU reads it back: cell_index at 0, centre_distance at 8, distance at 16.
+static_assert(sizeof(DistancesAtCurvaturePoints) == 160, "the CPU and the GPU read one layout");
+static_assert(offsetof(DistancesAtCurvaturePoints, centre_distance) == 8, "the CPU and the GPU read one layout");
+static_assert(offsetof(DistancesAtCurvaturePoints, distance) == 16, "the CPU and the GPU read one layout");
 
 // The offset of curvature point `point` from the cell's centre, in units of the cell's width. Each coordinate is in
 // {-1, 0, 1}. The points go by z, then y, then x, and leave out the centre and the 8 corners. The lowest layer

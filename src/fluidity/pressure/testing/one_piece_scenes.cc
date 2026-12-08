@@ -6,6 +6,7 @@
 #include <expected>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "fluidity/base/axis.h"
 #include "fluidity/base/run_on.h"
@@ -113,10 +114,19 @@ std::unique_ptr<EquationScene> BuildDrivenSolidScene() {
   );
 }
 
-std::unique_ptr<EquationScene> BuildDropFromParticlesScene(std::int32_t radius_in_cells, const EighthJitter& jitter) {
-  const DropShape drop = BuildDropShape(radius_in_cells);
-  const std::int32_t cell_count = ComputeDropCellCount(radius_in_cells);
-  const grid::CellCoord cell_counts = {.x = cell_count, .y = cell_count, .z = cell_count};
+namespace {
+
+// For this file only: the scene of the particles of `drops`, in a box of `cell_counts` cells of kDropCellWidth with
+// surface tension and no solid: 8 particles in each cell whose centre is inside a drop (lattice or moved by `jitter`),
+// ComputeDistanceToSurface on the CPU for the all-liquids field, then FindLiquidSurface from that field. The formula
+// `distance_to_surface` and its context give the scene's own reference field; the measured field replaces it.
+std::unique_ptr<EquationScene> BuildSceneOfDropsFromParticles(
+    const std::vector<DropShape>& drops,
+    SurfaceDistanceFunction distance_to_surface,
+    const void* surface_context,
+    const grid::CellCoord& cell_counts,
+    const EighthJitter& jitter
+) {
   const DistanceCase distance_case = {
       .name = "DropFromParticles",
       .grid_kind = DistanceGridKind::kBox,
@@ -125,7 +135,7 @@ std::unique_ptr<EquationScene> BuildDropFromParticlesScene(std::int32_t radius_i
       .material_is_counted = {1, 1},
       .material_index = kAllLiquidMaterials,
       .surface_tension_max = kDropSurfaceTension,
-      .drops = {drop},
+      .drops = drops,
       .particle_jitter = jitter,
   };
   const std::expected<std::unique_ptr<DistanceScene>, PressureFailure> particles_scene =
@@ -145,8 +155,8 @@ std::unique_ptr<EquationScene> BuildDropFromParticlesScene(std::int32_t radius_i
     return nullptr;
   }
   const SceneSpec spec = {
-      .distance_to_surface = ComputeDistanceToDropSurface,
-      .surface_context = &drop,
+      .distance_to_surface = distance_to_surface,
+      .surface_context = surface_context,
       .surface_tension_max = kDropSurfaceTension,
       .distance_to_solid = ComputeDistanceToAbsentSolid,
       .solid_normal_velocity = nullptr,
@@ -162,6 +172,32 @@ std::unique_ptr<EquationScene> BuildDropFromParticlesScene(std::int32_t radius_i
   }
   scene->arrays.surface_tension_with_air = kDropSurfaceTension;
   return scene;
+}
+
+}  // namespace
+
+std::unique_ptr<EquationScene> BuildDropFromParticlesScene(std::int32_t radius_in_cells, const EighthJitter& jitter) {
+  const DropShape drop = BuildDropShape(radius_in_cells);
+  const std::int32_t cell_count = ComputeDropCellCount(radius_in_cells);
+  return BuildSceneOfDropsFromParticles(
+      {drop},
+      ComputeDistanceToDropSurface,
+      &drop,
+      {.x = cell_count, .y = cell_count, .z = cell_count},
+      jitter
+  );
+}
+
+std::unique_ptr<EquationScene>
+BuildTwoDropsFromParticlesScene(const TwoDropCase& drop_case, const EighthJitter& jitter) {
+  const TwoDropShapes drops = BuildTwoDropShapes(drop_case);
+  return BuildSceneOfDropsFromParticles(
+      {drops.first, drops.second},
+      ComputeDistanceToTwoDropSurfaces,
+      &drops,
+      ComputeTwoDropCellCounts(drop_case),
+      jitter
+  );
 }
 
 }  // namespace fluidity::pressure

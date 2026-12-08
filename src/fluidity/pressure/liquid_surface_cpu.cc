@@ -540,6 +540,8 @@ FindLiquidSurface(const LiquidSurfaceInputs& inputs, PressureBuffers& buffers) {
       .face_pieces = arrays.face_piece_geometry.data(),
       .cell_eighths = inputs.has_viscous_ingredient ? arrays.cell_eighths.data() : nullptr,
       .face_piece_centres = inputs.has_viscous_ingredient ? arrays.face_piece_centres.data() : nullptr,
+      .curvature_records = inputs.distance_to_surface.around_surface_cells.data(),
+      .curvature_record_count = inputs.distance_to_surface.around_surface_cells.size(),
   };
   const CurvatureCall curvature = {
       .records = inputs.distance_to_surface.around_surface_cells.data(),

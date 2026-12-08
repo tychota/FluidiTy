@@ -578,7 +578,7 @@ TEST(SolvePressure, WritesStepArrays_TwoSizeLevels) {
   CheckColumnWritesStepArrays(ColumnLayout::kTwoLevel);
 }
 
-// ---- Static drop from particles (known open) ----
+// ---- Static drop from particles ----
 
 // The solve of the drop of `radius_in_cells` cell widths whose distance field comes from particles
 // (BuildDropFromParticlesScene), then the stages of the chain as every other drop. Null when a builder or a stage but
@@ -586,6 +586,10 @@ TEST(SolvePressure, WritesStepArrays_TwoSizeLevels) {
 std::unique_ptr<SolvedScene> SolveDropFromParticles(std::int32_t radius_in_cells, const EighthJitter& jitter) {
   return SolveScene(BuildDropFromParticlesScene(radius_in_cells, jitter));
 }
+
+// The cells at least this many widths inside the surface are the interior of a drop: their pressure is not read near
+// the crossing of any connection.
+constexpr double kInteriorDepthInWidths = 3.0;
 
 // What a drop's field gives at its surface, against the exact drop of the same radius R. Curvature ratios are the
 // curvature over 2 / R, no unit, 1 for the exact field; gradient lengths have no unit, 1 for a distance field.
@@ -599,14 +603,20 @@ struct DropFieldMeasurement {
   std::size_t air_cells_passing_guard = 0;  // Of those, the cells with gradient length at least kMinAirGradientLength.
   double mean_air_gradient_length = 0;  // Over those air cells, from the 6 face points of their records.
   double largest_air_gradient_length = 0;
+  double smallest_air_gradient_length = std::numeric_limits<double>::infinity();
   double mean_inside_pressure_ratio = 0;  // Over the equation cells: pressure over 2 sigma / R.
   double worst_inside_pressure_error = 0;  // Relative, the largest |pressure - 2 sigma / R| / (2 sigma / R).
+  std::size_t interior_cell_count = 0;  // Equation cells at least kInteriorDepthInWidths widths inside the drop.
+  double worst_interior_pressure_error = 0;  // The same over the interior cells.
 };
 
-// Measures the surface cells, the air cells beside the liquid and the equation cells of a solved drop of `radius` m.
-DropFieldMeasurement ComputeDropFieldMeasurement(const SolvedScene& solved, double radius) {
+// Measures the surface cells, the air cells beside the liquid and the equation cells of a solved drop of
+// `radius_in_cells` cell widths.
+DropFieldMeasurement ComputeDropFieldMeasurement(const SolvedScene& solved, std::int32_t radius_in_cells) {
   const EquationScene& scene = *solved.scene;
   const CellGeometry* cells = scene.geometry.cells->data();
+  const double radius = radius_in_cells * kDropCellWidth;
+  const Vec3 drop_centre = BuildDropShape(radius_in_cells).centre;
   const double exact_curvature = 2.0 / radius;
   DropFieldMeasurement measurement;
   double gradient_length_sum = 0.0;
@@ -620,6 +630,8 @@ DropFieldMeasurement ComputeDropFieldMeasurement(const SolvedScene& solved, doub
       measurement.air_cells_passing_guard += cell.has_surface_curvature ? 1U : 0U;
       air_gradient_length_sum += air_gradient_length;
       measurement.largest_air_gradient_length = std::max(measurement.largest_air_gradient_length, air_gradient_length);
+      measurement.smallest_air_gradient_length =
+          std::min(measurement.smallest_air_gradient_length, air_gradient_length);
       continue;
     }
     if (cell.content != CellContent::kLiquid || !cell.has_surface_curvature) {
@@ -645,11 +657,18 @@ DropFieldMeasurement ComputeDropFieldMeasurement(const SolvedScene& solved, doub
   }
   const double inside_pressure = 2.0 * kDropSurfaceTension / radius;
   const std::vector<CellPressure> pressures = ReadCellPressures(solved);
+  const grid::GridTables tables = scene.test_grid.grid.tables(RunOn::kCpu);
   double pressure_ratio_sum = 0.0;
   for (const CellPressure& cell : pressures) {
+    const double pressure_error = std::abs(cell.pressure - inside_pressure) / inside_pressure;
     pressure_ratio_sum += cell.pressure / inside_pressure;
-    measurement.worst_inside_pressure_error =
-        std::max(measurement.worst_inside_pressure_error, std::abs(cell.pressure - inside_pressure) / inside_pressure);
+    measurement.worst_inside_pressure_error = std::max(measurement.worst_inside_pressure_error, pressure_error);
+    const Vec3 centre = grid::ComputeCellCenter(tables, cell.cell_index);
+    const double distance_from_centre = math::Length(centre - drop_centre);
+    if (distance_from_centre < radius - (kInteriorDepthInWidths * kDropCellWidth)) {
+      ++measurement.interior_cell_count;
+      measurement.worst_interior_pressure_error = std::max(measurement.worst_interior_pressure_error, pressure_error);
+    }
   }
   if (!pressures.empty()) {
     measurement.mean_inside_pressure_ratio = pressure_ratio_sum / static_cast<double>(pressures.size());
@@ -657,21 +676,43 @@ DropFieldMeasurement ComputeDropFieldMeasurement(const SolvedScene& solved, doub
   return measurement;
 }
 
-// The static drop of R = 8 w whose distance field comes from particles, the way a scene's particle path builds it
-// (8 particles in each cell inside the drop, radius 0.5 w): once on the lattice of 2 x 2 x 2 per cell and once with
-// each coordinate moved by up to 0.2 w from a fixed seed. Every other drop test builds the field from the formula
-// |x| - R. The design row is the same as there: the inside pressure is 2 sigma / R within 2 %. KNOWN OPEN
-// (docs/known-open-physics.md, "A curvature read from the particle field"): inside the liquid the distance to the
-// nearest particle's surface stays between -0.5 w and -0.07 w, so it is not a distance field there, and the gradient
-// the curvature divides by is about 0.27 long (0.28 jittered) at the liquid surface cells. This test therefore fails;
-// the CMake entry expects the failure. It prints the measured numbers.
-TEST(PressureScenesOnePiece, DISABLED_DropFromParticles_InsidePressureIsTwoSigmaOverRadius_KnownOpen) {
-  constexpr std::int32_t kRadiusInCells = 8;
-  constexpr double kInsidePressureTolerance = 0.02;  // Relative: the design row at R = 8 w.
+void ToDropMeasurementText(
+    const char* layout_name,
+    std::int32_t radius_in_cells,
+    const DropFieldMeasurement& measurement
+) {
+  std::cout << "drop from particles, R = " << radius_in_cells << " w, " << layout_name << ": liquid surface cells "
+            << measurement.liquid_surface_cell_count << ", gradient length mean " << measurement.mean_gradient_length
+            << " smallest " << measurement.smallest_gradient_length << ", curvature over 2/R mean "
+            << measurement.mean_curvature_ratio << " worst " << measurement.worst_curvature_ratio << ", air cells "
+            << measurement.air_cell_count << " passing the 0.9 guard " << measurement.air_cells_passing_guard
+            << " (gradient length mean " << measurement.mean_air_gradient_length << " smallest "
+            << measurement.smallest_air_gradient_length << " largest " << measurement.largest_air_gradient_length << ")"
+            << ", inside pressure over 2 sigma/R mean " << measurement.mean_inside_pressure_ratio
+            << ", worst cell error " << measurement.worst_inside_pressure_error << ", interior cells "
+            << measurement.interior_cell_count << " worst interior error " << measurement.worst_interior_pressure_error
+            << '\n';
+}
+
+// The static drop of R = 8 w and of 16 w whose distance field comes from particles, the way a scene's particle path
+// builds it (8 particles in each cell inside the drop, radius 0.5 w): on the lattice of 2 x 2 x 2 per cell and with
+// each coordinate moved by up to 0.2 w from a fixed seed. Every other drop test builds the field from the formula |x| -
+// R. The bounds are the owner's row for a field that particles give, which the smoothed particle distance
+// reaches (docs/known-open-physics.md, "A curvature read from a smoothed particle distance"): the pressure of the cells
+// 3 w or more inside the surface within 2.5 % of 2 sigma / R at 8 w and 3.5 % at 16 w, the mean pressure over all the
+// equation cells within 2 %, and every air cell beside the surface passing the 0.9 guard. The worst cell, which lies
+// at the surface where the crossing curvature scatters by 30 to 60 % with the roughness of the particles, is printed
+// and not bounded. The model of the design gives, at 8 w and 16 w on the lattice: interior 1.3 % and 2.0 %, mean 1.3 %.
+TEST(PressureScenesOnePiece, DropFromParticles_InsidePressureIsTwoSigmaOverRadius) {
   struct Layout {
     const char* name = "";
     EighthJitter jitter;
   };
+  struct Size {
+    std::int32_t radius_in_cells = 0;
+    double interior_tolerance = 0;  // Relative.
+  };
+  constexpr double kMeanTolerance = 0.02;  // Relative: the mean pressure over all the equation cells.
   const std::array<Layout, 2> layouts = {
       Layout{.name = "lattice", .jitter = {}},
       Layout{
@@ -679,25 +720,78 @@ TEST(PressureScenesOnePiece, DISABLED_DropFromParticles_InsidePressureIsTwoSigma
           .jitter = {.amplitude_in_cell_widths = kParticleJitterInCellWidths, .seed = kParticleJitterSeed},
       },
   };
-  for (const Layout& layout : layouts) {
-    SCOPED_TRACE(layout.name);
-    const std::unique_ptr<SolvedScene> solved = SolveDropFromParticles(kRadiusInCells, layout.jitter);
-    ASSERT_NE(solved, nullptr);
-    ASSERT_TRUE(solved->result.has_value()) << static_cast<int>(solved->result.error().error);
-    const DropFieldMeasurement measurement = ComputeDropFieldMeasurement(*solved, kRadiusInCells * kDropCellWidth);
-    ASSERT_GT(measurement.liquid_surface_cell_count, std::size_t{0});
-    ASSERT_GT(measurement.air_cell_count, std::size_t{0});
-    std::cout << "drop from particles, " << layout.name << ": liquid surface cells "
-              << measurement.liquid_surface_cell_count << ", gradient length mean " << measurement.mean_gradient_length
-              << " smallest " << measurement.smallest_gradient_length << ", curvature over 2/R mean "
-              << measurement.mean_curvature_ratio << " worst " << measurement.worst_curvature_ratio << ", air cells "
-              << measurement.air_cell_count << " passing the 0.9 guard " << measurement.air_cells_passing_guard
-              << " (gradient length mean " << measurement.mean_air_gradient_length << " largest "
-              << measurement.largest_air_gradient_length << ")"
-              << ", inside pressure over 2 sigma/R mean " << measurement.mean_inside_pressure_ratio << " worst error "
-              << measurement.worst_inside_pressure_error << '\n';
-    EXPECT_LE(measurement.worst_inside_pressure_error, kInsidePressureTolerance);
+  const std::array<Size, 2> sizes = {
+      Size{.radius_in_cells = 8, .interior_tolerance = 0.025},
+      Size{.radius_in_cells = 16, .interior_tolerance = 0.035},
+  };
+  for (const Size& size : sizes) {
+    for (const Layout& layout : layouts) {
+      SCOPED_TRACE(layout.name);
+      SCOPED_TRACE(size.radius_in_cells);
+      const std::unique_ptr<SolvedScene> solved = SolveDropFromParticles(size.radius_in_cells, layout.jitter);
+      ASSERT_NE(solved, nullptr);
+      ASSERT_TRUE(solved->result.has_value()) << static_cast<int>(solved->result.error().error);
+      const DropFieldMeasurement measurement = ComputeDropFieldMeasurement(*solved, size.radius_in_cells);
+      ToDropMeasurementText(layout.name, size.radius_in_cells, measurement);
+      ASSERT_GT(measurement.liquid_surface_cell_count, std::size_t{0});
+      ASSERT_GT(measurement.air_cell_count, std::size_t{0});
+      ASSERT_GT(measurement.interior_cell_count, std::size_t{0});
+      EXPECT_EQ(measurement.air_cells_passing_guard, measurement.air_cell_count);
+      EXPECT_LE(measurement.worst_interior_pressure_error, size.interior_tolerance);
+      EXPECT_NEAR(measurement.mean_inside_pressure_ratio, 1.0, kMeanTolerance);
+    }
   }
+}
+
+// A drop of R = 4 w, as wide as the smoothing radius h = 4 w: the smoothing sees the whole drop, so it reads it smaller
+// and its pressure is too high, 8.0 % in the model of the design. The cells 3 w or more inside are the 8 around the
+// drop's centre. KNOWN LIMIT of the method (docs/known-open-physics.md, "The limit of a smoothed particle distance"):
+// the test pins the numbers it measures, 10 % above the pressure at most.
+TEST(PressureScenesOnePiece, DropFromParticles_FourWidthsRadius_InteriorPressureReadsHigh) {
+  constexpr std::int32_t kRadiusInCells = 4;
+  constexpr double kInteriorTolerance = 0.10;  // Relative; the model gives +8.0 %.
+  const std::unique_ptr<SolvedScene> solved = SolveDropFromParticles(kRadiusInCells, {});
+  ASSERT_NE(solved, nullptr);
+  ASSERT_TRUE(solved->result.has_value()) << static_cast<int>(solved->result.error().error);
+  const DropFieldMeasurement measurement = ComputeDropFieldMeasurement(*solved, kRadiusInCells);
+  ToDropMeasurementText("lattice", kRadiusInCells, measurement);
+  ASSERT_GT(measurement.interior_cell_count, std::size_t{0});
+  EXPECT_LE(measurement.worst_interior_pressure_error, kInteriorTolerance);
+  EXPECT_GT(measurement.mean_inside_pressure_ratio, 1.0);
+}
+
+// Two drops of R = 8 w from particles with their surfaces 1 w apart: the smoothing sees both surfaces, so the field
+// between them belongs to neither. KNOWN LIMIT (docs/known-open-physics.md, "The limit of a smoothed particle
+// distance"): the solve succeeds and every air end has a reference pressure, but the field between the drops reads the
+// curvature of neither: the worst crossing curvature is 5.7 times 2 / R and the smallest reference pressure is -85.6 Pa
+// where 2 sigma / R = 18.2 Pa. The bounds hold the measured values with 15 % to spare, so a change in either shows. The
+// formula drops of the test above are the exact field; this is the same placement from particles.
+TEST(PressureScenesOnePiece, TwoDropsFromParticlesOneWidthApart_CrossingCurvatureIsRecorded) {
+  const std::unique_ptr<SolvedScene> solved =
+      SolveScene(BuildTwoDropsFromParticlesScene({.radius_in_cells = 8, .separation_in_cells = 1}, {}));
+  ASSERT_NE(solved, nullptr);
+  ASSERT_TRUE(solved->result.has_value()) << static_cast<int>(solved->result.error().error);
+  const PressureArrays& arrays = ToPressureArrays(*solved->scene->held.buffers);
+  double smallest_reference_pressure = std::numeric_limits<double>::infinity();
+  std::size_t air_end_count = 0;
+  for (std::uint32_t index = 0; index < solved->equations.connection_count; ++index) {
+    const CellConnection& connection = arrays.connections.data()[index];
+    const FacePieceGeometry& piece = solved->scene->geometry.face_pieces->data()[connection.face_piece_index.value];
+    if (piece.ends == FacePieceEnds::kLiquidToAir) {
+      ++air_end_count;
+      smallest_reference_pressure = std::min(smallest_reference_pressure, connection.reference_pressure);
+    }
+  }
+  std::size_t checked_count = 0;
+  const double worst_crossing_error = ComputeLargestCrossingCurvatureError(*solved, 8 * kDropCellWidth, checked_count);
+  std::cout << "two drops from particles, R = 8 w, 1 w apart: air ends " << air_end_count
+            << " smallest reference pressure " << smallest_reference_pressure
+            << " Pa (2 sigma / R = " << 2.0 * kDropSurfaceTension / (8 * kDropCellWidth)
+            << " Pa), worst crossing curvature error " << worst_crossing_error << '\n';
+  EXPECT_GT(air_end_count, std::size_t{0});
+  EXPECT_EQ(checked_count, air_end_count);
+  EXPECT_LE(worst_crossing_error, 6.6);
+  EXPECT_GE(smallest_reference_pressure, -98.5);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

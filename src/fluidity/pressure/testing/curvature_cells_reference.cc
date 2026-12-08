@@ -22,7 +22,6 @@ namespace fluidity::pressure {
 namespace {
 
 constexpr std::int32_t kNoCell = -1;  // The owner of a unit that no box holds, and the answer for a grid edge.
-constexpr double kNearSurfaceWidths = 2.0;  // A cell is near the surface under this many of its own widths.
 
 // What a cell looks at across a side.
 enum class SideLook : std::uint8_t {
@@ -180,6 +179,69 @@ std::vector<grid::CellId> FindCellsBesideTheSurface(
   return found;
 }
 
+// The cells across any part of any side of cell `cell`, and whether one of them has the other sign of the centre
+// distance.
+struct TouchingCells {
+  std::vector<std::size_t> others;
+  bool has_other_sign = false;
+};
+
+TouchingCells FindTouchingCells(const CellBoxes& cell_boxes, std::size_t cell) {
+  TouchingCells touching;
+  const grid::UnitBox& box = cell_boxes.boxes[cell];
+  const bool is_cell_liquid = cell_boxes.center_distances[cell] < 0.0;
+  for (std::size_t axis = 0; axis < 3; ++axis) {
+    const std::size_t first_other_axis = axis == 0 ? 1 : 0;
+    const std::size_t second_other_axis = axis == 2 ? 1 : 2;
+    for (const bool is_high_side : {false, true}) {
+      for (std::int64_t second = 0; second < box.width; ++second) {
+        for (std::int64_t first = 0; first < box.width; ++first) {
+          std::array<std::int64_t, 3> unit{};
+          unit[axis] = is_high_side ? box.low[axis] + box.width : box.low[axis] - 1;
+          unit[first_other_axis] = box.low[first_other_axis] + first;
+          unit[second_other_axis] = box.low[second_other_axis] + second;
+          const std::int32_t other = FindCellOfUnit(cell_boxes, unit);
+          if (other == kNoCell) {
+            continue;
+          }
+          touching.others.push_back(static_cast<std::size_t>(other));
+          touching.has_other_sign = touching.has_other_sign
+              || (cell_boxes.center_distances[static_cast<std::size_t>(other)] < 0.0) != is_cell_liquid;
+        }
+      }
+    }
+  }
+  return touching;
+}
+
+// Finds the cells of kNearSurface: the cells within two touching steps of a cell of the other sign. A cell is at step 1
+// when a cell across any part of any of its sides has the other sign of the centre distance (the grid edge is no cell
+// and is no surface here); it is near the surface when it is at step 1 or touches a cell at step 1. A cell touching a
+// cell of its own sign at step 1 is two steps from a cell of the other sign.
+std::vector<grid::CellId> FindCellsWithinTwoStepsOfTheSurface(
+    const grid::GridFrame& frame,
+    std::span<const grid::CellId> active_cells,
+    const CornerFunction& distance_to_surface
+) {
+  const CellBoxes cell_boxes = BuildCellBoxes(frame, active_cells, distance_to_surface);
+  std::vector<TouchingCells> touching;
+  touching.reserve(active_cells.size());
+  for (std::size_t cell = 0; cell < active_cells.size(); ++cell) {
+    touching.push_back(FindTouchingCells(cell_boxes, cell));
+  }
+  std::vector<grid::CellId> found;
+  for (std::size_t cell = 0; cell < active_cells.size(); ++cell) {
+    const bool is_touching_step_one = std::ranges::any_of(touching[cell].others, [&touching](std::size_t other) {
+      return touching[other].has_other_sign;
+    });
+    if (touching[cell].has_other_sign || is_touching_step_one) {
+      found.push_back(active_cells[cell]);
+    }
+  }
+  std::ranges::sort(found, {}, &grid::CellId::value);
+  return found;
+}
+
 std::vector<grid::CellId> ToSortedCopy(std::span<const grid::CellId> cells) {
   std::vector<grid::CellId> sorted(cells.size());
   std::ranges::copy(cells, sorted.begin());
@@ -213,15 +275,7 @@ std::vector<grid::CellId> FindCurvatureCells(
   if (rule == CurvatureCellRule::kLiquidBesideAir) {
     return FindCellsBesideTheSurface(frame, active_cells, distance_to_surface, SideLook::kEveryUnit);
   }
-  std::vector<grid::CellId> found;
-  for (const grid::CellId cell : active_cells) {
-    const double center_distance = distance_to_surface(ComputeCellCentre(frame, cell));
-    if (std::abs(center_distance) < kNearSurfaceWidths * ComputeCellWidth(frame, cell)) {
-      found.push_back(cell);
-    }
-  }
-  std::ranges::sort(found, {}, &grid::CellId::value);
-  return found;
+  return FindCellsWithinTwoStepsOfTheSurface(frame, active_cells, distance_to_surface);
 }
 
 std::vector<grid::CellId> FindCurvatureCellsSameSizeLevelOnly(

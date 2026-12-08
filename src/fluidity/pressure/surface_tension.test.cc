@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
 
 #include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
@@ -156,9 +157,13 @@ TEST(ToCurvaturePointOffset, EighteenPointsByZThenYThenX) {
   }
 }
 
-TEST(DistancesAtCurvaturePoints, Size_Is152Bytes) {
-  static_assert(sizeof(DistancesAtCurvaturePoints) == 152);
-  EXPECT_EQ(sizeof(DistancesAtCurvaturePoints), 152U);
+TEST(DistancesAtCurvaturePoints, Layout_IsCellThenCentreThenEighteenPointsIn160Bytes) {
+  static_assert(sizeof(DistancesAtCurvaturePoints) == 160);
+  EXPECT_EQ(sizeof(DistancesAtCurvaturePoints), 160U);
+  EXPECT_EQ(offsetof(DistancesAtCurvaturePoints, cell_index), 0U);
+  EXPECT_EQ(offsetof(DistancesAtCurvaturePoints, centre_distance), 8U);
+  EXPECT_EQ(offsetof(DistancesAtCurvaturePoints, distance), 16U);
+  EXPECT_EQ(kCurvatureValueCount, 19);
 }
 
 }  // namespace
