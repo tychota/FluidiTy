@@ -46,8 +46,10 @@ inline constexpr double kMinSurfaceGradient = 1e-8;
 // the field, where the length falls: for two drops of 8 widths radius it is 0.08 at the worst air cell when the drops
 // are 1 width apart, 0.37 at 1.5 widths, 0.5 at 2 and 0.75 at 2.5, and the curvature there is not the curvature of
 // either surface
-// (-22,800 1/m where 2 / R is 250 1/m). 0.9 keeps every cell of a clean field with room to spare and drops those
-// cells.
+// (-22,800 1/m where 2 / R is 250 1/m). Of an exact distance field (|x| - R), 0.9 keeps every cell of a clean field
+// with room to spare and drops those cells. The field that particles give is not exact inside the liquid, and there
+// the guard drops most air cells (67 to 70 % at R = 8 widths): see the entry "A curvature read from the particle
+// field" in docs/known-open-physics.md.
 inline constexpr double kMinAirGradientLength = 0.9;
 
 // The distances around one surface cell. The CUDA compiler does not index a std::array, so the 18 values are a plain

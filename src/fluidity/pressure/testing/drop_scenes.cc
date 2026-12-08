@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -17,6 +18,7 @@
 #include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/testing/distance_to_surface_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
@@ -24,6 +26,20 @@ namespace {
 
 constexpr std::int32_t kTwoDropCellCountOnX = 40;  // A multiple of 4, the cells of a cell block on one axis.
 constexpr std::int32_t kAirCellsBesideDrop = 2;  // Cells of air between a drop and the edge of its box.
+
+// Copies the corner values, the centre values and the curvature records of `measured` into `surface`, which was built
+// for the same grid. False when the counts of places differ from the grid's (`block_count` blocks).
+bool ApplyMeasuredDistances(const DistanceFieldsOnCpu& measured, std::uint32_t block_count, SurfaceArrays& surface) {
+  const std::size_t corner_count = std::size_t{block_count} * grid::kCornerPlacesPerBlock;
+  const std::size_t centre_count = std::size_t{block_count} * grid::kCellPlacesPerBlock;
+  if (measured.at_corners.size() != corner_count || measured.at_centers.size() != centre_count) {
+    return false;
+  }
+  std::ranges::copy(measured.at_corners, surface.stored->at_corners.data());
+  std::ranges::copy(measured.at_centers, surface.stored->at_centers.data());
+  surface.stored->around_surface_cells = measured.around_surface_cells;
+  return true;
+}
 
 }  // namespace
 
@@ -43,6 +59,10 @@ BuildLiquidScene(std::expected<grid::TestGrid, grid::GridFailure> built_grid, co
   auto solid =
       BuildSolidFromFunction(staggered_grid, spec.distance_to_solid, spec.solid_normal_velocity, spec.solid_context);
   const std::uint32_t block_count = staggered_grid.counts().cell_blocks;
+  if (surface.has_value() && spec.measured_distances != nullptr
+      && !ApplyMeasuredDistances(*spec.measured_distances, block_count, *surface)) {
+    return nullptr;
+  }
   const BufferSizes sizes = {
       .max_cells = block_count * 64,
       .max_face_pieces = block_count * 240,

@@ -448,6 +448,20 @@ if(BUILD_TESTING)
       LABELS "cpu;pressure;functional;known_open"
       TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
   )
+  add_test(
+    NAME PressureScenesOnePiece.DropFromParticles_InsidePressureIsTwoSigmaOverRadius_KnownOpen
+    COMMAND
+      pressure_scenes_one_piece_functional_test
+      --gtest_filter=PressureScenesOnePiece.DISABLED_DropFromParticles_InsidePressureIsTwoSigmaOverRadius_KnownOpen
+      --gtest_also_run_disabled_tests
+  )
+  set_tests_properties(
+    PressureScenesOnePiece.DropFromParticles_InsidePressureIsTwoSigmaOverRadius_KnownOpen
+    PROPERTIES
+      WILL_FAIL TRUE
+      LABELS "cpu;pressure;functional;known_open"
+      TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
+  )
 endif()
 
 fluidity_add_test(

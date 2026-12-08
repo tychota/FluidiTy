@@ -14,11 +14,12 @@
 // FindMaterialBoundaries gives it; the pocket pressures go up with the call), and it also fails with an unsorted list,
 // a list beyond the grid and a boundary at a piece that is no connection. ComputeEquationIndexes runs on the GPU too.
 //
-// The curvature at the crossing of a liquid-to-air connection has a test of its own, OnGpuCrossingScenes_MatchCpu: the
-// static drop of 8 cell widths radius and two such drops 1 cell width apart (pressure/testing/drop_scenes.h), whose
-// air cells hold a curvature (the flag has_surface_curvature) that the reference pressure of each liquid-to-air
-// connection reads. The pocket scene has material boundaries with a curvature, so its connections hold a pressure
-// jump; OnGpu_MatchesCpu requires one.
+// The curvature at the crossing of a liquid-to-air connection has a test of its own, OnGpuCrossingScenes_MatchesCpu:
+// the static drop of 8 cell widths radius, the same drop with one air cell whose curvature is exactly 0 (a flat
+// surface, with the flag set), and two drops 1 cell width apart (pressure/testing/drop_scenes.h), whose air cells hold
+// a curvature (the flag has_surface_curvature) that the reference pressure of each liquid-to-air connection reads. The
+// pocket scene has material boundaries with a curvature, so its connections hold a pressure jump; OnGpu_MatchesCpu
+// requires one.
 //
 // A scene on the GPU is its scene on the CPU copied: the same grid builder with the GPU as processor, and every array
 // of the inputs copied to GPU arrays. The scenes of the CPU tests are built on the CPU, so their arrays are copied, not
@@ -54,6 +55,7 @@
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/pressure/air_pockets.h"
+#include "fluidity/pressure/geometry_clip_math.h"
 #include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
@@ -353,6 +355,10 @@ struct SceneSet {
   std::vector<std::unique_ptr<BoxScene>> box_scenes;
   std::vector<std::unique_ptr<PocketScene>> pocket_scenes;
   std::vector<SceneOnBothProcessors> scenes;
+  // The scene of the flat air cell (BuildCrossingScenes): the air cell whose curvature was set to 0 with the flag set,
+  // and the liquid cell it touches, whose curvature is not 0. kNoIndex in a set without that scene.
+  std::uint32_t flat_air_cell = grid::kNoIndex;
+  std::uint32_t flat_liquid_cell = grid::kNoIndex;
 };
 
 std::expected<grid::TestGrid, grid::GridFailure> BuildGpuBoxGrid(grid::CellCoord cell_count, double cell_width) {
@@ -549,8 +555,43 @@ void ApplyDropSceneToSet(
   set.scenes.back().cpu_added_volume_rate = &scene.arrays.added_volume_rate;
 }
 
-// The scenes of the curvature at the crossing: the static drop of 8 cell widths radius and two such drops whose
-// surfaces are 1 cell width apart. A drop sits in vented air, so its scene has no air pocket and the mirror needs none.
+// The two cell places of the flat air cell: the air cell and the liquid cell it touches.
+struct FlatCellPair {
+  std::uint32_t air_cell = grid::kNoIndex;
+  std::uint32_t liquid_cell = grid::kNoIndex;
+};
+
+// Sets the curvature of one air cell of `scene` to exactly 0 and keeps its flag: a flat surface, which the crossing
+// interpolates, not "no curvature". The cell is the air end of the first liquid-to-air piece whose air cell holds a
+// curvature and whose liquid cell has a curvature above 0, so the weighted value differs from the liquid cell's.
+// Returns both places, both kNoIndex when no piece fits, and then nothing is changed.
+FlatCellPair ApplyFlatCurvatureToAirCell(EquationScene& scene) {
+  const grid::GridTables tables = scene.test_grid.grid.tables(RunOn::kCpu);
+  CellGeometry* cells = ToPressureArrays(*scene.held.buffers).cell_geometry.data();
+  const FacePieceGeometry* face_pieces = scene.geometry.face_pieces->data();
+  const std::size_t face_place_count = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    if (tables.face_piece_kinds[place] != grid::FacePieceKind::kBetweenCells
+        || face_pieces[place].ends != FacePieceEnds::kLiquidToAir) {
+      continue;
+    }
+    const grid::FacePlaceIndex face{static_cast<std::uint32_t>(place)};
+    const std::uint32_t cell_low = grid::FindCellLow(tables, face).value;
+    const std::uint32_t cell_high = grid::FindCellHigh(tables, face).value;
+    const bool is_low_air = cells[cell_low].content == CellContent::kAir;
+    const std::uint32_t air_cell = is_low_air ? cell_low : cell_high;
+    const std::uint32_t liquid_cell = is_low_air ? cell_high : cell_low;
+    if (cells[air_cell].has_surface_curvature && cells[liquid_cell].surface_curvature > 0.0) {
+      cells[air_cell].surface_curvature = 0.0;
+      return {.air_cell = air_cell, .liquid_cell = liquid_cell};
+    }
+  }
+  return {};
+}
+
+// The scenes of the curvature at the crossing: the static drop of 8 cell widths radius, the same drop with one air
+// cell of curvature exactly 0 and the flag set, and two drops whose surfaces are 1 cell width apart. A drop sits in
+// vented air, so its scene has no air pocket and the mirror needs none.
 SceneSet BuildCrossingScenes() {
   constexpr std::int32_t kRadiusInCells = 8;
   const std::int32_t cell_count = ComputeDropCellCount(kRadiusInCells);
@@ -560,6 +601,19 @@ SceneSet BuildCrossingScenes() {
       set,
       "static drop of 8 widths",
       BuildDropScene(kRadiusInCells),
+      {.x = cell_count, .y = cell_count, .z = cell_count}
+  );
+  // The flat air cell is changed before the scene is copied to the GPU, so both processors read the same cells.
+  std::unique_ptr<EquationScene> flat_drop = BuildDropScene(kRadiusInCells);
+  if (flat_drop != nullptr) {
+    const FlatCellPair flat_cells = ApplyFlatCurvatureToAirCell(*flat_drop);
+    set.flat_air_cell = flat_cells.air_cell;
+    set.flat_liquid_cell = flat_cells.liquid_cell;
+  }
+  ApplyDropSceneToSet(
+      set,
+      "static drop of 8 widths with a flat air cell",
+      std::move(flat_drop),
       {.x = cell_count, .y = cell_count, .z = cell_count}
   );
   ApplyDropSceneToSet(
@@ -641,16 +695,56 @@ AirEndCounts ComputeAirEndCounts(const SceneOnBothProcessors& scene, const Build
   return counts;
 }
 
+// Checks, on the GPU's connections (equal to the CPU's by CheckSameResult), that the connection between the flat air
+// cell and its liquid cell has the interpolated reference pressure sigma (1 - s) kappa_liquid, s the unraised liquid
+// share, which is above 0 and below sigma kappa_liquid; "curvature 0 means none" would give sigma kappa_liquid.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+void CheckFlatAirCellIsInterpolated(const SceneSet& set, const SceneOnBothProcessors& scene, const BuildResult& gpu) {
+  const grid::GridTables tables = scene.cpu_inputs.grid->tables(RunOn::kCpu);
+  const CellGeometry* cells = scene.cpu_inputs.geometry.cells->data();
+  const CellGeometry& flat_air = cells[set.flat_air_cell];
+  const CellGeometry& liquid = cells[set.flat_liquid_cell];
+  ASSERT_TRUE(flat_air.has_surface_curvature);
+  ASSERT_EQ(flat_air.surface_curvature, 0.0);
+  ASSERT_GT(liquid.surface_curvature, 0.0);
+  const double liquid_share = ComputeUnraisedLiquidShare(liquid.distance_to_surface, flat_air.distance_to_surface);
+  const double interpolated_pressure = kDropSurfaceTension * (1.0 - liquid_share) * liquid.surface_curvature;
+  const double liquid_cell_pressure = kDropSurfaceTension * liquid.surface_curvature;
+  std::size_t checked_count = 0;
+  for (const CellConnection& connection : gpu.connections) {
+    const std::uint32_t cell_low = grid::FindCellLow(tables, connection.face_piece_index).value;
+    const std::uint32_t cell_high = grid::FindCellHigh(tables, connection.face_piece_index).value;
+    const bool joins_flat_cell = (cell_low == set.flat_air_cell && cell_high == set.flat_liquid_cell)
+        || (cell_high == set.flat_air_cell && cell_low == set.flat_liquid_cell);
+    if (!joins_flat_cell) {
+      continue;
+    }
+    ++checked_count;
+    EXPECT_NEAR(connection.reference_pressure, interpolated_pressure, 1e-12 * liquid_cell_pressure);
+    EXPECT_LT(connection.reference_pressure, liquid_cell_pressure);
+  }
+  EXPECT_EQ(checked_count, std::size_t{1});
+}
+
 // The drops: every connection, and in it the reference pressure of each liquid-to-air connection (the surface tension
 // times the curvature at the crossing), is the CPU's to the bit: the GPU runs the connection step of the CPU with
 // contraction off, on a copy of the same cells, whose flag the copy keeps (the cells are copied whole). A scene with no
-// air cell that holds a curvature would match a GPU half that read "curvature 0 means none", so the CPU's connections
-// must have air ends with a curvature, and a reference pressure above 0 at every one (a drop's pressure is above the
-// air's).
+// air cell that holds a curvature would match a GPU half that dropped the flag, so the CPU's connections must have air
+// ends with a curvature, and a reference pressure above 0 at every one (a drop's pressure is above the air's).
+//
+// The scene with the flat air cell tells the flag from "curvature 0 means none": its air cell has the flag set and a
+// curvature of exactly 0, so the crossing takes the weighted value (1 - s) kappa_liquid + s x 0, below the liquid
+// cell's kappa_liquid (s the unraised liquid share, above 0). A GPU half that read "0 means none" would give
+// sigma kappa_liquid there, and differ from the CPU's bits. In the other scenes every flagged air cell has a nonzero
+// curvature and every unflagged one has 0, so "curvature != 0" and the flag agree there and those scenes do not tell
+// them apart; the exclusion of that reading on the device is also by the shared ReadAirEndCurvature, which both
+// halves call.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(BuildPressureEquations, OnGpuCrossingScenes_MatchCpu) {
+TEST(BuildPressureEquations, OnGpuCrossingScenes_MatchesCpu) {
   const SceneSet set = BuildCrossingScenes();
-  ASSERT_EQ(set.scenes.size(), 2U);
+  ASSERT_EQ(set.scenes.size(), 3U);
+  ASSERT_NE(set.flat_air_cell, grid::kNoIndex);
+  ASSERT_NE(set.flat_liquid_cell, grid::kNoIndex);
   for (const SceneOnBothProcessors& scene : set.scenes) {
     const BuildResult cpu = BuildOnCpu(scene);
     const BuildResult gpu = BuildOnGpu(scene);
@@ -662,6 +756,9 @@ TEST(BuildPressureEquations, OnGpuCrossingScenes_MatchCpu) {
     EXPECT_GT(counts.connections, 0U) << scene.name;
     EXPECT_GT(counts.with_air_cell_curvature, 0U) << scene.name;
     EXPECT_EQ(counts.with_positive_reference_pressure, counts.connections) << scene.name;
+    if (&scene == &set.scenes[1]) {
+      CheckFlatAirCellIsInterpolated(set, scene, gpu);
+    }
     const std::vector<std::uint64_t> words = ToResultWords(gpu);
     WriteResultDigest("BuildPressureEquations on the GPU, " + scene.name, std::span<const std::uint64_t>(words));
   }

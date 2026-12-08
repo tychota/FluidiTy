@@ -170,6 +170,72 @@ TEST(BuildCellEighthParticles, TwoSizeLevels_ParticlesTakeTheSizeLevelOfTheirCel
   CheckIdsFollowAddOrder(fields);
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(BuildCellEighthParticles, Jitter_StaysWithinTheAmplitude_SameSeedSameCloud) {
+  const auto built_grid = BuildBoxGrid(RunOn::kCpu, {}, 0.5, {.x = 4, .y = 4, .z = 4});
+  ASSERT_TRUE(built_grid.has_value());
+  const auto materials = BuildOneLiquid();
+  const auto lattice = BuildCellEighthParticles(RunOn::kCpu, built_grid->grid, 1.0, materials);
+  const EighthJitter jitter = {.amplitude_in_cell_widths = 0.2, .seed = 7};
+  const auto first = BuildCellEighthParticles(RunOn::kCpu, built_grid->grid, 1.0, materials, nullptr, {}, jitter);
+  const auto second = BuildCellEighthParticles(RunOn::kCpu, built_grid->grid, 1.0, materials, nullptr, {}, jitter);
+  const auto other_seed = BuildCellEighthParticles(
+      RunOn::kCpu,
+      built_grid->grid,
+      1.0,
+      materials,
+      nullptr,
+      {},
+      {.amplitude_in_cell_widths = 0.2, .seed = 8}
+  );
+  ASSERT_TRUE(lattice.has_value());
+  ASSERT_TRUE(first.has_value());
+  ASSERT_TRUE(second.has_value());
+  ASSERT_TRUE(other_seed.has_value());
+  const particles::ParticleFields lattice_fields = ReadAllFields(*lattice, built_grid->grid);
+  const particles::ParticleFields first_fields = ReadAllFields(*first, built_grid->grid);
+  const particles::ParticleFields second_fields = ReadAllFields(*second, built_grid->grid);
+  const particles::ParticleFields other_fields = ReadAllFields(*other_seed, built_grid->grid);
+  ASSERT_EQ(first_fields.particle_count, 256U);
+  // The amplitude is 0.2 x 0.5 m = 0.1 m on each coordinate; one block, so grouped order is add order.
+  constexpr double kAmplitude = 0.1;  // m.
+  double largest_move = 0.0;
+  bool differs_from_other_seed = false;
+  for (std::size_t particle = 0; particle < first_fields.particle_count; ++particle) {
+    const Vec3 move = {
+        .x = first_fields.position[particle].x - lattice_fields.position[particle].x,
+        .y = first_fields.position[particle].y - lattice_fields.position[particle].y,
+        .z = first_fields.position[particle].z - lattice_fields.position[particle].z,
+    };
+    largest_move = std::max({largest_move, std::abs(move.x), std::abs(move.y), std::abs(move.z)});
+    EXPECT_EQ(first_fields.position[particle].x, second_fields.position[particle].x);
+    EXPECT_EQ(first_fields.position[particle].y, second_fields.position[particle].y);
+    EXPECT_EQ(first_fields.position[particle].z, second_fields.position[particle].z);
+    differs_from_other_seed =
+        differs_from_other_seed || first_fields.position[particle].x != other_fields.position[particle].x;
+  }
+  EXPECT_LE(largest_move, kAmplitude + kExactTolerance);
+  EXPECT_GT(largest_move, 0.5 * kAmplitude);
+  EXPECT_TRUE(differs_from_other_seed);
+}
+
+TEST(BuildCellEighthParticles, JitterAboveAQuarterWidth_FailsWithBadInput) {
+  const auto built_grid = BuildBoxGrid(RunOn::kCpu, {}, 0.5, {.x = 4, .y = 4, .z = 4});
+  ASSERT_TRUE(built_grid.has_value());
+  const auto materials = BuildOneLiquid();
+  const auto eighths = BuildCellEighthParticles(
+      RunOn::kCpu,
+      built_grid->grid,
+      1.0,
+      materials,
+      nullptr,
+      {},
+      {.amplitude_in_cell_widths = 0.3, .seed = 1}
+  );
+  ASSERT_FALSE(eighths.has_value());
+  EXPECT_EQ(eighths.error().error, particles::ParticlesError::kBadInput);
+}
+
 TEST(BuildCellEighthParticles, NoMaterial_FailsWithBadInput) {
   const auto built_grid = BuildBoxGrid(RunOn::kCpu, {}, 0.5, {.x = 4, .y = 4, .z = 4});
   ASSERT_TRUE(built_grid.has_value());

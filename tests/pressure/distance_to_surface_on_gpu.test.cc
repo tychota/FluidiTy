@@ -163,8 +163,12 @@ CurvaturePointExtremes FindCurvaturePointExtremes(const DistanceFieldsOnCpu& fie
 // CPU's scene must hold a point between 2 and 3 cell widths (a GPU half with the cap of 2 for the points would differ
 // there) and a point cut at 3, which the test requires of the one-material drop. The points of an air cell of the
 // all-liquids drops lie within 1.5 cell widths of the particles (the surface of particles is within half a cell of the
-// liquid cells that hold them), so the cut does not reach them; the surface test and the equation test run the
-// analytic drops, whose air cells have points up to 2.9 widths out.
+// liquid cells that hold them), so the cut does not reach them. The surface test and the equation test run the
+// analytic drops, whose air cells that touch liquid have points up to 2.14 widths out (the largest over the 744 air
+// cells of one drop and the 1,464 of two); the general bound of the cap, 2.96 widths, is not reached by these scenes.
+// Those two tests build their records on the CPU (BuildSurfaceFromFunction, capped with the same
+// ComputeCurvaturePointDistanceCap) and copy them, so they show how the GPU uses points between 2 and 2.14 widths, not
+// the GPU's cap. The only test that runs the cap of 3 widths on the GPU is the one-material particle drop of this test.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(ComputeDistanceToSurface, OnGpuDrops_MatchesCpu) {
   for (const DistanceCase& distance_case : BuildDropDistanceCases()) {

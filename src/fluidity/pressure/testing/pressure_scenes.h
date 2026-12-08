@@ -132,6 +132,15 @@ struct DropShape {
   double radius = 0;  // m.
 };
 
+// A random offset of each of the 8 particles of a cell, for a cloud that is not a lattice. Each coordinate of each
+// particle moves by a value drawn uniformly from [-amplitude_in_cell_widths, +amplitude_in_cell_widths] widths of the
+// cell, from a generator that only the seed and the order of the cells decide (the same bits on every platform).
+struct EighthJitter {
+  // Widths of the cell; 0 is the lattice. At most 0.25, so a particle stays inside its cell.
+  double amplitude_in_cell_widths = 0;
+  std::uint64_t seed = 0;
+};
+
 // Particles with the memory they live in and one open try that holds them grouped. `owner` is declared first, so the
 // try is destroyed first, as the try requires. Move-only.
 struct CellEighthParticles {
@@ -148,17 +157,18 @@ struct CellEighthParticles {
 //   of a cell, e = 0..7, sits at the cell centre plus (w/4) (sx, sy, sz), with sx = -1 or +1 for bit 0 of e being 0 or
 //   1, sy for bit 1 and sz for bit 2, w the width of the cell. Its size level is the cell's, its volume w^3 / 8 m3,
 //   its mass 1,000 kg/m3 times that volume, volume ratio 1 and velocity zero. The ids are 1, 2, 3, ... in the order of
-//   adding. On the GPU the particles are built as the GPU tests of the particles build them, and `staggered_grid` is a
-//   GPU grid while `grid_on_cpu` is the same grid built on the CPU, which gives the cells; a null `grid_on_cpu` means
-//   `staggered_grid`, which must then be on the CPU.
+//   adding. With a `jitter` above 0 each coordinate of each particle is moved as EighthJitter says (the draws go in the
+//   order of the cells, then e, then x, y, z). On the GPU the particles are built as the GPU tests of the particles
+//   build them, and `staggered_grid` is a GPU grid while `grid_on_cpu` is the same grid built on the CPU, which gives
+//   the cells; a null `grid_on_cpu` means `staggered_grid`, which must then be on the CPU.
 // Units: m, world, for z_limit.
 // Example: the box grid of 4 x 4 x 4 cells of 0.5 m and z_limit 1.0 m hold the cells with centre z 0.25 and 0.75 m:
 //   2 layers of 16 cells, so 32 cells and 256 particles.
 // Requires: `materials` is not empty, and material 0 has one ingredient and carries no array beyond the common ones
 //   (springy deformation, permanent volume change, plate side).
 // Fails: kRunOnCallFailed  `run_on` is RunOn::kGpu and no GPU can run
-//        kBadInput         `materials` is empty, material 0 does not fit the Requires, or `staggered_grid` is a GPU
-//                          grid and `grid_on_cpu` is null
+//        kBadInput         `materials` is empty, material 0 does not fit the Requires, `staggered_grid` is a GPU
+//                          grid and `grid_on_cpu` is null, or the jitter amplitude is not in [0, 0.25]
 //        (others)          the failure of BuildTestParticles, BuildTry, AddParticles or GroupParticlesByBlock
 std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthParticles(
     RunOn run_on,
@@ -166,7 +176,8 @@ std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthP
     double z_limit,
     std::span<const particles::MaterialParticlesSettings> materials,
     const grid::StaggeredGrid* grid_on_cpu = nullptr,
-    std::span<const DropShape> drops = {}
+    std::span<const DropShape> drops = {},
+    const EighthJitter& jitter = {}
 );
 
 // Pressure buffers with the memory they live in. The members are in the order of their lives: the memory comes first,

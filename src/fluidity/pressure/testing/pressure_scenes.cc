@@ -168,8 +168,36 @@ struct EighthArrays {
   std::vector<particles::ParticleSizeLevel> size_level;
 };
 
-// Appends the 8 particles of the active cell `cell`, e = 0..7, as BuildCellEighthParticles states.
-void ApplyEighthsOfCellToArrays(const grid::GridTables& tables, grid::CellPlaceIndex cell, EighthArrays& arrays) {
+// The generator of the jitter: SplitMix64, whose output is the same on every platform. Draws a value in [-1, 1).
+class JitterDraws {
+ public:
+  explicit JitterDraws(std::uint64_t seed) : state_(seed) {
+  }
+
+  double DrawSigned() {
+    state_ += 0x9E3779B97F4A7C15ULL;
+    std::uint64_t mixed = state_;
+    mixed = (mixed ^ (mixed >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    mixed = (mixed ^ (mixed >> 27U)) * 0x94D049BB133111EBULL;
+    mixed = mixed ^ (mixed >> 31U);
+    // The top 53 bits as a fraction of 2^53, in [0, 1), then spread over [-1, 1).
+    const double unit = static_cast<double>(mixed >> 11U) * (1.0 / 9007199254740992.0);
+    return (2.0 * unit) - 1.0;
+  }
+
+ private:
+  std::uint64_t state_;
+};
+
+// Appends the 8 particles of the active cell `cell`, e = 0..7, as BuildCellEighthParticles states. Each coordinate
+// moves by `jitter_amplitude` (m) times a draw of `draws`; an amplitude of 0 draws nothing.
+void ApplyEighthsOfCellToArrays(
+    const grid::GridTables& tables,
+    grid::CellPlaceIndex cell,
+    double jitter_amplitude,
+    JitterDraws& draws,
+    EighthArrays& arrays
+) {
   const Vec3 centre = grid::ComputeCellCenter(tables, cell);
   const grid::SizeLevel cell_size_level = grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell));
   const double cell_width = grid::ComputeCellWidth(tables.frame, cell_size_level);
@@ -179,10 +207,13 @@ void ApplyEighthsOfCellToArrays(const grid::GridTables& tables, grid::CellPlaceI
     const double sign_x = (eighth & 1U) != 0 ? 1.0 : -1.0;
     const double sign_y = (eighth & 2U) != 0 ? 1.0 : -1.0;
     const double sign_z = (eighth & 4U) != 0 ? 1.0 : -1.0;
+    const double move_x = jitter_amplitude > 0 ? jitter_amplitude * draws.DrawSigned() : 0.0;
+    const double move_y = jitter_amplitude > 0 ? jitter_amplitude * draws.DrawSigned() : 0.0;
+    const double move_z = jitter_amplitude > 0 ? jitter_amplitude * draws.DrawSigned() : 0.0;
     arrays.position.push_back({
-        .x = centre.x + (sign_x * quarter_width),
-        .y = centre.y + (sign_y * quarter_width),
-        .z = centre.z + (sign_z * quarter_width),
+        .x = centre.x + (sign_x * quarter_width) + move_x,
+        .y = centre.y + (sign_y * quarter_width) + move_y,
+        .z = centre.z + (sign_z * quarter_width) + move_z,
     });
     arrays.velocity.push_back({});
     arrays.mass.push_back(kEighthParticleDensity * particle_volume);
@@ -204,8 +235,14 @@ bool ComputeIsInsideADrop(Vec3 centre, std::span<const DropShape> drops) {
 
 // Collects the particles of every active cell whose centre is below `z_limit`, or inside a drop when there is one, in
 // the order of the cell places.
-EighthArrays BuildEighthArrays(const grid::GridTables& tables, double z_limit, std::span<const DropShape> drops) {
+EighthArrays BuildEighthArrays(
+    const grid::GridTables& tables,
+    double z_limit,
+    std::span<const DropShape> drops,
+    const EighthJitter& jitter
+) {
   EighthArrays arrays;
+  JitterDraws draws(jitter.seed);
   const std::uint32_t place_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
   for (std::uint32_t place = 0; place < place_count; ++place) {
     const grid::CellPlaceIndex cell{.value = place};
@@ -215,7 +252,9 @@ EighthArrays BuildEighthArrays(const grid::GridTables& tables, double z_limit, s
     const Vec3 centre = grid::ComputeCellCenter(tables, cell);
     const bool holds_particles = drops.empty() ? centre.z < z_limit : ComputeIsInsideADrop(centre, drops);
     if (holds_particles) {
-      ApplyEighthsOfCellToArrays(tables, cell, arrays);
+      const double cell_width =
+          grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
+      ApplyEighthsOfCellToArrays(tables, cell, jitter.amplitude_in_cell_widths * cell_width, draws, arrays);
     }
   }
   return arrays;
@@ -311,7 +350,8 @@ std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthP
     double z_limit,
     std::span<const particles::MaterialParticlesSettings> materials,
     const grid::StaggeredGrid* grid_on_cpu,
-    std::span<const DropShape> drops
+    std::span<const DropShape> drops,
+    const EighthJitter& jitter
 ) {
   // Steps: 1 check the request  2 collect the particles  3 build the particles and a try  4 add  5 group
   // Step 1: a GPU grid has no CPU tables, so the cells must come from a CPU grid.
@@ -322,10 +362,14 @@ std::expected<CellEighthParticles, particles::ParticlesFailure> BuildCellEighthP
   if (materials.empty() || !ComputeCarriesOnlyCommonArrays(materials[0])) {
     return std::unexpected(BuildBadInputParticlesFailure());
   }
+  const bool is_jitter_valid = jitter.amplitude_in_cell_widths >= 0.0 && jitter.amplitude_in_cell_widths <= 0.25;
+  if (!is_jitter_valid) {
+    return std::unexpected(BuildBadInputParticlesFailure());
+  }
 
   // Step 2.
   const grid::GridTables tables = (grid_on_cpu != nullptr ? *grid_on_cpu : staggered_grid).tables(RunOn::kCpu);
-  const EighthArrays arrays = BuildEighthArrays(tables, z_limit, drops);
+  const EighthArrays arrays = BuildEighthArrays(tables, z_limit, drops, jitter);
   const std::size_t particle_count = arrays.position.size();
 
   // Step 3: material 0 holds up to kTestMaxParticleCount particles, or all of these when there are more.

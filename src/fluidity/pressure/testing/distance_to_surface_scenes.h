@@ -16,15 +16,15 @@
 //   whose centre is below 0.2 m: 4 layers of 64 cells, so 256 cells and 2,048 particles; its curvature cells are the
 //   liquid cells that touch air or the edge of the grid and the air cells that touch liquid. The cases of
 //   BuildDropDistanceCases put the particles in drops instead of below a height, in boxes of cells of 1 mm, so that
-//   the points of an air cell beside a drop lie beyond 2 cell widths of the surface, where the cap of the curvature
-//   points (3 cell widths) and the cap of the other points (2 cell widths) differ.
+//   the points of an air cell beside the one-material drop lie beyond 2 cell widths of the surface, where the cap of
+//   the curvature points (3 cell widths) and the cap of the other points (2 cell widths) differ.
 //
 // Words:
 //   case   the choices that make a scene: the grid, the liquid, the counted materials and the field
 //   scene  the grid, the particles and the buffers of one case on one processor
 // Owns:    DistanceGridKind, DistanceCase, BuildDistanceCases, BuildDropDistanceCases, DistanceScene,
-// BuildDistanceScene,
-//          BuildDistanceInputs, DistanceFieldsOnCpu, ReadDistanceFields, ReplayCall, BuildReplayCall
+//          BuildDistanceScene, BuildDistanceInputs, DistanceFieldsOnCpu, ReadDistanceFields, ReplayCall,
+//          BuildReplayCall
 // Uses:    CPU-only guard (base/cpu_only.h), RunOn, TestGrid, CellEighthParticles, PressureBuffersHeld
 //          (pressure/testing/pressure_scenes.h), SurfaceDistanceInputs, SurfaceDistances (pressure/liquid_surface.h),
 //          DistanceToSurfaceCall (pressure/distance_to_surface_steps.h), DistancesAtCurvaturePoints
@@ -97,6 +97,8 @@ struct DistanceCase {
   // When not empty, z_limit is not read: every active cell whose centre is inside one of these drops holds the 8
   // particles.
   std::vector<DropShape> drops;
+  // The jitter of the particles' places (BuildCellEighthParticles); amplitude 0 is the lattice of 2 x 2 x 2 per cell.
+  EighthJitter particle_jitter = {};
 };
 
 // The cases of the tests: a box with every liquid counted and with one material, a box with no counted material, two

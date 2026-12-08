@@ -139,9 +139,13 @@ FLUIDITY_CPU_AND_GPU inline double ComputeDistanceCap(const grid::GridTables& ta
 }
 
 // The distance cap of the curvature points of a cell, in widths of the cell's own size level. A point lies up to
-// sqrt(2) widths from the cell centre, and an air cell's centre is up to 1.5 widths outside the surface, so a point can
-// lie 2.92 widths out: the cap of the other points (2 widths) would cut it, and the cut enters the second differences
-// of the curvature (a sphere of 16 widths radius then has 2.1 % error at the crossing instead of 0.1 %).
+// sqrt(2) widths from the cell centre. The touching liquid centre L has a negative distance and the distance changes at
+// most 1 per metre, so a point p has distance below |p - L|. On a grid of one size level that is at most
+// |(2, 1, 0)| = 2.24 widths. Across a size step an air cell beside a larger liquid cell has its centre up to
+// |(1.5, 0.5, 0.5)| = 1.66 widths of its own out, and its farthest point lies less than sqrt(8.75) = 2.96 widths out,
+// 0.04 widths short of the cap. The cap of the other points (2 widths) would cut such a point, and the cut enters the
+// second differences of the curvature (a sphere of 16 widths radius then has 2.1 % error at the crossing instead of
+// 0.1 %).
 //
 // Cost: the walk of ComputeDistanceAtPoint starts at the cap and looks at the blocks within cap + the largest particle
 // radius of the point, so a point far from every particle reads more blocks: on a grid of one size level with

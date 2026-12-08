@@ -21,7 +21,8 @@
 //          TwoDropCase, BuildDropShape, ComputeDropCellCount, BuildTwoDropShapes, ComputeTwoDropCellCounts,
 //          BuildDropScene, BuildTwoDropScene
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, DropShape, EquationScene, SurfaceDistanceFunction,
-//          SolidNormalVelocityFunction (pressure/testing/pressure_scenes.h), TestGrid, GridFailure, CellCoord
+//          SolidNormalVelocityFunction (pressure/testing/pressure_scenes.h), DistanceFieldsOnCpu
+//          (pressure/testing/distance_to_surface_scenes.h), TestGrid, GridFailure, CellCoord
 // Implementation uses: BuildSurfaceFromFunction, BuildSolidFromFunction, BuildHeldPressureBuffers,
 //          BuildEquationSceneArrays (pressure/testing/pressure_scenes.h), FindLiquidSurface
 //          (pressure/liquid_surface.h)
@@ -45,6 +46,8 @@
 
 namespace fluidity::pressure {
 
+struct DistanceFieldsOnCpu;  // pressure/testing/distance_to_surface_scenes.h
+
 // The functions and numbers that describe one scene, as the builders of pressure_scenes.h take them.
 struct SceneSpec {
   SurfaceDistanceFunction distance_to_surface = nullptr;
@@ -55,6 +58,12 @@ struct SceneSpec {
   const void* solid_context = nullptr;
   double step_duration = 0;  // s.
   std::uint32_t size_level_count = 1;
+  // When not null, the distance field that ComputeDistanceToSurface wrote from particles (read back with
+  // ReadDistanceFields): its corner values, centre values and curvature records replace those that distance_to_surface
+  // gave, for a scene whose field comes from particles. distance_to_surface is still called, for the grid places the
+  // field does not hold, so it must be non-null. The field must be of the grid the scene is built on (the same box
+  // cell counts and width), else the builder returns null.
+  const DistanceFieldsOnCpu* measured_distances = nullptr;
 };
 
 // Builds the grid's scene: both distance fields, the buffers, the liquid geometry of the try (FindLiquidSurface, the
