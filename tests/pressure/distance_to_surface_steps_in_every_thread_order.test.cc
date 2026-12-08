@@ -42,7 +42,9 @@
 #include "fluidity/base/stable_order.h"
 #include "fluidity/base/testing/base_support.h"
 #include "fluidity/base/vec3.h"
+#include "fluidity/grid/cell_corners.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/testing/thread_replay.h"
 #include "fluidity/particles/particle_fields.h"
 #include "fluidity/particles/particles_try.h"
@@ -419,6 +421,57 @@ TEST(DistanceToSurfaceSteps, InEveryThreadOrder_MatchTheCpu) {
     ASSERT_TRUE(CheckOutcomeIsNotEmpty(distance_case, expected)) << distance_case.name;
     CheckEveryThreadOrder(distance_case.name, *replay_scene, replay_scene->grid->all_blocks(), expected);
   }
+}
+
+// The jittered case holds points that the plain distance reads as air and the six-neighbour rule closes: the
+// comparison of the replay and of the GPU with the CPU is then a comparison of closed points. The distances of the call
+// are the plain ones except at those points, where they are below 0 and the plain one is not.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(DistanceToSurfaceSteps, JitteredCase_ClosesPointsOfTwoPasses) {
+  const DistanceCase distance_case = BuildDistanceCases().back();
+  ASSERT_EQ(distance_case.name, "BoxAllLiquidsWithTensionJittered");
+  const std::unique_ptr<DistanceScene> scene = BuildCpuScene(distance_case);
+  ASSERT_NE(scene, nullptr);
+  std::expected<std::unique_ptr<ReplayCall>, PressureFailure> built = BuildReplayCall(*scene);
+  ASSERT_TRUE(built.has_value());
+  const DistanceToSurfaceCall& call = (*built)->call;
+  const auto distances = ComputeDistanceToSurface(BuildDistanceInputs(*scene), *scene->held.buffers);
+  ASSERT_TRUE(distances.has_value());
+  const std::expected<DistanceFieldsOnCpu, PressureFailure> fields =
+      ReadDistanceFields(*distances, *scene->held.buffers);
+  ASSERT_TRUE(fields.has_value());
+
+  std::size_t closed_centre_count = 0;
+  for (std::uint64_t place = 0; place < ComputeCellItemCount(call); ++place) {
+    const grid::CellPlaceIndex cell = {.value = static_cast<std::uint32_t>(place)};
+    if (!grid::ComputeIsActiveCellPlace(call.tables, cell)) {
+      continue;
+    }
+    const double cap = ComputeDistanceCap(call.tables, grid::ToCellBlockIndex(cell).value);
+    const DistanceResult plain = ComputeDistanceAtPoint(call, grid::ComputeCellCenter(call.tables, cell), cap);
+    ASSERT_EQ(plain.error, PressureError::kNone);
+    const double kept = fields->at_centers[place];
+    if (kept != plain.distance) {
+      EXPECT_LT(kept, 0.0) << "cell place " << place;
+      EXPECT_GE(plain.distance, 0.0) << "cell place " << place;
+      ++closed_centre_count;
+    }
+  }
+  std::size_t closed_corner_count = 0;
+  for (std::uint64_t place = 0; place < ComputeCornerItemCount(call); ++place) {
+    const Vec3 position = grid::ComputeCornerPosition(call.tables, {.value = static_cast<std::uint32_t>(place)});
+    const double cap = ComputeDistanceCap(call.tables, FindStoringBlock(call.tables, place));
+    const DistanceResult plain = ComputeDistanceAtPoint(call, position, cap);
+    ASSERT_EQ(plain.error, PressureError::kNone);
+    const double kept = fields->at_corners[place];
+    if (kept != plain.distance) {
+      EXPECT_LT(kept, 0.0) << "corner place " << place;
+      EXPECT_GE(plain.distance, 0.0) << "corner place " << place;
+      ++closed_corner_count;
+    }
+  }
+  EXPECT_GT(closed_centre_count, 0U);
+  EXPECT_GT(closed_corner_count, 0U);
 }
 
 // A range of some blocks: the passes over cell places write only the range, and the choice reads the cells beside it.

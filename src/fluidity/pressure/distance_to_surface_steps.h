@@ -7,24 +7,26 @@
 //
 // Idea: the distance to the surface at a point is the smallest of |point - particle position| - radius over the
 //   particles of the read materials, capped at +2 widths of the size level of the block that stores the point (+3
-//   widths at a curvature point, kCurvaturePointCapInWidths). A
-//   particle is a ball whose radius is particle_radius_in_cell_widths times the width of the particle's own size level,
-//   one product: particles are sized to their cell (eight per cell), so a radius in metres would leave the corners of
-//   big cells uncovered. Only the particles that can lower the distance are read. They are found by walking the tree
-//   of cell blocks from the blocks of size level 0 that the ball of reach cap + largest particle radius touches, into
-//   the smaller blocks of each block read, and skipping a block whose box is farther than the distance found so far
-//   plus the largest particle radius. The 27 blocks of the point's own size level with the bigger block and the
-//   smaller blocks are not enough: a particle of a bigger cell has a ball as wide as its cell and can sit in a block
-//   of the same size level as the point's bigger block, beside it (a point in a block of size level 1 inside the
-//   first block of size level 0 and a particle in the second block of size level 0: see
-//   ParticleBeyondTheDesignNeighbourhood_IsStillFound). The minimum is exact in any order and a skipped block holds no
-//   particle that could lower it, so the result is the minimum over all the particles, to rounding. Three passes
-//   follow each other: pass 1 gives every corner place, pass 2 every cell place of the range, pass 3 the 18 curvature
-//   points of each curvature cell. A failing item is reported with its failure key (pass, place, detail), so the
-//   first failure is the same on every processor. A corner value is written at every lattice place of every block and
-//   is computed from the block that stores the point, so all the places of one point hold one value. Example: a
-//   particle of size level 0 in a grid with 0.05 m cells, radius 0.25 widths: its radius is 0.0125 m, and a point
-//   0.1 m from its centre has the distance 0.0875 m.
+//   widths at a curvature point, kCurvaturePointCapInWidths). A particle is a ball whose radius is
+//   particle_radius_in_cell_widths times the width of the particle's own size level, one product: particles are sized
+//   to their cell (eight per cell), so a radius in metres would leave the corners of big cells uncovered. A point
+//   whose plain distance reads air just barely (below one radius) but whose six neighbours one width away along the
+//   axes all read liquid is a hole between jittered balls and takes the largest of those six distances
+//   (ComputeClosedDistanceAtPoint); every corner, centre and curvature point goes through that rule. Only the
+//   particles that can lower the distance are read. They are found by walking the tree of cell blocks from the blocks
+//   of size level 0 that the ball of reach cap + largest particle radius touches, into the smaller blocks of each
+//   block read, and skipping a block whose box is farther than the distance found so far plus the largest particle
+//   radius. The 27 blocks of the point's own size level with the bigger block and the smaller blocks are not enough:
+//   a particle of a bigger cell has a ball as wide as its cell and can sit in a block of the same size level as the
+//   point's bigger block, beside it (a point in a block of size level 1 inside the first block of size level 0 and a
+//   particle in the second block of size level 0: see ParticleBeyondTheDesignNeighbourhood_IsStillFound). The minimum
+//   is exact in any order and a skipped block holds no particle that could lower it, so the result is the minimum
+//   over all the particles, to rounding. Three passes follow each other: pass 1 gives every corner place, pass 2
+//   every cell place of the range, pass 3 the 18 curvature points of each curvature cell. A failing item is reported
+//   with its failure key (pass, place, detail), so the first failure is the same on every processor. A corner value
+//   is written at every lattice place of every block and is computed from the block that stores the point, so all the
+//   places of one point hold one value. Example: a particle of size level 0 in a grid with 0.05 m cells, radius 0.25
+//   widths: its radius is 0.0125 m, and a point 0.1 m from its centre has the distance 0.0875 m.
 //
 // Words:
 //   read material   a material whose particles are read: a liquid, never a gas marker or a blocking material
@@ -35,7 +37,8 @@
 // Owns:    kPassCorners, kPassCentres, kPassCurvaturePoints, kPassParticleSizeLevels, CurvatureRule, CellKind,
 //          DistanceToSurfaceCall, DistanceResult, CurvatureCellResult, ComputeDistanceCap,
 //          kCurvaturePointCapInWidths, ComputeCurvaturePointDistanceCap, RootBlockSpan,
-//          ComputeRootBlockSpan, ComputeDistanceAtPoint, ComputeCornerDistanceAt, FindStoringBlock,
+//          ComputeRootBlockSpan, ComputeDistanceAtPoint, ComputeClosedDistanceAtPoint,
+//          ComputeCornerDistanceAt, FindStoringBlock,
 //          ComputeCentreDistanceAt, ComputeIsCurvatureCell, ComputeCurvaturePointDistanceAt, ComputeDistanceFailureKey,
 //          ComputeLargestParticleRadius, ToDistanceItemFailure, kCurvatureCellDestination, kOtherCellDestination,
 //          kCurvatureDestinationCount, ApplyCornerPassAt, ApplyCentrePassAt, ApplyCurvatureChoiceAt,
@@ -295,8 +298,10 @@ ComputeRootBlockSpan(double origin, double block_width, double coordinate, doubl
 //   same bits on the CPU and the GPU, unless a value is NaN.
 // Units: m.
 // Example: one particle of size level 0 at the origin, 0.05 m cells, radius 0.25 widths, point {0.1, 0, 0}, cap 0.1:
-//   0.0875 m. With no particle read, the cap. A reach that is not finite is kNotFinite; a reach that touches more
-//   block positions than the grid has blocks walks the grid's blocks of size level 0 instead of counting positions.
+//   0.0875 m. With no particle read, the cap. The value is the plain minimum over the particles; the items of the
+//   three passes call ComputeClosedDistanceAtPoint, which can replace it for a hole. A reach that is not finite is
+//   kNotFinite; a reach that touches more block positions than the grid has blocks walks the grid's blocks of
+//   size level 0 instead of counting positions.
 // Requires: the fields of every read material cover every block with a valid grouping, with no particle moved since
 //   (grid grouped with max_move_since_grouped 0), so every particle lies in the box of its block; a looser grouping
 //   must widen the skip test of ApplyBlockTree by the move, or a particle outside its block's box could be skipped.
@@ -354,6 +359,69 @@ ComputeDistanceAtPoint(const DistanceToSurfaceCall& call, Vec3 point, double cap
   return {.distance = distance};
 }
 
+// Closes a hole of the particle field: computes the distance at `point` (m, world), and when the point reads air only
+// just (0 <= d < the particle radius of the size level whose width is `axis_step`) but liquid surrounds it on all six
+// axes, returns the distance of the nearest of the six liquid neighbours instead.
+//
+// Why: the field is a union of balls of radius r = particle_radius_in_cell_widths x width. A point that lies in the
+//   liquid is covered while each of its eight nearest particles stays within 0.039 w of its place in the lattice of
+//   eight per cell (r / sqrt(3) - w / 4 = 0.039 w). Past that, all eight can lie beyond r (6.0e-4 per point at a
+//   jitter of 0.2 w) and the point reads air, a hole in the liquid that is barely out (0.05 w). The rule needs no
+//   array and no particle count: it reads only the point and the particles.
+// Method: Step 1: the plain distance by ComputeDistanceAtPoint. Step 2: a distance below 0 or at or above r is kept.
+//   Step 3: the six points one width away along +x, -x, +y, -y, +z, -z are computed with ComputeDistanceAtPoint and
+//   the same cap, never read from an array, so the value is a function of the point alone, the same bits in any
+//   thread order and on both processors. The first neighbour at or above 0 ends the walk and the plain distance is
+//   kept. Step 4: with six neighbours below 0 the result is the largest of them (the one nearest 0, still negative).
+//   A convex ball cannot have both neighbours of an axis inside while the point is outside, a real surface point has
+//   an air neighbour on some axis, and so only a void narrower than 2 w on every axis is closed: a one-cell bubble is
+//   closed on purpose (it is below what the cell classification resolves), a layer or tube of air 1 w thick is not.
+// Units: m.
+// Example: a point of d = 0.02 w whose six neighbours read -0.4, -0.3, -0.5, -0.45, -0.2 and -0.35 w gives -0.2 w; if
+//   one of the six read 0.1 w, 0.02 w.
+// Requires: as ComputeDistanceAtPoint; axis_step > 0 is the width of the size level whose cap is `cap`, in m.
+// Returns: the errors of ComputeDistanceAtPoint, for the point or for a neighbour.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a cap and a width, both in m; the names say which is which.
+FLUIDITY_CPU_AND_GPU inline DistanceResult
+ComputeClosedDistanceAtPoint(const DistanceToSurfaceCall& call, Vec3 point, double cap, double axis_step) noexcept {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  // Step 1: the plain distance.
+  const DistanceResult plain = ComputeDistanceAtPoint(call, point, cap);
+  if (plain.error != PressureError::kNone) {
+    return plain;
+  }
+  // Step 2: only a point just outside a ball can be a hole.
+  const double particle_radius = call.particle_radius_in_cell_widths * axis_step;
+  const bool is_liquid = plain.distance < 0;
+  const bool is_far_from_particles = plain.distance >= particle_radius;
+  if (is_liquid || is_far_from_particles) {
+    return plain;
+  }
+  // Step 3: the six axial neighbours, in the order +x, -x, +y, -y, +z, -z.
+  double largest_neighbour_distance = 0;
+  for (int neighbour = 0; neighbour < 6; ++neighbour) {
+    const double signed_step = (neighbour % 2 == 0) ? axis_step : -axis_step;
+    const int axis = neighbour / 2;
+    const Vec3 neighbour_point = {
+        .x = point.x + (axis == 0 ? signed_step : 0.0),
+        .y = point.y + (axis == 1 ? signed_step : 0.0),
+        .z = point.z + (axis == 2 ? signed_step : 0.0),
+    };
+    const DistanceResult neighbour_result = ComputeDistanceAtPoint(call, neighbour_point, cap);
+    if (neighbour_result.error != PressureError::kNone) {
+      return neighbour_result;
+    }
+    if (neighbour_result.distance >= 0) {
+      return plain;
+    }
+    largest_neighbour_distance =
+        (neighbour == 0) ? neighbour_result.distance : math::Max(largest_neighbour_distance, neighbour_result.distance);
+  }
+  // Step 4: liquid on all six axes.
+  return {.distance = largest_neighbour_distance};
+}
+
 // Finds the block that stores the corner of corner place `corner_place`: the block of the smallest cells (the largest
 // size level value) among the blocks of the grid whose lattice holds the same point, and among several of that size
 // level the last in the fixed order (grid/cell_corners.h, "Where a corner is stored"). Every lattice place of one point
@@ -409,11 +477,10 @@ ComputeCornerDistanceAt(const DistanceToSurfaceCall& call, std::uint64_t corner_
   if (!math::IsFinite(position)) {
     return {.error = PressureError::kNotFinite};
   }
-  return ComputeDistanceAtPoint(
-      call,
-      position,
-      ComputeDistanceCap(call.tables, FindStoringBlock(call.tables, corner_place))
-  );
+  const std::uint32_t storing_block = FindStoringBlock(call.tables, corner_place);
+  const double storing_width =
+      grid::ComputeCellWidth(call.tables.frame, grid::ToSizeLevel(call.tables, grid::CellBlockIndex{storing_block}));
+  return ComputeClosedDistanceAtPoint(call, position, ComputeDistanceCap(call.tables, storing_block), storing_width);
 }
 
 // Pass 2 for one cell place: computes the distance to the surface at the centre of the place, for any of the 64 places
@@ -429,7 +496,10 @@ ComputeCentreDistanceAt(const DistanceToSurfaceCall& call, std::uint64_t cell_pl
   if (!math::IsFinite(position)) {
     return {.error = PressureError::kNotFinite};
   }
-  return ComputeDistanceAtPoint(call, position, ComputeDistanceCap(call.tables, static_cast<std::uint32_t>(block)));
+  const auto cell_block = static_cast<std::uint32_t>(block);
+  const double cell_width =
+      grid::ComputeCellWidth(call.tables.frame, grid::ToSizeLevel(call.tables, grid::CellBlockIndex{cell_block}));
+  return ComputeClosedDistanceAtPoint(call, position, ComputeDistanceCap(call.tables, cell_block), cell_width);
 }
 
 // The kind of a cell for the choice of curvature cells: liquid when its centre distance is below 0, else air.
@@ -532,7 +602,12 @@ ComputeCurvaturePointDistanceAt(const DistanceToSurfaceCall& call, std::uint64_t
   if (!math::IsFinite(position)) {
     return {.error = PressureError::kNotFinite};
   }
-  return ComputeDistanceAtPoint(call, position, ComputeCurvaturePointDistanceCap(call.tables, block.value));
+  return ComputeClosedDistanceAtPoint(
+      call,
+      position,
+      ComputeCurvaturePointDistanceCap(call.tables, block.value),
+      cell_width
+  );
 }
 
 // The failure key of detail `detail` of place `place` in pass `pass`: ToPressureFailureKey with 18 details per place

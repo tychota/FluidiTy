@@ -5,13 +5,14 @@
 
   | | lattice | jittered |
   | --- | --- | --- |
-  | liquid surface cells | 632 | 637 |
+  | liquid surface cells | 632 | 633 |
   | gradient length of their distance field, mean (smallest) | 0.27 (0.20) | 0.28 (0.047) |
-  | their curvature over 2 / R, mean (farthest from 1) | 3.87 (8.49) | 4.17 (21.7) |
-  | air cells beside the surface | 744 | 746 |
+  | their curvature over 2 / R, mean (farthest from 1) | 3.87 (8.49) | 4.19 (21.7) |
+  | air cells beside the surface | 744 | 745 |
   | of those, passing the 0.9 guard | 0 | 0 |
   | gradient length of those, mean (largest) | 0.53 (0.70) | 0.57 (0.88) |
-  | inside pressure over 2 sigma / R, mean | 3.51 | 4.07 |
+  | inside pressure over 2 sigma / R, mean | 3.51 | 4.08 |
   | inside pressure, worst error against 2 sigma / R | 669 % | 1,459 % |
 
   The cause in plain words: the particle field is the distance to the nearest particle minus its radius. The particles of a cell overlap (8 per cell, half a cell apart, radius half a cell), so deep inside the liquid that value stays between -0.5 w and -0.07 w and never reaches the -8 w of the exact field. The field is nearly flat inside and drops to 0 only near the surface, so at a liquid surface cell the gradient has length near 0.3 where a distance field has 1, and the curvature, which divides by that length, comes out 3 to 4 times too large (the jittered cloud spreads it far wider). The guard `kMinAirGradientLength` of 0.9 (`src/fluidity/pressure/surface_tension.h`) was set on an exact field, and here it rejects every air cell beside the surface, so each liquid-to-air connection falls back to the liquid cell's own curvature, which is the too large one. The pressure inside follows it. Every curvature test that builds its field from a formula, the 2 % and 0.5 % targets and the second order check among them, holds only for such a field. The owner decides how to give the second differences a field they can read, for example a field redistanced from the particles, or the curvature taken from the corner and centre values near the zero level only. This changes the field, not a constant.
+- Dents in the particle field at the surface, and the closed one-cell bubble: the particle field (union of balls of radius 0.5 w) has points just inside the liquid that read air once the particles leave their lattice places (6.0e-4 per point at a jitter of 0.2 w). `ComputeClosedDistanceAtPoint` (`src/fluidity/pressure/distance_to_surface_steps.h`) closes every such point whose six neighbours one width away along the axes all read liquid, which removes the interior holes: in the check of five jitter seeds none is left in the 8 w and 16 w drops (before: 0 to 2 and 7 to 14 centres). What stays open: a seeded cell at the surface whose centre the jitter uncovers is an air dent that the rule cannot see, because its outward neighbour is air: 0 to 3 cells in a 16 w drop, each a cell of curvature error at the surface and no interior pressure hole. A rule that closes five of six neighbours would close them too, but it also fills 11 to 72 rough surface corners per drop, so it smooths the surface. The other limit is intended: a real bubble of air one cell wide is closed, since it is below the resolution of the cell classification; a layer or tube of air one cell wide, and a bubble two cells wide, are kept. Test: `ComputeDistanceToSurface.MiddleCellOfLiquidBlockPushedOut_CentreReadsTheLargestOfSixNeighbours` and its neighbours (`src/fluidity/pressure/liquid_surface.distance.test.cc`).

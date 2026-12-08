@@ -105,8 +105,8 @@ struct DistanceCase {
 };
 
 // The cases of the tests: a box with every liquid counted and with one material, a box with no counted material, two
-// size levels with and without surface tension, two random grids of four size levels, one for each field, and a
-// split cell beside the particles of another root block.
+// size levels with and without surface tension, two random grids of four size levels, one for each field, a
+// split cell beside the particles of another root block, and a box of jittered particles (the last case).
 std::vector<DistanceCase> BuildDistanceCases();
 
 // The cases of the drops of the curvature at the crossing: a drop of 8 cell widths radius in 20 x 20 x 20 cells of 1 mm

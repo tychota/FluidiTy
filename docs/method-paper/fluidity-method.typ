@@ -4300,6 +4300,23 @@ half a cell width this is less than $r_p$, so the distance at every corner and e
 negative. This is the idea of Gibou et al. [23], who read the distance to the surface at the end of a face next to air;
 here it is built from particles because every liquid cell holds some.
 
+That holds only while the particles stay near their places. A point inside the liquid is covered when one of its eight
+nearest particles is within $r_p$ of it. On the lattice of eight per cell the nearest are $0.433 h$ away, and the field
+still covers the point after each particle has moved by at most $r_p \/ sqrt(3) - h \/ 4 = 0.039 h$ along each axis.
+With each coordinate moved by up to $0.2 h$, one nearest particle leaves the ball with probability 0.396, and the
+point reads air when all eight do, $0.396^8 = 6.0 times 10^(-4)$ for each point: about one point in an 8 cell
+drop and nine in a 16 cell drop. Such a point is only just out (its distance is below $0.05 h$), but it is a hole, an
+air cell with pressure 0 inside the liquid. So a point whose distance is at least 0 and below $r_p$, and whose six
+neighbours one cell width away along $plus.minus x$, $plus.minus y$ and $plus.minus z$ all read below 0, is taken
+as liquid, and its distance is the largest of those six (the one nearest 0). Each of the six is computed from the
+particles, not read from an array, so the value depends on the point alone and is the same on every thread and on both
+processors. The rule changes nothing at a real surface, where some neighbour along an axis is air, and nothing at a
+point outside one ball, since a ball is convex and cannot hold both neighbours of an axis while it excludes the
+point; the lattice drops of 8 and 16 cells give the same field to the bit. It closes a void narrower than two cell
+widths on every axis: a layer or a tube of air one cell wide stays open, and a bubble of one cell is closed, which is
+below what the cell classification resolves. What stays open is a dent of the surface, a point whose outward
+neighbour is air: 0 to 3 cells in a drop of 16 cells.
+
 *Two liquids that do not mix.* For each liquid material that touches another, the same distance is computed from that
 material's particles only, in a field of its own. Between two materials $a < b$ the distance to their boundary is
 $(d_a - d_b) \/ 2$, at corners and at centres: negative on the side of $a$. A face piece between two liquid cells

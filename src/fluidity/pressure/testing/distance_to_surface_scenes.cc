@@ -30,6 +30,7 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/testing/drop_scenes.h"
+#include "fluidity/pressure/testing/one_piece_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
@@ -235,6 +236,19 @@ std::vector<DistanceCase> BuildDistanceCases() {
   );
   split_beside_particles.liquid_cells_at_least = 4;
   cases.push_back(std::move(split_beside_particles));
+  // Particles moved by up to 0.2 widths per axis: some points inside the liquid read air from the plain distance and
+  // are closed by ComputeClosedDistanceAtPoint. The box is large enough that the seed gives several such points.
+  DistanceCase jittered_box = BuildSmallCase(
+      "BoxAllLiquidsWithTensionJittered",
+      DistanceGridKind::kBox,
+      0.6,
+      {1, 1},
+      kAllLiquidMaterials,
+      kWaterSurfaceTension
+  );
+  jittered_box.box_cell_counts = {.x = 16, .y = 16, .z = 16};
+  jittered_box.particle_jitter = {.amplitude_in_cell_widths = kParticleJitterInCellWidths, .seed = kParticleJitterSeed};
+  cases.push_back(std::move(jittered_box));
   return cases;
 }
 

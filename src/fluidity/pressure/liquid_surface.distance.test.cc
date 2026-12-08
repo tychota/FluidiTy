@@ -1261,6 +1261,226 @@ TEST(ComputeDistanceToSurface, ParticleBeyondTheDesignNeighbourhood_IsStillFound
 }
 // NOLINTEND(readability-function-cognitive-complexity)
 
+// The cell of a box grid that holds `centre`, by index on each axis (cells of kCellWidth from the origin).
+struct BoxCellIndex {
+  int x = 0;
+  int y = 0;
+  int z = 0;
+};
+
+BoxCellIndex ToBoxCellIndex(Vec3 centre) {
+  return {
+      .x = static_cast<int>(std::floor(centre.x / kCellWidth)),
+      .y = static_cast<int>(std::floor(centre.y / kCellWidth)),
+      .z = static_cast<int>(std::floor(centre.z / kCellWidth)),
+  };
+}
+
+// The eight particles of each active cell of a box grid for which `offset_in_widths` gives a value: at the cell centre
+// plus or minus that many cell widths on each axis (0.25 is the lattice of eight per cell, more moves them out). A cell
+// for which it gives a negative value holds no particle. Mass and volume are those of the lattice.
+template <typename OffsetOfCell>
+std::vector<particles::TestParticle>
+BuildEighthsOfCells(const grid::GridTables& tables, OffsetOfCell offset_in_widths) {
+  std::vector<particles::TestParticle> listed;
+  const std::uint32_t place_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  for (std::uint32_t place = 0; place < place_count; ++place) {
+    const grid::CellPlaceIndex cell = {.value = place};
+    if (!grid::ComputeIsActiveCellPlace(tables, cell)) {
+      continue;
+    }
+    const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+    const double offset = offset_in_widths(ToBoxCellIndex(centre)) * kCellWidth;
+    if (offset < 0) {
+      continue;
+    }
+    for (std::uint32_t eighth = 0; eighth < 8; ++eighth) {
+      listed.push_back({
+          .position =
+              {
+                  .x = centre.x + (((eighth & 1U) != 0 ? 1.0 : -1.0) * offset),
+                  .y = centre.y + (((eighth & 2U) != 0 ? 1.0 : -1.0) * offset),
+                  .z = centre.z + (((eighth & 4U) != 0 ? 1.0 : -1.0) * offset),
+              },
+          .size_level = particles::ParticleSizeLevel{0},
+          .mass = 1.0,
+          .rest_volume = kCellWidth * kCellWidth * kCellWidth / 8.0,
+      });
+    }
+  }
+  return listed;
+}
+
+// The box of `cell_counts` cells of kCellWidth with the particles that BuildEighthsOfCells makes, of one liquid.
+template <typename OffsetOfCell>
+std::unique_ptr<Scene> BuildEighthsScene(grid::CellCoord cell_counts, OffsetOfCell offset_in_widths) {
+  auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, cell_counts);
+  EXPECT_TRUE(test_grid.has_value());
+  if (!test_grid.has_value()) {
+    return nullptr;
+  }
+  const std::vector<particles::TestParticle> listed =
+      BuildEighthsOfCells(test_grid->grid.tables(RunOn::kCpu), offset_in_widths);
+  const auto block_count = static_cast<std::uint32_t>((cell_counts.x / 4) * (cell_counts.y / 4) * (cell_counts.z / 4));
+  return BuildSceneFromParticles(std::move(*test_grid), listed, 1, BuildSizesForBlocks(block_count));
+}
+
+constexpr double kLatticeOffsetInWidths = 0.25;  // Eight particles per cell at a quarter width from the centre.
+// A particle of the pushed cell stands this far from the cell centre on each axis. Its distance to the centre is
+// sqrt(3) x 0.3 = 0.52 widths, past the radius 0.5: the centre reads air by 0.02 widths.
+constexpr double kPushedOffsetInWidths = 0.3;
+constexpr double kNoParticleOffset = -1.0;  // BuildEighthsOfCells: no particle in the cell.
+
+bool ComputeIsMiddleCell(BoxCellIndex cell) {
+  return cell.x == 1 && cell.y == 1 && cell.z == 1;
+}
+
+// The largest of the six distances one width away from `centre`, each computed by the scan of the particles.
+double FindLargestAxialNeighbourByScan(
+    const particles::ParticleFields& fields,
+    const grid::GridFrame& frame,
+    Vec3 centre,
+    double cap
+) {
+  double largest = -std::numeric_limits<double>::infinity();
+  for (int axis = 0; axis < 3; ++axis) {
+    for (const double sign : {1.0, -1.0}) {
+      const Vec3 neighbour = {
+          .x = centre.x + (axis == 0 ? sign * kCellWidth : 0.0),
+          .y = centre.y + (axis == 1 ? sign * kCellWidth : 0.0),
+          .z = centre.z + (axis == 2 ? sign * kCellWidth : 0.0),
+      };
+      largest = std::max(largest, ComputeDistanceByScan(fields, frame, kHalfWidthRadius, neighbour, cap));
+    }
+  }
+  return largest;
+}
+
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch.
+TEST(ComputeDistanceToSurface, MiddleCellOfLiquidBlockPushedOut_CentreReadsTheLargestOfSixNeighbours) {
+  // 3 x 3 x 3 cells of eight particles; the eight of the middle cell are 0.3 widths from its centre on each axis, so
+  // the plain distance at the centre is +0.02 widths (air) with liquid on all six axes.
+  const std::unique_ptr<Scene> scene = BuildEighthsScene({.x = 4, .y = 4, .z = 4}, [](BoxCellIndex cell) {
+    if (cell.x > 2 || cell.y > 2 || cell.z > 2) {
+      return kNoParticleOffset;
+    }
+    return ComputeIsMiddleCell(cell) ? kPushedOffsetInWidths : kLatticeOffsetInWidths;
+  });
+  ASSERT_NE(scene, nullptr);
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  const Vec3 middle_centre = {.x = 1.5 * kCellWidth, .y = 1.5 * kCellWidth, .z = 1.5 * kCellWidth};
+  const std::uint32_t middle_place = FindCellPlaceAt(tables, middle_centre);
+  ASSERT_NE(middle_place, grid::kNoIndex);
+  const std::array<std::uint8_t, 1> mask = {1};
+
+  const auto distances = ComputeDistanceToSurface(BuildInputs(*scene, mask, 0.5), *scene->held.buffers);
+
+  ASSERT_TRUE(distances.has_value());
+  const particles::ParticleFields fields = ReadMaterialZero(scene->particles_try, scene->test_grid.grid);
+  const double plain_distance =
+      ComputeDistanceByScan(fields, tables.frame, kHalfWidthRadius, middle_centre, kDistanceCap);
+  EXPECT_GT(plain_distance, 0.0);
+  EXPECT_LT(plain_distance, kHalfWidthRadius * kCellWidth);
+  const double largest_neighbour = FindLargestAxialNeighbourByScan(fields, tables.frame, middle_centre, kDistanceCap);
+  EXPECT_LT(largest_neighbour, 0.0);
+  EXPECT_NEAR(distances->at_centers->data()[middle_place], largest_neighbour, kTolerance);
+  // The corner of the middle cell at {0.1, 0.1, 0.1} m is covered by its own particles and keeps its plain distance.
+  const std::uint32_t corner_place = FindCornerPlaceAt(tables, {.x = 0.1, .y = 0.1, .z = 0.1});
+  ASSERT_NE(corner_place, grid::kNoIndex);
+  EXPECT_NEAR(
+      distances->at_corners->data()[corner_place],
+      ComputeDistanceByScan(fields, tables.frame, kHalfWidthRadius, {.x = 0.1, .y = 0.1, .z = 0.1}, kDistanceCap),
+      kTolerance
+  );
+}
+
+TEST(ComputeDistanceToSurface, AirPointWithFiveLiquidNeighbours_KeepsItsDistance) {
+  // As the block above, with the cell above the middle cell empty: the point reads air by 0.02 widths and has liquid
+  // on five of the six axes, so nothing closes it.
+  const std::unique_ptr<Scene> scene = BuildEighthsScene({.x = 4, .y = 4, .z = 4}, [](BoxCellIndex cell) {
+    if (cell.x > 2 || cell.y > 2 || cell.z > 2 || (cell.x == 1 && cell.y == 1 && cell.z == 2)) {
+      return kNoParticleOffset;
+    }
+    return ComputeIsMiddleCell(cell) ? kPushedOffsetInWidths : kLatticeOffsetInWidths;
+  });
+  ASSERT_NE(scene, nullptr);
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  const Vec3 middle_centre = {.x = 1.5 * kCellWidth, .y = 1.5 * kCellWidth, .z = 1.5 * kCellWidth};
+  const std::uint32_t middle_place = FindCellPlaceAt(tables, middle_centre);
+  ASSERT_NE(middle_place, grid::kNoIndex);
+  const std::array<std::uint8_t, 1> mask = {1};
+
+  const auto distances = ComputeDistanceToSurface(BuildInputs(*scene, mask, 0.5), *scene->held.buffers);
+
+  ASSERT_TRUE(distances.has_value());
+  const particles::ParticleFields fields = ReadMaterialZero(scene->particles_try, scene->test_grid.grid);
+  const double plain_distance =
+      ComputeDistanceByScan(fields, tables.frame, kHalfWidthRadius, middle_centre, kDistanceCap);
+  EXPECT_GT(plain_distance, 0.0);
+  EXPECT_NEAR(distances->at_centers->data()[middle_place], plain_distance, kTolerance);
+}
+
+TEST(ComputeDistanceToSurface, AirLayerOneWidthBetweenLiquidBlocks_IsNotClosed) {
+  // Liquid in the layers 0 to 2 and 4 to 7 of a box of 4 x 4 x 8 cells, air in the layer 3: the point of each layer
+  // cell has liquid above and below but air beside it, so it keeps its plain distance.
+  const std::unique_ptr<Scene> scene = BuildEighthsScene({.x = 4, .y = 4, .z = 8}, [](BoxCellIndex cell) {
+    return cell.z == 3 ? kNoParticleOffset : kLatticeOffsetInWidths;
+  });
+  ASSERT_NE(scene, nullptr);
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  const particles::ParticleFields fields = ReadMaterialZero(scene->particles_try, scene->test_grid.grid);
+  const std::array<std::uint8_t, 1> mask = {1};
+
+  const auto distances = ComputeDistanceToSurface(BuildInputs(*scene, mask, 0.5), *scene->held.buffers);
+
+  ASSERT_TRUE(distances.has_value());
+  for (int layer_y = 0; layer_y < 4; ++layer_y) {
+    for (int layer_x = 0; layer_x < 4; ++layer_x) {
+      const Vec3 centre = {
+          .x = (static_cast<double>(layer_x) + 0.5) * kCellWidth,
+          .y = (static_cast<double>(layer_y) + 0.5) * kCellWidth,
+          .z = 3.5 * kCellWidth,
+      };
+      const std::uint32_t place = FindCellPlaceAt(tables, centre);
+      ASSERT_NE(place, grid::kNoIndex);
+      const double plain_distance = ComputeDistanceByScan(fields, tables.frame, kHalfWidthRadius, centre, kDistanceCap);
+      EXPECT_GT(plain_distance, 0.0) << "layer cell " << layer_x << " " << layer_y;
+      EXPECT_NEAR(distances->at_centers->data()[place], plain_distance, kTolerance)
+          << "layer cell " << layer_x << " " << layer_y;
+    }
+  }
+}
+
+TEST(ComputeDistanceToSurface, AirTubeOneByOneWidthInLiquid_IsNotClosed) {
+  // Liquid everywhere in a box of 4 x 4 x 8 cells but the column of cells x = 1, y = 1: the point of each tube cell has
+  // liquid on four axes and air above and below, so it keeps its plain distance.
+  const std::unique_ptr<Scene> scene = BuildEighthsScene({.x = 4, .y = 4, .z = 8}, [](BoxCellIndex cell) {
+    return (cell.x == 1 && cell.y == 1) ? kNoParticleOffset : kLatticeOffsetInWidths;
+  });
+  ASSERT_NE(scene, nullptr);
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  const particles::ParticleFields fields = ReadMaterialZero(scene->particles_try, scene->test_grid.grid);
+  const std::array<std::uint8_t, 1> mask = {1};
+
+  const auto distances = ComputeDistanceToSurface(BuildInputs(*scene, mask, 0.5), *scene->held.buffers);
+
+  ASSERT_TRUE(distances.has_value());
+  for (int tube_z = 0; tube_z < 8; ++tube_z) {
+    const Vec3 centre = {
+        .x = 1.5 * kCellWidth,
+        .y = 1.5 * kCellWidth,
+        .z = (static_cast<double>(tube_z) + 0.5) * kCellWidth,
+    };
+    const std::uint32_t place = FindCellPlaceAt(tables, centre);
+    ASSERT_NE(place, grid::kNoIndex);
+    const double plain_distance = ComputeDistanceByScan(fields, tables.frame, kHalfWidthRadius, centre, kDistanceCap);
+    EXPECT_GT(plain_distance, 0.0) << "tube cell " << tube_z;
+    EXPECT_NEAR(distances->at_centers->data()[place], plain_distance, kTolerance) << "tube cell " << tube_z;
+  }
+}
+// NOLINTEND(readability-function-cognitive-complexity)
+
 // A call over the box grid's tables and one hand-made particle in block 0, for the steps. The arrays live in the test.
 struct HandMadeCall {
   std::array<Vec3, 1> position{};
