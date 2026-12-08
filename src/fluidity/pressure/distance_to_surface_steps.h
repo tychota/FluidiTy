@@ -373,9 +373,11 @@ ComputeDistanceAtPoint(const DistanceToSurfaceCall& call, Vec3 point, double cap
 //
 // Why: the field is a union of balls of radius r = particle_radius_in_cell_widths x width. A point that lies in the
 //   liquid is covered while each of its eight nearest particles stays within 0.039 w of its place in the lattice of
-//   eight per cell (r / sqrt(3) - w / 4 = 0.039 w). Past that, all eight can lie beyond r (6.0e-4 per point at a
-//   jitter of 0.2 w) and the point reads air, a hole in the liquid that is barely out (0.05 w). The rule needs no
-//   array and no particle count: it reads only the point and the particles.
+//   eight per cell (r / sqrt(3) - w / 4 = 0.039 w at the default r = 0.5 w). Past that, all eight can lie beyond r
+//   (6.0e-4 per point at a jitter of 0.2 w) and the point reads air, a hole in the liquid that is barely out (0.05 w).
+//   The rule needs no array and no particle count: it reads only the point and the particles.
+//   What it cannot close: a point beside a solid or the edge of the grid. The neighbour on that side has no particles
+//   and reads air, so the walk stops there (about 2 holes in a box of 32 x 32 x 16 cells at a jitter of 0.2 w).
 // Method: Step 1: the plain distance by ComputeDistanceAtPoint. Step 2: a distance below 0 or at or above r is kept.
 //   Step 3: the six points one width away along +x, -x, +y, -y, +z, -z are computed with ComputeDistanceAtPoint and
 //   the same cap, never read from an array, so the value is a function of the point alone, the same bits in any

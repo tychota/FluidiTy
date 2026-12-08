@@ -4313,8 +4313,11 @@ processors. The rule changes nothing at a real surface, where some neighbour alo
 point outside one ball, since a ball is convex and cannot hold both neighbours of an axis while it excludes the
 point; the lattice drops of 8 and 16 cells give the same field to the bit. It closes a void narrower than two cell
 widths on every axis: a layer or a tube of air one cell wide stays open, and a bubble of one cell is closed, which is
-below what the cell classification resolves. What stays open is a dent of the surface, a point whose outward
-neighbour is air: 0 to 3 cells in a drop of 16 cells.
+below what the cell classification resolves. What stays open is a point whose outward neighbour is air: a dent of the
+surface (0 to 3 cells in a drop of 16 cells), and a hole in a cell beside a wall, the floor or the edge of the grid,
+whose neighbour on that side holds no particle and reads air, so that it is never closed (the same
+$6.0 times 10^(-4)$ per point, about two in a box of 32 by 32 by 16 cells: an air cell at pressure 0 against the
+floor).
 
 *A distance for the curvature.* The curvature of the surface (@sec-tension) is read from second differences of a
 distance field, at the centre of a cell and at 18 points around it, and the field of @eq:distance-to-surface is too

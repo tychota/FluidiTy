@@ -1451,6 +1451,63 @@ TEST(ComputeDistanceToSurface, AirTubeOneByOneWidthInLiquid_IsNotClosed) {
     EXPECT_NEAR(distances->at_centers->data()[place], plain_distance, kTolerance) << "tube cell " << tube_z;
   }
 }
+
+TEST(ComputeDistanceToSurface, AirBubbleOneCellInLiquid_IsClosed) {
+  // Liquid in every cell of a box of 4 x 4 x 4 cells but the cell {1, 1, 1}: the plain distance at its centre is +0.25
+  // widths (the nearest particles are 0.75 widths away), with liquid on all six axes, so the centre reads the largest
+  // of its six neighbours.
+  const std::unique_ptr<Scene> scene = BuildEighthsScene({.x = 4, .y = 4, .z = 4}, [](BoxCellIndex cell) {
+    return ComputeIsMiddleCell(cell) ? kNoParticleOffset : kLatticeOffsetInWidths;
+  });
+  ASSERT_NE(scene, nullptr);
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  const Vec3 bubble_centre = {.x = 1.5 * kCellWidth, .y = 1.5 * kCellWidth, .z = 1.5 * kCellWidth};
+  const std::uint32_t bubble_place = FindCellPlaceAt(tables, bubble_centre);
+  ASSERT_NE(bubble_place, grid::kNoIndex);
+  const particles::ParticleFields fields = ReadMaterialZero(scene->particles_try, scene->test_grid.grid);
+  const std::array<std::uint8_t, 1> mask = {1};
+
+  const auto distances = ComputeDistanceToSurface(BuildInputs(*scene, mask, 0.5), *scene->held.buffers);
+
+  ASSERT_TRUE(distances.has_value());
+  const double plain_distance =
+      ComputeDistanceByScan(fields, tables.frame, kHalfWidthRadius, bubble_centre, kDistanceCap);
+  EXPECT_GT(plain_distance, 0.0);
+  const double largest_neighbour = FindLargestAxialNeighbourByScan(fields, tables.frame, bubble_centre, kDistanceCap);
+  EXPECT_LT(largest_neighbour, 0.0);
+  EXPECT_NEAR(distances->at_centers->data()[bubble_place], largest_neighbour, kTolerance);
+}
+
+TEST(ComputeDistanceToSurface, AirBubbleTwoCellsWideInLiquid_IsKept) {
+  // Liquid in the layer of one cell around a box of 4 x 4 x 4 cells, air in the 2 x 2 x 2 cells inside: each air
+  // centre has an air neighbour on three axes, so it keeps its plain distance.
+  const std::unique_ptr<Scene> scene = BuildEighthsScene({.x = 4, .y = 4, .z = 4}, [](BoxCellIndex cell) {
+    const bool is_inside = cell.x >= 1 && cell.x <= 2 && cell.y >= 1 && cell.y <= 2 && cell.z >= 1 && cell.z <= 2;
+    return is_inside ? kNoParticleOffset : kLatticeOffsetInWidths;
+  });
+  ASSERT_NE(scene, nullptr);
+  const grid::GridTables tables = scene->test_grid.grid.tables(RunOn::kCpu);
+  const particles::ParticleFields fields = ReadMaterialZero(scene->particles_try, scene->test_grid.grid);
+  const std::array<std::uint8_t, 1> mask = {1};
+
+  const auto distances = ComputeDistanceToSurface(BuildInputs(*scene, mask, 0.5), *scene->held.buffers);
+
+  ASSERT_TRUE(distances.has_value());
+  for (const double cell_z : {1.5, 2.5}) {
+    for (const double cell_y : {1.5, 2.5}) {
+      for (const double cell_x : {1.5, 2.5}) {
+        const Vec3 centre = {.x = cell_x * kCellWidth, .y = cell_y * kCellWidth, .z = cell_z * kCellWidth};
+        const std::uint32_t place = FindCellPlaceAt(tables, centre);
+        ASSERT_NE(place, grid::kNoIndex);
+        const double plain_distance =
+            ComputeDistanceByScan(fields, tables.frame, kHalfWidthRadius, centre, kDistanceCap);
+        EXPECT_GT(plain_distance, 0.0) << cell_x << " " << cell_y << " " << cell_z;
+        EXPECT_NEAR(distances->at_centers->data()[place], plain_distance, kTolerance)
+            << cell_x << " " << cell_y << " " << cell_z;
+      }
+    }
+  }
+}
 // NOLINTEND(readability-function-cognitive-complexity)
 
 // A call over the box grid's tables and one hand-made particle in block 0, for the steps. The arrays live in the test.

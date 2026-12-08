@@ -26,6 +26,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -55,6 +56,7 @@
 #include "fluidity/pressure/pressure_status_record.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/testing/distance_to_surface_scenes.h"
+#include "fluidity/pressure/testing/one_piece_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
@@ -503,6 +505,73 @@ TEST(DistanceToSurfaceSteps, JitteredCase_ClosesPointsOfTwoPasses) {
   }
   EXPECT_GT(closed_centre_count, 0U);
   EXPECT_GT(closed_corner_count, 0U);
+}
+
+// Holes that the six-neighbour rule cannot close. A cell whose outward neighbour on some axis lies beyond the edge of
+// the grid has no particles there, so that neighbour reads air and the rule never fires: a hole in the layer of cells
+// along a wall or the floor stays open (an air cell at pressure 0 against the floor, where the pressure is largest).
+// The jittered box of 32 x 32 x 16 cells (0.2 widths, kParticleJitterSeed) records how many centres of that layer still
+// read air, and that no centre away from the edge of the grid and the top does. The top layer holds the dents of the
+// free surface and is not counted.
+// Measured at kParticleJitterSeed: 4 of the 2,760 cells of the layer, against 0 to 2 in the five seeds of the Python
+// model; the mean over seeds is 1.7 (6.0e-4 per cell).
+constexpr std::size_t kOpenWallHoleCount = 4;
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(DistanceToSurfaceSteps, JitteredBoxOf32By32By16_HolesBesideTheEdgeOfTheGrid_StayOpen) {
+  constexpr std::int32_t kCellsAlongX = 32;
+  constexpr std::int32_t kCellsAlongY = 32;
+  constexpr std::int32_t kCellsAlongZ = 16;
+  const DistanceCase distance_case = {
+      .name = "BoxOf32By32By16Jittered",
+      .grid_kind = DistanceGridKind::kBox,
+      .box_cell_counts = {.x = kCellsAlongX, .y = kCellsAlongY, .z = kCellsAlongZ},
+      .z_limit = 1.0,
+      .material_is_counted = {1, 1},
+      .material_index = kAllLiquidMaterials,
+      .drops = {},
+      .particle_jitter = {.amplitude_in_cell_widths = kParticleJitterInCellWidths, .seed = kParticleJitterSeed},
+  };
+  const std::unique_ptr<DistanceScene> scene = BuildCpuScene(distance_case);
+  ASSERT_NE(scene, nullptr);
+  const auto distances = ComputeDistanceToSurface(BuildDistanceInputs(*scene), *scene->held.buffers);
+  ASSERT_TRUE(distances.has_value());
+  const std::expected<DistanceFieldsOnCpu, PressureFailure> fields =
+      ReadDistanceFields(*distances, *scene->held.buffers);
+  ASSERT_TRUE(fields.has_value());
+  const grid::GridTables tables = scene->grid->tables(RunOn::kCpu);
+
+  std::size_t active_cell_count = 0;
+  std::size_t open_wall_hole_count = 0;
+  std::size_t open_interior_hole_count = 0;
+  const std::uint32_t place_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  for (std::uint32_t place = 0; place < place_count; ++place) {
+    const grid::CellPlaceIndex cell = {.value = place};
+    if (!grid::ComputeIsActiveCellPlace(tables, cell)) {
+      continue;
+    }
+    ++active_cell_count;
+    const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+    const auto cell_x = static_cast<std::int32_t>(std::floor(centre.x / distance_case.box_cell_width));
+    const auto cell_y = static_cast<std::int32_t>(std::floor(centre.y / distance_case.box_cell_width));
+    const auto cell_z = static_cast<std::int32_t>(std::floor(centre.z / distance_case.box_cell_width));
+    const bool is_top_layer = cell_z == kCellsAlongZ - 1;
+    const bool is_beside_edge =
+        cell_x == 0 || cell_x == kCellsAlongX - 1 || cell_y == 0 || cell_y == kCellsAlongY - 1 || cell_z == 0;
+    const bool is_hole = fields->at_centers[place] >= 0.0;
+    if (is_top_layer || !is_hole) {
+      continue;
+    }
+    if (is_beside_edge) {
+      ++open_wall_hole_count;
+    } else {
+      ++open_interior_hole_count;
+    }
+  }
+
+  EXPECT_EQ(active_cell_count, static_cast<std::size_t>(kCellsAlongX * kCellsAlongY * kCellsAlongZ));
+  EXPECT_EQ(open_interior_hole_count, 0U);
+  EXPECT_EQ(open_wall_hole_count, kOpenWallHoleCount);
 }
 
 // A range of some blocks: the passes over cell places write only the range, and the choice reads the cells beside it.
