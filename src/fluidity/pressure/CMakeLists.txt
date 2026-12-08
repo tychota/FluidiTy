@@ -125,6 +125,9 @@ fluidity_add_test(
   LABEL no_gpu
 )
 fluidity_add_test(pressure_geometry_clip_math_test SOURCES geometry_clip_math.test.cc LABEL cpu)
+fluidity_add_test(
+  pressure_geometry_clip_math_zero_corners_test SOURCES geometry_clip_math.zero_corners.test.cc LABEL cpu
+)
 fluidity_add_test(pressure_geometry_types_test SOURCES geometry_types.test.cc LABEL cpu)
 fluidity_add_test(
   pressure_geometry_snapshot_test SOURCES geometry_snapshot.test.cc LABEL cpu LINKS fluidity_pressure_test_support

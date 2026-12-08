@@ -803,9 +803,9 @@ TEST(ComputeLiquidCoveredSolid, FloorOnGridPlaneUnderSurfaceAcrossIt_CoversOnlyT
 }
 
 // A solid plane through the cell's diagonal on grid corners keeps its surface, whichever side is open and whichever way
-// it runs: the planes x = y and x + y = 1, and the ramp z = x, each with either side open, cover the same area
-// sqrt(2) * kCellWidth^2 m2 (0.01414 m2) with the centre at the cell's centre. `plane_sum_of_corner_bits` is the signed
-// sum of corner bits whose zero is the plane: x - y, x + y - 1 or z - x.
+// it runs: the planes x = y and x + y = 1, and the ramps z = x and z + x = 1, each with either side open, cover the
+// same area sqrt(2) * kCellWidth^2 m2 (0.01414 m2) with the centre at the cell's centre. `signed_sum_of_plane` holds,
+// for each plane, the signed sum of corner bits whose zero is the plane: x - y, x + y - 1, z - x and z + x - 1.
 TEST(ComputeLiquidCoveredSolid, DiagonalPlanesOnGridCorners_CoverTheSameAreaOnEitherSide) {
   const std::array<double, 8> distance_to_surface = {-1, -1, -1, -1, -1, -1, -1, -1};
   const double expected_area = std::numbers::sqrt2 * kCellWidth * kCellWidth;

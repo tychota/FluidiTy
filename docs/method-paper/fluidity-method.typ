@@ -4337,15 +4337,22 @@ liquid part of each tetrahedron (it is convex, since both distances are linear i
 mid-planes of the cell, and the volume of each piece goes to the cell eighth it lies in. The eight values add up to
 `filled_volume` within rounding. The same clipping gives the centre and area of the solid's surface that liquid
 touches inside the cell (`liquid_covered_solid_centre`, `liquid_covered_area`), and for a face piece the centre of its
-open part under liquid (`liquid_covered_open_centre`). A solid on grid planes would put some of that surface on interior
-diagonal planes of the cell, so a surface polygon whose points are all cell corners at solid distance 0 is dropped when
-each of its points lies on a cell face whose four corners are all at solid distance 0. In its place, each such cell face
-counts as solid surface, whole, when the cell has a corner at solid distance above 0. A plane through the cell's
-diagonal, such as x = y or a ramp on grid corners, has no such face and keeps its surface. A face is cut by the liquid
-distance triangle by triangle, as a face piece is: a triangle whose three liquid distances are all 0 is wet when any
+open part under liquid (`liquid_covered_open_centre`). That surface is the boundary between open space and solid in
+the cell. A triangle of three cell corners at solid distance 0, faced by the open fourth corner of its tetrahedron, is
+solid surface only when it lies inside the cell and the tetrahedron on its other side has its fourth corner below 0,
+as on a plane x = y through the cell's diagonal. Between two open tetrahedra it only joins corners that a solid
+touches, and in a cell face it either belongs to a face counted whole below or only touches a solid, as at the opening
+of a pit. Each cell face whose four corners are all at solid distance 0 counts as solid surface, whole, when the cell
+has a corner at solid distance above 0: corner values cannot tell it from a face that solids only touch along two
+opposite edges, and it is taken as solid, as the areas below close it. A face is cut by the liquid distance triangle
+by triangle, with the triangles of a face piece: a triangle whose three liquid distances are all 0 is wet when any
 corner of the cell has a liquid distance below 0, and dry otherwise, so a floor under liquid whose surface lies on grid
-planes is wet whole. The viscosity solve
-reads these; the pressure does not.
+planes is wet whole. A polygon inside a tetrahedron is cut where the liquid distance is below 0, except when the liquid
+distance in that tetrahedron is a multiple of the solid distance, so that the polygon lies in the liquid surface: it
+is then wet whole when the open corners of the tetrahedron are in liquid and dry when they are in air, and when they
+lie on the surface too, the cell's corners decide as for a face. For solids and liquid surfaces whose boundaries in a
+cell lie on grid planes or on one plane through cell corners, the volumes, areas and centres are then the true ones,
+whichever way the scene is mirrored or turned. The viscosity solve reads these; the pressure does not.
 
 #figure(
   partly-filled-cell-figure(),
@@ -4445,11 +4452,13 @@ the surface-tension steps need, and the step limit that goes with it, are in @se
     above 0, else neither.]),
   ("3b", [Cell eighths and liquid-covered centres], [Only with a viscous ingredient. Cut the liquid part of each
     tetrahedron by the three mid-planes of the cell, and give each piece's volume to its cell eighth. Take the centre
-    and area of the solid's surface inside the tetrahedra where the liquid distance is below 0, leaving out a polygon
-    whose points are all cell corners at solid distance 0 on cell faces whose four corners are all at solid
-    distance 0 (a plane through the diagonal keeps its surface); add each such cell face, whole, when the cell has a
-    corner above 0, cut by the liquid distance triangle by triangle (a triangle with three liquid distances 0 is wet
-    when any corner of the cell is below 0, else dry). Take also the centre of the open part of
+    and area of the solid's surface where the liquid distance is below 0: the polygon where the solid distance is 0
+    in each tetrahedron, except a triangle of three cell corners at solid distance 0, which counts only inside the
+    cell with a corner below 0 across it; and each cell face whose four corners are at solid distance 0, whole, when
+    the cell has a corner above 0. Cut such a face by the liquid distance triangle by triangle (a triangle with three
+    liquid distances 0 is wet when any corner of the cell is below 0, else dry), and a polygon of a tetrahedron by the
+    liquid distance, or, when the liquid surface lies on it, take it whole when the tetrahedron's open corners are in
+    liquid. Take also the centre of the open part of
     each face piece under liquid. The clipping formulas are those of steps 3 and 4.]),
   ("4", [Areas], [Cut each face piece into two triangles along the diagonal that the tetrahedra give it, from its
     own four corners. `open_area` is the part with solid distance above 0, `air_open_area` the part of it with liquid
