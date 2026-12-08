@@ -1,0 +1,51 @@
+src/fluidity/pressure/pressure_ladder.material_faces.test.cc
+  s_692660330c23af::t_bbb1afdb656e4f 1-333
+  s_692660330c23af::t_7810022ecab52e 334-344
+src/fluidity/pressure/pressure_equations.material_faces.test.cc
+  s_692660330c23af::t_2281be702520d2 1-305
+  s_692660330c23af::t_9046b766481b6a 306-320
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_612b10c1b2447d 294-299,388-393
+src/fluidity/pressure/coupled_solve_pieces.h
+  s_692660330c23af::t_e83f89ad41b718 18-22,70-72,105-107
+src/fluidity/pressure/coupled_solve_pieces.test.cc
+  s_692660330c23af::t_f0889de7c749c7 30,1104-1300
+src/fluidity/pressure/flow_imbalance.h
+  s_692660330c23af::t_eab30cca79f195 15-19,155-159
+src/fluidity/pressure/pressure_equation_types.h
+  s_692660330c23af::t_a0cc94cd65beba 50-52
+src/fluidity/pressure/pressure_equations.h
+  s_692660330c23af::t_95deab77e8d9ec 20-28,128-132,134,161,219-223,258-259
+src/fluidity/pressure/pressure_equations_cpu.cc
+  s_692660330c23af::t_4ef19eafd34695 86-87,89-90,193-235,360-386,451-475,478-483,489-490,508,558-566,580-590,704,713-714,723,798-801,817-822,828,1572-1575,1613-1614,1647-1655,1674
+src/fluidity/pressure/pressure_equations_steps.h
+  s_692660330c23af::t_c44714bcecfde2 33-34,57-59,150-157,199-201,812-913,1002-1003,1027
+src/fluidity/pressure/pressure_equations_steps.shared.gpu_compile.test.cu
+  s_692660330c23af::t_8533ab5585e7fc 6-7,63-67
+src/fluidity/pressure/pressure_ladder.h
+  s_692660330c23af::t_bc3608d43eb01f 45-49
+src/fluidity/pressure/pressure_ladder_cpu.cc
+  s_692660330c23af::t_8bf4bc3645736d 91-115,124-126,129-131,133-135,216-219,248-295,313,340,598,610,616-619,971,1009-1019,2656,2659-2662
+src/fluidity/pressure/solve_pieces_cpu.cc
+  s_692660330c23af::t_2f1ba2b3b7e377 13,183-229,260,860,874
+src/fluidity/pressure/testing/box_scenes.cc
+  s_692660330c23af::t_4333d580e3a91e 40-41,56-58
+src/fluidity/pressure/testing/box_scenes.h
+  s_692660330c23af::t_747c1125e881b2 172-179
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "69e0eaae0f1c2ee34d3eb1e747b978f2d29d798b",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
