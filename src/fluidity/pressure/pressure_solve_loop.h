@@ -183,7 +183,8 @@ std::expected<void, PressureFailure> SolveByPasses(
       ++result.restart_count;
       // A restart spends no iteration, and one is made before the kept error is tested again.
       if (checked->restarted_record.iteration >= max_iterations) {
-        return std::unexpected(last_check_failure.value_or(PressureFailure{}));
+        // The check that restarted set last_check_failure just above, so the fallback is never taken.
+        return std::unexpected(last_check_failure.value_or(PressureFailure{.error = PressureError::kInternalFault}));
       }
       if (const std::expected<void, PressureFailure> started = launches.ApplyOneIteration(); !started.has_value()) {
         return started;

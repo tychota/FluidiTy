@@ -133,18 +133,20 @@ struct SolveResult {
 //   the GPU between two reads of the progress record. Every launch of a pass returns at once when the solve has ended
 //   (the stop rule met, max_iterations reached, or a failure), and no more passes than max_iterations - iteration + 1
 //   are started before a read, so a pass started after the end changes nothing. A failure of the ladder's pass is
-//   settled into the record on the GPU, under its own pass of the failure key. The reads of the CPU, in order: one of
-//   the record after the start (a failure of the start); one of the record after each window of passes, which runs to
-//   the next multiple of iterations_per_progress_read iterations (a whole period when the count is a multiple, cut
-//   short only by the iteration limit). When that record shows the stop rule met: one of the record after the velocity
-//   is corrected; the check's own reads (its sums and its status); and, when the check failed, the waits of the sort,
-//   the grouping and the prefix sum that list the equations by blob again for the ladder's passes (the check may have
-//   overwritten them), then one of the record after the true error of the restart, and one of the record after the one
-//   iteration that follows the restart. A failure of an item adds one read of the record, after the stage that holds
-//   the smallest key ran again (the whole pass, for the ladder). An iteration limit with no check adds the reads of the
-//   kept error and of the equations, for the worst cell. Free solids work on the GPU: the build of the equations copied
-//   their pushes to the buffers once, so the solve and its check allocate nothing and copy nothing; the check's free
-//   solid term has a record of its own, so the loop's record and scalars come out of a check as they went in.
+//   settled into the record on the GPU, under its own pass of the failure key. The reads of the CPU, in order: the
+//   reads of the ladder's build, and the waits of the sort, the grouping and the prefix sum that first list the
+//   equations by blob for the ladder's passes; one of the record after the start (a failure of the start); one of the
+//   record after each window of passes, which runs to the next multiple of iterations_per_progress_read iterations (a
+//   whole period when the count is a multiple, cut short only by the iteration limit). When that record shows the stop
+//   rule met: one of the record after the velocity is corrected; the check's own reads (its sums and its status); and,
+//   when the check failed, the waits of the sort, the grouping and the prefix sum that list the equations by blob again
+//   for the ladder's passes (the check may have overwritten them), then one of the record after the true error of the
+//   restart, and one of the record after the one iteration that follows the restart. A failure of an item adds one read
+//   of the record, after the stage that holds the smallest key ran again (the whole pass, for the ladder). An iteration
+//   limit with no check adds the reads of the kept error and of the equations, for the worst cell. Free solids work on
+//   the GPU: the build of the equations copied their pushes to the buffers once, so the solve and its check allocate
+//   nothing and copy nothing; the check's free solid term has a record of its own, so the loop's record and scalars
+//   come out of a check as they went in.
 // Cancel: `cancel_requested` may be null. It is read before the first iteration and then after every
 //   settings.iterations_per_progress_read iterations; set, the solve stops with kCancelled.
 // Units: pressure in Pa, velocity in m/s, volume errors in m3/s.

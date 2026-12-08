@@ -39,8 +39,8 @@
 //          kLadderStackBytes, ReadLadderStackOnGpu and the launches declared below
 // Uses:    RunOnCallStatus (base/run_on_call.h), LadderStepArrays, LadderRungOneCall, LadderRungOneOutputs
 //          (pressure/pressure_ladder_steps.h), ProgressRecord (pressure/pressure_solve_steps.h), PressureStatusRecord
-//          (pressure/pressure_status_record.h),
-//          PressureFailure (pressure/pressure_error.h), EquationGpuWork (pressure/pressure_equations_gpu.h)
+//          (pressure/pressure_status_record.h), PressureFailure (pressure/pressure_error.h), EquationGpuWork
+//          (pressure/pressure_equations_gpu.h)
 // Used by: pressure/pressure_ladder_cpu.cc, the GPU test of the ladder, and pressure/pressure_ladder_gpu.cu, which
 //          defines them
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure-solve>
