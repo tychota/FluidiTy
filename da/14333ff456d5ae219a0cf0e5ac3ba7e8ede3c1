@@ -1,0 +1,33 @@
+src/fluidity/pressure/coupled_solve_pieces.sealed_gas.test.cc
+  s_692660330c23af::t_de390cfc26236f 1-586
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_a1a0d13cbfbbf8 373-378
+src/fluidity/pressure/coupled_solve_pieces.h
+  s_692660330c23af::t_123583ea56a6c1 16-20,30-34,46,48,143-247
+src/fluidity/pressure/flow_imbalance.h
+  s_692660330c23af::t_1f4bae8a205925 23-30,36-40,53,235-257
+src/fluidity/pressure/solve_pieces_cpu.cc
+  s_692660330c23af::t_767a1a051163e4 5,111-134,162-163,167,175-186,311-391,858,974-981,983-984,986-1099,1101,1106-1110,1115-1117,1124,1126-1155,1614-1617,1622,1630-1632,1634-1636,1691-1695,1698,1771,1811-1850
+src/fluidity/pressure/solve_pieces_steps.h
+  s_692660330c23af::t_25c012c163d84f 30-31,39-40,162-165,167-169,171-172,190-234,703-705,707-711,713,718-719,722,725-738,742-771,775,779-803
+src/fluidity/pressure/solve_pieces_steps.shared.gpu_compile.test.cu
+  s_692660330c23af::t_289bd37af3bdc3 8-12,44-47,50-51,131-134
+src/fluidity/pressure/testing/held_values.h
+  s_692660330c23af::t_785d4e9d6265aa 10-11,118-128
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "da14333ff456d5ae219a0cf0e5ac3ba7e8ede3c1",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
