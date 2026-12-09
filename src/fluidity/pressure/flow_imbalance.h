@@ -191,10 +191,9 @@ std::expected<void, PressureFailure> ComputeFlowImbalance(
 //   norm2(right side), the right side of a cell being that of ComputeRightHandSideOfRow. A flat surface has curvature
 //   0 and adds no term; the right side of a cell with a sealed gas blob connection includes g r_j / D_j.
 // Units: pressure in Pa, velocity in m/s, volume errors in m3/s, rates in 1/s, volume changes in m3.
-// Example (sealed gas): one liquid cell of 1 m3 with weights g = 2 m3/(Pa s) to the air below and to a gas blob of 1.4
-// m3
-//   above (S = 1, D = 3, r = 1 m3/s), 0.5 m/s on both pieces: the cell's volume error is 0; with 0.3 Pa the blob's
-//   pressure is (1 + 0.6) / 3 = 0.5333 Pa and its row is 0.5 - 0.5333 = -0.0333 m3/s, a rate of 0.0238 1/s.
+// Example (sealed gas): one liquid cell of 1 m3 with weights g = 2 m3/(Pa s) to the air below and to a gas blob
+//   of 1.4 m3 above (S = 1, D = 3, r = 1 m3/s), 0.5 m/s on both pieces: the cell's volume error is 0; with 0.3 Pa the
+//   blob's pressure is (1 + 0.6) / 3 = 0.5333 Pa and its balance is 0.5 - 0.5333 = -0.0333 m3/s, a rate of 0.0238 1/s.
 // Example: the two-cell fixture 1 of the tests (L of 1 m3 and S of 0.125 m3) with the exact pressures 1.75 and 1.375
 //   Pa and the velocity they give: every volume error is 0 and the report is all zeros; with 1.7 and 1.4 Pa the
 //   volume errors are +0.025 and -0.0375 m3/s, the rates 0.025 and 0.3 1/s, worst_cell_index the cell of S.

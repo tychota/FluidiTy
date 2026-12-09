@@ -439,8 +439,9 @@ TEST(SolvePressure, SealedGasColumn_BlobBalanceMatchesThePressure) {
   const SealedGasBlob& blob = solved.column->blobs[0];
   const double allowance =
       ComputeGasSqueezeAllowance(blob.gas_volume, blob.background_pressure, blob.heat_ratio, kBoxStepDuration);
+  // The blob is above the liquid (its air end is the high end, s = -1), so the inflow of the blob is + inflow_after.
   const double row_error = std::abs(
-      0.0 - inflow_after + blob.heat_volume_rate + blob.boundary_volume_rate
+      inflow_after + blob.heat_volume_rate + blob.boundary_volume_rate
       - (allowance * (gas_pressure - blob.pressure_above_atmosphere))
   );
   EXPECT_LE(row_error, kDefaultSettings.max_volume_error_rate * blob.gas_volume);
@@ -524,18 +525,24 @@ TEST(SolvePressure, FailingCheck_LeavesTheCouplingSpansUnwritten) {
 }
 
 TEST(SolvePressure, CouplingSpans_ComeFromTheAcceptedPressure) {
-  // Two liquid cells joined by a blocking material, a connection to the air under the first and a stiffness that lets
-  // the second be squeezed, so the solve takes more than one iteration and its vectors are not the answer. The
-  // material's velocity is the formula applied to the pressure the solve returns, bit for bit.
-  std::unique_ptr<BoxScene> scene = BuildBoxScene({.x = 4, .y = 4, .z = 4}, BoxBuffers::kBuild, 1);
+  // Two liquid cells joined by a blocking material, a connection to the air under the first, a stiffness that lets
+  // the second be squeezed, a sealed gas blob of one air cell above the second (the ladder leaves the blob's
+  // rank-one term out, so its preconditioner is not exact) and a carried pressure of 300 Pa and 100 Pa in the two
+  // cells. The solve starts away from the answer and takes more than one iteration (asserted), so the vectors it
+  // iterates are not the answer. The material's
+  // velocity is the formula applied to the pressure the solve returns, bit for bit.
+  std::unique_ptr<BoxScene> scene = BuildBoxScene({.x = 4, .y = 4, .z = 4}, BoxBuffers::kBuild, 1, 1);
   ASSERT_NE(scene, nullptr);
   scene->MakeAir({.x = 1, .y = 1, .z = 0});
   scene->MakeLiquid({.x = 1, .y = 1, .z = 1});
   scene->MakeLiquid({.x = 2, .y = 1, .z = 1});
+  scene->MakeAir({.x = 2, .y = 1, .z = 2});
   scene->OpenPieces();
   const grid::FacePlaceIndex piece = scene->FindFaceBetween({.x = 1, .y = 1, .z = 1}, {.x = 2, .y = 1, .z = 1});
   ASSERT_NE(piece.value, grid::kNoIndex);
   scene->arrays.bulk_stiffness.data()[scene->PlaceOf({.x = 2, .y = 1, .z = 1})] = 1e6;
+  scene->arrays.carried_pressure.data()[scene->PlaceOf({.x = 1, .y = 1, .z = 1})] = 300.0;
+  scene->arrays.carried_pressure.data()[scene->PlaceOf({.x = 2, .y = 1, .z = 1})] = 100.0;
   scene->arrays.velocity_before_pressure
       .data()[scene->FindFaceBetween({.x = 1, .y = 1, .z = 0}, {.x = 1, .y = 1, .z = 1}).value] = 0.5;
   BlockingMaterialFace material_face;
@@ -544,15 +551,33 @@ TEST(SolvePressure, CouplingSpans_ComeFromTheAcceptedPressure) {
   material_face.face_mass = 0.5;
   material_face.velocity_before_pressure = 0.1;
   const std::vector<BlockingMaterialFace> faces = {material_face};
+  auto blob_of_cell = BuildHeldCellValuesOnHeap<std::uint32_t>(scene->test_grid.grid, kNoBlob);
+  auto gas_background = BuildHeldCellValuesOnHeap<double>(scene->test_grid.grid, 0.0);
+  ASSERT_NE(blob_of_cell, nullptr);
+  ASSERT_NE(gas_background, nullptr);
+  const std::uint32_t gas_place = scene->PlaceOf({.x = 2, .y = 1, .z = 2});
+  blob_of_cell->values.data()[gas_place] = 0;
+  std::vector<SealedGasBlob> blobs;
+  blobs.push_back({
+      .first_cell_index = {.value = gas_place},
+      .gas_volume = 1e-3,
+      .background_pressure = 101325.0,
+      .heat_ratio = 1.4,
+      .pressure_above_atmosphere = 50.0,
+  });
   EquationInputs inputs = scene->inputs();
   inputs.geometry.step_duration = 0.01;
   inputs.blocking_material_faces = std::span<const BlockingMaterialFace>(faces);
+  inputs.sealed_gas_blobs = std::span<const SealedGasBlob>(blobs);
+  inputs.sealed_gas_blob_of_cell = &blob_of_cell->values;
+  inputs.gas_pressure_above_background = &gas_background->values;
   const auto equations = BuildPressureEquations(inputs, *scene->held.buffers);
   ASSERT_TRUE(equations.has_value());
-  std::unique_ptr<CoupledOutputs> outputs = BuildCoupledOutputs(scene->test_grid.grid, 1, 0);
+  std::unique_ptr<CoupledOutputs> outputs = BuildCoupledOutputs(scene->test_grid.grid, 1, 1);
   ASSERT_NE(outputs, nullptr);
   const auto result = SolvePressure(*equations, kDefaultSettings, nullptr, outputs->arrays, *scene->held.buffers);
   ASSERT_TRUE(result.has_value());
+  EXPECT_GE(result->iteration_count, 2);
   const double pressure_low = outputs->pressure.values.data()[scene->PlaceOf({.x = 1, .y = 1, .z = 1})];
   const double pressure_high = outputs->pressure.values.data()[scene->PlaceOf({.x = 2, .y = 1, .z = 1})];
   EXPECT_NE(pressure_low, pressure_high);
@@ -560,6 +585,7 @@ TEST(SolvePressure, CouplingSpans_ComeFromTheAcceptedPressure) {
   const double expected = ComputeMaterialVelocityAfterPressure(0.1, velocity_per_pressure, pressure_low, pressure_high);
   EXPECT_EQ(std::bit_cast<std::uint64_t>(outputs->material_velocity[0]), std::bit_cast<std::uint64_t>(expected));
   EXPECT_NE(outputs->material_velocity[0], 0.1);
+  EXPECT_NE(outputs->gas_pressure[0], kSentinel);
 }
 
 // ---- The spans of the coupling ----

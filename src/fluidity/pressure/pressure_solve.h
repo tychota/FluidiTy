@@ -89,14 +89,16 @@ struct SolvedArrays {
   // other piece.
   grid::FaceValues<double>* velocity_after_pressure = nullptr;
   // m/s along +axis, one for each BlockingMaterialFace in input order: the face's velocity before pressure plus
-  // (step_duration blocked_area / face_mass) (p_low - p_high) of the accepted pressure, an unsolved end at 0. The size
-  // must equal PressureEquations::blocking_material_face_count (kBadInput otherwise). Written after the check passes
-  // and not before; on a failure it holds no valid value.
+  // (step_duration blocked_area / face_mass) (p_low - p_high) of the pressure the check accepted (before the sealed
+  // blobs' offset), an unsolved end at 0. The size must
+  // equal PressureEquations::blocking_material_face_count (kBadInput otherwise). Written after the check passes and
+  // not before; on a failure it holds no valid value.
   // NOLINTNEXTLINE(readability-redundant-member-init): the empty default lets a designated initializer leave it out.
   std::span<double> blocking_material_velocity_after_pressure{};
   // Pa above the atmosphere at the step end, one for each SealedGasBlob in input order: (right side + the sum of g p)
-  // / divisor of the accepted pressure. The size must equal PressureEquations::sealed_gas_blob_count (kBadInput
-  // otherwise). Written after the check passes and not before; on a failure it holds no valid value.
+  // / divisor of the pressure the check accepted (before the sealed blobs' offset). The size must equal
+  // PressureEquations::sealed_gas_blob_count (kBadInput otherwise). Written after the check passes and not before; on a
+  // failure it holds no valid value.
   // NOLINTNEXTLINE(readability-redundant-member-init): the empty default lets a designated initializer leave it out.
   std::span<double> sealed_gas_pressure{};
   // The validity mark: the equations' step_try (PressureEquations::step_try) once SolvePressure
@@ -143,6 +145,8 @@ struct SolveResult {
 //   end at p_j + the connection's reference pressure. Every sum is in the order of design step 20. The check counts the
 //   motion of each free solid that the pressure causes (its velocity change dt G P) as a flow out of the cells it
 //   pushes, from the pressure it is given and the pushes of the equations.
+// On the GPU: equations with blocking-material faces or sealed gas blobs build on the CPU only (BuildPressureEquations
+//   fails kRunOnCallFailed on a GPU grid), and the GPU loop has no coupling term.
 // On the GPU (buffers, equations and arrays on the GPU, a build with GPU code): the same loop with the same sums in the
 //   same order, so every result is the CPU's bits. The numbers of the loop (rz, dq and the step sizes) stay on the GPU,
 //   in a progress record (iteration, finished flag, failure, rz, dq) and a record of scalars in the buffers. The CPU
@@ -168,7 +172,8 @@ struct SolveResult {
 //   settings.iterations_per_progress_read iterations; set, the solve stops with kCancelled.
 // Outputs: after the check accepted the pressure, the velocity of each blocking-material face is
 //   ComputeMaterialVelocityAfterPressure of it (an unsolved end at 0) and the pressure of each sealed gas blob is
-//   recovered from it, both from the pressure alone and never from a vector the solver keeps; they are written to
+//   recovered from it (the pressure the check accepted, before the sealed blobs' offset), both from the pressure alone
+//   and never from a vector the solver keeps; they are written to
 //   SolvedArrays::blocking_material_velocity_after_pressure and sealed_gas_pressure, in input order.
 // Units: pressure in Pa, velocity in m/s, volume errors in m3/s.
 // Example: the two-cell fixture 1 of the tests solves to 1.75 and 1.375 Pa in one iteration (the ladder solves a
