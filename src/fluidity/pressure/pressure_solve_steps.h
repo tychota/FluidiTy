@@ -20,6 +20,7 @@
 //                    vector of pressures gives one free solid
 //   velocity change  the change dt G P of a free solid's velocity (m/s then rad/s) that the push sums P cause
 // Owns:    ComputeLocalProductOfEquation, ComputeRightSideOfEquation, ComputeCorrectedVelocityOfConnection,
+//          ComputeCorrectedVelocityOfBlobConnection,
 //          ComputeErrorLessSealedShare, ComputeSolidVelocityChange, ComputeResponseOfPush, ComputeDotOfSolid,
 //          ComputeIsWithinVolumeErrorLimit, SolveEnd, ProgressRecord, kProgressRecordBytes, SolveScalars,
 //          kSolveScalarsBytes, FreeSolidArrays, kPassInputPressures, kPassOperatorCells, kPassPushResponses,
@@ -91,18 +92,24 @@ FLUIDITY_CPU_AND_GPU inline EquationValue ComputeLocalProductOfEquation(
 }
 
 // Computes the right side of the equation `equation_index` (m3/s) as ComputeRightHandSideOfRow orders it, gathered over
-// the cell's connections in ascending face place. Not checked for overflow: the caller checks the value is finite.
+// the cell's connections in ascending face place, then the term of the cell's sealed gas blobs
+// (ComputeSealedGasRightSideOfCell: g r_j / D_j for each connection to blob j, 0 without sealed gas blobs). Not checked
+// for overflow: the caller checks the value is finite.
 FLUIDITY_CPU_AND_GPU inline double
 ComputeRightSideOfEquation(const EquationArrays& arrays, std::uint32_t equation_index) noexcept {
   EquationCall call;
   call.tables = arrays.tables;
-  return ComputeRightHandSideOfEquation(
+  const double connection_right_side = ComputeRightHandSideOfEquation(
       call,
       arrays.connections,
       arrays.connection_count,
       arrays.cell_equations,
       equation_index
   );
+  if (arrays.sealed_gas_blob_count == 0) {
+    return connection_right_side;  // The bits of the equations without sealed gas, a -0.0 included.
+  }
+  return connection_right_side + ComputeSealedGasRightSideOfCell(arrays, equation_index);
 }
 
 // Computes the velocity of a connection's face piece after the pressure `pressure` (m/s along +axis), the correction of
@@ -130,6 +137,50 @@ FLUIDITY_CPU_AND_GPU inline PieceValue ComputeCorrectedVelocityOfConnection(
       connection.reference_pressure,
       GivenTerms::kIncluded
   );
+  if (!math::IsFinite(velocity_in)) {
+    return {.error = PressureError::kBadInput, .magnitude = velocity_in};
+  }
+  if (!math::IsFinite(pressure_low)) {
+    return {.error = PressureError::kBadInput, .magnitude = pressure_low};
+  }
+  if (!math::IsFinite(pressure_high)) {
+    return {.error = PressureError::kBadInput, .magnitude = pressure_high};
+  }
+  const double velocity_change =
+      connection.velocity_per_pressure * (pressure_low - pressure_high + connection.pressure_jump);
+  const double velocity_after = velocity_in + velocity_change;
+  if (!math::IsFinite(velocity_after)) {
+    return {.error = PressureError::kNotFinite, .magnitude = velocity_after};
+  }
+  return {.value = velocity_after};
+}
+
+// Computes the velocity after the pressure `pressure` of a connection whose air end is a cell of a sealed gas blob (m/s
+// along +axis), the correction of step 21 with the far end at the blob's pressure plus the connection's offset:
+// velocity_in + velocity_per_pressure x (p_low - p_high + pressure_jump), with p_gas + reference_pressure at the air
+// end. `velocity_in` is the velocity before pressure and `sealed_gas_pressure` the blob's pressure p_gas (Pa above the
+// atmosphere), the value ComputeSealedGasPressureOfBlob gives. A connection that is no blob connection takes
+// ComputeCorrectedVelocityOfConnection.
+// Fails: kBadInput   `velocity_in`, `sealed_gas_pressure` or a pressure of an equation end is not finite (magnitude the
+//                    value)
+//        kNotFinite  the result is not finite
+// clang-tidy: the velocity before pressure and the pressure of the blob are two numbers named for what they hold.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline PieceValue ComputeCorrectedVelocityOfBlobConnection(
+    const EquationArrays& arrays,
+    const double* pressure,
+    const CellConnection& connection,
+    double velocity_in,
+    double sealed_gas_pressure
+) noexcept {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  const double air_end_pressure = sealed_gas_pressure + connection.reference_pressure;
+  const double pressure_low = connection.equation_low == kNoEquation
+      ? air_end_pressure
+      : pressure[arrays.cell_equations[connection.equation_low].cell_index.value];
+  const double pressure_high = connection.equation_high == kNoEquation
+      ? air_end_pressure
+      : pressure[arrays.cell_equations[connection.equation_high].cell_index.value];
   if (!math::IsFinite(velocity_in)) {
     return {.error = PressureError::kBadInput, .magnitude = velocity_in};
   }

@@ -1176,6 +1176,9 @@ ComputeNormOfRightSides(const PressureEquations& equations, PressureArrays& arra
   }
   for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
     const CellEquation& equation = record.cell_equations[equation_index];
+    if (record.sealed_gas_blob_count > 0) {
+      right_side[equation_index] = right_side[equation_index] + ComputeSealedGasRightSideOfCell(record, equation_index);
+    }
     const PieceValue square = ComputeCheckedSum(right_side[equation_index] * right_side[equation_index]);
     if (square.error != PressureError::kNone) {
       return std::unexpected(ToEquationItemFailure(square.error, square.magnitude, equation.cell_index.value));
@@ -1348,9 +1351,54 @@ std::expected<void, PressureFailure> ApplyPressureOffsetOnGpuArrays(
 }
 #endif
 
+// For this file only: what the pass over the sealed gas blobs of CheckFlowImbalance found.
+struct SealedGasRates {
+  double max_rate = 0;  // 1/s, the largest |volume error| of a blob's row over its gas_volume; 0 without blobs.
+  grid::CellPlaceIndex worst_cell_index{.value = grid::kNoIndex};  // The first cell of the blob of the largest rate.
+  bool is_any_above_limit = false;  // A blob has |volume_error| above max_volume_error_rate x its gas_volume.
+};
+
+// For this file only: the row of every sealed gas blob after the solve (step 21, C2 (b)): the blob's pressure recovered
+// from `pressure` (ComputeSealedGasPressureOfBlob) and the volume error of its row from `velocity`
+// (ComputeSealedGasRowOfBlob), the worst rate (the lowest blob among equal rates) and whether a blob is above its
+// limit. CPU only, as the blobs are.
+// clang-tidy: the pressure and the velocity are two arrays of the call, named for what they hold.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+std::expected<SealedGasRates, PressureFailure> ComputeRatesOfSealedGasBlobs(
+    const PressureEquations& equations,
+    const double* pressure,
+    const double* velocity,
+    const SolveSettings& settings
+) {
+  const EquationArrays& record = *equations.arrays;
+  SealedGasRates rates;
+  for (std::uint32_t blob = 0; blob < record.sealed_gas_blob_count; ++blob) {
+    const std::uint32_t first_cell_place = record.sealed_gas_blobs[blob].first_cell_index.value;
+    const double gas_pressure = ComputeSealedGasPressureOfBlob(record, blob, pressure);
+    if (!math::IsFinite(gas_pressure)) {
+      return std::unexpected(ToEquationItemFailure(PressureError::kNotFinite, gas_pressure, first_cell_place));
+    }
+    const SealedGasRowResult row =
+        ComputeSealedGasRowOfBlob(record, blob, equations.step_duration, gas_pressure, velocity);
+    if (row.error != PressureError::kNone) {
+      return std::unexpected(ToEquationItemFailure(row.error, row.magnitude, first_cell_place));
+    }
+    if (blob == 0 || row.rate > rates.max_rate) {
+      rates.max_rate = row.rate;
+      rates.worst_cell_index = {.value = first_cell_place};
+    }
+    const double limit = settings.max_volume_error_rate * record.sealed_gas_blobs[blob].gas_volume;
+    if (ComputeAbsoluteVolumeError(row.volume_error) > limit) {
+      rates.is_any_above_limit = true;
+    }
+  }
+  return rates;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
 // For this file only: the checks of CheckFlowImbalance before it reads anything: the equations are current, the
-// arrays are bound and on the CPU, no sealed gas blob, `buffers` holds the equations, no array is a scratch vector, the
-// settings are finite and not negative.
+// arrays are bound and on the processor of the equations, sealed gas blobs only on the CPU, `buffers` holds the
+// equations, no array is a scratch vector, the settings are finite and not negative.
 std::expected<void, PressureFailure> CheckInputsOfFlowImbalance(
     const PressureEquations& equations,
     const grid::CellValues<double>& pressure,
@@ -1362,8 +1410,9 @@ std::expected<void, PressureFailure> CheckInputsOfFlowImbalance(
       !checked.has_value()) {
     return checked;
   }
-  if (const std::expected<void, PressureFailure> checked = CheckHasNoSealedGasBlob(equations); !checked.has_value()) {
-    return checked;
+  // Sealed gas blobs are built on the CPU only, so equations that hold one and are not on the CPU have no check.
+  if (equations.sealed_gas_blob_count > 0 && equations.arrays->run_on != RunOn::kCpu) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
   }
   if (const std::expected<void, PressureFailure> checked = CheckBuffersHoldEquations(equations, buffers);
       !checked.has_value()) {
@@ -1453,6 +1502,23 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
             .error = PressureError::kNotConverged,
             .cell_index = report.worst_cell_index,
             .magnitude = report.max_volume_error_rate,
+            .limit = settings.max_volume_error_rate,
+        }
+    );
+  }
+  // Step 3b: the row of each sealed gas blob, from the pressure and the velocity alone. Not in the sums of the cells.
+  const std::expected<SealedGasRates, PressureFailure> gas_rates =
+      ComputeRatesOfSealedGasBlobs(equations, pressure.data(), velocity.data(), settings);
+  if (!gas_rates.has_value()) {
+    return std::unexpected(gas_rates.error());
+  }
+  report.max_sealed_gas_volume_error_rate = gas_rates->max_rate;
+  if (gas_rates->is_any_above_limit) {
+    return std::unexpected(
+        PressureFailure{
+            .error = PressureError::kNotConverged,
+            .cell_index = gas_rates->worst_cell_index,
+            .magnitude = gas_rates->max_rate,
             .limit = settings.max_volume_error_rate,
         }
     );

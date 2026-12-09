@@ -2,6 +2,7 @@
 //
 // The GPU function below is never launched. Compiling it in the CUDA container makes the CUDA compiler read
 // ComputeLocalProductOfEquation, ComputeRightSideOfEquation, ComputeCorrectedVelocityOfConnection,
+// ComputeCorrectedVelocityOfBlobConnection,
 // ComputeErrorLessSealedShare, ComputeSolidVelocityChange, ComputeResponseOfPush, ComputeDotOfSolid and
 // ComputeIsWithinVolumeErrorLimit (and the functions they use) in GPU code. A shared header that includes a CPU-only
 // header fails to compile in the CUDA container. That compile is the proof; the test only takes the function's
@@ -39,6 +40,7 @@ __global__ void ApplyEverySolveStep(
   values[item] = ComputeLocalProductOfEquation(*arrays, direction, push.equation_index).value
       + ComputeRightSideOfEquation(*arrays, push.equation_index)
       + ComputeCorrectedVelocityOfConnection(*arrays, pressure, connection, velocity[0]).value
+      + ComputeCorrectedVelocityOfBlobConnection(*arrays, pressure, connection, velocity[0], pressure[0]).value
       + ComputeErrorLessSealedShare(equation, PressureBlob{}, 1.0) + velocity_change.force.x
       + ComputeResponseOfPush(push, velocity_change)
       + ComputeDotOfSolid(arrays->free_solid_push_sums[push.solid_index], velocity_change)

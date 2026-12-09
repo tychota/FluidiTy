@@ -34,9 +34,10 @@
 //          ComputeEquationValueFailureKey, ToEquationValueFailure, ComputeFlowOfEquation,
 //          ComputeCheckedFlowImbalanceOfEquation, ComputeVolumeErrorOfEquationAt, ComputeOwnWeightOfEquation,
 //          ComputeVelocityAfterPressureOfConnection, CellErrorTerms, ComputeErrorTermsOfEquation,
-//          ComputeRightSideSquareOfEquation, ComputeLargestOfBlock, ComputeWeightedValueOfEquation,
-//          ComputeMeanOfBlob, ComputeOffsetOfBlob, OfferedFailure, ToConnectionOffer, ToEquationOffer,
-//          ApplyFaceInertiaAt, ApplyPushAt, ApplyPressureAt, ApplyFlowImbalanceAt, ApplyVolumeErrorAt,
+//          ComputeRightSideSquareOfEquation, ComputeSealedGasRightSideOfCell, ComputeSealedGasPressureOfBlob,
+//          SealedGasRowResult, ComputeSealedGasRowOfBlob, ComputeMaterialVelocityOfFace, ComputeLargestOfBlock,
+//          ComputeWeightedValueOfEquation, ComputeMeanOfBlob, ComputeOffsetOfBlob, OfferedFailure, ToConnectionOffer,
+//          ToEquationOffer, ApplyFaceInertiaAt, ApplyPushAt, ApplyPressureAt, ApplyFlowImbalanceAt, ApplyVolumeErrorAt,
 //          ApplyOwnWeightAt, ApplyStartPressureAt, ApplyWasSolvedOfConnectionAt, ApplyWasSolvedOfEquationAt,
 //          ErrorTermArrays, ApplyErrorTermsAt, ApplyRightSideSquareAt, ComputeWorstCandidateAt,
 //          CheckWeightedValueAt, ComputeWeightedRunPartialOfBlobAt, ApplyMeanOfBlobAt, ApplyMeanRemovalAt,
@@ -574,22 +575,140 @@ ComputeErrorTermsOfEquation(const CellEquation& equation, double volume_error, d
   };
 }
 
+// Computes the right-side term of the sealed gas blobs in the row of the equation `equation_index` (m3/s), gathered
+// over the cell's pieces in ascending face place: + g r_j / D_j for each connection of the cell that leads to sealed
+// gas blob j, with r_j and D_j the blob's right side and divisor. The bits of ComputeSealedGasRightSideOfRow, which
+// reads every connection for each cell; 0 for a cell with no such connection, and for equations with no sealed gas
+// blob, where no array of a blob is read.
+FLUIDITY_CPU_AND_GPU inline double
+ComputeSealedGasRightSideOfCell(const EquationArrays& arrays, std::uint32_t equation_index) noexcept {
+  double term = 0.0;
+  if (arrays.sealed_gas_blob_count == 0) {
+    return term;
+  }
+  const grid::CellFacePieces pieces =
+      grid::FindFacePieces(arrays.tables, arrays.cell_equations[equation_index].cell_index);
+  for (int piece = 0; piece < pieces.count; ++piece) {
+    const std::uint32_t face_place = pieces.faces[piece].value;
+    const CellConnection* connection = FindConnectionAt(arrays.connections, arrays.connection_count, face_place);
+    if (connection == nullptr) {
+      continue;
+    }
+    const std::uint32_t blob = arrays.blob_of_connection[face_place];
+    if (blob == kNoBlob || ComputeLiquidEquationOfConnection(*connection) != equation_index) {
+      continue;
+    }
+    term = term
+        + ((connection->flow_per_pressure * arrays.sealed_gas_right_sides[blob]) / arrays.sealed_gas_divisors[blob]);
+  }
+  return term;
+}
+
 // Computes the square of the right side of the equation `equation_index` (m^6/s^2), the right side gathered over the
-// cell's connections in ascending face place as ComputeRightHandSideOfEquation does, which equals the CPU's one pass
-// over the connections (ApplyConnectionToRightHandSides).
+// cell's connections in ascending face place as ComputeRightHandSideOfEquation does, then the term of its sealed gas
+// blobs (ComputeSealedGasRightSideOfCell), which equals the CPU's one pass over the connections
+// (ApplyConnectionToRightHandSides) and its blob term.
 // Fails: kNotFinite  the square is not finite (at the cell)
 FLUIDITY_CPU_AND_GPU inline PieceValue
 ComputeRightSideSquareOfEquation(const EquationArrays& arrays, std::uint32_t equation_index) noexcept {
   EquationCall call;
   call.tables = arrays.tables;
-  const double right_side = ComputeRightHandSideOfEquation(
+  const double connection_right_side = ComputeRightHandSideOfEquation(
       call,
       arrays.connections,
       arrays.connection_count,
       arrays.cell_equations,
       equation_index
   );
+  const double right_side = arrays.sealed_gas_blob_count == 0
+      ? connection_right_side
+      : connection_right_side + ComputeSealedGasRightSideOfCell(arrays, equation_index);
   return ComputeCheckedSum(right_side * right_side);
+}
+
+// Computes the pressure of the sealed gas blob `blob_index` (Pa above the atmosphere) after the pressure `pressure`
+// (Pa, by cell place): p_j = (r_j + the sum over the blob's connections of g p_c) / D_j, with p_c the pressure of the
+// liquid cell of connection c, g its flow_per_pressure, and r_j and D_j the blob's right side and divisor (step 21, C2
+// (b)). The sum is ComputeSumOverBlobConnections, the per-group rule of design step 20. Not checked for overflow: the
+// caller checks the result is finite. Requires: `blob_index` is below sealed_gas_blob_count; `pressure` is finite in
+// the liquid cell of every connection of
+//   the blob.
+FLUIDITY_CPU_AND_GPU inline double ComputeSealedGasPressureOfBlob(
+    const EquationArrays& arrays,
+    std::uint32_t blob_index,
+    const double* pressure
+) noexcept {
+  const double weighted_sum =
+      ComputeSumOverBlobConnections(arrays, blob_index, [&arrays, pressure](const CellConnection& connection) {
+        const std::uint32_t liquid_equation = ComputeLiquidEquationOfConnection(connection);
+        return connection.flow_per_pressure * pressure[arrays.cell_equations[liquid_equation].cell_index.value];
+      });
+  return (arrays.sealed_gas_right_sides[blob_index] + weighted_sum) / arrays.sealed_gas_divisors[blob_index];
+}
+
+// The row of one sealed gas blob after the solve, or the error that stopped it.
+struct SealedGasRowResult {
+  PressureError error = PressureError::kNone;
+  double magnitude = 0;  // The offending value when error is not kNone.
+  double volume_error = 0;  // m3/s: inflow after the solve + heat + boundary - S (p_j - c_j).
+  double rate = 0;  // 1/s: |volume_error| / gas_volume.
+};
+
+// Computes the volume error and its rate of the row of the sealed gas blob `blob_index` (step 21, C2 (b)) from the
+// velocity after pressure `velocity` (m/s along +axis, by face place) and the blob's pressure `sealed_gas_pressure` (Pa
+// above the atmosphere): inflow + heat_volume_rate + boundary_volume_rate - S (p_j - c_j), added in this order, with
+// S = ComputeGasSqueezeAllowance of the blob, c_j its pressure_above_atmosphere and inflow = the sum over the blob's
+// connections (ComputeSumOverBlobConnections) of - s (open_area velocity + solid_volume_rate), s = +1 when the air end
+// of the connection is its low end, else -1. The rate is the volume error's absolute value over the gas volume.
+// Fails: kNotFinite  the squeeze allowance, the volume error or the rate is not finite (magnitude the value)
+// clang-tidy: the step duration, the pressure and the two arrays are distinct quantities, in the order of the formula.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline SealedGasRowResult ComputeSealedGasRowOfBlob(
+    const EquationArrays& arrays,
+    std::uint32_t blob_index,
+    double step_duration,
+    double sealed_gas_pressure,
+    const double* velocity
+) noexcept {
+  const SealedGasBlob& blob = arrays.sealed_gas_blobs[blob_index];
+  const double squeeze_allowance =
+      ComputeGasSqueezeAllowance(blob.gas_volume, blob.background_pressure, blob.heat_ratio, step_duration);
+  const double inflow = ComputeSumOverBlobConnections(arrays, blob_index, [velocity](const CellConnection& connection) {
+    const double flow =
+        (connection.open_area * velocity[connection.face_piece_index.value]) + connection.solid_volume_rate;
+    return connection.equation_low == kNoEquation ? 0.0 - flow : flow;
+  });
+  double volume_error = inflow + blob.heat_volume_rate;
+  volume_error = volume_error + blob.boundary_volume_rate;
+  volume_error = volume_error - (squeeze_allowance * (sealed_gas_pressure - blob.pressure_above_atmosphere));
+  if (!math::IsFinite(volume_error)) {
+    return {.error = PressureError::kNotFinite, .magnitude = volume_error};
+  }
+  const double rate = ComputeAbsoluteVolumeError(volume_error) / blob.gas_volume;
+  if (!math::IsFinite(rate)) {
+    return {.error = PressureError::kNotFinite, .magnitude = rate};
+  }
+  return {.volume_error = volume_error, .rate = rate};
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// Computes the velocity after pressure of the blocking-material face `face_index` (m/s along +axis): its velocity
+// before pressure plus (step_duration blocked_area / face_mass) (p_low - p_high) of the pressure `pressure` (Pa, by
+// cell place), an end that is no equation cell at pressure 0 (ComputeMaterialVelocityAfterPressure). Reads the pressure
+// and nothing else a solver keeps. Requires: `face_index` is below material_face_count; `pressure` is finite at the
+// face's solved ends.
+FLUIDITY_CPU_AND_GPU inline double
+ComputeMaterialVelocityOfFace(const EquationArrays& arrays, std::uint32_t face_index, const double* pressure) noexcept {
+  const std::uint32_t low = arrays.material_face_end_low[face_index];
+  const std::uint32_t high = arrays.material_face_end_high[face_index];
+  const double pressure_low = low == kNoEquation ? 0.0 : pressure[arrays.cell_equations[low].cell_index.value];
+  const double pressure_high = high == kNoEquation ? 0.0 : pressure[arrays.cell_equations[high].cell_index.value];
+  return ComputeMaterialVelocityAfterPressure(
+      arrays.material_faces[face_index].velocity_before_pressure,
+      arrays.material_face_coefficients[face_index].velocity_per_pressure,
+      pressure_low,
+      pressure_high
+  );
 }
 
 // Finds the largest of the `values_per_block` values of one block (the values are not negative and not NaN). Exact in

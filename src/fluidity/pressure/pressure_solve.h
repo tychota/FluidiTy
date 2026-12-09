@@ -74,21 +74,31 @@ struct FlowImbalanceReport {
   // m3 this step: the step duration times the sum of the absolute volume errors of the cells.
   double total_volume_change = 0;
   double equation_error_norm = 0;  // m3/s, the 2-norm of the volume errors of the cells.
-  // 1/s. The largest |volume error| of a sealed gas blob's equation over its gas_volume (step 21). 0 until the gas
-  // group.
+  // 1/s. The largest |volume error| of a sealed gas blob's row over its gas_volume (step 21). 0 when the equations hold
+  // no sealed gas blob.
   double max_sealed_gas_volume_error_rate = 0;
 };
 
 // The arrays SolvePressure writes: the try copies of the step, bound to the equations' grid version.
 //
-// Blocking-material velocities and sealed gas pressures come with the gas group: a scene that has material faces or
-// sealed gas blobs is not solved here yet (SolvePressure fails kBadInput; the material faces' equations build on the
-// CPU).
+// The two spans hold one value for each blocking-material face and each sealed gas blob of the equations; a solve of
+// equations with neither takes empty spans.
 struct SolvedArrays {
   grid::CellValues<double>* pressure = nullptr;  // Pa, 0 in a cell without an equation.
   // m/s along +axis, every face piece: the velocity after pressure at a connection, the velocity before pressure at any
   // other piece.
   grid::FaceValues<double>* velocity_after_pressure = nullptr;
+  // m/s along +axis, one for each BlockingMaterialFace in input order: the face's velocity before pressure plus
+  // (step_duration blocked_area / face_mass) (p_low - p_high) of the accepted pressure, an unsolved end at 0. The size
+  // must equal PressureEquations::blocking_material_face_count (kBadInput otherwise). Written after the check passes
+  // and not before; on a failure it holds no valid value.
+  // NOLINTNEXTLINE(readability-redundant-member-init): the empty default lets a designated initializer leave it out.
+  std::span<double> blocking_material_velocity_after_pressure{};
+  // Pa above the atmosphere at the step end, one for each SealedGasBlob in input order: (right side + the sum of g p)
+  // / divisor of the accepted pressure. The size must equal PressureEquations::sealed_gas_blob_count (kBadInput
+  // otherwise). Written after the check passes and not before; on a failure it holds no valid value.
+  // NOLINTNEXTLINE(readability-redundant-member-init): the empty default lets a designated initializer leave it out.
+  std::span<double> sealed_gas_pressure{};
   // The validity mark: the equations' step_try (PressureEquations::step_try) once SolvePressure
   // has written every array above and its check passed; 0 from the start of the call and after any failure. A reader
   // fails with kWrongStageOrder on 0 or on another try.
@@ -112,21 +122,27 @@ struct SolveResult {
 };
 
 // Solves for the pressure of the equations of one build, corrects the velocity and checks the result. For scenes with
-// no viscous ingredient and with no blocking-material face and no sealed gas blob (the equations of such a scene do not
-// build yet); a scene with a viscous ingredient is solved by the joint solve of velocity and pressure.
+// no viscous ingredient; a scene with a viscous ingredient is solved by the joint solve of velocity and pressure. The
+// equations may hold blocking-material faces and sealed gas blobs: each face's velocity and each blob's pressure is
+// eliminated, then recovered from the accepted pressure (design step 19, C2).
 //
 // Method: conjugate gradient on A p = b from the carried pressure. Per iteration (design step 19) error = b - A p;
 //   z = one pass down and up the ladder (scale 1) of error, with each kSealed blob's mean removed; rz = error . z;
 //   d = z + (rz / rz_before) d; q = A d with the rank-one term of each free solid; dq = d . q; p += (rz / dq) d;
-//   error -= (rz / dq) q. The error the iteration keeps has each kSealed blob's total removed, shared out by
+//   error -= (rz / dq) q. A blocking-material face adds g (d_own - d_other) to the product of each solved end (an
+//   unsolved end at 0); a sealed gas blob j adds the rank-one term - g_c h_j to the product of each cell joined to it,
+//   with G_j = the sum over its connections of g d_c, h_j = G_j / D_j, and takes G_j h_j off d . q_local (a blob is
+//   one unknown, p_j = (r_j + the sum of g p_c) / D_j, eliminated exactly). The error the iteration keeps has each
+//   kSealed blob's total removed, shared out by
 //   filled_volume, so the equations of a sealed blob are compatible; the check uses the true right side. When the
 //   kept error is within the limits of the stop rule in every cell (and, with a surface tension term, within the norm
 //   limit) the solve corrects the velocity (design step 21) and runs CheckFlowImbalance, which reads
 //   only that velocity and the pressure. If the check fails, the solve restarts from the true error (error = b - A p, d
 //   = z) and goes on; a restart costs no iteration and is followed by at least one. The sealed blobs' pressures then
-//   get their offset (ApplyPressureOffset). Every sum is in the order of design step 20. The check counts the motion of
-//   each free solid that the pressure causes (its velocity change dt G P) as a flow out of the cells it pushes, from
-//   the pressure it is given and the pushes of the equations.
+//   get their offset (ApplyPressureOffset). The velocity at a connection to a sealed gas blob is corrected with the far
+//   end at p_j + the connection's reference pressure. Every sum is in the order of design step 20. The check counts the
+//   motion of each free solid that the pressure causes (its velocity change dt G P) as a flow out of the cells it
+//   pushes, from the pressure it is given and the pushes of the equations.
 // On the GPU (buffers, equations and arrays on the GPU, a build with GPU code): the same loop with the same sums in the
 //   same order, so every result is the CPU's bits. The numbers of the loop (rz, dq and the step sizes) stay on the GPU,
 //   in a progress record (iteration, finished flag, failure, rz, dq) and a record of scalars in the buffers. The CPU
@@ -150,19 +166,27 @@ struct SolveResult {
 //   come out of a check as they went in.
 // Cancel: `cancel_requested` may be null. It is read before the first iteration and then after every
 //   settings.iterations_per_progress_read iterations; set, the solve stops with kCancelled.
+// Outputs: after the check accepted the pressure, the velocity of each blocking-material face is
+//   ComputeMaterialVelocityAfterPressure of it (an unsolved end at 0) and the pressure of each sealed gas blob is
+//   recovered from it, both from the pressure alone and never from a vector the solver keeps; they are written to
+//   SolvedArrays::blocking_material_velocity_after_pressure and sealed_gas_pressure, in input order.
 // Units: pressure in Pa, velocity in m/s, volume errors in m3/s.
 // Example: the two-cell fixture 1 of the tests solves to 1.75 and 1.375 Pa in one iteration (the ladder solves a
-//   blob of at most 32 cells directly), with velocities +0.5 m/s and -1.5 m/s.
+//   blob of at most 32 cells directly), with velocities +0.5 m/s and -1.5 m/s. One liquid cell of 0.1 m under a
+//   blocking material (A 0.01 m2, m 0.5 kg, u* 0) with 1 kg of liquid moving up at 1 m/s through its other piece: the
+//   pressure 3333.33 Pa gives the liquid and the material 2/3 m/s, M U / (M + m).
 // Requires: `equations` is the last build on `buffers` and the buffers, the equations and the arrays are on one
 //   processor, the CPU or the GPU; the arrays of
 //   `outputs` are bound to the equations' grid version and block count and are none of the solve vectors of
-//   `buffers`; velocity_after_pressure is not the equations' velocity_before_pressure; the free solid pushes the
+//   `buffers`; velocity_after_pressure is not the equations' velocity_before_pressure; the two spans of `outputs` have
+//   one entry for each blocking-material face and each sealed gas blob of the equations; the free solid pushes the
 //   equations view (PressureEquations::free_solid_pushes) are alive and unchanged. The solve overwrites the solve
 //   vectors, the scratch of the ladder and of the check, and the blobs' pressure_offset; it builds the ladder.
 // Fails: kBadInput           an array of `outputs` null or one of the solve vectors; velocity_after_pressure is the
-//                            equations' velocity before pressure; equations with a blocking-material face or a sealed
-//                            gas blob; a setting that is not finite, below 0, or iterations_per_progress_read below 1;
-//                            `buffers` does not hold `equations`
+//                            equations' velocity before pressure; the size of blocking_material_velocity_after_pressure
+//                            is not the count of blocking-material faces or the size of sealed_gas_pressure is not the
+//                            count of sealed gas blobs; a setting that is not finite, below 0, or
+//                            iterations_per_progress_read below 1; `buffers` does not hold `equations`
 //        kWrongGridVersion   an array of `outputs` is bound to another grid version or block count
 //        kWrongStageOrder    `equations` is not the build `buffers` hold (rebuilt since, or the last build failed)
 //        kRunOnCallFailed    the buffers, the equations or an array are not on one processor, or are on the GPU in a
@@ -179,9 +203,11 @@ struct SolveResult {
 //        kCancelled          cancel_requested was set
 //        kInternalFault      as the ladder's build and pass
 //        kOutOfMemory        as the ladder's build and pass
-//   The arrays of `outputs` are written during the solve, at each candidate the check reads, and are valid only when
-//   outputs.step_try equals equations.step_try, which the call sets last, after the check accepted. On every failure
-//   outputs.step_try is 0 and the arrays hold no valid value: they are try copies the step discards.
+//   The pressure and the velocity of `outputs` are written during the solve, at each candidate the check reads; the two
+//   spans are written only after the check accepted. All are valid only when outputs.step_try equals
+//   equations.step_try, which the call sets last. On every failure outputs.step_try is 0 and the arrays hold no valid
+//   value: they are try copies the step discards (the spans keep the values they had unless the failure came after the
+//   check).
 std::expected<SolveResult, PressureFailure> SolvePressure(
     const PressureEquations& equations,
     const SolveSettings& settings,

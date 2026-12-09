@@ -13,6 +13,7 @@
 #include "fluidity/base/tree_sum.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_values.h"
+#include "fluidity/grid/touching_cells.h"
 #include "fluidity/pressure/block_sums.h"
 #include "fluidity/pressure/coupled_solve_pieces.h"
 #include "fluidity/pressure/flow_imbalance.h"
@@ -299,11 +300,89 @@ double ComputeDotOfSolids(const SolveCall& call) {
   return ComputeDotOfFreeSolids(*call.record, call.equations->step_duration);
 }
 
+// For this file only: adds to `product` (by cell place) the term of every blocking-material face in `direction` (Pa, by
+// cell place): g (d_own - d_other) at each solved end of each face, with d_other the direction of the other solved
+// end or 0 for an unsolved end, faces in input order, after the connections of the cell (step 15's row order).
+std::expected<void, PressureFailure>
+ApplyMaterialFaceTerms(const SolveCall& call, const double* direction, double* product) {
+  const EquationArrays& record = *call.record;
+  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+    const std::uint32_t low = record.material_face_end_low[face];
+    const std::uint32_t high = record.material_face_end_high[face];
+    const double weight = record.material_face_coefficients[face].flow_per_pressure;
+    const double direction_low = low == kNoEquation ? 0.0 : direction[record.cell_equations[low].cell_index.value];
+    const double direction_high = high == kNoEquation ? 0.0 : direction[record.cell_equations[high].cell_index.value];
+    if (low != kNoEquation) {
+      const std::uint32_t cell_place = record.cell_equations[low].cell_index.value;
+      product[cell_place] = product[cell_place] + (weight * (direction_low - direction_high));
+      if (!math::IsFinite(product[cell_place])) {
+        return BuildCellFailure(PressureError::kNotFinite, product[cell_place], cell_place);
+      }
+    }
+    if (high != kNoEquation) {
+      const std::uint32_t cell_place = record.cell_equations[high].cell_index.value;
+      product[cell_place] = product[cell_place] + (weight * (direction_high - direction_low));
+      if (!math::IsFinite(product[cell_place])) {
+        return BuildCellFailure(PressureError::kNotFinite, product[cell_place], cell_place);
+      }
+    }
+  }
+  return {};
+}
+
+// For this file only: takes from `product` (by cell place) the rank-one term of every sealed gas blob (design step 19)
+// and returns the number that comes off d . q_local: the sum over the blobs, in ascending blob, of G_j h_j, with
+// G_j = the sum over the blob's connections of g d_c (the per-group rule of step 20), h_j = G_j / D_j, and each cell
+// loses the sum over its connections to blobs, in ascending face place, of g_c h_j. h_j of every blob is kept in solve
+// vector 6, which no other step of the operator uses.
+std::expected<double, PressureFailure>
+ApplySealedGasTerms(const SolveCall& call, const double* direction, double* product) {
+  const EquationArrays& record = *call.record;
+  double* gas_ratios = call.arrays->solve_vectors[kRightSideVector].data();
+  double gas_dot = 0.0;
+  for (std::uint32_t blob = 0; blob < record.sealed_gas_blob_count; ++blob) {
+    const double gas_sum =
+        ComputeSumOverBlobConnections(record, blob, [&record, direction](const CellConnection& connection) {
+          const std::uint32_t liquid_equation = ComputeLiquidEquationOfConnection(connection);
+          return connection.flow_per_pressure * direction[record.cell_equations[liquid_equation].cell_index.value];
+        });
+    gas_ratios[blob] = gas_sum / record.sealed_gas_divisors[blob];
+    gas_dot = gas_dot + (gas_sum * gas_ratios[blob]);
+  }
+  for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
+    const std::uint32_t cell_place = record.cell_equations[equation_index].cell_index.value;
+    const grid::CellFacePieces pieces =
+        grid::FindFacePieces(record.tables, record.cell_equations[equation_index].cell_index);
+    double gas_term = 0.0;
+    bool is_joined_to_gas = false;
+    for (int piece = 0; piece < pieces.count; ++piece) {
+      const std::uint32_t face_place = pieces.faces[piece].value;
+      const CellConnection* connection = FindConnectionAt(record.connections, record.connection_count, face_place);
+      if (connection == nullptr || record.blob_of_connection[face_place] == kNoBlob) {
+        continue;
+      }
+      gas_term = gas_term + (connection->flow_per_pressure * gas_ratios[record.blob_of_connection[face_place]]);
+      is_joined_to_gas = true;
+    }
+    if (is_joined_to_gas) {
+      product[cell_place] = product[cell_place] - gas_term;
+      if (!math::IsFinite(product[cell_place])) {
+        return BuildCellFailure(PressureError::kNotFinite, product[cell_place], cell_place);
+      }
+    }
+  }
+  if (!math::IsFinite(gas_dot)) {
+    return BuildFailure(PressureError::kNotFinite, gas_dot);
+  }
+  return gas_dot;
+}
+
 // For this file only: q = A d into `product` and the number d . q, once the arguments are checked.
 std::expected<double, PressureFailure> ApplyOperator(const SolveCall& call, const double* direction, double* product) {
   const EquationArrays& record = *call.record;
-  // Steps: 1 the push sums of the direction  2 q_local of every cell, gathered over the cell  3 d . q_local  4 the
-  //   response of every push added to its cell  5 d . q.
+  // Steps: 1 the push sums of the direction  2 q_local of every cell, gathered over the cell, then its material faces
+  //   3 d . q_local  4 the rank-one term of every sealed gas blob  5 the response of every push added to its cell
+  //   6 d . q = d . q_local + the solids' part - the blobs' part.
   if (const std::expected<void, PressureFailure> sums = ApplyFreeSolidPushSums(call, direction); !sums.has_value()) {
     return std::unexpected(sums.error());
   }
@@ -320,28 +399,48 @@ std::expected<double, PressureFailure> ApplyOperator(const SolveCall& call, cons
     }
     product[equation.cell_index.value] = local.value;
   }
+  if (const std::expected<void, PressureFailure> faces = ApplyMaterialFaceTerms(call, direction, product);
+      !faces.has_value()) {
+    return std::unexpected(faces.error());
+  }
   const std::expected<double, PressureFailure> local_dot = ComputeDotOfCells(call, direction, product);
   if (!local_dot.has_value()) {
     return std::unexpected(local_dot.error());
+  }
+  double gas_dot = 0.0;
+  if (record.sealed_gas_blob_count > 0) {
+    const std::expected<double, PressureFailure> gas_terms = ApplySealedGasTerms(call, direction, product);
+    if (!gas_terms.has_value()) {
+      return std::unexpected(gas_terms.error());
+    }
+    gas_dot = *gas_terms;
   }
   if (const std::expected<void, PressureFailure> responses = ApplyFreeSolidResponses(call, product);
       !responses.has_value()) {
     return std::unexpected(responses.error());
   }
-  const double dot = *local_dot + ComputeDotOfSolids(call);
+  const double dot = (*local_dot + ComputeDotOfSolids(call)) - gas_dot;
   if (!math::IsFinite(dot)) {
     return BuildFailure(PressureError::kNotFinite, dot);
   }
   return dot;
 }
 
-// For this file only: the arguments of ApplyOperatorToDirection are not scratch of the buffers and not one array.
-std::expected<void, PressureFailure>
-CheckArraysOfOperator(const PressureArrays& arrays, const double* direction, const double* product) {
+// For this file only: the arguments of ApplyOperatorToDirection are not scratch of the buffers and not one array. With
+// sealed gas blobs the operator keeps the ratio of each blob in solve vector 6, so neither array may be that vector.
+std::expected<void, PressureFailure> CheckArraysOfOperator(
+    const PressureEquations& equations,
+    const PressureArrays& arrays,
+    const double* direction,
+    const double* product
+) {
   const bool is_scratch = direction == arrays.block_partials.data() || product == arrays.block_partials.data()
       || direction == arrays.solve_vectors[kElementProductVector].data()
       || product == arrays.solve_vectors[kElementProductVector].data();
-  if (direction == nullptr || product == nullptr || direction == product || is_scratch) {
+  const bool is_gas_scratch = equations.sealed_gas_blob_count > 0
+      && (direction == arrays.solve_vectors[kRightSideVector].data()
+          || product == arrays.solve_vectors[kRightSideVector].data());
+  if (direction == nullptr || product == nullptr || direction == product || is_scratch || is_gas_scratch) {
     return BuildFailure(PressureError::kBadInput);
   }
   return {};
@@ -365,12 +464,9 @@ std::expected<double, PressureFailure> ApplyOperatorToDirection(
     return std::unexpected(held.error());
   }
   if (const std::expected<void, PressureFailure> arrays_checked =
-          CheckArraysOfOperator(ToPressureArrays(buffers), direction, product);
+          CheckArraysOfOperator(equations, ToPressureArrays(buffers), direction, product);
       !arrays_checked.has_value()) {
     return std::unexpected(arrays_checked.error());
-  }
-  if (equations.blocking_material_face_count > 0 || equations.sealed_gas_blob_count > 0) {
-    return BuildFailure(PressureError::kBadInput);
   }
   if (const std::expected<void, PressureFailure> pushes_checked = CheckFreeSolidPushes(equations);
       !pushes_checked.has_value()) {
@@ -586,11 +682,11 @@ std::expected<void, PressureFailure> ApplyFreeSolidOutflowRates(
   }
   const PressureArrays& arrays = ToPressureArrays(buffers);
   const bool is_scratch = pressure == arrays.block_partials.data() || outflow_rate == arrays.block_partials.data();
-  if (pressure == nullptr || outflow_rate == nullptr || pressure == outflow_rate || is_scratch
-      || equations.sealed_gas_blob_count > 0) {
+  if (pressure == nullptr || outflow_rate == nullptr || pressure == outflow_rate || is_scratch) {
     return BuildFailure(PressureError::kBadInput);
   }
-  // Blocking-material faces are accepted: the free solids' outflow term reads the pushes and the pressure only.
+  // Blocking-material faces and sealed gas blobs are accepted: the free solids' outflow term reads the pushes and the
+  // pressure only.
   if (const std::expected<void, PressureFailure> pushes_checked = CheckFreeSolidPushes(equations);
       !pushes_checked.has_value()) {
     return pushes_checked;
@@ -771,13 +867,23 @@ PressureFailure BuildNotConvergedFailure(const SolveState& state, const RunningE
 }
 
 // For this file only: copies p to the pressure output and writes the velocity after pressure (design step 21): the
-// closed form at each connection, the velocity before pressure at every other face piece.
+// closed form at each connection, the velocity before pressure at every other face piece. At a connection to a sealed
+// gas blob the far end is at the blob's pressure (ComputeSealedGasPressureOfBlob, kept in solve vector 6) plus the
+// connection's offset.
 std::expected<void, PressureFailure> ApplyCorrection(const SolveState& state, const SolvedArrays& outputs) {
   const PressureEquations& equations = *state.call.equations;
   const EquationArrays& record = *state.call.record;
   double* pressure_output = outputs.pressure->data();
   for (std::size_t place = 0; place < state.call.cell_place_count; ++place) {
     pressure_output[place] = state.pressure[place];
+  }
+  double* gas_pressures = state.call.arrays->solve_vectors[kRightSideVector].data();
+  for (std::uint32_t blob = 0; blob < record.sealed_gas_blob_count; ++blob) {
+    gas_pressures[blob] = ComputeSealedGasPressureOfBlob(record, blob, state.pressure);
+    if (!math::IsFinite(gas_pressures[blob])) {
+      const std::uint32_t first_cell_place = record.sealed_gas_blobs[blob].first_cell_index.value;
+      return BuildCellFailure(PressureError::kNotFinite, gas_pressures[blob], first_cell_place);
+    }
   }
   const double* velocity_before = equations.velocity_before_pressure->data();
   double* velocity_after = outputs.velocity_after_pressure->data();
@@ -789,12 +895,48 @@ std::expected<void, PressureFailure> ApplyCorrection(const SolveState& state, co
   for (std::uint32_t index = 0; index < record.connection_count; ++index) {
     const CellConnection& connection = record.connections[index];
     const std::uint32_t face_place = connection.face_piece_index.value;
-    const PieceValue corrected =
-        ComputeCorrectedVelocityOfConnection(record, state.pressure, connection, velocity_before[face_place]);
+    const std::uint32_t gas_blob = record.sealed_gas_blob_count > 0 ? record.blob_of_connection[face_place] : kNoBlob;
+    const PieceValue corrected = gas_blob == kNoBlob
+        ? ComputeCorrectedVelocityOfConnection(record, state.pressure, connection, velocity_before[face_place])
+        : ComputeCorrectedVelocityOfBlobConnection(
+              record,
+              state.pressure,
+              connection,
+              velocity_before[face_place],
+              gas_pressures[gas_blob]
+          );
     if (corrected.error != PressureError::kNone) {
       return std::unexpected(ToConnectionItemFailure(corrected.error, corrected.magnitude, face_place));
     }
     velocity_after[face_place] = corrected.value;
+  }
+  return {};
+}
+
+// For this file only: writes the velocity after pressure of every blocking-material face and the pressure of every
+// sealed gas blob from the accepted pressure (design step 21, C2): ComputeMaterialVelocityOfFace and
+// ComputeSealedGasPressureOfBlob of the pressure output, in input order. Reads the pressure and nothing a solver keeps.
+// Called only after the check accepted, so a failed solve leaves both spans as they were.
+std::expected<void, PressureFailure> ApplyCoupledOutputs(const SolveState& state, const SolvedArrays& outputs) {
+  const EquationArrays& record = *state.call.record;
+  const double* accepted_pressure = outputs.pressure->data();
+  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+    const double face_velocity = ComputeMaterialVelocityOfFace(record, face, accepted_pressure);
+    if (!math::IsFinite(face_velocity)) {
+      return BuildFailure(PressureError::kNotFinite, face_velocity);
+    }
+    outputs.blocking_material_velocity_after_pressure[face] = face_velocity;
+  }
+  for (std::uint32_t blob = 0; blob < record.sealed_gas_blob_count; ++blob) {
+    const double gas_pressure = ComputeSealedGasPressureOfBlob(record, blob, accepted_pressure);
+    if (!math::IsFinite(gas_pressure)) {
+      return BuildCellFailure(
+          PressureError::kNotFinite,
+          gas_pressure,
+          record.sealed_gas_blobs[blob].first_cell_index.value
+      );
+    }
+    outputs.sealed_gas_pressure[blob] = gas_pressure;
   }
   return {};
 }
@@ -887,13 +1029,15 @@ std::expected<void, PressureFailure> CheckInputsOfSolve(
   const bool is_output_aliased = ComputeIsSolveVector(arrays, outputs.pressure->data())
       || equations.velocity_before_pressure == nullptr
       || outputs.velocity_after_pressure->data() == equations.velocity_before_pressure->data();
-  const bool has_unsupported_terms = equations.blocking_material_face_count > 0 || equations.sealed_gas_blob_count > 0;
+  const bool is_coupling_sized =
+      outputs.blocking_material_velocity_after_pressure.size() == equations.blocking_material_face_count
+      && outputs.sealed_gas_pressure.size() == equations.sealed_gas_blob_count;
   const bool is_max_rate_valid =
       math::IsFinite(settings.max_volume_error_rate) && settings.max_volume_error_rate >= 0.0;
   const bool is_jump_fraction_valid =
       math::IsFinite(settings.jump_error_fraction) && settings.jump_error_fraction >= 0.0;
   const bool is_count_valid = settings.max_iterations >= 0 && settings.iterations_per_progress_read >= 1;
-  if (is_output_aliased || has_unsupported_terms || !is_max_rate_valid || !is_jump_fraction_valid || !is_count_valid) {
+  if (is_output_aliased || !is_coupling_sized || !is_max_rate_valid || !is_jump_fraction_valid || !is_count_valid) {
     return BuildFailure(PressureError::kBadInput);
   }
   return CheckFreeSolidPushes(equations);
@@ -1371,6 +1515,16 @@ std::expected<SolveResult, PressureFailure> SolveCheckedOnGpu(
 
 #endif  // defined(FLUIDITY_HAS_GPU)
 
+// For this file only: what follows an accepted check: the material velocities and the gas pressures recovered from the
+// accepted pressure (ApplyCoupledOutputs), then each kSealed blob's mean pressure goes back to its carried mean, and
+// the blobs get their offset (ApplyPressureOffset).
+std::expected<void, PressureFailure> ApplyAcceptedPressure(const SolveState& state, const SolvedArrays& outputs) {
+  if (const std::expected<void, PressureFailure> coupled = ApplyCoupledOutputs(state, outputs); !coupled.has_value()) {
+    return coupled;
+  }
+  return ApplyPressureOffset(*state.call.equations, *outputs.pressure, *state.buffers);
+}
+
 // For this file only: the solve after its inputs are checked: the loop of design steps 19 and 21.
 std::expected<SolveResult, PressureFailure> SolveChecked(
     const PressureEquations& equations,
@@ -1381,7 +1535,7 @@ std::expected<SolveResult, PressureFailure> SolveChecked(
 ) {
   // Steps: 1 the start  2 the loop: a progress read every iterations_per_progress_read iterations; when the kept error
   //   is within the limits, the correction and the check, a restart from the true error when the check fails; else one
-  //   iteration  3 the blobs' offsets.
+  //   iteration  3 the material velocities and gas pressures of the accepted pressure, then the blobs' offsets.
   SolveState state = BuildSolveState(equations, settings, buffers);
   const std::expected<int, PressureFailure> rung_count = ApplyStartOfSolve(equations, state, buffers);
   if (!rung_count.has_value()) {
@@ -1428,10 +1582,10 @@ std::expected<SolveResult, PressureFailure> SolveChecked(
       callback.on_done(callback.context, result.iteration_count, state.error);
     }
   }
-  // Step 3: each kSealed blob's mean pressure goes back to its carried mean, and the blobs get their offset.
-  if (const std::expected<void, PressureFailure> offset = ApplyPressureOffset(equations, *outputs.pressure, buffers);
-      !offset.has_value()) {
-    return std::unexpected(offset.error());
+  // Step 3: the outputs that the accepted pressure gives.
+  if (const std::expected<void, PressureFailure> finished = ApplyAcceptedPressure(state, outputs);
+      !finished.has_value()) {
+    return std::unexpected(finished.error());
   }
   result.blobs = equations.blobs;
   return result;

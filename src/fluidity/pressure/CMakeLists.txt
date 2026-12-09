@@ -380,6 +380,9 @@ fluidity_add_test(
   pressure_solve_test SOURCES pressure_solve.test.cc LABEL cpu LINKS fluidity_pressure_test_support
 )
 fluidity_add_test(
+  pressure_solve_coupled_test SOURCES pressure_solve.coupled.test.cc LABEL cpu LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
   pressure_solve_no_gpu_test SOURCES pressure_solve.no_gpu.test.cc LABEL no_gpu LINKS fluidity_pressure_test_support
 )
 fluidity_add_test(

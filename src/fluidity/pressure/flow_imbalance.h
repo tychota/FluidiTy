@@ -18,8 +18,9 @@
 // CheckFlowImbalance counts each face's flow after the pressure, recovered from `pressure`, also when the equations
 // hold free solids (the free solids' outflow term reads the pushes and the pressure, not the faces). Equations that
 // hold sealed gas blobs (C2 (b)) are kBadInput in the forms without a blob buffer that need a blob's far-end pressure
-// (the pushes, the volume error, the own weight, the start pressure, the check): the forms with a blob buffer come
-// with the pieces of the joint solve. 0 on a face piece with no connection: its velocity is given, not
+// (the pushes, the volume error, the own weight, the start pressure): the forms with a blob buffer come with the
+// pieces of the joint solve. CheckFlowImbalance accepts them: it recovers each blob's pressure from `pressure` and
+// checks each blob's row. 0 on a face piece with no connection: its velocity is given, not
 // solved. The pieces run on the processor of the equations (the CPU, or the GPU in a build with GPU code,
 // pressure/solve_pieces_gpu.h): every array must be on it, else kRunOnCallFailed. A check (CheckFlowImbalance)
 // overwrites solve vectors 2 to 6 of the buffers and block_partials, on either processor, so a solver restarts from the
@@ -173,14 +174,27 @@ std::expected<void, PressureFailure> ComputeFlowImbalance(
 //     net_volume_change      step_duration x sum of volume_error;  total_volume_change step_duration x sum of
 //                            |volume_error|
 //     equation_error_norm    the 2-norm of the volume errors, m3/s
-//   Accepted when every cell has |volume_error| <= settings.max_volume_error_rate x filled_volume and, when the
+//   Each sealed gas blob j of the equations (C2 (b)) has its pressure recovered from `pressure`, p_j = (r_j + the sum
+//   over its connections of g p_c) / D_j (the sum by the per-group rule of design step 20, p_c the pressure of the
+//   connection's liquid cell), and its row is checked like a cell's:
+//     blob_error = inflow_after + heat_volume_rate + boundary_volume_rate - S_j (p_j - c_j)                (m3/s)
+//   with inflow_after = the sum over the blob's connections of - s (open_area velocity + solid_volume_rate), s = +1
+//   when the air end is the low end of the piece, and S_j the gas squeeze allowance. The largest |blob_error| over
+//   gas_volume is max_sealed_gas_volume_error_rate; a blob row is not counted in net_volume_change, total_volume_change
+//   or equation_error_norm. The velocity at a connection to a blob is the one given, so a velocity that is not the
+//   correction of the pressure shows in the blob's row.
+//   Accepted when every cell has |volume_error| <= settings.max_volume_error_rate x filled_volume, every blob has
+//   |blob_error| <= settings.max_volume_error_rate x gas_volume and, when the
 //   build counted a surface tension term (EquationArrays::surface_tension_term_count above 0: a connection with a
 //   pressure_jump other than 0, or an air end with a surface tension times curvature other than 0, which
 //   reference_pressure holds together with the air pressure), norm2(volume_error) <= settings.jump_error_fraction x
 //   norm2(right side), the right side of a cell being that of ComputeRightHandSideOfRow. A flat surface has curvature
-//   0 and adds no term. max_sealed_gas_volume_error_rate stays 0: equations with sealed gas blobs are kBadInput until
-//   the check recovers the blob pressures.
+//   0 and adds no term; the right side of a cell with a sealed gas blob connection includes g r_j / D_j.
 // Units: pressure in Pa, velocity in m/s, volume errors in m3/s, rates in 1/s, volume changes in m3.
+// Example (sealed gas): one liquid cell of 1 m3 with weights g = 2 m3/(Pa s) to the air below and to a gas blob of 1.4
+// m3
+//   above (S = 1, D = 3, r = 1 m3/s), 0.5 m/s on both pieces: the cell's volume error is 0; with 0.3 Pa the blob's
+//   pressure is (1 + 0.6) / 3 = 0.5333 Pa and its row is 0.5 - 0.5333 = -0.0333 m3/s, a rate of 0.0238 1/s.
 // Example: the two-cell fixture 1 of the tests (L of 1 m3 and S of 0.125 m3) with the exact pressures 1.75 and 1.375
 //   Pa and the velocity they give: every volume error is 0 and the report is all zeros; with 1.7 and 1.4 Pa the
 //   volume errors are +0.025 and -0.0375 m3/s, the rates 0.025 and 0.3 1/s, worst_cell_index the cell of S.
@@ -194,17 +208,19 @@ std::expected<void, PressureFailure> ComputeFlowImbalance(
 // Fails: kWrongStageOrder   `equations` is not the build its buffers hold
 //        kWrongGridVersion  `pressure` or `velocity` is bound to another grid version or block count
 //        kRunOnCallFailed   the equations and the arrays are not on one processor that can run; the equations hold
-//                           free solids and are on the GPU (until the GPU half of the solve is written)
-//        kBadInput          the equations hold sealed gas blobs; `buffers` does not hold `equations`; `pressure` or
+//                           free solids and are on the GPU (until the GPU half of the solve is written); the
+//                           equations hold sealed gas blobs and are not on the CPU
+//        kBadInput          `buffers` does not hold `equations`; `pressure` or
 //                           `velocity` is a scratch vector of `buffers`; a setting that is not finite or is below 0;
 //                           a pressure or a velocity that is not finite where it is read (cell_index or
 //                           face_piece_index); a free solid push out of range or out of order
-//        kNotFinite         a flow, a push sum, a volume error, a rate or a sum that is not finite
-//        kNotConverged      a cell has |volume_error| above its limit, or the norm rule above fails. std::expected
-//                           carries no report on failure: cell_index is the report's worst_cell_index, magnitude the
-//                           largest rate (1/s) and limit settings.max_volume_error_rate for the cell rule, or the
-//                           norm of the volume errors and the limit jump_error_fraction x norm of the right side
-//                           (m3/s) for the norm rule
+//        kNotFinite         a flow, a push sum, a volume error, a rate, a blob pressure or a sum that is not finite
+//        kNotConverged      a cell has |volume_error| above its limit, a sealed gas blob has |blob_error| above its
+//                           limit, or the norm rule above fails. std::expected carries no report on failure:
+//                           cell_index is the report's worst_cell_index, magnitude the largest rate (1/s) and limit
+//                           settings.max_volume_error_rate for the cell rule; the first cell of the blob of the
+//                           largest blob rate (1/s) for the blob rule, with the same limit; or the norm of the volume
+//                           errors and the limit jump_error_fraction x norm of the right side (m3/s) for the norm rule
 //        On failure the scratch holds unspecified values; nothing else changes.
 std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
     const PressureEquations& equations,

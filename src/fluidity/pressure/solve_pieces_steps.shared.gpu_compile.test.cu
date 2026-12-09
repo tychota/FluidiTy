@@ -5,10 +5,10 @@
 // ComputeOpenFlowOfConnection, ComputeFlowChangeOfConnection, ApplyFlowToEnds, ComputeOwnWeightTermOfConnection,
 // ApplyTermToEnds, ComputeVolumeErrorOfEquation, ComputeCheckedSum, ComputeVolumeErrorRate,
 // ComputeIsAboveVolumeErrorLimit, the three failure keys, the gathers over the cells of a thread for each equation
-// (ComputeFlowOfEquation and its callers), the stop rule's terms, the blob means and every per-thread step (the
-// functions named ...At) in GPU code. A shared
-// header that includes a CPU-only header fails to compile in the CUDA container. That compile is the proof; the test
-// only takes the function's address, which needs no GPU.
+// (ComputeFlowOfEquation and its callers), the stop rule's terms, the blob means, the sealed gas blob's pressure, row
+// and right side term, the velocity of a blocking-material face and every per-thread step (the functions named ...At)
+// in GPU code. A shared header that includes a CPU-only header fails to compile in the CUDA container. That compile is
+// the proof; the test only takes the function's address, which needs no GPU.
 
 #include <gtest/gtest.h>
 
@@ -117,6 +117,11 @@ __global__ void ApplyEveryEquationStep(
   ApplyOffsetAt(*arrays, blobs, blob_values, item, cell_values);
   cell_values[item] += ComputeLargestOfBlock(cell_values, 64, 0) + ComputeOffsetOfBlob(1.0, 2.0).value
       + ComputeMeanOfBlob(blobs[0], 1.0).value + ComputeBlobMeanFailureKey(item);
+  const SealedGasRowResult gas_row =
+      ComputeSealedGasRowOfBlob(*arrays, item, step_duration, cell_values[item], velocity);
+  cell_values[item] += ComputeSealedGasRightSideOfCell(*arrays, item)
+      + ComputeSealedGasPressureOfBlob(*arrays, item, pressure) + gas_row.volume_error + gas_row.rate
+      + ComputeMaterialVelocityOfFace(*arrays, item, pressure);
   failure_keys[item] = key;
 }
 

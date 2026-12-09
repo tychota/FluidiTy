@@ -394,21 +394,6 @@ TEST(CheckFlowImbalance, ReadsTheVelocityGiven_NotThePressure) {
   EXPECT_EQ(report->worst_cell_index.value, checked->fixture.small_cell.value);
 }
 
-TEST(CheckFlowImbalance, SealedGasBlobInTheEquations_IsBadInput) {
-  std::optional<CheckedFixture> checked = BuildCheckedFixture(1, {.in_large_cell = 1.75, .in_small_cell = 1.375});
-  ASSERT_TRUE(checked.has_value());
-  checked->equations.sealed_gas_blob_count = 1;
-  const std::expected<FlowImbalanceReport, PressureFailure> report = CheckFlowImbalance(
-      checked->equations,
-      checked->pressure.values,
-      checked->velocity.values,
-      kLooseSettings,
-      *checked->fixture.scene->held.buffers
-  );
-  ASSERT_FALSE(report.has_value());
-  EXPECT_EQ(report.error().error, PressureError::kBadInput);
-}
-
 TEST(CheckFlowImbalance, BadSettings_AreBadInput) {
   std::optional<CheckedFixture> checked = BuildCheckedFixture(1, {.in_large_cell = 1.75, .in_small_cell = 1.375});
   ASSERT_TRUE(checked.has_value());

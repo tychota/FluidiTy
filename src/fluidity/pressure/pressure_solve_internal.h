@@ -112,17 +112,20 @@ inline FreeSolidLists BuildFreeSolidLists(
 // number d . q (Pa m3/s).
 //
 // Method (design steps 19 and 20): q_local of each cell is gathered over the cell, the own term first, then its
-//   connections in ascending face place; the push sums P of each free solid are per-cell-block partials in ascending
-//   push order, then math::TreeSum over the solid's partials in ascending block; k = dt G P of each solid; each push
-//   adds push . k to the product of its cell, in the order of the sorted pushes; and d . q = d . q_local + the sum over
-//   the solids, in ascending solid, of P . k, with d . q_local one partial for each cell block, then math::TreeSum
-//   over every block in the grid's fixed order.
+//   connections in ascending face place, then the term g (d_own - d_other) of each blocking-material face that has the
+//   cell at an end, in input order (an unsolved end at 0); the push sums P of each free solid are per-cell-block
+//   partials in ascending push order, then math::TreeSum over the solid's partials in ascending block; k = dt G P of
+//   each solid; each push adds push . k to the product of its cell, in the order of the sorted pushes; each sealed gas
+//   blob j has G_j = the sum of g d_c over its connections (the per-group rule) and h_j = G_j / D_j, and each cell
+//   loses the sum of g_c h_j over its connections to blobs, in ascending face place; and d . q = d . q_local + the sum
+//   over the solids, in ascending solid, of P . k - the sum over the blobs, in ascending blob, of G_j h_j, with d .
+//   q_local one partial for each cell block, then math::TreeSum over every block in the grid's fixed order.
 // Units: direction in Pa, product in m3/s, the returned number in Pa m3/s.
 // Requires: `equations` is the last build on `buffers`, on the CPU; `direction` and `product` hold one double for
 //   every cell place, are not one array, and are neither solve vector 5 nor block_partials of `buffers` (the call
 //   keeps the products d_c x q_c in solve vector 5 and the partials in block_partials); `direction` is finite in every
-//   equation cell; the equations have no blocking-material face and no sealed gas blob; the free solid pushes the
-//   equations view are alive and unchanged.
+//   equation cell; the free solid pushes the equations view are alive and unchanged. With sealed gas blobs the call
+//   keeps the ratio of each blob in solve vector 6, so neither array is that vector either.
 // Fails: kWrongStageOrder   `equations` is not the build `buffers` hold
 //        kRunOnCallFailed   the buffers are not on the CPU
 //        kBadInput          `buffers` does not hold `equations`; a direction that is not finite (cell_index the
@@ -153,15 +156,13 @@ std::expected<double, PressureFailure> ApplyOperatorToDirection(
 // Requires: `equations` is the last build on `buffers`, the buffers, the equations and both arrays on one processor,
 //   the CPU or the GPU; `pressure` and `outflow_rate` hold one double for
 //   every cell place and are neither one array nor block_partials of `buffers`; `pressure` is finite in every equation
-//   cell; no sealed gas blob (blocking-material faces are accepted: this term does not read them); the free solid
-//   pushes the equations view are alive and unchanged. The call overwrites block_partials and the free solid push sums
+//   cell; the free solid pushes the equations view are alive and unchanged (blocking-material faces and sealed gas
+//   blobs are accepted: this term does not read them). The call overwrites block_partials and the free solid push sums
 //   of the build's record.
 // Fails: kWrongStageOrder   `equations` is not the build `buffers` hold
 //        kRunOnCallFailed   the buffers are not on one processor that can run, or a launch or copy failed
-//        kBadInput          `buffers` does not hold `equations`; the equations hold a sealed gas blob; the arrays are
-//        one
-//                           array or block_partials; a push out of range or out of order (magnitude the push); a
-//                           pressure that is not finite
+//        kBadInput          `buffers` does not hold `equations`; the arrays are one array or block_partials; a push
+//                           out of range or out of order (magnitude the push); a pressure that is not finite
 //        kNotFinite         an outflow rate or a push sum that is not finite (cell_index the cell when a cell's failed)
 //        On failure `outflow_rate` holds unspecified values.
 std::expected<void, PressureFailure> ApplyFreeSolidOutflowRates(
