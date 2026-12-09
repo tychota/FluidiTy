@@ -1,0 +1,23 @@
+src/fluidity/pressure/flow_imbalance.h
+  s_692660330c23af::t_73841cca425b5f 194-196
+src/fluidity/pressure/pressure_solve.coupled.test.cc
+  s_692660330c23af::t_600ccb9ebcd73d 442,444,528-534,539,544-545,554-567,571-573,576,580,588
+src/fluidity/pressure/pressure_solve.h
+  s_692660330c23af::t_a2123cb38a5838 92-95,99-101,148-149,175-176
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "1aec728c3f4a908813ba2c6884b97c300ba719ce",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
