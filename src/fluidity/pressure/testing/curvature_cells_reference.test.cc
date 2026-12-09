@@ -285,7 +285,7 @@ TEST(FindCurvatureCells, ClosedBoxWalls_AreNotAirForALiquidCell) {
 
 TEST(FindCurvatureCells, ClosedFaceInsideTheBox_IsNotAirForTheLiquidUnderIt) {
   // The same box with a lid, a closed plane at z = 3 m between the liquid and the air above it: no liquid cell touches
-  // air, so only the 25 air cells above the lid, which touch liquid across it, are taken.
+  // air, and no air cell above the lid touches liquid, since the lid is a wall between them: no cell is taken.
   const std::vector<CellId> cells = BuildBigCellBox();
   const std::vector<CellId> found = FindCurvatureCells(
       CurvatureCellRule::kLiquidBesideAir,
@@ -294,13 +294,44 @@ TEST(FindCurvatureCells, ClosedFaceInsideTheBox_IsNotAirForTheLiquidUnderIt) {
       BuildDistanceZMinus(3.0),
       BuildClosedBoxWalls(true)
   );
-  std::vector<CellId> expected;
-  for (int cell_y = 0; cell_y < kBigCellsPerAxis; ++cell_y) {
-    for (int cell_x = 0; cell_x < kBigCellsPerAxis; ++cell_x) {
-      expected.push_back(ToBigCell(cell_x, cell_y, 3));
+  EXPECT_TRUE(found.empty());
+}
+
+TEST(FindCurvatureCells, CellCentreInASolid_IsNotAirForTheLiquidBesideIt) {
+  // Liquid below z = 3 m in the box of 1 m cells, with open grid edges and no closed face, and a solid above the height
+  // z = 3.4 m: the centres of the layers z = 3 to 4 m and 4 to 5 m are inside it. The air cells of the first layer are
+  // walls for the liquid under them, though the faces between are open, so no liquid cell of the layer z = 2 to 3 m
+  // touches air through its top; and an air cell in the solid touches no liquid. Only the liquid cells at the grid
+  // edges are taken: the sides of the box and its floor.
+  const std::vector<CellId> cells = BuildBigCellBox();
+  const auto is_centre_in_solid = [](Vec3 cell_centre) {
+    return cell_centre.z > 3.4;
+  };
+  const std::vector<CellId> found = FindCurvatureCells(
+      CurvatureCellRule::kLiquidBesideAir,
+      kOneSizeLevelFrame,
+      cells,
+      BuildDistanceZMinus(3.0),
+      {},
+      is_centre_in_solid
+  );
+  std::vector<CellId> expected;  // The liquid cells at the grid edges: the sides of the box and its floor.
+  for (int cell_z = 0; cell_z < 3; ++cell_z) {
+    for (int cell_y = 0; cell_y < kBigCellsPerAxis; ++cell_y) {
+      for (int cell_x = 0; cell_x < kBigCellsPerAxis; ++cell_x) {
+        const bool is_at_edge = cell_x == 0 || cell_x == kBigCellsPerAxis - 1 || cell_y == 0
+            || cell_y == kBigCellsPerAxis - 1 || cell_z == 0;
+        if (is_at_edge) {
+          expected.push_back(ToBigCell(cell_x, cell_y, cell_z));
+        }
+      }
     }
   }
   EXPECT_TRUE(ComputeIsSame(found, ToSorted(expected)));
+  // Without the solid, the air above the liquid and the liquid under it are taken too.
+  const std::vector<CellId> without_solid =
+      FindCurvatureCells(CurvatureCellRule::kLiquidBesideAir, kOneSizeLevelFrame, cells, BuildDistanceZMinus(3.0));
+  EXPECT_GT(without_solid.size(), found.size());
 }
 
 TEST(FindCurvatureCells, AllAir_TakesNoCell) {

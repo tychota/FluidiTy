@@ -45,7 +45,8 @@
 //          ComputeRootBlockSpan, ApplyToRootBlocksInReach, ComputeDistanceAtPoint, ComputeClosedDistanceAtPoint,
 //          ComputeCornerDistanceAt, FindStoringBlock, ComputeCentreDistanceAt, CellMomentsResult, ComputeCellMomentsAt,
 //          SmoothingSums, ApplyBlockMoments, ApplyBlockTreeMoments, ComputeSmoothedDistanceAt, ClosedFacePieceResult,
-//          ComputeIsClosedFacePiece, SolidDistanceResult, ComputeSolidDistanceInCell, ReadAxisOfVec3,
+//          ComputeIsClosedFacePiece, SolidDistanceResult, ComputeSolidDistanceAt, ComputeSolidDistanceInCell,
+//          WallAcrossFaceResult, ComputeIsWallAcrossFace, ReadAxisOfVec3,
 //          ComputeVec3WithAxisReplaced, ComputeFractionInCell, ComputeIsEdgeFaceClosedAtLine,
 //          kMirrorSearchReachInWidths, MirrorPlaneResult, ToPlaneWithinReach, FindMirrorPlaneAlongAxis,
 //          AxisMirrorPlanesResult, FindMirrorPlanesOnAxis, MirrorBoxResult, FindMirrorBox, ReadCentreDistanceOfCell,
@@ -786,13 +787,18 @@ struct SolidDistanceResult {
   PressureError error = PressureError::kNone;  // kNone, kInternalFault (a corner with no place), kNotFinite.
 };
 
-// Interpolates the solid distance (m) trilinearly in the eight corner values of the cell at `cell`, at the position
-// that has the fractions `fraction` of the cell's width from its low corner on each axis, each in [0, 1] (0 and 1 give
-// the corner values on that side exactly). The corners are in grid::FindCornerPlaces order. For this header's own
-// functions.
-FLUIDITY_CPU_AND_GPU inline SolidDistanceResult
-ComputeSolidDistanceInCell(const DistanceToSurfaceCall& call, grid::CellPlaceIndex cell, Vec3 fraction) noexcept {
-  const grid::CellCorners corner_places = grid::FindCornerPlaces(call.tables, cell);
+// Interpolates the solid distance (m) trilinearly in the eight corner values of the cell at `cell`, read from
+// `corner_distance_to_solid` (m, by corner place, not null), at the position that has the fractions `fraction` of the
+// cell's width from its low corner on each axis, each in [0, 1] (0 and 1 give the corner values on that side
+// exactly). The corners are in grid::FindCornerPlaces order. For this header's own functions and the surface-cell
+// rule of pressure/liquid_surface_steps.h.
+FLUIDITY_CPU_AND_GPU inline SolidDistanceResult ComputeSolidDistanceAt(
+    const grid::GridTables& tables,
+    const double* corner_distance_to_solid,
+    grid::CellPlaceIndex cell,
+    Vec3 fraction
+) noexcept {
+  const grid::CellCorners corner_places = grid::FindCornerPlaces(tables, cell);
   // NOLINTNEXTLINE(modernize-avoid-c-arrays): a plain array, since GPU code cannot call std::array's member functions.
   double corner_solid_distance[8];
   for (int corner = 0; corner < 8; ++corner) {
@@ -800,7 +806,7 @@ ComputeSolidDistanceInCell(const DistanceToSurfaceCall& call, grid::CellPlaceInd
     if (corner_place == grid::kNoIndex) {
       return {.error = PressureError::kInternalFault};
     }
-    corner_solid_distance[corner] = call.corner_distance_to_solid[corner_place];
+    corner_solid_distance[corner] = corner_distance_to_solid[corner_place];
     if (!math::IsFinite(corner_solid_distance[corner])) {
       return {.error = PressureError::kNotFinite};
     }
@@ -817,6 +823,53 @@ ComputeSolidDistanceInCell(const DistanceToSurfaceCall& call, grid::CellPlaceInd
     along_y[layer] = (along_x[layer * 2] * (1.0 - fraction.y)) + (along_x[(layer * 2) + 1] * fraction.y);
   }
   return {.distance = (along_y[0] * (1.0 - fraction.z)) + (along_y[1] * fraction.z)};
+}
+
+// ComputeSolidDistanceAt for the call's own solid (call.corner_distance_to_solid, not null). For this header's own
+// functions.
+FLUIDITY_CPU_AND_GPU inline SolidDistanceResult
+ComputeSolidDistanceInCell(const DistanceToSurfaceCall& call, grid::CellPlaceIndex cell, Vec3 fraction) noexcept {
+  return ComputeSolidDistanceAt(call.tables, call.corner_distance_to_solid, cell, fraction);
+}
+
+// What a liquid cell's side is, seen from the liquid: a wall (a solid closes it, or the cell across lies in a solid),
+// or air.
+struct WallAcrossFaceResult {
+  bool is_wall = false;
+  PressureError error = PressureError::kNone;  // kNone, kInternalFault, kNotFinite; is_wall is then false.
+};
+
+// Says whether the air side of face piece `face` is a wall, not air, for the liquid cell on its other side: the face
+// piece is closed by a solid (ComputeIsClosedFacePiece, on the grid edge or between two cells), or the cell on the air
+// side, `air_side_cell` (kNoIndex at the grid edge), has its centre inside a solid, the solid distance at the centre
+// (m, trilinear in the cell's eight corners) being 0 or less. The second covers a solid that begins in the near half of
+// the next cell, where the face piece is open and the cell across holds a sliver of fluid, and a closed grid edge
+// whose solid begins in the near half of the last cell. This is the one rule that the choice of the curvature cells
+// (ComputeTouchesOtherKind) and the surface cells (ComputeIsSurfaceCell) share, so they agree to the bit. A null
+// `corner_distance_to_solid` means no solid: no wall. For this header's own functions and
+// pressure/liquid_surface_steps.h.
+FLUIDITY_CPU_AND_GPU inline WallAcrossFaceResult ComputeIsWallAcrossFace(
+    const grid::GridTables& tables,
+    grid::FacePlaceIndex face,
+    grid::CellPlaceIndex air_side_cell,
+    const double* corner_distance_to_solid
+) noexcept {
+  if (corner_distance_to_solid == nullptr) {
+    return {};
+  }
+  const ClosedFacePieceResult closed = ComputeIsClosedFacePiece(tables, face, corner_distance_to_solid);
+  if (closed.error != PressureError::kNone || closed.is_closed) {
+    return {.is_wall = closed.is_closed, .error = closed.error};
+  }
+  if (air_side_cell.value == grid::kNoIndex) {
+    return {};
+  }
+  const SolidDistanceResult at_centre =
+      ComputeSolidDistanceAt(tables, corner_distance_to_solid, air_side_cell, {.x = 0.5, .y = 0.5, .z = 0.5});
+  if (at_centre.error != PressureError::kNone) {
+    return {.error = at_centre.error};
+  }
+  return {.is_wall = at_centre.distance <= 0.0};
 }
 
 // The coordinate of `vector` on axis `axis` (0 x, 1 y, 2 z). For this header's own functions.
@@ -1108,17 +1161,20 @@ ReadCentreDistanceOfCell(const DistanceToSurfaceCall& call, grid::CellPlaceIndex
 
 // Says whether any side of the active cell at `cell` touches the other kind of cell across any part of the side. For a
 // liquid cell (`cell_kind`), the other kind is air (a cell with centre distance at or above 0) or an open grid edge: a
-// grid edge face piece with open area above 0, the sky or the frontier of a sparse grid. A face piece that a solid
-// closes (open area 0, ComputeIsClosedFacePiece), on the grid edge or between two cells, is a wall: the dry cell across
-// it, or the edge, is not air for the liquid cell, and the side does not count. For an air cell, the other kind is
-// liquid (a cell with centre distance below 0), and the grid edge does not count. For this header's own functions.
+// grid edge face piece with open area above 0, the sky or the frontier of a sparse grid. For an air cell, the other
+// kind is liquid (a cell with centre distance below 0), and the grid edge does not count. A side that is a wall
+// (ComputeIsWallAcrossFace) does not count for either: a face piece that a solid closes (open area 0,
+// ComputeIsClosedFacePiece), on the grid edge or between two cells, and a face piece whose air-side cell has its
+// centre inside a solid: the cell across a liquid cell, or the edge, is not air for it, and an air cell in a solid
+// touches no liquid. For this header's own functions.
 //
 // Method: each face piece of the cell (grid::FindFacePieces) has the cell on one side; the cell on the other side is
 //   FindCellLow or FindCellHigh, whichever is not this cell, and none there is the grid edge (a face piece of a grid
 //   piece whose other cell was not loaded reads as the edge too). A side beside a size step has up to four face
 //   pieces, so every cell across it is seen. The other cell's centre distance is read from call.centre_distance when
 //   its block is in the range, else computed at its centre. For a liquid cell, a face piece with the edge or an air
-//   cell across it counts unless it is closed. A null call.corner_distance_to_solid closes no face piece.
+//   cell across it counts unless it is a wall; an air cell's side with a liquid cell across counts unless it is a wall.
+//   A null call.corner_distance_to_solid has no wall.
 FLUIDITY_CPU_AND_GPU inline CurvatureCellResult
 ComputeTouchesOtherKind(const DistanceToSurfaceCall& call, grid::CellPlaceIndex cell, CellKind cell_kind) noexcept {
   const bool is_cell_liquid = cell_kind == CellKind::kLiquid;
@@ -1141,15 +1197,15 @@ ComputeTouchesOtherKind(const DistanceToSurfaceCall& call, grid::CellPlaceIndex 
     if (!is_other_kind) {
       continue;
     }
-    if (!is_cell_liquid) {
-      return {.is_curvature_cell = true};
+    // The side is a wall, not a touch, when a solid closes the face piece or holds the centre of the cell on the air
+    // side: the cell across a liquid cell's side (or the edge), or the air cell itself.
+    const grid::CellPlaceIndex air_side_cell = is_cell_liquid ? other_cell : cell;
+    const WallAcrossFaceResult wall =
+        ComputeIsWallAcrossFace(call.tables, face, air_side_cell, call.corner_distance_to_solid);
+    if (wall.error != PressureError::kNone) {
+      return {.error = wall.error};
     }
-    // The edge or an air cell across the face piece: a wall when a solid closes the face piece, else air.
-    const ClosedFacePieceResult closed = ComputeIsClosedFacePiece(call.tables, face, call.corner_distance_to_solid);
-    if (closed.error != PressureError::kNone) {
-      return {.error = closed.error};
-    }
-    if (!closed.is_closed) {
+    if (!wall.is_wall) {
       return {.is_curvature_cell = true};
     }
   }

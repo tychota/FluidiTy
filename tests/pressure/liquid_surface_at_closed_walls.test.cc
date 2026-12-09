@@ -67,6 +67,26 @@ double ComputeDistanceToNoSolid(Vec3 /*position*/, const void* /*context*/) {
   return 1.0;
 }
 
+// The solid distance (m) of a solid that fills all but the inside of an open-top box at `context` (a `const
+// contact::DomainBox*`): 0 on a wall plane, positive in the box and negative in the solid beyond the wall. It is a
+// distance to planes, so the linear zero of the solid distance along an axis is the wall exactly, wherever the wall
+// lies in a cell.
+double ComputeDistanceToSolidBoxWalls(Vec3 position, const void* context) {
+  const contact::DomainBox& box = *static_cast<const contact::DomainBox*>(context);
+  const double to_low_x_side = position.x - box.low_corner.x;
+  const double to_high_x_side = box.high_corner.x - position.x;
+  const double to_low_y_side = position.y - box.low_corner.y;
+  const double to_high_y_side = box.high_corner.y - position.y;
+  const double to_floor = position.z - box.low_corner.z;
+  return std::min({to_low_x_side, to_high_x_side, to_low_y_side, to_high_y_side, to_floor});
+}
+
+// Which solid a box scene has.
+enum class SolidKind : std::uint8_t {
+  kSheets,  // Sheets of no thickness on the box's sides and floor (DistanceToOpenTopBox).
+  kSolidWalls,  // The solid beyond the box's sides and under its floor (ComputeDistanceToSolidBoxWalls).
+};
+
 // A box of liquid: its grid, the lattice particles of its liquid (one material), the buffers and the solid.
 struct LiquidBoxScene {
   grid::TestGrid test_grid;
@@ -121,12 +141,13 @@ BuildLatticeParticles(const grid::GridTables& tables, const std::function<bool(V
 }
 
 // Builds the box of `cell_counts` cells of kCellWidth from the origin, with the lattice particles `is_liquid_at` keeps
-// and the sheets of an open-top box on the four sides and the floor at `walls` (the closed box of
-// DistanceToOpenTopBox), or no solid when `walls` is empty. Null when a build fails.
+// and the walls of an open-top box on the four sides and the floor at `walls`, as `solid_kind` says, or no solid when
+// `walls` is empty. Null when a build fails.
 std::unique_ptr<LiquidBoxScene> BuildLiquidBoxScene(
     const grid::CellCoord& cell_counts,
     const std::optional<contact::DomainBox>& walls,
-    const std::function<bool(Vec3)>& is_liquid_at
+    const std::function<bool(Vec3)>& is_liquid_at,
+    SolidKind solid_kind = SolidKind::kSheets
 ) {
   auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, cell_counts);
   EXPECT_TRUE(test_grid.has_value());
@@ -152,7 +173,9 @@ std::unique_ptr<LiquidBoxScene> BuildLiquidBoxScene(
       .size_level_count = 1,
   };
   auto held = BuildHeldPressureBuffers(sizes, RunOn::kCpu);
-  auto solid = walls.has_value() ? BuildSolidFromFunction(test_grid->grid, DistanceToOpenTopBox, nullptr, &*walls)
+  const auto distance_to_walls =
+      solid_kind == SolidKind::kSheets ? DistanceToOpenTopBox : ComputeDistanceToSolidBoxWalls;
+  auto solid = walls.has_value() ? BuildSolidFromFunction(test_grid->grid, distance_to_walls, nullptr, &*walls)
                                  : BuildSolidFromFunction(test_grid->grid, ComputeDistanceToNoSolid, nullptr, nullptr);
   EXPECT_TRUE(built.has_value() && held.has_value() && solid.has_value());
   if (!built.has_value() || !held.has_value() || !solid.has_value()) {
@@ -271,9 +294,18 @@ double ReadRecordCurvatureAt(const LiquidBoxScene& scene, const SurfaceRun& run,
 // The checks that a box of liquid under a flat surface at 0.4 m (cells 0.025 to 0.375 m of liquid), with its wall
 // column of cells at x in [`wall_x`, `wall_x` + 0.05) m, must pass when the wall is closed: the stage succeeds, the
 // deep cell of the wall column (z = 0.175 m, 4.5 widths under the surface) has no curvature (it is no surface cell),
-// and the top cells of the wall column, of the corner and of the middle read a curvature of 0 and the air cell above
-// them too.
-void CheckClosedWallBox(const LiquidBoxScene& scene, const SurfaceRun& run, Vec3 wall_cell_low, Vec3 middle_cell) {
+// and the top cells of the wall column, of the corner and of the middle read a curvature of 0 (within
+// `curvature_bound` times 1/w) and the air cell above them too.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: two positions and a bound; the names say which is which.
+void CheckClosedWallBox(
+    const LiquidBoxScene& scene,
+    const SurfaceRun& run,
+    Vec3 wall_cell_low,
+    Vec3 middle_cell,
+    double curvature_bound
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
   ASSERT_TRUE(run.has_geometry) << "error " << static_cast<int>(run.error);
   const Vec3 deep = {.x = wall_cell_low.x, .y = middle_cell.y, .z = 0.175};
   const Vec3 top = {.x = wall_cell_low.x, .y = middle_cell.y, .z = 0.375};
@@ -287,11 +319,11 @@ void CheckClosedWallBox(const LiquidBoxScene& scene, const SurfaceRun& run, Vec3
     const CellGeometry cell = ReadCellAt(scene, run, position);
     EXPECT_EQ(cell.content, CellContent::kLiquid);
     EXPECT_TRUE(cell.has_surface_curvature) << "the top cell touches the air above it";
-    EXPECT_LE(std::abs(cell.surface_curvature * kCellWidth), kCurvatureTolerance);
+    EXPECT_LE(std::abs(cell.surface_curvature * kCellWidth), curvature_bound);
   }
   EXPECT_EQ(ReadCellAt(scene, run, air).content, CellContent::kAir);
   EXPECT_TRUE(ComputeHasRecordAt(scene, run, air));
-  EXPECT_LE(std::abs(ReadRecordCurvatureAt(scene, run, air, kCellWidth) * kCellWidth), kCurvatureTolerance);
+  EXPECT_LE(std::abs(ReadRecordCurvatureAt(scene, run, air, kCellWidth) * kCellWidth), curvature_bound);
 }
 
 // A box whose walls are the grid edge: 16 x 16 x 16 cells (0.8 m), liquid below 0.4 m, sheets on the four sides and
@@ -309,7 +341,13 @@ TEST(LiquidSurfaceAtClosedWalls, BoxOnTheGridEdge_DeepWallCellIsNoSurfaceCell_Op
   const std::unique_ptr<LiquidBoxScene> closed = BuildLiquidBoxScene({.x = 16, .y = 16, .z = 16}, walls, is_liquid);
   ASSERT_NE(closed, nullptr);
   const SurfaceRun closed_run = BuildSurfaceRun(*closed);
-  CheckClosedWallBox(*closed, closed_run, {.x = 0.025, .y = 0.025, .z = 0.0}, {.x = 0.425, .y = 0.425, .z = 0.0});
+  CheckClosedWallBox(
+      *closed,
+      closed_run,
+      {.x = 0.025, .y = 0.025, .z = 0.0},
+      {.x = 0.425, .y = 0.425, .z = 0.0},
+      kCurvatureTolerance
+  );
 
   const std::unique_ptr<LiquidBoxScene> open =
       BuildLiquidBoxScene({.x = 16, .y = 16, .z = 16}, std::nullopt, is_liquid);
@@ -339,9 +377,99 @@ TEST(LiquidSurfaceAtClosedWalls, BoxWithSolidWallsInsideTheGrid_DeepWallCellIsNo
   const std::unique_ptr<LiquidBoxScene> box_scene = BuildLiquidBoxScene({.x = 24, .y = 24, .z = 16}, walls, is_liquid);
   ASSERT_NE(box_scene, nullptr);
   const SurfaceRun run = BuildSurfaceRun(*box_scene);
-  CheckClosedWallBox(*box_scene, run, {.x = 0.225, .y = 0.225, .z = 0.0}, {.x = 0.625, .y = 0.625, .z = 0.0});
+  CheckClosedWallBox(
+      *box_scene,
+      run,
+      {.x = 0.225, .y = 0.225, .z = 0.0},
+      {.x = 0.625, .y = 0.625, .z = 0.0},
+      kCurvatureTolerance
+  );
   // The dry cell beyond the sheet is air for no liquid cell: it is no cell of the box's liquid.
   EXPECT_EQ(ReadCellAt(*box_scene, run, {.x = 0.175, .y = 0.625, .z = 0.175}).content, CellContent::kAir);
+}
+
+// A solid wall that begins in the near half or the far half of the cell beside the liquid (the walls of the box are a
+// solid beyond them: a solid distance that is 0 on the wall): 24 x 24 x 16 cells, liquid below 0.4 m in the box, the
+// box's sides `wall_depth` widths into the cells just outside the liquid cells at 0.2 m and 1.0 m (the wall at 0.25 w:
+// the centre of that cell is inside the solid, its face toward the liquid is open; at 0.75 w: the centre is outside,
+// the cell holds liquid particles up to the wall). The cell across the wall's face is no air for the liquid beside it,
+// so the stage does not fail with kSurfaceDirectionUnclear, the deep wall cell is no surface cell and no curvature
+// cell, and the top cells of the wall column read a curvature near 0: not exactly 0, since the lattice of particles
+// does not lie symmetric about a wall at a quarter or three quarters of a cell (measured, printed).
+TEST(LiquidSurfaceAtClosedWalls, SolidWallInTheNearOrFarHalfOfTheNextCell_NoSurfaceCellAtDepth) {
+  constexpr double kCurvatureBound = 0.15;  // 1/w: measured 0.01 to 0.13 (the corner, with two walls, reads most).
+  for (const double wall_depth : {0.25, 0.75}) {
+    const double wall_offset = wall_depth * kCellWidth;
+    const contact::DomainBox walls = {
+        .low_corner = {.x = 0.2 - wall_offset, .y = 0.2 - wall_offset, .z = 0.0},
+        .high_corner = {.x = 1.0 + wall_offset, .y = 1.0 + wall_offset, .z = 0.8},
+    };
+    // A particle on a wall plane (the lattice has one there at both depths) is left out, and rounding must not decide.
+    constexpr double kOnPlaneTolerance = 1e-9;  // m.
+    const auto is_liquid = [&walls](Vec3 position) {
+      const bool is_in_box = position.x > walls.low_corner.x + kOnPlaneTolerance
+          && position.x < walls.high_corner.x - kOnPlaneTolerance && position.y > walls.low_corner.y + kOnPlaneTolerance
+          && position.y < walls.high_corner.y - kOnPlaneTolerance;
+      return is_in_box && position.z < 0.4;
+    };
+    const std::unique_ptr<LiquidBoxScene> box_scene =
+        BuildLiquidBoxScene({.x = 24, .y = 24, .z = 16}, walls, is_liquid, SolidKind::kSolidWalls);
+    ASSERT_NE(box_scene, nullptr) << wall_depth;
+    const SurfaceRun run = BuildSurfaceRun(*box_scene);
+    ASSERT_TRUE(run.has_geometry) << "wall at " << wall_depth << " w, error " << static_cast<int>(run.error);
+    CheckClosedWallBox(
+        *box_scene,
+        run,
+        {.x = 0.225, .y = 0.225, .z = 0.0},
+        {.x = 0.625, .y = 0.625, .z = 0.0},
+        kCurvatureBound
+    );
+    std::cout << "wall at " << wall_depth << " w: curvature x w of the wall column's top cell "
+              << ReadCellAt(*box_scene, run, {.x = 0.225, .y = 0.625, .z = 0.375}).surface_curvature * kCellWidth
+              << ", of the corner's "
+              << ReadCellAt(*box_scene, run, {.x = 0.225, .y = 0.225, .z = 0.375}).surface_curvature * kCellWidth
+              << ", of the air cell above the wall column "
+              << ReadRecordCurvatureAt(*box_scene, run, {.x = 0.225, .y = 0.625, .z = 0.425}, kCellWidth) * kCellWidth
+              << "\n";
+    // The deep cells one and two cells in from the wall column are no surface cells either.
+    for (const double x : {0.275, 0.325}) {
+      EXPECT_FALSE(ReadCellAt(*box_scene, run, {.x = x, .y = 0.625, .z = 0.175}).has_surface_curvature) << x;
+    }
+  }
+}
+
+// The same at a closed grid edge: 16 x 16 x 16 cells, the box's sides `wall_depth` = 0.25 and 0.75 widths into the
+// outermost cells (the solid fills the part of those cells beyond the wall). The wall at 0.25 w leaves the centre of
+// the outermost cell inside the solid, with its face toward the liquid open and the grid edge beyond it closed by the
+// solid; the mirror finds the wall at the solid's zero, not at the edge.
+TEST(LiquidSurfaceAtClosedWalls, SolidWallInTheOutermostCellOfTheGrid_NoSurfaceCellAtDepth) {
+  constexpr double kCurvatureBound = 0.15;  // 1/w: measured below 0.13 in the box beside the grid's interior.
+  constexpr double kOnPlaneTolerance = 1e-9;  // m: a particle on a wall plane is left out.
+  for (const double wall_depth : {0.25, 0.75}) {
+    const double wall_offset = wall_depth * kCellWidth;
+    const contact::DomainBox walls = {
+        .low_corner = {.x = 0.05 - wall_offset, .y = 0.05 - wall_offset, .z = 0.0},
+        .high_corner = {.x = 0.75 + wall_offset, .y = 0.75 + wall_offset, .z = 0.8},
+    };
+    const auto is_liquid = [&walls](Vec3 position) {
+      const bool is_in_box = position.x > walls.low_corner.x + kOnPlaneTolerance
+          && position.x < walls.high_corner.x - kOnPlaneTolerance && position.y > walls.low_corner.y + kOnPlaneTolerance
+          && position.y < walls.high_corner.y - kOnPlaneTolerance;
+      return is_in_box && position.z < 0.4;
+    };
+    const std::unique_ptr<LiquidBoxScene> box_scene =
+        BuildLiquidBoxScene({.x = 16, .y = 16, .z = 16}, walls, is_liquid, SolidKind::kSolidWalls);
+    ASSERT_NE(box_scene, nullptr) << wall_depth;
+    const SurfaceRun run = BuildSurfaceRun(*box_scene);
+    ASSERT_TRUE(run.has_geometry) << "wall at " << wall_depth << " w, error " << static_cast<int>(run.error);
+    CheckClosedWallBox(
+        *box_scene,
+        run,
+        {.x = 0.075, .y = 0.075, .z = 0.0},
+        {.x = 0.425, .y = 0.425, .z = 0.0},
+        kCurvatureBound
+    );
+  }
 }
 
 // The surface tension on a free surface that is tilted where it meets a wall (the mirror imposes a 90 degree contact
@@ -351,7 +479,7 @@ TEST(LiquidSurfaceAtClosedWalls, BoxWithSolidWallsInsideTheGrid_DeepWallCellIsNo
 // 1, 2, 4 and 8 from the wall on the low x side, at y = 0.175 m, is printed. The model of the design (Python, the
 // liquid cell chosen by its own rule) gave -0.049, -0.010, +0.015, -0.045, -0.035 for s = 0.1 and -0.129, -0.094,
 // -0.021, -0.003, -0.003 for s = 0.25; the figures of the stage can differ from it by the cell chosen. The bound here,
-// 0.3 w, is a record of the size of the error of the imposed angle (the unmirrored smoothing reads +0.5 to +0.7 w at
+// 0.15 w, is a record of the size of the error of the imposed angle (the unmirrored smoothing reads +0.5 to +0.7 w at
 // the wall), not a value to the digit.
 TEST(LiquidSurfaceAtClosedWalls, TiltedSurfaceAtAWall_CurvatureStaysBelowTheContactAngleError) {
   const contact::DomainBox walls = {
@@ -359,8 +487,8 @@ TEST(LiquidSurfaceAtClosedWalls, TiltedSurfaceAtAWall_CurvatureStaysBelowTheCont
       .high_corner = {.x = 0.8, .y = 0.4, .z = 0.6},
   };
   constexpr double kPlaneHeightAtTheMiddle = 0.4;  // m, at x = 0.4 m.
-  constexpr double kRecordedBound =
-      0.15;  // The curvature times w of the surface cells of the wall columns stays below.
+  // The curvature times w of the surface cells of the wall columns stays below this bound.
+  constexpr double kRecordedBound = 0.15;
   for (const double slope : {0.1, 0.25}) {
     const auto is_liquid = [slope](Vec3 position) {
       return position.z < kPlaneHeightAtTheMiddle + (slope * (position.x - 0.4));
@@ -375,7 +503,8 @@ TEST(LiquidSurfaceAtClosedWalls, TiltedSurfaceAtAWall_CurvatureStaysBelowTheCont
               << " 1, 2, 4, 8:";
     for (const int column : {0, 1, 2, 4, 8}) {
       const double x = (static_cast<double>(column) + 0.5) * kCellWidth;
-      constexpr double kY = 0.175;  // m, the middle of the 8 columns of y, away from the walls of y.
+      constexpr double kY =
+          0.175;  // m, column 3 of y: 3.5 widths from the low y wall, so y is mirrored too (flat in y).
       double top_curvature = std::nan("");
       double top_height = -1.0;
       for (const DistancesAtCurvaturePoints& record : run.distances.around_surface_cells) {

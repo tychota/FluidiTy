@@ -3,13 +3,13 @@
 // The GPU function below is never launched. Compiling it in the CUDA container makes the CUDA compiler read
 // ComputeCellMomentsAt, ComputeSmoothedDistanceAt, ComputeCornerDistanceAt, ComputeCentreDistanceAt,
 // ComputeIsCurvatureCell, ComputeIsNearSurface, ComputeCurvatureValueAt, FindMirrorBox, ComputeIsClosedFacePiece,
-// ComputeDistanceFailureKey, ComputeLargestParticleRadius, ToDistanceItemFailure, the per-item steps of the GPU passes
-// (ApplyCellMomentsPassAt, ApplyCornerPassAt, ApplyCentrePassAt, ApplyCurvatureChoiceAt, ApplyCurvatureValueAt), the
-// steps that read a failure (FindCellMomentsFailureIfKeyMatches, FindCornerFailureIfKeyMatches,
-// FindCentreFailureIfKeyMatches, FindCurvatureFailureIfKeyMatches) and the steps of the check of size levels
-// (ApplyParticleSizeLevelCheckAt, FindParticleSizeLevelFailureIfKeyMatches), and the functions they use, in GPU code. A
-// shared header that includes a CPU-only header fails to compile in the CUDA container. That compile is the proof; the
-// test only takes the function's address, which needs no GPU.
+// ComputeIsWallAcrossFace, ComputeDistanceFailureKey, ComputeLargestParticleRadius, ToDistanceItemFailure, the per-item
+// steps of the GPU passes (ApplyCellMomentsPassAt, ApplyCornerPassAt, ApplyCentrePassAt, ApplyCurvatureChoiceAt,
+// ApplyCurvatureValueAt), the steps that read a failure (FindCellMomentsFailureIfKeyMatches,
+// FindCornerFailureIfKeyMatches, FindCentreFailureIfKeyMatches, FindCurvatureFailureIfKeyMatches) and the steps of the
+// check of size levels (ApplyParticleSizeLevelCheckAt, FindParticleSizeLevelFailureIfKeyMatches), and the functions
+// they use, in GPU code. A shared header that includes a CPU-only header fails to compile in the CUDA container. That
+// compile is the proof; the test only takes the function's address, which needs no GPU.
 
 #include <gtest/gtest.h>
 
@@ -47,6 +47,15 @@ __global__ void WriteDistancesAndKey(
                                call->corner_distance_to_solid
                            )
                                .is_closed
+      ? 1.0
+      : 0.0;
+  point_distances[item] += ComputeIsWallAcrossFace(
+                               call->tables,
+                               {.value = static_cast<std::uint32_t>(item)},
+                               {.value = static_cast<std::uint32_t>(item)},
+                               call->corner_distance_to_solid
+                           )
+                               .is_wall
       ? 1.0
       : 0.0;
   is_curvature_cell[item] =

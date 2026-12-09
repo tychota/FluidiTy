@@ -4397,10 +4397,16 @@ that meets a wall reads a curvature in the wall column, measured in C++ for the 
 \/ h$ at slope 0.1 and $-0.13 \/ h$ at slope 0.25 (the model: $-0.05$ and $-0.13$), $-0.01$ and $-0.09$ one column
 in, below $0.05 \/ h$ from the second column; a slanted or curved solid is read as the planes where the axes cross
 it; a layer shallower than two widths reads $+0.18 h$ at one width (docs/known-open-physics.md). A liquid cell whose
-face piece is closed by a solid, on the grid edge or inside the grid, has a wall across that side, not air, so a dry
-cell beyond a sheet inside the grid is not air for it either: it is no surface cell, neither in the choice of the
-curvature cells nor in @proc-find-liquid-surface, through one function for both. The mirror gives a deep wall cell a
-full ball whose direction is round-off, so such a cell gets no curvature.
+face piece is closed by a solid, on the grid edge or inside the grid, has a wall across that side, not air; so does a
+liquid cell whose neighbour across the side has its centre inside a solid (the solid distance at the centre, from the
+neighbour's eight corners, is 0 or less), whether or not the face piece is closed. A solid that begins in the near half
+of the next cell, or in the near half of the last cell of a closed grid edge, leaves the face piece open and a sliver of
+fluid in the neighbour, but the neighbour is no air. Likewise a dry cell beyond a sheet inside the grid is not air for
+it. Such a side is no surface side, neither in the choice of the curvature cells nor in @proc-find-liquid-surface,
+through one function for both, and an air cell in a solid, or beyond a closed face piece, touches no liquid across it,
+so it gets no record. The search of the mirror still finds that wall, at the linear zero of the solid distance between
+the probes, and a deep wall cell is no surface cell, so the full ball whose direction is round-off is never read for
+a curvature.
 
 *Two liquids that do not mix.* For each liquid material that touches another, the same distance is computed from that
 material's particles only, in a field of its own. Between two materials $a < b$ the distance to their boundary is

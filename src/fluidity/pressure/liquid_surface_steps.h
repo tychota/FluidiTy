@@ -47,7 +47,7 @@
 //          DistancesAtCurvaturePoints, ComputeSurfaceCurvature, ComputeSurfaceTensionStepLimit
 //          (pressure/surface_tension.h), CellEighthGeometry, FacePieceCentre (pressure/viscosity_geometry.h),
 //          ComputeCellEighthVolumes, ComputeLiquidCoveredSolid, ComputeLiquidCoveredOpenCentre, CoveredPart
-//          (pressure/geometry_clip_math.h), ComputeCornerPosition (grid/cell_corners.h), ComputeIsClosedFacePiece
+//          (pressure/geometry_clip_math.h), ComputeCornerPosition (grid/cell_corners.h), ComputeIsWallAcrossFace
 //          (pressure/distance_to_surface_steps.h)
 // Used by: the CPU half of FindLiquidSurface (pressure/liquid_surface_cpu.cc), its GPU half
 //          (pressure/liquid_surface_gpu.cu) and the tests of the steps
@@ -525,12 +525,14 @@ ComputeFacePieceCentreAt(const LiquidSurfaceCall& call, std::uint32_t face_place
 
 // Says whether the cell at `cell_place` is a surface cell: kLiquid in call.cells, with a side that touches air (a cell
 // across it whose centre distance is 0 or more) or an open grid edge, across any part of the side. A face piece that a
-// solid closes (open area 0, on the grid edge or between two cells) is a wall: the dry cell across it, or the edge, is
-// not air for the liquid cell, and the side does not count. A cell beside a size step has up to four face pieces on a
+// solid closes (open area 0, on the grid edge or between two cells) is a wall, and so is a face piece whose cell across
+// has its centre inside a solid: the cell across, or the edge, is not air for the liquid cell, and the side does not
+// count. A cell beside a size step has up to four face pieces on a
 // side, so every cell across it is seen. This is the rule of CurvatureRule::kLiquidBesideAir
 // (pressure/distance_to_surface_steps.h, ComputeTouchesOtherKind), which chose the cells that have curvature points,
 // with liquid meaning kLiquid in call.cells rather than a centre distance below 0 alone. Both ask
-// ComputeIsClosedFacePiece of the same face piece with the same corner solid distances, so they agree to the bit.
+// ComputeIsWallAcrossFace of the same face piece and cell with the same corner solid distances, so they agree to the
+// bit.
 // Requires: pass 1 has written call.cells for the cell place; call.centre_distance_to_surface holds the cells across
 // each face piece of the cell.
 // A solid distance that is not finite reads as an open face piece here; pass 1 reads the same corners and has failed
@@ -552,9 +554,11 @@ ComputeIsSurfaceCell(const LiquidSurfaceCall& call, std::uint32_t cell_place) no
     if (!is_air_across) {
       continue;
     }
-    // The edge or an air cell across the face piece: a wall when a solid closes the face piece, else air.
-    const ClosedFacePieceResult closed = ComputeIsClosedFacePiece(call.tables, face, call.corner_distance_to_solid);
-    if (!closed.is_closed) {
+    // The edge or an air cell across the face piece: a wall when a solid closes the face piece or holds the centre of
+    // the cell across, else air.
+    const WallAcrossFaceResult wall =
+        ComputeIsWallAcrossFace(call.tables, face, other_cell, call.corner_distance_to_solid);
+    if (!wall.is_wall) {
       return true;
     }
   }

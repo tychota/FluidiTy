@@ -231,9 +231,9 @@ std::expected<PressureBuffersHeld, PressureFailure> BuildHeldPressureBuffers(con
 //
 // Words: a double is its bit pattern; an integer or an enum is its value widened to 64 bits (a signed one as a signed
 //   value); a place index is its value; a Vec3 is 3 words and a Mat3 is 9, from xx across the first line to zz.
-// Example: ToFieldWords(CellGeometry) is 6 words: the bits of the five doubles, then content. Two values with the same
-//   fields and different padding give the same 6 words.
-// Words per value: PressureFailure 5 (error, cell_index, face_piece_index, magnitude, limit), CellGeometry 6,
+// Example: ToFieldWords(CellGeometry) is 8 words: the bits of the six doubles, then content and has_surface_curvature.
+//   Two values with the same fields and different padding give the same 8 words.
+// Words per value: PressureFailure 5 (error, cell_index, face_piece_index, magnitude, limit), CellGeometry 8,
 //   FacePieceGeometry 6, CellEquation 8, CellConnection 11, PressureBlob 5, FreeSolidPush 8, FreeSolidInertia 10,
 //   MaterialBoundary 4, BlockingMaterialFace 6, SealedGasBlob 7.
 // The overload of a span gives the words of each value in order, the words of one value after those of the one before:

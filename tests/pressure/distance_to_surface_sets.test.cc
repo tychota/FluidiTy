@@ -122,6 +122,10 @@ enum class WallKind : std::uint8_t {
   // The sheets of an open-top box on the four sides and the floor, as the box scenes have them, and a sheet across the
   // box at z = `lid_height` m: a face piece on one of them has no open area, on the grid edge or inside the grid.
   kBoxWithALid,
+  // A solid above the height `lid_height` m, no sheet: the solid distance is lid_height - z, 0 on the lid plane and
+  // negative in the solid. The lid lies off the grid planes, so a cell just under it may have its neighbour above it
+  // with the centre inside the solid while the face piece between them is open.
+  kSolidLid,
 };
 
 constexpr double kBoxSideLength = 3.0;  // m: the random grids fill the box [0, 3)^3 m.
@@ -136,30 +140,55 @@ double ComputeDistanceToBoxWithALid(Vec3 position, const void* context) {
   return std::min(DistanceToOpenTopBox(position, &box), to_lid);
 }
 
-// What a test knows about the walls of a scene, from the sheets' places and not from the solid distance: the planes of
-// the walls on each axis (m, world) and whether the unit face centred at a point is on one (a solid closes it).
+// The distance (m) to the solid above the height `context` points at (a `const double*`, m): negative above it.
+double ComputeDistanceToSolidLid(Vec3 position, const void* context) {
+  return *static_cast<const double*>(context) - position.z;
+}
+
+// What a test knows about the walls of a scene, from the walls' places and not from the solid distance: the planes of
+// the walls on each axis (m, world), whether the unit face centred at a point is on one (a solid closes it), and
+// whether the centre of a cell is inside a solid.
 struct KnownWalls {
   bool has_walls = false;
   std::array<std::vector<double>, 3> planes;
   ClosedFaceFunction is_face_closed;
+  SolidCentreFunction is_centre_in_solid;
 };
 
 KnownWalls BuildKnownWalls(WallKind kind, double lid_height) {
   if (kind == WallKind::kNone) {
     return {};
   }
+  if (kind == WallKind::kSolidLid) {
+    // Only the z faces of the liquid cells beside the lid can be closed (a face piece is closed when all four corners
+    // are in the solid: the same height); the x and y faces of a liquid cell reach down below the lid, so stay open.
+    return {
+        .has_walls = true,
+        .planes = {{{}, {}, {lid_height}}},
+        .is_face_closed =
+            [lid_height](Vec3 face_centre, int axis) {
+              return axis == 2 && face_centre.z >= lid_height;
+            },
+        .is_centre_in_solid =
+            [lid_height](Vec3 cell_centre) {
+              return cell_centre.z >= lid_height;
+            },
+    };
+  }
   return {
       .has_walls = true,
       .planes = {{{0.0, kBoxSideLength}, {0.0, kBoxSideLength}, {0.0, lid_height}}},
-      .is_face_closed = [lid_height](Vec3 face_centre, int axis) {
-        if (axis == 0) {
-          return face_centre.x == 0.0 || face_centre.x == kBoxSideLength;
-        }
-        if (axis == 1) {
-          return face_centre.y == 0.0 || face_centre.y == kBoxSideLength;
-        }
-        return face_centre.z == 0.0 || face_centre.z == lid_height;
-      },
+      .is_face_closed =
+          [lid_height](Vec3 face_centre, int axis) {
+            if (axis == 0) {
+              return face_centre.x == 0.0 || face_centre.x == kBoxSideLength;
+            }
+            if (axis == 1) {
+              return face_centre.y == 0.0 || face_centre.y == kBoxSideLength;
+            }
+            return face_centre.z == 0.0 || face_centre.z == lid_height;
+          },
+      .is_centre_in_solid = {},
   };
 }
 
@@ -187,9 +216,11 @@ BuildGridScene(std::size_t grid_index, double z_limit, WallKind wall_kind = Wall
   auto eighths = BuildCellEighthParticles(RunOn::kCpu, whole, z_limit, materials);
   auto held = BuildHeldPressureBuffers(BuildSizesForBlocks(whole.counts().cell_blocks), RunOn::kCpu);
   // The solid's function reads the lid height while the solid is built.
-  auto solid = wall_kind == WallKind::kBoxWithALid
-      ? BuildSolidFromFunction(whole, ComputeDistanceToBoxWithALid, nullptr, &lid_height)
-      : BuildSolidFromFunction(whole, ComputeDistanceToAbsentSolid, nullptr, nullptr);
+  const auto distance_to_solid =
+      wall_kind == WallKind::kBoxWithALid ? ComputeDistanceToBoxWithALid : ComputeDistanceToSolidLid;
+  auto solid = wall_kind == WallKind::kNone
+      ? BuildSolidFromFunction(whole, ComputeDistanceToAbsentSolid, nullptr, nullptr)
+      : BuildSolidFromFunction(whole, distance_to_solid, nullptr, &lid_height);
   EXPECT_TRUE(eighths.has_value() && held.has_value() && solid.has_value()) << "grid " << grid_index;
   if (!eighths.has_value() || !held.has_value() || !solid.has_value()) {
     return nullptr;
@@ -338,10 +369,13 @@ void CheckCentresAndRecordsAgainstScan(
         grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
     const double smoothing_radius = kSmoothingRadiusInWidths * cell_width;
     const Vec3 centre = grid::ComputeCellCenter(tables, cell);
-    // The liquid is mirrored across the walls of the record's box, by brute force (no walls: the plain scan).
-    const ReferenceWallBox box = FindWallBoxByScan(walls.planes, centre, cell_width);
+    // The liquid is mirrored across the walls of the record's box, by brute force (no walls: the plain scan). A cell
+    // whose centre is inside a solid has no wall: its record reads the liquid as it is, on both sides of the solid.
+    const bool is_centre_in_solid = walls.is_centre_in_solid && walls.is_centre_in_solid(centre);
+    const ReferenceWallBox box =
+        is_centre_in_solid ? ReferenceWallBox{} : FindWallBoxByScan(walls.planes, centre, cell_width);
     const auto smoothed_by_scan = [&](Vec3 value_position) {
-      return walls.has_walls
+      return walls.has_walls && !is_centre_in_solid
           ? ComputeMirroredSmoothedDistanceByScan(moments, tables, value_position, smoothing_radius, box)
           : ComputeSmoothedDistanceByScan(moments, tables, value_position, smoothing_radius);
     };
@@ -397,13 +431,25 @@ void CheckCurvatureCells(GridScene& scene, const KnownWalls& walls, std::size_t 
       scene.cells,
       scan,
       actual,
-      walls.is_face_closed
+      walls.is_face_closed,
+      walls.is_centre_in_solid
   );
   EXPECT_FALSE(beside_air.has_value()) << "grid " << grid_index << ": " << beside_air.value_or("");
-  const std::vector<grid::CellId> reference =
-      FindCurvatureCells(CurvatureCellRule::kLiquidBesideAir, scene.frame, scene.cells, scan, walls.is_face_closed);
-  const std::vector<grid::CellId> same_size_level_only =
-      FindCurvatureCellsSameSizeLevelOnly(scene.frame, scene.cells, scan, walls.is_face_closed);
+  const std::vector<grid::CellId> reference = FindCurvatureCells(
+      CurvatureCellRule::kLiquidBesideAir,
+      scene.frame,
+      scene.cells,
+      scan,
+      walls.is_face_closed,
+      walls.is_centre_in_solid
+  );
+  const std::vector<grid::CellId> same_size_level_only = FindCurvatureCellsSameSizeLevelOnly(
+      scene.frame,
+      scene.cells,
+      scan,
+      walls.is_face_closed,
+      walls.is_centre_in_solid
+  );
   counts.curvature_cell_count += reference.size();
   if (same_size_level_only.size() < reference.size()) {
     ++counts.grid_with_air_across_size_step_count;
@@ -542,6 +588,43 @@ TEST(DistanceToSurfaceOnRandomGrids, ClosedBoxWithALid_CellsAndMirroredRecordsFo
   EXPECT_GT(counts.record_with_wall_count, 0U);
   EXPECT_GT(counts.record_with_two_walls_on_an_axis_count, 0U);
   EXPECT_GT(counts.record_across_size_step_count, 0U);
+}
+
+TEST(DistanceToSurfaceOnRandomGrids, SolidLidOffTheGridPlanes_CellsAndMirroredRecordsFollowTheReferences) {
+  // The same grids and liquid (8 particles in each cell below z = 1 m) under a solid above the height of a lid that
+  // lies off the grid planes, 0.04 m, 0.1 m and 0.2 m above the liquid's top: the cell above a liquid cell has its
+  // centre inside the solid while the face piece between them is open, for the cells whose centre lies above the lid.
+  // Against references that know the lid's plane and not the solid distance: the liquid-beside-air cells follow the
+  // rule that a cell with its centre inside a solid is a wall, not air, as a closed face is, and every record equals
+  // the smoothing of the liquid mirrored across the lid by brute force. Counted: records with the lid as a wall, so the
+  // comparison bites; the lid's cells are asserted to differ from the cells of the rule without the solid centres.
+  Counts counts;
+  std::size_t cell_count_without_solid_centres = 0;
+  for (const double lid_height : {1.04, 1.1, 1.2}) {
+    const KnownWalls walls = BuildKnownWalls(WallKind::kSolidLid, lid_height);
+    for (std::size_t grid_index = 0; grid_index < kClosedBoxGridCount; ++grid_index) {
+      const std::unique_ptr<GridScene> scene =
+          BuildGridScene(grid_index, kPlaneZLimit, WallKind::kSolidLid, lid_height);
+      ASSERT_NE(scene, nullptr);
+      CheckCurvatureCells(*scene, walls, grid_index, counts);
+      const particles::ParticleFields fields = ReadMaterialZero(*scene);
+      const grid::GridTables tables = scene->whole->tables(RunOn::kCpu);
+      const CornerFunction scan = [&fields, &tables](Vec3 position) {
+        return ComputeDistanceByScan(fields, tables.frame, position);
+      };
+      cell_count_without_solid_centres += FindCurvatureCells(
+                                              CurvatureCellRule::kLiquidBesideAir,
+                                              scene->frame,
+                                              scene->cells,
+                                              scan,
+                                              walls.is_face_closed
+      )
+                                              .size();
+    }
+  }
+  EXPECT_GT(counts.curvature_cell_count, 0U);
+  EXPECT_GT(counts.record_with_wall_count, 0U);
+  EXPECT_LT(counts.curvature_cell_count, cell_count_without_solid_centres);
 }
 // NOLINTEND(readability-function-cognitive-complexity)
 

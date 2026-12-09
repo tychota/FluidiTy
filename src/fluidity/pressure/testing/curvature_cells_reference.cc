@@ -122,6 +122,16 @@ CellBoxes BuildCellBoxes(
   return cell_boxes;
 }
 
+// The centre (m, world) of `box`, a cell's box in whole units.
+Vec3 ComputeBoxCentre(const CellBoxes& cell_boxes, const grid::UnitBox& box) {
+  const double half_width = 0.5 * static_cast<double>(box.width);
+  return {
+      .x = cell_boxes.origin.x + ((static_cast<double>(box.low[0]) + half_width) * cell_boxes.unit_width),
+      .y = cell_boxes.origin.y + ((static_cast<double>(box.low[1]) + half_width) * cell_boxes.unit_width),
+      .z = cell_boxes.origin.z + ((static_cast<double>(box.low[2]) + half_width) * cell_boxes.unit_width),
+  };
+}
+
 // The centre (m, world) of the unit face between the box and the unit across `side` that is `first` and `second`
 // units from the box's low corner on the two other axes, in order of axis.
 Vec3 ComputeUnitFaceCentre(
@@ -147,6 +157,42 @@ Vec3 ComputeUnitFaceCentre(
   };
 }
 
+// The unit across a side of a box: the box, the side and the unit's place on it, in units from the box's low corner on
+// the two other axes.
+struct UnitAcrossSide {
+  const grid::UnitBox* box = nullptr;
+  BoxSide side;
+  std::int64_t first = 0;
+  std::int64_t second = 0;
+};
+
+// The box of the cell on the air side of a side: the cell across a liquid cell (null at the grid edge), or the air cell
+// `box` itself. `other` is the cell across (kNoCell at the edge).
+const grid::UnitBox*
+FindAirSideBox(const CellBoxes& cell_boxes, const grid::UnitBox& box, bool is_cell_liquid, std::int32_t other) {
+  if (!is_cell_liquid) {
+    return &box;
+  }
+  return other == kNoCell ? nullptr : &cell_boxes.boxes[static_cast<std::size_t>(other)];
+}
+
+// Says whether the unit across a side is a wall, not air or liquid: `is_face_closed` says a solid closes the unit face,
+// or the cell on the air side, `air_side_box` (null: none), has its centre inside a solid (`is_centre_in_solid`).
+bool ComputeIsWall(
+    const CellBoxes& cell_boxes,
+    const UnitAcrossSide& unit,
+    const grid::UnitBox* air_side_box,
+    const ClosedFaceFunction& is_face_closed,
+    const SolidCentreFunction& is_centre_in_solid
+) {
+  const Vec3 face_centre = ComputeUnitFaceCentre(cell_boxes, *unit.box, unit.side, unit.first, unit.second);
+  if (is_face_closed && is_face_closed(face_centre, static_cast<int>(unit.side.axis))) {
+    return true;
+  }
+  return air_side_box != nullptr && is_centre_in_solid
+      && is_centre_in_solid(ComputeBoxCentre(cell_boxes, *air_side_box));
+}
+
 // Says whether the cell at `cell_index` touches the other kind of cell across a side, under one way of looking: a
 // liquid cell touches air or the grid edge, an air cell touches liquid and ignores the grid edge.
 //
@@ -154,13 +200,16 @@ Vec3 ComputeUnitFaceCentre(
 // low plane, or the box's high plane, along the axis and runs over the box's width on the two other axes. For a liquid
 // cell, no cell there is the grid edge and a cell with centre distance at or above 0 is air; a unit face that
 // `is_face_closed` says a solid closes is a wall, and does not count. For an air cell, a cell with centre distance
-// below 0 is liquid, and no cell there is skipped: a grid edge gives an air cell nothing to touch.
+// below 0 is liquid, and no cell there is skipped: a grid edge gives an air cell nothing to touch. For either kind, a
+// unit face that `is_face_closed` says a solid closes is a wall, and so is a side whose air-side cell (the cell across
+// a liquid cell, or the air cell itself) has its centre inside a solid (`is_centre_in_solid`); a wall does not count.
 bool ComputeIsOtherKindAcrossSide(
     const CellBoxes& cell_boxes,
     std::size_t cell_index,
     BoxSide side,
     SideLook look,
-    const ClosedFaceFunction& is_face_closed
+    const ClosedFaceFunction& is_face_closed,
+    const SolidCentreFunction& is_centre_in_solid
 ) {
   const grid::UnitBox& box = cell_boxes.boxes[cell_index];
   const bool is_cell_liquid = cell_boxes.center_distances[cell_index] < 0.0;
@@ -187,8 +236,14 @@ bool ComputeIsOtherKindAcrossSide(
       if (!is_other_kind) {
         continue;
       }
-      const bool is_wall = is_cell_liquid && is_face_closed
-          && is_face_closed(ComputeUnitFaceCentre(cell_boxes, box, side, first, second), static_cast<int>(axis));
+      const grid::UnitBox* air_side_box = FindAirSideBox(cell_boxes, box, is_cell_liquid, other);
+      const bool is_wall = ComputeIsWall(
+          cell_boxes,
+          {.box = &box, .side = side, .first = first, .second = second},
+          air_side_box,
+          is_face_closed,
+          is_centre_in_solid
+      );
       if (!is_wall) {
         return true;
       }
@@ -202,16 +257,30 @@ std::vector<grid::CellId> FindCellsBesideTheSurface(
     std::span<const grid::CellId> active_cells,
     const CornerFunction& distance_to_surface,
     SideLook look,
-    const ClosedFaceFunction& is_face_closed
+    const ClosedFaceFunction& is_face_closed,
+    const SolidCentreFunction& is_centre_in_solid
 ) {
   const CellBoxes cell_boxes = BuildCellBoxes(frame, active_cells, distance_to_surface);
   std::vector<grid::CellId> found;
   for (std::size_t cell = 0; cell < active_cells.size(); ++cell) {
     bool is_touching = false;
     for (std::size_t axis = 0; axis < 3 && !is_touching; ++axis) {
-      is_touching =
-          ComputeIsOtherKindAcrossSide(cell_boxes, cell, {.axis = axis, .is_high_side = false}, look, is_face_closed)
-          || ComputeIsOtherKindAcrossSide(cell_boxes, cell, {.axis = axis, .is_high_side = true}, look, is_face_closed);
+      is_touching = ComputeIsOtherKindAcrossSide(
+                        cell_boxes,
+                        cell,
+                        {.axis = axis, .is_high_side = false},
+                        look,
+                        is_face_closed,
+                        is_centre_in_solid
+                    )
+          || ComputeIsOtherKindAcrossSide(
+                        cell_boxes,
+                        cell,
+                        {.axis = axis, .is_high_side = true},
+                        look,
+                        is_face_closed,
+                        is_centre_in_solid
+          );
     }
     if (is_touching) {
       found.push_back(active_cells[cell]);
@@ -313,10 +382,18 @@ std::vector<grid::CellId> FindCurvatureCells(
     const grid::GridFrame& frame,
     std::span<const grid::CellId> active_cells,
     const CornerFunction& distance_to_surface,
-    const ClosedFaceFunction& is_face_closed
+    const ClosedFaceFunction& is_face_closed,
+    const SolidCentreFunction& is_centre_in_solid
 ) {
   if (rule == CurvatureCellRule::kLiquidBesideAir) {
-    return FindCellsBesideTheSurface(frame, active_cells, distance_to_surface, SideLook::kEveryUnit, is_face_closed);
+    return FindCellsBesideTheSurface(
+        frame,
+        active_cells,
+        distance_to_surface,
+        SideLook::kEveryUnit,
+        is_face_closed,
+        is_centre_in_solid
+    );
   }
   return FindCellsWithinTwoStepsOfTheSurface(frame, active_cells, distance_to_surface);
 }
@@ -325,18 +402,34 @@ std::vector<grid::CellId> FindCurvatureCellsSameSizeLevelOnly(
     const grid::GridFrame& frame,
     std::span<const grid::CellId> active_cells,
     const CornerFunction& distance_to_surface,
-    const ClosedFaceFunction& is_face_closed
+    const ClosedFaceFunction& is_face_closed,
+    const SolidCentreFunction& is_centre_in_solid
 ) {
-  return FindCellsBesideTheSurface(frame, active_cells, distance_to_surface, SideLook::kOwnWidthOnly, is_face_closed);
+  return FindCellsBesideTheSurface(
+      frame,
+      active_cells,
+      distance_to_surface,
+      SideLook::kOwnWidthOnly,
+      is_face_closed,
+      is_centre_in_solid
+  );
 }
 
 std::vector<grid::CellId> FindCurvatureCellsBySixCoordinateNeighbours(
     const grid::GridFrame& frame,
     std::span<const grid::CellId> active_cells,
     const CornerFunction& distance_to_surface,
-    const ClosedFaceFunction& is_face_closed
+    const ClosedFaceFunction& is_face_closed,
+    const SolidCentreFunction& is_centre_in_solid
 ) {
-  return FindCellsBesideTheSurface(frame, active_cells, distance_to_surface, SideLook::kLowCornerUnit, is_face_closed);
+  return FindCellsBesideTheSurface(
+      frame,
+      active_cells,
+      distance_to_surface,
+      SideLook::kLowCornerUnit,
+      is_face_closed,
+      is_centre_in_solid
+  );
 }
 
 std::optional<std::string> FindFirstCurvatureCellDifference(
@@ -345,10 +438,11 @@ std::optional<std::string> FindFirstCurvatureCellDifference(
     std::span<const grid::CellId> active_cells,
     const CornerFunction& distance_to_surface,
     std::span<const grid::CellId> actual_cells,
-    const ClosedFaceFunction& is_face_closed
+    const ClosedFaceFunction& is_face_closed,
+    const SolidCentreFunction& is_centre_in_solid
 ) {
   const std::vector<grid::CellId> expected =
-      FindCurvatureCells(rule, frame, active_cells, distance_to_surface, is_face_closed);
+      FindCurvatureCells(rule, frame, active_cells, distance_to_surface, is_face_closed, is_centre_in_solid);
   const std::vector<grid::CellId> actual = ToSortedCopy(actual_cells);
 
   // Walks both lists in ascending id and stops at the first cell that only one holds, or that `actual` repeats.
@@ -381,13 +475,23 @@ std::optional<std::string> FindFirstCurvatureCellDifference(
     return std::nullopt;
   }
   if (rule == CurvatureCellRule::kLiquidBesideAir) {
-    const std::vector<grid::CellId> same_size_level_only =
-        FindCurvatureCellsSameSizeLevelOnly(frame, active_cells, distance_to_surface, is_face_closed);
+    const std::vector<grid::CellId> same_size_level_only = FindCurvatureCellsSameSizeLevelOnly(
+        frame,
+        active_cells,
+        distance_to_surface,
+        is_face_closed,
+        is_centre_in_solid
+    );
     if (ComputeIsSameList(actual, same_size_level_only)) {
       *difference += "; the list is the one of the rule \"same size level only\"";
     }
-    const std::vector<grid::CellId> by_coordinate =
-        FindCurvatureCellsBySixCoordinateNeighbours(frame, active_cells, distance_to_surface, is_face_closed);
+    const std::vector<grid::CellId> by_coordinate = FindCurvatureCellsBySixCoordinateNeighbours(
+        frame,
+        active_cells,
+        distance_to_surface,
+        is_face_closed,
+        is_centre_in_solid
+    );
     if (ComputeIsSameList(actual, by_coordinate)) {
       *difference += "; the list is the one of the rule \"six neighbours by coordinate\"";
     }

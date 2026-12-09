@@ -28,7 +28,12 @@
 //   closed face      a unit of a side that a solid closes, as a function of the unit's centre and axis given by the
 //                    test (ClosedFaceFunction): a wall, not air, for a liquid cell, whether the unit lies on the grid
 //                    edge or between two cells. Without the function no face is closed.
-// Owns:    CurvatureCellRule, ClosedFaceFunction, FindCurvatureCells, FindCurvatureCellsSameSizeLevelOnly,
+//   centre in solid  the centre of a cell lies inside a solid, as a function of the cell's centre given by the test
+//                    (SolidCentreFunction). For the cell on the air side of a side (the cell across a liquid cell, or
+//                    the air cell itself) it makes the side a wall, as a closed face does, whether or not the face is
+//                    closed. Without the function no centre is.
+// Owns:    CurvatureCellRule, ClosedFaceFunction, SolidCentreFunction, FindCurvatureCells,
+// FindCurvatureCellsSameSizeLevelOnly,
 //          FindCurvatureCellsBySixCoordinateNeighbours, FindFirstCurvatureCellDifference
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, CellId, GridFrame, CornerFunction (corner_places_reference.h)
 // Implementation uses: ToUnitBox (grid/testing/grid_support.h), ToSizeLevel, ToCellCoord (grid/grid_ids.h)
@@ -61,9 +66,14 @@ enum class CurvatureCellRule : std::uint8_t {
 };
 
 // Says whether the unit face centred at `face_centre` (m, world), perpendicular to axis `axis` (0 x, 1 y, 2 z), is
-// closed by a solid. An empty function means no face is closed. Called for the unit faces across a side of a liquid
-// cell, for kLiquidBesideAir only.
+// closed by a solid. An empty function means no face is closed. Called for the unit faces across a side of a cell, for
+// kLiquidBesideAir only.
 using ClosedFaceFunction = std::function<bool(Vec3 face_centre, int axis)>;
+
+// Says whether the centre of a cell, `cell_centre` (m, world), lies inside a solid (the solid distance there is 0 or
+// less). An empty function means no cell centre is in a solid. Called for the cell on the air side of a side, for
+// kLiquidBesideAir only.
+using SolidCentreFunction = std::function<bool(Vec3 cell_centre)>;
 
 // Finds the curvature cells of `rule`, from the geometry of the boxes of `active_cells` alone.
 //
@@ -73,7 +83,9 @@ using ClosedFaceFunction = std::function<bool(Vec3 face_centre, int axis)>;
 //   the units of all boxes made here. For a cell with centre distance below 0 (liquid), no unit there is the grid edge,
 //   a cell with centre distance at or above 0 is air, and either gives the cell points. For a cell with centre distance
 //   at or above 0 (air), a cell with centre distance below 0 gives it points and the grid edge gives it none. A unit
-//   across a side of a liquid cell for which `is_face_closed` says true does not count, whatever lies across it. For
+//   across a side for which `is_face_closed` says true does not count, whatever lies across it, and neither does a
+//   side whose air-side cell (the cell across a liquid cell, the air cell itself) has its centre inside a solid
+//   (`is_centre_in_solid`). For
 //   kNearSurface, the same table gives, for each cell, the cells across any part of its sides; a cell is at step 1
 //   when one of them has the other sign, and the rule takes the cells at step 1 and those touching a cell at step 1.
 // Order: ascending CellId::value.
@@ -90,7 +102,8 @@ std::vector<grid::CellId> FindCurvatureCells(
     const grid::GridFrame& frame,
     std::span<const grid::CellId> active_cells,
     const CornerFunction& distance_to_surface,
-    const ClosedFaceFunction& is_face_closed = {}
+    const ClosedFaceFunction& is_face_closed = {},
+    const SolidCentreFunction& is_centre_in_solid = {}
 );
 
 // A wrong rule, for a test to show that the reference differs from it: kLiquidBesideAir that sees only the
@@ -101,7 +114,8 @@ std::vector<grid::CellId> FindCurvatureCellsSameSizeLevelOnly(
     const grid::GridFrame& frame,
     std::span<const grid::CellId> active_cells,
     const CornerFunction& distance_to_surface,
-    const ClosedFaceFunction& is_face_closed = {}
+    const ClosedFaceFunction& is_face_closed = {},
+    const SolidCentreFunction& is_centre_in_solid = {}
 );
 
 // A wrong rule: kLiquidBesideAir that looks at the six neighbours by coordinate, one cell across each side, the one
@@ -113,7 +127,8 @@ std::vector<grid::CellId> FindCurvatureCellsBySixCoordinateNeighbours(
     const grid::GridFrame& frame,
     std::span<const grid::CellId> active_cells,
     const CornerFunction& distance_to_surface,
-    const ClosedFaceFunction& is_face_closed = {}
+    const ClosedFaceFunction& is_face_closed = {},
+    const SolidCentreFunction& is_centre_in_solid = {}
 );
 
 // Finds the first cell, in ascending CellId::value, where `actual_cells` differs from the reference of `rule`; empty
@@ -134,7 +149,8 @@ std::optional<std::string> FindFirstCurvatureCellDifference(
     std::span<const grid::CellId> active_cells,
     const CornerFunction& distance_to_surface,
     std::span<const grid::CellId> actual_cells,
-    const ClosedFaceFunction& is_face_closed = {}
+    const ClosedFaceFunction& is_face_closed = {},
+    const SolidCentreFunction& is_centre_in_solid = {}
 );
 
 }  // namespace fluidity::pressure
