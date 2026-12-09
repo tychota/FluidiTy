@@ -18,9 +18,13 @@ its last lines).
   the smoothed distance of task-55a-design.md (row: interior 2.5 % at 8 w, 3.5 % at 16 w, mean over all liquid cells
   2 %), mirrored across closed walls (task-55b-design.md; open grid edges not mirrored, Ruling 85); air holes closed by
   the six-neighbour rule (55h); colima now 8 CPUs / 8 GB; the gate skips cuda for commits without code (55t).
-  At handover: Task 56 (7935703d) under Opus review; Task 55b fix 1 running (Rulings 87; BASE 7935703d). Next: Task 57
-  (mkbrief.sh 57). Open for the module end: P55h (wall-aware hole closing), P53-plan (design row 2.6435e-6), P51a-plan
-  (step plan Task 17 order: all, each material, FindLiquidSurface, FindMaterialBoundaries), P49a-plan, deferred minors.
+  At handover (2026-12-09, context past 250k): Tasks 0-56 and the inserted 48a-c, 49a, 51a, 55t, 55h, 55a, 55b
+  complete; HEAD da14333f (Task 57, DONE_WITH_CONCERNS, gate PASS; package task-57-package.diff written). No agent
+  running. Next: write task-57-review-brief.md with mkreview.sh 57 claude-opus-5-5 numerics (scope: recompute each
+  spring hand value; ApplyPressure has no blob form, so the row "0.5 m/s" is checked as 1 + push / inertia: does the
+  design want a blob form?; the given-blob norm keeps g r_j / D_j; the Rejects mutant) and dispatch it; pipeline Task 58
+  (mkbrief.sh 58, add design rows and "Coordinator decisions"). Rulings 30-89 in the ledger. Open for the module end:
+  P55b (dry sliver at depth is a free surface), P55h (wall-aware hole closing), P53-plan, P51a-plan, P49a-plan, minors.
   A macOS privacy prompt once made cmake hang under ~/Documents: if a gate hangs, ask the owner to clear it.
   Check the ledger's last lines and `git log` first.
   Each task: Sonnet implementer, review (Opus for numerics, device, definition, integration), fix rounds by fresh
@@ -28,7 +32,7 @@ its last lines).
   (only one implementer or fixer at once); reviewers read the code with `git show <commit>:<path>`. Briefs:
   scratchpad mkbrief.sh/mkreview.sh pattern (header of task-05-brief.md, plan text verbatim, design copied,
   "Consumes, checked", "Coordinator decisions", the common Notes tail); GPU briefs copy task-36-brief.md lines 50-149.
-  Rulings 30-87 in the ledger (52 rz = dot(error, z) one piece; 53 no per-rung ending-blob list; 54 the check
+  Rulings 30-89 in the ledger (52 rz = dot(error, z) one piece; 53 no per-rung ending-blob list; 54 the check
   computes the free-solid term; 55 test seam OnIterationDone; 56-58 GPU solve record, no reads between progress reads,
   free-solid arrays in buffers with max_free_solid_pushes; 59 crossing curvature). Earlier: (47 ComputeFlowImbalance over every face piece; 48 surface-tension-or-jump count in
   EquationArrays; 49 GPU blob means borrow no solve vector; 50/51 ladder rung storage max(2 x max_cells, bound),
