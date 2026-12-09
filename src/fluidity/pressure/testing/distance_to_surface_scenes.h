@@ -24,7 +24,8 @@
 //   scene  the grid, the particles and the buffers of one case on one processor
 // Owns:    DistanceGridKind, DistanceCase, BuildDistanceCases, BuildDropDistanceCases, DistanceScene,
 //          BuildDistanceScene, BuildDistanceInputs, DistanceFieldsOnCpu, ReadDistanceFields, ReplayCall,
-//          BuildReplayCall, BuildMomentsByScan, ComputeSmoothedDistanceByScan
+//          BuildReplayCall, BuildMomentsByScan, ComputeSmoothedDistanceByScan, ReferenceAxisWalls, ReferenceWallBox,
+//          FindWallBoxByScan, ComputeMirroredSmoothedDistanceByScan
 // Uses:    CPU-only guard (base/cpu_only.h), RunOn, TestGrid, CellEighthParticles, PressureBuffersHeld
 //          (pressure/testing/pressure_scenes.h), SurfaceDistanceInputs, SurfaceDistances (pressure/liquid_surface.h),
 //          DistanceToSurfaceCall (pressure/distance_to_surface_steps.h), DistancesAtCurvaturePoints
@@ -41,6 +42,7 @@
 // The guard comes first, so GPU code that includes this file stops at the guard before any library header.
 #include "fluidity/base/cpu_only.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -211,6 +213,43 @@ double ComputeSmoothedDistanceByScan(
     const grid::GridTables& tables,
     Vec3 point,
     double smoothing_radius
+);
+
+// The walls of a record on one axis, by the definition: the nearest wall plane below the record's cell centre and the
+// nearest above it, each present when it lies within 4.5 widths of the record's cell.
+struct ReferenceAxisWalls {
+  bool has_low = false;
+  bool has_high = false;
+  double low = 0;  // m, world. Meaningful when has_low.
+  double high = 0;  // m, world. Meaningful when has_high.
+};
+
+// The walls of a record on the three axes.
+struct ReferenceWallBox {
+  std::array<ReferenceAxisWalls, 3> axes;
+};
+
+// The wall box of the record of a cell centred at `record_centre` (m, world) with width `record_width` (m), from the
+// wall planes the test knows: `wall_planes` holds, for each axis, the coordinates (m, world, any order) of every plane
+// of a solid wall that spans the grid on the other two axes. On each axis the nearest plane below the centre and the
+// nearest above it are taken when they are within 4.5 record widths (and 1e-9 m) of the centre, and a wall beyond them
+// is never seen. It is the rule of the design, written from the planes, not from the solid distance.
+ReferenceWallBox
+FindWallBoxByScan(const std::array<std::vector<double>, 3>& wall_planes, Vec3 record_centre, double record_width);
+
+// The smoothed particle distance at `point` (m, world) with the liquid mirrored across the walls of `box`, by brute
+// force: the point is folded into the box by reflecting it across a wall it lies beyond until it is inside (a loop, not
+// a formula); every active cell place of the tables in ascending place whose liquid centroid (from `moments`) lies in
+// the box adds its volume times the weight at each of the centroid's images across the walls, the images listed by
+// loops over the periods of the reflections of each axis (both walls: m + 2 k L and 2 low - m + 2 k L for every integer
+// k that matters; one wall: m and 2 P - m; none: m). A cell whose centroid lies outside the box is skipped. The radius
+// is `smoothing_radius` (m). With no wall it is ComputeSmoothedDistanceByScan.
+double ComputeMirroredSmoothedDistanceByScan(
+    std::span<const CellLiquidMoments> moments,
+    const grid::GridTables& tables,
+    Vec3 point,
+    double smoothing_radius,
+    const ReferenceWallBox& box
 );
 
 }  // namespace fluidity::pressure

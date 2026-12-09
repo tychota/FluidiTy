@@ -4370,8 +4370,10 @@ holds no liquid beyond it, and the weighted centre of what is left lies on the w
 oil over water in a box read its height from 0.06 to 0.46 of a cell in the columns from the corner to the middle, and
 the curvature at the wall column was $0.73 \/ h$, $1.08 \/ h$ in the corner. The smoothing therefore mirrors the
 liquid across the closed walls. For each curvature record, the code searches from the record's cell along each of the
-three axes, up to 4.5 widths each way, for a *wall*: a face piece that a solid closes whole (open area 0 by the rule
-of @sec-liquid-surface, on the grid edge or inside the grid), or the zero of the solid distance between two probes,
+three axes, up to 4.5 widths of the record's cell each way (measured along the axis, so that across a size step as many
+faces are crossed as lie within that distance), for a *wall*: a face piece that a solid closes whole (open area 0 by
+the rule of @sec-liquid-surface, on the grid edge or inside the grid), or the zero of the solid distance between two
+probes,
 which are the cell's centre and the faces of the cells the line crosses (linear, so exact for a plane off the grid
 planes). An open grid edge, the sky or the frontier of a sparse grid, is not a wall: a drop with an open edge two
 widths away would see a phantom drop four widths away, and the interior pressure error of a drop of 8 widths would go
@@ -4385,15 +4387,20 @@ width $L$ apart) that lies within $s$ of the folded point. For a point $bold(x)$
 >= |bold(x) - bold(m)|$ for every image $g$, so an image within $s$ comes from a cell within $s$: the walk reads no
 new cell, and its pruning of blocks stays exact. A record with no plane takes the same sums in the same order as
 before, bit for bit. A flat surface of lattice liquid then stays flat to the wall, to round-off: every column of the
-box reads the same top share, 0.456628 (spread $1.4 dot 10^(-14)$) on one size level and 0.454890 on two, the
-curvature at the wall, one in, two in and in the corner is below $4 dot 10^(-14) \/ h$, and the box at rest keeps the
-hydrostatic pressure to $7 dot 10^(-12)$ Pa and the velocity to $10^(-15)$ m\/s, where it was off by 170 Pa and 2.8
-cm\/s. The mirror is exact for a free surface perpendicular to a wall that is an axis plane; it imposes a contact
-angle of 90 degrees, and a tilted surface that meets a wall reads a curvature of $-0.05 \/ h$ at slope 0.1 and $-0.13
-\/ h$ at slope 0.25 in the wall column; a slanted or curved solid is read as the planes where the axes cross it; a
-layer shallower than two widths reads $+0.18 h$ at one width (docs/known-open-physics.md). A liquid cell at a closed
-grid edge is no surface cell, neither in the choice of the curvature cells nor in @proc-find-liquid-surface: it
-touches a wall, not air, and the mirror gives it a full ball whose direction is round-off.
+box reads the same top share, 0.456628 on one size level and 0.454890 on two (the tests assert the columns equal to
+$10^(-12)$ and the values to $10^(-6)$; the model of the method gives a spread of $1.4 dot 10^(-14)$), the curvature at
+the wall, one in, two in and in the corner is below $10^(-9) \/ h$ in the tests ($4 dot 10^(-14) \/ h$ in the model),
+and the box at rest keeps the hydrostatic pressure to 0.06 Pa and the velocity to $10^(-6)$ m\/s in the tests (model:
+$7 dot 10^(-12)$ Pa and $10^(-15)$ m\/s), where it was off by 170 Pa and 2.8 cm\/s. The mirror is exact for a free
+surface perpendicular to a wall that is an axis plane; it imposes a contact angle of 90 degrees, and a tilted surface
+that meets a wall reads a curvature in the wall column, measured in C++ for the surface cell under the surface: $-0.04
+\/ h$ at slope 0.1 and $-0.13 \/ h$ at slope 0.25 (the model: $-0.05$ and $-0.13$), $-0.01$ and $-0.09$ one column
+in, below $0.05 \/ h$ from the second column; a slanted or curved solid is read as the planes where the axes cross
+it; a layer shallower than two widths reads $+0.18 h$ at one width (docs/known-open-physics.md). A liquid cell whose
+face piece is closed by a solid, on the grid edge or inside the grid, has a wall across that side, not air, so a dry
+cell beyond a sheet inside the grid is not air for it either: it is no surface cell, neither in the choice of the
+curvature cells nor in @proc-find-liquid-surface, through one function for both. The mirror gives a deep wall cell a
+full ball whose direction is round-off, so such a cell gets no curvature.
 
 *Two liquids that do not mix.* For each liquid material that touches another, the same distance is computed from that
 material's particles only, in a field of its own. Between two materials $a < b$ the distance to their boundary is

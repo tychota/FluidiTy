@@ -218,8 +218,8 @@ inline constexpr int kMaxMirrorPeriods = 16;
 //   no plane: the coordinate itself, once;
 //   one plane P: the coordinate, then 2 P - coordinate;
 //   both planes, width L = high - low: for each integer k from -n to n, ascending, the coordinate + 2 k L, then
-//   2 low - coordinate + 2 k L; n = ceil((L + radius) / (2 L)) + 1, at most kMaxMirrorPeriods. That reaches every image
-//   within `smoothing_radius` (m) of a point inside the box.
+//   2 low - coordinate + 2 k L; n = floor((L + radius) / (2 L)) + 2, at most kMaxMirrorPeriods. That reaches every
+//   image within `smoothing_radius` (m) of a point inside the box.
 // The caller keeps only the images within the radius of the point. Requires: finite arguments; low < high with both.
 template <typename ApplyImage>
 FLUIDITY_CPU_AND_GPU inline void ApplyAxisMirrorImages(

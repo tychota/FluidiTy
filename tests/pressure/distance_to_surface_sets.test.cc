@@ -17,6 +17,7 @@
 #include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
+#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/cell_block_range.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
@@ -48,6 +49,7 @@ namespace fluidity::pressure {
 namespace {
 
 constexpr std::size_t kGridCount = 10;  // The first 10 of the 200 random grids of 4 size levels in [0, 3)^3 m.
+constexpr std::size_t kClosedBoxGridCount = 4;  // The first 4 of them, for each lid height of the closed box.
 constexpr std::uint32_t kMaxLatticeGridBlocks = 50;  // The lattice check scans every particle at every place.
 constexpr std::size_t kLatticeGridCount = 3;  // Grids of at most that many blocks the lattice check runs on.
 constexpr double kPlaneZLimit = 1.0;  // m: the cells with centre below it hold 8 particles each.
@@ -114,6 +116,53 @@ double ComputeCapAt(const grid::GridTables& tables, Vec3 point) {
   return 2.0 * smallest_width;
 }
 
+// The solid of a scene of the random grids, which fill the box [0, 3)^3 m.
+enum class WallKind : std::uint8_t {
+  kNone,  // No solid: every face is open.
+  // The sheets of an open-top box on the four sides and the floor, as the box scenes have them, and a sheet across the
+  // box at z = `lid_height` m: a face piece on one of them has no open area, on the grid edge or inside the grid.
+  kBoxWithALid,
+};
+
+constexpr double kBoxSideLength = 3.0;  // m: the random grids fill the box [0, 3)^3 m.
+
+// The distance (m) to the sheets of the box with a lid at the height `context` points at (a `const double*`, m).
+double ComputeDistanceToBoxWithALid(Vec3 position, const void* context) {
+  const contact::DomainBox box = {
+      .low_corner = {.x = 0.0, .y = 0.0, .z = 0.0},
+      .high_corner = {.x = kBoxSideLength, .y = kBoxSideLength, .z = kBoxSideLength},
+  };
+  const double to_lid = std::abs(position.z - *static_cast<const double*>(context));
+  return std::min(DistanceToOpenTopBox(position, &box), to_lid);
+}
+
+// What a test knows about the walls of a scene, from the sheets' places and not from the solid distance: the planes of
+// the walls on each axis (m, world) and whether the unit face centred at a point is on one (a solid closes it).
+struct KnownWalls {
+  bool has_walls = false;
+  std::array<std::vector<double>, 3> planes;
+  ClosedFaceFunction is_face_closed;
+};
+
+KnownWalls BuildKnownWalls(WallKind kind, double lid_height) {
+  if (kind == WallKind::kNone) {
+    return {};
+  }
+  return {
+      .has_walls = true,
+      .planes = {{{0.0, kBoxSideLength}, {0.0, kBoxSideLength}, {0.0, lid_height}}},
+      .is_face_closed = [lid_height](Vec3 face_centre, int axis) {
+        if (axis == 0) {
+          return face_centre.x == 0.0 || face_centre.x == kBoxSideLength;
+        }
+        if (axis == 1) {
+          return face_centre.y == 0.0 || face_centre.y == kBoxSideLength;
+        }
+        return face_centre.z == 0.0 || face_centre.z == lid_height;
+      },
+  };
+}
+
 // One grid with its particles and buffers.
 struct GridScene {
   const grid::StaggeredGrid* whole = nullptr;
@@ -121,21 +170,26 @@ struct GridScene {
   std::vector<grid::CellId> cells;
   CellEighthParticles eighths;
   PressureBuffersHeld held;
-  SolidArrays solid;  // No solid: every face is open.
+  SolidArrays solid;  // The solid of the scene's WallKind.
+  double lid_height = 0;  // m, the height of the lid when the scene has one.
 };
 
 // Builds random grid `grid_index` with 8 particles of material 0 in each cell whose centre is below `z_limit`; null
 // when a build fails.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 // clang-tidy: a grid number and a height in m; the names say which is which and the types convert only by value.
-std::unique_ptr<GridScene> BuildGridScene(std::size_t grid_index, double z_limit) {
+std::unique_ptr<GridScene>
+BuildGridScene(std::size_t grid_index, double z_limit, WallKind wall_kind = WallKind::kNone, double lid_height = 0.0) {
   // NOLINTEND(bugprone-easily-swappable-parameters)
   const grid::RandomGridsWithCheckers& random_grids = grid::FindRandomGridsWithCheckers();
   const grid::StaggeredGrid& whole = random_grids.grids.at(grid_index).grid;
   const std::vector<particles::MaterialParticlesSettings> materials = BuildTwoLiquids();
   auto eighths = BuildCellEighthParticles(RunOn::kCpu, whole, z_limit, materials);
   auto held = BuildHeldPressureBuffers(BuildSizesForBlocks(whole.counts().cell_blocks), RunOn::kCpu);
-  auto solid = BuildSolidFromFunction(whole, ComputeDistanceToAbsentSolid, nullptr, nullptr);
+  // The solid's function reads the lid height while the solid is built.
+  auto solid = wall_kind == WallKind::kBoxWithALid
+      ? BuildSolidFromFunction(whole, ComputeDistanceToBoxWithALid, nullptr, &lid_height)
+      : BuildSolidFromFunction(whole, ComputeDistanceToAbsentSolid, nullptr, nullptr);
   EXPECT_TRUE(eighths.has_value() && held.has_value() && solid.has_value()) << "grid " << grid_index;
   if (!eighths.has_value() || !held.has_value() || !solid.has_value()) {
     return nullptr;
@@ -147,6 +201,7 @@ std::unique_ptr<GridScene> BuildGridScene(std::size_t grid_index, double z_limit
       .eighths = std::move(*eighths),
       .held = std::move(*held),
       .solid = std::move(*solid),
+      .lid_height = lid_height,
   });
 }
 
@@ -219,6 +274,10 @@ struct Counts {
   // Curvature records whose cell lies across a size step from a cell of another size level: the smoothed distance
   // reads coarse and fine cells together there.
   std::size_t record_across_size_step_count = 0;
+  // Curvature records whose reference box has a wall, and those with both walls on one axis (a box narrower than the
+  // images repeat in): the mirrored smoothing of the closed scenes.
+  std::size_t record_with_wall_count = 0;
+  std::size_t record_with_two_walls_on_an_axis_count = 0;
 };
 
 // Says whether the cell of `record` has a face piece whose other cell is of another size level.
@@ -248,6 +307,7 @@ void CheckCentresAndRecordsAgainstScan(
     const particles::ParticleFields& fields,
     const SurfaceDistances& distances,
     const Buffer<CellLiquidMoments>& cell_liquid_moments,
+    const KnownWalls& walls,
     std::size_t grid_index,
     Counts& counts
 ) {
@@ -278,13 +338,24 @@ void CheckCentresAndRecordsAgainstScan(
         grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
     const double smoothing_radius = kSmoothingRadiusInWidths * cell_width;
     const Vec3 centre = grid::ComputeCellCenter(tables, cell);
-    ASSERT_NEAR(
-        record.centre_distance,
-        ComputeSmoothedDistanceByScan(moments, tables, centre, smoothing_radius),
-        kSmoothedDistanceTolerance
-    ) << "grid "
-      << grid_index << " cell place " << cell.value << " centre";
+    // The liquid is mirrored across the walls of the record's box, by brute force (no walls: the plain scan).
+    const ReferenceWallBox box = FindWallBoxByScan(walls.planes, centre, cell_width);
+    const auto smoothed_by_scan = [&](Vec3 value_position) {
+      return walls.has_walls
+          ? ComputeMirroredSmoothedDistanceByScan(moments, tables, value_position, smoothing_radius, box)
+          : ComputeSmoothedDistanceByScan(moments, tables, value_position, smoothing_radius);
+    };
+    ASSERT_NEAR(record.centre_distance, smoothed_by_scan(centre), kSmoothedDistanceTolerance)
+        << "grid " << grid_index << " cell place " << cell.value << " centre";
     counts.record_across_size_step_count += ComputeIsAcrossSizeStep(tables, record) ? 1U : 0U;
+    const bool has_wall = std::ranges::any_of(box.axes, [](const ReferenceAxisWalls& axis_walls) {
+      return axis_walls.has_low || axis_walls.has_high;
+    });
+    const bool has_two_walls = std::ranges::any_of(box.axes, [](const ReferenceAxisWalls& axis_walls) {
+      return axis_walls.has_low && axis_walls.has_high;
+    });
+    counts.record_with_wall_count += has_wall ? 1U : 0U;
+    counts.record_with_two_walls_on_an_axis_count += has_two_walls ? 1U : 0U;
     for (int point = 0; point < kCurvaturePointCount; ++point) {
       const grid::CellCoord offset = ToCurvaturePointOffset(point);
       const Vec3 position = {
@@ -292,12 +363,8 @@ void CheckCentresAndRecordsAgainstScan(
           .y = centre.y + (static_cast<double>(offset.y) * cell_width),
           .z = centre.z + (static_cast<double>(offset.z) * cell_width),
       };
-      ASSERT_NEAR(
-          record.distance[point],
-          ComputeSmoothedDistanceByScan(moments, tables, position, smoothing_radius),
-          kSmoothedDistanceTolerance
-      ) << "grid "
-        << grid_index << " cell place " << cell.value << " point " << point;
+      ASSERT_NEAR(record.distance[point], smoothed_by_scan(position), kSmoothedDistanceTolerance)
+          << "grid " << grid_index << " cell place " << cell.value << " point " << point;
     }
   }
 }
@@ -305,7 +372,7 @@ void CheckCentresAndRecordsAgainstScan(
 
 // Checks the liquid-beside-air cells of the all-liquids field against Task 20's reference and the cells within two
 // steps of the surface of the field of material 0 alone.
-void CheckCurvatureCells(GridScene& scene, std::size_t grid_index, Counts& counts) {
+void CheckCurvatureCells(GridScene& scene, const KnownWalls& walls, std::size_t grid_index, Counts& counts) {
   const grid::GridTables tables = scene.whole->tables(RunOn::kCpu);
   const particles::ParticleFields fields = ReadMaterialZero(scene);
   const CornerFunction scan = [&fields, &tables](Vec3 position) {
@@ -319,17 +386,24 @@ void CheckCurvatureCells(GridScene& scene, std::size_t grid_index, Counts& count
       fields,
       *all_liquids,
       ToPressureArrays(*scene.held.buffers).cell_liquid_moments,
+      walls,
       grid_index,
       counts
   );
   const std::vector<grid::CellId> actual = ToCellIds(tables, all_liquids->around_surface_cells);
-  const auto beside_air =
-      FindFirstCurvatureCellDifference(CurvatureCellRule::kLiquidBesideAir, scene.frame, scene.cells, scan, actual);
+  const auto beside_air = FindFirstCurvatureCellDifference(
+      CurvatureCellRule::kLiquidBesideAir,
+      scene.frame,
+      scene.cells,
+      scan,
+      actual,
+      walls.is_face_closed
+  );
   EXPECT_FALSE(beside_air.has_value()) << "grid " << grid_index << ": " << beside_air.value_or("");
   const std::vector<grid::CellId> reference =
-      FindCurvatureCells(CurvatureCellRule::kLiquidBesideAir, scene.frame, scene.cells, scan);
+      FindCurvatureCells(CurvatureCellRule::kLiquidBesideAir, scene.frame, scene.cells, scan, walls.is_face_closed);
   const std::vector<grid::CellId> same_size_level_only =
-      FindCurvatureCellsSameSizeLevelOnly(scene.frame, scene.cells, scan);
+      FindCurvatureCellsSameSizeLevelOnly(scene.frame, scene.cells, scan, walls.is_face_closed);
   counts.curvature_cell_count += reference.size();
   if (same_size_level_only.size() < reference.size()) {
     ++counts.grid_with_air_across_size_step_count;
@@ -345,6 +419,7 @@ void CheckCurvatureCells(GridScene& scene, std::size_t grid_index, Counts& count
       fields,
       *material_zero,
       ToPressureArrays(*scene.held.buffers).one_material_cell_liquid_moments[0],
+      walls,
       grid_index,
       counts
   );
@@ -423,22 +498,52 @@ void CheckCorners(GridScene& scene, std::size_t grid_index) {
   EXPECT_FALSE(difference.has_value()) << "grid " << grid_index << ": " << difference.value_or("");
 }
 
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and these tests run the checks over many grids.
 TEST(DistanceToSurfaceOnRandomGrids, CurvatureCellsFollowTask20AndRangesFollowTheWholeGrid) {
   // 10 random grids of 4 size levels, 8 particles in each cell below z = 1 m, radius 0.5 widths: the liquid-beside-air
   // cells of the call equal the reference's, the near-surface cells of material 0 alone equal the reference's, and a
   // call over a third of the blocks agrees with the call over all of them on those blocks, to the bit.
   Counts counts;
+  const KnownWalls no_walls = BuildKnownWalls(WallKind::kNone, 0.0);
   for (std::size_t grid_index = 0; grid_index < kGridCount; ++grid_index) {
     const std::unique_ptr<GridScene> scene = BuildGridScene(grid_index, kPlaneZLimit);
     ASSERT_NE(scene, nullptr);
-    CheckCurvatureCells(*scene, grid_index, counts);
+    CheckCurvatureCells(*scene, no_walls, grid_index, counts);
     CheckRangeAgainstWholeGrid(*scene, grid_index);
   }
   EXPECT_GT(counts.curvature_cell_count, 0U);
   EXPECT_GT(counts.near_surface_cell_count, 0U);
   EXPECT_GT(counts.grid_with_air_across_size_step_count, 0);
   EXPECT_GT(counts.record_across_size_step_count, 0U);
+  EXPECT_EQ(counts.record_with_wall_count, 0U);
 }
+
+TEST(DistanceToSurfaceOnRandomGrids, ClosedBoxWithALid_CellsAndMirroredRecordsFollowTheReferences) {
+  // The same grids and liquid (8 particles in each cell below z = 1 m) in the open-top box of sheets on the four sides
+  // and the floor, with a sheet across it at the height of the top of the liquid (1 m: a face piece closed by a solid
+  // inside the grid, with air across it) or one 1 m above it (2 m: a box 2 m high, so the liquid is mirrored across
+  // the floor and the lid, and both walls of z are seen). Against references that know the planes of the sheets and
+  // not the solid distance: the liquid-beside-air cells follow the rule that a closed face is a wall, not air, and
+  // every record equals the smoothing of the liquid mirrored by brute force (padded reflected copies, the point folded
+  // by reflection) to kSmoothedDistanceTolerance. Counted: records with a wall, and with both walls of one axis, so the
+  // comparison bites across size steps.
+  Counts counts;
+  for (const double lid_height : {1.0, 2.0}) {
+    const KnownWalls walls = BuildKnownWalls(WallKind::kBoxWithALid, lid_height);
+    for (std::size_t grid_index = 0; grid_index < kClosedBoxGridCount; ++grid_index) {
+      const std::unique_ptr<GridScene> scene =
+          BuildGridScene(grid_index, kPlaneZLimit, WallKind::kBoxWithALid, lid_height);
+      ASSERT_NE(scene, nullptr);
+      CheckCurvatureCells(*scene, walls, grid_index, counts);
+    }
+  }
+  EXPECT_GT(counts.curvature_cell_count, 0U);
+  EXPECT_GT(counts.record_with_wall_count, 0U);
+  EXPECT_GT(counts.record_with_two_walls_on_an_axis_count, 0U);
+  EXPECT_GT(counts.record_across_size_step_count, 0U);
+}
+// NOLINTEND(readability-function-cognitive-complexity)
 
 // Material 0 of `scene` as a list of particles, taken in the order of `order` (an index list over the particles).
 std::vector<particles::TestParticle>

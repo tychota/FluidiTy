@@ -25,7 +25,10 @@
 //   curvature cell   a cell that gets the distances at its curvature points (DistancesAtCurvaturePoints)
 //   centre distance  the distance to the surface at a cell's centre, m, negative in the liquid
 //   grid edge        a side of a cell's box that no other cell's box meets
-// Owns:    CurvatureCellRule, FindCurvatureCells, FindCurvatureCellsSameSizeLevelOnly,
+//   closed face      a unit of a side that a solid closes, as a function of the unit's centre and axis given by the
+//                    test (ClosedFaceFunction): a wall, not air, for a liquid cell, whether the unit lies on the grid
+//                    edge or between two cells. Without the function no face is closed.
+// Owns:    CurvatureCellRule, ClosedFaceFunction, FindCurvatureCells, FindCurvatureCellsSameSizeLevelOnly,
 //          FindCurvatureCellsBySixCoordinateNeighbours, FindFirstCurvatureCellDifference
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, CellId, GridFrame, CornerFunction (corner_places_reference.h)
 // Implementation uses: ToUnitBox (grid/testing/grid_support.h), ToSizeLevel, ToCellCoord (grid/grid_ids.h)
@@ -38,11 +41,13 @@
 #include "fluidity/base/cpu_only.h"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
+#include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/pressure/testing/corner_places_reference.h"
@@ -55,6 +60,11 @@ enum class CurvatureCellRule : std::uint8_t {
   kNearSurface,  // Cells within two touching steps of a cell of the other sign (one material with tension).
 };
 
+// Says whether the unit face centred at `face_centre` (m, world), perpendicular to axis `axis` (0 x, 1 y, 2 z), is
+// closed by a solid. An empty function means no face is closed. Called for the unit faces across a side of a liquid
+// cell, for kLiquidBesideAir only.
+using ClosedFaceFunction = std::function<bool(Vec3 face_centre, int axis)>;
+
 // Finds the curvature cells of `rule`, from the geometry of the boxes of `active_cells` alone.
 //
 // Method: each cell's box in whole units and its centre distance, which is `distance_to_surface` at the centre
@@ -62,7 +72,8 @@ enum class CurvatureCellRule : std::uint8_t {
 //   cell and each of its 6 sides, every unit just across the side (width x width of them) is looked up in a table of
 //   the units of all boxes made here. For a cell with centre distance below 0 (liquid), no unit there is the grid edge,
 //   a cell with centre distance at or above 0 is air, and either gives the cell points. For a cell with centre distance
-//   at or above 0 (air), a cell with centre distance below 0 gives it points and the grid edge gives it none. For
+//   at or above 0 (air), a cell with centre distance below 0 gives it points and the grid edge gives it none. A unit
+//   across a side of a liquid cell for which `is_face_closed` says true does not count, whatever lies across it. For
 //   kNearSurface, the same table gives, for each cell, the cells across any part of its sides; a cell is at step 1
 //   when one of them has the other sign, and the rule takes the cells at step 1 and those touching a cell at step 1.
 // Order: ascending CellId::value.
@@ -78,7 +89,8 @@ std::vector<grid::CellId> FindCurvatureCells(
     CurvatureCellRule rule,
     const grid::GridFrame& frame,
     std::span<const grid::CellId> active_cells,
-    const CornerFunction& distance_to_surface
+    const CornerFunction& distance_to_surface,
+    const ClosedFaceFunction& is_face_closed = {}
 );
 
 // A wrong rule, for a test to show that the reference differs from it: kLiquidBesideAir that sees only the
@@ -88,7 +100,8 @@ std::vector<grid::CellId> FindCurvatureCells(
 std::vector<grid::CellId> FindCurvatureCellsSameSizeLevelOnly(
     const grid::GridFrame& frame,
     std::span<const grid::CellId> active_cells,
-    const CornerFunction& distance_to_surface
+    const CornerFunction& distance_to_surface,
+    const ClosedFaceFunction& is_face_closed = {}
 );
 
 // A wrong rule: kLiquidBesideAir that looks at the six neighbours by coordinate, one cell across each side, the one
@@ -99,7 +112,8 @@ std::vector<grid::CellId> FindCurvatureCellsSameSizeLevelOnly(
 std::vector<grid::CellId> FindCurvatureCellsBySixCoordinateNeighbours(
     const grid::GridFrame& frame,
     std::span<const grid::CellId> active_cells,
-    const CornerFunction& distance_to_surface
+    const CornerFunction& distance_to_surface,
+    const ClosedFaceFunction& is_face_closed = {}
 );
 
 // Finds the first cell, in ascending CellId::value, where `actual_cells` differs from the reference of `rule`; empty
@@ -119,7 +133,8 @@ std::optional<std::string> FindFirstCurvatureCellDifference(
     const grid::GridFrame& frame,
     std::span<const grid::CellId> active_cells,
     const CornerFunction& distance_to_surface,
-    std::span<const grid::CellId> actual_cells
+    std::span<const grid::CellId> actual_cells,
+    const ClosedFaceFunction& is_face_closed = {}
 );
 
 }  // namespace fluidity::pressure

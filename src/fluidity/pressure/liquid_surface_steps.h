@@ -524,13 +524,17 @@ ComputeFacePieceCentreAt(const LiquidSurfaceCall& call, std::uint32_t face_place
 }
 
 // Says whether the cell at `cell_place` is a surface cell: kLiquid in call.cells, with a side that touches air (a cell
-// across it whose centre distance is 0 or more) or an open grid edge, across any part of the side. A closed grid edge,
-// a face piece whose open area is 0, is a wall and does not count. A cell beside a size
-// step has up to four face pieces on a side, so every cell across it is seen. This is the rule of
-// CurvatureRule::kLiquidBesideAir (pressure/distance_to_surface_steps.h), which chose the cells that have curvature
-// points, with liquid meaning kLiquid in call.cells rather than a centre distance below 0 alone.
+// across it whose centre distance is 0 or more) or an open grid edge, across any part of the side. A face piece that a
+// solid closes (open area 0, on the grid edge or between two cells) is a wall: the dry cell across it, or the edge, is
+// not air for the liquid cell, and the side does not count. A cell beside a size step has up to four face pieces on a
+// side, so every cell across it is seen. This is the rule of CurvatureRule::kLiquidBesideAir
+// (pressure/distance_to_surface_steps.h, ComputeTouchesOtherKind), which chose the cells that have curvature points,
+// with liquid meaning kLiquid in call.cells rather than a centre distance below 0 alone. Both ask
+// ComputeIsClosedFacePiece of the same face piece with the same corner solid distances, so they agree to the bit.
 // Requires: pass 1 has written call.cells for the cell place; call.centre_distance_to_surface holds the cells across
 // each face piece of the cell.
+// A solid distance that is not finite reads as an open face piece here; pass 1 reads the same corners and has failed
+// with kNotFinite before this runs, so the case does not arise, and ComputeTouchesOtherKind reports it.
 FLUIDITY_CPU_AND_GPU inline bool
 ComputeIsSurfaceCell(const LiquidSurfaceCall& call, std::uint32_t cell_place) noexcept {
   if (call.cells[cell_place].content != CellContent::kLiquid) {
@@ -543,15 +547,14 @@ ComputeIsSurfaceCell(const LiquidSurfaceCall& call, std::uint32_t cell_place) no
     const grid::CellPlaceIndex low_cell = grid::FindCellLow(call.tables, face);
     const grid::CellPlaceIndex high_cell = grid::FindCellHigh(call.tables, face);
     const grid::CellPlaceIndex other_cell = low_cell.value == cell_place ? high_cell : low_cell;
-    if (other_cell.value == grid::kNoIndex) {
-      // An open grid edge is air; a closed one is a wall, as a solid face is (ComputeTouchesOtherKind's rule).
-      const ClosedFacePieceResult edge = ComputeIsClosedFacePiece(call.tables, face, call.corner_distance_to_solid);
-      if (!edge.is_closed) {
-        return true;
-      }
+    const bool is_air_across =
+        other_cell.value == grid::kNoIndex || call.centre_distance_to_surface[other_cell.value] >= 0.0;
+    if (!is_air_across) {
       continue;
     }
-    if (call.centre_distance_to_surface[other_cell.value] >= 0.0) {
+    // The edge or an air cell across the face piece: a wall when a solid closes the face piece, else air.
+    const ClosedFacePieceResult closed = ComputeIsClosedFacePiece(call.tables, face, call.corner_distance_to_solid);
+    if (!closed.is_closed) {
       return true;
     }
   }

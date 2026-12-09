@@ -672,6 +672,54 @@ TEST(ComputeDistanceToSurface, BuffersBuiltForFewerBlocks_IsWrongGridVersion) {
   EXPECT_EQ(distances.error().magnitude, 8.0);
 }
 
+// With a surface tension the call reads the solid distance, so CheckSolids rejects an input that cannot be read: a
+// missing one (kBadInput, magnitude the surface tension), one of another grid (kWrongGridVersion, magnitude the grid's
+// block count) and one on another processor (kRunOnCallFailed). Without a surface tension the solids are not read, so
+// the same inputs pass. The third failure cannot be built here: it needs a corner array on the GPU beside a grid on the
+// CPU, and a CPU build has no GPU array (nor does a build without a usable GPU: the scene of a GPU fails to build with
+// kRunOnCallFailed, see liquid_surface.distance.no_gpu.test.cc); its code is the comparison of two run_on values, and
+// the one-processor check it reuses is tested with the processors named (CheckCallIsOnOneProcessor).
+TEST(ComputeDistanceToSurface, SurfaceTensionWithoutSolidDistance_IsBadInput) {
+  const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 1);
+  ASSERT_NE(scene, nullptr);
+  const std::array<std::uint8_t, 1> mask = {1};
+  SurfaceDistanceInputs inputs = BuildInputs(*scene, mask, 0.5);
+  inputs.surface_tension_max = kWaterSurfaceTension;
+  inputs.solids = {};
+
+  const auto without_solid = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+
+  ASSERT_FALSE(without_solid.has_value());
+  EXPECT_EQ(without_solid.error().error, PressureError::kBadInput);
+  EXPECT_EQ(without_solid.error().magnitude, kWaterSurfaceTension);
+  // No surface tension: the solids are not read, so a missing one is no failure.
+  inputs.surface_tension_max = 0.0;
+  EXPECT_TRUE(ComputeDistanceToSurface(inputs, *scene->held.buffers).has_value());
+}
+
+TEST(ComputeDistanceToSurface, SurfaceTensionWithSolidDistanceOfAnotherGrid_IsWrongGridVersion) {
+  const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 1);
+  ASSERT_NE(scene, nullptr);
+  // The solid of a grid of one block, for a scene of 8 blocks.
+  auto other_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = 4, .y = 4, .z = 4});
+  ASSERT_TRUE(other_grid.has_value());
+  auto other_solid = BuildSolidFromFunction(other_grid->grid, ComputeDistanceToNoSolid, nullptr, nullptr);
+  ASSERT_TRUE(other_solid.has_value());
+  const std::array<std::uint8_t, 1> mask = {1};
+  SurfaceDistanceInputs inputs = BuildInputs(*scene, mask, 0.5);
+  inputs.surface_tension_max = kWaterSurfaceTension;
+  inputs.solids = other_solid->coverage();
+
+  const auto distances = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+
+  ASSERT_FALSE(distances.has_value());
+  EXPECT_EQ(distances.error().error, PressureError::kWrongGridVersion);
+  EXPECT_EQ(distances.error().magnitude, static_cast<double>(kBoxBlockCount));
+  // No surface tension: the solid is not read.
+  inputs.surface_tension_max = 0.0;
+  EXPECT_TRUE(ComputeDistanceToSurface(inputs, *scene->held.buffers).has_value());
+}
+
 TEST(CheckCallIsOnOneProcessor, Mixed_IsRunOnCallFailed) {
   EXPECT_TRUE(CheckCallIsOnOneProcessor(RunOn::kCpu, RunOn::kCpu, RunOn::kCpu).has_value());
   const std::array<std::expected<void, PressureFailure>, 6> failures = {

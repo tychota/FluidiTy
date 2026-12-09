@@ -1,5 +1,7 @@
 #include "fluidity/pressure/testing/distance_to_surface_scenes.h"
 
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -566,6 +568,143 @@ double ComputeSmoothedDistanceByScan(
     weighted_position_sum.z += weighted_volume * centroid.z;
   }
   return ComputeSmoothedDistanceFromSums(point, weight_sum, weighted_position_sum, smoothing_radius);
+}
+
+namespace {
+
+// A coordinate folded into [low, high] (the walls present) by reflecting it across the wall it lies beyond, again and
+// again until it is inside.
+double ComputeCoordinateReflectedIntoWalls(double coordinate, const ReferenceAxisWalls& walls) {
+  constexpr int kMostReflections = 1000;
+  for (int reflection = 0; reflection < kMostReflections; ++reflection) {
+    if (walls.has_low && coordinate < walls.low) {
+      coordinate = (2.0 * walls.low) - coordinate;
+    } else if (walls.has_high && coordinate > walls.high) {
+      coordinate = (2.0 * walls.high) - coordinate;
+    } else {
+      break;
+    }
+  }
+  return coordinate;
+}
+
+// The images (m) of the centroid coordinate `centroid` across the walls of one axis that lie within `radius` (m) of
+// `point_coordinate` (m): the coordinate of the images listed by loops over the periods of the reflections.
+std::vector<double>
+FindImagesWithinRadius(double centroid, const ReferenceAxisWalls& walls, double point_coordinate, double radius) {
+  std::vector<double> candidates;
+  if (walls.has_low && walls.has_high) {
+    const double box_width = walls.high - walls.low;
+    const int period_count = static_cast<int>(std::ceil((radius + box_width) / (2.0 * box_width))) + 1;
+    for (int period = -period_count; period <= period_count; ++period) {
+      const double shift = 2.0 * box_width * static_cast<double>(period);
+      candidates.push_back(centroid + shift);
+      candidates.push_back(((2.0 * walls.low) - centroid) + shift);
+    }
+  } else {
+    candidates.push_back(centroid);
+    if (walls.has_low) {
+      candidates.push_back((2.0 * walls.low) - centroid);
+    } else if (walls.has_high) {
+      candidates.push_back((2.0 * walls.high) - centroid);
+    }
+  }
+  std::vector<double> images;
+  for (const double candidate : candidates) {
+    if (std::abs(candidate - point_coordinate) < radius) {
+      images.push_back(candidate);
+    }
+  }
+  return images;
+}
+
+bool ComputeIsInsideWalls(double coordinate, const ReferenceAxisWalls& walls) {
+  return (!walls.has_low || coordinate >= walls.low) && (!walls.has_high || coordinate <= walls.high);
+}
+
+}  // namespace
+
+ReferenceWallBox
+FindWallBoxByScan(const std::array<std::vector<double>, 3>& wall_planes, Vec3 record_centre, double record_width) {
+  constexpr double kReachInWidths = 4.5;
+  constexpr double kReachTolerance = 1e-9;  // m
+  const std::array<double, 3> centre = {record_centre.x, record_centre.y, record_centre.z};
+  ReferenceWallBox box;
+  for (std::size_t axis = 0; axis < 3; ++axis) {
+    ReferenceAxisWalls& walls = box.axes[axis];
+    for (const double plane : wall_planes[axis]) {
+      if (plane < centre[axis] && (!walls.has_low || plane > walls.low)) {
+        walls.has_low = true;
+        walls.low = plane;
+      }
+      if (plane > centre[axis] && (!walls.has_high || plane < walls.high)) {
+        walls.has_high = true;
+        walls.high = plane;
+      }
+    }
+    const double reach = (kReachInWidths * record_width) + kReachTolerance;
+    walls.has_low = walls.has_low && centre[axis] - walls.low <= reach;
+    walls.has_high = walls.has_high && walls.high - centre[axis] <= reach;
+  }
+  return box;
+}
+
+double ComputeMirroredSmoothedDistanceByScan(
+    std::span<const CellLiquidMoments> moments,
+    const grid::GridTables& tables,
+    Vec3 point,
+    double smoothing_radius,
+    const ReferenceWallBox& box
+) {
+  const Vec3 folded_point = {
+      .x = ComputeCoordinateReflectedIntoWalls(point.x, box.axes[0]),
+      .y = ComputeCoordinateReflectedIntoWalls(point.y, box.axes[1]),
+      .z = ComputeCoordinateReflectedIntoWalls(point.z, box.axes[2]),
+  };
+  double weight_sum = 0.0;
+  Vec3 weighted_position_sum = {.x = 0.0, .y = 0.0, .z = 0.0};
+  for (std::size_t place = 0; place < moments.size(); ++place) {
+    const grid::CellPlaceIndex cell = {.value = static_cast<std::uint32_t>(place)};
+    if (!grid::ComputeIsActiveCellPlace(tables, cell) || !(moments[place].liquid_volume > 0.0)) {
+      continue;
+    }
+    const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+    const Vec3 centroid = {
+        .x = centre.x + (moments[place].liquid_moment.x / moments[place].liquid_volume),
+        .y = centre.y + (moments[place].liquid_moment.y / moments[place].liquid_volume),
+        .z = centre.z + (moments[place].liquid_moment.z / moments[place].liquid_volume),
+    };
+    const bool is_in_box = ComputeIsInsideWalls(centroid.x, box.axes[0])
+        && ComputeIsInsideWalls(centroid.y, box.axes[1]) && ComputeIsInsideWalls(centroid.z, box.axes[2]);
+    if (!is_in_box) {
+      continue;
+    }
+    const std::vector<double> images_x =
+        FindImagesWithinRadius(centroid.x, box.axes[0], folded_point.x, smoothing_radius);
+    const std::vector<double> images_y =
+        FindImagesWithinRadius(centroid.y, box.axes[1], folded_point.y, smoothing_radius);
+    const std::vector<double> images_z =
+        FindImagesWithinRadius(centroid.z, box.axes[2], folded_point.z, smoothing_radius);
+    for (const double image_x : images_x) {
+      for (const double image_y : images_y) {
+        for (const double image_z : images_z) {
+          const Vec3 offset = {
+              .x = folded_point.x - image_x,
+              .y = folded_point.y - image_y,
+              .z = folded_point.z - image_z,
+          };
+          const double weighted_volume = moments[place].liquid_volume
+              * ComputeSmoothingWeight((offset.x * offset.x) + (offset.y * offset.y) + (offset.z * offset.z),
+                                       smoothing_radius * smoothing_radius);
+          weight_sum += weighted_volume;
+          weighted_position_sum.x += weighted_volume * image_x;
+          weighted_position_sum.y += weighted_volume * image_y;
+          weighted_position_sum.z += weighted_volume * image_z;
+        }
+      }
+    }
+  }
+  return ComputeSmoothedDistanceFromSums(folded_point, weight_sum, weighted_position_sum, smoothing_radius);
 }
 
 }  // namespace fluidity::pressure

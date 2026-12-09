@@ -39,7 +39,8 @@
 //   one-material field  the distances computed from the particles of one liquid material only, in its own buffers
 //   curvature cell      a cell that gets the distances at its curvature points (pressure/distance_to_surface_steps.h)
 //   surface cell        a kLiquid cell with a side that touches air or an open grid edge, across any part of the side
-//   closed grid edge    a grid edge face piece whose open area is 0 (a solid closes it): a wall, not air
+//   closed face piece   a face piece whose open area is 0 (a solid closes it), on the grid edge or inside the grid: a
+//                       wall, not air
 // Owns:    kAllLiquidMaterials, SurfaceDistances, SurfaceDistanceInputs, ComputeDistanceToSurface,
 //          CheckCallIsOnOneProcessor, SolidCoverage, LiquidSurfaceInputs, FindLiquidSurface
 // Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), RunOn (base/run_on.h), StaggeredGrid,
@@ -139,7 +140,8 @@ struct SurfaceDistanceInputs {
   // The solids of the try, bound to the grid's version. Only distance_to_solid is read, and only when
   // surface_tension_max is above 0: the smoothed distance of a curvature record is mirrored across the closed walls (a
   // face piece closed by a solid, or the zero of the solid distance) and the choice of curvature cells does not count a
-  // closed grid edge. Required then (kBadInput when null); ignored at surface_tension_max 0.
+  // closed face piece, on the grid edge or inside the grid, as air. Required then (kBadInput when null); ignored at
+  // surface_tension_max 0.
   SolidCoverage solids;
 };
 
@@ -202,9 +204,8 @@ struct SurfaceDistanceInputs {
 //        kNotFinite         a distance or a position is not finite; cell_index is the cell place of a pass 2 or pass 3
 //                           failure, and magnitude is the corner place of a pass 1 failure
 //        kRunOnCallFailed   the grid, the buffers, a read material's arrays and, with surface tension, the solid
-//        distance
-//                           are not on one processor, that
-//                           processor cannot run (CheckCallIsOnOneProcessor), or a GPU call failed
+//                           distance are not on one processor, that processor cannot run (CheckCallIsOnOneProcessor),
+//                           or a GPU call failed
 //        kOutOfMemory       the GPU could not provide the call's own memory (magnitude: the bytes asked)
 //        kInternalFault     an item of a block the grid does not have, which no call gives (magnitude as for
 //                           kNotFinite), more curvature cells than records, which no call gives, a failure key that

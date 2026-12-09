@@ -499,6 +499,18 @@ if(BUILD_TESTING)
 endif()
 
 fluidity_add_test(
+  liquid_surface_at_closed_walls_functional_test
+  SOURCES
+  liquid_surface_at_closed_walls.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+fluidity_add_test(
   smoothed_distance_functional_test
   SOURCES
   smoothed_distance.test.cc

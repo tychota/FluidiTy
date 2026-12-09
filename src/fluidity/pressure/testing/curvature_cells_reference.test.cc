@@ -237,6 +237,72 @@ TEST(FindCurvatureCells, AllLiquid_TakesOnlyTheCellsOnTheGridEdge) {
   EXPECT_TRUE(ComputeIsSame(found, ToSorted(expected)));
 }
 
+// The faces of the box of 5 x 5 x 5 cells of 1 m that a solid closes: the four sides and the floor, perpendicular to
+// their axes (the top at z = 5 m is open), and, with `has_lid`, the plane z = 3 m inside the box.
+ClosedFaceFunction BuildClosedBoxWalls(bool has_lid) {
+  return [has_lid](Vec3 face_centre, int axis) {
+    constexpr double kBoxSide = 5.0;  // m.
+    constexpr double kLidHeight = 3.0;  // m.
+    if (axis == 0) {
+      return face_centre.x == 0.0 || face_centre.x == kBoxSide;
+    }
+    if (axis == 1) {
+      return face_centre.y == 0.0 || face_centre.y == kBoxSide;
+    }
+    return face_centre.z == 0.0 || (has_lid && face_centre.z == kLidHeight);
+  };
+}
+
+TEST(FindCurvatureCells, ClosedBoxWalls_AreNotAirForALiquidCell) {
+  // Liquid below z = 3 m in a box whose sides and floor are closed by a solid and whose top is open: only the layer
+  // under the open top touches air, and the 25 air cells above it touch liquid. The cells at a closed side or at the
+  // floor touch a wall, which is not air, so they are no curvature cells by that side. Without the closed faces the
+  // 91 cells of the box with open grid edges are taken.
+  const std::vector<CellId> cells = BuildBigCellBox();
+  const std::vector<CellId> found = FindCurvatureCells(
+      CurvatureCellRule::kLiquidBesideAir,
+      kOneSizeLevelFrame,
+      cells,
+      BuildDistanceZMinus(3.0),
+      BuildClosedBoxWalls(false)
+  );
+  std::vector<CellId> expected;
+  for (int cell_z = 2; cell_z < 4; ++cell_z) {
+    for (int cell_y = 0; cell_y < kBigCellsPerAxis; ++cell_y) {
+      for (int cell_x = 0; cell_x < kBigCellsPerAxis; ++cell_x) {
+        expected.push_back(ToBigCell(cell_x, cell_y, cell_z));
+      }
+    }
+  }
+  EXPECT_EQ(expected.size(), 50U);
+  EXPECT_TRUE(ComputeIsSame(found, ToSorted(expected)));
+  EXPECT_EQ(
+      FindCurvatureCells(CurvatureCellRule::kLiquidBesideAir, kOneSizeLevelFrame, cells, BuildDistanceZMinus(3.0))
+          .size(),
+      91U
+  );
+}
+
+TEST(FindCurvatureCells, ClosedFaceInsideTheBox_IsNotAirForTheLiquidUnderIt) {
+  // The same box with a lid, a closed plane at z = 3 m between the liquid and the air above it: no liquid cell touches
+  // air, so only the 25 air cells above the lid, which touch liquid across it, are taken.
+  const std::vector<CellId> cells = BuildBigCellBox();
+  const std::vector<CellId> found = FindCurvatureCells(
+      CurvatureCellRule::kLiquidBesideAir,
+      kOneSizeLevelFrame,
+      cells,
+      BuildDistanceZMinus(3.0),
+      BuildClosedBoxWalls(true)
+  );
+  std::vector<CellId> expected;
+  for (int cell_y = 0; cell_y < kBigCellsPerAxis; ++cell_y) {
+    for (int cell_x = 0; cell_x < kBigCellsPerAxis; ++cell_x) {
+      expected.push_back(ToBigCell(cell_x, cell_y, 3));
+    }
+  }
+  EXPECT_TRUE(ComputeIsSame(found, ToSorted(expected)));
+}
+
 TEST(FindCurvatureCells, AllAir_TakesNoCell) {
   const std::vector<CellId> cells = BuildSplitCentreCells();
   EXPECT_TRUE(FindCurvatureCells(CurvatureCellRule::kLiquidBesideAir, kTwoSizeLevelFrame, cells, [](Vec3) {
