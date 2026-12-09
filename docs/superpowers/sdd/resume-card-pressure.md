@@ -12,20 +12,23 @@ its last lines).
 - Design 05 as built (planning bbd2ddef). Plan rewritten whole (f1d61603): 84 tasks (0-83), 900 lines, heading =
   commit subject, one checkbox per task. Reviews (fresh Opus each): 1 0/8/9, 2 0/3/8, 3 0/1/3, 4 APPROVED 0/0/3; fix
   rounds 1-2 Opus, 3 Sonnet, review 4's three Minors fixed by the coordinator. Plan approved by review.
-- EXECUTING (owner's go, 2026-12-04; overnight autonomy 2026-12-05). Tasks 0-51 complete on rebuild,
-  617d8bb1..c81685b2 (with inserted Tasks 48a, 48b, 48c, 49a and fix commits), LOCAL, NOT PUSHED (push at the module
-  end, Task 83, after a full gate). Inserted by coordinator rulings: 48a crossing curvature (Ruling 59-62), 48b GPU
-  check of it, 48c particle-drop measurement (Ruling 63: curvature from a particle field is ~3.5-4x 2/R, known-open,
-  OWNER QUESTION open: fix the field in this module or later), 49a clip at exact zeros (Rulings 64, 66-68, 70; 69
-  replaced; rule proven by exhaustive model, fix round 3/5 by Opus), 51a (Ruling 74: one curvature-record buffer per
-  material, CPU+GPU) running at handover (BASE c81685b2, brief task-51a-brief.md). If it finished, package and
-  dispatch an Opus device review; then Task 52 (mkbrief.sh 52). Check the ledger's last lines and `git log` first.
+- EXECUTING (owner's go, 2026-12-04; overnight autonomy 2026-12-05). Tasks 0-55 complete or in review on rebuild,
+  617d8bb1..7935703d (with inserted Tasks 48a-c, 49a, 51a, 55t, 55h, 55a, 55b and fix commits), LOCAL, NOT PUSHED (push
+  at the module end, Task 83, after a full gate). Owner decisions 2026-12-08: particle curvature fixed in this module by
+  the smoothed distance of task-55a-design.md (row: interior 2.5 % at 8 w, 3.5 % at 16 w, mean over all liquid cells
+  2 %), mirrored across closed walls (task-55b-design.md; open grid edges not mirrored, Ruling 85); air holes closed by
+  the six-neighbour rule (55h); colima now 8 CPUs / 8 GB; the gate skips cuda for commits without code (55t).
+  At handover: Task 56 (7935703d) under Opus review; Task 55b fix 1 running (Rulings 87; BASE 7935703d). Next: Task 57
+  (mkbrief.sh 57). Open for the module end: P55h (wall-aware hole closing), P53-plan (design row 2.6435e-6), P51a-plan
+  (step plan Task 17 order: all, each material, FindLiquidSurface, FindMaterialBoundaries), P49a-plan, deferred minors.
+  A macOS privacy prompt once made cmake hang under ~/Documents: if a gate hangs, ask the owner to clear it.
+  Check the ledger's last lines and `git log` first.
   Each task: Sonnet implementer, review (Opus for numerics, device, definition, integration), fix rounds by fresh
   Sonnet, scoped re-review. Pipeline: while a task is under review the next implementer runs; one gate at a time
   (only one implementer or fixer at once); reviewers read the code with `git show <commit>:<path>`. Briefs:
   scratchpad mkbrief.sh/mkreview.sh pattern (header of task-05-brief.md, plan text verbatim, design copied,
   "Consumes, checked", "Coordinator decisions", the common Notes tail); GPU briefs copy task-36-brief.md lines 50-149.
-  Rulings 30-74 in the ledger (52 rz = dot(error, z) one piece; 53 no per-rung ending-blob list; 54 the check
+  Rulings 30-87 in the ledger (52 rz = dot(error, z) one piece; 53 no per-rung ending-blob list; 54 the check
   computes the free-solid term; 55 test seam OnIterationDone; 56-58 GPU solve record, no reads between progress reads,
   free-solid arrays in buffers with max_free_solid_pushes; 59 crossing curvature). Earlier: (47 ComputeFlowImbalance over every face piece; 48 surface-tension-or-jump count in
   EquationArrays; 49 GPU blob means borrow no solve vector; 50/51 ladder rung storage max(2 x max_cells, bound),
@@ -33,9 +36,8 @@ its last lines).
   Planning notes parked for the module end: P14-, P21-, P23-, P25-, P27-, P28-, P30-, P32-, P34-, P36-, P38-, P41-, P44-, P45-, P48-plan, P43-m2,
   P8-m2 (ledger). Finished agents may leave a background gate or sleep loop: TaskStop them.
 - A subagent once stopped on an API access error (oauth_org_not_allowed, 403); a fresh agent finished from its tree.
-- Owner questions still open: colima at 8 CPUs (between gates; do not raise memory); skip the cuda step in the
-  commit gate for paper-only changes (tooling commit).
-- Machine: colima VM 4 CPUs / 8 GB on 18 GB; one CUDA gate at a time (Ruling 27); gate in FluidiTy-rebuild (warm).
+- Owner questions: none open (colima and cuda-skip settled 2026-12-08).
+- Machine: colima VM 8 CPUs / 8 GB on 18 GB; one CUDA gate at a time (Ruling 27); gate in FluidiTy-rebuild (warm).
   Swapping made a cold build take 4.5 h: ask the owner to quit Activity Monitor and heavy apps. Finished agents
   may leave sleep loops: TaskStop them after their hand-back.
 
