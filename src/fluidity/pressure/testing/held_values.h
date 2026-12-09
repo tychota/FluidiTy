@@ -7,7 +7,8 @@
 //   and HeldFaceValues do that: the block is declared first, so it is destroyed after the values. Example:
 //   BuildHeldCellValues<double>(grid, 7.0) holds one 7.0 for every cell place of the grid.
 //
-// Owns:    HeldCellValues, HeldFaceValues, BuildHeldCellValues, BuildHeldCellValuesOnHeap, BuildHeldFaceValues
+// Owns:    HeldCellValues, HeldFaceValues, BuildHeldCellValues, BuildHeldCellValuesOnHeap, BuildHeldFaceValues,
+//          BuildHeldFaceValuesOnHeap
 // Uses:    CPU-only guard (base/cpu_only.h), RunMemory (base/run_memory.h), CellValues, FaceValues
 //          (grid/grid_values.h), StaggeredGrid (grid/staggered_grid.h)
 // Used by: the tests of the solve pieces (pressure/flow_imbalance.test.cc, pressure/coupled_solve_pieces.test.cc)
@@ -112,6 +113,17 @@ std::optional<HeldFaceValues<Value>> BuildHeldFaceValues(const grid::StaggeredGr
     held.values.data()[place] = fill;
   }
   return held;
+}
+
+// Builds a face array as BuildHeldFaceValues does and keeps it on the heap; null when it fails.
+template <typename Value>
+std::unique_ptr<HeldFaceValues<Value>>
+BuildHeldFaceValuesOnHeap(const grid::StaggeredGrid& staggered_grid, Value fill) {
+  std::optional<HeldFaceValues<Value>> held = BuildHeldFaceValues<Value>(staggered_grid, fill);
+  if (!held.has_value()) {
+    return nullptr;
+  }
+  return std::make_unique<HeldFaceValues<Value>>(std::move(*held));
 }
 
 }  // namespace fluidity::pressure

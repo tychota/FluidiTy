@@ -27,7 +27,8 @@
 // kPassSolveCells, kPassCheckCells, kPassBlobMeans,
 //          ComputeSolveFacePieceFailureKey, ComputeSolveCellFailureKey, ComputeCheckCellFailureKey,
 //          ComputeBlobMeanFailureKey, PieceValue, ComputePressureAtEnd, ComputeFaceInertiaOfConnection,
-//          ComputePushOfConnection, ComputeVelocityChangeOfConnection, ComputeOpenFlowOfConnection,
+//          ComputePushOfEndPressures, ComputePushOfConnection, ComputePushOfBlobConnection,
+//          ComputeVelocityChangeOfConnection, ComputeOpenFlowOfConnection,
 //          ComputeFlowChangeOfConnection, ApplyFlowToEnds, ComputeOwnWeightTermOfConnection, ApplyTermToEnds,
 //          ComputeVolumeErrorOfEquation, ComputeAbsoluteVolumeError, ComputeVolumeErrorRate,
 //          ComputeIsAboveVolumeErrorLimit, ComputeCheckedSum, ValueSource, EquationValue,
@@ -35,7 +36,8 @@
 //          ComputeCheckedFlowImbalanceOfEquation, ComputeVolumeErrorOfEquationAt, ComputeOwnWeightOfEquation,
 //          ComputeVelocityAfterPressureOfConnection, CellErrorTerms, ComputeErrorTermsOfEquation,
 //          ComputeRightSideSquareOfEquation, ComputeSealedGasRightSideOfCell, ComputeSealedGasPressureOfBlob,
-//          SealedGasRowResult, ComputeSealedGasRowOfBlob, ComputeMaterialVelocityOfFace, ComputeLargestOfBlock,
+//          SealedGasRowResult, ComputeSealedGasVolumeErrorOfBlob, ComputeSealedGasRowOfBlob,
+//          ComputeSealedGasOwnWeightOfBlob, ComputeMaterialVelocityOfFace, ComputeLargestOfBlock,
 //          ComputeWeightedValueOfEquation, ComputeMeanOfBlob, ComputeOffsetOfBlob, OfferedFailure, ToConnectionOffer,
 //          ToEquationOffer, ApplyFaceInertiaAt, ApplyPushAt, ApplyPressureAt, ApplyFlowImbalanceAt, ApplyVolumeErrorAt,
 //          ApplyOwnWeightAt, ApplyStartPressureAt, ApplyWasSolvedOfConnectionAt, ApplyWasSolvedOfEquationAt,
@@ -157,6 +159,36 @@ ComputeFaceInertiaOfConnection(const CellConnection& connection, double step_dur
   return {.value = face_inertia};
 }
 
+// Computes the push of a face piece (N s) from the pressures at its two ends: step_duration x open_area x (p_low -
+// p_high + pressure_jump). With kLeftOut the jump counts as 0; the caller has put the reference pressure into an end
+// that is no equation cell (kIncluded) or left it out (kLeftOut).
+// Fails: kBadInput   an end pressure is not finite (magnitude the value)
+//        kNotFinite  the push is not finite (magnitude the push)
+// clang-tidy: the two end pressures are a low and a high pressure, in that order.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline PieceValue ComputePushOfEndPressures(
+    const CellConnection& connection,
+    double pressure_low,
+    double pressure_high,
+    double step_duration,
+    GivenTerms given_terms
+) noexcept {
+  if (!math::IsFinite(pressure_low)) {
+    return {.error = PressureError::kBadInput, .magnitude = pressure_low};
+  }
+  if (!math::IsFinite(pressure_high)) {
+    return {.error = PressureError::kBadInput, .magnitude = pressure_high};
+  }
+  const double pressure_jump = given_terms == GivenTerms::kIncluded ? connection.pressure_jump : 0.0;
+  const double lifted_pressure_difference = pressure_low - pressure_high + pressure_jump;
+  const double push = step_duration * connection.open_area * lifted_pressure_difference;
+  if (!math::IsFinite(push)) {
+    return {.error = PressureError::kNotFinite, .magnitude = push};
+  }
+  return {.value = push};
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
 // Computes the push of a connection (N s): step_duration x open_area x (p_low - p_high + pressure_jump), with the
 // reference pressure at an end that is no equation cell. With kLeftOut the reference pressure and the jump count as 0.
 // Fails: kBadInput   the pressure of an equation end is not finite (magnitude the value)
@@ -172,20 +204,34 @@ FLUIDITY_CPU_AND_GPU inline PieceValue ComputePushOfConnection(
       ComputePressureAtEnd(arrays, pressure, connection.equation_low, connection.reference_pressure, given_terms);
   const double pressure_high =
       ComputePressureAtEnd(arrays, pressure, connection.equation_high, connection.reference_pressure, given_terms);
-  if (!math::IsFinite(pressure_low)) {
-    return {.error = PressureError::kBadInput, .magnitude = pressure_low};
-  }
-  if (!math::IsFinite(pressure_high)) {
-    return {.error = PressureError::kBadInput, .magnitude = pressure_high};
-  }
-  const double pressure_jump = given_terms == GivenTerms::kIncluded ? connection.pressure_jump : 0.0;
-  const double lifted_pressure_difference = pressure_low - pressure_high + pressure_jump;
-  const double push = step_duration * connection.open_area * lifted_pressure_difference;
-  if (!math::IsFinite(push)) {
-    return {.error = PressureError::kNotFinite, .magnitude = push};
-  }
-  return {.value = push};
+  return ComputePushOfEndPressures(connection, pressure_low, pressure_high, step_duration, given_terms);
 }
+
+// Computes the push of a connection whose air end is a cell of a sealed gas blob (N s): as ComputePushOfConnection with
+// the air end, the end that is no equation cell, at the blob's pressure `sealed_gas_pressure` (Pa above the atmosphere)
+// plus the connection's reference_pressure (kIncluded) or at `sealed_gas_pressure` alone (kLeftOut).
+// Fails: as ComputePushOfConnection; kBadInput also when `sealed_gas_pressure` is not finite
+// clang-tidy: the pressure array and the pressure of the blob are two quantities, in the order of the formula.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline PieceValue ComputePushOfBlobConnection(
+    const EquationArrays& arrays,
+    const double* pressure,
+    const CellConnection& connection,
+    double sealed_gas_pressure,
+    double step_duration,
+    GivenTerms given_terms
+) noexcept {
+  const double air_end_pressure =
+      given_terms == GivenTerms::kIncluded ? sealed_gas_pressure + connection.reference_pressure : sealed_gas_pressure;
+  const double pressure_low = connection.equation_low == kNoEquation
+      ? air_end_pressure
+      : pressure[arrays.cell_equations[connection.equation_low].cell_index.value];
+  const double pressure_high = connection.equation_high == kNoEquation
+      ? air_end_pressure
+      : pressure[arrays.cell_equations[connection.equation_high].cell_index.value];
+  return ComputePushOfEndPressures(connection, pressure_low, pressure_high, step_duration, given_terms);
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
 // Computes the change of the velocity of a connection's face piece that the pressures cause (m/s): the push of the
 // kIncluded form divided by the face inertia.
@@ -654,12 +700,53 @@ struct SealedGasRowResult {
   double rate = 0;  // 1/s: |volume_error| / gas_volume.
 };
 
+// Computes the volume error of the row of the sealed gas blob `blob_index` (m3/s, C2 (b)) from the velocity `velocity`
+// (m/s along +axis, by face place) and the blob's pressure `sealed_gas_pressure` (Pa above the atmosphere), with
+// S = ComputeGasSqueezeAllowance of the blob, c its pressure_above_atmosphere and inflow = the sum over the blob's
+// connections (ComputeSumOverBlobConnections) of - s (open_area velocity + solid_volume_rate), s = +1 when the air end
+// of the connection is its low end, else -1.
+//   kIncluded  inflow + heat_volume_rate + boundary_volume_rate - S (q - c), added in this order
+//   kLeftOut   inflow of the open areas only (no solid_volume_rate) - S q: a search direction has no given rate
+// Fails: kNotFinite  the squeeze allowance or the volume error is not finite (magnitude the value)
+// clang-tidy: the step duration, the pressure and the array are distinct quantities, in the order of the formula.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline PieceValue ComputeSealedGasVolumeErrorOfBlob(
+    const EquationArrays& arrays,
+    std::uint32_t blob_index,
+    double step_duration,
+    double sealed_gas_pressure,
+    const double* velocity,
+    GivenTerms given_terms
+) noexcept {
+  const SealedGasBlob& blob = arrays.sealed_gas_blobs[blob_index];
+  const bool is_included = given_terms == GivenTerms::kIncluded;
+  const double squeeze_allowance =
+      ComputeGasSqueezeAllowance(blob.gas_volume, blob.background_pressure, blob.heat_ratio, step_duration);
+  const double inflow =
+      ComputeSumOverBlobConnections(arrays, blob_index, [velocity, is_included](const CellConnection& connection) {
+        const double open_flow = connection.open_area * velocity[connection.face_piece_index.value];
+        const double flow = is_included ? open_flow + connection.solid_volume_rate : open_flow;
+        return connection.equation_low == kNoEquation ? 0.0 - flow : flow;
+      });
+  double volume_error = inflow;
+  if (is_included) {
+    volume_error = volume_error + blob.heat_volume_rate;
+    volume_error = volume_error + blob.boundary_volume_rate;
+    volume_error = volume_error - (squeeze_allowance * (sealed_gas_pressure - blob.pressure_above_atmosphere));
+  } else {
+    volume_error = volume_error - (squeeze_allowance * sealed_gas_pressure);
+  }
+  if (!math::IsFinite(volume_error)) {
+    return {.error = PressureError::kNotFinite, .magnitude = volume_error};
+  }
+  return {.value = volume_error};
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
 // Computes the volume error and its rate of the row of the sealed gas blob `blob_index` (step 21, C2 (b)) from the
 // velocity after pressure `velocity` (m/s along +axis, by face place) and the blob's pressure `sealed_gas_pressure` (Pa
-// above the atmosphere): inflow + heat_volume_rate + boundary_volume_rate - S (p_j - c_j), added in this order, with
-// S = ComputeGasSqueezeAllowance of the blob, c_j its pressure_above_atmosphere and inflow = the sum over the blob's
-// connections (ComputeSumOverBlobConnections) of - s (open_area velocity + solid_volume_rate), s = +1 when the air end
-// of the connection is its low end, else -1. The rate is the volume error's absolute value over the gas volume.
+// above the atmosphere): the volume error is ComputeSealedGasVolumeErrorOfBlob with kIncluded. The rate is its
+// absolute value over the gas volume.
 // Fails: kNotFinite  the squeeze allowance, the volume error or the rate is not finite (magnitude the value)
 // clang-tidy: the step duration, the pressure and the two arrays are distinct quantities, in the order of the formula.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
@@ -670,27 +757,49 @@ FLUIDITY_CPU_AND_GPU inline SealedGasRowResult ComputeSealedGasRowOfBlob(
     double sealed_gas_pressure,
     const double* velocity
 ) noexcept {
-  const SealedGasBlob& blob = arrays.sealed_gas_blobs[blob_index];
-  const double squeeze_allowance =
-      ComputeGasSqueezeAllowance(blob.gas_volume, blob.background_pressure, blob.heat_ratio, step_duration);
-  const double inflow = ComputeSumOverBlobConnections(arrays, blob_index, [velocity](const CellConnection& connection) {
-    const double flow =
-        (connection.open_area * velocity[connection.face_piece_index.value]) + connection.solid_volume_rate;
-    return connection.equation_low == kNoEquation ? 0.0 - flow : flow;
-  });
-  double volume_error = inflow + blob.heat_volume_rate;
-  volume_error = volume_error + blob.boundary_volume_rate;
-  volume_error = volume_error - (squeeze_allowance * (sealed_gas_pressure - blob.pressure_above_atmosphere));
-  if (!math::IsFinite(volume_error)) {
-    return {.error = PressureError::kNotFinite, .magnitude = volume_error};
+  const PieceValue error = ComputeSealedGasVolumeErrorOfBlob(
+      arrays,
+      blob_index,
+      step_duration,
+      sealed_gas_pressure,
+      velocity,
+      GivenTerms::kIncluded
+  );
+  if (error.error != PressureError::kNone) {
+    return {.error = error.error, .magnitude = error.magnitude};
   }
-  const double rate = ComputeAbsoluteVolumeError(volume_error) / blob.gas_volume;
+  const double rate = ComputeAbsoluteVolumeError(error.value) / arrays.sealed_gas_blobs[blob_index].gas_volume;
   if (!math::IsFinite(rate)) {
     return {.error = PressureError::kNotFinite, .magnitude = rate};
   }
-  return {.volume_error = volume_error, .rate = rate};
+  return {.volume_error = error.value, .rate = rate};
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
+
+// Computes the own weight of the sealed gas blob `blob_index` (m3/(Pa s)): S + the sum over its connections
+// (ComputeSumOverBlobConnections, the per-group rule of design step 20) of flow_per_pressure x connection_scale, the
+// scale read at the connection's face place (null: 1). With a null scale it is the divisor D of the build, bit for bit.
+// Requires: each scale at a connection of the blob is finite and not negative (the caller has checked it).
+// Fails: kNotFinite  the squeeze allowance or the own weight is not finite (magnitude the value)
+FLUIDITY_CPU_AND_GPU inline PieceValue ComputeSealedGasOwnWeightOfBlob(
+    const EquationArrays& arrays,
+    std::uint32_t blob_index,
+    double step_duration,
+    const double* connection_scale
+) noexcept {
+  const SealedGasBlob& blob = arrays.sealed_gas_blobs[blob_index];
+  const double squeeze_allowance =
+      ComputeGasSqueezeAllowance(blob.gas_volume, blob.background_pressure, blob.heat_ratio, step_duration);
+  const double weight_sum =
+      ComputeSumOverBlobConnections(arrays, blob_index, [connection_scale](const CellConnection& connection) {
+        return ComputeOwnWeightTermOfConnection(connection, connection_scale).value;
+      });
+  const double own_weight = squeeze_allowance + weight_sum;
+  if (!math::IsFinite(own_weight)) {
+    return {.error = PressureError::kNotFinite, .magnitude = own_weight};
+  }
+  return {.value = own_weight};
+}
 
 // Computes the velocity after pressure of the blocking-material face `face_index` (m/s along +axis): its velocity
 // before pressure plus (step_duration blocked_area / face_mass) (p_low - p_high) of the pressure `pressure` (Pa, by

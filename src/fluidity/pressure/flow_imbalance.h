@@ -20,22 +20,24 @@
 // hold sealed gas blobs (C2 (b)) are kBadInput in the forms without a blob buffer that need a blob's far-end pressure
 // (the pushes, the volume error, the own weight, the start pressure): the forms with a blob buffer come with the
 // pieces of the joint solve. CheckFlowImbalance accepts them: it recovers each blob's pressure from `pressure` and
-// checks each blob's row. 0 on a face piece with no connection: its velocity is given, not
-// solved. The pieces run on the processor of the equations (the CPU, or the GPU in a build with GPU code,
-// pressure/solve_pieces_gpu.h): every array must be on it, else kRunOnCallFailed. A check (CheckFlowImbalance)
-// overwrites solve vectors 2 to 6 of the buffers and block_partials, on either processor, so a solver restarts from the
-// pressure p after one. The means of the sealed blobs (ApplyZeroMeanToSealedBlobs, ApplyPressureOffset) overwrite no
-// solve vector except that ApplyPressureOffset overwrites vector 6 with its shifts, on either processor, so a solver
-// keeps its search direction across them; their other scratch is named in pressure/coupled_solve_pieces.h.
+// checks each blob's row, or, in its second form, reads the blob pressures it is given. 0 on a face piece with no
+// connection: its velocity is given, not solved. The pieces run on the processor of the equations (the CPU, or the GPU
+// in a build with GPU code, pressure/solve_pieces_gpu.h): every array must be on it, else kRunOnCallFailed. A check
+// (CheckFlowImbalance) overwrites solve vectors 2 to 6 of the buffers and block_partials, on either processor, so a
+// solver restarts from the pressure p after one. The means of the sealed blobs (ApplyZeroMeanToSealedBlobs,
+// ApplyPressureOffset) overwrite no solve vector except that ApplyPressureOffset overwrites vector 6 with its shifts,
+// on either processor, so a solver keeps its search direction across them; their other scratch is named in
+// pressure/coupled_solve_pieces.h.
 //
 // Words:
 //   push          N s, the change of momentum that the pressures give the liquid of one face piece in one step
 //   face inertia  kg, the mass of that liquid that one push accelerates
 // Owns:    ComputeFaceInertia, ComputePressurePush (without given terms), ApplyPressure, ComputeFlowImbalance,
-//          CheckFlowImbalance
-// Uses:    CPU-only guard (base/cpu_only.h), CellValues, FaceValues (grid/grid_values.h), PressureEquations
-//          (pressure/pressure_equations.h), PressureBuffers (pressure/pressure_buffers.h), PressureFailure
-//          (pressure/pressure_error.h), SolveSettings, FlowImbalanceReport (pressure/pressure_solve.h)
+//          CheckFlowImbalance (both forms)
+// Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), CellValues, FaceValues (grid/grid_values.h),
+//          PressureEquations (pressure/pressure_equations.h), PressureBuffers (pressure/pressure_buffers.h),
+//          PressureFailure (pressure/pressure_error.h), SolveSettings, FlowImbalanceReport
+//          (pressure/pressure_solve.h)
 // Implementation uses: the steps of pressure/solve_pieces_steps.h, ApplyFreeSolidOutflowRates
 //          (pressure/pressure_solve_internal.h), the arrays that PressureEquations::arrays points at
 // Used by: the joint solve of velocity and pressure (viscosity), the pressure solve, the checks and the tests
@@ -48,6 +50,7 @@
 
 #include <expected>
 
+#include "fluidity/base/buffer.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equations.h"
@@ -224,6 +227,29 @@ std::expected<void, PressureFailure> ComputeFlowImbalance(
 std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
     const PressureEquations& equations,
     const grid::CellValues<double>& pressure,
+    const grid::FaceValues<double>& velocity,
+    const SolveSettings& settings,
+    PressureBuffers& buffers
+);
+
+// The stop rule of CheckFlowImbalance above with the pressure of each sealed gas blob given, in `sealed_gas_pressure`
+// (Pa above the atmosphere, entries [0, sealed_gas_blob_count)), instead of recovered from `pressure`. The cells' rows
+// and the material velocities are as in the form above (the material faces' flow is recovered from `pressure`); each
+// blob row is blob_error = inflow_after + heat_volume_rate + boundary_volume_rate - S_j (q_j - c_j) with q_j =
+// sealed_gas_pressure[j], checked against settings.max_volume_error_rate x gas_volume, and
+// max_sealed_gas_volume_error_rate is the largest |blob_error| over gas_volume. The norm rule, when it applies, uses
+// the right side of the equations as the form above does.
+// Example (sealed gas): the spring step with p = 0.25 Pa and 0.5 m/s on both pieces (S = 1, c = 0, V = 1.4 m3): q = 0.5
+//   + 1.4e-5 Pa gives blob_error = -1.4e-5 m3/s and max_sealed_gas_volume_error_rate = 1e-5 1/s; q = 0.6 Pa gives
+//   kNotConverged (a rate of 0.1 / 1.4 = 0.0714 1/s).
+// Requires: as the form above; `sealed_gas_pressure` is on the equations' processor and holds a finite value for each
+//   blob.
+// Fails: as the form above, with kBadInput for a blob buffer shorter than the blob count or a blob pressure that is
+//        not finite (cell_index the blob's first cell).
+std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    const Buffer<double>& sealed_gas_pressure,
     const grid::FaceValues<double>& velocity,
     const SolveSettings& settings,
     PressureBuffers& buffers

@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <span>
 
 #include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
@@ -24,7 +25,6 @@
 #include "fluidity/pressure/solve_pieces_steps.h"
 
 #if defined(FLUIDITY_HAS_GPU)
-#include <span>
 #include <utility>
 
 #include "fluidity/base/ordered_sums.h"
@@ -108,6 +108,30 @@ std::expected<void, PressureFailure> CheckHasNoSealedGasBlob(const PressureEquat
   return {};
 }
 
+// For this file only: the checks of a blob buffer, which holds one value for each sealed gas blob (entries [0,
+// sealed_gas_blob_count)): it is not shorter than the count, and, when it is read or written, it is on the processor of
+// the equations. kBadInput for a short buffer (magnitude its size), kRunOnCallFailed for another processor.
+std::expected<void, PressureFailure>
+CheckSealedGasBuffer(const PressureEquations& equations, const Buffer<double>& sealed_gas_buffer) {
+  const std::size_t blob_count = equations.sealed_gas_blob_count;
+  if (sealed_gas_buffer.size() < blob_count) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(sealed_gas_buffer.size()));
+  }
+  if (blob_count > 0 && sealed_gas_buffer.run_on() != equations.arrays->run_on) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
+  return {};
+}
+
+// For this file only: the failure of the sealed gas blob `blob_index` whose step returned `error` with `magnitude`,
+// at the blob's first cell.
+std::unexpected<PressureFailure>
+ToSealedGasFailure(const EquationArrays& record, std::uint32_t blob_index, PressureError error, double magnitude) {
+  return std::unexpected(
+      ToEquationItemFailure(error, magnitude, record.sealed_gas_blobs[blob_index].first_cell_index.value)
+  );
+}
+
 // For this file only: the cell places and the face places of the equations' grid.
 std::size_t ComputeCellPlaceCount(const PressureEquations& equations) {
   return std::size_t{equations.arrays->cell_block_count} * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
@@ -135,10 +159,12 @@ void ApplyFill(Value* values, std::size_t count, Value fill) {
   }
 }
 
-// For this file only: the push of every connection, 0 at every other face place.
+// For this file only: the push of every connection, 0 at every other face place. A connection to a sealed gas blob has
+// its far end at the blob's pressure in `sealed_gas_pressure` (Pa, by blob; null for equations with no blob).
 std::expected<void, PressureFailure> ApplyPushes(
     const PressureEquations& equations,
     const grid::CellValues<double>& pressure,
+    const double* sealed_gas_pressure,
     GivenTerms given_terms,
     grid::FaceValues<double>& push
 ) {
@@ -146,8 +172,18 @@ std::expected<void, PressureFailure> ApplyPushes(
   ApplyFill(push.data(), ComputeFacePlaceCount(equations), 0.0);
   for (std::uint32_t index = 0; index < record.connection_count; ++index) {
     const CellConnection& connection = record.connections[index];
-    const PieceValue value =
-        ComputePushOfConnection(record, pressure.data(), connection, equations.step_duration, given_terms);
+    const std::uint32_t gas_blob =
+        record.sealed_gas_blob_count > 0 ? record.blob_of_connection[connection.face_piece_index.value] : kNoBlob;
+    const PieceValue value = gas_blob == kNoBlob
+        ? ComputePushOfConnection(record, pressure.data(), connection, equations.step_duration, given_terms)
+        : ComputePushOfBlobConnection(
+              record,
+              pressure.data(),
+              connection,
+              sealed_gas_pressure[gas_blob],
+              equations.step_duration,
+              given_terms
+          );
     if (value.error != PressureError::kNone) {
       return ToConnectionFailure(value, connection);
     }
@@ -271,6 +307,87 @@ std::expected<void, PressureFailure> ApplyVolumeErrors(
   return {};
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
+
+// For this file only: the volume error of every sealed gas blob (m3/s, by blob) in `volume_error` from the blob
+// pressures in `sealed_gas_pressure` (Pa, by blob) and `velocity`, as ComputeSealedGasVolumeErrorOfBlob defines it.
+// kBadInput at the blob's first cell for a blob pressure that is not finite. The cost of one call grows as blobs x
+// connections, since ComputeSumOverBlobConnections scans the connection list for each blob; a scene with many sealed
+// bubbles would build one list of connections for each blob once.
+// clang-tidy: the pressure, the velocity and the error are three arrays of the call, named for what they hold.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+std::expected<void, PressureFailure> ApplySealedGasVolumeErrors(
+    const PressureEquations& equations,
+    const double* sealed_gas_pressure,
+    const double* velocity,
+    GivenTerms given_terms,
+    double* volume_error
+) {
+  const EquationArrays& record = *equations.arrays;
+  for (std::uint32_t blob = 0; blob < record.sealed_gas_blob_count; ++blob) {
+    if (!math::IsFinite(sealed_gas_pressure[blob])) {
+      return ToSealedGasFailure(record, blob, PressureError::kBadInput, sealed_gas_pressure[blob]);
+    }
+    const PieceValue error = ComputeSealedGasVolumeErrorOfBlob(
+        record,
+        blob,
+        equations.step_duration,
+        sealed_gas_pressure[blob],
+        velocity,
+        given_terms
+    );
+    if (error.error != PressureError::kNone) {
+      return ToSealedGasFailure(record, blob, error.error, error.magnitude);
+    }
+    volume_error[blob] = error.value;
+  }
+  return {};
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// For this file only: the own weight of every equation cell (m3/(Pa s)) in `own_weight`, 0 at every other cell place,
+// as ComputeOwnWeight defines it.
+std::expected<void, PressureFailure> ApplyOwnWeights(
+    const PressureEquations& equations,
+    const grid::FaceValues<double>* connection_scale,
+    double* own_weight
+) {
+  const EquationArrays& record = *equations.arrays;
+  const double* scale_values = connection_scale == nullptr ? nullptr : connection_scale->data();
+  // Steps: 1 start each cell with its squeeze allowance  2 add each connection's term to its two cells, in ascending
+  // face_piece_index  3 add g of each blocking-material face to its solved ends  4 check each cell's own weight
+  ApplyFill(own_weight, ComputeCellPlaceCount(equations), 0.0);
+  for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
+    const CellEquation& equation = record.cell_equations[equation_index];
+    own_weight[equation.cell_index.value] = equation.squeeze_allowance;
+  }
+  for (std::uint32_t index = 0; index < record.connection_count; ++index) {
+    const CellConnection& connection = record.connections[index];
+    const PieceValue term = ComputeOwnWeightTermOfConnection(connection, scale_values);
+    if (term.error != PressureError::kNone) {
+      return ToConnectionFailure(term, connection);
+    }
+    ApplyTermToEnds(record, connection, term.value, own_weight);
+  }
+  ApplyMaterialFaceWeights(record, own_weight);
+  for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
+    const CellEquation& equation = record.cell_equations[equation_index];
+    const PieceValue sum = ComputeCheckedSum(own_weight[equation.cell_index.value]);
+    if (sum.error != PressureError::kNone) {
+      return ToCellFailure(sum, equation);
+    }
+  }
+  return {};
+}
+
+// For this file only: the carried pressure in every equation cell of `pressure`, 0 at every other cell place.
+void ApplyStartPressures(const PressureEquations& equations, double* pressure) {
+  const EquationArrays& record = *equations.arrays;
+  ApplyFill(pressure, ComputeCellPlaceCount(equations), 0.0);
+  for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
+    const CellEquation& equation = record.cell_equations[equation_index];
+    pressure[equation.cell_index.value] = equation.carried_pressure;
+  }
+}
 
 // For this file only: the solve vectors that CheckFlowImbalance and the blob means use as scratch (the names of the
 // design: p 0, error 1, z 2, d 3, q 4, products 5, volume_error 6). Each holds one double per cell place.
@@ -738,7 +855,7 @@ std::expected<void, PressureFailure> ComputePressurePush(
     return ComputePressurePushOnGpuArrays(equations, pressure, given_terms, push);
   }
 #endif
-  return ApplyPushes(equations, pressure, given_terms, push);
+  return ApplyPushes(equations, pressure, nullptr, given_terms, push);
 }
 
 std::expected<void, PressureFailure> ApplyPressure(
@@ -854,32 +971,7 @@ std::expected<void, PressureFailure> ComputeOwnWeight(
     return ComputeOwnWeightOnGpuArrays(equations, connection_scale, own_weight);
   }
 #endif
-  const EquationArrays& record = *equations.arrays;
-  const double* scale_values = connection_scale == nullptr ? nullptr : connection_scale->data();
-  // Steps: 1 start each cell with its squeeze allowance  2 add each connection's term to its two cells, in ascending
-  // face_piece_index  3 add g of each blocking-material face to its solved ends  4 check each cell's own weight
-  ApplyFill(own_weight.data(), ComputeCellPlaceCount(equations), 0.0);
-  for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
-    const CellEquation& equation = record.cell_equations[equation_index];
-    own_weight.data()[equation.cell_index.value] = equation.squeeze_allowance;
-  }
-  for (std::uint32_t index = 0; index < record.connection_count; ++index) {
-    const CellConnection& connection = record.connections[index];
-    const PieceValue term = ComputeOwnWeightTermOfConnection(connection, scale_values);
-    if (term.error != PressureError::kNone) {
-      return ToConnectionFailure(term, connection);
-    }
-    ApplyTermToEnds(record, connection, term.value, own_weight.data());
-  }
-  ApplyMaterialFaceWeights(record, own_weight.data());
-  for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
-    const CellEquation& equation = record.cell_equations[equation_index];
-    const PieceValue sum = ComputeCheckedSum(own_weight.data()[equation.cell_index.value]);
-    if (sum.error != PressureError::kNone) {
-      return ToCellFailure(sum, equation);
-    }
-  }
-  return {};
+  return ApplyOwnWeights(equations, connection_scale, own_weight.data());
 }
 
 std::expected<void, PressureFailure>
@@ -896,11 +988,171 @@ ComputeStartPressure(const PressureEquations& equations, grid::CellValues<double
     return ComputeStartPressureOnGpuArrays(equations, pressure);
   }
 #endif
+  ApplyStartPressures(equations, pressure.data());
+  return {};
+}
+
+std::expected<void, PressureFailure> ComputePressurePush(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    const Buffer<double>& sealed_gas_pressure,
+    GivenTerms given_terms,
+    grid::FaceValues<double>& push
+) {
+  if (const std::expected<void, PressureFailure> checked = CheckEquationsAndArrays(equations, pressure, push);
+      !checked.has_value()) {
+    return checked;
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckSealedGasBuffer(equations, sealed_gas_pressure);
+      !checked.has_value()) {
+    return checked;
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (ComputeIsOnGpu(equations)) {
+    // Blobs are built on the CPU only: equations on the GPU hold none, and no blob value is read.
+    return ComputePressurePushOnGpuArrays(equations, pressure, given_terms, push);
+  }
+#endif
+  return ApplyPushes(equations, pressure, sealed_gas_pressure.data(), given_terms, push);
+}
+
+std::expected<void, PressureFailure> ComputeVolumeError(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    const Buffer<double>& sealed_gas_pressure,
+    const grid::FaceValues<double>& velocity,
+    GivenTerms given_terms,
+    grid::CellValues<double>& volume_error,
+    Buffer<double>& sealed_gas_volume_error
+) {
+  if (const std::expected<void, PressureFailure> checked =
+          CheckEquationsAndArrays(equations, pressure, velocity, volume_error);
+      !checked.has_value()) {
+    return checked;
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckSealedGasBuffer(equations, sealed_gas_pressure);
+      !checked.has_value()) {
+    return checked;
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckSealedGasBuffer(equations, sealed_gas_volume_error);
+      !checked.has_value()) {
+    return checked;
+  }
+  const bool is_blob_buffer_aliased =
+      equations.sealed_gas_blob_count > 0 && sealed_gas_volume_error.data() == sealed_gas_pressure.data();
+  if (volume_error.data() == pressure.data() || is_blob_buffer_aliased) {
+    return BuildFailure(PressureError::kBadInput);
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (ComputeIsOnGpu(equations)) {
+    return ComputeVolumeErrorOnGpuArrays(equations, pressure, velocity, given_terms, volume_error);
+  }
+#endif
+  // Steps: 1 the volume error of every cell  2 the volume error of every sealed gas blob
+  if (const std::expected<void, PressureFailure> cells =
+          ApplyVolumeErrors(equations, pressure.data(), velocity.data(), given_terms, volume_error.data());
+      !cells.has_value()) {
+    return cells;
+  }
+  return ApplySealedGasVolumeErrors(
+      equations,
+      sealed_gas_pressure.data(),
+      velocity.data(),
+      given_terms,
+      sealed_gas_volume_error.data()
+  );
+}
+
+std::expected<void, PressureFailure> ComputeOwnWeight(
+    const PressureEquations& equations,
+    const grid::FaceValues<double>* connection_scale,
+    grid::CellValues<double>& own_weight,
+    Buffer<double>& sealed_gas_own_weight
+) {
+  const std::expected<void, PressureFailure> checked = connection_scale == nullptr
+      ? CheckEquationsAndArrays(equations, own_weight)
+      : CheckEquationsAndArrays(equations, own_weight, *connection_scale);
+  if (!checked.has_value()) {
+    return checked;
+  }
+  if (const std::expected<void, PressureFailure> sized = CheckSealedGasBuffer(equations, sealed_gas_own_weight);
+      !sized.has_value()) {
+    return sized;
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (ComputeIsOnGpu(equations)) {
+    return ComputeOwnWeightOnGpuArrays(equations, connection_scale, own_weight);
+  }
+#endif
+  // Steps: 1 the own weight of every cell (it checks each scale at a connection, the blobs' ones included)  2 the own
+  // weight of every sealed gas blob
+  if (const std::expected<void, PressureFailure> cells =
+          ApplyOwnWeights(equations, connection_scale, own_weight.data());
+      !cells.has_value()) {
+    return cells;
+  }
   const EquationArrays& record = *equations.arrays;
-  ApplyFill(pressure.data(), ComputeCellPlaceCount(equations), 0.0);
-  for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
-    const CellEquation& equation = record.cell_equations[equation_index];
-    pressure.data()[equation.cell_index.value] = equation.carried_pressure;
+  const double* scale_values = connection_scale == nullptr ? nullptr : connection_scale->data();
+  for (std::uint32_t blob = 0; blob < record.sealed_gas_blob_count; ++blob) {
+    const PieceValue weight = ComputeSealedGasOwnWeightOfBlob(record, blob, equations.step_duration, scale_values);
+    if (weight.error != PressureError::kNone) {
+      return ToSealedGasFailure(record, blob, weight.error, weight.magnitude);
+    }
+    sealed_gas_own_weight.data()[blob] = weight.value;
+  }
+  return {};
+}
+
+std::expected<void, PressureFailure> ComputeStartPressure(
+    const PressureEquations& equations,
+    grid::CellValues<double>& pressure,
+    Buffer<double>& sealed_gas_pressure
+) {
+  if (const std::expected<void, PressureFailure> checked = CheckEquationsAndArrays(equations, pressure);
+      !checked.has_value()) {
+    return checked;
+  }
+  if (const std::expected<void, PressureFailure> sized = CheckSealedGasBuffer(equations, sealed_gas_pressure);
+      !sized.has_value()) {
+    return sized;
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (ComputeIsOnGpu(equations)) {
+    return ComputeStartPressureOnGpuArrays(equations, pressure);
+  }
+#endif
+  ApplyStartPressures(equations, pressure.data());
+  const EquationArrays& record = *equations.arrays;
+  for (std::uint32_t blob = 0; blob < record.sealed_gas_blob_count; ++blob) {
+    sealed_gas_pressure.data()[blob] = record.sealed_gas_blobs[blob].pressure_above_atmosphere;
+  }
+  return {};
+}
+
+std::expected<void, PressureFailure> ComputeBlockingMaterialVelocities(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    std::span<double> velocity_after_pressure
+) {
+  if (const std::expected<void, PressureFailure> checked = CheckEquationsAndArrays(equations, pressure);
+      !checked.has_value()) {
+    return checked;
+  }
+  const EquationArrays& record = *equations.arrays;
+  if (velocity_after_pressure.size() != record.material_face_count) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(velocity_after_pressure.size()));
+  }
+  // Blocking-material faces are built on the CPU only: equations on the GPU hold none, and no pressure is read.
+  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+    const double face_velocity = ComputeMaterialVelocityOfFace(record, face, pressure.data());
+    if (!math::IsFinite(face_velocity)) {
+      return std::unexpected(ToConnectionItemFailure(
+          PressureError::kNotFinite,
+          face_velocity,
+          record.material_faces[face].face_piece_index.value
+      ));
+    }
+    velocity_after_pressure[face] = face_velocity;
   }
   return {};
 }
@@ -1359,14 +1611,15 @@ struct SealedGasRates {
 };
 
 // For this file only: the row of every sealed gas blob after the solve (step 21, C2 (b)): the blob's pressure recovered
-// from `pressure` (ComputeSealedGasPressureOfBlob) and the volume error of its row from `velocity`
-// (ComputeSealedGasRowOfBlob), the worst rate (the lowest blob among equal rates) and whether a blob is above its
-// limit. CPU only, as the blobs are.
-// clang-tidy: the pressure and the velocity are two arrays of the call, named for what they hold.
+// from `pressure` (ComputeSealedGasPressureOfBlob), or read from `given_sealed_gas_pressure` (Pa, by blob; null:
+// recover it), and the volume error of its row from `velocity` (ComputeSealedGasRowOfBlob), the worst rate (the lowest
+// blob among equal rates) and whether a blob is above its limit. CPU only, as the blobs are. clang-tidy: the pressure
+// and the velocity are two arrays of the call, named for what they hold.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 std::expected<SealedGasRates, PressureFailure> ComputeRatesOfSealedGasBlobs(
     const PressureEquations& equations,
     const double* pressure,
+    const double* given_sealed_gas_pressure,
     const double* velocity,
     const SolveSettings& settings
 ) {
@@ -1374,9 +1627,13 @@ std::expected<SealedGasRates, PressureFailure> ComputeRatesOfSealedGasBlobs(
   SealedGasRates rates;
   for (std::uint32_t blob = 0; blob < record.sealed_gas_blob_count; ++blob) {
     const std::uint32_t first_cell_place = record.sealed_gas_blobs[blob].first_cell_index.value;
-    const double gas_pressure = ComputeSealedGasPressureOfBlob(record, blob, pressure);
+    const double gas_pressure = given_sealed_gas_pressure == nullptr
+        ? ComputeSealedGasPressureOfBlob(record, blob, pressure)
+        : given_sealed_gas_pressure[blob];
     if (!math::IsFinite(gas_pressure)) {
-      return std::unexpected(ToEquationItemFailure(PressureError::kNotFinite, gas_pressure, first_cell_place));
+      const PressureError error =
+          given_sealed_gas_pressure == nullptr ? PressureError::kNotFinite : PressureError::kBadInput;
+      return std::unexpected(ToEquationItemFailure(error, gas_pressure, first_cell_place));
     }
     const SealedGasRowResult row =
         ComputeSealedGasRowOfBlob(record, blob, equations.step_duration, gas_pressure, velocity);
@@ -1431,11 +1688,14 @@ std::expected<void, PressureFailure> CheckInputsOfFlowImbalance(
   return {};
 }
 
-}  // namespace
-
-std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
+// For this file only: CheckFlowImbalance with the pressure of each sealed gas blob recovered from `pressure` (null
+// `given_sealed_gas_pressure`) or read from `given_sealed_gas_pressure` (Pa, by blob, one value for each blob).
+// clang-tidy: the pressure, the blob pressures and the velocity are three arrays of the call, named for what they hold.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfBlobPressures(
     const PressureEquations& equations,
     const grid::CellValues<double>& pressure,
+    const double* given_sealed_gas_pressure,
     const grid::FaceValues<double>& velocity,
     const SolveSettings& settings,
     PressureBuffers& buffers
@@ -1508,7 +1768,7 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
   }
   // Step 3b: the row of each sealed gas blob, from the pressure and the velocity alone. Not in the sums of the cells.
   const std::expected<SealedGasRates, PressureFailure> gas_rates =
-      ComputeRatesOfSealedGasBlobs(equations, pressure.data(), velocity.data(), settings);
+      ComputeRatesOfSealedGasBlobs(equations, pressure.data(), given_sealed_gas_pressure, velocity.data(), settings);
   if (!gas_rates.has_value()) {
     return std::unexpected(gas_rates.error());
   }
@@ -1547,6 +1807,46 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
     );
   }
   return report;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+}  // namespace
+
+std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    const grid::FaceValues<double>& velocity,
+    const SolveSettings& settings,
+    PressureBuffers& buffers
+) {
+  return CheckFlowImbalanceOfBlobPressures(equations, pressure, nullptr, velocity, settings, buffers);
+}
+
+std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    const Buffer<double>& sealed_gas_pressure,
+    const grid::FaceValues<double>& velocity,
+    const SolveSettings& settings,
+    PressureBuffers& buffers
+) {
+  if (const std::expected<void, PressureFailure> checked =
+          CheckInputsOfFlowImbalance(equations, pressure, velocity, settings, buffers);
+      !checked.has_value()) {
+    return std::unexpected(checked.error());
+  }
+  if (const std::expected<void, PressureFailure> sized = CheckSealedGasBuffer(equations, sealed_gas_pressure);
+      !sized.has_value()) {
+    return std::unexpected(sized.error());
+  }
+  return CheckFlowImbalanceOfBlobPressures(
+      equations,
+      pressure,
+      equations.sealed_gas_blob_count > 0 ? sealed_gas_pressure.data() : nullptr,
+      velocity,
+      settings,
+      buffers
+  );
 }
 
 std::expected<void, PressureFailure> ApplyZeroMeanToSealedBlobs(

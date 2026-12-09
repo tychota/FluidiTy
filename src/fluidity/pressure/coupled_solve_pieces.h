@@ -13,9 +13,11 @@
 //
 // The rules of pressure/flow_imbalance.h hold here too: kWrongStageOrder on equations that are not current,
 // kWrongGridVersion on arrays of another grid version, unspecified outputs after a failure, every array on the
-// processor of the equations (the CPU or the GPU). The forms below have no blob buffer. They accept equations with no
-// sealed gas blob only: given equations whose sealed_gas_blob_count is above 0 they return kBadInput and write nothing,
-// since the far-end pressure of a blob connection is an input they lack. Blocking-material faces are accepted: the
+// processor of the equations (the CPU or the GPU). The forms without a blob buffer accept equations with no sealed gas
+// blob only: given equations whose sealed_gas_blob_count is above 0 they return kBadInput and write nothing, since the
+// far-end pressure of a blob connection is an input they lack. The forms with a blob buffer (the second group below)
+// carry the blobs: one value for each sealed gas blob of the equations, entries [0, sealed_gas_blob_count), and no
+// kBadInput comes from a blob or a material face in the equations. Blocking-material faces are accepted: the
 // volume error adds each face's flow after the pressure, g (p_low - p_high) from its low end to its high end (an
 // unsolved end at pressure 0; kLeftOut counts the same pressure part and no velocity before pressure), and the own
 // weight adds g = step_duration blocked_area^2 / face_mass for each solved end of each face, not multiplied by any
@@ -25,11 +27,11 @@
 //   given terms   see GivenTerms
 //   start pressure the first guess of a solve: the carried pressure in the cells that have an equation, 0 elsewhere
 // Owns:    GivenTerms (declared in pressure/solve_pieces_steps.h), ComputePressurePush (with given terms),
-//          ComputeVolumeError, ComputeOwnWeight, ComputeStartPressure, ComputeWasSolved,
-//          ApplyZeroMeanToSealedBlobs, ApplyPressureOffset
-// Uses:    CPU-only guard (base/cpu_only.h), GivenTerms (pressure/solve_pieces_steps.h), CellValues, FaceValues
-//          (grid/grid_values.h), PressureEquations (pressure/pressure_equations.h), PressureBuffers
-//          (pressure/pressure_buffers.h), PressureFailure (pressure/pressure_error.h)
+//          ComputeVolumeError, ComputeOwnWeight, ComputeStartPressure (each also with a blob buffer),
+//          ComputeBlockingMaterialVelocities, ComputeWasSolved, ApplyZeroMeanToSealedBlobs, ApplyPressureOffset
+// Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), GivenTerms (pressure/solve_pieces_steps.h),
+//          CellValues, FaceValues (grid/grid_values.h), PressureEquations (pressure/pressure_equations.h),
+//          PressureBuffers (pressure/pressure_buffers.h), PressureFailure (pressure/pressure_error.h)
 // Implementation uses: the steps of pressure/solve_pieces_steps.h, the arrays that PressureEquations::arrays points at
 // Used by: the joint solve of velocity and pressure (viscosity), the pressure solve and the tests
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure-solve>
@@ -41,7 +43,9 @@
 
 #include <cstdint>
 #include <expected>
+#include <span>
 
+#include "fluidity/base/buffer.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equations.h"
@@ -135,6 +139,111 @@ std::expected<void, PressureFailure> ComputeOwnWeight(
 //        On failure `pressure` holds unspecified values.
 std::expected<void, PressureFailure>
 ComputeStartPressure(const PressureEquations& equations, grid::CellValues<double>& pressure);
+
+// ---- The forms with a blob buffer ----
+//
+// One value for each sealed gas blob of the equations, entries [0, sealed_gas_blob_count) of a buffer on the equations'
+// processor: Pa above the atmosphere (pressure), m3/s (volume error) and m3/(Pa s) (own weight). A blob buffer shorter
+// than the count: kBadInput, no output written (a buffer longer than the count keeps its other entries); a blob buffer
+// on another processor than the equations' while the count is above 0: kRunOnCallFailed. A blob connection's far end,
+// the air end of a connection to a sealed gas blob, is at q_j + reference_pressure, with q_j the blob's pressure
+// (GivenTerms::kLeftOut: the reference counts as zero). Equations on the GPU hold no blob (blobs are built on the CPU
+// only), so there the forms do what the forms without a blob buffer do and read no blob value. The cell values are
+// those of the forms without a blob buffer, bit for bit, for equations with no blob.
+
+// As ComputePressurePush above, with the far end of each blob connection at sealed_gas_pressure[j] +
+// reference_pressure (kIncluded) or sealed_gas_pressure[j] (kLeftOut).
+//
+// Units: pressures in Pa, push in N s.
+// Example: the spring step (cell at 0.25 Pa under a blob at 0.5 Pa, step 1 s, open area 1 m2, reference 0): the push
+//   of the connection to the blob is 1 x 1 x (0.25 - 0.5) = -0.25 N s; with a reference pressure of 0.1 Pa, kIncluded
+//   gives 1 x 1 x (0.25 - 0.6) = -0.35 N s and kLeftOut -0.25 N s.
+// Requires: as ComputePressurePush above; `sealed_gas_pressure` holds a finite value for each blob.
+// Fails: as ComputePressurePush above, with kBadInput for a blob buffer shorter than the blob count or a blob
+//        pressure that is not finite, and not for the blobs of the equations. On failure `push` holds unspecified
+//        values.
+std::expected<void, PressureFailure> ComputePressurePush(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    const Buffer<double>& sealed_gas_pressure,
+    GivenTerms given_terms,
+    grid::FaceValues<double>& push
+);
+
+// As ComputeVolumeError above for the cells; and for each sealed gas blob j its volume error (m3/s, section 5 C2):
+//   kIncluded  inflow_j(velocity) + heat_volume_rate + boundary_volume_rate - S_j (q_j - c_j)
+//   kLeftOut   inflow_j(velocity) - S_j q_j, the open areas only: no solid volume rate, no heat or boundary rate, no c
+// with q_j = sealed_gas_pressure[j], c_j the blob's pressure_above_atmosphere, S_j its squeeze allowance (m3/(Pa s))
+// and inflow_j the sum over the blob's connections, by the per-group rule of design step 20, of - s (open_area velocity
+// [+ solid_volume_rate]), s = +1 when the air end of the connection is its low end, else -1.
+//
+// Example: the spring step with 0.5 m/s on both pieces, S = 1, c = 0: inflow 0.5; q = 0.5 gives 0, q = 0.6 gives -0.1
+//   m3/s for both given terms.
+// Requires: as ComputeVolumeError above; the two blob buffers are not one array.
+// Fails: as ComputeVolumeError above, with kBadInput for a blob buffer shorter than the blob count, a blob pressure
+// that
+//        is not finite, or both blob buffers being one array; kNotFinite also for a blob's error (cell_index the
+//        blob's first cell). On failure both outputs hold unspecified values.
+std::expected<void, PressureFailure> ComputeVolumeError(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    const Buffer<double>& sealed_gas_pressure,
+    const grid::FaceValues<double>& velocity,
+    GivenTerms given_terms,
+    grid::CellValues<double>& volume_error,
+    Buffer<double>& sealed_gas_volume_error
+);
+
+// As ComputeOwnWeight above for the cells; and for each sealed gas blob j: S_j + the sum over its connections of
+// flow_per_pressure x connection_scale, by the per-group rule of design step 20 (m3/(Pa s)). A null scale gives
+// S_j + sum of g, the divisor D_j of the build, bit for bit.
+//
+// Example: the spring step (S = 1, g = 2 on the blob's one connection): scale 0.5 gives 1 + 2 x 0.5 = 2; a null scale
+//   gives 3.
+// Requires: as ComputeOwnWeight above.
+// Fails: as ComputeOwnWeight above, with kBadInput for a blob buffer shorter than the blob count and not for the blobs
+//        of the equations; kNotFinite also for a blob's weight (cell_index the blob's first cell). On failure both
+//        outputs hold unspecified values.
+std::expected<void, PressureFailure> ComputeOwnWeight(
+    const PressureEquations& equations,
+    const grid::FaceValues<double>* connection_scale,
+    grid::CellValues<double>& own_weight,
+    Buffer<double>& sealed_gas_own_weight
+);
+
+// As ComputeStartPressure above for the cells; and for each sealed gas blob j its carried pressure c_j,
+// pressure_above_atmosphere (Pa above the atmosphere).
+//
+// Example: a blob carried at 0.3 Pa: sealed_gas_pressure[0] = 0.3.
+// Requires: as ComputeStartPressure above.
+// Fails: as ComputeStartPressure above, with kBadInput for a blob buffer shorter than the blob count and not for the
+//        blobs of the equations. On failure both outputs hold unspecified values.
+std::expected<void, PressureFailure> ComputeStartPressure(
+    const PressureEquations& equations,
+    grid::CellValues<double>& pressure,
+    Buffer<double>& sealed_gas_pressure
+);
+
+// Writes the velocity after pressure of every blocking-material face (m/s along +axis), in input order: the face's
+// velocity before pressure + (step_duration blocked_area / face_mass) (p_low - p_high), an end that is no equation cell
+// at pressure 0. The values SolvePressure writes as SolvedArrays::blocking_material_velocity_after_pressure, from
+// `pressure` alone.
+//
+// Example: the velocity before pressure 0 m/s, step 0.01 s, blocked area 0.01 m2, face mass 0.5 kg, 3000 Pa in the low
+//   cell and a solid cell above: 0 + 2e-4 x 3000 = 0.6 m/s.
+// Requires: `pressure` is on the equations' processor, bound to the equations' grid version and block count, and holds
+//   a finite value in the cell of each solved end of a face; `velocity_after_pressure` holds one value for each face.
+// Fails: kWrongStageOrder   `equations` is not the build its buffers hold
+//        kWrongGridVersion  `pressure` is bound to another grid version or block count
+//        kRunOnCallFailed   the equations and `pressure` are not on one processor that can run
+//        kBadInput          `velocity_after_pressure` does not hold one value for each face (nothing is written)
+//        kNotFinite         a velocity that is not finite (face_piece_index the face's piece)
+//        On failure `velocity_after_pressure` holds unspecified values, except for kBadInput.
+std::expected<void, PressureFailure> ComputeBlockingMaterialVelocities(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    std::span<double> velocity_after_pressure
+);
 
 // Writes what transfer reads after the solve. was_solved: 1 at each face place that holds a CellConnection (a face
 // piece with open_area > 0 touching an equation cell), else 0; cell_was_solved: 1 at each cell place that holds a

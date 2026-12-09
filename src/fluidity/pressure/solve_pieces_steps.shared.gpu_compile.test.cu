@@ -5,10 +5,11 @@
 // ComputeOpenFlowOfConnection, ComputeFlowChangeOfConnection, ApplyFlowToEnds, ComputeOwnWeightTermOfConnection,
 // ApplyTermToEnds, ComputeVolumeErrorOfEquation, ComputeCheckedSum, ComputeVolumeErrorRate,
 // ComputeIsAboveVolumeErrorLimit, the three failure keys, the gathers over the cells of a thread for each equation
-// (ComputeFlowOfEquation and its callers), the stop rule's terms, the blob means, the sealed gas blob's pressure, row
-// and right side term, the velocity of a blocking-material face and every per-thread step (the functions named ...At)
-// in GPU code. A shared header that includes a CPU-only header fails to compile in the CUDA container. That compile is
-// the proof; the test only takes the function's address, which needs no GPU.
+// (ComputeFlowOfEquation and its callers), the stop rule's terms, the blob means, the sealed gas blob's pressure, row,
+// volume error, own weight and right side term, the push of a connection to a blob, the velocity of a blocking-material
+// face and every per-thread step (the functions named ...At) in GPU code. A shared header that includes a CPU-only
+// header fails to compile in the CUDA container. That compile is the proof; the test only takes the function's address,
+// which needs no GPU.
 
 #include <gtest/gtest.h>
 
@@ -40,9 +41,14 @@ __global__ void ApplyEverySolvePieceStep(
       GivenTerms::kLeftOut
   );
   const double velocity_at_face = velocity[connection.face_piece_index.value];
+  const PieceValue blob_push =
+      ComputePushOfBlobConnection(*arrays, pressure, connection, pressure_at_end, step_duration, GivenTerms::kLeftOut);
+  const PieceValue end_push =
+      ComputePushOfEndPressures(connection, pressure_at_end, 1.0, step_duration, GivenTerms::kIncluded);
   const PieceValue open_flow = ComputeOpenFlowOfConnection(connection, velocity_at_face);
   const PieceValue term = ComputeOwnWeightTermOfConnection(connection, connection_scale);
-  values[item] = pressure_at_end + ComputeFaceInertiaOfConnection(connection, step_duration).value
+  values[item] = pressure_at_end + blob_push.value + end_push.value
+      + ComputeFaceInertiaOfConnection(connection, step_duration).value
       + ComputePushOfConnection(*arrays, pressure, connection, step_duration, GivenTerms::kIncluded).value
       + ComputeVelocityChangeOfConnection(*arrays, pressure, connection, step_duration).value + open_flow.value
       + ComputeFlowChangeOfConnection(connection, velocity_at_face).value + term.value
@@ -122,6 +128,10 @@ __global__ void ApplyEveryEquationStep(
   cell_values[item] += ComputeSealedGasRightSideOfCell(*arrays, item)
       + ComputeSealedGasPressureOfBlob(*arrays, item, pressure) + gas_row.volume_error + gas_row.rate
       + ComputeMaterialVelocityOfFace(*arrays, item, pressure);
+  cell_values[item] +=
+      ComputeSealedGasVolumeErrorOfBlob(*arrays, item, step_duration, cell_values[item], velocity, GivenTerms::kLeftOut)
+          .value
+      + ComputeSealedGasOwnWeightOfBlob(*arrays, item, step_duration, connection_scale).value;
   failure_keys[item] = key;
 }
 
