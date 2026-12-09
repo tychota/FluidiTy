@@ -1,0 +1,54 @@
+tests/pressure/liquid_surface_at_closed_walls.test.cc
+  s_692660330c23af::t_2a88e10c277cd4 1-388
+  s_692660330c23af::t_b42ed75c7d14f3 389-402
+src/fluidity/pressure/testing/curvature_cells_reference.test.cc
+  s_692660330c23af::t_14561a8065ea59 241,245-260,265,290-292,295,298-300,305
+  s_692660330c23af::t_78c21dce1210a8 240,242-244,261-264,266-289,293-294,296-297,301-304
+src/fluidity/pressure/testing/curvature_cells_reference.cc
+  s_692660330c23af::t_54b35537474ac9 139-140
+  s_692660330c23af::t_4d9914c9ea4979 47-48,92-93,125-138,141-149,155-164,178,180-187,190-192,204-205,212-214,315-316,319,327-328,330,336-337,339,347-348,350-351,385,390
+docs/glossary.md
+  s_692660330c23af::t_85c679e06a3cef 241-242,246
+docs/known-open-physics.md
+  s_692660330c23af::t_3c947a1e2a9683 19
+docs/method-paper/fluidity-method.typ
+  s_692660330c23af::t_82ba20bd772e17 4373-4376,4390-4403
+src/fluidity/pressure/distance_to_surface_steps.h
+  s_692660330c23af::t_6b5039038853ad 49-55,67-68,118-119,146-147,898-902,911-923,925-926,929-941,953-959,964,983-991,997-998,1000,1003-1005,1053-1056,1060-1062,1111-1114,1120-1121,1131,1133-1137,1139-1141,1144-1150,1152
+src/fluidity/pressure/liquid_surface.distance.test.cc
+  s_692660330c23af::t_09356424e90d37 675-722
+src/fluidity/pressure/liquid_surface.h
+  s_692660330c23af::t_73d2a327e9aa60 42-43,143-144,207-208
+src/fluidity/pressure/liquid_surface_steps.h
+  s_692660330c23af::t_437b237d06d24a 527-533,536-537,550-552,555-557
+src/fluidity/pressure/smoothed_distance_math.h
+  s_692660330c23af::t_ec014fa19703b8 221-222
+src/fluidity/pressure/testing/curvature_cells_reference.h
+  s_692660330c23af::t_e8071ac3b05d76 28-31,44,50,63-67,75-76,92-93,103-104,115-116,136-137
+src/fluidity/pressure/testing/distance_to_surface_scenes.cc
+  s_692660330c23af::t_168d45b8dfd3f8 3-4,573-709
+src/fluidity/pressure/testing/distance_to_surface_scenes.h
+  s_692660330c23af::t_3350c348877e25 27-28,45,218-254
+tests/pressure/CMakeLists.txt
+  s_692660330c23af::t_43dc24a9e93bdf 501-512
+tests/pressure/distance_to_surface_sets.test.cc
+  s_692660330c23af::t_f21939ef2944b3 20,52,119-165,173-174,181-182,189-192,204,277-280,310,341-349,351-358,366-367,375,389,394-401,404,406,422,501-502,508,512,519-544,546
+tests/pressure/smoothed_distance.test.cc
+  s_692660330c23af::t_fb04fd8f61cbd3 455-456,464-473,485-509,641-643,662-737,775-777,801-813,821-823
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "0d2f5063ce26605bc8e33bfeb3b7680e55097b5e",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
