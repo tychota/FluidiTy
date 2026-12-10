@@ -283,8 +283,8 @@ TEST(ComputeVolumeError, GivenMaterialVelocity_IncludedCountsTheFlowOfTheGivenVe
   ASSERT_TRUE(moving.has_value());
   const CoupledVelocities coupled = {.blocking_material_velocity = &*moving};
   ASSERT_TRUE(ComputeCoupledVolumeError(cells.equations, arrays, coupled, GivenTerms::kIncluded).has_value());
-  CheckNearRelative(arrays.volume_error->values.data()[cells.low_place], -0.002, 1e-14);
-  CheckNearRelative(arrays.volume_error->values.data()[cells.high_place], 0.002, 1e-14);
+  CheckNearRelative(arrays.volume_error->values.data()[cells.low_place], -0.002, 1e-15);
+  CheckNearRelative(arrays.volume_error->values.data()[cells.high_place], 0.002, 1e-15);
   ASSERT_TRUE(ComputeCoupledVolumeError(cells.equations, arrays, coupled, GivenTerms::kLeftOut).has_value());
   CheckNearRelative(arrays.volume_error->values.data()[cells.low_place], -0.003, 1e-15);
   CheckNearRelative(arrays.volume_error->values.data()[cells.high_place], 0.003, 1e-15);
@@ -801,8 +801,33 @@ TEST(CheckFlowImbalance, CoupledVelocitiesChecked_FreeSolidAfterTheSolve) {
   );
   ASSERT_TRUE(eliminated.has_value());
   ASSERT_TRUE(coupled.has_value());
-  EXPECT_NEAR(coupled->equation_error_norm, eliminated->equation_error_norm, 1e-12 * 0.005);
-  EXPECT_NEAR(coupled->max_volume_error_rate, eliminated->max_volume_error_rate, 1e-12);
+  // The two checks add the solid's flow in two ways (given xi, or recovered from the pressure), so their reports agree
+  // up to the rounding of that flow: the scale is the flow itself, in m3/s, and, per cell volume, in 1/s. The remaining
+  // report fields are exact (the same cell) or sums of the same errors times the step duration.
+  const double solid_flow_scale =
+      std::abs(ComputeMotionFlowOfPush(push, after_solve.data(), cell.motion_before_pressure.data()));
+  ASSERT_GT(solid_flow_scale, 0.0);
+  constexpr double kCellVolume = 0.1 * 0.1 * 0.1;  // m3, the cell of 0.1 m.
+  constexpr double kRoundingFraction = 1e-12;
+  const double step_duration = cell.equations.step_duration;
+  EXPECT_NEAR(coupled->equation_error_norm, eliminated->equation_error_norm, kRoundingFraction * solid_flow_scale);
+  EXPECT_NEAR(
+      coupled->max_volume_error_rate,
+      eliminated->max_volume_error_rate,
+      kRoundingFraction * solid_flow_scale / kCellVolume
+  );
+  EXPECT_EQ(coupled->worst_cell_index.value, eliminated->worst_cell_index.value);
+  EXPECT_NEAR(
+      coupled->net_volume_change,
+      eliminated->net_volume_change,
+      kRoundingFraction * solid_flow_scale * step_duration
+  );
+  EXPECT_NEAR(
+      coupled->total_volume_change,
+      eliminated->total_volume_change,
+      kRoundingFraction * solid_flow_scale * step_duration
+  );
+  EXPECT_EQ(coupled->max_sealed_gas_volume_error_rate, eliminated->max_sealed_gas_volume_error_rate);
   const auto turned = CheckFlowImbalance(
       cell.equations,
       pressure->values,

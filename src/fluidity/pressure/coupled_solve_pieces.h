@@ -23,12 +23,13 @@
 // weight adds g = step_duration blocked_area^2 / face_mass for each solved end of each face, not multiplied by any
 // connection_scale, after the connections in ascending face_piece_index.
 //
+// The joint solve of velocity and pressure takes the material faces and the free solids as velocity unknowns, not
+// eliminated: CoupledVelocities gives their velocities to the forms below (the third group), whose cell equations then
+// hold the given flow of each face and solid and never a velocity recovered from the pressure.
+//
 // Words:
 //   given terms   see GivenTerms
 //   start pressure the first guess of a solve: the carried pressure in the cells that have an equation, 0 elsewhere
-//          The joint solve of velocity and pressure takes the material faces and the free solids as velocity unknowns,
-//          not eliminated: CoupledVelocities gives their velocities to the forms below (the third group), whose cell
-//          equations then hold the given flow of each face and solid and never a velocity recovered from the pressure.
 // Owns:    GivenTerms (declared in pressure/solve_pieces_steps.h), ComputePressurePush (with given terms),
 //          ComputeVolumeError, ComputeOwnWeight, ComputeStartPressure (each also with a blob buffer),
 //          ComputeBlockingMaterialVelocities, CoupledVelocities, ComputeVolumeError, ComputeCoupledPush,
@@ -269,8 +270,9 @@ std::expected<void, PressureFailure> ComputeBlockingMaterialVelocities(
 //   meets F > 0 and the equations' free_solid_motion_before_pressure does not hold 6 F numbers (it is empty); or for a
 //   value that is not finite (face_piece_index the face's piece for a material velocity). kRunOnCallFailed when a
 //   buffer that is read or written is on another processor than the equations; the equations on the GPU with free
-//   solids (free-solid motions are read on the CPU only). A null pointer with a count of 0 is accepted. Every buffer is
-//   on the equations' processor.
+//   solids (free-solid motions are read on the CPU only), before any read of a given buffer. A null pointer with a
+//   count of 0 is accepted.
+// Requires: every buffer is on the equations' processor.
 struct CoupledVelocities {
   const Buffer<double>* blocking_material_velocity = nullptr;  // m/s along +axis, one for each BlockingMaterialFace.
   const Buffer<double>* free_solid_motion = nullptr;  // V (m/s) then Omega (rad/s), 6 for each free solid.
@@ -282,7 +284,7 @@ struct CoupledVelocities {
 // velocity and s_e = +1 at the low end of the face's piece, -1 at the high end, whatever `pressure` is: no term g
 // (p_low - p_high) is added to a given w. Each cell gets, for each FreeSolidPush entry e of the equations (ascending
 // solid_index, after the material faces and before the blob terms), -push_e . (xi - xi_before) (kIncluded, xi_before
-// the equations' free_solid_ motion_before_pressure) or -push_e . xi (kLeftOut), with push_e = (force_per_pressure,
+// the equations' free_solid_motion_before_pressure) or -push_e . xi (kLeftOut), with push_e = (force_per_pressure,
 // torque_per_pressure).
 //
 // Sign of the free-solid term: it is the one that gives step 15's term +dt push^T G push in SolvePressure's operator.

@@ -165,6 +165,8 @@ CheckGivenMaterialVelocities(const PressureEquations& equations, const Buffer<do
       !sized.has_value()) {
     return std::unexpected(sized.error());
   }
+  // Blocking-material faces are built on the CPU only, so these reads are on the host; a form that reads a buffer of
+  // a count that GPU equations can hold (a free-solid motion) must return kRunOnCallFailed first.
   for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
     const double face_velocity = material_velocity->data()[face];
     if (!math::IsFinite(face_velocity)) {
@@ -178,15 +180,40 @@ CheckGivenMaterialVelocities(const PressureEquations& equations, const Buffer<do
   return material_velocity->data();
 }
 
+// For this file only: the checks of the free-solid pushes that the equations view (they are the caller's memory): each
+// names a solid and an equation of these equations (kBadInput, magnitude the push's position), and the pushes are in
+// the order the build gives them, ascending solid_index then equation_index, as SolvePressure checks (kBadInput,
+// magnitude the position of the first push out of order), since the sums of a solid take its pushes as one consecutive
+// run.
+std::expected<void, PressureFailure> CheckCoupledFreeSolidPushes(const PressureEquations& equations) {
+  const EquationArrays& record = *equations.arrays;
+  const std::span<const FreeSolidPush> pushes = equations.free_solid_pushes;
+  for (std::size_t push = 0; push < pushes.size(); ++push) {
+    const bool is_in_range =
+        pushes[push].solid_index < record.free_solid_count && pushes[push].equation_index < record.equation_count;
+    const bool is_in_order = push == 0 || pushes[push - 1].solid_index < pushes[push].solid_index
+        || (pushes[push - 1].solid_index == pushes[push].solid_index
+            && pushes[push - 1].equation_index <= pushes[push].equation_index);
+    if (!is_in_range || !is_in_order) {
+      return BuildFailure(PressureError::kBadInput, static_cast<double>(push));
+    }
+  }
+  return {};
+}
+
 // For this file only: the checks of the free-solid motions, for equations that hold free solids: the pointer is not
-// null, the buffer holds 6 numbers for each solid on the equations' processor, every number is finite, and the pushes
-// the equations view name a solid and an equation of these equations (they are the caller's memory).
+// null, the equations are on the CPU (the motions are read here, and a buffer on the equations' processor is a device
+// buffer on the GPU, so kRunOnCallFailed comes before any read of it), the buffer holds 6 numbers for each solid on the
+// equations' processor, every number is finite, and the pushes are in range and in order.
 std::expected<const double*, PressureFailure>
 CheckGivenFreeSolidMotion(const PressureEquations& equations, const Buffer<double>* free_solid_motion) {
   const EquationArrays& record = *equations.arrays;
   const std::size_t motion_count = std::size_t{6} * record.free_solid_count;
   if (free_solid_motion == nullptr) {
     return BuildFailure(PressureError::kBadInput);
+  }
+  if (record.run_on != RunOn::kCpu) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
   }
   if (const std::expected<void, PressureFailure> sized =
           CheckCoupledBuffer(equations, *free_solid_motion, motion_count);
@@ -198,11 +225,9 @@ CheckGivenFreeSolidMotion(const PressureEquations& equations, const Buffer<doubl
       return BuildFailure(PressureError::kBadInput, free_solid_motion->data()[entry]);
     }
   }
-  const std::span<const FreeSolidPush> pushes = equations.free_solid_pushes;
-  for (std::size_t push = 0; push < pushes.size(); ++push) {
-    if (pushes[push].solid_index >= record.free_solid_count || pushes[push].equation_index >= record.equation_count) {
-      return BuildFailure(PressureError::kBadInput, static_cast<double>(push));
-    }
+  if (const std::expected<void, PressureFailure> pushes_checked = CheckCoupledFreeSolidPushes(equations);
+      !pushes_checked.has_value()) {
+    return std::unexpected(pushes_checked.error());
   }
   return free_solid_motion->data();
 }
@@ -1307,10 +1332,7 @@ std::expected<void, PressureFailure> ComputeVolumeError(
   }
 #if defined(FLUIDITY_HAS_GPU)
   if (ComputeIsOnGpu(equations)) {
-    // The motion of a free solid is read on the CPU only. Equations on the GPU hold no material face and no blob.
-    if (equations.arrays->free_solid_count > 0) {
-      return BuildFailure(PressureError::kRunOnCallFailed);
-    }
+    // Equations on the GPU hold no material face, no blob and (CheckGivenFreeSolidMotion) no free solid here.
     return ComputeVolumeErrorOnGpuArrays(equations, pressure, velocity, given_terms, volume_error);
   }
 #endif
@@ -1393,12 +1415,11 @@ std::expected<void, PressureFailure> ComputeCoupledPush(
       !sized.has_value()) {
     return sized;
   }
-  const std::span<const FreeSolidPush> pushes = equations.free_solid_pushes;
-  for (std::size_t push = 0; push < pushes.size(); ++push) {
-    if (pushes[push].solid_index >= record.free_solid_count || pushes[push].equation_index >= record.equation_count) {
-      return BuildFailure(PressureError::kBadInput, static_cast<double>(push));
-    }
+  if (const std::expected<void, PressureFailure> pushes_checked = CheckCoupledFreeSolidPushes(equations);
+      !pushes_checked.has_value()) {
+    return pushes_checked;
   }
+  const std::span<const FreeSolidPush> pushes = equations.free_solid_pushes;
   const bool is_one_array =
       record.material_face_count > 0 && motion_count > 0 && blocking_material_push.data() == free_solid_push.data();
   if (is_one_array) {
@@ -2086,8 +2107,9 @@ std::expected<void, PressureFailure> CheckInputsOfFlowImbalance(
 // `given_sealed_gas_pressure`) or read from `given_sealed_gas_pressure` (Pa, by blob, one value for each blob), and
 // with the material faces and the free solids eliminated (`given` holds null pointers) or given (the pointers of
 // `given`: the cells' equations then use the given velocities and the check adds no free-solid term recovered from
-// `pressure`). clang-tidy: the pressure, the blob pressures and the velocity are three arrays of the call, named for
-// what they hold. NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// `pressure`).
+// clang-tidy: the pressure, the blob pressures and the velocity are three arrays of the call, named for what they hold.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfBlobPressures(
     const PressureEquations& equations,
     const grid::CellValues<double>& pressure,
@@ -2278,10 +2300,8 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
   if (!given.has_value()) {
     return std::unexpected(given.error());
   }
-  // The free solids' motion is read on the CPU: equations on the GPU with free solids have no coupled check yet.
-  if (equations.arrays->free_solid_count > 0 && equations.arrays->run_on != RunOn::kCpu) {
-    return BuildFailure(PressureError::kRunOnCallFailed);
-  }
+  // Equations on the GPU with free solids have no coupled check yet: CheckGivenFreeSolidMotion returned
+  // kRunOnCallFailed above, before it read a motion.
   return CheckFlowImbalanceOfBlobPressures(
       equations,
       pressure,

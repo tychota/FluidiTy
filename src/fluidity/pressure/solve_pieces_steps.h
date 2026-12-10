@@ -893,8 +893,9 @@ FLUIDITY_CPU_AND_GPU inline double ComputePushOfMaterialFace(
 // push_e p_e. The cell of push e then has the volume error ... - push_e . dt G P, so the coefficient of p_e' in the
 // error of cell e is -dt push_e^T G push_e', that is minus the operator's +dt push^T G push (error = b - A p). The
 // caller subtracts this flow from the cell's volume error and the given xi reproduces that term when xi = xi_before +
-// dt G P. Requires: `free_solid_motion` holds 6 numbers for the solid of the push (finite), and the same for the motion
-//   before pressure when it is given.
+// dt G P.
+// Requires: `free_solid_motion` holds 6 numbers for the solid of the push (finite), and the same for the motion before
+//   pressure when it is given.
 FLUIDITY_CPU_AND_GPU inline double ComputeMotionFlowOfPush(
     const FreeSolidPush& push,
     const double* free_solid_motion,

@@ -253,7 +253,7 @@ TEST(CoupledSolvePieces, SealedGasBlobSqueezeWithSolidVolumeRate) {
   // on the upper connection, q = 0.5 Pa, c = 0 and 0.5 m/s on both pieces. The blob's inflow is A u + solid volume rate
   // = 0.5 + 0.1 = 0.6 m3/s. kIncluded: E = 0.6 - 2 x (0.5 - 0) = -0.4 m3/s. kLeftOut leaves the solid volume rate out
   // and keeps the whole squeeze term S q: E = 0.5 - 2 x 0.5 = -0.5 m3/s. A form that dropped S (or took S = 1) would
-  // give -0.1 and 0 for the two.
+  // give +0.1 and 0 for the two.
   SpringStep spring;
   ASSERT_TRUE(BuildSpringStep(0.0, spring));
   spring.blobs[0].gas_volume = 2.8;
