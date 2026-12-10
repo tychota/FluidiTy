@@ -198,17 +198,14 @@ CheckArraysHoldTheGrid(const EquationInputs& inputs, const PressureBuffers& buff
 }
 
 // For this file only: step 5b. Checks the list of blocking-material faces before the first write: it fits the buffers
-// (at most max_blocking_material_faces), it is on a CPU grid (the GPU half comes later: kRunOnCallFailed), every face
-// piece is below the face places of the grid, and the faces ascend by (face_piece_index, material_set), each pair once.
-// kBadInput at the first failing face's piece, or with the count as magnitude when the list is too long.
+// (at most max_blocking_material_faces), every face piece is below the face places of the grid, and the faces ascend by
+// (face_piece_index, material_set), each pair once. The list is CPU memory on either processor. kBadInput at the first
+// failing face's piece, or with the count as magnitude when the list is too long.
 std::expected<void, PressureFailure>
 CheckMaterialFacesAreListed(const EquationInputs& inputs, const PressureBuffers& buffers) {
   const std::span<const BlockingMaterialFace> faces = inputs.blocking_material_faces;
   if (faces.empty()) {
     return {};
-  }
-  if (inputs.grid->run_on() != RunOn::kCpu) {
-    return BuildFailure(PressureError::kRunOnCallFailed, static_cast<double>(faces.size()));
   }
   const PressureArrays& arrays = ToPressureArrays(buffers);
   const bool do_faces_fit = faces.size() <= arrays.blocking_material_faces.size()
@@ -275,13 +272,16 @@ std::expected<void, PressureFailure> CheckSealedGasBlobValues(const SealedGasBlo
 }
 
 // For this file only: step 5c. Checks the gas group of the sealed blobs before the first write, in this order:
-//   - the grid and both gas arrays are on the CPU (kRunOnCallFailed before any host read of an array);
+//   - on a CPU grid, both gas arrays are on the CPU (kRunOnCallFailed before any host read of an array);
 //   - the list fits the buffers and the cell places (kBadInput, the count as magnitude);
 //   - each blob's values are valid (CheckSealedGasBlobValues);
 //   - every blob index of the cell array is kNoBlob or below the list's size (kBadInput at the first such cell place,
 //     the index as magnitude);
 //   - the first_cell_index of each blob is a cell place that the cell array gives to that blob (kBadInput, with that
 //     place as cell_index and as magnitude).
+// The list of blobs is CPU memory on either processor, so the first three checks run here. On a GPU grid the arrays are
+// GPU memory, so the last two run on the GPU, in the same order, after the processor check
+// (CheckSealedGasBlobListOnGpu).
 std::expected<void, PressureFailure>
 CheckSealedGasBlobsAreListed(const EquationInputs& inputs, const PressureBuffers& buffers) {
   const std::span<const SealedGasBlob> blobs = inputs.sealed_gas_blobs;
@@ -289,10 +289,11 @@ CheckSealedGasBlobsAreListed(const EquationInputs& inputs, const PressureBuffers
     return {};
   }
   // The host reads both arrays below, so each must be on the CPU before any read (CheckProcessors comes later).
+  const bool is_grid_on_gpu = inputs.grid->run_on() != RunOn::kCpu;
   const bool are_gas_arrays_on_cpu = inputs.sealed_gas_blob_of_cell->run_on() == RunOn::kCpu
       && (inputs.gas_pressure_above_background == nullptr
           || inputs.gas_pressure_above_background->run_on() == RunOn::kCpu);
-  if (inputs.grid->run_on() != RunOn::kCpu || !are_gas_arrays_on_cpu) {
+  if (!is_grid_on_gpu && !are_gas_arrays_on_cpu) {
     return BuildFailure(PressureError::kRunOnCallFailed, static_cast<double>(blobs.size()));
   }
   const std::size_t cell_place_count =
@@ -313,6 +314,9 @@ CheckSealedGasBlobsAreListed(const EquationInputs& inputs, const PressureBuffers
     if (const std::expected<void, PressureFailure> valid = CheckSealedGasBlobValues(blob); !valid.has_value()) {
       return valid;
     }
+  }
+  if (is_grid_on_gpu) {
+    return {};
   }
   const std::uint32_t* blob_of_cell = inputs.sealed_gas_blob_of_cell->data();
   for (std::size_t cell_place = 0; cell_place < cell_place_count; ++cell_place) {
@@ -1271,11 +1275,143 @@ std::expected<GpuStages, PressureFailure> BuildGpuStages(const EquationCall& cal
       .state = std::move(*built),
       .arrays = &arrays,
   };
+  // The record of the build so far: what the launches that gather the faces of a cell or the connections of a blob
+  // read.
+  stages.work.record.tables = call.tables;
+  stages.work.record.cell_equations = arrays.cell_equations.data();
+  stages.work.record.connections = arrays.connections.data();
+  stages.work.record.equation_of_cell = arrays.equation_of_cell.data();
   if (const std::expected<void, PressureFailure> reset = CheckLaunch(ResetEquationStateOnGpu(stages.state.data()));
       !reset.has_value()) {
     return std::unexpected(reset.error());
   }
   return stages;
+}
+
+// For this file only: writes `values` to the first entries of `buffer` on the GPU; nothing for an empty list.
+template <BufferValue Value>
+std::expected<void, PressureFailure> WriteListToGpu(const std::vector<Value>& values, Buffer<Value>& buffer) {
+  if (values.empty()) {
+    return {};
+  }
+  if (const std::expected<void, BufferError> written = WriteBuffer<Value>(std::span<const Value>(values), buffer);
+      !written.has_value()) {
+    return BuildBufferFailure(written.error(), values.size() * sizeof(Value));
+  }
+  return {};
+}
+
+// For this file only: copies the lists of blocking-material faces and of sealed gas blobs (CPU memory) to the buffers'
+// own arrays on the GPU and points the call and the work at them: the call reads the faces, the work's record holds the
+// faces' arrays and the blobs, the writable views of the arrays that the material pass fills, the hubs and the blob
+// of each connection. Does nothing for a list that is empty.
+std::expected<void, PressureFailure>
+ApplyCouplingInputsOnGpu(const EquationInputs& inputs, GpuStages& stages, PressureArrays& arrays) {
+  EquationGpuWork& work = stages.work;
+  const auto face_count = static_cast<std::uint32_t>(inputs.blocking_material_faces.size());
+  if (face_count > 0) {
+    if (const std::expected<void, BufferError> written = WriteBuffer<BlockingMaterialFace>(
+            std::span<const BlockingMaterialFace>(inputs.blocking_material_faces),
+            arrays.blocking_material_faces
+        );
+        !written.has_value()) {
+      return BuildBufferFailure(written.error(), inputs.blocking_material_faces.size_bytes());
+    }
+    stages.call.blocking_material_faces = arrays.blocking_material_faces.data();
+    work.material_face_outputs = {
+        .coefficients = arrays.blocking_material_face_coefficients.data(),
+        .end_low = arrays.blocking_material_list_end_equations[0].data(),
+        .end_high = arrays.blocking_material_list_end_equations[1].data(),
+        .flow_low = arrays.blocking_material_list_end_flows[0].data(),
+        .flow_high = arrays.blocking_material_list_end_flows[1].data(),
+    };
+    work.record.material_faces = arrays.blocking_material_faces.data();
+    work.record.material_face_coefficients = work.material_face_outputs.coefficients;
+    work.record.material_face_end_low = work.material_face_outputs.end_low;
+    work.record.material_face_end_high = work.material_face_outputs.end_high;
+    work.record.material_face_count = face_count;
+  }
+  const auto blob_count = static_cast<std::uint32_t>(inputs.sealed_gas_blobs.size());
+  if (blob_count > 0) {
+    if (const std::expected<void, BufferError> written = WriteBuffer<SealedGasBlob>(
+            std::span<const SealedGasBlob>(inputs.sealed_gas_blobs),
+            arrays.sealed_gas_blobs
+        );
+        !written.has_value()) {
+      return BuildBufferFailure(written.error(), inputs.sealed_gas_blobs.size_bytes());
+    }
+    work.record.sealed_gas_blobs = arrays.sealed_gas_blobs.data();
+    work.record.sealed_gas_blob_count = blob_count;
+    work.record.blob_of_connection = arrays.blob_of_connection.data();
+    work.blob_of_connection = arrays.blob_of_connection.data();
+    work.sealed_gas_hubs = arrays.equation_blob_destinations.data();
+    work.sealed_gas_divisors = arrays.sealed_gas_divisors.data();
+    work.sealed_gas_right_sides = arrays.sealed_gas_right_sides.data();
+  }
+  if (blob_count > 0 || stages.call.sealed_gas_blob_of_cell != nullptr) {
+    return FinishStage(
+        stages,
+        EquationFailureStage::kSealedGasBlobList,
+        CheckSealedGasBlobListOnGpu(stages.call, work, blob_count, stages.state.data())
+    );
+  }
+  return {};
+}
+
+// For this file only: lists the connections by sealed gas blob (BuildGroupsByDestination of the blob of each
+// connection, a group past the last blob for the connections that lead to none): the connection indexes grouped by
+// blob, each blob's in ascending index, in crossed_piece_order, and the first position of each blob in
+// connection_flags. Both arrays are free from the end of the connection pass until the ladder is built, so the solve
+// lists again after its ladder. `work.record` must hold the connections, their count and the blob of each connection;
+// it gets the two lists. A scratch of the destinations lives in crossed_piece_destinations.
+std::expected<void, PressureFailure> BuildBlobConnectionListsOnGpu(
+    EquationGpuWork& work,
+    std::uint32_t connection_count,
+    std::uint32_t blob_count,
+    PressureArrays& arrays,
+    OrderBuffers& order_buffers
+) {
+  if (blob_count == 0) {
+    return {};
+  }
+  const bool is_room_enough = arrays.crossed_piece_destinations.size() >= connection_count
+      && arrays.crossed_piece_order.size() >= connection_count
+      && arrays.connection_flags.size() >= std::size_t{blob_count} + 2;
+  if (!is_room_enough) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(blob_count));
+  }
+  work.record.connection_count = connection_count;
+  if (connection_count > 0) {
+    if (const std::expected<void, PressureFailure> keyed = CheckLaunch(WriteBlobConnectionDestinationsOnGpu(
+            work,
+            connection_count,
+            blob_count,
+            arrays.crossed_piece_destinations.data()
+        ));
+        !keyed.has_value()) {
+      return keyed;
+    }
+    if (const std::expected<void, BufferError> grouped = BuildGroupsByDestination(
+            arrays.crossed_piece_destinations,
+            connection_count,
+            std::size_t{blob_count} + 1,
+            arrays.connection_flags,
+            arrays.crossed_piece_order,
+            order_buffers
+        );
+        !grouped.has_value()) {
+      return BuildBufferFailure(grouped.error(), 0);
+    }
+  } else {
+    const std::vector<std::uint32_t> no_connections(std::size_t{blob_count} + 2, 0U);
+    if (const std::expected<void, PressureFailure> cleared = WriteListToGpu(no_connections, arrays.connection_flags);
+        !cleared.has_value()) {
+      return cleared;
+    }
+  }
+  work.record.blob_connection_order = arrays.crossed_piece_order.data();
+  work.record.blob_connection_starts = arrays.connection_flags.data();
+  return {};
 }
 
 // For this file only: pass kPassEquations and kPassConnections, then the balances and the check of the sums, on the
@@ -1325,6 +1461,7 @@ std::expected<void, PressureFailure> BuildEquationPassesOnGpu(GpuStages& stages,
     return std::unexpected(connection_count.error());
   }
   stages.connection_count = *connection_count;
+  stages.work.record.connection_count = *connection_count;
   if (const std::expected<void, PressureFailure> written = FinishStage(
           stages,
           EquationFailureStage::kBuildPasses,
@@ -1332,6 +1469,17 @@ std::expected<void, PressureFailure> BuildEquationPassesOnGpu(GpuStages& stages,
       );
       !written.has_value()) {
     return written;
+  }
+  // The connections of each sealed gas blob, listed by blob: its hub in the label passes and its sums read them.
+  if (const std::expected<void, PressureFailure> listed = BuildBlobConnectionListsOnGpu(
+          stages.work,
+          stages.connection_count,
+          stages.work.record.sealed_gas_blob_count,
+          arrays,
+          order_buffers
+      );
+      !listed.has_value()) {
+    return listed;
   }
   // The connections with a surface tension term: one count for each chunk of 240 connections in work.block_sums (the
   // prefix sums of the connection counts are not read after the entries are written), then one sum.
@@ -1354,6 +1502,28 @@ std::expected<void, PressureFailure> BuildEquationPassesOnGpu(GpuStages& stages,
       );
       !balanced.has_value()) {
     return balanced;
+  }
+  // The blocking-material faces: each face's coefficients and flow, then each cell adds the faces at it, after its
+  // pieces (the CPU's order).
+  if (stages.work.record.material_face_count > 0) {
+    if (const std::expected<void, PressureFailure> faced = FinishStage(
+            stages,
+            EquationFailureStage::kBuildPasses,
+            ApplyMaterialFacesOnGpu(
+                stages.call,
+                stages.work,
+                stages.work.record.material_face_count,
+                stages.state.data()
+            )
+        );
+        !faced.has_value()) {
+      return faced;
+    }
+    if (const std::expected<void, PressureFailure> added =
+            CheckLaunch(ApplyMaterialFaceBalancesOnGpu(stages.work, stages.equation_count));
+        !added.has_value()) {
+      return added;
+    }
   }
   return FinishStage(
       stages,
@@ -1383,19 +1553,6 @@ ApplyFreeSolidPassesOnGpu(const EquationInputs& inputs, std::uint32_t equation_c
     }
   }
   return ApplyPushPass(inputs.free_solid_pushes, inputs.free_solids.size(), equation_count);
-}
-
-// For this file only: writes `values` to the first entries of `buffer` on the GPU; nothing for an empty list.
-template <BufferValue Value>
-std::expected<void, PressureFailure> WriteListToGpu(const std::vector<Value>& values, Buffer<Value>& buffer) {
-  if (values.empty()) {
-    return {};
-  }
-  if (const std::expected<void, BufferError> written = WriteBuffer<Value>(std::span<const Value>(values), buffer);
-      !written.has_value()) {
-    return BuildBufferFailure(written.error(), values.size() * sizeof(Value));
-  }
-  return {};
 }
 
 // For this file only: fills the buffers' free solid arrays for this build, once, on the GPU: the pushes, the lists the
@@ -1553,6 +1710,11 @@ BuildBlobsOnGpu(GpuStages& stages, std::span<const FreeSolidPush> pushes, OrderB
   if (equation_count == 0) {
     return 0U;
   }
+  if (const std::expected<void, PressureFailure> hubbed =
+          CheckLaunch(WriteSealedGasHubsOnGpu(stages.work, stages.work.record.sealed_gas_blob_count));
+      !hubbed.has_value()) {
+    return std::unexpected(hubbed.error());
+  }
   if (const std::expected<void, PressureFailure> started =
           CheckLaunch(ApplyStartLabelsOnGpu(stages.work, equation_count));
       !started.has_value()) {
@@ -1708,6 +1870,10 @@ std::expected<EquationCounts, PressureFailure> BuildOnGpu(
       !listed.has_value()) {
     return std::unexpected(listed.error());
   }
+  if (const std::expected<void, PressureFailure> coupled = ApplyCouplingInputsOnGpu(inputs, *stages, arrays);
+      !coupled.has_value()) {
+    return std::unexpected(coupled.error());
+  }
   if (const std::expected<void, PressureFailure> passed = BuildEquationPassesOnGpu(*stages, order_buffers);
       !passed.has_value()) {
     return std::unexpected(passed.error());
@@ -1726,6 +1892,20 @@ std::expected<EquationCounts, PressureFailure> BuildOnGpu(
       BuildBlobsOnGpu(*stages, inputs.free_solid_pushes, order_buffers);
   if (!blob_count.has_value()) {
     return std::unexpected(blob_count.error());
+  }
+  // The divisor and the right side of each sealed gas blob, from the connections that lead to it.
+  if (const std::expected<void, PressureFailure> eliminated = FinishStage(
+          *stages,
+          EquationFailureStage::kSealedGasBlobs,
+          ApplySealedGasBlobsOnGpu(
+              stages->call,
+              stages->work,
+              stages->work.record.sealed_gas_blob_count,
+              stages->state.data()
+          )
+      );
+      !eliminated.has_value()) {
+    return std::unexpected(eliminated.error());
   }
   return EquationCounts{
       .equation_count = stages->equation_count,
@@ -1808,6 +1988,32 @@ ApplyBlobOfCellOnGpuStage(const PressureEquations& equations, grid::CellValues<s
 #endif
 
 }  // namespace
+
+#if defined(FLUIDITY_HAS_GPU)
+std::expected<void, PressureFailure>
+BuildBlobConnectionListsOfEquations(const PressureEquations& equations, PressureBuffers& buffers) {
+  PressureArrays& arrays = ToPressureArrays(buffers);
+  if (equations.arrays != &arrays.equation_arrays || !ComputeAreEquationsCurrent(equations)) {
+    return BuildFailure(PressureError::kWrongStageOrder, static_cast<double>(equations.build_number));
+  }
+  const EquationArrays& record = arrays.equation_arrays;
+  if (record.run_on == RunOn::kCpu || record.sealed_gas_blob_count == 0) {
+    return {};
+  }
+  if (!arrays.order_buffers.has_value()) {
+    return BuildFailure(PressureError::kInternalFault);
+  }
+  EquationGpuWork work = BuildGpuWork(arrays);
+  work.record = record;
+  return BuildBlobConnectionListsOnGpu(
+      work,
+      record.connection_count,
+      record.sealed_gas_blob_count,
+      arrays,
+      *arrays.order_buffers
+  );
+}
+#endif
 
 std::expected<PressureEquations, PressureFailure>
 BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
@@ -1909,6 +2115,11 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
   record.sealed_gas_divisors = sealed_gas_blob_count > 0 ? arrays.sealed_gas_divisors.data() : nullptr;
   record.sealed_gas_right_sides = sealed_gas_blob_count > 0 ? arrays.sealed_gas_right_sides.data() : nullptr;
   record.blob_of_connection = sealed_gas_blob_count > 0 ? arrays.blob_of_connection.data() : nullptr;
+  // The GPU half lists the connections by blob (the lists live in scratch that a later stage may overwrite: see
+  // BuildBlobConnectionListsOfEquations); the CPU half scans them.
+  const bool has_gpu_blob_lists = run_on != RunOn::kCpu && sealed_gas_blob_count > 0;
+  record.blob_connection_order = has_gpu_blob_lists ? arrays.crossed_piece_order.data() : nullptr;
+  record.blob_connection_starts = has_gpu_blob_lists ? arrays.connection_flags.data() : nullptr;
   record.cell_block_count = staggered_grid.counts().cell_blocks;
   record.tables = staggered_grid.tables(run_on);
   record.run_on = run_on;

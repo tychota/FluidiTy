@@ -124,6 +124,30 @@ __global__ void WriteOwnWeightsZero(const LadderGpuCall call, double* own_weight
   }
 }
 
+__global__ void WriteMaterialPairFlags(const LadderGpuCall call, std::uint32_t* flags) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.arrays.equations.material_face_count;
+       item += stride.item_step) {
+    flags[item] = ComputeMaterialPairStartFlagAt(call.arrays.equations, static_cast<std::uint32_t>(item));
+  }
+}
+
+__global__ void WriteMaterialPairs(
+    const LadderGpuCall call,
+    const std::uint32_t* pair_sums,
+    double* weights_zero,
+    std::uint64_t* pair_ends
+) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.arrays.equations.material_face_count;
+       item += stride.item_step) {
+    const auto face = static_cast<std::uint32_t>(item);
+    if (ComputeMaterialPairStartFlagAt(call.arrays.equations, face) != 0) {
+      ApplyMaterialPairAt(call.arrays.equations, face, pair_sums[face], weights_zero, pair_ends);
+    }
+  }
+}
+
 __global__ void
 CheckSmoothedDiagonals(const LadderGpuCall call, const std::uint32_t* blob_equation_counts, LadderGpuState* state) {
   const GridStride stride = ComputeGridStride();
@@ -216,9 +240,14 @@ __global__ void WriteCoarseConnectionKeys(
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < lower_connection_count; item += stride.item_step) {
     const auto place = static_cast<std::uint32_t>(item);
-    keys[item] = lower_rung == LowerRung::kRungZero
-        ? ComputeCoarseConnectionKeyOfRungZeroAt(call.arrays.equations.connections, coarse_of_lower, place)
-        : ComputeCoarseConnectionKeyAt(lower_ends, coarse_of_lower, place);
+    const std::uint32_t connection_count = call.arrays.equations.connection_count;
+    if (lower_rung == LowerRung::kRungZero) {
+      keys[item] = place < connection_count
+          ? ComputeCoarseConnectionKeyOfRungZeroAt(call.arrays.equations.connections, coarse_of_lower, place)
+          : ComputeCoarseConnectionKeyAt(lower_ends, coarse_of_lower, place - connection_count);
+    } else {
+      keys[item] = ComputeCoarseConnectionKeyAt(lower_ends, coarse_of_lower, place);
+    }
   }
 }
 
@@ -812,6 +841,26 @@ RunOnCallStatus WriteRungZeroWeightsOnGpu(const LadderGpuCall& call, double* wei
   return LaunchOver(call.arrays.equations.equation_count, WriteOwnWeightsZero, call, own_weights_zero);
 }
 
+RunOnCallStatus WriteMaterialPairFlagsOnGpu(const LadderGpuCall& call, std::uint32_t* flags) {
+  return LaunchOver(call.arrays.equations.material_face_count, WriteMaterialPairFlags, call, flags);
+}
+
+RunOnCallStatus WriteMaterialPairsOnGpu(
+    const LadderGpuCall& call,
+    const std::uint32_t* pair_sums,
+    double* weights_zero,
+    std::uint64_t* pair_ends
+) {
+  return LaunchOver(
+      call.arrays.equations.material_face_count,
+      WriteMaterialPairs,
+      call,
+      pair_sums,
+      weights_zero,
+      pair_ends
+  );
+}
+
 RunOnCallStatus CheckSmoothedDiagonalsOnGpu(
     const LadderGpuCall& call,
     const std::uint32_t* blob_equation_counts,
@@ -1278,7 +1327,7 @@ RunOnCallStatus CopyLadderFailureOnGpu(const LadderGpuCall& call, const LadderGp
 }
 
 RunOnCallStatus ReadLadderStackOnGpu(std::uint64_t* largest_bytes) {
-  const std::array<cudaError_t, 52> errors = {
+  const std::array<cudaError_t, 54> errors = {
       ApplyLargerStack(ResetState, largest_bytes),
       ApplyLargerStack(ResetStatus, largest_bytes),
       ApplyLargerStack(SetMergeSizeLevel, largest_bytes),
@@ -1289,6 +1338,8 @@ RunOnCallStatus ReadLadderStackOnGpu(std::uint64_t* largest_bytes) {
       ApplyLargerStack(WriteConnectionWeights, largest_bytes),
       ApplyLargerStack(WriteOwnWeightsZero, largest_bytes),
       ApplyLargerStack(CheckSmoothedDiagonals, largest_bytes),
+      ApplyLargerStack(WriteMaterialPairFlags, largest_bytes),
+      ApplyLargerStack(WriteMaterialPairs, largest_bytes),
       ApplyLargerStack(FindMergeSizeLevel, largest_bytes),
       ApplyLargerStack(WriteCoarseCountsOfBlocks, largest_bytes),
       ApplyLargerStack(ApplyCoarseCellsOfBlocks, largest_bytes),

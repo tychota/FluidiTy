@@ -16,7 +16,7 @@
 //   first equation of each cell block, so the build of the equations and the tests build the same lists.
 //
 // Owns:    ApplyOperatorToDirection, ApplyFreeSolidOutflowRates, OnIterationDone, ApplyOnIterationDone,
-//          FreeSolidLists, BuildFreeSolidLists
+//          FreeSolidLists, BuildFreeSolidLists, BuildBlobConnectionListsOfEquations
 // Uses:    CPU-only guard (base/cpu_only.h), PressureEquations (pressure/pressure_equations.h), PressureBuffers
 //          (pressure/pressure_buffers.h), PressureFailure (pressure/pressure_error.h), FreeSolidPush
 //          (pressure/pressure_equation_types.h)
@@ -56,6 +56,19 @@ struct FreeSolidLists {
   std::vector<std::uint32_t> group_first_push;
   std::vector<std::uint32_t> solid_first_group;  // free solid count + 1 entries: the first group of each solid.
 };
+
+#if defined(FLUIDITY_HAS_GPU)
+// Lists the connections of `equations` by sealed gas blob on the GPU again (BuildGroupsByDestination of the blob of
+// each connection), into the arrays that EquationArrays::blob_connection_order and blob_connection_starts name. The
+// build of the equations lists them, but the build of the ladder uses the same scratch, so every call that sums over a
+// blob's connections on the GPU (the solve after its ladder, the check) lists them again first. Does nothing for
+// equations on the CPU or with no sealed gas blob. Fails: kWrongStageOrder  `equations` are not the current build of
+// `buffers`
+//        kBadInput         the scratch is too short for the blobs
+//        kRunOnCallFailed, kOutOfMemory  a GPU call failed
+std::expected<void, PressureFailure>
+BuildBlobConnectionListsOfEquations(const PressureEquations& equations, PressureBuffers& buffers);
+#endif
 
 // Builds the lists of `pushes` (sorted by solid, then equation; every solid below `solid_count`, every equation below
 // `equation_count`, as the build of the equations checks). `first_equation_of_block` holds, for each cell block, the

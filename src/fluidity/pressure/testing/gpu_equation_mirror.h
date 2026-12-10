@@ -9,12 +9,10 @@
 //   equations on the GPU reads the same numbers. It copies the geometry, the velocity before pressure, the density, the
 //   stiffness, the carried pressure, the added volume rate, the array of the air pockets of each cell (the list of
 //   pockets stays CPU memory, as the build reads it there), the two gas arrays whenever they are given, with or
-//   without pockets, and the list of material boundaries. It does not copy, and a later task (the sealed gas of
-//   Tasks 59 and 60, the blocking material faces, the free solids in motion) must extend it for them: the blocking
-//   material faces, the sealed gas blobs and their array of the blob of each cell, the gas pressure above the
-//   background, and the free solid motion before pressure. The first four must be empty or null (the mirror records a
-//   failure otherwise, as the build would give kBadInput); the free solids, their pushes and their motion pass
-//   through from the CPU inputs as CPU arrays, as the build reads them there.
+//   without pockets, the list of material boundaries, the array of the sealed gas blob of each cell and the gas
+//   pressure above the background. The lists of blocking-material faces and of sealed gas blobs are CPU memory on the
+//   GPU too, so the mirror keeps its own copies of them, and its buffers are built with room for them. The free solids,
+//   their pushes and their motion pass through from the CPU inputs as CPU arrays, as the build reads them there.
 //   Example: BuildGpuEquationMirror(BuildGpuBoxGrid(...), scene.inputs()) gives a mirror whose inputs build the same
 //   equations on the GPU as scene.inputs() builds on the CPU.
 //
@@ -75,6 +73,11 @@ struct GpuEquationMirror {
   std::vector<AirPocket> pockets;  // CPU memory: the build reads the list of pockets on the CPU.
   AirPockets air_pockets;  // Views of `pockets` and `pocket_of_cell`.
   Buffer<MaterialBoundary> boundary_list;  // The scene's material boundaries on the GPU; empty without boundaries.
+  // Copies of the scene's sealed gas arrays; unfilled when the scene gives none (the inputs then stay null).
+  grid::CellValues<std::uint32_t> sealed_gas_blob_of_cell;
+  grid::CellValues<double> gas_pressure_above_background;
+  std::vector<BlockingMaterialFace> material_faces;  // CPU memory: the build reads the list on the CPU.
+  std::vector<SealedGasBlob> sealed_gas_blobs;  // CPU memory.
   std::unique_ptr<RunMemory> work_memory;  // The arrays of a test: BuildGpuCellValues and BuildGpuFaceValues take them.
   PressureBuffersHeld held;  // The buffers of the GPU, built for the grid's blocks.
   std::uint64_t arrays_step_try = 0;  // The kept mark, a CPU value.

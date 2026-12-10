@@ -46,7 +46,8 @@
 //
 // Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container, CUDA 13.4.1) gave the GPU functions of
 //   pressure/solve_pieces_gpu.cu these stack frames, in bytes for each thread, the same on sm_86, sm_89 and sm_120:
-//   WriteWeightedBlobTotals 512, the 64 pending sums of math::TreeSum at 8 bytes each (as WriteBlobTotals of
+//   WriteWeightedBlobTotals and WriteSealedGasRows 512, the 64 pending sums of math::TreeSum at 8 bytes each (as
+//   WriteBlobTotals of
 //   pressure/pressure_equations_gpu.h); WriteFlowImbalances, WriteVolumeErrors, WriteOwnWeights and
 //   WriteRightSideSquares 200, the face pieces of one cell and the records of a piece; every other function 0. No
 //   function spills. kSolveStackBytes is the largest, 512 bytes per thread, under the driver's default stack of 1,024
@@ -108,6 +109,9 @@ struct SolveGpuCall {
   double* face_output = nullptr;  // By face place, written (a push, a face inertia) or replaced (a velocity).
   double* cell_output = nullptr;  // By cell place, written or replaced.
   double* blob_output = nullptr;  // By blob, written or replaced.
+  double* blob_volume_errors =
+      nullptr;  // By blob, written by ApplySealedGasRowsOnGpu: the volume error of the row, m3/s.
+  double* blob_rates = nullptr;  // By blob, written by ApplySealedGasRowsOnGpu: its rate, 1/s.
   ErrorTermArrays terms{};  // By cell place, written by ApplyErrorTermsOnGpu.
   std::uint8_t* face_marks = nullptr;  // By face place, written.
   std::uint8_t* cell_marks = nullptr;  // By cell place, written.
@@ -151,6 +155,11 @@ RunOnCallStatus ApplyVolumeErrorOnGpu(const SolveGpuCall& call, SolveGpuState* s
 // m3/s) from call.cell_output[cell place], a volume error (ApplyOutflowToVolumeErrorAt); the failure is pass
 // kPassSolveCells.
 RunOnCallStatus ApplyOutflowToVolumeErrorOnGpu(const SolveGpuCall& call, SolveGpuState* state);
+
+// One thread for each sealed gas blob (arrays.sealed_gas_blob_count) writes the volume error of its row after the solve
+// to call.blob_volume_errors[blob] and its rate to call.blob_rates[blob] (ApplySealedGasRowAt), the pressure of the
+// blob recovered from call.pressure and the flow from call.velocity; the failure is pass kPassSealedGasRows.
+RunOnCallStatus ApplySealedGasRowsOnGpu(const SolveGpuCall& call, SolveGpuState* state);
 
 // One thread for each equation writes call.cell_output[cell place] = the own weight (ApplyOwnWeightAt) with
 // call.connection_scale.

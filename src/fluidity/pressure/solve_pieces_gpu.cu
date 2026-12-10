@@ -34,6 +34,7 @@
 #include "fluidity/base/run_on_call.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/pressure/block_sums_steps.h"
+#include "fluidity/pressure/coupled_solve_steps.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations_gpu.h"
 #include "fluidity/pressure/pressure_equations_steps.h"
@@ -156,6 +157,25 @@ __global__ void WriteVolumeErrors(const SolveGpuCall call, SolveGpuState* state)
             call.given_terms,
             static_cast<std::uint32_t>(item),
             call.cell_output
+        )
+    );
+  }
+}
+
+__global__ void WriteSealedGasRows(const SolveGpuCall call, SolveGpuState* state) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.arrays.sealed_gas_blob_count; item += stride.item_step) {
+    ReportOffer(
+        state,
+        call.write_key,
+        ApplySealedGasRowAt(
+            call.arrays,
+            call.step_duration,
+            call.pressure,
+            call.velocity,
+            static_cast<std::uint32_t>(item),
+            call.blob_volume_errors,
+            call.blob_rates
         )
     );
   }
@@ -437,6 +457,18 @@ RunOnCallStatus ApplyVolumeErrorOnGpu(const SolveGpuCall& call, SolveGpuState* s
   );
 }
 
+RunOnCallStatus ApplySealedGasRowsOnGpu(const SolveGpuCall& call, SolveGpuState* state) {
+  if (call.arrays.sealed_gas_blob_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      WriteSealedGasRows,
+      ComputeLaunchSize(call.arrays.sealed_gas_blob_count),
+      call,
+      state
+  );
+}
+
 RunOnCallStatus ApplyOutflowToVolumeErrorOnGpu(const SolveGpuCall& call, SolveGpuState* state) {
   if (call.arrays.equation_count == 0) {
     return RunOnCallStatus::kDone;
@@ -608,7 +640,7 @@ RunOnCallStatus WriteBlobOffsetsOnGpu(const SolveGpuCall& call, std::uint32_t bl
 }
 
 RunOnCallStatus ReadSolveStackOnGpu(std::uint64_t* largest_bytes) {
-  const std::array<cudaError_t, 27> errors = {
+  const std::array<cudaError_t, 28> errors = {
       ApplyLargerStack(ResetGpuState, largest_bytes),
       ApplyLargerStack(ResetGpuStatus, largest_bytes),
       ApplyLargerStack(FillDoubles, largest_bytes),
@@ -618,6 +650,7 @@ RunOnCallStatus ReadSolveStackOnGpu(std::uint64_t* largest_bytes) {
       ApplyLargerStack(ChangeVelocities, largest_bytes),
       ApplyLargerStack(WriteFlowImbalances, largest_bytes),
       ApplyLargerStack(WriteVolumeErrors, largest_bytes),
+      ApplyLargerStack(WriteSealedGasRows, largest_bytes),
       ApplyLargerStack(ReduceVolumeErrors, largest_bytes),
       ApplyLargerStack(WriteOwnWeights, largest_bytes),
       ApplyLargerStack(WriteStartPressures, largest_bytes),

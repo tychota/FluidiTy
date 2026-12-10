@@ -119,6 +119,17 @@ FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeCheckCellFailureKey(std::uin
   return ToPressureFailureKey(kPassCheckCells, cell_place, 0, 1);
 }
 
+// The pass of the rows of the sealed gas blobs in the check of the volume errors (the blob index), after the cells of
+// the check, as the CPU half checks them.
+inline constexpr std::uint32_t kPassSealedGasRows = 4;
+static_assert(kPassCheckCells < kPassSealedGasRows && kPassSealedGasRows < kFailureKeyPassLimit);
+
+// The failure key of the row of the sealed gas blob `blob_index` in the check of the volume errors (pass
+// kPassSealedGasRows).
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeSealedGasRowFailureKey(std::uint64_t blob_index) noexcept {
+  return ToPressureFailureKey(kPassSealedGasRows, blob_index, 0, 1);
+}
+
 // One number of an item, or the error that stopped it.
 struct PieceValue {
   PressureError error = PressureError::kNone;
@@ -515,29 +526,6 @@ FLUIDITY_CPU_AND_GPU inline EquationValue ComputeCheckedFlowImbalanceOfEquation(
   return {.value = checked.value};
 }
 
-// Computes the volume error of the equation `equation_index` (m3/s) from `pressure` (Pa, by cell place) and `velocity`:
-// the flow of ComputeFlowOfEquation, then ComputeVolumeErrorOfEquation at the cell.
-// Fails: as ComputeFlowOfEquation; the failures of ComputeVolumeErrorOfEquation (at the cell)
-FLUIDITY_CPU_AND_GPU inline EquationValue ComputeVolumeErrorOfEquationAt(
-    const EquationArrays& arrays,
-    const double* pressure,
-    const double* velocity,
-    std::uint32_t equation_index,
-    GivenTerms given_terms
-) noexcept {
-  const EquationValue flow = ComputeFlowOfEquation(arrays, velocity, equation_index, given_terms);
-  if (flow.error != PressureError::kNone) {
-    return flow;
-  }
-  const CellEquation& equation = arrays.cell_equations[equation_index];
-  const PieceValue error =
-      ComputeVolumeErrorOfEquation(equation, flow.value, pressure[equation.cell_index.value], given_terms);
-  if (error.error != PressureError::kNone) {
-    return {.error = error.error, .magnitude = error.magnitude};
-  }
-  return {.value = error.value};
-}
-
 // Computes the own weight of the equation `equation_index` (m3/(Pa s)): its squeeze allowance plus, for each connection
 // in ascending face place, flow_per_pressure x connection_scale (ComputeOwnWeightTermOfConnection), checked to be
 // finite. `connection_scale` is by face place, or null for 1.
@@ -884,6 +872,63 @@ FLUIDITY_CPU_AND_GPU inline double ComputePushOfMaterialFace(
   return (step_duration * arrays.material_faces[face_index].blocked_area) * (pressure_low - pressure_high);
 }
 
+// Adds to `flow` (m3/s, the flow imbalance of the equation `equation_index` after its connections) the flow change of
+// every blocking-material face at the equation, gathered over the cell's face pieces in ascending face place and, on
+// one piece, in input order, which is the order ApplyMaterialFaceFlowChanges of the CPU half adds them in: the low end
+// of a face loses ComputeFlowChangeOfMaterialFace, the high end gains it. The faces' velocity after pressure is
+// recovered from `pressure` (Pa, by cell place). Returns `flow` unchanged for a cell with no face.
+FLUIDITY_CPU_AND_GPU inline double ApplyMaterialFaceFlowChangesOfEquation(
+    const EquationArrays& arrays,
+    const double* pressure,
+    std::uint32_t equation_index,
+    GivenTerms given_terms,
+    double flow
+) noexcept {
+  const grid::CellFacePieces pieces =
+      grid::FindFacePieces(arrays.tables, arrays.cell_equations[equation_index].cell_index);
+  for (int piece = 0; piece < pieces.count; ++piece) {
+    const MaterialFaceRun run =
+        FindMaterialFacesOfPiece(arrays.material_faces, arrays.material_face_count, pieces.faces[piece].value);
+    for (std::uint32_t face = run.first; face < run.end; ++face) {
+      const bool is_low = arrays.material_face_end_low[face] == equation_index;
+      const bool is_high = arrays.material_face_end_high[face] == equation_index;
+      if (!is_low && !is_high) {
+        continue;
+      }
+      const double flow_change = ComputeFlowChangeOfMaterialFace(arrays, face, pressure, nullptr, given_terms);
+      flow = is_low ? flow - flow_change : flow + flow_change;
+    }
+  }
+  return flow;
+}
+
+// Computes the volume error of the equation `equation_index` (m3/s) from `pressure` (Pa, by cell place) and `velocity`:
+// the flow of ComputeFlowOfEquation, the flow change of the cell's blocking-material faces
+// (ApplyMaterialFaceFlowChangesOfEquation, none without faces), then ComputeVolumeErrorOfEquation at the cell.
+// Fails: as ComputeFlowOfEquation; the failures of ComputeVolumeErrorOfEquation (at the cell)
+FLUIDITY_CPU_AND_GPU inline EquationValue ComputeVolumeErrorOfEquationAt(
+    const EquationArrays& arrays,
+    const double* pressure,
+    const double* velocity,
+    std::uint32_t equation_index,
+    GivenTerms given_terms
+) noexcept {
+  const EquationValue flow = ComputeFlowOfEquation(arrays, velocity, equation_index, given_terms);
+  if (flow.error != PressureError::kNone) {
+    return flow;
+  }
+  const CellEquation& equation = arrays.cell_equations[equation_index];
+  const double flow_with_faces = arrays.material_face_count == 0
+      ? flow.value
+      : ApplyMaterialFaceFlowChangesOfEquation(arrays, pressure, equation_index, given_terms, flow.value);
+  const PieceValue error =
+      ComputeVolumeErrorOfEquation(equation, flow_with_faces, pressure[equation.cell_index.value], given_terms);
+  if (error.error != PressureError::kNone) {
+    return {.error = error.error, .magnitude = error.magnitude};
+  }
+  return {.value = error.value};
+}
+
 // Computes the volume rate that the free solid of `push` takes out of the push's cell for the given motion (m3/s):
 // push . (xi - xi_before) = the sum over the six entries, in ascending entry, of (force_per_pressure,
 // torque_per_pressure) x (xi - xi_before), with xi = free_solid_motion[6 s, 6 s + 6) (V m/s then Omega rad/s, world
@@ -933,7 +978,7 @@ ComputeLargestOfBlock(const double* values, std::uint32_t values_per_block, std:
 // ---- The steps of the blob means ----
 
 // The pass of the checks of the blobs of a mean or an offset (blob index), after the passes above.
-inline constexpr std::uint32_t kPassBlobMeans = 4;
+inline constexpr std::uint32_t kPassBlobMeans = 5;
 static_assert(kPassCheckCells < kPassBlobMeans && kPassBlobMeans < kFailureKeyPassLimit);
 
 // The failure key of the blob `blob_index` in the means of the blobs (pass kPassBlobMeans).

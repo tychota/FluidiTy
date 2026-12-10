@@ -41,11 +41,13 @@
 //
 // Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container, CUDA 13.4.1) gave the GPU functions of
 //   pressure/pressure_equations_gpu.cu these stack frames, in bytes for each thread, the same on sm_86, sm_89 and
-//   sm_120: WriteBlobTotals 512, the 64 pending sums of math::TreeSum at 8 bytes each; WriteFailure,
-//   WriteRightHandSides, AddBalances, WriteConnections and ChooseConnections 200, the face pieces of one cell and the
-//   records of a piece; every other function 0. No function spills. kEquationStackBytes is the largest, 512 bytes per
-//   thread, under the driver's default stack of 1,024 bytes, so no launch raises the stack limit and the call reserves
-//   no GPU memory beyond its buffers and its state.
+//   sm_120: WriteFailure 624, the failure writer, which rebuilds the sealed gas blob's sums of one blob as well as the
+//   other items; WriteBlobTotals and WriteSealedGasBlobs 512, the 64 pending sums of math::TreeSum at 8 bytes each;
+//   WriteRightHandSides, AddBalances, AddMaterialFaceBalances, WriteConnections and ChooseConnections 200, the face
+//   pieces of one cell and the records of a piece; every other function 0. No function spills. kEquationStackBytes is
+//   the largest, 624 bytes per thread, under the driver's default stack of 1,024 bytes, so no launch raises the stack
+//   limit and the call reserves no GPU memory beyond its buffers and its state. The excerpt of the log is kept in
+//   task-59-ptxas.txt of the task's folder.
 //
 // Owns:    EquationGpuState, kEquationGpuStateBytes, EquationGpuWork, EquationFailureStage, ResetEquationStateOnGpu,
 //          CheckMaterialBoundariesOnGpu, CopyMaterialBoundariesOnGpu, ComputeEquationIndexesOnGpu,
@@ -89,6 +91,19 @@ struct EquationGpuState {
 inline constexpr std::uint64_t kEquationGpuStateBytes = 56;
 static_assert(sizeof(EquationGpuState) == kEquationGpuStateBytes, "the header states the state's size");
 
+// The arrays the material pass writes, one entry for each blocking-material face of the call, all GPU memory: the
+// coefficients (dt A / m and dt A^2 / m), the equation of the low and the high end (kNoEquation for an end that is no
+// equation cell) and the flow each end adds to its flow imbalance before the pressure (m3/s: minus the face's flow at
+// the low end, plus it at the high end). PressureArrays::blocking_material_face_coefficients,
+// blocking_material_list_end_equations and blocking_material_list_end_flows.
+struct MaterialFaceOutputs {
+  ConnectionCoefficients* coefficients = nullptr;
+  std::uint32_t* end_low = nullptr;
+  std::uint32_t* end_high = nullptr;
+  double* flow_low = nullptr;
+  double* flow_high = nullptr;
+};
+
 // The arrays the launches read and write, all GPU memory. A launch reads the members it needs; the CPU half fills each
 // one from the buffers before the stage that uses it. The members that reuse a buffer of another purpose, named below
 // as PressureArrays (pressure/pressure_buffers_access.h) names them, are read only while that purpose is idle: no
@@ -126,6 +141,20 @@ struct EquationGpuWork {
   // its first entries hold the pressures of the air pockets (EquationCall::pocket_pressure_above_atmosphere).
   double* totals = nullptr;
   std::uint32_t* blob_of_cell = nullptr;  // One per cell place: the output of ComputeBlobOfCell.
+  // The record of the build so far: the CPU half sets its members as the stages that write them end (the connections
+  // and their count after the connection pass, the faces' arrays after the material pass, the blob lists after the
+  // grouping by blob, the blobs' divisors and right sides before the sealed gas pass). The launches that gather the
+  // faces of a cell or the connections of a blob read them here. Null members and zero counts: no faces, no blobs.
+  EquationArrays record{};
+  MaterialFaceOutputs material_face_outputs{};  // Writable views of the arrays the material pass fills.
+  // One per sealed gas blob: the hub of the blob in the label passes (ComputeHubOfSealedGasBlobAt).
+  // PressureArrays::equation_blob_destinations, which the grouping of the equations by blob overwrites later.
+  std::uint32_t* sealed_gas_hubs = nullptr;
+  // One per face place when the call has sealed gas blobs, else null: the blob of the connection at each face place,
+  // kNoBlob for every other place. PressureArrays::blob_of_connection, written by the connection choice.
+  std::uint32_t* blob_of_connection = nullptr;
+  double* sealed_gas_divisors = nullptr;  // One per blob: D. PressureArrays::sealed_gas_divisors.
+  double* sealed_gas_right_sides = nullptr;  // One per blob: r. PressureArrays::sealed_gas_right_sides.
 };
 
 // Which launch group a failure belongs to: the check of the list of material boundaries (kPassBoundaryList), the
@@ -138,6 +167,8 @@ enum class EquationFailureStage : std::uint8_t {
   kBlobs,
   kAddedRates,
   kBlobOfCells,
+  kSealedGasBlobList,
+  kSealedGasBlobs,
 };
 
 // Sets *state (GPU memory) to no failure, the fault failure and the flag 0. One thread. The status of the launch.
@@ -176,8 +207,9 @@ ComputeEquationBlockCountsOnGpu(const EquationCall& call, const EquationGpuWork&
 // offers the key of a failing cell to state->status. Requires: work.block_sums holds the prefix sums of the counts.
 RunOnCallStatus ApplyEquationPassOnGpu(const EquationCall& call, const EquationGpuWork& work, EquationGpuState* state);
 
-// The choice of the connection pass: one thread for each face place writes work.connection_flags and offers the key of
-// a failing piece. Requires: call.equation_count is set and call.equation_of_cell holds the equation pass's result.
+// The choice of the connection pass: one thread for each face place writes work.connection_flags (and
+// work.blob_of_connection when it is not null) and offers the key of a failing piece. Requires: call.equation_count is
+// set and call.equation_of_cell holds the equation pass's result.
 RunOnCallStatus
 ApplyConnectionChoiceOnGpu(const EquationCall& call, const EquationGpuWork& work, EquationGpuState* state);
 
@@ -215,8 +247,10 @@ RunOnCallStatus ApplyBalanceSumsOnGpu(const EquationCall& call, const EquationGp
 // Writes the start label of every equation: its own index. One thread for each equation.
 RunOnCallStatus ApplyStartLabelsOnGpu(const EquationGpuWork& work, std::uint32_t equation_count);
 
-// One label pass: sets the flag to 0, lowers the labels over every connection between two equations and every join of a
-// free solid with an atomic minimum, then every equation jumps. Any thread that lowers a label sets
+// One label pass: sets the flag to 0, lowers the labels over every connection between two equations, every join of a
+// free solid, every blocking-material face with two solved ends (work.record.material_face_end_low and high) and every
+// connection to a sealed gas blob (to the hub of its blob, work.sealed_gas_hubs) with an atomic minimum, then every
+// equation jumps. Any thread that lowers a label sets
 // state->is_label_lowered to 1. The launches are in order on the default stream, so the jumps read what the lowering
 // wrote.
 RunOnCallStatus ApplyBlobLabelPassOnGpu(
@@ -235,8 +269,10 @@ RunOnCallStatus
 ApplyBlobNumbersOnGpu(const EquationGpuWork& work, std::uint32_t equation_count, EquationGpuState* state);
 
 // The classes: every blob's rank starts at the weakest; each connection with an air end offers the strongest rank to
-// the blob of its equation, each equation with a squeeze allowance above 0 offers the middle rank, with an integer
-// atomic minimum; then each blob takes the class of its rank. Three launches in order. Uses work.labels as the ranks.
+// the blob of its equation (the middle rank when the connection leads to a sealed gas blob, work.blob_of_connection),
+// each blocking-material face with one solved end offers the strongest rank to the blob of that end, each equation with
+// a squeeze allowance above 0 offers the middle rank, with an integer atomic minimum; then each blob takes the class of
+// its rank. Three launches in order. Uses work.labels as the ranks.
 RunOnCallStatus ApplyBlobClassesOnGpu(
     const EquationGpuWork& work,
     std::uint32_t equation_count,
@@ -305,6 +341,58 @@ RunOnCallStatus ApplyBlobOfCellOnGpu(
     EquationGpuState* state
 );
 
+// The check of the list of sealed gas blobs, in GPU memory (the list itself is CPU memory, checked by the CPU half; it
+// is copied to work.record.sealed_gas_blobs before this runs): one thread for each cell place offers the key of a cell
+// whose blob index is past the list (ApplySealedGasBlobCellCheckAt), then one thread for each blob offers the key of
+// a blob whose first cell is no cell of it (ApplySealedGasBlobFirstCellCheckAt). Two launches, in the CPU's order.
+// Requires: call.sealed_gas_blob_of_cell is GPU memory, one entry for each of call.cell_place_count cell places.
+RunOnCallStatus CheckSealedGasBlobListOnGpu(
+    const EquationCall& call,
+    const EquationGpuWork& work,
+    std::uint32_t blob_count,
+    EquationGpuState* state
+);
+
+// The material pass: one thread for each of `face_count` blocking-material faces writes its coefficients, its two
+// equations and its two flows to work.material_face_outputs (ApplyMaterialFaceAt) and offers the key of a face that
+// ComputeMaterialFaceAt rejects. Requires: call.blocking_material_faces is the GPU copy of the list,
+// call.equation_of_cell and call.equation_count are set.
+RunOnCallStatus ApplyMaterialFacesOnGpu(
+    const EquationCall& call,
+    const EquationGpuWork& work,
+    std::uint32_t face_count,
+    EquationGpuState* state
+);
+
+// One thread for each equation adds the blocking-material faces of its cell to its flow imbalance and own weight
+// (ApplyMaterialFacesToBalanceOfEquation), after the balance pass. Requires: work.record holds the faces and the grid's
+// tables, the faces' flows are written.
+RunOnCallStatus ApplyMaterialFaceBalancesOnGpu(const EquationGpuWork& work, std::uint32_t equation_count);
+
+// destinations[connection] = the sealed gas blob of connection `connection` or `blob_count` for a connection that leads
+// to none (ComputeBlobDestinationOfConnectionAt), for each of `connection_count` connections: the destinations of the
+// grouping of the connections by blob. Requires: work.record.connections and blob_of_connection are set.
+RunOnCallStatus WriteBlobConnectionDestinationsOnGpu(
+    const EquationGpuWork& work,
+    std::uint32_t connection_count,
+    std::uint32_t blob_count,
+    std::uint32_t* destinations
+);
+
+// work.sealed_gas_hubs[blob] = the hub of each of `blob_count` blobs (ComputeHubOfSealedGasBlobAt). Requires:
+// work.record holds the lists of the connections by blob.
+RunOnCallStatus WriteSealedGasHubsOnGpu(const EquationGpuWork& work, std::uint32_t blob_count);
+
+// The pass of the sealed gas blobs: one thread for each blob writes its divisor D and right side r to
+// work.sealed_gas_divisors and work.sealed_gas_right_sides (ApplySealedGasBlobAt) and offers the key of a blob whose
+// sums are not finite. Requires: work.record holds the blobs, the connections and the lists of them by blob.
+RunOnCallStatus ApplySealedGasBlobsOnGpu(
+    const EquationCall& call,
+    const EquationGpuWork& work,
+    std::uint32_t blob_count,
+    EquationGpuState* state
+);
+
 // Lets the item whose key is `failure_key` write its failure to state->failure: one thread decodes the pass and the
 // item from the key (item = place, 1 detail) and rebuilds that item's failure, for the launch group `stage`. Requires:
 // failure_key is the smallest key offered, below kInternalFaultFailureKey, of a stage of this call;
@@ -323,7 +411,7 @@ RunOnCallStatus WriteEquationFailureOnGpu(
 
 // The local bytes per thread that the stack paragraph of this file's header states, and that the GPU test pins: the
 // largest local memory any GPU function of this half may keep. Bytes.
-inline constexpr std::uint64_t kEquationStackBytes = 512;
+inline constexpr std::uint64_t kEquationStackBytes = 624;
 
 // Raises *largest_bytes to the most local memory per thread that any GPU function of this half keeps, as the compiler
 // sized it (cudaFuncGetAttributes, localSizeBytes), among all its GPU functions. Requires: largest_bytes is not null.

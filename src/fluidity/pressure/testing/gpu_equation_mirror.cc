@@ -20,6 +20,7 @@
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/pressure/air_pockets.h"
 #include "fluidity/pressure/geometry_types.h"
+#include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
@@ -49,19 +50,19 @@ BuildGpuEquationMirror(grid::TestGrid gpu_grid, const EquationInputs& cpu_inputs
   mirror->block_count = staggered_grid.counts().cell_blocks;
   const std::size_t cell_places = std::size_t{mirror->block_count} * kCellPlacesPerBlock;
   const std::size_t face_places = std::size_t{mirror->block_count} * kFacePlacesPerBlock;
-  // The inputs that the mirror does not copy are the ones of sealed gas and blocking material faces (see the header);
-  // the build rejects them (kBadInput), so a scene that gives them cannot be mirrored.
-  const bool has_uncopied_inputs = !cpu_inputs.blocking_material_faces.empty() || !cpu_inputs.sealed_gas_blobs.empty()
-      || cpu_inputs.sealed_gas_blob_of_cell != nullptr || cpu_inputs.gas_pressure_above_background != nullptr;
-  EXPECT_FALSE(has_uncopied_inputs);
-  if (has_uncopied_inputs) {
+  const bool has_blob_arrays =
+      cpu_inputs.sealed_gas_blob_of_cell != nullptr && cpu_inputs.gas_pressure_above_background != nullptr;
+  const bool is_blob_input_paired =
+      (cpu_inputs.sealed_gas_blob_of_cell != nullptr) == (cpu_inputs.gas_pressure_above_background != nullptr);
+  EXPECT_TRUE(is_blob_input_paired);
+  if (!is_blob_input_paired) {
     return nullptr;
   }
   const std::size_t input_bytes = ComputeRunMemoryPieceBytes(cell_places * sizeof(CellGeometry))
       + ComputeRunMemoryPieceBytes(face_places * sizeof(FacePieceGeometry))
       + ComputeRunMemoryPieceBytes(face_places * sizeof(double))
-      + (5 * ComputeRunMemoryPieceBytes(cell_places * sizeof(double)))
-      + ComputeRunMemoryPieceBytes(cell_places * sizeof(std::uint32_t))
+      + (6 * ComputeRunMemoryPieceBytes(cell_places * sizeof(double)))
+      + (2 * ComputeRunMemoryPieceBytes(cell_places * sizeof(std::uint32_t)))
       + ComputeRunMemoryPieceBytes(cell_places * sizeof(std::uint8_t));
   std::expected<RunMemory, BufferError> run_memory = BuildRunMemory(RunOn::kGpu, input_bytes);
   std::expected<RunMemory, BufferError> work_memory =
@@ -82,9 +83,12 @@ BuildGpuEquationMirror(grid::TestGrid gpu_grid, const EquationInputs& cpu_inputs
   auto pocket_of_cell = grid::BuildCellValues<std::uint32_t>(staggered_grid, *mirror->run_memory);
   auto gas_pressure = grid::BuildCellValues<double>(staggered_grid, *mirror->run_memory);
   auto holds_gas = grid::BuildCellValues<std::uint8_t>(staggered_grid, *mirror->run_memory);
+  auto blob_of_cell = grid::BuildCellValues<std::uint32_t>(staggered_grid, *mirror->run_memory);
+  auto background_pressure = grid::BuildCellValues<double>(staggered_grid, *mirror->run_memory);
   const bool are_arrays_built = cells.has_value() && face_pieces.has_value() && velocity.has_value()
       && density.has_value() && stiffness.has_value() && carried.has_value() && added.has_value()
-      && pocket_of_cell.has_value() && gas_pressure.has_value() && holds_gas.has_value();
+      && pocket_of_cell.has_value() && gas_pressure.has_value() && holds_gas.has_value() && blob_of_cell.has_value()
+      && background_pressure.has_value();
   EXPECT_TRUE(are_arrays_built);
   if (!are_arrays_built) {
     return nullptr;
@@ -99,6 +103,8 @@ BuildGpuEquationMirror(grid::TestGrid gpu_grid, const EquationInputs& cpu_inputs
   mirror->pocket_of_cell = std::move(*pocket_of_cell);
   mirror->gas_pressure_above_atmosphere = std::move(*gas_pressure);
   mirror->holds_tracked_gas = std::move(*holds_gas);
+  mirror->sealed_gas_blob_of_cell = std::move(*blob_of_cell);
+  mirror->gas_pressure_above_background = std::move(*background_pressure);
   bool is_copied = CopyToGpu(*cpu_inputs.geometry.cells, mirror->cells, cell_places)
       && CopyToGpu(*cpu_inputs.geometry.face_pieces, mirror->face_pieces, face_places)
       && CopyToGpu(*cpu_inputs.velocity_before_pressure, mirror->velocity_before_pressure, face_places)
@@ -121,9 +127,20 @@ BuildGpuEquationMirror(grid::TestGrid gpu_grid, const EquationInputs& cpu_inputs
   if (cpu_inputs.holds_tracked_gas != nullptr) {
     is_copied = is_copied && CopyToGpu(*cpu_inputs.holds_tracked_gas, mirror->holds_tracked_gas, cell_places);
   }
+  if (has_blob_arrays) {
+    is_copied = is_copied
+        && CopyToGpu(*cpu_inputs.sealed_gas_blob_of_cell, mirror->sealed_gas_blob_of_cell, cell_places)
+        && CopyToGpu(*cpu_inputs.gas_pressure_above_background, mirror->gas_pressure_above_background, cell_places);
+  }
   EXPECT_TRUE(is_copied);
   if (!is_copied) {
     return nullptr;
+  }
+  for (const BlockingMaterialFace& face : cpu_inputs.blocking_material_faces) {
+    mirror->material_faces.push_back(face);
+  }
+  for (const SealedGasBlob& blob : cpu_inputs.sealed_gas_blobs) {
+    mirror->sealed_gas_blobs.push_back(blob);
   }
   if (has_pockets) {
     mirror->pockets.resize(cpu_inputs.air_pockets->pockets.size());
@@ -135,8 +152,10 @@ BuildGpuEquationMirror(grid::TestGrid gpu_grid, const EquationInputs& cpu_inputs
     mirror->air_pockets.pocket_of_cell = &mirror->pocket_of_cell;
   }
   mirror->arrays_step_try = cpu_inputs.geometry.step_try;
-  std::expected<PressureBuffersHeld, PressureFailure> held =
-      BuildHeldPressureBuffers(BuildSizesForBlocks(mirror->block_count), RunOn::kGpu);
+  BufferSizes sizes = BuildSizesForBlocks(mirror->block_count);
+  sizes.max_blocking_material_faces = static_cast<std::uint32_t>(mirror->material_faces.size());
+  sizes.max_sealed_gas_blobs = static_cast<std::uint32_t>(mirror->sealed_gas_blobs.size());
+  std::expected<PressureBuffersHeld, PressureFailure> held = BuildHeldPressureBuffers(sizes, RunOn::kGpu);
   EXPECT_TRUE(held.has_value());
   if (!held.has_value()) {
     return nullptr;
@@ -163,6 +182,10 @@ BuildGpuEquationMirror(grid::TestGrid gpu_grid, const EquationInputs& cpu_inputs
   if (cpu_inputs.holds_tracked_gas != nullptr) {
     mirror->inputs.holds_tracked_gas = &mirror->holds_tracked_gas;
   }
+  mirror->inputs.blocking_material_faces = std::span<const BlockingMaterialFace>(mirror->material_faces);
+  mirror->inputs.sealed_gas_blobs = std::span<const SealedGasBlob>(mirror->sealed_gas_blobs);
+  mirror->inputs.sealed_gas_blob_of_cell = has_blob_arrays ? &mirror->sealed_gas_blob_of_cell : nullptr;
+  mirror->inputs.gas_pressure_above_background = has_blob_arrays ? &mirror->gas_pressure_above_background : nullptr;
   const std::span<const MaterialBoundary> boundaries = cpu_inputs.material_boundaries;
   mirror->inputs.material_boundaries = {};
   if (!boundaries.empty()) {

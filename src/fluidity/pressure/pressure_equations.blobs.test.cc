@@ -757,8 +757,8 @@ TEST(BuildPressureEquations, BuffersTooSmallForTheBlobArrays_AreBadInput) {
 // ---- Keys and failures of the blob items ----
 
 TEST(PressureEquationsSteps, BlobKeyAndFailure_NameThePassAndTheFirstCell) {
-  EXPECT_EQ(kPassBlobRightHandSides, 7U);
-  EXPECT_EQ(kPassBlobs, 8U);
+  EXPECT_EQ(kPassBlobRightHandSides, 8U);
+  EXPECT_EQ(kPassBlobs, 9U);
   static_assert(kPassPushes < kPassBlobRightHandSides, "the blobs' right-hand sides come after the pushes");
   static_assert(kPassBlobRightHandSides < kPassBlobs, "the blobs' totals come after their right-hand sides");
   EXPECT_EQ(ComputeBlobRightHandSideFailureKey(40), ToPressureFailureKey(kPassBlobRightHandSides, 40, 0, 1));

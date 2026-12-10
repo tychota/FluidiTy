@@ -113,6 +113,17 @@ RunOnCallStatus CheckScalesOnGpu(const LadderGpuCall& call, LadderGpuState* stat
 // One thread for each connection writes its weight on rung 0 to weights_zero (ApplyRungZeroConnectionWeightAt), then
 // one thread for each equation writes its own weight to own_weights_zero (ComputeRungZeroOwnWeightOfEquation).
 RunOnCallStatus WriteRungZeroWeightsOnGpu(const LadderGpuCall& call, double* weights_zero, double* own_weights_zero);
+// flags[face] = ComputeMaterialPairStartFlagAt for each of call.arrays.equations.material_face_count blocking-material
+// faces: 1 for the face that starts a pair of rung 0 beyond the connections.
+RunOnCallStatus WriteMaterialPairFlagsOnGpu(const LadderGpuCall& call, std::uint32_t* flags);
+// With `pair_sums` the exclusive prefix sum of those flags: one thread for each face that starts a pair writes the
+// pair's weight to weights_zero[connection_count + pair] and its ends to pair_ends[pair] (ApplyMaterialPairAt).
+RunOnCallStatus WriteMaterialPairsOnGpu(
+    const LadderGpuCall& call,
+    const std::uint32_t* pair_sums,
+    double* weights_zero,
+    std::uint64_t* pair_ends
+);
 // One thread for each equation offers the key of a smoothed cell whose diagonal is not above 0
 // (CheckSmoothedDiagonalAt).
 RunOnCallStatus CheckSmoothedDiagonalsOnGpu(
@@ -155,7 +166,9 @@ RunOnCallStatus ApplyCoarseOwnWeightsOnGpu(
 
 // One thread for each of `lower_connection_count` connections of the rung below writes its key
 // (ComputeCoarseConnectionKeyOfRungZeroAt for LowerRung::kRungZero, else ComputeCoarseConnectionKeyAt over
-// `lower_ends`) to keys.
+// `lower_ends`) to keys. On rung 0 the pairs come after the connections: place `connection_count` and up are the pairs
+// of the blocking-material faces, whose ends are `lower_ends` (ComputeCoarseConnectionKeyAt at the place less the
+// connection count).
 RunOnCallStatus WriteCoarseConnectionKeysOnGpu(
     const LadderGpuCall& call,
     LowerRung lower_rung,

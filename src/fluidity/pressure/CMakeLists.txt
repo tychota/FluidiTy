@@ -12,6 +12,7 @@ fluidity_add_headers(
   carried_pressure_steps.h
   cell_equation_math.h
   coupled_solve_pieces.h
+  coupled_solve_steps.h
   distance_to_surface_gpu.h
   distance_to_surface_steps.h
   failure_mapping.h
@@ -398,8 +399,19 @@ fluidity_add_test(
   pressure_solve_no_gpu_test SOURCES pressure_solve.no_gpu.test.cc LABEL no_gpu LINKS fluidity_pressure_test_support
 )
 fluidity_add_test(
+  pressure_solve_coupled_no_gpu_test
+  SOURCES pressure_solve.coupled.no_gpu.test.cc
+  LABEL no_gpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
   pressure_solve_steps_shared_gpu_compile_test
   SOURCES pressure_solve_steps.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(
+  pressure_coupled_solve_steps_shared_gpu_compile_test
+  SOURCES coupled_solve_steps.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
 fluidity_add_test(
@@ -447,6 +459,7 @@ fluidity_add_test_library(
   testing/air_pockets_scenes.cc
   testing/blob_scenes.cc
   testing/box_scenes.cc
+  testing/coupled_scenes.cc
   testing/carried_pressure_scenes.cc
   testing/corner_places_reference.cc
   testing/curvature_cells_reference.cc

@@ -16,6 +16,7 @@
 #include "fluidity/grid/touching_cells.h"
 #include "fluidity/pressure/block_sums.h"
 #include "fluidity/pressure/coupled_solve_pieces.h"
+#include "fluidity/pressure/coupled_solve_steps.h"
 #include "fluidity/pressure/flow_imbalance.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
@@ -301,8 +302,10 @@ double ComputeDotOfSolids(const SolveCall& call) {
 }
 
 // For this file only: adds to `product` (by cell place) the term of every blocking-material face in `direction` (Pa, by
-// cell place): g (d_own - d_other) at each solved end of each face, with d_other the direction of the other solved
-// end or 0 for an unsolved end, faces in input order, after the connections of the cell (step 15's row order).
+// cell place): g (d_own - d_other) at each solved end of each face, with d_other the direction of the other solved end
+// or 0 for an unsolved end, faces in input order, after the connections of the cell (step 15's row order). A cell that
+// ends up with a product that is not finite fails kNotFinite after the last face is added, the lowest cell first: the
+// GPU half gathers the faces of each cell, so it finds the failure of the lowest cell, and so does this.
 std::expected<void, PressureFailure>
 ApplyMaterialFaceTerms(const SolveCall& call, const double* direction, double* product) {
   const EquationArrays& record = *call.record;
@@ -315,16 +318,19 @@ ApplyMaterialFaceTerms(const SolveCall& call, const double* direction, double* p
     if (low != kNoEquation) {
       const std::uint32_t cell_place = record.cell_equations[low].cell_index.value;
       product[cell_place] = product[cell_place] + (weight * (direction_low - direction_high));
-      if (!math::IsFinite(product[cell_place])) {
-        return BuildCellFailure(PressureError::kNotFinite, product[cell_place], cell_place);
-      }
     }
     if (high != kNoEquation) {
       const std::uint32_t cell_place = record.cell_equations[high].cell_index.value;
       product[cell_place] = product[cell_place] + (weight * (direction_high - direction_low));
-      if (!math::IsFinite(product[cell_place])) {
-        return BuildCellFailure(PressureError::kNotFinite, product[cell_place], cell_place);
-      }
+    }
+  }
+  if (record.material_face_count == 0) {
+    return {};
+  }
+  for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
+    const std::uint32_t cell_place = record.cell_equations[equation_index].cell_index.value;
+    if (!math::IsFinite(product[cell_place])) {
+      return BuildCellFailure(PressureError::kNotFinite, product[cell_place], cell_place);
     }
   }
   return {};
@@ -341,11 +347,7 @@ ApplySealedGasTerms(const SolveCall& call, const double* direction, double* prod
   double* gas_ratios = call.arrays->solve_vectors[kRightSideVector].data();
   double gas_dot = 0.0;
   for (std::uint32_t blob = 0; blob < record.sealed_gas_blob_count; ++blob) {
-    const double gas_sum =
-        ComputeSumOverBlobConnections(record, blob, [&record, direction](const CellConnection& connection) {
-          const std::uint32_t liquid_equation = ComputeLiquidEquationOfConnection(connection);
-          return connection.flow_per_pressure * direction[record.cell_equations[liquid_equation].cell_index.value];
-        });
+    const double gas_sum = ComputeSealedGasSumOfBlob(record, blob, direction);
     gas_ratios[blob] = gas_sum / record.sealed_gas_divisors[blob];
     gas_dot = gas_dot + (gas_sum * gas_ratios[blob]);
   }
@@ -538,6 +540,12 @@ PressureSolveGpuCall BuildSolveGpuCall(const PressureEquations& equations, Press
   call.product = arrays.solve_vectors[kProductVector].data();
   call.products = arrays.solve_vectors[kElementProductVector].data();
   call.right_sides = arrays.solve_vectors[kRightSideVector].data();
+  // The sealed gas blobs' vectors, by blob: G_j in the blob sums of the buffers, h_j and the pressures of the blobs in
+  // solve vector 6 (the operator and the correction never run at once, as on the CPU).
+  const bool has_sealed_gas = equations.sealed_gas_blob_count > 0;
+  call.gas_sums = has_sealed_gas ? arrays.sealed_gas_blob_sums.data() : nullptr;
+  call.gas_ratios = has_sealed_gas ? arrays.solve_vectors[kRightSideVector].data() : nullptr;
+  call.gas_pressures = has_sealed_gas ? arrays.solve_vectors[kRightSideVector].data() : nullptr;
   call.block_partials = arrays.block_partials.data();
   call.layer_values = arrays.group_totals.data();
   call.step_duration = equations.step_duration;
@@ -1174,8 +1182,12 @@ RunOnCallStatus LaunchStageOfPass(const PressureSolveGpuCall& again, std::uint32
   stage.operator_input = is_start ? stage.pressure : stage.direction;
   switch (pass) {
     case kPassOperatorCells:
+    case kPassMaterialFaceTerms:
+    case kPassSealedGasTerms:
     case kPassPushResponses:
       return ApplyOperatorOnGpu(stage);
+    case kPassSealedGasPressures:
+      return ApplySealedGasPressuresOnGpu(stage);
     case kPassTrueError:
       return ApplyTrueErrorStages(stage);
     case kPassRightSides:
@@ -1411,6 +1423,7 @@ class GpuSolveLaunches {
                 call_.face_place_count,
                 call_.velocity_after_pressure
             ),
+            ApplySealedGasPressuresOnGpu(call_),
             ApplyCorrectionsOnGpu(call_),
             SettleOnGpu(call_),
         }));
@@ -1467,6 +1480,88 @@ class GpuSolveLaunches {
   PressureBuffers& buffers_;
 };
 
+// For this file only: the outputs of an accepted solve on the GPU, as ApplyCoupledOutputs writes them on the CPU: the
+// velocity after the pressure of each blocking-material face, then the pressure of each sealed gas blob, recovered from
+// the accepted pressure (solve vector 0) and read back to the spans of `outputs`. A material velocity that is not
+// finite fails kNotFinite first (the lowest face, as on the CPU), then a blob whose pressure is not finite fails at its
+// first cell (the lowest blob). Nothing is written to a span when a failure is returned.
+std::expected<void, PressureFailure> ApplyCoupledOutputsOnGpu(
+    PressureSolveGpuCall& call,
+    const PressureEquations& equations,
+    const SolvedArrays& outputs,
+    PressureBuffers& buffers
+) {
+  const std::uint32_t face_count = equations.blocking_material_face_count;
+  const std::uint32_t blob_count = equations.sealed_gas_blob_count;
+  if (face_count == 0 && blob_count == 0) {
+    return {};
+  }
+  PressureArrays& arrays = ToPressureArrays(buffers);
+  // Steps: 1 a fresh record  2 the velocities of the faces, read back and checked  3 the pressures of the blobs, read
+  //   back.
+  if (const std::expected<void, PressureFailure> started = CheckLaunch(ResetRecordOnGpu(call.progress));
+      !started.has_value()) {
+    return started;
+  }
+  std::vector<double> material_velocities(face_count, 0.0);
+  if (face_count > 0) {
+    double* device_velocities = arrays.blocking_material_ladder_pair_weights.data();
+    if (const std::expected<void, PressureFailure> launched =
+            CheckLaunch(ApplyMaterialVelocitiesOnGpu(call, device_velocities));
+        !launched.has_value()) {
+      return launched;
+    }
+    const std::expected<void, BufferError> read =
+        ReadBuffer<double>(arrays.blocking_material_ladder_pair_weights, 0, std::span<double>(material_velocities));
+    if (const std::expected<void, PressureFailure> checked =
+            CheckBufferCall(read, material_velocities.size() * sizeof(double));
+        !checked.has_value()) {
+      return checked;
+    }
+    for (const double velocity : material_velocities) {
+      if (!math::IsFinite(velocity)) {
+        return BuildFailure(PressureError::kNotFinite, velocity);
+      }
+    }
+  }
+  std::vector<double> gas_pressures(blob_count, 0.0);
+  if (blob_count > 0) {
+    if (const std::expected<void, PressureFailure> launched =
+            CheckLaunch(FindFirstFailedLaunch({ApplySealedGasPressuresOnGpu(call), SettleOnGpu(call)}));
+        !launched.has_value()) {
+      return launched;
+    }
+    const std::expected<ProgressRecord, PressureFailure> record = ReadProgress(arrays);
+    if (!record.has_value()) {
+      return std::unexpected(record.error());
+    }
+    if (record->end == SolveEnd::kFailed) {
+      return ResolveFailure(
+          arrays.progress_record,
+          call,
+          *record,
+          [](const PressureSolveGpuCall& again, std::uint32_t) {
+            return CheckLaunch(ApplySealedGasPressuresOnGpu(again));
+          }
+      );
+    }
+    const std::expected<void, BufferError> read =
+        ReadBuffer<double>(arrays.solve_vectors[kRightSideVector], 0, std::span<double>(gas_pressures));
+    if (const std::expected<void, PressureFailure> checked =
+            CheckBufferCall(read, gas_pressures.size() * sizeof(double));
+        !checked.has_value()) {
+      return checked;
+    }
+  }
+  for (std::uint32_t face = 0; face < face_count; ++face) {
+    outputs.blocking_material_velocity_after_pressure[face] = material_velocities[face];
+  }
+  for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
+    outputs.sealed_gas_pressure[blob] = gas_pressures[blob];
+  }
+  return {};
+}
+
 // For this file only: the solve after its inputs are checked, on the GPU: the loop of design steps 19 and 21 with the
 // scalars on the GPU. Steps: 1 the ladder, its lists by blob, the start  2 the loop (SolveByPasses): the passes up to
 // the next progress read, then the record: cancel, or the end of the solve: failure, iteration limit, or the stop rule
@@ -1493,6 +1588,11 @@ std::expected<SolveResult, PressureFailure> SolveCheckedOnGpu(
       !listed.has_value()) {
     return std::unexpected(listed.error());
   }
+  // The ladder's build used the scratch that the connections of each sealed gas blob are listed in: list them again.
+  if (const std::expected<void, PressureFailure> gas_listed = BuildBlobConnectionListsOfEquations(equations, buffers);
+      !gas_listed.has_value()) {
+    return std::unexpected(gas_listed.error());
+  }
   if (const std::expected<void, PressureFailure> started = ApplyStartOnGpu(call, arrays); !started.has_value()) {
     return std::unexpected(started.error());
   }
@@ -1504,7 +1604,12 @@ std::expected<SolveResult, PressureFailure> SolveCheckedOnGpu(
       !ran.has_value()) {
     return std::unexpected(ran.error());
   }
-  // Step 3: each kSealed blob's mean pressure goes back to its carried mean, and the blobs get their offset.
+  // Step 3: the material velocities and gas pressures of the accepted pressure, then each kSealed blob's mean pressure
+  // goes back to its carried mean, and the blobs get their offset.
+  if (const std::expected<void, PressureFailure> coupled = ApplyCoupledOutputsOnGpu(call, equations, outputs, buffers);
+      !coupled.has_value()) {
+    return std::unexpected(coupled.error());
+  }
   if (const std::expected<void, PressureFailure> offset = ApplyPressureOffset(equations, *outputs.pressure, buffers);
       !offset.has_value()) {
     return std::unexpected(offset.error());

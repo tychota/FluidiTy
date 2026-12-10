@@ -348,25 +348,33 @@ struct FreeSolidArrays {
 };
 
 // The passes of the failure keys of the solve, one for each kind of item that can fail, in the order the CPU half
-// checks them: the pressure given to the free solids' term of each cell, the operator of each cell, the response of the
-// pushes to each cell, the true error of each cell, the right side of each cell, the running error of each cell, the
-// pass of the ladder (its failure, settled into the record: see ToSettledLadderFailureKey) and the corrected velocity
-// of each connection. The ladder's pass follows the running error and comes before the operator of the iteration.
+// checks them: the pressure given to the free solids' term of each cell, the operator of each cell, the term of the
+// blocking-material faces in each cell, the term of the sealed gas blobs in each cell, the response of the pushes to
+// each cell, the true error of each cell, the right side of each cell, the running error of each cell, the pass of the
+// ladder (its failure, settled into the record: see ToSettledLadderFailureKey), the pressure of each sealed gas blob
+// and the corrected velocity of each connection. The ladder's pass follows the running error and comes before the
+// operator of the iteration.
 inline constexpr std::uint32_t kPassInputPressures = 1;
 inline constexpr std::uint32_t kPassOperatorCells = 2;
-inline constexpr std::uint32_t kPassPushResponses = 3;
-inline constexpr std::uint32_t kPassTrueError = 4;
-inline constexpr std::uint32_t kPassRightSides = 5;
-inline constexpr std::uint32_t kPassRunningError = 6;
-inline constexpr std::uint32_t kPassLadder = 7;
-inline constexpr std::uint32_t kPassCorrections = 8;
+inline constexpr std::uint32_t kPassMaterialFaceTerms = 3;
+inline constexpr std::uint32_t kPassSealedGasTerms = 4;
+inline constexpr std::uint32_t kPassPushResponses = 5;
+inline constexpr std::uint32_t kPassTrueError = 6;
+inline constexpr std::uint32_t kPassRightSides = 7;
+inline constexpr std::uint32_t kPassRunningError = 8;
+inline constexpr std::uint32_t kPassLadder = 9;
+inline constexpr std::uint32_t kPassSealedGasPressures = 10;
+inline constexpr std::uint32_t kPassCorrections = 11;
 static_assert(kPassInputPressures < kPassOperatorCells, "the passes are in the order the CPU half checks them");
-static_assert(kPassOperatorCells < kPassPushResponses, "the passes are in the CPU order");
+static_assert(kPassOperatorCells < kPassMaterialFaceTerms, "the passes are in the CPU order");
+static_assert(kPassMaterialFaceTerms < kPassSealedGasTerms, "the passes are in the CPU order");
+static_assert(kPassSealedGasTerms < kPassPushResponses, "the passes are in the CPU order");
 static_assert(kPassPushResponses < kPassTrueError, "the passes are in the CPU order");
 static_assert(kPassTrueError < kPassRightSides, "the passes are in the CPU order");
 static_assert(kPassRightSides < kPassRunningError, "the passes are in the CPU order");
 static_assert(kPassRunningError < kPassLadder, "the passes are in the CPU order");
-static_assert(kPassLadder < kPassCorrections, "the passes are in the CPU order");
+static_assert(kPassLadder < kPassSealedGasPressures, "the passes are in the CPU order");
+static_assert(kPassSealedGasPressures < kPassCorrections, "the passes are in the CPU order");
 static_assert(kPassCorrections < kFailureKeyPassLimit, "a pass number must fit the failure key");
 
 // The failure key of item `item` (a cell place, a push index or a face place, as the pass says) of pass `pass`.
@@ -697,12 +705,14 @@ ComputeCarryRatioOfRz(double rz, std::uint32_t has_rz_before, double rz_before) 
   return {.value = has_rz_before != 0 ? rz / rz_before : 0.0};
 }
 
-// Computes d . A d (Pa m3/s) of the operator: d . q_local + the free solids' part. Fails: kNotFinite  the sum is not
+// Computes d . A d (Pa m3/s) of the operator: d . q_local + the free solids' part - the sealed gas blobs' part
+// (`gas_dot`, the sum of G_j h_j; 0 without blobs, which leaves the sum as it was). Fails: kNotFinite  the sum is not
 // finite (magnitude the sum)
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 // clang-tidy: the two parts of the dot, named for what they hold.
-FLUIDITY_CPU_AND_GPU inline ScalarStep ComputeOperatorDot(double local_dot, double solid_dot) noexcept {
-  const double dot = local_dot + solid_dot;
+FLUIDITY_CPU_AND_GPU inline ScalarStep
+ComputeOperatorDot(double local_dot, double solid_dot, double gas_dot = 0.0) noexcept {
+  const double dot = (local_dot + solid_dot) - gas_dot;
   if (!math::IsFinite(dot)) {
     return {.error = PressureError::kNotFinite, .magnitude = dot};
   }
@@ -713,9 +723,10 @@ FLUIDITY_CPU_AND_GPU inline ScalarStep ComputeOperatorDot(double local_dot, doub
 // Computes the step length rz / dq of the iteration (no unit) from the operator's dot dq. Fails: as ComputeOperatorDot;
 // kEquationsNotPositive  dq is not above 0 (magnitude dq)
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
-// clang-tidy: three doubles of the loop, named for what they hold.
-FLUIDITY_CPU_AND_GPU inline ScalarStep ComputeStepLengthOfDq(double local_dot, double solid_dot, double rz) noexcept {
-  const ScalarStep operator_dot = ComputeOperatorDot(local_dot, solid_dot);
+// clang-tidy: the doubles of the loop, named for what they hold.
+FLUIDITY_CPU_AND_GPU inline ScalarStep
+ComputeStepLengthOfDq(double local_dot, double solid_dot, double rz, double gas_dot = 0.0) noexcept {
+  const ScalarStep operator_dot = ComputeOperatorDot(local_dot, solid_dot, gas_dot);
   if (operator_dot.error != PressureError::kNone) {
     return operator_dot;
   }

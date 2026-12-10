@@ -34,6 +34,7 @@
 #include "fluidity/base/tree_sum_layers.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/pressure/block_sums_steps.h"
+#include "fluidity/pressure/coupled_solve_steps.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations_steps.h"
 #include "fluidity/pressure/pressure_error.h"
@@ -150,6 +151,82 @@ __global__ void WriteLocalProducts(const PressureSolveGpuCall call) {
         call,
         ApplyLocalProductAt(call.arrays, call.operator_input, static_cast<std::uint32_t>(item), call.product)
     );
+  }
+}
+
+__global__ void WriteMaterialFaceTerms(const PressureSolveGpuCall call) {
+  if (IsStopped(call)) {
+    return;
+  }
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.arrays.equation_count; item += stride.item_step) {
+    ReportOffer(
+        call,
+        ApplyMaterialFaceTermsAt(call.arrays, call.operator_input, static_cast<std::uint32_t>(item), call.product)
+    );
+  }
+}
+
+__global__ void WriteSealedGasRatios(const PressureSolveGpuCall call) {
+  if (IsStopped(call)) {
+    return;
+  }
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.arrays.sealed_gas_blob_count; item += stride.item_step) {
+    ApplySealedGasRatioAt(
+        call.arrays,
+        call.operator_input,
+        static_cast<std::uint32_t>(item),
+        call.gas_sums,
+        call.gas_ratios
+    );
+  }
+}
+
+__global__ void WriteSealedGasTerms(const PressureSolveGpuCall call) {
+  if (IsStopped(call)) {
+    return;
+  }
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.arrays.equation_count; item += stride.item_step) {
+    ReportOffer(
+        call,
+        ApplySealedGasTermAt(call.arrays, call.gas_ratios, static_cast<std::uint32_t>(item), call.product)
+    );
+  }
+}
+
+// One thread: the part of d . A d that the sealed gas blobs take away, in ascending blob. It is kept in the scalars'
+// dot_total, which no other step reads between the operator and the step length.
+__global__ void WriteGasDot(const PressureSolveGpuCall call) {
+  if (IsStopped(call)) {
+    return;
+  }
+  const double gas_dot = ComputeGasDotOfBlobs(call.arrays.sealed_gas_blob_count, call.gas_sums, call.gas_ratios);
+  if (!math::IsFinite(gas_dot)) {
+    EndWithFailure(call, ScalarStep{.error = PressureError::kNotFinite, .magnitude = gas_dot});
+    return;
+  }
+  call.scalars->dot_total = gas_dot;
+}
+
+__global__ void WriteSealedGasPressures(const PressureSolveGpuCall call) {
+  if (IsStopped(call)) {
+    return;
+  }
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.arrays.sealed_gas_blob_count; item += stride.item_step) {
+    ReportOffer(
+        call,
+        ApplySealedGasPressureAt(call.arrays, call.pressure, static_cast<std::uint32_t>(item), call.gas_pressures)
+    );
+  }
+}
+
+__global__ void WriteMaterialVelocities(const PressureSolveGpuCall call, const double* pressure, double* velocities) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.arrays.material_face_count; item += stride.item_step) {
+    ApplyMaterialVelocityAt(call.arrays, pressure, static_cast<std::uint32_t>(item), velocities);
   }
 }
 
@@ -344,7 +421,9 @@ __global__ void TakeDq(const PressureSolveGpuCall call) {
   if (IsStopped(call)) {
     return;
   }
-  const ScalarStep step = ComputeStepLengthOfDq(call.scalars->local_dot, call.scalars->solid_dot, call.progress->rz);
+  const double gas_dot = call.arrays.sealed_gas_blob_count > 0 ? call.scalars->dot_total : 0.0;
+  const ScalarStep step =
+      ComputeStepLengthOfDq(call.scalars->local_dot, call.scalars->solid_dot, call.progress->rz, gas_dot);
   if (step.error != PressureError::kNone) {
     EndWithFailure(call, step);
     return;
@@ -357,7 +436,8 @@ __global__ void TakeOperatorDot(const PressureSolveGpuCall call) {
   if (IsStopped(call)) {
     return;
   }
-  const ScalarStep step = ComputeOperatorDot(call.scalars->local_dot, call.scalars->solid_dot);
+  const double gas_dot = call.arrays.sealed_gas_blob_count > 0 ? call.scalars->dot_total : 0.0;
+  const ScalarStep step = ComputeOperatorDot(call.scalars->local_dot, call.scalars->solid_dot, gas_dot);
   if (step.error != PressureError::kNone) {
     EndWithFailure(call, step);
   }
@@ -405,10 +485,11 @@ __global__ void WriteCorrections(const PressureSolveGpuCall call) {
   for (std::size_t item = stride.first_item; item < call.arrays.connection_count; item += stride.item_step) {
     ReportOffer(
         call,
-        ApplyCorrectionAt(
+        ApplyCorrectionWithGasAt(
             call.arrays,
             call.pressure,
             call.velocity_before_pressure,
+            call.gas_pressures,
             static_cast<std::uint32_t>(item),
             call.velocity_after_pressure
         )
@@ -531,9 +612,15 @@ RunOnCallStatus ApplyOperatorOnGpu(const PressureSolveGpuCall& call) {
   if (const RunOnCallStatus status = SettleOnGpu(call); status != RunOnCallStatus::kDone) {
     return status;
   }
+  if (const RunOnCallStatus status = ApplyMaterialFaceTermsOnGpu(call); status != RunOnCallStatus::kDone) {
+    return status;
+  }
   if (const RunOnCallStatus status =
           ApplyDotProductOnGpu(call, call.operator_input, call.product, &call.scalars->local_dot);
       status != RunOnCallStatus::kDone) {
+    return status;
+  }
+  if (const RunOnCallStatus status = ApplySealedGasTermsOnGpu(call); status != RunOnCallStatus::kDone) {
     return status;
   }
   if (const RunOnCallStatus status = ApplyFreeSolidResponsesOnGpu(call, call.product);
@@ -544,6 +631,50 @@ RunOnCallStatus ApplyOperatorOnGpu(const PressureSolveGpuCall& call) {
     return status;
   }
   return LaunchOne(WriteSolidDot, call);
+}
+
+RunOnCallStatus ApplyMaterialFaceTermsOnGpu(const PressureSolveGpuCall& call) {
+  if (call.arrays.material_face_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  if (const RunOnCallStatus status = LaunchOver(call.arrays.equation_count, WriteMaterialFaceTerms, call);
+      status != RunOnCallStatus::kDone) {
+    return status;
+  }
+  return SettleOnGpu(call);
+}
+
+RunOnCallStatus ApplySealedGasTermsOnGpu(const PressureSolveGpuCall& call) {
+  if (call.arrays.sealed_gas_blob_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  if (const RunOnCallStatus status = LaunchOver(call.arrays.sealed_gas_blob_count, WriteSealedGasRatios, call);
+      status != RunOnCallStatus::kDone) {
+    return status;
+  }
+  if (const RunOnCallStatus status = LaunchOver(call.arrays.equation_count, WriteSealedGasTerms, call);
+      status != RunOnCallStatus::kDone) {
+    return status;
+  }
+  if (const RunOnCallStatus status = SettleOnGpu(call); status != RunOnCallStatus::kDone) {
+    return status;
+  }
+  return LaunchOne(WriteGasDot, call);
+}
+
+RunOnCallStatus ApplySealedGasPressuresOnGpu(const PressureSolveGpuCall& call) {
+  if (call.arrays.sealed_gas_blob_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  if (const RunOnCallStatus status = LaunchOver(call.arrays.sealed_gas_blob_count, WriteSealedGasPressures, call);
+      status != RunOnCallStatus::kDone) {
+    return status;
+  }
+  return SettleOnGpu(call);
+}
+
+RunOnCallStatus ApplyMaterialVelocitiesOnGpu(const PressureSolveGpuCall& call, double* velocities) {
+  return LaunchOver(call.arrays.material_face_count, WriteMaterialVelocities, call, call.pressure, velocities);
 }
 
 RunOnCallStatus ApplyTrueErrorOnGpu(const PressureSolveGpuCall& call) {
@@ -595,7 +726,7 @@ RunOnCallStatus ApplyCorrectionsOnGpu(const PressureSolveGpuCall& call) {
 }
 
 RunOnCallStatus ReadPressureSolveStackOnGpu(std::uint64_t* largest_bytes) {
-  const std::array<cudaError_t, 30> errors = {
+  const std::array<cudaError_t, 36> errors = {
       ApplyLargerStack(ResetProgress, largest_bytes),
       ApplyLargerStack(ResetRecord, largest_bytes),
       ApplyLargerStack(ClearRzBefore, largest_bytes),
@@ -626,6 +757,12 @@ RunOnCallStatus ReadPressureSolveStackOnGpu(std::uint64_t* largest_bytes) {
       ApplyLargerStack(TakeNorm, largest_bytes),
       ApplyLargerStack(WriteCorrections, largest_bytes),
       ApplyLargerStack(Settle, largest_bytes),
+      ApplyLargerStack(WriteMaterialFaceTerms, largest_bytes),
+      ApplyLargerStack(WriteSealedGasRatios, largest_bytes),
+      ApplyLargerStack(WriteSealedGasTerms, largest_bytes),
+      ApplyLargerStack(WriteGasDot, largest_bytes),
+      ApplyLargerStack(WriteSealedGasPressures, largest_bytes),
+      ApplyLargerStack(WriteMaterialVelocities, largest_bytes),
   };
   for (const cudaError_t error : errors) {
     if (error != cudaSuccess) {

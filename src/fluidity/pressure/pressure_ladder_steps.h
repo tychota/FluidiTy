@@ -47,7 +47,8 @@
 //          ToLowEnd, ToHighEnd, ComputeUnknownCountOfBlob, CholeskyResult, ComputeCholeskyFactorInPlace,
 //          LadderStepArrays, ToHighEndStartOffset, kNoConnectionKey, ComputeLadderConnectionWeight,
 //          CheckScaleOfConnectionAt, ApplyRungZeroConnectionWeightAt, ComputeRungZeroOwnWeightOfEquation,
-//          ComputeRungZeroDiagonalOfEquation, ComputeRungZeroEquationsOfEquation, CheckSmoothedDiagonalAt,
+//          ComputeRungZeroDiagonalOfEquation, ComputeRungZeroEquationsOfEquation, ComputeMaterialPairStartFlagAt,
+//          ApplyMaterialPairAt, CheckSmoothedDiagonalAt,
 //          ComputeMergingSizeLevelOfEquation, ComputeCoarseConnectionKeyOfRungZeroAt, ComputeCoarseConnectionKeyAt,
 //          ComputeCoarseConnectionWeightOfOrderedAt, ApplyCoarseConnectionAt, ApplyCoarseOwnWeightAt,
 //          ComputeTerminalCellCountOfBlobAt, ApplyTerminalBlobAt, ComputeFactorValueCountOfBlobAt,
@@ -693,8 +694,22 @@ FLUIDITY_CPU_AND_GPU inline void ApplyRungZeroConnectionWeightAt(
     std::uint32_t connection_index,
     double* weights_zero
 ) noexcept {
-  weights_zero[connection_index] =
-      ComputeLadderConnectionWeight(arrays.equations.connections[connection_index], arrays.connection_scale);
+  const EquationArrays& equations = arrays.equations;
+  const CellConnection& connection = equations.connections[connection_index];
+  double weight = ComputeLadderConnectionWeight(connection, arrays.connection_scale);
+  // C2 (e): g of each blocking-material face with two solved ends on the connection's piece joins the piece's weight,
+  // unscaled, in input order.
+  const MaterialFaceRun run = FindMaterialFacesOfPiece(
+      equations.material_faces,
+      equations.material_face_count,
+      connection.face_piece_index.value
+  );
+  for (std::uint32_t face = run.first; face < run.end; ++face) {
+    if (equations.material_face_end_low[face] != kNoEquation && equations.material_face_end_high[face] != kNoEquation) {
+      weight += equations.material_face_coefficients[face].flow_per_pressure;
+    }
+  }
+  weights_zero[connection_index] = weight;
 }
 
 // Computes the own weight of equation `equation_index` on rung 0: its squeeze allowance plus the weights of its
@@ -717,6 +732,20 @@ ComputeRungZeroOwnWeightOfEquation(const LadderStepArrays& arrays, std::uint32_t
       own_weight += ComputeLadderConnectionWeight(*connection, arrays.connection_scale);
     }
   }
+  // C2 (e): g of each blocking-material face with one solved end, this one, joins the own weight, unscaled, in input
+  // order (a face with two solved ends joins the pair weight of its piece instead).
+  for (int piece = 0; piece < pieces.count; ++piece) {
+    const MaterialFaceRun run =
+        FindMaterialFacesOfPiece(equations.material_faces, equations.material_face_count, pieces.faces[piece].value);
+    for (std::uint32_t face = run.first; face < run.end; ++face) {
+      const std::uint32_t low = equations.material_face_end_low[face];
+      const std::uint32_t high = equations.material_face_end_high[face];
+      const bool is_one_ended = (low == kNoEquation) != (high == kNoEquation);
+      if (is_one_ended && (low == equation_index || high == equation_index)) {
+        own_weight += equations.material_face_coefficients[face].flow_per_pressure;
+      }
+    }
+  }
   return own_weight;
 }
 
@@ -733,6 +762,17 @@ ComputeRungZeroDiagonalOfEquation(const LadderStepArrays& arrays, std::uint32_t 
         FindConnectionAt(equations.connections, equations.connection_count, pieces.faces[piece].value);
     if (connection != nullptr) {
       diagonal += ComputeLadderConnectionWeight(*connection, arrays.connection_scale);
+    }
+  }
+  // g of every blocking-material face with a solved end here, one solved end or two, unscaled, in input order.
+  for (int piece = 0; piece < pieces.count; ++piece) {
+    const MaterialFaceRun run =
+        FindMaterialFacesOfPiece(equations.material_faces, equations.material_face_count, pieces.faces[piece].value);
+    for (std::uint32_t face = run.first; face < run.end; ++face) {
+      if (equations.material_face_end_low[face] == equation_index
+          || equations.material_face_end_high[face] == equation_index) {
+        diagonal += equations.material_face_coefficients[face].flow_per_pressure;
+      }
     }
   }
   return diagonal;
@@ -762,8 +802,69 @@ FLUIDITY_CPU_AND_GPU inline double ComputeRungZeroEquationsOfEquation(
         connection->equation_low == equation_index ? connection->equation_high : connection->equation_low;
     applied -= weight * values[other];
   }
+  // g of every blocking-material face with two solved ends, one of them here, times the value at the other end,
+  // unscaled, in input order.
+  for (int piece = 0; piece < pieces.count; ++piece) {
+    const MaterialFaceRun run =
+        FindMaterialFacesOfPiece(equations.material_faces, equations.material_face_count, pieces.faces[piece].value);
+    for (std::uint32_t face = run.first; face < run.end; ++face) {
+      const std::uint32_t low = equations.material_face_end_low[face];
+      const std::uint32_t high = equations.material_face_end_high[face];
+      if (low == kNoEquation || high == kNoEquation || (low != equation_index && high != equation_index)) {
+        continue;
+      }
+      const std::uint32_t other = low == equation_index ? high : low;
+      applied -= equations.material_face_coefficients[face].flow_per_pressure * values[other];
+    }
+  }
   return applied;
 }
+
+// Says whether blocking-material face `face` starts a pair of rung 0 beyond the connections (C2 (e)): 1 for the first
+// face of a face piece when both of the face's ends are solved and the piece is no connection, else 0. The faces of one
+// piece are adjacent in the list and have the same ends, so they share one pair; a face with one solved end makes no
+// pair, and a face on a connection adds to the connection's weight (ApplyRungZeroConnectionWeightAt). The CPU half
+// counts the same pairs in ascending face (CountMaterialOnlyPairs).
+FLUIDITY_CPU_AND_GPU inline std::uint32_t
+ComputeMaterialPairStartFlagAt(const EquationArrays& equations, std::uint32_t face) noexcept {
+  const bool is_pair =
+      equations.material_face_end_low[face] != kNoEquation && equations.material_face_end_high[face] != kNoEquation;
+  if (!is_pair) {
+    return 0;
+  }
+  const std::uint32_t piece = equations.material_faces[face].face_piece_index.value;
+  if (face > 0 && equations.material_faces[face - 1].face_piece_index.value == piece) {
+    return 0;
+  }
+  return FindConnectionAt(equations.connections, equations.connection_count, piece) == nullptr ? 1U : 0U;
+}
+
+// Writes the pair of rung 0 that the face `face` starts (ComputeMaterialPairStartFlagAt is 1): its weight, the sum of g
+// of the faces on the piece in input order starting from the first, to weights_zero[connection_count + pair_index], and
+// its two ends as ToConnectionKey(lower equation, higher equation) to pair_ends[pair_index]. `pair_index` is the
+// exclusive prefix sum of the flags at the face, the CPU's pair number.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a face and a pair number, named for what they are.
+FLUIDITY_CPU_AND_GPU inline void ApplyMaterialPairAt(
+    const EquationArrays& equations,
+    std::uint32_t face,
+    std::uint32_t pair_index,
+    double* weights_zero,
+    std::uint64_t* pair_ends
+) noexcept {
+  const std::uint32_t low = equations.material_face_end_low[face];
+  const std::uint32_t high = equations.material_face_end_high[face];
+  const std::uint32_t piece = equations.material_faces[face].face_piece_index.value;
+  double weight = equations.material_face_coefficients[face].flow_per_pressure;
+  for (std::uint32_t next = face + 1;
+       next < equations.material_face_count && equations.material_faces[next].face_piece_index.value == piece;
+       ++next) {
+    weight += equations.material_face_coefficients[next].flow_per_pressure;
+  }
+  weights_zero[equations.connection_count + pair_index] = weight;
+  pair_ends[pair_index] = ToConnectionKey(low < high ? low : high, low < high ? high : low);
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
 // Offers the failure of the diagonal of equation `equation_index` when its blob has more than kMaxDirectSolveCells
 // equations (`blob_equation_counts`, by blob) and the diagonal on rung 0 is not above 0 (pass kPassLadderDiagonals).

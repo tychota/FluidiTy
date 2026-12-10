@@ -27,6 +27,7 @@
 
 #if defined(FLUIDITY_HAS_GPU)
 #include <utility>
+#include <vector>
 
 #include "fluidity/base/ordered_sums.h"
 #include "fluidity/base/run_on_call.h"
@@ -77,6 +78,18 @@ constexpr bool ComputeCanRunOn(RunOn run_on) {
 // For this file only: whether the equations' arrays are on the GPU, so the piece runs there.
 bool ComputeIsOnGpu(const PressureEquations& equations) {
   return equations.arrays->run_on == RunOn::kGpu;
+}
+
+// For this file only: GPU equations that hold blocking-material faces or sealed gas blobs run the solve (SolvePressure)
+// and its own check (the plain CheckFlowImbalance) and nothing else yet: the other pieces, every form that takes a blob
+// buffer or the velocities of a coupled solve, have no GPU half for them, so they fail kRunOnCallFailed before a
+// launch, where a launch that reads no face and no blob would give a wrong answer.
+std::expected<void, PressureFailure> CheckGpuHoldsNoCoupling(const PressureEquations& equations) {
+  const bool is_coupled = equations.blocking_material_face_count > 0 || equations.sealed_gas_blob_count > 0;
+  if (ComputeIsOnGpu(equations) && is_coupled) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
+  return {};
 }
 #endif
 
@@ -901,6 +914,10 @@ std::expected<void, PressureFailure> ComputePressurePushOnGpuArrays(
     GivenTerms given_terms,
     grid::FaceValues<double>& push
 ) {
+  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
+      !uncoupled.has_value()) {
+    return uncoupled;
+  }
   std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations);
   if (!run.has_value()) {
     return std::unexpected(run.error());
@@ -955,6 +972,10 @@ std::expected<void, PressureFailure> ComputeVolumeErrorOnGpuArrays(
     GivenTerms given_terms,
     grid::CellValues<double>& volume_error
 ) {
+  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
+      !uncoupled.has_value()) {
+    return uncoupled;
+  }
   std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations);
   if (!run.has_value()) {
     return std::unexpected(run.error());
@@ -976,6 +997,10 @@ std::expected<void, PressureFailure> ComputeOwnWeightOnGpuArrays(
     const grid::FaceValues<double>* connection_scale,
     grid::CellValues<double>& own_weight
 ) {
+  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
+      !uncoupled.has_value()) {
+    return uncoupled;
+  }
   std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations);
   if (!run.has_value()) {
     return std::unexpected(run.error());
@@ -992,6 +1017,10 @@ std::expected<void, PressureFailure> ComputeOwnWeightOnGpuArrays(
 
 std::expected<void, PressureFailure>
 ComputeStartPressureOnGpuArrays(const PressureEquations& equations, grid::CellValues<double>& pressure) {
+  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
+      !uncoupled.has_value()) {
+    return uncoupled;
+  }
   SolveGpuCall call = BuildGpuCall(equations);
   call.cell_output = pressure.data();
   if (const std::expected<void, PressureFailure> filled =
@@ -1426,6 +1455,10 @@ std::expected<void, PressureFailure> ComputeCoupledPush(
     return BuildFailure(PressureError::kBadInput);
   }
 #if defined(FLUIDITY_HAS_GPU)
+  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
+      !uncoupled.has_value()) {
+    return uncoupled;
+  }
   if (ComputeIsOnGpu(equations) && motion_count > 0) {
     return BuildFailure(PressureError::kRunOnCallFailed);
   }
@@ -1556,7 +1589,13 @@ std::expected<void, PressureFailure> ComputeBlockingMaterialVelocities(
   if (velocity_after_pressure.size() != record.material_face_count) {
     return BuildFailure(PressureError::kBadInput, static_cast<double>(velocity_after_pressure.size()));
   }
-  // Blocking-material faces are built on the CPU only: equations on the GPU hold none, and no pressure is read.
+#if defined(FLUIDITY_HAS_GPU)
+  // GPU equations hold the faces in GPU memory, and no launch reads them here yet.
+  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
+      !uncoupled.has_value()) {
+    return uncoupled;
+  }
+#endif
   for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
     const double face_velocity = ComputeMaterialVelocityOfFace(record, face, pressure.data());
     if (!math::IsFinite(face_velocity)) {
@@ -2068,6 +2107,71 @@ std::expected<SealedGasRates, PressureFailure> ComputeRatesOfSealedGasBlobs(
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
+#if defined(FLUIDITY_HAS_GPU)
+// For this file only: ComputeRatesOfSealedGasBlobs on the GPU: one thread for each blob writes the volume error and the
+// rate of its row (ApplySealedGasRowsOnGpu), the failure of the lowest failing blob is the CPU's, and the two arrays
+// are read back with the blobs' list to find the worst rate (the lowest blob among equal rates) and whether a blob is
+// above its limit, as the CPU loop does. Uses solve vectors 2 and 3 (the rates and errors by blob), which the cells'
+// stage of the check has consumed; the pressure of each blob is recovered from `pressure`. clang-tidy: the pressure and
+// the velocity are two arrays of the call, named for what they hold. NOLINTBEGIN(bugprone-easily-swappable-parameters)
+std::expected<SealedGasRates, PressureFailure> ComputeRatesOfSealedGasBlobsOnGpu(
+    const PressureEquations& equations,
+    const double* pressure,
+    const double* velocity,
+    const SolveSettings& settings,
+    PressureArrays& arrays
+) {
+  const EquationArrays& record = *equations.arrays;
+  const std::uint32_t blob_count = record.sealed_gas_blob_count;
+  SealedGasRates rates;
+  if (blob_count == 0) {
+    return rates;
+  }
+  std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations, FindHeldState(arrays));
+  if (!run.has_value()) {
+    return std::unexpected(run.error());
+  }
+  run->call.pressure = pressure;
+  run->call.velocity = velocity;
+  run->call.blob_volume_errors = arrays.solve_vectors[kRightSideSquareVector].data();
+  run->call.blob_rates = arrays.solve_vectors[kRightSideByEquationVector].data();
+  if (const std::expected<void, PressureFailure> rowed = ApplyStageOnGpu(*run, ApplySealedGasRowsOnGpu);
+      !rowed.has_value()) {
+    return std::unexpected(rowed.error());
+  }
+  std::vector<double> volume_errors(blob_count, 0.0);
+  std::vector<double> blob_rates(blob_count, 0.0);
+  std::vector<SealedGasBlob> blobs(blob_count);
+  const std::expected<void, BufferError> read_errors =
+      ReadBuffer<double>(arrays.solve_vectors[kRightSideSquareVector], 0, std::span<double>(volume_errors));
+  if (!read_errors.has_value()) {
+    return BuildBufferFailure(read_errors.error(), volume_errors.size() * sizeof(double));
+  }
+  const std::expected<void, BufferError> read_rates =
+      ReadBuffer<double>(arrays.solve_vectors[kRightSideByEquationVector], 0, std::span<double>(blob_rates));
+  if (!read_rates.has_value()) {
+    return BuildBufferFailure(read_rates.error(), blob_rates.size() * sizeof(double));
+  }
+  const std::expected<void, BufferError> read_blobs =
+      ReadBuffer<SealedGasBlob>(arrays.sealed_gas_blobs, 0, std::span<SealedGasBlob>(blobs));
+  if (!read_blobs.has_value()) {
+    return BuildBufferFailure(read_blobs.error(), blobs.size() * sizeof(SealedGasBlob));
+  }
+  for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
+    if (blob == 0 || blob_rates[blob] > rates.max_rate) {
+      rates.max_rate = blob_rates[blob];
+      rates.worst_cell_index = blobs[blob].first_cell_index;
+    }
+    const double limit = settings.max_volume_error_rate * blobs[blob].gas_volume;
+    if (ComputeAbsoluteVolumeError(volume_errors[blob]) > limit) {
+      rates.is_any_above_limit = true;
+    }
+  }
+  return rates;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+#endif
+
 // For this file only: the checks of CheckFlowImbalance before it reads anything: the equations are current, the
 // arrays are bound and on the processor of the equations, sealed gas blobs only on the CPU, `buffers` holds the
 // equations, no array is a scratch vector, the settings are finite and not negative.
@@ -2081,10 +2185,6 @@ std::expected<void, PressureFailure> CheckInputsOfFlowImbalance(
   if (const std::expected<void, PressureFailure> checked = CheckEquationsAndArrays(equations, pressure, velocity);
       !checked.has_value()) {
     return checked;
-  }
-  // Sealed gas blobs are built on the CPU only, so equations that hold one and are not on the CPU have no check.
-  if (equations.sealed_gas_blob_count > 0 && equations.arrays->run_on != RunOn::kCpu) {
-    return BuildFailure(PressureError::kRunOnCallFailed);
   }
   if (const std::expected<void, PressureFailure> checked = CheckBuffersHoldEquations(equations, buffers);
       !checked.has_value()) {
@@ -2125,6 +2225,16 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfBlobPres
     return std::unexpected(checked.error());
   }
   PressureArrays& arrays = ToPressureArrays(buffers);
+#if defined(FLUIDITY_HAS_GPU)
+  // The sums over a blob's connections read the connections listed by blob, which the build of the ladder may have
+  // overwritten since the equations were built.
+  if (ComputeIsOnGpu(equations)) {
+    if (const std::expected<void, PressureFailure> listed = BuildBlobConnectionListsOfEquations(equations, buffers);
+        !listed.has_value()) {
+      return std::unexpected(listed.error());
+    }
+  }
+#endif
   const ErrorScratch scratch = {
       .volume_error = arrays.solve_vectors[kVolumeErrorVector].data(),
       .absolute_error = arrays.solve_vectors[kAbsoluteErrorVector].data(),
@@ -2194,8 +2304,14 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfBlobPres
     );
   }
   // Step 3b: the row of each sealed gas blob, from the pressure and the velocity alone. Not in the sums of the cells.
+#if defined(FLUIDITY_HAS_GPU)
+  const std::expected<SealedGasRates, PressureFailure> gas_rates = ComputeIsOnGpu(equations)
+      ? ComputeRatesOfSealedGasBlobsOnGpu(equations, pressure.data(), velocity.data(), settings, arrays)
+      : ComputeRatesOfSealedGasBlobs(equations, pressure.data(), given_sealed_gas_pressure, velocity.data(), settings);
+#else
   const std::expected<SealedGasRates, PressureFailure> gas_rates =
       ComputeRatesOfSealedGasBlobs(equations, pressure.data(), given_sealed_gas_pressure, velocity.data(), settings);
+#endif
   if (!gas_rates.has_value()) {
     return std::unexpected(gas_rates.error());
   }
@@ -2266,6 +2382,12 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
       !sized.has_value()) {
     return std::unexpected(sized.error());
   }
+#if defined(FLUIDITY_HAS_GPU)
+  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
+      !uncoupled.has_value()) {
+    return std::unexpected(uncoupled.error());
+  }
+#endif
   return CheckFlowImbalanceOfBlobPressures(
       equations,
       pressure,
@@ -2295,6 +2417,12 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
       !sized.has_value()) {
     return std::unexpected(sized.error());
   }
+#if defined(FLUIDITY_HAS_GPU)
+  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
+      !uncoupled.has_value()) {
+    return std::unexpected(uncoupled.error());
+  }
+#endif
   const std::expected<GivenMotion, PressureFailure> given =
       CheckCoupledVelocities(equations, coupled_velocities, GivenTerms::kIncluded);
   if (!given.has_value()) {

@@ -28,16 +28,18 @@
 //
 // Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container, CUDA 13.4.1) gave the GPU functions of
 //   pressure/pressure_solve_gpu.cu these stack frames, in bytes for each thread, the same on sm_86, sm_89 and sm_120:
-//   WritePushSums 512, the 64 pending sums of math::TreeSum at 8 bytes each; WriteLocalProducts, WriteTrueErrors and
-//   WriteRightSides 200, the face pieces of one cell and the records of a piece; every other function 0. No function
-//   spills. kPressureSolveStackBytes is the largest, 512 bytes per thread, under the driver's default stack of 1,024
-//   bytes, so no launch raises the stack limit.
+//   WritePushSums, WriteSealedGasRatios and WriteSealedGasPressures 512, the 64 pending sums of math::TreeSum at 8
+//   bytes each; WriteLocalProducts, WriteMaterialFaceTerms, WriteSealedGasTerms, WriteTrueErrors and WriteRightSides
+//   200, the face pieces of one cell and the records of a piece; every other function 0. No function spills.
+//   kPressureSolveStackBytes is the largest, 512 bytes per thread, under the driver's default stack of 1,024 bytes, so
+//   no launch raises the stack limit.
 //
-// Owns:    PressureSolveGpuCall, ResetProgressOnGpu, ResetRecordOnGpu, ClearRzBeforeOnGpu, CheckInputPressuresOnGpu,
-//          FillValuesOnGpu, CopyValuesOnGpu, ApplyStartPressureOnGpu, ApplyOperatorOnGpu, ApplyDotProductOnGpu,
-//          ApplyTrueErrorOnGpu, ApplyRightSidesOnGpu, CheckRunningErrorOnGpu, ApplyVerdictOnGpu, ApplyRzOnGpu,
-//          ApplyDirectionOnGpu, ApplyDqOnGpu, ApplyOperatorDotOnGpu, ApplyStepOnGpu, FinishIterationOnGpu,
-//          ApplyNormOnGpu, ApplyCorrectionsOnGpu, SettleOnGpu, ApplyFreeSolidPushSumsOnGpu,
+// Owns:    PressureSolveGpuCall, ApplyMaterialFaceTermsOnGpu, ApplySealedGasTermsOnGpu, ApplySealedGasPressuresOnGpu,
+//          ApplyMaterialVelocitiesOnGpu, ResetProgressOnGpu, ResetRecordOnGpu, ClearRzBeforeOnGpu,
+//          CheckInputPressuresOnGpu, FillValuesOnGpu, CopyValuesOnGpu, ApplyStartPressureOnGpu, ApplyOperatorOnGpu,
+//          ApplyDotProductOnGpu, ApplyTrueErrorOnGpu, ApplyRightSidesOnGpu, CheckRunningErrorOnGpu, ApplyVerdictOnGpu,
+//          ApplyRzOnGpu, ApplyDirectionOnGpu, ApplyDqOnGpu, ApplyOperatorDotOnGpu, ApplyStepOnGpu,
+//          FinishIterationOnGpu, ApplyNormOnGpu, ApplyCorrectionsOnGpu, SettleOnGpu, ApplyFreeSolidPushSumsOnGpu,
 //          ApplyFreeSolidResponsesOnGpu, kPressureSolveStackBytes, ReadPressureSolveStackOnGpu
 // Uses:    RunOnCallStatus (base/run_on_call.h), the records and steps of pressure/pressure_solve_steps.h,
 //          EquationArrays (pressure/pressure_equations_steps.h), PressureBlob (pressure/pressure_equation_types.h)
@@ -75,6 +77,12 @@ struct PressureSolveGpuCall {
   double* product = nullptr;
   double* products = nullptr;
   double* right_sides = nullptr;
+  // By sealed gas blob, GPU memory: G_j of the direction (PressureArrays::sealed_gas_blob_sums), h_j = G_j / D_j (solve
+  // vector 6), and the pressures of the blobs after the solve (solve vector 6 again: the operator and the correction
+  // never run at once). Null without sealed gas blobs.
+  double* gas_sums = nullptr;
+  double* gas_ratios = nullptr;
+  double* gas_pressures = nullptr;
   double* block_partials = nullptr;  // The partials of a dot product, one for each cell block (and more room).
   double* layer_values = nullptr;  // The two layer arrays of the tree, ComputeLayerValueCount(block_count) entries.
   const double* operator_input = nullptr;  // Pa, the direction of ApplyOperatorOnGpu: p at the start, d in the loop.
@@ -119,11 +127,34 @@ RunOnCallStatus CheckInputPressuresOnGpu(const PressureSolveGpuCall& call, const
 // other places hold what the CPU half filled.
 RunOnCallStatus ApplyStartPressureOnGpu(const PressureSolveGpuCall& call);
 
-// q = A d of call.operator_input into call.product, and the totals d . q_local (scalars->local_dot) and the free
-// solids' part (scalars->solid_dot): the push sums of each free solid, the product of each cell without the solids'
-// term, the dot product, the response of the pushes added to each cell. A failing stage ends the solve (SettleOnGpu)
-// and the stages after it return at once. Uses solve vector 5 and the scratch above.
+// q = A d of call.operator_input into call.product, and the totals d . q_local (scalars->local_dot), the free
+// solids' part (scalars->solid_dot) and the sealed gas blobs' part (scalars->dot_total, only with sealed gas blobs: the
+// last dot product of the call): the push sums of each free solid, the product of each cell without the solids' term,
+// the term of the blocking-material faces added to each cell (ApplyMaterialFaceTermsOnGpu), the dot product, G_j and
+// h_j of each blob and the rank-one term of the blobs taken from each cell (ApplySealedGasTermsOnGpu), the response of
+// the pushes added to each cell, in the order of the CPU half. A failing stage ends the solve (SettleOnGpu) and the
+// stages after it return at once. Uses solve vector 5 and the scratch above, and vector 6 and the blob sums with blobs.
 RunOnCallStatus ApplyOperatorOnGpu(const PressureSolveGpuCall& call);
+
+// One thread for each equation adds to call.product[cell place] the term of the blocking-material faces at its cell
+// (ApplyMaterialFaceTermsAt); the failure is pass kPassMaterialFaceTerms. No launch for equations with no face.
+RunOnCallStatus ApplyMaterialFaceTermsOnGpu(const PressureSolveGpuCall& call);
+
+// One thread for each sealed gas blob writes G_j of call.operator_input to call.gas_sums[blob] and h_j to
+// call.gas_ratios[blob] (ApplySealedGasRatioAt); one thread for each equation takes its rank-one term of the blobs from
+// call.product (ApplySealedGasTermAt, the failure is pass kPassSealedGasTerms); then one thread sums G_j h_j over the
+// blobs in ascending blob into scalars->dot_total, or ends the solve with kNotFinite. No launch without blobs.
+RunOnCallStatus ApplySealedGasTermsOnGpu(const PressureSolveGpuCall& call);
+
+// One thread for each sealed gas blob writes its pressure after call.pressure to call.gas_pressures
+// (ApplySealedGasPressureAt); the failure is pass kPassSealedGasPressures. No launch without blobs. After the accepted
+// solve it writes the pressures the CPU half reads back.
+RunOnCallStatus ApplySealedGasPressuresOnGpu(const PressureSolveGpuCall& call);
+
+// One thread for each blocking-material face writes its velocity after call.pressure, the solve's p, to `velocities`
+// (one entry for each face, m/s along +axis; ApplyMaterialVelocityAt). The outputs of an accepted solve, which the CPU
+// half reads back and checks. No launch without faces.
+RunOnCallStatus ApplyMaterialVelocitiesOnGpu(const PressureSolveGpuCall& call, double* velocities);
 
 // The dot product of two arrays over the equation cells into *destination (GPU memory): the products in
 // call.products (zero at every other place), one partial for each cell block, math::TreeSum over the partials in block

@@ -213,8 +213,10 @@ std::expected<void, PressureFailure> CheckInputs(
     return BuildFailure(PressureError::kBadInput);
   }
   const std::size_t ladder_connection_room = arrays.ladder_connection_weights.size();
-  const std::uint64_t pair_count =
-      std::uint64_t{equations.connection_count} + CountMaterialOnlyPairs(arrays.equation_arrays);
+  // On the GPU the material-only pairs are counted by a launch (BuildMaterialPairsOnGpu), which checks the room again.
+  const std::uint64_t material_pair_count =
+      run_on == RunOn::kCpu ? CountMaterialOnlyPairs(arrays.equation_arrays) : std::uint64_t{0};
+  const std::uint64_t pair_count = std::uint64_t{equations.connection_count} + material_pair_count;
   if (ladder_connection_room < 2 * pair_count || arrays.ladder_connection_ends.size() < ladder_connection_room) {
     return BuildNoRoomFailure(2 * pair_count, ladder_connection_room, sizeof(double));
   }
@@ -1597,6 +1599,11 @@ struct GpuLadderBuild {
   // the own weight of each equation in group_totals.
   double* weights_zero = nullptr;
   double* own_weights_zero = nullptr;
+  // The pairs of rung 0 that blocking-material faces with two solved ends add beyond the connections (as
+  // LadderBuild's): weights_zero holds connection_count + material_pair_count weights, and the ends of the pairs, as
+  // ToConnectionKey(equation, equation), are in the tail of ladder_connection_ends.
+  std::uint32_t material_pair_count = 0;
+  std::uint64_t* material_pair_ends_zero = nullptr;
   // The blob of each cell of the rung just built, and the room for the blob of each cell of the next one.
   Buffer<std::uint32_t>* blob_of_cell = nullptr;
   Buffer<std::uint32_t>* blob_of_next_cell = nullptr;
@@ -1894,10 +1901,13 @@ std::expected<void, PressureFailure> ApplyCoarseConnectionsOfRungOnGpu(GpuLadder
   LadderRung& this_rung = ladder.rungs[rung];
   const bool is_lower_rung_zero = rung == 1;
   const std::uint32_t lower_connection_count =
-      is_lower_rung_zero ? build.connection_count : ladder.rungs[rung - 1].connection_count;
+      is_lower_rung_zero ? build.connection_count + build.material_pair_count : ladder.rungs[rung - 1].connection_count;
   const std::uint32_t lower_first_connection = is_lower_rung_zero ? 0 : ladder.rungs[rung - 1].first_connection;
   const std::uint32_t* coarse_of_lower = arrays.ladder_coarse_cell_of_cell.data() + this_rung.first_member;
-  const std::uint64_t* lower_ends = arrays.ladder_connection_ends.data() + lower_first_connection;
+  // On rung 0 the ends of the connections are the connections' own; `lower_ends` holds the ends of the pairs that the
+  // blocking-material faces add after them.
+  const std::uint64_t* lower_ends = is_lower_rung_zero ? build.material_pair_ends_zero
+                                                       : arrays.ladder_connection_ends.data() + lower_first_connection;
   const double* weights_below =
       is_lower_rung_zero ? build.weights_zero : arrays.ladder_connection_weights.data() + lower_first_connection;
   std::uint32_t group_count = 0;
@@ -2193,6 +2203,59 @@ std::expected<void, PressureFailure> BuildDirectSolvesOnGpu(const GpuLadderBuild
 
 // For this file only: the stages after the checks, on the GPU: rung 0, rung 1, the rungs above and the direct solves.
 // Returns the rung count, rung 0 included.
+// For this file only: build stage 3a on the GPU. Counts the pairs of rung 0 that the blocking-material faces with two
+// solved ends add beyond the connections (a launch of flags and their prefix sum, as CountMaterialOnlyPairs counts
+// them), checks that the room of ladder_connection_weights still holds twice the pairs, and points the weights and ends
+// of rung 0 at their tails. Without faces it changes nothing.
+std::expected<void, PressureFailure> BuildMaterialPairsOnGpu(GpuLadderBuild& build) {
+  PressureArrays& arrays = *build.arrays;
+  const std::uint32_t face_count = arrays.equation_arrays.material_face_count;
+  if (face_count == 0) {
+    return {};
+  }
+  if (arrays.ladder_scan.size() < std::size_t{face_count} + 1) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(face_count));
+  }
+  if (const std::expected<void, PressureFailure> flagged =
+          CheckLaunch(WriteMaterialPairFlagsOnGpu(build.run->call, arrays.ladder_scan.data()));
+      !flagged.has_value()) {
+    return flagged;
+  }
+  if (const std::expected<void, PressureFailure> summed = ComputeScanOnGpu(build, face_count); !summed.has_value()) {
+    return summed;
+  }
+  const std::expected<std::uint32_t, PressureFailure> pairs = ReadWord(arrays.ladder_scan, face_count);
+  if (!pairs.has_value()) {
+    return std::unexpected(pairs.error());
+  }
+  build.material_pair_count = *pairs;
+  const std::size_t room = arrays.ladder_connection_weights.size();
+  const std::uint64_t pair_count = std::uint64_t{build.connection_count} + build.material_pair_count;
+  if (room < 2 * pair_count || arrays.ladder_connection_ends.size() < room) {
+    return BuildNoRoomFailure(2 * pair_count, room, sizeof(double));
+  }
+  build.weights_zero = arrays.ladder_connection_weights.data() + (room - pair_count);
+  build.material_pair_ends_zero =
+      arrays.ladder_connection_ends.data() + (arrays.ladder_connection_ends.size() - build.material_pair_count);
+  return {};
+}
+
+// For this file only: build stage 3b on the GPU. Writes the pairs of rung 0 after the connections, from the prefix sum
+// of the flags that BuildMaterialPairsOnGpu left in ladder_scan (the connections' weights already hold g of the faces
+// on their pieces, and the own weights that of the faces with one solved end).
+std::expected<void, PressureFailure> WriteMaterialPairsOfRungZeroOnGpu(const GpuLadderBuild& build) {
+  if (build.material_pair_count == 0) {
+    return {};
+  }
+  PressureArrays& arrays = *build.arrays;
+  return CheckLaunch(WriteMaterialPairsOnGpu(
+      build.run->call,
+      arrays.ladder_scan.data(),
+      build.weights_zero,
+      build.material_pair_ends_zero
+  ));
+}
+
 std::expected<int, PressureFailure> BuildRungsOnGpu(GpuLadderBuild& build) {
   PressureArrays& arrays = *build.arrays;
   GpuRun& run = *build.run;
@@ -2215,10 +2278,17 @@ std::expected<int, PressureFailure> BuildRungsOnGpu(GpuLadderBuild& build) {
       return std::unexpected(checked.error());
     }
   }
+  if (const std::expected<void, PressureFailure> counted = BuildMaterialPairsOnGpu(build); !counted.has_value()) {
+    return std::unexpected(counted.error());
+  }
   if (const std::expected<void, PressureFailure> weighed =
           CheckLaunch(WriteRungZeroWeightsOnGpu(run.call, build.weights_zero, build.own_weights_zero));
       !weighed.has_value()) {
     return std::unexpected(weighed.error());
+  }
+  if (const std::expected<void, PressureFailure> paired = WriteMaterialPairsOfRungZeroOnGpu(build);
+      !paired.has_value()) {
+    return std::unexpected(paired.error());
   }
   // The equations of each blob counted: the grouping by blob, its group sizes in curvature_cell_order.
   const std::expected<EquationGpuWork, PressureFailure> listed =
@@ -2304,6 +2374,7 @@ std::expected<int, PressureFailure> BuildPressureLadderOnGpu(
   build.block_count = arrays.equation_arrays.cell_block_count;
   build.weights_zero =
       arrays.ladder_connection_weights.data() + (arrays.ladder_connection_weights.size() - equations.connection_count);
+  build.material_pair_ends_zero = arrays.ladder_connection_ends.data() + arrays.ladder_connection_ends.size();
   build.own_weights_zero = arrays.group_totals.data();
   return BuildRungsOnGpu(build);
 }

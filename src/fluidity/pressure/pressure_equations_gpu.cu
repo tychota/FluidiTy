@@ -28,6 +28,7 @@
 
 #include "fluidity/base/gpu_launch.cuh"
 #include "fluidity/base/run_on_call.h"
+#include "fluidity/pressure/coupled_solve_steps.h"
 #include "fluidity/pressure/label_propagation.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations_gpu.h"
@@ -128,7 +129,7 @@ __global__ void ChooseConnections(const EquationCall call, const EquationGpuWork
       std::size_t{call.cell_place_count / kEquationCellsPerBlock} * kEquationFacesPerBlock;
   for (std::size_t item = stride.first_item; item < face_place_count; item += stride.item_step) {
     const std::uint64_t failure_key =
-        ApplyConnectionChoiceAt(call, static_cast<std::uint32_t>(item), work.connection_flags);
+        ApplyConnectionChoiceAt(call, static_cast<std::uint32_t>(item), work.connection_flags, work.blob_of_connection);
     if (failure_key != kNoFailureKey) {
       OfferFailureKey(state, failure_key);
     }
@@ -248,6 +249,40 @@ __global__ void LowerLabelsOverJoins(const EquationGpuWork work, EquationGpuStat
   }
 }
 
+// One thread for each blocking-material face: lowers the labels of its two equations when both ends are solved. Sets
+// the flag when it lowered one.
+__global__ void LowerLabelsOverMaterialFaces(const EquationGpuWork work, EquationGpuState* state) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < work.record.material_face_count; item += stride.item_step) {
+    if (ApplyMaterialFaceJoinAt(
+            work.labels,
+            work.record.material_face_end_low[item],
+            work.record.material_face_end_high[item],
+            AtomicLabelLowering{.labels = work.labels}
+        )) {
+      state->is_label_lowered = 1;
+    }
+  }
+}
+
+// One thread for each connection: lowers the labels of its liquid equation and of the hub of its blob when it leads to
+// a sealed gas blob. Sets the flag when it lowered one.
+__global__ void
+LowerLabelsOverBlobConnections(const EquationGpuWork work, std::uint32_t connection_count, EquationGpuState* state) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < connection_count; item += stride.item_step) {
+    if (ApplySealedGasJoinAt(
+            work.labels,
+            work.connections[item],
+            work.record.blob_of_connection,
+            work.sealed_gas_hubs,
+            AtomicLabelLowering{.labels = work.labels}
+        )) {
+      state->is_label_lowered = 1;
+    }
+  }
+}
+
 // One thread for each equation: pointer jumping. Sets the flag when it lowered a label.
 __global__ void JumpLabels(const EquationGpuWork work, std::uint32_t equation_count, EquationGpuState* state) {
   const GridStride stride = ComputeGridStride();
@@ -292,7 +327,22 @@ __global__ void StartBlobRanks(const EquationGpuWork work, std::uint32_t blob_co
 __global__ void OfferRanksOverConnections(const EquationGpuWork work, std::uint32_t connection_count) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < connection_count; item += stride.item_step) {
-    const std::uint32_t blob = FindBlobOfAirEndAt(work.connections[item], work.cell_equations);
+    std::uint32_t blob = kNoBlob;
+    const std::uint32_t rank =
+        ComputeBlobRankOfConnectionAt(work.connections[item], work.cell_equations, work.blob_of_connection, &blob);
+    if (blob != kNoBlob) {
+      atomicMin(&work.labels[blob], rank);
+    }
+  }
+}
+
+// One thread for each blocking-material face: a face with one solved end is a reference end, so it offers the strongest
+// rank to the blob of that end.
+__global__ void OfferRanksOverMaterialFaces(const EquationGpuWork work) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < work.record.material_face_count; item += stride.item_step) {
+    const std::uint32_t blob =
+        ComputeBlobOfMaterialFaceAt(work.record, work.cell_equations, static_cast<std::uint32_t>(item));
     if (blob != kNoBlob) {
       atomicMin(&work.labels[blob], ToBlobRank(BlobClass::kHasReferencePressure));
     }
@@ -463,6 +513,118 @@ __global__ void WriteBlobOfCells(
   }
 }
 
+__global__ void CheckSealedGasBlobCells(const EquationCall call, EquationGpuState* state) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.cell_place_count; item += stride.item_step) {
+    const std::uint64_t failure_key = ApplySealedGasBlobCellCheckAt(
+        call.sealed_gas_blob_of_cell,
+        call.sealed_gas_blob_count,
+        static_cast<std::uint32_t>(item)
+    );
+    if (failure_key != kNoFailureKey) {
+      OfferFailureKey(state, failure_key);
+    }
+  }
+}
+
+__global__ void
+CheckSealedGasBlobFirstCells(const EquationCall call, const EquationGpuWork work, EquationGpuState* state) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.sealed_gas_blob_count; item += stride.item_step) {
+    const std::uint64_t failure_key = ApplySealedGasBlobFirstCellCheckAt(
+        work.record.sealed_gas_blobs,
+        call.sealed_gas_blob_of_cell,
+        call.cell_place_count,
+        static_cast<std::uint32_t>(item)
+    );
+    if (failure_key != kNoFailureKey) {
+      OfferFailureKey(state, failure_key);
+    }
+  }
+}
+
+__global__ void WriteMaterialFaces(
+    const EquationCall call,
+    const EquationGpuWork work,
+    std::uint32_t face_count,
+    EquationGpuState* state
+) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < face_count; item += stride.item_step) {
+    const std::uint64_t failure_key = ApplyMaterialFaceAt(
+        call,
+        static_cast<std::uint32_t>(item),
+        work.material_face_outputs.coefficients,
+        work.material_face_outputs.end_low,
+        work.material_face_outputs.end_high,
+        work.material_face_outputs.flow_low,
+        work.material_face_outputs.flow_high
+    );
+    if (failure_key != kNoFailureKey) {
+      OfferFailureKey(state, failure_key);
+    }
+  }
+}
+
+__global__ void AddMaterialFaceBalances(const EquationGpuWork work, std::uint32_t equation_count) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < equation_count; item += stride.item_step) {
+    ApplyMaterialFacesToBalanceOfEquation(
+        work.record,
+        work.material_face_outputs.flow_low,
+        work.material_face_outputs.flow_high,
+        static_cast<std::uint32_t>(item),
+        work.cell_equations
+    );
+  }
+}
+
+__global__ void WriteBlobConnectionDestinations(
+    const EquationGpuWork work,
+    std::uint32_t connection_count,
+    std::uint32_t blob_count,
+    std::uint32_t* destinations
+) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < connection_count; item += stride.item_step) {
+    destinations[item] = ComputeBlobDestinationOfConnectionAt(
+        work.connections,
+        work.record.blob_of_connection,
+        blob_count,
+        static_cast<std::uint32_t>(item)
+    );
+  }
+}
+
+__global__ void WriteSealedGasHubs(const EquationGpuWork work, std::uint32_t blob_count) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < blob_count; item += stride.item_step) {
+    work.sealed_gas_hubs[item] = ComputeHubOfSealedGasBlobAt(work.record, static_cast<std::uint32_t>(item));
+  }
+}
+
+__global__ void WriteSealedGasBlobs(
+    const EquationCall call,
+    const EquationGpuWork work,
+    std::uint32_t blob_count,
+    EquationGpuState* state
+) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < blob_count; item += stride.item_step) {
+    const std::uint64_t failure_key = ApplySealedGasBlobAt(
+        work.record,
+        work.record.sealed_gas_blobs,
+        call.step_duration,
+        static_cast<std::uint32_t>(item),
+        work.sealed_gas_divisors,
+        work.sealed_gas_right_sides
+    );
+    if (failure_key != kNoFailureKey) {
+      OfferFailureKey(state, failure_key);
+    }
+  }
+}
+
 // One thread: decodes the pass and the item of the smallest key and writes that item's failure.
 __global__ void WriteFailure(
     const EquationFailureStage stage,
@@ -487,6 +649,8 @@ __global__ void WriteFailure(
       failure = FindConnectionFailureIfKeyMatches(call, item, failure_key);
     } else if (pass == kPassBalances) {
       failure = FindBalanceFailureIfKeyMatches(call, item, failure_key);
+    } else if (pass == kPassMaterialFaces) {
+      failure = FindMaterialFaceFailureIfKeyMatches(call, item, failure_key);
     } else if (pass == kPassBalanceSums) {
       failure = FindBalanceSumFailureIfKeyMatches(work.cell_equations, work.equation_of_cell, item, failure_key);
     }
@@ -504,6 +668,21 @@ __global__ void WriteFailure(
     );
   } else if (stage == EquationFailureStage::kAddedRates) {
     failure = FindAddedRateFailureIfKeyMatches(added_volume_rate, item, failure_key);
+  } else if (stage == EquationFailureStage::kSealedGasBlobList) {
+    failure = FindSealedGasBlobListFailureIfKeyMatches(
+        work.record.sealed_gas_blobs,
+        call.sealed_gas_blob_of_cell,
+        item,
+        failure_key
+    );
+  } else if (stage == EquationFailureStage::kSealedGasBlobs) {
+    failure = FindSealedGasBlobFailureIfKeyMatches(
+        work.record,
+        work.record.sealed_gas_blobs,
+        call.step_duration,
+        item,
+        failure_key
+    );
   } else {
     failure = FindBlobOfCellFailureIfKeyMatches(
         work.equation_of_cell,
@@ -718,6 +897,29 @@ RunOnCallStatus ApplyBlobLabelPassOnGpu(
       return joined;
     }
   }
+  if (work.record.material_face_count > 0) {
+    if (const RunOnCallStatus faced = ApplyGpuFunctionAndWaitOnFailure(
+            LowerLabelsOverMaterialFaces,
+            ComputeLaunchSize(work.record.material_face_count),
+            work,
+            state
+        );
+        faced != RunOnCallStatus::kDone) {
+      return faced;
+    }
+  }
+  if (work.record.sealed_gas_blob_count > 0 && connection_count > 0) {
+    if (const RunOnCallStatus gassed = ApplyGpuFunctionAndWaitOnFailure(
+            LowerLabelsOverBlobConnections,
+            ComputeLaunchSize(connection_count),
+            work,
+            connection_count,
+            state
+        );
+        gassed != RunOnCallStatus::kDone) {
+      return gassed;
+    }
+  }
   if (equation_count == 0) {
     return RunOnCallStatus::kDone;
   }
@@ -768,6 +970,16 @@ RunOnCallStatus ApplyBlobClassesOnGpu(
         );
         offered != RunOnCallStatus::kDone) {
       return offered;
+    }
+  }
+  if (work.record.material_face_count > 0) {
+    if (const RunOnCallStatus faced = ApplyGpuFunctionAndWaitOnFailure(
+            OfferRanksOverMaterialFaces,
+            ComputeLaunchSize(work.record.material_face_count),
+            work
+        );
+        faced != RunOnCallStatus::kDone) {
+      return faced;
     }
   }
   if (const RunOnCallStatus squeezed = ApplyGpuFunctionAndWaitOnFailure(
@@ -919,6 +1131,112 @@ RunOnCallStatus ApplyBlobOfCellOnGpu(
   );
 }
 
+RunOnCallStatus CheckSealedGasBlobListOnGpu(
+    const EquationCall& call,
+    const EquationGpuWork& work,
+    std::uint32_t blob_count,
+    EquationGpuState* state
+) {
+  if (blob_count == 0 && call.sealed_gas_blob_of_cell == nullptr) {
+    return RunOnCallStatus::kDone;
+  }
+  if (const RunOnCallStatus cells = ApplyGpuFunctionAndWaitOnFailure(
+          CheckSealedGasBlobCells,
+          ComputeLaunchSize(call.cell_place_count),
+          call,
+          state
+      );
+      cells != RunOnCallStatus::kDone) {
+    return cells;
+  }
+  if (blob_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      CheckSealedGasBlobFirstCells,
+      ComputeLaunchSize(blob_count),
+      call,
+      work,
+      state
+  );
+}
+
+RunOnCallStatus ApplyMaterialFacesOnGpu(
+    const EquationCall& call,
+    const EquationGpuWork& work,
+    std::uint32_t face_count,
+    EquationGpuState* state
+) {
+  if (face_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      WriteMaterialFaces,
+      ComputeLaunchSize(face_count),
+      call,
+      work,
+      face_count,
+      state
+  );
+}
+
+RunOnCallStatus ApplyMaterialFaceBalancesOnGpu(const EquationGpuWork& work, std::uint32_t equation_count) {
+  if (equation_count == 0 || work.record.material_face_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      AddMaterialFaceBalances,
+      ComputeLaunchSize(equation_count),
+      work,
+      equation_count
+  );
+}
+
+RunOnCallStatus WriteBlobConnectionDestinationsOnGpu(
+    const EquationGpuWork& work,
+    std::uint32_t connection_count,
+    std::uint32_t blob_count,
+    std::uint32_t* destinations
+) {
+  if (connection_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      WriteBlobConnectionDestinations,
+      ComputeLaunchSize(connection_count),
+      work,
+      connection_count,
+      blob_count,
+      destinations
+  );
+}
+
+RunOnCallStatus WriteSealedGasHubsOnGpu(const EquationGpuWork& work, std::uint32_t blob_count) {
+  if (blob_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(WriteSealedGasHubs, ComputeLaunchSize(blob_count), work, blob_count);
+}
+
+RunOnCallStatus ApplySealedGasBlobsOnGpu(
+    const EquationCall& call,
+    const EquationGpuWork& work,
+    std::uint32_t blob_count,
+    EquationGpuState* state
+) {
+  if (blob_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      WriteSealedGasBlobs,
+      ComputeLaunchSize(blob_count),
+      call,
+      work,
+      blob_count,
+      state
+  );
+}
+
 RunOnCallStatus WriteEquationFailureOnGpu(
     EquationFailureStage stage,
     const EquationCall& call,
@@ -946,7 +1264,7 @@ RunOnCallStatus WriteEquationFailureOnGpu(
 }
 
 RunOnCallStatus ReadEquationStackOnGpu(std::uint64_t* largest_bytes) {
-  const std::array<cudaError_t, 37> errors = {
+  const std::array<cudaError_t, 47> errors = {
       ApplyLargerStack(ResetGpuState, largest_bytes),
       ApplyLargerStack(ResetGpuStatus, largest_bytes),
       ApplyLargerStack(CheckMaterialBoundaries, largest_bytes),
@@ -984,6 +1302,16 @@ RunOnCallStatus ReadEquationStackOnGpu(std::uint64_t* largest_bytes) {
       ApplyLargerStack(WriteBlobOfCells, largest_bytes),
       ApplyLargerStack(WriteFailure, largest_bytes),
       ApplyLargerStack(CountSurfaceTensionTermsOfChunks, largest_bytes),
+      ApplyLargerStack(LowerLabelsOverMaterialFaces, largest_bytes),
+      ApplyLargerStack(LowerLabelsOverBlobConnections, largest_bytes),
+      ApplyLargerStack(OfferRanksOverMaterialFaces, largest_bytes),
+      ApplyLargerStack(CheckSealedGasBlobCells, largest_bytes),
+      ApplyLargerStack(CheckSealedGasBlobFirstCells, largest_bytes),
+      ApplyLargerStack(WriteMaterialFaces, largest_bytes),
+      ApplyLargerStack(AddMaterialFaceBalances, largest_bytes),
+      ApplyLargerStack(WriteBlobConnectionDestinations, largest_bytes),
+      ApplyLargerStack(WriteSealedGasHubs, largest_bytes),
+      ApplyLargerStack(WriteSealedGasBlobs, largest_bytes),
   };
   for (const cudaError_t error : errors) {
     if (error != cudaSuccess) {

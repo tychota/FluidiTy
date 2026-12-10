@@ -1880,9 +1880,10 @@ TEST(BuildPressureEquations, MaterialBoundaryJump_CountsAsASurfaceTensionTerm) {
 
 TEST(PressureEquationsSteps, FailureKeysOfTheLaterPasses_NameThePassAndTheItem) {
   EXPECT_EQ(kPassBalances, 3U);
-  EXPECT_EQ(kPassBalanceSums, 4U);
-  EXPECT_EQ(kPassFreeSolids, 5U);
-  EXPECT_EQ(kPassPushes, 6U);
+  EXPECT_EQ(kPassMaterialFaces, 4U);
+  EXPECT_EQ(kPassBalanceSums, 5U);
+  EXPECT_EQ(kPassFreeSolids, 6U);
+  EXPECT_EQ(kPassPushes, 7U);
   EXPECT_EQ(ComputeBalanceFailureKey(7), ToPressureFailureKey(kPassBalances, 7, 0, 1));
   EXPECT_EQ(ComputeBalanceSumFailureKey(7), ToPressureFailureKey(kPassBalanceSums, 7, 0, 1));
   EXPECT_EQ(ComputeFreeSolidFailureKey(1), ToPressureFailureKey(kPassFreeSolids, 1, 0, 1));

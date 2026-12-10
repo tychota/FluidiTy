@@ -106,29 +106,31 @@ inline constexpr std::uint32_t kPassConnections = 2;
 static_assert(kPassEquations < kFailureKeyPassLimit, "a pass number must fit the failure key");
 static_assert(kPassConnections < kFailureKeyPassLimit, "a pass number must fit the failure key");
 // The passes that follow, in the order the CPU half runs them: the balances (face place: flow imbalance from every
-// face piece, own weight from the connections), the check of each cell's sums (cell place: after every piece is
-// added), the free solids (solid index: G) and the pushes (push index: the sorted list).
+// face piece, own weight from the connections), the blocking-material faces (face index in the input list: the
+// face's coefficients and flow, added to the balances of its solved ends), the check of each cell's sums (cell place:
+// after every piece and face is added), the free solids (solid index: G) and the pushes (push index: the sorted list).
 inline constexpr std::uint32_t kPassBalances = 3;
-inline constexpr std::uint32_t kPassBalanceSums = 4;
-inline constexpr std::uint32_t kPassFreeSolids = 5;
-inline constexpr std::uint32_t kPassPushes = 6;
+inline constexpr std::uint32_t kPassMaterialFaces = 4;
+inline constexpr std::uint32_t kPassBalanceSums = 5;
+inline constexpr std::uint32_t kPassFreeSolids = 6;
+inline constexpr std::uint32_t kPassPushes = 7;
 static_assert(
-    kPassConnections < kPassBalances && kPassBalances < kPassBalanceSums && kPassBalanceSums < kPassFreeSolids
-    && kPassFreeSolids < kPassPushes
+    kPassConnections < kPassBalances && kPassBalances < kPassMaterialFaces && kPassMaterialFaces < kPassBalanceSums
+    && kPassBalanceSums < kPassFreeSolids && kPassFreeSolids < kPassPushes
 );
 static_assert(kPassPushes < kFailureKeyPassLimit, "a pass number must fit the failure key");
 // The two passes of the blobs, after the pushes. kPassBlobRightHandSides: the check of the right-hand side of each
 // equation of a kSealed blob (cell place). kPassBlobs: the sealed check of each blob's total (the blob's first cell
 // place), after every right-hand side is checked.
-inline constexpr std::uint32_t kPassBlobRightHandSides = 7;
-inline constexpr std::uint32_t kPassBlobs = 8;
+inline constexpr std::uint32_t kPassBlobRightHandSides = 8;
+inline constexpr std::uint32_t kPassBlobs = 9;
 static_assert(
     kPassPushes < kPassBlobRightHandSides && kPassBlobRightHandSides < kPassBlobs && kPassBlobs < kFailureKeyPassLimit,
     "a pass number must fit the failure key"
 );
 // The pass of the sealed gas blobs, after the blobs' own pass: the divisor and the right side of each sealed gas blob
 // (the blob index), whose sums need every connection and every class of the build.
-inline constexpr std::uint32_t kPassSealedGasBlobs = 9;
+inline constexpr std::uint32_t kPassSealedGasBlobs = 10;
 static_assert(kPassBlobs < kPassSealedGasBlobs && kPassSealedGasBlobs < kFailureKeyPassLimit, "a pass number must fit");
 
 // The pocket index of a cell that is in no air pocket: the value of kNoAirPocket (pressure/air_pockets.h), which
@@ -178,6 +180,12 @@ struct EquationArrays {
   const double* sealed_gas_right_sides = nullptr;
   const std::uint32_t* blob_of_connection = nullptr;
   std::uint32_t sealed_gas_blob_count = 0;
+  // The connections listed by sealed gas blob, which only the GPU half fills (null on the CPU, where
+  // ComputeSumOverBlobConnections scans the connections): connection indexes, each blob's in ascending index, the
+  // blobs in ascending order (BuildGroupsByDestination), and for each blob the first position of its connections in
+  // that list, sealed_gas_blob_count + 1 entries. The sums over a blob's connections then read only its own.
+  const std::uint32_t* blob_connection_order = nullptr;
+  const std::uint32_t* blob_connection_starts = nullptr;
   std::uint32_t cell_block_count = 0;  // The cell blocks of the grid: equation_of_cell has 64 of each.
   // The grid's tables on the processor of the build, kept for the GPU half of ApplyAddedVolumeRate, whose right-hand
   // sides read the face pieces of each cell. Valid while the equations are.
@@ -956,6 +964,47 @@ ApplyMaterialFaceToBalances(const MaterialFaceResult& face, CellEquation* equati
   }
 }
 
+// The faces of a list sorted by (face_piece_index, material_set) that lie on one face piece: the entries [first, end)
+// of the list (an empty run, first == end, for a piece with no face).
+struct MaterialFaceRun {
+  std::uint32_t first = 0;
+  std::uint32_t end = 0;
+};
+
+// Finds the run of blocking-material faces on the face piece `face_place` in `faces` (`face_count` entries sorted by
+// face_piece_index, then material_set), by two binary searches. A cell that visits its pieces in ascending face place
+// and takes each piece's run meets its faces in input order, whatever the thread that gathers them.
+// clang-tidy: a count of faces and a face place, named for what they are.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline MaterialFaceRun FindMaterialFacesOfPiece(
+    const BlockingMaterialFace* faces,
+    std::uint32_t face_count,
+    std::uint32_t face_place
+) noexcept {
+  std::uint32_t low = 0;
+  std::uint32_t high = face_count;
+  while (low < high) {
+    const std::uint32_t middle = low + ((high - low) / 2);
+    if (faces[middle].face_piece_index.value < face_place) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  const std::uint32_t first = low;
+  high = face_count;
+  while (low < high) {
+    const std::uint32_t middle = low + ((high - low) / 2);
+    if (faces[middle].face_piece_index.value <= face_place) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  return {.first = first, .end = low};
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
 // Computes the term of the blocking-material faces in the row of the equation `equation_index` (m3/s): the sum over
 // the faces with that equation at an end, in input order, of g (p_own - p_other), with p_other the pressure of the
 // other solved end or 0 for an unsolved end (`pressures` is Pa by equation index). 0 without such a face.
@@ -1074,12 +1123,50 @@ FLUIDITY_CPU_AND_GPU constexpr std::uint32_t ComputeLiquidEquationOfConnection(
   return connection.equation_low != kNoEquation ? connection.equation_low : connection.equation_high;
 }
 
+// The sum of ComputeSumOverBlobConnections for equations that list the connections by blob (the GPU half): the same
+// partials, cut from the blob's own list. One run of listed connections in one cell block is one partial.
+template <typename TermOf>
+  requires std::invocable<TermOf&, const CellConnection&>
+FLUIDITY_CPU_AND_GPU double
+ComputeSumOverListedBlobConnections(const EquationArrays& arrays, std::uint32_t blob, TermOf& term_of) noexcept {
+  const std::uint32_t first_position = arrays.blob_connection_starts[blob];
+  const std::uint32_t end_position = arrays.blob_connection_starts[blob + 1];
+  std::uint32_t listed_partial_count = 0;
+  std::uint32_t last_listed_block = grid::kNoIndex;
+  for (std::uint32_t position = first_position; position < end_position; ++position) {
+    const grid::FacePlaceIndex face = arrays.connections[arrays.blob_connection_order[position]].face_piece_index;
+    const std::uint32_t block = grid::ToCellBlockIndex(face).value;
+    if (block != last_listed_block) {
+      ++listed_partial_count;
+      last_listed_block = block;
+    }
+  }
+  std::uint32_t next_position = first_position;
+  return math::TreeSumOf(listed_partial_count, [&arrays, &term_of, &next_position, end_position](std::size_t) {
+    double partial_sum = 0.0;
+    std::uint32_t block_of_run = grid::kNoIndex;
+    while (next_position < end_position) {
+      const CellConnection& connection = arrays.connections[arrays.blob_connection_order[next_position]];
+      const std::uint32_t block = grid::ToCellBlockIndex(connection.face_piece_index).value;
+      if (block_of_run != grid::kNoIndex && block != block_of_run) {
+        break;
+      }
+      block_of_run = block;
+      partial_sum = partial_sum + term_of(connection);
+      ++next_position;
+    }
+    return partial_sum;
+  });
+}
+
 // Adds term_of(connection) over the connections of the sealed gas blob `blob` in the fixed order of the per-group rule
 // (design step 20): one partial for each cell block that holds a face place of one of the blob's connections, the
 // block's connections in ascending face place, then math::TreeSumOf over the partials in ascending cell block. The
 // block of a connection is the cell block of its face place (ToCellBlockIndex). A blob with no connection gives +0.0.
 // Method: step 1 counts the partials (a run of connections of one block is one partial) and step 2 hands them to the
-//   tree one at a time, in order, each partial being the sum of the next run. No array of partials is kept.
+//   tree one at a time, in order, each partial being the sum of the next run. No array of partials is kept. With
+//   arrays.blob_connection_starts (the GPU half's lists by blob) both steps read only the blob's own listed
+//   connections, in the same order, so the partials and the bits are the scan's.
 // Units: those of term_of, which is called once for each connection of the blob, in ascending face place.
 // Requires: arrays.blob_of_connection holds an entry for every face place of the connections, and arrays.connections
 //   ascend by face place (the build's order).
@@ -1088,6 +1175,9 @@ template <typename TermOf>
   requires std::invocable<TermOf&, const CellConnection&>
 FLUIDITY_CPU_AND_GPU double
 ComputeSumOverBlobConnections(const EquationArrays& arrays, std::uint32_t blob, TermOf term_of) noexcept {
+  if (arrays.blob_connection_starts != nullptr) {
+    return ComputeSumOverListedBlobConnections(arrays, blob, term_of);
+  }
   // Step 1: the number of runs of one cell block among the blob's connections.
   std::uint32_t partial_count = 0;
   std::uint32_t last_block = grid::kNoIndex;
@@ -1539,17 +1629,28 @@ FindEquationFailureIfKeyMatches(const EquationCall& call, std::uint32_t cell_pla
 
 // The choice of the connection pass for the face piece at `face_place`: writes flags[face_place], 1 for a piece that is
 // a connection and 0 for any other, and returns the key of the piece's failure (ComputeConnectionFailureKey) or
-// kNoFailureKey.
-FLUIDITY_CPU_AND_GPU inline std::uint64_t
-ApplyConnectionChoiceAt(const EquationCall& call, std::uint32_t face_place, std::uint32_t* flags) {
+// kNoFailureKey. With `blob_of_connection` (null: none) it also writes that array's entry for the face place: the
+// sealed gas blob of a blob connection, kNoBlob for every other place, as the CPU's connection pass does.
+// clang-tidy: the flags and the blobs are two arrays of the call, named for what they hold.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ApplyConnectionChoiceAt(
+    const EquationCall& call,
+    std::uint32_t face_place,
+    std::uint32_t* flags,
+    std::uint32_t* blob_of_connection = nullptr
+) {
   const ConnectionResult result = ComputeConnectionAt(call, face_place);
   if (result.error != PressureError::kNone) {
     flags[face_place] = 0;
     return ComputeConnectionFailureKey(face_place);
   }
   flags[face_place] = result.is_connection ? 1U : 0U;
+  if (blob_of_connection != nullptr) {
+    blob_of_connection[face_place] = result.is_connection ? result.sealed_gas_blob : kNoBlob;
+  }
   return kNoFailureKey;
 }
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
 // Counts the connections among the face places of cell block `block`: the sum of its 240 flags.
 FLUIDITY_CPU_AND_GPU inline std::uint32_t
