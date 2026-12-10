@@ -1,5 +1,6 @@
 #include "fluidity/pressure/testing/coupled_scenes.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -202,6 +203,73 @@ std::unique_ptr<CoupledScene> BuildTwoGasBlobs() {
   return built;
 }
 
+// A row of 12 liquid cells at (0..11,0,0) under a row of 12 air cells at (0..11,0,1), all of one sealed gas blob. The
+// box is 12 x 4 x 4 cells, so three cell blocks of 4 x 4 x 4 cells (x from 0 to 3, 4 to 7 and 8 to 11), and the 12
+// connections of the blob, one for each column, are 4 in each block. The open area of the connections is chosen so that
+// a sum of their weights g in one running pass gives other bits than the per-block partials then the tree: the first
+// block holds one connection of the full area and three of a negligible one, the second four connections whose
+// weights are each under half the spacing of the numbers beside the first block's sum, so a running sum loses all four
+// and the partial of the block, four times as large, does not; the third block's weights are negligible.
+std::unique_ptr<CoupledScene> BuildGasAcrossBlocks() {
+  constexpr std::int32_t kColumnCount = 12;
+  // The open area of each connection as a share of a cell face, by column.
+  constexpr std::array<double, kColumnCount> kAreaShares = {
+      1.0,
+      1e-30,
+      1e-30,
+      1e-30,
+      7e-17,
+      7e-17,
+      7e-17,
+      7e-17,
+      1e-30,
+      1e-30,
+      1e-30,
+      1e-30,
+  };
+  auto built = std::make_unique<CoupledScene>();
+  built->name = "gas across blocks";
+  built->box = BuildBoxScene({.x = kColumnCount, .y = 4, .z = 4}, BoxBuffers::kBuild, 0, 1);
+  if (built->box == nullptr) {
+    return nullptr;
+  }
+  built->cell_count = {.x = kColumnCount, .y = 4, .z = 4};
+  BoxScene& scene = *built->box;
+  built->blob_of_cell = BuildHeldCellValuesOnHeap<std::uint32_t>(scene.test_grid.grid, kNoBlob);
+  built->gas_background = BuildHeldCellValuesOnHeap<double>(scene.test_grid.grid, 0.0);
+  if (built->blob_of_cell == nullptr || built->gas_background == nullptr) {
+    return nullptr;
+  }
+  for (std::int32_t x = 0; x < kColumnCount; ++x) {
+    scene.MakeLiquid({.x = x, .y = 0, .z = 0});
+    scene.MakeAir({.x = x, .y = 0, .z = 1});
+  }
+  scene.OpenPieces();
+  for (std::int32_t x = 0; x < kColumnCount; ++x) {
+    const std::uint32_t air_place = scene.PlaceOf({.x = x, .y = 0, .z = 1});
+    built->blob_of_cell->values.data()[air_place] = 0;
+    built->gas_background->values.data()[air_place] = 3.0 + (0.5 * static_cast<double>(x));
+    const grid::FacePlaceIndex piece = scene.FindFaceBetween({.x = x, .y = 0, .z = 0}, {.x = x, .y = 0, .z = 1});
+    if (piece.value == grid::kNoIndex) {
+      return nullptr;
+    }
+    const auto column = static_cast<std::size_t>(x);
+    scene.snapshot.stored->face_pieces.data()[piece.value].open_area = kAreaShares[column] * scene.PieceArea();
+    scene.arrays.velocity_before_pressure.data()[piece.value] = 0.01 * static_cast<double>(1 + (x % 5));
+  }
+  built->blobs.push_back({
+      .first_cell_index = {.value = scene.PlaceOf({.x = 0, .y = 0, .z = 1})},
+      .gas_volume = kColumnCount * scene.CellVolume(),
+      .background_pressure = 101325.0,
+      .heat_ratio = 1.4,
+      .pressure_above_atmosphere = 7.0,
+      .heat_volume_rate = 3e-7,
+      .boundary_volume_rate = -2e-7,
+  });
+  built->step_duration = 0.002;
+  return built;
+}
+
 }  // namespace
 
 EquationInputs CoupledScene::inputs() const {
@@ -227,6 +295,7 @@ std::vector<std::unique_ptr<CoupledScene>> BuildCoupledScenes() {
   scenes.push_back(BuildGasColumn(false));
   scenes.push_back(BuildGasColumn(true));
   scenes.push_back(BuildTwoGasBlobs());
+  scenes.push_back(BuildGasAcrossBlocks());
   for (const std::unique_ptr<CoupledScene>& scene : scenes) {
     if (scene == nullptr) {
       return {};

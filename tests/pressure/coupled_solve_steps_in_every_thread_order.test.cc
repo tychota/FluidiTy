@@ -6,16 +6,28 @@
 // another thread owns, so each cell gathers the faces of its own face pieces (coupled_solve_steps.h), each blob sums
 // the connections listed by blob, and each face writes its pair; the sums meet their terms in the CPU's order. This
 // test replays those launches on the CPU, thread by thread, in launch order and in reverse, with the GPU's own number
-// of threads and with seven threads that each take several items, on the scenes of Tasks 54 to 56
-// (pressure/testing/coupled_scenes.h), and compares every output bit for bit with what the CPU gives for the same
-// scene: BuildPressureEquations, BuildPressureLadder's rung 0, ApplyOperatorToDirection and SolvePressure. The grouping
-// of the connections by blob is this test's own host loop (base tests BuildGroupsByDestination): it is the same list.
+// of threads and with seven threads that each take several items, on the scenes of pressure/testing/coupled_scenes.h,
+// and compares every output bit for bit with what the CPU gives for the same scene. What is replayed, and against what:
+//   the build         the material pass and the balances (BuildPressureEquations' arrays); the divisor and the right
+//                     side of each blob, from the connections listed by blob (the CPU's scan); the choice of each
+//                     connection and the blob of each (the CPU's blob_of_connection); the labels and classes
+//   the ladder        rung 0: the weights of the connections and of the pairs that only faces make, their ends and the
+//                     own weights, against what BuildPressureLadder wrote; rung 1: the keys of the rung 0 places (the
+//                     pairs after the connections), their order and the weight of each coarse connection, against the
+//                     rung 1 that BuildPressureLadder wrote
+//   the solve         the operator (ApplyOperatorToDirection's product and its dot, the gas dot included); the cells'
+//                     volume errors of the check (ComputeVolumeError); the correction, the material velocities, the
+//                     blobs' pressures and rows (SolvePressure); the lowest failing item of each pass that the faces
+//                     and the blobs added (the CPU's report where the CPU can be made to fail)
+// The grouping of the connections by blob is this test's own host loop (base tests BuildGroupsByDestination): it is the
+// same list. Not replayed: the sorts, groupings and prefix sums of base (base tests them) and the scalars of the loop.
 //
 // Which wrong GPU half each test rejects: a thread that adds the faces of its cell in another order than ascending
 // piece and input order gives other bits in the balances, the operator or the rung-0 sums; a blob sum read from the
-// list with other partials than the scan's gives other bits in D, r or the pressure of a blob; a join that misses the
-// hub of a blob, or a face with two solved ends, gives another label; a rank offer that forgets the blob connection
-// gives another class; a failing item whose key is not the smallest gives another failure in the reverse order.
+// list with other partials than the scan's (a running sum over a blob whose connections lie in three cell blocks, the
+// scene "gas across blocks") gives other bits in D, r or the pressure of a blob; a join that misses the hub of a blob,
+// or a face with two solved ends, gives another label; a rank offer that forgets the blob connection gives another
+// class; a failing item whose key is not the smallest gives another failure in the reverse order.
 
 #include <gtest/gtest.h>
 
@@ -26,16 +38,22 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "fluidity/base/buffer.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/base/tree_sum.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_values.h"
+#include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/thread_replay.h"
 #include "fluidity/pressure/cell_equation_math.h"
+#include "fluidity/pressure/coupled_solve_pieces.h"
 #include "fluidity/pressure/coupled_solve_steps.h"
 #include "fluidity/pressure/label_propagation.h"
 #include "fluidity/pressure/pressure_buffers.h"
@@ -44,6 +62,7 @@
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_equations_steps.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_ladder.h"
 #include "fluidity/pressure/pressure_ladder_steps.h"
 #include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/pressure_solve_internal.h"
@@ -120,6 +139,19 @@ std::vector<std::unique_ptr<Built>> BuildAll() {
       built->call.blocking_material_faces = built->inputs.blocking_material_faces.data();
       built->call.blocking_material_face_count =
           static_cast<std::uint32_t>(built->inputs.blocking_material_faces.size());
+      // What the connection pass reads, beside the faces: the densities, the carried pressures and the gas group.
+      built->call.mixture_density = built->inputs.mixture_density->data();
+      built->call.carried_pressure = built->inputs.carried_pressure->data();
+      built->call.bulk_stiffness = built->inputs.bulk_stiffness->data();
+      built->call.material_boundaries = built->inputs.material_boundaries.data();
+      built->call.material_boundary_count = static_cast<std::uint32_t>(built->inputs.material_boundaries.size());
+      built->call.surface_tension_with_air = built->inputs.surface_tension_with_air;
+      built->call.lightest_density = built->inputs.lightest_density;
+      if (built->inputs.sealed_gas_blob_of_cell != nullptr) {
+        built->call.sealed_gas_blob_of_cell = built->inputs.sealed_gas_blob_of_cell->data();
+        built->call.gas_pressure_above_background = built->inputs.gas_pressure_above_background->data();
+        built->call.sealed_gas_blob_count = static_cast<std::uint32_t>(built->inputs.sealed_gas_blobs.size());
+      }
     }
     all.push_back(std::move(built));
   }
@@ -158,7 +190,10 @@ BlobLists BuildBlobLists(const Built& built, grid::ReplayLaunch launch) {
     lists.starts[group + 1] += lists.starts[group];
   }
   lists.order.assign(destinations.size(), 0);
-  std::vector<std::uint32_t> cursor(lists.starts.begin(), lists.starts.end() - 1);
+  std::vector<std::uint32_t> cursor(lists.starts.size() - 1, 0);
+  for (std::size_t group = 0; group < cursor.size(); ++group) {
+    cursor[group] = lists.starts[group];
+  }
   for (std::uint32_t connection = 0; connection < destinations.size(); ++connection) {
     lists.order[cursor[destinations[connection]]++] = connection;
   }
@@ -169,7 +204,7 @@ BlobLists BuildBlobLists(const Built& built, grid::ReplayLaunch launch) {
 
 TEST(CoupledBuild, MaterialPassAndBalances_EveryThreadOrder_MatchTheCpu) {
   const std::vector<std::unique_ptr<Built>> all = BuildAll();
-  ASSERT_EQ(all.size(), 5U);
+  ASSERT_EQ(all.size(), 6U);
   for (const std::unique_ptr<Built>& built : all) {
     ASSERT_TRUE(built->equations.has_value()) << built->scene->name;
     const EquationArrays& record = *built->equations->arrays;
@@ -213,7 +248,10 @@ TEST(CoupledBuild, MaterialPassAndBalances_EveryThreadOrder_MatchTheCpu) {
             << description;
       }
       // The balances: the pieces of each cell, then its faces, from the squeeze allowance and 0.
-      std::vector<CellEquation> replayed(record.cell_equations, record.cell_equations + record.equation_count);
+      std::vector<CellEquation> replayed(record.equation_count);
+      for (std::uint32_t equation = 0; equation < record.equation_count; ++equation) {
+        replayed[equation] = record.cell_equations[equation];
+      }
       for (CellEquation& equation : replayed) {
         equation.flow_imbalance_before_pressure = 0.0;
         equation.own_weight = equation.squeeze_allowance;
@@ -289,7 +327,99 @@ TEST(CoupledBuild, SealedGasBlobSumsFromLists_EveryThreadOrder_MatchTheScan) {
       }
     });
   }
-  EXPECT_EQ(scene_with_blobs_count, 3U);
+  EXPECT_EQ(scene_with_blobs_count, 4U);
+}
+
+// The weights of the connections of blob 0 in ascending index, the cell block of each, and the divisor of the blob
+// by one running sum over the weights and by the per-group rule (the partial of each cell block, then the tree).
+struct BlobWeightSums {
+  std::vector<double> weights;
+  std::vector<std::uint32_t> blocks;
+  double running_sum = 0.0;
+  double group_sum = 0.0;
+};
+
+BlobWeightSums ComputeWeightSumsOfBlobZero(const EquationArrays& record) {
+  BlobWeightSums sums;
+  for (std::uint32_t index = 0; index < record.connection_count; ++index) {
+    const CellConnection& connection = record.connections[index];
+    if (record.blob_of_connection[connection.face_piece_index.value] == 0) {
+      sums.weights.push_back(connection.flow_per_pressure);
+      sums.blocks.push_back(grid::ToCellBlockIndex(connection.face_piece_index).value);
+    }
+  }
+  for (const double weight : sums.weights) {
+    sums.running_sum = sums.running_sum + weight;
+  }
+  std::vector<double> partials;
+  for (std::size_t position = 0; position < sums.weights.size(); ++position) {
+    if (position == 0 || sums.blocks[position] != sums.blocks[position - 1]) {
+      partials.push_back(0.0);
+    }
+    partials.back() = partials.back() + sums.weights[position];
+  }
+  sums.group_sum = math::TreeSumOf(partials.size(), [&partials](std::size_t index) {
+    return partials[index];
+  });
+  return sums;
+}
+
+TEST(CoupledBuild, GasAcrossBlocks_ConnectionsLieInThreeBlocksAndAPlainSumGivesOtherBits) {
+  const std::vector<std::unique_ptr<Built>> all = BuildAll();
+  const Built& built = *all[5];
+  ASSERT_EQ(built.scene->name, "gas across blocks");
+  ASSERT_TRUE(built.equations.has_value());
+  const EquationArrays& record = *built.equations->arrays;
+  const BlobWeightSums sums = ComputeWeightSumsOfBlobZero(record);
+  ASSERT_EQ(sums.weights.size(), 12U);
+  std::vector<std::uint32_t> distinct_blocks = sums.blocks;
+  distinct_blocks.erase(std::ranges::unique(distinct_blocks).begin(), distinct_blocks.end());
+  EXPECT_EQ(distinct_blocks.size(), 3U);
+  // The scene is made so that the two sums differ: a GPU half that summed a blob's list as one running sum would give
+  // the other bits in the divisor, the right side and every product that uses them.
+  EXPECT_FALSE(ComputeIsSameWord(sums.running_sum, sums.group_sum))
+      << "running sum " << sums.running_sum << " against per-block partials then tree " << sums.group_sum;
+  // The divisor of the CPU is the squeeze allowance of the blob plus the group sum, not the running sum.
+  EXPECT_TRUE(std::isfinite(record.sealed_gas_divisors[0]));
+}
+
+TEST(CoupledBuild, ConnectionChoiceAndBlobOfEachConnection_EveryThreadOrder_MatchTheCpu) {
+  const std::vector<std::unique_ptr<Built>> all = BuildAll();
+  std::size_t blob_connection_count = 0;
+  for (const std::unique_ptr<Built>& built : all) {
+    ASSERT_TRUE(built->equations.has_value()) << built->scene->name;
+    const EquationArrays& record = *built->equations->arrays;
+    const bool has_blobs = record.sealed_gas_blob_count > 0;
+    ApplyEveryLaunch([&](grid::ReplayLaunch launch) {
+      const std::string description = BuildLaunchName(built->scene->name, launch);
+      std::vector<std::uint32_t> flags(built->face_place_count, 0xDEADU);
+      std::vector<std::uint32_t> blob_of_connection(built->face_place_count, 0xDEADU);
+      std::uint64_t smallest_key = kNoFailureKey;
+      ApplyItemsOfLaunch(built->face_place_count, launch, [&](std::uint32_t face_place) {
+        smallest_key = std::min(
+            smallest_key,
+            ApplyConnectionChoiceAt(
+                built->call,
+                face_place,
+                flags.data(),
+                has_blobs ? blob_of_connection.data() : nullptr
+            )
+        );
+      });
+      EXPECT_EQ(smallest_key, kNoFailureKey) << description;
+      for (std::uint32_t face_place = 0; face_place < built->face_place_count; ++face_place) {
+        const CellConnection* connection = FindConnectionAt(record.connections, record.connection_count, face_place);
+        EXPECT_EQ(flags[face_place], connection != nullptr ? 1U : 0U) << description << " face " << face_place;
+        if (has_blobs) {
+          EXPECT_EQ(blob_of_connection[face_place], record.blob_of_connection[face_place])
+              << description << " face " << face_place;
+          blob_connection_count += blob_of_connection[face_place] != kNoBlob ? 1U : 0U;
+        }
+      }
+    });
+  }
+  // The scenes with blobs have 4, 4, 2 and 12 connections that lead to a blob, each met in the 4 launches.
+  EXPECT_EQ(blob_connection_count, std::size_t{4} * (4 + 4 + 2 + 12));
 }
 
 TEST(CoupledBuild, LabelsAndClasses_EveryThreadOrder_MatchTheBlobs) {
@@ -401,6 +531,27 @@ std::vector<double> BuildDirection(const Built& built, std::uint32_t seed) {
   return direction;
 }
 
+// d . q of the cells (the unit of the product of their values): the product of the direction and of `product` in every
+// equation cell and 0 elsewhere, one partial for each cell block in ascending place, then the tree over the blocks, as
+// the CPU's ComputeDotOfCells takes it.
+double
+ComputeLocalDotOfProduct(const Built& built, const std::vector<double>& direction, const std::vector<double>& product) {
+  const EquationArrays& record = *built.equations->arrays;
+  std::vector<double> products(built.cell_place_count, 0.0);
+  for (std::uint32_t equation = 0; equation < record.equation_count; ++equation) {
+    const std::uint32_t place = record.cell_equations[equation].cell_index.value;
+    products[place] = direction[place] * product[place];
+  }
+  const std::size_t block_count = built.cell_place_count / 64;
+  std::vector<double> partials(block_count, 0.0);
+  for (std::size_t place = 0; place < products.size(); ++place) {
+    partials[place / 64] = partials[place / 64] + products[place];
+  }
+  return math::TreeSumOf(block_count, [&partials](std::size_t block) {
+    return partials[block];
+  });
+}
+
 TEST(CoupledSolve, OperatorTerms_EveryThreadOrder_MatchTheCpuProduct) {
   const std::vector<std::unique_ptr<Built>> all = BuildAll();
   for (const std::unique_ptr<Built>& built : all) {
@@ -427,6 +578,7 @@ TEST(CoupledSolve, OperatorTerms_EveryThreadOrder_MatchTheCpuProduct) {
             kNoFailureKey
         );
       });
+      const double local_dot = ComputeLocalDotOfProduct(*built, direction, product);
       std::vector<double> gas_sums(record.sealed_gas_blob_count, 0.0);
       std::vector<double> gas_ratios(record.sealed_gas_blob_count, 0.0);
       ApplyItemsOfLaunch(record.sealed_gas_blob_count, launch, [&](std::uint32_t blob) {
@@ -446,10 +598,11 @@ TEST(CoupledSolve, OperatorTerms_EveryThreadOrder_MatchTheCpuProduct) {
             << description << " cell " << cell_place << ": " << product[cell_place] << " against "
             << expected_product[cell_place];
       }
-      // The part of d . A d that the blobs take away is the CPU's: the dot of the cells without the blobs' terms less
-      // it is the dot of the product the CPU gave.
+      // d . A d is the dot of the cells, taken before the blobs' terms, less the part that the blobs take away (free
+      // solids add 0.0 here): it is the dot that ApplyOperatorToDirection gave, bit for bit.
       const double gas_dot = ComputeGasDotOfBlobs(record.sealed_gas_blob_count, gas_sums.data(), gas_ratios.data());
-      EXPECT_TRUE(std::isfinite(gas_dot)) << description;
+      EXPECT_TRUE(ComputeIsSameWord((local_dot + 0.0) - gas_dot, expected_dot.value()))
+          << description << ": " << (local_dot + 0.0) - gas_dot << " against " << expected_dot.value();
     });
   }
 }
@@ -543,6 +696,226 @@ TEST(CoupledSolve, CorrectionOutputsAndRows_EveryThreadOrder_MatchTheCpuSolve) {
       EXPECT_TRUE(ComputeIsSameWord(worst_rate, solved->report.max_sealed_gas_volume_error_rate)) << description;
     });
   }
+}
+
+// The volume error of each cell that the GPU's check forms, from the face flows each cell gathers over its own pieces
+// (ComputeVolumeErrorOfEquationAt), is what the CPU's public ComputeVolumeError gives from the same pressure and
+// velocity, for the given terms of a candidate and of a search direction.
+TEST(CoupledSolve, CheckVolumeErrorsOfCells_EveryThreadOrder_MatchTheCpu) {
+  const std::vector<std::unique_ptr<Built>> all = BuildAll();
+  for (const std::unique_ptr<Built>& built : all) {
+    ASSERT_TRUE(built->equations.has_value()) << built->scene->name;
+    const EquationArrays& record = *built->equations->arrays;
+    const grid::StaggeredGrid& staggered_grid = built->scene->scene().test_grid.grid;
+    const std::vector<double> pressure_values = BuildDirection(*built, 9);
+    auto pressure = BuildHeldCellValues<double>(staggered_grid, 0.0);
+    auto velocity = BuildHeldFaceValues<double>(staggered_grid, 0.0);
+    auto volume_error = BuildHeldCellValues<double>(staggered_grid, 0.0);
+    ASSERT_TRUE(pressure.has_value() && velocity.has_value() && volume_error.has_value());
+    for (std::uint32_t place = 0; place < built->cell_place_count; ++place) {
+      pressure->values.data()[place] = pressure_values[place];
+    }
+    for (std::uint32_t place = 0; place < built->face_place_count; ++place) {
+      velocity->values.data()[place] =
+          built->inputs.velocity_before_pressure->data()[place] + (0.003 * std::sin(static_cast<double>(place)));
+    }
+    const std::size_t blob_buffer_size = std::max<std::size_t>(record.sealed_gas_blob_count, 1);
+    auto gas_pressure = BuildBuffer<double>(RunOn::kCpu, blob_buffer_size);
+    auto gas_volume_error = BuildBuffer<double>(RunOn::kCpu, blob_buffer_size);
+    ASSERT_TRUE(gas_pressure.has_value() && gas_volume_error.has_value());
+    for (const GivenTerms given_terms : {GivenTerms::kIncluded, GivenTerms::kLeftOut}) {
+      const std::expected<void, PressureFailure> computed = ComputeVolumeError(
+          *built->equations,
+          pressure->values,
+          *gas_pressure,
+          velocity->values,
+          given_terms,
+          volume_error->values,
+          *gas_volume_error
+      );
+      ASSERT_TRUE(computed.has_value()) << built->scene->name;
+      ApplyEveryLaunch([&](grid::ReplayLaunch launch) {
+        const std::string description = BuildLaunchName(built->scene->name, launch);
+        std::vector<double> replayed(built->cell_place_count, 0.0);
+        ApplyItemsOfLaunch(record.equation_count, launch, [&](std::uint32_t equation) {
+          const EquationValue value = ComputeVolumeErrorOfEquationAt(
+              record,
+              pressure->values.data(),
+              velocity->values.data(),
+              equation,
+              given_terms
+          );
+          EXPECT_EQ(value.error, PressureError::kNone) << description;
+          replayed[record.cell_equations[equation].cell_index.value] = value.value;
+        });
+        for (std::uint32_t equation = 0; equation < record.equation_count; ++equation) {
+          const std::uint32_t place = record.cell_equations[equation].cell_index.value;
+          EXPECT_TRUE(ComputeIsSameWord(replayed[place], volume_error->values.data()[place]))
+              << description << " cell " << place << ": " << replayed[place] << " against "
+              << volume_error->values.data()[place];
+        }
+      });
+    }
+  }
+}
+
+// The passes of the solve that the faces and the blobs added each give the failure of the lowest item when two items
+// fail, whatever the order and the number of the threads: the smallest key is the lowest cell (or blob) and the failure
+// the item offers is the one the CPU reports.
+template <typename Offer>
+void CheckSmallestKeyWins(
+    std::size_t item_count,
+    const std::string& scene,
+    std::uint32_t pass,
+    std::uint32_t lowest_item,
+    PressureFailure expected_failure,
+    Offer offer
+) {
+  ApplyEveryLaunch([&](grid::ReplayLaunch launch) {
+    const std::string description = BuildLaunchName(scene, launch);
+    std::uint64_t smallest_key = kNoFailureKey;
+    PressureFailure smallest_failure{.error = PressureError::kInternalFault};
+    std::size_t writer_count = 0;
+    ApplyItemsOfLaunch(item_count, launch, [&](std::uint32_t item) {
+      const OfferedFailure offered = offer(item);
+      if (offered.failure_key == kNoFailureKey) {
+        return;
+      }
+      if (offered.failure_key < smallest_key) {
+        smallest_key = offered.failure_key;
+        smallest_failure = offered.failure;
+      }
+    });
+    ApplyItemsOfLaunch(item_count, launch, [&](std::uint32_t item) {
+      const OfferedFailure offered = offer(item);
+      if (offered.failure_key == smallest_key && offered.is_failure_writer) {
+        ++writer_count;
+      }
+    });
+    EXPECT_EQ(smallest_key, ToSolveFailureKey(pass, lowest_item)) << description;
+    EXPECT_EQ(writer_count, 1U) << description;
+    EXPECT_EQ(smallest_failure.error, expected_failure.error) << description;
+    EXPECT_EQ(smallest_failure.cell_index.value, expected_failure.cell_index.value) << description;
+    EXPECT_TRUE(ComputeIsSameWord(smallest_failure.magnitude, expected_failure.magnitude)) << description;
+  });
+}
+
+// Two faced cells whose product overflows after the faces: the lowest cell fails in every order, and it is the cell the
+// CPU's ApplyOperatorToDirection reports (it checks every equation after the last face and reports the lowest cell).
+TEST(CoupledSolve, MaterialFaceTermsFailure_LowestCellWins_InEveryOrderAndOnTheCpu) {
+  const std::vector<std::unique_ptr<Built>> all = BuildAll();
+  const Built& built =
+      *all[1];  // faces on pieces: faces between the cells (1,1,1) and (1,1,2), and (1,1,1) and (2,1,1)
+  ASSERT_TRUE(built.equations.has_value());
+  const EquationArrays& record = *built.equations->arrays;
+  const grid::CellCoord low_coord{.x = 1, .y = 1, .z = 1};
+  const std::uint32_t low_place = built.scene->scene().PlaceOf(low_coord);
+  const std::uint32_t above_place = built.scene->scene().PlaceOf({.x = 1, .y = 1, .z = 2});
+  const std::uint32_t beside_place = built.scene->scene().PlaceOf({.x = 2, .y = 1, .z = 1});
+  // The cell (1,1,1) is the high end of the face to its neighbours' other sides: opposite huge directions make
+  // d_low - d_high overflow at each end of each face.
+  std::vector<double> direction(built.cell_place_count, 0.0);
+  direction[low_place] = 1e308;
+  direction[above_place] = -1e308;
+  direction[beside_place] = -1e308;
+  std::vector<double> cpu_product(built.cell_place_count, 0.0);
+  const std::expected<double, PressureFailure> cpu_dot =
+      ApplyOperatorToDirection(*built.equations, direction.data(), cpu_product.data(), *built.buffers);
+  ASSERT_FALSE(cpu_dot.has_value());
+  EXPECT_EQ(cpu_dot.error().error, PressureError::kNotFinite);
+  const std::uint32_t lowest_place = std::min({low_place, above_place, beside_place});
+  EXPECT_EQ(cpu_dot.error().cell_index.value, lowest_place);
+  const std::vector<std::unique_ptr<Built>> replay_all = BuildAll();
+  const Built& replayed = *replay_all[1];
+  const EquationArrays& replay_record = *replayed.equations->arrays;
+  std::vector<double> product(replayed.cell_place_count, 0.0);
+  EquationArrays listed = replay_record;
+  CheckSmallestKeyWins(
+      replay_record.equation_count,
+      replayed.scene->name,
+      kPassMaterialFaceTerms,
+      lowest_place,
+      cpu_dot.error(),
+      [&](std::uint32_t equation) {
+        // A fresh product for each offer, so the two passes of the helper see the same input.
+        std::vector<double> local = product;
+        return ApplyMaterialFaceTermsAt(listed, direction.data(), equation, local.data());
+      }
+  );
+  EXPECT_GT(record.material_face_count, 0U);
+}
+
+TEST(CoupledSolve, SealedGasTermsFailure_LowestCellWins_InEveryOrder) {
+  const std::vector<std::unique_ptr<Built>> all = BuildAll();
+  const Built& built = *all[2];  // the gas column: four cells under the blob
+  ASSERT_TRUE(built.equations.has_value());
+  const EquationArrays& record = *built.equations->arrays;
+  ASSERT_EQ(record.sealed_gas_blob_count, 1U);
+  // A ratio that is not finite: every cell joined to the blob offers a failure; the lowest cell place is reported, with
+  // the value of the product it was left with, as the CPU's ApplySealedGasTerms reports the first equation cell.
+  const std::vector<double> gas_ratios = {std::numeric_limits<double>::infinity()};
+  std::uint32_t lowest_place = grid::kNoIndex;
+  for (std::uint32_t index = 0; index < record.connection_count; ++index) {
+    const CellConnection& connection = record.connections[index];
+    if (record.blob_of_connection[connection.face_piece_index.value] == kNoBlob) {
+      continue;
+    }
+    lowest_place =
+        std::min(lowest_place, record.cell_equations[ComputeLiquidEquationOfConnection(connection)].cell_index.value);
+  }
+  ASSERT_NE(lowest_place, grid::kNoIndex);
+  const PressureFailure expected =
+      ToEquationItemFailure(PressureError::kNotFinite, -std::numeric_limits<double>::infinity(), lowest_place);
+  const std::vector<double> product = BuildDirection(built, 2);
+  CheckSmallestKeyWins(
+      record.equation_count,
+      built.scene->name,
+      kPassSealedGasTerms,
+      lowest_place,
+      expected,
+      [&](std::uint32_t equation) {
+        std::vector<double> local = product;
+        return ApplySealedGasTermAt(record, gas_ratios.data(), equation, local.data());
+      }
+  );
+}
+
+TEST(CoupledSolve, SealedGasPressureAndRowFailures_LowestBlobWins_InEveryOrder) {
+  const std::vector<std::unique_ptr<Built>> all = BuildAll();
+  const Built& built = *all[4];  // two blobs over one body
+  ASSERT_TRUE(built.equations.has_value());
+  const EquationArrays& record = *built.equations->arrays;
+  ASSERT_EQ(record.sealed_gas_blob_count, 2U);
+  // A pressure that is not finite in the cells of both blobs: blob 0 fails first, at its first cell.
+  std::vector<double> pressure(built.cell_place_count, 0.0);
+  for (std::uint32_t equation = 0; equation < record.equation_count; ++equation) {
+    pressure[record.cell_equations[equation].cell_index.value] = std::numeric_limits<double>::infinity();
+  }
+  const std::vector<double> velocity(built.face_place_count, 0.0);
+  const double first_pressure = ComputeSealedGasPressureOfBlob(record, 0, pressure.data());
+  ASSERT_FALSE(std::isfinite(first_pressure));
+  const PressureFailure expected_pressure = ToEquationItemFailure(
+      PressureError::kNotFinite,
+      first_pressure,
+      record.sealed_gas_blobs[0].first_cell_index.value
+  );
+  std::vector<double> gas_pressures(2, 0.0);
+  CheckSmallestKeyWins(2, built.scene->name, kPassSealedGasPressures, 0, expected_pressure, [&](std::uint32_t blob) {
+    return ApplySealedGasPressureAt(record, pressure.data(), blob, gas_pressures.data());
+  });
+  std::vector<double> volume_errors(2, 0.0);
+  std::vector<double> rates(2, 0.0);
+  CheckSmallestKeyWins(2, built.scene->name, kPassSealedGasRows, 0, expected_pressure, [&](std::uint32_t blob) {
+    return ApplySealedGasRowAt(
+        record,
+        built.call.step_duration,
+        pressure.data(),
+        velocity.data(),
+        blob,
+        volume_errors.data(),
+        rates.data()
+    );
+  });
 }
 
 // ---- The failures ----
@@ -740,6 +1113,33 @@ TEST(CoupledLadder, RungZeroSteps_EveryThreadOrder_MatchTheCpuScatter) {
       }
     }
     pair_total += static_cast<std::uint32_t>(pair_weights.size());
+    // What the CPU's BuildPressureLadder wrote for rung 0: the weights of the connections and then of the pairs that
+    // only faces make at the end of ladder_connection_weights, the ends of the pairs at the end of
+    // ladder_connection_ends, and the own weight of each equation in group_totals (the ladder's scratch of anchors).
+    // The loops above are only this test's own reading of the rules; the replays below are compared with the ladder.
+    const std::expected<int, PressureFailure> built_ladder =
+        BuildPressureLadder(*built->equations, nullptr, *built->buffers);
+    ASSERT_TRUE(built_ladder.has_value()) << built->scene->name;
+    const PressureArrays& ladder_arrays = ToPressureArrays(*built->buffers);
+    const std::size_t weight_count = record.connection_count + pair_weights.size();
+    ASSERT_GE(ladder_arrays.ladder_connection_weights.size(), weight_count) << built->scene->name;
+    const double* ladder_weights = ladder_arrays.ladder_connection_weights.data()
+        + (ladder_arrays.ladder_connection_weights.size() - weight_count);
+    const std::uint64_t* ladder_pair_ends = ladder_arrays.ladder_connection_ends.data()
+        + (ladder_arrays.ladder_connection_ends.size() - pair_weights.size());
+    for (std::uint32_t index = 0; index < record.connection_count; ++index) {
+      EXPECT_TRUE(ComputeIsSameWord(ladder_weights[index], connection_weights[index]))
+          << built->scene->name << " connection " << index;
+    }
+    for (std::size_t pair = 0; pair < pair_weights.size(); ++pair) {
+      EXPECT_TRUE(ComputeIsSameWord(ladder_weights[record.connection_count + pair], pair_weights[pair]))
+          << built->scene->name << " pair " << pair;
+      EXPECT_EQ(ladder_pair_ends[pair], pair_ends[pair]) << built->scene->name << " pair " << pair;
+    }
+    for (std::uint32_t equation = 0; equation < record.equation_count; ++equation) {
+      EXPECT_TRUE(ComputeIsSameWord(ladder_arrays.group_totals.data()[equation], own_weights[equation]))
+          << built->scene->name << " equation " << equation;
+    }
     const std::vector<double> values = BuildDirection(*built, 5);
     std::vector<double> equation_values(record.equation_count);
     for (std::uint32_t equation = 0; equation < record.equation_count; ++equation) {
@@ -771,7 +1171,7 @@ TEST(CoupledLadder, RungZeroSteps_EveryThreadOrder_MatchTheCpuScatter) {
         ApplyRungZeroConnectionWeightAt(steps, index, replayed_connections.data());
       });
       for (std::uint32_t index = 0; index < record.connection_count; ++index) {
-        EXPECT_TRUE(ComputeIsSameWord(replayed_connections[index], connection_weights[index]))
+        EXPECT_TRUE(ComputeIsSameWord(replayed_connections[index], ladder_weights[index]))
             << description << " connection " << index;
       }
       std::vector<double> replayed_diagonals(record.equation_count, 0.0);
@@ -788,7 +1188,7 @@ TEST(CoupledLadder, RungZeroSteps_EveryThreadOrder_MatchTheCpuScatter) {
       for (std::uint32_t equation = 0; equation < record.equation_count; ++equation) {
         EXPECT_TRUE(ComputeIsSameWord(replayed_diagonals[equation], diagonals[equation]))
             << description << " equation " << equation;
-        EXPECT_TRUE(ComputeIsSameWord(replayed_own[equation], own_weights[equation]))
+        EXPECT_TRUE(ComputeIsSameWord(replayed_own[equation], ladder_arrays.group_totals.data()[equation]))
             << description << " equation " << equation;
         EXPECT_TRUE(ComputeIsSameWord(replayed_applied[equation], applied[equation]))
             << description << " equation " << equation;
@@ -811,14 +1211,91 @@ TEST(CoupledLadder, RungZeroSteps_EveryThreadOrder_MatchTheCpuScatter) {
         }
       });
       for (std::size_t pair = 0; pair < pair_weights.size(); ++pair) {
-        EXPECT_TRUE(ComputeIsSameWord(weights_zero[record.connection_count + pair], pair_weights[pair]))
-            << description << " pair " << pair;
-        EXPECT_EQ(replayed_ends[pair], pair_ends[pair]) << description << " pair " << pair;
+        EXPECT_TRUE(ComputeIsSameWord(
+            weights_zero[record.connection_count + pair],
+            ladder_weights[record.connection_count + pair]
+        )) << description
+           << " pair " << pair;
+        EXPECT_EQ(replayed_ends[pair], ladder_pair_ends[pair]) << description << " pair " << pair;
       }
     });
   }
   // The scene of faces on pieces has one pair that only faces make, of two faces; no other scene has one.
   EXPECT_EQ(pair_total, 1U);
+}
+
+// Rung 1 reads the pairs that only faces make after the connections: the key of each rung 0 place (a connection's ends,
+// or the ends of a pair), the places ordered by key with ties in ascending place, and the weight of each coarse
+// connection as the sum over its places in that order. The replay compares the coarse connections with those the CPU's
+// BuildPressureLadder wrote for rung 1, the pairs included.
+TEST(CoupledLadder, RungOneConnections_EveryThreadOrder_MatchTheCpuLadder) {
+  const std::vector<std::unique_ptr<Built>> all = BuildAll();
+  std::size_t pair_scene_count = 0;
+  for (const std::unique_ptr<Built>& built : all) {
+    ASSERT_TRUE(built->equations.has_value()) << built->scene->name;
+    const EquationArrays& record = *built->equations->arrays;
+    ASSERT_TRUE(BuildPressureLadder(*built->equations, nullptr, *built->buffers).has_value()) << built->scene->name;
+    const PressureArrays& arrays = ToPressureArrays(*built->buffers);
+    const BuiltLadder& ladder = arrays.built_ladder;
+    ASSERT_GE(ladder.rung_count, 2U) << built->scene->name;
+    std::uint32_t pair_count = 0;
+    for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+      pair_count += ComputeMaterialPairStartFlagAt(record, face);
+    }
+    pair_scene_count += pair_count > 0 ? 1U : 0U;
+    const std::uint32_t lower_count = record.connection_count + pair_count;
+    const double* weights_below =
+        arrays.ladder_connection_weights.data() + (arrays.ladder_connection_weights.size() - lower_count);
+    const std::uint64_t* pair_ends =
+        arrays.ladder_connection_ends.data() + (arrays.ladder_connection_ends.size() - pair_count);
+    const std::uint32_t* coarse_of_lower = arrays.ladder_coarse_cell_of_cell.data() + ladder.rungs[1].first_member;
+    const LadderRung rung = ladder.rungs[1];
+    ApplyEveryLaunch([&](grid::ReplayLaunch launch) {
+      const std::string description = BuildLaunchName(built->scene->name, launch);
+      std::vector<std::uint64_t> keys(lower_count, kNoConnectionKey);
+      ApplyItemsOfLaunch(lower_count, launch, [&](std::uint32_t place) {
+        keys[place] = place < record.connection_count
+            ? ComputeCoarseConnectionKeyOfRungZeroAt(record.connections, coarse_of_lower, place)
+            : ComputeCoarseConnectionKeyAt(pair_ends, coarse_of_lower, place - record.connection_count);
+      });
+      // The kept places ordered by key, ties in ascending place (the stable order of the CPU).
+      std::vector<std::uint32_t> ordered;
+      for (std::uint32_t place = 0; place < lower_count; ++place) {
+        if (keys[place] != kNoConnectionKey) {
+          ordered.push_back(place);
+        }
+      }
+      std::ranges::stable_sort(ordered, [&keys](std::uint32_t first, std::uint32_t second) {
+        return keys[first] < keys[second];
+      });
+      std::uint32_t group_count = 0;
+      std::size_t first_entry = 0;
+      while (first_entry < ordered.size()) {
+        std::size_t end_entry = first_entry + 1;
+        while (end_entry < ordered.size() && keys[ordered[end_entry]] == keys[ordered[first_entry]]) {
+          ++end_entry;
+        }
+        ASSERT_LT(group_count, rung.connection_count) << description;
+        const double weight = ComputeCoarseConnectionWeightOfOrderedAt(
+            weights_below,
+            ordered.data(),
+            static_cast<std::uint32_t>(first_entry),
+            static_cast<std::uint32_t>(end_entry)
+        );
+        EXPECT_EQ(keys[ordered[first_entry]], arrays.ladder_connection_ends.data()[rung.first_connection + group_count])
+            << description << " coarse connection " << group_count;
+        EXPECT_TRUE(
+            ComputeIsSameWord(weight, arrays.ladder_connection_weights.data()[rung.first_connection + group_count])
+        ) << description
+          << " coarse connection " << group_count;
+        ++group_count;
+        first_entry = end_entry;
+      }
+      EXPECT_EQ(group_count, rung.connection_count) << description;
+    });
+  }
+  // The scene of faces on pieces has the one pair that only faces make.
+  EXPECT_EQ(pair_scene_count, 1U);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

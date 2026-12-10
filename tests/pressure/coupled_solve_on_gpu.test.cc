@@ -15,9 +15,9 @@
 // twice.
 //
 // The solve bounds: a limit of one iteration must give the CPU's kNotConverged, and a limit of zero iterations the
-// CPU's failure too, on the same cell with the same magnitude; the tight limit that makes the CPU restart from the true
-// error (the kept error meets it, the check does not) is tried on each scene, and the GPU must give the same iterations
-// and restarts.
+// CPU's failure too, on the same cell with the same magnitude; the tight limit is tried on each scene, and a limit
+// that makes the CPU restart from the true error (the kept error meets it, the check does not) is searched for each
+// scene, and asserted to restart on the GPU as often, with the same iterations and bytes.
 
 #include <gtest/gtest.h>
 
@@ -183,7 +183,7 @@ ReadBuildWords(const PressureEquations& equations, const PressureBuffers& buffer
 
 TEST(CoupledBuild, OnGpu_MatchesCpu) {
   const std::vector<std::unique_ptr<Case>> cases = BuildCases();
-  ASSERT_EQ(cases.size(), 5U);
+  ASSERT_EQ(cases.size(), 6U);
   for (const std::unique_ptr<Case>& scene_case : cases) {
     const std::uint32_t block_count = scene_case->scene->scene().block_count;
     const BuildWords cpu = ReadBuildWords(*scene_case->cpu_equations, scene_case->cpu_buffers(), block_count);
@@ -218,7 +218,7 @@ TEST(CoupledBuild, OnGpu_MatchesCpu) {
 // A build that fails must give the CPU's failure: a face with no mass, and a blob whose first cell is no cell of it.
 TEST(CoupledBuild, OnGpuWithABadInput_FailsAsTheCpuDoes) {
   std::vector<std::unique_ptr<Case>> cases = BuildCases();
-  ASSERT_EQ(cases.size(), 5U);
+  ASSERT_EQ(cases.size(), 6U);
   Case& faces_case = *cases[1];
   faces_case.scene->faces[2].face_mass = -1.0;
   faces_case.mirror->material_faces[2].face_mass = -1.0;
@@ -293,7 +293,7 @@ LadderOnProcessor ApplyLadder(Case& scene_case, bool is_gpu) {
 
 TEST(CoupledLadder, OnGpu_MatchesCpu) {
   const std::vector<std::unique_ptr<Case>> cases = BuildCases();
-  ASSERT_EQ(cases.size(), 5U);
+  ASSERT_EQ(cases.size(), 6U);
   for (const std::unique_ptr<Case>& scene_case : cases) {
     const LadderOnProcessor cpu = ApplyLadder(*scene_case, false);
     const LadderOnProcessor gpu = ApplyLadder(*scene_case, true);
@@ -440,7 +440,7 @@ std::vector<std::uint64_t> ToDigestWords(const SolvedOnProcessor& outcome) {
 
 TEST(CoupledSolve, OnGpu_MatchesCpu) {
   const std::vector<std::unique_ptr<Case>> cases = BuildCases();
-  ASSERT_EQ(cases.size(), 5U);
+  ASSERT_EQ(cases.size(), 6U);
   bool is_any_accepted = false;
   for (const std::unique_ptr<Case>& scene_case : cases) {
     const SolvedOnProcessor cpu = ApplySolve(*scene_case, false, kDefaultSettings);
@@ -468,7 +468,7 @@ TEST(CoupledSolve, OnGpuTwice_SameFields) {
 
 TEST(CoupledSolve, OnGpuWithTheSolveBounds_MatchesCpu) {
   const std::vector<std::unique_ptr<Case>> cases = BuildCases();
-  ASSERT_EQ(cases.size(), 5U);
+  ASSERT_EQ(cases.size(), 6U);
   for (const std::unique_ptr<Case>& scene_case : cases) {
     for (const int max_iterations : {0, 1}) {
       SolveSettings settings;
@@ -484,6 +484,36 @@ TEST(CoupledSolve, OnGpuWithTheSolveBounds_MatchesCpu) {
     const SolvedOnProcessor gpu_tight = ApplySolve(*scene_case, true, tight);
     CheckSameOutcome(cpu_tight, gpu_tight, scene_case->name() + ", tight limit");
   }
+}
+
+// The kept error meets a limit that the check does not only at a limit so tight that the scenes' own tolerance is far
+// above it, so the first limit, from the default one divided by 2, 8, 32 and so on, at which the CPU restarts from the
+// true error is found for each scene; the GPU must restart as often and end in the same bytes. At least one scene must
+// restart, so that the restart of the GPU loop (the true error, the one iteration that follows, the lists of the blobs
+// again for the ladder) runs in this test; the restart count is read from the solve's own result.
+TEST(CoupledSolve, OnGpuWithALimitThatMakesTheCpuRestart_RestartsAsOftenAndMatchesCpu) {
+  const std::vector<std::unique_ptr<Case>> cases = BuildCases();
+  ASSERT_EQ(cases.size(), 6U);
+  std::size_t restarted_scene_count = 0;
+  for (const std::unique_ptr<Case>& scene_case : cases) {
+    for (int power_of_two = 1; power_of_two < 44; power_of_two += 2) {
+      const double divisor = std::ldexp(1.0, power_of_two);
+      SolveSettings tight;
+      tight.max_volume_error_rate = kDefaultSettings.max_volume_error_rate / divisor;
+      const SolvedOnProcessor cpu = ApplySolve(*scene_case, false, tight);
+      if (!cpu.result.has_value() || cpu.result->restart_count == 0) {
+        continue;
+      }
+      const SolvedOnProcessor gpu = ApplySolve(*scene_case, true, tight);
+      CheckSameOutcome(cpu, gpu, scene_case->name() + ", limit divided by " + std::to_string(divisor));
+      ASSERT_TRUE(gpu.result.has_value()) << scene_case->name();
+      EXPECT_GT(gpu.result->restart_count, 0) << scene_case->name();
+      EXPECT_EQ(gpu.result->restart_count, cpu.result->restart_count) << scene_case->name();
+      ++restarted_scene_count;
+      break;
+    }
+  }
+  EXPECT_GE(restarted_scene_count, 1U);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

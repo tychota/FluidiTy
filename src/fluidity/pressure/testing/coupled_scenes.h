@@ -8,9 +8,9 @@
 //
 // Idea: each scene is a small box of liquid whose equations hold one of the two coupling terms or both. The list covers
 //   a face with one solved end, faces on a piece that is a connection and faces on a piece that is none (the pair of
-//   rung 0 that only the faces make), a column of liquid under one sealed gas blob, that column with faces, and two
-//   blobs over one body of liquid, so each of the sums over a blob's connections, over a cell's faces and over a face's
-//   pair is met with its several terms.
+//   rung 0 that only the faces make), a column of liquid under one sealed gas blob, that column with faces, two blobs
+//   over one body of liquid, and one blob whose connections lie in three cell blocks, so each of the sums over a
+//   blob's connections, over a cell's faces and over a face's pair is met with its several terms.
 //   Example: BuildCoupledScenes()[0] is one liquid cell of 0.1 m under a blocking material that borders a solid cell.
 //
 // Owns:    CoupledScene, BuildCoupledScenes
@@ -61,12 +61,15 @@ struct CoupledScene {
 // Builds the scenes, in this order:
 //   one solved end     one liquid cell over air with a material on a piece to a solid cell (one face)
 //   faces on pieces    a column of three liquid cells over air; two faces on one open piece between two cells, two
-//   faces
-//                      on a closed piece to a fourth liquid cell (the pair that only faces make), one face to a solid
+//                      faces on a closed piece to a fourth liquid cell (the pair that only faces make), one face to a
+//                      solid
 //   gas column         the sealed gas column of the gas tests, no face
 //   gas and faces      that column with a face on one open piece between two cells and one on a piece between two cells
 //   two gas blobs      one body of three liquid cells in a row under two sealed gas blobs of one air cell each, with a
 //                      face on a piece between two cells of the body
+//   gas across blocks  a row of 12 liquid cells under a row of 12 air cells that are one sealed gas blob, in a box of
+//                      three cell blocks, so that the blob's 12 connections lie in three cell blocks, 4 in each, with
+//                      weights that differ widely; no face
 // Each scene's faces ascend by (face piece, material set), and every value is finite and valid. Empty when a builder
 // failed.
 std::vector<std::unique_ptr<CoupledScene>> BuildCoupledScenes();

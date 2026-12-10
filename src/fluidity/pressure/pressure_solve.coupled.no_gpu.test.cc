@@ -48,7 +48,7 @@ TEST(PressureSolve, CoupledOnGpuWithoutAGpu_IsRunOnCallFailed) {
   EXPECT_EQ(gpu_buffers.error().error, PressureError::kRunOnCallFailed);
 
   const std::vector<std::unique_ptr<CoupledScene>> scenes = BuildCoupledScenes();
-  ASSERT_EQ(scenes.size(), 5U);
+  ASSERT_EQ(scenes.size(), 6U);
   const SolveSettings settings;
   for (const std::unique_ptr<CoupledScene>& coupled : scenes) {
     const std::expected<grid::TestGrid, grid::GridFailure> gpu_grid =
