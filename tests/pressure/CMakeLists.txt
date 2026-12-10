@@ -49,6 +49,36 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  dry_sliver_beside_wall_functional_test
+  SOURCES
+  dry_sliver_beside_wall.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+# Known-open physics (docs/known-open-physics.md): the disabled test runs as an entry of its own and must fail.
+if(BUILD_TESTING)
+  add_test(
+    NAME DrySliverBesideWall.DeepCellsBesideTheWall_AreHydrostatic_KnownOpen
+    COMMAND
+      dry_sliver_beside_wall_functional_test
+      --gtest_filter=DrySliverBesideWall.DISABLED_DeepCellsBesideTheWall_AreHydrostatic_KnownOpen
+      --gtest_also_run_disabled_tests
+  )
+  set_tests_properties(
+    DrySliverBesideWall.DeepCellsBesideTheWall_AreHydrostatic_KnownOpen
+    PROPERTIES
+      WILL_FAIL TRUE
+      LABELS "cpu;pressure;functional;known_open"
+      TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
+  )
+endif()
+
+fluidity_add_test(
   curvature_cells_on_random_grids_functional_test
   SOURCES
   curvature_cells_on_random_grids.test.cc
