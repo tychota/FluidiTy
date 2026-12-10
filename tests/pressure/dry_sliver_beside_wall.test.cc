@@ -554,6 +554,10 @@ struct LidMeasure {
   double worst_relative_error_at_depth = 0;  // The largest |p / hydrostatic - 1| over the cells of the 4 lowest layers.
   double lowest_ratio_at_depth = 0;  // The smallest p / hydrostatic over those cells.
   double highest_ratio_at_depth = 0;  // The largest.
+  // The pressure drop between the lowest layer and the fourth layer of a column over rho g times the 3 widths between
+  // their centres, 1: the smallest and the largest over the columns. 1 is a hydrostatic slope, whatever the constant.
+  double lowest_slope_over_rho_g = 0;
+  double highest_slope_over_rho_g = 0;
 };
 
 // Builds the bath under the lid of `first_covered_x_index` (BuildLidContext), solves it, and measures it against the
@@ -599,6 +603,8 @@ LidMeasure BuildLidMeasure(std::int32_t first_covered_x_index) {
       top_height + (without_lid.fields.pressure[top_place] / (kEquationDensity * kEquationGravity));
   measure.lowest_ratio_at_depth = 1e300;
   measure.highest_ratio_at_depth = -1e300;
+  measure.lowest_slope_over_rho_g = 1e300;
+  measure.highest_slope_over_rho_g = -1e300;
   for (std::int32_t x_index = 0; x_index < kCellsAlongX; ++x_index) {
     for (std::int32_t y_index = 0; y_index < kCellsAlongY; ++y_index) {
       for (std::int32_t z_index = 0; z_index < kDeepLayerCount; ++z_index) {
@@ -608,6 +614,14 @@ LidMeasure BuildLidMeasure(std::int32_t first_covered_x_index) {
         measure.lowest_ratio_at_depth = std::min(measure.lowest_ratio_at_depth, ratio);
         measure.highest_ratio_at_depth = std::max(measure.highest_ratio_at_depth, ratio);
       }
+      const double lowest_layer_pressure =
+          with_lid.fields.pressure[FindCellPlaceOf(tables, {.x = x_index, .y = y_index, .z = 0})];
+      const double fourth_layer_pressure =
+          with_lid.fields.pressure[FindCellPlaceOf(tables, {.x = x_index, .y = y_index, .z = kDeepLayerCount - 1})];
+      const double slope_over_rho_g = (lowest_layer_pressure - fourth_layer_pressure)
+          / (kEquationDensity * kEquationGravity * static_cast<double>(kDeepLayerCount - 1) * kCellWidth);
+      measure.lowest_slope_over_rho_g = std::min(measure.lowest_slope_over_rho_g, slope_over_rho_g);
+      measure.highest_slope_over_rho_g = std::max(measure.highest_slope_over_rho_g, slope_over_rho_g);
     }
   }
   return measure;
@@ -621,7 +635,9 @@ void WriteLidMeasureToStream(std::string_view name, const LidMeasure& measure) {
             << " (error " << static_cast<int>(measure.solve_error) << "), " << measure.iteration_count
             << " iterations, " << measure.equation_count << " equations; pressure at depth over hydrostatic from "
             << measure.lowest_ratio_at_depth << " to " << measure.highest_ratio_at_depth << ", "
-            << 100.0 * measure.worst_relative_error_at_depth << " % off at the worst\n";
+            << 100.0 * measure.worst_relative_error_at_depth << " % off at the worst; slope between the lowest and the "
+            << "fourth layer over rho g from " << measure.lowest_slope_over_rho_g << " to "
+            << measure.highest_slope_over_rho_g << "\n";
 }
 
 // The bath at rest with its top 0.25 widths below a horizontal lid off the grid planes (the lid's lower face at 8.25
@@ -632,8 +648,12 @@ void WriteLidMeasureToStream(std::string_view name, const LidMeasure& measure) {
 // kLiquid, the stages, the solve, the iteration count and the pressure at depth against hydrostatic.
 //
 // (a) The lid covers the whole top, no other air. Measured: all 16 cells read kLiquid, the stages and the solve are
-// accepted in 9 iterations, and the liquid has no free surface left: its pressure at depth is 0.12 to 0.47 of
-// hydrostatic (88 % off), so the pressure is the known-open test below.
+// accepted in 9 iterations. With the lid over the whole top the liquid has no air end, so it is a sealed blob
+// (kSealed), grounded by design: ApplyPressureOffset (step 16) sets its volume-weighted mean to the mean carried
+// pressure (0 Pa here), so the field is hydrostatic in slope with its zero at about 4.04 widths, and the bath at rest
+// has the right velocity. Its pressure at depth is 0.12 to 0.47 of the absolute hydrostatic pressure (88 % off) only
+// because of that constant; the slope between the lowest and the fourth layer, over rho g, is the measure of the
+// solve. An inflow into the blob would fail with kSealedBlobVolumeMismatch.
 TEST(ThinAirLayerUnderLid, LidOverTheWholeTop_AllLayerCellsReadLiquid) {
   const LidMeasure measure = BuildLidMeasure(0);
   WriteLidMeasureToStream("lid over the whole top", measure);
@@ -642,10 +662,14 @@ TEST(ThinAirLayerUnderLid, LidOverTheWholeTop_AllLayerCellsReadLiquid) {
   EXPECT_EQ(measure.covered_cell_count, 16U);
   EXPECT_EQ(measure.covered_cell_liquid_count, 16U);
   EXPECT_LT(measure.iteration_count, 20);  // Measured 9.
+  // The slope of the sealed blob's field is hydrostatic (measured 1.000 to 6 digits); only its constant differs.
+  EXPECT_NEAR(measure.lowest_slope_over_rho_g, 1.0, 0.02);
+  EXPECT_NEAR(measure.highest_slope_over_rho_g, 1.0, 0.02);
 }
 
-// The physical result of (a), which does not hold yet: each cell at depth is within 5 % of hydrostatic (the CMake entry
-// expects the failure, and docs/known-open-physics.md lists it).
+// The physical result of (a), which does not hold yet: each cell at depth is within 5 % of the absolute hydrostatic
+// pressure, the air at the atmosphere fixing the constant that the sealed blob takes from the carried pressure instead
+// (the CMake entry expects the failure, and docs/known-open-physics.md lists it).
 TEST(ThinAirLayerUnderLid, DISABLED_LidOverTheWholeTop_PressureAtDepthIsWithinFivePercent_KnownOpen) {
   const LidMeasure measure = BuildLidMeasure(0);
   ASSERT_TRUE(measure.is_solved);

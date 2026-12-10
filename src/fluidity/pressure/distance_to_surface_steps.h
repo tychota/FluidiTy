@@ -802,8 +802,9 @@ ComputeIsWallNeighbour(const DistanceToSurfaceCall& call, Vec3 point, int axis, 
 //   on some axis, and so only a void narrower than 2 w on every axis is closed: a one-cell bubble is closed on purpose
 //   (it is below what the cell classification resolves), a layer or tube of air 1 w thick is not, also against a wall.
 //   Resolution limit, the same rule seen from the other side: the particles cannot tell a dry sliver of fluid (no
-//   particle in it) from a thin layer of real air. A point inside a solid with a real air layer thinner than about
-//   0.4 w between it and the liquid (a liquid top just under a lid, the cell above it with its centre in the lid) has
+//   particle in it) from a thin layer of real air. A point inside a solid with a real air layer between it and the
+//   liquid up to about half a cell thick (0.5 w for a top on a grid plane; measured at 0.25 w; a liquid top just under
+//   a lid, the cell above it with its centre in the lid) has
 //   one liquid neighbour and walls on the other five sides, so it reads liquid; the layer closes and no free surface is
 //   left under a lid that covers the top. The sliver beside a wall at depth is the more common case, so the rule is not
 //   guarded (docs/known-open-physics.md, "A thin air layer under a solid reads liquid").

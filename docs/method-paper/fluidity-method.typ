@@ -4319,8 +4319,10 @@ piece or a cell across whose centre is in a solid, for a point at a corner a sol
 less, and beyond the grid a closed face piece of the grid edge. A neighbour beyond an open edge of the grid, the sky,
 is air. The rule holds wherever the point is: a point inside a solid whose only liquid neighbour is the cell beside it
 takes that cell's value, so a cell with a sliver of fluid reads liquid. The particles cannot tell that sliver from a
-thin layer of air: a liquid top less than about $0.4 h$ under a solid that covers the cell above it (a lid), with the
-cell's centre in the solid, reads liquid too, and a lid over the whole top leaves no free surface. This is a resolution
+thin layer of air: a liquid top under a solid that covers the cell above it (a lid), with the cell's centre in the
+solid, reads liquid too when the air layer is up to about half a cell thick ($0.5 h$ for a top on a grid plane;
+measured at $0.25 h$), and a lid over the whole top leaves no free surface: the liquid is then a sealed blob, whose
+pressure is fixed only up to a constant that comes from the carried pressure, not from the air. This is a resolution
 limit of the cell classification, not guarded, since the sliver beside a wall at depth is the more common case. The
 walls are read whenever the solid distance is given, with or without a surface tension. The rule closes a void
 narrower than two cell widths on every axis: a layer or a tube of air one cell wide stays open, against a wall too, and
