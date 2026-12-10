@@ -1,0 +1,43 @@
+docs/known-open-physics.md
+  s_692660330c23af::t_263b4e741938e0 20-21
+docs/method-paper/fluidity-method.typ
+  s_692660330c23af::t_f7f57645c84311 4317-4324
+src/fluidity/pressure/distance_to_surface_cpu.cc
+  s_692660330c23af::t_1c5104ca29fcef 133-135,139-142,825
+src/fluidity/pressure/distance_to_surface_gpu.h
+  s_692660330c23af::t_468034a2940a55 37
+src/fluidity/pressure/distance_to_surface_steps.h
+  s_692660330c23af::t_86cc8d5dfb4173 689-693,698,796-803,842-844,846
+src/fluidity/pressure/liquid_surface.distance.test.cc
+  s_692660330c23af::t_f05064aa2ea513 701,719,721-725,1714-1720,1722-1726,1728-1729,1736-1739
+src/fluidity/pressure/liquid_surface.h
+  s_692660330c23af::t_11cacebc4e9c88 140-147,204-205,209
+src/fluidity/pressure/testing/distance_to_surface_scenes.cc
+  s_692660330c23af::t_4739c3bb153c11 259-275,277-279,290
+src/fluidity/pressure/testing/distance_to_surface_scenes.h
+  s_692660330c23af::t_41c6ff972bbbad 121-122
+tests/pressure/CMakeLists.txt
+  s_692660330c23af::t_f1c46661de689d 63-65,68,71,75
+tests/pressure/distance_to_surface_sets.test.cc
+  s_692660330c23af::t_f85588afb21aa2 10,23,314-325,343-434,436-438,451-452,457-467,521-542,551,559-560,562,599-602,610-611,613-615,617-625,630-665,787-790,800,819-824
+tests/pressure/distance_to_surface_steps_in_every_thread_order.test.cc
+  s_692660330c23af::t_ec1010fec3fe78 516,533
+tests/pressure/dry_sliver_beside_wall.test.cc
+  s_692660330c23af::t_556b96cc511bc2 1-4,11-12,26,54,162,209-212,222,242-251,288-290,294,305-312,379-473,483-485,490-512
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "7ca365a396eba0e9db28d0be30e0e6ab64346f3c",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
