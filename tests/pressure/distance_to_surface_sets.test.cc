@@ -315,7 +315,8 @@ struct Counts {
   // solid (open volume 0), and a cell whose centre is in the solid with a sliver of fluid (the lid inside it).
   std::size_t closed_centre_in_cell_wholly_in_solid_count = 0;
   std::size_t closed_centre_in_cell_with_sliver_count = 0;
-  // Corner values changed from the plain distance; each lies strictly inside the solid.
+  // Places whose corner value changed from the plain distance (a place is counted at each block that holds it); each
+  // lies strictly inside the solid.
   std::size_t closed_corner_count = 0;
 };
 
@@ -628,9 +629,10 @@ void CheckCurvatureCells(GridScene& scene, const KnownWalls& walls, std::size_t 
 }
 
 // Checks that every corner value that is not the plain distance (the scan, capped at the cap of the block that stores
-// the corner) is a corner inside the solid that the closing rule took from a liquid neighbour: below 0 where the plain
-// distance is at or above 0. Counts those corners. A corner is stored once, but every lattice place of it holds the
-// same value, so every place is read.
+// the corner) is that of a place inside the solid that the closing rule took from a liquid neighbour: the plain
+// distance is in [0, the particle radius) and the value equals, to the bit, the largest of the six neighbours' scan
+// values that are below 0 (capped as the storing block caps). Counts those places. A corner is stored once, but every
+// lattice place of it holds the same value, so every place is read and the count is of places, not of corners.
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 // clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this check compares every corner of a grid.
 void CheckChangedCornersAreInsideTheSolid(
@@ -648,7 +650,10 @@ void CheckChangedCornersAreInsideTheSolid(
       std::uint64_t{tables.block_count} * static_cast<std::uint64_t>(grid::kCornerPlacesPerBlock);
   for (std::uint64_t place = 0; place < corner_place_count; ++place) {
     const Vec3 position = grid::ComputeCornerPosition(tables, {.value = static_cast<std::uint32_t>(place)});
-    const double cap = ComputeDistanceCap(tables, FindStoringBlock(tables, place));
+    const std::uint32_t storing_block = FindStoringBlock(tables, place);
+    const double cap = ComputeDistanceCap(tables, storing_block);
+    const double storing_width =
+        grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::CellBlockIndex{storing_block}));
     const double plain = std::min(ComputeDistanceByScan(fields, tables.frame, position), cap);
     const double actual = distances->at_corners->data()[place];
     if (ToBits(actual) == ToBits(plain)) {
@@ -657,7 +662,11 @@ void CheckChangedCornersAreInsideTheSolid(
     EXPECT_TRUE(walls.is_centre_in_solid && walls.is_centre_in_solid(position))
         << "grid " << grid_index << " corner place " << place << " is outside the solid";
     EXPECT_GE(plain, 0.0) << "grid " << grid_index << " corner place " << place;
-    EXPECT_LT(actual, 0.0) << "grid " << grid_index << " corner place " << place;
+    EXPECT_LT(plain, kRadiusInWidths * storing_width) << "grid " << grid_index << " corner place " << place;
+    const std::optional<double> largest_below_zero =
+        FindLargestScanBelowZeroAround(fields, tables.frame, position, storing_width, cap);
+    ASSERT_TRUE(largest_below_zero.has_value()) << "grid " << grid_index << " corner place " << place;
+    EXPECT_EQ(ToBits(actual), ToBits(*largest_below_zero)) << "grid " << grid_index << " corner place " << place;
     ++counts.closed_corner_count;
   }
 }
@@ -785,9 +794,12 @@ TEST(DistanceToSurfaceOnRandomGrids, SolidLidOffTheGridPlanes_CellsAndMirroredRe
   // rule that a cell with its centre inside a solid is a wall, not air, as a closed face is, and every record equals
   // the smoothing of the liquid mirrored across the lid by brute force. Counted: records with the lid as a wall, so the
   // comparison bites; the lid's cells are asserted to differ from the cells of the rule without the solid centres. The
-  // closing rule reads the solid beside a point as no air: the centre of a cell with its centre in the lid and a sliver
-  // of fluid, 0 <= d < the particle radius, takes the value of its liquid neighbour below it, and each such value is
-  // pinned to the largest scan value of its six neighbours below 0.
+  // closing rule reads the solid beside a point as no air: the centre of a cell with its centre in the lid, 0 <= d <
+  // the particle radius, takes the value of its liquid neighbour below it, and each such value is pinned to the
+  // largest scan value of its six neighbours below 0. In this scene the layer between the liquid's top and the lid
+  // holds air, not a sliver of fluid: the particles cannot tell that thin air layer from a dry sliver of fluid, so the
+  // re-pinned centres are that air layer under the lid, read as liquid (docs/known-open-physics.md, "A thin air layer
+  // under a solid reads liquid"; tests/pressure/dry_sliver_beside_wall.test.cc measures it).
   Counts counts;
   std::size_t cell_count_without_solid_centres = 0;
   for (const double lid_height : {1.04, 1.1, 1.2}) {
@@ -820,7 +832,7 @@ TEST(DistanceToSurfaceOnRandomGrids, SolidLidOffTheGridPlanes_CellsAndMirroredRe
   EXPECT_GT(counts.closed_corner_count, 0U);
   std::cout << "lid scenes: closed centres in cells wholly in the solid "
             << counts.closed_centre_in_cell_wholly_in_solid_count << ", in cells with a sliver of fluid "
-            << counts.closed_centre_in_cell_with_sliver_count << "; closed corners " << counts.closed_corner_count
+            << counts.closed_centre_in_cell_with_sliver_count << "; closed corner places " << counts.closed_corner_count
             << "\n";
 }
 // NOLINTEND(readability-function-cognitive-complexity)

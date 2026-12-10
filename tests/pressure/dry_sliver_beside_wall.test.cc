@@ -1,7 +1,11 @@
 // The fluid sliver beside a wall, measured on a bath of particles at rest: a vertical wall off the grid planes leaves a
 // cell beside it with its centre in the solid and a sliver of fluid. The particle field reads no particle in the
 // sliver, and the pressure beside the wall at depth is measured against hydrostatic (docs/known-open-physics.md, "The
-// fluid sliver beside a wall").
+// pressure beside a thin cell off the grid planes reads about 1 % low").
+//
+// The same bath under a horizontal lid off the grid planes measures the other side of the closing rule: a thin layer of
+// real air between the liquid and a lid reads liquid, as the dry sliver does (docs/known-open-physics.md, "A thin air
+// layer under a solid reads liquid"; see the tests of ThinAirLayerUnderLid below).
 //
 // The scene is an open-top box of 4 x 4 x 12 cells of 1/16 m (a power of two, so every position is exact in a double)
 // holding a bath of 8 layers of cells of eight particles each, at rest but for gravity, and a vertical wall that fills
@@ -28,6 +32,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include "fluidity/base/axis.h"
@@ -76,16 +81,23 @@ constexpr double kStepDuration = 0.01;  // s.
 constexpr double kSurfaceTension = 0.0728;  // N/m.
 constexpr double kRelativeTolerance = 0.01;  // The physical result: each cell within 1 % of hydrostatic.
 constexpr double kNoWallInCell = 2.0;  // A wall plane 5 widths from the origin, past the grid: the bath with no wall.
+constexpr double kNoLidHeight = 1e9;  // m: a lid plane far above the grid, the bath with no lid.
+constexpr double kLidHeightInWidths =
+    8.25;  // The lid's lower face: the liquid's top is at 8 widths, 0.25 widths below.
 
-// The solid of the scene: the walls and the floor of an open-top box on the grid edges, and the half space x >= wall_x.
+// The solid of the scene: the walls and the floor of an open-top box on the grid edges, the half space x >= wall_x, and
+// the lid, the solid with x >= lid_from_x and z >= lid_height.
 struct WallContext {
   contact::DomainBox box;
   double wall_x = 0;  // m, world: the zero of the solid distance.
+  double lid_height = kNoLidHeight;  // m, world: the lower face of the lid, off the grid planes.
+  double lid_from_x = 0;  // m, world: the lid covers the top from this x on.
 };
 
 double ComputeDistanceToBoxAndWall(Vec3 position, const void* context) {
   const auto& wall = *static_cast<const WallContext*>(context);
-  return std::min(DistanceToOpenTopBox(position, &wall.box), wall.wall_x - position.x);
+  const double distance_to_lid = std::max(wall.lid_from_x - position.x, wall.lid_height - position.z);
+  return std::min({DistanceToOpenTopBox(position, &wall.box), wall.wall_x - position.x, distance_to_lid});
 }
 
 // The distance to the liquid of the formula the scene builder asks for and replaces by the measured one, m.
@@ -107,6 +119,15 @@ WallContext BuildWallContext(double wall_in_cell) {
           },
       .wall_x = (static_cast<double>(kWallCellIndex) + wall_in_cell) * kCellWidth,
   };
+}
+
+// The solid of the bath under a lid that covers the top from the cells of x index `first_covered_x_index` on (0: the
+// whole top), no wall.
+WallContext BuildLidContext(std::int32_t first_covered_x_index) {
+  WallContext lid = BuildWallContext(kNoWallInCell);
+  lid.lid_height = kLidHeightInWidths * kCellWidth;
+  lid.lid_from_x = static_cast<double>(first_covered_x_index) * kCellWidth;
+  return lid;
 }
 
 // The eight particles of every active cell whose centre is below the top of the bath, at the centres of the eighths of
@@ -395,6 +416,10 @@ double ComputePlainDistance(const std::vector<particles::TestParticle>& listed, 
 // from one particle field, once as the call gave it and once with those centres back at the plain distance (air), and
 // the geometry and the solve are compared: every field of every cell but the centre distance itself, every field of
 // every face piece, and the words of the solve, to the bit. None of those cells holds a curvature record.
+// This covers the all-liquids field, the one that the solve reads. The one-material record lists (the records of the
+// cells near a surface of one material) may differ between the two variants, since ComputeIsNearSurface has no wall
+// test and reads the centre sign alone; that is harmless, because a record serves only the face pieces of its own cell
+// and a cell wholly in a solid has none open. The test reuses one record list for both variants.
 TEST(DrySliverBesideWall, CellsWhollyInTheSolidThatReadLiquid_ChangeNoSolvedQuantity) {
   const WallContext wall = BuildWallContext(0.0);
   const std::expected<DistanceFieldsOnCpu, PressureFailure> measured = BuildBathDistances(wall);
@@ -512,6 +537,134 @@ TEST(DrySliverBesideWall, DISABLED_DeepCellsBesideTheWall_AreWithinOnePercentOfH
     ASSERT_TRUE(measure.is_solved) << wall_in_cell;
     EXPECT_LT(measure.worst_relative_error_beside_wall, kRelativeTolerance) << wall_in_cell;
   }
+}
+
+// What the bath under a lid gave: the cells of the layer above the liquid whose centres lie in the lid (z index
+// kLiquidLayerCount, centre 0.5 widths above the liquid's top, 0.25 widths inside the lid), the stages and the solve,
+// and the pressure at depth against hydrostatic.
+struct LidMeasure {
+  std::size_t covered_cell_count = 0;  // The cells of the layer above the liquid with their centres in the lid.
+  std::size_t covered_cell_liquid_count = 0;  // Those that read kLiquid.
+  bool are_stages_done = false;  // The distance fields, the scene and the air pockets were built.
+  PressureError stage_error = PressureError::kNone;  // The failure of the distance fields, when they failed.
+  bool is_solved = false;
+  PressureError solve_error = PressureError::kNone;  // The failure of the build or of the solve, when it failed.
+  int iteration_count = 0;
+  std::uint32_t equation_count = 0;
+  double worst_relative_error_at_depth = 0;  // The largest |p / hydrostatic - 1| over the cells of the 4 lowest layers.
+  double lowest_ratio_at_depth = 0;  // The smallest p / hydrostatic over those cells.
+  double highest_ratio_at_depth = 0;  // The largest.
+};
+
+// Builds the bath under the lid of `first_covered_x_index` (BuildLidContext), solves it, and measures it against the
+// hydrostatic pressure of the bath with no lid and no wall, as BuildBathMeasure does.
+LidMeasure BuildLidMeasure(std::int32_t first_covered_x_index) {
+  LidMeasure measure;
+  const WallContext lid = BuildLidContext(first_covered_x_index);
+  const std::expected<DistanceFieldsOnCpu, PressureFailure> measured = BuildBathDistances(lid);
+  if (!measured.has_value()) {
+    measure.stage_error = measured.error().error;
+    return measure;
+  }
+  const SolvedBath with_lid = SolveBath([&lid, &measured] {
+    return BuildBathSceneFromDistances(lid, *measured);
+  });
+  const SolvedBath without_lid = BuildSolvedBath(kNoWallInCell);
+  measure.are_stages_done = with_lid.run != nullptr;
+  if (!measure.are_stages_done || without_lid.run == nullptr || !without_lid.fields.result.has_value()) {
+    return measure;
+  }
+  const grid::GridTables tables = with_lid.run->scene->test_grid.grid.tables(RunOn::kCpu);
+  const grid::CellValues<CellGeometry>& cells = *with_lid.run->scene->geometry.cells;
+  for (std::int32_t x_index = first_covered_x_index; x_index < kCellsAlongX; ++x_index) {
+    for (std::int32_t y_index = 0; y_index < kCellsAlongY; ++y_index) {
+      ++measure.covered_cell_count;
+      const std::uint32_t place = FindCellPlaceOf(tables, {.x = x_index, .y = y_index, .z = kLiquidLayerCount});
+      if (cells.data()[place].content == CellContent::kLiquid) {
+        ++measure.covered_cell_liquid_count;
+      }
+    }
+  }
+  if (!with_lid.fields.result.has_value()) {
+    measure.solve_error =
+        with_lid.fields.failure.has_value() ? with_lid.fields.failure->error : PressureError::kInternalFault;
+    return measure;
+  }
+  measure.is_solved = true;
+  measure.iteration_count = with_lid.fields.result->iteration_count;
+  measure.equation_count = with_lid.fields.equation_count;
+  const double top_height = (static_cast<double>(kLiquidLayerCount) - 0.5) * kCellWidth;
+  const std::uint32_t top_place = FindCellPlaceOf(tables, {.x = kFarColumnIndex, .y = 1, .z = kLiquidLayerCount - 1});
+  const double surface_height =
+      top_height + (without_lid.fields.pressure[top_place] / (kEquationDensity * kEquationGravity));
+  measure.lowest_ratio_at_depth = 1e300;
+  measure.highest_ratio_at_depth = -1e300;
+  for (std::int32_t x_index = 0; x_index < kCellsAlongX; ++x_index) {
+    for (std::int32_t y_index = 0; y_index < kCellsAlongY; ++y_index) {
+      for (std::int32_t z_index = 0; z_index < kDeepLayerCount; ++z_index) {
+        const double ratio =
+            ComputeRatioToHydrostatic(with_lid, surface_height, {.x = x_index, .y = y_index, .z = z_index});
+        measure.worst_relative_error_at_depth = std::max(measure.worst_relative_error_at_depth, std::abs(ratio - 1.0));
+        measure.lowest_ratio_at_depth = std::min(measure.lowest_ratio_at_depth, ratio);
+        measure.highest_ratio_at_depth = std::max(measure.highest_ratio_at_depth, ratio);
+      }
+    }
+  }
+  return measure;
+}
+
+void WriteLidMeasureToStream(std::string_view name, const LidMeasure& measure) {
+  std::cout << "thin air layer under a lid, " << name << ": " << measure.covered_cell_liquid_count << " of "
+            << measure.covered_cell_count << " cells of the layer above the liquid, centres in the lid, read kLiquid; "
+            << "stages " << (measure.are_stages_done ? "done" : "failed") << " (distance error "
+            << static_cast<int>(measure.stage_error) << "), solve " << (measure.is_solved ? "accepted" : "failed")
+            << " (error " << static_cast<int>(measure.solve_error) << "), " << measure.iteration_count
+            << " iterations, " << measure.equation_count << " equations; pressure at depth over hydrostatic from "
+            << measure.lowest_ratio_at_depth << " to " << measure.highest_ratio_at_depth << ", "
+            << 100.0 * measure.worst_relative_error_at_depth << " % off at the worst\n";
+}
+
+// The bath at rest with its top 0.25 widths below a horizontal lid off the grid planes (the lid's lower face at 8.25
+// widths, the liquid's top at 8 widths, the cell centres of the layer above the liquid, at 8.5 widths, in the lid). The
+// particle field cannot tell that thin air layer from a dry sliver of fluid, so the closing rule reads a cell of the
+// layer above the liquid, centre in the lid, as liquid when its only non-wall neighbour is the liquid cell below it
+// (docs/known-open-physics.md, "A thin air layer under a solid reads liquid"). Measured and printed: how many read
+// kLiquid, the stages, the solve, the iteration count and the pressure at depth against hydrostatic.
+//
+// (a) The lid covers the whole top, no other air. Measured: all 16 cells read kLiquid, the stages and the solve are
+// accepted in 9 iterations, and the liquid has no free surface left: its pressure at depth is 0.12 to 0.47 of
+// hydrostatic (88 % off), so the pressure is the known-open test below.
+TEST(ThinAirLayerUnderLid, LidOverTheWholeTop_AllLayerCellsReadLiquid) {
+  const LidMeasure measure = BuildLidMeasure(0);
+  WriteLidMeasureToStream("lid over the whole top", measure);
+  ASSERT_TRUE(measure.are_stages_done);
+  ASSERT_TRUE(measure.is_solved);
+  EXPECT_EQ(measure.covered_cell_count, 16U);
+  EXPECT_EQ(measure.covered_cell_liquid_count, 16U);
+  EXPECT_LT(measure.iteration_count, 20);  // Measured 9.
+}
+
+// The physical result of (a), which does not hold yet: each cell at depth is within 5 % of hydrostatic (the CMake entry
+// expects the failure, and docs/known-open-physics.md lists it).
+TEST(ThinAirLayerUnderLid, DISABLED_LidOverTheWholeTop_PressureAtDepthIsWithinFivePercent_KnownOpen) {
+  const LidMeasure measure = BuildLidMeasure(0);
+  ASSERT_TRUE(measure.is_solved);
+  EXPECT_LT(measure.worst_relative_error_at_depth, 0.05);
+}
+
+// (b) The lid covers the half of the top with x index 2 and 3, the other half is open to the sky. Measured: the 4 cells
+// of x index 3 read kLiquid and the 4 of x index 2 read kAir (their neighbour at x index 1 is air under the open sky,
+// which ends the walk), the solve is accepted in 10 iterations, and the pressure at depth is 0.983 to 0.990 of
+// hydrostatic, 1.66 % off at the worst. The guard is 2.5 % and 20 iterations.
+TEST(ThinAirLayerUnderLid, LidOverHalfOfTheTop_PressureAtDepthIsBelowTwoPointFivePercent) {
+  const LidMeasure measure = BuildLidMeasure(2);
+  WriteLidMeasureToStream("lid over half of the top", measure);
+  ASSERT_TRUE(measure.are_stages_done);
+  ASSERT_TRUE(measure.is_solved);
+  EXPECT_EQ(measure.covered_cell_count, 8U);
+  EXPECT_EQ(measure.covered_cell_liquid_count, 4U);
+  EXPECT_LT(measure.iteration_count, 20);  // Measured 10.
+  EXPECT_LT(measure.worst_relative_error_at_depth, 0.025);  // Measured 0.0166.
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

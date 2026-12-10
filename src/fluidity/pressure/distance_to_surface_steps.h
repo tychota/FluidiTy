@@ -801,6 +801,12 @@ ComputeIsWallNeighbour(const DistanceToSurfaceCall& call, Vec3 point, int axis, 
 //   cannot have both neighbours of an axis inside while the point is outside, a real surface point has an air neighbour
 //   on some axis, and so only a void narrower than 2 w on every axis is closed: a one-cell bubble is closed on purpose
 //   (it is below what the cell classification resolves), a layer or tube of air 1 w thick is not, also against a wall.
+//   Resolution limit, the same rule seen from the other side: the particles cannot tell a dry sliver of fluid (no
+//   particle in it) from a thin layer of real air. A point inside a solid with a real air layer thinner than about
+//   0.4 w between it and the liquid (a liquid top just under a lid, the cell above it with its centre in the lid) has
+//   one liquid neighbour and walls on the other five sides, so it reads liquid; the layer closes and no free surface is
+//   left under a lid that covers the top. The sliver beside a wall at depth is the more common case, so the rule is not
+//   guarded (docs/known-open-physics.md, "A thin air layer under a solid reads liquid").
 // Units: m.
 // Example: a point of d = 0.02 w whose six neighbours read -0.4, -0.3, -0.5, -0.45, -0.2 and -0.35 w gives -0.2 w; if
 //   one of the six read 0.1 w, 0.02 w; if that one lies in a solid wall, -0.2 w again (the wall is skipped).

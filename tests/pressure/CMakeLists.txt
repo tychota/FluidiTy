@@ -78,6 +78,21 @@ if(BUILD_TESTING)
       LABELS "cpu;pressure;functional;known_open"
       TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
   )
+
+  add_test(
+    NAME ThinAirLayerUnderLid.LidOverTheWholeTop_PressureAtDepthIsWithinFivePercent_KnownOpen
+    COMMAND
+      dry_sliver_beside_wall_functional_test
+      --gtest_filter=ThinAirLayerUnderLid.DISABLED_LidOverTheWholeTop_PressureAtDepthIsWithinFivePercent_KnownOpen
+      --gtest_also_run_disabled_tests
+  )
+  set_tests_properties(
+    ThinAirLayerUnderLid.LidOverTheWholeTop_PressureAtDepthIsWithinFivePercent_KnownOpen
+    PROPERTIES
+      WILL_FAIL TRUE
+      LABELS "cpu;pressure;functional;known_open"
+      TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
+  )
 endif()
 
 fluidity_add_test(

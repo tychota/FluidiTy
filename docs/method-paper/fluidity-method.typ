@@ -4318,11 +4318,14 @@ taken over the others. The wall is the one that the surface cells read: for a po
 piece or a cell across whose centre is in a solid, for a point at a corner a solid distance at the neighbour of 0 or
 less, and beyond the grid a closed face piece of the grid edge. A neighbour beyond an open edge of the grid, the sky,
 is air. The rule holds wherever the point is: a point inside a solid whose only liquid neighbour is the cell beside it
-takes that cell's value, so a cell with a sliver of fluid reads liquid. The walls are read whenever the solid
-distance is given, with or without a surface tension. The rule closes a void narrower than two cell widths on every
-axis: a layer or a tube of air one cell wide stays open, against a wall too, and a bubble of one cell is closed, which
-is below what the cell classification resolves. What stays open is
-a point whose outward neighbour is air: a dent of the surface (0 to 3 cells in a drop of 16 cells).
+takes that cell's value, so a cell with a sliver of fluid reads liquid. The particles cannot tell that sliver from a
+thin layer of air: a liquid top less than about $0.4 h$ under a solid that covers the cell above it (a lid), with the
+cell's centre in the solid, reads liquid too, and a lid over the whole top leaves no free surface. This is a resolution
+limit of the cell classification, not guarded, since the sliver beside a wall at depth is the more common case. The
+walls are read whenever the solid distance is given, with or without a surface tension. The rule closes a void
+narrower than two cell widths on every axis: a layer or a tube of air one cell wide stays open, against a wall too, and
+a bubble of one cell is closed, which is below what the cell classification resolves. What stays open is a point whose
+outward neighbour is air: a dent of the surface (0 to 3 cells in a drop of 16 cells).
 
 *A distance for the curvature.* The curvature of the surface (@sec-tension) is read from second differences of a
 distance field, at the centre of a cell and at 18 points around it, and the field of @eq:distance-to-surface is too

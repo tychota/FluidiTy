@@ -675,11 +675,11 @@ TEST(ComputeDistanceToSurface, BuffersBuiltForFewerBlocks_IsWrongGridVersion) {
 
 // With a surface tension the call reads the solid distance, so CheckSolids rejects an input that cannot be read: a
 // missing one (kBadInput, magnitude the surface tension), one of another grid (kWrongGridVersion, magnitude the grid's
-// block count) and one on another processor (kRunOnCallFailed). Without a surface tension the solids are not read, so
-// the same inputs pass. The third failure cannot be built on a CPU-only build, which has no GPU array to put beside a
-// grid on the CPU (nor on a build without a usable GPU: the scene of a GPU fails to build with kRunOnCallFailed, see
-// liquid_surface.distance.no_gpu.test.cc); its code is the comparison of two run_on values, and the one-processor check
-// it reuses is tested with the processors named (CheckCallIsOnOneProcessor).
+// block count) and one on another processor (kRunOnCallFailed). Without a surface tension and with nothing given,
+// nothing is read, so the same inputs pass. The third failure cannot be built on a CPU-only build, which has no GPU
+// array to put beside a grid on the CPU (nor on a build without a usable GPU: the scene of a GPU fails to build with
+// kRunOnCallFailed, see liquid_surface.distance.no_gpu.test.cc); its code is the comparison of two run_on values, and
+// the one-processor check it reuses is tested with the processors named (CheckCallIsOnOneProcessor).
 TEST(ComputeDistanceToSurface, SurfaceTensionWithoutSolidDistance_IsBadInput) {
   const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 1);
   ASSERT_NE(scene, nullptr);
@@ -693,7 +693,7 @@ TEST(ComputeDistanceToSurface, SurfaceTensionWithoutSolidDistance_IsBadInput) {
   ASSERT_FALSE(without_solid.has_value());
   EXPECT_EQ(without_solid.error().error, PressureError::kBadInput);
   EXPECT_EQ(without_solid.error().magnitude, kWaterSurfaceTension);
-  // No surface tension: the solids are not read, so a missing one is no failure.
+  // No surface tension and nothing given, so nothing is read: a missing one is no failure.
   inputs.surface_tension_max = 0.0;
   EXPECT_TRUE(ComputeDistanceToSurface(inputs, *scene->held.buffers).has_value());
 }
