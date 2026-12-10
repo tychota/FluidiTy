@@ -1,0 +1,25 @@
+docs/known-open-physics.md
+  s_692660330c23af::t_8a575622236527 22
+docs/method-paper/fluidity-method.typ
+  s_692660330c23af::t_01674327b5daa9 4322-4325
+src/fluidity/pressure/distance_to_surface_steps.h
+  s_692660330c23af::t_d1ff59085dfb90 805-807
+tests/pressure/dry_sliver_beside_wall.test.cc
+  s_692660330c23af::t_da3337e8768188 557-560,606-607,617-624,638-640,651-656,665-667,670-672
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "7fb98611a61d906f679fec38fdac9d27f2029e3a",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
