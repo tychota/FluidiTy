@@ -21,11 +21,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -42,6 +44,8 @@
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/pressure/cell_equation_math.h"
+#include "fluidity/pressure/coupled_solve_pieces.h"
+#include "fluidity/pressure/flow_imbalance.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
@@ -49,6 +53,7 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_ladder.h"
 #include "fluidity/pressure/pressure_solve.h"
+#include "fluidity/pressure/solve_pieces_steps.h"
 #include "fluidity/pressure/testing/coupled_scenes.h"
 #include "fluidity/pressure/testing/gpu_equation_mirror.h"
 #include "fluidity/pressure/testing/held_values.h"
@@ -514,6 +519,146 @@ TEST(CoupledSolve, OnGpuWithALimitThatMakesTheCpuRestart_RestartsAsOftenAndMatch
     }
   }
   EXPECT_GE(restarted_scene_count, 1U);
+}
+
+// ---- The Task 57-58 forms on GPU equations that hold faces or blobs ----
+
+// What each of these forms must do: fail kRunOnCallFailed at once, before any given buffer or any face is read on the
+// host (the buffers and the faces are GPU memory), and write nothing.
+void CheckRunOnCallFailed(
+    const std::expected<void, PressureFailure>& result,
+    const std::string& scene,
+    const std::string& form
+) {
+  ASSERT_FALSE(result.has_value()) << scene << ": " << form;
+  EXPECT_EQ(result.error().error, PressureError::kRunOnCallFailed) << scene << ": " << form;
+}
+
+TEST(CoupledPieces, OnGpuEquationsWithFacesOrBlobs_TheGivenValueFormsFailBeforeAnyReadAndWriteNothing) {
+  const std::vector<std::unique_ptr<Case>> cases = BuildCases();
+  ASSERT_EQ(cases.size(), 6U);
+  for (const std::unique_ptr<Case>& scene_case : cases) {
+    const std::string name = scene_case->name();
+    GpuEquationMirror& mirror = *scene_case->mirror;
+    const PressureEquations& equations = *scene_case->gpu_equations;
+    const std::size_t cell_count = std::size_t{mirror.block_count} * grid::kCellPlacesPerBlock;
+    const std::size_t face_place_count = std::size_t{mirror.block_count} * grid::kFacePlacesPerBlock;
+    const std::size_t blob_count = std::max<std::size_t>(equations.sealed_gas_blob_count, 1);
+    const std::size_t face_count = std::max<std::size_t>(equations.blocking_material_face_count, 1);
+    const double not_a_number = std::numeric_limits<double>::quiet_NaN();
+    // The values the forms read are not finite or are the sentinel: a read on the host of any of them would crash, and
+    // on a later launch would fail kNotFinite or kBadInput instead of kRunOnCallFailed.
+    auto pressure = BuildGpuCellValues<double>(mirror, std::vector<double>(cell_count, not_a_number));
+    auto velocity = BuildGpuFaceValues<double>(mirror, std::vector<double>(face_place_count, not_a_number));
+    auto cell_output = BuildGpuCellValues<double>(mirror, std::vector<double>(cell_count, kSentinel));
+    auto face_output = BuildGpuFaceValues<double>(mirror, std::vector<double>(face_place_count, kSentinel));
+    ASSERT_TRUE(pressure.has_value() && velocity.has_value() && cell_output.has_value() && face_output.has_value())
+        << name;
+    std::expected<Buffer<double>, BufferError> gas_input = BuildBuffer<double>(RunOn::kGpu, blob_count);
+    std::expected<Buffer<double>, BufferError> gas_output = BuildBuffer<double>(RunOn::kGpu, blob_count);
+    std::expected<Buffer<double>, BufferError> material_input = BuildBuffer<double>(RunOn::kGpu, face_count);
+    std::expected<Buffer<double>, BufferError> material_output = BuildBuffer<double>(RunOn::kGpu, face_count);
+    std::expected<Buffer<double>, BufferError> motion_output = BuildBuffer<double>(RunOn::kGpu, 6);
+    ASSERT_TRUE(
+        gas_input.has_value() && gas_output.has_value() && material_input.has_value() && material_output.has_value()
+        && motion_output.has_value()
+    ) << name;
+    const std::vector<double> not_a_number_values(face_count, not_a_number);
+    const std::vector<double> sentinel_values(std::max(face_count, blob_count), kSentinel);
+    ASSERT_TRUE(WriteBuffer<double>(std::span<const double>(not_a_number_values), *material_input).has_value());
+    ASSERT_TRUE(
+        WriteBuffer<double>(std::span<const double>(sentinel_values.data(), blob_count), *gas_output).has_value()
+    );
+    ASSERT_TRUE(
+        WriteBuffer<double>(std::span<const double>(sentinel_values.data(), face_count), *material_output).has_value()
+    );
+    const CoupledVelocities coupled = {.blocking_material_velocity = &*material_input, .free_solid_motion = nullptr};
+    std::vector<double> host_material_velocity(face_count, kSentinel);
+    PressureBuffers& buffers = scene_case->gpu_buffers();
+    std::size_t checked_form_count = 0;
+    const auto expect_failed = [&](const std::expected<void, PressureFailure>& result, const std::string& form) {
+      CheckRunOnCallFailed(result, name, form);
+      ++checked_form_count;
+    };
+    expect_failed(
+        ComputePressurePush(equations, *pressure, *gas_input, GivenTerms::kIncluded, *face_output),
+        "ComputePressurePush with a blob buffer"
+    );
+    expect_failed(
+        ComputeVolumeError(
+            equations,
+            *pressure,
+            *gas_input,
+            *velocity,
+            GivenTerms::kIncluded,
+            *cell_output,
+            *gas_output
+        ),
+        "ComputeVolumeError with a blob buffer"
+    );
+    expect_failed(
+        ComputeVolumeError(
+            equations,
+            *pressure,
+            *gas_input,
+            *velocity,
+            coupled,
+            GivenTerms::kLeftOut,
+            *cell_output,
+            *gas_output
+        ),
+        "ComputeVolumeError with the given velocities"
+    );
+    expect_failed(
+        ComputeOwnWeight(equations, nullptr, *cell_output, *gas_output),
+        "ComputeOwnWeight with a blob buffer"
+    );
+    expect_failed(
+        ComputeOwnWeight(equations, nullptr, &*material_input, *cell_output, *gas_output),
+        "ComputeOwnWeight with a scale of the faces"
+    );
+    expect_failed(
+        ComputeStartPressure(equations, *cell_output, *gas_output),
+        "ComputeStartPressure with a blob buffer"
+    );
+    expect_failed(
+        ComputeBlockingMaterialVelocities(equations, *pressure, std::span<double>(host_material_velocity)),
+        "ComputeBlockingMaterialVelocities"
+    );
+    expect_failed(ComputeCoupledPush(equations, *pressure, *material_output, *motion_output), "ComputeCoupledPush");
+    for (const bool is_given : {false, true}) {
+      const std::expected<FlowImbalanceReport, PressureFailure> checked = is_given
+          ? CheckFlowImbalance(equations, *pressure, *gas_input, *velocity, coupled, kDefaultSettings, buffers)
+          : CheckFlowImbalance(equations, *pressure, *gas_input, *velocity, kDefaultSettings, buffers);
+      ASSERT_FALSE(checked.has_value()) << name;
+      EXPECT_EQ(checked.error().error, PressureError::kRunOnCallFailed) << name;
+      ++checked_form_count;
+    }
+    EXPECT_EQ(checked_form_count, 10U) << name;
+    // Nothing was written: every output still holds the sentinel.
+    for (const double value : ReadValues(cell_output->buffer(), cell_count)) {
+      EXPECT_EQ(value, kSentinel) << name;
+    }
+    for (const double value : ReadValues(face_output->buffer(), face_place_count)) {
+      EXPECT_EQ(value, kSentinel) << name;
+    }
+    for (const double value : ReadValues(*gas_output, blob_count)) {
+      EXPECT_EQ(value, kSentinel) << name;
+    }
+    for (const double value : ReadValues(*material_output, face_count)) {
+      EXPECT_EQ(value, kSentinel) << name;
+    }
+    for (const double value : host_material_velocity) {
+      EXPECT_EQ(value, kSentinel) << name;
+    }
+    // The forms without a blob buffer on a scene with faces and no blob: kRunOnCallFailed from the launch's own guard,
+    // and on a scene with a blob kBadInput (the far-end pressure of a blob is an input they lack).
+    const bool has_blob = equations.sealed_gas_blob_count > 0;
+    const std::expected<void, PressureFailure> plain =
+        ComputePressurePush(equations, *pressure, GivenTerms::kIncluded, *face_output);
+    ASSERT_FALSE(plain.has_value()) << name;
+    EXPECT_EQ(plain.error().error, has_blob ? PressureError::kBadInput : PressureError::kRunOnCallFailed) << name;
+  }
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)
