@@ -25,6 +25,9 @@ its last lines).
   design want a blob form?; the given-blob norm keeps g r_j / D_j; the Rejects mutant) and dispatch it; pipeline Task 58
   (mkbrief.sh 58, add design rows and "Coordinator decisions"). Rulings 30-89 in the ledger. Open for the module end:
   P55b (dry sliver at depth is a free surface), P55h (wall-aware hole closing), P53-plan, P51a-plan, P49a-plan, minors.
+  Owner 2026-12-10: insert Task 57h (wall-aware hole closing via ComputeIsWallAcrossFace, plus the dry-sliver
+  known-open entry and test) after the Task 57 review; refresh the 'Rebuild complexity' artifact
+  (claude.ai/artifact/5jWA3R12E9aNFbaG7EZeE5) with a lessons section.
   A macOS privacy prompt once made cmake hang under ~/Documents: if a gate hangs, ask the owner to clear it.
   Check the ledger's last lines and `git log` first.
   Each task: Sonnet implementer, review (Opus for numerics, device, definition, integration), fix rounds by fresh
