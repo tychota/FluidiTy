@@ -1,0 +1,32 @@
+src/fluidity/pressure/liquid_surface.distance.test.cc
+  s_692660330c23af::t_8b2a0acfa4fadb 1630-1635
+  s_692660330c23af::t_d9e97cbe3e2332 11,1568-1629,1636-1898
+docs/known-open-physics.md
+  s_692660330c23af::t_59a38ac6092508 20
+docs/method-paper/fluidity-method.typ
+  s_692660330c23af::t_f5a06026fc5c65 4314-4322
+src/fluidity/base/cpu_and_gpu.h
+  s_692660330c23af::t_9c5224dface66a 9-12,15,26,29
+src/fluidity/pressure/distance_to_surface_gpu.h
+  s_692660330c23af::t_16a98024e6f5bf 35-43,156
+src/fluidity/pressure/distance_to_surface_steps.h
+  s_692660330c23af::t_9c5caa2ac472dd 15-16,51-53,386-820,823-824,830-836,840-850,853,855,874,889-896,898-904
+tests/pressure/distance_to_surface_steps_in_every_thread_order.test.cc
+  s_692660330c23af::t_57ead0c244001a 510-515,517-522,525,536,539
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "89990c523632f54d2d336cd89f33050ae3d35fb5",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
