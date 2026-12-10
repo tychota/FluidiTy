@@ -32,12 +32,15 @@
 //
 // Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container, CUDA 13.4.1) gave the GPU functions of
 //   pressure/distance_to_surface_gpu.cu these stack frames, in bytes for each thread: sm_86 and sm_89:
-//   ApplyCurvatureChoicePass 880; ApplyCurvatureValuePass 1,552; WriteCurvatureFailure 2,448; ApplyCornerPass,
-//   ApplyCentrePass, WriteCornerFailure and WriteCentreFailure 512, the 128 pending blocks of the walk at 4 bytes each;
-//   ResetGpuState, OfferBadSizeLevels, WriteBadSizeLevelFailure, ApplyCellMomentsPass and WriteCellMomentsFailure 0.
-//   sm_120: 752, 1,136 and 1,360 for the three curvature functions, the others the same. The curvature functions grew
-//   with the mirror (FindMirrorBox, the images, the closed-edge test of the choice), and the two that run both the
-//   choice and a value hold the frames of both. kDistanceToSurfaceStackBytes is the largest, 2,448 bytes per thread,
+//   ApplyCurvatureChoicePass 1,448; ApplyCurvatureValuePass 1,344; WriteCurvatureFailure 2,224; ApplyCornerPass,
+//   ApplyCentrePass, WriteCornerFailure and WriteCentreFailure 1,088: the 128 pending blocks of the walk at 4 bytes
+//   each, 512, and the wall test of the closing rule (ComputeIsNeighbourSkipped, kept as one copy by
+//   FLUIDITY_NO_INLINE, since a copy at each of the six neighbours of each call site ran the CUDA compile of the
+//   shared steps out of memory); ResetGpuState, OfferBadSizeLevels, WriteBadSizeLevelFailure, ApplyCellMomentsPass and
+//   WriteCellMomentsFailure 0. sm_120: 1,008, 1,024 and 1,248 for the three curvature functions, 768 for the four
+//   corner and centre ones, the others the same. The curvature functions grew with the mirror (FindMirrorBox, the
+//   images, the closed-edge test of the choice), and the two that run both the choice and a value hold the frames of
+//   both. kDistanceToSurfaceStackBytes is the largest, 2,224 bytes per thread,
 //   above the driver's default stack of 1,024 bytes, so the stack of the context is raised: the pressure buffers
 //   reserve it at setup at the size of the largest frame of every pressure GPU function (pressure_stack_gpu.h, 2,960
 //   bytes today, the cell eighths of FindLiquidSurface), and the memory estimate counts it, so a launch needs no raise
@@ -150,7 +153,7 @@ WriteDistanceFailureOnGpu(const DistanceToSurfaceCall& call, std::uint64_t failu
 
 // The local bytes per thread that the stack paragraph of this file's header states, and that the GPU test pins: the
 // largest local memory any GPU function of the distance may keep. Bytes.
-inline constexpr std::uint64_t kDistanceToSurfaceStackBytes = 2448;
+inline constexpr std::uint64_t kDistanceToSurfaceStackBytes = 2224;
 
 // Raises *largest_bytes to the most local memory per thread that any GPU function of this half keeps, as the compiler
 // sized it (cudaFuncGetAttributes, localSizeBytes), among all its GPU functions. Requires: largest_bytes is not null.

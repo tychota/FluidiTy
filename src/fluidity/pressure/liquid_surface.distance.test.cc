@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <span>
@@ -1561,6 +1562,337 @@ TEST(ComputeDistanceToSurface, AirBubbleTwoCellsWideInLiquid_IsKept) {
       }
     }
   }
+}
+// NOLINTEND(readability-function-cognitive-complexity)
+
+// A call of the steps over a scene's particles, with the solid distances of its own: the hole rule of
+// ComputeClosedDistanceAtPoint read at one point, with no pass in between.
+struct WallCall {
+  std::unique_ptr<Scene> scene;
+  std::vector<double> solid_distance;  // m, by corner place of the grid.
+  std::array<particles::ParticleFields, 1> fields{};
+  std::array<std::uint8_t, 1> is_read{{1}};
+  DistanceToSurfaceCall call{};
+};
+
+// The call over `scene`: the particles of material 0, radius 0.5 widths. `solid_function` gives the solid distance (m)
+// at each corner place's position; an empty function means no solid at all (a null array), so no wall is known.
+std::unique_ptr<WallCall>
+BuildWallCall(std::unique_ptr<Scene> scene, const std::function<double(Vec3)>& solid_function) {
+  if (scene == nullptr) {
+    return nullptr;
+  }
+  auto made = std::make_unique<WallCall>();
+  made->scene = std::move(scene);
+  const grid::StaggeredGrid& staggered_grid = made->scene->test_grid.grid;
+  made->fields[0] = ReadMaterialZero(made->scene->particles_try, staggered_grid);
+  made->call.tables = staggered_grid.tables(RunOn::kCpu);
+  made->call.blocks = staggered_grid.all_blocks();
+  made->call.fields = made->fields.data();
+  made->call.is_read = made->is_read.data();
+  made->call.material_count = 1;
+  made->call.particle_radius_in_cell_widths = kHalfWidthRadius;
+  made->call.largest_particle_radius = kHalfWidthRadius * kCellWidth;
+  if (solid_function) {
+    const std::uint32_t corner_count =
+        made->call.tables.block_count * static_cast<std::uint32_t>(grid::kCornerPlacesPerBlock);
+    made->solid_distance.resize(corner_count);
+    for (std::uint32_t place = 0; place < corner_count; ++place) {
+      made->solid_distance[place] = solid_function(grid::ComputeCornerPosition(made->call.tables, {.value = place}));
+    }
+    made->call.corner_distance_to_solid = made->solid_distance.data();
+  }
+  return made;
+}
+
+// The closed distance at `point` (m, world) with the cap and the step of a cell of the box grids.
+DistanceResult ComputeClosedAt(const WallCall& wall_call, Vec3 point) {
+  return ComputeClosedDistanceAtPoint(wall_call.call, point, kDistanceCap, kCellWidth);
+}
+
+// The largest distance below 0 among the six neighbours one width away from `centre` (m, world), each by the scan of
+// the particles; 1 when none is below 0. The neighbours that read air, walls among them, are left out.
+double FindLargestLiquidNeighbourByScan(const WallCall& wall_call, Vec3 centre) {
+  double largest = -std::numeric_limits<double>::infinity();
+  for (int axis = 0; axis < 3; ++axis) {
+    for (const double sign : {1.0, -1.0}) {
+      const Vec3 neighbour = {
+          .x = centre.x + (axis == 0 ? sign * kCellWidth : 0.0),
+          .y = centre.y + (axis == 1 ? sign * kCellWidth : 0.0),
+          .z = centre.z + (axis == 2 ? sign * kCellWidth : 0.0),
+      };
+      const double distance = ComputeDistanceByScan(
+          wall_call.fields[0],
+          wall_call.call.tables.frame,
+          kHalfWidthRadius,
+          neighbour,
+          kDistanceCap
+      );
+      if (distance < 0.0) {
+        largest = std::max(largest, distance);
+      }
+    }
+  }
+  return largest;
+}
+
+// The offsets of the scene of a block of liquid cells with x index 0 to 2 and one cell pushed out: the eight particles
+// of the cell {2, 1, 1} are 0.3 widths from its centre on each axis, so its centre reads air by 0.02 widths. The
+// cells with x index 3 hold no particle.
+double ComputeOffsetOfBlockAgainstWall(BoxCellIndex cell) {
+  if (cell.x > 2) {
+    return kNoParticleOffset;
+  }
+  return (cell.x == 2 && cell.y == 1 && cell.z == 1) ? kPushedOffsetInWidths : kLatticeOffsetInWidths;
+}
+
+constexpr Vec3 kPushedCentre = {.x = 2.5 * kCellWidth, .y = 1.5 * kCellWidth, .z = 1.5 * kCellWidth};
+
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch.
+TEST(ComputeClosedDistanceAtPoint, HoleBesideSolidWallOnGridPlane_IsClosed) {
+  // The solid is the half space x >= 3 widths, a grid plane: the cell {3, 1, 1} beside the pushed cell lies in it,
+  // holds no particle and reads air. That neighbour is a wall, so the five others close the hole.
+  const std::unique_ptr<WallCall> made =
+      BuildWallCall(BuildEighthsScene({.x = 4, .y = 4, .z = 4}, ComputeOffsetOfBlockAgainstWall), [](Vec3 position) {
+        return (3.0 * kCellWidth) - position.x;
+      });
+  ASSERT_NE(made, nullptr);
+  const double plain_distance =
+      ComputeDistanceByScan(made->fields[0], made->call.tables.frame, kHalfWidthRadius, kPushedCentre, kDistanceCap);
+  EXPECT_GT(plain_distance, 0.0);
+  const DistanceResult closed = ComputeClosedAt(*made, kPushedCentre);
+  ASSERT_EQ(closed.error, PressureError::kNone);
+  EXPECT_LT(closed.distance, 0.0);
+  EXPECT_NEAR(closed.distance, FindLargestLiquidNeighbourByScan(*made, kPushedCentre), kTolerance);
+}
+
+TEST(ComputeClosedDistanceAtPoint, HoleBesideWallOffTheGridPlanes_IsClosedWhenTheNextCentreIsInTheSolid) {
+  // The solid is the half space x >= (3 + f) widths. At f = 0.25 and 0.4 the centre of the cell {3, 1, 1}, at 3.5
+  // widths, is in the solid, the cell holds a sliver of fluid and no particle: a wall. At f = 0.6 the centre is
+  // outside the solid, so the cell is real fluid that holds no particle: air, and the hole stays open.
+  for (const double zero_in_cell : {0.25, 0.4, 0.6}) {
+    const std::unique_ptr<WallCall> made = BuildWallCall(
+        BuildEighthsScene({.x = 4, .y = 4, .z = 4}, ComputeOffsetOfBlockAgainstWall),
+        [zero_in_cell](Vec3 position) {
+          return ((3.0 + zero_in_cell) * kCellWidth) - position.x;
+        }
+    );
+    ASSERT_NE(made, nullptr);
+    const double plain_distance =
+        ComputeDistanceByScan(made->fields[0], made->call.tables.frame, kHalfWidthRadius, kPushedCentre, kDistanceCap);
+    const DistanceResult closed = ComputeClosedAt(*made, kPushedCentre);
+    ASSERT_EQ(closed.error, PressureError::kNone) << zero_in_cell;
+    if (zero_in_cell < 0.5) {
+      EXPECT_NEAR(closed.distance, FindLargestLiquidNeighbourByScan(*made, kPushedCentre), kTolerance) << zero_in_cell;
+      EXPECT_LT(closed.distance, 0.0) << zero_in_cell;
+    } else {
+      EXPECT_EQ(closed.distance, plain_distance) << zero_in_cell;
+    }
+  }
+}
+
+TEST(ComputeClosedDistanceAtPoint, HoleBesideSheetOnGridPlane_IsClosed) {
+  // A sheet of no thickness on the plane x = 3 widths: the distance is 0 on the plane and positive on both sides, so
+  // no cell centre is inside it, and the closed face pieces between the pushed cell and the cell across are the wall.
+  const std::unique_ptr<WallCall> made =
+      BuildWallCall(BuildEighthsScene({.x = 4, .y = 4, .z = 4}, ComputeOffsetOfBlockAgainstWall), [](Vec3 position) {
+        return std::abs(position.x - (3.0 * kCellWidth));
+      });
+  ASSERT_NE(made, nullptr);
+  const DistanceResult closed = ComputeClosedAt(*made, kPushedCentre);
+  ASSERT_EQ(closed.error, PressureError::kNone);
+  EXPECT_LT(closed.distance, 0.0);
+  EXPECT_NEAR(closed.distance, FindLargestLiquidNeighbourByScan(*made, kPushedCentre), kTolerance);
+}
+
+TEST(ComputeClosedDistanceAtPoint, PointInsideTheSolid_IsKept) {
+  // The centre of the cell {3, 1, 1} lies inside the solid x >= 3.25 widths, 0.329 widths from the nearest particle: a
+  // point of the solid with one liquid neighbour and five walls. It is no hole of the liquid, so it keeps its plain
+  // distance instead of reading liquid.
+  const std::unique_ptr<WallCall> made =
+      BuildWallCall(BuildEighthsScene({.x = 4, .y = 4, .z = 4}, ComputeOffsetOfBlockAgainstWall), [](Vec3 position) {
+        return (3.25 * kCellWidth) - position.x;
+      });
+  ASSERT_NE(made, nullptr);
+  const Vec3 inside_centre = {.x = 3.5 * kCellWidth, .y = 1.5 * kCellWidth, .z = 1.5 * kCellWidth};
+  const double plain_distance =
+      ComputeDistanceByScan(made->fields[0], made->call.tables.frame, kHalfWidthRadius, inside_centre, kDistanceCap);
+  EXPECT_GT(plain_distance, 0.0);
+  EXPECT_LT(plain_distance, kHalfWidthRadius * kCellWidth);
+  const DistanceResult kept = ComputeClosedAt(*made, inside_centre);
+  ASSERT_EQ(kept.error, PressureError::kNone);
+  EXPECT_EQ(kept.distance, plain_distance);
+}
+
+TEST(ComputeClosedDistanceAtPoint, WallWithNoSolidGiven_IsNoWall) {
+  // The scene of the first test with a null solid: nothing is a wall, so the hole stays open and the value is the plain
+  // distance, as before walls were read.
+  const std::unique_ptr<WallCall> made =
+      BuildWallCall(BuildEighthsScene({.x = 4, .y = 4, .z = 4}, ComputeOffsetOfBlockAgainstWall), {});
+  ASSERT_NE(made, nullptr);
+  const double plain_distance =
+      ComputeDistanceByScan(made->fields[0], made->call.tables.frame, kHalfWidthRadius, kPushedCentre, kDistanceCap);
+  const DistanceResult kept = ComputeClosedAt(*made, kPushedCentre);
+  ASSERT_EQ(kept.error, PressureError::kNone);
+  EXPECT_GT(plain_distance, 0.0);
+  EXPECT_EQ(kept.distance, plain_distance);
+}
+
+// The scene of a box of 4 x 4 x 4 cells full of liquid, the cell {0, 1, 1} pushed out: its centre reads air by 0.02
+// widths, with liquid on five axes and the edge of the grid on the sixth.
+double ComputeOffsetOfBoxBesideEdge(BoxCellIndex cell) {
+  return (cell.x == 0 && cell.y == 1 && cell.z == 1) ? kPushedOffsetInWidths : kLatticeOffsetInWidths;
+}
+
+constexpr Vec3 kEdgeCentre = {.x = 0.5 * kCellWidth, .y = 1.5 * kCellWidth, .z = 1.5 * kCellWidth};
+
+TEST(ComputeClosedDistanceAtPoint, HoleBesideClosedGridEdge_IsClosed) {
+  // The walls of an open-top box on the edges of the grid, sheets on the planes: the face piece beyond the pushed cell
+  // is closed, so the missing neighbour is a wall.
+  const contact::DomainBox box = {
+      .low_corner = {.x = 0.0, .y = 0.0, .z = 0.0},
+      .high_corner = {.x = 4 * kCellWidth, .y = 4 * kCellWidth, .z = 4 * kCellWidth},
+  };
+  const std::unique_ptr<WallCall> made =
+      BuildWallCall(BuildEighthsScene({.x = 4, .y = 4, .z = 4}, ComputeOffsetOfBoxBesideEdge), [&box](Vec3 position) {
+        return DistanceToOpenTopBox(position, &box);
+      });
+  ASSERT_NE(made, nullptr);
+  const DistanceResult closed = ComputeClosedAt(*made, kEdgeCentre);
+  ASSERT_EQ(closed.error, PressureError::kNone);
+  EXPECT_LT(closed.distance, 0.0);
+  EXPECT_NEAR(closed.distance, FindLargestLiquidNeighbourByScan(*made, kEdgeCentre), kTolerance);
+}
+
+TEST(ComputeClosedDistanceAtPoint, HoleBesideOpenGridEdge_IsKept) {
+  // The same scene with a solid that is far from everything: the face piece on the grid edge is open, the edge is air
+  // (the sky, the frontier of a sparse grid), so the walk stops there and the plain distance is kept.
+  const std::unique_ptr<WallCall> made =
+      BuildWallCall(BuildEighthsScene({.x = 4, .y = 4, .z = 4}, ComputeOffsetOfBoxBesideEdge), [](Vec3 /*position*/) {
+        return 1.0;
+      });
+  ASSERT_NE(made, nullptr);
+  const double plain_distance =
+      ComputeDistanceByScan(made->fields[0], made->call.tables.frame, kHalfWidthRadius, kEdgeCentre, kDistanceCap);
+  const DistanceResult kept = ComputeClosedAt(*made, kEdgeCentre);
+  ASSERT_EQ(kept.error, PressureError::kNone);
+  EXPECT_GT(plain_distance, 0.0);
+  EXPECT_EQ(kept.distance, plain_distance);
+}
+
+TEST(ComputeClosedDistanceAtPoint, AirLayerOneWidthAgainstWall_IsKept) {
+  // Liquid in the cells with x index 0 and 1, air in the layer x = 2 against the solid x >= 3 widths: the centre of the
+  // layer has air on four lateral axes, so the wall on the fifth does not close it.
+  const std::unique_ptr<WallCall> made = BuildWallCall(
+      BuildEighthsScene(
+          {.x = 4, .y = 4, .z = 4},
+          [](BoxCellIndex cell) {
+            return cell.x > 1 ? kNoParticleOffset : kLatticeOffsetInWidths;
+          }
+      ),
+      [](Vec3 position) {
+        return (3.0 * kCellWidth) - position.x;
+      }
+  );
+  ASSERT_NE(made, nullptr);
+  const double plain_distance =
+      ComputeDistanceByScan(made->fields[0], made->call.tables.frame, kHalfWidthRadius, kPushedCentre, kDistanceCap);
+  const DistanceResult kept = ComputeClosedAt(*made, kPushedCentre);
+  ASSERT_EQ(kept.error, PressureError::kNone);
+  EXPECT_GT(plain_distance, 0.0);
+  EXPECT_LT(plain_distance, kHalfWidthRadius * kCellWidth);
+  EXPECT_EQ(kept.distance, plain_distance);
+}
+
+TEST(ComputeClosedDistanceAtPoint, AirBubbleOneCellAgainstWall_IsClosed) {
+  // Liquid in the cells with x index 0 to 2 but the cell {2, 1, 1}, against the solid x >= 3 widths: the bubble has
+  // liquid on five axes and the wall on the sixth, and is closed, as a bubble in the interior is.
+  const std::unique_ptr<WallCall> made = BuildWallCall(
+      BuildEighthsScene(
+          {.x = 4, .y = 4, .z = 4},
+          [](BoxCellIndex cell) {
+            const bool is_bubble = cell.x == 2 && cell.y == 1 && cell.z == 1;
+            return (cell.x > 2 || is_bubble) ? kNoParticleOffset : kLatticeOffsetInWidths;
+          }
+      ),
+      [](Vec3 position) {
+        return (3.0 * kCellWidth) - position.x;
+      }
+  );
+  ASSERT_NE(made, nullptr);
+  const double plain_distance =
+      ComputeDistanceByScan(made->fields[0], made->call.tables.frame, kHalfWidthRadius, kPushedCentre, kDistanceCap);
+  EXPECT_GT(plain_distance, 0.0);
+  const DistanceResult closed = ComputeClosedAt(*made, kPushedCentre);
+  ASSERT_EQ(closed.error, PressureError::kNone);
+  EXPECT_LT(closed.distance, 0.0);
+  EXPECT_NEAR(closed.distance, FindLargestLiquidNeighbourByScan(*made, kPushedCentre), kTolerance);
+}
+
+// The offsets of the scene of the corner test: the eight cells around the corner {2, 2, 2} widths, the cells with
+// indices 2 and 3 on each axis, have their particles 0.2 widths from their centres, so the corner is 0.3 widths from
+// the nearest particle on each axis and reads air by 0.02 widths. The cells with x index 3 hold no particle.
+double ComputeOffsetAroundCorner(BoxCellIndex cell) {
+  if (cell.x > 2) {
+    return kNoParticleOffset;
+  }
+  const bool is_around_corner = cell.x >= 1 && cell.y >= 1 && cell.y <= 2 && cell.z >= 1 && cell.z <= 2;
+  return is_around_corner ? 0.2 : kLatticeOffsetInWidths;
+}
+
+TEST(ComputeClosedDistanceAtPoint, CornerHoleBesideSolidAndSheetOnGridPlane_IsClosed) {
+  // At a corner the segment to the neighbour is a cell edge: a closed face piece that holds it needs its four corners,
+  // the neighbour among them, at the solid distance 0 or less, so the solid distance at the neighbour covers a sheet
+  // (0 on the plane) as it covers a solid (below 0). The corner {2, 2, 2} widths has its +x neighbour on the plane
+  // x = 3 widths.
+  constexpr Vec3 kCorner = {.x = 2.0 * kCellWidth, .y = 2.0 * kCellWidth, .z = 2.0 * kCellWidth};
+  const std::vector<std::function<double(Vec3)>> solids = {
+      [](Vec3 position) {
+        return (3.0 * kCellWidth) - position.x;
+      },
+      [](Vec3 position) {
+        return std::abs(position.x - (3.0 * kCellWidth));
+      },
+  };
+  for (std::size_t solid = 0; solid < solids.size(); ++solid) {
+    const std::unique_ptr<WallCall> made =
+        BuildWallCall(BuildEighthsScene({.x = 4, .y = 4, .z = 4}, ComputeOffsetAroundCorner), solids[solid]);
+    ASSERT_NE(made, nullptr);
+    const double plain_distance =
+        ComputeDistanceByScan(made->fields[0], made->call.tables.frame, kHalfWidthRadius, kCorner, kDistanceCap);
+    EXPECT_GT(plain_distance, 0.0) << solid;
+    const DistanceResult closed = ComputeClosedAt(*made, kCorner);
+    ASSERT_EQ(closed.error, PressureError::kNone) << solid;
+    EXPECT_LT(closed.distance, 0.0) << solid;
+    EXPECT_NEAR(closed.distance, FindLargestLiquidNeighbourByScan(*made, kCorner), kTolerance) << solid;
+  }
+}
+
+TEST(ComputeIsWallNeighbour, CornersOnTheEdgeOfAClosedBox_AreWallsBeyondTheClosedSidesOnly) {
+  // The walls of an open-top box on the grid edges. The corner {0, 2, 2} widths lies on the wall x = 0: its -x
+  // neighbour is beyond the grid edge behind a closed face piece, a wall; its +x neighbour is inside the box, no wall.
+  // The corner {2, 2, 4} widths lies on the open top: its +z neighbour is beyond an open edge, air.
+  const contact::DomainBox box = {
+      .low_corner = {.x = 0.0, .y = 0.0, .z = 0.0},
+      .high_corner = {.x = 4 * kCellWidth, .y = 4 * kCellWidth, .z = 4 * kCellWidth},
+  };
+  const std::unique_ptr<WallCall> made =
+      BuildWallCall(BuildEighthsScene({.x = 4, .y = 4, .z = 4}, ComputeOffsetOfBoxBesideEdge), [&box](Vec3 position) {
+        return DistanceToOpenTopBox(position, &box);
+      });
+  ASSERT_NE(made, nullptr);
+  const Vec3 on_wall = {.x = 0.0, .y = 2.0 * kCellWidth, .z = 2.0 * kCellWidth};
+  const WallNeighbourResult beyond_wall = ComputeIsWallNeighbour(made->call, on_wall, 0, -kCellWidth);
+  EXPECT_EQ(beyond_wall.error, PressureError::kNone);
+  EXPECT_TRUE(beyond_wall.is_wall);
+  const WallNeighbourResult inside_box = ComputeIsWallNeighbour(made->call, on_wall, 0, kCellWidth);
+  EXPECT_EQ(inside_box.error, PressureError::kNone);
+  EXPECT_FALSE(inside_box.is_wall);
+  const Vec3 on_top = {.x = 2.0 * kCellWidth, .y = 2.0 * kCellWidth, .z = 4.0 * kCellWidth};
+  const WallNeighbourResult beyond_top = ComputeIsWallNeighbour(made->call, on_top, 2, kCellWidth);
+  EXPECT_EQ(beyond_top.error, PressureError::kNone);
+  EXPECT_FALSE(beyond_top.is_wall);
 }
 // NOLINTEND(readability-function-cognitive-complexity)
 

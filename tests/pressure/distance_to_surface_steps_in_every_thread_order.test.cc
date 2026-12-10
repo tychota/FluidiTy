@@ -507,18 +507,22 @@ TEST(DistanceToSurfaceSteps, JitteredCase_ClosesPointsOfTwoPasses) {
   EXPECT_GT(closed_corner_count, 0U);
 }
 
-// Holes that the six-neighbour rule cannot close. A cell whose outward neighbour on some axis lies beyond the edge of
-// the grid has no particles there, so that neighbour reads air and the rule never fires: a hole in the layer of cells
-// along a wall or the floor stays open (an air cell at pressure 0 against the floor, where the pressure is largest).
-// The jittered box of 32 x 32 x 16 cells (0.2 widths, kParticleJitterSeed) records how many centres of that layer still
-// read air, and that no centre away from the edge of the grid and the top does. The top layer holds the dents of the
+// Holes beside the walls. A cell whose outward neighbour on some axis lies beyond a closed edge of the grid has no
+// particles there, so that neighbour reads air although nothing is air: no particle can be in a wall. The rule
+// of ComputeClosedDistanceAtPoint skips such a wall neighbour, so a hole in the layer of cells along a wall or the
+// floor is closed, where the pressure is largest. The jittered box of 32 x 32 x 16 cells (0.2 widths,
+// kParticleJitterSeed) in the walls of an open-top box (has_closed_box) records how many centres of that layer still
+// read air, and that no centre away from the walls, the floor and the top does. The top layer holds the dents of the
 // free surface and is not counted.
-// Measured at kParticleJitterSeed: 4 of the 2,760 cells of the layer. The expected count is 1.7 (2,760 cells x 6.0e-4);
-// the model's five seeds gave 2, 0, 2, 2, 0.
-constexpr std::size_t kOpenWallHoleCount = 4;
+// Before the rule skipped walls: 4 of the 2,760 cells of the layer stayed open at this seed. The expected count was 1.7
+// (2,760 cells x 6.0e-4); the model's five seeds gave 2, 0, 2, 2, 0.
+constexpr std::size_t kOpenWallHoleCount = 0;
+// The walls are read only by a call with curvature cells, which needs a surface tension above 0 (the solid distance is
+// given to the passes with them).
+constexpr double kWaterSurfaceTension = 0.0728;  // N/m.
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(DistanceToSurfaceSteps, JitteredBoxOf32By32By16_HolesBesideTheEdgeOfTheGrid_StayOpen) {
+TEST(DistanceToSurfaceSteps, JitteredBoxOf32By32By16_HolesBesideTheClosedWallsAndFloor_AreClosed) {
   constexpr std::int32_t kCellsAlongX = 32;
   constexpr std::int32_t kCellsAlongY = 32;
   constexpr std::int32_t kCellsAlongZ = 16;
@@ -529,8 +533,10 @@ TEST(DistanceToSurfaceSteps, JitteredBoxOf32By32By16_HolesBesideTheEdgeOfTheGrid
       .z_limit = 1.0,
       .material_is_counted = {1, 1},
       .material_index = kAllLiquidMaterials,
+      .surface_tension_max = kWaterSurfaceTension,
       .drops = {},
       .particle_jitter = {.amplitude_in_cell_widths = kParticleJitterInCellWidths, .seed = kParticleJitterSeed},
+      .has_closed_box = true,
   };
   const std::unique_ptr<DistanceScene> scene = BuildCpuScene(distance_case);
   ASSERT_NE(scene, nullptr);
