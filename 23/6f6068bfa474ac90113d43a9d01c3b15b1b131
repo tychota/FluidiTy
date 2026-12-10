@@ -1,0 +1,27 @@
+src/fluidity/pressure/coupled_solve_pieces.coupled_velocities.test.cc
+  s_692660330c23af::t_2b44c1ab33fdf1 286-287,804-830
+src/fluidity/pressure/coupled_solve_pieces.h
+  s_692660330c23af::t_3948b251967825 26-29,273-275,287
+src/fluidity/pressure/coupled_solve_pieces.sealed_gas.test.cc
+  s_692660330c23af::t_135f2c301d80bc 256
+src/fluidity/pressure/solve_pieces_cpu.cc
+  s_692660330c23af::t_75136127248e0d 168-169,183-203,205-207,215-217,228-230,1335,1418-1420,1422,2110-2112,2303-2304
+src/fluidity/pressure/solve_pieces_steps.h
+  s_692660330c23af::t_734bb2f2034d22 896-898
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "236f6068bfa474ac90113d43a9d01c3b15b1b131",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
