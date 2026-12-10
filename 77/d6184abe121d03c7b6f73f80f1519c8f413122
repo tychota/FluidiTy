@@ -1,0 +1,23 @@
+src/fluidity/pressure/coupled_solve_pieces.h
+  s_692660330c23af::t_e136a8cb0cde97 26-34,167-170,181-182,203-204,223-224,238-239,257-258,285-287,344-346
+src/fluidity/pressure/solve_pieces_cpu.cc
+  s_692660330c23af::t_e5b27a58c8bc80 84-88,183-185,1266-1271,1278,1299-1304,1359-1364,1385,1457-1464,1467-1471,1491-1492,1545-1550,1562,1594-1599,1633-1636,2108-2109,2154-2156
+tests/pressure/coupled_solve_on_gpu.test.cc
+  s_692660330c23af::t_e7f8e5eb65beee 24,30,47-48,56,524-663
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "77d6184abe121d03c7b6f73f80f1519c8f413122",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
