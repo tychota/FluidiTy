@@ -177,11 +177,11 @@ TEST(CoupledSolvePieces, SealedGasRowFromGivenPressure) {
   // Spring step, p = 0.25 Pa in the cell, 0.5 m/s on both Z pieces (the solved case of the solve's SpringStep test).
   // Blob row (C2): E = inflow(u) + heat + boundary - S (q - c). The blob's one connection is the upper piece, whose
   // air end is its high end, so s = -1 and the inflow is - s (A u) = +1 x 0.5 = 0.5 m3/s. With q = 0.5 Pa: E = 0.5 - 1
-  // x (0.5 - 0) = 0. With q = 0.6 Pa: E = 0.5 - 0.6 = -0.1 m3/s. The cell takes in A (u* - ...) : its flow imbalance
-  // before pressure is 1 - 1 = 0, the lower piece adds 1 x (0.5 - 1) = -0.5 and the upper piece, leaving, adds
-  // +0.5, so the cell's flow is 0 whatever q is; with no squeeze allowance and no added volume rate its error is 0
-  // for kIncluded and kLeftOut (open flow +0.5 in, 0.5 out). kLeftOut counts the same blob row: open areas only and no
-  // c, 0.5 - 1 x q: -0.1 at q = 0.6.
+  // x (0.5 - 0) = 0. With q = 0.6 Pa: E = 0.5 - 0.6 = -0.1 m3/s. The cell's flow of the given velocity is 0.5 m3/s in
+  // through the lower piece and 0.5 m3/s out through the upper one, so its error is 0 whatever q is (its flow
+  // imbalance before pressure is 1 - 1 = 0, the lower piece adds 1 x (0.5 - 1) = -0.5 and the upper piece, leaving,
+  // adds +0.5); with no squeeze allowance and no added volume rate that holds for kIncluded and kLeftOut. kLeftOut
+  // counts the same blob equation: open areas only and no c, 0.5 - 1 x q: -0.1 at q = 0.6.
   SpringStep spring;
   ASSERT_TRUE(BuildSpringStep(0.0, spring));
   SpringArrays arrays;
@@ -246,6 +246,39 @@ TEST(CoupledSolvePieces, SealedGasRowCountsTheHeatAndBoundaryRatesAndCarriedPres
   )
                   .has_value());
   EXPECT_NEAR(arrays.gas_output.data()[0], 0.0, kZeroTolerance);
+}
+
+TEST(CoupledSolvePieces, SealedGasBlobSqueezeWithSolidVolumeRate) {
+  // The spring step with a blob of 2.8 m3 (S = 2.8 / (1.4 x 1 x 1) = 2 m3/(Pa s)) and a solid volume rate of 0.1 m3/s
+  // on the upper connection, q = 0.5 Pa, c = 0 and 0.5 m/s on both pieces. The blob's inflow is A u + solid volume rate
+  // = 0.5 + 0.1 = 0.6 m3/s. kIncluded: E = 0.6 - 2 x (0.5 - 0) = -0.4 m3/s. kLeftOut leaves the solid volume rate out
+  // and keeps the whole squeeze term S q: E = 0.5 - 2 x 0.5 = -0.5 m3/s. A form that dropped S (or took S = 1) would
+  // give -0.1 and 0 for the two.
+  SpringStep spring;
+  ASSERT_TRUE(BuildSpringStep(0.0, spring));
+  spring.blobs[0].gas_volume = 2.8;
+  const std::expected<PressureEquations, PressureFailure> rebuilt =
+      BuildPressureEquations(spring.inputs(), *spring.scene->held.buffers);
+  ASSERT_TRUE(rebuilt.has_value());
+  spring.equations = *rebuilt;
+  FindConnectionToEdit(spring, spring.upper_piece).solid_volume_rate = 0.1;
+  SpringArrays arrays;
+  ASSERT_TRUE(BuildSpringArrays(spring, 0.25, 0.5, arrays));
+  const auto run = [&](GivenTerms given_terms) {
+    return ComputeVolumeError(
+        spring.equations,
+        arrays.pressure->values,
+        arrays.gas_pressure,
+        arrays.velocity->values,
+        given_terms,
+        arrays.cell_output->values,
+        arrays.gas_output
+    );
+  };
+  ASSERT_TRUE(run(GivenTerms::kIncluded).has_value());
+  CheckNearRelative(arrays.gas_output.data()[0], -0.4, 1e-14);
+  ASSERT_TRUE(run(GivenTerms::kLeftOut).has_value());
+  CheckNearRelative(arrays.gas_output.data()[0], -0.5, 1e-14);
 }
 
 TEST(ComputePressurePush, SealedGasFarEndFromGivenPressure) {
@@ -553,6 +586,32 @@ TEST(CheckFlowImbalance, GivenBlobPressureChecked) {
       CheckFlowImbalance(spring.equations, arrays.pressure->values, *empty, arrays.velocity->values, settings, buffers);
   ASSERT_FALSE(short_buffer.has_value());
   EXPECT_EQ(short_buffer.error().error, PressureError::kBadInput);
+}
+
+TEST(CheckFlowImbalance, GivenBlobPressureNotFinite_IsBadInputAtTheBlobsFirstCell) {
+  // A given blob pressure that is infinite or NaN is an input that cannot be checked: kBadInput, at the blob's first
+  // cell (the cell's own equation is 0 here and passes).
+  SpringStep spring;
+  ASSERT_TRUE(BuildSpringStep(0.0, spring));
+  SpringArrays arrays;
+  ASSERT_TRUE(BuildSpringArrays(spring, 0.25, 0.5, arrays));
+  PressureBuffers& buffers = *spring.scene->held.buffers;
+  const SolveSettings settings;
+  for (const double bad_pressure :
+       {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+    arrays.gas_pressure.data()[0] = bad_pressure;
+    const auto failed = CheckFlowImbalance(
+        spring.equations,
+        arrays.pressure->values,
+        arrays.gas_pressure,
+        arrays.velocity->values,
+        settings,
+        buffers
+    );
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error().error, PressureError::kBadInput);
+    EXPECT_EQ(failed.error().cell_index.value, spring.gas_place);
+  }
 }
 
 TEST(CheckFlowImbalance, GivenBlobPressureIsNotRecovered) {

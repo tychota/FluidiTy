@@ -18,16 +18,16 @@
 // CheckFlowImbalance counts each face's flow after the pressure, recovered from `pressure`, also when the equations
 // hold free solids (the free solids' outflow term reads the pushes and the pressure, not the faces). Equations that
 // hold sealed gas blobs (C2 (b)) are kBadInput in the forms without a blob buffer that need a blob's far-end pressure
-// (the pushes, the volume error, the own weight, the start pressure): the forms with a blob buffer come with the
-// pieces of the joint solve. CheckFlowImbalance accepts them: it recovers each blob's pressure from `pressure` and
-// checks each blob's row, or, in its second form, reads the blob pressures it is given. 0 on a face piece with no
-// connection: its velocity is given, not solved. The pieces run on the processor of the equations (the CPU, or the GPU
-// in a build with GPU code, pressure/solve_pieces_gpu.h): every array must be on it, else kRunOnCallFailed. A check
-// (CheckFlowImbalance) overwrites solve vectors 2 to 6 of the buffers and block_partials, on either processor, so a
-// solver restarts from the pressure p after one. The means of the sealed blobs (ApplyZeroMeanToSealedBlobs,
-// ApplyPressureOffset) overwrite no solve vector except that ApplyPressureOffset overwrites vector 6 with its shifts,
-// on either processor, so a solver keeps its search direction across them; their other scratch is named in
-// pressure/coupled_solve_pieces.h.
+// (the pushes, the volume error, the own weight, the start pressure): the forms with a blob buffer, and the forms with
+// given material and free-solid velocities, are in pressure/coupled_solve_pieces.h. CheckFlowImbalance accepts them: it
+// recovers each blob's pressure from `pressure` and checks each blob's equation, or, in its second form, reads the blob
+// pressures it is given. 0 on a face piece with no connection: its velocity is given, not solved. The pieces run on the
+// processor of the equations (the CPU, or the GPU in a build with GPU code, pressure/solve_pieces_gpu.h): every array
+// must be on it, else kRunOnCallFailed. A check (CheckFlowImbalance) overwrites solve vectors 2 to 6 of the buffers and
+// block_partials, on either processor, so a solver restarts from the pressure p after one. The means of the sealed
+// blobs (ApplyZeroMeanToSealedBlobs, ApplyPressureOffset) overwrite no solve vector except that ApplyPressureOffset
+// overwrites vector 6 with its shifts, on either processor, so a solver keeps its search direction across them; their
+// other scratch is named in pressure/coupled_solve_pieces.h.
 //
 // Words:
 //   push          N s, the change of momentum that the pressures give the liquid of one face piece in one step
@@ -98,6 +98,12 @@ std::expected<void, PressureFailure> ComputePressurePush(
 
 // Adds the change that `pressure` causes to the velocity of every connection's face piece (m/s along +axis):
 // velocity += push / face_inertia. A face piece with no connection keeps its velocity.
+//
+// Sealed gas: at a connection to a sealed gas blob the far end is at the connection's reference_pressure and the blob
+// pressure is not read, since this form has no blob buffer. The spring step of the tests (a cell at 0.25 Pa between
+// open air below and a blob at 0.5 Pa above, 1 m/s before pressure) gives 1.5 m/s on the upper piece here, not the
+// coupled 0.5 m/s; a caller that wants the coupled velocity adds push / face_inertia from the push of the form with a
+// blob buffer (pressure/coupled_solve_pieces.h).
 //
 // Note: push / face_inertia is not bit equal to step 21's closed form velocity_per_pressure x (p_low - p_high + j)
 //   (four roundings against one); a solve that wants the closed form's bits must not use this function.
@@ -238,7 +244,8 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
 // blob row is blob_error = inflow_after + heat_volume_rate + boundary_volume_rate - S_j (q_j - c_j) with q_j =
 // sealed_gas_pressure[j], checked against settings.max_volume_error_rate x gas_volume, and
 // max_sealed_gas_volume_error_rate is the largest |blob_error| over gas_volume. The norm rule, when it applies, uses
-// the right side of the equations as the form above does.
+// the right side of the equations as the form above does: the build's, which holds g r_j / D_j of the elimination of
+// each blob, so this form accepts as SolvePressure's form does.
 // Example (sealed gas): the spring step with p = 0.25 Pa and 0.5 m/s on both pieces (S = 1, c = 0, V = 1.4 m3): q = 0.5
 //   + 1.4e-5 Pa gives blob_error = -1.4e-5 m3/s and max_sealed_gas_volume_error_rate = 1e-5 1/s; q = 0.6 Pa gives
 //   kNotConverged (a rate of 0.1 / 1.4 = 0.0714 1/s).

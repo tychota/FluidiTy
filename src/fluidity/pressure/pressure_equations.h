@@ -149,7 +149,11 @@ struct EquationInputs {
   std::span<const SealedGasBlob> sealed_gas_blobs;
   const grid::CellValues<std::uint32_t>* sealed_gas_blob_of_cell = nullptr;
   const grid::CellValues<double>* gas_pressure_above_background = nullptr;
-  // Size 0, or 6 for each free solid (kBadInput otherwise). Not read by the build: the solve reads it.
+  // The motion of each free solid before the pressure, 6 numbers for a solid: V (m/s) then Omega (rad/s), world axes,
+  // entries [6 s, 6 s + 6) for solid_index s. Size 0, or 6 for each free solid (kBadInput otherwise). The build does
+  // not read the values; PressureEquations keeps the span as a view, and the forms of pressure/coupled_solve_pieces.h
+  // with CoupledVelocities read it for the free-solid flow of GivenTerms::kIncluded (xi_before). The caller keeps it
+  // alive and unchanged as long as the equations are used.
   std::span<const double> free_solid_motion_before_pressure;
 };
 
@@ -178,6 +182,10 @@ struct PressureEquations {
   // the rank-one term of each free solid. The caller keeps the array alive and unchanged as long as the equations are
   // used.
   std::span<const FreeSolidPush> free_solid_pushes;
+  // The input's view of the free solids' motion before pressure (EquationInputs::free_solid_motion_before_pressure):
+  // empty, or 6 numbers for each free solid. The caller keeps the array alive and unchanged as long as the equations
+  // are used.
+  std::span<const double> free_solid_motion_before_pressure;
 };
 
 // Builds one equation for each cell that holds liquid or gas and one connection for each open face piece beside such a

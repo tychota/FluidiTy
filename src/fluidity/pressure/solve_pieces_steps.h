@@ -37,7 +37,8 @@
 //          ComputeVelocityAfterPressureOfConnection, CellErrorTerms, ComputeErrorTermsOfEquation,
 //          ComputeRightSideSquareOfEquation, ComputeSealedGasRightSideOfCell, ComputeSealedGasPressureOfBlob,
 //          SealedGasRowResult, ComputeSealedGasVolumeErrorOfBlob, ComputeSealedGasRowOfBlob,
-//          ComputeSealedGasOwnWeightOfBlob, ComputeMaterialVelocityOfFace, ComputeLargestOfBlock,
+//          ComputeSealedGasOwnWeightOfBlob, ComputeMaterialVelocityOfFace, ComputeFlowChangeOfMaterialFace,
+//          ComputePushOfMaterialFace, ComputeMotionFlowOfPush, ComputeLargestOfBlock,
 //          ComputeWeightedValueOfEquation, ComputeMeanOfBlob, ComputeOffsetOfBlob, OfferedFailure, ToConnectionOffer,
 //          ToEquationOffer, ApplyFaceInertiaAt, ApplyPushAt, ApplyPressureAt, ApplyFlowImbalanceAt, ApplyVolumeErrorAt,
 //          ApplyOwnWeightAt, ApplyStartPressureAt, ApplyWasSolvedOfConnectionAt, ApplyWasSolvedOfEquationAt,
@@ -57,6 +58,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "fluidity/base/cpu_and_gpu.h"
@@ -818,6 +820,97 @@ ComputeMaterialVelocityOfFace(const EquationArrays& arrays, std::uint32_t face_i
       pressure_low,
       pressure_high
   );
+}
+
+// Computes the flow that blocking-material face `face_index` adds to the balance of its ends, relative to the flow
+// the build counted at the face's velocity before pressure (m3/s, from the low end to the high end of the face's
+// piece): the low end loses it and the high end gains it. The one place where a form picks the face's velocity after
+// pressure, the way SolvePressure eliminates it or a given velocity.
+//   given_velocity == nullptr  A (velocity after pressure - velocity before pressure) with the velocity after pressure
+//                              recovered from `pressure`, an end that is no equation cell at pressure 0:
+//                              A dt A / m (p_low - p_high), whatever the given terms. `pressure` is read.
+//   given_velocity != nullptr  the velocity w = given_velocity[face_index] (m/s along +axis, by face) is given and
+//                              `pressure` is not read: kIncluded A (w - velocity before pressure), which added to the
+//                              build's A velocity before pressure - coverage_volume_rate makes A w -
+//                              coverage_volume_rate; kLeftOut A w, a search direction with no velocity or coverage rate
+//                              before pressure. The given velocity is the unknown of the joint solve, so no term in
+//                              g (p_low - p_high) is added to it.
+// Requires: `face_index` is below material_face_count; `pressure` is finite at the face's solved ends when it is read;
+//   the given velocity is finite.
+// clang-tidy: the pressure and the given velocity are two arrays of the call, named for what they hold.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline double ComputeFlowChangeOfMaterialFace(
+    const EquationArrays& arrays,
+    std::uint32_t face_index,
+    const double* pressure,
+    const double* given_velocity,
+    GivenTerms given_terms
+) noexcept {
+  const BlockingMaterialFace& face = arrays.material_faces[face_index];
+  if (given_velocity != nullptr) {
+    const double velocity_change = given_terms == GivenTerms::kIncluded
+        ? given_velocity[face_index] - face.velocity_before_pressure
+        : given_velocity[face_index];
+    return face.blocked_area * velocity_change;
+  }
+  const std::uint32_t low = arrays.material_face_end_low[face_index];
+  const std::uint32_t high = arrays.material_face_end_high[face_index];
+  const double pressure_low = low == kNoEquation ? 0.0 : pressure[arrays.cell_equations[low].cell_index.value];
+  const double pressure_high = high == kNoEquation ? 0.0 : pressure[arrays.cell_equations[high].cell_index.value];
+  const double velocity_change = ComputeMaterialVelocityAfterPressure(
+      0.0,
+      arrays.material_face_coefficients[face_index].velocity_per_pressure,
+      pressure_low,
+      pressure_high
+  );
+  return face.blocked_area * velocity_change;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// Computes the push that `pressure` (Pa, by cell place) gives blocking-material face `face_index` (N s along +axis):
+// step_duration x blocked_area x (p_low - p_high), an end that is no equation cell at pressure 0. Pressure only: no
+// reference pressure, jump or velocity enters.
+// Requires: `face_index` is below material_face_count; `pressure` is finite at the face's solved ends.
+FLUIDITY_CPU_AND_GPU inline double ComputePushOfMaterialFace(
+    const EquationArrays& arrays,
+    std::uint32_t face_index,
+    const double* pressure,
+    double step_duration
+) noexcept {
+  const std::uint32_t low = arrays.material_face_end_low[face_index];
+  const std::uint32_t high = arrays.material_face_end_high[face_index];
+  const double pressure_low = low == kNoEquation ? 0.0 : pressure[arrays.cell_equations[low].cell_index.value];
+  const double pressure_high = high == kNoEquation ? 0.0 : pressure[arrays.cell_equations[high].cell_index.value];
+  return (step_duration * arrays.material_faces[face_index].blocked_area) * (pressure_low - pressure_high);
+}
+
+// Computes the volume rate that the free solid of `push` takes out of the push's cell for the given motion (m3/s):
+// push . (xi - xi_before) = the sum over the six entries, in ascending entry, of (force_per_pressure,
+// torque_per_pressure) x (xi - xi_before), with xi = free_solid_motion[6 s, 6 s + 6) (V m/s then Omega rad/s, world
+// axes) for the solid s of the push, and xi_before the same entries of `free_solid_motion_before_pressure` (null:
+// xi_before counts as 0, the form of a search direction). Each product is rounded alone and the six are added one after
+// the other, with no contraction. Sign: SolvePressure eliminates the solid with xi - xi_before = dt G P, P = the sum of
+// push_e p_e. The cell of push e then has the volume error ... - push_e . dt G P, so the coefficient of p_e' in the
+// error of cell e is -dt push_e^T G push_e', that is minus the operator's +dt push^T G push (error = b - A p). The
+// caller subtracts this flow from the cell's volume error and the given xi reproduces that term when xi = xi_before +
+// dt G P. Requires: `free_solid_motion` holds 6 numbers for the solid of the push (finite), and the same for the motion
+//   before pressure when it is given.
+FLUIDITY_CPU_AND_GPU inline double ComputeMotionFlowOfPush(
+    const FreeSolidPush& push,
+    const double* free_solid_motion,
+    const double* free_solid_motion_before_pressure
+) noexcept {
+  const std::size_t first_entry = std::size_t{6} * push.solid_index;
+  double flow = 0.0;
+  for (int entry = 0; entry < 6; ++entry) {
+    const double motion = free_solid_motion[first_entry + static_cast<std::size_t>(entry)];
+    const double motion_change = free_solid_motion_before_pressure == nullptr
+        ? motion
+        : motion - free_solid_motion_before_pressure[first_entry + static_cast<std::size_t>(entry)];
+    const double push_entry = ReadSixEntry(push.force_per_pressure, push.torque_per_pressure, entry);
+    flow = flow + (push_entry * motion_change);
+  }
+  return flow;
 }
 
 // Finds the largest of the `values_per_block` values of one block (the values are not negative and not NaN). Exact in

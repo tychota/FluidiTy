@@ -7,6 +7,7 @@
 #include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/scalar_math.h"
+#include "fluidity/base/tree_sum.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/pressure/blob_group_totals.h"
@@ -123,6 +124,166 @@ CheckSealedGasBuffer(const PressureEquations& equations, const Buffer<double>& s
   return {};
 }
 
+// For this file only: the velocities that a coupled form takes as given, as plain pointers for the loops below. A null
+// pointer means the part is not given: the material faces are then eliminated (their velocity is recovered from the
+// pressure) and the free solids have no term of their own in the cells (SolvePressure's check adds them from the
+// pressure).
+struct GivenMotion {
+  const double* material_velocity = nullptr;  // m/s along +axis, one per BlockingMaterialFace.
+  const double* free_solid_motion = nullptr;  // V (m/s) then Omega (rad/s), 6 per free solid.
+  const double* free_solid_motion_before_pressure = nullptr;  // Same layout; null: counts as 0 (GivenTerms::kLeftOut).
+};
+
+// Nothing is given: the forms of SolvePressure's arithmetic, which eliminate the material faces and the free solids.
+const GivenMotion kNothingGiven;
+
+// For this file only: the checks of one buffer of a coupled form that holds `count` values: it is not shorter than
+// `count`, and, when it is read or written, it is on the processor of the equations. kBadInput for a short buffer
+// (magnitude its size), kRunOnCallFailed for another processor.
+std::expected<void, PressureFailure>
+CheckCoupledBuffer(const PressureEquations& equations, const Buffer<double>& buffer, std::size_t count) {
+  if (buffer.size() < count) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(buffer.size()));
+  }
+  if (count > 0 && buffer.run_on() != equations.arrays->run_on) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
+  return {};
+}
+
+// For this file only: the checks of the given material velocities, for equations that hold blocking-material faces: the
+// pointer is not null, the buffer is not shorter than the number of faces and on the equations' processor, and every
+// value is finite (kBadInput, at the face's piece).
+std::expected<const double*, PressureFailure>
+CheckGivenMaterialVelocities(const PressureEquations& equations, const Buffer<double>* material_velocity) {
+  const EquationArrays& record = *equations.arrays;
+  if (material_velocity == nullptr) {
+    return BuildFailure(PressureError::kBadInput);
+  }
+  if (const std::expected<void, PressureFailure> sized =
+          CheckCoupledBuffer(equations, *material_velocity, record.material_face_count);
+      !sized.has_value()) {
+    return std::unexpected(sized.error());
+  }
+  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+    const double face_velocity = material_velocity->data()[face];
+    if (!math::IsFinite(face_velocity)) {
+      return std::unexpected(ToConnectionItemFailure(
+          PressureError::kBadInput,
+          face_velocity,
+          record.material_faces[face].face_piece_index.value
+      ));
+    }
+  }
+  return material_velocity->data();
+}
+
+// For this file only: the checks of the free-solid motions, for equations that hold free solids: the pointer is not
+// null, the buffer holds 6 numbers for each solid on the equations' processor, every number is finite, and the pushes
+// the equations view name a solid and an equation of these equations (they are the caller's memory).
+std::expected<const double*, PressureFailure>
+CheckGivenFreeSolidMotion(const PressureEquations& equations, const Buffer<double>* free_solid_motion) {
+  const EquationArrays& record = *equations.arrays;
+  const std::size_t motion_count = std::size_t{6} * record.free_solid_count;
+  if (free_solid_motion == nullptr) {
+    return BuildFailure(PressureError::kBadInput);
+  }
+  if (const std::expected<void, PressureFailure> sized =
+          CheckCoupledBuffer(equations, *free_solid_motion, motion_count);
+      !sized.has_value()) {
+    return std::unexpected(sized.error());
+  }
+  for (std::size_t entry = 0; entry < motion_count; ++entry) {
+    if (!math::IsFinite(free_solid_motion->data()[entry])) {
+      return BuildFailure(PressureError::kBadInput, free_solid_motion->data()[entry]);
+    }
+  }
+  const std::span<const FreeSolidPush> pushes = equations.free_solid_pushes;
+  for (std::size_t push = 0; push < pushes.size(); ++push) {
+    if (pushes[push].solid_index >= record.free_solid_count || pushes[push].equation_index >= record.equation_count) {
+      return BuildFailure(PressureError::kBadInput, static_cast<double>(push));
+    }
+  }
+  return free_solid_motion->data();
+}
+
+// For this file only: the checks of the motion before pressure that GivenTerms::kIncluded reads: the equations hold 6
+// numbers for each free solid and they are finite (kBadInput). Returns the numbers.
+std::expected<const double*, PressureFailure> CheckMotionBeforePressure(const PressureEquations& equations) {
+  const std::size_t motion_count = std::size_t{6} * equations.arrays->free_solid_count;
+  const std::span<const double> before = equations.free_solid_motion_before_pressure;
+  if (before.size() != motion_count) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(before.size()));
+  }
+  for (const double entry : before) {
+    if (!math::IsFinite(entry)) {
+      return BuildFailure(PressureError::kBadInput, entry);
+    }
+  }
+  return before.data();
+}
+
+// For this file only: the checks of CoupledVelocities, before anything is written. The material velocities are needed
+// when the equations hold blocking-material faces and the free-solid motions when they hold free solids; a null pointer
+// with a count of 0 is accepted. With GivenTerms::kIncluded and free solids the equations' motion before pressure is
+// needed too, and with kLeftOut it is not read. Returns the pointers the loops read.
+std::expected<GivenMotion, PressureFailure>
+CheckCoupledVelocities(const PressureEquations& equations, const CoupledVelocities& coupled, GivenTerms given_terms) {
+  const EquationArrays& record = *equations.arrays;
+  GivenMotion given;
+  if (record.material_face_count > 0) {
+    const std::expected<const double*, PressureFailure> material =
+        CheckGivenMaterialVelocities(equations, coupled.blocking_material_velocity);
+    if (!material.has_value()) {
+      return std::unexpected(material.error());
+    }
+    given.material_velocity = *material;
+  }
+  if (record.free_solid_count == 0) {
+    return given;
+  }
+  const std::expected<const double*, PressureFailure> motion =
+      CheckGivenFreeSolidMotion(equations, coupled.free_solid_motion);
+  if (!motion.has_value()) {
+    return std::unexpected(motion.error());
+  }
+  given.free_solid_motion = *motion;
+  if (given_terms == GivenTerms::kIncluded) {
+    const std::expected<const double*, PressureFailure> before = CheckMotionBeforePressure(equations);
+    if (!before.has_value()) {
+      return std::unexpected(before.error());
+    }
+    given.free_solid_motion_before_pressure = *before;
+  }
+  return given;
+}
+
+// For this file only: the checks of the scale of the material faces in ComputeOwnWeight: null (no scale: g itself) or a
+// buffer with one scale for each blocking-material face that is not shorter than the count, on the equations' processor
+// and holding finite values that are not negative (kBadInput at the face's piece). Returns the scales the loops read,
+// or null for no scale.
+std::expected<const double*, PressureFailure>
+CheckMaterialFaceScale(const PressureEquations& equations, const Buffer<double>* material_face_scale) {
+  const EquationArrays& record = *equations.arrays;
+  if (material_face_scale == nullptr || record.material_face_count == 0) {
+    return nullptr;
+  }
+  if (const std::expected<void, PressureFailure> sized =
+          CheckCoupledBuffer(equations, *material_face_scale, record.material_face_count);
+      !sized.has_value()) {
+    return std::unexpected(sized.error());
+  }
+  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+    const double scale = material_face_scale->data()[face];
+    if (!math::IsFinite(scale) || scale < 0.0) {
+      return std::unexpected(
+          ToConnectionItemFailure(PressureError::kBadInput, scale, record.material_faces[face].face_piece_index.value)
+      );
+    }
+  }
+  return material_face_scale->data();
+}
+
 // For this file only: the failure of the sealed gas blob `blob_index` whose step returned `error` with `magnitude`,
 // at the blob's first cell.
 std::unexpected<PressureFailure>
@@ -216,24 +377,23 @@ ApplyFlowImbalances(const PressureEquations& equations, const double* velocity, 
   return {};
 }
 
-// For this file only: adds to `sums` (by cell place) the flow change that `pressure` (Pa, by cell place) gives each
-// blocking-material face (C2 (a), velocity after the solve): u_k - u = ComputeMaterialVelocityAfterPressure(0,
-// dt A / m, p_low, p_high), an unsolved end at 0, so the face carries A (u_k - u) = g (p_low - p_high) m3/s from its
-// low end to its high end: minus at the low end, plus at the high end, faces in input order. The build's
-// flow_imbalance_before_pressure holds the part before pressure, A u - coverage_volume_rate.
-void ApplyMaterialFaceFlowChanges(const EquationArrays& record, const double* pressure, double* sums) {
+// For this file only: adds to `sums` (by cell place) the flow change of every blocking-material face (C2 (a)), faces in
+// input order: the face carries ComputeFlowChangeOfMaterialFace m3/s from its low end to its high end, so the low end
+// loses it and the high end gains it. Without `given_velocity` the face's velocity after the solve is recovered from
+// `pressure` (u_k - u = ComputeMaterialVelocityAfterPressure(0, dt A / m, p_low, p_high), an unsolved end at 0, so the
+// face carries g (p_low - p_high)); with it (m/s, by face) the face's velocity is that one and `pressure` is not read.
+// The build's flow_imbalance_before_pressure holds the part before pressure, A u - coverage_volume_rate.
+void ApplyMaterialFaceFlowChanges(
+    const EquationArrays& record,
+    const double* pressure,
+    const double* given_velocity,
+    GivenTerms given_terms,
+    double* sums
+) {
   for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+    const double flow_change = ComputeFlowChangeOfMaterialFace(record, face, pressure, given_velocity, given_terms);
     const std::uint32_t low = record.material_face_end_low[face];
     const std::uint32_t high = record.material_face_end_high[face];
-    const double pressure_low = low == kNoEquation ? 0.0 : pressure[record.cell_equations[low].cell_index.value];
-    const double pressure_high = high == kNoEquation ? 0.0 : pressure[record.cell_equations[high].cell_index.value];
-    const double velocity_change = ComputeMaterialVelocityAfterPressure(
-        0.0,
-        record.material_face_coefficients[face].velocity_per_pressure,
-        pressure_low,
-        pressure_high
-    );
-    const double flow_change = record.material_faces[face].blocked_area * velocity_change;
     if (low != kNoEquation) {
       const std::uint32_t cell_place = record.cell_equations[low].cell_index.value;
       sums[cell_place] = sums[cell_place] - flow_change;
@@ -245,11 +405,39 @@ void ApplyMaterialFaceFlowChanges(const EquationArrays& record, const double* pr
   }
 }
 
+// For this file only: takes from `sums` (by cell place) the flow of the given free-solid motion at every push, in the
+// order of the sorted pushes (ascending solid, then cell), so a cell with several pushes adds them by ascending solid:
+// push . (xi - xi_before) with GivenTerms::kIncluded (xi_before is `given.free_solid_motion_before_pressure`), push .
+// xi with kLeftOut (ComputeMotionFlowOfPush).
+// Sign, the one that gives step 15's free-solid term +dt push^T G push in SolvePressure's operator: SolvePressure
+// eliminates a solid as xi - xi_before = dt G P with P = the sum of push_e p_e, and its check subtracts push_e . dt G P
+// from the volume error of the push's cell (error = b - A p). A cell's error therefore holds -push_e . (xi -
+// xi_before), and with xi = xi_before + dt G P its dependence on the pressure is -dt push_e^T G push_e' p_e', which
+// is the operator's +dt push^T G push on the left side.
+void ApplyFreeSolidFlows(
+    const PressureEquations& equations,
+    const GivenMotion& given,
+    GivenTerms given_terms,
+    double* sums
+) {
+  const EquationArrays& record = *equations.arrays;
+  const double* motion_before_pressure =
+      given_terms == GivenTerms::kIncluded ? given.free_solid_motion_before_pressure : nullptr;
+  for (const FreeSolidPush& push : equations.free_solid_pushes) {
+    const std::uint32_t cell_place = record.cell_equations[push.equation_index].cell_index.value;
+    sums[cell_place] =
+        sums[cell_place] - ComputeMotionFlowOfPush(push, given.free_solid_motion, motion_before_pressure);
+  }
+}
+
 // For this file only: adds g of every blocking-material face to the own weight (by cell place) of each solved end, in
-// input order, not multiplied by any connection scale: the material's inertia is not a liquid face's.
-void ApplyMaterialFaceWeights(const EquationArrays& record, double* own_weight) {
+// input order, not multiplied by any connection scale: the material's inertia is not a liquid face's. With
+// `material_face_scale` (no unit, one per face) each face adds g x its scale instead, the joint solve's face_mass /
+// velocity_diagonal; null: g itself, bit for bit.
+void ApplyMaterialFaceWeights(const EquationArrays& record, const double* material_face_scale, double* own_weight) {
   for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
-    const double weight = record.material_face_coefficients[face].flow_per_pressure;
+    const double face_weight = record.material_face_coefficients[face].flow_per_pressure;
+    const double weight = material_face_scale == nullptr ? face_weight : face_weight * material_face_scale[face];
     const std::uint32_t low = record.material_face_end_low[face];
     const std::uint32_t high = record.material_face_end_high[face];
     if (low != kNoEquation) {
@@ -264,7 +452,9 @@ void ApplyMaterialFaceWeights(const EquationArrays& record, double* own_weight) 
 }
 
 // For this file only: the volume error of every equation cell (m3/s) in `volume_error` (0 at every other cell place),
-// as ComputeVolumeError defines it. The flow imbalance of a cell is kept in `volume_error` until the last step.
+// as ComputeVolumeError defines it. The flow imbalance of a cell is kept in `volume_error` until the last step. With a
+// `given` material velocity the faces' flow is that of the given velocity, with a given free-solid motion each push
+// takes its flow from its cell (the forms with CoupledVelocities); a null pointer of `given` keeps the elimination.
 // clang-tidy: the pressure and the velocity are two arrays of the call, named for what they hold.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 std::expected<void, PressureFailure> ApplyVolumeErrors(
@@ -272,11 +462,13 @@ std::expected<void, PressureFailure> ApplyVolumeErrors(
     const double* pressure,
     const double* velocity,
     GivenTerms given_terms,
+    const GivenMotion& given,
     double* volume_error
 ) {
   const EquationArrays& record = *equations.arrays;
   // Steps: 1 each cell's flow imbalance (kIncluded: ApplyFlowImbalances; kLeftOut: the flow of the velocity through the
-  // open areas of the connections only)  2 turn each cell's flow imbalance into its volume error.
+  // open areas of the connections only)  2 the flow of the blocking-material faces  3 the flow of the given free-solid
+  // motion at each push  4 turn each cell's flow imbalance into its volume error.
   if (given_terms == GivenTerms::kIncluded) {
     if (const std::expected<void, PressureFailure> imbalances = ApplyFlowImbalances(equations, velocity, volume_error);
         !imbalances.has_value()) {
@@ -293,7 +485,10 @@ std::expected<void, PressureFailure> ApplyVolumeErrors(
       ApplyFlowToEnds(record, connection, flow.value, volume_error);
     }
   }
-  ApplyMaterialFaceFlowChanges(record, pressure, volume_error);
+  ApplyMaterialFaceFlowChanges(record, pressure, given.material_velocity, given_terms, volume_error);
+  if (given.free_solid_motion != nullptr) {
+    ApplyFreeSolidFlows(equations, given, given_terms, volume_error);
+  }
   for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
     const CellEquation& equation = record.cell_equations[equation_index];
     const std::uint32_t cell_place = equation.cell_index.value;
@@ -345,10 +540,11 @@ std::expected<void, PressureFailure> ApplySealedGasVolumeErrors(
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
 // For this file only: the own weight of every equation cell (m3/(Pa s)) in `own_weight`, 0 at every other cell place,
-// as ComputeOwnWeight defines it.
+// as ComputeOwnWeight defines it. `material_face_scale` is null or one scale for each blocking-material face.
 std::expected<void, PressureFailure> ApplyOwnWeights(
     const PressureEquations& equations,
     const grid::FaceValues<double>* connection_scale,
+    const double* material_face_scale,
     double* own_weight
 ) {
   const EquationArrays& record = *equations.arrays;
@@ -368,7 +564,7 @@ std::expected<void, PressureFailure> ApplyOwnWeights(
     }
     ApplyTermToEnds(record, connection, term.value, own_weight);
   }
-  ApplyMaterialFaceWeights(record, own_weight);
+  ApplyMaterialFaceWeights(record, material_face_scale, own_weight);
   for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
     const CellEquation& equation = record.cell_equations[equation_index];
     const PieceValue sum = ComputeCheckedSum(own_weight[equation.cell_index.value]);
@@ -949,7 +1145,14 @@ std::expected<void, PressureFailure> ComputeVolumeError(
     return ComputeVolumeErrorOnGpuArrays(equations, pressure, velocity, given_terms, volume_error);
   }
 #endif
-  return ApplyVolumeErrors(equations, pressure.data(), velocity.data(), given_terms, volume_error.data());
+  return ApplyVolumeErrors(
+      equations,
+      pressure.data(),
+      velocity.data(),
+      given_terms,
+      kNothingGiven,
+      volume_error.data()
+  );
 }
 
 std::expected<void, PressureFailure> ComputeOwnWeight(
@@ -971,7 +1174,7 @@ std::expected<void, PressureFailure> ComputeOwnWeight(
     return ComputeOwnWeightOnGpuArrays(equations, connection_scale, own_weight);
   }
 #endif
-  return ApplyOwnWeights(equations, connection_scale, own_weight.data());
+  return ApplyOwnWeights(equations, connection_scale, nullptr, own_weight.data());
 }
 
 std::expected<void, PressureFailure>
@@ -1049,8 +1252,14 @@ std::expected<void, PressureFailure> ComputeVolumeError(
   }
 #endif
   // Steps: 1 the volume error of every cell  2 the volume error of every sealed gas blob
-  if (const std::expected<void, PressureFailure> cells =
-          ApplyVolumeErrors(equations, pressure.data(), velocity.data(), given_terms, volume_error.data());
+  if (const std::expected<void, PressureFailure> cells = ApplyVolumeErrors(
+          equations,
+          pressure.data(),
+          velocity.data(),
+          given_terms,
+          kNothingGiven,
+          volume_error.data()
+      );
       !cells.has_value()) {
     return cells;
   }
@@ -1063,9 +1272,187 @@ std::expected<void, PressureFailure> ComputeVolumeError(
   );
 }
 
+std::expected<void, PressureFailure> ComputeVolumeError(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    const Buffer<double>& sealed_gas_pressure,
+    const grid::FaceValues<double>& velocity,
+    CoupledVelocities coupled_velocities,
+    GivenTerms given_terms,
+    grid::CellValues<double>& volume_error,
+    Buffer<double>& sealed_gas_volume_error
+) {
+  if (const std::expected<void, PressureFailure> checked =
+          CheckEquationsAndArrays(equations, pressure, velocity, volume_error);
+      !checked.has_value()) {
+    return checked;
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckSealedGasBuffer(equations, sealed_gas_pressure);
+      !checked.has_value()) {
+    return checked;
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckSealedGasBuffer(equations, sealed_gas_volume_error);
+      !checked.has_value()) {
+    return checked;
+  }
+  const std::expected<GivenMotion, PressureFailure> given =
+      CheckCoupledVelocities(equations, coupled_velocities, given_terms);
+  if (!given.has_value()) {
+    return std::unexpected(given.error());
+  }
+  const bool is_blob_buffer_aliased =
+      equations.sealed_gas_blob_count > 0 && sealed_gas_volume_error.data() == sealed_gas_pressure.data();
+  if (volume_error.data() == pressure.data() || is_blob_buffer_aliased) {
+    return BuildFailure(PressureError::kBadInput);
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (ComputeIsOnGpu(equations)) {
+    // The motion of a free solid is read on the CPU only. Equations on the GPU hold no material face and no blob.
+    if (equations.arrays->free_solid_count > 0) {
+      return BuildFailure(PressureError::kRunOnCallFailed);
+    }
+    return ComputeVolumeErrorOnGpuArrays(equations, pressure, velocity, given_terms, volume_error);
+  }
+#endif
+  // Steps: 1 the volume error of every cell, with the given material velocities and free-solid motions  2 the volume
+  // error of every sealed gas blob
+  if (const std::expected<void, PressureFailure> cells =
+          ApplyVolumeErrors(equations, pressure.data(), velocity.data(), given_terms, *given, volume_error.data());
+      !cells.has_value()) {
+    return cells;
+  }
+  return ApplySealedGasVolumeErrors(
+      equations,
+      sealed_gas_pressure.data(),
+      velocity.data(),
+      given_terms,
+      sealed_gas_volume_error.data()
+  );
+}
+
+namespace {
+
+// For this file only: the sum, over the pushes of one free solid (`solid_pushes`, sorted by equation), of the entry
+// `entry` (0 to 5) of (force_per_pressure, torque_per_pressure) times the pressure of the push's cell (Pa, by cell
+// place): the per-group rule of design step 20, one partial for each run of pushes in one cell block, in ascending push
+// order, then math::TreeSumOf over the partials in ascending cell block. No array of partials is kept. The bits are
+// those of the push sums of SolvePressure.
+double ComputePushEntrySumOfSolid(
+    const EquationArrays& record,
+    std::span<const FreeSolidPush> solid_pushes,
+    const double* pressure,
+    int entry
+) {
+  constexpr auto kCellsPerBlock = static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  const auto block_of_push = [&record, solid_pushes](std::size_t push) {
+    return record.cell_equations[solid_pushes[push].equation_index].cell_index.value / kCellsPerBlock;
+  };
+  // Step 1: the number of runs of one cell block.
+  std::size_t partial_count = 0;
+  for (std::size_t push = 0; push < solid_pushes.size(); ++push) {
+    if (push == 0 || block_of_push(push) != block_of_push(push - 1)) {
+      ++partial_count;
+    }
+  }
+  // Step 2: the tree reads the partials in index order, so one cursor over the pushes serves every call.
+  std::size_t next_push = 0;
+  return math::TreeSumOf(partial_count, [&](std::size_t /*partial*/) {
+    double partial_sum = 0.0;
+    const std::uint32_t block_of_run = block_of_push(next_push);
+    while (next_push < solid_pushes.size() && block_of_push(next_push) == block_of_run) {
+      const FreeSolidPush& push = solid_pushes[next_push];
+      const double pressure_of_cell = pressure[record.cell_equations[push.equation_index].cell_index.value];
+      const double entry_per_pressure = ReadSixEntry(push.force_per_pressure, push.torque_per_pressure, entry);
+      partial_sum = partial_sum + (entry_per_pressure * pressure_of_cell);
+      ++next_push;
+    }
+    return partial_sum;
+  });
+}
+
+}  // namespace
+
+std::expected<void, PressureFailure> ComputeCoupledPush(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    Buffer<double>& blocking_material_push,
+    Buffer<double>& free_solid_push
+) {
+  if (const std::expected<void, PressureFailure> checked = CheckEquationsAndArrays(equations, pressure);
+      !checked.has_value()) {
+    return checked;
+  }
+  const EquationArrays& record = *equations.arrays;
+  const std::size_t motion_count = std::size_t{6} * record.free_solid_count;
+  if (const std::expected<void, PressureFailure> sized =
+          CheckCoupledBuffer(equations, blocking_material_push, record.material_face_count);
+      !sized.has_value()) {
+    return sized;
+  }
+  if (const std::expected<void, PressureFailure> sized = CheckCoupledBuffer(equations, free_solid_push, motion_count);
+      !sized.has_value()) {
+    return sized;
+  }
+  const std::span<const FreeSolidPush> pushes = equations.free_solid_pushes;
+  for (std::size_t push = 0; push < pushes.size(); ++push) {
+    if (pushes[push].solid_index >= record.free_solid_count || pushes[push].equation_index >= record.equation_count) {
+      return BuildFailure(PressureError::kBadInput, static_cast<double>(push));
+    }
+  }
+  const bool is_one_array =
+      record.material_face_count > 0 && motion_count > 0 && blocking_material_push.data() == free_solid_push.data();
+  if (is_one_array) {
+    return BuildFailure(PressureError::kBadInput);
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (ComputeIsOnGpu(equations) && motion_count > 0) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
+#endif
+  // Step 1: the push on each blocking-material face (blocking-material faces are built on the CPU only).
+  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+    const double push = ComputePushOfMaterialFace(record, face, pressure.data(), equations.step_duration);
+    if (!math::IsFinite(push)) {
+      return std::unexpected(
+          ToConnectionItemFailure(PressureError::kNotFinite, push, record.material_faces[face].face_piece_index.value)
+      );
+    }
+    blocking_material_push.data()[face] = push;
+  }
+  // Step 2: the push on each free solid, the six entries of dt x the sum of push_e p_e by the per-group rule.
+  std::size_t first_push = 0;
+  for (std::uint32_t solid = 0; solid < record.free_solid_count; ++solid) {
+    std::size_t end_push = first_push;
+    while (end_push < pushes.size() && pushes[end_push].solid_index == solid) {
+      ++end_push;
+    }
+    for (int entry = 0; entry < 6; ++entry) {
+      const double entry_sum =
+          ComputePushEntrySumOfSolid(record, pushes.subspan(first_push, end_push - first_push), pressure.data(), entry);
+      const double solid_push = equations.step_duration * entry_sum;
+      if (!math::IsFinite(solid_push)) {
+        return BuildFailure(PressureError::kNotFinite, solid_push);
+      }
+      free_solid_push.data()[(std::size_t{6} * solid) + static_cast<std::size_t>(entry)] = solid_push;
+    }
+    first_push = end_push;
+  }
+  return {};
+}
+
 std::expected<void, PressureFailure> ComputeOwnWeight(
     const PressureEquations& equations,
     const grid::FaceValues<double>* connection_scale,
+    grid::CellValues<double>& own_weight,
+    Buffer<double>& sealed_gas_own_weight
+) {
+  return ComputeOwnWeight(equations, connection_scale, nullptr, own_weight, sealed_gas_own_weight);
+}
+
+std::expected<void, PressureFailure> ComputeOwnWeight(
+    const PressureEquations& equations,
+    const grid::FaceValues<double>* connection_scale,
+    const Buffer<double>* material_face_scale,
     grid::CellValues<double>& own_weight,
     Buffer<double>& sealed_gas_own_weight
 ) {
@@ -1079,15 +1466,21 @@ std::expected<void, PressureFailure> ComputeOwnWeight(
       !sized.has_value()) {
     return sized;
   }
+  const std::expected<const double*, PressureFailure> face_scale_values =
+      CheckMaterialFaceScale(equations, material_face_scale);
+  if (!face_scale_values.has_value()) {
+    return std::unexpected(face_scale_values.error());
+  }
 #if defined(FLUIDITY_HAS_GPU)
   if (ComputeIsOnGpu(equations)) {
+    // Equations on the GPU hold no blocking-material face and no blob, so the scale of a face is not read.
     return ComputeOwnWeightOnGpuArrays(equations, connection_scale, own_weight);
   }
 #endif
   // Steps: 1 the own weight of every cell (it checks each scale at a connection, the blobs' ones included)  2 the own
   // weight of every sealed gas blob
   if (const std::expected<void, PressureFailure> cells =
-          ApplyOwnWeights(equations, connection_scale, own_weight.data());
+          ApplyOwnWeights(equations, connection_scale, *face_scale_values, own_weight.data());
       !cells.has_value()) {
     return cells;
   }
@@ -1210,6 +1603,7 @@ std::expected<CellRates, PressureFailure> ComputeRatesOfCellsOnCpu(
     const double* pressure,
     const double* velocity,
     const double* free_solid_outflow_rate,
+    const GivenMotion& given,
     const SolveSettings& settings,
     const ErrorScratch& scratch
 ) {
@@ -1217,7 +1611,7 @@ std::expected<CellRates, PressureFailure> ComputeRatesOfCellsOnCpu(
   // Step 1: the volume error of every cell, from `velocity` and `pressure` only, less the volume the free solids'
   // motion takes out of the cell (m3/s) when the caller gives it (null: the equations hold no free solid).
   if (const std::expected<void, PressureFailure> applied =
-          ApplyVolumeErrors(equations, pressure, velocity, GivenTerms::kIncluded, scratch.volume_error);
+          ApplyVolumeErrors(equations, pressure, velocity, GivenTerms::kIncluded, given, scratch.volume_error);
       !applied.has_value()) {
     return std::unexpected(applied.error());
   }
@@ -1613,8 +2007,8 @@ struct SealedGasRates {
 // For this file only: the row of every sealed gas blob after the solve (step 21, C2 (b)): the blob's pressure recovered
 // from `pressure` (ComputeSealedGasPressureOfBlob), or read from `given_sealed_gas_pressure` (Pa, by blob; null:
 // recover it), and the volume error of its row from `velocity` (ComputeSealedGasRowOfBlob), the worst rate (the lowest
-// blob among equal rates) and whether a blob is above its limit. CPU only, as the blobs are. clang-tidy: the pressure
-// and the velocity are two arrays of the call, named for what they hold.
+// blob among equal rates) and whether a blob is above its limit. CPU only, as the blobs are.
+// clang-tidy: the pressure and the velocity are two arrays of the call, named for what they hold.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 std::expected<SealedGasRates, PressureFailure> ComputeRatesOfSealedGasBlobs(
     const PressureEquations& equations,
@@ -1689,14 +2083,17 @@ std::expected<void, PressureFailure> CheckInputsOfFlowImbalance(
 }
 
 // For this file only: CheckFlowImbalance with the pressure of each sealed gas blob recovered from `pressure` (null
-// `given_sealed_gas_pressure`) or read from `given_sealed_gas_pressure` (Pa, by blob, one value for each blob).
-// clang-tidy: the pressure, the blob pressures and the velocity are three arrays of the call, named for what they hold.
-// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// `given_sealed_gas_pressure`) or read from `given_sealed_gas_pressure` (Pa, by blob, one value for each blob), and
+// with the material faces and the free solids eliminated (`given` holds null pointers) or given (the pointers of
+// `given`: the cells' equations then use the given velocities and the check adds no free-solid term recovered from
+// `pressure`). clang-tidy: the pressure, the blob pressures and the velocity are three arrays of the call, named for
+// what they hold. NOLINTBEGIN(bugprone-easily-swappable-parameters)
 std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfBlobPressures(
     const PressureEquations& equations,
     const grid::CellValues<double>& pressure,
     const double* given_sealed_gas_pressure,
     const grid::FaceValues<double>& velocity,
+    const GivenMotion& given,
     const SolveSettings& settings,
     PressureBuffers& buffers
 ) {
@@ -1715,7 +2112,7 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfBlobPres
   // worst cell and whether a cell is above its limit.
   // The free solids that the pressure pushes take a volume out of the cells they push, push . (dt G P) for each push
   // (the A27 sign): the term is computed here from `pressure`, and is not given by the caller, on either processor.
-  const bool has_free_solids = equations.arrays->free_solid_count > 0;
+  const bool has_free_solids = equations.arrays->free_solid_count > 0 && given.free_solid_motion == nullptr;
   double* free_solid_outflow_rate = nullptr;
   if (has_free_solids) {
     free_solid_outflow_rate = arrays.solve_vectors[kFreeSolidOutflowVector].data();
@@ -1740,12 +2137,20 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfBlobPres
                                                                                           pressure.data(),
                                                                                           velocity.data(),
                                                                                           free_solid_outflow_rate,
+                                                                                          given,
                                                                                           settings,
                                                                                           scratch
                                                                                       );
 #else
-  const std::expected<CellRates, PressureFailure> rates =
-      ComputeRatesOfCellsOnCpu(equations, pressure.data(), velocity.data(), free_solid_outflow_rate, settings, scratch);
+  const std::expected<CellRates, PressureFailure> rates = ComputeRatesOfCellsOnCpu(
+      equations,
+      pressure.data(),
+      velocity.data(),
+      free_solid_outflow_rate,
+      given,
+      settings,
+      scratch
+  );
 #endif
   if (!rates.has_value()) {
     return std::unexpected(rates.error());
@@ -1819,7 +2224,7 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
     const SolveSettings& settings,
     PressureBuffers& buffers
 ) {
-  return CheckFlowImbalanceOfBlobPressures(equations, pressure, nullptr, velocity, settings, buffers);
+  return CheckFlowImbalanceOfBlobPressures(equations, pressure, nullptr, velocity, kNothingGiven, settings, buffers);
 }
 
 std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
@@ -1844,6 +2249,45 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
       pressure,
       equations.sealed_gas_blob_count > 0 ? sealed_gas_pressure.data() : nullptr,
       velocity,
+      kNothingGiven,
+      settings,
+      buffers
+  );
+}
+
+std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    const Buffer<double>& sealed_gas_pressure,
+    const grid::FaceValues<double>& velocity,
+    CoupledVelocities coupled_velocities,
+    const SolveSettings& settings,
+    PressureBuffers& buffers
+) {
+  if (const std::expected<void, PressureFailure> checked =
+          CheckInputsOfFlowImbalance(equations, pressure, velocity, settings, buffers);
+      !checked.has_value()) {
+    return std::unexpected(checked.error());
+  }
+  if (const std::expected<void, PressureFailure> sized = CheckSealedGasBuffer(equations, sealed_gas_pressure);
+      !sized.has_value()) {
+    return std::unexpected(sized.error());
+  }
+  const std::expected<GivenMotion, PressureFailure> given =
+      CheckCoupledVelocities(equations, coupled_velocities, GivenTerms::kIncluded);
+  if (!given.has_value()) {
+    return std::unexpected(given.error());
+  }
+  // The free solids' motion is read on the CPU: equations on the GPU with free solids have no coupled check yet.
+  if (equations.arrays->free_solid_count > 0 && equations.arrays->run_on != RunOn::kCpu) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
+  return CheckFlowImbalanceOfBlobPressures(
+      equations,
+      pressure,
+      equations.sealed_gas_blob_count > 0 ? sealed_gas_pressure.data() : nullptr,
+      velocity,
+      *given,
       settings,
       buffers
   );

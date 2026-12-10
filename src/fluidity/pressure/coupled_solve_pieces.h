@@ -26,12 +26,18 @@
 // Words:
 //   given terms   see GivenTerms
 //   start pressure the first guess of a solve: the carried pressure in the cells that have an equation, 0 elsewhere
+//          The joint solve of velocity and pressure takes the material faces and the free solids as velocity unknowns,
+//          not eliminated: CoupledVelocities gives their velocities to the forms below (the third group), whose cell
+//          equations then hold the given flow of each face and solid and never a velocity recovered from the pressure.
 // Owns:    GivenTerms (declared in pressure/solve_pieces_steps.h), ComputePressurePush (with given terms),
 //          ComputeVolumeError, ComputeOwnWeight, ComputeStartPressure (each also with a blob buffer),
-//          ComputeBlockingMaterialVelocities, ComputeWasSolved, ApplyZeroMeanToSealedBlobs, ApplyPressureOffset
+//          ComputeBlockingMaterialVelocities, CoupledVelocities, ComputeVolumeError, ComputeCoupledPush,
+//          ComputeOwnWeight and CheckFlowImbalance (each with the given velocities), ComputeWasSolved,
+//          ApplyZeroMeanToSealedBlobs, ApplyPressureOffset
 // Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), GivenTerms (pressure/solve_pieces_steps.h),
 //          CellValues, FaceValues (grid/grid_values.h), PressureEquations (pressure/pressure_equations.h),
-//          PressureBuffers (pressure/pressure_buffers.h), PressureFailure (pressure/pressure_error.h)
+//          PressureBuffers (pressure/pressure_buffers.h), PressureFailure (pressure/pressure_error.h), SolveSettings,
+//          FlowImbalanceReport (pressure/pressure_solve.h)
 // Implementation uses: the steps of pressure/solve_pieces_steps.h, the arrays that PressureEquations::arrays points at
 // Used by: the joint solve of velocity and pressure (viscosity), the pressure solve and the tests
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure-solve>
@@ -50,6 +56,7 @@
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
 
 namespace fluidity::pressure {
@@ -181,8 +188,7 @@ std::expected<void, PressureFailure> ComputePressurePush(
 //   m3/s for both given terms.
 // Requires: as ComputeVolumeError above; the two blob buffers are not one array.
 // Fails: as ComputeVolumeError above, with kBadInput for a blob buffer shorter than the blob count, a blob pressure
-// that
-//        is not finite, or both blob buffers being one array; kNotFinite also for a blob's error (cell_index the
+//        that is not finite, or both blob buffers being one array; kNotFinite also for a blob's error (cell_index the
 //        blob's first cell). On failure both outputs hold unspecified values.
 std::expected<void, PressureFailure> ComputeVolumeError(
     const PressureEquations& equations,
@@ -243,6 +249,139 @@ std::expected<void, PressureFailure> ComputeBlockingMaterialVelocities(
     const PressureEquations& equations,
     const grid::CellValues<double>& pressure,
     std::span<double> velocity_after_pressure
+);
+
+// ---- The forms with given material and free-solid velocities ----
+//
+// For the joint solve only. A blocking-material face and a free solid are velocity unknowns of the joint solve, since
+// the liquid sticks to the material and to the solid and they carry viscous terms: their velocities are given to the
+// pieces and never recovered from `pressure`. The forms above that eliminate them (the material flow g (p_low - p_high)
+// of the blob forms, the rank-one term of SolvePressure's check) stay for SolvePressure's arithmetic and the joint
+// solve does not call them. F is the number of free solids (the length of EquationInputs::free_solids); a solid's
+// motion xi = (V, Omega) is 6 numbers, V in m/s then Omega in rad/s, world axes, entries [6 s, 6 s + 6) for solid_index
+// s.
+
+// The velocities that the forms below take as given.
+//
+// Fails (every form below): kBadInput, with nothing written, when a pointer is null while its count is above 0 (the
+//   faces for blocking_material_velocity, F for free_solid_motion); when a buffer holds fewer values than its count
+//   (one for each BlockingMaterialFace, or 6 F; a longer buffer keeps its other entries); when GivenTerms::kIncluded
+//   meets F > 0 and the equations' free_solid_motion_before_pressure does not hold 6 F numbers (it is empty); or for a
+//   value that is not finite (face_piece_index the face's piece for a material velocity). kRunOnCallFailed when a
+//   buffer that is read or written is on another processor than the equations; the equations on the GPU with free
+//   solids (free-solid motions are read on the CPU only). A null pointer with a count of 0 is accepted. Every buffer is
+//   on the equations' processor.
+struct CoupledVelocities {
+  const Buffer<double>* blocking_material_velocity = nullptr;  // m/s along +axis, one for each BlockingMaterialFace.
+  const Buffer<double>* free_solid_motion = nullptr;  // V (m/s) then Omega (rad/s), 6 for each free solid.
+};
+
+// As the form with a blob buffer above for the cells, with the given velocities (the blob equations as the blob form,
+// with the given blob pressures): each solved end e of blocking-material face k gets -s_e (A_k w_k -
+// coverage_volume_rate) (GivenTerms::kIncluded) or -s_e A_k w_k (kLeftOut) in the cell's volume error, w_k the given
+// velocity and s_e = +1 at the low end of the face's piece, -1 at the high end, whatever `pressure` is: no term g
+// (p_low - p_high) is added to a given w. Each cell gets, for each FreeSolidPush entry e of the equations (ascending
+// solid_index, after the material faces and before the blob terms), -push_e . (xi - xi_before) (kIncluded, xi_before
+// the equations' free_solid_ motion_before_pressure) or -push_e . xi (kLeftOut), with push_e = (force_per_pressure,
+// torque_per_pressure).
+//
+// Sign of the free-solid term: it is the one that gives step 15's term +dt push^T G push in SolvePressure's operator.
+//   SolvePressure eliminates a free solid as xi - xi_before = dt G P, P = the sum of push_e p_e, G = M^-1 (unguided),
+//   and the cell of push e then has the volume error b - A p with -push_e . dt G P in it, so A holds +dt push_e^T G
+//   push_e'. A given xi = xi_before + dt G P puts the same number in the cell.
+// Units: velocities m/s and rad/s, pressures Pa, volume errors m3/s, push_e in N/Pa and N m/Pa.
+// Example: the two-cell material fixture (A 0.01 m2, velocity before pressure 0): a given w of 0.3 m/s gives the low
+//   cell -0.003 m3/s and the high cell +0.003 m3/s more than w = 0 does, at every pressure.
+// Requires: as the form with a blob buffer above; `coupled_velocities` as CoupledVelocities says; the free solid pushes
+//   and free_solid_motion_before_pressure that the equations view are alive and unchanged.
+// Fails: as the form with a blob buffer above and as CoupledVelocities says.
+std::expected<void, PressureFailure> ComputeVolumeError(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    const Buffer<double>& sealed_gas_pressure,
+    const grid::FaceValues<double>& velocity,
+    CoupledVelocities coupled_velocities,
+    GivenTerms given_terms,
+    grid::CellValues<double>& volume_error,
+    Buffer<double>& sealed_gas_volume_error
+);
+
+// Writes the push that `pressure` gives each blocking-material face and each free solid, for the momentum equations
+// of the joint solve. Pressure only: no reference pressure, no jump and no given velocity enters.
+//   blocking_material_push[k]  dt A_k (p_low - p_high) (N s along +axis, an unsolved end at pressure 0), faces in
+//                              input order
+//   free_solid_push[6 s + i]   dt x the sum over the pushes of solid s of entry i of (force_per_pressure,
+//                              torque_per_pressure) x the pressure of the push's cell, i = 0, 1, 2 the force x, y, z
+//                              (N s) and i = 3, 4, 5 the torque x, y, z (N m s)
+// The sums of a solid are by the per-group rule of design step 20: one partial for each run of its pushes in one cell
+// block, in ascending push order, then math::TreeSumOf over the partials in ascending block, so they are the bits of
+// SolvePressure's push sums and do not depend on a thread order.
+// Units: pressure in Pa, dt in s.
+// Example: step 0.01 s, A 0.01 m2, 1 Pa in the low cell and 0 in the high cell: 1e-4 N s; with 3000 Pa under a lid
+//   (the other end a solid): 0.3 N s.
+// Requires: `pressure` is on the equations' processor, bound to the equations' grid version and block count, and holds
+//   a finite value at the cell of each solved end of a face and of each push; each buffer is on the equations'
+//   processor and holds at least one value for each blocking-material face (blocking_material_push) or 6 F values
+//   (free_solid_push); the two buffers are not one array; the free solid pushes that the equations view are alive and
+//   unchanged.
+// Fails: kWrongStageOrder   `equations` is not the build its buffers hold
+//        kWrongGridVersion  `pressure` is bound to another grid version or block count
+//        kRunOnCallFailed   the equations and `pressure` are not on one processor that can run; a buffer that is used
+//                           is on another processor; the equations are on the GPU and hold free solids
+//        kBadInput          a buffer shorter than its count, or the two buffers are one array (nothing is written); a
+//                           push that names a solid or an equation out of range (magnitude the push index)
+//        kNotFinite         a push that is not finite (face_piece_index the face's piece for a face)
+//        On failure the buffers hold unspecified values, except for kBadInput.
+std::expected<void, PressureFailure> ComputeCoupledPush(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    Buffer<double>& blocking_material_push,
+    Buffer<double>& free_solid_push
+);
+
+// As the form of ComputeOwnWeight with a blob buffer above, except that each solved end of blocking-material face k
+// adds g_k x material_face_scale[k] (null: 1, so g_k itself, bit for bit) in place of g_k; the joint solve passes
+// face_mass_k / velocity_diagonal_k. A scale is not multiplied by any connection_scale. Free solids are left out of the
+// diagonal: the free-solid term of the operator is not a diagonal term here, and the cells' own weight is the same with
+// or without free solids.
+//
+// Units: material_face_scale has no unit, one value for each BlockingMaterialFace, in input order.
+// Example: the two-cell material fixture, g = 2e-6 m3/(Pa s): a scale of 0.5 gives each end 1e-6, a null scale 2e-6,
+//   and a connection_scale of 0.5 changes neither.
+// Requires: as the form with a blob buffer above; a non-null `material_face_scale` is on the equations' processor and
+//   holds one finite value, not negative, for each blocking-material face.
+// Fails: as the form with a blob buffer above, with kBadInput for a material_face_scale shorter than the number of
+//        faces, or a scale that is not finite or is negative (face_piece_index the face's piece); kRunOnCallFailed for
+//        a scale on another processor than the equations.
+std::expected<void, PressureFailure> ComputeOwnWeight(
+    const PressureEquations& equations,
+    const grid::FaceValues<double>* connection_scale,
+    const Buffer<double>* material_face_scale,
+    grid::CellValues<double>& own_weight,
+    Buffer<double>& sealed_gas_own_weight
+);
+
+// The stop rule of CheckFlowImbalance with given blob pressures (pressure/flow_imbalance.h) with the material
+// velocities and the free-solid motions given too: the cells' equations are those of ComputeVolumeError above with
+// GivenTerms::kIncluded (the material faces' flow A_k w_k - coverage_volume_rate and the free solids' flow push_e .
+// (xi - xi_before) from `coupled_velocities`, never recovered from `pressure`), the blob equations those of the
+// given-blob form, and the report fields and the limits are the same. The norm rule, when it applies, uses the build's
+// right side, as the given-blob form does.
+//
+// Example: one liquid cell of 0.1 m under a lid of A 0.01 m2, m 0.5 kg, dt 0.01 s (the one-cell material fixture), 3000
+//   Pa, liquid at 2/3 m/s: the lid's recovered velocity is 0.6 m/s, so a given w = 0.6 gives the worst cell error of
+//   SolvePressure's form, and a given w = 2/3 gives 0.01 (2/3 - 0.6) = 6.6667e-4 m3/s less. At 10000/3 Pa the recovered
+//   velocity is 2/3 m/s and both forms agree; w = 2/3 + 1e-3 is kNotConverged.
+// Requires: as the given-blob form of CheckFlowImbalance; `coupled_velocities` as CoupledVelocities says.
+// Fails: as the given-blob form, and as CoupledVelocities says.
+std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    const Buffer<double>& sealed_gas_pressure,
+    const grid::FaceValues<double>& velocity,
+    CoupledVelocities coupled_velocities,
+    const SolveSettings& settings,
+    PressureBuffers& buffers
 );
 
 // Writes what transfer reads after the solve. was_solved: 1 at each face place that holds a CellConnection (a face

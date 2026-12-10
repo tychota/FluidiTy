@@ -377,6 +377,12 @@ fluidity_add_test(
   LINKS fluidity_pressure_test_support
 )
 fluidity_add_test(
+  pressure_coupled_solve_pieces_coupled_velocities_test
+  SOURCES coupled_solve_pieces.coupled_velocities.test.cc
+  LABEL cpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
   pressure_coupled_solve_pieces_no_gpu_test
   SOURCES coupled_solve_pieces.no_gpu.test.cc
   LABEL no_gpu

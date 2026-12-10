@@ -7,7 +7,8 @@
 // ComputeIsAboveVolumeErrorLimit, the three failure keys, the gathers over the cells of a thread for each equation
 // (ComputeFlowOfEquation and its callers), the stop rule's terms, the blob means, the sealed gas blob's pressure, row,
 // volume error, own weight and right side term, the push of a connection to a blob, the velocity of a blocking-material
-// face and every per-thread step (the functions named ...At) in GPU code. A shared header that includes a CPU-only
+// face, its flow change (eliminated or given), its push, the flow of a free solid's given motion at a push and every
+// per-thread step (the functions named ...At) in GPU code. A shared header that includes a CPU-only
 // header fails to compile in the CUDA container. That compile is the proof; the test only takes the function's address,
 // which needs no GPU.
 
@@ -127,7 +128,12 @@ __global__ void ApplyEveryEquationStep(
       ComputeSealedGasRowOfBlob(*arrays, item, step_duration, cell_values[item], velocity);
   cell_values[item] += ComputeSealedGasRightSideOfCell(*arrays, item)
       + ComputeSealedGasPressureOfBlob(*arrays, item, pressure) + gas_row.volume_error + gas_row.rate
-      + ComputeMaterialVelocityOfFace(*arrays, item, pressure);
+      + ComputeMaterialVelocityOfFace(*arrays, item, pressure)
+      + ComputeFlowChangeOfMaterialFace(*arrays, item, pressure, nullptr, GivenTerms::kLeftOut)
+      + ComputeFlowChangeOfMaterialFace(*arrays, item, pressure, velocity, GivenTerms::kIncluded)
+      + ComputePushOfMaterialFace(*arrays, item, pressure, step_duration)
+      + ComputeMotionFlowOfPush({.solid_index = item}, velocity, nullptr)
+      + ComputeMotionFlowOfPush({.solid_index = item}, velocity, pressure);
   cell_values[item] +=
       ComputeSealedGasVolumeErrorOfBlob(*arrays, item, step_duration, cell_values[item], velocity, GivenTerms::kLeftOut)
           .value

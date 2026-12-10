@@ -1930,6 +1930,7 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
       .blocking_material_face_count = material_face_count,
       .sealed_gas_blob_count = sealed_gas_blob_count,
       .free_solid_pushes = inputs.free_solid_pushes,
+      .free_solid_motion_before_pressure = inputs.free_solid_motion_before_pressure,
   };
 }
 
