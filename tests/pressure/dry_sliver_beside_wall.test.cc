@@ -1,14 +1,15 @@
-// The dry fluid sliver beside a wall, measured on a bath of particles at rest: the cell that holds a sliver of fluid
-// beside a vertical wall off the grid planes reads air, and the liquid cell next to it does not feel hydrostatic
-// pressure at depth (docs/known-open-physics.md, "The dry fluid sliver beside a wall").
+// The fluid sliver beside a wall, measured on a bath of particles at rest: a vertical wall off the grid planes leaves a
+// cell beside it with its centre in the solid and a sliver of fluid. The particle field reads no particle in the
+// sliver, and the pressure beside the wall at depth is measured against hydrostatic (docs/known-open-physics.md, "The
+// fluid sliver beside a wall").
 //
 // The scene is an open-top box of 4 x 4 x 12 cells of 1/16 m (a power of two, so every position is exact in a double)
 // holding a bath of 8 layers of cells of eight particles each, at rest but for gravity, and a vertical wall that fills
 // the cells with x index 3 from a plane inside them: the solid is the half space x >= (3 + f) widths, f = 0.25 or 0.4.
 // The wall cell N, x index 3, has its centre in the solid; its sliver of fluid, f widths wide, holds a particle only
 // where a particle of the lattice of eight per cell stands strictly in the fluid: at f = 0.25 the particles of the
-// lattice that stand 0.25 widths from the face lie on the wall and are left out, so the sliver holds none and N reads
-// air; at f = 0.4 they are inside the fluid and N holds liquid particles.
+// lattice that stand 0.25 widths from the face lie on the wall and are left out, so the sliver holds none; at f = 0.4
+// they are inside the fluid and N holds liquid particles.
 // A liquid cell L is a cell with x index 2, beside N, in one of the 4 lowest layers (at least 4 cells deep). The
 // reference is the hydrostatic pressure rho g (surface - z) at the height of L, with the height of the surface read
 // from the top layer of the same bath with no wall, so the check does not depend on where the particle field puts its
@@ -22,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -49,6 +51,7 @@
 #include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/testing/distance_to_surface_scenes.h"
 #include "fluidity/pressure/testing/drop_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
@@ -156,8 +159,7 @@ BufferSizes BuildSizesForBlocks(std::uint32_t block_count) {
 }
 
 // The distance fields of the bath's particles, with the wall's solid, read back to the CPU: ComputeDistanceToSurface
-// for the all-liquids field with surface tension (the walls are read only by a call with curvature cells). Empty when a
-// builder or the call failed.
+// for the all-liquids field with surface tension. Empty when a builder or the call failed.
 std::expected<DistanceFieldsOnCpu, PressureFailure> BuildBathDistances(const WallContext& wall) {
   auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = kCellsAlongX, .y = kCellsAlongY, .z = kCellsAlongZ});
   if (!test_grid.has_value()) {
@@ -204,14 +206,10 @@ std::expected<DistanceFieldsOnCpu, PressureFailure> BuildBathDistances(const Wal
   return ReadDistanceFields(*distances, *held->buffers);
 }
 
-// The scene of the bath with the wall at `wall_in_cell` widths into the wall cell: the liquid geometry from the
-// measured particle field, and -g dt on every z face place (the liquid has fallen for one step). Null when a stage
-// failed.
-std::unique_ptr<EquationScene> BuildBathScene(const WallContext& wall) {
-  const std::expected<DistanceFieldsOnCpu, PressureFailure> measured = BuildBathDistances(wall);
-  if (!measured.has_value()) {
-    return nullptr;
-  }
+// The scene of the bath with the wall `wall`: the liquid geometry from the particle field `measured`, and -g dt on
+// every z face place (the liquid has fallen for one step). Null when a stage failed.
+std::unique_ptr<EquationScene>
+BuildBathSceneFromDistances(const WallContext& wall, const DistanceFieldsOnCpu& measured) {
   const SceneSpec spec = {
       .distance_to_surface = ComputeDistanceBelowTop,
       .surface_context = nullptr,
@@ -221,7 +219,7 @@ std::unique_ptr<EquationScene> BuildBathScene(const WallContext& wall) {
       .solid_context = &wall,
       .step_duration = kStepDuration,
       .size_level_count = 1,
-      .measured_distances = &*measured,
+      .measured_distances = &measured,
   };
   std::unique_ptr<EquationScene> scene = BuildLiquidScene(
       BuildBoxGrid(RunOn::kCpu, {}, kCellWidth, {.x = kCellsAlongX, .y = kCellsAlongY, .z = kCellsAlongZ}),
@@ -239,6 +237,16 @@ std::unique_ptr<EquationScene> BuildBathScene(const WallContext& wall) {
     }
   }
   return scene;
+}
+
+// The scene of the bath with the wall `wall`, the particle field measured by BuildBathDistances. Null when a stage
+// failed.
+std::unique_ptr<EquationScene> BuildBathScene(const WallContext& wall) {
+  const std::expected<DistanceFieldsOnCpu, PressureFailure> measured = BuildBathDistances(wall);
+  if (!measured.has_value()) {
+    return nullptr;
+  }
+  return BuildBathSceneFromDistances(wall, *measured);
 }
 
 // What the bath with one wall gave, against the same bath with no wall.
@@ -277,17 +285,13 @@ struct SolvedBath {
   SolvedFields fields;
 };
 
-// Builds the bath with the wall at `wall_in_cell` widths into the wall cell and solves it. `run` is null when a stage
-// failed, and the solve's own failure is then in `fields`.
-SolvedBath BuildSolvedBath(double wall_in_cell) {
+// Solves the scene that `build_scene` builds. `run` is null when a stage failed, and the solve's own failure is then in
+// `fields`.
+SolvedBath SolveBath(const std::function<std::unique_ptr<EquationScene>()>& build_scene) {
   SolvedBath bath;
-  const WallContext wall = BuildWallContext(wall_in_cell);
   const SceneRunSpec spec = {
       .name = "DryFluidSliverBesideWall",
-      .build_scene =
-          [&wall] {
-            return BuildBathScene(wall);
-          },
+      .build_scene = build_scene,
       .build_grid = {},
       .gas_pressure = std::nullopt,
   };
@@ -296,6 +300,14 @@ SolvedBath BuildSolvedBath(double wall_in_cell) {
     bath.fields = SolveSceneRunOnCpu(*bath.run);
   }
   return bath;
+}
+
+// Builds the bath with the wall at `wall_in_cell` widths into the wall cell and solves it.
+SolvedBath BuildSolvedBath(double wall_in_cell) {
+  const WallContext wall = BuildWallContext(wall_in_cell);
+  return SolveBath([&wall] {
+    return BuildBathScene(wall);
+  });
 }
 
 // The pressure of the cell with indices `cell` over the hydrostatic pressure rho g (surface - z) at the height of its
@@ -364,8 +376,101 @@ void WriteMeasureToStream(double wall_in_cell, const BathMeasure& measure) {
             << 100.0 * measure.worst_relative_error_of_bath_without_wall << " % off at the worst\n";
 }
 
-// The measurement: both places, printed. The bath with no wall is hydrostatic within 1 % (the reference is sound); what
-// the cells beside the wall do is the known-open test below.
+// The distance to the surface of the bath's particles at `point`, m, capped at 2 widths: the plain value, before any
+// hole is closed.
+double ComputePlainDistance(const std::vector<particles::TestParticle>& listed, Vec3 point) {
+  double distance = 2.0 * kCellWidth;
+  for (const particles::TestParticle& particle : listed) {
+    const Vec3 offset = point - particle.position;
+    const double length = std::sqrt((offset.x * offset.x) + (offset.y * offset.y) + (offset.z * offset.z));
+    distance = std::min(distance, length - (0.5 * kCellWidth));
+  }
+  return distance;
+}
+
+// A cell wholly in a solid whose centre reads liquid, which the closing rule gives it beside the liquid, changes no
+// solved quantity. The wall is on a grid plane (x >= 3 widths), so the cells of x index 3 lie wholly in the solid: open
+// volume 0, no equation. Their centres are 0.329 widths from the nearest particle, a hole point whose one liquid
+// neighbour is the cell beside it, so the rule gives them that neighbour's value, below 0. The scene is built twice
+// from one particle field, once as the call gave it and once with those centres back at the plain distance (air), and
+// the geometry and the solve are compared: every field of every cell but the centre distance itself, every field of
+// every face piece, and the words of the solve, to the bit. None of those cells holds a curvature record.
+TEST(DrySliverBesideWall, CellsWhollyInTheSolidThatReadLiquid_ChangeNoSolvedQuantity) {
+  const WallContext wall = BuildWallContext(0.0);
+  const std::expected<DistanceFieldsOnCpu, PressureFailure> measured = BuildBathDistances(wall);
+  ASSERT_TRUE(measured.has_value());
+  const SolvedBath as_called = SolveBath([&wall, &measured] {
+    return BuildBathSceneFromDistances(wall, *measured);
+  });
+  ASSERT_NE(as_called.run, nullptr);
+  ASSERT_TRUE(as_called.fields.result.has_value());
+  const grid::GridTables tables = as_called.run->scene->test_grid.grid.tables(RunOn::kCpu);
+  const std::vector<particles::TestParticle> listed = BuildBathParticles(tables, wall.wall_x);
+
+  DistanceFieldsOnCpu centres_as_air = *measured;
+  std::vector<std::uint32_t> changed_places;
+  for (std::int32_t y = 0; y < kCellsAlongY; ++y) {
+    for (std::int32_t z = 0; z < kCellsAlongZ; ++z) {
+      const std::uint32_t place = FindCellPlaceOf(tables, {.x = kWallCellIndex, .y = y, .z = z});
+      const double plain = ComputePlainDistance(listed, grid::ComputeCellCenter(tables, {.value = place}));
+      if (measured->at_centers[place] < 0.0 && plain >= 0.0) {
+        centres_as_air.at_centers[place] = plain;
+        changed_places.push_back(place);
+      }
+    }
+  }
+  std::cout << "wall on a grid plane: " << changed_places.size()
+            << " cells wholly in the solid read liquid after the closing rule\n";
+  EXPECT_GT(changed_places.size(), 0U);
+  const SolvedBath as_air = SolveBath([&wall, &centres_as_air] {
+    return BuildBathSceneFromDistances(wall, centres_as_air);
+  });
+  ASSERT_NE(as_air.run, nullptr);
+  ASSERT_TRUE(as_air.fields.result.has_value());
+
+  const grid::CellValues<CellGeometry>& liquid_cells = *as_called.run->scene->geometry.cells;
+  const grid::CellValues<CellGeometry>& air_cells = *as_air.run->scene->geometry.cells;
+  for (const std::uint32_t place : changed_places) {
+    EXPECT_LT(liquid_cells.data()[place].distance_to_surface, 0.0) << place;
+    EXPECT_GE(air_cells.data()[place].distance_to_surface, 0.0) << place;
+    EXPECT_EQ(liquid_cells.data()[place].open_volume, 0.0) << place;
+    EXPECT_EQ(liquid_cells.data()[place].content, CellContent::kSolid) << place;
+    for (const DistancesAtCurvaturePoints& record : measured->around_surface_cells) {
+      EXPECT_NE(record.cell_index.value, place);
+    }
+  }
+  const std::uint32_t cell_place_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  for (std::uint32_t place = 0; place < cell_place_count; ++place) {
+    if (!grid::ComputeIsActiveCellPlace(tables, {.value = place})) {
+      continue;
+    }
+    const CellGeometry& with_liquid = liquid_cells.data()[place];
+    const CellGeometry& with_air = air_cells.data()[place];
+    EXPECT_EQ(with_liquid.filled_volume, with_air.filled_volume) << place;
+    EXPECT_EQ(with_liquid.air_volume, with_air.air_volume) << place;
+    EXPECT_EQ(with_liquid.open_volume, with_air.open_volume) << place;
+    EXPECT_EQ(with_liquid.surface_curvature, with_air.surface_curvature) << place;
+    EXPECT_EQ(with_liquid.content, with_air.content) << place;
+    EXPECT_EQ(with_liquid.has_surface_curvature, with_air.has_surface_curvature) << place;
+    EXPECT_EQ(with_liquid.smoothed_centre_shift, with_air.smoothed_centre_shift) << place;
+  }
+  const std::size_t face_place_count = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
+  const grid::FaceValues<FacePieceGeometry>& liquid_faces = *as_called.run->scene->geometry.face_pieces;
+  const grid::FaceValues<FacePieceGeometry>& air_faces = *as_air.run->scene->geometry.face_pieces;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    const FacePieceGeometry& with_liquid = liquid_faces.data()[place];
+    const FacePieceGeometry& with_air = air_faces.data()[place];
+    EXPECT_EQ(with_liquid.open_area, with_air.open_area) << place;
+    EXPECT_EQ(with_liquid.air_open_area, with_air.air_open_area) << place;
+    EXPECT_EQ(with_liquid.solid_volume_rate, with_air.solid_volume_rate) << place;
+    EXPECT_EQ(with_liquid.pressure_distance, with_air.pressure_distance) << place;
+    EXPECT_EQ(with_liquid.liquid_share, with_air.liquid_share) << place;
+    EXPECT_EQ(with_liquid.ends, with_air.ends) << place;
+  }
+  EXPECT_EQ(ToSolveWords(as_called.fields), ToSolveWords(as_air.fields));
+}
+
+// The measurement: both places, printed. The bath with no wall is hydrostatic within 1 % (the reference is sound).
 TEST(DrySliverBesideWall, MeasuredAtTwoPlaces_PrintsPressureAndAirCells) {
   for (const double wall_in_cell : {0.25, 0.4}) {
     const BathMeasure measure = BuildBathMeasure(wall_in_cell);
@@ -375,13 +480,36 @@ TEST(DrySliverBesideWall, MeasuredAtTwoPlaces_PrintsPressureAndAirCells) {
   }
 }
 
-// The physical result, which does not hold yet: below the surface no wall cell reads air, and each deep cell beside the
-// wall is within 1 % of hydrostatic. docs/known-open-physics.md lists it, and the CMake entry expects the failure.
-TEST(DrySliverBesideWall, DISABLED_DeepCellsBesideTheWall_AreHydrostatic_KnownOpen) {
+// The closing rule reads the sliver cell as liquid: below the surface no wall cell reads air, at either place. At
+// f = 0.25 all 28 read air before the closing rule skipped a neighbour inside a solid for a point inside a solid.
+TEST(DrySliverBesideWall, WallCellsBelowTheSurface_ReadNoAir) {
   for (const double wall_in_cell : {0.25, 0.4}) {
     const BathMeasure measure = BuildBathMeasure(wall_in_cell);
     ASSERT_TRUE(measure.is_solved) << wall_in_cell;
     EXPECT_EQ(measure.wall_cell_air_count, 0U) << wall_in_cell;
+  }
+}
+
+// The regression guard of the pressure beside the wall at depth: each deep cell beside the wall and in the far column
+// is within 1.5 % of hydrostatic at both places (measured 1.17 % and 1.12 % at f = 0.25, 1.04 % and 0.98 % at
+// f = 0.4). Before the sliver cell read liquid the bath was 99 % off beside the wall at f = 0.25.
+TEST(DrySliverBesideWall, DeepCellsBesideTheWall_AreWithinOneAndAHalfPercentOfHydrostatic) {
+  constexpr double kGuardTolerance = 0.015;
+  for (const double wall_in_cell : {0.25, 0.4}) {
+    const BathMeasure measure = BuildBathMeasure(wall_in_cell);
+    ASSERT_TRUE(measure.is_solved) << wall_in_cell;
+    EXPECT_LT(measure.worst_relative_error_beside_wall, kGuardTolerance) << wall_in_cell;
+    EXPECT_LT(measure.worst_relative_error_far_column, kGuardTolerance) << wall_in_cell;
+  }
+}
+
+// The physical result, which does not hold yet: each deep cell beside the wall is within 1 % of hydrostatic. The whole
+// bath is 1.0 to 1.2 % low, the far column as much as the cells beside the wall, whatever the sliver reads
+// (docs/known-open-physics.md lists it), and the CMake entry expects the failure.
+TEST(DrySliverBesideWall, DISABLED_DeepCellsBesideTheWall_AreWithinOnePercentOfHydrostatic_KnownOpen) {
+  for (const double wall_in_cell : {0.25, 0.4}) {
+    const BathMeasure measure = BuildBathMeasure(wall_in_cell);
+    ASSERT_TRUE(measure.is_solved) << wall_in_cell;
     EXPECT_LT(measure.worst_relative_error_beside_wall, kRelativeTolerance) << wall_in_cell;
   }
 }

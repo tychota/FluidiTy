@@ -256,8 +256,27 @@ std::vector<DistanceCase> BuildDistanceCases() {
   );
   closed_box.has_closed_box = true;
   cases.push_back(std::move(closed_box));
+  // The same particles in the same walls with no surface tension: the solid is still read, so the holes beside the
+  // walls and the floor are closed although no curvature cell is made.
+  DistanceCase jittered_box_without_tension = BuildSmallCase(
+      "BoxAllLiquidsInClosedBoxJitteredWithoutTension",
+      DistanceGridKind::kBox,
+      0.6,
+      {1, 1},
+      kAllLiquidMaterials,
+      0.0
+  );
+  jittered_box_without_tension.box_cell_counts = {.x = 16, .y = 16, .z = 16};
+  jittered_box_without_tension.particle_jitter = {
+      .amplitude_in_cell_widths = kParticleJitterInCellWidths,
+      .seed = kParticleJitterSeed,
+  };
+  jittered_box_without_tension.has_closed_box = true;
+  cases.push_back(std::move(jittered_box_without_tension));
   // Particles moved by up to 0.2 widths per axis: some points inside the liquid read air from the plain distance and
-  // are closed by ComputeClosedDistanceAtPoint. The box is large enough that the seed gives several such points.
+  // are closed by ComputeClosedDistanceAtPoint. The box is large enough that the seed gives several such points. It
+  // stands in the walls of an open-top box, so a point whose value a wall neighbour changes is compared across
+  // processors and thread orders.
   DistanceCase jittered_box = BuildSmallCase(
       "BoxAllLiquidsWithTensionJittered",
       DistanceGridKind::kBox,
@@ -268,6 +287,7 @@ std::vector<DistanceCase> BuildDistanceCases() {
   );
   jittered_box.box_cell_counts = {.x = 16, .y = 16, .z = 16};
   jittered_box.particle_jitter = {.amplitude_in_cell_widths = kParticleJitterInCellWidths, .seed = kParticleJitterSeed};
+  jittered_box.has_closed_box = true;
   cases.push_back(std::move(jittered_box));
   return cases;
 }

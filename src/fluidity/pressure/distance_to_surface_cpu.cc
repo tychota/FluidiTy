@@ -130,15 +130,16 @@ CheckBuffersHoldTheGrid(const grid::StaggeredGrid& staggered_grid, const Pressur
   return {};
 }
 
-// For this file only: step 4b. With a surface tension, checks that the solid distance is given, bound to the grid's
-// version and block count, and on the processor of the grid. Without one the solids are not read.
+// For this file only: step 4b. When a solid distance is given, checks that it is bound to the grid's version and block
+// count and on the processor of the grid. With a surface tension it must be given; without one it is optional, and
+// when it is given the particle field closes its holes beside the solids all the same.
 std::expected<void, PressureFailure> CheckSolids(const SurfaceDistanceInputs& inputs) {
-  if (!(inputs.surface_tension_max > 0)) {
-    return {};
-  }
   const grid::CornerValues<double>* solid_distances = inputs.solids.distance_to_solid;
   if (solid_distances == nullptr) {
-    return BuildFailure(PressureError::kBadInput, inputs.surface_tension_max);
+    if (inputs.surface_tension_max > 0) {
+      return BuildFailure(PressureError::kBadInput, inputs.surface_tension_max);
+    }
+    return {};
   }
   const std::uint32_t block_count = inputs.grid->counts().cell_blocks;
   const bool is_bound_to_grid = solid_distances->grid_version().value == inputs.grid->version().value
@@ -821,7 +822,7 @@ ComputeDistanceToSurface(const SurfaceDistanceInputs& inputs, PressureBuffers& b
       .centre_distance = outputs.centre_distance,
       .cell_liquid_moments = curvature_rule == CurvatureRule::kNone ? nullptr : outputs.cell_liquid_moments,
       .corner_distance_to_solid =
-          curvature_rule == CurvatureRule::kNone ? nullptr : inputs.solids.distance_to_solid->data(),
+          inputs.solids.distance_to_solid == nullptr ? nullptr : inputs.solids.distance_to_solid->data(),
   };
 
   // Steps 6 to 9.

@@ -60,17 +60,19 @@ fluidity_add_test(
   fluidity_pressure_test_support
 )
 
-# Known-open physics (docs/known-open-physics.md): the disabled test runs as an entry of its own and must fail.
+# Known-open physics (docs/known-open-physics.md): the disabled test runs as an entry of its own and must fail. The
+# passing tests of the same program (the scene builds and solves, no wall cell reads air) guard the scene build, since a
+# scene that failed to build would also make this entry fail.
 if(BUILD_TESTING)
   add_test(
-    NAME DrySliverBesideWall.DeepCellsBesideTheWall_AreHydrostatic_KnownOpen
+    NAME DrySliverBesideWall.DeepCellsBesideTheWall_AreWithinOnePercentOfHydrostatic_KnownOpen
     COMMAND
       dry_sliver_beside_wall_functional_test
-      --gtest_filter=DrySliverBesideWall.DISABLED_DeepCellsBesideTheWall_AreHydrostatic_KnownOpen
+      --gtest_filter=DrySliverBesideWall.DISABLED_DeepCellsBesideTheWall_AreWithinOnePercentOfHydrostatic_KnownOpen
       --gtest_also_run_disabled_tests
   )
   set_tests_properties(
-    DrySliverBesideWall.DeepCellsBesideTheWall_AreHydrostatic_KnownOpen
+    DrySliverBesideWall.DeepCellsBesideTheWall_AreWithinOnePercentOfHydrostatic_KnownOpen
     PROPERTIES
       WILL_FAIL TRUE
       LABELS "cpu;pressure;functional;known_open"

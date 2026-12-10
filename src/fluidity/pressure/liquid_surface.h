@@ -137,11 +137,14 @@ struct SurfaceDistanceInputs {
   double particle_radius_in_cell_widths = 0.5;
   // N/m, the largest surface tension over the ingredients, finite and not negative. 0 skips around_surface_cells.
   double surface_tension_max = 0;
-  // The solids of the try, bound to the grid's version. Only distance_to_solid is read, and only when
-  // surface_tension_max is above 0: the smoothed distance of a curvature record is mirrored across the closed walls (a
-  // face piece closed by a solid, or the zero of the solid distance) and the choice of curvature cells does not count a
-  // closed face piece, on the grid edge or inside the grid, as air. Required then (kBadInput when null); ignored at
-  // surface_tension_max 0.
+  // The solids of the try, bound to the grid's version. Only distance_to_solid is read. The particle field reads it
+  // whenever it is given: a point of the field beside a solid or a closed grid edge holds no particle there, and the
+  // hole it makes in the liquid is closed (ComputeClosedDistanceAtPoint). With surface_tension_max above 0 it is also
+  // read for the curvature: the smoothed distance of a curvature record is mirrored across the closed walls (a face
+  // piece closed by a solid, or the zero of the solid distance) and the choice of curvature cells does not count a
+  // closed face piece, on the grid edge or inside the grid, as air. Required with surface_tension_max above 0
+  // (kBadInput when null); optional at surface_tension_max 0, where null means no walls, and when given it is checked
+  // as with a tension.
   SolidCoverage solids;
 };
 
@@ -198,12 +201,12 @@ struct SurfaceDistanceInputs {
 //                           not finite and above 0; a surface tension that is not finite or is negative; a surface
 //                           tension above 0 with no solid distance (solids.distance_to_solid null); a read
 //                           particle whose size level is not below grid::kMaxSizeLevels
-//        kWrongGridVersion  the grid has more blocks than the buffers were built for, or the solid distance of a call
-//                           with surface tension is bound to another grid version or block count
+//        kWrongGridVersion  the grid has more blocks than the buffers were built for, or a given solid distance is
+//                           bound to another grid version or block count
 //        kParticlesNotGrouped  a particle moved since the grouping, or the grouping is not of this grid (CheckGrouping)
 //        kNotFinite         a distance or a position is not finite; cell_index is the cell place of a pass 2 or pass 3
 //                           failure, and magnitude is the corner place of a pass 1 failure
-//        kRunOnCallFailed   the grid, the buffers, a read material's arrays and, with surface tension, the solid
+//        kRunOnCallFailed   the grid, the buffers, a read material's arrays and a given solid
 //                           distance are not on one processor, that processor cannot run (CheckCallIsOnOneProcessor),
 //                           or a GPU call failed
 //        kOutOfMemory       the GPU could not provide the call's own memory (magnitude: the bytes asked)

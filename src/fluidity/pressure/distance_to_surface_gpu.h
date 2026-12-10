@@ -34,7 +34,7 @@
 //   pressure/distance_to_surface_gpu.cu these stack frames, in bytes for each thread: sm_86 and sm_89:
 //   ApplyCurvatureChoicePass 1,448; ApplyCurvatureValuePass 1,344; WriteCurvatureFailure 2,224; ApplyCornerPass,
 //   ApplyCentrePass, WriteCornerFailure and WriteCentreFailure 1,088: the 128 pending blocks of the walk at 4 bytes
-//   each, 512, and the wall test of the closing rule (ComputeIsNeighbourSkipped, kept as one copy by
+//   each, 512, and the wall test of the closing rule (ComputeIsWallNeighbour, kept as one copy by
 //   FLUIDITY_NO_INLINE, since a copy at each of the six neighbours of each call site ran the CUDA compile of the
 //   shared steps out of memory); ResetGpuState, OfferBadSizeLevels, WriteBadSizeLevelFailure, ApplyCellMomentsPass and
 //   WriteCellMomentsFailure 0. sm_120: 1,008, 1,024 and 1,248 for the three curvature functions, 768 for the four

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <span>
@@ -19,6 +20,7 @@
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/cell_block_range.h"
+#include "fluidity/grid/cell_corners.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_piece.h"
@@ -309,6 +311,18 @@ struct Counts {
   // images repeat in): the mirrored smoothing of the closed scenes.
   std::size_t record_with_wall_count = 0;
   std::size_t record_with_two_walls_on_an_axis_count = 0;
+  // Centre values that the closing rule changed from the plain distance, by where the cell lies: a cell wholly in the
+  // solid (open volume 0), and a cell whose centre is in the solid with a sliver of fluid (the lid inside it).
+  std::size_t closed_centre_in_cell_wholly_in_solid_count = 0;
+  std::size_t closed_centre_in_cell_with_sliver_count = 0;
+  // Corner values changed from the plain distance; each lies strictly inside the solid.
+  std::size_t closed_corner_count = 0;
+};
+
+// A cell centre whose value the closing rule changed: its position (m, world) and the value it has.
+struct ClosedCentre {
+  Vec3 position;
+  double distance = 0;  // m, below 0.
 };
 
 // Says whether the cell of `record` has a face piece whose other cell is of another size level.
@@ -326,8 +340,102 @@ bool ComputeIsAcrossSizeStep(const grid::GridTables& tables, const DistancesAtCu
   return false;
 }
 
+// The largest of the scan values (capped at `cap`) of the six neighbours one `width` from `centre` along the axes that
+// are below 0, m; empty when none is.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a width and a cap, both in m; the names say which is which.
+std::optional<double> FindLargestScanBelowZeroAround(
+    const particles::ParticleFields& fields,
+    const grid::GridFrame& frame,
+    Vec3 centre,
+    double width,
+    double cap
+) {
+  std::optional<double> largest;
+  for (int axis = 0; axis < 3; ++axis) {
+    for (const double sign : {1.0, -1.0}) {
+      const Vec3 neighbour = {
+          .x = centre.x + (axis == 0 ? sign * width : 0.0),
+          .y = centre.y + (axis == 1 ? sign * width : 0.0),
+          .z = centre.z + (axis == 2 ? sign * width : 0.0),
+      };
+      const double value = std::min(ComputeDistanceByScan(fields, frame, neighbour), cap);
+      if (value < 0.0 && (!largest.has_value() || value > *largest)) {
+        largest = value;
+      }
+    }
+  }
+  return largest;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// Says whether all eight corners of the cell of centre `centre` and width `width` (m) are inside a solid, that is
+// whether the cell is wholly in it (open volume 0).
+bool ComputeIsCellWhollyInSolid(const KnownWalls& walls, Vec3 centre, double width) {
+  for (const double sign_x : {-0.5, 0.5}) {
+    for (const double sign_y : {-0.5, 0.5}) {
+      for (const double sign_z : {-0.5, 0.5}) {
+        const Vec3 corner = {
+            .x = centre.x + (sign_x * width),
+            .y = centre.y + (sign_y * width),
+            .z = centre.z + (sign_z * width),
+        };
+        if (!walls.is_centre_in_solid(corner)) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+// The centre value of a cell, as the plain scan gave it (capped) and as the call gave it, m.
+struct CentreValues {
+  double plain = 0;
+  double actual = 0;
+};
+
+// Says whether the centre value `values.actual` of `cell`, which is not the plain distance `values.plain` (the scan,
+// capped), is the value of the closing rule at a cell inside a solid, and counts where the cell lies. The rule
+// (ComputeClosedDistanceAtPoint) applies to a point with 0 <= plain < the particle radius whose neighbours one width
+// away along the axes that read air are all walls, and then gives the largest of the neighbours below 0. Here the walls
+// are the solid lid, so a changed centre must be: the centre of a cell inside the solid (is_centre_in_solid), a plain
+// distance in [0, radius), and a value equal, to the bit, to the largest of the six neighbours that the scan reads
+// below 0, capped as the cell's block caps. The cell is wholly in the solid (all eight corners inside: open volume 0)
+// or holds a sliver of fluid.
+bool ComputeIsClosedCentreOfCellInSolid(
+    const grid::GridTables& tables,
+    const particles::ParticleFields& fields,
+    const KnownWalls& walls,
+    grid::CellPlaceIndex cell,
+    CentreValues values,
+    Counts& counts
+) {
+  const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+  const double width = grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
+  const double cap = ComputeDistanceCap(tables, grid::ToCellBlockIndex(cell).value);
+  const bool is_in_solid = walls.is_centre_in_solid && walls.is_centre_in_solid(centre);
+  const bool is_hole_point = values.plain >= 0.0 && values.plain < kRadiusInWidths * width;
+  if (!is_in_solid || !is_hole_point || !(values.actual < 0.0)) {
+    return false;
+  }
+  const std::optional<double> largest_below_zero =
+      FindLargestScanBelowZeroAround(fields, tables.frame, centre, width, cap);
+  if (!largest_below_zero.has_value() || ToBits(values.actual) != ToBits(*largest_below_zero)) {
+    return false;
+  }
+  if (ComputeIsCellWhollyInSolid(walls, centre, width)) {
+    ++counts.closed_centre_in_cell_wholly_in_solid_count;
+  } else {
+    ++counts.closed_centre_in_cell_with_sliver_count;
+  }
+  return true;
+}
+
 // Checks, to the bit, the centre distance of every cell place against a scan of every particle, capped at 2 widths of
-// the cell's own block (ComputeDistanceCap), and the cell liquid moments of every cell place against the moments of a
+// the cell's own block (ComputeDistanceCap), except the centres that the closing rule changed (a cell with its centre
+// in a solid: ComputeIsClosedCentreOfCellInSolid says what each must be, and they are appended to `closed_centres`),
+// and the cell liquid moments of every cell place against the moments of a
 // scan of every particle; then the centre and the 18 curvature points of every record of `distances` against the
 // smoothed distance of the scan's moments (ComputeSmoothedDistanceByScan, radius 4 widths of the record's cell), within
 // kSmoothedDistanceTolerance: the walk sums the cells in the order of the block tree and the scan in place order.
@@ -340,17 +448,23 @@ void CheckCentresAndRecordsAgainstScan(
     const Buffer<CellLiquidMoments>& cell_liquid_moments,
     const KnownWalls& walls,
     std::size_t grid_index,
-    Counts& counts
+    Counts& counts,
+    std::vector<ClosedCentre>& closed_centres
 ) {
   const std::uint32_t cell_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
   for (std::uint32_t place = 0; place < cell_count; ++place) {
     const grid::CellPlaceIndex cell = {.value = place};
-    const double expected = std::min(
-        ComputeDistanceByScan(fields, tables.frame, grid::ComputeCellCenter(tables, cell)),
-        ComputeDistanceCap(tables, grid::ToCellBlockIndex(cell).value)
-    );
-    ASSERT_EQ(ToBits(distances.at_centers->data()[place]), ToBits(expected))
-        << "grid " << grid_index << " cell place " << place;
+    const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+    const double cap = ComputeDistanceCap(tables, grid::ToCellBlockIndex(cell).value);
+    const double expected = std::min(ComputeDistanceByScan(fields, tables.frame, centre), cap);
+    const double actual = distances.at_centers->data()[place];
+    if (ToBits(actual) != ToBits(expected)) {
+      ASSERT_TRUE(
+          ComputeIsClosedCentreOfCellInSolid(tables, fields, walls, cell, {.plain = expected, .actual = actual}, counts)
+      ) << "grid "
+        << grid_index << " cell place " << place;
+      closed_centres.push_back({.position = centre, .distance = actual});
+    }
   }
   const std::array<particles::ParticleFields, 1> field_list = {fields};
   const std::array<std::uint8_t, 1> is_read = {1};
@@ -404,17 +518,37 @@ void CheckCentresAndRecordsAgainstScan(
 }
 // NOLINTEND(readability-function-cognitive-complexity)
 
+// The scan of the particles of `fields` (the definition, not capped), except at the centres in `closed_centres`, where
+// it is the value the closing rule gave (checked by ComputeIsClosedCentreOfCellInSolid): the reference of the lists of
+// curvature cells reads the closed centres as liquid. A position within 1e-9 m of a closed centre is that centre.
+CornerFunction BuildScanWithClosedCentres(
+    const particles::ParticleFields& fields,
+    const grid::GridTables& tables,
+    const std::vector<ClosedCentre>& closed_centres
+) {
+  return [&fields, &tables, &closed_centres](Vec3 position) {
+    constexpr double kSameCentre = 1e-9;  // m.
+    for (const ClosedCentre& closed : closed_centres) {
+      const bool is_same = std::abs(position.x - closed.position.x) < kSameCentre
+          && std::abs(position.y - closed.position.y) < kSameCentre
+          && std::abs(position.z - closed.position.z) < kSameCentre;
+      if (is_same) {
+        return closed.distance;
+      }
+    }
+    return ComputeDistanceByScan(fields, tables.frame, position);
+  };
+}
+
 // Checks the liquid-beside-air cells of the all-liquids field against Task 20's reference and the cells within two
 // steps of the surface of the field of material 0 alone.
 void CheckCurvatureCells(GridScene& scene, const KnownWalls& walls, std::size_t grid_index, Counts& counts) {
   const grid::GridTables tables = scene.whole->tables(RunOn::kCpu);
   const particles::ParticleFields fields = ReadMaterialZero(scene);
-  const CornerFunction scan = [&fields, &tables](Vec3 position) {
-    return ComputeDistanceByScan(fields, tables.frame, position);
-  };
   const std::array<std::uint8_t, 2> mask = {1, 0};
   const auto all_liquids = ComputeDistanceToSurface(BuildInputs(scene, mask), *scene.held.buffers);
   ASSERT_TRUE(all_liquids.has_value()) << "grid " << grid_index;
+  std::vector<ClosedCentre> closed_centres;
   CheckCentresAndRecordsAgainstScan(
       tables,
       fields,
@@ -422,8 +556,10 @@ void CheckCurvatureCells(GridScene& scene, const KnownWalls& walls, std::size_t 
       ToPressureArrays(*scene.held.buffers).cell_liquid_moments,
       walls,
       grid_index,
-      counts
+      counts,
+      closed_centres
   );
+  const CornerFunction scan = BuildScanWithClosedCentres(fields, tables, closed_centres);
   const std::vector<grid::CellId> actual = ToCellIds(tables, all_liquids->around_surface_cells);
   const auto beside_air = FindFirstCurvatureCellDifference(
       CurvatureCellRule::kLiquidBesideAir,
@@ -460,6 +596,10 @@ void CheckCurvatureCells(GridScene& scene, const KnownWalls& walls, std::size_t 
   const auto material_zero = ComputeDistanceToSurface(one_material, *scene.held.buffers);
   ASSERT_TRUE(material_zero.has_value()) << "grid " << grid_index;
   // Only material 0 holds particles, so the scan of the all-liquids field is the reference of this field too.
+  // The closed centres of this call are the same cells as of the all-liquids call, counted once.
+  const std::size_t wholly_in_solid_count = counts.closed_centre_in_cell_wholly_in_solid_count;
+  const std::size_t with_sliver_count = counts.closed_centre_in_cell_with_sliver_count;
+  std::vector<ClosedCentre> closed_centres_of_material_zero;
   CheckCentresAndRecordsAgainstScan(
       tables,
       fields,
@@ -467,14 +607,61 @@ void CheckCurvatureCells(GridScene& scene, const KnownWalls& walls, std::size_t 
       ToPressureArrays(*scene.held.buffers).one_material_cell_liquid_moments[0],
       walls,
       grid_index,
-      counts
+      counts,
+      closed_centres_of_material_zero
   );
+  EXPECT_EQ(closed_centres_of_material_zero.size(), closed_centres.size()) << "grid " << grid_index;
+  counts.closed_centre_in_cell_wholly_in_solid_count = wholly_in_solid_count;
+  counts.closed_centre_in_cell_with_sliver_count = with_sliver_count;
   const std::vector<grid::CellId> actual_near = ToCellIds(tables, material_zero->around_surface_cells);
-  const auto near_surface =
-      FindFirstCurvatureCellDifference(CurvatureCellRule::kNearSurface, scene.frame, scene.cells, scan, actual_near);
+  const CornerFunction scan_of_material_zero =
+      BuildScanWithClosedCentres(fields, tables, closed_centres_of_material_zero);
+  const auto near_surface = FindFirstCurvatureCellDifference(
+      CurvatureCellRule::kNearSurface,
+      scene.frame,
+      scene.cells,
+      scan_of_material_zero,
+      actual_near
+  );
   EXPECT_FALSE(near_surface.has_value()) << "grid " << grid_index << ": " << near_surface.value_or("");
   counts.near_surface_cell_count += actual_near.size();
 }
+
+// Checks that every corner value that is not the plain distance (the scan, capped at the cap of the block that stores
+// the corner) is a corner inside the solid that the closing rule took from a liquid neighbour: below 0 where the plain
+// distance is at or above 0. Counts those corners. A corner is stored once, but every lattice place of it holds the
+// same value, so every place is read.
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this check compares every corner of a grid.
+void CheckChangedCornersAreInsideTheSolid(
+    GridScene& scene,
+    const KnownWalls& walls,
+    std::size_t grid_index,
+    Counts& counts
+) {
+  const grid::GridTables tables = scene.whole->tables(RunOn::kCpu);
+  const particles::ParticleFields fields = ReadMaterialZero(scene);
+  const std::array<std::uint8_t, 2> mask = {1, 0};
+  const auto distances = ComputeDistanceToSurface(BuildInputs(scene, mask), *scene.held.buffers);
+  ASSERT_TRUE(distances.has_value()) << "grid " << grid_index;
+  const std::uint64_t corner_place_count =
+      std::uint64_t{tables.block_count} * static_cast<std::uint64_t>(grid::kCornerPlacesPerBlock);
+  for (std::uint64_t place = 0; place < corner_place_count; ++place) {
+    const Vec3 position = grid::ComputeCornerPosition(tables, {.value = static_cast<std::uint32_t>(place)});
+    const double cap = ComputeDistanceCap(tables, FindStoringBlock(tables, place));
+    const double plain = std::min(ComputeDistanceByScan(fields, tables.frame, position), cap);
+    const double actual = distances->at_corners->data()[place];
+    if (ToBits(actual) == ToBits(plain)) {
+      continue;
+    }
+    EXPECT_TRUE(walls.is_centre_in_solid && walls.is_centre_in_solid(position))
+        << "grid " << grid_index << " corner place " << place << " is outside the solid";
+    EXPECT_GE(plain, 0.0) << "grid " << grid_index << " corner place " << place;
+    EXPECT_LT(actual, 0.0) << "grid " << grid_index << " corner place " << place;
+    ++counts.closed_corner_count;
+  }
+}
+// NOLINTEND(readability-function-cognitive-complexity)
 
 // Checks that a call over a range gives, for the cells of the range, the same centre distances and curvature cells as a
 // call over every block.
@@ -597,7 +784,10 @@ TEST(DistanceToSurfaceOnRandomGrids, SolidLidOffTheGridPlanes_CellsAndMirroredRe
   // Against references that know the lid's plane and not the solid distance: the liquid-beside-air cells follow the
   // rule that a cell with its centre inside a solid is a wall, not air, as a closed face is, and every record equals
   // the smoothing of the liquid mirrored across the lid by brute force. Counted: records with the lid as a wall, so the
-  // comparison bites; the lid's cells are asserted to differ from the cells of the rule without the solid centres.
+  // comparison bites; the lid's cells are asserted to differ from the cells of the rule without the solid centres. The
+  // closing rule reads the solid beside a point as no air: the centre of a cell with its centre in the lid and a sliver
+  // of fluid, 0 <= d < the particle radius, takes the value of its liquid neighbour below it, and each such value is
+  // pinned to the largest scan value of its six neighbours below 0.
   Counts counts;
   std::size_t cell_count_without_solid_centres = 0;
   for (const double lid_height : {1.04, 1.1, 1.2}) {
@@ -607,6 +797,7 @@ TEST(DistanceToSurfaceOnRandomGrids, SolidLidOffTheGridPlanes_CellsAndMirroredRe
           BuildGridScene(grid_index, kPlaneZLimit, WallKind::kSolidLid, lid_height);
       ASSERT_NE(scene, nullptr);
       CheckCurvatureCells(*scene, walls, grid_index, counts);
+      CheckChangedCornersAreInsideTheSolid(*scene, walls, grid_index, counts);
       const particles::ParticleFields fields = ReadMaterialZero(*scene);
       const grid::GridTables tables = scene->whole->tables(RunOn::kCpu);
       const CornerFunction scan = [&fields, &tables](Vec3 position) {
@@ -625,6 +816,12 @@ TEST(DistanceToSurfaceOnRandomGrids, SolidLidOffTheGridPlanes_CellsAndMirroredRe
   EXPECT_GT(counts.curvature_cell_count, 0U);
   EXPECT_GT(counts.record_with_wall_count, 0U);
   EXPECT_LT(counts.curvature_cell_count, cell_count_without_solid_centres);
+  EXPECT_GT(counts.closed_centre_in_cell_with_sliver_count, 0U);
+  EXPECT_GT(counts.closed_corner_count, 0U);
+  std::cout << "lid scenes: closed centres in cells wholly in the solid "
+            << counts.closed_centre_in_cell_wholly_in_solid_count << ", in cells with a sliver of fluid "
+            << counts.closed_centre_in_cell_with_sliver_count << "; closed corners " << counts.closed_corner_count
+            << "\n";
 }
 // NOLINTEND(readability-function-cognitive-complexity)
 

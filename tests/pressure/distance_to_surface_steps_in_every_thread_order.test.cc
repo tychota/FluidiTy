@@ -513,13 +513,10 @@ TEST(DistanceToSurfaceSteps, JitteredCase_ClosesPointsOfTwoPasses) {
 // floor is closed, where the pressure is largest. The jittered box of 32 x 32 x 16 cells (0.2 widths,
 // kParticleJitterSeed) in the walls of an open-top box (has_closed_box) records how many centres of that layer still
 // read air, and that no centre away from the walls, the floor and the top does. The top layer holds the dents of the
-// free surface and is not counted.
+// free surface and is not counted. The call has no surface tension: the solid is read all the same.
 // Before the rule skipped walls: 4 of the 2,760 cells of the layer stayed open at this seed. The expected count was 1.7
 // (2,760 cells x 6.0e-4); the model's five seeds gave 2, 0, 2, 2, 0.
 constexpr std::size_t kOpenWallHoleCount = 0;
-// The walls are read only by a call with curvature cells, which needs a surface tension above 0 (the solid distance is
-// given to the passes with them).
-constexpr double kWaterSurfaceTension = 0.0728;  // N/m.
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(DistanceToSurfaceSteps, JitteredBoxOf32By32By16_HolesBesideTheClosedWallsAndFloor_AreClosed) {
@@ -533,7 +530,7 @@ TEST(DistanceToSurfaceSteps, JitteredBoxOf32By32By16_HolesBesideTheClosedWallsAn
       .z_limit = 1.0,
       .material_is_counted = {1, 1},
       .material_index = kAllLiquidMaterials,
-      .surface_tension_max = kWaterSurfaceTension,
+      .surface_tension_max = 0.0,
       .drops = {},
       .particle_jitter = {.amplitude_in_cell_widths = kParticleJitterInCellWidths, .seed = kParticleJitterSeed},
       .has_closed_box = true,

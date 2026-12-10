@@ -698,7 +698,7 @@ TEST(ComputeDistanceToSurface, SurfaceTensionWithoutSolidDistance_IsBadInput) {
   EXPECT_TRUE(ComputeDistanceToSurface(inputs, *scene->held.buffers).has_value());
 }
 
-TEST(ComputeDistanceToSurface, SurfaceTensionWithSolidDistanceOfAnotherGrid_IsWrongGridVersion) {
+TEST(ComputeDistanceToSurface, SolidDistanceOfAnotherGrid_IsWrongGridVersionWithAndWithoutSurfaceTension) {
   const std::unique_ptr<Scene> scene = BuildBoxScene(0.2, 1);
   ASSERT_NE(scene, nullptr);
   // The solid of a grid of one block, for a scene of 8 blocks.
@@ -716,8 +716,13 @@ TEST(ComputeDistanceToSurface, SurfaceTensionWithSolidDistanceOfAnotherGrid_IsWr
   ASSERT_FALSE(distances.has_value());
   EXPECT_EQ(distances.error().error, PressureError::kWrongGridVersion);
   EXPECT_EQ(distances.error().magnitude, static_cast<double>(kBoxBlockCount));
-  // No surface tension: the solid is not read.
+  // No surface tension: a given solid is read all the same, so it is checked all the same.
   inputs.surface_tension_max = 0.0;
+  const auto distances_without_tension = ComputeDistanceToSurface(inputs, *scene->held.buffers);
+  ASSERT_FALSE(distances_without_tension.has_value());
+  EXPECT_EQ(distances_without_tension.error().error, PressureError::kWrongGridVersion);
+  // No surface tension and no solid: nothing to read, nothing to check.
+  inputs.solids = {};
   EXPECT_TRUE(ComputeDistanceToSurface(inputs, *scene->held.buffers).has_value());
 }
 
@@ -1706,23 +1711,32 @@ TEST(ComputeClosedDistanceAtPoint, HoleBesideSheetOnGridPlane_IsClosed) {
   EXPECT_NEAR(closed.distance, FindLargestLiquidNeighbourByScan(*made, kPushedCentre), kTolerance);
 }
 
-TEST(ComputeClosedDistanceAtPoint, PointInsideTheSolid_IsKept) {
+// The offsets of the scene of a block of liquid cells with x index 0 to 2 on the lattice of eight per cell and no cell
+// pushed out: the cells with x index 3 hold no particle.
+double ComputeOffsetOfBlockAgainstWallWithNoHole(BoxCellIndex cell) {
+  return cell.x > 2 ? kNoParticleOffset : kLatticeOffsetInWidths;
+}
+
+TEST(ComputeClosedDistanceAtPoint, PointInsideTheSolidWithLiquidBeside_IsClosed) {
   // The centre of the cell {3, 1, 1} lies inside the solid x >= 3.25 widths, 0.329 widths from the nearest particle: a
-  // point of the solid with one liquid neighbour and five walls. It is no hole of the liquid, so it keeps its plain
-  // distance instead of reading liquid.
-  const std::unique_ptr<WallCall> made =
-      BuildWallCall(BuildEighthsScene({.x = 4, .y = 4, .z = 4}, ComputeOffsetOfBlockAgainstWall), [](Vec3 position) {
+  // point of the solid with one liquid neighbour and five walls. The rule has no exception for a point inside a solid:
+  // it closes and takes the value of its liquid neighbour, so a cell with a sliver of fluid is liquid.
+  const std::unique_ptr<WallCall> made = BuildWallCall(
+      BuildEighthsScene({.x = 4, .y = 4, .z = 4}, ComputeOffsetOfBlockAgainstWallWithNoHole),
+      [](Vec3 position) {
         return (3.25 * kCellWidth) - position.x;
-      });
+      }
+  );
   ASSERT_NE(made, nullptr);
   const Vec3 inside_centre = {.x = 3.5 * kCellWidth, .y = 1.5 * kCellWidth, .z = 1.5 * kCellWidth};
   const double plain_distance =
       ComputeDistanceByScan(made->fields[0], made->call.tables.frame, kHalfWidthRadius, inside_centre, kDistanceCap);
   EXPECT_GT(plain_distance, 0.0);
   EXPECT_LT(plain_distance, kHalfWidthRadius * kCellWidth);
-  const DistanceResult kept = ComputeClosedAt(*made, inside_centre);
-  ASSERT_EQ(kept.error, PressureError::kNone);
-  EXPECT_EQ(kept.distance, plain_distance);
+  const DistanceResult closed = ComputeClosedAt(*made, inside_centre);
+  ASSERT_EQ(closed.error, PressureError::kNone);
+  EXPECT_LT(closed.distance, 0.0);
+  EXPECT_NEAR(closed.distance, FindLargestLiquidNeighbourByScan(*made, inside_centre), kTolerance);
 }
 
 TEST(ComputeClosedDistanceAtPoint, WallWithNoSolidGiven_IsNoWall) {

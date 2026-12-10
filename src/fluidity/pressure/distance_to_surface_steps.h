@@ -50,7 +50,6 @@
 //          WallAcrossFaceResult, ComputeIsWallAcrossFace, ReadAxisOfVec3,
 //          ComputeVec3WithAxisReplaced, ComputeFractionInCell, FindFacePieceAtLine, ComputeIsEdgeFaceClosedAtLine,
 //          WallNeighbourResult, FindCellOfLine, ComputeCoordinateInsideCell, ToSnappedFraction, ComputeIsWallNeighbour,
-//          PointInSolidResult, ComputeIsPointInSolid, ComputeIsNeighbourSkipped,
 //          kMirrorSearchReachInWidths, MirrorPlaneResult, ToPlaneWithinReach, FindMirrorPlaneAlongAxis,
 //          AxisMirrorPlanesResult, FindMirrorPlanesOnAxis, MirrorBoxResult, FindMirrorBox, ReadCentreDistanceOfCell,
 //          ComputeIsCurvatureCell, ComputeIsNearSurface, ComputeCurvatureValueAt, ComputeDistanceFailureKey,
@@ -687,11 +686,16 @@ FLUIDITY_CPU_AND_GPU constexpr double ToSnappedFraction(double fraction) noexcep
 //   Step 2: with no cell across, q is beyond the grid edge or the frontier of a sparse grid: a wall exactly when the
 //   face piece of the cell behind that the line crosses is closed by a solid (ComputeIsClosedFacePiece); an open edge
 //   (the sky) is air. A point with no cell behind and no cell across is not a wall.
+//   Size steps: across a size step a cell centre tests the centre of the cell across, which for a larger cell is
+//   farther than q, and a corner tests the trilinear value in the cell across, which at a hanging corner can differ
+//   from the stored corner value that a smaller cell there reads; both stay functions of (point, axis, step).
+// Not inlined on the GPU (FLUIDITY_NO_INLINE): ComputeClosedDistanceAtPoint calls it at six neighbours of many call
+// sites, and a copy at each made the CUDA compile of the shared steps run out of memory.
 // Units: m. Reads only call.tables and call.corner_distance_to_solid, so it is a function of the point alone.
 // Returns: kInternalFault for a corner with no place, kNotFinite for a solid distance that is not finite.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 // clang-tidy: an axis and a step in m, an int and a double; the names say which is which.
-FLUIDITY_CPU_AND_GPU inline WallNeighbourResult
+FLUIDITY_CPU_AND_GPU FLUIDITY_NO_INLINE inline WallNeighbourResult
 ComputeIsWallNeighbour(const DistanceToSurfaceCall& call, Vec3 point, int axis, double signed_step) noexcept {
   // NOLINTEND(bugprone-easily-swappable-parameters)
   if (call.corner_distance_to_solid == nullptr) {
@@ -768,56 +772,6 @@ ComputeIsWallNeighbour(const DistanceToSurfaceCall& call, Vec3 point, int axis, 
   return {.is_wall = edge.is_closed, .error = edge.error};
 }
 
-// Says whether `point` (m, world) lies strictly inside a solid, its solid distance (trilinear in the cell that holds
-// it, the fractions snapped to 0, 1/2 and 1) below 0, and whether that could be found. A point on the surface of a
-// solid (a sheet, or a wall on a grid plane, whose distance is 0) is not inside. A point with no cell is not inside.
-// Without a solid (call.corner_distance_to_solid null) nothing is inside. For this header's own functions.
-struct PointInSolidResult {
-  bool is_inside = false;
-  PressureError error = PressureError::kNone;  // kNone, kInternalFault, kNotFinite; is_inside is then false.
-};
-
-FLUIDITY_CPU_AND_GPU inline PointInSolidResult
-ComputeIsPointInSolid(const DistanceToSurfaceCall& call, Vec3 point) noexcept {
-  if (call.corner_distance_to_solid == nullptr) {
-    return {};
-  }
-  const grid::GridFrame& frame = call.tables.frame;
-  const double smallest_width = grid::ComputeCellWidth(frame, static_cast<grid::SizeLevel>(frame.size_level_count - 1));
-  const grid::CellPlaceIndex cell = FindCellOfLine(call.tables, point, -1, 0.125 * smallest_width);
-  if (cell.value == grid::kNoIndex) {
-    return {};
-  }
-  const Vec3 fraction = ComputeFractionInCell(call.tables, cell, point);
-  const SolidDistanceResult at_point = ComputeSolidDistanceInCell(
-      call,
-      cell,
-      {.x = ToSnappedFraction(fraction.x), .y = ToSnappedFraction(fraction.y), .z = ToSnappedFraction(fraction.z)}
-  );
-  if (at_point.error != PressureError::kNone) {
-    return {.error = at_point.error};
-  }
-  return {.is_inside = at_point.distance < 0.0};
-}
-
-// Says whether a neighbour that reads air is skipped by the walk of ComputeClosedDistanceAtPoint: it is a wall
-// (ComputeIsWallNeighbour) and `point` itself is not strictly inside a solid (ComputeIsPointInSolid). A point inside a
-// solid is no hole of the liquid: the walls around it are solid too, and it would read liquid. For this header's own
-// functions. Not inlined on the GPU (FLUIDITY_NO_INLINE): the passes call ComputeClosedDistanceAtPoint at many sites,
-// and a copy of this test at each of its six neighbours made the CUDA compile of the shared steps run out of memory.
-// NOLINTBEGIN(bugprone-easily-swappable-parameters)
-// clang-tidy: an axis and a step in m, an int and a double; the names say which is which.
-FLUIDITY_CPU_AND_GPU FLUIDITY_NO_INLINE inline WallNeighbourResult
-ComputeIsNeighbourSkipped(const DistanceToSurfaceCall& call, Vec3 point, int axis, double signed_step) noexcept {
-  // NOLINTEND(bugprone-easily-swappable-parameters)
-  const WallNeighbourResult wall = ComputeIsWallNeighbour(call, point, axis, signed_step);
-  if (wall.error != PressureError::kNone || !wall.is_wall) {
-    return wall;
-  }
-  const PointInSolidResult in_solid = ComputeIsPointInSolid(call, point);
-  return {.is_wall = !in_solid.is_inside, .error = in_solid.error};
-}
-
 // Closes a hole of the particle field: computes the distance at `point` (m, world), and when the point reads air only
 // just (0 <= d < the particle radius of the size level whose width is `axis_step`) but liquid surrounds it on all six
 // axes, returns the distance of the nearest of the six liquid neighbours instead. A neighbour that is a wall (a solid,
@@ -839,15 +793,14 @@ ComputeIsNeighbourSkipped(const DistanceToSurfaceCall& call, Vec3 point, int axi
 //   the same cap, never read from an array, so the value is a function of the point alone, the same bits in any
 //   thread order and on both processors (the wall test reads only call.tables and call.corner_distance_to_solid). The
 //   first neighbour at or above 0 that is not a wall ends the walk and the plain distance is kept; a wall neighbour is
-//   skipped, it neither ends the walk nor enters the largest, unless the point itself lies strictly inside a solid
-//   (ComputeIsPointInSolid): that point is no hole of the liquid, it holds no particle because it is solid, and the
-//   plain distance is kept. The wall test runs only for a neighbour at or above 0, so
-//   with no solid every value is the one of the rule without walls, to the bit. Step 4: the result is the largest of
-//   the neighbours below 0 that were not skipped (the one nearest 0, still negative). A point whose six neighbours
-//   are all walls keeps its plain distance (it cannot happen in a valid grid). A convex ball cannot have both
-//   neighbours of an axis inside while the point is outside, a real surface point has an air neighbour on some axis,
-//   and so only a void narrower than 2 w on every axis is closed: a one-cell bubble is closed on purpose (it is below
-//   what the cell classification resolves), a layer or tube of air 1 w thick is not, also against a wall.
+//   skipped, it neither ends the walk nor enters the largest, wherever the point is (also a point inside a solid,
+//   the centre of a cell with a sliver of fluid, takes the value of the liquid beside it). The wall test runs only for
+//   a neighbour at or above 0, so with no solid every value is the one of the rule without walls, to the bit. Step 4:
+//   the result is the largest of the neighbours below 0 that were not skipped (the one nearest 0, still negative). A
+//   point whose six neighbours are all walls keeps its plain distance (it cannot happen in a valid grid). A convex ball
+//   cannot have both neighbours of an axis inside while the point is outside, a real surface point has an air neighbour
+//   on some axis, and so only a void narrower than 2 w on every axis is closed: a one-cell bubble is closed on purpose
+//   (it is below what the cell classification resolves), a layer or tube of air 1 w thick is not, also against a wall.
 // Units: m.
 // Example: a point of d = 0.02 w whose six neighbours read -0.4, -0.3, -0.5, -0.45, -0.2 and -0.35 w gives -0.2 w; if
 //   one of the six read 0.1 w, 0.02 w; if that one lies in a solid wall, -0.2 w again (the wall is skipped).
@@ -886,11 +839,11 @@ ComputeClosedDistanceAtPoint(const DistanceToSurfaceCall& call, Vec3 point, doub
       return neighbour_result;
     }
     if (neighbour_result.distance >= 0) {
-      const WallNeighbourResult skipped = ComputeIsNeighbourSkipped(call, point, axis, signed_step);
-      if (skipped.error != PressureError::kNone) {
-        return {.error = skipped.error};
+      const WallNeighbourResult wall = ComputeIsWallNeighbour(call, point, axis, signed_step);
+      if (wall.error != PressureError::kNone) {
+        return {.error = wall.error};
       }
-      if (!skipped.is_wall) {
+      if (!wall.is_wall) {
         return plain;
       }
       continue;
