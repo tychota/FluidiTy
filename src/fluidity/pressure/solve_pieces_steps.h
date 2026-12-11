@@ -34,7 +34,8 @@
 //          ComputeVolumeErrorOfEquation, ComputeAbsoluteVolumeError, ComputeVolumeErrorRate,
 //          ComputeIsAboveVolumeErrorLimit, ComputeCheckedSum, ValueSource, EquationValue,
 //          ComputeEquationValueFailureKey, ToEquationValueFailure, ComputeFlowOfEquation,
-//          ComputeCheckedFlowImbalanceOfEquation, ComputeVolumeErrorOfEquationAt, ComputeOwnWeightOfEquation,
+//          ComputeCheckedFlowImbalanceOfEquation, GivenMotion, ApplyFreeSolidFlowsOfEquation,
+//          ComputeVolumeErrorOfEquationAt, ApplyMaterialFaceWeightsOfEquation, ComputeOwnWeightOfEquation,
 //          ComputeVelocityAfterPressureOfConnection, CellErrorTerms, ComputeErrorTermsOfEquation,
 //          ComputeRightSideSquareOfEquation, ComputeSealedGasRightSideOfCell, ComputeSealedGasPressureOfBlob,
 //          SealedGasRowResult, ComputeSealedGasVolumeErrorOfBlob, ComputeSealedGasRowOfBlob,
@@ -527,15 +528,49 @@ FLUIDITY_CPU_AND_GPU inline EquationValue ComputeCheckedFlowImbalanceOfEquation(
   return {.value = checked.value};
 }
 
+// Adds to `own_weight` (m3/(Pa s), the own weight of the equation `equation_index` after its connections) g =
+// flow_per_pressure of every blocking-material face at the equation, gathered over the cell's face pieces in ascending
+// face place and, on one piece, in input order, which is the order the CPU half adds them in (after every connection):
+// each face adds g x material_face_scale[face] (null: g, bit for bit) once for each of its solved ends that is this
+// equation. Returns `own_weight` unchanged for a cell with no face.
+FLUIDITY_CPU_AND_GPU inline double ApplyMaterialFaceWeightsOfEquation(
+    const EquationArrays& arrays,
+    const double* material_face_scale,
+    std::uint32_t equation_index,
+    double own_weight
+) noexcept {
+  if (arrays.material_face_count == 0) {
+    return own_weight;
+  }
+  const grid::CellFacePieces pieces =
+      grid::FindFacePieces(arrays.tables, arrays.cell_equations[equation_index].cell_index);
+  for (int piece = 0; piece < pieces.count; ++piece) {
+    const MaterialFaceRun run =
+        FindMaterialFacesOfPiece(arrays.material_faces, arrays.material_face_count, pieces.faces[piece].value);
+    for (std::uint32_t face = run.first; face < run.end; ++face) {
+      const double face_weight = arrays.material_face_coefficients[face].flow_per_pressure;
+      const double weight = material_face_scale == nullptr ? face_weight : face_weight * material_face_scale[face];
+      if (arrays.material_face_end_low[face] == equation_index) {
+        own_weight = own_weight + weight;
+      }
+      if (arrays.material_face_end_high[face] == equation_index) {
+        own_weight = own_weight + weight;
+      }
+    }
+  }
+  return own_weight;
+}
+
 // Computes the own weight of the equation `equation_index` (m3/(Pa s)): its squeeze allowance plus, for each connection
-// in ascending face place, flow_per_pressure x connection_scale (ComputeOwnWeightTermOfConnection), checked to be
-// finite. `connection_scale` is by face place, or null for 1.
+// in ascending face place, flow_per_pressure x connection_scale (ComputeOwnWeightTermOfConnection), plus g of each
+// blocking-material face at the cell (ApplyMaterialFaceWeightsOfEquation, scaled by `material_face_scale` when it is
+// given), checked to be finite. `connection_scale` is by face place and `material_face_scale` by face, each null for 1.
 // Fails: the failures of the term step, at the first failing connection (face_place the connection); kNotFinite  the
-// sum
-//   is not finite (at the cell)
+// sum is not finite (at the cell)
 FLUIDITY_CPU_AND_GPU inline EquationValue ComputeOwnWeightOfEquation(
     const EquationArrays& arrays,
     const double* connection_scale,
+    const double* material_face_scale,
     std::uint32_t equation_index
 ) noexcept {
   const CellEquation& equation = arrays.cell_equations[equation_index];
@@ -553,11 +588,21 @@ FLUIDITY_CPU_AND_GPU inline EquationValue ComputeOwnWeightOfEquation(
     }
     own_weight = own_weight + term.value;
   }
+  own_weight = ApplyMaterialFaceWeightsOfEquation(arrays, material_face_scale, equation_index, own_weight);
   const PieceValue checked = ComputeCheckedSum(own_weight);
   if (checked.error != PressureError::kNone) {
     return {.error = checked.error, .magnitude = checked.magnitude};
   }
   return {.value = checked.value};
+}
+
+// ComputeOwnWeightOfEquation with the faces' g unscaled.
+FLUIDITY_CPU_AND_GPU inline EquationValue ComputeOwnWeightOfEquation(
+    const EquationArrays& arrays,
+    const double* connection_scale,
+    std::uint32_t equation_index
+) noexcept {
+  return ComputeOwnWeightOfEquation(arrays, connection_scale, nullptr, equation_index);
 }
 
 // Computes the velocity of a connection's face piece after the pressures (m/s): `velocity_in` plus the change of
@@ -877,10 +922,14 @@ FLUIDITY_CPU_AND_GPU inline double ComputePushOfMaterialFace(
 // every blocking-material face at the equation, gathered over the cell's face pieces in ascending face place and, on
 // one piece, in input order, which is the order ApplyMaterialFaceFlowChanges of the CPU half adds them in: the low end
 // of a face loses ComputeFlowChangeOfMaterialFace, the high end gains it. The faces' velocity after pressure is
-// recovered from `pressure` (Pa, by cell place). Returns `flow` unchanged for a cell with no face.
+// `given_velocity` (m/s along +axis, by face) when it is given, else recovered from `pressure` (Pa, by cell place).
+// Returns `flow` unchanged for a cell with no face.
+// clang-tidy: the pressure and the given velocity are two arrays of the call, named for what they hold.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline double ApplyMaterialFaceFlowChangesOfEquation(
     const EquationArrays& arrays,
     const double* pressure,
+    const double* given_velocity,
     std::uint32_t equation_index,
     GivenTerms given_terms,
     double flow
@@ -896,38 +945,23 @@ FLUIDITY_CPU_AND_GPU inline double ApplyMaterialFaceFlowChangesOfEquation(
       if (!is_low && !is_high) {
         continue;
       }
-      const double flow_change = ComputeFlowChangeOfMaterialFace(arrays, face, pressure, nullptr, given_terms);
+      const double flow_change = ComputeFlowChangeOfMaterialFace(arrays, face, pressure, given_velocity, given_terms);
       flow = is_low ? flow - flow_change : flow + flow_change;
     }
   }
   return flow;
 }
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
-// Computes the volume error of the equation `equation_index` (m3/s) from `pressure` (Pa, by cell place) and `velocity`:
-// the flow of ComputeFlowOfEquation, the flow change of the cell's blocking-material faces
-// (ApplyMaterialFaceFlowChangesOfEquation, none without faces), then ComputeVolumeErrorOfEquation at the cell.
-// Fails: as ComputeFlowOfEquation; the failures of ComputeVolumeErrorOfEquation (at the cell)
-FLUIDITY_CPU_AND_GPU inline EquationValue ComputeVolumeErrorOfEquationAt(
+// ApplyMaterialFaceFlowChangesOfEquation with every face's velocity recovered from the pressure.
+FLUIDITY_CPU_AND_GPU inline double ApplyMaterialFaceFlowChangesOfEquation(
     const EquationArrays& arrays,
     const double* pressure,
-    const double* velocity,
     std::uint32_t equation_index,
-    GivenTerms given_terms
+    GivenTerms given_terms,
+    double flow
 ) noexcept {
-  const EquationValue flow = ComputeFlowOfEquation(arrays, velocity, equation_index, given_terms);
-  if (flow.error != PressureError::kNone) {
-    return flow;
-  }
-  const CellEquation& equation = arrays.cell_equations[equation_index];
-  const double flow_with_faces = arrays.material_face_count == 0
-      ? flow.value
-      : ApplyMaterialFaceFlowChangesOfEquation(arrays, pressure, equation_index, given_terms, flow.value);
-  const PieceValue error =
-      ComputeVolumeErrorOfEquation(equation, flow_with_faces, pressure[equation.cell_index.value], given_terms);
-  if (error.error != PressureError::kNone) {
-    return {.error = error.error, .magnitude = error.magnitude};
-  }
-  return {.value = error.value};
+  return ApplyMaterialFaceFlowChangesOfEquation(arrays, pressure, nullptr, equation_index, given_terms, flow);
 }
 
 // Computes the volume rate that the free solid of `push` takes out of the push's cell for the given motion (m3/s):
@@ -958,6 +992,97 @@ FLUIDITY_CPU_AND_GPU inline double ComputeMotionFlowOfPush(
     flow = flow + (push_entry * motion_change);
   }
   return flow;
+}
+
+// The velocities of a coupled form that are given (CoupledVelocities of pressure/coupled_solve_pieces.h) as plain
+// pointers on the processor the step runs on. A null pointer means the part is not given: the material faces are then
+// eliminated (their velocity is recovered from the pressure) and the free solids have no term of their own in the
+// cells.
+struct GivenMotion {
+  const double* material_velocity = nullptr;  // m/s along +axis, one for each BlockingMaterialFace, input order.
+  const double* free_solid_motion = nullptr;  // V (m/s) then Omega (rad/s), 6 for each free solid.
+  // The same layout, read with GivenTerms::kIncluded; null counts as 0, as a search direction has no motion before.
+  const double* free_solid_motion_before_pressure = nullptr;
+};
+
+// Takes from `flow` (m3/s, the flow imbalance of the equation `equation_index` after its faces) the flow of the given
+// free-solid motion at every push of the cell, in ascending push index (the order of the sorted pushes: ascending
+// solid, then cell, so a cell with several pushes takes them by ascending solid): push . (xi - xi_before) with
+// GivenTerms::kIncluded, push . xi with kLeftOut (ComputeMotionFlowOfPush), exactly as the CPU half subtracts them one
+// push after the other. The cell's pushes are those listed in arrays.free_solids.push_order. Returns `flow` unchanged
+// for a cell with no push.
+// Requires: arrays.free_solids lists the pushes (the build on the GPU fills it); `given.free_solid_motion` holds 6
+//   numbers for each solid, and the same for the motion before pressure when it is read.
+FLUIDITY_CPU_AND_GPU inline double ApplyFreeSolidFlowsOfEquation(
+    const EquationArrays& arrays,
+    const GivenMotion& given,
+    GivenTerms given_terms,
+    std::uint32_t equation_index,
+    double flow
+) noexcept {
+  const double* motion_before_pressure =
+      given_terms == GivenTerms::kIncluded ? given.free_solid_motion_before_pressure : nullptr;
+  const FreeSolidArrays& solids = arrays.free_solids;
+  for (std::uint32_t entry = solids.push_starts[equation_index]; entry < solids.push_starts[equation_index + 1];
+       ++entry) {
+    const FreeSolidPush& push = solids.pushes[solids.push_order[entry]];
+    flow = flow - ComputeMotionFlowOfPush(push, given.free_solid_motion, motion_before_pressure);
+  }
+  return flow;
+}
+
+// Computes the volume error of the equation `equation_index` (m3/s) from `pressure` (Pa, by cell place) and `velocity`:
+// the flow of ComputeFlowOfEquation, the flow change of the cell's blocking-material faces
+// (ApplyMaterialFaceFlowChangesOfEquation with `given.material_velocity`, none without faces), the flow of the given
+// free-solid motion (ApplyFreeSolidFlowsOfEquation, only when `given.free_solid_motion` is not null), then
+// ComputeVolumeErrorOfEquation at the cell.
+// Fails: as ComputeFlowOfEquation; the failures of ComputeVolumeErrorOfEquation (at the cell)
+FLUIDITY_CPU_AND_GPU inline EquationValue ComputeVolumeErrorOfEquationAt(
+    const EquationArrays& arrays,
+    const double* pressure,
+    const double* velocity,
+    const GivenMotion& given,
+    std::uint32_t equation_index,
+    GivenTerms given_terms
+) noexcept {
+  const EquationValue flow = ComputeFlowOfEquation(arrays, velocity, equation_index, given_terms);
+  if (flow.error != PressureError::kNone) {
+    return flow;
+  }
+  const CellEquation& equation = arrays.cell_equations[equation_index];
+  double flow_with_given = flow.value;
+  if (arrays.material_face_count > 0) {
+    flow_with_given = ApplyMaterialFaceFlowChangesOfEquation(
+        arrays,
+        pressure,
+        given.material_velocity,
+        equation_index,
+        given_terms,
+        flow_with_given
+    );
+  }
+  if (given.free_solid_motion != nullptr) {
+    flow_with_given = ApplyFreeSolidFlowsOfEquation(arrays, given, given_terms, equation_index, flow_with_given);
+  }
+  const PieceValue error =
+      ComputeVolumeErrorOfEquation(equation, flow_with_given, pressure[equation.cell_index.value], given_terms);
+  if (error.error != PressureError::kNone) {
+    return {.error = error.error, .magnitude = error.magnitude};
+  }
+  return {.value = error.value};
+}
+
+// ComputeVolumeErrorOfEquationAt with nothing given: the faces' velocity is recovered from the pressure and the free
+// solids add no term.
+FLUIDITY_CPU_AND_GPU inline EquationValue ComputeVolumeErrorOfEquationAt(
+    const EquationArrays& arrays,
+    const double* pressure,
+    const double* velocity,
+    std::uint32_t equation_index,
+    GivenTerms given_terms
+) noexcept {
+  const GivenMotion nothing_given;
+  return ComputeVolumeErrorOfEquationAt(arrays, pressure, velocity, nothing_given, equation_index, given_terms);
 }
 
 // Finds the largest of the `values_per_block` values of one block (the values are not negative and not NaN). Exact in
@@ -1152,7 +1277,28 @@ FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyFlowImbalanceAt(
   return {};
 }
 
-// Writes the volume error (m3/s) of the equation `equation_index` to volume_error[its cell place].
+// Writes the volume error (m3/s) of the equation `equation_index` to volume_error[its cell place], with the velocities
+// of `given` (ComputeVolumeErrorOfEquationAt).
+FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyVolumeErrorAt(
+    const EquationArrays& arrays,
+    const double* pressure,
+    const double* velocity,
+    const GivenMotion& given,
+    GivenTerms given_terms,
+    std::uint32_t equation_index,
+    double* volume_error
+) noexcept {
+  const CellEquation& equation = arrays.cell_equations[equation_index];
+  const EquationValue value =
+      ComputeVolumeErrorOfEquationAt(arrays, pressure, velocity, given, equation_index, given_terms);
+  if (value.error != PressureError::kNone) {
+    return ToEquationOffer(arrays, value, equation_index);
+  }
+  volume_error[equation.cell_index.value] = value.value;
+  return {};
+}
+
+// Writes the volume error (m3/s) of the equation `equation_index` to volume_error[its cell place], with nothing given.
 FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyVolumeErrorAt(
     const EquationArrays& arrays,
     const double* pressure,
@@ -1161,29 +1307,37 @@ FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyVolumeErrorAt(
     std::uint32_t equation_index,
     double* volume_error
 ) noexcept {
+  const GivenMotion nothing_given;
+  return ApplyVolumeErrorAt(arrays, pressure, velocity, nothing_given, given_terms, equation_index, volume_error);
+}
+
+// Writes the own weight (m3/(Pa s)) of the equation `equation_index` to own_weight[its cell place], the faces' g scaled
+// by `material_face_scale` (by face, null: unscaled).
+FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyOwnWeightAt(
+    const EquationArrays& arrays,
+    const double* connection_scale,
+    const double* material_face_scale,
+    std::uint32_t equation_index,
+    double* own_weight
+) noexcept {
   const CellEquation& equation = arrays.cell_equations[equation_index];
-  const EquationValue value = ComputeVolumeErrorOfEquationAt(arrays, pressure, velocity, equation_index, given_terms);
+  const EquationValue value = ComputeOwnWeightOfEquation(arrays, connection_scale, material_face_scale, equation_index);
   if (value.error != PressureError::kNone) {
     return ToEquationOffer(arrays, value, equation_index);
   }
-  volume_error[equation.cell_index.value] = value.value;
+  own_weight[equation.cell_index.value] = value.value;
   return {};
 }
 
-// Writes the own weight (m3/(Pa s)) of the equation `equation_index` to own_weight[its cell place].
+// Writes the own weight (m3/(Pa s)) of the equation `equation_index` to own_weight[its cell place], the faces' g
+// unscaled.
 FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyOwnWeightAt(
     const EquationArrays& arrays,
     const double* connection_scale,
     std::uint32_t equation_index,
     double* own_weight
 ) noexcept {
-  const CellEquation& equation = arrays.cell_equations[equation_index];
-  const EquationValue value = ComputeOwnWeightOfEquation(arrays, connection_scale, equation_index);
-  if (value.error != PressureError::kNone) {
-    return ToEquationOffer(arrays, value, equation_index);
-  }
-  own_weight[equation.cell_index.value] = value.value;
-  return {};
+  return ApplyOwnWeightAt(arrays, connection_scale, nullptr, equation_index, own_weight);
 }
 
 // Writes the carried pressure (Pa) of the equation `equation_index` to pressure[its cell place].

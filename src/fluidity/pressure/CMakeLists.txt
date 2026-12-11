@@ -11,6 +11,7 @@ fluidity_add_headers(
   carried_pressure_gpu.h
   carried_pressure_steps.h
   cell_equation_math.h
+  coupled_pieces_steps.h
   coupled_solve_pieces.h
   coupled_solve_steps.h
   distance_to_surface_gpu.h
@@ -407,6 +408,11 @@ fluidity_add_test(
 fluidity_add_test(
   pressure_solve_steps_shared_gpu_compile_test
   SOURCES pressure_solve_steps.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(
+  pressure_coupled_pieces_steps_shared_gpu_compile_test
+  SOURCES coupled_pieces_steps.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
 fluidity_add_test(

@@ -29,6 +29,20 @@
 //   fix, so every value is the same bits on both processors unless it is NaN, and the GPU functions are compiled
 //   without fused multiply-add.
 //
+// Coupled forms: a blocking-material face is gathered by the cells at its two ends (a cell visits its face pieces in
+//   ascending face place and takes each piece's faces in input order, after its connections), a free solid's given
+//   motion is taken by each cell from its own pushes (arrays.free_solids lists them by equation, in ascending push
+//   index), and a free solid's push sums are one partial for each group of its pushes in one cell block, one thread for
+//   each group, then one thread for each solid that trees them: the per-group rule of design step 20, with no atomic on
+//   a float. The values a form is given (the material velocities, the free-solid motions, the scale of the faces) are
+//   GPU memory, so one thread checks each (CheckGivenMaterialVelocitiesOnGpu and its two siblings). The motion before
+//   pressure of the equations is CPU memory (the input's own); the CPU half copies it to a GPU buffer for each call
+//   that reads it. A sealed gas blob's row sums over the blob's connections one thread for each blob. The forms that
+//   have no PressureBuffers (the volume error and the own weight with a blob buffer) cannot list the connections by
+//   blob again, and the build of the ladder overwrites that list, so their SolveGpuCall has
+//   arrays.blob_connection_starts null and the thread scans the connections as the CPU does (the cost of a scan is
+//   blobs x connections); the check, which has the buffers, lists them again first and reads its blob's own list.
+//
 // Scratch: a check (CheckFlowImbalance) overwrites solve vectors 2 to 6 and block_partials, so a solver restarts from
 //   the pressure p (solve vector 0) after one. The means of the sealed blobs borrow no solve vector and no new buffer:
 //   ApplyZeroMeanToSealedBlobs overwrites its own `values` and, as scratch, block_partials, group_totals and the arrays
@@ -46,23 +60,30 @@
 //
 // Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container, CUDA 13.4.1) gave the GPU functions of
 //   pressure/solve_pieces_gpu.cu these stack frames, in bytes for each thread, the same on sm_86, sm_89 and sm_120:
-//   WriteWeightedBlobTotals and WriteSealedGasRows 512, the 64 pending sums of math::TreeSum at 8 bytes each (as
-//   WriteBlobTotals of pressure/pressure_equations_gpu.h); WriteFlowImbalances, WriteVolumeErrors, WriteOwnWeights
-//   and WriteRightSideSquares 200, the face pieces of one cell and the records of a piece; every other function 0. No
-//   function spills. kSolveStackBytes is the largest, 512 bytes per thread, under the driver's default stack of 1,024
-//   bytes, so no launch raises the stack limit and a call reserves no GPU memory beyond its state.
+//   WriteWeightedBlobTotals, WriteSealedGasRows, WriteSealedGasVolumeErrors, WriteSealedGasOwnWeights and
+//   WritePushSumsOfSolids 512, the 64 pending sums of math::TreeSum at 8 bytes each (as WriteBlobTotals of
+//   pressure/pressure_equations_gpu.h); WriteOwnWeights 304, the face pieces of one cell, the records of a piece and
+//   its blocking-material faces; WriteFlowImbalances, WriteVolumeErrors and WriteRightSideSquares 200, the face pieces
+//   of one cell and the records of a piece; every other function 0. No function spills. kSolveStackBytes is the
+//   largest, 512 bytes per thread, under the driver's default stack of 1,024 bytes, so no launch raises the stack limit
+//   and a call reserves no GPU memory beyond its state.
 //
 // Owns:    SolveGpuState, kSolveGpuStateBytes, SolveGpuCall, ResetSolveStateOnGpu, ResetSolveStatusOnGpu,
 //          FillDoublesOnGpu, FillBytesOnGpu, ApplyFaceInertiaOnGpu, ApplyPushOnGpu, ApplyPressureOnGpu,
 //          ApplyFlowImbalanceOnGpu, ApplyVolumeErrorOnGpu, ApplyOutflowToVolumeErrorOnGpu, ApplyOwnWeightOnGpu,
-//          WriteStartPressureOnGpu, WriteWasSolvedOnGpu, ApplyErrorTermsOnGpu, WriteBlockPartialsOnGpu,
+//          ApplySealedGasRowsOnGpu, ApplySealedGasVolumeErrorsOnGpu, ApplySealedGasOwnWeightsOnGpu,
+//          WriteStartPressureOnGpu, WriteStartPressuresOfBlobsOnGpu, CheckGivenMaterialVelocitiesOnGpu,
+//          CheckGivenMotionsOnGpu, CheckMaterialFaceScalesOnGpu, ApplyMaterialVelocitiesOfFacesOnGpu,
+//          ApplyMaterialPushesOnGpu, ApplyGroupPartialsOfSolidsOnGpu, ApplyPushSumsOfSolidsOnGpu,
+//          WriteSolidPushesOnGpu, WriteWasSolvedOnGpu, ApplyErrorTermsOnGpu, WriteBlockPartialsOnGpu,
 //          WriteBlockLargestOnGpu, ApplyWorstCellOnGpu, ApplyRightSideSquaresOnGpu, CheckWeightedValuesOnGpu,
 //          ApplyWeightedBlobTotalsOnGpu, ApplyMeansOfBlobsOnGpu, ApplyMeanRemovalOnGpu, ApplyOffsetsOfBlobsOnGpu,
 //          ApplyOffsetOnGpu, WriteBlobOffsetsOnGpu, kSolveStackBytes, ReadSolveStackOnGpu
 // Uses:    RunOnCallStatus (base/run_on_call.h), EquationArrays (pressure/pressure_equations_steps.h),
-//          EquationGpuWork (pressure/pressure_equations_gpu.h), GivenTerms,
-//          ErrorTermArrays (pressure/solve_pieces_steps.h), PressureBlob (pressure/pressure_equation_types.h),
-//          PressureStatusRecord (pressure/pressure_status_record.h), PressureFailure (pressure/pressure_error.h)
+//          EquationGpuWork (pressure/pressure_equations_gpu.h), GivenTerms, GivenMotion,
+//          ErrorTermArrays (pressure/solve_pieces_steps.h), the steps of pressure/coupled_pieces_steps.h, PressureBlob
+//          (pressure/pressure_equation_types.h), PressureStatusRecord (pressure/pressure_status_record.h),
+//          PressureFailure (pressure/pressure_error.h)
 // Used by: pressure/solve_pieces_cpu.cc, the GPU test of the pieces, and pressure/solve_pieces_gpu.cu, which defines
 //          them
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure-solve>
@@ -103,11 +124,20 @@ struct SolveGpuCall {
   const double* pressure = nullptr;  // Pa, by cell place, read.
   const double* velocity = nullptr;  // m/s along +axis, by face place, read.
   const double* connection_scale = nullptr;  // No unit, by face place, read; null for 1.
+  // The velocities that a coupled form is given, GPU memory: the material velocity of each face (m/s along +axis), the
+  // free-solid motion (V then Omega, 6 for each solid) and the motion before pressure; each null when it is not given
+  // (the material faces are then eliminated and the free solids add no term). Read by ApplyVolumeErrorOnGpu and the
+  // checks of the given values.
+  GivenMotion given{};
+  const double* material_face_scale = nullptr;  // No unit, by blocking-material face, read; null for 1.
+  const double* gas_pressures = nullptr;  // Pa above the atmosphere, by sealed gas blob, read; null: recovered or none.
   const double* values = nullptr;  // By cell place or by blob, read (rates, values, means or shifts: see the launch).
   const double* blob_values = nullptr;  // By blob, read.
   double* face_output = nullptr;  // By face place, written (a push, a face inertia) or replaced (a velocity).
   double* cell_output = nullptr;  // By cell place, written or replaced.
   double* blob_output = nullptr;  // By blob, written or replaced.
+  double* material_face_output = nullptr;  // By blocking-material face, written (a push, a velocity after pressure).
+  double* solid_output = nullptr;  // 6 for each free solid, written: the push of each solid, force then torque.
   double* blob_volume_errors =
       nullptr;  // By blob, written by ApplySealedGasRowsOnGpu: the volume error of the row, m3/s.
   double* blob_rates = nullptr;  // By blob, written by ApplySealedGasRowsOnGpu: its rate, 1/s.
@@ -133,8 +163,8 @@ RunOnCallStatus FillBytesOnGpu(std::uint8_t* values, std::uint64_t count, std::u
 // (ApplyFaceInertiaAt) and offers the key of a failing connection (pass kPassSolveFacePieces).
 RunOnCallStatus ApplyFaceInertiaOnGpu(const SolveGpuCall& call, SolveGpuState* state);
 
-// One thread for each connection writes call.face_output[face place] = the push (ApplyPushAt) of call.pressure with
-// call.given_terms.
+// One thread for each connection writes call.face_output[face place] = the push (ApplyPushOfConnectionAt) of
+// call.pressure with call.given_terms, the far end of a connection to a sealed gas blob at call.gas_pressures[blob].
 RunOnCallStatus ApplyPushOnGpu(const SolveGpuCall& call, SolveGpuState* state);
 
 // One thread for each connection replaces call.face_output[face place], a velocity, by its velocity after call.pressure
@@ -147,7 +177,9 @@ RunOnCallStatus ApplyPressureOnGpu(const SolveGpuCall& call, SolveGpuState* stat
 RunOnCallStatus ApplyFlowImbalanceOnGpu(const SolveGpuCall& call, SolveGpuState* state);
 
 // One thread for each equation writes call.cell_output[cell place] = the volume error (ApplyVolumeErrorAt) of
-// call.pressure and call.velocity with call.given_terms.
+// call.pressure and call.velocity with call.given_terms and the velocities of call.given: a gather over the cell's
+// connections, then its blocking-material faces and, when call.given.free_solid_motion is set, its pushes (one cell,
+// one thread, the CPU's order).
 RunOnCallStatus ApplyVolumeErrorOnGpu(const SolveGpuCall& call, SolveGpuState* state);
 
 // One thread for each equation takes call.values[cell place] (the volume rate that free solids take out of the cell,
@@ -157,15 +189,58 @@ RunOnCallStatus ApplyOutflowToVolumeErrorOnGpu(const SolveGpuCall& call, SolveGp
 
 // One thread for each sealed gas blob (arrays.sealed_gas_blob_count) writes the volume error of its row after the solve
 // to call.blob_volume_errors[blob] and its rate to call.blob_rates[blob] (ApplySealedGasRowAt), the pressure of the
-// blob recovered from call.pressure and the flow from call.velocity; the failure is pass kPassSealedGasRows.
+// blob read from call.gas_pressures when that is set, else recovered from call.pressure, and the flow from
+// call.velocity; the failure is pass kPassSealedGasRows.
 RunOnCallStatus ApplySealedGasRowsOnGpu(const SolveGpuCall& call, SolveGpuState* state);
 
+// One thread for each sealed gas blob writes call.blob_output[blob] = the volume error of its row
+// (ApplySealedGasVolumeErrorAt) from call.gas_pressures, call.velocity and call.given_terms; the failure is pass
+// kPassSealedGasRows.
+RunOnCallStatus ApplySealedGasVolumeErrorsOnGpu(const SolveGpuCall& call, SolveGpuState* state);
+
 // One thread for each equation writes call.cell_output[cell place] = the own weight (ApplyOwnWeightAt) with
-// call.connection_scale.
+// call.connection_scale, and the g of each blocking-material face at the cell scaled by call.material_face_scale.
 RunOnCallStatus ApplyOwnWeightOnGpu(const SolveGpuCall& call, SolveGpuState* state);
+
+// One thread for each sealed gas blob writes call.blob_output[blob] = its own weight (ApplySealedGasOwnWeightAt) with
+// call.connection_scale; the failure is pass kPassSealedGasRows.
+RunOnCallStatus ApplySealedGasOwnWeightsOnGpu(const SolveGpuCall& call, SolveGpuState* state);
 
 // One thread for each equation writes call.cell_output[cell place] = its carried pressure (ApplyStartPressureAt).
 RunOnCallStatus WriteStartPressureOnGpu(const SolveGpuCall& call);
+
+// One thread for each sealed gas blob writes call.blob_output[blob] = its carried pressure c_j
+// (ApplyStartPressureOfBlobAt).
+RunOnCallStatus WriteStartPressuresOfBlobsOnGpu(const SolveGpuCall& call);
+
+// The checks of the values a coupled form is given, one thread for each value, which offer the failure of a value that
+// is not finite and write nothing: the material velocities (arrays.material_face_count of them,
+// CheckGivenMaterialVelocityAt, pass kPassGivenMaterialVelocities), the free-solid motions (6 arrays.free_solid_count,
+// CheckGivenMotionAt, pass kPassGivenMotions) and the scales of the faces (CheckMaterialFaceScaleAt, pass
+// kPassMaterialFaceScales, a value that is not finite or is negative).
+RunOnCallStatus CheckGivenMaterialVelocitiesOnGpu(const SolveGpuCall& call, SolveGpuState* state);
+RunOnCallStatus CheckGivenMotionsOnGpu(const SolveGpuCall& call, SolveGpuState* state);
+RunOnCallStatus CheckMaterialFaceScalesOnGpu(const SolveGpuCall& call, SolveGpuState* state);
+
+// One thread for each blocking-material face writes call.material_face_output[face] = its velocity after
+// call.pressure (ApplyMaterialVelocityOfFaceAt, pass kPassMaterialVelocities).
+RunOnCallStatus ApplyMaterialVelocitiesOfFacesOnGpu(const SolveGpuCall& call, SolveGpuState* state);
+
+// One thread for each blocking-material face writes call.material_face_output[face] = the push of call.pressure on it
+// (ApplyMaterialPushAt, pass kPassMaterialPushes).
+RunOnCallStatus ApplyMaterialPushesOnGpu(const SolveGpuCall& call, SolveGpuState* state);
+
+// The push of call.pressure on each free solid, three launches in this order, call.solid_output[6 s, 6 s + 6) = the
+// force and the torque (N s, N m s). One thread for each group of pushes (the run of one solid's pushes in one cell
+// block, arrays.free_solids.group_count) writes the six partials of its group (ApplyPushGroupPartialAt) to
+// arrays.free_solids.group_partials; one thread for each solid trees its groups' partials in ascending group into
+// arrays.free_solid_push_sums (ApplyPushSumOfSolidAt, the per-group rule of design step 20); one thread for each solid
+// writes step_duration times each entry to call.solid_output (ApplySolidPushAt, pass kPassSolidPushes). No thread adds
+// into another's value. The first two overwrite the buffers' scratch of the free solids (the group partials and the
+// push sums of the operator).
+RunOnCallStatus ApplyGroupPartialsOfSolidsOnGpu(const SolveGpuCall& call);
+RunOnCallStatus ApplyPushSumsOfSolidsOnGpu(const SolveGpuCall& call);
+RunOnCallStatus WriteSolidPushesOnGpu(const SolveGpuCall& call, SolveGpuState* state);
 
 // Writes 1 to call.face_marks at the face place of each connection and to call.cell_marks at the cell place of each
 // equation (two launches); the CPU half has filled both with 0.

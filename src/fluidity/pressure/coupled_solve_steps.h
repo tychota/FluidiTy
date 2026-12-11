@@ -566,16 +566,19 @@ FLUIDITY_CPU_AND_GPU inline void ApplyMaterialVelocityAt(
 
 // ---- The check of the solve ----
 
-// Writes the row of the sealed gas blob `blob` after the solve (step 21, C2 (b)): its pressure recovered from
-// `pressure` (Pa, by cell place) and the volume error of its row from `velocity` (m/s along +axis, by face place), to
+// Writes the row of the sealed gas blob `blob` after the solve (step 21, C2 (b)): its pressure
+// `given_gas_pressures[blob]` (Pa above the atmosphere) when that array is given, else recovered from `pressure` (Pa,
+// by cell place), and the volume error of its row from `velocity` (m/s along +axis, by face place), to
 // volume_errors[blob] (m3/s) and rates[blob] (1/s, the volume error over the gas volume). Offers the failure of a
-// pressure or a row that is not finite (kNotFinite at the blob's first cell, pass kPassSealedGasRows, the blob index).
-// clang-tidy: the pressure and the velocity are two arrays of the call, named for what they hold.
+// pressure or a row that is not finite (at the blob's first cell, pass kPassSealedGasRows, the blob index): kBadInput
+// for a given pressure that is not finite, kNotFinite for the others. clang-tidy: the pressure, the given pressures and
+// the velocity are three arrays of the call, named for what they hold.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplySealedGasRowAt(
     const EquationArrays& arrays,
     double step_duration,
     const double* pressure,
+    const double* given_gas_pressures,
     const double* velocity,
     std::uint32_t blob,
     double* volume_errors,
@@ -583,11 +586,13 @@ FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplySealedGasRowAt(
 ) noexcept {
   const std::uint32_t first_cell_place = arrays.sealed_gas_blobs[blob].first_cell_index.value;
   const std::uint64_t failure_key = ComputeSealedGasRowFailureKey(blob);
-  const double gas_pressure = ComputeSealedGasPressureOfBlob(arrays, blob, pressure);
+  const double gas_pressure = given_gas_pressures == nullptr ? ComputeSealedGasPressureOfBlob(arrays, blob, pressure)
+                                                             : given_gas_pressures[blob];
   if (!math::IsFinite(gas_pressure)) {
+    const PressureError error = given_gas_pressures == nullptr ? PressureError::kNotFinite : PressureError::kBadInput;
     return {
         .failure_key = failure_key,
-        .failure = ToEquationItemFailure(PressureError::kNotFinite, gas_pressure, first_cell_place),
+        .failure = ToEquationItemFailure(error, gas_pressure, first_cell_place),
     };
   }
   const SealedGasRowResult row = ComputeSealedGasRowOfBlob(arrays, blob, step_duration, gas_pressure, velocity);
@@ -600,6 +605,19 @@ FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplySealedGasRowAt(
   volume_errors[blob] = row.volume_error;
   rates[blob] = row.rate;
   return {};
+}
+
+// ApplySealedGasRowAt with the pressure of the blob recovered from `pressure`.
+FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplySealedGasRowAt(
+    const EquationArrays& arrays,
+    double step_duration,
+    const double* pressure,
+    const double* velocity,
+    std::uint32_t blob,
+    double* volume_errors,
+    double* rates
+) noexcept {
+  return ApplySealedGasRowAt(arrays, step_duration, pressure, nullptr, velocity, blob, volume_errors, rates);
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 

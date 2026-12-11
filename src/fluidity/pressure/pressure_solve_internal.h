@@ -16,7 +16,7 @@
 //   first equation of each cell block, so the build of the equations and the tests build the same lists.
 //
 // Owns:    ApplyOperatorToDirection, ApplyFreeSolidOutflowRates, OnIterationDone, ApplyOnIterationDone,
-//          FreeSolidLists, BuildFreeSolidLists, BuildBlobConnectionListsOfEquations
+//          FreeSolidLists, BuildFreeSolidLists, BuildBlobConnectionListsOfEquations, CheckFreeSolidPushes
 // Uses:    CPU-only guard (base/cpu_only.h), PressureEquations (pressure/pressure_equations.h), PressureBuffers
 //          (pressure/pressure_buffers.h), PressureFailure (pressure/pressure_error.h), FreeSolidPush
 //          (pressure/pressure_equation_types.h)
@@ -69,6 +69,12 @@ struct FreeSolidLists {
 std::expected<void, PressureFailure>
 BuildBlobConnectionListsOfEquations(const PressureEquations& equations, PressureBuffers& buffers);
 #endif
+
+// Checks the free solid pushes that `equations` view (the caller's memory, which the solve and the coupled pieces
+// read): every solid index is below the equations' solid count, every equation index is below their equation count, and
+// the pushes are sorted by solid, then equation, as the sums of a solid take its pushes as one consecutive run. Fails:
+// kBadInput  a push is out of range or out of order (magnitude the index of the first such push)
+std::expected<void, PressureFailure> CheckFreeSolidPushes(const PressureEquations& equations);
 
 // Builds the lists of `pushes` (sorted by solid, then equation; every solid below `solid_count`, every equation below
 // `equation_count`, as the build of the equations checks). `first_equation_of_block` holds, for each cell block, the

@@ -807,14 +807,14 @@ TEST(CheckFlowImbalance, CoupledVelocitiesChecked_FreeSolidAfterTheSolve) {
   const double solid_flow_scale =
       std::abs(ComputeMotionFlowOfPush(push, after_solve.data(), cell.motion_before_pressure.data()));
   ASSERT_GT(solid_flow_scale, 0.0);
-  constexpr double kCellVolume = 0.1 * 0.1 * 0.1;  // m3, the cell of 0.1 m.
+  const double cell_volume = cell.scene->CellVolume();  // m3.
   constexpr double kRoundingFraction = 1e-12;
   const double step_duration = cell.equations.step_duration;
   EXPECT_NEAR(coupled->equation_error_norm, eliminated->equation_error_norm, kRoundingFraction * solid_flow_scale);
   EXPECT_NEAR(
       coupled->max_volume_error_rate,
       eliminated->max_volume_error_rate,
-      kRoundingFraction * solid_flow_scale / kCellVolume
+      kRoundingFraction * solid_flow_scale / cell_volume
   );
   EXPECT_EQ(coupled->worst_cell_index.value, eliminated->worst_cell_index.value);
   EXPECT_NEAR(

@@ -44,7 +44,8 @@
 //          ComputeCurvatureOfAirEnd, ApplyAirEndTerms,
 //          ApplyBetweenCellTerms, ComputeConnectionAt, ComputeEquationFailureKey, ComputeConnectionFailureKey,
 //          ToEquationItemFailure, ToConnectionItemFailure, kPassBalances, kPassBalanceSums, kPassFreeSolids,
-//          kPassPushes, FreeSolidPushSum, ApplyFacePieceToBalances, ComputeFreeSolidPushSums, ReadSixEntry,
+//          kPassPushes, FreeSolidPushSum, FreeSolidArrays, ApplyFacePieceToBalances, ComputeFreeSolidPushSums,
+//          ReadSixEntry,
 //          ComputeFreeSolidTermOfRow, ComputeRowOfProduct, ComputeRightHandSideOfRow, ComputeBalanceFailureKey,
 //          ComputeBalanceSumFailureKey, ComputeFreeSolidFailureKey, ComputePushFailureKey, ToFreeSolidItemFailure,
 //          ToPushItemFailure, kPassBlobRightHandSides, kPassBlobs, ComputeBlobRightHandSideFailureKey,
@@ -146,6 +147,23 @@ struct FreeSolidPushSum {
 };
 static_assert(sizeof(FreeSolidPushSum) == 48, "the CPU and the GPU read one layout of FreeSolidPushSum");
 
+// The free solids' arrays on the GPU, built once for a build from the sorted pushes (the pushes are the input of the
+// build, in CPU memory, and are copied): the pushes themselves; for each equation the pushes of its cell in ascending
+// push index (push_starts, push_order); the groups of the push sums (one group is the run of one solid's pushes in one
+// cell block, group_first_push, and solid_first_group lists each solid's groups); the partial of each group and entry
+// (group_partials, entry after entry); and the velocity change of each solid. All null on the CPU.
+struct FreeSolidArrays {
+  const FreeSolidPush* pushes = nullptr;
+  const std::uint32_t* push_starts = nullptr;  // equation_count + 1 entries.
+  const std::uint32_t* push_order = nullptr;  // push_count entries: push indexes by equation, ascending in each.
+  const std::uint32_t* group_first_push = nullptr;  // group_count + 1 entries.
+  const std::uint32_t* solid_first_group = nullptr;  // free_solid_count + 1 entries.
+  double* group_partials = nullptr;  // 6 * group_count entries.
+  FreeSolidPushSum* velocity_changes = nullptr;  // free_solid_count entries.
+  std::uint32_t push_count = 0;
+  std::uint32_t group_count = 0;
+};
+
 // The arrays of the equations inside the buffers, as plain pointers, and the count of builds. Private to the module:
 // PressureEquations::arrays points at the one the buffers keep.
 struct EquationArrays {
@@ -164,6 +182,10 @@ struct EquationArrays {
   // Room for the push sums of each free solid, written by ComputeFreeSolidPushSums for one pressure vector at a time.
   FreeSolidPushSum* free_solid_push_sums = nullptr;
   std::uint32_t free_solid_count = 0;
+  // The free solids' pushes and the lists the GPU half gathers them by (the buffers' own, filled by the GPU build; all
+  // null on the CPU), so a piece without buffers (ComputeCoupledPush, the volume error with given free-solid motions)
+  // reads them from the equations alone.
+  FreeSolidArrays free_solids{};
   // The blocking-material faces of the build, in input order, which is ascending (face_piece_index, material_set):
   // material_face_count entries in each array, 0 without faces. The coefficients are dt A / m and dt A^2 / m of each
   // face; the end arrays hold the equation of its low and high end, kNoEquation for an end that is no equation cell.

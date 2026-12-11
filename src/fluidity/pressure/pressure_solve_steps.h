@@ -23,7 +23,7 @@
 //          ComputeCorrectedVelocityOfBlobConnection,
 //          ComputeErrorLessSealedShare, ComputeSolidVelocityChange, ComputeResponseOfPush, ComputeDotOfSolid,
 //          ComputeIsWithinVolumeErrorLimit, SolveEnd, ProgressRecord, kProgressRecordBytes, SolveScalars,
-//          kSolveScalarsBytes, FreeSolidArrays, kPassInputPressures, kPassOperatorCells, kPassMaterialFaceTerms,
+//          kSolveScalarsBytes, kPassInputPressures, kPassOperatorCells, kPassMaterialFaceTerms,
 //          kPassSealedGasTerms, kPassSealedGasPressures, kPassPushResponses,
 //          kPassTrueError, kPassRightSides, kPassRunningError, kPassLadder, kPassCorrections, ToSolveFailureKey,
 //          ToSettledLadderFailureKey, ToLadderFailureKeyOfSettled,
@@ -33,7 +33,8 @@
 //          ComputeOperatorDot, ComputeStepLengthOfDq, ComputeEndOfRunningError
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), CellEquation,
 //          CellConnection, PressureBlob, FreeSolidPush (pressure/pressure_equation_types.h), EquationArrays,
-//          FindConnectionAt, FreeSolidPushSum, ComputeRightHandSideOfEquation (pressure/pressure_equations_steps.h),
+//          FindConnectionAt, FreeSolidPushSum, FreeSolidArrays, ComputeRightHandSideOfEquation
+//          (pressure/pressure_equations_steps.h),
 //          GuidedInverseMass (pressure/free_solid_guide_math.h), EquationValue, PieceValue, ComputeCheckedSum,
 //          ComputePressureAtEnd, ComputeAbsoluteVolumeError (pressure/solve_pieces_steps.h), grid::FindFacePieces
 //          (grid/touching_cells.h)
@@ -330,23 +331,6 @@ struct SolveScalars {
 // Bytes. Seven doubles and two 4-byte flags. Checked below.
 inline constexpr std::uint32_t kSolveScalarsBytes = 64;
 static_assert(sizeof(SolveScalars) == kSolveScalarsBytes, "the estimate and the type of the scalars agree");
-
-// The free solids' arrays on the GPU, built once for a call from the sorted pushes (the pushes are the input of the
-// build, in CPU memory, and are copied): the pushes themselves; for each equation the pushes of its cell in ascending
-// push index (push_starts, push_order); the groups of the push sums (one group is the run of one solid's pushes in one
-// cell block, group_first_push, and solid_first_group lists each solid's groups); the partial of each group and entry
-// (group_partials, entry after entry); and the velocity change of each solid.
-struct FreeSolidArrays {
-  const FreeSolidPush* pushes = nullptr;
-  const std::uint32_t* push_starts = nullptr;  // equation_count + 1 entries.
-  const std::uint32_t* push_order = nullptr;  // push_count entries: push indexes by equation, ascending in each.
-  const std::uint32_t* group_first_push = nullptr;  // group_count + 1 entries.
-  const std::uint32_t* solid_first_group = nullptr;  // free_solid_count + 1 entries.
-  double* group_partials = nullptr;  // 6 * group_count entries.
-  FreeSolidPushSum* velocity_changes = nullptr;  // free_solid_count entries.
-  std::uint32_t push_count = 0;
-  std::uint32_t group_count = 0;
-};
 
 // The passes of the failure keys of the solve, one for each kind of item that can fail, in the order the CPU half
 // checks them: the pressure given to the free solids' term of each cell, the operator of each cell, the term of the

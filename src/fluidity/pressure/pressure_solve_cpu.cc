@@ -276,25 +276,6 @@ std::expected<void, PressureFailure> ApplyFreeSolidResponses(const SolveCall& ca
   return {};
 }
 
-// For this file only: the checks of the free solid pushes the equations view, which the solve reads: every solid index
-// is below the solid count, every equation index below the equation count, and the pushes are sorted by solid, then
-// equation. kBadInput otherwise (magnitude the index of the push).
-std::expected<void, PressureFailure> CheckFreeSolidPushes(const PressureEquations& equations) {
-  const EquationArrays& record = *equations.arrays;
-  const std::span<const FreeSolidPush> pushes = equations.free_solid_pushes;
-  for (std::size_t push = 0; push < pushes.size(); ++push) {
-    const bool is_in_range =
-        pushes[push].solid_index < record.free_solid_count && pushes[push].equation_index < record.equation_count;
-    const bool is_sorted = push == 0 || pushes[push - 1].solid_index < pushes[push].solid_index
-        || (pushes[push - 1].solid_index == pushes[push].solid_index
-            && pushes[push - 1].equation_index <= pushes[push].equation_index);
-    if (!is_in_range || !is_sorted) {
-      return BuildFailure(PressureError::kBadInput, static_cast<double>(push));
-    }
-  }
-  return {};
-}
-
 // For this file only: the sum over the free solids, in ascending solid, of the push sums dotted with the velocity
 // change (Pa m3/s), the part of d . A d that the solids bring.
 double ComputeDotOfSolids(const SolveCall& call) {
@@ -449,6 +430,22 @@ std::expected<void, PressureFailure> CheckArraysOfOperator(
 }
 
 }  // namespace
+
+std::expected<void, PressureFailure> CheckFreeSolidPushes(const PressureEquations& equations) {
+  const EquationArrays& record = *equations.arrays;
+  const std::span<const FreeSolidPush> pushes = equations.free_solid_pushes;
+  for (std::size_t push = 0; push < pushes.size(); ++push) {
+    const bool is_in_range =
+        pushes[push].solid_index < record.free_solid_count && pushes[push].equation_index < record.equation_count;
+    const bool is_sorted = push == 0 || pushes[push - 1].solid_index < pushes[push].solid_index
+        || (pushes[push - 1].solid_index == pushes[push].solid_index
+            && pushes[push - 1].equation_index <= pushes[push].equation_index);
+    if (!is_in_range || !is_sorted) {
+      return BuildFailure(PressureError::kBadInput, static_cast<double>(push));
+    }
+  }
+  return {};
+}
 
 std::expected<double, PressureFailure> ApplyOperatorToDirection(
     const PressureEquations& equations,

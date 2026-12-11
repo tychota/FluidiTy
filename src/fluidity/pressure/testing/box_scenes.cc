@@ -180,8 +180,9 @@ FreeSolidPush BuildPushOn(std::uint32_t solid, std::uint32_t equation_index, dou
 
 }  // namespace
 
-std::unique_ptr<BoxScene> BuildBoxWithTwoFreeSolids() {
-  std::unique_ptr<BoxScene> box = BuildBoxScene({.x = 8, .y = 4, .z = 4});
+std::unique_ptr<BoxScene> BuildBoxWithTwoFreeSolids(std::uint32_t max_blocking_material_faces) {
+  std::unique_ptr<BoxScene> box =
+      BuildBoxScene({.x = 8, .y = 4, .z = 4}, BoxBuffers::kBuild, max_blocking_material_faces);
   if (box == nullptr) {
     return nullptr;
   }

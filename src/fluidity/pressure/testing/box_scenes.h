@@ -237,8 +237,9 @@ ThreeBodies BuildThreeBodies();
 // velocity before pressure of 0.05 cos(face place) m/s and two free solids of 2 kg, so that the order of the sums of
 // the pushes shows. Solid 0 pushes the cell (1,1,1) twice (two pushes on one equation), (2,0,3) and, in the second
 // block, (5,2,1) and (6,3,3); solid 1 pushes (1,1,1) too (two solids on one cell) and (5,2,1) and (4,0,0). The pushes
-// are sorted by solid, then equation. Built on the CPU; null when a builder failed.
-std::unique_ptr<BoxScene> BuildBoxWithTwoFreeSolids();
+// are sorted by solid, then equation. Built on the CPU; null when a builder failed. The buffers hold
+// `max_blocking_material_faces` blocking-material faces, for a test that adds faces to the scene.
+std::unique_ptr<BoxScene> BuildBoxWithTwoFreeSolids(std::uint32_t max_blocking_material_faces = 0);
 
 // The lowest cell place of the cells at `body`, or kNoIndex for an empty body.
 std::uint32_t FindLowestPlace(const BoxScene& scene, const std::vector<grid::CellCoord>& body);

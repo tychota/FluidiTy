@@ -34,11 +34,13 @@
 #include "fluidity/base/run_on_call.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/pressure/block_sums_steps.h"
+#include "fluidity/pressure/coupled_pieces_steps.h"
 #include "fluidity/pressure/coupled_solve_steps.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations_gpu.h"
 #include "fluidity/pressure/pressure_equations_steps.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_solve_steps.h"
 #include "fluidity/pressure/pressure_status_record.h"
 #include "fluidity/pressure/solve_pieces_gpu.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
@@ -104,9 +106,10 @@ __global__ void WritePushes(const SolveGpuCall call, SolveGpuState* state) {
     ReportOffer(
         state,
         call.write_key,
-        ApplyPushAt(
+        ApplyPushOfConnectionAt(
             call.arrays,
             call.pressure,
+            call.gas_pressures,
             call.given_terms,
             call.step_duration,
             static_cast<std::uint32_t>(item),
@@ -154,6 +157,7 @@ __global__ void WriteVolumeErrors(const SolveGpuCall call, SolveGpuState* state)
             call.arrays,
             call.pressure,
             call.velocity,
+            call.given,
             call.given_terms,
             static_cast<std::uint32_t>(item),
             call.cell_output
@@ -172,10 +176,32 @@ __global__ void WriteSealedGasRows(const SolveGpuCall call, SolveGpuState* state
             call.arrays,
             call.step_duration,
             call.pressure,
+            call.gas_pressures,
             call.velocity,
             static_cast<std::uint32_t>(item),
             call.blob_volume_errors,
             call.blob_rates
+        )
+    );
+  }
+}
+
+// One thread for each sealed gas blob writes the volume error of its row to call.blob_output, from the blob pressures
+// in call.gas_pressures and call.velocity.
+__global__ void WriteSealedGasVolumeErrors(const SolveGpuCall call, SolveGpuState* state) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.arrays.sealed_gas_blob_count; item += stride.item_step) {
+    ReportOffer(
+        state,
+        call.write_key,
+        ApplySealedGasVolumeErrorAt(
+            call.arrays,
+            call.step_duration,
+            call.given_terms,
+            call.gas_pressures,
+            call.velocity,
+            static_cast<std::uint32_t>(item),
+            call.blob_output
         )
     );
   }
@@ -198,7 +224,31 @@ __global__ void WriteOwnWeights(const SolveGpuCall call, SolveGpuState* state) {
     ReportOffer(
         state,
         call.write_key,
-        ApplyOwnWeightAt(call.arrays, call.connection_scale, static_cast<std::uint32_t>(item), call.cell_output)
+        ApplyOwnWeightAt(
+            call.arrays,
+            call.connection_scale,
+            call.material_face_scale,
+            static_cast<std::uint32_t>(item),
+            call.cell_output
+        )
+    );
+  }
+}
+
+// One thread for each sealed gas blob writes its own weight to call.blob_output.
+__global__ void WriteSealedGasOwnWeights(const SolveGpuCall call, SolveGpuState* state) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.arrays.sealed_gas_blob_count; item += stride.item_step) {
+    ReportOffer(
+        state,
+        call.write_key,
+        ApplySealedGasOwnWeightAt(
+            call.arrays,
+            call.step_duration,
+            call.connection_scale,
+            static_cast<std::uint32_t>(item),
+            call.blob_output
+        )
     );
   }
 }
@@ -207,6 +257,107 @@ __global__ void WriteStartPressures(const SolveGpuCall call) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < call.arrays.equation_count; item += stride.item_step) {
     ApplyStartPressureAt(call.arrays, static_cast<std::uint32_t>(item), call.cell_output);
+  }
+}
+
+__global__ void WriteStartPressuresOfBlobs(const SolveGpuCall call) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.arrays.sealed_gas_blob_count; item += stride.item_step) {
+    ApplyStartPressureOfBlobAt(call.arrays, static_cast<std::uint32_t>(item), call.blob_output);
+  }
+}
+
+__global__ void CheckGivenMaterialVelocities(const SolveGpuCall call, SolveGpuState* state) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.arrays.material_face_count; item += stride.item_step) {
+    ReportOffer(
+        state,
+        call.write_key,
+        CheckGivenMaterialVelocityAt(call.arrays, call.given.material_velocity, static_cast<std::uint32_t>(item))
+    );
+  }
+}
+
+__global__ void CheckGivenMotions(const SolveGpuCall call, SolveGpuState* state) {
+  const GridStride stride = ComputeGridStride();
+  const std::size_t entry_count = std::size_t{6} * call.arrays.free_solid_count;
+  for (std::size_t item = stride.first_item; item < entry_count; item += stride.item_step) {
+    ReportOffer(
+        state,
+        call.write_key,
+        CheckGivenMotionAt(call.given.free_solid_motion, static_cast<std::uint32_t>(item))
+    );
+  }
+}
+
+__global__ void CheckMaterialFaceScales(const SolveGpuCall call, SolveGpuState* state) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.arrays.material_face_count; item += stride.item_step) {
+    ReportOffer(
+        state,
+        call.write_key,
+        CheckMaterialFaceScaleAt(call.arrays, call.material_face_scale, static_cast<std::uint32_t>(item))
+    );
+  }
+}
+
+__global__ void WriteMaterialVelocitiesOfFaces(const SolveGpuCall call, SolveGpuState* state) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.arrays.material_face_count; item += stride.item_step) {
+    ReportOffer(
+        state,
+        call.write_key,
+        ApplyMaterialVelocityOfFaceAt(
+            call.arrays,
+            call.pressure,
+            static_cast<std::uint32_t>(item),
+            call.material_face_output
+        )
+    );
+  }
+}
+
+__global__ void WriteMaterialPushes(const SolveGpuCall call, SolveGpuState* state) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.arrays.material_face_count; item += stride.item_step) {
+    ReportOffer(
+        state,
+        call.write_key,
+        ApplyMaterialPushAt(
+            call.arrays,
+            call.pressure,
+            call.step_duration,
+            static_cast<std::uint32_t>(item),
+            call.material_face_output
+        )
+    );
+  }
+}
+
+// One thread for each group of pushes writes its six partials, for the pressure in call.pressure.
+__global__ void WriteGroupPartialsOfSolids(const SolveGpuCall call) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.arrays.free_solids.group_count; item += stride.item_step) {
+    ApplyPushGroupPartialAt(call.arrays, call.arrays.free_solids, call.pressure, static_cast<std::uint32_t>(item));
+  }
+}
+
+// One thread for each free solid trees its groups' partials into its push sums.
+__global__ void WritePushSumsOfSolids(const SolveGpuCall call) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.arrays.free_solid_count; item += stride.item_step) {
+    ApplyPushSumOfSolidAt(call.arrays, call.arrays.free_solids, static_cast<std::uint32_t>(item));
+  }
+}
+
+__global__ void WriteSolidPushes(const SolveGpuCall call, SolveGpuState* state) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < call.arrays.free_solid_count; item += stride.item_step) {
+    ReportOffer(
+        state,
+        call.write_key,
+        ApplySolidPushAt(call.arrays, call.step_duration, static_cast<std::uint32_t>(item), call.solid_output)
+    );
   }
 }
 
@@ -495,6 +646,127 @@ RunOnCallStatus WriteStartPressureOnGpu(const SolveGpuCall& call) {
   return ApplyGpuFunctionAndWaitOnFailure(WriteStartPressures, ComputeLaunchSize(call.arrays.equation_count), call);
 }
 
+RunOnCallStatus WriteStartPressuresOfBlobsOnGpu(const SolveGpuCall& call) {
+  if (call.arrays.sealed_gas_blob_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      WriteStartPressuresOfBlobs,
+      ComputeLaunchSize(call.arrays.sealed_gas_blob_count),
+      call
+  );
+}
+
+RunOnCallStatus ApplySealedGasVolumeErrorsOnGpu(const SolveGpuCall& call, SolveGpuState* state) {
+  if (call.arrays.sealed_gas_blob_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      WriteSealedGasVolumeErrors,
+      ComputeLaunchSize(call.arrays.sealed_gas_blob_count),
+      call,
+      state
+  );
+}
+
+RunOnCallStatus ApplySealedGasOwnWeightsOnGpu(const SolveGpuCall& call, SolveGpuState* state) {
+  if (call.arrays.sealed_gas_blob_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      WriteSealedGasOwnWeights,
+      ComputeLaunchSize(call.arrays.sealed_gas_blob_count),
+      call,
+      state
+  );
+}
+
+RunOnCallStatus CheckGivenMaterialVelocitiesOnGpu(const SolveGpuCall& call, SolveGpuState* state) {
+  if (call.arrays.material_face_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      CheckGivenMaterialVelocities,
+      ComputeLaunchSize(call.arrays.material_face_count),
+      call,
+      state
+  );
+}
+
+RunOnCallStatus CheckGivenMotionsOnGpu(const SolveGpuCall& call, SolveGpuState* state) {
+  const std::uint64_t entry_count = std::uint64_t{6} * call.arrays.free_solid_count;
+  if (entry_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(CheckGivenMotions, ComputeLaunchSize(entry_count), call, state);
+}
+
+RunOnCallStatus CheckMaterialFaceScalesOnGpu(const SolveGpuCall& call, SolveGpuState* state) {
+  if (call.arrays.material_face_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      CheckMaterialFaceScales,
+      ComputeLaunchSize(call.arrays.material_face_count),
+      call,
+      state
+  );
+}
+
+RunOnCallStatus ApplyMaterialVelocitiesOfFacesOnGpu(const SolveGpuCall& call, SolveGpuState* state) {
+  if (call.arrays.material_face_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      WriteMaterialVelocitiesOfFaces,
+      ComputeLaunchSize(call.arrays.material_face_count),
+      call,
+      state
+  );
+}
+
+RunOnCallStatus ApplyMaterialPushesOnGpu(const SolveGpuCall& call, SolveGpuState* state) {
+  if (call.arrays.material_face_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      WriteMaterialPushes,
+      ComputeLaunchSize(call.arrays.material_face_count),
+      call,
+      state
+  );
+}
+
+RunOnCallStatus ApplyGroupPartialsOfSolidsOnGpu(const SolveGpuCall& call) {
+  if (call.arrays.free_solids.group_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      WriteGroupPartialsOfSolids,
+      ComputeLaunchSize(call.arrays.free_solids.group_count),
+      call
+  );
+}
+
+RunOnCallStatus ApplyPushSumsOfSolidsOnGpu(const SolveGpuCall& call) {
+  if (call.arrays.free_solid_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(WritePushSumsOfSolids, ComputeLaunchSize(call.arrays.free_solid_count), call);
+}
+
+RunOnCallStatus WriteSolidPushesOnGpu(const SolveGpuCall& call, SolveGpuState* state) {
+  if (call.arrays.free_solid_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      WriteSolidPushes,
+      ComputeLaunchSize(call.arrays.free_solid_count),
+      call,
+      state
+  );
+}
+
 RunOnCallStatus WriteWasSolvedOnGpu(const SolveGpuCall& call) {
   if (call.arrays.connection_count > 0) {
     if (const RunOnCallStatus marked = ApplyGpuFunctionAndWaitOnFailure(
@@ -640,7 +912,7 @@ RunOnCallStatus WriteBlobOffsetsOnGpu(const SolveGpuCall& call, std::uint32_t bl
 }
 
 RunOnCallStatus ReadSolveStackOnGpu(std::uint64_t* largest_bytes) {
-  const std::array<cudaError_t, 28> errors = {
+  const std::array<cudaError_t, 39> errors = {
       ApplyLargerStack(ResetGpuState, largest_bytes),
       ApplyLargerStack(ResetGpuStatus, largest_bytes),
       ApplyLargerStack(FillDoubles, largest_bytes),
@@ -651,9 +923,20 @@ RunOnCallStatus ReadSolveStackOnGpu(std::uint64_t* largest_bytes) {
       ApplyLargerStack(WriteFlowImbalances, largest_bytes),
       ApplyLargerStack(WriteVolumeErrors, largest_bytes),
       ApplyLargerStack(WriteSealedGasRows, largest_bytes),
+      ApplyLargerStack(WriteSealedGasVolumeErrors, largest_bytes),
+      ApplyLargerStack(WriteSealedGasOwnWeights, largest_bytes),
       ApplyLargerStack(ReduceVolumeErrors, largest_bytes),
       ApplyLargerStack(WriteOwnWeights, largest_bytes),
       ApplyLargerStack(WriteStartPressures, largest_bytes),
+      ApplyLargerStack(WriteStartPressuresOfBlobs, largest_bytes),
+      ApplyLargerStack(CheckGivenMaterialVelocities, largest_bytes),
+      ApplyLargerStack(CheckGivenMotions, largest_bytes),
+      ApplyLargerStack(CheckMaterialFaceScales, largest_bytes),
+      ApplyLargerStack(WriteMaterialVelocitiesOfFaces, largest_bytes),
+      ApplyLargerStack(WriteMaterialPushes, largest_bytes),
+      ApplyLargerStack(WriteGroupPartialsOfSolids, largest_bytes),
+      ApplyLargerStack(WritePushSumsOfSolids, largest_bytes),
+      ApplyLargerStack(WriteSolidPushes, largest_bytes),
       ApplyLargerStack(MarkSolvedConnections, largest_bytes),
       ApplyLargerStack(MarkSolvedEquations, largest_bytes),
       ApplyLargerStack(WriteErrorTerms, largest_bytes),

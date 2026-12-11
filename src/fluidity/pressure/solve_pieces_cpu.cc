@@ -79,20 +79,6 @@ constexpr bool ComputeCanRunOn(RunOn run_on) {
 bool ComputeIsOnGpu(const PressureEquations& equations) {
   return equations.arrays->run_on == RunOn::kGpu;
 }
-
-// For this file only: GPU equations that hold blocking-material faces or sealed gas blobs run the solve (SolvePressure)
-// and its own check (the plain CheckFlowImbalance) and the pieces that need no face and no blob (ComputeFaceInertia,
-// ApplyPressure, ComputeFlowImbalance, ComputeWasSolved, the zero mean and the offset). Every Task 57-58 form that
-// takes a blob buffer, a material face buffer or the velocities of a coupled solve has no GPU half yet, so it calls
-// this right after CheckEquationsAndArrays and fails kRunOnCallFailed before any given buffer or face is read on the
-// host and before a launch, where a launch that reads no face and no blob would give a wrong answer.
-std::expected<void, PressureFailure> CheckGpuHoldsNoCoupling(const PressureEquations& equations) {
-  const bool is_coupled = equations.blocking_material_face_count > 0 || equations.sealed_gas_blob_count > 0;
-  if (ComputeIsOnGpu(equations) && is_coupled) {
-    return BuildFailure(PressureError::kRunOnCallFailed);
-  }
-  return {};
-}
 #endif
 
 // For this file only: the checks every piece makes before it reads or writes: the equations are current, every array is
@@ -139,17 +125,8 @@ CheckSealedGasBuffer(const PressureEquations& equations, const Buffer<double>& s
   return {};
 }
 
-// For this file only: the velocities that a coupled form takes as given, as plain pointers for the loops below. A null
-// pointer means the part is not given: the material faces are then eliminated (their velocity is recovered from the
-// pressure) and the free solids have no term of their own in the cells (SolvePressure's check adds them from the
-// pressure).
-struct GivenMotion {
-  const double* material_velocity = nullptr;  // m/s along +axis, one per BlockingMaterialFace.
-  const double* free_solid_motion = nullptr;  // V (m/s) then Omega (rad/s), 6 per free solid.
-  const double* free_solid_motion_before_pressure = nullptr;  // Same layout; null: counts as 0 (GivenTerms::kLeftOut).
-};
-
-// Nothing is given: the forms of SolvePressure's arithmetic, which eliminate the material faces and the free solids.
+// For this file only: nothing is given: the forms of SolvePressure's arithmetic, which eliminate the material faces and
+// the free solids.
 const GivenMotion kNothingGiven;
 
 // For this file only: the checks of one buffer of a coupled form that holds `count` values: it is not shorter than
@@ -164,165 +141,6 @@ CheckCoupledBuffer(const PressureEquations& equations, const Buffer<double>& buf
     return BuildFailure(PressureError::kRunOnCallFailed);
   }
   return {};
-}
-
-// For this file only: the checks of the given material velocities, for equations that hold blocking-material faces: the
-// pointer is not null, the buffer is not shorter than the number of faces and on the equations' processor, and every
-// value is finite (kBadInput, at the face's piece).
-std::expected<const double*, PressureFailure>
-CheckGivenMaterialVelocities(const PressureEquations& equations, const Buffer<double>* material_velocity) {
-  const EquationArrays& record = *equations.arrays;
-  if (material_velocity == nullptr) {
-    return BuildFailure(PressureError::kBadInput);
-  }
-  if (const std::expected<void, PressureFailure> sized =
-          CheckCoupledBuffer(equations, *material_velocity, record.material_face_count);
-      !sized.has_value()) {
-    return std::unexpected(sized.error());
-  }
-  // Every caller has made CheckGpuHoldsNoCoupling fail GPU equations that hold faces, so the buffer and the faces are
-  // on the host here; a form that reads a buffer of a count that GPU equations can hold (a free-solid motion) must
-  // return kRunOnCallFailed first.
-  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
-    const double face_velocity = material_velocity->data()[face];
-    if (!math::IsFinite(face_velocity)) {
-      return std::unexpected(ToConnectionItemFailure(
-          PressureError::kBadInput,
-          face_velocity,
-          record.material_faces[face].face_piece_index.value
-      ));
-    }
-  }
-  return material_velocity->data();
-}
-
-// For this file only: the checks of the free-solid pushes that the equations view (they are the caller's memory): each
-// names a solid and an equation of these equations (kBadInput, magnitude the push's position), and the pushes are in
-// the order the build gives them, ascending solid_index then equation_index, as SolvePressure checks (kBadInput,
-// magnitude the position of the first push out of order), since the sums of a solid take its pushes as one consecutive
-// run.
-std::expected<void, PressureFailure> CheckCoupledFreeSolidPushes(const PressureEquations& equations) {
-  const EquationArrays& record = *equations.arrays;
-  const std::span<const FreeSolidPush> pushes = equations.free_solid_pushes;
-  for (std::size_t push = 0; push < pushes.size(); ++push) {
-    const bool is_in_range =
-        pushes[push].solid_index < record.free_solid_count && pushes[push].equation_index < record.equation_count;
-    const bool is_in_order = push == 0 || pushes[push - 1].solid_index < pushes[push].solid_index
-        || (pushes[push - 1].solid_index == pushes[push].solid_index
-            && pushes[push - 1].equation_index <= pushes[push].equation_index);
-    if (!is_in_range || !is_in_order) {
-      return BuildFailure(PressureError::kBadInput, static_cast<double>(push));
-    }
-  }
-  return {};
-}
-
-// For this file only: the checks of the free-solid motions, for equations that hold free solids: the pointer is not
-// null, the equations are on the CPU (the motions are read here, and a buffer on the equations' processor is a device
-// buffer on the GPU, so kRunOnCallFailed comes before any read of it), the buffer holds 6 numbers for each solid on the
-// equations' processor, every number is finite, and the pushes are in range and in order.
-std::expected<const double*, PressureFailure>
-CheckGivenFreeSolidMotion(const PressureEquations& equations, const Buffer<double>* free_solid_motion) {
-  const EquationArrays& record = *equations.arrays;
-  const std::size_t motion_count = std::size_t{6} * record.free_solid_count;
-  if (free_solid_motion == nullptr) {
-    return BuildFailure(PressureError::kBadInput);
-  }
-  if (record.run_on != RunOn::kCpu) {
-    return BuildFailure(PressureError::kRunOnCallFailed);
-  }
-  if (const std::expected<void, PressureFailure> sized =
-          CheckCoupledBuffer(equations, *free_solid_motion, motion_count);
-      !sized.has_value()) {
-    return std::unexpected(sized.error());
-  }
-  for (std::size_t entry = 0; entry < motion_count; ++entry) {
-    if (!math::IsFinite(free_solid_motion->data()[entry])) {
-      return BuildFailure(PressureError::kBadInput, free_solid_motion->data()[entry]);
-    }
-  }
-  if (const std::expected<void, PressureFailure> pushes_checked = CheckCoupledFreeSolidPushes(equations);
-      !pushes_checked.has_value()) {
-    return std::unexpected(pushes_checked.error());
-  }
-  return free_solid_motion->data();
-}
-
-// For this file only: the checks of the motion before pressure that GivenTerms::kIncluded reads: the equations hold 6
-// numbers for each free solid and they are finite (kBadInput). Returns the numbers.
-std::expected<const double*, PressureFailure> CheckMotionBeforePressure(const PressureEquations& equations) {
-  const std::size_t motion_count = std::size_t{6} * equations.arrays->free_solid_count;
-  const std::span<const double> before = equations.free_solid_motion_before_pressure;
-  if (before.size() != motion_count) {
-    return BuildFailure(PressureError::kBadInput, static_cast<double>(before.size()));
-  }
-  for (const double entry : before) {
-    if (!math::IsFinite(entry)) {
-      return BuildFailure(PressureError::kBadInput, entry);
-    }
-  }
-  return before.data();
-}
-
-// For this file only: the checks of CoupledVelocities, before anything is written. The material velocities are needed
-// when the equations hold blocking-material faces and the free-solid motions when they hold free solids; a null pointer
-// with a count of 0 is accepted. With GivenTerms::kIncluded and free solids the equations' motion before pressure is
-// needed too, and with kLeftOut it is not read. Returns the pointers the loops read.
-std::expected<GivenMotion, PressureFailure>
-CheckCoupledVelocities(const PressureEquations& equations, const CoupledVelocities& coupled, GivenTerms given_terms) {
-  const EquationArrays& record = *equations.arrays;
-  GivenMotion given;
-  if (record.material_face_count > 0) {
-    const std::expected<const double*, PressureFailure> material =
-        CheckGivenMaterialVelocities(equations, coupled.blocking_material_velocity);
-    if (!material.has_value()) {
-      return std::unexpected(material.error());
-    }
-    given.material_velocity = *material;
-  }
-  if (record.free_solid_count == 0) {
-    return given;
-  }
-  const std::expected<const double*, PressureFailure> motion =
-      CheckGivenFreeSolidMotion(equations, coupled.free_solid_motion);
-  if (!motion.has_value()) {
-    return std::unexpected(motion.error());
-  }
-  given.free_solid_motion = *motion;
-  if (given_terms == GivenTerms::kIncluded) {
-    const std::expected<const double*, PressureFailure> before = CheckMotionBeforePressure(equations);
-    if (!before.has_value()) {
-      return std::unexpected(before.error());
-    }
-    given.free_solid_motion_before_pressure = *before;
-  }
-  return given;
-}
-
-// For this file only: the checks of the scale of the material faces in ComputeOwnWeight: null (no scale: g itself) or a
-// buffer with one scale for each blocking-material face that is not shorter than the count, on the equations' processor
-// and holding finite values that are not negative (kBadInput at the face's piece). Returns the scales the loops read,
-// or null for no scale.
-std::expected<const double*, PressureFailure>
-CheckMaterialFaceScale(const PressureEquations& equations, const Buffer<double>* material_face_scale) {
-  const EquationArrays& record = *equations.arrays;
-  if (material_face_scale == nullptr || record.material_face_count == 0) {
-    return nullptr;
-  }
-  if (const std::expected<void, PressureFailure> sized =
-          CheckCoupledBuffer(equations, *material_face_scale, record.material_face_count);
-      !sized.has_value()) {
-    return std::unexpected(sized.error());
-  }
-  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
-    const double scale = material_face_scale->data()[face];
-    if (!math::IsFinite(scale) || scale < 0.0) {
-      return std::unexpected(
-          ToConnectionItemFailure(PressureError::kBadInput, scale, record.material_faces[face].face_piece_index.value)
-      );
-    }
-  }
-  return material_face_scale->data();
 }
 
 // For this file only: the failure of the sealed gas blob `blob_index` whose step returned `error` with `magnitude`,
@@ -911,21 +729,21 @@ ComputeFaceInertiaOnGpuArrays(const PressureEquations& equations, grid::FaceValu
   return ApplyStageOnGpu(*run, ApplyFaceInertiaOnGpu);
 }
 
+// For this file only: the push of every connection on the GPU. `gas_pressures` (GPU memory, Pa above the atmosphere, by
+// blob) is null for equations with no sealed gas blob.
 std::expected<void, PressureFailure> ComputePressurePushOnGpuArrays(
     const PressureEquations& equations,
     const grid::CellValues<double>& pressure,
+    const double* gas_pressures,
     GivenTerms given_terms,
     grid::FaceValues<double>& push
 ) {
-  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
-      !uncoupled.has_value()) {
-    return uncoupled;
-  }
   std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations);
   if (!run.has_value()) {
     return std::unexpected(run.error());
   }
   run->call.pressure = pressure.data();
+  run->call.gas_pressures = gas_pressures;
   run->call.given_terms = given_terms;
   run->call.face_output = push.data();
   if (const std::expected<void, PressureFailure> filled = ApplyFillOnGpu(push.data(), ComputeFacePlaceCount(equations));
@@ -968,23 +786,36 @@ std::expected<void, PressureFailure> ComputeFlowImbalanceOnGpuArrays(
   return ApplyStageOnGpu(*run, ApplyFlowImbalanceOnGpu);
 }
 
+// For this file only: the forms that sum over a sealed gas blob's connections have no buffers here to list them by blob
+// again, and the build of the ladder overwrites that list, so their launches scan the connections as the CPU half does.
+void ApplyScanOfBlobConnections(SolveGpuCall& call) {
+  call.arrays.blob_connection_order = nullptr;
+  call.arrays.blob_connection_starts = nullptr;
+}
+
+// For this file only: the volume error of every cell on the GPU, with the velocities of `given` (GPU memory), then, for
+// equations with sealed gas blobs, of every blob's row from `gas_pressures` into `gas_volume_errors` (GPU memory, by
+// blob; both null for equations with no blob).
+// clang-tidy: the pressure, the velocity and the blob arrays are named for what they hold.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 std::expected<void, PressureFailure> ComputeVolumeErrorOnGpuArrays(
     const PressureEquations& equations,
     const grid::CellValues<double>& pressure,
     const grid::FaceValues<double>& velocity,
+    const GivenMotion& given,
     GivenTerms given_terms,
-    grid::CellValues<double>& volume_error
+    grid::CellValues<double>& volume_error,
+    const double* gas_pressures,
+    double* gas_volume_errors
 ) {
-  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
-      !uncoupled.has_value()) {
-    return uncoupled;
-  }
   std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations);
   if (!run.has_value()) {
     return std::unexpected(run.error());
   }
+  ApplyScanOfBlobConnections(run->call);
   run->call.pressure = pressure.data();
   run->call.velocity = velocity.data();
+  run->call.given = given;
   run->call.given_terms = given_terms;
   run->call.cell_output = volume_error.data();
   if (const std::expected<void, PressureFailure> filled =
@@ -992,46 +823,73 @@ std::expected<void, PressureFailure> ComputeVolumeErrorOnGpuArrays(
       !filled.has_value()) {
     return filled;
   }
-  return ApplyStageOnGpu(*run, ApplyVolumeErrorOnGpu);
+  if (const std::expected<void, PressureFailure> cells = ApplyStageOnGpu(*run, ApplyVolumeErrorOnGpu);
+      !cells.has_value()) {
+    return cells;
+  }
+  if (equations.sealed_gas_blob_count == 0) {
+    return {};
+  }
+  run->call.gas_pressures = gas_pressures;
+  run->call.blob_output = gas_volume_errors;
+  return ApplyStageOnGpu(*run, ApplySealedGasVolumeErrorsOnGpu);
 }
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
+// For this file only: the own weight of every cell on the GPU, with the g of each face scaled by `material_face_scale`
+// (GPU memory, by face; null: unscaled), then, for equations with sealed gas blobs, the own weight of every blob into
+// `gas_own_weights` (GPU memory, by blob; null for equations with no blob).
 std::expected<void, PressureFailure> ComputeOwnWeightOnGpuArrays(
     const PressureEquations& equations,
     const grid::FaceValues<double>* connection_scale,
-    grid::CellValues<double>& own_weight
+    const double* material_face_scale,
+    grid::CellValues<double>& own_weight,
+    double* gas_own_weights
 ) {
-  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
-      !uncoupled.has_value()) {
-    return uncoupled;
-  }
   std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations);
   if (!run.has_value()) {
     return std::unexpected(run.error());
   }
+  ApplyScanOfBlobConnections(run->call);
   run->call.connection_scale = connection_scale == nullptr ? nullptr : connection_scale->data();
+  run->call.material_face_scale = material_face_scale;
   run->call.cell_output = own_weight.data();
   if (const std::expected<void, PressureFailure> filled =
           ApplyFillOnGpu(own_weight.data(), ComputeCellPlaceCount(equations));
       !filled.has_value()) {
     return filled;
   }
-  return ApplyStageOnGpu(*run, ApplyOwnWeightOnGpu);
+  if (const std::expected<void, PressureFailure> cells = ApplyStageOnGpu(*run, ApplyOwnWeightOnGpu);
+      !cells.has_value()) {
+    return cells;
+  }
+  if (equations.sealed_gas_blob_count == 0) {
+    return {};
+  }
+  run->call.blob_output = gas_own_weights;
+  return ApplyStageOnGpu(*run, ApplySealedGasOwnWeightsOnGpu);
 }
 
-std::expected<void, PressureFailure>
-ComputeStartPressureOnGpuArrays(const PressureEquations& equations, grid::CellValues<double>& pressure) {
-  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
-      !uncoupled.has_value()) {
-    return uncoupled;
-  }
+// For this file only: the carried pressure of every cell on the GPU and, for equations with sealed gas blobs, of every
+// blob into `gas_pressures` (GPU memory, by blob; null for equations with no blob).
+std::expected<void, PressureFailure> ComputeStartPressureOnGpuArrays(
+    const PressureEquations& equations,
+    grid::CellValues<double>& pressure,
+    double* gas_pressures
+) {
   SolveGpuCall call = BuildGpuCall(equations);
   call.cell_output = pressure.data();
+  call.blob_output = gas_pressures;
   if (const std::expected<void, PressureFailure> filled =
           ApplyFillOnGpu(pressure.data(), ComputeCellPlaceCount(equations));
       !filled.has_value()) {
     return filled;
   }
-  return CheckLaunch(WriteStartPressureOnGpu(call));
+  if (const std::expected<void, PressureFailure> cells = CheckLaunch(WriteStartPressureOnGpu(call));
+      !cells.has_value()) {
+    return cells;
+  }
+  return CheckLaunch(WriteStartPressuresOfBlobsOnGpu(call));
 }
 
 std::expected<void, PressureFailure> ComputeWasSolvedOnGpuArrays(
@@ -1055,8 +913,309 @@ std::expected<void, PressureFailure> ComputeWasSolvedOnGpuArrays(
   return CheckLaunch(WriteWasSolvedOnGpu(call));
 }
 
+// For this file only: the checks of the values a coupled form is given, on the GPU, where one thread checks each value
+// (the host cannot read them). Each fails as the CPU loop does, with the lowest failing item.
+std::expected<void, PressureFailure>
+CheckGivenMaterialVelocitiesOnGpuArrays(const PressureEquations& equations, const double* material_velocity) {
+  std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations);
+  if (!run.has_value()) {
+    return std::unexpected(run.error());
+  }
+  run->call.given.material_velocity = material_velocity;
+  return ApplyStageOnGpu(*run, CheckGivenMaterialVelocitiesOnGpu);
+}
+
+std::expected<void, PressureFailure>
+CheckGivenMotionsOnGpuArrays(const PressureEquations& equations, const double* free_solid_motion) {
+  std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations);
+  if (!run.has_value()) {
+    return std::unexpected(run.error());
+  }
+  run->call.given.free_solid_motion = free_solid_motion;
+  return ApplyStageOnGpu(*run, CheckGivenMotionsOnGpu);
+}
+
+std::expected<void, PressureFailure>
+CheckMaterialFaceScalesOnGpuArrays(const PressureEquations& equations, const double* material_face_scale) {
+  std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations);
+  if (!run.has_value()) {
+    return std::unexpected(run.error());
+  }
+  run->call.material_face_scale = material_face_scale;
+  return ApplyStageOnGpu(*run, CheckMaterialFaceScalesOnGpu);
+}
+
+// For this file only: a copy of the equations' motion before pressure in GPU memory (6 numbers for each free solid),
+// which the given-motion form reads there. The input's own array is CPU memory, so the copy is made for each call that
+// reads it: a synchronizing allocation and a write of a few values, fit for the calls outside the iterations.
+std::expected<Buffer<double>, PressureFailure> CopyMotionBeforePressureToGpu(std::span<const double> motion_before) {
+  std::expected<Buffer<double>, BufferError> built = BuildBuffer<double>(RunOn::kGpu, motion_before.size());
+  if (!built.has_value()) {
+    return BuildBufferFailure(built.error(), motion_before.size() * sizeof(double));
+  }
+  if (!motion_before.empty()) {
+    const std::expected<void, BufferError> written = WriteBuffer<double>(motion_before, *built);
+    if (!written.has_value()) {
+      return BuildBufferFailure(written.error(), motion_before.size() * sizeof(double));
+    }
+  }
+  return std::move(*built);
+}
+
+// For this file only: the push of `pressure` on each blocking-material face and on each free solid on the GPU, into the
+// two buffers (GPU memory): the faces first (one thread for each), then the solids by the per-group rule (one thread
+// for each group of pushes writes its partials, one thread for each solid trees them and takes dt times each entry).
+// The first two launches of the solids overwrite the free solids' group partials and push sums, the scratch of the
+// solve.
+std::expected<void, PressureFailure> ComputeCoupledPushOnGpuArrays(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    Buffer<double>& blocking_material_push,
+    Buffer<double>& free_solid_push
+) {
+  std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations);
+  if (!run.has_value()) {
+    return std::unexpected(run.error());
+  }
+  run->call.pressure = pressure.data();
+  // Step 1: the push on each blocking-material face.
+  run->call.material_face_output = blocking_material_push.data();
+  if (const std::expected<void, PressureFailure> faces = ApplyStageOnGpu(*run, ApplyMaterialPushesOnGpu);
+      !faces.has_value()) {
+    return faces;
+  }
+  // Step 2: the push on each free solid: the group partials, the push sums, then dt times each entry.
+  run->call.solid_output = free_solid_push.data();
+  if (const std::expected<void, PressureFailure> partials = CheckLaunch(ApplyGroupPartialsOfSolidsOnGpu(run->call));
+      !partials.has_value()) {
+    return partials;
+  }
+  if (const std::expected<void, PressureFailure> sums = CheckLaunch(ApplyPushSumsOfSolidsOnGpu(run->call));
+      !sums.has_value()) {
+    return sums;
+  }
+  return ApplyStageOnGpu(*run, WriteSolidPushesOnGpu);
+}
+
+// For this file only: the velocity after `pressure` of each blocking-material face on the GPU, into a GPU buffer, then
+// read back to `velocity_after_pressure` (CPU memory) when every velocity is finite.
+std::expected<void, PressureFailure> ComputeBlockingMaterialVelocitiesOnGpuArrays(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    std::span<double> velocity_after_pressure
+) {
+  const std::size_t face_count = equations.arrays->material_face_count;
+  if (face_count == 0) {
+    return {};
+  }
+  std::expected<Buffer<double>, BufferError> velocities = BuildBuffer<double>(RunOn::kGpu, face_count);
+  if (!velocities.has_value()) {
+    return BuildBufferFailure(velocities.error(), face_count * sizeof(double));
+  }
+  std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations);
+  if (!run.has_value()) {
+    return std::unexpected(run.error());
+  }
+  run->call.pressure = pressure.data();
+  run->call.material_face_output = velocities->data();
+  if (const std::expected<void, PressureFailure> computed = ApplyStageOnGpu(*run, ApplyMaterialVelocitiesOfFacesOnGpu);
+      !computed.has_value()) {
+    return computed;
+  }
+  const std::expected<void, BufferError> read = ReadBuffer<double>(*velocities, velocity_after_pressure);
+  if (!read.has_value()) {
+    return BuildBufferFailure(read.error(), face_count * sizeof(double));
+  }
+  return {};
+}
+
 }  // namespace
 #endif
+
+namespace {
+
+// For this file only: the checks of the given material velocities, for equations that hold blocking-material faces: the
+// pointer is not null, the buffer is not shorter than the number of faces and on the equations' processor, and every
+// value is finite (kBadInput, at the face's piece; on the GPU one thread checks each value and the lowest face fails).
+std::expected<const double*, PressureFailure>
+CheckGivenMaterialVelocities(const PressureEquations& equations, const Buffer<double>* material_velocity) {
+  const EquationArrays& record = *equations.arrays;
+  if (material_velocity == nullptr) {
+    return BuildFailure(PressureError::kBadInput);
+  }
+  if (const std::expected<void, PressureFailure> sized =
+          CheckCoupledBuffer(equations, *material_velocity, record.material_face_count);
+      !sized.has_value()) {
+    return std::unexpected(sized.error());
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (ComputeIsOnGpu(equations)) {
+    if (const std::expected<void, PressureFailure> checked =
+            CheckGivenMaterialVelocitiesOnGpuArrays(equations, material_velocity->data());
+        !checked.has_value()) {
+      return std::unexpected(checked.error());
+    }
+    return material_velocity->data();
+  }
+#endif
+  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+    const double face_velocity = material_velocity->data()[face];
+    if (!math::IsFinite(face_velocity)) {
+      return std::unexpected(ToConnectionItemFailure(
+          PressureError::kBadInput,
+          face_velocity,
+          record.material_faces[face].face_piece_index.value
+      ));
+    }
+  }
+  return material_velocity->data();
+}
+
+// For this file only: the checks of the free-solid motions, for equations that hold free solids: the pointer is not
+// null, the buffer holds 6 numbers for each solid on the equations' processor, every number is finite (kBadInput, the
+// value as magnitude; on the GPU one thread checks each value and the lowest entry fails), and the pushes the equations
+// view are in range and in order (they are the caller's memory, read on the CPU on either processor).
+std::expected<const double*, PressureFailure>
+CheckGivenFreeSolidMotion(const PressureEquations& equations, const Buffer<double>* free_solid_motion) {
+  const EquationArrays& record = *equations.arrays;
+  const std::size_t motion_count = std::size_t{6} * record.free_solid_count;
+  if (free_solid_motion == nullptr) {
+    return BuildFailure(PressureError::kBadInput);
+  }
+  if (const std::expected<void, PressureFailure> sized =
+          CheckCoupledBuffer(equations, *free_solid_motion, motion_count);
+      !sized.has_value()) {
+    return std::unexpected(sized.error());
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (ComputeIsOnGpu(equations)) {
+    if (const std::expected<void, PressureFailure> checked =
+            CheckGivenMotionsOnGpuArrays(equations, free_solid_motion->data());
+        !checked.has_value()) {
+      return std::unexpected(checked.error());
+    }
+  }
+#endif
+  if (record.run_on == RunOn::kCpu) {
+    for (std::size_t entry = 0; entry < motion_count; ++entry) {
+      if (!math::IsFinite(free_solid_motion->data()[entry])) {
+        return BuildFailure(PressureError::kBadInput, free_solid_motion->data()[entry]);
+      }
+    }
+  }
+  if (const std::expected<void, PressureFailure> pushes_checked = CheckFreeSolidPushes(equations);
+      !pushes_checked.has_value()) {
+    return std::unexpected(pushes_checked.error());
+  }
+  return free_solid_motion->data();
+}
+
+// For this file only: the checks of the motion before pressure that GivenTerms::kIncluded reads: the equations hold 6
+// numbers for each free solid and they are finite (kBadInput). The numbers are the input's own CPU memory. Returns
+// them.
+std::expected<std::span<const double>, PressureFailure> CheckMotionBeforePressure(const PressureEquations& equations) {
+  const std::size_t motion_count = std::size_t{6} * equations.arrays->free_solid_count;
+  const std::span<const double> before = equations.free_solid_motion_before_pressure;
+  if (before.size() != motion_count) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(before.size()));
+  }
+  for (const double entry : before) {
+    if (!math::IsFinite(entry)) {
+      return BuildFailure(PressureError::kBadInput, entry);
+    }
+  }
+  return before;
+}
+
+// For this file only: the given velocities of a coupled form after its checks: the pointers the loops and the launches
+// read, and, for equations on the GPU, the GPU copy of the motion before pressure that `given` points into.
+struct CheckedGiven {
+  GivenMotion given;
+  Buffer<double> motion_before_pressure_on_gpu;
+};
+
+// For this file only: the checks of CoupledVelocities, before anything is written. The material velocities are needed
+// when the equations hold blocking-material faces and the free-solid motions when they hold free solids; a null pointer
+// with a count of 0 is accepted. With GivenTerms::kIncluded and free solids the equations' motion before pressure is
+// needed too, and with kLeftOut it is not read. Returns the pointers the loops and the launches read.
+std::expected<CheckedGiven, PressureFailure>
+CheckCoupledVelocities(const PressureEquations& equations, const CoupledVelocities& coupled, GivenTerms given_terms) {
+  const EquationArrays& record = *equations.arrays;
+  CheckedGiven checked;
+  if (record.material_face_count > 0) {
+    const std::expected<const double*, PressureFailure> material =
+        CheckGivenMaterialVelocities(equations, coupled.blocking_material_velocity);
+    if (!material.has_value()) {
+      return std::unexpected(material.error());
+    }
+    checked.given.material_velocity = *material;
+  }
+  if (record.free_solid_count == 0) {
+    return checked;
+  }
+  const std::expected<const double*, PressureFailure> motion =
+      CheckGivenFreeSolidMotion(equations, coupled.free_solid_motion);
+  if (!motion.has_value()) {
+    return std::unexpected(motion.error());
+  }
+  checked.given.free_solid_motion = *motion;
+  if (given_terms == GivenTerms::kIncluded) {
+    const std::expected<std::span<const double>, PressureFailure> before = CheckMotionBeforePressure(equations);
+    if (!before.has_value()) {
+      return std::unexpected(before.error());
+    }
+    checked.given.free_solid_motion_before_pressure = before->data();
+#if defined(FLUIDITY_HAS_GPU)
+    if (ComputeIsOnGpu(equations)) {
+      std::expected<Buffer<double>, PressureFailure> copy = CopyMotionBeforePressureToGpu(*before);
+      if (!copy.has_value()) {
+        return std::unexpected(copy.error());
+      }
+      checked.motion_before_pressure_on_gpu = std::move(*copy);
+      checked.given.free_solid_motion_before_pressure = checked.motion_before_pressure_on_gpu.data();
+    }
+#endif
+  }
+  return checked;
+}
+
+// For this file only: the checks of the scale of the material faces in ComputeOwnWeight: null (no scale: g itself) or a
+// buffer with one scale for each blocking-material face that is not shorter than the count, on the equations' processor
+// and holding finite values that are not negative (kBadInput at the face's piece; on the GPU one thread checks each
+// value and the lowest face fails). Returns the scales the loops and the launches read, or null for no scale.
+std::expected<const double*, PressureFailure>
+CheckMaterialFaceScale(const PressureEquations& equations, const Buffer<double>* material_face_scale) {
+  const EquationArrays& record = *equations.arrays;
+  if (material_face_scale == nullptr || record.material_face_count == 0) {
+    return nullptr;
+  }
+  if (const std::expected<void, PressureFailure> sized =
+          CheckCoupledBuffer(equations, *material_face_scale, record.material_face_count);
+      !sized.has_value()) {
+    return std::unexpected(sized.error());
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  if (ComputeIsOnGpu(equations)) {
+    if (const std::expected<void, PressureFailure> checked =
+            CheckMaterialFaceScalesOnGpuArrays(equations, material_face_scale->data());
+        !checked.has_value()) {
+      return std::unexpected(checked.error());
+    }
+    return material_face_scale->data();
+  }
+#endif
+  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+    const double scale = material_face_scale->data()[face];
+    if (!math::IsFinite(scale) || scale < 0.0) {
+      return std::unexpected(
+          ToConnectionItemFailure(PressureError::kBadInput, scale, record.material_faces[face].face_piece_index.value)
+      );
+    }
+  }
+  return material_face_scale->data();
+}
+
+}  // namespace
 
 std::expected<void, PressureFailure>
 ComputeFaceInertia(const PressureEquations& equations, grid::FaceValues<double>& face_inertia) {
@@ -1105,7 +1264,7 @@ std::expected<void, PressureFailure> ComputePressurePush(
   }
 #if defined(FLUIDITY_HAS_GPU)
   if (ComputeIsOnGpu(equations)) {
-    return ComputePressurePushOnGpuArrays(equations, pressure, given_terms, push);
+    return ComputePressurePushOnGpuArrays(equations, pressure, nullptr, given_terms, push);
   }
 #endif
   return ApplyPushes(equations, pressure, nullptr, given_terms, push);
@@ -1199,7 +1358,16 @@ std::expected<void, PressureFailure> ComputeVolumeError(
   }
 #if defined(FLUIDITY_HAS_GPU)
   if (ComputeIsOnGpu(equations)) {
-    return ComputeVolumeErrorOnGpuArrays(equations, pressure, velocity, given_terms, volume_error);
+    return ComputeVolumeErrorOnGpuArrays(
+        equations,
+        pressure,
+        velocity,
+        kNothingGiven,
+        given_terms,
+        volume_error,
+        nullptr,
+        nullptr
+    );
   }
 #endif
   return ApplyVolumeErrors(
@@ -1228,7 +1396,7 @@ std::expected<void, PressureFailure> ComputeOwnWeight(
   }
 #if defined(FLUIDITY_HAS_GPU)
   if (ComputeIsOnGpu(equations)) {
-    return ComputeOwnWeightOnGpuArrays(equations, connection_scale, own_weight);
+    return ComputeOwnWeightOnGpuArrays(equations, connection_scale, nullptr, own_weight, nullptr);
   }
 #endif
   return ApplyOwnWeights(equations, connection_scale, nullptr, own_weight.data());
@@ -1245,7 +1413,7 @@ ComputeStartPressure(const PressureEquations& equations, grid::CellValues<double
   }
 #if defined(FLUIDITY_HAS_GPU)
   if (ComputeIsOnGpu(equations)) {
-    return ComputeStartPressureOnGpuArrays(equations, pressure);
+    return ComputeStartPressureOnGpuArrays(equations, pressure, nullptr);
   }
 #endif
   ApplyStartPressures(equations, pressure.data());
@@ -1263,20 +1431,19 @@ std::expected<void, PressureFailure> ComputePressurePush(
       !checked.has_value()) {
     return checked;
   }
-#if defined(FLUIDITY_HAS_GPU)
-  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
-      !uncoupled.has_value()) {
-    return uncoupled;
-  }
-#endif
   if (const std::expected<void, PressureFailure> checked = CheckSealedGasBuffer(equations, sealed_gas_pressure);
       !checked.has_value()) {
     return checked;
   }
 #if defined(FLUIDITY_HAS_GPU)
   if (ComputeIsOnGpu(equations)) {
-    // Equations on the GPU that hold a blob or a face failed above, so no blob value is read here.
-    return ComputePressurePushOnGpuArrays(equations, pressure, given_terms, push);
+    return ComputePressurePushOnGpuArrays(
+        equations,
+        pressure,
+        equations.sealed_gas_blob_count > 0 ? sealed_gas_pressure.data() : nullptr,
+        given_terms,
+        push
+    );
   }
 #endif
   return ApplyPushes(equations, pressure, sealed_gas_pressure.data(), given_terms, push);
@@ -1296,12 +1463,6 @@ std::expected<void, PressureFailure> ComputeVolumeError(
       !checked.has_value()) {
     return checked;
   }
-#if defined(FLUIDITY_HAS_GPU)
-  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
-      !uncoupled.has_value()) {
-    return uncoupled;
-  }
-#endif
   if (const std::expected<void, PressureFailure> checked = CheckSealedGasBuffer(equations, sealed_gas_pressure);
       !checked.has_value()) {
     return checked;
@@ -1317,7 +1478,16 @@ std::expected<void, PressureFailure> ComputeVolumeError(
   }
 #if defined(FLUIDITY_HAS_GPU)
   if (ComputeIsOnGpu(equations)) {
-    return ComputeVolumeErrorOnGpuArrays(equations, pressure, velocity, given_terms, volume_error);
+    return ComputeVolumeErrorOnGpuArrays(
+        equations,
+        pressure,
+        velocity,
+        kNothingGiven,
+        given_terms,
+        volume_error,
+        sealed_gas_pressure.data(),
+        sealed_gas_volume_error.data()
+    );
   }
 #endif
   // Steps: 1 the volume error of every cell  2 the volume error of every sealed gas blob
@@ -1356,12 +1526,6 @@ std::expected<void, PressureFailure> ComputeVolumeError(
       !checked.has_value()) {
     return checked;
   }
-#if defined(FLUIDITY_HAS_GPU)
-  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
-      !uncoupled.has_value()) {
-    return uncoupled;
-  }
-#endif
   if (const std::expected<void, PressureFailure> checked = CheckSealedGasBuffer(equations, sealed_gas_pressure);
       !checked.has_value()) {
     return checked;
@@ -1370,7 +1534,7 @@ std::expected<void, PressureFailure> ComputeVolumeError(
       !checked.has_value()) {
     return checked;
   }
-  const std::expected<GivenMotion, PressureFailure> given =
+  const std::expected<CheckedGiven, PressureFailure> given =
       CheckCoupledVelocities(equations, coupled_velocities, given_terms);
   if (!given.has_value()) {
     return std::unexpected(given.error());
@@ -1382,14 +1546,28 @@ std::expected<void, PressureFailure> ComputeVolumeError(
   }
 #if defined(FLUIDITY_HAS_GPU)
   if (ComputeIsOnGpu(equations)) {
-    // Equations on the GPU that hold a face or a blob failed above, and CheckGivenFreeSolidMotion fails a free solid.
-    return ComputeVolumeErrorOnGpuArrays(equations, pressure, velocity, given_terms, volume_error);
+    return ComputeVolumeErrorOnGpuArrays(
+        equations,
+        pressure,
+        velocity,
+        given->given,
+        given_terms,
+        volume_error,
+        sealed_gas_pressure.data(),
+        sealed_gas_volume_error.data()
+    );
   }
 #endif
   // Steps: 1 the volume error of every cell, with the given material velocities and free-solid motions  2 the volume
   // error of every sealed gas blob
-  if (const std::expected<void, PressureFailure> cells =
-          ApplyVolumeErrors(equations, pressure.data(), velocity.data(), given_terms, *given, volume_error.data());
+  if (const std::expected<void, PressureFailure> cells = ApplyVolumeErrors(
+          equations,
+          pressure.data(),
+          velocity.data(),
+          given_terms,
+          given->given,
+          volume_error.data()
+      );
       !cells.has_value()) {
     return cells;
   }
@@ -1454,21 +1632,8 @@ std::expected<void, PressureFailure> ComputeCoupledPush(
       !checked.has_value()) {
     return checked;
   }
-  // GPU equations that hold faces or blobs fail here, before any given buffer is read; free solids are copied to no GPU
-  // equations yet, so a GPU form with a free solid fails too.
-#if defined(FLUIDITY_HAS_GPU)
-  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
-      !uncoupled.has_value()) {
-    return uncoupled;
-  }
-#endif
   const EquationArrays& record = *equations.arrays;
   const std::size_t motion_count = std::size_t{6} * record.free_solid_count;
-#if defined(FLUIDITY_HAS_GPU)
-  if (ComputeIsOnGpu(equations) && motion_count > 0) {
-    return BuildFailure(PressureError::kRunOnCallFailed);
-  }
-#endif
   if (const std::expected<void, PressureFailure> sized =
           CheckCoupledBuffer(equations, blocking_material_push, record.material_face_count);
       !sized.has_value()) {
@@ -1478,7 +1643,7 @@ std::expected<void, PressureFailure> ComputeCoupledPush(
       !sized.has_value()) {
     return sized;
   }
-  if (const std::expected<void, PressureFailure> pushes_checked = CheckCoupledFreeSolidPushes(equations);
+  if (const std::expected<void, PressureFailure> pushes_checked = CheckFreeSolidPushes(equations);
       !pushes_checked.has_value()) {
     return pushes_checked;
   }
@@ -1488,8 +1653,12 @@ std::expected<void, PressureFailure> ComputeCoupledPush(
   if (is_one_array) {
     return BuildFailure(PressureError::kBadInput);
   }
-  // Step 1: the push on each blocking-material face (the equations are on the CPU here: GPU equations with faces
-  // failed).
+#if defined(FLUIDITY_HAS_GPU)
+  if (ComputeIsOnGpu(equations)) {
+    return ComputeCoupledPushOnGpuArrays(equations, pressure, blocking_material_push, free_solid_push);
+  }
+#endif
+  // Step 1: the push on each blocking-material face.
   for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
     const double push = ComputePushOfMaterialFace(record, face, pressure.data(), equations.step_duration);
     if (!math::IsFinite(push)) {
@@ -1542,12 +1711,6 @@ std::expected<void, PressureFailure> ComputeOwnWeight(
   if (!checked.has_value()) {
     return checked;
   }
-#if defined(FLUIDITY_HAS_GPU)
-  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
-      !uncoupled.has_value()) {
-    return uncoupled;
-  }
-#endif
   if (const std::expected<void, PressureFailure> sized = CheckSealedGasBuffer(equations, sealed_gas_own_weight);
       !sized.has_value()) {
     return sized;
@@ -1559,8 +1722,13 @@ std::expected<void, PressureFailure> ComputeOwnWeight(
   }
 #if defined(FLUIDITY_HAS_GPU)
   if (ComputeIsOnGpu(equations)) {
-    // Equations on the GPU that hold a face or a blob failed above, so the scale of a face is not read.
-    return ComputeOwnWeightOnGpuArrays(equations, connection_scale, own_weight);
+    return ComputeOwnWeightOnGpuArrays(
+        equations,
+        connection_scale,
+        *face_scale_values,
+        own_weight,
+        equations.sealed_gas_blob_count > 0 ? sealed_gas_own_weight.data() : nullptr
+    );
   }
 #endif
   // Steps: 1 the own weight of every cell (it checks each scale at a connection, the blobs' ones included)  2 the own
@@ -1591,19 +1759,17 @@ std::expected<void, PressureFailure> ComputeStartPressure(
       !checked.has_value()) {
     return checked;
   }
-#if defined(FLUIDITY_HAS_GPU)
-  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
-      !uncoupled.has_value()) {
-    return uncoupled;
-  }
-#endif
   if (const std::expected<void, PressureFailure> sized = CheckSealedGasBuffer(equations, sealed_gas_pressure);
       !sized.has_value()) {
     return sized;
   }
 #if defined(FLUIDITY_HAS_GPU)
   if (ComputeIsOnGpu(equations)) {
-    return ComputeStartPressureOnGpuArrays(equations, pressure);
+    return ComputeStartPressureOnGpuArrays(
+        equations,
+        pressure,
+        equations.sealed_gas_blob_count > 0 ? sealed_gas_pressure.data() : nullptr
+    );
   }
 #endif
   ApplyStartPressures(equations, pressure.data());
@@ -1623,17 +1789,15 @@ std::expected<void, PressureFailure> ComputeBlockingMaterialVelocities(
       !checked.has_value()) {
     return checked;
   }
-#if defined(FLUIDITY_HAS_GPU)
-  // GPU equations hold the faces in GPU memory, and no launch reads them here yet.
-  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
-      !uncoupled.has_value()) {
-    return uncoupled;
-  }
-#endif
   const EquationArrays& record = *equations.arrays;
   if (velocity_after_pressure.size() != record.material_face_count) {
     return BuildFailure(PressureError::kBadInput, static_cast<double>(velocity_after_pressure.size()));
   }
+#if defined(FLUIDITY_HAS_GPU)
+  if (ComputeIsOnGpu(equations)) {
+    return ComputeBlockingMaterialVelocitiesOnGpuArrays(equations, pressure, velocity_after_pressure);
+  }
+#endif
   for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
     const double face_velocity = ComputeMaterialVelocityOfFace(record, face, pressure.data());
     if (!math::IsFinite(face_velocity)) {
@@ -1754,7 +1918,8 @@ std::expected<CellRates, PressureFailure> ComputeRatesOfCellsOnCpu(
 #if defined(FLUIDITY_HAS_GPU)
 // clang-tidy: the pressure and the velocity are two arrays of the call, named for what they hold.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
-// For this file only: the same two steps on the GPU. The volume error of each cell (ApplyVolumeErrorAt, a gather), then
+// For this file only: the same two steps on the GPU, with the velocities of `given` (GPU memory) in the cells' volume
+// errors. The volume error of each cell (ApplyVolumeErrorAt, a gather), then
 // the terms of each cell (ApplyErrorTermsAt) with the rate kept in solve vector 2; the largest rate is the largest of
 // one maximum for each cell block (exact in any order), and the worst cell is the lowest cell place that holds it.
 std::expected<CellRates, PressureFailure> ComputeRatesOfCellsOnGpu(
@@ -1762,6 +1927,7 @@ std::expected<CellRates, PressureFailure> ComputeRatesOfCellsOnGpu(
     const double* pressure,
     const double* velocity,
     const double* free_solid_outflow_rate,
+    const GivenMotion& given,
     const SolveSettings& settings,
     PressureArrays& arrays,
     const ErrorScratch& scratch
@@ -1775,6 +1941,7 @@ std::expected<CellRates, PressureFailure> ComputeRatesOfCellsOnGpu(
   }
   run->call.pressure = pressure;
   run->call.velocity = velocity;
+  run->call.given = given;
   run->call.given_terms = GivenTerms::kIncluded;
   run->call.cell_output = scratch.volume_error;
   run->call.max_volume_error_rate = settings.max_volume_error_rate;
@@ -2151,12 +2318,14 @@ std::expected<SealedGasRates, PressureFailure> ComputeRatesOfSealedGasBlobs(
 // rate of its row (ApplySealedGasRowsOnGpu), the failure of the lowest failing blob is the CPU's, and the two arrays
 // are read back with the blobs' list to find the worst rate (the lowest blob among equal rates) and whether a blob is
 // above its limit, as the CPU loop does. Uses solve vectors 2 and 3 (the rates and errors by blob), which the cells'
-// stage of the check has consumed; the pressure of each blob is recovered from `pressure`.
+// stage of the check has consumed; the pressure of each blob is read from `given_sealed_gas_pressure` (GPU memory) when
+// that is given, else recovered from `pressure`.
 // clang-tidy: the pressure and the velocity are two arrays of the call, named for what they hold.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 std::expected<SealedGasRates, PressureFailure> ComputeRatesOfSealedGasBlobsOnGpu(
     const PressureEquations& equations,
     const double* pressure,
+    const double* given_sealed_gas_pressure,
     const double* velocity,
     const SolveSettings& settings,
     PressureArrays& arrays
@@ -2172,6 +2341,7 @@ std::expected<SealedGasRates, PressureFailure> ComputeRatesOfSealedGasBlobsOnGpu
     return std::unexpected(run.error());
   }
   run->call.pressure = pressure;
+  run->call.gas_pressures = given_sealed_gas_pressure;
   run->call.velocity = velocity;
   run->call.blob_volume_errors = arrays.solve_vectors[kRightSideSquareVector].data();
   run->call.blob_rates = arrays.solve_vectors[kRightSideByEquationVector].data();
@@ -2300,6 +2470,7 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfBlobPres
                                                                                           pressure.data(),
                                                                                           velocity.data(),
                                                                                           free_solid_outflow_rate,
+                                                                                          given,
                                                                                           settings,
                                                                                           arrays,
                                                                                           scratch
@@ -2346,7 +2517,14 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfBlobPres
   // Step 3b: the row of each sealed gas blob, from the pressure and the velocity alone. Not in the sums of the cells.
 #if defined(FLUIDITY_HAS_GPU)
   const std::expected<SealedGasRates, PressureFailure> gas_rates = ComputeIsOnGpu(equations)
-      ? ComputeRatesOfSealedGasBlobsOnGpu(equations, pressure.data(), velocity.data(), settings, arrays)
+      ? ComputeRatesOfSealedGasBlobsOnGpu(
+            equations,
+            pressure.data(),
+            given_sealed_gas_pressure,
+            velocity.data(),
+            settings,
+            arrays
+        )
       : ComputeRatesOfSealedGasBlobs(equations, pressure.data(), given_sealed_gas_pressure, velocity.data(), settings);
 #else
   const std::expected<SealedGasRates, PressureFailure> gas_rates =
@@ -2422,12 +2600,6 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
       !sized.has_value()) {
     return std::unexpected(sized.error());
   }
-#if defined(FLUIDITY_HAS_GPU)
-  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
-      !uncoupled.has_value()) {
-    return std::unexpected(uncoupled.error());
-  }
-#endif
   return CheckFlowImbalanceOfBlobPressures(
       equations,
       pressure,
@@ -2457,25 +2629,17 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
       !sized.has_value()) {
     return std::unexpected(sized.error());
   }
-#if defined(FLUIDITY_HAS_GPU)
-  if (const std::expected<void, PressureFailure> uncoupled = CheckGpuHoldsNoCoupling(equations);
-      !uncoupled.has_value()) {
-    return std::unexpected(uncoupled.error());
-  }
-#endif
-  const std::expected<GivenMotion, PressureFailure> given =
+  const std::expected<CheckedGiven, PressureFailure> given =
       CheckCoupledVelocities(equations, coupled_velocities, GivenTerms::kIncluded);
   if (!given.has_value()) {
     return std::unexpected(given.error());
   }
-  // Equations on the GPU with free solids have no coupled check yet: CheckGivenFreeSolidMotion returned
-  // kRunOnCallFailed above, before it read a motion.
   return CheckFlowImbalanceOfBlobPressures(
       equations,
       pressure,
       equations.sealed_gas_blob_count > 0 ? sealed_gas_pressure.data() : nullptr,
       velocity,
-      *given,
+      given->given,
       settings,
       buffers
   );

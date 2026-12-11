@@ -2107,6 +2107,7 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
   record.guided_inverse_masses = arrays.guided_inverse_masses.data();
   record.free_solid_push_sums = arrays.free_solid_push_sums.data();
   record.free_solid_count = static_cast<std::uint32_t>(inputs.free_solids.size());
+  record.free_solids = arrays.free_solids;
   const auto material_face_count = static_cast<std::uint32_t>(inputs.blocking_material_faces.size());
   record.material_face_count = material_face_count;
   record.material_faces = material_face_count > 0 ? arrays.blocking_material_faces.data() : nullptr;

@@ -23,14 +23,19 @@
 // weight adds g = step_duration blocked_area^2 / face_mass for each solved end of each face, not multiplied by any
 // connection_scale, after the connections in ascending face_piece_index.
 //
-// On the GPU: equations that hold blocking-material faces or sealed gas blobs run SolvePressure, its own check (the
-// plain CheckFlowImbalance), ComputeFaceInertia, ApplyPressure, ComputeFlowImbalance, ComputeWasSolved,
-// ApplyZeroMeanToSealedBlobs and ApplyPressureOffset. The other pieces have no GPU half for them yet and fail
-// kRunOnCallFailed, with nothing written: the forms with a blob buffer, ComputeBlockingMaterialVelocities,
-// ComputeCoupledPush, the forms with given velocities and the plain forms of ComputePressurePush, ComputeVolumeError,
-// ComputeOwnWeight and ComputeStartPressure. The forms of the Task 57-58 pieces fail right after the checks of the
-// equations and of the arrays, before any given buffer or any face is read on the host (a face and its buffers are GPU
-// memory there). A plain form still returns kBadInput first for equations that hold a sealed gas blob.
+// On the GPU: every form runs on equations that hold blocking-material faces, sealed gas blobs and free solids (the
+// GPU half is pressure/solve_pieces_gpu.h), and gives the CPU's bits: the faces and the pushes of a cell are gathered
+// by that cell's own thread in the CPU's order, a sealed gas blob and a free solid's push sums are sums by the
+// per-group rule of design step 20 (a thread for each blob, a thread for each group of a solid's pushes and one for the
+// tree), and no thread adds into another's value. The buffers the forms are given (a blob buffer, the material
+// velocities, the free-solid motions, the scale of the faces, the pushes) are GPU memory, checked by a thread for each
+// value, and the motion before pressure of the equations, which is the input's own CPU array, is copied to the GPU for
+// each call that reads it. A form fails with the failure of the CPU form on the same scene, the lowest failing item
+// first, and writes nothing it cannot finish. Two costs differ from the CPU's: a form that has no PressureBuffers
+// cannot list the connections by sealed gas blob again (the build of the ladder overwrites the list), so a blob's sum
+// scans the connections as the CPU does, blobs times connections; and each call builds a one-record state and, for the
+// given-velocity forms and ComputeBlockingMaterialVelocities, a small GPU buffer, so these forms are fit for the calls
+// outside the iterations, not for each iteration. CheckFlowImbalance has buffers and reuses theirs.
 //
 // The joint solve of velocity and pressure takes the material faces and the free solids as velocity unknowns, not
 // eliminated: CoupledVelocities gives their velocities to the forms below (the third group), whose cell equations then
@@ -164,10 +169,9 @@ ComputeStartPressure(const PressureEquations& equations, grid::CellValues<double
 // than the count: kBadInput, no output written (a buffer longer than the count keeps its other entries); a blob buffer
 // on another processor than the equations' while the count is above 0: kRunOnCallFailed. A blob connection's far end,
 // the air end of a connection to a sealed gas blob, is at q_j + reference_pressure, with q_j the blob's pressure
-// (GivenTerms::kLeftOut: the reference counts as zero). Equations on the GPU that hold a blob or a face fail
-// kRunOnCallFailed in these forms (see the paragraph on the GPU above); without either they do what the forms without a
-// blob buffer do and read no blob value. The cell values are those of the forms without a blob buffer, bit for bit,
-// for equations with no blob.
+// (GivenTerms::kLeftOut: the reference counts as zero). Without a blob they do what the forms without a blob buffer do
+// and read no blob value. The cell values are those of the forms without a blob buffer, bit for bit, for equations with
+// no blob.
 
 // As ComputePressurePush above, with the far end of each blob connection at sealed_gas_pressure[j] +
 // reference_pressure (kIncluded) or sealed_gas_pressure[j] (kLeftOut).
@@ -178,8 +182,8 @@ ComputeStartPressure(const PressureEquations& equations, grid::CellValues<double
 //   gives 1 x 1 x (0.25 - 0.6) = -0.35 N s and kLeftOut -0.25 N s.
 // Requires: as ComputePressurePush above; `sealed_gas_pressure` holds a finite value for each blob.
 // Fails: as ComputePressurePush above, with kBadInput for a blob buffer shorter than the blob count or a blob
-//        pressure that is not finite, and not for the blobs of the equations; kRunOnCallFailed also for equations on
-//        the GPU that hold a face or a blob. On failure `push` holds unspecified values.
+//        pressure that is not finite, and not for the blobs of the equations. On failure `push` holds unspecified
+//        values.
 std::expected<void, PressureFailure> ComputePressurePush(
     const PressureEquations& equations,
     const grid::CellValues<double>& pressure,
@@ -200,8 +204,7 @@ std::expected<void, PressureFailure> ComputePressurePush(
 // Requires: as ComputeVolumeError above; the two blob buffers are not one array.
 // Fails: as ComputeVolumeError above, with kBadInput for a blob buffer shorter than the blob count, a blob pressure
 //        that is not finite, or both blob buffers being one array; kNotFinite also for a blob's error (cell_index the
-//        blob's first cell); kRunOnCallFailed also for equations on the GPU that hold a face or a blob. On failure
-//        both outputs hold unspecified values.
+//        blob's first cell). On failure both outputs hold unspecified values.
 std::expected<void, PressureFailure> ComputeVolumeError(
     const PressureEquations& equations,
     const grid::CellValues<double>& pressure,
@@ -220,8 +223,8 @@ std::expected<void, PressureFailure> ComputeVolumeError(
 //   gives 3.
 // Requires: as ComputeOwnWeight above.
 // Fails: as ComputeOwnWeight above, with kBadInput for a blob buffer shorter than the blob count and not for the blobs
-//        of the equations; kNotFinite also for a blob's weight (cell_index the blob's first cell); kRunOnCallFailed
-//        also for equations on the GPU that hold a face or a blob. On failure both outputs hold unspecified values.
+//        of the equations; kNotFinite also for a blob's weight (cell_index the blob's first cell). On failure both
+//        outputs hold unspecified values.
 std::expected<void, PressureFailure> ComputeOwnWeight(
     const PressureEquations& equations,
     const grid::FaceValues<double>* connection_scale,
@@ -235,8 +238,7 @@ std::expected<void, PressureFailure> ComputeOwnWeight(
 // Example: a blob carried at 0.3 Pa: sealed_gas_pressure[0] = 0.3.
 // Requires: as ComputeStartPressure above.
 // Fails: as ComputeStartPressure above, with kBadInput for a blob buffer shorter than the blob count and not for the
-//        blobs of the equations; kRunOnCallFailed also for equations on the GPU that hold a face or a blob. On failure
-//        both outputs hold unspecified values.
+//        blobs of the equations. On failure both outputs hold unspecified values.
 std::expected<void, PressureFailure> ComputeStartPressure(
     const PressureEquations& equations,
     grid::CellValues<double>& pressure,
@@ -254,11 +256,13 @@ std::expected<void, PressureFailure> ComputeStartPressure(
 //   a finite value in the cell of each solved end of a face; `velocity_after_pressure` holds one value for each face.
 // Fails: kWrongStageOrder   `equations` is not the build its buffers hold
 //        kWrongGridVersion  `pressure` is bound to another grid version or block count
-//        kRunOnCallFailed   the equations and `pressure` are not on one processor that can run; the equations are on
-//                           the GPU and hold faces or blobs (checked first, nothing is read)
+//        kRunOnCallFailed   the equations and `pressure` are not on one processor that can run
 //        kBadInput          `velocity_after_pressure` does not hold one value for each face (nothing is written)
 //        kNotFinite         a velocity that is not finite (face_piece_index the face's piece)
-//        On failure `velocity_after_pressure` holds unspecified values, except for kBadInput.
+//        On failure `velocity_after_pressure` holds unspecified values, except for kBadInput (on the GPU it is not
+//        written on any failure: the velocities are computed in GPU memory and copied after the check).
+// `velocity_after_pressure` is CPU memory on either processor, as
+// SolvedArrays::blocking_material_velocity_after_pressure.
 std::expected<void, PressureFailure> ComputeBlockingMaterialVelocities(
     const PressureEquations& equations,
     const grid::CellValues<double>& pressure,
@@ -281,10 +285,9 @@ std::expected<void, PressureFailure> ComputeBlockingMaterialVelocities(
 //   faces for blocking_material_velocity, F for free_solid_motion); when a buffer holds fewer values than its count
 //   (one for each BlockingMaterialFace, or 6 F; a longer buffer keeps its other entries); when GivenTerms::kIncluded
 //   meets F > 0 and the equations' free_solid_motion_before_pressure does not hold 6 F numbers (it is empty); or for a
-//   value that is not finite (face_piece_index the face's piece for a material velocity). kRunOnCallFailed when a
-//   buffer that is read or written is on another processor than the equations; the equations on the GPU that hold a
-//   face or a blob, or free solids (free-solid motions are read on the CPU only), before any read of a given buffer.
-//   A null pointer with a count of 0 is accepted.
+//   value that is not finite (face_piece_index the face's piece for a material velocity; the lowest face or entry
+//   fails, on the GPU too). kRunOnCallFailed when a buffer that is read or written is on another processor than the
+//   equations. A null pointer with a count of 0 is accepted.
 // Requires: every buffer is on the equations' processor.
 struct CoupledVelocities {
   const Buffer<double>* blocking_material_velocity = nullptr;  // m/s along +axis, one for each BlockingMaterialFace.
@@ -341,9 +344,9 @@ std::expected<void, PressureFailure> ComputeVolumeError(
 //   unchanged.
 // Fails: kWrongStageOrder   `equations` is not the build its buffers hold
 //        kWrongGridVersion  `pressure` is bound to another grid version or block count
-//        kRunOnCallFailed   the equations and `pressure` are not on one processor that can run; the equations are on
-//                           the GPU and hold a face, a blob or a free solid, checked before any buffer is read; a
-//                           buffer that is used is on another processor
+//        kRunOnCallFailed   the equations and `pressure` are not on one processor that can run; a buffer that is used
+//        is
+//                           on another processor
 //        kBadInput          a buffer shorter than its count, or the two buffers are one array (nothing is written); a
 //                           push that names a solid or an equation out of range (magnitude the push index)
 //        kNotFinite         a push that is not finite (face_piece_index the face's piece for a face)
