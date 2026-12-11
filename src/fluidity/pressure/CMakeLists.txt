@@ -468,6 +468,7 @@ fluidity_add_test_library(
   testing/coupled_scenes.cc
   testing/carried_pressure_scenes.cc
   testing/corner_places_reference.cc
+  testing/coupling_scene_steps.cc
   testing/curvature_cells_reference.cc
   testing/distance_to_surface_scenes.cc
   testing/drop_scenes.cc
@@ -493,6 +494,12 @@ fluidity_add_test(
 fluidity_add_test(
   pressure_corner_places_reference_test
   SOURCES testing/corner_places_reference.test.cc
+  LABEL cpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_coupling_scene_steps_test
+  SOURCES testing/coupling_scene_steps.test.cc
   LABEL cpu
   LINKS fluidity_pressure_test_support
 )

@@ -13,7 +13,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <expected>
 #include <memory>
 #include <span>
 #include <utility>
@@ -28,13 +27,10 @@
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
-#include "fluidity/pressure/pressure_buffers.h"
-#include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
-#include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
-#include "fluidity/pressure/testing/held_values.h"
+#include "fluidity/pressure/testing/coupling_scene_steps.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
@@ -47,38 +43,7 @@ const SolveSettings kDefaultSettings;
 constexpr double kGravity = kEquationGravity;  // m/s2.
 constexpr double kWaterDensity = kEquationDensity;  // kg/m3.
 
-// ---- The arrays and the solve of one step ----
-
-// The arrays one solve writes, with the memory they live in. Held by a unique_ptr, so the pointers in `arrays` stay
-// valid.
-struct SolveOutputs {
-  HeldCellValues<double> pressure;  // Pa.
-  HeldFaceValues<double> velocity;  // m/s along +axis.
-  std::vector<double> material_velocity;  // m/s along +axis, one per blocking-material face.
-  SolvedArrays arrays;
-};
-
-std::unique_ptr<SolveOutputs> BuildSolveOutputs(const grid::StaggeredGrid& staggered_grid, std::size_t face_count) {
-  auto pressure = BuildHeldCellValues<double>(staggered_grid, 0.0);
-  auto velocity = BuildHeldFaceValues<double>(staggered_grid, 0.0);
-  if (!pressure.has_value() || !velocity.has_value()) {
-    return nullptr;
-  }
-  auto outputs = std::make_unique<SolveOutputs>();
-  outputs->pressure = std::move(*pressure);
-  outputs->velocity = std::move(*velocity);
-  outputs->material_velocity.assign(face_count, 0.0);
-  outputs->arrays = {
-      .pressure = &outputs->pressure.values,
-      .velocity_after_pressure = &outputs->velocity.values,
-      .blocking_material_velocity_after_pressure = std::span<double>(outputs->material_velocity),
-  };
-  return outputs;
-}
-
-std::size_t ComputeFacePlaceCount(const grid::StaggeredGrid& staggered_grid) {
-  return std::size_t{staggered_grid.counts().cell_blocks} * grid::kFacePlacesPerBlock;
-}
+// ---- The solve of one step ----
 
 // The cell place whose centre is within 1e-9 m of `centre`, or kNoIndex.
 std::uint32_t FindCellPlaceAt(const grid::StaggeredGrid& staggered_grid, Vec3 centre) {
@@ -98,13 +63,6 @@ std::uint32_t FindCellPlaceAt(const grid::StaggeredGrid& staggered_grid, Vec3 ce
   return grid::kNoIndex;
 }
 
-// What one solve of a step measured.
-struct StepSolution {
-  bool solved = false;
-  SolveResult result;
-  std::vector<std::uint32_t> connection_pieces;  // The face places that were connections of the solve.
-};
-
 // Builds the equations of `scene` with `faces` and solves them into `outputs`. The step lasts `step_duration` seconds.
 StepSolution SolveStep(
     EquationScene& scene,
@@ -115,53 +73,13 @@ StepSolution SolveStep(
   EquationInputs inputs = scene.inputs();
   inputs.geometry.step_duration = step_duration;
   inputs.blocking_material_faces = faces;
-  PressureBuffers& buffers = *scene.held.buffers;
-  const std::expected<PressureEquations, PressureFailure> equations = BuildPressureEquations(inputs, buffers);
-  EXPECT_TRUE(equations.has_value());
-  if (!equations.has_value()) {
-    return {};
-  }
-  const std::expected<SolveResult, PressureFailure> result =
-      SolvePressure(*equations, kDefaultSettings, nullptr, outputs.arrays, buffers);
-  EXPECT_TRUE(result.has_value());
-  if (!result.has_value()) {
-    return {};
-  }
-  StepSolution solution = {.solved = true, .result = *result, .connection_pieces = {}};
-  const PressureArrays& arrays = ToPressureArrays(buffers);
-  for (std::uint32_t index = 0; index < equations->connection_count; ++index) {
-    solution.connection_pieces.push_back(arrays.connections.data()[index].face_piece_index.value);
-  }
-  return solution;
+  return SolveEquationInputs(scene, inputs, kDefaultSettings, outputs);
 }
 
 // Sets velocity_before_pressure of every face place of `scene` to the carried velocity plus the pull of gravity on the
 // Z faces over `step_duration`. `carried_velocity` is empty for a liquid at rest, and else one value per face place.
 void ApplyGravityToVelocity(EquationScene& scene, std::span<const double> carried_velocity, double step_duration) {
-  const grid::StaggeredGrid& staggered_grid = scene.test_grid.grid;
-  const std::size_t face_place_count = ComputeFacePlaceCount(staggered_grid);
-  for (std::size_t place = 0; place < face_place_count; ++place) {
-    const grid::FacePlaceIndex face{static_cast<std::uint32_t>(place)};
-    double velocity = carried_velocity.empty() ? 0.0 : carried_velocity[place];
-    if (grid::ToAxis(face) == Axis::kZ) {
-      velocity -= kGravity * step_duration;
-    }
-    scene.arrays.velocity_before_pressure.data()[place] = velocity;
-  }
-}
-
-// The velocity after pressure at the connections of a solve, to carry to the next step, and 0 at every other face
-// place: a piece that was no connection keeps its velocity before pressure, which holds no flow to carry.
-std::vector<double> CopyConnectionVelocity(
-    const grid::StaggeredGrid& staggered_grid,
-    const SolveOutputs& outputs,
-    const StepSolution& solution
-) {
-  std::vector<double> copy(ComputeFacePlaceCount(staggered_grid), 0.0);
-  for (const std::uint32_t place : solution.connection_pieces) {
-    copy[place] = outputs.velocity.values.data()[place];
-  }
-  return copy;
+  ApplyVelocityBeforePressure(scene, carried_velocity, {.gravity_change = -kGravity * step_duration});
 }
 
 // ---- Water on a snow layer ----
@@ -371,7 +289,8 @@ CoupledRun BuildCoupledRestRun(const RestSetup& setup, const RestRunSettings& se
   std::vector<BlockingMaterialFace> faces =
       BuildBlockingMaterialFacesForTest(staggered_grid, scene->geometry, setup.face_mass, 0.0);
   EXPECT_EQ(faces.size(), kRestFaceCount);
-  std::unique_ptr<SolveOutputs> outputs = BuildSolveOutputs(staggered_grid, faces.size());
+  std::unique_ptr<SolveOutputs> outputs =
+      BuildSolveOutputs(staggered_grid, {.blocking_material_face_count = faces.size()});
   const std::uint32_t lowest_cell = FindCellPlaceAt(staggered_grid, {.x = 0.025, .y = 0.025, .z = 0.125});
   const std::uint32_t second_cell = FindCellPlaceAt(staggered_grid, {.x = 0.025, .y = 0.025, .z = 0.175});
   EXPECT_NE(lowest_cell, grid::kNoIndex);
@@ -423,7 +342,7 @@ CoupledRun BuildCoupledRestRun(const RestSetup& setup, const RestRunSettings& se
     run.layer_top_pressure.push_back((1.5 * lowest_pressure) - (0.5 * second_pressure));
     run.push_relative_error.push_back(push_relative_error);
     run.push_error.push_back(push_error);
-    carried_velocity = CopyConnectionVelocity(staggered_grid, *outputs, solution);
+    carried_velocity = CopyConnectionVelocity(staggered_grid, *outputs, solution.connection_pieces);
   }
   run.ok = true;
   return run;
@@ -452,7 +371,7 @@ LaggedRun BuildLaggedRestRun(const RestSetup& setup, const RestRunSettings& sett
       return run;
     }
     const grid::StaggeredGrid& staggered_grid = scene->test_grid.grid;
-    std::unique_ptr<SolveOutputs> outputs = BuildSolveOutputs(staggered_grid, 0);
+    std::unique_ptr<SolveOutputs> outputs = BuildSolveOutputs(staggered_grid, {});
     const std::uint32_t lowest_cell = FindCellPlaceAt(staggered_grid, {.x = 0.025, .y = 0.025, .z = 0.125});
     if (outputs == nullptr || lowest_cell == grid::kNoIndex) {
       return run;
@@ -462,7 +381,7 @@ LaggedRun BuildLaggedRestRun(const RestSetup& setup, const RestRunSettings& sett
     if (!solution.solved) {
       return run;
     }
-    carried_velocity = CopyConnectionVelocity(staggered_grid, *outputs, solution);
+    carried_velocity = CopyConnectionVelocity(staggered_grid, *outputs, solution.connection_pieces);
     const double pressure = outputs->pressure.values.data()[lowest_cell];
     const double acceleration =
         ((-kSpringStiffness * extension) - (setup.face_mass * kGravity) - (setup.face_area * pressure))
@@ -652,7 +571,8 @@ FloatingRun BuildCoupledBathRun(const BathSetup& setup, const BathRunSettings& s
     if (faces.size() != kLayerFaceCount) {
       return run;
     }
-    std::unique_ptr<SolveOutputs> outputs = BuildSolveOutputs(staggered_grid, faces.size());
+    std::unique_ptr<SolveOutputs> outputs =
+        BuildSolveOutputs(staggered_grid, {.blocking_material_face_count = faces.size()});
     const std::uint32_t bottom_cell =
         FindCellPlaceAt(staggered_grid, {.x = 0.0125, .y = 0.0125, .z = setup.bottom_cell_centre_height});
     if (outputs == nullptr || bottom_cell == grid::kNoIndex) {
@@ -699,7 +619,7 @@ FloatingRun BuildCoupledBathRun(const BathSetup& setup, const BathRunSettings& s
     run.bottom_height.push_back(mean_after_bottom);
     run.surface_height.push_back(free_surface);
     run.bottom_cell_pressure.push_back(outputs->pressure.values.data()[bottom_cell]);
-    carried_velocity = CopyConnectionVelocity(staggered_grid, *outputs, solution);
+    carried_velocity = CopyConnectionVelocity(staggered_grid, *outputs, solution.connection_pieces);
   }
   run.ok = true;
   return run;
@@ -728,7 +648,7 @@ LaggedBathRun BuildLaggedBathRun(const BathSetup& setup, const BathRunSettings& 
       return run;
     }
     const grid::StaggeredGrid& staggered_grid = scene->test_grid.grid;
-    std::unique_ptr<SolveOutputs> outputs = BuildSolveOutputs(staggered_grid, 0);
+    std::unique_ptr<SolveOutputs> outputs = BuildSolveOutputs(staggered_grid, {});
     if (outputs == nullptr) {
       return run;
     }
@@ -737,7 +657,7 @@ LaggedBathRun BuildLaggedBathRun(const BathSetup& setup, const BathRunSettings& 
     if (!solution.solved) {
       return run;
     }
-    carried_velocity = CopyConnectionVelocity(staggered_grid, *outputs, solution);
+    carried_velocity = CopyConnectionVelocity(staggered_grid, *outputs, solution.connection_pieces);
     double mean_velocity = 0.0;
     for (std::size_t column = 0; column < kLayerFaceCount; ++column) {
       const std::size_t column_x = column % 8;

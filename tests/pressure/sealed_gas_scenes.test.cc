@@ -13,7 +13,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <expected>
 #include <memory>
 #include <numbers>
 #include <span>
@@ -29,12 +28,10 @@
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
-#include "fluidity/pressure/pressure_buffers.h"
-#include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
-#include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
+#include "fluidity/pressure/testing/coupling_scene_steps.h"
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
@@ -188,33 +185,6 @@ std::unique_ptr<GasScene> BuildGasScene(const GasBoxLayout& layout, double cell_
 
 // ---- One solve ----
 
-// The arrays one solve writes, with the memory they live in. Held by a unique_ptr, so the pointers in `arrays` stay
-// valid.
-struct SolveOutputs {
-  HeldCellValues<double> pressure;  // Pa above the atmosphere.
-  HeldFaceValues<double> velocity;  // m/s along +axis.
-  std::vector<double> sealed_gas_pressure;  // Pa above the atmosphere, one per blob.
-  SolvedArrays arrays;
-};
-
-std::unique_ptr<SolveOutputs> BuildSolveOutputs(const grid::StaggeredGrid& staggered_grid, std::size_t blob_count) {
-  auto pressure = BuildHeldCellValues<double>(staggered_grid, 0.0);
-  auto velocity = BuildHeldFaceValues<double>(staggered_grid, 0.0);
-  if (!pressure.has_value() || !velocity.has_value()) {
-    return nullptr;
-  }
-  auto outputs = std::make_unique<SolveOutputs>();
-  outputs->pressure = std::move(*pressure);
-  outputs->velocity = std::move(*velocity);
-  outputs->sealed_gas_pressure.assign(blob_count, 0.0);
-  outputs->arrays = {
-      .pressure = &outputs->pressure.values,
-      .velocity_after_pressure = &outputs->velocity.values,
-      .sealed_gas_pressure = std::span<double>(outputs->sealed_gas_pressure),
-  };
-  return outputs;
-}
-
 // How the gas enters one solve.
 enum class GasCoupling : std::uint8_t {
   kSealedBlob,  // The gas is one more unknown of the solve.
@@ -242,74 +212,7 @@ std::vector<std::uint32_t> SolveStep(
     inputs.gas_pressure_above_atmosphere = &gas.tracked_pressure.values;
     inputs.holds_tracked_gas = &gas.holds_tracked_gas.values;
   }
-  PressureBuffers& buffers = *scene.held.buffers;
-  const std::expected<PressureEquations, PressureFailure> equations = BuildPressureEquations(inputs, buffers);
-  EXPECT_TRUE(equations.has_value());
-  if (!equations.has_value()) {
-    return {};
-  }
-  const std::expected<SolveResult, PressureFailure> result =
-      SolvePressure(*equations, kSolveSettings, nullptr, outputs.arrays, buffers);
-  EXPECT_TRUE(result.has_value());
-  if (!result.has_value()) {
-    return {};
-  }
-  std::vector<std::uint32_t> connection_pieces;
-  connection_pieces.reserve(equations->connection_count);
-  const PressureArrays& arrays = ToPressureArrays(buffers);
-  for (std::uint32_t index = 0; index < equations->connection_count; ++index) {
-    connection_pieces.push_back(arrays.connections.data()[index].face_piece_index.value);
-  }
-  return connection_pieces;
-}
-
-std::size_t ComputeFacePlaceCount(const grid::StaggeredGrid& staggered_grid) {
-  return std::size_t{staggered_grid.counts().cell_blocks} * grid::kFacePlacesPerBlock;
-}
-
-// The velocity of the Z faces that a step starts from.
-struct ZFaceVelocity {
-  double start_velocity = 0;  // m/s along +z: on every Z face when no velocity is carried.
-  double gravity_change = 0;  // m/s along +z, added to every Z face: -g dt, or 0 without gravity.
-};
-
-// Sets velocity_before_pressure of every face place of `scene`: `carried_velocity` when it is not empty (one value per
-// face place), else `z_face.start_velocity` on the Z faces and 0 elsewhere, plus `z_face.gravity_change` on the Z
-// faces.
-void ApplyVelocityBeforePressure(
-    EquationScene& scene,
-    std::span<const double> carried_velocity,
-    const ZFaceVelocity& z_face
-) {
-  const std::size_t face_place_count = ComputeFacePlaceCount(scene.test_grid.grid);
-  for (std::size_t place = 0; place < face_place_count; ++place) {
-    const grid::FacePlaceIndex face{static_cast<std::uint32_t>(place)};
-    const bool is_z_face = grid::ToAxis(face) == Axis::kZ;
-    double velocity = 0.0;
-    if (!carried_velocity.empty()) {
-      velocity = carried_velocity[place];
-    } else if (is_z_face) {
-      velocity = z_face.start_velocity;
-    }
-    if (is_z_face) {
-      velocity += z_face.gravity_change;
-    }
-    scene.arrays.velocity_before_pressure.data()[place] = velocity;
-  }
-}
-
-// The velocity after pressure at the connections of a solve, to carry to the next step, and 0 at every other face
-// place: a piece that was no connection holds no flow to carry.
-std::vector<double> CopyConnectionVelocity(
-    const grid::StaggeredGrid& staggered_grid,
-    const SolveOutputs& outputs,
-    std::span<const std::uint32_t> connection_pieces
-) {
-  std::vector<double> copy(ComputeFacePlaceCount(staggered_grid), 0.0);
-  for (const std::uint32_t place : connection_pieces) {
-    copy[place] = outputs.velocity.values.data()[place];
-  }
-  return copy;
+  return SolveEquationInputs(scene, inputs, kSolveSettings, outputs).connection_pieces;
 }
 
 // ---- The column of water under a gas pocket ----
@@ -391,7 +294,7 @@ ColumnRun BuildCoupledColumnRun(const ColumnSetup& setup, const ColumnRunSetting
     return run;
   }
   const grid::StaggeredGrid& staggered_grid = gas_scene->scene->test_grid.grid;
-  std::unique_ptr<SolveOutputs> outputs = BuildSolveOutputs(staggered_grid, 1);
+  std::unique_ptr<SolveOutputs> outputs = BuildSolveOutputs(staggered_grid, {.sealed_gas_blob_count = 1});
   const GasCells& gas = *gas_scene->gas;
   EXPECT_EQ(gas.cell_places.size(), 24U);
   EXPECT_EQ(gas.interface_places.size(), 4U);
@@ -443,7 +346,7 @@ ColumnRun BuildLaggedColumnRun(const ColumnSetup& setup, const ColumnRunSettings
     return run;
   }
   const grid::StaggeredGrid& staggered_grid = gas_scene->scene->test_grid.grid;
-  std::unique_ptr<SolveOutputs> outputs = BuildSolveOutputs(staggered_grid, 0);
+  std::unique_ptr<SolveOutputs> outputs = BuildSolveOutputs(staggered_grid, {});
   GasCells& gas = *gas_scene->gas;
   if (outputs == nullptr || gas.interface_places.size() != 4) {
     return run;
@@ -606,7 +509,7 @@ TEST(PressureScene, SealedGasHeatedAboveStillWater_RisesInTheSameSolve) {
   std::unique_ptr<GasScene> gas_scene = BuildGasScene(layout, kHeatedCellWidth, kHeatedCellCount);
   ASSERT_NE(gas_scene, nullptr);
   const grid::StaggeredGrid& staggered_grid = gas_scene->scene->test_grid.grid;
-  std::unique_ptr<SolveOutputs> outputs = BuildSolveOutputs(staggered_grid, 1);
+  std::unique_ptr<SolveOutputs> outputs = BuildSolveOutputs(staggered_grid, {.sealed_gas_blob_count = 1});
   ASSERT_NE(outputs, nullptr);
   const GasCells& gas = *gas_scene->gas;
   ASSERT_EQ(gas.cell_places.size(), 64U);
