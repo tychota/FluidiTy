@@ -180,6 +180,24 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  dense_reference_functional_test
+  SOURCES
+  dense_reference.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+# The cases the exact reference wrote (reference/pressure/dense_cell_equations.py).
+target_compile_definitions(
+  dense_reference_functional_test
+  PRIVATE
+    FLUIDITY_DENSE_CELL_EQUATIONS_CASES_PATH="${CMAKE_CURRENT_SOURCE_DIR}/data/dense_cell_equations_cases.txt"
+)
+
+fluidity_add_test(
   distance_to_surface_on_gpu_functional_test
   SOURCES
   distance_to_surface_on_gpu.test.cc
