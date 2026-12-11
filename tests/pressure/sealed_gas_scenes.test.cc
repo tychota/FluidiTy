@@ -444,9 +444,13 @@ TEST(PressureScene, SealedGasAboveColumn_PeriodIsSpringPeriod) {
     EXPECT_LE(largest_in_period[period], largest_in_period[period - 1]) << "period " << period;
   }
   // Each step multiplies the size of the oscillation by 1 / sqrt(1 + (omega dt)^2), to 1e-4. The ratio's error grows
-  // with the step count, as the size falls from 1e-4 m/s and the solve's error stays: measured in the debug build it is
-  // 3e-7 at step 100, 6e-6 at step 500 and first passes 1e-4 near step 1100. So 500 steps (about 8 periods) are
-  // checked, 16 times inside the tolerance.
+  // with the step count, and the cause is the gas update, not the solve and not round-off. Each step linearizes the
+  // adiabat about that step's carried pressure p0 and volume V. The dropped term is of order p0 (dt A u / V)^2 and
+  // always has the same sign, so the carried pressure ends about 8e-6 Pa below the adiabat. That moves the spring's
+  // centre by about 8.4e-12 m, which is about 5.8e-10 m/s at omega. The size measures from the centre at 0, so the
+  // offset stays in the ratio, while the size falls by 0.99504 a step from 1e-4 m/s and meets the offset near step
+  // 1000. Measured in the debug build the ratio's error is 3e-7 at step 100, 6e-6 at step 500 and above 1e-4 from about
+  // step 1100. So 500 steps (about 8 periods) are checked, with about 17 times room inside the tolerance.
   const std::size_t factor_check_step_count = 500;
   ASSERT_LE(factor_check_step_count, static_cast<std::size_t>(step_count));
   for (std::size_t step = 0; step < factor_check_step_count; ++step) {
@@ -475,11 +479,12 @@ TEST(PressureScene, SealedGasAboveColumn_StableWhereLagGrows) {
     EXPECT_LE(std::abs(run.velocity[step + 1]), std::max(std::abs(run.velocity[step]), velocity_bound))
         << "step " << step + 1;
   }
-  // The size falls by 1 / sqrt(17) a step from 1e-9 m/s, to 1e-4 of that. The stop rule leaves up to velocity_bound, so
-  // the ratio is certain at 1e-4 only while the sizes are far above it. Steps 1 and 2 divide sizes of 2.4e-10 and
-  // 5.9e-11 m/s into the ratio, which are 1200 and 300 times velocity_bound; measured, their ratios are within 1.4e-6
-  // and 1.0e-6 of the factor. Steps 3 and 4 (sizes 1.4e-11 and 3.5e-12 m/s, 70 and 17 times velocity_bound)
-  // measure 2.6e-5 and 2.7e-5 but the bound would allow more, so they are not checked.
+  // The size falls by 1 / sqrt(17) a step from 1e-9 m/s, to 1e-4 of that. The stop rule leaves up to velocity_bound,
+  // which would allow a ratio error of 8e-4 at step 1 and 4e-3 at step 2, so the bound does not guarantee 1e-4 here.
+  // The check on steps 1 and 2 rests on the measurement: the sizes are 2.4e-10 and 5.9e-11 m/s, and their ratios are
+  // within 1.4e-6 and 1.0e-6 of the factor, about 70 times inside the tolerance, because the conjugate gradient ends
+  // far past its stop rule. Steps 3 and 4 (sizes 1.4e-11 and 3.5e-12 m/s) measure 2.6e-5 and 2.7e-5, so they are not
+  // checked.
   for (std::size_t step = 0; step < 2; ++step) {
     const double ratio = ComputeOscillatorSize(run, setup, step + 1) / ComputeOscillatorSize(run, setup, step);
     EXPECT_NEAR(ratio, factor, 1e-4 * factor) << "step " << step + 1;
@@ -496,8 +501,11 @@ TEST(PressureScene, SealedGasAboveColumn_StableWhereLagGrows) {
   // is at the atmosphere and the column has not moved), so its ratio is 1. Step 2 is the transient from rest: the gas
   // force on the column enters at full size and the ratio is 1 - h^2 = -15, 7.7 % from the growth, so it is checked
   // against that value alone. The ratio reaches the growth only on steps 3 to 5 (-13.933, -13.928, -13.928).
+  // The step 1 tolerance of 1e-6 is tighter than the stop rule guarantees (2e-13 / 1e-9 = 2e-4). It holds because the
+  // start velocity already has no volume error, so that solve has nothing to correct.
+  const double step_two_ratio = 1.0 - (omega_dt * omega_dt);  // 1: -15.
   EXPECT_NEAR(lagged.velocity[1] / lagged.velocity[0], 1.0, 1e-6);
-  EXPECT_NEAR(lagged.velocity[2] / lagged.velocity[1], 1.0 - (omega_dt * omega_dt), 1e-4 * 15.0);
+  EXPECT_NEAR(lagged.velocity[2] / lagged.velocity[1], step_two_ratio, 1e-4 * std::abs(step_two_ratio));
   for (std::size_t step = 3; step <= 5; ++step) {
     EXPECT_NEAR(std::abs(lagged.velocity[step] / lagged.velocity[step - 1]), lagged_growth, 0.01 * lagged_growth)
         << "step " << step;
