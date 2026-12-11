@@ -10,25 +10,28 @@ import Mathlib.Tactic
 
 The pressure equations of a step have one unknown per equation cell. They are built from two kinds of connection:
 
-* a weighted pair joins two cells: a connection between two equation cells, or a material face with a solved cell
-  at both ends. Its weight is the flow per pressure, in m3/(Pa s), and is positive;
+* a weighted pair joins two cells: a connection between two equation cells, or a material face with an equation
+  cell at both ends. Its weight is the flow per pressure, in m3/(Pa s), and is positive;
 * a weighted single end joins one cell to something that is not an unknown: a connection to a reference end, the
-  squeeze allowance of a cell, or a material face with one solved end (that end counts as a reference end). Its
+  squeeze allowance of a cell, or a material face with an equation cell at one end only (the other end counts as a reference end). Its
   weight is also positive, in m3/(Pa s).
 
 The equation of cell `i` is the sum, over the pairs, of the pair weight times the pressure difference, signed `+` at
 the first cell and `-` at the second, plus the sum, over the single ends at `i`, of the end weight times the
 pressure of `i`. A blob is a connected component of the graph of pairs. A blob is free when none of its cells has a
-single end. The sealed gas elimination is not part of this model: the schur test and the dense reference cover it.
+single end. The sealed gas elimination is not part of this model: the Schur test and the dense reference cover it.
+The terms that join blobs through a cell pushing one free solid are not pairs or single ends either, so they are
+outside the model too.
 
+* `pressure_equations_symmetric`: the equations are symmetric: `x . action y = y . action x` for every two fields.
 * `pressure_equations_positive_semidefinite`: the quadratic form of the equations never goes below zero.
 * `pressure_equations_null_space_is_blob_constants`: the null space of the equations is exactly the pressures that
   are constant on each free blob and zero on every blob that has a single end.
 * `pressure_equations_solvable_iff_blob_sums_vanish`: the equations have a solution exactly when the right side
   sums to zero on each free blob.
 
-Step 16 relies on these three claims for every possible grid, which tests can only try on some grids. The proof is over exact
-real numbers. It has no pin theorem: a free blob is solved up to its constant and the solve fixes that constant
+Step 16 relies on these claims for every possible grid, which tests can only try on some grids. The proof is
+over exact real numbers. It has no pin theorem: a free blob is solved up to its constant and the solve fixes that constant
 outside the proof.
 -/
 
@@ -246,12 +249,6 @@ theorem pressure_equations_null_space_is_blob_constants (pressure : Fin cellCoun
         rw [zero, zero_mul]
     simp only [PressureEquations.action, mul_assoc, pairs, mul_zero, Finset.sum_const_zero, ends, add_zero]
 
--- A blob constant is zero at every cell of a blob that has a single end.
-private theorem blobConstants_zero_of_end (pressure : Fin cellCount → ℝ)
-    (constant : equations.BlobConstants pressure) (i : Fin cellCount) (hasEnd : equations.BlobHasEnd i) :
-    pressure i = 0 :=
-  constant.2 i hasEnd
-
 private def blobSetoid : Setoid (Fin cellCount) where
   r := equations.SameBlob
   iseqv := Relation.EqvGen.is_equivalence _
@@ -260,7 +257,6 @@ private def blobSetoid : Setoid (Fin cellCount) where
 private theorem blobConstants_orthogonal (rightSide pressure : Fin cellCount → ℝ)
     (vanish : equations.BlobSumsVanish rightSide) (constant : equations.BlobConstants pressure) :
     ∑ i, pressure i * rightSide i = 0 := by
-  classical
   let blob := Quotient.mk (blobSetoid equations)
   let : Fintype (Quotient (blobSetoid equations)) := Fintype.ofFinite _
   rw [← Finset.sum_fiberwise Finset.univ blob (fun i => pressure i * rightSide i)]
@@ -287,7 +283,7 @@ private theorem blobConstants_orthogonal (rightSide pressure : Fin cellCount →
     rw [factor]
     by_cases free : equations.BlobIsFree i
     · rw [vanish i free, mul_zero]
-    · rw [blobConstants_zero_of_end equations pressure constant i (not_not.mp free), zero_mul]
+    · rw [constant.2 i (not_not.mp free), zero_mul]
 
 -- The indicator of a free blob is a blob constant, so the equations map it to zero.
 private theorem blob_indicator_null (i : Fin cellCount) (free : equations.BlobIsFree i) :
@@ -345,21 +341,26 @@ private theorem bilinear (x y : Fin cellCount → ℝ) :
       intro p _
       ring
 
+/-- The equations are symmetric: the dot product of `x` with the action on `y` equals the dot product of `y` with the
+action on `x`, for every two pressure fields (units m3/s times Pa). Backs design step 16, whose solve relies on it. -/
+theorem pressure_equations_symmetric (x y : Fin cellCount → ℝ) :
+    ∑ i, x i * equations.action y i = ∑ i, y i * equations.action x i := by
+  rw [bilinear, bilinear]
+  congr 1 <;> apply Finset.sum_congr rfl <;> intro i _ <;> ring
+
 private theorem actionMap_symmetric : (actionMap equations).IsSymmetric := by
   intro x y
   simp only [PiLp.inner_apply, RCLike.inner_apply, conj_trivial]
   change (∑ i, y i * equations.action x i) = ∑ i, equations.action y i * x i
   simp_rw [mul_comm (equations.action y _)]
-  rw [bilinear, bilinear]
-  congr 1 <;> apply Finset.sum_congr rfl <;> intro i _ <;> ring
+  exact pressure_equations_symmetric equations y x
 
 /-- The equations are solvable exactly when the right side sums to zero on each free blob: a pressure field with
 `action pressure = rightSide` exists if and only if, for every free blob, the sum of `rightSide` over its cells is
-zero. A blob with a single end is always solvable. The right side is the volume error of the cells, m3/s. Backs
+zero. A blob with a single end is always solvable. The right side of the cell equations is in m3/s. Backs
 design step 16. -/
 theorem pressure_equations_solvable_iff_blob_sums_vanish (rightSide : Fin cellCount → ℝ) :
     (∃ pressure, ∀ i, equations.action pressure i = rightSide i) ↔ equations.BlobSumsVanish rightSide := by
-  classical
   let map := actionMap equations
   let target : EuclideanSpace ℝ (Fin cellCount) := WithLp.toLp 2 rightSide
   have rangeNull : (LinearMap.ker map)ᗮ = LinearMap.range map := by

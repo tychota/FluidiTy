@@ -244,6 +244,7 @@ PROOF_MODULES = ("Fluidity.Merge", "Fluidity.PressureEquations")
 PROOF_THEOREMS = (
     "merge_preserves_moments_and_bounds_energy",
     "merge_preserves_volume_inventories",
+    "pressure_equations_symmetric",
     "pressure_equations_positive_semidefinite",
     "pressure_equations_null_space_is_blob_constants",
     "pressure_equations_solvable_iff_blob_sums_vanish",
