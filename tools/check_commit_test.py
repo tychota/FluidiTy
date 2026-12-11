@@ -1829,7 +1829,8 @@ def test_proof_step_builds_checks_and_audits_in_the_proofs_folder(monkeypatch, c
     lake_commands = [command for command in fake.commands if command[0] == "lake"]
     assert lake_commands[0] == ["lake", "build"]
     assert lake_commands[1] == ["lake", "env", "leanchecker", "Fluidity.Merge"]
-    assert lake_commands[2][:3] == ["lake", "env", "lean"]
+    assert lake_commands[2] == ["lake", "env", "leanchecker", "Fluidity.PressureEquations"]
+    assert lake_commands[3][:3] == ["lake", "env", "lean"]
 
 
 def test_missing_lake_fails_the_proof_step(monkeypatch, capsys, repo):
@@ -1895,10 +1896,15 @@ def write_tiny_lean_project(repo: Path, first_theorem_proof: str) -> None:
     (project / "Fluidity").mkdir(parents=True)
     (project / "lakefile.toml").write_text(LEAN_PROJECT_LAKEFILE, encoding="utf-8")
     (project / "lean-toolchain").write_text(LEAN_TOOLCHAIN, encoding="utf-8")
-    (project / "Fluidity.lean").write_text("import Fluidity.Merge\n", encoding="utf-8")
+    (project / "Fluidity.lean").write_text("import Fluidity.Merge\nimport Fluidity.PressureEquations\n", encoding="utf-8")
     (project / "Fluidity" / "Merge.lean").write_text(
         f"theorem Fluidity.merge_preserves_moments_and_bounds_energy : 1 = 1 := {first_theorem_proof}\n"
         "theorem Fluidity.merge_preserves_volume_inventories : 1 = 1 := rfl\n",
+        encoding="utf-8",
+    )
+    pressure_names = [name for name in check_commit.PROOF_THEOREMS if name.startswith("pressure_")]
+    (project / "Fluidity" / "PressureEquations.lean").write_text(
+        "".join(f"theorem Fluidity.{name} : 1 = 1 := rfl\n" for name in pressure_names),
         encoding="utf-8",
     )
 
@@ -2024,3 +2030,8 @@ def test_a_failure_before_cuda_still_exits_one_when_cuda_is_skipped(monkeypatch,
     exit_code, lines = run_gate(monkeypatch, capsys, repo, fake)
     assert exit_code == 1
     assert lines[-1] == "NOT RUN cuda"
+
+
+def test_proof_audit_covers_the_merge_and_pressure_modules():
+    assert check_commit.PROOF_MODULES == ("Fluidity.Merge", "Fluidity.PressureEquations")
+    assert "pressure_equations_positive_semidefinite" in check_commit.PROOF_THEOREMS

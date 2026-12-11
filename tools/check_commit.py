@@ -113,9 +113,9 @@ The steps, in order:
           the step then prints the first such block as `FAIL paper: page <n>: <block> is <size>, and the text area is
           <size>` and the number of others, and the log lists them all.
   proof   build the Lean project of proofs/ (`lake build`),
-          replay the declarations of Fluidity.Merge with the independent checker `leanchecker` (apart from the
-          elaborator; imported modules are read from their .olean files), and print the axioms of the
-          two theorems of the merge proof: only propext, Classical.choice and Quot.sound are allowed, so a `sorry`
+          replay the declarations of each proof module (Fluidity.Merge, Fluidity.PressureEquations) with the
+          independent checker `leanchecker` (apart from the elaborator; imported modules are read from their .olean
+          files), and print the axioms of the theorems of both proofs (designs 5.5 and 5.7): only propext, Classical.choice and Quot.sound are allowed, so a `sorry`
           (which is the axiom sorryAx) fails. `lake` and
           `leanchecker` come from elan (~/.elan/bin) and must be on PATH; without `lake` the step prints
           `FAIL proof: lake is not installed`. It is not in `quick`. The proof covers exact real numbers, not
@@ -240,8 +240,14 @@ PAPER_TYPST_FILE = PAPER_DIRECTORY / "fluidity-method.typ"
 PAPER_PDF = Path("out") / "paper" / "fluidity-method.pdf"
 LOG_DIRECTORY = Path("out") / "check-commit"
 PROOF_DIRECTORY = Path("proofs")
-PROOF_MODULE = "Fluidity.Merge"
-PROOF_THEOREMS = ("merge_preserves_moments_and_bounds_energy", "merge_preserves_volume_inventories")
+PROOF_MODULES = ("Fluidity.Merge", "Fluidity.PressureEquations")
+PROOF_THEOREMS = (
+    "merge_preserves_moments_and_bounds_energy",
+    "merge_preserves_volume_inventories",
+    "pressure_equations_positive_semidefinite",
+    "pressure_equations_null_space_is_blob_constants",
+    "pressure_equations_solvable_iff_blob_sums_vanish",
+)
 # The axioms Lean itself relies on; a proof that needs another one, or `sorryAx`, is not a proof.
 PROOF_ALLOWED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 _AXIOM_LINE = re.compile(
@@ -1274,7 +1280,7 @@ class Gate:
         return Outcome(False, missing[0] + more)
 
     def check_proof(self) -> Outcome:
-        """Builds the Lean project, checks the merge module with the independent checker, and audits the axioms."""
+        """Builds the Lean project, checks every proof module with the independent checker, and audits the axioms."""
         built = self.run_command(["lake", "build"], PROOF_DIRECTORY)
         if built is None:
             return Outcome(False, "lake is not installed")
@@ -1283,12 +1289,13 @@ class Gate:
             return built_outcome
         # The checker replays the declarations of the module in Lean's trusted core, apart from the elaborator.
         # The modules it imports are read from their .olean files, not replayed.
-        checked = self.command("proof", ["lake", "env", "leanchecker", PROOF_MODULE], PROOF_DIRECTORY)
-        if not checked.passed:
-            return checked
+        for module in PROOF_MODULES:
+            checked = self.command("proof", ["lake", "env", "leanchecker", module], PROOF_DIRECTORY)
+            if not checked.passed:
+                return checked
         audit_path = self.repo_root / LOG_DIRECTORY / "proof_axioms.lean"
         audit_path.parent.mkdir(parents=True, exist_ok=True)
-        audit_lines = [f"import {PROOF_MODULE}", *(f"#print axioms Fluidity.{name}" for name in PROOF_THEOREMS)]
+        audit_lines = [*(f"import {module}" for module in PROOF_MODULES), *(f"#print axioms Fluidity.{name}" for name in PROOF_THEOREMS)]
         audit_path.write_text("\n".join(audit_lines) + "\n", encoding="utf-8")
         audited = self.command("proof", ["lake", "env", "lean", str(audit_path)], PROOF_DIRECTORY)
         if not audited.passed:
@@ -1486,7 +1493,7 @@ class Gate:
 
 
 def proof_axiom_outcome(output: str) -> Outcome:
-    """Reads the `#print axioms` lines of the two merge theorems: each must be listed, with allowed axioms only."""
+    """Reads the `#print axioms` lines of the proof theorems: each must be listed, with allowed axioms only."""
     found: dict[str, set[str]] = {}
     # Lean wraps long lines, so the words are joined with single spaces before the entries are matched.
     for matched in _AXIOM_LINE.finditer(" ".join(output.split())):
