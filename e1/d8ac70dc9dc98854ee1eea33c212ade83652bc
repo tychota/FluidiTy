@@ -1,0 +1,28 @@
+tests/pressure/snow_layer_scenes.test.cc
+  s_692660330c23af::t_555b414f603ab3 1-427,429
+  s_692660330c23af::t_082728df5a9619 428,430-904
+src/fluidity/pressure/testing/pressure_scenes.cc
+  s_692660330c23af::t_12a528308a311e 1186-1188,1193,1195,1204,1237-1258,1564-1601
+src/fluidity/pressure/testing/pressure_scenes.h
+  s_692660330c23af::t_5bf793c12ea29c 27-28,564-603
+src/fluidity/pressure/testing/pressure_scenes.test.cc
+  s_692660330c23af::t_6e10fa4f6ae716 1116-1210
+tests/pressure/CMakeLists.txt
+  s_692660330c23af::t_0a3b62e9125268 554-565
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "e1d8ac70dc9dc98854ee1eea33c212ade83652bc",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
