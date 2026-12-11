@@ -135,8 +135,9 @@ struct EquationInputs {
   // CPU memory, sorted by (face_piece_index, material_set), each pair once, at most the buffers'
   // max_blocking_material_faces, each face piece below the face places and with at least one end that is an equation
   // cell (kBadInput otherwise, with the face piece), blocked_area and face_mass finite and above 0, the velocity and
-  // the coverage volume rate finite. A face may lie on a piece that is also a connection. Copied to the buffers. Not
-  // supported on a GPU grid yet: a non-empty list there is kRunOnCallFailed.
+  // the coverage volume rate finite. A face may lie on a piece that is also a connection. Copied to the buffers; on a
+  // GPU grid the list stays CPU memory and is copied to the GPU, where its values are checked in the build's pass, so a
+  // failure of a face is the same kBadInput at the first failing face.
   std::span<const BlockingMaterialFace> blocking_material_faces;
   // The sealed gas blobs (C2 (b)), solved with the liquid: at most the buffers' max_sealed_gas_blobs and the cell
   // places, each with gas_volume, background_pressure and heat_ratio finite and above 0 and the rest finite, and with
@@ -144,8 +145,12 @@ struct EquationInputs {
   // otherwise, with that place). By cell
   // place, the blob of each air cell (an index into the list, kNoBlob elsewhere; an index past the list is kBadInput)
   // and the gas pressure above the background (Pa, finite where read). The two arrays come together (exactly one is
-  // kBadInput), a non-empty list needs them, and an empty list needs none. CPU grid only: on a GPU grid they are
-  // kRunOnCallFailed until the GPU half is written.
+  // kBadInput), a non-empty list needs them, and an empty list needs none. The list is CPU memory; the two arrays are
+  // on the processor of the grid. On a GPU grid the list is copied to the GPU and the blob indices and first cells
+  // are checked there (the array is GPU memory), after the processor check and the check of the material boundaries,
+  // before pass kPassEquations; the CPU checks them with the inputs of the gas group, before the geometry, so an input
+  // with a bad blob index and a failure that the GPU finds earlier reports a different one on each processor (the
+  // failure is the same when only one input is bad).
   std::span<const SealedGasBlob> sealed_gas_blobs;
   const grid::CellValues<std::uint32_t>* sealed_gas_blob_of_cell = nullptr;
   const grid::CellValues<double>* gas_pressure_above_background = nullptr;
@@ -286,8 +291,11 @@ struct PressureEquations {
 //                          cell place, magnitude the rate (m3/s, signed), limit the limit (m3/s); the lowest blob is
 //                          reported. With kWhenRatesApplied the build only records the rate
 //        kRunOnCallFailed  the grid, the buffers and the arrays are not on one processor, or that processor cannot run
-//                          (CheckCallIsOnOneProcessor), or a GPU call failed, or a blocking-material face or a sealed
-//                          gas blob is given on a GPU grid (until the GPU half is written)
+//                          (CheckCallIsOnOneProcessor), or a GPU call failed; the face and blob lists are accepted on
+//                          a GPU grid
+//        kOutOfMemory      (GPU grid) the arrays that list the connections of the sealed gas blobs hold fewer items
+//                          than the connections or the blobs need; the bytes asked are those of the largest of the
+//                          three arrays (the memory estimate sizes them for every scene the CPU builds)
 //        kInternalFault    a face piece or equation index the tables and the snapshot contradict, which no input causes
 //        On failure the buffers hold no valid equations: an earlier PressureEquations on them is stale, and
 //        ToPressureArrays(buffers).equations_build_number is 0.

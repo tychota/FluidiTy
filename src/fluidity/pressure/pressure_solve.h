@@ -145,8 +145,6 @@ struct SolveResult {
 //   end at p_j + the connection's reference pressure. Every sum is in the order of design step 20. The check counts the
 //   motion of each free solid that the pressure causes (its velocity change dt G P) as a flow out of the cells it
 //   pushes, from the pressure it is given and the pushes of the equations.
-// On the GPU: equations with blocking-material faces or sealed gas blobs build on the CPU only (BuildPressureEquations
-//   fails kRunOnCallFailed on a GPU grid), and the GPU loop has no coupling term.
 // On the GPU (buffers, equations and arrays on the GPU, a build with GPU code): the same loop with the same sums in the
 //   same order, so every result is the CPU's bits. The numbers of the loop (rz, dq and the step sizes) stay on the GPU,
 //   in a progress record (iteration, finished flag, failure, rz, dq) and a record of scalars in the buffers. The CPU
@@ -167,7 +165,11 @@ struct SolveResult {
 //   limit with no check adds the reads of the kept error and of the equations, for the worst cell. Free solids work on
 //   the GPU: the build of the equations copied their pushes to the buffers once, so the solve and its check allocate
 //   nothing and copy nothing; the check's free solid term has a record of its own, so the loop's record and scalars
-//   come out of a check as they went in.
+//   come out of a check as they went in. Blocking-material faces and sealed gas blobs work on the GPU too: the loop
+//   has the face terms, the rank-one terms of the blobs and the equations of the blobs, in the same order as the CPU,
+//   and the solve passes of their failures are numbered as the CPU finds them. The forms of the coupled pieces
+//   (pressure/coupled_solve_pieces.h) with a blob buffer or given velocities are not on the GPU: they fail
+//   kRunOnCallFailed on equations that hold faces or blobs, as the solve's own check never calls them.
 // Cancel: `cancel_requested` may be null. It is read before the first iteration and then after every
 //   settings.iterations_per_progress_read iterations; set, the solve stops with kCancelled.
 // Outputs: after the check accepted the pressure, the velocity of each blocking-material face is
@@ -207,7 +209,11 @@ struct SolveResult {
 //        kNotFinite          a product, a sum or a velocity that is not finite
 //        kCancelled          cancel_requested was set
 //        kInternalFault      as the ladder's build and pass
-//        kOutOfMemory        as the ladder's build and pass
+//        kOutOfMemory        as the ladder's build and pass, which include the room of the material-only pairs; on the
+//                            GPU also the lists of the connections of the sealed gas blobs, which the solve lists
+//                            again after the ladder, when the scratch arrays hold fewer items than the connections or
+//                            the blobs need (the memory estimate sizes them for every scene the CPU builds); magnitude
+//                            the bytes asked
 //   The pressure and the velocity of `outputs` are written during the solve, at each candidate the check reads; the two
 //   spans are written only after the check accepted. All are valid only when outputs.step_try equals
 //   equations.step_try, which the call sets last. On every failure outputs.step_try is 0 and the arrays hold no valid

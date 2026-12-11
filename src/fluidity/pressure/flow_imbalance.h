@@ -12,8 +12,8 @@
 //
 // Every piece (this header and pressure/coupled_solve_pieces.h) fails kWrongStageOrder on equations that are not
 // current and kWrongGridVersion on arrays of another grid version, and a failed piece leaves its output arrays with
-// unspecified values; it changes nothing else. Blocking-material faces are accepted (CPU equations only, until the GPU
-// half): ComputeFaceInertia, ComputePressurePush, ApplyPressure and ComputeFlowImbalance leave them out (the flow of
+// unspecified values; it changes nothing else. Blocking-material faces are accepted (on either processor):
+// ComputeFaceInertia, ComputePressurePush, ApplyPressure and ComputeFlowImbalance leave them out (the flow of
 // the liquid's velocity only; a material face's velocity before pressure is already in the build's flow imbalance), and
 // CheckFlowImbalance counts each face's flow after the pressure, recovered from `pressure`, also when the equations
 // hold free solids (the free solids' outflow term reads the pushes and the pressure, not the faces). Equations that
@@ -215,9 +215,13 @@ std::expected<void, PressureFailure> ComputeFlowImbalance(
 //   solids' volume rates until the volume errors are formed.
 // Fails: kWrongStageOrder   `equations` is not the build its buffers hold
 //        kWrongGridVersion  `pressure` or `velocity` is bound to another grid version or block count
-//        kRunOnCallFailed   the equations and the arrays are not on one processor that can run; the equations hold
-//                           free solids and are on the GPU (until the GPU half of the solve is written); the
-//                           equations hold sealed gas blobs and are not on the CPU
+//        kRunOnCallFailed   the equations and the arrays are not on one processor that can run; the form that takes a
+//                           blob buffer, and the form with given velocities, on equations that are on the GPU and hold
+//                           blocking-material faces or sealed gas blobs, before any given buffer is read (they have no
+//                           GPU half); the form with given velocities and equations on the GPU that hold free solids
+//        kOutOfMemory       on the GPU, the arrays that list the connections of the sealed gas blobs hold fewer items
+//                           than the connections or the blobs need (the memory estimate sizes them for every scene the
+//                           CPU builds); magnitude the bytes asked
 //        kBadInput          `buffers` does not hold `equations`; `pressure` or
 //                           `velocity` is a scratch vector of `buffers`; a setting that is not finite or is below 0;
 //                           a pressure or a velocity that is not finite where it is read (cell_index or
