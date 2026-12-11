@@ -298,7 +298,8 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
 
   // The GPU half of the ladder, in the estimate only on the GPU: the connections of each rung listed by their high
   // end, the start of each cell's list (one more entry than cells for each rung, at most kMaxLadderRungs rungs), a
-  // scratch of one entry for each face place and one more, for the flags and prefix sums of the compactions, the table
+  // scratch of one entry for each face place or blocking-material face (the larger count, ComputeOrderItemCount) and
+  // one more, for the flags and prefix sums of the compactions and of the material-only pairs, the table
   // of the rungs that the launches read and the one state of the ladder's launches, which every build and every pass
   // reuses.
   if (run_on == RunOn::kGpu) {
@@ -306,7 +307,7 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
     estimate.push_back(
         BuildGivenEntry("pressure: ladder high end starts", ladder_cell_items + kMaxLadderRungs, kIndexBytes)
     );
-    estimate.push_back(BuildGivenEntry("pressure: ladder scan", face_piece_count + 1, kIndexBytes));
+    estimate.push_back(BuildGivenEntry("pressure: ladder scan", ComputeOrderItemCount(sizes) + 1, kIndexBytes));
     estimate.push_back(BuildGivenEntry("pressure: ladder rung table", kMaxLadderRungs, kElementBytes<LadderRung>));
     estimate.push_back(BuildGivenEntry("pressure: ladder launch state", 1, kLadderLaunchStateBytes));
   }

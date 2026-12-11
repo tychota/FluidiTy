@@ -504,6 +504,18 @@ TEST(BuildPressureMemoryEstimate, OrderBuffers_CountTheLargerOfTwoLimits) {
   EXPECT_EQ(FindEntry(few, "pressure: order buffers").given_count, (4U * 2400U) + 8192U);
 }
 
+// The scan of the GPU ladder holds one word for each blocking-material face (the flags of the material-only pairs) and
+// one more, so it is sized by the larger of the face places and the faces, as the order buffers are.
+TEST(BuildPressureMemoryEstimate, LadderScanOnGpu_HoldsTheLargerOfFacePlacesAndMaterialFacesPlusOne) {
+  BufferSizes sizes = BuildTenBlockSizes(false);
+  sizes.max_blocking_material_faces = 5000;
+  const std::vector<MemoryEstimateEntry> many_faces = BuildPressureMemoryEstimate(sizes, RunOn::kGpu);
+  EXPECT_EQ(FindEntry(many_faces, "pressure: ladder scan").given_count, 5001U);
+  sizes.max_blocking_material_faces = 100;
+  const std::vector<MemoryEstimateEntry> few_faces = BuildPressureMemoryEstimate(sizes, RunOn::kGpu);
+  EXPECT_EQ(FindEntry(few_faces, "pressure: ladder scan").given_count, 2401U);
+}
+
 TEST(BuildPressureStackEstimate, OnCpu_CountsNothing) {
   const std::expected<MemoryEstimateEntry, PressureFailure> entry = BuildPressureStackEstimate(RunOn::kCpu);
   ASSERT_TRUE(entry.has_value());

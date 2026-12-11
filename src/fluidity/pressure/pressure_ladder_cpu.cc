@@ -2272,14 +2272,15 @@ std::expected<int, PressureFailure> BuildRungsOnGpu(GpuLadderBuild& build) {
       !cleared.has_value()) {
     return std::unexpected(cleared.error());
   }
+  // The room of the material-only pairs is checked before the scales, as the CPU checks every room first (CheckInputs).
+  if (const std::expected<void, PressureFailure> counted = BuildMaterialPairsOnGpu(build); !counted.has_value()) {
+    return std::unexpected(counted.error());
+  }
   if (build.connection_scale != nullptr) {
     if (const std::expected<void, PressureFailure> checked = ApplyStageOnGpu(run, CheckScalesOnGpu);
         !checked.has_value()) {
       return std::unexpected(checked.error());
     }
-  }
-  if (const std::expected<void, PressureFailure> counted = BuildMaterialPairsOnGpu(build); !counted.has_value()) {
-    return std::unexpected(counted.error());
   }
   if (const std::expected<void, PressureFailure> weighed =
           CheckLaunch(WriteRungZeroWeightsOnGpu(run.call, build.weights_zero, build.own_weights_zero));

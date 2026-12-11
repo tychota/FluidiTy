@@ -1374,11 +1374,18 @@ std::expected<void, PressureFailure> BuildBlobConnectionListsOnGpu(
   if (blob_count == 0) {
     return {};
   }
+  const std::size_t list_start_count = std::size_t{blob_count} + 2;
   const bool is_room_enough = arrays.crossed_piece_destinations.size() >= connection_count
-      && arrays.crossed_piece_order.size() >= connection_count
-      && arrays.connection_flags.size() >= std::size_t{blob_count} + 2;
+      && arrays.crossed_piece_order.size() >= connection_count && arrays.connection_flags.size() >= list_start_count;
   if (!is_room_enough) {
-    return BuildFailure(PressureError::kBadInput, static_cast<double>(blob_count));
+    // The three arrays are sized by the estimate; the bytes asked are those of the largest of the three.
+    const std::uint64_t items_needed = connection_count > list_start_count ? connection_count : list_start_count;
+    return std::unexpected(
+        PressureFailure{
+            .error = PressureError::kOutOfMemory,
+            .magnitude = static_cast<double>(items_needed * sizeof(std::uint32_t)),
+        }
+    );
   }
   work.record.connection_count = connection_count;
   if (connection_count > 0) {

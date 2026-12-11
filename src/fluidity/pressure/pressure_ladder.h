@@ -151,14 +151,20 @@ struct BuiltLadder {
 //                           equations) whose diagonal on rung 0, its squeeze allowance plus the weights of all its
 //                           connections, is not above 0, which a scale of 0 on all its connections gives
 //                           (cell_index is the first such cell by equation, magnitude the diagonal); the buffers'
-//                           arrays are too small for the grid
+//                           arrays are too small for the grid (face places and cell places; the room of the
+//                           material-only pairs and of the scan on the GPU is kOutOfMemory below)
 //        kEquationsNotPositive  the equations of a blob that is solved directly are not positive after grounding:
 //                           cell_index is the blob's first cell, magnitude the pivot that failed (m3/(Pa s))
 //        kNotFinite         a weight, a sum or a factor is not finite: cell_index is the first cell of the blob of
 //                           the coarse cell, of the lower coarse cell of the connection, or of the factor; magnitude
 //                           the value
 //        kOutOfMemory       the rungs need more cells, members, connections or terminal cells than the ladder arrays
-//                           of the buffers hold; magnitude is the bytes needed by the first array that is too small.
+//                           of the buffers hold, or the material-only pairs (two solved ends on a piece that is no
+//                           connection) need more weights than ladder_connection_weights holds, or, on the GPU,
+//                           ladder_scan holds fewer than one word for each blocking-material face and one more (the
+//                           estimate sizes it by the larger of the face places and the faces, plus one); magnitude is
+//                           the bytes needed by the first array that is too small. On either processor the room is
+//                           checked before any scale, so a call with both failures reports this one.
 //                           The GPU half allocates nothing: its state and the table of its rungs are in the buffers
 //        kInternalFault     a state no input produces, such as a blob with no terminal rung after kMaxLadderRungs rungs
 //   On failure the buffers hold no ladder: the built ladder's equations_build_number is 0. The failure keys of the
