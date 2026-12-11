@@ -41,9 +41,9 @@ namespace {
 // clang-tidy: a test expands one branch for each EXPECT_ macro, so a loop of checks counts as complex.
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 
-// The acceptance limit of every solve here: 1e-12 1/s, so the stop rule leaves a velocity error of 1e-12 x w (about
-// 3e-14 m/s) where the default limit of 2e-5 1/s would leave 5e-7 m/s, as large as the oscillations that the scenes
-// follow.
+// The acceptance limit of every solve here: 1e-12 1/s, so the stop rule leaves a velocity error of 1e-12 1/s x
+// w: 2.5e-14 m/s in the column (w = 0.025 m) and 5e-14 m/s in the heated box (w = 0.05 m). The default limit of 2e-5
+// 1/s would leave 5e-7 m/s in the column, as large as the oscillations that the scenes follow.
 const SolveSettings kSolveSettings = {.max_volume_error_rate = 1e-12};
 constexpr double kGravity = kEquationGravity;  // m/s2.
 constexpr double kWaterDensity = kEquationDensity;  // kg/m3.
@@ -243,7 +243,7 @@ ColumnSetup ComputeColumnSetup() {
   setup.gas_volume = setup.area * (box_height - kColumnWaterTopHeight);
   // k = 1.4 x 101325 Pa x (0.0025 m2)^2 / 3.75e-4 m3 = 2364.3 N/m: the gas pushes back with dp = -heat_ratio p0 dV / V.
   setup.gas_stiffness = kHeatRatio * kAtmosphere * setup.area * setup.area / setup.gas_volume;
-  // omega = sqrt(2364.3 / 0.5) = 68.765 1/s.
+  // omega = sqrt(2364.3 / 0.5) = 68.764 1/s.
   setup.angular_frequency = std::sqrt(setup.gas_stiffness / setup.water_mass);
   return setup;
 }
@@ -415,7 +415,8 @@ TEST(PressureScene, SealedGasAboveColumn_PeriodIsSpringPeriod) {
   const double phase_per_step = std::atan(setup.angular_frequency * step_duration);  // 1: atan(0.1) = 0.099669.
   // The coupled scheme is backward Euler on the spring: it turns by atan(omega dt) a step, not omega dt.
   const double coupled_period = 2.0 * std::numbers::pi * step_duration / phase_per_step;  // s.
-  const double factor = 1.0 / std::sqrt(1.0 + (0.1 * 0.1));  // 1: 1 / sqrt(1.01).
+  const double omega_dt = setup.angular_frequency * step_duration;  // 1: 0.1.
+  const double factor = 1.0 / std::sqrt(1.0 + (omega_dt * omega_dt));  // 1: 1 / sqrt(1.01) = 0.99504.
   const int step_count = 3142;  // 50 periods of the spring, 49.8 of the coupled period.
   const ColumnRun run =
       BuildCoupledColumnRun(setup, {.start_velocity = 1e-4, .step_duration = step_duration, .step_count = step_count});
@@ -442,8 +443,13 @@ TEST(PressureScene, SealedGasAboveColumn_PeriodIsSpringPeriod) {
   for (std::size_t period = 1; period < largest_in_period.size(); ++period) {
     EXPECT_LE(largest_in_period[period], largest_in_period[period - 1]) << "period " << period;
   }
-  // Each step multiplies the size of the oscillation by 1 / sqrt(1.01), to 1e-4.
-  for (std::size_t step = 0; step < 100; ++step) {
+  // Each step multiplies the size of the oscillation by 1 / sqrt(1 + (omega dt)^2), to 1e-4. The ratio's error grows
+  // with the step count, as the size falls from 1e-4 m/s and the solve's error stays: measured in the debug build it is
+  // 3e-7 at step 100, 6e-6 at step 500 and first passes 1e-4 near step 1100. So 500 steps (about 8 periods) are
+  // checked, 16 times inside the tolerance.
+  const std::size_t factor_check_step_count = 500;
+  ASSERT_LE(factor_check_step_count, static_cast<std::size_t>(step_count));
+  for (std::size_t step = 0; step < factor_check_step_count; ++step) {
     const double ratio = ComputeOscillatorSize(run, setup, step + 1) / ComputeOscillatorSize(run, setup, step);
     EXPECT_NEAR(ratio, factor, 1e-4 * factor) << "step " << step + 1;
   }
@@ -451,11 +457,12 @@ TEST(PressureScene, SealedGasAboveColumn_PeriodIsSpringPeriod) {
 
 TEST(PressureScene, SealedGasAboveColumn_StableWhereLagGrows) {
   const ColumnSetup setup = ComputeColumnSetup();
-  const double step_duration = 4.0 / setup.angular_frequency;  // s: omega dt = 4, 0.058169 s.
+  const double step_duration = 4.0 / setup.angular_frequency;  // s: omega dt = 4, 0.058170 s.
+  const double omega_dt = setup.angular_frequency * step_duration;  // 1: 4.
   // The step is about 54 times the limit of a lagged air pocket (1.084e-3 s) and twice that of the lagged spring.
   const double lagged_spring_limit = 2.0 / setup.angular_frequency;  // s: the symplectic Euler limit omega dt < 2.
   EXPECT_GT(step_duration, lagged_spring_limit);
-  const double factor = 1.0 / std::sqrt(1.0 + (4.0 * 4.0));  // 1: 1 / sqrt(17) = 0.24254.
+  const double factor = 1.0 / std::sqrt(1.0 + (omega_dt * omega_dt));  // 1: 1 / sqrt(17) = 0.24254.
   const int step_count = 79;
   const ColumnRun run =
       BuildCoupledColumnRun(setup, {.start_velocity = 1e-9, .step_duration = step_duration, .step_count = step_count});
@@ -468,18 +475,31 @@ TEST(PressureScene, SealedGasAboveColumn_StableWhereLagGrows) {
     EXPECT_LE(std::abs(run.velocity[step + 1]), std::max(std::abs(run.velocity[step]), velocity_bound))
         << "step " << step + 1;
   }
-  for (std::size_t step = 0; step < 4; ++step) {
+  // The size falls by 1 / sqrt(17) a step from 1e-9 m/s, to 1e-4 of that. The stop rule leaves up to velocity_bound, so
+  // the ratio is certain at 1e-4 only while the sizes are far above it. Steps 1 and 2 divide sizes of 2.4e-10 and
+  // 5.9e-11 m/s into the ratio, which are 1200 and 300 times velocity_bound; measured, their ratios are within 1.4e-6
+  // and 1.0e-6 of the factor. Steps 3 and 4 (sizes 1.4e-11 and 3.5e-12 m/s, 70 and 17 times velocity_bound)
+  // measure 2.6e-5 and 2.7e-5 but the bound would allow more, so they are not checked.
+  for (std::size_t step = 0; step < 2; ++step) {
     const double ratio = ComputeOscillatorSize(run, setup, step + 1) / ComputeOscillatorSize(run, setup, step);
     EXPECT_NEAR(ratio, factor, 1e-4 * factor) << "step " << step + 1;
   }
-  // The lagged scheme is the symplectic Euler of the spring: with h = omega dt = 4 its matrix has trace 2 - h^2 = -14
-  // and determinant 1, so |u| is multiplied by 7 + sqrt(48) = 13.928 a step.
-  const double lagged_growth = 7.0 + std::sqrt(48.0);
+  // The lagged scheme is the symplectic Euler of the spring: u_n+1 = u_n - h y_n, y_n+1 = y_n + h u_n+1 with h = omega
+  // dt = 4, so its matrix has trace 2 - h^2 = -14 and determinant 1, and |u| is multiplied by |t| + sqrt(t^2 - 1) = 7 +
+  // sqrt(48) = 13.928 a step in the end, with t = 1 - h^2 / 2 = -7 the half trace.
+  const double half_trace = 1.0 - (omega_dt * omega_dt / 2.0);  // 1.
+  const double lagged_growth = std::abs(half_trace) + std::sqrt((half_trace * half_trace) - 1.0);  // 1.
   const ColumnRun lagged =
       BuildLaggedColumnRun(setup, {.start_velocity = 1e-9, .step_duration = step_duration, .step_count = 5});
   ASSERT_TRUE(lagged.ok);
-  for (std::size_t step = 2; step <= 4; ++step) {
-    EXPECT_NEAR(std::abs(lagged.velocity[step + 1] / lagged.velocity[step]), lagged_growth, 0.01 * lagged_growth)
+  // Step n is lagged.velocity[n] over lagged.velocity[n - 1], as everywhere in this file. Step 1 has no force (the gas
+  // is at the atmosphere and the column has not moved), so its ratio is 1. Step 2 is the transient from rest: the gas
+  // force on the column enters at full size and the ratio is 1 - h^2 = -15, 7.7 % from the growth, so it is checked
+  // against that value alone. The ratio reaches the growth only on steps 3 to 5 (-13.933, -13.928, -13.928).
+  EXPECT_NEAR(lagged.velocity[1] / lagged.velocity[0], 1.0, 1e-6);
+  EXPECT_NEAR(lagged.velocity[2] / lagged.velocity[1], 1.0 - (omega_dt * omega_dt), 1e-4 * 15.0);
+  for (std::size_t step = 3; step <= 5; ++step) {
+    EXPECT_NEAR(std::abs(lagged.velocity[step] / lagged.velocity[step - 1]), lagged_growth, 0.01 * lagged_growth)
         << "step " << step;
   }
 }
