@@ -530,6 +530,14 @@ std::expected<void, PressureFailure> BuildArrays(
           arrays.blocking_material_ladder_pair_weights
       );
     });
+    if (run_on == RunOn::kGpu) {
+      then([&] {
+        return walk.TakeBuffer(
+            "pressure: blocking material velocity scratch",
+            arrays.blocking_material_velocity_scratch
+        );
+      });
+    }
   }
   const bool has_sealed_gas = sizes.max_sealed_gas_blobs != 0;
   if (has_sealed_gas) {
@@ -577,6 +585,9 @@ std::expected<void, PressureFailure> BuildArrays(
     });
     then([&] {
       return walk.TakeBuffer("pressure: free solids: velocity changes", arrays.free_solid_velocity_changes);
+    });
+    then([&] {
+      return walk.TakeBuffer("pressure: free solids: motion before pressure", arrays.free_solid_motion_before_pressure);
     });
     then([&] {
       return walk.TakeBuffer("pressure: free solids: term record", arrays.free_solid_term_record);

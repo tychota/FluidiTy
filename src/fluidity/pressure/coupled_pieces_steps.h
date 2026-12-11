@@ -7,18 +7,18 @@
 //   pressure/solve_pieces_cpu.cc.
 //
 // Idea: on the GPU the buffers a form is given (the material velocities, the free-solid motions, the scale of the
-// faces)
-//   live in GPU memory, so the host cannot loop over them to check them and one thread checks each value instead. A
-//   free solid's push sums are one partial for each group of its pushes in one cell block, one thread for each group
-//   (ApplyPushGroupPartialAt), then one thread for each solid trees them (ApplyPushSumOfSolidAt) and takes dt times
-//   each entry (ApplySolidPushAt): no thread adds into another's value and no atomic is used on a float. A sealed gas
-//   blob is one thread that sums over its connections by the per-group rule of design step 20. Example: a solid whose
-//   pushes lie in two cell blocks has two groups; the sum of an entry is the tree over the two partials, and the push
-//   of the solid is dt times that sum, whatever order the threads run in.
+//   faces) live in GPU memory, so the host cannot loop over them to check them and one thread checks each value
+//   instead. A free solid's push sums are one partial for each group of its pushes in one cell block, one thread for
+//   each group (ApplyPushGroupPartialAt), then one thread for each solid trees them (ApplyPushSumOfSolidAt) and takes
+//   dt times each entry (ApplySolidPushAt): no thread adds into another's value and no atomic is used on a float. A
+//   sealed gas blob is one thread that sums over its connections by the per-group rule of design step 20. Example: a
+//   solid whose pushes lie in two cell blocks has two groups; the sum of an entry is the tree over the two partials,
+//   and the push of the solid is dt times that sum, whatever order the threads run in.
 //
 // Words:
 //   given velocity  a material velocity or a free-solid motion that the joint solve gives to a piece
-//   (CoupledVelocities) group           the run of one free solid's pushes in one cell block
+//                   (CoupledVelocities)
+//   group           the run of one free solid's pushes in one cell block
 // Owns:    kPassGivenMaterialVelocities, kPassGivenMotions, kPassMaterialFaceScales, kPassMaterialVelocities,
 //          kPassMaterialPushes, kPassSolidPushes, ToCoupledPieceFailureKey, CheckGivenMaterialVelocityAt,
 //          CheckGivenMotionAt, CheckMaterialFaceScaleAt, ApplyPushOfConnectionAt, ApplySealedGasVolumeErrorAt,
@@ -50,16 +50,18 @@
 namespace fluidity::pressure {
 
 // The passes of the items of the coupled pieces, as the failure key names them, one for each kind of item, numbered in
-// the order the CPU half checks them. Each launch of a stage offers the keys of one pass only, so a pass number orders
-// the stages of one form: the given material velocities (face index in the list) before the given motions (entry index,
-// 6 s + i), as CheckCoupledVelocities checks them; the scale of each face; the velocity of each face after the
-// pressure; the push on each face (face index) before the push on each free solid (6 s + i).
-inline constexpr std::uint32_t kPassGivenMaterialVelocities = 1;
-inline constexpr std::uint32_t kPassGivenMotions = 2;
-inline constexpr std::uint32_t kPassMaterialFaceScales = 3;
-inline constexpr std::uint32_t kPassMaterialVelocities = 4;
-inline constexpr std::uint32_t kPassMaterialPushes = 5;
-inline constexpr std::uint32_t kPassSolidPushes = 6;
+// the order the CPU half checks them and after the passes of the solve pieces (kPassSolveFacePieces to kPassBlobMeans,
+// pressure/solve_pieces_steps.h), because both sets are offered to one SolveGpuState and no two items of one call share
+// a key. A pass number orders the stages of one form: the given material velocities (face index in the list) before
+// the given motions (entry index, 6 s + i), as CheckCoupledVelocities checks them; the scale of each face; the velocity
+// of each face after the pressure; the push on each face (face index) before the push on each free solid (6 s + i).
+inline constexpr std::uint32_t kPassGivenMaterialVelocities = kPassBlobMeans + 1;
+inline constexpr std::uint32_t kPassGivenMotions = kPassBlobMeans + 2;
+inline constexpr std::uint32_t kPassMaterialFaceScales = kPassBlobMeans + 3;
+inline constexpr std::uint32_t kPassMaterialVelocities = kPassBlobMeans + 4;
+inline constexpr std::uint32_t kPassMaterialPushes = kPassBlobMeans + 5;
+inline constexpr std::uint32_t kPassSolidPushes = kPassBlobMeans + 6;
+static_assert(kPassBlobMeans < kPassGivenMaterialVelocities, "the coupled passes come after the solve passes");
 static_assert(kPassGivenMaterialVelocities < kPassGivenMotions, "the passes are in the order the CPU half checks them");
 static_assert(kPassGivenMotions < kPassMaterialFaceScales, "the passes are in the CPU order");
 static_assert(kPassMaterialFaceScales < kPassMaterialVelocities, "the passes are in the CPU order");

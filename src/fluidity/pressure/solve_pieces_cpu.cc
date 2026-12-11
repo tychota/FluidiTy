@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "fluidity/base/buffer_bytes.h"
 #include "fluidity/base/ordered_sums.h"
 #include "fluidity/base/run_on_call.h"
 #include "fluidity/base/stable_order.h"
@@ -945,23 +946,6 @@ CheckMaterialFaceScalesOnGpuArrays(const PressureEquations& equations, const dou
   return ApplyStageOnGpu(*run, CheckMaterialFaceScalesOnGpu);
 }
 
-// For this file only: a copy of the equations' motion before pressure in GPU memory (6 numbers for each free solid),
-// which the given-motion form reads there. The input's own array is CPU memory, so the copy is made for each call that
-// reads it: a synchronizing allocation and a write of a few values, fit for the calls outside the iterations.
-std::expected<Buffer<double>, PressureFailure> CopyMotionBeforePressureToGpu(std::span<const double> motion_before) {
-  std::expected<Buffer<double>, BufferError> built = BuildBuffer<double>(RunOn::kGpu, motion_before.size());
-  if (!built.has_value()) {
-    return BuildBufferFailure(built.error(), motion_before.size() * sizeof(double));
-  }
-  if (!motion_before.empty()) {
-    const std::expected<void, BufferError> written = WriteBuffer<double>(motion_before, *built);
-    if (!written.has_value()) {
-      return BuildBufferFailure(written.error(), motion_before.size() * sizeof(double));
-    }
-  }
-  return std::move(*built);
-}
-
 // For this file only: the push of `pressure` on each blocking-material face and on each free solid on the GPU, into the
 // two buffers (GPU memory): the faces first (one thread for each), then the solids by the per-group rule (one thread
 // for each group of pushes writes its partials, one thread for each solid trees them and takes dt times each entry).
@@ -997,8 +981,9 @@ std::expected<void, PressureFailure> ComputeCoupledPushOnGpuArrays(
   return ApplyStageOnGpu(*run, WriteSolidPushesOnGpu);
 }
 
-// For this file only: the velocity after `pressure` of each blocking-material face on the GPU, into a GPU buffer, then
-// read back to `velocity_after_pressure` (CPU memory) when every velocity is finite.
+// For this file only: the velocity after `pressure` of each blocking-material face on the GPU, into the equations'
+// scratch (GPU memory, one double for each face, made with the buffers), then read back to `velocity_after_pressure`
+// (CPU memory) when every velocity is finite.
 std::expected<void, PressureFailure> ComputeBlockingMaterialVelocitiesOnGpuArrays(
     const PressureEquations& equations,
     const grid::CellValues<double>& pressure,
@@ -1008,21 +993,22 @@ std::expected<void, PressureFailure> ComputeBlockingMaterialVelocitiesOnGpuArray
   if (face_count == 0) {
     return {};
   }
-  std::expected<Buffer<double>, BufferError> velocities = BuildBuffer<double>(RunOn::kGpu, face_count);
-  if (!velocities.has_value()) {
-    return BuildBufferFailure(velocities.error(), face_count * sizeof(double));
-  }
   std::expected<GpuRun, PressureFailure> run = BuildGpuRun(equations);
   if (!run.has_value()) {
     return std::unexpected(run.error());
   }
   run->call.pressure = pressure.data();
-  run->call.material_face_output = velocities->data();
+  run->call.material_face_output = equations.arrays->material_face_scratch;
   if (const std::expected<void, PressureFailure> computed = ApplyStageOnGpu(*run, ApplyMaterialVelocitiesOfFacesOnGpu);
       !computed.has_value()) {
     return computed;
   }
-  const std::expected<void, BufferError> read = ReadBuffer<double>(*velocities, velocity_after_pressure);
+  const std::expected<void, BufferError> read = ReadBufferBytes(
+      RunOn::kGpu,
+      equations.arrays->material_face_scratch,
+      face_count * sizeof(double),
+      velocity_after_pressure.data()
+  );
   if (!read.has_value()) {
     return BuildBufferFailure(read.error(), face_count * sizeof(double));
   }
@@ -1111,8 +1097,8 @@ CheckGivenFreeSolidMotion(const PressureEquations& equations, const Buffer<doubl
 }
 
 // For this file only: the checks of the motion before pressure that GivenTerms::kIncluded reads: the equations hold 6
-// numbers for each free solid and they are finite (kBadInput). The numbers are the input's own CPU memory. Returns
-// them.
+// numbers for each free solid and they are finite (kBadInput). The numbers are the input's own CPU memory, checked on
+// the CPU on both processors. Returns them.
 std::expected<std::span<const double>, PressureFailure> CheckMotionBeforePressure(const PressureEquations& equations) {
   const std::size_t motion_count = std::size_t{6} * equations.arrays->free_solid_count;
   const std::span<const double> before = equations.free_solid_motion_before_pressure;
@@ -1128,10 +1114,9 @@ std::expected<std::span<const double>, PressureFailure> CheckMotionBeforePressur
 }
 
 // For this file only: the given velocities of a coupled form after its checks: the pointers the loops and the launches
-// read, and, for equations on the GPU, the GPU copy of the motion before pressure that `given` points into.
+// read. For equations on the GPU the motion before pressure is the array the build copied into the buffers.
 struct CheckedGiven {
   GivenMotion given;
-  Buffer<double> motion_before_pressure_on_gpu;
 };
 
 // For this file only: the checks of CoupledVelocities, before anything is written. The material velocities are needed
@@ -1167,12 +1152,9 @@ CheckCoupledVelocities(const PressureEquations& equations, const CoupledVelociti
     checked.given.free_solid_motion_before_pressure = before->data();
 #if defined(FLUIDITY_HAS_GPU)
     if (ComputeIsOnGpu(equations)) {
-      std::expected<Buffer<double>, PressureFailure> copy = CopyMotionBeforePressureToGpu(*before);
-      if (!copy.has_value()) {
-        return std::unexpected(copy.error());
-      }
-      checked.motion_before_pressure_on_gpu = std::move(*copy);
-      checked.given.free_solid_motion_before_pressure = checked.motion_before_pressure_on_gpu.data();
+      // The build copied the same numbers into the buffers' array (6 numbers for each solid, checked above to be
+      // there).
+      checked.given.free_solid_motion_before_pressure = record.free_solids.motion_before_pressure;
     }
 #endif
   }

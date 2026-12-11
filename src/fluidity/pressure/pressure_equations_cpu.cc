@@ -423,6 +423,13 @@ std::expected<std::uint32_t, PressureFailure> ApplyConnectionPass(
   return connection_count;
 }
 
+// For this file only: the buffers' scratch of one double for each blocking-material face, which exists on a GPU build
+// that has faces; null otherwise.
+double* FindMaterialFaceScratch(PressureArrays& arrays, RunOn run_on, std::uint32_t material_face_count) {
+  const bool has_scratch = run_on != RunOn::kCpu && material_face_count > 0;
+  return has_scratch ? arrays.blocking_material_velocity_scratch.data() : nullptr;
+}
+
 // For this file only: step 6b. Checks that the free solids fit the buffers (one G and one push sum each), that the
 // pushes are no more than the buffers' limit (max_free_solid_pushes) and that the motion before pressure, when given,
 // holds 6 numbers for each free solid. The magnitude is the offending count.
@@ -1565,8 +1572,9 @@ ApplyFreeSolidPassesOnGpu(const EquationInputs& inputs, std::uint32_t equation_c
 // For this file only: fills the buffers' free solid arrays for this build, once, on the GPU: the pushes, the lists the
 // solve gathers them by (BuildFreeSolidLists) and the record of where they end. The block of each push's equation
 // comes from the first equation of each cell block, the one array read back, and only when there is a push. A build
-// without free solids leaves the record empty. The pushes are checked and fit the buffers (ApplyFreeSolidPassesOnGpu,
-// CheckFreeSolidsFitTheBuffers).
+// without free solids leaves the record empty. The motion before pressure, when the input gives it (6 numbers for each
+// solid), is copied once beside the pushes, so that no form copies it. The pushes are checked and fit the buffers
+// (ApplyFreeSolidPassesOnGpu, CheckFreeSolidsFitTheBuffers).
 std::expected<void, PressureFailure>
 ApplyFreeSolidArraysOnGpu(const EquationInputs& inputs, std::uint32_t equation_count, PressureArrays& arrays) {
   arrays.free_solids = FreeSolidArrays{};
@@ -1604,6 +1612,14 @@ ApplyFreeSolidArraysOnGpu(const EquationInputs& inputs, std::uint32_t equation_c
       return written;
     }
   }
+  const std::span<const double> motion_before_pressure = inputs.free_solid_motion_before_pressure;
+  if (!motion_before_pressure.empty()) {
+    if (const std::expected<void, BufferError> copied =
+            WriteBuffer<double>(motion_before_pressure, arrays.free_solid_motion_before_pressure);
+        !copied.has_value()) {
+      return BuildBufferFailure(copied.error(), motion_before_pressure.size() * sizeof(double));
+    }
+  }
   arrays.free_solids = {
       .pushes = arrays.free_solid_pushes.data(),
       .push_starts = arrays.free_solid_push_starts.data(),
@@ -1612,6 +1628,8 @@ ApplyFreeSolidArraysOnGpu(const EquationInputs& inputs, std::uint32_t equation_c
       .solid_first_group = arrays.free_solid_first_group.data(),
       .group_partials = arrays.free_solid_group_partials.data(),
       .velocity_changes = arrays.free_solid_velocity_changes.data(),
+      .motion_before_pressure =
+          motion_before_pressure.empty() ? nullptr : arrays.free_solid_motion_before_pressure.data(),
       .push_count = static_cast<std::uint32_t>(pushes.size()),
       .group_count = static_cast<std::uint32_t>(lists.group_first_push.size() - 1),
   };
@@ -2110,6 +2128,7 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
   record.free_solids = arrays.free_solids;
   const auto material_face_count = static_cast<std::uint32_t>(inputs.blocking_material_faces.size());
   record.material_face_count = material_face_count;
+  record.material_face_scratch = FindMaterialFaceScratch(arrays, run_on, material_face_count);
   record.material_faces = material_face_count > 0 ? arrays.blocking_material_faces.data() : nullptr;
   record.material_face_coefficients =
       material_face_count > 0 ? arrays.blocking_material_face_coefficients.data() : nullptr;

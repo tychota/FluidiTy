@@ -50,6 +50,7 @@
 #include "fluidity/grid/testing/thread_replay.h"
 #include "fluidity/pressure/block_sums.h"
 #include "fluidity/pressure/block_sums_steps.h"
+#include "fluidity/pressure/coupled_pieces_steps.h"
 #include "fluidity/pressure/coupled_solve_pieces.h"
 #include "fluidity/pressure/flow_imbalance.h"
 #include "fluidity/pressure/pressure_buffers.h"
@@ -281,9 +282,10 @@ TEST(ComputePressurePush, ReplayedInEveryThreadOrder_GivesTheCpuBits) {
     for (const grid::ReplayLaunch launch : BuildLaunches()) {
       std::vector<double> replay(face_count, 0.0);
       const LaunchFailure failure = ComputeFailureOfLaunch(record.connection_count, launch, [&](std::uint32_t item) {
-        return ApplyPushAt(
+        return ApplyPushOfConnectionAt(
             record,
             patterns.pressure.data(),
+            nullptr,
             given_terms,
             built->equations.step_duration,
             item,

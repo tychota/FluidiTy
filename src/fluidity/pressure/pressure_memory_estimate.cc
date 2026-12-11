@@ -372,6 +372,13 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
     estimate.push_back(
         BuildGivenEntry("pressure: blocking material ladder pair weights", material_face_count, kDoubleBytes)
     );
+    // GPU only: the scratch that ComputeBlockingMaterialVelocities writes the velocity after the pressure of each face
+    // into before reading it back, so that no call allocates.
+    if (run_on == RunOn::kGpu) {
+      estimate.push_back(
+          BuildGivenEntry("pressure: blocking material velocity scratch", material_face_count, kDoubleBytes)
+      );
+    }
   }
 
   // The sealed gas blobs: per blob, the input blob and "D, r, blob sum" (three doubles: the divisor of the
@@ -391,8 +398,9 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
   // The scalars of the solve loop and the state of the solve pieces' launches, then the free solids' arrays and the
   // record of the check's free solid term, in the estimate only on the GPU. The arrays follow
   // BufferSizes::max_free_solids and max_free_solid_pushes: the pushes and the indexes of the pushes by equation, the
-  // groups of the push sums (at most one for each push), the partials of the groups (six entries each) and the velocity
-  // changes of the solids.
+  // groups of the push sums (at most one for each push), the partials of the groups (six entries each), the velocity
+  // changes of the solids and the copy of the motion of the solids before the pressure (six doubles for each solid,
+  // which the forms of the equations read there).
   if (run_on == RunOn::kGpu) {
     const std::uint64_t push_limit = sizes.max_free_solid_pushes;
     const std::uint64_t solid_limit = sizes.max_free_solids;
@@ -407,6 +415,9 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
         BuildGivenEntry("pressure: free solids: group partials", kEntriesOfPush * push_limit, kDoubleBytes)
     );
     estimate.push_back(BuildGivenEntry("pressure: free solids: velocity changes", solid_limit, kFreeSolidSumBytes));
+    estimate.push_back(
+        BuildGivenEntry("pressure: free solids: motion before pressure", kEntriesOfPush * solid_limit, kDoubleBytes)
+    );
     estimate.push_back(BuildGivenEntry("pressure: free solids: term record", 1, kProgressRecordBytes));
   }
 

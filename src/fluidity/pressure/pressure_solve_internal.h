@@ -22,8 +22,8 @@
 //          (pressure/pressure_equation_types.h)
 // Implementation uses: the steps of pressure/pressure_solve_steps.h, ComputeBlockPartials and ComputeTotalOfBlocks
 //          (pressure/block_sums.h)
-// Used by: pressure/pressure_solve_cpu.cc, CheckFlowImbalance (pressure/solve_pieces_cpu.cc) and the tests of
-//          SolvePressure
+// Used by: pressure/pressure_solve_cpu.cc, CheckFlowImbalance, ComputeCoupledPush and the checks of the given
+//          free-solid motion (pressure/solve_pieces_cpu.cc) and the tests of SolvePressure
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure-solve>
 
 #pragma once

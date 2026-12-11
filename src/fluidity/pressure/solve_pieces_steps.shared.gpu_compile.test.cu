@@ -87,7 +87,6 @@ __global__ void ApplyEveryEquationStep(
 ) {
   const std::uint32_t item = threadIdx.x;
   std::uint64_t key = ApplyFaceInertiaAt(*arrays, step_duration, item, cell_values).failure_key;
-  key += ApplyPushAt(*arrays, pressure, GivenTerms::kIncluded, step_duration, item, cell_values).failure_key;
   key += ApplyPressureAt(*arrays, pressure, step_duration, item, cell_values).failure_key;
   key += ApplyFlowImbalanceAt(*arrays, velocity, item, cell_values).failure_key;
   key += ApplyVolumeErrorAt(*arrays, pressure, velocity, GivenTerms::kLeftOut, item, cell_values).failure_key;

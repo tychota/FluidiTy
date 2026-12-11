@@ -21,9 +21,10 @@
 //   the record after each stage and, when a key is there, launches the same function again with that key in
 //   SolveGpuCall::write_key, in which only the item whose key it is copies its failure to the state. The first failure
 //   is the smallest key: pass kPassSolveFacePieces (the connection's face place), then kPassSolveCells (the cell
-//   place), then kPassCheckCells, then kPassBlobMeans, the CPU half's order. This header is used only when GPU code is
-//   compiled in, so the CPU file names it only under `#if defined(FLUIDITY_HAS_GPU)`. It uses the C++20 subset and
-//   includes no CPU-only header.
+//   place), then kPassCheckCells, then kPassSealedGasRows, then kPassBlobMeans, then the passes of the coupled pieces
+//   (pressure/coupled_pieces_steps.h: kPassGivenMaterialVelocities to kPassSolidPushes), the CPU half's order. This
+//   header is used only when GPU code is compiled in, so the CPU file names it only under
+//   `#if defined(FLUIDITY_HAS_GPU)`. It uses the C++20 subset and includes no CPU-only header.
 //
 // Same bits: the CPU half and the GPU half run one function for each item, and every sum adds in the order the steps
 //   fix, so every value is the same bits on both processors unless it is NaN, and the GPU functions are compiled
@@ -36,12 +37,13 @@
 //   each group, then one thread for each solid that trees them: the per-group rule of design step 20, with no atomic on
 //   a float. The values a form is given (the material velocities, the free-solid motions, the scale of the faces) are
 //   GPU memory, so one thread checks each (CheckGivenMaterialVelocitiesOnGpu and its two siblings). The motion before
-//   pressure of the equations is CPU memory (the input's own); the CPU half copies it to a GPU buffer for each call
-//   that reads it. A sealed gas blob's row sums over the blob's connections one thread for each blob. The forms that
-//   have no PressureBuffers (the volume error and the own weight with a blob buffer) cannot list the connections by
-//   blob again, and the build of the ladder overwrites that list, so their SolveGpuCall has
-//   arrays.blob_connection_starts null and the thread scans the connections as the CPU does (the cost of a scan is
-//   blobs x connections); the check, which has the buffers, lists them again first and reads its blob's own list.
+//   pressure of the equations is an input array of CPU memory that the build copied once into the buffers
+//   (arrays.free_solids.motion_before_pressure), which the forms read there. A sealed gas blob's row sums over the
+//   blob's connections one thread for each blob. The forms that have no PressureBuffers (the volume error and the own
+//   weight with a blob buffer) cannot list the connections by blob again, and the build of the ladder overwrites that
+//   list, so their SolveGpuCall has arrays.blob_connection_starts null and the thread scans the connections as the CPU
+//   does (the cost of a scan is blobs x connections); the check, which has the buffers, lists them again first and
+//   reads its blob's own list.
 //
 // Scratch: a check (CheckFlowImbalance) overwrites solve vectors 2 to 6 and block_partials, so a solver restarts from
 //   the pressure p (solve vector 0) after one. The means of the sealed blobs borrow no solve vector and no new buffer:

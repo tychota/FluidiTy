@@ -34,10 +34,9 @@
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), CellEquation,
 //          CellConnection, PressureBlob, FreeSolidPush (pressure/pressure_equation_types.h), EquationArrays,
 //          FindConnectionAt, FreeSolidPushSum, FreeSolidArrays, ComputeRightHandSideOfEquation
-//          (pressure/pressure_equations_steps.h),
-//          GuidedInverseMass (pressure/free_solid_guide_math.h), EquationValue, PieceValue, ComputeCheckedSum,
-//          ComputePressureAtEnd, ComputeAbsoluteVolumeError (pressure/solve_pieces_steps.h), grid::FindFacePieces
-//          (grid/touching_cells.h)
+//          (pressure/pressure_equations_steps.h), GuidedInverseMass (pressure/free_solid_guide_math.h), EquationValue,
+//          PieceValue, ComputeCheckedSum, ComputePressureAtEnd, ComputeAbsoluteVolumeError
+//          (pressure/solve_pieces_steps.h), grid::FindFacePieces (grid/touching_cells.h)
 // Used by: the CPU half of the pressure solve (pressure/pressure_solve_cpu.cc) and its tests
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure-solve>
 

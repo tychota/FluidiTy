@@ -344,8 +344,8 @@ TEST(BuildPressureMemoryEstimate, OnGpuEntries_CountedWithoutAGpu) {
   // The estimate reads constants only, so it holds the GPU's working buffers on a machine with no GPU.
   const std::vector<MemoryEstimateEntry> on_gpu = BuildPressureMemoryEstimate(BuildTenBlockSizes(false), RunOn::kGpu);
   const std::vector<MemoryEstimateEntry> on_cpu = BuildPressureMemoryEstimate(BuildTenBlockSizes(false), RunOn::kCpu);
-  // The GPU half of the ladder has five entries, the solve two and the free solids eight that a CPU run does not.
-  ASSERT_EQ(on_gpu.size(), on_cpu.size() + 15U);
+  // The GPU half of the ladder has five entries, the solve two and the free solids nine that a CPU run does not.
+  ASSERT_EQ(on_gpu.size(), on_cpu.size() + 16U);
   EXPECT_GT(FindEntry(on_gpu, "pressure: sum buffers").given_count, 0U);
   EXPECT_EQ(FindEntry(on_cpu, "pressure: sum buffers").given_count, 0U);
   EXPECT_NE(
@@ -395,6 +395,7 @@ TEST(BuildPressureMemoryEstimate, FreeSolidEntries_FollowTheSolidAndPushLimits) 
   EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: first group"), 4U * 4U);
   EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: group partials"), 6U * 20U * 8U);
   EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: velocity changes"), 3U * 48U);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: motion before pressure"), 6U * 3U * 8U);
   EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: term record"), 64U);
 }
 
@@ -409,6 +410,7 @@ TEST(BuildPressureMemoryEstimate, FreeSolidEntries_AreInTheGpuEstimateOnly) {
            "pressure: free solids: first group",
            "pressure: free solids: group partials",
            "pressure: free solids: velocity changes",
+           "pressure: free solids: motion before pressure",
            "pressure: free solids: term record",
        }) {
     CheckEntryIsOnlyOnGpu(on_gpu, on_cpu, name);
@@ -422,6 +424,21 @@ TEST(BuildPressureMemoryEstimate, LargerPushLimit_GrowsThePushArraysAndNothingEl
   EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: pushes"), 30U * 56U);
   EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: group partials"), 6U * 30U * 8U);
   EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: velocity changes"), 3U * 48U);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: free solids: motion before pressure"), 6U * 3U * 8U);
+}
+
+TEST(BuildPressureMemoryEstimate, MaterialVelocityScratch_HoldsOneDoublePerFaceOnTheGpuOnly) {
+  BufferSizes sizes = BuildTenBlockSizes(false);
+  sizes.max_blocking_material_faces = 100;
+  const std::vector<MemoryEstimateEntry> on_gpu = BuildPressureMemoryEstimate(sizes, RunOn::kGpu);
+  const std::vector<MemoryEstimateEntry> on_cpu = BuildPressureMemoryEstimate(sizes, RunOn::kCpu);
+  EXPECT_EQ(ComputeEntryBytes(on_gpu, "pressure: blocking material velocity scratch"), 100U * 8U);
+  CheckEntryIsOnlyOnGpu(on_gpu, on_cpu, "pressure: blocking material velocity scratch");
+  sizes.max_blocking_material_faces = 0;
+  EXPECT_EQ(
+      FindEntryCount(BuildPressureMemoryEstimate(sizes, RunOn::kGpu), "pressure: blocking material velocity scratch"),
+      0U
+  );
 }
 
 TEST(BuildPressureMemoryEstimate, LoadedBlockLimit_IsNotReadYet) {
@@ -472,9 +489,10 @@ TEST(ComputeBufferBytes, CouplingEntries) {
 // shared lines fails here. They were 2,119,936 and 2,336,256 when the entries were added, and grew by 76,800 bytes at
 // each processor when the curvature records took their centre value (160 bytes, 8 more for each of 3 x 640 record
 // places) and the cell liquid moments (32 bytes for each of 3 x 640 cell places) came in, and by 5,120 bytes more when
-// the cell geometry took its smoothed centre shift (8 bytes for each of 640 cell places).
+// the cell geometry took its smoothed centre shift (8 bytes for each of 640 cell places), and on the GPU by 256 bytes
+// more when the copy of the free solids' motion before pressure came in (6 x 3 doubles, rounded up).
 constexpr std::uint64_t kBaseCpuBufferBytes = 2201856;
-constexpr std::uint64_t kBaseGpuBufferBytes = 2418176;
+constexpr std::uint64_t kBaseGpuBufferBytes = 2418432;
 
 // Checks that sizes with both coupling limits 0 give the base estimate: the same entries, none of the coupling
 // entries, and the bytes the estimate had before they existed.

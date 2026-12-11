@@ -42,7 +42,7 @@
 //          ComputeSealedGasOwnWeightOfBlob, ComputeMaterialVelocityOfFace, ComputeFlowChangeOfMaterialFace,
 //          ComputePushOfMaterialFace, ComputeMotionFlowOfPush, ComputeLargestOfBlock,
 //          ComputeWeightedValueOfEquation, ComputeMeanOfBlob, ComputeOffsetOfBlob, OfferedFailure, ToConnectionOffer,
-//          ToEquationOffer, ApplyFaceInertiaAt, ApplyPushAt, ApplyPressureAt, ApplyFlowImbalanceAt, ApplyVolumeErrorAt,
+//          ToEquationOffer, ApplyFaceInertiaAt, ApplyPressureAt, ApplyFlowImbalanceAt, ApplyVolumeErrorAt,
 //          ApplyOwnWeightAt, ApplyStartPressureAt, ApplyWasSolvedOfConnectionAt, ApplyWasSolvedOfEquationAt,
 //          ErrorTermArrays, ApplyErrorTermsAt, ApplyRightSideSquareAt, ComputeWorstCandidateAt,
 //          CheckWeightedValueAt, ComputeWeightedRunPartialOfBlobAt, ApplyMeanOfBlobAt, ApplyMeanRemovalAt,
@@ -1221,24 +1221,6 @@ FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyFaceInertiaAt(
     return ToConnectionOffer(value, connection);
   }
   face_inertia[connection.face_piece_index.value] = value.value;
-  return {};
-}
-
-// Writes the push (N s) of the connection `connection_index` to push[its face place].
-FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyPushAt(
-    const EquationArrays& arrays,
-    const double* pressure,
-    GivenTerms given_terms,
-    double step_duration,
-    std::uint32_t connection_index,
-    double* push
-) noexcept {
-  const CellConnection& connection = arrays.connections[connection_index];
-  const PieceValue value = ComputePushOfConnection(arrays, pressure, connection, step_duration, given_terms);
-  if (value.error != PressureError::kNone) {
-    return ToConnectionOffer(value, connection);
-  }
-  push[connection.face_piece_index.value] = value.value;
   return {};
 }
 

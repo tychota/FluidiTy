@@ -156,9 +156,11 @@ struct EquationInputs {
   const grid::CellValues<double>* gas_pressure_above_background = nullptr;
   // The motion of each free solid before the pressure, 6 numbers for a solid: V (m/s) then Omega (rad/s), world axes,
   // entries [6 s, 6 s + 6) for solid_index s. Size 0, or 6 for each free solid (kBadInput otherwise). The build does
-  // not read the values; PressureEquations keeps the span as a view, and the forms of pressure/coupled_solve_pieces.h
-  // with CoupledVelocities read it for the free-solid flow of GivenTerms::kIncluded (xi_before). The caller keeps it
-  // alive and unchanged as long as the equations are used.
+  // not check the values (the forms that read them do); PressureEquations keeps the span as a view, and the forms of
+  // pressure/coupled_solve_pieces.h with CoupledVelocities read it for the free-solid flow of GivenTerms::kIncluded
+  // (xi_before). A GPU build copies the numbers once into the buffers' GPU memory and the forms read them there, so
+  // the caller keeps the array alive and unchanged as long as the equations are used: a change after the build is not
+  // seen by the GPU forms.
   std::span<const double> free_solid_motion_before_pressure;
 };
 

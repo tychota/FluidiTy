@@ -29,13 +29,14 @@
 // per-group rule of design step 20 (a thread for each blob, a thread for each group of a solid's pushes and one for the
 // tree), and no thread adds into another's value. The buffers the forms are given (a blob buffer, the material
 // velocities, the free-solid motions, the scale of the faces, the pushes) are GPU memory, checked by a thread for each
-// value, and the motion before pressure of the equations, which is the input's own CPU array, is copied to the GPU for
-// each call that reads it. A form fails with the failure of the CPU form on the same scene, the lowest failing item
-// first, and writes nothing it cannot finish. Two costs differ from the CPU's: a form that has no PressureBuffers
-// cannot list the connections by sealed gas blob again (the build of the ladder overwrites the list), so a blob's sum
-// scans the connections as the CPU does, blobs times connections; and each call builds a one-record state and, for the
-// given-velocity forms and ComputeBlockingMaterialVelocities, a small GPU buffer, so these forms are fit for the calls
-// outside the iterations, not for each iteration. CheckFlowImbalance has buffers and reuses theirs.
+// value. The motion before pressure of the equations is the input's CPU array: the build of the equations copies it
+// once into the buffers' GPU memory, the forms read it there, and the host checks the input's own values. The same
+// holds for the pushes. A form fails with the failure of the CPU form on the same scene, the lowest failing item first,
+// and writes nothing it cannot finish. No form allocates GPU memory beyond the one-record state of its launches (which
+// holds the failure): ComputeBlockingMaterialVelocities writes into a scratch of one double for each face that the
+// buffers hold, so every form is fit for each iteration of the joint solve. One cost differs from the CPU's: a form
+// that has no PressureBuffers cannot list the connections by sealed gas blob again (the build of the ladder overwrites
+// the list), so a blob's sum scans the connections as the CPU does, blobs times connections.
 //
 // The joint solve of velocity and pressure takes the material faces and the free solids as velocity unknowns, not
 // eliminated: CoupledVelocities gives their velocities to the forms below (the third group), whose cell equations then
@@ -345,8 +346,7 @@ std::expected<void, PressureFailure> ComputeVolumeError(
 // Fails: kWrongStageOrder   `equations` is not the build its buffers hold
 //        kWrongGridVersion  `pressure` is bound to another grid version or block count
 //        kRunOnCallFailed   the equations and `pressure` are not on one processor that can run; a buffer that is used
-//        is
-//                           on another processor
+//                           is on another processor
 //        kBadInput          a buffer shorter than its count, or the two buffers are one array (nothing is written); a
 //                           push that names a solid or an equation out of range (magnitude the push index)
 //        kNotFinite         a push that is not finite (face_piece_index the face's piece for a face)

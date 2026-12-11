@@ -45,23 +45,22 @@
 //          ApplyBetweenCellTerms, ComputeConnectionAt, ComputeEquationFailureKey, ComputeConnectionFailureKey,
 //          ToEquationItemFailure, ToConnectionItemFailure, kPassBalances, kPassBalanceSums, kPassFreeSolids,
 //          kPassPushes, FreeSolidPushSum, FreeSolidArrays, ApplyFacePieceToBalances, ComputeFreeSolidPushSums,
-//          ReadSixEntry,
-//          ComputeFreeSolidTermOfRow, ComputeRowOfProduct, ComputeRightHandSideOfRow, ComputeBalanceFailureKey,
-//          ComputeBalanceSumFailureKey, ComputeFreeSolidFailureKey, ComputePushFailureKey, ToFreeSolidItemFailure,
-//          ToPushItemFailure, kPassBlobRightHandSides, kPassBlobs, ComputeBlobRightHandSideFailureKey,
-//          ComputeBlobFailureKey, ToBlobItemFailure, ComputeStrongerBlobClass, ComputeStartOfRightHandSide,
-//          ApplyConnectionToRightHandSides, ComputeSealedBlobError, kPassAddedRates, kPassBlobOfCells,
-//          ComputeFlowOfPiece, ComputeEquationCountOfBlockAt, ApplyEquationAt, ApplyConnectionChoiceAt,
-//          ComputeConnectionCountOfBlockAt, ApplyConnectionEntryAt, FindConnectionAt, ApplyPiecesToBalanceOfEquation,
-//          CheckBalanceSumsOfEquation, ComputeHasSurfaceTensionTerm, ComputeSurfaceTensionTermCountOfChunkAt,
-//          ApplyJoinedPairAt, ApplyJoinedConnectionAt, ApplyBlobNumberAt, FindBlobOfAirEndAt, ComputeIsBlobRunStartAt,
-//          ComputeRunPartialOfBlobAt, ComputeTotalOfBlobAt, ComputeRightHandSideOfEquation, ApplyRightHandSideAt,
-//          ApplyBlobRateAt, ApplyAddedRateCheckAt, ApplyBlobOfCellAt, kPassBoundaryList,
-//          ComputeBoundaryListFailureKey, ApplyBoundaryListCheckAt, WriteEquationCountOfBlockAt,
-//          ApplyEquationCountsToOffsets, ApplyEquationIndexesOfBlockAt, ComputeSealedGasBlobOfCell,
-//          ComputeSumOverBlobConnections, SealedGasBlobResult, ComputeSealedGasBlobAt, ComputeSealedGasTermOfRow,
-//          ComputeSealedGasRightSideOfRow, ComputeLiquidEquationOfConnection, kPassSealedGasBlobs,
-//          ComputeSealedGasBlobFailureKey and the Find...FailureIfKeyMatches of each pass
+//          ReadSixEntry, ComputeFreeSolidTermOfRow, ComputeRowOfProduct, ComputeRightHandSideOfRow,
+//          ComputeBalanceFailureKey, ComputeBalanceSumFailureKey, ComputeFreeSolidFailureKey, ComputePushFailureKey,
+//          ToFreeSolidItemFailure, ToPushItemFailure, kPassBlobRightHandSides, kPassBlobs,
+//          ComputeBlobRightHandSideFailureKey, ComputeBlobFailureKey, ToBlobItemFailure, ComputeStrongerBlobClass,
+//          ComputeStartOfRightHandSide, ApplyConnectionToRightHandSides, ComputeSealedBlobError, kPassAddedRates,
+//          kPassBlobOfCells, ComputeFlowOfPiece, ComputeEquationCountOfBlockAt, ApplyEquationAt,
+//          ApplyConnectionChoiceAt, ComputeConnectionCountOfBlockAt, ApplyConnectionEntryAt, FindConnectionAt,
+//          ApplyPiecesToBalanceOfEquation, CheckBalanceSumsOfEquation, ComputeHasSurfaceTensionTerm,
+//          ComputeSurfaceTensionTermCountOfChunkAt, ApplyJoinedPairAt, ApplyJoinedConnectionAt, ApplyBlobNumberAt,
+//          FindBlobOfAirEndAt, ComputeIsBlobRunStartAt, ComputeRunPartialOfBlobAt, ComputeTotalOfBlobAt,
+//          ComputeRightHandSideOfEquation, ApplyRightHandSideAt, ApplyBlobRateAt, ApplyAddedRateCheckAt,
+//          ApplyBlobOfCellAt, kPassBoundaryList, ComputeBoundaryListFailureKey, ApplyBoundaryListCheckAt,
+//          WriteEquationCountOfBlockAt, ApplyEquationCountsToOffsets, ApplyEquationIndexesOfBlockAt,
+//          ComputeSealedGasBlobOfCell, ComputeSumOverBlobConnections, SealedGasBlobResult, ComputeSealedGasBlobAt,
+//          ComputeSealedGasTermOfRow, ComputeSealedGasRightSideOfRow, ComputeLiquidEquationOfConnection,
+//          kPassSealedGasBlobs, ComputeSealedGasBlobFailureKey and the Find...FailureIfKeyMatches of each pass
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), GridTables, FacePieceKind,
 //          ComputeCellWidth, ToSizeLevel, FindCellLow, FindCellHigh (grid/grid_tables.h), FindFacePieces
 //          (grid/touching_cells.h), the id types (grid/grid_ids.h), ComputeFaceDensity, ComputeConnectionCoefficients,
@@ -151,7 +150,8 @@ static_assert(sizeof(FreeSolidPushSum) == 48, "the CPU and the GPU read one layo
 // build, in CPU memory, and are copied): the pushes themselves; for each equation the pushes of its cell in ascending
 // push index (push_starts, push_order); the groups of the push sums (one group is the run of one solid's pushes in one
 // cell block, group_first_push, and solid_first_group lists each solid's groups); the partial of each group and entry
-// (group_partials, entry after entry); and the velocity change of each solid. All null on the CPU.
+// (group_partials, entry after entry); the velocity change of each solid; and the copy of the solids' motion before
+// the pressure that the build wrote. All null on the CPU.
 struct FreeSolidArrays {
   const FreeSolidPush* pushes = nullptr;
   const std::uint32_t* push_starts = nullptr;  // equation_count + 1 entries.
@@ -160,6 +160,9 @@ struct FreeSolidArrays {
   const std::uint32_t* solid_first_group = nullptr;  // free_solid_count + 1 entries.
   double* group_partials = nullptr;  // 6 * group_count entries.
   FreeSolidPushSum* velocity_changes = nullptr;  // free_solid_count entries.
+  // 6 * free_solid_count entries (V in m/s then Omega in rad/s of each solid, as EquationInputs gives them) when the
+  // input gave them, else null: the build copies them once, and the forms with given terms read them there.
+  const double* motion_before_pressure = nullptr;
   std::uint32_t push_count = 0;
   std::uint32_t group_count = 0;
 };
@@ -182,6 +185,9 @@ struct EquationArrays {
   // Room for the push sums of each free solid, written by ComputeFreeSolidPushSums for one pressure vector at a time.
   FreeSolidPushSum* free_solid_push_sums = nullptr;
   std::uint32_t free_solid_count = 0;
+  // GPU only: max_blocking_material_faces doubles of scratch (m/s) for ComputeBlockingMaterialVelocities; null on the
+  // CPU and without faces.
+  double* material_face_scratch = nullptr;
   // The free solids' pushes and the lists the GPU half gathers them by (the buffers' own, filled by the GPU build; all
   // null on the CPU), so a piece without buffers (ComputeCoupledPush, the volume error with given free-solid motions)
   // reads them from the equations alone.

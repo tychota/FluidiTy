@@ -6,9 +6,8 @@
 // face and blob values that each form writes, the report of the checks, and the failure of a form that fails. The
 // scenes are built on the CPU and copied to a GPU grid (pressure/testing/gpu_equation_mirror.h).
 //   CoupledSolvePieces   the forms of the elimination of the faces: the push, the volume error, the own weight and the
-//   start
-//                        pressure with a blob buffer, the velocities of the faces after a pressure, and the check of a
-//                        solve with its sealed gas pressures given, on the pressure that SolvePressure found.
+//                        start pressure with a blob buffer, the velocities of the faces after a pressure, and the check
+//                        of a solve with its sealed gas pressures given, on the pressure that SolvePressure found.
 //   CoupledVelocityPieces the forms of the joint solve: the volume error with given material velocities,
 //                        free-solid motions and motion before pressure, the push on each face and on each free solid
 //                        (each solid's sums per group of pushes, then a tree), the own weight with the scale of the

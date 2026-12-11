@@ -180,6 +180,8 @@ struct PressureArrays {
   std::vector<Buffer<double>> blocking_material_list_end_flows;
   std::vector<Buffer<std::uint32_t>> blocking_material_ladder_pair_ends;
   Buffer<double> blocking_material_ladder_pair_weights;
+  // GPU only: max_blocking_material_faces doubles, the scratch of ComputeBlockingMaterialVelocities (m/s).
+  Buffer<double> blocking_material_velocity_scratch;
   // Sealed gas blobs: the input blobs; D, the divisor of the elimination, in m3/(Pa s); r, the right side of its
   // equation, in m3/s; its blob sum, the sum of connection weight times pressure, in m3/s; and the blob of each face
   // place (one index per face place). The sealed gas pressure is the step's SolvedArrays span, not a buffer here.
@@ -208,6 +210,9 @@ struct PressureArrays {
   Buffer<std::uint32_t> free_solid_first_group;
   Buffer<double> free_solid_group_partials;
   Buffer<FreeSolidPushSum> free_solid_velocity_changes;
+  // The copy of EquationInputs::free_solid_motion_before_pressure that each build writes (6 doubles for each solid,
+  // m/s and rad/s, max_free_solids x 6 at most).
+  Buffer<double> free_solid_motion_before_pressure;
   // The record of the check's free solid term (ApplyFreeSolidOutflowRates), apart from progress_record: the check runs
   // inside a solve and must not touch the loop's record.
   Buffer<ProgressRecord> free_solid_term_record;
