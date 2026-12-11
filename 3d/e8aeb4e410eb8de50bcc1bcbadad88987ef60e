@@ -1,0 +1,21 @@
+src/fluidity/pressure/coupled_solve_pieces.h
+  s_692660330c23af::t_315fb7c9fc7602 33-40
+src/fluidity/pressure/solve_pieces_cpu.cc
+  s_692660330c23af::t_cf767016561ba6 1119-1121,1124,1131,1141,1147,1152,1514,1530,1540-1541,2603,2613
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3de8aeb4e410eb8de50bcc1bcbadad88987ef60e",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
