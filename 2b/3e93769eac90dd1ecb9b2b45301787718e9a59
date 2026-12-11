@@ -1,0 +1,21 @@
+src/fluidity/pressure/testing/pressure_scenes.test.cc
+  s_692660330c23af::t_ebbb7f36f29c76 1193-1194
+tests/pressure/snow_layer_scenes.test.cc
+  s_692660330c23af::t_c94f4aaac04ccc 877,879,905-910,914,916
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "2b3e93769eac90dd1ecb9b2b45301787718e9a59",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
