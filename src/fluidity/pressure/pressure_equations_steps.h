@@ -35,7 +35,8 @@
 //   reference pressure the pressure above the atmosphere at an air end, Pa, surface tension included
 //   connection         a face piece with open area above 0 that touches an equation cell and is not blocked by a
 //                      solid cell at its other end
-// Owns:    MaterialFaceResult, ComputeMaterialFaceAt, ApplyMaterialFaceToBalances, ComputeMaterialFaceTermOfRow,
+// Owns:    kPassMaterialFaces, MaterialFaceRun, FindMaterialFacesOfPiece, ComputeSumOverListedBlobConnections,
+//          MaterialFaceResult, ComputeMaterialFaceAt, ApplyMaterialFaceToBalances, ComputeMaterialFaceTermOfRow,
 //          kPassEquations, kPassConnections, EquationArrays, EquationCall, ComputeHasEquation, CellEquationResult,
 //          ComputeCellEquationAt, DensityResult, ComputeDensityOfCell, FindMaterialBoundaryAt, AirPressureResult,
 //          ComputeAirPressure, ConnectionResult, EquationEndResult, ComputeEquationOfEnd, PieceEnds, ComputePieceEnds,
@@ -1125,6 +1126,10 @@ FLUIDITY_CPU_AND_GPU constexpr std::uint32_t ComputeLiquidEquationOfConnection(
 
 // The sum of ComputeSumOverBlobConnections for equations that list the connections by blob (the GPU half): the same
 // partials, cut from the blob's own list. One run of listed connections in one cell block is one partial.
+// Cost: the callers run one thread for each blob (as the blob totals do), so one thread walks all the connections of
+// its blob twice, once to count the partials and once to sum them: a serial walk whose length is the blob's
+// connection count, on every application of the operator. The runs could be summed by parallel threads and then
+// tree-summed by one, with the same bits; the module keeps one thread for each blob, as its existing blob totals do.
 template <typename TermOf>
   requires std::invocable<TermOf&, const CellConnection&>
 FLUIDITY_CPU_AND_GPU double

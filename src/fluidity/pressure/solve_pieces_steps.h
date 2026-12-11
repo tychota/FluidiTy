@@ -24,8 +24,9 @@
 //                  pressures, the pressure jumps, the solid volume rates, the added volume rate and the carried
 //                  pressure. GivenTerms::kLeftOut drops them, for a search direction.
 // Owns:    SolveLaunchState, kSolveLaunchStateBytes, ApplyOutflowToVolumeErrorAt, GivenTerms, kPassSolveFacePieces,
-// kPassSolveCells, kPassCheckCells, kPassBlobMeans,
-//          ComputeSolveFacePieceFailureKey, ComputeSolveCellFailureKey, ComputeCheckCellFailureKey,
+//          kPassSolveCells, kPassCheckCells, kPassSealedGasRows, kPassBlobMeans, ComputeSealedGasRowFailureKey,
+//          ApplyMaterialFaceFlowChangesOfEquation, ComputeSolveFacePieceFailureKey, ComputeSolveCellFailureKey,
+//          ComputeCheckCellFailureKey,
 //          ComputeBlobMeanFailureKey, PieceValue, ComputePressureAtEnd, ComputeFaceInertiaOfConnection,
 //          ComputePushOfEndPressures, ComputePushOfConnection, ComputePushOfBlobConnection,
 //          ComputeVelocityChangeOfConnection, ComputeOpenFlowOfConnection,

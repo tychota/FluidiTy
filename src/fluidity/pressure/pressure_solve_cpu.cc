@@ -1531,15 +1531,15 @@ std::expected<void, PressureFailure> ApplyCoupledOutputsOnGpu(
         !launched.has_value()) {
       return launched;
     }
-    const std::expected<ProgressRecord, PressureFailure> record = ReadProgress(arrays);
-    if (!record.has_value()) {
-      return std::unexpected(record.error());
+    const std::expected<ProgressRecord, PressureFailure> progress = ReadProgress(arrays);
+    if (!progress.has_value()) {
+      return std::unexpected(progress.error());
     }
-    if (record->end == SolveEnd::kFailed) {
+    if (progress->end == SolveEnd::kFailed) {
       return ResolveFailure(
           arrays.progress_record,
           call,
-          *record,
+          *progress,
           [](const PressureSolveGpuCall& again, std::uint32_t) {
             return CheckLaunch(ApplySealedGasPressuresOnGpu(again));
           }

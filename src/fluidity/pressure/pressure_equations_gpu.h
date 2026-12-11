@@ -57,6 +57,8 @@
 //          WriteRootFlagsOnGpu, ApplyBlobNumbersOnGpu, ApplyBlobClassesOnGpu, WriteBlobDestinationsOnGpu,
 //          WriteFilledVolumeValuesOnGpu, ApplyBlobTotalsOnGpu, WriteBlobFilledVolumesOnGpu, ApplyRightHandSidesOnGpu,
 //          ApplyBlobRatesOnGpu, CheckAddedRatesOnGpu, WriteAddedRatesOnGpu, ApplyBlobOfCellOnGpu,
+//          MaterialFaceOutputs, CheckSealedGasBlobListOnGpu, ApplyMaterialFacesOnGpu, ApplyMaterialFaceBalancesOnGpu,
+//          WriteBlobConnectionDestinationsOnGpu, WriteSealedGasHubsOnGpu, ApplySealedGasBlobsOnGpu,
 //          WriteEquationFailureOnGpu, kEquationStackBytes, ReadEquationStackOnGpu
 // Uses:    RunOnCallStatus (base/run_on_call.h), EquationCall, MismatchCheck (pressure/pressure_equations_steps.h),
 //          CellEquation, CellConnection, PressureBlob (pressure/pressure_equation_types.h), PressureStatusRecord

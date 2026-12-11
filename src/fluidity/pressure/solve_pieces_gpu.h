@@ -47,9 +47,8 @@
 // Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container, CUDA 13.4.1) gave the GPU functions of
 //   pressure/solve_pieces_gpu.cu these stack frames, in bytes for each thread, the same on sm_86, sm_89 and sm_120:
 //   WriteWeightedBlobTotals and WriteSealedGasRows 512, the 64 pending sums of math::TreeSum at 8 bytes each (as
-//   WriteBlobTotals of
-//   pressure/pressure_equations_gpu.h); WriteFlowImbalances, WriteVolumeErrors, WriteOwnWeights and
-//   WriteRightSideSquares 200, the face pieces of one cell and the records of a piece; every other function 0. No
+//   WriteBlobTotals of pressure/pressure_equations_gpu.h); WriteFlowImbalances, WriteVolumeErrors, WriteOwnWeights
+//   and WriteRightSideSquares 200, the face pieces of one cell and the records of a piece; every other function 0. No
 //   function spills. kSolveStackBytes is the largest, 512 bytes per thread, under the driver's default stack of 1,024
 //   bytes, so no launch raises the stack limit and a call reserves no GPU memory beyond its state.
 //
