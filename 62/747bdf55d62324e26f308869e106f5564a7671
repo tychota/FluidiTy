@@ -1,0 +1,29 @@
+tests/pressure/dense_reference.test.cc
+  s_692660330c23af::t_758c1733ad52c5 1-609
+  s_692660330c23af::t_a83770a8b0951a 610-613
+reference/pressure/dense_cell_equations.py
+  s_692660330c23af::t_11df0f7d3ab165 1-392
+  s_692660330c23af::t_1bc5ec8a3adeb2 393-738
+reference/pressure/dense_cell_equations_test.py
+  s_692660330c23af::t_88e1dcab91307e 1-135
+tests/pressure/CMakeLists.txt
+  s_692660330c23af::t_992b3e3fd99589 182-199
+tests/pressure/data/dense_cell_equations_cases.txt
+  s_692660330c23af::t_1eead70a216f12 1-4
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "62747bdf55d62324e26f308869e106f5564a7671",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
