@@ -24,8 +24,8 @@
 //          SolidArrays, BuildSolidFromFunction, DistanceToOpenTopBox, SnapshotArrays, BuildEmptySnapshot,
 //          kEquationStepDuration, kEquationStepTry, kEquationDensity, kEquationGravity, EquationSceneArrays,
 //          BuildEquationSceneArrays, BuildTurnedBoxInertia, EquationScene, BuildHydrostaticColumn, BuildOneCellScene,
-//          BuildMixedSizeScene, BuildEquationSceneFromFunctions, BuildBlockingMaterialFacesForTest, TwoCellFixture,
-//          BuildTwoCellFixture
+//          BuildMixedSizeScene, EquationSceneFunctions, BuildEquationSceneFromFunctions,
+//          BuildBlockingMaterialFacesForTest, TwoCellFixture, BuildTwoCellFixture
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, RunOn, RunMemory, TestGrid, GridFailure, CellCoord,
 //          StaggeredGrid, DomainBox, MaterialParticlesSettings, TestParticles, ParticlesTry, ParticlesFailure,
 //          BufferSizes, PressureBuffers, PressureFailure, CellGeometry, FacePieceGeometry, CellEquation,
@@ -561,6 +561,16 @@ struct CouplingRoom {
 std::expected<std::unique_ptr<EquationScene>, PressureFailure>
 BuildMixedSizeScene(RunOn run_on, grid::CellCoord big_cell_count, double height_offset, CouplingRoom room = {});
 
+// The functions of position that give a scene its liquid surface and its solids, each with its context.
+struct EquationSceneFunctions {
+  SurfaceDistanceFunction distance_to_surface = nullptr;
+  const void* surface_context = nullptr;
+  SurfaceDistanceFunction distance_to_solid = nullptr;
+  // Null: every solid is at rest.
+  SolidNormalVelocityFunction solid_normal_velocity = nullptr;
+  const void* solid_context = nullptr;
+};
+
 // Builds an equation scene on a CPU grid from two functions of position: the distance to the liquid surface and the
 // distance to the solids, with the solid's velocity from a third. The geometry is FindLiquidSurface of both fields
 // with step_duration kEquationStepDuration and step_try kEquationStepTry, no surface tension. The arrays are those of
@@ -568,18 +578,14 @@ BuildMixedSizeScene(RunOn run_on, grid::CellCoord big_cell_count, double height_
 // liquid cell on one side of it and a solid cell on the other.
 //
 // Units: m for the distances, m/s along +axis for the velocity.
-// Requires: `test_grid` is on the CPU; `distance_to_surface` and `distance_to_solid` give finite values at every
-//   position, and their planes lie on lattice planes where a piece is to be blocked (see DistanceToOpenTopBox).
-//   `solid_normal_velocity` may be null (every solid at rest). `room` is the room of the buffers for blocking-material
-//   faces and sealed gas blobs.
+// Requires: `test_grid` is on the CPU; `functions.distance_to_surface` and `functions.distance_to_solid` give finite
+//   values at every position, and their planes lie on lattice planes where a piece is to be blocked (see
+//   DistanceToOpenTopBox). `functions.solid_normal_velocity` may be null (every solid at rest). `room` is the room of
+//   the buffers for blocking-material faces and sealed gas blobs.
 // Fails: kBadInput `test_grid` is on the GPU; otherwise the failure of a builder, as BuildHydrostaticColumn.
 std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildEquationSceneFromFunctions(
     grid::TestGrid test_grid,
-    SurfaceDistanceFunction distance_to_surface,
-    const void* surface_context,
-    SurfaceDistanceFunction distance_to_solid,
-    SolidNormalVelocityFunction solid_normal_velocity,
-    const void* solid_context,
+    const EquationSceneFunctions& functions,
     CouplingRoom room = {}
 );
 

@@ -229,11 +229,13 @@ std::unique_ptr<EquationScene> BuildRestScene(const RestGeometry& layout) {
   }
   auto scene = BuildEquationSceneFromFunctions(
       std::move(*test_grid),
-      ComputeDistanceBelowWaterTop,
-      &layout,
-      ComputeDistanceToWallsAndSnow,
-      ComputeSnowTopVelocity,
-      &layout,
+      {
+          .distance_to_surface = ComputeDistanceBelowWaterTop,
+          .surface_context = &layout,
+          .distance_to_solid = ComputeDistanceToWallsAndSnow,
+          .solid_normal_velocity = ComputeSnowTopVelocity,
+          .solid_context = &layout,
+      },
       {.max_blocking_material_faces = kRestFaceCount}
   );
   EXPECT_TRUE(scene.has_value());
@@ -510,11 +512,16 @@ double ComputeDistanceToWallsAndLayer(Vec3 position, const void* context) {
   return std::min(DistanceToOpenTopBox(position, &layout.box), to_layer);
 }
 
-// `layer_velocity` on the Z faces over the layer's length, 0 elsewhere.
+// `layer_velocity` on the layer's own Z faces, 0 elsewhere. The layer's faces are the Z faces over its length whose
+// height lies in (z_b - w, z_b + t]: from the top of the cell below the one that holds its bottom up to its top. The
+// floor's faces at z = 0 are outside that range and stay at rest.
 double ComputeLayerFaceVelocity(Vec3 face_position, Axis axis, const void* context) {
   const BathGeometry& layout = *static_cast<const BathGeometry*>(context);
+  const double lowest_layer_face_height = layout.layer_bottom_height - kBathCellWidth;  // m: z_b - w, excluded.
+  const double highest_layer_face_height = layout.layer_bottom_height + kLayerThickness;  // m: z_b + t.
   const bool is_layer_face = axis == Axis::kZ && face_position.x > 0.0 && face_position.x < kLayerLength
-      && face_position.y > 0.0 && face_position.y < kBathCellCount.y * kBathCellWidth;
+      && face_position.y > 0.0 && face_position.y < kBathCellCount.y * kBathCellWidth
+      && face_position.z > lowest_layer_face_height && face_position.z <= highest_layer_face_height;
   if (!is_layer_face || layout.layer_velocity.empty()) {
     return 0.0;
   }
@@ -546,11 +553,13 @@ std::unique_ptr<EquationScene> BuildBathScene(const BathGeometry& layout) {
   }
   auto scene = BuildEquationSceneFromFunctions(
       std::move(*test_grid),
-      ComputeDistanceBelowFreeSurface,
-      &layout,
-      ComputeDistanceToWallsAndLayer,
-      ComputeLayerFaceVelocity,
-      &layout,
+      {
+          .distance_to_surface = ComputeDistanceBelowFreeSurface,
+          .surface_context = &layout,
+          .distance_to_solid = ComputeDistanceToWallsAndLayer,
+          .solid_normal_velocity = ComputeLayerFaceVelocity,
+          .solid_context = &layout,
+      },
       {.max_blocking_material_faces = kLayerFaceCount}
   );
   EXPECT_TRUE(scene.has_value());
@@ -564,7 +573,7 @@ struct BathSetup {
   double displaced_depth = 0;  // m: m / (rho A) = (rho_s / rho) t.
   double equilibrium_bottom_height = 0;  // m: z_b*.
   double equilibrium_surface_height = 0;  // m: h_r*.
-  double bottom_cell_centre_height = 0;  // m: z_c, the centre of the cell above which the layer's bottom lies.
+  double bottom_cell_centre_height = 0;  // m: z_c, the centre of the cell that holds the layer's bottom.
 };
 
 BathSetup ComputeBathSetup() {
@@ -598,7 +607,8 @@ struct FloatingRun {
   bool ok = false;
   std::vector<double> bottom_height;  // m: the mean z_b after the step.
   std::vector<double> surface_height;  // m: h_r after the step.
-  std::vector<double> bottom_cell_pressure;  // Pa: the pressure of the cell above which the layer's bottom lies.
+  std::vector<double> bottom_cell_pressure;  // Pa: the pressure of the cell that holds the layer's bottom.
+  std::vector<double> face_spread;  // m: the largest |z_b of a face - the mean z_b| after the step.
 };
 
 // What a run of floating steps starts from and how long it lasts. A lagged run takes the free surface from the volume
@@ -622,6 +632,10 @@ FloatingRun BuildCoupledBathRun(const BathSetup& setup, const BathRunSettings& s
   std::vector<double> carried_velocity;
   std::vector<std::uint32_t> surface_pieces;  // The face places on the free surface, found with the first scene.
   for (int step = 0; step < settings.step_count; ++step) {
+    // The layer is one body, so the scene's geometry takes one z_b: the mean of the 16 faces. The faces are free to
+    // drift apart: the geometry follows only the mean, so the 15 modes of the faces that are not uniform have no
+    // restoring force, and each step's solve error (a face velocity error of at most dt A dp / m, about 3.9e-6 m/s)
+    // adds up without bound.
     double mean_bottom = 0.0;
     for (const double bottom : layer_bottom) {
       mean_bottom += bottom / static_cast<double>(layer_bottom.size());
@@ -672,6 +686,11 @@ FloatingRun BuildCoupledBathRun(const BathSetup& setup, const BathRunSettings& s
       layer_bottom[face] += settings.step_duration * layer_velocity[face];
       mean_after_bottom += layer_bottom[face] / static_cast<double>(faces.size());
     }
+    double largest_spread = 0.0;
+    for (const double bottom : layer_bottom) {
+      largest_spread = std::max(largest_spread, std::abs(bottom - mean_after_bottom));
+    }
+    run.face_spread.push_back(largest_spread);
     double surface_velocity = 0.0;
     for (const std::uint32_t piece : surface_pieces) {
       surface_velocity += outputs->velocity.values.data()[piece] / static_cast<double>(surface_pieces.size());
@@ -695,7 +714,7 @@ struct LaggedBathRun {
 // Runs `settings.step_count` lagged steps of the floating layer from rest at z_b = `settings.start_bottom_height` with
 // the free surface at the height that keeps z_b + h_r = 0.295 m. The layer is driven: each face moves at its velocity
 // of the step's start while the liquid is solved, and only then takes the weight and the push dt A p / m of the
-// pressure of the cell above which its bottom lies.
+// pressure of the cell that holds its bottom.
 LaggedBathRun BuildLaggedBathRun(const BathSetup& setup, const BathRunSettings& settings) {
   LaggedBathRun run;
   run.velocity_history.push_back(0.0);
@@ -855,6 +874,10 @@ TEST(PressureScene, FloatingSnowLayer_FloatsAtDisplacedDepth) {
   EXPECT_LE(largest_depth_error, bound);
   EXPECT_LE(largest_pressure_error, pressure_bound);
   EXPECT_LE(largest_volume_excess, 0.0);
+  // The faces drift apart by the solve error that nothing restores (see the mean z_b in the run): 1.9e-7 m measured
+  // over the 300 steps (8e-6 w), well below what 300 steps of the largest error could add up to (3.9e-6 m/s x 0.01 s x
+  // 300 = 1.2e-5 m).
+  EXPECT_LE(FindLargest(run.face_spread), 1e-6);  // m.
 }
 
 TEST(PressureScene, FloatingSnowLayer_OscillationDoesNotGrowWhereLagGrows) {
@@ -879,14 +902,16 @@ TEST(PressureScene, FloatingSnowLayer_OscillationDoesNotGrowWhereLagGrows) {
   // The amplitude of the last 100 steps stays within 2 % of the start's, and the layer swings about z_b*.
   EXPECT_LE(FindLargestIn(bottom_error, 400, 500), 1.02 * start_offset);
   EXPECT_NEAR(ComputeMeanIn(run.bottom_height, 200, 500), setup.equilibrium_bottom_height, 0.03 * kBathCellWidth);
-  // The lagged scheme at 0.001 s multiplies each velocity difference by about -3 per step: the pressure under the layer
-  // follows the layer's velocity change with an added mass 2 to 3 times the layer's.
+  // The lagged scheme at 0.0001 s multiplies each velocity difference by about -14 per step (measured -14.16, -14.02,
+  // -14.14, -13.94 in steps 2 to 5). The pressure under the layer follows the layer's velocity change with an added
+  // mass of about 14 times the layer's: the liquid under it must leave sideways as the layer moves. The time step is
+  // short so that the layer, which moves about 1e-3 m in step 5, stays within a cell.
   const LaggedBathRun lagged = BuildLaggedBathRun(
       setup,
       {
           .start_bottom_height = setup.equilibrium_bottom_height - start_offset,
           .start_surface_height = 0.0,
-          .step_duration = 0.001,
+          .step_duration = 0.0001,
           .step_count = 6,
       }
   );
@@ -894,7 +919,7 @@ TEST(PressureScene, FloatingSnowLayer_OscillationDoesNotGrowWhereLagGrows) {
   const std::vector<double> ratios = ComputeGrowthRatios(lagged.velocity_history, {.first = 2, .last = 5});
   ASSERT_EQ(ratios.size(), 4U);
   for (const double ratio : ratios) {
-    EXPECT_LE(ratio, -2.0);
+    EXPECT_LE(ratio, -5.0);
   }
 }
 

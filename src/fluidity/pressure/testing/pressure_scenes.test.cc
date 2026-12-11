@@ -1146,11 +1146,13 @@ std::unique_ptr<EquationScene> BuildLayerScene(const LayerContext& layer, double
   }
   auto scene = BuildEquationSceneFromFunctions(
       std::move(*test_grid),
-      ComputeDistanceBelowWaterOfLayerScene,
-      &layer,
-      ComputeDistanceToLayerHalfSpace,
-      layer_velocity_scale > 0.0 ? ComputeLayerTopFaceVelocity : nullptr,
-      &layer,
+      {
+          .distance_to_surface = ComputeDistanceBelowWaterOfLayerScene,
+          .surface_context = &layer,
+          .distance_to_solid = ComputeDistanceToLayerHalfSpace,
+          .solid_normal_velocity = layer_velocity_scale > 0.0 ? ComputeLayerTopFaceVelocity : nullptr,
+          .solid_context = &layer,
+      },
       {.max_blocking_material_faces = 4}
   );
   EXPECT_TRUE(scene.has_value());
@@ -1185,6 +1187,47 @@ TEST(BuildBlockingMaterialFacesForTest, LiquidOverSolidLayer_ListsOneFaceForEach
     EXPECT_EQ(scene->geometry.cells->data()[low.value].content, CellContent::kSolid);
     EXPECT_EQ(scene->geometry.cells->data()[high.value].content, CellContent::kLiquid);
     EXPECT_EQ(scene->geometry.face_pieces->data()[face.face_piece_index.value].open_area, 0.0);
+  }
+}
+
+// The distance to a solid half space above `layer_bottom_height`, in m: negative above it.
+double ComputeDistanceAboveLayerBottom(Vec3 position, const void* context) {
+  return static_cast<const LayerContext*>(context)->layer_top_height - position.z;
+}
+
+TEST(BuildBlockingMaterialFacesForTest, LiquidUnderSolidLayer_ListsOneFaceForEachColumn) {
+  // A grid of 2 x 2 x 4 cells of 0.05 m: water below z 0.1 m under a solid half space above z 0.1 m. Here
+  // `layer_top_height` is the height of the layer's bottom plane, in m.
+  const LayerContext layer = {.water_top_height = 0.1, .layer_top_height = 0.1, .layer_velocity = 0.0};
+  auto test_grid = BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, 0.05, {.x = 2, .y = 2, .z = 4});
+  ASSERT_TRUE(test_grid.has_value());
+  auto scene = BuildEquationSceneFromFunctions(
+      std::move(*test_grid),
+      {
+          .distance_to_surface = ComputeDistanceBelowWaterOfLayerScene,
+          .surface_context = &layer,
+          .distance_to_solid = ComputeDistanceAboveLayerBottom,
+          .solid_normal_velocity = nullptr,
+          .solid_context = &layer,
+      },
+      {.max_blocking_material_faces = 4}
+  );
+  ASSERT_TRUE(scene.has_value());
+  const grid::StaggeredGrid& staggered_grid = (*scene)->test_grid.grid;
+  const std::vector<BlockingMaterialFace> faces =
+      BuildBlockingMaterialFacesForTest(staggered_grid, (*scene)->geometry, 0.0375, 0.5);
+  ASSERT_EQ(faces.size(), 4U);
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  for (const BlockingMaterialFace& face : faces) {
+    EXPECT_EQ(grid::ToAxis(face.face_piece_index), Axis::kZ);
+    EXPECT_EQ(face.blocked_area, 0.05 * 0.05);
+    EXPECT_EQ(face.velocity_before_pressure, 0.5);
+    // The liquid is on the low end and the solid on the high end of the piece.
+    const grid::CellPlaceIndex low = grid::FindCellLow(tables, face.face_piece_index);
+    const grid::CellPlaceIndex high = grid::FindCellHigh(tables, face.face_piece_index);
+    EXPECT_EQ((*scene)->geometry.cells->data()[low.value].content, CellContent::kLiquid);
+    EXPECT_EQ((*scene)->geometry.cells->data()[high.value].content, CellContent::kSolid);
+    EXPECT_EQ((*scene)->geometry.face_pieces->data()[face.face_piece_index.value].open_area, 0.0);
   }
 }
 

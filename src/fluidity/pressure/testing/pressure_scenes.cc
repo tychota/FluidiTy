@@ -1185,23 +1185,22 @@ std::unexpected<PressureFailure> BuildFailureOf(PressureError error) {
 
 }  // namespace
 
-std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildEquationSceneFromFunctions(
-    grid::TestGrid test_grid,
-    SurfaceDistanceFunction distance_to_surface,
-    const void* surface_context,
-    SurfaceDistanceFunction distance_to_solid,
-    SolidNormalVelocityFunction solid_normal_velocity,
-    const void* solid_context,
-    CouplingRoom room
-) {
+std::expected<std::unique_ptr<EquationScene>, PressureFailure>
+BuildEquationSceneFromFunctions(grid::TestGrid test_grid, const EquationSceneFunctions& functions, CouplingRoom room) {
   auto scene = std::make_unique<EquationScene>(std::move(test_grid));
   const grid::StaggeredGrid& staggered_grid = scene->test_grid.grid;
-  auto surface = BuildSurfaceFromFunction(staggered_grid, distance_to_surface, surface_context, 0.0);
+  auto surface =
+      BuildSurfaceFromFunction(staggered_grid, functions.distance_to_surface, functions.surface_context, 0.0);
   if (!surface.has_value()) {
     return std::unexpected(ToPressureFailure(surface.error()));
   }
   scene->surface = std::move(*surface);
-  auto solid = BuildSolidFromFunction(staggered_grid, distance_to_solid, solid_normal_velocity, solid_context);
+  auto solid = BuildSolidFromFunction(
+      staggered_grid,
+      functions.distance_to_solid,
+      functions.solid_normal_velocity,
+      functions.solid_context
+  );
   if (!solid.has_value()) {
     return std::unexpected(ToPressureFailure(solid.error()));
   }
@@ -1247,11 +1246,13 @@ std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildEquationScen
 ) {
   return BuildEquationSceneFromFunctions(
       std::move(test_grid),
-      distance_to_surface,
-      surface_context,
-      distance_to_solid,
-      nullptr,
-      solid_context,
+      {
+          .distance_to_surface = distance_to_surface,
+          .surface_context = surface_context,
+          .distance_to_solid = distance_to_solid,
+          .solid_normal_velocity = nullptr,
+          .solid_context = solid_context,
+      },
       room
   );
 }
