@@ -1,0 +1,24 @@
+tests/pressure/pressure_main_comparison.test.cc
+  s_692660330c23af::t_8e2447ed656fdb 1-1023
+  s_692660330c23af::t_53d99667e55664 1024-1036
+src/fluidity/pressure/testing/pressure_main_comparison_cases.h
+  s_692660330c23af::t_148ff63d1fc662 1-827
+tests/pressure/CMakeLists.txt
+  s_692660330c23af::t_4ee46b3ac9d063 374-385
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "832e1b05ce3b70abcd4441021d058fdb5a25492d",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
