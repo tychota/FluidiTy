@@ -30,13 +30,14 @@
 // tree), and no thread adds into another's value. The buffers the forms are given (a blob buffer, the material
 // velocities, the free-solid motions, the scale of the faces, the pushes) are GPU memory, checked by a thread for each
 // value. The motion before pressure of the equations is the input's CPU array: the build of the equations copies it
-// once into the buffers' GPU memory, the forms read it there, and the host checks the input's own values. The same
-// holds for the pushes. A form fails with the failure of the CPU form on the same scene, the lowest failing item first,
-// and writes nothing it cannot finish. No form allocates GPU memory beyond the one-record state of its launches (which
-// holds the failure): ComputeBlockingMaterialVelocities writes into a scratch of one double for each face that the
-// buffers hold, so every form is fit for each iteration of the joint solve. One cost differs from the CPU's: a form
-// that has no PressureBuffers cannot list the connections by sealed gas blob again (the build of the ladder overwrites
-// the list), so a blob's sum scans the connections as the CPU does, blobs times connections.
+// once into the buffers' GPU memory, the forms read it there, and the host checks the input's own values, so the
+// array must not change after the build. The same holds for the pushes. A form fails with the failure of the CPU form
+// on the same scene, the lowest failing item first, and writes nothing it cannot finish. No form allocates GPU memory
+// beyond the one-record state of its launches (which holds the failure): ComputeBlockingMaterialVelocities writes into
+// a scratch of one double for each face that the buffers hold, so every form is fit for each iteration of the joint
+// solve. One cost differs from the CPU's: a form that has no PressureBuffers cannot list the connections by sealed gas
+// blob again (the build of the ladder overwrites the list), so a blob's sum scans the connections as the CPU does,
+// blobs times connections.
 //
 // The joint solve of velocity and pressure takes the material faces and the free solids as velocity unknowns, not
 // eliminated: CoupledVelocities gives their velocities to the forms below (the third group), whose cell equations then

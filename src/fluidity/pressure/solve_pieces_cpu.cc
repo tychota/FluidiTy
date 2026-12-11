@@ -1113,27 +1113,22 @@ std::expected<std::span<const double>, PressureFailure> CheckMotionBeforePressur
   return before;
 }
 
-// For this file only: the given velocities of a coupled form after its checks: the pointers the loops and the launches
-// read. For equations on the GPU the motion before pressure is the array the build copied into the buffers.
-struct CheckedGiven {
-  GivenMotion given;
-};
-
 // For this file only: the checks of CoupledVelocities, before anything is written. The material velocities are needed
 // when the equations hold blocking-material faces and the free-solid motions when they hold free solids; a null pointer
 // with a count of 0 is accepted. With GivenTerms::kIncluded and free solids the equations' motion before pressure is
-// needed too, and with kLeftOut it is not read. Returns the pointers the loops and the launches read.
-std::expected<CheckedGiven, PressureFailure>
+// needed too, and with kLeftOut it is not read. Returns the pointers the loops and the launches read; for equations on
+// the GPU the motion before pressure is the array the build copied into the buffers.
+std::expected<GivenMotion, PressureFailure>
 CheckCoupledVelocities(const PressureEquations& equations, const CoupledVelocities& coupled, GivenTerms given_terms) {
   const EquationArrays& record = *equations.arrays;
-  CheckedGiven checked;
+  GivenMotion checked;
   if (record.material_face_count > 0) {
     const std::expected<const double*, PressureFailure> material =
         CheckGivenMaterialVelocities(equations, coupled.blocking_material_velocity);
     if (!material.has_value()) {
       return std::unexpected(material.error());
     }
-    checked.given.material_velocity = *material;
+    checked.material_velocity = *material;
   }
   if (record.free_solid_count == 0) {
     return checked;
@@ -1143,18 +1138,18 @@ CheckCoupledVelocities(const PressureEquations& equations, const CoupledVelociti
   if (!motion.has_value()) {
     return std::unexpected(motion.error());
   }
-  checked.given.free_solid_motion = *motion;
+  checked.free_solid_motion = *motion;
   if (given_terms == GivenTerms::kIncluded) {
     const std::expected<std::span<const double>, PressureFailure> before = CheckMotionBeforePressure(equations);
     if (!before.has_value()) {
       return std::unexpected(before.error());
     }
-    checked.given.free_solid_motion_before_pressure = before->data();
+    checked.free_solid_motion_before_pressure = before->data();
 #if defined(FLUIDITY_HAS_GPU)
     if (ComputeIsOnGpu(equations)) {
       // The build copied the same numbers into the buffers' array (6 numbers for each solid, checked above to be
       // there).
-      checked.given.free_solid_motion_before_pressure = record.free_solids.motion_before_pressure;
+      checked.free_solid_motion_before_pressure = record.free_solids.motion_before_pressure;
     }
 #endif
   }
@@ -1516,7 +1511,7 @@ std::expected<void, PressureFailure> ComputeVolumeError(
       !checked.has_value()) {
     return checked;
   }
-  const std::expected<CheckedGiven, PressureFailure> given =
+  const std::expected<GivenMotion, PressureFailure> given =
       CheckCoupledVelocities(equations, coupled_velocities, given_terms);
   if (!given.has_value()) {
     return std::unexpected(given.error());
@@ -1532,7 +1527,7 @@ std::expected<void, PressureFailure> ComputeVolumeError(
         equations,
         pressure,
         velocity,
-        given->given,
+        *given,
         given_terms,
         volume_error,
         sealed_gas_pressure.data(),
@@ -1542,14 +1537,8 @@ std::expected<void, PressureFailure> ComputeVolumeError(
 #endif
   // Steps: 1 the volume error of every cell, with the given material velocities and free-solid motions  2 the volume
   // error of every sealed gas blob
-  if (const std::expected<void, PressureFailure> cells = ApplyVolumeErrors(
-          equations,
-          pressure.data(),
-          velocity.data(),
-          given_terms,
-          given->given,
-          volume_error.data()
-      );
+  if (const std::expected<void, PressureFailure> cells =
+          ApplyVolumeErrors(equations, pressure.data(), velocity.data(), given_terms, *given, volume_error.data());
       !cells.has_value()) {
     return cells;
   }
@@ -2611,7 +2600,7 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
       !sized.has_value()) {
     return std::unexpected(sized.error());
   }
-  const std::expected<CheckedGiven, PressureFailure> given =
+  const std::expected<GivenMotion, PressureFailure> given =
       CheckCoupledVelocities(equations, coupled_velocities, GivenTerms::kIncluded);
   if (!given.has_value()) {
     return std::unexpected(given.error());
@@ -2621,7 +2610,7 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
       pressure,
       equations.sealed_gas_blob_count > 0 ? sealed_gas_pressure.data() : nullptr,
       velocity,
-      given->given,
+      *given,
       settings,
       buffers
   );
