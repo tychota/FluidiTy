@@ -205,12 +205,19 @@ std::expected<void, PressureFailure> CheckInputs(
       && arrays.order_buffers->max_count() >= std::max(cell_place_count, face_place_count);
   // The GPU half also lists the connections of each rung by their high end and compacts with prefix sums in scratch.
   const bool is_gpu_room_enough = run_on == RunOn::kCpu
-      || (arrays.connection_offsets.size() >= cell_place_count + 1 && arrays.ladder_scan.size() >= face_place_count + 1
+      || (arrays.connection_offsets.size() >= cell_place_count + 1
           && arrays.ladder_high_end_lists.size() >= arrays.ladder_connection_weights.size()
           && arrays.ladder_high_end_starts.size() >= arrays.ladder_own_weights.size() + kMaxLadderRungs
           && arrays.ladder_rung_table.size() >= kMaxLadderRungs && arrays.ladder_launch_state.size() >= 1);
   if (!is_cell_room_enough || !is_face_room_enough || !is_order_room_enough || !is_gpu_room_enough) {
     return BuildFailure(PressureError::kBadInput);
+  }
+  // The scratch of the prefix sums holds one word for each face place or each blocking-material face, whichever is
+  // more, and one word more for the sum. A short one is a room that is out, like the arrays below.
+  const std::size_t material_face_count = arrays.equation_arrays.material_face_count;
+  const std::size_t scan_words_needed = std::max(face_place_count, material_face_count) + 1;
+  if (run_on == RunOn::kGpu && arrays.ladder_scan.size() < scan_words_needed) {
+    return BuildNoRoomFailure(scan_words_needed, arrays.ladder_scan.size(), sizeof(std::uint32_t));
   }
   const std::size_t ladder_connection_room = arrays.ladder_connection_weights.size();
   // On the GPU the material-only pairs are counted by a launch (BuildMaterialPairsOnGpu), which checks the room again.
@@ -2214,7 +2221,7 @@ std::expected<void, PressureFailure> BuildMaterialPairsOnGpu(GpuLadderBuild& bui
     return {};
   }
   if (arrays.ladder_scan.size() < std::size_t{face_count} + 1) {
-    return BuildFailure(PressureError::kBadInput, static_cast<double>(face_count));
+    return BuildNoRoomFailure(std::uint64_t{face_count} + 1, arrays.ladder_scan.size(), sizeof(std::uint32_t));
   }
   if (const std::expected<void, PressureFailure> flagged =
           CheckLaunch(WriteMaterialPairFlagsOnGpu(build.run->call, arrays.ladder_scan.data()));

@@ -21,6 +21,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -303,6 +304,29 @@ TEST(CoupledLadder, OnGpu_MatchesCpu) {
     std::vector<std::uint64_t> words = ToWords(gpu.pressure_change);
     WriteResultDigest("The coupled ladder on the GPU, " + scene_case->name(), std::span<const std::uint64_t>(words));
   }
+}
+
+// A ladder scan one word short of the larger of the face places and the faces, plus one, is out of memory with the
+// bytes the scan needs and the bytes it holds; the buffers hold no ladder after it.
+TEST(CoupledLadder, OnGpuWithAScanOneWordShort_IsOutOfMemoryWithTheBytes) {
+  const std::vector<std::unique_ptr<Case>> cases = BuildCases();
+  ASSERT_EQ(cases.size(), 6U);
+  Case& faces_case = *cases[1];
+  PressureBuffers& buffers = faces_case.gpu_buffers();
+  PressureArrays& arrays = ToPressureArrays(buffers);
+  ASSERT_GT(arrays.equation_arrays.material_face_count, 0U);
+  const std::size_t face_place_count = std::size_t{arrays.equation_arrays.cell_block_count} * grid::kFacePlacesPerBlock;
+  const std::size_t scan_words_needed =
+      std::max<std::size_t>(face_place_count, arrays.equation_arrays.material_face_count) + 1;
+  ASSERT_GE(arrays.ladder_scan.size(), scan_words_needed);
+  auto short_scan = BuildBuffer<std::uint32_t>(RunOn::kGpu, scan_words_needed - 1);
+  ASSERT_TRUE(short_scan.has_value());
+  arrays.ladder_scan = std::move(*short_scan);
+  const std::expected<int, PressureFailure> built = BuildPressureLadder(*faces_case.gpu_equations, nullptr, buffers);
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, PressureError::kOutOfMemory);
+  EXPECT_EQ(built.error().magnitude, static_cast<double>(scan_words_needed * sizeof(std::uint32_t)));
+  EXPECT_EQ(built.error().limit, static_cast<double>((scan_words_needed - 1) * sizeof(std::uint32_t)));
 }
 
 // ---- The solve ----

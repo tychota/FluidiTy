@@ -161,10 +161,10 @@ struct BuiltLadder {
 //        kOutOfMemory       the rungs need more cells, members, connections or terminal cells than the ladder arrays
 //                           of the buffers hold, or the material-only pairs (two solved ends on a piece that is no
 //                           connection) need more weights than ladder_connection_weights holds, or, on the GPU,
-//                           ladder_scan holds fewer than one word for each blocking-material face and one more (the
-//                           estimate sizes it by the larger of the face places and the faces, plus one); magnitude is
-//                           the bytes needed by the first array that is too small. On either processor the room is
-//                           checked before any scale, so a call with both failures reports this one.
+//                           ladder_scan holds fewer than the larger of the face places and the blocking-material
+//                           faces, plus one, words (the estimate sizes it so); magnitude is the bytes needed by the
+//                           first array that is too small. On either processor the room is checked before any scale,
+//                           so a call with both failures reports this one.
 //                           The GPU half allocates nothing: its state and the table of its rungs are in the buffers
 //        kInternalFault     a state no input produces, such as a blob with no terminal rung after kMaxLadderRungs rungs
 //   On failure the buffers hold no ladder: the built ladder's equations_build_number is 0. The failure keys of the
