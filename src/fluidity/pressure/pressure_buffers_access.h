@@ -143,9 +143,9 @@ struct PressureArrays {
   // ladder_connection_items in all. The start of each cell's group, cell_count + 1 entries for each rung from rung 1
   // on, the rungs side by side (ToHighEndStartOffset): ladder_own_weights.size() + kMaxLadderRungs entries. A scratch
   // for the flags and the prefix sums that the compactions of a rung need: the larger of the face places and
-  // max_blocking_material_faces, + 1 entries. The table of the
-  // rungs that the launches read (kMaxLadderRungs entries) and the state of the ladder's launches (one entry), which
-  // every build and every pass reuses, so that nothing allocates in an iteration.
+  // max_blocking_material_faces, + 1 entries. The table of the rungs that the launches read (kMaxLadderRungs entries)
+  // and the state of the ladder's launches (one entry), which every build and every pass reuses, so that nothing
+  // allocates in an iteration.
   Buffer<std::uint32_t> ladder_high_end_lists;
   Buffer<std::uint32_t> ladder_high_end_starts;
   Buffer<std::uint32_t> ladder_scan;

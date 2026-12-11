@@ -2,9 +2,8 @@
 // of the coupled build, ladder and solve.
 //
 // Purpose: give the tests of the coupled GPU forms the scenes of the coupled CPU forms in one list, each with its
-// faces,
-//   its gas and its buffers, so the CPU's equations, ladder and solve can be compared with the replay of the GPU steps
-//   and with the GPU.
+//   faces, its gas and its buffers, so the CPU's equations, ladder and solve can be compared with the replay of the
+//   GPU steps and with the GPU.
 //
 // Idea: each scene is a small box of liquid whose equations hold one of the two coupling terms or both. The list covers
 //   a face with one solved end, faces on a piece that is a connection and faces on a piece that is none (the pair of

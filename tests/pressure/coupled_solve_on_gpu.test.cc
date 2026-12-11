@@ -1,7 +1,7 @@
 // Needs a CUDA GPU: label gpu. Built in the CUDA container, run only on the owner's machine with a GPU.
 //
 // Builds the equations, the ladder and the pressure solve on the GPU for the scenes of blocking-material faces and
-// sealed gas blobs of Tasks 54 to 56 (pressure/testing/coupled_scenes.h) and compares each call with the CPU's on the
+// sealed gas blobs (pressure/testing/coupled_scenes.h) and compares each call with the CPU's on the
 // same scene, bit for bit: the equations, the connections and the blobs, the arrays of the faces (coefficients,
 // equations of the two ends, flows) and of the gas (divisor, right side and blob of each connection), the number of
 // rungs and the result of one pass down and up the ladder, and the solve (the pressure and the velocity after the

@@ -73,8 +73,9 @@ namespace fluidity::pressure {
 //     (a CPU run has no such entry and builds no such array), five more follow, for the GPU half of the ladder: the
 //     connections of each rung listed by their high end (one 4-byte item for each ladder connection), the start of
 //     each cell's list (one item for each rung cell and kMaxLadderRungs more), a scratch of one item for each face
-//     place and one more (4 bytes each), the table of the rungs (kMaxLadderRungs items of 28 bytes) and the state of
-//     the ladder's launches (one item of 64 bytes), which every build and pass reuses so that none allocates.
+//     place or each blocking-material face, whichever is more, and one more (4 bytes each), the table of the rungs
+//     (kMaxLadderRungs items of 28 bytes) and the state of the ladder's launches (one item of 64 bytes), which every
+//     build and pass reuses so that none allocates.
 //   6 direct-solve factors (max_direct_solve_values doubles, default 32 * max_cells), solve vectors (8 bytes per
 //     cell place, copies 7: p, error, z, d, q, products and volume_error), blob labels, blobs, block partials
 //     (one double per cell place: it serves the grid-wide block partials and the per-group partials, one per

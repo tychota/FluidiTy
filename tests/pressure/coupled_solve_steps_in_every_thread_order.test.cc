@@ -812,18 +812,24 @@ TEST(CoupledSolve, MaterialFaceTermsFailure_LowestCellWins_InEveryOrderAndOnTheC
   const std::uint32_t low_place = built.scene->scene().PlaceOf(low_coord);
   const std::uint32_t above_place = built.scene->scene().PlaceOf({.x = 1, .y = 1, .z = 2});
   const std::uint32_t beside_place = built.scene->scene().PlaceOf({.x = 2, .y = 1, .z = 1});
-  // The cell (1,1,1) is the high end of the face to its neighbours' other sides: opposite huge directions make
-  // d_low - d_high overflow at each end of each face.
+  // The cells (1,1,1) and (1,1,2) share one huge direction, so the connection between them adds no difference and
+  // the cells' pass stays finite; the face on the closed piece to (2,1,1), whose direction is the opposite huge value,
+  // has a difference that overflows, so the faces' pass fails at (1,1,1) and at (2,1,1): two cells, the lowest first.
   std::vector<double> direction(built.cell_place_count, 0.0);
   direction[low_place] = 1e308;
-  direction[above_place] = -1e308;
+  direction[above_place] = 1e308;
   direction[beside_place] = -1e308;
+  for (std::uint32_t equation = 0; equation < record.equation_count; ++equation) {
+    const EquationValue local = ComputeLocalProductOfEquation(record, direction.data(), equation);
+    EXPECT_EQ(local.error, PressureError::kNone) << "the cells' pass alone must succeed, equation " << equation;
+  }
   std::vector<double> cpu_product(built.cell_place_count, 0.0);
   const std::expected<double, PressureFailure> cpu_dot =
       ApplyOperatorToDirection(*built.equations, direction.data(), cpu_product.data(), *built.buffers);
   ASSERT_FALSE(cpu_dot.has_value());
   EXPECT_EQ(cpu_dot.error().error, PressureError::kNotFinite);
-  const std::uint32_t lowest_place = std::min({low_place, above_place, beside_place});
+  const std::uint32_t lowest_place = std::min(low_place, beside_place);
+  ASSERT_NE(lowest_place, std::max(low_place, beside_place));
   EXPECT_EQ(cpu_dot.error().cell_index.value, lowest_place);
   const std::vector<std::unique_ptr<Built>> replay_all = BuildAll();
   const Built& replayed = *replay_all[1];
