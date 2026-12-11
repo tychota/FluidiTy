@@ -874,9 +874,9 @@ TEST(PressureScene, FloatingSnowLayer_FloatsAtDisplacedDepth) {
   EXPECT_LE(largest_depth_error, bound);
   EXPECT_LE(largest_pressure_error, pressure_bound);
   EXPECT_LE(largest_volume_excess, 0.0);
-  // The faces drift apart by the solve error that nothing restores (see the mean z_b in the run): 1.9e-7 m measured
+  // The faces drift apart by the solve error that nothing restores (see the mean z_b in the run): 1.95e-7 m measured
   // over the 300 steps (8e-6 w), well below what 300 steps of the largest error could add up to (3.9e-6 m/s x 0.01 s x
-  // 300 = 1.2e-5 m).
+  // 300 = 1.2e-5 m). The bound of 1e-6 m is 5 times the measured spread and a twelfth of that worst case.
   EXPECT_LE(FindLargest(run.face_spread), 1e-6);  // m.
 }
 
@@ -902,16 +902,18 @@ TEST(PressureScene, FloatingSnowLayer_OscillationDoesNotGrowWhereLagGrows) {
   // The amplitude of the last 100 steps stays within 2 % of the start's, and the layer swings about z_b*.
   EXPECT_LE(FindLargestIn(bottom_error, 400, 500), 1.02 * start_offset);
   EXPECT_NEAR(ComputeMeanIn(run.bottom_height, 200, 500), setup.equilibrium_bottom_height, 0.03 * kBathCellWidth);
-  // The lagged scheme at 0.0001 s multiplies each velocity difference by about -14 per step (measured -14.16, -14.02,
-  // -14.14, -13.94 in steps 2 to 5). The pressure under the layer follows the layer's velocity change with an added
-  // mass of about 14 times the layer's: the liquid under it must leave sideways as the layer moves. The time step is
-  // short so that the layer, which moves about 1e-3 m in step 5, stays within a cell.
+  // The lagged scheme at 0.001 s multiplies each velocity difference by about -13 per step (measured -13.33, -13.29,
+  // -13.32, -13.23 in steps 2 to 5). The pressure under the layer follows the layer's velocity change with an added
+  // mass of about 13 times the layer's: the liquid under it must leave sideways as the layer moves.
+  // The ratio does not depend on the start offset, but the travel in step 5 scales with that offset times the squared
+  // step, so a small offset keeps the layer within a cell (6e-4 m in step 5).
+  const double lagged_start_offset = 0.002 * kBathCellWidth;  // m.
   const LaggedBathRun lagged = BuildLaggedBathRun(
       setup,
       {
-          .start_bottom_height = setup.equilibrium_bottom_height - start_offset,
+          .start_bottom_height = setup.equilibrium_bottom_height - lagged_start_offset,
           .start_surface_height = 0.0,
-          .step_duration = 0.0001,
+          .step_duration = 0.001,
           .step_count = 6,
       }
   );

@@ -1190,7 +1190,8 @@ TEST(BuildBlockingMaterialFacesForTest, LiquidOverSolidLayer_ListsOneFaceForEach
   }
 }
 
-// The distance to a solid half space above `layer_bottom_height`, in m: negative above it.
+// The distance to a solid half space above `layer_top_height`, used here as the layer's bottom plane, in m: negative
+// above it.
 double ComputeDistanceAboveLayerBottom(Vec3 position, const void* context) {
   return static_cast<const LayerContext*>(context)->layer_top_height - position.z;
 }
