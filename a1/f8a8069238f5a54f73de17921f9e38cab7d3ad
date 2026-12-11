@@ -1,0 +1,51 @@
+src/fluidity/pressure/coupled_pieces_steps.h
+  s_692660330c23af::t_46bea85e6b7a6e 10-16,20-21,53-64
+src/fluidity/pressure/coupled_solve_pieces.h
+  s_692660330c23af::t_fe7fe074be24d5 32-39,349
+src/fluidity/pressure/pressure_buffers_access.h
+  s_692660330c23af::t_5743f94ee6a523 183-184,213-215
+src/fluidity/pressure/pressure_buffers_cpu.cc
+  s_692660330c23af::t_f14e0228cc53db 533-540,589-591
+src/fluidity/pressure/pressure_equations.h
+  s_692660330c23af::t_ab272bd9ecbbc5 159-163
+src/fluidity/pressure/pressure_equations_cpu.cc
+  s_692660330c23af::t_ee50da3eb47d75 426-432,1575-1577,1615-1622,1631-1632,2131
+src/fluidity/pressure/pressure_equations_steps.h
+  s_692660330c23af::t_e186f8ff95b40e 48-63,153-154,163-165,188-190
+src/fluidity/pressure/pressure_memory_estimate.cc
+  s_692660330c23af::t_daf69cab39b6a4 375-381,401-403,418-420
+src/fluidity/pressure/pressure_memory_estimate.h
+  s_692660330c23af::t_b0acf0b40d6477 87,92-93,104-105
+src/fluidity/pressure/pressure_memory_estimate.test.cc
+  s_692660330c23af::t_88cc22ff7da803 347-348,398,413,427-441,492-493,495
+src/fluidity/pressure/pressure_solve_internal.h
+  s_692660330c23af::t_2c472ee62b90c2 25-26
+src/fluidity/pressure/pressure_solve_steps.h
+  s_692660330c23af::t_f5609fd97d5444 37-39
+src/fluidity/pressure/solve_pieces_cpu.cc
+  s_692660330c23af::t_c5b088f3d686fa 32,984-986,1001,1006-1011,1100-1101,1117,1155-1157
+src/fluidity/pressure/solve_pieces_gpu.h
+  s_692660330c23af::t_bc4b07603cc64e 24-27,40-46
+src/fluidity/pressure/solve_pieces_steps.h
+  s_692660330c23af::t_922bbabf8e3c0b 45
+tests/pressure/coupled_pieces_on_gpu.test.cc
+  s_692660330c23af::t_82ebcd7a50d9b0 9-10
+tests/pressure/solve_pieces_steps_in_every_thread_order.test.cc
+  s_692660330c23af::t_5f6d673681b14a 53,285,288
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a1f8a8069238f5a54f73de17921f9e38cab7d3ad",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
