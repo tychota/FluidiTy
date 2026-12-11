@@ -1,0 +1,21 @@
+proofs/Fluidity/PressureEquations.lean
+  s_692660330c23af::t_88933c4b41d4d2 13-14,16,22-24,26,33-34,286,344-350,356,360
+tools/check_commit.py
+  s_692660330c23af::t_d50df596a78682 247
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "234a2cf2fd3f37941846a74599523e8bf9b3b2a2",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
