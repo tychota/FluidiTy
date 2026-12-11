@@ -1,0 +1,21 @@
+proofs/Fluidity.lean
+  s_692660330c23af::t_2d7d51a634958c 2
+proofs/Fluidity/PressureEquations.lean
+  s_692660330c23af::t_32f05498b5bc57 1-398
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "2d7ab53b27296f87c9bd2e735c26f40e512f7028",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
