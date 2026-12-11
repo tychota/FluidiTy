@@ -552,6 +552,18 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  snow_layer_scenes_functional_test
+  SOURCES
+  snow_layer_scenes.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+fluidity_add_test(
   pressure_scenes_repeat_functional_test
   SOURCES
   pressure_scenes_repeat.test.cc

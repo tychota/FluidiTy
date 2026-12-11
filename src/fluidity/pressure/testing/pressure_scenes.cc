@@ -1183,15 +1183,16 @@ std::unexpected<PressureFailure> BuildFailureOf(PressureError error) {
   return std::unexpected(PressureFailure{.error = error});
 }
 
-// Builds the parts of a scene that follow its grid: the two distance fields, the buffers, the geometry of the try and
-// the input arrays.
-std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildEquationScene(
+}  // namespace
+
+std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildEquationSceneFromFunctions(
     grid::TestGrid test_grid,
     SurfaceDistanceFunction distance_to_surface,
     const void* surface_context,
     SurfaceDistanceFunction distance_to_solid,
+    SolidNormalVelocityFunction solid_normal_velocity,
     const void* solid_context,
-    CouplingRoom room = {}
+    CouplingRoom room
 ) {
   auto scene = std::make_unique<EquationScene>(std::move(test_grid));
   const grid::StaggeredGrid& staggered_grid = scene->test_grid.grid;
@@ -1200,7 +1201,7 @@ std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildEquationScen
     return std::unexpected(ToPressureFailure(surface.error()));
   }
   scene->surface = std::move(*surface);
-  auto solid = BuildSolidFromFunction(staggered_grid, distance_to_solid, nullptr, solid_context);
+  auto solid = BuildSolidFromFunction(staggered_grid, distance_to_solid, solid_normal_velocity, solid_context);
   if (!solid.has_value()) {
     return std::unexpected(ToPressureFailure(solid.error()));
   }
@@ -1231,6 +1232,28 @@ std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildEquationScen
   }
   scene->arrays = std::move(*arrays);
   return scene;
+}
+
+namespace {
+
+// BuildEquationSceneFromFunctions with a solid that has no velocity.
+std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildEquationScene(
+    grid::TestGrid test_grid,
+    SurfaceDistanceFunction distance_to_surface,
+    const void* surface_context,
+    SurfaceDistanceFunction distance_to_solid,
+    const void* solid_context,
+    CouplingRoom room = {}
+) {
+  return BuildEquationSceneFromFunctions(
+      std::move(test_grid),
+      distance_to_surface,
+      surface_context,
+      distance_to_solid,
+      nullptr,
+      solid_context,
+      room
+  );
 }
 
 }  // namespace
@@ -1536,6 +1559,44 @@ std::expected<TwoCellFixture, PressureFailure> BuildTwoCellFixture(int fixture) 
   }
   result.scene = std::move(*scene);
   return result;
+}
+
+std::vector<BlockingMaterialFace> BuildBlockingMaterialFacesForTest(
+    const grid::StaggeredGrid& staggered_grid,
+    const GeometrySnapshot& snapshot,
+    double face_mass,
+    double velocity
+) {
+  std::vector<BlockingMaterialFace> faces;
+  if (snapshot.cells == nullptr || snapshot.face_pieces == nullptr || !CheckGridIsOnCpu(staggered_grid).has_value()) {
+    return faces;
+  }
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  const std::size_t face_place_count = std::size_t{staggered_grid.counts().cell_blocks} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    const grid::FacePlaceIndex face{static_cast<std::uint32_t>(place)};
+    const bool is_z_piece_between_cells =
+        tables.face_piece_kinds[place] == grid::FacePieceKind::kBetweenCells && grid::ToAxis(face) == Axis::kZ;
+    if (!is_z_piece_between_cells || snapshot.face_pieces->data()[place].open_area > 0.0) {
+      continue;
+    }
+    const CellContent low_content = snapshot.cells->data()[grid::FindCellLow(tables, face).value].content;
+    const CellContent high_content = snapshot.cells->data()[grid::FindCellHigh(tables, face).value].content;
+    const bool is_liquid_beside_solid = (low_content == CellContent::kLiquid && high_content == CellContent::kSolid)
+        || (low_content == CellContent::kSolid && high_content == CellContent::kLiquid);
+    if (!is_liquid_beside_solid) {
+      continue;
+    }
+    faces.push_back({
+        .face_piece_index = face,
+        .material_set = 0,
+        .blocked_area = grid::ComputeFaceArea(tables, face),
+        .face_mass = face_mass,
+        .velocity_before_pressure = velocity,
+        .coverage_volume_rate = 0.0,
+    });
+  }
+  return faces;
 }
 
 }  // namespace fluidity::pressure

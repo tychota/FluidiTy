@@ -24,7 +24,8 @@
 //          SolidArrays, BuildSolidFromFunction, DistanceToOpenTopBox, SnapshotArrays, BuildEmptySnapshot,
 //          kEquationStepDuration, kEquationStepTry, kEquationDensity, kEquationGravity, EquationSceneArrays,
 //          BuildEquationSceneArrays, BuildTurnedBoxInertia, EquationScene, BuildHydrostaticColumn, BuildOneCellScene,
-//          BuildMixedSizeScene, TwoCellFixture, BuildTwoCellFixture
+//          BuildMixedSizeScene, BuildEquationSceneFromFunctions, BuildBlockingMaterialFacesForTest, TwoCellFixture,
+//          BuildTwoCellFixture
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, RunOn, RunMemory, TestGrid, GridFailure, CellCoord,
 //          StaggeredGrid, DomainBox, MaterialParticlesSettings, TestParticles, ParticlesTry, ParticlesFailure,
 //          BufferSizes, PressureBuffers, PressureFailure, CellGeometry, FacePieceGeometry, CellEquation,
@@ -559,6 +560,46 @@ struct CouplingRoom {
 
 std::expected<std::unique_ptr<EquationScene>, PressureFailure>
 BuildMixedSizeScene(RunOn run_on, grid::CellCoord big_cell_count, double height_offset, CouplingRoom room = {});
+
+// Builds an equation scene on a CPU grid from two functions of position: the distance to the liquid surface and the
+// distance to the solids, with the solid's velocity from a third. The geometry is FindLiquidSurface of both fields
+// with step_duration kEquationStepDuration and step_try kEquationStepTry, no surface tension. The arrays are those of
+// BuildEquationSceneArrays. A scene of a blocking material (a snow layer) puts the material in the solid field, a
+// liquid cell on one side of it and a solid cell on the other.
+//
+// Units: m for the distances, m/s along +axis for the velocity.
+// Requires: `test_grid` is on the CPU; `distance_to_surface` and `distance_to_solid` give finite values at every
+//   position, and their planes lie on lattice planes where a piece is to be blocked (see DistanceToOpenTopBox).
+//   `solid_normal_velocity` may be null (every solid at rest). `room` is the room of the buffers for blocking-material
+//   faces and sealed gas blobs.
+// Fails: kBadInput `test_grid` is on the GPU; otherwise the failure of a builder, as BuildHydrostaticColumn.
+std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildEquationSceneFromFunctions(
+    grid::TestGrid test_grid,
+    SurfaceDistanceFunction distance_to_surface,
+    const void* surface_context,
+    SurfaceDistanceFunction distance_to_solid,
+    SolidNormalVelocityFunction solid_normal_velocity,
+    const void* solid_context,
+    CouplingRoom room = {}
+);
+
+// Lists the blocking-material faces of a snapshot: every Z face piece between two cells that is closed (open area 0)
+// and has a liquid cell on one end and a solid cell on the other, which is what a light material that the liquid rests
+// on or carries looks like in a scene whose material lies in the solid field. Each face has material set 0, the
+// piece's whole area as blocked_area, `face_mass` and `velocity` (the velocity before pressure) and no coverage
+// volume rate.
+//
+// Units: kg for `face_mass`, m/s along +axis for `velocity`, m2 for the area.
+// Order: ascending face place, so ascending face_piece_index, as EquationInputs::blocking_material_faces needs.
+// Requires: `snapshot` is a snapshot of `staggered_grid`, which is on the CPU; `face_mass` is above 0 and finite;
+//   `velocity` is finite.
+// Fails: returns an empty list when `staggered_grid` is not on the CPU or `snapshot` has no arrays.
+std::vector<BlockingMaterialFace> BuildBlockingMaterialFacesForTest(
+    const grid::StaggeredGrid& staggered_grid,
+    const GeometrySnapshot& snapshot,
+    double face_mass,
+    double velocity
+);
 
 // The two-cell fixtures with a hand-written geometry: the places of what a test reads or changes, and the scene.
 struct TwoCellFixture {
