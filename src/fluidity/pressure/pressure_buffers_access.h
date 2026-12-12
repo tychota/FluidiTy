@@ -144,10 +144,11 @@ struct PressureArrays {
   // grouped by cell: the places of the connections inside the rung, at the rung's first_connection, so
   // ladder_connection_items in all. The start of each cell's group, cell_count + 1 entries for each rung from rung 1
   // on, the rungs side by side (ToHighEndStartOffset): ladder_own_weights.size() + kMaxLadderRungs entries. A scratch
-  // for the flags and the prefix sums that the compactions of a rung need: the larger of the face places and
-  // max_blocking_material_faces, + 1 entries. The table of the rungs that the launches read (kMaxLadderRungs entries)
-  // and the state of the ladder's launches (one entry), which every build and every pass reuses, so that nothing
-  // allocates in an iteration.
+  // for the flags and the prefix sums that the compactions of a rung need: ComputeOrderItemCount + 1 entries (in
+  // one piece the larger of the face places and max_blocking_material_faces; in the batched layout the largest of
+  // max_loaded_blocks * 240, max_cells and max_blocking_material_faces). The table of the rungs that the launches read
+  // (kMaxLadderRungs entries) and the state of the ladder's launches (one entry), which every build and every pass
+  // reuses, so that nothing allocates in an iteration.
   Buffer<std::uint32_t> ladder_high_end_lists;
   Buffer<std::uint32_t> ladder_high_end_starts;
   Buffer<std::uint32_t> ladder_scan;
@@ -155,9 +156,10 @@ struct PressureArrays {
   Buffer<LadderLaunchState> ladder_launch_state;
 
   // Entry group 6: the solve, the blobs, the sums, the air pockets and the free solids.
-  Buffer<double> direct_solve_factors;  // max_direct_solve_values, or 32 * max_cells.
+  Buffer<double>
+      direct_solve_factors;  // max_direct_solve_values, or 32 * max_cells (4 * max_cells in the batched layout).
   std::vector<Buffer<double>> solve_vectors;  // kSolveVectorCount copies, one double per cell place.
-  Buffer<std::uint32_t> blob_labels;  // One per cell place.
+  Buffer<std::uint32_t> blob_labels;  // One per cell place: the label working buffer, streamed in the batched layout.
   Buffer<PressureBlob> blobs;  // One per cell place at most.
   Buffer<double> block_partials;  // One per cell place: the grid-wide partials and the per-group partials.
   Buffer<std::uint32_t> first_partial_of_group;  // max_cells + 1.

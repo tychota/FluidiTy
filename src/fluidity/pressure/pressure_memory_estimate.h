@@ -41,32 +41,50 @@ namespace fluidity::pressure {
 // Batched layout (max_loaded_blocks > 0; design 05 part F, "what stays whole on the processor"): the entries below are
 //   the ones of the one piece, with these changes, in this order after them.
 //   Whole on the processor, MemoryWhere::kRunOn at the limits, one entry (the entries counted per place whose name is
-//   in this list, and every entry counted per cell block or with a given count):
+//   in this list, and every entry counted per cell block or with a given count, but the two given counts streamed
+//   below):
 //     pass-1 arrays: corner distance to liquid and to solid, one-material corner distance, one-material centre
 //       distance, one-material distances at curvature points, cell geometry, centre distance, distances at curvature
 //       points, face piece geometry, cell eighths, face piece centres;
-//     the blob of each cell ("blob labels"), the blobs, block partials, group totals, ladder blob ends, ladder terminal
-//       cells; and by count (not counted per place): every other ladder entry (rungs 1 and deeper), direct-solve
-//       factors, first equation of block, first partial of group, the curvature, crossed and connection group lists
-//       (starts, offsets, pairs), air pocket fields and old fields, the free solids' arrays, the progress record, the
-//       blocking-material faces and their lists, the sealed gas blobs and their D, r, blob sums, the sum buffers.
-//   Streamed through the loaded piece (every other entry counted per cell, face or corner place): one-material cell
-//     liquid moments, cell liquid moments, curvature cell destinations and order, material boundaries, crossed piece
-//     destinations and order, cell equations, equation of cell, connections, connection flags, equation blob
-//     destinations and order, solve vectors (7 copies), air pocket keys and order, blob of connection. Each is returned
-//     twice, under the same name: first where = kCpu at the limits (the whole array; the step keeps CPU memory for
-//     copies locked in a GPU run, MemoryWhere does not say), counted as in one piece; and again, after the entries of
-//     the one-piece list, where = kRunOn, kGivenCount, at max_loaded_blocks blocks of places (the loaded piece), same
-//     bytes_each and copies.
+//     the blobs, block partials, group totals, ladder blob ends, ladder terminal cells; and by count (not counted per
+//       place): the ladder entries other than the two above, direct-solve factors, first equation of block, first
+//       partial of group, the curvature and crossed group starts, air pocket fields and old fields, the free solids'
+//       arrays, the progress record, the blocking-material faces and their lists, the sealed gas blobs and their D, r,
+//       blob sums, the sum buffers.
+//     The ladder entries kept whole are not only rungs 1 and deeper: the member lists, the coarse cell of each cell,
+//       the corrections and the errors each hold max_cells items of rung 0 (24 bytes per cell place in all with the
+//       rung 0 own weights), and the connection weights end with max_face_pieces items of rung 0 weights (8 bytes per
+//       face place). These rung 0 items stay on the processor too, by the count rule.
+//     This departs from part F's words in one place: the blocking-material lists stay whole (part F copies the
+//       material-face lists per sweep). They are counted per blocking-material face, which a block range does not cut,
+//       and the order buffers already order all of those faces at once.
+//   Streamed through the loaded piece (every other entry counted per cell, face or corner place, and the connection
+//     offsets and connection pairs): one-material cell liquid moments, cell liquid moments, curvature cell
+//     destinations and order, material boundaries, crossed piece destinations and order, cell equations, equation of
+//     cell, connections, connection flags, equation blob destinations and order, solve vectors (7 copies), the label
+//     working buffer ("blob labels": one label for each equation, then the rank of each blob, then scratch for the air
+//     pockets, the group totals and the ladder; it is not part F's blob of each cell), air pocket keys and order, blob
+//     of connection, connection offsets and connection pairs. Each is returned twice, under the same name: first
+//     where = kCpu at the limits (the whole array; the step keeps CPU memory for copies locked in a GPU run,
+//     MemoryWhere does not say), counted as in one piece; and again, after the entries of the one-piece list,
+//     where = kRunOn, kGivenCount, at max_loaded_blocks blocks of places (the loaded piece), same bytes_each and
+//     copies. The twins of the two entries with a given count follow the one-piece formulas with max_cells = 64 blocks
+//     and max_face_pieces = 240 blocks (a block has 64 cell places and 240 face places): max_loaded_blocks * 64 + 1
+//     offsets (one-piece: max_cells + 1) and 2 * max_loaded_blocks * 240 pairs (one-piece: 2 * max_face_pieces), 8
+//     bytes each.
+//   The batched ladder must not use the streamed arrays as whole-grid scratch: the one-piece ladder borrows the label
+//     working buffer and the connection lists (and the other streamed arrays its scratch contract names) for the
+//     whole grid, and in this layout their limit copies are CPU memory while their twins hold only the loaded piece.
 //   Direct-solve factor default room: 4 * max_cells doubles (32 * max_cells in one piece).
 //   Order buffers: counted for the largest of max_loaded_blocks * 240, max_cells and max_blocking_material_faces items
-//     (instead of the larger of max_face_pieces and max_blocking_material_faces), kRunOn.
+//     (instead of the larger of max_face_pieces and max_blocking_material_faces), kRunOn; the GPU ladder scan has that
+//     count + 1 items.
 //   After the twins, the entries of BuildSolveBatchesMemoryEstimate(run_on, max_cells / 64, max_loaded_blocks), with
-//   the
-//     where each states (its ranges and copy buffer kCpu, the rest kRunOn). Their kept_for is relabelled to
-//     kOneStepTry here, as the buffers' entries are: the batches live inside PressureBuffers, which a rejected try
-//     discards, while BuildSolveBatchesMemoryEstimate keeps kWholeRun for the viscosity and gas solves that own their
-//     batches. No sum changes.
+//     the where each states: its ranges and copy buffer are kCpu, the loaded grid's own entries (builder cell ids and
+//     piece map) are kCpu too, and the rest is kRunOn. Their kept_for is relabelled to kOneStepTry here, as the
+//     buffers' entries are: the batches live inside PressureBuffers, which a rejected try discards, while
+//     BuildSolveBatchesMemoryEstimate keeps kWholeRun for the viscosity and gas solves that own their batches. No sum
+//     changes.
 //
 // Method: entries, in this order (copies 1 unless stated; sizes are sizeof of the stored element):
 //   1 corner distances to liquid and to solid (corner places, 8 bytes); the corner and centre distances of one
@@ -89,7 +107,8 @@ namespace fluidity::pressure {
 //     (2 per connection, 8 bytes); the lists of the GPU half of BuildPressureEquations: the flag of each face place
 //     that is a connection and, for each cell place, the blob of its equation and the equations listed by blob (4
 //     bytes each).
-//   5 the ladder, rungs 1 and up. Let S be BufferSizes::size_level_count (1..grid::kMaxSizeLevels), N max_cells and F
+//   5 the ladder, rungs 1 and up (and the items of rung 0 that its arrays also hold, see the batched layout above). Let
+//   S be BufferSizes::size_level_count (1..grid::kMaxSizeLevels), N max_cells and F
 //     max_face_pieces. The cells of all rungs are max(2 * N, max(S - 1, 1) * N + 25 * N / 64) items: own weights (8
 //     bytes). Member lists and the coarse cell of each cell (4 bytes): N more items. Connection weights and connection
 //     ends (8 bytes each, the ends being the two coarse cells of a connection packed in one number): max(2 * F,
@@ -103,11 +122,13 @@ namespace fluidity::pressure {
 //     sketch is in pressure/pressure_memory_estimate.cc, at ComputeLadderCellItems. Only when `run_on` is the GPU
 //     (a CPU run has no such entry and builds no such array), five more follow, for the GPU half of the ladder: the
 //     connections of each rung listed by their high end (one 4-byte item for each ladder connection), the start of
-//     each cell's list (one item for each rung cell and kMaxLadderRungs more), a scratch of one item for each face
-//     place or each blocking-material face, whichever is more, and one more (4 bytes each), the table of the rungs
+//     each cell's list (one item for each rung cell and kMaxLadderRungs more), a scratch of ComputeOrderItemCount items
+//     (one for each face place or each blocking-material face, whichever is more, in one piece) and one more (4 bytes
+//     each), the table of the rungs
 //     (kMaxLadderRungs items of 28 bytes) and the state of the ladder's launches (one item of 64 bytes), which every
 //     build and pass reuses so that none allocates.
-//   6 direct-solve factors (max_direct_solve_values doubles, default 32 * max_cells), solve vectors (8 bytes per
+//   6 direct-solve factors (max_direct_solve_values doubles, default 32 * max_cells, 4 * max_cells in the batched
+//   layout), solve vectors (8 bytes per
 //     cell place, copies 7: p, error, z, d, q, products and volume_error), blob labels, blobs, block partials
 //     (one double per cell place: it serves the grid-wide block partials and the per-group partials, one per
 //     (group, block) pair, at most one per cell place), first partial of group (max_cells + 1 uint32), group totals
@@ -136,9 +157,9 @@ namespace fluidity::pressure {
 //     ComputeBlockingMaterialVelocities, M doubles (8 bytes for each face).
 //     The velocity after the pressure of a face and the sealed gas pressure are the step's SolvedArrays spans.
 //   7 the sum buffers and the order buffers of `run_on`, one entry each: kGivenCount, bytes_each 1, given_count the
-//     bytes of ComputeSumBuffersSize at max_cells / 64 values and of ComputeOrderBuffersSize at the larger of
-//     max_face_pieces and max_blocking_material_faces items. The GPU holds both, the CPU holds the order buffers' digit
-//     counts and a second sequence.
+//     bytes of ComputeSumBuffersSize at max_cells / 64 values and of ComputeOrderBuffersSize at ComputeOrderItemCount
+//     items (the larger of max_face_pieces and max_blocking_material_faces in one piece). The GPU holds both, the CPU
+//     holds the order buffers' digit counts and a second sequence.
 // Units: bytes, through ComputeMemoryBytes and ComputeRunMemoryBytes.
 // Example: 10 cell blocks (640 cells, 2,400 face pieces): the cell eighths take 640 * 96 bytes and the face piece
 //   centres 2,400 * 24 bytes when has_viscous_ingredient is set, and nothing when it is not.

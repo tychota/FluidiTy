@@ -497,7 +497,13 @@ void CheckIsLoadedTwin(const MemoryEstimateEntry& limit_entry, const MemoryEstim
   EXPECT_EQ(twin.name, limit_entry.name);
   EXPECT_EQ(twin.where, MemoryWhere::kRunOn) << twin.name;
   EXPECT_EQ(twin.counted_per, CountedPer::kGivenCount) << twin.name;
-  EXPECT_EQ(twin.given_count, 16U * places_in_block) << twin.name;
+  std::uint64_t expected_count = 16U * places_in_block;
+  if (limit_entry.name == "pressure: connection offsets") {
+    expected_count = (std::uint64_t{16} * 64) + 1;
+  } else if (limit_entry.name == "pressure: connection pairs") {
+    expected_count = std::uint64_t{2} * 16 * 240;
+  }
+  EXPECT_EQ(twin.given_count, expected_count) << twin.name;
   EXPECT_EQ(twin.bytes_each, limit_entry.bytes_each) << twin.name;
   EXPECT_EQ(twin.copies, limit_entry.copies) << twin.name;
   EXPECT_EQ(twin.kept_for, KeptFor::kOneStepTry) << twin.name;
@@ -546,7 +552,8 @@ TEST(ComputeBufferBytes, BatchedLayout_EntriesSplitByWhere) {
   EXPECT_EQ(FindEntry(whole, "pressure: direct-solve factors").given_count, 32U * 4096U);
   EXPECT_EQ(FindEntry(split, "pressure: order buffers").given_count, (4U * 4096U) + 8192U);
 
-  // Which entries are streamed: every one counted per place that is not a pass-1 array or kept whole state.
+  // Which entries are streamed: every one counted per place that is not a pass-1 array or kept whole state, and the
+  // connection offsets and pairs, whose twins are counted by the one-piece formulas at the loaded piece's blocks.
   for (const std::string_view name : {
            "pressure: cell equations",
            "pressure: equation of cell",
@@ -556,6 +563,9 @@ TEST(ComputeBufferBytes, BatchedLayout_EntriesSplitByWhere) {
            "pressure: blob of connection",
            "pressure: material boundaries",
            "pressure: cell liquid moments",
+           "pressure: blob labels",
+           "pressure: connection offsets",
+           "pressure: connection pairs",
        }) {
     EXPECT_EQ(FindEntry(split, name).where, MemoryWhere::kCpu) << name;
   }
@@ -569,12 +579,10 @@ TEST(ComputeBufferBytes, BatchedLayout_EntriesSplitByWhere) {
            "pressure: ladder own weights",
            "pressure: ladder blob ends",
            "pressure: direct-solve factors",
-           "pressure: blob labels",
            "pressure: blobs",
            "pressure: block partials",
            "pressure: group totals",
            "pressure: first equation of block",
-           "pressure: connection pairs",
            "pressure: air pocket fields",
            "pressure: blocking material faces",
            "pressure: sealed gas blobs",

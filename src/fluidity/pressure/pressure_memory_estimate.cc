@@ -55,8 +55,9 @@ constexpr std::uint64_t kOrderItemsPerLoadedBlock = kFacePlacesInBlock;
 
 // Entries counted per cell, face or corner place that stay whole on the run's processor (MemoryWhere::kRunOn at the
 // limits) in the batched layout, by their names. Pass-1 arrays first, then the state that every sweep reads whole:
-// the blob of each cell, the blob list, the per-block partials, the per-group totals and the ladder's per-cell lists.
-// Every other entry counted per place is streamed through the loaded piece (the header lists both groups).
+// the blob list, the per-block partials, the per-group totals and the ladder's per-cell lists.
+// Every other entry counted per place is streamed through the loaded piece (the header lists both groups). The label
+// working buffer ("blob labels": a label for each equation, then the rank of each blob, then scratch) is streamed.
 constexpr std::array kWholeOnProcessorEntryNames = {
     std::string_view("pressure: corner distance to liquid"),
     std::string_view("pressure: corner distance to solid"),
@@ -71,11 +72,17 @@ constexpr std::array kWholeOnProcessorEntryNames = {
     std::string_view("pressure: face piece centres"),
     std::string_view("pressure: ladder blob ends"),
     std::string_view("pressure: ladder terminal cells"),
-    std::string_view("pressure: blob labels"),
     std::string_view("pressure: blobs"),
     std::string_view("pressure: block partials"),
     std::string_view("pressure: group totals"),
 };
+
+// The two entries with a given count that the batched layout streams too, because the count follows the places: the
+// connection offsets (one more than the cells) and the connection pairs (two for each connection, a connection being
+// at most one for each face place).
+constexpr std::string_view kConnectionOffsetsEntryName = "pressure: connection offsets";
+constexpr std::string_view kConnectionPairsEntryName = "pressure: connection pairs";
+constexpr std::uint64_t kPairItemsPerConnection = 2;
 
 // The entries of a push (three of force, three of torque): the partial of a group has one double for each.
 constexpr std::uint64_t kEntriesOfPush = 6;
@@ -206,9 +213,17 @@ std::uint64_t ComputeOrderBytes(RunOn run_on, std::uint64_t max_count) {
   return (std::uint64_t{size.bytes_per_item} * max_count) + size.fixed_bytes;
 }
 
+// Whether `entry` is one of the two streamed entries with a given count.
+bool IsStreamedGivenCountEntry(const MemoryEstimateEntry& entry) {
+  return entry.name == kConnectionOffsetsEntryName || entry.name == kConnectionPairsEntryName;
+}
+
 // Whether the batched layout streams `entry` through the loaded piece: it is counted per cell, face or corner place and
-// is not one of kWholeOnProcessorEntryNames.
+// is not one of kWholeOnProcessorEntryNames, or it is the connection offsets or the connection pairs.
 bool IsStreamedThroughLoadedPiece(const MemoryEstimateEntry& entry) {
+  if (IsStreamedGivenCountEntry(entry)) {
+    return true;
+  }
   const bool is_counted_per_place = entry.counted_per == CountedPer::kCellPlace
       || entry.counted_per == CountedPer::kFacePlace || entry.counted_per == CountedPer::kCornerPlace;
   if (!is_counted_per_place) {
@@ -217,6 +232,16 @@ bool IsStreamedThroughLoadedPiece(const MemoryEstimateEntry& entry) {
   const bool is_kept_whole =
       std::ranges::find(kWholeOnProcessorEntryNames, entry.name) != kWholeOnProcessorEntryNames.end();
   return !is_kept_whole;
+}
+
+// The items of the loaded piece's twin of a streamed entry with a given count, for `loaded_blocks` blocks: the
+// one-piece formulas (max_cells + 1 offsets, 2 * max_face_pieces pairs) with max_cells = 64 * loaded_blocks and
+// max_face_pieces = 240 * loaded_blocks.
+std::uint64_t ComputeLoadedGivenCount(const MemoryEstimateEntry& entry, std::uint32_t loaded_blocks) {
+  if (entry.name == kConnectionOffsetsEntryName) {
+    return (std::uint64_t{loaded_blocks} * kCellPlacesInBlock) + 1;
+  }
+  return kPairItemsPerConnection * loaded_blocks * kFacePlacesInBlock;
 }
 
 // The places of the kind `counted_per` names in `loaded_blocks` blocks.
@@ -246,7 +271,9 @@ SplitStreamedEntries(std::uint32_t loaded_blocks, std::vector<MemoryEstimateEntr
       continue;
     }
     MemoryEstimateEntry loaded_entry = entry;
-    loaded_entry.given_count = ComputeLoadedPlaceCount(entry.counted_per, loaded_blocks);
+    loaded_entry.given_count = IsStreamedGivenCountEntry(entry)
+        ? ComputeLoadedGivenCount(entry, loaded_blocks)
+        : ComputeLoadedPlaceCount(entry.counted_per, loaded_blocks);
     loaded_entry.counted_per = CountedPer::kGivenCount;
     loaded_entry.where = MemoryWhere::kRunOn;
     loaded_entries.push_back(loaded_entry);

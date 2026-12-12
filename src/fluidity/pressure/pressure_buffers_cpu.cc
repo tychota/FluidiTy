@@ -42,6 +42,14 @@ constexpr std::uint64_t kCellPlacesInBlock = 64;
 constexpr std::uint64_t kFacePiecesInBlock = 240;
 constexpr std::uint64_t kCornersInBlock = 125;
 
+// The batched layout cuts the grid into blocks, and the grid builds at most kMaxCellBlocksLimit of them. The check of
+// the block shape (max_face_pieces, a 32-bit count, equals 240 per block) already keeps the blocks at or below
+// 2^32 / 240, so the limit cannot be passed and BuildPressureBuffers needs no run-time check of it.
+static_assert(
+    (std::uint64_t{std::numeric_limits<std::uint32_t>::max()} / kFacePiecesInBlock) <= grid::kMaxCellBlocksLimit,
+    "a 32-bit max_face_pieces never holds more blocks than the grid can cut"
+);
+
 PressureFailure BuildInternalFault() {
   return {.error = PressureError::kInternalFault};
 }
@@ -849,8 +857,7 @@ BuildPressureBuffers(const BufferSizes& sizes, RunOn run_on, RunMemory& run_memo
   const bool corners_fit_blocks = std::uint64_t{sizes.max_corners} == block_count * kCornersInBlock;
   const bool is_block_shape_right = cells_fill_blocks && face_pieces_fit_blocks && corners_fit_blocks;
   const bool is_loaded_piece_within_grid = sizes.max_loaded_blocks <= block_count;
-  const bool is_block_count_cuttable = sizes.max_loaded_blocks == 0 || block_count <= grid::kMaxCellBlocksLimit;
-  if (!is_block_shape_right || !is_loaded_piece_within_grid || !is_block_count_cuttable) {
+  if (!is_block_shape_right || !is_loaded_piece_within_grid) {
     return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
   }
   const bool is_size_level_count_right = CheckSizeLevelCount(sizes).has_value();

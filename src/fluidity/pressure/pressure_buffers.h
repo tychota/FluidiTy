@@ -69,7 +69,8 @@ struct BufferSizes {
   std::uint32_t size_level_count = 0;
   // Blocking-material faces and sealed gas blobs that the step's pressure solve may list. 0 gives no entry for them
   // (and the order buffers keep max_face_pieces items); otherwise each limit adds its arrays to the estimate, and the
-  // order buffers count the larger of max_face_pieces and max_blocking_material_faces.
+  // order buffers count the larger of max_face_pieces and max_blocking_material_faces (in the batched layout the
+  // largest of max_loaded_blocks * 240, max_cells and max_blocking_material_faces; see ComputeOrderItemCount).
   std::uint32_t max_blocking_material_faces = 0;
   std::uint32_t max_sealed_gas_blobs = 0;
   // Cell blocks. 0: one piece, every array whole in the run's memory. Above 0: the batched layout, with a loaded piece

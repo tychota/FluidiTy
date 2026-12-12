@@ -516,9 +516,17 @@ void CheckBatchedHandsOutTheEstimate() {
   ASSERT_EQ(loaded->solve_vectors.size(), kSolveVectorCount);
   EXPECT_EQ(loaded->solve_vectors.front().size(), 256U);
   EXPECT_EQ(loaded->one_material_cell_liquid_moments.size(), 2U);
+  // The label working buffer and the connection lists are streamed: whole at the limits, loaded-sized in the twins.
+  EXPECT_EQ(arrays.blob_labels.size(), 640U);
+  EXPECT_EQ(loaded->blob_labels.size(), 256U);
+  EXPECT_EQ(arrays.connection_offsets.size(), 641U);
+  EXPECT_EQ(loaded->connection_offsets.size(), (4U * 64U) + 1U);
+  EXPECT_EQ(arrays.connection_pairs.size(), 2U * 2400U);
+  EXPECT_EQ(loaded->connection_pairs.size(), 2U * 4U * 240U);
   // The arrays kept whole have no loaded twin.
   EXPECT_EQ(loaded->cell_geometry.buffer().size(), 0U);
   EXPECT_EQ(loaded->blobs.size(), 0U);
+  EXPECT_EQ(arrays.blobs.size(), 640U);
   EXPECT_EQ(loaded->ladder_own_weights.size(), 0U);
   EXPECT_EQ(loaded->order_buffers.has_value(), false);
   ASSERT_NE(FindSolveBatches(**built), nullptr);
@@ -620,8 +628,8 @@ TEST(BuildPressureBuffers, RunMemoryOneByteShort_IsOutOfMemory) {
 }
 
 // The estimate of the ten-block sizes, changed by `change`, built into a block that holds the unchanged estimate.
-PressureError BuildFromChangedEstimate(void (*change)(std::vector<MemoryEstimateEntry>& estimate)) {
-  const BufferSizes sizes = BuildTenBlockSizes(false);
+PressureError
+BuildFromChangedEstimateOf(const BufferSizes& sizes, void (*change)(std::vector<MemoryEstimateEntry>& estimate)) {
   std::vector<MemoryEstimateEntry> estimate = BuildPressureMemoryEstimate(sizes, RunOn::kCpu);
   change(estimate);
   std::expected<RunMemory, BufferError> block = BuildCpuBlock(ComputeBufferBytes(sizes, RunOn::kCpu));
@@ -632,6 +640,10 @@ PressureError BuildFromChangedEstimate(void (*change)(std::vector<MemoryEstimate
   const std::expected<std::unique_ptr<PressureBuffers>, PressureFailure> built =
       BuildPressureBuffersFromEstimate(sizes, RunOn::kCpu, *block, *block, estimate);
   return built.has_value() ? PressureError::kNone : built.error().error;
+}
+
+PressureError BuildFromChangedEstimate(void (*change)(std::vector<MemoryEstimateEntry>& estimate)) {
+  return BuildFromChangedEstimateOf(BuildTenBlockSizes(false), change);
 }
 
 // The index of the entry named `name`, or the size of the estimate when there is none.
@@ -694,6 +706,36 @@ void ApplyTwoCopies(std::vector<MemoryEstimateEntry>& estimate) {
 void ApplyNoChange(std::vector<MemoryEstimateEntry>& /*estimate*/) {
 }
 
+// The index of the loaded twin of the entry named `name` in a batched estimate: the second entry of that name.
+std::size_t FindTwinIndex(const std::vector<MemoryEstimateEntry>& estimate, std::string_view name) {
+  const std::size_t limit_index = FindEntryIndex(estimate, name);
+  for (std::size_t index = limit_index + 1; index < estimate.size(); ++index) {
+    if (estimate[index].name == name) {
+      return index;
+    }
+  }
+  ADD_FAILURE() << "no twin of " << name;
+  return estimate.size();
+}
+
+void ApplyExtraTwin(std::vector<MemoryEstimateEntry>& estimate) {
+  estimate.push_back(estimate[FindTwinIndex(estimate, "pressure: blob labels")]);
+}
+
+void ApplyWrongTwinBytesEach(std::vector<MemoryEstimateEntry>& estimate) {
+  estimate[FindTwinIndex(estimate, "pressure: connection pairs")].bytes_each -= 1;
+}
+
+void ApplyMissingSolveBatchesEntry(std::vector<MemoryEstimateEntry>& estimate) {
+  estimate.pop_back();
+}
+
+void ApplyMissingLimitCopy(std::vector<MemoryEstimateEntry>& estimate) {
+  estimate.erase(
+      estimate.begin() + static_cast<std::ptrdiff_t>(FindEntryIndex(estimate, "pressure: connection offsets"))
+  );
+}
+
 TEST(BuildPressureBuffers, PrivateForm_SizeMismatch_IsInternalFault) {
   // The unchanged estimate builds.
   EXPECT_EQ(BuildFromChangedEstimate(ApplyNoChange), PressureError::kNone);
@@ -714,6 +756,24 @@ TEST(BuildPressureBuffers, PrivateForm_SizeMismatch_IsInternalFault) {
   };
   for (const EstimateChange change : changes) {
     EXPECT_EQ(BuildFromChangedEstimate(change), PressureError::kInternalFault);
+  }
+}
+
+// The batched layout's estimate, changed by `change`: a twin too many, a twin of the wrong item bytes, the last entry
+// of the solve batches left out, and a streamed entry's limit copy left out. The batched walk checks the entries after
+// the twins against the solve batches' own list, so each is a fault and none builds. A twin left out is not a fault the
+// walk can see: a twin whose name is not next is read as an entry that is not streamed, so it has no twin.
+TEST(BuildPressureBuffers, PrivateForm_BatchedEstimateMismatch_IsInternalFault) {
+  const BufferSizes sizes = BuildBatchedTenBlockSizes();
+  EXPECT_EQ(BuildFromChangedEstimateOf(sizes, ApplyNoChange), PressureError::kNone);
+  const std::vector<EstimateChange> changes = {
+      ApplyExtraTwin,
+      ApplyWrongTwinBytesEach,
+      ApplyMissingSolveBatchesEntry,
+      ApplyMissingLimitCopy,
+  };
+  for (const EstimateChange change : changes) {
+    EXPECT_EQ(BuildFromChangedEstimateOf(sizes, change), PressureError::kInternalFault);
   }
 }
 
