@@ -381,12 +381,15 @@ std::expected<void, PressureFailure> ResetFinalLabels(Buffer<std::uint32_t>& fin
 // final_label[l] equal to the smallest label of the group of l, for every l below final_label.size(). A label that no
 // join reaches keeps its own value. Every pair of `joins` is joined, whatever the places or size levels of the blocks
 // of its two labels. The result does not depend on the order of `joins`, nor on how they are split over calls: joining
-// a list in two calls gives the result of one call. Method: a union-find kept in `final_label`. Each join finds the
-// roots of its two labels (a root is a label l with
-//   final_label[l] == l; a step goes to final_label[l], which is at most l, so a search ends) and links the larger root
-//   to the smaller, shortening the path as it climbs. One ascending pass then sets final_label[l] to final_label of
-//   final_label[l], which is already the smallest label of its group. Cost: O((joins.size() + final_label.size()) times
-//   the inverse Ackermann function) operations, nearly linear, and no allocation: all work is in `final_label`.
+// a list in two calls gives the result of one call.
+// Method: a union-find kept in `final_label`. A root is a label l with final_label[l] == l; a step goes to
+//   final_label[l], which is at most l, so a search ends. Each join finds the roots of its two labels and links the
+//   larger root to the smaller, shortening the path as it climbs. One ascending pass then sets final_label[l] to
+//   final_label of final_label[l], which is already the smallest label of its group.
+// Cost: with n = final_label.size() and m = joins.size(), O(n + m times log2 n) operations in the worst case, and
+//   close to n + m in practice. The smaller root is kept whatever the tree sizes, so the worst case is that of linking
+//   without a size rule (Tarjan and van Leeuwen), not the inverse Ackermann bound. No allocation: all work is in
+//   `final_label`.
 // Requires: `final_label` on the CPU, built by the caller with max cell places entries, and set once by
 //   ResetFinalLabels; every entry at most its index; `joins` does not alias `final_label` (it is a different type, so
 //   it cannot).

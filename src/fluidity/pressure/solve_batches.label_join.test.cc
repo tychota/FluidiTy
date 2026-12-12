@@ -1,6 +1,6 @@
 // Unit tests of the production label join: hand-made joins, then the joins of the reference (testing/
-// label_join_reference.h) on its column and grid of two size levels. The reference part measured 32 ms in the debug
-// build (28 ms for the grid of two size levels, 4 ms for the column), under the 50 ms of a unit test.
+// label_join_reference.h) on its column and grid of two size levels. The reference part measured 35 ms in the debug
+// build (30 ms for the grid of two size levels, 4 ms for the column), under the 50 ms of a unit test.
 
 #include "fluidity/pressure/solve_batches.h"
 
@@ -73,7 +73,8 @@ std::vector<std::uint32_t> ComputeOnePassInListOrder(std::size_t label_count, st
 
 // Labels of the five batches of a chain: batch k gave its cells labels 10 k and 10 k + 5; the labels of the batches
 // meet at the borders, the lowest label of batch k joined with the highest of batch k - 1 and so on up the chain.
-// In list order the joins start at the last batch, so the first join lowers 40 to 30 before 30 is lowered to 20.
+// In list order the joins start at the last batch, so the first join lowers 40 to 35; later joins lower 35 and
+// below, and a single pass never goes back to 40.
 std::vector<LabelJoin> BuildChainJoinsFromTheLastBatch() {
   return {
       {.first = 40, .second = 35},
@@ -150,7 +151,8 @@ TEST(JoinLabelsAcrossBatches, JoinsInAnyOrder_GiveTheSameResult) {
     std::ranges::shuffle(shuffled, random_engine);
     EXPECT_EQ(ComputeJoinedInOneCall(64, shuffled), expected) << "seed " << seed;
   }
-  std::vector<LabelJoin> reversed(joins.rbegin(), joins.rend());
+  std::vector<LabelJoin> reversed = joins;
+  std::ranges::reverse(reversed);
   EXPECT_EQ(ComputeJoinedInOneCall(64, reversed), expected);
 }
 
@@ -242,6 +244,8 @@ TEST(JoinLabelsAcrossBatches, FinalLabelsOnTheGpu_AreBadInput) {
   const std::expected<void, PressureFailure> joined = JoinLabelsAcrossBatches({}, final_label);
   ASSERT_FALSE(joined.has_value());
   EXPECT_EQ(joined.error().error, PressureError::kBadInput);
+  EXPECT_EQ(joined.error().magnitude, 0.0);
+  EXPECT_EQ(joined.error().limit, 0.0);
 }
 
 TEST(ResetFinalLabels, AnyContent_BecomesTheIndices) {
