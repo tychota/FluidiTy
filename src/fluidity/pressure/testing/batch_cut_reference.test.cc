@@ -2,7 +2,6 @@
 
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -158,10 +157,12 @@ TEST(FindLoadedBlocks, FacePieceKeptInAnotherBlock_IsLoadedWithItsCell) {
       FindLoadedNumbers(*fixture, BatchBorderRule::kReadBlocks, {.first_block = 1, .block_count = 1}),
       (std::vector<std::uint32_t>{0, 1, 2})
   );
-  // A face piece kept in block 2 reads its cell {4,3,0} of block 1: the range {2, 1} loads block 1.
-  const std::vector<std::uint32_t> loaded =
-      FindLoadedNumbers(*fixture, BatchBorderRule::kReadBlocks, {.first_block = 2, .block_count = 1});
-  EXPECT_NE(std::ranges::find(loaded, 1U), loaded.end());
+  // A face piece kept in block 2 reads its cell {4,3,0} of block 1, and transfer's reader inside kTouchingCells adds
+  // block 0 (grid/testing/grid_support.h): the range {2, 1} loads {0, 1, 2}.
+  EXPECT_EQ(
+      FindLoadedNumbers(*fixture, BatchBorderRule::kReadBlocks, {.first_block = 2, .block_count = 1}),
+      (std::vector<std::uint32_t>{0, 1, 2})
+  );
 }
 
 TEST(FindLoadedBlocks, FacePieceKeptInAnotherBlock_TouchingCellsOnlyMissesIt) {

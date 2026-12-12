@@ -8,6 +8,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "fluidity/base/run_on.h"
@@ -140,6 +141,8 @@ struct Counts {
   int grid_where_one_layer_differs_count = 0;
   int grid_with_cut_count = 0;
   int grid_failing_count = 0;
+  int bisection_differs_count = 0;  // Grids where bisection, in the reference and in production, finds a smaller n.
+  int bisection_above_linear_scan_count = 0;  // Must stay 0: the n bisection finds always fits.
 };
 
 // Checks the reference cut of one grid: ranges in order, each block once, each with its stacked border within the
@@ -186,6 +189,44 @@ bool CheckWrongRuleIsNamed(
   return true;
 }
 
+// Compares the largest n by bisection with the one by linear scan, in the reference and in production, for one grid at
+// one number of widths.
+void CheckBisectionAgainstLinearScan(
+    const grid::StaggeredGrid& staggered_grid,
+    const BatchCutGrid& cut_grid,
+    const BorderOfBlock& borders,
+    CutLimits limits,
+    Counts& counts
+) {
+  const std::optional<std::uint32_t> reference_by_scan = FindLargestBlocksPerRange(
+      staggered_grid,
+      cut_grid,
+      BatchBorderRule::kReadBlocks,
+      limits.max_loaded_blocks,
+      limits.width_count
+  );
+  const std::optional<std::uint32_t> reference_by_bisection = FindLargestBlocksPerRangeByBisection(
+      staggered_grid,
+      cut_grid,
+      BatchBorderRule::kReadBlocks,
+      limits.max_loaded_blocks,
+      limits.width_count
+  );
+  const std::optional<std::uint32_t> production_by_scan =
+      FindLargestBlocksPerRangeInProduction(staggered_grid, borders, limits);
+  const std::optional<std::uint32_t> production_by_bisection =
+      FindLargestBlocksPerRangeByBisectionInProduction(staggered_grid, borders, limits);
+  const bool is_reference_different = reference_by_bisection != reference_by_scan;
+  const bool is_production_different = production_by_bisection != production_by_scan;
+  EXPECT_EQ(is_reference_different, is_production_different);
+  EXPECT_LE(reference_by_bisection.value_or(0), reference_by_scan.value_or(0));
+  EXPECT_LE(production_by_bisection.value_or(0), production_by_scan.value_or(0));
+  counts.bisection_above_linear_scan_count +=
+      (reference_by_bisection.value_or(0) > reference_by_scan.value_or(0) ? 1 : 0)
+      + (production_by_bisection.value_or(0) > production_by_scan.value_or(0) ? 1 : 0);
+  counts.bisection_differs_count += is_reference_different ? 1 : 0;
+}
+
 // Checks one grid at one number of widths: the reference cut, the names of the two wrong rules, and, when `borders` is
 // given, the production cut against the reference.
 void CheckGrid(
@@ -216,6 +257,7 @@ void CheckGrid(
         FindFirstBatchCutDifference(staggered_grid, cut_grid, limits.max_loaded_blocks, limits.width_count, actual);
     EXPECT_FALSE(difference.has_value()) << difference.value_or("");
     counts.grid_failing_count += difference.has_value() ? 1 : 0;
+    CheckBisectionAgainstLinearScan(staggered_grid, cut_grid, *borders, limits, counts);
   }
   const bool is_touching_cells_only_named = CheckWrongRuleIsNamed(
       staggered_grid,
@@ -282,73 +324,60 @@ TEST(BatchCutOnRandomGrids, FirstHundredGrids_ReferenceCutFits_WrongRulesAreName
   EXPECT_GT(two_width_counts.grid_where_one_layer_differs_count, 0);
 }
 
+// The counts of the run that compares production with the reference, made once: the tables of 100 grids are costly to
+// build, and the two tests below read different counts of the same run.
+const std::pair<Counts, Counts>& FindCountsWithProduction() {
+  static const std::pair<Counts, Counts> counts = [] {
+    Counts one_width_counts;
+    Counts two_width_counts;
+    CheckEveryGrid(true, one_width_counts, two_width_counts);
+    return std::make_pair(one_width_counts, two_width_counts);
+  }();
+  return counts;
+}
+
 TEST(BatchCutOnRandomGrids, FirstHundredGrids_ProductionCutEqualsTheReference) {
-  Counts one_width_counts;
-  Counts two_width_counts;
-  CheckEveryGrid(true, one_width_counts, two_width_counts);
+  const auto& [one_width_counts, two_width_counts] = FindCountsWithProduction();
   EXPECT_EQ(one_width_counts.grid_failing_count + two_width_counts.grid_failing_count, 0);
 }
 
-// What bisection and the linear scan found for one grid at one number of widths, counted as differing or not.
-struct BisectionCounts {
-  int reference_differs_count = 0;
-  int production_differs_count = 0;
-};
-
-void CheckBisectionDifferences(
-    const grid::StaggeredGrid& staggered_grid,
-    const BatchCutGrid& cut_grid,
-    const BorderOfBlock& borders,
-    std::uint32_t width_count,
-    BisectionCounts& counts
-) {
-  const CutLimits limits = {
-      .max_loaded_blocks = 3 * CountBlocksInLargestLayer(staggered_grid),
-      .width_count = width_count,
-  };
-  const auto find_reference = [&](bool by_bisection) {
-    return by_bisection ? FindLargestBlocksPerRangeByBisection(
-                              staggered_grid,
-                              cut_grid,
-                              BatchBorderRule::kReadBlocks,
-                              limits.max_loaded_blocks,
-                              limits.width_count
-                          )
-                        : FindLargestBlocksPerRange(
-                              staggered_grid,
-                              cut_grid,
-                              BatchBorderRule::kReadBlocks,
-                              limits.max_loaded_blocks,
-                              limits.width_count
-                          );
-  };
-  const bool is_reference_different = find_reference(true) != find_reference(false);
-  const bool is_production_different = FindLargestBlocksPerRangeByBisectionInProduction(staggered_grid, borders, limits)
-      != FindLargestBlocksPerRangeInProduction(staggered_grid, borders, limits);
-  counts.reference_differs_count += is_reference_different ? 1 : 0;
-  counts.production_differs_count += is_production_different ? 1 : 0;
+TEST(BatchCutOnRandomGrids, FirstHundredGrids_BisectionFallsShortOfTheLinearScan) {
+  // Records why the cut takes the largest n by a linear scan and not by bisection. "Every range of n blocks fits" does
+  // not hold for all n up to the largest: grid::BuildRanges aligns the ranges at multiples of n, so a range of a
+  // smaller n can hold more loaded blocks than every range of a larger n. Bisection then lands on an n that does not
+  // fit, and settles below the largest. Over 100 random grids at one and two widths, the reference and production
+  // differ in the same cases (15 of 200 measured); its n is never above the linear scan's.
+  const auto& [one_width_counts, two_width_counts] = FindCountsWithProduction();
+  EXPECT_EQ(one_width_counts.bisection_above_linear_scan_count + two_width_counts.bisection_above_linear_scan_count, 0);
+  const int differs_count = one_width_counts.bisection_differs_count + two_width_counts.bisection_differs_count;
+  EXPECT_GT(differs_count, 0);
+  RecordProperty("bisection_differs_case_count", differs_count);
 }
 
-TEST(BatchCutOnRandomGrids, FirstHundredGrids_BisectionDiffersFromLinearScanLikeTheReference) {
-  // 100 random grids at one and two widths, max loaded 3 * CountBlocksInLargestLayer: the largest n by bisection is
-  // never above the largest n by a linear scan (the n it finds fits), and differs from it where "the cut of n fits"
-  // changes back from false to true as n grows (grid::BuildRanges aligns ranges at multiples of n). The reference and
-  // the grid's own pieces differ in the same number of cases; docs/known-open-physics.md gives the count.
+// One of the cases above as numbers: random grid 16 at one width has 67 blocks, and a batch may load 51. Every range of
+// 7 blocks fits (at most 49 loaded, in {28, 7}), 6 does not, since the range {24, 6} loads 52 blocks, and 5 does
+// not, since {25, 5} loads 52. Bisection over n in [1, 68) tries 34, 17, 9 and 5, takes 5 for too big and stops at 4;
+// the linear scan from 67 finds 7. The ranges of 6 start at multiples of 6 and those of 5 at multiples of 5, so the
+// range at blocks 24 and 25 cuts through a place that the ranges of 7 (21 to 27, 28 to 34) cut elsewhere.
+TEST(BatchCutOnRandomGrids, RandomGridSixteenAtOneWidth_SevenFitsAndSixAndFiveDoNot) {
   const grid::RandomGridsWithCheckers& built = grid::FindRandomGridsWithCheckers();
-  ASSERT_GE(built.grids.size(), kGridCount);
-  BisectionCounts counts;
-  for (std::size_t grid_index = 0; grid_index < kGridCount; ++grid_index) {
-    const grid::StaggeredGrid& staggered_grid = built.grids.at(grid_index).grid;
-    const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
-    const BatchCutGrid cut_grid = BuildBatchCutGrid(built.checkers.at(grid_index), tables);
-    const std::optional<BorderOfBlock> borders = FindBordersOfSingleBlocks(staggered_grid);
-    ASSERT_TRUE(borders.has_value());
-    CheckBisectionDifferences(staggered_grid, cut_grid, *borders, 1, counts);
-    CheckBisectionDifferences(staggered_grid, cut_grid, *borders, 2, counts);
-  }
-  EXPECT_EQ(counts.reference_differs_count, counts.production_differs_count);
-  EXPECT_GT(counts.reference_differs_count, 0);
-  RecordProperty("bisection_differs_case_count", counts.reference_differs_count);
+  ASSERT_GT(built.grids.size(), 16U);
+  const grid::StaggeredGrid& staggered_grid = built.grids.at(16).grid;
+  const std::optional<BorderOfBlock> borders = FindBordersOfSingleBlocks(staggered_grid);
+  ASSERT_TRUE(borders.has_value());
+  const CutLimits limits = {.max_loaded_blocks = 3 * CountBlocksInLargestLayer(staggered_grid), .width_count = 1};
+  EXPECT_EQ(staggered_grid.all_blocks().block_count, 67U);
+  EXPECT_EQ(limits.max_loaded_blocks, 51U);
+  EXPECT_TRUE(ComputeDoesCutFit(staggered_grid, *borders, 7, limits));
+  EXPECT_FALSE(ComputeDoesCutFit(staggered_grid, *borders, 6, limits));
+  EXPECT_FALSE(ComputeDoesCutFit(staggered_grid, *borders, 5, limits));
+  EXPECT_EQ(ComputeLoadedBlockCount(*borders, {.first_block = 24, .block_count = 6}, 1), 52U);
+  EXPECT_EQ(ComputeLoadedBlockCount(*borders, {.first_block = 25, .block_count = 5}, 1), 52U);
+  EXPECT_EQ(FindLargestBlocksPerRangeInProduction(staggered_grid, *borders, limits), std::optional<std::uint32_t>(7));
+  EXPECT_EQ(
+      FindLargestBlocksPerRangeByBisectionInProduction(staggered_grid, *borders, limits),
+      std::optional<std::uint32_t>(4)
+  );
 }
 
 }  // namespace

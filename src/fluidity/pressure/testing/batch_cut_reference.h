@@ -8,20 +8,22 @@
 //   the range: each range cell's touching cells, its face pieces and its corners, and, for a face piece kept in the
 //   range, the two cells of the face piece. The grid keeps a face piece or a corner where no touching cell needs to
 //   be, so the blocks read are those of grid::BuildGeometricReadBlocks at kTouchingCells (grid/testing/grid_support.h),
-//   found from the geometry alone and independent of grid::FindBorderBlocks. The blocks outside the range that it
-//   reads, with every bigger block, up to size level 0, of each block of the range and of each block read, are the
-//   border (grid::FindBorderGeometrically). A stacked width applies the rule again: the border of the second stage is
-//   the border of the range plus the first border. A batch loads the range, then its border, then the border around
-//   both. The cut takes the largest number n of blocks per range such that every range of grid::BuildRanges(grid, n),
-//   with its stacked border, holds at most max_loaded_blocks blocks. n is found by a linear scan from the whole grid
-//   down; FindLargestBlocksPerRangeByBisection finds it by bisection, which agrees only when "the cut of n fits" does
-//   not change back from false to true as n grows. Three wrong rules are kept to name a mistake: kTouchingCellsOnly
-//   reads only the blocks of the cells whose box shares a point with a range cell (the grid's touching cells, no face
-//   piece or corner kept elsewhere), kSameSizeLevelOnly reads only the cells of a cell's own size level, and
-//   kOneLayerForTwoWidths applies the border once whatever the number of widths.
-//   Example: one size level, 1 m cells, active cells {3,3,0}, {4,3,0}, {6,6,0} in blocks 0, 1, 2: the range {1, 1}
-//   loads {0, 1, 2} at one width (the +Y face piece of {4,3,0} is kept in block 2), and the range {2, 1} loads block 1
-//   (the face piece kept in block 2 reads cell {4,3,0}); kTouchingCellsOnly loads {0, 1} and {2}.
+//   found from the geometry alone and independent of grid::FindBorderBlocks. kTouchingCells also holds transfer's
+//   reader (the cells touching a face piece's cells), which pressure does not call, so the reference, like
+//   production, loads slightly more than pressure needs; do not narrow it to what pressure reads. The blocks outside
+//   the range that it reads, with every bigger block, up to size level 0, of each block of the range and of each block
+//   read, are the border (grid::FindBorderGeometrically). A stacked width applies the rule again: the border of the
+//   second stage is the border of the range plus the first border. A batch loads the range, then its border, then the
+//   border around both. The cut takes the largest number n of blocks per range such that every range of
+//   grid::BuildRanges(grid, n), with its stacked border, holds at most max_loaded_blocks blocks. n is found by a linear
+//   scan from the whole grid down; FindLargestBlocksPerRangeByBisection finds it by bisection, which agrees only when
+//   "the cut of n fits" does not change back from false to true as n grows. Three wrong rules are kept to name a
+//   mistake: kTouchingCellsOnly reads only the blocks of the cells whose box shares a point with a range cell (the
+//   grid's touching cells, no face piece or corner kept elsewhere), kSameSizeLevelOnly reads only the cells of a cell's
+//   own size level, and kOneLayerForTwoWidths applies the border once whatever the number of widths. Example: one size
+//   level, 1 m cells, active cells {3,3,0}, {4,3,0}, {6,6,0} in blocks 0, 1, 2: the range {1, 1} loads {0, 1, 2} at one
+//   width (the +Y face piece of {4,3,0} is kept in block 2), and so does the range {2, 1} (the face piece kept in block
+//   2 reads cell {4,3,0} of block 1, and transfer's reader adds block 0); kTouchingCellsOnly loads {0, 1} and {2}.
 //
 // Words:
 //   range          a run of consecutive cell blocks, in the fixed order, that a batch writes
