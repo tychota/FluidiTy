@@ -73,6 +73,7 @@ target_sources(
     carried_pressure_cpu.cc
     distance_to_surface_cpu.cc
     geometry_snapshot.cc
+    label_join_cpu.cc
     liquid_surface_cpu.cc
     material_boundary_cpu.cc
     open_sea_cpu.cc
@@ -464,6 +465,12 @@ fluidity_add_test(
 )
 fluidity_add_test(
   pressure_solve_batches_test SOURCES solve_batches.test.cc LABEL cpu LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_solve_batches_label_join_test
+  SOURCES solve_batches.label_join.test.cc
+  LABEL cpu
+  LINKS fluidity_pressure_test_support
 )
 fluidity_add_test(
   pressure_solve_batches_copies_functional_test

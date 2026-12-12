@@ -20,3 +20,5 @@ CountBlocksInLargestLayer  # decided name of the pressure test scene (Ruling 19)
 DistanceToOpenTopBox  # decided name of the pressure test scene function (plan Task 22): reads as a phrase, the distance to an open-top box, like the Distance of a shape
 LoadSolveBatch  # decided name (design 05, section 3): loads one solve batch into the loaded piece; glossary entry solve batch
 ResetSolveCopyReport  # decided name (design 05, section 3): sets the copy counts back to 0 for the next try
+JoinLabelsAcrossBatches  # decided name (design 05, section 3): joins the labels the solve batches gave, smallest label wins; glossary entry label
+ResetFinalLabels  # name given by the task brief: sets every label to its own group before the first join, like ResetSolveCopyReport

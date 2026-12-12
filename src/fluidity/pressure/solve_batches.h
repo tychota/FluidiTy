@@ -32,7 +32,7 @@
 //                  processor
 // Owns:    SolveBatches, BuildSolveBatches, BuildSolveBatchesMemoryEstimate, ApplySolveBatches, ApplyCutIntoRanges,
 //          LoadSolveBatch, WriteBatchValues, ReadBatchValues, WriteBatchGroups, ReadBatchGroups, SolveCopyReport,
-//          ReadSolveCopyReport, ResetSolveCopyReport
+//          ReadSolveCopyReport, ResetSolveCopyReport, LabelJoin, ResetFinalLabels, JoinLabelsAcrossBatches
 // Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), MemoryEstimateEntry (base/memory_count.h),
 //          RunMemory (base/run_memory.h), RunOn (base/run_on.h), BorderWidth (grid/border_block_steps.h),
 //          CellBlockRange, GridVersion (grid/grid_ids.h), GridPiece (grid/grid_piece.h), StaggeredGrid
@@ -364,5 +364,37 @@ const SolveCopyReport& ReadSolveCopyReport(const SolveBatches& batches);
 
 // Sets every field of the report to 0.
 void ResetSolveCopyReport(SolveBatches& batches);
+
+// One join of a border cell: the two labels it got. A label is the whole cell place index, in [cell place], of the
+// smallest cell place a batch reached inside its loaded piece.
+struct LabelJoin {
+  std::uint32_t first = 0;  // [label] given by the batch that loaded the cell as a border cell.
+  std::uint32_t second = 0;  // [label] given by the batch whose range holds the cell.
+};
+
+// Sets final_label[l] = l for every label l: every label is its own group. Call it once before the first
+// JoinLabelsAcrossBatches.
+// Fails: kBadInput when `final_label` is not on the CPU. On failure `final_label` is unchanged.
+std::expected<void, PressureFailure> ResetFinalLabels(Buffer<std::uint32_t>& final_label);
+
+// Joins labels across solve batches: adds `joins` to the groups of labels already in `final_label`, and leaves
+// final_label[l] equal to the smallest label of the group of l, for every l below final_label.size(). A label that no
+// join reaches keeps its own value. Every pair of `joins` is joined, whatever the places or size levels of the blocks
+// of its two labels. The result does not depend on the order of `joins`, nor on how they are split over calls: joining
+// a list in two calls gives the result of one call. Method: a union-find kept in `final_label`. Each join finds the
+// roots of its two labels (a root is a label l with
+//   final_label[l] == l; a step goes to final_label[l], which is at most l, so a search ends) and links the larger root
+//   to the smaller, shortening the path as it climbs. One ascending pass then sets final_label[l] to final_label of
+//   final_label[l], which is already the smallest label of its group. Cost: O((joins.size() + final_label.size()) times
+//   the inverse Ackermann function) operations, nearly linear, and no allocation: all work is in `final_label`.
+// Requires: `final_label` on the CPU, built by the caller with max cell places entries, and set once by
+//   ResetFinalLabels; every entry at most its index; `joins` does not alias `final_label` (it is a different type, so
+//   it cannot).
+// Fails: kBadInput when `final_label` is not on the CPU (magnitude 0, limit 0); when a join names a label at or past
+//   final_label.size() (magnitude = the label, limit = final_label.size()); or when an entry of `final_label` is above
+//   its index (magnitude = the entry, limit = the index). On failure `final_label` holds unspecified values; the
+//   labels it holds are still below its size.
+std::expected<void, PressureFailure>
+JoinLabelsAcrossBatches(std::span<const LabelJoin> joins, Buffer<std::uint32_t>& final_label);
 
 }  // namespace fluidity::pressure
