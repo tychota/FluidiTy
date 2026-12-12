@@ -1,0 +1,34 @@
+tests/pressure/batch_cut_on_random_grids.test.cc
+  s_692660330c23af::t_4dc8605f8c2e9f 31
+  s_692660330c23af::t_e61b7e618dde4c 30,87-89,92,94-110,116,122,125-133,138,158,207,214,220-228,257,278-279,285,292-353
+docs/known-open-physics.md
+  s_692660330c23af::t_96151069d1d219 4
+src/fluidity/pressure/testing/batch_cut_reference.cc
+  s_692660330c23af::t_dd0af306823bf0 16,19,75-82,111,121-124,137-148,204-227,252,268-269,274-276
+src/fluidity/pressure/testing/batch_cut_reference.h
+  s_692660330c23af::t_46e85dfe955a7b 7-24,28-29,32-36,53,59,61-62,64,67-73,75-76,78,80,86-94,96,102-103,121-131,141-144,147-148
+src/fluidity/pressure/testing/batch_cut_reference.test.cc
+  s_692660330c23af::t_c208426041aa3f 5,80,89,100,104,117,126,130,132,138-159,161-188,195
+src/fluidity/pressure/testing/label_join_reference.cc
+  s_692660330c23af::t_7980f473260e43 100-101
+src/fluidity/pressure/testing/label_join_reference.h
+  s_692660330c23af::t_9540610048833b 10,96
+src/fluidity/pressure/testing/label_join_reference.test.cc
+  s_692660330c23af::t_b4e92572dd86ff 58
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "098740cd42c2b9fd5196617990c3ef500732d3f8",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
