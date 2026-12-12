@@ -512,10 +512,10 @@ TEST(LabelJoinReference, TwoLevelGridFromItsFacePieces_NoJoinsAreNamedWhenTheCut
   EXPECT_TRUE(ComputeHasText(*difference, "split across batches")) << *difference;
 }
 
-// Keeps the joins whose two labels lie in blocks of one size level: drops every join between cells of different size
-// levels.
+// Keeps the joins whose two labels lie in blocks of one size level: drops every join whose two labels lie in blocks of
+// different size levels. It does not look at the size level of the border cell or of the batch's range.
 std::vector<BatchLabelJoin>
-FindJoinsWithinOneSizeLevel(const TwoLevelFixture& fixture, std::span<const BatchLabelJoin> joins) {
+FindJoinsBetweenLabelsOfOneSizeLevel(const TwoLevelFixture& fixture, std::span<const BatchLabelJoin> joins) {
   const grid::GridTables tables = fixture.test_grid.grid.tables(RunOn::kCpu);
   const auto find_block_of_place = [](std::uint32_t place) {
     return grid::CellBlockIndex{place / static_cast<std::uint32_t>(grid::kCellPlacesPerBlock)};
@@ -530,9 +530,9 @@ FindJoinsWithinOneSizeLevel(const TwoLevelFixture& fixture, std::span<const Batc
   return kept;
 }
 
-// Expects the joins of the cut `choice` to give the whole-grid labels, and the joins that stay within one size level
-// not to.
-void CheckCutNeedsJoinsBetweenSizeLevels(const TwoLevelFixture& fixture, CutChoice choice) {
+// Expects the joins of the cut `choice` to give the whole-grid labels, and the joins that remain after dropping those
+// whose two labels lie in blocks of different size levels not to.
+void CheckCutNeedsJoinsBetweenLabelsOfDifferentSizeLevels(const TwoLevelFixture& fixture, CutChoice choice) {
   const auto ranges = grid::BuildRanges(fixture.test_grid.grid, choice.blocks_per_range);
   ASSERT_TRUE(ranges.has_value());
   const std::vector<BatchLabelJoin> joins =
@@ -541,7 +541,7 @@ void CheckCutNeedsJoinsBetweenSizeLevels(const TwoLevelFixture& fixture, CutChoi
       FindFirstLabelJoinDifference(fixture.graph, fixture.cut_grid, *ranges, choice.width_count, joins).has_value()
   ) << choice.blocks_per_range
     << " blocks per range, " << choice.width_count << " widths";
-  const std::vector<BatchLabelJoin> same_level_joins = FindJoinsWithinOneSizeLevel(fixture, joins);
+  const std::vector<BatchLabelJoin> same_level_joins = FindJoinsBetweenLabelsOfOneSizeLevel(fixture, joins);
   EXPECT_LT(same_level_joins.size(), joins.size());
   const auto difference =
       FindFirstLabelJoinDifference(fixture.graph, fixture.cut_grid, *ranges, choice.width_count, same_level_joins);
@@ -550,7 +550,7 @@ void CheckCutNeedsJoinsBetweenSizeLevels(const TwoLevelFixture& fixture, CutChoi
   EXPECT_TRUE(ComputeHasText(*difference, "split across batches")) << *difference;
 }
 
-TEST(LabelJoinReference, SetWithItsSmallestPlaceInASmallBlock_NeedsJoinsBetweenSizeLevels) {
+TEST(LabelJoinReference, SetWithItsSmallestPlaceInASmallBlock_NeedsJoinsBetweenLabelsOfDifferentSizeLevels) {
   const auto fixture = BuildTwoLevelFixture(MemberRule::kOutsideTheFirstBlock);
   ASSERT_TRUE(fixture.has_value());
   const grid::GridTables tables = fixture->test_grid.grid.tables(RunOn::kCpu);
@@ -559,11 +559,12 @@ TEST(LabelJoinReference, SetWithItsSmallestPlaceInASmallBlock_NeedsJoinsBetweenS
   const std::uint32_t smallest_place = *std::ranges::min_element(whole_labels);
   const grid::CellBlockIndex smallest_block{smallest_place / static_cast<std::uint32_t>(grid::kCellPlacesPerBlock)};
   ASSERT_EQ(static_cast<int>(grid::ToSizeLevel(tables, smallest_block)), 1);
-  // The batches of the big blocks 4 and 5 do not load the small blocks, so they take their label from a join with a
-  // batch of the small blocks.
-  CheckCutNeedsJoinsBetweenSizeLevels(*fixture, {.blocks_per_range = 1, .width_count = 1});
-  CheckCutNeedsJoinsBetweenSizeLevels(*fixture, {.blocks_per_range = 1, .width_count = 2});
-  CheckCutNeedsJoinsBetweenSizeLevels(*fixture, {.blocks_per_range = 2, .width_count = 1});
+  // The batches of the big blocks 4 and 5 do not load the small blocks. At one block per range they join through
+  // big-to-big joins with the batch of the big block around x 0.4-0.8 m, which loads both small blocks; those joins
+  // pair labels of different size levels, and the helper drops them.
+  CheckCutNeedsJoinsBetweenLabelsOfDifferentSizeLevels(*fixture, {.blocks_per_range = 1, .width_count = 1});
+  CheckCutNeedsJoinsBetweenLabelsOfDifferentSizeLevels(*fixture, {.blocks_per_range = 1, .width_count = 2});
+  CheckCutNeedsJoinsBetweenLabelsOfDifferentSizeLevels(*fixture, {.blocks_per_range = 2, .width_count = 1});
 }
 
 TEST(FindFirstLabelJoinDifference, JoinWithALabelPastTheCellPlaces_IsNamed) {
