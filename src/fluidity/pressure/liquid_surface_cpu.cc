@@ -566,6 +566,8 @@ FindLiquidSurface(const LiquidSurfaceInputs& inputs, PressureBuffers& buffers) {
   }
   const double surface_tension_step_limit = totals->surface_tension_step_limit;
 
+  arrays.lengthened_distance_count = totals->lengthened_distance_count;
+  arrays.surface_tension_step_limit = surface_tension_step_limit;
   arrays.geometry_step_try = inputs.step_try;
   return GeometrySnapshot{
       .cells = &arrays.cell_geometry,

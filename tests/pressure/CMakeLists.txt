@@ -486,6 +486,18 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  snapshot_range_pieces_functional_test
+  SOURCES
+  snapshot_range_pieces.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+fluidity_add_test(
   solve_pieces_on_gpu_functional_test
   SOURCES
   solve_pieces_on_gpu.test.cc

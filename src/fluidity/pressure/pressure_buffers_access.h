@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -230,6 +231,18 @@ struct PressureArrays {
   // The validity marks, 0 until a stage writes them. A GeometrySnapshot points at geometry_step_try.
   std::uint64_t geometry_step_try = 0;  // The step_try of the call that wrote the geometry arrays.
   std::uint64_t equations_build_number = 0;  // The build that wrote the equations (not the ladder: see built_ladder).
+  // What the pass-1 calls know about their own output and the arrays do not say, kept for WriteSnapshotRange
+  // (pressure/pressure_buffers.h). Each is written by the call that writes the array it describes, on success, and
+  // read only by a range copy.
+  // The curvature records the last call that wrote them left at the start of their buffer: [0] for the all-liquids
+  // buffer (curvature_point_distances), [1 + rank] for the one-material buffer of that rank. Sized
+  // 1 + one_material_curvature_point_distances.size() when the buffers are built. Records beyond the count are not
+  // meaningful.
+  std::vector<std::uint32_t> curvature_record_counts;
+  // The snapshot's largest values of the last FindLiquidSurface call that succeeded: the liquid-to-air pieces whose
+  // liquid_share it raised to 0.05, and the smallest surface tension step limit, s (+infinity without surface tension).
+  std::uint32_t lengthened_distance_count = 0;
+  double surface_tension_step_limit = std::numeric_limits<double>::infinity();
   // The record of the equation arrays that PressureEquations::arrays points at, and the count of builds started, which
   // keeps a build number from being given twice.
   EquationArrays equation_arrays;

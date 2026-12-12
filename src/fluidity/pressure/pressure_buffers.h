@@ -13,9 +13,9 @@
 //   cell place      one position of a cell array: 64 per cell block
 //   face piece      one piece of a cell face, cut by solids (pressure/geometry_types.h)
 //   memory estimate the list of entries of a module: every array it will allocate
-// Owns:    BufferSizes, ComputeBufferBytes, PressureBuffers, BuildPressureBuffers
-// Uses:    CPU-only guard (base/cpu_only.h), RunMemory (base/run_memory.h), RunOn (base/run_on.h), PressureFailure
-//          (pressure/pressure_error.h)
+// Owns:    BufferSizes, ComputeBufferBytes, PressureBuffers, BuildPressureBuffers, WriteSnapshotRange
+// Uses:    CPU-only guard (base/cpu_only.h), RunMemory (base/run_memory.h), RunOn (base/run_on.h), GridPiece
+//          (grid/grid_piece.h), PressureFailure (pressure/pressure_error.h)
 // Implementation uses: BuildPressureMemoryEstimate (pressure/pressure_memory_estimate.h), CheckCanRunOn
 //          (base/check_can_run_on.h), ToPressureFailure (pressure/failure_mapping.h)
 // Used by: the memory estimate of the pressure module and the step's run
@@ -35,6 +35,7 @@
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_piece.h"
 #include "fluidity/pressure/pressure_error.h"
 
 namespace fluidity::pressure {
@@ -200,5 +201,57 @@ const SolveCopyReport* ReadSolveCopyReport(const PressureBuffers& buffers);
 // Sets every field of the copy report of the buffers' SolveBatches to 0 (ResetSolveCopyReport of the batches); does
 // nothing in one piece.
 void ResetSolveCopyReport(PressureBuffers& buffers);
+
+// Copies the liquid geometry that the first pass wrote for one range into the whole buffers: the blocks of the piece's
+// range of every array that ComputeDistanceToSurface and FindLiquidSurface write, and the snapshot maxima.
+// The batched run calls it after the first pass of each range, which ran on a piece, so that after the last range the
+// whole buffers hold what one whole-grid pass would have written.
+//
+// What is copied, by field words (the bytes of a field, a double to the bit), through the piece map, so block b of the
+//   range in the piece goes to block piece.range_in_whole_grid().first_block + (b - piece.range().first_block) of the
+//   whole buffers (the range is one run in both grids): the corner distances to the liquid (125 per block), the centre
+//   distances, the cell liquid moments, the cell geometry (64 per block), the face piece geometry (240 per block), the
+//   cell eighths and face piece centres when the piece's are bound (a viscous ingredient), and for each one-material
+//   copy its corner distances, centre distances and cell liquid moments. The corner distance to the solid is not
+//   copied: no first-pass call writes it. The 125 corner places of each range block are copied whole: the piece
+//   computed each from the block that stores the point, so they equal the whole grid's. A corner place of a border
+//   block is not copied; the range that owns that block copies it.
+// Curvature records (the all-liquids ones and those of each counted material) hold one record for each curvature cell
+//   of the call, in ascending cell place, and the count the call wrote is kept beside them. The records of the range's
+//   blocks are a run of the piece's list; they are written after the records of the ranges before, with cell_index
+//   changed from the piece's cell place to the whole grid's (the piece map), and the whole count then grows by their
+//   number. So the ranges must come in ascending block order, from the range that starts at block 0.
+// Snapshot maxima: the whole buffers combine them over the ranges of one pass, as one whole-grid call
+//   gives them: lengthened_distance_count is the sum and surface_tension_step_limit the least. The range that starts at
+//   block 0 (piece.range_in_whole_grid().first_block == 0) starts a pass: its values replace those the whole buffers
+//   held from the pass before, and each later range adds to them. A pass that does not run its first range, or runs
+//   it twice, gets other maxima, and its geometry mark says nothing.
+// The geometry mark: the whole buffers' mark is set to 0 first, whatever happens next, and on success it
+//   becomes the piece buffers' mark. Every range of one pass carries the same try, so after the last range the whole
+//   mark is that try. A failure of this call, or of the first-pass call on the piece (whose mark is then 0, so this
+//   call fails with kWrongStageOrder), leaves it 0: the whole geometry is not valid, the step rejects the try and runs
+//   no further range of that pass. A failure also leaves the whole arrays of the range partly written.
+// Units: as the arrays: m, m2, m3, m3 m, s. No conversion.
+// Requires: the whole buffers' cell geometry and face piece geometry, and, when the piece's cell eighths and face piece
+//   centres are bound, those too, are bound to the whole grid (ApplyGridVersion) before the first range of the pass;
+//   the piece buffers' are bound to piece.grid() (FindLiquidSurface binds them). Both buffers on one processor
+//   (debug assertion, A30: not an error). The piece buffers, the whole buffers and the piece are not changed during
+//   the call.
+// Fails: kBadInput          the piece buffers are not in the one-piece layout (max_loaded_blocks 0), they are the whole
+//                           buffers, the piece has more blocks than the piece buffers' room, the range is not inside
+//                           the whole buffers' bound blocks, an array of the piece has places and the matching whole
+//                           array has not enough (or the other way round), the two have another number of one-material
+//                           copies, or the records do not fit the whole buffers; no magnitude
+//        kRunOnCallFailed   the buffers are on the GPU: the GPU-to-GPU copy comes with the GPU batch copies, so a GPU
+//                           run fails here
+//        kWrongStageOrder   the piece buffers' geometry mark is 0: the first pass did not succeed on the piece
+//        kWrongGridVersion  a piece of another grid: the piece buffers' geometry is bound to another version or block
+//                           count than piece.grid(), or the whole buffers' is bound to another version (a whole grid
+//                           and its pieces share one version) or to none
+//        The checks run in this order. On every failure the whole buffers' mark is 0; the arrays are unspecified for
+//        the range, and nothing says they are valid.
+// Read: docs/method-paper/fluidity-method.typ <sec-liquid-surface>, <sec-particle-copies>
+std::expected<void, PressureFailure>
+WriteSnapshotRange(const PressureBuffers& piece_buffers, const grid::GridPiece& piece, PressureBuffers& whole_buffers);
 
 }  // namespace fluidity::pressure

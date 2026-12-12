@@ -24,14 +24,24 @@
 //   Example: try 1 passes both of its 2 ranges and the mark is 1. Try 2 then runs range 0 and it succeeds, range 1
 //   fails. The whole buffers hold range 0 of try 2 and range 1 of try 1, so they hold no try and the mark must be 0.
 //   A rule that sets the mark after the first range that succeeds leaves 2 and is named "mark on the first success".
-//   Coverage, item by item. Read by ReadPassOneWords, each when it has places: corner_distance_to_liquid,
-//   centre_distance, cell_geometry, face_piece_geometry, face_piece_centres and cell_eighths (grid values, when bound),
-//   cell_liquid_moments, curvature_point_distances, and the four one-material copies (corner distances, centre
-//   distances, curvature records and cell liquid moments). The snapshot maxima lengthened_distance_count and
-//   surface_tension_step_limit have no field in PressureArrays: they are the SnapshotMaxima member of WholeGridTry and
-//   PassObservation, compared exactly (the limit to the bit). Not read here, so covered by the bytes test of the
-//   production function and not by this check: corner_distance_to_solid, and the curvature cell lists
-//   (curvature_cell_destinations, curvature_cell_order, curvature_group_starts), which order the cells of one call.
+//   Coverage, item by item. Read by ReadPassOneWords, in this order: corner_distance_to_liquid and centre_distance
+//   (doubles), cell_geometry and face_piece_geometry (grid values); then, each when it is bound, face_piece_centres and
+//   cell_eighths; then cell_liquid_moments and curvature_point_distances, the curvature records of every one-material
+//   copy, the cell liquid moments of every copy, and last the corner distances and the centre distances of every
+//   copy. The snapshot maxima lengthened_distance_count and surface_tension_step_limit are not words of
+//   ReadPassOneWords: they are the SnapshotMaxima member of WholeGridTry and PassObservation (a test reads them from
+//   the whole buffers' arrays), compared exactly (the limit to the bit). A whole buffer combines them over the ranges
+//   of one pass as a whole-grid call gives them: the counts are summed and the limit is the least. Not read here:
+//   corner_distance_to_solid, because no pass-1 call writes it (the solids module gives the solid distances); and the
+//   curvature cell lists (curvature_cell_destinations, curvature_cell_order, curvature_group_starts), which order the
+//   cells of one call and are covered by the tests of ComputeDistanceToSurface. A range that succeeds, written straight
+//   into the whole buffers as the tests of this file do, runs over the whole grid it is given, and
+//   ComputeDistanceToSurface writes the corner distances of every block of that grid: so it also writes the corner
+//   places of the other range, and not only a few places of its border. After such a range the corner words may already
+//   be those of the new try while the other arrays are mixed. No conclusion of the check changes: a pass with a failed
+//   range has mark 0 whatever the words, and a pass that succeeded wrote every array. Production copies the blocks of
+//   the range only (WriteSnapshotRange), so its corner places of another range are those of the pass before until that
+//   range runs.
 //
 // Words:
 //   pass          the calls of one try over the ranges of the grid, in range order, up to the first that fails
@@ -66,8 +76,9 @@
 
 namespace fluidity::pressure {
 
-// The snapshot's largest values of a pass-1 write (design 3: copied exactly). Without surface tension the limit is
-// +infinity.
+// The snapshot maxima of a pass-1 write. The ranges of one pass combine them as a whole-grid call gives them:
+// lengthened_distance_count is the sum over the ranges and surface_tension_step_limit the least. Both are
+// compared exactly. Without surface tension the limit is +infinity.
 struct SnapshotMaxima {
   std::uint32_t lengthened_distance_count = 0;  // Liquid-to-air pieces whose liquid_share was raised to 0.05.
   double surface_tension_step_limit = std::numeric_limits<double>::infinity();  // s.
@@ -137,9 +148,10 @@ std::vector<std::uint64_t> ComputeMarksOfRule(MarkRule rule, std::span<const Pas
 // (block_count x 125 doubles), the centre distance (block_count x 64), then the field words of every cell geometry
 // (block_count x 64) and of every face piece geometry (block_count x 240), each in place order; then, each only when it
 // has places, the face piece centres (block_count x 240, 3 words), the cell eighths (block_count x 64, 12 words), the
-// cell liquid moments (block_count x 64, 4 words), the curvature records (block_count x 64, 19 words: the cell place
-// and the 18 distances after the centre distance), then for each one-material copy its corner distances, centre
-// distances, curvature records and cell liquid moments. The buffers may be on either processor.
+// cell liquid moments (block_count x 64, 4 words), the curvature records (block_count x 64, 20 words: the cell place,
+// the centre distance and the 18 distances at the curvature points), then, over the one-material copies in order, the
+// curvature records of every copy, the cell liquid moments of every copy, the corner distances of every copy and the
+// centre distances of every copy. The buffers may be on either processor.
 // Returns an empty list when the cell geometry and the face piece geometry are both bound to no grid: no call has
 // written the buffers, so they hold no try.
 // Requires: `buffers` was written by FindLiquidSurface for a grid of `block_count` blocks, or never written.

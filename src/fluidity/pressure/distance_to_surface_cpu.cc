@@ -833,6 +833,13 @@ ComputeDistanceToSurface(const SurfaceDistanceInputs& inputs, PressureBuffers& b
     return std::unexpected(written.error());
   }
   const std::size_t record_count = *written;
+  // The count of records the buffer holds now, for a copy of the range (WriteSnapshotRange). A one-material call that
+  // writes no curvature cell leaves its buffer as it was, so it leaves the count.
+  if (inputs.material_index == kAllLiquidMaterials) {
+    arrays.curvature_record_counts[0] = static_cast<std::uint32_t>(record_count);
+  } else if (curvature_rule != CurvatureRule::kNone) {
+    arrays.curvature_record_counts[std::size_t{1} + *rank] = static_cast<std::uint32_t>(record_count);
+  }
 
   const Buffer<double>& corner_buffer = inputs.material_index == kAllLiquidMaterials
       ? arrays.corner_distance_to_liquid

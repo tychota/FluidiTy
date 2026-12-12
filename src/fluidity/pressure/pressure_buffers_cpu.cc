@@ -673,6 +673,8 @@ std::expected<void, PressureFailure> BuildArrays(
   then([&] {
     return walk.TakeOrderBuffers("pressure: order buffers", order_limit, arrays.order_buffers);
   });
+  // One record count for the all-liquids records and one for each one-material buffer of curvature records.
+  arrays.curvature_record_counts.resize(std::size_t{1} + arrays.one_material_curvature_point_distances.size());
   return built;
 }
 

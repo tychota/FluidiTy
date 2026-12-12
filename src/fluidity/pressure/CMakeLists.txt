@@ -83,6 +83,7 @@ target_sources(
     pressure_ladder_cpu.cc
     pressure_memory_estimate.cc
     pressure_solve_cpu.cc
+    snapshot_range_cpu.cc
     solve_batches_cpu.cc
     solve_pieces_cpu.cc
     volume_correction_cpu.cc
@@ -454,6 +455,12 @@ fluidity_add_test(
 )
 fluidity_add_test(
   pressure_buffers_test SOURCES pressure_buffers.test.cc LABEL cpu LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_buffers_snapshot_range_test
+  SOURCES pressure_buffers.snapshot_range.test.cc
+  LABEL cpu
+  LINKS fluidity_pressure_test_support
 )
 fluidity_add_test(
   pressure_solve_batches_test SOURCES solve_batches.test.cc LABEL cpu LINKS fluidity_pressure_test_support
