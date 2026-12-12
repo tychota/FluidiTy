@@ -18,3 +18,5 @@ PlateAtY  # decided name of the transfer test scene: the plate at a given y, rea
 ObliqueFloor  # decided name of the transfer test scene: the flat floor whose normal leans toward +x
 CountBlocksInLargestLayer  # decided name of the pressure test scene (Ruling 19): the most cell blocks with one block z coordinate, read as a phrase in the tests
 DistanceToOpenTopBox  # decided name of the pressure test scene function (plan Task 22): reads as a phrase, the distance to an open-top box, like the Distance of a shape
+LoadSolveBatch  # decided name (design 05, section 3): loads one solve batch into the loaded piece; glossary entry solve batch
+ResetSolveCopyReport  # decided name (design 05, section 3): sets the copy counts back to 0 for the next try

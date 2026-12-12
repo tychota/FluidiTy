@@ -30,14 +30,16 @@
 //   loaded piece   the grid buffers that hold the loaded blocks, built once for max_loaded_blocks
 //   copy buffer    the CPU buffer that gathers one array's values of the loaded blocks before one copy to the
 //                  processor
-// Owns:    SolveBatches, BuildSolveBatches, BuildSolveBatchesMemoryEstimate, ApplySolveBatches, ApplyCutIntoRanges
-// Uses:    CPU-only guard (base/cpu_only.h), MemoryEstimateEntry (base/memory_count.h), RunMemory
-//          (base/run_memory.h), RunOn (base/run_on.h), BorderWidth (grid/border_block_steps.h), CellBlockRange,
-//          GridVersion (grid/grid_ids.h), StaggeredGrid (grid/staggered_grid.h), PressureFailure
-//          (pressure/pressure_error.h)
+// Owns:    SolveBatches, BuildSolveBatches, BuildSolveBatchesMemoryEstimate, ApplySolveBatches, ApplyCutIntoRanges,
+//          LoadSolveBatch, WriteBatchValues, ReadBatchValues, WriteBatchGroups, ReadBatchGroups, SolveCopyReport,
+//          ReadSolveCopyReport, ResetSolveCopyReport
+// Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), MemoryEstimateEntry (base/memory_count.h),
+//          RunMemory (base/run_memory.h), RunOn (base/run_on.h), BorderWidth (grid/border_block_steps.h),
+//          CellBlockRange, GridVersion (grid/grid_ids.h), GridPiece (grid/grid_piece.h), StaggeredGrid
+//          (grid/staggered_grid.h), PressureFailure (pressure/pressure_error.h)
 // Implementation uses: GridBuilderBuffers, GridBuffers, BuildGridMemoryEstimate, BuildBorderSearchMemoryEstimate,
-//          BorderSearchBuffers, FindBorderBlocks (grid/), OrderBuffers (base/stable_order.h), ToPressureFailure
-//          (pressure/failure_mapping.h)
+//          BorderSearchBuffers, FindBorderBlocks, BuildGridPiece (grid/), OrderBuffers (base/stable_order.h),
+//          ToPressureFailure (pressure/failure_mapping.h), the gather loops of pressure/solve_batches_steps.h
 // Used by: the buffers of the pressure, viscosity and gas solves built with max_loaded_blocks above 0, and the step
 //          that reserves their memory
 // Read:    docs/method-paper/fluidity-method.typ <sec-solve-in-batches>
@@ -47,21 +49,36 @@
 // The guard comes first, so GPU code that includes this file stops at the guard before any library header.
 #include "fluidity/base/cpu_only.h"
 
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <memory>
 #include <span>
 #include <vector>
 
+#include "fluidity/base/buffer.h"
 #include "fluidity/base/memory_count.h"
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/grid/border_block_steps.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_piece.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/pressure/pressure_error.h"
 
 namespace fluidity::pressure {
+
+// Copies counted for a solve in batches: what moved between the processors, by direction, since the last
+// ResetSolveCopyReport. Bytes are bytes of values (and of begin offsets and border lists), not of padding.
+struct SolveCopyReport {
+  std::uint32_t batch_loads = 0;  // Successful LoadSolveBatch calls.
+  std::uint32_t sweep_count = 0;  // One sweep = every batch loaded once, in order: it grows when batch 0 is loaded.
+  std::uint64_t bytes_to_processor = 0;  // Bytes. Written to the loaded arrays (WriteBatch*), staged in CPU memory.
+  std::uint64_t bytes_from_processor = 0;  // Bytes. Read back: the range's values and each load's border list.
+  std::uint64_t bytes_within_processor =
+      0;  // Bytes. Gathered on the processor itself: GPU runs only (the GPU form of the copies).
+  double copy_elapsed_seconds = 0;  // Seconds, std::chrono::steady_clock, around the copies only.
+};
 
 // The cut of one grid into batches for a solve whose working buffers are in CPU memory, with the one loaded piece and
 // the buffers that find the cut and fill the piece. Move-only; moving it keeps every buffer where it is, so a
@@ -74,6 +91,11 @@ class SolveBatches {
   SolveBatches(SolveBatches&& other) noexcept;
   SolveBatches& operator=(SolveBatches&& other) noexcept;
   ~SolveBatches();
+
+  // The buffers, the cut and the loaded piece; opaque here, defined in solve_batches_cpu.cc, named by that file only.
+  // Null only in a moved-from object. On the heap so that the grid builder buffers, which the loaded piece holds a loan
+  // of, never move.
+  struct State;
 
   // The processor of the loaded piece and of the border search: the buffers' run_on.
   [[nodiscard]] RunOn run_on() const;
@@ -97,6 +119,15 @@ class SolveBatches {
   // Requires: batch < batch_count() (debug assertion).
   [[nodiscard]] grid::CellBlockRange range(std::uint32_t batch) const;
 
+  // The batch that LoadSolveBatch loaded last and that no later call has dropped; grid::kNoIndex when none is loaded:
+  // before the first load, after a failed load, after ApplySolveBatches, and for a moved-from object.
+  [[nodiscard]] std::uint32_t loaded_batch() const;
+
+  // The loaded piece: the range and its stacked border as a grid of its own, with the piece map. It lives until the
+  // next LoadSolveBatch or ApplySolveBatches, so a reference to it must not be kept across either.
+  // Requires: loaded_batch() != grid::kNoIndex (debug assertion).
+  [[nodiscard]] const grid::GridPiece& loaded_piece() const;
+
  private:
   friend std::expected<SolveBatches, PressureFailure> BuildSolveBatches(
       RunOn run_on,
@@ -107,10 +138,12 @@ class SolveBatches {
       RunMemory& cpu_run_memory
   );
   friend std::expected<void, PressureFailure> ApplySolveBatches(const grid::StaggeredGrid& grid, SolveBatches& batches);
+  friend std::expected<void, PressureFailure>
+  LoadSolveBatch(const std::atomic<bool>* cancel_requested, std::uint32_t batch, SolveBatches& batches);
+  friend const SolveCopyReport& ReadSolveCopyReport(const SolveBatches& batches);
+  friend void ResetSolveCopyReport(SolveBatches& batches);
+  friend struct SolveBatchesAccess;  // The copy templates below reach the state through it; defined in the .cc.
 
-  // The buffers and the cut; defined in solve_batches_cpu.cc. Null only in a moved-from object. On the heap so that
-  // the grid builder buffers, which the loaded piece holds a loan of, never move.
-  struct State;
   explicit SolveBatches(std::unique_ptr<State> state);
 
   std::unique_ptr<State> state_;
@@ -193,7 +226,10 @@ std::expected<SolveBatches, PressureFailure> BuildSolveBatches(
 //   first range over the limit. The ranges of the chosen n are written to the batches' ranges. Allocates nothing.
 // Work: for each candidate range, the work of one border search for each width.
 // Example: 10 blocks, no border and a loaded piece of 4: n is 4 and the ranges are {0, 4}, {4, 4} and {8, 2}.
-// Requires: grid.run_on() == batches.run_on() (debug assertion); `batches` is not moved-from.
+// Requires: grid.run_on() == batches.run_on() (debug assertion); `batches` is not moved-from. The grid outlives the
+//   batches' use of it and is not changed: LoadSolveBatch and the copies below read it through a pointer that this
+//   call keeps, and check its version against the bound one.
+// Drops the loaded batch: loaded_batch() is grid::kNoIndex afterwards, whatever the result.
 // Fails: kBadInput        the grid has more blocks than max_cell_blocks()
 //        kRunOnCallFailed no n fits, so not even the smallest range does: magnitude is the blocks needed by the
 //                        range of one block that needs the most, limit is max_loaded_blocks(). With several widths the
@@ -217,5 +253,116 @@ std::uint32_t ApplyCutIntoRanges(
     std::uint32_t max_blocks_per_range,
     std::span<grid::CellBlockRange> ranges
 );
+
+// Loads batch `batch` of the cut: builds the piece of its range and its stacked border into the loaded grid buffers
+// (the buffer form of grid::BuildGridPiece), so that loaded_batch() is `batch` and loaded_piece() is the piece. The
+// border is found again here with the two border buffers, as ApplySolveBatches found it (no list of a border is
+// stored); its list is read back and counted on every load, 4 bytes per border block, as bytes_from_processor.
+//
+// Order: reads the cancel flag first (null means never cancelled); set gives kCancelled, loads nothing and leaves
+//   loaded_batch() and the report as they were. Then it drops the batch loaded before, so after any other failure no
+//   batch is loaded (loaded_batch() is grid::kNoIndex).
+// Report: batch_loads grows by one on success, sweep_count too when `batch` is 0, bytes_from_processor by the border
+//   list.
+// Fails: kCancelled          the flag was set
+//        kBadInput           batch >= batch_count(); no batch is loaded
+//        kWrongGridVersion   the bound grid's version is no longer the one the cut was made for
+//        kInternalFault      the border found again does not fit the loaded piece: the cut made it fit, so no input
+//                            causes this; magnitude is the blocks needed, limit max_loaded_blocks()
+//        others              as ToPressureFailure maps a failure of the border search or of BuildGridPiece
+//        A failed Write or Read below leaves its destination array unspecified; a failed load leaves no loaded piece.
+// Requires: `batches` is not moved-from and was cut by a successful ApplySolveBatches (debug assertions).
+// GPU runs: the load builds the piece with the buffer form of BuildGridPiece, which runs on either processor; its GPU
+//   form comes with the GPU copies, and until then a GPU run is not supported by the copies below.
+// Read: docs/method-paper/fluidity-method.typ <sec-solve-in-batches>
+std::expected<void, PressureFailure>
+LoadSolveBatch(const std::atomic<bool>* cancel_requested, std::uint32_t batch, SolveBatches& batches);
+
+// The copies below move the values of one array between the whole grid's array and the loaded array of the batch last
+// loaded. Common rules:
+//   values_per_block: 64 (cell places), 240 (face places), 125 (corner places) or 1 (cell blocks); any other value is
+//     kBadInput. A whole array is valid when it holds at least grid.counts().cell_blocks * values_per_block values
+//     (the bound grid's block count); a loaded array when it holds at least max_loaded_blocks() * values_per_block.
+//     Otherwise kBadInput, with magnitude the values needed and limit the values the array holds.
+//   Both arrays are on batches.run_on() and are different arrays (else kBadInput).
+//   kBadInput also when no batch is loaded.
+//   GPU runs: until the GPU form of the copies exists a run on RunOn::kGpu gets kRunOnCallFailed from every copy; the
+//   CPU is the only
+//     processor these copies run on.
+//   Counting: bytes_to_processor counts a write whatever the processor, a CPU run included: it says what a GPU run
+//     would move, so a CPU run measures the traffic of the same solve. Nothing allocates in these paths.
+//   Streamed types: the copies are instantiated for double, std::uint8_t, std::uint32_t, CellEquation,
+//     MaterialBoundary, BlockingMaterialFace, CellLiquidMoments and CellGeometry, each of at most 64 bytes (the
+//     size bound of the copy buffer). CellConnection (80 bytes) and DistancesAtCurvaturePoints (160 bytes) are over
+//     it and are not instantiated: the batched equation build decides how they stream. A later change that streams
+//     another type adds its instantiation in solve_batches_cpu.cc.
+
+// Whole array -> the loaded array of the batch last loaded: every loaded block, in piece order. A whole array in CPU
+// memory is gathered into the copy buffer block by block and sent with one slice WriteBuffer, counted as
+// bytes_to_processor; a whole array on the run's processor is gathered by one GPU function through the piece map and
+// counted as bytes_within_processor (the GPU form of the copies).
+// Fails: kBadInput, kRunOnCallFailed as above; the failure of a buffer copy as ToPressureFailure maps it. On failure
+//   `loaded` is unspecified and the report is unchanged.
+template <BufferValue Value>
+std::expected<void, PressureFailure> WriteBatchValues(
+    const Buffer<Value>& whole,
+    std::uint32_t values_per_block,
+    SolveBatches& batches,
+    Buffer<Value>& loaded
+);
+
+// Loaded -> whole for the range blocks only: one contiguous slice, counted as bytes_from_processor. The range is one
+// run of blocks in both grids: in the whole grid it starts at range_in_whole_grid().first_block, and in the piece,
+// which lists its blocks in the whole grid's order with the border blocks below the range before it, at
+// range().first_block. Border blocks are never written back: a value of a block outside the range belongs to another
+// batch, and writing it would overwrite that batch's result.
+// Fails: as WriteBatchValues. On failure `whole` is unspecified and the report is unchanged.
+template <BufferValue Value>
+std::expected<void, PressureFailure> ReadBatchValues(
+    const Buffer<Value>& loaded,
+    std::uint32_t values_per_block,
+    SolveBatches& batches,
+    Buffer<Value>& whole
+);
+
+// Arrays counted per item with a begin offset per cell block (distances at curvature points, coefficients, term
+// lists): the items of every loaded block in piece order, and the loaded begin offsets (block count + 1 entries, from
+// 0, counting over the loaded blocks only). The offsets are a CPU array of the run, written whole as part of the
+// write, and counted with the items as bytes_to_processor. Returns the item count.
+// Fails: kBadInput when the whole begin offsets hold fewer than grid.counts().cell_blocks + 1 entries, decrease over a
+//   loaded block, or end above the whole array's size (magnitude the end, limit the size); when the loaded begin
+//   offsets hold fewer than the loaded blocks + 1 entries; when the loaded array is too short for the items
+//   (magnitude the items needed, limit the items it holds); when the items need more bytes than the copy buffer holds
+//   (magnitude the bytes needed, limit its bytes); and as in the common rules. kRunOnCallFailed as above.
+//   On failure the loaded arrays are unspecified and the report is unchanged.
+template <BufferValue Value>
+std::expected<std::uint32_t, PressureFailure> WriteBatchGroups(
+    const Buffer<Value>& whole,
+    const Buffer<std::uint32_t>& whole_begin_of_block,
+    SolveBatches& batches,
+    Buffer<Value>& loaded,
+    Buffer<std::uint32_t>& loaded_begin_of_block
+);
+
+// Loaded -> whole for the range blocks' items only, as one slice of items, counted as bytes_from_processor. Items
+// never move between blocks: the whole begin offsets must give each range block the same item count as the loaded
+// ones (else kBadInput), so the whole begin offsets are read and never written.
+// Fails: as WriteBatchGroups, and kBadInput for a range block whose item count differs between the two begin offsets.
+//   On failure `whole` is unspecified and the report is unchanged.
+template <BufferValue Value>
+std::expected<void, PressureFailure> ReadBatchGroups(
+    const Buffer<Value>& loaded,
+    const Buffer<std::uint32_t>& loaded_begin_of_block,
+    SolveBatches& batches,
+    Buffer<Value>& whole,
+    const Buffer<std::uint32_t>& whole_begin_of_block
+);
+
+// What the copies and loads counted since the last ResetSolveCopyReport (the step resets it per try).
+// Requires: `batches` is not moved-from.
+const SolveCopyReport& ReadSolveCopyReport(const SolveBatches& batches);
+
+// Sets every field of the report to 0.
+void ResetSolveCopyReport(SolveBatches& batches);
 
 }  // namespace fluidity::pressure
