@@ -69,9 +69,9 @@ FindLoadedMarks(const BatchCutGrid& cut_grid, std::span<const grid::CellBlockRan
 }
 
 // Finds the first bad input of the graph, as text; empty when the graph can be checked.
-// A bad edge is a fault of the fixture, not of a list of joins: the edges must join cells of one block, or cells of
-// blocks of which one end's batch loads the other block, since the rule of the joins needs every edge between two
-// ranges to be seen by the batch of at least one end.
+// A bad edge is a fault of the fixture, not of a list of joins: an edge between two members must join cells of one
+// block, or cells of blocks of which one end's batch loads the other block, since the rule of the joins needs every
+// edge between two ranges to be seen by the batch of at least one end. An edge with a non-member end is not checked.
 std::optional<std::string> FindFirstBadInput(
     const LabelGraph& graph,
     const BatchCutGrid& cut_grid,
@@ -96,6 +96,9 @@ std::optional<std::string> FindFirstBadInput(
       text << "bad input to the reference: edge (" << edge.place << ", " << edge.neighbour_place
            << ") has a place past the " << graph.cell_place_count << " cell places";
       return text.str();
+    }
+    if (!ComputeIsMember(graph, edge.place) || !ComputeIsMember(graph, edge.neighbour_place)) {
+      continue;  // The labelling ignores an edge whose end is not a member.
     }
     const std::uint32_t block = edge.place / kPlacesPerBlock;
     const std::uint32_t neighbour_block = edge.neighbour_place / kPlacesPerBlock;

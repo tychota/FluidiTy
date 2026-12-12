@@ -14,12 +14,11 @@
 //   of its group of joins, and the joined label of a cell, from its own batch, must be the whole-grid label.
 //   kRangeCellsOnly is the wrong source kept to name a mistake: it takes the joins from the cells of the range, where
 //   the batch and the owner are the same batch and every pair is a label with itself, so no group forms.
-//   The joins of the first width are enough. Every edge joins two cells of one block or of blocks that touch, so a
-//   batch whose range holds one block of an edge loads the other block at the first width, and the join of that border
-//   cell is already a pair of labels of one whole-grid set. Every set is therefore joined through the cells of the
-//   first border alone; a cell of a further width is allowed and gives only more pairs of the same sets, never a
-//   different label. The reference lists every border cell of the width it is given. FindFirstLabelJoinDifference
-//   checks the edges for this rule and names an edge that breaks it as a bad input.
+//   The joins of a width are checked against the batch labels of that width. A batch whose range holds one block of an
+//   edge between two ranges loads the other block, so the join of that border cell links the labels of both ends; the
+//   rule needs every such edge to be seen by the batch of at least one end. FindFirstLabelJoinDifference checks that
+//   every edge between members in two ranges is seen by the batch of at least one end, which is what the rule needs,
+//   and names an edge that is not as a bad input. The reference lists every border cell of the width it is given.
 //   Example: a chain of 3 members over 3 blocks, one block per range, one width: batch 0 labels its block's member and
 //   the middle member with place 0, batch 1 labels the three with place 0, batch 2 labels its two last with the place
 //   of the middle member; the border cell of batch 2 in block 1 joins (middle place, 0), so the last member ends with
@@ -136,13 +135,13 @@ std::vector<std::uint32_t> ComputeFinalLabels(std::span<const BatchLabelJoin> jo
 // Method: the joined label of a member is final_label[label its own batch gave it], final_label from ComputeFinalLabels
 //   of `actual_joins`. The inputs are checked first, in this order, and the first bad one is returned.
 // Message: a bad input starts with "bad input to the reference" and names the cause: the place count of the graph, the
-//   size of its member list, an edge with a place past the cell places, or an edge (a, b) that no batch sees (the
-//   batch of neither end loads the block of the other end, and the two are not one block). Then a label of a join past
-//   the cell places. Otherwise a difference gives the place, the whole-grid label W and the joined label, then the
-//   effect: "set W split across batches" with the label and batch of the set's smallest place and the label and batch
-//   of the place, two labels of one whole-grid set that no join connects; or "sets merged" when the joined label is
-//   below W. It then gives the number of joins of each list, and ends with "joins from range cells only" when every
-//   join of `actual_joins` pairs a label with itself, as no list, or the list of kRangeCellsOnly, does.
+//   size of its member list, an edge with a place past the cell places, or an edge (a, b) between members that no batch
+//   sees (the batch of neither end loads the block of the other end, and the two are not one block). Then a label of a
+//   join past the cell places. Otherwise a difference gives the place, the whole-grid label W and the joined label,
+//   then the effect: "set W split across batches" with the label and batch of the set's smallest place and the label
+//   and batch of the place, two labels of one whole-grid set that no join connects; or "sets merged" when the joined
+//   label is below W. It then gives the number of joins of each list, and ends with "joins from range cells only" when
+//   every join of `actual_joins` pairs a label with itself, as no list, or the list of kRangeCellsOnly, does.
 // Requires: `ranges` cover every block of the grid once.
 std::optional<std::string> FindFirstLabelJoinDifference(
     const LabelGraph& graph,

@@ -274,6 +274,46 @@ TEST(LabelJoinReference, GraphOfAnotherPlaceCount_IsABadInput) {
   EXPECT_TRUE(ComputeHasText(*difference, "cell places")) << *difference;
 }
 
+TEST(LabelJoinReference, MemberListOfAnotherSize_IsABadInput) {
+  const auto fixture = BuildColumn();
+  ASSERT_TRUE(fixture.has_value());
+  LabelGraph graph = BuildColumnGraph(*fixture, BuildHeights(0, 3));
+  const std::vector<grid::CellBlockRange> ranges = BuildColumnRanges(*fixture, 1);
+  ASSERT_EQ(ranges.size(), 5U);
+  graph.is_member.pop_back();
+  const auto difference = FindFirstLabelJoinDifference(graph, fixture->cut_grid, ranges, 1, {});
+  ASSERT_TRUE(difference.has_value());
+  EXPECT_TRUE(ComputeHasText(*difference, "bad input to the reference")) << *difference;
+  EXPECT_TRUE(ComputeHasText(*difference, "member list")) << *difference;
+}
+
+TEST(LabelJoinReference, EdgePastTheCellPlaces_IsABadInput) {
+  const auto fixture = BuildColumn();
+  ASSERT_TRUE(fixture.has_value());
+  LabelGraph graph = BuildColumnGraph(*fixture, BuildHeights(0, 3));
+  const std::vector<grid::CellBlockRange> ranges = BuildColumnRanges(*fixture, 1);
+  ASSERT_EQ(ranges.size(), 5U);
+  graph.edges.push_back({.place = fixture->place_of_z[3], .neighbour_place = fixture->cell_place_count});
+  const auto difference = FindFirstLabelJoinDifference(graph, fixture->cut_grid, ranges, 1, {});
+  ASSERT_TRUE(difference.has_value());
+  EXPECT_TRUE(ComputeHasText(*difference, "bad input to the reference")) << *difference;
+  EXPECT_TRUE(ComputeHasText(*difference, "has a place past the")) << *difference;
+}
+
+TEST(LabelJoinReference, EdgeBetweenCellsThatAreNotMembers_IsNotABadInput) {
+  const auto fixture = BuildColumn();
+  ASSERT_TRUE(fixture.has_value());
+  // The edge from height 0 to height 12 joins blocks that no batch loads together, but height 12 is not a member, so
+  // the labelling ignores the edge and the check does not name it.
+  LabelGraph graph = BuildColumnGraph(*fixture, {0, 1});
+  graph.edges.push_back({.place = fixture->place_of_z[0], .neighbour_place = fixture->place_of_z[12]});
+  const std::vector<grid::CellBlockRange> ranges = BuildColumnRanges(*fixture, 1);
+  ASSERT_EQ(ranges.size(), 5U);
+  const std::vector<BatchLabelJoin> joins =
+      FindBatchJoins(graph, fixture->cut_grid, ranges, 1, JoinSource::kBorderCells);
+  EXPECT_FALSE(FindFirstLabelJoinDifference(graph, fixture->cut_grid, ranges, 1, joins).has_value());
+}
+
 TEST(LabelJoinReference, TwoBubblesOneAcrossARangeEdge_EachHasItsSmallestPlace) {
   const auto fixture = BuildColumn();
   ASSERT_TRUE(fixture.has_value());
@@ -293,46 +333,75 @@ TEST(LabelJoinReference, TwoBubblesOneAcrossARangeEdge_EachHasItsSmallestPlace) 
   EXPECT_EQ(second.label_of_place[fixture->place_of_z[8]], fixture->place_of_z[7]);
 }
 
-TEST(LabelJoinReference, JoinsOfEitherWidthCount_GiveTheWholeGridLabels) {
+// Expects the joins of `width_count` widths to give the last cell of the chain the whole-grid label, which its own
+// batch does not find alone.
+void CheckJoinsGiveTheChainEnd(
+    const ColumnFixture& fixture,
+    const LabelGraph& graph,
+    std::span<const grid::CellBlockRange> ranges,
+    std::uint32_t width_count,
+    std::span<const BatchLabelJoin> joins
+) {
+  EXPECT_FALSE(FindFirstLabelJoinDifference(graph, fixture.cut_grid, ranges, width_count, joins).has_value())
+      << width_count << " widths";
+  const std::uint32_t last_place = fixture.place_of_z[19];
+  const BatchLabels last_batch = FindBatchLabels(graph, fixture.cut_grid, ranges[4], width_count);
+  const std::uint32_t whole_label = FindWholeGridLabels(graph)[last_place];
+  EXPECT_NE(last_batch.label_of_place[last_place], whole_label) << width_count << " widths";
+  const std::vector<std::uint32_t> final_label = ComputeFinalLabels(joins, fixture.cell_place_count);
+  EXPECT_EQ(final_label[last_batch.label_of_place[last_place]], whole_label) << width_count << " widths";
+}
+
+// Expects that no join at all splits the chain at `width_count` widths.
+void CheckNoJoinsSplitTheChain(
+    const ColumnFixture& fixture,
+    const LabelGraph& graph,
+    std::span<const grid::CellBlockRange> ranges,
+    std::uint32_t width_count
+) {
+  const auto difference = FindFirstLabelJoinDifference(graph, fixture.cut_grid, ranges, width_count, {});
+  ASSERT_TRUE(difference.has_value()) << width_count << " widths";
+  EXPECT_TRUE(ComputeHasText(*difference, "split across batches")) << *difference;
+}
+
+TEST(LabelJoinReference, ChainNeedingJoinsAtEachWidth_EachWidthChecksItsOwnJoins) {
   const auto fixture = BuildColumn();
   ASSERT_TRUE(fixture.has_value());
-  // A chain from height 4 (block 1) to height 9 (block 2); one block per range, so batch 0 loads block 2 only as the
-  // stacked border of its second width.
-  const LabelGraph graph = BuildColumnGraph(*fixture, BuildHeights(4, 9));
+  // A chain over all 5 blocks, one block per range. At width 1 batch 4 loads blocks 3 and 4 and labels with the place
+  // of height 12; at width 2 it loads blocks 2 to 4 and labels with the place of height 8. Neither sees the start.
+  const LabelGraph graph = BuildColumnGraph(*fixture, BuildHeights(0, 19));
   const std::vector<grid::CellBlockRange> ranges = BuildColumnRanges(*fixture, 1);
   ASSERT_EQ(ranges.size(), 5U);
-  const std::vector<BatchLabelJoin> first_width_joins =
-      FindBatchJoins(graph, fixture->cut_grid, ranges, 1, JoinSource::kBorderCells);
-  const std::vector<BatchLabelJoin> two_widths_joins =
-      FindBatchJoins(graph, fixture->cut_grid, ranges, 2, JoinSource::kBorderCells);
-  EXPECT_GT(two_widths_joins.size(), first_width_joins.size());
-  // The joins of either width pass the check of either width: the first border alone joins every set.
-  EXPECT_FALSE(FindFirstLabelJoinDifference(graph, fixture->cut_grid, ranges, 1, first_width_joins).has_value());
-  EXPECT_FALSE(FindFirstLabelJoinDifference(graph, fixture->cut_grid, ranges, 2, two_widths_joins).has_value());
-  EXPECT_FALSE(FindFirstLabelJoinDifference(graph, fixture->cut_grid, ranges, 2, first_width_joins).has_value());
-  EXPECT_FALSE(FindFirstLabelJoinDifference(graph, fixture->cut_grid, ranges, 1, two_widths_joins).has_value());
-  const std::vector<std::uint32_t> whole_labels = FindWholeGridLabels(graph);
-  const std::vector<std::uint32_t> first_final_label = ComputeFinalLabels(first_width_joins, fixture->cell_place_count);
-  const std::vector<std::uint32_t> two_widths_final_label =
-      ComputeFinalLabels(two_widths_joins, fixture->cell_place_count);
-  const BatchLabels last_batch = FindBatchLabels(graph, fixture->cut_grid, ranges[2], 1);
-  const std::uint32_t last_place = fixture->place_of_z[9];
-  EXPECT_EQ(first_final_label[last_batch.label_of_place[last_place]], whole_labels[last_place]);
-  EXPECT_EQ(two_widths_final_label[last_batch.label_of_place[last_place]], whole_labels[last_place]);
+  std::vector<std::size_t> join_counts;
+  for (const std::uint32_t width_count : {1U, 2U}) {
+    const std::vector<BatchLabelJoin> joins =
+        FindBatchJoins(graph, fixture->cut_grid, ranges, width_count, JoinSource::kBorderCells);
+    join_counts.push_back(joins.size());
+    // The joins of this width, against the batch labels of this width.
+    CheckJoinsGiveTheChainEnd(*fixture, graph, ranges, width_count, joins);
+    CheckNoJoinsSplitTheChain(*fixture, graph, ranges, width_count);
+  }
+  EXPECT_GT(join_counts[1], join_counts[0]);
 }
+
+// Which active cells of the two-level grid are members.
+enum class MemberRule : std::uint8_t {
+  kOutsideTheMiddleOfX,  // Cell centre x below 0.3 m or above 0.5 m: two sets, each of mixed size levels.
+  kOutsideTheFirstBlock,  // Every cell outside cell block 0: one set, whose smallest place is in a small block.
+};
 
 // A grid of two size levels as a graph of its face pieces: the grid of BuildTwoLevelGrid with big cells of 0.1 m, 16 x
 // 4 x 4 of them, the ones in [0.2, 0.6) x [0.1, 0.3) x [0.1, 0.3) m split into small cells of 0.05 m. Members are the
-// active cells whose centre has x below 0.3 m or above 0.5 m (liquid, say): two sets, each of mixed size levels. Edges
-// are the face pieces of kind kBetweenCells whose two cells are both members, so a big cell has an edge to each of the
-// small cells across its split side, found from the grid's face places, not from hand-given pairs.
+// active cells that `member_rule` picks. Edges are the face pieces of kind kBetweenCells whose two cells are both
+// members, so a big cell has an edge to each of the small cells across its split side, found from the grid's face
+// places, not from hand-given pairs.
 struct TwoLevelFixture {
   grid::TestGrid test_grid;
   BatchCutGrid cut_grid;
   LabelGraph graph;
 };
 
-std::expected<TwoLevelFixture, grid::GridFailure> BuildTwoLevelFixture() {
+std::expected<TwoLevelFixture, grid::GridFailure> BuildTwoLevelFixture(MemberRule member_rule) {
   const contact::DomainBox split_box = {
       .low_corner = {.x = 0.2, .y = 0.1, .z = 0.1},
       .high_corner = {.x = 0.6, .y = 0.3, .z = 0.3},
@@ -354,11 +423,15 @@ std::expected<TwoLevelFixture, grid::GridFailure> BuildTwoLevelFixture() {
     }
     const grid::CellId cell = grid::ToCellId(tables, grid::CellPlaceIndex{place});
     active_cells.push_back(cell);
+    if (member_rule == MemberRule::kOutsideTheFirstBlock) {
+      graph.is_member[place] = place >= static_cast<std::uint32_t>(grid::kCellPlacesPerBlock) ? 1 : 0;
+      continue;
+    }
     const double cell_width = grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(cell));
     const double centre_x = tables.frame.origin.x + ((grid::ToCellCoord(cell).x + 0.5) * cell_width);
     graph.is_member[place] = (centre_x < 0.3 || centre_x > 0.5) ? 1 : 0;
   }
-  const std::uint32_t face_place_count = tables.block_count * 240U;
+  const std::uint32_t face_place_count = tables.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
   for (std::uint32_t face_place = 0; face_place < face_place_count; ++face_place) {
     if (tables.face_piece_kinds[face_place] != grid::FacePieceKind::kBetweenCells) {
       continue;
@@ -410,7 +483,7 @@ std::optional<std::string> FindProblemAtCut(const TwoLevelFixture& fixture, CutC
 }
 
 TEST(LabelJoinReference, TwoLevelGridFromItsFacePieces_JoinsGiveTheWholeGridLabelsAtEveryCut) {
-  const auto fixture = BuildTwoLevelFixture();
+  const auto fixture = BuildTwoLevelFixture(MemberRule::kOutsideTheMiddleOfX);
   ASSERT_TRUE(fixture.has_value());
   EXPECT_EQ(ComputeDistinctLabelCount(FindWholeGridLabels(fixture->graph)), 2U);
   ASSERT_FALSE(fixture->graph.edges.empty());
@@ -430,13 +503,67 @@ TEST(LabelJoinReference, TwoLevelGridFromItsFacePieces_JoinsGiveTheWholeGridLabe
 }
 
 TEST(LabelJoinReference, TwoLevelGridFromItsFacePieces_NoJoinsAreNamedWhenTheCutSplitsASet) {
-  const auto fixture = BuildTwoLevelFixture();
+  const auto fixture = BuildTwoLevelFixture(MemberRule::kOutsideTheMiddleOfX);
   ASSERT_TRUE(fixture.has_value());
   const auto ranges = grid::BuildRanges(fixture->test_grid.grid, 1);
   ASSERT_TRUE(ranges.has_value());
   const auto difference = FindFirstLabelJoinDifference(fixture->graph, fixture->cut_grid, *ranges, 1, {});
   ASSERT_TRUE(difference.has_value());
   EXPECT_TRUE(ComputeHasText(*difference, "split across batches")) << *difference;
+}
+
+// Keeps the joins whose two labels lie in blocks of one size level: drops every join between cells of different size
+// levels.
+std::vector<BatchLabelJoin>
+FindJoinsWithinOneSizeLevel(const TwoLevelFixture& fixture, std::span<const BatchLabelJoin> joins) {
+  const grid::GridTables tables = fixture.test_grid.grid.tables(RunOn::kCpu);
+  const auto find_block_of_place = [](std::uint32_t place) {
+    return grid::CellBlockIndex{place / static_cast<std::uint32_t>(grid::kCellPlacesPerBlock)};
+  };
+  std::vector<BatchLabelJoin> kept;
+  for (const BatchLabelJoin& join : joins) {
+    if (grid::ToSizeLevel(tables, find_block_of_place(join.first))
+        == grid::ToSizeLevel(tables, find_block_of_place(join.second))) {
+      kept.push_back(join);
+    }
+  }
+  return kept;
+}
+
+// Expects the joins of the cut `choice` to give the whole-grid labels, and the joins that stay within one size level
+// not to.
+void CheckCutNeedsJoinsBetweenSizeLevels(const TwoLevelFixture& fixture, CutChoice choice) {
+  const auto ranges = grid::BuildRanges(fixture.test_grid.grid, choice.blocks_per_range);
+  ASSERT_TRUE(ranges.has_value());
+  const std::vector<BatchLabelJoin> joins =
+      FindBatchJoins(fixture.graph, fixture.cut_grid, *ranges, choice.width_count, JoinSource::kBorderCells);
+  EXPECT_FALSE(
+      FindFirstLabelJoinDifference(fixture.graph, fixture.cut_grid, *ranges, choice.width_count, joins).has_value()
+  ) << choice.blocks_per_range
+    << " blocks per range, " << choice.width_count << " widths";
+  const std::vector<BatchLabelJoin> same_level_joins = FindJoinsWithinOneSizeLevel(fixture, joins);
+  EXPECT_LT(same_level_joins.size(), joins.size());
+  const auto difference =
+      FindFirstLabelJoinDifference(fixture.graph, fixture.cut_grid, *ranges, choice.width_count, same_level_joins);
+  ASSERT_TRUE(difference.has_value()) << choice.blocks_per_range << " blocks per range, " << choice.width_count
+                                      << " widths";
+  EXPECT_TRUE(ComputeHasText(*difference, "split across batches")) << *difference;
+}
+
+TEST(LabelJoinReference, SetWithItsSmallestPlaceInASmallBlock_NeedsJoinsBetweenSizeLevels) {
+  const auto fixture = BuildTwoLevelFixture(MemberRule::kOutsideTheFirstBlock);
+  ASSERT_TRUE(fixture.has_value());
+  const grid::GridTables tables = fixture->test_grid.grid.tables(RunOn::kCpu);
+  const std::vector<std::uint32_t> whole_labels = FindWholeGridLabels(fixture->graph);
+  ASSERT_EQ(ComputeDistinctLabelCount(whole_labels), 1U);
+  const std::uint32_t smallest_place = *std::ranges::min_element(whole_labels);
+  const grid::CellBlockIndex smallest_block{smallest_place / static_cast<std::uint32_t>(grid::kCellPlacesPerBlock)};
+  ASSERT_EQ(static_cast<int>(grid::ToSizeLevel(tables, smallest_block)), 1);
+  // The batches of the big blocks 4 and 5 do not load the small blocks, so they take their label from a join with a
+  // batch of the small blocks.
+  CheckCutNeedsJoinsBetweenSizeLevels(*fixture, {.blocks_per_range = 1, .width_count = 1});
+  CheckCutNeedsJoinsBetweenSizeLevels(*fixture, {.blocks_per_range = 1, .width_count = 2});
+  CheckCutNeedsJoinsBetweenSizeLevels(*fixture, {.blocks_per_range = 2, .width_count = 1});
 }
 
 TEST(FindFirstLabelJoinDifference, JoinWithALabelPastTheCellPlaces_IsNamed) {
