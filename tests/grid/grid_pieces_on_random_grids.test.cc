@@ -150,6 +150,56 @@ ToWholePlace(std::span<const CellBlockIndex> map, std::uint32_t piece_place, std
   return (map[piece_place / places_per_block].value * places_per_block) + (piece_place % places_per_block);
 }
 
+// Checks that FindCellLow and FindCellHigh answer for the kBetweenCells face piece `face_place` of the piece, and that
+// the cells they give map through the piece map to the cells the whole grid gives for its whole place.
+void CheckBetweenCellsFacePieceIsAnswered(
+    const GridTables& whole_tables,
+    const GridPiece& piece,
+    std::uint32_t face_place
+) {
+  const GridTables piece_tables = piece.grid().tables(RunOn::kCpu);
+  const std::span<const CellBlockIndex> map = piece.block_in_whole_grid();
+  const std::uint32_t whole_face_place = ToWholePlace(map, face_place, kFacePlacesPerBlock);
+  const CellPlaceIndex piece_low = FindCellLow(piece_tables, {.value = face_place});
+  const CellPlaceIndex piece_high = FindCellHigh(piece_tables, {.value = face_place});
+  ASSERT_NE(piece_low.value, kNoIndex) << "face place " << face_place;
+  ASSERT_NE(piece_high.value, kNoIndex) << "face place " << face_place;
+  EXPECT_EQ(
+      ToWholePlace(map, piece_low.value, kCellPlacesPerBlock),
+      FindCellLow(whole_tables, {.value = whole_face_place}).value
+  ) << "face place "
+    << face_place;
+  EXPECT_EQ(
+      ToWholePlace(map, piece_high.value, kCellPlacesPerBlock),
+      FindCellHigh(whole_tables, {.value = whole_face_place}).value
+  ) << "face place "
+    << face_place;
+}
+
+// Checks every face piece of the piece that the piece keeps as kBetweenCells, in the range or the border.
+void CheckBetweenCellsFacePiecesAreAnswered(
+    const StaggeredGrid& whole,
+    const GridPiece& piece,
+    const StackedBorder& stacked
+) {
+  static_cast<void>(stacked);
+  const GridTables piece_tables = piece.grid().tables(RunOn::kCpu);
+  const std::uint32_t face_place_count = piece_tables.block_count * static_cast<std::uint32_t>(kFacePlacesPerBlock);
+  for (std::uint32_t face_place = 0; face_place < face_place_count; ++face_place) {
+    if (piece_tables.face_piece_kinds[face_place] == FacePieceKind::kBetweenCells) {
+      CheckBetweenCellsFacePieceIsAnswered(whole.tables(RunOn::kCpu), piece, face_place);
+    }
+  }
+}
+
+// In every piece of the tested cuts of the random grids, border blocks included, both cell readers answer for every
+// face piece the piece keeps as kBetweenCells, and equal the whole grid's cells.
+TEST(BuildGridPiece, BetweenCellsFacePieces_AreAnsweredByBothCellReaders) {
+  for (const GridUnderTest& under_test : BuildGridsUnderTest(kReaderGridCount, RangeChoice::kTestedRanges)) {
+    CheckEachPiece(under_test, CheckBetweenCellsFacePiecesAreAnswered);
+  }
+}
+
 // Says whether two doubles have the same bits.
 bool ComputeIsSameBits(double first, double second) {
   return std::bit_cast<std::uint64_t>(first) == std::bit_cast<std::uint64_t>(second);

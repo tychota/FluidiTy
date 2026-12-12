@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -349,16 +350,14 @@ std::uint32_t ToWholePlace(
 
 // For this file only: one pass of step 7 over the face pieces of the loaded piece: lowers the labels of the two cells
 // of every face piece that joins two air cells to the smaller of the two. Sets *is_changed to true when a label
-// changed. Fails: kInternalFault for a kBetweenCells face piece stored in a block of `range_in_piece` whose cell the
-// piece's tables do not give. A face piece kept in a border block (outside the range) whose cell the tables do not give
-// joins nothing: on a grid of several size levels the block that holds its cell need not be loaded, and the readers
-// answer only for face pieces of the range. The labels stay right because the join argument needs only edges with at
-// least one end in a range: an edge between two ranges is seen by the batch of either end.
+// changed. Fails: kInternalFault for a kBetweenCells face piece, in the range or the border, whose cell the piece's
+// tables do not give. That cannot happen in a piece built by the border rule: the piece keeps kBetweenCells only when
+// both cells' blocks are loaded, and the border holds the bigger chain of every block, so FindCellLow and FindCellHigh
+// answer as the whole grid does (grid_piece.h, What a piece answers).
 std::expected<void, PressureFailure> ApplyJoinedLabelsInPiece(
     const AirPocketCall& call,
     const grid::GridTables& piece_tables,
     std::span<const grid::CellBlockIndex> block_in_whole_grid,
-    const grid::CellBlockRange& range_in_piece,
     std::uint32_t* labels,
     bool* is_changed
 ) {
@@ -373,14 +372,10 @@ std::expected<void, PressureFailure> ApplyJoinedLabelsInPiece(
     }
     const std::uint32_t cell_low = grid::FindCellLow(piece_tables, {.value = face_place}).value;
     const std::uint32_t cell_high = grid::FindCellHigh(piece_tables, {.value = face_place}).value;
-    if (cell_low == grid::kNoIndex || cell_high == grid::kNoIndex) {
-      const std::uint32_t piece_block = face_place / kFacePlacesInBlock;
-      const bool is_in_range = piece_block >= range_in_piece.first_block
-          && piece_block - range_in_piece.first_block < range_in_piece.block_count;
-      if (is_in_range) {
-        return BuildFailure(PressureError::kInternalFault);
-      }
-      continue;
+    const bool is_answered = cell_low != grid::kNoIndex && cell_high != grid::kNoIndex;
+    assert(is_answered);
+    if (!is_answered) {
+      return BuildFailure(PressureError::kInternalFault);
     }
     // Both calls run whatever the first returns: `||` would skip the second when the first changed a label.
     const bool is_low_lowered = ApplySmallestLabel(labels, cell_low, &cell_high, 1);
@@ -419,7 +414,7 @@ ApplyLabelPassesInPiece(const AirPocketCall& call, const SolveBatches& batches, 
   for (std::uint64_t pass = 0; pass < pass_limit && !is_settled; ++pass) {
     bool is_changed = false;
     if (const std::expected<void, PressureFailure> joined =
-            ApplyJoinedLabelsInPiece(call, piece_tables, block_in_whole_grid, piece.range(), labels, &is_changed);
+            ApplyJoinedLabelsInPiece(call, piece_tables, block_in_whole_grid, labels, &is_changed);
         !joined.has_value()) {
       return joined;
     }

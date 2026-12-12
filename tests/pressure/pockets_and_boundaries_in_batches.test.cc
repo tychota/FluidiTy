@@ -371,7 +371,10 @@ std::unique_ptr<AirScene> BuildMixedScene() {
 
 // Writes the geometry of the mixed scene: every active cell holds air, except the cells whose centre has x in
 // [0.3, 0.4) m, a wall that holds liquid from the floor to the top and splits the air into two pockets. A face
-// piece between two cells is open to air when both hold air.
+// piece between two cells is open to air when both hold air. Every cell gets the same volume and every face piece the
+// same area (m^3 and m^2), whatever its size level: the numbers are not physical on the small cells. That is harmless
+// here, since the labels read only which cells hold air and which face pieces join two of them, and the batched and
+// one-piece runs read the same numbers, so their bytes compare equal.
 void WriteAirWithAWall(AirScene& scene) {
   const grid::GridTables tables = scene.test_grid.grid.tables(RunOn::kCpu);
   auto& cells = scene.snapshot_arrays.stored->cells;
@@ -417,9 +420,11 @@ void WriteAirWithAWall(AirScene& scene) {
 }
 
 // The number of kBetweenCells face pieces, over every batch of the buffers, that are kept in a border block of the
-// loaded piece and whose two cells lie in blocks of different size levels: the border face pieces of a grid of mixed
-// size levels, whose cells the labels of a piece read through a bigger block. Loads every batch.
-std::uint32_t FindCountOfMixedBorderFacePieces(SolveBatches& batches) {
+// loaded piece, join two air cells (air_open_area above 0) and have cells in blocks of different size levels: the
+// border face pieces of a grid of mixed size levels, whose cells the labels of a piece read through a bigger block.
+// Loads every batch.
+std::uint32_t FindCountOfMixedBorderFacePieces(SolveBatches& batches, const AirScene& scene) {
+  const auto& whole_face_pieces = scene.snapshot_arrays.stored->face_pieces;
   std::uint32_t count = 0;
   for (std::uint32_t batch = 0; batch < batches.batch_count(); ++batch) {
     const std::expected<void, PressureFailure> loaded = LoadSolveBatch(nullptr, batch, batches);
@@ -444,7 +449,11 @@ std::uint32_t FindCountOfMixedBorderFacePieces(SolveBatches& batches) {
       }
       const grid::SizeLevel level_low = grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell_low));
       const grid::SizeLevel level_high = grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell_high));
-      if (level_low != level_high) {
+      const std::uint32_t whole_face_place =
+          (piece.block_in_whole_grid()[block].value * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock))
+          + (face_place % static_cast<std::uint32_t>(grid::kFacePlacesPerBlock));
+      const bool is_air_join = whole_face_pieces.data()[whole_face_place].air_open_area > 0.0;
+      if (level_low != level_high && is_air_join) {
         ++count;
       }
     }
@@ -479,10 +488,10 @@ TEST(FindAirPockets, InBatchesOnTwoSizeLevels_SameAsOnePiece) {
     ASSERT_TRUE(ApplyBatchedBuffers(*batched, load_count * layer_blocks, true)) << "load " << load_count;
     SolveBatches* batches = FindMutableSolveBatches(*batched->held.buffers);
     ASSERT_GE(batches->batch_count(), 2U) << "load " << load_count;
-    // The cut has face pieces of the border between a big and a small cell. A face piece of a border block whose cell
-    // the piece cannot give joins nothing (ApplyJoinedLabelsInPiece); the border rule (every bigger block of a border
-    // block is loaded) lets the piece answer every kBetweenCells face piece, so this grid does not reach that branch.
-    EXPECT_GT(FindCountOfMixedBorderFacePieces(*batches), 0U) << "load " << load_count << ", layer " << layer_blocks;
+    // The count shows that the cut has border face pieces between a big and a small cell that join two air cells; the
+    // piece answers them as the whole grid does, which grid_piece.h promises for every kBetweenCells face piece.
+    EXPECT_GT(FindCountOfMixedBorderFacePieces(*batches, *batched), 0U)
+        << "load " << load_count << ", layer " << layer_blocks;
     TryCopies& copies = batched->first_copies;
 
     const std::expected<void, PressureFailure> labelled = ApplyAirLabelsInBatches(

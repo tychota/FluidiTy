@@ -15,12 +15,18 @@
 //   What a piece answers. Every reader of the border's width (BorderWidth, border_block_steps.h), called from a place
 //   kept in the range, answers as on the whole grid: FindTouchingCells, FindFacePieces, FindCornerPlaces,
 //   FindCellsAroundEdge, FindCellAt for a position that gives a cell of the range, FindNearbyFaces for a position
-//   that FindCellAt gives to a cell of the range, FindCellLow and FindCellHigh for a face piece of the range,
+//   that FindCellAt gives to a cell of the range, FindCellLow and FindCellHigh for every face piece the piece keeps as
+//   kBetweenCells (see below),
 //   ComputeCornerPosition for a corner place of the range; at kFourCellWidths also the face search from a face piece
 //   of the range. FindCellsNearFace from a face piece of the range answers as the whole grid at kFourCellWidths; at
 //   kTouchingCells the near border covers only the cells of its list that are at most one size level bigger than the
 //   face piece, so the piece's list may miss other cells the whole grid's list holds, and a caller that counts the
-//   cells or sums over them needs kFourCellWidths for the full list. A reader called for a place outside that rule
+//   cells or sums over them needs kFourCellWidths for the full list. FindCellLow and FindCellHigh answer, as the whole
+//   grid does, for every face piece that the piece keeps as kBetweenCells, in the range or in the border. The piece
+//   keeps that kind only when the blocks of both cells are loaded. The readers look at the face piece's block, its
+//   neighbour of the same size level and bigger_block of the block (or that block's neighbour), and the border rule
+//   loads the bigger chain of every block of the piece, so each block they look at is loaded. A caller may therefore
+//   treat kNoIndex from them for a kBetweenCells face piece as a fault. A reader called for a place outside that rule
 //   returns none, as at the edge of the grid, and a stage cannot tell the two apart. FindCellAt for a position outside
 //   the range's cells may give a border cell, when the piece was built with a border that reaches it, or kNoIndex when
 //   no loaded block holds it; FindNearbyFaces then says kPositionOutsideGrid for the second. A stage relies on neither
