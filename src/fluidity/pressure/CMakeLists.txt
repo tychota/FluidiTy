@@ -476,6 +476,7 @@ fluidity_add_test_library(
   testing/gas_and_layer_scenes.cc
   testing/gpu_equation_mirror.cc
   testing/ladder_scenes.cc
+  testing/label_join_reference.cc
   testing/layered_step_scenes.cc
   testing/liquid_surface_scenes.cc
   testing/material_boundary_scenes.cc
@@ -495,6 +496,12 @@ fluidity_add_test(
 fluidity_add_test(
   pressure_batch_cut_reference_test
   SOURCES testing/batch_cut_reference.test.cc
+  LABEL cpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_label_join_reference_test
+  SOURCES testing/label_join_reference.test.cc
   LABEL cpu
   LINKS fluidity_pressure_test_support
 )
