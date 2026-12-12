@@ -38,7 +38,9 @@
 //          (grid/staggered_grid.h, grid/grid_ids.h, grid/grid_values.h), GeometrySnapshot
 //          (pressure/geometry_snapshot.h), PressureBuffers (pressure/pressure_buffers.h), PressureFailure
 //          (pressure/pressure_error.h)
-// Implementation uses: the steps of pressure/air_pockets_steps.h (which run ApplySmallestLabel, ApplyPointerJump
+// Implementation uses: SolveBatches, LoadSolveBatch, WriteBatchValues, ReadBatchValues, ResetFinalLabels,
+//          JoinLabelsAcrossBatches (pressure/solve_batches.h) for the labels in the batched layout, the steps of
+//          pressure/air_pockets_steps.h (which run ApplySmallestLabel, ApplyPointerJump
 //          (pressure/label_propagation.h), ComputeAirPocketPressure, ComputeGasAmount, ComputeEquivalentRadius and
 //          ComputeAirPocketStepLimit (pressure/air_pocket_math.h)), its GPU half (pressure/air_pockets_gpu.h),
 //          BuildStableOrder, ComputeExclusivePrefixSum (base/stable_order.h), ToPressureArrays
@@ -182,6 +184,26 @@ struct AirPocketInputs {
 //     the atmosphere pressure, 0 above it, blob_id 0, rest_volume 0 and rest_pressure 0. step_limit is the smallest
 //     ComputeAirPocketStepLimit over the enclosed resolved pockets of their equivalent radius, lightest_density and
 //     pressure, +infinity when there is none.
+// Batched layout: when `buffers` were built with BufferSizes::max_loaded_blocks above 0 (FindSolveBatches is not
+//   null), the labels of step 1 are found batch by batch, in three sweeps over the batches of the buffers, each loading
+//   every batch once in order (LoadSolveBatch, no cancel flag: this call has none). Sweep 1: each batch labels the air
+//   cells inside its loaded piece, the range and its border, with the smallest whole cell place a cell reaches through
+//   the openings between cells of the piece, and writes the labels of its range to the whole label array. Sweep 2:
+//   each batch labels its piece again and, for every air cell of a border block, joins the label this batch gave it
+//   with the label that its own batch gave it (the whole array holds it since sweep 1);
+//   JoinLabelsAcrossBatches accumulates the joins, reset once. Every join is kept, whatever the size levels of the
+//   blocks of the two labels. Sweep 3: each batch replaces the labels of its range by their final labels. The labels
+//   are then the ones the passes over the whole grid give, so classes, volumes, history and pressures (steps 2 to 5)
+//   run on them over the whole grid, on the whole working arrays, which are in CPU memory in this layout: a volume is
+//   still the per-group total of per-block partials added by one tree sum, so no sum depends on the cut. The result
+//   is the one-piece result by bytes, for any cut. The pocket of each cell is first written to the buffers' final
+//   labels array, and pocket_of_cell and the pocket storage are written once, after step 5 has succeeded: a failure
+//   of any step leaves both as they were. The failure of a sweep is the smallest failure key over the sweep (the
+//   failing face piece of the smallest place), which is the failure of the one-piece passes. The batches must be cut
+//   for the grid of the call (ApplySolveBatches, which the step does): batches never cut are kWrongStageOrder, batches
+//   cut for another grid version are kWrongGridVersion. The batched passes run on the CPU: with a GPU grid they are
+//   kRunOnCallFailed until the batched GPU passes exist, and the CPU path is the only one with a loaded piece. One
+//   piece (max_loaded_blocks 0): nothing of this applies.
 // Units: m3, Pa (absolute unless named above atmosphere), s, kg/m3; gas amounts in m3 * Pa^(1/heat_ratio).
 // Order: pockets by first_cell_index; each cell's pocket_of_cell is its index in that order, kNoAirPocket for a cell
 //   that is not an air cell (no air in it, tracked gas, or a place that holds no active cell).
@@ -208,8 +230,10 @@ struct AirPocketInputs {
 //                           pocket_storage holds (magnitude: the pocket count, limit: the storage size); a face piece
 //                           of kind kOutsidePiece (the grid is a grid piece)
 //        kWrongGridVersion  an array is bound to another grid version or block count, or the grid has more blocks
-//                           than the buffers were built for
-//        kWrongStageOrder   the geometry's step_try is 0, or the mark kept beside its arrays is another try's
+//                           than the buffers were built for; or the batches of batched buffers were cut for another
+//                           grid version
+//        kWrongStageOrder   the geometry's step_try is 0, or the mark kept beside its arrays is another try's; or the
+//                           batches of batched buffers were never cut (ApplySolveBatches)
 //        kAirPocketFateUnknown  last step's tracked gas now reaches a pocket of class kUnknownFrontier; cell_index is
 //                           the first cell of that pocket, magnitude the overlap volume in m3
 //        kStepTooLongForAirPocket  geometry.step_duration is above step_limit; cell_index is the first cell of the
@@ -218,14 +242,16 @@ struct AirPocketInputs {
 //                           finite, or an enclosed resolved pocket's pressure is not finite and above 0; cell_index is
 //                           the first cell of the pocket
 //        kRunOnCallFailed   the grid, the buffers and the arrays are not on one processor, that processor cannot run
-//                           (CheckCallIsOnOneProcessor), or a GPU call failed
+//                           (CheckCallIsOnOneProcessor), or a GPU call failed; or the buffers are in the batched layout
+//                           and the run is on the GPU (not yet supported)
 //        kOutOfMemory       the GPU half could not allocate its state; magnitude is the bytes asked
 //        kInternalFault     a state no input produces: a label that is no smallest cell place, a face piece whose cell
 //                           the tables do not give, labels still changing after more passes than the grid has cells,
 //                           missing order buffers, or a stable order that a size check turns down
 //        A check that fails changes nothing. Once the passes start, a failure leaves pocket_of_cell, the pocket storage
 //        and the buffers' working arrays with unspecified values: they are the step's try copies, which the step
-//        discards. No result is returned on failure.
+//        discards. In the batched layout pocket_of_cell and the pocket storage keep their bytes on every failure. No
+//        result is returned on failure.
 // Read: docs/method-paper/fluidity-method.typ <sec-air-pockets>
 std::expected<AirPockets, PressureFailure>
 FindAirPockets(const AirPocketInputs& inputs, AirPocketArrays outputs, PressureBuffers& buffers);

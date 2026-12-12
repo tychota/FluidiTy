@@ -552,6 +552,17 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
   // entries say kWholeRun, but the batches live inside PressureBuffers, which a rejected try discards), so they are
   // relabelled here and BuildSolveBatchesMemoryEstimate stays as the viscosity and gas solves use it. No sum changes.
   const std::vector<MemoryEstimateEntry> loaded_entries = SplitStreamedEntries(sizes.max_loaded_blocks, estimate);
+  // The two arrays of the batched labels, in CPU memory, after the one-piece entries and before the twins. They are
+  // added after the split, so that the split does not take the final labels, counted per cell place, for a streamed
+  // entry.
+  const std::uint64_t loaded_cell_count = std::uint64_t{sizes.max_loaded_blocks} * kCellPlacesInBlock;
+  MemoryEstimateEntry final_labels_entry = BuildCountedEntry("pressure: final labels", kCell, kIndexBytes);
+  final_labels_entry.where = MemoryWhere::kCpu;
+  MemoryEstimateEntry label_joins_entry =
+      BuildGivenEntry("pressure: label joins", loaded_cell_count, kElementBytes<LabelJoin>);
+  label_joins_entry.where = MemoryWhere::kCpu;
+  estimate.push_back(final_labels_entry);
+  estimate.push_back(label_joins_entry);
   for (const MemoryEstimateEntry& entry : loaded_entries) {
     estimate.push_back(entry);
   }

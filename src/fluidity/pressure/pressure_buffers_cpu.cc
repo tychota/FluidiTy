@@ -681,6 +681,16 @@ std::expected<void, PressureFailure> BuildArrays(
   then([&] {
     return walk.TakeOrderBuffers("pressure: order buffers", order_limit, arrays.order_buffers);
   });
+  // Entries 8: the final labels and the joins of the batched labels, in the estimate only in the batched layout, in CPU
+  // memory.
+  if (sizes.max_loaded_blocks > 0) {
+    then([&] {
+      return walk.TakeBuffer("pressure: final labels", arrays.final_labels);
+    });
+    then([&] {
+      return walk.TakeBuffer("pressure: label joins", arrays.label_joins);
+    });
+  }
   // One record count for the all-liquids records and one for each one-material buffer of curvature records.
   arrays.curvature_record_counts.resize(std::size_t{1} + arrays.one_material_curvature_point_distances.size());
   return built;

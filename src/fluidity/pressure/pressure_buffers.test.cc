@@ -470,6 +470,9 @@ TEST(BuildPressureBuffers, CouplingLimits_BuildTheirArrays_HandOutTheEstimate) {
   EXPECT_EQ(arrays.sealed_gas_blobs.size(), 4U);
   EXPECT_EQ(arrays.blob_of_connection.size(), 2400U);
   CheckEveryEntryHasItsBuffer(arrays, sizes);
+  // The arrays of the batched labels exist only in the batched layout.
+  EXPECT_EQ(arrays.final_labels.size(), 0U);
+  EXPECT_EQ(arrays.label_joins.size(), 0U);
   EXPECT_EQ(block->handed_out_bytes(), ComputeBufferBytes(sizes, RunOn::kCpu));
   EXPECT_EQ(block->unused_bytes(), 0U);
 }
@@ -523,6 +526,14 @@ void CheckBatchedHandsOutTheEstimate() {
   EXPECT_EQ(loaded->connection_offsets.size(), (4U * 64U) + 1U);
   EXPECT_EQ(arrays.connection_pairs.size(), 2U * 2400U);
   EXPECT_EQ(loaded->connection_pairs.size(), 2U * 4U * 240U);
+  // The arrays of the batched labels are whole, in CPU memory, and have no loaded twin: the final labels hold one label
+  // for each cell place and the joins one entry for each of the 4 * 64 cell places of the loaded piece.
+  EXPECT_EQ(arrays.final_labels.size(), 640U);
+  EXPECT_EQ(arrays.label_joins.size(), 4U * 64U);
+  EXPECT_EQ(arrays.final_labels.run_on(), RunOn::kCpu);
+  EXPECT_EQ(arrays.label_joins.run_on(), RunOn::kCpu);
+  EXPECT_EQ(loaded->final_labels.size(), 0U);
+  EXPECT_EQ(loaded->label_joins.size(), 0U);
   // The arrays kept whole have no loaded twin.
   EXPECT_EQ(loaded->cell_geometry.buffer().size(), 0U);
   EXPECT_EQ(loaded->blobs.size(), 0U);

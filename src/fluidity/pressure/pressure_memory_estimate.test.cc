@@ -518,6 +518,31 @@ TEST(ComputeBufferBytes, BatchedLayout_EntriesSplitByWhere) {
   const std::vector<MemoryEstimateEntry> split = BuildPressureMemoryEstimate(batched, RunOn::kCpu);
   ASSERT_GT(split.size(), whole.size());
 
+  // The two entries of the batched labels follow the one-piece entries, in CPU memory: the final labels, one 32-bit
+  // label for each cell place of the limits, and the joins of one loaded batch, one 8-byte join (two 32-bit labels) for
+  // each of the 16 * 64 cell places of the loaded piece. The twins of the streamed entries come after them.
+  constexpr std::size_t kLabelEntryCount = 2;
+  ASSERT_GE(split.size(), whole.size() + kLabelEntryCount);
+  const MemoryEstimateEntry& final_labels = split[whole.size()];
+  EXPECT_EQ(final_labels.name, "pressure: final labels");
+  EXPECT_EQ(final_labels.where, MemoryWhere::kCpu);
+  EXPECT_EQ(final_labels.counted_per, CountedPer::kCellPlace);
+  EXPECT_EQ(final_labels.bytes_each, 4U);
+  EXPECT_EQ(final_labels.copies, 1U);
+  EXPECT_EQ(final_labels.kept_for, KeptFor::kOneStepTry);
+  const MemoryEstimateEntry& label_joins = split[whole.size() + 1];
+  EXPECT_EQ(label_joins.name, "pressure: label joins");
+  EXPECT_EQ(label_joins.where, MemoryWhere::kCpu);
+  EXPECT_EQ(label_joins.counted_per, CountedPer::kGivenCount);
+  EXPECT_EQ(label_joins.given_count, 16U * 64U);
+  EXPECT_EQ(label_joins.bytes_each, 8U);
+  EXPECT_EQ(label_joins.copies, 1U);
+  EXPECT_EQ(label_joins.kept_for, KeptFor::kOneStepTry);
+  EXPECT_EQ(ComputeBytesIn(std::vector<MemoryEstimateEntry>{final_labels}, MemoryWhere::kCpu), 4U * 4096U);
+  EXPECT_EQ(ComputeBytesIn(std::vector<MemoryEstimateEntry>{label_joins}, MemoryWhere::kCpu), 8U * 16U * 64U);
+  EXPECT_EQ(FindEntryCount(whole, "pressure: final labels"), 0U);
+  EXPECT_EQ(FindEntryCount(whole, "pressure: label joins"), 0U);
+
   // The first entries are the one-piece entries in the one-piece order. Those in CPU memory have the one-piece bytes
   // exactly; the others stay in the run's memory, with the same bytes unless they are the direct-solve factors (4
   // doubles per cell place) or the order buffers (the largest of 16 * 240, 4,096 and 100 items).
@@ -532,7 +557,7 @@ TEST(ComputeBufferBytes, BatchedLayout_EntriesSplitByWhere) {
       EXPECT_EQ(ComputeBytesIn(limit_entry, MemoryWhere::kCpu), ComputeBytesIn(one_piece_entry, MemoryWhere::kRunOn))
           << split[index].name;
       cpu_bytes += ComputeBytesIn(limit_entry, MemoryWhere::kCpu);
-      twins.push_back(split[whole.size() + twins.size()]);
+      twins.push_back(split[whole.size() + kLabelEntryCount + twins.size()]);
       CheckIsLoadedTwin(split[index], twins.back());
     } else {
       EXPECT_EQ(split[index].where, MemoryWhere::kRunOn) << split[index].name;
@@ -594,7 +619,7 @@ TEST(ComputeBufferBytes, BatchedLayout_EntriesSplitByWhere) {
   }
 
   // The rest after the twins are the solve batches' entries, relabelled for the buffers' lifetime; the bytes agree.
-  const std::size_t batches_first = whole.size() + twins.size();
+  const std::size_t batches_first = whole.size() + kLabelEntryCount + twins.size();
   const std::vector<MemoryEstimateEntry> batches_estimate = BuildSolveBatchesMemoryEstimate(RunOn::kCpu, 64, 16);
   ASSERT_EQ(split.size() - batches_first, batches_estimate.size());
   for (std::size_t index = 0; index < batches_estimate.size(); ++index) {
@@ -606,12 +631,16 @@ TEST(ComputeBufferBytes, BatchedLayout_EntriesSplitByWhere) {
   }
   const std::span<const MemoryEstimateEntry> split_span(split);
   const std::uint64_t loaded_bytes =
-      ComputeBytesIn(split_span.subspan(whole.size(), twins.size()), MemoryWhere::kRunOn);
+      ComputeBytesIn(split_span.subspan(whole.size() + kLabelEntryCount, twins.size()), MemoryWhere::kRunOn);
   EXPECT_EQ(
       ComputeBytesIn(split, MemoryWhere::kRunOn),
       kept_bytes + loaded_bytes + ComputeBytesIn(batches_estimate, MemoryWhere::kRunOn)
   );
-  EXPECT_EQ(ComputeBytesIn(split, MemoryWhere::kCpu), cpu_bytes + ComputeBytesIn(batches_estimate, MemoryWhere::kCpu));
+  EXPECT_EQ(
+      ComputeBytesIn(split, MemoryWhere::kCpu),
+      cpu_bytes + ComputeBytesIn(split_span.subspan(whole.size(), kLabelEntryCount), MemoryWhere::kCpu)
+          + ComputeBytesIn(batches_estimate, MemoryWhere::kCpu)
+  );
   EXPECT_EQ(
       ComputeBufferBytes(batched, RunOn::kCpu),
       ComputeBytesIn(split, MemoryWhere::kRunOn) + ComputeBytesIn(split, MemoryWhere::kCpu)

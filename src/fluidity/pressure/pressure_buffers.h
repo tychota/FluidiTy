@@ -120,7 +120,8 @@ struct SolveCopyReport;
 //
 // Batched layout (BufferSizes::max_loaded_blocks > 0): beside the arrays at the limits it owns the loaded piece, a
 // second PressureArrays whose streamed arrays hold max_loaded_blocks blocks (its other members are empty), and the
-// SolveBatches. One piece: neither exists.
+// SolveBatches, and, in CPU memory, the final labels of the whole grid and the joins of one loaded batch that the
+// batched labels use (FindAirPockets). One piece: none of them exists.
 class PressureBuffers {
  public:
   PressureBuffers(const PressureBuffers&) = delete;

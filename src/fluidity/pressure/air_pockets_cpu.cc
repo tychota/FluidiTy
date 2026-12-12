@@ -10,6 +10,8 @@
 #include "fluidity/base/scalar_math.h"
 #include "fluidity/base/stable_order.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_piece.h"
+#include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/pressure/air_pockets.h"
@@ -18,11 +20,13 @@
 #include "fluidity/pressure/failure_mapping.h"
 #include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/geometry_types.h"
+#include "fluidity/pressure/label_propagation.h"
 #include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_status_record.h"
+#include "fluidity/pressure/solve_batches.h"
 
 #if defined(FLUIDITY_HAS_GPU)
 #include <array>
@@ -36,6 +40,9 @@ namespace fluidity::pressure {
 namespace {
 
 static_assert(kNoAirPocket == kNoAirLabel, "the pocket index of a cell in no pocket is also its label");
+
+constexpr auto kCellPlacesInBlock = static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+constexpr auto kFacePlacesInBlock = static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
 
 // For this file only: a failure of a kind without a place.
 std::unexpected<PressureFailure> BuildFailure(PressureError error, double magnitude = 0, double limit = 0) {
@@ -245,6 +252,38 @@ CheckProcessors(const AirPocketInputs& inputs, const AirPocketArrays& outputs, c
   return CheckCallIsOnOneProcessor(run_on, buffers.run_on(), run_on);
 }
 
+// For this file only: step 6 in the batched layout. The buffers' batches were cut for the grid of the call, the
+// loaded piece and the arrays of the batched labels have room for it, and the run is on the CPU: the batched passes run
+// on the CPU only, and a run on the GPU with batched buffers fails here until the batched GPU passes exist.
+std::expected<void, PressureFailure>
+CheckBatchesAreCutForTheGrid(const AirPocketInputs& inputs, PressureBuffers& buffers) {
+  const SolveBatches* batches = FindSolveBatches(buffers);
+  if (batches == nullptr) {
+    return {};
+  }
+  if (buffers.run_on() != RunOn::kCpu) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
+  const bool is_cut = batches->bound_grid_version().value != 0;
+  if (!is_cut) {
+    return BuildFailure(PressureError::kWrongStageOrder);
+  }
+  const std::uint32_t block_count = inputs.grid->counts().cell_blocks;
+  if (batches->bound_grid_version().value != inputs.grid->version().value) {
+    return BuildFailure(PressureError::kWrongGridVersion, static_cast<double>(block_count));
+  }
+  const PressureArrays& arrays = ToPressureArrays(buffers);
+  const PressureArrays* loaded = FindLoadedPressureArrays(buffers);
+  const std::size_t cell_place_count = std::size_t{block_count} * kCellPlacesInBlock;
+  const std::size_t loaded_cell_place_count = std::size_t{batches->max_loaded_blocks()} * kCellPlacesInBlock;
+  const bool do_arrays_hold_the_labels = loaded != nullptr && arrays.final_labels.size() >= cell_place_count
+      && loaded->blob_labels.size() >= loaded_cell_place_count && arrays.label_joins.size() >= loaded_cell_place_count;
+  if (!do_arrays_hold_the_labels) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(cell_place_count));
+  }
+  return {};
+}
+
 // For this file only: what the passes of one call produce besides the pocket_fields: the number of pockets, the history
 // of the gas and the step limit.
 struct PassResult {
@@ -294,6 +333,266 @@ std::expected<void, PressureFailure> ApplyLabelPassesOnCpu(const AirPocketCall& 
   }
   // No input keeps the labels changing after n + 2 passes: each pass lowers some label while any is not settled.
   return BuildFailure(PressureError::kInternalFault, static_cast<double>(pass_limit));
+}
+
+// For this file only: the whole-grid place of a place of the loaded piece, through the piece map. `places_in_block` is
+// kCellPlacesInBlock for a cell place and kFacePlacesInBlock for a face place: a place keeps its position inside its
+// block, and the block keeps its place in the whole grid's order.
+std::uint32_t ToWholePlace(
+    std::span<const grid::CellBlockIndex> block_in_whole_grid,
+    std::uint32_t piece_place,
+    std::uint32_t places_in_block
+) {
+  const std::uint32_t whole_block = block_in_whole_grid[piece_place / places_in_block].value;
+  return (whole_block * places_in_block) + (piece_place % places_in_block);
+}
+
+// For this file only: one pass of step 7 over the face pieces of the loaded piece: lowers the labels of the two cells
+// of every face piece that joins two air cells to the smaller of the two. Sets *is_changed to true when a label
+// changed. Fails: kInternalFault for a kBetweenCells face piece of the piece whose cell the piece's tables do not give.
+std::expected<void, PressureFailure> ApplyJoinedLabelsInPiece(
+    const AirPocketCall& call,
+    const grid::GridTables& piece_tables,
+    std::span<const grid::CellBlockIndex> block_in_whole_grid,
+    std::uint32_t* labels,
+    bool* is_changed
+) {
+  const std::uint32_t piece_face_count = piece_tables.block_count * kFacePlacesInBlock;
+  for (std::uint32_t face_place = 0; face_place < piece_face_count; ++face_place) {
+    if (piece_tables.face_piece_kinds[face_place] != grid::FacePieceKind::kBetweenCells) {
+      continue;
+    }
+    const std::uint32_t whole_face_place = ToWholePlace(block_in_whole_grid, face_place, kFacePlacesInBlock);
+    if (ComputeAirOpeningOfFacePiece(call, whole_face_place).kind != AirOpeningKind::kJoinsTwoAirCells) {
+      continue;
+    }
+    const std::uint32_t cell_low = grid::FindCellLow(piece_tables, {.value = face_place}).value;
+    const std::uint32_t cell_high = grid::FindCellHigh(piece_tables, {.value = face_place}).value;
+    if (cell_low == grid::kNoIndex || cell_high == grid::kNoIndex) {
+      return BuildFailure(PressureError::kInternalFault);
+    }
+    // Both calls run whatever the first returns: `||` would skip the second when the first changed a label.
+    const bool is_low_lowered = ApplySmallestLabel(labels, cell_low, &cell_high, 1);
+    const bool is_high_lowered = ApplySmallestLabel(labels, cell_high, &cell_low, 1);
+    if (is_low_lowered || is_high_lowered) {
+      *is_changed = true;
+    }
+  }
+  return {};
+}
+
+// For this file only: step 7 inside the loaded piece of the batch loaded last. Writes to `labels`, one entry for each
+// cell place of the piece, the smallest whole-grid cell place that each air cell reaches through the openings between
+// cells of the piece, and kNoAirLabel for every other cell.
+//
+// Method: the passes of ApplyLabelPassesOnCpu, run on the piece: labels are piece places while the passes run, the
+//   openings are those of the whole grid's face pieces (the whole geometry is read at the whole place of each piece
+//   face place), and only a face piece that the piece's tables call kBetweenCells joins two cells, since the other cell
+//   of a kOutsidePiece face piece lies in a block that was not loaded. The piece lists its blocks in the whole grid's
+//   order, so the smallest piece place of a set is the smallest whole place of it. A last pass over the cells turns
+//   each label into the whole place it names. A face piece of the piece that has an error in the whole grid joins
+//   nothing here: the batch whose range holds its block reports it (FindOpeningFailureInRange).
+// Cost: as the one-piece passes, for the face places of the piece. Allocates nothing.
+std::expected<void, PressureFailure>
+ApplyLabelPassesInPiece(const AirPocketCall& call, const SolveBatches& batches, std::uint32_t* labels) {
+  const grid::GridPiece& piece = batches.loaded_piece();
+  const grid::GridTables piece_tables = piece.grid().tables(RunOn::kCpu);
+  const std::span<const grid::CellBlockIndex> block_in_whole_grid = piece.block_in_whole_grid();
+  const std::uint32_t piece_cell_count = piece_tables.block_count * kCellPlacesInBlock;
+  for (std::uint32_t cell_place = 0; cell_place < piece_cell_count; ++cell_place) {
+    const std::uint32_t whole_cell_place = ToWholePlace(block_in_whole_grid, cell_place, kCellPlacesInBlock);
+    labels[cell_place] = ComputeIsAirCell(call, whole_cell_place) ? cell_place : kNoAirLabel;
+  }
+  const std::uint64_t pass_limit = std::uint64_t{piece_cell_count} + 2;
+  bool is_settled = false;
+  for (std::uint64_t pass = 0; pass < pass_limit && !is_settled; ++pass) {
+    bool is_changed = false;
+    if (const std::expected<void, PressureFailure> joined =
+            ApplyJoinedLabelsInPiece(call, piece_tables, block_in_whole_grid, labels, &is_changed);
+        !joined.has_value()) {
+      return joined;
+    }
+    for (std::uint32_t cell_place = 0; cell_place < piece_cell_count; ++cell_place) {
+      if (ApplyPointerJumpAt(labels, cell_place)) {
+        is_changed = true;
+      }
+    }
+    is_settled = !is_changed;
+  }
+  if (!is_settled) {
+    // No input keeps the labels changing after n + 2 passes, as in ApplyLabelPassesOnCpu.
+    return BuildFailure(PressureError::kInternalFault, static_cast<double>(pass_limit));
+  }
+  for (std::uint32_t cell_place = 0; cell_place < piece_cell_count; ++cell_place) {
+    if (labels[cell_place] != kNoAirLabel) {
+      labels[cell_place] = ToWholePlace(block_in_whole_grid, labels[cell_place], kCellPlacesInBlock);
+    }
+  }
+  return {};
+}
+
+// For this file only: the failure of the first face piece, in ascending whole face place, stored in a block of the
+// range of the batch loaded last whose opening has an error in the whole grid; error kNone when there is none. The
+// ranges of the batches hold every block of the grid once, so over a sweep every face place of the grid is looked at
+// once, and the smallest failure key (the pass is the same, the item is the face place) is the first failing place.
+PressureFailure FindOpeningFailureInRange(const AirPocketCall& call, const SolveBatches& batches) {
+  const grid::CellBlockRange range = batches.range(batches.loaded_batch());
+  const std::uint32_t first_face_place = range.first_block * kFacePlacesInBlock;
+  const std::uint32_t end_face_place = first_face_place + (range.block_count * kFacePlacesInBlock);
+  for (std::uint32_t face_place = first_face_place; face_place < end_face_place; ++face_place) {
+    const PressureError error = ComputeAirOpeningOfFacePiece(call, face_place).error;
+    if (error != PressureError::kNone) {
+      return ToOpeningFailure(error, face_place);
+    }
+  }
+  return {};
+}
+
+// For this file only: sweep 1 of the labels. Loads each batch in order, labels the air cells inside its piece
+// (ApplyLabelPassesInPiece) and writes the labels of its range back to the whole label array, so that after the sweep
+// every cell holds the label that its own batch gave it. The smallest failure key over the sweep is the failure: every
+// batch is run, and the failing face place that is smallest wins, which is the first failure of the one-piece passes.
+std::expected<void, PressureFailure>
+ApplyFirstLabelSweep(const AirPocketCall& call, SolveBatches& batches, PressureArrays& arrays, PressureArrays& loaded) {
+  PressureFailure smallest_failure;
+  for (std::uint32_t batch = 0; batch < batches.batch_count(); ++batch) {
+    if (const std::expected<void, PressureFailure> loaded_batch = LoadSolveBatch(nullptr, batch, batches);
+        !loaded_batch.has_value()) {
+      return loaded_batch;
+    }
+    if (const std::expected<void, PressureFailure> labelled =
+            ApplyLabelPassesInPiece(call, batches, loaded.blob_labels.data());
+        !labelled.has_value()) {
+      return labelled;
+    }
+    const PressureFailure failure = FindOpeningFailureInRange(call, batches);
+    const bool is_smaller = failure.error != PressureError::kNone
+        && (smallest_failure.error == PressureError::kNone
+            || failure.face_piece_index.value < smallest_failure.face_piece_index.value);
+    if (is_smaller) {
+      smallest_failure = failure;
+    }
+    if (const std::expected<void, PressureFailure> written =
+            ReadBatchValues(loaded.blob_labels, kCellPlacesInBlock, batches, arrays.blob_labels);
+        !written.has_value()) {
+      return written;
+    }
+  }
+  if (smallest_failure.error != PressureError::kNone) {
+    return std::unexpected(smallest_failure);
+  }
+  return {};
+}
+
+// For this file only: sweep 2 of the labels. Loads each batch again, labels its piece again (the same labels as in
+// sweep 1, since the passes are deterministic), and for each air cell of a border block makes one join: the label this
+// batch gave it, and the label its own batch gave it, which sweep 1 left in the whole label array. The joins of the
+// batch go to JoinLabelsAcrossBatches, which accumulates in the final labels, reset once before the first batch. Every
+// border cell makes its join, whatever the size levels of the blocks of the two labels: a join that is left out can
+// leave two labels of one pocket apart.
+std::expected<void, PressureFailure>
+ApplyLabelJoinSweep(const AirPocketCall& call, SolveBatches& batches, PressureArrays& arrays, PressureArrays& loaded) {
+  if (const std::expected<void, PressureFailure> reset = ResetFinalLabels(arrays.final_labels); !reset.has_value()) {
+    return reset;
+  }
+  for (std::uint32_t batch = 0; batch < batches.batch_count(); ++batch) {
+    if (const std::expected<void, PressureFailure> loaded_batch = LoadSolveBatch(nullptr, batch, batches);
+        !loaded_batch.has_value()) {
+      return loaded_batch;
+    }
+    std::uint32_t* piece_labels = loaded.blob_labels.data();
+    if (const std::expected<void, PressureFailure> labelled = ApplyLabelPassesInPiece(call, batches, piece_labels);
+        !labelled.has_value()) {
+      return labelled;
+    }
+    const grid::GridPiece& piece = batches.loaded_piece();
+    const std::span<const grid::CellBlockIndex> block_in_whole_grid = piece.block_in_whole_grid();
+    const grid::CellBlockRange range_in_piece = piece.range();
+    const std::uint32_t piece_block_count = piece.grid().counts().cell_blocks;
+    LabelJoin* joins = arrays.label_joins.data();
+    std::size_t join_count = 0;
+    for (std::uint32_t piece_block = 0; piece_block < piece_block_count; ++piece_block) {
+      const bool is_in_range = piece_block >= range_in_piece.first_block
+          && piece_block - range_in_piece.first_block < range_in_piece.block_count;
+      if (is_in_range) {
+        continue;
+      }
+      for (std::uint32_t place_in_block = 0; place_in_block < kCellPlacesInBlock; ++place_in_block) {
+        const std::uint32_t piece_cell_place = (piece_block * kCellPlacesInBlock) + place_in_block;
+        const std::uint32_t label_of_this_batch = piece_labels[piece_cell_place];
+        if (label_of_this_batch == kNoAirLabel) {
+          continue;
+        }
+        const std::uint32_t whole_cell_place = ToWholePlace(block_in_whole_grid, piece_cell_place, kCellPlacesInBlock);
+        joins[join_count] = {.first = label_of_this_batch, .second = arrays.blob_labels.data()[whole_cell_place]};
+        ++join_count;
+      }
+    }
+    if (const std::expected<void, PressureFailure> joined =
+            JoinLabelsAcrossBatches(std::span<const LabelJoin>(joins, join_count), arrays.final_labels);
+        !joined.has_value()) {
+      return joined;
+    }
+  }
+  return {};
+}
+
+// For this file only: sweep 3 of the labels, the relabel sweep. Loads each batch, copies the whole labels to the loaded
+// array, replaces the label of each air cell of the range by its final label, and writes the range back. Afterwards the
+// whole label array holds, for every cell, the smallest cell place of its pocket, as the passes of one piece leave it.
+std::expected<void, PressureFailure>
+ApplyRelabelSweep(SolveBatches& batches, PressureArrays& arrays, PressureArrays& loaded) {
+  for (std::uint32_t batch = 0; batch < batches.batch_count(); ++batch) {
+    if (const std::expected<void, PressureFailure> loaded_batch = LoadSolveBatch(nullptr, batch, batches);
+        !loaded_batch.has_value()) {
+      return loaded_batch;
+    }
+    if (const std::expected<void, PressureFailure> sent =
+            WriteBatchValues(arrays.blob_labels, kCellPlacesInBlock, batches, loaded.blob_labels);
+        !sent.has_value()) {
+      return sent;
+    }
+    const grid::CellBlockRange range_in_piece = batches.loaded_piece().range();
+    const std::uint32_t first_cell_place = range_in_piece.first_block * kCellPlacesInBlock;
+    const std::uint32_t end_cell_place = first_cell_place + (range_in_piece.block_count * kCellPlacesInBlock);
+    std::uint32_t* labels = loaded.blob_labels.data();
+    for (std::uint32_t cell_place = first_cell_place; cell_place < end_cell_place; ++cell_place) {
+      if (labels[cell_place] != kNoAirLabel) {
+        labels[cell_place] = arrays.final_labels.data()[labels[cell_place]];
+      }
+    }
+    if (const std::expected<void, PressureFailure> written =
+            ReadBatchValues(loaded.blob_labels, kCellPlacesInBlock, batches, arrays.blob_labels);
+        !written.has_value()) {
+      return written;
+    }
+  }
+  return {};
+}
+
+// For this file only: step 7 in batches. Three sweeps over the batches of the buffers: the labels inside each piece,
+// the joins of the border cells, and the relabel by the final labels. With BatchLabelJoins::kSkipped the second sweep
+// joins nothing, so a cell keeps the label of its own batch (a test seam: air_pockets_internal.h).
+std::expected<void, PressureFailure>
+ApplyLabelsInBatches(const AirPocketCall& call, PressureBuffers& buffers, BatchLabelJoins joins) {
+  SolveBatches* batches = FindMutableSolveBatches(buffers);
+  PressureArrays* loaded = FindLoadedPressureArrays(buffers);
+  if (batches == nullptr || loaded == nullptr) {
+    return BuildFailure(PressureError::kInternalFault);
+  }
+  PressureArrays& arrays = ToPressureArrays(buffers);
+  if (const std::expected<void, PressureFailure> first_sweep = ApplyFirstLabelSweep(call, *batches, arrays, *loaded);
+      !first_sweep.has_value()) {
+    return first_sweep;
+  }
+  if (joins == BatchLabelJoins::kSkipped) {
+    return {};
+  }
+  if (const std::expected<void, PressureFailure> second_sweep = ApplyLabelJoinSweep(call, *batches, arrays, *loaded);
+      !second_sweep.has_value()) {
+    return second_sweep;
+  }
+  return ApplyRelabelSweep(*batches, arrays, *loaded);
 }
 
 // For this file only: step 9, the class of each pocket. A pocket takes the largest class rank offered by the face
@@ -517,18 +816,29 @@ std::expected<PassResult, PressureFailure> ApplyHistoryAndPressuresOnCpu(
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
-// For this file only: steps 7 to 12 on the CPU. Leaves the pockets in work.pocket_fields.
+// How the passes of one call get their labels: the passes of step 7 run over the whole grid, or the batches have
+// written them (ApplyLabelsInBatches) before the passes start.
+enum class LabelSource : std::uint8_t {
+  kWholeGridPasses,
+  kWrittenByBatches,
+};
+
+// For this file only: steps 7 to 12 on the CPU. Leaves the pockets in work.pocket_fields. With
+// LabelSource::kWrittenByBatches, step 7 is not run: work.labels holds its result.
 std::expected<PassResult, PressureFailure> ApplyPassesOnCpu(
     const AirPocketInputs& inputs,
     const AirPocketCall& call,
     const AirPocketWork& work,
     std::size_t storage_size,
-    PressureArrays& arrays
+    PressureArrays& arrays,
+    LabelSource label_source
 ) {
   // Step 7: label the air cells with the smallest cell place of their pocket.
-  if (const std::expected<void, PressureFailure> labelled = ApplyLabelPassesOnCpu(call, work.labels);
-      !labelled.has_value()) {
-    return std::unexpected(labelled.error());
+  if (label_source == LabelSource::kWholeGridPasses) {
+    if (const std::expected<void, PressureFailure> labelled = ApplyLabelPassesOnCpu(call, work.labels);
+        !labelled.has_value()) {
+      return std::unexpected(labelled.error());
+    }
   }
   // Step 8: number the pockets in ascending smallest cell place.
   const std::expected<std::uint32_t, PressureFailure> pocket_count = ApplyNumberingOnCpu(call, work, storage_size);
@@ -881,14 +1191,16 @@ ReadPocketsFromGpu(const Buffer<AirPocketFields>& pocket_fields, std::span<AirPo
 }
 #endif
 
-// For this file only: steps 7 to 12 on the processor of the call, then the pockets to the storage.
+// For this file only: steps 7 to 12 on the processor of the call, then the pockets to the storage. A call with batched
+// labels is always on the CPU (CheckBatchesAreCutForTheGrid).
 std::expected<PassResult, PressureFailure> ApplyPassesOnProcessor(
     [[maybe_unused]] RunOn run_on,
     const AirPocketInputs& inputs,
     const AirPocketCall& call,
     const AirPocketWork& work,
     std::span<AirPocket> storage,
-    PressureArrays& arrays
+    PressureArrays& arrays,
+    LabelSource label_source
 ) {
 #if defined(FLUIDITY_HAS_GPU)
   if (run_on != RunOn::kCpu) {
@@ -906,7 +1218,7 @@ std::expected<PassResult, PressureFailure> ApplyPassesOnProcessor(
   }
 #endif
   const std::expected<PassResult, PressureFailure> passes =
-      ApplyPassesOnCpu(inputs, call, work, storage.size(), arrays);
+      ApplyPassesOnCpu(inputs, call, work, storage.size(), arrays, label_source);
   if (!passes.has_value()) {
     return passes;
   }
@@ -943,52 +1255,101 @@ ApplyAirPocketIndexes(std::span<const std::uint32_t> labels, std::span<std::uint
   return pocket_count;
 }
 
-std::expected<AirPockets, PressureFailure>
-FindAirPockets(const AirPocketInputs& inputs, AirPocketArrays outputs, PressureBuffers& buffers) {
-  // Steps: 1 check the pointers and settings  2 check the range  3 check the geometry's mark  4 check the arrays are of
-  //   the grid  5 check the sizes  6 check the processors  7 label the air cells  8 number the pockets  9 classes
-  //   10 air volumes and resolved pockets  11 history of the gas  12 pressures and the step limit
-  // Steps 1 to 6 change nothing.
+namespace {
+
+// For this file only: steps 1 to 7, the checks, in order. They change nothing.
+std::expected<void, PressureFailure>
+CheckCall(const AirPocketInputs& inputs, const AirPocketArrays& outputs, PressureBuffers& buffers) {
   if (const std::expected<void, PressureFailure> checked = CheckPointersAndSettings(inputs, outputs);
       !checked.has_value()) {
-    return std::unexpected(checked.error());
+    return checked;
   }
   if (const std::expected<void, PressureFailure> checked = CheckRangeIsWholeGrid(inputs); !checked.has_value()) {
-    return std::unexpected(checked.error());
+    return checked;
   }
   if (const std::expected<void, PressureFailure> checked = CheckGeometryIsOfThisTry(inputs); !checked.has_value()) {
-    return std::unexpected(checked.error());
+    return checked;
   }
   if (const std::expected<void, PressureFailure> checked = CheckArraysAreOfTheGrid(inputs, outputs, buffers);
       !checked.has_value()) {
-    return std::unexpected(checked.error());
+    return checked;
   }
-  PressureArrays& arrays = ToPressureArrays(buffers);
-  if (const std::expected<void, PressureFailure> checked = CheckSizes(inputs, outputs, arrays); !checked.has_value()) {
-    return std::unexpected(checked.error());
+  if (const std::expected<void, PressureFailure> checked = CheckSizes(inputs, outputs, ToPressureArrays(buffers));
+      !checked.has_value()) {
+    return checked;
   }
   if (const std::expected<void, PressureFailure> checked = CheckProcessors(inputs, outputs, buffers);
       !checked.has_value()) {
-    return std::unexpected(checked.error());
+    return checked;
   }
+  return CheckBatchesAreCutForTheGrid(inputs, buffers);
+}
 
+// For this file only: the call of the per-item steps over the arrays of the inputs, on the grid's processor.
+AirPocketCall BuildCall(const AirPocketInputs& inputs) {
   const grid::StaggeredGrid& staggered_grid = *inputs.grid;
   const RunOn run_on = staggered_grid.run_on();
   const GeometrySnapshotOnProcessor geometry = ToGeometrySnapshotOnProcessor(inputs.geometry);
-  const AirPocketCall call = {
+  return {
       .tables = staggered_grid.tables(run_on),
       .cells = geometry.cells,
       .face_pieces = geometry.face_pieces,
       .grid_edge_is_open_to_sky = inputs.grid_edge_is_open_to_sky->data(),
       .holds_tracked_gas = inputs.holds_tracked_gas != nullptr ? inputs.holds_tracked_gas->data() : nullptr,
-      .cell_place_count = staggered_grid.counts().cell_blocks * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock),
-      .face_place_count = staggered_grid.counts().cell_blocks * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock),
+      .cell_place_count = staggered_grid.counts().cell_blocks * kCellPlacesInBlock,
+      .face_place_count = staggered_grid.counts().cell_blocks * kFacePlacesInBlock,
   };
+}
+
+}  // namespace
+
+std::expected<void, PressureFailure> ApplyAirLabelsInBatches(
+    const AirPocketInputs& inputs,
+    AirPocketArrays outputs,
+    PressureBuffers& buffers,
+    BatchLabelJoins joins
+) {
+  if (const std::expected<void, PressureFailure> checked = CheckCall(inputs, outputs, buffers); !checked.has_value()) {
+    return checked;
+  }
+  if (FindSolveBatches(buffers) == nullptr) {
+    return BuildFailure(PressureError::kBadInput);
+  }
+  return ApplyLabelsInBatches(BuildCall(inputs), buffers, joins);
+}
+
+std::expected<AirPockets, PressureFailure>
+FindAirPockets(const AirPocketInputs& inputs, AirPocketArrays outputs, PressureBuffers& buffers) {
+  // Steps: 1 check the pointers and settings  2 check the range  3 check the geometry's mark  4 check the arrays are of
+  //   the grid  5 check the sizes  6 check the processors (in the batched layout also that the batches are cut for the
+  //   grid)  7 label the air cells  8 number the pockets  9 classes  10 air volumes and resolved pockets  11 history of
+  //   the gas  12 pressures and the step limit
+  // Steps 1 to 6 change nothing. In the batched layout step 7 is three sweeps over the batches, the numbering writes
+  // the pocket of each cell to the final labels' array, and pocket_of_cell, with the pocket storage, is written once
+  // after step 12 has succeeded: a failure leaves the outputs as they were.
+  if (const std::expected<void, PressureFailure> checked = CheckCall(inputs, outputs, buffers); !checked.has_value()) {
+    return std::unexpected(checked.error());
+  }
+  PressureArrays& arrays = ToPressureArrays(buffers);
+  const grid::StaggeredGrid& staggered_grid = *inputs.grid;
+  const RunOn run_on = staggered_grid.run_on();
+  const AirPocketCall call = BuildCall(inputs);
+  const bool is_batched = FindSolveBatches(buffers) != nullptr;
+  const LabelSource label_source = is_batched ? LabelSource::kWrittenByBatches : LabelSource::kWholeGridPasses;
+  if (is_batched) {
+    if (const std::expected<void, PressureFailure> labelled =
+            ApplyLabelsInBatches(call, buffers, BatchLabelJoins::kJoined);
+        !labelled.has_value()) {
+      return std::unexpected(labelled.error());
+    }
+  }
   // The labels array serves as the order once step 8 is done; the arrays of the volumes serve the overlap list after
-  // step 10: keys, prefix sums, and the order are rewritten, the entries have arrays of their own.
+  // step 10: keys, prefix sums, and the order are rewritten, the entries have arrays of their own. In the batched
+  // layout the pocket of each cell goes to the final labels' array first, which the labels no longer need.
+  std::uint32_t* pocket_of_cell = is_batched ? arrays.final_labels.data() : outputs.pocket_of_cell->data();
   const AirPocketWork work = {
       .labels = arrays.blob_labels.data(),
-      .pocket_of_cell = outputs.pocket_of_cell->data(),
+      .pocket_of_cell = pocket_of_cell,
       .old_pocket_of_cell = inputs.committed != nullptr ? inputs.committed->pocket_of_cell->data() : nullptr,
       .pocket_fields = arrays.air_pocket_fields.data(),
       .old_pocket_fields = arrays.air_pocket_old_fields.data(),
@@ -1002,9 +1363,15 @@ FindAirPockets(const AirPocketInputs& inputs, AirPocketArrays outputs, PressureB
       .entry_volumes = arrays.group_totals.data(),
   };
   const std::expected<PassResult, PressureFailure> passes =
-      ApplyPassesOnProcessor(run_on, inputs, call, work, outputs.pocket_storage, arrays);
+      ApplyPassesOnProcessor(run_on, inputs, call, work, outputs.pocket_storage, arrays, label_source);
   if (!passes.has_value()) {
     return std::unexpected(passes.error());
+  }
+  if (is_batched) {
+    std::uint32_t* final_pocket_of_cell = outputs.pocket_of_cell->data();
+    for (std::uint32_t cell_place = 0; cell_place < call.cell_place_count; ++cell_place) {
+      final_pocket_of_cell[cell_place] = pocket_of_cell[cell_place];
+    }
   }
   return AirPockets{
       .pockets = outputs.pocket_storage.first(passes->pocket_count),

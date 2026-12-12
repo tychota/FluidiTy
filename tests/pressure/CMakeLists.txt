@@ -706,3 +706,15 @@ fluidity_add_test(
   LINKS
   fluidity_pressure_test_support
 )
+
+fluidity_add_test(
+  pockets_and_boundaries_in_batches_functional_test
+  SOURCES
+  pockets_and_boundaries_in_batches.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)

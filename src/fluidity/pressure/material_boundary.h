@@ -27,7 +27,8 @@
 //          GeometrySnapshot (pressure/geometry_snapshot.h), SurfaceDistances (pressure/liquid_surface.h),
 //          MaterialBoundary (pressure/pressure_equation_types.h), PressureBuffers (pressure/pressure_buffers.h),
 //          PressureFailure (pressure/pressure_error.h)
-// Implementation uses: the steps of pressure/material_boundary_steps.h, its GPU half
+// Implementation uses: SolveBatches (pressure/solve_batches.h) for the ranges of the batched layout, the steps of
+//          pressure/material_boundary_steps.h, its GPU half
 //          (pressure/material_boundary_gpu.h), BuildGroupsByDestination (base/stable_order.h),
 //          CheckCallIsOnOneProcessor (pressure/liquid_surface.h), ToPressureArrays
 //          (pressure/pressure_buffers_access.h)
@@ -108,6 +109,19 @@ struct MaterialBoundaryInputs {
 //   linear blend, each of second order in the cell width over R (on the box drop grid the blend alone is off by up to
 //   0.385 %, as much as the centred differences, and the two partly cancel). At the drop's low-coordinate side the low
 //   cell is water, b_low_cell is below 0, nothing is negated: -2 / r.
+// Batched layout: when `buffers` were built with BufferSizes::max_loaded_blocks above 0 (FindSolveBatches is not
+//   null), the call runs batch by batch through the batches of the buffers, on the CPU. Each batch, in order, looks at
+//   the face places of the blocks of its range only, and writes the entries of its crossed pieces to the list after
+//   those of the batches before it. The ranges hold every block once, in ascending order, so the list is the list of
+//   one pass over the grid, by bytes, for any cut; a face piece beside a border is written once, by the batch whose
+//   range holds its face place, never by the batch that has it in its border. The fields, the geometry and the list
+//   are whole in this layout (the list is in CPU memory), so no batch loads a piece and the copy report is unchanged;
+//   the records of a cell are valid for the whole grid, so a crossed piece at the edge of a range reads the curvature
+//   of both of its cells, the one in the range next door included. `blocks` must be the whole grid in this layout
+//   (kBadInput otherwise). The first failing batch holds the smallest failing face place, so the failure is the
+//   one-piece failure. The batches must be cut for the grid of the call (ApplySolveBatches, which the step does):
+//   batches never cut are kWrongStageOrder, batches cut for another grid version are kWrongGridVersion. With a GPU
+//   grid the batched call is kRunOnCallFailed until the batched GPU passes exist. One piece: nothing of this applies.
 // Units: m for distances, N/m for surface_tension, 1/m for the curvature, no unit for low_share.
 // Order: the list is sorted by face_piece_index, ascending. The failure reported is the first of that order.
 // Processors: on the CPU one loop over the face places stops at the first failure. On the GPU one thread decides each
@@ -127,19 +141,23 @@ struct MaterialBoundaryInputs {
 // Fails: kBadInput          a null grid, field array or geometry array; a surface tension that is not finite or is
 //                           negative; a low_material whose material_index is not below high_material's, or either of
 //                           them kAllLiquidMaterials; a surface tension above 0 with a field made without curvature
-//                           points; a range outside the grid or empty on a grid with blocks; a field or the
+//                           points; a range outside the grid or empty on a grid with blocks, or one that is not the
+//                           whole grid with batched buffers; a field or the
 //                           buffers' boundary list or crossed piece lists too small for the grid's places; a
 //                           crossed piece whose low cell or high cell lies in a block outside the range (with a
 //                           surface tension above 0)
-//        kWrongStageOrder   the geometry's step_try is 0, or the mark kept beside its arrays is another try's
+//        kWrongStageOrder   the geometry's step_try is 0, or the mark kept beside its arrays is another try's; or the
+//                           batches of batched buffers were never cut (ApplySolveBatches)
 //        kWrongGridVersion  the geometry or a field is bound to another grid version or block count, or the grid has
-//                           more blocks than the buffers were built for
+//                           more blocks than the buffers were built for; or the batches of batched buffers were cut for
+//                           another grid version
 //        kNotFinite         a centre distance of a candidate piece or a curvature point is not finite;
 //                           face_piece_index is the piece
 //        kSurfaceDirectionUnclear  the gradient of the boundary distance at the low cell or at the high cell is shorter
 //                           than kMinSurfaceGradient; face_piece_index is the piece
 //        kRunOnCallFailed   the grid, the buffers and the arrays are not on one processor, that processor cannot run,
-//                           or a GPU call failed
+//                           or a GPU call failed; or the buffers are in the batched layout and the run is on the GPU
+//                           (not yet supported)
 //        kInternalFault     a face piece of a block the grid does not have, a kLiquidToLiquid piece whose cell the
 //                           tables do not give, or a crossed piece whose low cell or high cell has no record of
 //                           curvature points in a field although the range holds the cell; a field made with the

@@ -15,6 +15,7 @@
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/solve_batches.h"
 
 #if defined(FLUIDITY_HAS_GPU)
 #include <utility>
@@ -158,15 +159,44 @@ CheckProcessors(const MaterialBoundaryInputs& inputs, const PressureBuffers& buf
   return CheckCallIsOnOneProcessor(run_on, buffers.run_on(), run_on);
 }
 
-// For this file only: the one pass on the CPU. Looks at every face place of the range's blocks in ascending order,
-// writes the entry of each crossed piece to `entries` in that order, stops at the first failure, and returns the entry
-// count. `entries` holds a place for every face place of the grid, so the list cannot overflow.
+// For this file only: step 7, in the batched layout only. The buffers' batches were cut for the grid of the call, the
+// range of the call is the whole grid (the batches cut the whole grid and write the list once, in batch order), and the
+// run is on the CPU: the batched passes run on the CPU only, so a run on the GPU with batched buffers fails here until
+// the batched GPU passes exist.
+std::expected<void, PressureFailure>
+CheckBatchesAreCutForTheGrid(const MaterialBoundaryInputs& inputs, const PressureBuffers& buffers) {
+  const SolveBatches* batches = FindSolveBatches(buffers);
+  if (batches == nullptr) {
+    return {};
+  }
+  if (buffers.run_on() != RunOn::kCpu) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
+  const bool is_cut = batches->bound_grid_version().value != 0;
+  if (!is_cut) {
+    return BuildFailure(PressureError::kWrongStageOrder);
+  }
+  const std::uint32_t block_count = inputs.grid->counts().cell_blocks;
+  if (batches->bound_grid_version().value != inputs.grid->version().value) {
+    return BuildFailure(PressureError::kWrongGridVersion, static_cast<double>(block_count));
+  }
+  const bool is_whole_grid = inputs.blocks.first_block == 0 && inputs.blocks.block_count == block_count;
+  if (!is_whole_grid) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(inputs.blocks.block_count));
+  }
+  return {};
+}
+
+// For this file only: the one pass on the CPU. Looks at every face place of the blocks of `face_blocks` in ascending
+// order, writes the entry of each crossed piece to `entries` in that order, stops at the first failure, and returns the
+// entry count. `entries` holds a place for every face place of the grid, so the list cannot overflow. The cells of a
+// piece and their records are read through `call`, whose range decides where the records of a cell are valid.
 std::expected<std::size_t, PressureFailure>
-ApplyCrossedPiecePass(const MaterialBoundaryCall& call, MaterialBoundary* entries) {
+ApplyCrossedPiecePass(const MaterialBoundaryCall& call, grid::CellBlockRange face_blocks, MaterialBoundary* entries) {
   const std::uint32_t first_face_place =
-      call.blocks.first_block * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+      face_blocks.first_block * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
   const std::uint32_t end_face_place =
-      first_face_place + (call.blocks.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock));
+      first_face_place + (face_blocks.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock));
   std::size_t entry_count = 0;
   for (std::uint32_t face_place = first_face_place; face_place < end_face_place; ++face_place) {
     const CrossedPieceResult result = ComputeCrossedPieceAt(call, face_place);
@@ -311,18 +341,48 @@ ApplyCrossedPiecePassOnGpu(const MaterialBoundaryCall& call, PressureArrays& arr
 }
 #endif
 
+// For this file only: the one pass in the batched layout, on the CPU. Runs the batches in order and, for each, looks at
+// the face places of the blocks of its range only, in ascending order, and writes the entries of its crossed pieces
+// after those of the batches before it. The ranges hold every block of the grid once, in ascending order, so the list
+// is that of one pass over the whole grid and a piece is written once, by the batch whose range holds its face place (a
+// piece beside a border is not written by the batch that has it in its border). The inputs are whole on the processor,
+// so no batch loads anything: a load would copy no array this pass reads. The first failing batch holds the smallest
+// failing face place, the one-piece failure, so the pass stops there. Returns the entry count.
+// `call.blocks` is the whole grid, so the records of both cells of a piece are valid for a piece at a range's edge.
+std::expected<std::size_t, PressureFailure> ApplyCrossedPiecePassInBatches(
+    const MaterialBoundaryCall& call,
+    const SolveBatches& batches,
+    MaterialBoundary* entries
+) {
+  std::size_t entry_count = 0;
+  for (std::uint32_t batch = 0; batch < batches.batch_count(); ++batch) {
+    const std::expected<std::size_t, PressureFailure> batch_entry_count =
+        ApplyCrossedPiecePass(call, batches.range(batch), entries + entry_count);
+    if (!batch_entry_count.has_value()) {
+      return batch_entry_count;
+    }
+    entry_count += *batch_entry_count;
+  }
+  return entry_count;
+}
+
 // For this file only: the one pass on the processor of the call.
 std::expected<std::size_t, PressureFailure> ApplyCrossedPiecePassOnProcessor(
     [[maybe_unused]] RunOn run_on,
     const MaterialBoundaryCall& call,
-    PressureArrays& arrays
+    PressureBuffers& buffers
 ) {
+  PressureArrays& arrays = ToPressureArrays(buffers);
 #if defined(FLUIDITY_HAS_GPU)
   if (run_on != RunOn::kCpu) {
     return ApplyCrossedPiecePassOnGpu(call, arrays);
   }
 #endif
-  return ApplyCrossedPiecePass(call, arrays.material_boundaries.data());
+  const SolveBatches* batches = FindSolveBatches(buffers);
+  if (batches != nullptr) {
+    return ApplyCrossedPiecePassInBatches(call, *batches, arrays.material_boundaries.data());
+  }
+  return ApplyCrossedPiecePass(call, call.blocks, arrays.material_boundaries.data());
 }
 
 }  // namespace
@@ -330,8 +390,9 @@ std::expected<std::size_t, PressureFailure> ApplyCrossedPiecePassOnProcessor(
 std::expected<std::span<const MaterialBoundary>, PressureFailure>
 FindMaterialBoundaries(const MaterialBoundaryInputs& inputs, PressureBuffers& buffers) {
   // Steps: 1 check the arrays are given  2 check the fields are of two materials  3 check the range  4 check the
-  //   geometry's mark  5 check the arrays hold the grid  6 check the processors  then pass kPassCrossedPieces: each
-  //   face place of the range's blocks in ascending order (step 1b of the design)
+  //   geometry's mark  5 check the arrays hold the grid  6 check the processors  7 check the batches (batched layout
+  //   only)  then pass kPassCrossedPieces: each face place of the range's blocks in ascending order (step 1b of the
+  //   design), batch by batch in the batched layout
   if (const std::expected<void, PressureFailure> checked = CheckArraysAreGiven(inputs); !checked.has_value()) {
     return std::unexpected(checked.error());
   }
@@ -349,6 +410,10 @@ FindMaterialBoundaries(const MaterialBoundaryInputs& inputs, PressureBuffers& bu
     return std::unexpected(checked.error());
   }
   if (const std::expected<void, PressureFailure> checked = CheckProcessors(inputs, buffers); !checked.has_value()) {
+    return std::unexpected(checked.error());
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckBatchesAreCutForTheGrid(inputs, buffers);
+      !checked.has_value()) {
     return std::unexpected(checked.error());
   }
 
@@ -373,7 +438,7 @@ FindMaterialBoundaries(const MaterialBoundaryInputs& inputs, PressureBuffers& bu
       .surface_tension = inputs.surface_tension,
   };
   const std::expected<std::size_t, PressureFailure> entry_count =
-      ApplyCrossedPiecePassOnProcessor(run_on, call, arrays);
+      ApplyCrossedPiecePassOnProcessor(run_on, call, buffers);
   if (!entry_count.has_value()) {
     return std::unexpected(entry_count.error());
   }

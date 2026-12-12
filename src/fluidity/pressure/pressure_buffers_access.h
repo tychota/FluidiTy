@@ -53,6 +53,7 @@
 #include "fluidity/pressure/pressure_ladder_steps.h"
 #include "fluidity/pressure/pressure_solve_steps.h"
 #include "fluidity/pressure/smoothed_distance_math.h"
+#include "fluidity/pressure/solve_batches.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/viscosity_geometry.h"
@@ -224,6 +225,13 @@ struct PressureArrays {
   // Entry group 7: the working buffers of base, for max_cells / 64 values and max_face_pieces items.
   std::optional<SumBuffers> sum_buffers;
   std::optional<OrderBuffers> order_buffers;
+
+  // Entry group 8: only in the batched layout (BufferSizes::max_loaded_blocks above 0), else empty. Both are in CPU
+  // memory, as the whole label array is. The labels of the cells that the batches give join in these two arrays:
+  // final_labels is the union-find of JoinLabelsAcrossBatches over the whole grid's cell places, one label per cell
+  // place, and label_joins holds the joins of one loaded batch's border cells, at most one for each loaded cell place.
+  Buffer<std::uint32_t> final_labels;
+  Buffer<LabelJoin> label_joins;
 
   // The free solids' arrays as the last finished build of the equations filled them (GPU only: empty on the CPU), and
   // the limit of pushes the buffers were built for (BufferSizes::max_free_solid_pushes, on either processor).

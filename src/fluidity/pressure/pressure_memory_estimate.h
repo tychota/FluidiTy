@@ -72,6 +72,13 @@ namespace fluidity::pressure {
 //     and max_face_pieces = 240 blocks (a block has 64 cell places and 240 face places): max_loaded_blocks * 64 + 1
 //     offsets (one-piece: max_cells + 1) and 2 * max_loaded_blocks * 240 pairs (one-piece: 2 * max_face_pieces), 8
 //     bytes each.
+//   Two more entries follow the one-piece entries, before the twins, both MemoryWhere::kCpu and KeptFor::kOneStepTry
+//     (they are the labels of the batched passes, FindAirPockets first): "pressure: final labels", one 32-bit label for
+//     each cell place at the limits (CountedPer::kCellPlace), the union-find of JoinLabelsAcrossBatches over the whole
+//     grid; and "pressure: label joins", kGivenCount of max_loaded_blocks * 64 joins of 8 bytes (LabelJoin: two 32-bit
+//     labels), the joins that the border cells of one loaded batch make, at most one for each loaded cell place. They
+//     have no twin: the whole grid's labels and the joins are CPU memory, and nothing allocates in a call that uses
+//     them.
 //   The batched ladder must not use the streamed arrays as whole-grid scratch: the one-piece ladder borrows the label
 //     working buffer and the connection lists (and the other streamed arrays its scratch contract names) for the
 //     whole grid, and in this layout their limit copies are CPU memory while their twins hold only the loaded piece.
