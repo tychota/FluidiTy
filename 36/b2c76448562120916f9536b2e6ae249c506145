@@ -1,0 +1,25 @@
+src/fluidity/pressure/CMakeLists.txt
+  s_692660330c23af::t_2c54791d593549 479,502-507
+src/fluidity/pressure/testing/label_join_reference.cc
+  s_692660330c23af::t_e7ff817531d0f4 1-251
+src/fluidity/pressure/testing/label_join_reference.h
+  s_692660330c23af::t_25e64a35a5dbe4 1-140
+src/fluidity/pressure/testing/label_join_reference.test.cc
+  s_692660330c23af::t_1c0f21a4a55308 1-235
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "36b2c76448562120916f9536b2e6ae249c506145",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
