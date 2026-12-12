@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -36,6 +37,11 @@ constexpr double kSmallCellWidth = 0.05;  // m, the cells of the split block; th
 constexpr double kStepDuration = 0.01;  // s.
 constexpr double kFirstTryHeight = 1.3;  // m, the cells whose centre is below it hold particles of the first try.
 constexpr double kSecondTryHeight = 1.5;  // m, the same for the second try: other particles, a higher liquid.
+// The particles of the second try also move off the lattice, by this many cell widths at most (0.1 of 0.25, the most
+// allowed), so that the words of every range differ between the tries, the lowest blocks included: with the same
+// lattice the cells deep in the liquid would give one set of words for both tries.
+constexpr double kSecondTryJitterInCellWidths = 0.1;
+constexpr std::uint64_t kSecondTryJitterSeed = 7;
 constexpr std::uint64_t kFirstTry = 1;
 constexpr std::uint64_t kSecondTry = 2;
 constexpr std::uint32_t kRangeCount = 2;
@@ -140,7 +146,12 @@ std::unique_ptr<Fixture> BuildFixture() {
   };
   const std::vector<particles::MaterialParticlesSettings> materials = BuildLiquids();
   auto first = BuildCellEighthParticles(RunOn::kCpu, staggered_grid, kFirstTryHeight, materials);
-  auto second = BuildCellEighthParticles(RunOn::kCpu, staggered_grid, kSecondTryHeight, materials);
+  const EighthJitter second_jitter = {
+      .amplitude_in_cell_widths = kSecondTryJitterInCellWidths,
+      .seed = kSecondTryJitterSeed,
+  };
+  auto second =
+      BuildCellEighthParticles(RunOn::kCpu, staggered_grid, kSecondTryHeight, materials, nullptr, {}, second_jitter);
   auto plain = BuildSolidFromFunction(staggered_grid, ComputeDistanceToNoSolid, nullptr, nullptr);
   if (!first.has_value() || !second.has_value() || !plain.has_value()) {
     return nullptr;
@@ -185,9 +196,16 @@ const CellEighthParticles& FindParticlesOfTry(const Fixture& fixture, std::uint6
   return step_try == kFirstTry ? *fixture.first_particles : *fixture.second_particles;
 }
 
+// What one range call gave: its error (PressureError::kNone when both calls succeeded) and, on success, the maxima of
+// its snapshot.
+struct RangeResult {
+  PressureError error = PressureError::kNone;
+  SnapshotMaxima maxima;
+};
+
 // Runs ComputeDistanceToSurface and FindLiquidSurface of a try over `range`, with `solid`, into `buffers`. Gives the
 // error of the first call that failed, PressureError::kNone when both succeeded.
-PressureError ComputeRangeError(
+RangeResult ComputeRange(
     const Fixture& fixture,
     PressureBuffers& buffers,
     std::uint64_t step_try,
@@ -205,7 +223,7 @@ PressureError ComputeRangeError(
   };
   const std::expected<SurfaceDistances, PressureFailure> distances = ComputeDistanceToSurface(distance_inputs, buffers);
   if (!distances.has_value()) {
-    return distances.error().error;
+    return {.error = distances.error().error, .maxima = {}};
   }
   const LiquidSurfaceInputs surface_inputs = {
       .grid = &staggered_grid,
@@ -217,7 +235,16 @@ PressureError ComputeRangeError(
       .step_try = step_try,
   };
   const std::expected<GeometrySnapshot, PressureFailure> snapshot = FindLiquidSurface(surface_inputs, buffers);
-  return snapshot.has_value() ? PressureError::kNone : snapshot.error().error;
+  if (!snapshot.has_value()) {
+    return {.error = snapshot.error().error, .maxima = {}};
+  }
+  return {
+      .error = PressureError::kNone,
+      .maxima = {
+          .lengthened_distance_count = snapshot->lengthened_distance_count,
+          .surface_tension_step_limit = snapshot->surface_tension_step_limit,
+      },
+  };
 }
 
 // The two tries run over the whole grid, one after the other, in buffers of their own.
@@ -229,22 +256,34 @@ std::vector<WholeGridTry> BuildWholeGridTries(const Fixture& fixture) {
     if (held == nullptr) {
       return {};
     }
-    const PressureError error = ComputeRangeError(
-        fixture,
-        *held->buffers,
-        step_try,
-        *fixture.plain_solid,
-        fixture.test_grid->grid.all_blocks()
-    );
-    EXPECT_EQ(error, PressureError::kNone);
+    const RangeResult result =
+        ComputeRange(fixture, *held->buffers, step_try, *fixture.plain_solid, fixture.test_grid->grid.all_blocks());
+    EXPECT_EQ(result.error, PressureError::kNone);
     const auto words = ReadPassOneWords(*held->buffers, fixture.block_count);
     EXPECT_TRUE(words.has_value());
     if (!words.has_value()) {
       return {};
     }
-    whole_grid_tries.push_back({.step_try = step_try, .words = *words});
+    whole_grid_tries.push_back({.step_try = step_try, .words = *words, .maxima = result.maxima});
   }
   return whole_grid_tries;
+}
+
+// The words of the blocks of `range` in the words of ReadPassOneWords of a grid of `block_count` blocks with no array
+// past the four first: the corner distances, the centre distances, the cell geometries, the face piece geometries.
+std::vector<std::uint64_t>
+BuildWordsOfRange(std::span<const std::uint64_t> words, std::uint32_t block_count, grid::CellBlockRange range) {
+  constexpr std::array<std::size_t, 4> kSectionWordsPerBlock = {125, 64, 512, 1440};
+  std::vector<std::uint64_t> slice;
+  std::size_t section_start = 0;
+  for (const std::size_t per_block : kSectionWordsPerBlock) {
+    const std::size_t first = section_start + std::size_t{range.first_block} * per_block;
+    for (std::size_t index = first; index < first + std::size_t{range.block_count} * per_block; ++index) {
+      slice.push_back(words[index]);
+    }
+    section_start += std::size_t{block_count} * per_block;
+  }
+  return slice;
 }
 
 // One pass of a scene: a try, and the range whose call fails, if any.
@@ -262,7 +301,8 @@ PassObservation BuildObservation(
     std::uint32_t range_count,
     std::optional<std::uint32_t> failed_range_index,
     std::uint64_t whole_mark,
-    std::vector<std::uint64_t> whole_words
+    std::vector<std::uint64_t> whole_words,
+    SnapshotMaxima whole_maxima = {}
 ) {
   return {
       .step_try = step_try,
@@ -270,25 +310,71 @@ PassObservation BuildObservation(
       .failed_range_index = failed_range_index,
       .whole_mark = whole_mark,
       .whole_words = std::move(whole_words),
+      .whole_maxima = whole_maxima,
   };
 }
 
-// Runs the calls of one pass over the two ranges into `buffers` and keeps `mark` as `rule` says. A failing range is run
-// with its splitting solid and must fail with kCellSplitBySolid; every other call must succeed. The pass stops at the
-// first failed call. Gives the range whose call failed, if any.
+// The maxima the whole buffers carry: those of each range written so far, the counts added and the limit the least.
+// A range not written yet adds nothing.
+struct WholeMaxima {
+  std::array<std::optional<SnapshotMaxima>, kRangeCount> of_range;
+
+  [[nodiscard]] SnapshotMaxima Combine() const {
+    SnapshotMaxima total;
+    for (const std::optional<SnapshotMaxima>& maxima : of_range) {
+      if (maxima.has_value()) {
+        total.lengthened_distance_count += maxima->lengthened_distance_count;
+        total.surface_tension_step_limit =
+            std::min(total.surface_tension_step_limit, maxima->surface_tension_step_limit);
+      }
+    }
+    return total;
+  }
+};
+
+// Runs one range of a pass as production does: into piece buffers, with the blocks reaching the whole buffers only when
+// the range succeeds, so a range that fails leaves the whole buffers as they were. A succeeding range writes the whole
+// buffers directly: the same call gives the bytes a copy of the piece would. A failing range is run with its splitting
+// solid into scratch buffers and must fail with kCellSplitBySolid; every other call must succeed.
+RangeResult ComputeRangeOfPass(
+    const Fixture& fixture,
+    PressureBuffers& whole_buffers,
+    const PassPlan& plan,
+    std::uint32_t range_index
+) {
+  const bool is_failing = plan.failing_range == range_index;
+  std::unique_ptr<PressureBuffersHeld> scratch;
+  if (is_failing) {
+    scratch = BuildBuffers(fixture);
+    EXPECT_NE(scratch, nullptr);
+    if (scratch == nullptr) {
+      return {.error = PressureError::kInternalFault, .maxima = {}};
+    }
+  }
+  const SolidArrays& solid = is_failing ? *fixture.splitting_solid[range_index] : *fixture.plain_solid;
+  PressureBuffers& target = is_failing ? *scratch->buffers : whole_buffers;
+  const RangeResult result = ComputeRange(fixture, target, plan.step_try, solid, fixture.ranges[range_index]);
+  EXPECT_EQ(result.error, is_failing ? PressureError::kCellSplitBySolid : PressureError::kNone)
+      << "range " << range_index;
+  return result;
+}
+
+// Runs the calls of one pass over the two ranges and keeps `mark` as `rule` says. The pass stops at the first failed
+// call. Gives the range whose call failed, if any.
 std::optional<std::uint32_t> WritePassCalls(
     const Fixture& fixture,
-    PressureBuffers& buffers,
+    PressureBuffers& whole_buffers,
+    WholeMaxima& whole_maxima,
     MarkRule rule,
     const PassPlan& plan,
     std::uint64_t& mark
 ) {
   for (std::uint32_t range_index = 0; range_index < kRangeCount; ++range_index) {
-    const bool is_failing = plan.failing_range == range_index;
-    const SolidArrays& solid = is_failing ? *fixture.splitting_solid[range_index] : *fixture.plain_solid;
-    const PressureError error = ComputeRangeError(fixture, buffers, plan.step_try, solid, fixture.ranges[range_index]);
-    EXPECT_EQ(error, is_failing ? PressureError::kCellSplitBySolid : PressureError::kNone) << "range " << range_index;
-    const bool is_success = error == PressureError::kNone;
+    const RangeResult result = ComputeRangeOfPass(fixture, whole_buffers, plan, range_index);
+    const bool is_success = result.error == PressureError::kNone;
+    if (is_success) {
+      whole_maxima.of_range[range_index] = result.maxima;
+    }
     const RangeCall call = {
         .step_try = plan.step_try,
         .range_index = range_index,
@@ -312,14 +398,16 @@ BuildPassObservations(const Fixture& fixture, MarkRule rule, std::span<const Pas
     return passes;
   }
   std::uint64_t mark = 0;
+  WholeMaxima whole_maxima;
   for (const PassPlan& plan : plans) {
-    const std::optional<std::uint32_t> failed_range = WritePassCalls(fixture, *held->buffers, rule, plan, mark);
+    const std::optional<std::uint32_t> failed_range =
+        WritePassCalls(fixture, *held->buffers, whole_maxima, rule, plan, mark);
     const auto words = ReadPassOneWords(*held->buffers, fixture.block_count);
     EXPECT_TRUE(words.has_value());
     if (!words.has_value()) {
       return {};
     }
-    passes.push_back(BuildObservation(plan.step_try, kRangeCount, failed_range, mark, *words));
+    passes.push_back(BuildObservation(plan.step_try, kRangeCount, failed_range, mark, *words, whole_maxima.Combine()));
   }
   return passes;
 }
@@ -339,6 +427,19 @@ bool ComputeHasText(const std::string& text, const std::string& part) {
 
 // ---- The fixture itself. ----
 
+// Expects the words of each range to differ between the two tries, so a range of one try beside a range of the other is
+// no try. The four first arrays come first in the words; the arrays that have places follow them and are not sliced.
+void CheckRangesDiffer(const Fixture& fixture, std::span<const WholeGridTry> tries) {
+  ASSERT_GE(tries[0].words.size(), std::size_t{fixture.block_count} * (125 + 64 + 64 * 8 + 240 * 6));
+  for (std::size_t range_index = 0; range_index < kRangeCount; ++range_index) {
+    const std::vector<std::uint64_t> first_words =
+        BuildWordsOfRange(tries[0].words, fixture.block_count, fixture.ranges[range_index]);
+    const std::vector<std::uint64_t> second_words =
+        BuildWordsOfRange(tries[1].words, fixture.block_count, fixture.ranges[range_index]);
+    EXPECT_NE(first_words, second_words) << "range " << range_index;
+  }
+}
+
 TEST(SnapshotMarkFixture, FourLayersOfBlocksInTwoRanges_TwoTriesHoldOtherWords) {
   const std::unique_ptr<Fixture> fixture = BuildFixture();
   ASSERT_NE(fixture, nullptr);
@@ -348,8 +449,15 @@ TEST(SnapshotMarkFixture, FourLayersOfBlocksInTwoRanges_TwoTriesHoldOtherWords) 
   const std::vector<WholeGridTry> tries = BuildWholeGridTries(*fixture);
   ASSERT_EQ(tries.size(), 2U);
   EXPECT_NE(tries[0].words, tries[1].words);
-  EXPECT_EQ(FindTriesHeldByWholeBuffers(tries, tries[0].words), (std::vector<std::uint64_t>{kFirstTry}));
-  EXPECT_EQ(FindTriesHeldByWholeBuffers(tries, tries[1].words), (std::vector<std::uint64_t>{kSecondTry}));
+  CheckRangesDiffer(*fixture, tries);
+  EXPECT_EQ(
+      FindTriesHeldByWholeBuffers(tries, tries[0].words, tries[0].maxima),
+      (std::vector<std::uint64_t>{kFirstTry})
+  );
+  EXPECT_EQ(
+      FindTriesHeldByWholeBuffers(tries, tries[1].words, tries[1].maxima),
+      (std::vector<std::uint64_t>{kSecondTry})
+  );
 }
 
 // ---- The rule of copying: the mark follows the effect in every case. ----
@@ -535,58 +643,174 @@ TEST(ComputeMarksOfRule, PassWithFailure_StopsAtTheFailedCall) {
 
 TEST(FindTriesHeldByWholeBuffers, EqualWordsOfTwoTries_HoldsBoth) {
   const std::array<WholeGridTry, 3> tries = {
-      WholeGridTry{.step_try = 1, .words = {1, 2, 3}},
-      WholeGridTry{.step_try = 2, .words = {1, 2, 4}},
-      WholeGridTry{.step_try = 3, .words = {1, 2, 3}},
+      WholeGridTry{.step_try = 1, .words = {1, 2, 3}, .maxima = {}},
+      WholeGridTry{.step_try = 2, .words = {1, 2, 4}, .maxima = {}},
+      WholeGridTry{.step_try = 3, .words = {1, 2, 3}, .maxima = {}},
   };
   EXPECT_EQ(
-      FindTriesHeldByWholeBuffers(tries, std::array<std::uint64_t, 3>{1, 2, 3}),
+      FindTriesHeldByWholeBuffers(tries, std::array<std::uint64_t, 3>{1, 2, 3}, SnapshotMaxima{}),
       (std::vector<std::uint64_t>{1, 3})
   );
-  EXPECT_EQ(FindTriesHeldByWholeBuffers(tries, std::array<std::uint64_t, 3>{1, 2, 4}), (std::vector<std::uint64_t>{2}));
+  EXPECT_EQ(
+      FindTriesHeldByWholeBuffers(tries, std::array<std::uint64_t, 3>{1, 2, 4}, SnapshotMaxima{}),
+      (std::vector<std::uint64_t>{2})
+  );
 }
 
 TEST(FindTriesHeldByWholeBuffers, MixtureOfTwoTries_HoldsNone) {
   const std::array<WholeGridTry, 2> tries = {
-      WholeGridTry{.step_try = 1, .words = {1, 2, 3}},
-      WholeGridTry{.step_try = 2, .words = {1, 2, 4}},
+      WholeGridTry{.step_try = 1, .words = {1, 2, 3}, .maxima = {}},
+      WholeGridTry{.step_try = 2, .words = {1, 2, 4}, .maxima = {}},
   };
-  EXPECT_TRUE(FindTriesHeldByWholeBuffers(tries, std::array<std::uint64_t, 3>{1, 2, 5}).empty());
+  EXPECT_TRUE(FindTriesHeldByWholeBuffers(tries, std::array<std::uint64_t, 3>{1, 2, 5}, SnapshotMaxima{}).empty());
 }
 
 std::optional<std::string> FindDifferenceOfOnePass(std::span<const WholeGridTry> tries, const PassObservation& pass) {
   return FindFirstMarkDifference(tries, std::array<PassObservation, 1>{pass});
 }
 
-TEST(FindFirstMarkDifference, TwoTriesWithEqualWords_EitherMarkIsRight) {
+TEST(FindFirstMarkDifference, TwoTriesWithEqualWords_OnlyTheTryOfThePassIsRight) {
   const std::array<WholeGridTry, 2> tries = {
-      WholeGridTry{.step_try = 1, .words = {5, 6}},
-      WholeGridTry{.step_try = 2, .words = {5, 6}},
+      WholeGridTry{.step_try = 1, .words = {5, 6}, .maxima = {}},
+      WholeGridTry{.step_try = 2, .words = {5, 6}, .maxima = {}},
   };
 
-  EXPECT_FALSE(FindDifferenceOfOnePass(tries, BuildObservation(2, 1, std::nullopt, 1, {5, 6})).has_value());
   EXPECT_FALSE(FindDifferenceOfOnePass(tries, BuildObservation(2, 1, std::nullopt, 2, {5, 6})).has_value());
-}
-
-TEST(FindFirstMarkDifference, TwoTriesWithEqualWords_ZeroOrAnotherMarkIsWrong) {
-  const std::array<WholeGridTry, 2> tries = {
-      WholeGridTry{.step_try = 1, .words = {5, 6}},
-      WholeGridTry{.step_try = 2, .words = {5, 6}},
-  };
-
+  // Both tries are held, but the pass ran try 2: the mark of the other try, 0 and a third mark are wrong.
+  const std::optional<std::string> other =
+      FindDifferenceOfOnePass(tries, BuildObservation(2, 1, std::nullopt, 1, {5, 6}));
   const std::optional<std::string> zero =
       FindDifferenceOfOnePass(tries, BuildObservation(2, 1, std::nullopt, 0, {5, 6}));
   const std::optional<std::string> third =
       FindDifferenceOfOnePass(tries, BuildObservation(2, 1, std::nullopt, 3, {5, 6}));
 
+  ASSERT_TRUE(other.has_value());
+  EXPECT_TRUE(ComputeHasText(*other, "the whole buffers hold try 1 2")) << *other;
   ASSERT_TRUE(zero.has_value());
   EXPECT_TRUE(ComputeHasText(*zero, "the whole buffers hold try 1 2")) << *zero;
   EXPECT_TRUE(ComputeHasText(*zero, "mark never set")) << *zero;
   EXPECT_TRUE(third.has_value());
 }
 
+// ---- The three parts of the definition, on their own. ----
+
+TEST(FindFirstMarkDifference, MarkNotZeroOfATryNotHeld_IsWrong) {
+  const std::array<WholeGridTry, 2> tries = {
+      WholeGridTry{.step_try = 1, .words = {5, 6}, .maxima = {}},
+      WholeGridTry{.step_try = 2, .words = {5, 7}, .maxima = {}},
+  };
+
+  // A failed range with words of try 1 and the mark of try 2: part (a) before part (c).
+  const std::optional<std::string> difference = FindDifferenceOfOnePass(tries, BuildObservation(3, 2, 1, 2, {5, 6}));
+
+  ASSERT_TRUE(difference.has_value());
+  EXPECT_TRUE(ComputeHasText(*difference, "a mark that is not 0 must be a try the whole buffers hold")) << *difference;
+}
+
+TEST(FindFirstMarkDifference, FailedRangeLeavesAMarkOfAHeldTry_IsWrong) {
+  const std::array<WholeGridTry, 2> tries = {
+      WholeGridTry{.step_try = 1, .words = {5, 6}, .maxima = {}},
+      WholeGridTry{.step_try = 2, .words = {5, 7}, .maxima = {}},
+  };
+
+  const std::array<PassObservation, 2> passes = {
+      BuildObservation(1, 2, std::nullopt, 1, {5, 6}),
+      BuildObservation(2, 2, 0, 1, {5, 6}),
+  };
+
+  const std::optional<std::string> difference = FindFirstMarkDifference(tries, passes);
+
+  ASSERT_TRUE(difference.has_value());
+  EXPECT_TRUE(ComputeHasText(*difference, "after a failed range the mark must be 0")) << *difference;
+  EXPECT_TRUE(ComputeHasText(*difference, "mark kept on failure")) << *difference;
+}
+
+TEST(FindFirstMarkDifference, FailedRangeWithMarkZero_IsRightWhateverTheWords) {
+  const std::array<WholeGridTry, 2> tries = {
+      WholeGridTry{.step_try = 1, .words = {5, 6}, .maxima = {}},
+      WholeGridTry{.step_try = 2, .words = {5, 7}, .maxima = {}},
+  };
+
+  // The words of try 1 (the pass failed before it wrote anything), of a mixture, and none (never written).
+  EXPECT_FALSE(FindDifferenceOfOnePass(tries, BuildObservation(2, 2, 0, 0, {5, 6})).has_value());
+  EXPECT_FALSE(FindDifferenceOfOnePass(tries, BuildObservation(2, 2, 1, 0, {9, 9})).has_value());
+  EXPECT_FALSE(FindDifferenceOfOnePass(tries, BuildObservation(2, 2, 0, 0, {})).has_value());
+}
+
+TEST(FindFirstMarkDifference, PassSucceededButWholeBuffersNeverWritten_IsWrong) {
+  const std::array<WholeGridTry, 1> tries = {WholeGridTry{.step_try = 1, .words = {5, 6}, .maxima = {}}};
+
+  // A writer that copies nothing and never marks: no words, mark 0.
+  const std::optional<std::string> never_marks =
+      FindDifferenceOfOnePass(tries, BuildObservation(1, 2, std::nullopt, 0, {}));
+  // A writer that copies nothing and marks the try: the mark names a try no buffer holds.
+  const std::optional<std::string> marks = FindDifferenceOfOnePass(tries, BuildObservation(1, 2, std::nullopt, 1, {}));
+
+  ASSERT_TRUE(never_marks.has_value());
+  EXPECT_TRUE(ComputeHasText(*never_marks, "the whole buffers hold no try (no call has written them)")) << *never_marks;
+  EXPECT_TRUE(ComputeHasText(*never_marks, "after a pass that succeeded the whole buffers must hold its try"))
+      << *never_marks;
+  ASSERT_TRUE(marks.has_value());
+  EXPECT_TRUE(ComputeHasText(*marks, "a mark that is not 0 must be a try the whole buffers hold")) << *marks;
+}
+
+TEST(FindFirstMarkDifference, PassSucceededWithOldTry_IsWrong) {
+  const std::array<WholeGridTry, 2> tries = {
+      WholeGridTry{.step_try = 1, .words = {5, 6}, .maxima = {}},
+      WholeGridTry{.step_try = 2, .words = {5, 7}, .maxima = {}},
+  };
+  const std::array<PassObservation, 2> passes = {
+      BuildObservation(1, 2, std::nullopt, 1, {5, 6}),
+      // A writer that copies nothing and keeps the old words and the old mark after a pass of try 2 that succeeded.
+      BuildObservation(2, 2, std::nullopt, 1, {5, 6}),
+  };
+
+  const std::optional<std::string> difference = FindFirstMarkDifference(tries, passes);
+
+  ASSERT_TRUE(difference.has_value());
+  EXPECT_TRUE(ComputeHasText(*difference, "pass 1 (try 2, 2 ranges, no range failed)")) << *difference;
+  EXPECT_TRUE(ComputeHasText(*difference, "after a pass that succeeded")) << *difference;
+}
+
+TEST(FindFirstMarkDifference, MaximaOfAnotherTry_HoldNoTry) {
+  const std::array<WholeGridTry, 1> tries = {
+      WholeGridTry{
+          .step_try = 1,
+          .words = {5, 6},
+          .maxima = {.lengthened_distance_count = 3, .surface_tension_step_limit = 0.5},
+      },
+  };
+
+  const SnapshotMaxima same = {.lengthened_distance_count = 3, .surface_tension_step_limit = 0.5};
+  const SnapshotMaxima other_count = {.lengthened_distance_count = 2, .surface_tension_step_limit = 0.5};
+  const SnapshotMaxima other_limit = {.lengthened_distance_count = 3, .surface_tension_step_limit = 0.25};
+
+  EXPECT_FALSE(FindDifferenceOfOnePass(tries, BuildObservation(1, 1, std::nullopt, 1, {5, 6}, same)).has_value());
+  EXPECT_TRUE(FindDifferenceOfOnePass(tries, BuildObservation(1, 1, std::nullopt, 1, {5, 6}, other_count)).has_value());
+  EXPECT_TRUE(FindDifferenceOfOnePass(tries, BuildObservation(1, 1, std::nullopt, 1, {5, 6}, other_limit)).has_value());
+  EXPECT_TRUE(FindTriesHeldByWholeBuffers(tries, std::array<std::uint64_t, 2>{5, 6}, other_limit).empty());
+}
+
+TEST(ReadPassOneWords, BuffersNoCallHasWritten_HoldNoTry) {
+  const std::unique_ptr<Fixture> fixture = BuildFixture();
+  ASSERT_NE(fixture, nullptr);
+  const std::vector<WholeGridTry> tries = BuildWholeGridTries(*fixture);
+  ASSERT_EQ(tries.size(), 2U);
+  const std::unique_ptr<PressureBuffersHeld> held = BuildBuffers(*fixture);
+  ASSERT_NE(held, nullptr);
+
+  const auto words = ReadPassOneWords(*held->buffers, fixture->block_count);
+
+  ASSERT_TRUE(words.has_value());
+  EXPECT_TRUE(words->empty());
+  EXPECT_TRUE(FindTriesHeldByWholeBuffers(tries, *words, SnapshotMaxima{}).empty());
+  // A mark of 0 is right after a failed range, and wrong after a pass that succeeded.
+  EXPECT_FALSE(FindDifferenceOfOnePass(tries, BuildObservation(1, 2, 0, 0, *words)).has_value());
+  EXPECT_TRUE(FindDifferenceOfOnePass(tries, BuildObservation(1, 2, std::nullopt, 0, *words)).has_value());
+}
+
 TEST(FindFirstMarkDifference, MarkOfNoRule_SaysSo) {
-  const std::array<WholeGridTry, 1> tries = {WholeGridTry{.step_try = 1, .words = {5}}};
+  const std::array<WholeGridTry, 1> tries = {WholeGridTry{.step_try = 1, .words = {5}, .maxima = {}}};
 
   const std::optional<std::string> difference =
       FindDifferenceOfOnePass(tries, BuildObservation(1, 1, std::nullopt, 9, {5}));
@@ -597,13 +821,18 @@ TEST(FindFirstMarkDifference, MarkOfNoRule_SaysSo) {
 
 TEST(FindFirstMarkDifference, TriesWithBadStepOrWordCounts_AreBadInput) {
   const PassObservation good = BuildObservation(1, 2, std::nullopt, 1, {5, 6});
-  const std::array<WholeGridTry, 1> try_zero = {WholeGridTry{.step_try = 0, .words = {5, 6}}};
+  const std::array<WholeGridTry, 1> try_zero = {WholeGridTry{.step_try = 0, .words = {5, 6}, .maxima = {}}};
+  const std::array<WholeGridTry, 1> no_words = {WholeGridTry{.step_try = 1, .words = {}, .maxima = {}}};
   const std::array<WholeGridTry, 2> uneven = {
-      WholeGridTry{.step_try = 1, .words = {5, 6}},
-      WholeGridTry{.step_try = 2, .words = {5}},
+      WholeGridTry{.step_try = 1, .words = {5, 6}, .maxima = {}},
+      WholeGridTry{.step_try = 2, .words = {5}, .maxima = {}},
   };
 
   EXPECT_EQ(FindDifferenceOfOnePass({}, good).value_or(""), "bad input to the reference: no whole-grid try");
+  EXPECT_EQ(
+      FindDifferenceOfOnePass(no_words, good).value_or(""),
+      "bad input to the reference: whole-grid try 0 has no words"
+  );
   EXPECT_EQ(
       FindDifferenceOfOnePass(try_zero, good).value_or(""),
       "bad input to the reference: whole-grid try 0 has step_try 0"
@@ -615,7 +844,7 @@ TEST(FindFirstMarkDifference, TriesWithBadStepOrWordCounts_AreBadInput) {
 }
 
 TEST(FindFirstMarkDifference, PassesWithBadFields_AreBadInput) {
-  const std::array<WholeGridTry, 1> tries = {WholeGridTry{.step_try = 1, .words = {5, 6}}};
+  const std::array<WholeGridTry, 1> tries = {WholeGridTry{.step_try = 1, .words = {5, 6}, .maxima = {}}};
 
   EXPECT_FALSE(FindDifferenceOfOnePass(tries, BuildObservation(1, 2, std::nullopt, 1, {5, 6})).has_value());
   EXPECT_EQ(
