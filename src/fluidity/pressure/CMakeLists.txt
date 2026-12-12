@@ -22,6 +22,7 @@ fluidity_add_headers(
   geometry_clip_math.h
   geometry_snapshot.h
   geometry_types.h
+  label_join_list.h
   label_propagation.h
   liquid_surface.h
   liquid_surface_gpu.h
@@ -55,6 +56,7 @@ fluidity_add_headers(
   pressure_status_record.h
   smoothed_distance_math.h
   solve_batches.h
+  solve_batches_internal.h
   solve_batches_steps.h
   solve_pieces_gpu.h
   solve_pieces_steps.h
@@ -472,6 +474,7 @@ fluidity_add_test(
   LABEL cpu
   LINKS fluidity_pressure_test_support
 )
+fluidity_add_test(pressure_label_join_list_test SOURCES label_join_list.test.cc LABEL cpu)
 fluidity_add_test(
   pressure_solve_batches_copies_functional_test
   SOURCES solve_batches.copies.test.cc

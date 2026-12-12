@@ -26,7 +26,9 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_piece.h"
 #include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/solve_batches_internal.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
@@ -384,6 +386,131 @@ TEST(ReadBatchGroups, ItemCountChangedInARangeBlock_IsBadInput) {
       ReadBatchGroups(loaded_items, loaded_begin, *scene->batches, whole.items, whole.begin_of_block);
   ASSERT_FALSE(moved.has_value());
   EXPECT_EQ(moved.error().error, PressureError::kBadInput);
+}
+
+// A CellConnection is 80 bytes, above the 64 the copy buffer was first sized for, and streams whole.
+// Every block holds the most connections a block can, 240, so the 24 loaded blocks need the whole copy buffer
+// (24 x 240 x 80 bytes) and every field of every connection must arrive.
+constexpr std::uint32_t kConnectionsPerBlock = 240;
+
+// The connection at whole index `index`: every field holds a number that no other connection or field has.
+CellConnection BuildConnectionOfIndex(std::uint32_t index) {
+  const auto value = static_cast<double>(index);
+  return {
+      .face_piece_index = {.value = index},
+      .equation_low = index + 1,
+      .equation_high = index + 2,
+      .open_area = value + 0.1,
+      .face_density = value + 0.2,
+      .velocity_per_pressure = value + 0.3,
+      .flow_per_pressure = value + 0.4,
+      .pressure_jump = value + 0.5,
+      .reference_pressure = value + 0.6,
+      .solid_volume_rate = value + 0.7,
+      .velocity_before_pressure = value + 0.8,
+  };
+}
+
+// NOLINTBEGIN(readability-function-cognitive-complexity)
+// Checks that two connections hold the same value in every field.
+void CheckSameConnection(const CellConnection& expected, const CellConnection& actual) {
+  EXPECT_EQ(actual.face_piece_index.value, expected.face_piece_index.value);
+  EXPECT_EQ(actual.equation_low, expected.equation_low);
+  EXPECT_EQ(actual.equation_high, expected.equation_high);
+  EXPECT_EQ(actual.open_area, expected.open_area);
+  EXPECT_EQ(actual.face_density, expected.face_density);
+  EXPECT_EQ(actual.velocity_per_pressure, expected.velocity_per_pressure);
+  EXPECT_EQ(actual.flow_per_pressure, expected.flow_per_pressure);
+  EXPECT_EQ(actual.pressure_jump, expected.pressure_jump);
+  EXPECT_EQ(actual.reference_pressure, expected.reference_pressure);
+  EXPECT_EQ(actual.solid_volume_rate, expected.solid_volume_rate);
+  EXPECT_EQ(actual.velocity_before_pressure, expected.velocity_before_pressure);
+}
+
+TEST(WriteBatchGroups, ConnectionsOfEveryLoadedBlock_StreamWholeThroughTheCopyBuffer) {
+  CutScene* const scene = &BuildSharedCutScene();
+  ResetSolveCopyReport(*scene->batches);
+  Buffer<std::uint32_t> whole_begin = BuildZeroUint32s(kBlockCount + 1);
+  for (std::uint32_t block = 0; block <= kBlockCount; ++block) {
+    whole_begin.data()[block] = block * kConnectionsPerBlock;
+  }
+  std::expected<Buffer<CellConnection>, BufferError> built_whole =
+      BuildBuffer<CellConnection>(RunOn::kCpu, std::size_t{kBlockCount} * kConnectionsPerBlock);
+  std::expected<Buffer<CellConnection>, BufferError> built_loaded =
+      BuildBuffer<CellConnection>(RunOn::kCpu, std::size_t{kMaxLoadedBlocks} * kConnectionsPerBlock);
+  ASSERT_TRUE(built_whole.has_value() && built_loaded.has_value());
+  Buffer<CellConnection> whole = std::move(*built_whole);
+  Buffer<CellConnection> loaded = std::move(*built_loaded);
+  for (std::uint32_t index = 0; index < whole.size(); ++index) {
+    whole.data()[index] = BuildConnectionOfIndex(index);
+  }
+  Buffer<std::uint32_t> loaded_begin = BuildZeroUint32s(kMaxLoadedBlocks + 1);
+  // Batch 1 has a range of 16 blocks and 8 border blocks: 24 loaded blocks, 5,760 connections, 460,800 bytes.
+  ASSERT_TRUE(ApplyLoadOfBatch(*scene->batches, 1));
+  const std::expected<std::uint32_t, PressureFailure> item_count =
+      WriteBatchGroups(whole, whole_begin, *scene->batches, loaded, loaded_begin);
+  ASSERT_TRUE(item_count.has_value());
+  const grid::GridPiece& piece = scene->batches->loaded_piece();
+  ASSERT_EQ(piece.grid().counts().cell_blocks, kMaxLoadedBlocks);
+  EXPECT_EQ(*item_count, kMaxLoadedBlocks * kConnectionsPerBlock);
+  const std::span<const grid::CellBlockIndex> piece_map = piece.block_in_whole_grid();
+  for (std::uint32_t loaded_block = 0; loaded_block < kMaxLoadedBlocks; ++loaded_block) {
+    for (std::uint32_t item = 0; item < kConnectionsPerBlock; ++item) {
+      const std::uint32_t whole_index = (piece_map[loaded_block].value * kConnectionsPerBlock) + item;
+      CheckSameConnection(whole.data()[whole_index], loaded.data()[(loaded_block * kConnectionsPerBlock) + item]);
+    }
+  }
+  EXPECT_EQ(
+      ReadSolveCopyReport(*scene->batches).bytes_to_processor,
+      std::uint64_t{*item_count} * sizeof(CellConnection) + ((kMaxLoadedBlocks + 1) * sizeof(std::uint32_t))
+  );
+  // The range's connections go back to the whole array; those of the border blocks never do.
+  for (std::uint32_t index = 0; index < loaded.size(); ++index) {
+    loaded.data()[index].flow_per_pressure = -1.0;
+  }
+  ASSERT_TRUE(ReadBatchGroups(loaded, loaded_begin, *scene->batches, whole, whole_begin).has_value());
+  const grid::CellBlockRange range = scene->batches->range(1);
+  for (std::uint32_t block = 0; block < kBlockCount; ++block) {
+    const double expected_flow =
+        ComputeIsBlockInRange(range, block) ? -1.0 : BuildConnectionOfIndex(block * 240).flow_per_pressure;
+    EXPECT_EQ(whole.data()[std::size_t{block} * kConnectionsPerBlock].flow_per_pressure, expected_flow);
+  }
+}
+// NOLINTEND(readability-function-cognitive-complexity)
+
+// The seam of LoadSolveBatch calls its callback before each load with the number of the load, and a flag that the
+// callback sets is read by that very load.
+struct LoadCounter {
+  std::vector<std::uint32_t> load_numbers;
+  std::atomic<bool> cancel_requested{false};
+};
+
+void ApplyLoadNumberAndCancelAtThird(void* context, std::uint32_t load_number) {
+  auto* counter = static_cast<LoadCounter*>(context);
+  counter->load_numbers.push_back(load_number);
+  if (load_number == 3) {
+    counter->cancel_requested.store(true);
+  }
+}
+
+TEST(ApplyOnBatchLoad, CallbackSetsFlagAtThirdLoad_ThirdLoadIsCancelled) {
+  CutScene* const scene = &BuildSharedCutScene();
+  ResetSolveCopyReport(*scene->batches);
+  LoadCounter counter;
+  ApplyOnBatchLoad(&ApplyLoadNumberAndCancelAtThird, &counter);
+  const std::expected<void, PressureFailure> first = LoadSolveBatch(&counter.cancel_requested, 0, *scene->batches);
+  const std::expected<void, PressureFailure> second = LoadSolveBatch(&counter.cancel_requested, 1, *scene->batches);
+  const std::expected<void, PressureFailure> third = LoadSolveBatch(&counter.cancel_requested, 2, *scene->batches);
+  ApplyOnBatchLoad(nullptr, nullptr);
+  EXPECT_TRUE(first.has_value());
+  EXPECT_TRUE(second.has_value());
+  ASSERT_FALSE(third.has_value());
+  EXPECT_EQ(third.error().error, PressureError::kCancelled);
+  EXPECT_EQ(counter.load_numbers, (std::vector<std::uint32_t>{1, 2, 3}));
+  EXPECT_EQ(ReadSolveCopyReport(*scene->batches).batch_loads, 2U);
+  // With no callback the loads are as before.
+  EXPECT_TRUE(LoadSolveBatch(nullptr, 2, *scene->batches).has_value());
+  EXPECT_EQ(counter.load_numbers.size(), 3U);
 }
 
 TEST(WriteBatchValues, WholeTooShort_IsBadInput) {

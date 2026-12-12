@@ -31,6 +31,7 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/smoothed_distance_math.h"
 #include "fluidity/pressure/solve_batches.h"
+#include "fluidity/pressure/solve_batches_internal.h"
 #include "fluidity/pressure/solve_batches_steps.h"
 
 namespace fluidity::pressure {
@@ -55,8 +56,12 @@ static_assert(kBlockIndexBytes == 4, "a block index is 4 bytes, as the plan coun
 static_assert(kRangeBytes == 8, "a range is 8 bytes, as the plan counts it");
 
 // The most bytes of one value of a streamed array, and the face places of a block: the copy buffer gathers the
-// values of every loaded block of the largest array, the face places, at the most bytes a value takes.
-inline constexpr std::uint64_t kMostBytesOfStreamedValue = 64;
+// values of every loaded block of the largest array, the face places, at the most bytes a value takes. The most is the
+// 80 bytes of a CellConnection, the largest type that streams: a block has at most 240 connections, so 240
+// values of 80 bytes (19,200 bytes) bound every array that streams. A cell array of 64 values per block fits up to 300
+// bytes a value; the curvature records (160 bytes) stay whole on the processor and never stream.
+inline constexpr std::uint64_t kMostBytesOfStreamedValue = 80;
+static_assert(sizeof(CellConnection) == kMostBytesOfStreamedValue, "the copy buffer is sized for the connections");
 inline constexpr std::uint64_t kCopyBytesPerLoadedBlock =
     static_cast<std::uint64_t>(grid::kFacePlacesPerBlock) * kMostBytesOfStreamedValue;
 
@@ -572,18 +577,43 @@ const std::uint32_t* ToBlockIndexValues(std::span<const grid::CellBlockIndex> pi
 }
 
 // The copy buffer as an array of `Value`. The copy buffer is 64-byte aligned
-// and holds the bytes of the values of every loaded block of the largest array (240 values of at most 64 bytes).
+// and holds the bytes of the values of every loaded block of the largest array (240 values of at most 80 bytes).
 template <typename Value>
 Value* ToCopyBufferValues(SolveBatches::State& state) {
-  static_assert(sizeof(Value) <= 64, "the copy buffer holds values of at most 64 bytes");
+  static_assert(sizeof(Value) <= kMostBytesOfStreamedValue, "the copy buffer holds values of at most 80 bytes");
   return reinterpret_cast<Value*>(state.copy_buffer.data());
 }
 
 }  // namespace
 
+namespace {
+
+// The callback of the tests (ApplyOnBatchLoad) and its context; null in production.
+struct BatchLoadCallback {
+  OnBatchLoad on_load = nullptr;
+  void* context = nullptr;
+};
+
+BatchLoadCallback& FindBatchLoadCallback() {
+  static BatchLoadCallback callback;
+  return callback;
+}
+
+}  // namespace
+
+void ApplyOnBatchLoad(OnBatchLoad callback, void* context) {
+  BatchLoadCallback& stored = FindBatchLoadCallback();
+  stored.on_load = callback;
+  stored.context = context;
+}
+
 std::expected<void, PressureFailure>
 LoadSolveBatch(const std::atomic<bool>* cancel_requested, std::uint32_t batch, SolveBatches& batches) {
   SolveBatches::State& state = SolveBatchesAccess::state(batches);
+  // The seam of the tests runs first, so a callback that sets the flag is seen by this very load.
+  if (const BatchLoadCallback& callback = FindBatchLoadCallback(); callback.on_load != nullptr) {
+    callback.on_load(callback.context, state.copy_report.batch_loads + 1);
+  }
   if (cancel_requested != nullptr && cancel_requested->load(std::memory_order_relaxed)) {
     return std::unexpected(PressureFailure{.error = PressureError::kCancelled});
   }
@@ -680,8 +710,12 @@ std::expected<void, PressureFailure> WriteBatchValues(
   const grid::GridPiece& piece = *state.loaded_piece;
   const std::uint32_t loaded_block_count = piece.grid().counts().cell_blocks;
   const std::size_t value_count = std::size_t{loaded_block_count} * values_per_block;
+  // 240 values of 80 bytes or 64 values of up to 240 bytes of a block fit; a value count that does not, such as 240
+  // values of a type above 80 bytes, is turned down before the copy.
+  if (value_count * sizeof(Value) > state.copy_buffer.size()) {
+    return std::unexpected(ToBadInput(value_count * sizeof(Value), state.copy_buffer.size()));
+  }
   auto* copy_buffer_values = ToCopyBufferValues<Value>(state);
-  assert(value_count * sizeof(Value) <= state.copy_buffer.size() && "the copy buffer holds a whole loaded piece");
 
   const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
   CopyLoadedValues(
@@ -895,10 +929,10 @@ void ResetSolveCopyReport(SolveBatches& batches) {
   SolveBatchesAccess::state(batches).copy_report = SolveCopyReport{};
 }
 
-// The instantiations of the four copies, each for a value that fits the copy buffer bound of 64 bytes. The header lists
+// The instantiations of the four copies, each for a value that fits the copy buffer bound of 80 bytes. The header lists
 // them; a later task that streams another type adds a line.
 #define FLUIDITY_INSTANTIATE_BATCH_COPIES(Value) \
-  static_assert(sizeof(Value) <= 64, "the copy buffer holds values of at most 64 bytes"); \
+  static_assert(sizeof(Value) <= 80, "the copy buffer holds values of at most 80 bytes"); \
   template std::expected<void, PressureFailure> \
   WriteBatchValues<Value>(const Buffer<Value>&, std::uint32_t, SolveBatches&, Buffer<Value>&); \
   template std::expected<void, PressureFailure> \
@@ -926,6 +960,7 @@ FLUIDITY_INSTANTIATE_BATCH_COPIES(MaterialBoundary);
 FLUIDITY_INSTANTIATE_BATCH_COPIES(BlockingMaterialFace);
 FLUIDITY_INSTANTIATE_BATCH_COPIES(CellLiquidMoments);
 FLUIDITY_INSTANTIATE_BATCH_COPIES(CellGeometry);
+FLUIDITY_INSTANTIATE_BATCH_COPIES(CellConnection);
 
 #undef FLUIDITY_INSTANTIATE_BATCH_COPIES
 

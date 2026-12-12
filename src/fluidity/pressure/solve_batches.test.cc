@@ -295,9 +295,9 @@ TEST(BuildSolveBatchesMemoryEstimate, MatchesAllocatedBytes) {
       grid_bytes + search_bytes + order_bytes + index_bytes
   );
   // The kCpu entries: the loaded grid's own kCpu entries (cell ids and piece map on the CPU), the ranges (64 x 8 bytes)
-  // and the copy buffer (16 x 240 x 64 bytes).
+  // and the copy buffer (16 x 240 x 80 bytes).
   constexpr std::uint64_t kRangeBytes = std::uint64_t{kBlockCount} * sizeof(grid::CellBlockRange);
-  constexpr std::uint64_t kCopyBufferBytes = std::uint64_t{kLoadedBlocks} * 240 * 64;
+  constexpr std::uint64_t kCopyBufferBytes = std::uint64_t{kLoadedBlocks} * 240 * 80;
   EXPECT_EQ(
       ComputeRunMemoryBytes(estimate, no_counts, MemoryWhere::kCpu),
       grid_cpu_bytes + kRangeBytes + kCopyBufferBytes

@@ -59,7 +59,9 @@
 //          (pressure/pressure_buffers.h), PressureFailure (pressure/pressure_error.h)
 // Implementation uses: the steps of pressure/pressure_equations_steps.h, ToPressureArrays
 //          (pressure/pressure_buffers_access.h), ApplySmallestLabel (pressure/label_propagation.h), ComputeGroupTotals
-//          (pressure/block_sums.h); on a GPU grid the launches of pressure/pressure_equations_gpu.h and base's
+//          (pressure/block_sums.h); in the batched layout LoadSolveBatch, WriteBatchGroups (pressure/solve_batches.h),
+//          LabelJoinList (pressure/label_join_list.h) and ComputeExclusivePrefixSum (base/stable_order.h); on a GPU
+//          grid the launches of pressure/pressure_equations_gpu.h and base's
 //          ComputeExclusivePrefixSum and BuildGroupsByDestination (base/stable_order.h)
 // Used by: the solve and the correction of the pressure module, and the solids and gas modules (ComputeEquationIndexes,
 //          ApplyAddedVolumeRate, ComputeBlobOfCell)
@@ -70,6 +72,7 @@
 // The guard comes first, so GPU code that includes this file stops at the guard before any library header.
 #include "fluidity/base/cpu_only.h"
 
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <span>
@@ -162,6 +165,10 @@ struct EquationInputs {
   // the caller keeps the array alive and unchanged as long as the equations are used: a change after the build is not
   // seen by the GPU forms.
   std::span<const double> free_solid_motion_before_pressure;
+  // Read before every batch load of a build in the batched layout (SolveBatches, LoadSolveBatch): a flag that is set
+  // ends the build with kCancelled and no valid equations. Null: never cancelled. A build in one piece never reads it,
+  // and neither does a call on a GPU.
+  const std::atomic<bool>* cancel_requested = nullptr;
 };
 
 // The equations of one build. Lives in PressureBuffers; read-only once returned. Valid until the buffers build again or
@@ -232,6 +239,28 @@ struct PressureEquations {
 //   sum of the cells' filled volumes (step 20), and for a kSealed blob incompatible_volume_rate the per-group sum of
 //   the cells' right-hand sides (ComputeStartOfRightHandSide and the connections' terms); with sealed_blob_check
 //   kWhenBuilt each kSealed blob is then checked, the lowest first.
+// Batched layout: with buffers built with BufferSizes::max_loaded_blocks above 0 (FindSolveBatches not null) the same
+//   passes run batch by batch, in sweeps over the solve batches (pressure/solve_batches.h), and the result is the bytes
+//   of the build in one piece. The geometry and the inputs stay whole; each batch visits the cell places, face places,
+//   equations and connections that its range stores, in ascending order, so every pass meets its items in the order of
+//   the pass in one piece. The equation index of a cell is the equations before its block (the prefix sum over the
+//   blocks of the counts of the equation cells, ComputeExclusivePrefixSum, kept in equation_blob_order while the build
+//   runs) plus the equation cells before it in its block, and the connection index of a face piece comes from the
+//   counts of connections of the blocks in the same way (kept in connection_offsets, which is then the first
+//   connection of each block, one more entry for the total), so no index depends on the cut; indexes counted from 0 in
+//   each batch would be other numbers. The sweeps are: 1 the counts of equation cells of each block, 2 the equation
+//   entries, 3 the connection counts of each block, 4 the connection entries, 5 the balances (the connections of the
+//   loaded blocks stream through the loaded piece, 80 bytes each, as a group of items for each block), 6 the sums of
+//   the balances with the start of the right-hand sides, 7 the labels of the blobs, 8 their numbers, 9 their classes
+//   with the terms of the connections to the right-hand sides, 10 the check of the right-hand sides: 10 sweeps and,
+//   with the passes on the lists that stay whole (blocking-material faces, free solids, sealed gas blobs) and the
+//   totals of the blobs (the block partials then one tree sum, step 20), the same failures as the build in one piece. A
+//   sweep loads every batch once, in order; EquationInputs::cancel_requested is read before every load. The labels of
+//   the blobs are the smallest cell place of the blob, found by the joins of every connection between two equation
+//   cells, of the connections to one sealed gas blob, of the blocking-material faces with two solved ends and of the
+//   pushes of one free solid (JoinLabelsAcrossBatches in parts, LabelJoinList); the blob numbers go in ascending
+//   first cell. The failure is the one of the build in one piece: a pass that stops at its first failure stops at
+//   the first failing batch, and the batches ascend. On the GPU a batched build fails kRunOnCallFailed.
 // Units: as the fields of CellEquation and CellConnection say.
 // Order: equations by ascending cell place; connections by ascending face_piece_index.
 // Requires: `buffers` was built for at least as many blocks as the grid has; the grid, the buffers and every array are
@@ -278,9 +307,12 @@ struct PressureEquations {
 //                          cannot). The magnitude is the count
 //        kPressureLawOutOfRange  the bulk stiffness of a cell that holds liquid or gas is not above 0; cell_index
 //                          is the first such cell, the magnitude the value
-//        kWrongStageOrder  the geometry's step_try is 0, or the mark kept beside its arrays is another try's
+//        kWrongStageOrder  the geometry's step_try is 0, or the mark kept beside its arrays is another try's; in the
+//                          batched layout, the batches were never cut for the grid (ApplySolveBatches)
 //        kWrongGridVersion an array is bound to another grid version or block count, or the grid has more blocks than
-//                          the buffers were built for
+//                          the buffers were built for; in the batched layout, the batches were cut for another version
+//        kCancelled        (batched layout) cancel_requested was set when a batch was to be loaded; the buffers hold no
+//                          valid equations
 //        kNotFinite        a filled volume, open area, pressure distance, solid volume rate or surface curvature of the
 //                          geometry (of a piece with an equation end, and the air cell's at an air end) is not finite,
 //                          or a computed density, coefficient, squeeze allowance, flow imbalance or own weight is not
@@ -294,7 +326,8 @@ struct PressureEquations {
 //                          reported. With kWhenRatesApplied the build only records the rate
 //        kRunOnCallFailed  the grid, the buffers and the arrays are not on one processor, or that processor cannot run
 //                          (CheckCallIsOnOneProcessor), or a GPU call failed; the face and blob lists are accepted on
-//                          a GPU grid
+//                          a GPU grid; the buffers are in the batched layout and on the GPU (the batched passes run
+//                          on the CPU only)
 //        kOutOfMemory      (GPU grid) the arrays that list the connections of the sealed gas blobs hold fewer items
 //                          than the connections or the blobs need; the bytes asked are those of the largest of the
 //                          three arrays (the memory estimate sizes them for every scene the CPU builds)

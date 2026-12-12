@@ -33,6 +33,7 @@
 // Owns:    SolveBatches, BuildSolveBatches, BuildSolveBatchesMemoryEstimate, ApplySolveBatches, ApplyCutIntoRanges,
 //          LoadSolveBatch, WriteBatchValues, ReadBatchValues, WriteBatchGroups, ReadBatchGroups, SolveCopyReport,
 //          ReadSolveCopyReport, ResetSolveCopyReport, LabelJoin, ResetFinalLabels, JoinLabelsAcrossBatches
+// Test seam: ApplyOnBatchLoad (pressure/solve_batches_internal.h)
 // Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), MemoryEstimateEntry (base/memory_count.h),
 //          RunMemory (base/run_memory.h), RunOn (base/run_on.h), BorderWidth (grid/border_block_steps.h),
 //          CellBlockRange, GridVersion (grid/grid_ids.h), GridPiece (grid/grid_piece.h), StaggeredGrid
@@ -164,8 +165,10 @@ class SolveBatches {
 //     index (4 bytes) per loaded block each;
 //   4 "pressure: solve batches piece map copy", MemoryWhere::kRunOn: one block index (4 bytes) per loaded block;
 //   5 "pressure: solve batches ranges", MemoryWhere::kCpu: one range (8 bytes) per block of the grid;
-//   6 "pressure: solve batches copy buffer", MemoryWhere::kCpu: max_loaded_blocks * 240 * 64 bytes, the 240 face
-//     places of a block of the largest streamed array, each value at most 64 bytes;
+//   6 "pressure: solve batches copy buffer", MemoryWhere::kCpu: max_loaded_blocks * 240 * 80 bytes (19,200 bytes for
+//     each loaded block), the 240 face places of a block of the largest streamed array, each value at most 80 bytes,
+//     the 80 bytes of a CellConnection (the copy buffer is sized for the largest streamed struct, and
+//     the connections stream whole, as a group of items for each block, through WriteBatchGroups and ReadBatchGroups);
 //   7 "pressure: solve batches order buffers", MemoryWhere::kRunOn: the exact bytes of ComputeOrderBuffersSize(run_on)
 //     at max_loaded_blocks.
 // Border lists: no list of a batch's border is stored. A batch's stacked border is found again at its load with the
@@ -175,7 +178,7 @@ class SolveBatches {
 //   batch at one width), so the memory does not grow with the cut.
 // Units: bytes, through ComputeRunMemoryBytes.
 // Example: a CPU run of 64 blocks and a loaded piece of 16: the entries kept in CPU memory are the ranges (512 bytes
-//   in a piece of 512), the copy buffer (245,760 bytes) and the loaded grid's own CPU entries (the builder cell ids,
+//   in a piece of 512), the copy buffer (307,200 bytes) and the loaded grid's own CPU entries (the builder cell ids,
 //   8,192 bytes, and the piece map, 64 bytes), and a CPU run reserves the sum of both kinds.
 // Not listed: the driver's stack of the GPU border search (grid::BuildBorderSearchStackEstimate), which the step adds.
 // Requires: max_cell_blocks and max_loaded_blocks as BuildSolveBatches states them; otherwise the list is the one for
@@ -292,10 +295,13 @@ LoadSolveBatch(const std::atomic<bool>* cancel_requested, std::uint32_t batch, S
 //   Counting: bytes_to_processor counts a write whatever the processor, a CPU run included: it says what a GPU run
 //     would move, so a CPU run measures the traffic of the same solve. Nothing allocates in these paths.
 //   Streamed types: the copies are instantiated for double, std::uint8_t, std::uint32_t, CellEquation,
-//     MaterialBoundary, BlockingMaterialFace, CellLiquidMoments and CellGeometry, each of at most 64 bytes (the
-//     size bound of the copy buffer). CellConnection (80 bytes) and DistancesAtCurvaturePoints (160 bytes) are over
-//     it and are not instantiated: the batched equation build decides how they stream. A later change that streams
-//     another type adds its instantiation in solve_batches_cpu.cc.
+//     MaterialBoundary, BlockingMaterialFace, CellLiquidMoments, CellGeometry and CellConnection, each of at most 80
+//     bytes (the size bound of the copy buffer, the bytes of a CellConnection). A CellConnection streams as a group
+//     for each block, 240 items at most, so the copy buffer holds them whole. The 160 bytes of
+//     DistancesAtCurvaturePoints are over the bound and are not instantiated: the records stay whole on the
+//     processor and never stream (pressure_memory_estimate.cc, kWholeOnProcessorEntryNames). A later change that
+//     streams another type adds its instantiation in solve_batches_cpu.cc. A copy whose values need more bytes than the
+//     copy buffer holds is kBadInput, magnitude the bytes needed and limit the bytes the buffer holds.
 
 // Whole array -> the loaded array of the batch last loaded: every loaded block, in piece order. A whole array in CPU
 // memory is gathered into the copy buffer block by block and sent with one slice WriteBuffer, counted as

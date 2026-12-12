@@ -718,3 +718,15 @@ fluidity_add_test(
   LINKS
   fluidity_pressure_test_support
 )
+
+fluidity_add_test(
+  equations_in_batches_functional_test
+  SOURCES
+  equations_in_batches.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)

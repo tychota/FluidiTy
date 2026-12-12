@@ -556,6 +556,10 @@ std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildOneCellScene
 struct CouplingRoom {
   std::uint32_t max_blocking_material_faces = 0;
   std::uint32_t max_sealed_gas_blobs = 0;
+  // Cell blocks of the loaded piece of the batched layout; 0 gives buffers in one piece. Above 0 the scene's buffers
+  // are in the batched layout, built for the grid's blocks and cut for the grid (ApplySolveBatches) after the geometry
+  // is found, so a test can run the calls batch by batch on the same inputs.
+  std::uint32_t max_loaded_blocks = 0;
 };
 
 std::expected<std::unique_ptr<EquationScene>, PressureFailure>

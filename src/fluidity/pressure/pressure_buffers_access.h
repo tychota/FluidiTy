@@ -11,7 +11,7 @@
 // Words:
 //   mark  a number kept beside the arrays that tells a reader whether they were written: 0 means not written
 // Owns:    PressureArrays, ToPressureArrays, FindLoadedPressureArrays, FindMutableSolveBatches,
-//          BuildPressureBuffersFromEstimate
+//          CheckBatchesAreCutForGrid, BuildPressureBuffersFromEstimate
 // Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), SumBuffers (base/ordered_sums.h), OrderBuffers
 //          (base/stable_order.h), CellValues, FaceValues (grid/grid_values.h), the array types of
 //          pressure/geometry_types.h, pressure/pressure_equation_types.h, pressure/pressure_equations_steps.h,
@@ -41,6 +41,7 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
 #include "fluidity/grid/grid_values.h"
+#include "fluidity/grid/staggered_grid.h"
 #include "fluidity/pressure/air_pockets_steps.h"
 #include "fluidity/pressure/cell_equation_math.h"
 #include "fluidity/pressure/free_solid_guide_math.h"
@@ -302,5 +303,46 @@ inline SolveBatches* FindMutableSolveBatches(PressureBuffers& buffers) {
   return buffers.batches_.get();
 }
 // NOLINTEND(misc-const-correctness)
+
+// What a call that runs batch by batch checks before its first write: the buffers' batches were cut for `grid`, the
+// loaded piece and the arrays of the batched labels have room for it, and the run is on the CPU.
+//
+// Returns success at once for buffers in one piece (no SolveBatches), so a caller checks it for every call. The batched
+// passes run on the CPU only: a run on the GPU with batched buffers fails until the batched GPU passes exist.
+// Fails: kRunOnCallFailed   the buffers are batched and on the GPU
+//        kWrongStageOrder   the batches were never cut (ApplySolveBatches not called, or its last call failed)
+//        kWrongGridVersion  the batches were cut for another version of the grid; magnitude the grid's block count
+//        kBadInput          the loaded piece or a label array is too small for the grid; magnitude the cell places
+inline std::expected<void, PressureFailure>
+CheckBatchesAreCutForGrid(const grid::StaggeredGrid& grid, const PressureBuffers& buffers) {
+  const SolveBatches* batches = FindSolveBatches(buffers);
+  if (batches == nullptr) {
+    return {};
+  }
+  if (buffers.run_on() != RunOn::kCpu) {
+    return std::unexpected(PressureFailure{.error = PressureError::kRunOnCallFailed});
+  }
+  if (batches->bound_grid_version().value == 0) {
+    return std::unexpected(PressureFailure{.error = PressureError::kWrongStageOrder});
+  }
+  const std::uint32_t block_count = grid.counts().cell_blocks;
+  if (batches->bound_grid_version().value != grid.version().value) {
+    return std::unexpected(
+        PressureFailure{.error = PressureError::kWrongGridVersion, .magnitude = static_cast<double>(block_count)}
+    );
+  }
+  const PressureArrays& arrays = ToPressureArrays(buffers);
+  const std::size_t cell_place_count = std::size_t{block_count} * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
+  const std::size_t loaded_cell_place_count =
+      std::size_t{batches->max_loaded_blocks()} * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
+  const bool do_arrays_hold_the_labels =
+      arrays.final_labels.size() >= cell_place_count && arrays.label_joins.size() >= loaded_cell_place_count;
+  if (!do_arrays_hold_the_labels) {
+    return std::unexpected(
+        PressureFailure{.error = PressureError::kBadInput, .magnitude = static_cast<double>(cell_place_count)}
+    );
+  }
+  return {};
+}
 
 }  // namespace fluidity::pressure

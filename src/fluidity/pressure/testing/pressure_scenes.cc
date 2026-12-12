@@ -53,6 +53,7 @@
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_memory_estimate.h"
+#include "fluidity/pressure/solve_batches.h"
 #include "fluidity/pressure/surface_tension.h"
 
 namespace fluidity::pressure {
@@ -1176,6 +1177,7 @@ BufferSizes BuildSizesOfBlocks(std::uint32_t block_count, CouplingRoom room) {
       .size_level_count = 1,
       .max_blocking_material_faces = room.max_blocking_material_faces,
       .max_sealed_gas_blobs = room.max_sealed_gas_blobs,
+      .max_loaded_blocks = room.max_loaded_blocks,
   };
 }
 
@@ -1225,6 +1227,14 @@ BuildEquationSceneFromFunctions(grid::TestGrid test_grid, const EquationSceneFun
     return std::unexpected(geometry.error());
   }
   scene->geometry = *geometry;
+  if (room.max_loaded_blocks > 0) {
+    // The geometry is whole in the batched layout too; the batches are cut for the grid once, here.
+    const std::expected<void, PressureFailure> cut =
+        ApplySolveBatches(staggered_grid, *FindMutableSolveBatches(*scene->held.buffers));
+    if (!cut.has_value()) {
+      return std::unexpected(cut.error());
+    }
+  }
   auto arrays = BuildEquationSceneArrays(staggered_grid);
   if (!arrays.has_value()) {
     return std::unexpected(ToPressureFailure(arrays.error()));
