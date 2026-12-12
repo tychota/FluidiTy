@@ -7,6 +7,7 @@
 #include <span>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "fluidity/grid/grid_ids.h"
@@ -44,24 +45,78 @@ std::size_t FindRangeOfBlock(std::span<const grid::CellBlockRange> ranges, std::
   return ranges.size();
 }
 
-std::vector<BatchLabelJoin> ToSortedJoins(std::span<const BatchLabelJoin> joins) {
-  std::vector<BatchLabelJoin> sorted(joins.begin(), joins.end());
-  std::ranges::sort(sorted, [](const BatchLabelJoin& a, const BatchLabelJoin& b) {
-    return a.first != b.first ? a.first < b.first : a.second < b.second;
+// Says whether every join pairs a label with itself, which joins nothing; true for no join.
+bool ComputeIsEveryJoinASelfPair(std::span<const BatchLabelJoin> joins) {
+  return std::ranges::all_of(joins, [](const BatchLabelJoin& join) {
+    return join.first == join.second;
   });
-  return sorted;
 }
 
-// Says whether two lists hold the same joins, in any order.
-//
-// clang-tidy: two lists of one type; the swappable-parameters check flags them.
-// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-bool ComputeIsSameJoins(std::span<const BatchLabelJoin> joins, std::span<const BatchLabelJoin> other_joins) {
-  const std::vector<BatchLabelJoin> sorted_a = ToSortedJoins(joins);
-  const std::vector<BatchLabelJoin> sorted_b = ToSortedJoins(other_joins);
-  return std::ranges::equal(sorted_a, sorted_b, [](const BatchLabelJoin& x, const BatchLabelJoin& y) {
-    return x.first == y.first && x.second == y.second;
-  });
+// Marks, for each range, the blocks its batch loads at `width_count` widths: one byte per block of the grid.
+std::vector<std::vector<std::uint8_t>>
+FindLoadedMarks(const BatchCutGrid& cut_grid, std::span<const grid::CellBlockRange> ranges, std::uint32_t width_count) {
+  std::vector<std::vector<std::uint8_t>> loaded_marks;
+  loaded_marks.reserve(ranges.size());
+  for (const grid::CellBlockRange& range : ranges) {
+    std::vector<std::uint8_t> marks(cut_grid.read_blocks.bigger_block.size(), 0);
+    for (const grid::CellBlockIndex loaded :
+         FindLoadedBlocks(cut_grid, BatchBorderRule::kReadBlocks, range, width_count)) {
+      marks.at(loaded.value) = 1;
+    }
+    loaded_marks.push_back(std::move(marks));
+  }
+  return loaded_marks;
+}
+
+// Finds the first bad input of the graph, as text; empty when the graph can be checked.
+// A bad edge is a fault of the fixture, not of a list of joins: the edges must join cells of one block, or cells of
+// blocks of which one end's batch loads the other block, since the rule of the joins needs every edge between two
+// ranges to be seen by the batch of at least one end.
+std::optional<std::string> FindFirstBadInput(
+    const LabelGraph& graph,
+    const BatchCutGrid& cut_grid,
+    std::span<const grid::CellBlockRange> ranges,
+    std::uint32_t width_count
+) {
+  std::ostringstream text;
+  const std::size_t expected_place_count = cut_grid.read_blocks.bigger_block.size() * grid::kCellPlacesPerBlock;
+  if (graph.cell_place_count != expected_place_count) {
+    text << "bad input to the reference: the graph has " << graph.cell_place_count << " cell places, the grid has "
+         << expected_place_count;
+    return text.str();
+  }
+  if (graph.is_member.size() != graph.cell_place_count) {
+    text << "bad input to the reference: the member list has " << graph.is_member.size() << " entries, the graph has "
+         << graph.cell_place_count << " cell places";
+    return text.str();
+  }
+  const std::vector<std::vector<std::uint8_t>> loaded_marks = FindLoadedMarks(cut_grid, ranges, width_count);
+  for (const LabelEdge& edge : graph.edges) {
+    if (edge.place >= graph.cell_place_count || edge.neighbour_place >= graph.cell_place_count) {
+      text << "bad input to the reference: edge (" << edge.place << ", " << edge.neighbour_place
+           << ") has a place past the " << graph.cell_place_count << " cell places";
+      return text.str();
+    }
+    const std::uint32_t block = edge.place / kPlacesPerBlock;
+    const std::uint32_t neighbour_block = edge.neighbour_place / kPlacesPerBlock;
+    if (block == neighbour_block) {
+      continue;
+    }
+    const std::size_t range_index = FindRangeOfBlock(ranges, block);
+    const std::size_t neighbour_range_index = FindRangeOfBlock(ranges, neighbour_block);
+    if (range_index >= ranges.size() || neighbour_range_index >= ranges.size()) {
+      continue;  // A block in no range is named by the check of the labels.
+    }
+    const bool is_seen_by_first_end = loaded_marks[range_index][neighbour_block] != 0;
+    const bool is_seen_by_second_end = loaded_marks[neighbour_range_index][block] != 0;
+    if (!is_seen_by_first_end && !is_seen_by_second_end) {
+      text << "bad input to the reference: edge (" << edge.place << ", " << edge.neighbour_place
+           << ") is seen by no batch: block " << neighbour_block << " is not loaded by the batch of block " << block
+           << ", and block " << block << " is not loaded by the batch of block " << neighbour_block;
+      return text.str();
+    }
+  }
+  return std::nullopt;
 }
 
 }  // namespace
@@ -201,6 +256,10 @@ std::optional<std::string> FindFirstLabelJoinDifference(
     std::uint32_t width_count,
     std::span<const BatchLabelJoin> actual_joins
 ) {
+  std::optional<std::string> bad_input = FindFirstBadInput(graph, cut_grid, ranges, width_count);
+  if (bad_input.has_value()) {
+    return bad_input;
+  }
   std::ostringstream text;
   for (const BatchLabelJoin& join : actual_joins) {
     if (join.first >= graph.cell_place_count || join.second >= graph.cell_place_count) {
@@ -226,24 +285,33 @@ std::optional<std::string> FindFirstLabelJoinDifference(
       text << "place " << place << " is in no range";
       return text.str();
     }
-    const std::uint32_t joined_label = final_label[batches[owner].label_of_place[place]];
-    if (joined_label != whole_labels[place]) {
-      text << "place " << place << ": the whole-grid label is " << whole_labels[place] << ", the joined label is "
-           << joined_label;
-      has_difference = true;
+    const std::uint32_t batch_label = batches[owner].label_of_place[place];
+    const std::uint32_t joined_label = final_label[batch_label];
+    if (joined_label == whole_labels[place]) {
+      continue;
+    }
+    has_difference = true;
+    const std::uint32_t whole_label = whole_labels[place];
+    text << "place " << place << ": the whole-grid label is " << whole_label << ", the joined label is "
+         << joined_label;
+    if (joined_label > whole_label) {
+      // The smallest place of the set is in its own batch, which labels it with its own place.
+      const std::size_t smallest_owner = FindRangeOfBlock(ranges, whole_label / kPlacesPerBlock);
+      text << "; set " << whole_label << " split across batches: label " << whole_label << " (batch " << smallest_owner
+           << ") and label " << batch_label << " (batch " << owner << ") are not joined";
+    } else {
+      text << "; sets merged: label " << batch_label << " (batch " << owner << ") of the set " << whole_label
+           << " is joined with the label " << joined_label << " of another set";
     }
   }
   if (!has_difference) {
     return std::nullopt;
   }
-  const std::vector<BatchLabelJoin> range_only_joins =
-      FindBatchJoins(graph, cut_grid, ranges, width_count, JoinSource::kRangeCellsOnly);
-  if (ComputeIsSameJoins(actual_joins, range_only_joins)) {
+  const std::vector<BatchLabelJoin> reference_joins =
+      FindBatchJoins(graph, cut_grid, ranges, width_count, JoinSource::kBorderCells);
+  text << "; " << actual_joins.size() << " joins, the reference has " << reference_joins.size();
+  if (ComputeIsEveryJoinASelfPair(actual_joins)) {
     text << "; joins from range cells only";
-  } else {
-    const std::vector<BatchLabelJoin> reference_joins =
-        FindBatchJoins(graph, cut_grid, ranges, width_count, JoinSource::kBorderCells);
-    text << "; " << actual_joins.size() << " joins, the reference has " << reference_joins.size();
   }
   return text.str();
 }
