@@ -75,8 +75,8 @@ struct SolveCopyReport {
   std::uint32_t sweep_count = 0;  // One sweep = every batch loaded once, in order: it grows when batch 0 is loaded.
   std::uint64_t bytes_to_processor = 0;  // Bytes. Written to the loaded arrays (WriteBatch*), staged in CPU memory.
   std::uint64_t bytes_from_processor = 0;  // Bytes. Read back: the range's values and each load's border list.
-  std::uint64_t bytes_within_processor =
-      0;  // Bytes. Gathered on the processor itself: GPU runs only (the GPU form of the copies).
+  // Bytes. Gathered on the processor itself: GPU runs only (the GPU form of the copies).
+  std::uint64_t bytes_within_processor = 0;
   double copy_elapsed_seconds = 0;  // Seconds, std::chrono::steady_clock, around the copies only.
 };
 
@@ -271,7 +271,7 @@ std::uint32_t ApplyCutIntoRanges(
 //                            causes this; magnitude is the blocks needed, limit max_loaded_blocks()
 //        others              as ToPressureFailure maps a failure of the border search or of BuildGridPiece
 //        A failed Write or Read below leaves its destination array unspecified; a failed load leaves no loaded piece.
-// Requires: `batches` is not moved-from and was cut by a successful ApplySolveBatches (debug assertions).
+// Requires: `batches` is not moved-from (debug assertion).
 // GPU runs: the load builds the piece with the buffer form of BuildGridPiece, which runs on either processor; its GPU
 //   form comes with the GPU copies, and until then a GPU run is not supported by the copies below.
 // Read: docs/method-paper/fluidity-method.typ <sec-solve-in-batches>
@@ -284,11 +284,11 @@ LoadSolveBatch(const std::atomic<bool>* cancel_requested, std::uint32_t batch, S
 //     kBadInput. A whole array is valid when it holds at least grid.counts().cell_blocks * values_per_block values
 //     (the bound grid's block count); a loaded array when it holds at least max_loaded_blocks() * values_per_block.
 //     Otherwise kBadInput, with magnitude the values needed and limit the values the array holds.
-//   Both arrays are on batches.run_on() and are different arrays (else kBadInput).
-//   kBadInput also when no batch is loaded.
+//   Both arrays are on batches.run_on() (from the GPU copies on; a whole array may then stay in CPU memory) and are
+//     different arrays (else kBadInput).
+//   kBadInput also when no batch is loaded, whether none was loaded yet or a failed ApplySolveBatches dropped it.
 //   GPU runs: until the GPU form of the copies exists a run on RunOn::kGpu gets kRunOnCallFailed from every copy; the
-//   CPU is the only
-//     processor these copies run on.
+//     CPU is the only processor these copies run on.
 //   Counting: bytes_to_processor counts a write whatever the processor, a CPU run included: it says what a GPU run
 //     would move, so a CPU run measures the traffic of the same solve. Nothing allocates in these paths.
 //   Streamed types: the copies are instantiated for double, std::uint8_t, std::uint32_t, CellEquation,
@@ -299,8 +299,8 @@ LoadSolveBatch(const std::atomic<bool>* cancel_requested, std::uint32_t batch, S
 
 // Whole array -> the loaded array of the batch last loaded: every loaded block, in piece order. A whole array in CPU
 // memory is gathered into the copy buffer block by block and sent with one slice WriteBuffer, counted as
-// bytes_to_processor; a whole array on the run's processor is gathered by one GPU function through the piece map and
-// counted as bytes_within_processor (the GPU form of the copies).
+// bytes_to_processor. (From the GPU copies on: a whole array on the run's processor is gathered by one GPU function
+// through the piece map and counted as bytes_within_processor.)
 // Fails: kBadInput, kRunOnCallFailed as above; the failure of a buffer copy as ToPressureFailure maps it. On failure
 //   `loaded` is unspecified and the report is unchanged.
 template <BufferValue Value>

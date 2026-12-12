@@ -230,8 +230,8 @@ struct SolveBatches::State {
   std::uint32_t max_loaded_blocks = 0;
   std::vector<grid::BorderWidth> stacked_widths;  // In the order of the stages, first stage first.
   std::unique_ptr<grid::GridBuilderBuffers> builder_buffers;  // On the heap: lent to loaded_buffers, never moved.
-  std::optional<grid::GridBuffers>
-      loaded_buffers;  // Room for max_loaded_blocks blocks; moved-from while a piece lives.
+  // Room for max_loaded_blocks blocks; moved-from while a piece lives.
+  std::optional<grid::GridBuffers> loaded_buffers;
   // The piece of the batch loaded; it holds the loaded buffers until the next load takes them back. Declared after the
   // builder buffers, so it is destroyed before the loan it holds ends.
   std::optional<grid::GridPiece> loaded_piece;
@@ -534,8 +534,8 @@ double ComputeSecondsSince(std::chrono::steady_clock::time_point start) {
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
-// The failure that every copy shares, or none: a GPU run (the copies are CPU only until their GPU form exists), no
-// batch loaded, or arrays on another processor than the batches' own.
+// The failure that every copy shares, or none: a GPU run (the copies are CPU only until their GPU form exists), or
+// arrays on another processor than the batches' own.
 std::optional<PressureFailure>
 CheckCopyContext(const SolveBatches::State& state, RunOn first_run_on, RunOn second_run_on) {
   if (state.run_on != RunOn::kCpu) {
@@ -571,7 +571,7 @@ const std::uint32_t* ToBlockIndexValues(std::span<const grid::CellBlockIndex> pi
   return true;
 }
 
-// The loaded blocks of the piece, and the copy buffer as an array of `Value`. The copy buffer is 64-byte aligned
+// The copy buffer as an array of `Value`. The copy buffer is 64-byte aligned
 // and holds the bytes of the values of every loaded block of the largest array (240 values of at most 64 bytes).
 template <typename Value>
 Value* ToCopyBufferValues(SolveBatches::State& state) {
@@ -660,6 +660,11 @@ std::expected<void, PressureFailure> WriteBatchValues(
       context.has_value()) {
     return std::unexpected(*context);
   }
+  // No batch loaded comes before any read of the bound grid, which is null before the first cut and after a failed
+  // ApplySolveBatches (that also drops the loaded batch).
+  if (!state.loaded_piece.has_value() || state.loaded_batch == grid::kNoIndex) {
+    return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
+  }
   const bool is_aliased = whole.data() == loaded.data() && whole.size() > 0;
   if (!IsValuesPerBlockKnown(values_per_block) || is_aliased) {
     return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
@@ -671,9 +676,6 @@ std::expected<void, PressureFailure> WriteBatchValues(
   const std::uint64_t loaded_values_needed = std::uint64_t{state.max_loaded_blocks} * values_per_block;
   if (loaded.size() < loaded_values_needed) {
     return std::unexpected(ToBadInput(loaded_values_needed, loaded.size()));
-  }
-  if (!state.loaded_piece.has_value() || state.loaded_batch == grid::kNoIndex) {
-    return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
   }
   const grid::GridPiece& piece = *state.loaded_piece;
   const std::uint32_t loaded_block_count = piece.grid().counts().cell_blocks;
@@ -712,6 +714,9 @@ std::expected<void, PressureFailure> ReadBatchValues(
       context.has_value()) {
     return std::unexpected(*context);
   }
+  if (!state.loaded_piece.has_value() || state.loaded_batch == grid::kNoIndex) {
+    return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
+  }
   const bool is_aliased = whole.data() == loaded.data() && whole.size() > 0;
   if (!IsValuesPerBlockKnown(values_per_block) || is_aliased) {
     return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
@@ -723,9 +728,6 @@ std::expected<void, PressureFailure> ReadBatchValues(
   const std::uint64_t loaded_values_needed = std::uint64_t{state.max_loaded_blocks} * values_per_block;
   if (loaded.size() < loaded_values_needed) {
     return std::unexpected(ToBadInput(loaded_values_needed, loaded.size()));
-  }
-  if (!state.loaded_piece.has_value() || state.loaded_batch == grid::kNoIndex) {
-    return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
   }
   const grid::GridPiece& piece = *state.loaded_piece;
   assert(IsRangeOneRunInBothGrids(piece) && "the range is one run of both grids");
@@ -759,11 +761,11 @@ std::expected<std::uint32_t, PressureFailure> WriteBatchGroups(
       context.has_value()) {
     return std::unexpected(*context);
   }
-  if (whole_begin_of_block.run_on() != state.run_on || loaded_begin_of_block.run_on() != state.run_on
-      || (whole.data() == loaded.data() && whole.size() > 0)) {
+  if (!state.loaded_piece.has_value() || state.loaded_batch == grid::kNoIndex) {
     return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
   }
-  if (!state.loaded_piece.has_value() || state.loaded_batch == grid::kNoIndex) {
+  if (whole_begin_of_block.run_on() != state.run_on || loaded_begin_of_block.run_on() != state.run_on
+      || (whole.data() == loaded.data() && whole.size() > 0)) {
     return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
   }
   const grid::GridPiece& piece = *state.loaded_piece;
@@ -811,7 +813,7 @@ std::expected<std::uint32_t, PressureFailure> WriteBatchGroups(
     return std::unexpected(ToPressureFailure(sent.error(), item_bytes));
   }
   state.copy_report.copy_elapsed_seconds += ComputeSecondsSince(start);
-  state.copy_report.bytes_to_processor += item_bytes + (loaded_offsets_needed * kBlockIndexBytes);
+  state.copy_report.bytes_to_processor += item_bytes + (loaded_offsets_needed * sizeof(std::uint32_t));
   return static_cast<std::uint32_t>(item_count);
 }
 
@@ -828,11 +830,11 @@ std::expected<void, PressureFailure> ReadBatchGroups(
       context.has_value()) {
     return std::unexpected(*context);
   }
-  if (whole_begin_of_block.run_on() != state.run_on || loaded_begin_of_block.run_on() != state.run_on
-      || (whole.data() == loaded.data() && whole.size() > 0)) {
+  if (!state.loaded_piece.has_value() || state.loaded_batch == grid::kNoIndex) {
     return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
   }
-  if (!state.loaded_piece.has_value() || state.loaded_batch == grid::kNoIndex) {
+  if (whole_begin_of_block.run_on() != state.run_on || loaded_begin_of_block.run_on() != state.run_on
+      || (whole.data() == loaded.data() && whole.size() > 0)) {
     return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
   }
   const grid::GridPiece& piece = *state.loaded_piece;

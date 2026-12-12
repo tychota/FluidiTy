@@ -4,6 +4,7 @@
 
 #include "fluidity/pressure/solve_batches.h"
 
+#include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 
 #include <array>
@@ -79,8 +80,6 @@ std::unique_ptr<CutScene> BuildCutSceneOnce() {
   return scene;
 }
 
-// NOLINTBEGIN(bugprone-easily-swappable-parameters)
-// clang-tidy: a size and a value, each named for what it is.
 // The cut, built the first time a test asks and kept for the program: one cut costs about 0.5 s in the debug build.
 // A test loads the batch it needs and resets the copy report first, so none depends on what an earlier one left.
 CutScene& BuildSharedCutScene() {
@@ -88,6 +87,8 @@ CutScene& BuildSharedCutScene() {
   return *scene;
 }
 
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a size and a value, each named for what it is.
 // An array of `size` doubles that count up from `first_value`, so no two places hold the same value.
 Buffer<double> BuildCountingDoubles(std::size_t size, double first_value) {
   std::expected<Buffer<double>, BufferError> built = BuildBuffer<double>(RunOn::kCpu, size);
@@ -117,16 +118,35 @@ Buffer<std::uint32_t> BuildZeroUint32s(std::size_t size) {
   return std::move(*built);
 }
 
-void ApplyLoadOfBatch(SolveBatches& batches, std::uint32_t batch) {
+// Loads `batch` and says whether it is the batch loaded now. A caller asserts the result, so a failed load stops the
+// test before it reads the loaded piece.
+[[nodiscard]] bool ApplyLoadOfBatch(SolveBatches& batches, std::uint32_t batch) {
   const std::expected<void, PressureFailure> loaded = LoadSolveBatch(nullptr, batch, batches);
-  ASSERT_TRUE(loaded.has_value());
-  ASSERT_EQ(batches.loaded_batch(), batch);
+  EXPECT_TRUE(loaded.has_value());
+  return loaded.has_value() && batches.loaded_batch() == batch;
 }
 
-// Whether whole block `block` is in the range of `piece`.
-bool ComputeIsBlockInRange(const grid::GridPiece& piece, std::uint32_t block) {
-  const grid::CellBlockRange range = piece.range_in_whole_grid();
+// Whether whole block `block` is in `range`, a range of the cut.
+bool ComputeIsBlockInRange(const grid::CellBlockRange& range, std::uint32_t block) {
   return block >= range.first_block && block < range.first_block + range.block_count;
+}
+
+// The loaded block that holds whole block `block`, found through the piece map; the piece's block count when the piece
+// does not hold it.
+std::uint32_t FindLoadedBlockOfWholeBlock(const grid::GridPiece& piece, std::uint32_t block) {
+  const std::span<const grid::CellBlockIndex> piece_map = piece.block_in_whole_grid();
+  for (std::uint32_t loaded_block = 0; loaded_block < piece_map.size(); ++loaded_block) {
+    if (piece_map[loaded_block].value == block) {
+      return loaded_block;
+    }
+  }
+  return static_cast<std::uint32_t>(piece_map.size());
+}
+
+// Checks that the piece's range in the whole grid is the batch's range of the cut.
+void CheckPieceRangeIsBatchRange(const grid::GridPiece& piece, const grid::CellBlockRange& batch_range) {
+  EXPECT_EQ(piece.range_in_whole_grid().first_block, batch_range.first_block);
+  EXPECT_EQ(piece.range_in_whole_grid().block_count, batch_range.block_count);
 }
 
 // Checks that every loaded block of `loaded` holds the values of the whole block that the piece map names.
@@ -151,7 +171,7 @@ TEST(WriteBatchValues, LoadedBlocksEqualWholeBlocksThroughTheMap) {
   CutScene* const scene = &BuildSharedCutScene();
   ResetSolveCopyReport(*scene->batches);
   for (std::uint32_t batch = 0; batch < kBatchCount; ++batch) {
-    ApplyLoadOfBatch(*scene->batches, batch);
+    ASSERT_TRUE(ApplyLoadOfBatch(*scene->batches, batch));
     for (const std::uint32_t values_per_block : kValuesPerBlockKinds) {
       const Buffer<double> whole = BuildCountingDoubles(std::size_t{kBlockCount} * values_per_block, 0.5);
       Buffer<double> loaded = BuildConstantDoubles(std::size_t{kMaxLoadedBlocks} * values_per_block, kUntouched);
@@ -162,16 +182,21 @@ TEST(WriteBatchValues, LoadedBlocksEqualWholeBlocksThroughTheMap) {
 }
 
 // Checks that the whole array holds the loaded values in the range's blocks and `kUntouched` everywhere else.
+// The range blocks are those of `batch_range`, the cut's range of the batch, and each is found in the piece through
+// the piece map, not through the piece's own range.
 void CheckOnlyRangeBlocksWritten(
     const grid::GridPiece& piece,
+    const grid::CellBlockRange& batch_range,
     const Buffer<double>& loaded,
     const Buffer<double>& whole
 ) {
-  const grid::CellBlockRange range_in_piece = piece.range();
-  const grid::CellBlockRange range_in_whole_grid = piece.range_in_whole_grid();
+  CheckPieceRangeIsBatchRange(piece, batch_range);
   for (std::uint32_t block = 0; block < kBlockCount; ++block) {
-    const std::uint32_t loaded_block = range_in_piece.first_block + block - range_in_whole_grid.first_block;
-    const bool is_in_range = ComputeIsBlockInRange(piece, block);
+    const bool is_in_range = ComputeIsBlockInRange(batch_range, block);
+    const std::uint32_t loaded_block = FindLoadedBlockOfWholeBlock(piece, block);
+    if (is_in_range) {
+      ASSERT_LT(loaded_block, piece.grid().counts().cell_blocks);
+    }
     for (std::uint32_t place = 0; place < kCellPlacesPerBlock; ++place) {
       const double expected = is_in_range ? loaded.data()[(loaded_block * kCellPlacesPerBlock) + place] : kUntouched;
       EXPECT_EQ(whole.data()[(std::size_t{block} * kCellPlacesPerBlock) + place], expected);
@@ -185,21 +210,22 @@ TEST(ReadBatchValues, WritesRangeBlocksOnly) {
   CutScene* const scene = &BuildSharedCutScene();
   ResetSolveCopyReport(*scene->batches);
   for (std::uint32_t batch = 0; batch < kBatchCount; ++batch) {
-    ApplyLoadOfBatch(*scene->batches, batch);
+    ASSERT_TRUE(ApplyLoadOfBatch(*scene->batches, batch));
     const Buffer<double> loaded = BuildCountingDoubles(std::size_t{kMaxLoadedBlocks} * kCellPlacesPerBlock, 1000.0);
     Buffer<double> whole = BuildConstantDoubles(std::size_t{kBlockCount} * kCellPlacesPerBlock, kUntouched);
     ASSERT_TRUE(ReadBatchValues(loaded, kCellPlacesPerBlock, *scene->batches, whole).has_value());
-    CheckOnlyRangeBlocksWritten(scene->batches->loaded_piece(), loaded, whole);
+    CheckOnlyRangeBlocksWritten(scene->batches->loaded_piece(), scene->batches->range(batch), loaded, whole);
   }
 }
 
 // The mutation that the test above must catch: writing the whole loaded piece back through the piece map, border
-// blocks included, changes whole values outside the range, which is what WritesRangeBlocksOnly sees.
+// blocks included, changes whole values outside the range. The real checker runs on the mutant and must report it.
 TEST(ReadBatchValues, WritingBackTheWholePieceChangesValuesOutsideTheRange) {
   CutScene* const scene = &BuildSharedCutScene();
   ResetSolveCopyReport(*scene->batches);
-  ApplyLoadOfBatch(*scene->batches, 1);
+  ASSERT_TRUE(ApplyLoadOfBatch(*scene->batches, 1));
   const grid::GridPiece& piece = scene->batches->loaded_piece();
+  const grid::CellBlockRange batch_range = scene->batches->range(1);
   const Buffer<double> loaded = BuildCountingDoubles(std::size_t{kMaxLoadedBlocks} * kCellPlacesPerBlock, 1000.0);
   Buffer<double> whole = BuildConstantDoubles(std::size_t{kBlockCount} * kCellPlacesPerBlock, kUntouched);
   const std::span<const grid::CellBlockIndex> piece_map = piece.block_in_whole_grid();
@@ -211,10 +237,22 @@ TEST(ReadBatchValues, WritingBackTheWholePieceChangesValuesOutsideTheRange) {
   }
   std::size_t changed_outside_range = 0;
   for (std::size_t place = 0; place < whole.size(); ++place) {
-    const bool is_in_range = ComputeIsBlockInRange(piece, static_cast<std::uint32_t>(place / kCellPlacesPerBlock));
+    const bool is_in_range =
+        ComputeIsBlockInRange(batch_range, static_cast<std::uint32_t>(place / kCellPlacesPerBlock));
     changed_outside_range += (!is_in_range && whole.data()[place] != kUntouched) ? 1 : 0;
   }
   EXPECT_GT(changed_outside_range, 0U);
+  // The checker itself fails on the mutant: it reports at least one failure, which the fake reporter keeps away from
+  // the test's own result.
+  testing::TestPartResultArray caught_failures;
+  {
+    const testing::ScopedFakeTestPartResultReporter reporter(
+        testing::ScopedFakeTestPartResultReporter::INTERCEPT_ONLY_CURRENT_THREAD,
+        &caught_failures
+    );
+    CheckOnlyRangeBlocksWritten(piece, batch_range, loaded, whole);
+  }
+  EXPECT_GT(caught_failures.size(), 0);
 }
 
 // Items per whole block: 0 to 5, by the block's index.
@@ -272,7 +310,7 @@ TEST(WriteBatchGroups, ItemsOfLoadedBlocksInPieceOrder) {
   Buffer<std::uint32_t> loaded_items = BuildZeroUint32s(std::size_t{kMaxLoadedBlocks} * 5);
   Buffer<std::uint32_t> loaded_begin = BuildZeroUint32s(kMaxLoadedBlocks + 1);
   for (std::uint32_t batch = 0; batch < kBatchCount; ++batch) {
-    ApplyLoadOfBatch(*scene->batches, batch);
+    ASSERT_TRUE(ApplyLoadOfBatch(*scene->batches, batch));
     const std::expected<std::uint32_t, PressureFailure> item_count =
         WriteBatchGroups(whole.items, whole.begin_of_block, *scene->batches, loaded_items, loaded_begin);
     ASSERT_TRUE(item_count.has_value());
@@ -283,18 +321,22 @@ TEST(WriteBatchGroups, ItemsOfLoadedBlocksInPieceOrder) {
 }
 
 // Checks that the whole items hold the loaded items (5000 + loaded index) in the range's blocks and 0 elsewhere.
+// The range is the cut's range of the batch, and each range block is found in the piece through the piece map.
 void CheckOnlyRangeItemsWritten(
     const grid::GridPiece& piece,
+    const grid::CellBlockRange& batch_range,
     const WholeGroups& whole,
     const Buffer<std::uint32_t>& loaded_begin_of_block
 ) {
-  const grid::CellBlockRange range_in_piece = piece.range();
-  const grid::CellBlockRange range_in_whole_grid = piece.range_in_whole_grid();
+  CheckPieceRangeIsBatchRange(piece, batch_range);
   for (std::uint32_t block = 0; block < kBlockCount; ++block) {
-    const std::uint32_t loaded_block = range_in_piece.first_block + block - range_in_whole_grid.first_block;
+    const bool is_in_range = ComputeIsBlockInRange(batch_range, block);
+    const std::uint32_t loaded_block = FindLoadedBlockOfWholeBlock(piece, block);
+    if (is_in_range) {
+      ASSERT_LT(loaded_block, piece.grid().counts().cell_blocks);
+    }
     for (std::uint32_t item = 0; item < ComputeItemCountOfBlock(block); ++item) {
-      const std::uint32_t expected =
-          ComputeIsBlockInRange(piece, block) ? 5000 + loaded_begin_of_block.data()[loaded_block] + item : 0;
+      const std::uint32_t expected = is_in_range ? 5000 + loaded_begin_of_block.data()[loaded_block] + item : 0;
       EXPECT_EQ(whole.items.data()[whole.begin_of_block.data()[block] + item], expected);
     }
   }
@@ -308,7 +350,7 @@ TEST(ReadBatchGroups, WritesRangeItemsOnly) {
   const WholeGroups original = BuildWholeGroups();
   Buffer<std::uint32_t> loaded_items = BuildZeroUint32s(std::size_t{kMaxLoadedBlocks} * 5);
   Buffer<std::uint32_t> loaded_begin = BuildZeroUint32s(kMaxLoadedBlocks + 1);
-  ApplyLoadOfBatch(*scene->batches, 1);
+  ASSERT_TRUE(ApplyLoadOfBatch(*scene->batches, 1));
   const grid::GridPiece& piece = scene->batches->loaded_piece();
   ASSERT_TRUE(
       WriteBatchGroups(original.items, original.begin_of_block, *scene->batches, loaded_items, loaded_begin).has_value()
@@ -323,7 +365,7 @@ TEST(ReadBatchGroups, WritesRangeItemsOnly) {
   ASSERT_TRUE(
       ReadBatchGroups(loaded_items, loaded_begin, *scene->batches, whole.items, whole.begin_of_block).has_value()
   );
-  CheckOnlyRangeItemsWritten(piece, whole, loaded_begin);
+  CheckOnlyRangeItemsWritten(piece, scene->batches->range(1), whole, loaded_begin);
 }
 
 // A loaded block that gained an item no longer matches the whole begin offsets: the items would move between blocks.
@@ -333,7 +375,7 @@ TEST(ReadBatchGroups, ItemCountChangedInARangeBlock_IsBadInput) {
   WholeGroups whole = BuildWholeGroups();
   Buffer<std::uint32_t> loaded_items = BuildZeroUint32s(std::size_t{kMaxLoadedBlocks} * 5);
   Buffer<std::uint32_t> loaded_begin = BuildZeroUint32s(kMaxLoadedBlocks + 1);
-  ApplyLoadOfBatch(*scene->batches, 1);
+  ASSERT_TRUE(ApplyLoadOfBatch(*scene->batches, 1));
   ASSERT_TRUE(
       WriteBatchGroups(whole.items, whole.begin_of_block, *scene->batches, loaded_items, loaded_begin).has_value()
   );
@@ -347,7 +389,7 @@ TEST(ReadBatchGroups, ItemCountChangedInARangeBlock_IsBadInput) {
 TEST(WriteBatchValues, WholeTooShort_IsBadInput) {
   CutScene* const scene = &BuildSharedCutScene();
   ResetSolveCopyReport(*scene->batches);
-  ApplyLoadOfBatch(*scene->batches, 0);
+  ASSERT_TRUE(ApplyLoadOfBatch(*scene->batches, 0));
   const std::size_t whole_size = std::size_t{kBlockCount} * kCellPlacesPerBlock;
   const Buffer<double> short_whole = BuildCountingDoubles(whole_size - 1, 0.5);
   Buffer<double> loaded = BuildConstantDoubles(std::size_t{kMaxLoadedBlocks} * kCellPlacesPerBlock, 0.0);
@@ -387,7 +429,7 @@ TEST(WriteBatchValues, NoBatchLoaded_IsBadInput) {
 TEST(LoadSolveBatch, CancelSet_IsCancelledAndLoadsNothing) {
   CutScene* const scene = &BuildSharedCutScene();
   ResetSolveCopyReport(*scene->batches);
-  ApplyLoadOfBatch(*scene->batches, 1);
+  ASSERT_TRUE(ApplyLoadOfBatch(*scene->batches, 1));
   const std::uint32_t loads_before = ReadSolveCopyReport(*scene->batches).batch_loads;
   const std::atomic<bool> cancel_requested{true};
   const std::expected<void, PressureFailure> loaded = LoadSolveBatch(&cancel_requested, 2, *scene->batches);
@@ -404,62 +446,48 @@ TEST(LoadSolveBatch, CancelSet_IsCancelledAndLoadsNothing) {
 TEST(LoadSolveBatch, BatchOutOfRange_IsBadInputAndLoadsNothing) {
   CutScene* const scene = &BuildSharedCutScene();
   ResetSolveCopyReport(*scene->batches);
-  ApplyLoadOfBatch(*scene->batches, 1);
+  ASSERT_TRUE(ApplyLoadOfBatch(*scene->batches, 1));
   const std::expected<void, PressureFailure> loaded = LoadSolveBatch(nullptr, kBatchCount, *scene->batches);
   ASSERT_FALSE(loaded.has_value());
   EXPECT_EQ(loaded.error().error, PressureError::kBadInput);
   EXPECT_EQ(scene->batches->loaded_batch(), grid::kNoIndex);
 }
 
-// The bytes one load, one write of cell-place values and one read back of the batch last loaded count: a write moves
-// every loaded block's 64 doubles to the processor, a read moves the range's, and a load reads back the 4-byte index
-// of each border block.
-struct ExpectedBytes {
-  std::uint64_t to_processor = 0;
-  std::uint64_t from_processor = 0;
-};
-
-ExpectedBytes ComputeBytesOfOneBatch(const SolveBatches& batches, std::uint32_t batch) {
-  const std::uint32_t loaded_blocks = batches.loaded_piece().grid().counts().cell_blocks;
-  const std::uint32_t range_blocks = batches.range(batch).block_count;
-  return {
-      .to_processor = std::uint64_t{loaded_blocks} * kCellPlacesPerBlock * sizeof(double),
-      .from_processor = (std::uint64_t{range_blocks} * kCellPlacesPerBlock * sizeof(double))
-          + (std::uint64_t{loaded_blocks - range_blocks} * sizeof(std::uint32_t)),
-  };
-}
+// The loaded blocks of each batch of the cut: the end batches have a border on one side only (16 + 4), the middle
+// ones on both (4 + 16 + 4), and 24 is the limit.
+constexpr std::array<std::uint32_t, kBatchCount> kLoadedBlocksOfBatch = {20, 24, 24, 20};
 
 // Runs two sweeps over the 4 batches, each load followed by one write of cell-place values and one read back, and
-// returns the bytes computed from the piece sizes.
-ExpectedBytes ApplyTwoSweeps(SolveBatches& batches) {
+// checks the loaded block count of each batch against kLoadedBlocksOfBatch.
+void ApplyTwoSweeps(SolveBatches& batches) {
   const Buffer<double> whole_source = BuildCountingDoubles(std::size_t{kBlockCount} * kCellPlacesPerBlock, 0.5);
   Buffer<double> loaded = BuildConstantDoubles(std::size_t{kMaxLoadedBlocks} * kCellPlacesPerBlock, 0.0);
   Buffer<double> whole_target = BuildConstantDoubles(std::size_t{kBlockCount} * kCellPlacesPerBlock, 0.0);
-  ExpectedBytes expected;
   for (std::uint32_t load = 0; load < 2 * kBatchCount; ++load) {
     const std::uint32_t batch = load % kBatchCount;
-    ApplyLoadOfBatch(batches, batch);
+    ASSERT_TRUE(ApplyLoadOfBatch(batches, batch));
+    EXPECT_EQ(batches.loaded_piece().grid().counts().cell_blocks, kLoadedBlocksOfBatch[batch]);
     const bool is_written = WriteBatchValues(whole_source, kCellPlacesPerBlock, batches, loaded).has_value();
     const bool is_read = ReadBatchValues(loaded, kCellPlacesPerBlock, batches, whole_target).has_value();
     EXPECT_TRUE(is_written && is_read);
-    const ExpectedBytes batch_bytes = ComputeBytesOfOneBatch(batches, batch);
-    expected.to_processor += batch_bytes.to_processor;
-    expected.from_processor += batch_bytes.from_processor;
   }
-  return expected;
 }
 
-// Two sweeps of 4 batches: 8 loads, 2 sweeps, and the bytes of each direction as computed from the piece sizes.
+// Two sweeps of 4 batches: 8 loads, 2 sweeps, and the bytes of each direction, pinned as numbers worked out by hand:
+//   to the processor: the loaded blocks of the 4 batches sum to 20 + 24 + 24 + 20 = 88; each block is 64 doubles of
+//     8 bytes, so a sweep writes 88 * 64 * 8 = 45056 bytes, and two sweeps 90112.
+//   from the processor: a sweep reads back the 64 range blocks, 64 * 64 * 8 = 32768 bytes, and each load reads the
+//     4-byte index of each border block, (88 - 64) * 4 = 96 bytes: 32864 per sweep, 65728 over two.
 TEST(ReadSolveCopyReport, CountsLoadsSweepsAndBytes) {
   CutScene* const scene = &BuildSharedCutScene();
   ResetSolveCopyReport(*scene->batches);
   EXPECT_EQ(ReadSolveCopyReport(*scene->batches).batch_loads, 0U);
-  const ExpectedBytes expected = ApplyTwoSweeps(*scene->batches);
+  ApplyTwoSweeps(*scene->batches);
   const SolveCopyReport& report = ReadSolveCopyReport(*scene->batches);
   EXPECT_EQ(report.batch_loads, 2 * kBatchCount);
   EXPECT_EQ(report.sweep_count, 2U);
-  EXPECT_EQ(report.bytes_to_processor, expected.to_processor);
-  EXPECT_EQ(report.bytes_from_processor, expected.from_processor);
+  EXPECT_EQ(report.bytes_to_processor, 90112U);
+  EXPECT_EQ(report.bytes_from_processor, 65728U);
   EXPECT_EQ(report.bytes_within_processor, 0U);
   EXPECT_GE(report.copy_elapsed_seconds, 0.0);
 }
@@ -467,11 +495,104 @@ TEST(ReadSolveCopyReport, CountsLoadsSweepsAndBytes) {
 TEST(ResetSolveCopyReport, AfterLoads_CountsNothing) {
   CutScene* const scene = &BuildSharedCutScene();
   ResetSolveCopyReport(*scene->batches);
-  ApplyLoadOfBatch(*scene->batches, 0);
+  ASSERT_TRUE(ApplyLoadOfBatch(*scene->batches, 0));
   ResetSolveCopyReport(*scene->batches);
   EXPECT_EQ(ReadSolveCopyReport(*scene->batches).batch_loads, 0U);
   EXPECT_EQ(ReadSolveCopyReport(*scene->batches).sweep_count, 0U);
   EXPECT_EQ(ReadSolveCopyReport(*scene->batches).bytes_from_processor, 0U);
+}
+
+// A small cut of one layer: 4 blocks in a range of 4, no border, so a cut and a load cost little.
+constexpr std::uint32_t kSmallBlockCount = 4;
+constexpr std::uint32_t kLargeBlockCount = 8;
+
+struct SmallScene {
+  grid::TestGrid small_grid;
+  grid::TestGrid large_grid;
+  RunMemory run_memory;
+  std::unique_ptr<SolveBatches> batches;
+};
+
+std::unique_ptr<SmallScene> BuildSmallScene() {
+  std::expected<grid::TestGrid, grid::GridFailure> small_grid =
+      BuildTallBoxGrid(RunOn::kCpu, 0.1, {.x = 8, .y = 8, .z = 4});
+  std::expected<grid::TestGrid, grid::GridFailure> large_grid =
+      BuildTallBoxGrid(RunOn::kCpu, 0.1, {.x = 8, .y = 8, .z = 8});
+  EXPECT_TRUE(small_grid.has_value() && large_grid.has_value());
+  EXPECT_EQ(small_grid->grid.counts().cell_blocks, kSmallBlockCount);
+  EXPECT_EQ(large_grid->grid.counts().cell_blocks, kLargeBlockCount);
+  const std::vector<MemoryEstimateEntry> estimate =
+      BuildSolveBatchesMemoryEstimate(RunOn::kCpu, kSmallBlockCount, kSmallBlockCount);
+  std::expected<RunMemory, BufferError> run_memory = BuildRunMemory(RunOn::kCpu, ComputeBothKindsBytes(estimate));
+  EXPECT_TRUE(run_memory.has_value());
+  auto scene = std::make_unique<SmallScene>(SmallScene{
+      .small_grid = std::move(*small_grid),
+      .large_grid = std::move(*large_grid),
+      .run_memory = std::move(*run_memory),
+      .batches = nullptr,
+  });
+  std::expected<SolveBatches, PressureFailure> built = BuildSolveBatches(
+      RunOn::kCpu,
+      kSmallBlockCount,
+      kSmallBlockCount,
+      kOneWidth,
+      scene->run_memory,
+      scene->run_memory
+  );
+  EXPECT_TRUE(built.has_value());
+  scene->batches = std::make_unique<SolveBatches>(std::move(*built));
+  return scene;
+}
+
+// The two value copies, on arrays large enough for the bound grid, give kBadInput when no batch is loaded.
+void CheckValueCopiesAreBadInput(SolveBatches& batches) {
+  const Buffer<double> whole = BuildCountingDoubles(std::size_t{kLargeBlockCount} * 240, 0.5);
+  Buffer<double> loaded = BuildConstantDoubles(std::size_t{kSmallBlockCount} * 240, 0.0);
+  const std::expected<void, PressureFailure> written = WriteBatchValues(whole, 64, batches, loaded);
+  ASSERT_FALSE(written.has_value());
+  EXPECT_EQ(written.error().error, PressureError::kBadInput);
+  Buffer<double> whole_target = BuildConstantDoubles(std::size_t{kLargeBlockCount} * 240, 0.0);
+  const std::expected<void, PressureFailure> read = ReadBatchValues(loaded, 64, batches, whole_target);
+  ASSERT_FALSE(read.has_value());
+  EXPECT_EQ(read.error().error, PressureError::kBadInput);
+}
+
+// The two group copies give kBadInput when no batch is loaded.
+void CheckGroupCopiesAreBadInput(SolveBatches& batches) {
+  WholeGroups groups = BuildWholeGroups();
+  Buffer<std::uint32_t> loaded_items = BuildZeroUint32s(std::size_t{kSmallBlockCount} * 5);
+  Buffer<std::uint32_t> loaded_begin = BuildZeroUint32s(kSmallBlockCount + 1);
+  const std::expected<std::uint32_t, PressureFailure> items_written =
+      WriteBatchGroups(groups.items, groups.begin_of_block, batches, loaded_items, loaded_begin);
+  ASSERT_FALSE(items_written.has_value());
+  EXPECT_EQ(items_written.error().error, PressureError::kBadInput);
+  const std::expected<void, PressureFailure> items_read =
+      ReadBatchGroups(loaded_items, loaded_begin, batches, groups.items, groups.begin_of_block);
+  ASSERT_FALSE(items_read.has_value());
+  EXPECT_EQ(items_read.error().error, PressureError::kBadInput);
+}
+
+// All four copies must give kBadInput, and must not read the bound grid first (it is null before a cut and after a
+// failed one).
+void CheckAllFourCopiesAreBadInput(SolveBatches& batches) {
+  CheckValueCopiesAreBadInput(batches);
+  CheckGroupCopiesAreBadInput(batches);
+}
+
+TEST(WriteBatchValues, NoCutYet_AllFourCopiesAreBadInput) {
+  const std::unique_ptr<SmallScene> scene = BuildSmallScene();
+  CheckAllFourCopiesAreBadInput(*scene->batches);
+}
+
+// The grid of a failed ApplySolveBatches is unbound, though the piece of the batch loaded before is still held.
+TEST(WriteBatchValues, AfterFailedApply_AllFourCopiesAreBadInput) {
+  const std::unique_ptr<SmallScene> scene = BuildSmallScene();
+  ASSERT_TRUE(ApplySolveBatches(scene->small_grid.grid, *scene->batches).has_value());
+  ASSERT_TRUE(ApplyLoadOfBatch(*scene->batches, 0));
+  const std::expected<void, PressureFailure> applied = ApplySolveBatches(scene->large_grid.grid, *scene->batches);
+  ASSERT_FALSE(applied.has_value());
+  EXPECT_EQ(applied.error().error, PressureError::kBadInput);
+  CheckAllFourCopiesAreBadInput(*scene->batches);
 }
 
 }  // namespace
