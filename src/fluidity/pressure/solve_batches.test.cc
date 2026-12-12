@@ -167,6 +167,69 @@ TEST(ApplySolveBatches, TwoWidths_RangesCoverEveryBlockOnceAndFitTheLoadedPiece)
   CheckColumnCut(kTwoWidths, kMostLoadedByOneBlockAtTwoWidths);
 }
 
+// The ranges of `batches` as first block and block count, in order.
+std::vector<grid::CellBlockRange> FindRangesOf(const SolveBatches& batches) {
+  std::vector<grid::CellBlockRange> ranges;
+  ranges.reserve(batches.batch_count());
+  for (std::uint32_t batch = 0; batch < batches.batch_count(); ++batch) {
+    ranges.push_back(batches.range(batch));
+  }
+  return ranges;
+}
+
+// Says whether two cuts have the same ranges, each with its first block and block count.
+bool ComputeIsSameCut(std::span<const grid::CellBlockRange> first, std::span<const grid::CellBlockRange> second) {
+  if (first.size() != second.size()) {
+    return false;
+  }
+  for (std::size_t index = 0; index < first.size(); ++index) {
+    if (first[index].first_block != second[index].first_block
+        || first[index].block_count != second[index].block_count) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// A column of 8 blocks, one in each layer, with a loaded piece of 5 blocks. A range of one block loads 5 at two widths
+// (itself, one block each way and one more each way), so the cut of two widths is 8 ranges of one block. At one width
+// a range loads its blocks and one block each way, at most 2 + blocks, so a range of 4 blocks fits: one layer applied
+// once cuts {0, 4} and {4, 4}. The two cuts differ, which is what a second width changes.
+constexpr std::uint32_t kEightBlocks = 8;
+constexpr std::uint32_t kFiveLoaded = 5;
+
+TEST(ApplySolveBatches, EightBlockColumnInFiveLoaded_TwoWidthsCutByOneBlock) {
+  const grid::TestGrid column = BuildColumn(kEightBlocks);
+  const std::unique_ptr<HeldBatches> held = BuildHeldBatches(kEightBlocks, kFiveLoaded, kTwoWidths);
+  ASSERT_TRUE(ApplySolveBatches(column.grid, *held->batches).has_value());
+  EXPECT_EQ(held->batches->blocks_per_range(), 1U);
+  const std::vector<grid::CellBlockRange> cut = FindRangesOf(*held->batches);
+  ASSERT_EQ(cut.size(), 8U);
+  for (std::uint32_t block = 0; block < kEightBlocks; ++block) {
+    EXPECT_EQ(cut[block].first_block, block);
+    EXPECT_EQ(cut[block].block_count, 1U);
+  }
+}
+
+TEST(ApplySolveBatches, EightBlockColumnInFiveLoaded_OneWidthCutByFourBlocks_NotTheCutOfTwoWidths) {
+  const grid::TestGrid column = BuildColumn(kEightBlocks);
+  const std::unique_ptr<HeldBatches> held = BuildHeldBatches(kEightBlocks, kFiveLoaded, kOneWidth);
+  ASSERT_TRUE(ApplySolveBatches(column.grid, *held->batches).has_value());
+  EXPECT_EQ(held->batches->blocks_per_range(), 4U);
+  const std::vector<grid::CellBlockRange> cut = FindRangesOf(*held->batches);
+  const std::vector<grid::CellBlockRange> expected_cut = {
+      {.first_block = 0, .block_count = 4},
+      {.first_block = 4, .block_count = 4},
+  };
+  EXPECT_TRUE(ComputeIsSameCut(cut, expected_cut));
+  std::vector<grid::CellBlockRange> one_block_cut;
+  one_block_cut.reserve(kEightBlocks);
+  for (std::uint32_t block = 0; block < kEightBlocks; ++block) {
+    one_block_cut.push_back({.first_block = block, .block_count = 1});
+  }
+  EXPECT_FALSE(ComputeIsSameCut(cut, one_block_cut));
+}
+
 TEST(ApplySolveBatches, GridBiggerThanTheRoomIsBadInput) {
   const grid::TestGrid column = BuildColumn(kColumnBlockCount);
   const std::unique_ptr<HeldBatches> held = BuildHeldBatches(kColumnBlockCount - 1, kColumnLoadedBlocks, kOneWidth);

@@ -17,6 +17,7 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/grid/border_block_steps.h"
 #include "fluidity/grid/cell_block_range.h"
+#include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/staggered_grid.h"
@@ -513,12 +514,64 @@ TEST(ApplySolveBatches, LargestRangeIsChosen) {
 }
 
 TEST(ApplySolveBatches, OneLayerForTwoWidths_DiffersFromTheCutAndIsNamed) {
-  // The reject: on some grids the cut of two widths differs from one layer applied once, and the checker names that cut
-  // "one layer for two widths".
+  // On these 100 grids the cut of one layer differs from the cut of two widths only where no two-width cut exists, so
+  // the counts below only show that the checker names it; the fixed column of EightBlockColumnInFiveLoaded carries the
+  // reject.
   const auto& [one_width_counts, two_width_counts] = FindCountsWithProduction();
   EXPECT_GT(two_width_counts.apply_one_layer_differs_count, 0);
   EXPECT_EQ(two_width_counts.apply_one_layer_not_named_count, 0);
   EXPECT_EQ(one_width_counts.apply_one_layer_differs_count, 0);
+}
+
+// The fixed column that carries the reject of one layer for two widths: 8 blocks, one in each layer, as
+// solve_batches.test.cc builds it, with a loaded piece of 5 blocks. At two widths a range of one block loads 5, so the
+// cut is 8 ranges of one block; one layer applied once lets a range of 4 blocks load 5, so it cuts {0, 4} and {4, 4}.
+//
+// On the 100 random grids above, the cut of one layer differs from the cut of two widths only where no two-width cut
+// exists, so those grids do not show a one-layer cut that is wrong and still a cut; this column does.
+// The active cells of a column of 4 x 4 x `layer_count` size-level-0 cells, in no order the grid depends on.
+std::vector<grid::CellId> BuildColumnCells(std::int32_t layer_count) {
+  std::vector<grid::CellId> cells;
+  for (std::int32_t layer_z = 0; layer_z < layer_count; ++layer_z) {
+    for (std::int32_t cell_y = 0; cell_y < 4; ++cell_y) {
+      for (std::int32_t cell_x = 0; cell_x < 4; ++cell_x) {
+        cells.push_back(grid::ToCellId(grid::SizeLevel{0}, {.x = cell_x, .y = cell_y, .z = layer_z}));
+      }
+    }
+  }
+  return cells;
+}
+
+TEST(ApplySolveBatches, EightBlockColumnInFiveLoaded_OneLayerForTwoWidthsIsNamed) {
+  constexpr std::uint32_t kLoadedBlocks = 5;
+  constexpr std::int32_t kColumnHeightInCells = 4 * 8;
+  const std::expected<grid::TestGrid, grid::GridFailure> column =
+      BuildTallBoxGrid(RunOn::kCpu, 0.1, {.x = 4, .y = 4, .z = kColumnHeightInCells});
+  ASSERT_TRUE(column.has_value());
+  const grid::StaggeredGrid& staggered_grid = column->grid;
+  ASSERT_EQ(staggered_grid.all_blocks().block_count, 8U);
+  const grid::GridFrame frame = {
+      .origin = {.x = 0.0, .y = 0.0, .z = 0.0},
+      .biggest_cell_width = 0.1,
+      .size_level_count = 1,
+  };
+  const grid::GeometricGrid geometry(frame, BuildColumnCells(kColumnHeightInCells));
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  const BatchCutGrid cut_grid = BuildBatchCutGrid(geometry, tables);
+  const std::vector<grid::CellBlockRange> reference =
+      FindBatchCut(staggered_grid, cut_grid, BatchBorderRule::kReadBlocks, kLoadedBlocks, 2);
+  ASSERT_EQ(reference.size(), 8U);
+  const AppliedCut two_width_cut = ApplyCut(staggered_grid, kLoadedBlocks, 2);
+  ASSERT_TRUE(two_width_cut.is_applied);
+  EXPECT_TRUE(ComputeIsSameCut(two_width_cut.ranges, reference));
+  const AppliedCut one_layer_cut = ApplyCut(staggered_grid, kLoadedBlocks, 1);
+  ASSERT_TRUE(one_layer_cut.is_applied);
+  EXPECT_EQ(one_layer_cut.ranges.size(), 2U);
+  EXPECT_FALSE(ComputeIsSameCut(one_layer_cut.ranges, reference));
+  const std::optional<std::string> named =
+      FindFirstBatchCutDifference(staggered_grid, cut_grid, kLoadedBlocks, 2, one_layer_cut.ranges);
+  ASSERT_TRUE(named.has_value());
+  EXPECT_TRUE(named->contains("one layer for two widths")) << *named;
 }
 
 // One of the cases above as numbers: random grid 16 at one width has 67 blocks, and a batch may load 51. Every range of
