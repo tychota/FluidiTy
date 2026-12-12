@@ -1,0 +1,28 @@
+tests/pressure/ladder_in_batches.test.cc
+  s_692660330c23af::t_1eed9e0eef1b9a 1-521
+  s_692660330c23af::t_2bbad589af76bc 522-545
+src/fluidity/pressure/pressure_ladder.h
+  s_692660330c23af::t_25e097b03251ee 51-81,95-96,175-179,183-184,191-192,250-251,253-257,260,262-263,271-273
+src/fluidity/pressure/pressure_ladder_cpu.cc
+  s_692660330c23af::t_e31475203d0ef3 3,7-8,28,148-150,209-212,214-215,392-404,407,414-420,422,426,429-443,446-454,464,468-484,490,493-498,501,511-525,678-700,702-703,710,737-778,814-823,985-1137,1139-1144,1146-1214,1216-1289,1291-1297,1309,1312-1340,1342,1662-1674,1680-1689,1713-1743,1745,1750-1763,1766,1771-1779,1785,1803-1830,1832,1837-2103,2149-2180,3553-3555,3591-3596,3615,3639-3659,3685-3687,3699-3705,3714-3716,3732-3738
+src/fluidity/pressure/pressure_memory_estimate.h
+  s_692660330c23af::t_463b51630d2a66 85-86
+tests/pressure/CMakeLists.txt
+  s_692660330c23af::t_7ab5366814ec6d 733-744
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a143774a975ffe30229bba2e1e70ad2fe6af87f9",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
