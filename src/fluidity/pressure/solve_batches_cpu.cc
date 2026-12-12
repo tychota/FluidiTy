@@ -30,7 +30,10 @@ namespace fluidity::pressure {
 namespace {
 
 // The name of each entry of BuildSolveBatchesMemoryEstimate that this file spells, one spelling for the estimate and
-// the builder. The loaded grid and the border search keep the names of the grid module.
+// the builder. The loaded grid's pieces and the border search's pieces each share one name, so that no entry of the
+// estimate reads as one of the whole grid's.
+inline constexpr std::string_view kLoadedGridEntryName = "pressure: solve batches loaded grid";
+inline constexpr std::string_view kBorderSearchEntryName = "pressure: solve batches border search";
 inline constexpr std::string_view kFirstBorderBufferEntryName = "pressure: solve batches first border buffer";
 inline constexpr std::string_view kSecondBorderBufferEntryName = "pressure: solve batches second border buffer";
 inline constexpr std::string_view kPieceMapCopyEntryName = "pressure: solve batches piece map copy";
@@ -75,23 +78,26 @@ BuildEntry(std::string_view name, std::uint64_t item_count, std::uint32_t bytes_
   };
 }
 
-// `entry` of the grid module as one entry of its exact bytes, so the sum does not depend on the counts of the scene.
-// The grid's entries are all one copy of one array, so the bytes are those of the one piece that the builder takes.
-MemoryEstimateEntry ToExactBytesEntry(const MemoryEstimateEntry& entry, const MemoryCounts& counts) {
+// `entry` of the grid module as one entry of its exact bytes named `name`, so the sum does not depend on the counts of
+// the scene. The grid's entries are all one copy of one array, so the bytes are those of the one piece that the
+// builder takes.
+MemoryEstimateEntry
+ToExactBytesEntry(std::string_view name, const MemoryEstimateEntry& entry, const MemoryCounts& counts) {
   const std::uint64_t bytes = ComputeMemoryBytes(std::span<const MemoryEstimateEntry>(&entry, 1), counts);
-  MemoryEstimateEntry exact = BuildEntry(entry.name, bytes, 1, entry.where);
+  MemoryEstimateEntry exact = BuildEntry(name, bytes, 1, entry.where);
   exact.kept_for = entry.kept_for;
   return exact;
 }
 
-// Adds the entries of the grid module `entries` as entries of exact bytes.
+// Adds the entries of the grid module `entries` as entries of exact bytes, all named `name`.
 void AddExactBytesEntries(
+    std::string_view name,
     const std::vector<MemoryEstimateEntry>& entries,
     const MemoryCounts& counts,
     std::vector<MemoryEstimateEntry>& estimate
 ) {
   for (const MemoryEstimateEntry& entry : entries) {
-    estimate.push_back(ToExactBytesEntry(entry, counts));
+    estimate.push_back(ToExactBytesEntry(name, entry, counts));
   }
 }
 
@@ -274,8 +280,12 @@ BuildSolveBatchesMemoryEstimate(RunOn run_on, std::uint32_t max_cell_blocks, std
   loaded_counts.cell_blocks = max_loaded_blocks;
   const MemoryCounts counts = grid::ToMemoryCounts(loaded_counts, 0);
   std::vector<MemoryEstimateEntry> estimate;
-  AddExactBytesEntries(grid::BuildGridMemoryEstimate(run_on, 1, max_loaded_blocks), counts, estimate);
-  AddExactBytesEntries(grid::BuildBorderSearchMemoryEstimate(run_on, max_cell_blocks), counts, estimate);
+  const std::vector<MemoryEstimateEntry> loaded_grid_estimate =
+      grid::BuildGridMemoryEstimate(run_on, 1, max_loaded_blocks);
+  AddExactBytesEntries(kLoadedGridEntryName, loaded_grid_estimate, counts, estimate);
+  const std::vector<MemoryEstimateEntry> border_search_estimate =
+      grid::BuildBorderSearchMemoryEstimate(run_on, max_cell_blocks);
+  AddExactBytesEntries(kBorderSearchEntryName, border_search_estimate, counts, estimate);
   estimate.push_back(BuildEntry(kFirstBorderBufferEntryName, max_loaded_blocks, kBlockIndexBytes, MemoryWhere::kRunOn));
   estimate.push_back(
       BuildEntry(kSecondBorderBufferEntryName, max_loaded_blocks, kBlockIndexBytes, MemoryWhere::kRunOn)

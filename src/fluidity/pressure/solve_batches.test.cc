@@ -2,14 +2,13 @@
 
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <memory>
-#include <set>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -35,10 +34,15 @@ namespace {
 constexpr std::uint32_t kBlockCount = 64;
 constexpr std::uint32_t kLoadedBlocks = 16;
 // The cuts: a column of 5 blocks, one in each layer, so that a cut costs a few border searches (the debug build runs
-// one place at a time). Loaded pieces of 1 block (one layer) and 3 blocks.
+// one place at a time). On this column a range of one block has a border of the block below and the block above, so
+// it loads at most 3 blocks at one width and at most 5 at two (the border of those three is two more). These are
+// stated by hand, and the fit of every range is checked against the reference on 100 random grids in
+// tests/pressure/batch_cut_on_random_grids.test.cc.
 constexpr std::uint32_t kColumnBlockCount = 5;
 constexpr std::uint32_t kBlocksInLayer = 1;
 constexpr std::uint32_t kColumnLoadedBlocks = 3;
+constexpr std::uint32_t kMostLoadedByOneBlockAtOneWidth = 3;
+constexpr std::uint32_t kMostLoadedByOneBlockAtTwoWidths = 5;
 
 constexpr std::array kOneWidth = {grid::BorderWidth::kTouchingCells};
 constexpr std::array kTwoWidths = {grid::BorderWidth::kTouchingCells, grid::BorderWidth::kTouchingCells};
@@ -72,55 +76,6 @@ BuildRunMemoryOfEstimate(std::uint32_t max_cell_blocks, std::uint32_t max_loaded
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
-// The blocks of a set with one more border around it, by the vector form of grid::FindBorderBlocks.
-std::set<std::uint32_t>
-FindSetWithBorder(const grid::StaggeredGrid& staggered_grid, const std::set<std::uint32_t>& set) {
-  std::vector<grid::CellBlockIndex> blocks;
-  blocks.reserve(set.size());
-  for (const std::uint32_t block : set) {
-    blocks.push_back({.value = block});
-  }
-  const auto border = grid::FindBorderBlocks(staggered_grid, blocks, grid::BorderWidth::kTouchingCells);
-  EXPECT_TRUE(border.has_value());
-  std::set<std::uint32_t> with_border = set;
-  if (border.has_value()) {
-    for (const grid::CellBlockIndex border_block : *border) {
-      with_border.insert(border_block.value);
-    }
-  }
-  return with_border;
-}
-
-// The blocks that a range loads with its stacked border, by the vector form of grid::FindBorderBlocks, which allocates
-// and takes the whole set of blocks at once: the range, then the border around it, then the border around both. The
-// widths are all kTouchingCells here, so their order does not matter.
-std::uint32_t ComputeLoadedBlockCountByVectorForm(
-    const grid::StaggeredGrid& staggered_grid,
-    grid::CellBlockRange range,
-    std::size_t width_count
-) {
-  std::set<std::uint32_t> loaded;
-  for (std::uint32_t block = 0; block < range.block_count; ++block) {
-    loaded.insert(range.first_block + block);
-  }
-  for (std::size_t width_index = 0; width_index < width_count; ++width_index) {
-    loaded = FindSetWithBorder(staggered_grid, loaded);
-  }
-  return static_cast<std::uint32_t>(loaded.size());
-}
-
-// The most blocks that a range of one block loads: the failure's magnitude when nothing fits.
-std::uint32_t FindMostBlocksOfOneBlockRange(const grid::StaggeredGrid& staggered_grid, std::size_t width_count) {
-  std::uint32_t most = 0;
-  for (std::uint32_t block = 0; block < staggered_grid.counts().cell_blocks; ++block) {
-    most = std::max(
-        most,
-        ComputeLoadedBlockCountByVectorForm(staggered_grid, {.first_block = block, .block_count = 1}, width_count)
-    );
-  }
-  return most;
-}
-
 // Batches built into a run memory of exactly their estimate, which they borrow.
 struct HeldBatches {
   explicit HeldBatches(RunMemory moved_run_memory) : run_memory(std::move(moved_run_memory)) {
@@ -142,20 +97,13 @@ std::unique_ptr<HeldBatches> BuildHeldBatches(
   return held;
 }
 
-// Checks that the ranges of `batches` are in order, cover each block of the grid once, and each loads at most
-// `loaded_blocks` blocks with `width_count` stacked borders.
-void CheckRangesCoverAndFit(
-    const grid::StaggeredGrid& staggered_grid,
-    const SolveBatches& batches,
-    std::uint32_t loaded_blocks,
-    std::size_t width_count
-) {
+// Checks that the ranges of `batches` are in order and cover each block of the grid once.
+void CheckRangesCover(const grid::StaggeredGrid& staggered_grid, const SolveBatches& batches) {
   std::uint32_t next_block = 0;
   for (std::uint32_t batch = 0; batch < batches.batch_count(); ++batch) {
     const grid::CellBlockRange range = batches.range(batch);
     EXPECT_EQ(range.first_block, next_block);
     next_block += range.block_count;
-    EXPECT_LE(ComputeLoadedBlockCountByVectorForm(staggered_grid, range, width_count), loaded_blocks);
   }
   EXPECT_EQ(next_block, staggered_grid.counts().cell_blocks);
 }
@@ -171,13 +119,14 @@ void CheckRangesAreBuildRanges(const grid::StaggeredGrid& staggered_grid, const 
   }
 }
 
-// Cuts the column for `widths` into a piece that holds the most that a range of one block needs, and checks the cut.
-void CheckColumnCut(std::span<const grid::BorderWidth> widths) {
+// Cuts the column for `widths` into a loaded piece of `loaded_blocks`, the most that a range of one block loads, and
+// checks the cut covers the column and is that of grid::BuildRanges at the n it reports. The fit of each range is
+// left to the random grids' functional test.
+void CheckColumnCut(std::span<const grid::BorderWidth> widths, std::uint32_t loaded_blocks) {
   const grid::TestGrid column = BuildColumn(kColumnBlockCount);
-  const std::uint32_t loaded_blocks = FindMostBlocksOfOneBlockRange(column.grid, widths.size());
   const std::unique_ptr<HeldBatches> held = BuildHeldBatches(kColumnBlockCount, loaded_blocks, widths);
   ASSERT_TRUE(ApplySolveBatches(column.grid, *held->batches).has_value());
-  CheckRangesCoverAndFit(column.grid, *held->batches, loaded_blocks, widths.size());
+  CheckRangesCover(column.grid, *held->batches);
   EXPECT_EQ(held->batches->bound_grid_version().value, column.grid.version().value);
   CheckRangesAreBuildRanges(column.grid, *held->batches);
 }
@@ -188,7 +137,7 @@ TEST(ApplySolveBatches, OneLayerDoesNotFit_IsRunOnCallFailed) {
   const std::expected<void, PressureFailure> applied = ApplySolveBatches(column.grid, *held->batches);
   ASSERT_FALSE(applied.has_value());
   EXPECT_EQ(applied.error().error, PressureError::kRunOnCallFailed);
-  EXPECT_EQ(applied.error().magnitude, static_cast<double>(FindMostBlocksOfOneBlockRange(column.grid, 1)));
+  EXPECT_EQ(applied.error().magnitude, static_cast<double>(kMostLoadedByOneBlockAtOneWidth));
   EXPECT_EQ(applied.error().limit, static_cast<double>(kBlocksInLayer));
   EXPECT_GT(applied.error().magnitude, applied.error().limit);
   EXPECT_EQ(held->batches->batch_count(), 0U);
@@ -196,23 +145,26 @@ TEST(ApplySolveBatches, OneLayerDoesNotFit_IsRunOnCallFailed) {
 }
 
 TEST(ApplySolveBatches, FailureUnbindsBatchesThatWereBound) {
-  const grid::TestGrid column = BuildColumn(kColumnBlockCount);
-  const std::unique_ptr<HeldBatches> held = BuildHeldBatches(kColumnBlockCount, kColumnLoadedBlocks, kOneWidth);
+  // A column of 3 blocks: the whole column is one range that loads its 3 blocks (one width), so a loaded piece of 3
+  // fits at once; a loaded piece of 1 does not, since one block loads 2.
+  constexpr std::uint32_t kSmallColumnBlockCount = 3;
+  const grid::TestGrid column = BuildColumn(kSmallColumnBlockCount);
+  const std::unique_ptr<HeldBatches> held = BuildHeldBatches(kSmallColumnBlockCount, kSmallColumnBlockCount, kOneWidth);
   ASSERT_TRUE(ApplySolveBatches(column.grid, *held->batches).has_value());
-  EXPECT_GT(held->batches->batch_count(), 0U);
+  EXPECT_EQ(held->batches->batch_count(), 1U);
   EXPECT_EQ(held->batches->bound_grid_version().value, column.grid.version().value);
-  const std::unique_ptr<HeldBatches> small = BuildHeldBatches(kColumnBlockCount, kBlocksInLayer, kOneWidth);
+  const std::unique_ptr<HeldBatches> small = BuildHeldBatches(kSmallColumnBlockCount, kBlocksInLayer, kOneWidth);
   ASSERT_FALSE(ApplySolveBatches(column.grid, *small->batches).has_value());
   EXPECT_EQ(small->batches->batch_count(), 0U);
   EXPECT_EQ(small->batches->bound_grid_version().value, 0U);
 }
 
 TEST(ApplySolveBatches, OneWidth_RangesCoverEveryBlockOnceAndFitTheLoadedPiece) {
-  CheckColumnCut(kOneWidth);
+  CheckColumnCut(kOneWidth, kMostLoadedByOneBlockAtOneWidth);
 }
 
 TEST(ApplySolveBatches, TwoWidths_RangesCoverEveryBlockOnceAndFitTheLoadedPiece) {
-  CheckColumnCut(kTwoWidths);
+  CheckColumnCut(kTwoWidths, kMostLoadedByOneBlockAtTwoWidths);
 }
 
 TEST(ApplySolveBatches, GridBiggerThanTheRoomIsBadInput) {
@@ -265,6 +217,10 @@ TEST(BuildSolveBatchesMemoryEstimate, MatchesAllocatedBytes) {
   // 64 blocks, a loaded piece of 16, on the CPU. Each kind of memory equals its pieces, each rounded up to 256 bytes.
   const std::vector<MemoryEstimateEntry> estimate =
       BuildSolveBatchesMemoryEstimate(RunOn::kCpu, kBlockCount, kLoadedBlocks);
+  for (const MemoryEstimateEntry& entry : estimate) {
+    EXPECT_FALSE(std::string_view(entry.name).starts_with("grid:")) << entry.name;
+    EXPECT_TRUE(std::string_view(entry.name).starts_with("pressure: solve batches ")) << entry.name;
+  }
   const MemoryCounts no_counts{};
   grid::GridCounts loaded_counts{};
   loaded_counts.cell_blocks = kLoadedBlocks;

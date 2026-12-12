@@ -28,7 +28,7 @@
 //   stacked width  one more application of the border rule, around the range plus the border before
 //   loaded blocks  the range plus its stacked border: at most max_loaded_blocks
 //   loaded piece   the grid buffers that hold the loaded blocks, built once for max_loaded_blocks
-//   copy buffer the CPU buffer that gathers one array's values of the loaded blocks before one copy to the
+//   copy buffer    the CPU buffer that gathers one array's values of the loaded blocks before one copy to the
 //                  processor
 // Owns:    SolveBatches, BuildSolveBatches, BuildSolveBatchesMemoryEstimate, ApplySolveBatches, ApplyCutIntoRanges
 // Uses:    CPU-only guard (base/cpu_only.h), MemoryEstimateEntry (base/memory_count.h), RunMemory
@@ -116,27 +116,34 @@ class SolveBatches {
   std::unique_ptr<State> state_;
 };
 
-// Builds the estimate entries of the one allocation of BuildSolveBatches, one entry per buffer, in the order the
-// builder takes its pieces. Every entry is KeptFor::kWholeRun and counted as a kGivenCount entry of exact bytes, so the
-// sum does not depend on the counts of the scene.
+// Builds the estimate entries of the one allocation of BuildSolveBatches. Every entry is KeptFor::kWholeRun and
+// counted as a kGivenCount entry of exact bytes, so the sum does not depend on the counts of the scene.
 //
-// Method: entries, in this order:
-//   1 the loaded grid: the entries of grid::BuildGridMemoryEstimate(run_on, 1, max_loaded_blocks), the grid module's
-//     own names ("grid: ...") and kinds of memory, each as its exact bytes (the builder buffers lent to the loaded
-//     grid are among them);
-//   2 the border search: the entries of grid::BuildBorderSearchMemoryEstimate(run_on, max_cell_blocks), as in 1;
+// Method: entries, grouped as follows (the sum does not depend on the order, and the builder takes its pieces in the
+//   order of its own steps: the loaded grid's builder buffers, its tables, the border search, then 3 to 7):
+//   1 "pressure: solve batches loaded grid": one entry for each entry of
+//     grid::BuildGridMemoryEstimate(run_on, 1, max_loaded_blocks), with its kind of memory and its exact bytes (the
+//     builder buffers lent to the loaded grid are among them). No entry starts with "grid:", so that none reads as
+//     one of the whole grid's;
+//   2 "pressure: solve batches border search": one entry for each entry of
+//     grid::BuildBorderSearchMemoryEstimate(run_on, max_cell_blocks), as in 1;
 //   3 "pressure: solve batches first border buffer" and "... second border buffer", MemoryWhere::kRunOn: one block
 //     index (4 bytes) per loaded block each;
 //   4 "pressure: solve batches piece map copy", MemoryWhere::kRunOn: one block index (4 bytes) per loaded block;
 //   5 "pressure: solve batches ranges", MemoryWhere::kCpu: one range (8 bytes) per block of the grid;
-//   6 "pressure: solve batches copy buffer", MemoryWhere::kCpu: max_loaded_blocks * 240 * 64 bytes, the 240 face places
-//   of
-//     a block of the largest streamed array, each value at most 64 bytes;
+//   6 "pressure: solve batches copy buffer", MemoryWhere::kCpu: max_loaded_blocks * 240 * 64 bytes, the 240 face
+//     places of a block of the largest streamed array, each value at most 64 bytes;
 //   7 "pressure: solve batches order buffers", MemoryWhere::kRunOn: the exact bytes of ComputeOrderBuffersSize(run_on)
 //     at max_loaded_blocks.
+// Border lists: no list of a batch's border is stored. A batch's stacked border is found again at its load with the
+//   two border buffers (3), because the search is deterministic and gives the set the cut used. The 8 bytes per block
+//   of entry 5 hold the ranges only; they cannot bound the border entries in general (a column of one-block layers cut
+//   at n = 1 with two widths has 4 border blocks per batch, 16 bytes per block, and a thick 3D grid up to 26 per
+//   batch at one width), so the memory does not grow with the cut.
 // Units: bytes, through ComputeRunMemoryBytes.
 // Example: a CPU run of 64 blocks and a loaded piece of 16: the entries kept in CPU memory are the ranges (512 bytes
-//   in a piece of 512) and the copy buffer (245,760 bytes), and a CPU run reserves the sum of both kinds.
+//   in a piece of 512), the copy buffer (245,760 bytes) and the loaded grid's own CPU entries (the builder cell ids,
+//   8,192 bytes, and the piece map, 64 bytes), and a CPU run reserves the sum of both kinds.
 // Not listed: the driver's stack of the GPU border search (grid::BuildBorderSearchStackEstimate), which the step adds.
 // Requires: max_cell_blocks and max_loaded_blocks as BuildSolveBatches states them; otherwise the list is the one for
 //   those numbers and the builder fails with kBadInput.
