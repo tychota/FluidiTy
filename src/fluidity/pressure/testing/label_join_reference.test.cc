@@ -55,10 +55,7 @@ std::expected<ColumnFixture, grid::GridFailure> BuildColumn() {
     return std::unexpected(test_grid.error());
   }
   const grid::GridTables tables = test_grid->grid.tables(RunOn::kCpu);
-  BatchCutGrid cut_grid = BuildBatchCutGrid(
-      grid::GeometricGrid(frame, cells),
-      std::span<const grid::CellBlockId>(tables.block_ids, tables.block_count)
-  );
+  BatchCutGrid cut_grid = BuildBatchCutGrid(grid::GeometricGrid(frame, cells), tables);
   std::vector<std::uint32_t> place_of_z;
   place_of_z.reserve(static_cast<std::size_t>(kColumnCellHeight));
   for (std::int32_t cell_z = 0; cell_z < kColumnCellHeight; ++cell_z) {

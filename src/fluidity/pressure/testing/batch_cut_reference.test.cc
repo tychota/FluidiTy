@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -76,10 +77,7 @@ BuildFixture(int size_level_count, const std::vector<grid::CellId>& cells) {
     return std::unexpected(test_grid.error());
   }
   const grid::GridTables tables = test_grid->grid.tables(RunOn::kCpu);
-  const BatchCutGrid cut_grid = BuildBatchCutGrid(
-      grid::GeometricGrid(frame, cells),
-      std::span<const grid::CellBlockId>(tables.block_ids, tables.block_count)
-  );
+  const BatchCutGrid cut_grid = BuildBatchCutGrid(grid::GeometricGrid(frame, cells), tables);
   return CutFixture{.test_grid = std::move(*test_grid), .cut_grid = cut_grid};
 }
 
@@ -88,7 +86,7 @@ TEST(FindLoadedBlocks, ColumnMiddleBlock_LoadsBothNeighboursAtOneWidth) {
   ASSERT_TRUE(fixture.has_value());
   EXPECT_EQ(
       ToNumbers(
-          FindLoadedBlocks(fixture->cut_grid, BatchBorderRule::kTouchingBoxes, {.first_block = 2, .block_count = 1}, 1)
+          FindLoadedBlocks(fixture->cut_grid, BatchBorderRule::kReadBlocks, {.first_block = 2, .block_count = 1}, 1)
       ),
       (std::vector<std::uint32_t>{1, 2, 3})
   );
@@ -99,11 +97,11 @@ TEST(FindLoadedBlocks, ColumnEndBlock_LoadsOneMoreBlockPerWidth) {
   ASSERT_TRUE(fixture.has_value());
   const CellBlockRange range = {.first_block = 0, .block_count = 1};
   EXPECT_EQ(
-      ToNumbers(FindLoadedBlocks(fixture->cut_grid, BatchBorderRule::kTouchingBoxes, range, 1)),
+      ToNumbers(FindLoadedBlocks(fixture->cut_grid, BatchBorderRule::kReadBlocks, range, 1)),
       (std::vector<std::uint32_t>{0, 1})
   );
   EXPECT_EQ(
-      ToNumbers(FindLoadedBlocks(fixture->cut_grid, BatchBorderRule::kTouchingBoxes, range, 2)),
+      ToNumbers(FindLoadedBlocks(fixture->cut_grid, BatchBorderRule::kReadBlocks, range, 2)),
       (std::vector<std::uint32_t>{0, 1, 2})
   );
   EXPECT_EQ(
@@ -116,8 +114,7 @@ TEST(FindBatchBorder, SmallBlockOfSplitCorner_HasTheBiggerBlock) {
   const auto fixture = BuildFixture(2, grid::BuildSplitCornerCells());
   ASSERT_TRUE(fixture.has_value());
   const std::vector<CellBlockIndex> blocks = {{.value = 1}};
-  const std::vector<CellBlockIndex> border =
-      FindBatchBorder(fixture->cut_grid, BatchBorderRule::kTouchingBoxes, blocks);
+  const std::vector<CellBlockIndex> border = FindBatchBorder(fixture->cut_grid, BatchBorderRule::kReadBlocks, blocks);
   ASSERT_FALSE(border.empty());
   EXPECT_EQ(border.front().value, 0U);
 }
@@ -126,32 +123,76 @@ TEST(FindBatchCut, ColumnAtFourBlocksOneWidth_IsRangesOfThree) {
   const auto fixture = BuildFixture(1, BuildColumnCells());
   ASSERT_TRUE(fixture.has_value());
   EXPECT_EQ(
-      FindLargestBlocksPerRange(fixture->test_grid.grid, fixture->cut_grid, BatchBorderRule::kTouchingBoxes, 4, 1),
+      FindLargestBlocksPerRange(fixture->test_grid.grid, fixture->cut_grid, BatchBorderRule::kReadBlocks, 4, 1),
       std::optional<std::uint32_t>(3)
   );
   const std::vector<CellBlockRange> cut =
-      FindBatchCut(fixture->test_grid.grid, fixture->cut_grid, BatchBorderRule::kTouchingBoxes, 4, 1);
+      FindBatchCut(fixture->test_grid.grid, fixture->cut_grid, BatchBorderRule::kReadBlocks, 4, 1);
   const std::vector<CellBlockRange> expected = ToRanges({{0, 3}, {3, 2}});
-  ASSERT_EQ(cut.size(), expected.size());
-  EXPECT_EQ(cut[0].block_count, 3U);
-  EXPECT_EQ(cut[1].first_block, 3U);
+  EXPECT_TRUE(ComputeIsSameCut(cut, expected));
 }
 
 TEST(FindBatchCut, ColumnAtFourBlocksTwoWidths_HasNoCut) {
   const auto fixture = BuildFixture(1, BuildColumnCells());
   ASSERT_TRUE(fixture.has_value());
-  EXPECT_FALSE(
-      FindLargestBlocksPerRange(fixture->test_grid.grid, fixture->cut_grid, BatchBorderRule::kTouchingBoxes, 4, 2)
-          .has_value()
+  EXPECT_FALSE(FindLargestBlocksPerRange(fixture->test_grid.grid, fixture->cut_grid, BatchBorderRule::kReadBlocks, 4, 2)
+                   .has_value());
+  EXPECT_TRUE(FindBatchCut(fixture->test_grid.grid, fixture->cut_grid, BatchBorderRule::kReadBlocks, 4, 2).empty());
+}
+
+// One size level, 1 m cells: {3,3,0} in block 0, {4,3,0} in block 1, {6,6,0} in block 2 (the grid's own example of a
+// border made of returned places alone falling short).
+std::vector<grid::CellId> BuildFacePieceKeptElsewhereCells() {
+  return {grid::ToCell(0, 3, 3, 0), grid::ToCell(0, 4, 3, 0), grid::ToCell(0, 6, 6, 0)};
+}
+
+std::vector<std::uint32_t> FindLoadedNumbers(const CutFixture& fixture, BatchBorderRule rule, CellBlockRange range) {
+  return ToNumbers(FindLoadedBlocks(fixture.cut_grid, rule, range, 1));
+}
+
+TEST(FindLoadedBlocks, FacePieceKeptInAnotherBlock_IsLoadedWithItsCell) {
+  const auto fixture = BuildFixture(1, BuildFacePieceKeptElsewhereCells());
+  ASSERT_TRUE(fixture.has_value());
+  // The +Y face piece of {4,3,0} is kept in block 2: the range {1, 1} reads it.
+  EXPECT_EQ(
+      FindLoadedNumbers(*fixture, BatchBorderRule::kReadBlocks, {.first_block = 1, .block_count = 1}),
+      (std::vector<std::uint32_t>{0, 1, 2})
   );
-  EXPECT_TRUE(FindBatchCut(fixture->test_grid.grid, fixture->cut_grid, BatchBorderRule::kTouchingBoxes, 4, 2).empty());
+  // A face piece kept in block 2 reads its cell {4,3,0} of block 1: the range {2, 1} loads block 1.
+  const std::vector<std::uint32_t> loaded =
+      FindLoadedNumbers(*fixture, BatchBorderRule::kReadBlocks, {.first_block = 2, .block_count = 1});
+  EXPECT_NE(std::ranges::find(loaded, 1U), loaded.end());
+}
+
+TEST(FindLoadedBlocks, FacePieceKeptInAnotherBlock_TouchingCellsOnlyMissesIt) {
+  const auto fixture = BuildFixture(1, BuildFacePieceKeptElsewhereCells());
+  ASSERT_TRUE(fixture.has_value());
+  EXPECT_EQ(
+      FindLoadedNumbers(*fixture, BatchBorderRule::kTouchingCellsOnly, {.first_block = 1, .block_count = 1}),
+      (std::vector<std::uint32_t>{0, 1})
+  );
+  EXPECT_EQ(
+      FindLoadedNumbers(*fixture, BatchBorderRule::kTouchingCellsOnly, {.first_block = 2, .block_count = 1}),
+      (std::vector<std::uint32_t>{2})
+  );
+}
+
+TEST(FindFirstBatchCutDifference, TouchingCellsOnly_IsNamed) {
+  const auto fixture = BuildFixture(1, BuildFacePieceKeptElsewhereCells());
+  ASSERT_TRUE(fixture.has_value());
+  const std::vector<CellBlockRange> wrong_cut =
+      FindBatchCut(fixture->test_grid.grid, fixture->cut_grid, BatchBorderRule::kTouchingCellsOnly, 2, 1);
+  ASSERT_FALSE(wrong_cut.empty());
+  const auto difference = FindFirstBatchCutDifference(fixture->test_grid.grid, fixture->cut_grid, 2, 1, wrong_cut);
+  ASSERT_TRUE(difference.has_value());
+  EXPECT_NE(difference->find("touching cells only"), std::string::npos) << *difference;
 }
 
 TEST(FindFirstBatchCutDifference, ReferenceCut_HasNoDifference) {
   const auto fixture = BuildFixture(1, BuildColumnCells());
   ASSERT_TRUE(fixture.has_value());
   const std::vector<CellBlockRange> cut =
-      FindBatchCut(fixture->test_grid.grid, fixture->cut_grid, BatchBorderRule::kTouchingBoxes, 4, 1);
+      FindBatchCut(fixture->test_grid.grid, fixture->cut_grid, BatchBorderRule::kReadBlocks, 4, 1);
   EXPECT_FALSE(FindFirstBatchCutDifference(fixture->test_grid.grid, fixture->cut_grid, 4, 1, cut).has_value());
 }
 

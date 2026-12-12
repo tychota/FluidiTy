@@ -7,7 +7,7 @@
 // Idea: the cells that take part (the members) are joined by edges between cell places. The whole-grid labels come
 //   from one union-find over all places: the label of a member is the smallest cell place of its set. A batch loads its
 //   range of cell blocks with its stacked border (FindLoadedBlocks of testing/batch_cut_reference.h, rule
-//   kTouchingBoxes) and sees only the edges whose two cells lie in loaded blocks. It gives each member of the loaded
+//   kReadBlocks) and sees only the edges whose two cells lie in loaded blocks. It gives each member of the loaded
 //   piece the smallest cell place reachable by those edges. A cell of the piece outside the range is a border cell:
 //   its own batch, the one whose range holds its block, gave it a label too, and the pair (label of this batch, label
 //   of its own batch) is one join. Every border cell of every batch gives one. Joined, a label takes the smallest label
@@ -93,7 +93,7 @@ struct BatchLabels {
 std::vector<std::uint32_t> FindWholeGridLabels(const LabelGraph& graph);
 
 // Labels the members of the piece a range loads: the range and its stacked border of `width_count` widths (rule
-// kTouchingBoxes), joined by the edges whose two places are in loaded blocks.
+// kReadBlocks), joined by the edges whose two places are in loaded blocks.
 // Method: every member starts with its own place; each pass lowers the label of both ends of an edge to the smaller of
 //   the two, until a pass changes nothing.
 BatchLabels FindBatchLabels(

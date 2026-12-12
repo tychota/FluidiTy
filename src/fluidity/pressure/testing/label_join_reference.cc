@@ -97,8 +97,8 @@ BatchLabels FindBatchLabels(
 ) {
   BatchLabels batch;
   batch.range = range;
-  batch.loaded_blocks = FindLoadedBlocks(cut_grid, BatchBorderRule::kTouchingBoxes, range, width_count);
-  std::vector<std::uint8_t> is_loaded_block(cut_grid.bigger_block.size(), 0);
+  batch.loaded_blocks = FindLoadedBlocks(cut_grid, BatchBorderRule::kReadBlocks, range, width_count);
+  std::vector<std::uint8_t> is_loaded_block(cut_grid.read_blocks.bigger_block.size(), 0);
   for (const grid::CellBlockIndex block : batch.loaded_blocks) {
     is_loaded_block.at(block.value) = 1;
   }

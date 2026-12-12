@@ -13,8 +13,10 @@
 #include <string>
 #include <vector>
 
+#include "fluidity/grid/border_block_steps.h"
 #include "fluidity/grid/cell_block_range.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 
@@ -25,36 +27,6 @@ namespace {
 std::uint32_t FindBlockOfId(const std::map<std::uint64_t, std::uint32_t>& block_of_id, grid::CellBlockId id) {
   const auto found = block_of_id.find(id.value);
   return found == block_of_id.end() ? grid::kNoIndex : found->second;
-}
-
-// The block of size level l - 1 that holds the cells of a block of size level l: block coordinate floor(c / 2).
-std::uint32_t FindBiggerBlockOf(const std::map<std::uint64_t, std::uint32_t>& block_of_id, grid::CellBlockId block_id) {
-  const grid::CellId as_cell = {.value = block_id.value};
-  const int size_level = static_cast<int>(grid::ToSizeLevel(as_cell));
-  if (size_level == 0) {
-    return grid::kNoIndex;
-  }
-  const grid::CellCoord block_coord = grid::ToCellCoord(as_cell);
-  const grid::CellCoord bigger_low_cell = {
-      .x = 4 * grid::ComputeBiggerCellCoord(block_coord.x, 1),
-      .y = 4 * grid::ComputeBiggerCellCoord(block_coord.y, 1),
-      .z = 4 * grid::ComputeBiggerCellCoord(block_coord.z, 1),
-  };
-  const grid::CellBlockId bigger_id =
-      grid::ToCellBlockId(grid::ToCellId(static_cast<grid::SizeLevel>(size_level - 1), bigger_low_cell));
-  return FindBlockOfId(block_of_id, bigger_id);
-}
-
-// Adds to `set` the bigger block of every entry of `set`, again and again, up to size level 0.
-void ApplyBiggerBlocks(const BatchCutGrid& cut_grid, std::set<std::uint32_t>& set) {
-  std::vector<std::uint32_t> waiting(set.begin(), set.end());
-  while (!waiting.empty()) {
-    const std::uint32_t bigger = cut_grid.bigger_block.at(waiting.back());
-    waiting.pop_back();
-    if (bigger != grid::kNoIndex && set.insert(bigger).second) {
-      waiting.push_back(bigger);
-    }
-  }
 }
 
 std::vector<std::uint32_t> ToSortedList(const std::set<std::uint32_t>& blocks) {
@@ -74,18 +46,6 @@ std::vector<grid::CellBlockIndex> ToIndexes(const std::set<std::uint32_t>& block
   }
   return indexes;
 }
-
-bool ComputeIsSameCut(std::span<const grid::CellBlockRange> first, std::span<const grid::CellBlockRange> second) {
-  return std::ranges::equal(first, second, [](const grid::CellBlockRange& a, const grid::CellBlockRange& b) {
-    return a.first_block == b.first_block && a.block_count == b.block_count;
-  });
-}
-
-// The limit of a cut: what a batch may load and how many widths its border stacks.
-struct CutLimits {
-  std::uint32_t max_loaded_blocks = 0;
-  std::uint32_t width_count = 0;
-};
 
 // Says whether every range of the cut of n blocks per range loads at most limits.max_loaded_blocks blocks.
 bool ComputeDoesCutFit(
@@ -112,7 +72,14 @@ std::string ToRangeText(const grid::CellBlockRange& range) {
 
 }  // namespace
 
-BatchCutGrid BuildBatchCutGrid(const grid::GeometricGrid& geometry, std::span<const grid::CellBlockId> block_ids) {
+bool ComputeIsSameCut(std::span<const grid::CellBlockRange> first, std::span<const grid::CellBlockRange> second) {
+  return std::ranges::equal(first, second, [](const grid::CellBlockRange& a, const grid::CellBlockRange& b) {
+    return a.first_block == b.first_block && a.block_count == b.block_count;
+  });
+}
+
+BatchCutGrid BuildBatchCutGrid(const grid::GeometricGrid& geometry, const grid::GridTables& tables) {
+  const std::span<const grid::CellBlockId> block_ids(tables.block_ids, tables.block_count);
   std::map<std::uint64_t, std::uint32_t> block_of_id;
   for (std::size_t block = 0; block < block_ids.size(); ++block) {
     block_of_id.emplace(block_ids[block].value, static_cast<std::uint32_t>(block));
@@ -141,16 +108,20 @@ BatchCutGrid BuildBatchCutGrid(const grid::GeometricGrid& geometry, std::span<co
     }
   }
   BatchCutGrid cut_grid;
+  cut_grid.read_blocks = grid::BuildGeometricReadBlocks(geometry, tables);
   for (std::size_t block = 0; block < block_ids.size(); ++block) {
     cut_grid.touching_blocks.push_back(ToSortedList(touching.at(block)));
     cut_grid.same_size_level_touching_blocks.push_back(ToSortedList(same_size_level.at(block)));
-    cut_grid.bigger_block.push_back(FindBiggerBlockOf(block_of_id, block_ids[block]));
   }
   return cut_grid;
 }
 
 std::vector<grid::CellBlockIndex>
 FindBatchBorder(const BatchCutGrid& cut_grid, BatchBorderRule rule, std::span<const grid::CellBlockIndex> blocks) {
+  if (rule == BatchBorderRule::kReadBlocks || rule == BatchBorderRule::kOneLayerForTwoWidths) {
+    return grid::FindBorderGeometrically(cut_grid.read_blocks, blocks, grid::BorderWidth::kTouchingCells);
+  }
+  // The wrong rules: the blocks of the touching cells, with every bigger block of the set and of each block read.
   const std::vector<std::vector<std::uint32_t>>& read_blocks =
       rule == BatchBorderRule::kSameSizeLevelOnly ? cut_grid.same_size_level_touching_blocks : cut_grid.touching_blocks;
   std::set<std::uint32_t> in_set;
@@ -163,7 +134,18 @@ FindBatchBorder(const BatchCutGrid& cut_grid, BatchBorderRule rule, std::span<co
       read_with_bigger.insert(read_block);
     }
   }
-  ApplyBiggerBlocks(cut_grid, read_with_bigger);
+  std::vector<std::uint32_t> waiting;
+  waiting.reserve(read_with_bigger.size());
+  for (const std::uint32_t block : read_with_bigger) {
+    waiting.push_back(block);
+  }
+  while (!waiting.empty()) {
+    const std::uint32_t bigger = cut_grid.read_blocks.bigger_block.at(waiting.back());
+    waiting.pop_back();
+    if (bigger != grid::kNoIndex && read_with_bigger.insert(bigger).second) {
+      waiting.push_back(bigger);
+    }
+  }
   std::set<std::uint32_t> border;
   for (const std::uint32_t block : read_with_bigger) {
     if (!in_set.contains(block)) {
@@ -219,6 +201,30 @@ std::optional<std::uint32_t> FindLargestBlocksPerRange(
   return std::nullopt;
 }
 
+std::optional<std::uint32_t> FindLargestBlocksPerRangeByBisection(
+    const grid::StaggeredGrid& grid,
+    const BatchCutGrid& cut_grid,
+    BatchBorderRule rule,
+    std::uint32_t max_loaded_blocks,
+    std::uint32_t width_count
+) {
+  const CutLimits limits = {.max_loaded_blocks = max_loaded_blocks, .width_count = width_count};
+  if (!ComputeDoesCutFit(grid, cut_grid, rule, limits, 1)) {
+    return std::nullopt;
+  }
+  std::uint32_t fits = 1;
+  std::uint32_t too_big = grid.all_blocks().block_count + 1;
+  while (too_big - fits > 1) {
+    const std::uint32_t middle = fits + ((too_big - fits) / 2);
+    if (ComputeDoesCutFit(grid, cut_grid, rule, limits, middle)) {
+      fits = middle;
+    } else {
+      too_big = middle;
+    }
+  }
+  return fits;
+}
+
 std::vector<grid::CellBlockRange> FindBatchCut(
     const grid::StaggeredGrid& grid,
     const BatchCutGrid& cut_grid,
@@ -243,7 +249,7 @@ std::optional<std::string> FindFirstBatchCutDifference(
     std::span<const grid::CellBlockRange> actual_ranges
 ) {
   const std::vector<grid::CellBlockRange> reference =
-      FindBatchCut(grid, cut_grid, BatchBorderRule::kTouchingBoxes, max_loaded_blocks, width_count);
+      FindBatchCut(grid, cut_grid, BatchBorderRule::kReadBlocks, max_loaded_blocks, width_count);
   if (ComputeIsSameCut(reference, actual_ranges)) {
     return std::nullopt;
   }
@@ -259,11 +265,15 @@ std::optional<std::string> FindFirstBatchCutDifference(
       }
     }
   }
+  const std::vector<grid::CellBlockRange> touching_cells_only =
+      FindBatchCut(grid, cut_grid, BatchBorderRule::kTouchingCellsOnly, max_loaded_blocks, width_count);
   const std::vector<grid::CellBlockRange> same_size_level =
       FindBatchCut(grid, cut_grid, BatchBorderRule::kSameSizeLevelOnly, max_loaded_blocks, width_count);
   const std::vector<grid::CellBlockRange> one_layer =
       FindBatchCut(grid, cut_grid, BatchBorderRule::kOneLayerForTwoWidths, max_loaded_blocks, width_count);
-  if (ComputeIsSameCut(same_size_level, actual_ranges)) {
+  if (ComputeIsSameCut(touching_cells_only, actual_ranges)) {
+    text << "; the actual cut is that of touching cells only";
+  } else if (ComputeIsSameCut(same_size_level, actual_ranges)) {
     text << "; the actual cut is that of same size level only";
   } else if (ComputeIsSameCut(one_layer, actual_ranges)) {
     text << "; the actual cut is that of one layer for two widths";
