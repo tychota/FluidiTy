@@ -1,0 +1,23 @@
+src/fluidity/pressure/solve_batches.copies.test.cc
+  s_692660330c23af::t_2fbac57880bc35 7,90-91,121-123,125-126,129-130,134-151,174,185-186,189,193,195-199,213,217,222,226,228,240-241,245-255,313,324,327,331,333-337,339,353,368,378,392,432,449,456-458,461-462,468-469,476-480,485,489-490,498,505-597
+src/fluidity/pressure/solve_batches.h
+  s_692660330c23af::t_80df1997e09864 78-79,274,287-289,291,302-303
+src/fluidity/pressure/solve_batches_cpu.cc
+  s_692660330c23af::t_e4d17b260f8fde 233-234,537-538,574,663-667,717-719,764,767-768,816,833,836-837
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "80d127db6c481fb4a8456fc710425291285f25ee",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
