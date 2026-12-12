@@ -1,0 +1,23 @@
+src/fluidity/pressure/solve_batches.h
+  s_692660330c23af::t_30be990d459962 31,119-120,122-129,134-135,138-142,145-146
+src/fluidity/pressure/solve_batches.test.cc
+  s_692660330c23af::t_28e1ffe0c12c57 11,37-40,44-45,100-101,122-125,129,140,148-152,154,156,163,167,220-223
+src/fluidity/pressure/solve_batches_cpu.cc
+  s_692660330c23af::t_29bfc7ce7a9f62 33-36,81-85,87,92,94,100,283-288
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "816c15832ae2f1996cb8259660a2179d1224f802",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
