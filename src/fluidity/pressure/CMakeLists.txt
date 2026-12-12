@@ -452,7 +452,9 @@ fluidity_add_test(pressure_memory_estimate_test SOURCES pressure_memory_estimate
 fluidity_add_test(
   pressure_memory_estimate_no_gpu_test SOURCES pressure_memory_estimate.no_gpu.test.cc LABEL no_gpu
 )
-fluidity_add_test(pressure_buffers_test SOURCES pressure_buffers.test.cc LABEL cpu)
+fluidity_add_test(
+  pressure_buffers_test SOURCES pressure_buffers.test.cc LABEL cpu LINKS fluidity_pressure_test_support
+)
 fluidity_add_test(
   pressure_solve_batches_test SOURCES solve_batches.test.cc LABEL cpu LINKS fluidity_pressure_test_support
 )

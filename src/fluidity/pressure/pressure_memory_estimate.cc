@@ -1,6 +1,7 @@
 #include "fluidity/pressure/pressure_memory_estimate.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <limits>
@@ -26,6 +27,7 @@
 #include "fluidity/pressure/pressure_ladder_steps.h"
 #include "fluidity/pressure/pressure_solve_steps.h"
 #include "fluidity/pressure/smoothed_distance_math.h"
+#include "fluidity/pressure/solve_batches.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
 #include "fluidity/pressure/surface_tension.h"
 #include "fluidity/pressure/viscosity_geometry.h"
@@ -43,8 +45,37 @@ constexpr std::uint32_t kCellPlacesInBlock = grid::kCellPlacesPerBlock;
 constexpr std::uint32_t kFacePlacesInBlock = grid::kFacePlacesPerBlock;
 constexpr std::uint32_t kCornerPlacesInBlock = grid::kCornerPlacesPerBlock;
 
-// Direct-solve factor room per cell place when sizes.max_direct_solve_values is 0: 32 doubles.
+// Direct-solve factor room per cell place when sizes.max_direct_solve_values is 0: 32 doubles in one piece, 4 in the
+// batched layout (the factors stay on the processor there, so their room is kept small).
 constexpr std::uint64_t kDefaultDirectSolveValuesPerCell = 32;
+constexpr std::uint64_t kDefaultBatchedDirectSolveValuesPerCell = 4;
+
+// The items of the order buffers of the batched layout for each loaded block: one for each face place.
+constexpr std::uint64_t kOrderItemsPerLoadedBlock = kFacePlacesInBlock;
+
+// Entries counted per cell, face or corner place that stay whole on the run's processor (MemoryWhere::kRunOn at the
+// limits) in the batched layout, by their names. Pass-1 arrays first, then the state that every sweep reads whole:
+// the blob of each cell, the blob list, the per-block partials, the per-group totals and the ladder's per-cell lists.
+// Every other entry counted per place is streamed through the loaded piece (the header lists both groups).
+constexpr std::array kWholeOnProcessorEntryNames = {
+    std::string_view("pressure: corner distance to liquid"),
+    std::string_view("pressure: corner distance to solid"),
+    std::string_view("pressure: one-material corner distance"),
+    std::string_view("pressure: one-material centre distance"),
+    std::string_view("pressure: one-material distances at curvature points"),
+    std::string_view("pressure: cell geometry"),
+    std::string_view("pressure: centre distance"),
+    std::string_view("pressure: distances at curvature points"),
+    std::string_view("pressure: face piece geometry"),
+    std::string_view("pressure: cell eighths"),
+    std::string_view("pressure: face piece centres"),
+    std::string_view("pressure: ladder blob ends"),
+    std::string_view("pressure: ladder terminal cells"),
+    std::string_view("pressure: blob labels"),
+    std::string_view("pressure: blobs"),
+    std::string_view("pressure: block partials"),
+    std::string_view("pressure: group totals"),
+};
 
 // The entries of a push (three of force, three of torque): the partial of a group has one double for each.
 constexpr std::uint64_t kEntriesOfPush = 6;
@@ -175,6 +206,55 @@ std::uint64_t ComputeOrderBytes(RunOn run_on, std::uint64_t max_count) {
   return (std::uint64_t{size.bytes_per_item} * max_count) + size.fixed_bytes;
 }
 
+// Whether the batched layout streams `entry` through the loaded piece: it is counted per cell, face or corner place and
+// is not one of kWholeOnProcessorEntryNames.
+bool IsStreamedThroughLoadedPiece(const MemoryEstimateEntry& entry) {
+  const bool is_counted_per_place = entry.counted_per == CountedPer::kCellPlace
+      || entry.counted_per == CountedPer::kFacePlace || entry.counted_per == CountedPer::kCornerPlace;
+  if (!is_counted_per_place) {
+    return false;
+  }
+  const bool is_kept_whole =
+      std::ranges::find(kWholeOnProcessorEntryNames, entry.name) != kWholeOnProcessorEntryNames.end();
+  return !is_kept_whole;
+}
+
+// The places of the kind `counted_per` names in `loaded_blocks` blocks.
+std::uint64_t ComputeLoadedPlaceCount(CountedPer counted_per, std::uint32_t loaded_blocks) {
+  switch (counted_per) {
+    case CountedPer::kFacePlace:
+      return std::uint64_t{loaded_blocks} * kFacePlacesInBlock;
+    case CountedPer::kCornerPlace:
+      return std::uint64_t{loaded_blocks} * kCornerPlacesInBlock;
+    case CountedPer::kCellBlock:
+    case CountedPer::kCellPlace:
+    case CountedPer::kParticle:
+    case CountedPer::kGivenCount:
+      break;
+  }
+  return std::uint64_t{loaded_blocks} * kCellPlacesInBlock;
+}
+
+// Splits the streamed entries of `limit_entries`, in place, for the batched layout: each becomes the entry in CPU
+// memory at the limits, and its twin, an entry of the same name and bytes_each and copies at the loaded piece's places
+// (kGivenCount) in the run's memory, is returned, in the same order.
+std::vector<MemoryEstimateEntry>
+SplitStreamedEntries(std::uint32_t loaded_blocks, std::vector<MemoryEstimateEntry>& limit_entries) {
+  std::vector<MemoryEstimateEntry> loaded_entries;
+  for (MemoryEstimateEntry& entry : limit_entries) {
+    if (!IsStreamedThroughLoadedPiece(entry)) {
+      continue;
+    }
+    MemoryEstimateEntry loaded_entry = entry;
+    loaded_entry.given_count = ComputeLoadedPlaceCount(entry.counted_per, loaded_blocks);
+    loaded_entry.counted_per = CountedPer::kGivenCount;
+    loaded_entry.where = MemoryWhere::kRunOn;
+    loaded_entries.push_back(loaded_entry);
+    entry.where = MemoryWhere::kCpu;
+  }
+  return loaded_entries;
+}
+
 // The counts of places of a run at the limits of `sizes`.
 MemoryCounts BuildCounts(const BufferSizes& sizes) {
   const std::uint64_t blocks = sizes.max_cells / kCellPlacesInBlock;
@@ -190,7 +270,13 @@ MemoryCounts BuildCounts(const BufferSizes& sizes) {
 }  // namespace
 
 std::uint64_t ComputeOrderItemCount(const BufferSizes& sizes) {
-  return std::max(sizes.max_face_pieces, sizes.max_blocking_material_faces);
+  if (sizes.max_loaded_blocks == 0) {
+    return std::max(sizes.max_face_pieces, sizes.max_blocking_material_faces);
+  }
+  const std::uint64_t loaded_item_count = std::uint64_t{sizes.max_loaded_blocks} * kOrderItemsPerLoadedBlock;
+  return std::max(
+      {loaded_item_count, std::uint64_t{sizes.max_cells}, std::uint64_t{sizes.max_blocking_material_faces}}
+  );
 }
 
 std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& sizes, RunOn run_on) {
@@ -208,9 +294,12 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
   const std::uint64_t ladder_cell_items = ComputeLadderCellItems(sizes);
   const std::uint64_t ladder_member_items = ComputeLadderMemberItems(sizes);
   const std::uint64_t ladder_connection_items = ComputeLadderConnectionItems(sizes);
+  const bool is_batched = sizes.max_loaded_blocks > 0;
+  const std::uint64_t default_direct_solve_values_per_cell =
+      is_batched ? kDefaultBatchedDirectSolveValuesPerCell : kDefaultDirectSolveValuesPerCell;
   const std::uint64_t direct_solve_values = sizes.max_direct_solve_values != 0
       ? std::uint64_t{sizes.max_direct_solve_values}
-      : kDefaultDirectSolveValuesPerCell * cell_count;
+      : default_direct_solve_values_per_cell * cell_count;
 
   std::vector<MemoryEstimateEntry> estimate = {
       // The distance fields at the corners, then the one-material copies of corner distances, centre distances and
@@ -427,6 +516,23 @@ std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& 
   estimate.push_back(
       BuildGivenEntry("pressure: order buffers", ComputeOrderBytes(run_on, ComputeOrderItemCount(sizes)), 1)
   );
+  if (!is_batched) {
+    return estimate;
+  }
+
+  // The batched layout: the streamed entries are in CPU memory at the limits and again, at the loaded piece's places,
+  // in the run's memory; then the entries of the solve batches. Their kept_for is the buffers' (BuildSolveBatches'
+  // entries say kWholeRun, but the batches live inside PressureBuffers, which a rejected try discards), so they are
+  // relabelled here and BuildSolveBatchesMemoryEstimate stays as the viscosity and gas solves use it. No sum changes.
+  const std::vector<MemoryEstimateEntry> loaded_entries = SplitStreamedEntries(sizes.max_loaded_blocks, estimate);
+  for (const MemoryEstimateEntry& entry : loaded_entries) {
+    estimate.push_back(entry);
+  }
+  for (MemoryEstimateEntry entry :
+       BuildSolveBatchesMemoryEstimate(run_on, static_cast<std::uint32_t>(block_count), sizes.max_loaded_blocks)) {
+    entry.kept_for = KeptFor::kOneStepTry;
+    estimate.push_back(entry);
+  }
   return estimate;
 }
 

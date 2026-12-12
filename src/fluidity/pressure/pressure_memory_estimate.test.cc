@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -16,6 +17,7 @@
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_ladder_steps.h"
+#include "fluidity/pressure/solve_batches.h"
 
 namespace fluidity::pressure {
 namespace {
@@ -441,15 +443,171 @@ TEST(BuildPressureMemoryEstimate, MaterialVelocityScratch_HoldsOneDoublePerFaceO
   );
 }
 
-TEST(BuildPressureMemoryEstimate, LoadedBlockLimit_IsNotReadYet) {
+TEST(BuildPressureMemoryEstimate, LoadedBlockLimit_GivesTheBatchedLayout) {
   const BufferSizes plain = BuildTenBlockSizes(false);
-  BufferSizes later = plain;
-  later.max_loaded_blocks = 4;
+  BufferSizes batched = plain;
+  batched.max_loaded_blocks = 4;
+  const std::vector<MemoryEstimateEntry> one_piece = BuildPressureMemoryEstimate(plain, RunOn::kCpu);
+  const std::vector<MemoryEstimateEntry> in_pieces = BuildPressureMemoryEstimate(batched, RunOn::kCpu);
+  EXPECT_GT(in_pieces.size(), one_piece.size());
+  EXPECT_NE(ComputeBufferBytes(batched, RunOn::kCpu), ComputeBufferBytes(plain, RunOn::kCpu));
+
+  // The streamed entries are in CPU memory at the limits, the pass-1 entries stay in the run's memory.
+  EXPECT_EQ(FindEntry(in_pieces, "pressure: cell equations").where, MemoryWhere::kCpu);
+  EXPECT_EQ(FindEntry(in_pieces, "pressure: cell geometry").where, MemoryWhere::kRunOn);
+  const MemoryCounts counts = BuildTenBlockCounts();
   EXPECT_EQ(
-      BuildPressureMemoryEstimate(later, RunOn::kCpu).size(),
-      BuildPressureMemoryEstimate(plain, RunOn::kCpu).size()
+      ComputeBufferBytes(batched, RunOn::kCpu),
+      ComputeRunMemoryBytes(in_pieces, counts, MemoryWhere::kRunOn)
+          + ComputeRunMemoryBytes(in_pieces, counts, MemoryWhere::kCpu)
   );
-  EXPECT_EQ(ComputeBufferBytes(later, RunOn::kCpu), ComputeBufferBytes(plain, RunOn::kCpu));
+}
+
+// 64 cell blocks: 4,096 cells, 15,360 face pieces, 8,000 corners, a loaded piece of 16.
+BufferSizes BuildBatchedSizes() {
+  BufferSizes sizes = BuildTenBlockSizes(true);
+  sizes.max_cells = 4096;
+  sizes.max_face_pieces = 15360;
+  sizes.max_corners = 8000;
+  sizes.max_blocking_material_faces = 100;
+  sizes.max_sealed_gas_blobs = 4;
+  sizes.max_loaded_blocks = 16;
+  return sizes;
+}
+
+MemoryCounts BuildSixtyFourBlockCounts() {
+  return {.cell_blocks = 64, .cell_places = 4096, .face_places = 15360, .corner_places = 8000, .particles = 0};
+}
+
+// The bytes of `entries` in the memory `where` names at 64 blocks, rounded as a run memory rounds them.
+std::uint64_t ComputeBytesIn(std::span<const MemoryEstimateEntry> entries, MemoryWhere where) {
+  return ComputeRunMemoryBytes(entries, BuildSixtyFourBlockCounts(), where);
+}
+
+// Checks that `twin` is the loaded piece's entry of `limit_entry`: the same buffer at the places of 16 blocks, in the
+// run's memory.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+void CheckIsLoadedTwin(const MemoryEstimateEntry& limit_entry, const MemoryEstimateEntry& twin) {
+  std::uint64_t places_in_block = 64;
+  if (limit_entry.counted_per == CountedPer::kFacePlace) {
+    places_in_block = 240;
+  } else if (limit_entry.counted_per == CountedPer::kCornerPlace) {
+    places_in_block = 125;
+  }
+  EXPECT_EQ(twin.name, limit_entry.name);
+  EXPECT_EQ(twin.where, MemoryWhere::kRunOn) << twin.name;
+  EXPECT_EQ(twin.counted_per, CountedPer::kGivenCount) << twin.name;
+  EXPECT_EQ(twin.given_count, 16U * places_in_block) << twin.name;
+  EXPECT_EQ(twin.bytes_each, limit_entry.bytes_each) << twin.name;
+  EXPECT_EQ(twin.copies, limit_entry.copies) << twin.name;
+  EXPECT_EQ(twin.kept_for, KeptFor::kOneStepTry) << twin.name;
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ComputeBufferBytes, BatchedLayout_EntriesSplitByWhere) {
+  const BufferSizes batched = BuildBatchedSizes();
+  BufferSizes one_piece = batched;
+  one_piece.max_loaded_blocks = 0;
+  const std::vector<MemoryEstimateEntry> whole = BuildPressureMemoryEstimate(one_piece, RunOn::kCpu);
+  const std::vector<MemoryEstimateEntry> split = BuildPressureMemoryEstimate(batched, RunOn::kCpu);
+  ASSERT_GT(split.size(), whole.size());
+
+  // The first entries are the one-piece entries in the one-piece order. Those in CPU memory have the one-piece bytes
+  // exactly; the others stay in the run's memory, with the same bytes unless they are the direct-solve factors (4
+  // doubles per cell place) or the order buffers (the largest of 16 * 240, 4,096 and 100 items).
+  std::vector<MemoryEstimateEntry> twins;
+  std::uint64_t kept_bytes = 0;
+  std::uint64_t cpu_bytes = 0;
+  for (std::size_t index = 0; index < whole.size(); ++index) {
+    const std::vector<MemoryEstimateEntry> limit_entry = {split[index]};
+    const std::vector<MemoryEstimateEntry> one_piece_entry = {whole[index]};
+    ASSERT_EQ(split[index].name, whole[index].name);
+    if (split[index].where == MemoryWhere::kCpu) {
+      EXPECT_EQ(ComputeBytesIn(limit_entry, MemoryWhere::kCpu), ComputeBytesIn(one_piece_entry, MemoryWhere::kRunOn))
+          << split[index].name;
+      cpu_bytes += ComputeBytesIn(limit_entry, MemoryWhere::kCpu);
+      twins.push_back(split[whole.size() + twins.size()]);
+      CheckIsLoadedTwin(split[index], twins.back());
+    } else {
+      EXPECT_EQ(split[index].where, MemoryWhere::kRunOn) << split[index].name;
+      kept_bytes += ComputeBytesIn(limit_entry, MemoryWhere::kRunOn);
+      const bool differs =
+          split[index].name == "pressure: direct-solve factors" || split[index].name == "pressure: order buffers";
+      if (!differs) {
+        EXPECT_EQ(
+            ComputeBytesIn(limit_entry, MemoryWhere::kRunOn),
+            ComputeBytesIn(one_piece_entry, MemoryWhere::kRunOn)
+        ) << split[index].name;
+      }
+    }
+  }
+  ASSERT_GT(twins.size(), 0U);
+  EXPECT_EQ(FindEntry(split, "pressure: direct-solve factors").given_count, 4U * 4096U);
+  EXPECT_EQ(FindEntry(whole, "pressure: direct-solve factors").given_count, 32U * 4096U);
+  EXPECT_EQ(FindEntry(split, "pressure: order buffers").given_count, (4U * 4096U) + 8192U);
+
+  // Which entries are streamed: every one counted per place that is not a pass-1 array or kept whole state.
+  for (const std::string_view name : {
+           "pressure: cell equations",
+           "pressure: equation of cell",
+           "pressure: connections",
+           "pressure: solve vectors",
+           "pressure: air pocket keys",
+           "pressure: blob of connection",
+           "pressure: material boundaries",
+           "pressure: cell liquid moments",
+       }) {
+    EXPECT_EQ(FindEntry(split, name).where, MemoryWhere::kCpu) << name;
+  }
+  for (const std::string_view name : {
+           "pressure: corner distance to liquid",
+           "pressure: cell geometry",
+           "pressure: face piece geometry",
+           "pressure: cell eighths",
+           "pressure: face piece centres",
+           "pressure: distances at curvature points",
+           "pressure: ladder own weights",
+           "pressure: ladder blob ends",
+           "pressure: direct-solve factors",
+           "pressure: blob labels",
+           "pressure: blobs",
+           "pressure: block partials",
+           "pressure: group totals",
+           "pressure: first equation of block",
+           "pressure: connection pairs",
+           "pressure: air pocket fields",
+           "pressure: blocking material faces",
+           "pressure: sealed gas blobs",
+           "pressure: progress record",
+           "pressure: sum buffers",
+           "pressure: order buffers",
+       }) {
+    EXPECT_EQ(FindEntry(split, name).where, MemoryWhere::kRunOn) << name;
+  }
+
+  // The rest after the twins are the solve batches' entries, relabelled for the buffers' lifetime; the bytes agree.
+  const std::size_t batches_first = whole.size() + twins.size();
+  const std::vector<MemoryEstimateEntry> batches_estimate = BuildSolveBatchesMemoryEstimate(RunOn::kCpu, 64, 16);
+  ASSERT_EQ(split.size() - batches_first, batches_estimate.size());
+  for (std::size_t index = 0; index < batches_estimate.size(); ++index) {
+    const MemoryEstimateEntry& entry = split[batches_first + index];
+    EXPECT_EQ(entry.name, batches_estimate[index].name);
+    EXPECT_EQ(entry.where, batches_estimate[index].where) << entry.name;
+    EXPECT_EQ(entry.given_count, batches_estimate[index].given_count) << entry.name;
+    EXPECT_EQ(entry.kept_for, KeptFor::kOneStepTry) << entry.name;
+  }
+  const std::span<const MemoryEstimateEntry> split_span(split);
+  const std::uint64_t loaded_bytes =
+      ComputeBytesIn(split_span.subspan(whole.size(), twins.size()), MemoryWhere::kRunOn);
+  EXPECT_EQ(
+      ComputeBytesIn(split, MemoryWhere::kRunOn),
+      kept_bytes + loaded_bytes + ComputeBytesIn(batches_estimate, MemoryWhere::kRunOn)
+  );
+  EXPECT_EQ(ComputeBytesIn(split, MemoryWhere::kCpu), cpu_bytes + ComputeBytesIn(batches_estimate, MemoryWhere::kCpu));
+  EXPECT_EQ(
+      ComputeBufferBytes(batched, RunOn::kCpu),
+      ComputeBytesIn(split, MemoryWhere::kRunOn) + ComputeBytesIn(split, MemoryWhere::kCpu)
+  );
 }
 
 TEST(ComputeBufferBytes, CouplingEntries) {

@@ -10,7 +10,8 @@
 //
 // Words:
 //   mark  a number kept beside the arrays that tells a reader whether they were written: 0 means not written
-// Owns:    PressureArrays, ToPressureArrays, BuildPressureBuffersFromEstimate
+// Owns:    PressureArrays, ToPressureArrays, FindLoadedPressureArrays, FindMutableSolveBatches,
+//          BuildPressureBuffersFromEstimate
 // Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), SumBuffers (base/ordered_sums.h), OrderBuffers
 //          (base/stable_order.h), CellValues, FaceValues (grid/grid_values.h), the array types of
 //          pressure/geometry_types.h, pressure/pressure_equation_types.h, pressure/pressure_equations_steps.h,
@@ -262,5 +263,21 @@ std::expected<std::unique_ptr<PressureBuffers>, PressureFailure> BuildPressureBu
     RunMemory& cpu_run_memory,
     std::span<const MemoryEstimateEntry> estimate
 );
+
+// The loaded piece of the batched layout: a PressureArrays whose streamed members (the entries that
+// BuildPressureMemoryEstimate lists a second time, at max_loaded_blocks blocks, with MemoryWhere::kRunOn) are built
+// for the loaded blocks, every other member empty. Null in one piece. Valid as long as `buffers` lives.
+// NOLINTBEGIN(misc-const-correctness)
+// clang-tidy: unique_ptr::get is const, but the pointer handed out lets the caller write, so the argument stays
+// mutable.
+inline PressureArrays* FindLoadedPressureArrays(PressureBuffers& buffers) {
+  return buffers.loaded_arrays_.get();
+}
+
+// The SolveBatches of `buffers`, for the code that loads batches and counts copies; null in one piece.
+inline SolveBatches* FindMutableSolveBatches(PressureBuffers& buffers) {
+  return buffers.batches_.get();
+}
+// NOLINTEND(misc-const-correctness)
 
 }  // namespace fluidity::pressure

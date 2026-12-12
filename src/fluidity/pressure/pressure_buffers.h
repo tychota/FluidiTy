@@ -58,7 +58,8 @@ struct BufferSizes {
   std::uint32_t max_boundary_materials = 0;
   // true when a viscous ingredient is present: the cell eighths and face piece centres are allocated.
   bool has_viscous_ingredient = false;
-  // Doubles of direct-solve factor room. 0 means the default of the one-piece layout: 32 * max_cells.
+  // Doubles of direct-solve factor room. 0 means the default of the layout: 32 * max_cells in one piece, 4 * max_cells
+  // in the batched layout.
   std::uint32_t max_direct_solve_values = 0;
   // The grid's size levels, 1..grid::kMaxSizeLevels: the step sets it from GridFrame::size_level_count. The ladder's
   // rung storage grows with it, about max_cells for each size level, up to 15 * max_cells at 16 size levels (see
@@ -70,8 +71,10 @@ struct BufferSizes {
   // order buffers count the larger of max_face_pieces and max_blocking_material_faces.
   std::uint32_t max_blocking_material_faces = 0;
   std::uint32_t max_sealed_gas_blobs = 0;
-  // Limit whose entries come later: the loaded piece of the batched layout. Until then the memory
-  // estimate counts the one-piece entries only, whatever it holds.
+  // Cell blocks. 0: one piece, every array whole in the run's memory. Above 0: the batched layout, with a loaded piece
+  // of this many blocks (kBadInput above max_cells / 64). The streamed arrays are kept whole in CPU memory and once
+  // more at the loaded piece's size in the run's memory, and the buffers hold a SolveBatches built with the stacked
+  // widths {kTouchingCells} for a grid of up to max_cells / 64 blocks. The step cuts it later (ApplySolveBatches).
   std::uint32_t max_loaded_blocks = 0;
 };
 
@@ -90,7 +93,8 @@ struct BufferSizes {
 // multiple of 256 bytes, in the memory of the run and in CPU memory together.
 //
 // Method: the sum of ComputeRunMemoryBytes of BuildPressureMemoryEstimate(sizes, run_on) for MemoryWhere::kRunOn and
-//   for MemoryWhere::kCpu, with the counts of max_cells / 64 cell blocks. The one-piece layout has no kCpu entry.
+//   for MemoryWhere::kCpu, with the counts of max_cells / 64 cell blocks. The one-piece layout has no kCpu entry; the
+//   batched layout has them (the streamed arrays at the limits and the batches' own).
 // Units: bytes. Any overflow gives the largest 64-bit number.
 // Requires: the limits of BufferSizes hold; they are not checked here. A size_level_count outside
 //   1..grid::kMaxSizeLevels has no estimate, so the bytes are 0.
@@ -101,12 +105,20 @@ std::uint64_t ComputeBufferBytes(const BufferSizes& sizes, RunOn run_on);
 // pressure/pressure_buffers_access.h.
 struct PressureArrays;
 
+// The cut of the grid into solve batches and the copy report; defined in pressure/solve_batches.h.
+class SolveBatches;
+struct SolveCopyReport;
+
 // The working buffers of the pressure module on one processor. Owns every array of the memory estimate and the two
 // validity marks beside them, both 0 until a stage writes them: the geometry mark (the step_try of the call that wrote
 // the geometry arrays) and the equations build number (the build that wrote the equations; the ladder keeps the number
 // it was built for). The committed pressure, the pocket of each cell and the air pocket list are not here: the step
 // owns them. Not copyable and not movable: it is handed out as a unique_ptr, so the marks keep one address. No
 // allocation after it is built. The arrays are reached through pressure/pressure_buffers_access.h only.
+//
+// Batched layout (BufferSizes::max_loaded_blocks > 0): beside the arrays at the limits it owns the loaded piece, a
+// second PressureArrays whose streamed arrays hold max_loaded_blocks blocks (its other members are empty), and the
+// SolveBatches. One piece: neither exists.
 class PressureBuffers {
  public:
   PressureBuffers(const PressureBuffers&) = delete;
@@ -128,6 +140,9 @@ class PressureBuffers {
  private:
   friend PressureArrays& ToPressureArrays(PressureBuffers& buffers);
   friend const PressureArrays& ToPressureArrays(const PressureBuffers& buffers);
+  friend PressureArrays* FindLoadedPressureArrays(PressureBuffers& buffers);
+  friend SolveBatches* FindMutableSolveBatches(PressureBuffers& buffers);
+  friend const SolveBatches* FindSolveBatches(const PressureBuffers& buffers);
   friend std::expected<std::unique_ptr<PressureBuffers>, PressureFailure> BuildPressureBuffersFromEstimate(
       const BufferSizes& sizes,
       RunOn run_on,
@@ -141,6 +156,8 @@ class PressureBuffers {
   RunOn run_on_;
   std::uint32_t max_cells_;
   std::unique_ptr<PressureArrays> arrays_;
+  std::unique_ptr<PressureArrays> loaded_arrays_;  // Null in one piece.
+  std::unique_ptr<SolveBatches> batches_;  // Null in one piece.
 };
 
 // Builds the working buffers for the limits `sizes` on `run_on`: one buffer for each entry of
@@ -148,7 +165,12 @@ class PressureBuffers {
 // An entry with MemoryWhere::kRunOn is a piece of `run_memory` (BuildBuffer, and BuildSumBuffers and BuildOrderBuffers
 // by their RunMemory& forms); an entry with MemoryWhere::kCpu is a piece of `cpu_run_memory`. The one-piece layout has
 // no kCpu entry, but a builder that builds on both processors takes both blocks: in a CPU run the caller passes the
-// same object twice. Each piece comes zeroed. The geometry mark and the equations build number are 0.
+// same object twice.
+// Batched layout: the streamed entries are built twice, the one at the limits into the arrays and the one at the loaded
+// piece's size into the loaded arrays (same member names), then BuildSolveBatches takes the entries of
+// BuildSolveBatchesMemoryEstimate. The caller chooses how `cpu_run_memory` is allocated (a GPU run builds it locked for
+// copies); MemoryWhere::kCpu does not say. Each piece comes zeroed. The geometry mark and the equations build number
+// are 0.
 //
 // Units: bytes. Each estimate entry stands for `copies` buffers of count x bytes_each bytes, so the bytes taken from
 //   each block equal ComputeRunMemoryBytes(estimate, counts, where): the build checks it and fails with kInternalFault
@@ -159,8 +181,8 @@ class PressureBuffers {
 // Fails: kRunOnCallFailed  CheckCanRunOn(run_on) failed, or a query or the setting of the GPU stack failed; nothing is
 //                          taken
 //        kBadInput         max_cells is not a multiple of 64, max_face_pieces is not max_cells / 64 * 240,
-//                          max_corners is not max_cells / 64 * 125, or size_level_count is not 1..grid::kMaxSizeLevels;
-//                          nothing is taken
+//                          max_corners is not max_cells / 64 * 125, size_level_count is not 1..grid::kMaxSizeLevels,
+//                          or max_loaded_blocks is above max_cells / 64 (or the grid's block limit); nothing is taken
 //        kOutOfMemory      the GPU could not provide the stack, nothing is taken, magnitude = the stack bytes of every
 //                          thread the GPU can run at once; or a piece does not fit, magnitude = the bytes asked for
 //                          that piece
@@ -170,5 +192,13 @@ class PressureBuffers {
 // Read: docs/method-paper/fluidity-method.typ <sec-memory-estimate>
 std::expected<std::unique_ptr<PressureBuffers>, PressureFailure>
 BuildPressureBuffers(const BufferSizes& sizes, RunOn run_on, RunMemory& run_memory, RunMemory& cpu_run_memory);
+
+// The SolveBatches of `buffers` and its copy report; null in one piece (max_loaded_blocks 0).
+const SolveBatches* FindSolveBatches(const PressureBuffers& buffers);
+const SolveCopyReport* ReadSolveCopyReport(const PressureBuffers& buffers);
+
+// Sets every field of the copy report of the buffers' SolveBatches to 0 (ResetSolveCopyReport of the batches); does
+// nothing in one piece.
+void ResetSolveCopyReport(PressureBuffers& buffers);
 
 }  // namespace fluidity::pressure

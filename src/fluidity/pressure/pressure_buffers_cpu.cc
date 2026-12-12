@@ -1,3 +1,4 @@
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -17,13 +18,16 @@
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
+#include "fluidity/grid/border_block_steps.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_values.h"
+#include "fluidity/grid/staggered_grid.h"
 #include "fluidity/pressure/failure_mapping.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_memory_estimate.h"
+#include "fluidity/pressure/solve_batches.h"
 
 #if defined(FLUIDITY_HAS_GPU)
 #include "fluidity/base/run_on_call.h"
@@ -54,6 +58,18 @@ std::uint64_t MultiplySaturating(std::uint64_t left, std::uint64_t right) {
 // The counts of places of a run at the limits of `sizes`, with max_cells a multiple of 64.
 MemoryCounts BuildCounts(const BufferSizes& sizes) {
   const std::uint64_t block_count = std::uint64_t{sizes.max_cells} / kCellPlacesInBlock;
+  return {
+      .cell_blocks = block_count,
+      .cell_places = block_count * kCellPlacesInBlock,
+      .face_places = block_count * kFacePiecesInBlock,
+      .corner_places = block_count * kCornersInBlock,
+      .particles = 0,
+  };
+}
+
+// The counts of places of the loaded piece of the batched layout: `sizes.max_loaded_blocks` blocks.
+MemoryCounts BuildLoadedCounts(const BufferSizes& sizes) {
+  const std::uint64_t block_count = sizes.max_loaded_blocks;
   return {
       .cell_blocks = block_count,
       .cell_places = block_count * kCellPlacesInBlock,
@@ -96,13 +112,27 @@ struct WorkingBufferLimit {
   std::uint64_t byte_count;
 };
 
+// What an EntryWalk takes: every array of the estimate in order, or only the twins of the batched layout.
+enum class WalkKind : std::uint8_t {
+  kEveryEntry,
+  // The loaded piece's entries: the walk goes over the estimate's entries after the arrays at the limits, which list
+  // the streamed entries again in the order of BuildArrays. A Take whose name is not the next entry's takes nothing:
+  // the entry is not streamed, so it has no twin.
+  kLoadedTwinsOnly,
+};
+
 // Walks the entries of a memory estimate in order and builds one buffer for each, from the block the entry's `where`
 // names. Every Take function checks the entry it reads against the array it builds, so an estimate that disagrees with
 // the builder is kInternalFault, never a buffer of the wrong size.
 class EntryWalk {
  public:
-  EntryWalk(std::span<const MemoryEstimateEntry> estimate, const MemoryCounts& counts, const RunBlocks& blocks)
-      : estimate_(estimate), counts_(counts), blocks_(blocks) {
+  EntryWalk(
+      std::span<const MemoryEstimateEntry> estimate,
+      const MemoryCounts& counts,
+      const RunBlocks& blocks,
+      WalkKind kind
+  )
+      : estimate_(estimate), counts_(counts), blocks_(blocks), kind_(kind) {
   }
 
   // Whether every entry was taken.
@@ -110,9 +140,17 @@ class EntryWalk {
     return next_entry_ == estimate_.size();
   }
 
+  // The entries taken so far.
+  [[nodiscard]] std::size_t taken_count() const {
+    return next_entry_;
+  }
+
   // One buffer from the next entry, which must have one copy.
   template <BufferValue Value>
   std::expected<void, PressureFailure> TakeBuffer(std::string_view name, Buffer<Value>& buffer) {
+    if (IsNotNext(name)) {
+      return {};
+    }
     const std::expected<const MemoryEstimateEntry*, PressureFailure> entry = ReadEntry(name, sizeof(Value));
     if (!entry.has_value()) {
       return std::unexpected(entry.error());
@@ -127,6 +165,9 @@ class EntryWalk {
   // grid::BuildCellValues, bound to no grid.
   template <BufferValue Value>
   std::expected<void, PressureFailure> TakeCellValues(std::string_view name, grid::CellValues<Value>& values) {
+    if (IsNotNext(name)) {
+      return {};
+    }
     const std::expected<const MemoryEstimateEntry*, PressureFailure> entry = ReadGridValuesEntry(name, sizeof(Value));
     if (!entry.has_value()) {
       return std::unexpected(entry.error());
@@ -146,6 +187,9 @@ class EntryWalk {
   // As TakeCellValues, for the next entry of one value per face place.
   template <BufferValue Value>
   std::expected<void, PressureFailure> TakeFaceValues(std::string_view name, grid::FaceValues<Value>& values) {
+    if (IsNotNext(name)) {
+      return {};
+    }
     const std::expected<const MemoryEstimateEntry*, PressureFailure> entry = ReadGridValuesEntry(name, sizeof(Value));
     if (!entry.has_value()) {
       return std::unexpected(entry.error());
@@ -165,6 +209,9 @@ class EntryWalk {
   // One buffer for each copy of the next entry, which may have none.
   template <BufferValue Value>
   std::expected<void, PressureFailure> TakeBuffers(std::string_view name, std::vector<Buffer<Value>>& buffers) {
+    if (IsNotNext(name)) {
+      return {};
+    }
     const std::expected<const MemoryEstimateEntry*, PressureFailure> entry = ReadEntry(name, sizeof(Value));
     if (!entry.has_value()) {
       return std::unexpected(entry.error());
@@ -184,6 +231,9 @@ class EntryWalk {
   // The sum buffers from the next entry, which has one copy and states `limit.byte_count` items of 1 byte.
   std::expected<void, PressureFailure>
   TakeSumBuffers(std::string_view name, const WorkingBufferLimit& limit, std::optional<SumBuffers>& buffers) {
+    if (IsNotNext(name)) {
+      return {};
+    }
     const std::expected<const MemoryEstimateEntry*, PressureFailure> entry = ReadEntry(name, 1);
     if (!entry.has_value()) {
       return std::unexpected(entry.error());
@@ -203,6 +253,9 @@ class EntryWalk {
   // The order buffers from the next entry, as the sum buffers.
   std::expected<void, PressureFailure>
   TakeOrderBuffers(std::string_view name, const WorkingBufferLimit& limit, std::optional<OrderBuffers>& buffers) {
+    if (IsNotNext(name)) {
+      return {};
+    }
     const std::expected<const MemoryEstimateEntry*, PressureFailure> entry = ReadEntry(name, 1);
     if (!entry.has_value()) {
       return std::unexpected(entry.error());
@@ -220,6 +273,15 @@ class EntryWalk {
   }
 
  private:
+  // Whether a Take of `name` takes nothing: only a walk of the loaded twins skips, when the next entry has another name
+  // or there is none.
+  [[nodiscard]] bool IsNotNext(std::string_view name) const {
+    if (kind_ != WalkKind::kLoadedTwinsOnly) {
+      return false;
+    }
+    return next_entry_ >= estimate_.size() || estimate_[next_entry_].name != name;
+  }
+
   // The next entry, when its name and the bytes of one item are the ones the caller builds. A block for a driver stack
   // is not a piece of either block, so it is a fault too.
   std::expected<const MemoryEstimateEntry*, PressureFailure> ReadEntry(std::string_view name, std::size_t item_bytes) {
@@ -275,6 +337,7 @@ class EntryWalk {
   std::span<const MemoryEstimateEntry> estimate_;
   MemoryCounts counts_;
   RunBlocks blocks_;
+  WalkKind kind_;
   std::size_t next_entry_ = 0;
 };
 
@@ -618,6 +681,52 @@ std::uint64_t ComputeBytesHandedOut(const RunMemory& block, std::size_t bytes_be
   return block.handed_out_bytes() - bytes_before;
 }
 
+// The loaded piece and the solve batches of the batched layout.
+struct BatchedParts {
+  std::unique_ptr<PressureArrays> loaded_arrays;
+  std::unique_ptr<SolveBatches> batches;
+};
+
+// Builds the batched layout's second half from `rest_of_estimate`, the entries after the arrays at the limits: the
+// loaded arrays from the twins of the streamed entries (at the loaded piece's counts, one buffer each,
+// MemoryWhere::kRunOn), then the SolveBatches, which takes its own pieces of the two blocks. The entries that follow
+// the twins must be exactly BuildSolveBatchesMemoryEstimate's, else kInternalFault.
+std::expected<BatchedParts, PressureFailure> BuildBatchedParts(
+    const BufferSizes& sizes,
+    std::span<const MemoryEstimateEntry> rest_of_estimate,
+    const RunBlocks& blocks
+) {
+  BatchedParts parts;
+  parts.loaded_arrays = std::make_unique<PressureArrays>();
+  const MemoryCounts loaded_counts = BuildLoadedCounts(sizes);
+  EntryWalk twin_walk(rest_of_estimate, loaded_counts, blocks, WalkKind::kLoadedTwinsOnly);
+  const std::expected<void, PressureFailure> built =
+      BuildArrays(sizes, blocks.run_on, loaded_counts, twin_walk, *parts.loaded_arrays);
+  if (!built.has_value()) {
+    return std::unexpected(built.error());
+  }
+  const std::uint32_t block_count = sizes.max_cells / static_cast<std::uint32_t>(kCellPlacesInBlock);
+  const std::size_t batches_entry_count =
+      BuildSolveBatchesMemoryEstimate(blocks.run_on, block_count, sizes.max_loaded_blocks).size();
+  if (rest_of_estimate.size() - twin_walk.taken_count() != batches_entry_count) {
+    return std::unexpected(BuildInternalFault());
+  }
+  constexpr std::array kStackedWidths = {grid::BorderWidth::kTouchingCells};
+  std::expected<SolveBatches, PressureFailure> batches = BuildSolveBatches(
+      blocks.run_on,
+      block_count,
+      sizes.max_loaded_blocks,
+      kStackedWidths,
+      blocks.run_memory,
+      blocks.cpu_run_memory
+  );
+  if (!batches.has_value()) {
+    return std::unexpected(batches.error());
+  }
+  parts.batches = std::make_unique<SolveBatches>(std::move(*batches));
+  return parts;
+}
+
 #if defined(FLUIDITY_HAS_GPU)
 // Reserves the per-thread stack that the pressure GPU functions need (BuildPressureStackEstimate), taken from the
 // driver now so that a GPU too full for it fails at setup. kOutOfMemory reports the bytes the driver would hold: the
@@ -648,6 +757,25 @@ PressureBuffers::PressureBuffers(RunOn run_on, std::uint32_t max_cells)
 
 PressureBuffers::~PressureBuffers() = default;
 
+const SolveBatches* FindSolveBatches(const PressureBuffers& buffers) {
+  return buffers.batches_.get();
+}
+
+const SolveCopyReport* ReadSolveCopyReport(const PressureBuffers& buffers) {
+  const SolveBatches* batches = FindSolveBatches(buffers);
+  if (batches == nullptr) {
+    return nullptr;
+  }
+  return &ReadSolveCopyReport(*batches);
+}
+
+void ResetSolveCopyReport(PressureBuffers& buffers) {
+  SolveBatches* batches = FindMutableSolveBatches(buffers);
+  if (batches != nullptr) {
+    ResetSolveCopyReport(*batches);
+  }
+}
+
 std::expected<std::unique_ptr<PressureBuffers>, PressureFailure> BuildPressureBuffersFromEstimate(
     const BufferSizes& sizes,
     RunOn run_on,
@@ -663,12 +791,25 @@ std::expected<std::unique_ptr<PressureBuffers>, PressureFailure> BuildPressureBu
   // Step 1: one buffer for each entry, in the estimate's order.
   std::unique_ptr<PressureBuffers> buffers(new PressureBuffers(run_on, sizes.max_cells));
   const RunBlocks blocks = {.run_on = run_on, .run_memory = run_memory, .cpu_run_memory = cpu_run_memory};
-  EntryWalk walk(estimate, counts, blocks);
+  EntryWalk walk(estimate, counts, blocks, WalkKind::kEveryEntry);
   const std::expected<void, PressureFailure> built = BuildArrays(sizes, run_on, counts, walk, *buffers->arrays_);
   if (!built.has_value()) {
     return std::unexpected(built.error());
   }
   buffers->arrays_->max_free_solid_pushes = sizes.max_free_solid_pushes;
+
+  // Step 1b, batched layout only: the twins of the streamed entries into the loaded arrays, then the solve batches,
+  // whose entries are the rest of the estimate.
+  const bool is_batched = sizes.max_loaded_blocks > 0;
+  if (is_batched) {
+    std::expected<BatchedParts, PressureFailure> batched =
+        BuildBatchedParts(sizes, estimate.subspan(walk.taken_count()), blocks);
+    if (!batched.has_value()) {
+      return std::unexpected(batched.error());
+    }
+    buffers->loaded_arrays_ = std::move(batched->loaded_arrays);
+    buffers->batches_ = std::move(batched->batches);
+  }
 
   // Step 2: every entry was used, and each block handed out what the estimate says for its `where`. The two sums are
   // added when one block serves both, as in a CPU run.
@@ -683,7 +824,8 @@ std::expected<std::unique_ptr<PressureBuffers>, PressureFailure> BuildPressureBu
     bytes_match = ComputeBytesHandedOut(run_memory, run_on_bytes_before) == run_on_estimate_bytes
         && ComputeBytesHandedOut(cpu_run_memory, cpu_bytes_before) == cpu_estimate_bytes;
   }
-  if (!walk.is_at_end() || !bytes_match) {
+  const bool has_every_entry_been_used = is_batched || walk.is_at_end();
+  if (!has_every_entry_been_used || !bytes_match) {
     return std::unexpected(BuildInternalFault());
   }
   return buffers;
@@ -704,7 +846,9 @@ BuildPressureBuffers(const BufferSizes& sizes, RunOn run_on, RunMemory& run_memo
   const bool face_pieces_fit_blocks = std::uint64_t{sizes.max_face_pieces} == block_count * kFacePiecesInBlock;
   const bool corners_fit_blocks = std::uint64_t{sizes.max_corners} == block_count * kCornersInBlock;
   const bool is_block_shape_right = cells_fill_blocks && face_pieces_fit_blocks && corners_fit_blocks;
-  if (!is_block_shape_right) {
+  const bool is_loaded_piece_within_grid = sizes.max_loaded_blocks <= block_count;
+  const bool is_block_count_cuttable = sizes.max_loaded_blocks == 0 || block_count <= grid::kMaxCellBlocksLimit;
+  if (!is_block_shape_right || !is_loaded_piece_within_grid || !is_block_count_cuttable) {
     return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
   }
   const bool is_size_level_count_right = CheckSizeLevelCount(sizes).has_value();

@@ -15,10 +15,14 @@
 #include "fluidity/base/memory_count.h"
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
+#include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_memory_estimate.h"
+#include "fluidity/pressure/solve_batches.h"
+#include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
 namespace {
@@ -470,10 +474,126 @@ TEST(BuildPressureBuffers, CouplingLimits_BuildTheirArrays_HandOutTheEstimate) {
   EXPECT_EQ(block->unused_bytes(), 0U);
 }
 
+// The ten-block sizes with every flag on and a loaded piece of 4 blocks: the batched layout.
+BufferSizes BuildBatchedTenBlockSizes() {
+  BufferSizes sizes = BuildTenBlockSizes(true);
+  sizes.max_blocking_material_faces = 100;
+  sizes.max_sealed_gas_blobs = 4;
+  sizes.max_loaded_blocks = 4;
+  return sizes;
+}
+
+// The batched layout in one CPU block of exactly the bytes of both kinds of entries, passed as both blocks (a CPU run):
+// the block ends full, and the streamed arrays exist twice, at the limits and at the loaded piece's size.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each EXPECT_ macro expands to a branch.
+void CheckBatchedHandsOutTheEstimate() {
+  const BufferSizes sizes = BuildBatchedTenBlockSizes();
+  const std::vector<MemoryEstimateEntry> estimate = BuildPressureMemoryEstimate(sizes, RunOn::kCpu);
+  const MemoryCounts counts = BuildTenBlockCounts();
+  const std::uint64_t run_on_bytes = ComputeRunMemoryBytes(estimate, counts, MemoryWhere::kRunOn);
+  const std::uint64_t cpu_bytes = ComputeRunMemoryBytes(estimate, counts, MemoryWhere::kCpu);
+  ASSERT_GT(run_on_bytes, 0U);
+  ASSERT_GT(cpu_bytes, 0U);
+  std::expected<RunMemory, BufferError> block = BuildCpuBlock(run_on_bytes + cpu_bytes);
+  ASSERT_TRUE(block.has_value());
+  const std::expected<std::unique_ptr<PressureBuffers>, PressureFailure> built =
+      BuildPressureBuffers(sizes, RunOn::kCpu, *block, *block);
+  ASSERT_TRUE(built.has_value());
+  EXPECT_EQ(block->handed_out_bytes(), block->reserved_bytes());
+  EXPECT_EQ(block->handed_out_bytes(), ComputeBufferBytes(sizes, RunOn::kCpu));
+
+  const PressureArrays& arrays = ToPressureArrays(**built);
+  EXPECT_EQ(arrays.cell_equations.size(), 640U);
+  EXPECT_EQ(arrays.connections.size(), 2400U);
+  EXPECT_EQ(arrays.cell_geometry.buffer().size(), 640U);
+  EXPECT_EQ(arrays.direct_solve_factors.size(), 4U * 640U);
+  PressureArrays* const loaded = FindLoadedPressureArrays(**built);
+  ASSERT_NE(loaded, nullptr);
+  EXPECT_EQ(loaded->cell_equations.size(), 256U);
+  EXPECT_EQ(loaded->equation_of_cell.size(), 256U);
+  EXPECT_EQ(loaded->connections.size(), 960U);
+  EXPECT_EQ(loaded->blob_of_connection.size(), 960U);
+  ASSERT_EQ(loaded->solve_vectors.size(), kSolveVectorCount);
+  EXPECT_EQ(loaded->solve_vectors.front().size(), 256U);
+  EXPECT_EQ(loaded->one_material_cell_liquid_moments.size(), 2U);
+  // The arrays kept whole have no loaded twin.
+  EXPECT_EQ(loaded->cell_geometry.buffer().size(), 0U);
+  EXPECT_EQ(loaded->blobs.size(), 0U);
+  EXPECT_EQ(loaded->ladder_own_weights.size(), 0U);
+  EXPECT_EQ(loaded->order_buffers.has_value(), false);
+  ASSERT_NE(FindSolveBatches(**built), nullptr);
+  EXPECT_EQ(FindSolveBatches(**built)->max_loaded_blocks(), 4U);
+  EXPECT_EQ(FindSolveBatches(**built)->max_cell_blocks(), 10U);
+}
+
 TEST(BuildPressureBuffers, IntoRunMemory_HandsOutExactlyTheEstimate) {
   CheckHandedOutBytesAreTheEstimate(false);
   CheckHandedOutBytesAreTheEstimate(true);
   CheckEmptyEntriesTakeNoPiece();
+  CheckBatchedHandsOutTheEstimate();
+}
+
+TEST(BuildPressureBuffers, LoadedBlocksAboveMaxBlocks_IsBadInput) {
+  BufferSizes sizes = BuildBatchedTenBlockSizes();
+  sizes.max_loaded_blocks = 11;
+  std::expected<RunMemory, BufferError> block = BuildCpuBlock(1U << 24U);
+  ASSERT_TRUE(block.has_value());
+  const std::expected<std::unique_ptr<PressureBuffers>, PressureFailure> built =
+      BuildPressureBuffers(sizes, RunOn::kCpu, *block, *block);
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, PressureError::kBadInput);
+  EXPECT_EQ(block->handed_out_bytes(), 0U);
+
+  // As many loaded blocks as blocks is the most there is.
+  sizes.max_loaded_blocks = 10;
+  EXPECT_TRUE(BuildPressureBuffers(sizes, RunOn::kCpu, *block, *block).has_value());
+}
+
+TEST(BuildPressureBuffers, BatchedBuffers_ReportZeroAfterReset) {
+  const BufferSizes sizes = BuildBatchedTenBlockSizes();
+  std::expected<RunMemory, BufferError> block = BuildCpuBlock(ComputeBufferBytes(sizes, RunOn::kCpu));
+  ASSERT_TRUE(block.has_value());
+  std::expected<std::unique_ptr<PressureBuffers>, PressureFailure> built =
+      BuildPressureBuffers(sizes, RunOn::kCpu, *block, *block);
+  ASSERT_TRUE(built.has_value());
+  EXPECT_EQ(ReadSolveCopyReport(**built)->batch_loads, 0U);
+
+  // A column of 5 blocks, one in each layer: a range of one block loads 3.
+  const std::expected<grid::TestGrid, grid::GridFailure> column =
+      BuildTallBoxGrid(RunOn::kCpu, 0.1, {.x = 4, .y = 4, .z = 20});
+  ASSERT_TRUE(column.has_value());
+  SolveBatches* const batches = FindMutableSolveBatches(**built);
+  ASSERT_NE(batches, nullptr);
+  ASSERT_TRUE(ApplySolveBatches(column->grid, *batches).has_value());
+  ASSERT_TRUE(LoadSolveBatch(nullptr, 0, *batches).has_value());
+  const SolveCopyReport* const report = ReadSolveCopyReport(**built);
+  ASSERT_NE(report, nullptr);
+  EXPECT_EQ(report->batch_loads, 1U);
+  EXPECT_EQ(report->sweep_count, 1U);
+  EXPECT_GT(report->bytes_from_processor, 0U);
+
+  ResetSolveCopyReport(**built);
+  EXPECT_EQ(report->batch_loads, 0U);
+  EXPECT_EQ(report->sweep_count, 0U);
+  EXPECT_EQ(report->bytes_to_processor, 0U);
+  EXPECT_EQ(report->bytes_from_processor, 0U);
+  EXPECT_EQ(report->bytes_within_processor, 0U);
+  EXPECT_EQ(report->copy_elapsed_seconds, 0.0);
+}
+
+TEST(BuildPressureBuffers, OnePieceBuffers_DoesNothing) {
+  const BufferSizes sizes = BuildTenBlockSizes(false);
+  std::expected<RunMemory, BufferError> block = BuildCpuBlock(ComputeBufferBytes(sizes, RunOn::kCpu));
+  ASSERT_TRUE(block.has_value());
+  std::expected<std::unique_ptr<PressureBuffers>, PressureFailure> built =
+      BuildPressureBuffers(sizes, RunOn::kCpu, *block, *block);
+  ASSERT_TRUE(built.has_value());
+  EXPECT_EQ(FindSolveBatches(**built), nullptr);
+  EXPECT_EQ(ReadSolveCopyReport(**built), nullptr);
+  EXPECT_EQ(FindMutableSolveBatches(**built), nullptr);
+  EXPECT_EQ(FindLoadedPressureArrays(**built), nullptr);
+  ResetSolveCopyReport(**built);
+  EXPECT_EQ(ReadSolveCopyReport(**built), nullptr);
 }
 
 TEST(BuildPressureBuffers, RunMemoryOneByteShort_IsOutOfMemory) {

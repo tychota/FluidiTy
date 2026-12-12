@@ -5,8 +5,9 @@
 // Idea: each buffer is one entry, listed in the order the builder takes its pieces, so ComputeRunMemoryBytes of the
 //   estimate equals the bytes the builder hands out. The figures are sizeof of each stored element, never the
 //   packed size of its fields. Entries that hold one value per cell, face piece or corner are counted per place;
-//   entries that depend on another limit state their own count. This version is the one-piece layout: the entries of
-//   the batched layout (max_loaded_blocks, the loaded piece and the CPU entries) come later.
+//   entries that depend on another limit state their own count. With max_loaded_blocks above 0 the estimate is the
+//   batched layout: the entries streamed through the loaded piece are listed twice, and the solve batches' entries
+//   follow.
 //
 // Words:
 //   memory estimate  the list of entries of a module or a run: every array it will allocate
@@ -34,8 +35,38 @@
 
 namespace fluidity::pressure {
 
-// Builds the entries of the pressure buffers, one per buffer, named "pressure: <what>", all MemoryWhere::kRunOn and
-// KeptFor::kOneStepTry.
+// Builds the entries of the pressure buffers, one per buffer, named "pressure: <what>", all KeptFor::kOneStepTry. In
+// one piece (max_loaded_blocks 0) all are MemoryWhere::kRunOn.
+//
+// Batched layout (max_loaded_blocks > 0; design 05 part F, "what stays whole on the processor"): the entries below are
+//   the ones of the one piece, with these changes, in this order after them.
+//   Whole on the processor, MemoryWhere::kRunOn at the limits, one entry (the entries counted per place whose name is
+//   in this list, and every entry counted per cell block or with a given count):
+//     pass-1 arrays: corner distance to liquid and to solid, one-material corner distance, one-material centre
+//       distance, one-material distances at curvature points, cell geometry, centre distance, distances at curvature
+//       points, face piece geometry, cell eighths, face piece centres;
+//     the blob of each cell ("blob labels"), the blobs, block partials, group totals, ladder blob ends, ladder terminal
+//       cells; and by count (not counted per place): every other ladder entry (rungs 1 and deeper), direct-solve
+//       factors, first equation of block, first partial of group, the curvature, crossed and connection group lists
+//       (starts, offsets, pairs), air pocket fields and old fields, the free solids' arrays, the progress record, the
+//       blocking-material faces and their lists, the sealed gas blobs and their D, r, blob sums, the sum buffers.
+//   Streamed through the loaded piece (every other entry counted per cell, face or corner place): one-material cell
+//     liquid moments, cell liquid moments, curvature cell destinations and order, material boundaries, crossed piece
+//     destinations and order, cell equations, equation of cell, connections, connection flags, equation blob
+//     destinations and order, solve vectors (7 copies), air pocket keys and order, blob of connection. Each is returned
+//     twice, under the same name: first where = kCpu at the limits (the whole array; the step keeps CPU memory for
+//     copies locked in a GPU run, MemoryWhere does not say), counted as in one piece; and again, after the entries of
+//     the one-piece list, where = kRunOn, kGivenCount, at max_loaded_blocks blocks of places (the loaded piece), same
+//     bytes_each and copies.
+//   Direct-solve factor default room: 4 * max_cells doubles (32 * max_cells in one piece).
+//   Order buffers: counted for the largest of max_loaded_blocks * 240, max_cells and max_blocking_material_faces items
+//     (instead of the larger of max_face_pieces and max_blocking_material_faces), kRunOn.
+//   After the twins, the entries of BuildSolveBatchesMemoryEstimate(run_on, max_cells / 64, max_loaded_blocks), with
+//   the
+//     where each states (its ranges and copy buffer kCpu, the rest kRunOn). Their kept_for is relabelled to
+//     kOneStepTry here, as the buffers' entries are: the batches live inside PressureBuffers, which a rejected try
+//     discards, while BuildSolveBatchesMemoryEstimate keeps kWholeRun for the viscosity and gas solves that own their
+//     batches. No sum changes.
 //
 // Method: entries, in this order (copies 1 unless stated; sizes are sizeof of the stored element):
 //   1 corner distances to liquid and to solid (corner places, 8 bytes); the corner and centre distances of one
@@ -111,15 +142,16 @@ namespace fluidity::pressure {
 // Units: bytes, through ComputeMemoryBytes and ComputeRunMemoryBytes.
 // Example: 10 cell blocks (640 cells, 2,400 face pieces): the cell eighths take 640 * 96 bytes and the face piece
 //   centres 2,400 * 24 bytes when has_viscous_ingredient is set, and nothing when it is not.
-// Requires: sizes as BufferSizes states. max_loaded_blocks is not read yet: this is the one-piece layout. With
-//   max_blocking_material_faces and max_sealed_gas_blobs both 0 the list is the one of entries 1 to 7 above, with no
-//   coupling entry.
+// Requires: sizes as BufferSizes states; max_loaded_blocks at most max_cells / 64 (above it the list is the one for
+//   those numbers and BuildPressureBuffers rejects it). With max_blocking_material_faces and max_sealed_gas_blobs both
+//   0 the list is the one of entries 1 to 7 above, with no coupling entry.
 // Fails: never raises; a size_level_count outside 1..grid::kMaxSizeLevels gives the empty list, so no buffer is built
 //   from it (BuildPressureBuffers rejects it with kBadInput first).
 // Read: docs/method-paper/fluidity-method.typ <sec-memory-estimate>
 std::vector<MemoryEstimateEntry> BuildPressureMemoryEstimate(const BufferSizes& sizes, RunOn run_on);
 
-// The items of the order buffers: the larger of max_face_pieces and max_blocking_material_faces.
+// The items of the order buffers: the larger of max_face_pieces and max_blocking_material_faces in one piece; with
+// max_loaded_blocks above 0, the largest of max_loaded_blocks * 240, max_cells and max_blocking_material_faces.
 std::uint64_t ComputeOrderItemCount(const BufferSizes& sizes);
 
 // Builds the one estimate entry of the stack the pressure GPU functions need, which BuildPressureBuffers takes on the
