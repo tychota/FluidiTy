@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "fluidity/base/run_on.h"
+#include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
@@ -61,6 +62,8 @@ constexpr double kFaceMass = 0.0375;  // kg.
 constexpr std::array<std::uint32_t, 2> kLoadedBlockCounts = {7, 10};
 constexpr std::uint32_t kCellPlacesInBlock = 64;
 constexpr std::uint32_t kFacePlacesInBlock = 240;
+constexpr std::uint32_t kWordsPerConnection = 11;  // The words that ToFieldWords gives a CellConnection.
+constexpr std::uint32_t kSweepsOfTheEquations = 10;  // Sweeps 1 to 10 of the batched build.
 
 // The words of a double: its bit pattern.
 std::uint64_t ToWord(double value) {
@@ -330,9 +333,9 @@ TEST(BuildPressureEquations, InBatches_SameAsOnePiece) {
     const SolveCopyReport& report = ReadSolveCopyReport(ReadBatches(batched));
     EXPECT_GE(
         report.bytes_to_processor,
-        std::uint64_t{expected.sections[3].words.size() / 11} * sizeof(CellConnection)
+        std::uint64_t{expected.sections[3].words.size() / kWordsPerConnection} * sizeof(CellConnection)
     );
-    EXPECT_GT(report.sweep_count, 5U);
+    EXPECT_EQ(report.sweep_count, kSweepsOfTheEquations);
   }
 }
 
@@ -508,6 +511,153 @@ TEST(BuildPressureEquations, InBatches_BatchesNeverCut_IsWrongStageOrder) {
   EXPECT_EQ(built.failure[0], static_cast<std::uint64_t>(PressureError::kWrongStageOrder));
 }
 
+// A grid of one cell with the grid version 2, for batches that were cut for another version than the scene's.
+std::optional<grid::TestGrid> BuildOneCellGridOfVersionTwo() {
+  const grid::GridFrame frame = {.origin = {}, .biggest_cell_width = 0.05, .size_level_count = 1};
+  const std::array<grid::CellId, 1> cells = {grid::ToCellId(grid::SizeLevel{0}, {.x = 0, .y = 0, .z = 0})};
+  std::expected<grid::TestGrid, grid::GridFailure> built =
+      grid::BuildTestGrid({.frame = frame, .active_cells = cells, .version = {2}});
+  EXPECT_TRUE(built.has_value());
+  if (!built.has_value()) {
+    return std::nullopt;
+  }
+  return std::move(*built);
+}
+
+// Batches cut for a grid of version 2 give kWrongGridVersion for the scene's grid, which has version 1.
+TEST(BuildPressureEquations, InBatches_BatchesOfAnotherGridVersionAreWrongGridVersion) {
+  EquationSetup batched = BuildSetup(kLoadedBlockCounts[0]);
+  ASSERT_NE(batched.scene, nullptr);
+  std::optional<grid::TestGrid> other_version = BuildOneCellGridOfVersionTwo();
+  ASSERT_TRUE(other_version.has_value());
+  SolveBatches* batches = FindMutableSolveBatches(*batched.scene->held.buffers);
+  ASSERT_TRUE(ApplySolveBatches(other_version->grid, *batches).has_value());
+  ASSERT_EQ(batches->bound_grid_version().value, 2U);
+  const BuildOutput built = BuildOutputOfSetup(batched);
+  EXPECT_FALSE(built.has_value);
+  ASSERT_FALSE(built.failure.empty());
+  EXPECT_EQ(built.failure[0], static_cast<std::uint64_t>(PressureError::kWrongGridVersion));
+}
+
+// ---- Two liquid bodies joined only by one sealed gas blob ----
+
+// A column of 4 x 4 x 64 cells of 0.1 m (16 cell blocks, one for each 4 cells of height). Heights in m:
+//   0 to 1.2    liquid body A (blocks 0 to 2)
+//   1.2 to 4.4  air
+//   4.4 to 4.8  the solid shelf (block 11)
+//   4.8 to 6.0  liquid body B (blocks 12 to 14)
+//   6.0 to 6.4  air
+// No liquid path joins A to B: the shelf and the air lie between them. Only one sealed gas blob that holds every air
+// cell does.
+constexpr double kBodyAHeight = 1.2;
+constexpr double kShelfBottomHeight = 4.4;
+constexpr double kShelfTopHeight = 4.8;
+constexpr double kBodyBTopHeight = 6.0;
+
+double ComputeDistanceBelowTheTwoBodies(Vec3 position, const void* /*context*/) {
+  const double distance_to_body_a = position.z - kBodyAHeight;
+  const double distance_to_body_b = std::max(kShelfTopHeight - position.z, position.z - kBodyBTopHeight);
+  return std::min(distance_to_body_a, distance_to_body_b);
+}
+
+double ComputeDistanceToTheShelf(Vec3 position, const void* /*context*/) {
+  return std::max(kShelfBottomHeight - position.z, position.z - kShelfTopHeight);
+}
+
+EquationSetup BuildShelfSetup(std::uint32_t loaded_blocks, std::uint32_t sealed_gas_blobs) {
+  std::expected<grid::TestGrid, grid::GridFailure> test_grid =
+      BuildTallBoxGrid(RunOn::kCpu, 0.1, {.x = 4, .y = 4, .z = 64});
+  EXPECT_TRUE(test_grid.has_value());
+  if (!test_grid.has_value()) {
+    return {};
+  }
+  std::expected<std::unique_ptr<EquationScene>, PressureFailure> built = BuildEquationSceneFromFunctions(
+      std::move(*test_grid),
+      {
+          .distance_to_surface = ComputeDistanceBelowTheTwoBodies,
+          .surface_context = nullptr,
+          .distance_to_solid = ComputeDistanceToTheShelf,
+          .solid_normal_velocity = nullptr,
+          .solid_context = nullptr,
+      },
+      {.max_sealed_gas_blobs = sealed_gas_blobs, .max_loaded_blocks = loaded_blocks}
+  );
+  EXPECT_TRUE(built.has_value());
+  if (!built.has_value()) {
+    return {};
+  }
+  EquationSetup setup;
+  setup.scene = std::move(*built);
+  return setup;
+}
+
+// Whether the block holds a cell of `content`.
+bool ComputeHasContent(const EquationScene& scene, std::uint32_t block, CellContent content) {
+  for (std::uint32_t place = 0; place < kCellPlacesInBlock; ++place) {
+    if (scene.geometry.cells->data()[(block * kCellPlacesInBlock) + place].content == content) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The number of liquid blobs of a build: the fourth number of its first section.
+std::uint64_t ReadBlobCount(const BuildOutput& output) {
+  return output.sections.at(0).words.at(3);
+}
+
+// The two bodies lie in different batches at both loads, the gas cells lie in 3 or more, and the blobs are 2 without
+// the sealed gas blob and 1 with it, each the bytes of the build in one piece: the hub joins of the sealed gas blob
+// join the labels of the two bodies across the cuts, and a build that drops them keeps 2 blobs.
+TEST(BuildPressureEquations, InBatches_TwoBodiesJoinedOnlyBySealedGasBlobAcrossBatches) {
+  EquationSetup one_piece = BuildShelfSetup(0, 1);
+  ASSERT_NE(one_piece.scene, nullptr);
+  const GasBlob gas = BuildGasBlob(*one_piece.scene);
+  ASSERT_NE(gas.blob.first_cell_index.value, grid::kNoIndex);
+  const BuildOutput expected_without_gas = BuildOutputOfSetup(one_piece);
+  const BuildOutput expected_with_gas = BuildOutputOfSetup(one_piece, nullptr, &gas);
+  ASSERT_TRUE(expected_without_gas.has_value);
+  ASSERT_TRUE(expected_with_gas.has_value);
+  EXPECT_EQ(ReadBlobCount(expected_without_gas), 2U);
+  EXPECT_EQ(ReadBlobCount(expected_with_gas), 1U);
+  for (const std::uint32_t loaded_blocks : kLoadedBlockCounts) {
+    SCOPED_TRACE(loaded_blocks);
+    EquationSetup batched = BuildShelfSetup(loaded_blocks, 1);
+    ASSERT_NE(batched.scene, nullptr);
+    const EquationScene& scene = *batched.scene;
+    const SolveBatches& batches = ReadBatches(batched);
+    // The liquid lies in the blocks of the two bodies; no batch holds a block of both bodies.
+    std::uint32_t batches_with_body_a = 0;
+    std::uint32_t batches_with_body_b = 0;
+    for (std::uint32_t batch = 0; batch < batches.batch_count(); ++batch) {
+      const grid::CellBlockRange range = batches.range(batch);
+      bool has_body_a = false;
+      bool has_body_b = false;
+      for (std::uint32_t block = range.first_block; block < range.first_block + range.block_count; ++block) {
+        const bool has_liquid = ComputeHasContent(scene, block, CellContent::kLiquid);
+        has_body_a = has_body_a || (has_liquid && block < 8);
+        has_body_b = has_body_b || (has_liquid && block >= 8);
+      }
+      EXPECT_FALSE(has_body_a && has_body_b) << "batch " << batch << ", batch map " << ToBatchMapText(batches);
+      batches_with_body_a += has_body_a ? 1U : 0U;
+      batches_with_body_b += has_body_b ? 1U : 0U;
+    }
+    EXPECT_GE(batches_with_body_a, 1U);
+    EXPECT_GE(batches_with_body_b, 1U);
+    const std::uint32_t gas_batches = ComputeBatchesHolding(batches, [&](std::uint32_t block) {
+      return ComputeHasContent(scene, block, CellContent::kAir);
+    });
+    // The gas lies in 3 or more batches on the shorter cut (7 blocks) and in both batches of the longer cut (10
+    // blocks).
+    const std::uint32_t least_gas_batches = loaded_blocks == kLoadedBlockCounts[0] ? 3U : 2U;
+    EXPECT_GE(gas_batches, least_gas_batches) << "batch map " << ToBatchMapText(batches);
+    CheckSameOutput(expected_without_gas, BuildOutputOfSetup(batched));
+    const BuildOutput actual_with_gas = BuildOutputOfSetup(batched, nullptr, &gas);
+    EXPECT_EQ(ReadBlobCount(actual_with_gas), 1U);
+    CheckSameOutput(expected_with_gas, actual_with_gas);
+  }
+}
+
 // ---- ComputeVolumeCorrectionRate ----
 
 // The loaded piece of the volume scene: 4 blocks, so the column of 8 blocks is cut into 4 batches of 2.
@@ -649,6 +799,46 @@ TEST(ComputeVolumeCorrectionRate, InBatches_FailureInTheLastBatchIsTheOnePieceFa
   EXPECT_FALSE(one_piece.has_value);
   EXPECT_FALSE(batched.has_value);
   EXPECT_EQ(batched.words, one_piece.words);
+}
+
+// Batches cut for a grid of version 2 give kWrongGridVersion for the scene's grid, which has version 1.
+TEST(ComputeVolumeCorrectionRate, InBatches_BatchesOfAnotherGridVersionAreWrongGridVersion) {
+  std::unique_ptr<VolumeScene> scene = BuildVolumeScene(BuildColumnCase(true));
+  ASSERT_NE(scene, nullptr);
+  ASSERT_TRUE(ApplyBatchedBuffers(*scene, kVolumeLoadedBlocks));
+  std::optional<grid::TestGrid> other_version = BuildOneCellGridOfVersionTwo();
+  ASSERT_TRUE(other_version.has_value());
+  SolveBatches* batches = FindMutableSolveBatches(*scene->held.buffers);
+  ASSERT_TRUE(ApplySolveBatches(other_version->grid, *batches).has_value());
+  ASSERT_EQ(batches->bound_grid_version().value, 2U);
+  ApplyStartingRates(*scene);
+
+  const std::expected<void, PressureFailure> computed = ComputeVolumeRatesInScene(*scene);
+
+  ASSERT_FALSE(computed.has_value());
+  EXPECT_EQ(computed.error().error, PressureError::kWrongGridVersion);
+}
+
+// Buffers built for a grid of one cell block and cut for it, and a grid of two blocks of the same version: the loaded
+// piece and the label arrays are too small for the second grid, so the check of the batched layout fails kBadInput
+// with the cell places of the second grid as magnitude.
+TEST(CheckBatchesAreCutForGrid, BuffersBuiltForFewerBlocksThanTheGrid_AreBadInput) {
+  std::expected<grid::TestGrid, grid::GridFailure> small = BuildTallBoxGrid(RunOn::kCpu, 0.1, {.x = 4, .y = 4, .z = 4});
+  std::expected<grid::TestGrid, grid::GridFailure> big = BuildTallBoxGrid(RunOn::kCpu, 0.1, {.x = 4, .y = 4, .z = 8});
+  ASSERT_TRUE(small.has_value());
+  ASSERT_TRUE(big.has_value());
+  ASSERT_EQ(small->grid.version().value, big->grid.version().value);
+  std::expected<PressureBuffersHeld, PressureFailure> held =
+      BuildHeldPressureBuffers(BuildVolumeSizes(small->grid.counts().cell_blocks, 1), RunOn::kCpu);
+  ASSERT_TRUE(held.has_value());
+  ASSERT_TRUE(ApplySolveBatches(small->grid, *FindMutableSolveBatches(*held->buffers)).has_value());
+
+  const std::expected<void, PressureFailure> checked = CheckBatchesAreCutForGrid(big->grid, *held->buffers);
+
+  ASSERT_FALSE(checked.has_value());
+  EXPECT_EQ(checked.error().error, PressureError::kBadInput);
+  EXPECT_EQ(checked.error().magnitude, static_cast<double>(big->grid.counts().cell_blocks * kCellPlacesInBlock));
+  EXPECT_TRUE(CheckBatchesAreCutForGrid(small->grid, *held->buffers).has_value());
 }
 
 // NOLINTEND(readability-function-cognitive-complexity, bugprone-unchecked-optional-access,

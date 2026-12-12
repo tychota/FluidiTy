@@ -298,6 +298,11 @@ inline PressureArrays* FindLoadedPressureArrays(PressureBuffers& buffers) {
   return buffers.loaded_arrays_.get();
 }
 
+// The same loaded piece, read only.
+inline const PressureArrays* FindLoadedPressureArrays(const PressureBuffers& buffers) {
+  return buffers.loaded_arrays_.get();
+}
+
 // The SolveBatches of `buffers`, for the code that loads batches and counts copies; null in one piece.
 inline SolveBatches* FindMutableSolveBatches(PressureBuffers& buffers) {
   return buffers.batches_.get();
@@ -305,7 +310,8 @@ inline SolveBatches* FindMutableSolveBatches(PressureBuffers& buffers) {
 // NOLINTEND(misc-const-correctness)
 
 // What a call that runs batch by batch checks before its first write: the buffers' batches were cut for `grid`, the
-// loaded piece and the arrays of the batched labels have room for it, and the run is on the CPU.
+// loaded piece (its labels and its first solve vector, the two cell arrays that a sweep streams) and the arrays of the
+// batched labels have room for it, and the run is on the CPU.
 //
 // Returns success at once for buffers in one piece (no SolveBatches), so a caller checks it for every call. The batched
 // passes run on the CPU only: a run on the GPU with batched buffers fails until the batched GPU passes exist.
@@ -335,8 +341,12 @@ CheckBatchesAreCutForGrid(const grid::StaggeredGrid& grid, const PressureBuffers
   const std::size_t cell_place_count = std::size_t{block_count} * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
   const std::size_t loaded_cell_place_count =
       std::size_t{batches->max_loaded_blocks()} * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
-  const bool do_arrays_hold_the_labels =
-      arrays.final_labels.size() >= cell_place_count && arrays.label_joins.size() >= loaded_cell_place_count;
+  const PressureArrays* loaded = FindLoadedPressureArrays(buffers);
+  const bool does_loaded_piece_hold_the_cell_arrays = loaded != nullptr
+      && loaded->blob_labels.size() >= loaded_cell_place_count && !loaded->solve_vectors.empty()
+      && loaded->solve_vectors[0].size() >= loaded_cell_place_count;
+  const bool do_arrays_hold_the_labels = does_loaded_piece_hold_the_cell_arrays
+      && arrays.final_labels.size() >= cell_place_count && arrays.label_joins.size() >= loaded_cell_place_count;
   if (!do_arrays_hold_the_labels) {
     return std::unexpected(
         PressureFailure{.error = PressureError::kBadInput, .magnitude = static_cast<double>(cell_place_count)}

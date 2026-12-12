@@ -44,7 +44,8 @@
 //          ComputeIsCellSealed, WriteSealedKeyAt, kVolumeCellsPerBlock, ToBlockOfVolumeCell,
 //          ComputeIsVolumeRunStartAt, ComputeFirstPositionOfKey,
 //          ApplyRunExtremesAt, ApplyBracketAt, ComputeClampedRate, ComputeMiddleShift, ComputeVolumeRunPartialAt,
-//          WriteRunPartialAt, ApplyBisectionStepAt, ApplyContributionAt, FindContributionFailureIfKeyMatches
+//          WriteRunPartialAt, ApplyBisectionStepOnRuns, ApplyBisectionStepAt, ApplyContributionAt,
+//          FindContributionFailureIfKeyMatches
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite, math::Log (base/scalar_math.h), math::TreeSumOf
 //          (base/tree_sum.h), GridTables, FacePieceKind, FindCellLow, FindCellHigh (grid/grid_tables.h), the id types
 //          (grid/grid_ids.h), CellGeometry, CellContent, FacePieceGeometry (pressure/geometry_types.h),
@@ -523,11 +524,33 @@ WriteRunPartialAt(const VolumeCorrectionCall& call, const VolumeCorrectionWork& 
   }
 }
 
-// Bisection update, one cell: when the cell is the first cell of a sealed blob, adds the blob's run partials in the
-// fixed tree (math::TreeSumOf over its runs, ascending cell block), then moves the bracket: the middle shift becomes
-// the lower end when the total is above 0 (the root lies above it), else the upper end. The new middle shift is the
-// middle of the new bracket. Does nothing for another cell. Requires: run_partials holds the partials of the middle
-// shifts of this step.
+// Bisection step on the runs of one sealed blob: adds the blob's run partials, the runs [first_run, end_run) of
+// work.run_partials in ascending cell block, in the fixed tree (math::TreeSumOf), then moves the bracket of the blob
+// whose first cell is `blob_key`: the middle shift becomes the lower end when the total is above 0 (the root lies above
+// it), else the upper end. The new middle shift is the middle of the new bracket. Requires: run_partials holds the
+// partials of the middle shifts of this step. Shared by the one-piece pass and the batched pass, so both do one
+// arithmetic.
+FLUIDITY_CPU_AND_GPU inline void ApplyBisectionStepOnRuns(
+    const VolumeCorrectionWork& work,
+    std::uint32_t blob_key,
+    std::uint32_t first_run,
+    std::uint32_t end_run
+) {
+  const double* blob_partials = work.run_partials + first_run;
+  const double total = math::TreeSumOf(end_run - first_run, [blob_partials](std::size_t run) {
+    return blob_partials[run];
+  });
+  if (total > 0.0) {
+    work.lower_shifts[blob_key] = work.middle_shifts[blob_key];
+  } else {
+    work.upper_shifts[blob_key] = work.middle_shifts[blob_key];
+  }
+  work.middle_shifts[blob_key] = ComputeMiddleShift(work.lower_shifts[blob_key], work.upper_shifts[blob_key]);
+}
+
+// Bisection update, one cell: when the cell is the first cell of a sealed blob, finds the blob's runs and applies
+// ApplyBisectionStepOnRuns to them. Does nothing for another cell. Requires: run_partials holds the partials of the
+// middle shifts of this step.
 FLUIDITY_CPU_AND_GPU inline void
 ApplyBisectionStepAt(const VolumeCorrectionCall& call, const VolumeCorrectionWork& work, std::uint32_t cell_place) {
   if (work.sealed_keys[cell_place] != cell_place) {
@@ -537,18 +560,7 @@ ApplyBisectionStepAt(const VolumeCorrectionCall& call, const VolumeCorrectionWor
       ComputeFirstPositionOfKey(work.sealed_keys, work.order, call.cell_place_count, cell_place);
   const std::uint32_t end_position =
       ComputeFirstPositionOfKey(work.sealed_keys, work.order, call.cell_place_count, std::uint64_t{cell_place} + 1);
-  const std::uint32_t first_run = work.run_indexes[first_position];
-  const std::uint32_t end_run = work.run_indexes[end_position];
-  const double* blob_partials = work.run_partials + first_run;
-  const double total = math::TreeSumOf(end_run - first_run, [blob_partials](std::size_t run) {
-    return blob_partials[run];
-  });
-  if (total > 0.0) {
-    work.lower_shifts[cell_place] = work.middle_shifts[cell_place];
-  } else {
-    work.upper_shifts[cell_place] = work.middle_shifts[cell_place];
-  }
-  work.middle_shifts[cell_place] = ComputeMiddleShift(work.lower_shifts[cell_place], work.upper_shifts[cell_place]);
+  ApplyBisectionStepOnRuns(work, cell_place, work.run_indexes[first_position], work.run_indexes[end_position]);
 }
 
 // ---- Pass kPassVolumeContributions: the rate that each cell adds ----

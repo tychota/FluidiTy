@@ -37,7 +37,12 @@ Buffer<LabelJoin> BuildWaitingJoins(std::size_t join_count) {
 }
 
 std::vector<std::uint32_t> ReadLabels(const Buffer<std::uint32_t>& labels) {
-  return {labels.data(), labels.data() + labels.size()};
+  std::vector<std::uint32_t> values;
+  values.reserve(labels.size());
+  for (std::size_t index = 0; index < labels.size(); ++index) {
+    values.push_back(labels.data()[index]);
+  }
+  return values;
 }
 
 // NOLINTBEGIN(readability-function-cognitive-complexity)

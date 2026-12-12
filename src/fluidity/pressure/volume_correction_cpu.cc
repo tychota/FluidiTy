@@ -8,7 +8,6 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/scalar_math.h"
 #include "fluidity/base/stable_order.h"
-#include "fluidity/base/tree_sum.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
@@ -537,8 +536,9 @@ std::expected<std::uint32_t, PressureFailure> ApplySealedCellsAndBrackets(const 
 // loaded arrays (the two cell arrays of the sweep, WriteBatchValues) and, for each block of its range in ascending
 // order, adds filled_volume x ComputeClampedRate(raw - middle shift of the blob, max_rate) of each sealed cell, in
 // ascending cell place, to the partial of the cell's run, found from the start of the blob's runs and the count of runs
-// of the blob that the sweep has met (the blocks ascend, so a blob's runs are met in ascending block). `run_partials`
-// must be 0 and `next_run` 0 at the start of the sweep.
+// of the blob that the sweep has met (the blocks ascend, so a blob's runs are met in ascending block). The count of
+// runs met is kept in `next_run_of_label`, one entry for each label (a cell place), which the caller sets to 0 before
+// the sweep, as it sets the partials of the runs to 0.
 std::expected<void, PressureFailure>
 ApplyBisectionSweep(const BatchedVolume& volume, std::uint32_t* next_run_of_label) {
   const VolumeCorrectionCall& call = *volume.call;
@@ -591,7 +591,8 @@ ApplyBisectionSweep(const BatchedVolume& volume, std::uint32_t* next_run_of_labe
 
 // For this file only: the 64 bisections of the shifts of the sealed blobs, one sweep for each, with the step of each
 // between two sweeps on the processor: for each sealed blob in ascending label, the tree sum of its run partials in
-// ascending block and the move of its bracket (ApplyBisectionStepAt, on the runs that the sweep wrote).
+// ascending block and the move of its bracket (ApplyBisectionStepOnRuns, on the runs that the sweep wrote; the
+// one-piece pass calls it too).
 std::expected<void, PressureFailure> ApplyBisectionsInBatches(const BatchedVolume& volume, std::uint32_t run_count) {
   const VolumeCorrectionCall& call = *volume.call;
   const VolumeCorrectionWork& work = *volume.work;
@@ -612,18 +613,7 @@ std::expected<void, PressureFailure> ApplyBisectionsInBatches(const BatchedVolum
       if (work.sealed_keys[cell_place] != cell_place) {
         continue;
       }
-      const std::uint32_t first_run = work.run_indexes[cell_place];
-      const std::uint32_t end_run = work.run_indexes[cell_place + 1];
-      const double* blob_partials = work.run_partials + first_run;
-      const double total = math::TreeSumOf(end_run - first_run, [blob_partials](std::size_t run) {
-        return blob_partials[run];
-      });
-      if (total > 0.0) {
-        work.lower_shifts[cell_place] = work.middle_shifts[cell_place];
-      } else {
-        work.upper_shifts[cell_place] = work.middle_shifts[cell_place];
-      }
-      work.middle_shifts[cell_place] = ComputeMiddleShift(work.lower_shifts[cell_place], work.upper_shifts[cell_place]);
+      ApplyBisectionStepOnRuns(work, cell_place, work.run_indexes[cell_place], work.run_indexes[cell_place + 1]);
     }
   }
   return {};

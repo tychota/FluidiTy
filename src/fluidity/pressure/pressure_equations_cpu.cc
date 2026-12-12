@@ -1315,31 +1315,29 @@ std::expected<std::uint32_t, PressureFailure> ApplyEquationIndexes(const Batched
 }
 
 // For this file only: sweep 2, the equation entries. Each batch visits the cell places of its range in ascending order
-// and writes, for a cell with an equation, its CellEquation at the index that the block's first index and the cells
-// before it give, and the equation of the cell place, as pass kPassEquations does; first_equation_of_block is written
-// for each block. Fails: the first failing cell of the pass (ToEquationItemFailure), which is the lowest.
+// and runs ApplyEquationAt on each, the step of pass kPassEquations: a cell with an equation gets its CellEquation at
+// the index that the block's first index and the cells before it give, every cell gets its equation of the cell place,
+// and first_equation_of_block is written for each block.
+// Fails: the first failing cell of the pass (ToEquationItemFailure), which is the lowest.
 std::expected<void, PressureFailure> ApplyEquationEntries(const BatchedBuild& build) {
   PressureArrays& arrays = *build.arrays;
   const std::uint32_t* equation_index_of_block = arrays.equation_blob_order.data();
   return ApplySweep(
       build,
       [&](std::uint32_t, const grid::CellBlockRange& range) -> std::expected<void, PressureFailure> {
-        for (std::uint32_t block = range.first_block; block < range.first_block + range.block_count; ++block) {
-          std::uint32_t equation_index = equation_index_of_block[block];
-          arrays.first_equation_of_block.data()[block] = equation_index;
-          for (std::uint32_t place_in_block = 0; place_in_block < kCellPlacesInBlock; ++place_in_block) {
-            const std::uint32_t cell_place = (block * kCellPlacesInBlock) + place_in_block;
-            if (!ComputeHasEquation(build.call->cells[cell_place].content)) {
-              arrays.equation_of_cell.data()[cell_place] = kNoEquation;
-              continue;
-            }
-            const CellEquationResult result = ComputeCellEquationAt(*build.call, cell_place);
-            if (result.error != PressureError::kNone) {
-              return std::unexpected(ToEquationItemFailure(result.error, result.magnitude, cell_place));
-            }
-            arrays.equation_of_cell.data()[cell_place] = equation_index;
-            arrays.cell_equations.data()[equation_index] = result.equation;
-            ++equation_index;
+        const std::uint32_t end_cell_place = (range.first_block + range.block_count) * kCellPlacesInBlock;
+        for (std::uint32_t cell_place = range.first_block * kCellPlacesInBlock; cell_place < end_cell_place;
+             ++cell_place) {
+          const std::uint64_t failure_key = ApplyEquationAt(
+              *build.call,
+              equation_index_of_block,
+              cell_place,
+              arrays.cell_equations.data(),
+              arrays.equation_of_cell.data(),
+              arrays.first_equation_of_block.data()
+          );
+          if (failure_key != kNoFailureKey) {
+            return std::unexpected(FindEquationFailureIfKeyMatches(*build.call, cell_place, failure_key));
           }
         }
         return {};

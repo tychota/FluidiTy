@@ -260,7 +260,14 @@ struct PressureEquations {
 //   cells, of the connections to one sealed gas blob, of the blocking-material faces with two solved ends and of the
 //   pushes of one free solid (JoinLabelsAcrossBatches in parts, LabelJoinList); the blob numbers go in ascending
 //   first cell. The failure is the one of the build in one piece: a pass that stops at its first failure stops at
-//   the first failing batch, and the batches ascend. On the GPU a batched build fails kRunOnCallFailed.
+//   the first failing batch, and the batches ascend; a GPU batched form, whose threads of a batch do not stop in
+//   order, must take the minimum failure key over a sweep instead. On the GPU a batched build fails kRunOnCallFailed.
+//   In a CPU batched run the passes compute on the whole CPU arrays and only the connections of sweep 5 go through the
+//   loaded piece, so the copy report counts that traffic alone, not the per-sweep traffic of design F (about 250 bytes
+//   for each cell and sweep); this form uses connection_offsets and equation_blob_order, arrays that a GPU form streams
+//   through the loaded piece, as whole-grid scratch and takes 10 sweeps (design F: about 5), so a GPU batched form must
+//   stream every per-place array through the loaded piece, use no streamed array as whole-grid scratch, and give its
+//   own per-block arrays.
 // Units: as the fields of CellEquation and CellConnection say.
 // Order: equations by ascending cell place; connections by ascending face_piece_index.
 // Requires: `buffers` was built for at least as many blocks as the grid has; the grid, the buffers and every array are
@@ -268,7 +275,9 @@ struct PressureEquations {
 //   block count.
 // Checks, in this order: the pointers and scalar inputs; the inputs of the gas group (kBadInput); the range; the
 //   geometry's validity mark; the grid version and block count of every array and of the buffers, and the sizes of the
-//   buffers' arrays, and on a CPU grid the order and range of the material boundaries; the processor; the number of
+//   buffers' arrays, and on a CPU grid the order and range of the material boundaries; the processor; in the batched
+//   layout, that the batches were cut for the grid (kRunOnCallFailed on a GPU, kWrongStageOrder, kWrongGridVersion,
+//   kBadInput); the number of
 //   free solids and the size of their motion before pressure. All of them run before the first write, except the value
 //   checks of each blocking-material face (area, mass, finite values, a solved end), which run in its pass after the
 //   balances are written (a failed build leaves the outputs unspecified). The face list's own checks (fit, range,

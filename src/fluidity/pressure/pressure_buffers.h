@@ -144,6 +144,7 @@ class PressureBuffers {
   friend PressureArrays& ToPressureArrays(PressureBuffers& buffers);
   friend const PressureArrays& ToPressureArrays(const PressureBuffers& buffers);
   friend PressureArrays* FindLoadedPressureArrays(PressureBuffers& buffers);
+  friend const PressureArrays* FindLoadedPressureArrays(const PressureBuffers& buffers);
   friend SolveBatches* FindMutableSolveBatches(PressureBuffers& buffers);
   friend const SolveBatches* FindSolveBatches(const PressureBuffers& buffers);
   friend std::expected<std::unique_ptr<PressureBuffers>, PressureFailure> BuildPressureBuffersFromEstimate(
