@@ -144,6 +144,36 @@ if(BUILD_TESTING)
 endif()
 
 fluidity_add_test(
+  batch_cut_on_random_grids_functional_test
+  SOURCES
+  batch_cut_on_random_grids.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+# Known-open physics (docs/known-open-physics.md): the disabled test runs as an entry of its own and must fail.
+if(BUILD_TESTING)
+  add_test(
+    NAME BatchCutOnRandomGrids.FirstHundredGrids_ProductionCutEqualsTheReference_KnownOpen
+    COMMAND
+      batch_cut_on_random_grids_functional_test
+      --gtest_filter=BatchCutOnRandomGrids.DISABLED_FirstHundredGrids_ProductionCutEqualsTheReference_KnownOpen
+      --gtest_also_run_disabled_tests
+  )
+  set_tests_properties(
+    BatchCutOnRandomGrids.FirstHundredGrids_ProductionCutEqualsTheReference_KnownOpen
+    PROPERTIES
+      WILL_FAIL TRUE
+      LABELS "cpu;pressure;functional;known_open"
+      TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
+  )
+endif()
+
+fluidity_add_test(
   curvature_cells_on_random_grids_functional_test
   SOURCES
   curvature_cells_on_random_grids.test.cc

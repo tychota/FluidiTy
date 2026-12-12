@@ -463,6 +463,7 @@ fluidity_add_test_library(
   fluidity_pressure_test_support
   SOURCES
   testing/air_pockets_scenes.cc
+  testing/batch_cut_reference.cc
   testing/blob_scenes.cc
   testing/box_scenes.cc
   testing/coupled_scenes.cc
@@ -490,6 +491,12 @@ fluidity_add_test_library(
 )
 fluidity_add_test(
   pressure_scenes_test SOURCES testing/pressure_scenes.test.cc LABEL cpu LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_batch_cut_reference_test
+  SOURCES testing/batch_cut_reference.test.cc
+  LABEL cpu
+  LINKS fluidity_pressure_test_support
 )
 fluidity_add_test(
   pressure_corner_places_reference_test
