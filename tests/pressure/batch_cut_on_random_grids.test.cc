@@ -523,16 +523,10 @@ TEST(ApplySolveBatches, OneLayerForTwoWidths_DiffersFromTheCutAndIsNamed) {
   EXPECT_EQ(one_width_counts.apply_one_layer_differs_count, 0);
 }
 
-// The fixed column that carries the reject of one layer for two widths: 8 blocks, one in each layer, as
-// solve_batches.test.cc builds it, with a loaded piece of 5 blocks. At two widths a range of one block loads 5, so the
-// cut is 8 ranges of one block; one layer applied once lets a range of 4 blocks load 5, so it cuts {0, 4} and {4, 4}.
-//
-// On the 100 random grids above, the cut of one layer differs from the cut of two widths only where no two-width cut
-// exists, so those grids do not show a one-layer cut that is wrong and still a cut; this column does.
-// The active cells of a column of 4 x 4 x `layer_count` size-level-0 cells, in no order the grid depends on.
-std::vector<grid::CellId> BuildColumnCells(std::int32_t layer_count) {
+// The active cells of a column of 4 x 4 x `cell_layer_count` size-level-0 cells, in no order the grid depends on.
+std::vector<grid::CellId> BuildColumnCells(std::int32_t cell_layer_count) {
   std::vector<grid::CellId> cells;
-  for (std::int32_t layer_z = 0; layer_z < layer_count; ++layer_z) {
+  for (std::int32_t layer_z = 0; layer_z < cell_layer_count; ++layer_z) {
     for (std::int32_t cell_y = 0; cell_y < 4; ++cell_y) {
       for (std::int32_t cell_x = 0; cell_x < 4; ++cell_x) {
         cells.push_back(grid::ToCellId(grid::SizeLevel{0}, {.x = cell_x, .y = cell_y, .z = layer_z}));
@@ -542,6 +536,12 @@ std::vector<grid::CellId> BuildColumnCells(std::int32_t layer_count) {
   return cells;
 }
 
+// The fixed column that carries the reject of one layer for two widths: 8 blocks, one in each layer, as
+// solve_batches.test.cc builds it, with a loaded piece of 5 blocks. At two widths a range of one block loads 5, so the
+// cut is 8 ranges of one block; one layer applied once lets a range of 4 blocks load 5, so it cuts {0, 4} and {4, 4}.
+//
+// On the 100 random grids above, the cut of one layer differs from the cut of two widths only where no two-width cut
+// exists, so those grids do not show a one-layer cut that is wrong and still a cut; this column does.
 TEST(ApplySolveBatches, EightBlockColumnInFiveLoaded_OneLayerForTwoWidthsIsNamed) {
   constexpr std::uint32_t kLoadedBlocks = 5;
   constexpr std::int32_t kColumnHeightInCells = 4 * 8;
