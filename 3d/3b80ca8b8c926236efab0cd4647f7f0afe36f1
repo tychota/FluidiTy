@@ -1,0 +1,23 @@
+src/fluidity/pressure/testing/label_join_reference.cc
+  s_692660330c23af::t_e9e8fa3ef2d015 72-74,100-102
+src/fluidity/pressure/testing/label_join_reference.h
+  s_692660330c23af::t_4f585e30b6e6d9 17-21,138-144
+src/fluidity/pressure/testing/label_join_reference.test.cc
+  s_692660330c23af::t_256dfb043393b8 277-316,336-367,370-372,375-384,387-392,395-397,404,426-429,434,486,506,515-568
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3d3b80ca8b8c926236efab0cd4647f7f0afe36f1",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
