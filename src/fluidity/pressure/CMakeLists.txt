@@ -54,6 +54,7 @@ fluidity_add_headers(
   pressure_stack_gpu.h
   pressure_status_record.h
   smoothed_distance_math.h
+  solve_batches.h
   solve_pieces_gpu.h
   solve_pieces_steps.h
   surface_tension.h
@@ -81,6 +82,7 @@ target_sources(
     pressure_ladder_cpu.cc
     pressure_memory_estimate.cc
     pressure_solve_cpu.cc
+    solve_batches_cpu.cc
     solve_pieces_cpu.cc
     volume_correction_cpu.cc
 )
@@ -450,6 +452,9 @@ fluidity_add_test(
   pressure_memory_estimate_no_gpu_test SOURCES pressure_memory_estimate.no_gpu.test.cc LABEL no_gpu
 )
 fluidity_add_test(pressure_buffers_test SOURCES pressure_buffers.test.cc LABEL cpu)
+fluidity_add_test(
+  pressure_solve_batches_test SOURCES solve_batches.test.cc LABEL cpu LINKS fluidity_pressure_test_support
+)
 fluidity_add_test(pressure_status_record_test SOURCES pressure_status_record.test.cc LABEL cpu)
 fluidity_add_test(
   pressure_status_record_shared_gpu_compile_test

@@ -11,6 +11,9 @@
 #include <utility>
 #include <vector>
 
+#include "fluidity/base/buffer.h"
+#include "fluidity/base/memory_count.h"
+#include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/grid/border_block_steps.h"
 #include "fluidity/grid/cell_block_range.h"
@@ -18,6 +21,8 @@
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/solve_batches.h"
 #include "fluidity/pressure/testing/batch_cut_reference.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
@@ -134,6 +139,60 @@ FindProductionCut(const grid::StaggeredGrid& staggered_grid, const BorderOfBlock
   return ranges.has_value() ? *ranges : std::vector<grid::CellBlockRange>{};
 }
 
+// The cut that ApplySolveBatches gives one grid: built into a CPU run memory of exactly the estimate, with
+// `width_count` stacked widths of kTouchingCells and the loaded piece of max_loaded_blocks blocks.
+struct AppliedCut {
+  bool is_applied = false;
+  PressureFailure failure;
+  std::vector<grid::CellBlockRange> ranges;
+  std::uint32_t blocks_per_range = 0;
+};
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a count of blocks and a count of widths; the names say which.
+AppliedCut
+ApplyCut(const grid::StaggeredGrid& staggered_grid, std::uint32_t max_loaded_blocks, std::uint32_t width_count) {
+  AppliedCut cut;
+  const std::uint32_t max_cell_blocks = std::max(staggered_grid.counts().cell_blocks, max_loaded_blocks);
+  const std::vector<MemoryEstimateEntry> estimate =
+      BuildSolveBatchesMemoryEstimate(RunOn::kCpu, max_cell_blocks, max_loaded_blocks);
+  const MemoryCounts no_counts{};
+  const std::size_t bytes = ComputeRunMemoryBytes(estimate, no_counts, MemoryWhere::kRunOn)
+      + ComputeRunMemoryBytes(estimate, no_counts, MemoryWhere::kCpu);
+  std::expected<RunMemory, BufferError> run_memory = BuildRunMemory(RunOn::kCpu, bytes);
+  EXPECT_TRUE(run_memory.has_value());
+  if (!run_memory.has_value()) {
+    return cut;
+  }
+  const std::vector<grid::BorderWidth> widths(width_count, grid::BorderWidth::kTouchingCells);
+  std::expected<SolveBatches, PressureFailure> batches =
+      BuildSolveBatches(RunOn::kCpu, max_cell_blocks, max_loaded_blocks, widths, *run_memory, *run_memory);
+  EXPECT_TRUE(batches.has_value());
+  if (!batches.has_value()) {
+    return cut;
+  }
+  const std::expected<void, PressureFailure> applied = ApplySolveBatches(staggered_grid, *batches);
+  if (!applied.has_value()) {
+    cut.failure = applied.error();
+    EXPECT_EQ(batches->batch_count(), 0U);
+    return cut;
+  }
+  cut.is_applied = true;
+  cut.blocks_per_range = batches->blocks_per_range();
+  for (std::uint32_t batch = 0; batch < batches->batch_count(); ++batch) {
+    cut.ranges.push_back(batches->range(batch));
+  }
+  return cut;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+void CheckReferenceCut(
+    const grid::StaggeredGrid& staggered_grid,
+    const BatchCutGrid& cut_grid,
+    const std::vector<grid::CellBlockRange>& reference,
+    CutLimits limits
+);
+
 // What the grids showed, counted so the checks bite.
 struct Counts {
   int grid_where_touching_cells_only_differs_count = 0;
@@ -143,7 +202,89 @@ struct Counts {
   int grid_failing_count = 0;
   int bisection_differs_count = 0;  // Grids where bisection, in the reference and in production, finds a smaller n.
   int bisection_above_linear_scan_count = 0;  // Must stay 0: the n bisection finds always fits.
+  int apply_failing_count = 0;  // Grids where ApplySolveBatches differs from the reference cut. Must stay 0.
+  int apply_not_largest_count = 0;  // Grids where one block more per range also fits. Must stay 0.
+  int apply_one_layer_differs_count = 0;  // Two-width grids where the cut of one width differs from the cut of two.
+  int apply_one_layer_not_named_count = 0;  // Of those, where the checker does not name it. Must stay 0.
 };
+
+// Checks, at two widths, that the cut of one width applied once, empty when not even that fits, is named "one layer for
+// two widths" by the checker when it differs from the cut of two widths, and counts it.
+void CheckOneLayerForTwoWidthsIsNamed(
+    const grid::StaggeredGrid& staggered_grid,
+    const BatchCutGrid& cut_grid,
+    std::uint32_t max_loaded_blocks,
+    const AppliedCut& two_width_cut,
+    Counts& counts
+) {
+  const AppliedCut one_layer_cut = ApplyCut(staggered_grid, max_loaded_blocks, 1);
+  if (ComputeIsSameCut(one_layer_cut.ranges, two_width_cut.ranges)) {
+    return;
+  }
+  ++counts.apply_one_layer_differs_count;
+  const std::optional<std::string> named =
+      FindFirstBatchCutDifference(staggered_grid, cut_grid, max_loaded_blocks, 2, one_layer_cut.ranges);
+  const bool is_named = named.has_value() && named->contains("one layer for two widths");
+  EXPECT_TRUE(is_named) << named.value_or("");
+  counts.apply_one_layer_not_named_count += is_named ? 0 : 1;
+}
+
+// Checks that one block more per range does not fit: some range of grid::BuildRanges at n + 1 loads too many blocks.
+void CheckNextLargerCutDoesNotFit(
+    const grid::StaggeredGrid& staggered_grid,
+    const BatchCutGrid& cut_grid,
+    const AppliedCut& cut,
+    CutLimits limits,
+    Counts& counts
+) {
+  if (cut.blocks_per_range >= staggered_grid.all_blocks().block_count) {
+    return;
+  }
+  const auto larger_ranges = grid::BuildRanges(staggered_grid, cut.blocks_per_range + 1);
+  ASSERT_TRUE(larger_ranges.has_value());
+  const bool is_one_range_too_big = std::ranges::any_of(*larger_ranges, [&](const grid::CellBlockRange& range) {
+    return FindLoadedBlocks(cut_grid, BatchBorderRule::kReadBlocks, range, limits.width_count).size()
+        > limits.max_loaded_blocks;
+  });
+  EXPECT_TRUE(is_one_range_too_big);
+  counts.apply_not_largest_count += is_one_range_too_big ? 0 : 1;
+}
+
+// Checks that, where the reference has no cut, ApplySolveBatches fails with kRunOnCallFailed, the blocks needed above
+// the limit.
+void CheckNoCutIsRunOnCallFailed(const AppliedCut& cut, CutLimits limits) {
+  EXPECT_FALSE(cut.is_applied);
+  EXPECT_EQ(cut.failure.error, PressureError::kRunOnCallFailed);
+  EXPECT_EQ(cut.failure.limit, static_cast<double>(limits.max_loaded_blocks));
+  EXPECT_GT(cut.failure.magnitude, cut.failure.limit);
+}
+
+// Checks the cut of ApplySolveBatches for one grid at one number of widths: it equals the reference cut (a failure when
+// the reference has none), its ranges are in order, cover each block once and fit with their stacked border, and one
+// block more per range does not fit. At two widths, also the rejected one-layer cut.
+void CheckApplySolveBatches(
+    const grid::StaggeredGrid& staggered_grid,
+    const BatchCutGrid& cut_grid,
+    const std::vector<grid::CellBlockRange>& reference,
+    CutLimits limits,
+    Counts& counts
+) {
+  const AppliedCut cut = ApplyCut(staggered_grid, limits.max_loaded_blocks, limits.width_count);
+  if (limits.width_count == 2) {
+    CheckOneLayerForTwoWidthsIsNamed(staggered_grid, cut_grid, limits.max_loaded_blocks, cut, counts);
+  }
+  if (reference.empty()) {
+    CheckNoCutIsRunOnCallFailed(cut, limits);
+    return;
+  }
+  ASSERT_TRUE(cut.is_applied);
+  const std::optional<std::string> difference =
+      FindFirstBatchCutDifference(staggered_grid, cut_grid, limits.max_loaded_blocks, limits.width_count, cut.ranges);
+  EXPECT_FALSE(difference.has_value()) << difference.value_or("");
+  counts.apply_failing_count += difference.has_value() ? 1 : 0;
+  CheckReferenceCut(staggered_grid, cut_grid, cut.ranges, limits);
+  CheckNextLargerCutDoesNotFit(staggered_grid, cut_grid, cut, limits, counts);
+}
 
 // Checks the reference cut of one grid: ranges in order, each block once, each with its stacked border within the
 // limit.
@@ -258,6 +399,7 @@ void CheckGrid(
     EXPECT_FALSE(difference.has_value()) << difference.value_or("");
     counts.grid_failing_count += difference.has_value() ? 1 : 0;
     CheckBisectionAgainstLinearScan(staggered_grid, cut_grid, *borders, limits, counts);
+    CheckApplySolveBatches(staggered_grid, cut_grid, reference, limits, counts);
   }
   const bool is_touching_cells_only_named = CheckWrongRuleIsNamed(
       staggered_grid,
@@ -352,6 +494,31 @@ TEST(BatchCutOnRandomGrids, FirstHundredGrids_BisectionFallsShortOfTheLinearScan
   const int differs_count = one_width_counts.bisection_differs_count + two_width_counts.bisection_differs_count;
   EXPECT_GT(differs_count, 0);
   RecordProperty("bisection_differs_case_count", differs_count);
+}
+
+TEST(ApplySolveBatches, RangesCoverEveryBlockOnceAndFit) {
+  // 100 random grids, max loaded 3 * CountBlocksInLargestLayer, one and two widths: the cut of ApplySolveBatches equals
+  // the reference cut (a failure of kRunOnCallFailed where the reference has none), its ranges are in order, cover each
+  // block once, and each with its stacked border holds at most max_loaded_blocks.
+  const auto& [one_width_counts, two_width_counts] = FindCountsWithProduction();
+  EXPECT_EQ(one_width_counts.apply_failing_count + two_width_counts.apply_failing_count, 0);
+  EXPECT_GT(one_width_counts.grid_with_cut_count, 0);
+  EXPECT_GT(two_width_counts.grid_with_cut_count, 0);
+}
+
+TEST(ApplySolveBatches, LargestRangeIsChosen) {
+  // One block more per range would not fit: some range of grid::BuildRanges at n + 1 loads more than max_loaded_blocks.
+  const auto& [one_width_counts, two_width_counts] = FindCountsWithProduction();
+  EXPECT_EQ(one_width_counts.apply_not_largest_count + two_width_counts.apply_not_largest_count, 0);
+}
+
+TEST(ApplySolveBatches, OneLayerForTwoWidths_DiffersFromTheCutAndIsNamed) {
+  // The reject: on some grids the cut of two widths differs from one layer applied once, and the checker names that cut
+  // "one layer for two widths".
+  const auto& [one_width_counts, two_width_counts] = FindCountsWithProduction();
+  EXPECT_GT(two_width_counts.apply_one_layer_differs_count, 0);
+  EXPECT_EQ(two_width_counts.apply_one_layer_not_named_count, 0);
+  EXPECT_EQ(one_width_counts.apply_one_layer_differs_count, 0);
 }
 
 // One of the cases above as numbers: random grid 16 at one width has 67 blocks, and a batch may load 51. Every range of
