@@ -16,6 +16,7 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_piece.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
@@ -100,6 +101,30 @@ BufferSizes BuildSizes(std::uint32_t block_count, std::uint32_t loaded_blocks) {
   };
 }
 
+// Gives `scene` buffers in the batched layout with a loaded piece of `loaded_blocks` blocks, cut for the scene's grid
+// when `is_cut` is true. False when a builder failed (the test fails).
+bool ApplyBatchedBuffers(AirScene& scene, std::uint32_t loaded_blocks, bool is_cut) {
+  const std::uint32_t block_count = scene.test_grid.grid.counts().cell_blocks;
+  std::expected<PressureBuffersHeld, PressureFailure> held =
+      BuildHeldPressureBuffers(BuildSizes(block_count, loaded_blocks), RunOn::kCpu);
+  EXPECT_TRUE(held.has_value());
+  if (!held.has_value()) {
+    return false;
+  }
+  // The buffers of the scene are pieces of the memory they were built in: they go before that memory does.
+  scene.held.buffers.reset();
+  scene.held.cpu_run_memory.reset();
+  scene.held.run_memory.reset();
+  scene.held = std::move(*held);
+  if (is_cut) {
+    SolveBatches* batches = FindMutableSolveBatches(*scene.held.buffers);
+    const std::expected<void, PressureFailure> applied = ApplySolveBatches(scene.test_grid.grid, *batches);
+    EXPECT_TRUE(applied.has_value());
+    return applied.has_value();
+  }
+  return true;
+}
+
 // An air scene on the domain box. With `loaded_blocks` above 0 its buffers are in the batched layout with a loaded
 // piece of that many blocks, and the batches are cut for the scene's grid when `is_cut` is true. Null when a builder
 // failed (the test fails).
@@ -109,25 +134,8 @@ std::unique_ptr<AirScene> BuildPocketScene(std::uint32_t loaded_blocks, bool is_
   if (scene == nullptr || loaded_blocks == 0) {
     return scene;
   }
-  const std::uint32_t block_count = scene->test_grid.grid.counts().cell_blocks;
-  std::expected<PressureBuffersHeld, PressureFailure> held =
-      BuildHeldPressureBuffers(BuildSizes(block_count, loaded_blocks), RunOn::kCpu);
-  EXPECT_TRUE(held.has_value());
-  if (!held.has_value()) {
+  if (!ApplyBatchedBuffers(*scene, loaded_blocks, is_cut)) {
     return nullptr;
-  }
-  // The buffers of the scene are pieces of the memory they were built in: they go before that memory does.
-  scene->held.buffers.reset();
-  scene->held.cpu_run_memory.reset();
-  scene->held.run_memory.reset();
-  scene->held = std::move(*held);
-  if (is_cut) {
-    SolveBatches* batches = FindMutableSolveBatches(*scene->held.buffers);
-    const std::expected<void, PressureFailure> applied = ApplySolveBatches(scene->test_grid.grid, *batches);
-    EXPECT_TRUE(applied.has_value());
-    if (!applied.has_value()) {
-      return nullptr;
-    }
   }
   return scene;
 }
@@ -263,7 +271,11 @@ TEST(FindAirPockets, InBatches_SameAsOnePiece) {
 // The labels that the buffers hold after ApplyAirLabelsInBatches: one for each cell place.
 std::vector<std::uint32_t> ReadBatchedLabels(AirScene& scene, std::size_t cell_place_count) {
   const PressureArrays& arrays = ToPressureArrays(*scene.held.buffers);
-  return std::vector<std::uint32_t>(arrays.blob_labels.data(), arrays.blob_labels.data() + cell_place_count);
+  std::vector<std::uint32_t> labels(cell_place_count);
+  for (std::size_t cell = 0; cell < cell_place_count; ++cell) {
+    labels[cell] = arrays.blob_labels.data()[cell];
+  }
+  return labels;
 }
 
 TEST(FindAirPockets, InBatchesWithoutTheJoins_GivesOtherLabelsOnTheBubbleAcrossACut) {
@@ -333,6 +345,158 @@ TEST(FindAirPockets, InBatchesWithoutTheJoins_GivesOtherLabelsOnTheBubbleAcrossA
         }
       }
     }
+  }
+}
+
+// ---- A grid of two size levels ----
+
+// A grid of two size levels: big cells of 0.1 m in 8 x 8 x 16, and the big cells whose centre lies in the box below
+// split into small cells of 0.05 m. The domain is 0.8 x 0.8 x 1.6 m.
+std::unique_ptr<AirScene> BuildMixedScene() {
+  const contact::DomainBox split_box = {
+      .low_corner = {.x = 0.1, .y = 0.1, .z = 0.3},
+      .high_corner = {.x = 0.5, .y = 0.5, .z = 1.1},
+  };
+  auto built_grid =
+      BuildTwoLevelGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, 0.05, {.x = 8, .y = 8, .z = 16}, split_box);
+  EXPECT_TRUE(built_grid.has_value());
+  if (!built_grid.has_value()) {
+    return nullptr;
+  }
+  std::unique_ptr<AirScene> scene =
+      BuildAirSceneOnGrid(std::move(*built_grid), {.x = 8, .y = 8, .z = 16}, kPocketStorage);
+  EXPECT_NE(scene, nullptr);
+  return scene;
+}
+
+// Writes the geometry of the mixed scene: every active cell holds air, except the cells whose centre has x in
+// [0.3, 0.4) m, a wall that holds liquid from the floor to the top and splits the air into two pockets. A face
+// piece between two cells is open to air when both hold air.
+void WriteAirWithAWall(AirScene& scene) {
+  const grid::GridTables tables = scene.test_grid.grid.tables(RunOn::kCpu);
+  auto& cells = scene.snapshot_arrays.stored->cells;
+  auto& face_pieces = scene.snapshot_arrays.stored->face_pieces;
+  const std::uint32_t cell_place_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  std::vector<std::uint8_t> holds_air(cell_place_count, 0);
+  for (std::uint32_t place = 0; place < cell_place_count; ++place) {
+    if (tables.cell_states[place] != grid::CellState::kActive) {
+      cells.data()[place] = CellGeometry{.content = CellContent::kSolid};
+      continue;
+    }
+    const double center_x = grid::ComputeCellCenter(tables, {.value = place}).x;
+    const bool is_wall = center_x >= 0.3 && center_x < 0.4;
+    if (is_wall) {
+      cells.data()[place] = {
+          .filled_volume = kAirCellVolume,
+          .open_volume = kAirCellVolume,
+          .content = CellContent::kLiquid,
+      };
+    } else {
+      holds_air[place] = 1;
+      cells.data()[place] = {
+          .air_volume = kAirCellVolume,
+          .open_volume = kAirCellVolume,
+          .content = CellContent::kAir,
+      };
+    }
+  }
+  const std::uint32_t face_place_count = tables.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+  for (std::uint32_t place = 0; place < face_place_count; ++place) {
+    face_pieces.data()[place] = FacePieceGeometry{};
+    if (tables.face_piece_kinds[place] != grid::FacePieceKind::kBetweenCells) {
+      continue;
+    }
+    const std::uint32_t cell_low = grid::FindCellLow(tables, {.value = place}).value;
+    const std::uint32_t cell_high = grid::FindCellHigh(tables, {.value = place}).value;
+    const bool is_air_on_both_sides = cell_low != grid::kNoIndex && cell_high != grid::kNoIndex
+        && holds_air[cell_low] != 0 && holds_air[cell_high] != 0;
+    const double area = kAirCellWidth * kAirCellWidth;
+    face_pieces.data()[place] = {.open_area = area, .air_open_area = is_air_on_both_sides ? area : 0.0};
+  }
+  scene.snapshot_arrays.stored->arrays_step_try = kAirStepTry;
+}
+
+// The number of kBetweenCells face pieces, over every batch of the buffers, that are kept in a border block of the
+// loaded piece and whose two cells lie in blocks of different size levels: the border face pieces of a grid of mixed
+// size levels, whose cells the labels of a piece read through a bigger block. Loads every batch.
+std::uint32_t FindCountOfMixedBorderFacePieces(SolveBatches& batches) {
+  std::uint32_t count = 0;
+  for (std::uint32_t batch = 0; batch < batches.batch_count(); ++batch) {
+    const std::expected<void, PressureFailure> loaded = LoadSolveBatch(nullptr, batch, batches);
+    EXPECT_TRUE(loaded.has_value());
+    if (!loaded.has_value()) {
+      return count;
+    }
+    const grid::GridPiece& piece = batches.loaded_piece();
+    const grid::GridTables tables = piece.grid().tables(RunOn::kCpu);
+    const grid::CellBlockRange range = piece.range();
+    const std::uint32_t face_place_count = tables.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+    for (std::uint32_t face_place = 0; face_place < face_place_count; ++face_place) {
+      const std::uint32_t block = face_place / static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+      const bool is_in_range = block >= range.first_block && block - range.first_block < range.block_count;
+      if (is_in_range || tables.face_piece_kinds[face_place] != grid::FacePieceKind::kBetweenCells) {
+        continue;
+      }
+      const grid::CellPlaceIndex cell_low = grid::FindCellLow(tables, {.value = face_place});
+      const grid::CellPlaceIndex cell_high = grid::FindCellHigh(tables, {.value = face_place});
+      if (cell_low.value == grid::kNoIndex || cell_high.value == grid::kNoIndex) {
+        continue;
+      }
+      const grid::SizeLevel level_low = grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell_low));
+      const grid::SizeLevel level_high = grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell_high));
+      if (level_low != level_high) {
+        ++count;
+      }
+    }
+  }
+  return count;
+}
+
+TEST(FindAirPockets, InBatchesOnTwoSizeLevels_SameAsOnePiece) {
+  const std::unique_ptr<AirScene> one_piece = BuildMixedScene();
+  ASSERT_NE(one_piece, nullptr);
+  WriteAirWithAWall(*one_piece);
+  const std::size_t cell_place_count =
+      std::size_t{one_piece->test_grid.grid.counts().cell_blocks} * grid::kCellPlacesPerBlock;
+  const std::expected<AirPockets, PressureFailure> found = FindInScene(*one_piece, one_piece->first_copies);
+  ASSERT_TRUE(found.has_value());
+  ASSERT_EQ(found->pockets.size(), 2U);
+  const StepResult expected = ToStepResult(found, *one_piece, one_piece->first_copies);
+  // The label of a cell is the first cell of its pocket.
+  std::vector<std::uint32_t> expected_labels(cell_place_count, kNoAirPocket);
+  for (std::size_t cell = 0; cell < cell_place_count; ++cell) {
+    const std::uint32_t pocket = expected.pocket_of_cell[cell];
+    if (pocket != kNoAirPocket) {
+      expected_labels[cell] = static_cast<std::uint32_t>(expected.pockets[pocket][1]);
+    }
+  }
+  const std::uint32_t layer_blocks = CountBlocksInLargestLayer(one_piece->test_grid.grid);
+  ASSERT_GE(one_piece->test_grid.grid.counts().cell_blocks, 4 * layer_blocks);
+  for (const std::uint32_t load_count : {3U, 4U}) {
+    std::unique_ptr<AirScene> batched = BuildMixedScene();
+    ASSERT_NE(batched, nullptr) << "load " << load_count;
+    WriteAirWithAWall(*batched);
+    ASSERT_TRUE(ApplyBatchedBuffers(*batched, load_count * layer_blocks, true)) << "load " << load_count;
+    SolveBatches* batches = FindMutableSolveBatches(*batched->held.buffers);
+    ASSERT_GE(batches->batch_count(), 2U) << "load " << load_count;
+    // The cut has face pieces of the border between a big and a small cell. A face piece of a border block whose cell
+    // the piece cannot give joins nothing (ApplyJoinedLabelsInPiece); the border rule (every bigger block of a border
+    // block is loaded) lets the piece answer every kBetweenCells face piece, so this grid does not reach that branch.
+    EXPECT_GT(FindCountOfMixedBorderFacePieces(*batches), 0U) << "load " << load_count << ", layer " << layer_blocks;
+    TryCopies& copies = batched->first_copies;
+
+    const std::expected<void, PressureFailure> labelled = ApplyAirLabelsInBatches(
+        BuildInputs(*batched, nullptr),
+        BuildOutputs(copies),
+        *batched->held.buffers,
+        BatchLabelJoins::kJoined
+    );
+
+    ASSERT_TRUE(labelled.has_value()) << "load " << load_count;
+    EXPECT_EQ(ReadBatchedLabels(*batched, cell_place_count), expected_labels) << "load " << load_count;
+    const std::expected<AirPockets, PressureFailure> result = FindInScene(*batched, copies);
+    ASSERT_TRUE(result.has_value()) << "load " << load_count;
+    EXPECT_EQ(ToStepResult(result, *batched, copies), expected) << "load " << load_count;
   }
 }
 
@@ -604,6 +768,43 @@ TEST(FindMaterialBoundaries, InBatches_BatchesOfAnotherGridVersionAreWrongGridVe
 
   ASSERT_FALSE(result.has_value());
   EXPECT_EQ(result.error().error, PressureError::kWrongGridVersion);
+}
+
+TEST(FindMaterialBoundaries, InBatches_ARangeThatIsNotTheWholeGridIsBadInput) {
+  const std::unique_ptr<BoundaryScene> scene = BuildDrop();
+  ASSERT_NE(scene, nullptr);
+  std::optional<PressureBuffersHeld> held = BuildBatchedBuffers(scene->grid(), 3 * 36, true);
+  ASSERT_TRUE(held.has_value());
+  MaterialBoundaryInputs inputs = scene->inputs(kDropSurfaceTension);
+  ASSERT_GE(inputs.blocks.block_count, 2U);
+  inputs.blocks.block_count -= 1;
+
+  const std::expected<std::span<const MaterialBoundary>, PressureFailure> result =
+      FindMaterialBoundaries(inputs, *held->buffers);
+
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, PressureError::kBadInput);
+}
+
+TEST(FindMaterialBoundaries, InBatches_LeavesTheCopyReportUnchanged) {
+  const std::unique_ptr<BoundaryScene> scene = BuildDrop();
+  ASSERT_NE(scene, nullptr);
+  std::optional<PressureBuffersHeld> held = BuildBatchedBuffers(scene->grid(), 3 * 36, true);
+  ASSERT_TRUE(held.has_value());
+  ResetSolveCopyReport(*held->buffers);
+  const SolveCopyReport before = *ReadSolveCopyReport(*held->buffers);  // A copy of the report.
+
+  const std::expected<std::span<const MaterialBoundary>, PressureFailure> result =
+      FindMaterialBoundaries(scene->inputs(kDropSurfaceTension), *held->buffers);
+
+  ASSERT_TRUE(result.has_value());
+  const SolveCopyReport after = *ReadSolveCopyReport(*held->buffers);
+  EXPECT_EQ(after.batch_loads, before.batch_loads);
+  EXPECT_EQ(after.sweep_count, before.sweep_count);
+  EXPECT_EQ(after.bytes_to_processor, before.bytes_to_processor);
+  EXPECT_EQ(after.bytes_from_processor, before.bytes_from_processor);
+  EXPECT_EQ(after.bytes_within_processor, before.bytes_within_processor);
+  EXPECT_EQ(after.copy_elapsed_seconds, before.copy_elapsed_seconds);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity, bugprone-unchecked-optional-access,

@@ -349,11 +349,16 @@ std::uint32_t ToWholePlace(
 
 // For this file only: one pass of step 7 over the face pieces of the loaded piece: lowers the labels of the two cells
 // of every face piece that joins two air cells to the smaller of the two. Sets *is_changed to true when a label
-// changed. Fails: kInternalFault for a kBetweenCells face piece of the piece whose cell the piece's tables do not give.
+// changed. Fails: kInternalFault for a kBetweenCells face piece stored in a block of `range_in_piece` whose cell the
+// piece's tables do not give. A face piece kept in a border block (outside the range) whose cell the tables do not give
+// joins nothing: on a grid of several size levels the block that holds its cell need not be loaded, and the readers
+// answer only for face pieces of the range. The labels stay right because the join argument needs only edges with at
+// least one end in a range: an edge between two ranges is seen by the batch of either end.
 std::expected<void, PressureFailure> ApplyJoinedLabelsInPiece(
     const AirPocketCall& call,
     const grid::GridTables& piece_tables,
     std::span<const grid::CellBlockIndex> block_in_whole_grid,
+    const grid::CellBlockRange& range_in_piece,
     std::uint32_t* labels,
     bool* is_changed
 ) {
@@ -369,7 +374,13 @@ std::expected<void, PressureFailure> ApplyJoinedLabelsInPiece(
     const std::uint32_t cell_low = grid::FindCellLow(piece_tables, {.value = face_place}).value;
     const std::uint32_t cell_high = grid::FindCellHigh(piece_tables, {.value = face_place}).value;
     if (cell_low == grid::kNoIndex || cell_high == grid::kNoIndex) {
-      return BuildFailure(PressureError::kInternalFault);
+      const std::uint32_t piece_block = face_place / kFacePlacesInBlock;
+      const bool is_in_range = piece_block >= range_in_piece.first_block
+          && piece_block - range_in_piece.first_block < range_in_piece.block_count;
+      if (is_in_range) {
+        return BuildFailure(PressureError::kInternalFault);
+      }
+      continue;
     }
     // Both calls run whatever the first returns: `||` would skip the second when the first changed a label.
     const bool is_low_lowered = ApplySmallestLabel(labels, cell_low, &cell_high, 1);
@@ -408,7 +419,7 @@ ApplyLabelPassesInPiece(const AirPocketCall& call, const SolveBatches& batches, 
   for (std::uint64_t pass = 0; pass < pass_limit && !is_settled; ++pass) {
     bool is_changed = false;
     if (const std::expected<void, PressureFailure> joined =
-            ApplyJoinedLabelsInPiece(call, piece_tables, block_in_whole_grid, labels, &is_changed);
+            ApplyJoinedLabelsInPiece(call, piece_tables, block_in_whole_grid, piece.range(), labels, &is_changed);
         !joined.has_value()) {
       return joined;
     }
@@ -490,6 +501,9 @@ ApplyFirstLabelSweep(const AirPocketCall& call, SolveBatches& batches, PressureA
 // batch go to JoinLabelsAcrossBatches, which accumulates in the final labels, reset once before the first batch. Every
 // border cell makes its join, whatever the size levels of the blocks of the two labels: a join that is left out can
 // leave two labels of one pocket apart.
+// Cost: each batch pays the label passes of its piece (ApplyLabelPassesInPiece), one join for each air cell of its
+// border blocks, and one ascending pass over all of final_labels at the end of JoinLabelsAcrossBatches, so the sweep
+// adds batch_count x cell places on top of the joins. Harmless on the CPU.
 std::expected<void, PressureFailure>
 ApplyLabelJoinSweep(const AirPocketCall& call, SolveBatches& batches, PressureArrays& arrays, PressureArrays& loaded) {
   if (const std::expected<void, PressureFailure> reset = ResetFinalLabels(arrays.final_labels); !reset.has_value()) {
@@ -540,6 +554,8 @@ ApplyLabelJoinSweep(const AirPocketCall& call, SolveBatches& batches, PressureAr
 // For this file only: sweep 3 of the labels, the relabel sweep. Loads each batch, copies the whole labels to the loaded
 // array, replaces the label of each air cell of the range by its final label, and writes the range back. Afterwards the
 // whole label array holds, for every cell, the smallest cell place of its pocket, as the passes of one piece leave it.
+// Cost: each batch copies its whole piece, border blocks included, which the relabel does not read, then visits the
+// cells of its range once: batch_count x loaded cell places of copying plus one visit of every cell place.
 std::expected<void, PressureFailure>
 ApplyRelabelSweep(SolveBatches& batches, PressureArrays& arrays, PressureArrays& loaded) {
   for (std::uint32_t batch = 0; batch < batches.batch_count(); ++batch) {

@@ -185,25 +185,28 @@ struct AirPocketInputs {
 //     ComputeAirPocketStepLimit over the enclosed resolved pockets of their equivalent radius, lightest_density and
 //     pressure, +infinity when there is none.
 // Batched layout: when `buffers` were built with BufferSizes::max_loaded_blocks above 0 (FindSolveBatches is not
-//   null), the labels of step 1 are found batch by batch, in three sweeps over the batches of the buffers, each loading
-//   every batch once in order (LoadSolveBatch, no cancel flag: this call has none). Sweep 1: each batch labels the air
-//   cells inside its loaded piece, the range and its border, with the smallest whole cell place a cell reaches through
-//   the openings between cells of the piece, and writes the labels of its range to the whole label array. Sweep 2:
-//   each batch labels its piece again and, for every air cell of a border block, joins the label this batch gave it
-//   with the label that its own batch gave it (the whole array holds it since sweep 1);
-//   JoinLabelsAcrossBatches accumulates the joins, reset once. Every join is kept, whatever the size levels of the
-//   blocks of the two labels. Sweep 3: each batch replaces the labels of its range by their final labels. The labels
-//   are then the ones the passes over the whole grid give, so classes, volumes, history and pressures (steps 2 to 5)
-//   run on them over the whole grid, on the whole working arrays, which are in CPU memory in this layout: a volume is
-//   still the per-group total of per-block partials added by one tree sum, so no sum depends on the cut. The result
-//   is the one-piece result by bytes, for any cut. The pocket of each cell is first written to the buffers' final
-//   labels array, and pocket_of_cell and the pocket storage are written once, after step 5 has succeeded: a failure
-//   of any step leaves both as they were. The failure of a sweep is the smallest failure key over the sweep (the
-//   failing face piece of the smallest place), which is the failure of the one-piece passes. The batches must be cut
-//   for the grid of the call (ApplySolveBatches, which the step does): batches never cut are kWrongStageOrder, batches
-//   cut for another grid version are kWrongGridVersion. The batched passes run on the CPU: with a GPU grid they are
-//   kRunOnCallFailed until the batched GPU passes exist, and the CPU path is the only one with a loaded piece. One
-//   piece (max_loaded_blocks 0): nothing of this applies.
+//   null), the labels (the label step, the first of the list above) are found batch by batch, in three sweeps over the
+//   batches of the buffers, each loading every batch once in order (LoadSolveBatch, no cancel flag: this call has
+//   none). Sweep 1: each batch labels the air cells inside its loaded piece, the range and its border, with the
+//   smallest whole cell place a cell reaches through the openings between cells of the piece, and writes the labels of
+//   its range to the whole label array. Sweep 2: each batch labels its piece again and, for every air cell of a border
+//   block, joins the label this batch gave it with the label that its own batch gave it (the whole array holds it since
+//   sweep 1); JoinLabelsAcrossBatches accumulates the joins, reset once. Every join is kept, whatever the size levels
+//   of the blocks of the two labels. Sweep 3: each batch replaces the labels of its range by their final labels. The
+//   labels are then the ones the passes over the whole grid give, so classes, volumes, history and pressures (every
+//   step of the list above after the labels) run on them over the whole grid, on the whole working arrays, which are in
+//   CPU memory in this layout: a volume is still the per-group total of per-block partials added by one tree sum, so no
+//   sum depends on the cut. The result is the one-piece result by bytes, for any cut. The pocket of each cell is first
+//   written to the buffers' final labels array, and pocket_of_cell and the pocket storage are written once, after the
+//   pressures have succeeded: a failure of any step leaves both as they were. The failure of a sweep is the smallest
+//   failure key over the sweep (the failing face piece of the smallest place), which is the failure of the one-piece
+//   passes. The batches must be cut for the grid of the call (ApplySolveBatches, which the step does): batches never
+//   cut are kWrongStageOrder, batches cut for another grid version are kWrongGridVersion. The batched passes run on the
+//   CPU: with a GPU grid they are kRunOnCallFailed until the batched GPU passes exist; only the CPU path uses the
+//   loaded piece here. A GPU batched form must run the classes, volumes, history and pressures per batch (volumes as
+//   per-group partials with one tree sum per group) and stage the read of the owner label in sweep 2, since
+//   air_pocket_keys, air_pocket_order, blob_labels and final_labels are not on the GPU. One piece (max_loaded_blocks
+//   0): nothing of this applies.
 // Units: m3, Pa (absolute unless named above atmosphere), s, kg/m3; gas amounts in m3 * Pa^(1/heat_ratio).
 // Order: pockets by first_cell_index; each cell's pocket_of_cell is its index in that order, kNoAirPocket for a cell
 //   that is not an air cell (no air in it, tracked gas, or a place that holds no active cell).
