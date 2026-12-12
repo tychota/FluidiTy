@@ -484,6 +484,7 @@ fluidity_add_test_library(
   testing/open_sea_relaxation_scenes.cc
   testing/pressure_scenes.cc
   testing/scene_runs.cc
+  testing/snapshot_mark_reference.cc
   testing/volume_correction_scenes.cc
   LINKS
   fluidity_particles_test_support
@@ -502,6 +503,12 @@ fluidity_add_test(
 fluidity_add_test(
   pressure_label_join_reference_test
   SOURCES testing/label_join_reference.test.cc
+  LABEL cpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
+  pressure_snapshot_mark_reference_test
+  SOURCES testing/snapshot_mark_reference.test.cc
   LABEL cpu
   LINKS fluidity_pressure_test_support
 )
