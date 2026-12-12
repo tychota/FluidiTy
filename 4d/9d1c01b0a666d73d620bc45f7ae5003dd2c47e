@@ -1,0 +1,23 @@
+src/fluidity/pressure/air_pockets.h
+  s_692660330c23af::t_44079e22f6b8b6 188-209
+src/fluidity/pressure/air_pockets_cpu.cc
+  s_692660330c23af::t_9a39bbe376b471 352-356,361,377-383,422,504-506,557-558
+tests/pressure/pockets_and_boundaries_in_batches.test.cc
+  s_692660330c23af::t_fe351869e5835c 19,104-127,137,274-278,351-502,773-809
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "4d9d1c01b0a666d73d620bc45f7ae5003dd2c47e",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
