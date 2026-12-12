@@ -1,8 +1,11 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <numeric>
+#include <span>
 #include <utility>
 
 #include "fluidity/base/buffer.h"
@@ -22,11 +25,10 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_ladder.h"
 #include "fluidity/pressure/pressure_ladder_steps.h"
+#include "fluidity/pressure/solve_batches.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
 
 #if defined(FLUIDITY_HAS_GPU)
-#include <span>
-
 #include "fluidity/base/run_on_call.h"
 #include "fluidity/pressure/pressure_equations_gpu.h"
 #include "fluidity/pressure/pressure_ladder_gpu.h"
@@ -143,6 +145,9 @@ struct LadderBuild {
   std::uint32_t next_first_connection = 0;
   std::uint32_t next_first_member = 0;
   std::uint32_t terminal_cell_count = 0;
+  // The solve batches of buffers in the batched layout, or null in one piece. The CPU form then runs the stages that
+  // visit the equations and connections of rung 0 in sweeps over the batches (BuildRungsInBatches).
+  SolveBatches* batches = nullptr;
 };
 
 // For this file only: the kNotFinite failure of a coarse cell or connection, placed at the first cell of its blob. The
@@ -201,8 +206,13 @@ std::expected<void, PressureFailure> CheckInputs(
       && arrays.connection_flags.size() >= face_place_count
       && arrays.crossed_piece_destinations.size() >= face_place_count
       && arrays.crossed_piece_order.size() >= face_place_count;
+  // In the batched layout the order buffers hold the larger of max_loaded_blocks * 240 and max_cells items, so they may
+  // hold fewer than the face places of the grid: the CPU form then sorts the coarse connections in place (see
+  // ApplyOrderOfKeysInPlace), and the sorts that remain count cells.
+  const bool is_batched = FindSolveBatches(buffers) != nullptr;
   const bool is_order_room_enough = arrays.order_buffers.has_value()
-      && arrays.order_buffers->max_count() >= std::max(cell_place_count, face_place_count);
+      && arrays.order_buffers->max_count()
+          >= (is_batched ? cell_place_count : std::max(cell_place_count, face_place_count));
   // The GPU half also lists the connections of each rung by their high end and compacts with prefix sums in scratch.
   const bool is_gpu_room_enough = run_on == RunOn::kCpu
       || (arrays.connection_offsets.size() >= cell_place_count + 1
@@ -379,35 +389,69 @@ void ApplyCellCountsOfBlobs(
   }
 }
 
-// For this file only: build stage 5. Numbers the coarse cells of rung 1 per cell block (the steps of rung 1), through
-// per-block counts and an exclusive prefix sum. Writes the coarse cell of each equation, the merged cell id and the
-// blob of each coarse cell, and the cell count of rung 1.
-std::expected<void, PressureFailure> BuildRungOneCells(LadderBuild& build) {
-  PressureArrays& arrays = *build.arrays;
-  BuiltLadder& ladder = arrays.built_ladder;
+// For this file only: the largest size level among the cells of the equations from `first_equation` to `end_equation`
+// whose blob has more than kMaxDirectSolveCells equations (the blobs that merge), or `merge_size_level` when there is
+// none. Those cells' size level is the one whose cells merge on rung 1.
+// clang-tidy: an equation range and a size level; the names say which is which.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+int FindMergeSizeLevelOfEquations(
+    const LadderBuild& build,
+    std::uint32_t first_equation,
+    std::uint32_t end_equation,
+    int merge_size_level
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  const PressureArrays& arrays = *build.arrays;
   const std::uint32_t* counts_of_blobs = arrays.first_partial_of_group.data();
   const CellEquation* cell_equations = arrays.cell_equations.data();
-  int merge_size_level = kNoMergeSizeLevel;
-  for (std::uint32_t equation_index = 0; equation_index < build.equation_count; ++equation_index) {
+  for (std::uint32_t equation_index = first_equation; equation_index < end_equation; ++equation_index) {
     const CellEquation& cell_equation = cell_equations[equation_index];
     if (counts_of_blobs[cell_equation.blob_index] > kMaxDirectSolveCells) {
       const grid::CellId cell = grid::ToCellId(arrays.equation_arrays.tables, cell_equation.cell_index);
       merge_size_level = std::max(merge_size_level, ComputeSizeLevelOfCell(cell));
     }
   }
-  const LadderRungOneCall call = {
+  return merge_size_level;
+}
+
+// For this file only: what the per-block steps of rung 1 read, for the size level whose cells merge.
+LadderRungOneCall BuildRungOneCall(const LadderBuild& build, int merge_size_level) {
+  const PressureArrays& arrays = *build.arrays;
+  return {
       .tables = arrays.equation_arrays.tables,
-      .cell_equations = cell_equations,
+      .cell_equations = arrays.cell_equations.data(),
       .first_equation_of_block = arrays.first_equation_of_block.data(),
       .block_count = build.block_count,
       .equation_count = build.equation_count,
-      .blob_cell_count = counts_of_blobs,
+      .blob_cell_count = arrays.first_partial_of_group.data(),
       .merge_size_level = merge_size_level,
   };
-  std::uint32_t* counts_of_blocks = arrays.connection_flags.data();
-  for (std::uint32_t block = 0; block < build.block_count; ++block) {
+}
+
+// For this file only: the coarse cells that each block from `first_block` to `end_block` makes on rung 1, one count for
+// each block, in connection_flags (the counts are per block, so a cut of the blocks into ranges does not change them).
+// clang-tidy: a block range; the names say which is which.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+void ApplyCoarseCountsOfBlocks(
+    const LadderBuild& build,
+    const LadderRungOneCall& call,
+    std::uint32_t first_block,
+    std::uint32_t end_block
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  std::uint32_t* counts_of_blocks = build.arrays->connection_flags.data();
+  for (std::uint32_t block = first_block; block < end_block; ++block) {
     counts_of_blocks[block] = ComputeCoarseCountOfBlockAt(call, block);
   }
+}
+
+// For this file only: the first coarse cell of each block of rung 1, from the counts of the blocks: an exclusive prefix
+// sum over the blocks, left in crossed_piece_destinations, one entry for each block and one more for the total.
+// Returns the cell count of rung 1. This is what makes rung 1 independent of any cut of the grid: a coarse cell is
+// numbered by the coarse cells of the blocks before its block plus those before it in its block, never from 0 in a
+// batch.
+std::expected<std::uint32_t, PressureFailure> NumberBlocksOfRungOne(const LadderBuild& build) {
+  PressureArrays& arrays = *build.arrays;
   const std::expected<void, BufferError> summed = ComputeExclusivePrefixSum(
       arrays.connection_flags,
       build.block_count,
@@ -417,22 +461,44 @@ std::expected<void, PressureFailure> BuildRungOneCells(LadderBuild& build) {
   if (!summed.has_value()) {
     return BuildBufferFailure(summed.error());
   }
-  const std::uint32_t* first_coarse_cell_of_block = arrays.crossed_piece_destinations.data();
-  const std::uint32_t cell_count = first_coarse_cell_of_block[build.block_count];
+  const std::uint32_t cell_count = arrays.crossed_piece_destinations.data()[build.block_count];
   if (cell_count > arrays.ladder_own_weights.size()) {
     return BuildNoRoomFailure(cell_count, arrays.ladder_own_weights.size(), sizeof(double));
   }
+  return cell_count;
+}
+
+// For this file only: numbers the coarse cells of each block from `first_block` to `end_block` of rung 1, from the
+// first coarse cell of the block: writes the coarse cell of each equation, the merged cell id and the blob of each
+// coarse cell.
+// clang-tidy: a block range; the names say which is which.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+void ApplyCoarseCellsOfBlocks(
+    const LadderBuild& build,
+    const LadderRungOneCall& call,
+    std::uint32_t first_block,
+    std::uint32_t end_block
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  PressureArrays& arrays = *build.arrays;
+  const std::uint32_t* first_coarse_cell_of_block = arrays.crossed_piece_destinations.data();
   const LadderRungOneOutputs outputs = {
       .coarse_cell_of_equation = arrays.ladder_coarse_cell_of_cell.data(),
       .coarse_ids = arrays.air_pocket_order.data(),
       .coarse_blobs = arrays.blob_labels.data(),
   };
-  for (std::uint32_t block = 0; block < build.block_count; ++block) {
+  for (std::uint32_t block = first_block; block < end_block; ++block) {
     ApplyCoarseCellsOfBlockAt(call, block, first_coarse_cell_of_block[block], outputs);
   }
+}
+
+// For this file only: the record of rung 1 once its `cell_count` cells are numbered, and the blob arrays of the rung
+// just built.
+void FinishRungOneCells(LadderBuild& build, std::uint32_t cell_count) {
+  PressureArrays& arrays = *build.arrays;
   build.blob_of_cell = &arrays.blob_labels;
   build.blob_of_next_cell = &arrays.equation_blob_destinations;
-  ladder.rungs[1] = {
+  arrays.built_ladder.rungs[1] = {
       .first_cell = 0,
       .cell_count = cell_count,
       .first_connection = 0,
@@ -442,6 +508,21 @@ std::expected<void, PressureFailure> BuildRungOneCells(LadderBuild& build) {
       .member_count = build.equation_count,
   };
   build.next_first_member = build.equation_count;
+}
+
+// For this file only: build stage 5. Numbers the coarse cells of rung 1 per cell block (the steps of rung 1), through
+// per-block counts and an exclusive prefix sum. Writes the coarse cell of each equation, the merged cell id and the
+// blob of each coarse cell, and the cell count of rung 1.
+std::expected<void, PressureFailure> BuildRungOneCells(LadderBuild& build) {
+  const int merge_size_level = FindMergeSizeLevelOfEquations(build, 0, build.equation_count, kNoMergeSizeLevel);
+  const LadderRungOneCall call = BuildRungOneCall(build, merge_size_level);
+  ApplyCoarseCountsOfBlocks(build, call, 0, build.block_count);
+  const std::expected<std::uint32_t, PressureFailure> cell_count = NumberBlocksOfRungOne(build);
+  if (!cell_count.has_value()) {
+    return std::unexpected(cell_count.error());
+  }
+  ApplyCoarseCellsOfBlocks(build, call, 0, build.block_count);
+  FinishRungOneCells(build, *cell_count);
   return {};
 }
 
@@ -594,27 +675,39 @@ std::expected<void, PressureFailure> ApplyMembersAndOwnWeights(LadderBuild& buil
   return {};
 }
 
-// For this file only: build stage 7. Writes the connections of rung `rung`: each connection of the rung below that
-// joins two different coarse cells, listed ascending by (lower, higher) coarse cell, with the weight summed over the
-// connections of the members in ascending order. A connection inside one coarse cell, to an air end or in a blob that
-// ended at the rung below leaves no connection.
-std::expected<void, PressureFailure> ApplyCoarseConnections(LadderBuild& build, std::uint32_t rung) {
+// For this file only: the number of connections of the rung below `rung`: on rung 0, the connections then the pairs
+// that blocking-material faces add beyond them.
+std::uint32_t CountLowerConnections(const LadderBuild& build, std::uint32_t rung) {
+  if (rung == 1) {
+    return build.connection_count + build.material_pair_count;
+  }
+  return build.arrays->built_ladder.rungs[rung - 1].connection_count;
+}
+
+// For this file only: build stage 7a. Looks at the connections of the rung below `rung` from `first_place` to
+// `end_place` (ascending places) and, for each that joins two different coarse cells, appends its key (the two coarse
+// cells) and its place to the lists of the kept connections, from `kept_count`, which it advances. A connection inside
+// one coarse cell, to an air end or in a blob that ended at the rung below is not kept.
+// clang-tidy: a rung and a place range; the names say which is which.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+void CollectKeptConnections(
+    const LadderBuild& build,
+    std::uint32_t rung,
+    std::uint32_t first_place,
+    std::uint32_t end_place,
+    std::uint32_t& kept_count
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
   PressureArrays& arrays = *build.arrays;
-  BuiltLadder& ladder = arrays.built_ladder;
-  LadderRung& this_rung = ladder.rungs[rung];
-  const std::uint32_t* coarse_of_lower = arrays.ladder_coarse_cell_of_cell.data() + this_rung.first_member;
+  const BuiltLadder& ladder = arrays.built_ladder;
+  const std::uint32_t* coarse_of_lower = arrays.ladder_coarse_cell_of_cell.data() + ladder.rungs[rung].first_member;
   const bool is_lower_rung_zero = rung == 1;
-  const std::uint32_t lower_connection_count =
-      is_lower_rung_zero ? build.connection_count + build.material_pair_count : ladder.rungs[rung - 1].connection_count;
   const std::uint32_t lower_first_connection = is_lower_rung_zero ? 0 : ladder.rungs[rung - 1].first_connection;
   const CellConnection* connections = arrays.connections.data();
   const std::uint64_t* lower_ends = arrays.ladder_connection_ends.data() + lower_first_connection;
-  const double* weights_below =
-      is_lower_rung_zero ? build.weights_zero : arrays.ladder_connection_weights.data() + lower_first_connection;
   std::uint64_t* connection_keys = arrays.connection_pairs.data();
   std::uint32_t* kept_places = arrays.connection_flags.data();
-  std::uint32_t kept_count = 0;
-  for (std::uint32_t place = 0; place < lower_connection_count; ++place) {
+  for (std::uint32_t place = first_place; place < end_place; ++place) {
     std::uint32_t low_cell = 0;
     std::uint32_t high_cell = 0;
     if (is_lower_rung_zero && place < build.connection_count) {
@@ -641,10 +734,48 @@ std::expected<void, PressureFailure> ApplyCoarseConnections(LadderBuild& build, 
     kept_places[kept_count] = place;
     ++kept_count;
   }
-  const std::expected<void, BufferError> ordered =
-      BuildStableOrder(arrays.connection_pairs, kept_count, nullptr, arrays.crossed_piece_order, *build.order_buffers);
-  if (!ordered.has_value()) {
-    return BuildBufferFailure(ordered.error());
+}
+
+// For this file only: puts `count` items in ascending order of their `keys`, ties in ascending item, into `order`,
+// with no working buffer: the same order as BuildStableOrder gives (a stable order by key). The order buffers of the
+// batched layout hold fewer items than the connections of a grid, so the CPU form of the batched layout sorts the kept
+// connections here.
+void ApplyOrderOfKeysInPlace(const std::uint64_t* keys, std::uint32_t count, std::uint32_t* order) {
+  std::iota(order, order + count, std::uint32_t{0});
+  std::sort(order, order + count, [keys](std::uint32_t first, std::uint32_t second) {
+    return keys[first] != keys[second] ? keys[first] < keys[second] : first < second;
+  });
+}
+
+// For this file only: build stage 7b. Writes the connections of rung `rung` from the `kept_count` connections that
+// CollectKeptConnections listed: listed ascending by (lower, higher) coarse cell, with the weight summed over the
+// connections of the members in ascending order.
+std::expected<void, PressureFailure>
+// clang-tidy: a rung and a count; the names say which is which.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+FinishCoarseConnections(LadderBuild& build, std::uint32_t rung, std::uint32_t kept_count) {
+  PressureArrays& arrays = *build.arrays;
+  BuiltLadder& ladder = arrays.built_ladder;
+  LadderRung& this_rung = ladder.rungs[rung];
+  const bool is_lower_rung_zero = rung == 1;
+  const std::uint32_t lower_first_connection = is_lower_rung_zero ? 0 : ladder.rungs[rung - 1].first_connection;
+  const double* weights_below =
+      is_lower_rung_zero ? build.weights_zero : arrays.ladder_connection_weights.data() + lower_first_connection;
+  std::uint64_t* connection_keys = arrays.connection_pairs.data();
+  std::uint32_t* kept_places = arrays.connection_flags.data();
+  if (build.batches != nullptr) {
+    ApplyOrderOfKeysInPlace(connection_keys, kept_count, arrays.crossed_piece_order.data());
+  } else {
+    const std::expected<void, BufferError> ordered = BuildStableOrder(
+        arrays.connection_pairs,
+        kept_count,
+        nullptr,
+        arrays.crossed_piece_order,
+        *build.order_buffers
+    );
+    if (!ordered.has_value()) {
+      return BuildBufferFailure(ordered.error());
+    }
   }
   const std::uint32_t* sorted_connections = arrays.crossed_piece_order.data();
   std::uint64_t* ends = arrays.ladder_connection_ends.data() + this_rung.first_connection;
@@ -678,6 +809,16 @@ std::expected<void, PressureFailure> ApplyCoarseConnections(LadderBuild& build, 
   this_rung.connection_count = connection_count;
   build.next_first_connection = this_rung.first_connection + connection_count;
   return {};
+}
+
+// For this file only: build stage 7. Writes the connections of rung `rung`: each connection of the rung below that
+// joins two different coarse cells, listed ascending by (lower, higher) coarse cell, with the weight summed over the
+// connections of the members in ascending order. A connection inside one coarse cell, to an air end or in a blob that
+// ended at the rung below leaves no connection.
+std::expected<void, PressureFailure> ApplyCoarseConnections(LadderBuild& build, std::uint32_t rung) {
+  std::uint32_t kept_count = 0;
+  CollectKeptConnections(build, rung, 0, CountLowerConnections(build, rung), kept_count);
+  return FinishCoarseConnections(build, rung, kept_count);
 }
 
 // For this file only: build stage 8. Finds the blobs that have at most kMaxDirectSolveCells cells on rung `rung` (the
@@ -841,6 +982,347 @@ std::expected<void, PressureFailure> BuildDirectSolves(const LadderBuild& build)
   return {};
 }
 
+// ---- The build and the pass in batches (the CPU form) ----
+//
+// In the batched layout (buffers with a loaded piece, SolveBatches) the stages that visit the equations and the
+// connections of rung 0 run in sweeps: a sweep loads every batch once, in order (LoadSolveBatch), and each batch visits
+// the equations, connections and blocks that its range stores, in ascending order. This CPU form computes on the whole
+// CPU arrays (design 5 F, the rulings on the CPU form): the loaded piece tells a batch which blocks it may read around
+// its range (the blocks of the piece map, ascending), and a batch writes only values of its range, so a sum that meets
+// its terms in ascending connection order meets them in the order of the one-piece stage. Rung 1 is numbered by block
+// (counts of each block, a prefix sum over the blocks), never from 0 in a batch, so it is the same for every cut.
+// Streamed here (visited by range): the equations, connections and cells of rung 0, and the cells and blocks of rung 1.
+// Whole: the lists of the blocking-material faces, the members and own weights of rung 1, rungs 2 and up with their
+// factors, the blob lists, and the totals of the blobs (block partials, then one tree sum).
+
+// For this file only: the face places of one block.
+inline constexpr std::uint32_t kFacePlacesInBlock = static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+
+// For this file only: the items that the range of one batch stores: its blocks, the equations of its blocks (ascending,
+// contiguous: the equations are numbered by block) and the connections whose face place lies in its blocks.
+struct BatchItems {
+  std::uint32_t first_block = 0;
+  std::uint32_t end_block = 0;
+  std::uint32_t first_equation = 0;
+  std::uint32_t end_equation = 0;
+  std::uint32_t first_connection = 0;
+  std::uint32_t end_connection = 0;
+};
+
+// For this file only: the index of the first connection whose face place is in block `block` or after it. The
+// connections ascend by face place, so this is a binary search; the block past the last gives the connection count.
+std::uint32_t FindFirstConnectionOfBlock(const PressureArrays& arrays, std::uint32_t block) {
+  const CellConnection* connections = arrays.connections.data();
+  const std::uint32_t connection_count = arrays.equation_arrays.connection_count;
+  const std::uint32_t first_face_place = block * kFacePlacesInBlock;
+  const CellConnection* found = std::lower_bound(
+      connections,
+      connections + connection_count,
+      first_face_place,
+      [](const CellConnection& connection, std::uint32_t face_place) {
+        return connection.face_piece_index.value < face_place;
+      }
+  );
+  return static_cast<std::uint32_t>(found - connections);
+}
+
+// For this file only: the items that the batch with `range` stores.
+BatchItems FindItemsOfRange(const PressureArrays& arrays, grid::CellBlockRange range) {
+  const std::uint32_t block_count = arrays.equation_arrays.cell_block_count;
+  const std::uint32_t equation_count = arrays.equation_arrays.equation_count;
+  const std::uint32_t end_block = range.first_block + range.block_count;
+  const std::uint32_t* first_equation_of_block = arrays.first_equation_of_block.data();
+  return {
+      .first_block = range.first_block,
+      .end_block = end_block,
+      .first_equation = first_equation_of_block[range.first_block],
+      .end_equation = end_block < block_count ? first_equation_of_block[end_block] : equation_count,
+      .first_connection = FindFirstConnectionOfBlock(arrays, range.first_block),
+      .end_connection = FindFirstConnectionOfBlock(arrays, end_block),
+  };
+}
+
+// For this file only: whether `equation_index` is one of the equations of the batch.
+bool ComputeIsEquationInBatch(const BatchItems& items, std::uint32_t equation_index) {
+  return equation_index >= items.first_equation && equation_index < items.end_equation;
+}
+
+// For this file only: calls `visit(connection)` for every connection stored in a block of `loaded_blocks` (the blocks
+// of the loaded piece, as indexes of the whole grid, ascending), in ascending connection order. Every connection that
+// has an end in the batch's range lies in one of them: the piece holds the range and the blocks that touch it.
+template <typename Visit>
+void VisitConnectionsOfBlocks(
+    const PressureArrays& arrays,
+    std::span<const grid::CellBlockIndex> loaded_blocks,
+    Visit visit
+) {
+  const CellConnection* connections = arrays.connections.data();
+  for (const grid::CellBlockIndex block : loaded_blocks) {
+    const std::uint32_t end_connection = FindFirstConnectionOfBlock(arrays, block.value + 1);
+    for (std::uint32_t connection = FindFirstConnectionOfBlock(arrays, block.value); connection < end_connection;
+         ++connection) {
+      visit(connections[connection]);
+    }
+  }
+}
+
+// For this file only: one sweep over the batches of `batches`. Loads every batch once, in order, and runs
+// `visit_batch(items, loaded_blocks)` after each load, where `items` are the batch's own items and `loaded_blocks` the
+// blocks of its loaded piece. Stops at the first batch that fails to load or whose visit fails, and returns that
+// failure: the batches ascend, so it is the failure the one-piece stage finds first. The ladder has no cancel flag.
+template <typename VisitBatch>
+std::expected<void, PressureFailure>
+ApplySweep(const PressureArrays& arrays, SolveBatches& batches, VisitBatch visit_batch) {
+  for (std::uint32_t batch = 0; batch < batches.batch_count(); ++batch) {
+    if (const std::expected<void, PressureFailure> loaded = LoadSolveBatch(nullptr, batch, batches);
+        !loaded.has_value()) {
+      return loaded;
+    }
+    const BatchItems items = FindItemsOfRange(arrays, batches.range(batch));
+    if (const std::expected<void, PressureFailure> visited =
+            visit_batch(items, batches.loaded_piece().block_in_whole_grid());
+        !visited.has_value()) {
+      return visited;
+    }
+  }
+  return {};
+}
+
+// For this file only: writes the diagonal of each equation of the batch on rung 0 into `diagonals` (by equation): its
+// squeeze allowance, plus the weight of every connection that has it at an end (low or high, solved or not) in
+// ascending connection order, plus g of every blocking-material face with a solved end at it in input order: the sums
+// of ApplyDiagonalsOfRung. m3/(Pa s). Requires: `loaded_blocks` holds every block that stores a connection of an
+// equation of the batch.
+void ApplyRungZeroDiagonalsOfBatch(
+    const PressureArrays& arrays,
+    const double* connection_scale,
+    std::span<const grid::CellBlockIndex> loaded_blocks,
+    const BatchItems& items,
+    double* diagonals
+) {
+  const CellEquation* cell_equations = arrays.cell_equations.data();
+  for (std::uint32_t equation_index = items.first_equation; equation_index < items.end_equation; ++equation_index) {
+    diagonals[equation_index] = cell_equations[equation_index].squeeze_allowance;
+  }
+  VisitConnectionsOfBlocks(arrays, loaded_blocks, [&](const CellConnection& connection) {
+    const double weight = ComputeConnectionWeight(connection, connection_scale);
+    if (ComputeIsEquationInBatch(items, connection.equation_low)) {
+      diagonals[connection.equation_low] += weight;
+    }
+    if (ComputeIsEquationInBatch(items, connection.equation_high)) {
+      diagonals[connection.equation_high] += weight;
+    }
+  });
+  const EquationArrays& record = arrays.equation_arrays;
+  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+    const double weight = record.material_face_coefficients[face].flow_per_pressure;
+    if (ComputeIsEquationInBatch(items, record.material_face_end_low[face])) {
+      diagonals[record.material_face_end_low[face]] += weight;
+    }
+    if (ComputeIsEquationInBatch(items, record.material_face_end_high[face])) {
+      diagonals[record.material_face_end_high[face]] += weight;
+    }
+  }
+}
+
+// For this file only: build sweep 1, the weights of rung 0, for one batch. Writes the own weight of each equation of
+// the batch (its squeeze allowance, plus the weights of its connections to air ends in ascending connection order) into
+// anchors_zero, counts the equation in the count of its blob, checks the scale of each connection stored in the batch
+// (the first failure by face place, which is the lowest: the batches ascend) and writes its weight into weights_zero.
+// The blocking-material faces are added after the sweep, as the stage in one piece adds them after the connections.
+std::expected<void, PressureFailure> ApplyRungZeroWeightsOfBatch(
+    const LadderBuild& build,
+    const BatchItems& items,
+    std::span<const grid::CellBlockIndex> loaded_blocks
+) {
+  PressureArrays& arrays = *build.arrays;
+  const CellEquation* cell_equations = arrays.cell_equations.data();
+  const CellConnection* connections = arrays.connections.data();
+  std::uint32_t* counts_of_blobs = arrays.first_partial_of_group.data();
+  for (std::uint32_t equation_index = items.first_equation; equation_index < items.end_equation; ++equation_index) {
+    build.anchors_zero[equation_index] = cell_equations[equation_index].squeeze_allowance;
+    ++counts_of_blobs[cell_equations[equation_index].blob_index];
+  }
+  for (std::uint32_t connection_index = items.first_connection; connection_index < items.end_connection;
+       ++connection_index) {
+    const CellConnection& connection = connections[connection_index];
+    if (build.connection_scale != nullptr) {
+      const double scale = build.connection_scale[connection.face_piece_index.value];
+      const bool is_scale_valid = scale >= 0.0 && scale <= 1.0;
+      if (!is_scale_valid) {
+        return std::unexpected(
+            PressureFailure{
+                .error = PressureError::kBadInput,
+                .face_piece_index = connection.face_piece_index,
+                .magnitude = scale,
+            }
+        );
+      }
+    }
+    build.weights_zero[connection_index] = ComputeConnectionWeight(connection, build.connection_scale);
+  }
+  VisitConnectionsOfBlocks(arrays, loaded_blocks, [&](const CellConnection& connection) {
+    const double weight = ComputeConnectionWeight(connection, build.connection_scale);
+    const bool is_low_in_batch = ComputeIsEquationInBatch(items, connection.equation_low);
+    const bool is_high_in_batch = ComputeIsEquationInBatch(items, connection.equation_high);
+    if (is_high_in_batch && connection.equation_low == kNoEquation) {
+      build.anchors_zero[connection.equation_high] += weight;
+    } else if (is_low_in_batch && connection.equation_high == kNoEquation) {
+      build.anchors_zero[connection.equation_low] += weight;
+    }
+  });
+  return {};
+}
+
+// For this file only: build sweep 2 for one batch: the check of the diagonal of each smoothed cell of the batch
+// (CheckSmoothedDiagonals: the first failure by equation is the lowest) and the largest size level among the cells that
+// merge, raised into `merge_size_level`.
+std::expected<void, PressureFailure> CheckSmoothedDiagonalsOfBatch(
+    const LadderBuild& build,
+    const BatchItems& items,
+    std::span<const grid::CellBlockIndex> loaded_blocks,
+    int& merge_size_level
+) {
+  PressureArrays& arrays = *build.arrays;
+  const CellEquation* cell_equations = arrays.cell_equations.data();
+  const std::uint32_t* counts_of_blobs = arrays.first_partial_of_group.data();
+  double* diagonals = arrays.block_partials.data();
+  ApplyRungZeroDiagonalsOfBatch(arrays, build.connection_scale, loaded_blocks, items, diagonals);
+  for (std::uint32_t equation_index = items.first_equation; equation_index < items.end_equation; ++equation_index) {
+    const bool is_smoothed = counts_of_blobs[cell_equations[equation_index].blob_index] > kMaxDirectSolveCells;
+    if (is_smoothed && !(diagonals[equation_index] > 0.0)) {
+      return std::unexpected(
+          PressureFailure{
+              .error = PressureError::kBadInput,
+              .cell_index = cell_equations[equation_index].cell_index,
+              .magnitude = diagonals[equation_index],
+          }
+      );
+    }
+  }
+  merge_size_level = FindMergeSizeLevelOfEquations(build, items.first_equation, items.end_equation, merge_size_level);
+  return {};
+}
+
+// For this file only: the stages of rung 0 and rung 1 in the batched layout, in five sweeps: 1 the weights of rung 0
+// (and the connection scale check), 2 the check of the diagonals and the size level that merges, 3 the coarse cells of
+// each block, 4 their numbering (after the prefix sum over the blocks), 5 the connections that rung 1 keeps.
+// The same stages as BuildRungs run in one piece, in the same order, and write the same bytes.
+std::expected<void, PressureFailure> BuildRungsZeroAndOneInBatches(LadderBuild& build) {
+  PressureArrays& arrays = *build.arrays;
+  SolveBatches& batches = *build.batches;
+  std::uint32_t* counts_of_blobs = arrays.first_partial_of_group.data();
+  for (std::uint32_t blob_index = 0; blob_index < build.blob_count; ++blob_index) {
+    counts_of_blobs[blob_index] = 0;
+  }
+  if (const std::expected<void, PressureFailure> weighted = ApplySweep(
+          arrays,
+          batches,
+          [&](const BatchItems& items, std::span<const grid::CellBlockIndex> loaded_blocks) {
+            return ApplyRungZeroWeightsOfBatch(build, items, loaded_blocks);
+          }
+      );
+      !weighted.has_value()) {
+    return weighted;
+  }
+  ApplyMaterialFacesToRungZero(build);
+  int merge_size_level = kNoMergeSizeLevel;
+  if (const std::expected<void, PressureFailure> checked = ApplySweep(
+          arrays,
+          batches,
+          [&](const BatchItems& items, std::span<const grid::CellBlockIndex> loaded_blocks) {
+            return CheckSmoothedDiagonalsOfBatch(build, items, loaded_blocks, merge_size_level);
+          }
+      );
+      !checked.has_value()) {
+    return checked;
+  }
+  const LadderRungOneCall call = BuildRungOneCall(build, merge_size_level);
+  if (const std::expected<void, PressureFailure> counted = ApplySweep(
+          arrays,
+          batches,
+          [&](const BatchItems& items,
+              std::span<const grid::CellBlockIndex> /*loaded_blocks*/) -> std::expected<void, PressureFailure> {
+            ApplyCoarseCountsOfBlocks(build, call, items.first_block, items.end_block);
+            return {};
+          }
+      );
+      !counted.has_value()) {
+    return counted;
+  }
+  const std::expected<std::uint32_t, PressureFailure> cell_count = NumberBlocksOfRungOne(build);
+  if (!cell_count.has_value()) {
+    return std::unexpected(cell_count.error());
+  }
+  if (const std::expected<void, PressureFailure> numbered = ApplySweep(
+          arrays,
+          batches,
+          [&](const BatchItems& items,
+              std::span<const grid::CellBlockIndex> /*loaded_blocks*/) -> std::expected<void, PressureFailure> {
+            ApplyCoarseCellsOfBlocks(build, call, items.first_block, items.end_block);
+            return {};
+          }
+      );
+      !numbered.has_value()) {
+    return numbered;
+  }
+  FinishRungOneCells(build, *cell_count);
+  if (const std::expected<void, PressureFailure> members = ApplyMembersAndOwnWeights(build, 1); !members.has_value()) {
+    return members;
+  }
+  std::uint32_t kept_count = 0;
+  if (const std::expected<void, PressureFailure> collected = ApplySweep(
+          arrays,
+          batches,
+          [&](const BatchItems& items,
+              std::span<const grid::CellBlockIndex> /*loaded_blocks*/) -> std::expected<void, PressureFailure> {
+            CollectKeptConnections(build, 1, items.first_connection, items.end_connection, kept_count);
+            return {};
+          }
+      );
+      !collected.has_value()) {
+    return collected;
+  }
+  CollectKeptConnections(build, 1, build.connection_count, CountLowerConnections(build, 1), kept_count);
+  if (const std::expected<void, PressureFailure> connected = FinishCoarseConnections(build, 1, kept_count);
+      !connected.has_value()) {
+    return connected;
+  }
+  return ApplyTerminalBlobs(build, 1);
+}
+
+// For this file only: the stages of rung 0 and rung 1 in one piece: the weights of rung 0, the check of the diagonals,
+// the numbering of rung 1 per cell block and its members, own weights, connections and blobs that end.
+std::expected<void, PressureFailure> BuildRungsZeroAndOneInOnePiece(LadderBuild& build) {
+  PressureArrays& arrays = *build.arrays;
+  ApplyRungZeroWeights(build);
+  const CellEquation* cell_equations = arrays.cell_equations.data();
+  std::uint32_t* counts_of_blobs = arrays.first_partial_of_group.data();
+  for (std::uint32_t blob_index = 0; blob_index < build.blob_count; ++blob_index) {
+    counts_of_blobs[blob_index] = 0;
+  }
+  for (std::uint32_t equation_index = 0; equation_index < build.equation_count; ++equation_index) {
+    ++counts_of_blobs[cell_equations[equation_index].blob_index];
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckSmoothedDiagonals(build, counts_of_blobs);
+      !checked.has_value()) {
+    return checked;
+  }
+  if (const std::expected<void, PressureFailure> built = BuildRungOneCells(build); !built.has_value()) {
+    return built;
+  }
+  return FinishRung(build, 1);
+}
+
+// For this file only: the stages of rung 0 and rung 1, in sweeps over the batches in the batched layout, else in one
+// piece. The two write the same bytes.
+std::expected<void, PressureFailure> BuildRungsZeroAndOne(LadderBuild& build) {
+  if (build.batches != nullptr) {
+    return BuildRungsZeroAndOneInBatches(build);
+  }
+  return BuildRungsZeroAndOneInOnePiece(build);
+}
+
 // For this file only: the stages after the checks: rung 0, rung 1, the rungs above and the direct solves. Returns the
 // rung count, rung 0 included.
 std::expected<int, PressureFailure> BuildRungs(LadderBuild& build) {
@@ -857,23 +1339,7 @@ std::expected<int, PressureFailure> BuildRungs(LadderBuild& build) {
   for (std::uint32_t blob_index = 0; blob_index < build.blob_count; ++blob_index) {
     blob_ends[blob_index] = LadderBlobEnd{};
   }
-  ApplyRungZeroWeights(build);
-  const CellEquation* cell_equations = arrays.cell_equations.data();
-  std::uint32_t* counts_of_blobs = arrays.first_partial_of_group.data();
-  for (std::uint32_t blob_index = 0; blob_index < build.blob_count; ++blob_index) {
-    counts_of_blobs[blob_index] = 0;
-  }
-  for (std::uint32_t equation_index = 0; equation_index < build.equation_count; ++equation_index) {
-    ++counts_of_blobs[cell_equations[equation_index].blob_index];
-  }
-  if (const std::expected<void, PressureFailure> checked = CheckSmoothedDiagonals(build, counts_of_blobs);
-      !checked.has_value()) {
-    return std::unexpected(checked.error());
-  }
-  if (const std::expected<void, PressureFailure> built = BuildRungOneCells(build); !built.has_value()) {
-    return std::unexpected(built.error());
-  }
-  if (const std::expected<void, PressureFailure> done = FinishRung(build, 1); !done.has_value()) {
+  if (const std::expected<void, PressureFailure> done = BuildRungsZeroAndOne(build); !done.has_value()) {
     return std::unexpected(done.error());
   }
   std::uint32_t last_rung = 1;
@@ -1193,19 +1659,34 @@ void ApplyPassUpAtRung(const LadderPass& pass, std::uint32_t rung) {
   ApplyTerminalBlobsUp(pass, rung);
 }
 
-// For this file only: pass stage 1: the error of each equation cell, from `volume_error`, less the share of its
-// blob's input total when the blob is kSealed. Checks every volume error first. The total of each blob is the sum of
-// its volume errors, one partial for each (blob, cell block) pair in ascending cell place and the tree over the
-// partials (ApplyGroupTotalsOfBlobs); the share is by filled_volume.
-std::expected<void, PressureFailure> ApplyInputErrors(const LadderPass& pass, const double* volume_error) {
-  PressureArrays& arrays = *pass.arrays;
-  const CellEquation* cell_equations = arrays.cell_equations.data();
-  for (std::uint32_t equation_index = 0; equation_index < pass.equation_count; ++equation_index) {
+// For this file only: checks that the volume error of every equation cell from `first_equation` to `end_equation` is
+// finite, the first failure by equation. kBadInput at the cell.
+// clang-tidy: an equation range; the names say which is which.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+std::expected<void, PressureFailure> CheckInputErrorsAreFinite(
+    const LadderPass& pass,
+    const double* volume_error,
+    std::uint32_t first_equation,
+    std::uint32_t end_equation
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  const CellEquation* cell_equations = pass.arrays->cell_equations.data();
+  for (std::uint32_t equation_index = first_equation; equation_index < end_equation; ++equation_index) {
     const std::uint32_t cell_place = cell_equations[equation_index].cell_index.value;
     if (!math::IsFinite(volume_error[cell_place])) {
       return std::unexpected(ToEquationItemFailure(PressureError::kBadInput, volume_error[cell_place], cell_place));
     }
   }
+  return {};
+}
+
+// For this file only: the share of each kSealed blob's input total, per volume, left in group_totals[blob]: the total
+// of the blob's volume errors, one partial for each (blob, cell block) pair in ascending cell place and the tree over
+// the partials (ApplyGroupTotalsOfBlobs), over the blob's filled volume. The entries of the other blobs are their
+// totals, which nothing reads.
+std::expected<void, PressureFailure> ApplySharesOfSealedBlobs(const LadderPass& pass, const double* volume_error) {
+  PressureArrays& arrays = *pass.arrays;
+  const CellEquation* cell_equations = arrays.cell_equations.data();
   if (const std::expected<void, PressureFailure> totals = ApplyGroupTotalsOfBlobs(
           arrays,
           pass.equation_count,
@@ -1229,42 +1710,79 @@ std::expected<void, PressureFailure> ApplyInputErrors(const LadderPass& pass, co
     }
     totals_per_volume[blob_index] = share.value;
   }
+  return {};
+}
+
+// For this file only: the error of one equation cell, m3/s: its volume error, less the share of its blob's input total
+// (by filled_volume) when the blob is kSealed. Requires: ApplySharesOfSealedBlobs ran and group_totals is unchanged.
+double ComputeErrorOfEquation(const LadderPass& pass, const double* volume_error, std::uint32_t equation_index) {
+  const CellEquation& cell_equation = pass.arrays->cell_equations.data()[equation_index];
+  const double volume_error_of_cell = volume_error[cell_equation.cell_index.value];
+  const bool is_sealed = pass.equations->blobs[cell_equation.blob_index].blob_class == BlobClass::kSealed;
+  return is_sealed ? ComputeErrorLessTotalShare(
+                         volume_error_of_cell,
+                         cell_equation.filled_volume,
+                         pass.arrays->group_totals.data()[cell_equation.blob_index]
+                     )
+                   : volume_error_of_cell;
+}
+
+// For this file only: pass stage 1: the error of each equation cell, from `volume_error`, less the share of its
+// blob's input total when the blob is kSealed. Checks every volume error first. The total of each blob is the sum of
+// its volume errors, one partial for each (blob, cell block) pair in ascending cell place and the tree over the
+// partials (ApplyGroupTotalsOfBlobs); the share is by filled_volume.
+std::expected<void, PressureFailure> ApplyInputErrors(const LadderPass& pass, const double* volume_error) {
+  if (const std::expected<void, PressureFailure> checked =
+          CheckInputErrorsAreFinite(pass, volume_error, 0, pass.equation_count);
+      !checked.has_value()) {
+    return checked;
+  }
+  if (const std::expected<void, PressureFailure> shares = ApplySharesOfSealedBlobs(pass, volume_error);
+      !shares.has_value()) {
+    return shares;
+  }
   for (std::uint32_t equation_index = 0; equation_index < pass.equation_count; ++equation_index) {
-    const CellEquation& cell_equation = cell_equations[equation_index];
-    const double volume_error_of_cell = volume_error[cell_equation.cell_index.value];
-    const bool is_sealed = pass.equations->blobs[cell_equation.blob_index].blob_class == BlobClass::kSealed;
-    pass.errors[equation_index] = is_sealed ? ComputeErrorLessTotalShare(
-                                                  volume_error_of_cell,
-                                                  cell_equation.filled_volume,
-                                                  totals_per_volume[cell_equation.blob_index]
-                                              )
-                                            : volume_error_of_cell;
+    pass.errors[equation_index] = ComputeErrorOfEquation(pass, volume_error, equation_index);
   }
   return {};
 }
 
-// For this file only: pass stage 6: checks that every correction of the cells of rung 0 is finite and removes
-// each kSealed blob's volume-weighted mean from it, in place in the vector of rung 0. The mean is the sum of
-// filled_volume x correction over the blob's filled volume, summed as ApplyZeroMeanToSealedBlobs sums it.
-std::expected<void, PressureFailure> ApplyMeanRemovalToCorrections(const LadderPass& pass) {
-  PressureArrays& arrays = *pass.arrays;
-  const CellEquation* cell_equations = arrays.cell_equations.data();
-  double* corrections = pass.corrections;
-  for (std::uint32_t equation_index = 0; equation_index < pass.equation_count; ++equation_index) {
-    if (!math::IsFinite(corrections[equation_index])) {
+// For this file only: checks that each of the `values` of the equation cells from `first_equation` to `end_equation` is
+// finite, the first failure by equation. kNotFinite at the cell.
+// clang-tidy: an equation range; the names say which is which.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+std::expected<void, PressureFailure> CheckCorrectionsAreFinite(
+    const LadderPass& pass,
+    const double* values,
+    std::uint32_t first_equation,
+    std::uint32_t end_equation
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  const CellEquation* cell_equations = pass.arrays->cell_equations.data();
+  for (std::uint32_t equation_index = first_equation; equation_index < end_equation; ++equation_index) {
+    if (!math::IsFinite(values[equation_index])) {
       return std::unexpected(ToEquationItemFailure(
           PressureError::kNotFinite,
-          corrections[equation_index],
+          values[equation_index],
           cell_equations[equation_index].cell_index.value
       ));
     }
   }
+  return {};
+}
+
+// For this file only: the volume-weighted mean of each kSealed blob over `values` (by equation), left in
+// group_totals[blob]: the sum of filled_volume x value over the blob's filled_volume, summed as
+// ApplyZeroMeanToSealedBlobs sums it (one partial for each (blob, cell block) pair, then the tree over the partials).
+std::expected<void, PressureFailure> ApplyMeansOfSealedBlobs(const LadderPass& pass, const double* values) {
+  PressureArrays& arrays = *pass.arrays;
+  const CellEquation* cell_equations = arrays.cell_equations.data();
   if (const std::expected<void, PressureFailure> totals = ApplyGroupTotalsOfBlobs(
           arrays,
           pass.equation_count,
           pass.blob_count,
           [&](std::uint32_t equation_index) {
-            return cell_equations[equation_index].filled_volume * corrections[equation_index];
+            return cell_equations[equation_index].filled_volume * values[equation_index];
           }
       );
       !totals.has_value()) {
@@ -1282,13 +1800,305 @@ std::expected<void, PressureFailure> ApplyMeanRemovalToCorrections(const LadderP
     }
     means[blob_index] = mean.value;
   }
+  return {};
+}
+
+// For this file only: `value` of equation `equation_index`, less the mean of its blob when the blob is kSealed.
+// Requires: ApplyMeansOfSealedBlobs ran and group_totals is unchanged.
+// clang-tidy: an equation index and a value; the names say which is which.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+double ComputeResultOfEquation(const LadderPass& pass, std::uint32_t equation_index, double value) {
+  const std::uint32_t blob_index = pass.arrays->cell_equations.data()[equation_index].blob_index;
+  if (pass.equations->blobs[blob_index].blob_class == BlobClass::kSealed) {
+    return ComputeResultLessMean(value, pass.arrays->group_totals.data()[blob_index]);
+  }
+  return value;
+}
+
+// For this file only: pass stage 6: checks that every correction of the cells of rung 0 is finite and removes
+// each kSealed blob's volume-weighted mean from it, in place in the vector of rung 0. The mean is the sum of
+// filled_volume x correction over the blob's filled volume, summed as ApplyZeroMeanToSealedBlobs sums it.
+std::expected<void, PressureFailure> ApplyMeanRemovalToCorrections(const LadderPass& pass) {
+  if (const std::expected<void, PressureFailure> checked =
+          CheckCorrectionsAreFinite(pass, pass.corrections, 0, pass.equation_count);
+      !checked.has_value()) {
+    return checked;
+  }
+  if (const std::expected<void, PressureFailure> means = ApplyMeansOfSealedBlobs(pass, pass.corrections);
+      !means.has_value()) {
+    return means;
+  }
   for (std::uint32_t equation_index = 0; equation_index < pass.equation_count; ++equation_index) {
-    const std::uint32_t blob_index = cell_equations[equation_index].blob_index;
-    if (pass.equations->blobs[blob_index].blob_class == BlobClass::kSealed) {
-      corrections[equation_index] = ComputeResultLessMean(corrections[equation_index], means[blob_index]);
-    }
+    pass.corrections[equation_index] = ComputeResultOfEquation(pass, equation_index, pass.corrections[equation_index]);
   }
   return {};
+}
+
+// For this file only: writes the rung 0 equations applied to the values `value_of(equation)` into `applied` (by
+// equation) for the equations of the batch: the diagonal times the value, less the weight of each connection between
+// two equations times the value at the other end (ascending connection order), then the same for each blocking-material
+// face with two solved ends (input order): the sums of ApplyEquationsOfRung. `value_of` gives the value at any equation
+// (an end of a connection may lie outside the batch), `diagonal_of` the diagonal of an equation of the batch.
+template <typename DiagonalOf, typename ValueOf>
+void ApplyRungZeroEquationsOfBatch(
+    const LadderPass& pass,
+    std::span<const grid::CellBlockIndex> loaded_blocks,
+    const BatchItems& items,
+    DiagonalOf diagonal_of,
+    ValueOf value_of,
+    double* applied
+) {
+  const PressureArrays& arrays = *pass.arrays;
+  for (std::uint32_t equation_index = items.first_equation; equation_index < items.end_equation; ++equation_index) {
+    applied[equation_index] = diagonal_of(equation_index) * value_of(equation_index);
+  }
+  VisitConnectionsOfBlocks(arrays, loaded_blocks, [&](const CellConnection& connection) {
+    if (connection.equation_low == kNoEquation || connection.equation_high == kNoEquation) {
+      return;
+    }
+    const double weight = ComputeConnectionWeight(connection, pass.connection_scale);
+    if (ComputeIsEquationInBatch(items, connection.equation_low)) {
+      applied[connection.equation_low] -= weight * value_of(connection.equation_high);
+    }
+    if (ComputeIsEquationInBatch(items, connection.equation_high)) {
+      applied[connection.equation_high] -= weight * value_of(connection.equation_low);
+    }
+  });
+  const EquationArrays& record = arrays.equation_arrays;
+  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+    const std::uint32_t low = record.material_face_end_low[face];
+    const std::uint32_t high = record.material_face_end_high[face];
+    if (low == kNoEquation || high == kNoEquation) {
+      continue;
+    }
+    const double weight = record.material_face_coefficients[face].flow_per_pressure;
+    if (ComputeIsEquationInBatch(items, low)) {
+      applied[low] -= weight * value_of(high);
+    }
+    if (ComputeIsEquationInBatch(items, high)) {
+      applied[high] -= weight * value_of(low);
+    }
+  }
+}
+
+// For this file only: what the sweeps of one pass in the batched layout share. The diagonals of rung 0 are kept, as the
+// bits of doubles, in air_pocket_keys from sweep 1 to sweep 3 (one entry for each equation): the pass in one piece
+// makes them again at each stage, and a batch needs those of the equations around its range, which the other batches
+// write.
+struct BatchedPass {
+  const LadderPass* pass = nullptr;
+  SolveBatches* batches = nullptr;
+  const double* volume_error = nullptr;
+  std::uint64_t* diagonal_words = nullptr;
+};
+
+// For this file only: the diagonal of equation `equation_index` on rung 0, m3/(Pa s), kept by sweep 1.
+double FindRungZeroDiagonal(const BatchedPass& run, std::uint32_t equation_index) {
+  return std::bit_cast<double>(run.diagonal_words[equation_index]);
+}
+
+// For this file only: pass sweep 1 (stage 1, first part): checks the volume error of every equation of each batch, and
+// writes the diagonal of rung 0 of each equation of the batch, by the sums of its connections (block_partials holds
+// them while the batch visits and is free after).
+std::expected<void, PressureFailure> ApplyFirstSweep(const BatchedPass& run) {
+  const LadderPass& pass = *run.pass;
+  const PressureArrays& arrays = *pass.arrays;
+  return ApplySweep(
+      arrays,
+      *run.batches,
+      [&](const BatchItems& items,
+          std::span<const grid::CellBlockIndex> loaded_blocks) -> std::expected<void, PressureFailure> {
+        if (const std::expected<void, PressureFailure> checked =
+                CheckInputErrorsAreFinite(pass, run.volume_error, items.first_equation, items.end_equation);
+            !checked.has_value()) {
+          return checked;
+        }
+        ApplyRungZeroDiagonalsOfBatch(arrays, pass.connection_scale, loaded_blocks, items, pass.diagonals);
+        for (std::uint32_t equation_index = items.first_equation; equation_index < items.end_equation;
+             ++equation_index) {
+          run.diagonal_words[equation_index] = std::bit_cast<std::uint64_t>(pass.diagonals[equation_index]);
+        }
+        return {};
+      }
+  );
+}
+
+// For this file only: the correction that the weighted Jacobi pass down gives equation `equation_index` of rung 0: 0
+// when the cell is not smoothed. Reads the volume error and the shares of the blobs (group_totals), so it can be asked
+// for an equation of another batch.
+double ComputeDownCorrectionOfEquation(const BatchedPass& run, std::uint32_t equation_index) {
+  const LadderPass& pass = *run.pass;
+  if (!ComputeIsSmoothed(pass, 0, equation_index)) {
+    return 0.0;
+  }
+  return ComputeJacobiDownCorrection(
+      ComputeErrorOfEquation(pass, run.volume_error, equation_index),
+      FindRungZeroDiagonal(run, equation_index)
+  );
+}
+
+// For this file only: pass sweep 2 (stages 1 to 3 on rung 0): each batch writes the error and the weighted Jacobi
+// correction down of its equations (into the vectors of rung 0), applies the equations of rung 0 to the corrections of
+// its equations and of the equations around them (computed again from the error and the diagonal, which every batch
+// can read), and adds the remaining error of each equation into the error of its coarse cell on rung 1. A coarse cell's
+// members lie in one block, so one batch adds all its terms, in ascending member. Requires: the errors of rung 1 are 0.
+std::expected<void, PressureFailure> ApplySecondSweep(const BatchedPass& run) {
+  const LadderPass& pass = *run.pass;
+  const PressureArrays& arrays = *pass.arrays;
+  double* coarse_errors = pass.errors + ComputeFirstPlaceOfRung(pass, 1);
+  return ApplySweep(
+      arrays,
+      *run.batches,
+      [&](const BatchItems& items,
+          std::span<const grid::CellBlockIndex> loaded_blocks) -> std::expected<void, PressureFailure> {
+        ApplyRungZeroEquationsOfBatch(
+            pass,
+            loaded_blocks,
+            items,
+            [&](std::uint32_t equation_index) {
+              return FindRungZeroDiagonal(run, equation_index);
+            },
+            [&](std::uint32_t equation_index) {
+              return ComputeDownCorrectionOfEquation(run, equation_index);
+            },
+            pass.diagonals
+        );
+        for (std::uint32_t equation_index = items.first_equation; equation_index < items.end_equation;
+             ++equation_index) {
+          const double error = ComputeErrorOfEquation(pass, run.volume_error, equation_index);
+          pass.errors[equation_index] = error;
+          pass.corrections[equation_index] = ComputeDownCorrectionOfEquation(run, equation_index);
+          const std::uint32_t coarse_cell = FindCoarseCellOfCell(pass, 0, equation_index);
+          if (coarse_cell != kNoCoarseCell) {
+            coarse_errors[coarse_cell] += ComputeRemainingError(error, pass.diagonals[equation_index]);
+          }
+        }
+        return {};
+      }
+  );
+}
+
+// For this file only: the correction of equation `equation_index` of rung 0 before its weighted Jacobi pass up: the
+// correction down (written by sweep 2) plus the correction of its coarse cell.
+double ComputeSpreadCorrectionOfEquation(const LadderPass& pass, std::uint32_t equation_index) {
+  const double* coarse_corrections = pass.corrections + ComputeFirstPlaceOfRung(pass, 1);
+  const std::uint32_t coarse_cell = FindCoarseCellOfCell(pass, 0, equation_index);
+  double correction = pass.corrections[equation_index];
+  if (coarse_cell != kNoCoarseCell) {
+    correction += coarse_corrections[coarse_cell];
+  }
+  return correction;
+}
+
+// For this file only: pass sweep 3 (stage 5 on rung 0, then the check of stage 6): each batch spreads the corrections
+// of the coarse cells to its equations, applies the equations of rung 0 to the spread corrections of its equations and
+// of the equations around them, makes the weighted Jacobi pass up, checks that the result is finite, and writes the
+// result of its equations over their errors in the vector of rung 0 (the error of an equation is read only by the
+// batch that holds it, and the corrections that the others read are not changed). The remaining error of the equations
+// of the batch is those errors, which sweep 2 wrote.
+std::expected<void, PressureFailure> ApplyThirdSweep(const BatchedPass& run) {
+  const LadderPass& pass = *run.pass;
+  const PressureArrays& arrays = *pass.arrays;
+  return ApplySweep(
+      arrays,
+      *run.batches,
+      [&](const BatchItems& items,
+          std::span<const grid::CellBlockIndex> loaded_blocks) -> std::expected<void, PressureFailure> {
+        ApplyRungZeroEquationsOfBatch(
+            pass,
+            loaded_blocks,
+            items,
+            [&](std::uint32_t equation_index) {
+              return FindRungZeroDiagonal(run, equation_index);
+            },
+            [&](std::uint32_t equation_index) {
+              return ComputeSpreadCorrectionOfEquation(pass, equation_index);
+            },
+            pass.diagonals
+        );
+        for (std::uint32_t equation_index = items.first_equation; equation_index < items.end_equation;
+             ++equation_index) {
+          const double spread = ComputeSpreadCorrectionOfEquation(pass, equation_index);
+          pass.errors[equation_index] = ComputeIsSmoothed(pass, 0, equation_index)
+              ? ComputeJacobiUpCorrection(
+                    spread,
+                    pass.errors[equation_index],
+                    pass.diagonals[equation_index],
+                    FindRungZeroDiagonal(run, equation_index)
+                )
+              : spread;
+        }
+        return CheckCorrectionsAreFinite(pass, pass.errors, items.first_equation, items.end_equation);
+      }
+  );
+}
+
+// For this file only: pass sweep 4 (the rest of stage 6): each batch removes the mean of its blob from the result of
+// each of its equations, when the blob is kSealed, and leaves the correction in the vector of rung 0.
+std::expected<void, PressureFailure> ApplyFourthSweep(const BatchedPass& run) {
+  const LadderPass& pass = *run.pass;
+  return ApplySweep(
+      *pass.arrays,
+      *run.batches,
+      [&](const BatchItems& items,
+          std::span<const grid::CellBlockIndex> /*loaded_blocks*/) -> std::expected<void, PressureFailure> {
+        for (std::uint32_t equation_index = items.first_equation; equation_index < items.end_equation;
+             ++equation_index) {
+          pass.corrections[equation_index] = ComputeResultOfEquation(pass, equation_index, pass.errors[equation_index]);
+        }
+        return {};
+      }
+  );
+}
+
+// For this file only: the pass in the batched layout on the CPU, in four sweeps: 1 the checks and the diagonals of
+// rung 0, 2 rung 0 down, the whole rungs 1 and up on the processor (down, the direct solves, up), 3 rung 0 up and the
+// finite check, 4 the removal of the means. The shares of the sealed blobs come between sweeps 1 and 2, and the means
+// between 3 and 4, from the block partials and one tree sum, so they do not depend on the cut. The stages are those of
+// ApplyPassOnCpu in one piece and the bytes are the same. The failure is the first one in ascending order, which a
+// sweep that stops at its first failing batch meets first. Nothing is written to `pressure_change` before the last
+// sweep has succeeded.
+std::expected<void, PressureFailure>
+ApplyPassOnCpuInBatches(const LadderPass& pass, SolveBatches& batches, const double* volume_error) {
+  PressureArrays& arrays = *pass.arrays;
+  const BatchedPass run = {
+      .pass = &pass,
+      .batches = &batches,
+      .volume_error = volume_error,
+      .diagonal_words = arrays.air_pocket_keys.data(),
+  };
+  if (const std::expected<void, PressureFailure> first = ApplyFirstSweep(run); !first.has_value()) {
+    return first;
+  }
+  if (const std::expected<void, PressureFailure> shares = ApplySharesOfSealedBlobs(pass, volume_error);
+      !shares.has_value()) {
+    return shares;
+  }
+  if (pass.equation_count > 0) {
+    double* coarse_errors = pass.errors + ComputeFirstPlaceOfRung(pass, 1);
+    for (std::uint32_t coarse_cell = 0; coarse_cell < ComputeCellCountOfRung(pass, 1); ++coarse_cell) {
+      coarse_errors[coarse_cell] = 0.0;
+    }
+  }
+  if (const std::expected<void, PressureFailure> second = ApplySecondSweep(run); !second.has_value()) {
+    return second;
+  }
+  for (std::uint32_t rung = 1; rung < pass.rung_count && pass.equation_count > 0; ++rung) {
+    if (const std::expected<void, PressureFailure> down = ApplyPassDownAtRung(pass, rung); !down.has_value()) {
+      return down;
+    }
+  }
+  for (std::uint32_t rung = pass.equation_count > 0 ? pass.rung_count : 0; rung > 1; --rung) {
+    ApplyPassUpAtRung(pass, rung - 1);
+  }
+  if (const std::expected<void, PressureFailure> third = ApplyThirdSweep(run); !third.has_value()) {
+    return third;
+  }
+  if (const std::expected<void, PressureFailure> means = ApplyMeansOfSealedBlobs(pass, pass.errors);
+      !means.has_value()) {
+    return means;
+  }
+  return ApplyFourthSweep(run);
 }
 
 // For this file only: the first check of every pass: the equations are the buffers' current build and the ladder was
@@ -1332,6 +2142,38 @@ CheckScratchOfPass(const PressureEquations& equations, const PressureBuffers& bu
   const std::size_t vector_places_held = std::min(arrays.ladder_corrections.size(), arrays.ladder_errors.size());
   if (vector_places_needed > vector_places_held) {
     return BuildNoRoomFailure(vector_places_needed, vector_places_held, sizeof(double));
+  }
+  return {};
+}
+
+// For this file only: what a call that runs in the batched layout checks before it reads or writes anything: the
+// buffers' batches were cut for the equations' grid, the run is on the CPU and the arrays that hold the diagonals of
+// rung 0 for the sweeps (air_pocket_keys) have a place for every cell. Succeeds at once for buffers in one piece.
+// Fails: kRunOnCallFailed   the buffers are batched and on the GPU (the batched ladder runs on the CPU only)
+//        kWrongStageOrder   the batches were never cut (ApplySolveBatches not called, or its last call failed)
+//        kWrongGridVersion  the batches were cut for another version of the grid than the equations' (magnitude: the
+//                           cell blocks of the buffers' grid)
+//        kBadInput          air_pocket_keys is too small for the grid's cell places (magnitude: the cell places)
+std::expected<void, PressureFailure>
+CheckBatchesOfLadder(const PressureEquations& equations, const PressureBuffers& buffers) {
+  const SolveBatches* batches = FindSolveBatches(buffers);
+  if (batches == nullptr) {
+    return {};
+  }
+  if (buffers.run_on() != RunOn::kCpu) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
+  const PressureArrays& arrays = ToPressureArrays(buffers);
+  const std::uint32_t block_count = arrays.equation_arrays.cell_block_count;
+  if (batches->bound_grid_version().value == 0) {
+    return BuildFailure(PressureError::kWrongStageOrder);
+  }
+  if (batches->bound_grid_version().value != equations.grid_version.value) {
+    return BuildFailure(PressureError::kWrongGridVersion, static_cast<double>(block_count));
+  }
+  const std::size_t cell_place_count = std::size_t{block_count} * grid::kCellPlacesPerBlock;
+  if (arrays.air_pocket_keys.size() < cell_place_count) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(cell_place_count));
   }
   return {};
 }
@@ -2708,6 +3550,9 @@ std::expected<int, PressureFailure> BuildPressureLadder(
   if (!is_stale) {
     arrays.built_ladder = BuiltLadder{};
   }
+  if (const std::expected<void, PressureFailure> cut = CheckBatchesOfLadder(equations, buffers); !cut.has_value()) {
+    return std::unexpected(cut.error());
+  }
   if (const std::expected<void, PressureFailure> checked = CheckInputs(equations, connection_scale, buffers);
       !checked.has_value()) {
     return std::unexpected(checked.error());
@@ -2743,8 +3588,12 @@ std::expected<int, PressureFailure> BuildPressureLadder(
   build.material_pair_ends_zero =
       arrays.ladder_connection_ends.data() + (arrays.ladder_connection_ends.size() - build.material_pair_count);
   build.anchors_zero = arrays.group_totals.data();
-  if (const std::expected<void, PressureFailure> checked = CheckScales(build); !checked.has_value()) {
-    return std::unexpected(checked.error());
+  build.batches = FindMutableSolveBatches(buffers);
+  // In the batched layout the first sweep of BuildRungs checks the scales, batch by batch.
+  if (build.batches == nullptr || build.equation_count == 0) {
+    if (const std::expected<void, PressureFailure> checked = CheckScales(build); !checked.has_value()) {
+      return std::unexpected(checked.error());
+    }
   }
   const std::expected<int, PressureFailure> rung_count = BuildRungs(build);
   if (!rung_count.has_value()) {
@@ -2763,6 +3612,7 @@ namespace {
 std::expected<void, PressureFailure> ApplyPassOnCpu(
     const PressureEquations& equations,
     PressureArrays& arrays,
+    SolveBatches* batches,
     const double* volume_error,
     double* pressure_change
 ) {
@@ -2786,20 +3636,28 @@ std::expected<void, PressureFailure> ApplyPassOnCpu(
     ++equation_counts_of_blobs[arrays.cell_equations.data()[equation_index].blob_index];
   }
   pass.equation_counts_of_blobs = equation_counts_of_blobs;
-  if (const std::expected<void, PressureFailure> prepared = ApplyInputErrors(pass, volume_error);
-      !prepared.has_value()) {
-    return prepared;
-  }
-  for (std::uint32_t rung = 0; rung < pass.rung_count && pass.equation_count > 0; ++rung) {
-    if (const std::expected<void, PressureFailure> down = ApplyPassDownAtRung(pass, rung); !down.has_value()) {
-      return down;
+  if (batches != nullptr) {
+    if (const std::expected<void, PressureFailure> batched = ApplyPassOnCpuInBatches(pass, *batches, volume_error);
+        !batched.has_value()) {
+      return batched;
     }
-  }
-  for (std::uint32_t rung = pass.equation_count > 0 ? pass.rung_count : 0; rung > 0; --rung) {
-    ApplyPassUpAtRung(pass, rung - 1);
-  }
-  if (const std::expected<void, PressureFailure> centred = ApplyMeanRemovalToCorrections(pass); !centred.has_value()) {
-    return centred;
+  } else {
+    if (const std::expected<void, PressureFailure> prepared = ApplyInputErrors(pass, volume_error);
+        !prepared.has_value()) {
+      return prepared;
+    }
+    for (std::uint32_t rung = 0; rung < pass.rung_count && pass.equation_count > 0; ++rung) {
+      if (const std::expected<void, PressureFailure> down = ApplyPassDownAtRung(pass, rung); !down.has_value()) {
+        return down;
+      }
+    }
+    for (std::uint32_t rung = pass.equation_count > 0 ? pass.rung_count : 0; rung > 0; --rung) {
+      ApplyPassUpAtRung(pass, rung - 1);
+    }
+    if (const std::expected<void, PressureFailure> centred = ApplyMeanRemovalToCorrections(pass);
+        !centred.has_value()) {
+      return centred;
+    }
   }
   const std::size_t cell_place_count = std::size_t{arrays.equation_arrays.cell_block_count} * grid::kCellPlacesPerBlock;
   for (std::size_t cell_place = 0; cell_place < cell_place_count; ++cell_place) {
@@ -2824,6 +3682,9 @@ std::expected<void, PressureFailure> ApplyPressureLadder(
   //   gathered  4 the direct solves of the blobs that end  5 up, rung by rung: the coarse correction spread, Jacobi
   //   6 check the corrections and remove each sealed blob's mean. Last the corrections are written to the cells of the
   //   equations and 0 to every other cell place.
+  if (const std::expected<void, PressureFailure> cut = CheckBatchesOfLadder(equations, buffers); !cut.has_value()) {
+    return cut;
+  }
   if (const std::expected<void, PressureFailure> checked =
           CheckInputsOfPass(equations, volume_error, pressure_change, buffers);
       !checked.has_value()) {
@@ -2835,7 +3696,13 @@ std::expected<void, PressureFailure> ApplyPressureLadder(
     return ApplyPressureLadderOnGpu(equations, volume_error.data(), pressure_change.data(), arrays);
   }
 #endif
-  return ApplyPassOnCpu(equations, arrays, volume_error.data(), pressure_change.data());
+  return ApplyPassOnCpu(
+      equations,
+      arrays,
+      FindMutableSolveBatches(buffers),
+      volume_error.data(),
+      pressure_change.data()
+  );
 }
 
 std::expected<void, PressureFailure> ApplyPressureLadderToArrays(
@@ -2844,6 +3711,9 @@ std::expected<void, PressureFailure> ApplyPressureLadderToArrays(
     double* pressure_change,
     PressureBuffers& buffers
 ) {
+  if (const std::expected<void, PressureFailure> cut = CheckBatchesOfLadder(equations, buffers); !cut.has_value()) {
+    return cut;
+  }
   if (const std::expected<void, PressureFailure> staged = CheckStageOfPass(equations, buffers); !staged.has_value()) {
     return staged;
   }
@@ -2859,7 +3729,13 @@ std::expected<void, PressureFailure> ApplyPressureLadderToArrays(
   if (buffers.run_on() != RunOn::kCpu) {
     return BuildFailure(PressureError::kRunOnCallFailed);
   }
-  return ApplyPassOnCpu(equations, ToPressureArrays(buffers), volume_error, pressure_change);
+  return ApplyPassOnCpu(
+      equations,
+      ToPressureArrays(buffers),
+      FindMutableSolveBatches(buffers),
+      volume_error,
+      pressure_change
+  );
 }
 
 // clang-tidy: the GPU branch of the three functions below writes through the buffers, the record and the output array;

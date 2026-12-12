@@ -48,6 +48,37 @@
 //   end, so its blob holds a reference. The connections of a sealed gas blob stay reference ends (C2 (e)): each weighs
 //   flow_per_pressure in the own weight of its liquid cell, as an air end does, and the rank-one term of the blob is
 //   left out, as that of a free solid; the liquid joined to a blob is kCanBeSqueezed, so no mean is removed from it.
+//   Batched layout (BufferSizes::max_loaded_blocks above 0, FindSolveBatches not null; design 5 F): both functions run
+//   batch by batch in sweeps over the solve batches (pressure/solve_batches.h) and give the bytes of the ladder, and
+//   the result within the solver's tolerance, of the calls in one piece, whatever the cut. A sweep loads every batch
+//   once, in order (LoadSolveBatch; the ladder has no cancel flag, so a load never returns kCancelled), and each batch
+//   visits the equations, connections and cell blocks that its range stores, in ascending order, reading the blocks of
+//   its loaded piece around the range. BuildPressureLadder takes 5 sweeps: 1 the scales, the weights and own weights of
+//   rung 0, 2 the diagonals of the smoothed cells and the size level that merges, 3 the coarse cells of each block,
+//   4 their numbers, 5 the connections that rung 1 keeps. One ApplyPressureLadder takes 4: 1 the check of the volume
+//   errors and the diagonals of rung 0, 2 rung 0 down, 3 rung 0 up and the check of the corrections, 4 the removal of
+//   the means of the sealed blobs; the whole rungs 1 and up run between sweeps 2 and 3, the shares of the sealed
+//   blobs between 1 and 2 and the means between 3 and 4. ReadSolveCopyReport counts them. Rung 1 is numbered by cell
+//   block (counts of each block, ComputeExclusivePrefixSum over the blocks), never from 0 in a batch, so it is the
+//   same for every cut. A sum meets its terms in the order of the one-piece stage: connections ascend by face piece
+//   and the batches ascend, so a cell's diagonal and a coarse cell's sum are the same bits.
+//   The CPU form computes on the whole CPU arrays and streams nothing through WriteBatchValues or ReadBatchValues, so
+//   the copy report counts only the loads. Visited by range (what a GPU form must stream): the equations, connections
+//   and cells of rung 0, the cell blocks and cells of rung 1, rung 0's own weights, weights, diagonals, errors and
+//   corrections. Whole (they stay on the processor in a GPU form too): the lists of blocking-material faces, the
+//   members and own weights of rung 1, rungs 2 and up with their connections, blobs and factors, the blob lists, the
+//   per-blob counts, shares and means, and the block partials with their tree sums. Scratch in the batched layout:
+//   the arrays that the one-piece form borrows (below), the sort of the coarse connections done in place (no order
+//   buffer, since the order buffers of the batched layout hold fewer items than the connections of a grid), and
+//   air_pocket_keys, which holds the diagonals of rung 0 (the bits of doubles) from sweep 1 to sweep 3 of the pass.
+//   The CPU form uses the label working buffer (blob_labels) and the connection arrays at their limits as whole-grid
+//   scratch, as the rulings on the CPU form allow; a GPU form must not, since there they are streamed and hold only the
+//   loaded piece: it needs whole arrays on the processor for the coarse cells' ids and blobs of rung 1 and the lists of
+//   kept connections, or estimate entries of their own (pressure: ...). The GPU limit to record for that task: the scan
+//   of the GPU ladder (ladder_scan) has ComputeOrderItemCount + 1 items, the larger of max_loaded_blocks * 240,
+//   max_cells and max_blocking_material_faces, plus one, in the batched layout, which is below the connection count of
+//   a rung that has more connections than that (a rung of a large grid has up to 240 per block), so a GPU batched form
+//   must scan a rung's connections by pieces. The CPU form has no such limit: it sorts in place and counts cells.
 //
 // Words:
 //   rung             one of the coarser equation sets of the ladder; rung 0 is the cell equations
@@ -61,7 +92,8 @@
 //          (pressure/pressure_equations.h), PressureBuffers (pressure/pressure_buffers.h), PressureFailure
 //          (pressure/pressure_error.h), ToEquationItemFailure (pressure/pressure_equations_steps.h), math::IsFinite
 //          (base/scalar_math.h)
-// Implementation uses: BuildStableOrder and ComputeExclusivePrefixSum (base/stable_order.h), the steps of
+// Implementation uses: BuildStableOrder and ComputeExclusivePrefixSum (base/stable_order.h), LoadSolveBatch
+//          (pressure/solve_batches.h), the steps of
 //          pressure/pressure_ladder_steps.h, ApplyGroupTotalsOfBlobs (pressure/blob_group_totals.h), ComputeMeanOfBlob
 //          (pressure/solve_pieces_steps.h), ToPressureArrays (pressure/pressure_buffers_access.h)
 // Used by: the pressure solve
@@ -140,19 +172,24 @@ struct BuiltLadder {
 // Fails: each failure's cell_index, face_piece_index and magnitude are as stated; limit is the bytes held for
 //   kOutOfMemory and 0 otherwise.
 //        kWrongStageOrder   `equations` is not the build the buffers hold (rebuilt since, or the last build failed);
-//                           magnitude is its build number. Nothing changes.
-//        kWrongGridVersion  `connection_scale` is bound to another grid version or block count than the equations
+//                           magnitude is its build number. Nothing changes. In the batched layout also: the batches
+//                           were never cut (ApplySolveBatches not called, or its last call failed)
+//        kWrongGridVersion  `connection_scale` is bound to another grid version or block count than the equations; in
+//                           the batched layout also: the batches were cut for another version of the grid than the
+//                           equations' (magnitude: the cell blocks of the buffers' grid). The batches are checked first
 //        kRunOnCallFailed   the buffers are on the GPU in a build without GPU code, or `connection_scale` is on another
 //                           processor than the buffers; on the GPU also a launch, a wait or a copy that failed, and a
 //                           sort, a grouping or a prefix sum of base that failed (no input of the module's own sizes
-//                           causes one)
+//                           causes one); the buffers are in the batched layout and on the GPU (the batched ladder runs
+//                           on the CPU only)
 //        kBadInput          a scale of a connection that is not in 0..1 or not finite (face_piece_index is the first
 //                           such connection, magnitude the value); a smoothed cell (an equation of a blob above 32
 //                           equations) whose diagonal on rung 0, its squeeze allowance plus the weights of all its
 //                           connections, is not above 0, which a scale of 0 on all its connections gives
 //                           (cell_index is the first such cell by equation, magnitude the diagonal); the buffers'
 //                           arrays are too small for the grid (face places and cell places; the room of the
-//                           material-only pairs and of the scan on the GPU is kOutOfMemory below)
+//                           material-only pairs and of the scan on the GPU is kOutOfMemory below); in the batched
+//                           layout, air_pocket_keys holds fewer than the grid's cell places
 //        kEquationsNotPositive  the equations of a blob that is solved directly are not positive after grounding:
 //                           cell_index is the blob's first cell, magnitude the pivot that failed (m3/(Pa s))
 //        kNotFinite         a weight, a sum or a factor is not finite: cell_index is the first cell of the blob of
@@ -210,16 +247,20 @@ std::expected<int, PressureFailure> BuildPressureLadder(
 //   is still alive and unchanged.
 // Scratch: overwrites block_partials, group_totals, first_partial_of_group, blob_labels and
 //   equation_blob_destinations of the buffers, and ladder_corrections and ladder_errors (the vectors of the rungs); on
-//   the GPU also connection_offsets, equation_blob_order and the order buffers (the equations listed by blob); it
-//   changes no solve vector and no array of the equations or of the ladder.
+//   the GPU also connection_offsets, equation_blob_order and the order buffers (the equations listed by blob), and in
+//   the batched layout also air_pocket_keys; it changes no solve vector and no array of the equations or of the ladder.
 // Fails: kWrongStageOrder   `equations` is not the build the buffers hold, or the ladder was not built for it (no
-//                           ladder, or built for other equations); magnitude is the build number of `equations`
-//        kWrongGridVersion  an array is bound to another grid version or block count
+//                           ladder, or built for other equations); magnitude is the build number of `equations`; in
+//                           the batched layout also: the batches were never cut (ApplySolveBatches)
+//        kWrongGridVersion  an array is bound to another grid version or block count; in the batched layout also: the
+//                           batches were cut for another version of the grid than the equations'. The batches are
+//                           checked first
 //        kRunOnCallFailed   the buffers or an array are not on one processor, or are on the GPU in a build without GPU
 //                           code; on the GPU also a launch, a wait or a copy that failed, and a sort, a grouping or a
-//                           prefix sum of base that failed
+//                           prefix sum of base that failed; the buffers are in the batched layout and on the GPU
 //        kBadInput          a volume error in an equation cell is not finite (cell_index the cell, magnitude the
-//                           value); a scratch array of the buffers is too short for the grid's cell places
+//                           value); a scratch array of the buffers is too short for the grid's cell places (in the
+//                           batched layout, air_pocket_keys too)
 //        kOutOfMemory       the buffers' ladder vectors are too small for the rungs of the ladder. The GPU half
 //                           allocates nothing: its state and the table of its rungs are in the buffers
 //        kNotFinite         a blob total, a mean or a result is not finite (cell_index the blob's first cell, or the
@@ -227,7 +268,9 @@ std::expected<int, PressureFailure> BuildPressureLadder(
 //        kInternalFault     a blob whose filled volume is not above 0, or a terminal blob with a factor and more than
 //                           32 unknowns (magnitude the blob index)
 //   On failure `pressure_change` is not written. Every cell place of the grid is written on success: the places with
-//   an equation hold the correction, the others 0.
+//   an equation hold the correction, the others 0. In the batched layout the failure is the one of the pass in one
+//   piece (a sweep stops at its first failing batch, and the batches ascend), and `pressure_change` is written only
+//   after the last sweep has succeeded.
 // Read: docs/method-paper/fluidity-method.typ <sec-pressure-solve>
 std::expected<void, PressureFailure> ApplyPressureLadder(
     const PressureEquations& equations,

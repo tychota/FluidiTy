@@ -82,6 +82,8 @@ namespace fluidity::pressure {
 //   The batched ladder must not use the streamed arrays as whole-grid scratch: the one-piece ladder borrows the label
 //     working buffer and the connection lists (and the other streamed arrays its scratch contract names) for the
 //     whole grid, and in this layout their limit copies are CPU memory while their twins hold only the loaded piece.
+//     The CPU form of the batched ladder (pressure/pressure_ladder.h) does compute on those limit copies, which are
+//     whole CPU arrays (the rulings on the CPU form); a GPU form must not, and needs entries of its own.
 //   Direct-solve factor default room: 4 * max_cells doubles (32 * max_cells in one piece).
 //   Order buffers: counted for the largest of max_loaded_blocks * 240, max_cells and max_blocking_material_faces items
 //     (instead of the larger of max_face_pieces and max_blocking_material_faces), kRunOn; the GPU ladder scan has that
