@@ -1,8 +1,12 @@
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <span>
+#include <utility>
 
 #include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
@@ -23,10 +27,10 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/pressure_solve_internal.h"
+#include "fluidity/pressure/solve_batches.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
 
 #if defined(FLUIDITY_HAS_GPU)
-#include <utility>
 #include <vector>
 
 #include "fluidity/base/buffer_bytes.h"
@@ -2354,6 +2358,366 @@ std::expected<SealedGasRates, PressureFailure> ComputeRatesOfSealedGasBlobsOnGpu
 // NOLINTEND(bugprone-easily-swappable-parameters)
 #endif
 
+constexpr auto kCellPlacesOfBlock = static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+
+// ---- The check in batches (design 5 F, the CPU form) ----
+//
+// In the batched layout the check is one sweep: every batch is loaded once (LoadSolveBatch, no cancel flag) and checks
+// the entries that its range holds, and nothing is written to the report before the sweep ends. A cell's volume error,
+// its terms and the square of its right side are written by the batch whose range holds the cell, a blob's balance is
+// checked by the batch whose range holds the blob's first cell, and every entry is visited by exactly one batch (a
+// border entry is never checked by the neighbouring batch). The arrays read are the whole CPU arrays (Rulings 113-114).
+// What stays on the processor between the sweep and the report: the free solids' outflow before it (ApplyFreeSolid-
+// OutflowRates: push sums by block partials, then one tree sum), and after it the three sums of the report (one partial
+// for each cell block in ascending block order, then math::TreeSum), so they do not depend on the cut.
+// Failures: a sweep keeps, for each stage of the check, the failure of the smallest key, and the stages are read in the
+// order of the check in one piece (volume errors, outflows, terms of the cells, then the sums, then the balances of the
+// blobs, then the squares of the right sides), so the failure is the one of the check in one piece and not the one of
+// the smallest key alone: a failure of a later batch in an earlier stage comes before one of an earlier batch.
+
+// For this file only: the stages of the check, in the order the check in one piece runs them.
+enum class CheckStage : std::uint8_t {
+  kVolumeErrors,  // The volume error of each cell (keys: a connection's face place, then a cell place).
+  kOutflows,  // The volume the free solids take out of each cell.
+  kTermsOfCells,  // The rate, the absolute and the squared volume error of each cell.
+  kBalancesOfBlobs,  // The row of each sealed gas blob (key: the blob index).
+  kRightSideSquares,  // The square of each cell's right side, with a surface tension term (key: a cell place).
+};
+
+constexpr std::size_t kCheckStageCount = 5;
+
+// For this file only: what the check reads, shared by its batches.
+struct CheckInputs {
+  const PressureEquations* equations = nullptr;
+  const double* pressure = nullptr;  // Pa, by cell place.
+  const double* given_sealed_gas_pressure = nullptr;  // Pa above the atmosphere, by blob; null: recovered.
+  const double* velocity = nullptr;  // m/s along +axis, by face place.
+  const double* free_solid_outflow_rate = nullptr;  // m3/s, by cell place; null without free solids.
+  const GivenMotion* given = nullptr;
+  const SolveSettings* settings = nullptr;
+  ErrorScratch scratch{};
+  double* right_side_square = nullptr;  // m^6/s^2, by cell place; null without a surface tension term.
+};
+
+// For this file only: what a sweep of the check found: the smallest failure of each stage, the worst cell, the worst
+// blob, and whether a cell or a blob is above its limit.
+struct CheckFindings {
+  std::array<OfferedFailure, kCheckStageCount> smallest_of_stage{};
+  CellRates cells;
+  SealedGasRates blobs;
+  std::uint32_t worst_blob_index = kNoBlob;
+};
+
+// For this file only: offers `offer` to the smallest failure of `stage`.
+void OfferToCheckStage(CheckFindings& found, CheckStage stage, const OfferedFailure& offer) {
+  OfferedFailure& smallest = found.smallest_of_stage[static_cast<std::size_t>(stage)];
+  if (offer.failure_key < smallest.failure_key) {
+    smallest = offer;
+  }
+}
+
+// For this file only: the equations of the batch whose range is `range`: the equations are numbered by block, so they
+// are one run, from the first equation of the first block to the first equation of the block after the range.
+std::pair<std::uint32_t, std::uint32_t> FindEquationsOfRange(const PressureArrays& arrays, grid::CellBlockRange range) {
+  const EquationArrays& record = arrays.equation_arrays;
+  const auto first_equation_of = [&](std::uint32_t block) {
+    return block < record.cell_block_count ? arrays.first_equation_of_block.data()[block] : record.equation_count;
+  };
+  return {first_equation_of(range.first_block), first_equation_of(range.first_block + range.block_count)};
+}
+
+// For this file only: ApplyVolumeErrorAt for a form that gives the free solids' motion, on the CPU. The gather of the
+// GPU half reads the pushes of a cell from lists that only the GPU build fills (arrays.free_solids.push_order), so
+// here the cell's pushes are found in the sorted list of the equations (ascending solid, then cell) by one search for
+// each solid, and taken in ascending solid, the order of the loop of ApplyFreeSolidFlows in one piece. The cell's flow
+// is otherwise that of ComputeVolumeErrorOfEquationAt: the connections, the faces, the pushes, then the volume error.
+OfferedFailure ApplyVolumeErrorWithGivenMotionAt(const CheckInputs& inputs, std::uint32_t equation_index) {
+  const EquationArrays& record = *inputs.equations->arrays;
+  const EquationValue flow = ComputeFlowOfEquation(record, inputs.velocity, equation_index, GivenTerms::kIncluded);
+  if (flow.error != PressureError::kNone) {
+    return ToEquationOffer(record, flow, equation_index);
+  }
+  const CellEquation& equation = record.cell_equations[equation_index];
+  double flow_with_given = flow.value;
+  if (record.material_face_count > 0) {
+    flow_with_given = ApplyMaterialFaceFlowChangesOfEquation(
+        record,
+        inputs.pressure,
+        inputs.given->material_velocity,
+        equation_index,
+        GivenTerms::kIncluded,
+        flow_with_given
+    );
+  }
+  const std::span<const FreeSolidPush> pushes = inputs.equations->free_solid_pushes;
+  const auto key_of = [](const FreeSolidPush& push) {
+    return std::pair{push.solid_index, push.equation_index};
+  };
+  for (std::uint32_t solid = 0; solid < record.free_solid_count; ++solid) {
+    auto push = std::ranges::lower_bound(pushes, std::pair{solid, equation_index}, std::less<>{}, key_of);
+    for (; push != pushes.end() && key_of(*push) == std::pair{solid, equation_index}; ++push) {
+      flow_with_given = flow_with_given
+          - ComputeMotionFlowOfPush(
+                            *push,
+                            inputs.given->free_solid_motion,
+                            inputs.given->free_solid_motion_before_pressure
+          );
+    }
+  }
+  const PieceValue error = ComputeVolumeErrorOfEquation(
+      equation,
+      flow_with_given,
+      inputs.pressure[equation.cell_index.value],
+      GivenTerms::kIncluded
+  );
+  if (error.error != PressureError::kNone) {
+    return ToEquationOffer(record, {.error = error.error, .magnitude = error.magnitude}, equation_index);
+  }
+  inputs.scratch.volume_error[equation.cell_index.value] = error.value;
+  return {};
+}
+
+// For this file only: the cells of one batch, `equation_run` the equations of its range. The three stages run on the
+// run in the order of the check in one piece, each writing only the entries of its own cells.
+void ApplyCellsOfCheckBatch(
+    const CheckInputs& inputs,
+    std::pair<std::uint32_t, std::uint32_t> equation_run,
+    CheckFindings& found
+) {
+  const EquationArrays& record = *inputs.equations->arrays;
+  for (std::uint32_t equation_index = equation_run.first; equation_index < equation_run.second; ++equation_index) {
+    OfferToCheckStage(
+        found,
+        CheckStage::kVolumeErrors,
+        inputs.given->free_solid_motion != nullptr ? ApplyVolumeErrorWithGivenMotionAt(inputs, equation_index)
+                                                   : ApplyVolumeErrorAt(
+                                                         record,
+                                                         inputs.pressure,
+                                                         inputs.velocity,
+                                                         *inputs.given,
+                                                         GivenTerms::kIncluded,
+                                                         equation_index,
+                                                         inputs.scratch.volume_error
+                                                     )
+    );
+  }
+  if (inputs.free_solid_outflow_rate != nullptr) {
+    for (std::uint32_t equation_index = equation_run.first; equation_index < equation_run.second; ++equation_index) {
+      OfferToCheckStage(
+          found,
+          CheckStage::kOutflows,
+          ApplyOutflowToVolumeErrorAt(
+              record,
+              inputs.free_solid_outflow_rate,
+              equation_index,
+              inputs.scratch.volume_error
+          )
+      );
+    }
+  }
+  for (std::uint32_t equation_index = equation_run.first; equation_index < equation_run.second; ++equation_index) {
+    const CellEquation& equation = record.cell_equations[equation_index];
+    const std::uint32_t cell_place = equation.cell_index.value;
+    const CellErrorTerms terms = ComputeErrorTermsOfEquation(
+        equation,
+        inputs.scratch.volume_error[cell_place],
+        inputs.settings->max_volume_error_rate
+    );
+    if (terms.error != PressureError::kNone) {
+      OfferToCheckStage(
+          found,
+          CheckStage::kTermsOfCells,
+          {
+              .failure_key = ComputeCheckCellFailureKey(cell_place),
+              .failure = ToEquationItemFailure(terms.error, terms.magnitude, cell_place),
+          }
+      );
+      continue;
+    }
+    inputs.scratch.absolute_error[cell_place] = terms.absolute_error;
+    inputs.scratch.squared_error[cell_place] = terms.squared_error;
+    // The batches ascend and so do the cells of a batch: only a larger rate replaces the worst, so the worst cell is
+    // the lowest place among equal rates, as in one piece.
+    if (found.cells.report.worst_cell_index.value == grid::kNoIndex
+        || terms.rate > found.cells.report.max_volume_error_rate) {
+      found.cells.report.max_volume_error_rate = terms.rate;
+      found.cells.report.worst_cell_index = equation.cell_index;
+    }
+    if (terms.is_above_limit) {
+      found.cells.is_any_above_limit = true;
+    }
+  }
+  if (inputs.right_side_square != nullptr) {
+    for (std::uint32_t equation_index = equation_run.first; equation_index < equation_run.second; ++equation_index) {
+      OfferToCheckStage(
+          found,
+          CheckStage::kRightSideSquares,
+          ApplyRightSideSquareAt(record, equation_index, inputs.right_side_square)
+      );
+    }
+  }
+}
+
+// For this file only: the balances of the sealed gas blobs whose first cell lies in the blocks of `range`. A blob's
+// pressure is recovered from `pressure` or read from the given pressures; the worst blob is the one of the largest
+// rate, the lowest blob among equal rates, whatever the order the batches visit the blobs in.
+void ApplyBlobsOfCheckBatch(const CheckInputs& inputs, grid::CellBlockRange range, CheckFindings& found) {
+  const EquationArrays& record = *inputs.equations->arrays;
+  const std::uint32_t first_cell_place = range.first_block * kCellPlacesOfBlock;
+  const std::uint32_t end_cell_place = (range.first_block + range.block_count) * kCellPlacesOfBlock;
+  for (std::uint32_t blob = 0; blob < record.sealed_gas_blob_count; ++blob) {
+    const std::uint32_t blob_first_cell = record.sealed_gas_blobs[blob].first_cell_index.value;
+    if (blob_first_cell < first_cell_place || blob_first_cell >= end_cell_place) {
+      continue;
+    }
+    const double gas_pressure = inputs.given_sealed_gas_pressure == nullptr
+        ? ComputeSealedGasPressureOfBlob(record, blob, inputs.pressure)
+        : inputs.given_sealed_gas_pressure[blob];
+    if (!math::IsFinite(gas_pressure)) {
+      const PressureError error =
+          inputs.given_sealed_gas_pressure == nullptr ? PressureError::kNotFinite : PressureError::kBadInput;
+      OfferToCheckStage(
+          found,
+          CheckStage::kBalancesOfBlobs,
+          {
+              .failure_key = ComputeSealedGasRowFailureKey(blob),
+              .failure = ToEquationItemFailure(error, gas_pressure, blob_first_cell),
+          }
+      );
+      continue;
+    }
+    const SealedGasRowResult row =
+        ComputeSealedGasRowOfBlob(record, blob, inputs.equations->step_duration, gas_pressure, inputs.velocity);
+    if (row.error != PressureError::kNone) {
+      OfferToCheckStage(
+          found,
+          CheckStage::kBalancesOfBlobs,
+          {
+              .failure_key = ComputeSealedGasRowFailureKey(blob),
+              .failure = ToEquationItemFailure(row.error, row.magnitude, blob_first_cell),
+          }
+      );
+      continue;
+    }
+    if (found.worst_blob_index == kNoBlob || row.rate > found.blobs.max_rate
+        || (row.rate == found.blobs.max_rate && blob < found.worst_blob_index)) {
+      found.blobs.max_rate = row.rate;
+      found.worst_blob_index = blob;
+      found.blobs.worst_cell_index = {.value = blob_first_cell};
+    }
+    const double limit = inputs.settings->max_volume_error_rate * record.sealed_gas_blobs[blob].gas_volume;
+    if (ComputeAbsoluteVolumeError(row.volume_error) > limit) {
+      found.blobs.is_any_above_limit = true;
+    }
+  }
+}
+
+// For this file only: the check of the batched layout, once the inputs are checked and the outflow of the free solids
+// is formed: the sweep, then the sums and the limits in the order of the check in one piece. Fails kWrongStageOrder
+// when the batches were never cut and kWrongGridVersion when they were cut for another version of the grid.
+std::expected<FlowImbalanceReport, PressureFailure>
+CheckFlowImbalanceInBatches(const CheckInputs& inputs, PressureBuffers& buffers) {
+  const PressureEquations& equations = *inputs.equations;
+  PressureArrays& arrays = ToPressureArrays(buffers);
+  SolveBatches& batches = *FindMutableSolveBatches(buffers);
+  if (batches.bound_grid_version().value == 0) {
+    return BuildFailure(PressureError::kWrongStageOrder);
+  }
+  if (batches.bound_grid_version().value != equations.grid_version.value) {
+    return BuildFailure(PressureError::kWrongGridVersion, static_cast<double>(equations.arrays->cell_block_count));
+  }
+  CheckFindings found;
+  for (std::uint32_t batch = 0; batch < batches.batch_count(); ++batch) {
+    if (const std::expected<void, PressureFailure> loaded = LoadSolveBatch(nullptr, batch, batches);
+        !loaded.has_value()) {
+      return std::unexpected(loaded.error());
+    }
+    const grid::CellBlockRange range = batches.range(batch);
+    // Each batch zeroes the entries of its own cells, so the sums read 0 at a cell with no equation.
+    const std::size_t first_place = std::size_t{range.first_block} * kCellPlacesOfBlock;
+    const std::size_t end_place = first_place + (std::size_t{range.block_count} * kCellPlacesOfBlock);
+    for (std::size_t place = first_place; place < end_place; ++place) {
+      inputs.scratch.volume_error[place] = 0.0;
+      inputs.scratch.absolute_error[place] = 0.0;
+      inputs.scratch.squared_error[place] = 0.0;
+      if (inputs.right_side_square != nullptr) {
+        inputs.right_side_square[place] = 0.0;
+      }
+    }
+    ApplyCellsOfCheckBatch(inputs, FindEquationsOfRange(arrays, range), found);
+    ApplyBlobsOfCheckBatch(inputs, range, found);
+  }
+  // Stages 1 to 3: a failure of the cells.
+  for (const CheckStage stage : {CheckStage::kVolumeErrors, CheckStage::kOutflows, CheckStage::kTermsOfCells}) {
+    const OfferedFailure& smallest = found.smallest_of_stage[static_cast<std::size_t>(stage)];
+    if (smallest.failure_key != kNoFailureKey) {
+      return std::unexpected(smallest.failure);
+    }
+  }
+  FlowImbalanceReport report = found.cells.report;
+  if (const std::expected<void, PressureFailure> summed = ApplySumsToReport(equations, arrays, report);
+      !summed.has_value()) {
+    return std::unexpected(summed.error());
+  }
+  if (found.cells.is_any_above_limit) {
+    return std::unexpected(
+        PressureFailure{
+            .error = PressureError::kNotConverged,
+            .cell_index = report.worst_cell_index,
+            .magnitude = report.max_volume_error_rate,
+            .limit = inputs.settings->max_volume_error_rate,
+        }
+    );
+  }
+  const OfferedFailure& smallest_of_blobs =
+      found.smallest_of_stage[static_cast<std::size_t>(CheckStage::kBalancesOfBlobs)];
+  if (smallest_of_blobs.failure_key != kNoFailureKey) {
+    return std::unexpected(smallest_of_blobs.failure);
+  }
+  report.max_sealed_gas_volume_error_rate = found.blobs.max_rate;
+  if (found.blobs.is_any_above_limit) {
+    return std::unexpected(
+        PressureFailure{
+            .error = PressureError::kNotConverged,
+            .cell_index = found.blobs.worst_cell_index,
+            .magnitude = found.blobs.max_rate,
+            .limit = inputs.settings->max_volume_error_rate,
+        }
+    );
+  }
+  if (equations.arrays->surface_tension_term_count == 0) {
+    return report;
+  }
+  const OfferedFailure& smallest_of_squares =
+      found.smallest_of_stage[static_cast<std::size_t>(CheckStage::kRightSideSquares)];
+  if (smallest_of_squares.failure_key != kNoFailureKey) {
+    return std::unexpected(smallest_of_squares.failure);
+  }
+  const std::expected<double, PressureFailure> square_sum = ComputeTotalOfCellValues(
+      arrays,
+      arrays.solve_vectors[kRightSideByEquationVector],
+      equations.arrays->cell_block_count
+  );
+  if (!square_sum.has_value()) {
+    return std::unexpected(square_sum.error());
+  }
+  const double norm_limit = inputs.settings->jump_error_fraction * std::sqrt(*square_sum);
+  if (!math::IsFinite(norm_limit)) {
+    return BuildFailure(PressureError::kNotFinite, norm_limit);
+  }
+  if (report.equation_error_norm > norm_limit) {
+    return std::unexpected(
+        PressureFailure{
+            .error = PressureError::kNotConverged,
+            .cell_index = report.worst_cell_index,
+            .magnitude = report.equation_error_norm,
+            .limit = norm_limit,
+        }
+    );
+  }
+  return report;
+}
+
 // For this file only: the checks of CheckFlowImbalance before it reads anything: the equations are current, the
 // arrays are bound and on the processor of the equations, sealed gas blobs only on the CPU, `buffers` holds the
 // equations, no array is a scratch vector, the settings are finite and not negative.
@@ -2403,6 +2767,10 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfRawArray
     PressureBuffers& buffers
 ) {
   PressureArrays& arrays = ToPressureArrays(buffers);
+  const bool is_batched = FindSolveBatches(buffers) != nullptr;
+  if (is_batched && buffers.run_on() != RunOn::kCpu) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
 #if defined(FLUIDITY_HAS_GPU)
   // The sums over a blob's connections read the connections listed by blob, which the build of the ladder may have
   // overwritten since the equations were built.
@@ -2431,6 +2799,24 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfRawArray
         !outflow.has_value()) {
       return std::unexpected(outflow.error());
     }
+  }
+  if (is_batched) {
+    return CheckFlowImbalanceInBatches(
+        {
+            .equations = &equations,
+            .pressure = pressure,
+            .given_sealed_gas_pressure = given_sealed_gas_pressure,
+            .velocity = velocity,
+            .free_solid_outflow_rate = free_solid_outflow_rate,
+            .given = &given,
+            .settings = &settings,
+            .scratch = scratch,
+            .right_side_square = equations.arrays->surface_tension_term_count > 0
+                ? arrays.solve_vectors[kRightSideByEquationVector].data()
+                : nullptr,
+        },
+        buffers
+    );
   }
 #if defined(FLUIDITY_HAS_GPU)
   const std::expected<CellRates, PressureFailure> rates = ComputeIsOnGpu(equations)

@@ -31,6 +31,27 @@
 // solve vector except that ApplyPressureOffset overwrites vector 6 with its shifts, on either processor, so a solver
 // keeps its search direction across them; their other scratch is named in pressure/coupled_solve_pieces.h.
 //
+// Batched layout (equations built on buffers with BufferSizes::max_loaded_blocks above 0, FindSolveBatches not null):
+// CheckFlowImbalance, in every form here and in pressure/coupled_solve_pieces.h, is one sweep
+// over the solve batches (pressure/solve_batches.h): every batch is loaded once, in order (LoadSolveBatch, no cancel
+// flag), and checks the entries that its range holds, each entry by exactly one batch: a cell's volume error and terms
+// and the square of its right side by the batch whose range holds the cell, a sealed gas blob's row by the batch whose
+// range holds the blob's first cell. The report's maxima are kept in the order of the batches and its sums by block
+// partials in ascending block order, then one tree sum, so the report is the one of the check in one piece, bit for
+// bit, whatever the cut. Its failure is the one of the check in one piece (the stage of the check first, then the key),
+// not the smallest key alone. The report is formed after the sweep, and a failed check leaves the scratch unspecified
+// as before. The free solids' outflow (push sums by block partials) stays a step on the processor before the sweep. The
+// arrays read are the whole CPU arrays (a CPU batched run computes on whole CPU arrays); a GPU form must
+// stream the equations and connections through the loaded piece. Extra failures: kWrongStageOrder when the batches were
+// never cut, kWrongGridVersion when they were cut for another version of the grid than the equations', kRunOnCallFailed
+// when the buffers are batched and on the GPU. The other pieces (ComputeFaceInertia, ComputePressurePush,
+// ComputeVolumeError, ComputeOwnWeight, ComputeStartPressure, ApplyPressure, ComputeFlowImbalance,
+// ComputeBlockingMaterialVelocities, ComputeCoupledPush, ComputeWasSolved, ApplyZeroMeanToSealedBlobs,
+// ApplyPressureOffset, every form) take no sweep: in a CPU batched run they compute on the whole CPU arrays of the
+// equations and give the bytes of the same call on equations built in one piece. The build of equations on
+// batched buffers fails kRunOnCallFailed on the GPU, so no piece sees such equations there; the GPU batched task gives
+// them their streamed forms.
+//
 // Words:
 //   push          N s, the change of momentum that the pressures give the liquid of one face piece in one step
 //   face inertia  kg, the mass of that liquid that one push accelerates

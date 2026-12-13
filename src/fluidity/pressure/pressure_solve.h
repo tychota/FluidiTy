@@ -184,9 +184,11 @@ struct SolveResult {
 //   up, the sums, the free solids, the sealed gas blobs, the step sizes and the stop test run on the processor between
 //   the sweeps. After an iteration the step is taken by the sweep before the next test of the running error, so one
 //   last sweep takes the step of the last iteration; the candidate velocity after pressure of a check is formed in 1
-//   sweep; the outputs are written in 1 sweep after the check passed; a check that fails costs 2 (its candidate and the
-//   true error of the restart). The check (CheckFlowImbalance) runs on the whole CPU arrays and takes no sweep of this
-//   solve. The pass of the ladder reuses the CPU arrays of the build as whole-grid scratch, as the rulings on the CPU
+//   sweep; the check (CheckFlowImbalance, in the batched layout one sweep of its own, pressure/flow_imbalance.h) is 1
+//   sweep; the outputs are written in 1 sweep after the check passed; a check that fails costs 3 (its candidate, the
+//   check and the true error of the restart). The count of an iteration stays 3 or 4: the check runs after an
+//   iteration, when the running error is within the limits, and is counted with the candidate, not with the iteration.
+//   The pass of the ladder reuses the CPU arrays of the build as whole-grid scratch, as the rulings on the CPU
 //   form allow; the arrays a GPU form must stream and the ones that stay whole are listed with the code
 //   (pressure/pressure_solve_cpu.cc). The candidate pressure is solve vector 0 and the candidate velocity after
 //   pressure lives in connection_pairs of the buffers (as the bits of doubles), so nothing is written to `outputs`

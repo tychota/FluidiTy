@@ -1748,9 +1748,9 @@ std::expected<SolveResult, PressureFailure> SolveChecked(
 // comes before the test of the running error, so the test, and the check after it, read the error and the pressure of
 // the iteration they follow. In sweeps: the ladder build 5, the start 1 (the product of p and the diagonals of rung 0),
 // each iteration 3 or 4 (the first 3), the last step 1, the candidate velocity of a check 1 and, after the check, the
-// write of the outputs 1; a check that fails costs 2 (its candidate velocity and the true error of the restart). The
-// check itself, CheckFlowImbalance, runs on the whole CPU arrays here and takes no sweep: its own sweep is the work of
-// the solve pieces in batches.
+// write of the outputs 1; the check, CheckFlowImbalance in the batched layout, is 1 sweep of its own (pressure/
+// solve_pieces_cpu.cc), so a check that fails costs 3 (its candidate velocity, the check and the true error of the
+// restart), and the count of an iteration stays 3 or 4.
 //
 // What this CPU form computes on the whole arrays, as the rulings on the CPU form allow (the copy report counts loads
 // only): every array it reads or writes, which the batch addresses by its range and the blocks of its loaded piece.
