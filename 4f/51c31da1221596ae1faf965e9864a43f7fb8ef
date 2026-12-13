@@ -1,0 +1,24 @@
+tests/pressure/ladder_in_batches.test.cc
+  s_692660330c23af::t_1eed9e0eef1b9a 19
+  s_692660330c23af::t_26f71593426855 11,15-16,22,184-189,344-345,347-348,354,359,372-379,386-399,417-419,462,501-509,578-969
+src/fluidity/pressure/pressure_ladder.h
+  s_692660330c23af::t_948c5862cae30d 290-292
+src/fluidity/pressure/pressure_ladder_cpu.cc
+  s_692660330c23af::t_ba39205a365ff7 1059-1093,1119-1121,1143,1151,1849-1850,1878,1882,1891,2024-2026,3785-3787,3810-3812,3849-3851
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "4f51c31da1221596ae1faf965e9864a43f7fb8ef",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
