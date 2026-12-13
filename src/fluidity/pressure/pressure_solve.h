@@ -178,24 +178,27 @@ struct SolveResult {
 //   once, in order (LoadSolveBatch), and runs every batch, so the failure of a sweep is the one the solve in one piece
 //   finds first (the smallest failure key: the pass, then the place). The sweeps, which ReadSolveCopyReport counts: the
 //   build of the ladder 5, the start 1; each iteration 3, or 4 with a kSealed blob in the equations, the first
-//   iteration 3 (it has no step of an iteration before to take): sweep A takes the step of the iteration before (p +=
-//   step d, error
-//   -= step q), B is the weighted Jacobi pass down of the ladder at rung 0, C the pass up, D the local product q_local
-//   = A_local d of the direction; A and B are one sweep when no blob is kSealed. The rungs from 1 up, the sums, the
-//   free solids, the sealed gas blobs, the step sizes and the stop test run on the processor between the sweeps. After
-//   an iteration the step is taken by the sweep before the next test of the running error, so one last sweep takes the
-//   step of the last iteration; the candidate velocity after pressure of a check is formed in 1 sweep; the outputs are
-//   written in 1 sweep after the check passed; a check that fails costs 2 (its candidate and the true error of the
-//   restart). The check (CheckFlowImbalance) runs on the whole CPU arrays and takes no sweep of this solve. The pass of
-//   the ladder reuses the CPU arrays of the build as whole-grid scratch, as the rulings on the CPU form allow; the
-//   arrays a GPU form must stream and the ones that stay whole are listed with the code
+//   iteration 3 (it has no step of an iteration before to take): sweep A takes the step of the iteration before
+//   (p += step d, error -= step q), B is the weighted Jacobi pass down of the ladder at rung 0, C the pass up, D the
+//   local product q_local = A_local d of the direction; A and B are one sweep when no blob is kSealed. The rungs from 1
+//   up, the sums, the free solids, the sealed gas blobs, the step sizes and the stop test run on the processor between
+//   the sweeps. After an iteration the step is taken by the sweep before the next test of the running error, so one
+//   last sweep takes the step of the last iteration; the candidate velocity after pressure of a check is formed in 1
+//   sweep; the outputs are written in 1 sweep after the check passed; a check that fails costs 2 (its candidate and the
+//   true error of the restart). The check (CheckFlowImbalance) runs on the whole CPU arrays and takes no sweep of this
+//   solve. The pass of the ladder reuses the CPU arrays of the build as whole-grid scratch, as the rulings on the CPU
+//   form allow; the arrays a GPU form must stream and the ones that stay whole are listed with the code
 //   (pressure/pressure_solve_cpu.cc). The candidate pressure is solve vector 0 and the candidate velocity after
 //   pressure lives in connection_pairs of the buffers (as the bits of doubles), so nothing is written to `outputs`
 //   before the check has passed: the last sweep writes the pressure, the velocity, the velocity of each
 //   blocking-material face (by the batch that stores its face piece) and the pressure of each sealed gas blob, and on a
 //   cancel or a failure the arrays of `outputs` keep their bytes. The test seam ApplyOnIterationDone
 //   (pressure/pressure_solve_internal.h) is called here too, after the step of the iteration is taken. A batched run on
-//   the GPU fails kRunOnCallFailed: its GPU form comes with the GPU batch copies.
+//   the GPU fails kRunOnCallFailed: its GPU form comes with the GPU batch copies. That form needs rz in the split form
+//   of design step 19 (the block partials of error . z_raw taken in sweep C, less the sum of m_b E_b over the blobs),
+//   because z is not whole there when sweep D needs rz. The CPU form takes the plain dot of the one-piece form and
+//   gives its bytes; the split form has other rounding, so the GPU form in batches differs from the one-piece form by
+//   bytes unless the one-piece form changes to the split form too.
 // Cancel: `cancel_requested` may be null. It is read before the first iteration and then after every
 //   settings.iterations_per_progress_read iterations; set, the solve stops with kCancelled. In the batched layout it is
 //   read before every load of a sweep, so before every batch, and the last sweep, which writes the outputs, reads none.

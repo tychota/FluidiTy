@@ -56,8 +56,9 @@ constexpr std::size_t kCorrectionVector = 2;
 constexpr std::size_t kDirectionVector = 3;
 constexpr std::size_t kProductVector = 4;
 constexpr std::size_t kElementProductVector = 5;
-constexpr std::size_t kRightSideVector = 6;  // The scratch of the GPU half's right side.
-static_assert(kRightSideVector < kSolveVectorCount);
+constexpr std::size_t kRightSideVector = kScratchSolveVector;  // The scratch of the GPU half's right side.
+constexpr std::size_t kSealedBlobShiftVector = kScratchSolveVector;  // The shift of each sealed blob, by blob.
+static_assert(kScratchSolveVector < kSolveVectorCount);
 
 // For this file only: a failure of a kind without a place, with the number that caused it as magnitude.
 std::unexpected<PressureFailure> BuildFailure(PressureError error, double magnitude = 0) {
@@ -991,9 +992,11 @@ std::expected<void, PressureFailure> ApplyIteration(const SolveState& state, Ite
       !ladder.has_value()) {
     return ladder;
   }
-  // z has each kSealed blob's mean removed already, so rz is the plain dot product. The split form of
-  // design step 19, error . z_raw - sum of m_b E_b over the blobs, equals it in exact arithmetic: it is the form of the
-  // batched layout, which keeps z_raw.
+  // z has each kSealed blob's mean removed already, so rz is the plain dot product. The split form of design step 19,
+  // error . z_raw - sum of m_b E_b over the blobs, equals it in exact arithmetic but not in rounding. The CPU form in
+  // batches holds z whole and takes this plain dot, so it gives the bytes of this one. A GPU form in batches does
+  // not hold z whole, and needs the split form (see the note on the solve in batches), which differs from this plain
+  // dot by bytes unless this form changes to the split form too.
   const std::expected<double, PressureFailure> rz = ComputeDotOfCells(state.call, state.error, state.correction);
   if (!rz.has_value()) {
     return std::unexpected(rz.error());
@@ -1756,7 +1759,10 @@ std::expected<SolveResult, PressureFailure> SolveChecked(
 // processor in a GPU form too: rungs 1 and up with their factors, the lists of the blobs, material faces and free
 // solids, the block partials and the per-group totals. A GPU form must also take the push sums and blob sums by block
 // partials in its sweep D, and give the candidate velocity and the scratch of its own, not use a streamed array as
-// whole-grid scratch.
+// whole-grid scratch. And a GPU form needs rz in the split form: d needs rz before sweep D and z is not whole there,
+// so sweep C takes the partials of error . z_raw and the sum of m_b E_b is taken off (design step 19). That is a
+// different arithmetic from the plain dot of the one-piece form and of this CPU form, so the GPU form in batches
+// differs from the one-piece form by bytes unless the one-piece form changes to the split form too.
 // The candidate velocity, the velocity after pressure at every face piece that the check reads, is kept as the bits of
 // doubles in connection_pairs (two words for each face place, so it holds one double for each), and the outputs of the
 // caller are written only by the last sweep, after the check passed.
@@ -1909,9 +1915,9 @@ std::expected<void, PressureFailure> ApplyTrueErrorInBatches(const BatchedSolve&
   return ApplyTrueErrorOfProduct(state);
 }
 
-// For this file only: the step of the iteration before, taken in its own sweep A when the equations hold a kSealed
-// blob, a free solid or a sealed gas blob: p += step d and error -= step q for each equation of the batch, ApplyStepAt
-// of each. Every value is written by the batch that holds its equation.
+// For this file only: the step of the iteration before, taken in its own sweep A only when the equations hold a kSealed
+// blob or the test callback ApplyOnIterationDone is set (otherwise A is fused with B): p += step d and error -= step q
+// for each equation of the batch, ApplyStepAt of each. Every value is written by the batch that holds its equation.
 std::expected<void, PressureFailure> ApplyStepSweep(const BatchedSolve& run) {
   const SolveState& state = run.state;
   const EquationArrays& record = *state.call.record;
@@ -2189,7 +2195,7 @@ void ApplyOutputsOfBatch(const BatchedSolve& run, const SolvedArrays& outputs, c
   const SolveState& state = run.state;
   const PressureEquations& equations = *state.call.equations;
   const EquationArrays& record = *state.call.record;
-  const double* shifts = state.call.arrays->solve_vectors[kRightSideVector].data();
+  const double* shifts = state.call.arrays->solve_vectors[kSealedBlobShiftVector].data();
   double* pressure_output = outputs.pressure->data();
   double* velocity_output = outputs.velocity_after_pressure->data();
   for (std::uint32_t place = items.first_block * kCellPlacesOfBlock; place < items.end_block * kCellPlacesOfBlock;
@@ -2251,7 +2257,7 @@ ApplyAcceptedPressureInBatches(const BatchedSolve& run, const SolvedArrays& outp
       !written.has_value()) {
     return written;
   }
-  const double* shifts = arrays.solve_vectors[kRightSideVector].data();
+  const double* shifts = arrays.solve_vectors[kSealedBlobShiftVector].data();
   for (std::uint32_t blob = 0; blob < equations.blobs.size(); ++blob) {
     if (equations.blobs[blob].blob_class == BlobClass::kSealed) {
       arrays.blobs.data()[blob].pressure_offset = shifts[blob];
@@ -2457,7 +2463,6 @@ std::expected<SolveResult, PressureFailure> SolvePressure(
   // Buffers in the batched layout run in batches on the CPU; the GPU form of the batched solve comes with the batched
   // copies of the GPU, and until then fails.
   if (FindSolveBatches(buffers) != nullptr && buffers.run_on() != RunOn::kCpu) {
-    outputs.step_try = 0;
     return BuildFailure(PressureError::kRunOnCallFailed);
   }
 #if defined(FLUIDITY_HAS_GPU)

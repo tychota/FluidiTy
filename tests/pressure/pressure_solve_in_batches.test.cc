@@ -43,7 +43,10 @@
 //
 // How a one-piece run is given the room of the batched layout: the factors of the direct solves have 4 * max_cells
 // doubles in the batched layout and 32 * max_cells by default in one piece, so a test that compares the two byte for
-// byte gives both CouplingRoom::max_direct_solve_values = 4 * max_cells.
+// byte gives both CouplingRoom::max_direct_solve_values = 4 * max_cells. The tests of the tolerance of design 6 give
+// each layout its default room (max_direct_solve_values 0), as the batched layout is meant to run. The small-blob
+// scene, 8 blobs of 32 cells in the same grid, needs more direct-solve room than the batched layout has by default, so
+// the two layouts solve differently there.
 
 namespace fluidity::pressure {
 namespace {
@@ -160,13 +163,14 @@ std::optional<Prepared> BuildFixture(int fixture, std::uint32_t loaded_blocks, T
 }
 
 // The hydrostatic column of 32 layers with a loaded piece of `loaded_blocks` blocks (0: one piece), both layouts with
-// the room of the batched layout. With `is_top_closed` the pieces across the top of the grid are closed too: the whole
-// column is one sealed blob.
-std::optional<Prepared> BuildColumn(std::uint32_t loaded_blocks, bool is_top_closed) {
+// `direct_solve_values` doubles of direct-solve factors (0: the default room of each layout). With `is_top_closed` the
+// pieces across the top of the grid are closed too: the whole column is one sealed blob.
+std::optional<Prepared>
+BuildColumn(std::uint32_t loaded_blocks, bool is_top_closed, std::uint32_t direct_solve_values = kBatchedRoom) {
   auto scene = BuildHydrostaticColumn(
       RunOn::kCpu,
       kColumnLayers,
-      {.max_loaded_blocks = loaded_blocks, .max_direct_solve_values = kBatchedRoom}
+      {.max_loaded_blocks = loaded_blocks, .max_direct_solve_values = direct_solve_values}
   );
   if (!scene.has_value()) {
     return std::nullopt;
@@ -314,9 +318,11 @@ TEST(SolvePressureInBatches, TwoCellFixturesInATallGrid_TheCellsLieInTwoBatches)
 
 // ---- The tolerance of design 6 on scenes ----
 
-// The scene of the hydrostatic column, solved in the layout of `loaded_blocks` (0: one piece).
-std::optional<SolvedScene> SolveColumnScene(std::uint32_t loaded_blocks, bool is_top_closed) {
-  std::optional<Prepared> prepared = BuildColumn(loaded_blocks, is_top_closed);
+// The scene of the hydrostatic column, solved in the layout of `loaded_blocks` (0: one piece), with the room
+// `direct_solve_values` (0: the default room of the layout).
+std::optional<SolvedScene>
+SolveColumnScene(std::uint32_t loaded_blocks, bool is_top_closed, std::uint32_t direct_solve_values = kBatchedRoom) {
+  std::optional<Prepared> prepared = BuildColumn(loaded_blocks, is_top_closed, direct_solve_values);
   EXPECT_TRUE(prepared.has_value());
   if (!prepared.has_value()) {
     return std::nullopt;
@@ -329,6 +335,16 @@ std::optional<SolvedScene> SolveColumnScene(std::uint32_t loaded_blocks, bool is
   return ToSolvedScene(*prepared, *solved.result);
 }
 
+// CountBlocksInLargestLayer of the grid of the column scenes.
+std::uint32_t ComputeColumnBlocksInLargestLayer() {
+  const std::optional<Prepared> prepared = BuildColumn(0, false);
+  EXPECT_TRUE(prepared.has_value());
+  if (!prepared.has_value()) {
+    return 1;
+  }
+  return CountBlocksInLargestLayer(prepared->scene->test_grid.grid);
+}
+
 BatchedTolerance BuildColumnTolerance() {
   return {
       .max_volume_error_rate = SolveSettings{}.max_volume_error_rate,
@@ -339,20 +355,24 @@ BatchedTolerance BuildColumnTolerance() {
   };
 }
 
-// The open column, in one piece and in batches of 3, 5 and 7 blocks: within the tolerance of design 6, the three cuts
-// the same bytes, and the one-piece run holds the hydrostatic pressure rho g (H - z) at a cell centre within the
-// pressure bound.
+// The open column, in one piece and in batches of 3, 5 and 7 blocks, each layout at its default room: within the
+// tolerance of design 6, the three cuts the same bytes, and the one-piece run holds the hydrostatic pressure
+// rho g (H - z) at a cell centre within the pressure bound (the bound of design 6, which is the same as for the
+// difference between the layouts). The column is one blob, and a blob ends at a rung of at most 32 cells, so its
+// direct solve takes at most 32 x 32 = 1024 doubles and fits the room of both layouts (2048 doubles in the batched
+// layout, 16384 in one piece). The two layouts then solve alike (their bytes are equal), and this test does not reach
+// the difference of the rooms: SmallBlobsBeyondTheBatchedRoom_WithinTolerance does.
 TEST(SolvePressureInBatches, HydrostaticColumn_WithinTolerance) {
   CompareBatchedWithOnePiece(
       [](std::uint32_t loaded_blocks) {
-        return SolveColumnScene(loaded_blocks, false);
+        return SolveColumnScene(loaded_blocks, false, 0);
       },
-      1,
+      ComputeColumnBlocksInLargestLayer(),
       BuildColumnTolerance()
   );
-  const std::optional<SolvedScene> one_piece = SolveColumnScene(0, false);
+  const std::optional<SolvedScene> one_piece = SolveColumnScene(0, false, 0);
   ASSERT_TRUE(one_piece.has_value());
-  std::optional<Prepared> prepared = BuildColumn(0, false);
+  std::optional<Prepared> prepared = BuildColumn(0, false, 0);
   ASSERT_TRUE(prepared.has_value());
   const grid::GridTables tables = prepared->scene->test_grid.grid.tables(RunOn::kCpu);
   const BatchedTolerance tolerance = BuildColumnTolerance();
@@ -366,18 +386,16 @@ TEST(SolvePressureInBatches, HydrostaticColumn_WithinTolerance) {
       continue;
     }
     const double height = grid::ComputeCellCenter(tables, cell).z;
-    EXPECT_NEAR(
-        one_piece->pressure[place],
-        kEquationDensity * kEquationGravity * (depth - height),
-        5.0 * pressure_bound
-    ) << "cell place "
-      << place;
+    EXPECT_NEAR(one_piece->pressure[place], kEquationDensity * kEquationGravity * (depth - height), pressure_bound)
+        << "cell place " << place;
   }
 }
 
-// The column with its top closed is one sealed blob: the same tolerance, and the same bytes for the three cuts.
+// The column with its top closed is one sealed blob: the same tolerance, and the same bytes for the three cuts, each
+// layout at its default room. Its direct solve takes at most 31 x 31 doubles (one cell is grounded), so the rooms make
+// no difference here either.
 TEST(SolvePressureInBatches, SealedColumn_WithinTolerance) {
-  const std::optional<SolvedScene> one_piece = SolveColumnScene(0, true);
+  const std::optional<SolvedScene> one_piece = SolveColumnScene(0, true, 0);
   ASSERT_TRUE(one_piece.has_value());
   // The discrete words: the counts of equations, connections and blobs, then the class of the one blob.
   ASSERT_GT(one_piece->discrete_words.size(), 3U);
@@ -385,9 +403,9 @@ TEST(SolvePressureInBatches, SealedColumn_WithinTolerance) {
   EXPECT_EQ(one_piece->discrete_words[3], static_cast<std::uint64_t>(BlobClass::kSealed));
   CompareBatchedWithOnePiece(
       [](std::uint32_t loaded_blocks) {
-        return SolveColumnScene(loaded_blocks, true);
+        return SolveColumnScene(loaded_blocks, true, 0);
       },
-      1,
+      ComputeColumnBlocksInLargestLayer(),
       BuildColumnTolerance()
   );
 }
@@ -570,8 +588,8 @@ std::optional<MixedSolve> SolveMixedScene(std::uint32_t loaded_blocks, bool has_
 }
 
 // Blocking-material faces and the pushes of a free solid in the equations: the solve in batches (the step of each
-// iteration in a sweep of its own, the push sums and the responses on the processor) gives the bytes of the solve in
-// one piece with the same room.
+// iteration fused with the first sweep of the next, as the scene has no kSealed blob; the push sums and the responses
+// on the processor) gives the bytes of the solve in one piece with the same room.
 TEST(SolvePressureInBatches, MaterialFacesAndFreeSolid_SameBytesAsOnePiece) {
   const std::optional<MixedSolve> one_piece = SolveMixedScene(0, false);
   ASSERT_TRUE(one_piece.has_value());
@@ -692,6 +710,27 @@ TEST(SolvePressureInBatches, RepeatedSolve_GivesTheSameBytes) {
     EXPECT_EQ(ToWord(first_scene.pressure[place]), ToWord(second_scene.pressure[place])) << "cell place " << place;
   }
   EXPECT_EQ(first.report.batch_loads, second.report.batch_loads);
+}
+
+// ---- Batches that do not fit the grid of the call ----
+
+// Batches that were never cut for the grid (a cut that failed, here for a grid of 16 blocks above the 8 the buffers
+// hold, drops the cut) give kWrongStageOrder, and the outputs keep their bytes and the mark is 0.
+TEST(SolvePressureInBatches, BatchesNeverCut_WrongStageOrderKeepsOutputs) {
+  std::optional<Prepared> prepared = BuildColumn(kLoadedBlockCounts[0], false);
+  ASSERT_TRUE(prepared.has_value());
+  auto larger_grid = BuildTallBoxGrid(RunOn::kCpu, 1.0, {.x = 4, .y = 4, .z = 64});
+  ASSERT_TRUE(larger_grid.has_value());
+  const std::expected<void, PressureFailure> cut =
+      ApplySolveBatches(larger_grid->grid, *FindMutableSolveBatches(prepared->buffers()));
+  ASSERT_FALSE(cut.has_value());
+  EXPECT_EQ(cut.error().error, PressureError::kBadInput);
+  prepared->outputs->arrays.step_try = kStaleMark;
+  const Solved solved = Solve(*prepared, SolveSettings{}, nullptr);
+  ASSERT_FALSE(solved.result.has_value());
+  EXPECT_EQ(solved.result.error().error, PressureError::kWrongStageOrder);
+  EXPECT_EQ(prepared->outputs->arrays.step_try, 0U);
+  EXPECT_TRUE(ComputeAreOutputsUntouched(*prepared->outputs, prepared->scene->test_grid.grid));
 }
 
 // ---- Cancel between batches ----
@@ -859,6 +898,104 @@ TEST(SolvePressureInBatches, ConvergedSolve_LoadsEveryBatchOnceInEachSweep) {
   const std::uint32_t batch_count = prepared->batches().batch_count();
   EXPECT_EQ(solved.report.batch_loads, solved.report.sweep_count * batch_count);
   EXPECT_GT(solved.report.sweep_count, kSweepsOfTheLadderBuild + 3U);
+}
+
+// ---- Many small blobs: the rooms of the two layouts differ ----
+
+// The distance to the liquid surface of the small-blob scene, in m: negative in the layers 0 and 1 of every group of 4
+// layers of 1 m (the small blobs), positive in the layers 2 and 3. `context` is not read.
+double ComputeDistanceToSmallBlobSurface(Vec3 position, const void* /*context*/) {
+  return std::abs(std::fmod(position.z, 4.0) - 1.0) - 1.0;
+}
+
+// The distance to the solid of the small-blob scene, in m: negative in the layers 2 and 3 of every group of 4 layers of
+// 1 m (the floors between the small blobs), zero on their faces, positive in the small blobs. `context` is not read.
+double ComputeDistanceToSmallBlobFloor(Vec3 position, const void* /*context*/) {
+  return std::abs(std::fmod(position.z, 4.0) - 3.0) - 1.0;
+}
+
+// The scene of 8 small blobs of liquid, each 4 x 4 x 2 cells of 1 m (32 cells) between two solid layers of 2 cells, in
+// the grid of the two-cell fixtures (8 cell blocks in a line, max_cells 512). A small blob touches the edge of the grid
+// on its four sides, so it is an open blob of 32 cells that passes one to one into rung 1 and ends there with a direct
+// solve of 32 unknowns: a factor of 32 x 32 = 1024 doubles. The 8 blobs need 8192 doubles: they fit the default room of
+// one piece (32 * 512 = 16384) and not the default room of the batched layout (4 * 512 = 2048, two factors).
+std::optional<Prepared> BuildSmallBlobScene(std::uint32_t loaded_blocks, std::uint32_t direct_solve_values) {
+  auto built_grid = BuildTallBoxGrid(RunOn::kCpu, 1.0, {.x = 4, .y = 4, .z = 32});
+  EXPECT_TRUE(built_grid.has_value());
+  if (!built_grid.has_value()) {
+    return std::nullopt;
+  }
+  auto scene = BuildEquationSceneFromFunctions(
+      std::move(*built_grid),
+      {
+          .distance_to_surface = ComputeDistanceToSmallBlobSurface,
+          .distance_to_solid = ComputeDistanceToSmallBlobFloor,
+      },
+      {.max_loaded_blocks = loaded_blocks, .max_direct_solve_values = direct_solve_values}
+  );
+  EXPECT_TRUE(scene.has_value());
+  if (!scene.has_value()) {
+    return std::nullopt;
+  }
+  // Gravity acts on every Z face: the blobs press on the floors under them.
+  const grid::StaggeredGrid& staggered_grid = (*scene)->test_grid.grid;
+  const std::size_t face_place_count = std::size_t{staggered_grid.counts().cell_blocks} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    if (grid::ToAxis(grid::FacePlaceIndex{static_cast<std::uint32_t>(place)}) == Axis::kZ) {
+      (*scene)->arrays.velocity_before_pressure.data()[place] = -kEquationGravity * kEquationStepDuration;
+    }
+  }
+  return BuildPreparedScene(std::move(*scene));
+}
+
+// The small-blob scene solved in the layout of `loaded_blocks` (0: one piece), with the room `direct_solve_values` (0:
+// the default room of the layout).
+std::optional<SolvedScene> SolveSmallBlobScene(std::uint32_t loaded_blocks, std::uint32_t direct_solve_values) {
+  std::optional<Prepared> prepared = BuildSmallBlobScene(loaded_blocks, direct_solve_values);
+  EXPECT_TRUE(prepared.has_value());
+  if (!prepared.has_value()) {
+    return std::nullopt;
+  }
+  Solved solved = Solve(*prepared, SolveSettings{}, nullptr);
+  EXPECT_TRUE(solved.result.has_value());
+  if (!solved.result.has_value()) {
+    return std::nullopt;
+  }
+  return ToSolvedScene(*prepared, *solved.result);
+}
+
+// The small blobs need 8 factors of 1024 doubles. The solve in one piece at its default room has all 8 direct solves;
+// with the room of the batched layout it has 2 and the other 6 small blobs get Jacobi passes alone, so the two runs
+// differ. The batched solves, at their default room, stay within the tolerance of design 6 of the one-piece run at its
+// default room, and the three cuts give the same bytes.
+TEST(SolvePressureInBatches, SmallBlobsBeyondTheBatchedRoom_WithinTolerance) {
+  const std::optional<SolvedScene> one_piece = SolveSmallBlobScene(0, 0);
+  const std::optional<SolvedScene> one_piece_small_room = SolveSmallBlobScene(0, kBatchedRoom);
+  ASSERT_TRUE(one_piece.has_value());
+  ASSERT_TRUE(one_piece_small_room.has_value());
+  ASSERT_EQ(one_piece->pressure.size(), one_piece_small_room->pressure.size());
+  std::size_t different_pressure_count = 0;
+  for (std::size_t place = 0; place < one_piece->pressure.size(); ++place) {
+    if (ToWord(one_piece->pressure[place]) != ToWord(one_piece_small_room->pressure[place])) {
+      ++different_pressure_count;
+    }
+  }
+  EXPECT_GT(different_pressure_count, 0U) << "the rooms of the two layouts must give different runs on this scene";
+  std::optional<Prepared> prepared = BuildSmallBlobScene(0, 0);
+  ASSERT_TRUE(prepared.has_value());
+  CompareBatchedWithOnePiece(
+      [](std::uint32_t loaded_blocks) {
+        return SolveSmallBlobScene(loaded_blocks, 0);
+      },
+      CountBlocksInLargestLayer(prepared->scene->test_grid.grid),
+      {
+          .max_volume_error_rate = SolveSettings{}.max_volume_error_rate,
+          .cell_width = 1.0,
+          .face_density = kEquationDensity,
+          .pressure_distance = 1.0,
+          .step_duration = kEquationStepDuration,
+      }
+  );
 }
 
 // NOLINTEND(readability-function-cognitive-complexity, bugprone-unchecked-optional-access,

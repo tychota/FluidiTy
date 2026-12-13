@@ -670,7 +670,8 @@ std::expected<TwoCellFixture, PressureFailure> BuildTwoCellFixtureInTallGrid(int
 // compare after the scene is gone.
 struct SolvedScene {
   // The discrete results a batched run gives equal to the run in one piece: the counts of the equations, connections
-  // and blobs, the blob of each equation, the class of each blob, the pocket lists, in the words the scene chooses.
+  // and blobs, the class of each blob and the blob of each equation, in the words the scene chooses. A scene with air
+  // pockets adds the words of its pocket lists; the scenes of the batched solve tests have none.
   std::vector<std::uint64_t> discrete_words;
   std::vector<double> pressure;  // Pa, by cell place.
   std::vector<double> velocity_after_pressure;  // m/s along +axis, by face place.

@@ -452,7 +452,8 @@ constexpr std::size_t kRightSideByEquationVector = 2;
 constexpr std::size_t kRightSideSquareVector = 3;  // The square of the right side, by cell place.
 constexpr std::size_t kSquaredErrorVector = 4;  // The square of the volume error, by cell place.
 constexpr std::size_t kAbsoluteErrorVector = 5;  // The absolute volume error, by cell place.
-constexpr std::size_t kVolumeErrorVector = 6;  // The volume error, by cell place; the shift of each blob, by blob.
+// The volume error, by cell place; the shift of each blob, by blob.
+constexpr std::size_t kVolumeErrorVector = kScratchSolveVector;
 // The volume rate the free solids take out of each cell for the pressure passed, by cell place. Step 1 reads it and
 // nothing else needs vector 3 before then (the squares of the right side are written in step 4).
 constexpr std::size_t kFreeSolidOutflowVector = kRightSideSquareVector;

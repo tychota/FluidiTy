@@ -15,7 +15,7 @@
 //   The lists that the GPU half gathers the pushes by are built here once, on the CPU, from the sorted pushes and the
 //   first equation of each cell block, so the build of the equations and the tests build the same lists.
 //
-// Owns:    ApplyOperatorToDirection, ApplyFreeSolidOutflowRates, CheckFlowImbalanceOfArrays,
+// Owns:    kScratchSolveVector, ApplyOperatorToDirection, ApplyFreeSolidOutflowRates, CheckFlowImbalanceOfArrays,
 //          ComputeOffsetsOfSealedBlobs, OnIterationDone, ApplyOnIterationDone, FreeSolidLists, BuildFreeSolidLists,
 //          BuildBlobConnectionListsOfEquations, CheckFreeSolidPushes
 // Uses:    CPU-only guard (base/cpu_only.h), PressureEquations (pressure/pressure_equations.h), PressureBuffers
@@ -47,6 +47,17 @@
 #include "fluidity/pressure/pressure_solve.h"
 
 namespace fluidity::pressure {
+
+// The index of the solve vector (PressureBuffers' solve_vectors, one double per cell place) that the stages of a solve
+// use as scratch after the iterations begin. One index, because the stages that hand a value on through it must agree
+// on it. Its uses:
+//   the right side of the GPU half (pressure_solve_cpu.cc, kRightSideVector);
+//   the gas pressures and the gas ratios of the sealed gas blobs (pressure_solve_cpu.cc);
+//   the volume error of the check, and the shift of each sealed blob by blob, which ComputeOffsetsOfSealedBlobs writes
+//   (solve_pieces_cpu.cc, kVolumeErrorVector) and the last sweep of the solve in batches reads
+//   (pressure_solve_cpu.cc, kSealedBlobShiftVector).
+// The two files take their names from this one value; the sealed shifts must be read where they were written.
+inline constexpr std::size_t kScratchSolveVector = 6;
 
 // The lists the GPU half gathers the free solids' pushes by (see FreeSolidArrays in pressure/pressure_solve_steps.h).
 struct FreeSolidLists {
@@ -197,10 +208,10 @@ std::expected<void, PressureFailure> ApplyFreeSolidOutflowRates(
 // place) and `velocity` (m/s along +axis, by face place, the velocity after pressure at every connection). The solve in
 // batches checks its candidate pressure and velocity with it, so that nothing is written to the caller's arrays before
 // the check has passed. The report, the failures and the scratch are those of CheckFlowImbalance
-// (pressure/flow_imbalance.h). Requires: `equations` is the last build on `buffers`, on the CPU; `pressure` holds one
-// double for every cell place and
-//   `velocity` one for every face place; neither is a scratch vector 2 to 6 of `buffers`; the sealed gas pressures are
-//   recovered from `pressure`.
+// (pressure/flow_imbalance.h).
+// Requires: `equations` is the last build on `buffers`, on the CPU; `pressure` holds one double for every cell place
+//   and `velocity` one for every face place; neither is a scratch vector 2 to 6 of `buffers`; the sealed gas pressures
+//   are recovered from `pressure`.
 // Fails: as CheckFlowImbalance, with kBadInput for a null array and no check of a grid version.
 std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfArrays(
     const PressureEquations& equations,

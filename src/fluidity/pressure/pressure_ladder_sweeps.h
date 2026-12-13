@@ -4,8 +4,7 @@
 //   equations and connections of rung 0 inside its own sweeps, so that one iteration takes 3 sweeps (4 with a sealed
 //   blob) and not one sweep for each stage of the ladder and one more for each stage of the solve.
 //
-// Idea: ApplyPressureLadderToArrays in the batched layout (pressure/pressure_ladder.h) loads every batch 4 times for
-// one
+// Idea: ApplyPressureLadderToArrays in the batched layout (pressure/pressure_ladder.h) loads each batch 4 times in one
 //   pass. The solve needs only two of those loads for the pass, the weighted Jacobi pass down and up at rung 0, and it
 //   adds its own work to each load. So the pass is cut into the steps below. Each step that visits a batch is called by
 //   the solve while the batch is loaded, and the steps on the whole rungs, the shares and the means of the sealed blobs
