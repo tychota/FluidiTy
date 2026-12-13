@@ -1056,6 +1056,41 @@ void VisitConnectionsOfBlocks(
   }
 }
 
+// For this file only: the index of the first blocking-material face whose face place is in block `block` or after it.
+// The faces ascend by (face place, material set), so this is a binary search; the block past the last gives the
+// face count.
+std::uint32_t FindFirstMaterialFaceOfBlock(const EquationArrays& record, std::uint32_t block) {
+  const std::uint32_t first_face_place = block * kFacePlacesInBlock;
+  const BlockingMaterialFace* found = std::lower_bound(
+      record.material_faces,
+      record.material_faces + record.material_face_count,
+      first_face_place,
+      [](const BlockingMaterialFace& face, std::uint32_t face_place) {
+        return face.face_piece_index.value < face_place;
+      }
+  );
+  return static_cast<std::uint32_t>(found - record.material_faces);
+}
+
+// For this file only: calls `visit(face)` with the index of every blocking-material face stored in a block of
+// `loaded_blocks` (as indexes of the whole grid, ascending), in ascending face order, which is the input order. Every
+// face with an end in the batch's range lies in one of them, as for the connections. Cost: two binary searches over
+// the faces for each loaded block, so a batch costs (loaded blocks x log of the face count) plus the faces it visits,
+// not the faces of the whole grid.
+template <typename Visit>
+void VisitMaterialFacesOfBlocks(
+    const EquationArrays& record,
+    std::span<const grid::CellBlockIndex> loaded_blocks,
+    Visit visit
+) {
+  for (const grid::CellBlockIndex block : loaded_blocks) {
+    const std::uint32_t end_face = FindFirstMaterialFaceOfBlock(record, block.value + 1);
+    for (std::uint32_t face = FindFirstMaterialFaceOfBlock(record, block.value); face < end_face; ++face) {
+      visit(face);
+    }
+  }
+}
+
 // For this file only: one sweep over the batches of `batches`. Loads every batch once, in order, and runs
 // `visit_batch(items, loaded_blocks)` after each load, where `items` are the batch's own items and `loaded_blocks` the
 // blocks of its loaded piece. Stops at the first batch that fails to load or whose visit fails, and returns that
@@ -1081,8 +1116,9 @@ ApplySweep(const PressureArrays& arrays, SolveBatches& batches, VisitBatch visit
 // For this file only: writes the diagonal of each equation of the batch on rung 0 into `diagonals` (by equation): its
 // squeeze allowance, plus the weight of every connection that has it at an end (low or high, solved or not) in
 // ascending connection order, plus g of every blocking-material face with a solved end at it in input order: the sums
-// of ApplyDiagonalsOfRung. m3/(Pa s). Requires: `loaded_blocks` holds every block that stores a connection of an
-// equation of the batch.
+// of ApplyDiagonalsOfRung. m3/(Pa s). Requires: `loaded_blocks` holds every block that stores a connection or a
+// blocking-material face of an equation of the batch. The faces are visited per loaded block by a binary search on
+// their face place (VisitMaterialFacesOfBlocks), not all of them for each batch.
 void ApplyRungZeroDiagonalsOfBatch(
     const PressureArrays& arrays,
     const double* connection_scale,
@@ -1104,7 +1140,7 @@ void ApplyRungZeroDiagonalsOfBatch(
     }
   });
   const EquationArrays& record = arrays.equation_arrays;
-  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+  VisitMaterialFacesOfBlocks(record, loaded_blocks, [&](std::uint32_t face) {
     const double weight = record.material_face_coefficients[face].flow_per_pressure;
     if (ComputeIsEquationInBatch(items, record.material_face_end_low[face])) {
       diagonals[record.material_face_end_low[face]] += weight;
@@ -1112,7 +1148,7 @@ void ApplyRungZeroDiagonalsOfBatch(
     if (ComputeIsEquationInBatch(items, record.material_face_end_high[face])) {
       diagonals[record.material_face_end_high[face]] += weight;
     }
-  }
+  });
 }
 
 // For this file only: build sweep 1, the weights of rung 0, for one batch. Writes the own weight of each equation of
@@ -1810,7 +1846,8 @@ std::expected<void, PressureFailure> ApplyMeanRemovalToCorrections(const LadderP
 // For this file only: writes the rung 0 equations applied to the values `value_of(equation)` into `applied` (by
 // equation) for the equations of the batch: the diagonal times the value, less the weight of each connection between
 // two equations times the value at the other end (ascending connection order), then the same for each blocking-material
-// face with two solved ends (input order): the sums of ApplyEquationsOfRung. `value_of` gives the value at any equation
+// face with two solved ends (input order, visited per loaded block as the connections are): the sums of
+// ApplyEquationsOfRung. `value_of` gives the value at any equation
 // (an end of a connection may lie outside the batch), `diagonal_of` the diagonal of an equation of the batch.
 template <typename DiagonalOf, typename ValueOf>
 void ApplyRungZeroEquationsOfBatch(
@@ -1838,11 +1875,11 @@ void ApplyRungZeroEquationsOfBatch(
     }
   });
   const EquationArrays& record = arrays.equation_arrays;
-  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+  VisitMaterialFacesOfBlocks(record, loaded_blocks, [&](std::uint32_t face) {
     const std::uint32_t low = record.material_face_end_low[face];
     const std::uint32_t high = record.material_face_end_high[face];
     if (low == kNoEquation || high == kNoEquation) {
-      continue;
+      return;
     }
     const double weight = record.material_face_coefficients[face].flow_per_pressure;
     if (ComputeIsEquationInBatch(items, low)) {
@@ -1851,7 +1888,7 @@ void ApplyRungZeroEquationsOfBatch(
     if (ComputeIsEquationInBatch(items, high)) {
       applied[high] -= weight * value_of(low);
     }
-  }
+  });
 }
 
 // For this file only: what the sweeps of one pass in the batched layout share. The diagonals of rung 0 are kept, as the
@@ -1984,8 +2021,9 @@ double ComputeSpreadCorrectionOfEquation(const LadderPass& pass, std::uint32_t e
 // the corrections of the coarse cells to its equations, applies the equations of rung 0 to the spread corrections of
 // its equations and of the equations around them, makes the weighted Jacobi pass up, checks that the result is finite,
 // and writes the result of its equations over their errors in the vector of rung 0 (the error of an equation is read
-// only by the batch that holds it, and the corrections that the others read are not changed). The remaining error of
-// the equations of the batch is those errors, which sweep 2 wrote.
+// only by the batch that holds it, and the corrections that the others read are not changed). Sweep 2 wrote the error
+// of each equation (m3/s: the input less its sealed share), and the weighted Jacobi pass up reads that error; the
+// remaining error (the error less the equations applied to the correction) only feeds rung 1, so it is not read here.
 std::expected<void, PressureFailure>
 ApplyUpOfBatch(const BatchedPass& run, const BatchItems& items, std::span<const grid::CellBlockIndex> loaded_blocks) {
   const LadderPass& pass = *run.pass;
@@ -3744,6 +3782,9 @@ std::expected<void, PressureFailure> ApplyPressureLadderToArrays(
 // NOLINTBEGIN(misc-const-correctness)
 std::expected<void, PressureFailure>
 BuildBlobListsOfLadderPasses(const PressureEquations& equations, PressureBuffers& buffers) {
+  if (const std::expected<void, PressureFailure> cut = CheckBatchesOfLadder(equations, buffers); !cut.has_value()) {
+    return cut;
+  }
   if (const std::expected<void, PressureFailure> staged = CheckStageOfPass(equations, buffers); !staged.has_value()) {
     return staged;
   }
@@ -3766,6 +3807,9 @@ std::expected<void, PressureFailure> ApplyPressureLadderInSolve(
     ProgressRecord* progress,
     PressureBuffers& buffers
 ) {
+  if (const std::expected<void, PressureFailure> cut = CheckBatchesOfLadder(equations, buffers); !cut.has_value()) {
+    return cut;
+  }
   if (const std::expected<void, PressureFailure> staged = CheckStageOfPass(equations, buffers); !staged.has_value()) {
     return staged;
   }
@@ -3802,6 +3846,9 @@ std::expected<void, PressureFailure> ApplyPressureLadderOnFailureKey(
     PressureBuffers& buffers
 ) {
   // NOLINTEND(bugprone-easily-swappable-parameters)
+  if (const std::expected<void, PressureFailure> cut = CheckBatchesOfLadder(equations, buffers); !cut.has_value()) {
+    return cut;
+  }
   if (const std::expected<void, PressureFailure> staged = CheckStageOfPass(equations, buffers); !staged.has_value()) {
     return staged;
   }

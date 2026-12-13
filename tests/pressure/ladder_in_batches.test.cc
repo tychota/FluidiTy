@@ -8,13 +8,18 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <random>
+#include <span>
+#include <utility>
 #include <vector>
 
+#include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
+#include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
@@ -176,13 +181,12 @@ struct LadderWords {
 LadderWords ToLadderWords(const PressureArrays& arrays) {
   const BuiltLadder& ladder = arrays.built_ladder;
   LadderWords words;
-  words.numbers = {
-      ladder.equations_build_number,
-      ladder.rung_count,
-      ladder.blobs_without_direct_solve,
-      ladder.direct_solve_values_used,
-      ladder.blob_count,
-  };
+  words.numbers.reserve(5);
+  words.numbers.push_back(ladder.equations_build_number);
+  words.numbers.push_back(ladder.rung_count);
+  words.numbers.push_back(ladder.blobs_without_direct_solve);
+  words.numbers.push_back(ladder.direct_solve_values_used);
+  words.numbers.push_back(ladder.blob_count);
   std::uint32_t cell_count = 0;
   std::uint32_t connection_count = 0;
   std::uint32_t coarse_count = 0;
@@ -337,20 +341,22 @@ std::vector<double> BuildRandomVector(std::size_t count, std::uint64_t seed) {
   return values;
 }
 
-// What a test needs to call the pass: the two cell arrays, held with their memory.
+// What a test needs to call the pass: the two cell arrays, held with their memory, and the equations and buffers of the
+// scene they are used with.
 struct Pass {
-  const Prepared* prepared = nullptr;
+  const PressureEquations* equations = nullptr;
+  PressureBuffers* buffers = nullptr;
   std::optional<HeldCellValues<double>> input;
   std::optional<HeldCellValues<double>> output;
 
   // Applies the ladder to `error` (by equation); the result by equation, empty when the pass failed.
   [[nodiscard]] std::vector<double> Apply(const std::vector<double>& error) {
-    const PressureArrays& arrays = prepared->arrays();
+    const PressureArrays& arrays = ToPressureArrays(*buffers);
     for (std::size_t equation = 0; equation < error.size(); ++equation) {
       input->values.data()[arrays.cell_equations.data()[equation].cell_index.value] = error[equation];
     }
     const std::expected<void, PressureFailure> applied =
-        ApplyPressureLadder(prepared->equations, input->values, output->values, prepared->buffers());
+        ApplyPressureLadder(*equations, input->values, output->values, *buffers);
     EXPECT_TRUE(applied.has_value());
     if (!applied.has_value()) {
       return {};
@@ -363,12 +369,32 @@ struct Pass {
   }
 };
 
-bool BuildPass(const grid::StaggeredGrid& staggered_grid, const Prepared& prepared, Pass& pass) {
-  pass.prepared = &prepared;
+bool BuildPassOfEquations(
+    const grid::StaggeredGrid& staggered_grid,
+    const PressureEquations& equations,
+    PressureBuffers& buffers,
+    Pass& pass
+) {
+  pass.equations = &equations;
+  pass.buffers = &buffers;
   pass.input = BuildHeldCellValues<double>(staggered_grid, 0.0);
   pass.output = BuildHeldCellValues<double>(staggered_grid, 0.0);
   EXPECT_TRUE(pass.input.has_value() && pass.output.has_value());
   return pass.input.has_value() && pass.output.has_value();
+}
+
+bool BuildPass(const grid::StaggeredGrid& staggered_grid, Prepared& prepared, Pass& pass) {
+  return BuildPassOfEquations(staggered_grid, prepared.equations, prepared.buffers(), pass);
+}
+
+// The bit patterns of `values`, to compare two results by bytes.
+std::vector<std::uint64_t> ToWordsOfValues(const std::vector<double>& values) {
+  std::vector<std::uint64_t> words;
+  words.reserve(values.size());
+  for (const double value : values) {
+    words.push_back(ToWord(value));
+  }
+  return words;
 }
 
 double FindLargestMagnitude(const std::vector<double>& values) {
@@ -388,8 +414,9 @@ double ComputeDot(const std::vector<double>& left, const std::vector<double>& ri
 }
 
 // Applies the ladder of one scene in one piece and of the same scene in batches, with `room` doubles of direct-solve
-// factors in both, and checks that the results agree within the tolerance for each load, that the pass takes 4 sweeps,
-// and that the room is the one the test says. Returns the blobs of the batched ladder that got no factor.
+// factors in both, and checks that the results agree within the tolerance and by bytes for each load, that the pass
+// takes 4 sweeps, and that the room is the one the test says. Returns the blobs of the batched ladder that got no
+// factor.
 std::vector<std::uint32_t> CheckSameOutput(std::uint32_t room, std::uint32_t expected_values_used_at_most) {
   std::vector<std::uint32_t> without_factor;
   auto test_grid = BuildTallBoxGrid(RunOn::kCpu, kCellWidth, kColumnCells);
@@ -432,6 +459,7 @@ std::vector<std::uint32_t> CheckSameOutput(std::uint32_t room, std::uint32_t exp
   const std::uint32_t expected_without_factor = one_piece.arrays().built_ladder.blobs_without_direct_solve;
   const double largest = FindLargestMagnitude(expected);
 
+  std::vector<double> result_of_previous_cut;
   for (const std::uint32_t load_count : kLoadCounts) {
     Prepared batched;
     const bool is_built = BuildPrepared(
@@ -470,6 +498,15 @@ std::vector<std::uint32_t> CheckSameOutput(std::uint32_t room, std::uint32_t exp
     EXPECT_EQ(ReadSolveCopyReport(*batches).sweep_count, kSweepsOfThePass) << "load " << load_count;
     EXPECT_EQ(ReadSolveCopyReport(*batches).batch_loads, kSweepsOfThePass * batches->batch_count())
         << "load " << load_count;
+    // Both layouts have the same room, so the arithmetic is the same: the bytes are the same, against the one piece,
+    // against the other cut, and in a repeat of the call on the same buffers.
+    EXPECT_TRUE(ToWordsOfValues(result) == ToWordsOfValues(expected)) << "against one piece, load " << load_count;
+    if (!result_of_previous_cut.empty()) {
+      EXPECT_TRUE(ToWordsOfValues(result) == ToWordsOfValues(result_of_previous_cut))
+          << "against the previous cut, load " << load_count;
+    }
+    EXPECT_TRUE(ToWordsOfValues(pass.Apply(error)) == ToWordsOfValues(result)) << "repeat, load " << load_count;
+    result_of_previous_cut = result;
     // The sealed blob's mean is removed in the batches too.
     double weighted = 0.0;
     for (std::size_t equation = 0; equation < count; ++equation) {
@@ -535,6 +572,398 @@ TEST(ApplyPressureLadder, InBatches_SymmetricAndPositive) {
       EXPECT_GT(ComputeDot(first, of_first), 0.0) << "load " << load_count << ", seed " << seed;
       EXPECT_GT(ComputeDot(second, of_second), 0.0) << "load " << load_count << ", seed " << seed;
     }
+  }
+}
+
+// ---- Failures of the batched layout ----
+
+constexpr double kSentinel = 7.0;  // Pa. What the output of a failed pass must still hold.
+constexpr std::uint32_t kCellPlacesInBlock = 64;
+constexpr std::uint32_t kFacePlacesInBlock = 240;
+
+// The load count of the failure tests: 8 batches.
+constexpr std::uint32_t kLaterBatchLoad = kLoadCounts[0];
+
+// Builds the scene of the two blobs in the batched layout (`kLaterBatchLoad` times the largest layer) and its
+// equations.
+bool BuildBatchedTwoBlobs(const grid::StaggeredGrid& staggered_grid, Prepared& batched) {
+  const bool is_built = BuildPrepared(
+      staggered_grid,
+      kBatchedRoom,
+      kLaterBatchLoad * CountBlocksInLargestLayer(staggered_grid),
+      ComputeIsInTwoBlobs,
+      {},
+      batched
+  );
+  EXPECT_TRUE(is_built);
+  return is_built;
+}
+
+// The one-piece form of the same scene and its equations.
+bool BuildOnePieceTwoBlobs(const grid::StaggeredGrid& staggered_grid, Prepared& one_piece) {
+  const bool is_built = BuildPrepared(staggered_grid, kBatchedRoom, 0, ComputeIsInTwoBlobs, {}, one_piece);
+  EXPECT_TRUE(is_built);
+  return is_built;
+}
+
+// Whether the block of `place` (a cell place or a face place, with `places_in_block` places for each block) lies in a
+// batch after the first one.
+bool ComputeIsInLaterBatch(const Prepared& batched, std::uint32_t place, std::uint32_t places_in_block) {
+  const SolveBatches* batches = FindSolveBatches(batched.buffers());
+  return place / places_in_block >= batches->range(1).first_block;
+}
+
+// What a failed Apply leaves: its result and whether every cell place of the output still holds the sentinel bytes.
+struct FailedApply {
+  std::expected<void, PressureFailure> result;
+  bool is_output_unchanged = false;
+};
+
+// Applies the ladder of `pass` to a volume error of 0 everywhere, but `error_at_cell` at `bad_cell` (when it is not
+// the empty cell place), over an output that holds the sentinel.
+FailedApply ApplyWithOneErrorOverSentinel(Pass& pass, grid::CellPlaceIndex bad_cell, double error_at_cell) {
+  for (std::uint32_t place = 0; place < kMaxCells; ++place) {
+    pass.input->values.data()[place] = 0.0;
+    pass.output->values.data()[place] = kSentinel;
+  }
+  if (bad_cell.value != grid::kNoIndex) {
+    pass.input->values.data()[bad_cell.value] = error_at_cell;
+  }
+  FailedApply failed;
+  failed.result = ApplyPressureLadder(*pass.equations, pass.input->values, pass.output->values, *pass.buffers);
+  failed.is_output_unchanged = true;
+  for (std::uint32_t place = 0; place < kMaxCells; ++place) {
+    failed.is_output_unchanged =
+        failed.is_output_unchanged && ToWord(pass.output->values.data()[place]) == ToWord(kSentinel);
+  }
+  return failed;
+}
+
+// A volume error that is not finite in the cell of the last equation, which lies in a later batch, fails with the
+// failure of the pass in one piece: the same error, cell and value. The output keeps the sentinel bytes in both.
+TEST(ApplyPressureLadder, InBatches_FailureInALaterBatchIsTheOnePieceFailure) {
+  auto test_grid = BuildTallBoxGrid(RunOn::kCpu, kCellWidth, kColumnCells);
+  ASSERT_TRUE(test_grid.has_value());
+  const grid::StaggeredGrid& staggered_grid = test_grid->grid;
+  Prepared one_piece;
+  Prepared batched;
+  ASSERT_TRUE(BuildOnePieceTwoBlobs(staggered_grid, one_piece));
+  ASSERT_TRUE(BuildBatchedTwoBlobs(staggered_grid, batched));
+  ASSERT_TRUE(BuildPressureLadder(one_piece.equations, nullptr, one_piece.buffers()).has_value());
+  ASSERT_TRUE(BuildPressureLadder(batched.equations, nullptr, batched.buffers()).has_value());
+  const grid::CellPlaceIndex bad_cell =
+      batched.arrays().cell_equations.data()[batched.equations.equation_count - 1].cell_index;
+  ASSERT_TRUE(ComputeIsInLaterBatch(batched, bad_cell.value, kCellPlacesInBlock));
+  Pass one_piece_pass;
+  Pass batched_pass;
+  ASSERT_TRUE(BuildPass(staggered_grid, one_piece, one_piece_pass));
+  ASSERT_TRUE(BuildPass(staggered_grid, batched, batched_pass));
+  const double not_finite = std::numeric_limits<double>::quiet_NaN();
+
+  const FailedApply expected = ApplyWithOneErrorOverSentinel(one_piece_pass, bad_cell, not_finite);
+  const FailedApply actual = ApplyWithOneErrorOverSentinel(batched_pass, bad_cell, not_finite);
+
+  ASSERT_FALSE(expected.result.has_value());
+  ASSERT_FALSE(actual.result.has_value());
+  EXPECT_EQ(expected.result.error().error, PressureError::kBadInput);
+  EXPECT_EQ(actual.result.error().error, expected.result.error().error);
+  EXPECT_EQ(actual.result.error().cell_index.value, bad_cell.value);
+  EXPECT_EQ(actual.result.error().cell_index.value, expected.result.error().cell_index.value);
+  EXPECT_TRUE(std::isnan(expected.result.error().magnitude));
+  EXPECT_TRUE(std::isnan(actual.result.error().magnitude));
+  EXPECT_TRUE(expected.is_output_unchanged);
+  EXPECT_TRUE(actual.is_output_unchanged);
+  // The same buffers pass once the error is finite again.
+  EXPECT_TRUE(ApplyWithOneErrorOverSentinel(batched_pass, bad_cell, 1.0).result.has_value());
+}
+
+// A scale of 2 (outside 0..1) on the last connection, which lies in a later batch, fails with the failure of the build
+// in one piece: kBadInput at the same face piece with the same value. The batched buffers hold no ladder after it.
+TEST(BuildPressureLadder, InBatches_FailureInALaterBatchIsTheOnePieceFailure) {
+  auto test_grid = BuildTallBoxGrid(RunOn::kCpu, kCellWidth, kColumnCells);
+  ASSERT_TRUE(test_grid.has_value());
+  const grid::StaggeredGrid& staggered_grid = test_grid->grid;
+  Prepared one_piece;
+  Prepared batched;
+  ASSERT_TRUE(BuildOnePieceTwoBlobs(staggered_grid, one_piece));
+  ASSERT_TRUE(BuildBatchedTwoBlobs(staggered_grid, batched));
+  ASSERT_GT(batched.equations.connection_count, 0U);
+  const grid::FacePlaceIndex bad_face =
+      batched.arrays().connections.data()[batched.equations.connection_count - 1].face_piece_index;
+  ASSERT_TRUE(ComputeIsInLaterBatch(batched, bad_face.value, kFacePlacesInBlock));
+  constexpr double kScaleOutOfRange = 2.0;
+  auto scale = BuildHeldFaceValues<double>(staggered_grid, 1.0);
+  ASSERT_TRUE(scale.has_value());
+  scale->values.data()[bad_face.value] = kScaleOutOfRange;
+
+  const std::expected<int, PressureFailure> expected =
+      BuildPressureLadder(one_piece.equations, &scale->values, one_piece.buffers());
+  const std::expected<int, PressureFailure> actual =
+      BuildPressureLadder(batched.equations, &scale->values, batched.buffers());
+
+  ASSERT_FALSE(expected.has_value());
+  ASSERT_FALSE(actual.has_value());
+  EXPECT_EQ(expected.error().error, PressureError::kBadInput);
+  EXPECT_EQ(actual.error().error, expected.error().error);
+  EXPECT_EQ(actual.error().face_piece_index.value, bad_face.value);
+  EXPECT_EQ(actual.error().face_piece_index.value, expected.error().face_piece_index.value);
+  EXPECT_EQ(actual.error().magnitude, kScaleOutOfRange);
+  EXPECT_EQ(actual.error().magnitude, expected.error().magnitude);
+  EXPECT_EQ(batched.arrays().built_ladder.equations_build_number, 0U);
+  // The same buffers build once the scale is in range again.
+  scale->values.data()[bad_face.value] = 1.0;
+  EXPECT_TRUE(BuildPressureLadder(batched.equations, &scale->values, batched.buffers()).has_value());
+}
+
+// How the batches of a scene are spoiled for the checks of the batched calls.
+enum class Spoil : std::uint8_t {
+  kNeverCut,
+  kAnotherGridVersion,
+  kShortAirPocketKeys,
+};
+
+// The grid a spoil needs besides the scene's: a grid of more blocks than the buffers hold for kNeverCut, a grid of one
+// cell with the grid version 2 for kAnotherGridVersion. Empty when the failed expectation says the grid did not build.
+std::optional<grid::TestGrid> BuildGridOfSpoil(Spoil spoil) {
+  if (spoil == Spoil::kShortAirPocketKeys) {
+    return std::nullopt;
+  }
+  std::expected<grid::TestGrid, grid::GridFailure> built = [&]() -> std::expected<grid::TestGrid, grid::GridFailure> {
+    if (spoil == Spoil::kNeverCut) {
+      return BuildTallBoxGrid(RunOn::kCpu, kCellWidth, {.x = 8, .y = 8, .z = 64});
+    }
+    const grid::GridFrame frame = {.origin = {}, .biggest_cell_width = 0.05, .size_level_count = 1};
+    const std::array<grid::CellId, 1> cells = {grid::ToCellId(grid::SizeLevel{0}, {.x = 0, .y = 0, .z = 0})};
+    return grid::BuildTestGrid({.frame = frame, .active_cells = cells, .version = {2}});
+  }();
+  EXPECT_TRUE(built.has_value());
+  if (!built.has_value()) {
+    return std::nullopt;
+  }
+  return std::move(*built);
+}
+
+// Spoils the batches of `batched` as `spoil` says, with `other_grid` from BuildGridOfSpoil. False when a step failed
+// that the test needs to succeed (or, for kNeverCut, did not fail).
+bool ApplySpoil(Spoil spoil, const std::optional<grid::TestGrid>& other_grid, Prepared& batched) {
+  if (spoil == Spoil::kShortAirPocketKeys) {
+    std::expected<Buffer<std::uint64_t>, BufferError> keys = BuildBuffer<std::uint64_t>(RunOn::kCpu, kMaxCells - 1);
+    EXPECT_TRUE(keys.has_value());
+    if (!keys.has_value()) {
+      return false;
+    }
+    ToPressureArrays(batched.buffers()).air_pocket_keys = std::move(*keys);
+    return true;
+  }
+  if (!other_grid.has_value()) {
+    return false;
+  }
+  const std::expected<void, PressureFailure> cut =
+      ApplySolveBatches(other_grid->grid, *FindMutableSolveBatches(batched.buffers()));
+  if (spoil == Spoil::kNeverCut) {
+    // More blocks than the buffers were built for: the cut fails and leaves the batches bound to no grid.
+    EXPECT_FALSE(cut.has_value());
+    return !cut.has_value();
+  }
+  EXPECT_TRUE(cut.has_value());
+  EXPECT_EQ(FindSolveBatches(batched.buffers())->bound_grid_version().value, 2U);
+  return cut.has_value();
+}
+
+// Both calls on batched buffers whose batches were spoiled as `spoil` says give `expected_error`, with
+// `expected_magnitude` when it is given, and change nothing: BuildPressureLadder leaves no ladder and
+// ApplyPressureLadder leaves its output as it was.
+void CheckBothCallsFailWith(Spoil spoil, PressureError expected_error, std::optional<double> expected_magnitude) {
+  auto test_grid = BuildTallBoxGrid(RunOn::kCpu, kCellWidth, kColumnCells);
+  ASSERT_TRUE(test_grid.has_value());
+  const grid::StaggeredGrid& staggered_grid = test_grid->grid;
+  const std::optional<grid::TestGrid> other_grid = BuildGridOfSpoil(spoil);
+  {
+    Prepared batched;
+    ASSERT_TRUE(BuildBatchedTwoBlobs(staggered_grid, batched));
+    ASSERT_TRUE(ApplySpoil(spoil, other_grid, batched));
+    const std::expected<int, PressureFailure> built =
+        BuildPressureLadder(batched.equations, nullptr, batched.buffers());
+    ASSERT_FALSE(built.has_value());
+    EXPECT_EQ(built.error().error, expected_error) << "build";
+    if (expected_magnitude.has_value()) {
+      EXPECT_EQ(built.error().magnitude, *expected_magnitude) << "build";
+    }
+    EXPECT_EQ(batched.arrays().built_ladder.equations_build_number, 0U);
+  }
+  {
+    Prepared batched;
+    ASSERT_TRUE(BuildBatchedTwoBlobs(staggered_grid, batched));
+    ASSERT_TRUE(BuildPressureLadder(batched.equations, nullptr, batched.buffers()).has_value());
+    Pass pass;
+    ASSERT_TRUE(BuildPass(staggered_grid, batched, pass));
+    ASSERT_TRUE(ApplySpoil(spoil, other_grid, batched));
+    const FailedApply applied = ApplyWithOneErrorOverSentinel(pass, {.value = grid::kNoIndex}, 0.0);
+    ASSERT_FALSE(applied.result.has_value());
+    EXPECT_EQ(applied.result.error().error, expected_error) << "apply";
+    if (expected_magnitude.has_value()) {
+      EXPECT_EQ(applied.result.error().magnitude, *expected_magnitude) << "apply";
+    }
+    EXPECT_TRUE(applied.is_output_unchanged);
+  }
+}
+
+// Batches that were never cut (the last cut failed) give kWrongStageOrder, as the equations do.
+TEST(BuildPressureLadder, InBatches_BatchesNeverCut_IsWrongStageOrder) {
+  CheckBothCallsFailWith(Spoil::kNeverCut, PressureError::kWrongStageOrder, std::nullopt);
+}
+
+// Batches cut for a grid of version 2 give kWrongGridVersion for the scene's grid of version 1; the magnitude is the
+// cell blocks of the buffers' grid.
+TEST(BuildPressureLadder, InBatches_BatchesOfAnotherGridVersionAreWrongGridVersion) {
+  CheckBothCallsFailWith(Spoil::kAnotherGridVersion, PressureError::kWrongGridVersion, static_cast<double>(kBlocks));
+}
+
+// An air_pocket_keys shorter than the grid's cell places gives kBadInput, with the cell places as magnitude.
+TEST(BuildPressureLadder, InBatches_ShortAirPocketKeys_IsBadInput) {
+  CheckBothCallsFailWith(Spoil::kShortAirPocketKeys, PressureError::kBadInput, static_cast<double>(kMaxCells));
+}
+
+// ---- A grid of two size levels ----
+
+constexpr grid::CellCoord kMixedBigCells = {.x = 4, .y = 4, .z = 32};
+constexpr double kMixedHeightOffset = 1.0;  // m.
+constexpr std::uint32_t kMixedFaceRoom = 64;  // Blocking-material faces the buffers hold.
+constexpr double kMixedFaceMass = 0.0375;  // kg.
+constexpr std::uint32_t kMixedBlocks = 14;
+constexpr std::uint32_t kMixedBatchedRoom = 4 * kMixedBlocks * kCellPlacesInBlock;  // Doubles of factors, both layouts.
+constexpr std::array<std::uint32_t, 2> kMixedLoadedBlocks = {7, 10};
+
+// The mixed-size scene of the equation tests (a column of 4 x 4 x 32 big cells of 0.1 m with the height offset 1: 14
+// cell blocks in layers of 2, the small cells of 0.05 m of the split box in the middle) with its blocking-material
+// faces, in one piece (`loaded_blocks` 0) or batched, and its equations.
+struct MixedLadder {
+  std::unique_ptr<EquationScene> scene;
+  std::vector<BlockingMaterialFace> faces;
+  PressureEquations equations;
+
+  [[nodiscard]] PressureBuffers& buffers() const {
+    return *scene->held.buffers;
+  }
+  [[nodiscard]] const PressureArrays& arrays() const {
+    return ToPressureArrays(*scene->held.buffers);
+  }
+};
+
+bool BuildMixedLadder(std::uint32_t loaded_blocks, MixedLadder& mixed) {
+  std::expected<std::unique_ptr<EquationScene>, PressureFailure> built = BuildMixedSizeScene(
+      RunOn::kCpu,
+      kMixedBigCells,
+      kMixedHeightOffset,
+      {.max_blocking_material_faces = kMixedFaceRoom,
+       .max_loaded_blocks = loaded_blocks,
+       .max_direct_solve_values = kMixedBatchedRoom}
+  );
+  EXPECT_TRUE(built.has_value());
+  if (!built.has_value()) {
+    return false;
+  }
+  mixed.scene = std::move(*built);
+  mixed.faces =
+      BuildBlockingMaterialFacesForTest(mixed.scene->test_grid.grid, mixed.scene->geometry, kMixedFaceMass, 0.0);
+  EquationInputs inputs = mixed.scene->inputs();
+  inputs.blocking_material_faces = std::span<const BlockingMaterialFace>(mixed.faces);
+  const std::expected<PressureEquations, PressureFailure> equations = BuildPressureEquations(inputs, mixed.buffers());
+  EXPECT_TRUE(equations.has_value());
+  if (!equations.has_value()) {
+    return false;
+  }
+  mixed.equations = *equations;
+  return true;
+}
+
+// The connections with equations at both ends whose two cells lie in blocks of different size levels: a size step. How
+// many lie inside one batch's range and how many join two batches (across a batch border).
+struct SizeStepConnections {
+  std::uint32_t within_a_batch = 0;
+  std::uint32_t across_a_batch_border = 0;
+};
+
+SizeStepConnections ComputeSizeStepConnections(const MixedLadder& mixed) {
+  const grid::GridTables tables = mixed.scene->test_grid.grid.tables(RunOn::kCpu);
+  const SolveBatches* batches = FindSolveBatches(mixed.buffers());
+  const auto batch_of_block = [&](std::uint32_t block) {
+    for (std::uint32_t batch = 0; batch < batches->batch_count(); ++batch) {
+      const grid::CellBlockRange range = batches->range(batch);
+      if (block >= range.first_block && block < range.first_block + range.block_count) {
+        return batch;
+      }
+    }
+    return batches->batch_count();
+  };
+  const PressureArrays& arrays = mixed.arrays();
+  SizeStepConnections count;
+  for (std::uint32_t connection = 0; connection < mixed.equations.connection_count; ++connection) {
+    const CellConnection& entry = arrays.connections.data()[connection];
+    if (entry.equation_low == kNoEquation || entry.equation_high == kNoEquation) {
+      continue;
+    }
+    const std::uint32_t low_block =
+        arrays.cell_equations.data()[entry.equation_low].cell_index.value / kCellPlacesInBlock;
+    const std::uint32_t high_block =
+        arrays.cell_equations.data()[entry.equation_high].cell_index.value / kCellPlacesInBlock;
+    const bool is_size_step = grid::ToSizeLevel(tables, grid::CellBlockIndex{low_block})
+        != grid::ToSizeLevel(tables, grid::CellBlockIndex{high_block});
+    if (!is_size_step) {
+      continue;
+    }
+    if (batch_of_block(low_block) != batch_of_block(high_block)) {
+      ++count.across_a_batch_border;
+    } else {
+      ++count.within_a_batch;
+    }
+  }
+  return count;
+}
+
+// The ladder and the pass on the mixed-size scene in the batched layout, cut at 7 and at 10 blocks, are the bytes of
+// the ones in one piece. The grid has two size levels and blocking-material faces. The cut of 7 loaded blocks (batches
+// of 1 block) has size steps across its batch borders and the cut of 10 (batches of 8 and 6 blocks) has them inside
+// its batches, which the test checks.
+TEST(BuildPressureLadder, InBatches_SameRungsOnTwoSizeLevels) {
+  MixedLadder one_piece;
+  ASSERT_TRUE(BuildMixedLadder(0, one_piece));
+  ASSERT_EQ(one_piece.scene->test_grid.grid.counts().cell_blocks, kMixedBlocks);
+  ASSERT_GT(one_piece.equations.blocking_material_face_count, 0U);
+  const std::expected<int, PressureFailure> expected_rungs =
+      BuildPressureLadder(one_piece.equations, nullptr, one_piece.buffers());
+  ASSERT_TRUE(expected_rungs.has_value());
+  ASSERT_GE(*expected_rungs, 2);
+  const LadderWords expected = ToLadderWords(one_piece.arrays());
+  const std::vector<double> error = BuildRandomVector(one_piece.equations.equation_count, 43);
+  Pass one_piece_pass;
+  ASSERT_TRUE(
+      BuildPassOfEquations(one_piece.scene->test_grid.grid, one_piece.equations, one_piece.buffers(), one_piece_pass)
+  );
+  const std::vector<double> expected_result = one_piece_pass.Apply(error);
+  ASSERT_EQ(expected_result.size(), error.size());
+
+  for (const std::uint32_t loaded_blocks : kMixedLoadedBlocks) {
+    MixedLadder batched;
+    ASSERT_TRUE(BuildMixedLadder(loaded_blocks, batched)) << "loaded blocks " << loaded_blocks;
+    ASSERT_GE(FindSolveBatches(batched.buffers())->batch_count(), 2U) << "loaded blocks " << loaded_blocks;
+    // Both cuts hold size steps; the cut of 1 block for each batch (7 loaded blocks) has them across its borders.
+    const SizeStepConnections steps = ComputeSizeStepConnections(batched);
+    EXPECT_GT(steps.within_a_batch + steps.across_a_batch_border, 0U) << "loaded blocks " << loaded_blocks;
+    if (loaded_blocks == kMixedLoadedBlocks[0]) {
+      EXPECT_GT(steps.across_a_batch_border, 0U) << "loaded blocks " << loaded_blocks;
+    }
+
+    const std::expected<int, PressureFailure> rungs =
+        BuildPressureLadder(batched.equations, nullptr, batched.buffers());
+
+    ASSERT_TRUE(rungs.has_value()) << "loaded blocks " << loaded_blocks;
+    EXPECT_EQ(*rungs, *expected_rungs) << "loaded blocks " << loaded_blocks;
+    CheckSameLadder(expected, ToLadderWords(batched.arrays()), loaded_blocks);
+    Pass pass;
+    ASSERT_TRUE(BuildPassOfEquations(batched.scene->test_grid.grid, batched.equations, batched.buffers(), pass));
+    const std::vector<double> result = pass.Apply(error);
+    EXPECT_TRUE(ToWordsOfValues(result) == ToWordsOfValues(expected_result)) << "pass, loaded blocks " << loaded_blocks;
   }
 }
 

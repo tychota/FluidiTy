@@ -287,8 +287,9 @@ std::expected<void, PressureFailure> ApplyPressureLadder(
 // Requires: as ApplyPressureLadder, with the arrays holding one double for every cell place of the equations' grid;
 //   neither array is one of the scratch arrays that ApplyPressureLadder lists (the solve vectors are not).
 // Fails: as ApplyPressureLadder, except that the arrays have no grid version to check, so there is no
-//   kWrongGridVersion. The arrays are on the processor of `buffers`: GPU memory when the buffers are on the GPU (the
-//   solve of the GPU half keeps its vectors there), where the pass runs on the GPU as ApplyPressureLadder does.
+//   kWrongGridVersion, except, in the batched layout, the check of the batches. The arrays are on the processor of
+//   `buffers`: GPU memory when the buffers are on the GPU (the solve of the GPU half keeps its vectors there), where
+//   the pass runs on the GPU as ApplyPressureLadder does.
 std::expected<void, PressureFailure> ApplyPressureLadderToArrays(
     const PressureEquations& equations,
     const double* volume_error,
