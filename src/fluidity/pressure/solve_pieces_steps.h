@@ -35,7 +35,8 @@
 //          ComputeIsAboveVolumeErrorLimit, ComputeCheckedSum, ValueSource, EquationValue,
 //          ComputeEquationValueFailureKey, ToEquationValueFailure, ComputeFlowOfEquation,
 //          ComputeCheckedFlowImbalanceOfEquation, GivenMotion, ApplyFreeSolidFlowsOfEquation,
-//          ComputeVolumeErrorOfEquationAt, ApplyMaterialFaceWeightsOfEquation, ComputeOwnWeightOfEquation,
+//          ComputeVolumeErrorOfEquationWithPushFlows, ComputeVolumeErrorOfEquationAt,
+//          ApplyMaterialFaceWeightsOfEquation, ComputeOwnWeightOfEquation,
 //          ComputeVelocityAfterPressureOfConnection, CellErrorTerms, ComputeErrorTermsOfEquation,
 //          ComputeRightSideSquareOfEquation, ComputeSealedGasRightSideOfCell, ComputeSealedGasPressureOfBlob,
 //          SealedGasRowResult, ComputeSealedGasVolumeErrorOfBlob, ComputeSealedGasRowOfBlob,
@@ -60,6 +61,7 @@
 
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 
@@ -1034,16 +1036,23 @@ FLUIDITY_CPU_AND_GPU inline double ApplyFreeSolidFlowsOfEquation(
 // Computes the volume error of the equation `equation_index` (m3/s) from `pressure` (Pa, by cell place) and `velocity`:
 // the flow of ComputeFlowOfEquation, the flow change of the cell's blocking-material faces
 // (ApplyMaterialFaceFlowChangesOfEquation with `given.material_velocity`, none without faces), the flow of the given
-// free-solid motion (ApplyFreeSolidFlowsOfEquation, only when `given.free_solid_motion` is not null), then
-// ComputeVolumeErrorOfEquation at the cell.
+// free-solid motion (`apply_push_flows`, only when `given.free_solid_motion` is not null), then
+// ComputeVolumeErrorOfEquation at the cell. This is the one copy of that arithmetic: a caller gives the step that
+// takes the cell's pushes from the flow, because the lists that find a cell's pushes (arrays.free_solids.push_order)
+// are filled by the GPU build only.
+// Requires: `apply_push_flows(flow)` returns `flow` (m3/s) less the motion flow of each push of the cell, in ascending
+//   solid, as ApplyFreeSolidFlowsOfEquation does.
 // Fails: as ComputeFlowOfEquation; the failures of ComputeVolumeErrorOfEquation (at the cell)
-FLUIDITY_CPU_AND_GPU inline EquationValue ComputeVolumeErrorOfEquationAt(
+template <typename ApplyPushFlows>
+  requires std::invocable<ApplyPushFlows&, double>
+FLUIDITY_CPU_AND_GPU inline EquationValue ComputeVolumeErrorOfEquationWithPushFlows(
     const EquationArrays& arrays,
     const double* pressure,
     const double* velocity,
     const GivenMotion& given,
     std::uint32_t equation_index,
-    GivenTerms given_terms
+    GivenTerms given_terms,
+    ApplyPushFlows apply_push_flows
 ) noexcept {
   const EquationValue flow = ComputeFlowOfEquation(arrays, velocity, equation_index, given_terms);
   if (flow.error != PressureError::kNone) {
@@ -1062,7 +1071,7 @@ FLUIDITY_CPU_AND_GPU inline EquationValue ComputeVolumeErrorOfEquationAt(
     );
   }
   if (given.free_solid_motion != nullptr) {
-    flow_with_given = ApplyFreeSolidFlowsOfEquation(arrays, given, given_terms, equation_index, flow_with_given);
+    flow_with_given = apply_push_flows(flow_with_given);
   }
   const PieceValue error =
       ComputeVolumeErrorOfEquation(equation, flow_with_given, pressure[equation.cell_index.value], given_terms);
@@ -1070,6 +1079,30 @@ FLUIDITY_CPU_AND_GPU inline EquationValue ComputeVolumeErrorOfEquationAt(
     return {.error = error.error, .magnitude = error.magnitude};
   }
   return {.value = error.value};
+}
+
+// Computes the volume error of the equation `equation_index` (m3/s), with the pushes of the free solids taken from
+// arrays.free_solids (ComputeVolumeErrorOfEquationWithPushFlows with ApplyFreeSolidFlowsOfEquation).
+// Fails: as ComputeVolumeErrorOfEquationWithPushFlows
+FLUIDITY_CPU_AND_GPU inline EquationValue ComputeVolumeErrorOfEquationAt(
+    const EquationArrays& arrays,
+    const double* pressure,
+    const double* velocity,
+    const GivenMotion& given,
+    std::uint32_t equation_index,
+    GivenTerms given_terms
+) noexcept {
+  return ComputeVolumeErrorOfEquationWithPushFlows(
+      arrays,
+      pressure,
+      velocity,
+      given,
+      equation_index,
+      given_terms,
+      [&arrays, &given, given_terms, equation_index](double flow) {
+        return ApplyFreeSolidFlowsOfEquation(arrays, given, given_terms, equation_index, flow);
+      }
+  );
 }
 
 // ComputeVolumeErrorOfEquationAt with nothing given: the faces' velocity is recovered from the pressure and the free

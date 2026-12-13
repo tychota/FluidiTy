@@ -2140,6 +2140,7 @@ ApplyCheckAndRestartInBatches(BatchedSolve& run, SolveResult& result, LoopState&
       state.pressure,
       run.candidate_velocity,
       *state.settings,
+      run.cancel_requested,
       *state.buffers
   );
   if (report.has_value()) {

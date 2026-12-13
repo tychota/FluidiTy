@@ -16,7 +16,8 @@
 //   first equation of each cell block, so the build of the equations and the tests build the same lists.
 //
 // Owns:    kScratchSolveVector, ApplyOperatorToDirection, ApplyFreeSolidOutflowRates, CheckFlowImbalanceOfArrays,
-//          ComputeOffsetsOfSealedBlobs, OnIterationDone, ApplyOnIterationDone, FreeSolidLists, BuildFreeSolidLists,
+//          ComputeOffsetsOfSealedBlobs, OnIterationDone, ApplyOnIterationDone, CheckStage, OnCheckVisit,
+//          ApplyOnCheckVisit, FreeSolidLists, BuildFreeSolidLists,
 //          BuildBlobConnectionListsOfEquations, CheckFreeSolidPushes
 // Uses:    CPU-only guard (base/cpu_only.h), PressureEquations (pressure/pressure_equations.h), PressureBuffers
 //          (pressure/pressure_buffers.h), PressureFailure (pressure/pressure_error.h), FreeSolidPush
@@ -33,6 +34,7 @@
 #include "fluidity/base/cpu_only.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -209,17 +211,46 @@ std::expected<void, PressureFailure> ApplyFreeSolidOutflowRates(
 // batches checks its candidate pressure and velocity with it, so that nothing is written to the caller's arrays before
 // the check has passed. The report, the failures and the scratch are those of CheckFlowImbalance
 // (pressure/flow_imbalance.h).
+// Cancel: `cancel_requested` may be null. In the batched layout the sweep of the check reads it before every load (the
+// solve passes its own flag, design F); set, the check fails kCancelled at that load, with no report, and the solve
+// vectors 2 to 6 hold unspecified values as after any failed check. In one piece it is not read. The public
+// CheckFlowImbalance has no cancel input: it passes null.
 // Requires: `equations` is the last build on `buffers`, on the CPU; `pressure` holds one double for every cell place
 //   and `velocity` one for every face place; neither is a scratch vector 2 to 6 of `buffers`; the sealed gas pressures
 //   are recovered from `pressure`.
-// Fails: as CheckFlowImbalance, with kBadInput for a null array and no check of a grid version.
+// Fails: as CheckFlowImbalance, with kBadInput for a null array and no check of a grid version; kCancelled as above.
 std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfArrays(
     const PressureEquations& equations,
     const double* pressure,
     const double* velocity,
     const SolveSettings& settings,
+    const std::atomic<bool>* cancel_requested,
     PressureBuffers& buffers
 );
+
+// The stages of the check of the flow imbalance, in the order the check in one piece runs them and so the order in
+// which a failure of the check is chosen (the stage first, then the smallest failure key of the stage).
+enum class CheckStage : std::uint8_t {
+  kVolumeErrors,  // The volume error of each cell (keys: a connection's face place, then a cell place).
+  kOutflows,  // The volume the free solids take out of each cell (eliminated form only).
+  kTermsOfCells,  // The rate, the absolute and the squared volume error of each cell.
+  kBalancesOfBlobs,  // The balance of each sealed gas blob (key: the blob index).
+  kRightSideSquares,  // The square of each cell's right side, with a surface tension term (key: a cell place).
+};
+
+// A test seam of the sweep of the check in the batched layout, named after its event. It is for the CPU check only.
+// Each time batch `batch` visits an entry in `stage`, the check calls the callback, when one is set, with `index`: the
+// equation index for every stage but kBalancesOfBlobs, the blob index for kBalancesOfBlobs. A visit is one read and
+// write of the entry's stage, so a stage that visits an entry in two batches calls twice. A test that counts the calls
+// of one sweep shows that every equation is visited once in every stage that runs, and every sealed gas blob once, by
+// the batch whose range holds the equation's cell or the blob's first cell. No cost when none is set: one test of a
+// null pointer for each visit.
+using OnCheckVisit = void (*)(void* context, CheckStage stage, std::uint32_t batch, std::uint32_t index);
+
+// Sets the callback of the next checks in the batched layout, with the `context` it gets, or clears it when `callback`
+// is null. For tests only: call it from the thread that runs the checks, while no check is running, and clear it
+// before the test ends.
+void ApplyOnCheckVisit(OnCheckVisit callback, void* context);
 
 // Computes the shift of each kSealed blob of `equations` (Pa) that ApplyPressureOffset adds to its pressure: the mean
 // carried pressure of the blob less the mean of `pressure` over it, each mean the volume-weighted sum of the per-block

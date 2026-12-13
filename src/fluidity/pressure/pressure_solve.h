@@ -203,7 +203,11 @@ struct SolveResult {
 //   bytes unless the one-piece form changes to the split form too.
 // Cancel: `cancel_requested` may be null. It is read before the first iteration and then after every
 //   settings.iterations_per_progress_read iterations; set, the solve stops with kCancelled. In the batched layout it is
-//   read before every load of a sweep, so before every batch, and the last sweep, which writes the outputs, reads none.
+//   read before every load of the solve's own sweeps, so before every batch of the start, of each iteration, of the
+//   candidate and of the check (the check's sweep takes the solve's flag through an internal form; the public
+//   CheckFlowImbalance has no cancel input). It is not read by the 5 sweeps of the build of the ladder, which load
+//   before the solve's own, and not by the last sweep, which writes the outputs. A cancel leaves the outputs with
+//   their bytes.
 // Outputs: after the check accepted the pressure, the velocity of each blocking-material face is
 //   ComputeMaterialVelocityAfterPressure of it (an unsolved end at 0) and the pressure of each sealed gas blob is
 //   recovered from it (the pressure the check accepted, before the sealed blobs' offset), both from the pressure alone

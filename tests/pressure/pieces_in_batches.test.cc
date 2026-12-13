@@ -22,6 +22,7 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
+#include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/pressure/coupled_solve_pieces.h"
 #include "fluidity/pressure/flow_imbalance.h"
 #include "fluidity/pressure/pressure_buffers.h"
@@ -30,6 +31,7 @@
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
+#include "fluidity/pressure/pressure_solve_internal.h"
 #include "fluidity/pressure/solve_batches.h"
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
@@ -37,9 +39,13 @@
 // The pressure pieces on equations built in the batched layout, against the same calls on equations built in one piece.
 //
 // The scenes are columns of 8 cell blocks in a line, 1 block in each layer of blocks (BuildTallBoxGrid of 4 x 4 x 32
-// cells of 1 m), so CountBlocksInLargestLayer is 1 and the loaded pieces of 3 and 5 times it hold 3 and 5 blocks
-// (8 and 3 batches). Every piece but the check takes no sweep (it computes on the whole CPU arrays
-// and gives the bytes of the same call in one piece); the check is one sweep, each batch loaded once.
+// cells of 1 m), so CountBlocksInLargestLayer is 1 and the loaded pieces of 3 and 5 times it hold 3 and 5 blocks. A
+// loaded piece keeps room for the border blocks of its range, and the cut gives ranges of 1 and 4 blocks: the range of
+// 1 block puts every block of the column in a batch of its own (8 batches, so every neighbouring pair of blocks meets
+// at a batch border), and the ranges of 4 blocks cut the column in 2 batches (blocks 0-3 and 4-7), so a blob or a pair
+// of cells can lie in one batch or in two. A test asserts the batch counts (kBatchCounts) from the cut. Every piece but
+// the check takes no sweep (it computes on the whole CPU arrays and gives the bytes of the same call in one piece); the
+// check is one sweep, each batch loaded once.
 
 namespace fluidity::pressure {
 namespace {
@@ -51,6 +57,7 @@ namespace {
 
 constexpr std::array<std::uint32_t, 2> kLoadedBlockCounts = {3, 5};  // Times CountBlocksInLargestLayer, which is 1.
 constexpr std::uint32_t kColumnBlocks = 8;
+constexpr std::array<std::uint32_t, 2> kBatchCounts = {8, 2};  // Batches of the cuts of kLoadedBlockCounts.
 constexpr std::uint32_t kBatchedRoom = 4 * kColumnBlocks * 64;
 constexpr double kGravity = kEquationGravity;
 constexpr SolveSettings kLooseSettings = {
@@ -133,6 +140,11 @@ struct PieceScene {
   std::unique_ptr<EquationScene> scene;
   std::vector<BlockingMaterialFace> faces;
   std::vector<double> motion_before_pressure;
+  // With a sealed gas blob: every air cell is the blob (input of the build only; the buffers keep their own copy).
+  bool has_gas = false;
+  std::optional<HeldCellValues<std::uint32_t>> gas_blob_of_cell;
+  std::optional<HeldCellValues<double>> gas_pressure_above_background;
+  SealedGasBlob gas_blob;
   PressureEquations equations;
 
   [[nodiscard]] PressureBuffers& buffers() const {
@@ -148,6 +160,11 @@ std::optional<PieceScene> BuildEquationsOf(std::unique_ptr<EquationScene> scene,
   EquationInputs inputs = setup.scene->inputs();
   inputs.blocking_material_faces = std::span<const BlockingMaterialFace>(setup.faces);
   inputs.free_solid_motion_before_pressure = std::span<const double>(setup.motion_before_pressure);
+  if (setup.has_gas) {
+    inputs.sealed_gas_blobs = std::span<const SealedGasBlob>(&setup.gas_blob, 1);
+    inputs.sealed_gas_blob_of_cell = &setup.gas_blob_of_cell->values;
+    inputs.gas_pressure_above_background = &setup.gas_pressure_above_background->values;
+  }
   const std::expected<PressureEquations, PressureFailure> equations =
       BuildPressureEquations(inputs, *setup.scene->held.buffers);
   if (!equations.has_value()) {
@@ -217,11 +234,19 @@ double ComputeDistanceToWallsAndLayer(Vec3 position, const void* context) {
 }
 
 // The tall grid with a blocking material under the water (16 faces) and, with `has_solid`, a free solid whose 3 pushes
-// lie on cells of 3 different layers (z 5, 13 and 21 m, in the blocks 1, 3 and 5).
-std::optional<PieceScene> BuildMaterialSetup(bool has_solid, std::uint32_t loaded_blocks) {
-  static const MaterialGeometry kGeometry = {
+// lie on cells of 3 different layers (z 5, 13 and 21 m, in the blocks 1, 3 and 5). With `has_gas` the water reaches
+// only z 14 m (not 28 m), the air above it (z 14 to 32 m, the blocks 3 to 7) is one sealed gas blob whose first cell
+// lies in block 3, so the blob crosses a border of the batches of both cuts (between the blocks 3 and 4 for the ranges
+// of 4 blocks), its first cell is not in batch 0 under the cut of 1-block ranges, and there is no free solid.
+std::optional<PieceScene> BuildMaterialSetup(bool has_solid, std::uint32_t loaded_blocks, bool has_gas = false) {
+  static const MaterialGeometry kFullGeometry = {
       .box = {.low_corner = {.x = 0.0, .y = 0.0, .z = 0.0}, .high_corner = {.x = 4.0, .y = 4.0, .z = 32.0}},
   };
+  static const MaterialGeometry kLowWaterGeometry = {
+      .box = {.low_corner = {.x = 0.0, .y = 0.0, .z = 0.0}, .high_corner = {.x = 4.0, .y = 4.0, .z = 32.0}},
+      .water_top_height = 14.0,
+  };
+  const MaterialGeometry& kGeometry = has_gas ? kLowWaterGeometry : kFullGeometry;
   auto test_grid = BuildTallBoxGrid(RunOn::kCpu, 1.0, {.x = 4, .y = 4, .z = 32});
   if (!test_grid.has_value()) {
     return std::nullopt;
@@ -234,7 +259,10 @@ std::optional<PieceScene> BuildMaterialSetup(bool has_solid, std::uint32_t loade
           .distance_to_solid = ComputeDistanceToWallsAndLayer,
           .solid_context = &kGeometry,
       },
-      {.max_blocking_material_faces = 64, .max_loaded_blocks = loaded_blocks, .max_direct_solve_values = kBatchedRoom}
+      {.max_blocking_material_faces = 64,
+       .max_sealed_gas_blobs = has_gas ? 1U : 0U,
+       .max_loaded_blocks = loaded_blocks,
+       .max_direct_solve_values = kBatchedRoom}
   );
   if (!built.has_value()) {
     return std::nullopt;
@@ -249,6 +277,29 @@ std::optional<PieceScene> BuildMaterialSetup(bool has_solid, std::uint32_t loade
   }
   PieceScene setup;
   setup.faces = BuildBlockingMaterialFacesForTest(scene.test_grid.grid, scene.geometry, 0.0375, 0.05);
+  if (has_gas) {
+    const grid::StaggeredGrid& staggered_grid = scene.test_grid.grid;
+    setup.has_gas = true;
+    setup.gas_blob_of_cell = BuildHeldCellValues<std::uint32_t>(staggered_grid, kNoBlob);
+    setup.gas_pressure_above_background = BuildHeldCellValues<double>(staggered_grid, 0.0);
+    if (!setup.gas_blob_of_cell.has_value() || !setup.gas_pressure_above_background.has_value()) {
+      return std::nullopt;
+    }
+    const std::uint32_t cell_place_count = staggered_grid.counts().cell_blocks * 64U;
+    std::uint32_t first_air_place = grid::kNoIndex;
+    for (std::uint32_t cell_place = 0; cell_place < cell_place_count; ++cell_place) {
+      if (scene.geometry.cells->data()[cell_place].content == CellContent::kAir) {
+        setup.gas_blob_of_cell->values.data()[cell_place] = 0;
+        first_air_place = std::min(first_air_place, cell_place);
+      }
+    }
+    setup.gas_blob = {
+        .first_cell_index = {.value = first_air_place},
+        .gas_volume = 0.5,
+        .background_pressure = 101325.0,
+        .heat_ratio = 1.4,
+    };
+  }
   if (has_solid) {
     scene.arrays.free_solids.push_back(BuildTurnedBoxInertia());
     const grid::GridTables tables = scene.test_grid.grid.tables(RunOn::kCpu);
@@ -629,9 +680,10 @@ TEST(CheckFlowImbalance, InBatches_SameReportAsOnePiece) {
   }
 }
 
-// A failure in a later batch of an earlier stage comes before a failure in an earlier batch of a later stage, as in
-// one piece: a pressure that is not finite in L (batch of block 0, a failure of the cell) and a velocity that is not
-// finite at the outlet piece of S (block 1, a failure of the connection, which comes first).
+// Two failures of the same stage, in two batches (with the cut of 1-block ranges), come in key order, as in one piece:
+// a pressure that is not finite in L (block 0, a failure of the cell) and a velocity that is not finite at the outlet
+// piece of S (block 1, a failure of the connection, whose key comes first). It does not cover the order of the stages:
+// InBatches_EarlierStageInLaterBatchComesFirst does.
 TEST(CheckFlowImbalance, InBatches_FailureIsTheOneOfOnePiece) {
   std::array<std::vector<std::uint64_t>, 3> failures;
   std::size_t layout = 0;
@@ -757,6 +809,326 @@ TEST(CoupledVelocityPieces, InBatches_SameAsOnePiece) {
       EXPECT_EQ(loads.pieces, 0U);
       EXPECT_EQ(loads.sweeps_of_one_check, 1U);
     }
+  }
+}
+
+// ---- Visits, stages, surface tension and edges of the batched check ----
+
+// What the seam of the check saw in one sweep: for each stage and each index (equation or blob), the number of visits
+// and the batch of the last visit.
+struct VisitLog {
+  std::array<std::vector<std::uint32_t>, 5> visit_counts;
+  std::array<std::vector<std::uint32_t>, 5> batch_of_visit;
+};
+
+void ApplyVisitToLog(void* context, CheckStage stage, std::uint32_t batch, std::uint32_t index) {
+  auto& log = *static_cast<VisitLog*>(context);
+  const auto stage_number = static_cast<std::size_t>(stage);
+  if (index >= log.visit_counts[stage_number].size()) {
+    log.visit_counts[stage_number].resize(std::size_t{index} + 1, 0);
+    log.batch_of_visit[stage_number].resize(std::size_t{index} + 1, 0);
+  }
+  ++log.visit_counts[stage_number][index];
+  log.batch_of_visit[stage_number][index] = batch;
+}
+
+// Checks one sweep's log: every entry of each stage that runs is visited once, by the batch whose range holds the
+// equation's cell, or the blob's first cell. `expected_stages` are the stages that run; the others saw no visit.
+void CheckEveryEntryVisitedOnce(const PieceScene& setup, const VisitLog& log, std::array<bool, 5> expected_stages) {
+  const SolveBatches& batches = *FindSolveBatches(setup.buffers());
+  const PressureArrays& arrays = ToPressureArrays(setup.buffers());
+  for (std::size_t stage = 0; stage < log.visit_counts.size(); ++stage) {
+    SCOPED_TRACE(stage);
+    if (!expected_stages[stage]) {
+      EXPECT_TRUE(log.visit_counts[stage].empty());
+      continue;
+    }
+    const bool is_blob_stage = stage == static_cast<std::size_t>(CheckStage::kBalancesOfBlobs);
+    const std::size_t entry_count =
+        is_blob_stage ? setup.equations.sealed_gas_blob_count : setup.equations.equation_count;
+    ASSERT_EQ(log.visit_counts[stage].size(), entry_count);
+    for (std::size_t entry = 0; entry < entry_count; ++entry) {
+      EXPECT_EQ(log.visit_counts[stage][entry], 1U) << "entry " << entry;
+      const std::uint32_t place = is_blob_stage ? arrays.equation_arrays.sealed_gas_blobs[entry].first_cell_index.value
+                                                : arrays.cell_equations.data()[entry].cell_index.value;
+      const grid::CellBlockRange range = batches.range(log.batch_of_visit[stage][entry]);
+      EXPECT_GE(place / 64U, range.first_block) << "entry " << entry;
+      EXPECT_LT(place / 64U, range.first_block + range.block_count) << "entry " << entry;
+    }
+  }
+}
+
+// Each equation and each sealed gas blob is visited exactly once over the sweep of a check, in every stage that runs,
+// for every form: the material scene with the free solid (eliminated: the outflow stage runs; given motion: it does
+// not) and the scene whose air is one sealed gas blob that crosses a batch border and whose first cell is not in batch
+// 0. A surface tension term is counted in both, so the stage of the squares runs.
+TEST(CheckFlowImbalance, InBatches_EveryEntryIsVisitedOnce) {
+  for (const bool has_gas : {false, true}) {
+    SCOPED_TRACE(has_gas);
+    for (std::size_t cut = 0; cut < kLoadedBlockCounts.size(); ++cut) {
+      SCOPED_TRACE(kLoadedBlockCounts[cut]);
+      std::optional<PieceScene> setup = BuildMaterialSetup(!has_gas, kLoadedBlockCounts[cut], has_gas);
+      ASSERT_TRUE(setup.has_value());
+      EXPECT_EQ(FindSolveBatches(setup->buffers())->batch_count(), kBatchCounts[cut]);
+      ToPressureArrays(setup->buffers()).equation_arrays.surface_tension_term_count = 1;
+      if (has_gas) {
+        ASSERT_EQ(setup->equations.sealed_gas_blob_count, 1U);
+        // The blob's cells lie in more than one batch; under the 1-block ranges its first cell is not in batch 0.
+        const grid::CellBlockRange first_range = FindSolveBatches(setup->buffers())->range(0);
+        const std::uint32_t first_block = setup->gas_blob.first_cell_index.value / 64U;
+        EXPECT_EQ(first_block >= first_range.first_block + first_range.block_count, cut == 0);
+      }
+      std::optional<Inputs> inputs = BuildInputs(*setup);
+      ASSERT_TRUE(inputs.has_value());
+      auto gas_pressure = BuildBufferOf(std::vector<double>(setup->equations.sealed_gas_blob_count, 0.5));
+      ASSERT_TRUE(gas_pressure.has_value());
+      const std::array<bool, 5> eliminated_stages = {true, !has_gas, true, has_gas, true};
+      const std::array<bool, 5> given_stages = {true, false, true, has_gas, true};
+      VisitLog log;
+      ApplyOnCheckVisit(&ApplyVisitToLog, &log);
+      const auto plain = CheckFlowImbalance(
+          setup->equations,
+          inputs->pressure->values,
+          inputs->velocity->values,
+          kLooseSettings,
+          setup->buffers()
+      );
+      ApplyOnCheckVisit(nullptr, nullptr);
+      ASSERT_TRUE(plain.has_value());
+      CheckEveryEntryVisitedOnce(*setup, log, eliminated_stages);
+      if (has_gas) {
+        VisitLog blob_log;
+        ApplyOnCheckVisit(&ApplyVisitToLog, &blob_log);
+        const auto given_blob = CheckFlowImbalance(
+            setup->equations,
+            inputs->pressure->values,
+            *gas_pressure,
+            inputs->velocity->values,
+            kLooseSettings,
+            setup->buffers()
+        );
+        ApplyOnCheckVisit(nullptr, nullptr);
+        ASSERT_TRUE(given_blob.has_value());
+        CheckEveryEntryVisitedOnce(*setup, blob_log, eliminated_stages);
+      } else {
+        auto material_velocity =
+            BuildBufferOf(BuildSeededValues(13, setup->equations.blocking_material_face_count, -0.2, 0.4));
+        auto motion = BuildBufferOf(BuildSeededValues(19, 6 * setup->equations.arrays->free_solid_count, -0.5, 1.0));
+        ASSERT_TRUE(material_velocity.has_value() && motion.has_value());
+        auto no_blob_pressure = BuildBufferOf(std::vector<double>(0));
+        VisitLog given_log;
+        ApplyOnCheckVisit(&ApplyVisitToLog, &given_log);
+        const auto given = CheckFlowImbalance(
+            setup->equations,
+            inputs->pressure->values,
+            *no_blob_pressure,
+            inputs->velocity->values,
+            CoupledVelocities{.blocking_material_velocity = &*material_velocity, .free_solid_motion = &*motion},
+            kLooseSettings,
+            setup->buffers()
+        );
+        ApplyOnCheckVisit(nullptr, nullptr);
+        ASSERT_TRUE(given.has_value());
+        CheckEveryEntryVisitedOnce(*setup, given_log, given_stages);
+      }
+    }
+  }
+}
+
+// The report and the failures of the gas scene are those of one piece, bytes (the blob's balance, its worst rate and
+// its limit run in the batch of the blob's first cell).
+TEST(CheckFlowImbalance, InBatches_SealedGasBlobSameAsOnePiece) {
+  const auto run = [](std::uint32_t loaded_blocks, const SolveSettings& settings) {
+    Words words;
+    std::optional<PieceScene> setup = BuildMaterialSetup(false, loaded_blocks, true);
+    EXPECT_TRUE(setup.has_value());
+    std::optional<Inputs> inputs = setup.has_value() ? BuildInputs(*setup) : std::nullopt;
+    EXPECT_TRUE(inputs.has_value());
+    if (!inputs.has_value()) {
+      return words;
+    }
+    auto gas_pressure = BuildBufferOf(std::vector<double>(1, 0.5));
+    words.AddReport(
+        CheckFlowImbalance(
+            setup->equations,
+            inputs->pressure->values,
+            inputs->velocity->values,
+            settings,
+            setup->buffers()
+        ),
+        true
+    );
+    words.AddReport(
+        CheckFlowImbalance(
+            setup->equations,
+            inputs->pressure->values,
+            *gas_pressure,
+            inputs->velocity->values,
+            settings,
+            setup->buffers()
+        ),
+        true
+    );
+    return words;
+  };
+  const Words expected = run(0, kLooseSettings);
+  for (const std::uint32_t loaded_blocks : kLoadedBlockCounts) {
+    SCOPED_TRACE(loaded_blocks);
+    const Words actual = run(loaded_blocks, kLooseSettings);
+    EXPECT_EQ(actual.words, expected.words);
+    EXPECT_EQ(actual.unexpected_results, 0);
+  }
+}
+
+// The block of the cell of an end of a connection, or the block count when the end is no equation.
+std::uint32_t FindBlockOfEquation(const PressureArrays& arrays, std::uint32_t equation) {
+  return equation == kNoEquation ? 0xFFFFFFFFU : arrays.cell_equations.data()[equation].cell_index.value / 64U;
+}
+
+// The first connection whose existing ends all lie in the blocks [first_block, last_block].
+std::optional<std::uint32_t>
+FindConnectionInBlocks(const PieceScene& setup, std::uint32_t first_block, std::uint32_t last_block) {
+  const PressureArrays& arrays = ToPressureArrays(setup.buffers());
+  for (std::uint32_t index = 0; index < setup.equations.connection_count; ++index) {
+    const CellConnection& connection = arrays.connections.data()[index];
+    const std::uint32_t low = FindBlockOfEquation(arrays, connection.equation_low);
+    const std::uint32_t high = FindBlockOfEquation(arrays, connection.equation_high);
+    const bool is_low_inside = low == 0xFFFFFFFFU || (low >= first_block && low <= last_block);
+    const bool is_high_inside = high == 0xFFFFFFFFU || (high >= first_block && high <= last_block);
+    if (is_low_inside && is_high_inside && (low != 0xFFFFFFFFU || high != 0xFFFFFFFFU)) {
+      return index;
+    }
+  }
+  return std::nullopt;
+}
+
+// A failure of an earlier stage in a later batch comes before a failure of a later stage in an earlier batch, whatever
+// their keys. The squares of the right sides (a surface tension term is counted, a jump of 1e200 Pa on a connection in
+// the blocks 0 to 3 makes the square of its two cells overflow) fail in an early batch, in pass 3 of the check, with
+// the key of a low cell. The terms of the cells (a velocity of 1e200 m/s on a connection in the blocks 4 to 7 makes the
+// square of the volume error overflow) fail in a later batch, also in pass 3, with a higher key. The terms come first
+// in one piece, so the failure is at the high cell; a rule that took the smallest key over all stages would give the
+// low cell. With the cut of 1-block ranges the two lie in different batches, and with the 4-block ranges too (batch 0
+// holds the blocks 0 to 3).
+TEST(CheckFlowImbalance, InBatches_EarlierStageInLaterBatchComesFirst) {
+  std::array<std::vector<std::uint64_t>, 3> failures;
+  std::array<std::vector<std::uint64_t>, 3> squares_failures;
+  std::size_t layout = 0;
+  for (const std::uint32_t loaded_blocks : {0U, kLoadedBlockCounts[0], kLoadedBlockCounts[1]}) {
+    SCOPED_TRACE(loaded_blocks);
+    std::optional<PieceScene> setup = BuildMaterialSetup(false, loaded_blocks);
+    ASSERT_TRUE(setup.has_value());
+    ToPressureArrays(setup->buffers()).equation_arrays.surface_tension_term_count = 1;
+    const std::optional<std::uint32_t> low_connection = FindConnectionInBlocks(*setup, 0, 3);
+    const std::optional<std::uint32_t> high_connection = FindConnectionInBlocks(*setup, 4, 7);
+    ASSERT_TRUE(low_connection.has_value() && high_connection.has_value());
+    PressureArrays& arrays = ToPressureArrays(setup->buffers());
+    arrays.connections.data()[*low_connection].pressure_jump = 1e200;
+    std::optional<Inputs> inputs = BuildInputs(*setup);
+    ASSERT_TRUE(inputs.has_value());
+    // Only the jump: the squares fail, at a cell of the blocks 0 to 3.
+    const auto squares = CheckFlowImbalance(
+        setup->equations,
+        inputs->pressure->values,
+        inputs->velocity->values,
+        kLooseSettings,
+        setup->buffers()
+    );
+    ASSERT_FALSE(squares.has_value());
+    EXPECT_EQ(squares.error().error, PressureError::kNotFinite);
+    EXPECT_LE(squares.error().cell_index.value / 64U, 3U);
+    squares_failures[layout] = ToFieldWords(squares.error());
+    // Also the velocity: the terms fail first, at a cell of the blocks 4 to 7.
+    inputs->velocity->values.data()[arrays.connections.data()[*high_connection].face_piece_index.value] = 1e200;
+    const auto terms = CheckFlowImbalance(
+        setup->equations,
+        inputs->pressure->values,
+        inputs->velocity->values,
+        kLooseSettings,
+        setup->buffers()
+    );
+    ASSERT_FALSE(terms.has_value());
+    EXPECT_EQ(terms.error().error, PressureError::kNotFinite);
+    EXPECT_GE(terms.error().cell_index.value / 64U, 4U);
+    failures[layout++] = ToFieldWords(terms.error());
+  }
+  EXPECT_EQ(failures[1], failures[0]);
+  EXPECT_EQ(failures[2], failures[0]);
+  EXPECT_EQ(squares_failures[1], squares_failures[0]);
+  EXPECT_EQ(squares_failures[2], squares_failures[0]);
+  EXPECT_NE(failures[0], squares_failures[0]);
+}
+
+// The two-cell fixtures carry a surface tension term (the outlet's reference pressure is sigma times a curvature), so
+// the batched stage of the squares of the right sides, the sum of the squares and the norm limit run: the reports, and
+// the failure on the norm limit (the cells are within their rate limit, the norm of the volume errors is above a
+// fraction of the norm of the right sides), are those of one piece, bytes.
+TEST(CheckFlowImbalance, InBatches_SurfaceTensionTermSameAsOnePiece) {
+  const SolveSettings norm_limited = {.max_volume_error_rate = 1e30, .jump_error_fraction = 1e-6};
+  for (const int fixture : {1, 2}) {
+    SCOPED_TRACE(fixture);
+    const double in_large = fixture == 1 ? 1.7 : 1.2;
+    const double in_small = fixture == 1 ? 1.4 : 1.0;
+    std::optional<WrongPressureRun> one_piece = BuildWrongPressureRun(fixture, 0, in_large, in_small);
+    ASSERT_TRUE(one_piece.has_value());
+    ASSERT_GT(one_piece->setup.equations.arrays->surface_tension_term_count, 0U);
+    const auto expected = CheckRun(*one_piece, kLooseSettings);
+    const auto expected_failure = CheckRun(*one_piece, norm_limited);
+    ASSERT_TRUE(expected.has_value());
+    ASSERT_FALSE(expected_failure.has_value());
+    EXPECT_EQ(expected_failure.error().error, PressureError::kNotConverged);
+    EXPECT_LT(expected_failure.error().limit, 1.0);  // The norm limit, not the rate limit 1e30.
+    EXPECT_GT(expected_failure.error().magnitude, expected_failure.error().limit);
+    for (const std::uint32_t loaded_blocks : kLoadedBlockCounts) {
+      SCOPED_TRACE(loaded_blocks);
+      std::optional<WrongPressureRun> batched = BuildWrongPressureRun(fixture, loaded_blocks, in_large, in_small);
+      ASSERT_TRUE(batched.has_value());
+      ASSERT_GT(batched->setup.equations.arrays->surface_tension_term_count, 0U);
+      Words actual;
+      Words wanted;
+      actual.AddReport(CheckRun(*batched, kLooseSettings), true);
+      wanted.AddReport(expected, true);
+      EXPECT_EQ(actual.words, wanted.words);
+      const auto failure = CheckRun(*batched, norm_limited);
+      ASSERT_FALSE(failure.has_value());
+      EXPECT_EQ(ToFieldWords(failure.error()), ToFieldWords(expected_failure.error()));
+    }
+  }
+}
+
+// Batches cut for a grid of version 2 give kWrongGridVersion for the grid of the equations (version 1), with the cell
+// blocks of the equations' grid as magnitude.
+TEST(CheckFlowImbalance, InBatches_BatchesOfAnotherGridVersionAreWrongGridVersion) {
+  std::optional<WrongPressureRun> run = BuildWrongPressureRun(1, kLoadedBlockCounts[0], 1.7, 1.4);
+  ASSERT_TRUE(run.has_value());
+  const grid::GridFrame frame = {.origin = {}, .biggest_cell_width = 0.05, .size_level_count = 1};
+  const std::array<grid::CellId, 1> cells = {grid::ToCellId(grid::SizeLevel{0}, {.x = 0, .y = 0, .z = 0})};
+  auto other_version = grid::BuildTestGrid({.frame = frame, .active_cells = cells, .version = {2}});
+  ASSERT_TRUE(other_version.has_value());
+  ASSERT_TRUE(ApplySolveBatches(other_version->grid, *FindMutableSolveBatches(run->setup.buffers())).has_value());
+  ASSERT_EQ(FindSolveBatches(run->setup.buffers())->bound_grid_version().value, 2U);
+  const auto report = CheckRun(*run, kLooseSettings);
+  ASSERT_FALSE(report.has_value());
+  EXPECT_EQ(report.error().error, PressureError::kWrongGridVersion);
+  EXPECT_EQ(report.error().magnitude, static_cast<double>(kColumnBlocks));
+}
+
+// Two cells with the same worst rate in two batches (L in block 0, S in block 1; with the 1-block ranges a border
+// lies between them): the worst cell is the lower place, L, as in one piece. The exact velocities of fixture 1 give
+// both volume errors 0, so both rates are 0; a rule that let a later batch replace the worst on an equal rate would
+// name S.
+TEST(CheckFlowImbalance, InBatches_WorstCellRateTieAcrossABorder_IsTheLowerPlace) {
+  for (const std::uint32_t loaded_blocks : {0U, kLoadedBlockCounts[0], kLoadedBlockCounts[1]}) {
+    SCOPED_TRACE(loaded_blocks);
+    std::optional<WrongPressureRun> run = BuildWrongPressureRun(1, loaded_blocks, 1.75, 1.375);
+    ASSERT_TRUE(run.has_value());
+    ASSERT_LT(run->places.large_cell.value / 64U, run->places.small_cell.value / 64U);
+    run->velocity->values.data()[run->places.large_small_face.value] = 0.5;
+    run->velocity->values.data()[run->places.outlet_face.value] = -1.5;
+    const auto report = CheckRun(*run, kLooseSettings);
+    ASSERT_TRUE(report.has_value());
+    EXPECT_EQ(report->max_volume_error_rate, 0.0);
+    EXPECT_EQ(report->worst_cell_index.value, run->places.large_cell.value);
   }
 }
 

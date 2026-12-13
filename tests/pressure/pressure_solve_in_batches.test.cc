@@ -663,9 +663,10 @@ void ApplyScaleKeptErrorOnce(void* context, int iteration_count, double* kept_er
 }
 
 // After iteration 1 the kept error is cut to a billionth of itself, so it passes the stop rule while the pressure is
-// still far from the solution: the first check fails and the solve restarts from the true error (b - A p), in 2 sweeps,
-// as the solve in one piece does. The batched solve gives the pressure, the iteration count and the restart count of
-// the solve in one piece, to the bit.
+// still far from the solution: the first check fails and the solve restarts from the true error (b - A p), as the solve
+// in one piece does. The failed check costs 3 sweeps in batches: the candidate, the check, and the true error of the
+// restart. The batched solve gives the pressure, the iteration count and the restart count of the solve in one piece,
+// to the bit.
 TEST(SolvePressureInBatches, KeptErrorFarBelowTheTrueError_IsRebuiltFromThePressure) {
   std::array<std::optional<SolvedScene>, 2> solved;
   std::array<int, 2> restart_counts = {};
@@ -898,6 +899,75 @@ TEST(SolvePressureInBatches, ConvergedSolve_LoadsEveryBatchOnceInEachSweep) {
   const std::uint32_t batch_count = prepared->batches().batch_count();
   EXPECT_EQ(solved.report.batch_loads, solved.report.sweep_count * batch_count);
   EXPECT_GT(solved.report.sweep_count, kSweepsOfTheLadderBuild + 3U);
+}
+
+// The sweeps of a converged solve are counted exactly: the build of the ladder (5), the start (1), 3 for each
+// iteration, the sweep that takes the step of the last iteration (1), the candidate velocity (1), the check (1) and the
+// write of the outputs (1). The check's own sweep is the second from the last.
+TEST(SolvePressureInBatches, ConvergedSolve_SweepsAreCountedExactly) {
+  std::optional<Prepared> prepared = BuildColumn(kLoadedBlockCounts[0], false);
+  ASSERT_TRUE(prepared.has_value());
+  const Solved solved = Solve(*prepared, SolveSettings{}, nullptr);
+  ASSERT_TRUE(solved.result.has_value());
+  const auto iterations = static_cast<std::uint32_t>(solved.result->iteration_count);
+  EXPECT_EQ(solved.result->restart_count, 0);
+  EXPECT_EQ(solved.report.sweep_count, kSweepsOfTheLadderBuild + 1 + (3 * iterations) + 4);
+}
+
+// The first check of a run whose kept error is cut after iteration 1 comes after 11 sweeps: the ladder's 5, the start,
+// the 3 of iteration 1, the sweep that takes its step and the candidate velocity. A flag set at the first load of the
+// 12th sweep cancels the check there, before any batch of it is read, so the failed check's first sweep is where the
+// counts say, and the batch loads of the run are exactly 11 sweeps.
+TEST(SolvePressureInBatches, FirstCheckAfterIterationOne_IsTheTwelfthSweep) {
+  std::optional<Prepared> prepared = BuildColumn(kLoadedBlockCounts[0], false);
+  ASSERT_TRUE(prepared.has_value());
+  const std::uint32_t batch_count = prepared->batches().batch_count();
+  const std::size_t place_count = std::size_t{prepared->scene->test_grid.grid.counts().cell_blocks} * 64U;
+  ScaleKeptErrorOnce scale = {.after_iteration = 1, .factor = 1e-9, .place_count = place_count};
+  std::atomic<bool> cancel_requested{false};
+  const CancelAtLoad cancel = {
+      .cancel_requested = &cancel_requested,
+      .load_number = (11 * batch_count) + 1,
+  };
+  ApplyOnIterationDone(ApplyScaleKeptErrorOnce, &scale);
+  ApplyOnBatchLoad(&ApplyCancelAtLoad, const_cast<CancelAtLoad*>(&cancel));
+  const Solved cancelled = Solve(*prepared, SolveSettings{}, &cancel_requested);
+  ApplyOnBatchLoad(nullptr, nullptr);
+  ApplyOnIterationDone(nullptr, nullptr);
+  ASSERT_FALSE(cancelled.result.has_value());
+  EXPECT_EQ(cancelled.result.error().error, PressureError::kCancelled);
+  EXPECT_EQ(cancelled.report.batch_loads, 11 * batch_count);
+  EXPECT_EQ(cancelled.report.sweep_count, 11U);
+}
+
+// The flag is read before every load of the check's sweep: set at its first load, the solve is cancelled there, with
+// the loads of every sweep before it counted and none of the check, and the outputs keep their bytes. The check's sweep
+// is the second from the last of a converged solve. Cleared, the same buffers solve.
+TEST(SolvePressureInBatches, CancelAtTheFirstLoadOfTheChecksSweep_ReturnsCancelledOutputsUntouched) {
+  std::optional<Prepared> counted = BuildColumn(kLoadedBlockCounts[0], false);
+  ASSERT_TRUE(counted.has_value());
+  const Solved whole = Solve(*counted, SolveSettings{}, nullptr);
+  ASSERT_TRUE(whole.result.has_value());
+  std::optional<Prepared> prepared = BuildColumn(kLoadedBlockCounts[0], false);
+  ASSERT_TRUE(prepared.has_value());
+  const std::uint32_t batch_count = prepared->batches().batch_count();
+  const std::uint32_t sweeps_before_check = whole.report.sweep_count - 2;
+  std::atomic<bool> cancel_requested{false};
+  const CancelAtLoad cancel = {
+      .cancel_requested = &cancel_requested,
+      .load_number = (sweeps_before_check * batch_count) + 1,
+  };
+  ApplyOnBatchLoad(&ApplyCancelAtLoad, const_cast<CancelAtLoad*>(&cancel));
+  const Solved cancelled = Solve(*prepared, SolveSettings{}, &cancel_requested);
+  ApplyOnBatchLoad(nullptr, nullptr);
+  ASSERT_FALSE(cancelled.result.has_value());
+  EXPECT_EQ(cancelled.result.error().error, PressureError::kCancelled);
+  EXPECT_EQ(cancelled.report.batch_loads, sweeps_before_check * batch_count);
+  EXPECT_EQ(prepared->outputs->arrays.step_try, 0U);
+  EXPECT_TRUE(ComputeAreOutputsUntouched(*prepared->outputs, prepared->scene->test_grid.grid));
+  cancel_requested.store(false);
+  const Solved solved = Solve(*prepared, SolveSettings{}, &cancel_requested);
+  EXPECT_TRUE(solved.result.has_value());
 }
 
 // ---- Many small blobs: the rooms of the two layouts differ ----
