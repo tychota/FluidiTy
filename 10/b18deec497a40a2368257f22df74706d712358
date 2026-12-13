@@ -1,0 +1,33 @@
+src/fluidity/pressure/flow_imbalance.h
+  s_692660330c23af::t_1f5c957fae86bd 35-60,63-65
+src/fluidity/pressure/pressure_solve.h
+  s_692660330c23af::t_42d2640167b355 206-210
+src/fluidity/pressure/pressure_solve_cpu.cc
+  s_692660330c23af::t_256384067dfb9d 2143
+src/fluidity/pressure/pressure_solve_internal.h
+  s_692660330c23af::t_96090215bfd78d 19-20,37,214-217,221,227,231-254
+src/fluidity/pressure/solve_pieces_cpu.cc
+  s_692660330c23af::t_17244d56db3905 3,2366-2379,2386-2387,2389,2403-2405,2417-2427,2446-2451,2458-2468,2470-2479,2481-2482,2484,2488-2497,2500,2506,2524,2538,2572,2582-2590,2599,2658,2674-2675,2785-2786,2796,2834,2848-2850,2968,2976-2981,2997,3021-3030
+src/fluidity/pressure/solve_pieces_steps.h
+  s_692660330c23af::t_287ac21bf98816 38-39,64,1039-1044,1046-1048,1054-1055,1074,1084-1107
+tests/pressure/pieces_in_batches.test.cc
+  s_692660330c23af::t_8eb6139c6592ae 25,34,42-48,60,143-147,163-167,237-245,247,249,262-265,280-302,683-686,815-1134
+tests/pressure/pressure_solve_in_batches.test.cc
+  s_692660330c23af::t_acf2d73468c83a 666-669,904-972
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "10b18deec497a40a2368257f22df74706d712358",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
