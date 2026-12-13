@@ -25,7 +25,8 @@
 //          kEquationStepDuration, kEquationStepTry, kEquationDensity, kEquationGravity, EquationSceneArrays,
 //          BuildEquationSceneArrays, BuildTurnedBoxInertia, EquationScene, BuildHydrostaticColumn, BuildOneCellScene,
 //          BuildMixedSizeScene, EquationSceneFunctions, BuildEquationSceneFromFunctions,
-//          BuildBlockingMaterialFacesForTest, TwoCellFixture, BuildTwoCellFixture
+//          BuildBlockingMaterialFacesForTest, TwoCellFixture, BuildTwoCellFixture, BuildTwoCellFixtureInTallGrid,
+//          SolvedScene, SceneSolver, BatchedTolerance, CompareBatchedWithOnePiece
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, RunOn, RunMemory, TestGrid, GridFailure, CellCoord,
 //          StaggeredGrid, DomainBox, MaterialParticlesSettings, TestParticles, ParticlesTry, ParticlesFailure,
 //          BufferSizes, PressureBuffers, PressureFailure, CellGeometry, FacePieceGeometry, CellEquation,
@@ -50,6 +51,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -508,6 +510,21 @@ struct EquationScene {
   }
 };
 
+// The room that the buffers of a scene keep for blocking-material faces and sealed gas blobs: BufferSizes of the same
+// names. 0 (the default) gives no room.
+struct CouplingRoom {
+  std::uint32_t max_blocking_material_faces = 0;
+  std::uint32_t max_sealed_gas_blobs = 0;
+  // Cell blocks of the loaded piece of the batched layout; 0 gives buffers in one piece. Above 0 the scene's buffers
+  // are in the batched layout, built for the grid's blocks and cut for the grid (ApplySolveBatches) after the geometry
+  // is found, so a test can run the calls batch by batch on the same inputs.
+  std::uint32_t max_loaded_blocks = 0;
+  // Doubles of direct-solve factor room, BufferSizes::max_direct_solve_values: 0 gives the room of the layout, 32
+  // doubles for each cell place in one piece and 4 in the batched layout. A test that compares the two layouts byte for
+  // byte gives both the same number.
+  std::uint32_t max_direct_solve_values = 0;
+};
+
 // Builds the hydrostatic column: a box open at the top, 4 x 4 cells wide and `layer_count` cells deep, cells of 0.05 m,
 // the low corner at {0, 0, 0}, liquid up to the top of the grid. The four side walls and the floor are solid (the
 // faces on the grid's sides are closed), the top faces are open to the grid's edge, which is air at atmosphere.
@@ -518,12 +535,14 @@ struct EquationScene {
 // Example: layer_count 4: a box of 0.2 m x 0.2 m x 0.2 m, 64 liquid cells in 1 cell block, velocity -0.00981 m/s on the
 //   Z faces. At rest the pressure at a cell centre is rho g (H - z), 1000 x 9.81 x (0.2 - 0.025) Pa in the lowest
 //   layer.
+// With `room.max_loaded_blocks` above 0 the buffers are in the batched layout and cut for the grid, as for
+// BuildEquationSceneFromFunctions; a column of 32 layers is 8 cell blocks in a line, one block in each layer of blocks.
 // Requires: layer_count is 1 or more.
 // Fails: kBadInput        layer_count below 1
 //        kRunOnCallFailed `run_on` is RunOn::kGpu: the GPU twin of a scene is not built
 //        (others)         the failure of a builder (mapped from the grid's or the buffers'), or of FindLiquidSurface
 std::expected<std::unique_ptr<EquationScene>, PressureFailure>
-BuildHydrostaticColumn(RunOn run_on, std::int32_t layer_count);
+BuildHydrostaticColumn(RunOn run_on, std::int32_t layer_count, CouplingRoom room = {});
 
 // Builds the one-cell scene: a grid of 1 x 1 x 1 cells of 1 m (cell {0, 0, 0}, low corner at {0, 0, 0}), full of
 // liquid, with no solid. All six face pieces of the cell are open over their whole area (1 m2) to the air beyond the
@@ -551,17 +570,6 @@ std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildOneCellScene
 // Units: m for lengths and `height_offset`.
 // Requires: each big_cell_count entry is 1 or more; height_offset is finite.
 // Fails: as BuildHydrostaticColumn, with kBadInput for a count below 1 or a height_offset that is not finite.
-// The room that the buffers of a scene keep for blocking-material faces and sealed gas blobs: BufferSizes of the same
-// names. 0 (the default) gives no room.
-struct CouplingRoom {
-  std::uint32_t max_blocking_material_faces = 0;
-  std::uint32_t max_sealed_gas_blobs = 0;
-  // Cell blocks of the loaded piece of the batched layout; 0 gives buffers in one piece. Above 0 the scene's buffers
-  // are in the batched layout, built for the grid's blocks and cut for the grid (ApplySolveBatches) after the geometry
-  // is found, so a test can run the calls batch by batch on the same inputs.
-  std::uint32_t max_loaded_blocks = 0;
-};
-
 std::expected<std::unique_ptr<EquationScene>, PressureFailure>
 BuildMixedSizeScene(RunOn run_on, grid::CellCoord big_cell_count, double height_offset, CouplingRoom room = {});
 
@@ -643,5 +651,58 @@ struct TwoCellFixture {
 // Requires: `fixture` is 1 or 2.
 // Fails: kBadInput for another fixture number; otherwise as BuildHydrostaticColumn.
 std::expected<TwoCellFixture, PressureFailure> BuildTwoCellFixture(int fixture);
+
+// Builds the two-cell fixture 1 or 2 on two neighbouring cells of BuildTallBoxGrid(RunOn::kCpu, 1, {4, 4, 32}), the
+// other cells kSolid: the hand-written geometry, the rates and the reference pressure of BuildTwoCellFixture, with the
+// L-S piece on Z. L is the cell {0, 0, 3} and S the cell {0, 0, 4}: they lie in two cell blocks (4 cells to a block, so
+// block layers of z 0 to 3 and 4 to 7), and both touch the grid's edge at x 0 and y 0, where the closed piece of L
+// (fixture 1) and the outlet piece of S are. The grid is 8 cell blocks in a line, 1 block in each layer. Every cell has
+// the width 1 m, so L and S have the volumes of the fixture by hand, not by their width: the volumes, areas and
+// distances are the values the fixture writes into the geometry. The pressures are those of BuildTwoCellFixture: 1.75
+// and 1.375 Pa in L and S (fixture 1), 1.28125 and 1.09375 Pa (fixture 2).
+// `room` is the room of the buffers; with `room.max_loaded_blocks` above 0 they are in the batched layout and cut for
+// the grid.
+// Requires: `fixture` is 1 or 2.
+// Fails: kBadInput for another fixture number; otherwise as BuildHydrostaticColumn.
+std::expected<TwoCellFixture, PressureFailure> BuildTwoCellFixtureInTallGrid(int fixture, CouplingRoom room = {});
+
+// What one solve of a scene gave, copied out of its buffers and arrays so that the runs of a scene in different layouts
+// compare after the scene is gone.
+struct SolvedScene {
+  // The discrete results a batched run gives equal to the run in one piece: the counts of the equations, connections
+  // and blobs, the blob of each equation, the class of each blob, the pocket lists, in the words the scene chooses.
+  std::vector<std::uint64_t> discrete_words;
+  std::vector<double> pressure;  // Pa, by cell place.
+  std::vector<double> velocity_after_pressure;  // m/s along +axis, by face place.
+  std::vector<double> material_velocity_after_pressure;  // m/s along +axis, one for each blocking-material face.
+  std::vector<double> sealed_gas_pressure;  // Pa above the atmosphere, one for each sealed gas blob.
+  int iteration_count = 0;
+};
+
+// One run of a scene: builds it with buffers in one piece (`max_loaded_blocks` 0) or in the batched layout with a
+// loaded piece of that many blocks, solves it and returns what the solve gave. Empty when a build or the solve failed.
+using SceneSolver = std::function<std::optional<SolvedScene>(std::uint32_t max_loaded_blocks)>;
+
+// The numbers of the batched tolerance of design 6 for one scene.
+struct BatchedTolerance {
+  double max_volume_error_rate = 2e-5;  // 1/s: SolveSettings::max_volume_error_rate of the solve.
+  double cell_width = 0;  // m: w, the width of the cells of the scene (the largest when there are several).
+  double face_density = 0;  // kg/m3: the density at the faces of the scene.
+  double pressure_distance = 0;  // m: the pressure distance of the faces of the scene.
+  double step_duration = 0;  // s: dt.
+};
+
+// Solves a scene in one piece and in batches with `max_loaded_blocks` 3, 5 and 7 times `blocks_in_largest_layer`
+// (CountBlocksInLargestLayer of its grid), and checks the batched tolerance of design 6 with gtest: the discrete words
+// equal; every velocity within `2 max_volume_error_rate w + 1e-9 max |u|` of the one-piece solve, with max |u| the
+// largest velocity of that solve; every pressure within that bound times `face_density pressure_distance /
+// step_duration`; and the three batched runs identical in every double to the bit and in the iteration count. The
+// analytic expectation of a scene, where it has one, is checked by the caller on the one-piece run. A run that fails
+// to build or to solve is a failure of the test.
+void CompareBatchedWithOnePiece(
+    const SceneSolver& solve_scene,
+    std::uint32_t blocks_in_largest_layer,
+    const BatchedTolerance& tolerance
+);
 
 }  // namespace fluidity::pressure

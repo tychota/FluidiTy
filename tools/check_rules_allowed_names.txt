@@ -22,3 +22,4 @@ LoadSolveBatch  # decided name (design 05, section 3): loads one solve batch int
 ResetSolveCopyReport  # decided name (design 05, section 3): sets the copy counts back to 0 for the next try
 JoinLabelsAcrossBatches  # decided name (design 05, section 3): joins the labels the solve batches gave, smallest label wins; glossary entry label
 ResetFinalLabels  # name given by the task brief: sets every label to its own group before the first join, like ResetSolveCopyReport
+CompareBatchedWithOnePiece  # name given by the plan (Task 77): solves a scene in one piece and in batches and checks the batched tolerance of design 6

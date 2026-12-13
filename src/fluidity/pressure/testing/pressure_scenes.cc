@@ -1,5 +1,7 @@
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
+#include <gtest/gtest.h>
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -1174,6 +1176,7 @@ BufferSizes BuildSizesOfBlocks(std::uint32_t block_count, CouplingRoom room) {
       .max_air_pockets = 8,
       .max_free_solids = 3,
       .max_free_solid_pushes = 64,
+      .max_direct_solve_values = room.max_direct_solve_values,
       .size_level_count = 1,
       .max_blocking_material_faces = room.max_blocking_material_faces,
       .max_sealed_gas_blobs = room.max_sealed_gas_blobs,
@@ -1270,7 +1273,7 @@ std::expected<std::unique_ptr<EquationScene>, PressureFailure> BuildEquationScen
 }  // namespace
 
 std::expected<std::unique_ptr<EquationScene>, PressureFailure>
-BuildHydrostaticColumn(RunOn run_on, std::int32_t layer_count) {
+BuildHydrostaticColumn(RunOn run_on, std::int32_t layer_count, CouplingRoom room) {
   if (layer_count < 1) {
     return BuildFailureOf(PressureError::kBadInput);
   }
@@ -1298,7 +1301,8 @@ BuildHydrostaticColumn(RunOn run_on, std::int32_t layer_count) {
       ComputeDistanceBelowHeight,
       &height_of_box,
       DistanceToOpenTopBox,
-      &box
+      &box,
+      room
   );
   if (!scene.has_value()) {
     return scene;
@@ -1451,41 +1455,24 @@ constexpr double kTwoCellOutletCurvature = 2.0;  // 1/m: sigma x curvature = 1 P
 
 }  // namespace
 
-std::expected<TwoCellFixture, PressureFailure> BuildTwoCellFixture(int fixture) {
-  if (fixture != 1 && fixture != 2) {
-    return BuildFailureOf(PressureError::kBadInput);
-  }
-  const contact::DomainBox split_box = {
-      .low_corner = {.x = 1.0, .y = 0.0, .z = 0.0},
-      .high_corner = {.x = 2.0, .y = 1.0, .z = 1.0},
-  };
-  auto built_grid =
-      BuildTwoLevelGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, 0.5, {.x = 2, .y = 1, .z = 1}, split_box);
-  if (!built_grid.has_value()) {
-    return std::unexpected(ToPressureFailure(built_grid.error()));
-  }
-  const double surface_height = 2.0;
-  auto scene = BuildEquationScene(
-      std::move(*built_grid),
-      ComputeDistanceBelowHeight,
-      &surface_height,
-      ComputeDistanceToNoSolid,
-      nullptr
-  );
-  if (!scene.has_value()) {
-    return std::unexpected(scene.error());
-  }
-  EquationScene& built = **scene;
+namespace {
+
+// For this file only: writes the hand-written geometry of a two-cell fixture into the arrays of `built`: every active
+// cell is `other_content` with no open face piece, L and S hold liquid, and the three face pieces and the rates are the
+// values of the fixture. `result` holds the places of L and S; the places of the pieces are written to it. The L-S
+// piece is the one of L on `large_small_axis` whose high cell is S.
+std::expected<void, PressureFailure> ApplyTwoCellGeometry(
+    EquationScene& built,
+    TwoCellFixture& result,
+    int fixture,
+    Axis large_small_axis,
+    CellContent other_content
+) {
   const grid::GridTables tables = built.test_grid.grid.tables(RunOn::kCpu);
-  TwoCellFixture result;
-  result.large_cell = grid::FindCellPlace(tables, grid::ToCellId(grid::SizeLevel{0}, {.x = 0, .y = 0, .z = 0}));
-  result.small_cell = grid::FindCellPlace(tables, grid::ToCellId(grid::SizeLevel{1}, {.x = 2, .y = 0, .z = 0}));
-  if (result.large_cell.value == grid::kNoIndex || result.small_cell.value == grid::kNoIndex) {
-    return BuildFailureOf(PressureError::kInternalFault);
-  }
   PressureArrays& arrays = ToPressureArrays(*built.held.buffers);
-  // Every active cell is air with no open face piece; L and S are written below.
+  // Every active cell has no open face piece; L and S are written below.
   const std::size_t cell_place_count = std::size_t{tables.block_count} * grid::kCellPlacesPerBlock;
+  const bool is_other_air = other_content == CellContent::kAir;
   for (std::size_t place = 0; place < cell_place_count; ++place) {
     if (tables.cell_states[place] != grid::CellState::kActive) {
       continue;
@@ -1496,10 +1483,10 @@ std::expected<TwoCellFixture, PressureFailure> BuildTwoCellFixture(int fixture) 
     arrays.cell_geometry.data()[place] = CellGeometry{
         .distance_to_surface = 1.0,
         .filled_volume = 0.0,
-        .air_volume = volume,
-        .open_volume = volume,
+        .air_volume = is_other_air ? volume : 0.0,
+        .open_volume = is_other_air ? volume : 0.0,
         .surface_curvature = 0.0,
-        .content = CellContent::kAir,
+        .content = other_content,
     };
   }
   arrays.cell_geometry.data()[result.large_cell.value] = CellGeometry{
@@ -1523,7 +1510,7 @@ std::expected<TwoCellFixture, PressureFailure> BuildTwoCellFixture(int fixture) 
     arrays.face_piece_geometry.data()[place] = FacePieceGeometry{};
   }
   const bool is_first = fixture == 1;
-  result.large_small_face = FindPieceOfCellByHighCell(tables, result.large_cell, Axis::kX, result.small_cell);
+  result.large_small_face = FindPieceOfCellByHighCell(tables, result.large_cell, large_small_axis, result.small_cell);
   result.outlet_face = FindPieceOfCellByHighCell(tables, result.small_cell, Axis::kY, result.small_cell);
   if (result.large_small_face.value == grid::kNoIndex || result.outlet_face.value == grid::kNoIndex) {
     return BuildFailureOf(PressureError::kInternalFault);
@@ -1564,9 +1551,90 @@ std::expected<TwoCellFixture, PressureFailure> BuildTwoCellFixture(int fixture) 
   built.geometry.step_duration = 1.0;
   built.arrays.surface_tension_with_air = kTwoCellSurfaceTension;
   built.arrays.lightest_density = 1.0;
-  const std::size_t density_place_count = cell_place_count;
-  for (std::size_t place = 0; place < density_place_count; ++place) {
+  for (std::size_t place = 0; place < cell_place_count; ++place) {
     built.arrays.mixture_density.data()[place] = 1.0;
+  }
+  return {};
+}
+
+}  // namespace
+
+std::expected<TwoCellFixture, PressureFailure> BuildTwoCellFixture(int fixture) {
+  if (fixture != 1 && fixture != 2) {
+    return BuildFailureOf(PressureError::kBadInput);
+  }
+  const contact::DomainBox split_box = {
+      .low_corner = {.x = 1.0, .y = 0.0, .z = 0.0},
+      .high_corner = {.x = 2.0, .y = 1.0, .z = 1.0},
+  };
+  auto built_grid =
+      BuildTwoLevelGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, 0.5, {.x = 2, .y = 1, .z = 1}, split_box);
+  if (!built_grid.has_value()) {
+    return std::unexpected(ToPressureFailure(built_grid.error()));
+  }
+  const double surface_height = 2.0;
+  auto scene = BuildEquationScene(
+      std::move(*built_grid),
+      ComputeDistanceBelowHeight,
+      &surface_height,
+      ComputeDistanceToNoSolid,
+      nullptr
+  );
+  if (!scene.has_value()) {
+    return std::unexpected(scene.error());
+  }
+  EquationScene& built = **scene;
+  const grid::GridTables tables = built.test_grid.grid.tables(RunOn::kCpu);
+  TwoCellFixture result;
+  result.large_cell = grid::FindCellPlace(tables, grid::ToCellId(grid::SizeLevel{0}, {.x = 0, .y = 0, .z = 0}));
+  result.small_cell = grid::FindCellPlace(tables, grid::ToCellId(grid::SizeLevel{1}, {.x = 2, .y = 0, .z = 0}));
+  if (result.large_cell.value == grid::kNoIndex || result.small_cell.value == grid::kNoIndex) {
+    return BuildFailureOf(PressureError::kInternalFault);
+  }
+  if (const std::expected<void, PressureFailure> applied =
+          ApplyTwoCellGeometry(built, result, fixture, Axis::kX, CellContent::kAir);
+      !applied.has_value()) {
+    return std::unexpected(applied.error());
+  }
+  result.scene = std::move(*scene);
+  return result;
+}
+
+std::expected<TwoCellFixture, PressureFailure> BuildTwoCellFixtureInTallGrid(int fixture, CouplingRoom room) {
+  if (fixture != 1 && fixture != 2) {
+    return BuildFailureOf(PressureError::kBadInput);
+  }
+  auto built_grid = BuildTallBoxGrid(RunOn::kCpu, 1.0, {.x = 4, .y = 4, .z = 32});
+  if (!built_grid.has_value()) {
+    return std::unexpected(ToPressureFailure(built_grid.error()));
+  }
+  const double surface_height = 2.0;
+  auto scene = BuildEquationScene(
+      std::move(*built_grid),
+      ComputeDistanceBelowHeight,
+      &surface_height,
+      ComputeDistanceToNoSolid,
+      nullptr,
+      room
+  );
+  if (!scene.has_value()) {
+    return std::unexpected(scene.error());
+  }
+  EquationScene& built = **scene;
+  const grid::GridTables tables = built.test_grid.grid.tables(RunOn::kCpu);
+  // L is the cell at z 3 and S the cell on top of it, at z 4: they lie in two cell blocks, so a cut into batches of one
+  // block puts them in two batches. Both touch the grid's edge at x 0 and y 0, where the closed piece of L and the
+  // outlet piece of S are.
+  TwoCellFixture result;
+  result.large_cell = grid::FindCellPlace(tables, grid::ToCellId(grid::SizeLevel{0}, {.x = 0, .y = 0, .z = 3}));
+  result.small_cell = grid::FindCellPlace(tables, grid::ToCellId(grid::SizeLevel{0}, {.x = 0, .y = 0, .z = 4}));
+  if (result.large_cell.value == grid::kNoIndex || result.small_cell.value == grid::kNoIndex) {
+    return BuildFailureOf(PressureError::kInternalFault);
+  }
+  if (const std::expected<void, PressureFailure> applied =
+          ApplyTwoCellGeometry(built, result, fixture, Axis::kZ, CellContent::kSolid);
+      !applied.has_value()) {
+    return std::unexpected(applied.error());
   }
   result.scene = std::move(*scene);
   return result;
@@ -1608,6 +1676,112 @@ std::vector<BlockingMaterialFace> BuildBlockingMaterialFacesForTest(
     });
   }
   return faces;
+}
+
+namespace {
+
+// For this file only: the largest absolute value of `values`, or 0 for none.
+double FindLargestMagnitude(const std::vector<double>& values) {
+  double largest = 0.0;
+  for (const double value : values) {
+    largest = std::max(largest, std::abs(value));
+  }
+  return largest;
+}
+
+// For this file only: checks that each value of `actual` is within `bound` of the value of `expected` at its place,
+// with the same size, and names the largest difference when one is not.
+void CheckWithinBound(
+    const std::vector<double>& actual,
+    const std::vector<double>& expected,
+    double bound,
+    const char* name
+) {
+  ASSERT_EQ(actual.size(), expected.size()) << name;
+  double largest_difference = 0.0;
+  std::size_t place_of_largest = 0;
+  for (std::size_t place = 0; place < actual.size(); ++place) {
+    const double difference = std::abs(actual[place] - expected[place]);
+    if (!(difference <= largest_difference)) {
+      largest_difference = difference;
+      place_of_largest = place;
+    }
+  }
+  EXPECT_LE(largest_difference, bound) << name << " place " << place_of_largest << ": " << actual[place_of_largest]
+                                       << " against " << expected[place_of_largest];
+}
+
+// For this file only: whether two lists of doubles hold the same bits.
+bool ComputeAreSameBits(const std::vector<double>& left, const std::vector<double>& right) {
+  if (left.size() != right.size()) {
+    return false;
+  }
+  for (std::size_t place = 0; place < left.size(); ++place) {
+    if (std::bit_cast<std::uint64_t>(left[place]) != std::bit_cast<std::uint64_t>(right[place])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// For this file only: checks that the run of a scene in batches gave the same results, to the bit, as another batched
+// run of it.
+void CheckSameBatchedRun(const SolvedScene& actual, const SolvedScene& expected) {
+  EXPECT_EQ(actual.discrete_words, expected.discrete_words);
+  EXPECT_TRUE(ComputeAreSameBits(actual.pressure, expected.pressure));
+  EXPECT_TRUE(ComputeAreSameBits(actual.velocity_after_pressure, expected.velocity_after_pressure));
+  EXPECT_TRUE(ComputeAreSameBits(actual.material_velocity_after_pressure, expected.material_velocity_after_pressure));
+  EXPECT_TRUE(ComputeAreSameBits(actual.sealed_gas_pressure, expected.sealed_gas_pressure));
+  EXPECT_EQ(actual.iteration_count, expected.iteration_count);
+}
+
+// For this file only: how many times the largest layer the loaded pieces of the batched runs hold.
+constexpr std::array<std::uint32_t, 3> kLoadedBlocksInLayers = {3, 5, 7};
+
+}  // namespace
+
+void CompareBatchedWithOnePiece(
+    const SceneSolver& solve_scene,
+    std::uint32_t blocks_in_largest_layer,
+    const BatchedTolerance& tolerance
+) {
+  const std::optional<SolvedScene> one_piece = solve_scene(0);
+  ASSERT_TRUE(one_piece.has_value()) << "the run in one piece failed";
+  const double largest_velocity = std::max(
+      FindLargestMagnitude(one_piece->velocity_after_pressure),
+      FindLargestMagnitude(one_piece->material_velocity_after_pressure)
+  );
+  const double velocity_bound =
+      (2.0 * tolerance.max_volume_error_rate * tolerance.cell_width) + (1e-9 * largest_velocity);
+  const double pressure_bound =
+      velocity_bound * tolerance.face_density * tolerance.pressure_distance / tolerance.step_duration;
+  std::vector<SolvedScene> batched_runs;
+  for (const std::uint32_t layers : kLoadedBlocksInLayers) {
+    const std::uint32_t loaded_blocks = layers * blocks_in_largest_layer;
+    SCOPED_TRACE(loaded_blocks);
+    const std::optional<SolvedScene> batched = solve_scene(loaded_blocks);
+    ASSERT_TRUE(batched.has_value()) << "the run in batches failed with a loaded piece of " << loaded_blocks;
+    EXPECT_EQ(batched->discrete_words, one_piece->discrete_words);
+    CheckWithinBound(batched->velocity_after_pressure, one_piece->velocity_after_pressure, velocity_bound, "velocity");
+    CheckWithinBound(
+        batched->material_velocity_after_pressure,
+        one_piece->material_velocity_after_pressure,
+        velocity_bound,
+        "material velocity"
+    );
+    CheckWithinBound(batched->pressure, one_piece->pressure, pressure_bound, "pressure");
+    CheckWithinBound(
+        batched->sealed_gas_pressure,
+        one_piece->sealed_gas_pressure,
+        pressure_bound,
+        "sealed gas pressure"
+    );
+    batched_runs.push_back(*batched);
+  }
+  for (std::size_t run = 1; run < batched_runs.size(); ++run) {
+    SCOPED_TRACE(run);
+    CheckSameBatchedRun(batched_runs[run], batched_runs[0]);
+  }
 }
 
 }  // namespace fluidity::pressure

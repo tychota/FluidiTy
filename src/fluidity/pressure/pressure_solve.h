@@ -24,7 +24,8 @@
 //          (grid/grid_values.h), PressureEquations (pressure/pressure_equations.h), PressureBlob
 //          (pressure/pressure_equation_types.h), PressureBuffers (pressure/pressure_buffers.h), PressureFailure
 //          (pressure/pressure_error.h)
-// Implementation uses: BuildPressureLadder, ApplyPressureLadderToArrays (pressure/pressure_ladder.h),
+// Implementation uses: BuildPressureLadder, ApplyPressureLadderToArrays (pressure/pressure_ladder.h), the steps of the
+//          ladder's pass in sweeps (pressure/pressure_ladder_sweeps.h), LoadSolveBatch (pressure/solve_batches.h),
 //          CheckFlowImbalance (pressure/flow_imbalance.h), ApplyPressureOffset (pressure/coupled_solve_pieces.h), the
 //          steps of pressure/pressure_solve_steps.h, ComputeBlockPartials and ComputeTotalOfBlocks
 //          (pressure/block_sums.h)
@@ -170,8 +171,34 @@ struct SolveResult {
 //   and the solve passes of their failures are numbered as the CPU finds them. The forms of the coupled pieces
 //   (pressure/coupled_solve_pieces.h) with a blob buffer or given velocities are not on the GPU: they fail
 //   kRunOnCallFailed on equations that hold faces or blobs, as the solve's own check never calls them.
+// Batched layout (BufferSizes::max_loaded_blocks above 0, FindSolveBatches not null; design 5 F): the solve runs in
+//   sweeps over the solve batches (pressure/solve_batches.h) and gives the bytes of the solve in one piece, whatever
+//   the cut, when the direct-solve room (BufferSizes::max_direct_solve_values) is the same (the default room of the
+//   batched layout is smaller, so the two then agree within the tolerance of the solver). A sweep loads every batch
+//   once, in order (LoadSolveBatch), and runs every batch, so the failure of a sweep is the one the solve in one piece
+//   finds first (the smallest failure key: the pass, then the place). The sweeps, which ReadSolveCopyReport counts: the
+//   build of the ladder 5, the start 1; each iteration 3, or 4 with a kSealed blob in the equations, the first
+//   iteration 3 (it has no step of an iteration before to take): sweep A takes the step of the iteration before (p +=
+//   step d, error
+//   -= step q), B is the weighted Jacobi pass down of the ladder at rung 0, C the pass up, D the local product q_local
+//   = A_local d of the direction; A and B are one sweep when no blob is kSealed. The rungs from 1 up, the sums, the
+//   free solids, the sealed gas blobs, the step sizes and the stop test run on the processor between the sweeps. After
+//   an iteration the step is taken by the sweep before the next test of the running error, so one last sweep takes the
+//   step of the last iteration; the candidate velocity after pressure of a check is formed in 1 sweep; the outputs are
+//   written in 1 sweep after the check passed; a check that fails costs 2 (its candidate and the true error of the
+//   restart). The check (CheckFlowImbalance) runs on the whole CPU arrays and takes no sweep of this solve. The pass of
+//   the ladder reuses the CPU arrays of the build as whole-grid scratch, as the rulings on the CPU form allow; the
+//   arrays a GPU form must stream and the ones that stay whole are listed with the code
+//   (pressure/pressure_solve_cpu.cc). The candidate pressure is solve vector 0 and the candidate velocity after
+//   pressure lives in connection_pairs of the buffers (as the bits of doubles), so nothing is written to `outputs`
+//   before the check has passed: the last sweep writes the pressure, the velocity, the velocity of each
+//   blocking-material face (by the batch that stores its face piece) and the pressure of each sealed gas blob, and on a
+//   cancel or a failure the arrays of `outputs` keep their bytes. The test seam ApplyOnIterationDone
+//   (pressure/pressure_solve_internal.h) is called here too, after the step of the iteration is taken. A batched run on
+//   the GPU fails kRunOnCallFailed: its GPU form comes with the GPU batch copies.
 // Cancel: `cancel_requested` may be null. It is read before the first iteration and then after every
-//   settings.iterations_per_progress_read iterations; set, the solve stops with kCancelled.
+//   settings.iterations_per_progress_read iterations; set, the solve stops with kCancelled. In the batched layout it is
+//   read before every load of a sweep, so before every batch, and the last sweep, which writes the outputs, reads none.
 // Outputs: after the check accepted the pressure, the velocity of each blocking-material face is
 //   ComputeMaterialVelocityAfterPressure of it (an unsolved end at 0) and the pressure of each sealed gas blob is
 //   recovered from it (the pressure the check accepted, before the sealed blobs' offset), both from the pressure alone
@@ -193,11 +220,15 @@ struct SolveResult {
 //                            equations' velocity before pressure; the size of blocking_material_velocity_after_pressure
 //                            is not the count of blocking-material faces or the size of sealed_gas_pressure is not the
 //                            count of sealed gas blobs; a setting that is not finite, below 0, or
-//                            iterations_per_progress_read below 1; `buffers` does not hold `equations`
-//        kWrongGridVersion   an array of `outputs` is bound to another grid version or block count
-//        kWrongStageOrder    `equations` is not the build `buffers` hold (rebuilt since, or the last build failed)
+//                            iterations_per_progress_read below 1; `buffers` does not hold `equations`; in the
+//                            batched layout also: connection_pairs holds fewer words than the grid has face places
+//        kWrongGridVersion   an array of `outputs` is bound to another grid version or block count; in the batched
+//                            layout also: the batches were cut for another version of the grid than the equations
+//        kWrongStageOrder    `equations` is not the build `buffers` hold (rebuilt since, or the last build failed); in
+//                            the batched layout also: the batches were never cut (ApplySolveBatches)
 //        kRunOnCallFailed    the buffers, the equations or an array are not on one processor, or are on the GPU in a
-//                            build without GPU code; on the GPU also a launch, a wait or a copy that failed
+//                            build without GPU code; on the GPU also a launch, a wait or a copy that failed; the
+//                            buffers are in the batched layout and on the GPU
 //        kEquationsNotPositive  rz or dq is not above 0, or a blob's direct solve is not positive (the ladder's
 //                            failure); cell_index is the first cell of the blob when the ladder found it, magnitude
 //                            the value
@@ -218,7 +249,8 @@ struct SolveResult {
 //   spans are written only after the check accepted. All are valid only when outputs.step_try equals
 //   equations.step_try, which the call sets last. On every failure outputs.step_try is 0 and the arrays hold no valid
 //   value: they are try copies the step discards (the spans keep the values they had unless the failure came after the
-//   check).
+//   check). In the batched layout nothing of `outputs` is written before the check has passed: on every failure the
+//   arrays and the spans keep the bytes they had.
 std::expected<SolveResult, PressureFailure> SolvePressure(
     const PressureEquations& equations,
     const SolveSettings& settings,

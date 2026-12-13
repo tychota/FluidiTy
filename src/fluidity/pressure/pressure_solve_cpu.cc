@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -6,6 +7,7 @@
 #include <expected>
 #include <optional>
 #include <span>
+#include <utility>
 
 #include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
@@ -25,10 +27,12 @@
 #include "fluidity/pressure/pressure_equations_steps.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_ladder.h"
+#include "fluidity/pressure/pressure_ladder_sweeps.h"
 #include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/pressure_solve_internal.h"
 #include "fluidity/pressure/pressure_solve_loop.h"
 #include "fluidity/pressure/pressure_solve_steps.h"
+#include "fluidity/pressure/solve_batches.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
 
 #if defined(FLUIDITY_HAS_GPU)
@@ -360,6 +364,35 @@ ApplySealedGasTerms(const SolveCall& call, const double* direction, double* prod
   return gas_dot;
 }
 
+// For this file only: the end of the product q = A d once the local products and the terms of the material faces are in
+// `product`: d . q_local, the rank-one term of each sealed gas blob, the response of each free solid push and the
+// number d . q. The same steps for the solve in one piece and for the solve in batches, which forms the local products
+// in its sweep.
+std::expected<double, PressureFailure> FinishOperator(const SolveCall& call, const double* direction, double* product) {
+  const EquationArrays& record = *call.record;
+  const std::expected<double, PressureFailure> local_dot = ComputeDotOfCells(call, direction, product);
+  if (!local_dot.has_value()) {
+    return std::unexpected(local_dot.error());
+  }
+  double gas_dot = 0.0;
+  if (record.sealed_gas_blob_count > 0) {
+    const std::expected<double, PressureFailure> gas_terms = ApplySealedGasTerms(call, direction, product);
+    if (!gas_terms.has_value()) {
+      return std::unexpected(gas_terms.error());
+    }
+    gas_dot = *gas_terms;
+  }
+  if (const std::expected<void, PressureFailure> responses = ApplyFreeSolidResponses(call, product);
+      !responses.has_value()) {
+    return std::unexpected(responses.error());
+  }
+  const double dot = (*local_dot + ComputeDotOfSolids(call)) - gas_dot;
+  if (!math::IsFinite(dot)) {
+    return BuildFailure(PressureError::kNotFinite, dot);
+  }
+  return dot;
+}
+
 // For this file only: q = A d into `product` and the number d . q, once the arguments are checked.
 std::expected<double, PressureFailure> ApplyOperator(const SolveCall& call, const double* direction, double* product) {
   const EquationArrays& record = *call.record;
@@ -386,27 +419,7 @@ std::expected<double, PressureFailure> ApplyOperator(const SolveCall& call, cons
       !faces.has_value()) {
     return std::unexpected(faces.error());
   }
-  const std::expected<double, PressureFailure> local_dot = ComputeDotOfCells(call, direction, product);
-  if (!local_dot.has_value()) {
-    return std::unexpected(local_dot.error());
-  }
-  double gas_dot = 0.0;
-  if (record.sealed_gas_blob_count > 0) {
-    const std::expected<double, PressureFailure> gas_terms = ApplySealedGasTerms(call, direction, product);
-    if (!gas_terms.has_value()) {
-      return std::unexpected(gas_terms.error());
-    }
-    gas_dot = *gas_terms;
-  }
-  if (const std::expected<void, PressureFailure> responses = ApplyFreeSolidResponses(call, product);
-      !responses.has_value()) {
-    return std::unexpected(responses.error());
-  }
-  const double dot = (*local_dot + ComputeDotOfSolids(call)) - gas_dot;
-  if (!math::IsFinite(dot)) {
-    return BuildFailure(PressureError::kNotFinite, dot);
-  }
-  return dot;
+  return FinishOperator(call, direction, product);
 }
 
 // For this file only: the arguments of ApplyOperatorToDirection are not scratch of the buffers and not one array. With
@@ -797,15 +810,12 @@ std::expected<double, PressureFailure> ComputeNormOfRightSide(const SolveState& 
   return std::sqrt(*square_sum);
 }
 
-// For this file only: the true error of the pressure p (solve vector 0) into the error vector (m3/s):
-// error = right side - A p, with the share of each kSealed blob's incompatible volume rate taken out, so the error of a
-// sealed blob sums to 0 and its equations have a solution. Uses solve vectors 4 and 5. Every other cell place is 0.
-std::expected<void, PressureFailure> ApplyTrueError(const SolveState& state) {
+// For this file only: the true error of the pressure p (solve vector 0) into the error vector (m3/s), from the product
+// q = A p that solve vector 4 holds: error = right side - q, with the share of each kSealed blob's incompatible volume
+// rate taken out, so the error of a sealed blob sums to 0 and its equations have a solution. Every other cell place is
+// 0.
+std::expected<void, PressureFailure> ApplyTrueErrorOfProduct(const SolveState& state) {
   const EquationArrays& record = *state.call.record;
-  const std::expected<double, PressureFailure> applied = ApplyOperator(state.call, state.pressure, state.product);
-  if (!applied.has_value()) {
-    return std::unexpected(applied.error());
-  }
   ApplyFillOfCells(state.call, state.error, 0.0);
   const std::span<const PressureBlob> blobs = state.call.equations->blobs;
   for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
@@ -820,6 +830,16 @@ std::expected<void, PressureFailure> ApplyTrueError(const SolveState& state) {
     state.error[cell_place] = shared_error;
   }
   return {};
+}
+
+// For this file only: the true error of the pressure p, ApplyTrueErrorOfProduct after the operator is applied to p
+// (solve vector 4 holds q).
+std::expected<void, PressureFailure> ApplyTrueError(const SolveState& state) {
+  const std::expected<double, PressureFailure> applied = ApplyOperator(state.call, state.pressure, state.product);
+  if (!applied.has_value()) {
+    return std::unexpected(applied.error());
+  }
+  return ApplyTrueErrorOfProduct(state);
 }
 
 // For this file only: whether the error the iteration keeps passes the stop rule of step 21: every cell within
@@ -871,6 +891,24 @@ PressureFailure BuildNotConvergedFailure(const SolveState& state, const RunningE
   };
 }
 
+// For this file only: the velocity after pressure of the connection `connection` (m/s along +axis) from `pressure` and
+// its velocity before pressure `velocity_in`: the closed form of step 21, with the far end of a connection to a sealed
+// gas blob at the blob's pressure (`gas_pressures`, by blob) plus the connection's offset.
+PieceValue ComputeCorrectedVelocityOfFace(
+    const EquationArrays& record,
+    const double* pressure,
+    const CellConnection& connection,
+    double velocity_in,
+    const double* gas_pressures
+) {
+  const std::uint32_t face_place = connection.face_piece_index.value;
+  const std::uint32_t gas_blob = record.sealed_gas_blob_count > 0 ? record.blob_of_connection[face_place] : kNoBlob;
+  if (gas_blob == kNoBlob) {
+    return ComputeCorrectedVelocityOfConnection(record, pressure, connection, velocity_in);
+  }
+  return ComputeCorrectedVelocityOfBlobConnection(record, pressure, connection, velocity_in, gas_pressures[gas_blob]);
+}
+
 // For this file only: copies p to the pressure output and writes the velocity after pressure (design step 21): the
 // closed form at each connection, the velocity before pressure at every other face piece. At a connection to a sealed
 // gas blob the far end is at the blob's pressure (ComputeSealedGasPressureOfBlob, kept in solve vector 6) plus the
@@ -900,16 +938,8 @@ std::expected<void, PressureFailure> ApplyCorrection(const SolveState& state, co
   for (std::uint32_t index = 0; index < record.connection_count; ++index) {
     const CellConnection& connection = record.connections[index];
     const std::uint32_t face_place = connection.face_piece_index.value;
-    const std::uint32_t gas_blob = record.sealed_gas_blob_count > 0 ? record.blob_of_connection[face_place] : kNoBlob;
-    const PieceValue corrected = gas_blob == kNoBlob
-        ? ComputeCorrectedVelocityOfConnection(record, state.pressure, connection, velocity_before[face_place])
-        : ComputeCorrectedVelocityOfBlobConnection(
-              record,
-              state.pressure,
-              connection,
-              velocity_before[face_place],
-              gas_pressures[gas_blob]
-          );
+    const PieceValue corrected =
+        ComputeCorrectedVelocityOfFace(record, state.pressure, connection, velocity_before[face_place], gas_pressures);
     if (corrected.error != PressureError::kNone) {
       return std::unexpected(ToConnectionItemFailure(corrected.error, corrected.magnitude, face_place));
     }
@@ -1693,6 +1723,723 @@ std::expected<SolveResult, PressureFailure> SolveChecked(
   return result;
 }
 
+// ---- The solve in batches (design 5 F, the CPU form) ----
+//
+// The buffers are in the batched layout: the solve runs the iteration of SolveChecked with the stages that visit the
+// equations, connections and cell blocks inside sweeps, and the sums, the free solids, the sealed gas blobs and the
+// per-block partials on the processor between the sweeps, with the same functions as the solve in one piece, so the
+// two give the same bytes when the direct-solve room is the same. A sweep loads every batch once, in order
+// (LoadSolveBatch, the cancel flag read before every load) and runs every batch, keeping the smallest failure key, so
+// the failure is the one the solve in one piece finds first.
+//
+// Per iteration, from the second on (the first has no step to take): sweep A takes the step of the iteration before (p
+// += step d, error -= step q), sweep B is the weighted Jacobi pass down of the ladder at rung 0, the whole rungs from
+// 1 up run on the processor, sweep C is the pass up, then the correction z, rz and the direction d are formed on the
+// processor, and sweep D forms q_local = A_local d. After it, on the processor, come d . q_local, the push sums of the
+// free solids, the blob sums, the responses of the pushes and the rank-one terms of the blobs, which make q whole
+// before the next step is taken. A and B are one sweep when the equations hold no kSealed blob: the batch then takes
+// the step for the equations of its loaded piece (its range and its border) into the vector of z, which is free until
+// the pass up has made z again, so that the equations around the range are not read half updated, and runs the pass
+// down from that vector; the error and z then swap their vectors. Then an iteration takes 3 sweeps, else 4: the error
+// total of a sealed blob needs the whole error of sweep A. The step of the last iteration is taken by the sweep that
+// comes before the test of the running error, so the test, and the check after it, read the error and the pressure of
+// the iteration they follow. In sweeps: the ladder build 5, the start 1 (the product of p and the diagonals of rung 0),
+// each iteration 3 or 4 (the first 3), the last step 1, the candidate velocity of a check 1 and, after the check, the
+// write of the outputs 1; a check that fails costs 2 (its candidate velocity and the true error of the restart). The
+// check itself, CheckFlowImbalance, runs on the whole CPU arrays here and takes no sweep: its own sweep is the work of
+// the solve pieces in batches.
+//
+// What this CPU form computes on the whole arrays, as the rulings on the CPU form allow (the copy report counts loads
+// only): every array it reads or writes, which the batch addresses by its range and the blocks of its loaded piece.
+// What a GPU form must stream through the loaded piece: the equations and their connections, rung 0 of the ladder, the
+// solve vectors (p, error, z, d, q), the candidate velocity and the material faces' velocity. What stays whole on the
+// processor in a GPU form too: rungs 1 and up with their factors, the lists of the blobs, material faces and free
+// solids, the block partials and the per-group totals. A GPU form must also take the push sums and blob sums by block
+// partials in its sweep D, and give the candidate velocity and the scratch of its own, not use a streamed array as
+// whole-grid scratch.
+// The candidate velocity, the velocity after pressure at every face piece that the check reads, is kept as the bits of
+// doubles in connection_pairs (two words for each face place, so it holds one double for each), and the outputs of the
+// caller are written only by the last sweep, after the check passed.
+
+// For this file only: the cell places and the face places of one cell block.
+constexpr auto kCellPlacesOfBlock = static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+constexpr auto kFacePlacesOfBlock = static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+
+// For this file only: the state of one solve in batches beside the SolveState: the cut, the cancel flag, the pass of
+// the ladder and the candidate velocity. The fused sweep swaps the error and correction pointers of the SolveState.
+struct BatchedSolve {
+  SolveState state;
+  SolveBatches* batches = nullptr;
+  const std::atomic<bool>* cancel_requested = nullptr;
+  LadderPass pass;
+  double* candidate_velocity = nullptr;  // m/s, one for each face place: the velocity after pressure of the candidate.
+  bool has_sealed_blob = false;  // The equations hold a kSealed blob.
+  bool is_fused = false;  // Sweeps A and B are one sweep: the equations hold no kSealed blob.
+  // The step of the last iteration, which the next sweep takes: p += step d, error -= step q.
+  bool is_step_pending = false;
+  double pending_step_length = 0;  // No unit, rz / dq.
+};
+
+// For this file only: offers `offer` to the smallest failure of a sweep.
+void OfferToSweep(const OfferedFailure& offer, OfferedFailure& smallest) {
+  if (offer.failure_key < smallest.failure_key) {
+    smallest = offer;
+  }
+}
+
+// For this file only: the first equation of cell block `block`, or the equation count for the block past the last.
+std::uint32_t FindFirstEquationOfBlock(const PressureArrays& arrays, std::uint32_t block) {
+  const EquationArrays& record = arrays.equation_arrays;
+  return block < record.cell_block_count ? arrays.first_equation_of_block.data()[block] : record.equation_count;
+}
+
+// For this file only: one sweep over the batches. Loads every batch once, in order (the cancel flag of the solve is
+// read before each load when `is_cancellable`), and calls `visit_batch(items, loaded_blocks)` for it: its items and the
+// blocks of its loaded piece, ascending, which returns the failure of the batch with its key, or none. Every batch
+// runs, and the failure with the smallest key is returned after the last. A failed load (a cancel) is returned at once.
+template <typename VisitBatch>
+std::expected<void, PressureFailure>
+ApplySweepOfSolve(const BatchedSolve& run, bool is_cancellable, VisitBatch visit_batch) {
+  SolveBatches& batches = *run.batches;
+  const std::atomic<bool>* cancel_requested = is_cancellable ? run.cancel_requested : nullptr;
+  OfferedFailure smallest;
+  for (std::uint32_t batch = 0; batch < batches.batch_count(); ++batch) {
+    if (const std::expected<void, PressureFailure> loaded = LoadSolveBatch(cancel_requested, batch, batches);
+        !loaded.has_value()) {
+      return loaded;
+    }
+    const BatchItems items = FindBatchItemsOfRange(run.pass, batches.range(batch));
+    OfferToSweep(visit_batch(items, batches.loaded_piece().block_in_whole_grid()), smallest);
+  }
+  if (smallest.failure_key != kNoFailureKey) {
+    return std::unexpected(smallest.failure);
+  }
+  return {};
+}
+
+// For this file only: the local product q_local = A_local d of the equations of one batch: ApplyLocalProductAt of each
+// equation of the batch, then the term of each blocking-material face at the ends that lie in the batch, faces in input
+// order, then the check that the product of each equation of the batch is finite when the equations hold faces.
+// Offers the lowest failing equation of the first stage that fails (pass kPassOperatorCells, then
+// kPassMaterialFaceTerms, the cell place).
+OfferedFailure
+ApplyOperatorOfBatch(const SolveCall& call, const double* direction, double* product, const BatchItems& items) {
+  const EquationArrays& record = *call.record;
+  OfferedFailure smallest;
+  for (std::uint32_t equation_index = items.first_equation; equation_index < items.end_equation; ++equation_index) {
+    const OfferedFailure offer = ApplyLocalProductAt(record, direction, equation_index, product);
+    if (offer.failure_key != kNoFailureKey) {
+      smallest = offer;
+      break;
+    }
+  }
+  const auto is_in_batch = [&items](std::uint32_t equation_index) {
+    return equation_index >= items.first_equation && equation_index < items.end_equation;
+  };
+  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+    const std::uint32_t low = record.material_face_end_low[face];
+    const std::uint32_t high = record.material_face_end_high[face];
+    const double weight = record.material_face_coefficients[face].flow_per_pressure;
+    const double direction_low = low == kNoEquation ? 0.0 : direction[record.cell_equations[low].cell_index.value];
+    const double direction_high = high == kNoEquation ? 0.0 : direction[record.cell_equations[high].cell_index.value];
+    if (low != kNoEquation && is_in_batch(low)) {
+      const std::uint32_t cell_place = record.cell_equations[low].cell_index.value;
+      product[cell_place] = product[cell_place] + (weight * (direction_low - direction_high));
+    }
+    if (high != kNoEquation && is_in_batch(high)) {
+      const std::uint32_t cell_place = record.cell_equations[high].cell_index.value;
+      product[cell_place] = product[cell_place] + (weight * (direction_high - direction_low));
+    }
+  }
+  if (record.material_face_count == 0) {
+    return smallest;
+  }
+  for (std::uint32_t equation_index = items.first_equation; equation_index < items.end_equation; ++equation_index) {
+    const std::uint32_t cell_place = record.cell_equations[equation_index].cell_index.value;
+    if (!math::IsFinite(product[cell_place])) {
+      OfferToSweep(
+          {
+              .failure_key = ToSolveFailureKey(kPassMaterialFaceTerms, cell_place),
+              .failure = ToEquationItemFailure(PressureError::kNotFinite, product[cell_place], cell_place),
+          },
+          smallest
+      );
+      break;
+    }
+  }
+  return smallest;
+}
+
+// For this file only: q = A d into `product` and the number d . q (ApplyOperator) with the local products of the cells
+// formed in one sweep. The push sums of the free solids come before it, and d . q_local, the sealed gas blobs, the
+// responses of the pushes and the dot after it, all on the processor. With `is_diagonal_wanted` the sweep also writes
+// the diagonals of rung 0 of the ladder, which do not depend on the direction.
+std::expected<double, PressureFailure>
+ApplyOperatorInBatches(const BatchedSolve& run, const double* direction, double* product, bool is_diagonal_wanted) {
+  const SolveCall& call = run.state.call;
+  if (const std::expected<void, PressureFailure> sums = ApplyFreeSolidPushSums(call, direction); !sums.has_value()) {
+    return std::unexpected(sums.error());
+  }
+  ApplyFillOfCells(call, product, 0.0);
+  if (const std::expected<void, PressureFailure> swept = ApplySweepOfSolve(
+          run,
+          true,
+          [&](const BatchItems& items, std::span<const grid::CellBlockIndex> loaded_blocks) {
+            if (is_diagonal_wanted) {
+              ApplyLadderDiagonalsOfBatch(run.pass, items, loaded_blocks);
+            }
+            return ApplyOperatorOfBatch(call, direction, product, items);
+          }
+      );
+      !swept.has_value()) {
+    return std::unexpected(swept.error());
+  }
+  return FinishOperator(call, direction, product);
+}
+
+// For this file only: the true error of the pressure p in the error vector, as ApplyTrueError, with the product formed
+// in one sweep.
+std::expected<void, PressureFailure> ApplyTrueErrorInBatches(const BatchedSolve& run, bool is_diagonal_wanted) {
+  const SolveState& state = run.state;
+  const std::expected<double, PressureFailure> applied =
+      ApplyOperatorInBatches(run, state.pressure, state.product, is_diagonal_wanted);
+  if (!applied.has_value()) {
+    return std::unexpected(applied.error());
+  }
+  return ApplyTrueErrorOfProduct(state);
+}
+
+// For this file only: the step of the iteration before, taken in its own sweep A when the equations hold a kSealed
+// blob, a free solid or a sealed gas blob: p += step d and error -= step q for each equation of the batch, ApplyStepAt
+// of each. Every value is written by the batch that holds its equation.
+std::expected<void, PressureFailure> ApplyStepSweep(const BatchedSolve& run) {
+  const SolveState& state = run.state;
+  const EquationArrays& record = *state.call.record;
+  const double step_length = run.pending_step_length;
+  return ApplySweepOfSolve(
+      run,
+      true,
+      [&](const BatchItems& items, std::span<const grid::CellBlockIndex> /*loaded_blocks*/) {
+        for (std::uint32_t equation_index = items.first_equation; equation_index < items.end_equation;
+             ++equation_index) {
+          ApplyStepAt(record, step_length, state.direction, state.product, equation_index, state.pressure, state.error);
+        }
+        return OfferedFailure{};
+      }
+  );
+}
+
+// For this file only: sweep B, the weighted Jacobi pass down of the ladder at rung 0, on the error `error` (m3/s): the
+// errors of the coarse cells of rung 1 are zeroed first, and with a kSealed blob the shares of the blobs are formed
+// from `error` on the processor. Fails: the failure of the shares.
+std::expected<void, PressureFailure> ApplyDownSweep(const BatchedSolve& run, const double* error) {
+  ApplyLadderZeroCoarseErrors(run.pass);
+  if (run.has_sealed_blob) {
+    if (const std::expected<void, PressureFailure> shares = ApplyLadderSharesOfSealedBlobs(run.pass, error);
+        !shares.has_value()) {
+      return shares;
+    }
+  }
+  return ApplySweepOfSolve(
+      run,
+      true,
+      [&](const BatchItems& items, std::span<const grid::CellBlockIndex> loaded_blocks) {
+        ApplyLadderDownOfBatch(run.pass, error, items, loaded_blocks);
+        return OfferedFailure{};
+      }
+  );
+}
+
+// For this file only: sweeps A and B as one sweep, for equations with no kSealed blob. The batch takes the step for
+// every equation of its loaded piece into the vector of z, which no stage reads between the last direction and the next
+// pass (the same ApplyStepAt expression for the error, so the same bits however many batches write a value), takes p +=
+// step d for the equations of its range, and runs the pass down from that vector. Then it is the error, and the vector
+// of the error it replaced is the vector of z.
+std::expected<void, PressureFailure> ApplyStepAndDownSweep(BatchedSolve& run) {
+  const SolveState& state = run.state;
+  const PressureArrays& arrays = *state.call.arrays;
+  const EquationArrays& record = *state.call.record;
+  const double step_length = run.pending_step_length;
+  const double* error = state.error;
+  double* spare_error = state.correction;
+  ApplyLadderZeroCoarseErrors(run.pass);
+  const std::expected<void, PressureFailure> swept =
+      ApplySweepOfSolve(run, true, [&](const BatchItems& items, std::span<const grid::CellBlockIndex> loaded_blocks) {
+        for (const grid::CellBlockIndex block : loaded_blocks) {
+          const std::uint32_t end_equation = FindFirstEquationOfBlock(arrays, block.value + 1);
+          for (std::uint32_t equation_index = FindFirstEquationOfBlock(arrays, block.value);
+               equation_index < end_equation;
+               ++equation_index) {
+            const std::uint32_t cell_place = record.cell_equations[equation_index].cell_index.value;
+            spare_error[cell_place] = error[cell_place] - (step_length * state.product[cell_place]);
+          }
+        }
+        for (std::uint32_t equation_index = items.first_equation; equation_index < items.end_equation;
+             ++equation_index) {
+          const std::uint32_t cell_place = record.cell_equations[equation_index].cell_index.value;
+          state.pressure[cell_place] = state.pressure[cell_place] + (step_length * state.direction[cell_place]);
+        }
+        ApplyLadderDownOfBatch(run.pass, spare_error, items, loaded_blocks);
+        return OfferedFailure{};
+      });
+  if (swept.has_value()) {
+    std::swap(run.state.error, run.state.correction);
+  }
+  return swept;
+}
+
+// For this file only: sweep C, the weighted Jacobi pass up of the ladder at rung 0. A correction that is not finite is
+// offered under pass kPassLadder, the cell place.
+std::expected<void, PressureFailure> ApplyUpSweep(const BatchedSolve& run) {
+  return ApplySweepOfSolve(
+      run,
+      true,
+      [&](const BatchItems& items, std::span<const grid::CellBlockIndex> loaded_blocks) {
+        const std::expected<void, PressureFailure> up = ApplyLadderUpOfBatch(run.pass, items, loaded_blocks);
+        if (up.has_value()) {
+          return OfferedFailure{};
+        }
+        return OfferedFailure{
+            .failure_key = ToSolveFailureKey(kPassLadder, up.error().cell_index.value),
+            .failure = up.error(),
+        };
+      }
+  );
+}
+
+// For this file only: one iteration after the step of the iteration before was taken and the kept error tested: z from
+// the pass of the ladder (sweep B unless sweep AB made it, the whole rungs, sweep C, the means of the sealed blobs),
+// rz = error . z, the direction, and q = A d (sweep D) with d . q. The step is left pending: the next sweep takes it.
+std::expected<void, PressureFailure> ApplyIterationInBatches(BatchedSolve& run, LoopState& loop, bool is_down_done) {
+  const SolveState& state = run.state;
+  const EquationArrays& record = *state.call.record;
+  // Steps: 1 the pass of the ladder  2 z  3 rz = error . z  4 the direction  5 q and dq (sweep D)  6 the step.
+  if (!is_down_done) {
+    if (const std::expected<void, PressureFailure> down = ApplyDownSweep(run, state.error); !down.has_value()) {
+      return down;
+    }
+  }
+  if (const std::expected<void, PressureFailure> coarse = ApplyLadderCoarseRungs(run.pass); !coarse.has_value()) {
+    return coarse;
+  }
+  if (const std::expected<void, PressureFailure> up = ApplyUpSweep(run); !up.has_value()) {
+    return up;
+  }
+  if (run.has_sealed_blob) {
+    if (const std::expected<void, PressureFailure> means = ApplyLadderMeansOfSealedBlobs(run.pass);
+        !means.has_value()) {
+      return means;
+    }
+  }
+  ApplyFillOfCells(state.call, state.correction, 0.0);
+  for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
+    state.correction[record.cell_equations[equation_index].cell_index.value] =
+        ComputeLadderCorrectionOfEquation(run.pass, equation_index);
+  }
+  const std::expected<double, PressureFailure> rz = ComputeDotOfCells(state.call, state.error, state.correction);
+  if (!rz.has_value()) {
+    return std::unexpected(rz.error());
+  }
+  if (!math::IsFinite(*rz)) {
+    return BuildFailure(PressureError::kNotFinite, *rz);
+  }
+  if (!(*rz > 0.0)) {
+    return BuildFailure(PressureError::kEquationsNotPositive, *rz);
+  }
+  const double carry_ratio = loop.iteration.has_rz_before ? *rz / loop.iteration.rz_before : 0.0;
+  for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
+    const std::uint32_t cell_place = record.cell_equations[equation_index].cell_index.value;
+    state.direction[cell_place] = loop.iteration.has_rz_before
+        ? state.correction[cell_place] + (carry_ratio * state.direction[cell_place])
+        : state.correction[cell_place];
+  }
+  const std::expected<double, PressureFailure> dq = ApplyOperatorInBatches(run, state.direction, state.product, false);
+  if (!dq.has_value()) {
+    return std::unexpected(dq.error());
+  }
+  if (!(*dq > 0.0)) {
+    return BuildFailure(PressureError::kEquationsNotPositive, *dq);
+  }
+  run.pending_step_length = *rz / *dq;
+  run.is_step_pending = true;
+  loop.iteration.rz_before = *rz;
+  loop.iteration.has_rz_before = true;
+  return {};
+}
+
+// For this file only: the candidate of the check, in one sweep: the velocity after pressure of the candidate pressure p
+// (solve vector 0) at every face piece, into the candidate velocity (the velocity before pressure at a piece with no
+// connection, the closed form of step 21 at a connection), after the pressure of each sealed gas blob (kept in solve
+// vector 6, by blob). A failing connection is offered under pass kPassCorrections, the face place.
+std::expected<void, PressureFailure> ApplyCandidateInBatches(const BatchedSolve& run) {
+  const SolveState& state = run.state;
+  const PressureEquations& equations = *state.call.equations;
+  const EquationArrays& record = *state.call.record;
+  double* gas_pressures = state.call.arrays->solve_vectors[kRightSideVector].data();
+  for (std::uint32_t blob = 0; blob < record.sealed_gas_blob_count; ++blob) {
+    gas_pressures[blob] = ComputeSealedGasPressureOfBlob(record, blob, state.pressure);
+    if (!math::IsFinite(gas_pressures[blob])) {
+      const std::uint32_t first_cell_place = record.sealed_gas_blobs[blob].first_cell_index.value;
+      return BuildCellFailure(PressureError::kNotFinite, gas_pressures[blob], first_cell_place);
+    }
+  }
+  const double* velocity_before = equations.velocity_before_pressure->data();
+  double* velocity_after = run.candidate_velocity;
+  return ApplySweepOfSolve(
+      run,
+      true,
+      [&](const BatchItems& items, std::span<const grid::CellBlockIndex> /*loaded_blocks*/) {
+        for (std::uint32_t face_place = items.first_block * kFacePlacesOfBlock;
+             face_place < items.end_block * kFacePlacesOfBlock;
+             ++face_place) {
+          velocity_after[face_place] = velocity_before[face_place];
+        }
+        for (std::uint32_t index = items.first_connection; index < items.end_connection; ++index) {
+          const CellConnection& connection = record.connections[index];
+          const std::uint32_t face_place = connection.face_piece_index.value;
+          const PieceValue corrected = ComputeCorrectedVelocityOfFace(
+              record,
+              state.pressure,
+              connection,
+              velocity_before[face_place],
+              gas_pressures
+          );
+          if (corrected.error != PressureError::kNone) {
+            return OfferedFailure{
+                .failure_key = ToSolveFailureKey(kPassCorrections, face_place),
+                .failure = ToConnectionItemFailure(corrected.error, corrected.magnitude, face_place),
+            };
+          }
+          velocity_after[face_place] = corrected.value;
+        }
+        return OfferedFailure{};
+      }
+  );
+}
+
+// For this file only: the kept error is within the limits, so form the candidate and run the check on it. Returns true
+// when the check accepted it (the report is in `result`). When the check found a cell above its limit, start again from
+// the true error, in the first error vector, with d = z and no rz before, and return false. Any other failure is the
+// failure of the solve. The check reads the candidate pressure (solve vector 0) and the candidate velocity, never an
+// output of the caller.
+std::expected<bool, PressureFailure>
+ApplyCheckAndRestartInBatches(BatchedSolve& run, SolveResult& result, LoopState& loop) {
+  SolveState& state = run.state;
+  if (const std::expected<void, PressureFailure> candidate = ApplyCandidateInBatches(run); !candidate.has_value()) {
+    return std::unexpected(candidate.error());
+  }
+  // The check overwrites solve vectors 2 to 6, the vector of z among them, and leaves vectors 0 and 1 alone.
+  const std::expected<FlowImbalanceReport, PressureFailure> report = CheckFlowImbalanceOfArrays(
+      *state.call.equations,
+      state.pressure,
+      run.candidate_velocity,
+      *state.settings,
+      *state.buffers
+  );
+  if (report.has_value()) {
+    result.report = *report;
+    return true;
+  }
+  if (report.error().error != PressureError::kNotConverged) {
+    return std::unexpected(report.error());
+  }
+  loop.last_check_failure = report.error();
+  PressureArrays& arrays = *state.call.arrays;
+  state.error = arrays.solve_vectors[kErrorVector].data();
+  state.correction = arrays.solve_vectors[kCorrectionVector].data();
+  if (const std::expected<void, PressureFailure> restarted = ApplyTrueErrorInBatches(run, false);
+      !restarted.has_value()) {
+    return std::unexpected(restarted.error());
+  }
+  loop.iteration = IterationState{};
+  loop.must_iterate = true;
+  run.is_step_pending = false;
+  return false;
+}
+
+// For this file only: checks that the velocity of each blocking-material face and the pressure of each sealed gas blob,
+// from the accepted pressure, are finite, faces first, the lowest face or blob first. Nothing is written.
+// Fails: kNotFinite  a face velocity (no place), or a blob pressure (cell_index the first cell of the blob)
+std::expected<void, PressureFailure> CheckCoupledOutputsAreFinite(const SolveState& state) {
+  const EquationArrays& record = *state.call.record;
+  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+    const double face_velocity = ComputeMaterialVelocityOfFace(record, face, state.pressure);
+    if (!math::IsFinite(face_velocity)) {
+      return BuildFailure(PressureError::kNotFinite, face_velocity);
+    }
+  }
+  for (std::uint32_t blob = 0; blob < record.sealed_gas_blob_count; ++blob) {
+    const double gas_pressure = ComputeSealedGasPressureOfBlob(record, blob, state.pressure);
+    if (!math::IsFinite(gas_pressure)) {
+      return BuildCellFailure(
+          PressureError::kNotFinite,
+          gas_pressure,
+          record.sealed_gas_blobs[blob].first_cell_index.value
+      );
+    }
+  }
+  return {};
+}
+
+// For this file only: what the last sweep writes for one batch: the pressure of every cell place of its range with the
+// shift (solve vector 6, by blob) added to each cell of a kSealed blob, the velocity after pressure of every face place
+// of its range, the velocity of each blocking-material face whose face piece lies in its range and, in the first batch,
+// the pressure of each sealed gas blob. Every value is written by exactly one batch.
+void ApplyOutputsOfBatch(const BatchedSolve& run, const SolvedArrays& outputs, const BatchItems& items) {
+  const SolveState& state = run.state;
+  const PressureEquations& equations = *state.call.equations;
+  const EquationArrays& record = *state.call.record;
+  const double* shifts = state.call.arrays->solve_vectors[kRightSideVector].data();
+  double* pressure_output = outputs.pressure->data();
+  double* velocity_output = outputs.velocity_after_pressure->data();
+  for (std::uint32_t place = items.first_block * kCellPlacesOfBlock; place < items.end_block * kCellPlacesOfBlock;
+       ++place) {
+    pressure_output[place] = state.pressure[place];
+  }
+  for (std::uint32_t equation_index = items.first_equation; equation_index < items.end_equation; ++equation_index) {
+    const CellEquation& equation = record.cell_equations[equation_index];
+    if (equations.blobs[equation.blob_index].blob_class == BlobClass::kSealed) {
+      pressure_output[equation.cell_index.value] =
+          pressure_output[equation.cell_index.value] + shifts[equation.blob_index];
+    }
+  }
+  const std::uint32_t first_face_place = items.first_block * kFacePlacesOfBlock;
+  const std::uint32_t end_face_place = items.end_block * kFacePlacesOfBlock;
+  for (std::uint32_t place = first_face_place; place < end_face_place; ++place) {
+    velocity_output[place] = run.candidate_velocity[place];
+  }
+  for (std::uint32_t face = 0; face < record.material_face_count; ++face) {
+    const std::uint32_t face_place = record.material_faces[face].face_piece_index.value;
+    if (face_place >= first_face_place && face_place < end_face_place) {
+      outputs.blocking_material_velocity_after_pressure[face] =
+          ComputeMaterialVelocityOfFace(record, face, state.pressure);
+    }
+  }
+  if (items.first_block == 0) {
+    for (std::uint32_t blob = 0; blob < record.sealed_gas_blob_count; ++blob) {
+      outputs.sealed_gas_pressure[blob] = ComputeSealedGasPressureOfBlob(record, blob, state.pressure);
+    }
+  }
+}
+
+// For this file only: what follows an accepted check, all outputs written by the last sweep. Before it, with nothing
+// written: the velocity of each blocking-material face and the pressure of each sealed gas blob from the accepted
+// pressure are checked finite (faces first), and the shift of each kSealed blob is formed (ComputeOffsetsOfSealedBlobs,
+// in solve vector 6). The last sweep reads no cancel flag and writes ApplyOutputsOfBatch for each batch. Then the blobs
+// get their offset.
+std::expected<void, PressureFailure>
+ApplyAcceptedPressureInBatches(const BatchedSolve& run, const SolvedArrays& outputs) {
+  const SolveState& state = run.state;
+  const PressureEquations& equations = *state.call.equations;
+  PressureArrays& arrays = *state.call.arrays;
+  if (const std::expected<void, PressureFailure> finite = CheckCoupledOutputsAreFinite(state); !finite.has_value()) {
+    return finite;
+  }
+  if (const std::expected<void, PressureFailure> offsets =
+          ComputeOffsetsOfSealedBlobs(equations, state.pressure, *state.buffers);
+      !offsets.has_value()) {
+    return offsets;
+  }
+  if (const std::expected<void, PressureFailure> written = ApplySweepOfSolve(
+          run,
+          false,
+          [&](const BatchItems& items, std::span<const grid::CellBlockIndex> /*loaded_blocks*/) {
+            ApplyOutputsOfBatch(run, outputs, items);
+            return OfferedFailure{};
+          }
+      );
+      !written.has_value()) {
+    return written;
+  }
+  const double* shifts = arrays.solve_vectors[kRightSideVector].data();
+  for (std::uint32_t blob = 0; blob < equations.blobs.size(); ++blob) {
+    if (equations.blobs[blob].blob_class == BlobClass::kSealed) {
+      arrays.blobs.data()[blob].pressure_offset = shifts[blob];
+    }
+  }
+  return {};
+}
+
+// For this file only: the checks of the solve in batches that come before its first write: the equations' grid is the
+// one the batches were cut for, and connection_pairs holds a double for each face place of the grid.
+// Fails: kBadInput  connection_pairs is shorter than the face places of the grid (magnitude the face places)
+std::expected<void, PressureFailure> CheckRoomOfBatchedSolve(const SolveCall& call) {
+  const std::size_t face_place_count =
+      std::size_t{call.block_count} * static_cast<std::size_t>(grid::kFacePlacesPerBlock);
+  if (call.arrays->connection_pairs.size() < face_place_count) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(face_place_count));
+  }
+  return {};
+}
+
+// For this file only: the start of the solve in batches: the cut and the candidate velocity of `run`, the ladder, the
+// pass over it, the start pressure, the true error (a sweep) and, with a surface tension term, the norm of the right
+// side. Returns the rung count.
+std::expected<int, PressureFailure> ApplyStartOfSolveInBatches(
+    BatchedSolve& run,
+    const PressureEquations& equations,
+    const SolveSettings& settings,
+    const std::atomic<bool>* cancel_requested,
+    PressureBuffers& buffers
+) {
+  run.state = BuildSolveState(equations, settings, buffers);
+  SolveState& state = run.state;
+  if (const std::expected<void, PressureFailure> roomy = CheckRoomOfBatchedSolve(state.call); !roomy.has_value()) {
+    return std::unexpected(roomy.error());
+  }
+  PressureArrays& arrays = *state.call.arrays;
+  run.batches = FindMutableSolveBatches(buffers);
+  run.cancel_requested = cancel_requested;
+  // The candidate velocity is the bits of doubles in the 8-byte words of connection_pairs (the ladder's build, which
+  // uses it, is over): reinterpreted, so that the check reads it as an array of doubles.
+  static_assert(sizeof(double) == sizeof(std::uint64_t) && alignof(double) == alignof(std::uint64_t));
+  run.candidate_velocity = reinterpret_cast<double*>(arrays.connection_pairs.data());
+  run.has_sealed_blob = std::ranges::any_of(equations.blobs, [](const PressureBlob& blob) {
+    return blob.blob_class == BlobClass::kSealed;
+  });
+  // A test seam that changes the error after each iteration (ApplyOnIterationDone) is called after the step is taken,
+  // so with one set sweep A is a sweep of its own, and the pass down reads the error the callback left.
+  run.is_fused = !run.has_sealed_blob && FindIterationCallback().on_done == nullptr;
+  const std::expected<int, PressureFailure> rung_count = BuildPressureLadder(equations, nullptr, buffers);
+  if (!rung_count.has_value()) {
+    return rung_count;
+  }
+  const std::expected<LadderPass, PressureFailure> begun = BuildLadderPassInSweeps(equations, buffers);
+  if (!begun.has_value()) {
+    return std::unexpected(begun.error());
+  }
+  run.pass = *begun;
+  ApplyStartPressure(state);
+  if (const std::expected<void, PressureFailure> started = ApplyTrueErrorInBatches(run, true); !started.has_value()) {
+    return std::unexpected(started.error());
+  }
+  if (state.call.record->surface_tension_term_count > 0) {
+    const std::expected<double, PressureFailure> norm = ComputeNormOfRightSide(state);
+    if (!norm.has_value()) {
+      return std::unexpected(norm.error());
+    }
+    state.right_side_norm = *norm;
+  }
+  return rung_count;
+}
+
+// For this file only: starts a loop pass of the solve in batches: the pass over the ladder is made again (it counts the
+// equations of each blob in scratch), then the step of the iteration before is taken, in sweep A or in sweep A and B
+// when the equations hold no kSealed blob, and the callback of the tests is called. Returns whether sweep B was made.
+std::expected<bool, PressureFailure> ApplyPendingStepInBatches(BatchedSolve& run, const SolveResult& result) {
+  const std::expected<LadderPass, PressureFailure> pass =
+      BuildLadderPassInSweeps(*run.state.call.equations, *run.state.buffers);
+  if (!pass.has_value()) {
+    return std::unexpected(pass.error());
+  }
+  run.pass = *pass;
+  if (!run.is_step_pending) {
+    return false;
+  }
+  const bool is_down_done = run.is_fused;
+  const std::expected<void, PressureFailure> stepped = is_down_done ? ApplyStepAndDownSweep(run) : ApplyStepSweep(run);
+  if (!stepped.has_value()) {
+    return std::unexpected(stepped.error());
+  }
+  run.is_step_pending = false;
+  const IterationCallback& callback = FindIterationCallback();
+  if (callback.on_done != nullptr) {
+    callback.on_done(callback.context, result.iteration_count, run.state.error);
+  }
+  return is_down_done;
+}
+
+// For this file only: the loop of design steps 19 and 21 of SolveChecked with the sweeps above, until the check accepts
+// the candidate. Each pass: the step of the iteration before, the test of the running error, the check with its restart
+// when the error is within the limits, else an iteration.
+std::expected<void, PressureFailure>
+ApplyLoopInBatches(BatchedSolve& run, const SolveSettings& settings, SolveResult& result) {
+  const SolveState& state = run.state;
+  LoopState loop;
+  while (true) {
+    const std::expected<bool, PressureFailure> stepped = ApplyPendingStepInBatches(run, result);
+    if (!stepped.has_value()) {
+      return std::unexpected(stepped.error());
+    }
+    bool is_down_done = *stepped;
+    const std::expected<RunningErrorTest, PressureFailure> test = TestRunningError(state);
+    if (!test.has_value()) {
+      return std::unexpected(test.error());
+    }
+    if (settings.max_iterations > 0 && test->is_within_limits && !loop.must_iterate) {
+      const std::expected<bool, PressureFailure> is_accepted = ApplyCheckAndRestartInBatches(run, result, loop);
+      if (!is_accepted.has_value()) {
+        return std::unexpected(is_accepted.error());
+      }
+      if (*is_accepted) {
+        return {};
+      }
+      ++result.restart_count;
+      is_down_done = false;
+    }
+    if (result.iteration_count >= settings.max_iterations) {
+      return std::unexpected(
+          loop.last_check_failure.has_value() ? *loop.last_check_failure : BuildNotConvergedFailure(state, *test)
+      );
+    }
+    if (const std::expected<void, PressureFailure> iterated = ApplyIterationInBatches(run, loop, is_down_done);
+        !iterated.has_value()) {
+      return std::unexpected(iterated.error());
+    }
+    ++result.iteration_count;
+    loop.must_iterate = false;
+  }
+}
+
+// For this file only: the solve after its inputs are checked, in batches: the loop of design steps 19 and 21 of
+// SolveChecked with the sweeps above.
+std::expected<SolveResult, PressureFailure> SolveCheckedInBatches(
+    const PressureEquations& equations,
+    const SolveSettings& settings,
+    const std::atomic<bool>* cancel_requested,
+    const SolvedArrays& outputs,
+    PressureBuffers& buffers
+) {
+  // Steps: 1 the start: the ladder, the start pressure, the true error (sweep) and, with a surface tension term, the
+  //   norm of the right side  2 the loop: the step of the iteration before (sweep A, or A and B), the test of the
+  //   running error, and then, when it is within the limits, the candidate and the check (a sweep), else an iteration
+  //   3 the outputs (a sweep), the blobs' offsets.
+  BatchedSolve run;
+  const std::expected<int, PressureFailure> rung_count =
+      ApplyStartOfSolveInBatches(run, equations, settings, cancel_requested, buffers);
+  if (!rung_count.has_value()) {
+    return std::unexpected(rung_count.error());
+  }
+  SolveResult result;
+  result.ladder_rung_count = *rung_count;
+  result.blobs_without_direct_solve = ToPressureArrays(buffers).built_ladder.blobs_without_direct_solve;
+  if (const std::expected<void, PressureFailure> looped = ApplyLoopInBatches(run, settings, result);
+      !looped.has_value()) {
+    return std::unexpected(looped.error());
+  }
+  if (const std::expected<void, PressureFailure> finished = ApplyAcceptedPressureInBatches(run, outputs);
+      !finished.has_value()) {
+    return std::unexpected(finished.error());
+  }
+  result.blobs = equations.blobs;
+  return result;
+}
+
+// For this file only: the solve on the CPU after its inputs are checked: in batches when the buffers are in the batched
+// layout, else in one piece.
+std::expected<SolveResult, PressureFailure> SolveCheckedOnCpu(
+    const PressureEquations& equations,
+    const SolveSettings& settings,
+    const std::atomic<bool>* cancel_requested,
+    const SolvedArrays& outputs,
+    PressureBuffers& buffers
+) {
+  if (FindSolveBatches(buffers) != nullptr) {
+    return SolveCheckedInBatches(equations, settings, cancel_requested, outputs, buffers);
+  }
+  return SolveChecked(equations, settings, cancel_requested, outputs, buffers);
+}
+
 }  // namespace
 
 std::expected<SolveResult, PressureFailure> SolvePressure(
@@ -1707,13 +2454,19 @@ std::expected<SolveResult, PressureFailure> SolvePressure(
       !checked.has_value()) {
     return std::unexpected(checked.error());
   }
+  // Buffers in the batched layout run in batches on the CPU; the GPU form of the batched solve comes with the batched
+  // copies of the GPU, and until then fails.
+  if (FindSolveBatches(buffers) != nullptr && buffers.run_on() != RunOn::kCpu) {
+    outputs.step_try = 0;
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
 #if defined(FLUIDITY_HAS_GPU)
   const std::expected<SolveResult, PressureFailure> solved = buffers.run_on() == RunOn::kGpu
       ? SolveCheckedOnGpu(equations, settings, cancel_requested, outputs, buffers)
-      : SolveChecked(equations, settings, cancel_requested, outputs, buffers);
+      : SolveCheckedOnCpu(equations, settings, cancel_requested, outputs, buffers);
 #else
   const std::expected<SolveResult, PressureFailure> solved =
-      SolveChecked(equations, settings, cancel_requested, outputs, buffers);
+      SolveCheckedOnCpu(equations, settings, cancel_requested, outputs, buffers);
 #endif
   if (!solved.has_value()) {
     outputs.step_try = 0;

@@ -45,6 +45,7 @@ fluidity_add_headers(
   pressure_ladder.h
   pressure_ladder_gpu.h
   pressure_ladder_steps.h
+  pressure_ladder_sweeps.h
   pressure_law.h
   pressure_memory_estimate.h
   pressure_solve.h

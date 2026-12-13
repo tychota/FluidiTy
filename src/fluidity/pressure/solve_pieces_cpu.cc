@@ -2384,27 +2384,23 @@ std::expected<void, PressureFailure> CheckInputsOfFlowImbalance(
   return {};
 }
 
-// For this file only: CheckFlowImbalance with the pressure of each sealed gas blob recovered from `pressure` (null
-// `given_sealed_gas_pressure`) or read from `given_sealed_gas_pressure` (Pa, by blob, one value for each blob), and
-// with the material faces and the free solids eliminated (`given` holds null pointers) or given (the pointers of
-// `given`: the cells' equations then use the given velocities and the check adds no free-solid term recovered from
-// `pressure`).
+// For this file only: CheckFlowImbalance on raw arrays, once the checks of the caller are done: `pressure` (Pa, by cell
+// place) and `velocity` (m/s along +axis, by face place) are on the equations' processor, bound to their grid, and none
+// of the scratch vectors. The pressure of each sealed gas blob is recovered from `pressure` (null
+// `given_sealed_gas_pressure`) or read from `given_sealed_gas_pressure` (Pa, by blob, one value for each blob), and the
+// material faces and the free solids are eliminated (`given` holds null pointers) or given (the pointers of `given`:
+// the cells' equations then use the given velocities and the check adds no free-solid term recovered from `pressure`).
 // clang-tidy: the pressure, the blob pressures and the velocity are three arrays of the call, named for what they hold.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
-std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfBlobPressures(
+std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfRawArrays(
     const PressureEquations& equations,
-    const grid::CellValues<double>& pressure,
+    const double* pressure,
     const double* given_sealed_gas_pressure,
-    const grid::FaceValues<double>& velocity,
+    const double* velocity,
     const GivenMotion& given,
     const SolveSettings& settings,
     PressureBuffers& buffers
 ) {
-  if (const std::expected<void, PressureFailure> checked =
-          CheckInputsOfFlowImbalance(equations, pressure, velocity, settings, buffers);
-      !checked.has_value()) {
-    return std::unexpected(checked.error());
-  }
   PressureArrays& arrays = ToPressureArrays(buffers);
 #if defined(FLUIDITY_HAS_GPU)
   // The sums over a blob's connections read the connections listed by blob, which the build of the ladder may have
@@ -2430,41 +2426,27 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfBlobPres
   if (has_free_solids) {
     free_solid_outflow_rate = arrays.solve_vectors[kFreeSolidOutflowVector].data();
     if (const std::expected<void, PressureFailure> outflow =
-            ApplyFreeSolidOutflowRates(equations, pressure.data(), free_solid_outflow_rate, buffers);
+            ApplyFreeSolidOutflowRates(equations, pressure, free_solid_outflow_rate, buffers);
         !outflow.has_value()) {
       return std::unexpected(outflow.error());
     }
   }
 #if defined(FLUIDITY_HAS_GPU)
-  const std::expected<CellRates, PressureFailure> rates = ComputeIsOnGpu(equations) ? ComputeRatesOfCellsOnGpu(
-                                                                                          equations,
-                                                                                          pressure.data(),
-                                                                                          velocity.data(),
-                                                                                          free_solid_outflow_rate,
-                                                                                          given,
-                                                                                          settings,
-                                                                                          arrays,
-                                                                                          scratch
-                                                                                      )
-                                                                                    : ComputeRatesOfCellsOnCpu(
-                                                                                          equations,
-                                                                                          pressure.data(),
-                                                                                          velocity.data(),
-                                                                                          free_solid_outflow_rate,
-                                                                                          given,
-                                                                                          settings,
-                                                                                          scratch
-                                                                                      );
+  const std::expected<CellRates, PressureFailure> rates = ComputeIsOnGpu(equations)
+      ? ComputeRatesOfCellsOnGpu(
+            equations,
+            pressure,
+            velocity,
+            free_solid_outflow_rate,
+            given,
+            settings,
+            arrays,
+            scratch
+        )
+      : ComputeRatesOfCellsOnCpu(equations, pressure, velocity, free_solid_outflow_rate, given, settings, scratch);
 #else
-  const std::expected<CellRates, PressureFailure> rates = ComputeRatesOfCellsOnCpu(
-      equations,
-      pressure.data(),
-      velocity.data(),
-      free_solid_outflow_rate,
-      given,
-      settings,
-      scratch
-  );
+  const std::expected<CellRates, PressureFailure> rates =
+      ComputeRatesOfCellsOnCpu(equations, pressure, velocity, free_solid_outflow_rate, given, settings, scratch);
 #endif
   if (!rates.has_value()) {
     return std::unexpected(rates.error());
@@ -2488,18 +2470,11 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfBlobPres
   // Step 3b: the row of each sealed gas blob, from the pressure and the velocity alone. Not in the sums of the cells.
 #if defined(FLUIDITY_HAS_GPU)
   const std::expected<SealedGasRates, PressureFailure> gas_rates = ComputeIsOnGpu(equations)
-      ? ComputeRatesOfSealedGasBlobsOnGpu(
-            equations,
-            pressure.data(),
-            given_sealed_gas_pressure,
-            velocity.data(),
-            settings,
-            arrays
-        )
-      : ComputeRatesOfSealedGasBlobs(equations, pressure.data(), given_sealed_gas_pressure, velocity.data(), settings);
+      ? ComputeRatesOfSealedGasBlobsOnGpu(equations, pressure, given_sealed_gas_pressure, velocity, settings, arrays)
+      : ComputeRatesOfSealedGasBlobs(equations, pressure, given_sealed_gas_pressure, velocity, settings);
 #else
   const std::expected<SealedGasRates, PressureFailure> gas_rates =
-      ComputeRatesOfSealedGasBlobs(equations, pressure.data(), given_sealed_gas_pressure, velocity.data(), settings);
+      ComputeRatesOfSealedGasBlobs(equations, pressure, given_sealed_gas_pressure, velocity, settings);
 #endif
   if (!gas_rates.has_value()) {
     return std::unexpected(gas_rates.error());
@@ -2542,6 +2517,38 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfBlobPres
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
+// For this file only: CheckFlowImbalance with the pressure of each sealed gas blob recovered from `pressure` (null
+// `given_sealed_gas_pressure`) or read from `given_sealed_gas_pressure`, and with the material faces and the free
+// solids eliminated or given (see CheckFlowImbalanceOfRawArrays), once the arrays are checked to be grid values of the
+// equations.
+// clang-tidy: the pressure, the blob pressures and the velocity are three arrays of the call, named for what they hold.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfBlobPressures(
+    const PressureEquations& equations,
+    const grid::CellValues<double>& pressure,
+    const double* given_sealed_gas_pressure,
+    const grid::FaceValues<double>& velocity,
+    const GivenMotion& given,
+    const SolveSettings& settings,
+    PressureBuffers& buffers
+) {
+  if (const std::expected<void, PressureFailure> checked =
+          CheckInputsOfFlowImbalance(equations, pressure, velocity, settings, buffers);
+      !checked.has_value()) {
+    return std::unexpected(checked.error());
+  }
+  return CheckFlowImbalanceOfRawArrays(
+      equations,
+      pressure.data(),
+      given_sealed_gas_pressure,
+      velocity.data(),
+      given,
+      settings,
+      buffers
+  );
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
 }  // namespace
 
 std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
@@ -2552,6 +2559,37 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
     PressureBuffers& buffers
 ) {
   return CheckFlowImbalanceOfBlobPressures(equations, pressure, nullptr, velocity, kNothingGiven, settings, buffers);
+}
+
+std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfArrays(
+    const PressureEquations& equations,
+    const double* pressure,
+    const double* velocity,
+    const SolveSettings& settings,
+    PressureBuffers& buffers
+) {
+  if (!ComputeAreEquationsCurrent(equations)) {
+    return BuildFailure(PressureError::kWrongStageOrder, static_cast<double>(equations.build_number));
+  }
+  if (const std::expected<void, PressureFailure> checked = CheckBuffersHoldEquations(equations, buffers);
+      !checked.has_value()) {
+    return std::unexpected(checked.error());
+  }
+  const PressureArrays& arrays = ToPressureArrays(buffers);
+  const bool is_scratch_given = pressure == nullptr || velocity == nullptr
+      || ComputeIsScratchVector(arrays, kRightSideByEquationVector, pressure)
+      || ComputeIsScratchVector(arrays, kRightSideByEquationVector, velocity);
+  const bool is_max_rate_valid =
+      math::IsFinite(settings.max_volume_error_rate) && settings.max_volume_error_rate >= 0.0;
+  const bool is_jump_fraction_valid =
+      math::IsFinite(settings.jump_error_fraction) && settings.jump_error_fraction >= 0.0;
+  if (is_scratch_given || !is_max_rate_valid || !is_jump_fraction_valid) {
+    return BuildFailure(PressureError::kBadInput);
+  }
+  if (equations.arrays->run_on != RunOn::kCpu) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
+  return CheckFlowImbalanceOfRawArrays(equations, pressure, nullptr, velocity, kNothingGiven, settings, buffers);
 }
 
 std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
@@ -2652,6 +2690,44 @@ std::expected<void, PressureFailure> ApplyZeroMeanToSealedBlobs(
 }
 
 std::expected<void, PressureFailure>
+ComputeOffsetsOfSealedBlobs(const PressureEquations& equations, const double* pressure, PressureBuffers& buffers) {
+  if (const std::expected<void, PressureFailure> checked = CheckBuffersHoldEquations(equations, buffers);
+      !checked.has_value()) {
+    return checked;
+  }
+  PressureArrays& arrays = ToPressureArrays(buffers);
+  const auto blob_count = static_cast<std::uint32_t>(equations.blobs.size());
+  double* shifts = arrays.solve_vectors[kVolumeErrorVector].data();
+  // Steps: 1 the mean pressure of each kSealed blob, kept in `shifts`  2 the mean carried pressure  3 the shift of each
+  // blob, mean carried minus mean pressure
+  if (const std::expected<void, PressureFailure> means =
+          ApplyMeansOfSealedBlobs(equations, pressure, ValueSource::kGivenValues, arrays);
+      !means.has_value()) {
+    return means;
+  }
+  for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
+    shifts[blob] = arrays.group_totals.data()[blob];
+  }
+  if (const std::expected<void, PressureFailure> means =
+          ApplyMeansOfSealedBlobs(equations, pressure, ValueSource::kCarriedPressure, arrays);
+      !means.has_value()) {
+    return means;
+  }
+  for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
+    if (equations.blobs[blob].blob_class != BlobClass::kSealed) {
+      continue;
+    }
+    shifts[blob] = arrays.group_totals.data()[blob] - shifts[blob];
+    if (!math::IsFinite(shifts[blob])) {
+      return std::unexpected(
+          ToEquationItemFailure(PressureError::kNotFinite, shifts[blob], equations.blobs[blob].first_cell_index.value)
+      );
+    }
+  }
+  return {};
+}
+
+std::expected<void, PressureFailure>
 ApplyPressureOffset(const PressureEquations& equations, grid::CellValues<double>& pressure, PressureBuffers& buffers) {
   if (const std::expected<void, PressureFailure> checked = CheckEquationsAndArrays(equations, pressure);
       !checked.has_value()) {
@@ -2673,32 +2749,13 @@ ApplyPressureOffset(const PressureEquations& equations, grid::CellValues<double>
 #endif
   const EquationArrays& record = *equations.arrays;
   const auto blob_count = static_cast<std::uint32_t>(equations.blobs.size());
-  double* shifts = arrays.solve_vectors[kVolumeErrorVector].data();
-  // Steps: 1 the mean pressure of each kSealed blob, kept in `shifts`  2 the mean carried pressure  3 the shift of each
-  // blob, mean carried minus mean pressure  4 write the shifts to the pressure and to the blobs
-  if (const std::expected<void, PressureFailure> means =
-          ApplyMeansOfSealedBlobs(equations, pressure.data(), ValueSource::kGivenValues, arrays);
-      !means.has_value()) {
-    return means;
-  }
-  for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
-    shifts[blob] = arrays.group_totals.data()[blob];
-  }
-  if (const std::expected<void, PressureFailure> means =
-          ApplyMeansOfSealedBlobs(equations, pressure.data(), ValueSource::kCarriedPressure, arrays);
-      !means.has_value()) {
-    return means;
-  }
-  for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
-    if (equations.blobs[blob].blob_class != BlobClass::kSealed) {
-      continue;
-    }
-    shifts[blob] = arrays.group_totals.data()[blob] - shifts[blob];
-    if (!math::IsFinite(shifts[blob])) {
-      return std::unexpected(
-          ToEquationItemFailure(PressureError::kNotFinite, shifts[blob], equations.blobs[blob].first_cell_index.value)
-      );
-    }
+  const double* shifts = arrays.solve_vectors[kVolumeErrorVector].data();
+  // Steps: 1 the shift of each kSealed blob (ComputeOffsetsOfSealedBlobs)  2 write the shifts to the pressure and to
+  // the blobs
+  if (const std::expected<void, PressureFailure> offsets =
+          ComputeOffsetsOfSealedBlobs(equations, pressure.data(), buffers);
+      !offsets.has_value()) {
+    return offsets;
   }
   for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
     const CellEquation& equation = record.cell_equations[equation_index];

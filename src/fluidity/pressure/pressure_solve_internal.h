@@ -15,8 +15,9 @@
 //   The lists that the GPU half gathers the pushes by are built here once, on the CPU, from the sorted pushes and the
 //   first equation of each cell block, so the build of the equations and the tests build the same lists.
 //
-// Owns:    ApplyOperatorToDirection, ApplyFreeSolidOutflowRates, OnIterationDone, ApplyOnIterationDone,
-//          FreeSolidLists, BuildFreeSolidLists, BuildBlobConnectionListsOfEquations, CheckFreeSolidPushes
+// Owns:    ApplyOperatorToDirection, ApplyFreeSolidOutflowRates, CheckFlowImbalanceOfArrays,
+//          ComputeOffsetsOfSealedBlobs, OnIterationDone, ApplyOnIterationDone, FreeSolidLists, BuildFreeSolidLists,
+//          BuildBlobConnectionListsOfEquations, CheckFreeSolidPushes
 // Uses:    CPU-only guard (base/cpu_only.h), PressureEquations (pressure/pressure_equations.h), PressureBuffers
 //          (pressure/pressure_buffers.h), PressureFailure (pressure/pressure_error.h), FreeSolidPush
 //          (pressure/pressure_equation_types.h)
@@ -43,6 +44,7 @@
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_solve.h"
 
 namespace fluidity::pressure {
 
@@ -191,11 +193,42 @@ std::expected<void, PressureFailure> ApplyFreeSolidOutflowRates(
     PressureBuffers& buffers
 );
 
+// The stop rule of CheckFlowImbalance (design step 21) on arrays that are not grid values: `pressure` (Pa, by cell
+// place) and `velocity` (m/s along +axis, by face place, the velocity after pressure at every connection). The solve in
+// batches checks its candidate pressure and velocity with it, so that nothing is written to the caller's arrays before
+// the check has passed. The report, the failures and the scratch are those of CheckFlowImbalance
+// (pressure/flow_imbalance.h). Requires: `equations` is the last build on `buffers`, on the CPU; `pressure` holds one
+// double for every cell place and
+//   `velocity` one for every face place; neither is a scratch vector 2 to 6 of `buffers`; the sealed gas pressures are
+//   recovered from `pressure`.
+// Fails: as CheckFlowImbalance, with kBadInput for a null array and no check of a grid version.
+std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfArrays(
+    const PressureEquations& equations,
+    const double* pressure,
+    const double* velocity,
+    const SolveSettings& settings,
+    PressureBuffers& buffers
+);
+
+// Computes the shift of each kSealed blob of `equations` (Pa) that ApplyPressureOffset adds to its pressure: the mean
+// carried pressure of the blob less the mean of `pressure` over it, each mean the volume-weighted sum of the per-block
+// rule of design step 20. The shifts are left in solve vector 6 of `buffers`, by blob index (the entry of another blob
+// class is not a shift); nothing is written to `pressure`, to the blobs or to any output. ApplyPressureOffset calls
+// this and then adds the shifts, so the solve in batches can add them while it writes its outputs. Requires:
+// `equations` is the last build on `buffers`, on the CPU; `pressure` holds one double for every cell place
+//   and is neither solve vector 6 nor a scratch of the means.
+// Fails: kBadInput   `buffers` does not hold `equations`, or a scratch array is too short
+//        kNotFinite  a mean or a shift that is not finite (cell_index the first cell of the blob)
+std::expected<void, PressureFailure>
+ComputeOffsetsOfSealedBlobs(const PressureEquations& equations, const double* pressure, PressureBuffers& buffers);
+
 // A test seam of SolvePressure, named after its event. It is for the CPU solve only: the GPU solve keeps the error on
 // the GPU and never calls it. After every iteration the solve calls the callback, when one is set, with the number of
 // iterations done so far and the error the iteration keeps (m3/s, one double for every cell place, the equation cells
 // only). The callback may change that error, as a solver whose kept error drifts from b - A p would: the solve then
-// tests the changed error. No cost when none is set: one test of a null pointer for each iteration.
+// tests the changed error. No cost when none is set: one test of a null pointer for each iteration. The solve in
+// batches takes the step of an iteration at the start of the next sweep, so it calls the callback then, before the test
+// of the running error, which is the same error, and with a callback set it does not fuse its sweeps A and B.
 using OnIterationDone = void (*)(void* context, int iteration_count, double* kept_error);
 
 // Sets the callback of the next solves, with the `context` it gets, or clears it when `callback` is null. For tests

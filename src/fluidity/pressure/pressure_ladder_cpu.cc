@@ -25,6 +25,7 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_ladder.h"
 #include "fluidity/pressure/pressure_ladder_steps.h"
+#include "fluidity/pressure/pressure_ladder_sweeps.h"
 #include "fluidity/pressure/solve_batches.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
 
@@ -998,17 +999,6 @@ std::expected<void, PressureFailure> BuildDirectSolves(const LadderBuild& build)
 // For this file only: the face places of one block.
 inline constexpr std::uint32_t kFacePlacesInBlock = static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
 
-// For this file only: the items that the range of one batch stores: its blocks, the equations of its blocks (ascending,
-// contiguous: the equations are numbered by block) and the connections whose face place lies in its blocks.
-struct BatchItems {
-  std::uint32_t first_block = 0;
-  std::uint32_t end_block = 0;
-  std::uint32_t first_equation = 0;
-  std::uint32_t end_equation = 0;
-  std::uint32_t first_connection = 0;
-  std::uint32_t end_connection = 0;
-};
-
 // For this file only: the index of the first connection whose face place is in block `block` or after it. The
 // connections ascend by face place, so this is a binary search; the block past the last gives the connection count.
 std::uint32_t FindFirstConnectionOfBlock(const PressureArrays& arrays, std::uint32_t block) {
@@ -1368,23 +1358,6 @@ std::expected<int, PressureFailure> BuildRungs(LadderBuild& build) {
 }
 
 // ---- One pass down and up ----
-
-// For this file only: everything one pass reads and writes, so the stages take one argument. The vectors of a rung are
-// the cells of the rung in one array: rung 0 (by equation) first, then each rung above after the equations, at its
-// first_cell.
-struct LadderPass {
-  const PressureEquations* equations = nullptr;
-  PressureArrays* arrays = nullptr;
-  const double* connection_scale = nullptr;  // By face place, or null for 1.
-  std::uint32_t equation_count = 0;
-  std::uint32_t rung_count = 0;
-  std::uint32_t blob_count = 0;
-  double* corrections = nullptr;  // Pa, the vectors of the rungs (ladder_corrections).
-  double* errors = nullptr;  // m3/s, the vectors of the rungs (ladder_errors).
-  double* diagonals = nullptr;  // m3/(Pa s), of the cells of one rung (block_partials).
-  double* equations_of_corrections = nullptr;  // m3/s, of the cells of one rung (group_totals).
-  const std::uint32_t* equation_counts_of_blobs = nullptr;  // By blob: its equations on rung 0.
-};
 
 // For this file only: the place of the first cell of `rung` in the vectors of the rungs.
 std::uint32_t ComputeFirstPlaceOfRung(const LadderPass& pass, std::uint32_t rung) {
@@ -1897,9 +1870,22 @@ double FindRungZeroDiagonal(const BatchedPass& run, std::uint32_t equation_index
   return std::bit_cast<double>(run.diagonal_words[equation_index]);
 }
 
+// For this file only: the diagonal of rung 0 of each equation of the batch, by the sums of its connections
+// (block_partials holds them while the batch visits and is free after), kept as the bits of doubles in air_pocket_keys.
+void ApplyDiagonalsOfBatch(
+    const BatchedPass& run,
+    const BatchItems& items,
+    std::span<const grid::CellBlockIndex> loaded_blocks
+) {
+  const LadderPass& pass = *run.pass;
+  ApplyRungZeroDiagonalsOfBatch(*pass.arrays, pass.connection_scale, loaded_blocks, items, pass.diagonals);
+  for (std::uint32_t equation_index = items.first_equation; equation_index < items.end_equation; ++equation_index) {
+    run.diagonal_words[equation_index] = std::bit_cast<std::uint64_t>(pass.diagonals[equation_index]);
+  }
+}
+
 // For this file only: pass sweep 1 (stage 1, first part): checks the volume error of every equation of each batch, and
-// writes the diagonal of rung 0 of each equation of the batch, by the sums of its connections (block_partials holds
-// them while the batch visits and is free after).
+// writes the diagonal of rung 0 of each equation of the batch (ApplyDiagonalsOfBatch).
 std::expected<void, PressureFailure> ApplyFirstSweep(const BatchedPass& run) {
   const LadderPass& pass = *run.pass;
   const PressureArrays& arrays = *pass.arrays;
@@ -1913,11 +1899,7 @@ std::expected<void, PressureFailure> ApplyFirstSweep(const BatchedPass& run) {
             !checked.has_value()) {
           return checked;
         }
-        ApplyRungZeroDiagonalsOfBatch(arrays, pass.connection_scale, loaded_blocks, items, pass.diagonals);
-        for (std::uint32_t equation_index = items.first_equation; equation_index < items.end_equation;
-             ++equation_index) {
-          run.diagonal_words[equation_index] = std::bit_cast<std::uint64_t>(pass.diagonals[equation_index]);
-        }
+        ApplyDiagonalsOfBatch(run, items, loaded_blocks);
         return {};
       }
   );
@@ -1937,42 +1919,50 @@ double ComputeDownCorrectionOfEquation(const BatchedPass& run, std::uint32_t equ
   );
 }
 
-// For this file only: pass sweep 2 (stages 1 to 3 on rung 0): each batch writes the error and the weighted Jacobi
-// correction down of its equations (into the vectors of rung 0), applies the equations of rung 0 to the corrections of
-// its equations and of the equations around them (computed again from the error and the diagonal, which every batch
-// can read), and adds the remaining error of each equation into the error of its coarse cell on rung 1. A coarse cell's
-// members lie in one block, so one batch adds all its terms, in ascending member. Requires: the errors of rung 1 are 0.
-std::expected<void, PressureFailure> ApplySecondSweep(const BatchedPass& run) {
+// For this file only: the body of pass sweep 2 for one batch (stages 1 to 3 on rung 0): writes the error and the
+// weighted Jacobi correction down of its equations (into the vectors of rung 0), applies the equations of rung 0 to the
+// corrections of its equations and of the equations around them (computed again from the error and the diagonal, which
+// every batch can read), and adds the remaining error of each equation into the error of its coarse cell on rung 1. A
+// coarse cell's members lie in one block, so one batch adds all its terms, in ascending member. Requires: the errors of
+// rung 1 are 0.
+void ApplyDownOfBatch(
+    const BatchedPass& run,
+    const BatchItems& items,
+    std::span<const grid::CellBlockIndex> loaded_blocks
+) {
   const LadderPass& pass = *run.pass;
-  const PressureArrays& arrays = *pass.arrays;
   double* coarse_errors = pass.errors + ComputeFirstPlaceOfRung(pass, 1);
+  ApplyRungZeroEquationsOfBatch(
+      pass,
+      loaded_blocks,
+      items,
+      [&](std::uint32_t equation_index) {
+        return FindRungZeroDiagonal(run, equation_index);
+      },
+      [&](std::uint32_t equation_index) {
+        return ComputeDownCorrectionOfEquation(run, equation_index);
+      },
+      pass.diagonals
+  );
+  for (std::uint32_t equation_index = items.first_equation; equation_index < items.end_equation; ++equation_index) {
+    const double error = ComputeErrorOfEquation(pass, run.volume_error, equation_index);
+    pass.errors[equation_index] = error;
+    pass.corrections[equation_index] = ComputeDownCorrectionOfEquation(run, equation_index);
+    const std::uint32_t coarse_cell = FindCoarseCellOfCell(pass, 0, equation_index);
+    if (coarse_cell != kNoCoarseCell) {
+      coarse_errors[coarse_cell] += ComputeRemainingError(error, pass.diagonals[equation_index]);
+    }
+  }
+}
+
+// For this file only: pass sweep 2: ApplyDownOfBatch for each batch.
+std::expected<void, PressureFailure> ApplySecondSweep(const BatchedPass& run) {
   return ApplySweep(
-      arrays,
+      *run.pass->arrays,
       *run.batches,
       [&](const BatchItems& items,
           std::span<const grid::CellBlockIndex> loaded_blocks) -> std::expected<void, PressureFailure> {
-        ApplyRungZeroEquationsOfBatch(
-            pass,
-            loaded_blocks,
-            items,
-            [&](std::uint32_t equation_index) {
-              return FindRungZeroDiagonal(run, equation_index);
-            },
-            [&](std::uint32_t equation_index) {
-              return ComputeDownCorrectionOfEquation(run, equation_index);
-            },
-            pass.diagonals
-        );
-        for (std::uint32_t equation_index = items.first_equation; equation_index < items.end_equation;
-             ++equation_index) {
-          const double error = ComputeErrorOfEquation(pass, run.volume_error, equation_index);
-          pass.errors[equation_index] = error;
-          pass.corrections[equation_index] = ComputeDownCorrectionOfEquation(run, equation_index);
-          const std::uint32_t coarse_cell = FindCoarseCellOfCell(pass, 0, equation_index);
-          if (coarse_cell != kNoCoarseCell) {
-            coarse_errors[coarse_cell] += ComputeRemainingError(error, pass.diagonals[equation_index]);
-          }
-        }
+        ApplyDownOfBatch(run, items, loaded_blocks);
         return {};
       }
   );
@@ -1990,45 +1980,49 @@ double ComputeSpreadCorrectionOfEquation(const LadderPass& pass, std::uint32_t e
   return correction;
 }
 
-// For this file only: pass sweep 3 (stage 5 on rung 0, then the check of stage 6): each batch spreads the corrections
-// of the coarse cells to its equations, applies the equations of rung 0 to the spread corrections of its equations and
-// of the equations around them, makes the weighted Jacobi pass up, checks that the result is finite, and writes the
-// result of its equations over their errors in the vector of rung 0 (the error of an equation is read only by the
-// batch that holds it, and the corrections that the others read are not changed). The remaining error of the equations
-// of the batch is those errors, which sweep 2 wrote.
-std::expected<void, PressureFailure> ApplyThirdSweep(const BatchedPass& run) {
+// For this file only: the body of pass sweep 3 for one batch (stage 5 on rung 0, then the check of stage 6): spreads
+// the corrections of the coarse cells to its equations, applies the equations of rung 0 to the spread corrections of
+// its equations and of the equations around them, makes the weighted Jacobi pass up, checks that the result is finite,
+// and writes the result of its equations over their errors in the vector of rung 0 (the error of an equation is read
+// only by the batch that holds it, and the corrections that the others read are not changed). The remaining error of
+// the equations of the batch is those errors, which sweep 2 wrote.
+std::expected<void, PressureFailure>
+ApplyUpOfBatch(const BatchedPass& run, const BatchItems& items, std::span<const grid::CellBlockIndex> loaded_blocks) {
   const LadderPass& pass = *run.pass;
-  const PressureArrays& arrays = *pass.arrays;
+  ApplyRungZeroEquationsOfBatch(
+      pass,
+      loaded_blocks,
+      items,
+      [&](std::uint32_t equation_index) {
+        return FindRungZeroDiagonal(run, equation_index);
+      },
+      [&](std::uint32_t equation_index) {
+        return ComputeSpreadCorrectionOfEquation(pass, equation_index);
+      },
+      pass.diagonals
+  );
+  for (std::uint32_t equation_index = items.first_equation; equation_index < items.end_equation; ++equation_index) {
+    const double spread = ComputeSpreadCorrectionOfEquation(pass, equation_index);
+    pass.errors[equation_index] = ComputeIsSmoothed(pass, 0, equation_index)
+        ? ComputeJacobiUpCorrection(
+              spread,
+              pass.errors[equation_index],
+              pass.diagonals[equation_index],
+              FindRungZeroDiagonal(run, equation_index)
+          )
+        : spread;
+  }
+  return CheckCorrectionsAreFinite(pass, pass.errors, items.first_equation, items.end_equation);
+}
+
+// For this file only: pass sweep 3: ApplyUpOfBatch for each batch.
+std::expected<void, PressureFailure> ApplyThirdSweep(const BatchedPass& run) {
   return ApplySweep(
-      arrays,
+      *run.pass->arrays,
       *run.batches,
       [&](const BatchItems& items,
           std::span<const grid::CellBlockIndex> loaded_blocks) -> std::expected<void, PressureFailure> {
-        ApplyRungZeroEquationsOfBatch(
-            pass,
-            loaded_blocks,
-            items,
-            [&](std::uint32_t equation_index) {
-              return FindRungZeroDiagonal(run, equation_index);
-            },
-            [&](std::uint32_t equation_index) {
-              return ComputeSpreadCorrectionOfEquation(pass, equation_index);
-            },
-            pass.diagonals
-        );
-        for (std::uint32_t equation_index = items.first_equation; equation_index < items.end_equation;
-             ++equation_index) {
-          const double spread = ComputeSpreadCorrectionOfEquation(pass, equation_index);
-          pass.errors[equation_index] = ComputeIsSmoothed(pass, 0, equation_index)
-              ? ComputeJacobiUpCorrection(
-                    spread,
-                    pass.errors[equation_index],
-                    pass.diagonals[equation_index],
-                    FindRungZeroDiagonal(run, equation_index)
-                )
-              : spread;
-        }
-        return CheckCorrectionsAreFinite(pass, pass.errors, items.first_equation, items.end_equation);
+        return ApplyUpOfBatch(run, items, loaded_blocks);
       }
   );
 }
@@ -3607,15 +3601,9 @@ std::expected<int, PressureFailure> BuildPressureLadder(
 
 namespace {
 
-// For this file only: one pass down and up the ladder on the CPU, once the checks are done: reads `volume_error` and
-// writes `pressure_change`, one double per cell place each, which may be one array.
-std::expected<void, PressureFailure> ApplyPassOnCpu(
-    const PressureEquations& equations,
-    PressureArrays& arrays,
-    SolveBatches* batches,
-    const double* volume_error,
-    double* pressure_change
-) {
+// For this file only: the pass over the ladder `arrays` hold for `equations`: the vectors of the ladder and the scratch
+// of the pass, and the number of equations of each blob on rung 0 (written to equation_blob_destinations).
+LadderPass BuildLadderPass(const PressureEquations& equations, PressureArrays& arrays) {
   const BuiltLadder& ladder = arrays.built_ladder;
   LadderPass pass;
   pass.equations = &equations;
@@ -3636,6 +3624,19 @@ std::expected<void, PressureFailure> ApplyPassOnCpu(
     ++equation_counts_of_blobs[arrays.cell_equations.data()[equation_index].blob_index];
   }
   pass.equation_counts_of_blobs = equation_counts_of_blobs;
+  return pass;
+}
+
+// For this file only: one pass down and up the ladder on the CPU, once the checks are done: reads `volume_error` and
+// writes `pressure_change`, one double per cell place each, which may be one array.
+std::expected<void, PressureFailure> ApplyPassOnCpu(
+    const PressureEquations& equations,
+    PressureArrays& arrays,
+    SolveBatches* batches,
+    const double* volume_error,
+    double* pressure_change
+) {
+  const LadderPass pass = BuildLadderPass(equations, arrays);
   if (batches != nullptr) {
     if (const std::expected<void, PressureFailure> batched = ApplyPassOnCpuInBatches(pass, *batches, volume_error);
         !batched.has_value()) {
@@ -3827,5 +3828,105 @@ std::expected<void, PressureFailure> ApplyPressureLadderOnFailureKey(
 }
 
 // NOLINTEND(misc-const-correctness)
+
+// ---- The pass in the sweeps of a solve in batches (pressure/pressure_ladder_sweeps.h) ----
+
+namespace {
+
+// For this file only: the diagonals' words, the error and the pass of the steps below, with no batches: the solve loads
+// the batches itself.
+BatchedPass BuildBatchedPassOfSweeps(const LadderPass& pass, const double* volume_error) {
+  return {
+      .pass = &pass,
+      .batches = nullptr,
+      .volume_error = volume_error,
+      .diagonal_words = pass.arrays->air_pocket_keys.data(),
+  };
+}
+
+}  // namespace
+
+std::expected<LadderPass, PressureFailure>
+BuildLadderPassInSweeps(const PressureEquations& equations, PressureBuffers& buffers) {
+  const SolveBatches* batches = FindSolveBatches(buffers);
+  if (batches == nullptr || buffers.run_on() != RunOn::kCpu) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
+  if (const std::expected<void, PressureFailure> cut = CheckBatchesOfLadder(equations, buffers); !cut.has_value()) {
+    return std::unexpected(cut.error());
+  }
+  if (const std::expected<void, PressureFailure> staged = CheckStageOfPass(equations, buffers); !staged.has_value()) {
+    return std::unexpected(staged.error());
+  }
+  if (const std::expected<void, PressureFailure> scratch = CheckScratchOfPass(equations, buffers);
+      !scratch.has_value()) {
+    return std::unexpected(scratch.error());
+  }
+  return BuildLadderPass(equations, ToPressureArrays(buffers));
+}
+
+BatchItems FindBatchItemsOfRange(const LadderPass& pass, grid::CellBlockRange range) {
+  return FindItemsOfRange(*pass.arrays, range);
+}
+
+void ApplyLadderDiagonalsOfBatch(
+    const LadderPass& pass,
+    const BatchItems& items,
+    std::span<const grid::CellBlockIndex> loaded_blocks
+) {
+  ApplyDiagonalsOfBatch(BuildBatchedPassOfSweeps(pass, nullptr), items, loaded_blocks);
+}
+
+std::expected<void, PressureFailure>
+ApplyLadderSharesOfSealedBlobs(const LadderPass& pass, const double* volume_error) {
+  return ApplySharesOfSealedBlobs(pass, volume_error);
+}
+
+void ApplyLadderZeroCoarseErrors(const LadderPass& pass) {
+  if (pass.equation_count == 0) {
+    return;
+  }
+  double* coarse_errors = pass.errors + ComputeFirstPlaceOfRung(pass, 1);
+  for (std::uint32_t coarse_cell = 0; coarse_cell < ComputeCellCountOfRung(pass, 1); ++coarse_cell) {
+    coarse_errors[coarse_cell] = 0.0;
+  }
+}
+
+void ApplyLadderDownOfBatch(
+    const LadderPass& pass,
+    const double* volume_error,
+    const BatchItems& items,
+    std::span<const grid::CellBlockIndex> loaded_blocks
+) {
+  ApplyDownOfBatch(BuildBatchedPassOfSweeps(pass, volume_error), items, loaded_blocks);
+}
+
+std::expected<void, PressureFailure> ApplyLadderCoarseRungs(const LadderPass& pass) {
+  for (std::uint32_t rung = 1; rung < pass.rung_count && pass.equation_count > 0; ++rung) {
+    if (const std::expected<void, PressureFailure> down = ApplyPassDownAtRung(pass, rung); !down.has_value()) {
+      return down;
+    }
+  }
+  for (std::uint32_t rung = pass.equation_count > 0 ? pass.rung_count : 0; rung > 1; --rung) {
+    ApplyPassUpAtRung(pass, rung - 1);
+  }
+  return {};
+}
+
+std::expected<void, PressureFailure> ApplyLadderUpOfBatch(
+    const LadderPass& pass,
+    const BatchItems& items,
+    std::span<const grid::CellBlockIndex> loaded_blocks
+) {
+  return ApplyUpOfBatch(BuildBatchedPassOfSweeps(pass, nullptr), items, loaded_blocks);
+}
+
+std::expected<void, PressureFailure> ApplyLadderMeansOfSealedBlobs(const LadderPass& pass) {
+  return ApplyMeansOfSealedBlobs(pass, pass.errors);
+}
+
+double ComputeLadderCorrectionOfEquation(const LadderPass& pass, std::uint32_t equation_index) {
+  return ComputeResultOfEquation(pass, equation_index, pass.errors[equation_index]);
+}
 
 }  // namespace fluidity::pressure
