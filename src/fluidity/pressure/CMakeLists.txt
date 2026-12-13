@@ -522,6 +522,8 @@ fluidity_add_test_library(
   testing/open_sea_relaxation_scenes.cc
   testing/pressure_scenes.cc
   testing/scene_runs.cc
+  testing/sealed_gas_box_scene.cc
+  testing/snow_layer_scene.cc
   testing/snapshot_mark_reference.cc
   testing/volume_correction_scenes.cc
   LINKS

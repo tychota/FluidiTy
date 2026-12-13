@@ -32,6 +32,7 @@
 #include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/testing/coupling_scene_steps.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
+#include "fluidity/pressure/testing/snow_layer_scene.h"
 
 namespace fluidity::pressure {
 namespace {
@@ -84,81 +85,11 @@ void ApplyGravityToVelocity(EquationScene& scene, std::span<const double> carrie
 
 // ---- Water on a snow layer ----
 
-constexpr double kRestCellWidth = 0.05;  // m.
-constexpr grid::CellCoord kRestCellCount{.x = 4, .y = 4, .z = 8};
-constexpr double kSnowTopHeight = 0.1;  // m: the layer's top, on the lattice plane 2 cell widths up.
-constexpr double kWaterTopHeight = 0.3;  // m: H, the water surface.
+constexpr double kRestCellWidth = kCoarseSnowLayerGrid.cell_width;  // m.
 constexpr double kRestStepDuration = 0.01;  // s.
 constexpr double kSpringStiffness = 475.0;  // N/m, for each face of the layer.
-constexpr double kSnowDensity = 300.0;  // kg/m3.
 constexpr std::size_t kRestFaceCount = 16;
 constexpr int kRestStepCount = 500;
-
-// The context of the scene's two distance functions.
-struct RestGeometry {
-  contact::DomainBox box;  // The domain sides and floor.
-  double snow_top_height = 0;  // m.
-  double water_top_height = 0;  // m.
-  double snow_velocity = 0;  // m/s along +z, of the snow's top faces: 0 unless the layer is a driven solid.
-};
-
-// z - H: negative in the water.
-double ComputeDistanceBelowWaterTop(Vec3 position, const void* context) {
-  return position.z - static_cast<const RestGeometry*>(context)->water_top_height;
-}
-
-// The domain sides and floor, and the snow layer as the half space below its top: negative inside the layer.
-double ComputeDistanceToWallsAndSnow(Vec3 position, const void* context) {
-  const RestGeometry& layout = *static_cast<const RestGeometry*>(context);
-  return std::min(DistanceToOpenTopBox(position, &layout.box), position.z - layout.snow_top_height);
-}
-
-// The velocity of the snow's top faces: `snow_velocity` on the Z faces of the layer's top plane inside the domain
-// sides.
-double ComputeSnowTopVelocity(Vec3 face_position, Axis axis, const void* context) {
-  const RestGeometry& layout = *static_cast<const RestGeometry*>(context);
-  const bool is_snow_top_face = axis == Axis::kZ && std::abs(face_position.z - layout.snow_top_height) < 1e-9
-      && face_position.x > layout.box.low_corner.x && face_position.x < layout.box.high_corner.x
-      && face_position.y > layout.box.low_corner.y && face_position.y < layout.box.high_corner.y;
-  return is_snow_top_face ? layout.snow_velocity : 0.0;
-}
-
-RestGeometry BuildRestGeometry(double snow_velocity) {
-  const double width = kRestCellCount.x * kRestCellWidth;
-  return {
-      .box =
-          {
-              .low_corner = {.x = 0.0, .y = 0.0, .z = 0.0},
-              .high_corner = {.x = width, .y = width, .z = kRestCellCount.z * kRestCellWidth},
-          },
-      .snow_top_height = kSnowTopHeight,
-      .water_top_height = kWaterTopHeight,
-      .snow_velocity = snow_velocity,
-  };
-}
-
-// The scene of 4 x 4 x 8 cells of 0.05 m: water from the layer's top at z 0.1 m to z 0.3 m, over a solid half space
-// below z 0.1 m, in domain sides. `layout` must outlive the scene's building only.
-std::unique_ptr<EquationScene> BuildRestScene(const RestGeometry& layout) {
-  auto test_grid = BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, kRestCellWidth, kRestCellCount);
-  EXPECT_TRUE(test_grid.has_value());
-  if (!test_grid.has_value()) {
-    return nullptr;
-  }
-  auto scene = BuildEquationSceneFromFunctions(
-      std::move(*test_grid),
-      {
-          .distance_to_surface = ComputeDistanceBelowWaterTop,
-          .surface_context = &layout,
-          .distance_to_solid = ComputeDistanceToWallsAndSnow,
-          .solid_normal_velocity = ComputeSnowTopVelocity,
-          .solid_context = &layout,
-      },
-      {.max_blocking_material_faces = kRestFaceCount}
-  );
-  EXPECT_TRUE(scene.has_value());
-  return scene.has_value() ? std::move(*scene) : nullptr;
-}
 
 // The numbers of the water-on-snow scenes, each from the setup above, and the layer's state.
 struct RestSetup {
@@ -279,8 +210,8 @@ struct RestRunSettings {
 // solve gives the pressure and the layer's velocity after pressure; then x gains dt times that velocity.
 CoupledRun BuildCoupledRestRun(const RestSetup& setup, const RestRunSettings& settings) {
   CoupledRun run;
-  const RestGeometry layout = BuildRestGeometry(0.0);
-  std::unique_ptr<EquationScene> scene = BuildRestScene(layout);
+  const SnowLayerGeometry layout = BuildSnowLayerGeometry(0.0, kCoarseSnowLayerGrid);
+  std::unique_ptr<EquationScene> scene = BuildSnowLayerScene(layout, kCoarseSnowLayerGrid);
   if (scene == nullptr) {
     return run;
   }
@@ -365,8 +296,8 @@ LaggedRun BuildLaggedRestRun(const RestSetup& setup, const RestRunSettings& sett
   double snow_velocity = 0.0;
   std::vector<double> carried_velocity;
   for (int step = 0; step < settings.step_count; ++step) {
-    const RestGeometry layout = BuildRestGeometry(snow_velocity);
-    std::unique_ptr<EquationScene> scene = BuildRestScene(layout);
+    const SnowLayerGeometry layout = BuildSnowLayerGeometry(snow_velocity, kCoarseSnowLayerGrid);
+    std::unique_ptr<EquationScene> scene = BuildSnowLayerScene(layout, kCoarseSnowLayerGrid);
     if (scene == nullptr) {
       return run;
     }

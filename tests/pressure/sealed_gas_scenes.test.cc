@@ -16,24 +16,21 @@
 #include <memory>
 #include <numbers>
 #include <span>
-#include <utility>
 #include <vector>
 
-#include "fluidity/base/axis.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
-#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/pressure/pressure_equation_types.h"
-#include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/testing/coupling_scene_steps.h"
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
+#include "fluidity/pressure/testing/sealed_gas_box_scene.h"
 
 namespace fluidity::pressure {
 namespace {
@@ -47,173 +44,6 @@ namespace {
 const SolveSettings kSolveSettings = {.max_volume_error_rate = 1e-12};
 constexpr double kGravity = kEquationGravity;  // m/s2.
 constexpr double kWaterDensity = kEquationDensity;  // kg/m3.
-constexpr double kAtmosphere = 101325.0;  // Pa absolute.
-constexpr double kHeatRatio = 1.4;  // No unit.
-
-// ---- The box of water under a sealed gas pocket ----
-
-// The box of a scene: its sides and top are solid, its floor is solid or open, the water fills [water_bottom_height,
-// water_top_height] and the gas pocket is the rest of the box above the water.
-struct GasBoxLayout {
-  contact::DomainBox box;  // m: the domain.
-  double water_bottom_height = 0;  // m.
-  double water_top_height = 0;  // m.
-  bool has_floor = false;  // Whether the floor of the box is solid; else open to the air below.
-};
-
-// The distance from `position` to the flat rectangle of the box `low_corner`, `high_corner` that has no thickness on
-// one axis, m.
-double ComputeDistanceToRectangle(Vec3 position, Vec3 low_corner, Vec3 high_corner) {
-  const double along_x = std::max({low_corner.x - position.x, 0.0, position.x - high_corner.x});
-  const double along_y = std::max({low_corner.y - position.y, 0.0, position.y - high_corner.y});
-  const double along_z = std::max({low_corner.z - position.z, 0.0, position.z - high_corner.z});
-  return std::sqrt((along_x * along_x) + (along_y * along_y) + (along_z * along_z));
-}
-
-// z below the water top and above its bottom: negative in the water.
-double ComputeDistanceToWaterSurface(Vec3 position, const void* context) {
-  const GasBoxLayout& layout = *static_cast<const GasBoxLayout*>(context);
-  return std::max(layout.water_bottom_height - position.z, position.z - layout.water_top_height);
-}
-
-// The four side walls and the top of the box, and its floor when it has one: 0 on a wall, positive elsewhere.
-double ComputeDistanceToWalls(Vec3 position, const void* context) {
-  const GasBoxLayout& layout = *static_cast<const GasBoxLayout*>(context);
-  const Vec3 low = layout.box.low_corner;
-  const Vec3 high = layout.box.high_corner;
-  double distance = ComputeDistanceToRectangle(position, low, {.x = low.x, .y = high.y, .z = high.z});
-  distance = std::min(distance, ComputeDistanceToRectangle(position, {.x = high.x, .y = low.y, .z = low.z}, high));
-  distance = std::min(distance, ComputeDistanceToRectangle(position, low, {.x = high.x, .y = low.y, .z = high.z}));
-  distance = std::min(distance, ComputeDistanceToRectangle(position, {.x = low.x, .y = high.y, .z = low.z}, high));
-  distance = std::min(distance, ComputeDistanceToRectangle(position, {.x = low.x, .y = low.y, .z = high.z}, high));
-  if (layout.has_floor) {
-    distance = std::min(distance, ComputeDistanceToRectangle(position, low, {.x = high.x, .y = high.y, .z = low.z}));
-  }
-  return distance;
-}
-
-// The cell places that the arrays of a scene name, and the arrays themselves: the sealed blob of each gas cell and the
-// pressure of the tracked gas that the lagged reference gives.
-struct GasCells {
-  HeldCellValues<std::uint32_t> blob_of_cell;  // 0 in every gas cell, else kNoBlob.
-  HeldCellValues<double> pressure_above_background;  // Pa: 0 in every cell.
-  HeldCellValues<double> tracked_pressure;  // Pa above the atmosphere, in every gas cell.
-  HeldCellValues<std::uint8_t> holds_tracked_gas;  // 1 in every gas cell.
-  std::uint32_t first_cell_place = grid::kNoIndex;  // The lowest cell place of the gas.
-  std::vector<std::uint32_t> cell_places;  // Every gas cell, ascending.
-  std::vector<std::uint32_t> interface_places;  // The Z face places between the water's top layer and the gas.
-};
-
-// A scene with its gas.
-struct GasScene {
-  GasBoxLayout layout;
-  std::unique_ptr<EquationScene> scene;
-  std::unique_ptr<GasCells> gas;
-};
-
-// Builds the scene of `layout` on a grid of `cell_count` cells of `cell_width` m, and the arrays of its gas: every cell
-// above the water top and inside the box is a gas cell of the one blob. Null when a builder failed.
-std::unique_ptr<GasScene> BuildGasScene(const GasBoxLayout& layout, double cell_width, grid::CellCoord cell_count) {
-  auto result = std::make_unique<GasScene>();
-  result->layout = layout;
-  auto test_grid = BuildBoxGrid(RunOn::kCpu, {.x = 0.0, .y = 0.0, .z = 0.0}, cell_width, cell_count);
-  EXPECT_TRUE(test_grid.has_value());
-  if (!test_grid.has_value()) {
-    return nullptr;
-  }
-  auto scene = BuildEquationSceneFromFunctions(
-      std::move(*test_grid),
-      {
-          .distance_to_surface = ComputeDistanceToWaterSurface,
-          .surface_context = &result->layout,
-          .distance_to_solid = ComputeDistanceToWalls,
-          .solid_context = &result->layout,
-      },
-      {.max_sealed_gas_blobs = 1}
-  );
-  EXPECT_TRUE(scene.has_value());
-  if (!scene.has_value()) {
-    return nullptr;
-  }
-  result->scene = std::move(*scene);
-  const grid::StaggeredGrid& staggered_grid = result->scene->test_grid.grid;
-  auto blob_of_cell = BuildHeldCellValues<std::uint32_t>(staggered_grid, kNoBlob);
-  auto pressure_above_background = BuildHeldCellValues<double>(staggered_grid, 0.0);
-  auto tracked_pressure = BuildHeldCellValues<double>(staggered_grid, 0.0);
-  auto holds_tracked_gas = BuildHeldCellValues<std::uint8_t>(staggered_grid, std::uint8_t{0});
-  if (!blob_of_cell.has_value() || !pressure_above_background.has_value() || !tracked_pressure.has_value()
-      || !holds_tracked_gas.has_value()) {
-    return nullptr;
-  }
-  result->gas = std::make_unique<GasCells>();
-  GasCells& gas = *result->gas;
-  gas.blob_of_cell = std::move(*blob_of_cell);
-  gas.pressure_above_background = std::move(*pressure_above_background);
-  gas.tracked_pressure = std::move(*tracked_pressure);
-  gas.holds_tracked_gas = std::move(*holds_tracked_gas);
-
-  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
-  const std::size_t cell_place_count = std::size_t{staggered_grid.counts().cell_blocks} * grid::kCellPlacesPerBlock;
-  for (std::size_t place = 0; place < cell_place_count; ++place) {
-    const grid::CellPlaceIndex cell{static_cast<std::uint32_t>(place)};
-    if (!grid::ComputeIsActiveCellPlace(tables, cell)) {
-      continue;
-    }
-    const double centre_height = grid::ComputeCellCenter(tables, cell).z;
-    if (centre_height > layout.water_top_height && centre_height < layout.box.high_corner.z) {
-      gas.blob_of_cell.values.data()[place] = 0;
-      gas.holds_tracked_gas.values.data()[place] = 1;
-      gas.first_cell_place = std::min(gas.first_cell_place, cell.value);
-      gas.cell_places.push_back(cell.value);
-    }
-  }
-  const std::size_t face_place_count = std::size_t{staggered_grid.counts().cell_blocks} * grid::kFacePlacesPerBlock;
-  for (std::size_t place = 0; place < face_place_count; ++place) {
-    const grid::FacePlaceIndex face{static_cast<std::uint32_t>(place)};
-    if (tables.face_piece_kinds[place] != grid::FacePieceKind::kBetweenCells || grid::ToAxis(face) != Axis::kZ) {
-      continue;
-    }
-    const Vec3 position = grid::ComputeFacePosition(tables, face);
-    const bool is_inside_sides = position.x > layout.box.low_corner.x && position.x < layout.box.high_corner.x
-        && position.y > layout.box.low_corner.y && position.y < layout.box.high_corner.y;
-    if (is_inside_sides && std::abs(position.z - layout.water_top_height) < 1e-9) {
-      gas.interface_places.push_back(face.value);
-    }
-  }
-  return result;
-}
-
-// ---- One solve ----
-
-// How the gas enters one solve.
-enum class GasCoupling : std::uint8_t {
-  kSealedBlob,  // The gas is one more unknown of the solve.
-  kGivenPressure,  // The gas pressure is the pressure of tracked gas, as given by the caller.
-};
-
-// Builds the equations of `gas_scene` and solves them into `outputs`. `blob` is the sealed blob of kSealedBlob. The
-// step lasts `step_duration` seconds. Returns the face places that were connections, empty when a stage failed.
-std::vector<std::uint32_t> SolveStep(
-    GasScene& gas_scene,
-    GasCoupling coupling,
-    const SealedGasBlob& blob,
-    double step_duration,
-    SolveOutputs& outputs
-) {
-  EquationScene& scene = *gas_scene.scene;
-  const GasCells& gas = *gas_scene.gas;
-  EquationInputs inputs = scene.inputs();
-  inputs.geometry.step_duration = step_duration;
-  if (coupling == GasCoupling::kSealedBlob) {
-    inputs.sealed_gas_blobs = std::span<const SealedGasBlob>(&blob, 1);
-    inputs.sealed_gas_blob_of_cell = &gas.blob_of_cell.values;
-    inputs.gas_pressure_above_background = &gas.pressure_above_background.values;
-  } else {
-    inputs.gas_pressure_above_atmosphere = &gas.tracked_pressure.values;
-    inputs.holds_tracked_gas = &gas.holds_tracked_gas.values;
-  }
-  return SolveEquationInputs(scene, inputs, kSolveSettings, outputs).connection_pieces;
-}
 
 // ---- The column of water under a gas pocket ----
 
@@ -242,7 +72,7 @@ ColumnSetup ComputeColumnSetup() {
   // V = 0.0025 m2 x (0.4 - 0.25) m = 3.75e-4 m3.
   setup.gas_volume = setup.area * (box_height - kColumnWaterTopHeight);
   // k = 1.4 x 101325 Pa x (0.0025 m2)^2 / 3.75e-4 m3 = 2364.3 N/m: the gas pushes back with dp = -heat_ratio p0 dV / V.
-  setup.gas_stiffness = kHeatRatio * kAtmosphere * setup.area * setup.area / setup.gas_volume;
+  setup.gas_stiffness = kGasHeatRatio * kGasAtmosphere * setup.area * setup.area / setup.gas_volume;
   // omega = sqrt(2364.3 / 0.5) = 68.764 1/s.
   setup.angular_frequency = std::sqrt(setup.gas_stiffness / setup.water_mass);
   return setup;
@@ -304,8 +134,8 @@ ColumnRun BuildCoupledColumnRun(const ColumnSetup& setup, const ColumnRunSetting
   SealedGasBlob blob = {
       .first_cell_index = {.value = gas.first_cell_place},
       .gas_volume = setup.gas_volume,
-      .background_pressure = kAtmosphere,
-      .heat_ratio = kHeatRatio,
+      .background_pressure = kGasAtmosphere,
+      .heat_ratio = kGasHeatRatio,
       .pressure_above_atmosphere = 0.0,
       .heat_volume_rate = 0.0,
       .boundary_volume_rate = 0.0,
@@ -317,7 +147,7 @@ ColumnRun BuildCoupledColumnRun(const ColumnSetup& setup, const ColumnRunSetting
   for (int step = 0; step < settings.step_count; ++step) {
     ApplyVelocityBeforePressure(*gas_scene->scene, carried_velocity, {.start_velocity = settings.start_velocity});
     const std::vector<std::uint32_t> connections =
-        SolveStep(*gas_scene, GasCoupling::kSealedBlob, blob, settings.step_duration, *outputs);
+        SolveGasStep(*gas_scene, GasCoupling::kSealedBlob, blob, settings.step_duration, kSolveSettings, *outputs);
     if (connections.empty()) {
       return run;
     }
@@ -326,7 +156,7 @@ ColumnRun BuildCoupledColumnRun(const ColumnSetup& setup, const ColumnRunSetting
     const double gas_pressure = outputs->sealed_gas_pressure[0];
     blob.gas_volume = gas_volume;
     blob.pressure_above_atmosphere = gas_pressure;
-    blob.background_pressure = kAtmosphere + gas_pressure;
+    blob.background_pressure = kGasAtmosphere + gas_pressure;
     carried_velocity = CopyConnectionVelocity(staggered_grid, *outputs, connections);
     run.velocity.push_back(velocity);
     run.displacement.push_back((setup.gas_volume - gas_volume) / setup.area);
@@ -356,20 +186,26 @@ ColumnRun BuildLaggedColumnRun(const ColumnSetup& setup, const ColumnRunSettings
   run.velocity.push_back(settings.start_velocity);
   run.displacement.push_back(0.0);
   double gas_volume = setup.gas_volume;  // m3.
-  double gas_pressure = kAtmosphere;  // Pa absolute.
+  double gas_pressure = kGasAtmosphere;  // Pa absolute.
   for (int step = 0; step < settings.step_count; ++step) {
     for (const std::uint32_t place : gas.cell_places) {
-      gas.tracked_pressure.values.data()[place] = gas_pressure - kAtmosphere;
+      gas.tracked_pressure.values.data()[place] = gas_pressure - kGasAtmosphere;
     }
     ApplyVelocityBeforePressure(*gas_scene->scene, carried_velocity, {.start_velocity = settings.start_velocity});
-    const std::vector<std::uint32_t> connections =
-        SolveStep(*gas_scene, GasCoupling::kGivenPressure, no_blob, settings.step_duration, *outputs);
+    const std::vector<std::uint32_t> connections = SolveGasStep(
+        *gas_scene,
+        GasCoupling::kGivenPressure,
+        no_blob,
+        settings.step_duration,
+        kSolveSettings,
+        *outputs
+    );
     if (connections.empty()) {
       return run;
     }
     const double velocity = ComputeInterfaceVelocity(gas, *outputs);
     const double next_gas_volume = gas_volume - (settings.step_duration * setup.area * velocity);
-    gas_pressure *= std::pow(gas_volume / next_gas_volume, kHeatRatio);
+    gas_pressure *= std::pow(gas_volume / next_gas_volume, kGasHeatRatio);
     gas_volume = next_gas_volume;
     carried_velocity = CopyConnectionVelocity(staggered_grid, *outputs, connections);
     run.velocity.push_back(velocity);
@@ -397,14 +233,6 @@ std::vector<double> FindDownwardCrossingTimes(const std::vector<double>& velocit
   }
   return times;
 }
-
-// ---- A heated pocket above water at rest ----
-
-constexpr double kHeatedCellWidth = 0.05;  // m.
-constexpr grid::CellCoord kHeatedCellCount{.x = 4, .y = 4, .z = 8};
-constexpr double kHeatedWaterTopHeight = 0.2;  // m.
-constexpr double kHeatedStepDuration = 0.03;  // s: ten times the step that a lagged scheme allows, 3.0e-3 s.
-constexpr double kHeatPowerDensity = 35000.0;  // W/m3, in one cell of the gas.
 
 // ---- The tests ----
 
@@ -513,46 +341,19 @@ TEST(PressureScene, SealedGasAboveColumn_StableWhereLagGrows) {
 }
 
 TEST(PressureScene, SealedGasHeatedAboveStillWater_RisesInTheSameSolve) {
-  // Heat reaches the gas through one cell of 0.05^3 m3 = 1.25e-4 m3 at 35000 W/m3: 4.375 W into a pocket of 0.008 m3.
-  const double cell_volume = kHeatedCellWidth * kHeatedCellWidth * kHeatedCellWidth;  // m3.
-  const double heat_power = kHeatPowerDensity * cell_volume;  // W: 4.375.
-  const double box_width = kHeatedCellCount.x * kHeatedCellWidth;  // m: 0.2.
-  const double box_height = kHeatedCellCount.z * kHeatedCellWidth;  // m: 0.4.
-  const double gas_volume = box_width * box_width * (box_height - kHeatedWaterTopHeight);  // m3: 0.008.
-  // The volume that heating adds at constant pressure: ((gamma - 1) / gamma) Q / p0 = (0.4 / 1.4) x 4.375 / 101325.
-  const double heat_volume_rate = ((kHeatRatio - 1.0) / kHeatRatio) * heat_power / kAtmosphere;  // m3/s.
-  // The gas alone would warm at (gamma - 1) Q / V = 0.4 x 546.875 Pa/s, so in the step it gains 6.5625 Pa.
-  const double heating_pressure_rate = (kHeatRatio - 1.0) * heat_power / gas_volume;  // Pa/s.
-  const double heated_pressure = heating_pressure_rate * kHeatedStepDuration;  // Pa: 6.5625.
-  const GasBoxLayout layout = {
-      .box =
-          {
-              .low_corner = {.x = 0.0, .y = 0.0, .z = 0.0},
-              .high_corner = {.x = box_width, .y = box_width, .z = box_height},
-          },
-      .water_bottom_height = -1.0,
-      .water_top_height = kHeatedWaterTopHeight,
-      .has_floor = true,
-  };
-  std::unique_ptr<GasScene> gas_scene = BuildGasScene(layout, kHeatedCellWidth, kHeatedCellCount);
+  const HeatedPocket pocket = BuildHeatedPocket();
+  const double heated_pressure = pocket.heated_pressure;  // Pa: 6.5625.
+  std::unique_ptr<GasScene> gas_scene = BuildGasScene(pocket.layout, kHeatedCellWidth, kHeatedCellCount);
   ASSERT_NE(gas_scene, nullptr);
   const grid::StaggeredGrid& staggered_grid = gas_scene->scene->test_grid.grid;
   std::unique_ptr<SolveOutputs> outputs = BuildSolveOutputs(staggered_grid, {.sealed_gas_blob_count = 1});
   ASSERT_NE(outputs, nullptr);
   const GasCells& gas = *gas_scene->gas;
   ASSERT_EQ(gas.cell_places.size(), 64U);
-  const SealedGasBlob blob = {
-      .first_cell_index = {.value = gas.first_cell_place},
-      .gas_volume = gas_volume,
-      .background_pressure = kAtmosphere,
-      .heat_ratio = kHeatRatio,
-      .pressure_above_atmosphere = 0.0,
-      .heat_volume_rate = heat_volume_rate,
-      .boundary_volume_rate = 0.0,
-  };
+  const SealedGasBlob blob = BuildHeatedPocketBlob(pocket, gas);
   ApplyVelocityBeforePressure(*gas_scene->scene, {}, {.gravity_change = -kGravity * kHeatedStepDuration});
   const std::vector<std::uint32_t> connections =
-      SolveStep(*gas_scene, GasCoupling::kSealedBlob, blob, kHeatedStepDuration, *outputs);
+      SolveGasStep(*gas_scene, GasCoupling::kSealedBlob, blob, kHeatedStepDuration, kSolveSettings, *outputs);
   ASSERT_FALSE(connections.empty());
   EXPECT_NEAR(outputs->sealed_gas_pressure[0], heated_pressure, 1e-9 * heated_pressure);
   // The water's pressure is the gas's plus the weight above it: p = q + rho g (0.2 - z) at each cell centre.
