@@ -1,0 +1,31 @@
+src/fluidity/pressure/pressure_ladder_sweeps.h
+  s_692660330c23af::t_dfb7320b23dc93 7
+src/fluidity/pressure/pressure_solve.h
+  s_692660330c23af::t_e840637f8afc3f 181-190,197-201
+src/fluidity/pressure/pressure_solve_cpu.cc
+  s_692660330c23af::t_5f5f36b153f0c8 59-61,995-999,1762-1765,1918-1920,2198,2260
+src/fluidity/pressure/pressure_solve_internal.h
+  s_692660330c23af::t_a124cfcb955f7c 18,51-61,211-214
+src/fluidity/pressure/solve_pieces_cpu.cc
+  s_692660330c23af::t_6420f67576e961 455-456
+src/fluidity/pressure/testing/pressure_scenes.h
+  s_692660330c23af::t_a04c2f127d9d0e 673-674
+tests/pressure/pressure_solve_in_batches.test.cc
+  s_692660330c23af::t_ed54c15640ce6f 46-49,166-169,173,321-325,338-347,358-364,368,370,373,375,389-390,394-396,398,406,408,591-592,715-735,903-1000
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "1aeef92ae18b02790e46059bf58025e0e70451f0",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
