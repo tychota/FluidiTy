@@ -287,19 +287,6 @@ TEST(SolvePressure, ZeroIterationsAllowed_IsNotConverged) {
   EXPECT_EQ(solve->outputs->arrays.step_try, 0U);
 }
 
-TEST(SolvePressure, OneIterationOnAColumn_IsNotConvergedWithTheLastReport) {
-  std::optional<ColumnSolve> solve = BuildColumnSolve();
-  ASSERT_TRUE(solve.has_value());
-  const SolveSettings settings = {.max_iterations = 1, .max_volume_error_rate = 1e-300};
-  const auto result =
-      SolvePressure(solve->equations, settings, nullptr, solve->outputs->arrays, *solve->scene->held.buffers);
-  ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(result.error().error, PressureError::kNotConverged);
-  EXPECT_NE(result.error().cell_index.value, grid::kNoIndex);
-  EXPECT_EQ(result.error().limit, settings.max_volume_error_rate);
-  EXPECT_EQ(solve->outputs->arrays.step_try, 0U);
-}
-
 TEST(SolvePressure, OutputsOfOtherGridVersion_IsWrongGridVersion) {
   std::optional<FixtureSolve> solve = BuildFixtureSolve(1);
   ASSERT_TRUE(solve.has_value());
@@ -418,6 +405,40 @@ TEST(SolvePressure, KeptErrorFarBelowTheTrueError_IsRebuiltFromThePressure) {
   EXPECT_GT(result->iteration_count, 1);
   EXPECT_LE(result->report.max_volume_error_rate, kDefaultSettings.max_volume_error_rate);
   EXPECT_EQ(solve->outputs->arrays.step_try, solve->equations.step_try);
+}
+
+// With one iteration allowed, the kept error that no check has passed is the failure (the first solve below: its
+// worst cell and its rate). After iteration 1 the second solve cuts the kept error to a billionth of itself, so the
+// stop rule passes, a check runs and fails on the true error, and the iteration limit ends the solve: the failure is
+// that check's. Its worst cell and its rate are those of the true error after the iteration, which the first solve's
+// kept error equals up to rounding, and not those of the cut error, a billion times smaller.
+TEST(SolvePressure, FailingCheckAtTheIterationLimit_IsNotConvergedWithThatChecksWorstCell) {
+  std::optional<ColumnSolve> solve = BuildColumnSolve();
+  ASSERT_TRUE(solve.has_value());
+  const std::size_t place_count = std::size_t{solve->scene->test_grid.grid.counts().cell_blocks} * 64U;
+  const SolveSettings one_iteration = {.max_iterations = 1};
+  const auto kept_error_result =
+      SolvePressure(solve->equations, one_iteration, nullptr, solve->outputs->arrays, *solve->scene->held.buffers);
+  ASSERT_FALSE(kept_error_result.has_value());
+  ASSERT_EQ(kept_error_result.error().error, PressureError::kNotConverged);
+  ASSERT_GT(kept_error_result.error().magnitude, one_iteration.max_volume_error_rate);
+
+  ScaleKeptErrorOnce state = {.after_iteration = 1, .factor = 1e-9, .place_count = place_count};
+  const ScopedIterationCallback scoped(ApplyScaleKeptErrorOnce, &state);
+  const auto checked_result =
+      SolvePressure(solve->equations, one_iteration, nullptr, solve->outputs->arrays, *solve->scene->held.buffers);
+
+  ASSERT_FALSE(checked_result.has_value());
+  EXPECT_EQ(state.scale_count, 1);
+  EXPECT_EQ(checked_result.error().error, PressureError::kNotConverged);
+  EXPECT_EQ(checked_result.error().cell_index.value, kept_error_result.error().cell_index.value);
+  EXPECT_NEAR(
+      checked_result.error().magnitude,
+      kept_error_result.error().magnitude,
+      1e-6 * kept_error_result.error().magnitude
+  );
+  EXPECT_EQ(checked_result.error().limit, one_iteration.max_volume_error_rate);
+  EXPECT_EQ(solve->outputs->arrays.step_try, 0U);
 }
 
 // A sealed box that cannot absorb 95 percent of the rate the build accepts: the kept error has its share taken out and

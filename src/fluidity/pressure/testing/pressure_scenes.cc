@@ -1737,12 +1737,18 @@ constexpr std::array<std::uint32_t, 3> kLoadedBlocksInLayers = {3, 5, 7};
 
 }  // namespace
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 void CheckSameBatchedRun(const SolvedScene& actual, const SolvedScene& expected) {
   EXPECT_EQ(actual.discrete_words, expected.discrete_words);
   EXPECT_TRUE(ComputeAreSameBits(actual.pressure, expected.pressure));
   EXPECT_TRUE(ComputeAreSameBits(actual.velocity_after_pressure, expected.velocity_after_pressure));
   EXPECT_TRUE(ComputeAreSameBits(actual.material_velocity_after_pressure, expected.material_velocity_after_pressure));
   EXPECT_TRUE(ComputeAreSameBits(actual.sealed_gas_pressure, expected.sealed_gas_pressure));
+  EXPECT_TRUE(ComputeAreSameBits(actual.blob_pressure_offsets, expected.blob_pressure_offsets));
+  EXPECT_EQ(
+      std::bit_cast<std::uint64_t>(actual.max_volume_error_rate),
+      std::bit_cast<std::uint64_t>(expected.max_volume_error_rate)
+  );
   EXPECT_EQ(actual.iteration_count, expected.iteration_count);
 }
 

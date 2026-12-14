@@ -925,6 +925,43 @@ TEST(ValidityMarksAcrossStages, OtherGridVersion_IsWrongGridVersion) {
   EXPECT_EQ(ToError(FindMaterialBoundaries(boundary_inputs, scene.buffers())), PressureError::kWrongGridVersion);
 }
 
+// The arrays of a grid with the same cells and so the same block count, at version 2: only the version differs, so
+// a reader that compares the block count and not the version would accept them.
+TEST(ValidityMarksAcrossStages, SameBlockCountOtherVersion_IsWrongGridVersion) {
+  const std::unique_ptr<Fixture> fixture = BuildFixture();
+  ASSERT_NE(fixture, nullptr);
+  const Scene& scene = *fixture->scene;
+  std::vector<grid::CellId> cells;
+  for (std::int32_t z = 0; z < 8; ++z) {
+    for (std::int32_t y = 0; y < 8; ++y) {
+      for (std::int32_t x = 0; x < 8; ++x) {
+        cells.push_back(grid::ToCellId(grid::SizeLevel{0}, {.x = x, .y = y, .z = z}));
+      }
+    }
+  }
+  const grid::GridInputs other_inputs = {
+      .frame = {.origin = {.x = 0.0, .y = 0.0, .z = 0.0}, .biggest_cell_width = kCellWidth, .size_level_count = 1},
+      .active_cells = cells,
+      .version = {.value = 2},
+  };
+  auto other_test_grid = grid::BuildTestGrid(
+      other_inputs,
+      {.max_cell_blocks = scene.box_grid().counts().cell_blocks, .run_on = RunOn::kCpu}
+  );
+  ASSERT_TRUE(other_test_grid.has_value());
+  ASSERT_EQ(other_test_grid->grid.version().value, 2U);
+  ASSERT_NE(scene.box_grid().version().value, 2U);
+  ASSERT_EQ(other_test_grid->grid.counts().cell_blocks, scene.box_grid().counts().cell_blocks);
+  const std::unique_ptr<Arrays> other_arrays = BuildArrays(other_test_grid->grid);
+  ASSERT_NE(other_arrays, nullptr);
+
+  CheckEveryReaderReports(
+      ReadEquationsWithEveryPiece(scene, fixture->first_equations, *other_arrays),
+      PressureError::kWrongGridVersion,
+      "valid equations with arrays of the same block count at another version"
+  );
+}
+
 // NOLINTEND(readability-function-cognitive-complexity)
 
 }  // namespace
