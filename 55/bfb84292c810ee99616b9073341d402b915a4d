@@ -1,0 +1,35 @@
+src/fluidity/pressure/solve_batches.h
+  s_692660330c23af::t_ec40b810378221 158,174-178,298,301-308,310-312,325-326,341-342,371-377
+src/fluidity/pressure/solve_batches_gpu.h
+  s_692660330c23af::t_89374df649ea21 5,8-9,61-62
+tests/pressure/solve_batches_on_gpu.test.cc
+  s_692660330c23af::t_f001cd783b08c1 419-429,442,450-451,454,507-508
+src/fluidity/pressure/solve_batches.test.cc
+  s_aa39555d1967dc::t_3de02a577da004 307-339
+src/fluidity/pressure/solve_batches_cpu.cc
+  s_692660330c23af::t_3cb64df7b4b6d8 56-58,262-263,266,325-327,329-330,332,335-336,338,341-342,344,374-384,484,967-968,1086-1112,1139-1140,1154-1157,1159,1161-1163,1197
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "55bfb84292c810ee99616b9073341d402b915a4d",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    },
+    "s_aa39555d1967dc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "agent-a3529cc14ea0caf37",
+        "model": "unknown"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
