@@ -7,9 +7,11 @@
 //   volume or an open area.
 //
 // Idea: the distance to the surface at a point is the smallest of |point - particle position| - radius over the nearby
-//   particles of the liquid materials, capped at +2 widths of the size level of the block that stores the point (+3
-//   widths at a curvature point, so that the 18 points of an air cell are not cut) (the
-//   steps are in pressure/distance_to_surface_steps.h). Every liquid cell holds particles, so the distance comes from
+//   particles of the liquid materials, capped at +2 widths of the size level of the block that stores the point (the
+//   steps are in pressure/distance_to_surface_steps.h). The values of a curvature record are another kind of distance:
+//   the smoothed particle distance (pressure/smoothed_distance_math.h), the weighted centre of the liquid within 4
+//   widths turned into a distance in [-h, h] with h = 4 widths, so they have no cap of their own. Every liquid cell
+//   holds particles, so the distance comes from
 //   particles everywhere. A particle counts as a ball of radius particle_radius_in_cell_widths times the width of its
 //   own size level: particles are sized to their cell (8 per cell, rest volume (w/2)^3), so one radius in metres would
 //   leave the corners of big cells uncovered, while with 0.5 the corner of a cell, sqrt(3) w / 4 < w / 2 from its
@@ -24,7 +26,8 @@
 //   particle of size level 0 at the origin and radius 0.25 widths: the distance at {0.1, 0, 0} m is 0.1 - 0.0125 =
 //   0.0875 m; far from every particle it is the cap, 0.1 m. On the GPU each corner place, cell place and curvature
 //   point is one thread of the same per-item steps, so every distance is the same bits as on the CPU unless it is NaN,
-//   which fails its item: a minimum of exact differences, one product for each radius and math::Length of an offset,
+//   which fails its item: a corner or centre value is a minimum of exact differences, one product for each radius and
+//   math::Length of an offset, and a curvature value is a weighted moment sum in the order of the block walk, both
 //   compiled without fused multiply-add.
 //
 //   FindLiquidSurface clips each cell into its liquid, air and open volumes and each face piece into its open area, and
@@ -152,16 +155,19 @@ struct SurfaceDistanceInputs {
 // points of the cells beside the surface (liquid cells that touch air, air cells that touch liquid), from the particles
 // of the counted materials.
 //
-// Method: the checks in transfer's order, then three passes (pressure/distance_to_surface_steps.h). Pass 1 writes the
-//   corner places, pass 2 the cell places of the range, pass 3 the curvature cells in ascending cell place, each with
-//   its 18 curvature points in the order of ToCurvaturePointOffset. kAllLiquidMaterials writes
+// Method: the checks in transfer's order, then the moments pass and three passes
+//   (pressure/distance_to_surface_steps.h). The moments pass (kPassCellMoments) writes, for every cell place of the
+//   grid, the rest volume and the first moment of the liquid of its particles. Pass 1 writes the corner places, pass 2
+//   the cell places of the range, pass 3 the curvature cells in ascending cell place, each with its centre and its 18
+//   curvature points in the order of ToCurvaturePointOffset, as smoothed distances read from the moments within 4 cell
+//   widths. kAllLiquidMaterials writes
 //   corner_distance_to_liquid, centre_distance and, when surface_tension_max is above 0, the curvature cells of every
 //   liquid cell that touches air or the grid edge and of every air cell that touches liquid, across any part of a side.
 //   A material index writes the buffers of
 //   that material only (the one_material_corner_distances, one_material_centre_distances and
 //   one_material_curvature_point_distances entry numbered by the material's rank among the counted materials) and,
-//   when surface_tension_max is above 0, the curvature cells of every cell whose centre distance is below 2 cell
-//   widths in size.
+//   when surface_tension_max is above 0, the curvature cells of every cell within two touching steps of a cell of the
+//   other sign (CurvatureRule::kNearSurface).
 // Lifetime: each field writes only its own buffers, curvature records included: kAllLiquidMaterials the buffers of
 //   corner_distance_to_liquid, centre_distance and curvature_point_distances, a material index the three entries of
 //   its rank. So the SurfaceDistances of one field stay valid across calls for the other fields, and are replaced
@@ -174,8 +180,9 @@ struct SurfaceDistanceInputs {
 // Records: the returned SurfaceDistances holds the material_index of the call and whether curvature points were
 //   written (surface_tension_max above 0), which FindLiquidSurface checks.
 // Units: m for every distance, N/m for surface_tension_max.
-// Order: ascending corner place, ascending cell place, then ascending cell place and curvature point. The failure
-//   reported is the first of that order, which is the one with the smallest failure key.
+// Order: ascending cell place (moments pass), ascending corner place, ascending cell place, then ascending cell place
+//   and curvature point. The failure reported is the first of that order, which is the one with the smallest failure
+//   key.
 // Requires: `buffers` was built for at least as many blocks as the grid has; `inputs.grid`, `buffers` and the particles
 //   are on one processor, which can run (CheckCallIsOnOneProcessor). The grid and its particles are not changed during
 //   the call.
@@ -189,7 +196,8 @@ struct SurfaceDistanceInputs {
 // Checks, in this order: the mask (length particles_try->material_count(), entries 0 or 1); the material index (a
 //   counted material, with at least one one-material buffer, and one buffer of curvature records, per counted
 //   material); the range (inside the grid and not empty while the grid has blocks), the radius and the surface
-//   tension; the block count of the buffers; the processors; BuildFieldsToRead of each counted material;
+//   tension; the block count of the buffers; the processors; the solids (a given solid distance bound to this grid and
+//   on its processor; given when the surface tension is above 0); BuildFieldsToRead of each counted material;
 //   particles::CheckGrouping(*particles_try, *grid, particles::GroupingSettings{}); then the size level of every read
 //   particle, before any pass (on the GPU the first bad particle in material order, then particle order, is found by
 //   an atomic minimum of its key, so the failure and its magnitude are the CPU's). A ParticlesFailure is mapped in
@@ -204,8 +212,8 @@ struct SurfaceDistanceInputs {
 //        kWrongGridVersion  the grid has more blocks than the buffers were built for, or a given solid distance is
 //                           bound to another grid version or block count
 //        kParticlesNotGrouped  a particle moved since the grouping, or the grouping is not of this grid (CheckGrouping)
-//        kNotFinite         a distance or a position is not finite; cell_index is the cell place of a pass 2 or pass 3
-//                           failure, and magnitude is the corner place of a pass 1 failure
+//        kNotFinite         a distance, a moment or a position is not finite; cell_index is the cell place of a moments
+//                           pass, pass 2 or pass 3 failure, and magnitude is the corner place of a pass 1 failure
 //        kRunOnCallFailed   the grid, the buffers, a read material's arrays and a given solid
 //                           distance are not on one processor, that processor cannot run (CheckCallIsOnOneProcessor),
 //                           or a GPU call failed
@@ -240,7 +248,9 @@ struct LiquidSurfaceInputs {
   grid::CellBlockRange blocks{};
   // The all-liquids field (kAllLiquidMaterials), for the same grid version. The corner values hold every corner of the
   // range's cells and face pieces, and the centre values the cells of the range and the cells across a face piece of
-  // the range, which may lie in a border block.
+  // the range, which may lie in a border block. With surface_tension_max above 0 the curvature records of those cells
+  // are needed too: a cell outside the range of the distance call has no record, and a face piece that touches it
+  // takes the present centre distances, so the pieces would depend on how the grid is cut into ranges.
   SurfaceDistances distance_to_surface;
   SolidCoverage solids;  // Bound to the same grid version as the distances.
   double step_start_time = 0;  // s, finite. Solids and liquid are evaluated at this time; the snapshot carries it.
@@ -275,7 +285,11 @@ struct LiquidSurfaceInputs {
 //   kSolid: liquid_share 1, pressure_distance 0. Else kLiquidToLiquid when both are kLiquid: liquid_share 1,
 //   pressure_distance the centre distance. Else kLiquidToAir (an air cell or an open grid edge): liquid_share from
 //   ComputeLiquidShare of the two centre distances, 1 at a grid edge, raised to at least kMinLiquidShare and counted in
-//   lengthened_distance_count when raised; pressure_distance the share times the centre distance. A piece with no
+//   lengthened_distance_count when raised; pressure_distance the share times the centre distance. The two centre
+//   distances are the smoothed centre distances of the two cells' curvature records when both cells have one and both
+//   stay on their sides (the liquid one below 0, the other at or above 0), else the present ones
+//   (ComputeShareCentreDistances). Example: present -0.067 and 0.329 m with smoothed shifts -0.01 and +0.02 m give the
+//   share 0.077 / 0.426 = 0.181, not 0.067 / 0.396 = 0.169. A piece with no
 //   liquid end keeps liquid_share 1 and pressure_distance 0.
 //   With has_viscous_ingredient, passes 3 and 4 follow (step 3b). Pass 3 writes the CellEighthGeometry of each cell
 //   place of the range, in ascending cell place: the 8 filled volumes of the cell's eighths (ComputeCellEighthVolumes),
@@ -288,19 +302,19 @@ struct LiquidSurfaceInputs {
 //   the clip passes read.
 //   When surface_tension_max is above 0, pass 5 follows, the third that runs without a viscous ingredient and the
 //   fifth with one (steps 6 and 7): for each surface cell, in ascending cell place, surface_curvature is
-//   ComputeSurfaceCurvature of its centre distance and the 18 distances of its curvature points at the cell's own width
-//   (distance_to_surface.around_surface_cells), positive where the liquid bulges out; the step limit of the cell is
-//   ComputeSurfaceTensionStepLimit(0, lightest_density, w, surface_tension_max), and the snapshot's
-//   surface_tension_step_limit is the smallest over the surface cells, not over all cells. A kAir cell that has a
-//   record of curvature points (every air cell that touches liquid) gets its surface_curvature the same way, so that
-//   the pressure stage reads the curvature at the crossing of a liquid-to-air connection from both ends, when the
-//   gradient of its distance field (ComputeCurvaturePointGradientLength, from the 6 face points) is at least
-//   kMinAirGradientLength long; it has no step limit. A shorter gradient (no direction, or curvature points that
-//   straddle two surfaces) is no failure for an air cell: the cell has no curvature, surface_curvature 0 and
-//   has_surface_curvature false, "none". has_surface_curvature is true for a surface cell and for an air cell that took
-//   a curvature, false for every other cell. Every cell without one has surface_curvature 0. With surface_tension_max 0
-//   no curvature is computed, every surface_curvature is 0 and the limit is +infinity; a call with no surface cell has
-//   the limit +infinity too.
+//   ComputeSurfaceCurvature of the smoothed centre distance of its curvature record and the 18 distances of its
+//   curvature points at the cell's own width (distance_to_surface.around_surface_cells), positive where the liquid
+//   bulges out; the step limit of the cell is ComputeSurfaceTensionStepLimit(0, lightest_density, w,
+//   surface_tension_max), and the snapshot's surface_tension_step_limit is the smallest over the surface cells, not
+//   over all cells. A kAir cell that has a record of curvature points (every air cell that touches liquid) gets its
+//   surface_curvature the same way, so that the pressure stage reads the curvature at the crossing of a liquid-to-air
+//   connection from both ends, when the gradient of its distance field (ComputeCurvaturePointGradientLength, from the 6
+//   face points) is at least kMinAirGradientLength long; it has no step limit. A shorter gradient (no direction, or
+//   curvature points that straddle two surfaces) is no failure for an air cell: the cell has no curvature,
+//   surface_curvature 0 and has_surface_curvature false, "none". has_surface_curvature is true for a surface cell and
+//   for an air cell that took a curvature, false for every other cell. Every cell without one has surface_curvature 0.
+//   With surface_tension_max 0 no curvature is computed, every surface_curvature is 0 and the limit is +infinity; a
+//   call with no surface cell has the limit +infinity too.
 // Units: m, m2, m3, s, N/m, as the fields of CellGeometry and FacePieceGeometry say.
 // Order: pass 1 (ascending cell place), pass 2 (ascending face place), pass 3 (ascending cell place), pass 4
 //   (ascending face place), then pass 5 (ascending cell place). The failure reported is the first of that order.

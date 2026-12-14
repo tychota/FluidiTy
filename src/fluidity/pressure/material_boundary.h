@@ -60,8 +60,8 @@ struct MaterialBoundaryInputs {
   // distances of every cell across a face piece of the range and, for a surface tension above 0, the curvature points
   // of both cells of every crossed piece. The curvature is read for the low cell and the high cell, and the low cell of
   // a face on plane 0 of a block lies in the block below, so the range must hold the block of both cells of every
-  // crossed piece (a range of the whole grid always does). A piece whose low cell or high cell lies in a block outside
-  // the range fails kBadInput even when the fields cover the whole grid.
+  // crossed piece (a range of the whole grid always does). With a surface tension above 0, a piece whose low cell or
+  // high cell lies in a block outside the range fails kBadInput even when the fields cover the whole grid.
   grid::CellBlockRange blocks{};
   // The geometry of the try, from FindLiquidSurface. Its validity mark is checked. The order of the calls is: the
   // all-liquids call, each material's call, FindLiquidSurface, then FindMaterialBoundaries. The all-liquids call and a
@@ -91,15 +91,20 @@ struct MaterialBoundaryInputs {
 //   centre has a distance below 0 in the low material's field and the other a distance below 0 in the high material's
 //   field (either cell can hold either). A cell of a third liquid holds neither, so a third liquid between the two
 //   never makes a crossed piece. Then low_share = b_low_cell / (b_low_cell - b_high_cell), raised to at least
-//   kMinLiquidShare (0.05), and surface_tension is the input's. With a surface tension above 0 the curvature is read
+//   kMinLiquidShare (0.05), and surface_tension is the input's. With a surface tension above 0 the two values in that
+//   formula are the smoothed boundary distances at the two centres (from the centre distances of the two cells'
+//   records) when that smoothed pair is also crossed and its low value stays on the side of the present one, else the
+//   present values, so low_share differs from the formula above wherever the smoothing moves a centre. With a surface
+//   tension above 0 the curvature is read
 //   at the crossing point, where the line between the centres meets the zero of the boundary distance: the curvature at
-//   the low cell's centre and at the high cell's centre, each ComputeSurfaceCurvature of the boundary distance at that
-//   centre and at that cell's 18 curvature points (the half difference of the two fields' values at each point), at
-//   that cell's own width, also beside a size step, blended linearly: (1 - u) x the low cell's + u x the high cell's,
-//   with u the share before it is raised (the floor of 0.05 is for the pressure distance only). Each cell's value is
-//   the curvature of the surface where the boundary distance is 0, seen from its negative side, the low material's;
-//   both are negated when b_low_cell is above 0, which says the low cell lies on the high material's side, so that the
-//   result is positive when the liquid of the low cell bulges out. A piece that is not crossed gets no entry.
+//   the low cell's centre and at the high cell's centre, each ComputeSurfaceCurvature of the smoothed boundary distance
+//   at that centre and the boundary distance at that cell's 18 curvature points (the half difference of the two fields'
+//   values at each point), at that cell's own width, also beside a size step, blended linearly: (1 - u) x the low
+//   cell's + u x the high cell's, with u the share before it is raised (the floor of 0.05 is for the pressure distance
+//   only). Each cell's value is the curvature of the surface where the boundary distance is 0, seen from its negative
+//   side, the low material's; both are negated when b_low_cell is above 0, which says the low cell lies on the high
+//   material's side, so that the result is positive when the liquid of the low cell bulges out. A piece that is not
+//   crossed gets no entry.
 // Example: 0.05 m cells, water (material 0) below z = 0.2375 m, oil (material 1) above, boundary distance z - 0.2375 m.
 //   The pieces between the cells with centre z = 0.225 m and z = 0.275 m have b_low_cell = -0.0125 m and
 //   b_high_cell = 0.0375 m: low_share 0.25, curvature 0 (a plane). An oil drop of radius R in water, a face piece
@@ -144,7 +149,9 @@ struct MaterialBoundaryInputs {
 //   ascending order and, for a surface tension above 0, hold curvature points (kBadInput); the range (kBadInput); the
 //   geometry's validity mark (kWrongStageOrder); the grid version and block count of the geometry's arrays, of both
 //   fields and of the buffers (kWrongGridVersion), the sizes of the arrays (kBadInput); the processors
-//   (kRunOnCallFailed). All of them run before the first write.
+//   (kRunOnCallFailed); in the batched layout only, that the batches were cut (kWrongStageOrder) for this grid
+//   (kWrongGridVersion), that the range is the whole grid (kBadInput) and, on a GPU, that the loaded piece's lists hold
+//   the largest range (kInternalFault). All of them run before the first write.
 // Fails: kBadInput          a null grid, field array or geometry array; a surface tension that is not finite or is
 //                           negative; a low_material whose material_index is not below high_material's, or either of
 //                           them kAllLiquidMaterials; a surface tension above 0 with a field made without curvature
@@ -167,9 +174,10 @@ struct MaterialBoundaryInputs {
 //        kInternalFault     a face piece of a block the grid does not have, a kLiquidToLiquid piece whose cell the
 //                           tables do not give, or a crossed piece whose low cell or high cell has no record of
 //                           curvature points in a field although the range holds the cell; a field made with the
-//                           curvature rule of ComputeDistanceToSurface leaves a cell without a record only where its
-//                           distance is at the cap, and a cell inside one of the two liquids is within two cell
-//                           widths of its boundary; on the GPU also order buffers missing, more crossed pieces than
+//                           curvature rule of ComputeDistanceToSurface (CurvatureRule::kNearSurface: a record for every
+//                           cell within two touching steps of a cell of the other sign) gives a record to both cells
+//                           of a crossed piece, which are one touching step from each other and hold one liquid each;
+//                           on the GPU also order buffers missing, more crossed pieces than
 //                           the list holds, a failure key that no item holds, BuildGroupsByDestination returning
 //                           kSizeMismatch (which ToPressureFailure maps to kInternalFault), or the entries launch
 //                           offering the fault key (kInternalFaultFailureKey), which no call gives; in the batched
