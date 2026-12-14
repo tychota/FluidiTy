@@ -307,7 +307,7 @@ TEST(ApplyOpenSeaRelaxation, RangeOfOneBlock_RelaxesOnlyTheFacesOfThatBlock) {
 }
 
 // Builds a grid of 4 x 1 x 1 cells of 0.1 m at grid version `version`: 1 cell block.
-std::expected<grid::TestGrid, grid::GridFailure> BuildOneBlockGrid(std::uint32_t version) {
+std::expected<grid::TestGrid, grid::GridFailure> BuildOneBlockGrid(std::uint64_t version) {
   std::vector<grid::CellId> cells;
   cells.reserve(4);
   for (int cell_x = 0; cell_x < 4; ++cell_x) {
