@@ -16,16 +16,17 @@
 // Words:
 //   drop         a sphere of liquid in air
 //   crossing     the point of a connection between a liquid cell and an air cell where the distance is 0
-// Owns:    SceneSpec, BuildLiquidScene, kDropCellWidth, kDropSurfaceTension, kDropStepDuration,
-//          ComputeDistanceToDropSurface, TwoDropShapes, ComputeDistanceToTwoDropSurfaces, ComputeDistanceToAbsentSolid,
-//          TwoDropCase, BuildDropShape, ComputeDropCellCount, BuildTwoDropShapes, ComputeTwoDropCellCounts,
-//          BuildDropScene, BuildTwoDropScene
+// Owns:    SceneSpec, BuildLiquidScene, BuildLiquidSceneSizes, kDropCellWidth, kDropSurfaceTension,
+//          kDropStepDuration, ComputeDistanceToDropSurface, TwoDropShapes, ComputeDistanceToTwoDropSurfaces,
+//          ComputeDistanceToAbsentSolid, TwoDropCase, BuildDropShape, ComputeDropCellCount, BuildTwoDropShapes,
+//          ComputeTwoDropCellCounts, BuildDropScene, BuildTwoDropScene
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, DropShape, EquationScene, SurfaceDistanceFunction,
 //          SolidNormalVelocityFunction (pressure/testing/pressure_scenes.h), DistanceFieldsOnCpu
 //          (pressure/testing/distance_to_surface_scenes.h), TestGrid, GridFailure, CellCoord
 // Implementation uses: BuildSurfaceFromFunction, BuildSolidFromFunction, BuildHeldPressureBuffers,
 //          BuildEquationSceneArrays (pressure/testing/pressure_scenes.h), FindLiquidSurface
-//          (pressure/liquid_surface.h)
+//          (pressure/liquid_surface.h), ApplySolveBatches (pressure/solve_batches.h), FindMutableSolveBatches
+//          (pressure/pressure_buffers_access.h)
 // Used by: the tests of the pressure module (the library fluidity_pressure_test_support), never the library itself
 // Read:    docs/method-paper/fluidity-method.typ <sec-liquid-surface>
 
@@ -65,7 +66,17 @@ struct SceneSpec {
   // field must be of the grid the scene is built on: the builder checks only the array sizes (the same block count),
   // not the cell width, so the caller keeps the width the same. A size mismatch makes the builder return null.
   const DistanceFieldsOnCpu* measured_distances = nullptr;
+  // Cell blocks of the loaded piece of the batched layout; 0 gives buffers in one piece. Above 0 the scene's buffers
+  // are in the batched layout (BufferSizes::max_loaded_blocks) and cut for the grid (ApplySolveBatches) after the
+  // geometry is found, with the default direct-solve room of that layout.
+  std::uint32_t max_loaded_blocks = 0;
 };
+
+// The buffer limits of a scene of `block_count` cell blocks that BuildLiquidScene builds: 64 cells, 240 face pieces and
+// 125 corners to a block, 8 air pockets, 1 free solid with up to 64 pushes, `size_level_count` size levels, and the
+// loaded piece of `max_loaded_blocks` blocks (0: one piece). A test that counts the memory of a layout reads these.
+BufferSizes
+BuildLiquidSceneSizes(std::uint32_t block_count, std::uint32_t size_level_count, std::uint32_t max_loaded_blocks);
 
 // Builds the grid's scene: both distance fields, the buffers, the liquid geometry of the try (FindLiquidSurface, the
 // first stage of the chain) and the input arrays, all at their defaults. The functions of `spec` are called while the

@@ -15,10 +15,8 @@
 #include <utility>
 #include <vector>
 
-#include "fluidity/base/axis.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
-#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
@@ -26,8 +24,6 @@
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/pressure/flow_imbalance.h"
 #include "fluidity/pressure/free_solid_guide_math.h"
-#include "fluidity/pressure/geometry_snapshot.h"
-#include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
@@ -35,6 +31,7 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/pressure_solve_internal.h"
+#include "fluidity/pressure/testing/blob_scenes.h"
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
@@ -45,100 +42,9 @@ namespace {
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 
 constexpr double kCubeWidth = 0.25;  // m, the finest cells of the sealed cube [-1, 1]^3.
-constexpr double kCubeStepDuration = 0.5;  // s.
-constexpr double kCubeDensity = 2.0;  // kg/m3.
-constexpr double kCubePieceVelocity = 0.1875;  // m/s along +x on every interior x piece before pressure.
 constexpr double kPressureTolerance = 1e-4;  // Pa.
 constexpr double kRateLimit = 2e-5;  // 1/s.
 const SolveSettings kDefaultSettings;
-
-// The distance to the liquid surface of the cube's liquid, in m: z - 2, so the whole cube holds liquid.
-double ComputeDistanceBelowTwo(Vec3 position, const void* /*context*/) {
-  return position.z - 2.0;
-}
-
-// The distance to the solid outside the cube, in m: 1 - max(|x|, |y|, |z|), 0 exactly on the six walls, negative
-// outside and positive inside, so every piece on the grid's sides is closed.
-double ComputeDistanceOutsideCube(Vec3 position, const void* /*context*/) {
-  const double largest = std::max({std::abs(position.x), std::abs(position.y), std::abs(position.z)});
-  return 1.0 - largest;
-}
-
-enum class CubeLayout : std::uint8_t {
-  kUniform,  // 8 x 8 x 8 cells of 0.25 m.
-  kTwoLevel,  // Cells of 0.5 m for x below 0.5 m, cells of 0.25 m for x from 0.5 m to 1 m.
-};
-
-// Builds the sealed cube of `layout`: liquid everywhere, closed on every side, nothing to squeeze, density
-// kCubeDensity, the step kCubeStepDuration, `carried_pressure` Pa in every cell, and kCubePieceVelocity m/s on every
-// interior x piece (the coarse-fine pieces included) before pressure. Null when a builder failed.
-std::unique_ptr<EquationScene> BuildSealedCube(CubeLayout layout, double carried_pressure) {
-  const Vec3 origin = {.x = -1.0, .y = -1.0, .z = -1.0};
-  const contact::DomainBox split_box = {
-      .low_corner = {.x = 0.5, .y = -1.0, .z = -1.0},
-      .high_corner = {.x = 1.0, .y = 1.0, .z = 1.0},
-  };
-  auto built_grid = layout == CubeLayout::kUniform
-      ? BuildBoxGrid(RunOn::kCpu, origin, kCubeWidth, {.x = 8, .y = 8, .z = 8})
-      : BuildTwoLevelGrid(RunOn::kCpu, origin, kCubeWidth, {.x = 4, .y = 4, .z = 4}, split_box);
-  if (!built_grid.has_value()) {
-    return nullptr;
-  }
-  auto scene = std::make_unique<EquationScene>(std::move(*built_grid));
-  const grid::StaggeredGrid& staggered_grid = scene->test_grid.grid;
-  auto surface = BuildSurfaceFromFunction(staggered_grid, ComputeDistanceBelowTwo, nullptr, 0.0);
-  auto solid = BuildSolidFromFunction(staggered_grid, ComputeDistanceOutsideCube, nullptr, nullptr);
-  const std::uint32_t block_count = staggered_grid.counts().cell_blocks;
-  const BufferSizes sizes = {
-      .max_cells = block_count * 64,
-      .max_face_pieces = block_count * 240,
-      .max_corners = block_count * 125,
-      .max_air_pockets = 1,
-      .max_free_solids = 1,
-      .max_free_solid_pushes = 64,
-      .size_level_count = layout == CubeLayout::kUniform ? 1U : 2U,
-  };
-  auto held = BuildHeldPressureBuffers(sizes, RunOn::kCpu);
-  auto arrays = BuildEquationSceneArrays(staggered_grid);
-  if (!surface.has_value() || !solid.has_value() || !held.has_value() || !arrays.has_value()) {
-    return nullptr;
-  }
-  scene->surface = std::move(*surface);
-  scene->solid = std::move(*solid);
-  scene->held = std::move(*held);
-  scene->arrays = std::move(*arrays);
-  const LiquidSurfaceInputs surface_inputs = {
-      .grid = &staggered_grid,
-      .blocks = staggered_grid.all_blocks(),
-      .distance_to_surface = scene->surface.distances(),
-      .solids = scene->solid.coverage(),
-      .step_start_time = 0.0,
-      .step_duration = kCubeStepDuration,
-      .step_try = kEquationStepTry,
-  };
-  const std::expected<GeometrySnapshot, PressureFailure> geometry =
-      FindLiquidSurface(surface_inputs, *scene->held.buffers);
-  if (!geometry.has_value()) {
-    return nullptr;
-  }
-  scene->geometry = *geometry;
-  const std::size_t cell_place_count = std::size_t{block_count} * grid::kCellPlacesPerBlock;
-  for (std::size_t place = 0; place < cell_place_count; ++place) {
-    scene->arrays.mixture_density.data()[place] = kCubeDensity;
-    scene->arrays.carried_pressure.data()[place] = carried_pressure;
-  }
-  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
-  const std::size_t face_place_count = std::size_t{block_count} * grid::kFacePlacesPerBlock;
-  for (std::size_t place = 0; place < face_place_count; ++place) {
-    const grid::FacePlaceIndex face{static_cast<std::uint32_t>(place)};
-    const bool is_interior_x_piece =
-        tables.face_piece_kinds[place] == grid::FacePieceKind::kBetweenCells && grid::ToAxis(face) == Axis::kX;
-    if (is_interior_x_piece) {
-      scene->arrays.velocity_before_pressure.data()[place] = kCubePieceVelocity;
-    }
-  }
-  return scene;
-}
 
 // The scene, its equations and the outputs of a solve of the sealed cube.
 struct CubeSolve {
@@ -152,7 +58,7 @@ struct CubeSolve {
 
 std::unique_ptr<CubeSolve> SolveSealedCube(CubeLayout layout, double carried_pressure) {
   auto solve = std::make_unique<CubeSolve>();
-  solve->scene = BuildSealedCube(layout, carried_pressure);
+  solve->scene = BuildSealedCubeScene(layout, kCubeWidth, carried_pressure, 0);
   if (solve->scene == nullptr) {
     return nullptr;
   }

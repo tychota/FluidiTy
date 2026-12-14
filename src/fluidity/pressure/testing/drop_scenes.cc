@@ -17,7 +17,9 @@
 #include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/solve_batches.h"
 #include "fluidity/pressure/testing/distance_to_surface_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
@@ -43,6 +45,20 @@ bool ApplyMeasuredDistances(const DistanceFieldsOnCpu& measured, std::uint32_t b
 
 }  // namespace
 
+BufferSizes
+BuildLiquidSceneSizes(std::uint32_t block_count, std::uint32_t size_level_count, std::uint32_t max_loaded_blocks) {
+  return {
+      .max_cells = block_count * 64,
+      .max_face_pieces = block_count * 240,
+      .max_corners = block_count * 125,
+      .max_air_pockets = 8,
+      .max_free_solids = 1,
+      .max_free_solid_pushes = 64,
+      .size_level_count = size_level_count,
+      .max_loaded_blocks = max_loaded_blocks,
+  };
+}
+
 std::unique_ptr<EquationScene>
 BuildLiquidScene(std::expected<grid::TestGrid, grid::GridFailure> built_grid, const SceneSpec& spec) {
   if (!built_grid.has_value()) {
@@ -63,15 +79,7 @@ BuildLiquidScene(std::expected<grid::TestGrid, grid::GridFailure> built_grid, co
       && !ApplyMeasuredDistances(*spec.measured_distances, block_count, *surface)) {
     return nullptr;
   }
-  const BufferSizes sizes = {
-      .max_cells = block_count * 64,
-      .max_face_pieces = block_count * 240,
-      .max_corners = block_count * 125,
-      .max_air_pockets = 8,
-      .max_free_solids = 1,
-      .max_free_solid_pushes = 64,
-      .size_level_count = spec.size_level_count,
-  };
+  const BufferSizes sizes = BuildLiquidSceneSizes(block_count, spec.size_level_count, spec.max_loaded_blocks);
   auto held = BuildHeldPressureBuffers(sizes, RunOn::kCpu);
   auto arrays = BuildEquationSceneArrays(staggered_grid);
   if (!surface.has_value() || !solid.has_value() || !held.has_value() || !arrays.has_value()) {
@@ -98,6 +106,14 @@ BuildLiquidScene(std::expected<grid::TestGrid, grid::GridFailure> built_grid, co
     return nullptr;
   }
   scene->geometry = *geometry;
+  if (spec.max_loaded_blocks > 0) {
+    // The geometry is whole in the batched layout too; the batches are cut for the grid once, here.
+    const std::expected<void, PressureFailure> cut =
+        ApplySolveBatches(staggered_grid, *FindMutableSolveBatches(*scene->held.buffers));
+    if (!cut.has_value()) {
+      return nullptr;
+    }
+  }
   return scene;
 }
 

@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <expected>
 #include <memory>
 #include <optional>
 #include <set>
@@ -10,13 +9,10 @@
 #include <vector>
 
 #include "fluidity/grid/grid_ids.h"
-#include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/pressure/pressure_buffers.h"
-#include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
-#include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/solve_batches.h"
 #include "fluidity/pressure/testing/coupling_scene_steps.h"
@@ -43,53 +39,6 @@ constexpr double kSpringStiffness = 475.0;  // N/m, for each face of the layer, 
 // The acceptance limit of the heated pocket: 1e-12 1/s, as in the one-piece test, so that the rise of 6.5625 Pa is
 // reached to 1e-9 relative.
 constexpr double kHeatedVolumeErrorRate = 1e-12;
-
-// Builds the equations of `inputs` in the buffers of `scene`, solves them with `settings` into `outputs` and copies out
-// what the tolerance compares. Nothing when a stage failed (an EXPECT failure).
-std::optional<SolvedScene> SolveSceneInputs(
-    EquationScene& scene,
-    const EquationInputs& inputs,
-    const SolveSettings& settings,
-    SolveOutputs& outputs
-) {
-  PressureBuffers& buffers = *scene.held.buffers;
-  const std::expected<PressureEquations, PressureFailure> equations = BuildPressureEquations(inputs, buffers);
-  EXPECT_TRUE(equations.has_value());
-  if (!equations.has_value()) {
-    return std::nullopt;
-  }
-  const std::expected<SolveResult, PressureFailure> result =
-      SolvePressure(*equations, settings, nullptr, outputs.arrays, buffers);
-  EXPECT_TRUE(result.has_value());
-  if (!result.has_value()) {
-    return std::nullopt;
-  }
-  SolvedScene solved;
-  // The discrete words: the counts of equations, connections and blobs, the class of each blob, the blob of each
-  // equation.
-  solved.discrete_words.push_back(equations->equation_count);
-  solved.discrete_words.push_back(equations->connection_count);
-  solved.discrete_words.push_back(equations->blobs.size());
-  for (const PressureBlob& blob : equations->blobs) {
-    solved.discrete_words.push_back(static_cast<std::uint64_t>(blob.blob_class));
-  }
-  const PressureArrays& arrays = ToPressureArrays(buffers);
-  for (std::uint32_t equation = 0; equation < equations->equation_count; ++equation) {
-    solved.discrete_words.push_back(arrays.cell_equations.data()[equation].blob_index);
-  }
-  const grid::StaggeredGrid& staggered_grid = scene.test_grid.grid;
-  const std::size_t cell_place_count = std::size_t{staggered_grid.counts().cell_blocks} * grid::kCellPlacesPerBlock;
-  for (std::size_t place = 0; place < cell_place_count; ++place) {
-    solved.pressure.push_back(outputs.pressure.values.data()[place]);
-  }
-  for (std::size_t place = 0; place < ComputeFacePlaceCount(staggered_grid); ++place) {
-    solved.velocity_after_pressure.push_back(outputs.velocity.values.data()[place]);
-  }
-  solved.material_velocity_after_pressure = outputs.material_velocity;
-  solved.sealed_gas_pressure = outputs.sealed_gas_pressure;
-  solved.iteration_count = result->iteration_count;
-  return solved;
-}
 
 // ---- Water on a snow layer ----
 
@@ -125,7 +74,7 @@ std::optional<SolvedScene> SolveSnowLayerStep(std::uint32_t loaded_blocks) {
   EquationInputs inputs = scene->inputs();
   inputs.geometry.step_duration = kSnowStepDuration;
   inputs.blocking_material_faces = faces;
-  return SolveSceneInputs(*scene, inputs, kDefaultSettings, *outputs);
+  return SolveAndCopyOut(*scene, inputs, kDefaultSettings, *outputs);
 }
 
 // The water on the snow layer at a cell width of 0.0125 m: the 256 material velocities, and the pressure and the
@@ -207,7 +156,7 @@ std::optional<SolvedScene> SolveHeatedPocket(std::uint32_t loaded_blocks) {
   inputs.sealed_gas_blob_of_cell = &gas.blob_of_cell.values;
   inputs.gas_pressure_above_background = &gas.pressure_above_background.values;
   const SolveSettings settings = {.max_volume_error_rate = kHeatedVolumeErrorRate};
-  std::optional<SolvedScene> solved = SolveSceneInputs(scene, inputs, settings, *outputs);
+  std::optional<SolvedScene> solved = SolveAndCopyOut(scene, inputs, settings, *outputs);
   if (solved.has_value()) {
     EXPECT_EQ(solved->sealed_gas_pressure.size(), 1U);
     if (solved->sealed_gas_pressure.size() == 1U) {

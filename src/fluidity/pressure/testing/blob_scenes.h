@@ -14,7 +14,8 @@
 //   sealed box  the full closed cube of liquid whose sides all move at one velocity
 //   chamber     the full closed part of the two-blob scene
 // Owns:    kBlobStepDuration, kBlobCellWidth, kSealedBoxSide, kSealedBoxSpeed, BuildSealedBoxScene, kBlobWaterHeight,
-//          kBlobWallX, kBlobChamberPressure, kBlobSceneLength, ChamberSide, BuildTwoBlobScene
+//          kBlobWallX, kBlobChamberPressure, kBlobSceneLength, ChamberSide, BuildTwoBlobScene, CubeLayout,
+//          kCubeStepDuration, kCubeDensity, kCubePieceVelocity, BuildSealedCubeScene, BuildLongTwoBlobScene
 // Uses:    CPU-only guard (base/cpu_only.h), EquationScene (pressure/testing/pressure_scenes.h)
 // Implementation uses: BuildLiquidScene (pressure/testing/drop_scenes.h), ComputeDistanceInsideLiquid
 //          (pressure/testing/material_boundary_scenes.h)
@@ -57,5 +58,34 @@ enum class ChamberSide : std::uint8_t {
 // under gravity (every z face place has -g dt m/s before pressure), with kBlobChamberPressure carried by every chamber
 // cell. Null when a builder failed.
 std::unique_ptr<EquationScene> BuildTwoBlobScene(ChamberSide chamber_side);
+
+// The cells of the sealed cube.
+enum class CubeLayout : std::uint8_t {
+  kUniform,  // Cells of the cube's cell width everywhere.
+  kTwoLevel,  // Cells of twice that width for x below 0.5 m, cells of the cube's cell width for x from 0.5 m to 1 m.
+};
+
+inline constexpr double kCubeStepDuration = 0.5;  // s, the step of the sealed cube.
+inline constexpr double kCubeDensity = 2.0;  // kg/m3, the mixture density of every cell of the sealed cube.
+inline constexpr double kCubePieceVelocity = 0.1875;  // m/s along +x on every interior x piece before pressure.
+
+// Builds the scene of the sealed cube [-1, 1]^3 m: liquid everywhere, closed on every side (every piece on the grid's
+// sides is closed), nothing to squeeze, density kCubeDensity, the step kCubeStepDuration, `carried_pressure` Pa in
+// every cell, and kCubePieceVelocity m/s on every interior x piece (the coarse-fine pieces included) before pressure.
+// The solve of it has the pressure 0.125 + 0.75 x Pa, less its mean, and leaves every face at rest (the interior x
+// pieces' velocity is dt / density times the gradient 0.75 Pa/m of that pressure). `cell_width` m is the width of the
+// finest cells and divides 1 m into a whole number of pairs; the cube has 2 / cell_width cells on each axis in a
+// uniform layout. With `max_loaded_blocks` above 0 the buffers are in the batched layout and cut for the grid; 0 gives
+// buffers in one piece. Null when a builder failed.
+std::unique_ptr<EquationScene>
+BuildSealedCubeScene(CubeLayout layout, double cell_width, double carried_pressure, std::uint32_t max_loaded_blocks);
+
+// Builds the scene of BuildTwoBlobScene lengthened along z: `cell_count_z` cells of kBlobCellWidth on z (a multiple of
+// 4, 4 or more) in place of 4, the lid, the wall and the water scaled with it: the water's surface is at 3/4 of the
+// height, and the chamber is closed by a lid at the top. `chamber_side` and `carried pressure` are those of
+// BuildTwoBlobScene. With `max_loaded_blocks` above 0 the buffers are in the batched layout and cut for the grid.
+// Null when a builder failed.
+std::unique_ptr<EquationScene>
+BuildLongTwoBlobScene(ChamberSide chamber_side, std::int32_t cell_count_z, std::uint32_t max_loaded_blocks);
 
 }  // namespace fluidity::pressure

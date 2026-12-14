@@ -13,7 +13,8 @@
 // Words:
 //   connection piece   a face place that the solve took as a connection of two cells
 //   carried velocity   the velocity after pressure of the connections, 0 at every other face place
-// Owns:    SolveOutputsCounts, SolveOutputs, BuildSolveOutputs, StepSolution, SolveEquationInputs, ZFaceVelocity,
+// Owns:    SolveOutputsCounts, SolveOutputs, BuildSolveOutputs, StepSolution, SolveEquationInputs, ScenePockets,
+//          FindPocketsOfScene, SolveAndCopyOut, ZFaceVelocity,
 //          ApplyVelocityBeforePressure, ComputeFacePlaceCount, CopyConnectionVelocity
 // Uses:    CPU-only guard (base/cpu_only.h), HeldCellValues, HeldFaceValues (pressure/testing/held_values.h),
 //          EquationScene (pressure/testing/pressure_scenes.h), SolvedArrays, SolveResult, SolveSettings
@@ -31,10 +32,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
 #include "fluidity/grid/staggered_grid.h"
+#include "fluidity/pressure/air_pockets.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/testing/held_values.h"
@@ -75,6 +78,33 @@ StepSolution SolveEquationInputs(
     const EquationInputs& inputs,
     const SolveSettings& settings,
     SolveOutputs& outputs
+);
+
+// The air pockets of a scene, with the arrays FindAirPockets writes. Held by a unique_ptr, so the pointers stay valid.
+struct ScenePockets {
+  HeldFaceValues<std::uint8_t> edge_is_open_to_sky;  // 1 on every face place: the grid's edges open to the sky.
+  HeldCellValues<std::uint32_t> pocket_of_cell;  // The pocket of each cell place, kNoAirPocket for none.
+  std::vector<AirPocket> pocket_storage;  // The list FindAirPockets writes into: 8 places.
+  AirPockets pockets;
+};
+
+// Runs FindAirPockets on the geometry of `scene` with the grid's edges open to the sky and no committed pockets, in the
+// layout of the scene's buffers. Give `&pockets` to EquationInputs::air_pockets. Null when a builder or FindAirPockets
+// failed (the failure is an EXPECT failure).
+std::unique_ptr<ScenePockets> FindPocketsOfScene(EquationScene& scene);
+
+// Builds the equations of `inputs` in the buffers of `scene`, solves them with `settings` into `outputs` and copies out
+// what the batched tolerance compares (SolvedScene): the discrete words are the counts of equations, connections and
+// blobs, the class of each blob, the blob of each equation, and, with `pockets`, the count of pockets, the first cell
+// place and class of each and the pocket of every cell place; the pressure of every cell place, the velocity of every
+// face place, the material velocities, the sealed gas pressures and the iteration count follow. Nothing when a stage
+// failed (an EXPECT failure).
+std::optional<SolvedScene> SolveAndCopyOut(
+    EquationScene& scene,
+    const EquationInputs& inputs,
+    const SolveSettings& settings,
+    SolveOutputs& outputs,
+    const ScenePockets* pockets = nullptr
 );
 
 // The velocity of the Z faces that a step starts from.

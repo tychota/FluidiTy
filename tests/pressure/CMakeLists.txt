@@ -780,6 +780,18 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  batched_scenes_functional_test
+  SOURCES
+  batched_scenes.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+fluidity_add_test(
   coupled_scenes_in_batches_functional_test
   SOURCES
   coupled_scenes_in_batches.test.cc

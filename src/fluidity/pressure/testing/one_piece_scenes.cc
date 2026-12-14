@@ -12,6 +12,7 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
+#include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/staggered_grid.h"
@@ -27,6 +28,9 @@ namespace {
 
 constexpr double kColumnSide = 0.4;  // m, the box's two horizontal extents.
 constexpr double kColumnHeight = 0.6;  // m, the box's height; the liquid fills it only up to the surface height.
+constexpr double kTallColumnSide = 0.4;  // m, the tall box's two horizontal extents.
+constexpr double kTallColumnHeight = 1.6;  // m, the tall box's height.
+constexpr double kTallColumnSmallCellsFromHeight = 0.8;  // m, the tall box has big cells below and small ones above.
 constexpr double kBathLength = 0.8;  // m, the bath's extent along x.
 constexpr double kBathBoxHeight = 0.4;  // m, the box's height; the liquid fills it only up to kBathDepth.
 constexpr double kPlaneX = 0.05;  // m, the driven plane's position; the solid lies below it in x.
@@ -61,6 +65,39 @@ double ComputeBathSolidVelocity(Vec3 face_position, Axis axis, const void* /*con
 
 }  // namespace
 
+namespace {
+
+// The open-top box `box` of liquid up to `surface_height` m on `built_grid` of `size_level_count` size levels, at rest
+// but for gravity (-g dt on every z face place before pressure), with buffers in the batched layout when
+// `max_loaded_blocks` is above 0. Null when a builder failed.
+std::unique_ptr<EquationScene> BuildOpenTopColumn(
+    std::expected<grid::TestGrid, grid::GridFailure> built_grid,
+    const contact::DomainBox& box,
+    double surface_height,
+    std::uint32_t size_level_count,
+    std::uint32_t max_loaded_blocks
+) {
+  const SceneSpec spec = {
+      .distance_to_surface = ComputeDistanceBelowHeight,
+      .surface_context = &surface_height,
+      .surface_tension_max = 0.0,
+      .distance_to_solid = DistanceToOpenTopBox,
+      .solid_normal_velocity = nullptr,
+      .solid_context = &box,
+      .step_duration = kOnePieceStepDuration,
+      .size_level_count = size_level_count,
+      .max_loaded_blocks = max_loaded_blocks,
+  };
+  std::unique_ptr<EquationScene> scene = BuildLiquidScene(std::move(built_grid), spec);
+  if (scene == nullptr) {
+    return nullptr;
+  }
+  WriteVelocityBeforePressure(*scene, Axis::kZ, -kEquationGravity * kOnePieceStepDuration);
+  return scene;
+}
+
+}  // namespace
+
 std::unique_ptr<EquationScene> BuildColumnScene(ColumnLayout layout, double surface_height) {
   const contact::DomainBox box = {
       .low_corner = {.x = 0.0, .y = 0.0, .z = 0.0},
@@ -74,22 +111,39 @@ std::unique_ptr<EquationScene> BuildColumnScene(ColumnLayout layout, double surf
   auto built_grid = layout == ColumnLayout::kUniform
       ? BuildBoxGrid(RunOn::kCpu, origin, kColumnCellWidth, {.x = 4, .y = 4, .z = 6})
       : BuildTwoLevelGrid(RunOn::kCpu, origin, kColumnCellWidth, {.x = 2, .y = 2, .z = 3}, small_cells);
-  const SceneSpec spec = {
-      .distance_to_surface = ComputeDistanceBelowHeight,
-      .surface_context = &surface_height,
-      .surface_tension_max = 0.0,
-      .distance_to_solid = DistanceToOpenTopBox,
-      .solid_normal_velocity = nullptr,
-      .solid_context = &box,
-      .step_duration = kOnePieceStepDuration,
-      .size_level_count = layout == ColumnLayout::kUniform ? 1U : 2U,
+  return BuildOpenTopColumn(std::move(built_grid), box, surface_height, layout == ColumnLayout::kUniform ? 1U : 2U, 0);
+}
+
+std::unique_ptr<EquationScene> BuildTallColumnScene(std::uint32_t max_loaded_blocks) {
+  const contact::DomainBox box = {
+      .low_corner = {.x = 0.0, .y = 0.0, .z = 0.0},
+      .high_corner = {.x = kTallColumnSide, .y = kTallColumnSide, .z = kTallColumnHeight},
   };
-  std::unique_ptr<EquationScene> scene = BuildLiquidScene(std::move(built_grid), spec);
-  if (scene == nullptr) {
-    return nullptr;
-  }
-  WriteVelocityBeforePressure(*scene, Axis::kZ, -kEquationGravity * kOnePieceStepDuration);
-  return scene;
+  const contact::DomainBox small_cells = {
+      .low_corner = {.x = 0.0, .y = 0.0, .z = kTallColumnSmallCellsFromHeight},
+      .high_corner = {.x = kTallColumnSide, .y = kTallColumnSide, .z = kTallColumnHeight},
+  };
+  // Big cells of 0.05 m: 8 x 8 x 32 of them fill the box, and the 8 x 8 x 16 above z 0.8 m are split.
+  auto built_grid = BuildTwoLevelGrid(
+      RunOn::kCpu,
+      {.x = 0.0, .y = 0.0, .z = 0.0},
+      kTallColumnCellWidth,
+      {.x = 8, .y = 8, .z = 32},
+      small_cells
+  );
+  return BuildOpenTopColumn(std::move(built_grid), box, kTallColumnSurfaceHeight, 2, max_loaded_blocks);
+}
+
+std::unique_ptr<EquationScene> BuildLayeredColumnScene(std::uint32_t max_loaded_blocks) {
+  const double side = 4.0 * kLayeredColumnCellWidth;
+  const double height = 4.0 * kLayeredColumnLayerCount * kLayeredColumnCellWidth;
+  const contact::DomainBox box = {
+      .low_corner = {.x = 0.0, .y = 0.0, .z = 0.0},
+      .high_corner = {.x = side, .y = side, .z = height},
+  };
+  auto built_grid =
+      BuildTallBoxGrid(RunOn::kCpu, kLayeredColumnCellWidth, {.x = 4, .y = 4, .z = 4 * kLayeredColumnLayerCount});
+  return BuildOpenTopColumn(std::move(built_grid), box, kLayeredColumnSurfaceHeight, 1, max_loaded_blocks);
 }
 
 std::unique_ptr<EquationScene> BuildDrivenSolidScene() {
