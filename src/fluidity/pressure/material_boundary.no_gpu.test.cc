@@ -50,6 +50,8 @@ TEST(FindMaterialBoundaries, GpuWithoutAGpu_IsRunOnCallFailed) {
 
 // The batched layout on a GPU run needs a GPU for its loaded piece and its copies, so the buffers of a machine without
 // one are not built: the call that builds them fails with kRunOnCallFailed, before FindMaterialBoundaries is reached.
+// So this test pins only the buffer build: any GPU buffers fail the same way without a GPU, batched or not, and the
+// batched path of the call itself is compiled, not run.
 TEST(FindMaterialBoundaries, BatchedLayoutOnGpuWithoutAGpu_IsRunOnCallFailed) {
   const BufferSizes sizes = {
       .max_cells = 64 * 8,

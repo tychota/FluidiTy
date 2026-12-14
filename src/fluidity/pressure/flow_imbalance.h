@@ -56,13 +56,14 @@
 // below. The arrays read are the whole CPU arrays (a CPU batched run computes on whole CPU arrays); a GPU form must
 // stream the equations and connections through the loaded piece. Extra failures: kWrongStageOrder when the batches
 // were never cut, kWrongGridVersion when they were cut for another version of the grid than the equations',
-// kRunOnCallFailed when the buffers are batched and on the GPU. The other pieces (ComputeFaceInertia,
+// kRunOnCallFailed when the buffers are batched and on the GPU (the GPU form streams and comes in a later module).
+// The other pieces (ComputeFaceInertia,
 // ComputePressurePush, ComputeVolumeError, ComputeOwnWeight, ComputeStartPressure, ApplyPressure, ComputeFlowImbalance,
 // ComputeBlockingMaterialVelocities, ComputeCoupledPush, ComputeWasSolved, ApplyZeroMeanToSealedBlobs,
 // ApplyPressureOffset, every form) take no sweep: in a CPU batched run they compute on the whole CPU arrays of the
 // equations and give the bytes of the same call on equations built in one piece (Rulings 113-114). The build of
 // equations on batched buffers fails kRunOnCallFailed on the GPU, so no piece sees such equations there; the GPU
-// batched task gives them their streamed forms.
+// form of the batched layout, in a later module, gives them their streamed forms.
 //
 // Words:
 //   push          N s, the change of momentum that the pressures give the liquid of one face piece in one step

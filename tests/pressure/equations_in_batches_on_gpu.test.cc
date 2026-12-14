@@ -133,11 +133,12 @@ TEST(FindMaterialBoundaries, InBatchesOnGpu_SameEntries) {
     EXPECT_EQ(batched->size(), one_piece->size()) << "load " << load_count;
     const std::vector<MaterialBoundary> entries = ReadList(*held->buffers, batched->size());
     EXPECT_EQ(ToWordsOfBoundaries(entries), expected) << "load " << load_count;
-    // The entries read back from the loaded piece are the only copy of the call.
+    // The entries read back from the loaded piece are the only counted copy of the call, and the read is timed.
     const SolveCopyReport& report = ReadSolveCopyReport(*batches);
     EXPECT_EQ(report.bytes_from_processor, batched->size() * sizeof(MaterialBoundary)) << "load " << load_count;
     EXPECT_EQ(report.bytes_to_processor, 0U) << "load " << load_count;
     EXPECT_EQ(report.batch_loads, 0U) << "load " << load_count;
+    EXPECT_GT(report.copy_elapsed_seconds, 0.0) << "load " << load_count;
     for (std::size_t entry = 1; entry < entries.size(); ++entry) {
       EXPECT_LT(entries[entry - 1].face_piece_index.value, entries[entry].face_piece_index.value)
           << "load " << load_count << ", entry " << entry;
@@ -169,7 +170,10 @@ TEST(FindMaterialBoundaries, InBatchesOnGpuTwice_SameFields) {
   EXPECT_EQ(ToWordsOfBoundaries(ReadList(*held->buffers, second->size())), first_words);
 }
 
-// A failing call gives the one-piece failure, from the batch that holds the smallest failing face place.
+// A failing call gives the one-piece failure, from the batch that holds the smallest failing face place. Each failing
+// case runs once with the whole grid loaded (one batch), and the drop box also at loads of 3 and 5 layers, where the
+// centres that are not numbers (at cell places 5 modulo 211) fail in every one of at least two batches, so the call
+// must give the failure of the first batch and not that of a later one.
 TEST(FindMaterialBoundaries, InBatchesOnGpu_AFailureIsTheOnePieceFailure) {
   for (const BoundaryCase& boundary_case : BuildFailingBoundaryCases()) {
     std::expected<std::unique_ptr<BoundaryScene>, PressureFailure> built =
@@ -180,13 +184,26 @@ TEST(FindMaterialBoundaries, InBatchesOnGpu_AFailureIsTheOnePieceFailure) {
         FindMaterialBoundaries(scene->inputs(boundary_case.surface_tension), *scene->held.buffers);
     ASSERT_FALSE(one_piece.has_value()) << boundary_case.name;
     const grid::StaggeredGrid& staggered_grid = scene->grid();
-    // The loaded piece holds the whole grid, so one batch runs every face place of the failing scene.
-    std::optional<PressureBuffersHeld> held = BuildBatchedBuffers(staggered_grid, staggered_grid.counts().cell_blocks);
-    ASSERT_TRUE(held.has_value()) << boundary_case.name;
-    const std::expected<std::span<const MaterialBoundary>, PressureFailure> batched =
-        FindMaterialBoundaries(scene->inputs(boundary_case.surface_tension), *held->buffers);
-    ASSERT_FALSE(batched.has_value()) << boundary_case.name;
-    EXPECT_EQ(ToFieldWords(batched.error()), ToFieldWords(one_piece.error())) << boundary_case.name;
+    const std::uint32_t layer_blocks = CountBlocksInLargestLayer(staggered_grid);
+    std::vector<std::uint32_t> loaded_block_counts = {staggered_grid.counts().cell_blocks};
+    if (boundary_case.name == "DropBoxNotFiniteCentres") {
+      loaded_block_counts.push_back(3 * layer_blocks);
+      loaded_block_counts.push_back(5 * layer_blocks);
+    }
+    for (const std::uint32_t loaded_blocks : loaded_block_counts) {
+      std::optional<PressureBuffersHeld> held = BuildBatchedBuffers(staggered_grid, loaded_blocks);
+      ASSERT_TRUE(held.has_value()) << boundary_case.name << ", loaded " << loaded_blocks;
+      const SolveBatches* batches = FindSolveBatches(*held->buffers);
+      ASSERT_NE(batches, nullptr);
+      if (loaded_blocks < staggered_grid.counts().cell_blocks) {
+        ASSERT_GE(batches->batch_count(), 2U) << boundary_case.name << ", loaded " << loaded_blocks;
+      }
+      const std::expected<std::span<const MaterialBoundary>, PressureFailure> batched =
+          FindMaterialBoundaries(scene->inputs(boundary_case.surface_tension), *held->buffers);
+      ASSERT_FALSE(batched.has_value()) << boundary_case.name << ", loaded " << loaded_blocks;
+      EXPECT_EQ(ToFieldWords(batched.error()), ToFieldWords(one_piece.error()))
+          << boundary_case.name << ", loaded " << loaded_blocks;
+    }
   }
 }
 

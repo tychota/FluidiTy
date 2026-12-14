@@ -317,7 +317,8 @@ inline SolveBatches* FindMutableSolveBatches(PressureBuffers& buffers) {
 // batched labels have room for it, and the run is on the CPU.
 //
 // Returns success at once for buffers in one piece (no SolveBatches), so a caller checks it for every call. The batched
-// passes run on the CPU only: a run on the GPU with batched buffers fails until the batched GPU passes exist.
+// passes run on the CPU only: in the batched layout on a GPU run: kRunOnCallFailed; the GPU form streams and comes in a
+// later module.
 // Fails: kRunOnCallFailed   the buffers are batched and on the GPU
 //        kWrongStageOrder   the batches were never cut (ApplySolveBatches not called, or its last call failed)
 //        kWrongGridVersion  the batches were cut for another version of the grid; magnitude the grid's block count

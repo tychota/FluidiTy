@@ -79,6 +79,8 @@
 //   max_cells and max_blocking_material_faces, plus one, in the batched layout, which is below the connection count of
 //   a rung that has more connections than that (a rung of a large grid has up to 240 per block), so a GPU batched form
 //   must scan a rung's connections by pieces. The CPU form has no such limit: it sorts in place and counts cells.
+//   In the batched layout on a GPU run: kRunOnCallFailed; the GPU form streams and comes in a later module. This holds
+//   for BuildPressureLadder, ApplyPressureLadder and the forms the solve calls.
 //
 // Words:
 //   rung             one of the coarser equation sets of the ladder; rung 0 is the cell equations
@@ -180,8 +182,8 @@ struct BuiltLadder {
 //        kRunOnCallFailed   the buffers are on the GPU in a build without GPU code, or `connection_scale` is on another
 //                           processor than the buffers; on the GPU also a launch, a wait or a copy that failed, and a
 //                           sort, a grouping or a prefix sum of base that failed (no input of the module's own sizes
-//                           causes one); the buffers are in the batched layout and on the GPU (the batched ladder runs
-//                           on the CPU only)
+//                           causes one); the buffers are in the batched layout and on the GPU (the GPU form streams and
+//                           comes in a later module); nothing is written then, the earlier ladder is kept
 //        kBadInput          a scale of a connection that is not in 0..1 or not finite (face_piece_index is the first
 //                           such connection, magnitude the value); a smoothed cell (an equation of a blob above 32
 //                           equations) whose diagonal on rung 0, its squeeze allowance plus the weights of all its
@@ -257,7 +259,8 @@ std::expected<int, PressureFailure> BuildPressureLadder(
 //                           checked first
 //        kRunOnCallFailed   the buffers or an array are not on one processor, or are on the GPU in a build without GPU
 //                           code; on the GPU also a launch, a wait or a copy that failed, and a sort, a grouping or a
-//                           prefix sum of base that failed; the buffers are in the batched layout and on the GPU
+//                           prefix sum of base that failed; the buffers are in the batched layout and on the GPU (the
+//                           GPU form streams and comes in a later module)
 //        kBadInput          a volume error in an equation cell is not finite (cell_index the cell, magnitude the
 //                           value); a scratch array of the buffers is too short for the grid's cell places (in the
 //                           batched layout, air_pocket_keys too)

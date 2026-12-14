@@ -3577,6 +3577,11 @@ std::expected<int, PressureFailure> BuildPressureLadder(
   //   7 connections  8 list the blobs that end  9 number each rung above (and repeat 6 to 8 for it)  10 give out the
   //   direct-solve room and factor each blob that fits
   PressureArrays& arrays = ToPressureArrays(buffers);
+  // A batched layout on a GPU run fails before anything is written, the earlier ladder included.
+  const bool is_batched_on_gpu = FindSolveBatches(buffers) != nullptr && buffers.run_on() != RunOn::kCpu;
+  if (is_batched_on_gpu) {
+    return BuildFailure(PressureError::kRunOnCallFailed);
+  }
   // The earlier ladder is gone whatever happens: the build number is 0 until the rungs and factors are all written.
   const bool is_stale = equations.arrays != &arrays.equation_arrays || !ComputeAreEquationsCurrent(equations);
   if (!is_stale) {

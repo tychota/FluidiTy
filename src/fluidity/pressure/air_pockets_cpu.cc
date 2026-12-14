@@ -255,7 +255,7 @@ CheckProcessors(const AirPocketInputs& inputs, const AirPocketArrays& outputs, c
 
 // For this file only: step 6 in the batched layout. The buffers' batches were cut for the grid of the call, the
 // loaded piece and the arrays of the batched labels have room for it, and the run is on the CPU: the batched passes run
-// on the CPU only, and a run on the GPU with batched buffers fails here until the batched GPU passes exist.
+// on the CPU only, and a run on the GPU with batched buffers fails here (the GPU form comes in a later module).
 std::expected<void, PressureFailure>
 CheckBatchesAreCutForTheGrid(const AirPocketInputs& inputs, PressureBuffers& buffers) {
   const SolveBatches* batches = FindSolveBatches(buffers);

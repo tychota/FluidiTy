@@ -195,12 +195,12 @@ struct SolveResult {
 //   before the check has passed: the last sweep writes the pressure, the velocity, the velocity of each
 //   blocking-material face (by the batch that stores its face piece) and the pressure of each sealed gas blob, and on a
 //   cancel or a failure the arrays of `outputs` keep their bytes. The test seam ApplyOnIterationDone
-//   (pressure/pressure_solve_internal.h) is called here too, after the step of the iteration is taken. A batched run on
-//   the GPU fails kRunOnCallFailed: its GPU form comes with the GPU batch copies. That form needs rz in the split form
-//   of design step 19 (the block partials of error . z_raw taken in sweep C, less the sum of m_b E_b over the blobs),
-//   because z is not whole there when sweep D needs rz. The CPU form takes the plain dot of the one-piece form and
-//   gives its bytes; the split form has other rounding, so the GPU form in batches differs from the one-piece form by
-//   bytes unless the one-piece form changes to the split form too.
+//   (pressure/pressure_solve_internal.h) is called here too, after the step of the iteration is taken. In the
+//   batched layout on a GPU run: kRunOnCallFailed; the GPU form streams and comes in a later module. That form needs rz
+//   in the split form of design step 19 (the block partials of error . z_raw taken in sweep C, less the sum of m_b E_b
+//   over the blobs), because z is not whole there when sweep D needs rz. The CPU form takes the plain dot of the
+//   one-piece form and gives its bytes; the split form has other rounding, so the GPU form in batches differs from the
+//   one-piece form by bytes unless the one-piece form changes to the split form too.
 // Cancel: `cancel_requested` may be null. It is read before the first iteration and then after every
 //   settings.iterations_per_progress_read iterations; set, the solve stops with kCancelled. In the batched layout it is
 //   read before every load of the solve's own sweeps, so before every batch of the start, of each iteration, of the
@@ -237,7 +237,8 @@ struct SolveResult {
 //                            the batched layout also: the batches were never cut (ApplySolveBatches)
 //        kRunOnCallFailed    the buffers, the equations or an array are not on one processor, or are on the GPU in a
 //                            build without GPU code; on the GPU also a launch, a wait or a copy that failed; the
-//                            buffers are in the batched layout and on the GPU
+//                            buffers are in the batched layout and on the GPU (the GPU form streams and comes in a
+//                            later module)
 //        kEquationsNotPositive  rz or dq is not above 0, or a blob's direct solve is not positive (the ladder's
 //                            failure); cell_index is the first cell of the blob when the ladder found it, magnitude
 //                            the value

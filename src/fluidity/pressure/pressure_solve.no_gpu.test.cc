@@ -49,5 +49,33 @@ TEST(PressureSolve, GpuWithoutAGpu_IsRunOnCallFailed) {
   EXPECT_TRUE(solved.has_value());
 }
 
+// The batched layout on a GPU run: SolvePressure and every other pressure pass return kRunOnCallFailed before they
+// touch an output (the GPU form streams and comes in a later module), except FindMaterialBoundaries, which runs on the
+// loaded piece. A machine without a GPU cannot hold the buffers of that layout: the loaded piece and the copies need
+// GPU memory, so the build of the buffers fails with kRunOnCallFailed before any pass is reached. This test therefore
+// pins only the buffer build, and fakes nothing: any GPU buffers fail the same way here, batched or not, and the check
+// of each pass for the batched layout on a GPU run is compiled, not run (the same reason as for the batched copies in
+// solve_batches.no_gpu.test.cc). The same sizes on the CPU build and give a batched solve.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(PressureSolve, BatchedLayoutOnGpuWithoutAGpu_IsRunOnCallFailed) {
+  const BufferSizes sizes = {
+      .max_cells = 64 * 8,
+      .max_face_pieces = 240 * 8,
+      .max_corners = 125 * 8,
+      .max_air_pockets = 1,
+      .max_free_solids = 1,
+      .max_free_solid_pushes = 1,
+      .size_level_count = 1,
+      .max_loaded_blocks = 4,
+  };
+  const std::expected<PressureBuffersHeld, PressureFailure> gpu_held = BuildHeldPressureBuffers(sizes, RunOn::kGpu);
+  ASSERT_FALSE(gpu_held.has_value());
+  EXPECT_EQ(gpu_held.error().error, PressureError::kRunOnCallFailed);
+
+  const std::expected<PressureBuffersHeld, PressureFailure> cpu_held = BuildHeldPressureBuffers(sizes, RunOn::kCpu);
+  ASSERT_TRUE(cpu_held.has_value());
+  EXPECT_NE(FindSolveBatches(*cpu_held->buffers), nullptr);
+}
+
 }  // namespace
 }  // namespace fluidity::pressure

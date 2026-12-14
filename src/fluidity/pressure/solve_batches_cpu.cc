@@ -995,6 +995,32 @@ std::expected<void, PressureFailure> ReadBatchValues(
   return {};
 }
 
+namespace {
+
+// The check that WriteBatchGroups and ReadBatchGroups share: each loaded block's items lie inside the whole array
+// (begin <= end <= whole_item_count over every loaded block), so a gather or a slice never leaves it. kBadInput with
+// magnitude the end and limit the whole array's size.
+// Requires: a batch is loaded; whole_begins holds an entry for each whole block and the one after.
+std::optional<PressureFailure> CheckWholeBeginsOverLoadedBlocks(
+    const SolveBatches::State& state,
+    const std::uint32_t* whole_begins,
+    std::size_t whole_item_count
+) {
+  // NOLINTNEXTLINE(bugprone-unchecked-optional-access): a loaded batch has its piece, the caller checked.
+  const std::uint32_t loaded_block_count = state.loaded_piece->grid().counts().cell_blocks;
+  const std::uint32_t* const block_in_whole_grid = FindHostPieceMap(state);
+  for (std::uint32_t loaded_block = 0; loaded_block < loaded_block_count; ++loaded_block) {
+    const std::uint32_t begin = whole_begins[block_in_whole_grid[loaded_block]];
+    const std::uint32_t end = whole_begins[block_in_whole_grid[loaded_block] + 1];
+    if (begin > end || end > whole_item_count) {
+      return ToBadInput(end, whole_item_count);
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
 template <BufferValue Value>
 std::expected<std::uint32_t, PressureFailure> WriteBatchGroups(
     const Buffer<Value>& whole,
@@ -1033,12 +1059,9 @@ std::expected<std::uint32_t, PressureFailure> WriteBatchGroups(
   // Each loaded block's items lie inside the whole array: begin <= end <= size, so a gather never reads beyond it.
   const std::uint32_t* const block_in_whole_grid = FindHostPieceMap(state);
   const std::uint32_t* const whole_begins = whole_begin_of_block.data();
-  for (std::uint32_t loaded_block = 0; loaded_block < loaded_block_count; ++loaded_block) {
-    const std::uint32_t begin = whole_begins[block_in_whole_grid[loaded_block]];
-    const std::uint32_t end = whole_begins[block_in_whole_grid[loaded_block] + 1];
-    if (begin > end || end > whole.size()) {
-      return std::unexpected(ToBadInput(end, whole.size()));
-    }
+  if (const std::optional<PressureFailure> inside = CheckWholeBeginsOverLoadedBlocks(state, whole_begins, whole.size());
+      inside.has_value()) {
+    return std::unexpected(*inside);
   }
   const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
   // The loaded begin offsets are written where the CPU can reach them: in a CPU run in the loaded array itself, in a
@@ -1086,26 +1109,14 @@ std::expected<std::uint32_t, PressureFailure> WriteBatchGroups(
 namespace {
 
 // Fills State::host_begin_offsets with the loaded begin offsets of the loaded batch, from the whole begin offsets
-// through the host piece map (ApplyLoadedBeginOffsets), for a GPU run. kBadInput when the whole begins decrease over a
-// block of the piece (magnitude 0) or the loaded items exceed `loaded_item_room` (magnitude the items, limit the room).
-// Requires: a batch is loaded; whole_begins holds an entry for each whole block and the one after.
-std::optional<PressureFailure>
-BuildHostLoadedBegins(SolveBatches::State& state, const std::uint32_t* whole_begins, std::uint64_t loaded_item_room) {
+// through the host piece map (ApplyLoadedBeginOffsets), for a GPU run. Fails nothing: the loaded items fit the loaded
+// array because the same load's WriteBatchGroups wrote them from these whole begins.
+// Requires: a batch is loaded; whole_begins hold an entry for each whole block and the one after and do not decrease
+// over the loaded blocks (CheckWholeBeginsOverLoadedBlocks).
+void FillHostLoadedBegins(SolveBatches::State& state, const std::uint32_t* whole_begins) {
   // NOLINTNEXTLINE(bugprone-unchecked-optional-access): a loaded batch has its piece, the caller checked.
   const std::uint32_t loaded_block_count = state.loaded_piece->grid().counts().cell_blocks;
-  const std::uint32_t* const block_in_whole_grid = FindHostPieceMap(state);
-  for (std::uint32_t loaded_block = 0; loaded_block < loaded_block_count; ++loaded_block) {
-    const std::uint32_t whole_block = block_in_whole_grid[loaded_block];
-    if (whole_begins[whole_block] > whole_begins[whole_block + 1]) {
-      return PressureFailure{.error = PressureError::kBadInput};
-    }
-  }
-  const std::uint64_t loaded_item_count =
-      ApplyLoadedBeginOffsets(whole_begins, block_in_whole_grid, loaded_block_count, state.host_begin_offsets.data());
-  if (loaded_item_count > loaded_item_room) {
-    return ToBadInput(loaded_item_count, loaded_item_room);
-  }
-  return std::nullopt;
+  ApplyLoadedBeginOffsets(whole_begins, FindHostPieceMap(state), loaded_block_count, state.host_begin_offsets.data());
 }
 
 }  // namespace
@@ -1151,17 +1162,20 @@ std::expected<void, PressureFailure> ReadBatchGroups(
   // and the offsets do not decrease, so the range's items are one slice of each array of the same length.
   const grid::CellBlockRange range_in_piece = piece.range();
   const grid::CellBlockRange range_in_whole_grid = piece.range_in_whole_grid();
+  // The whole begins over every loaded block are checked as WriteBatchGroups does, before either form reads them, so
+  // both forms fail alike with the same magnitude.
+  const std::uint32_t* const whole_begins = whole_begin_of_block.data();
+  if (const std::optional<PressureFailure> inside = CheckWholeBeginsOverLoadedBlocks(state, whole_begins, whole.size());
+      inside.has_value()) {
+    return std::unexpected(*inside);
+  }
   // The loaded begin offsets, where the CPU can read them: in a CPU run the loaded array itself, in a GPU run the
   // CPU copy, built from the whole begins through the host piece map (so no begin offset crosses back, and both forms
-  // count the same bytes). ApplyLoadedBeginOffsets needs whole begins that do not decrease over the piece's blocks,
-  // so that is checked first.
+  // count the same bytes). Precondition: the whole begins are the ones the same load's WriteBatchGroups used, so the
+  // loaded items fit the loaded array and the GPU form has no item count failure of its own.
   const bool is_run_on_gpu = state.run_on == RunOn::kGpu;
-  const std::uint32_t* const whole_begins = whole_begin_of_block.data();
   if (is_run_on_gpu) {
-    const std::optional<PressureFailure> built = BuildHostLoadedBegins(state, whole_begins, loaded.size());
-    if (built.has_value()) {
-      return std::unexpected(*built);
-    }
+    FillHostLoadedBegins(state, whole_begins);
   }
   const std::uint32_t* const loaded_begins =
       is_run_on_gpu ? state.host_begin_offsets.data() : loaded_begin_of_block.data();
@@ -1207,8 +1221,11 @@ void ResetSolveCopyReport(SolveBatches& batches) {
   SolveBatchesAccess::state(batches).copy_report = SolveCopyReport{};
 }
 
-void ApplyBytesFromProcessor(SolveBatches& batches, std::uint64_t bytes) {
-  SolveBatchesAccess::state(batches).copy_report.bytes_from_processor += bytes;
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): bytes and seconds of one copy.
+void ApplyBytesFromProcessor(SolveBatches& batches, std::uint64_t bytes, double seconds) {
+  SolveCopyReport& report = SolveBatchesAccess::state(batches).copy_report;
+  report.bytes_from_processor += bytes;
+  report.copy_elapsed_seconds += seconds;
 }
 
 // The instantiations of the four copies, each for a value that fits the copy buffer bound of 80 bytes. The header lists

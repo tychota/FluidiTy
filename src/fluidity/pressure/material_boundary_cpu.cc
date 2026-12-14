@@ -18,6 +18,7 @@
 #include "fluidity/pressure/solve_batches.h"
 
 #if defined(FLUIDITY_HAS_GPU)
+#include <chrono>
 #include <utility>
 
 #include "fluidity/base/buffer.h"
@@ -190,7 +191,8 @@ CheckBatchesAreCutForTheGrid(const MaterialBoundaryInputs& inputs, const Pressur
         && loaded->crossed_piece_order.size() >= loaded_face_place_count
         && loaded->material_boundaries.size() >= loaded_face_place_count;
     if (!does_loaded_piece_hold_the_range) {
-      return BuildFailure(PressureError::kBadInput, static_cast<double>(loaded_face_place_count));
+      // No buffers from BuildPressureBuffers give this: their loaded twins hold max_loaded_blocks blocks.
+      return BuildFailure(PressureError::kInternalFault, static_cast<double>(loaded_face_place_count));
     }
   }
   return {};
@@ -297,23 +299,20 @@ struct CrossedPieceLists {
 // For this file only: the one pass on the GPU over the face places of `item_blocks`. The choice writes the destination
 // of each of them, the grouping by destination lists the crossed pieces first in ascending face place, and one thread
 // for each crossed piece writes its entry at its position in that list. `destination` and `crossed_order` hold a place
-// for each face place of the item blocks (`lists` names the arrays). Returns the entry count. A failing choice ends the
-// call before the grouping: the failure is the one with the smallest key, the CPU half's first.
+// for each face place of the item blocks (`lists` names the arrays). `state` is the call's one 48-byte state on the
+// GPU, reset here, so a caller that runs several passes builds it once. Returns the entry count. A failing choice ends
+// the call before the grouping: the failure is the one with the smallest key, the CPU half's first.
 std::expected<std::size_t, PressureFailure> ApplyCrossedPiecePassOnGpu(
     const MaterialBoundaryCall& call,
     grid::CellBlockRange item_blocks,
-    const CrossedPieceLists& lists
+    const CrossedPieceLists& lists,
+    Buffer<MaterialBoundaryGpuState>& state
 ) {
   const std::size_t item_count =
       std::size_t{item_blocks.block_count} * static_cast<std::size_t>(grid::kFacePlacesPerBlock);
   if (item_count == 0) {
     return std::size_t{0};
   }
-  auto built = BuildBuffer<MaterialBoundaryGpuState>(RunOn::kGpu, 1);
-  if (!built.has_value()) {
-    return BuildBufferFailure(built.error(), kMaterialBoundaryGpuStateBytes);
-  }
-  Buffer<MaterialBoundaryGpuState> state = std::move(*built);
   if (const RunOnCallStatus reset = ResetMaterialBoundaryStateOnGpu(state.data()); reset != RunOnCallStatus::kDone) {
     return std::unexpected(ToGpuFailure(reset));
   }
@@ -365,12 +364,25 @@ std::expected<std::size_t, PressureFailure> ApplyCrossedPiecePassOnGpu(
   return std::size_t{*crossed_count};
 }
 
+// For this file only: the one 48-byte state of a call on the GPU, in GPU memory.
+std::expected<Buffer<MaterialBoundaryGpuState>, PressureFailure> BuildStateOnGpu() {
+  auto built = BuildBuffer<MaterialBoundaryGpuState>(RunOn::kGpu, 1);
+  if (!built.has_value()) {
+    return BuildBufferFailure(built.error(), kMaterialBoundaryGpuStateBytes);
+  }
+  return std::move(*built);
+}
+
 // For this file only: the one pass on the GPU in one piece: the whole range of the call, entries written in the
 // buffers' own list. kInternalFault when the order buffers are missing.
 std::expected<std::size_t, PressureFailure>
 ApplyCrossedPiecePassOnGpuInOnePiece(const MaterialBoundaryCall& call, PressureArrays& arrays) {
   if (!arrays.order_buffers.has_value()) {
     return BuildFailure(PressureError::kInternalFault);
+  }
+  std::expected<Buffer<MaterialBoundaryGpuState>, PressureFailure> state = BuildStateOnGpu();
+  if (!state.has_value()) {
+    return std::unexpected(state.error());
   }
   const CrossedPieceLists lists = {
       .destination = arrays.crossed_piece_destinations,
@@ -380,7 +392,7 @@ ApplyCrossedPiecePassOnGpuInOnePiece(const MaterialBoundaryCall& call, PressureA
       .entries = arrays.material_boundaries.data(),
       .entry_room = arrays.material_boundaries.size(),
   };
-  return ApplyCrossedPiecePassOnGpu(call, call.blocks, lists);
+  return ApplyCrossedPiecePassOnGpu(call, call.blocks, lists, *state);
 }
 
 // For this file only: the one pass on the GPU in the batched layout. Runs the batches in order and, for each, the pass
@@ -388,7 +400,9 @@ ApplyCrossedPiecePassOnGpuInOnePiece(const MaterialBoundaryCall& call, PressureA
 // holds at most as many blocks as the loaded piece), then reads the entries of its crossed pieces back to the buffers'
 // list, which is in CPU memory, after those of the batches before it. The inputs (the geometry, the centre distances,
 // the curvature records, the grid's tables) are whole on the GPU, so no batch loads a piece: nothing is copied
-// through the piece map and the only copy is the entries read back, counted as bytes_from_processor. The ranges hold
+// through the piece map and the only copy that is counted is the entries read back (bytes_from_processor and the
+// seconds of the read). The crossed count (4 bytes) and the status record (48 bytes, read again on a failure) that each
+// batch reads back are not counted, as in one piece. The ranges hold
 // every block once, in ascending order, so the list is that of one pass over the whole grid, and the first failing
 // batch holds the smallest failing face place, so the pass stops there. `call.blocks` is the whole grid, so the records
 // of both cells of a piece are valid for a piece at a range's edge. Returns the entry count.
@@ -399,6 +413,11 @@ ApplyCrossedPiecePassOnGpuInBatches(const MaterialBoundaryCall& call, PressureBu
   PressureArrays& arrays = ToPressureArrays(buffers);
   if (batches == nullptr || loaded == nullptr || !arrays.order_buffers.has_value()) {
     return BuildFailure(PressureError::kInternalFault);
+  }
+  // The state is built once for the call: nothing allocates inside the loop over the batches. Each pass resets it.
+  std::expected<Buffer<MaterialBoundaryGpuState>, PressureFailure> state = BuildStateOnGpu();
+  if (!state.has_value()) {
+    return std::unexpected(state.error());
   }
   std::size_t entry_count = 0;
   for (std::uint32_t batch = 0; batch < batches->batch_count(); ++batch) {
@@ -411,7 +430,7 @@ ApplyCrossedPiecePassOnGpuInBatches(const MaterialBoundaryCall& call, PressureBu
         .entry_room = loaded->material_boundaries.size(),
     };
     const std::expected<std::size_t, PressureFailure> batch_entry_count =
-        ApplyCrossedPiecePassOnGpu(call, batches->range(batch), lists);
+        ApplyCrossedPiecePassOnGpu(call, batches->range(batch), lists, *state);
     if (!batch_entry_count.has_value()) {
       return batch_entry_count;
     }
@@ -419,6 +438,7 @@ ApplyCrossedPiecePassOnGpuInBatches(const MaterialBoundaryCall& call, PressureBu
       return BuildFailure(PressureError::kInternalFault, static_cast<double>(entry_count + *batch_entry_count));
     }
     if (*batch_entry_count > 0) {
+      const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
       const std::expected<void, BufferError> read = ReadBuffer<MaterialBoundary>(
           loaded->material_boundaries,
           0,
@@ -427,7 +447,8 @@ ApplyCrossedPiecePassOnGpuInBatches(const MaterialBoundaryCall& call, PressureBu
       if (!read.has_value()) {
         return BuildBufferFailure(read.error(), *batch_entry_count * sizeof(MaterialBoundary));
       }
-      ApplyBytesFromProcessor(*batches, *batch_entry_count * sizeof(MaterialBoundary));
+      const std::chrono::duration<double> read_seconds = std::chrono::steady_clock::now() - start;
+      ApplyBytesFromProcessor(*batches, *batch_entry_count * sizeof(MaterialBoundary), read_seconds.count());
     }
     entry_count += *batch_entry_count;
   }

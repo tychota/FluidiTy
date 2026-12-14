@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -14,10 +15,23 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/pressure/air_pockets_gpu.h"
+#include "fluidity/pressure/carried_pressure_gpu.h"
+#include "fluidity/pressure/distance_to_surface_gpu.h"
+#include "fluidity/pressure/liquid_surface_gpu.h"
+#include "fluidity/pressure/material_boundary_gpu.h"
+#include "fluidity/pressure/open_sea_relaxation_gpu.h"
 #include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_equations_gpu.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_ladder_gpu.h"
 #include "fluidity/pressure/pressure_ladder_steps.h"
+#include "fluidity/pressure/pressure_solve_gpu.h"
+#include "fluidity/pressure/pressure_stack_gpu.h"
 #include "fluidity/pressure/solve_batches.h"
+#include "fluidity/pressure/solve_batches_gpu.h"
+#include "fluidity/pressure/solve_pieces_gpu.h"
+#include "fluidity/pressure/volume_correction_gpu.h"
 
 namespace fluidity::pressure {
 namespace {
@@ -739,6 +753,41 @@ TEST(BuildPressureStackEstimate, OnCpu_CountsNothing) {
   EXPECT_EQ(entry->given_count, 0U);
   EXPECT_EQ(entry->bytes_each, 0U);
   EXPECT_EQ(ComputeMemoryBytes(std::vector<MemoryEstimateEntry>{*entry}, BuildTenBlockCounts()), 0U);
+}
+
+// The stack the GPU functions of every pressure file may use, as ptxas sized it in the CUDA container for sm_86, sm_89
+// and sm_120 (task-82-ptxas.txt: the largest frame of the kernels of each file, and the cumulative stack the compiler
+// prints, which is the same number). The stack reserved for every resident thread is the largest of them, so no launch
+// of any pressure GPU function needs the driver to grow it.
+struct MeasuredFileFrame {
+  std::string_view file;
+  std::uint64_t constant_bytes;
+  std::uint64_t measured_bytes;
+};
+
+TEST(PressureStack, EntryIsAtLeastTheFrameOfEveryGpuFile) {
+  const std::vector<MeasuredFileFrame> frames = {
+      {.file = "carried_pressure_gpu", .constant_bytes = kCarriedPressureStackBytes, .measured_bytes = 200},
+      {.file = "volume_correction_gpu", .constant_bytes = kVolumeCorrectionStackBytes, .measured_bytes = 512},
+      {.file = "pressure_ladder_gpu", .constant_bytes = kLadderStackBytes, .measured_bytes = 1024},
+      {.file = "open_sea_relaxation_gpu", .constant_bytes = kOpenSeaRelaxationStackBytes, .measured_bytes = 40},
+      {.file = "distance_to_surface_gpu", .constant_bytes = kDistanceToSurfaceStackBytes, .measured_bytes = 2224},
+      {.file = "liquid_surface_gpu", .constant_bytes = kLiquidSurfaceStackBytes, .measured_bytes = 2960},
+      {.file = "material_boundary_gpu", .constant_bytes = kMaterialBoundaryStackBytes, .measured_bytes = 256},
+      {.file = "pressure_equations_gpu", .constant_bytes = kEquationStackBytes, .measured_bytes = 624},
+      {.file = "air_pockets_gpu", .constant_bytes = kAirPocketStackBytes, .measured_bytes = 512},
+      {.file = "solve_pieces_gpu", .constant_bytes = kSolveStackBytes, .measured_bytes = 512},
+      {.file = "pressure_solve_gpu", .constant_bytes = kPressureSolveStackBytes, .measured_bytes = 512},
+      {.file = "solve_batches_gpu", .constant_bytes = kSolveBatchesStackBytes, .measured_bytes = 0},
+  };
+  std::uint64_t largest_measured_bytes = 0;
+  for (const MeasuredFileFrame& frame : frames) {
+    EXPECT_GE(frame.constant_bytes, frame.measured_bytes) << frame.file;
+    EXPECT_GE(kPressureStackBytes, frame.constant_bytes) << frame.file;
+    EXPECT_GE(kPressureStackBytes, frame.measured_bytes) << frame.file;
+    largest_measured_bytes = std::max(largest_measured_bytes, frame.measured_bytes);
+  }
+  EXPECT_EQ(kPressureStackBytes, largest_measured_bytes);
 }
 
 }  // namespace

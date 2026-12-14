@@ -2461,8 +2461,8 @@ std::expected<SolveResult, PressureFailure> SolvePressure(
       !checked.has_value()) {
     return std::unexpected(checked.error());
   }
-  // Buffers in the batched layout run in batches on the CPU; the GPU form of the batched solve comes with the batched
-  // copies of the GPU, and until then fails.
+  // Buffers in the batched layout run in batches on the CPU; the GPU form of the batched solve streams and comes in a
+  // later module, so a batched GPU run fails here before the solve touches anything but the step try.
   if (FindSolveBatches(buffers) != nullptr && buffers.run_on() != RunOn::kCpu) {
     return BuildFailure(PressureError::kRunOnCallFailed);
   }

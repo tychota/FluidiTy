@@ -84,13 +84,13 @@ struct VolumeCorrectionSettings {
 //   moves its bracket), and last the sweep that adds the rates: 6 sweeps without a sealed blob, 70 with one. A run is
 //   the cells of one blob in one cell block in ascending cell place, one running sum from +0.0, and a blob's total is
 //   the tree sum of its runs in ascending block, so no sum depends on the cut. The failure is the one of the call in
-//   one piece (the first failing cell or face piece of the passes in order); a GPU batched form, whose threads of a
-//   batch do not stop in order, must take the minimum failure key over a sweep instead. On the GPU a batched call
-//   fails kRunOnCallFailed. In a CPU batched run the passes compute on the whole CPU arrays and only the raw rates and
-//   the labels of the bisection sweeps go through the loaded piece, so the copy report counts that traffic alone; this
-//   form uses equation_blob_order, an array that a GPU form streams through the loaded piece, as whole-grid scratch
-//   (the next run of each label), so a GPU batched form must stream every per-place array through the loaded piece, use
-//   no streamed array as whole-grid scratch, and give its own per-block arrays.
+//   one piece (the first failing cell or face piece of the passes in order). In the batched layout on a GPU run:
+//   kRunOnCallFailed; the GPU form streams and comes in a later module. In a CPU batched run the passes compute on the
+//   whole CPU arrays and only the raw rates and the labels of the bisection sweeps go through the loaded piece, so the
+//   copy report counts that traffic alone; this form uses equation_blob_order, an array that a GPU form streams through
+//   the loaded piece, as whole-grid scratch (the next run of each label), so a GPU batched form must stream every
+//   per-place array through the loaded piece, use no streamed array as whole-grid scratch, and give its own per-block
+//   arrays.
 // Units: correction_duration in s; rates and max_rate in 1/s; filled_volume in m3; ratios have no unit;
 //   added_volume_rate in m3/s.
 // Order: both processors add each cell's term to its own entry once, so the entries do not depend on the order of the
@@ -122,7 +122,7 @@ struct VolumeCorrectionSettings {
 //                           such cell, magnitude the sum)
 //        kRunOnCallFailed   the grid, the buffers and the arrays are not on one processor, that processor cannot run
 //                           (CheckCallIsOnOneProcessor), or a GPU call failed; the buffers are in the batched layout
-//                           and on the GPU (the batched passes run on the CPU only)
+//                           and on the GPU (the GPU form streams and comes in a later module)
 //        kOutOfMemory       the GPU half could not allocate its state; magnitude is the bytes asked
 //        kInternalFault     a state no input produces: a face piece whose cells the tables do not give, labels still
 //                           changing after more passes than the grid has cells, missing order buffers, or a stable

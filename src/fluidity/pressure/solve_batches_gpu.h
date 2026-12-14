@@ -54,7 +54,10 @@ RunOnCallStatus GatherBlocksIntoPieceOnGpu(
     std::uint8_t* loaded_bytes
 );
 
-// Writes the partial of each of partial_count groups-in-blocks: group_block_partials[p] = ComputeGroupPartialAt of
+// Writes the partial of each of partial_count groups-in-blocks. No pressure pass calls it yet: its caller and the GPU
+// per-group sum (one thread for each group adding the partials of its blocks in ascending block order) come with the
+// deferred module of the batched GPU layout; the GPU test calls it directly.
+// Computes group_block_partials[p] = ComputeGroupPartialAt of
 // partial p, the sum of values[member_place[entry]] for entry from first_entry_of_partial[p] up to, not including,
 // first_entry_of_partial[p + 1], in that order, with one running sum from +0.0. One thread for each partial; a call
 // with no partial launches nothing. It waits for the GPU before it returns. The unit of a partial is the unit of the

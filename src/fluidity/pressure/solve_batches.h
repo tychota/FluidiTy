@@ -76,7 +76,9 @@ struct SolveCopyReport {
   std::uint32_t batch_loads = 0;  // Successful LoadSolveBatch calls.
   std::uint32_t sweep_count = 0;  // One sweep = every batch loaded once, in order: it grows when batch 0 is loaded.
   std::uint64_t bytes_to_processor = 0;  // Bytes. Written to the loaded arrays (WriteBatch*), staged in CPU memory.
-  std::uint64_t bytes_from_processor = 0;  // Bytes. Read back: the range's values and each load's border list.
+  // Bytes. Read back: the range's values, each load's border list in a GPU run, and what a pass reads back by a copy of
+  // its own (ApplyBytesFromProcessor: the crossed piece entries of a batch in a GPU run).
+  std::uint64_t bytes_from_processor = 0;
   // Bytes. Gathered on the processor itself: GPU runs only (the GPU form of the copies).
   std::uint64_t bytes_within_processor = 0;
   double copy_elapsed_seconds = 0;  // Seconds, std::chrono::steady_clock, around the copies only.
@@ -200,7 +202,9 @@ BuildSolveBatchesMemoryEstimate(RunOn run_on, std::uint32_t max_cell_blocks, std
 //
 // Method: the checks below, then BuildGridBuilderBuffers and BuildGridBuffers at max_loaded_blocks, the border search
 //   buffers at max_cell_blocks, the two border buffers, the piece map copy, the ranges, the copy buffer and the
-//   order buffers, in the order of the estimate.
+//   order buffers, in the order of the estimate. A GPU run also builds three arrays in CPU memory, of 4 bytes for each
+//   loaded block (the border list read back at a load, the piece map and the loaded begin offsets of the group
+//   copies, one more entry), as pieces of cpu_run_memory.
 // Stacked widths: a width for each stage that a pass runs on one load, in the order of the stages, first stage first
 //   (pressure and gas {kTouchingCells}, viscosity {kTouchingCells, kTouchingCells}); ApplySolveBatches finds the
 //   border of the last stage first.
@@ -373,8 +377,12 @@ std::expected<std::uint32_t, PressureFailure> WriteBatchGroups(
 // WriteBatchGroups does, so no offset crosses back). Items never move between blocks: the whole begin offsets must
 // give each range block the same item count as the loaded ones (else kBadInput), so the whole begin offsets are read
 // and never written.
-// Fails: as WriteBatchGroups, and kBadInput for a range block whose item count differs between the two begin
-//   offsets. On failure `whole` is unspecified and the report is unchanged.
+// Requires: the whole begin offsets are the ones that the same load's WriteBatchGroups used, so the loaded items fit
+//   the loaded array.
+// Fails: as WriteBatchGroups for the whole begin offsets and the arrays, checked over every loaded block, on either
+//   processor (an item count failure of the loaded array is therefore not given on the GPU), and kBadInput for a
+//   range block whose item count differs between the two begin offsets. On failure `whole` is unspecified and the
+//   report is unchanged.
 template <BufferValue Value>
 std::expected<void, PressureFailure> ReadBatchGroups(
     const Buffer<Value>& loaded,
@@ -391,10 +399,12 @@ const SolveCopyReport& ReadSolveCopyReport(const SolveBatches& batches);
 // Sets every field of the report to 0.
 void ResetSolveCopyReport(SolveBatches& batches);
 
-// Adds `bytes` to the report's bytes_from_processor: for a pass that reads a result back from the loaded arrays by a
-// copy of its own (the entries of the crossed pieces of a batch in a GPU run), so the report says what crossed. The
-// copies above count their own bytes. Requires: `batches` is not moved-from.
-void ApplyBytesFromProcessor(SolveBatches& batches, std::uint64_t bytes);
+// Adds `bytes` to the report's bytes_from_processor and `seconds` to its copy_elapsed_seconds: for a pass that reads a
+// result back from the loaded arrays by a copy of its own (the entries of the crossed pieces of a batch in a GPU run),
+// so the report says what crossed and how long it took. The copies above count their own bytes and seconds.
+// Requires: `batches` is not moved-from; seconds is the time of that copy, at least 0.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): bytes and seconds of one copy.
+void ApplyBytesFromProcessor(SolveBatches& batches, std::uint64_t bytes, double seconds);
 
 // One join of a border cell: the two labels it got. A label is the whole cell place index, in [cell place], of the
 // smallest cell place a batch reached inside its loaded piece.

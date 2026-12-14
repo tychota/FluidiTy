@@ -388,6 +388,32 @@ TEST(ReadBatchGroups, ItemCountChangedInARangeBlock_IsBadInput) {
   EXPECT_EQ(moved.error().error, PressureError::kBadInput);
 }
 
+// Whole begin offsets that end above the whole items fail the read as they fail the write: kBadInput with the same
+// magnitude (the end) and limit (the whole size), checked over every loaded block before any copy.
+TEST(ReadBatchGroups, WholeBeginsAboveTheWholeItems_FailLikeWriteBatchGroups) {
+  CutScene* const scene = &BuildSharedCutScene();
+  ResetSolveCopyReport(*scene->batches);
+  const WholeGroups whole = BuildWholeGroups();
+  Buffer<std::uint32_t> loaded_items = BuildZeroUint32s(std::size_t{kMaxLoadedBlocks} * 5);
+  Buffer<std::uint32_t> loaded_begin = BuildZeroUint32s(kMaxLoadedBlocks + 1);
+  ASSERT_TRUE(ApplyLoadOfBatch(*scene->batches, 1));
+  ASSERT_TRUE(
+      WriteBatchGroups(whole.items, whole.begin_of_block, *scene->batches, loaded_items, loaded_begin).has_value()
+  );
+  Buffer<std::uint32_t> short_items = BuildZeroUint32s(1);
+  const std::expected<std::uint32_t, PressureFailure> written =
+      WriteBatchGroups(short_items, whole.begin_of_block, *scene->batches, loaded_items, loaded_begin);
+  const std::expected<void, PressureFailure> read =
+      ReadBatchGroups(loaded_items, loaded_begin, *scene->batches, short_items, whole.begin_of_block);
+  ASSERT_FALSE(written.has_value());
+  ASSERT_FALSE(read.has_value());
+  EXPECT_EQ(written.error().error, PressureError::kBadInput);
+  EXPECT_EQ(read.error().error, written.error().error);
+  EXPECT_EQ(read.error().magnitude, written.error().magnitude);
+  EXPECT_EQ(read.error().limit, written.error().limit);
+  EXPECT_EQ(read.error().limit, 1.0);
+}
+
 // A CellConnection is 80 bytes, above the 64 the copy buffer was first sized for, and streams whole.
 // Every block holds the most connections a block can, 240, so the 24 loaded blocks need the whole copy buffer
 // (24 x 240 x 80 bytes) and every field of every connection must arrive.
@@ -617,6 +643,24 @@ TEST(ReadSolveCopyReport, CountsLoadsSweepsAndBytes) {
   EXPECT_EQ(report.bytes_from_processor, 65728U);
   EXPECT_EQ(report.bytes_within_processor, 0U);
   EXPECT_GE(report.copy_elapsed_seconds, 0.0);
+}
+
+// A pass that reads a result back by a copy of its own adds the bytes and the seconds of that copy, and nothing else.
+TEST(ApplyBytesFromProcessor, AddsBytesAndSecondsToTheFromProcessorCount) {
+  CutScene* const scene = &BuildSharedCutScene();
+  ResetSolveCopyReport(*scene->batches);
+  ApplyBytesFromProcessor(*scene->batches, 96, 0.25);
+  ApplyBytesFromProcessor(*scene->batches, 32, 0.5);
+  const SolveCopyReport& report = ReadSolveCopyReport(*scene->batches);
+  EXPECT_EQ(report.bytes_from_processor, 128U);
+  EXPECT_EQ(report.copy_elapsed_seconds, 0.75);
+  EXPECT_EQ(report.bytes_to_processor, 0U);
+  EXPECT_EQ(report.bytes_within_processor, 0U);
+  EXPECT_EQ(report.batch_loads, 0U);
+  EXPECT_EQ(report.sweep_count, 0U);
+  ResetSolveCopyReport(*scene->batches);
+  EXPECT_EQ(ReadSolveCopyReport(*scene->batches).bytes_from_processor, 0U);
+  EXPECT_EQ(ReadSolveCopyReport(*scene->batches).copy_elapsed_seconds, 0.0);
 }
 
 TEST(ResetSolveCopyReport, AfterLoads_CountsNothing) {

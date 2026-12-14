@@ -260,14 +260,13 @@ struct PressureEquations {
 //   cells, of the connections to one sealed gas blob, of the blocking-material faces with two solved ends and of the
 //   pushes of one free solid (JoinLabelsAcrossBatches in parts, LabelJoinList); the blob numbers go in ascending
 //   first cell. The failure is the one of the build in one piece: a pass that stops at its first failure stops at
-//   the first failing batch, and the batches ascend; a GPU batched form, whose threads of a batch do not stop in
-//   order, must take the minimum failure key over a sweep instead. On the GPU a batched build fails kRunOnCallFailed.
-//   In a CPU batched run the passes compute on the whole CPU arrays and only the connections of sweep 5 go through the
-//   loaded piece, so the copy report counts that traffic alone, not the per-sweep traffic of design F (about 250 bytes
-//   for each cell and sweep); this form uses connection_offsets and equation_blob_order, arrays that a GPU form streams
-//   through the loaded piece, as whole-grid scratch and takes 10 sweeps (design F: about 5), so a GPU batched form must
-//   stream every per-place array through the loaded piece, use no streamed array as whole-grid scratch, and give its
-//   own per-block arrays.
+//   the first failing batch, and the batches ascend. In the batched layout on a GPU run: kRunOnCallFailed; the GPU form
+//   streams and comes in a later module. In a CPU batched run the passes compute on the whole CPU arrays and only the
+//   connections of sweep 5 go through the loaded piece, so the copy report counts that traffic alone, not the per-sweep
+//   traffic of design F (about 250 bytes for each cell and sweep); this form uses connection_offsets and
+//   equation_blob_order, arrays that a GPU form streams through the loaded piece, as whole-grid scratch and takes 10
+//   sweeps (design F: about 5), so a GPU batched form must stream every per-place array through the loaded piece, use
+//   no streamed array as whole-grid scratch, and give its own per-block arrays.
 // Units: as the fields of CellEquation and CellConnection say.
 // Order: equations by ascending cell place; connections by ascending face_piece_index.
 // Requires: `buffers` was built for at least as many blocks as the grid has; the grid, the buffers and every array are
@@ -335,8 +334,8 @@ struct PressureEquations {
 //                          reported. With kWhenRatesApplied the build only records the rate
 //        kRunOnCallFailed  the grid, the buffers and the arrays are not on one processor, or that processor cannot run
 //                          (CheckCallIsOnOneProcessor), or a GPU call failed; the face and blob lists are accepted on
-//                          a GPU grid; the buffers are in the batched layout and on the GPU (the batched passes run
-//                          on the CPU only)
+//                          a GPU grid; the buffers are in the batched layout and on the GPU (the GPU form streams and
+//                          comes in a later module)
 //        kOutOfMemory      (GPU grid) the arrays that list the connections of the sealed gas blobs hold fewer items
 //                          than the connections or the blobs need; the bytes asked are those of the largest of the
 //                          three arrays (the memory estimate sizes them for every scene the CPU builds)

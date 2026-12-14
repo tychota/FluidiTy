@@ -201,12 +201,12 @@ struct AirPocketInputs {
 //   pressures have succeeded: a failure of any step leaves both as they were. The failure of a sweep is the smallest
 //   failure key over the sweep (the failing face piece of the smallest place), which is the failure of the one-piece
 //   passes. The batches must be cut for the grid of the call (ApplySolveBatches, which the step does): batches never
-//   cut are kWrongStageOrder, batches cut for another grid version are kWrongGridVersion. The batched passes run on the
-//   CPU: with a GPU grid they are kRunOnCallFailed until the batched GPU passes exist; only the CPU path uses the
-//   loaded piece here. A GPU batched form must run the classes, volumes, history and pressures per batch (volumes as
-//   per-group partials with one tree sum per group) and stage the read of the owner label in sweep 2, since
-//   air_pocket_keys, air_pocket_order, blob_labels and final_labels are not on the GPU. One piece (max_loaded_blocks
-//   0): nothing of this applies.
+//   cut are kWrongStageOrder, batches cut for another grid version are kWrongGridVersion. In the batched layout on a
+//   GPU run: kRunOnCallFailed; the GPU form streams and comes in a later module. Only the CPU path uses the loaded
+//   piece here. A GPU batched form must run the classes, volumes, history and pressures per batch (volumes as per-group
+//   partials with one tree sum per group) and stage the read of the owner label in sweep 2, since air_pocket_keys,
+//   air_pocket_order, blob_labels and final_labels are not on the GPU. One piece (max_loaded_blocks 0): nothing of this
+//   applies.
 // Units: m3, Pa (absolute unless named above atmosphere), s, kg/m3; gas amounts in m3 * Pa^(1/heat_ratio).
 // Order: pockets by first_cell_index; each cell's pocket_of_cell is its index in that order, kNoAirPocket for a cell
 //   that is not an air cell (no air in it, tracked gas, or a place that holds no active cell).
@@ -246,7 +246,7 @@ struct AirPocketInputs {
 //                           the first cell of the pocket
 //        kRunOnCallFailed   the grid, the buffers and the arrays are not on one processor, that processor cannot run
 //                           (CheckCallIsOnOneProcessor), or a GPU call failed; or the buffers are in the batched layout
-//                           and the run is on the GPU (not yet supported)
+//                           and the run is on the GPU (the GPU form streams and comes in a later module)
 //        kOutOfMemory       the GPU half could not allocate its state; magnitude is the bytes asked
 //        kInternalFault     a state no input produces: a label that is no smallest cell place, a face piece whose cell
 //                           the tables do not give, labels still changing after more passes than the grid has cells,

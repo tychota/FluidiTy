@@ -119,7 +119,9 @@ struct MaterialBoundaryInputs {
 //   copy report is unchanged. On the GPU each batch runs its choice, grouping and entries over the face places of its
 //   range into the loaded piece's own arrays of destinations, order and entries (the range holds at most as many
 //   blocks as the loaded piece), and the entries of its crossed pieces are read back to the list, counted as
-//   bytes_from_processor (ApplyBytesFromProcessor); nothing else is copied.
+//   bytes_from_processor and timed into copy_elapsed_seconds (ApplyBytesFromProcessor). Apart from that, only the
+//   per-batch crossed count (4 bytes) and the status record (48 bytes) are read back, as in one piece, and neither is
+//   counted.
 //   The records of a cell are valid for the whole grid, so a crossed piece at the edge of a range reads the curvature
 //   of both of its cells, the one in the range next door included. `blocks` must be the whole grid in this layout
 //   (kBadInput otherwise). The first failing batch holds the smallest failing face place, so the failure is the
@@ -170,7 +172,9 @@ struct MaterialBoundaryInputs {
 //                           widths of its boundary; on the GPU also order buffers missing, more crossed pieces than
 //                           the list holds, a failure key that no item holds, BuildGroupsByDestination returning
 //                           kSizeMismatch (which ToPressureFailure maps to kInternalFault), or the entries launch
-//                           offering the fault key (kInternalFaultFailureKey), which no call gives
+//                           offering the fault key (kInternalFaultFailureKey), which no call gives; in the batched
+//                           layout on the GPU also a loaded piece whose destination, order or entry lists hold fewer
+//                           than max_loaded_blocks x 240 face places (buffers from BuildPressureBuffers never do)
 //        A check that fails changes nothing. Once the pass starts, a failure leaves the buffers' boundary list with
 //        unspecified entries. No span is returned on failure.
 // Read: docs/method-paper/fluidity-method.typ <sec-liquid-surface>
