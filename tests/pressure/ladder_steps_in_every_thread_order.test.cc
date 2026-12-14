@@ -177,15 +177,15 @@ void ApplyScalePattern(const grid::StaggeredGrid& staggered_grid, grid::FaceValu
   }
 }
 
-// The two-level case of the ladder: 4 x 4 x 4 cells of liquid, 64 equations in one blob that merge into 8 coarse
-// cells, which a direct solve ends; with a scale of each face place.
-bool BuildTwoLevelCase(ReplayScene& replay) {
+// The case of the ladder with two size levels: 4 x 4 x 4 cells of liquid, 64 equations in one blob that merge into 8
+// coarse cells, which a direct solve ends; with a scale of each face place.
+bool BuildTwoSizeLevelsCase(ReplayScene& replay) {
   auto test_grid = BuildBoxGrid(RunOn::kCpu, {}, 0.1, {.x = 4, .y = 4, .z = 4});
   EXPECT_TRUE(test_grid.has_value());
   if (!test_grid.has_value()) {
     return false;
   }
-  replay.name = "two-level";
+  replay.name = "two size levels";
   replay.test_grid = std::make_unique<grid::TestGrid>(std::move(*test_grid));
   const auto is_liquid = [](grid::CellId /*cell*/, Vec3 /*centre*/) {
     return true;
@@ -817,12 +817,13 @@ std::vector<double> ApplyCpuPass(const ReplayScene& scene, const std::vector<dou
   return by_equation;
 }
 
-// Builds every scene of the test: the two-level case, the mixed-size scene, and the mixed-size scene with a scale.
+// Builds every scene of the test: the case of two size levels, the mixed-size scene, and the mixed-size scene with a
+// scale.
 std::vector<std::unique_ptr<ReplayScene>> BuildScenes() {
   std::vector<std::unique_ptr<ReplayScene>> scenes;
-  auto two_level = std::make_unique<ReplayScene>();
-  EXPECT_TRUE(BuildTwoLevelCase(*two_level));
-  scenes.push_back(std::move(two_level));
+  auto two_size_levels = std::make_unique<ReplayScene>();
+  EXPECT_TRUE(BuildTwoSizeLevelsCase(*two_size_levels));
+  scenes.push_back(std::move(two_size_levels));
   for (const bool is_scaled : {false, true}) {
     auto mixed = std::make_unique<ReplayScene>();
     EXPECT_TRUE(BuildMixedCase(is_scaled, *mixed));
@@ -945,7 +946,7 @@ TEST(LadderStepsInEveryThreadOrder, TwoOwnWeightsNotFinite_OfferTheSmallerKeyWha
 
 TEST(LadderStepsInEveryThreadOrder, VolumeErrorsNotFinite_OfferTheFirstCellWhateverTheOrder) {
   ReplayScene scene;
-  ASSERT_TRUE(BuildTwoLevelCase(scene));
+  ASSERT_TRUE(BuildTwoSizeLevelsCase(scene));
   LadderReplay replay;
   ASSERT_TRUE(BuildLadderReplay(scene, replay));
   std::vector<double> volume_error = BuildVolumeErrors(*replay.arrays, Seed{2026});
@@ -979,7 +980,8 @@ TEST(LadderStepsInEveryThreadOrder, VolumeErrorsNotFinite_OfferTheFirstCellWhate
 }
 
 // The ids of the cells of every rung of a ladder, from the cells of the equations: rung 1 merges the size level of the
-// largest cell of the blobs above kMaxDirectSolveCells, each rung above the largest size level of its continuing cells.
+// smallest cell of the blobs above kMaxDirectSolveCells, each rung above the largest size level of its continuing
+// cells.
 std::vector<std::vector<std::uint64_t>> BuildCellIdsOfRungs(const LadderReplay& replay) {
   const PressureArrays& arrays = *replay.arrays;
   const EquationArrays& equations = *replay.equations->arrays;
@@ -998,18 +1000,18 @@ std::vector<std::vector<std::uint64_t>> BuildCellIdsOfRungs(const LadderReplay& 
   for (std::uint32_t rung = 1; rung < replay.ladder->rung_count; ++rung) {
     const LadderRung& this_rung = replay.ladder->rungs[rung];
     ids[rung].assign(this_rung.cell_count, 0);
-    int level = rung == 1 ? merge_size_level : 0;
+    int size_level = rung == 1 ? merge_size_level : 0;
     if (rung > 1) {
       for (std::uint32_t lower = 0; lower < this_rung.lower_cell_count; ++lower) {
         if (arrays.ladder_coarse_cell_of_cell.data()[this_rung.first_member + lower] != kNoCoarseCell) {
-          level = std::max(level, ComputeSizeLevelOfCell(grid::CellId{.value = ids[rung - 1][lower]}));
+          size_level = std::max(size_level, ComputeSizeLevelOfCell(grid::CellId{.value = ids[rung - 1][lower]}));
         }
       }
     }
     for (std::uint32_t lower = 0; lower < this_rung.lower_cell_count; ++lower) {
       const std::uint32_t coarse = arrays.ladder_coarse_cell_of_cell.data()[this_rung.first_member + lower];
       if (coarse != kNoCoarseCell) {
-        ids[rung][coarse] = ComputeMergedCellId(grid::CellId{.value = ids[rung - 1][lower]}, level).value;
+        ids[rung][coarse] = ComputeMergedCellId(grid::CellId{.value = ids[rung - 1][lower]}, size_level).value;
       }
     }
   }
@@ -1056,11 +1058,11 @@ TEST(LadderStepsInEveryThreadOrder, NumberingOfRungsAboveOne_IsTheCpuNumbering) 
         ApplyLaunch(lower_count, launch, [&](std::uint32_t item) {
           ApplyContinuingCellAt(continuing_sums.data(), item, continuing.data());
         });
-        std::vector<int> levels(member_count, 0);
+        std::vector<int> size_levels(member_count, 0);
         ApplyLaunch(member_count, launch, [&](std::uint32_t item) {
-          levels[item] = ComputeSizeLevelOfContinuingMemberAt(ids[rung - 1].data(), continuing.data(), item);
+          size_levels[item] = ComputeSizeLevelOfContinuingMemberAt(ids[rung - 1].data(), continuing.data(), item);
         });
-        const int merge_size_level = *std::ranges::max_element(levels);
+        const int merge_size_level = *std::ranges::max_element(size_levels);
         std::vector<std::uint64_t> merged_ids(member_count, 0);
         std::vector<std::uint64_t> blob_keys(member_count, 0);
         ApplyLaunch(member_count, launch, [&](std::uint32_t item) {

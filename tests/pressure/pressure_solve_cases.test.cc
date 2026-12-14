@@ -1,6 +1,6 @@
-// SolvePressure on whole scenes: the manufactured linear pressure in a sealed cube on a uniform and on a two-level
-// grid, a sealed cube that carries 1e5 Pa, and the product of the equations with a free solid's rank-one term against
-// the dense matrix of the same equations.
+// SolvePressure on whole scenes: the manufactured linear pressure in a sealed cube on a uniform and on a grid of two
+// size levels, a sealed cube that carries 1e5 Pa, and the product of the equations with a free solid's rank-one term
+// against the dense matrix of the same equations.
 
 #include <gtest/gtest.h>
 
@@ -115,7 +115,7 @@ TEST(SolvePressure, LinearPressureInSealedCube_UniformCells_MatchesTheAnalyticPr
   CheckLinearPressureOfLayout(CubeLayout::kUniform);
 }
 
-TEST(SolvePressure, LinearPressureInSealedCube_TwoLevelCells_MatchesTheAnalyticPressure) {
+TEST(SolvePressure, LinearPressureInSealedCube_TwoSizeLevelCells_MatchesTheAnalyticPressure) {
   CheckLinearPressureOfLayout(CubeLayout::kTwoLevel);
 }
 

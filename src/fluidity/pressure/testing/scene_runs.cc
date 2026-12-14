@@ -55,7 +55,7 @@ GridBuilder BuildDropGridBuilder(std::int32_t radius_in_cells) {
   return BuildBoxGridBuilder(kDropCellWidth, {.x = cell_count, .y = cell_count, .z = cell_count});
 }
 
-// The builder of the two-level grid of the column: cells of 0.2 m below z 0.4 m and of 0.1 m above it.
+// The builder of the grid of two size levels of the column: cells of 0.2 m below z 0.4 m and of 0.1 m above it.
 GridBuilder BuildTwoSizeLevelColumnGridBuilder() {
   return [](RunOn run_on) {
     const contact::DomainBox small_cells = {

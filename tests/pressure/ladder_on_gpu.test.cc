@@ -1,10 +1,10 @@
 // Needs a CUDA GPU: label gpu. Built in the CUDA container, run only on the owner's machine with a GPU.
 //
 // Builds the pressure ladder and applies one pass down and up it on the GPU (BuildPressureLadder and
-// ApplyPressureLadder on equations and buffers that live on the GPU) for the two-level case of the ladder (4 x 4 x 4
-// cells of liquid: one blob of 64 equations that a direct solve ends after one merge), the mixed-size scene (a sealed
-// blob and an open blob of 76 cells each, two sizes of cell) and the mixed-size scene with a scale on every face place,
-// and compares each with the CPU's on the same scene. The scenes are built on the CPU and copied to a GPU grid
+// ApplyPressureLadder on equations and buffers that live on the GPU) for the case of the ladder with two size levels (4
+// x 4 x 4 cells of liquid: one blob of 64 equations that a direct solve ends after one merge), the mixed-size scene (a
+// sealed blob and an open blob of 76 cells each, two sizes of cell) and the mixed-size scene with a scale on every face
+// place, and compares each with the CPU's on the same scene. The scenes are built on the CPU and copied to a GPU grid
 // (pressure/testing/gpu_equation_mirror.h); the equations and the ladder are built on each processor. The GPU runs the
 // same steps as the CPU with contraction off, each cell gathers the connections at it in the order of the CPU's sums,
 // the grouping, the sorts and the prefix sums are base's, and every blob builds its own factor, so the two are the same
@@ -166,23 +166,23 @@ bool BuildCase(
   return true;
 }
 
-// The cases: the two-level case, the mixed-size scene, and the mixed-size scene with a scale.
+// The cases: the case of two size levels, the mixed-size scene, and the mixed-size scene with a scale.
 std::vector<std::unique_ptr<Case>> BuildCases() {
   std::vector<std::unique_ptr<Case>> cases;
   const auto is_all_liquid = [](grid::CellId /*cell*/, Vec3 /*centre*/) {
     return true;
   };
-  auto two_level = std::make_unique<Case>();
+  auto two_size_levels = std::make_unique<Case>();
   EXPECT_TRUE(BuildCase(
-      "two-level",
+      "two size levels",
       BuildBoxGrid(RunOn::kCpu, {}, 0.1, {.x = 4, .y = 4, .z = 4}),
       BuildBoxGrid(RunOn::kGpu, {}, 0.1, {.x = 4, .y = 4, .z = 4}),
       is_all_liquid,
       false,
       true,
-      *two_level
+      *two_size_levels
   ));
-  cases.push_back(std::move(two_level));
+  cases.push_back(std::move(two_size_levels));
   const contact::DomainBox split_box = {
       .low_corner = {.x = 0.2, .y = 0.1, .z = 0.1},
       .high_corner = {.x = 0.6, .y = 0.3, .z = 0.3},

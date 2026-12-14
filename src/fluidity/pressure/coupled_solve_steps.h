@@ -27,17 +27,18 @@
 //          ApplyMaterialFaceJoinAt, ComputeBlobRankOfConnectionAt, ComputeBlobOfMaterialFaceAt,
 //          ApplySealedGasBlobAt, FindSealedGasBlobFailureIfKeyMatches, ApplyMaterialFaceTermsAt,
 //          ComputeSealedGasSumOfBlob, ApplySealedGasRatioAt, ComputeGasDotOfBlobs, ApplySealedGasTermAt,
-//          ApplySealedGasPressureAt, ApplyCorrectionWithGasAt, ApplyMaterialVelocityAt, ApplySealedGasRowAt
+//          ApplySealedGasPressureAt, ApplyCorrectionWithGasAt, ApplyMaterialVelocityAt, ApplySealedGasEquationAt
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h), grid::FindFacePieces
 //          (grid/touching_cells.h), EquationArrays, EquationCall, MaterialFaceResult, ComputeMaterialFaceAt,
 //          FindMaterialFacesOfPiece, FindConnectionAt, ComputeSealedGasBlobAt, ComputeSumOverBlobConnections,
 //          ComputeLiquidEquationOfConnection, ApplyJoinedPairAt, ToJoinPair, FindBlobOfAirEndAt, ToBlobRank,
 //          ToEquationItemFailure, ToConnectionItemFailure, ToBlobItemFailure (pressure/pressure_equations_steps.h),
-//          OfferedFailure, ComputeSealedGasPressureOfBlob, ComputeSealedGasRowOfBlob, ComputeMaterialVelocityOfFace
-//          (pressure/solve_pieces_steps.h), ToSolveFailureKey, ComputeCorrectedVelocityOfConnection,
-//          ComputeCorrectedVelocityOfBlobConnection (pressure/pressure_solve_steps.h), CellEquation, CellConnection,
-//          SealedGasBlob, BlobClass, kNoBlob, kNoEquation (pressure/pressure_equation_types.h), PressureFailure
-//          (pressure/pressure_error.h), ToPressureFailureKey (pressure/pressure_status_record.h)
+//          OfferedFailure, ComputeSealedGasPressureOfBlob, ComputeSealedGasEquationOfBlob,
+//          ComputeMaterialVelocityOfFace (pressure/solve_pieces_steps.h), ToSolveFailureKey,
+//          ComputeCorrectedVelocityOfConnection, ComputeCorrectedVelocityOfBlobConnection
+//          (pressure/pressure_solve_steps.h), CellEquation, CellConnection, SealedGasBlob, BlobClass, kNoBlob,
+//          kNoEquation (pressure/pressure_equation_types.h), PressureFailure (pressure/pressure_error.h),
+//          ToPressureFailureKey (pressure/pressure_status_record.h)
 // Used by: the GPU halves of the equations, the ladder and the solve (pressure/pressure_equations_gpu.cu,
 //          pressure/pressure_ladder_gpu.cu, pressure/pressure_solve_gpu.cu, pressure/solve_pieces_gpu.cu), the CPU half
 //          of the solve for the sums of the blobs, and their tests
@@ -373,7 +374,7 @@ FLUIDITY_CPU_AND_GPU inline PressureFailure FindSealedGasBlobFailureIfKeyMatches
 
 // Adds to product[cell place] of the equation `equation_index` the term of the blocking-material faces at the cell, g
 // (d_own - d_other) for each face with the cell at an end, d_other the direction of the face's other solved end or 0
-// for an unsolved end, faces in input order after the connections of the cell (step 15's row order). `direction` is Pa
+// for an unsolved end, faces in input order after the connections of the cell (step 15's order). `direction` is Pa
 // by cell place. The cell gathers its faces over its face pieces; a cell with no face is untouched. Offers the failure
 // of a product that is not finite (kNotFinite at the cell, pass kPassMaterialFaceTerms, checked after the last face).
 FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyMaterialFaceTermsAt(
@@ -566,15 +567,15 @@ FLUIDITY_CPU_AND_GPU inline void ApplyMaterialVelocityAt(
 
 // ---- The check of the solve ----
 
-// Writes the row of the sealed gas blob `blob` after the solve (step 21): its pressure
+// Writes the equation of the sealed gas blob `blob` after the solve (step 21): its pressure
 // `given_gas_pressures[blob]` (Pa above the atmosphere) when that array is given, else recovered from `pressure` (Pa,
-// by cell place), and the volume error of its row from `velocity` (m/s along +axis, by face place), to
+// by cell place), and the volume error of its equation from `velocity` (m/s along +axis, by face place), to
 // volume_errors[blob] (m3/s) and rates[blob] (1/s, the volume error over the gas volume). Offers the failure of a
-// pressure or a row that is not finite (at the blob's first cell, pass kPassSealedGasRows, the blob index): kBadInput
-// for a given pressure that is not finite, kNotFinite for the others. clang-tidy: the pressure, the given pressures and
-// the velocity are three arrays of the call, named for what they hold.
+// pressure or an equation that is not finite (at the blob's first cell, pass kPassSealedGasEquations, the blob
+// index): kBadInput for a given pressure that is not finite, kNotFinite for the others. clang-tidy: the pressure, the
+// given pressures and the velocity are three arrays of the call, named for what they hold.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
-FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplySealedGasRowAt(
+FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplySealedGasEquationAt(
     const EquationArrays& arrays,
     double step_duration,
     const double* pressure,
@@ -585,7 +586,7 @@ FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplySealedGasRowAt(
     double* rates
 ) noexcept {
   const std::uint32_t first_cell_place = arrays.sealed_gas_blobs[blob].first_cell_index.value;
-  const std::uint64_t failure_key = ComputeSealedGasRowFailureKey(blob);
+  const std::uint64_t failure_key = ComputeSealedGasEquationFailureKey(blob);
   const double gas_pressure = given_gas_pressures == nullptr ? ComputeSealedGasPressureOfBlob(arrays, blob, pressure)
                                                              : given_gas_pressures[blob];
   if (!math::IsFinite(gas_pressure)) {
@@ -595,20 +596,21 @@ FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplySealedGasRowAt(
         .failure = ToEquationItemFailure(error, gas_pressure, first_cell_place),
     };
   }
-  const SealedGasRowResult row = ComputeSealedGasRowOfBlob(arrays, blob, step_duration, gas_pressure, velocity);
-  if (row.error != PressureError::kNone) {
+  const SealedGasEquationResult blob_equation =
+      ComputeSealedGasEquationOfBlob(arrays, blob, step_duration, gas_pressure, velocity);
+  if (blob_equation.error != PressureError::kNone) {
     return {
         .failure_key = failure_key,
-        .failure = ToEquationItemFailure(row.error, row.magnitude, first_cell_place),
+        .failure = ToEquationItemFailure(blob_equation.error, blob_equation.magnitude, first_cell_place),
     };
   }
-  volume_errors[blob] = row.volume_error;
-  rates[blob] = row.rate;
+  volume_errors[blob] = blob_equation.volume_error;
+  rates[blob] = blob_equation.rate;
   return {};
 }
 
-// ApplySealedGasRowAt with the pressure of the blob recovered from `pressure`.
-FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplySealedGasRowAt(
+// ApplySealedGasEquationAt with the pressure of the blob recovered from `pressure`.
+FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplySealedGasEquationAt(
     const EquationArrays& arrays,
     double step_duration,
     const double* pressure,
@@ -617,7 +619,7 @@ FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplySealedGasRowAt(
     double* volume_errors,
     double* rates
 ) noexcept {
-  return ApplySealedGasRowAt(arrays, step_duration, pressure, nullptr, velocity, blob, volume_errors, rates);
+  return ApplySealedGasEquationAt(arrays, step_duration, pressure, nullptr, velocity, blob, volume_errors, rates);
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 

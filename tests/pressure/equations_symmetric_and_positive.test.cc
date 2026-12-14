@@ -106,7 +106,8 @@ class EquationsSymmetricAndPositive : public testing::Test {
     ASSERT_EQ(scene->arrays.free_solid_pushes.size(), 3U);
   }
 
-  // The product A y of the equations with `vector` (indexed by equation index), row by row in the design's order.
+  // The product A y of the equations with `vector` (indexed by equation index), matrix row by matrix row in the
+  // design's order.
   [[nodiscard]] std::vector<double> ComputeProduct(const std::vector<double>& vector) const {
     const EquationArrays& arrays = *built->arrays;
     const auto pushes = std::span<const FreeSolidPush>(scene->arrays.free_solid_pushes);
@@ -132,7 +133,7 @@ class EquationsSymmetricAndPositive : public testing::Test {
     return product;
   }
 
-  // The sum of |x_e| times the absolute value of each term of row e of A y: the scale of the rounding of x.A y.
+  // The sum of |x_e| times the absolute value of each term of matrix row e of A y: the scale of the rounding of x.A y.
   // clang-tidy: the two vectors are x and y of x.A y, in that order.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
   [[nodiscard]] double ComputeTermScale(const std::vector<double>& x, const std::vector<double>& y) const {
@@ -286,8 +287,8 @@ class SealedChamberScene : public testing::Test {
   std::expected<PressureEquations, PressureFailure> built = std::unexpected(PressureFailure{});
 };
 
-// The quadratic form x . A x of a vector x by equation index: the sum over the equations of x[e] times the product row
-// of equation e (no free solid).
+// The quadratic form x . A x of a vector x by equation index: the sum over the equations of x[e] times the product of
+// the matrix row of equation e (no free solid).
 double
 ComputeQuadraticForm(const EquationArrays& record, std::uint32_t equation_count, const std::vector<double>& pressures) {
   double sum = 0.0;
@@ -317,7 +318,7 @@ TEST_F(SealedChamberScene, ConstantOnTheSealedBlob_GivesZero) {
   }
   ASSERT_GT(flow_scale, 0.0);
   for (std::uint32_t equation = 0; equation < built->equation_count; ++equation) {
-    // Each row of the chamber is zero: every connection of it has the same pressure at both ends.
+    // Each matrix row of the chamber is zero: every connection of it has the same pressure at both ends.
     const std::uint32_t place = record.cell_equations[equation].cell_index.value;
     if (constant[equation] != 0.0) {
       EXPECT_NEAR(ComputeRowOfProduct(record, equation, constant.data(), 0.0), 0.0, kSymmetryTolerance * flow_scale)
@@ -534,8 +535,8 @@ class EquationsWithCoupling : public testing::Test {
     return pressures;
   }
 
-  // The scale of the rounding of x.A y: the sum over the equations of |x_e| times a bound of the terms of row e (twice
-  // the own weight times the largest |y|, which holds every g of the row, plus the free solid's term).
+  // The scale of the rounding of x.A y: the sum over the equations of |x_e| times a bound of the terms of matrix row e
+  // (twice the own weight times the largest |y|, which holds every g of the matrix row, plus the free solid's term).
   // clang-tidy: the two vectors are x and y of x.A y, in that order.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
   [[nodiscard]] double ComputeTermScale(const std::vector<double>& x, const std::vector<double>& y) const {

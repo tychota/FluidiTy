@@ -28,8 +28,9 @@
 //          ReadSixEntry, ToConnectionItemFailure, ToEquationItemFailure (pressure/pressure_equations_steps.h),
 //          OfferedFailure, GivenTerms, PieceValue, ComputePushOfConnection, ComputePushOfBlobConnection,
 //          ComputeSealedGasVolumeErrorOfBlob, ComputeSealedGasOwnWeightOfBlob, ComputeMaterialVelocityOfFace,
-//          ComputePushOfMaterialFace, ComputeSealedGasRowFailureKey, ToConnectionOffer (pressure/solve_pieces_steps.h),
-//          ToPressureFailureKey (pressure/pressure_status_record.h), PressureFailure (pressure/pressure_error.h)
+//          ComputePushOfMaterialFace, ComputeSealedGasEquationFailureKey, ToConnectionOffer
+//          (pressure/solve_pieces_steps.h), ToPressureFailureKey (pressure/pressure_status_record.h), PressureFailure
+//          (pressure/pressure_error.h)
 // Used by: the GPU half of the coupled pieces (pressure/solve_pieces_gpu.cu) and the replay of its launches
 //          (tests/pressure/coupled_pieces_steps_in_every_thread_order.test.cc)
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure-solve>
@@ -156,9 +157,9 @@ FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplyPushOfConnectionAt(
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
-// Writes the volume error (m3/s) of the row of the sealed gas blob `blob` to volume_errors[blob]
+// Writes the volume error (m3/s) of the equation of the sealed gas blob `blob` to volume_errors[blob]
 // (ComputeSealedGasVolumeErrorOfBlob) from its pressure `gas_pressures[blob]` (Pa above the atmosphere) and `velocity`
-// (m/s along +axis, by face place). Offers the failure at the blob's first cell (pass kPassSealedGasRows, the blob
+// (m/s along +axis, by face place). Offers the failure at the blob's first cell (pass kPassSealedGasEquations, the blob
 // index): kBadInput for a pressure that is not finite, else the failure of the volume error.
 // clang-tidy: the pressures, the velocity and the volume errors are three arrays of the call, named for what they hold.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
@@ -172,7 +173,7 @@ FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplySealedGasVolumeErrorAt(
     double* volume_errors
 ) noexcept {
   const std::uint32_t first_cell_place = arrays.sealed_gas_blobs[blob].first_cell_index.value;
-  const std::uint64_t failure_key = ComputeSealedGasRowFailureKey(blob);
+  const std::uint64_t failure_key = ComputeSealedGasEquationFailureKey(blob);
   if (!math::IsFinite(gas_pressures[blob])) {
     return {
         .failure_key = failure_key,
@@ -194,7 +195,7 @@ FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplySealedGasVolumeErrorAt(
 
 // Writes the own weight (m3/(Pa s)) of the sealed gas blob `blob` to own_weights[blob] (ComputeSealedGasOwnWeightOfBlob
 // with `connection_scale`, by face place, null for 1). Offers the failure at the blob's first cell (pass
-// kPassSealedGasRows, the blob index).
+// kPassSealedGasEquations, the blob index).
 FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplySealedGasOwnWeightAt(
     const EquationArrays& arrays,
     double step_duration,
@@ -205,7 +206,7 @@ FLUIDITY_CPU_AND_GPU inline OfferedFailure ApplySealedGasOwnWeightAt(
   const PieceValue weight = ComputeSealedGasOwnWeightOfBlob(arrays, blob, step_duration, connection_scale);
   if (weight.error != PressureError::kNone) {
     return {
-        .failure_key = ComputeSealedGasRowFailureKey(blob),
+        .failure_key = ComputeSealedGasEquationFailureKey(blob),
         .failure =
             ToEquationItemFailure(weight.error, weight.magnitude, arrays.sealed_gas_blobs[blob].first_cell_index.value),
     };

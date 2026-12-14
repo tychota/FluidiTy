@@ -346,13 +346,13 @@ enum class MemberRule : std::uint8_t {
 // active cells that `member_rule` picks. Edges are the face pieces of kind kBetweenCells whose two cells are both
 // members, so a big cell has an edge to each of the small cells across its split side, found from the grid's face
 // places, not from hand-given pairs.
-struct TwoLevelFixture {
+struct TwoSizeLevelFixture {
   grid::TestGrid test_grid;
   BatchCutGrid cut_grid;
   LabelGraph graph;
 };
 
-std::expected<TwoLevelFixture, grid::GridFailure> BuildTwoLevelFixture(MemberRule member_rule) {
+std::expected<TwoSizeLevelFixture, grid::GridFailure> BuildTwoSizeLevelFixture(MemberRule member_rule) {
   const contact::DomainBox split_box = {
       .low_corner = {.x = 0.2, .y = 0.1, .z = 0.1},
       .high_corner = {.x = 0.6, .y = 0.3, .z = 0.3},
@@ -395,7 +395,7 @@ std::expected<TwoLevelFixture, grid::GridFailure> BuildTwoLevelFixture(MemberRul
     }
   }
   BatchCutGrid cut_grid = BuildBatchCutGrid(grid::GeometricGrid(tables.frame, active_cells), tables);
-  return TwoLevelFixture{
+  return TwoSizeLevelFixture{
       .test_grid = std::move(*test_grid),
       .cut_grid = std::move(cut_grid),
       .graph = std::move(graph),
@@ -476,9 +476,9 @@ TEST(JoinLabelsAcrossBatchesOnTheReference, ChainThroughFiveBatches_GivesTheWhol
   }
 }
 
-TEST(JoinLabelsAcrossBatchesOnTheReference, TwoLevelGrid_GivesTheWholeGridLabelsAtEveryCut) {
+TEST(JoinLabelsAcrossBatchesOnTheReference, TwoSizeLevelGrid_GivesTheWholeGridLabelsAtEveryCut) {
   for (const MemberRule member_rule : {MemberRule::kOutsideTheMiddleOfX, MemberRule::kOutsideTheFirstBlock}) {
-    const auto fixture = BuildTwoLevelFixture(member_rule);
+    const auto fixture = BuildTwoSizeLevelFixture(member_rule);
     ASSERT_TRUE(fixture.has_value());
     for (const std::uint32_t blocks_per_range : {1U, 2U, 3U}) {
       const auto ranges = grid::BuildRanges(fixture->test_grid.grid, blocks_per_range);

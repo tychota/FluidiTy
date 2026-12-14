@@ -166,13 +166,13 @@ __global__ void WriteVolumeErrors(const SolveGpuCall call, SolveGpuState* state)
   }
 }
 
-__global__ void WriteSealedGasRows(const SolveGpuCall call, SolveGpuState* state) {
+__global__ void WriteSealedGasEquations(const SolveGpuCall call, SolveGpuState* state) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < call.arrays.sealed_gas_blob_count; item += stride.item_step) {
     ReportOffer(
         state,
         call.write_key,
-        ApplySealedGasRowAt(
+        ApplySealedGasEquationAt(
             call.arrays,
             call.step_duration,
             call.pressure,
@@ -186,8 +186,8 @@ __global__ void WriteSealedGasRows(const SolveGpuCall call, SolveGpuState* state
   }
 }
 
-// One thread for each sealed gas blob writes the volume error of its row to call.blob_output, from the blob pressures
-// in call.gas_pressures and call.velocity.
+// One thread for each sealed gas blob writes the volume error of its equation to call.blob_output, from the blob
+// pressures in call.gas_pressures and call.velocity.
 __global__ void WriteSealedGasVolumeErrors(const SolveGpuCall call, SolveGpuState* state) {
   const GridStride stride = ComputeGridStride();
   for (std::size_t item = stride.first_item; item < call.arrays.sealed_gas_blob_count; item += stride.item_step) {
@@ -608,12 +608,12 @@ RunOnCallStatus ApplyVolumeErrorOnGpu(const SolveGpuCall& call, SolveGpuState* s
   );
 }
 
-RunOnCallStatus ApplySealedGasRowsOnGpu(const SolveGpuCall& call, SolveGpuState* state) {
+RunOnCallStatus ApplySealedGasEquationsOnGpu(const SolveGpuCall& call, SolveGpuState* state) {
   if (call.arrays.sealed_gas_blob_count == 0) {
     return RunOnCallStatus::kDone;
   }
   return ApplyGpuFunctionAndWaitOnFailure(
-      WriteSealedGasRows,
+      WriteSealedGasEquations,
       ComputeLaunchSize(call.arrays.sealed_gas_blob_count),
       call,
       state
@@ -922,7 +922,7 @@ RunOnCallStatus ReadSolveStackOnGpu(std::uint64_t* largest_bytes) {
       ApplyLargerStack(ChangeVelocities, largest_bytes),
       ApplyLargerStack(WriteFlowImbalances, largest_bytes),
       ApplyLargerStack(WriteVolumeErrors, largest_bytes),
-      ApplyLargerStack(WriteSealedGasRows, largest_bytes),
+      ApplyLargerStack(WriteSealedGasEquations, largest_bytes),
       ApplyLargerStack(WriteSealedGasVolumeErrors, largest_bytes),
       ApplyLargerStack(WriteSealedGasOwnWeights, largest_bytes),
       ApplyLargerStack(ReduceVolumeErrors, largest_bytes),

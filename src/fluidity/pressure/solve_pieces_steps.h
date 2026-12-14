@@ -24,12 +24,11 @@
 //                  pressures, the pressure jumps, the solid volume rates, the added volume rate and the carried
 //                  pressure. GivenTerms::kLeftOut drops them, for a search direction.
 // Owns:    SolveLaunchState, kSolveLaunchStateBytes, ApplyOutflowToVolumeErrorAt, GivenTerms, kPassSolveFacePieces,
-//          kPassSolveCells, kPassCheckCells, kPassSealedGasRows, kPassBlobMeans, ComputeSealedGasRowFailureKey,
-//          ApplyMaterialFaceFlowChangesOfEquation, ComputeSolveFacePieceFailureKey, ComputeSolveCellFailureKey,
-//          ComputeCheckCellFailureKey,
-//          ComputeBlobMeanFailureKey, PieceValue, ComputePressureAtEnd, ComputeFaceInertiaOfConnection,
-//          ComputePushOfEndPressures, ComputePushOfConnection, ComputePushOfBlobConnection,
-//          ComputeVelocityChangeOfConnection, ComputeOpenFlowOfConnection,
+//          kPassSolveCells, kPassCheckCells, kPassSealedGasEquations, kPassBlobMeans,
+//          ComputeSealedGasEquationFailureKey, ApplyMaterialFaceFlowChangesOfEquation, ComputeSolveFacePieceFailureKey,
+//          ComputeSolveCellFailureKey, ComputeCheckCellFailureKey, ComputeBlobMeanFailureKey, PieceValue,
+//          ComputePressureAtEnd, ComputeFaceInertiaOfConnection, ComputePushOfEndPressures, ComputePushOfConnection,
+//          ComputePushOfBlobConnection, ComputeVelocityChangeOfConnection, ComputeOpenFlowOfConnection,
 //          ComputeFlowChangeOfConnection, ApplyFlowToEnds, ComputeOwnWeightTermOfConnection, ApplyTermToEnds,
 //          ComputeVolumeErrorOfEquation, ComputeAbsoluteVolumeError, ComputeVolumeErrorRate,
 //          ComputeIsAboveVolumeErrorLimit, ComputeCheckedSum, ValueSource, EquationValue,
@@ -39,7 +38,7 @@
 //          ApplyMaterialFaceWeightsOfEquation, ComputeOwnWeightOfEquation,
 //          ComputeVelocityAfterPressureOfConnection, CellErrorTerms, ComputeErrorTermsOfEquation,
 //          ComputeRightSideSquareOfEquation, ComputeSealedGasRightSideOfCell, ComputeSealedGasPressureOfBlob,
-//          SealedGasRowResult, ComputeSealedGasVolumeErrorOfBlob, ComputeSealedGasRowOfBlob,
+//          SealedGasEquationResult, ComputeSealedGasVolumeErrorOfBlob, ComputeSealedGasEquationOfBlob,
 //          ComputeSealedGasOwnWeightOfBlob, ComputeMaterialVelocityOfFace, ComputeFlowChangeOfMaterialFace,
 //          ComputePushOfMaterialFace, ComputeMotionFlowOfPush, ComputeLargestOfBlock,
 //          ComputeWeightedValueOfEquation, ComputeMeanOfBlob, ComputeOffsetOfBlob, OfferedFailure, ToConnectionOffer,
@@ -123,15 +122,15 @@ FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeCheckCellFailureKey(std::uin
   return ToPressureFailureKey(kPassCheckCells, cell_place, 0, 1);
 }
 
-// The pass of the rows of the sealed gas blobs in the check of the volume errors (the blob index), after the cells of
-// the check, as the CPU half checks them.
-inline constexpr std::uint32_t kPassSealedGasRows = 4;
-static_assert(kPassCheckCells < kPassSealedGasRows && kPassSealedGasRows < kFailureKeyPassLimit);
+// The pass of the equations of the sealed gas blobs in the check of the volume errors (the blob index), after the cells
+// of the check, as the CPU half checks them.
+inline constexpr std::uint32_t kPassSealedGasEquations = 4;
+static_assert(kPassCheckCells < kPassSealedGasEquations && kPassSealedGasEquations < kFailureKeyPassLimit);
 
-// The failure key of the row of the sealed gas blob `blob_index` in the check of the volume errors (pass
-// kPassSealedGasRows).
-FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeSealedGasRowFailureKey(std::uint64_t blob_index) noexcept {
-  return ToPressureFailureKey(kPassSealedGasRows, blob_index, 0, 1);
+// The failure key of the equation of the sealed gas blob `blob_index` in the check of the volume errors (pass
+// kPassSealedGasEquations).
+FLUIDITY_CPU_AND_GPU constexpr std::uint64_t ComputeSealedGasEquationFailureKey(std::uint64_t blob_index) noexcept {
+  return ToPressureFailureKey(kPassSealedGasEquations, blob_index, 0, 1);
 }
 
 // One number of an item, or the error that stopped it.
@@ -659,7 +658,7 @@ ComputeErrorTermsOfEquation(const CellEquation& equation, double volume_error, d
   };
 }
 
-// Computes the right-side term of the sealed gas blobs in the row of the equation `equation_index` (m3/s), gathered
+// Computes the right-side term of the sealed gas blobs in the equation `equation_index` (m3/s), gathered
 // over the cell's pieces in ascending face place: + g r_j / D_j for each connection of the cell that leads to sealed
 // gas blob j, with r_j and D_j the blob's right side and divisor. The bits of ComputeSealedGasRightSideOfRow, which
 // reads every connection for each cell; 0 for a cell with no such connection, and for equations with no sealed gas
@@ -730,15 +729,15 @@ FLUIDITY_CPU_AND_GPU inline double ComputeSealedGasPressureOfBlob(
   return (arrays.sealed_gas_right_sides[blob_index] + weighted_sum) / arrays.sealed_gas_divisors[blob_index];
 }
 
-// The row of one sealed gas blob after the solve, or the error that stopped it.
-struct SealedGasRowResult {
+// The equation of one sealed gas blob after the solve, or the error that stopped it.
+struct SealedGasEquationResult {
   PressureError error = PressureError::kNone;
   double magnitude = 0;  // The offending value when error is not kNone.
   double volume_error = 0;  // m3/s: inflow after the solve + heat + boundary - S (p_j - c_j).
   double rate = 0;  // 1/s: |volume_error| / gas_volume.
 };
 
-// Computes the volume error of the row of the sealed gas blob `blob_index` (m3/s) from the velocity `velocity`
+// Computes the volume error of the equation of the sealed gas blob `blob_index` (m3/s) from the velocity `velocity`
 // (m/s along +axis, by face place) and the blob's pressure `sealed_gas_pressure` (Pa above the atmosphere), with
 // S = ComputeGasSqueezeAllowance of the blob, c its pressure_above_atmosphere and inflow = the sum over the blob's
 // connections (ComputeSumOverBlobConnections) of - s (open_area velocity + solid_volume_rate), s = +1 when the air end
@@ -781,14 +780,14 @@ FLUIDITY_CPU_AND_GPU inline PieceValue ComputeSealedGasVolumeErrorOfBlob(
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
-// Computes the volume error and its rate of the row of the sealed gas blob `blob_index` (step 21) from the
+// Computes the volume error and its rate of the equation of the sealed gas blob `blob_index` (step 21) from the
 // velocity after pressure `velocity` (m/s along +axis, by face place) and the blob's pressure `sealed_gas_pressure` (Pa
 // above the atmosphere): the volume error is ComputeSealedGasVolumeErrorOfBlob with kIncluded. The rate is its
 // absolute value over the gas volume.
 // Fails: kNotFinite  the squeeze allowance, the volume error or the rate is not finite (magnitude the value)
 // clang-tidy: the step duration, the pressure and the two arrays are distinct quantities, in the order of the formula.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
-FLUIDITY_CPU_AND_GPU inline SealedGasRowResult ComputeSealedGasRowOfBlob(
+FLUIDITY_CPU_AND_GPU inline SealedGasEquationResult ComputeSealedGasEquationOfBlob(
     const EquationArrays& arrays,
     std::uint32_t blob_index,
     double step_duration,
@@ -1449,7 +1448,7 @@ FLUIDITY_CPU_AND_GPU inline std::uint32_t ComputeWorstCandidateAt(
 // Offers the failure of the weighted value of the equation `equation_index` (a value that is not finite in a kSealed
 // blob, at the cell, in pass kPassSolveCells) and writes nothing: the weighted values are never stored. The run
 // partials of the blob means sum filled_volume x value (ComputeWeightedRunPartialOfBlobAt) straight from the input, so
-// no array holds them and no solve vector is borrowed. The value is the equation's carried pressure
+// no array holds them and no solve vector is borwas_applied. The value is the equation's carried pressure
 // (ValueSource::kCarriedPressure) or `values` at its cell place.
 FLUIDITY_CPU_AND_GPU inline OfferedFailure CheckWeightedValueAt(
     const EquationArrays& arrays,

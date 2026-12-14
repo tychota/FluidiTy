@@ -19,8 +19,8 @@
 //   rule needs every such edge to be seen by the batch of at least one end. FindFirstLabelJoinDifference checks that
 //   every edge between members in two ranges is seen by the batch of at least one end, which is what the rule needs,
 //   and names an edge that is not as a bad input. The reference lists every border cell of the width it is given.
-//   What a drop of joins by size level shows: on the two-level grid of the tests, no set splits when the joins are
-//   dropped by the size level of the border cell against the size level of the batch's range, because a big batch
+//   What a drop of joins by size level shows: on the grid of two size levels of the tests, no set splits when the joins
+//   are dropped by the size level of the border cell against the size level of the batch's range, because a big batch
 //   beside the small blocks always loads the other big block. Only a drop by the size levels of the blocks of the two
 //   labels splits a set. So the join of the production code needs its own test that checks its join list directly.
 //   Example: a chain of 3 members over 3 blocks, one block per range, one width: batch 0 labels its block's member and

@@ -8,8 +8,8 @@
 // the joins of the label passes, the rank offers of the classes, the pass of the sealed gas blobs, and the steps of the
 // operator, the correction, the outputs and the check of the solve (ApplyMaterialFaceTermsAt, ApplySealedGasRatioAt,
 // ComputeGasDotOfBlobs, ApplySealedGasTermAt, ApplySealedGasPressureAt, ApplyCorrectionWithGasAt,
-// ApplyMaterialVelocityAt, ApplySealedGasRowAt). A shared header that includes a CPU-only header fails to compile in
-// the CUDA container. That compile is the proof; the tests only take the functions' addresses, which needs no GPU.
+// ApplyMaterialVelocityAt, ApplySealedGasEquationAt). A shared header that includes a CPU-only header fails to compile
+// in the CUDA container. That compile is the proof; the tests only take the functions' addresses, which needs no GPU.
 
 #include <gtest/gtest.h>
 
@@ -102,11 +102,12 @@ __global__ void ApplyEverySolveStep(
   const OfferedFailure correction =
       ApplyCorrectionWithGasAt(*arrays, pressure, velocity_before, gas_pressures, item, velocity_after);
   ApplyMaterialVelocityAt(*arrays, pressure, item, material_velocities);
-  const OfferedFailure row = ApplySealedGasRowAt(*arrays, 1e-3, pressure, velocity_after, item, volume_errors, rates);
+  const OfferedFailure offered =
+      ApplySealedGasEquationAt(*arrays, 1e-3, pressure, velocity_after, item, volume_errors, rates);
   product[item] = ComputeGasDotOfBlobs(arrays->sealed_gas_blob_count, gas_sums, gas_ratios)
       + ComputeSealedGasSumOfBlob(*arrays, item, direction);
   failure_keys[item] =
-      faces.failure_key + terms.failure_key + blob_pressure.failure_key + correction.failure_key + row.failure_key;
+      faces.failure_key + terms.failure_key + blob_pressure.failure_key + correction.failure_key + offered.failure_key;
 }
 
 TEST(ApplyEverySolveStep, BuiltForTheGpu_HasAnAddress) {

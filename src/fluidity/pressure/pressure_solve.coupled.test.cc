@@ -271,8 +271,8 @@ TEST(SolvePressure, LiquidCellUnderSealedGas_SpringStep) {
   // The weights are g = A (dt / (rho d)) = 1 x (1 / 0.5) = 2 m3/(Pa s) on each piece, S = 1 and D = S + g = 3 for the
   // blob. The gas takes in the flow of the upper piece, r = 1 x 1 = 1 m3/s. The blob's pressure follows the cell's:
   // p_gas = (r + g p) / D = (1 + 2 p) / 3. The cell takes in 1 m3/s below and gives 1 m3/s above, so its right side
-  // is only the gas's share g r / D = 2/3; its row is (g + g) p - (g / D) g p = (4 - 4/3) p = 8/3 p. So p = (2/3) /
-  // (8/3) = 0.25 Pa, p_gas = (1 + 0.5) / 3 = 0.5 Pa, and both pieces move at 1 - 2 x 0.25 = 1 + 2 (0.25 - 0.5) = 0.5
+  // is only the gas's share g r / D = 2/3; its equation is (g + g) p - (g / D) g p = (4 - 4/3) p = 8/3 p. So p = (2/3)
+  // / (8/3) = 0.25 Pa, p_gas = (1 + 0.5) / 3 = 0.5 Pa, and both pieces move at 1 - 2 x 0.25 = 1 + 2 (0.25 - 0.5) = 0.5
   // m/s.
   LiquidUnderGas solve;
   ASSERT_TRUE(BuildLiquidUnderGas(solve));
@@ -288,11 +288,11 @@ TEST(SolvePressure, LiquidCellUnderSealedGas_SpringStep) {
   EXPECT_LE(result->report.max_sealed_gas_volume_error_rate, kDefaultSettings.max_volume_error_rate);
 }
 
-TEST(CheckFlowImbalance, SealedBlobRowChecked) {
+TEST(CheckFlowImbalance, SealedBlobEquationChecked) {
   // The cell holds 0.3 Pa and the pieces keep the velocities of the solved case, 0.5 m/s. The blob's pressure is
   // recovered from the cell's: p_gas = (1 + 2 x 0.3) / 3 = 0.53333 Pa. The cell's balance holds (0.5 m3/s in, 0.5 out)
-  // but the blob's row does not: 0.5 + 0 + 0 - S (p_gas - 0) = -0.033333 m3/s, a rate of 0.033333 / 1.4 m3 = 0.0238095
-  // 1/s. The cell's own rate is 0 and the report is not counted in the net volume change.
+  // but the blob's equation does not: 0.5 + 0 + 0 - S (p_gas - 0) = -0.033333 m3/s, a rate of 0.033333 / 1.4 m3 =
+  // 0.0238095 1/s. The cell's own rate is 0 and the report is not counted in the net volume change.
   LiquidUnderGas solve;
   ASSERT_TRUE(BuildLiquidUnderGas(solve));
   PressureBuffers& buffers = *solve.scene->held.buffers;
@@ -418,7 +418,7 @@ TEST(SolvePressure, SealedGasColumn_BlobBalanceMatchesThePressure) {
       1e-12
   );
   // Each velocity at a blob connection is the correction with the far end at p_gas + the reference pressure; the blob
-  // row holds within the limit of the check, over the gas volume.
+  // equation holds within the limit of the check, over the gas volume.
   double inflow_after = 0.0;
   std::uint32_t blob_connection_count = 0;
   for (std::uint32_t index = 0; index < record.connection_count; ++index) {
@@ -440,18 +440,18 @@ TEST(SolvePressure, SealedGasColumn_BlobBalanceMatchesThePressure) {
   const double allowance =
       ComputeGasSqueezeAllowance(blob.gas_volume, blob.background_pressure, blob.heat_ratio, kBoxStepDuration);
   // The blob is above the liquid (its air end is the high end, s = -1), so the inflow of the blob is + inflow_after.
-  const double row_error = std::abs(
+  const double equation_error = std::abs(
       inflow_after + blob.heat_volume_rate + blob.boundary_volume_rate
       - (allowance * (gas_pressure - blob.pressure_above_atmosphere))
   );
-  EXPECT_LE(row_error, kDefaultSettings.max_volume_error_rate * blob.gas_volume);
+  EXPECT_LE(equation_error, kDefaultSettings.max_volume_error_rate * blob.gas_volume);
   ASSERT_TRUE(solved.result.has_value());
   EXPECT_LE(solved.result->report.max_sealed_gas_volume_error_rate, kDefaultSettings.max_volume_error_rate);
 }
 
 TEST(ApplyOperatorToDirection, SealedGasColumn_MatchesTheReferenceProductOfTheBuild) {
-  // The reference form of a row (ComputeRowOfProduct plus the rank-one term of the blob, over the equation index)
-  // against the gathered form of the solve, for a direction that differs from cell to cell.
+  // The reference form of a matrix row (ComputeRowOfProduct plus the rank-one term of the blob, over the equation
+  // index) against the gathered form of the solve, for a direction that differs from cell to cell.
   std::unique_ptr<SealedGasColumn> column = BuildSealedGasColumn(0);
   ASSERT_NE(column, nullptr);
   const auto equations = BuildPressureEquations(column->inputs(), *column->scene->held.buffers);
@@ -471,11 +471,11 @@ TEST(ApplyOperatorToDirection, SealedGasColumn_MatchesTheReferenceProductOfTheBu
   ASSERT_TRUE(dot.has_value());
   double reference_dot = 0.0;
   for (std::uint32_t equation = 0; equation < record.equation_count; ++equation) {
-    const double row = ComputeRowOfProduct(record, equation, by_equation.data(), 0.0)
+    const double matrix_row = ComputeRowOfProduct(record, equation, by_equation.data(), 0.0)
         + ComputeSealedGasTermOfRow(record, equation, by_equation.data());
     const std::uint32_t place = record.cell_equations[equation].cell_index.value;
-    EXPECT_NEAR(product[place], row, 1e-12 * std::abs(row) + 1e-18) << "equation " << equation;
-    reference_dot += by_equation[equation] * row;
+    EXPECT_NEAR(product[place], matrix_row, 1e-12 * std::abs(matrix_row) + 1e-18) << "equation " << equation;
+    reference_dot += by_equation[equation] * matrix_row;
   }
   EXPECT_NEAR(*dot, reference_dot, 1e-12 * std::abs(reference_dot));
 }

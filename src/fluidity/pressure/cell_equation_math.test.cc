@@ -94,7 +94,7 @@ TEST(ComputeGasSqueezeAllowance, MatchesDefinition) {
   const double allowance = ComputeGasSqueezeAllowance(3.75e-4, 101325, 1.4, 1e-3);
   constexpr double kExpectedAllowance = 3.75e-4 / (1.4 * 101325 * 1e-3);
   EXPECT_NEAR(allowance, kExpectedAllowance, 1e-15 * kExpectedAllowance);
-  // The value to 8 digits, so within 2e-8 relative (the design row's 2.6436e-6 rounds the last digit the wrong way).
+  // The value to 8 digits, so within 2e-8 relative (the design's 2.6436e-6 rounds the last digit the wrong way).
   EXPECT_NEAR(allowance, 2.6435445e-6, 2e-8 * 2.6435445e-6);
 }
 

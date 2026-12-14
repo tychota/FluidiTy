@@ -11,13 +11,13 @@
 //   the weighted centre of that liquid gives the distance to the surface. For a flat surface of continuous liquid the
 //   centre lies at a known distance, rho / h = G(b) with b = -D / h and D the signed height of the point above the
 //   surface (negative in liquid); G is inverted for b, so the result is the distance exactly for a plane. For a
-//   sphere the level sets are spheres by symmetry, so the curvature that the second differences of the 18 points read
-//   is 2 / r as for |x| - R. The profile is G(b) = (1 - b^2)^5 / (10 (Q(b) + 128 / 315)) with Q(t) = t - 4 t^3 / 3 + 6
-//   t^5 / 5 - 4 t^7 / 7 + t^9 / 9 (the integral of (1 - t^2)^4 from 0 to t), falling from 1 at b = -1 to 0 at b = 1 and
-//   0.246 at b = 0. Roughness shorter than h is smoothed away; so is a real feature of that size: a drop or a sheet
-//   thinner than about h reads a curvature that belongs to neither surface (docs/known-open-physics.md). Example: a
-//   plane of liquid at z <= 0 seen from the height 0 has its weighted centre 0.246 h below the point, so the distance
-//   is 0 to within the 60 bisection steps.
+//   sphere the surfaces of equal distance are spheres by symmetry, so the curvature that the second differences of the
+//   18 points read is 2 / r as for |x| - R. The profile is G(b) = (1 - b^2)^5 / (10 (Q(b) + 128 / 315)) with Q(t) = t -
+//   4 t^3 / 3 + 6 t^5 / 5 - 4 t^7 / 7 + t^9 / 9 (the integral of (1 - t^2)^4 from 0 to t), falling from 1 at b = -1 to
+//   0 at b = 1 and 0.246 at b = 0. Roughness shorter than h is smoothed away; so is a real feature of that size: a drop
+//   or a sheet thinner than about h reads a curvature that belongs to neither surface (docs/known-open-physics.md).
+//   Example: a plane of liquid at z <= 0 seen from the height 0 has its weighted centre 0.246 h below the point, so the
+//   distance is 0 to within the 60 bisection steps.
 //
 // Owns:    kSmoothingRadiusInWidths, CellLiquidMoments, ComputeFlatLiquidCentreOffset, ComputeScaledDepthOfFlatLiquid,
 //          ComputeSmoothingWeight, ComputeSmoothedDistanceFromSums, AxisMirrorPlanes, MirrorBox, ComputeHasMirrorPlane,

@@ -3,7 +3,7 @@
 // Purpose: give the one place that turns the distance to the liquid surface around a cell into its curvature, and
 //   the one formula for the step limit of surface tension.
 //
-// Idea: the distance to the surface is a field whose zero level is the surface. Its curvature at a surface cell is
+// Idea: the distance to the surface is a field whose zero is the surface. Its curvature at a surface cell is
 //   the sum of the rates at which its unit gradient spreads along the axes, which centred differences give from the
 //   cell's centre and 18 points around it. Those curvature points lie at the cell's own width, also beside a cell
 //   of another size level: they are points, not neighbour cells. They are the 6 face points and the 12 edge points

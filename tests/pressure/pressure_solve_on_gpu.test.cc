@@ -17,14 +17,14 @@
 // one: the first check fails, the loop restarts from the true error, and the check's free solid term runs again on its
 // record of its own. Some scene must be accepted, or every comparison would hold for a GPU half that fails at once.
 //
-// What no row here covers. The sealed cube of the CPU cases (pressure_solve_cases.test.cc) cannot be built on the
-// mirror, so it has no GPU row. A stop requested in the middle of a solve has none either: no deterministic moment
+// What no case here covers. The sealed cube of the CPU cases (pressure_solve_cases.test.cc) cannot be built on the
+// mirror, so it has no GPU case. A stop requested in the middle of a solve has none either: no deterministic moment
 // exists to set the flag from outside the launches, so only a flag set before the call is compared (the schedule of the
 // reads of the flag, which the CPU solve and the GPU half share, is tested on the CPU:
 // pressure_solve_steps_in_every_thread_order.test.cc). A failure of the ladder's pass in the middle of a solve (settled
 // on the GPU, the whole pass launched again with the key) has none: no scene gives one, since the build of the ladder
 // and the test of the running error turn the inputs that could cause it down first; the packing of its key is tested on
-// the CPU, and the pass inside a solve has rows of its own in ladder_on_gpu.test.cc: a failure of its first stage is
+// the CPU, and the pass inside a solve has cases of its own in ladder_on_gpu.test.cc: a failure of its first stage is
 // settled into the record and written with the key.
 
 #include <gtest/gtest.h>

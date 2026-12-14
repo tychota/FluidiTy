@@ -4,7 +4,7 @@
 // that take a blob buffer, the scale of the faces or the given velocities of the joint solve as a few launches over the
 // steps of pressure/solve_pieces_steps.h and pressure/coupled_pieces_steps.h: one thread for each connection (the
 // push), each equation cell (the volume error and the own weight, each a gather over the cell's connections, its
-// blocking-material faces and its free solids' pushes), each sealed gas blob (its row, its own weight, its start
+// blocking-material faces and its free solids' pushes), each sealed gas blob (its equation, its own weight, its start
 // pressure), each face (the velocity after the pressure, the push, the checks of the given values), each group of a
 // free solid's pushes (its partials), and each free solid (the tree of its partials and its push). A failing item
 // offers its failure key to a status record with an integer minimum; a second launch lets the item whose key is the
@@ -895,7 +895,8 @@ TEST(ComputeCoupledPush, PressureNotFinite_FailsAsTheCpuDoesInEveryThreadOrder) 
   EXPECT_GE(solid_failure_count, 1U);
 }
 
-// A blob pressure that is not finite fails the lowest blob's row at its first cell, as the CPU's volume error does.
+// A blob pressure that is not finite fails the lowest blob's equation at its first cell, as the CPU's volume error
+// does.
 TEST(ComputeVolumeError, BlobPressureNotFinite_FailsAsTheCpuDoesInEveryThreadOrder) {
   const std::vector<std::unique_ptr<PieceCase>> cases = BuildCases();
   ASSERT_GE(cases.size(), 7U);
@@ -984,8 +985,8 @@ std::optional<AcceptedSolve> ApplyAcceptedSolve(const PieceCase& built) {
   return solved;
 }
 
-// The check of a solve with the pressures of the sealed gas blobs given: each blob's row from the given pressure
-// (ApplySealedGasRowAt with the given array) gives the rate that the CPU's report holds.
+// The check of a solve with the pressures of the sealed gas blobs given: each blob's equation from the given pressure
+// (ApplySealedGasEquationAt with the given array) gives the rate that the CPU's report holds.
 TEST(CheckFlowImbalance, GivenBlobPressuresReplayedInEveryThreadOrder_GiveTheCpuRates) {
   const std::vector<std::unique_ptr<PieceCase>> cases = BuildCases();
   ASSERT_GE(cases.size(), 7U);
@@ -1017,7 +1018,7 @@ TEST(CheckFlowImbalance, GivenBlobPressuresReplayedInEveryThreadOrder_GiveTheCpu
       std::vector<double> volume_errors(blob_count, 0.0);
       std::vector<double> rates(blob_count, 0.0);
       const LaunchFailure failure = ComputeFailureOfLaunch(blob_count, launch, [&](std::uint32_t item) {
-        return ApplySealedGasRowAt(
+        return ApplySealedGasEquationAt(
             built->record,
             built->equations->step_duration,
             solved->pressure_values.data(),
@@ -1040,7 +1041,7 @@ TEST(CheckFlowImbalance, GivenBlobPressuresReplayedInEveryThreadOrder_GiveTheCpu
   EXPECT_GE(accepted_count, 1U);
 }
 
-// A blob pressure that is not finite fails the lowest blob's row at its first cell, as the CPU's check does.
+// A blob pressure that is not finite fails the lowest blob's equation at its first cell, as the CPU's check does.
 TEST(CheckFlowImbalance, GivenBlobPressureNotFinite_FailsAsTheCpuDoesInEveryThreadOrder) {
   const std::vector<std::unique_ptr<PieceCase>> cases = BuildCases();
   ASSERT_GE(cases.size(), 7U);
@@ -1073,7 +1074,7 @@ TEST(CheckFlowImbalance, GivenBlobPressureNotFinite_FailsAsTheCpuDoesInEveryThre
       std::vector<double> volume_errors(blob_count, 0.0);
       std::vector<double> rates(blob_count, 0.0);
       const LaunchFailure replayed = ComputeFailureOfLaunch(blob_count, launch, [&](std::uint32_t item) {
-        return ApplySealedGasRowAt(
+        return ApplySealedGasEquationAt(
             built->record,
             built->equations->step_duration,
             solved->pressure_values.data(),

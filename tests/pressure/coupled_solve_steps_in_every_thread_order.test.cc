@@ -17,8 +17,8 @@
 //                     rung 1 that BuildPressureLadder wrote
 //   the solve         the operator (ApplyOperatorToDirection's product and its dot, the gas dot included); the cells'
 //                     volume errors of the check (ComputeVolumeError); the correction, the material velocities, the
-//                     blobs' pressures and rows (SolvePressure); the lowest failing item of each pass that the faces
-//                     and the blobs added (the CPU's report where the CPU can be made to fail)
+//                     blobs' pressures and equations (SolvePressure); the lowest failing item of each pass that the
+//                     faces and the blobs added (the CPU's report where the CPU can be made to fail)
 // The grouping of the connections by blob is this test's own host loop (base tests BuildGroupsByDestination): it is the
 // same list. Not replayed: the sorts, groupings and prefix sums of base (base tests them) and the scalars of the loop.
 //
@@ -671,12 +671,12 @@ TEST(CoupledSolve, CorrectionOutputsAndRows_EveryThreadOrder_MatchTheCpuSolve) {
         EXPECT_TRUE(ComputeIsSameWord(replayed_material[face], material_velocity[face]))
             << description << " face " << face;
       }
-      // The rows of the blobs: the worst rate is the one the CPU's check reports.
+      // The equations of the blobs: the worst rate is the one the CPU's check reports.
       std::vector<double> volume_errors(record.sealed_gas_blob_count, 0.0);
       std::vector<double> rates(record.sealed_gas_blob_count, 0.0);
       ApplyItemsOfLaunch(record.sealed_gas_blob_count, launch, [&](std::uint32_t blob) {
         EXPECT_EQ(
-            ApplySealedGasRowAt(
+            ApplySealedGasEquationAt(
                 listed,
                 built->call.step_duration,
                 accepted,
@@ -911,8 +911,8 @@ TEST(CoupledSolve, SealedGasPressureAndRowFailures_LowestBlobWins_InEveryOrder) 
   });
   std::vector<double> volume_errors(2, 0.0);
   std::vector<double> rates(2, 0.0);
-  CheckSmallestKeyWins(2, built.scene->name, kPassSealedGasRows, 0, expected_pressure, [&](std::uint32_t blob) {
-    return ApplySealedGasRowAt(
+  CheckSmallestKeyWins(2, built.scene->name, kPassSealedGasEquations, 0, expected_pressure, [&](std::uint32_t blob) {
+    return ApplySealedGasEquationAt(
         record,
         built.call.step_duration,
         pressure.data(),

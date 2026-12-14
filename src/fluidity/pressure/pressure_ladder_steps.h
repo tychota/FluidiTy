@@ -589,8 +589,9 @@ FLUIDITY_CPU_AND_GPU constexpr double ComputeResultLessMean(double correction, d
 }
 
 // Solves L L^T x = b in place for the unknowns of one blob, with the Cholesky factor `factor` that
-// ComputeCholeskyFactorInPlace left (unknown_count x unknown_count, lower triangle, row-major): forward substitution
-// L y = b, then backward substitution L^T x = y, each with one running sum in ascending index of the other unknown.
+// ComputeCholeskyFactorInPlace left (unknown_count x unknown_count, lower triangle, matrix_row-major): forward
+// substitution L y = b, then backward substitution L^T x = y, each with one running sum in ascending index of the other
+// unknown.
 //
 // Units: values hold the errors (m3/s) on entry and the corrections (Pa) on return; the factor is in the square root
 //   of m3/(Pa s).
@@ -598,20 +599,20 @@ FLUIDITY_CPU_AND_GPU constexpr double ComputeResultLessMean(double correction, d
 // Requires: `values` holds unknown_count entries; every diagonal entry of the factor is above 0.
 FLUIDITY_CPU_AND_GPU inline void
 ApplyCholeskySolveInPlace(const double* factor, std::uint32_t unknown_count, double* values) noexcept {
-  for (std::uint32_t row = 0; row < unknown_count; ++row) {
-    double remainder = values[row];
-    for (std::uint32_t column = 0; column < row; ++column) {
-      remainder -= factor[(row * unknown_count) + column] * values[column];
+  for (std::uint32_t matrix_row = 0; matrix_row < unknown_count; ++matrix_row) {
+    double remainder = values[matrix_row];
+    for (std::uint32_t column = 0; column < matrix_row; ++column) {
+      remainder -= factor[(matrix_row * unknown_count) + column] * values[column];
     }
-    values[row] = remainder / factor[(row * unknown_count) + row];
+    values[matrix_row] = remainder / factor[(matrix_row * unknown_count) + matrix_row];
   }
-  for (std::uint32_t reverse_row = unknown_count; reverse_row > 0; --reverse_row) {
-    const std::uint32_t row = reverse_row - 1;
-    double remainder = values[row];
-    for (std::uint32_t column = row + 1; column < unknown_count; ++column) {
-      remainder -= factor[(column * unknown_count) + row] * values[column];
+  for (std::uint32_t reverse_matrix_row = unknown_count; reverse_matrix_row > 0; --reverse_matrix_row) {
+    const std::uint32_t matrix_row = reverse_matrix_row - 1;
+    double remainder = values[matrix_row];
+    for (std::uint32_t column = matrix_row + 1; column < unknown_count; ++column) {
+      remainder -= factor[(column * unknown_count) + matrix_row] * values[column];
     }
-    values[row] = remainder / factor[(row * unknown_count) + row];
+    values[matrix_row] = remainder / factor[(matrix_row * unknown_count) + matrix_row];
   }
 }
 

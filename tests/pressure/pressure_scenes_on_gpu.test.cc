@@ -2,22 +2,22 @@
 //
 // Runs BuildPressureEquations and SolvePressure on the GPU for every scene of pressure/testing/scene_runs.h (the whole
 // liquid scenes of Tasks 48 to 51: the hydrostatic columns, the driven solid, the drops, the sealed box and the blobs,
-// the gas box, the layers of two liquids from formulas and from particles, the same gas box and two-level layers with
-// the content gas in their liquid cells, and the oil drops) and compares each run with the CPU's on the same scene: the
-// number of iterations and of restarts, the report, the pressure and the velocity after the pressure at every place,
-// and the offset of every blob, all to the bit. The scenes are built on the CPU up to FindLiquidSurface, FindAirPockets
-// and, for two liquids, FindMaterialBoundaries, then copied to a GPU grid with their air pockets, their gas and their
-// list of material boundaries (pressure/testing/gpu_equation_mirror.h), so the equations and the solve are what runs on
-// the GPU; the stages before them have GPU tests of their own. The GPU runs the same steps as the CPU with contraction
-// off and every sum in the same order, so the two are the same bytes unless a value is NaN: that is stricter than the
-// tolerance of design 6 for a solve, and it is what pressure_solve_on_gpu asks too. The stages before the equations are
-// tested on the GPU for these scenes by liquid_surface_on_gpu, distance_to_surface_on_gpu (the all-liquids, material 0
-// and material 1 calls in the step's order), material_boundary_on_gpu and air_pockets_on_gpu, which do not run every
-// scene of this list (the particle drops and the two-liquid particle scenes are among the ones they do not);
-// pressure_equations_on_gpu tests the equations. The results of every GPU run go to WriteResultDigest, one line for
-// each scene of the list, so a repeat run shows that the GPU wrote the same bytes twice. A scene that failed to build,
-// or whose solve was not accepted, would match any GPU half that fails at once, so every scene must be accepted on the
-// CPU, with equations to solve.
+// the gas box, the layers of two liquids from formulas and from particles, the same gas box and layers of two size
+// levels with the content gas in their liquid cells, and the oil drops) and compares each run with the CPU's on the
+// same scene: the number of iterations and of restarts, the report, the pressure and the velocity after the pressure at
+// every place, and the offset of every blob, all to the bit. The scenes are built on the CPU up to FindLiquidSurface,
+// FindAirPockets and, for two liquids, FindMaterialBoundaries, then copied to a GPU grid with their air pockets, their
+// gas and their list of material boundaries (pressure/testing/gpu_equation_mirror.h), so the equations and the solve
+// are what runs on the GPU; the stages before them have GPU tests of their own. The GPU runs the same steps as the CPU
+// with contraction off and every sum in the same order, so the two are the same bytes unless a value is NaN: that is
+// stricter than the tolerance of design 6 for a solve, and it is what pressure_solve_on_gpu asks too. The stages before
+// the equations are tested on the GPU for these scenes by liquid_surface_on_gpu, distance_to_surface_on_gpu (the
+// all-liquids, material 0 and material 1 calls in the step's order), material_boundary_on_gpu and air_pockets_on_gpu,
+// which do not run every scene of this list (the particle drops and the two-liquid particle scenes are among the ones
+// they do not); pressure_equations_on_gpu tests the equations. The results of every GPU run go to WriteResultDigest,
+// one line for each scene of the list, so a repeat run shows that the GPU wrote the same bytes twice. A scene that
+// failed to build, or whose solve was not accepted, would match any GPU half that fails at once, so every scene must be
+// accepted on the CPU, with equations to solve.
 //
 // OnGpuRepeatRun_SameFields runs each scene on the GPU twice, once more on the same mirror and once on a mirror built
 // again, and expects the same words.

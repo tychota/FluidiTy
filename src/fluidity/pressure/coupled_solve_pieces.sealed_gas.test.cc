@@ -173,12 +173,12 @@ CellConnection& FindConnectionToEdit(const SpringStep& spring, grid::FacePlaceIn
   return arrays.connections.data()[0];
 }
 
-TEST(CoupledSolvePieces, SealedGasRowFromGivenPressure) {
+TEST(CoupledSolvePieces, SealedGasEquationFromGivenPressure) {
   // Spring step, p = 0.25 Pa in the cell, 0.5 m/s on both Z pieces (the solved case of the solve's SpringStep test).
-  // Blob row (C2): E = inflow(u) + heat + boundary - S (q - c). The blob's one connection is the upper piece, whose
-  // air end is its high end, so s = -1 and the inflow is - s (A u) = +1 x 0.5 = 0.5 m3/s. With q = 0.5 Pa: E = 0.5 - 1
-  // x (0.5 - 0) = 0. With q = 0.6 Pa: E = 0.5 - 0.6 = -0.1 m3/s. The cell's flow of the given velocity is 0.5 m3/s in
-  // through the lower piece and 0.5 m3/s out through the upper one, so its error is 0 whatever q is (its flow
+  // Blob equation (C2): E = inflow(u) + heat + boundary - S (q - c). The blob's one connection is the upper piece,
+  // whose air end is its high end, so s = -1 and the inflow is - s (A u) = +1 x 0.5 = 0.5 m3/s. With q = 0.5 Pa: E =
+  // 0.5 - 1 x (0.5 - 0) = 0. With q = 0.6 Pa: E = 0.5 - 0.6 = -0.1 m3/s. The cell's flow of the given velocity is 0.5
+  // m3/s in through the lower piece and 0.5 m3/s out through the upper one, so its error is 0 whatever q is (its flow
   // imbalance before pressure is 1 - 1 = 0, the lower piece adds 1 x (0.5 - 1) = -0.5 and the upper piece, leaving,
   // adds +0.5); with no squeeze allowance and no added volume rate that holds for kIncluded and kLeftOut. kLeftOut
   // counts the same blob equation: open areas only and no c, 0.5 - 1 x q: -0.1 at q = 0.6.
@@ -210,8 +210,8 @@ TEST(CoupledSolvePieces, SealedGasRowFromGivenPressure) {
   EXPECT_NEAR(arrays.cell_output->values.data()[spring.liquid_place], 0.0, kZeroTolerance);
 }
 
-TEST(CoupledSolvePieces, SealedGasRowCountsTheHeatAndBoundaryRatesAndCarriedPressure) {
-  // As the row above with c = 0.3 Pa, heat_volume_rate 0.02 and boundary_volume_rate 0.03 m3/s, q = 0.5 Pa and 0.5
+TEST(CoupledSolvePieces, SealedGasEquationCountsTheHeatAndBoundaryRatesAndCarriedPressure) {
+  // As the equation above with c = 0.3 Pa, heat_volume_rate 0.02 and boundary_volume_rate 0.03 m3/s, q = 0.5 Pa and 0.5
   // m/s: kIncluded E = 0.5 + 0.02 + 0.03 - 1 x (0.5 - 0.3) = 0.35 m3/s; kLeftOut leaves out the rates, the solid
   // volume rate and c: 0.5 - 1 x 0.5 = 0.
   SpringStep spring;

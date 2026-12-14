@@ -346,7 +346,7 @@ TEST(BuildPressureLadder, MergeNeverCrossesABlob) {
   EXPECT_EQ(arrays.ladder_blob_ends.data()[1].cell_count, 8U);
 }
 
-TEST(BuildPressureLadder, SmallestLevelMergesFirst) {
+TEST(BuildPressureLadder, SmallestSizeLevelMergesFirst) {
   // The mixed-size scene: 56 cells of size level 0 and 64 of size level 1 (the 8 big cells of [0.2, 0.4)^3 split), all
   // liquid in one blob. Rung 1 merges the 64 small cells into their 8 big cells and leaves the 56 big cells alone: 64
   // coarse cells. Rung 2 has only cells of size level 0 left and halves their coordinates: 2 x 2 x 2 coarse cells.
@@ -766,7 +766,7 @@ std::expected<grid::TestGrid, grid::GridFailure> BuildFourSizeLevelGrid() {
   return grid::BuildTestGrid(inputs);
 }
 
-TEST(BuildPressureLadder, FourSizeLevelsWithMostCellsOnLevelZero_BuildWithinTheEstimate) {
+TEST(BuildPressureLadder, FourSizeLevelsWithMostCellsOnSizeLevelZero_BuildWithinTheEstimate) {
   // One blob. Rung 1 merges size level 3, rung 2 size level 2, rung 3 size level 1, and each of them copies the 511
   // cells of size level 0, so the rungs together hold more than 2 x 704 cells: a cap of twice max_cells would fail
   // kOutOfMemory here. The estimate for 4 size levels holds them.

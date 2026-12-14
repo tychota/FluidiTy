@@ -2259,11 +2259,10 @@ struct SealedGasRates {
 
 // For this file only: the equation of every sealed gas blob after the solve (step 21): the blob's pressure
 // recovered from `pressure` (ComputeSealedGasPressureOfBlob), or read from `given_sealed_gas_pressure` (Pa, by blob;
-// null: recover it), and the volume error of its equation from `velocity` (ComputeSealedGasRowOfBlob), the worst rate
-// (the lowest blob among equal rates) and whether a blob is above its limit. The CPU half of the pass; the GPU half is
-// ComputeRatesOfSealedGasBlobsOnGpu.
-// clang-tidy: the pressure and the velocity are two arrays of the call, named for what they hold.
-// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// null: recover it), and the volume error of its equation from `velocity` (ComputeSealedGasEquationOfBlob), the worst
+// rate (the lowest blob among equal rates) and whether a blob is above its limit. The CPU half of the pass; the GPU
+// half is ComputeRatesOfSealedGasBlobsOnGpu. clang-tidy: the pressure and the velocity are two arrays of the call,
+// named for what they hold. NOLINTBEGIN(bugprone-easily-swappable-parameters)
 std::expected<SealedGasRates, PressureFailure> ComputeRatesOfSealedGasBlobs(
     const PressureEquations& equations,
     const double* pressure,
@@ -2283,17 +2282,17 @@ std::expected<SealedGasRates, PressureFailure> ComputeRatesOfSealedGasBlobs(
           given_sealed_gas_pressure == nullptr ? PressureError::kNotFinite : PressureError::kBadInput;
       return std::unexpected(ToEquationItemFailure(error, gas_pressure, first_cell_place));
     }
-    const SealedGasRowResult row =
-        ComputeSealedGasRowOfBlob(record, blob, equations.step_duration, gas_pressure, velocity);
-    if (row.error != PressureError::kNone) {
-      return std::unexpected(ToEquationItemFailure(row.error, row.magnitude, first_cell_place));
+    const SealedGasEquationResult blob_equation =
+        ComputeSealedGasEquationOfBlob(record, blob, equations.step_duration, gas_pressure, velocity);
+    if (blob_equation.error != PressureError::kNone) {
+      return std::unexpected(ToEquationItemFailure(blob_equation.error, blob_equation.magnitude, first_cell_place));
     }
-    if (blob == 0 || row.rate > rates.max_rate) {
-      rates.max_rate = row.rate;
+    if (blob == 0 || blob_equation.rate > rates.max_rate) {
+      rates.max_rate = blob_equation.rate;
       rates.worst_cell_index = {.value = first_cell_place};
     }
     const double limit = settings.max_volume_error_rate * record.sealed_gas_blobs[blob].gas_volume;
-    if (ComputeAbsoluteVolumeError(row.volume_error) > limit) {
+    if (ComputeAbsoluteVolumeError(blob_equation.volume_error) > limit) {
       rates.is_any_above_limit = true;
     }
   }
@@ -2303,7 +2302,7 @@ std::expected<SealedGasRates, PressureFailure> ComputeRatesOfSealedGasBlobs(
 
 #if defined(FLUIDITY_HAS_GPU)
 // For this file only: ComputeRatesOfSealedGasBlobs on the GPU: one thread for each blob writes the volume error and the
-// rate of its equation (ApplySealedGasRowsOnGpu), the failure of the lowest failing blob is the CPU's, and the two
+// rate of its equation (ApplySealedGasEquationsOnGpu), the failure of the lowest failing blob is the CPU's, and the two
 // arrays are read back with the blobs' list to find the worst rate (the lowest blob among equal rates) and whether a
 // blob is above its limit, as the CPU loop does. Uses solve vectors 2 and 3 (the rates and errors by blob), which the
 // cells' stage of the check has consumed; the pressure of each blob is read from `given_sealed_gas_pressure` (GPU
@@ -2333,9 +2332,9 @@ std::expected<SealedGasRates, PressureFailure> ComputeRatesOfSealedGasBlobsOnGpu
   run->call.velocity = velocity;
   run->call.blob_volume_errors = arrays.solve_vectors[kRightSideSquareVector].data();
   run->call.blob_rates = arrays.solve_vectors[kRightSideByEquationVector].data();
-  if (const std::expected<void, PressureFailure> rowed = ApplyStageOnGpu(*run, ApplySealedGasRowsOnGpu);
-      !rowed.has_value()) {
-    return std::unexpected(rowed.error());
+  if (const std::expected<void, PressureFailure> was_applied = ApplyStageOnGpu(*run, ApplySealedGasEquationsOnGpu);
+      !was_applied.has_value()) {
+    return std::unexpected(was_applied.error());
   }
   std::vector<double> volume_errors(blob_count, 0.0);
   std::vector<double> blob_rates(blob_count, 0.0);
@@ -2618,33 +2617,33 @@ void ApplyBlobsOfCheckBatch(
           found,
           CheckStage::kBalancesOfBlobs,
           {
-              .failure_key = ComputeSealedGasRowFailureKey(blob),
+              .failure_key = ComputeSealedGasEquationFailureKey(blob),
               .failure = ToEquationItemFailure(error, gas_pressure, blob_first_cell),
           }
       );
       continue;
     }
-    const SealedGasRowResult row =
-        ComputeSealedGasRowOfBlob(record, blob, inputs.equations->step_duration, gas_pressure, inputs.velocity);
-    if (row.error != PressureError::kNone) {
+    const SealedGasEquationResult blob_equation =
+        ComputeSealedGasEquationOfBlob(record, blob, inputs.equations->step_duration, gas_pressure, inputs.velocity);
+    if (blob_equation.error != PressureError::kNone) {
       OfferToCheckStage(
           found,
           CheckStage::kBalancesOfBlobs,
           {
-              .failure_key = ComputeSealedGasRowFailureKey(blob),
-              .failure = ToEquationItemFailure(row.error, row.magnitude, blob_first_cell),
+              .failure_key = ComputeSealedGasEquationFailureKey(blob),
+              .failure = ToEquationItemFailure(blob_equation.error, blob_equation.magnitude, blob_first_cell),
           }
       );
       continue;
     }
-    if (found.worst_blob_index == kNoBlob || row.rate > found.blobs.max_rate
-        || (row.rate == found.blobs.max_rate && blob < found.worst_blob_index)) {
-      found.blobs.max_rate = row.rate;
+    if (found.worst_blob_index == kNoBlob || blob_equation.rate > found.blobs.max_rate
+        || (blob_equation.rate == found.blobs.max_rate && blob < found.worst_blob_index)) {
+      found.blobs.max_rate = blob_equation.rate;
       found.worst_blob_index = blob;
       found.blobs.worst_cell_index = {.value = blob_first_cell};
     }
     const double limit = inputs.settings->max_volume_error_rate * record.sealed_gas_blobs[blob].gas_volume;
-    if (ComputeAbsoluteVolumeError(row.volume_error) > limit) {
+    if (ComputeAbsoluteVolumeError(blob_equation.volume_error) > limit) {
       found.blobs.is_any_above_limit = true;
     }
   }

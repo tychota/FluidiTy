@@ -1157,10 +1157,11 @@ TEST(ComputeDistanceToSurface, ParticlesSizedToTheirCell_NoAirInsideCoarseCells)
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 // clang-tidy: each ASSERT_ and EXPECT_ macro expands to a branch, and this test checks many places in loops.
 TEST(ComputeDistanceToSurface, PointHeldByTwoBlocks_HoldsOneValueAtEveryPlace) {
-  // The two-level grid of the coarse-cell test, with one particle at {0.025, 0.025, 0.025} m. The point {0.1, 0.1, 0.2}
-  // m is a lattice point of the coarse block (0.1 m cells) and of the fine block (0.05 m cells), which stores it. It is
-  // sqrt(0.075^2 + 0.075^2 + 0.175^2) - 0.05 = 0.15 m from the ball of the particle, above the cap of the fine block,
-  // 0.1 m, and below the cap of the coarse block, 0.2 m: the coarse block's place must hold the fine block's value.
+  // The grid of two size levels of the coarse-cell test, with one particle at {0.025, 0.025, 0.025} m. The point {0.1,
+  // 0.1, 0.2} m is a lattice point of the coarse block (0.1 m cells) and of the fine block (0.05 m cells), which stores
+  // it. It is sqrt(0.075^2 + 0.075^2 + 0.175^2) - 0.05 = 0.15 m from the ball of the particle, above the cap of the
+  // fine block, 0.1 m, and below the cap of the coarse block, 0.2 m: the coarse block's place must hold the fine
+  // block's value.
   const contact::DomainBox split_box = {
       .low_corner = {.x = 0.1, .y = 0.1, .z = 0.1},
       .high_corner = {.x = 0.2, .y = 0.2, .z = 0.2},

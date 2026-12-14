@@ -660,7 +660,8 @@ TEST(FindMirrorBox, WallOffTheGridPlanes_PlaneAtTheSolidZero) {
 }
 
 // The search for a wall measures distance along the axis, not a count of faces: a coarse record (0.2 m) whose line
-// enters finer cells (0.1 m) reaches 4.5 of its own widths, 0.9 m. In the two-level grid, the coarse cell centred at
+// enters finer cells (0.1 m) reaches 4.5 of its own widths, 0.9 m. In the grid of two size levels, the coarse cell
+// centred at
 // {-0.3, -0.1, -0.1} m has its line along x cross 4 fine cells between x = -0.2 and 0.2 m, so the face on the grid
 // edge x = 0.4 m is the 6th face, 3.5 widths out, and a wall 3 widths out (x = 0.3 m) lies between the 5th and 6th
 // faces. Both are found (a search of 5 faces misses them). A fine record (0.1 m, reach 0.45 m) at {-0.15, -0.05, -0.05}

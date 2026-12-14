@@ -5,10 +5,10 @@
 // ComputeOpenFlowOfConnection, ComputeFlowChangeOfConnection, ApplyFlowToEnds, ComputeOwnWeightTermOfConnection,
 // ApplyTermToEnds, ComputeVolumeErrorOfEquation, ComputeCheckedSum, ComputeVolumeErrorRate,
 // ComputeIsAboveVolumeErrorLimit, the three failure keys, the gathers over the cells of a thread for each equation
-// (ComputeFlowOfEquation and its callers), the stop rule's terms, the blob means, the sealed gas blob's pressure, row,
-// volume error, own weight and right side term, the push of a connection to a blob, the velocity of a blocking-material
-// face, its flow change (eliminated or given), its push, the flow of a free solid's given motion at a push and every
-// per-thread step (the functions named ...At) in GPU code. A shared header that includes a CPU-only
+// (ComputeFlowOfEquation and its callers), the stop rule's terms, the blob means, the sealed gas blob's pressure,
+// equation, volume error, own weight and right side term, the push of a connection to a blob, the velocity of a
+// blocking-material face, its flow change (eliminated or given), its push, the flow of a free solid's given motion at a
+// push and every per-thread step (the functions named ...At) in GPU code. A shared header that includes a CPU-only
 // header fails to compile in the CUDA container. That compile is the proof; the test only takes the function's address,
 // which needs no GPU.
 
@@ -123,10 +123,10 @@ __global__ void ApplyEveryEquationStep(
   ApplyOffsetAt(*arrays, blobs, blob_values, item, cell_values);
   cell_values[item] += ComputeLargestOfBlock(cell_values, 64, 0) + ComputeOffsetOfBlob(1.0, 2.0).value
       + ComputeMeanOfBlob(blobs[0], 1.0).value + ComputeBlobMeanFailureKey(item);
-  const SealedGasRowResult gas_row =
-      ComputeSealedGasRowOfBlob(*arrays, item, step_duration, cell_values[item], velocity);
+  const SealedGasEquationResult gas_equation =
+      ComputeSealedGasEquationOfBlob(*arrays, item, step_duration, cell_values[item], velocity);
   cell_values[item] += ComputeSealedGasRightSideOfCell(*arrays, item)
-      + ComputeSealedGasPressureOfBlob(*arrays, item, pressure) + gas_row.volume_error + gas_row.rate
+      + ComputeSealedGasPressureOfBlob(*arrays, item, pressure) + gas_equation.volume_error + gas_equation.rate
       + ComputeMaterialVelocityOfFace(*arrays, item, pressure)
       + ComputeFlowChangeOfMaterialFace(*arrays, item, pressure, nullptr, GivenTerms::kLeftOut)
       + ComputeFlowChangeOfMaterialFace(*arrays, item, pressure, velocity, GivenTerms::kIncluded)

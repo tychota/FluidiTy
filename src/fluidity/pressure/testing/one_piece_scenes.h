@@ -43,7 +43,7 @@ namespace fluidity::pressure {
 inline constexpr double kOnePieceStepDuration = 0.01;  // s, the step of the column and the bath.
 
 inline constexpr double kColumnCellWidth =
-    0.1;  // m, the cells of the uniform column and the small cells of the two-level one.
+    0.1;  // m, the cells of the uniform column and the small cells of the one of two size levels.
 
 // The cells of the column.
 enum class ColumnLayout : std::uint8_t {

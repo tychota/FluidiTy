@@ -42,8 +42,8 @@ void ComputeSphereDistancesAround(const Field& field, Vec3 cell_centre, double w
   }
 }
 
-// The field (|p|^2 - R^2) / (2 R), in m: the zero level is the sphere of radius R about the origin and the gradient
-// has length 1 on it, but away from it the gradient length is |p| / R, so the field is not a distance.
+// The field (|p|^2 - R^2) / (2 R), in m: the zero of the field is the sphere of radius R about the origin and the
+// gradient has length 1 on it, but away from it the gradient length is |p| / R, so the field is not a distance.
 struct QuadraticSphereField {
   double radius;  // m
 
