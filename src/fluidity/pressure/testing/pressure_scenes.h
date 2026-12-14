@@ -706,8 +706,10 @@ struct BatchedTolerance {
   double step_duration = 0;  // s: dt.
 };
 
-// Checks that the run of a scene in batches `actual` gave the same results, to the bit (every double, the discrete
-// words and the iteration count), as another run of it `expected`, in batches or in the same layout.
+// Checks that the run of a scene in batches `actual` gave the same results, to the bit, as another run of it
+// `expected`, in batches or in the same layout: the discrete words, the pressure, the velocity after pressure, the
+// material velocity after pressure, the sealed gas pressure and the iteration count. It does not compare
+// free_solid_push_count, max_volume_error_rate or blob_pressure_offsets.
 void CheckSameBatchedRun(const SolvedScene& actual, const SolvedScene& expected);
 
 // Checks one batched run `batched` of a scene against its run in one piece `one_piece` with gtest, as design 6 says:

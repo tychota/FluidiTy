@@ -120,8 +120,8 @@ struct MaterialBoundaryInputs {
 //   range into the loaded piece's own arrays of destinations, order and entries (the range holds at most as many
 //   blocks as the loaded piece), and the entries of its crossed pieces are read back to the list, counted as
 //   bytes_from_processor and timed into copy_elapsed_seconds (ApplyBytesFromProcessor). Apart from that, only the
-//   per-batch crossed count (4 bytes) and the status record (48 bytes) are read back, as in one piece, and neither is
-//   counted.
+//   per-batch crossed count (4 bytes) and the 48-byte state (the status record and the failure; read twice per batch,
+//   once more on a failure) are read back, as in one piece, and neither is counted.
 //   The records of a cell are valid for the whole grid, so a crossed piece at the edge of a range reads the curvature
 //   of both of its cells, the one in the range next door included. `blocks` must be the whole grid in this layout
 //   (kBadInput otherwise). The first failing batch holds the smallest failing face place, so the failure is the

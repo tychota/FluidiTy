@@ -2193,7 +2193,8 @@ CheckScratchOfPass(const PressureEquations& equations, const PressureBuffers& bu
 // For this file only: what a call that runs in the batched layout checks before it reads or writes anything: the
 // buffers' batches were cut for the equations' grid, the run is on the CPU and the arrays that hold the diagonals of
 // rung 0 for the sweeps (air_pocket_keys) have a place for every cell. Succeeds at once for buffers in one piece.
-// Fails: kRunOnCallFailed   the buffers are batched and on the GPU (the batched ladder runs on the CPU only)
+// Fails: kRunOnCallFailed   the buffers are batched and on the GPU (the batched GPU layout is deferred, except the
+//                           copies of solve_batches.h and FindMaterialBoundaries)
 //        kWrongStageOrder   the batches were never cut (ApplySolveBatches not called, or its last call failed)
 //        kWrongGridVersion  the batches were cut for another version of the grid than the equations' (magnitude: the
 //                           cell blocks of the buffers' grid)
@@ -3589,12 +3590,13 @@ std::expected<int, PressureFailure> BuildPressureLadder(
   //   7 connections  8 list the blobs that end  9 number each rung above (and repeat 6 to 8 for it)  10 give out the
   //   direct-solve room and factor each blob that fits
   PressureArrays& arrays = ToPressureArrays(buffers);
-  // A batched layout on a GPU run fails before anything is written, the earlier ladder included.
+  // A batched layout on a GPU run fails before anything is written: the earlier ladder is kept.
   const bool is_batched_on_gpu = FindSolveBatches(buffers) != nullptr && buffers.run_on() != RunOn::kCpu;
   if (is_batched_on_gpu) {
     return BuildFailure(PressureError::kRunOnCallFailed);
   }
-  // The earlier ladder is gone whatever happens: the build number is 0 until the rungs and factors are all written.
+  // From here on the earlier ladder is gone whatever happens: the build number is 0 until the rungs and factors are
+  // all written.
   const bool is_stale = equations.arrays != &arrays.equation_arrays || !ComputeAreEquationsCurrent(equations);
   if (!is_stale) {
     arrays.built_ladder = BuiltLadder{};

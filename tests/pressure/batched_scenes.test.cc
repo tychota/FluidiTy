@@ -166,12 +166,12 @@ std::uint32_t ComputeTallColumnBlocksInLargestLayer() {
 }
 
 constexpr std::uint32_t kTallColumnBlockCount = 160;  // 8 layers of 4 blocks and 8 layers of 16 blocks (by a run).
-constexpr std::uint32_t kTallColumnLargestLayerBlockCount = 16;  // The 8 upper layers, those of the small cells.
+constexpr std::uint32_t kTallColumnLargestLayerBlockCount = 16;  // The 8 layers of the small cells.
 
 // The open-top box 0.4 x 0.4 x 1.6 m of water to 1.43 m on two size levels (big cells of 0.05 m below 0.8 m), solved in
 // one piece and in batches: within the tolerance of design 6, the same bytes for the three cuts, and every run holds
-// p = rho g (H - z) within the one-piece test's bound. The grid has 16 layers: 8 of 4 blocks (the lower, big cells) and
-// 8 of 16 blocks (the upper, small cells), 160 blocks in all and a largest layer of 16 (the counts of a run, asserted
+// p = rho g (H - z) within the one-piece test's bound. The grid has 16 layers: 8 of 4 blocks (the big cells) and
+// 8 of 16 blocks (the small cells), 160 blocks in all and a largest layer of 16 (the counts of a run, asserted
 // below), so a loaded piece of 3 layers is 48 blocks, 30 % of the grid.
 TEST(SolvePressureInBatches, HydrostaticColumn_WithinToleranceOfOnePiece) {
   const CaseTimer timer("HydrostaticColumn_WithinToleranceOfOnePiece");

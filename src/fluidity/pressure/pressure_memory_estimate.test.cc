@@ -756,7 +756,7 @@ TEST(BuildPressureStackEstimate, OnCpu_CountsNothing) {
 }
 
 // The stack the GPU functions of every pressure file may use, as ptxas sized it in the CUDA container for sm_86, sm_89
-// and sm_120 (task-82-ptxas.txt: the largest frame of the kernels of each file, and the cumulative stack the compiler
+// and sm_120 (task-82-ptxas.txt: the largest frame of the functions of each file, and the cumulative stack the compiler
 // prints, which is the same number). The stack reserved for every resident thread is the largest of them, so no launch
 // of any pressure GPU function needs the driver to grow it.
 struct MeasuredFileFrame {

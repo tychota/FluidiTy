@@ -206,7 +206,8 @@ struct BuiltLadder {
 //                           so a call with both failures reports this one.
 //                           The GPU half allocates nothing: its state and the table of its rungs are in the buffers
 //        kInternalFault     a state no input produces, such as a blob with no terminal rung after kMaxLadderRungs rungs
-//   On failure the buffers hold no ladder: the built ladder's equations_build_number is 0. The failure keys of the
+//   On failure the buffers hold no ladder: the built ladder's equations_build_number is 0, except for the batched
+//   layout on the GPU, which fails before anything is written and keeps the earlier ladder. The failure keys of the
 //   items (pressure/pressure_ladder_steps.h) order the failures of one rung as the CPU finds them. Their passes run
 //   across all rungs (every own weight sorts before every connection weight), whereas the CPU checks the connections
 //   of rung 1 before the own weights of rung 2, so a GPU half checks the status of each rung before it builds the next.

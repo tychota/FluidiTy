@@ -71,8 +71,8 @@ struct SceneRunSpec {
   std::optional<double> gas_pressure;
 };
 
-// Lists the 28 scenes of the CPU scene tests of Tasks 48 to 51, the two of Task 50 whose liquid cells have the content
-// gas included, in a fixed order, each name distinct. The first size-level scene of each kind comes first.
+// Lists the 28 scenes of the CPU scene tests (the list of the prologue above), the two whose liquid cells have the
+// content gas included, in a fixed order, each name distinct. The first size-level scene of each kind comes first.
 std::vector<SceneRunSpec> BuildSceneRunSpecs();
 
 // A scene with the stages before the equations done. Not copyable or movable: `found_pockets` and `inputs` point into
@@ -88,7 +88,7 @@ struct SceneRun {
   std::unique_ptr<EquationScene> scene;
   std::optional<GasArrays> gas;  // The committed gas of the scene, when the spec gives a pressure.
   std::unique_ptr<ScenePockets> found_pockets;  // The pockets of FindPocketsOfScene, over the scene and the gas.
-  EquationInputs inputs;  // What BuildPressureEquations reads, over `scene`, `pockets` and `gas`.
+  EquationInputs inputs;  // What BuildPressureEquations reads, over `scene`, `found_pockets` and `gas`.
 };
 
 // Builds the scene of `spec` and runs FindAirPockets on it, with the gas of `spec.gas_pressure` when given. Null when

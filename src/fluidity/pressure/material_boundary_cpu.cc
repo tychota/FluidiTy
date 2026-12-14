@@ -401,11 +401,11 @@ ApplyCrossedPiecePassOnGpuInOnePiece(const MaterialBoundaryCall& call, PressureA
 // list, which is in CPU memory, after those of the batches before it. The inputs (the geometry, the centre distances,
 // the curvature records, the grid's tables) are whole on the GPU, so no batch loads a piece: nothing is copied
 // through the piece map and the only copy that is counted is the entries read back (bytes_from_processor and the
-// seconds of the read). The crossed count (4 bytes) and the status record (48 bytes, read again on a failure) that each
-// batch reads back are not counted, as in one piece. The ranges hold
-// every block once, in ascending order, so the list is that of one pass over the whole grid, and the first failing
-// batch holds the smallest failing face place, so the pass stops there. `call.blocks` is the whole grid, so the records
-// of both cells of a piece are valid for a piece at a range's edge. Returns the entry count.
+// seconds of the read). The crossed count (4 bytes) and the 48-byte state (the status record and the failure; read
+// twice per batch, once more on a failure) that each batch reads back are not counted, as in one piece. The ranges
+// hold every block once, in ascending order, so the list is that of one pass over the whole grid, and the first
+// failing batch holds the smallest failing face place, so the pass stops there. `call.blocks` is the whole grid, so the
+// records of both cells of a piece are valid for a piece at a range's edge. Returns the entry count.
 std::expected<std::size_t, PressureFailure>
 ApplyCrossedPiecePassOnGpuInBatches(const MaterialBoundaryCall& call, PressureBuffers& buffers) {
   SolveBatches* batches = FindMutableSolveBatches(buffers);
