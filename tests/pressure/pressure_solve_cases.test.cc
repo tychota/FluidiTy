@@ -12,13 +12,13 @@
 #include <expected>
 #include <memory>
 #include <random>
+#include <span>
 #include <utility>
 #include <vector>
 
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
-#include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
@@ -78,40 +78,15 @@ std::unique_ptr<CubeSolve> SolveSealedCube(CubeLayout layout, double carried_pre
   return solve;
 }
 
-// The volume-weighted mean of `values` over the equation cells of `solve` (the unit of the values).
-double ComputeMeanOverCells(const CubeSolve& solve, const std::vector<double>& values) {
-  const PressureArrays& arrays = ToPressureArrays(*solve.scene->held.buffers);
-  double weighted_sum = 0.0;
-  double volume = 0.0;
-  for (std::uint32_t equation = 0; equation < solve.equations.equation_count; ++equation) {
-    const CellEquation& cell = arrays.cell_equations.data()[equation];
-    weighted_sum += cell.filled_volume * values[cell.cell_index.value];
-    volume += cell.filled_volume;
-  }
-  return weighted_sum / volume;
+// The cell pressures of `solve` by cell place, Pa.
+std::span<const double> ReadPressureByCellPlace(const CubeSolve& solve) {
+  const std::size_t place_count = std::size_t{solve.scene->test_grid.grid.counts().cell_blocks} * 64U;
+  return {solve.pressure.values.data(), place_count};
 }
 
-// The solved pressure and the analytic pressure 0.125 + 0.75 x Pa, each less its own volume-weighted mean, and the
-// largest difference of the two (Pa).
+// The largest difference, Pa, of the solved pressure from the analytic one, each less its mean (the shared check).
 double ComputeLargestErrorOfShape(const CubeSolve& solve) {
-  const std::size_t place_count = std::size_t{solve.scene->test_grid.grid.counts().cell_blocks} * 64U;
-  const grid::GridTables tables = solve.scene->test_grid.grid.tables(RunOn::kCpu);
-  std::vector<double> solved(place_count, 0.0);
-  std::vector<double> exact(place_count, 0.0);
-  const PressureArrays& arrays = ToPressureArrays(*solve.scene->held.buffers);
-  for (std::uint32_t equation = 0; equation < solve.equations.equation_count; ++equation) {
-    const std::uint32_t place = arrays.cell_equations.data()[equation].cell_index.value;
-    solved[place] = solve.pressure.values.data()[place];
-    exact[place] = 0.125 + (0.75 * grid::ComputeCellCenter(tables, grid::CellPlaceIndex{place}).x);
-  }
-  const double solved_mean = ComputeMeanOverCells(solve, solved);
-  const double exact_mean = ComputeMeanOverCells(solve, exact);
-  double largest = 0.0;
-  for (std::uint32_t equation = 0; equation < solve.equations.equation_count; ++equation) {
-    const std::uint32_t place = arrays.cell_equations.data()[equation].cell_index.value;
-    largest = std::max(largest, std::abs((solved[place] - solved_mean) - (exact[place] - exact_mean)));
-  }
-  return largest;
+  return ComputeSealedCubeShapeError(*solve.scene, solve.equations.equation_count, ReadPressureByCellPlace(solve));
 }
 
 double ComputeLargestSpeed(const CubeSolve& solve) {
@@ -151,12 +126,9 @@ TEST(SolvePressure, SealedCubeWithLargeCarriedPressure_KeepsMean) {
   const std::unique_ptr<CubeSolve> solve = SolveSealedCube(CubeLayout::kTwoLevel, kCarried);
   ASSERT_NE(solve, nullptr);
   ASSERT_TRUE(solve->result.has_value()) << static_cast<int>(solve->result.error().error);
-  const std::size_t place_count = std::size_t{solve->scene->test_grid.grid.counts().cell_blocks} * 64U;
-  std::vector<double> pressure(place_count);
-  for (std::size_t place = 0; place < place_count; ++place) {
-    pressure[place] = solve->pressure.values.data()[place];
-  }
-  EXPECT_NEAR(ComputeMeanOverCells(*solve, pressure), kCarried, kPressureTolerance);
+  const double mean_pressure =
+      ComputeMeanOverEquationCells(*solve->scene, solve->equations.equation_count, ReadPressureByCellPlace(*solve));
+  EXPECT_NEAR(mean_pressure, kCarried, kPressureTolerance);
   EXPECT_LE(ComputeLargestErrorOfShape(*solve), kPressureTolerance);
   ASSERT_EQ(solve->result->blobs.size(), 1U);
   EXPECT_NEAR(solve->result->blobs[0].pressure_offset, 0.0, kPressureTolerance);

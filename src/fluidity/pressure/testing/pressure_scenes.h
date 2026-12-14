@@ -19,14 +19,15 @@
 //   gives a snapshot whose every cell is solid.
 // Owns:    BuildBoxGrid, BuildTwoLevelGrid, BuildTallBoxGrid, CountBlocksInLargestLayer, CellEighthParticles,
 //          DropShape, MaterialSplit, BuildCellEighthParticles, BuildLayeredCellEighthParticles, PressureBuffersHeld,
-//          BuildHeldPressureBuffers, ToFieldWords, SurfaceDistanceFunction, SolidNormalVelocityFunction, SurfaceArrays,
-//          BuildSurfaceFromFunction, BuildOneMaterialSurfaceFromFunction, TwoLiquidSurfaces, BuildTwoLiquidSurfaces,
-//          SolidArrays, BuildSolidFromFunction, DistanceToOpenTopBox, SnapshotArrays, BuildEmptySnapshot,
-//          kEquationStepDuration, kEquationStepTry, kEquationDensity, kEquationGravity, EquationSceneArrays,
-//          BuildEquationSceneArrays, BuildTurnedBoxInertia, EquationScene, BuildHydrostaticColumn, BuildOneCellScene,
-//          BuildMixedSizeScene, EquationSceneFunctions, BuildEquationSceneFromFunctions,
-//          BuildBlockingMaterialFacesForTest, TwoCellFixture, BuildTwoCellFixture, BuildTwoCellFixtureInTallGrid,
-//          SolvedScene, SceneSolver, BatchedTolerance, CompareBatchedWithOnePiece
+//          BuildHeldPressureBuffers, ComputeRunOnBytesOfSizes, ToFieldWords, SurfaceDistanceFunction,
+//          SolidNormalVelocityFunction, SurfaceArrays, BuildSurfaceFromFunction, BuildOneMaterialSurfaceFromFunction,
+//          TwoLiquidSurfaces, BuildTwoLiquidSurfaces, SolidArrays, BuildSolidFromFunction, DistanceToOpenTopBox,
+//          SnapshotArrays, BuildEmptySnapshot, kEquationStepDuration, kEquationStepTry, kEquationDensity,
+//          kEquationGravity, EquationSceneArrays, BuildEquationSceneArrays, BuildTurnedBoxInertia, EquationScene,
+//          BuildHydrostaticColumn, BuildOneCellScene, BuildMixedSizeScene, EquationSceneFunctions,
+//          BuildEquationSceneFromFunctions, BuildBlockingMaterialFacesForTest, TwoCellFixture, BuildTwoCellFixture,
+//          BuildTwoCellFixtureInTallGrid, SolvedScene, SceneSolver, BatchedTolerance, CheckWithinBatchedTolerance,
+//          CheckSameBatchedRun, CompareBatchedWithOnePiece
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, RunOn, RunMemory, TestGrid, GridFailure, CellCoord,
 //          StaggeredGrid, DomainBox, MaterialParticlesSettings, TestParticles, ParticlesTry, ParticlesFailure,
 //          BufferSizes, PressureBuffers, PressureFailure, CellGeometry, FacePieceGeometry, CellEquation,
@@ -227,6 +228,15 @@ struct PressureBuffersHeld {
 // Fails: as BuildPressureBuffers, and kRunOnCallFailed, or kOutOfMemory (magnitude: the bytes asked), when a block
 //   cannot be reserved.
 std::expected<PressureBuffersHeld, PressureFailure> BuildHeldPressureBuffers(const BufferSizes& sizes, RunOn run_on);
+
+// The bytes of the run's own memory (MemoryWhere::kRunOn) that the buffers of `sizes` take on the CPU, each piece
+// rounded as BuildHeldPressureBuffers rounds it: the pieces that stay whole on the processor and the loaded piece, not
+// the arrays streamed from CPU memory (MemoryWhere::kCpu). The estimate is the CPU's: a GPU run lists more entries
+// (the ladder lists, the free-solid arrays), so what holds for these bytes is shown for the CPU layout only.
+// Units: bytes.
+// Example: with `max_loaded_blocks` 0 every array is in the run's memory; with it above 0 the streamed arrays count
+//   at the loaded piece's size.
+std::uint64_t ComputeRunOnBytesOfSizes(const BufferSizes& sizes);
 
 // The field words of a value: the bytes of each field in declaration order, as 64-bit words, with padding skipped. Two
 // values are identical exactly when their words are equal, a double to the bit. Padding bytes of a struct are never
@@ -678,6 +688,9 @@ struct SolvedScene {
   std::vector<double> material_velocity_after_pressure;  // m/s along +axis, one for each blocking-material face.
   std::vector<double> sealed_gas_pressure;  // Pa above the atmosphere, one for each sealed gas blob.
   int iteration_count = 0;
+  std::uint32_t free_solid_push_count = 0;  // The pushes of free solids that the equations hold.
+  double max_volume_error_rate = 0;  // 1/s: the largest rate of the check that accepted the velocity.
+  std::vector<double> blob_pressure_offsets;  // Pa, one for each blob: 0 unless the blob is sealed.
 };
 
 // One run of a scene: builds it with buffers in one piece (`max_loaded_blocks` 0) or in the batched layout with a
@@ -692,6 +705,20 @@ struct BatchedTolerance {
   double pressure_distance = 0;  // m: the pressure distance of the faces of the scene.
   double step_duration = 0;  // s: dt.
 };
+
+// Checks that the run of a scene in batches `actual` gave the same results, to the bit (every double, the discrete
+// words and the iteration count), as another run of it `expected`, in batches or in the same layout.
+void CheckSameBatchedRun(const SolvedScene& actual, const SolvedScene& expected);
+
+// Checks one batched run `batched` of a scene against its run in one piece `one_piece` with gtest, as design 6 says:
+// the discrete words equal; every velocity within `2 max_volume_error_rate w + 1e-9 max |u|` of the one-piece run, with
+// max |u| the largest velocity of that run; every pressure within that bound times `face_density pressure_distance /
+// step_duration`. A different size of an array is a failure.
+void CheckWithinBatchedTolerance(
+    const SolvedScene& batched,
+    const SolvedScene& one_piece,
+    const BatchedTolerance& tolerance
+);
 
 // Solves a scene in one piece and in batches with `max_loaded_blocks` 3, 5 and 7 times `blocks_in_largest_layer`
 // (CountBlocksInLargestLayer of its grid), and checks the batched tolerance of design 6 with gtest: the discrete words

@@ -20,10 +20,10 @@
 //          SolvedFields, SolveSceneRunOnCpu, ToSolveWords
 // Uses:    CPU-only guard (base/cpu_only.h), EquationScene, EquationInputs (pressure/testing/pressure_scenes.h),
 //          GasArrays (pressure/testing/gas_and_layer_scenes.h), HeldCellValues, HeldFaceValues
-//          (pressure/testing/held_values.h), AirPockets (pressure/air_pockets.h), SolveResult
-//          (pressure/pressure_solve.h)
+//          (pressure/testing/held_values.h), ScenePockets, FindPocketsOfScene
+//          (pressure/testing/coupling_scene_steps.h), SolveResult (pressure/pressure_solve.h)
 // Implementation uses: the scene builders of pressure/testing/one_piece_scenes.h, drop_scenes.h, blob_scenes.h,
-//          gas_and_layer_scenes.h and layered_step_scenes.h; FindAirPockets, BuildPressureEquations, SolvePressure
+//          gas_and_layer_scenes.h and layered_step_scenes.h; BuildPressureEquations, SolvePressure
 // Used by: the repeat and GPU tests of the pressure scenes (the library fluidity_pressure_test_support), never the
 //          library itself
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure>
@@ -48,6 +48,7 @@
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
+#include "fluidity/pressure/testing/coupling_scene_steps.h"
 #include "fluidity/pressure/testing/gas_and_layer_scenes.h"
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
@@ -74,7 +75,8 @@ struct SceneRunSpec {
 // gas included, in a fixed order, each name distinct. The first size-level scene of each kind comes first.
 std::vector<SceneRunSpec> BuildSceneRunSpecs();
 
-// A scene with the stages before the equations done. Not copyable or movable: `pockets` and `inputs` point into it.
+// A scene with the stages before the equations done. Not copyable or movable: `found_pockets` and `inputs` point into
+// it.
 struct SceneRun {
   SceneRun() = default;
   SceneRun(const SceneRun&) = delete;
@@ -85,10 +87,7 @@ struct SceneRun {
 
   std::unique_ptr<EquationScene> scene;
   std::optional<GasArrays> gas;  // The committed gas of the scene, when the spec gives a pressure.
-  HeldFaceValues<std::uint8_t> edge_is_open_to_sky;  // 1 on every face place: the grid's edges open to the sky.
-  HeldCellValues<std::uint32_t> pocket_of_cell;  // The array of FindAirPockets.
-  std::vector<AirPocket> pocket_storage;  // The list of FindAirPockets.
-  AirPockets pockets;
+  std::unique_ptr<ScenePockets> found_pockets;  // The pockets of FindPocketsOfScene, over the scene and the gas.
   EquationInputs inputs;  // What BuildPressureEquations reads, over `scene`, `pockets` and `gas`.
 };
 

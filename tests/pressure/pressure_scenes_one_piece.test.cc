@@ -17,7 +17,6 @@
 #include <iostream>
 #include <limits>
 #include <memory>
-#include <span>
 #include <utility>
 #include <vector>
 
@@ -38,6 +37,7 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/surface_tension.h"
+#include "fluidity/pressure/testing/coupling_scene_steps.h"
 #include "fluidity/pressure/testing/drop_scenes.h"
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/one_piece_scenes.h"
@@ -59,10 +59,7 @@ const SolveSettings kDefaultSettings;
 // The scene and everything the chain wrote after FindLiquidSurface: the air pockets, the equations and the solve.
 struct SolvedScene {
   std::unique_ptr<EquationScene> scene;
-  HeldFaceValues<std::uint8_t> edge_is_open_to_sky;  // 1 on every face place: the grid's edges open to the sky.
-  HeldCellValues<std::uint32_t> pocket_of_cell;  // The caller's array of FindAirPockets.
-  std::vector<AirPocket> pocket_storage;  // The caller's list of FindAirPockets.
-  AirPockets pockets;
+  std::unique_ptr<ScenePockets> found_pockets;  // The air pockets of FindPocketsOfScene.
   PressureEquations equations;
   HeldCellValues<double> pressure;  // The caller's array of SolvePressure, Pa.
   HeldFaceValues<double> velocity_after;  // The caller's array of SolvePressure, m/s along +axis.
@@ -81,43 +78,20 @@ std::unique_ptr<SolvedScene> SolveSceneWith(std::unique_ptr<EquationScene> scene
   solved->scene = std::move(scene);
   EquationScene& built = *solved->scene;
   const grid::StaggeredGrid& staggered_grid = built.test_grid.grid;
-  auto edge = BuildHeldFaceValues<std::uint8_t>(staggered_grid, std::uint8_t{1});
-  auto pocket_of_cell = BuildHeldCellValues<std::uint32_t>(staggered_grid, kNoAirPocket);
   auto pressure = BuildHeldCellValues<double>(staggered_grid, kPressureSentinel);
   auto velocity_after = BuildHeldFaceValues<double>(staggered_grid, kVelocitySentinel);
-  if (!edge.has_value() || !pocket_of_cell.has_value() || !pressure.has_value() || !velocity_after.has_value()) {
+  if (!pressure.has_value() || !velocity_after.has_value()) {
     return nullptr;
   }
-  solved->edge_is_open_to_sky = std::move(*edge);
-  solved->pocket_of_cell = std::move(*pocket_of_cell);
   solved->pressure = std::move(*pressure);
   solved->velocity_after = std::move(*velocity_after);
-  solved->pocket_storage.resize(8);
-
-  const AirPocketSettings pocket_settings;
-  const AirPocketInputs pocket_inputs = {
-      .grid = &staggered_grid,
-      .blocks = staggered_grid.all_blocks(),
-      .geometry = built.geometry,
-      .committed = nullptr,
-      .grid_edge_is_open_to_sky = &solved->edge_is_open_to_sky.values,
-      .holds_tracked_gas = nullptr,
-      .settings = pocket_settings,
-      .lightest_density = kEquationDensity,
-  };
-  const AirPocketArrays pocket_outputs = {
-      .pocket_of_cell = &solved->pocket_of_cell.values,
-      .pocket_storage = std::span<AirPocket>(solved->pocket_storage),
-  };
-  const std::expected<AirPockets, PressureFailure> pockets =
-      FindAirPockets(pocket_inputs, pocket_outputs, *built.held.buffers);
-  if (!pockets.has_value()) {
+  solved->found_pockets = FindPocketsOfScene(built);
+  if (solved->found_pockets == nullptr) {
     return nullptr;
   }
-  solved->pockets = *pockets;
 
   EquationInputs equation_inputs = built.inputs();
-  equation_inputs.air_pockets = &solved->pockets;
+  equation_inputs.air_pockets = &solved->found_pockets->pockets;
   const std::expected<PressureEquations, PressureFailure> equations =
       BuildPressureEquations(equation_inputs, *built.held.buffers);
   if (!equations.has_value()) {
@@ -495,15 +469,15 @@ void CheckColumnWritesStepArrays(ColumnLayout layout) {
 
   // The air pockets: the open top above the liquid is one vented pocket, listed in the caller's storage, and each air
   // cell points at it; every other cell place points at no pocket.
-  ASSERT_EQ(solved->pockets.pockets.size(), std::size_t{1});
-  EXPECT_EQ(solved->pockets.pockets.data(), solved->pocket_storage.data());
-  EXPECT_EQ(solved->pockets.pocket_of_cell, &solved->pocket_of_cell.values);
-  EXPECT_EQ(solved->pocket_storage[0].pocket_class, AirPocketClass::kVented);
+  ASSERT_EQ(solved->found_pockets->pockets.pockets.size(), std::size_t{1});
+  EXPECT_EQ(solved->found_pockets->pockets.pockets.data(), solved->found_pockets->pocket_storage.data());
+  EXPECT_EQ(solved->found_pockets->pockets.pocket_of_cell, &solved->found_pockets->pocket_of_cell.values);
+  EXPECT_EQ(solved->found_pockets->pocket_storage[0].pocket_class, AirPocketClass::kVented);
   std::size_t air_cell_count = 0;
   for (std::size_t place = 0; place < block_count * grid::kCellPlacesPerBlock; ++place) {
     const bool is_active_air_cell = tables.cell_states[place] == grid::CellState::kActive
         && scene.geometry.cells->data()[place].content == CellContent::kAir;
-    const std::uint32_t pocket = solved->pocket_of_cell.values.data()[place];
+    const std::uint32_t pocket = solved->found_pockets->pocket_of_cell.values.data()[place];
     EXPECT_EQ(pocket, is_active_air_cell ? std::uint32_t{0} : kNoAirPocket) << "cell place " << place;
     air_cell_count += is_active_air_cell ? 1U : 0U;
   }

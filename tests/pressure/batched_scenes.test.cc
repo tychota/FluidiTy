@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -15,7 +14,6 @@
 #include <utility>
 #include <vector>
 
-#include "fluidity/base/memory_count.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
@@ -26,7 +24,6 @@
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
-#include "fluidity/pressure/pressure_memory_estimate.h"
 #include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/solve_batches.h"
 #include "fluidity/pressure/testing/blob_scenes.h"
@@ -102,12 +99,6 @@ std::vector<std::uint32_t> ReadEquationCells(const EquationScene& scene, const S
   return cells;
 }
 
-// The bound of design 6 on a pressure, Pa, of `tolerance` and the largest velocity that the one-piece solve left.
-double ComputePressureBound(const BatchedTolerance& tolerance) {
-  const double velocity_bound = 2.0 * tolerance.max_volume_error_rate * tolerance.cell_width;
-  return velocity_bound * tolerance.face_density * tolerance.pressure_distance / tolerance.step_duration;
-}
-
 // ---- The hydrostatic column ----
 
 constexpr double kTallColumnLargestCellWidth = 0.05;  // m, the big cells of the tall column.
@@ -174,11 +165,20 @@ std::uint32_t ComputeTallColumnBlocksInLargestLayer() {
   return scene == nullptr ? 1U : CountBlocksInLargestLayer(scene->test_grid.grid);
 }
 
-// The open-top box 0.4 x 0.4 x 1.6 m of water to 1.43 m on two size levels (big cells below 0.8 m), solved in one piece
-// and in batches: within the tolerance of design 6, the same bytes for the three cuts, and every run holds
-// p = rho g (H - z) within the one-piece test's bound.
+constexpr std::uint32_t kTallColumnBlockCount = 160;  // 8 layers of 4 blocks and 8 layers of 16 blocks (by a run).
+constexpr std::uint32_t kTallColumnLargestLayerBlockCount = 16;  // The 8 upper layers, those of the small cells.
+
+// The open-top box 0.4 x 0.4 x 1.6 m of water to 1.43 m on two size levels (big cells of 0.05 m below 0.8 m), solved in
+// one piece and in batches: within the tolerance of design 6, the same bytes for the three cuts, and every run holds
+// p = rho g (H - z) within the one-piece test's bound. The grid has 16 layers: 8 of 4 blocks (the lower, big cells) and
+// 8 of 16 blocks (the upper, small cells), 160 blocks in all and a largest layer of 16 (the counts of a run, asserted
+// below), so a loaded piece of 3 layers is 48 blocks, 30 % of the grid.
 TEST(SolvePressureInBatches, HydrostaticColumn_WithinToleranceOfOnePiece) {
   const CaseTimer timer("HydrostaticColumn_WithinToleranceOfOnePiece");
+  const std::unique_ptr<EquationScene> scene = BuildTallColumnScene(0);
+  ASSERT_NE(scene, nullptr);
+  EXPECT_EQ(scene->test_grid.grid.counts().cell_blocks, kTallColumnBlockCount);
+  EXPECT_EQ(CountBlocksInLargestLayer(scene->test_grid.grid), kTallColumnLargestLayerBlockCount);
   CompareBatchedWithOnePiece(SolveTallColumn, ComputeTallColumnBlocksInLargestLayer(), BuildTallColumnTolerance());
 }
 
@@ -189,52 +189,30 @@ constexpr double kCarriedPressure = 1e5;  // Pa.
 constexpr double kCubePressureTolerance = 1e-4;  // Pa, as in pressure_solve_cases.test.cc.
 constexpr double kCubeSpeedTolerance = 1e-5;  // m/s, as in pressure_solve_cases.test.cc.
 
-// The volume-weighted mean of `values` (by cell place) over the equation cells of `scene`.
-double
-ComputeMeanOverEquations(const EquationScene& scene, const SolvedScene& solved, const std::vector<double>& values) {
-  const PressureArrays& arrays = ToPressureArrays(*scene.held.buffers);
-  double weighted_sum = 0.0;
-  double volume = 0.0;
-  for (std::uint64_t equation = 0; equation < solved.discrete_words[0]; ++equation) {
-    const CellEquation& cell = arrays.cell_equations.data()[equation];
-    weighted_sum += cell.filled_volume * values[cell.cell_index.value];
-    volume += cell.filled_volume;
-  }
-  return weighted_sum / volume;
-}
-
 // The sealed cube that carries 1e5 Pa, solved in the layout of `loaded_blocks` blocks (0: one piece). Its analytic
 // expectation is that of the one-piece tests: the mean pressure stays the carried 1e5 Pa and the pressure less its mean
-// is the linear 0.75 x less its mean, each within 1e-4 Pa, and no face moves faster than 1e-5 m/s.
+// is the linear 0.75 x less its mean, each within 1e-4 Pa (ComputeSealedCubeShapeError), no face moves faster than
+// 1e-5 m/s (every face place), the volume error rate is within the limit, one sealed blob whose pressure offset is
+// near 0 Pa (within 1e-4 Pa).
 std::optional<SolvedScene> SolveSealedCube(std::uint32_t loaded_blocks) {
   return SolveBuiltScene(
       BuildSealedCubeScene(CubeLayout::kUniform, kCubeCellWidth, kCarriedPressure, loaded_blocks),
       [](EquationScene& scene, const SolvedScene& solved) {
-        const grid::GridTables tables = scene.test_grid.grid.tables(RunOn::kCpu);
-        std::vector<double> exact(solved.pressure.size(), 0.0);
-        const std::vector<std::uint32_t> cells = ReadEquationCells(scene, solved);
-        for (const std::uint32_t place : cells) {
-          exact[place] = 0.125 + (0.75 * grid::ComputeCellCenter(tables, grid::CellPlaceIndex{place}).x);
-        }
-        std::vector<double> kept(solved.pressure.size(), 0.0);
-        for (const std::uint32_t place : cells) {
-          kept[place] = solved.pressure[place];
-        }
-        const double solved_mean = ComputeMeanOverEquations(scene, solved, kept);
-        const double exact_mean = ComputeMeanOverEquations(scene, solved, exact);
-        EXPECT_NEAR(solved_mean, kCarriedPressure, kCubePressureTolerance);
-        double largest_error = 0.0;
-        for (const std::uint32_t place : cells) {
-          largest_error = std::max(largest_error, std::abs((kept[place] - solved_mean) - (exact[place] - exact_mean)));
-        }
-        EXPECT_LE(largest_error, kCubePressureTolerance);
-        const PressureArrays& arrays = ToPressureArrays(*scene.held.buffers);
-        for (std::uint64_t index = 0; index < solved.discrete_words[1]; ++index) {
-          const std::uint32_t place = arrays.connections.data()[index].face_piece_index.value;
+        const auto equation_count = static_cast<std::uint32_t>(solved.discrete_words[0]);
+        EXPECT_NEAR(
+            ComputeMeanOverEquationCells(scene, equation_count, solved.pressure),
+            kCarriedPressure,
+            kCubePressureTolerance
+        );
+        EXPECT_LE(ComputeSealedCubeShapeError(scene, equation_count, solved.pressure), kCubePressureTolerance);
+        for (std::size_t place = 0; place < solved.velocity_after_pressure.size(); ++place) {
           EXPECT_LE(std::abs(solved.velocity_after_pressure[place]), kCubeSpeedTolerance) << "face place " << place;
         }
+        EXPECT_LE(solved.max_volume_error_rate, kDefaultSettings.max_volume_error_rate);
         EXPECT_EQ(solved.discrete_words[2], 1U);
         EXPECT_EQ(solved.discrete_words[3], static_cast<std::uint64_t>(BlobClass::kSealed));
+        ASSERT_EQ(solved.blob_pressure_offsets.size(), std::size_t{1});
+        EXPECT_NEAR(solved.blob_pressure_offsets[0], 0.0, kCubePressureTolerance);
       }
   );
 }
@@ -264,7 +242,8 @@ TEST(SolvePressureInBatches, SealedCubeCutIntoThree_WithinToleranceAndSameBytesF
 constexpr std::int32_t kBlobCellsAlongZ = 32;  // 8 layers of cell blocks of 4 cells.
 
 // The two-blob scene lengthened along z, solved in the layout of `loaded_blocks` blocks (0: one piece). Its analytic
-// expectation is that of the one-piece test: the chamber's mean pressure is its mean carried pressure, 500 Pa, to 1e-9
+// expectation is that of the one-piece test: the open blob has a reference pressure and the chamber is sealed, the
+// chamber's mean pressure is its mean carried pressure, 500 Pa, to 1e-9
 // relative, and the water's cells away from the wall hold rho g (height - z) within the velocity bound times rho times
 // the water's height over dt.
 std::optional<SolvedScene> SolveTwoBlobs(std::uint32_t loaded_blocks) {
@@ -283,6 +262,8 @@ std::optional<SolvedScene> SolveTwoBlobs(std::uint32_t loaded_blocks) {
           }
         }
         ASSERT_NE(sealed_blob, 0xFFFFFFFFU);
+        const std::uint32_t open_blob = 1 - sealed_blob;
+        EXPECT_EQ(solved.discrete_words[3 + open_blob], static_cast<std::uint64_t>(BlobClass::kHasReferencePressure));
         const double velocity_bound = kDefaultSettings.max_volume_error_rate * kBlobCellWidth;
         const double water_bound = velocity_bound * kEquationDensity * water_height / kBlobStepDuration;
         double chamber_volume = 0.0;
@@ -413,8 +394,8 @@ std::set<std::uint32_t> FindBatchesOfCells(const EquationScene& scene, const std
 
 // The free solid scene solved in the layout of `loaded_blocks` blocks (0: one piece). Its analytic expectation is that
 // of the one-piece free-solid test: the solve is accepted after at least one iteration (so its volume error rate is at
-// most the limit, 2e-5 1/s), with the 3 pushes in the equations. In the cut at 3 layers (3 blocks, as a layer is one
-// block) the 3 pushes lie in 3 batches.
+// most the limit, 2e-5 1/s, which is checked too), with the 3 pushes in the equations (checked). In the cut at 3 layers
+// (3 blocks, as a layer is one block) the 3 pushes lie in 3 batches.
 std::optional<SolvedScene> SolveFreeSolid(std::uint32_t loaded_blocks) {
   std::vector<std::uint32_t> push_cells;
   std::unique_ptr<EquationScene> scene = BuildFreeSolidScene(loaded_blocks, push_cells);
@@ -427,6 +408,8 @@ std::optional<SolvedScene> SolveFreeSolid(std::uint32_t loaded_blocks) {
   }
   return SolveBuiltScene(std::move(scene), [](EquationScene& /*scene*/, const SolvedScene& solved) {
     EXPECT_GE(solved.iteration_count, 1);
+    EXPECT_EQ(solved.free_solid_push_count, 3U);
+    EXPECT_LE(solved.max_volume_error_rate, kDefaultSettings.max_volume_error_rate);
   });
 }
 
@@ -437,12 +420,15 @@ TEST(SolvePressureInBatches, FreeSolidAcrossBatches_WithinTolerance) {
   const std::unique_ptr<EquationScene> scene = BuildFreeSolidScene(0, push_cells);
   ASSERT_NE(scene, nullptr);
   const std::uint32_t blocks_in_largest_layer = CountBlocksInLargestLayer(scene->test_grid.grid);
+  EXPECT_EQ(blocks_in_largest_layer, 1U);
   const std::unique_ptr<EquationScene> cut = [&] {
     std::vector<std::uint32_t> unused;
     return BuildFreeSolidScene(3 * blocks_in_largest_layer, unused);
   }();
   ASSERT_NE(cut, nullptr);
-  EXPECT_GE(FindSolveBatches(*cut->held.buffers)->batch_count(), 8U);
+  const SolveBatches* const batches = FindSolveBatches(*cut->held.buffers);
+  ASSERT_NE(batches, nullptr);
+  EXPECT_GE(batches->batch_count(), 8U);
   CompareBatchedWithOnePiece(
       SolveFreeSolid,
       blocks_in_largest_layer,
@@ -458,36 +444,25 @@ TEST(SolvePressureInBatches, FreeSolidAcrossBatches_WithinTolerance) {
 
 // ---- A scene that fits only in batches ----
 
-// Bytes of the run's own memory (MemoryWhere::kRunOn) that buffers of `sizes` take on the CPU.
-std::uint64_t ComputeRunOnBytes(const BufferSizes& sizes) {
-  const std::uint64_t block_count = sizes.max_cells / grid::kCellPlacesPerBlock;
-  const MemoryCounts counts = {
-      .cell_blocks = block_count,
-      .cell_places = block_count * grid::kCellPlacesPerBlock,
-      .face_places = block_count * grid::kFacePlacesPerBlock,
-      .corner_places = block_count * grid::kCornerPlacesPerBlock,
-      .particles = 0,
-  };
-  return ComputeRunMemoryBytes(BuildPressureMemoryEstimate(sizes, RunOn::kCpu), counts, MemoryWhere::kRunOn);
-}
-
-// The layered column (32 layers of cell blocks) with a budget B of half the bytes that the one-piece layout takes in
-// the run's memory: the layout of 3 layers takes fewer than B, so the scene fits in batches only, and solved in that
-// layout it is within the tolerance of the solve in one piece and holds its analytic pressure (the check of
-// SolveLayeredColumn). The tall column of the hydrostatic test has about 9 layers, so a loaded piece of 3 layers is a
-// third of it, and the state and geometry that stay whole on the processor are another third of the one-piece bytes:
-// only a scene of many layers fits a half.
+// The layered column (64 layers of cell blocks) with a budget B of half the bytes that the one-piece layout takes in
+// the run's memory (ComputeRunOnBytesOfSizes, the CPU estimate: a GPU run lists more entries, so the property is shown
+// for the CPU layout only): the layout of 3 layers takes fewer than B, so the scene fits in batches only, and solved in
+// that layout it is within the tolerance of the solve in one piece and holds its analytic pressure (the check of
+// SolveLayeredColumn). The state and geometry that stay whole on the processor are a large part of the one-piece bytes,
+// so only a column of many layers fits half: at 32 layers the batched bytes were 1.5 % below B, at 64 layers they are
+// 5.9 % below (3,314,944 against 3,524,480 bytes, measured). The tall column of the hydrostatic test, with 16 layers,
+// could not meet B.
 TEST(SolvePressureInBatches, FitsOnlyInBatches) {
   const CaseTimer timer("FitsOnlyInBatches");
   const std::unique_ptr<EquationScene> scene = BuildLayeredColumnScene(0);
   ASSERT_NE(scene, nullptr);
   const std::uint32_t block_count = scene->test_grid.grid.counts().cell_blocks;
-  EXPECT_EQ(block_count, 32U);
+  EXPECT_EQ(block_count, 64U);
   const std::uint32_t blocks_in_largest_layer = CountBlocksInLargestLayer(scene->test_grid.grid);
-  const std::uint64_t one_piece_bytes = ComputeRunOnBytes(BuildLiquidSceneSizes(block_count, 1, 0));
+  const std::uint64_t one_piece_bytes = ComputeRunOnBytesOfSizes(BuildLiquidSceneSizes(block_count, 1, 0));
   const std::uint64_t budget = one_piece_bytes / 2;
   const std::uint64_t batched_bytes =
-      ComputeRunOnBytes(BuildLiquidSceneSizes(block_count, 1, 3 * blocks_in_largest_layer));
+      ComputeRunOnBytesOfSizes(BuildLiquidSceneSizes(block_count, 1, 3 * blocks_in_largest_layer));
   std::cout << "[ BYTES ] one piece " << one_piece_bytes << ", budget " << budget << ", batched at 3 layers "
             << batched_bytes << "\n";
   EXPECT_GT(one_piece_bytes, budget);
@@ -496,41 +471,20 @@ TEST(SolvePressureInBatches, FitsOnlyInBatches) {
   const std::optional<SolvedScene> batched = SolveLayeredColumn(3 * blocks_in_largest_layer);
   ASSERT_TRUE(one_piece.has_value());
   ASSERT_TRUE(batched.has_value());
-  EXPECT_EQ(batched->discrete_words, one_piece->discrete_words);
-  const BatchedTolerance tolerance = {
-      .max_volume_error_rate = kDefaultSettings.max_volume_error_rate,
-      .cell_width = kLayeredColumnCellWidth,
-      .face_density = kEquationDensity,
-      .pressure_distance = kLayeredColumnCellWidth,
-      .step_duration = kOnePieceStepDuration,
-  };
-  const double velocity_bound = 2.0 * tolerance.max_volume_error_rate * tolerance.cell_width;
-  const double pressure_bound = ComputePressureBound(tolerance);
-  for (std::size_t place = 0; place < batched->velocity_after_pressure.size(); ++place) {
-    EXPECT_NEAR(batched->velocity_after_pressure[place], one_piece->velocity_after_pressure[place], velocity_bound);
-  }
-  for (std::size_t place = 0; place < batched->pressure.size(); ++place) {
-    EXPECT_NEAR(batched->pressure[place], one_piece->pressure[place], pressure_bound);
-  }
+  CheckWithinBatchedTolerance(
+      *batched,
+      *one_piece,
+      {
+          .max_volume_error_rate = kDefaultSettings.max_volume_error_rate,
+          .cell_width = kLayeredColumnCellWidth,
+          .face_density = kEquationDensity,
+          .pressure_distance = kLayeredColumnCellWidth,
+          .step_duration = kOnePieceStepDuration,
+      }
+  );
 }
 
 // ---- A repeat ----
-
-std::vector<std::uint64_t> ToWords(const SolvedScene& solved) {
-  std::vector<std::uint64_t> words = solved.discrete_words;
-  for (const std::vector<double>* values : {
-           &solved.pressure,
-           &solved.velocity_after_pressure,
-           &solved.material_velocity_after_pressure,
-           &solved.sealed_gas_pressure,
-       }) {
-    for (const double value : *values) {
-      words.push_back(std::bit_cast<std::uint64_t>(value));
-    }
-  }
-  words.push_back(static_cast<std::uint64_t>(solved.iteration_count));
-  return words;
-}
 
 // The tall column in the layout of 3 layers, run twice: the same bytes.
 TEST(SolvePressureInBatches, RepeatRun_IdenticalBytes) {
@@ -540,7 +494,7 @@ TEST(SolvePressureInBatches, RepeatRun_IdenticalBytes) {
   const std::optional<SolvedScene> second = SolveTallColumn(loaded_blocks);
   ASSERT_TRUE(first.has_value());
   ASSERT_TRUE(second.has_value());
-  EXPECT_TRUE(ToWords(*first) == ToWords(*second));
+  CheckSameBatchedRun(*second, *first);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

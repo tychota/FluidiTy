@@ -15,7 +15,8 @@
 //   chamber     the full closed part of the two-blob scene
 // Owns:    kBlobStepDuration, kBlobCellWidth, kSealedBoxSide, kSealedBoxSpeed, BuildSealedBoxScene, kBlobWaterHeight,
 //          kBlobWallX, kBlobChamberPressure, kBlobSceneLength, ChamberSide, BuildTwoBlobScene, CubeLayout,
-//          kCubeStepDuration, kCubeDensity, kCubePieceVelocity, BuildSealedCubeScene, BuildLongTwoBlobScene
+//          kCubeStepDuration, kCubeDensity, kCubePieceVelocity, BuildSealedCubeScene, BuildLongTwoBlobScene,
+//          ComputeMeanOverEquationCells, ComputeSealedCubeShapeError
 // Uses:    CPU-only guard (base/cpu_only.h), EquationScene (pressure/testing/pressure_scenes.h)
 // Implementation uses: BuildLiquidScene (pressure/testing/drop_scenes.h), ComputeDistanceInsideLiquid
 //          (pressure/testing/material_boundary_scenes.h)
@@ -29,6 +30,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
@@ -87,5 +89,26 @@ BuildSealedCubeScene(CubeLayout layout, double cell_width, double carried_pressu
 // Null when a builder failed.
 std::unique_ptr<EquationScene>
 BuildLongTwoBlobScene(ChamberSide chamber_side, std::int32_t cell_count_z, std::uint32_t max_loaded_blocks);
+
+// The volume-weighted mean of `values_by_cell_place` over the equation cells of `scene` (the first `equation_count`
+// entries of its cell equations), each cell weighted by its filled volume. The unit is that of the values.
+// Requires: `equation_count` is the count of equations built in the buffers of `scene`; the span covers every cell
+//   place.
+double ComputeMeanOverEquationCells(
+    const EquationScene& scene,
+    std::uint32_t equation_count,
+    std::span<const double> values_by_cell_place
+);
+
+// The largest difference, Pa, over the equation cells of a sealed cube scene between the solved pressure and the
+// analytic pressure 0.125 + 0.75 x, each less its own volume-weighted mean over the equation cells, so a constant the
+// solve may add does not count. A sealed cube solve that is right gives a value near 0 (the tests hold it to 1e-4 Pa).
+// Requires: `scene` is from BuildSealedCubeScene, `equation_count` is its count of equations and the span covers every
+//   cell place.
+double ComputeSealedCubeShapeError(
+    const EquationScene& scene,
+    std::uint32_t equation_count,
+    std::span<const double> pressure_by_cell_place
+);
 
 }  // namespace fluidity::pressure

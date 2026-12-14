@@ -66,14 +66,14 @@ inline constexpr double kTallColumnSurfaceHeight = 1.43;  // m, H: the liquid's 
 std::unique_ptr<EquationScene> BuildTallColumnScene(std::uint32_t max_loaded_blocks);
 
 inline constexpr double kLayeredColumnCellWidth = 0.05;  // m, every cell of the layered column.
-inline constexpr std::int32_t kLayeredColumnLayerCount = 32;  // Layers of cell blocks: 4 x 4 x 4 cells each, 1 block.
-inline constexpr double kLayeredColumnSurfaceHeight = 5.975;  // m, H: in the middle of a cell of the top fifth.
+inline constexpr std::int32_t kLayeredColumnLayerCount = 64;  // Layers of cell blocks: 4 x 4 x 4 cells each, 1 block.
+inline constexpr double kLayeredColumnSurfaceHeight = 11.975;  // m, H: in the middle of a cell of the top fifth.
 
-// Builds the scene of the open-top box 0.2 x 0.2 x 6.4 m of one size level (4 x 4 x 128 cells of 0.05 m, 32 cell blocks
-// above each other) with liquid up to kLayeredColumnSurfaceHeight, at rest but for gravity (every z face place has -g
-// dt m/s before pressure). A loaded piece of a few blocks is then a small part of the grid. With `max_loaded_blocks`
-// above 0 the buffers are in the batched layout and cut for the grid; 0 gives buffers in one piece. Null when a builder
-// failed.
+// Builds the scene of the open-top box 0.2 x 0.2 x 12.8 m of one size level (4 x 4 x 256 cells of 0.05 m, 64 cell
+// blocks above each other) with liquid up to kLayeredColumnSurfaceHeight, at rest but for gravity (every z face place
+// has -g dt m/s before pressure). A loaded piece of a few blocks is then a small part of the grid. With
+// `max_loaded_blocks` above 0 the buffers are in the batched layout and cut for the grid; 0 gives buffers in one piece.
+// Null when a builder failed.
 std::unique_ptr<EquationScene> BuildLayeredColumnScene(std::uint32_t max_loaded_blocks);
 
 inline constexpr double kBathWidth = 0.4;  // m, the bath's extent along y.

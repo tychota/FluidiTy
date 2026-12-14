@@ -513,6 +513,14 @@ std::expected<CellEighthParticles, particles::ParticlesFailure> BuildLayeredCell
   );
 }
 
+std::uint64_t ComputeRunOnBytesOfSizes(const BufferSizes& sizes) {
+  return ComputeRunMemoryBytes(
+      BuildPressureMemoryEstimate(sizes, RunOn::kCpu),
+      BuildCountsOfSizes(sizes),
+      MemoryWhere::kRunOn
+  );
+}
+
 std::expected<PressureBuffersHeld, PressureFailure> BuildHeldPressureBuffers(const BufferSizes& sizes, RunOn run_on) {
   const std::vector<MemoryEstimateEntry> estimate = BuildPressureMemoryEstimate(sizes, run_on);
   const MemoryCounts counts = BuildCountsOfSizes(sizes);
@@ -1724,8 +1732,11 @@ bool ComputeAreSameBits(const std::vector<double>& left, const std::vector<doubl
   return true;
 }
 
-// For this file only: checks that the run of a scene in batches gave the same results, to the bit, as another batched
-// run of it.
+// For this file only: how many times the largest layer the loaded pieces of the batched runs hold.
+constexpr std::array<std::uint32_t, 3> kLoadedBlocksInLayers = {3, 5, 7};
+
+}  // namespace
+
 void CheckSameBatchedRun(const SolvedScene& actual, const SolvedScene& expected) {
   EXPECT_EQ(actual.discrete_words, expected.discrete_words);
   EXPECT_TRUE(ComputeAreSameBits(actual.pressure, expected.pressure));
@@ -1735,10 +1746,30 @@ void CheckSameBatchedRun(const SolvedScene& actual, const SolvedScene& expected)
   EXPECT_EQ(actual.iteration_count, expected.iteration_count);
 }
 
-// For this file only: how many times the largest layer the loaded pieces of the batched runs hold.
-constexpr std::array<std::uint32_t, 3> kLoadedBlocksInLayers = {3, 5, 7};
-
-}  // namespace
+void CheckWithinBatchedTolerance(
+    const SolvedScene& batched,
+    const SolvedScene& one_piece,
+    const BatchedTolerance& tolerance
+) {
+  const double largest_velocity = std::max(
+      FindLargestMagnitude(one_piece.velocity_after_pressure),
+      FindLargestMagnitude(one_piece.material_velocity_after_pressure)
+  );
+  const double velocity_bound =
+      (2.0 * tolerance.max_volume_error_rate * tolerance.cell_width) + (1e-9 * largest_velocity);
+  const double pressure_bound =
+      velocity_bound * tolerance.face_density * tolerance.pressure_distance / tolerance.step_duration;
+  EXPECT_EQ(batched.discrete_words, one_piece.discrete_words);
+  CheckWithinBound(batched.velocity_after_pressure, one_piece.velocity_after_pressure, velocity_bound, "velocity");
+  CheckWithinBound(
+      batched.material_velocity_after_pressure,
+      one_piece.material_velocity_after_pressure,
+      velocity_bound,
+      "material velocity"
+  );
+  CheckWithinBound(batched.pressure, one_piece.pressure, pressure_bound, "pressure");
+  CheckWithinBound(batched.sealed_gas_pressure, one_piece.sealed_gas_pressure, pressure_bound, "sealed gas pressure");
+}
 
 void CompareBatchedWithOnePiece(
     const SceneSolver& solve_scene,
@@ -1747,35 +1778,13 @@ void CompareBatchedWithOnePiece(
 ) {
   const std::optional<SolvedScene> one_piece = solve_scene(0);
   ASSERT_TRUE(one_piece.has_value()) << "the run in one piece failed";
-  const double largest_velocity = std::max(
-      FindLargestMagnitude(one_piece->velocity_after_pressure),
-      FindLargestMagnitude(one_piece->material_velocity_after_pressure)
-  );
-  const double velocity_bound =
-      (2.0 * tolerance.max_volume_error_rate * tolerance.cell_width) + (1e-9 * largest_velocity);
-  const double pressure_bound =
-      velocity_bound * tolerance.face_density * tolerance.pressure_distance / tolerance.step_duration;
   std::vector<SolvedScene> batched_runs;
   for (const std::uint32_t layers : kLoadedBlocksInLayers) {
     const std::uint32_t loaded_blocks = layers * blocks_in_largest_layer;
     SCOPED_TRACE(loaded_blocks);
     const std::optional<SolvedScene> batched = solve_scene(loaded_blocks);
     ASSERT_TRUE(batched.has_value()) << "the run in batches failed with a loaded piece of " << loaded_blocks;
-    EXPECT_EQ(batched->discrete_words, one_piece->discrete_words);
-    CheckWithinBound(batched->velocity_after_pressure, one_piece->velocity_after_pressure, velocity_bound, "velocity");
-    CheckWithinBound(
-        batched->material_velocity_after_pressure,
-        one_piece->material_velocity_after_pressure,
-        velocity_bound,
-        "material velocity"
-    );
-    CheckWithinBound(batched->pressure, one_piece->pressure, pressure_bound, "pressure");
-    CheckWithinBound(
-        batched->sealed_gas_pressure,
-        one_piece->sealed_gas_pressure,
-        pressure_bound,
-        "sealed gas pressure"
-    );
+    CheckWithinBatchedTolerance(*batched, *one_piece, tolerance);
     batched_runs.push_back(*batched);
   }
   for (std::size_t run = 1; run < batched_runs.size(); ++run) {

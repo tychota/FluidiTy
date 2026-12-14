@@ -5,7 +5,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <utility>
+#include <vector>
 
 #include "fluidity/base/axis.h"
 #include "fluidity/base/run_on.h"
@@ -15,6 +17,8 @@
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/pressure/pressure_buffers_access.h"
+#include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/testing/drop_scenes.h"
 #include "fluidity/pressure/testing/material_boundary_scenes.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
@@ -115,18 +119,22 @@ double ComputeDistanceToWallsAndLid(Vec3 position, const void* context) {
   });
 }
 
-// The two-blob scene of `cell_count_z` cells along z: the water to 3/4 of the height (kBlobWaterHeight for 4 cells),
-// the chamber's carried pressure and gravity as BuildTwoBlobScene says, the buffers in the batched layout when
-// `max_loaded_blocks` is above 0. Null when a builder failed.
-// clang-tidy: a count of cells and a count of blocks; the names say which.
+// The two-blob scene of `cell_count_z` cells along z with the water's surface at `water_height` m, the chamber's
+// carried pressure and gravity as BuildTwoBlobScene says, the buffers in the batched layout when `max_loaded_blocks` is
+// above 0. Null when a builder failed.
+// clang-tidy: a count of cells, a height and a count of blocks; the names say which.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
-std::unique_ptr<EquationScene>
-BuildTwoBlobSceneOfHeight(ChamberSide chamber_side, std::int32_t cell_count_z, std::uint32_t max_loaded_blocks) {
+std::unique_ptr<EquationScene> BuildTwoBlobSceneOfHeight(
+    ChamberSide chamber_side,
+    std::int32_t cell_count_z,
+    double water_height,
+    std::uint32_t max_loaded_blocks
+) {
   const double height = static_cast<double>(cell_count_z) * kBlobCellWidth;
   const BlobShape shape = {
       .chamber_side = chamber_side,
       .height = height,
-      .water_height = 0.75 * height,
+      .water_height = water_height,
   };
   const SceneSpec spec = {
       .distance_to_surface = ComputeDistanceToWaterAndChamber,
@@ -209,12 +217,13 @@ std::unique_ptr<EquationScene> BuildSealedBoxScene() {
 // gravity (every z face place has -g dt m/s before pressure), with kBlobChamberPressure carried by every chamber cell.
 // Null when a builder failed.
 std::unique_ptr<EquationScene> BuildTwoBlobScene(ChamberSide chamber_side) {
-  return BuildTwoBlobSceneOfHeight(chamber_side, kSceneCellCountAcross, 0);
+  return BuildTwoBlobSceneOfHeight(chamber_side, kSceneCellCountAcross, kBlobWaterHeight, 0);
 }
 
 std::unique_ptr<EquationScene>
 BuildLongTwoBlobScene(ChamberSide chamber_side, std::int32_t cell_count_z, std::uint32_t max_loaded_blocks) {
-  return BuildTwoBlobSceneOfHeight(chamber_side, cell_count_z, max_loaded_blocks);
+  const double height = static_cast<double>(cell_count_z) * kBlobCellWidth;
+  return BuildTwoBlobSceneOfHeight(chamber_side, cell_count_z, 0.75 * height, max_loaded_blocks);
 }
 
 // clang-tidy: a width, a pressure and a count of blocks; the names say which.
@@ -269,5 +278,55 @@ BuildSealedCubeScene(CubeLayout layout, double cell_width, double carried_pressu
   return scene;
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
+
+namespace {
+
+// The pressure of the sealed cube's analytic solution before its mean is taken out: 0.125 + 0.75 x Pa, at the centre
+// of cell place `place`.
+double ComputeCubeLinearPressure(const grid::GridTables& tables, std::uint32_t place) {
+  return 0.125 + (0.75 * grid::ComputeCellCenter(tables, grid::CellPlaceIndex{place}).x);
+}
+
+}  // namespace
+
+double ComputeMeanOverEquationCells(
+    const EquationScene& scene,
+    std::uint32_t equation_count,
+    std::span<const double> values_by_cell_place
+) {
+  const PressureArrays& arrays = ToPressureArrays(*scene.held.buffers);
+  double weighted_sum = 0.0;
+  double volume = 0.0;
+  for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
+    const CellEquation& cell = arrays.cell_equations.data()[equation];
+    weighted_sum += cell.filled_volume * values_by_cell_place[cell.cell_index.value];
+    volume += cell.filled_volume;
+  }
+  return weighted_sum / volume;
+}
+
+double ComputeSealedCubeShapeError(
+    const EquationScene& scene,
+    std::uint32_t equation_count,
+    std::span<const double> pressure_by_cell_place
+) {
+  const grid::GridTables tables = scene.test_grid.grid.tables(RunOn::kCpu);
+  const PressureArrays& arrays = ToPressureArrays(*scene.held.buffers);
+  std::vector<double> solved(pressure_by_cell_place.size(), 0.0);
+  std::vector<double> exact(pressure_by_cell_place.size(), 0.0);
+  for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
+    const std::uint32_t place = arrays.cell_equations.data()[equation].cell_index.value;
+    solved[place] = pressure_by_cell_place[place];
+    exact[place] = ComputeCubeLinearPressure(tables, place);
+  }
+  const double solved_mean = ComputeMeanOverEquationCells(scene, equation_count, solved);
+  const double exact_mean = ComputeMeanOverEquationCells(scene, equation_count, exact);
+  double largest_error = 0.0;
+  for (std::uint32_t equation = 0; equation < equation_count; ++equation) {
+    const std::uint32_t place = arrays.cell_equations.data()[equation].cell_index.value;
+    largest_error = std::max(largest_error, std::abs((solved[place] - solved_mean) - (exact[place] - exact_mean)));
+  }
+  return largest_error;
+}
 
 }  // namespace fluidity::pressure

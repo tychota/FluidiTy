@@ -7,9 +7,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <span>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "fluidity/base/run_on.h"
@@ -20,7 +18,6 @@
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
-#include "fluidity/pressure/air_pockets.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
@@ -29,6 +26,7 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/testing/blob_scenes.h"
+#include "fluidity/pressure/testing/coupling_scene_steps.h"
 #include "fluidity/pressure/testing/drop_scenes.h"
 #include "fluidity/pressure/testing/gas_and_layer_scenes.h"
 #include "fluidity/pressure/testing/held_values.h"
@@ -42,7 +40,6 @@ namespace {
 
 using GridBuilder = std::function<std::expected<grid::TestGrid, grid::GridFailure>(RunOn)>;
 
-constexpr std::size_t kPocketStorageCount = 8;  // Pockets the list of FindAirPockets has room for.
 constexpr Vec3 kGridOrigin = {.x = 0.0, .y = 0.0, .z = 0.0};
 
 // The builder of a grid of one size level: `cell_counts` cells of `cell_width` m from the origin.
@@ -331,45 +328,18 @@ std::unique_ptr<SceneRun> BuildSceneRun(const SceneRunSpec& spec) {
     return nullptr;
   }
   EquationScene& scene = *run->scene;
-  const grid::StaggeredGrid& staggered_grid = scene.test_grid.grid;
   if (spec.gas_pressure.has_value()) {
     run->gas = BuildGasArrays(scene, *spec.gas_pressure);
     if (!run->gas.has_value()) {
       return nullptr;
     }
   }
-  auto edge = BuildHeldFaceValues<std::uint8_t>(staggered_grid, std::uint8_t{1});
-  auto pocket_of_cell = BuildHeldCellValues<std::uint32_t>(staggered_grid, kNoAirPocket);
-  if (!edge.has_value() || !pocket_of_cell.has_value()) {
+  run->found_pockets = FindPocketsOfScene(scene, run->gas.has_value() ? &run->gas->holds_tracked_gas.values : nullptr);
+  if (run->found_pockets == nullptr) {
     return nullptr;
   }
-  run->edge_is_open_to_sky = std::move(*edge);
-  run->pocket_of_cell = std::move(*pocket_of_cell);
-  run->pocket_storage.resize(kPocketStorageCount);
-
-  const AirPocketSettings pocket_settings;
-  const AirPocketInputs pocket_inputs = {
-      .grid = &staggered_grid,
-      .blocks = staggered_grid.all_blocks(),
-      .geometry = scene.geometry,
-      .committed = nullptr,
-      .grid_edge_is_open_to_sky = &run->edge_is_open_to_sky.values,
-      .holds_tracked_gas = run->gas.has_value() ? &run->gas->holds_tracked_gas.values : nullptr,
-      .settings = pocket_settings,
-      .lightest_density = kEquationDensity,
-  };
-  const AirPocketArrays pocket_outputs = {
-      .pocket_of_cell = &run->pocket_of_cell.values,
-      .pocket_storage = std::span<AirPocket>(run->pocket_storage),
-  };
-  const std::expected<AirPockets, PressureFailure> pockets =
-      FindAirPockets(pocket_inputs, pocket_outputs, *scene.held.buffers);
-  if (!pockets.has_value()) {
-    return nullptr;
-  }
-  run->pockets = *pockets;
   run->inputs = scene.inputs();
-  run->inputs.air_pockets = &run->pockets;
+  run->inputs.air_pockets = &run->found_pockets->pockets;
   if (run->gas.has_value()) {
     run->inputs.gas_pressure_above_atmosphere = &run->gas->pressure_above_atmosphere.values;
     run->inputs.holds_tracked_gas = &run->gas->holds_tracked_gas.values;

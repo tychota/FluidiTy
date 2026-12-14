@@ -14,6 +14,7 @@
 #include "fluidity/base/axis.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/pressure/air_pockets.h"
 #include "fluidity/pressure/pressure_buffers.h"
@@ -27,7 +28,8 @@
 
 namespace fluidity::pressure {
 
-std::unique_ptr<ScenePockets> FindPocketsOfScene(EquationScene& scene) {
+std::unique_ptr<ScenePockets>
+FindPocketsOfScene(EquationScene& scene, const grid::CellValues<std::uint8_t>* holds_tracked_gas) {
   const grid::StaggeredGrid& staggered_grid = scene.test_grid.grid;
   auto edge = BuildHeldFaceValues<std::uint8_t>(staggered_grid, std::uint8_t{1});
   auto pocket_of_cell = BuildHeldCellValues<std::uint32_t>(staggered_grid, kNoAirPocket);
@@ -46,7 +48,7 @@ std::unique_ptr<ScenePockets> FindPocketsOfScene(EquationScene& scene) {
       .geometry = scene.geometry,
       .committed = nullptr,
       .grid_edge_is_open_to_sky = &found->edge_is_open_to_sky.values,
-      .holds_tracked_gas = nullptr,
+      .holds_tracked_gas = holds_tracked_gas,
       .settings = pocket_settings,
       .lightest_density = kEquationDensity,
   };
@@ -115,6 +117,11 @@ std::optional<SolvedScene> SolveAndCopyOut(
   solved.material_velocity_after_pressure = outputs.material_velocity;
   solved.sealed_gas_pressure = outputs.sealed_gas_pressure;
   solved.iteration_count = result->iteration_count;
+  solved.free_solid_push_count = static_cast<std::uint32_t>(equations->free_solid_pushes.size());
+  solved.max_volume_error_rate = result->report.max_volume_error_rate;
+  for (const PressureBlob& blob : result->blobs) {
+    solved.blob_pressure_offsets.push_back(blob.pressure_offset);
+  }
   return solved;
 }
 

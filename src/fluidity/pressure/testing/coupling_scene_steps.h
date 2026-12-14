@@ -36,6 +36,7 @@
 #include <span>
 #include <vector>
 
+#include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/pressure/air_pockets.h"
 #include "fluidity/pressure/pressure_equations.h"
@@ -89,16 +90,19 @@ struct ScenePockets {
 };
 
 // Runs FindAirPockets on the geometry of `scene` with the grid's edges open to the sky and no committed pockets, in the
-// layout of the scene's buffers. Give `&pockets` to EquationInputs::air_pockets. Null when a builder or FindAirPockets
-// failed (the failure is an EXPECT failure).
-std::unique_ptr<ScenePockets> FindPocketsOfScene(EquationScene& scene);
+// layout of the scene's buffers. Give `&pockets` to EquationInputs::air_pockets. `holds_tracked_gas` is the array of
+// the cells that hold tracked gas (1 in each), or null for none; it must outlive the result. Null when a builder or
+// FindAirPockets failed (the failure is an EXPECT failure).
+std::unique_ptr<ScenePockets>
+FindPocketsOfScene(EquationScene& scene, const grid::CellValues<std::uint8_t>* holds_tracked_gas = nullptr);
 
 // Builds the equations of `inputs` in the buffers of `scene`, solves them with `settings` into `outputs` and copies out
 // what the batched tolerance compares (SolvedScene): the discrete words are the counts of equations, connections and
 // blobs, the class of each blob, the blob of each equation, and, with `pockets`, the count of pockets, the first cell
 // place and class of each and the pocket of every cell place; the pressure of every cell place, the velocity of every
-// face place, the material velocities, the sealed gas pressures and the iteration count follow. Nothing when a stage
-// failed (an EXPECT failure).
+// face place, the material velocities, the sealed gas pressures, the iteration count, the count of free-solid pushes,
+// the report's largest volume error rate and the pressure offset of each blob follow. Nothing when a stage failed (an
+// EXPECT failure).
 std::optional<SolvedScene> SolveAndCopyOut(
     EquationScene& scene,
     const EquationInputs& inputs,
