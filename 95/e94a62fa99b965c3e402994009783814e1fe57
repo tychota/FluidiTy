@@ -1,0 +1,81 @@
+src/fluidity/pressure/cell_equation_math.test.cc
+  s_692660330c23af::t_3b66ac82fa50c3 97
+src/fluidity/pressure/coupled_pieces_steps.h
+  s_692660330c23af::t_8928c2c18c18f2 31-33,160,162,176,198,209
+src/fluidity/pressure/coupled_solve_pieces.sealed_gas.test.cc
+  s_692660330c23af::t_aab7a63ea19fbc 176,178-181,213-214
+src/fluidity/pressure/coupled_solve_steps.h
+  s_692660330c23af::t_415cf04eda947b 30,36-41,377,570,572,574-576,578,589,599-601,604,607-608,612-613,622
+src/fluidity/pressure/coupled_solve_steps.shared.gpu_compile.test.cu
+  s_692660330c23af::t_a124b151258b04 11-12,105-106,110
+src/fluidity/pressure/liquid_surface.distance.test.cc
+  s_692660330c23af::t_6cbba1a18accc0 1160-1164
+src/fluidity/pressure/open_sea.h
+  s_692660330c23af::t_96789005a768f3 136
+src/fluidity/pressure/pressure_ladder.test.cc
+  s_692660330c23af::t_3c1ecc18e9015b 349,769
+src/fluidity/pressure/pressure_ladder_steps.h
+  s_692660330c23af::t_cd4290be0b873c 592-594,602-605,607,609-613,615
+src/fluidity/pressure/pressure_solve.coupled.test.cc
+  s_692660330c23af::t_383528f7931608 274-275,291,294-295,421,443,447,453-454,474,477-478
+src/fluidity/pressure/smoothed_distance_math.h
+  s_692660330c23af::t_62e5252e9592ab 14-20
+src/fluidity/pressure/solve_batches.label_join.test.cc
+  s_692660330c23af::t_d21fe5cc0ebd78 349,355,398,479,481
+src/fluidity/pressure/solve_pieces_cpu.cc
+  s_692660330c23af::t_e8a8445fced56a 2262-2265,2285-2288,2290-2291,2295,2305,2335-2337,2620,2626-2628,2633-2634,2639-2641,2646
+src/fluidity/pressure/solve_pieces_gpu.cu
+  s_692660330c23af::t_3e6213346c997b 169,175,189-190,611,616,925
+src/fluidity/pressure/solve_pieces_gpu.h
+  s_692660330c23af::t_ba89ee2f98a294 24-26,41,65,76,144-145,192-196,198,200,208
+src/fluidity/pressure/solve_pieces_steps.h
+  s_692660330c23af::t_9a577f4de3f006 27-31,41,125-128,130-133,661,732-733,740,783,790,1451
+src/fluidity/pressure/solve_pieces_steps.shared.gpu_compile.test.cu
+  s_692660330c23af::t_303f52e8663617 8-11,126-127,129
+src/fluidity/pressure/surface_tension.h
+  s_692660330c23af::t_033e3304ef0514 6
+src/fluidity/pressure/surface_tension.test.cc
+  s_692660330c23af::t_e180ef8a618630 45-46
+src/fluidity/pressure/testing/label_join_reference.h
+  s_692660330c23af::t_37435ae1af43e5 22-23
+src/fluidity/pressure/testing/label_join_reference.test.cc
+  s_692660330c23af::t_0a2604ce1ca78a 387,398,404,447,472,485-486,505-506,518,535,544-545,547,554
+src/fluidity/pressure/testing/one_piece_scenes.h
+  s_692660330c23af::t_b2b51e9bb9734b 46
+src/fluidity/pressure/testing/scene_runs.cc
+  s_692660330c23af::t_ca0cacc392a1b0 58
+tests/pressure/coupled_pieces_steps_in_every_thread_order.test.cc
+  s_692660330c23af::t_fcdabd2111a72a 7,898-899,988-989,1021,1044,1077
+tests/pressure/coupled_solve_steps_in_every_thread_order.test.cc
+  s_692660330c23af::t_efe8150975ec60 20-21,674,679,914-915
+tests/pressure/equations_symmetric_and_positive.test.cc
+  s_692660330c23af::t_14a17aa26dd7ec 109-110,136,290-291,321,538-539
+tests/pressure/ladder_on_gpu.test.cc
+  s_692660330c23af::t_d45c3521253584 4-7,169,175,177,183,185
+tests/pressure/ladder_steps_in_every_thread_order.test.cc
+  s_692660330c23af::t_de0f107611cbc8 180-182,188,820-821,824-826,949,983-984,1003,1007,1014,1061,1063,1065
+tests/pressure/pressure_scenes_on_gpu.test.cc
+  s_692660330c23af::t_2ab503a7a483bf 5-20
+tests/pressure/pressure_solve_cases.test.cc
+  s_692660330c23af::t_5af803210c4d1d 1-3,118
+tests/pressure/pressure_solve_on_gpu.test.cc
+  s_692660330c23af::t_0ce0258236a02b 20-21,27
+tests/pressure/smoothed_distance.test.cc
+  s_692660330c23af::t_adc618d544121c 663-664
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "95e94a62fa99b965c3e402994009783814e1fe57",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
