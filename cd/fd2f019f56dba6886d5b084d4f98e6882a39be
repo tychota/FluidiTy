@@ -1,0 +1,29 @@
+src/fluidity/pressure/air_pockets.test.cc
+  s_692660330c23af::t_3d154df940b173 995-999,1018-1043
+src/fluidity/pressure/air_pockets_steps.h
+  s_692660330c23af::t_4fba6d8c0028d4 700-704,727-731
+src/fluidity/pressure/carried_pressure_cpu.cc
+  s_692660330c23af::t_06c5afe4d630fa 80
+src/fluidity/pressure/snapshot_range_cpu.cc
+  s_692660330c23af::t_8c12520109d53a 314
+src/fluidity/pressure/testing/corner_places_reference.test.cc
+  s_692660330c23af::t_a288bb91ff94a5 311-320,329-330
+src/fluidity/pressure/testing/curvature_cells_reference.test.cc
+  s_692660330c23af::t_9661d8b402febf 98-99
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "cdfd2f019f56dba6886d5b084d4f98e6882a39be",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
