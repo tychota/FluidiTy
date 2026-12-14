@@ -2,13 +2,11 @@
 // pressure/solve_batches_gpu.cu defines.
 //
 // Purpose: let pressure/solve_batches_cpu.cc fill the loaded piece of a batched GPU run from a whole array that stays
-// on
-//   the GPU, and add the members of a group inside one block on the GPU, without including a CUDA header.
+//   on the GPU, and add the members of a group inside one block on the GPU, without including a CUDA header.
 //
 // Idea: a batched GPU run keeps some whole arrays on the GPU (the pass 1 arrays and the solve's inputs) and some in
-// CPU
-//   memory (the solver's own per-place arrays). A whole array in CPU memory is gathered by the CPU into the copy buffer
-//   and sent as one slice, so only the loaded blocks cross; that needs no GPU function. A whole array on the GPU
+//   CPU memory (the solver's own per-place arrays). A whole array in CPU memory is gathered by the CPU into the copy
+//   buffer and sent as one slice, so only the loaded blocks cross; that needs no GPU function. A whole array on the GPU
 //   crosses nothing: one GPU function gathers it through the piece map, one thread for each loaded value, a thin loop
 //   over the per-item step CopyLoadedValueBytesAt of pressure/solve_batches_steps.h, which a CPU test replays for every
 //   thread block and thread. Each thread writes only the bytes of its own loaded value, so no value depends on the
@@ -60,7 +58,8 @@ RunOnCallStatus GatherBlocksIntoPieceOnGpu(
 // partial p, the sum of values[member_place[entry]] for entry from first_entry_of_partial[p] up to, not including,
 // first_entry_of_partial[p + 1], in that order, with one running sum from +0.0. One thread for each partial; a call
 // with no partial launches nothing. It waits for the GPU before it returns. The unit of a partial is the unit of the
-// values. Requires: the four arrays are GPU memory; first_entry_of_partial holds partial_count + 1 entries that do not
+// values.
+// Requires: the four arrays are GPU memory; first_entry_of_partial holds partial_count + 1 entries that do not
 //   decrease; member_place holds every entry below the last one, each a place that values holds; group_block_partials
 //   holds partial_count values.
 // Fails: kCallFailed  the launch did not start, or the GPU work failed

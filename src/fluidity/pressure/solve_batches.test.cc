@@ -304,6 +304,39 @@ TEST(BuildSolveBatchesMemoryEstimate, MatchesAllocatedBytes) {
   );
 }
 
+// The entry of `estimate` named `name`, or null.
+const MemoryEstimateEntry* FindEntryNamed(const std::vector<MemoryEstimateEntry>& estimate, std::string_view name) {
+  for (const MemoryEstimateEntry& entry : estimate) {
+    if (std::string_view(entry.name) == name) {
+      return &entry;
+    }
+  }
+  return nullptr;
+}
+
+// Checks that a GPU estimate lists the CPU array `name` as kCpu bytes and a CPU estimate does not.
+void CheckCpuArrayListedOnGpuOnly(std::string_view name, std::uint64_t expected_bytes) {
+  const std::vector<MemoryEstimateEntry> cpu_estimate =
+      BuildSolveBatchesMemoryEstimate(RunOn::kCpu, kBlockCount, kLoadedBlocks);
+  const std::vector<MemoryEstimateEntry> gpu_estimate =
+      BuildSolveBatchesMemoryEstimate(RunOn::kGpu, kBlockCount, kLoadedBlocks);
+  EXPECT_EQ(FindEntryNamed(cpu_estimate, name), nullptr) << name;
+  const MemoryEstimateEntry* const entry = FindEntryNamed(gpu_estimate, name);
+  ASSERT_NE(entry, nullptr) << name;
+  EXPECT_EQ(entry->where, MemoryWhere::kCpu) << name;
+  EXPECT_EQ(entry->given_count * entry->bytes_each, expected_bytes) << name;
+}
+
+// The CPU arrays of a GPU run, pieces of the CPU run memory: the border list and the piece map (16 block indexes of 4
+// bytes each) and the begin offsets (17 entries of 4 bytes).
+TEST(BuildSolveBatchesMemoryEstimate, CpuArrays_AreListedOnGpuOnly) {
+  constexpr std::uint64_t kBlockIndexArrayBytes = std::uint64_t{kLoadedBlocks} * sizeof(std::uint32_t);
+  constexpr std::uint64_t kBeginOffsetArrayBytes = (std::uint64_t{kLoadedBlocks} + 1) * sizeof(std::uint32_t);
+  CheckCpuArrayListedOnGpuOnly("pressure: solve batches CPU border list", kBlockIndexArrayBytes);
+  CheckCpuArrayListedOnGpuOnly("pressure: solve batches CPU piece map", kBlockIndexArrayBytes);
+  CheckCpuArrayListedOnGpuOnly("pressure: solve batches CPU begin offsets", kBeginOffsetArrayBytes);
+}
+
 TEST(BuildSolveBatches, IntoRunMemory_HandsOutExactlyTheEstimate) {
   RunMemory run_memory = BuildRunMemoryOfEstimate(kBlockCount, kLoadedBlocks, 0);
   const std::expected<SolveBatches, PressureFailure> batches =

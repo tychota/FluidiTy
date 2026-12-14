@@ -416,20 +416,17 @@ TEST(WriteBatchGroups, OnGpu_ItemsOfLoadedBlocksInPieceOrder) {
         ReadSolveCopyReport(*gpu_scene.batches).bytes_to_processor,
         (std::uint64_t{*gpu_count} + loaded_block_count + 1) * sizeof(std::uint32_t)
     );
-    const std::vector<std::uint32_t> gpu_begin_values = ReadAll(gpu_begin);
-    const std::vector<std::uint32_t> cpu_begin_values = ReadAll(cpu_begin);
-    EXPECT_EQ(
-        std::vector<std::uint32_t>(gpu_begin_values.begin(), gpu_begin_values.begin() + loaded_block_count + 1),
-        std::vector<std::uint32_t>(cpu_begin_values.begin(), cpu_begin_values.begin() + loaded_block_count + 1)
-    ) << "batch "
-      << batch;
-    const std::vector<std::uint32_t> gpu_item_values = ReadAll(gpu_items);
-    const std::vector<std::uint32_t> cpu_item_values = ReadAll(cpu_items);
-    EXPECT_EQ(
-        std::vector<std::uint32_t>(gpu_item_values.begin(), gpu_item_values.begin() + *gpu_count),
-        std::vector<std::uint32_t>(cpu_item_values.begin(), cpu_item_values.begin() + *cpu_count)
-    ) << "batch "
-      << batch;
+    // The loaded begin offsets and items are the first loaded_block_count + 1 and *count entries of each array.
+    std::vector<std::uint32_t> gpu_begin_values = ReadAll(gpu_begin);
+    std::vector<std::uint32_t> cpu_begin_values = ReadAll(cpu_begin);
+    gpu_begin_values.resize(std::size_t{loaded_block_count} + 1);
+    cpu_begin_values.resize(std::size_t{loaded_block_count} + 1);
+    EXPECT_EQ(gpu_begin_values, cpu_begin_values) << "batch " << batch;
+    std::vector<std::uint32_t> gpu_item_values = ReadAll(gpu_items);
+    std::vector<std::uint32_t> cpu_item_values = ReadAll(cpu_items);
+    gpu_item_values.resize(*gpu_count);
+    cpu_item_values.resize(*cpu_count);
+    EXPECT_EQ(gpu_item_values, cpu_item_values) << "batch " << batch;
 
     // The read back: the loaded items change to 5000 + loaded index, and only the range's blocks' items come back.
     std::vector<std::uint32_t> changed_items(std::size_t{kMaxLoadedBlocks} * 5, 0);
@@ -442,6 +439,7 @@ TEST(WriteBatchGroups, OnGpu_ItemsOfLoadedBlocksInPieceOrder) {
         BuildBufferHolding(RunOn::kCpu, std::vector<std::uint32_t>(groups.items.size(), 0));
     Buffer<std::uint32_t> gpu_whole =
         BuildBufferHolding(RunOn::kCpu, std::vector<std::uint32_t>(groups.items.size(), 0));
+    ResetSolveCopyReport(*cpu_scene.batches);
     ASSERT_TRUE(ReadBatchGroups(changed_cpu_items, cpu_begin, *cpu_scene.batches, cpu_whole, whole_begin).has_value());
     ResetSolveCopyReport(*gpu_scene.batches);
     ASSERT_TRUE(ReadBatchGroups(changed_gpu_items, gpu_begin, *gpu_scene.batches, gpu_whole, whole_begin).has_value());
@@ -449,9 +447,11 @@ TEST(WriteBatchGroups, OnGpu_ItemsOfLoadedBlocksInPieceOrder) {
     const grid::CellBlockRange range = gpu_scene.batches->range(batch);
     const std::uint64_t range_items =
         groups.begin_of_block[range.first_block + range.block_count] - groups.begin_of_block[range.first_block];
+    // The loaded begin offsets are built on the CPU, so only the range's items come back, as on the CPU.
+    EXPECT_EQ(ReadSolveCopyReport(*gpu_scene.batches).bytes_from_processor, range_items * sizeof(std::uint32_t));
     EXPECT_EQ(
         ReadSolveCopyReport(*gpu_scene.batches).bytes_from_processor,
-        (range_items + range.block_count + 1) * sizeof(std::uint32_t)
+        ReadSolveCopyReport(*cpu_scene.batches).bytes_from_processor
     );
     WriteResultDigest(
         "WriteBatchGroups on the GPU, batch " + std::to_string(batch),
@@ -504,8 +504,8 @@ TEST(WriteBatchValues, OnGpuWithTheLoadedArrayInCpuMemory_IsBadInput) {
 // The partials of 64 groups-in-blocks of the second GPU function, against the left-to-right sum on the CPU, bit for
 // bit. Partial p has 1 + (p * 5) % 9 members: the places of block p at stride 7 from place p % 11 (not ascending once
 // the stride wraps the block), and the values alternate between 1e16 and magnitudes near 1, so the order of the
-// additions shows in the bits. NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands
-// to a branch.
+// additions shows in the bits.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(WriteGroupPartialsOnGpu, OnGpu_MatchesTheLeftToRightSum) {
   constexpr std::uint32_t kPartialCount = 64;
   constexpr std::uint32_t kPlacesInBlock = 64;

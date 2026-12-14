@@ -155,7 +155,7 @@ class SolveBatches {
 // counted as a kGivenCount entry of exact bytes, so the sum does not depend on the counts of the scene.
 //
 // Method: entries, grouped as follows (the sum does not depend on the order, and the builder takes its pieces in the
-//   order of its own steps: the loaded grid's builder buffers, its tables, the border search, then 3 to 7):
+//   order of its own steps: the loaded grid's builder buffers, its tables, the border search, then 3 to 8):
 //   1 "pressure: solve batches loaded grid": one entry for each entry of
 //     grid::BuildGridMemoryEstimate(run_on, 1, max_loaded_blocks), with its kind of memory and its exact bytes (the
 //     builder buffers lent to the loaded grid are among them). No entry starts with "grid:", so that none reads as
@@ -171,7 +171,11 @@ class SolveBatches {
 //     the 80 bytes of a CellConnection (the copy buffer is sized for the largest streamed struct, and
 //     the connections stream whole, as a group of items for each block, through WriteBatchGroups and ReadBatchGroups);
 //   7 "pressure: solve batches order buffers", MemoryWhere::kRunOn: the exact bytes of ComputeOrderBuffersSize(run_on)
-//     at max_loaded_blocks.
+//     at max_loaded_blocks;
+//   8 only when run_on is RunOn::kGpu (a CPU run does not use them), MemoryWhere::kCpu, pieces of the CPU run memory
+//     that the copies of a GPU run read and write: "pressure: solve batches CPU border list" and "... CPU piece map",
+//     one block index (4 bytes) per loaded block each, and "... CPU begin offsets", max_loaded_blocks + 1 entries of
+//     4 bytes.
 // Border lists: no list of a batch's border is stored. A batch's stacked border is found again at its load with the
 //   two border buffers (3), because the search is deterministic and gives the set the cut used. The 8 bytes per block
 //   of entry 5 hold the ranges only; they cannot bound the border entries in general (a column of one-block layers cut
@@ -182,9 +186,6 @@ class SolveBatches {
 //   in a piece of 512), the copy buffer (307,200 bytes) and the loaded grid's own CPU entries (the builder cell ids,
 //   8,192 bytes, and the piece map, 64 bytes), and a CPU run reserves the sum of both kinds.
 // Not listed: the driver's stack of the GPU border search (grid::BuildBorderSearchStackEstimate), which the step adds.
-//   Also not listed: in a GPU run, three CPU arrays of 4 bytes for each loaded block (about 12 bytes in all for each;
-//   the border list, the piece map and the begin offsets of the group copies), which BuildSolveBatches takes from the
-//   heap, so nothing allocates after it.
 // Requires: max_cell_blocks and max_loaded_blocks as BuildSolveBatches states them; otherwise the list is the one for
 //   those numbers and the builder fails with kBadInput.
 // Fails: never.
@@ -294,21 +295,21 @@ LoadSolveBatch(const std::atomic<bool>* cancel_requested, std::uint32_t batch, S
 //     (the bound grid's block count); a loaded array when it holds at least max_loaded_blocks() * values_per_block.
 //     Otherwise kBadInput, with magnitude the values needed and limit the values the array holds.
 //   The loaded array is on batches.run_on(); the whole array is on batches.run_on() or in CPU memory (else kBadInput),
-//   and
-//     the two are different arrays (else kBadInput).
+//   and the two are different arrays (else kBadInput).
 //   kBadInput also when no batch is loaded, whether none was loaded yet or a failed ApplySolveBatches dropped it.
 //   GPU runs: a run on RunOn::kGpu works as follows. A whole array in CPU memory crosses as the loaded blocks only
-//   (never
-//     the whole array): WriteBatchValues gathers them into the copy buffer and sends one slice of loaded_block_count *
-//     values_per_block * sizeof(Value) bytes, counted as bytes_to_processor; ReadBatchValues reads back the range's one
-//     slice of block_count * values_per_block * sizeof(Value) bytes, counted as bytes_from_processor. A whole array on
-//     the GPU crosses nothing: WriteBatchValues gathers it by one GPU function through the piece map and
-//     ReadBatchValues copies the range's slice on the GPU, both counted as bytes_within_processor and neither as a
-//     crossing. The groups below stream from CPU memory only: their whole items and whole begin offsets are in CPU
-//     memory and their loaded arrays on the GPU (a whole array on the GPU is kBadInput for them). A CPU run has no
-//     other processor: its whole and loaded arrays are in CPU memory.
+//     (never the whole array): WriteBatchValues gathers them into the copy buffer and sends one slice of
+//     loaded_block_count * values_per_block * sizeof(Value) bytes, counted as bytes_to_processor; ReadBatchValues
+//     reads back the range's one slice of block_count * values_per_block * sizeof(Value) bytes, counted as
+//     bytes_from_processor. A whole array on the GPU crosses nothing: WriteBatchValues gathers it by one GPU function
+//     through the piece map and ReadBatchValues copies the range's slice on the GPU, both counted as
+//     bytes_within_processor and neither as a crossing. The groups below stream from CPU memory only: their whole
+//     items and whole begin offsets are in CPU memory and their loaded arrays on the GPU (a whole array on the GPU is
+//     kBadInput for them). A CPU run has no other processor: its whole and loaded arrays are in CPU memory.
 //   Counting: bytes_to_processor counts a write whatever the processor, a CPU run included: it says what a GPU run
-//     would move, so a CPU run measures the traffic of the same solve. Nothing allocates in these paths.
+//     would move, so a CPU run measures the traffic of the same solve. For every copy the CPU form and the GPU form
+//     count the same bytes (batch_loads, sweep_count, border bytes, and the values and begin offsets of each copy).
+//     Nothing allocates in these paths.
 //   Streamed types: the copies are instantiated for double, std::uint8_t, std::uint32_t, CellEquation,
 //     MaterialBoundary, BlockingMaterialFace, CellLiquidMoments, CellGeometry and CellConnection, each of at most 80
 //     bytes (the size bound of the copy buffer, the bytes of a CellConnection). A CellConnection streams as a group
@@ -321,8 +322,8 @@ LoadSolveBatch(const std::atomic<bool>* cancel_requested, std::uint32_t batch, S
 // Whole array -> the loaded array of the batch last loaded: every loaded block, in piece order. A whole array in CPU
 // memory is gathered into the copy buffer block by block and sent with one slice WriteBuffer, counted as
 // bytes_to_processor. A whole array on the run's processor (a GPU run) is gathered by one GPU function through the
-// piece map, one thread for each loaded value, and counted as bytes_within_processor. Fails: kBadInput,
-// kRunOnCallFailed as above; the failure of a buffer copy as ToPressureFailure maps it. On failure
+// piece map, one thread for each loaded value, and counted as bytes_within_processor.
+// Fails: kBadInput, kRunOnCallFailed as above; the failure of a buffer copy as ToPressureFailure maps it. On failure
 //   `loaded` is unspecified and the report is unchanged.
 template <BufferValue Value>
 std::expected<void, PressureFailure> WriteBatchValues(
@@ -337,7 +338,8 @@ std::expected<void, PressureFailure> WriteBatchValues(
 // grids: in the whole grid it starts at range_in_whole_grid().first_block, and in the piece, which lists its blocks in
 // the whole grid's order with the border blocks below the range before it, at range().first_block. Border blocks are
 // never written back: a value of a block outside the range belongs to another batch, and writing it would overwrite
-// that batch's result. Fails: as WriteBatchValues. On failure `whole` is unspecified and the report is unchanged.
+// that batch's result.
+// Fails: as WriteBatchValues. On failure `whole` is unspecified and the report is unchanged.
 template <BufferValue Value>
 std::expected<void, PressureFailure> ReadBatchValues(
     const Buffer<Value>& loaded,
@@ -366,12 +368,13 @@ std::expected<std::uint32_t, PressureFailure> WriteBatchGroups(
     Buffer<std::uint32_t>& loaded_begin_of_block
 );
 
-// Loaded -> whole for the range blocks' items only, as one slice of items, counted as bytes_from_processor; a GPU run
-// also reads back the range's loaded begin offsets (block count + 1 entries) and counts their bytes. Items never move
-// between blocks: the whole begin offsets must give each range block the same item count as the loaded ones (else
-// kBadInput), so the whole begin offsets are read and never written. Fails: as WriteBatchGroups, and kBadInput for a
-// range block whose item count differs between the two begin offsets.
-//   On failure `whole` is unspecified and the report is unchanged.
+// Loaded -> whole for the range blocks' items only, as one slice of items, counted as bytes_from_processor (no begin
+// offset is counted: a GPU run builds the loaded begin offsets from the whole ones through the piece map, as
+// WriteBatchGroups does, so no offset crosses back). Items never move between blocks: the whole begin offsets must
+// give each range block the same item count as the loaded ones (else kBadInput), so the whole begin offsets are read
+// and never written.
+// Fails: as WriteBatchGroups, and kBadInput for a range block whose item count differs between the two begin
+//   offsets. On failure `whole` is unspecified and the report is unchanged.
 template <BufferValue Value>
 std::expected<void, PressureFailure> ReadBatchGroups(
     const Buffer<Value>& loaded,
