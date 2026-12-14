@@ -1,0 +1,21 @@
+src/fluidity/pressure/liquid_surface.h
+  s_692660330c23af::t_b14cf7d7e6ff72 10-14,29-30,158-163,169-170,183-185,199-200,215-216,251-253,288-292,305-317
+src/fluidity/pressure/material_boundary.h
+  s_692660330c23af::t_65dd81b5ccbe0f 63-64,94-98,100-107,152-154,177-180
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "2dbe8f5f6ca869d48ea51356b5ee9a087da93813",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
