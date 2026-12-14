@@ -1,0 +1,59 @@
+src/fluidity/pressure/air_pockets.h
+  s_692660330c23af::t_4caf20ae78e9b1 204-209,249
+src/fluidity/pressure/air_pockets_cpu.cc
+  s_692660330c23af::t_1b58cfa8967cc4 258
+src/fluidity/pressure/flow_imbalance.h
+  s_692660330c23af::t_063a5168326752 59-60,66
+src/fluidity/pressure/material_boundary.h
+  s_692660330c23af::t_1ad7861c78f013 122-124,175-177
+src/fluidity/pressure/material_boundary.no_gpu.test.cc
+  s_692660330c23af::t_69c1f07aa1f1e1 53-54
+src/fluidity/pressure/material_boundary_cpu.cc
+  s_692660330c23af::t_1cfd4350c27657 21,194-195,302-304,308-309,367-375,383-386,395,403-405,417-421,433,441,450-451
+src/fluidity/pressure/pressure_buffers_access.h
+  s_692660330c23af::t_d363eaaec4cf81 320-321
+src/fluidity/pressure/pressure_equations.h
+  s_692660330c23af::t_cb9c4c09f311b4 263-269,337-338
+src/fluidity/pressure/pressure_ladder.h
+  s_692660330c23af::t_34859d8b8015a9 82-83,185-186,262-263
+src/fluidity/pressure/pressure_ladder_cpu.cc
+  s_692660330c23af::t_87426135c5be56 3580-3584
+src/fluidity/pressure/pressure_memory_estimate.test.cc
+  s_692660330c23af::t_64ccf5c436518c 5,18-23,25,27,29-30,32-34,758-792
+src/fluidity/pressure/pressure_solve.h
+  s_692660330c23af::t_212eb008541405 198-203,240-241
+src/fluidity/pressure/pressure_solve.no_gpu.test.cc
+  s_692660330c23af::t_9c95080648cb36 52-79
+src/fluidity/pressure/pressure_solve_cpu.cc
+  s_692660330c23af::t_9c22f1527cf3dd 2464-2465
+src/fluidity/pressure/pressure_stack_gpu.h
+  s_692660330c23af::t_722d1f061cdda8 12-14
+src/fluidity/pressure/solve_batches.copies.test.cc
+  s_692660330c23af::t_8ac30ffbaed64c 391-416,648-665
+src/fluidity/pressure/solve_batches.h
+  s_692660330c23af::t_455ac1f10aee10 79-81,205-207,380-385,402-407
+src/fluidity/pressure/solve_batches_cpu.cc
+  s_692660330c23af::t_890865669f9581 998-1023,1062-1064,1112-1116,1119,1165-1171,1174-1175,1178,1224-1228
+src/fluidity/pressure/solve_batches_gpu.h
+  s_692660330c23af::t_682ff984434756 57-60
+src/fluidity/pressure/volume_correction.h
+  s_692660330c23af::t_f8c4fb4d958cce 87-93,125
+tests/pressure/equations_in_batches_on_gpu.test.cc
+  s_692660330c23af::t_a5eee2a1318c29 136,141,173-176,187-206
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "c62c7fa2328869fa01e249d3a24743217ee54516",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
