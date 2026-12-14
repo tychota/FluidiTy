@@ -5255,6 +5255,14 @@ layout (`RunMode::kBatchedWithSolvesInPieces`) the state and the geometry stay w
 of the solver live in CPU memory. A solve batch is a range of consecutive cell blocks with its border blocks
 (@sec-cell-blocks, @sec-particle-copies), loaded to the processor to do one share of one sweep and then copied back.
 
+*As built.* The text of this section is the design of the batched layout, the form that streams every array through
+the loaded batch. The code does less. In a run on the CPU the passes compute on the whole CPU arrays and the copy
+report counts only what goes through the loaded batch (Ruling 113 of the pressure module); only the check of step 21 is
+a real sweep over the batches, and every other piece computes on the whole arrays with no sweep (Ruling 114). On the
+GPU every batched pass returns `kRunOnCallFailed`, except the copies of the solve batches and the search for the
+boundaries between two liquids (Ruling 119). The streaming described below, with its sweeps and its bytes for each
+cell, is therefore the form that is deferred for the GPU.
+
 *What stays on the processor, and what is copied.* The geometry of the first pass of the snapshot (corner and centre
 distances, `CellGeometry`, `FacePieceGeometry`, the distances at curvature points, the distances of each material,
 `CellEighthGeometry`, `FacePieceCentre`), the inputs of the step's solve (the velocity before pressure, the cell
