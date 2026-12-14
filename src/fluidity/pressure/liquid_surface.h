@@ -11,8 +11,8 @@
 //   steps are in pressure/distance_to_surface_steps.h). The values of a curvature record are another kind of distance:
 //   the smoothed particle distance (pressure/smoothed_distance_math.h), the weighted centre of the liquid within 4
 //   widths turned into a distance in [-h, h] with h = 4 widths, so they have no cap of their own. Every liquid cell
-//   holds particles, so the distance comes from
-//   particles everywhere. A particle counts as a ball of radius particle_radius_in_cell_widths times the width of its
+//   holds particles, so the distance comes from particles
+//   everywhere. A particle counts as a ball of radius particle_radius_in_cell_widths times the width of its
 //   own size level: particles are sized to their cell (8 per cell, rest volume (w/2)^3), so one radius in metres would
 //   leave the corners of big cells uncovered, while with 0.5 the corner of a cell, sqrt(3) w / 4 < w / 2 from its
 //   nearest own particle, never reads as air. A corner value is a function of position, so it is written at every

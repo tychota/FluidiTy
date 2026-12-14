@@ -607,7 +607,7 @@ TEST(CoupledSolve, OperatorTerms_EveryThreadOrder_MatchTheCpuProduct) {
   }
 }
 
-TEST(CoupledSolve, CorrectionOutputsAndRows_EveryThreadOrder_MatchTheCpuSolve) {
+TEST(CoupledSolve, CorrectionOutputsAndEquations_EveryThreadOrder_MatchTheCpuSolve) {
   const std::vector<std::unique_ptr<Built>> all = BuildAll();
   for (const std::unique_ptr<Built>& built : all) {
     ASSERT_TRUE(built->equations.has_value()) << built->scene->name;
@@ -886,7 +886,7 @@ TEST(CoupledSolve, SealedGasTermsFailure_LowestCellWins_InEveryOrder) {
   );
 }
 
-TEST(CoupledSolve, SealedGasPressureAndRowFailures_LowestBlobWins_InEveryOrder) {
+TEST(CoupledSolve, SealedGasPressureAndEquationFailures_LowestBlobWins_InEveryOrder) {
   const std::vector<std::unique_ptr<Built>> all = BuildAll();
   const Built& built = *all[4];  // two blobs over one body
   ASSERT_TRUE(built.equations.has_value());

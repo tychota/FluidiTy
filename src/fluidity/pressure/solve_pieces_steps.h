@@ -1448,7 +1448,7 @@ FLUIDITY_CPU_AND_GPU inline std::uint32_t ComputeWorstCandidateAt(
 // Offers the failure of the weighted value of the equation `equation_index` (a value that is not finite in a kSealed
 // blob, at the cell, in pass kPassSolveCells) and writes nothing: the weighted values are never stored. The run
 // partials of the blob means sum filled_volume x value (ComputeWeightedRunPartialOfBlobAt) straight from the input, so
-// no array holds them and no solve vector is borwas_applied. The value is the equation's carried pressure
+// no array holds them and no solve vector is borrowed. The value is the equation's carried pressure
 // (ValueSource::kCarriedPressure) or `values` at its cell place.
 FLUIDITY_CPU_AND_GPU inline OfferedFailure CheckWeightedValueAt(
     const EquationArrays& arrays,

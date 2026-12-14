@@ -12,8 +12,7 @@
 // Uses:    CPU-only guard (base/cpu_only.h), RunMemory (base/run_memory.h), CellValues, FaceValues
 //          (grid/grid_values.h), StaggeredGrid (grid/staggered_grid.h)
 // Used by: the tests of the solve pieces (pressure/flow_imbalance.test.cc, pressure/coupled_solve_pieces.test.cc), and
-// the
-//          scene support of the pressure tests (scene_runs, coupling_scene_steps, dense_reference)
+//          the scene support of the pressure tests (scene_runs, coupling_scene_steps, dense_reference)
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure-solve>
 
 #pragma once

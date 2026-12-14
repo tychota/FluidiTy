@@ -278,10 +278,10 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalance(
 );
 
 // The stop rule of CheckFlowImbalance above with the pressure of each sealed gas blob given, in `sealed_gas_pressure`
-// (Pa above the atmosphere, entries [0, sealed_gas_blob_count)), instead of recovered from `pressure`. The cells' rows
-// and the material velocities are as in the form above (the material faces' flow is recovered from `pressure`); each
-// blob row is blob_error = inflow_after + heat_volume_rate + boundary_volume_rate - S_j (q_j - c_j) with q_j =
-// sealed_gas_pressure[j], checked against settings.max_volume_error_rate x gas_volume, and
+// (Pa above the atmosphere, entries [0, sealed_gas_blob_count)), instead of recovered from `pressure`. The cells'
+// equations and the material velocities are as in the form above (the material faces' flow is recovered from
+// `pressure`); each blob's equation is blob_error = inflow_after + heat_volume_rate + boundary_volume_rate -
+// S_j (q_j - c_j) with q_j = sealed_gas_pressure[j], checked against settings.max_volume_error_rate x gas_volume, and
 // max_sealed_gas_volume_error_rate is the largest |blob_error| over gas_volume. The norm rule, when it applies, uses
 // the right side of the equations as the form above does: the build's, which holds g r_j / D_j of the elimination of
 // each blob, so this form accepts as SolvePressure's form does.

@@ -5257,8 +5257,9 @@ of the solver live in CPU memory. A solve batch is a range of consecutive cell b
 
 *As built.* The text of this section is the design of the batched layout, the form that streams every array through
 the loaded batch. The code does less. In a run on the CPU the passes compute on the whole CPU arrays and the copy
-report counts only what goes through the loaded batch (Ruling 113 of the pressure module); only the check of step 21 is
-a real sweep over the batches, and every other piece computes on the whole arrays with no sweep (Ruling 114). On the
+report counts only what goes through the loaded batch (Ruling 113 of the pressure module); of the public solve pieces
+only the check of step 21 sweeps the batches, and the other batched passes load the batches in sweeps but compute on
+the whole CPU arrays (Ruling 114). On the
 GPU every batched pass returns `kRunOnCallFailed`, except the copies of the solve batches and the search for the
 boundaries between two liquids (Ruling 119). The streaming described below, with its sweeps and its bytes for each
 cell, is therefore the form that is deferred for the GPU.

@@ -279,13 +279,18 @@ struct PressureEquations {
 // Requires: `buffers` was built for at least as many blocks as the grid has; the grid, the buffers and every array are
 //   on one processor, which can run, and not changed during the call; the arrays are bound to the grid's version and
 //   block count.
+// Host memory: the CPU build allocates nothing after the checks. A GPU build with free solids still allocates five
+//   host lists on each build: the first equation of each cell block, read back from the GPU, and the four lists of
+//   BuildFreeSolidLists. With exceptions off, a failed allocation ends the program. (Parked: removing them needs
+//   five more buffer entries and a BuildFreeSolidLists that writes into given arrays, and the GPU path is unrun.)
 // Checks, in this order: the pointers and scalar inputs; the pairing of the gas group (kBadInput); the range; the
 //   geometry's validity mark; the grid version and block count of every array and of the buffers, and the sizes of the
 //   buffers' arrays, and on a CPU grid the order and range of the material boundaries; the material-face list; on a
 //   CPU grid, the blob indices and first cells of the sealed gas blobs (kBadInput); the processor; in the batched
 //   layout, that the batches were cut for the grid (kRunOnCallFailed on a GPU, kWrongStageOrder, kWrongGridVersion,
 //   kBadInput); the number of free solids and the size of their motion before pressure (on a GPU grid these two
-//   checks run before the launch that checks the material-boundary list). All of them run before the first write,
+//   checks run before the launch that checks the material-boundary list); the number of air pockets (kBadInput, on both
+//   processors, after all the checks above and before the first write). All of them run before the first write,
 //   except the value checks of each blocking-material face (area, mass, finite values, a solved end), which run in its
 //   pass after the balances are written (a failed build leaves the outputs unspecified). The face list's own checks
 //   (fit, range, order) run with the array sizes. On a GPU grid the order and range of the material boundaries are
@@ -315,13 +320,13 @@ struct PressureEquations {
 //                          size other than 0 or 6 per free solid; a null bulk_stiffness; the buffers' blob arrays
 //                          smaller than the cell places. face_piece_index or cell_index is the first failing piece or
 //                          cell; for a free solid or a push the magnitude is its index; more air pockets than
-//                          group_totals holds, max_cells (a valid list of pockets cannot: the build writes the pocket
-//                          pressures there, so it allocates nothing). On a GPU call also (these limits do not exist on
-//                          the CPU): more joins of free solids than the buffers' connection_pairs hold, 2 x
-//                          max_face_pieces (a join is a pair of consecutive pushes of one solid, equal pairs allowed,
-//                          so a long push list can exceed it); more material boundaries than the buffers'
-//                          material_boundaries hold, one for each face place (a sorted list in range cannot). The
-//                          magnitude is the count
+//                          group_totals holds, max_cells, on both processors (a valid list of pockets cannot; the
+//                          magnitude is the pocket count; the pocket pressures are written there). On a GPU call also
+//                          (these limits do not exist on the CPU): more joins of free solids than the buffers'
+//                          connection_pairs hold, 2 x max_face_pieces (a join is a pair of
+//                          consecutive pushes of one solid, equal pairs allowed, so a long push list can exceed it);
+//                          more material boundaries than the buffers' material_boundaries hold, one for each face
+//                          place (a sorted list in range cannot). For these two limits the magnitude is the count
 //        kPressureLawOutOfRange  the bulk stiffness of a cell that holds liquid or gas is not above 0; cell_index
 //                          is the first such cell, the magnitude the value
 //        kWrongStageOrder  the geometry's step_try is 0, or the mark kept beside its arrays is another try's; in the

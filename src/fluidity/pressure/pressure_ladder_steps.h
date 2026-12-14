@@ -589,9 +589,9 @@ FLUIDITY_CPU_AND_GPU constexpr double ComputeResultLessMean(double correction, d
 }
 
 // Solves L L^T x = b in place for the unknowns of one blob, with the Cholesky factor `factor` that
-// ComputeCholeskyFactorInPlace left (unknown_count x unknown_count, lower triangle, matrix_row-major): forward
-// substitution L y = b, then backward substitution L^T x = y, each with one running sum in ascending index of the other
-// unknown.
+// ComputeCholeskyFactorInPlace left (unknown_count x unknown_count, lower triangle, stored matrix row by matrix row):
+// forward substitution L y = b, then backward substitution L^T x = y, each with one running sum in ascending index of
+// the other unknown.
 //
 // Units: values hold the errors (m3/s) on entry and the corrections (Pa) on return; the factor is in the square root
 //   of m3/(Pa s).

@@ -2262,7 +2262,8 @@ struct SealedGasRates {
 // null: recover it), and the volume error of its equation from `velocity` (ComputeSealedGasEquationOfBlob), the worst
 // rate (the lowest blob among equal rates) and whether a blob is above its limit. The CPU half of the pass; the GPU
 // half is ComputeRatesOfSealedGasBlobsOnGpu. clang-tidy: the pressure and the velocity are two arrays of the call,
-// named for what they hold. NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// named for what they hold.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 std::expected<SealedGasRates, PressureFailure> ComputeRatesOfSealedGasBlobs(
     const PressureEquations& equations,
     const double* pressure,
