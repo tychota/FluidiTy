@@ -82,6 +82,13 @@ its last lines).
   fix wave over all findings (Opus or Sonnet per kind, FluidiTy-rebuild), one scoped re-review, full gate + push,
   CI read once; then planning files (design 05 Rulings 11+, Ruling 119 deferral as known open, as-built list
   task-83-asbuilt.md), "Rulings I made" list for the owner, delete the workspace.
+  State 2026-12-14 (closed): MODULE 5 COMPLETE and PUSHED (rebuild 617d8bb1..c4f976ff, full gate PASS each push).
+  Final review in five Opus areas (0 Critical, 21 Important, 58 Minor), one Sonnet fix wave (b7bb2833..a336600e),
+  residual cleanup e476c056, Windows C4244 fix c4f976ff (CI 49327264584 at b7bb2833 was red on Windows only). Rulings
+  121-125 in the ledger. Design 05 section 12 "As built (2026-12-14)" committed on rebuild-planning (dc1515e0) with
+  the known-open list (Ruling 119 deferral, P-final-B7, P-final-m7, P-final-wrap, P81-time, P82-m2, P-gate-m2..m4 and
+  the "can wait" parks). Workspace kept (Ruling 125). Next module: start from a new resume card; read CI of c4f976ff
+  first (Windows was the only red).
 - A subagent once stopped on an API access error (oauth_org_not_allowed, 403); a fresh agent finished from its tree.
 - Owner questions: none open (colima and cuda-skip settled 2026-12-08).
 - Machine: colima VM 4 CPUs / 6 GiB (vz, virtiofs) on 18 GB; one CUDA gate at a time (Ruling 27); gate in FluidiTy-rebuild (warm).
