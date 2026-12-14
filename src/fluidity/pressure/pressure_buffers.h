@@ -240,11 +240,13 @@ void ResetSolveCopyReport(PressureBuffers& buffers);
 //   the piece buffers' are bound to piece.grid() (FindLiquidSurface binds them). Both buffers on one processor
 //   (a debug assertion, not an error). The piece buffers, the whole buffers and the piece are not changed during
 //   the call.
-// Fails: kBadInput          the piece buffers are not in the one-piece layout (max_loaded_blocks 0), they are the whole
-//                           buffers, the piece has more blocks than the piece buffers' room, the range is not inside
-//                           the whole buffers' bound blocks, an array of the piece has places and the matching whole
-//                           array has not enough (or the other way round), the two have another number of one-material
-//                           copies, or the records do not fit the whole buffers; no magnitude
+// Fails: kBadInput          step 1, the layout and the room: the piece buffers are not in the one-piece layout
+//                           (max_loaded_blocks 0), they are the whole buffers, or the piece has more blocks than the
+//                           piece buffers' room; no magnitude. Step 5, the range and the room of the arrays, after the
+//                           other three failures below: the range is not inside the whole buffers' bound blocks, an
+//                           array of the piece has places and the matching whole array has not enough (or the other
+//                           way round), the two have another number of one-material copies, or the records do not fit
+//                           the whole buffers; no magnitude
 //        kRunOnCallFailed   the buffers are on the GPU: the GPU-to-GPU copy of a range is not written (the batched GPU
 //                           layout is deferred, except the copies of solve_batches.h and FindMaterialBoundaries), so a
 //                           GPU run fails here

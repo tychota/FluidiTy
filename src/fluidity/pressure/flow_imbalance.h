@@ -23,13 +23,13 @@
 // far-end pressure (the pushes, the volume error, the own weight, the start pressure): the forms with a blob buffer,
 // and the forms with given material and free-solid velocities, are in pressure/coupled_solve_pieces.h.
 // CheckFlowImbalance accepts them: it recovers each blob's pressure from `pressure` and checks each blob's equation,
-// or, in its second form, reads the blob pressures it is given. 0 on a face piece with no connection: its velocity is
-// given, not solved. The pieces run on the processor of the equations (the CPU, or the GPU in a build with GPU code,
-// pressure/solve_pieces_gpu.h): every array must be on it, else kRunOnCallFailed. A check (CheckFlowImbalance)
-// overwrites solve vectors 2 to 6 of the buffers and block_partials, on either processor, so a solver restarts from the
-// pressure p after one. The means of the sealed blobs (ApplyZeroMeanToSealedBlobs, ApplyPressureOffset) overwrite no
-// solve vector except that ApplyPressureOffset overwrites vector 6 with its shifts, on either processor, so a solver
-// keeps its search direction across them; their other scratch is named in pressure/coupled_solve_pieces.h.
+// or, in its second form, reads the blob pressures it is given. The pieces run on the processor of the equations (the
+// CPU, or the GPU in a build with GPU code, pressure/solve_pieces_gpu.h): every array must be on it, else
+// kRunOnCallFailed. A check (CheckFlowImbalance) overwrites solve vectors 2 to 6 of the buffers and block_partials, on
+// either processor, so a solver restarts from the pressure p after one. The means of the sealed blobs
+// (ApplyZeroMeanToSealedBlobs, ApplyPressureOffset) overwrite no solve vector except that ApplyPressureOffset
+// overwrites vector 6 with its shifts, on either processor, so a solver keeps its search direction across them; their
+// other scratch is named in pressure/coupled_solve_pieces.h.
 //
 // Batched layout (equations built on buffers with BufferSizes::max_loaded_blocks above 0, FindSolveBatches not null):
 // CheckFlowImbalance, in every form here and in pressure/coupled_solve_pieces.h, is one sweep over the solve batches

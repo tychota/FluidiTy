@@ -47,8 +47,10 @@ namespace fluidity::pressure {
 // and first_partial_of_group the counts, then the next free entry of block_partials for each blob. The total of each
 // blob is math::TreeSum over its partials.
 // Units: those of `weighted_value`.
-// Requires: the arrays are CPU buffers, bound to equation_count equations whose blob_index is below blob_count.
-// Fails: kBadInput  an array is too short (ComputeGroupTotals)
+// Requires: the arrays are CPU buffers, bound to equation_count equations whose blob_index is below blob_count, and
+//   long enough for the blobs and the block partials: the call writes blob_labels, first_partial_of_group and
+//   block_partials before ComputeGroupTotals checks any size, so a short array is not reported.
+// Fails: kBadInput  an array that ComputeGroupTotals reads is too short (see Requires)
 // clang-tidy: the number of equations and the number of blobs are two counts, in that order.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 template <typename WeightedValue>

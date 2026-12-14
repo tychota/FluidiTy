@@ -21,12 +21,12 @@
 //   and names an edge that is not as a bad input. The reference lists every border cell of the width it is given.
 //   What a drop of joins by size level shows: on the grid of two size levels of the tests, no set splits when the joins
 //   are dropped by the size level of the border cell against the size level of the batch's range, because a big batch
-//   beside the small blocks always loads the other big block. Only a drop by the size levels of the blocks of the two
-//   labels splits a set. So the join of the production code needs its own test that checks its join list directly.
-//   Example: a chain of 3 members over 3 blocks, one block per range, one width: batch 0 labels its block's member and
-//   the middle member with place 0, batch 1 labels the three with place 0, batch 2 labels its two last with the place
-//   of the middle member; the border cell of batch 2 in block 1 joins (middle place, 0), so the last member ends with
-//   label 0.
+//   beside the small blocks always loads the other big block. In the tests so far only a drop by the size levels of the
+//   blocks of the two labels splits a set. So the join of the production code needs its own test that checks its join
+//   list directly. Example: a chain of 3 members over 3 blocks, one block per range, one width: batch 0 labels its
+//   block's member and the middle member with place 0, batch 1 labels the three with place 0, batch 2 labels its two
+//   last with the place of the middle member; the border cell of batch 2 in block 1 joins (middle place, 0), so the
+//   last member ends with label 0.
 //
 // Words:
 //   member         a cell place that takes part in the labelling

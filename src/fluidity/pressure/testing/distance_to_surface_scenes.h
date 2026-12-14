@@ -16,8 +16,7 @@
 //   whose centre is below 0.2 m: 4 layers of 64 cells, so 256 cells and 2,048 particles; its curvature cells are the
 //   liquid cells that touch air or the edge of the grid and the air cells that touch liquid. The cases of
 //   BuildDropDistanceCases put the particles in drops instead of below a height, in boxes of cells of 1 mm, so that
-//   the points of an air cell beside the one-material drop lie beyond 2 cell widths of the surface, where the cap of
-//   the curvature points (3 cell widths) and the cap of the other points (2 cell widths) differ.
+//   the smoothed records of the cells beside a drop are checked on grids with many cells, the GPU against the CPU.
 //
 // Words:
 //   case   the choices that make a scene: the grid, the liquid, the counted materials and the field

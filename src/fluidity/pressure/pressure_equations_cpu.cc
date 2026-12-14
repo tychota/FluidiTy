@@ -2743,12 +2743,14 @@ BuildBlobConnectionListsOfEquations(const PressureEquations& equations, Pressure
 std::expected<PressureEquations, PressureFailure>
 BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
   // Steps: 0 stale the earlier equations  1 check the arrays are given and the numbers in range  2 check the gas
-  //   group inputs  3 check the range  4 check the geometry's mark  5 check the arrays hold the grid and the
-  //   boundaries are sorted  6 check the processor and that the free solids fit  then pass kPassEquations: each
+  //   group is paired  3 check the range  4 check the geometry's mark  5 check the arrays hold the grid and the
+  //   boundaries are sorted  6 check the material-face list  7 check the sealed gas blobs are listed  8 check the
+  //   processor  9 check the batches are cut  10 check that the free solids fit  then pass kPassEquations: each
   //   cell place in ascending order (steps 13, 14), pass kPassConnections: each face place in ascending order (step
   //   13), pass kPassBalances: the face pieces added to the balances of their cells (step 14), pass
-  //   kPassBalanceSums: the sums of each cell are finite, pass kPassFreeSolids: G of each free solid (step 15) and
-  //   pass kPassPushes: the sorted list of pushes
+  //   kPassMaterialFaces: the blocking-material faces added to the balances, pass kPassBalanceSums: the sums of each
+  //   cell are finite, pass kPassFreeSolids: G of each free solid (step 15), pass kPassPushes: the sorted list of
+  //   pushes, step 16 (kPassBlobRightHandSides, kPassBlobs) and pass kPassSealedGasBlobs
   PressureArrays& arrays = ToPressureArrays(buffers);
   // A build that fails leaves no equations: the number is 0 until the build has written them all.
   arrays.equations_build_number = 0;

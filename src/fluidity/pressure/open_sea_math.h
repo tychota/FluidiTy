@@ -139,8 +139,8 @@ ComputeRelaxationWeight(double zone_position, double pull_rate, double step_dura
 // current, at a point and a time. The height is still_water_height + A cos(phase) + A r cos(2 phase), with
 // A = wave_height / 2 and r the ratio of ComputeSecondHarmonicRatio. The velocity points along travel_direction,
 // plus a vertical part. Points above the still water height or below the bed take the velocity at the still water
-// height or the bed. A wave of height 0 gives the still water height and zero velocity. Requires: every field of `wave`
-// finite, depth, wave number and angular frequency positive, wave_height not
+// height or the bed. A wave of height 0 gives the still water height and zero velocity.
+// Requires: every field of `wave` finite, depth, wave number and angular frequency positive, wave_height not
 //   negative, travel_direction a horizontal unit vector. position (m, world) and time (s) are finite.
 // Returns: the height in m, world Z, and the velocity in m/s, world. A huge position or time can overflow the
 //   phase to a non-finite result; the caller checks.

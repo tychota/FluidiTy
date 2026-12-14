@@ -11,10 +11,10 @@
 // Idea: the CPU half has checked the call, copied what lives on the CPU (the pocket pressures, G of each free solid,
 //   the joins of the free solids) to GPU arrays, and chosen the order of the launches. The material boundaries are GPU
 //   memory already (they are what FindMaterialBoundaries returns); a launch checks their order and range, and they are
-//   copied on the GPU unless they are the buffers' own. The
-//   functions here are those launches, thin loops over the per-item steps of pressure/pressure_equations_steps.h, one
-//   thread for each cell block, cell place, face place, connection, equation, join, blob or run. The equation index of
-//   a cell is an exclusive prefix sum over the equation counts of the cell blocks (the CPU half makes it with base's
+//   copied on the GPU unless they are the buffers' own.
+//   The functions here are those launches, thin loops over the per-item steps of pressure/pressure_equations_steps.h,
+//   one thread for each cell block, cell place, face place, connection, equation, join, blob or run. The equation index
+//   of a cell is an exclusive prefix sum over the equation counts of the cell blocks (the CPU half makes it with base's
 //   ComputeExclusivePrefixSum), then the cells of a block are numbered in ascending cell place. The connections are
 //   placed the same way: a flag for each face place, the flags counted for each block, their prefix sum, and each
 //   flagged piece writes its connection at the prefix plus the flags before it in its block. So both lists are the
@@ -120,8 +120,8 @@ struct EquationGpuWork {
   // PressureArrays::first_partial_of_group, which the blob totals fill (as first_of_group) only after the connections
   // are written.
   std::uint32_t* block_sums = nullptr;
-  std::uint32_t* connection_flags =
-      nullptr;  // One per face place: 1 for a connection. PressureArrays::connection_flags.
+  // One per face place: 1 for a connection. PressureArrays::connection_flags.
+  std::uint32_t* connection_flags = nullptr;
   std::uint32_t* labels = nullptr;  // One per equation; later the rank of each blob. PressureArrays::blob_labels.
   // equation_count + 1: the root flags, then the run flags, as prefix sums. PressureArrays::connection_offsets.
   std::uint32_t* run_index = nullptr;

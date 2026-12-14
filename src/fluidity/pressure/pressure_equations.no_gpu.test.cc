@@ -57,7 +57,7 @@ TEST(BuildPressureEquations, GpuWithoutAGpu_IsRunOnCallFailed) {
 // The GPU half of ComputeEquationIndexes is compiled, not run, on a machine without a GPU: a GPU geometry cannot be
 // built, and the CPU call, which shares the function, still numbers the cells of a CPU geometry.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(ComputeEquationIndexes, GpuWithoutAGpu_IsRunOnCallFailed) {
+TEST(ComputeEquationIndexes, GpuGeometryWithoutAGpu_IsRunOnCallFailed) {
   const std::expected<std::unique_ptr<EquationScene>, PressureFailure> gpu_scene =
       BuildMixedSizeScene(RunOn::kGpu, {.x = 4, .y = 4, .z = 4}, 0.0);
   ASSERT_FALSE(gpu_scene.has_value());

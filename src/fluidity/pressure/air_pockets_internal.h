@@ -52,11 +52,11 @@ enum class BatchLabelJoins : std::uint8_t {
   kSkipped,
 };
 
-// Runs steps 1 to 6 of FindAirPockets and then the labels of step 7 in the batched layout, and stops: leaves in the
-// buffers' label array, for every cell place of the grid, the label that step 7 gives (the smallest cell place of the
-// cell's pocket, kNoAirPocket for a cell in no pocket), or, with BatchLabelJoins::kSkipped, the label that the batch of
-// the cell gave it, found inside its loaded piece without the joins. Writes nothing else of the call: no output, no
-// pocket. The label array is the buffers' own (pressure_buffers_access.h, PressureArrays::blob_labels).
+// Runs the checks of FindAirPockets and then its label step in the batched layout, and stops: leaves in the
+// buffers' label array, for every cell place of the grid, the label that the label step gives (the smallest cell place
+// of the cell's pocket, kNoAirPocket for a cell in no pocket), or, with BatchLabelJoins::kSkipped, the label that the
+// batch of the cell gave it, found inside its loaded piece without the joins. Writes nothing else of the call: no
+// output, no pocket. The label array is the buffers' own (pressure_buffers_access.h, PressureArrays::blob_labels).
 //
 // Method: three sweeps over the batches, each loading every batch once in order (no cancel flag: nothing is
 //   cancellable). 1 each batch labels the air cells inside its loaded piece, the smallest whole cell place that a cell

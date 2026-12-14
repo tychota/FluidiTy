@@ -57,7 +57,7 @@ TEST(PressureSolve, GpuWithoutAGpu_IsRunOnCallFailed) {
 // of each pass for the batched layout on a GPU run is compiled, not run (the same reason as for the batched copies in
 // solve_batches.no_gpu.test.cc). The same sizes on the CPU build and give a batched solve.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(PressureSolve, BatchedLayoutOnGpuWithoutAGpu_IsRunOnCallFailed) {
+TEST(PressureSolve, BatchedLayoutOnGpuWithoutAGpu_BuffersAreRunOnCallFailed) {
   const BufferSizes sizes = {
       .max_cells = 64 * 8,
       .max_face_pieces = 240 * 8,

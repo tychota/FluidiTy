@@ -175,8 +175,10 @@ struct BuiltLadder {
 // Fails: each failure's cell_index, face_piece_index and magnitude are as stated; limit is the bytes held for
 //   kOutOfMemory and 0 otherwise.
 //        kWrongStageOrder   `equations` is not the build the buffers hold (rebuilt since, or the last build failed);
-//                           magnitude is its build number. Nothing changes. In the batched layout also: the batches
-//                           were never cut (ApplySolveBatches not called, or its last call failed)
+//                           magnitude is its build number. Nothing changes, and the earlier ladder is kept. In the
+//                           batched layout also: the batches were never cut (ApplySolveBatches not called, or its last
+//                           call failed); that check runs after the ladder is reset, so with current equations no
+//                           ladder is left
 //        kWrongGridVersion  `connection_scale` is bound to another grid version or block count than the equations; in
 //                           the batched layout also: the batches were cut for another version of the grid than the
 //                           equations' (magnitude: the cell blocks of the buffers' grid). The batches are checked first
@@ -207,8 +209,9 @@ struct BuiltLadder {
 //                           so a call with both failures reports this one.
 //                           The GPU half allocates nothing: its state and the table of its rungs are in the buffers
 //        kInternalFault     a state no input produces, such as a blob with no terminal rung after kMaxLadderRungs rungs
-//   On failure the buffers hold no ladder: the built ladder's equations_build_number is 0, except for the batched
-//   layout on the GPU, which fails before anything is written and keeps the earlier ladder. The failure keys of the
+//   On failure the buffers hold no ladder: the built ladder's equations_build_number is 0, except for stale equations
+//   (kWrongStageOrder) and for the batched layout on the GPU, which fail before anything is written and keep the
+//   earlier ladder. The failure keys of the
 //   items (pressure/pressure_ladder_steps.h) order the failures of one rung as the CPU finds them. Their passes run
 //   across all rungs (every own weight sorts before every connection weight), whereas the CPU checks the connections
 //   of rung 1 before the own weights of rung 2, so a GPU half checks the status of each rung before it builds the next.

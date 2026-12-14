@@ -321,7 +321,8 @@ LoadSolveBatch(const std::atomic<bool>* cancel_requested, std::uint32_t batch, S
 //     DistancesAtCurvaturePoints are over the bound and are not instantiated: the records stay whole on the
 //     processor and never stream (pressure_memory_estimate.cc, kWholeOnProcessorEntryNames). A later change that
 //     streams another type adds its instantiation in solve_batches_cpu.cc. A copy whose values need more bytes than the
-//     copy buffer holds is kBadInput, magnitude the bytes needed and limit the bytes the buffer holds.
+//     copy buffer holds is kBadInput, magnitude the bytes needed and limit the bytes the buffer holds; no instantiated
+//     type reaches it, since each is at most 80 bytes and a block copies at most 240 values.
 
 // Whole array -> the loaded array of the batch last loaded: every loaded block, in piece order. A whole array in CPU
 // memory is gathered into the copy buffer block by block and sent with one slice WriteBuffer, counted as
@@ -352,7 +353,7 @@ std::expected<void, PressureFailure> ReadBatchValues(
     Buffer<Value>& whole
 );
 
-// Arrays counted per item with a begin offset per cell block (distances at curvature points, coefficients, term
+// Arrays counted per item with a begin offset per cell block (connections, coefficients, term
 // lists): the items of every loaded block in piece order, and the loaded begin offsets (block count + 1 entries, from
 // 0, counting over the loaded blocks only). The whole items and whole begin offsets are in CPU memory. The loaded begin
 // offsets are written whole as part of the write (in a GPU run they are made in a CPU copy and sent with the items) and

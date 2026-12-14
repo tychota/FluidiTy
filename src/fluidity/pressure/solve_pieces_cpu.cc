@@ -2756,7 +2756,7 @@ CheckFlowImbalanceInBatches(const CheckInputs& inputs, PressureBuffers& buffers)
 }
 
 // For this file only: the checks of CheckFlowImbalance before it reads anything: the equations are current, the
-// arrays are bound and on the processor of the equations, sealed gas blobs only on the CPU, `buffers` holds the
+// arrays are bound and on the processor of the equations, `buffers` holds the
 // equations, no array is a scratch vector, the settings are finite and not negative.
 std::expected<void, PressureFailure> CheckInputsOfFlowImbalance(
     const PressureEquations& equations,

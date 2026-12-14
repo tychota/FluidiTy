@@ -14,7 +14,7 @@ TEST(ComputeFaceDensity, SameDensity_IsThatDensity) {
 
 TEST(ComputeFaceDensity, SeriesOfTwo_IsDistanceWeighted) {
   // (1000 kg/m3 * 0.05 m + 800 kg/m3 * 0.025 m) / 0.075 m = 70 / 0.075 = 2800/3 kg/m3.
-  // The tolerance is relative, not an absolute 1e-15: the result is 2 ulp below 2800/3, about 4.5e-13 away.
+  // The tolerance is relative, not an absolute 1e-15: the result is 2 ulp below 2800/3, about 2.3e-13 away.
   EXPECT_NEAR(ComputeFaceDensity(1000, 0.05, 800, 0.025), 2800.0 / 3.0, 1e-15 * 2800.0 / 3.0);
   // Swapping the two cells swaps the weights: the heavier cell now has the shorter part.
   EXPECT_NEAR(ComputeFaceDensity(800, 0.025, 1000, 0.05), 2800.0 / 3.0, 1e-15 * 2800.0 / 3.0);

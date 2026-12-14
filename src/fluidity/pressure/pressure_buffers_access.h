@@ -118,7 +118,7 @@ struct PressureArrays {
   Buffer<std::uint32_t> first_equation_of_block;  // One per cell block.
   Buffer<CellConnection> connections;  // One per face place at most.
   Buffer<std::uint32_t> connection_offsets;  // max_cells + 1.
-  // Two per connection, 8 bytes each. The type of the pair comes with the equations task. The ladder's build and the
+  // Two per connection, 8 bytes each. The ladder's build and the
   // build of the equations use it as scratch; the solve in batches (pressure/pressure_solve_cpu.cc) keeps the candidate
   // velocity after pressure of its check in it, one double (as its 8 bytes) for each face place, once the ladder is
   // built.
@@ -161,8 +161,8 @@ struct PressureArrays {
   Buffer<LadderLaunchState> ladder_launch_state;
 
   // Entry group 6: the solve, the blobs, the sums, the air pockets and the free solids.
-  Buffer<double>
-      direct_solve_factors;  // max_direct_solve_values, or 32 * max_cells (4 * max_cells in the batched layout).
+  // max_direct_solve_values, or 32 * max_cells (4 * max_cells in the batched layout).
+  Buffer<double> direct_solve_factors;
   std::vector<Buffer<double>> solve_vectors;  // kSolveVectorCount copies, one double per cell place.
   Buffer<std::uint32_t> blob_labels;  // One per cell place: the label working buffer, streamed in the batched layout.
   Buffer<PressureBlob> blobs;  // One per cell place at most.

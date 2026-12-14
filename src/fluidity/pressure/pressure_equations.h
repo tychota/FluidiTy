@@ -151,9 +151,9 @@ struct EquationInputs {
   // kBadInput), a non-empty list needs them, and an empty list needs none. The list is CPU memory; the two arrays are
   // on the processor of the grid. On a GPU grid the list is copied to the GPU and the blob indices and first cells
   // are checked there (the array is GPU memory), after the processor check and the check of the material boundaries,
-  // before pass kPassEquations; the CPU checks them with the inputs of the gas group, before the geometry, so an input
-  // with a bad blob index and a failure that the GPU finds earlier reports a different one on each processor (the
-  // failure is the same when only one input is bad).
+  // before pass kPassEquations; the CPU checks them after the array sizes and the material-face list, before the
+  // processor check, so an input with a bad blob index and a failure that the GPU finds earlier reports a different one
+  // on each processor (the failure is the same when only one input is bad).
   std::span<const SealedGasBlob> sealed_gas_blobs;
   const grid::CellValues<std::uint32_t>* sealed_gas_blob_of_cell = nullptr;
   const grid::CellValues<double>* gas_pressure_above_background = nullptr;
@@ -205,40 +205,47 @@ struct PressureEquations {
 // Builds one equation for each cell that holds liquid or gas and one connection for each open face piece beside such a
 // cell, in the arrays of `buffers`.
 //
-// Method: six checks, then six passes (pressure/pressure_equations_steps.h). Pass kPassEquations visits the cell
-//   places in ascending order: a cell of content kLiquid or kGas gets the next equation index; its CellEquation holds
-//   its place, its filled volume, its carried pressure, its added volume rate and its squeeze allowance
-//   filled_volume / (bulk_stiffness step_duration), which is also its own weight so far. Pass kPassConnections visits
-//   the face places in ascending order. A face piece with open area above 0 that touches an equation cell, and whose
-//   other end is not a solid cell, is a connection (ComputeConnectionAt): between two equation cells the face density
-//   is the two halves in series (half widths, or low_share at a material boundary, whose pressure_jump is - sigma x
-//   curvature), at an air end the liquid cell's alone, and the reference pressure is p_air + sigma_with_air x
-//   kappa_x, kappa_x the curvature at the crossing of the connection, (1 - s) x the liquid cell's curvature
+// Method: ten checks (listed under Checks), then ten passes (pressure/pressure_equations_steps.h), in the order
+//   kPassEquations, kPassConnections, kPassBalances, kPassMaterialFaces, kPassBalanceSums, kPassFreeSolids,
+//   kPassPushes, the blobs of step 16 (kPassBlobRightHandSides, kPassBlobs) and kPassSealedGasBlobs. Pass
+//   kPassEquations visits the cell places in ascending order: a cell of content kLiquid or kGas gets the next equation
+//   index; its CellEquation holds its place, its filled volume, its carried pressure, its added volume rate and its
+//   squeeze allowance filled_volume / (bulk_stiffness step_duration), which is also its own weight so far. Pass
+//   kPassConnections visits the face places in ascending order. A face piece with open area above 0 that touches an
+//   equation cell, and whose other end is not a solid cell, is a connection (ComputeConnectionAt): between two equation
+//   cells the face density is the two halves in series (half widths, or low_share at a material boundary, whose
+//   pressure_jump is - sigma x curvature), at an air end the liquid cell's alone, and the reference pressure is p_air +
+//   sigma_with_air x kappa_x, kappa_x the curvature at the crossing of the connection, (1 - s) x the liquid cell's
+//   curvature
 //   + s x the air cell's, with s the share of the line between the two centres that lies in liquid before it is raised
 //   (ComputeUnraisedLiquidShare of the two centre distances, not the piece's raised liquid_share; an air cell without
 //   curvature, has_surface_curvature false, or no air cell at the grid's edge, gives the liquid cell's curvature),
-//   p_air being, in this order, the tracked gas
-//   pressure of the air cell when it holds tracked gas, else the pressure of its air pocket, else 0 (atmosphere, also
-//   beyond the grid's edge). The liquid cell's own pocket is never read. Pass kPassBalances visits the face places in
-//   ascending order and adds every face piece to the cells at its ends: flow_imbalance_before_pressure = - sum of s
-//   (open_area velocity_before_pressure + solid_volume_rate) over every face piece of the cell, a connection or not,
-//   with s = +1 at the low cell and -1 at the high cell (a piece a solid covers brings its solid_volume_rate, and so
-//   does the piece to a solid cell), and own_weight = squeeze_allowance + the flow_per_pressure of each connection, in
-//   ascending face_piece_index. A piece with an equation end whose open area or solid volume rate is not finite fails
-//   with kNotFinite at that piece, and one whose velocity before pressure is not finite, or whose open area is
-//   negative, fails with kBadInput at that piece. Pass kPassBalanceSums then checks that the two sums of each cell are
-//   finite (kNotFinite, at the cell). Pass kPassFreeSolids writes G = inverse mass of each free solid. Pass kPassPushes
-//   checks the list of pushes. The product of the equations with a pressure vector and their right-hand side are
-//   ComputeRowOfProduct and ComputeRightHandSideOfRow in the steps header. The build computes neither, so it does not
-//   check them: the solve checks that each value they return is finite (kNotFinite, with the cell). Then step 16, the
-//   blobs (BuildBlobsOfEquations in the implementation): the equations are labelled with the smallest equation index of
-//   their blob, joined through the connections that have an equation at both ends and through the
-//   pushes of one free solid (consecutive pushes of one solid in the sorted list); the labels are numbered in ascending
-//   order into blob_index; a blob is kHasReferencePressure when one of its connections has an air end, else
-//   kCanBeSqueezed when one of its cells has squeeze_allowance above 0, else kSealed; filled_volume is the per-group
-//   sum of the cells' filled volumes (step 20), and for a kSealed blob incompatible_volume_rate the per-group sum of
-//   the cells' right-hand sides (ComputeStartOfRightHandSide and the connections' terms); with sealed_blob_check
-//   kWhenBuilt each kSealed blob is then checked, the lowest first.
+//   p_air being, in this order, the gas pressure above the background of the sealed gas blob the air cell belongs to
+//   (a blob connection), else the tracked gas pressure of the air cell when it holds tracked gas, else the pressure of
+//   its air pocket, else 0 (atmosphere, also beyond the grid's edge). The liquid cell's own pocket is never read. Pass
+//   kPassBalances visits the face places in ascending order and adds every face piece to the cells at its ends:
+//   flow_imbalance_before_pressure = - sum of s (open_area velocity_before_pressure + solid_volume_rate) over every
+//   face piece of the cell, a connection or not, with s = +1 at the low cell and -1 at the high cell (a piece a solid
+//   covers brings its solid_volume_rate, and so does the piece to a solid cell), and own_weight = squeeze_allowance +
+//   the flow_per_pressure of each connection, in ascending face_piece_index. A piece with an equation end whose open
+//   area or solid volume rate is not finite fails with kNotFinite at that piece, and one whose velocity before pressure
+//   is not finite, or whose open area is negative, fails with kBadInput at that piece. Pass kPassMaterialFaces then
+//   adds the coefficients and the flow of each blocking-material face to the balances of its solved ends. Pass
+//   kPassBalanceSums checks that the two sums of each cell are finite (kNotFinite, at the cell). Pass kPassFreeSolids
+//   writes G = inverse mass of each free solid. Pass kPassPushes checks the list of pushes. The product of the
+//   equations with a pressure vector and their right-hand side are ComputeRowOfProduct and ComputeRightHandSideOfRow in
+//   the steps header. The build computes neither, so it does not check them: the solve checks that each value they
+//   return is finite (kNotFinite, with the cell). Then step 16, the blobs (BuildBlobsOfEquations in the
+//   implementation): the equations are labelled with the smallest equation index of their blob, joined through the
+//   connections that have an equation at both ends, the blocking-material faces with two solved ends, the connections
+//   to one sealed gas blob and the pushes of one free solid (consecutive pushes of one solid in the sorted list); the
+//   labels are numbered in ascending order into blob_index; a blob is kHasReferencePressure when one of its connections
+//   has an air end that is no sealed gas blob, or one of its blocking-material faces has one solved end, else
+//   kCanBeSqueezed when one of its cells has squeeze_allowance above 0 or one of its connections leads to a sealed gas
+//   blob, else kSealed; filled_volume is the per-group sum of the cells' filled volumes (step 20), and for a kSealed
+//   blob incompatible_volume_rate the per-group sum of the cells' right-hand sides (ComputeStartOfRightHandSide and the
+//   connections' terms); with sealed_blob_check kWhenBuilt each kSealed blob is then checked, the lowest first. Pass
+//   kPassSealedGasBlobs last writes the divisor and the right side of each sealed gas blob.
 // Batched layout: with buffers built with BufferSizes::max_loaded_blocks above 0 (FindSolveBatches not null) the same
 //   passes run batch by batch, in sweeps over the solve batches (pressure/solve_batches.h), and the result is the bytes
 //   of the build in one piece. The geometry and the inputs stay whole; each batch visits the cell places, face places,
@@ -272,17 +279,18 @@ struct PressureEquations {
 // Requires: `buffers` was built for at least as many blocks as the grid has; the grid, the buffers and every array are
 //   on one processor, which can run, and not changed during the call; the arrays are bound to the grid's version and
 //   block count.
-// Checks, in this order: the pointers and scalar inputs; the inputs of the gas group (kBadInput); the range; the
+// Checks, in this order: the pointers and scalar inputs; the pairing of the gas group (kBadInput); the range; the
 //   geometry's validity mark; the grid version and block count of every array and of the buffers, and the sizes of the
-//   buffers' arrays, and on a CPU grid the order and range of the material boundaries; the processor; in the batched
+//   buffers' arrays, and on a CPU grid the order and range of the material boundaries; the material-face list; on a
+//   CPU grid, the blob indices and first cells of the sealed gas blobs (kBadInput); the processor; in the batched
 //   layout, that the batches were cut for the grid (kRunOnCallFailed on a GPU, kWrongStageOrder, kWrongGridVersion,
-//   kBadInput); the number of
-//   free solids and the size of their motion before pressure. All of them run before the first write, except the value
-//   checks of each blocking-material face (area, mass, finite values, a solved end), which run in its pass after the
-//   balances are written (a failed build leaves the outputs unspecified). The face list's own checks (fit, range,
-//   order) run with the array sizes. On a GPU grid
-//   the order and range of the material boundaries are checked on the GPU as the first launch, after the processor
-//   check and before pass kPassEquations; the failure is the same kBadInput at the first failing entry.
+//   kBadInput); the number of free solids and the size of their motion before pressure (on a GPU grid these two
+//   checks run before the launch that checks the material-boundary list). All of them run before the first write,
+//   except the value checks of each blocking-material face (area, mass, finite values, a solved end), which run in its
+//   pass after the balances are written (a failed build leaves the outputs unspecified). The face list's own checks
+//   (fit, range, order) run with the array sizes. On a GPU grid the order and range of the material boundaries are
+//   checked on the GPU as the first launch, after the processor check and before pass kPassEquations; the failure is
+//   the same kBadInput at the first failing entry.
 // Fails: kBadInput         a null grid, array or geometry pointer; a step duration that is not finite and above 0; a
 //                          surface tension, max_volume_error_rate or lightest_density (when used) out of range; one of
 //                          the two gas arrays given; exactly one of sealed_gas_blob_of_cell and

@@ -140,8 +140,8 @@ struct SolveGpuCall {
   double* blob_output = nullptr;  // By blob, written or replaced.
   double* material_face_output = nullptr;  // By blocking-material face, written (a push, a velocity after pressure).
   double* solid_output = nullptr;  // 6 for each free solid, written: the push of each solid, force then torque.
-  double* blob_volume_errors =
-      nullptr;  // By blob, written by ApplySealedGasEquationsOnGpu: the volume error of the equation, m3/s.
+  // By blob, written by ApplySealedGasEquationsOnGpu: the volume error of the equation, m3/s.
+  double* blob_volume_errors = nullptr;
   double* blob_rates = nullptr;  // By blob, written by ApplySealedGasEquationsOnGpu: its rate, 1/s.
   ErrorTermArrays terms{};  // By cell place, written by ApplyErrorTermsOnGpu.
   std::uint8_t* face_marks = nullptr;  // By face place, written.

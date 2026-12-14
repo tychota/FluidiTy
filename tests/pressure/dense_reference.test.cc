@@ -1,6 +1,6 @@
-// The pressure solve against an exact dense reference: four hand cases of tens of cells, each with a size step, partly
-// filled cells, a jump between two liquids, squeeze allowance, a driven solid and a sealed liquid blob; the fourth also
-// holds blocking-material faces and a sealed gas blob. The cases and their answers come from
+// The pressure solve against an exact dense reference: four generated cases of tens of cells, each with a size step,
+// partly filled cells, a jump between two liquids, squeeze allowance, a driven solid and a sealed liquid blob; the
+// fourth also holds blocking-material faces and a sealed gas blob. The cases and their answers come from
 // reference/pressure/dense_cell_equations.py (tests/pressure/data/dense_cell_equations_cases.txt), which builds the
 // equations from the plain lists of cells and face pieces below and solves them exactly. This test writes the same
 // lists into the arrays of the liquid geometry, builds the equations and solves them through the production path, and

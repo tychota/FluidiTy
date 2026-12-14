@@ -168,9 +168,8 @@ struct SolveResult {
 //   nothing and copy nothing; the check's free solid term has a record of its own, so the loop's record and scalars
 //   come out of a check as they went in. Blocking-material faces and sealed gas blobs work on the GPU too: the loop
 //   has the face terms, the rank-one terms of the blobs and the equations of the blobs, in the same order as the CPU,
-//   and the solve passes of their failures are numbered as the CPU finds them. The forms of the coupled pieces
-//   (pressure/coupled_solve_pieces.h) with a blob buffer or given velocities are not on the GPU: they fail
-//   kRunOnCallFailed on equations that hold faces or blobs, as the solve's own check never calls them.
+//   and the solve passes of their failures are numbered as the CPU finds them. The forms of the coupled pieces run on
+//   the GPU too (pressure/coupled_solve_pieces.h).
 // Batched layout (BufferSizes::max_loaded_blocks above 0, FindSolveBatches not null; design 5 F): the solve runs in
 //   sweeps over the solve batches (pressure/solve_batches.h) and gives the bytes of the solve in one piece, whatever
 //   the cut, when the direct-solve room (BufferSizes::max_direct_solve_values) is the same (the default room of the

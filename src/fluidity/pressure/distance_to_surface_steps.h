@@ -456,9 +456,9 @@ FLUIDITY_CPU_AND_GPU inline SolidDistanceResult ComputeSolidDistanceAt(
   double along_x[4];
   double along_y[2];
   // NOLINTEND(modernize-avoid-c-arrays)
-  for (std::size_t row = 0; row < 4; ++row) {
-    along_x[row] =
-        (corner_solid_distance[row * 2] * (1.0 - fraction.x)) + (corner_solid_distance[(row * 2) + 1] * fraction.x);
+  for (std::size_t edge_pair = 0; edge_pair < 4; ++edge_pair) {
+    along_x[edge_pair] = (corner_solid_distance[edge_pair * 2] * (1.0 - fraction.x))
+        + (corner_solid_distance[(edge_pair * 2) + 1] * fraction.x);
   }
   for (std::size_t layer = 0; layer < 2; ++layer) {
     along_y[layer] = (along_x[layer * 2] * (1.0 - fraction.y)) + (along_x[(layer * 2) + 1] * fraction.y);

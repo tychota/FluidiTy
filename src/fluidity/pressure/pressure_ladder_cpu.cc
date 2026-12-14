@@ -3596,8 +3596,8 @@ std::expected<int, PressureFailure> BuildPressureLadder(
   if (is_batched_on_gpu) {
     return BuildFailure(PressureError::kRunOnCallFailed);
   }
-  // From here on the earlier ladder is gone whatever happens: the build number is 0 until the rungs and factors are
-  // all written.
+  // From here on the earlier ladder is gone whatever happens, unless the equations are stale: a stale call fails with
+  // kWrongStageOrder and keeps it. The build number is 0 until the rungs and factors are all written.
   const bool is_stale = equations.arrays != &arrays.equation_arrays || !ComputeAreEquationsCurrent(equations);
   if (!is_stale) {
     arrays.built_ladder = BuiltLadder{};

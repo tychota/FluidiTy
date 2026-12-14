@@ -18,7 +18,7 @@
 //          ComputeSurfaceTensionStepLimit
 // Uses:    CellPlaceIndex, CellCoord (grid/grid_ids.h), PressureError (pressure/pressure_error.h), math::Sqrt,
 //          math::IsFinite (base/scalar_math.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h)
-// Used by: FindLiquidSurface, which stores the curvature of each surface cell, and the step limit check
+// Used by: FindLiquidSurface, which stores the curvature of each curvature cell, and the step limit check
 // Read:    docs/method-paper/fluidity-method.typ <sec-liquid-surface>
 
 #pragma once
@@ -58,13 +58,13 @@ inline constexpr double kMinSurfaceGradient = 1e-8;
 // see the entry "The limit of a smoothed particle distance" in docs/known-open-physics.md.
 inline constexpr double kMinAirGradientLength = 0.9;
 
-// The distances around one surface cell: the smoothed particle distance (pressure/smoothed_distance_math.h) at the
+// The distances around one curvature cell: the smoothed particle distance (pressure/smoothed_distance_math.h) at the
 // cell's centre and at its 18 curvature points, all read from the liquid in a ball of 4 widths of the cell around the
 // point, so the second differences of ComputeSurfaceCurvature read one field. The CUDA compiler does not index a
 // std::array, so the 18 values are a plain C array.
 // NOLINTBEGIN(modernize-avoid-c-arrays)
 struct DistancesAtCurvaturePoints {
-  grid::CellPlaceIndex cell_index;  // The surface cell, valid for one grid version only.
+  grid::CellPlaceIndex cell_index;  // The curvature cell, valid for one grid version only.
   // m, the distance at the cell centre. It is the second difference's own centre. The weight of the curvatures at the
   // crossing of a liquid-to-air connection comes from the centres of both cells' records when both stay on the sides
   // of the present classification, else from both present centres (ComputeShareCentreDistances), so a share never

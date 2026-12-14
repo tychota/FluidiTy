@@ -52,7 +52,7 @@ namespace fluidity::pressure {
 //       arrays, the progress record, the blocking-material faces and their lists, the sealed gas blobs and their D, r,
 //       blob sums, the sum buffers.
 //     The ladder entries kept whole are not only rungs 1 and deeper: the member lists, the coarse cell of each cell,
-//       the corrections and the errors each hold max_cells items of rung 0 (24 bytes per cell place in all with the
+//       the corrections and the errors each hold max_cells items of rung 0 (24 bytes per cell place in all, without the
 //       rung 0 own weights), and the connection weights end with max_face_pieces items of rung 0 weights (8 bytes per
 //       face place). These rung 0 items stay on the processor too, by the count rule.
 //     This departs from part F's words in one place: the blocking-material lists stay whole (part F copies the
@@ -143,16 +143,16 @@ namespace fluidity::pressure {
 //     (group, block) pair, at most one per cell place), first partial of group (max_cells + 1 uint32), group totals
 //     (max_cells doubles), air pocket keys and order (8 bytes each per cell place: 16 per cell), air pocket fields
 //     and old pocket_fields (72 bytes each, max_air_pockets of each; the pockets of this step and of the committed
-//     history), guided inverse mass (288 bytes per free solid, filled with M^-1), push sums (48 bytes per free solid;
-//     the type comes with the free-solid task), the progress record (one item of 64 bytes, ProgressRecord). Only when
-//     `run_on` is the GPU, eleven more follow it, with the push limit being BufferSizes::max_free_solid_pushes: the
-//     scalars of the solve loop (one item of 64 bytes, SolveScalars), the state of the solve pieces' launches (one item
-//     of 56 bytes, SolveLaunchState), the free solids' pushes (push limit items of FreeSolidPush), the start of each
-//     cell's pushes (max_cells + 1 indexes of 4 bytes), the push order (push limit indexes), the first push of each
-//     group (push limit + 1 indexes), the first group of each free solid (max_free_solids + 1 indexes), the partials
-//     of the groups (6 x push limit doubles), the velocity changes (max_free_solids items of 48 bytes), the copy of the
-//     free solids' motion before the pressure that the build writes once (6 x max_free_solids doubles) and the record
-//     of the check's free solid term (one item of 64 bytes, ProgressRecord).
+//     history), guided inverse mass (288 bytes per free solid, filled with M^-1), push sums (48 bytes per free solid),
+//     the progress record (one item of 64 bytes, ProgressRecord). Only when `run_on` is the GPU, eleven more follow it,
+//     with the push limit being BufferSizes::max_free_solid_pushes: the scalars of the solve loop (one item of 64
+//     bytes, SolveScalars), the state of the solve pieces' launches (one item of 56 bytes, SolveLaunchState), the free
+//     solids' pushes (push limit items of FreeSolidPush), the start of each cell's pushes (max_cells + 1 indexes of 4
+//     bytes), the push order (push limit indexes), the first push of each group (push limit + 1 indexes), the first
+//     group of each free solid (max_free_solids + 1 indexes), the partials of the groups (6 x push limit doubles), the
+//     velocity changes (max_free_solids items of 48 bytes), the copy of the free solids' motion before the pressure
+//     that the build writes once (6 x max_free_solids doubles) and the record of the check's free solid term (one item
+//     of 64 bytes, ProgressRecord).
 //   6b only when max_blocking_material_faces M is not 0, after the progress record and before its
 //     GPU-only entries: per face, in this order, the input face (sizeof(BlockingMaterialFace)), its coefficients
 //     (sizeof(ConnectionCoefficients) = 16: velocity and flow per pressure), the per-equation material lists (for

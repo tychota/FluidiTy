@@ -9,7 +9,7 @@
 //   the inverse of the inertia, and the mixed blocks are 0. The inertia is inverted by a Cholesky factor in a fixed
 //   loop order, so the CPU and the GPU round alike and G is symmetric to the bit: entry (i, j) and entry (j, i) are
 //   one stored number. Precision: no contraction (the build forbids fused multiply-add).
-//   This task ships the six axis columns, the unguided solid. A solid that may move along fewer axes is built with
+//   This header gives the six axis columns, the unguided solid. A solid that may move along fewer axes is built with
 //   the solids module.
 //
 // Owns:    GuidedInverseMass, ComputeGuidedInverseMass

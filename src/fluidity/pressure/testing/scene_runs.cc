@@ -99,7 +99,7 @@ SceneRunSpec BuildStepsBoxSpec(const std::string& name, const BoundaryPlace& pla
 }
 
 // The spec of a scene that `build_scene` makes with the content of every liquid cell changed to gas in the snapshot
-// (Task 50: gas content is solved as liquid content, so the equations are the same as for the unchanged scene).
+// (gas content is solved as liquid content, so the equations are the same as for the unchanged scene).
 SceneRunSpec BuildGasContentSpec(
     const std::string& name,
     std::unique_ptr<EquationScene> (*build_liquid_scene)(),

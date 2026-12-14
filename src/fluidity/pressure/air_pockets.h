@@ -217,7 +217,10 @@ struct AirPocketInputs {
 //   committed pocket_of_cell and outputs.pocket_of_cell are on one processor, the grid's, bound to the grid's version
 //   and block count and not changed during the call; `buffers` was built for at least as many blocks as the grid has
 //   and with max_air_pockets at least outputs.pocket_storage.size(). The pocket storage and the committed pockets are
-//   CPU memory whatever the processor. The result's views live in `outputs` and `buffers`.
+//   CPU memory whatever the processor. The committed pockets hold distinct blob_ids, each below next_blob_id (two
+//   pockets with one id could each nominate a new pocket, and two pockets would carry one id), and the committed
+//   pocket_of_cell is another array than outputs.pocket_of_cell (step 8 overwrites it before step 11 reads the old
+//   pockets, and no failure says so). The result's views live in `outputs` and `buffers`.
 // Checks, in this order: the pointers, settings and step duration; the range; the geometry's validity mark; the grid
 //   version and block count of every array and of the buffers; the sizes of the buffers' arrays and of the committed
 //   history; the processors. All of them run before the first write. On the GPU the call allocates only the one-entry

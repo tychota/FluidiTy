@@ -601,8 +601,8 @@ TEST(CoupledSolve, OperatorTerms_EveryThreadOrder_MatchTheCpuProduct) {
       // d . A d is the dot of the cells, taken before the blobs' terms, less the part that the blobs take away (free
       // solids add 0.0 here): it is the dot that ApplyOperatorToDirection gave, bit for bit.
       const double gas_dot = ComputeGasDotOfBlobs(record.sealed_gas_blob_count, gas_sums.data(), gas_ratios.data());
-      EXPECT_TRUE(ComputeIsSameWord((local_dot + 0.0) - gas_dot, expected_dot.value()))
-          << description << ": " << (local_dot + 0.0) - gas_dot << " against " << expected_dot.value();
+      EXPECT_TRUE(ComputeIsSameWord((local_dot + 0.0) - gas_dot, *expected_dot))
+          << description << ": " << (local_dot + 0.0) - gas_dot << " against " << *expected_dot;
     });
   }
 }

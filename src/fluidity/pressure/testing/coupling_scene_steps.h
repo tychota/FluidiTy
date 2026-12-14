@@ -20,8 +20,8 @@
 //          EquationScene (pressure/testing/pressure_scenes.h), SolvedArrays, SolveResult, SolveSettings
 //          (pressure/pressure_solve.h), EquationInputs (pressure/pressure_equations.h), StaggeredGrid
 // Implementation uses: BuildPressureEquations, SolvePressure, ToPressureArrays
-// Used by: the sealed gas and snow layer scene tests (the library fluidity_pressure_test_support), never the library
-//          itself
+// Used by: the sealed gas and snow layer scene tests, scene_runs.cc and the batched scenes (the library
+//          fluidity_pressure_test_support), never the library itself
 // Read:    docs/method-paper/fluidity-method.typ <sec-pressure-solve>
 
 #pragma once

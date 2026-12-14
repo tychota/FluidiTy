@@ -21,7 +21,8 @@
 //   background; the blob's own pressure is one more unknown, which the solve eliminates), else the pressure of the
 //   tracked gas in the air cell when that cell holds tracked gas, else the pressure of the air pocket the air cell
 //   belongs to, else the atmosphere (0 Pa above it, also beyond the grid's edge). The surface tension adds sigma times
-//   the curvature of the liquid cell on the other end. A sealed gas blob j has a squeeze allowance S_j, a divisor D_j =
+//   the curvature at the crossing of the connection (ComputeCurvatureOfAirEnd, weighted by the unraised share of the
+//   two cells' distances). A sealed gas blob j has a squeeze allowance S_j, a divisor D_j =
 //   S_j + the sum of g over its connections and a right side r_j. Eliminating its pressure leaves each cell row that
 //   touches it the right-side term g r_j / D_j and, in the operator, the rank-one term - (g / D_j) (the sum of g p over
 //   the blob's connections); the cell keeps each g in its own weight once, as for any air end. Example: a liquid cell
@@ -177,7 +178,7 @@ struct EquationArrays {
   std::uint32_t equation_count = 0;
   std::uint32_t connection_count = 0;
   // The connections that carry a surface tension term: a non-zero pressure_jump, or at an air end a non-zero surface
-  // tension with air times the curvature of the liquid cell (the term reference_pressure holds with the air pressure).
+  // tension with air times the curvature at the crossing (the term reference_pressure holds with the air pressure).
   // A flat surface has curvature 0 and adds none. Set by the build; the stop rule reads it (CheckFlowImbalance).
   std::uint32_t surface_tension_term_count = 0;
   // G of each free solid, in the order of EquationInputs::free_solids; free_solid_count entries, built once per build.
@@ -741,10 +742,11 @@ FLUIDITY_CPU_AND_GPU inline PieceCheck ApplyBetweenCellTerms(
 //   width of each cell as its part of the pressure distance, or, at a material boundary, low_share and 1 - low_share
 //   of the pressure distance, and the pressure jump is - sigma x curvature of the boundary. At an air end the face
 //   density is the liquid cell's alone, there is no jump, and the reference pressure is ComputeAirPressure plus
-//   sigma_with_air x the curvature at the crossing of the piece (ComputeCurvatureAtCrossing, with the piece's
-//   liquid_share), so the surface tension is counted once, at the surface and not at the centre of the liquid cell.
-//   An air end whose air cell belongs to a sealed gas blob makes a blob connection: `sealed_gas_blob` of the result
-//   is that blob, and the reference pressure holds the blob's gas pressure above the background, not its own pressure.
+//   sigma_with_air x the curvature at the crossing of the piece (ComputeCurvatureOfAirEnd, weighted by the unraised
+//   share of the two cells' distances, not the piece's liquid_share), so the surface tension is counted once, at the
+//   surface and not at the centre of the liquid cell. An air end whose air cell belongs to a sealed gas blob makes a
+//   blob connection: `sealed_gas_blob` of the result is that blob, and the reference pressure holds the blob's gas
+//   pressure above the background, not its own pressure.
 // Units: m2, kg/m3, (m/s)/Pa, m3/(Pa s), Pa, m3/s, m/s as the fields of CellConnection say.
 // Requires: `face_place` is below the face places of the grid; the arrays of `call` hold every place they are read at.
 // Fails: kInternalFault  the ends of the piece disagree with its kind, a cell place that is not below cell_place_count,
@@ -2340,7 +2342,7 @@ WriteEquationCountOfBlockAt(const CellGeometry* cells, std::uint32_t block, std:
 
 // One thread: turns the counts at the first cell places of the `block_count` blocks into their exclusive prefix sums,
 // in ascending block, and writes the total, the number of equations, at cell place 1 (the place of no count). Returns
-// the total.
+// the total. Requires: block_count is at least 1 (the total is written at cell place 1 whatever block_count is).
 FLUIDITY_CPU_AND_GPU inline std::uint32_t
 ApplyEquationCountsToOffsets(std::uint32_t* equation_of_cell, std::uint32_t block_count) {
   std::uint32_t equations_before = 0;

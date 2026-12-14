@@ -9,8 +9,9 @@
 //   resident thread of the context, so the module reserves the largest of them once, at setup, and no launch has to
 //   grow it. kPressureStackBytes takes that largest with std::max over the constants, so a later raise of one of them
 //   is picked up here and in the estimate without another edit. The GPU test EveryFunctionFrame_AtMostTheEntry queries
-//   every function and pins that none keeps more. ptxas on sm_86, sm_89 and sm_120 gives each file the frame its
-//   constant states (the largest, 2,960 bytes, is liquid_surface_gpu.cu), and the CPU test
+//   every function and pins that none keeps more. ptxas gives each file the frame its constant states, the
+//   largest over sm_86, sm_89 and sm_120 (sm_86 and sm_89 for the two largest files, whose sm_120 frames are smaller;
+//   the largest, 2,960 bytes, is liquid_surface_gpu.cu), and the CPU test
 //   PressureStack.EntryIsAtLeastTheFrameOfEveryGpuFile pins those numbers beside the entry.
 //
 // Owns:    kPressureStackBytes, ReservePressureStackOnGpu, ComputePressureResidentThreadsOnGpu
