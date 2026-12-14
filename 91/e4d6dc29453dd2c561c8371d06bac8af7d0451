@@ -1,0 +1,27 @@
+AGENTS.md
+  s_692660330c23af::t_06b3a10faea2c6 572-574,581-583,665-666
+README.md
+  s_692660330c23af::t_f3e4de00e14d2a 76-78
+docs/gpu-runs.md
+  s_692660330c23af::t_0ec6bcb9256090 523-560,583
+tools/check_commit.py
+  s_692660330c23af::t_d6b6c829d84349 44-46,131-132,138-141,143-144
+tools/check_commit_test.py
+  s_692660330c23af::t_ec8780f7a39bd8 127-128,366-368
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "91e4d6dc29453dd2c561c8371d06bac8af7d0451",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
