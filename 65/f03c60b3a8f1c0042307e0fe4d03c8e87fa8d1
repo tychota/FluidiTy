@@ -1,0 +1,23 @@
+src/fluidity/pressure/pressure_equations.h
+  s_692660330c23af::t_90c06177b8d96c 317-324
+src/fluidity/pressure/pressure_equations.test.cc
+  s_692660330c23af::t_e240db2932a11a 383-409
+src/fluidity/pressure/pressure_equations_cpu.cc
+  s_692660330c23af::t_0f70b9e9477197 34-35,38,1072-1086,1088-1090,1092-1097,1843-1844,1847-1851,2022-2023,2027-2048,2162-2163,2291-2293,2296-2297,2300-2310,2312-2314,2317,2351,2457-2459,2461-2462,2465,2468-2469,2471-2488,2490,2492-2507,2509,2588,2590-2602,2604-2605,2607,2610,2657-2659,2845-2847,2862-2863,2883
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "65f03c60b3a8f1c0042307e0fe4d03c8e87fa8d1",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
