@@ -1,0 +1,28 @@
+docs/superpowers/sdd/resume-card-pressure.md
+  s_692660330c23af::t_f3617bb5260023 73-84,87
+  s_692660330c23af::t_561f5905c8ca81 39-40,42-47
+  s_692660330c23af::t_d765c9cb4758bc 41
+  s_692660330c23af::t_ecbfb9b46b0327 31-38
+  s_692660330c23af::t_995ec1884f1fe5 62-72
+docs/superpowers/specs/modules/05-pressure-design.md
+  s_692660330c23af::t_2eec2867782298 2562,2566-2567,2619-2622,2627-2628
+  s_692660330c23af::t_7f6592b1c73956 2528-2530
+  s_692660330c23af::t_1f11f80ed4c0c7 2613
+  s_692660330c23af::t_cdb657381deb0c 2524-2527,2531-2561,2563-2565,2568-2612,2614-2618,2623-2626,2629-2669
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "dc1515e023b51a2a6766700bd9ab6ebddb061194",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
