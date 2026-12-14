@@ -380,6 +380,33 @@ TEST(BuildPressureEquations, AirEndPrecedence_GasThenPocketThenAtmosphere) {
   EXPECT_EQ(FindConnection(buffers, 4, face_b)->reference_pressure, 0.0 + 1.0);
 }
 
+// The build keeps the pressure of each air pocket in group_totals, one entry for each cell place, so it allocates
+// nothing: a list with more pockets than cell places (which FindAirPockets never gives) fails kBadInput with the count.
+TEST(BuildPressureEquations, MorePocketsThanCellPlaces_AreBadInputWithTheCount) {
+  std::unique_ptr<HandScene> scene = BuildHandScene();
+  ASSERT_NE(scene, nullptr);
+  const std::vector<AirPocket> pockets(65);
+  std::expected<RunMemory, BufferError> memory =
+      BuildRunMemory(RunOn::kCpu, ComputeRunMemoryPieceBytes(sizeof(std::uint32_t) * 64));
+  ASSERT_TRUE(memory.has_value());
+  auto pocket_of_cell = grid::BuildCellValues<std::uint32_t>(scene->test_grid.grid, *memory);
+  ASSERT_TRUE(pocket_of_cell.has_value());
+  for (std::size_t place = 0; place < 64; ++place) {
+    pocket_of_cell->data()[place] = kNoAirPocket;
+  }
+  AirPockets air_pockets;
+  air_pockets.pockets = std::span<const AirPocket>(pockets);
+  air_pockets.pocket_of_cell = &*pocket_of_cell;
+  EquationInputs inputs = scene->inputs();
+  inputs.air_pockets = &air_pockets;
+
+  const auto built = BuildPressureEquations(inputs, *scene->held.buffers);
+
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, PressureError::kBadInput);
+  EXPECT_EQ(built.error().magnitude, 65.0);
+}
+
 TEST(BuildPressureEquations, MaterialBoundaryEntry_SetsJumpAndSeriesDensity) {
   std::unique_ptr<HandScene> scene = BuildHandScene();
   ASSERT_NE(scene, nullptr);

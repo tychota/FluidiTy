@@ -314,13 +314,14 @@ struct PressureEquations {
 //                          is not below the equation count; pushes not sorted; free_solid_motion_before_pressure of a
 //                          size other than 0 or 6 per free solid; a null bulk_stiffness; the buffers' blob arrays
 //                          smaller than the cell places. face_piece_index or cell_index is the first failing piece or
-//                          cell; for a free solid or a push the magnitude is its index. On a GPU call also (these
-//                          limits do not exist on the CPU): more joins of free solids than the buffers'
-//                          connection_pairs hold, 2 x max_face_pieces (a join is a pair of consecutive pushes of one
-//                          solid, equal pairs allowed, so a long push list can exceed it); more air pockets than
-//                          group_totals holds, max_cells (a valid list of pockets cannot); more material boundaries
-//                          than the buffers' material_boundaries hold, one for each face place (a sorted list in range
-//                          cannot). The magnitude is the count
+//                          cell; for a free solid or a push the magnitude is its index; more air pockets than
+//                          group_totals holds, max_cells (a valid list of pockets cannot: the build writes the pocket
+//                          pressures there, so it allocates nothing). On a GPU call also (these limits do not exist on
+//                          the CPU): more joins of free solids than the buffers' connection_pairs hold, 2 x
+//                          max_face_pieces (a join is a pair of consecutive pushes of one solid, equal pairs allowed,
+//                          so a long push list can exceed it); more material boundaries than the buffers'
+//                          material_boundaries hold, one for each face place (a sorted list in range cannot). The
+//                          magnitude is the count
 //        kPressureLawOutOfRange  the bulk stiffness of a cell that holds liquid or gas is not above 0; cell_index
 //                          is the first such cell, the magnitude the value
 //        kWrongStageOrder  the geometry's step_try is 0, or the mark kept beside its arrays is another try's; in the

@@ -31,8 +31,11 @@
 #include "fluidity/pressure/solve_batches.h"
 
 #if defined(FLUIDITY_HAS_GPU)
+#include <algorithm>
+#include <array>
 #include <functional>
 #include <initializer_list>
+#include <type_traits>
 #include <utility>
 
 #include "fluidity/base/run_on_call.h"
@@ -1066,18 +1069,32 @@ bool ComputeAreEquationsCurrent(const PressureEquations& equations) {
       && *record->build_number_in_buffers == equations.build_number;
 }
 
-// For this file only: the pressure of each air pocket above the atmosphere, in pocket order, for the steps (which take
-// plain arrays). Empty without pockets.
-std::vector<double> ToPocketPressures(const AirPockets* air_pockets) {
-  std::vector<double> pressures;
-  if (air_pockets == nullptr) {
-    return pressures;
+// For this file only: the number of air pockets of `air_pockets`, 0 for none.
+std::size_t ComputePocketCount(const AirPockets* air_pockets) {
+  return air_pockets == nullptr ? 0 : air_pockets->pockets.size();
+}
+
+// For this file only: writes the pressure of each air pocket above the atmosphere, in pocket order, to the first
+// entries of group_totals (the steps take plain arrays) and points `call` at them, so the build allocates nothing.
+// group_totals is free for this: only the connection passes read the pocket pressures, and the totals of the blobs
+// (step 16) write group_totals after the last of them. A call without pockets leaves the pointer null.
+// Fails: kBadInput (magnitude the count) when there are more pockets than group_totals holds (one for each cell place,
+// which a list of pockets from FindAirPockets cannot exceed).
+std::expected<void, PressureFailure>
+WritePocketPressuresOnCpu(const AirPockets* air_pockets, PressureArrays& arrays, EquationCall& call) {
+  if (air_pockets == nullptr || air_pockets->pockets.empty()) {
+    return {};
   }
-  pressures.reserve(air_pockets->pockets.size());
-  for (const AirPocket& pocket : air_pockets->pockets) {
-    pressures.push_back(pocket.pressure_above_atmosphere);
+  const std::size_t pocket_count = air_pockets->pockets.size();
+  if (pocket_count > arrays.group_totals.size()) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(pocket_count));
   }
-  return pressures;
+  double* pressures = arrays.group_totals.data();
+  for (std::size_t pocket = 0; pocket < pocket_count; ++pocket) {
+    pressures[pocket] = air_pockets->pockets[pocket].pressure_above_atmosphere;
+  }
+  call.pocket_pressure_above_atmosphere = pressures;
+  return {};
 }
 
 // For this file only: steps 1 to 6 of BuildPressureEquations, in this order, each returning the first failure: the
@@ -1823,10 +1840,15 @@ BuildOnCpuInBatches(const EquationInputs& inputs, EquationCall& call, PressureBu
   };
 }
 
-// For this file only: the CPU build of the layout of `buffers`: batch by batch when they are batched, else in one
-// piece.
+// For this file only: the CPU build of the layout of `buffers`: the pocket pressures into group_totals, then batch by
+// batch when they are batched, else in one piece.
 std::expected<EquationCounts, PressureFailure>
 BuildOnCpuOfLayout(const EquationInputs& inputs, EquationCall& call, PressureBuffers& buffers) {
+  if (const std::expected<void, PressureFailure> written =
+          WritePocketPressuresOnCpu(inputs.air_pockets, ToPressureArrays(buffers), call);
+      !written.has_value()) {
+    return std::unexpected(written.error());
+  }
   if (FindSolveBatches(buffers) != nullptr) {
     return BuildOnCpuInBatches(inputs, call, buffers);
   }
@@ -1997,13 +2019,33 @@ std::expected<GpuStages, PressureFailure> BuildGpuStages(const EquationCall& cal
 
 // For this file only: writes `values` to the first entries of `buffer` on the GPU; nothing for an empty list.
 template <BufferValue Value>
-std::expected<void, PressureFailure> WriteListToGpu(const std::vector<Value>& values, Buffer<Value>& buffer) {
+std::expected<void, PressureFailure>
+WriteListToGpu(std::type_identity_t<std::span<const Value>> values, Buffer<Value>& buffer) {
   if (values.empty()) {
     return {};
   }
-  if (const std::expected<void, BufferError> written = WriteBuffer<Value>(std::span<const Value>(values), buffer);
-      !written.has_value()) {
-    return BuildBufferFailure(written.error(), values.size() * sizeof(Value));
+  if (const std::expected<void, BufferError> written = WriteBuffer<Value>(values, buffer); !written.has_value()) {
+    return BuildBufferFailure(written.error(), values.size_bytes());
+  }
+  return {};
+}
+
+// For this file only: how many values a window holds, for the lists that a GPU build writes in pieces from a small
+// array on the stack, so that the build allocates nothing.
+inline constexpr std::size_t kWindowValueCount = 256;
+
+// For this file only: writes `count` zeros to the first entries of `buffer` on the GPU, in windows of
+// kWindowValueCount values; nothing for a count of 0.
+template <BufferValue Value>
+std::expected<void, PressureFailure> WriteZerosToGpu(std::size_t count, Buffer<Value>& buffer) {
+  const std::array<Value, kWindowValueCount> zeros{};
+  for (std::size_t first = 0; first < count; first += kWindowValueCount) {
+    const std::size_t window_count = std::min(kWindowValueCount, count - first);
+    if (const std::expected<void, BufferError> written =
+            WriteBuffer<Value>(std::span<const Value>(zeros.data(), window_count), buffer, first);
+        !written.has_value()) {
+      return BuildBufferFailure(written.error(), window_count * sizeof(Value));
+    }
   }
   return {};
 }
@@ -2117,8 +2159,8 @@ std::expected<void, PressureFailure> BuildBlobConnectionListsOnGpu(
       return BuildBufferFailure(grouped.error(), 0);
     }
   } else {
-    const std::vector<std::uint32_t> no_connections(std::size_t{blob_count} + 2, 0U);
-    if (const std::expected<void, PressureFailure> cleared = WriteListToGpu(no_connections, arrays.connection_flags);
+    if (const std::expected<void, PressureFailure> cleared =
+            WriteZerosToGpu(std::size_t{blob_count} + 2, arrays.connection_flags);
         !cleared.has_value()) {
       return cleared;
     }
@@ -2246,24 +2288,33 @@ std::expected<void, PressureFailure> BuildEquationPassesOnGpu(GpuStages& stages,
   );
 }
 
+// For this file only: how many free solids a window of inverse masses holds (288 bytes each).
+inline constexpr std::size_t kInverseMassWindowCount = 8;
+
 // For this file only: pass kPassFreeSolids and kPassPushes for a GPU call. The free solids and their pushes are CPU
 // memory and a few values, so the two passes run on the CPU, in the CPU half's code, and G of each free solid is then
-// copied to the GPU.
+// copied to the GPU, kInverseMassWindowCount solids at a time from a window on the stack, so nothing is allocated. A
+// failing solid stops the pass after the windows before it were written, which the failure of a pass allows.
 std::expected<void, PressureFailure>
 ApplyFreeSolidPassesOnGpu(const EquationInputs& inputs, std::uint32_t equation_count, PressureArrays& arrays) {
-  std::vector<GuidedInverseMass> inverse_masses(inputs.free_solids.size());
-  if (const std::expected<void, PressureFailure> built_masses =
-          ApplyFreeSolidPass(inputs.free_solids, inverse_masses.data());
-      !built_masses.has_value()) {
-    return built_masses;
-  }
-  if (!inverse_masses.empty()) {
+  const std::size_t solid_count = inputs.free_solids.size();
+  std::array<GuidedInverseMass, kInverseMassWindowCount> window{};
+  for (std::size_t first = 0; first < solid_count; first += kInverseMassWindowCount) {
+    const std::size_t window_count = std::min(kInverseMassWindowCount, solid_count - first);
+    for (std::size_t index = 0; index < window_count; ++index) {
+      const std::size_t solid = first + index;
+      const PressureError error = ComputeGuidedInverseMass(inputs.free_solids[solid], window[index]);
+      if (error != PressureError::kNone) {
+        return std::unexpected(ToFreeSolidItemFailure(error, static_cast<std::uint32_t>(solid)));
+      }
+    }
     if (const std::expected<void, BufferError> written = WriteBuffer<GuidedInverseMass>(
-            std::span<const GuidedInverseMass>(inverse_masses),
-            arrays.guided_inverse_masses
+            std::span<const GuidedInverseMass>(window.data(), window_count),
+            arrays.guided_inverse_masses,
+            first
         );
         !written.has_value()) {
-      return BuildBufferFailure(written.error(), inverse_masses.size() * sizeof(GuidedInverseMass));
+      return BuildBufferFailure(written.error(), window_count * sizeof(GuidedInverseMass));
     }
   }
   return ApplyPushPass(inputs.free_solid_pushes, inputs.free_solids.size(), equation_count);
@@ -2296,13 +2347,8 @@ ApplyFreeSolidArraysOnGpu(const EquationInputs& inputs, std::uint32_t equation_c
     }
   }
   const FreeSolidLists lists = BuildFreeSolidLists(pushes, solid_count, equation_count, first_equation_of_block);
-  std::vector<FreeSolidPush> push_values;
-  push_values.reserve(pushes.size());
-  for (const FreeSolidPush& push : pushes) {
-    push_values.push_back(push);
-  }
   for (const std::expected<void, PressureFailure>& written : {
-           WriteListToGpu(push_values, arrays.free_solid_pushes),
+           WriteListToGpu(pushes, arrays.free_solid_pushes),
            WriteListToGpu(lists.push_starts, arrays.free_solid_push_starts),
            WriteListToGpu(lists.push_order, arrays.free_solid_push_order),
            WriteListToGpu(lists.group_first_push, arrays.free_solid_group_first_push),
@@ -2408,6 +2454,47 @@ std::expected<void, PressureFailure> ApplyBlobRatesOnGpuStages(GpuStages& stages
   );
 }
 
+// For this file only: writes the joins of the free solids, one pair of equations for each two consecutive pushes of one
+// solid, to the first entries of connection_pairs on the GPU, from a window on the stack, and returns their number.
+// Fails: kBadInput (magnitude the count) when there are more joins than connection_pairs holds.
+std::expected<std::uint32_t, PressureFailure>
+WriteJoinsOfPushesToGpu(std::span<const FreeSolidPush> pushes, PressureArrays& arrays) {
+  std::size_t join_count = 0;
+  for (std::size_t push = 1; push < pushes.size(); ++push) {
+    if (pushes[push].solid_index == pushes[push - 1].solid_index) {
+      ++join_count;
+    }
+  }
+  if (join_count > arrays.connection_pairs.size()) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(join_count));
+  }
+  std::array<std::uint64_t, kWindowValueCount> window{};
+  std::size_t window_count = 0;
+  std::size_t written_count = 0;
+  for (std::size_t push = 1; push <= pushes.size(); ++push) {
+    const bool is_join = push < pushes.size() && pushes[push].solid_index == pushes[push - 1].solid_index;
+    if (is_join) {
+      window[window_count] = ToJoinPair(pushes[push - 1].equation_index, pushes[push].equation_index);
+      ++window_count;
+    }
+    const bool is_window_to_write = window_count == kWindowValueCount || (push == pushes.size() && window_count > 0);
+    if (!is_window_to_write) {
+      continue;
+    }
+    if (const std::expected<void, BufferError> written = WriteBuffer<std::uint64_t>(
+            std::span<const std::uint64_t>(window.data(), window_count),
+            arrays.connection_pairs,
+            written_count
+        );
+        !written.has_value()) {
+      return BuildBufferFailure(written.error(), window_count * sizeof(std::uint64_t));
+    }
+    written_count += window_count;
+    window_count = 0;
+  }
+  return static_cast<std::uint32_t>(join_count);
+}
+
 // For this file only: step 16 on the GPU. The label passes (connections, the joins of the free solids, pointer jumps)
 // until a pass lowers nothing, the numbering of the blobs from the prefix sum of the roots, the classes, the filled
 // volumes, the rates and the sealed check. Returns the number of blobs.
@@ -2415,23 +2502,11 @@ std::expected<std::uint32_t, PressureFailure>
 BuildBlobsOnGpu(GpuStages& stages, std::span<const FreeSolidPush> pushes, OrderBuffers& order_buffers) {
   PressureArrays& arrays = *stages.arrays;
   const std::uint32_t equation_count = stages.equation_count;
-  std::vector<std::uint64_t> joins;
-  for (std::size_t push = 1; push < pushes.size(); ++push) {
-    if (pushes[push].solid_index == pushes[push - 1].solid_index) {
-      joins.push_back(ToJoinPair(pushes[push - 1].equation_index, pushes[push].equation_index));
-    }
+  const std::expected<std::uint32_t, PressureFailure> join_count = WriteJoinsOfPushesToGpu(pushes, arrays);
+  if (!join_count.has_value()) {
+    return std::unexpected(join_count.error());
   }
-  if (joins.size() > arrays.connection_pairs.size()) {
-    return BuildFailure(PressureError::kBadInput, static_cast<double>(joins.size()));
-  }
-  if (!joins.empty()) {
-    if (const std::expected<void, BufferError> written =
-            WriteBuffer<std::uint64_t>(std::span<const std::uint64_t>(joins), arrays.connection_pairs);
-        !written.has_value()) {
-      return BuildBufferFailure(written.error(), joins.size() * sizeof(std::uint64_t));
-    }
-  }
-  stages.work.join_count = static_cast<std::uint32_t>(joins.size());
+  stages.work.join_count = *join_count;
   if (equation_count == 0) {
     return 0U;
   }
@@ -2510,19 +2585,29 @@ BuildBlobsOnGpu(GpuStages& stages, std::span<const FreeSolidPush> pushes, OrderB
 
 // For this file only: copies the pressures of the air pockets, the one CPU memory a GPU call reads that is not a free
 // solid or a push, to group_totals (which the blobs' sums use only after the connection pass is done), and points
-// `call` at them.
+// `call` at them. The pressures go through a window of kWindowValueCount values on the stack, so nothing is allocated.
 std::expected<void, PressureFailure>
-WriteCpuInputsToGpu(std::span<const double> pocket_pressures, PressureArrays& arrays, EquationCall& call) {
-  if (!pocket_pressures.empty()) {
-    if (pocket_pressures.size() > arrays.group_totals.size()) {
-      return BuildFailure(PressureError::kBadInput, static_cast<double>(pocket_pressures.size()));
-    }
-    if (const std::expected<void, BufferError> written = WriteBuffer<double>(pocket_pressures, arrays.group_totals);
-        !written.has_value()) {
-      return BuildBufferFailure(written.error(), pocket_pressures.size_bytes());
-    }
-    call.pocket_pressure_above_atmosphere = arrays.group_totals.data();
+WriteCpuInputsToGpu(const AirPockets* air_pockets, PressureArrays& arrays, EquationCall& call) {
+  if (air_pockets == nullptr || air_pockets->pockets.empty()) {
+    return {};
   }
+  const std::size_t pocket_count = air_pockets->pockets.size();
+  if (pocket_count > arrays.group_totals.size()) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(pocket_count));
+  }
+  std::array<double, kWindowValueCount> window{};
+  for (std::size_t first = 0; first < pocket_count; first += kWindowValueCount) {
+    const std::size_t window_count = std::min(kWindowValueCount, pocket_count - first);
+    for (std::size_t index = 0; index < window_count; ++index) {
+      window[index] = air_pockets->pockets[first + index].pressure_above_atmosphere;
+    }
+    if (const std::expected<void, BufferError> written =
+            WriteBuffer<double>(std::span<const double>(window.data(), window_count), arrays.group_totals, first);
+        !written.has_value()) {
+      return BuildBufferFailure(written.error(), window_count * sizeof(double));
+    }
+  }
+  call.pocket_pressure_above_atmosphere = arrays.group_totals.data();
   return {};
 }
 
@@ -2569,13 +2654,9 @@ ApplyMaterialBoundariesOnGpu(GpuStages& stages, std::span<const MaterialBoundary
 }
 
 // For this file only: the whole build on the GPU, from the equations to the sealed check of the blobs.
-std::expected<EquationCounts, PressureFailure> BuildOnGpu(
-    const EquationInputs& inputs,
-    std::span<const double> pocket_pressures,
-    PressureArrays& arrays,
-    EquationCall& call
-) {
-  if (const std::expected<void, PressureFailure> written = WriteCpuInputsToGpu(pocket_pressures, arrays, call);
+std::expected<EquationCounts, PressureFailure>
+BuildOnGpu(const EquationInputs& inputs, PressureArrays& arrays, EquationCall& call) {
+  if (const std::expected<void, PressureFailure> written = WriteCpuInputsToGpu(inputs.air_pockets, arrays, call);
       !written.has_value()) {
     return std::unexpected(written.error());
   }
@@ -2761,9 +2842,9 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
 
   const grid::StaggeredGrid& staggered_grid = *inputs.grid;
   const RunOn run_on = staggered_grid.run_on();
-  const std::vector<double> pocket_pressures = ToPocketPressures(inputs.air_pockets);
-  if (pocket_pressures.size() > std::numeric_limits<std::uint32_t>::max()) {
-    return BuildFailure(PressureError::kBadInput, static_cast<double>(pocket_pressures.size()));
+  const std::size_t pocket_count = ComputePocketCount(inputs.air_pockets);
+  if (pocket_count > std::numeric_limits<std::uint32_t>::max()) {
+    return BuildFailure(PressureError::kBadInput, static_cast<double>(pocket_count));
   }
   EquationCall call = {
       .tables = staggered_grid.tables(run_on),
@@ -2778,8 +2859,8 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
       .velocity_before_pressure = inputs.velocity_before_pressure->data(),
       .equation_of_cell = arrays.equation_of_cell.data(),
       .pocket_of_cell = inputs.air_pockets != nullptr ? inputs.air_pockets->pocket_of_cell->data() : nullptr,
-      .pocket_pressure_above_atmosphere = pocket_pressures.data(),
-      .pocket_count = static_cast<std::uint32_t>(pocket_pressures.size()),
+      .pocket_pressure_above_atmosphere = nullptr,  // Set below: the pressures go to group_totals.
+      .pocket_count = static_cast<std::uint32_t>(pocket_count),
       .gas_pressure_above_atmosphere =
           inputs.gas_pressure_above_atmosphere != nullptr ? inputs.gas_pressure_above_atmosphere->data() : nullptr,
       .holds_tracked_gas = inputs.holds_tracked_gas != nullptr ? inputs.holds_tracked_gas->data() : nullptr,
@@ -2799,7 +2880,7 @@ BuildPressureEquations(const EquationInputs& inputs, PressureBuffers& buffers) {
   EquationCounts counts;
 #if defined(FLUIDITY_HAS_GPU)
   if (run_on != RunOn::kCpu) {
-    const std::expected<EquationCounts, PressureFailure> built = BuildOnGpu(inputs, pocket_pressures, arrays, call);
+    const std::expected<EquationCounts, PressureFailure> built = BuildOnGpu(inputs, arrays, call);
     if (!built.has_value()) {
       return std::unexpected(built.error());
     }
