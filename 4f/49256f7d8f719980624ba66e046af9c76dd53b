@@ -1,0 +1,43 @@
+src/fluidity/pressure/testing/blob_scenes.cc
+  s_692660330c23af::t_e1051c7b8cdf82 8,10,20-21,122-125,127-132,137,220,225-226,282-331
+src/fluidity/pressure/testing/blob_scenes.h
+  s_692660330c23af::t_f98c249e8338de 18-19,33,93-113
+src/fluidity/pressure/testing/coupling_scene_steps.cc
+  s_692660330c23af::t_5ba894e2647e9b 17,31-32,51,120-124
+src/fluidity/pressure/testing/coupling_scene_steps.h
+  s_692660330c23af::t_dcece7e1df4051 39,93-97,103-105
+src/fluidity/pressure/testing/one_piece_scenes.h
+  s_692660330c23af::t_ad29e44f691b69 69-76
+src/fluidity/pressure/testing/pressure_scenes.cc
+  s_692660330c23af::t_f308540a58037a 516-523,1735-1739,1749-1751,1755-1756,1762-1780,1787
+src/fluidity/pressure/testing/pressure_scenes.h
+  s_692660330c23af::t_b712615a103283 22-30,232-240,691-693,709-722
+src/fluidity/pressure/testing/scene_runs.cc
+  s_692660330c23af::t_4ec9a0fc11b666 29,337-338,342
+src/fluidity/pressure/testing/scene_runs.h
+  s_692660330c23af::t_fcffdb92df8851 23-24,26,51,78-79,90
+tests/pressure/batched_scenes.test.cc
+  s_692660330c23af::t_4c43dd2807e1cc 168-175,178-181,194-196,201-208,211,214-215,245-246,265-266,397-398,411-412,423,429-431,447-454,460,462,465,474-484,497
+tests/pressure/pressure_scenes_blobs.test.cc
+  s_692660330c23af::t_307cf67784f5b2 36,55,76,81-82,87
+tests/pressure/pressure_scenes_one_piece.test.cc
+  s_692660330c23af::t_dc6b4689926ded 40,62,83,88-89,94,472-475,480
+tests/pressure/pressure_solve_cases.test.cc
+  s_692660330c23af::t_aab4b92d6d01ca 15,81-84,87,89,129-131
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "4f49256f7d8f719980624ba66e046af9c76dd53b",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
