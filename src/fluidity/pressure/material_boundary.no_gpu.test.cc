@@ -11,9 +11,11 @@
 
 #include "fluidity/base/run_on.h"
 #include "fluidity/pressure/liquid_surface.h"
+#include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/testing/material_boundary_scenes.h"
+#include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::pressure {
 namespace {
@@ -44,6 +46,24 @@ TEST(FindMaterialBoundaries, GpuWithoutAGpu_IsRunOnCallFailed) {
       FindMaterialBoundaries((*cpu_scene)->inputs(cases.front().surface_tension), *(*cpu_scene)->held.buffers);
   ASSERT_TRUE(boundaries.has_value());
   EXPECT_FALSE(boundaries->empty());
+}
+
+// The batched layout on a GPU run needs a GPU for its loaded piece and its copies, so the buffers of a machine without
+// one are not built: the call that builds them fails with kRunOnCallFailed, before FindMaterialBoundaries is reached.
+TEST(FindMaterialBoundaries, BatchedLayoutOnGpuWithoutAGpu_IsRunOnCallFailed) {
+  const BufferSizes sizes = {
+      .max_cells = 64 * 8,
+      .max_face_pieces = 240 * 8,
+      .max_corners = 125 * 8,
+      .max_air_pockets = 1,
+      .max_free_solids = 1,
+      .max_free_solid_pushes = 1,
+      .size_level_count = 1,
+      .max_loaded_blocks = 4,
+  };
+  const std::expected<PressureBuffersHeld, PressureFailure> held = BuildHeldPressureBuffers(sizes, RunOn::kGpu);
+  ASSERT_FALSE(held.has_value());
+  EXPECT_EQ(held.error().error, PressureError::kRunOnCallFailed);
 }
 
 }  // namespace

@@ -391,6 +391,11 @@ const SolveCopyReport& ReadSolveCopyReport(const SolveBatches& batches);
 // Sets every field of the report to 0.
 void ResetSolveCopyReport(SolveBatches& batches);
 
+// Adds `bytes` to the report's bytes_from_processor: for a pass that reads a result back from the loaded arrays by a
+// copy of its own (the entries of the crossed pieces of a batch in a GPU run), so the report says what crossed. The
+// copies above count their own bytes. Requires: `batches` is not moved-from.
+void ApplyBytesFromProcessor(SolveBatches& batches, std::uint64_t bytes);
+
 // One join of a border cell: the two labels it got. A label is the whole cell place index, in [cell place], of the
 // smallest cell place a batch reached inside its loaded piece.
 struct LabelJoin {

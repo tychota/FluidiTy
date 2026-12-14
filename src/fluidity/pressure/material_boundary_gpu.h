@@ -41,6 +41,7 @@
 #include <cstdint>
 
 #include "fluidity/base/run_on_call.h"
+#include "fluidity/grid/grid_ids.h"
 #include "fluidity/pressure/material_boundary_steps.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_error.h"
@@ -63,21 +64,25 @@ static_assert(sizeof(MaterialBoundaryGpuState) == kMaterialBoundaryGpuStateBytes
 // Sets *state (GPU memory) to no failure, a zero count and the fault failure. One thread. The status of the launch.
 RunOnCallStatus ResetMaterialBoundaryStateOnGpu(MaterialBoundaryGpuState* state);
 
-// Runs the choice over every face place of the blocks of call.blocks: item i is the face place first_place + i, where
-// first_place is 240 x call.blocks.first_block, and thread i writes destination[i], 0 (kCrossedPieceDestination) when
+// Runs the choice over every face place of the blocks of `item_blocks`: item i is the face place first_place + i, where
+// first_place is 240 x item_blocks.first_block, and thread i writes destination[i], 0 (kCrossedPieceDestination) when
 // the piece is crossed and 1 otherwise, and offers the key of a failing item to state->status. A range with no block
-// launches nothing.
+// launches nothing. `item_blocks` is the range of the items; call.blocks stays the blocks whose cells have records
+// (the one-piece call gives the same range for both, a batch of the batched layout gives its own blocks for the items
+// and the whole grid for the records, so a piece beside a range's edge finds the records of both its cells).
 // Requires: call holds GPU pointers (tables, face_pieces, the two centre arrays, the curvature records); destination
-//   is GPU memory of at least 240 x call.blocks.block_count values; state is GPU memory that
-//   ResetMaterialBoundaryStateOnGpu set.
+//   is GPU memory of at least 240 x item_blocks.block_count values; state is GPU memory that
+//   ResetMaterialBoundaryStateOnGpu set; item_blocks lies inside the blocks of the grid.
 RunOnCallStatus ApplyCrossedPieceChoiceOnGpu(
     const MaterialBoundaryCall& call,
+    grid::CellBlockRange item_blocks,
     std::uint32_t* destination,
     MaterialBoundaryGpuState* state
 );
 
 // Writes the entries of the crossed pieces: thread j runs the piece at face place first_place + order[j] and writes
-// entries[j], for j below crossed_count. `order` lists the face places of the range by destination, as
+// entries[j], for j below crossed_count, where first_place is 240 x item_blocks.first_block. `order` lists the face
+// places of item_blocks by destination, as
 // BuildGroupsByDestination wrote it, so its first crossed_count values are the crossed pieces in ascending face
 // place, and so are the entries. Offers kInternalFaultFailureKey to state->status for a piece that is not crossed,
 // which no call gives. crossed_count 0 launches nothing.
@@ -85,6 +90,7 @@ RunOnCallStatus ApplyCrossedPieceChoiceOnGpu(
 //   entries GPU memory of at least crossed_count entries.
 RunOnCallStatus ApplyCrossedPieceEntriesOnGpu(
     const MaterialBoundaryCall& call,
+    grid::CellBlockRange item_blocks,
     const std::uint32_t* order,
     std::uint32_t crossed_count,
     MaterialBoundary* entries,
@@ -92,10 +98,12 @@ RunOnCallStatus ApplyCrossedPieceEntriesOnGpu(
 );
 
 // Lets the thread whose item has the key `failure_key` write its failure to state->failure: one launch over the face
-// places of the range, in which each thread compares its own key first and the one that holds the key writes. Requires:
-// call as for the choice; failure_key is the smallest key offered and is not kInternalFaultFailureKey.
+// places of item_blocks, in which each thread compares its own key first and the one that holds the key writes.
+// Requires: call and item_blocks as for the choice; failure_key is the smallest key offered and is not
+// kInternalFaultFailureKey.
 RunOnCallStatus WriteMaterialBoundaryFailureOnGpu(
     const MaterialBoundaryCall& call,
+    grid::CellBlockRange item_blocks,
     std::uint64_t failure_key,
     MaterialBoundaryGpuState* state
 );

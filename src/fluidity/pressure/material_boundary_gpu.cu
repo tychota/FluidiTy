@@ -99,14 +99,14 @@ __global__ void WriteFailure(
   }
 }
 
-// The first face place of the blocks of the range.
-std::uint64_t ComputeFirstFacePlace(const MaterialBoundaryCall& call) {
-  return std::uint64_t{call.blocks.first_block} * static_cast<std::uint64_t>(grid::kFacePlacesPerBlock);
+// The first face place of the blocks of the item range.
+std::uint64_t ComputeFirstFacePlace(grid::CellBlockRange item_blocks) {
+  return std::uint64_t{item_blocks.first_block} * static_cast<std::uint64_t>(grid::kFacePlacesPerBlock);
 }
 
-// The number of face places of the blocks of the range: 240 for each block.
-std::uint64_t ComputeFaceItemCount(const MaterialBoundaryCall& call) {
-  return std::uint64_t{call.blocks.block_count} * static_cast<std::uint64_t>(grid::kFacePlacesPerBlock);
+// The number of face places of the blocks of the item range: 240 for each block.
+std::uint64_t ComputeFaceItemCount(grid::CellBlockRange item_blocks) {
+  return std::uint64_t{item_blocks.block_count} * static_cast<std::uint64_t>(grid::kFacePlacesPerBlock);
 }
 
 }  // namespace
@@ -117,10 +117,11 @@ RunOnCallStatus ResetMaterialBoundaryStateOnGpu(MaterialBoundaryGpuState* state)
 
 RunOnCallStatus ApplyCrossedPieceChoiceOnGpu(
     const MaterialBoundaryCall& call,
+    grid::CellBlockRange item_blocks,
     std::uint32_t* destination,
     MaterialBoundaryGpuState* state
 ) {
-  const std::uint64_t item_count = ComputeFaceItemCount(call);
+  const std::uint64_t item_count = ComputeFaceItemCount(item_blocks);
   if (item_count == 0) {
     return RunOnCallStatus::kDone;
   }
@@ -128,7 +129,7 @@ RunOnCallStatus ApplyCrossedPieceChoiceOnGpu(
       ChooseCrossedPieces,
       ComputeLaunchSize(item_count),
       call,
-      ComputeFirstFacePlace(call),
+      ComputeFirstFacePlace(item_blocks),
       item_count,
       destination,
       state
@@ -137,6 +138,7 @@ RunOnCallStatus ApplyCrossedPieceChoiceOnGpu(
 
 RunOnCallStatus ApplyCrossedPieceEntriesOnGpu(
     const MaterialBoundaryCall& call,
+    grid::CellBlockRange item_blocks,
     const std::uint32_t* order,
     std::uint32_t crossed_count,
     MaterialBoundary* entries,
@@ -149,7 +151,7 @@ RunOnCallStatus ApplyCrossedPieceEntriesOnGpu(
       WriteCrossedPieceEntries,
       ComputeLaunchSize(crossed_count),
       call,
-      ComputeFirstFacePlace(call),
+      ComputeFirstFacePlace(item_blocks),
       std::uint64_t{crossed_count},
       order,
       entries,
@@ -159,10 +161,11 @@ RunOnCallStatus ApplyCrossedPieceEntriesOnGpu(
 
 RunOnCallStatus WriteMaterialBoundaryFailureOnGpu(
     const MaterialBoundaryCall& call,
+    grid::CellBlockRange item_blocks,
     std::uint64_t failure_key,
     MaterialBoundaryGpuState* state
 ) {
-  const std::uint64_t item_count = ComputeFaceItemCount(call);
+  const std::uint64_t item_count = ComputeFaceItemCount(item_blocks);
   if (item_count == 0) {
     return RunOnCallStatus::kDone;
   }
@@ -170,7 +173,7 @@ RunOnCallStatus WriteMaterialBoundaryFailureOnGpu(
       WriteFailure,
       ComputeLaunchSize(item_count),
       call,
-      ComputeFirstFacePlace(call),
+      ComputeFirstFacePlace(item_blocks),
       item_count,
       failure_key,
       state

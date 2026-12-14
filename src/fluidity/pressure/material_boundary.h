@@ -110,25 +110,30 @@ struct MaterialBoundaryInputs {
 //   0.385 %, as much as the centred differences, and the two partly cancel). At the drop's low-coordinate side the low
 //   cell is water, b_low_cell is below 0, nothing is negated: -2 / r.
 // Batched layout: when `buffers` were built with BufferSizes::max_loaded_blocks above 0 (FindSolveBatches is not
-//   null), the call runs batch by batch through the batches of the buffers, on the CPU. Each batch, in order, looks at
+//   null), the call runs batch by batch through the batches of the buffers. Each batch, in order, looks at
 //   the face places of the blocks of its range only, and writes the entries of its crossed pieces to the list after
 //   those of the batches before it. The ranges hold every block once, in ascending order, so the list is the list of
 //   one pass over the grid, by bytes, for any cut; a face piece beside a border is written once, by the batch whose
-//   range holds its face place, never by the batch that has it in its border. The fields, the geometry and the list
-//   are whole in this layout (the list is in CPU memory), so no batch loads a piece and the copy report is unchanged;
-//   the records of a cell are valid for the whole grid, so a crossed piece at the edge of a range reads the curvature
+//   range holds its face place, never by the batch that has it in its border. The fields and the geometry are whole
+//   on the run's processor and the list is in CPU memory in this layout, so no batch loads a piece. On the CPU the
+//   copy report is unchanged. On the GPU each batch runs its choice, grouping and entries over the face places of its
+//   range into the loaded piece's own arrays of destinations, order and entries (the range holds at most as many
+//   blocks as the loaded piece), and the entries of its crossed pieces are read back to the list, counted as
+//   bytes_from_processor (ApplyBytesFromProcessor); nothing else is copied.
+//   The records of a cell are valid for the whole grid, so a crossed piece at the edge of a range reads the curvature
 //   of both of its cells, the one in the range next door included. `blocks` must be the whole grid in this layout
 //   (kBadInput otherwise). The first failing batch holds the smallest failing face place, so the failure is the
 //   one-piece failure. The batches must be cut for the grid of the call (ApplySolveBatches, which the step does):
-//   batches never cut are kWrongStageOrder, batches cut for another grid version are kWrongGridVersion. With a GPU
-//   grid the batched call is kRunOnCallFailed until the batched GPU passes exist. One piece: nothing of this applies.
+//   batches never cut are kWrongStageOrder, batches cut for another grid version are kWrongGridVersion. One piece:
+//   nothing of this applies.
 // Units: m for distances, N/m for surface_tension, 1/m for the curvature, no unit for low_share.
 // Order: the list is sorted by face_piece_index, ascending. The failure reported is the first of that order.
 // Processors: on the CPU one loop over the face places stops at the first failure. On the GPU one thread decides each
 //   face place, the crossed pieces are compacted in ascending face place with BuildGroupsByDestination and the
 //   order buffers and lists of `buffers`, one thread writes each entry, and the failure is the one with the smallest
 //   failure key. Both give the same list and the same bytes unless a value is NaN, and the same failure, since the
-//   smallest key is the CPU's first failure. On the GPU the returned span points into GPU memory.
+//   smallest key is the CPU's first failure. On the GPU the returned span points into GPU memory in one piece and into
+//   CPU memory in the batched layout (the list is a streamed array there).
 // Requires: `buffers` was built for at least as many blocks as the grid has; the grid, the buffers, the geometry's
 //   arrays and the two fields are on one processor, which can run (CheckCallIsOnOneProcessor). The grid and the
 //   arrays are not changed during the call. The returned span lives in `buffers` until the next call that writes
@@ -156,8 +161,7 @@ struct MaterialBoundaryInputs {
 //        kSurfaceDirectionUnclear  the gradient of the boundary distance at the low cell or at the high cell is shorter
 //                           than kMinSurfaceGradient; face_piece_index is the piece
 //        kRunOnCallFailed   the grid, the buffers and the arrays are not on one processor, that processor cannot run,
-//                           or a GPU call failed; or the buffers are in the batched layout and the run is on the GPU
-//                           (not yet supported)
+//                           or a GPU call failed
 //        kInternalFault     a face piece of a block the grid does not have, a kLiquidToLiquid piece whose cell the
 //                           tables do not give, or a crossed piece whose low cell or high cell has no record of
 //                           curvature points in a field although the range holds the cell; a field made with the

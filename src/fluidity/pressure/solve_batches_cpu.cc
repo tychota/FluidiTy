@@ -1207,6 +1207,10 @@ void ResetSolveCopyReport(SolveBatches& batches) {
   SolveBatchesAccess::state(batches).copy_report = SolveCopyReport{};
 }
 
+void ApplyBytesFromProcessor(SolveBatches& batches, std::uint64_t bytes) {
+  SolveBatchesAccess::state(batches).copy_report.bytes_from_processor += bytes;
+}
+
 // The instantiations of the four copies, each for a value that fits the copy buffer bound of 80 bytes. The header lists
 // them; a later task that streams another type adds a line.
 #define FLUIDITY_INSTANTIATE_BATCH_COPIES(Value) \

@@ -744,6 +744,18 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  equations_in_batches_on_gpu_functional_test
+  SOURCES
+  equations_in_batches_on_gpu.test.cc
+  LABEL
+  gpu
+  TIER
+  functional
+  LINKS
+  fluidity_pressure_test_support
+)
+
+fluidity_add_test(
   equations_in_batches_functional_test
   SOURCES
   equations_in_batches.test.cc
