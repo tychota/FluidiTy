@@ -100,6 +100,13 @@
       }
     },
     {
+      "name": "linux-release-cuda-one-arch",
+      "inherits": "linux-release-cuda",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "86-real"
+      }
+    },
+    {
       "name": "windows-debug-cuda",
       "inherits": "windows-base",
       "cacheVariables": {
@@ -148,6 +155,10 @@
     {
       "name": "linux-release-cuda",
       "configurePreset": "linux-release-cuda"
+    },
+    {
+      "name": "linux-release-cuda-one-arch",
+      "configurePreset": "linux-release-cuda-one-arch"
     },
     {
       "name": "windows-debug-cuda",
@@ -203,6 +214,11 @@
       "name": "linux-release-cuda",
       "inherits": "test-base",
       "configurePreset": "linux-release-cuda"
+    },
+    {
+      "name": "linux-release-cuda-one-arch",
+      "inherits": "test-base",
+      "configurePreset": "linux-release-cuda-one-arch"
     },
     {
       "name": "windows-debug-cuda",
