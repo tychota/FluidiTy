@@ -41,7 +41,9 @@ The speed (--speed, default commit):
           upgrade is not in the hash: run `--speed commit` to configure again. The release build, the paper, the proof and cuda are left out, each printed as
           `NOT RUN <step> (quick)`, so a quick pass is never read as a full one. An untracked file is a changed file,
           but the gate stops at `FAIL tree` for one unless --allow-dirty is given, so it selects modules only then.
-          With --only, quick runs the named step in full (every module's unit and functional tests, both presets).
+          With --only, quick runs the named step in full (every module's unit and functional tests, both presets);
+          `--speed quick --only cuda` builds the preset linux-release-cuda-one-arch, as at commit speed (cuda_preset
+          gives the four-architecture linux-release-cuda only at full speed).
   commit  before each commit: every step below, with the parallel tests and the tidy cache. The cuda step is lighter:
           it builds the preset linux-release-cuda-one-arch (one CUDA architecture, 86-real, the oldest target, in its
           own build tree), and it runs only when the commit changes a file the CUDA build reads directly
@@ -126,19 +128,20 @@ The steps, in order:
           `leanchecker` come from elan (~/.elan/bin) and must be on PATH; without `lake` the step prints
           `FAIL proof: lake is not installed`. It is not in `quick`. The proof covers exact real numbers, not
           rounding (design 5.5).
-  cuda    build the CUDA image, then, inside a container, build everything of the preset the speed picks (linux-release-cuda-one-arch at commit speed,
-          linux-release-cuda at full speed; cuda_preset), run
+  cuda    build the CUDA image, then, inside a container, build everything of the preset the speed picks
+          (linux-release-cuda-one-arch at quick and commit speed, linux-release-cuda at full speed; cuda_preset), run
           clang-tidy over the .cc files that only the CUDA build compiles (the list CMake writes to
           gpu_only_sources.txt), run tools/run_tidy.py, with the same cache, over the host .cc files that name
           FLUIDITY_HAS_GPU (the debug tidy step never reads their GPU branches), and run the tests labelled cpu and
           no_gpu. Findings of that second run that are listed in tools/gpu_tidy_known_findings.txt, each with its
           reason, do not fail the step; a listed finding that is gone does. The container has no GPU, so GPU code is
-          compiled, not run. Then every tracked .cc and .cu file under src/ and tests/ must appear in the CUDA build's compile
-          commands, and every tracked .h and .cuh file under src/ and tests/ must be compiled alone there, as a header-alone
-          file (header_check/<include path>.cc or .cu, which fluidity_add_headers writes): a file that is neither
+          compiled, not run. Then every tracked .cc and .cu file under src/ and tests/ must appear in the CUDA build's
+          compile commands, and every tracked .h and .cuh file under src/ and tests/ must be compiled alone there, as a
+          header-alone file (header_check/<include path>.cc or .cu, which fluidity_add_headers writes): a file that is
+          neither
           fails the step by name. The exception is a test header (a header directly in
-          src/fluidity/<module>/testing/, such as fluidity/base/testing/base_support.h): the header-alone files belong to the library, which does not link
-          GoogleTest, so a test header is compiled by the test programs that include it.
+          src/fluidity/<module>/testing/, such as fluidity/base/testing/base_support.h): the header-alone files belong to
+          the library, which does not link GoogleTest, so a test header is compiled by the test programs that include it.
 
 The container keeps its tools, Conan packages and build tree in a Docker volume named after a short hash of the
 repository's absolute path (cuda_out_volume), so two checkouts never share a build tree. List the volumes with

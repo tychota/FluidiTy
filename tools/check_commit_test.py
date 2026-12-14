@@ -124,7 +124,8 @@ class FakeRun:
         if command[:2] == ["docker", "run"]:
             compiled = list(self._compiled)
             if self._compiled_by_default:
-                preset = "linux-release-cuda-one-arch" if "--preset linux-release-cuda-one-arch" in command[-1] else "linux-release-cuda"
+                is_one_arch = "--preset linux-release-cuda-one-arch" in command[-1]
+                preset = "linux-release-cuda-one-arch" if is_one_arch else "linux-release-cuda"
                 compiled += [
                     header_check_path(path, preset=preset) for path in self._tracked if path.endswith((".h", ".cuh"))
                 ]
@@ -362,7 +363,9 @@ def test_container_tidies_the_host_files_that_name_the_gpu_macro_with_the_cache_
     script = container_script(monkeypatch, capsys, repo)
     assert "FLUIDITY_HAS_GPU /src/src /src/tests" in script
     assert "--include='*.cc'" in script
-    assert "python /src/tools/run_tidy.py --build-folder /out/build/linux-release-cuda-one-arch --repository /src" in script
+    assert (
+        "python /src/tools/run_tidy.py --build-folder /out/build/linux-release-cuda-one-arch --repository /src" in script
+    )
     assert "--cache-folder /out/tidy-cache" in script
 
 

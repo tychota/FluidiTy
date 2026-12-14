@@ -569,16 +569,18 @@ section 9 lists as open for a module, work on that name stops and the owner is a
     `86-real`, the oldest target, in its own build tree), and it is left out, with `NOT RUN cuda (commit speed: no file
     the CUDA build reads directly changed; run by --speed full)` and a passing gate, unless the commit changes a `.cu`
     or `.cuh` file; a file whose name contains `gpu`; a `.cc` or `.h` file that names `FLUIDITY_HAS_GPU`; a
-    `CMakeLists.txt`, a `.cmake` file, `CMakePresets.json` or another build file at the repository root; `tools/check_commit.py`,
-    `tools/run_tidy.py`, `tools/gpu_tidy_known_findings.txt`; or anything under `tools/cuda-container/`. The cost: a
+    `CMakeLists.txt`, a `.cmake` file, `CMakePresets.json` or another build file at the repository root;
+    `tools/check_commit.py`, `tools/run_tidy.py`, `tools/gpu_tidy_known_findings.txt`; or anything under
+    `tools/cuda-container/`. The cost: a
     shared `.h` change that breaks nvcc is caught at the next device commit or at the full gate before the push. The
     commit is the staged and untracked changes, or `HEAD` on a clean tree; when git cannot list them, or there are
     none, the step runs.
   - `full`: `commit` with `--no-cache`, so tidy checks every file, and with every test (unit and functional) in
     both presets, and the cuda step always, on the four-architecture preset `linux-release-cuda`; the two CUDA build
     trees stay warm side by side in the Docker volume. It must pass before a push; CI uses it.
-  `--only <step>` works at every speed, and `--only cpu` runs the tests of the speed. At `quick` it runs the named step in full (every module's tests, both
-  presets), and the exit code is still 3.
+  `--only <step>` works at every speed, and `--only cpu` runs the tests of the speed. At `quick` it runs the named
+  step in full (every module's tests, both presets; `--only cuda` builds `linux-release-cuda-one-arch`), and the exit
+  code is still 3.
   - `FAIL tree: unstaged or untracked: <paths>`: printed first, only when a file is untracked or has unstaged
     changes outside the ignored paths; every step is then `NOT RUN`. Staged changes are fine. With `--allow-dirty`
     the gate prints `NOTE tree: unstaged or untracked files are being tested` instead and goes on; use it for work
@@ -660,7 +662,8 @@ section 9 lists as open for a module, work on that name stops and the owner is a
     with `lake exe cache get` in `proofs/`. `--speed quick` leaves it out. The proof is over exact real numbers and
     does not cover rounding.
   - `PASS cuda`: in the CUDA container (`tools/cuda-container/Dockerfile`), everything of the preset
-    `linux-release-cuda-one-arch` (at `commit` speed; `linux-release-cuda` at `full`) compiled and linked, every `.cu` file and the `gpu` tests included; clang-tidy reported
+    `linux-release-cuda-one-arch` (at `quick` and `commit` speed; `linux-release-cuda` at `full`) compiled and linked,
+    every `.cu` file and the `gpu` tests included; clang-tidy reported
     nothing on the `.cc` files that only this build compiles (CMake lists them in `gpu_only_sources.txt`) and nothing
     but the findings of `tools/gpu_tidy_known_findings.txt` on the host `.cc` files that name `FLUIDITY_HAS_GPU`, whose
     GPU branches the debug `tidy` step never reads (`tools/run_tidy.py`, the same cache, kept in the container's volume;

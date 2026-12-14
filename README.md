@@ -73,7 +73,9 @@ uv run python tools/check_commit.py --only cuda
 This builds the image of `tools/cuda-container/Dockerfile` and runs it with the repository mounted read-only. The
 tools, the Conan packages and the build tree live in a Docker volume named after this checkout's path,
 `fluidity-cuda-out-<hash>`, so only the first run fetches them and two checkouts never share a build tree. Inside,
-it builds everything of the preset `linux-release-cuda`, tidies the `.cc` files only that build compiles, and runs
+it builds everything of the preset `linux-release-cuda-one-arch` (one architecture, `sm_86`; at commit speed the
+step runs only when a file the CUDA build reads directly changes, and `--speed full` builds the four architectures of
+`linux-release-cuda`), tidies the `.cc` files only that build compiles, and runs
 the tests labelled `cpu` and `no_gpu`. The container has no GPU, so the GPU code is compiled, not run. The output
 of the last run is in `out/check-commit/cuda.log`. To start again from nothing, or to remove the volume of a deleted
 checkout, list the volumes with `docker volume ls --filter name=fluidity-cuda-out` and remove one with
