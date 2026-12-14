@@ -50,7 +50,8 @@
 // sealed gas; the solve treats each blob on its own.
 // Order matters: equations are numbered in ascending cell place and connections listed in ascending face place, and
 // every sum adds its terms in that order, so the GPU gives the same bits as the CPU. The function checks everything
-// first (steps 1 to 6) and writes nothing before the checks pass; a failed build leaves no usable equations.
+// first (steps 1 to 6) and writes nothing but the mark that the earlier equations are stale (equations_build_number
+// is set to 0 before the checks); a failed build leaves no usable equations.
 
 namespace fluidity::pressure {
 namespace {
@@ -786,8 +787,8 @@ void ApplyClassesOfConnections(
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
-// For this file only: the class that the blocking-material faces offer: a face with one solved end is a reference end
-// (C2 (a)), its g holds the blob's pressure.
+// For this file only: the class that the blocking-material faces offer: a face with one solved end is a reference end,
+// its g holds the blob's pressure.
 void ApplyClassesOfMaterialFaces(PressureArrays& arrays, const MaterialFaceEnds& material_ends) {
   const CellEquation* cell_equations = arrays.cell_equations.data();
   PressureBlob* blobs = arrays.blobs.data();

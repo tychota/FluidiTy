@@ -566,7 +566,7 @@ FLUIDITY_CPU_AND_GPU inline void ApplyMaterialVelocityAt(
 
 // ---- The check of the solve ----
 
-// Writes the row of the sealed gas blob `blob` after the solve (step 21, C2 (b)): its pressure
+// Writes the row of the sealed gas blob `blob` after the solve (step 21): its pressure
 // `given_gas_pressures[blob]` (Pa above the atmosphere) when that array is given, else recovered from `pressure` (Pa,
 // by cell place), and the volume error of its row from `velocity` (m/s along +axis, by face place), to
 // volume_errors[blob] (m3/s) and rates[blob] (1/s, the volume error over the gas volume). Offers the failure of a

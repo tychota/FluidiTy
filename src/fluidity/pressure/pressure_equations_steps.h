@@ -200,7 +200,7 @@ struct EquationArrays {
   const std::uint32_t* material_face_end_low = nullptr;
   const std::uint32_t* material_face_end_high = nullptr;
   std::uint32_t material_face_count = 0;
-  // The sealed gas blobs of the build (C2 (b)): sealed_gas_blob_count entries in each of the first three arrays, 0 and
+  // The sealed gas blobs of the build: sealed_gas_blob_count entries in each of the first three arrays, 0 and
   // null pointers without blobs. The input blobs; the divisor D = S + the sum of g over the blob's connections, in
   // m3/(Pa s); the right side r, in m3/s. blob_of_connection has one entry for each face place: the blob that the
   // connection at that face place leads to, kNoBlob for every other face place.
@@ -259,7 +259,7 @@ struct EquationCall {
   // The blocking-material faces of the call, by input order; null with a count of 0 for none.
   const BlockingMaterialFace* blocking_material_faces = nullptr;
   std::uint32_t blocking_material_face_count = 0;
-  // The sealed gas blobs of the call (C2 (b)): by cell place, the index of the blob an air cell belongs to, kNoBlob
+  // The sealed gas blobs of the call: by cell place, the index of the blob an air cell belongs to, kNoBlob
   // elsewhere, and the gas pressure above the background of each cell (Pa). Both null: no blobs. Every index is below
   // sealed_gas_blob_count.
   const std::uint32_t* sealed_gas_blob_of_cell = nullptr;
@@ -926,7 +926,7 @@ struct MaterialFaceResult {
   double flow_before_pressure = 0;  // m3/s along +axis: A velocity_before_pressure - coverage_volume_rate.
 };
 
-// Reads the blocking-material face `face` (C2 (a)): finds the equations of the two ends of its piece, checks its
+// Reads the blocking-material face `face`: finds the equations of the two ends of its piece, checks its
 // values and computes its coefficients and its flow before pressure. An end is solved when its cell has an equation.
 // Requires: face.face_piece_index is below the face places of the grid.
 // Fails: kBadInput   blocked_area or face_mass is not finite and above 0, the velocity before pressure or the coverage
@@ -975,7 +975,7 @@ ComputeMaterialFaceAt(const EquationCall& call, const BlockingMaterialFace& face
   };
 }
 
-// Adds one blocking-material face to the balances of its solved ends (C2 (a)): each solved end gets
+// Adds one blocking-material face to the balances of its solved ends: each solved end gets
 // own_weight += g and flow_imbalance_before_pressure += -s (A u - coverage_volume_rate), s = +1 at the low end and -1
 // at the high end. Called for the faces in input order, after every piece is added, so each own weight sums its terms
 // in step 15's row order (own term, connections, material faces).
@@ -1256,7 +1256,7 @@ struct SealedGasBlobResult {
   double right_side = 0;  // m3/s: r = inflow + heat + boundary + S c - the sum of g ref.
 };
 
-// Computes the divisor D and the right side r of the sealed gas blob number `blob_index` (C2 (b)), from the
+// Computes the divisor D and the right side r of the sealed gas blob number `blob_index`, from the
 // connections of `arrays` that lead to it (arrays.blob_of_connection): with S = ComputeGasSqueezeAllowance of the blob,
 // c = its pressure_above_atmosphere and, for each connection c, g = flow_per_pressure and ref = reference_pressure,
 //   D = S + sum of g,

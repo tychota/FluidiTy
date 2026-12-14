@@ -19,7 +19,7 @@
 // flow of the liquid's velocity only; a material face's velocity before pressure is already in the build's flow
 // imbalance), and CheckFlowImbalance counts each face's flow after the pressure, recovered from `pressure`, also when
 // the equations hold free solids (the free solids' outflow term reads the pushes and the pressure, not the faces).
-// Equations that hold sealed gas blobs (C2 (b)) are kBadInput in the forms without a blob buffer that need a blob's
+// Equations that hold sealed gas blobs are kBadInput in the forms without a blob buffer that need a blob's
 // far-end pressure (the pushes, the volume error, the own weight, the start pressure): the forms with a blob buffer,
 // and the forms with given material and free-solid velocities, are in pressure/coupled_solve_pieces.h.
 // CheckFlowImbalance accepts them: it recovers each blob's pressure from `pressure` and checks each blob's equation,
@@ -219,7 +219,7 @@ std::expected<void, PressureFailure> ComputeFlowImbalance(
 //     net_volume_change      step_duration x sum of volume_error;  total_volume_change step_duration x sum of
 //                            |volume_error|
 //     equation_error_norm    the 2-norm of the volume errors, m3/s
-//   Each sealed gas blob j of the equations (C2 (b)) has its pressure recovered from `pressure`, p_j = (r_j + the sum
+//   Each sealed gas blob j of the equations has its pressure recovered from `pressure`, p_j = (r_j + the sum
 //   over its connections of g p_c) / D_j (the sum by the per-group rule of design step 20, p_c the pressure of the
 //   connection's liquid cell), and its row is checked like a cell's:
 //     blob_error = inflow_after + heat_volume_rate + boundary_volume_rate - S_j (p_j - c_j)                (m3/s)

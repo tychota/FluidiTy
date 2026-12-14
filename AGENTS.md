@@ -571,10 +571,9 @@ section 9 lists as open for a module, work on that name stops and the owner is a
     or `.cuh` file; a file whose name contains `gpu`; a `.cc` or `.h` file that names `FLUIDITY_HAS_GPU`; a
     `CMakeLists.txt`, a `.cmake` file, `CMakePresets.json` or another build file at the repository root;
     `tools/check_commit.py`, `tools/run_tidy.py`, `tools/gpu_tidy_known_findings.txt`; or anything under
-    `tools/cuda-container/`. The cost: a
-    shared `.h` change that breaks nvcc is caught at the next device commit or at the full gate before the push. The
-    commit is the staged and untracked changes, or `HEAD` on a clean tree; when git cannot list them, or there are
-    none, the step runs.
+    `tools/cuda-container/`. The cost: a shared `.h` change that breaks nvcc is caught at the next device commit or at
+    the full gate before the push. The commit is the staged and untracked changes, or `HEAD` on a clean tree; when git
+    cannot list them, or there are none, the step runs.
   - `full`: `commit` with `--no-cache`, so tidy checks every file, and with every test (unit and functional) in
     both presets, and the cuda step always, on the four-architecture preset `linux-release-cuda`; the two CUDA build
     trees stay warm side by side in the Docker volume. It must pass before a push; CI uses it.

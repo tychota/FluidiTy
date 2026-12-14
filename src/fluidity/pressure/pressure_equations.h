@@ -18,7 +18,7 @@
 //   connected bodies of liquid: PressureEquations::blobs and the blob_index of each equation. A blob is joined
 //   through the connections between two equation cells, through the cells that push one free solid and through the
 //   cells whose connections lead to one sealed gas blob; its label is
-//   the smallest cell place of its cells, and the blobs are ordered by it. It reads blocking-material faces (C2 (a)):
+//   the smallest cell place of its cells, and the blobs are ordered by it. It reads blocking-material faces:
 //   each solved end of a face gets g = step_duration blocked_area^2 / face_mass in its own weight, and the face's flow
 //   A velocity_before_pressure - coverage_volume_rate replaces the coverage part in its flow imbalance. A face between
 //   two equation cells joins their blobs; a face with one solved end is a reference end. It reads sealed gas blobs (C2
@@ -142,7 +142,7 @@ struct EquationInputs {
   // GPU grid the list stays CPU memory and is copied to the GPU, where its values are checked in the build's pass, so a
   // failure of a face is the same kBadInput at the first failing face.
   std::span<const BlockingMaterialFace> blocking_material_faces;
-  // The sealed gas blobs (C2 (b)), solved with the liquid: at most the buffers' max_sealed_gas_blobs and the cell
+  // The sealed gas blobs, solved with the liquid: at most the buffers' max_sealed_gas_blobs and the cell
   // places, each with gas_volume, background_pressure and heat_ratio finite and above 0 and the rest finite, and with
   // a first_cell_index that is a cell place whose entry in sealed_gas_blob_of_cell is the blob's own index (kBadInput
   // otherwise, with that place). By cell

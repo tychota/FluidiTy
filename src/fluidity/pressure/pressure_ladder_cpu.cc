@@ -42,10 +42,11 @@
 // merging neighbouring cells of the rung below (rung 0 is the cell equations). One pass goes down the rungs smoothing
 // the error (weighted Jacobi, a simple neighbour-averaging relaxation), then solves the small equations of each blob
 // directly (Cholesky factorization, once a blob has at most kMaxDirectSolveCells cells), then goes back up spreading
-// the corrections to the cells. The pass makes each iteration of the conjugate gradient in pressure_solve_cpu.cc
-// converge in few iterations. Pressures are in Pa, errors in m3/s, connection weights in m3/(Pa s). Order matters:
-// cells and connections are numbered in fixed orders (by block, blob, merged cell id) and every sum adds in that order,
-// so the result does not depend on the cut into batches or on the processor.
+// the corrections to the cells. The pass makes the conjugate gradient of pressure_solve_cpu.cc converge in few
+// iterations. Pressures are in Pa, errors in m3/s, connection weights in m3/(Pa s). Order matters:
+// cells and connections are numbered in fixed orders (rung 1 by block, blob and merged cell id; the rungs above by blob
+// and merged cell id) and every sum adds in that order, so the result does not depend on the cut into batches or on
+// the processor.
 
 namespace fluidity::pressure {
 namespace {
@@ -142,7 +143,7 @@ struct LadderBuild {
   std::uint32_t block_count = 0;
   // The weights of the pairs of rung 0 (the connections, then the material-only pairs), in the tail of
   // ladder_connection_weights: the tail is free while rung 1 is built, since rung 1 has at most one connection for each
-  // pair of rung 0. A connection's weight includes g of the faces on its piece (C2 (e)).
+  // pair of rung 0. A connection's weight includes g of the faces on its piece.
   double* weights_zero = nullptr;
   // The ends of the material-only pairs of rung 0 as ToConnectionKey(equation, equation), in the tail of
   // ladder_connection_ends (free while rung 1 is built, as the weights are): entry j is pair connection_count + j.
@@ -290,10 +291,10 @@ void ApplyMaterialFaceDiagonals(const EquationArrays& record, double* diagonals)
   }
 }
 
-// For this file only: build stage 3b. Adds the blocking-material faces to rung 0 (C2 (e)), unscaled: g of a face with
-// one solved end goes to that end's own weight; g of a face with two solved ends goes to the pair weight of its piece,
-// the connection's weight when the piece is a connection, else a pair after the connections (the faces of one piece are
-// adjacent and share it).
+// For this file only: build stage 3b. Adds the blocking-material faces to the weights of rung 0, unscaled: g of a face
+// with one solved end goes to that end's own weight; g of a face with two solved ends goes to the pair weight of its
+// piece, the connection's weight when the piece is a connection, else a pair after the connections (the faces of one
+// piece are adjacent and share it).
 void ApplyMaterialFacesToRungZero(const LadderBuild& build) {
   const EquationArrays& record = build.arrays->equation_arrays;
   std::uint32_t pair_count = 0;

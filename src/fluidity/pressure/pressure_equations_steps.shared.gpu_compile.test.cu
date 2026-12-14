@@ -62,12 +62,12 @@ __global__ void ApplyEveryEquationStep(
   values[7] = ComputeFreeSolidTermOfRow(pushes, 1, arrays->guided_inverse_masses, push_sums, call->step_duration, item);
   values[8] = ComputeRowOfProduct(*arrays, item, values, values[7]);
   values[9] = ComputeRightHandSideOfRow(*arrays, item);
-  // The blocking-material face of C2 (a): its coefficients and flow, its balances and its term of a row.
+  // The blocking-material face: its coefficients and flow, its balances and its term of a row.
   const MaterialFaceResult material_face = ComputeMaterialFaceAt(*call, call->blocking_material_faces[item]);
   ApplyMaterialFaceToBalances(material_face, equations);
   values[9] =
       values[9] + material_face.coefficients.flow_per_pressure + ComputeMaterialFaceTermOfRow(*arrays, item, values);
-  // The sealed gas blob of C2 (b): its blob, divisor and right side, its terms of a row and its failure key.
+  // The sealed gas blob: its blob, divisor and right side, its terms of a row and its failure key.
   values[9] = values[9] + static_cast<double>(ComputeSealedGasBlobOfCell(*call, item));
   const SealedGasBlobResult sealed_gas =
       ComputeSealedGasBlobAt(*arrays, arrays->sealed_gas_blobs[0], 0, call->step_duration);

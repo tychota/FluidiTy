@@ -738,7 +738,7 @@ struct SealedGasRowResult {
   double rate = 0;  // 1/s: |volume_error| / gas_volume.
 };
 
-// Computes the volume error of the row of the sealed gas blob `blob_index` (m3/s, C2 (b)) from the velocity `velocity`
+// Computes the volume error of the row of the sealed gas blob `blob_index` (m3/s) from the velocity `velocity`
 // (m/s along +axis, by face place) and the blob's pressure `sealed_gas_pressure` (Pa above the atmosphere), with
 // S = ComputeGasSqueezeAllowance of the blob, c its pressure_above_atmosphere and inflow = the sum over the blob's
 // connections (ComputeSumOverBlobConnections) of - s (open_area velocity + solid_volume_rate), s = +1 when the air end
@@ -781,7 +781,7 @@ FLUIDITY_CPU_AND_GPU inline PieceValue ComputeSealedGasVolumeErrorOfBlob(
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
-// Computes the volume error and its rate of the row of the sealed gas blob `blob_index` (step 21, C2 (b)) from the
+// Computes the volume error and its rate of the row of the sealed gas blob `blob_index` (step 21) from the
 // velocity after pressure `velocity` (m/s along +axis, by face place) and the blob's pressure `sealed_gas_pressure` (Pa
 // above the atmosphere): the volume error is ComputeSealedGasVolumeErrorOfBlob with kIncluded. The rate is its
 // absolute value over the gas volume.

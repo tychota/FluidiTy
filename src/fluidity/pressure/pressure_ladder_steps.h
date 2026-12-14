@@ -697,8 +697,8 @@ FLUIDITY_CPU_AND_GPU inline void ApplyRungZeroConnectionWeightAt(
   const EquationArrays& equations = arrays.equations;
   const CellConnection& connection = equations.connections[connection_index];
   double weight = ComputeLadderConnectionWeight(connection, arrays.connection_scale);
-  // C2 (e): g of each blocking-material face with two solved ends on the connection's piece joins the piece's weight,
-  // unscaled, in input order.
+  // The weights of rung 0: g of each blocking-material face with two solved ends on the connection's piece joins the
+  // piece's weight, unscaled, in input order.
   const MaterialFaceRun run = FindMaterialFacesOfPiece(
       equations.material_faces,
       equations.material_face_count,
@@ -732,8 +732,8 @@ ComputeRungZeroOwnWeightOfEquation(const LadderStepArrays& arrays, std::uint32_t
       own_weight += ComputeLadderConnectionWeight(*connection, arrays.connection_scale);
     }
   }
-  // C2 (e): g of each blocking-material face with one solved end, this one, joins the own weight, unscaled, in input
-  // order (a face with two solved ends joins the pair weight of its piece instead).
+  // The weights of rung 0: g of each blocking-material face with one solved end, this one, joins the own weight,
+  // unscaled, in input order (a face with two solved ends joins the pair weight of its piece instead).
   for (int piece = 0; piece < pieces.count; ++piece) {
     const MaterialFaceRun run =
         FindMaterialFacesOfPiece(equations.material_faces, equations.material_face_count, pieces.faces[piece].value);
@@ -820,11 +820,11 @@ FLUIDITY_CPU_AND_GPU inline double ComputeRungZeroEquationsOfEquation(
   return applied;
 }
 
-// Says whether blocking-material face `face` starts a pair of rung 0 beyond the connections (C2 (e)): 1 for the first
-// face of a face piece when both of the face's ends are solved and the piece is no connection, else 0. The faces of one
-// piece are adjacent in the list and have the same ends, so they share one pair; a face with one solved end makes no
-// pair, and a face on a connection adds to the connection's weight (ApplyRungZeroConnectionWeightAt). The CPU half
-// counts the same pairs in ascending face (CountMaterialOnlyPairs).
+// Says whether blocking-material face `face` starts a pair of rung 0 beyond the connections:
+// 1 for the first face of a face piece when both of the face's ends are solved and the piece is no connection, else 0.
+// The faces of one piece are adjacent in the list and have the same ends, so they share one pair; a face with one
+// solved end makes no pair, and a face on a connection adds to the connection's weight
+// (ApplyRungZeroConnectionWeightAt). The CPU half counts the same pairs in ascending face (CountMaterialOnlyPairs).
 FLUIDITY_CPU_AND_GPU inline std::uint32_t
 ComputeMaterialPairStartFlagAt(const EquationArrays& equations, std::uint32_t face) noexcept {
   const bool is_pair =

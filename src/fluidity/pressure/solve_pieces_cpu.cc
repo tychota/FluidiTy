@@ -253,7 +253,7 @@ ApplyFlowImbalances(const PressureEquations& equations, const double* velocity, 
   return {};
 }
 
-// For this file only: adds to `sums` (by cell place) the flow change of every blocking-material face (C2 (a)), faces in
+// For this file only: adds to `sums` (by cell place) the flow change of every blocking-material face, faces in
 // input order: the face carries ComputeFlowChangeOfMaterialFace m3/s from its low end to its high end, so the low end
 // loses it and the high end gains it. Without `given_velocity` the face's velocity after the solve is recovered from
 // `pressure` (u_k - u = ComputeMaterialVelocityAfterPressure(0, dt A / m, p_low, p_high), an unsolved end at 0, so the
@@ -2257,7 +2257,7 @@ struct SealedGasRates {
   bool is_any_above_limit = false;  // A blob has |volume_error| above max_volume_error_rate x its gas_volume.
 };
 
-// For this file only: the equation of every sealed gas blob after the solve (step 21, C2 (b)): the blob's pressure
+// For this file only: the equation of every sealed gas blob after the solve (step 21): the blob's pressure
 // recovered from `pressure` (ComputeSealedGasPressureOfBlob), or read from `given_sealed_gas_pressure` (Pa, by blob;
 // null: recover it), and the volume error of its equation from `velocity` (ComputeSealedGasRowOfBlob), the worst rate
 // (the lowest blob among equal rates) and whether a blob is above its limit. The CPU half of the pass; the GPU half is

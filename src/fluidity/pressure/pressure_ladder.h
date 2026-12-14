@@ -42,12 +42,13 @@
 //   (PressureArrays::ladder_high_end_lists and ladder_high_end_starts). pressure/pressure_ladder_gpu.h is its launches.
 //   Inside a solve (the GPU solve's loop): the pass runs without a read, on the solve's progress record; see
 //   ApplyPressureLadderInSolve.
-//   Blocking-material faces are in rung 0 (C2 (e)), with g = step_duration blocked_area^2 / face_mass, never multiplied
-//   by connection_scale: a face with two solved ends adds g to the pair weight of its piece (the connection's weight,
-//   or a pair of its own when the piece has no connection), a face with one solved end adds g to the own weight of that
-//   end, so its blob holds a reference. The connections of a sealed gas blob stay reference ends (C2 (e)): each weighs
-//   flow_per_pressure in the own weight of its liquid cell, as an air end does, and the rank-one term of the blob is
-//   left out, as that of a free solid; the liquid joined to a blob is kCanBeSqueezed, so no mean is removed from it.
+//   Blocking-material faces add to the weights of rung 0, with g = step_duration blocked_area^2 / face_mass, never
+//   multiplied by connection_scale: a face with two solved ends adds g to the pair weight of its piece (the
+//   connection's weight, or a pair of its own when the piece has no connection), a face with one solved end adds g to
+//   the own weight of that end, so its blob holds a reference. The connections of a sealed gas blob stay reference ends
+//   in the weights of rung 0: each weighs flow_per_pressure in the own weight of its liquid cell, as an air end does,
+//   and the rank-one term of the blob is left out, as that of a free solid; the liquid joined to a blob is
+//   kCanBeSqueezed, so no mean is removed from it.
 //   Batched layout (BufferSizes::max_loaded_blocks above 0, FindSolveBatches not null; design 5 F): both functions run
 //   batch by batch in sweeps over the solve batches (pressure/solve_batches.h) and give the bytes of the ladder, and
 //   the result within the solver's tolerance, of the calls in one piece, whatever the cut. A sweep loads every batch

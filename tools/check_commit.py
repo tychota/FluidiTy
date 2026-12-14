@@ -138,10 +138,10 @@ The steps, in order:
           compiled, not run. Then every tracked .cc and .cu file under src/ and tests/ must appear in the CUDA build's
           compile commands, and every tracked .h and .cuh file under src/ and tests/ must be compiled alone there, as a
           header-alone file (header_check/<include path>.cc or .cu, which fluidity_add_headers writes): a file that is
-          neither
-          fails the step by name. The exception is a test header (a header directly in
-          src/fluidity/<module>/testing/, such as fluidity/base/testing/base_support.h): the header-alone files belong to
-          the library, which does not link GoogleTest, so a test header is compiled by the test programs that include it.
+          neither fails the step by name. The exception is a test header (a header directly in
+          src/fluidity/<module>/testing/, such as fluidity/base/testing/base_support.h): the header-alone files
+          belong to the library, which does not link GoogleTest, so a test header is compiled by the test programs
+          that include it.
 
 The container keeps its tools, Conan packages and build tree in a Docker volume named after a short hash of the
 repository's absolute path (cuda_out_volume), so two checkouts never share a build tree. List the volumes with
