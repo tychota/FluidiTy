@@ -41,6 +41,17 @@
 #include "fluidity/pressure/pressure_status_record.h"
 #endif
 
+// Reading guide for someone who knows C++ but not fluid simulation (details: pressure/pressure_equations.h).
+//
+// BuildPressureEquations turns the liquid of one grid into the unknowns and coefficients of the pressure solve. Each
+// cell that holds liquid or gas is one equation whose unknown is the cell's pressure (Pa). Each open face piece beside
+// such a cell is a connection: for each pascal of pressure difference between its two cells it changes the flow (m3/s)
+// by flow_per_pressure (m3/(Pa s)). A blob is a connected body of liquid, joined through connections, free solids and
+// sealed gas; the solve treats each blob on its own.
+// Order matters: equations are numbered in ascending cell place and connections listed in ascending face place, and
+// every sum adds its terms in that order, so the GPU gives the same bits as the CPU. The function checks everything
+// first (steps 1 to 6) and writes nothing before the checks pass; a failed build leaves no usable equations.
+
 namespace fluidity::pressure {
 namespace {
 

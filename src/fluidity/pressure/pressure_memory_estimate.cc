@@ -37,6 +37,13 @@
 #include "fluidity/pressure/pressure_stack_gpu.h"
 #endif
 
+// Reading guide for someone who knows C++ but not fluid simulation (details: pressure/pressure_memory_estimate.h).
+//
+// The pressure module allocates all its working memory once, from the limits in BufferSizes. This file lists every
+// array as an entry (name, how its item count follows the grid, bytes for each item, copies, where it lives) and the
+// ladder entries use bounds derived below. The list is the one source for the bytes asked of the GPU and for the
+// buffers BuildPressureBuffers hands out, so the two never differ.
+
 namespace fluidity::pressure {
 namespace {
 
@@ -138,8 +145,8 @@ std::uint64_t ComputeHalvingRungCells(std::uint64_t block_count) {
   return (kCellsPerBlockOnFirstHalving + kLaterHalvingRungs) * block_count;
 }
 
-// Items of each cell array of the ladder's rungs 1 and up, all rungs together: the larger of 2 * max_cells, which
-// the first layout reserved, and the bound below.
+// Items of each cell array of the ladder's rungs 1 and up, all rungs together: the larger of the floor 2 * max_cells
+// and the bound below.
 //
 // Assumption: at most one continuing blob lies in each halving group of 2 x 2 x 2 coordinates on the halving rungs.
 //   A grid with several blobs split by closed faces in one halving group can need more cells than the bound; then
@@ -179,15 +186,15 @@ std::uint64_t ComputeLadderCellItems(const BufferSizes& sizes) {
 }
 
 // Items of the member lists and of the coarse cell of each cell: the cells of the rungs plus the equations of rung 0.
-// The cells of the rungs are ComputeLadderCellItems, so these are never below what the first layout reserved. The
+// The cells of the rungs are ComputeLadderCellItems, so these are never below max_cells * 3. The
 // corrections and the errors of one pass hold the same count: max_cells for rung 0, which has one cell for each
 // equation, and the cells of the rungs above rung 0, sized by the same rule as the rung cells.
 std::uint64_t ComputeLadderMemberItems(const BufferSizes& sizes) {
   return sizes.max_cells + ComputeLadderCellItems(sizes);
 }
 
-// Items of the ladder's connection weights and ends, all rungs together: the larger of 2 * max_face_pieces, which
-// the first layout reserved, and the bound of max_face_pieces for each merging rung (a rung has at most the connections
+// Items of the ladder's connection weights and ends, all rungs together: the larger of the floor 2 * max_face_pieces
+// and the bound of max_face_pieces for each merging rung (a rung has at most the connections
 // of the rung below), 3 for each cell of a halving rung (its neighbours are the cells of a lattice of one size, so it
 // has at most 3 connections to a higher cell, under the assumption of ComputeLadderCellItems), and max_face_pieces more
 // for the weights of rung 0, which BuildPressureLadder keeps in the tail while it writes rung 1.

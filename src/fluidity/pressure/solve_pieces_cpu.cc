@@ -44,6 +44,17 @@
 #include "fluidity/pressure/solve_pieces_gpu.h"
 #endif
 
+// Reading guide for someone who knows C++ but not fluid simulation (details: pressure/flow_imbalance.h and
+// pressure/coupled_solve_pieces.h).
+//
+// The pieces are the single operations of the pressure solve, each usable on its own by the joint solve of velocity and
+// pressure: the volume error of each cell (m3/s: the flow that the velocities carry out of the cell, minus what the
+// cell must lose), the own weight of each cell (m3/(Pa s)), the velocity after pressure of each face piece (m/s), and
+// the check that accepts a solve. Besides the connections between cells they handle blocking-material faces (a moving
+// material that holds a face), free solids (a solid that moves as one piece, pushed by the pressure) and sealed gas
+// blobs (a closed air volume whose pressure follows its volume). Every piece checks its inputs before the first write,
+// and every sum adds in a fixed order so the CPU and the GPU agree to the bit.
+
 namespace fluidity::pressure {
 namespace {
 
@@ -801,8 +812,8 @@ void ApplyScanOfBlobConnections(SolveGpuCall& call) {
 }
 
 // For this file only: the volume error of every cell on the GPU, with the velocities of `given` (GPU memory), then, for
-// equations with sealed gas blobs, of every blob's row from `gas_pressures` into `gas_volume_errors` (GPU memory, by
-// blob; both null for equations with no blob).
+// equations with sealed gas blobs, of every blob's equation from `gas_pressures` into `gas_volume_errors` (GPU memory,
+// by blob; both null for equations with no blob).
 // clang-tidy: the pressure, the velocity and the blob arrays are named for what they hold.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 std::expected<void, PressureFailure> ComputeVolumeErrorOnGpuArrays(
@@ -2241,15 +2252,15 @@ std::expected<void, PressureFailure> ApplyPressureOffsetOnGpuArrays(
 
 // For this file only: what the pass over the sealed gas blobs of CheckFlowImbalance found.
 struct SealedGasRates {
-  double max_rate = 0;  // 1/s, the largest |volume error| of a blob's row over its gas_volume; 0 without blobs.
+  double max_rate = 0;  // 1/s, the largest |volume error| of a blob's equation over its gas_volume; 0 without blobs.
   grid::CellPlaceIndex worst_cell_index{.value = grid::kNoIndex};  // The first cell of the blob of the largest rate.
   bool is_any_above_limit = false;  // A blob has |volume_error| above max_volume_error_rate x its gas_volume.
 };
 
-// For this file only: the row of every sealed gas blob after the solve (step 21, C2 (b)): the blob's pressure recovered
-// from `pressure` (ComputeSealedGasPressureOfBlob), or read from `given_sealed_gas_pressure` (Pa, by blob; null:
-// recover it), and the volume error of its row from `velocity` (ComputeSealedGasRowOfBlob), the worst rate (the lowest
-// blob among equal rates) and whether a blob is above its limit. The CPU half of the pass; the GPU half is
+// For this file only: the equation of every sealed gas blob after the solve (step 21, C2 (b)): the blob's pressure
+// recovered from `pressure` (ComputeSealedGasPressureOfBlob), or read from `given_sealed_gas_pressure` (Pa, by blob;
+// null: recover it), and the volume error of its equation from `velocity` (ComputeSealedGasRowOfBlob), the worst rate
+// (the lowest blob among equal rates) and whether a blob is above its limit. The CPU half of the pass; the GPU half is
 // ComputeRatesOfSealedGasBlobsOnGpu.
 // clang-tidy: the pressure and the velocity are two arrays of the call, named for what they hold.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
@@ -2292,11 +2303,11 @@ std::expected<SealedGasRates, PressureFailure> ComputeRatesOfSealedGasBlobs(
 
 #if defined(FLUIDITY_HAS_GPU)
 // For this file only: ComputeRatesOfSealedGasBlobs on the GPU: one thread for each blob writes the volume error and the
-// rate of its row (ApplySealedGasRowsOnGpu), the failure of the lowest failing blob is the CPU's, and the two arrays
-// are read back with the blobs' list to find the worst rate (the lowest blob among equal rates) and whether a blob is
-// above its limit, as the CPU loop does. Uses solve vectors 2 and 3 (the rates and errors by blob), which the cells'
-// stage of the check has consumed; the pressure of each blob is read from `given_sealed_gas_pressure` (GPU memory) when
-// that is given, else recovered from `pressure`.
+// rate of its equation (ApplySealedGasRowsOnGpu), the failure of the lowest failing blob is the CPU's, and the two
+// arrays are read back with the blobs' list to find the worst rate (the lowest blob among equal rates) and whether a
+// blob is above its limit, as the CPU loop does. Uses solve vectors 2 and 3 (the rates and errors by blob), which the
+// cells' stage of the check has consumed; the pressure of each blob is read from `given_sealed_gas_pressure` (GPU
+// memory) when that is given, else recovered from `pressure`.
 // clang-tidy: the pressure and the velocity are two arrays of the call, named for what they hold.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 std::expected<SealedGasRates, PressureFailure> ComputeRatesOfSealedGasBlobsOnGpu(
@@ -2376,7 +2387,7 @@ constexpr auto kCellPlacesOfBlock = static_cast<std::uint32_t>(grid::kCellPlaces
 //   - Free-solid pushes: in the given-motion form each push is read with its cell, by the batch that visits the cell;
 //     in the eliminated form the outflow of every cell comes whole from the step before the sweep (below), and the
 //     sweep takes each cell's own outflow from it with that cell.
-// The arrays read are the whole CPU arrays (Rulings 113-114).
+// The arrays read are the whole CPU arrays, which are CPU memory already, so no batch streams them.
 // What stays on the processor between the sweep and the report: the free solids' outflow before it (ApplyFreeSolid-
 // OutflowRates: push sums by block partials, then one tree sum), and after it the three sums of the report (one partial
 // for each cell block in ascending block order, then math::TreeSum), so they do not depend on the cut.
@@ -2819,7 +2830,8 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfRawArray
   // Steps 1 and 2: the volume error of every cell, from `velocity` and `pressure` only, then the rate of each cell, the
   // worst cell and whether a cell is above its limit.
   // The free solids that the pressure pushes take a volume out of the cells they push, push . (dt G P) for each push
-  // (the A27 sign): the term is computed here from `pressure`, and is not given by the caller, on either processor.
+  // (m3/s, counted as an outflow of the cell, as the equations count it): the term is computed here from `pressure`,
+  // and is not given by the caller, on either processor.
   const bool has_free_solids = equations.arrays->free_solid_count > 0 && given.free_solid_motion == nullptr;
   double* free_solid_outflow_rate = nullptr;
   if (has_free_solids) {
@@ -2888,7 +2900,8 @@ std::expected<FlowImbalanceReport, PressureFailure> CheckFlowImbalanceOfRawArray
         }
     );
   }
-  // Step 3b: the row of each sealed gas blob, from the pressure and the velocity alone. Not in the sums of the cells.
+  // Step 3b: the equation of each sealed gas blob, from the pressure and the velocity alone. Not in the sums of the
+  // cells.
 #if defined(FLUIDITY_HAS_GPU)
   const std::expected<SealedGasRates, PressureFailure> gas_rates = ComputeIsOnGpu(equations)
       ? ComputeRatesOfSealedGasBlobsOnGpu(equations, pressure, given_sealed_gas_pressure, velocity, settings, arrays)

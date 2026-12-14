@@ -238,15 +238,16 @@ void ResetSolveCopyReport(PressureBuffers& buffers);
 // Requires: the whole buffers' cell geometry and face piece geometry, and, when the piece's cell eighths and face piece
 //   centres are bound, those too, are bound to the whole grid (ApplyGridVersion) before the first range of the pass;
 //   the piece buffers' are bound to piece.grid() (FindLiquidSurface binds them). Both buffers on one processor
-//   (debug assertion, A30: not an error). The piece buffers, the whole buffers and the piece are not changed during
+//   (a debug assertion, not an error). The piece buffers, the whole buffers and the piece are not changed during
 //   the call.
 // Fails: kBadInput          the piece buffers are not in the one-piece layout (max_loaded_blocks 0), they are the whole
 //                           buffers, the piece has more blocks than the piece buffers' room, the range is not inside
 //                           the whole buffers' bound blocks, an array of the piece has places and the matching whole
 //                           array has not enough (or the other way round), the two have another number of one-material
 //                           copies, or the records do not fit the whole buffers; no magnitude
-//        kRunOnCallFailed   the buffers are on the GPU: the GPU-to-GPU copy comes with the GPU batch copies, so a GPU
-//                           run fails here
+//        kRunOnCallFailed   the buffers are on the GPU: the GPU-to-GPU copy of a range is not written (the batched GPU
+//                           layout is deferred, except the copies of solve_batches.h and FindMaterialBoundaries), so a
+//                           GPU run fails here
 //        kWrongStageOrder   the piece buffers' geometry mark is 0: the first pass did not succeed on the piece
 //        kWrongGridVersion  a piece of another grid: the piece buffers' geometry is bound to another version or block
 //                           count than piece.grid(), or the whole buffers' is bound to another version (a whole grid

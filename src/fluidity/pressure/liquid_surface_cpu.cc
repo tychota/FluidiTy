@@ -29,6 +29,15 @@
 #include "fluidity/pressure/pressure_status_record.h"
 #endif
 
+// Reading guide for someone who knows C++ but not fluid simulation (details: pressure/liquid_surface.h).
+//
+// The liquid surface is where the distance to the liquid is 0. ComputeDistanceToSurface (distance_to_surface_cpu.cc)
+// gives, at every corner place and cell centre, the distance (m) to the nearest particle's ball, negative inside the
+// liquid. FindLiquidSurface, in this file, cuts each cell and each face piece by that surface and by the solids: the
+// liquid, air and open volumes (m3) of a cell and the open area (m2) of a face piece. The curvature (1/m) of the
+// surface cells feeds the surface tension. The passes run over a range of cell blocks in ascending place order, and a
+// failing pass stops the call at the first failure.
+
 namespace fluidity::pressure {
 namespace {
 

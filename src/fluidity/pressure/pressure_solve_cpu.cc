@@ -45,11 +45,23 @@
 #include "fluidity/pressure/pressure_status_record.h"
 #endif
 
+// Reading guide for someone who knows C++ but not fluid simulation (details: pressure/pressure_solve.h).
+//
+// SolvePressure finds the pressure p (Pa) in every cell so that the liquid neither gains nor loses volume: the
+// equations are A p = b, solved by conjugate gradient, with the ladder of pressure_ladder_cpu.cc correcting the search
+// direction of each iteration. A solve is accepted only when the check (CheckFlowImbalance) finds that the velocity
+// after pressure leaves each cell with a volume error rate (1/s) at most max_volume_error_rate; the check reads the
+// pressure and the velocity, never the solver's own vectors. In the batched layout the same loop runs in sweeps over
+// loaded pieces of the grid; the sums are taken per cell block and then by a tree, so the one-piece and batched forms
+// add in one order.
+
 namespace fluidity::pressure {
 namespace {
 
-// The solve vectors, by the names of the design: p, the error, z, the direction d, the product q, the element products
-// and a scratch that the check and the blob offsets use.
+// The solve vectors, by the names of the design (conjugate gradient on A p = b, one entry per cell place): the
+// pressure p (Pa), the error b - A p (m3/s), the correction z (Pa, the ladder applied to the error), the search
+// direction d (Pa), the product q = A d (m3/s), the products of the elements and a scratch that the check and the blob
+// offsets use.
 constexpr std::size_t kPressureVector = 0;
 constexpr std::size_t kErrorVector = 1;
 constexpr std::size_t kCorrectionVector = 2;
@@ -289,9 +301,10 @@ double ComputeDotOfSolids(const SolveCall& call) {
 
 // For this file only: adds to `product` (by cell place) the term of every blocking-material face in `direction` (Pa, by
 // cell place): g (d_own - d_other) at each solved end of each face, with d_other the direction of the other solved end
-// or 0 for an unsolved end, faces in input order, after the connections of the cell (step 15's row order). A cell that
-// ends up with a product that is not finite fails kNotFinite after the last face is added, the lowest cell first: the
-// GPU half gathers the faces of each cell, so it finds the failure of the lowest cell, and so does this.
+// or 0 for an unsolved end, faces in input order, after the connections of the cell (the order of the equation of step
+// 15). A cell that ends up with a product that is not finite fails kNotFinite after the last face is added, the lowest
+// cell first: the GPU half gathers the faces of each cell, so it finds the failure of the lowest cell, and so does
+// this.
 std::expected<void, PressureFailure>
 ApplyMaterialFaceTerms(const SolveCall& call, const double* direction, double* product) {
   const EquationArrays& record = *call.record;
@@ -1752,8 +1765,9 @@ std::expected<SolveResult, PressureFailure> SolveChecked(
 // solve_pieces_cpu.cc), so a check that fails costs 3 (its candidate velocity, the check and the true error of the
 // restart), and the count of an iteration stays 3 or 4.
 //
-// What this CPU form computes on the whole arrays, as the rulings on the CPU form allow (the copy report counts loads
-// only): every array it reads or writes, which the batch addresses by its range and the blocks of its loaded piece.
+// What this CPU form computes on the whole arrays (the batched layout's arrays are CPU memory already, so streaming
+// them through the loaded piece would only copy memory to itself; the copy report counts loads only): every array it
+// reads or writes, which the batch addresses by its range and the blocks of its loaded piece.
 // What a GPU form must stream through the loaded piece: the equations and their connections, rung 0 of the ladder, the
 // solve vectors (p, error, z, d, q), the candidate velocity and the material faces' velocity. What stays whole on the
 // processor in a GPU form too: rungs 1 and up with their factors, the lists of the blobs, material faces and free

@@ -36,6 +36,17 @@
 #include "fluidity/pressure/pressure_status_record.h"
 #endif
 
+// Reading guide for someone who knows C++ but not fluid simulation (details: pressure/pressure_ladder.h).
+//
+// The ladder is a multigrid preconditioner: a stack of rungs, each a smaller copy of the pressure equations made by
+// merging neighbouring cells of the rung below (rung 0 is the cell equations). One pass goes down the rungs smoothing
+// the error (weighted Jacobi, a simple neighbour-averaging relaxation), then solves the small equations of each blob
+// directly (Cholesky factorization, once a blob has at most kMaxDirectSolveCells cells), then goes back up spreading
+// the corrections to the cells. The pass makes each iteration of the conjugate gradient in pressure_solve_cpu.cc
+// converge in few iterations. Pressures are in Pa, errors in m3/s, connection weights in m3/(Pa s). Order matters:
+// cells and connections are numbered in fixed orders (by block, blob, merged cell id) and every sum adds in that order,
+// so the result does not depend on the cut into batches or on the processor.
+
 namespace fluidity::pressure {
 namespace {
 
@@ -988,11 +999,12 @@ std::expected<void, PressureFailure> BuildDirectSolves(const LadderBuild& build)
 // In the batched layout (buffers with a loaded piece, SolveBatches) the stages that visit the equations and the
 // connections of rung 0 run in sweeps: a sweep loads every batch once, in order (LoadSolveBatch), and each batch visits
 // the equations, connections and blocks that its range stores, in ascending order. This CPU form computes on the whole
-// CPU arrays (design 5 F, the rulings on the CPU form): the loaded piece tells a batch which blocks it may read around
-// its range (the blocks of the piece map, ascending), and a batch writes only values of its range, so a sum that meets
-// its terms in ascending connection order meets them in the order of the one-piece stage. Rung 1 is numbered by block
-// (counts of each block, a prefix sum over the blocks), never from 0 in a batch, so it is the same for every cut.
-// Streamed here (visited by range): the equations, connections and cells of rung 0, and the cells and blocks of rung 1.
+// CPU arrays (they are CPU memory already, so streaming them would copy memory to itself): the loaded piece tells a
+// batch which blocks it may read around its range (the blocks of the piece map, ascending), and a batch writes only
+// values of its range, so a sum that meets its terms in ascending connection order meets them in the order of the
+// one-piece stage. Rung 1 is numbered by block (counts of each block, a prefix sum over the blocks), never from 0 in a
+// batch, so it is the same for every cut. Streamed here (visited by range): the equations, connections and cells of
+// rung 0, and the cells and blocks of rung 1.
 // Whole: the lists of the blocking-material faces, the members and own weights of rung 1, rungs 2 and up with their
 // factors, the blob lists, and the totals of the blobs (block partials, then one tree sum).
 
