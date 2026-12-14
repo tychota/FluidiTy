@@ -184,7 +184,9 @@ struct SurfaceDistanceInputs {
 //   and curvature point. The failure reported is the first of that order, which is the one with the smallest failure
 //   key.
 // Requires: `buffers` was built for at least as many blocks as the grid has; `inputs.grid`, `buffers` and the particles
-//   are on one processor, which can run (CheckCallIsOnOneProcessor). The grid and its particles are not changed during
+//   are on one processor, which can run (CheckCallIsOnOneProcessor); on the GPU the buffers are in the one-piece layout
+//   (the batched layout keeps the moments and the curvature records in CPU memory, which the GPU launches cannot read,
+//   and nothing returns an error for it). The grid and its particles are not changed during
 //   the call.
 // Processors: on the CPU one loop for each pass stops at the first failure. On the GPU one thread runs each item of a
 //   pass, the curvature cells are compacted in cell order with BuildGroupsByDestination and the order buffers of
@@ -331,10 +333,10 @@ struct LiquidSurfaceInputs {
 //   centre distances -0.05 m and 0.05 m give liquid_share 0.5 and pressure_distance 0.5 x 0.1 m = 0.05 m.
 // Requires: `buffers` was built for at least as many blocks as the grid has, and the grid, the buffers, the distances
 //   and the solids are on one processor, which can run (CheckCallIsOnOneProcessor); on the GPU the records of
-//   distance_to_surface.around_surface_cells are in GPU memory. The grid and the arrays are not changed during the
-//   call.
-//   distance_to_surface was made by ComputeDistanceToSurface with material_index kAllLiquidMaterials and, when
-//   surface_tension_max is above 0, with a surface tension above 0 (it records both).
+//   distance_to_surface.around_surface_cells are in GPU memory, so the buffers are in the one-piece layout. The grid
+//   and the arrays are not changed during the call. distance_to_surface was made by ComputeDistanceToSurface with
+//   material_index kAllLiquidMaterials and, when surface_tension_max is above 0, with a surface tension above 0 (it
+//   records both).
 // Fails: kBadInput          step_try is 0; a time, duration, surface tension or density out of range; a null grid,
 //                           distance array or solid array; distances of a one-material field (material_index is not
 //                           kAllLiquidMaterials); a surface tension above 0 with distances made without curvature

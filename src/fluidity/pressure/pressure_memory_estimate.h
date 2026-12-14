@@ -133,12 +133,11 @@ namespace fluidity::pressure {
 //     connections of each rung listed by their high end (one 4-byte item for each ladder connection), the start of
 //     each cell's list (one item for each rung cell and kMaxLadderRungs more), a scratch of ComputeOrderItemCount items
 //     (one for each face place or each blocking-material face, whichever is more, in one piece) and one more (4 bytes
-//     each), the table of the rungs
-//     (kMaxLadderRungs items of 28 bytes) and the state of the ladder's launches (one item of 64 bytes), which every
-//     build and pass reuses so that none allocates.
+//     each), the table of the rungs (kMaxLadderRungs items of 28 bytes) and the state of the ladder's launches (one
+//     item of 64 bytes), which every build and pass reuses so that none allocates.
 //   6 direct-solve factors (max_direct_solve_values doubles, default 32 * max_cells, 4 * max_cells in the batched
-//   layout), solve vectors (8 bytes per
-//     cell place, copies 7: p, error, z, d, q, products and volume_error), blob labels, blobs, block partials
+//   layout), solve vectors (8 bytes per cell place, copies 7: p, error, z, d, q, products and volume_error), blob
+//   labels, blobs, block partials
 //     (one double per cell place: it serves the grid-wide block partials and the per-group partials, one per
 //     (group, block) pair, at most one per cell place), first partial of group (max_cells + 1 uint32), group totals
 //     (max_cells doubles), air pocket keys and order (8 bytes each per cell place: 16 per cell), air pocket fields

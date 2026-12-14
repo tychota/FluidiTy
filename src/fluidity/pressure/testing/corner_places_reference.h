@@ -7,10 +7,10 @@
 //   every lattice place, 125 per block, of every block of the range and of its border blocks: the value is the
 //   function at ComputeCornerPosition of the place. A corner of a range's cell may be kept in a border block that no
 //   cell touches, at another size level than the range's, so a fill driven by the cells of the range, or by the blocks
-//   of one size level, leaves a place unwritten. The reference never asks which cell a corner belongs to. BuildExpected
-//   CornerValues gives the value of every place of a grid; FindFirstCornerDifference matches each place of a grid
-//   piece with the whole grid's places by position (the same bits on each axis), because a corner place of a piece
-//   border may be kept at another size level, in another block, than in the whole grid (grid/cell_corners.h).
+//   of one size level, leaves a place unwritten. The reference never asks which cell a corner belongs to.
+//   BuildExpectedCornerValues gives the value of every place of a grid; FindFirstCornerDifference matches each place of
+//   a grid piece with the whole grid's places by position (the same bits on each axis), because a corner place of a
+//   piece border may be kept at another size level, in another block, than in the whole grid (grid/cell_corners.h).
 //   Example: a whole grid of 2 size levels whose size-level-0 block has the range {0, 1}: the corner at {0, 0, 0} m is
 //   place 125 of block 1, a border block, and place 0 of block 0; the reference holds the function at {0, 0, 0} m at
 //   both, and a fill that writes block 0 alone differs at place 125.

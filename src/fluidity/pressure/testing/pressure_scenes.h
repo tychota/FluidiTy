@@ -9,14 +9,13 @@
 //   to a stage come from BuildHeldPressureBuffers, which keeps the memory they live in beside them. ToFieldWords gives
 //   the words of a value, so two outputs are compared field by field with no padding read. Example:
 //   BuildTallBoxGrid(RunOn::kCpu, 0.1, {.x = 8, .y = 8, .z = 64}) has 2 x 2 x 16 = 64 cell blocks, 4 in each layer of
-//   one block z coordinate, so CountBlocksInLargestLayer gives 4.
+//   one block z coordinate, so CountBlocksInLargestLayer gives 4. A scene can also be given by a function of position:
+//   BuildSurfaceFromFunction and BuildSolidFromFunction write the distance to the liquid surface and the solid
+//   geometry of the whole grid from a function, and BuildEmptySnapshot gives a snapshot whose every cell is solid.
 //
 // Words:
 //   layer         the cell blocks that share one block z coordinate
 //   cell eighth   one of the 8 particles of a cell, each at the centre of one eighth of the cell
-//   A scene can also be given by a function of position: BuildSurfaceFromFunction and BuildSolidFromFunction write the
-//   distance to the liquid surface and the solid geometry of the whole grid from a function, and BuildEmptySnapshot
-//   gives a snapshot whose every cell is solid.
 // Owns:    BuildBoxGrid, BuildTwoLevelGrid, BuildTallBoxGrid, CountBlocksInLargestLayer, CellEighthParticles,
 //          DropShape, MaterialSplit, BuildCellEighthParticles, BuildLayeredCellEighthParticles, PressureBuffersHeld,
 //          BuildHeldPressureBuffers, ComputeRunOnBytesOfSizes, ToFieldWords, SurfaceDistanceFunction,

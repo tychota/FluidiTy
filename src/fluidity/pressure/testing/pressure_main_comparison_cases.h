@@ -32,12 +32,11 @@
 //   a value this code has no function for, with the reason and the test of this code that covers it.
 //
 // Owns:    kNotStated, the old stopping limits, LawExpectation, PressureLawCase, BuildPressureLawCases,
-// GasPressureCase,
-//          BuildGasPressureCases, GasMergeCase, kGasMergeCase, ComputeMergedPressureOfMainTest, CapillaryStepLimitCase,
-//          kCapillaryStepLimitCase, CurvatureField, CurvatureCase, CurvatureDistances, BuildCurvatureCases,
-//          BuildCurvatureDistances, TwoCellCase, kTwoCellCases, ExplicitGraphCase, kExplicitGraphCases,
-//          kExplicitGraphFluxes, the explicit graph constants, SingleCellCase, kSingleCellCases, SnowSolveCase,
-//          kSnowSolveCases, LeftOutCase, kLeftOutCases
+//          GasPressureCase, BuildGasPressureCases, GasMergeCase, kGasMergeCase, ComputeMergedPressureOfMainTest,
+//          CapillaryStepLimitCase, kCapillaryStepLimitCase, CurvatureField, CurvatureCase, CurvatureDistances,
+//          BuildCurvatureCases, BuildCurvatureDistances, TwoCellCase, kTwoCellCases, ExplicitGraphCase,
+//          kExplicitGraphCases, kExplicitGraphFluxes, the explicit graph constants, SingleCellCase, kSingleCellCases,
+//          SnowSolveCase, kSnowSolveCases, LeftOutCase, kLeftOutCases
 // Uses:    CPU-only guard (base/cpu_only.h), PressureLawKind (pressure/pressure_law.h), kCurvaturePointCount,
 //          ToCurvaturePointOffset (pressure/surface_tension.h)
 // Used by: tests/pressure/pressure_main_comparison.test.cc
