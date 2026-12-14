@@ -2521,3 +2521,149 @@ Decisions taken after this design was first written (recorded in the pressure pl
 - If a scene becomes GPU-limited in the batched layout, the geometry is the next row to stream, which needs the
   solids functions that read it (`BuildMotionMap`, `BuildBlockingMaterialFaces`, `CheckSolidExchange`) to run
   batch by batch.
+
+## 12. As built (2026-12-14)
+
+Code commit "Settle the residual notes and names of the pressure final fix" (e476c056), folder
+`src/fluidity/pressure/`. The ledger is `.superpowers/sdd/2026-12-04-rebuild-05-pressure/progress.md` of the code
+checkout (local, not in git); "ledger Ruling N" below is its numbering, not section 11's. Ledger Rulings 1 to 26 are
+already applied in sections 3 to 11.
+
+**Public headers.** Shared (S): `pressure_error.h` (`PressureError`, `PressureFailure`), `pressure_status_record.h`
+(`PressureStatusRecord`, `ToPressureFailureKey`), `pressure_equation_types.h` (`CellEquation`, `CellConnection`, the
+blob and free-solid records), `pressure_law.h`, `geometry_types.h` (`CellGeometry`, `FacePieceGeometry`,
+`GeometrySnapshotOnProcessor`), `viscosity_geometry.h`, `geometry_clip_math.h` (face areas, liquid shares, cell
+volumes, cell eighths), `smoothed_distance_math.h`, `surface_tension.h` (`DistancesAtCurvaturePoints`,
+`ComputeSurfaceCurvature`), `cell_equation_math.h`, `air_pocket_math.h`, `open_sea_math.h`,
+`free_solid_guide_math.h` (`GuidedInverseMass`, `ComputeGuidedInverseMass`), `label_propagation.h`. CPU only:
+`pressure_buffers.h` (`BufferSizes`, `PressureBuffers`, `BuildPressureBuffers`, `WriteSnapshotRange`),
+`pressure_memory_estimate.h`, `geometry_snapshot.h`, `liquid_surface.h` (`ComputeDistanceToSurface`,
+`FindLiquidSurface`), `material_boundary.h` (`FindMaterialBoundaries`), `open_sea.h`, `air_pockets.h`
+(`FindAirPockets`), `pressure_equations.h` (`BuildPressureEquations`, `ApplyAddedVolumeRate`),
+`volume_correction.h`, `carried_pressure.h`, `pressure_ladder.h`, `pressure_solve.h` (`SolvePressure`),
+`flow_imbalance.h` (`CheckFlowImbalance`, both forms), `coupled_solve_pieces.h` (the given-term and coupled forms,
+`ComputeWasSolved`), `solve_batches.h` (`BuildSolveBatches`, `ApplySolveBatches`, `LoadSolveBatch`, the copies and
+the copy report), `block_sums.h`, `pressure_error_message.h` (`ToMessage`, `ToName`). Private shared steps headers
+(`*_steps.h`): `air_pockets_steps.h`, `block_sums_steps.h`, `carried_pressure_steps.h`, `coupled_pieces_steps.h`,
+`coupled_solve_steps.h`, `distance_to_surface_steps.h`, `liquid_surface_steps.h`, `material_boundary_steps.h`,
+`open_sea_relaxation_steps.h`, `pressure_equations_steps.h`, `pressure_ladder_steps.h`, `pressure_solve_steps.h`,
+`solve_batches_steps.h`, `solve_pieces_steps.h`, `volume_correction_steps.h`. Private headers: `failure_mapping.h`,
+`pressure_buffers_access.h`, `air_pockets_internal.h`, `solve_batches_internal.h` (the test seam `ApplyOnBatchLoad`),
+`pressure_solve_internal.h`, `pressure_solve_loop.h`, `pressure_ladder_sweeps.h`, `label_join_list.h`,
+`blob_group_totals.h`. GPU halves (`<name>_gpu.h` with `<name>_gpu.cu`): `air_pockets`, `carried_pressure`,
+`distance_to_surface`, `liquid_surface`, `material_boundary`, `open_sea_relaxation`, `pressure_equations`,
+`pressure_ladder`, `pressure_solve`, `solve_batches`, `solve_pieces`, `volume_correction`; and `pressure_stack_gpu.h`
+(`ReservePressureStackOnGpu`, the stack size every GPU function is held to). Test support, in `testing/`:
+`pressure_scenes.h` (the shared scenes and `BuildTwoLevelGrid`), `scene_runs.h`, `held_values.h`, one scenes header
+for each scene group (`box_scenes.h`, `drop_scenes.h`, `blob_scenes.h`, `ladder_scenes.h`, `coupled_scenes.h`,
+`one_piece_scenes.h`, and the others in the folder), and the references the unit tests compare with
+(`batch_cut_reference.h`, `corner_places_reference.h`, `curvature_cells_reference.h`, `label_join_reference.h`,
+`snapshot_mark_reference.h`). Functional tests are in `tests/pressure/`; the exact dense reference is the Python
+program `reference/pressure/dense_cell_equations.py`, with its cases in `tests/pressure/data/`.
+
+**Differences from sections 3 to 7.**
+- `BufferSizes` has two members more than 3.2 lists: `size_level_count` (1 to 16; 0 is `kBadInput`, because the
+  ladder's rung storage grows with it) and `max_free_solid_pushes` (0 rejects every push; ledger Ruling 58). The
+  rule of `max_cells`, `max_face_pieces` and `max_corners` is as written.
+- `DistancesAtCurvaturePoints` has a member more: `centre_distance`, the distance at the cell centre, so a record's
+  share and curvature read one field. The record is 160 bytes (`cell_index` at 0, `centre_distance` at 8,
+  `distance` at 16).
+- The staging bound of `solve_batches.h` is 80 bytes, the size of a `CellConnection`, not 64
+  (`kMostBytesOfStreamedValue`; ledger Ruling 109). The streamed types are `double`, `std::uint8_t`,
+  `std::uint32_t`, `CellEquation`, `MaterialBoundary`, `BlockingMaterialFace`, `CellLiquidMoments`, `CellGeometry`
+  and `CellConnection`; the curvature records (160 bytes) stay whole on the processor. Ledger Ruling 110: the label
+  buffer and the connection offsets and pairs stream; the blocking-material lists stay whole.
+- The curvature cells of step 1b follow the rule `CurvatureRule::kNearSurface` (`ComputeIsNearSurface`): a cell
+  within two touching steps of a cell of the other sign, not "a centre distance under two cell widths". The two agree
+  on one size level; the step rule is exact beside size steps.
+- The cut of the solve batches finds its largest piece by a linear scan from the block count down, not by bisection:
+  "n fits" is not monotone and bisection undershoots (ledger Ruling 101). The reference of the cut is the grid's
+  geometric read blocks, not the narrow rule (ledger Ruling 99).
+- `WriteSnapshotRange` combines the maxima of a pass over its ranges: `lengthened_distance_count` is summed and
+  `surface_tension_step_limit` is the least, as one whole-grid `FindLiquidSurface` gives them (ledger Ruling 104).
+- The batched layout stores no border list for each batch. `LoadSolveBatch` recomputes the stacked border of a batch
+  on every load with the two border buffers and counts the read-back (ledger Ruling 105).
+- Ledger Rulings 112 to 114: a CPU batched run computes on the whole CPU arrays, which are CPU memory already, and
+  the copy report counts only what goes through the loaded piece. Air-pocket steps 8 to 12 run over the whole grid
+  (volumes stay per-block partials with one tree sum per group). Of the public solve pieces only `CheckFlowImbalance`
+  sweeps the batches: loads counted, entries by the range holding them, per-block maxima and sums ascending, the
+  smallest failure by (stage, key), the report written after the sweep. The batched `SolvePressure` calls it. The
+  other pieces keep their outputs-on-failure contract and make no sweep. "Each piece one sweep" is met only by that
+  check.
+- Ledger Ruling 115: in a GPU run the three CPU arrays of `BuildSolveBatches` (`kHostBorderBlocksEntryName`,
+  `kHostPieceMapEntryName`, `kHostBeginOffsetsEntryName`, 4 bytes for each loaded block) are `kCpu` estimate entries,
+  present only when `run_on` is `kGpu`; a CPU run does not count them.
+- Ledger Ruling 116: the GPU `ReadBatchGroups` reads no begin offsets back. It derives them from the host piece
+  map (`ApplyLoadedBeginOffsets`), so the CPU and the GPU count the same copies.
+- Ledger Ruling 117: the test scene `FitsOnlyInBatches` (`tests/pressure/batched_scenes.test.cc`) grows toward 64
+  layers, since a fit near 1.5 % breaks on any change of the estimate. It concerns test scenes only.
+- A CPU `BuildPressureEquations` call whose list holds more air pockets than `group_totals` holds (`max_cells`)
+  fails `kBadInput` on both processors, with the pocket count as magnitude; the pocket pressures are written first
+  (final fix wave, `pressure_equations.h`, Fails). A valid pocket list cannot reach it.
+- Ledger Ruling 111: `EquationInputs::cancel_requested` (null by default) is read before every load of the batched
+  build.
+- Ledger Ruling 12 (GPU half): `ApplyOpenSeaRelaxation` can also fail `kOutOfMemory` and `kInternalFault`, for its
+  48-byte state; every GPU half that allocates its one-entry failure record returns `kOutOfMemory`.
+- Ledger Rulings 52, 54, 56 to 58 (solve): `rz` takes `z` from the ladder with the mean removed; `CheckFlowImbalance`
+  computes the free-solid term itself and has its own record; there is no blocking read between two progress reads.
+- Ledger Rulings 59 to 63 and 74, 75 (curvature): the curvature of a liquid-to-air connection is read at the
+  crossing, `CellGeometry` carries a has-curvature bool, a record has 18 points, each liquid material has its own
+  record buffer, and the stage order is all materials, each material, `FindLiquidSurface`, `FindMaterialBoundaries`.
+  The drop test from particles is known open (`docs/known-open-physics.md`).
+- Ledger Rulings 64, 66 to 70 and 72: the all-zero corner pieces of `geometry_clip_math.h` have their own rules, with an
+  exhaustive property test (`geometry_clip_math.zero_corners.test.cc`).
+- Ledger Rulings 90 to 92: the hole rule beside walls; no guard inside a solid; a thin air layer under a lid is a
+  resolution limit.
+- Ledger Rulings 93 to 95: failures of room are `kOutOfMemory`; the blob sums use one thread for each blob; no GPU
+  function allocates on a call (the exception is P-final-B7 below).
+- Ledger Ruling 96: the push check tests the solved pressure above each face at 1e-9 and p_1 within the pressure
+  bound; the push row of section 7 is read as this check.
+- Ledger Ruling 98: the snow test is `PlanarSnowSolve_EqualsOneMaterialFace`
+  (`tests/pressure/pressure_main_comparison.test.cc`); the 4 x 8 x 4 snow scene is left out.
+- Ledger Ruling 76: the squeeze allowance of a sealed gas is 2.6435e-6 m3/(Pa s), not 2.6436e-6
+  (`cell_equation_math.test.cc`); the coupling arrays carry the names of the design's table.
+- Ledger Ruling 119 (owner, 2026-12-14): the batched layout on the GPU is deferred; see Known open. Section 6's
+  statement that the GPU runs the whole batched layout holds only for the copies and `FindMaterialBoundaries`.
+- The other plan decisions of sections 3 to 11 are delivered as written. The solid terms are the unguided ones
+  (ledger Ruling 9); the guided group and a `column_count` are not part of this module.
+
+**Known open.**
+- Ledger Ruling 119: the batched GPU layout is deferred to a module after the first hardware run. On a batched buffer
+  set on the GPU every pass returns `kRunOnCallFailed`, except the copies (`solve_batches_gpu.cu`) and
+  `FindMaterialBoundaries`: `FindAirPockets`, `BuildPressureEquations`, `ComputeVolumeCorrectionRate`, the ladder,
+  `SolvePressure`, the solve pieces, `CheckFlowImbalance` and `WriteSnapshotRange`. A grid too big for one piece does
+  not solve on the GPU.
+- All GPU code is compiled for four architectures and never run (`docs/gpu-runs.md`). Stack figures come from
+  `cuobjdump`, not from a run.
+- P-final-B7: a GPU build with free solids still allocates five host lists on every call (`first_equation_of_block`
+  and the four lists of `BuildFreeSolidLists`); a failed allocation ends the program. The header's "Host memory"
+  paragraph says so.
+- P-final-m7: `ApplyFreeSolidPassesOnGpu` repeats the loop of `ApplyFreeSolidPass` (`pressure_equations_cpu.cc`).
+- P-final-wrap: three comment wraps, `liquid_surface.h:14-15`, `pressure_equations.h:326-327` and
+  `docs/method-paper/fluidity-method.typ:5262-5263`; no wrong statement.
+- P81-time: the batched CPU path takes about 50 times the one-piece solve; the cube scene takes 50 s of its 60 s.
+- P82-m2: the validity marks are cleared before the batched GPU check in `WriteSnapshotRange`
+  (`snapshot_range_cpu.cc`) and kept in the ladder (`pressure_ladder_cpu.cc`); the passes differ.
+- P-gate-m2: the one-architecture CUDA preset in `CMakePresets.json` inherits a per-preset `toolchainFile`; the note
+  on the by-hand conan folder is not written.
+- P-gate-m3: the gate's CUDA step (`check_commit.py`) builds with no `-j` cap; a cold full build of four
+  architectures needs about the whole 6 GiB of the VM.
+- P72-m3 and P72-m4 (carried to the task that writes the batched pass-1 driver, no caller yet): the Requires of
+  `WriteSnapshotRange` does not say that pass 1 covers every piece block with `FindLiquidSurface` over the range, and
+  a stale piece of the same block count is not detected (a skipped material keeps the previous count).
+- P43-m2: only rung 0 is checked for a zero diagonal under a connection scale (the review of the GPU ladder found
+  the check in its build); no caller passes a scale before the joint viscous solve.
+- Other parks whose final verdict is "can wait", geometry and surface: P8-m2 (step 3b, the open centre counts surface
+  0 as liquid; planning text), P17f-m1, P20-m1 to P20-m4, P23-plan, P25-plan, P25-m5.
+- Other parks, equations, pockets and solve: P11-m1, P31-m8, P34-m5, P35-r1, P35-r3 to P35-r6, P57-plan, P59-m3,
+  P67-m2, P75-m1, P75-m2, P78b-m1, P78b-m3, P82-m6.
+- Other parks, buffers and batches: P66-m1, P66-m2, P69-m3, P69-m7, P69-time, P70-m1, P71-m1 to P71-m3, P72-m2,
+  P72-m5 to P72-m7, P76-m1, P76-m2, P77-m1, P77-m2, P79-m6, P83b-m2.
+- Other parks, paper and proof: P0-m1, P1-m (three items), P1f-m1 to P1f-m4, P2f-N1, P2f-N2, P3f-m1, P4-M3, P4-M4,
+  P4-M7, P64-m1 to P64-m3.
+- Other parks, tests and tooling: P19-m2, P57h, P63-m1 to P63-m4, P74-m2, P81b-m1, P83b-m1.
+
+**Doc pointers.** `docs/gpu-runs.md` (the first hardware run and what to send back), `docs/known-open-physics.md`
+(the tests that carry a known physical limit), and the method paper section `<sec-solve-in-batches>` in
+`docs/method-paper/fluidity-method.typ`, whose "As built" paragraph says what the batched layout does on each
+processor.

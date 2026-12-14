@@ -28,6 +28,23 @@ its last lines).
   Owner 2026-12-10: insert Task 57h (wall-aware hole closing via ComputeIsWallAcrossFace, plus the dry-sliver
   known-open entry and test) after the Task 57 review; refresh the 'Rebuild complexity' artifact
   (claude.ai/artifact/5jWA3R12E9aNFbaG7EZeE5) with a lessons section.
+  State 2026-12-12 (handover 2): Tasks 57-75 complete. HEAD a143774a (Task 76, DONE_WITH_CONCERNS, gate exit 0).
+  No agent running. Next: (1) make task-76-review-brief.md with scratchpad mkreview_s.sh 76 claude-opus-5-5 numerics
+  < scope76.md (scope written; if the scratchpad is gone, scope = rung 1 independent of the cut; 4+5 sweeps; scratch
+  in air_pocket_keys and the in-place coarse sort vs Rulings 110, 112-113; size steps across block borders untested;
+  batched room 1e-12; failures), sed BASEX=6941fd3e HEADX=a143774a, add the "read code with git show a143774a" line,
+  dispatch it; in parallel dispatch Task 77 (brief ready, set BASE a143774a). Then brief 78-83 (scratchpad b7x.py
+  from b69.py, decisions in d7x.md; header wording: "no endless wait loop", stage files, gate unpiped without
+  --allow-dirty, hand back once; agents leave sleep timers: ps, TaskStop). Rulings 90-113 in the ledger. Module-end items: P57h (full lid = sealed blob), P59-m1/m3,
+  P61-plan (push row), P62-plan ("steps 2 to 4"), P62-design (carried p0 drifts off the adiabat), P63-m1..m4 and the
+  reference's 740 lines, P64-m1..m3 (PROOF_MODULES from Fluidity.lean), P66-plan (reference wording), P66-design
+  (bisection -> linear scan), P66-m1/m2, P67-plan (stacked-border fixture), P67-m2 (soften a header sentence), P68-design (maxima "copies" -> "combines"), P69-design (no stored border lists), P69-m7 (scan cost), P69-time (82 s functional program), P70-m1, P70-time (debug border search), P70-design (64 B staging bound vs 80 B connections), P71-m1..m3, P72-m1..m7, P74-m1..m2, P75-m1..m2, P74-design and P75-design (Rulings 112-113 into plan-decisions "Batched solves (A15)" and the GPU batched task) (P72-m3: the pass-1 driver runs distances over all piece blocks; put it in WriteSnapshotRange Requires), task numbers left in comments, "about
+  4.05 w". Agents: the harness may refuse a subagent's report Write: copy the hand-back into the file. Agents have
+  piped or redirected the gate and lost the exit code: briefs say run it unpiped with `; echo "exit $?"`. Agents
+  have left `while pgrep -f check_commit` loops that never end: kill them (ps), TaskStop the agent. A host sleep
+  kills a running agent: resume it with SendMessage (context kept). Brief helpers: scratchpad mkreview_s.sh and
+  python composition from the previous brief (header first 37 lines, plan text, design excerpts, decisions, tail
+  from "## Read before you start").
   A macOS privacy prompt once made cmake hang under ~/Documents: if a gate hangs, ask the owner to clear it.
   Check the ledger's last lines and `git log` first.
   Each task: Sonnet implementer, review (Opus for numerics, device, definition, integration), fix rounds by fresh
@@ -42,9 +59,32 @@ its last lines).
   assumption stated, size_level_count set from the frame, 0 rejected). GPU code compiles in colima but never ran.
   Planning notes parked for the module end: P14-, P21-, P23-, P25-, P27-, P28-, P30-, P32-, P34-, P36-, P38-, P41-, P44-, P45-, P48-plan, P43-m2,
   P8-m2 (ledger). Finished agents may leave a background gate or sleep loop: TaskStop them.
+  State 2026-12-14 (handover 3): Tasks 76-79 complete; Task 81 implemented (d031f006) and fixed (4f49256f), scoped
+  Opus re-review running (task-81-rereview-brief.md); Task 80 (device, Sonnet, BASE 4f49256f) running, report
+  task-80-report.md. HEAD 4f49256f, LOCAL, NOT PUSHED. Next: package and Opus device-review Task 80 (scope: batched GPU
+  build _SameFields as one piece; group sums via WriteGroupPartialsOnGpu and a GPU per-group tree sum; only the staging
+  slice crosses); then Task 82 (brief ready, set @BASE@; it holds forward notes from Tasks 79 and 79b), then Task 83
+  (write its brief: the C++-newcomer rereads, comments only, docs/gpu-runs.md "compiled, not run"; then the
+  coordinator runs the full gate with the exit code in the same command, pushes rebuild only, reads CI once).
+  Rulings 114-117 in the ledger (114 CPU batched pieces on whole arrays except CheckFlowImbalance; 115 GPU run's three
+  CPU arrays as kCpu estimate entries; 116 no begin-offset read back; 117 FitsOnlyInBatches 64 layers). New parks:
+  P76-m1..m2, P77-m1..m2, P78b-m1..m3, P78b-time, P79-m6, P81-time (batched CPU about 50x one piece). Scratchpad
+  b78.py builds a brief: `python3 b78.py N "title" plan_lo plan_hi` (task-77 header, plan lines, designN.txt, dN.md).
+  State 2026-12-14 (handover 4): Tasks 0-83 complete and PUSHED (rebuild 617d8bb1..b7bb2833, full gate PASS on
+  every step; CI Checks run 49327264584 queued at the read). Rulings 118-121 in the ledger (118 colima restart and
+  gate change before Task 82; 119 batched GPU layout deferred except copies and FindMaterialBoundaries, other
+  batched GPU passes kRunOnCallFailed; 120 Task 80's fixes folded into Task 82; 121 final review split in five Opus
+  areas A-E). Gate since 48be6a89: commit speed builds CUDA for sm_86 only (preset linux-release-cuda-one-arch) and
+  only when GPU-relevant files change; full speed builds four architectures. colima recreated (vz, virtiofs, 4 CPU,
+  6 GiB). A cold four-architecture build is OOM-killed at 6 jobs in 6 GiB: warm it first with the gate's own
+  container script and `cmake --build ... -j 2` (scratchpad warm4.sh, script piped on stdin; park P-gate-m3).
+  Now: five final reviews running (final-review-brief.md, final-area-*.txt, reports final-review-A..E.md); then ONE
+  fix wave over all findings (Opus or Sonnet per kind, FluidiTy-rebuild), one scoped re-review, full gate + push,
+  CI read once; then planning files (design 05 Rulings 11+, Ruling 119 deferral as known open, as-built list
+  task-83-asbuilt.md), "Rulings I made" list for the owner, delete the workspace.
 - A subagent once stopped on an API access error (oauth_org_not_allowed, 403); a fresh agent finished from its tree.
 - Owner questions: none open (colima and cuda-skip settled 2026-12-08).
-- Machine: colima VM 8 CPUs / 8 GB on 18 GB; one CUDA gate at a time (Ruling 27); gate in FluidiTy-rebuild (warm).
+- Machine: colima VM 4 CPUs / 6 GiB (vz, virtiofs) on 18 GB; one CUDA gate at a time (Ruling 27); gate in FluidiTy-rebuild (warm).
   Swapping made a cold build take 4.5 h: ask the owner to quit Activity Monitor and heavy apps. Finished agents
   may leave sleep loops: TaskStop them after their hand-back.
 
