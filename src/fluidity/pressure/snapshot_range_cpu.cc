@@ -311,7 +311,7 @@ WriteSnapshotRange(const PressureBuffers& piece_buffers, const grid::GridPiece& 
     return std::unexpected(ToBadInput());
   }
   // 2 The processor.
-  if (whole_buffers.run_on() != RunOn::kCpu) {
+  if (piece_buffers.run_on() != RunOn::kCpu || whole_buffers.run_on() != RunOn::kCpu) {
     return std::unexpected(PressureFailure{.error = PressureError::kRunOnCallFailed});
   }
   // 3 The first pass succeeded on the piece. A piece whose pass failed has mark 0, whatever its arrays are bound to.

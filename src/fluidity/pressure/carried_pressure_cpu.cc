@@ -77,7 +77,7 @@ std::expected<void, PressureFailure> CheckArrays(
   }
   // Each cell reads the committed pressure of other cells, so writing the carried pressure over it would feed later
   // cells with carried values.
-  if (carried_pressure.data() == committed_pressure.data()) {
+  if (&carried_pressure == &committed_pressure) {
     return BuildFailure(PressureError::kBadInput);
   }
   return {};

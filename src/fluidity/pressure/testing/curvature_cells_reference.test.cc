@@ -95,8 +95,8 @@ struct AirBox {
   Vec3 high_corner;
 };
 
-CornerFunction BuildAirInBoxes(std::vector<AirBox> boxes) {
-  return [boxes = std::move(boxes)](Vec3 position) {
+CornerFunction BuildAirInBoxes(std::vector<AirBox> air_boxes) {
+  return [boxes = std::move(air_boxes)](Vec3 position) {
     for (const AirBox& box : boxes) {
       const bool is_inside = position.x >= box.low_corner.x && position.x < box.high_corner.x
           && position.y >= box.low_corner.y && position.y < box.high_corner.y && position.z >= box.low_corner.z

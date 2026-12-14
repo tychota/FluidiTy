@@ -697,7 +697,11 @@ FLUIDITY_CPU_AND_GPU inline PressureFailure ApplyGasHistory(
     }
     const double gas_amount = ComputeGasAmount(old_pocket.rest_volume, old_pocket.rest_pressure, law.heat_ratio);
     if (!math::IsFinite(gas_amount)) {
-      return {.error = PressureError::kNotFinite, .magnitude = gas_amount};
+      return {
+          .error = PressureError::kNotFinite,
+          .cell_index = {.value = old_pocket.first_cell_place},
+          .magnitude = gas_amount,
+      };
     }
     // The overlaps of this old pocket and the entry of the receiver it nominates.
     double total_volume = 0.0;
@@ -720,7 +724,11 @@ FLUIDITY_CPU_AND_GPU inline PressureFailure ApplyGasHistory(
       }
     }
     if (!math::IsFinite(total_volume)) {
-      return {.error = PressureError::kNotFinite, .magnitude = total_volume};
+      return {
+          .error = PressureError::kNotFinite,
+          .cell_index = {.value = old_pocket.first_cell_place},
+          .magnitude = total_volume,
+      };
     }
     // No entry, or entries of volume 0 only: the gas found no pocket.
     if (!(total_volume > 0.0)) {

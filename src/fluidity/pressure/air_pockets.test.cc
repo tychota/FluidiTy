@@ -992,7 +992,11 @@ TEST(FindAirPockets, CommittedGasAtOtherPressure_CarriesItsAmountNotItsVolume) {
   const std::expected<AirPockets, PressureFailure> before = FindInScene(*scene, scene->first_copies);
   ASSERT_TRUE(before.has_value());
   ASSERT_EQ(before->pockets.size(), 1U);
-  std::vector<AirPocket> committed_pockets(before->pockets.begin(), before->pockets.end());
+  std::vector<AirPocket> committed_pockets;
+  committed_pockets.reserve(before->pockets.size());
+  for (const AirPocket& pocket : before->pockets) {
+    committed_pockets.push_back(pocket);
+  }
   ASSERT_EQ(committed_pockets[0].blob_id, 1U);
   committed_pockets[0].rest_volume = 30 * kAirCellVolume;
   committed_pockets[0].rest_pressure = 2 * kAirAtmosphere;
@@ -1009,6 +1013,32 @@ TEST(FindAirPockets, CommittedGasAtOtherPressure_CarriesItsAmountNotItsVolume) {
   const double expected_pressure =
       kAirAtmosphere * std::pow(expected_rest_volume / (75 * kAirCellVolume), kAirHeatRatio);
   EXPECT_NEAR(after->pockets[0].pressure, expected_pressure, 1e-9 * expected_pressure);
+}
+
+TEST(FindAirPockets, CommittedGasAmountThatOverflows_IsNotFiniteAtTheFirstCellOfThatPocket) {
+  // Every committed value passes its check (finite and above 0), but the gas amount V p^(1 / 1.4) = 1e200 x 1e214 is
+  // infinite. The failure names the first cell of the committed pocket, as the header says.
+  const std::unique_ptr<AirScene> scene = BuildAirScene();
+  ASSERT_NE(scene, nullptr);
+  const AirCells bubble = {{.x_low = 1, .x_high = 3, .y_low = 1, .y_high = 5, .z_low = 1, .z_high = 5}};
+  WriteGeometry(*scene, bubble);
+  const std::expected<AirPockets, PressureFailure> before = FindInScene(*scene, scene->first_copies);
+  ASSERT_TRUE(before.has_value());
+  ASSERT_EQ(before->pockets.size(), 1U);
+  std::vector<AirPocket> committed_pockets;
+  committed_pockets.push_back(before->pockets[0]);
+  ASSERT_EQ(committed_pockets[0].blob_id, 1U);
+  committed_pockets[0].rest_volume = 1e200;
+  committed_pockets[0].rest_pressure = 1e300;
+  AirPockets committed = *before;
+  committed.pockets = committed_pockets;
+
+  const std::expected<AirPockets, PressureFailure> after = FindInScene(*scene, scene->second_copies, &committed);
+
+  ASSERT_FALSE(after.has_value());
+  EXPECT_EQ(after.error().error, PressureError::kNotFinite);
+  EXPECT_EQ(after.error().cell_index.value, before->pockets[0].first_cell_index.value);
+  EXPECT_EQ(after.error().cell_index.value, ToCellPlace(*scene, {.x = 1, .y = 1, .z = 1}));
 }
 
 TEST(FindAirPockets, RandomAirMasks_GivePocketsOfAFloodFill) {

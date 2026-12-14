@@ -308,6 +308,16 @@ TEST(FindFirstCornerDifference, OneWrongBitInTheBorder_IsNamedByPositionAndValue
   EXPECT_NE(difference->find("actual 0"), std::string::npos) << *difference;
 }
 
+// The values of `values` without the last one. Requires: at least one value.
+std::vector<double> BuildWithoutLastValue(const std::vector<double>& values) {
+  std::vector<double> shorter;
+  shorter.reserve(values.size() - 1);
+  for (std::size_t index = 0; index + 1 < values.size(); ++index) {
+    shorter.push_back(values[index]);
+  }
+  return shorter;
+}
+
 TEST(FindFirstCornerDifference, ValuesOfTheWrongSize_AreADifference) {
   const std::expected<grid::TestGrid, grid::GridFailure> built = BuildSplitCenterGrid();
   ASSERT_TRUE(built.has_value());
@@ -316,8 +326,8 @@ TEST(FindFirstCornerDifference, ValuesOfTheWrongSize_AreADifference) {
   const std::unique_ptr<HeldPiece> held = BuildHeldPiece(whole, {.first_block = 0, .block_count = 1});
   ASSERT_TRUE(held->piece.has_value());
   const std::vector<double> actual = BuildFillOfEveryPlace(*held->piece);
-  const std::vector<double> short_expected(expected.begin(), expected.end() - 1);
-  const std::vector<double> short_actual(actual.begin(), actual.end() - 1);
+  const std::vector<double> short_expected = BuildWithoutLastValue(expected);
+  const std::vector<double> short_actual = BuildWithoutLastValue(actual);
   EXPECT_TRUE(FindFirstCornerDifference(short_expected, actual, *held->piece, whole).has_value());
   EXPECT_TRUE(FindFirstCornerDifference(expected, short_actual, *held->piece, whole).has_value());
 }
