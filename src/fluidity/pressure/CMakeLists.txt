@@ -57,6 +57,7 @@ fluidity_add_headers(
   pressure_status_record.h
   smoothed_distance_math.h
   solve_batches.h
+  solve_batches_gpu.h
   solve_batches_internal.h
   solve_batches_steps.h
   solve_pieces_gpu.h
@@ -103,14 +104,15 @@ fluidity_add_gpu_sources(
   pressure_ladder_gpu.cu
   pressure_solve_gpu.cu
   pressure_stack_gpu.cu
+  solve_batches_gpu.cu
   solve_pieces_gpu.cu
   volume_correction_gpu.cu
 )
 # ptxas prints the stack frame and the spills of each GPU function for each architecture, so every compile of the file
 # with CUDA shows the stack the GPU functions keep against the driver's default (air_pockets_gpu.h,
 # carried_pressure_gpu.h, distance_to_surface_gpu.h, liquid_surface_gpu.h, material_boundary_gpu.h,
-# open_sea_relaxation_gpu.h, pressure_equations_gpu.h, pressure_ladder_gpu.h, pressure_solve_gpu.h, solve_pieces_gpu.h,
-# volume_correction_gpu.h).
+# open_sea_relaxation_gpu.h, pressure_equations_gpu.h, pressure_ladder_gpu.h, pressure_solve_gpu.h, solve_batches_gpu.h,
+# solve_pieces_gpu.h, volume_correction_gpu.h).
 # Source properties are seen only in the folder that made the target, so the line names the library's folder.
 set_source_files_properties(
   air_pockets_gpu.cu
@@ -122,6 +124,7 @@ set_source_files_properties(
   pressure_equations_gpu.cu
   pressure_ladder_gpu.cu
   pressure_solve_gpu.cu
+  solve_batches_gpu.cu
   solve_pieces_gpu.cu
   volume_correction_gpu.cu
   TARGET_DIRECTORY fluidity
@@ -477,12 +480,19 @@ fluidity_add_test(
 )
 fluidity_add_test(pressure_label_join_list_test SOURCES label_join_list.test.cc LABEL cpu)
 fluidity_add_test(
+  pressure_solve_batches_no_gpu_test
+  SOURCES solve_batches.no_gpu.test.cc
+  LABEL no_gpu
+  LINKS fluidity_pressure_test_support
+)
+fluidity_add_test(
   pressure_solve_batches_copies_functional_test
   SOURCES solve_batches.copies.test.cc
   LABEL cpu
   TIER functional
   LINKS fluidity_pressure_test_support
 )
+fluidity_add_test(pressure_solve_batches_steps_test SOURCES solve_batches_steps.test.cc LABEL cpu)
 fluidity_add_test(
   pressure_solve_batches_steps_shared_gpu_compile_test
   SOURCES solve_batches_steps.shared.gpu_compile.test.cu

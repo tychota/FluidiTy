@@ -40,8 +40,42 @@ __global__ void CopyLoadedBlocks(
   }
 }
 
+// One thread per loaded value: the bytes of the value from the whole block the piece map names.
+__global__ void CopyLoadedValueBytes(
+    const std::uint8_t* whole_bytes,
+    const std::uint32_t* block_in_whole_grid,
+    std::uint64_t loaded_value_count,
+    std::uint8_t* loaded_bytes
+) {
+  const std::uint64_t loaded_value = threadIdx.x;
+  if (loaded_value < loaded_value_count) {
+    CopyLoadedValueBytesAt(whole_bytes, block_in_whole_grid, 64, sizeof(double), loaded_value, loaded_bytes);
+  }
+}
+
+// One thread per partial: the sum of one group's members inside one block.
+__global__ void WriteGroupPartials(
+    const double* values,
+    const std::uint32_t* member_place,
+    const std::uint32_t* first_entry_of_partial,
+    double* partials
+) {
+  const std::uint32_t partial = threadIdx.x;
+  partials[partial] = ComputeGroupPartialAt(values, member_place, first_entry_of_partial, partial);
+}
+
 TEST(CopyLoadedBlocks, BuiltForTheGpu_HasAnAddress) {
   const auto function_address = &CopyLoadedBlocks;
+  EXPECT_NE(function_address, nullptr);
+}
+
+TEST(CopyLoadedValueBytes, BuiltForTheGpu_HasAnAddress) {
+  const auto function_address = &CopyLoadedValueBytes;
+  EXPECT_NE(function_address, nullptr);
+}
+
+TEST(WriteGroupPartials, BuiltForTheGpu_HasAnAddress) {
+  const auto function_address = &WriteGroupPartials;
   EXPECT_NE(function_address, nullptr);
 }
 

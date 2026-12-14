@@ -32,6 +32,7 @@
 #include "fluidity/pressure/pressure_memory_estimate.h"
 #include "fluidity/pressure/pressure_solve_gpu.h"
 #include "fluidity/pressure/pressure_stack_gpu.h"
+#include "fluidity/pressure/solve_batches_gpu.h"
 #include "fluidity/pressure/solve_pieces_gpu.h"
 #include "fluidity/pressure/volume_correction_gpu.h"
 
@@ -57,6 +58,7 @@ std::vector<FileFrame> BuildFileFrames() {
       {.name = "air pockets", .read_largest_bytes = ReadAirPocketStackOnGpu},
       {.name = "solve pieces", .read_largest_bytes = ReadSolveStackOnGpu},
       {.name = "pressure solve", .read_largest_bytes = ReadPressureSolveStackOnGpu},
+      {.name = "solve batches", .read_largest_bytes = ReadSolveBatchesStackOnGpu},
   };
 }
 

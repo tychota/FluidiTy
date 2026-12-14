@@ -13,15 +13,22 @@
 //   Example: a piece map [1, 2, 4, 5, 6, 8] and 64 values per block: loaded block 2 is the 64 values that start at
 //   value 4 * 64 of the whole array. With 1, 0, 3, 2, 0, 1 items in whole blocks 1, 2, 4, 5, 6, 8 the loaded begin
 //   offsets are [0, 1, 1, 4, 6, 6, 7].
+//   On the GPU, a whole array that stays on the run's processor is gathered by one thread for each loaded value
+//   (CopyLoadedValueBytesAt): the same bytes at the same places as the loops above, so the loaded array is the same
+//   whichever form gathers it. A value is copied as bytes, so one gather serves every streamed type.
+//   The group partials of a batched sum are the second per-thread step: one thread for each partial adds the members
+//   of one group inside one block, in the order of the member list (ComputeGroupPartialAt).
 //
 // Words:
 //   loaded block         a block of the loaded piece, by its index in the piece
 //   block in whole grid  the index in the whole grid of a loaded block: the piece map's entry
 //   begin offset         for an array counted per item, the index of a block's first item; the block's items end where
 //                        the next block's begin
-// Owns:    CopyBlockValues, CopyLoadedValues, ApplyLoadedBeginOffsets, CopyLoadedItems
-// Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h)
-// Used by: solve_batches_cpu.cc, and the GPU function of a batched GPU run
+//
+// Owns:    CopyBlockValues, CopyLoadedValues, ApplyLoadedBeginOffsets, CopyLoadedItems, CopyLoadedValueBytesAt,
+//          ComputeGroupPartialAt
+// Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), ComputeGroupBlockPartial (pressure/block_sums_steps.h)
+// Used by: solve_batches_cpu.cc, and the GPU functions of a batched GPU run (pressure/solve_batches_gpu.cu)
 // Read:    docs/method-paper/fluidity-method.typ <sec-solve-in-batches>
 
 #pragma once
@@ -30,6 +37,7 @@
 #include <cstdint>
 
 #include "fluidity/base/cpu_and_gpu.h"
+#include "fluidity/pressure/block_sums_steps.h"
 
 namespace fluidity::pressure {
 
@@ -133,6 +141,65 @@ FLUIDITY_CPU_AND_GPU inline void CopyLoadedItems(
       loaded_items[first_loaded_item + item_in_block] = whole_items[first_whole_item + item_in_block];
     }
   }
+}
+
+// Copies one value of the loaded array: the value `loaded_value` of the loaded blocks in piece order, which is value
+// loaded_value % values_per_block of loaded block loaded_value / values_per_block. It comes from the same value of
+// the whole block that block_in_whole_grid names for that loaded block, and is copied as bytes_per_value bytes, so
+// every streamed type shares the one step. For every loaded_value below loaded_block_count * values_per_block this
+// writes the bytes that CopyLoadedValues writes, and each call writes only the bytes of its own value, so any number
+// of threads may call it at once for different values.
+// Example: a piece map [1, 2, 4], 64 values per block of 8 bytes: value 130 is value 2 of loaded block 2, and takes
+// the 8 bytes of value 4 * 64 + 2 of the whole array.
+// Requires: values_per_block above 0; block_in_whole_grid holds an entry for every loaded block; whole_bytes holds
+//   every value of the blocks named and loaded_bytes the values of the loaded blocks; the two arrays do not overlap.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: two byte arrays, two sizes and an index, each named for what it holds.
+FLUIDITY_CPU_AND_GPU inline void CopyLoadedValueBytesAt(
+    const std::uint8_t* whole_bytes,
+    const std::uint32_t* block_in_whole_grid,
+    std::uint32_t values_per_block,
+    std::uint32_t bytes_per_value,
+    std::uint64_t loaded_value,
+    std::uint8_t* loaded_bytes
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  assert(values_per_block > 0);
+  const std::uint64_t loaded_block = loaded_value / values_per_block;
+  const std::uint64_t value_in_block = loaded_value % values_per_block;
+  const std::uint64_t whole_value =
+      (static_cast<std::uint64_t>(block_in_whole_grid[loaded_block]) * values_per_block) + value_in_block;
+  const std::uint64_t first_whole_byte = whole_value * bytes_per_value;
+  const std::uint64_t first_loaded_byte = loaded_value * bytes_per_value;
+  for (std::uint32_t byte_in_value = 0; byte_in_value < bytes_per_value; ++byte_in_value) {
+    loaded_bytes[first_loaded_byte + byte_in_value] = whole_bytes[first_whole_byte + byte_in_value];
+  }
+}
+
+// The partial of one group inside one cell block: the sum of values[member_place[entry]] for the entries of partial
+// `partial`, which are first_entry_of_partial[partial] up to, not including, first_entry_of_partial[partial + 1], in
+// that order, with one running sum that starts at +0.0 (ComputeGroupBlockPartial). The unit is the unit of the
+// values. The call only reads, so one thread for each partial may run at once, and the partial does not depend on
+// the order of the threads. The tree sum over a group's partials in ascending block (design step 20) comes after.
+// Example: first_entry_of_partial {0, 2, 2, 5}: partial 0 adds the members 0 and 1, partial 1 has no member and is
+// +0.0, partial 2 adds the members 2, 3 and 4.
+// Requires: first_entry_of_partial holds the entries partial and partial + 1, and does not decrease between them;
+//   member_place holds every entry below the second one and values every place listed.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: two arrays of 32-bit entries and one index, each named for what it holds.
+FLUIDITY_CPU_AND_GPU inline double ComputeGroupPartialAt(
+    const double* values,
+    const std::uint32_t* member_place,
+    const std::uint32_t* first_entry_of_partial,
+    std::uint32_t partial
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  return ComputeGroupBlockPartial(
+      values,
+      member_place,
+      first_entry_of_partial[partial],
+      first_entry_of_partial[partial + 1]
+  );
 }
 
 }  // namespace fluidity::pressure

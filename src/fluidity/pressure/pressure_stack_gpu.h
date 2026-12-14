@@ -12,7 +12,7 @@
 //   every function and pins that none keeps more.
 //
 // Owns:    kPressureStackBytes, ReservePressureStackOnGpu, ComputePressureResidentThreadsOnGpu
-// Uses:    RunOnCallStatus (base/run_on_call.h), the k<Op>StackBytes of the eleven pressure GPU headers
+// Uses:    RunOnCallStatus (base/run_on_call.h), the k<Op>StackBytes of the twelve pressure GPU headers
 // Used by: pressure/pressure_memory_estimate.cc, pressure/pressure_buffers_cpu.cc, the GPU test of the stack, and
 //          pressure/pressure_stack_gpu.cu, which defines the two calls
 // Read:    docs/method-paper/fluidity-method.typ <sec-memory-estimate>
@@ -32,6 +32,7 @@
 #include "fluidity/pressure/pressure_equations_gpu.h"
 #include "fluidity/pressure/pressure_ladder_gpu.h"
 #include "fluidity/pressure/pressure_solve_gpu.h"
+#include "fluidity/pressure/solve_batches_gpu.h"
 #include "fluidity/pressure/solve_pieces_gpu.h"
 #include "fluidity/pressure/volume_correction_gpu.h"
 
@@ -51,6 +52,7 @@ inline constexpr std::uint64_t kPressureStackBytes = std::max({
     kAirPocketStackBytes,
     kSolveStackBytes,
     kPressureSolveStackBytes,
+    kSolveBatchesStackBytes,
 });
 
 // Raises the per-thread stack of the current GPU to at least bytes_per_thread (cudaDeviceSetLimit with

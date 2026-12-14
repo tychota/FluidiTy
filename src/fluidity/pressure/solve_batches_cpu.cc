@@ -34,6 +34,11 @@
 #include "fluidity/pressure/solve_batches_internal.h"
 #include "fluidity/pressure/solve_batches_steps.h"
 
+#if defined(FLUIDITY_HAS_GPU)
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/pressure/solve_batches_gpu.h"
+#endif
+
 namespace fluidity::pressure {
 namespace {
 
@@ -251,6 +256,12 @@ struct SolveBatches::State {
   Buffer<grid::CellBlockIndex> piece_map_copy;  // max_loaded_blocks entries on run_on.
   Buffer<grid::CellBlockRange> ranges;  // max_cell_blocks entries in CPU memory; the first batch_count are the cut.
   Buffer<std::uint8_t> copy_buffer;  // ComputeCopyBufferBytes(max_loaded_blocks) bytes in CPU memory.
+  // GPU runs only (empty in a CPU run): CPU copies of what a CPU gather and the group copies need, each made once by
+  // BuildSolveBatches from the heap, so nothing allocates later. They are not entries of the estimate: 4 bytes for each
+  // loaded block, a part in a thousand of the copy buffer.
+  Buffer<grid::CellBlockIndex> host_border_blocks;  // max_loaded_blocks: the border list read back at a load.
+  Buffer<grid::CellBlockIndex> host_piece_map;  // max_loaded_blocks: the piece map of the loaded batch, in CPU memory.
+  Buffer<std::uint32_t> host_begin_offsets;  // max_loaded_blocks + 1: begin offsets built or read back by group copies.
   std::uint32_t batch_count = 0;
   std::uint32_t blocks_per_range = 0;  // The n of the cut; 0 when bound to none.
   grid::GridVersion bound_grid_version{.value = 0};  // 0 when bound to none.
@@ -307,6 +318,36 @@ const grid::GridPiece& SolveBatches::loaded_piece() const {
   return *state_->loaded_piece;
 }
 
+namespace {
+
+// Builds the CPU copies of a GPU run (State::host_border_blocks and the two after it) from the heap, once.
+// kOutOfMemory has the bytes asked as its magnitude when one does not fit.
+std::expected<void, PressureFailure> BuildHostCopies(SolveBatches::State& state) {
+  const std::uint64_t block_item_count = state.max_loaded_blocks;
+  std::expected<Buffer<grid::CellBlockIndex>, BufferError> border_blocks =
+      BuildBuffer<grid::CellBlockIndex>(RunOn::kCpu, block_item_count);
+  if (!border_blocks.has_value()) {
+    return std::unexpected(ToPressureFailure(border_blocks.error(), block_item_count * kBlockIndexBytes));
+  }
+  state.host_border_blocks = std::move(*border_blocks);
+  std::expected<Buffer<grid::CellBlockIndex>, BufferError> piece_map =
+      BuildBuffer<grid::CellBlockIndex>(RunOn::kCpu, block_item_count);
+  if (!piece_map.has_value()) {
+    return std::unexpected(ToPressureFailure(piece_map.error(), block_item_count * kBlockIndexBytes));
+  }
+  state.host_piece_map = std::move(*piece_map);
+  const std::uint64_t begin_offset_count = block_item_count + 1;
+  std::expected<Buffer<std::uint32_t>, BufferError> begin_offsets =
+      BuildBuffer<std::uint32_t>(RunOn::kCpu, begin_offset_count);
+  if (!begin_offsets.has_value()) {
+    return std::unexpected(ToPressureFailure(begin_offsets.error(), begin_offset_count * sizeof(std::uint32_t)));
+  }
+  state.host_begin_offsets = std::move(*begin_offsets);
+  return {};
+}
+
+}  // namespace
+
 std::vector<MemoryEstimateEntry>
 BuildSolveBatchesMemoryEstimate(RunOn run_on, std::uint32_t max_cell_blocks, std::uint32_t max_loaded_blocks) {
   grid::GridCounts loaded_counts{};
@@ -332,6 +373,8 @@ BuildSolveBatchesMemoryEstimate(RunOn run_on, std::uint32_t max_cell_blocks, std
   return estimate;
 }
 
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: the run memory and the CPU run memory are two memories of two processors, named for which is which.
 std::expected<SolveBatches, PressureFailure> BuildSolveBatches(
     RunOn run_on,
     std::uint32_t max_cell_blocks,
@@ -425,8 +468,15 @@ std::expected<SolveBatches, PressureFailure> BuildSolveBatches(
     );
   }
   state->order_buffers.emplace(std::move(*order_buffers));
+  if (run_on == RunOn::kGpu) {
+    const std::expected<void, PressureFailure> host_copies = BuildHostCopies(*state);
+    if (!host_copies.has_value()) {
+      return std::unexpected(host_copies.error());
+    }
+  }
   return SolveBatches(std::move(state));
 }
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
 std::expected<void, PressureFailure> ApplySolveBatches(const grid::StaggeredGrid& grid, SolveBatches& batches) {
   assert(batches.state_ != nullptr && "the batches are not moved-from");
@@ -543,18 +593,42 @@ double ComputeSecondsSince(std::chrono::steady_clock::time_point start) {
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
-// The failure that every copy shares, or none: a GPU run (the copies are CPU only until their GPU form exists), or
-// arrays on another processor than the batches' own.
+// The failure that every copy of values shares, or none: a loaded array that is not on the batches' own processor, or a
+// whole array that is neither in CPU memory nor on that processor. In a CPU run both are the CPU's.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: processors, arrays and counts, each named for what it is.
 std::optional<PressureFailure>
-CheckCopyContext(const SolveBatches::State& state, RunOn first_run_on, RunOn second_run_on) {
-  if (state.run_on != RunOn::kCpu) {
-    return PressureFailure{.error = PressureError::kRunOnCallFailed};
-  }
-  if (first_run_on != state.run_on || second_run_on != state.run_on) {
+CheckCopyContext(const SolveBatches::State& state, RunOn whole_run_on, RunOn loaded_run_on) {
+  const bool is_whole_in_cpu_memory = whole_run_on == RunOn::kCpu;
+  const bool is_whole_on_batches_processor = whole_run_on == state.run_on;
+  if (loaded_run_on != state.run_on || (!is_whole_in_cpu_memory && !is_whole_on_batches_processor)) {
     return PressureFailure{.error = PressureError::kBadInput};
   }
   return std::nullopt;
 }
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// The failure that every copy of groups shares, or none. The whole items and their begin offsets stay in CPU memory (a
+// GPU run streams them, as the CPU gather does), and the loaded items and their begin offsets are on the batches'
+// processor.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: processors, arrays and counts, each named for what it is.
+std::optional<PressureFailure> CheckGroupCopyContext(
+    const SolveBatches::State& state,
+    RunOn whole_items_run_on,
+    RunOn whole_begins_run_on,
+    RunOn loaded_items_run_on,
+    RunOn loaded_begins_run_on
+) {
+  const bool is_whole_in_cpu_memory = whole_items_run_on == RunOn::kCpu && whole_begins_run_on == RunOn::kCpu;
+  const bool is_loaded_on_batches_processor =
+      loaded_items_run_on == state.run_on && loaded_begins_run_on == state.run_on;
+  if (!is_whole_in_cpu_memory || !is_loaded_on_batches_processor) {
+    return PressureFailure{.error = PressureError::kBadInput};
+  }
+  return std::nullopt;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
 // The piece map of the loaded piece as the plain block indexes the gather loops take. A block index is one 32-bit
 // value, so the array of indexes is an array of 32-bit values.
@@ -567,17 +641,29 @@ const std::uint32_t* ToBlockIndexValues(std::span<const grid::CellBlockIndex> pi
 // is whole block range_in_whole_grid().first_block + i. It holds because the piece lists its blocks in ascending whole
 // grid index and the range is a run of the whole grid's blocks that no loaded border block interrupts (a border block
 // is outside the range, so none lies between two range blocks); the read back relies on it to copy one slice.
-[[maybe_unused]] bool IsRangeOneRunInBothGrids(const grid::GridPiece& piece) {
-  const std::span<const grid::CellBlockIndex> piece_map = piece.block_in_whole_grid();
+[[maybe_unused]] bool IsRangeOneRunInBothGrids(const grid::GridPiece& piece, const std::uint32_t* piece_map) {
   const grid::CellBlockRange range_in_piece = piece.range();
   const grid::CellBlockRange range_in_whole_grid = piece.range_in_whole_grid();
   for (std::uint32_t block_in_range = 0; block_in_range < range_in_piece.block_count; ++block_in_range) {
-    const std::uint32_t whole_block = piece_map[range_in_piece.first_block + block_in_range].value;
+    const std::uint32_t whole_block = piece_map[range_in_piece.first_block + block_in_range];
     if (whole_block != range_in_whole_grid.first_block + block_in_range) {
       return false;
     }
   }
   return true;
+}
+
+// The piece map of the loaded batch in CPU memory, one whole block index for each loaded block, in piece order: the
+// piece's own map in a CPU run, the CPU copy that LoadSolveBatch made in a GPU run (the piece's map stays on the GPU).
+// Requires: a batch is loaded.
+const std::uint32_t* FindHostPieceMap(const SolveBatches::State& state) {
+  if (state.run_on == RunOn::kCpu) {
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): a loaded batch has its piece, the caller checked.
+    return ToBlockIndexValues(state.loaded_piece->block_in_whole_grid());
+  }
+  return ToBlockIndexValues(
+      std::span<const grid::CellBlockIndex>(state.host_piece_map.data(), state.host_piece_map.size())
+  );
 }
 
 // The copy buffer as an array of `Value`. The copy buffer is 64-byte aligned
@@ -610,6 +696,47 @@ void ApplyOnBatchLoad(OnBatchLoad callback, void* context) {
   stored.on_load = callback;
   stored.context = context;
 }
+
+namespace {
+
+// Makes the CPU copy of the loaded batch's piece map in a GPU run: the border list is read back from the GPU (the bytes
+// that LoadSolveBatch counts), and the piece lists its blocks in the whole grid's order, the border blocks below the
+// range, the range, then the border blocks above it, so the map is that merge. The border list is ascending and holds
+// no block of the range (grid::FindBorderBlocks).
+// Fails: the failure of the read back as ToPressureFailure maps it
+std::expected<void, PressureFailure> ReadHostPieceMap(
+    SolveBatches::State& state,
+    const Buffer<grid::CellBlockIndex>& border_blocks,
+    std::uint32_t border_block_count,
+    grid::CellBlockRange range
+) {
+  if (border_block_count > 0) {
+    const std::expected<void, BufferError> received = ReadBuffer<grid::CellBlockIndex>(
+        border_blocks,
+        0,
+        std::span<grid::CellBlockIndex>(state.host_border_blocks.data(), border_block_count)
+    );
+    if (!received.has_value()) {
+      return std::unexpected(ToPressureFailure(received.error(), std::uint64_t{border_block_count} * kBlockIndexBytes));
+    }
+  }
+  const grid::CellBlockIndex* const border = state.host_border_blocks.data();
+  grid::CellBlockIndex* const piece_map = state.host_piece_map.data();
+  std::uint32_t loaded_block = 0;
+  std::uint32_t border_index = 0;
+  while (border_index < border_block_count && border[border_index].value < range.first_block) {
+    piece_map[loaded_block++] = border[border_index++];
+  }
+  for (std::uint32_t block_in_range = 0; block_in_range < range.block_count; ++block_in_range) {
+    piece_map[loaded_block++] = {.value = range.first_block + block_in_range};
+  }
+  while (border_index < border_block_count) {
+    piece_map[loaded_block++] = border[border_index++];
+  }
+  return {};
+}
+
+}  // namespace
 
 std::expected<void, PressureFailure>
 LoadSolveBatch(const std::atomic<bool>* cancel_requested, std::uint32_t batch, SolveBatches& batches) {
@@ -672,6 +799,14 @@ LoadSolveBatch(const std::atomic<bool>* cancel_requested, std::uint32_t batch, S
     return std::unexpected(ToPressureFailure(piece.error()));
   }
   state.loaded_piece.emplace(std::move(*piece));
+  if (state.run_on == RunOn::kGpu) {
+    // The piece stays loaded here, so the next load takes its buffers back; the batch is not loaded until it succeeds.
+    const std::expected<void, PressureFailure> mapped =
+        ReadHostPieceMap(state, border_blocks, border_block_count, range);
+    if (!mapped.has_value()) {
+      return std::unexpected(mapped.error());
+    }
+  }
   state.loaded_batch = batch;
   ++state.copy_report.batch_loads;
   if (batch == 0) {
@@ -681,6 +816,55 @@ LoadSolveBatch(const std::atomic<bool>* cancel_requested, std::uint32_t batch, S
   state.copy_report.bytes_from_processor += std::uint64_t{border_block_count} * kBlockIndexBytes;
   return {};
 }
+
+namespace {
+
+// A whole array on the run's processor gathered into the loaded array by one GPU function through the piece map: no
+// byte crosses, so the bytes are counted as within the processor. `value_count` is the loaded blocks' values.
+// Requires: `whole` and `loaded` are on the batches' GPU and the checks of the copy are done.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: processors, arrays and counts, each named for what it is.
+template <BufferValue Value>
+std::expected<void, PressureFailure> GatherWholeOnProcessor(
+    SolveBatches::State& state,
+    const Buffer<Value>& whole,
+    std::uint32_t values_per_block,
+    std::size_t value_count,
+    Buffer<Value>& loaded
+) {
+#if defined(FLUIDITY_HAS_GPU)
+  // NOLINTNEXTLINE(bugprone-unchecked-optional-access): a loaded batch has its piece, the caller checked.
+  const grid::GridPiece& piece = *state.loaded_piece;
+  const std::uint32_t loaded_block_count = piece.grid().counts().cell_blocks;
+  const Buffer<grid::CellBlockIndex>& piece_map = piece.block_in_whole_grid_buffer();
+  const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+  const RunOnCallStatus gathered = GatherBlocksIntoPieceOnGpu(
+      reinterpret_cast<const std::uint8_t*>(whole.data()),
+      ToBlockIndexValues(std::span<const grid::CellBlockIndex>(piece_map.data(), piece_map.size())),
+      loaded_block_count,
+      values_per_block,
+      sizeof(Value),
+      reinterpret_cast<std::uint8_t*>(loaded.data())
+  );
+  if (gathered != RunOnCallStatus::kDone) {
+    return std::unexpected(ToPressureFailure(ToBufferError(gathered), value_count * sizeof(Value)));
+  }
+  state.copy_report.copy_elapsed_seconds += ComputeSecondsSince(start);
+  state.copy_report.bytes_within_processor += std::uint64_t{value_count} * sizeof(Value);
+  return {};
+#else
+  // Without GPU code CheckCanRunOn never accepts the GPU, so no batches of a GPU run exist.
+  static_cast<void>(state);
+  static_cast<void>(whole);
+  static_cast<void>(values_per_block);
+  static_cast<void>(value_count);
+  static_cast<void>(loaded);
+  return std::unexpected(PressureFailure{.error = PressureError::kRunOnCallFailed});
+#endif
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+}  // namespace
 
 template <BufferValue Value>
 std::expected<void, PressureFailure> WriteBatchValues(
@@ -714,6 +898,9 @@ std::expected<void, PressureFailure> WriteBatchValues(
   const grid::GridPiece& piece = *state.loaded_piece;
   const std::uint32_t loaded_block_count = piece.grid().counts().cell_blocks;
   const std::size_t value_count = std::size_t{loaded_block_count} * values_per_block;
+  if (whole.run_on() != RunOn::kCpu) {
+    return GatherWholeOnProcessor(state, whole, values_per_block, value_count, loaded);
+  }
   // 240 values of up to kMostBytesOfStreamedValue (80) bytes or 64 values of up to kMostBytesOfCellArrayValue (300)
   // bytes of a block fit; a value count that does not, such as 240 values of a type above 80 bytes, is turned down
   // before the copy.
@@ -722,14 +909,10 @@ std::expected<void, PressureFailure> WriteBatchValues(
   }
   auto* copy_buffer_values = ToCopyBufferValues<Value>(state);
 
+  // A whole array in CPU memory crosses as the loaded blocks only: gathered into the copy buffer through the CPU copy
+  // of the piece map, then sent as one slice.
   const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-  CopyLoadedValues(
-      whole.data(),
-      ToBlockIndexValues(piece.block_in_whole_grid()),
-      loaded_block_count,
-      values_per_block,
-      copy_buffer_values
-  );
+  CopyLoadedValues(whole.data(), FindHostPieceMap(state), loaded_block_count, values_per_block, copy_buffer_values);
   // One slice from the first loaded value: the loaded blocks are the first loaded_block_count blocks of `loaded`.
   const std::expected<void, BufferError> sent =
       WriteBuffer<Value>(std::span<const Value>(copy_buffer_values, value_count), loaded, 0);
@@ -769,7 +952,7 @@ std::expected<void, PressureFailure> ReadBatchValues(
     return std::unexpected(ToBadInput(loaded_values_needed, loaded.size()));
   }
   const grid::GridPiece& piece = *state.loaded_piece;
-  assert(IsRangeOneRunInBothGrids(piece) && "the range is one run of both grids");
+  assert(IsRangeOneRunInBothGrids(piece, FindHostPieceMap(state)) && "the range is one run of both grids");
   const grid::CellBlockRange range_in_piece = piece.range();
   const grid::CellBlockRange range_in_whole_grid = piece.range_in_whole_grid();
   const std::size_t value_count = std::size_t{range_in_piece.block_count} * values_per_block;
@@ -777,6 +960,17 @@ std::expected<void, PressureFailure> ReadBatchValues(
   const std::size_t first_whole_value = std::size_t{range_in_whole_grid.first_block} * values_per_block;
 
   const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+  if (whole.run_on() != RunOn::kCpu) {
+    // A whole array on the run's processor takes the range's slice from the loaded array without leaving it.
+    const std::expected<void, BufferError> copied =
+        CopyBuffer<Value>(loaded, first_loaded_value, value_count, whole, first_whole_value);
+    if (!copied.has_value()) {
+      return std::unexpected(ToPressureFailure(copied.error(), value_count * sizeof(Value)));
+    }
+    state.copy_report.copy_elapsed_seconds += ComputeSecondsSince(start);
+    state.copy_report.bytes_within_processor += std::uint64_t{value_count} * sizeof(Value);
+    return {};
+  }
   const std::expected<void, BufferError> received =
       ReadBuffer<Value>(loaded, first_loaded_value, std::span<Value>(whole.data() + first_whole_value, value_count));
   if (!received.has_value()) {
@@ -796,15 +990,20 @@ std::expected<std::uint32_t, PressureFailure> WriteBatchGroups(
     Buffer<std::uint32_t>& loaded_begin_of_block
 ) {
   SolveBatches::State& state = SolveBatchesAccess::state(batches);
-  if (const std::optional<PressureFailure> context = CheckCopyContext(state, whole.run_on(), loaded.run_on());
+  if (const std::optional<PressureFailure> context = CheckGroupCopyContext(
+          state,
+          whole.run_on(),
+          whole_begin_of_block.run_on(),
+          loaded.run_on(),
+          loaded_begin_of_block.run_on()
+      );
       context.has_value()) {
     return std::unexpected(*context);
   }
   if (!state.loaded_piece.has_value() || state.loaded_batch == grid::kNoIndex) {
     return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
   }
-  if (whole_begin_of_block.run_on() != state.run_on || loaded_begin_of_block.run_on() != state.run_on
-      || (whole.data() == loaded.data() && whole.size() > 0)) {
+  if (whole.data() == loaded.data() && whole.size() > 0) {
     return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
   }
   const grid::GridPiece& piece = *state.loaded_piece;
@@ -818,7 +1017,7 @@ std::expected<std::uint32_t, PressureFailure> WriteBatchGroups(
     return std::unexpected(ToBadInput(loaded_offsets_needed, loaded_begin_of_block.size()));
   }
   // Each loaded block's items lie inside the whole array: begin <= end <= size, so a gather never reads beyond it.
-  const std::uint32_t* const block_in_whole_grid = ToBlockIndexValues(piece.block_in_whole_grid());
+  const std::uint32_t* const block_in_whole_grid = FindHostPieceMap(state);
   const std::uint32_t* const whole_begins = whole_begin_of_block.data();
   for (std::uint32_t loaded_block = 0; loaded_block < loaded_block_count; ++loaded_block) {
     const std::uint32_t begin = whole_begins[block_in_whole_grid[loaded_block]];
@@ -828,8 +1027,12 @@ std::expected<std::uint32_t, PressureFailure> WriteBatchGroups(
     }
   }
   const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+  // The loaded begin offsets are written where the CPU can reach them: in a CPU run in the loaded array itself, in a
+  // GPU run in the CPU copy, which is sent with the items.
+  const bool is_run_on_gpu = state.run_on == RunOn::kGpu;
+  std::uint32_t* const loaded_begins = is_run_on_gpu ? state.host_begin_offsets.data() : loaded_begin_of_block.data();
   const std::uint64_t item_count =
-      ApplyLoadedBeginOffsets(whole_begins, block_in_whole_grid, loaded_block_count, loaded_begin_of_block.data());
+      ApplyLoadedBeginOffsets(whole_begins, block_in_whole_grid, loaded_block_count, loaded_begins);
   if (item_count > loaded.size()) {
     return std::unexpected(ToBadInput(item_count, loaded.size()));
   }
@@ -843,13 +1046,23 @@ std::expected<std::uint32_t, PressureFailure> WriteBatchGroups(
       whole_begins,
       block_in_whole_grid,
       loaded_block_count,
-      loaded_begin_of_block.data(),
+      loaded_begins,
       copy_buffer_values
   );
   const std::expected<void, BufferError> sent =
       WriteBuffer<Value>(std::span<const Value>(copy_buffer_values, item_count), loaded, 0);
   if (!sent.has_value()) {
     return std::unexpected(ToPressureFailure(sent.error(), item_bytes));
+  }
+  if (is_run_on_gpu) {
+    const std::expected<void, BufferError> sent_begins = WriteBuffer<std::uint32_t>(
+        std::span<const std::uint32_t>(loaded_begins, loaded_offsets_needed),
+        loaded_begin_of_block,
+        0
+    );
+    if (!sent_begins.has_value()) {
+      return std::unexpected(ToPressureFailure(sent_begins.error(), loaded_offsets_needed * sizeof(std::uint32_t)));
+    }
   }
   state.copy_report.copy_elapsed_seconds += ComputeSecondsSince(start);
   state.copy_report.bytes_to_processor += item_bytes + (loaded_offsets_needed * sizeof(std::uint32_t));
@@ -865,19 +1078,24 @@ std::expected<void, PressureFailure> ReadBatchGroups(
     const Buffer<std::uint32_t>& whole_begin_of_block
 ) {
   SolveBatches::State& state = SolveBatchesAccess::state(batches);
-  if (const std::optional<PressureFailure> context = CheckCopyContext(state, whole.run_on(), loaded.run_on());
+  if (const std::optional<PressureFailure> context = CheckGroupCopyContext(
+          state,
+          whole.run_on(),
+          whole_begin_of_block.run_on(),
+          loaded.run_on(),
+          loaded_begin_of_block.run_on()
+      );
       context.has_value()) {
     return std::unexpected(*context);
   }
   if (!state.loaded_piece.has_value() || state.loaded_batch == grid::kNoIndex) {
     return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
   }
-  if (whole_begin_of_block.run_on() != state.run_on || loaded_begin_of_block.run_on() != state.run_on
-      || (whole.data() == loaded.data() && whole.size() > 0)) {
+  if (whole.data() == loaded.data() && whole.size() > 0) {
     return std::unexpected(PressureFailure{.error = PressureError::kBadInput});
   }
   const grid::GridPiece& piece = *state.loaded_piece;
-  assert(IsRangeOneRunInBothGrids(piece) && "the range is one run of both grids");
+  assert(IsRangeOneRunInBothGrids(piece, FindHostPieceMap(state)) && "the range is one run of both grids");
   const std::uint64_t whole_offsets_needed = std::uint64_t{state.bound_grid->counts().cell_blocks} + 1;
   if (whole_begin_of_block.size() < whole_offsets_needed) {
     return std::unexpected(ToBadInput(whole_offsets_needed, whole_begin_of_block.size()));
@@ -890,7 +1108,25 @@ std::expected<void, PressureFailure> ReadBatchGroups(
   // and the offsets do not decrease, so the range's items are one slice of each array of the same length.
   const grid::CellBlockRange range_in_piece = piece.range();
   const grid::CellBlockRange range_in_whole_grid = piece.range_in_whole_grid();
-  const std::uint32_t* const loaded_begins = loaded_begin_of_block.data();
+  // The loaded begin offsets of the range's blocks, where the CPU can read them: in a CPU run the loaded array itself,
+  // in a GPU run the entries of the range (its block count + 1 of them) read back into the CPU copy at their own
+  // indexes.
+  const bool is_run_on_gpu = state.run_on == RunOn::kGpu;
+  std::uint64_t begin_offset_bytes = 0;
+  if (is_run_on_gpu) {
+    const std::size_t begin_count = std::size_t{range_in_piece.block_count} + 1;
+    const std::expected<void, BufferError> read_begins = ReadBuffer<std::uint32_t>(
+        loaded_begin_of_block,
+        range_in_piece.first_block,
+        std::span<std::uint32_t>(state.host_begin_offsets.data() + range_in_piece.first_block, begin_count)
+    );
+    begin_offset_bytes = begin_count * sizeof(std::uint32_t);
+    if (!read_begins.has_value()) {
+      return std::unexpected(ToPressureFailure(read_begins.error(), begin_offset_bytes));
+    }
+  }
+  const std::uint32_t* const loaded_begins =
+      is_run_on_gpu ? state.host_begin_offsets.data() : loaded_begin_of_block.data();
   const std::uint32_t* const whole_begins = whole_begin_of_block.data();
   for (std::uint32_t block_in_range = 0; block_in_range < range_in_piece.block_count; ++block_in_range) {
     const std::uint32_t loaded_block = range_in_piece.first_block + block_in_range;
@@ -921,7 +1157,7 @@ std::expected<void, PressureFailure> ReadBatchGroups(
     return std::unexpected(ToPressureFailure(received.error(), item_count * sizeof(Value)));
   }
   state.copy_report.copy_elapsed_seconds += ComputeSecondsSince(start);
-  state.copy_report.bytes_from_processor += std::uint64_t{item_count} * sizeof(Value);
+  state.copy_report.bytes_from_processor += (std::uint64_t{item_count} * sizeof(Value)) + begin_offset_bytes;
   return {};
 }
 
