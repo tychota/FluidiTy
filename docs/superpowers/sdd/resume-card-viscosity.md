@@ -70,3 +70,13 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
 ## State
 
 - 2026-12-21: plan approved; Task 0 complete; EXECUTING from Task 1. No agent running at the time of writing.
+- 2026-12-21 (handover 1, context near 250k): Tasks 1 (37af813e) and 2 (0cbbc0c3) complete, reviewed. Task 3
+  (b588d2c1, paper rate points/solids/surface + glossary) DONE, Opus review running -> task-3-review.md. Task 4
+  (paper loops/coupled terms/exclusions) implementer running from BASE b588d2c1 -> task-4-report.md. HEAD on rebuild
+  is b588d2c1 or Task 4's commit; LOCAL, NOT PUSHED. Next: read task-3-review.md (fix round by a fresh Sonnet if
+  Critical/Important; Task 3 and 4 share fluidity-method.typ, so fix after Task 4 commits); package Task 4 (BASE
+  b588d2c1) and Opus numerics review; then Tasks 5 (figures) and 6 (errors + build lines) — briefs task-5/6-brief.md
+  written (`python3 mkbrief.py N` rewrites them). Dispatch prompts: "Read first implementer-rules.md, then the
+  brief, BASE, model id, report path, notes"; reviews get brief + report + package + the plan's review questions.
+  Parked minors so far: Task 1 step_try wording; Task 2 m1-m3 (ledger). If a finished agent leaves background
+  work, TaskStop it.
