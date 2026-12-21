@@ -4995,11 +4995,11 @@ is given more than it can absorb; the solve works on the part it can absorb, and
 
 *Who else solves.* One rule accepts every solve. The joint viscosity-and-pressure solve of Larionov, Batty and Bridson
 [9], which a scene with a viscous ingredient runs instead of `SolvePressure`, has a loop of its own over the same
-pieces: the ladder, built with a `connection_scale` for each connection (no unit, 0 to 1; 1 when none is given), which
-multiplies the `flow_per_pressure` of a connection in the ladder and in the `own_weight` so that the ladder follows the
-viscous response of the faces; the push of the free solids; the correction; and the check above, whose acceptance is the
-stop rule of that loop too. The gas solve calls `SolvePressure` on its own equations: a `kGas` cell has the equation of
-a `kLiquid` cell, so the ladder, the iteration and the check are the same, with the right side the gas provides. The
+pieces: the `own_weight` with a `connection_scale` for each connection (no unit, 0 to 1; 1 when none is given), which
+multiplies the `flow_per_pressure` of a connection in the `own_weight` and in the ladder, though the joint solve builds
+no ladder (@sec-viscosity-solve); the push of the free solids; the correction; and the check above, whose acceptance is
+the stop rule of that loop too. The gas solve calls `SolvePressure` on its own equations: a `kGas` cell has the equation
+of a `kLiquid` cell, so the ladder, the iteration and the check are the same, with the right side the gas provides. The
 liquid reads the pressure of gas at an air end from the gas's last committed step, one step late, because the gas solve
 runs after the liquid's; where the liquid dominates this is harmless, and sealed gas blobs, which are solved with the
 liquid, are the exception.
@@ -5542,7 +5542,7 @@ of @sec-viscosity-solids, at their solid flow. In a stretch point a face piece w
 A viscous liquid sticks to a solid: the liquid touching the solid moves with it, and the drag between that liquid and
 the rest is a shear. The solid is therefore a source of known velocities for the rate points beside it. A solid may
 instead let the liquid slip along its surface by a *slip length*, a length in m beyond the surface at which the
-velocity of the liquid would match the solid's (the Navier condition, a stress of $mu \/ lambda$ times the slip
+velocity of the liquid would match the solid's (the Navier condition [45], a stress of $mu \/ lambda$ times the slip
 speed). A slip length of 0 is sticking, and $+infinity$ is a free slip, with no shear force at all.
 Each solid has one slip length, `solid_slip_length` in m; the domain box is one solid with one value for all its closed
 sides, and a side that needs another value is its own fixed solid with its own entry. Free solids and blocking
@@ -5662,9 +5662,9 @@ the velocities of its faces, in face order. The *face pass* gives each face its 
 over the rate points of its list in rate point order, the stored coefficient times the rate of the point. No thread adds
 into the output of another, so no floating-point atomic is used. Every dot product is one partial sum for each cell
 block and then `math::TreeSum` over the blocks in block order (@sec-fixed-order-sums). The inner loop stops when the
-largest error is at most `velocity_tolerance` times the largest entry of the momentum; it then recomputes the true error
-from the operator and accepts only if that also passes, else it goes on with a fresh direction. It fails with
-`kVelocitySolveDidNotConverge` when its iterations are used up (256 by default).
+largest error is at most `velocity_solve.tolerance` (1e-10) times the largest entry of the momentum; it then recomputes
+the true error from the operator and accepts only if that also passes, else it goes on with a fresh direction. It fails
+with `kVelocitySolveDidNotConverge` when its iterations are used up (256 by default).
 
 The *outer loop* finds the pressure. The velocity is a function of the pressure through the inner loop,
 $bold(u) = K^(-1) (bold(f)_0 - Delta t thin D^T p)$, where $bold(f)_0$ is the part of the momentum that the pressure
@@ -5682,12 +5682,13 @@ prints its outer and inner counts, so that a better direction can be chosen on t
 
 *The response is measured.* The correction does not assume how the velocity answers a change of pressure. It solves
 the velocity for the direction itself, with no base momentum, and takes the `flow_imbalance` of that velocity, with
-the given terms left out, as the response of the direction. The response is made orthogonal to the responses kept
-before it, in the order they were kept, with the direction taking the same combination so that the pair stays one
-pair; it is then normalised, and the pressure goes down by the dot product of the volume error with the response,
-times the direction. The pair is kept. When `kept_response_count` pairs are held (32 by default), all are dropped. A
-response of norm 0 or not finite, or `max_pressure_iterations` (256) outer iterations without acceptance, fails with
-`kPressureSolveDidNotConverge`. The measurement is needed because the inner loop is only as exact as its tolerance.
+the given terms left out, as the response of the direction. The response is made orthogonal to the responses kept before
+it, in the order they were kept, with the direction taking the same combination so that the pair stays one pair; both
+are then divided by the norm of the response, and the pressure goes down by the dot product of the volume error with the
+response, times the direction. The pair is kept. When `kept_response_count` pairs are held (32 by default), all are
+dropped. A response of norm 0 or not finite, or `max_pressure_iterations` (256) outer iterations without acceptance,
+fails with `kPressureSolveDidNotConverge`. The measurement is needed because the inner loop is only as exact as its
+tolerance.
 
 *One limit for both loops.* The pressure that comes out is judged by the check of @sec-pressure-solve: in every cell
 $|"volume_error"| <= "max_volume_error_rate" dot "filled_volume"$ (@eq:volume-error-limit), and where a jump is present
@@ -5697,12 +5698,13 @@ made to measure the start.
 
 *Writing the outputs, and the cancel.* The outputs are written once, at the end: the offset of each sealed blob, the
 accepted velocity (a given face keeps its `velocity_before_pressure`), the pressure and the values of the coupled
-terms of @sec-viscosity-coupled go into `pressure::SolvedArrays` and the arrays beside it, and `step_try` of the
-solved arrays is set to the try of the equations. The power lost to viscosity, $sum_s W_s r_s^2$ at the accepted
-velocity, is one partial for each cell block and then `math::TreeSum` in block order. A failure of any kind leaves every
-output as it was, and the mark of the solved arrays stays 0. The flag `cancel_requested` is read before each inner
-solve; when it is set the solve stops with `kCancelled`. The step duration has no limit from viscosity, because the
-velocity equation is implicit for any $Delta t$.
+terms of @sec-viscosity-coupled go into `pressure::SolvedArrays` and the arrays beside it, and `step_try` of the solved
+arrays is set to the try of the equations. The power lost to viscosity, $sum_s W_s r_s^2$ at the accepted velocity, is
+one partial for each cell block and then `math::TreeSum` in block order. Every failure on the CPU leaves every output as
+it was, and the mark of the solved arrays stays 0; after `kRunOnCallFailed` from a failed GPU call the arrays are
+unspecified. The flag `cancel_requested` is read before each inner solve; when it is set the solve stops with
+`kCancelled`. The step duration has no limit from viscosity, because the velocity equation is implicit for any
+$Delta t$.
 
 #procedure(
   [`SolveViscosityAndPressure`, the joint solve of one try],
@@ -5713,11 +5715,13 @@ velocity equation is implicit for any $Delta t$.
     flag `cancel_requested`.],
   outputs: [the pressure and the velocity of every face in `pressure::SolvedArrays`, the values of the coupled terms,
     the power lost to viscosity, and `step_try` set to the try of the equations.],
-  fails: [an input of another try, grid or stage (`kWrongStageOrder`, `kWrongGridVersion`), a value that is not finite
-    (`kNotFinite`), the inner loop out of iterations (`kVelocitySolveDidNotConverge`, step 9), the outer loop out of
-    iterations or without a usable direction (`kPressureSolveDidNotConverge`, step 11), a cancel (`kCancelled`), and
-    the failures of the pressure pieces it calls, mapped one to one. On failure no output is written and the mark stays
-    0.],
+  fails: [a bad input (`kBadInput`); an input of another try, grid or stage (`kWrongStageOrder`, `kWrongGridVersion`); a
+    value that is not finite or a curvature that is not positive (`kNotFinite`); the errors of the build of the rate
+    points (`kTooFewNearbyFaces` and the others of @proc-build-rate-points); the inner loop out of iterations
+    (`kVelocitySolveDidNotConverge`, step 9), the outer loop out of iterations or without a usable direction
+    (`kPressureSolveDidNotConverge`, step 11); a cancel (`kCancelled`); a failed GPU call, an internal fault or no
+    memory (`kRunOnCallFailed`, `kInternalFault`, `kOutOfMemory`); and the failures of the pressure pieces it calls,
+    mapped one to one. On failure no output is written and the mark stays 0.],
   ("6", [Diagonals], [Set the `velocity_diagonal` of each face to its `face_inertia` plus the sum of the squares of its
     stored coefficients. Set the pressure diagonal of each cell by `pressure::ComputeOwnWeight` with
     $"connection_scale" = "face_inertia" \/ "velocity_diagonal"$. No ladder is built.]),
@@ -5729,18 +5733,19 @@ velocity equation is implicit for any $Delta t$.
   ("9", [Inner loop], [For a trial pressure, take the momentum as the base (left out for a search direction) plus the
     push of the trial pressure with the given terms left out. Solve the velocity by conjugate gradients with the
     diagonal, one use of the operator being the point pass and the face pass. Stop when the largest error is at most
-    `velocity_tolerance` times the largest momentum entry, recompute the true error and accept only if it passes too.
-    Fail with `kVelocitySolveDidNotConverge` when the iterations are used up.]),
+    `velocity_solve.tolerance` (1e-10) times the largest momentum entry, recompute the true error and accept only if it
+    passes too. Fail with `kNotFinite` when a curvature is not positive, and with `kVelocitySolveDidNotConverge` when
+    the iterations are used up.]),
   ("10", [Check], [Form the `volume_error` of the candidate with the given terms included and accept by the rule of
     @eq:volume-error-limit with `max_volume_error_rate` and `jump_error_fraction`, the one limit of
     `pressure::CheckFlowImbalance` that the solve of pressure also uses. When accepted, go to step 12.]),
   ("11", [Outer loop], [Take the direction as the volume error over the pressure diagonal, remove the mean of each
     sealed blob (`pressure::ApplyZeroMeanToSealedBlobs`; no cell is pinned), and solve the velocity of the direction
     with no base momentum. Take the response as its `flow_imbalance` with the given terms left out, make it orthogonal
-    to the kept responses in the order they were kept (the direction takes the same combination), normalise it, and
-    lower the pressure by the dot product of the volume error with the response, times the direction. Keep the pair, and
-    drop all pairs when `kept_response_count` are held. A response of norm 0 or not finite, or
-    `max_pressure_iterations` iterations, fail with `kPressureSolveDidNotConverge`. Go back to step 9.]),
+    to the kept responses in the order they were kept (the direction takes the same combination), divide both by the
+    norm of the response, and lower the pressure by the dot product of the volume error with the response, times the
+    direction. Keep the pair, and drop all pairs when `kept_response_count` are held. A response of norm 0 or not
+    finite, or `max_pressure_iterations` iterations, fail with `kPressureSolveDidNotConverge`. Go back to step 9.]),
   ("12", [Write], [Apply `pressure::ApplyPressureOffset`. Copy the accepted velocity and the pressure into
     `pressure::SolvedArrays`, the values of the coupled terms into their spans, and the push of the viscous drag on
     every solid (@sec-viscosity-coupled). Set the power lost to viscosity from one partial for each cell block, then
@@ -5785,13 +5790,15 @@ them too, $D = [D_u thin D_w thin D_xi]$: the open areas on the liquid faces, th
 faces and the pushes of the cells on the solids. The velocity $w_"before"$ of a material face already holds its
 internal force, since `ApplyForces` ran first, so nothing is counted twice, and a material has no rate point weight of
 its own. Nothing is eliminated and the cost is one unknown for each near material face and six for each free solid.
+The push $D^T bold(z)$ of the pressures includes the given pressures: the `reference_pressure` of air ends, surface
+tension and jumps.
 
 *A material face.* For a face $k$ with ends $a$ and $b$, the blocked area $A_k$ and the `face_mass` $m_k$, the
 equation of the face is $m_k w_k = m_k w_(k,"before") + Delta t thin A_k (p_a - p_b)$ plus the viscous terms of the
-rate points that read it. The liquid slides along the face of a blocking material in the direction of the face, as it
-does at a free surface (rule (b)), and sticks across it through the missing-face rule (m2) of @sec-viscosity-solids.
-The stretch points read the blocked part of the face at its velocity before pressure through `solid_volume_rate`, as for
-a driven solid. The viscous normal stress of the material's own change of velocity in the step is left out and not
+rate points that read it. A near material face that a rate point misses takes the stick of the missing-face rule (m2)
+of @sec-viscosity-solids at $d = h \/ 2$, with $minus.plus 1 \/ h$ on the point and $plus.minus 1 \/ h$ on $w_k$. The
+stretch points read the blocked part of the face at $w_(k,"before")$ through `solid_volume_rate`, as for a driven
+solid. The viscous normal stress of the material's own change of velocity in the step is left out and not
 given to the material; it is 0 at rest and as the viscosity goes to 0.
 
 *Sticking to a free solid or a material.* A free solid and a blocking material always stick, with the surface on the
@@ -5905,8 +5912,8 @@ is the same Laplacian, so $r$ does not depend on the scale of a feature that the
 *What it assumes.* Particles of equal mass, uniform within a cell: true for about eight particles of a cell's own
 size in each cell (the rest volume of a particle is $(w \/ 2)^3$), so $h$ is the smallest cell width, where the surface
 and the smallest features are; and quadratic weights. The largest step gives the smallest $nu_"num"$ of the run, so the
-ratio taken at the largest step is the largest that the run reaches, and the advice, which is given only when even that
-ratio is small, errs on the side of keeping the viscosity.
+ratio taken at the largest step is an upper bound over the run, since no step of the run gives a larger ratio, so the
+ratio test, which advises 0 only when even that ratio is below 0.1, errs on the side of keeping the viscosity.
 
 *The smallest feature, and the Reynolds number.* The second number is the decay of the smallest feature that the grid
 keeps faithfully, a sine wave $4$ cells long, which has $kappa = pi \/ (2 h)$, over the duration $T$ of the run. With
