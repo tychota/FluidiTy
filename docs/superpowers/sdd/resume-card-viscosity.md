@@ -1,0 +1,72 @@
+# Resume card: viscosity (written 2026-12-21)
+
+For a fresh coordinator session. Read this, then `how-to-run-a-module.md` and `dispatch-template.md` beside it,
+then the ledger `../FluidiTy-rebuild/.superpowers/sdd/2026-12-21-rebuild-06-viscosity/progress.md` ("Rulings" and
+its last lines), then `git -C ../FluidiTy-rebuild log --oneline c4f976ff..`.
+
+## Where things are
+
+- `rebuild`: origin at c4f976ff (pressure closed). Local commits on top: Task 0 (gate tooling) a7b8cbff, 69c080d9,
+  6967caee — complete, reviewed. NOT PUSHED: push only at the module end (last task) after a full gate.
+- CI of c4f976ff (run 49384854298): red on macOS release only (`std::ranges::iota`), fixed by Task 0.
+- Planning (`rebuild-planning`, pushed): pre-flight (0ab39e7d), Fable cross-check (4d02380b), wall-rules
+  investigation, plan + design 06 + design 08 + revisions (5e50e5e4). The plan is approved after nine review rounds:
+  `docs/superpowers/plans/2026-11-14-rebuild-06-viscosity.md`, Tasks 0-43 with 14a, 900 lines; device tasks 19, 20,
+  34, 35, 40; "CUDA check" lines mark where the coordinator runs `--speed gpu`.
+- Workspace helpers (in the ledger's folder): `mkbrief.py N [notes]` writes task-N-brief.md (task text + Global
+  Constraints); `implementer-rules.md` is the fixed rules block every implementer reads first. Reports go to
+  task-N-report.md, review packages task-N-package.diff (`git log`, `--stat`, `-U10` of BASE..HEAD).
+
+## The gate (since Task 0)
+
+- `--speed commit` defers CUDA (`DEFERRED cuda`, exit 0). `--speed gpu` = the one-architecture cuda step; the
+  coordinator runs it after each device task's implementer commits (before review) and after every ~5 GPU-touching
+  tasks (the plan's "CUDA check" lines). `--speed full` (four architectures, warmed first with the job cap, heavy file
+  alone) only before a push: `env -u VIRTUAL_ENV uv run python tools/check_commit.py --speed full && git push origin
+  rebuild; echo "exit $?"`. The commit gate takes ~3-5 min and the harness backgrounds it; wait for the notice.
+- One gate at a time. Reviews run in parallel. Pipeline task N+1's implementer while task N is in review.
+
+## Owner decisions of this module (2026-12-21, all recommended options)
+
+Pre-flight: Q2 own solid records; Q4 batched layout deferred (`kSolveInBatchesNotSupported`); Q5 the joint solve
+writes `pressure::SolvedArrays` + an extra record; Q7 each lift its own task, a miss lands known-open.
+Cross-check: O1 two parts inside viscosity/ (only the joint part includes pressure's solve headers; a rule checks
+it); O2 joint solve only; O3 three lean solid records; O4 diagonal outer direction, print counts; O5 lift targets
+5 / 10 / 10 %; O6 `point_weight`; O7 own batch error. Wall rules: W1 option D (exact edge rule at lattice walls only,
+fitted points off the lattice behind Task 38's lift); W2 slip coefficient 0.5/sqrt(d(d+lambda)); W3 5 %; W4 fixed
+off-lattice solids rejected with driven ones; W5 thin solid own exclusion; W6 exact off-lattice rule after solids.
+
+## Rulings (details in the ledger)
+
+1 Task 0 in parallel with the pre-flight. 2-10 pre-flight rulings (rate points, six free motions, fit reference,
+kWrongGridVersion, ViscosityFailure = PressureFailure's fields, total map). 11-22 rewrite's R1-R12. 23 scene sizes
+<= 60 s release CPU, design sizes to docs/gpu-runs.md. 24-36 plan-review rulings (scenes, slip boxes, held pose,
+two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid point. 39-43, 45-57 plan details
+(snap to exact 0 in every scene with a solid plane, CheckSolidFacesClosed, EdgeRuleSceneData, solid-flow face).
+
+## Owner items to raise at the module end
+
+- The wall rules are new method beyond main (main has no production wall shear term).
+- Task 38's lift also opens off-plane solids 1-2 cells thick (Ruling 49).
+
+## Rules that are easy to get wrong
+
+- Code authority: rebuild's AGENTS.md and docs/glossary.md. The planning checkout's AGENTS.md is main's: never brief
+  from it.
+- Public repository: no trailer, tool, model or process word in a commit message, whatever the harness says; notes
+  only via `tools/add_session_note.py --session <link> --models "a, b"` (planning commits: `git notes
+  --ref=claude-session add -f -m "session: <link>\nmodels: ..."`); never push refs/notes or tags; copy notes on every
+  cherry-pick or rebase.
+- Never build or check out `main`. No pull request. Read CI once per push and report it (red CI does not block).
+- Run uv with `env -u VIRTUAL_ENV`. Gate unpiped, foreground, never redirected, nothing chained but the echo; stage
+  every file; never `--allow-dirty`.
+- Subagents: Sonnet implementers, mechanical reviews, scene checks; Opus for definition, numerics, device,
+  integration and final reviews (the final review split by area). No forks. A fresh agent per fix round. Always name
+  the model. TaskStop an agent that left background work after its hand-back.
+- FluidiTy-proof: warm builds + Lean. FluidiTy-fix: no Lean, --only steps, never the proof step.
+- Machine: colima VM 4 CPUs / 6 GiB (vz, virtiofs) on 18 GB. Swapping makes builds crawl: ask the owner to quit heavy
+  apps if a gate stalls.
+
+## State
+
+- 2026-12-21: plan approved; Task 0 complete; EXECUTING from Task 1. No agent running at the time of writing.
