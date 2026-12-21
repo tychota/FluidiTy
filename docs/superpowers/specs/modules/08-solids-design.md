@@ -22,7 +22,7 @@ state and the dynamics of free solids under the try-and-commit rule; the per-ste
 per-face and per-corner solid data that transfer and pressure declared (`transfer::SolidsAtFaces`,
 `pressure::SolidCoverage`, `grid_edge_is_open_to_sky`, `pressure::FreeSolidPush`); the motion map and its
 transpose; the blocking-material faces the liquid pressure solve holds (`pressure::BlockingMaterialFace`) and
-the write-back of their solved velocity into each blocking set (A18); in a viscous scene, the material band and
+the write-back of their solved velocity into each blocking set (A18); in a viscous scene, the near material faces and
 the free-solid inputs of the viscous solve and the write-back of its solved velocities and motions (A26, A27);
 the sums of contact reactions per solid;
 the stage `CollideSolids`; plate sides on particles and
@@ -299,7 +299,9 @@ std::expected<Solids, SolidsFailure> BuildSolids(const SolidsSettings& settings)
 
 struct SolidsSummary {                   // For the capability checks of step and viscosity.
   bool has_driven_solid = false, has_free_solid = false, has_plate = false, has_blocking_material = false;
-  bool has_inclined_solid = false;       // Some solid's axes are not the world axes, or it turns.
+  bool has_inclined_solid = false;       // Some solid's axes are not the world axes, or it turns. AMENDED
+                                         //   2026-12-21 (viscosity 5.7, decision 41): every free solid (it may
+                                         //   turn) and every round solid (kSphere, kCylinder) sets it.
   std::uint32_t plate_id = 0;            // The scene's one plate, or 0.
 };
 SolidsSummary ComputeSolidsSummary(const Solids& solids);
@@ -337,7 +339,7 @@ class SolidsTry {                        // One try of one step. Dropping it cha
   // BuildTry. Copies inside the try. The step's StepReport::liquid_force_on_solids is filled from the committed try.
   std::span<const LiquidForceOnSolid> liquid_forces() const;
   // NEW (A53, plan decision). m, one per solid of solids(): SolidSettings::slip_length, 0 for free solids (they always
-  // stick). What viscosity::ViscosityInputs::solid_slip_length takes.
+  // stick). What viscosity::RatePointInputs::solid_slip_length takes.
   std::span<const double> slip_length() const;
 };
 // liquid_force.h (CPU only, the type shared), NEW (A60; plan-decisions "Owner answers A40-A64 applied" item 6).
@@ -500,26 +502,18 @@ std::expected<PressureOnSolids, SolidsFailure> ApplyPressureToSolids(
     const MotionMap& motion_map, const grid::CellValues<double>& pressure, SolidsTry& solids_try,
     SolidsBuffers& buffers);
 
-// NEW (A27; plan-decisions "A viscous liquid sticks, and free solids in the viscous solve"). The free solids'
-// inputs to the viscous solve. Plan decision (solids plan Task 23c): one entry per free solid of the try, in
+// NEW (A27). The free solids' inputs to the viscous solve. TURNED ROUND (2026-12-21, viscosity decision 38): the
+// record is viscosity's, viscosity::FreeSolidForViscousSolve { mass, inertia_at_start, origin_at_start, solid_entry }
+// (viscosity/viscous_solid_types.h, 112 B), which solids includes; solids fills one per free solid of the try, in
 // FreeSolidPush::solid_index order, also one that touches no liquid this step (the solve gives its motion back
-// unchanged). Filled by BuildMotionMap, on the map's processor.
-struct FreeSolidForViscousSolve {
-  std::uint32_t solid_index = 0;          // As FreeSolidPush::solid_index.
-  double mass = 0;                        // kg
-  Mat3 inertia_at_start;                  // kg m2, world axes, about origin_at_start
-  Vec3 origin_at_start{};                 // m
-  Vec3 velocity_before_pressure{};        // m/s
-  Vec3 turn_rate_before_pressure{};       // rad/s
-  // CHANGED (A59; replaces `FreeMotionLimits limits`, "forbidden motions are held at their value before pressure"):
-  // ComputeAllowedMotions(settings.limits, origin_at_start). The solve's unknowns are its q; sizeof 504 B.
-  AllowedMotions allowed_motions{};
-};
-std::span<const FreeSolidForViscousSolve> ToFreeSolidsForViscousSolve(const MotionMap&);
-struct FreeSolidMotion { Vec3 velocity{}; Vec3 turn_rate{}; };   // m/s, rad/s
-// NEW (A60). The viscous push on one solid, as viscosity::ViscosityResult::viscous_push_on_solids gives it (one per
-// SolidsTry::solids() entry): N s, and N m s about the solid's origin at the step start, world axes.
-struct ViscousPushOnSolid { Vec3 push{}; Vec3 turning_push{}; };
+// unchanged), on the map's processor. It holds no motion before pressure (the joint solve reads the equations') and
+// no allowed motions (A59 waits for the solids group, which adds guides to pressure and viscosity together).
+std::span<const viscosity::FreeSolidForViscousSolve> ToFreeSolidsForViscousSolve(const MotionMap&);
+// The free solid motion after the solve is six doubles per free solid, V (m/s) then Omega (rad/s), in
+// viscosity::ViscousCouplingArrays::free_solid_motion (2026-12-21; replaces the record FreeSolidMotion). The viscous
+// push on one solid is viscosity::ViscousPushOnSolid { Vec3 push; Vec3 turning_push; } (N s, and N m s about the
+// solid's origin at the step start, world axes), one per SolidsTry::solids() entry (2026-12-21: declared by
+// viscosity, not here).
 // Stage 11, in place of ApplyPressureToSolids. Like ApplyPressureToSolids, with the motion solved by the viscous
 // solve: (1) the pressure part from the map and `pressure`, computed and kept in the try exactly as
 // ApplyPressureToSolids does (ExchangeTotals and CheckSolidExchange unchanged); (2) each free solid's motion becomes
@@ -527,18 +521,18 @@ struct ViscousPushOnSolid { Vec3 push{}; Vec3 turning_push{}; };
 // replaces "except that a motion its guide forbids keeps its value before pressure"); (3) travel and turn limits
 // checked again (kSolidMovesTooFar, `limit` = allowed step); (4) push report mass * (after - before) and
 // inertia_at_start * (turn rate change) in SolidsTry::solved_motion(), pressure part kept separately; (5) NEW (A60)
-// SolidsTry::liquid_forces(): per solid the pressure part / dt, viscous parts 0 until ApplyViscousImpulses.
-// motion_after_solve has one entry per FreeSolidForViscousSolve (kBadInput otherwise); a map of an earlier build
+// SolidsTry::liquid_forces(): per solid the pressure part / dt, viscous parts 0 until ApplyViscousPushes.
+// motion_after_solve has six values per free solid (kBadInput otherwise); a map of an earlier build
 // kWrongTime; pressure of another grid kWrongGridVersion; kNotFinite. On failure the try is unchanged.
 std::expected<void, SolidsFailure> ApplySolvedMotionToSolids(const MotionMap&,
-    std::span<const FreeSolidMotion> motion_after_solve, const grid::CellValues<double>& pressure,
+    std::span<const double> motion_after_solve, const grid::CellValues<double>& pressure,
     SolidsTry&, SolidsBuffers&);
 // NEW (A60). Stage 11, right after ApplySolvedMotionToSolids: stores viscosity::ViscosityResult::
 // viscous_push_on_solids (one per SolidsTry::solids() entry) in the try, so liquid_forces() holds viscous_force =
 // push / dt and viscous_torque = turning_push / dt. Another size: kBadInput; a value not finite: kNotFinite; on
 // failure the try is unchanged. CPU only; nothing else changes (the motion already includes the viscous terms).
-std::expected<void, SolidsFailure> ApplyViscousImpulses(std::span<const ViscousPushOnSolid> viscous_impulse,
-                                                        SolidsTry& solids_try);
+std::expected<void, SolidsFailure> ApplyViscousPushes(std::span<const viscosity::ViscousPushOnSolid> viscous_push,
+                                                      SolidsTry& solids_try);
 // REMOVED (A18): MaterialPushFields and the particle form of ApplyPressureToMaterials (push returned to
 // blocking-material particles after MoveParticles, one step late). See 3.6a and decision 3.
 class SolidsBuffers;                     // D word. Preallocated: map entries, blocking-material faces, reactions,
@@ -603,23 +597,21 @@ Declarations as `plan-decisions.md` "A viscous liquid sticks, and free solids in
 gives them; rule and failures in 5.5a item 2b and solids plan Tasks 23a, 23b.
 
 ```cpp
-struct ViscousMaterialFace {             // One band face of one blocking set.
-  grid::FacePlaceIndex face_piece_index{grid::kNoIndex};
-  std::uint32_t material_set = 0;        // Index into the step's blocking sets.
-  double face_mass = 0;                  // kg, > 0.
-  double velocity_before_pressure = 0;   // m/s along +axis, after ApplyForces and CollideSolids.
-  std::uint32_t blocking_face_index = 0xFFFFFFFFu;  // Its pressure::BlockingMaterialFace entry, or none.
-};
-class ViscousMaterialFaces;             // Move-only view into SolidsBuffers, sorted by face_piece_index, then set.
+// TURNED ROUND (2026-12-21, viscosity decision 38): the record is viscosity's, viscosity::ViscousMaterialFace
+// { face_piece_index, material_set, face_mass, velocity_before_pressure, blocking_face_index } (32 B,
+// viscosity/viscous_solid_types.h), which solids includes and fills: one per near face of one blocking set. An entry
+// with a blocking_face_index holds that BlockingMaterialFace's face_mass and velocity_before_pressure bit for bit, and
+// every BlockingMaterialFace has exactly one entry pointing at it (viscosity checks both).
+class ViscousMaterialFaces;             // Move-only, over SolidsBuffers, sorted by face_piece_index, then set.
 // Stage 10 of a viscous scene, after BuildBlockingMaterialFaces. `geometry` is the object inputs.geometry refers
 // to (kBadInput otherwise); pressure_faces of an earlier build: kWrongTime; more than 2 * max_motion_map_entries
-// entries: kBuffersTooSmall; a pressure_faces entry with no band entry: kBadInput.
+// entries: kBuffersTooSmall; a pressure_faces entry with no near face entry: kBadInput.
 std::expected<ViscousMaterialFaces, SolidsFailure> BuildViscousMaterialFaces(const BlockingMaterialFacesInputs&,
     const BlockingMaterialFaces& pressure_faces, const pressure::GeometrySnapshot& geometry, SolidsBuffers&);
-// What viscosity::ViscosityInputs::material_faces takes.
-std::span<const ViscousMaterialFace> ToViscousMaterialFaces(const ViscousMaterialFaces&);
-// Stage 11, in place of ApplyPressureToMaterials. Writes each solved band velocity
-// (viscosity::SolvedCouplingArrays::material_face_velocity_after_solve) into its set's GridFromParticles::velocity;
+// What viscosity::RatePointInputs::material_faces takes.
+std::span<const viscosity::ViscousMaterialFace> ToViscousMaterialFaces(const ViscousMaterialFaces&);
+// Stage 11, in place of ApplyPressureToMaterials. Writes each solved near face velocity
+// (viscosity::ViscousCouplingArrays::material_face_velocity_after_solve) into its set's GridFromParticles::velocity;
 // every other face keeps its bytes. Push report as ApplyPressureToMaterials: per set the sum of
 // face_mass * (after - before) * axis, block partials then math::TreeSum. kBadInput for a span of another size or
 // another set list (nothing written); kWrongTime for faces of an earlier build.
@@ -897,7 +889,7 @@ the cut history survives (5.9).
 exact_velocity_change`; `kMaxSidesAtFace`. Each stage of transfer is called once per set with that set's
 `material_is_counted`; `SaveGridAfterPressure` of a set no solve writes (snow, springy solids) takes the set's
 velocity after `CollideSolids` and, on the pieces the liquid presses, after `ApplyPressureToMaterials` (A18;
-in a viscous scene on the band faces after `ApplyViscousSolveToMaterials`, A26), with `was_solved` null. Builders `BuildSolidsAtFaces`, `BuildGridFromParticles`, `BuildCellsFromParticles` and
+in a viscous scene on the near material faces after `ApplyViscousSolveToMaterials`, A26), with `was_solved` null. Builders `BuildSolidsAtFaces`, `BuildGridFromParticles`, `BuildCellsFromParticles` and
 the stage functions, each taking a `transfer::TransferBuffers` (one form, A31; plan-decisions "Transfer"), are what tests and the liquid loop use.
 
 **Pressure (PROVIDED, pressure 3):** `SolidCoverage` (filled here over every active cell), `FreeSolidPush`,
@@ -924,23 +916,25 @@ solved by `SolvePressure` and, since A24, by viscosity's joint solve (the pressu
 `plan-decisions.md` "A24: pressure pieces"); a non-liquid end of a material face is at pressure 0, so gas and air-pocket
 pressure push no solid and no blocking material.
 
-**Viscosity (PROVIDED, viscosity 3; A26, A27 as `plan-decisions.md` "A viscous liquid sticks, and free solids
-in the viscous solve" declares it):** `SolveViscosityAndPressure` (owner A5, A6) takes
-`ViscosityInputs::material_faces` (`std::span<const solids::ViscousMaterialFace>`, from `ToViscousMaterialFaces`)
-and `ViscosityInputs::free_solids` (`std::span<const solids::FreeSolidForViscousSolve>`, from
-`ToFreeSolidsForViscousSolve`), and writes the cell pressure, `SolvedCouplingArrays::
-material_face_velocity_after_solve` (one per `ViscousMaterialFace`) and `SolvedCouplingArrays::free_solid_motion`
-(`std::span<solids::FreeSolidMotion>`, one per free solid); `blocking_material_velocity_after_pressure` stays filled
-for the `BlockingMaterialFace` subset. The viscosity design uses the solids types; solids does not include
-viscosity. Band faces and free-solid motions are velocity unknowns of the joint solve: the liquid sticks to them
-(A26), and free solids beside a viscous liquid run (A27: `kFreeSolidNotSupported`, `kViscousLiquidWithFreeSolid`
-and `has_free_solid_touching_liquid` removed; no combination of materials is refused because of viscosity). The
-A24 elimination of material faces (and the slide) holds only in `SolvePressure` (decisions 14, 15). `SolidsSummary`
-gives the step what `ViscositySceneSummary` needs (`has_driven_solid`, `has_free_solid`, `has_inclined_solid`,
-`has_blocking_material`). NEW (A59, A60, A53): `FreeSolidForViscousSolve::allowed_motions` (the solve's
-unknowns are the m generalized velocities, block `J^T (M + dt R^T E_s^T W E_s R) J`); `ViscosityResult::
-viscous_push_on_solids` (`std::span<const solids::ViscousPushOnSolid>`, one per `SolidsTry::solids()` entry, every
-motion kind), which `ApplyViscousImpulses` takes; `ViscosityInputs::solid_slip_length` (`SolidsTry::slip_length()`).
+**Viscosity (EXISTS once viscosity is built, viscosity 3; turned round on 2026-12-21, viscosity decision 38):**
+solids includes `viscosity/viscous_solid_types.h`, the one record header of viscosity's operator part, and converts
+into its records: `ToViscousMaterialFaces` gives `RatePointInputs::material_faces`
+(`std::span<const viscosity::ViscousMaterialFace>`), `ToFreeSolidsForViscousSolve` gives `RatePointInputs::
+free_solids` (`std::span<const viscosity::FreeSolidForViscousSolve>`), and `SolidsTry::slip_length()` gives
+`RatePointInputs::solid_slip_length`. `SolveViscosityAndPressure` (owner A5, A6) writes `pressure::SolvedArrays` (the
+cell pressure, and `blocking_material_velocity_after_pressure` for the `BlockingMaterialFace` subset: the solved
+velocity of the material face pointing at each) and `viscosity::ViscousCouplingArrays` (`material_face_velocity_after_
+solve`, one per material face; `free_solid_motion`, six doubles per free solid), and returns `ViscosityResult::
+viscous_push_on_solids` (`std::span<const viscosity::ViscousPushOnSolid>`, one per `SolidsTry::solids()` entry, every
+motion kind), which `ApplyViscousPushes` takes. Viscosity includes nothing of solids. Near faces and free-solid
+motions are velocity unknowns of the joint solve: the liquid sticks to them (A26), and free solids beside a viscous
+liquid are solved (A27: `kFreeSolidNotSupported`, `kViscousLiquidWithFreeSolid` and `has_free_solid_touching_liquid`
+removed). The A24 elimination of material faces (and the slide) holds only in `SolvePressure` (decisions 14, 15).
+`SolidsSummary` gives the step what `ViscositySceneSummary` needs (`has_driven_solid`, `has_free_solid`,
+`has_inclined_solid`, `has_blocking_material`); until viscosity's inclined lift passes, a free or round solid in a
+viscous liquid is rejected by the step (viscosity 5.7). Guided free solids (A59) are not in viscosity's records:
+the solids group adds `allowed_motions` to pressure and viscosity together; until then the step rejects a guided free
+solid in a viscous scene.
 
 **Materials (PROVIDED, materials 3):** `MaterialKind` (`kSnow`, `kSpringySolid`), `HasInternalForce`,
 `AtSolidFaces { kParticlesOnly, kNoMotionIntoSolid }` and `Material::at_solid_faces`, `Ingredient::friction`
@@ -982,14 +976,15 @@ set; stage 10 `BuildPressureEquations`: `BuildMotionMap`, then (scene with liqui
 `BuildBlockingMaterialFaces` with the whole grid and every blocking set, then `ToFreeSolidPushes`,
 `ToFreeSolidInertia` (A59; was `ToFreeSolidInverseInertia`) and `ToBlockingMaterialFaces` into `EquationInputs` (whatever stage follows, 11 or 12; A24),
 and in a viscous scene (A26, A27) `BuildViscousMaterialFaces` after `BuildBlockingMaterialFaces` (scene with a
-blocking set) and `ToFreeSolidsForViscousSolve(motion_map)` into `ViscosityInputs`; stage 12 `SolvePressure`:
+blocking set) and `ToFreeSolidsForViscousSolve(motion_map)` into `viscosity::RatePointInputs`; stage 12 `SolvePressure`:
 `SolvedArrays::blocking_material_velocity_after_pressure` is the step-owned span; after the solve
 `ApplyPressureToSolids`, then `ApplyPressureToMaterials(faces, that span, blocking sets, buffers)` (its
 `PressureOnMaterials::push` per set goes into the report), then `ComputeSolidsAtFaces` at elapsed
 `step_duration`, all before `SaveGridAfterPressure`; stage 11 `SolveViscosityAndPressure` (A26, A27; replaces
 A24's mirror of stage 12): the step-owned spans `"step: material face velocity after solve"` (given
 `max_motion_map_entries` x 2, 8 B) and `"step: free solid motion"` (given the free solid count, 48 B) are
-`SolvedCouplingArrays::material_face_velocity_after_solve` and `free_solid_motion`; after the solve
+`viscosity::ViscousCouplingArrays::material_face_velocity_after_solve` and `free_solid_motion` (with the same
+`pressure::SolvedArrays` as stage 12, viscosity decision 39); after the solve
 `ApplySolvedMotionToSolids(motion_map, free_solid_motion, pressure, solids_try, buffers)` in place of
 `ApplyPressureToSolids`, then (scene with a blocking set) `ApplyViscousSolveToMaterials(viscous_faces, that span,
 blocking sets, buffers)` in place of `ApplyPressureToMaterials`, then `ComputeSolidsAtFaces`; viscosity buffers
@@ -1006,7 +1001,7 @@ inputs are in CPU memory); stage `CheckStep`: `CheckSolidExchange` (after stage 
 but the domain box, stage 2 fills both `SolidsAtFaces` with `ComputeSolidsAtFaces` once per new grid version
 (plan-decisions "Step"). NEW (A58, A60, A53): it builds the `SolidsBuffers` and the coverage arrays with the
 `RunMemory` of their processor (the stage-17 instance with `cpu_run_memory`), passes `SolidsTry::slip_length()` and
-`ViscosityResult::viscous_push_on_solids` to `ApplyViscousImpulses` (stage 11, after `ApplySolvedMotionToSolids`), and copies
+`ViscosityResult::viscous_push_on_solids` to `ApplyViscousPushes` (stage 11, after `ApplySolvedMotionToSolids`), and copies
 `SolidsTry::liquid_forces()` of the committed try into `StepReport::liquid_force_on_solids`.
 
 **Cell resize and batches (PROVIDED, cell resize and batches 3, 5):** remaps nothing of this module (every
@@ -1165,8 +1160,9 @@ with an owner), with `signed_corner_area = s * corner_area[c]`, `s = +1` when `i
    about its origin at the step start) are unknowns of viscosity's joint solve, not eliminated: its row is
    `[m I3, 0; 0, I_start] xi_after = [m I3, 0; 0, I_start] xi_before + dt sum_e (force_per_pressure,
    torque_per_pressure)_e p_e - (viscous traction)`, the pressure part from the same `FreeSolidPush` entries as
-   here, `xi_before` the motion before pressure (`FreeSolidForViscousSolve`), and the liquid sticks at its surface
-   (a sample beside it reads `e_a . V + ((y - origin) x e_a) . Omega` instead of a known solid rate). Faces covered
+   here, `xi_before` the motion before pressure (`pressure::PressureEquations::free_solid_motion_before_pressure`; since
+   viscosity decision 38 `FreeSolidForViscousSolve` holds none), and the liquid sticks at its surface (a rate point
+   beside it reads `e_a . V + ((y - origin) x e_a) . Omega` instead of a known solid rate). Faces covered
    by the solid are not unknowns of their own. Driven and fixed solids enter through `solid_volume_rate` only;
    blocking materials enter as material faces where their set has face mass (5.5a), and through
    `solid_volume_rate` only elsewhere. The map is built from `kLiquid` cells only. Gas builds its own equations from the
@@ -1194,7 +1190,7 @@ with an owner), with `signed_corner_area = s * corner_area[c]`, `s = +1` when `i
 Per solid of the try (fixed, driven, free, the domain box), from the solve's own terms, so the sum is exactly the
 momentum exchanged: the pressure part is 5.5 step 5's push and turning push (the motion map entries of every solid,
 already summed for driven and fixed solids); the viscous part is viscosity's `-dt R^T E_s^T W (E x + g)` over the
-samples that read the solid (`viscous_push_on_solids`), 0 in an inviscid scene. `LiquidForceOnSolid` divides both by
+rate points that read the solid (`viscous_push_on_solids`), 0 in an inviscid scene. `LiquidForceOnSolid` divides both by
 `dt` (mean force and torque over the step), world axes, torque about the origin at the step start. A guided solid
 reports all six numbers, the guide's reaction included. For a free unguided solid pressure plus viscous push equals
 `M (xi_after - xi_before_pressure)` to the solve's tolerance (viscosity's invariant test).
@@ -1208,7 +1204,7 @@ every blocking set its own face mass and velocity): the papers' implicit form (`
 2007, IQ-MPM's coupled projection) lumped to one number per face, which is option c of decision 3.
 
 1. *Entries* (`BuildBlockingMaterialFaces`, stage `BuildPressureEquations` after `BuildMotionMap`, whole grid;
-   for stage 11 and stage 12 alike, A24; in stage 11 they mark which band faces carry a pressure term, item 2b).
+   for stage 11 and stage 12 alike, A24; in stage 11 they mark which near material faces carry a pressure term, item 2b).
    One entry per (face piece, blocking set) where the piece touches at least one `kLiquid` cell and some of its
    corners are owned (`corner_owner.material_index`) by a material of that set: `blocked_area` = sum of those
    corners' `ComputeBlockedCornerAreas`; `face_mass` = the set's `GridFromParticles::mass` at the piece;
@@ -1228,20 +1224,20 @@ every blocking set its own face mass and velocity): the papers' implicit form (`
    loop's diagonal unscaled, and at a liquid-material face the viscous solve slides (no tangential stick)"; see
    item 2b.
 2b. *In a viscous scene* (A26; `plan-decisions.md` "A viscous liquid sticks, and free solids in the viscous
-   solve"; plan Tasks 23a, 23b). The band faces become velocity unknowns `w` of viscosity's joint solve, and the
-   liquid sticks to them. *Band* (`BuildViscousMaterialFaces`, stage 10 after `BuildBlockingMaterialFaces`): per
+   solve"; plan Tasks 23a, 23b). The near material faces become velocity unknowns `w` of viscosity's joint solve, and the
+   liquid sticks to them. *Near faces* (`BuildViscousMaterialFaces`, stage 10 after `BuildBlockingMaterialFaces`): per
    blocking set, every face piece where the set's `value_kind` is `kFromParticles` whose centre lies within
    `grid::kWeightCurveReach` (1.5, equal to viscosity's `kFitReach`) widths of the centre of a cell with
-   `filled_volume > 0` (`<=`; the width of the piece's smaller cell): the faces every deformation-rate sample of
-   the liquid can read. Every `BlockingMaterialFace` entry is in the band (`blocking_face_index` points to it);
+   `filled_volume > 0` (`<=`; the width of the piece's smaller cell): the faces every deformation-rate point of
+   the liquid can read. Every `BlockingMaterialFace` entry is a near face (`blocking_face_index` points to it);
    two sets on one piece are both listed and viscosity uses the one with the larger face mass (ties: lower set).
-   *Row:* `face_mass w_after = face_mass w_before + dt A_k (p_low - p_high)` (the pressure part only for band
+   *Equation:* `face_mass w_after = face_mass w_before + dt A_k (p_low - p_high)` (the pressure part only for near
    faces with a `BlockingMaterialFace` entry, `A_k` its blocked area) minus the viscous traction from the liquid;
    `w_before` is the set's velocity after `ApplyForces` (which applied `materials::ApplyInternalForce`) and
-   `CollideSolids`, so the internal force is counted once. The material carries no sample weight of its own.
+   `CollideSolids`, so the internal force is counted once. The material carries no point weight of its own.
    Nothing is eliminated (`g_k = dt A^2 / m` does not apply). The rest of the material keeps its velocity after
    `CollideSolids` this step; the drag reaches it next step through `ApplyInternalForce`. *After the solve*
-   (`ApplyViscousSolveToMaterials`, stage 11 in place of `ApplyPressureToMaterials`): each band face's solved
+   (`ApplyViscousSolveToMaterials`, stage 11 in place of `ApplyPressureToMaterials`): each near face's solved
    velocity is written into its set's `GridFromParticles::velocity`; push per set `face_mass * (after - before) *
    axis` as item 3. An inviscid liquid (stage 12) keeps items 2 and 3: the slide and the elimination.
 3. *After the solve* (`ApplyPressureToMaterials`, stage `SolvePressure`, right after `ApplyPressureToSolids`,
@@ -1411,9 +1407,9 @@ by one thread. Sums use `math::TreeSum` over the fixed orders of section 5.
 | `FreeSolidPush` list | 56 B | free solid x liquid cell it touches | `SolidsBuffers` |
 | blocking-material faces (A18; replaces the pushes owed to particles) | `sizeof(pressure::BlockingMaterialFace)` + 4 B count per block | entry (`max_motion_map_entries`) | `SolidsBuffers` |
 | material face velocity after pressure (A18) | 8 B | entry (`max_motion_map_entries`) | step |
-| viscous material faces (A26) | `sizeof(ViscousMaterialFace)` (32) + 4 B count per block | entry (`2 x max_motion_map_entries`) | `SolidsBuffers` |
+| viscous material faces (A26) | `sizeof(viscosity::ViscousMaterialFace)` (32) + 4 B count per block | entry (`2 x max_motion_map_entries`) | `SolidsBuffers` |
 | material face velocity after solve (A26) | 8 B | entry (`2 x max_motion_map_entries`) | step |
-| free solids for the viscous solve (A27) | `sizeof(FreeSolidForViscousSolve)` (504 since A59: 160 + `sizeof(AllowedMotions)` 344) | free solid (`kMaxFreeSolidCount`) | `SolidsBuffers` |
+| free solids for the viscous solve (A27) | `sizeof(viscosity::FreeSolidForViscousSolve)` (112 since 2026-12-21; allowed motions come with the guided group) | free solid (`kMaxFreeSolidCount`) | `SolidsBuffers` |
 | free solid motion (A27) | 48 B | free solid | step |
 | per-set pushes on blocking sets | 24 B, `MemoryWhere::kCpu` | blocking material | `SolidsBuffers` |
 | open-to-sky box occupancy and reached boxes (A17) | 1 + 1 B, `kCpu`; the same on `kRunOn` for a GPU grid | box of the domain's lattice | `SolidsBuffers` |
@@ -1504,7 +1500,7 @@ counts and the open-to-sky marks: exact. A floating-point value `a` against `b` 
 | `ApplyPressureToMaterials, MaterialMomentumEqualsPushOnLiquid` (NEW, A18) | same layer, random `p` (seed 19), each entry's velocity after from `pressure::ComputeMaterialVelocityAfterPressure` (non-liquid end 0) | `PressureOnMaterials::push` equals minus the push on the liquid (`sum -dt (p_low - p_high) blocked_area axis`); the set's velocity changed at entry pieces only | `1e-13` relative; other bytes equal |
 | `ApplyPressureToMaterials, SpanOfOtherSize_IsBadInput` (NEW, A18) | velocity span one short | error, nothing written | exact |
 | `BlockingMaterial, LightSnowOnOneCellOfLiquid_OneSolveGivesSharedVelocity` (NEW, A18) | the free-solid lid case with snow as the upper cell: one blocking set, set mass `m` 0.5 kg, `M = 1` kg, `U` 1 m/s | the set's face velocity and the liquid's low face velocity both `M U / (M + m) = 2/3` m/s after one `SolvePressure` | `2e-5 w + 1e-12` |
-| `BuildViscousMaterialFaces, SpringyLayerUnderLiquid_EntriesAreTheBand` (NEW, A26, plan Task 23a) | springy layer (one `kSpringySolid` set, 300 particles, seed 19, z in [0, 0.05] m, w 0.025) under liquid to 0.125 m | entries exactly the pieces with set face mass within 1.5 w of a `filled_volume > 0` cell centre (brute-force scan in the test), sorted; mass and velocity equal the set's; the layer's bottom faces are not entries | exact |
+| `BuildViscousMaterialFaces, SpringyLayerUnderLiquid_EntriesAreTheNearFaces` (NEW, A26, plan Task 23a) | springy layer (one `kSpringySolid` set, 300 particles, seed 19, z in [0, 0.05] m, w 0.025) under liquid to 0.125 m | entries exactly the pieces with set face mass within 1.5 w of a `filled_volume > 0` cell centre (brute-force scan in the test), sorted; mass and velocity equal the set's; the layer's bottom faces are not entries | exact |
 | `BuildViscousMaterialFaces, EveryBlockingFace_IndexPointsBack`, `..., SpringyLid_OneEntry` (one entry, mass 0.5 kg, velocity 0, `blocking_face_index` 0), `..., SetWithoutFaceMass_GivesNone`, `..., TwoSetsOnOnePiece_BothListed` (0.5 and 0.3 kg, set order), `..., MoreEntriesThanBuffers_IsBuffersTooSmall`, `..., OtherGeometry_IsBadInput`, `..., BlockingFacesOfEarlierBuild_IsWrongTime` (NEW, A26) | as named | as named | exact |
 | `ApplyViscousSolveToMaterials, SpringyLid_VelocityAndPush` (NEW, A26, plan Task 23b) | lid, after 2/3 m/s | face velocity 2/3; push `{0, 0, 0.5 * 2/3}` N s | exact |
 | `ApplyViscousSolveToMaterials, SpringyLayer_WrittenAndPushIsMassTimesChange` (NEW, A26) | after = before `+ 0.01 ((k mod 7) - 3)` m/s | each entry written; other bytes unchanged; push = sum `face_mass (after - before) axis` | exact; `1e-13` relative |
@@ -1523,9 +1519,9 @@ counts and the open-to-sky marks: exact. A floating-point value `a` against `b` 
 | `FreeSolid, OffOriginHinge_PendulumPeriod` (NEW, A59) | box 0.1 m, 1 kg, hinge 0.5 m above its centre about y, released at 5 degrees, no liquid, dt 1e-3 s | period `2 pi sqrt((I_cm + m l^2) / (m g l)) = 1.42322 s` (small angle; the 5 degree correction is 0.05 %); pivot distance drift over 10 periods | 0.5 %; below `1e-9` m |
 | `FreeSolid, AxisAlignedGuides_Unchanged` (NEW, A59) | free box guided along z with a sideways steady force (1, 1, 0) N, no liquid, 100 steps | x, y velocity and every turn rate exactly 0; z as `FreeFall_GainsGTimesDt` | bytes; `1e-13` relative |
 | `CheckSolidsCanRun, BadGuideOrSlipLength_IsBadInput` (NEW, A59, A53) | rail direction length 1.1; hinge axis NaN; slip length -1; slip length NaN; slip length +infinity | four `kBadInput` entries; +infinity accepted | exact |
-| `ApplyViscousImpulses, LiquidForces_PartsOverStepDuration` (NEW, A60) | the hydrostatic scene of `PressurePart_EqualsApplyPressureToSolids` through `ApplySolvedMotionToSolids`, then `ApplyViscousImpulses` with hand values (tank `{(1e-3, 0, 0), 0}`, box `{(0, 2e-3, 0), (0, 0, 1e-4)}`) | `liquid_forces()` one per solid, ascending `solid_id`, tank included; pressure parts = pressure push / dt, viscous = hand values / dt | exact (the test's own expressions) |
+| `ApplyViscousPushes, LiquidForces_PartsOverStepDuration` (NEW, A60) | the hydrostatic scene of `PressurePart_EqualsApplyPressureToSolids` through `ApplySolvedMotionToSolids`, then `ApplyViscousPushes` with hand values (domain box `{(1e-3, 0, 0), 0}`, box `{(0, 2e-3, 0), (0, 0, 1e-4)}`) | `liquid_forces()` one per solid, ascending `solid_id`, domain box included; pressure parts = pressure push / dt, viscous = hand values / dt | exact (the test's own expressions) |
 | `ApplyPressureToSolids, LiquidForces_ViscousPartsZero` (NEW, A60) | the same scene through `ApplyPressureToSolids` | every viscous part `0.0`; pressure parts as above | bytes |
-| `ApplyViscousImpulses, OtherSize_IsBadInput` (NEW, A60) | span one short | `kBadInput`, try unchanged | exact |
+| `ApplyViscousPushes, OtherSize_IsBadInput` (NEW, A60) | span one short | `kBadInput`, try unchanged | exact |
 | `LiquidForce, BuoyancyAtRest_IsRhoGV` (NEW, A60; plan Task 36a) | liquid loop: tank 0.2 x 0.2 x 0.25 m, water 0.2 m deep at rest, fixed box 0.1 m cube centred at z 0.1, w 0.00625 (16 cells per side), one step of 0.002 s | pressure force z `rho g V = 9.81 N`; viscous parts exactly 0 (inviscid) | 2 %; exact |
 | `BuildSolidsBuffers, IntoRunMemory_HandsOutExactlyTheEstimate` (NEW, A58) | 10 blocks, 1000 particles, 2 blocking materials, `run_on = kCpu`; `RunMemory` of exactly `ComputeRunMemoryBytes(estimate, counts, kCpu)` (every entry `kCpu` on a CPU instance) | `handed_out_bytes() == reserved_bytes()` | exact |
 | `ApplySolvedMotionToSolids, FastAfterSolve_IsSolidMovesTooFar` (`{0, 0, -7}` m/s: limit `0.0125 / 7` s), `..., MotionOfOtherSize_IsBadInput`, `..., NotFinite_IsNotFinite`, `..., MapOfEarlierBuild_IsWrongTime` (NEW, A27) | as named | as named | exact; `1e-15` relative |
@@ -1642,7 +1638,7 @@ Equations `<eq:driven-motion>`, `<eq:free-solid>`, `<eq:motion-map>`, `<eq:motio
 materials solved with the liquid (A18, plan Task 1): each blocking set's face mass enters the pressure solve on
 the pieces it blocks (`dt A^2 / m`, referring to pressure's `<sec-coupled-solve>`), the solved face velocity is
 written back to the set in the same step, and tangential motion stays the set's own (A8); it states the sign of
-work in one sentence. Amended (A26, A27, plan Task 1): in a viscous scene the material band and the free solids'
+work in one sentence. Amended (A26, A27, plan Task 1): in a viscous scene the near material faces and the free solids'
 six motions are unknowns of the viscous solve and the liquid sticks to them; the A8 sentence holds for an inviscid
 liquid only. NEW (A59, A60, A53): `<sec-free-solids>` gains guides in general form (`xi = J q + xi_0`, rail and hinge
 columns, the projection before pressure, the inverse inertia `J (J^T M J)^-1 J^T`, the hinge's rotation about its
@@ -1682,7 +1678,7 @@ old paper names Nairn without an entry).
 | `AdvanceRigidBody3D`, `RigidBodyStep3D drift` | `ComputeVelocityBeforePressure`, `CommitTry`, `contact::SolidMotion` | NEW |
 | `FloatingBoxMotion::kVerticalGuide` ... | `FreeMotionLimits` | NEW |
 | (none) | `GuideKind` (`kAxisLimits`, `kRail`, `kHinge`), `rail_direction`, `hinge_point`, `hinge_axis`, `AllowedMotions` ("allowed motions"; papers: generalized coordinates, `J`), `ComputeAllowedMotions`, `ComputeAllowedVelocity`, `ComputePoseAfterStep`, `InverseInertia::linear_per_turning_push`, `turning_per_push` | NEW (A59; the last three functions and fields plan decisions) |
-| (none) | `LiquidForceOnSolid` (`pressure_force`, `pressure_torque`, `viscous_force`, `viscous_torque`), `SolidsTry::liquid_forces`, `ApplyViscousImpulses`, `ViscousPushOnSolid` ("viscous push"; never "impulse") | NEW (A60; `ViscousPushOnSolid` plan decision) |
+| (none) | `LiquidForceOnSolid` (`pressure_force`, `pressure_torque`, `viscous_force`, `viscous_torque`), `SolidsTry::liquid_forces`, `ApplyViscousPushes`, `ViscousPushOnSolid` ("viscous push"; never "impulse") | NEW (A60; `ViscousPushOnSolid` plan decision) |
 | (none) | `SolidSettings::slip_length` ("slip length"; papers: Navier slip length), `SolidsTry::slip_length` | NEW (A53; the accessor a plan decision) |
 | `RigidPressurePatch3D`, `wetted_area`, `world_centroid` | `MotionMapEntry`, `signed_corner_area` | NEW ("wetted" is banned) |
 | `ComputeRigidBodyInwardWallFlux3D` | step 1 of 5.5; `pressure::FreeSolidPush` | DECIDED by pressure |
@@ -1695,8 +1691,8 @@ old paper names Nairn without an entry).
 | `StagePlasticSolidPressureLoads3D` | `ApplyPressureToMaterials` (A18: writes solved face velocities into each blocking set; no particle push) | NEW |
 | `PlasticSolidPressureMobility3D` (the give `B M^-1 B^T`) | `BlockingMaterialFaces`, `pressure::BlockingMaterialFace` (lumped `dt A^2 / m`) | NEW (A18) |
 | (none) | `BlockingSet` ("blocking set": one material set of blocking materials; glossary row), `PressureOnMaterials` | NEW (A18) |
-| (none) | `ViscousMaterialFace`, `ViscousMaterialFaces`, `BuildViscousMaterialFaces`, `ToViscousMaterialFaces`, `ApplyViscousSolveToMaterials`; "material band" (the faces of a blocking set the viscous solve moves; glossary row) | NEW (A26) |
-| (none) | `FreeSolidForViscousSolve`, `ToFreeSolidsForViscousSolve`, `FreeSolidMotion` (`velocity`, `turn_rate`), `ApplySolvedMotionToSolids`, `SolvedMotionReport` | NEW (A27; `SolvedMotionReport` plan decision) |
+| (none) | `ViscousMaterialFace`, `ViscousMaterialFaces`, `BuildViscousMaterialFaces`, `ToViscousMaterialFaces`, `ApplyViscousSolveToMaterials`; "near material faces" (the faces of a blocking set the viscous solve moves; glossary entry; this design first wrote another word) | NEW (A26) |
+| (none) | `FreeSolidForViscousSolve` (viscosity's since 2026-12-21), `ToFreeSolidsForViscousSolve`, six doubles per free solid for the solved motion (`ViscousCouplingArrays::free_solid_motion`, 2026-12-21; replaces the record `FreeSolidMotion`), `ApplySolvedMotionToSolids`, `SolvedMotionReport` | NEW (A27; `SolvedMotionReport` plan decision) |
 | `ContactBodySample3D`, `body_id` | a material set at one face; `MaterialSetFaces` | NEW (`body` is banned) |
 | `ResolveDistinctBodyContact3D`, `effective_mass` | `ComputeContactBetweenMaterials`, `shared_mass` | NEW |
 | stage `kBodyContact`, `kWaves` | `CollideSolids`, `DriveWaves` | DECIDED |
@@ -1945,7 +1941,8 @@ returned only by `BuildSolidsBuffers`, replaces "a failed allocation is `kRunOnC
 **14. Blocking materials beside a viscous liquid (A24).** Decision: `viscosity::SolveViscosityAndPressure`
 carries the blocking-material face terms as `SolvePressure` does, so `BuildBlockingMaterialFaces` and
 `ApplyPressureToMaterials` serve stage 11 and stage 12 alike: stage 10 builds the faces whatever stage follows;
-stage 11 writes `viscosity::SolvedCouplingArrays::blocking_material_velocity_after_pressure` (the step-owned span),
+stage 11 writes `pressure::SolvedArrays::blocking_material_velocity_after_pressure` (the step-owned span; 2026-12-21,
+viscosity decision 39),
 then `ApplyPressureToSolids`, then `ApplyPressureToMaterials`. Snow beside a viscous liquid is no longer excluded
 (`kSnowNotSupported`, `has_snow` and `kViscousLiquidWithSnow` removed) and a springy solid beside a viscous liquid
 runs (options A and B of reconcile item 4 withdrawn, nothing added). Free solids beside a viscous liquid stay
@@ -1962,12 +1959,12 @@ viscosity's joint solve and the liquid sticks to them (A26: coupled tangentially
 contact rule after the solve); each free solid's six motions are unknowns too, with the pressure part from the same
 `FreeSolidPush` entries and the liquid sticking at its surface (A27). Solids provides `BuildViscousMaterialFaces`,
 `ToViscousMaterialFaces`, `ApplyViscousSolveToMaterials` (3.6b), `FreeSolidForViscousSolve`,
-`ToFreeSolidsForViscousSolve`, `FreeSolidMotion`, `ApplySolvedMotionToSolids` (3.6); stage 11 calls
+`ToFreeSolidsForViscousSolve` (records turned round, decision 24; the solved motion is six doubles per free solid in `viscosity::ViscousCouplingArrays::free_solid_motion`), `ApplySolvedMotionToSolids` (3.6); stage 11 calls
 `ApplySolvedMotionToSolids` and `ApplyViscousSolveToMaterials` in place of `ApplyPressureToSolids` and
 `ApplyPressureToMaterials`; stage 12 is unchanged (an inviscid liquid slides, material faces are eliminated, free
 solids are the rank-one term). No combination of materials is refused because of viscosity
 (`kFreeSolidNotSupported`, `kViscousLiquidWithFreeSolid` removed). Plan decisions (solids plan Tasks 23a, 23c):
-the band uses `grid::kWeightCurveReach` (solids does not include viscosity) and the width of the piece's smaller
+the near faces use `grid::kWeightCurveReach` (solids includes only viscosity's record header, 2026-12-21) and the width of the piece's smaller
 cell; every free solid of the try is listed, also one away from liquid; `SolvedMotionReport`,
 `SolidsTry::solved_motion()` and `SolidsTry::pressure_on_solids()`; a motion a guide forbids keeps its value before
 pressure after the solve, because `FreeSolidForViscousSolve` carries no `FreeMotionLimits` (listed for the owner:
@@ -1995,10 +1992,11 @@ topic 3.
 
 **18. The force of the liquid on every solid (A60).** Decision: `LiquidForceOnSolid` (header `liquid_force.h`),
 `SolidsTry::liquid_forces()` filled by `ApplyPressureToSolids` (viscous 0) and `ApplySolvedMotionToSolids` (which
-is followed by `ApplyViscousImpulses`, which stores viscosity's `viscous_push_on_solids`); pressure part from the motion map entries of every solid, viscous part
+is followed by `ApplyViscousPushes`, which stores viscosity's `viscous_push_on_solids`); pressure part from the motion map entries of every solid, viscous part
 from viscosity; mean over the step, world axes, torque about the step-start origin; the buoyancy test here (plan Task
 36a), the other three in viscosity. Plan decision: `ViscousPushOnSolid` is declared here (viscosity uses solids types,
-not the reverse). Source: owner answer A60; `plan-decisions.md` "Owner answers A40-A64 applied" item 6.
+not the reverse). **Turned round 2026-12-21 (viscosity decision 38):** it is `viscosity::ViscousPushOnSolid`, declared in
+`viscosity/viscous_solid_types.h` with the material face and free solid records; solids includes that header. Source: owner answer A60; `plan-decisions.md` "Owner answers A40-A64 applied" item 6.
 
 **19. Slip length on fixed and driven solids (A53).** Decision: `SolidSettings::slip_length` (m, 0 default, +infinity
 free slip), checked here (negative or NaN: `kBadInput`), passed to viscosity through `SolidsTry::slip_length()` (0
@@ -2029,6 +2027,14 @@ the cell size rule with the centre distance minus half the diagonal), so solids 
 a later step. A67: a split child inside a solid is contact's `kStartedInsideSolid` at the next `MoveParticles`; no
 solids change. A68: a column cut is later; solids' per-block partials and fixed order are unchanged by it. Source:
 `plan-decisions.md` A66, A67, A68.
+
+**24. The viscous records are viscosity's (2026-12-21).** Viscosity is built before solids, so it cannot read solids'
+types. Decision (owner, viscosity decision 38): `ViscousMaterialFace`, `FreeSolidForViscousSolve` (lean: solid entry,
+mass, inertia, origin; no motion before pressure, no allowed motions) and `ViscousPushOnSolid` are declared in
+`viscosity/viscous_solid_types.h`; `FreeSolidMotion` is replaced by six doubles per free solid; solids includes that
+one header and converts into the records (3.6, 3.6b, section 4 "Viscosity", decisions 14, 15, 18). Guides (A59, decision
+17) come with the solids group for pressure and viscosity together. A free solid, and a round solid, set
+`has_inclined_solid`. Source: owner answers of 2026-12-21; viscosity cross-check of that date.
 
 **Open** (left open by the plans; not decided here):
 
