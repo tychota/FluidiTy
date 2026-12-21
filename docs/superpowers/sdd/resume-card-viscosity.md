@@ -96,3 +96,7 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   round 1 (FIX_BASE ef9e9f99).
 - 2026-12-21 (handover 1f): Task 4 fix round 1 committed 8b638317 (HEAD, local). Scoped Sonnet re-review running ->
   task-4-rereview-1.md. If approved: ledger "Task 4: complete (b588d2c..2b5434f + 8b63831)", then Tasks 5 and 6.
+- 2026-12-21 (handover 2, final of session 1): Tasks 0-4 complete and reviewed; HEAD 8b638317 on rebuild, LOCAL, NOT
+  PUSHED. No agent running. NEXT: Task 5 (figures, mechanical, Sonnet review) and Task 6 (errors + build lines,
+  mechanical): briefs task-5-brief.md and task-6-brief.md exist; set BASE 8b638317. Their Touches are disjoint, but
+  run them one after the other (one gate at a time); pipeline 6's implementer while 5 is in review.
