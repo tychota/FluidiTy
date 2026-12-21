@@ -1,0 +1,19 @@
+src/fluidity/pressure/pressure_solve.h
+  s_3c9d154010e85d::t_9d4280e66894d5 54-55,85-86,100-101,112-113
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "37af813e52f32cd53ceb32f548afd368b674c161",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
