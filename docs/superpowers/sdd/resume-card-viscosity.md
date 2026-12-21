@@ -88,3 +88,7 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   -> scoped Sonnet re-review of Task 3; then Task 4 fix round 1 (fresh Sonnet, all of task-4-review.md's I1-I4 and
   M1-M7, FIX_BASE = Task 3 fix commit) -> scoped re-review; then Tasks 5, 6. Ruling 58 (normalise the outer
   direction as main) goes into Task 23's brief. Design wording changes listed in the ledger for the as-built.
+- 2026-12-21 (handover 1d): Task 3 fix round 1 committed ef9e9f99; scoped Sonnet re-review running ->
+  task-3-rereview-1.md. Task 4 fix round 1 (fresh Sonnet, FIX_BASE ef9e9f99) running -> "Fix round 1" in
+  task-4-report.md; then package FIX_BASE..its commit and a scoped re-review against task-4-review.md (I1-I4,
+  M1-M7). When both are clean: ledger "Task 3/4: complete", then Tasks 5 and 6 (briefs written).
