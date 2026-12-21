@@ -675,9 +675,11 @@ section 9 lists as open for a module, work on that name stops and the owner is a
     one per 1.5 GiB for one, rounded down, at most 2 jobs for four architectures and 3 for one, at least 1 (6 GiB gives
     2 and 3). The files that need the whole machine, listed in `CUDA_HEAVY_OBJECTS` in `tools/check_commit.py` (first:
     `src/fluidity/pressure/distance_to_surface_steps.shared.gpu_compile.test.cu`, which alone fills 6 GiB for four
-    architectures), are built first, one job, and then the rest of the tree with the cap. A build that the kernel
-    kills (exit 137, `Killed` or `signal terminated program`) fails as `FAIL cuda: out-of-memory kill in the CUDA
-    build of <preset> with <n> build jobs (...)`, not as a compile failure; give colima more memory. The step passes when clang-tidy reported
+    architectures), are built first, one job, and then the rest of the tree with the cap. A build stopped for
+    lack of memory (exit 137, or `Killed`, `signal terminated program` or nvcc's `died due to signal 9` before the
+    container's `build finished` line) fails as `FAIL cuda: out-of-memory kill in the CUDA build of <preset> with <n>
+    build jobs (...)`, not as a compile failure; give colima more memory. A failure after that line (tidy, a test) is
+    an ordinary failure. The step passes when clang-tidy reported
     nothing on the `.cc` files that only this build compiles (CMake lists them in `gpu_only_sources.txt`) and nothing
     but the findings of `tools/gpu_tidy_known_findings.txt` on the host `.cc` files that name `FLUIDITY_HAS_GPU`, whose
     GPU branches the debug `tidy` step never reads (`tools/run_tidy.py`, the same cache, kept in the container's volume;
@@ -698,10 +700,11 @@ section 9 lists as open for a module, work on that name stops and the owner is a
     `full` and `--only cuda` always run it.
   - `NOT RUN <check>`: an earlier check failed, so this one did not run.
 
-  Exit codes (`tools/check_commit.py --help` lists them): 0 means that no check failed at `commit` or `full` speed
-  (the message step may still read `NOT RUN message (uncommitted changes)`; the `commit-msg` hook covers it); a commit
-  lands only then. 1 means that a check failed, or that a step named by `--only` could not run. 3 means a `quick` run whose checks all passed; it is
-  not the commit gate and never satisfies the commit rule. `quick` never exits 0.
+  Exit codes (`tools/check_commit.py --help` lists them): 0 means that no check failed at `commit`, `gpu` or `full`
+  speed (the message step may still read `NOT RUN message (uncommitted changes)`; the `commit-msg` hook covers it); a
+  commit lands only after 0 at `commit` or `full` speed, and `gpu` (the CUDA check alone) is not the commit gate.
+  1 means that a check failed, or that a step named by `--only` could not run. 3 means a `quick` run whose checks all
+  passed; it is not the commit gate and never satisfies the commit rule. `quick` never exits 0.
 - CI: `.github/workflows/checks.yml` describes the checks CI will run (format and rules, the CPU build on Linux, macOS
   and Windows, and the CUDA compile). The `debug` jobs of the CPU build run the unit tests only, as the gate does at the
   `commit` speed (functional tests take minutes in debug, and one passed the 1,800 s timeout on a Windows runner); the

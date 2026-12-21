@@ -837,7 +837,7 @@ def test_the_help_text_names_the_exit_codes(capsys):
     with pytest.raises(SystemExit):
         check_commit.main(["--help"])
     help_text = " ".join(capsys.readouterr().out.split())
-    assert "0 = commit or full speed" in help_text
+    assert "0 = commit, gpu or full speed" in help_text
     assert "3 = quick speed" in help_text
     assert "QUICK ONLY: not the commit gate" in help_text
 
@@ -2227,7 +2227,13 @@ def test_no_other_speed_builds_cuda_before_the_tests(monkeypatch, capsys, repo, 
 
 @pytest.mark.parametrize(
     ("exit_code", "text"),
-    [(137, ""), (2, "c++: fatal error: Killed signal terminated program cc1plus"), (2, "bash: line 9: 55 Killed  ninja")],
+    [
+        (137, ""),
+        (2, "c++: fatal error: Killed signal terminated program cc1plus"),
+        (2, "bash: line 9: 55 Killed  ninja"),
+        (1, "nvcc error   : 'cicc' died due to signal 9 (Kill signal)\nninja: build stopped: subcommand failed."),
+        (1, "nvcc error   : 'ptxas' died due to signal 9 (Kill signal)"),
+    ],
 )
 def test_a_build_killed_for_lack_of_memory_fails_naming_the_kill_and_the_job_count(
     monkeypatch, capsys, repo, exit_code, text
@@ -2244,6 +2250,20 @@ def test_a_kill_during_the_heavy_phase_names_one_job(monkeypatch, capsys, repo):
     fake = FakeRun(docker_run_exit_code=137, docker_run_text="build jobs: 1\n")
     _, lines = run_gate(monkeypatch, capsys, repo, fake, "--speed", "gpu")
     assert lines[0].startswith(f"FAIL cuda: out-of-memory kill in the CUDA build of {ONE_ARCH_PRESET} with 1 build jobs")
+
+
+@pytest.mark.parametrize("exit_code", [1, 137])
+def test_a_failure_after_the_build_finished_is_not_reported_as_a_memory_kill(monkeypatch, capsys, repo, exit_code):
+    text = "build jobs: 1\nbuild jobs: 2\nbuild finished\n[ RUN ] RunOnCall.Fails\nout of memory\nKilled\n"
+    fake = FakeRun(docker_run_exit_code=exit_code, docker_run_text=text)
+    _, lines = run_gate(monkeypatch, capsys, repo, fake, "--speed", "gpu")
+    assert lines[0].startswith(f"FAIL cuda: `docker run --rm ...` exited with {exit_code}")
+    assert "out-of-memory" not in lines[0]
+
+
+def test_the_container_script_prints_the_finished_marker_after_the_last_build_phase():
+    script = check_commit.container_script(ONE_ARCH_PRESET, 3)
+    assert script.index("build jobs: 3") < script.index('echo "build finished"') < script.index("ctest")
 
 
 def test_an_ordinary_compile_failure_is_not_reported_as_a_memory_kill(monkeypatch, capsys, repo):

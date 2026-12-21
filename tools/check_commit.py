@@ -138,8 +138,9 @@ The steps, in order:
           distance_to_surface_steps.shared.gpu_compile.test.cu alone fills 6 GiB for four architectures), then the
           rest of the tree with the jobs that the memory of the virtual machine allows (cuda_build_jobs: the memory
           from `docker info`, divided by 2.5 GiB for four architectures or 1.5 GiB for one, rounded down, at most 2
-          jobs for four architectures and 3 for one, at least 1). A build that the kernel kills (exit 137, or
-          `Killed` or `signal terminated program` in the output) fails with
+          jobs for four architectures and 3 for one, at least 1). A build stopped for lack of memory (exit 137,
+          or `Killed`, `signal terminated program` or `died due to signal 9` in the output of the build phase, which ends
+          with the line `build finished`) fails with
           `FAIL cuda: out-of-memory kill in the CUDA build of <preset> with <n> build jobs (...)`, not as a compile
           failure. Then run
           clang-tidy over the .cc files that only the CUDA build compiles (the list CMake writes to
@@ -214,8 +215,13 @@ CUDA_HEAVY_OBJECTS = (
 )
 # The container prints this before each build phase, so that a kill can name the job count of the phase it hit.
 BUILD_JOBS_MARKER = "build jobs: "
-# The words with which a compiler or the container reports a process that the kernel stopped for lack of memory.
-OUT_OF_MEMORY_MARKERS = ("signal terminated program", "cannot allocate memory", "out of memory", "std::bad_alloc")
+# The container prints this line when the build of the tree has finished. A failure of the output before it happened in
+# the build; one after it happened in tidy or a test, whose output may quote any text (a test prints "out of memory").
+BUILD_FINISHED_MARKER = "build finished"
+# The words with which the build reports a process stopped for lack of memory: gcc's `Killed signal terminated program
+# cc1plus`, and nvcc's `nvcc error : 'cicc' died due to signal 9 (Kill signal)` (or 'ptxas') when it loses a device
+# compiler, after which ninja exits 1 and not 137.
+OUT_OF_MEMORY_MARKERS = ("signal terminated program", "died due to signal 9")
 BYTES_PER_GIB = 1024**3
 # The repository as the container sees it.
 CONTAINER_SOURCE_ROOT = "/src"
@@ -229,7 +235,8 @@ EXIT_FAIL = 1
 EXIT_QUICK_ONLY = 3
 QUICK_ONLY_LINE = "QUICK ONLY: not the commit gate"
 EXIT_CODES_HELP = (
-    "exit codes: 0 = commit or full speed and no check failed (the only code that satisfies the commit rule; the "
+    "exit codes: 0 = commit, gpu or full speed and no check failed (at commit or full speed the only code that "
+    "satisfies the commit rule; gpu runs only the CUDA check and is not the commit gate; the "
     "message step may read NOT RUN (uncommitted changes), which the commit-msg hook covers); "
     "1 = a check failed; 3 = quick speed and every check that ran passed, which is not the commit gate "
     f"(the last line printed is '{QUICK_ONLY_LINE}')"
@@ -353,8 +360,12 @@ def cuda_build_jobs(preset: str, vm_memory_bytes: int | None) -> int:
 
 
 def is_out_of_memory_kill(reason: str, output: str) -> bool:
-    """True when a failed container run was stopped for lack of memory: exit code 137 (SIGKILL, which the kernel sends),
-    or a line of the output with a word of OUT_OF_MEMORY_MARKERS, or the `Killed` of the shell."""
+    """True when a failed container run was stopped for lack of memory during the build: exit code 137 (SIGKILL), or a
+    word of OUT_OF_MEMORY_MARKERS, or the `Killed` of the shell, in the output before the BUILD_FINISHED_MARKER line.
+    A failure after that line (tidy, a test) is never a memory kill of the build, whatever text it prints."""
+    lines = output.splitlines()
+    if BUILD_FINISHED_MARKER in lines:
+        return False
     lowered = output.lower()
     return (
         "exited with 137" in reason
@@ -382,6 +393,7 @@ echo "{BUILD_JOBS_MARKER}1"
 cmake --build /out/build/{preset} --parallel 1 --target {heavy_targets}
 echo "{BUILD_JOBS_MARKER}{jobs}"
 cmake --build /out/build/{preset} --parallel {jobs}
+echo "{BUILD_FINISHED_MARKER}"
 """
     checks = "" if build_only else _container_checks(preset)
     return _container_setup(preset) + build + checks
@@ -485,7 +497,11 @@ def block_overflow_findings(compile_output: str) -> list[str]:
 
 def names_missing_from_macos_libcxx(source_text: str) -> list[tuple[int, str]]:
     """The 1-based line numbers and names, in line order, where `source_text` uses a name of
-    NAMES_MISSING_FROM_MACOS_LIBCXX. The text after `//` on a line is a comment and is not read."""
+    NAMES_MISSING_FROM_MACOS_LIBCXX. The text after `//` on a line is a comment and is not read.
+
+    The scan is a line search, not a parse, and has three limits. A `//` inside a string (`"http://"`) cuts the line
+    there, so a name after it on the same line is not seen. A block comment is read as code. A name written
+    `::std::ranges::iota`, or reached through a namespace alias (`namespace r = std::ranges; r::iota`), is not seen."""
     found: list[tuple[int, str]] = []
     for number, line in enumerate(source_text.splitlines(), start=1):
         code = line.split("//", 1)[0]
