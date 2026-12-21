@@ -94,3 +94,5 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   M1-M7). When both are clean: ledger "Task 3/4: complete", then Tasks 5 and 6 (briefs written).
 - 2026-12-21 (handover 1e): Task 3 complete (re-review approved; one minor parked). Waiting only on Task 4 fix
   round 1 (FIX_BASE ef9e9f99).
+- 2026-12-21 (handover 1f): Task 4 fix round 1 committed 8b638317 (HEAD, local). Scoped Sonnet re-review running ->
+  task-4-rereview-1.md. If approved: ledger "Task 4: complete (b588d2c..2b5434f + 8b63831)", then Tasks 5 and 6.
