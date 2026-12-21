@@ -92,3 +92,5 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   task-3-rereview-1.md. Task 4 fix round 1 (fresh Sonnet, FIX_BASE ef9e9f99) running -> "Fix round 1" in
   task-4-report.md; then package FIX_BASE..its commit and a scoped re-review against task-4-review.md (I1-I4,
   M1-M7). When both are clean: ledger "Task 3/4: complete", then Tasks 5 and 6 (briefs written).
+- 2026-12-21 (handover 1e): Task 3 complete (re-review approved; one minor parked). Waiting only on Task 4 fix
+  round 1 (FIX_BASE ef9e9f99).
