@@ -84,3 +84,7 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   three own decisions, incl. the advice "lower bound" wording that may need a design change). Task 3 fix round 1
   (fresh Sonnet, FIX_BASE 2b5434f5) running -> appends "Fix round 1" to task-3-report.md; then a scoped Sonnet
   re-review of FIX_BASE..its commit (task-3-review.md findings I1-I4, M1-M4, M6, M7). Then Tasks 5 and 6.
+- 2026-12-21 (handover 1c): Task 4 review: Needs fixes (4 I, ledger). ORDER: wait for Task 3 fix round 1's commit
+  -> scoped Sonnet re-review of Task 3; then Task 4 fix round 1 (fresh Sonnet, all of task-4-review.md's I1-I4 and
+  M1-M7, FIX_BASE = Task 3 fix commit) -> scoped re-review; then Tasks 5, 6. Ruling 58 (normalise the outer
+  direction as main) goes into Task 23's brief. Design wording changes listed in the ledger for the as-built.
