@@ -574,9 +574,11 @@ section 9 lists as open for a module, work on that name stops and the owner is a
     target, in its own build tree); no other step runs. It is `--only cuda` at `quick` or `commit` speed. Device work
     compiles its GPU code with it: the coordinator runs it after each device task, before the review, and once after
     every group of about five tasks that touched GPU files, not at each commit.
-  - `full`: `commit` with `--no-cache`, so tidy checks every file, and with every test (unit and functional) in
-    both presets, and the cuda step always, on the four-architecture preset `linux-release-cuda`; the two CUDA build
-    trees stay warm side by side in the Docker volume. It is the only speed allowed before a push; CI uses it.
+  - `full`: first `PASS cuda build`, which builds the four-architecture CUDA tree with the job cap of the cuda step
+    (below) before any test runs, so that a memory kill of that build comes first and a push never meets one halfway
+    through the tests; then `commit` with `--no-cache`, so tidy checks every file, and with every test (unit and
+    functional) in both presets, and the cuda step always, on the four-architecture preset `linux-release-cuda`; the
+    two CUDA build trees stay warm side by side in the Docker volume. It is the only speed allowed before a push; CI uses it.
   `--only <step>` works at every speed, and `--only cpu` runs the tests of the speed. At `quick` it runs the named
   step in full (every module's tests, both presets; `--only cuda` builds `linux-release-cuda-one-arch`, as `--speed gpu`
   does), and the exit code is still 3.
@@ -668,8 +670,14 @@ section 9 lists as open for a module, work on that name stops and the owner is a
     does not cover rounding.
   - `PASS cuda`: in the CUDA container (`tools/cuda-container/Dockerfile`), everything of the preset
     `linux-release-cuda-one-arch` (at `gpu` speed, and `--only cuda` at `quick` or `commit` speed; `linux-release-cuda` at
-    `full`) compiled and linked,
-    every `.cu` file and the `gpu` tests included; clang-tidy reported
+    `full`) compiled and linked with a cap on the build jobs, every `.cu` file and the `gpu` tests included. The cap
+    comes from the memory of the Docker virtual machine (`docker info`): one job per 2.5 GiB for four architectures,
+    one per 1.5 GiB for one, rounded down, at most 2 jobs for four architectures and 3 for one, at least 1 (6 GiB gives
+    2 and 3). The files that need the whole machine, listed in `CUDA_HEAVY_OBJECTS` in `tools/check_commit.py` (first:
+    `src/fluidity/pressure/distance_to_surface_steps.shared.gpu_compile.test.cu`, which alone fills 6 GiB for four
+    architectures), are built first, one job, and then the rest of the tree with the cap. A build that the kernel
+    kills (exit 137, `Killed` or `signal terminated program`) fails as `FAIL cuda: out-of-memory kill in the CUDA
+    build of <preset> with <n> build jobs (...)`, not as a compile failure; give colima more memory. The step passes when clang-tidy reported
     nothing on the `.cc` files that only this build compiles (CMake lists them in `gpu_only_sources.txt`) and nothing
     but the findings of `tools/gpu_tidy_known_findings.txt` on the host `.cc` files that name `FLUIDITY_HAS_GPU`, whose
     GPU branches the debug `tidy` step never reads (`tools/run_tidy.py`, the same cache, kept in the container's volume;

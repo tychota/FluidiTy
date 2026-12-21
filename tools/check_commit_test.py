@@ -58,6 +58,9 @@ class FakeRun:
         untracked=(),
         unpushed=(),
         test_times=(("Fast.Unit", "base;cpu;unit", 0.01),),
+        vm_memory_bytes=6 * 1024**3,
+        docker_run_exit_code=0,
+        docker_run_text="",
     ):
         self.commands = []
         self._failing = failing or (lambda command: False)
@@ -84,6 +87,11 @@ class FakeRun:
         self._unpushed = list(unpushed)
         # What ctest writes to the JUnit file: (test name, `;`-joined labels, seconds) for each test it ran.
         self._test_times = list(test_times)
+        # What `docker info --format {{.MemTotal}}` prints, and how the container run of the cuda step ends: its exit
+        # code, and text printed after the `compiled:` lines.
+        self._vm_memory_bytes = vm_memory_bytes
+        self._docker_run_exit_code = docker_run_exit_code
+        self._docker_run_text = docker_run_text
 
     def junit_text(self):
         cases = "".join(
@@ -121,6 +129,8 @@ class FakeRun:
                 f"'Fluidity.{name}' depends on axioms: [propext, Classical.choice, Quot.sound]\n"
                 for name in check_commit.PROOF_THEOREMS
             )
+        if command[:2] == ["docker", "info"]:
+            output = f"{self._vm_memory_bytes}\n"
         if command[:2] == ["docker", "run"]:
             compiled = list(self._compiled)
             if self._compiled_by_default:
@@ -129,12 +139,14 @@ class FakeRun:
                 compiled += [
                     header_check_path(path, preset=preset) for path in self._tracked if path.endswith((".h", ".cuh"))
                 ]
-            output = "".join(f"compiled: {path}\n" for path in compiled)
+            output = "".join(f"compiled: {path}\n" for path in compiled) + self._docker_run_text
         if command[0] == "ctest" and "--output-junit" in command:
             Path(command[command.index("--output-junit") + 1]).write_text(self.junit_text(), encoding="utf-8")
         if any(Path(part).name == "check_rules.py" for part in command):
             output = self._rules_output
         return_code = 1 if self._failing(command) else 0
+        if command[:2] == ["docker", "run"] and self._docker_run_exit_code:
+            return_code = self._docker_run_exit_code
         return subprocess.CompletedProcess(command, return_code, stdout=output, stderr=None)
 
 
@@ -720,7 +732,7 @@ def test_full_speed_runs_every_step_and_ignores_the_tidy_cache(monkeypatch, caps
     fake = FakeRun()
     exit_code, lines = run_gate(monkeypatch, capsys, repo, fake, "--speed", "full")
     assert exit_code == 0
-    assert lines == ALL_STEP_LINES
+    assert lines == ["PASS cuda build", *ALL_STEP_LINES]
     assert "--no-cache" in tidy_commands(fake)[0]
     assert all("-L" not in command for preset in (DEBUG_PRESET, RELEASE_PRESET) for command in ctest_commands(fake, preset))
     assert check_commit.FUNCTIONAL_TESTS_NOT_RUN_IN_DEBUG not in lines
@@ -1965,8 +1977,12 @@ def test_the_one_architecture_preset_has_its_own_tree_and_the_oldest_architectur
 
 
 def container_presets(fake) -> str:
-    script = next(command for command in fake.commands if command[:2] == ["docker", "run"])[-1]
-    return script
+    """The script of the last container run: at full speed the cuda step, after the build-only run that warms the tree."""
+    return docker_run_commands(fake)[-1][-1]
+
+
+def docker_run_commands(fake):
+    return [command for command in fake.commands if command[:2] == ["docker", "run"]]
 
 
 def test_gpu_speed_builds_the_one_architecture_preset(monkeypatch, capsys, repo):
@@ -2108,3 +2124,130 @@ def test_the_macos_libcxx_check_passes_a_clean_tree(monkeypatch, capsys, repo):
 def test_the_macos_libcxx_check_reads_code_and_not_comments():
     text = "// std::ranges::iota\nauto x = 1;  // std::ranges::iota\nstd::ranges::iota(v, 0);\nmy::std::ranges::iota(v);\n"
     assert check_commit.names_missing_from_macos_libcxx(text) == [(3, "std::ranges::iota")]
+
+
+GIB = 1024**3
+FULL_PRESET = check_commit.CUDA_FULL_PRESET
+ONE_ARCH_PRESET = check_commit.CUDA_COMMIT_PRESET
+
+
+@pytest.mark.parametrize(
+    ("memory_gib", "four_architectures", "one_architecture"),
+    [
+        (64, 2, 3),
+        (6, 2, 3),
+        (5.8, 2, 3),
+        (5, 2, 3),
+        (4, 1, 2),
+        (3, 1, 2),
+        (2, 1, 1),
+        (0.5, 1, 1),
+    ],
+)
+def test_the_build_jobs_come_from_the_memory_of_the_virtual_machine_with_a_cap_and_a_floor(
+    memory_gib, four_architectures, one_architecture
+):
+    memory_bytes = int(memory_gib * GIB)
+    assert check_commit.cuda_build_jobs(FULL_PRESET, memory_bytes) == four_architectures
+    assert check_commit.cuda_build_jobs(ONE_ARCH_PRESET, memory_bytes) == one_architecture
+
+
+@pytest.mark.parametrize("memory_bytes", [None, 0, -1])
+def test_the_build_uses_one_job_when_the_memory_is_unknown(memory_bytes):
+    assert check_commit.cuda_build_jobs(FULL_PRESET, memory_bytes) == 1
+    assert check_commit.cuda_build_jobs(ONE_ARCH_PRESET, memory_bytes) == 1
+
+
+def test_the_container_builds_the_heavy_files_alone_first_and_then_the_tree_with_the_cap():
+    script = check_commit.container_script(FULL_PRESET, 2)
+    heavy = " ".join(check_commit.CUDA_HEAVY_OBJECTS)
+    heavy_build = f"cmake --build /out/build/{FULL_PRESET} --parallel 1 --target {heavy}"
+    tree_build = f"cmake --build /out/build/{FULL_PRESET} --parallel 2\n"
+    assert "export CMAKE_BUILD_PARALLEL_LEVEL=2" in script
+    assert script.index(heavy_build) < script.index(tree_build)
+    assert script.index("cmake --preset") < script.index(heavy_build)
+    assert script.index(tree_build) < script.index("ctest --test-dir")
+
+
+def test_the_first_heavy_file_is_the_distance_to_surface_compile_test_and_it_exists():
+    root = Path(check_commit.__file__).parent.parent
+    (heavy,) = check_commit.CUDA_HEAVY_OBJECTS
+    folder, _, rest = heavy.partition("/CMakeFiles/")
+    target, _, object_name = rest.partition(".dir/")
+    source = f"{folder}/{object_name.removesuffix('.o')}"
+    assert source == "src/fluidity/pressure/distance_to_surface_steps.shared.gpu_compile.test.cu"
+    assert (root / source).is_file()
+    assert target in (root / folder / "CMakeLists.txt").read_text(encoding="utf-8")
+
+
+def test_a_build_only_container_script_stops_after_the_build():
+    script = check_commit.container_script(FULL_PRESET, 2, build_only=True)
+    assert f"cmake --build /out/build/{FULL_PRESET} --parallel 2" in script
+    assert "ctest" not in script
+    assert "clang-tidy" not in script
+    assert check_commit.COMPILED_MARKER not in script
+
+
+def test_the_cuda_step_passes_the_job_count_of_the_memory_the_machine_has(monkeypatch, capsys, repo):
+    fake = FakeRun(vm_memory_bytes=4 * GIB)
+    run_gate(monkeypatch, capsys, repo, fake, "--speed", "gpu")
+    assert "--parallel 2\n" in container_presets(fake)
+    assert ["docker", "info", "--format", "{{.MemTotal}}"] in fake.commands
+
+
+def test_full_speed_builds_the_four_architecture_tree_before_any_test(monkeypatch, capsys, repo):
+    fake = FakeRun()
+    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake, "--speed", "full")
+    assert exit_code == 0
+    assert lines[0] == "PASS cuda build"
+    first_run, second_run = docker_run_commands(fake)
+    assert f"--preset {FULL_PRESET} " in first_run[-1]
+    assert "ctest" not in first_run[-1]
+    assert "ctest --test-dir" in second_run[-1]
+    first_test = next(index for index, command in enumerate(fake.commands) if command[:1] == ["ctest"])
+    assert fake.commands.index(first_run) < first_test
+
+
+def test_full_speed_stops_before_the_tests_when_the_warming_build_fails(monkeypatch, capsys, repo):
+    fake = FakeRun(failing=lambda command: command[:2] == ["docker", "run"])
+    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake, "--speed", "full")
+    assert exit_code == 1
+    assert lines[0].startswith("FAIL cuda build:")
+    assert "NOT RUN format" in lines
+    assert not any(command[:1] == ["ctest"] for command in fake.commands)
+
+
+@pytest.mark.parametrize("arguments", [(), ("--speed", "gpu"), ("--only", "cuda"), ("--speed", "quick")])
+def test_no_other_speed_builds_cuda_before_the_tests(monkeypatch, capsys, repo, arguments):
+    fake = FakeRun()
+    _, lines = run_gate(monkeypatch, capsys, repo, fake, *arguments)
+    assert "PASS cuda build" not in lines
+    assert len(docker_run_commands(fake)) <= 1
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "text"),
+    [(137, ""), (2, "c++: fatal error: Killed signal terminated program cc1plus"), (2, "bash: line 9: 55 Killed  ninja")],
+)
+def test_a_build_killed_for_lack_of_memory_fails_naming_the_kill_and_the_job_count(
+    monkeypatch, capsys, repo, exit_code, text
+):
+    fake = FakeRun(vm_memory_bytes=6 * GIB, docker_run_exit_code=exit_code, docker_run_text=f"build jobs: 1\nbuild jobs: 2\n{text}\n")
+    code, lines = run_gate(monkeypatch, capsys, repo, fake, "--speed", "full", "--only", "cuda")
+    assert code == 1
+    assert len(lines) == 1
+    assert lines[0].startswith(f"FAIL cuda: out-of-memory kill in the CUDA build of {FULL_PRESET} with 2 build jobs")
+    assert "6.0 GiB" in lines[0]
+
+
+def test_a_kill_during_the_heavy_phase_names_one_job(monkeypatch, capsys, repo):
+    fake = FakeRun(docker_run_exit_code=137, docker_run_text="build jobs: 1\n")
+    _, lines = run_gate(monkeypatch, capsys, repo, fake, "--speed", "gpu")
+    assert lines[0].startswith(f"FAIL cuda: out-of-memory kill in the CUDA build of {ONE_ARCH_PRESET} with 1 build jobs")
+
+
+def test_an_ordinary_compile_failure_is_not_reported_as_a_memory_kill(monkeypatch, capsys, repo):
+    fake = FakeRun(docker_run_exit_code=1, docker_run_text="build jobs: 2\nerror: expected a ;\n")
+    _, lines = run_gate(monkeypatch, capsys, repo, fake, "--speed", "gpu")
+    assert lines[0].startswith("FAIL cuda: `docker run --rm ...` exited with 1")
+    assert "out-of-memory" not in lines[0]

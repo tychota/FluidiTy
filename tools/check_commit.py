@@ -60,9 +60,12 @@ tree has no change, that is, when the gate checks commits already made; otherwis
 `NOT RUN message (uncommitted changes)`, and with `--only message` that is a failure (exit 1), because nothing was
 checked. Quick leaves it out. The message of the commit being made is checked before the commit exists by the
 `commit-msg` hook of tools/hooks (see AGENTS.md "Commands").
-  full    before a push, and in CI: commit with --no-cache, so tidy checks every file, and the cuda step always runs, on
-          the preset linux-release-cuda (all four architectures). It is the only speed allowed before a push. The two CUDA build trees stay warm side by side in the
-          container's volume (out/build/<preset>), so alternating the speeds rebuilds neither.
+  full    before a push, and in CI: first the line `PASS cuda build`, which builds the four-architecture CUDA tree before
+          any test runs (the memory kill of that build comes first, and a push never meets it halfway through the
+          tests); then commit with --no-cache, so tidy checks every file, and the cuda step always runs, on the preset
+          linux-release-cuda (all four architectures). It is the only speed allowed before a push. The two CUDA build
+          trees stay warm side by side in the container's volume (out/build/<preset>), so alternating the speeds
+          rebuilds neither.
 --only <step> runs that step at any speed; a step that quick leaves out runs in full when named.
 
 The exit code (EXIT_* below):
@@ -130,7 +133,15 @@ The steps, in order:
           `FAIL proof: lake is not installed`. It is not in `quick`. The proof covers exact real numbers, not
           rounding (design 5.5).
   cuda    build the CUDA image, then, inside a container, build everything of the preset the speed picks
-          (linux-release-cuda-one-arch at quick, commit and gpu speed, linux-release-cuda at full speed; cuda_preset), run
+          (linux-release-cuda-one-arch at quick, commit and gpu speed, linux-release-cuda at full speed; cuda_preset)
+          with a cap on the build jobs: the objects of CUDA_HEAVY_OBJECTS first, one job (the file
+          distance_to_surface_steps.shared.gpu_compile.test.cu alone fills 6 GiB for four architectures), then the
+          rest of the tree with the jobs that the memory of the virtual machine allows (cuda_build_jobs: the memory
+          from `docker info`, divided by 2.5 GiB for four architectures or 1.5 GiB for one, rounded down, at most 2
+          jobs for four architectures and 3 for one, at least 1). A build that the kernel kills (exit 137, or
+          `Killed` or `signal terminated program` in the output) fails with
+          `FAIL cuda: out-of-memory kill in the CUDA build of <preset> with <n> build jobs (...)`, not as a compile
+          failure. Then run
           clang-tidy over the .cc files that only the CUDA build compiles (the list CMake writes to
           gpu_only_sources.txt), run tools/run_tidy.py, with the same cache, over the host .cc files that name
           FLUIDITY_HAS_GPU (the debug tidy step never reads their GPU branches), and run the tests labelled cpu and
@@ -186,6 +197,26 @@ CUDA_OUT_VOLUME_PREFIX = "fluidity-cuda-out"
 CUDA_FULL_PRESET = "linux-release-cuda"
 CUDA_COMMIT_PRESET = "linux-release-cuda-one-arch"
 CUDA_DEFERRED_REASON = "commit speed; run by --speed gpu or --speed full"
+# The parallel jobs of the CUDA build come from the memory of the virtual machine that runs the container (colima's
+# 6 GiB by default; `docker info` reports it), so that the build is not killed for lack of memory. A job needs about
+# CUDA_GIB_PER_JOB of memory for the preset (the four-architecture preset makes four device passes of each CUDA file,
+# so its job is the larger), the count is the memory divided by that, rounded down, at most CUDA_MAX_JOBS and at least
+# 1. On a 6 GiB machine that gives the caps: 2 jobs for four architectures and 3 for one.
+CUDA_GIB_PER_JOB = {CUDA_FULL_PRESET: 2.5, CUDA_COMMIT_PRESET: 1.5}
+CUDA_MAX_JOBS = {CUDA_FULL_PRESET: 2, CUDA_COMMIT_PRESET: 3}
+# The files known to need the whole virtual machine: `distance_to_surface_steps.shared.gpu_compile.test.cu` alone fills
+# 6 GiB when it is compiled for four architectures. The CUDA build makes these objects first, one at a time, and then
+# builds the rest of the tree with the cap. Each entry is the Ninja object of the file in the build folder:
+# <folder of the CMakeLists.txt>/CMakeFiles/<target>.dir/<file>.o.
+CUDA_HEAVY_OBJECTS = (
+    "src/fluidity/pressure/CMakeFiles/pressure_distance_to_surface_steps_shared_gpu_compile_test.dir/"
+    "distance_to_surface_steps.shared.gpu_compile.test.cu.o",
+)
+# The container prints this before each build phase, so that a kill can name the job count of the phase it hit.
+BUILD_JOBS_MARKER = "build jobs: "
+# The words with which a compiler or the container reports a process that the kernel stopped for lack of memory.
+OUT_OF_MEMORY_MARKERS = ("signal terminated program", "cannot allocate memory", "out of memory", "std::bad_alloc")
+BYTES_PER_GIB = 1024**3
 # The repository as the container sees it.
 CONTAINER_SOURCE_ROOT = "/src"
 # Printed by the container for each file of the CUDA build's compile commands.
@@ -312,8 +343,51 @@ TEST_CODE_FOLDER = "testing"
 # files that name FLUIDITY_HAS_GPU: the debug tidy step compiles them with the macro undefined, so only this build
 # reads their GPU branches. That run is tools/run_tidy.py, so it has the same .clang-tidy files and the same cache as the
 # debug step, kept in the volume (/out/tidy-cache).
-def container_script(preset: str) -> str:
-    """The script that the cuda container runs for the CUDA preset `preset`."""
+def cuda_build_jobs(preset: str, vm_memory_bytes: int | None) -> int:
+    """The parallel jobs for the CUDA build of `preset` on a virtual machine with `vm_memory_bytes` of memory: one per
+    CUDA_GIB_PER_JOB of memory, at most CUDA_MAX_JOBS, never fewer than 1 (also when the memory is unknown)."""
+    if vm_memory_bytes is None or vm_memory_bytes <= 0:
+        return 1
+    affordable = int(vm_memory_bytes / BYTES_PER_GIB / CUDA_GIB_PER_JOB[preset])
+    return max(1, min(CUDA_MAX_JOBS[preset], affordable))
+
+
+def is_out_of_memory_kill(reason: str, output: str) -> bool:
+    """True when a failed container run was stopped for lack of memory: exit code 137 (SIGKILL, which the kernel sends),
+    or a line of the output with a word of OUT_OF_MEMORY_MARKERS, or the `Killed` of the shell."""
+    lowered = output.lower()
+    return (
+        "exited with 137" in reason
+        or any(marker in lowered for marker in OUT_OF_MEMORY_MARKERS)
+        or re.search(r"\bKilled\b", output) is not None
+    )
+
+
+def jobs_of_last_phase(output: str, default: int) -> int:
+    """The job count of the last `build jobs: <n>` line of the container's output, or `default` when it has none."""
+    counts = [
+        int(line.removeprefix(BUILD_JOBS_MARKER))
+        for line in output.splitlines()
+        if line.startswith(BUILD_JOBS_MARKER) and line.removeprefix(BUILD_JOBS_MARKER).isdigit()
+    ]
+    return counts[-1] if counts else default
+
+
+def container_script(preset: str, jobs: int = 1, build_only: bool = False) -> str:
+    """The script that the cuda container runs for the CUDA preset `preset`: the build with `jobs` parallel jobs after
+    the objects of CUDA_HEAVY_OBJECTS, built one at a time, and, unless `build_only`, the checks that follow it."""
+    heavy_targets = " ".join(CUDA_HEAVY_OBJECTS)
+    build = f"""export CMAKE_BUILD_PARALLEL_LEVEL={jobs}
+echo "{BUILD_JOBS_MARKER}1"
+cmake --build /out/build/{preset} --parallel 1 --target {heavy_targets}
+echo "{BUILD_JOBS_MARKER}{jobs}"
+cmake --build /out/build/{preset} --parallel {jobs}
+"""
+    checks = "" if build_only else _container_checks(preset)
+    return _container_setup(preset) + build + checks
+
+
+def _container_setup(preset: str) -> str:
     return f"""
 set -euo pipefail
 export CONAN_HOME=/out/conan-home
@@ -329,8 +403,11 @@ toolchain_folder=/out/conan/{CUDA_FULL_PRESET}
 conan install /src --lockfile /src/conan.lock -of "$toolchain_folder" -s build_type=Release \\
     -s compiler.cppstd=23 -s:b compiler.cppstd=23 --build=missing
 cmake --preset {preset} -B /out/build/{preset} --toolchain "$toolchain_folder/conan_toolchain.cmake"
-cmake --build /out/build/{preset}
-python -c 'import json, sys; [print("{COMPILED_MARKER}" + entry["file"]) for entry in json.load(open(sys.argv[1]))]' \\
+"""
+
+
+def _container_checks(preset: str) -> str:
+    return f"""python -c 'import json, sys; [print("{COMPILED_MARKER}" + entry["file"]) for entry in json.load(open(sys.argv[1]))]' \\
     /out/build/{preset}/compile_commands.json
 # One path per line; with no path, nothing runs.
 xargs --no-run-if-empty clang-tidy -p /out/build/{preset} --quiet < /out/build/{preset}/gpu_only_sources.txt
@@ -1320,14 +1397,18 @@ class Gate:
             labels.update(_LABEL.findall(text))
         return labels
 
-    def check_cuda(self, speed: str = DEFAULT_SPEED) -> Outcome:
+    def check_cuda(self, speed: str = DEFAULT_SPEED, build_only: bool = False) -> Outcome:
+        """Builds the CUDA preset of `speed` in the container and, unless `build_only`, runs the checks of the cuda
+        step after the build. The build runs with the job count that the memory of the virtual machine allows
+        (cuda_build_jobs), after the objects of CUDA_HEAVY_OBJECTS."""
         preset = cuda_preset(speed)
         try:
             docker_info = subprocess.run(
-                ["docker", "info"],
+                ["docker", "info", "--format", "{{.MemTotal}}"],
                 cwd=self.repo_root,
-                stdout=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
+                text=True,
                 check=False,
                 timeout=DOCKER_INFO_TIMEOUT_SECONDS,
             )
@@ -1338,6 +1419,9 @@ class Gate:
             return Outcome(False, DOCKER_NOT_RUNNING)
         if docker_info.returncode != 0:
             return Outcome(False, DOCKER_NOT_RUNNING)
+        memory_text = (docker_info.stdout or "").strip()
+        vm_memory_bytes = int(memory_text) if memory_text.isdigit() else None
+        jobs = cuda_build_jobs(preset, vm_memory_bytes)
         tracked = self.tracked_files(COMPILED_PATTERNS)
         if tracked is None:
             return Outcome(False, "git ls-files failed")
@@ -1366,12 +1450,24 @@ class Gate:
                 CUDA_BUILD_IMAGE,
                 "bash",
                 "-c",
-                container_script(preset),
+                container_script(preset, jobs, build_only),
             ],
         )
         self.fail_if_tree_changed()
         if not built.passed:
+            if is_out_of_memory_kill(built.reason, built.output):
+                killed_jobs = jobs_of_last_phase(built.output, jobs)
+                memory = "unknown memory" if vm_memory_bytes is None else f"{vm_memory_bytes / BYTES_PER_GIB:.1f} GiB"
+                return Outcome(
+                    False,
+                    f"out-of-memory kill in the CUDA build of {preset} with {killed_jobs} build jobs (the VM has "
+                    f"{memory}; give colima more memory: colima stop, then colima start --memory <GiB>; log: "
+                    f"{LOG_DIRECTORY.as_posix()}/cuda.log)",
+                    output=built.output,
+                )
             return built
+        if build_only:
+            return Outcome(True, output=built.output)
         missing = sources_not_compiled(tracked, built.output, preset)
         if missing:
             return Outcome(False, "not compiled by the CUDA build: " + ", ".join(missing))
@@ -1472,7 +1568,17 @@ class Gate:
         # A quick run builds and runs the functional programs of a module whose tests changed in the release build only.
         runs_functional_in_release = changed_only and bool(modules_with_changed_functional_tests(self.changed_paths() or ()))
 
+        # At full speed the four-architecture tree is built before any test runs, so that a memory kill of the CUDA
+        # build comes first and a push never meets one halfway through the tests. The step name is not one that --only
+        # accepts: the cuda step builds the same tree again (nothing to do) and runs its checks.
+        warm_cuda = (
+            [Check("cuda-warm", "cuda build", lambda: self.check_cuda(speed, build_only=True))]
+            if speed == "full" and only is None
+            else []
+        )
+
         return [
+            *warm_cuda,
             Check("format", "format", self.check_format),
             Check(
                 "rules",
