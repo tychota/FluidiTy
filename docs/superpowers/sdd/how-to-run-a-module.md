@@ -16,11 +16,17 @@ of the grid module, 2026-11-26.
 4. After every push, read the CI result for that head once and report it. During the rewrite a red CI does not
    block work (owner, 2026-11-26), and the CI workflow itself may change.
 5. A commit an implementer already passed through the commit-speed gate in a clean tree is gated again in the
-   clone only when a merge, fold or cherry-pick produced it, or before a push.
+   clone only when a merge, fold or cherry-pick produced it, or before a push. The commit speed defers CUDA: it
+   prints `DEFERRED cuda` and still passes. The coordinator runs the one-architecture cuda step (`--speed gpu`)
+   at fixed points, not per commit: after each device task's implementer commits, before its review, and once
+   after every group of about five tasks that touched GPU files. The plan marks these points with a line
+   "CUDA check". Only `--speed full` (four architectures, built first with the job cap) may precede a push.
 
 ## Jobs
 
-6. At most two building jobs: one task, plus one fix or tooling agent. Reviews do not count.
+6. At most two building jobs: one task, plus one fix or tooling agent. Reviews do not count. Only one gate runs at
+   a time. The cuda step caps its own build jobs from the VM's memory (at most 2 for four architectures, 3 for one)
+   and builds any file known to fill the VM first, alone.
 7. Pipeline task N+1 while task N is in review.
 8. Run tasks in parallel only when their `Touches` sets are disjoint.
 9. Never merge while the main worktree holds staged work.

@@ -18,6 +18,8 @@ Start no background process and no wait loop. Run the gate in the foreground and
 Start no subagent.
 
 Gate speeds: `quick` while you work, `commit` once before the commit, `full` only if the brief says so.
+The commit gate defers CUDA; device tasks still compile their GPU code once, at the coordinator's CUDA check,
+before review. Never run `--speed gpu` or `--speed full` yourself unless the brief says so.
 Tests go where the brief says, at the sizes the brief gives. Add no time caps. If the sizes cannot fit, stop and
 report it.
 
