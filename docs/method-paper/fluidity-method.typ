@@ -5418,15 +5418,15 @@ The first is a balance of momentum, in kg m/s, at every solved face. $M$ is the 
 face, $bold(u)_"before"$ the `velocity_before_pressure`, $A$ the open area of the face, and $p_"low" - p_"high"$ the
 difference of the pressures of its two ends. $p_"given"$ is what the pressure difference gets from outside the solve:
 the `reference_pressure` of an air end and the jump of surface tension (@sec-pressure). The second is the balance of
-volumes of @eq:pressure: $D bold(u) + b$ is the `flow_imbalance` of the new velocity, with $b$ the flows that are
-given (the `solid_volume_rate` and the `added_volume_rate`), and $C$ the `squeeze_allowance`. Nothing in the second
-equation knows of viscosity, and nothing in the first knows how the pressure is found; the solve of both is the
-business of the joint solve.
+volumes of @eq:pressure: $D bold(u)$ plus the `solid_volume_rate` is the `flow_imbalance` of the new velocity, and $b$
+adds the `added_volume_rate`; with $C$ the `squeeze_allowance`, the equation is the `volume_error = 0` of
+@sec-pressure. Nothing in the second equation knows of viscosity, and nothing in the first knows how the pressure is
+found; the solve of both is the business of the joint solve.
 
 == Where the rate points sit <sec-viscosity-rate-points>
 
 Every cell with liquid in it has three stretch points, one for each axis, at its centre, and a liquid quarter for each
-of the four edges of each of the three axis pairs, twelve in all, which become shear points. A rate point has one of
+of the four edges of each of the three axis pairs, twelve in all, which go to shear points. A rate point has one of
 three kinds: `kStretch` for a *stretch point*, `kEdgeShear` for an *edge shear point* at a cell edge that cells of one
 size share, and `kFittedShear` for a *fitted shear point* at a cell centre, found from a local fit. The steps below
 are those of @proc-build-rate-points.
@@ -5440,13 +5440,13 @@ touches it.
 *Stretch points.* A stretch point reads the two sides of the cell along its axis, up to four face pieces on a side
 where the cell is bigger than its neighbours. The coefficient of a face piece is $plus.minus "open_area" \/
 "open_volume"$ in 1/m, with $+$ on the high side. The divisor is the open volume of the cell, the part that no solid
-blocks, so a cell cut by the liquid surface or by a solid keeps the exact derivative; on a full cell of width $h$ it is
-$h^2 \/ h^3 = 1 \/ h$. The weight is $2 mu V$ with the cell's viscosity and its `filled_volume`. A solid that moves
-through the blocked area of a piece adds $plus.minus "solid_volume_rate" \/ "open_volume"$ to `rate_from_solids`, with
-the `solid_volume_rate` of the very face piece that the `flow_imbalance` adds; so a liquid at rest beside a moving
-solid shows no stretch that the pressure does not see.
+blocks, so a cell crossed by the liquid surface or by a solid keeps the exact derivative; on a full cell of width $h$
+it is $h^2 \/ h^3 = 1 \/ h$. The weight is $2 mu V$ with the cell's viscosity and its `filled_volume`. A solid that
+moves through the blocked area of a piece adds $plus.minus "solid_volume_rate" \/ "open_volume"$ to
+`rate_from_solids`, with the `solid_volume_rate` of the very face piece that the `flow_imbalance` adds; so a liquid at
+rest beside a moving solid shows no stretch that the pressure does not see.
 
-The two parts agree in a fixed sign, which the code checks. The `flow_imbalance` of @eq:flow-imbalance is inflow minus
+The two parts agree in a fixed sign, which a test checks. The `flow_imbalance` of @eq:flow-imbalance is inflow minus
 outflow, and the stretch of a cell is outflow minus inflow, divided by its volume. In every cell with an equation,
 
 $ "flow_imbalance" = - "open_volume" dot (r_x + r_y + r_z), $ <eq:stretch-invariant>
@@ -5479,16 +5479,17 @@ cannot be read is replaced as @sec-viscosity-solids and @sec-viscosity-surface s
 A *fitted shear point* is made for a quarter where the cells around the edge differ in size, or where a cell at the
 edge is crossed by a solid. The quarter joins the fitted shear point of its cell for that axis pair, whose weight is
 $4 mu V$ with $mu$ the cell's viscosity and $V$ the liquid volume of the quarters that joined. The point reads the
-velocity near the centre of its cell by a linear fit, and the fit is that of the nearby faces of
-@sec-nearby-faces: the faces `FindNearbyFaces` lists at the cell centre, each at its `liquid_covered_open_centre`. Of
-these candidates four are chosen, so that the linear change of velocity through them is exact. The candidates are put
-in order of their squared offset from the centre, in cell widths squared, ties by the lower `FacePlaceIndex`. The
-first is the base. The second is the first whose squared distance from the base is at least $10^(-4)$. The third is the
-first whose squared cross product with the second's offset (both offsets taken from the base) is at least $10^(-4)$.
-The fourth is the first whose triple product with those two offsets is at least $10^(-4)$ in size. When no four exist
-the build fails with `kTooFewNearbyFaces`. The fit gives the change of each face velocity along each axis with four
-coefficients, and the rate point is half the sum of the two derivatives of the pair, as in @eq:deformation-rate. A
-fitted shear point reads one list of faces by index; it never builds an array of all the positions it may read.
+velocity near the centre of its cell by a linear fit, and the fit is that of the nearby faces of @sec-nearby-faces:
+the faces `FindNearbyFaces` lists at the cell centre, each at its `liquid_covered_open_centre`. Of these candidates
+four are chosen, so that the linear change of velocity through them is exact. The candidates are put in order of their
+squared offset from the centre, in cell widths squared, ties by the lower `FacePlaceIndex`, and a solid point after
+every face of the same key. The first is the base. The second is the first whose squared distance from the base is at
+least $10^(-4)$. The third is the first whose squared cross product with the second's offset (both offsets taken from
+the base) is at least $10^(-4)$. The fourth is the first whose triple product with those two offsets is at least
+$10^(-4)$ in size. When no four exist the build fails with `kTooFewNearbyFaces`. The fit gives the change of each face
+velocity along each axis with four coefficients, and the rate point is half the sum of the two derivatives of the
+pair, as in @eq:deformation-rate. A fitted shear point reads one list of faces by index; it never builds an array of
+all the positions it may read.
 
 *Order.* The rate points are put in the order of the cell block of their cell, then the ascending `CellId`, then
 the kind, then the axis pair, then the quarter (0 to 3), and they are kept grouped by block, with a begin offset for
@@ -5517,7 +5518,8 @@ of @sec-viscosity-solids, at their solid flow. In a stretch point a face piece w
   outputs: [the rate points of the try in the order of step 4, their coefficients, the list by face, the viscosity of
     each cell, and the buffers' mark set to the try of the geometry.],
   fails: [`kWrongStageOrder` or `kWrongGridVersion` for inputs of another try or grid; `kLiquidAtEdgeNotConnected`,
-    `kTooFewNearbyFaces` and `kNotFinite` as above.],
+    `kTooFewNearbyFaces`, `kNoFacePairForShear` and `kNotFinite` as above; `kBuffersTooSmall` for a
+    buffer that is too small; `kBadInput` for a bad input.],
   ([Cell viscosity], [For every cell with `filled_volume` above 0, take the mixture viscosity of its ingredients by
     their share of the cell's liquid. A cell with liquid and no ingredient volume takes the viscosity of the touching
     cell with volume and the lowest `CellId`, or 0.]),
@@ -5582,12 +5584,13 @@ widened by the same tolerance (for a cylinder end: within the radius plus the to
 of a cylinder is no candidate: a cell beside it is crossed and gets fitted points. The lower solid index wins a tie.
 When no face counts, rule (b) applies.
 
-The solid's surface is at the distance $d = h \/ 2$ from $P$, always. The coefficient on $P$ is
-$ minus.plus thin 0.5 / sqrt(d (d + lambda)), $ <eq:slip-coefficient>
-with $lambda$ the slip length of the solid; and the velocity $v$ of the solid at $Q$ times the opposite coefficient
-goes to `rate_from_solids`. For a solid that sticks, $lambda = 0$ and the coefficient is $0.5 \/ d = 1 \/ h$: with
-$h = 0.01$ m, $u_P = 0.2$ m/s and $v = 0$ the rate is $(u_P - v) \/ h = 20$ 1/s, which is half of the velocity change
-over the distance $d = 0.005$ m, as @eq:deformation-rate wants.
+The solid's surface is at the distance $d = h \/ 2$ from $P$, always. The coefficient on $P$ is $ minus.plus thin 0.5
+/ sqrt(d (d + lambda)), $ <eq:slip-coefficient> with $lambda$ the slip length of the solid; and, for a fixed or driven
+solid or the domain box, the velocity $v$ of the solid at $Q$ times the opposite coefficient goes to
+`rate_from_solids` (the velocity of a free solid at $Q$ is the unknown $R xi$ of @sec-coupled-solve). For a solid that
+sticks, $lambda = 0$ and the coefficient is $0.5 \/ d = 1 \/ h$: with $h = 0.01$ m, $u_P = 0.2$ m/s and $v = 0$ the
+rate is $(u_P - v) \/ h = 20$ 1/s, which is half of the velocity change over the distance $d = 0.005$ m, as
+@eq:deformation-rate wants.
 
 *Why the root.* The weight of the point holds the liquid volume $V = A d$ between $P$ and the surface, with $A$ the area
 of the surface that the point stands for. A point with the coefficient $c$ on $P$ and $-c$ on the solid has the rate
@@ -5610,13 +5613,14 @@ the solid enters the fit as one more position with a known velocity, the *solid 
 faces of the fit are the faces that are read (solved faces and solid-flow faces; a missing face never enters). The
 solid of the solid point is the nearest solid of finite slip length seen from the centre of the solid surface that the
 liquid in the cell touches, `liquid_covered_solid_centre`, within one cell width of it; a cell with no
-`liquid_covered_area` looks from its own centre. No such solid, or only solids of slip length $+infinity$ near, give no
-solid point and no stick term, and the fit uses faces only. The point is the surface point of that solid, moved by
-$lambda$ farther into the solid along its normal, with the solid's velocity at the surface point. It is sorted among
-the candidates by its surface point before the move, so that a large slip length does not push it out of the four
-chosen positions; the fit and its tests read the moved point. The centre of the covered surface is not used for the
-point itself, because in an edge or a corner cell it lies off every solid. The fit with a finite slip length is first
-order, and its force is not the exact one above. The known velocities of the fit go to `rate_from_solids`.
+`liquid_covered_area` above 0 looks; a cell with none gets no solid point. No such solid, or only solids of slip
+length $+infinity$ near, give no solid point and no stick term, and the fit uses faces only. The point is the surface
+point of that solid, moved by $lambda$ farther into the solid along its normal, with the solid's velocity at the
+surface point. It is sorted among the candidates by its surface point before the move, so that a large slip length
+does not push it out of the four chosen positions; the fit and its tests read the moved point. The centre of the
+covered surface is not used for the point itself, because in an edge or a corner cell it lies off every solid. The fit
+with a finite slip length is first order, and its force is not the exact one above. The known velocities of the fit go
+to `rate_from_solids`; the velocity of a free solid at the solid point is the unknown $R xi$ of @sec-coupled-solve.
 
 == The liquid surface and other materials <sec-viscosity-surface>
 
@@ -5633,8 +5637,9 @@ so the liquid in it keeps its drag. Its face pieces that lie in air have `face_i
 an equation, so it does not apply to such a cell.
 
 *Rule (b): the surface beyond.* At a missing face with no solid to give rule (a), the edge shear point takes the
-nearest face pair that shares an open connection with the edge, the smallest squared offset first and ties by the lower
-`FacePlaceIndex`, with both faces read. Nothing is read from the air beyond the surface, so the surface adds no shear.
+nearest face pair that shares an open connection with the edge, the smallest squared offset first and ties by the
+lower `FacePlaceIndex`, with both faces read. When no such pair exists the build fails with `kNoFacePairForShear`.
+Nothing is read from the air beyond the surface, so the surface adds no shear.
 
 *Between two liquids and in a mixture.* The weight of an edge point between two viscosities is the volume-weighted
 harmonic mean above, and the stretch weights differ from cell to cell. A cell with several ingredients has the mean
