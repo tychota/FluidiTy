@@ -80,3 +80,7 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   brief, BASE, model id, report path, notes"; reviews get brief + report + package + the plan's review questions.
   Parked minors so far: Task 1 step_try wording; Task 2 m1-m3 (ledger). If a finished agent leaves background
   work, TaskStop it.
+- 2026-12-21 (handover 1b): Task 4 DONE_WITH_CONCERNS 2b5434f5; Opus review running -> task-4-review.md (judges its
+  three own decisions, incl. the advice "lower bound" wording that may need a design change). Task 3 fix round 1
+  (fresh Sonnet, FIX_BASE 2b5434f5) running -> appends "Fix round 1" to task-3-report.md; then a scoped Sonnet
+  re-review of FIX_BASE..its commit (task-3-review.md findings I1-I4, M1-M4, M6, M7). Then Tasks 5 and 6.
