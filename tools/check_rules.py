@@ -59,6 +59,12 @@ are read from the path below the repository (--repository), so a clone inside a 
   `fluidity/grid/testing/cell_size_rule_runner_gpu.h` from `fluidity/grid/cell_size_rule.gpu.test.cc`. A test in
   `tests/<module>/` counts as a file of the folder `fluidity/<module>`: it may include that folder's private GPU
   headers, as a test beside them could.
+- `viscosity-pressure-include` applies to every C++ file under `src/fluidity/viscosity/` except the files of a
+  `testing` folder, the tests (`.test.` in the name) and the joint solve (a stem that starts with
+  `solve_viscosity_and_pressure`, and `pressure_failure_mapping`): an `#include` of a header of `fluidity/pressure/`,
+  written with quotes or angle brackets, fails unless it is `geometry_snapshot.h`, `geometry_types.h` or
+  `viscosity_geometry.h`. Only the joint solve calls pressure's solve pieces; the operator files need the liquid
+  geometry alone.
 - `compiler-include` applies to every C++ file: an `#include` inside an `#if`, `#ifdef`, `#ifndef` or `#elif` block
   whose condition names a `__clang...__` or `__GNUC...__` macro (`__clang__`, `__clang_analyzer__`, `__clang_major__`,
   `__GNUC_MINOR__`), `_MSC_...`, `__apple_build_version__`, `_LIBCPP_VERSION`, `__GLIBCXX__` or `__has_include`, or a
@@ -170,6 +176,12 @@ RULE_TABLE = (
     Rule("verb", FAIL, ".h and .cuh files", "a function starts with a verb AGENTS.md allows"),
     Rule("bare-bool", FAIL, ".h and .cuh files", "a bool parameter says nothing at the call"),
     Rule("private-gpu-include", FAIL, "C++ files", "a private GPU header is for its own folder"),
+    Rule(
+        "viscosity-pressure-include",
+        FAIL,
+        "C++ files under src/fluidity/viscosity except testing, tests and the joint solve",
+        "only the joint solve includes pressure's solve headers",
+    ),
     Rule("compiler-include", FAIL, "C++ files", "the tidy cache lists the headers the build compiler sees"),
     Rule("one-word-comment", FAIL, "C++ files under src and tests", "a one-word comment says nothing the code does not"),
     Rule("test-helper-verb", FAIL, "functions defined in test files", "a test helper starts with an allowed verb"),
@@ -1287,6 +1299,59 @@ def _check_private_gpu_includes(path: Path, text: str, lines: list[ScannedLine],
             reporter.add(line.number, FAIL, "private-gpu-include", text, key=str(included))
 
 
+# The folder of the viscosity module below the repository, and the pressure headers its operator files may include.
+VISCOSITY_FOLDER_PARTS = ("src", "fluidity", "viscosity")
+PRESSURE_INCLUDE_PREFIX = "fluidity/pressure/"
+LIQUID_GEOMETRY_HEADERS = {"geometry_snapshot.h", "geometry_types.h", "viscosity_geometry.h"}
+# A file of the joint solve may include any pressure header: these stems start with, or are, the names below.
+JOINT_SOLVE_STEM_PREFIX = "solve_viscosity_and_pressure"
+JOINT_SOLVE_FAILURE_MAPPING_STEM = "pressure_failure_mapping"
+
+
+def _is_viscosity_operator_file(path: Path, parts: tuple[str, ...]) -> bool:
+    """True for a C++ file of `src/fluidity/viscosity/` that is not a test, not in a `testing` folder and not a file of
+    the joint solve; `parts` are the parts of `path` below the repository (see _parts_in_repository)."""
+    folder_length = len(VISCOSITY_FOLDER_PARTS)
+    starts = [
+        index
+        for index in range(len(parts) - folder_length)
+        if parts[index : index + folder_length] == VISCOSITY_FOLDER_PARTS
+    ]
+    if not starts:
+        return False
+    below_folder = parts[starts[0] + folder_length :]
+    if TEST_CODE_FOLDER in below_folder[:-1] or ".test." in path.name:
+        return False
+    stem = path.name.split(".", 1)[0]
+    return not stem.startswith(JOINT_SOLVE_STEM_PREFIX) and stem != JOINT_SOLVE_FAILURE_MAPPING_STEM
+
+
+def _check_viscosity_pressure_includes(
+    path: Path, text: str, lines: list[ScannedLine], parts: tuple[str, ...], reporter: _Reporter
+) -> None:
+    """Fails an include of a header of `fluidity/pressure/` other than the three liquid geometry headers, from a file
+    of `src/fluidity/viscosity/` that is not the joint solve, a test or a file of `testing/`.
+
+    ScannedLine.code blanks string contents, so the include path is read from the raw line of an include line.
+    """
+    if not _is_viscosity_operator_file(path, parts):
+        return
+    raw_lines = text.splitlines()
+    for line in lines:
+        if not _is_include_line(line.code) or line.number > len(raw_lines):
+            continue
+        match = _INCLUDED_PATH.match(raw_lines[line.number - 1])
+        if not match:
+            continue
+        included = match.group(1) or match.group(2)
+        if not included.startswith(PRESSURE_INCLUDE_PREFIX):
+            continue
+        if included[len(PRESSURE_INCLUDE_PREFIX) :] in LIQUID_GEOMETRY_HEADERS:
+            continue
+        message = f"'{included}' is a pressure solve header; only the joint solve includes it, the rest takes the liquid geometry"
+        reporter.add(line.number, FAIL, "viscosity-pressure-include", message, key=included)
+
+
 # The predefined macros and operators that differ between the build compiler and the clang-tidy preprocessor:
 # `__clang_analyzer__` is defined by clang-tidy alone, and `__has_include` can answer differently for a standard header.
 _COMPILER_MACROS = re.compile(
@@ -1481,6 +1546,7 @@ def check_text(
         _check_role_suffix(lines, reporter)
         _check_shared_by_reference(lines, reporter)
         _check_private_gpu_includes(path, text, lines, reporter)
+        _check_viscosity_pressure_includes(path, text, lines, parts, reporter)
         _check_compiler_includes(lines, reporter)
         _note_test_shape(lines, reporter)
         if _is_under_source_folders(parts):

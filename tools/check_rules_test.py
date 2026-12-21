@@ -725,6 +725,71 @@ def test_test_of_another_folder_may_not_include_a_private_gpu_header_outside_tes
     assert rules(findings) == ["private-gpu-include"]
 
 
+def viscosity_findings(tmp_path, glossary, name, text, folder="viscosity"):
+    write(tmp_path / "src" / "fluidity" / folder, name, text)
+    return run(tmp_path, glossary)
+
+
+def test_viscosity_operator_file_including_a_pressure_solve_header_fails(tmp_path, glossary):
+    findings = viscosity_findings(tmp_path, glossary, "rate_points_cpu.cc", '#include "fluidity/pressure/pressure_equations.h"\n')
+    assert rules(findings) == ["viscosity-pressure-include"]
+    assert "pressure_equations.h" in findings[0].text
+
+
+def test_viscosity_operator_header_including_a_pressure_solve_header_fails(tmp_path, glossary):
+    findings = viscosity_findings(tmp_path, glossary, "rate_points.h", FULL_HEADER + '#include "fluidity/pressure/pressure_solve.h"\n')
+    assert rules(findings) == ["viscosity-pressure-include"]
+
+
+def test_viscosity_operator_file_including_with_angle_brackets_fails(tmp_path, glossary):
+    findings = viscosity_findings(tmp_path, glossary, "rate_points_cpu.cc", "#include <fluidity/pressure/pressure_equations.h>\n")
+    assert rules(findings) == ["viscosity-pressure-include"]
+
+
+def test_viscosity_operator_file_may_include_the_liquid_geometry_headers(tmp_path, glossary):
+    text = "".join(
+        f'#include "fluidity/pressure/{name}"\n'
+        for name in ("geometry_snapshot.h", "geometry_types.h", "viscosity_geometry.h")
+    )
+    assert viscosity_findings(tmp_path, glossary, "rate_points_cpu.cc", text) == []
+
+
+def test_viscosity_operator_file_including_a_pressure_header_of_a_subfolder_fails(tmp_path, glossary):
+    findings = viscosity_findings(tmp_path, glossary, "rate_points_cpu.cc", '#include "fluidity/pressure/testing/geometry_types.h"\n')
+    assert rules(findings) == ["viscosity-pressure-include"]
+
+
+def test_viscosity_operator_file_may_include_other_modules(tmp_path, glossary):
+    assert viscosity_findings(tmp_path, glossary, "rate_points_cpu.cc", '#include "fluidity/grid/grid.h"\n') == []
+
+
+def test_viscosity_joint_solve_file_may_include_a_pressure_solve_header(tmp_path, glossary):
+    findings = viscosity_findings(
+        tmp_path, glossary, "solve_viscosity_and_pressure_cpu.cc", '#include "fluidity/pressure/pressure_equations.h"\n'
+    )
+    assert findings == []
+
+
+def test_viscosity_pressure_failure_mapping_may_include_a_pressure_solve_header(tmp_path, glossary):
+    text = '#include "fluidity/pressure/pressure_error.h"\n'
+    assert viscosity_findings(tmp_path, glossary, "pressure_failure_mapping.cc", text) == []
+
+
+def test_viscosity_test_may_include_a_pressure_solve_header(tmp_path, glossary):
+    findings = viscosity_findings(tmp_path, glossary, "rate_points.test.cc", '#include "fluidity/pressure/pressure_solve.h"\n')
+    assert findings == []
+
+
+def test_viscosity_testing_folder_may_include_a_pressure_solve_header(tmp_path, glossary):
+    write(tmp_path / "src" / "fluidity" / "viscosity" / "testing", "scene.h", FULL_HEADER + '#include "fluidity/pressure/pressure_solve.h"\n')
+    assert run(tmp_path, glossary) == []
+
+
+def test_pressure_include_outside_the_viscosity_folder_passes(tmp_path, glossary):
+    text = '#include "fluidity/pressure/pressure_equations.h"\n'
+    assert viscosity_findings(tmp_path, glossary, "rate_points_cpu.cc", text, folder="transfer") == []
+
+
 def test_library_header_in_angle_brackets_is_not_a_private_gpu_header(tmp_path, glossary):
     write(tmp_path / "fluidity" / "base", "buffer_gpu.cu", "#include <cuda_runtime.h>\n")
     assert run(tmp_path, glossary) == []
