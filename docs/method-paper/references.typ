@@ -138,3 +138,14 @@ formulation for bubble generation and dynamics]. ACM SCA.
 
 [43] Smith, Bjorstad, Gropp (1996). Domain Decomposition: Parallel Multilevel Methods for Elliptic Partial Differential
 Equations. Cambridge University Press.
+
+[44] Uhlmann (2005). #link("https://arxiv.org/abs/1809.08170")[An immersed boundary method with direct forcing for the
+simulation of particulate flows]. J. Comput. Phys. 209(2), 448-476. DOI 10.1016/j.jcp.2005.03.017.
+
+[45] Navier (1823). Memoire sur les lois du mouvement des fluides. Memoires de l'Academie Royale des Sciences de
+l'Institut de France 6, 389-440.
+
+[46] Hammerquist and Nairn (2017).
+#link("https://www.cof.orst.edu/cof/wse/faculty/Nairn/papers/XPICPaper.pdf")[A new method for material point method
+particle updates that reduces noise and enhances stability]. Comput. Methods Appl. Mech. Eng. 318, 724-738. DOI
+10.1016/j.cma.2017.01.035.
