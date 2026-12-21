@@ -51,7 +51,8 @@
 
 namespace fluidity::pressure {
 
-// The one acceptance limit of a pressure solve. The joint solve of viscosity and gas use it too.
+// The one acceptance limit of a pressure solve. The joint solve of viscosity (viscosity::SolveViscosityAndPressure) and
+// gas use it too.
 struct SolveSettings {
   int max_iterations = 256;
   // 1/s. The largest |volume error| of a cell per second, over its filled_volume.
@@ -81,6 +82,8 @@ struct FlowImbalanceReport {
 };
 
 // The arrays SolvePressure writes: the try copies of the step, bound to the equations' grid version.
+// viscosity::SolveViscosityAndPressure, the joint solve of a viscous scene, writes the same arrays and sets step_try
+// the same way; it is called in place of SolvePressure, so a reader of these arrays does not know which one ran.
 //
 // The two spans hold one value for each blocking-material face and each sealed gas blob of the equations; a solve of
 // equations with neither takes empty spans.
@@ -94,6 +97,8 @@ struct SolvedArrays {
   // blobs' offset), an unsolved end at 0. The size must
   // equal PressureEquations::blocking_material_face_count (kBadInput otherwise). Written after the check passes and
   // not before; on a failure it holds no valid value.
+  // In viscosity::SolveViscosityAndPressure each entry is instead the solved velocity of the near material face that
+  // points at the blocking face (the face's own unknown of the joint solve), not the formula above.
   // NOLINTNEXTLINE(readability-redundant-member-init): the empty default lets a designated initializer leave it out.
   std::span<double> blocking_material_velocity_after_pressure{};
   // Pa above the atmosphere at the step end, one for each SealedGasBlob in input order: (right side + the sum of g p)
@@ -104,7 +109,8 @@ struct SolvedArrays {
   std::span<double> sealed_gas_pressure{};
   // The validity mark: the equations' step_try (PressureEquations::step_try) once SolvePressure
   // has written every array above and its check passed; 0 from the start of the call and after any failure. A reader
-  // fails with kWrongStageOrder on 0 or on another try.
+  // fails with kWrongStageOrder on 0 or on another try. viscosity::SolveViscosityAndPressure sets it the same way,
+  // after it has also written its ViscousCouplingArrays.
   std::uint64_t step_try = 0;
 };
 
