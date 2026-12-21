@@ -5369,6 +5369,278 @@ memory of the GPU.
     loads, sweeps and bytes in each direction in the `SolveCopyReport`.]),
 )
 
+= Viscosity: drag and pressure in one solve <sec-viscosity>
+
+Syrup resists being deformed. Two neighbouring parts of it that move differently drag on each other until they move
+together, and a liquid that only pressure pushes has no such drag. This part of the paper says how the drag is
+measured on the grid, what each measurement weighs, and how solids and the liquid surface enter. The drag is solved
+together with the pressure, as Larionov, Batty and Bridson [9] do: at a liquid surface, and between two liquids of
+different viscosity, the drag and the pressure balance each other, so neither can be found first. A scene with a
+viscous ingredient runs this joint solve instead of `SolvePressure`. @sec-viscosity-rate-points says where the
+measurements sit and what they weigh, @sec-viscosity-solids what they read beside a solid, and
+@sec-viscosity-surface what changes at the liquid surface and between two liquids.
+
+*Why the whole deformation rate.* The drag cannot be a smoothing of each velocity part on its own. Take a liquid that
+turns as one body, $bold(u) = omega (-y, x, 0)$. Every part of it moves, but nothing is stretched or sheared, so
+there must be no drag. Three separate smoothings of $u_x$, $u_y$ and $u_z$ would damp this turn. What the drag
+depends on is the symmetric part of the velocity gradient, the deformation rate:
+
+$ D_(a a) = (partial u_a) / (partial x_a), quad
+  D_(a b) = 1 / 2 ((partial u_a) / (partial x_b) + (partial u_b) / (partial x_a)), $ <eq:deformation-rate>
+
+in 1/s, with $a$ and $b$ two different axes. The first is the stretch along axis $a$, the second the shear between
+two axes. For the turn above, $D_(x y) = (-omega + omega) \/ 2 = 0$, and so are the others: a turn loses nothing. The
+antisymmetric part of the gradient, the turn itself, never enters.
+
+*The equations.* The power that a liquid of viscosity $mu$ loses to drag in a volume $V$ is $2 mu V$ times the sum of
+the squares of all entries of $D$. Of the nine entries, three are stretches and the six off the diagonal are three
+shears, each counted twice. So the power is the sum over measurements: each stretch has the weight $W = 2 mu V$, in
+kg m²/s, each shear $W = 4 mu V$, and a measurement with the rate $r$ loses $W r^2$. A *rate point* is one such
+measurement: a stretch or a shear at one place, written as a sum over face velocities,
+
+$ r_s = sum_f c_(s f) u_f + g_s, $
+
+with $c_(s f)$ in 1/m the coefficient of face $f$ and $g_s$ in 1/s the part of the rate that known velocities fix:
+`rate_from_solids`. Written for all faces, $bold(r) = E bold(u) + bold(g)$, and the power lost is $sum_s W_s r_s^2$,
+never negative, and 0 for any rigid motion because every $r_s$ is then 0. The drag force on the faces is the push of
+this energy, $-E^T W (E bold(u) + bold(g))$. Taken at the velocity at the end of the step (backward Euler, so that the
+step is stable for any $Delta t$), and joined to the pressure of @sec-pressure, it gives the two equations
+
+$ (M + Delta t thin E^T W E) bold(u) = M bold(u)_"before" + \
+  Delta t thin A (p_"low" - p_"high") + \
+  Delta t thin A p_"given" - Delta t thin E^T W bold(g), \
+  D bold(u) + b = C (p - p_"carried"). $ <eq:viscosity-equations>
+
+The first is a balance of momentum, in kg m/s, at every solved face. $M$ is the diagonal of the `face_inertia` of each
+face, $bold(u)_"before"$ the `velocity_before_pressure`, $A$ the open area of the face, and $p_"low" - p_"high"$ the
+difference of the pressures of its two ends. $p_"given"$ is what the pressure difference gets from outside the solve:
+the `reference_pressure` of an air end and the jump of surface tension (@sec-pressure). The second is the balance of
+volumes of @eq:pressure: $D bold(u) + b$ is the `flow_imbalance` of the new velocity, with $b$ the flows that are
+given (the `solid_volume_rate` and the `added_volume_rate`), and $C$ the `squeeze_allowance`. Nothing in the second
+equation knows of viscosity, and nothing in the first knows how the pressure is found; the solve of both is the
+business of the joint solve.
+
+== Where the rate points sit <sec-viscosity-rate-points>
+
+Every cell with liquid in it has three stretch points, one for each axis, at its centre, and a liquid quarter for each
+of the four edges of each of the three axis pairs, twelve in all, which become shear points. A rate point has one of
+three kinds: `kStretch` for a *stretch point*, `kEdgeShear` for an *edge shear point* at a cell edge that cells of one
+size share, and `kFittedShear` for a *fitted shear point* at a cell centre, found from a local fit. The steps below
+are those of @proc-build-rate-points.
+
+*The viscosity of a cell.* Each cell with `filled_volume` above 0 has the viscosity of its mixture: the mean of the
+viscosities of its ingredients, weighted by the share of its liquid that each ingredient holds
+(`ingredient_volume / current_volume`), in Pa s. A cell that holds liquid but no volume of an ingredient (it has no
+particle liquid) takes the viscosity of the touching cell with volume that has the lowest `CellId`, and 0 when none
+touches it.
+
+*Stretch points.* A stretch point reads the two sides of the cell along its axis, up to four face pieces on a side
+where the cell is bigger than its neighbours. The coefficient of a face piece is $plus.minus "open_area" \/
+"open_volume"$ in 1/m, with $+$ on the high side. The divisor is the open volume of the cell, the part that no solid
+blocks, so a cell cut by the liquid surface or by a solid keeps the exact derivative; on a full cell of width $h$ it is
+$h^2 \/ h^3 = 1 \/ h$. The weight is $2 mu V$ with the cell's viscosity and its `filled_volume`. A solid that moves
+through the blocked area of a piece adds $plus.minus "solid_volume_rate" \/ "open_volume"$ to `rate_from_solids`, with
+the `solid_volume_rate` of the very face piece that the `flow_imbalance` adds; so a liquid at rest beside a moving
+solid shows no stretch that the pressure does not see.
+
+The two parts agree in a fixed sign, which the code checks. The `flow_imbalance` of @eq:flow-imbalance is inflow minus
+outflow, and the stretch of a cell is outflow minus inflow, divided by its volume. In every cell with an equation,
+
+$ "flow_imbalance" = - "open_volume" dot (r_x + r_y + r_z), $ <eq:stretch-invariant>
+
+with the three stretch rates $r_x$, $r_y$, $r_z$ including their `rate_from_solids`, and with no squeeze term. Take one
+cell with a flow of 1 m/s into its low side through an open area of 1 m² and nothing out of its high side. Its
+`flow_imbalance` is $+1$ m³/s, and its stretch rate along that axis is $(0 - 1) \/ "open_volume"$: the sign of the
+invariant is the minus.
+
+*Shear points.* Each cell, each pair of axes (XY, XZ, YZ) and each of the four edges of that pair give one *liquid
+quarter*, the two cell eighths at the edge. An edge is shared by four cells, found by `FindCellsAroundEdge`, and
+their four quarters are what an edge shear point weighs. Which kind of point a quarter gets is decided by the cells
+around its edge:
+
+An *edge shear point* is made when the cells around the edge have one size and no cell at the edge is crossed by a
+solid (@sec-viscosity-solids). It is built once, by the touching cell with the lowest `CellId`. Its weight is $4 mu V$
+with $V$ the volume of the four liquid quarters and $mu$ their volume-weighted harmonic mean, so that
+
+$ W = 4 V^2 / (sum_i V_i \/ mu_i), $
+
+summed over the quarters that hold liquid; it is 0 when one of them has no viscosity. The mean is harmonic because
+layers of liquid in series carry the same shear stress, so their rates add and their viscosities combine as
+resistances do (Batty and Bridson [8] weigh by volume in the same way). A zero weight gives no rate point. Otherwise
+the liquid quarters must connect through open faces, or the build fails with `kLiquidAtEdgeNotConnected`. The shear is
+the mean of two derivatives, $partial u_a \/ partial x_b$ and $partial u_b \/ partial x_a$, and each is the
+difference of a pair of faces that lie one cell width $h$ apart across the edge, so the four faces have the
+coefficients $minus.plus 0.5 \/ h$ (the factor 0.5 is the one half of @eq:deformation-rate). A face of a pair that
+cannot be read is replaced as @sec-viscosity-solids and @sec-viscosity-surface say.
+
+A *fitted shear point* is made for a quarter where the cells around the edge differ in size, or where a cell at the
+edge is crossed by a solid. The quarter joins the fitted shear point of its cell for that axis pair, whose weight is
+$4 mu V$ with $mu$ the cell's viscosity and $V$ the liquid volume of the quarters that joined. The point reads the
+velocity near the centre of its cell by a linear fit, and the fit is that of the nearby faces of
+@sec-nearby-faces: the faces `FindNearbyFaces` lists at the cell centre, each at its `liquid_covered_open_centre`. Of
+these candidates four are chosen, so that the linear change of velocity through them is exact. The candidates are put
+in order of their squared offset from the centre, in cell widths squared, ties by the lower `FacePlaceIndex`. The
+first is the base. The second is the first whose squared distance from the base is at least $10^(-4)$. The third is the
+first whose squared cross product with the second's offset (both offsets taken from the base) is at least $10^(-4)$.
+The fourth is the first whose triple product with those two offsets is at least $10^(-4)$ in size. When no four exist
+the build fails with `kTooFewNearbyFaces`. The fit gives the change of each face velocity along each axis with four
+coefficients, and the rate point is half the sum of the two derivatives of the pair, as in @eq:deformation-rate. A
+fitted shear point reads one list of faces by index; it never builds an array of all the positions it may read.
+
+*Order.* The rate points are put in the order of the cell block of their cell, then the ascending `CellId`, then
+the kind, then the axis pair, then the quarter (0 to 3), and they are kept grouped by block, with a begin offset for
+each block. The order is built as a count for each cell, an exclusive prefix sum, and a write, so no step depends on
+timing (@sec-stable-order). Inside one rate point the coefficients are in the order of the `FacePlaceIndex`. Each
+stored coefficient is $sqrt(Delta t dot W) c$: the operator $E^T W E$ is then the product of a matrix with its own
+transpose, so it is symmetric, and its diagonal and its use read the same numbers. A second list, the *list by face*,
+holds for each face the pairs of a rate point index and a coefficient, ordered by the rate point index. Applying the
+operator is then two gathers, one over the faces of each rate point and one over the rate points of each face, with
+no sum across threads and so no floating-point atomic.
+
+*The check.* Faces that are given are not solved. Their velocity times their coefficient moves into
+`rate_from_solids` and their stored coefficient becomes 0. In a shear point the given faces are the solid-flow faces
+of @sec-viscosity-solids, at their solid flow. In a stretch point a face piece whose `face_inertia` is 0 is given at its
+`velocity_before_pressure`: these are the air faces of a surface cell whose centre lies in air
+(@sec-viscosity-surface); a closed piece has the coefficient 0. A last test finds every weight, coefficient and
+`rate_from_solids` finite, or the build fails with `kNotFinite`.
+
+#procedure(
+  [`BuildRatePoints`, the rate points of one try],
+  <proc-build-rate-points>,
+  breakable: true,
+  inputs: [the geometry of the try (`GeometrySnapshot`), the amounts of liquid ingredient in each cell, the solids
+    with their slip lengths, the `face_inertia` and the `velocity_before_pressure` of every face, and the step
+    duration.],
+  outputs: [the rate points of the try in the order of step 4, their coefficients, the list by face, the viscosity of
+    each cell, and the buffers' mark set to the try of the geometry.],
+  fails: [`kWrongStageOrder` or `kWrongGridVersion` for inputs of another try or grid; `kLiquidAtEdgeNotConnected`,
+    `kTooFewNearbyFaces` and `kNotFinite` as above.],
+  ([Cell viscosity], [For every cell with `filled_volume` above 0, take the mixture viscosity of its ingredients by
+    their share of the cell's liquid. A cell with liquid and no ingredient volume takes the viscosity of the touching
+    cell with volume and the lowest `CellId`, or 0.]),
+  ([Stretch points], [For every cell with `filled_volume` above 0, make a stretch point for each axis from its
+    face pieces, with the coefficient open area over open volume, the high side positive. Add the flow of the blocked
+    area to `rate_from_solids`. Give it the weight 2 times the viscosity times the `filled_volume`. A surface cell
+    whose centre lies in air keeps its stretch points.]),
+  ([Shear points], [For every cell, axis pair and edge, take the cell's liquid quarter and the cells around the
+    edge. Make an edge shear point when they have one size and none is crossed by a solid, with the harmonic weight
+    and the face pairs of @sec-viscosity-solids and @sec-viscosity-surface. Otherwise let the quarter join the cell's
+    fitted shear point, with four chosen face positions and at most one solid point.]),
+  ([Order], [Sort the rate points by block, `CellId`, kind, axis pair and quarter, keeping the coefficients of each by
+    `FacePlaceIndex`. Store the factor $sqrt(Delta t dot W)$ times each coefficient and make the list by face.]),
+  ([Check], [Move the velocity times the coefficient of every given face into `rate_from_solids`, with the stored
+    coefficient 0, and test that every weight, coefficient and `rate_from_solids` is finite.]),
+)
+
+== Solids <sec-viscosity-solids>
+
+A viscous liquid sticks to a solid: the liquid touching the solid moves with it, and the drag between that liquid and
+the rest is a shear. The solid is therefore a source of known velocities for the rate points beside it. A solid may
+instead let the liquid slip along its surface by a *slip length*, a length in m beyond the surface at which the
+velocity of the liquid would match the solid's (the Navier condition, a stress of $mu \/ lambda$ times the slip
+speed). A slip length of 0 is sticking, and $+infinity$ is a free slip, with no shear force at all.
+Each solid has one slip length, `solid_slip_length` in m; the domain box is one solid with one value for all its closed
+sides, and a side that needs another value is its own fixed solid with its own entry. Free solids and blocking
+materials always stick, and their velocities are unknowns of the joint solve (@sec-coupled-solve).
+
+*A cell crossed by a solid.* A cell is *crossed by a solid* when the share of its volume that is open,
+`open_volume / cell_volume`, or the share of the open area of one of its face pieces, lies strictly between
+`kSolidPlaneTolerance` and $1 - $`kSolidPlaneTolerance`, with `kSolidPlaneTolerance` $= 10^(-9)$. The test reads the
+pressure geometry only, so pressure and viscosity see the same solids. A tilted or round solid crosses the cells it
+passes through, and so does a flat solid that lies parallel to the cell faces but not on their planes. A plane within
+`kSolidPlaneTolerance` times the cell width of a cell face plane lies on it and crosses no cell.
+
+*Which faces a point reads: closed, read, missing.* A face piece is *closed* when its open area is at most
+`kSolidPlaneTolerance` times its area. A face of a pair that an edge shear point wants is a *read face* when it is
+solved (its `face_inertia` is above 0 and it is not closed) or when it is a *solid-flow face*: a closed face piece
+whose ends are `kLiquidToSolid` and whose centre lies within `kSolidPlaneTolerance` times the cell width of the surface
+of a fixed solid, a driven solid, or the domain box. A solid-flow face is given at the flow of the solid through it,
+`solid_volume_rate` divided by its area, which is the one value that the pressure takes for the velocity of a closed
+face. A face is a *missing face* by the first of these tests that holds, in this order:
+
+(m1) it has no face place, beyond the grid; (m2) it is a near material face, a blocking material whose face velocity is
+an unknown of the joint solve; (m3) its centre lies in or on a free solid, within `kSolidPlaneTolerance` times the
+cell width of its surface; (m4) it is not read, that is closed or with `face_inertia` 0 and not a solid-flow face (in
+air with no liquid at either end, or inside a fixed or driven solid).
+
+If one face of a pair is missing, a near material face (m2) takes the material's surface on the face plane between the
+pair, at the distance $h \/ 2$ from the read face: the coefficients are $minus.plus 1 \/ h$ on the read face and
+$plus.minus 1 \/ h$ on the unknown velocity of the material's face (@sec-coupled-solve). A face missing by (m1), (m3) or
+(m4) takes rule (a) and then rule (b) (@sec-viscosity-surface). If both faces are missing, rule (b) applies.
+
+*Rule (a): a solid on the face plane.* Let $P$ be the read face of the pair, $F$ the missing face, $h$ the distance of
+the pair (the cell width) and $Q$ the middle of $P$ and $F$, a point of the plane between them. No cell at the edge is
+crossed by a solid, so a solid that the pair meets has a face on that plane. The candidates are the faces of the solids
+whose axes are the world axes up to quarter turns (boxes, also free boxes, flat solids, plates, the closed sides of the
+domain box, and the two flat ends of a cylinder whose axis is a world axis), each from its pose and `half_size`. A face
+counts when it is perpendicular to the axis of the pair, its out-of-solid normal points from $F$ toward $P$, its plane
+lies within `kSolidPlaneTolerance` times $h$ of $Q$, and $Q$ lies within its extent on the two other axes, each extent
+widened by the same tolerance (for a cylinder end: within the radius plus the tolerance of the axis). The round side
+of a cylinder is no candidate: a cell beside it is crossed and gets fitted points. The lower solid index wins a tie.
+When no face counts, rule (b) applies.
+
+The solid's surface is at the distance $d = h \/ 2$ from $P$, always. The coefficient on $P$ is
+$ minus.plus thin 0.5 / sqrt(d (d + lambda)), $ <eq:slip-coefficient>
+with $lambda$ the slip length of the solid; and the velocity $v$ of the solid at $Q$ times the opposite coefficient
+goes to `rate_from_solids`. For a solid that sticks, $lambda = 0$ and the coefficient is $0.5 \/ d = 1 \/ h$: with
+$h = 0.01$ m, $u_P = 0.2$ m/s and $v = 0$ the rate is $(u_P - v) \/ h = 20$ 1/s, which is half of the velocity change
+over the distance $d = 0.005$ m, as @eq:deformation-rate wants.
+
+*Why the root.* The weight of the point holds the liquid volume $V = A d$ between $P$ and the surface, with $A$ the area
+of the surface that the point stands for. A point with the coefficient $c$ on $P$ and $-c$ on the solid has the rate
+$c (u_P - v)$, so its force on $P$ is $W c^2 (u_P - v)$. With $W = 4 mu V$ and @eq:slip-coefficient,
+$ W c^2 = 4 mu A d dot 0.25 / (d (d + lambda)) = (mu A) / (d + lambda), $
+so the force is $mu A (u_P - v) \/ (d + lambda)$: the stress of the straight profile through $P$ and a solid surface
+that lies $lambda$ farther away, which is the slip length (the surface displaced by $lambda$). The power lost, $W c^2
+(u_P - v)^2 = mu A (u_P - v)^2 \/ (d + lambda)$, is exactly the sum of two parts. With $s = (u_P - v) \/ (d + lambda)$,
+the bulk liquid between $P$ and the surface loses $mu A d s^2$, and the slip, with the stress $(mu \/ lambda) (lambda
+s)$ on the speed $lambda s$, loses $(mu \/ lambda) A (lambda s)^2$; their sum is $mu A s^2 (d + lambda)$. The simpler
+coefficient $0.5 \/ (d + lambda)$, which is the rate of the profile, gives the force $mu A d (u_P - v) \/ (d +
+lambda)^2$, low by the factor $d \/ (d + lambda)$: it acts as a slip length $2 lambda + lambda^2 \/ d$, and a $lambda$
+of one cell width acts as four. So the stored rate at a slipping solid is an energy measure and not the shear rate;
+the two agree at $lambda = 0$. For $lambda = +infinity$ the coefficient is exactly 0 (in IEEE arithmetic the root of
+infinity is infinity, and $d = h \/ 2 > 0$), the point reads nothing from the solid, and the liquid slides freely.
+The term is a positive boundary term of the power $sum W r^2$, so the operator stays symmetric and positive definite.
+
+*A solid across cells: the fitted point and its solid point.* A cell crossed by a solid gets fitted shear points, and
+the solid enters the fit as one more position with a known velocity, the *solid point*, besides at most 216 faces. The
+faces of the fit are the faces that are read (solved faces and solid-flow faces; a missing face never enters). The
+solid of the solid point is the nearest solid of finite slip length seen from the centre of the solid surface that the
+liquid in the cell touches, `liquid_covered_solid_centre`, within one cell width of it; a cell with no
+`liquid_covered_area` looks from its own centre. No such solid, or only solids of slip length $+infinity$ near, give no
+solid point and no stick term, and the fit uses faces only. The point is the surface point of that solid, moved by
+$lambda$ farther into the solid along its normal, with the solid's velocity at the surface point. It is sorted among
+the candidates by its surface point before the move, so that a large slip length does not push it out of the four
+chosen positions; the fit and its tests read the moved point. The centre of the covered surface is not used for the
+point itself, because in an edge or a corner cell it lies off every solid. The fit with a finite slip length is first
+order, and its force is not the exact one above. The known velocities of the fit go to `rate_from_solids`.
+
+== The liquid surface and other materials <sec-viscosity-surface>
+
+Rate point weights use liquid volume, so air carries no drag, and the surface of the liquid is free of viscous force
+without any extra equation. The pressure equations hold the pressure of the air and the jump of surface tension there,
+and solving both together is what gives the complete condition at the surface: the drag plus the pressure equals the
+outside pressure (Batty and Bridson [8]; the open areas are those of the pressure, as in Batty, Bertails and Bridson
+[21]). No term of viscosity is stored in the jump between two liquids (`MaterialBoundary` has none).
+
+*A surface cell whose centre is in air.* A cell can hold liquid below its centre while the centre itself is in air. It
+is `kAir`, with `filled_volume` above 0 and no equation of its own in the pressure. It keeps its three stretch points,
+so the liquid in it keeps its drag. Its face pieces that lie in air have `face_inertia` 0 and are given at their
+`velocity_before_pressure` (step 5 of @proc-build-rate-points). @eq:stretch-invariant is a statement about cells with
+an equation, so it does not apply to such a cell.
+
+*Rule (b): the surface beyond.* At a missing face with no solid to give rule (a), the edge shear point takes the
+nearest face pair that shares an open connection with the edge, the smallest squared offset first and ties by the lower
+`FacePlaceIndex`, with both faces read. Nothing is read from the air beyond the surface, so the surface adds no shear.
+
+*Between two liquids and in a mixture.* The weight of an edge point between two viscosities is the volume-weighted
+harmonic mean above, and the stretch weights differ from cell to cell. A cell with several ingredients has the mean
+viscosity of its liquid. A liquid ingredient is viscous exactly when its viscosity is above 0, and the step decides
+this once for the run. Snow has no viscosity and answers deformation through the internal force; a blocking material
+enters the solve through its face masses (@sec-coupled-solve). Gas has no viscosity: gas marker sets are not passed to
+the cell amounts, so gas never enters the viscosity of a cell, and a sealed gas blob next to the liquid is an unknown
+of the joint solve. Fixed and driven solids give known velocities (@sec-viscosity-solids).
+
 // Every floating figure and procedure is placed before the references start.
 #place.flush()
 
