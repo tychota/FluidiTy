@@ -1,0 +1,19 @@
+docs/superpowers/sdd/resume-card-viscosity.md
+  s_3c9d154010e85d::t_2b3ca86232cdcd 87-90
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b5d8da1a6b8462b8a0b33fcb5ea0dd9d0ac1f569",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "unknown"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
