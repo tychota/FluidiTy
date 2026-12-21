@@ -1,6 +1,6 @@
 """Runs every check a commit must pass, in order, and prints one line per check.
 
-Usage: uv run python tools/check_commit.py [--speed quick|commit|full] [--only format|rules|message|cpu|tidy|paper|proof|cuda]
+Usage: uv run python tools/check_commit.py [--speed quick|commit|gpu|full] [--only format|rules|message|cpu|tidy|paper|proof|cuda]
        [--allow-dirty] [--no-cache]
 
 The gate checks what will be committed. Before any step it reads `git status`: an untracked file or an unstaged
@@ -42,21 +42,18 @@ The speed (--speed, default commit):
           `NOT RUN <step> (quick)`, so a quick pass is never read as a full one. An untracked file is a changed file,
           but the gate stops at `FAIL tree` for one unless --allow-dirty is given, so it selects modules only then.
           With --only, quick runs the named step in full (every module's unit and functional tests, both presets);
-          `--speed quick --only cuda` builds the preset linux-release-cuda-one-arch, as at commit speed (cuda_preset
+          `--speed quick --only cuda` builds the preset linux-release-cuda-one-arch, as `--speed gpu` does (cuda_preset
           gives the four-architecture linux-release-cuda only at full speed).
-  commit  before each commit: every step below, with the parallel tests and the tidy cache. The cuda step is lighter:
-          it builds the preset linux-release-cuda-one-arch (one CUDA architecture, 86-real, the oldest target, in its
-          own build tree), and it runs only when the commit changes a file the CUDA build reads directly
-          (changes_cuda_inputs): a .cu or .cuh file; a file whose name contains `gpu` (*_gpu.*, *.gpu.test.*,
-          *.gpu_compile.test.cu, *no_gpu*); a .cc or .h file that names FLUIDITY_HAS_GPU; any CMakeLists.txt, .cmake
-          file or CMakePresets.json; a build file at the repository root (conanfile.py, conan.lock, pyproject.toml, uv.lock);
-          tools/check_commit.py, tools/run_tidy.py, tools/gpu_tidy_known_findings.txt; anything under
-          tools/cuda-container/. Otherwise it prints `NOT RUN cuda (commit speed: no file the CUDA build reads directly
-          changed; run by --speed full)` and the gate still passes. The cost: a shared .h change that breaks nvcc is
-          caught at the next device commit or at the full gate before the push. The commit is the staged and untracked
-          changes, or HEAD itself on a clean tree; when git cannot list its files, or it has none, the step runs, and a
-          .cc or .h file that cannot be read counts as naming FLUIDITY_HAS_GPU. The other tools/*.py files do not
-          count. --only cuda at commit speed runs the step on the one-architecture tree, whatever the commit changed.
+  commit  before each commit: every step below, with the parallel tests and the tidy cache, except cuda. The cuda step
+          does not run at commit speed, whatever the commit changes: it prints
+          `DEFERRED cuda (commit speed; run by --speed gpu or --speed full)` and the gate still passes. The .cu and .cuh
+          files still go through format, rules and every host-side check. The GPU tidy and the build of the CUDA
+          sources belong to the cuda step, so they wait for it. The cost: a break that only nvcc sees is caught by the
+          CUDA check that follows a device task (`--speed gpu`) or by the full gate before the push.
+          `--only cuda` at commit speed runs the step on the one-architecture tree, as before.
+  gpu     the cuda step alone, on the preset linux-release-cuda-one-arch (one CUDA architecture, 86-real, the oldest
+          target, in its own build tree); the other steps do not run. It is `--only cuda` at quick or commit speed.
+          Device work compiles its GPU code with it.
 The `message` step checks the messages of the commits a push would send (tools/check_message.py): every commit of
 `@{upstream}..HEAD`, or HEAD alone when the branch has no upstream or nothing is unpushed. It runs when the working
 tree has no change, that is, when the gate checks commits already made; otherwise it prints
@@ -64,7 +61,7 @@ tree has no change, that is, when the gate checks commits already made; otherwis
 checked. Quick leaves it out. The message of the commit being made is checked before the commit exists by the
 `commit-msg` hook of tools/hooks (see AGENTS.md "Commands").
   full    before a push, and in CI: commit with --no-cache, so tidy checks every file, and the cuda step always runs, on
-          the preset linux-release-cuda (all four architectures). The two CUDA build trees stay warm side by side in the
+          the preset linux-release-cuda (all four architectures). It is the only speed allowed before a push. The two CUDA build trees stay warm side by side in the
           container's volume (out/build/<preset>), so alternating the speeds rebuilds neither.
 --only <step> runs that step at any speed; a step that quick leaves out runs in full when named.
 
@@ -106,6 +103,10 @@ The steps, in order:
           (all its TESTs run in one process); a functional entry has no 50/200 ms limit, and the step prints
           `NOTE functional tests run: <n> gtest tests in <m> programs (one ctest entry each)`, counted from the XML
           report each program writes (out/build/<preset>/gtest_reports/), for each preset that ran functional tests.
+          Before the debug preset builds anything, the step reads every tracked .cc, .cu, .h and .cuh file under src/
+          and tests/ for a library name that the libc++ of CI's macOS image (macos-15, Xcode 16.4) lacks, listed in
+          NAMES_MISSING_FROM_MACOS_LIBCXX (std::ranges::iota); comments are not read. A hit fails the step in
+          seconds: `FAIL cpu <debug preset>: not in CI's macOS libc++ (macos-15, Xcode 16.4): <name> at <path>:<line>`.
   tidy    check that the clang-tidy on PATH is the pinned version, then clang-tidy, with the compile commands of the
           debug preset, over every tracked .cc file under src/ and tests/ that the CPU build compiles, and over each
           header-alone file (header_check/), so every header is checked by itself. A .cc file that only the CUDA
@@ -129,7 +130,7 @@ The steps, in order:
           `FAIL proof: lake is not installed`. It is not in `quick`. The proof covers exact real numbers, not
           rounding (design 5.5).
   cuda    build the CUDA image, then, inside a container, build everything of the preset the speed picks
-          (linux-release-cuda-one-arch at quick and commit speed, linux-release-cuda at full speed; cuda_preset), run
+          (linux-release-cuda-one-arch at quick, commit and gpu speed, linux-release-cuda at full speed; cuda_preset), run
           clang-tidy over the .cc files that only the CUDA build compiles (the list CMake writes to
           gpu_only_sources.txt), run tools/run_tidy.py, with the same cache, over the host .cc files that name
           FLUIDITY_HAS_GPU (the debug tidy step never reads their GPU branches), and run the tests labelled cpu and
@@ -179,10 +180,12 @@ STEP_NAMES = ("format", "rules", "message", "cpu", "tidy", "paper", "proof", "cu
 CUDA_IMAGE = "nvidia/cuda@sha256:a3f014424ccc86cf66c84d700d2896491424205dd9457e3116ed4f0e96381311"
 CUDA_BUILD_IMAGE = "fluidity-cuda-build"
 CUDA_OUT_VOLUME_PREFIX = "fluidity-cuda-out"
-# The cuda step builds the one-architecture preset at commit speed and the four-architecture one at full speed. Each has
-# its own build tree in the container's volume (out/build/<preset>), so neither is rebuilt when the speeds alternate.
+# The cuda step builds the one-architecture preset when it is asked for at commit or gpu speed (--speed gpu, --only
+# cuda) and the four-architecture one at full speed. Each has its own build tree in the container's volume
+# (out/build/<preset>), so neither is rebuilt when the speeds alternate. Commit speed does not run the step.
 CUDA_FULL_PRESET = "linux-release-cuda"
 CUDA_COMMIT_PRESET = "linux-release-cuda-one-arch"
+CUDA_DEFERRED_REASON = "commit speed; run by --speed gpu or --speed full"
 # The repository as the container sees it.
 CONTAINER_SOURCE_ROOT = "/src"
 # Printed by the container for each file of the CUDA build's compile commands.
@@ -200,7 +203,7 @@ EXIT_CODES_HELP = (
     "1 = a check failed; 3 = quick speed and every check that ran passed, which is not the commit gate "
     f"(the last line printed is '{QUICK_ONLY_LINE}')"
 )
-SPEED_NAMES = ("quick", "commit", "full")
+SPEED_NAMES = ("quick", "commit", "gpu", "full")
 DEFAULT_SPEED = "commit"
 # A change to one of these files, or under src/ outside a module folder, or under cmake/, can change any module.
 TOP_LEVEL_BUILD_FILES = frozenset(
@@ -280,24 +283,16 @@ def notes_since_arguments(base: str) -> str:
     return f"--notes-since {base} --json {NOTES_JSON.as_posix()}"
 
 
-# The files the CUDA build reads directly: a commit that changes none of them is not run through the cuda step at commit
-# speed (see changes_cuda_inputs); the full speed runs it for every push. A shared .h that breaks nvcc is therefore
-# caught at the next device commit or at the full gate. The rule, from the files that have a device side: a .cu or
-# .cuh file; a file whose name contains `gpu`; a .cc or .h file that names FLUIDITY_HAS_GPU (read from the working
-# tree); a CMake file (any CMakeLists.txt, any .cmake file, CMakePresets.json); a build file at the repository root; the tools that
-# the container runs (tools/check_commit.py holds its script; it runs tools/run_tidy.py with
-# tools/gpu_tidy_known_findings.txt) or builds from (tools/cuda-container/). The other tools/*.py files, the docs and
-# the paper are not read by the step.
-CUDA_INPUT_SUFFIXES = (".cu", ".cuh", ".cmake")
-CUDA_INPUT_NAMES = frozenset({"CMakeLists.txt", "CMakePresets.json", "CMakeUserPresets.json"})
-CUDA_INPUT_PATHS = TOP_LEVEL_BUILD_FILES | frozenset(
-    {"tools/check_commit.py", "tools/run_tidy.py", "tools/gpu_tidy_known_findings.txt"}
-)
-CUDA_INPUT_FOLDERS = ("tools/cuda-container/",)
-CUDA_GPU_MACRO = "FLUIDITY_HAS_GPU"
-CUDA_SKIPPED_REASON = "commit speed: no file the CUDA build reads directly changed; run by --speed full"
-
 CPP_PATTERNS = ("*.cc", "*.h", "*.cu", "*.cuh")
+
+# CI's macOS job builds with the libc++ of Xcode 16.4 (LLVM 19) on the image macos-15 (.github/workflows/checks.yml,
+# "Select the compiler (AppleClang from Xcode 16.4)"). A library name that this libc++ lacks compiles on Linux and
+# fails only in CI, so the cpu step looks for the names listed here before it builds. Each entry needs a source.
+# std::ranges::iota (C++23, P2440R1): missing from that libc++; the CI failure of
+# tests/pressure/air_pockets_steps_in_every_thread_order.test.cc, and the comments in
+# tests/base/stable_order_steps_in_every_thread_order.test.cc and src/fluidity/grid/border_block_steps.test.cc, say so.
+MACOS_CI_IMAGE = "macos-15, Xcode 16.4"
+NAMES_MISSING_FROM_MACOS_LIBCXX = ("std::ranges::iota",)
 # The sources a build compiles; every tracked one must be in the CUDA build.
 COMPILED_PATTERNS = tuple(f"{folder}/*{suffix}" for folder in SOURCE_FOLDERS for suffix in (".cc", ".cu", ".h", ".cuh"))
 HEADER_EXTENSIONS = (".h", ".cuh")
@@ -353,7 +348,7 @@ ctest --test-dir /out/build/{preset} --parallel "$(nproc)" -L '^(cpu|no_gpu)$' -
 
 
 def cuda_preset(speed: str) -> str:
-    """The preset the cuda step builds at `speed`: one architecture at commit speed, four at full speed."""
+    """The preset the cuda step builds at `speed`: four architectures at full speed, one at every other speed."""
     return CUDA_FULL_PRESET if speed == "full" else CUDA_COMMIT_PRESET
 
 
@@ -396,8 +391,9 @@ class Check:
     in_quick: bool = True
     # Answers why the line cannot run now, as `NOT RUN <title> (<reason>)`, or None when it can.
     unavailable_reason: Callable[[], str | None] = lambda: None
-    # Answers why the line is left out without failing, as `NOT RUN <title> (<reason>)` and a passing gate, or None.
-    skip_reason: Callable[[], str | None] = lambda: None
+    # Answers why the line is left to another speed without failing, as `DEFERRED <step> (<reason>)` and a passing gate,
+    # or None.
+    deferred_reason: Callable[[], str | None] = lambda: None
 
 
 # A line of the failed compile that names one block outside the text area: `page 31: equation (4) is 381 pt wide, and
@@ -408,6 +404,18 @@ _BLOCK_OVERFLOW_LINE = re.compile(r"^page \d+: .+ is \d+ pt (?:wide|tall), and t
 def block_overflow_findings(compile_output: str) -> list[str]:
     """The blocks that the paper's overflow check named in the output of a failed compile, in the order printed."""
     return [line for line in compile_output.splitlines() if _BLOCK_OVERFLOW_LINE.match(line)]
+
+
+def names_missing_from_macos_libcxx(source_text: str) -> list[tuple[int, str]]:
+    """The 1-based line numbers and names, in line order, where `source_text` uses a name of
+    NAMES_MISSING_FROM_MACOS_LIBCXX. The text after `//` on a line is a comment and is not read."""
+    found: list[tuple[int, str]] = []
+    for number, line in enumerate(source_text.splitlines(), start=1):
+        code = line.split("//", 1)[0]
+        for name in NAMES_MISSING_FROM_MACOS_LIBCXX:
+            if re.search(rf"(?<![\w:]){re.escape(name)}\b", code):
+                found.append((number, name))
+    return found
 
 
 def container_platform() -> str:
@@ -461,33 +469,6 @@ def sources_not_compiled(tracked: Sequence[str], compiled_output: str, preset: s
             include_path = str(Path(path[len(header_check_root) :]).with_suffix(""))
             compiled.add("src/" + include_path)
     return [path for path in tracked if path not in compiled and not is_test_header(path)]
-
-
-def is_cuda_input(path: str, names_gpu_macro: Callable[[str], bool] = lambda path: False) -> bool:
-    """True when the CUDA build reads the file at `path` directly (a repository path with `/` separators); see
-    CUDA_INPUT_*. `names_gpu_macro(path)` says whether a .cc or .h file names FLUIDITY_HAS_GPU; it is asked only for
-    those files, after every rule that needs no file read."""
-    file_name = path.rsplit("/", 1)[-1]
-    is_listed = (
-        path.endswith(CUDA_INPUT_SUFFIXES)
-        or "gpu" in file_name
-        or file_name in CUDA_INPUT_NAMES
-        or path in CUDA_INPUT_PATHS
-        or path.startswith(CUDA_INPUT_FOLDERS)
-    )
-    if is_listed:
-        return True
-    return path.endswith((".cc", ".h")) and names_gpu_macro(path)
-
-
-def changes_cuda_inputs(
-    commit_paths: Sequence[str] | None, names_gpu_macro: Callable[[str], bool] = lambda path: False
-) -> bool:
-    """False only when `commit_paths` lists at least one file and none of them is read directly by the CUDA build.
-    None (git could not list the files) and an empty list answer True, so an unknown commit still runs the step."""
-    if not commit_paths:
-        return True
-    return any(is_cuda_input(path, names_gpu_macro) for path in commit_paths)
 
 
 def affects_tools_tests(path: str) -> bool:
@@ -941,42 +922,6 @@ class Gate:
             self.changed_cache = self.read_changed_paths()
         return self.changed_cache  # type: ignore[return-value]
 
-    def commit_paths(self) -> list[str] | None:
-        """The files of the commit being checked: the files that differ from HEAD (staged, unstaged or untracked) or,
-        on a clean tree, the files that HEAD changed from HEAD~1. None when git cannot list them or there is no
-        parent commit."""
-        changed = self.changed_paths()
-        if changed is None or changed:
-            return changed
-        if not self.parent_commit_exists():
-            return None
-        try:
-            completed = subprocess.run(
-                ["git", "diff", "--name-only", "-z", "--no-renames", LAST_COMMIT_NOTES_BASE, "HEAD"],
-                cwd=self.repo_root,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                check=False,
-            )
-        except FileNotFoundError:
-            return None
-        if completed.returncode != 0:
-            return None
-        return [path for path in (completed.stdout or "").split("\0") if path]
-
-    def names_gpu_macro(self, path: str) -> bool:
-        """True when the .cc or .h file at `path` names FLUIDITY_HAS_GPU, or cannot be read (a deleted file may have
-        held a GPU branch, so it counts)."""
-        try:
-            return CUDA_GPU_MACRO in (self.repo_root / path).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            return True
-
-    def cuda_skip_reason(self) -> str | None:
-        """Why the commit speed leaves out the cuda step, or None when the commit changes a file the step reads."""
-        return None if changes_cuda_inputs(self.commit_paths(), self.names_gpu_macro) else CUDA_SKIPPED_REASON
-
     def read_changed_paths(self) -> list[str] | None:
         listed: list[str] = []
         for arguments in (
@@ -1052,6 +997,21 @@ class Gate:
             return None
         return test_programs_to_build(programs_text, modules, functional_modules)
 
+    def check_macos_libcxx_names(self) -> Outcome:
+        """Fails, naming the first file and line, when a tracked source under src/ or tests/ uses a name that the
+        libc++ of CI's macOS image lacks (NAMES_MISSING_FROM_MACOS_LIBCXX). A file that cannot be read is skipped."""
+        tracked = self.tracked_files(COMPILED_PATTERNS)
+        if tracked is None:
+            return Outcome(False, "git ls-files failed")
+        for path in tracked:
+            try:
+                text = (self.repo_root / path).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            for number, name in names_missing_from_macos_libcxx(text):
+                return Outcome(False, f"not in CI's macOS libc++ ({MACOS_CI_IMAGE}): {name} at {path}:{number}")
+        return Outcome(True)
+
     def check_cpu_preset(self, preset: str, speed: str = "full", changed_modules_only: bool = False) -> Outcome:
         """Fetches the packages, configures, builds and tests `preset`. At commit speed the debug preset runs the unit
         tests only (a note says the functional tests were not run), and the release preset runs every test; at full
@@ -1060,6 +1020,11 @@ class Gate:
         functional tests of the modules whose tests changed, which take too long in the debug build; each builds only
         those test programs, says which on notes, and does not run Conan or configure again while the files they read
         are the ones of the last successful run (see configure_is_current)."""
+        if "-debug-" in preset:
+            # Once for the step, before any build: the debug preset runs at every speed that runs the cpu step.
+            libcxx = self.check_macos_libcxx_names()
+            if not libcxx.passed:
+                return libcxx
         toolchain_folder = Path("out") / "conan" / preset
         build_type = "Debug" if "-debug-" in preset else "Release"
         setup_commands: list[list[str]] = [
@@ -1531,7 +1496,7 @@ class Gate:
                 "cuda",
                 lambda: self.check_cuda(speed),
                 in_quick=False,
-                skip_reason=self.cuda_skip_reason if speed == "commit" and only is None else lambda: None,
+                deferred_reason=lambda: CUDA_DEFERRED_REASON if speed == "commit" and only is None else None,
             ),
         ]
 
@@ -1578,7 +1543,8 @@ def main(argv: Sequence[str] | None = None, repo_root: Path = REPO_ROOT) -> int:
         "--speed",
         choices=SPEED_NAMES,
         default=DEFAULT_SPEED,
-        help="quick while working, commit before each commit (default), full before a push and in CI",
+        help="quick while working, commit before each commit (default; it defers the cuda step), gpu for the cuda step "
+        "alone on one architecture, full before a push and in CI",
     )
     parser.add_argument("--only", choices=STEP_NAMES, help="run one step only")
     parser.add_argument(
@@ -1586,8 +1552,12 @@ def main(argv: Sequence[str] | None = None, repo_root: Path = REPO_ROOT) -> int:
     )
     parser.add_argument("--no-cache", action="store_true", help="run clang-tidy on every file, whatever passed before")
     arguments = parser.parse_args(argv)
+    if arguments.speed == "gpu" and arguments.only not in (None, "cuda"):
+        parser.error("--speed gpu runs the cuda step only; --only cannot name another step")
+    # The gpu speed is the cuda step alone, on the one-architecture preset.
+    only = "cuda" if arguments.speed == "gpu" else arguments.only
     gate = Gate(repo_root, use_tidy_cache=not (arguments.no_cache or arguments.speed == "full"))
-    checks = [check for check in gate.checks(arguments.speed, arguments.only) if arguments.only in (None, check.step)]
+    checks = [check for check in gate.checks(arguments.speed, only) if only in (None, check.step)]
     failed = False
     dirty = gate.dirty_paths()
     if dirty is None:
@@ -1603,7 +1573,7 @@ def main(argv: Sequence[str] | None = None, repo_root: Path = REPO_ROOT) -> int:
         failed = True
     tree_change_reported = False
     for check in checks:
-        if arguments.speed == "quick" and arguments.only is None and not check.in_quick:
+        if arguments.speed == "quick" and only is None and not check.in_quick:
             print(f"NOT RUN {check.title} (quick)", flush=True)
             continue
         if failed:
@@ -1613,11 +1583,11 @@ def main(argv: Sequence[str] | None = None, repo_root: Path = REPO_ROOT) -> int:
         if reason:
             print(f"NOT RUN {check.title} ({reason})", flush=True)
             # A step that was asked for by name and could not run checked nothing, so it is not a pass.
-            failed = failed or arguments.only == check.step
+            failed = failed or only == check.step
             continue
-        skipped = check.skip_reason()
-        if skipped:
-            print(f"NOT RUN {check.title} ({skipped})", flush=True)
+        deferred = check.deferred_reason()
+        if deferred:
+            print(f"DEFERRED {check.title} ({deferred})", flush=True)
             continue
         try:
             outcome = check.run()

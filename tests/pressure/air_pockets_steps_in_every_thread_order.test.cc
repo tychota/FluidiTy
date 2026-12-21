@@ -41,7 +41,6 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <numeric>
 #include <optional>
 #include <string>
 #include <utility>
@@ -112,10 +111,18 @@ void ApplyExclusivePrefixSum(std::vector<std::uint32_t>& values) {
   }
 }
 
+// Sets values[i] to i. A loop, because the standard library of Xcode 16.4 has no std::ranges::iota and clang-tidy
+// rejects std::iota.
+void ApplyAscendingIndexes(std::vector<std::uint32_t>& values) {
+  for (std::size_t index = 0; index < values.size(); ++index) {
+    values[index] = static_cast<std::uint32_t>(index);
+  }
+}
+
 // The cell places in ascending key, ties in ascending place: this test's own stable order.
 std::vector<std::uint32_t> BuildStableOrderOfKeys(const std::vector<std::uint64_t>& keys) {
   std::vector<std::uint32_t> order(keys.size());
-  std::ranges::iota(order, 0U);
+  ApplyAscendingIndexes(order);
   std::ranges::stable_sort(order, [&keys](std::uint32_t first, std::uint32_t second) {
     return keys[first] < keys[second];
   });
@@ -612,7 +619,7 @@ std::size_t ComputePassCountOfPairs(
     std::vector<std::uint32_t>* labels
 ) {
   labels->assign(item_count, 0);
-  std::ranges::iota(*labels, 0U);
+  ApplyAscendingIndexes(*labels);
   std::size_t pass_count = 0;
   for (;;) {
     ++pass_count;

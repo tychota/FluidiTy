@@ -69,6 +69,14 @@ namespace {
 // The threads of a replay: the GPU's own number (0), and 7, so that each thread takes several items.
 constexpr std::size_t kSmallThreadCount = 7;
 
+// Sets values[i] to i. A loop, because the standard library of Xcode 16.4 has no std::ranges::iota and clang-tidy
+// rejects std::iota.
+void ApplyAscendingIndexes(std::vector<std::uint32_t>& values) {
+  for (std::size_t index = 0; index < values.size(); ++index) {
+    values[index] = static_cast<std::uint32_t>(index);
+  }
+}
+
 std::vector<grid::ReplayLaunch> BuildLaunches() {
   std::vector<grid::ReplayLaunch> launches;
   for (const grid::LaunchOrder order : grid::kLaunchOrders) {
@@ -292,7 +300,7 @@ void BuildHighEndLists(LadderReplay& replay) {
     const LadderRung& this_rung = replay.ladder->rungs[rung];
     const std::uint64_t* ends = arrays.ladder_connection_ends.data() + this_rung.first_connection;
     std::vector<std::uint32_t> order(this_rung.connection_count);
-    std::ranges::iota(order, 0U);
+    ApplyAscendingIndexes(order);
     std::ranges::stable_sort(order, [ends](std::uint32_t first, std::uint32_t second) {
       return ToHighEnd(ends[first]) < ToHighEnd(ends[second]);
     });
@@ -434,7 +442,7 @@ void CheckWeights(const LadderReplay& replay, grid::ReplayLaunch launch, const s
                                  : ComputeCoarseConnectionKeyAt(lower_ends, coarse_of_lower, item);
     });
     std::vector<std::uint32_t> order(lower_count);
-    std::ranges::iota(order, 0U);
+    ApplyAscendingIndexes(order);
     std::ranges::stable_sort(order, [&keys](std::uint32_t first, std::uint32_t second) {
       return keys[first] < keys[second];
     });
@@ -521,7 +529,7 @@ void CheckTerminalBlobsAndFactors(const LadderReplay& replay, grid::ReplayLaunch
   for (std::uint32_t rung = 1; rung < replay.ladder->rung_count; ++rung) {
     const std::uint32_t cell_count = FindCellCountOfRung(replay, rung);
     std::vector<std::uint32_t> cells_by_blob(cell_count);
-    std::ranges::iota(cells_by_blob, 0U);
+    ApplyAscendingIndexes(cells_by_blob);
     const std::vector<std::uint32_t>& blob_of_cell = replay.blob_of_cell[rung];
     std::ranges::stable_sort(cells_by_blob, [&blob_of_cell](std::uint32_t first, std::uint32_t second) {
       return blob_of_cell[first] < blob_of_cell[second];
@@ -594,7 +602,7 @@ ComputeReplayedPass(const LadderReplay& replay, const std::vector<double>& volum
   const std::uint32_t rung_count = ladder.rung_count;
   // The equations listed by blob (a stable sort), the run starts and their prefix sums.
   std::vector<std::uint32_t> order_by_blob(equation_count);
-  std::ranges::iota(order_by_blob, 0U);
+  ApplyAscendingIndexes(order_by_blob);
   std::ranges::stable_sort(order_by_blob, [&](std::uint32_t first, std::uint32_t second) {
     return equations.cell_equations[first].blob_index < equations.cell_equations[second].blob_index;
   });
@@ -1077,7 +1085,7 @@ TEST(LadderStepsInEveryThreadOrder, NumberingOfRungsAboveOne_IsTheCpuNumbering) 
           );
         });
         std::vector<std::uint32_t> sorted_members(member_count);
-        std::ranges::iota(sorted_members, 0U);
+        ApplyAscendingIndexes(sorted_members);
         std::ranges::stable_sort(sorted_members, [&](std::uint32_t first, std::uint32_t second) {
           return std::pair(blob_keys[first], merged_ids[first]) < std::pair(blob_keys[second], merged_ids[second]);
         });

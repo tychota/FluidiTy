@@ -175,7 +175,7 @@ def test_all_steps_pass_exits_zero(monkeypatch, capsys, repo):
         "PASS tidy",
         "PASS paper",
         "PASS proof",
-        "PASS cuda",
+        DEFERRED_CUDA_LINE,
     ]
 
 
@@ -250,7 +250,7 @@ def test_failed_step_writes_its_log(monkeypatch, capsys, repo):
 
 def test_docker_not_running_fails_cuda_step(monkeypatch, capsys, repo):
     fake = FakeRun(failing=lambda command: command[:2] == ["docker", "info"])
-    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake)
+    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake, "--only", "cuda")
     assert exit_code == 1
     assert lines[-1] == "FAIL cuda: Docker is not running (start it with: colima start)"
 
@@ -264,7 +264,7 @@ def test_only_flag_runs_one_step(monkeypatch, capsys, repo):
 
 
 def test_cuda_is_never_reported_skipped(monkeypatch, capsys, repo):
-    exit_code, lines = run_gate(monkeypatch, capsys, repo, FakeRun(missing_programs={"docker"}))
+    exit_code, lines = run_gate(monkeypatch, capsys, repo, FakeRun(missing_programs={"docker"}), "--only", "cuda")
     output = "\n".join(lines)
     assert exit_code == 1
     assert "FAIL cuda" in output
@@ -621,6 +621,8 @@ def test_failing_tidy_fails_the_step_with_its_log(monkeypatch, capsys, repo):
     assert "out/check-commit/tidy.log" in lines[0]
 
 
+DEFERRED_CUDA_LINE = f"DEFERRED cuda ({check_commit.CUDA_DEFERRED_REASON})"
+
 ALL_STEP_LINES = [
     "PASS format",
     "PASS rules",
@@ -638,7 +640,8 @@ ALL_STEP_LINES = [
 COMMIT_STEP_LINES = [
     *ALL_STEP_LINES[:3],
     check_commit.FUNCTIONAL_TESTS_NOT_RUN_IN_DEBUG,
-    *ALL_STEP_LINES[3:],
+    *ALL_STEP_LINES[3:-1],
+    DEFERRED_CUDA_LINE,
 ]
 
 
@@ -1936,111 +1939,15 @@ def test_theorem_without_sorry_passes_the_proof_step_on_a_real_project(repo):
     assert outcome.passed, outcome.reason
 
 
-CUDA_SKIPPED_LINE = f"NOT RUN cuda ({check_commit.CUDA_SKIPPED_REASON})"
-
-
-GPU_MACRO_TEXT = "#ifdef FLUIDITY_HAS_GPU\nvoid launch();\n#endif\n"
-
-
 def write_source(repo: Path, path: str, text: str) -> None:
     (repo / path).parent.mkdir(parents=True, exist_ok=True)
     (repo / path).write_text(text, encoding="utf-8")
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        "src/fluidity/a.cu",
-        "src/fluidity/a.cuh",
-        "src/fluidity/a_gpu.cc",
-        "src/fluidity/a_gpu.h",
-        "src/fluidity/a.shared.gpu_compile.test.cu",
-        "tests/pressure/a.gpu.test.cc",
-        "tests/pressure/a.no_gpu.test.cc",
-        "tests/pressure/a_no_gpu.test.cc",
-        "tests/pressure/CMakeLists.txt",
-        "CMakeLists.txt",
-        "CMakePresets.json",
-        "cmake/fluidity_targets.cmake",
-        "conanfile.py",
-        "conan.lock",
-        "pyproject.toml",
-        "uv.lock",
-        "tools/check_commit.py",
-        "tools/run_tidy.py",
-        "tools/gpu_tidy_known_findings.txt",
-        "tools/cuda-container/Dockerfile",
-    ],
-)
-def test_files_the_cuda_build_reads_directly_are_cuda_inputs(path):
-    assert check_commit.is_cuda_input(path)
 
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        "src/fluidity/a.cc",
-        "src/fluidity/a.h",
-        "src/fluidity/a.cpp",
-        "src/fluidity/pressure/data/table.txt",
-        "cmake/other.txt",
-        ".clang-tidy",
-        "src/fluidity/.clang-tidy",
-        "AGENTS.md",
-        "README.md",
-        "docs/glossary.md",
-        "docs/method-paper/fluidity-method.typ",
-        "docs/superpowers/plans/plan.md",
-        "proofs/Fluidity/Merge.lean",
-        ".github/workflows/checks.yml",
-        "tools/check_rules.py",
-        "tools/check_commit_test.py",
-        "tools/add_session_note.py",
-        "reference/transfer/least_squares.py",
-    ],
-)
-def test_files_the_cuda_build_does_not_read_directly_are_not_cuda_inputs(path):
-    assert not check_commit.is_cuda_input(path)
-
-
-@pytest.mark.parametrize("path", ["src/fluidity/a.cc", "src/fluidity/a.h"])
-def test_a_host_file_that_names_the_gpu_macro_is_a_cuda_input(path):
-    assert check_commit.is_cuda_input(path, lambda candidate: True)
-    assert not check_commit.is_cuda_input(path, lambda candidate: False)
-
-
-def test_the_gpu_macro_is_asked_only_for_a_host_file_that_no_other_rule_decides():
-    asked = []
-
-    def names_gpu_macro(path):
-        asked.append(path)
-        return False
-
-    for path in ("a.cu", "a_gpu.cc", "CMakeLists.txt", "docs/a.md", "src/fluidity/a.cc", "src/fluidity/a.h"):
-        check_commit.is_cuda_input(path, names_gpu_macro)
-    assert asked == ["src/fluidity/a.cc", "src/fluidity/a.h"]
-
-
-def test_an_unknown_or_empty_commit_changes_cuda_inputs():
-    assert check_commit.changes_cuda_inputs(None)
-    assert check_commit.changes_cuda_inputs([])
-    assert check_commit.changes_cuda_inputs(["docs/glossary.md", "src/fluidity/a.cu"])
-    assert not check_commit.changes_cuda_inputs(["docs/glossary.md", "AGENTS.md", "src/fluidity/a.h"])
-
-
-def test_the_gate_reads_the_gpu_macro_from_the_working_tree(repo):
-    write_source(repo, "src/fluidity/with_macro.h", GPU_MACRO_TEXT)
-    write_source(repo, "src/fluidity/plain.h", "#pragma once\n")
-    write_source(repo, "src/fluidity/with_macro.cc", GPU_MACRO_TEXT)
-    gate = check_commit.Gate(repo)
-    assert gate.names_gpu_macro("src/fluidity/with_macro.h")
-    assert gate.names_gpu_macro("src/fluidity/with_macro.cc")
-    assert not gate.names_gpu_macro("src/fluidity/plain.h")
-    assert gate.names_gpu_macro("src/fluidity/deleted.h")
-
-
-def test_cuda_preset_is_one_architecture_at_commit_speed_and_four_at_full_speed():
+def test_cuda_preset_is_one_architecture_at_commit_and_gpu_speed_and_four_at_full_speed():
     assert check_commit.cuda_preset("commit") == "linux-release-cuda-one-arch"
+    assert check_commit.cuda_preset("gpu") == "linux-release-cuda-one-arch"
     assert check_commit.cuda_preset("full") == "linux-release-cuda"
 
 
@@ -2062,9 +1969,9 @@ def container_presets(fake) -> str:
     return script
 
 
-def test_commit_speed_builds_the_one_architecture_preset(monkeypatch, capsys, repo):
+def test_gpu_speed_builds_the_one_architecture_preset(monkeypatch, capsys, repo):
     fake = FakeRun(changed=["src/fluidity/a.cu"])
-    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake)
+    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake, "--speed", "gpu")
     script = container_presets(fake)
     assert exit_code == 0
     assert "cmake --preset linux-release-cuda-one-arch -B /out/build/linux-release-cuda-one-arch" in script
@@ -2091,7 +1998,7 @@ def test_full_speed_builds_the_four_architecture_preset_in_its_own_tree(monkeypa
 
 def test_both_speeds_use_the_same_volume_and_image(monkeypatch, capsys, repo):
     commands = []
-    for arguments in ((), ("--speed", "full")):
+    for arguments in (("--speed", "gpu"), ("--speed", "full")):
         fake = FakeRun(changed=["src/fluidity/a.cu"])
         run_gate(monkeypatch, capsys, repo, fake, *arguments)
         commands.append(next(command for command in fake.commands if command[:2] == ["docker", "run"]))
@@ -2109,53 +2016,43 @@ def test_full_speed_checks_the_header_alone_files_of_its_own_tree(monkeypatch, c
     assert lines == ["FAIL cuda: not compiled by the CUDA build: src/fluidity/a.h"]
 
 
-def test_commit_speed_skips_cuda_for_a_commit_of_documents_and_still_passes(monkeypatch, capsys, repo):
-    fake = FakeRun(changed=["docs/glossary.md", "AGENTS.md"])
-    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake)
-    assert exit_code == 0
-    assert lines[-1] == CUDA_SKIPPED_LINE
-    assert not any(command[0] == "docker" for command in fake.commands)
-
-
-def test_commit_speed_runs_cuda_when_one_changed_file_is_code(monkeypatch, capsys, repo):
-    fake = FakeRun(changed=["docs/glossary.md", "src/fluidity/a.cu"])
-    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake)
-    assert exit_code == 0
-    assert lines[-1] == "PASS cuda"
-    assert any(command[:2] == ["docker", "run"] for command in fake.commands)
-
-
-def test_commit_speed_runs_cuda_for_a_header_that_names_the_gpu_macro(monkeypatch, capsys, repo):
-    write_source(repo, "src/fluidity/guarded.h", GPU_MACRO_TEXT)
-    fake = FakeRun(changed=["src/fluidity/guarded.h"])
-    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake)
-    assert exit_code == 0
-    assert lines[-1] == "PASS cuda"
-
-
-@pytest.mark.parametrize("path", ["src/fluidity/a.h", "src/fluidity/a.cc", "docs/glossary.md"])
-def test_commit_speed_skips_cuda_for_a_plain_host_file_or_a_document(monkeypatch, capsys, repo, path):
-    write_source(repo, path, "// plain\n")
+@pytest.mark.parametrize(
+    "path", ["src/fluidity/a.cu", "src/fluidity/a.cuh", "src/fluidity/a_gpu.cc", "tests/pressure/CMakeLists.txt", "AGENTS.md"]
+)
+def test_commit_speed_defers_cuda_whatever_changed_and_still_passes(monkeypatch, capsys, repo, path):
+    write_source(repo, path, "// text\n")
     fake = FakeRun(changed=[path])
     exit_code, lines = run_gate(monkeypatch, capsys, repo, fake)
     assert exit_code == 0
-    assert lines[-1] == CUDA_SKIPPED_LINE
+    assert lines[-1] == DEFERRED_CUDA_LINE
+    assert lines[-1].startswith("DEFERRED cuda")
     assert not any(command[0] == "docker" for command in fake.commands)
 
 
-@pytest.mark.parametrize("path", ["tests/pressure/CMakeLists.txt", "src/fluidity/a_gpu.cc"])
-def test_commit_speed_runs_cuda_for_a_cmake_file_or_a_gpu_named_file(monkeypatch, capsys, repo, path):
-    fake = FakeRun(changed=[path])
-    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake)
+def test_a_cu_file_still_goes_through_the_format_step_at_commit_speed(monkeypatch, capsys, repo):
+    fake = FakeRun(tracked=["src/fluidity/a.h", "src/fluidity/a.cu"], changed=["src/fluidity/a.cu"])
+    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake, "--speed", "commit", "--only", "format")
     assert exit_code == 0
-    assert lines[-1] == "PASS cuda"
+    assert lines == ["PASS format"]
+    clang_format = next(command for command in fake.commands if Path(command[0]).name == "clang-format" and "--dry-run" in command)
+    assert "src/fluidity/a.cu" in clang_format
 
 
-def test_commit_speed_counts_an_untracked_code_file(monkeypatch, capsys, repo):
-    fake = FakeRun(changed=["docs/glossary.md"], untracked=["src/fluidity/new.cuh"])
-    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake, "--allow-dirty")
+def test_speed_gpu_runs_the_cuda_step_alone_on_the_one_architecture_preset(monkeypatch, capsys, repo):
+    fake = FakeRun(changed=["docs/glossary.md"])
+    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake, "--speed", "gpu")
+    script = container_presets(fake)
     assert exit_code == 0
-    assert lines[-1] == "PASS cuda"
+    assert lines == ["PASS cuda"]
+    assert "cmake --preset linux-release-cuda-one-arch -B /out/build/linux-release-cuda-one-arch" in script
+    assert "cmake --preset linux-release-cuda -B" not in script
+    assert not any(Path(command[0]).name in {"clang-format", "ctest"} for command in fake.commands)
+
+
+def test_speed_gpu_does_not_take_another_step_by_name(monkeypatch, capsys, repo):
+    monkeypatch.setattr(check_commit.subprocess, "run", FakeRun())
+    with pytest.raises(SystemExit):
+        check_commit.main(["--speed", "gpu", "--only", "format"], repo_root=repo)
 
 
 def test_full_speed_never_skips_cuda(monkeypatch, capsys, repo):
@@ -2163,7 +2060,7 @@ def test_full_speed_never_skips_cuda(monkeypatch, capsys, repo):
     exit_code, lines = run_gate(monkeypatch, capsys, repo, fake, "--speed", "full")
     assert exit_code == 0
     assert lines[-1] == "PASS cuda"
-    assert CUDA_SKIPPED_LINE not in lines
+    assert not any(line.startswith("DEFERRED") for line in lines)
 
 
 def test_only_cuda_runs_for_a_commit_of_documents(monkeypatch, capsys, repo):
@@ -2173,7 +2070,7 @@ def test_only_cuda_runs_for_a_commit_of_documents(monkeypatch, capsys, repo):
     assert lines == ["PASS cuda"]
 
 
-def test_a_failure_before_cuda_still_exits_one_when_cuda_is_skipped(monkeypatch, capsys, repo):
+def test_a_failure_before_cuda_still_exits_one_when_cuda_is_deferred(monkeypatch, capsys, repo):
     fake = FakeRun(
         changed=["docs/glossary.md"],
         failing=lambda command: command[0] == "clang-format",
@@ -2186,3 +2083,28 @@ def test_a_failure_before_cuda_still_exits_one_when_cuda_is_skipped(monkeypatch,
 def test_proof_audit_covers_the_merge_and_pressure_modules():
     assert check_commit.PROOF_MODULES == ("Fluidity.Merge", "Fluidity.PressureEquations")
     assert "pressure_equations_positive_semidefinite" in check_commit.PROOF_THEOREMS
+
+
+def test_the_macos_libcxx_check_finds_a_name_that_ci_lacks_and_names_the_place(monkeypatch, capsys, repo):
+    write_source(repo, "tests/pressure/b.test.cc", "#include <numeric>\n\nvoid F() {\n  std::ranges::iota(order, 0U);\n}\n")
+    fake = FakeRun(tracked=["src/fluidity/a.h", "tests/pressure/b.test.cc"])
+    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake, "--only", "cpu")
+    assert exit_code == 1
+    assert lines[0] == (
+        f"FAIL cpu {DEBUG_PRESET}: not in CI's macOS libc++ ({check_commit.MACOS_CI_IMAGE}): "
+        "std::ranges::iota at tests/pressure/b.test.cc:4"
+    )
+    assert not any(command[:2] == ["conan", "install"] for command in fake.commands)
+
+
+def test_the_macos_libcxx_check_passes_a_clean_tree(monkeypatch, capsys, repo):
+    write_source(repo, "tests/pressure/b.test.cc", "// std::ranges::iota is not used here\nvoid F() { std::iota(a, b, 0); }\n")
+    fake = FakeRun(tracked=["src/fluidity/a.h", "tests/pressure/b.test.cc"])
+    exit_code, lines = run_gate(monkeypatch, capsys, repo, fake, "--only", "cpu")
+    assert exit_code == 0
+    assert f"PASS cpu {DEBUG_PRESET}" in lines
+
+
+def test_the_macos_libcxx_check_reads_code_and_not_comments():
+    text = "// std::ranges::iota\nauto x = 1;  // std::ranges::iota\nstd::ranges::iota(v, 0);\nmy::std::ranges::iota(v);\n"
+    assert check_commit.names_missing_from_macos_libcxx(text) == [(3, "std::ranges::iota")]

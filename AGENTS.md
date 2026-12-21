@@ -535,7 +535,7 @@ section 9 lists as open for a module, work on that name stops and the owner is a
 - Gate for every commit. The gate checks what will be committed, so the order is: stage (`git add`), run the gate
   from the repository root, `uv run python tools/check_commit.py`, then commit. Add `--only <step>` to run one
   step: `format`, `rules`, `cpu`, `tidy`, `paper`, `proof` or `cuda`. It prints one line per check, in this order.
-  `--speed quick|commit|full` chooses how much runs:
+  `--speed quick|commit|gpu|full` chooses how much runs:
   - `quick`, while working: format; rules; the test programs of the modules that changed built in the debug preset;
     their debug unit tests; tidy (the cache makes it check only what changed). A changed file differs from `HEAD` (staged or not) or is
     untracked. A change under `src/fluidity/<module>/` selects that module's unit tests; a change under
@@ -565,21 +565,21 @@ section 9 lists as open for a module, work on that name stops and the owner is a
   - `commit`, the default: every step below, with the parallel tests and the tidy cache. Run it before each commit.
     The debug preset runs the unit tests only and prints `NOT RUN functional tests in debug (commit speed; run by
     --speed full)`; the release preset runs the unit and the functional tests.
-    The cuda step is lighter at this speed: it builds the preset `linux-release-cuda-one-arch` (one architecture,
-    `86-real`, the oldest target, in its own build tree), and it is left out, with `NOT RUN cuda (commit speed: no file
-    the CUDA build reads directly changed; run by --speed full)` and a passing gate, unless the commit changes a `.cu`
-    or `.cuh` file; a file whose name contains `gpu`; a `.cc` or `.h` file that names `FLUIDITY_HAS_GPU`; a
-    `CMakeLists.txt`, a `.cmake` file, `CMakePresets.json` or another build file at the repository root;
-    `tools/check_commit.py`, `tools/run_tidy.py`, `tools/gpu_tidy_known_findings.txt`; or anything under
-    `tools/cuda-container/`. The cost: a shared `.h` change that breaks nvcc is caught at the next device commit or at
-    the full gate before the push. The commit is the staged and untracked changes, or `HEAD` on a clean tree; when git
-    cannot list them, or there are none, the step runs.
+    The cuda step does not run at this speed, whatever the commit changes: it prints
+    `DEFERRED cuda (commit speed; run by --speed gpu or --speed full)` and the gate still passes. The `.cu` and `.cuh`
+    files still go through format, rules and every host-side check. The GPU tidy and the build of the CUDA sources
+    belong to the cuda step, so they wait for it. The cost: a break that only nvcc sees is caught by the CUDA check
+    (`--speed gpu`) or by the full gate before the push.
+  - `gpu`: the cuda step alone, on the preset `linux-release-cuda-one-arch` (one architecture, `86-real`, the oldest
+    target, in its own build tree); no other step runs. It is `--only cuda` at `quick` or `commit` speed. Device work
+    compiles its GPU code with it: the coordinator runs it after each device task, before the review, and once after
+    every group of about five tasks that touched GPU files, not at each commit.
   - `full`: `commit` with `--no-cache`, so tidy checks every file, and with every test (unit and functional) in
     both presets, and the cuda step always, on the four-architecture preset `linux-release-cuda`; the two CUDA build
-    trees stay warm side by side in the Docker volume. It must pass before a push; CI uses it.
+    trees stay warm side by side in the Docker volume. It is the only speed allowed before a push; CI uses it.
   `--only <step>` works at every speed, and `--only cpu` runs the tests of the speed. At `quick` it runs the named
-  step in full (every module's tests, both presets; `--only cuda` builds `linux-release-cuda-one-arch`), and the exit
-  code is still 3.
+  step in full (every module's tests, both presets; `--only cuda` builds `linux-release-cuda-one-arch`, as `--speed gpu`
+  does), and the exit code is still 3.
   - `FAIL tree: unstaged or untracked: <paths>`: printed first, only when a file is untracked or has unstaged
     changes outside the ignored paths; every step is then `NOT RUN`. Staged changes are fine. With `--allow-dirty`
     the gate prints `NOTE tree: unstaged or untracked files are being tested` instead and goes on; use it for work
@@ -633,7 +633,11 @@ section 9 lists as open for a module, work on that name stops and the owner is a
     `unit` nor the `functional` label, or when the JUnit file of ctest is missing. It prints
     `NOTE unit test over 50 ms: <name> (<ms> ms)` for each unit test between 50 and 200 ms. A functional entry (a whole program) has no
     time limit but its ctest timeout; each preset that ran them prints `NOTE functional tests run: <n> gtest tests in <m>
-    programs`.
+    programs`. Before the debug preset builds anything, the step reads every tracked `.cc`, `.cu`, `.h` and `.cuh` file
+    under `src/` and `tests/` for a library name that the libc++ of CI's macOS image (`macos-15`, Xcode 16.4) lacks, a
+    short list in `tools/check_commit.py` (`NAMES_MISSING_FROM_MACOS_LIBCXX`, now `std::ranges::iota`; comments are not
+    read): `FAIL cpu macos-debug-cpu: not in CI's macOS libc++ (macos-15, Xcode 16.4): <name> at <path>:<line>`. Use a
+    plain loop instead.
   - `PASS tidy`: the clang-tidy on `PATH` is the pinned version, and it reports nothing, with the debug preset's
     compile commands, on every tracked `.cc` file under `src/` and `tests/` that the CPU build compiles, and on each header
     compiled alone (`header_check/`). A `.cc` file that only the CUDA build compiles, such as a GPU-only test, is
@@ -663,7 +667,8 @@ section 9 lists as open for a module, work on that name stops and the owner is a
     with `lake exe cache get` in `proofs/`. `--speed quick` leaves it out. The proof is over exact real numbers and
     does not cover rounding.
   - `PASS cuda`: in the CUDA container (`tools/cuda-container/Dockerfile`), everything of the preset
-    `linux-release-cuda-one-arch` (at `quick` and `commit` speed; `linux-release-cuda` at `full`) compiled and linked,
+    `linux-release-cuda-one-arch` (at `gpu` speed, and `--only cuda` at `quick` or `commit` speed; `linux-release-cuda` at
+    `full`) compiled and linked,
     every `.cu` file and the `gpu` tests included; clang-tidy reported
     nothing on the `.cc` files that only this build compiles (CMake lists them in `gpu_only_sources.txt`) and nothing
     but the findings of `tools/gpu_tidy_known_findings.txt` on the host `.cc` files that name `FLUIDITY_HAS_GPU`, whose
@@ -680,9 +685,9 @@ section 9 lists as open for a module, work on that name stops and the owner is a
     `docker volume rm <name>`.
   - `FAIL <check>: <reason>`: that check failed. The reason names the command; the full output of the step's
     commands is in `out/check-commit/<step>.log`. `FAIL cuda: Docker is not running (start it with: colima start)`
-    means exactly that: the cuda step never passes without running. It is left out only at `commit` speed, for a
-    commit with no file the CUDA build reads directly (printed as `NOT RUN cuda (...)`); `full` and `--only cuda` always
-    run it.
+    means exactly that: the cuda step never passes without running. It is deferred at `commit` speed (printed as
+    `DEFERRED cuda (...)`, a passing line because the CUDA check runs by `--speed gpu` and `--speed full`); `gpu`,
+    `full` and `--only cuda` always run it.
   - `NOT RUN <check>`: an earlier check failed, so this one did not run.
 
   Exit codes (`tools/check_commit.py --help` lists them): 0 means that no check failed at `commit` or `full` speed
