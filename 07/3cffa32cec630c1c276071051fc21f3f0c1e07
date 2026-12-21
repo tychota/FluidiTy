@@ -1,0 +1,19 @@
+docs/superpowers/sdd/start-prompt-viscosity.md
+  s_692660330c23af::t_f3315ae18c937d 1-118
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "073cffa32cec630c1c276071051fc21f3f0c1e07",
+  "prompts": {},
+  "sessions": {
+    "s_692660330c23af": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eebb931e-bbf7-49a6-9474-980b5641d8e1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
