@@ -100,3 +100,7 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   PUSHED. No agent running. NEXT: Task 5 (figures, mechanical, Sonnet review) and Task 6 (errors + build lines,
   mechanical): briefs task-5-brief.md and task-6-brief.md exist; set BASE 8b638317. Their Touches are disjoint, but
   run them one after the other (one gate at a time); pipeline 6's implementer while 5 is in review.
+- 2026-12-22 (session 2): Task 5 committed 6ff84604 (figures); Sonnet review running -> task-5-review.md. Task 6
+  implementer running (BASE 6ff84604; Ruling 59 in ledger: maps as pressure's failure_mapping.h). Its shared
+  header's gpu_compile test is compiled at the CUDA check after Task 10. A Task 5 fix round, if any, waits for
+  Task 6's commit (one gate at a time).
