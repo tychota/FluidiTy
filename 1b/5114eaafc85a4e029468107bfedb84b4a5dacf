@@ -1,0 +1,27 @@
+src/fluidity/viscosity/testing/edge_rules_reference.cc
+  s_3c9d154010e85d::t_bb329daa23390a 564-566,625-626,777-792,921-930,933,945,1328,1574-1594,1651-1656,1758
+src/fluidity/viscosity/testing/edge_rules_reference.h
+  s_3c9d154010e85d::t_a1866a5ec7815c 12-13,30,40-81,87,177-178,206,248-250,363-364,376,383-384
+src/fluidity/viscosity/testing/edge_rules_reference.test.cc
+  s_3c9d154010e85d::t_92fbdcd15d32f8 115-117,121-143,329-330,335-338,341
+tests/viscosity/data/edge_rule_cases.txt
+  s_3c9d154010e85d::t_1e03f37592ba60 14-16,109-115,129-149
+tests/viscosity/edge_rules.test.cc
+  s_3c9d154010e85d::t_e3c9631f68624f 8-9,13,67,107-108,117-119,139,144,178-179,181,238-240,329-334,370,387
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1b5114eaafc85a4e029468107bfedb84b4a5dacf",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
