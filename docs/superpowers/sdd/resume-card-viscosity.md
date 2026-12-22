@@ -117,3 +117,7 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   640b626e (first CUDA check failed: nvcc #177-D on locals used only in designated initializers — warn device
   implementers). Task 10 Opus review running -> task-10-review.md. Task 11 implementer running (BASE 640b626e).
   Task 12 next (brief not yet written). implementer-rules.md now forbids piping the gate.
+- 2026-12-22 (session 2, handover 4): Tasks 0-10 complete. Task 11 approved; follow-up f21dd041 in scoped re-review.
+  Task 12 implementer running (BASE f21dd041; Ruling 62: the GPU stack entry waits for Task 20). Task 13 brief
+  ready. Pattern this session: an Opus review that approves with untrue comments gets a small follow-up commit
+  (Ruling 61) and a scoped Sonnet check.
