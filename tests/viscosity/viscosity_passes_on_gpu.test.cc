@@ -133,6 +133,8 @@ std::unique_ptr<TwoProcessors> BuildTwoProcessors(std::unique_ptr<RatePointFixtu
   if (fixture == nullptr || !fixture->face_inertia.has_value()) {
     return nullptr;
   }
+  // Still valid after the move below: the unique_ptr hands over the same fixture object.
+  const grid::FaceValues<double>& cpu_face_inertia_source = fixture->face_inertia->values;
   auto both = std::make_unique<TwoProcessors>();
   both->fixture = std::move(fixture);
   RatePointFixture& cpu = *both->fixture;
@@ -148,7 +150,7 @@ std::unique_ptr<TwoProcessors> BuildTwoProcessors(std::unique_ptr<RatePointFixtu
   EXPECT_TRUE(gpu_built.has_value());
   both->face_inertia.assign(both->face_place_count, 0.0);
   for (std::size_t place = 0; place < both->face_place_count; ++place) {
-    both->face_inertia[place] = cpu.face_inertia->values.data()[place];
+    both->face_inertia[place] = cpu_face_inertia_source.data()[place];
   }
   grid::FaceValues<double>& cpu_inertia = cpu.buffers().arrays().face_inertia;
   grid::FaceValues<double>& gpu_inertia = both->mirror->buffers->arrays().face_inertia;
