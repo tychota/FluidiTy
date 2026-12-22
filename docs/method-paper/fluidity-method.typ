@@ -50,6 +50,9 @@
 #import "figures/pressure_ladder.typ": pressure-ladder-figure
 #import "figures/pressure_coupled_faces.typ": coupled-faces-figure
 #import "figures/pressure_solve_batches.typ": solve-batches-figure
+#import "figures/viscosity_rate_points.typ": viscosity-rate-points-figure
+#import "figures/viscosity_size_change.typ": viscosity-size-change-figure
+#import "figures/viscosity_two_passes.typ": viscosity-two-passes-figure
 
 #let serif = ("Equity OT A", "Libertinus Serif")
 #let sans = ("Hermes Maia OT 3", "Libertinus Sans")
@@ -5429,7 +5432,16 @@ Every cell with liquid in it has three stretch points, one for each axis, at its
 of the four edges of each of the three axis pairs, twelve in all, which go to shear points. A rate point has one of
 three kinds: `kStretch` for a *stretch point*, `kEdgeShear` for an *edge shear point* at a cell edge that cells of one
 size share, and `kFittedShear` for a *fitted shear point* at a cell centre, found from a local fit. The steps below
-are those of @proc-build-rate-points.
+are those of @proc-build-rate-points. @fig-viscosity-rate-points draws one cell with its stretch points, its
+edge shear points and the liquid quarters.
+
+#figure(
+  viscosity-rate-points-figure(),
+  placement: auto,
+  caption: [An edge shear point at a corner reads the four faces around the corner and weighs the four liquid quarters
+    that meet there, one from each cell; the stretch points at the centre read the two sides of the cell along their
+    axis.],
+) <fig-viscosity-rate-points>
 
 *The viscosity of a cell.* Each cell with `filled_volume` above 0 has the viscosity of its mixture: the mean of the
 viscosities of its ingredients, weighted by the share of its liquid that each ingredient holds
@@ -5491,6 +5503,17 @@ velocity along each axis with four coefficients, and the rate point is half the 
 pair, as in @eq:deformation-rate. A fitted shear point reads one list of faces by index; it never builds an array of
 all the positions it may read.
 
+@fig-viscosity-size-change shows a big cell beside two small cells: the quarters at corners where the sizes meet join
+the fitted points, the others keep their edge points, and the fit of the big cell picks its four face positions.
+
+#figure(
+  viscosity-size-change-figure(),
+  placement: auto,
+  caption: [Where the sizes meet, the liquid quarters join the fitted shear point of their cell (orange); where four
+    cells have one size, they keep an edge shear point (blue). The fit of the big cell picks four faces in the order of
+    their distance from its centre: 1 to 3 are drawn, the fourth is in the next slice.],
+) <fig-viscosity-size-change>
+
 *Order.* The rate points are put in the order of the cell block of their cell, then the ascending `CellId`, then
 the kind, then the axis pair, then the quarter (0 to 3), and they are kept grouped by block, with a begin offset for
 each block. The order is built as a count for each cell, an exclusive prefix sum, and a write, so no step depends on
@@ -5500,6 +5523,14 @@ transpose, so it is symmetric, and its diagonal and its use read the same number
 holds for each face the pairs of a rate point index and a coefficient, ordered by the rate point index. Applying the
 operator is then two gathers, one over the faces of each rate point and one over the rate points of each face, with
 no sum across threads and so no floating-point atomic.
+@fig-viscosity-two-passes draws the two gathers.
+
+#figure(
+  viscosity-two-passes-figure(),
+  placement: auto,
+  caption: [The operator is two gathers over the same links: each rate point sums its faces, then each face sums its
+    rate points, both in a fixed order (the small numbers), so no sum is shared between threads.],
+) <fig-viscosity-two-passes>
 
 *The check.* Faces that are given are not solved. Their velocity times their coefficient moves into
 `rate_from_solids` and their stored coefficient becomes 0. In a shear point the given faces are the solid-flow faces
