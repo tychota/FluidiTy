@@ -1,0 +1,25 @@
+src/fluidity/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_5b516f243ea847 4,12,29
+src/fluidity/viscosity/viscosity_advice.cc
+  s_3c9d154010e85d::t_bf47812c0c0ed2 1-39
+src/fluidity/viscosity/viscosity_advice.h
+  s_3c9d154010e85d::t_cb852b53fcd4b5 1-61
+src/fluidity/viscosity/viscosity_advice.test.cc
+  s_3c9d154010e85d::t_160d1da923d8fb 1-62
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "eeefdf109c14f6750da063acab734272c137b82a",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
