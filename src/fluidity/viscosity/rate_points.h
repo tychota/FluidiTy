@@ -99,8 +99,9 @@ struct RatePointInputs {
 //   (liquid or not), as the half sum of the derivatives along its two axes with coefficients -/+ 0.5 / h on a face
 //   pair. The weight is the shear weight of the four quarters (ComputeShearWeight), and no point is made at zero
 //   weight, in a cell crossed by a solid or when either derivative finds no pair (no face pair of rule (b), at a
-//   surface edge, a grid end or a size change), so a rigid rotation reads rate 0 at every edge point made. A cell's
-//   shear points come after its stretch points, by axis pair XY, XZ, YZ and corner 0 to 3.
+//   surface edge, a grid end or a size change), so a rigid rotation reads rate 0 at every edge point made away from
+//   solids (and at a no-slip solid that turns with the liquid). A cell's shear points come after its stretch points,
+//   by axis pair XY, XZ, YZ and corner 0 to 3.
 //   Step 5 sets the counts and the mark.
 // Units: coefficients in 1/m, rate_from_solids in 1/s, weights in kg m2/s, viscosity in Pa s.
 // Order: points by block of the range, then ascending cell place (the order of CellId inside a block), then kind

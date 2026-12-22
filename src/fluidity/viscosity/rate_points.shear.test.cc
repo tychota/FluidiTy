@@ -615,13 +615,13 @@ grid::FacePlaceIndex FindFaceAtPosition(const grid::GridTables& tables, Axis axi
 }
 
 TEST(BuildRatePoints, TwoReplacementPairsAtTheSameSquaredOffset_TakeTheLowerFacePlaceNotTheFirstScanned) {
-  // A closed grid of 6 x 6 x 6 cells of 1/8 m filled with liquid. The XY edge along Z at x = y = 2 w (cell column and
-  // row 1 | 2), the derivative of u_y along x: the nominal pair is the Y faces of the cells {1, 2} and {2, 2}, and the
-  // second of them has no inertia, so a replacement pair is searched. Three candidates are read, all at squared offset
-  // 1 from the nominal pair's lower cell {1, 2}:
+  // A closed grid of 6 x 6 x 6 cells of 1/8 m filled with liquid. The XY edge along Z at x = y = 2 w (x cell and
+  // y cell 1 | 2), the derivative of u_y along x: the nominal pair is the Y faces of the cells {1, 2} and {2, 2},
+  // and the second of them has no inertia, so a replacement pair is searched. Three candidates are read, all at
+  // squared offset 1 from the nominal pair's lower cell {1, 2}:
   //   first   the cells {0, 2} and {1, 2}, scanned first (the low side of the first wet cell, shift 1);
   //   lower   the cells {1, 1} and {2, 1}, scanned after it, with the lowest face place: the Y faces run x fastest,
-  //           then y, so the row 1 comes before the row 2;
+  //           then y, so the y cell 1 comes before the y cell 2;
   //   upper   the cells {1, 3} and {2, 3}, scanned last.
   // The rule takes the lowest face place of the lower face, not the first pair scanned (main's order).
   const HandSceneSettings settings = {
@@ -635,9 +635,9 @@ TEST(BuildRatePoints, TwoReplacementPairsAtTheSameSquaredOffset_TakeTheLowerFace
   const std::unique_ptr<HandSteps> steps = BuildStepsOfData(std::move(*built), true);
   const grid::GridTables& tables = steps->inputs.tables;
   const double w = 0.125;
-  // The Y face with its high cell {column, row, 1}: at x (column + 1/2) w, y row w, z 3/2 w.
-  const auto find_y_face = [&](int column, int row) {
-    return FindFaceAtPosition(tables, Axis::kY, {.x = (column + 0.5) * w, .y = row * w, .z = 1.5 * w});
+  // The Y face with its high cell {x_cell, y_cell, 1}: at x (x_cell + 1/2) w, y y_cell w, z 3/2 w.
+  const auto find_y_face = [&](int x_cell, int y_cell) {
+    return FindFaceAtPosition(tables, Axis::kY, {.x = (x_cell + 0.5) * w, .y = y_cell * w, .z = 1.5 * w});
   };
   const grid::FacePlaceIndex nominal_upper = find_y_face(2, 2);
   const grid::FacePlaceIndex first_lower = find_y_face(0, 2);

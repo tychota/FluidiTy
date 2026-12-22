@@ -81,9 +81,10 @@
 //   strictly smaller). No pair: main fails (1169-1174, reached for a positive weight); the rebuild does not. The
 //   derivative then has no face pair, at a free surface, a grid end with no solid, a size change one cell away and a
 //   layer of liquid one cell thick on a solid: the result is flagged has_no_face_pair, with no coefficient, no solid,
-//   no replacement pair, and no failure, and the edge makes no rate point (main makes none there either: its owner
-//   loop, 1123-1128, skips it). The coefficient of each face of a pair that is found is -/+ 0.5 / h (main 1093, applied
-//   at 1184), minus on the lower face.
+//   no replacement pair, and no failure, and the edge makes no rate point (main makes no point there either: it skips
+//   the edge when no cell around it has an equation, 1123-1128, and otherwise fails the build, 1169-1174). The
+//   coefficient of each face of a pair that is found is -/+ 0.5 / h (main 1093, applied at 1184), minus on the lower
+//   face.
 //
 // Words:
 //   pair           the two faces of axis a, one cell width apart along b, that an edge derivative reads; the lower

@@ -617,6 +617,32 @@ TEST(RatePointsShear, LiquidBlockOneBlockRange_TakesABorderCellViscosityFromItsA
   EXPECT_EQ(point_count, 1);
 }
 
+TEST(RatePointsShear, LiquidBlockOneBlockRange_BlamesABorderCellWhoseIngredientVolumeIsNegative) {
+  // The scene of the test above: the edge of the dry cell {3, 3, 1} of block 0 reads the viscosity of the border cell
+  // {4, 3, 2} of the next block. That cell holds an ingredient volume of -1 m3. The range of block 0 fails with
+  // kBadInput at the border cell, not at the owner of the edge. The build over every block fails at the same cell,
+  // which its viscosity step (step 3) reaches first.
+  const std::unique_ptr<Fixture> fixture = BuildBlockFixture();
+  ASSERT_NE(fixture, nullptr);
+  const grid::GridTables tables = fixture->staggered_grid().tables(RunOn::kCpu);
+  const grid::CellPlaceIndex border_cell =
+      grid::FindCellPlace(tables, grid::ToCellId(grid::SizeLevel{0}, {.x = 4, .y = 3, .z = 2}));
+  ASSERT_NE(border_cell.value, grid::kNoIndex);
+  ASSERT_GE(border_cell.value, static_cast<std::uint32_t>(grid::kCellPlacesPerBlock));
+  fixture->held_amounts.amounts.ingredient_volume.data()[border_cell.value] = -1.0;
+  const grid::CellBlockRange block_zero = {.first_block = 0, .block_count = 1};
+  const std::expected<void, ViscosityFailure> in_range =
+      BuildRatePoints(fixture->inputs(block_zero), fixture->buffers());
+  ASSERT_FALSE(in_range.has_value());
+  EXPECT_EQ(in_range.error().error, ViscosityError::kBadInput);
+  EXPECT_EQ(in_range.error().cell_index.value, border_cell.value);
+  EXPECT_EQ(in_range.error().magnitude, -1.0);
+  const std::expected<void, ViscosityFailure> whole = BuildRatePoints(fixture->inputs(), fixture->buffers());
+  ASSERT_FALSE(whole.has_value());
+  EXPECT_EQ(whole.error().error, ViscosityError::kBadInput);
+  EXPECT_EQ(whole.error().cell_index.value, border_cell.value);
+}
+
 // Takes the particles out of every third cell place that holds liquid by its geometry: such a cell has current_volume 0
 // and takes the viscosity of a touching cell that has particles (the one-ring rule).
 void ApplyNoParticlesToEveryThirdLiquidCell(Fixture& fixture) {

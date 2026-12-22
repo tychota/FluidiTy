@@ -18,11 +18,10 @@
 //   coefficients -/+ 0.5 / cell width. Each face of the pair is read or missing (rule M). A pair with one missing face
 //   takes the solid whose face lies on the plane between the two faces (rule (a), the liquid sticks or slips by
 //   Navier's condition); a pair with two missing faces, or with no solid there, takes the nearest pair of read faces
-//   that shares an open connection with the edge (rule (b)). When rule (b) finds none for either derivative, the edge
-//   makes no rate point at all: half a shear is no shear, and a rigid rotation would read half of du_z/dx there. A
-//   read face that is closed, a solid-flow
-//   face, is given: its velocity is the solid's flow through it, so it adds to rate_from_solids and its stored
-//   coefficient is 0.
+//   that shares an open connection with the edge (rule (b)). When rule (b) finds none for one of the two derivatives,
+//   either one, the edge makes no rate point at all: half a shear is no shear, and a rigid rotation would read half of
+//   du_z/dx there. A read face that is closed, a solid-flow face, is given: its velocity is the solid's flow through
+//   it, so it adds to rate_from_solids and its stored coefficient is 0.
 //   The weight of an edge point reads the viscosity of its four cells. A cell of the range has it in cell_viscosity; a
 //   border cell, outside the range, gets it from the cell amounts by the same rule, and nothing is written to it.
 //
