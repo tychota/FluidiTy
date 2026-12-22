@@ -4,7 +4,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <utility>
+#include <vector>
 
+#include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/scalar_math.h"
 #include "fluidity/base/tree_sum.h"
@@ -19,6 +22,7 @@
 #include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
 #include "fluidity/viscosity/deformation_rate.h"
+#include "fluidity/viscosity/failure_mapping.h"
 #include "fluidity/viscosity/pressure_failure_mapping.h"
 #include "fluidity/viscosity/rate_points.h"
 #include "fluidity/viscosity/solve_viscosity_and_pressure.h"
@@ -30,12 +34,30 @@
 namespace fluidity::viscosity {
 namespace {
 
+// The vectors of the sealed gas blobs, one entry for each blob of the equations (the unknown q_j of each blob, in Pa
+// above the atmosphere, and what goes with it). The blob forms of pressure take a Buffer of one value for each blob, so
+// each vector the outer loop hands to one is a Buffer; the kept directions and responses are plain host vectors, a
+// block of `count` values for each kept index, and are copied into `direction` and `response` for the calls. A call
+// without a blob has count 0 and empty vectors.
+struct BlobWork {
+  std::uint32_t count = 0;
+  Buffer<double> zero_pressure;  // q = 0 for the base momentum; never written.
+  Buffer<double> pressure;  // The candidate q_j.
+  Buffer<double> volume_error;  // E_j of the candidate (m3/s), as ComputeVolumeError gives it.
+  Buffer<double> diagonal;  // S_j + the sum over the blob's connections of g_c x connection scale (m3/(Pa s)).
+  Buffer<double> direction;  // The direction's blob entries of the correction being made.
+  Buffer<double> response;  // The response's blob entries of the correction being made.
+  std::vector<double> kept_directions;  // kKeptDirectionCount blocks of `count`.
+  std::vector<double> kept_responses;
+};
+
 // What one call works on: the equations and the buffers of both modules, the grid and the place counts. The call owns
-// none of them.
+// none of them (the blobs' vectors belong to the call's own BlobWork).
 struct SolveContext {
   const pressure::PressureEquations* equations = nullptr;
   pressure::PressureBuffers* pressure_buffers = nullptr;
   ViscosityBuffers* buffers = nullptr;
+  BlobWork* blobs = nullptr;
   const grid::StaggeredGrid* grid = nullptr;
   std::uint32_t block_count = 0;
   std::uint32_t face_place_count = 0;
@@ -80,11 +102,11 @@ bool IsSameArray(const FirstValues* first, const SecondValues* second) {
       && static_cast<const void*>(first->data()) == static_cast<const void*>(second->data());
 }
 
-// Whether the equations hold a term that the rate points do not hold yet: a blocking-material face, a sealed gas blob
-// or a free solid.
-bool IsAnyCoupledTermHeld(const pressure::PressureEquations& equations) {
-  return equations.blocking_material_face_count != 0 || equations.sealed_gas_blob_count != 0
-      || !equations.free_solid_pushes.empty() || !equations.free_solid_motion_before_pressure.empty();
+// Whether the equations hold a term that the rate points do not hold yet: a blocking-material face or a free solid. A
+// sealed gas blob is not one: it is an unknown of the outer loop and the rate points never read it.
+bool IsAnyUnbuiltCoupledTermHeld(const pressure::PressureEquations& equations) {
+  return equations.blocking_material_face_count != 0 || !equations.free_solid_pushes.empty()
+      || !equations.free_solid_motion_before_pressure.empty();
 }
 
 // Whether an output array is one of the arrays of the viscosity buffers.
@@ -152,7 +174,8 @@ ViscosityFailure FindBadInput(
   const bool is_block_range_partial =
       liquid.block_range.first_block != 0 || liquid.block_range.block_count != liquid.grid->counts().cell_blocks;
   const bool is_span_wrong = inputs.blocking_material_faces.size() != equations.blocking_material_face_count
-      || !outputs.blocking_material_velocity_after_pressure.empty() || !outputs.sealed_gas_pressure.empty()
+      || !outputs.blocking_material_velocity_after_pressure.empty()
+      || outputs.sealed_gas_pressure.size() != equations.sealed_gas_blob_count
       || !extra.material_face_velocity_after_solve.empty() || !extra.free_solid_motion.empty();
   const bool is_velocity_before_pressure_other = liquid.velocity_before_pressure != equations.velocity_before_pressure;
   const bool is_output_an_input = outputs.velocity_after_pressure == liquid.velocity_before_pressure
@@ -160,8 +183,8 @@ ViscosityFailure FindBadInput(
       || IsOutputAmongTheBufferArrays(outputs, buffers.arrays());
   const bool is_pressure_the_velocity = IsSameArray(outputs.pressure, outputs.velocity_after_pressure);
   const bool is_bad = liquid.face_inertia != nullptr || is_setting_out_of_range || is_block_range_partial
-      || is_span_wrong || is_velocity_before_pressure_other || IsAnyCoupledTermHeld(equations) || is_output_an_input
-      || is_pressure_the_velocity;
+      || is_span_wrong || is_velocity_before_pressure_other || IsAnyUnbuiltCoupledTermHeld(equations)
+      || is_output_an_input || is_pressure_the_velocity;
   return is_bad ? BuildFailure(ViscosityError::kBadInput) : ViscosityFailure{};
 }
 
@@ -265,9 +288,37 @@ double ComputeCellDot(const double* first, const double* second, std::uint32_t b
   return math::TreeSumOf(block_count, partial_of_block);
 }
 
+// The dot product of two blob vectors: math::TreeSumOf over the blobs in index order (design step 20).
+double ComputeBlobDot(const double* first, const double* second, std::uint32_t blob_count) {
+  return math::TreeSumOf(blob_count, [first, second](std::size_t blob) {
+    return first[blob] * second[blob];
+  });
+}
+
+// The dot product of two vectors of the joint unknowns (the cells and the blobs): the cell part, then the blob part,
+// added once in that order (design step 11). A call without a blob gives the cell part alone, so its bytes are those of
+// the cell dot.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a dot product is symmetric, so the two vectors may be given in either order.
+double ComputeJointDot(
+    const SolveContext& context,
+    const double* first_cells,
+    const double* second_cells,
+    const double* first_blobs,
+    const double* second_blobs
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  const double cell_dot = ComputeCellDot(first_cells, second_cells, context.block_count);
+  if (context.blobs->count == 0) {
+    return cell_dot;
+  }
+  return cell_dot + ComputeBlobDot(first_blobs, second_blobs, context.blobs->count);
+}
+
 // Step 3: the velocity diagonal and the pressure diagonal. The connection scale of a solved face is its face inertia
 // over its velocity diagonal (0 at a given face, whose diagonal is 0); the buffers' scaled_error holds it for the one
-// call of pressure::ComputeOwnWeight, which no later stage reads.
+// call of pressure::ComputeOwnWeight, which no later stage reads. The same call gives each sealed gas blob its
+// diagonal, S_j + the sum over its connections of g_c x connection scale.
 std::expected<void, ViscosityFailure> ApplyDiagonals(const SolveContext& context) {
   ViscosityArrays& arrays = context.buffers->arrays();
   const std::expected<void, ViscosityFailure> diagonal_written = ComputeVelocityDiagonal(*context.buffers);
@@ -280,14 +331,20 @@ std::expected<void, ViscosityFailure> ApplyDiagonals(const SolveContext& context
         face_inertia == 0.0 ? 0.0 : face_inertia / arrays.velocity_diagonal.data()[place];
   }
   return MapPressureResult(
-      pressure::ComputeOwnWeight(*context.equations, &arrays.scaled_error, arrays.pressure_diagonal)
+      pressure::ComputeOwnWeight(
+          *context.equations,
+          &arrays.scaled_error,
+          arrays.pressure_diagonal,
+          context.blobs->diagonal
+      )
   );
 }
 
 // Step 4: the base momentum of every face place. A solved face: face inertia x velocity before pressure, plus the push
 // of zero pressure with the given terms included, less, for each rate point of the face in rate point order, the stored
 // coefficient x sqrt(step duration x weight) x rate_from_solids. A given face: 0 (its momentum is not read). The
-// buffers' pressure_candidate holds the zero pressure and is overwritten by step 5.
+// buffers' pressure_candidate holds the zero pressure and is overwritten by step 5; the blobs' zero_pressure is the
+// zero q of each blob.
 std::expected<void, ViscosityFailure> ApplyBaseMomentum(const SolveContext& context) {
   ViscosityArrays& arrays = context.buffers->arrays();
   for (std::uint32_t place = 0; place < context.cell_place_count; ++place) {
@@ -297,6 +354,7 @@ std::expected<void, ViscosityFailure> ApplyBaseMomentum(const SolveContext& cont
       pressure::ComputePressurePush(
           *context.equations,
           arrays.pressure_candidate,
+          context.blobs->zero_pressure,
           pressure::GivenTerms::kIncluded,
           arrays.base_momentum
       )
@@ -368,13 +426,24 @@ enum class BaseMomentum : std::uint8_t {
   kLeftOut,
 };
 
-// The momentum for the pressure `pressure`: the push of the pressure with the given terms left out, plus the base
-// momentum when `base_momentum` is kIncluded, into the buffers' momentum.
-std::expected<void, ViscosityFailure>
-ApplyMomentum(const SolveContext& context, const grid::CellValues<double>& pressure, BaseMomentum base_momentum) {
+// The momentum for the pressure `pressure` and the blob pressures `blob_pressure`: the push of the pressure with the
+// given terms left out (the far end of a blob connection at q_j), plus the base momentum when `base_momentum` is
+// kIncluded, into the buffers' momentum.
+std::expected<void, ViscosityFailure> ApplyMomentum(
+    const SolveContext& context,
+    const grid::CellValues<double>& pressure,
+    const Buffer<double>& blob_pressure,
+    BaseMomentum base_momentum
+) {
   ViscosityArrays& arrays = context.buffers->arrays();
   const std::expected<void, ViscosityFailure> push_written = MapPressureResult(
-      pressure::ComputePressurePush(*context.equations, pressure, pressure::GivenTerms::kLeftOut, arrays.momentum)
+      pressure::ComputePressurePush(
+          *context.equations,
+          pressure,
+          blob_pressure,
+          pressure::GivenTerms::kLeftOut,
+          arrays.momentum
+      )
   );
   if (!push_written.has_value() || base_momentum == BaseMomentum::kLeftOut) {
     return push_written;
@@ -385,10 +454,13 @@ ApplyMomentum(const SolveContext& context, const grid::CellValues<double>& press
   return {};
 }
 
-// Step 7: the direction of one outer iteration into `direction`: the volume error over the pressure diagonal in a cell
-// with an equation, 0 elsewhere. A cell whose diagonal is not above 0 and whose volume error is not 0 has no usable
-// direction: kPressureSolveDidNotConverge there.
-std::expected<void, ViscosityFailure> ApplyDirection(const SolveContext& context, grid::CellValues<double>& direction) {
+// Step 7: the direction of one outer iteration into `direction` and `blob_direction` (the blob entries): the volume
+// error over the diagonal in a cell with an equation and in each blob (E_j / diagonal_j), 0 elsewhere. A cell whose
+// diagonal is not above 0 and whose volume error is not 0 has no usable direction: kPressureSolveDidNotConverge there;
+// a blob has no cell to name, so its failure carries no cell place (a blob's diagonal is S_j plus non-negative terms,
+// and S_j is above 0, so it fails only for a value that is not finite).
+std::expected<void, ViscosityFailure>
+ApplyDirection(const SolveContext& context, grid::CellValues<double>& direction, double* blob_direction) {
   const ViscosityArrays& arrays = context.buffers->arrays();
   for (std::uint32_t place = 0; place < context.cell_place_count; ++place) {
     const double volume_error = arrays.imbalance.data()[place];
@@ -404,28 +476,59 @@ std::expected<void, ViscosityFailure> ApplyDirection(const SolveContext& context
       return std::unexpected(BuildCellFailure(ViscosityError::kNotFinite, place, direction.data()[place]));
     }
   }
+  const BlobWork& blobs = *context.blobs;
+  for (std::uint32_t blob = 0; blob < blobs.count; ++blob) {
+    const double volume_error = blobs.volume_error.data()[blob];
+    const double diagonal = blobs.diagonal.data()[blob];
+    if (diagonal > 0.0) {
+      blob_direction[blob] = volume_error / diagonal;
+    } else if (volume_error == 0.0) {
+      blob_direction[blob] = 0.0;
+    } else {
+      return std::unexpected(
+          BuildCellFailure(ViscosityError::kPressureSolveDidNotConverge, grid::kNoIndex, volume_error)
+      );
+    }
+    if (!math::IsFinite(blob_direction[blob])) {
+      return std::unexpected(BuildCellFailure(ViscosityError::kNotFinite, grid::kNoIndex, blob_direction[blob]));
+    }
+  }
   return {};
 }
 
-// Makes the pair (direction, response) at kept index `kept_index` orthogonal to the pairs before it, in the order they
-// were kept: response -= overlap x kept response and direction -= overlap x kept direction, with overlap = response .
-// kept response; then divides both by the norm of the response. Fails kPressureSolveDidNotConverge when the norm is 0
-// or not finite (magnitude the norm).
+// Makes the pair (direction, response) at kept index `kept_index_of_pair` orthogonal to the pairs before it, in the
+// order they were kept: response -= overlap x kept response and direction -= overlap x kept direction, with overlap =
+// response . kept response (the cells, then the blobs); then divides both by the norm of the response. The blob entries
+// of the pair are the kept blocks of the blobs' work. Fails kPressureSolveDidNotConverge when the norm is 0 or not
+// finite (magnitude the norm).
 std::expected<void, ViscosityFailure> ApplyOrthonormalPair(const SolveContext& context, int kept_index_of_pair) {
   ViscosityArrays& arrays = context.buffers->arrays();
+  BlobWork& blobs = *context.blobs;
   const auto kept_index = static_cast<std::size_t>(kept_index_of_pair);
+  const std::size_t blob_block = kept_index * blobs.count;
   grid::CellValues<double>& direction = arrays.kept_directions[kept_index];
   grid::CellValues<double>& response = arrays.kept_responses[kept_index];
+  double* blob_direction = blobs.kept_directions.data() + blob_block;
+  double* blob_response = blobs.kept_responses.data() + blob_block;
   for (std::size_t previous = 0; previous < kept_index; ++previous) {
     const grid::CellValues<double>& previous_response = arrays.kept_responses[previous];
     const grid::CellValues<double>& previous_direction = arrays.kept_directions[previous];
-    const double overlap = ComputeCellDot(response.data(), previous_response.data(), context.block_count);
+    const std::size_t previous_block = previous * blobs.count;
+    const double* previous_blob_response = blobs.kept_responses.data() + previous_block;
+    const double* previous_blob_direction = blobs.kept_directions.data() + previous_block;
+    const double overlap =
+        ComputeJointDot(context, response.data(), previous_response.data(), blob_response, previous_blob_response);
     for (std::uint32_t place = 0; place < context.cell_place_count; ++place) {
       response.data()[place] -= overlap * previous_response.data()[place];
       direction.data()[place] -= overlap * previous_direction.data()[place];
     }
+    for (std::uint32_t blob = 0; blob < blobs.count; ++blob) {
+      blob_response[blob] -= overlap * previous_blob_response[blob];
+      blob_direction[blob] -= overlap * previous_blob_direction[blob];
+    }
   }
-  const double norm = std::sqrt(ComputeCellDot(response.data(), response.data(), context.block_count));
+  const double norm =
+      std::sqrt(ComputeJointDot(context, response.data(), response.data(), blob_response, blob_response));
   if (!math::IsFinite(norm) || norm <= 0.0) {
     return std::unexpected(BuildCellFailure(ViscosityError::kPressureSolveDidNotConverge, grid::kNoIndex, norm));
   }
@@ -433,11 +536,26 @@ std::expected<void, ViscosityFailure> ApplyOrthonormalPair(const SolveContext& c
     response.data()[place] /= norm;
     direction.data()[place] /= norm;
   }
+  for (std::uint32_t blob = 0; blob < blobs.count; ++blob) {
+    blob_response[blob] /= norm;
+    blob_direction[blob] /= norm;
+  }
   return {};
 }
 
+// Copies `count` values from a host vector into a blob Buffer.
+void ApplyBlobCopy(const double* source, std::uint32_t count, Buffer<double>& target) {
+  for (std::uint32_t blob = 0; blob < count; ++blob) {
+    target.data()[blob] = source[blob];
+  }
+}
+
 // Steps 6 and 7 for one outer iteration that was not accepted: the direction, its inner solve, its response, the
-// orthonormal pair and the move of the pressure. `kept_count` is the number of pairs held and gives the kept index.
+// orthonormal pair and the move of the pressure and of the blob pressures. `kept_count` is the number of pairs held and
+// gives the kept index. The blob entries go the same way as the cells: the direction E_j / diagonal_j, the push with
+// the far end of each blob connection at the direction's blob entry (given terms left out), the response by the blob
+// form of ComputeVolumeError (given terms left out), the same pair made orthonormal with the cells, and q_j moves by
+// the same step.
 std::expected<void, ViscosityFailure> ApplyPressureCorrection(
     const SolveContext& context,
     const ViscositySettings& settings,
@@ -446,13 +564,17 @@ std::expected<void, ViscosityFailure> ApplyPressureCorrection(
     SolveCounts& counts
 ) {
   ViscosityArrays& arrays = context.buffers->arrays();
+  BlobWork& blobs = *context.blobs;
   if (kept_count == settings.kept_response_count) {
     kept_count = 0;
   }
   const auto kept_index = static_cast<std::size_t>(kept_count);
+  const std::size_t blob_block = kept_index * blobs.count;
   grid::CellValues<double>& direction = arrays.kept_directions[kept_index];
   grid::CellValues<double>& response = arrays.kept_responses[kept_index];
-  const std::expected<void, ViscosityFailure> direction_found = ApplyDirection(context, direction);
+  double* blob_direction = blobs.kept_directions.data() + blob_block;
+  double* blob_response = blobs.kept_responses.data() + blob_block;
+  const std::expected<void, ViscosityFailure> direction_found = ApplyDirection(context, direction, blob_direction);
   if (!direction_found.has_value()) {
     return direction_found;
   }
@@ -461,8 +583,9 @@ std::expected<void, ViscosityFailure> ApplyPressureCorrection(
   if (!mean_removed.has_value()) {
     return mean_removed;
   }
+  ApplyBlobCopy(blob_direction, blobs.count, blobs.direction);
   const std::expected<void, ViscosityFailure> momentum_found =
-      ApplyMomentum(context, direction, BaseMomentum::kLeftOut);
+      ApplyMomentum(context, direction, blobs.direction, BaseMomentum::kLeftOut);
   if (!momentum_found.has_value()) {
     return momentum_found;
   }
@@ -475,25 +598,38 @@ std::expected<void, ViscosityFailure> ApplyPressureCorrection(
       pressure::ComputeVolumeError(
           *context.equations,
           direction,
+          blobs.direction,
           arrays.candidate_velocity,
           pressure::GivenTerms::kLeftOut,
-          response
+          response,
+          blobs.response
       )
   );
   if (!response_found.has_value()) {
     return response_found;
   }
+  for (std::uint32_t blob = 0; blob < blobs.count; ++blob) {
+    blob_response[blob] = blobs.response.data()[blob];
+  }
   const std::expected<void, ViscosityFailure> pair_made = ApplyOrthonormalPair(context, kept_count);
   if (!pair_made.has_value()) {
     return pair_made;
   }
-  const double step = ComputeCellDot(arrays.imbalance.data(), response.data(), context.block_count);
+  const double step =
+      ComputeJointDot(context, arrays.imbalance.data(), response.data(), blobs.volume_error.data(), blob_response);
   for (std::uint32_t place = 0; place < context.cell_place_count; ++place) {
     const double moved_pressure = arrays.pressure_candidate.data()[place] - (step * direction.data()[place]);
     if (!math::IsFinite(moved_pressure)) {
       return std::unexpected(BuildCellFailure(ViscosityError::kNotFinite, place, moved_pressure));
     }
     arrays.pressure_candidate.data()[place] = moved_pressure;
+  }
+  for (std::uint32_t blob = 0; blob < blobs.count; ++blob) {
+    const double moved_blob_pressure = blobs.pressure.data()[blob] - (step * blob_direction[blob]);
+    if (!math::IsFinite(moved_blob_pressure)) {
+      return std::unexpected(BuildCellFailure(ViscosityError::kNotFinite, grid::kNoIndex, moved_blob_pressure));
+    }
+    blobs.pressure.data()[blob] = moved_blob_pressure;
   }
   ++kept_count;
   return {};
@@ -506,9 +642,10 @@ struct OuterResult {
   double largest_momentum_error = 0;
 };
 
-// Steps 5 to 7: the outer loop. Starts the pressure and the candidate velocity, then for each outer iteration solves
-// the candidate velocity, measures its volume error and asks pressure's check; an iteration that the check does not
-// accept corrects the pressure. Gives the report of the accepted check, or the failure.
+// Steps 5 to 7: the outer loop. Starts the pressure (and each blob's q_j at its carried value) and the candidate
+// velocity, then for each outer iteration solves the candidate velocity, measures its volume error (the cells' and the
+// blobs') and asks pressure's check with the blob pressures given; an iteration that the check does not accept corrects
+// the pressure. Gives the report of the accepted check, or the failure.
 std::expected<OuterResult, ViscosityFailure> RunOuterLoop(
     const SolveContext& context,
     const ViscositySettings& settings,
@@ -516,9 +653,11 @@ std::expected<OuterResult, ViscosityFailure> RunOuterLoop(
     SolveCounts& counts
 ) {
   ViscosityArrays& arrays = context.buffers->arrays();
-  // Step 5: the start pressure, and the candidate velocity from the velocity before pressure (a given face keeps it).
+  BlobWork& blobs = *context.blobs;
+  // Step 5: the start pressure, the blobs' carried pressures, and the candidate velocity from the velocity before
+  // pressure (a given face keeps it).
   const std::expected<void, ViscosityFailure> started =
-      MapPressureResult(pressure::ComputeStartPressure(*context.equations, arrays.pressure_candidate));
+      MapPressureResult(pressure::ComputeStartPressure(*context.equations, arrays.pressure_candidate, blobs.pressure));
   if (!started.has_value()) {
     return std::unexpected(started.error());
   }
@@ -530,7 +669,7 @@ std::expected<OuterResult, ViscosityFailure> RunOuterLoop(
   for (int outer_iteration = 0;; ++outer_iteration) {
     // Step 6: the candidate.
     const std::expected<void, ViscosityFailure> momentum_found =
-        ApplyMomentum(context, arrays.pressure_candidate, BaseMomentum::kIncluded);
+        ApplyMomentum(context, arrays.pressure_candidate, blobs.pressure, BaseMomentum::kIncluded);
     if (!momentum_found.has_value()) {
       return std::unexpected(momentum_found.error());
     }
@@ -543,9 +682,11 @@ std::expected<OuterResult, ViscosityFailure> RunOuterLoop(
         pressure::ComputeVolumeError(
             *context.equations,
             arrays.pressure_candidate,
+            blobs.pressure,
             arrays.candidate_velocity,
             pressure::GivenTerms::kIncluded,
-            arrays.imbalance
+            arrays.imbalance,
+            blobs.volume_error
         )
     );
     if (!measured.has_value()) {
@@ -555,6 +696,7 @@ std::expected<OuterResult, ViscosityFailure> RunOuterLoop(
         pressure::CheckFlowImbalance(
             *context.equations,
             arrays.pressure_candidate,
+            blobs.pressure,
             arrays.candidate_velocity,
             settings.pressure_acceptance,
             *context.pressure_buffers
@@ -579,6 +721,41 @@ std::expected<OuterResult, ViscosityFailure> RunOuterLoop(
   }
 }
 
+// Builds a vector of one value for each sealed gas blob, every value 0, on the CPU.
+std::expected<Buffer<double>, ViscosityFailure> BuildBlobVector(std::uint32_t blob_count) {
+  std::expected<Buffer<double>, BufferError> built = BuildBuffer<double>(RunOn::kCpu, blob_count);
+  if (!built.has_value()) {
+    return std::unexpected(ToViscosityFailure(built.error(), std::uint64_t{blob_count} * sizeof(double)));
+  }
+  return std::move(*built);
+}
+
+// Builds the blobs' vectors for `blob_count` blobs, every value 0. Fails kOutOfMemory (magnitude the bytes asked) when
+// the memory is not there.
+std::expected<BlobWork, ViscosityFailure> BuildBlobWork(std::uint32_t blob_count) {
+  BlobWork work;
+  work.count = blob_count;
+  const std::array<Buffer<double>*, 6> vectors = {
+      &work.zero_pressure,
+      &work.pressure,
+      &work.volume_error,
+      &work.diagonal,
+      &work.direction,
+      &work.response,
+  };
+  for (Buffer<double>* vector : vectors) {
+    std::expected<Buffer<double>, ViscosityFailure> built = BuildBlobVector(blob_count);
+    if (!built.has_value()) {
+      return std::unexpected(built.error());
+    }
+    *vector = std::move(*built);
+  }
+  const std::size_t kept_value_count = std::size_t{blob_count} * static_cast<std::size_t>(kKeptDirectionCount);
+  work.kept_directions.resize(kept_value_count, 0.0);
+  work.kept_responses.resize(kept_value_count, 0.0);
+  return work;
+}
+
 }  // namespace
 
 std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReportingWrites(
@@ -596,10 +773,17 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReport
   if (problem.error != ViscosityError::kNone) {
     return std::unexpected(problem);
   }
+  // The sealed gas blobs' vectors, one value for each blob (none without a blob). Nothing in them reaches the outputs
+  // before step 9.
+  std::expected<BlobWork, ViscosityFailure> blob_work = BuildBlobWork(inputs.pressure_equations->sealed_gas_blob_count);
+  if (!blob_work.has_value()) {
+    return std::unexpected(blob_work.error());
+  }
   SolveContext context;
   context.equations = inputs.pressure_equations;
   context.pressure_buffers = inputs.pressure_buffers;
   context.buffers = &buffers;
+  context.blobs = &*blob_work;
   context.grid = inputs.rate_point_inputs.grid;
   context.block_count = context.grid->counts().cell_blocks;
   context.face_place_count = context.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
@@ -667,6 +851,13 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReport
   }
   if (on_output_array_written) {
     on_output_array_written(2);
+  }
+  // The accepted q of each blob: this step's value, never the carried one of the step before.
+  for (std::uint32_t blob = 0; blob < context.blobs->count; ++blob) {
+    outputs.sealed_gas_pressure[blob] = context.blobs->pressure.data()[blob];
+  }
+  if (on_output_array_written && context.blobs->count > 0) {
+    on_output_array_written(3);
   }
   outputs.step_try = context.equations->step_try;
   ViscosityResult result;

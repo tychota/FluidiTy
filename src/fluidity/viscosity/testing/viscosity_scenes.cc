@@ -563,9 +563,13 @@ ApplyCoupledTermsInputs(ViscousScene& scene, const CoupledTermsSceneSettings& se
   };
   scene.sealed_gas_blobs = {sealed_gas_blob};
 
-  // Step 4: the free solid. An equation is numbered by the rank of its cell among the cells that hold liquid, in
+  // Step 4: the free solid (none when the plate is driven: its motion is then in the solid velocity of the scene). An
+  // equation is numbered by the rank of its cell among the cells that hold liquid, in
   // ascending cell place: cells 1 to 7 are equations 0 to 6. The four under the plate push it along +z, each at the
   // centre of its top face.
+  if (!settings.has_free_solid) {
+    return {};
+  }
   pressure_scene.arrays.free_solids = {{.mass = settings.solid_mass, .inertia_at_start = settings.solid_inertia}};
   scene.free_solid_motion_before_pressure = {
       settings.solid_velocity.x,
@@ -622,7 +626,7 @@ SceneResult BuildCoupledTermsScene(const CoupledTermsSceneSettings& settings) {
       .angular_velocity = settings.solid_angular_velocity,
   };
   contact::Solid free_solid = contact::ToSolid(plate, motion, 2);
-  free_solid.reports_reaction = true;
+  free_solid.reports_reaction = settings.has_free_solid;
   const CoupledSolidMotion solid_motion = {
       .origin = settings.solid_origin,
       .velocity = settings.solid_velocity,

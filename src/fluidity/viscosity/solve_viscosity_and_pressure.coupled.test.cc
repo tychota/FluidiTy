@@ -1,0 +1,394 @@
+#include "fluidity/viscosity/solve_viscosity_and_pressure.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <span>
+#include <vector>
+
+#include "fluidity/base/axis.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/grid_values.h"
+#include "fluidity/pressure/pressure_equations.h"
+#include "fluidity/viscosity/testing/coupled_terms_reference.h"
+#include "fluidity/viscosity/testing/rate_point_fixture.h"
+#include "fluidity/viscosity/testing/viscosity_scenes.h"
+#include "fluidity/viscosity/viscosity_error.h"
+
+namespace fluidity::viscosity {
+namespace {
+
+// NOLINTBEGIN(readability-function-cognitive-complexity): a test expands one branch for each EXPECT_ macro.
+
+using testing::BuildHeldSolvedArrays;
+using testing::BuildRatePointFixture;
+using testing::HeldSolvedArrays;
+using testing::RatePointFixture;
+
+constexpr double kViscosity = 50;  // Pa s, the coupled terms scene's.
+constexpr double kSentinel = 7.0;  // What the outputs hold before a call: no solve writes it.
+constexpr std::uint64_t kStaleMark = 99;  // A mark left by an earlier call.
+
+// The scene of the unit: the blob, no material at the face between cells 1 and 3 (open, the twin) and the plate a
+// driven solid at the given motion. It is the system that the dense reference builds with
+// CoupledTermsSettings::is_open_twin.
+testing::CoupledTermsSceneSettings BuildBlobSceneSettings() {
+  testing::CoupledTermsSceneSettings settings;
+  settings.has_near_material_face = false;
+  settings.has_free_solid = false;
+  return settings;
+}
+
+// A scene, its fixture and the arrays of a joint solve. Held by a unique_ptr: the arrays point into it.
+struct BlobRun {
+  std::unique_ptr<RatePointFixture> fixture;
+  std::unique_ptr<HeldSolvedArrays> solved;
+};
+
+std::unique_ptr<BlobRun> BuildBlobRun(const testing::CoupledTermsSceneSettings& settings) {
+  auto run = std::make_unique<BlobRun>();
+  run->fixture = BuildRatePointFixture(settings);
+  if (run->fixture == nullptr) {
+    ADD_FAILURE() << "the scene did not build";
+    return nullptr;
+  }
+  testing::ApplyLiquidViscosity(*run->fixture, kViscosity);
+  run->solved = BuildHeldSolvedArrays(run->fixture->staggered_grid(), 1);
+  if (run->solved == nullptr) {
+    ADD_FAILURE() << "the solved arrays did not build";
+    return nullptr;
+  }
+  return run;
+}
+
+// The limits of the comparison with the dense reference. The outer loop stops when pressure's check accepts: every
+// cell's volume error is at most max_volume_error_rate x its filled volume (1e-3 m3 here) per second. The scene's
+// pressure operator has its smallest eigenvalue at 9.9e-7 m3/(Pa s) (the dense reference), so a volume error of e m3/s
+// can hide a pressure error of e / 9.9e-7 Pa: with a rate of 1e-9 1/s, e = 1e-12 m3/s and the pressure may be off by
+// 1e-6 Pa, against pressures of up to 232 Pa (4e-9 of them); the velocity then follows through the inner solve, whose
+// tolerance is 1e-10 of the largest momentum entry. kLimitRelative is 1e-8 of the largest dense value of each kind
+// (velocity, pressure): above that reach, and about 100 times the 8.7e-11 (velocity) and 5.9e-11 (pressure) that the
+// step measured. A difference that a pressure taken one step late makes is of the order of the pressure itself (checked
+// below).
+constexpr double kAcceptanceRate = 1e-9;  // 1/s.
+constexpr double kLimitRelative = 1e-8;
+
+ViscositySettings BuildTightSettings() {
+  ViscositySettings settings;
+  settings.pressure_acceptance.max_volume_error_rate = kAcceptanceRate;
+  return settings;
+}
+
+std::expected<ViscosityResult, ViscosityFailure>
+SolveBlobRun(BlobRun& run, const ViscositySettings& settings, const std::atomic<bool>* cancel_requested = nullptr) {
+  return SolveViscosityAndPressure(
+      run.fixture->ToViscosityInputs(),
+      settings,
+      cancel_requested,
+      run.fixture->buffers(),
+      run.solved->arrays
+  );
+}
+
+void PrintCounts(const char* name, const ViscosityResult& result) {
+  std::cout << name << ": " << result.pressure_iteration_count << " outer, " << result.velocity_solve_count
+            << " inner solves, " << result.velocity_iteration_count << " inner iterations\n";
+}
+
+// The axis and the high cell (by number) of each of the twin's 12 liquid faces, in the unknown order of the dense
+// reference: 0-1, 0-2, 0-4, 2-3, 1-5, 2-6, 3-7, 4-5, 4-6, 5-7, 6-7 and the face between cells 1 and 3.
+struct LiquidFace {
+  Axis axis = Axis::kX;
+  int high_cell_number = 0;
+};
+
+constexpr std::array<LiquidFace, 12> kLiquidFaces = {
+    LiquidFace{.axis = Axis::kX, .high_cell_number = 1},
+    LiquidFace{.axis = Axis::kY, .high_cell_number = 2},
+    LiquidFace{.axis = Axis::kZ, .high_cell_number = 4},
+    LiquidFace{.axis = Axis::kX, .high_cell_number = 3},
+    LiquidFace{.axis = Axis::kZ, .high_cell_number = 5},
+    LiquidFace{.axis = Axis::kZ, .high_cell_number = 6},
+    LiquidFace{.axis = Axis::kZ, .high_cell_number = 7},
+    LiquidFace{.axis = Axis::kX, .high_cell_number = 5},
+    LiquidFace{.axis = Axis::kY, .high_cell_number = 6},
+    LiquidFace{.axis = Axis::kY, .high_cell_number = 7},
+    LiquidFace{.axis = Axis::kX, .high_cell_number = 7},
+    LiquidFace{.axis = Axis::kY, .high_cell_number = 3},
+};
+
+grid::CellCoord ToCoord(int cell_number) {
+  return {.x = cell_number % 2, .y = (cell_number / 2) % 2, .z = cell_number / 4};
+}
+
+// The face place of liquid face `index` of kLiquidFaces.
+grid::FacePlaceIndex FindLiquidFacePlace(const RatePointFixture& fixture, std::size_t index) {
+  const grid::GridTables tables = fixture.staggered_grid().tables(RunOn::kCpu);
+  return grid::FindFacePlace(
+      tables,
+      grid::ToFacePieceId(kLiquidFaces[index].axis, grid::SizeLevel{0}, ToCoord(kLiquidFaces[index].high_cell_number))
+  );
+}
+
+// The cell place of the cell with number `cell_number`.
+grid::CellPlaceIndex FindCellPlaceOf(const RatePointFixture& fixture, int cell_number) {
+  const grid::GridTables tables = fixture.staggered_grid().tables(RunOn::kCpu);
+  return grid::FindCellPlace(tables, grid::ToCellId(grid::SizeLevel{0}, ToCoord(cell_number)));
+}
+
+double FindLargestAbsolute(const std::vector<double>& values) {
+  double largest = 0;
+  for (const double value : values) {
+    largest = std::max(largest, std::abs(value));
+  }
+  return largest;
+}
+
+// One joint step of the blob scene is the dense reference's step: the 12 liquid face velocities, the 7 cell pressures
+// and the blob pressure q, each within kLimitRelative of the largest dense value of its kind. The two systems are the
+// same: pressure's equations for the cells and the blob (the blob an unknown of the outer loop, with the squeeze S =
+// V / (gamma p0 dt) and the reference offset at its three connections), the rate points of the open twin, the plate's
+// motion given. The comparison is against both routes of the dense solve.
+TEST(SolveViscosityAndPressureWithBlob, OneStep_IsTheDenseReferencesStep) {
+  const std::unique_ptr<BlobRun> run = BuildBlobRun(BuildBlobSceneSettings());
+  ASSERT_NE(run, nullptr);
+  ASSERT_EQ(run->fixture->scene->equations.sealed_gas_blob_count, 1U);
+  const CoupledTermsReference reference = BuildCoupledTermsReference({.viscosity = kViscosity, .is_open_twin = true});
+  const std::optional<DenseStepResult> dense = SolveStepThroughPressure(reference);
+  const std::optional<DenseStepResult> dense_saddle = SolveStepThroughSaddlePoint(reference);
+  ASSERT_TRUE(dense.has_value());
+  ASSERT_TRUE(dense_saddle.has_value());
+
+  const std::expected<ViscosityResult, ViscosityFailure> result = SolveBlobRun(*run, BuildTightSettings());
+  ASSERT_TRUE(result.has_value()) << "error " << static_cast<int>(result.error().error);
+  PrintCounts("blob scene, one step", *result);
+  EXPECT_EQ(run->solved->arrays.step_try, run->fixture->scene->equations.step_try);
+
+  const pressure::SolvedArrays& outputs = run->solved->arrays;
+  const std::vector<double> dense_velocities(dense->velocity.begin(), dense->velocity.begin() + 12);
+  const double velocity_scale = FindLargestAbsolute(dense_velocities);
+  const double pressure_scale = FindLargestAbsolute(dense->pressure);
+  double largest_velocity_difference = 0;
+  for (std::size_t unknown = 0; unknown < kLiquidFaces.size(); ++unknown) {
+    const grid::FacePlaceIndex face = FindLiquidFacePlace(*run->fixture, unknown);
+    ASSERT_NE(face.value, grid::kNoIndex);
+    const double built = outputs.velocity_after_pressure->data()[face.value];
+    largest_velocity_difference = std::max(largest_velocity_difference, std::abs(built - dense->velocity[unknown]));
+    EXPECT_NEAR(built, dense->velocity[unknown], kLimitRelative * velocity_scale) << reference.unknown_names[unknown];
+    EXPECT_NEAR(built, dense_saddle->velocity[unknown], kLimitRelative * velocity_scale)
+        << reference.unknown_names[unknown];
+  }
+  double largest_pressure_difference = 0;
+  for (int cell_number = 1; cell_number < 8; ++cell_number) {
+    const grid::CellPlaceIndex cell = FindCellPlaceOf(*run->fixture, cell_number);
+    ASSERT_NE(cell.value, grid::kNoIndex);
+    const double built = outputs.pressure->data()[cell.value];
+    const double expected = dense->pressure[static_cast<std::size_t>(cell_number - 1)];
+    largest_pressure_difference = std::max(largest_pressure_difference, std::abs(built - expected));
+    EXPECT_NEAR(built, expected, kLimitRelative * pressure_scale) << "cell " << cell_number;
+  }
+  ASSERT_EQ(outputs.sealed_gas_pressure.size(), 1U);
+  const double blob_pressure = outputs.sealed_gas_pressure[0];
+  const double dense_blob_pressure = dense->pressure[kPressureBlob];
+  largest_pressure_difference = std::max(largest_pressure_difference, std::abs(blob_pressure - dense_blob_pressure));
+  EXPECT_NEAR(blob_pressure, dense_blob_pressure, kLimitRelative * pressure_scale);
+  EXPECT_NEAR(blob_pressure, dense_saddle->pressure[kPressureBlob], kLimitRelative * pressure_scale);
+  std::cout << "blob scene: largest velocity difference " << largest_velocity_difference << " m/s (dense scale "
+            << velocity_scale << "), largest pressure difference " << largest_pressure_difference << " Pa (dense scale "
+            << pressure_scale << "); blob pressure " << blob_pressure << " Pa, carried "
+            << reference.carried_pressure[kPressureBlob] << " Pa\n";
+  // The plate's faces and every other face that is not solved keep the velocity before pressure.
+  for (std::size_t place = 0;
+       place < std::size_t{outputs.velocity_after_pressure->block_count()} * grid::kFacePlacesPerBlock;
+       ++place) {
+    if (run->fixture->face_inertia_data()[place] == 0.0) {
+      EXPECT_EQ(
+          std::bit_cast<std::uint64_t>(outputs.velocity_after_pressure->data()[place]),
+          std::bit_cast<std::uint64_t>(run->fixture->velocity_before_pressure().data()[place])
+      ) << "face place "
+        << place;
+    }
+  }
+}
+
+// The blob pressure written is the one of this step, not the carried one of the step before: it is the dense step's,
+// and the carried value (30 Pa) is far from it, so a solve that read the blob a step late, at the carried pressure in
+// the pushes and in the output, would be off by more than the bound.
+TEST(SolveViscosityAndPressureWithBlob, BlobPressure_IsThisStepsNotTheCarriedOne) {
+  const testing::CoupledTermsSceneSettings scene_settings = BuildBlobSceneSettings();
+  const std::unique_ptr<BlobRun> run = BuildBlobRun(scene_settings);
+  ASSERT_NE(run, nullptr);
+  const CoupledTermsReference reference = BuildCoupledTermsReference({.viscosity = kViscosity, .is_open_twin = true});
+  const std::optional<DenseStepResult> dense = SolveStepThroughPressure(reference);
+  ASSERT_TRUE(dense.has_value());
+  const std::expected<ViscosityResult, ViscosityFailure> result = SolveBlobRun(*run, BuildTightSettings());
+  ASSERT_TRUE(result.has_value());
+  const double blob_pressure = run->solved->arrays.sealed_gas_pressure[0];
+  const double carried_pressure = scene_settings.blob_pressure_above_atmosphere;
+  const double pressure_scale = FindLargestAbsolute(dense->pressure);
+  EXPECT_NEAR(blob_pressure, dense->pressure[kPressureBlob], kLimitRelative * pressure_scale);
+  // The distance between this step's pressure and the carried one is 1e5 times the bound.
+  EXPECT_GT(std::abs(blob_pressure - carried_pressure), 1e5 * kLimitRelative * pressure_scale);
+}
+
+// The same scene on two calls with equal inputs gives equal bits in every output, the blob pressure included.
+TEST(SolveViscosityAndPressureWithBlob, TwoCallsOnEqualInputs_GiveEqualBits) {
+  const std::unique_ptr<BlobRun> first = BuildBlobRun(BuildBlobSceneSettings());
+  const std::unique_ptr<BlobRun> second = BuildBlobRun(BuildBlobSceneSettings());
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  ASSERT_TRUE(SolveBlobRun(*first, BuildTightSettings()).has_value());
+  ASSERT_TRUE(SolveBlobRun(*second, BuildTightSettings()).has_value());
+  EXPECT_EQ(
+      std::bit_cast<std::uint64_t>(first->solved->arrays.sealed_gas_pressure[0]),
+      std::bit_cast<std::uint64_t>(second->solved->arrays.sealed_gas_pressure[0])
+  );
+  const std::size_t face_place_count =
+      std::size_t{first->solved->arrays.velocity_after_pressure->block_count()} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    ASSERT_EQ(
+        std::bit_cast<std::uint64_t>(first->solved->arrays.velocity_after_pressure->data()[place]),
+        std::bit_cast<std::uint64_t>(second->solved->arrays.velocity_after_pressure->data()[place])
+    ) << "face place "
+      << place;
+  }
+}
+
+// The mark is 0 until the last array is written, and the blob pressure is the last (array number 3).
+TEST(SolveViscosityAndPressureWithBlob, MarkIsSetAfterTheBlobPressureIsWritten) {
+  const std::unique_ptr<BlobRun> run = BuildBlobRun(BuildBlobSceneSettings());
+  ASSERT_NE(run, nullptr);
+  run->solved->arrays.sealed_gas_pressure[0] = kSentinel;
+  run->solved->arrays.step_try = kStaleMark;
+  std::vector<std::uint64_t> marks;
+  std::vector<double> blob_values;
+  const ViscousCouplingArrays no_coupling_arrays;
+  const std::expected<ViscosityResult, ViscosityFailure> result = SolveViscosityAndPressureReportingWrites(
+      run->fixture->ToViscosityInputs(),
+      BuildTightSettings(),
+      nullptr,
+      run->fixture->buffers(),
+      run->solved->arrays,
+      no_coupling_arrays,
+      [&](int /*array_number*/) {
+        marks.push_back(run->solved->arrays.step_try);
+        blob_values.push_back(run->solved->arrays.sealed_gas_pressure[0]);
+      }
+  );
+  ASSERT_TRUE(result.has_value());
+  ASSERT_EQ(marks.size(), 3U);
+  EXPECT_EQ(marks[0], 0U);
+  EXPECT_EQ(marks[1], 0U);
+  EXPECT_EQ(marks[2], 0U);
+  EXPECT_EQ(blob_values[0], kSentinel);
+  EXPECT_EQ(blob_values[1], kSentinel);
+  EXPECT_NE(blob_values[2], kSentinel);
+  EXPECT_EQ(run->solved->arrays.step_try, run->fixture->scene->equations.step_try);
+}
+
+// A failure writes nothing: the blob pressure keeps its bytes and the mark is 0.
+TEST(SolveViscosityAndPressureWithBlob, Cancelled_KeepsTheOutputsAsTheyWere) {
+  const std::unique_ptr<BlobRun> run = BuildBlobRun(BuildBlobSceneSettings());
+  ASSERT_NE(run, nullptr);
+  run->solved->arrays.sealed_gas_pressure[0] = kSentinel;
+  run->solved->arrays.step_try = kStaleMark;
+  const std::atomic<bool> cancel_requested{true};
+  const std::expected<ViscosityResult, ViscosityFailure> result =
+      SolveBlobRun(*run, BuildTightSettings(), &cancel_requested);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, ViscosityError::kCancelled);
+  EXPECT_EQ(run->solved->arrays.sealed_gas_pressure[0], kSentinel);
+  EXPECT_EQ(run->solved->arrays.step_try, 0U);
+}
+
+// The span of the blob pressures must have one value for each blob of the equations: none, or two, for the one blob is
+// kBadInput, and so is a span of one value for equations with no blob.
+TEST(SolveViscosityAndPressureWithBlob, SealedGasPressureSpanOfAnotherSize_IsBadInput) {
+  const std::unique_ptr<BlobRun> run = BuildBlobRun(BuildBlobSceneSettings());
+  ASSERT_NE(run, nullptr);
+  std::array<double, 2> two_values = {kSentinel, kSentinel};
+  for (const std::size_t size : {std::size_t{0}, std::size_t{2}}) {
+    pressure::SolvedArrays outputs = run->solved->arrays;
+    outputs.sealed_gas_pressure = std::span<double>(two_values.data(), size);
+    outputs.step_try = kStaleMark;
+    const std::expected<ViscosityResult, ViscosityFailure> result = SolveViscosityAndPressure(
+        run->fixture->ToViscosityInputs(),
+        BuildTightSettings(),
+        nullptr,
+        run->fixture->buffers(),
+        outputs
+    );
+    ASSERT_FALSE(result.has_value()) << "size " << size;
+    EXPECT_EQ(result.error().error, ViscosityError::kBadInput) << "size " << size;
+    EXPECT_EQ(outputs.step_try, 0U);
+    EXPECT_EQ(two_values[0], kSentinel);
+    EXPECT_EQ(two_values[1], kSentinel);
+  }
+}
+
+// A blocking-material face (with its blob) and a free solid stay kBadInput until the rate points hold them.
+TEST(SolveViscosityAndPressureWithBlob, BlockingFaceOrFreeSolid_IsStillBadInput) {
+  testing::CoupledTermsSceneSettings with_material = BuildBlobSceneSettings();
+  with_material.has_near_material_face = true;
+  testing::CoupledTermsSceneSettings with_free_solid = BuildBlobSceneSettings();
+  with_free_solid.has_free_solid = true;
+  for (const testing::CoupledTermsSceneSettings& settings : {with_material, with_free_solid}) {
+    const std::unique_ptr<BlobRun> run = BuildBlobRun(settings);
+    ASSERT_NE(run, nullptr);
+    run->solved->arrays.sealed_gas_pressure[0] = kSentinel;
+    run->solved->arrays.step_try = kStaleMark;
+    const std::expected<ViscosityResult, ViscosityFailure> result = SolveBlobRun(*run, BuildTightSettings());
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().error, ViscosityError::kBadInput);
+    EXPECT_EQ(run->solved->arrays.sealed_gas_pressure[0], kSentinel);
+    EXPECT_EQ(run->solved->arrays.step_try, 0U);
+  }
+}
+
+// A run of steps carries the blob: the pressure the second step starts from is the one the first step solved, which the
+// scene's blob holds after the run (it held 30 Pa before it). The run's last blob pressure is the second step's own.
+TEST(SolveViscosityAndPressureWithBlob, TwoSteps_CarryTheBlobPressureOfTheFirstStep) {
+  const std::unique_ptr<BlobRun> one_step = BuildBlobRun(BuildBlobSceneSettings());
+  const std::unique_ptr<BlobRun> two_steps = BuildBlobRun(BuildBlobSceneSettings());
+  ASSERT_NE(one_step, nullptr);
+  ASSERT_NE(two_steps, nullptr);
+  const ViscositySettings settings = BuildTightSettings();
+  const std::expected<std::vector<ViscosityResult>, ViscosityFailure> first =
+      testing::RunViscousSceneSteps(*one_step->fixture, *one_step->solved, 1, settings);
+  ASSERT_TRUE(first.has_value());
+  const std::expected<std::vector<ViscosityResult>, ViscosityFailure> both =
+      testing::RunViscousSceneSteps(*two_steps->fixture, *two_steps->solved, 2, settings);
+  ASSERT_TRUE(both.has_value());
+  ASSERT_EQ(both->size(), 2U);
+  PrintCounts("blob scene, step 1", (*both)[0]);
+  PrintCounts("blob scene, step 2", (*both)[1]);
+  const double first_step_pressure = one_step->solved->arrays.sealed_gas_pressure[0];
+  const double second_step_pressure = two_steps->solved->arrays.sealed_gas_pressure[0];
+  // The scene's blob now holds the first step's pressure, to the bit.
+  EXPECT_EQ(
+      std::bit_cast<std::uint64_t>(two_steps->fixture->scene->sealed_gas_blobs[0].pressure_above_atmosphere),
+      std::bit_cast<std::uint64_t>(first_step_pressure)
+  );
+  EXPECT_TRUE(std::isfinite(second_step_pressure));
+  // The second step is not the first: its start (the carried pressure and the velocities) moved.
+  EXPECT_NE(std::bit_cast<std::uint64_t>(second_step_pressure), std::bit_cast<std::uint64_t>(first_step_pressure));
+  // The equations of the second step still hold the blob.
+  EXPECT_EQ(two_steps->fixture->scene->equations.sealed_gas_blob_count, 1U);
+}
+
+// NOLINTEND(readability-function-cognitive-complexity)
+
+}  // namespace
+}  // namespace fluidity::viscosity

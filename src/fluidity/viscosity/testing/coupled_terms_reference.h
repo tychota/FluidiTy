@@ -160,11 +160,21 @@ struct ReferenceRatePoint {
 
 struct CoupledTermsSettings {
   double viscosity = 50;  // Pa s, the same in every liquid cell. 0 gives the system of an inviscid liquid.
+  // The open twin of the scene (CoupledTermsSceneSettings with has_near_material_face and has_free_solid false) in
+  // place of the scene: the face between cells 1 and 3 is an open liquid face, the unknown kUnknownNearFace is its
+  // velocity (0 before pressure, face inertia 1 kg, flow +-0.01 m2), and the plate's six numbers are given: they stay
+  // unknowns with inertia 1, no force and no rate point coefficient, so a solve returns them as given, and what the
+  // plate's motion adds to a rate point or to the flow of a cell under it is in `rate_from_solids` and `given_flow`.
+  // The rules are the same as the scene's, and the twin's table is what BuildRatePoints gives on the twin.
+  bool is_open_twin = false;
 };
 
 // The scene's terms. The vectors and matrices have the sizes kUnknownCount and kPressureCount.
 struct CoupledTermsReference {
   double step_duration = 0;  // s.
+  // The first unknowns are the velocities of the liquid faces: kInteriorFaceCount, or one more in the open twin (the
+  // face between cells 1 and 3, as the unknown kUnknownNearFace).
+  int liquid_face_count = 0;
   std::vector<std::string> unknown_names;  // For printing.
   std::vector<std::string> pressure_names;
   // m: the centre of the face of each face unknown (the near face's is the centre of the face it blocks), the origin of

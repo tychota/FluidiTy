@@ -475,6 +475,27 @@ TEST(JointSolve, LinearShearSameSize_StaysAtTheProfile) {
   CheckLinearShearDigests("linear_shear_same_size", *stepped.run);
 }
 
+// The joint solve accepts sealed gas blobs and writes their pressures, and a call with no blob keeps the bytes it gave
+// before: the two linear shear cases give the digests of tests/viscosity/data/joint_solve_uncoupled_words.txt, which
+// were written when the solve took no blob. The digests are only read here, whatever FLUIDITY_WRITE_VISCOSITY_DATA is
+// (the file is rewritten only when a lift changes the rate points of the size change channel on purpose). The two cases
+// call no libm function beyond sqrt (no turn, no trigonometry), so the digests are the same on every platform.
+TEST(JointSolve, CouplingAbsent_SameBytesAsBefore) {
+  const std::map<std::string, std::string> stored = ReadWordsFile();
+  const std::array<std::pair<const char*, SceneLayout>, 2> cases = {
+      std::pair<const char*, SceneLayout>{"linear_shear_same_size", SceneLayout::kSameSize},
+      std::pair<const char*, SceneLayout>{"linear_shear_size_change", SceneLayout::kSizeChange},
+  };
+  for (const auto& [name, layout] : cases) {
+    const SteppedRun stepped = SolveLinearShearSteps(layout, true, 0, name);
+    ASSERT_NE(stepped.run, nullptr) << name;
+    const std::array<std::uint64_t, 2> digests = ComputeOutputDigests(*stepped.run);
+    ASSERT_TRUE(stored.contains(std::string(name) + "_pressure")) << "no digest in " << FLUIDITY_JOINT_SOLVE_WORDS_PATH;
+    EXPECT_EQ(stored.at(std::string(name) + "_pressure"), ToHex(digests[0])) << name;
+    EXPECT_EQ(stored.at(std::string(name) + "_velocity"), ToHex(digests[1])) << name;
+  }
+}
+
 // The same channel with two size levels: the change at z 0.5. It is weaker than the same-size check, because the fitted
 // point meets a resting wall with flow given through it: beside the x ends the fit of a point at a size change takes
 // the solid point of the wall (slip length 0, so u = 0 there), while the face given at the end says u = z. The

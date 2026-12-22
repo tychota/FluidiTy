@@ -137,7 +137,8 @@ std::expected<void, ViscosityFailure> ApplyRatePointsAndWorkArrays(RatePointFixt
   return {};
 }
 
-std::unique_ptr<HeldSolvedArrays> BuildHeldSolvedArrays(const grid::StaggeredGrid& staggered_grid) {
+std::unique_ptr<HeldSolvedArrays>
+BuildHeldSolvedArrays(const grid::StaggeredGrid& staggered_grid, std::size_t sealed_gas_blob_count) {
   auto held = std::make_unique<HeldSolvedArrays>();
   held->pressure = pressure::BuildHeldCellValues<double>(staggered_grid, 0.0);
   held->velocity_after_pressure = pressure::BuildHeldFaceValues<double>(staggered_grid, 0.0);
@@ -146,6 +147,8 @@ std::unique_ptr<HeldSolvedArrays> BuildHeldSolvedArrays(const grid::StaggeredGri
   }
   held->arrays.pressure = &held->pressure->values;
   held->arrays.velocity_after_pressure = &held->velocity_after_pressure->values;
+  held->sealed_gas_pressure.resize(sealed_gas_blob_count, 0.0);
+  held->arrays.sealed_gas_pressure = std::span<double>(held->sealed_gas_pressure);
   return held;
 }
 
@@ -156,8 +159,11 @@ void ApplyLiquidViscosity(RatePointFixture& fixture, double viscosity) {
   }
 }
 
-std::expected<void, ViscosityFailure>
-ApplyStepStart(RatePointFixture& fixture, const grid::FaceValues<double>* last_velocity) {
+std::expected<void, ViscosityFailure> ApplyStepStart(
+    RatePointFixture& fixture,
+    const grid::FaceValues<double>* last_velocity,
+    std::span<const double> last_sealed_gas_pressure
+) {
   ViscousScene& scene = *fixture.scene;
   grid::FaceValues<double>& velocity_before_pressure = fixture.velocity_before_pressure();
   const std::size_t face_place_count =
@@ -175,6 +181,16 @@ ApplyStepStart(RatePointFixture& fixture, const grid::FaceValues<double>* last_v
   }
   pressure::EquationInputs inputs = scene.pressure_scene->inputs();
   inputs.blocking_material_faces = std::span<const pressure::BlockingMaterialFace>(scene.blocking_faces);
+  if (scene.sealed_gas_blob_of_cell.has_value() && scene.gas_pressure_above_background.has_value()) {
+    // The carried pressure of each blob is the one the step before solved.
+    for (std::size_t blob = 0; blob < last_sealed_gas_pressure.size() && blob < scene.sealed_gas_blobs.size(); ++blob) {
+      scene.sealed_gas_blobs[blob].pressure_above_atmosphere = last_sealed_gas_pressure[blob];
+    }
+    inputs.sealed_gas_blobs = std::span<const pressure::SealedGasBlob>(scene.sealed_gas_blobs);
+    inputs.sealed_gas_blob_of_cell = &scene.sealed_gas_blob_of_cell->values;
+    inputs.gas_pressure_above_background = &scene.gas_pressure_above_background->values;
+  }
+  inputs.free_solid_motion_before_pressure = std::span<const double>(scene.free_solid_motion_before_pressure);
   const std::expected<pressure::PressureEquations, pressure::PressureFailure> equations =
       pressure::BuildPressureEquations(inputs, *scene.pressure_scene->held.buffers);
   if (!equations.has_value()) {
@@ -192,8 +208,10 @@ std::expected<std::vector<ViscosityResult>, ViscosityFailure> RunViscousSceneSte
 ) {
   std::vector<ViscosityResult> results;
   const grid::FaceValues<double>* last_velocity = nullptr;
+  std::span<const double> last_sealed_gas_pressure;
   for (int step = 0; step < step_count; ++step) {
-    const std::expected<void, ViscosityFailure> started = ApplyStepStart(fixture, last_velocity);
+    const std::expected<void, ViscosityFailure> started =
+        ApplyStepStart(fixture, last_velocity, last_sealed_gas_pressure);
     if (!started.has_value()) {
       return std::unexpected(started.error());
     }
@@ -204,6 +222,7 @@ std::expected<std::vector<ViscosityResult>, ViscosityFailure> RunViscousSceneSte
     }
     results.push_back(*result);
     last_velocity = solved.arrays.velocity_after_pressure;
+    last_sealed_gas_pressure = solved.arrays.sealed_gas_pressure;
   }
   return results;
 }

@@ -244,6 +244,12 @@ struct CoupledTermsSceneSettings {
   // Whether a material fully blocks the face between cells 1 and 3 (the scene of the reference), or the face is an
   // open liquid face (the twin that BuildRatePoints builds today).
   bool has_near_material_face = true;
+  // Whether the plate is a free solid (the equations hold its mass, its pushes and its motion before pressure), or a
+  // driven solid at the motion `solid_velocity` and `solid_angular_velocity` give: the liquid at its faces is given at
+  // that motion, in the velocity before pressure and in the geometry's solid normal velocity (so each piece's
+  // solid_volume_rate is A x the profile), and the equations hold no free solid. The joint solve accepts the driven
+  // plate (and, with `has_near_material_face` false, the whole scene).
+  bool has_free_solid = true;
   // The blocking-material face between cells 1 and 3, a y face, closed.
   double near_face_blocked_area = 0.004;  // m2, the part of the piece that the material blocks and moves.
   double near_face_mass = 0.12;  // kg.

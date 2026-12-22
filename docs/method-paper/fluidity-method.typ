@@ -5976,8 +5976,20 @@ product adds the cell part, the blob part and the part of the solids, each by `m
 writes the velocity of each material face after the solve, the motion of each free solid, the push of the drag on every
 solid and $q$ as the `sealed_gas_pressure`. The velocity of a blocking material's face is the solved $w$ of the near
 face that points at it, and the elimination of @sec-coupled-solve is not called. Nothing here reads sealed gas one step
-late. Open gas, slivers, held blobs and cells that touch gas still reach the liquid through the pressure of gas at an
-air end, as in @sec-coupled-solve.
+late.
+
+*Compared with pressure's solve.* @sec-coupled-solve eliminates each blob: $q_j$ is recovered from the pressures of its
+cells by a closed form, and the blob enters the operator of the cells as a rank-one term. This solve cannot do that,
+because the velocity of a connection answers its end pressures through the inner loop, so $q_j$ stays an unknown of the
+outer loop, standing where the pressure of a cell stands. The pieces that the outer loop calls for the cells are called
+in their form with a buffer of blob values: the own weight, which gives the blob the diagonal $S_j + sum_c g_c
+"connection_scale"_c$, the start pressure, the push, the volume error and the check. A blob therefore has the equation
+and the limit that it has in pressure, and its direction is its volume error over its diagonal. The blob entries are
+kept with the cell entries in every pair of direction and response, and in every dot product. A test solves the open
+twin of the reference scene (the blob, the face between cells 1 and 3 open, the plate driven) with the joint solve and
+with the dense reference, and the velocities, the cell pressures and $q_j$ agree to $10^(-8)$ of the largest of each.
+Open gas, slivers, held blobs and cells that touch gas still reach the liquid through the pressure of gas at an air
+end, as in @sec-coupled-solve.
 
 == What viscosity does not do yet <sec-viscosity-exclusions>
 

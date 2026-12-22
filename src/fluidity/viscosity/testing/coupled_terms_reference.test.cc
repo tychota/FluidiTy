@@ -391,6 +391,53 @@ TEST(CoupledTermsReference, DenseStep_SatisfiesBothEquationsByTwoRoutes) {
   }
 }
 
+// The open twin: both routes of the dense step solve it, the plate's six numbers come back as given, and the velocity
+// operator and the operator of the pressures are symmetric and positive. The twin is what the joint solve is compared
+// with.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(CoupledTermsReference, OpenTwinDenseStep_KeepsTheGivenSolidMotion) {
+  const CoupledTermsReference reference = BuildCoupledTermsReference({.viscosity = kViscosity, .is_open_twin = true});
+  const DenseMatrix velocity_operator = BuildVelocityOperator(reference);
+  EXPECT_LE(ComputeLargestAsymmetry(velocity_operator), 1e-15);
+  const std::optional<DenseStepResult> through_pressure = SolveStepThroughPressure(reference);
+  const std::optional<DenseStepResult> through_saddle_point = SolveStepThroughSaddlePoint(reference);
+  ASSERT_TRUE(through_pressure.has_value());
+  ASSERT_TRUE(through_saddle_point.has_value());
+  const double momentum_scale = FindLargestAbsolute(ComputeBaseMomentum(reference));
+  const double flow_scale = FindLargestAbsolute(reference.given_flow);
+  EXPECT_LE(through_pressure->largest_momentum_error, 1e-12 * momentum_scale);
+  EXPECT_LE(through_saddle_point->largest_momentum_error, 1e-12 * momentum_scale);
+  EXPECT_LE(through_pressure->largest_flow_error, 1e-12 * flow_scale);
+  EXPECT_LE(through_saddle_point->largest_flow_error, 1e-12 * flow_scale);
+  const double velocity_scale = FindLargestAbsolute(through_pressure->velocity);
+  const double pressure_scale = FindLargestAbsolute(through_pressure->pressure);
+  for (int unknown = 0; unknown < kUnknownCount; ++unknown) {
+    EXPECT_NEAR(
+        through_pressure->velocity[ToIndex(unknown)],
+        through_saddle_point->velocity[ToIndex(unknown)],
+        1e-10 * velocity_scale
+    ) << reference.unknown_names[ToIndex(unknown)];
+  }
+  for (int pressure = 0; pressure < kPressureCount; ++pressure) {
+    EXPECT_NEAR(
+        through_pressure->pressure[ToIndex(pressure)],
+        through_saddle_point->pressure[ToIndex(pressure)],
+        1e-10 * pressure_scale
+    ) << reference.pressure_names[ToIndex(pressure)];
+  }
+  // The plate's motion is given: its six numbers are those before the step, to the bit of the solve.
+  for (int number = 0; number < 6; ++number) {
+    const auto index = ToIndex(kUnknownSolidMotion + number);
+    EXPECT_NEAR(through_pressure->velocity[index], reference.velocity_before[index], 1e-14);
+  }
+  // No unknown of the twin carries a coefficient on the plate's six numbers.
+  for (const ReferenceRatePoint& rate_point : reference.rate_points) {
+    for (const ReferenceRatePointEntry& entry : rate_point.entries) {
+      EXPECT_LT(entry.unknown_index, kUnknownSolidMotion) << rate_point.name;
+    }
+  }
+}
+
 // The sum, over the hand rate points, of dt x weight x (the point's coefficient of `unknown`) x (its rate): the
 // viscous push on an unknown is minus this. Written from the entries of the points, not from the dense matrices.
 double ComputeViscousMomentumChange(
@@ -648,14 +695,14 @@ void ApplyRatePointComparison(
     if (!ComputeIsClose(built.rate_from_solids, hand.rate_from_solids)) {
       differences += ToDifference("g", built.rate_from_solids, hand.rate_from_solids);
     }
-    std::vector<double> hand_sum_of_face(kInteriorFaceCount, 0.0);
+    std::vector<double> hand_sum_of_face(ToIndex(reference.liquid_face_count), 0.0);
     for (const ReferenceRatePointEntry& entry : hand.entries) {
-      if (entry.unknown_index < kInteriorFaceCount) {
+      if (entry.unknown_index < reference.liquid_face_count) {
         hand_sum_of_face[ToIndex(entry.unknown_index)] += entry.coefficient;
       }
     }
     double hand_sum_of_squares = 0;
-    for (int face = 0; face < kInteriorFaceCount; ++face) {
+    for (int face = 0; face < reference.liquid_face_count; ++face) {
       const Vec3 position = reference.unknown_positions[ToIndex(face)];
       const double built_coefficient = FindBuilderCoefficientAt(table, built, FindFaceAxis(position), position);
       const double hand_coefficient = hand_sum_of_face[ToIndex(face)];
@@ -688,8 +735,8 @@ void ApplyRatePointComparison(
 // Compares the face inertia of the built scene (ComputeFaceInertia of pressure) with the hand rule, density x open area
 // x the distance between the two pressures: 1 kg, and 0.5 kg for a connection of the blob. Every hand face is found
 // once among the built faces with an inertia, by position and axis. A built face with an inertia that the hand table
-// lacks is a mismatch, except the face between cells 1 and 3, which touches the near face: open in the twin, closed
-// (no inertia) in the full scene.
+// lacks is a mismatch, except the face between cells 1 and 3 when the reference has the scene's near face: open in the
+// twin (and then a hand face, the twelfth), closed (no inertia) in the full scene.
 void ApplyFaceInertiaComparison(
     const CoupledTermsReference& reference,
     const BuilderTable& table,
@@ -698,7 +745,8 @@ void ApplyFaceInertiaComparison(
   const std::size_t face_place_count =
       std::size_t{table.fixture->staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
   const Vec3 near_face_position = reference.unknown_positions[ToIndex(kUnknownNearFace)];
-  std::vector<int> found_count(kInteriorFaceCount, 0);
+  const bool has_open_near_face = reference.liquid_face_count > kInteriorFaceCount;
+  std::vector<int> found_count(ToIndex(reference.liquid_face_count), 0);
   for (std::size_t place = 0; place < face_place_count; ++place) {
     const double built_inertia = table.fixture->face_inertia_data()[place];
     if (!(built_inertia > 0)) {
@@ -707,12 +755,12 @@ void ApplyFaceInertiaComparison(
     const grid::FacePlaceIndex face{static_cast<std::uint32_t>(place)};
     const Vec3 position = grid::ComputeFacePosition(table.tables, face);
     const int axis = static_cast<int>(grid::ToAxis(face));
-    const bool is_near_face = axis == 1 && ComputeIsSamePosition(position, near_face_position);
+    const bool is_near_face = !has_open_near_face && axis == 1 && ComputeIsSamePosition(position, near_face_position);
     if (is_near_face) {
       continue;
     }
     bool is_hand_face = false;
-    for (int unknown = 0; unknown < kInteriorFaceCount; ++unknown) {
+    for (int unknown = 0; unknown < reference.liquid_face_count; ++unknown) {
       const Vec3 hand_position = reference.unknown_positions[ToIndex(unknown)];
       if (axis != FindFaceAxis(hand_position) || !ComputeIsSamePosition(position, hand_position)) {
         continue;
@@ -731,7 +779,7 @@ void ApplyFaceInertiaComparison(
       comparison.mismatches.push_back("face place " + std::to_string(place) + " has an inertia but no hand unknown");
     }
   }
-  for (int unknown = 0; unknown < kInteriorFaceCount; ++unknown) {
+  for (int unknown = 0; unknown < reference.liquid_face_count; ++unknown) {
     if (found_count[ToIndex(unknown)] != 1) {
       comparison.mismatches.push_back(reference.unknown_names[ToIndex(unknown)] + " is not found once");
     }
@@ -799,6 +847,29 @@ TEST(CoupledTermsReference, HandTableWithOneWrongCoefficient_DiffersFromTheOpenT
       BuildTableComparison(reference, *table, PointSelection::kAwayFromNearFaceAndFreeSolid);
   ASSERT_EQ(comparison.mismatches.size(), 1U) << ToMessage(comparison.mismatches);
   EXPECT_EQ(comparison.mismatches.front().rfind(mutated_point->name + ":", 0), 0U) << comparison.mismatches.front();
+}
+
+// The twin with the plate driven: the equations hold no free solid, and the builder reads the plate's motion as a
+// driven solid's. The reference's open twin (CoupledTermsSettings::is_open_twin) is this system.
+testing::CoupledTermsSceneSettings BuildDrivenTwinSettings() {
+  testing::CoupledTermsSceneSettings settings = BuildTwinSettings();
+  settings.has_free_solid = false;
+  return settings;
+}
+
+// The reference of the open twin has the 12 liquid faces (the face between cells 1 and 3 among them) and the plate's
+// motion in `rate_from_solids`, and BuildRatePoints builds the same 66 points on the driven twin: the weight, g and the
+// coefficient of every liquid face of every point, and all 12 face inertias, none left out.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(CoupledTermsReference, OpenTwinHandTable_IsTheTableOfBuildRatePointsOnTheDrivenTwin) {
+  const CoupledTermsReference reference = BuildCoupledTermsReference({.viscosity = kViscosity, .is_open_twin = true});
+  EXPECT_EQ(reference.liquid_face_count, kInteriorFaceCount + 1);
+  const std::optional<BuilderTable> table = BuildBuilderTable(BuildDrivenTwinSettings());
+  ASSERT_TRUE(table.has_value());
+  const TableComparison comparison = BuildTableComparison(reference, *table, PointSelection::kAll);
+  EXPECT_TRUE(comparison.mismatches.empty()) << ToMessage(comparison.mismatches);
+  EXPECT_EQ(comparison.compared_point_count, 66);
+  EXPECT_EQ(comparison.compared_face_count, kInteriorFaceCount + 1);
 }
 
 // To switch on by removing the prefix DISABLED_ once near faces and free solids are in the rate points: BuildRatePoints
