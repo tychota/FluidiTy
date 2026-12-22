@@ -1,0 +1,29 @@
+src/fluidity/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_eb85196bc47f9d 30-45
+src/fluidity/viscosity/testing/nearby_face_positions_reference.cc
+  s_3c9d154010e85d::t_820471a8c60f68 1-164
+src/fluidity/viscosity/testing/nearby_face_positions_reference.h
+  s_3c9d154010e85d::t_d7b1237fa33c49 1-109
+src/fluidity/viscosity/testing/nearby_face_positions_reference.test.cc
+  s_3c9d154010e85d::t_b722b638880bfa 1-214
+tests/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_914c458e062b2d 1-13
+tests/viscosity/nearby_face_positions.test.cc
+  s_3c9d154010e85d::t_2e1401a94285da 1-168
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9a060a8be19b37471288d2f15cdf453de750824d",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
