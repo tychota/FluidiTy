@@ -121,3 +121,8 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   Task 12 implementer running (BASE f21dd041; Ruling 62: the GPU stack entry waits for Task 20). Task 13 brief
   ready. Pattern this session: an Opus review that approves with untrue comments gets a small follow-up commit
   (Ruling 61) and a scoped Sonnet check.
+- 2026-12-22 (session 2, handover 5): Tasks 0-11 complete. Task 12 (4ef27a8b) Needs fixes: fix round 1 running
+  (FIX_BASE 15cf6206) -> scoped re-review. Task 13 (15cf6206) Sonnet review running; Ruling 64 moves the two
+  FloatingCube units (~60 ms) to a functional test in Task 13's next commit. Ruling 63 carries the buffers' status
+  record to a shared header, the grouped-array layout and the work arrays the design's table misses to Task 19 /
+  the first task that uses each. Task 14 brief ready.
