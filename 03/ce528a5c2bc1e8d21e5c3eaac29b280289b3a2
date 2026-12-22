@@ -1,0 +1,29 @@
+src/fluidity/viscosity/rate_points.h
+  s_3c9d154010e85d::t_3b5df3280c3c55 197-198
+src/fluidity/viscosity/velocity_solve.h
+  s_3c9d154010e85d::t_1cd38d737cebae 66-67,70-73,80,91-94,96-97,101-108
+src/fluidity/viscosity/velocity_solve.test.cc
+  s_3c9d154010e85d::t_d6677a4984380b 558-673,961-979,1015-1016,1027
+src/fluidity/viscosity/velocity_solve_cpu.cc
+  s_3c9d154010e85d::t_686c4ffee8893a 196-203,205,329,349,364-368
+src/fluidity/viscosity/velocity_solve_steps.h
+  s_3c9d154010e85d::t_0815820c86e4d1 125-126,128-129
+tests/viscosity/viscosity_passes_on_gpu.test.cc
+  s_3c9d154010e85d::t_5fab4cdf1009d7 438-439,441-442,461-480,482-493,495-514
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "03ce528a5c2bc1e8d21e5c3eaac29b280289b3a2",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
