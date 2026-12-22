@@ -48,6 +48,9 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
 
 - The wall rules are new method beyond main (main has no production wall shear term).
 - Task 38's lift also opens off-plane solids 1-2 cells thick (Ruling 49).
+- Rulings 69, 70/75: edge rule (b) departs from main.
+- Ruling 79: a fitted point with too few nearby faces fails the build; surface cells at a size change (a pour or
+  splash entering new space) hit it (1.7% of fitted cells on random grids). Fallback rule or wider reach?
 
 ## Rules that are easy to get wrong
 
@@ -136,3 +139,9 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   build and both references; rigid rotation unit) -> then ONE scoped re-review of 611a2a26..fix-2 head. Task 17 brief
   ready (Rulings 63, 72, 74 carried). CUDA check after Task 19. Owner items now: wall rules beyond main; Task 38
   lift; Rulings 69, 70/75 (edge rule (b) departs from main). Rulings to 75 in the ledger.
+- 2026-12-22 (session 2, handover 8): Tasks 0-18 complete (16: b54ee99b; 17: 1ed30d4d after 1 fix round; 18:
+  ddac5061). Task 19 (rate points on GPU, first device task) implementer running, BASE ddac5061; its first commit is
+  Task 18's follow-up (Ruling 80). NEXT: on its report, the coordinator's CUDA check (`--speed gpu`, unpiped; covers
+  the shared steps of Tasks 15-18 and Task 17 m5), fixes as new commits of Task 19, then the Opus device review.
+  Carried: Task 18 m7 (one source of "given face") to the joint-solve task; the power lost's stored partial array
+  to Task 20; Ruling 79 build runs over a pour/splash step into Tasks 26 and 38. Rulings to 80 in the ledger.
